@@ -1,4 +1,4 @@
-import { studioActionBudgetId, studioCallBudgetId } from "../../src/hosted/studio/call-budget.ts";
+import { readStudioCallBudget, studioActionBudgetId, studioCallBudgetId } from "../../src/hosted/studio/call-budget.ts";
 import { describe, expect, test } from "bun:test";
 import workFixture from "../../../../contracts/studio/agent-work/valid-queued.json";
 import { studioAgentWorkRecordSchema } from "../../../core/src/studio/agent-work.ts";
@@ -32,6 +32,7 @@ import { commissionStudioProduction } from "../../src/hosted/studio/production.t
 import { STUDIO_STARTER, studioStarterPolicy } from "../../src/hosted/studio/starter.ts";
 import { validateBrief } from "../../../core/src/studio/documents/brief.ts";
 import { validateConstraints } from "../../../core/src/studio/documents/constraints.ts";
+import { studioAgentWorkId } from "../../src/hosted/studio/agent-work-id.ts";
 
 const taskFor = (stage: CreativeStation) => stage === "script-review" ? loadStudioAgentTasks()[stage] : null;
 const viewOptions = { reads: { release: STUDIO_GATE_RELEASE, agentGrants: [] }, hasPasskey: true, timeZone: "UTC" };
@@ -897,4 +898,29 @@ describe("agent gate work leases", () => {
       }
     }
   });
+});
+
+test("a hosted editorial resume approval records and inherits the confirmed resume ceiling", async () => {
+  const holdId = "22222222-2222-4222-8222-222222222222";
+  const at = new Date(CLOCK_MS).toISOString();
+  const { db, gate } = await pendingGate();
+  const rt = runtimeOver(db, null);
+  await setAgentExecutor(rt, ADDRESS, { person: OWNER, executor: "studio", expectedRevision: 0 });
+  await db.transaction(async (tx) => {
+    tx.set(studioResumeHoldPath(ADDRESS), { format: STUDIO_RESUME_HOLD_FORMAT, holdId, archivedAt: at, archivedBy: OWNER, source: { kind: "legacy_archive_entry" }, state: "held" });
+  });
+  const binding = studioDigest({ actionId: gate.action.id, binding: gate.binding });
+  const workId = studioAgentWorkId(ADDRESS.productionId, "continuity", "read", "continuity", binding, 1);
+  const read = { workId, actionId: gate.action.id, fingerprint: gate.action.fingerprint, inputBindingDigest: binding,
+    executor: "studio" as const, stageId: "continuity" as const, role: "continuity" as const };
+  const named = { workId, inputBindingDigest: binding, executor: "studio" as const };
+  const index = await readAgentWorkIndex(db, ADDRESS), open = await readAgentWorkOpen(db, ADDRESS.accountId);
+  await db.transaction(async (tx) => {
+    const prepared = await prepareStudioApprovalReads(tx, ADDRESS, { reads: [read], agentWork: [named], holdId, at, by: OWNER,
+      executor: { choice: "studio", revision: 1 }, index, open, records: [], nowMs: CLOCK_MS, maxClockSkewMs: 1_000, confirmedHeadroomMicros: 90_000 });
+    prepared.write();
+  });
+  const budgetId = studioCallBudgetId("decision", `resume_${holdId}`);
+  expect(await readStudioCallBudget(db, ADDRESS, budgetId)).toMatchObject({ ceilingMicros: 90_000, committedMicros: 0 });
+  expect(await studioActionBudgetId(db, ADDRESS, { studioWorkId: workId })).toBe(budgetId);
 });

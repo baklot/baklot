@@ -11,11 +11,11 @@ import { assembleAgentContext } from "../../../packages/pipeline/src/hosted/stud
 import { acceptStudioAgentCandidate, readStudioAgentCandidateView } from "../../../packages/pipeline/src/hosted/studio/agent-candidates.ts";
 import { agentCandidateHeadPath, agentCandidatePath, agentWorkPath } from "../../../packages/pipeline/src/hosted/studio/agent-records.ts";
 import { studioDigest, studioProductionScope } from "../../../packages/pipeline/src/hosted/studio/contract.ts";
-import { studioStageCall } from "../../../packages/pipeline/src/hosted/studio/front-door.ts";
+import { studioPinStageNote, studioStageCall } from "../../../packages/pipeline/src/hosted/studio/front-door.ts";
 import { readStudioProductionView } from "../../../packages/pipeline/src/hosted/studio/controller.ts";
 import { graphStateOf } from "../../../packages/pipeline/src/hosted/studio/evaluation.ts";
 import { studioArtifactCurrency } from "../../../packages/pipeline/src/hosted/studio/graph.ts";
-import { readStudioStageView } from "../../../packages/pipeline/src/hosted/studio/stage-view.ts";
+import { readStudioStageView, studioNothingMade } from "../../../packages/pipeline/src/hosted/studio/stage-view.ts";
 import { STUDIO_STAGE_MODULES } from "../../../packages/pipeline/src/hosted/studio/stages/index.ts";
 import type { StudioStageModule } from "../../../packages/pipeline/src/hosted/studio/stages/generic.ts";
 import { makeEditorialFixture, EDITORIAL_LINE_IDS, EDITORIAL_SHOT_IDS } from "../proof/fixtures/editorial.ts";
@@ -24,9 +24,12 @@ import type { LaneStack } from "../proof/lanes.ts";
 import { studioRuntimeOf } from "../server/app.ts";
 import { localStudioMediaRuntime } from "../server/media-runtime.ts";
 import { testDeps } from "./support.ts";
+import { setAgentExecutor } from "../../../packages/pipeline/src/hosted/studio/agent-executor.ts";
+import { readStudioCallBudget, studioCallBudgetId } from "../../../packages/pipeline/src/hosted/studio/call-budget.ts";
+import { readStageCalls } from "../../../packages/pipeline/src/hosted/studio/stage-calls.ts";
 
 describe("editorial candidate acceptance currency", () => {
-  test("accepting the actual candidate records current qualified inputs for both cut documents", async () => {
+  test.each(["accept", "send_back"] as const)("candidate %s keeps current inputs and a confirmed budget", async (mode) => {
     const dir = await mkdtemp(join(tmpdir(), "editorial-candidate-currency-"));
     const db = new MemoryStateDatabase();
     const deps = testDeps({ db });
@@ -75,8 +78,31 @@ describe("editorial candidate acceptance currency", () => {
       const options = { reads: { release: seed.release, agentGrants: [] }, hasPasskey: true, timeZone: "UTC" };
       const page = await readStudioStageView(rt, seed, owner, "cut", options);
       await expect(studioStageCall(rt, seed, { person: owner, stageId: "cut", call: "accept", viewDigest: page.viewDigest,
+        ...(page.call.kind === "decide" && page.call.startsDigest !== undefined ? { startsDigest: page.call.startsDigest } : {}),
         candidate: { candidateId, viewDigest: view.viewDigest } }, options)).rejects.toMatchObject({ code: "not_ready" });
       expect(page.call).toMatchObject({ kind: "decide", accept: { enabled: false } });
+      if (mode === "send_back") {
+        // Rendering readiness is covered above; this case exercises the candidate call transaction itself.
+        stages.cut = { ...stages.cut!, made: async () => studioNothingMade() };
+        const current = await readStudioStageView(rt, seed, owner, "cut", options);
+        if (!current.candidate) throw new Error("candidate was not projected");
+        await studioPinStageNote(rt, seed, { person: owner, stageId: "cut", expectedEpoch: null, body: "Revise the cut.",
+          viewDigest: current.candidate.viewDigest, candidate: { candidateId, viewDigest: current.candidate.viewDigest } }, options);
+        await setAgentExecutor(rt, seed, { person: owner, executor: "studio", expectedRevision: 0 });
+        const hosted = await readStudioStageView(rt, seed, owner, "cut", options);
+        if (!hosted.candidate) throw new Error("candidate was not projected");
+        await expect(studioStageCall(rt, seed, { person: owner, stageId: "cut", call: "send_back", viewDigest: hosted.viewDigest,
+          candidate: { candidateId, viewDigest: hosted.candidate.viewDigest } }, options)).rejects.toMatchObject({ code: "price_unconfirmed" });
+        expect(await readStageCalls(db, seed, "cut")).toHaveLength(0);
+        await setAgentExecutor(rt, seed, { person: owner, executor: "assistant", expectedRevision: 1 });
+        const free = await readStudioStageView(rt, seed, owner, "cut", options);
+        if (!free.candidate || free.call.kind !== "decide" || !free.call.startsDigest) throw new Error("candidate price was not projected");
+        const sent = await studioStageCall(rt, seed, { person: owner, stageId: "cut", call: "send_back", viewDigest: free.viewDigest,
+          startsDigest: free.call.startsDigest, candidate: { candidateId, viewDigest: free.candidate.viewDigest } }, options);
+        expect(sent.callId).not.toBeNull();
+        expect(await readStudioCallBudget(db, seed, studioCallBudgetId("stage_call", sent.callId!))).toMatchObject({ ceilingMicros: 0, committedMicros: 0 });
+        return;
+      }
       const accepted = await acceptStudioAgentCandidate(rt, seed, { person: owner, candidateId, viewDigest: view.viewDigest });
       expect(accepted.revisions.map((item) => item.artifactId)).toEqual(["timeline", "sound-edit"]);
       const state = (await readStudioProductionView(db, seed, seed.release)).state;

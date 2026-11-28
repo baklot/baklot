@@ -78,10 +78,10 @@ test("a legacy queued cut continuity read cannot reserve without a finite confir
     const charge = await prepareStudioCallBudgetCharge(tx, ADDRESS, { studioWorkId: work.workId }, 60000);
     charge();
   });
-  await expect(reserve()).rejects.toThrow("continuity read waits for a confirmed price");
+  await expect(reserve()).rejects.toThrow("waits for a confirmed price");
   const unbounded = newStudioCallBudget(ADDRESS, budgetId, null);
   await w.db.transaction(async (tx) => { tx.set(unbounded.path, unbounded.value); });
-  await expect(reserve()).rejects.toThrow("continuity read waits for a confirmed price");
+  await expect(reserve()).rejects.toThrow("waits for a confirmed price");
   const confirmed = newStudioCallBudget(ADDRESS, budgetId, 100000);
   await w.db.transaction(async (tx) => { tx.set(confirmed.path, confirmed.value); });
   await reserve();
@@ -115,3 +115,26 @@ test("a study's review draws on the budget of the action that made the study, th
   expect(await studioOperationBudgetId(unnamed.db, ADDRESS, other.operation.id)).toBeNull();
   expect(await studioOperationBudgetId(w.db, ADDRESS, "operation-missing")).toBeNull();
 });
+
+for (const stageId of ["cut", "continuity", "sound-edit", "cut-review", "picture", "mix", "titles-captions", "qc"] as const) {
+  for (const kind of ["read", "revise", "make"] as const) {
+    test(`hosted ${stageId} ${kind} cannot reserve without a finite confirmed call budget`, async () => {
+      const w = await world(null, null);
+      const work = studioAgentWorkRecordSchema.parse({ ...workFixture, productionId: ADDRESS.productionId, stageId, role: "editor", kind,
+        startedBy: { ...workFixture.startedBy, kind: "stage_call", stageId, id: "call_one" } });
+      await w.db.transaction(async (tx) => { tx.set(agentWorkPath(ADDRESS, work.workId), work); });
+      const reserve = () => w.db.transaction(async (tx) => {
+        const charge = await prepareStudioCallBudgetCharge(tx, ADDRESS, { studioWorkId: work.workId }, 60_000);
+        charge();
+      });
+      await expect(reserve()).rejects.toThrow("confirmed price");
+      const unbounded = newStudioCallBudget(ADDRESS, budgetId, null);
+      await w.db.transaction(async (tx) => { tx.set(unbounded.path, unbounded.value); });
+      await expect(reserve()).rejects.toThrow("confirmed price");
+      const confirmed = newStudioCallBudget(ADDRESS, budgetId, 100_000);
+      await w.db.transaction(async (tx) => { tx.set(confirmed.path, confirmed.value); });
+      await reserve();
+      expect(await readStudioCallBudget(w.db, ADDRESS, budgetId)).toMatchObject({ ceilingMicros: 100_000, committedMicros: 60_000 });
+    });
+  }
+}

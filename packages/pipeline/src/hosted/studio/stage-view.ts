@@ -227,7 +227,7 @@ export type StudioStageCall = (
     readonly sendBack: { readonly enabled: boolean; readonly passkey: boolean };
     readonly invite: StudioLineLink | null;
   }
-  | { readonly kind: "made"; readonly outcome: "accepted" | "sent_back"; readonly by: string; readonly at: string; readonly line: string; readonly passkey: boolean; readonly question: string | null; readonly next: StageLink | null; readonly sendBack?: { readonly enabled: boolean; readonly passkey: false } }
+  | { readonly kind: "made"; readonly outcome: "accepted" | "sent_back"; readonly by: string; readonly at: string; readonly line: string; readonly passkey: boolean; readonly question: string | null; readonly next: StageLink | null; readonly sendBack?: { readonly enabled: boolean; readonly passkey: false }; readonly starts?: StudioStageStarts | null; readonly startsDigest?: string }
   | { readonly kind: "running"; readonly line: string; readonly question: string | null; readonly target: StageLink | null }
   | { readonly kind: "waiting"; readonly line: string; readonly question: string | null; readonly target: StageLink | null; readonly invite: StudioLineLink | null; readonly retry?: boolean }
 ) & { readonly links: readonly StudioLineLink[] };
@@ -923,6 +923,9 @@ async function startsOf(rt: StudioRuntime, address: StudioAddress, stage: StageP
     && (await readStageAgentState(rt.db, address, id)).candidate?.state === "current") {
     return studioEditorialCandidateStartsDetailed(rt, address, id);
   }
+  if (id === "sound-edit" && stage.status.stamp === "passed" && stage.current !== null && "call" in stage.current && stage.current.call === "accept") {
+    return studioEditorialCandidateStartsDetailed(rt, address, id);
+  }
   return stage.status.stamp === "waiting_human" ? studioCallStartsDetailed(rt, address, id) : null;
 }
 
@@ -940,7 +943,7 @@ function currentCallView(stage: StageProjection, made: StudioStageMade | null = 
       decisionViewDigest: stage.decisionView?.viewDigest ?? null, player: playerDigest(made, pins), starts: startsDigest
     }),
     ...(startsDigest === null ? {} : { startsDigest }),
-    ...(detail === null ? {} : { startsCeilings: detail.ceilings }),
+    ...(detail === null ? {} : { startsCeilings: detail.ceilings, startsPaidWork: detail.startsPaidWork }),
     decisionViewDigest: stage.decisionView?.viewDigest ?? null,
     fence: stageCallFence(stage.binding, stage.callsHead, stage.notesHead, stage.source), ...(pins === null ? {} : { pins }),
     ...(reviewMedia === undefined ? {} : { reviewMedia }),
@@ -1253,9 +1256,10 @@ async function callOf(rt: StudioRuntime, address: StudioAddress, person: StudioP
     const passkey = stage.decisionStage;
     const line = `${who} ${action}${passkey ? " with a passkey" : ""} on ${dayMonth(at, formatter)}.`;
     return {
-      kind: "made", outcome, by, at, line, links: [],
-      passkey, question: definition.question, next,
-      ...(definition.id === "sound-edit" && outcome === "accepted" && !stage.decisionStage ? { sendBack: { enabled: true, passkey: false as const } } : {}),
+      kind: "made", outcome, by, at, line, links: [], passkey, question: definition.question, next,
+      ...(definition.id === "sound-edit" && outcome === "accepted" && !stage.decisionStage ? {
+        sendBack: { enabled: true, passkey: false as const }, starts, ...(starts === null ? {} : { startsDigest: studioDigest(starts) }),
+      } : {}),
     };
   }
   const targetId = definition.flow.gateTarget ?? nextId;
@@ -1946,15 +1950,17 @@ async function viewOnce(rt: StudioRuntime, address: StudioAddress, person: Studi
         taskFor: (id) => loadStudioAgentTasks()[id],
       });
       const active = pending.state === "running";
-      const line = active ? (pending.executor === "assistant"
+      const priceHeld = pending.state === "held" && pending.hold?.detail === EDITORIAL_PRICE_LINE;
+      const line = priceHeld ? EDITORIAL_PRICE_LINE : active ? (pending.executor === "assistant"
         ? `Waiting for ${options.reads.agentGrants.find((grant) => pending.lease?.owner === `assistant:${grant.clientId}`)?.clientName ?? "your assistant"} to make it.`
         : "This stage is being made.")
         : availability.state === "ready" ? availability.line || "This stage is being made." : availability.line;
-      const held = !active && availability.state !== "ready";
-      const retry = pending.state === "held" || pending.state === "unusable" ||
-        (pending.state === "queued" && line === "This stage could not start. Make again starts it.");
-      status = { ...status, stamp: held ? "held" : "pending", word: held ? "Held" : "In progress", line, links: availability.links };
-      call = { kind: "waiting", line, question: selected.definition.question, target: null, invite: null, links: availability.links, ...(retry ? { retry: true } : {}) };
+      const held = priceHeld || (!active && availability.state !== "ready");
+      const retry = !priceHeld && (pending.state === "held" || pending.state === "unusable" ||
+        (pending.state === "queued" && line === "This stage could not start. Make again starts it."));
+      const links = priceHeld ? [{ text: "Spending limits", path: "/account/limits" }] : availability.links;
+      status = { ...status, stamp: held ? "held" : "pending", word: held ? "Held" : "In progress", line, links };
+      call = { kind: "waiting", line, question: selected.definition.question, target: null, invite: null, links, ...(retry ? { retry: true } : {}) };
     }
   }
   // A study whose call recorded no price waits for one; Make again on this row prices it.

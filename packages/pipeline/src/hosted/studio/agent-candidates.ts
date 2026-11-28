@@ -17,7 +17,8 @@ import { validateAgentGeneration, validateAgentMade } from "./agent-validate.ts"
 import { agentWorkChallenge, agentWorkFinishedOrigin, assertAgentWorkFenceInTransaction, fenceAgentReviewMedia, finishAgentWorkInTransaction, prepareAgentWorkFence, type AgentWorkLease, type AgentRunnerLease, type StudioAgentInputFence, type StudioAgentWorkPorts } from "./agent-work.ts";
 import { prepareStudioArtifactRevision, prepareStudioArtifactWrite, StudioArtifactConflict, writePreparedStudioArtifactRevisions, type StudioArtifactWrite } from "./artifact-store.ts";
 import { applyOperations, studioAfterChange, studioStaleOf } from "./change.ts";
-import { newStudioCallBudget, studioCallBudgetId } from "./call-budget.ts";
+import { isStudioEditorialStage, newStudioCallBudget, STUDIO_EDITORIAL_PRICE_LINE, studioCallBudgetId } from "./call-budget.ts";
+import { readAgentExecutor } from "./agent-executor.ts";
 import { studioDigest, studioProductionScope, type StudioBindingState, type StudioPerson, type StudioRuntime } from "./contract.ts";
 import { loadStudioBindingState } from "./controller.ts";
 import { resolveStudioSelector, studioArtifactInputDigest } from "./graph.ts";
@@ -569,12 +570,18 @@ export async function sendBackStudioAgentCandidate(rt: StudioRuntime, address: S
   const token = await rt.db.transaction(async (tx) => {
     await assertCandidateFence(tx, address, state);
     await input.guard?.(tx);
+    const editorial = isStudioEditorialStage(state.candidate.stageId);
+    if (editorial && (await readAgentExecutor(tx, address.accountId)).choice === "studio" && typeof input.ceilingMicros !== "number")
+      throw new StudioStageCallRefused("price_unconfirmed", STUDIO_EDITORIAL_PRICE_LINE, STUDIO_EDITORIAL_PRICE_LINE);
+    const budget = editorial && typeof input.ceilingMicros === "number"
+      ? newStudioCallBudget(address, studioCallBudgetId("stage_call", callId), input.ceilingMicros) : null;
     const journal = await prepareStudioActJournal(tx, address, (rt.clock ?? Date.now)(), state.workEpoch);
     const journalToken = journal.append({ kind: "stage_call", stageId: state.candidate.stageId, callId });
     const next = { ...state.candidate, state: "sent_back" as const };
     const nextHead = { format: STUDIO_STAGE_CALL_HEAD_FORMAT, productionId: address.productionId, stageId: state.candidate.stageId, callIds: [...(state.callsHead?.callIds ?? []), callId] };
-    assertStateMutationBudget([next, nextHead, checked.value, ...journal.mutationDocuments()]);
+    assertStateMutationBudget([next, nextHead, checked.value, ...journal.mutationDocuments(), ...(budget === null ? [] : [budget.value])]);
     tx.create(studioStageCallPath(address, state.candidate.stageId, callId), checked.value);
+    if (budget !== null) tx.create(budget.path, budget.value);
     tx.set(studioStageCallsHeadPath(address, state.candidate.stageId), nextHead);
     tx.set(agentCandidatePath(address, input.candidateId), next);
     journal.write();

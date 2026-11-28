@@ -9,6 +9,10 @@ import { studioResumeHoldPath } from "../../src/hosted/studio/resume-hold.ts";
 import { STUDIO_TITLE_FORMAT, studioTitlePath } from "../../src/hosted/studio/title.ts";
 import { ADDRESS, OWNER, STRANGER, clock, runtimeOver, startedProduction } from "./fixtures/change-harness.ts";
 import { editorialFixture } from "./fixtures/editorial-engine.ts";
+import { setAgentExecutor } from "../../src/hosted/studio/agent-executor.ts";
+import { studioStageCall } from "../../src/hosted/studio/front-door.ts";
+import { readAgentWorkIndex } from "../../src/hosted/studio/agent-records.ts";
+import { readStudioCallBudget, studioCallBudgetId } from "../../src/hosted/studio/call-budget.ts";
 
 const options = { reads: { release: STUDIO_GATE_RELEASE, agentGrants: [] }, hasPasskey: true, timeZone: "UTC" };
 
@@ -104,4 +108,31 @@ describe("accepted Sound edit revision", () => {
     await writeStudioArtifact(db, { ...ADDRESS, artifactId: "sound-edit", type: "sound-edit", baseRevision: sound.pointer.revision, content: sound.content, author: OWNER, origin: "human_edit", summary: "New sound revision" }, { clock });
     await expect(pinStageNote(rt, ADDRESS, { person: OWNER, clientViewDigest: view.viewDigest, view, body: "Change the sound.", expectedEpoch: null })).rejects.toMatchObject({ code: "view_changed" });
   });
+});
+
+test("reopening accepted Sound edit shows a price and refuses an unconfirmed hosted revision", async () => {
+  const { db, rt } = await acceptedSound();
+  await setAgentExecutor(rt, ADDRESS, { person: OWNER, executor: "studio", expectedRevision: 0 });
+  const before = await readStudioStageCallView(rt, ADDRESS, OWNER, "sound-edit", options);
+  await pinStageNote(rt, ADDRESS, { person: OWNER, clientViewDigest: before.viewDigest, view: before, body: "Change the sound.", expectedEpoch: null });
+  const page = await readStudioStageView(rt, ADDRESS, OWNER, "sound-edit", options);
+  expect(page.call).toMatchObject({ kind: "made", starts: { sendBack: { line: expect.stringContaining("Sending it back") } } });
+  const current = await readStudioStageCallView(rt, ADDRESS, OWNER, "sound-edit", options);
+  const open = await readAgentWorkIndex(db, ADDRESS);
+  await expect(studioStageCall(rt, ADDRESS, { person: OWNER, stageId: "sound-edit", call: "send_back", viewDigest: current.viewDigest }, options))
+    .rejects.toMatchObject({ code: "price_unconfirmed" });
+  expect(await readStageCalls(db, ADDRESS, "sound-edit")).toHaveLength(1);
+  expect(await readAgentWorkIndex(db, ADDRESS)).toEqual(open);
+});
+
+test("reopening accepted Sound edit records the shown connected-assistant ceiling with the call", async () => {
+  const { db, rt } = await acceptedSound();
+  const before = await readStudioStageCallView(rt, ADDRESS, OWNER, "sound-edit", options);
+  await pinStageNote(rt, ADDRESS, { person: OWNER, clientViewDigest: before.viewDigest, view: before, body: "Change the sound.", expectedEpoch: null });
+  const view = await readStudioStageCallView(rt, ADDRESS, OWNER, "sound-edit", options);
+  expect(view.startsCeilings?.sendBack).toBe(0);
+  expect(view.startsDigest).toBeDefined();
+  const sent = await studioStageCall(rt, ADDRESS, { person: OWNER, stageId: "sound-edit", call: "send_back", viewDigest: view.viewDigest, startsDigest: view.startsDigest! }, options);
+  expect(sent.callId).not.toBeNull();
+  expect(await readStudioCallBudget(db, ADDRESS, studioCallBudgetId("stage_call", sent.callId!))).toMatchObject({ ceilingMicros: 0, committedMicros: 0 });
 });

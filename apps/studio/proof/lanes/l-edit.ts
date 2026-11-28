@@ -558,7 +558,15 @@ async function runEditorial(stack: LaneStack): Promise<StudioLaneResult> {
     const soundPinResult = await soundPin;
     const soundNote = await soundPinResult.json() as { noteId?: string };
     requireThat(soundPinResult.status() === 200 && typeof soundNote.noteId === "string", `sound note was refused: ${soundPinResult.status()} ${JSON.stringify(soundNote)}`);
+    const reopen = await stageJson<StudioStageView>(page, `${root}/stages/sound-edit`);
+    requireThat(reopen.call.kind === "made" && reopen.call.starts?.sendBack?.line.includes("studio charges nothing")
+      && reopen.call.startsDigest !== undefined, "Sound edit did not show the price before sending the accepted sound back");
     await callStage(page, stack.local.origin, seed.productionId, root, "sound-edit", "send-back");
+    const sentSound = (await readStageCalls(stack.local.deps.db, address, "sound-edit")).at(-1);
+    requireThat(sentSound?.call === "send_back", "the sound send-back call was not recorded");
+    const soundBudget = await readStudioCallBudget(stack.local.deps.db, address, studioCallBudgetId("stage_call", sentSound.id));
+    requireThat(soundBudget?.ceilingMicros === 0, "the sound send-back did not record the confirmed price");
+    lines.push("sound reopen: owner saw the connected-assistant price and the send-back recorded its zero call budget");
     const soundWork = await readWork(client, seed.productionId, "sound-edit", "revise");
     const revisedSound = structuredClone(cut.sound);
     revisedSound.placements.L2!.volume = 0.75;

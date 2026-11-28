@@ -3,7 +3,6 @@ import { hostedActionPath, hostedProductionPath, StateConflict, type Action } fr
 import { readAgentWork } from "./agent-records.ts";
 import { studioReviewDecisionPath } from "./contract.ts";
 import type { StudioAddress, StudioReader } from "./controller-core.ts";
-import { STUDIO_GATE_ACTION_FORMAT, STUDIO_GATE_ACTION_KIND } from "./kind.ts";
 
 /**
  * The price a person confirmed for a stage call or a decision, carried into the work it starts.
@@ -14,7 +13,7 @@ import { STUDIO_GATE_ACTION_FORMAT, STUDIO_GATE_ACTION_KIND } from "./kind.ts";
  * read, a gate read, an animatic source) counts its reservation against it in the transaction that reserves it. An operation
  * that would take the total past the confirmed amount is refused there, and the work is held with a plain sentence.
  *
- * Work that names no budget (the owner's own requests, a call whose price could not be bounded and said so) is not limited here.
+ * Non-editorial work that names no budget is not limited here; hosted editorial work always requires a finite call budget.
  */
 export const STUDIO_CALL_BUDGET_FORMAT = "studio-call-budget-v1";
 
@@ -48,9 +47,13 @@ export class StudioCallBudgetExceeded extends StateConflict {
   }
 }
 
-export const STUDIO_EDITORIAL_PRICE_LINE = "The continuity read waits for a confirmed price. Set the Spending limits, then return here to confirm it.";
+export const STUDIO_EDITORIAL_PRICE_LINE = "Editorial work waits for a confirmed price. Set the Spending limits, then return here to confirm it.";
 export class StudioEditorialBudgetUnconfirmed extends StateConflict {
   constructor() { super(STUDIO_EDITORIAL_PRICE_LINE); this.name = "StudioEditorialBudgetUnconfirmed"; }
+}
+
+export function isStudioEditorialStage(stageId: string): boolean {
+  return ["cut", "continuity", "sound-edit", "cut-review", "picture", "mix", "titles-captions", "qc"].includes(stageId);
 }
 
 function money(micros: number): string {
@@ -119,11 +122,20 @@ export async function studioActionBudgetId(reader: StudioReader, address: Studio
   if (action.studioWorkId === undefined) return null;
   const work = await readAgentWork(reader, address, action.studioWorkId);
   if (work === null) return null;
+  return studioWorkBudgetId(reader, address, work);
+}
+
+export async function studioWorkBudgetId(reader: StudioReader, address: StudioAddress, work: { readonly startedBy: { readonly kind: string; readonly id: string }; readonly budgetId?: string | undefined }): Promise<string | null> {
   const source = studioWorkBudgetSource(work);
   if (source === "explicit") return work.budgetId ?? null;
   const { kind, id } = work.startedBy;
   if (source === "stage_call") return studioCallBudgetId("stage_call", id);
   return source === "decision" && kind === "decision" ? studioDecisionBudgetId(reader, address, id) : null;
+}
+
+export async function hasFiniteStudioWorkBudget(reader: StudioReader, address: StudioAddress, work: { readonly startedBy: { readonly kind: string; readonly id: string }; readonly budgetId?: string | undefined }): Promise<boolean> {
+  const id = await studioWorkBudgetId(reader, address, work);
+  return id !== null && (await readStudioCallBudget(reader, address, id))?.ceilingMicros != null;
 }
 
 /** The budget of the action that admitted an operation: what a study's revision, which records its operation, was made under. Null when none. */
@@ -154,14 +166,7 @@ export async function prepareStudioCallBudgetCharge(tx: StudioReader & { set(pat
   const budget = budgetId === null ? null : await readStudioCallBudget(tx, address, budgetId);
   if (budget === null || budget.ceilingMicros === null) {
     const work = action.studioWorkId === undefined ? null : await readAgentWork(tx, address, action.studioWorkId);
-    if (work?.stageId === "continuity" && work.kind === "read" && work.subject?.kind === "gate") {
-      const gate = await tx.get<Action>(hostedActionPath(address.accountId, work.subject.actionId));
-      const payload = gate?.payload;
-      if (!gate || gate.kind !== STUDIO_GATE_ACTION_KIND || payload === null || typeof payload !== "object" || Array.isArray(payload)
-        || payload.format !== STUDIO_GATE_ACTION_FORMAT || payload.authority !== "agent")
-        throw new StateConflict("continuity gate action is unavailable");
-      if (payload.unitKind === "cut" && payload.gate === "cut_lock") throw new StudioEditorialBudgetUnconfirmed();
-    }
+    if (work !== null && isStudioEditorialStage(work.stageId)) throw new StudioEditorialBudgetUnconfirmed();
     return () => {};
   }
   const remaining = budget.ceilingMicros - budget.committedMicros;

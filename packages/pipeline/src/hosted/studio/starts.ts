@@ -9,6 +9,7 @@ import { loadStudioStageRegistry } from "./stage-registry.ts";
 import { studioStudyForCall, studioStudyForRejection, type StudioStudyStage } from "./study-request.ts";
 import { loadStudioAgentTasks } from "./agent-instructions.ts";
 import { AGENT_WORK_ATTEMPT_LIMIT } from "./agent-answers.ts";
+import { isStudioEditorialStage } from "./call-budget.ts";
 
 /** Work actually started by one call, including separately priced hosted-agent work. */
 export interface StudioCallStartWork {
@@ -337,9 +338,16 @@ export async function studioCallStarts(rt: StudioRuntime, address: StudioAddress
 export async function studioCallStartsDetailed(rt: StudioRuntime, address: StudioAddress, stageId: CreativeStation, taskFor?: StudioAgentTaskLookup): Promise<StudioStageStartsDetail | null> {
  const plans = await studioCallStartPlans(rt, address, stageId, taskFor);
  const none = (work: StudioCallStartWork): boolean => !startsPaid(work);
- if (none(plans.accept) && none(plans.sendBack)) return null;
+ const editorialNoSend = isStudioEditorialStage(stageId) && none(plans.sendBack);
+ if (none(plans.accept) && none(plans.sendBack) && !editorialNoSend) return null;
  const spend = await readStudioProductionSpend(rt.db, address);
- return studioStageStartsDetailed(rt, address, plans, { budgetMicros: spend.budgetMicros, spentMicros: spend.spentMicros });
+ const detail = await studioStageStartsDetailed(rt, address, plans, { budgetMicros: spend.budgetMicros, spentMicros: spend.spentMicros });
+ if (!editorialNoSend) return detail;
+ return {
+  starts: { accept: detail?.starts.accept ?? null, sendBack: { line: "Sending it back starts no hosted work.", links: [] } },
+  ceilings: { accept: detail?.ceilings.accept ?? null, sendBack: 0 },
+  startsPaidWork: { accept: detail?.startsPaidWork.accept ?? false, sendBack: false },
+ };
 }
 
 /** The editorial candidate's future cut gate is not yet present in the ordinary call preview. */
@@ -349,21 +357,47 @@ export async function studioEditorialCandidateStartsDetailed(rt: StudioRuntime, 
  const tasks = loadStudioAgentTasks();
  const gateReads = hosted && (stageId === "cut" || stageId === "sound-edit")
   ? (tasks.continuity?.reads ?? []).filter((read) => read.enabled && read.gate).length : 0;
- const base = gateReads === 0 ? plans.accept : {
+ const followOnStages: readonly CreativeStation[] = stageId === "cut" || stageId === "sound-edit"
+  ? ["cut", "sound-edit", "cut-review"] : [stageId];
+ const advisory = hosted ? followOnStages.flatMap((stage) => (tasks[stage]?.reads ?? [])
+  .filter((read) => read.enabled && !read.gate)
+  .map(() => ({ stageId: stage, operationClass: "model-review" as const, quantity: 1, attempts: AGENT_WORK_ATTEMPT_LIMIT }))) : [];
+ const base = {
   ...plans.accept,
-  operations: [...plans.accept.operations, { stageId: "continuity" as const, operationClass: "model-review" as const, quantity: gateReads, attempts: AGENT_WORK_ATTEMPT_LIMIT }],
+  operations: [...plans.accept.operations, ...advisory,
+   ...(gateReads === 0 ? [] : [{ stageId: "continuity" as const, operationClass: "model-review" as const, quantity: gateReads, attempts: AGENT_WORK_ATTEMPT_LIMIT }])],
  };
+ // Candidate notes are not ordinary-version notes, so the hypothetical stage call cannot discover this revision.
+ const revise = tasks[stageId]?.revise;
+ const destination = revise?.at ?? stageId;
+ const reviseReads = revise?.enabled ? (tasks[destination]?.reads ?? []).filter((read) => read.enabled && !read.gate && read.role !== revise.role).length : 0;
+ const sendBack = hosted && revise?.enabled ? {
+  ...plans.sendBack,
+  operations: [...plans.sendBack.operations,
+   { stageId: destination, operationClass: "agent-authoring" as const, quantity: 1, attempts: AGENT_WORK_ATTEMPT_LIMIT },
+   ...(reviseReads === 0 ? [] : [{ stageId: destination, operationClass: "model-review" as const, quantity: reviseReads, attempts: AGENT_WORK_ATTEMPT_LIMIT }])],
+ } : plans.sendBack;
  const accept = hosted && !startsPaid(base) ? { ...base, stages: [stageId], withheld: ["follow-on work whose inputs are resolved after acceptance"] } : base;
  if (!hosted && !startsPaid(accept)) {
   const work = stageId === "cut" || stageId === "sound-edit" ? "the continuity read" : "follow-on work";
   return {
-   starts: { accept: { line: `Accepting may start ${work} with your connected assistant. The studio charges nothing.`, links: [] }, sendBack: null },
-   ceilings: { accept: 0, sendBack: null }, startsPaidWork: { accept: false, sendBack: false },
+   starts: { accept: { line: `Accepting may start ${work} with your connected assistant. The studio charges nothing.`, links: [] },
+    sendBack: revise?.enabled ? { line: "Sending it back starts a new version with your connected assistant. The studio charges nothing.", links: [] } : null },
+   ceilings: { accept: 0, sendBack: revise?.enabled ? 0 : null }, startsPaidWork: { accept: false, sendBack: false },
   };
  }
  const spend = await readStudioProductionSpend(rt.db, address);
- const detail = await studioStageStartsDetailed(rt, address, { accept, sendBack: NO_WORK }, { budgetMicros: spend.budgetMicros, spentMicros: spend.spentMicros });
- if (detail === null) return null;
+ const calculated = await studioStageStartsDetailed(rt, address, { accept, sendBack }, { budgetMicros: spend.budgetMicros, spentMicros: spend.spentMicros });
+ if (calculated === null) return null;
+ const sendBackLine = calculated.starts.sendBack;
+ const detail = {
+  ...calculated, starts: { ...calculated.starts, sendBack: calculated.ceilings.sendBack === "unbounded" ? {
+   line: spend.budgetMicros === null
+    ? "Sending it back starts a new version. Set the Spending limits; the work also waits until a finite price can be confirmed."
+    : "Sending it back starts a new version. The most it can cost is not known in advance. It waits until a finite price can be confirmed.",
+   links: spend.budgetMicros === null ? [{ text: "Spending limits", path: "/account/limits" }] : [],
+  } : sendBackLine === null ? null : { ...sendBackLine, line: sendBackLine.line.replace(STUDIO_PRICE_SCOPE, "This price caps the hosted work this send back starts.") } },
+ };
  if (detail.ceilings.accept === "unbounded") {
   if (spend.budgetMicros === null) {
    const line = "The continuity read and other follow-on work cannot start until a spending limit is set.";
@@ -371,11 +405,11 @@ export async function studioEditorialCandidateStartsDetailed(rt: StudioRuntime, 
   }
   const maximum = Math.max(0, spend.budgetMicros - spend.spentMicros);
   const work = stageId === "cut" || stageId === "sound-edit" ? "the continuity read and other follow-on work" : "follow-on work";
-  const line = `Accepting starts ${work}: at most ${studioExactMoney(maximum)} on the production owner's keys. This price caps the studies and agent reads this acceptance starts.${accept.uncapped.length ? ` ${STUDIO_UNCAPPED_REVIEWS}` : ""}`;
+  const line = `Accepting starts ${work}: at most ${studioExactMoney(maximum)} on the production owner's keys. This price caps the hosted work this acceptance starts.${accept.uncapped.length ? ` ${STUDIO_UNCAPPED_REVIEWS}` : ""}`;
   return { ...detail, starts: { ...detail.starts, accept: { line, links: [] } }, ceilings: { ...detail.ceilings, accept: maximum } };
  }
  const shown = detail.starts.accept;
  return shown === null ? detail : { ...detail, starts: { ...detail.starts, accept: {
-  ...shown, line: shown.line.replace(STUDIO_PRICE_SCOPE, "This price caps the studies and agent reads this acceptance starts."),
+  ...shown, line: shown.line.replace(STUDIO_PRICE_SCOPE, "This price caps the hosted work this acceptance starts."),
  } } };
 }

@@ -20,7 +20,6 @@ import type { BacklotRunState, StationRunState, UnitBeat, UnitRunState } from ".
 import type { StationSlug } from "../../schema.ts";
 import { StateConflict, type Json, type StateDatabase } from "../production-state.ts";
 import { loadHistory } from "../state-history.ts";
-import { canonicalStateJson } from "../state-values.ts";
 import {
  AUDIO_UNIT,
  studioDigest,
@@ -129,7 +128,7 @@ function withDeliverUnit(units: readonly UnitRunState[], outputs: readonly strin
 }
 
 /** The cut manifest a produce lock writes (L33): the edit decision, the cut lock decisions, the masters and every produce unit's bindings. */
-function cutManifestOf(view: LockableView) {
+function cutManifestOf(view: StudioProductionView, evaluation: StudioEvaluation) {
  const cutLockDecisionIds = view.human.evidence
   .filter((item) => item.unitId === CUT_UNIT.id && item.gate === "cut_lock")
   .map((item) => item.evidenceId)
@@ -138,7 +137,7 @@ function cutManifestOf(view: LockableView) {
   .filter((artifact) => artifact.type === "master")
   .map((artifact) => ({ artifactId: artifact.artifactId, digest: artifact.digest }))
   .sort((a, b) => (a.artifactId < b.artifactId ? -1 : a.artifactId > b.artifactId ? 1 : 0));
- const unitBindings = Object.fromEntries(view.evaluation.units.filter((item) => PRODUCE_KINDS.includes(item.unit.kind)).map((item) => [item.unit.id, item.bindings]));
+ const unitBindings = Object.fromEntries(evaluation.units.filter((item) => PRODUCE_KINDS.includes(item.unit.kind)).map((item) => [item.unit.id, item.bindings]));
  return { editDecisionDigest: view.state.artifacts.get("edit-decision")?.digest ?? null, cutLockDecisionIds, masterDigests, unitBindings };
 }
 
@@ -154,15 +153,13 @@ async function lockedManifestOf(db: StateDatabase, address: StudioAddress, head:
  return null;
 }
 
-/** The stored station flag can outlive the cut it locked. Compare its manifest to the current cut and decisions. */
+/** The stored station flag can outlive its manifest. Compare it to every current produce binding. */
 export async function studioProduceLockCurrent(db: StateDatabase, address: StudioAddress, view: StudioProductionView): Promise<boolean> {
- if (view.head === null || view.run?.run.stations.find((station) => station.slug === "produce")?.status !== "locked") return false;
- const manifest = await lockedManifestOf(db, address, view.head);
- if (manifest === null || typeof manifest !== "object" || Array.isArray(manifest) || !Array.isArray(manifest.cutLockDecisionIds)) return false;
- const decisions = view.human.evidence.filter((item) => item.unitId === CUT_UNIT.id && item.gate === "cut_lock")
-  .map((item) => item.evidenceId).sort();
- return manifest.editDecisionDigest === (view.state.artifacts.get("edit-decision")?.digest ?? null)
-  && canonicalStateJson(manifest.cutLockDecisionIds) === canonicalStateJson(decisions);
+ if (view.head === null || view.evaluation === null || view.run?.run.stations.find((station) => station.slug === "produce")?.status !== "locked") return false;
+ const locked = await lockedManifestOf(db, address, view.head);
+ if (locked === null) return false;
+ const manifest = cutManifestOf(view, view.evaluation);
+ return studioDigest(locked) === studioDigest(manifest);
 }
 
 /**
@@ -269,10 +266,11 @@ export async function lockStudioProduce(db: StateDatabase, address: StudioAddres
  const { view, fence } = await captureView(db, address, options.release);
  const intent = view.evaluation.graph.stations.find((station) => station.id === "intent");
  if (intent?.status !== "passed") throw new StudioControllerRefused("produce waits for intent to lock", [`intent is ${intent?.status ?? "absent"}`]);
- const manifest = cutManifestOf(view);
+ const manifest = cutManifestOf(view, view.evaluation);
+ const manifestDigest = studioDigest(manifest);
  if (stationOf(view.run.run, "produce").status === "locked") {
   const locked = await lockedManifestOf(db, address, view.head);
-  if (locked !== null && canonicalStateJson(locked) === canonicalStateJson(manifest)) throw new StateConflict("produce is already locked on this cut manifest");
+  if (locked !== null && studioDigest(locked) === manifestDigest) throw new StateConflict("produce is already locked on this cut manifest");
  }
  const units = view.evaluation.graph.stations.find((station) => station.id === "produce")?.units ?? [];
  if (units.length === 0) throw new StudioControllerRefused("produce has no units to lock", ["the run holds no produce unit"]);
@@ -283,7 +281,6 @@ export async function lockStudioProduce(db: StateDatabase, address: StudioAddres
 
  const at = iso(nowOf(options));
  const run = view.run.run;
- const manifestDigest = studioDigest(manifest);
  const next: BacklotRunState = {
   ...run,
   updatedAt: at,

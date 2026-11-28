@@ -89,14 +89,16 @@ function callRegion(view: StudioStageView, actions: StageScreenActions, hooks: C
         }
         sendBack.disabled = true;
         if (alert !== null) alert.hidden = true;
-        void api.stageCall(view.productionId, view.stage.id, { viewDigest: view.viewDigest, call: "send_back" })
+        void api.stageCall(view.productionId, view.stage.id, { viewDigest: view.viewDigest, call: "send_back", ...(call.startsDigest === undefined ? {} : { startsDigest: call.startsDigest }) })
           .then(() => actions.reload()).catch((error: unknown) => {
             if (error instanceof ApiError && error.code === "note_required") hooks.openComposer(NOTE_REQUIRED);
             else if (alert !== null) { alert.textContent = stageRefusal(error); alert.hidden = false; }
             sendBack.disabled = false;
           });
       });
-      return h("div", { class: "stage-call" }, h("p", { class: "call-question" }, linkedLine(call.line, call.links)), then("You were asked: ", call.question), toolbar(next, sendBack), alert);
+      return h("div", { class: "stage-call" }, h("p", { class: "call-question" }, linkedLine(call.line, call.links)), then("You were asked: ", call.question),
+        call.starts?.sendBack == null ? null : h("p", { class: "call-then", "data-starts": "send-back" }, linkedLine(call.starts.sendBack.line, call.starts.sendBack.links)),
+        toolbar(next, sendBack), alert);
     }
     case "running":
     case "waiting": {
