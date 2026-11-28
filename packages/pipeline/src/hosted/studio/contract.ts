@@ -487,6 +487,8 @@ export interface StudioMediaActionPayload {
   readonly studyAuthorization?: StudioStudyAuthorization;
   /** A paid animatic source: admission holds it unless the board's greenlight stands. Not part of the action's identity. */
   readonly requiresGreenlight?: true;
+  /** A narration line's speaker and the terms it is made under: asked of the rights ledger at admission. */
+  readonly voiceRights?: { readonly speakerId: string; readonly commercial: boolean };
 }
 
 /** Why a paid request was held: a spending reason, or a right the production relies on that no longer covers it (R7). */

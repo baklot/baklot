@@ -7,7 +7,7 @@ import { StateValueIntegrityError } from "../state-values.ts";
 import type { StudioAssetGenerationRequest } from "./asset-generation-request.ts";
 import type { StudioAddress } from "./controller-core.ts";
 import { readStudioProjects, studioPlacementOf } from "./projects.ts";
-import { readStudioRightsRecord, STUDIO_RIGHTS_ELSEWHERE_SENTENCE, STUDIO_RIGHTS_NONE_SENTENCE, StudioRightsHeld, studioRightsCover, studioRightsHold, studioRightsHoldDetail, studioRightsIndexPath, type StudioLayeredRightsRecord, type StudioRightsHold } from "./rights-ledger.ts";
+import { readStudioRightsRecord, STUDIO_RIGHTS_ELSEWHERE_SENTENCE, STUDIO_RIGHTS_HELD_SENTENCE, STUDIO_RIGHTS_NONE_SENTENCE, StudioRightsHeld, studioRightsCover, studioRightsHold, studioRightsHoldDetail, studioRightsIndexPath, type StudioLayeredRightsRecord, type StudioRightsHold } from "./rights-ledger.ts";
 import type { StudioWriteLayer } from "./scope-store.ts";
 
 /** Every record of the given layers with the layer it is recorded at, read inside the caller's transaction. */
@@ -62,6 +62,25 @@ export async function readStudioRightsHold(reader: Pick<StateTransaction, "get">
 
 /** A Shared library make's hold: why, and the sentence the owner reads. */
 export interface StudioAssetRightsRefusal { readonly reason: "rights_missing" | "rights_withdrawn"; readonly detail: string }
+
+/** The voice a narration line is made in, and the terms the use asks for: fixed when the line is queued, asked again at admission. */
+export interface StudioSpeakerVoiceUse { readonly speakerId: string; readonly commercial: boolean }
+
+/**
+ * Whether the rights on record for the speaker's voice cover this line, with the terms the use asks for. A speaker the ledger holds no
+ * voice record of is governed by none (a requirement is never inferred from a missing grant). A speaker it does hold a record of must be
+ * covered for this line: a grant withdrawn, never given for this cue, or given without commercial use when the production is commercial,
+ * holds the line. A listing is a snapshot: whoever spends on it asks again inside the transaction that authorizes the spend.
+ */
+export async function readStudioSpeakerRightsHold(reader: Pick<StateTransaction, "get">, address: StudioAddress, use: StudioSpeakerVoiceUse, lineId: string, at: string): Promise<StudioAssetRightsRefusal | null> {
+ const records = await ledgerRights(reader, address);
+ if (!records.some((record) => record.kind === "voice" && record.subject === use.speakerId)) return null;
+ const coverage = studioRightsCover(records, { kind: "voice", subject: use.speakerId, at, scope: "cue", scopeId: lineId, terms: { commercialUse: use.commercial ? "allowed" : "prohibited" } });
+ if (coverage.covered) return null;
+ return coverage.reason === "rights_withdrawn"
+  ? { reason: "rights_withdrawn", detail: `A grant for this voice was withdrawn. ${STUDIO_RIGHTS_HELD_SENTENCE}` }
+  : { reason: "rights_missing", detail: "The rights on record for this voice do not cover this line, or the use it is made for." };
+}
 
 /** Every grant of the account that names this file, with the project it is recorded at: a file is the same file wherever it is used. */
 async function grantsForFile(reader: Pick<StateTransaction, "get">, accountId: string, projects: StudioProjects, digest: string): Promise<StudioLayeredRightsRecord[]> {

@@ -7,7 +7,10 @@ import type { StudioReviewSource } from "../../../../core/src/studio/review-medi
 import { readStudioArtifact } from "./artifact-store.ts";
 import type { StudioRuntime } from "./contract.ts";
 import type { StudioAddress } from "./controller-core.ts";
-import { STUDIO_KEPT_CUE, STUDIO_KEPT_LINE, studioAudioAnchorUnit, studioAudioFrontStep, studioAudioUnitsOf, type StudioAudioStage, type StudioAudioUnit } from "./production-audio-read.ts";
+import { validateCast } from "../../../../core/src/studio/documents/cast.ts";
+import { studioProductionSpeechDraft, studioProductionVoiceLines, studioUnsupportedVoiceSettings } from "./production-audio.ts";
+import type { StudioBindingState } from "./contract.ts";
+import { STUDIO_AUDIO_STAGES, STUDIO_KEPT_CUE, STUDIO_KEPT_LINE, studioAudioAnchorUnit, studioAudioFrontStep, studioAudioScratchOf, studioAudioUnitsOf, type StudioAudioStage, type StudioAudioUnit } from "./production-audio-read.ts";
 import { UNKNOWN_MAKER } from "./production-stage-support.ts";
 import { StudioReelUnavailable, studioReelPlan, studioReelReviewSource } from "./reels.ts";
 import { studioPlayerMade, type StudioReviewRuntime } from "./review-media.ts";
@@ -16,6 +19,7 @@ import { generationNames, studioNothingMade, type StudioBlock, type StudioStageM
 import type { StudioStageContext, StudioStartsItem } from "./stages/generic.ts";
 import { measurementReason } from "./check-words.ts";
 import { readStudioProductionView } from "./controller.ts";
+import { loadStudioStageRegistry } from "./stage-registry.ts";
 import { readStudioProductionChecks, type StudioShotCheck } from "./production-checks.ts";
 
 const TRACK: Readonly<Record<StudioAudioStage, { readonly id: string; readonly title: string }>> = {
@@ -60,6 +64,22 @@ export function studioHeardBackWords(unit: StudioAudioUnit, checks: readonly Stu
   return reasons === "" ? "Not every word was heard back" : reasons;
 }
 
+/** What the cast voice's settings that the speech route refuses say before a Send back: each line, each setting named, and that the line will hold. Null when none. */
+export function studioVoiceSettingWarning(state: StudioBindingState): string | null {
+  if (!state.plan.ok) return null;
+  const castContent = state.artifacts.get("cast")?.content;
+  const cast = castContent === undefined || castContent === null ? null : validateCast(castContent);
+  if (cast === null || !cast.valid) return null;
+  const found: string[] = [];
+  studioProductionVoiceLines(state.plan.plan).forEach((line, index) => {
+    const drafted = studioProductionSpeechDraft(line, cast.value);
+    if (drafted.kind !== "ready") return;
+    const names = studioUnsupportedVoiceSettings(drafted.draft.voice.provider, drafted.draft.settings);
+    if (names.length > 0) found.push(`Line ${index + 1}: ${names.join(", ")}`);
+  });
+  return found.length === 0 ? null : `This voice setting is not supported by the route and will hold the line when it is made again (${found.join("; ")}). Change the cast voice's settings first.`;
+}
+
 export async function studioAudioStageMade(ctx: StudioStageContext, stage: StudioAudioStage): Promise<StudioStageMade> {
   const view = await readStudioProductionView(ctx.rt.db, ctx.address, ctx.reads.release);
   const listed = studioAudioUnitsOf(view.state, stage);
@@ -74,7 +94,8 @@ export async function studioAudioStageMade(ctx: StudioStageContext, stage: Studi
     return [unit.label, unit.text, state];
   }));
   const head = stage === "voice" ? ["Line", "What is said", "Heard back", "State"] : stage === "score" ? ["Cue", "From", "To", "State"] : ["Scene", "What it sounds like", "State"];
-  const blocks: StudioBlock[] = [{ type: "table", head, rows }];
+  const warning = stage === "voice" ? studioVoiceSettingWarning(view.state) : null;
+  const blocks: StudioBlock[] = [...(warning === null ? [] : [{ type: "read" as const, text: warning }]), { type: "table", head, rows }];
   const media = "media" in ctx.rt && ctx.rt.media;
   if (ctx.primary === null || !media) return { kind: "table", madeBy, blocks: [{ type: "read", text: AUDIO_BEING_MADE }, ...blocks] };
   const last = ctx.primary.revision.revision;
@@ -104,19 +125,50 @@ export async function studioAudioNotedUnits(ctx: Pick<StudioStageContext, "rt" |
   return units.filter((unit) => keys.has(unit.key));
 }
 
+/** What the stage hooks read of their stage: the runtime, the production and the release the pages are read under. */
+type AudioCallContext = Pick<StudioStageContext, "rt" | "address" | "reads">;
+
+const CLASS_OF: Readonly<Record<StudioAudioStage, "final-voice" | "score" | "sound-effect">> = { voice: "final-voice", score: "score", sound: "sound-effect" };
+
 /**
  * What the call starts, as the cost-ceiling enumerator prices it: Accept starts nothing; Send back remakes the noted units, one try each.
  * Each unit is one admitted operation, and admission refuses an operation above its class cap, so the ceiling's quantity is the count of
  * operations (one per unit), never the characters or seconds the vendor bills by: those set the quote under the cap, not the bound over it.
  */
-export async function studioAudioStartItems(ctx: StudioStageContext, stage: StudioAudioStage, call: "accept" | "send_back" | "choose"): Promise<readonly StudioStartsItem[]> {
+export async function studioAudioStartItems(ctx: AudioCallContext, stage: StudioAudioStage, call: "accept" | "send_back" | "choose"): Promise<readonly StudioStartsItem[]> {
   if (call !== "send_back") return [];
   const state = (await readStudioProductionView(ctx.rt.db, ctx.address, ctx.reads.release)).state;
   const listed = studioAudioUnitsOf(state, stage);
   if (listed.kind !== "ready" || !state.plan.ok) return [];
   const noted = await studioAudioNotedUnits(ctx, stage, listed.units, state.plan.plan);
-  const operationClass = stage === "voice" ? "final-voice" : stage === "score" ? "score" : "sound-effect";
-  return noted.map((): StudioStartsItem => ({ stageId: stage, operationClass, quantity: 1, attempts: 1 }));
+  return noted.map((): StudioStartsItem => ({ stageId: stage, operationClass: CLASS_OF[stage], quantity: 1, attempts: 1 }));
+}
+
+/**
+ * Everything a call on a stage starts of Narration, Music and Sound effects, for the one enumerator the price line is printed from:
+ * a Send back on an audio stage remakes its noted units, and an Accept of an input stage lets the stages that wait for it make every unit
+ * they have no current take of (the animatic's own take, kept at no cost, starts nothing). One operation for each unit, one try each. With no
+ * media runtime the driver makes none of it, so nothing is priced.
+ */
+export async function studioAudioCallItems(ctx: AudioCallContext, stageId: string, call: "accept" | "send_back"): Promise<readonly StudioStartsItem[]> {
+  if (ctx.rt.media === undefined) return [];
+  const own = STUDIO_AUDIO_STAGES.find((stage) => stage === stageId);
+  if (own !== undefined) return studioAudioStartItems(ctx, own, call);
+  if (call !== "accept") return [];
+  const registry = loadStudioStageRegistry();
+  const waiting = STUDIO_AUDIO_STAGES.filter((stage) => (registry.byId[stage].inputs as readonly string[]).includes(stageId));
+  if (waiting.length === 0) return [];
+  const state = (await readStudioProductionView(ctx.rt.db, ctx.address, ctx.reads.release)).state;
+  if (!state.plan.ok) return [];
+  const items: StudioStartsItem[] = [];
+  for (const stage of waiting) {
+    const listed = studioAudioUnitsOf(state, stage);
+    if (listed.kind !== "ready") continue;
+    for (const unit of listed.units) {
+      if (!unit.current && studioAudioScratchOf(state, unit, listed.units) === null) items.push({ stageId: stage, operationClass: CLASS_OF[stage], quantity: 1, attempts: 1 });
+    }
+  }
+  return items;
 }
 
 /** The review source of one version of a stage's audio reel, or null while its media or its inputs are not the current ones. */

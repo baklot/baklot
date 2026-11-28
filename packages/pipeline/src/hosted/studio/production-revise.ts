@@ -15,7 +15,7 @@ import type { StudioRuntime } from "./contract.ts";
 import type { StudioAddress } from "./controller-core.ts";
 import { readStudioProductionView } from "./controller.ts";
 import { studioActAnchorShot } from "./production-authority.ts";
-import { studioAudioUnitsOf, type StudioAudioStage, type StudioAudioUnit } from "./production-audio-read.ts";
+import { readStudioAudioOwed, studioAudioUnitsOf, type StudioAudioStage, type StudioAudioUnit } from "./production-audio-read.ts";
 import type { StudioProductionRead } from "./production-read.ts";
 import { readStageCalls, readStageNotes } from "./stage-calls.ts";
 
@@ -64,11 +64,18 @@ export async function studioProductionRevise(rt: StudioRuntime, address: StudioA
     ? picture.ok ? { ok: true, keys: [picture.shotId] } : picture
     : listed.kind === "ready" ? studioAudioReviseUnits(request.generation.unit, listed.units) : { ok: false, reason: listed.reason };
   if (!checked.ok) throw new StateConflict(checked.reason);
+  // An agent turns the person's notes into a request. It may word the change and name the guarantees, never widen the Send back: a unit the
+  // newest Send back did not note is refused here, and the driver makes only noted units whatever a stored request names.
+  const noted: ReadonlySet<string> | null = listed === null
+    ? await studioNotedShots(rt, address, stage, shotIds)
+    : listed.kind === "ready" && view.state.plan.ok ? new Set((await readStudioAudioOwed(rt.db, address, stage as StudioAudioStage, listed.units, view.state.plan.plan))?.units.keys() ?? []) : null;
+  const outside = noted === null ? checked.keys : checked.keys.filter((key) => !noted.has(key));
+  if (outside.length > 0) throw new StateConflict(noted === null || noted.size === 0 ? "Nothing was sent back to ask this of." : `${outside.join(", ")} ${outside.length === 1 ? "was" : "were"} not named by the Send back.`);
   await rt.production?.afterAct(rt, address, { kind: "agent_request", stageId: stage, candidateId: request.candidateId });
 }
 
 /** What a unit is asked for again with: the words, and when the ask was made. */
-export interface StudioRevisedUnit { readonly steering: string; readonly at: number; readonly requirements: readonly string[] }
+export interface StudioRevisedUnit { readonly steering: string; readonly at: number; readonly requirements: readonly string[]; /** The agent request the ask is answering, or null for a person's note alone. */ readonly candidateId: string | null }
 
 async function currentRequest(rt: StudioRuntime, address: StudioAddress, stage: StudioReviseStage): Promise<StudioAgentCandidate | null> {
   const rawHead = await rt.db.get<unknown>(agentCandidateHeadPath(address, stage));
@@ -94,7 +101,7 @@ export async function readStudioRequestedUnits(rt: StudioRuntime, address: Studi
   if (keys === null) return null;
   const asked = new Map<string, StudioRevisedUnit>();
   const requirements = candidate.generation.requirements.map((item) => item.guarantee);
-  for (const key of keys) asked.set(key, { steering: candidate.generation.steeringNote, at, requirements });
+  for (const key of keys) asked.set(key, { steering: candidate.generation.steeringNote, at, requirements, candidateId: candidate.candidateId });
   return asked;
 }
 
@@ -104,6 +111,24 @@ const STEERING_LINES = 8;
 /** A note's words as the lines a take is steered by, each within the bound a request line has. */
 export function studioSteeringLines(words: string): readonly string[] {
   return words.split("\n").map((line) => line.trim().slice(0, STEERING_LINE)).filter((line) => line !== "").slice(0, STEERING_LINES);
+}
+
+/** The shots the notes of a Send back are pinned to, with the notes' words. A note pinned to no shot names none. */
+async function notedShotBodies(rt: StudioRuntime, address: StudioAddress, stage: StudioReviseStage, noteIds: readonly string[], shotIds: readonly string[]): Promise<Map<string, string[]>> {
+  const bodies = new Map<string, string[]>();
+  for (const { note, withdrawal } of await readStageNotes(rt.db, address, stage)) {
+    if (!noteIds.includes(note.id) || withdrawal !== null || note.anchor === null) continue;
+    const shotId = studioActAnchorShot(note.anchor);
+    if (shotId !== null && shotIds.includes(shotId)) bodies.set(shotId, [...(bodies.get(shotId) ?? []), note.body]);
+  }
+  return bodies;
+}
+
+/** The shots the newest Send back of Takes or Shot review names, or null when the newest call is not a Send back. */
+async function studioNotedShots(rt: StudioRuntime, address: StudioAddress, stage: StudioReviseStage, shotIds: readonly string[]): Promise<ReadonlySet<string> | null> {
+  const last = (await readStageCalls(rt.db, address, stage)).at(-1);
+  if (last === undefined || last.call !== "send_back") return null;
+  return new Set((await notedShotBodies(rt, address, stage, last.noteIds, shotIds)).keys());
 }
 
 /**
@@ -118,12 +143,7 @@ export async function readStudioTakeAsks(rt: StudioRuntime, address: StudioAddre
     const last = (await readStageCalls(rt.db, address, stage)).at(-1);
     if (last === undefined || last.call !== "send_back") continue;
     const at = Date.parse(last.createdAt);
-    const bodies = new Map<string, string[]>();
-    for (const { note, withdrawal } of await readStageNotes(rt.db, address, stage)) {
-      if (!last.noteIds.includes(note.id) || withdrawal !== null || note.anchor === null) continue;
-      const shotId = studioActAnchorShot(note.anchor);
-      if (shotId !== null && shotIds.includes(shotId)) bodies.set(shotId, [...(bodies.get(shotId) ?? []), note.body]);
-    }
+    const bodies = await notedShotBodies(rt, address, stage, last.noteIds, shotIds);
     const requested = await readStudioRequestedUnits(rt, address, stage, (unit) => {
       const named = studioPictureReviseShot(unit, shotIds);
       return named.ok ? [named.shotId] : null;
@@ -135,7 +155,7 @@ export async function readStudioTakeAsks(rt: StudioRuntime, address: StudioAddre
       const made = await readStudioArtifact(rt.db, { ...address, artifactId: item.take.artifactId });
       if (made !== null && Date.parse(made.revision.createdAt) >= at) continue;
       const previous = asks.get(shotId);
-      if (previous === undefined || previous.at < at) asks.set(shotId, { steering, at, requirements: requested?.get(shotId)?.requirements ?? [] });
+      if (previous === undefined || previous.at < at) asks.set(shotId, { steering, at, requirements: requested?.get(shotId)?.requirements ?? [], candidateId: requested?.get(shotId)?.candidateId ?? null });
     }
   }
   return asks;

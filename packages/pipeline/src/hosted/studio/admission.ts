@@ -36,7 +36,7 @@ import { studioClassHold } from "./class-holds.ts";
 import { studioRequestShape, type StudioRequestShapeResult } from "./request-shape.ts";
 import { isStudioChecks, isStudioLibrary, STUDIO_LIBRARY_PRODUCTION_ID } from "./library.ts";
 import { StudioCallBudgetExceeded, studioCallBudgetRoom } from "./call-budget.ts";
-import { readStudioAssetRightsHold, readStudioRightsHold, studioClassExercisesRights } from "./production-rights.ts";
+import { readStudioAssetRightsHold, readStudioRightsHold, readStudioSpeakerRightsHold, studioClassExercisesRights, type StudioSpeakerVoiceUse } from "./production-rights.ts";
 import { readStudioAssetGenerationRequest } from "./asset-generation-request.ts";
 import { StudioRightsHeld, studioRightsHoldDetail } from "./rights-ledger.ts";
 
@@ -563,7 +563,13 @@ async function rightsHoldOf(reader: Pick<StateTransaction, "get">, address: Stud
  }
  if (stationId === null || stationId === undefined) return null;
  const hold = await readStudioRightsHold(reader, address, at);
- return hold === null ? null : { reason: hold.reason, detail: studioRightsHoldDetail(hold) };
+ if (hold !== null) return { reason: hold.reason, detail: studioRightsHoldDetail(hold) };
+ // A narration line is also covered for its speaker: the voice it is made in, under the terms it asks for.
+ const media = typeof payload === "object" && payload !== null ? payload as { readonly unit?: { readonly kind?: unknown; readonly id?: unknown }; readonly voiceRights?: StudioSpeakerVoiceUse } : null;
+ if (operationClass === "final-voice" && media?.voiceRights !== undefined && media.unit?.kind === "narration" && typeof media.unit.id === "string") {
+  return readStudioSpeakerRightsHold(reader, address, media.voiceRights, media.unit.id, at);
+ }
+ return null;
 }
 
 /** Prepares and prices the eligible models, then binds the selected request and its exact quote. */

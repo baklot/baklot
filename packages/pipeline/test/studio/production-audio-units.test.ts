@@ -12,8 +12,10 @@ import { readStudioTakeAsks, studioAudioReviseUnits, studioPictureReviseShot, st
 import { readStudioProductionView } from "../../src/hosted/studio/controller.ts";
 import { studioStageCallPath } from "../../src/hosted/studio/stage-calls.ts";
 import { ACCOUNT, ADDRESS } from "./fixtures/produce-flow.ts";
-import { DEPS, acceptedWorld, sendBackStage, takesMade } from "./fixtures/l-prod-world.ts";
-import { acceptAudioInputs, audioWorld, sendBackAudioStage } from "./fixtures/l-prod-audio-world.ts";
+import { DEPS, WORK, acceptedWorld, sendBackStage, takesMade } from "./fixtures/l-prod-world.ts";
+import { acceptAudioInputs, audioWorld, finishMediaAction, mediaPayloadOf, sendBackAudioStage } from "./fixtures/l-prod-audio-world.ts";
+import { stepStudioAudio } from "../../src/hosted/studio/production-audio-work.ts";
+import { advanceStudioProduction } from "../../src/hosted/studio/production-work.ts";
 
 const plan = { fps: 24, shots: [{ id: "A", sceneId: "s1" }, { id: "B", sceneId: "s2" }] } as unknown as ProductionPlanV3;
 const unit = (patch: Partial<StudioAudioUnit>): StudioAudioUnit => ({
@@ -137,9 +139,44 @@ describe("a request on the production", () => {
     const request = (unit: string) => ({ stageId: "voice", candidateId: `cand_${"a".repeat(32)}`, generation: { unit, steeringNote: "Slower.", requirements: [] }, noteIds: [] });
     await expect(studioProductionRevise(rt, ADDRESS, request("line/l9"))).rejects.toThrow("not something this stage makes");
     await expect(studioProductionRevise(rt, ADDRESS, { ...request("line/l1"), stageId: "sources" })).rejects.toThrow("makes nothing from a request");
+    // Nothing was sent back yet: an agent has nothing to answer.
+    await expect(studioProductionRevise(rt, ADDRESS, request("line/l1"))).rejects.toThrow("Nothing was sent back");
     expect(acts).toEqual([]);
+    await sendBackAudioStage(world, "voice", [null], "Slower.");
     await studioProductionRevise(rt, ADDRESS, request("line/l1"));
     expect(acts).toEqual([{ kind: "agent_request", stageId: "voice", candidateId: `cand_${"a".repeat(32)}` }]);
+  });
+
+  test("a request cannot widen the Send back: a shot no note names is refused, and the shots a note names are not", async () => {
+    const world = await acceptedWorld();
+    await takesMade(world, DEPS);
+    await sendBackStage(world.db, "takes", ["SH02"], world.release);
+    const acts: unknown[] = [];
+    const rt = { ...world.rt, production: { afterAct: async (_rt: unknown, _address: unknown, act: unknown) => { acts.push(act); return { enqueued: [], opened: [], held: [] }; } } };
+    const request = (unit: string) => ({ stageId: "takes", candidateId: `cand_${"c".repeat(32)}`, generation: { unit, steeringNote: "Closer.", requirements: [] }, noteIds: [] });
+    await expect(studioProductionRevise(rt, ADDRESS, request("shot/SH01"))).rejects.toThrow("SH01 was not named by the Send back");
+    expect(acts).toEqual([]);
+    await studioProductionRevise(rt, ADDRESS, request("shot/SH02"));
+    expect(acts).toHaveLength(1);
+  });
+
+  test("the driver makes nothing for a stored request when no Send back names the unit", async () => {
+    const world = await audioWorld();
+    await acceptAudioInputs(world);
+    const stepped = await advanceStudioProduction(world.rt, ADDRESS, WORK, DEPS);
+    await finishMediaAction(world, stepped.enqueued[0]!);
+    const read = await readStudioProductionRead(world.rt, ADDRESS, { release: world.release, agentGrants: [] });
+    const asked = { units: new Map([["line/l1", "Warmer."]]), at: Date.now() + 3_600_000 };
+    const ctx = { rt: { ...world.rt, media: world.rt.media ?? ({} as never) }, address: ADDRESS, read, epoch: null, accepted: async () => true, hold: () => undefined, requested: async (stage: string) => stage === "voice" ? asked : null };
+    const voiceJobs = async (ids: readonly string[]) => (await Promise.all(ids.map((id) => mediaPayloadOf(world, id)))).filter((payload) => payload.operationClass === "final-voice");
+    const first = (await stepStudioAudio(ctx)).enqueued;
+    expect(await voiceJobs(first)).toEqual([]);
+    // Any other stage's job the call queued is finished, so nothing is outstanding when the Send back is pressed.
+    for (const id of first) await finishMediaAction(world, id);
+    // The same stored request, with a Send back that names the line: made.
+    await sendBackAudioStage(world, "voice", [null], "Warmer.");
+    const again = await readStudioProductionRead(world.rt, ADDRESS, { release: world.release, agentGrants: [] });
+    expect(await voiceJobs((await stepStudioAudio({ ...ctx, read: again })).enqueued)).toHaveLength(1);
   });
 
   test("a Send back on Takes asks a take of each shot a note is pinned to, and none of the others", async () => {

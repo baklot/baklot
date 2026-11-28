@@ -385,14 +385,15 @@ function nextTake(ctx: Context, read: StudioProductionRead, item: StudioProducti
 }
 
 /**
- * Step 4b: a loop of a take a request asked for. The loop is free to make, so it is made on the act that carries the request and not on
- * every finished piece of work: a loop whose seam jumps leaves no record, and a later wake does not try it again.
+ * Step 4b: a loop of a take a request asked for. The loop is free to make, so it is made on the act that carries that request (the
+ * `agent_request` act of its own candidate) and on no other: a finished piece of work, a person's call or another request wakes the
+ * driver without asking this one again, so a loop whose seam jumps is answered once, held for a person, and not measured again.
  */
 async function stepLoops(ctx: Context, read: StudioProductionRead): Promise<boolean> {
-  if (ctx.act.kind === "work_finished" || ctx.rt.tools === undefined || ctx.rt.media === undefined) return false;
+  if (ctx.act.kind !== "agent_request" || ctx.rt.tools === undefined || ctx.rt.media === undefined) return false;
   const asks = await readStudioTakeAsks(ctx.rt, ctx.address, read);
   for (const [shotId, ask] of asks) {
-    if (!ask.requirements.includes(STUDIO_LOOP_GUARANTEE)) continue;
+    if (!ask.requirements.includes(STUDIO_LOOP_GUARANTEE) || ask.candidateId !== ctx.act.candidateId) continue;
     const made = await publishStudioLoop(ctx.rt, ctx.address, read, shotId, ctx.epoch);
     if (made.kind === "refused") {
       hold(ctx, shotUnit(shotId).id, "decision_required", made.line);

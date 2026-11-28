@@ -1,6 +1,7 @@
 import { describe, expect, test } from "bun:test";
 import type { StudioPerson } from "../../src/hosted/studio/contract.ts";
 import { loadStudioBindingState } from "../../src/hosted/studio/controller.ts";
+import { studioUnsupportedVoiceSettings } from "../../src/hosted/studio/production-audio.ts";
 import { studioHeardBackWords, studioMinutesSeconds } from "../../src/hosted/studio/production-audio-stage.ts";
 import { advanceStudioProduction } from "../../src/hosted/studio/production-work.ts";
 import { loadStudioStageRegistry } from "../../src/hosted/studio/stage-registry.ts";
@@ -107,5 +108,34 @@ describe("P5: what a Send back starts is priced from the units it would remake",
     await noteAudioStage(world, "sound", null, "Softer.");
     expect(await starts(world, "score", "send_back")).toEqual([{ stageId: "score", operationClass: "score", quantity: 1, attempts: 1 }]);
     expect(await starts(world, "sound", "send_back")).toEqual([{ stageId: "sound", operationClass: "sound-effect", quantity: 1, attempts: 1 }]);
+  });
+});
+
+describe("P5: a voice setting the route does not take is said before it holds a line", () => {
+  const blocksOf = async (world: World) => {
+    const made = await STUDIO_STAGE_MODULES.voice.made(await contextOf(world, "voice"));
+    if (made.kind !== "table") throw new Error(`the stage made ${made.kind}`);
+    return made.blocks;
+  };
+
+  test("the page names the setting and the line, and says the line will hold", async () => {
+    const world = await audioWorld({ voiceSettings: { stability: 0.5, use_speaker_boost: true } });
+    const warning = (await blocksOf(world)).find((block) => block.type === "read" && block.text.includes("not supported by the route"));
+    const text = warning !== undefined && warning.type === "read" ? warning.text : "";
+    expect(text).toContain("will hold the line");
+    expect(text).toContain("Line 1: stability)");
+    expect(text).not.toContain("use_speaker_boost");
+  });
+
+  test("a setting the route takes says nothing", async () => {
+    const world = await audioWorld();
+    expect((await blocksOf(world)).some((block) => block.type === "read" && block.text.includes("not supported by the route"))).toBe(false);
+  });
+
+  test("each route names its own refusals", () => {
+    expect(studioUnsupportedVoiceSettings("elevenLabs", { stability: 0.5, use_speaker_boost: true, clone_strength: 0.4 })).toEqual(["stability"]);
+    expect(studioUnsupportedVoiceSettings("elevenLabs", { clone_strength: 7 })).toEqual(["clone_strength"]);
+    expect(studioUnsupportedVoiceSettings("atlasCloud", { stability: 0.5, apply_text_normalization: "on", style: 1 })).toEqual(["style"]);
+    expect(studioUnsupportedVoiceSettings("elevenLabs", null)).toEqual([]);
   });
 });

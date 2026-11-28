@@ -1,5 +1,9 @@
 import type { ProductionPlanV3 } from "../../../../core/src/production-plan-v3.ts";
 import type { Cast } from "../../../../core/src/studio/documents/cast.ts";
+import { atlasRequestShape } from "../../../../core/src/atlas-request-shape.ts";
+import { elevenLabsRequestShape } from "../../../../core/src/elevenlabs-request-shape.ts";
+import { validateScript } from "../../../../core/src/studio/documents/script.ts";
+import type { StudioBindingState } from "./contract.ts";
 import type { Json } from "../production-state.ts";
 
 /** A line is identified by its authored id, not its position in an audio track. */
@@ -24,6 +28,27 @@ export interface StudioProductionMusicCue {
 export interface StudioAnimaticHoldTiming {
  readonly animatic: { readonly artifactId: string; readonly revision: number; readonly digest: string };
  readonly framesByHoldId: Readonly<Record<string, number>>;
+}
+
+/**
+ * The animatic's hold positions, for the music cues the policy breaks at a hold: a script hold follows its line, so it begins where the
+ * animatic measured that line to end. The positions are those of the current animatic revision, which the timing names, and null when
+ * there is no current animatic evidence or no script to name the holds.
+ */
+export function studioAnimaticHoldTiming(state: StudioBindingState): StudioAnimaticHoldTiming | null {
+  const animatic = state.artifacts.get("animatic");
+  const evidence = animatic?.animatic;
+  const content = state.artifacts.get("script")?.content;
+  if (animatic === undefined || evidence === undefined || content === undefined || content === null) return null;
+  const script = validateScript(content);
+  if (!script.valid) return null;
+  const frames: Record<string, number> = {};
+  for (const line of script.value.lines) {
+    if (line.hold === undefined) continue;
+    const measured = evidence.measurement.lines.find((entry) => entry.lineId === line.id);
+    if (measured !== undefined) frames[line.hold.id] = measured.endFrame;
+  }
+  return { animatic: { artifactId: "animatic", revision: animatic.revision, digest: animatic.digest }, framesByHoldId: frames };
 }
 
 export type StudioProductionScorePlan =
@@ -130,6 +155,24 @@ export function studioProductionSpeechDraft(line: StudioProductionVoiceLine, cas
  if (voice === null || !voice.provider || !voice.id) return { kind: "held", reason: "rights_missing", detail: "This speaker has no voice on record." };
  if (voice.provider !== "elevenLabs" && voice.provider !== "atlasCloud") return { kind: "held", reason: "route_unavailable", detail: "This speaker's voice provider has no speech route." };
  return { kind: "ready", draft: { kind: "speech", text: line.text, voice: { provider: voice.provider, id: voice.id }, languageCode: line.languageCode, settings: voice.settings as Json | null } };
+}
+
+/**
+ * The cast voice's settings the speech route would refuse, named. A setting the route does not take (or takes with a value it does not)
+ * holds the line at admission with nothing sent, so the page names it before a Send back asks for the line again.
+ */
+export function studioUnsupportedVoiceSettings(provider: string, settings: unknown): readonly string[] {
+ if (settings === null || typeof settings !== "object" || Array.isArray(settings)) return [];
+ const voice = { provider, id: "voice" };
+ return Object.entries(settings).flatMap(([name, value]) => {
+  const one = { [name]: value };
+  const refused = provider === "elevenLabs"
+   ? !elevenLabsRequestShape({ model: "eleven_v4", operationClass: "final-voice" }, { kind: "speech", voice, settings: one }).usable
+   : provider === "atlasCloud"
+    ? !atlasRequestShape({ model: "elevenlabs/v3/text-to-speech", operationClass: "final-voice" }, { kind: "speech", text: "x", voice: { provider: "atlasCloud", id: "voice" }, languageCode: null, settings: one } as never).usable
+    : false;
+  return refused ? [name] : [];
+ });
 }
 
 /** Authored hold ids require measured positions from the matching animatic; they are not shot ids. */

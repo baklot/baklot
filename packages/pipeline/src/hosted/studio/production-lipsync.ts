@@ -9,12 +9,14 @@ import type { StatusReasonCode } from "../../../../core/src/studio/common.ts";
 import { StateConflict } from "../production-state.ts";
 import { StudioAdmissionHeld } from "./admission.ts";
 import { readStudioArtifact } from "./artifact-store.ts";
-import type { StudioArtifactSnapshot, StudioInputRef, StudioRuntime } from "./contract.ts";
+import { AUDIO_UNIT, type StudioArtifactSnapshot, type StudioInputRef, type StudioRuntime } from "./contract.ts";
 import { StudioControllerRefused, type StudioAddress } from "./controller-core.ts";
+import { unitViewOf } from "./controller.ts";
 import { graphStateOf } from "./evaluation.ts";
 import { studioArtifactInputDigest } from "./graph.ts";
 import { enqueueStudioMediaJob, type StudioMediaJobInput } from "./media-jobs.ts";
 import { studioAudioUnitsOf, readStudioMediaStep } from "./production-audio-read.ts";
+import { studioLipSyncInputDigest } from "./production-lipsync-binding.ts";
 import type { StudioProductionRead, StudioProductionShotRead } from "./production-read.ts";
 import { takeNumberOf } from "./production-stage-support.ts";
 
@@ -47,9 +49,29 @@ async function needOf(rt: StudioRuntime, address: StudioAddress, read: StudioPro
   if (take === undefined) return null;
   const made = await readStudioArtifact(rt.db, { ...address, artifactId: take.artifactId });
   if (made?.revision.inputs?.some((input) => input.artifactId.startsWith("voice-take/")) === true) return null;
+  const evaluation = read.view.evaluation;
+  const checked = evaluation !== null && unitViewOf(evaluation.graph, AUDIO_UNIT.id)?.gates.find((gate) => gate.id === "technical")?.status === "passed";
+  return studioLipSyncReadiness({ take, unit, inputAudioDigest: audio.inputAudioDigest, audioChecksPassed: checked });
+}
+
+export const STUDIO_LIPSYNC_WAITS_FOR_CHECKS = "The audio checks have not passed on the voice yet, so it is not joined to the take. Nothing is spent until they have.";
+
+/**
+ * What a shot that speaks a recorded line needs now. The voice is joined to the take only once the line has a current voice take, the shot
+ * list names that very file, and the audio checks (which hear the take back and compare its words with the line) have passed on it: a
+ * paid make does not run on a voice nobody has checked.
+ */
+export function studioLipSyncReadiness(input: {
+  readonly take: StudioArtifactSnapshot;
+  readonly unit: { readonly key: string; readonly take: StudioArtifactSnapshot | null; readonly current: boolean };
+  readonly inputAudioDigest: string | null;
+  readonly audioChecksPassed: boolean;
+}): StudioLipSyncNeed {
+  const { unit } = input;
   if (unit.take === null || !unit.current) return { kind: "held", reason: "not_started", detail: "The line this shot speaks has no current voice take yet." };
-  if (audio.inputAudioDigest !== unit.take.digest) return { kind: "held", reason: "decision_required", detail: "The shot list names a different voice file than the line's current voice take." };
-  return { kind: "due", take, voice: unit.take, lineId: unit.key.slice("line/".length) };
+  if (input.inputAudioDigest !== unit.take.digest) return { kind: "held", reason: "decision_required", detail: "The shot list names a different voice file than the line's current voice take." };
+  if (!input.audioChecksPassed) return { kind: "held", reason: "not_started", detail: STUDIO_LIPSYNC_WAITS_FOR_CHECKS };
+  return { kind: "due", take: input.take, voice: unit.take, lineId: unit.key.slice("line/".length) };
 }
 
 export interface StudioLipSyncContext {
@@ -95,12 +117,16 @@ export async function stepStudioLipSync(ctx: StudioLipSyncContext, needs: Readon
       ctx.hold(unit, "binding_unavailable", bound.reasons.join("; "));
       continue;
     }
+    const joined = [
+      { artifactId: need.take.artifactId, revision: need.take.revision, digest: need.take.digest },
+      { artifactId: need.voice.artifactId, revision: need.voice.revision, digest: need.voice.digest },
+    ];
     const input: StudioMediaJobInput = {
       operationClass: "lip-sync", unit: step.unit, stationId: "takes", scope: null, draft: { kind: "lip_sync", video, audio }, technique: "speak-a-line", pin: null,
-      attempt: step.attempt, plannedInputDigest: bound.digest,
+      attempt: step.attempt, plannedInputDigest: studioLipSyncInputDigest(bound.digest, joined),
       result: {
         artifactId, type: "take", summary: `${shotId}, moved to the line's voice`,
-        inputs: [{ artifactId: need.take.artifactId, revision: need.take.revision, digest: need.take.digest }, { artifactId: need.voice.artifactId, revision: need.voice.revision, digest: need.voice.digest }],
+        inputs: joined,
       },
     };
     try {

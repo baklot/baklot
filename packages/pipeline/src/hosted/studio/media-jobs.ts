@@ -39,6 +39,7 @@ import { loadStudioBindingState, readStudioProductionView } from "./controller.t
 import { graphStateOf } from "./evaluation.ts";
 import { studioMediaStep as mediaStep } from "./media-step.ts";
 import { studioArtifactInputDigest } from "./graph.ts";
+import { studioLipSyncBinding } from "./production-lipsync-binding.ts";
 import { isStudioState, STUDIO_MEDIA_ACTION_FORMAT, STUDIO_MEDIA_ACTION_KIND } from "./kind.ts";
 import { isStudioLibrary, STUDIO_LIBRARY_PRODUCTION_ID } from "./library.ts";
 import { StudioRightsHeld } from "./rights-ledger.ts";
@@ -170,6 +171,7 @@ const jobSchema = z.object({
  studyAuthorization: studyAuthorizationSchema.optional(),
  plannedInputDigest: digestSchema.optional(),
  requiresGreenlight: z.literal(true).optional(),
+ voiceRights: z.object({ speakerId: nonempty(200), commercial: z.boolean() }).strict().optional(),
 }).strict();
 
 /** Library results live under their layer; production results keep their requested artifact id. */
@@ -268,6 +270,12 @@ async function graphBinding(db: StateDatabase, address: StudioAddress, operation
   ? studioArtifactInputDigest(graphStateOf((await readStudioProductionView(db, address, null)).state), result.artifactId)
   : studioArtifactInputDigest(await loadStudioBindingState(db, address), result.artifactId);
  if (!binding.ok) throw new StudioAdmissionHeld("prohibition", audio ? "The inputs of this result are unavailable. Nothing was sent or reserved." : "The animatic inputs are unavailable. Nothing was sent or reserved.");
+ if (lipSync) {
+  // A lip sync is bound to the video and the voice it joins as well as to the take's own graph inputs.
+  const joined = await studioLipSyncBinding(db, address, binding.digest, result);
+  if ("refusal" in joined) throw new StudioAdmissionHeld("prohibition", joined.refusal);
+  return { digest: joined.digest, inputs: result.inputs };
+ }
  return { digest: binding.digest, inputs: audio ? result.inputs : [] };
 }
 

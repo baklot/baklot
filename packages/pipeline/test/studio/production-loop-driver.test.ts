@@ -92,6 +92,24 @@ describe("P7: the driver answers a request that a shot loops", () => {
     expect(await readStudioArtifact(world.db, { ...ADDRESS, artifactId: "take/SH02/2" })).toBeNull();
   }, 60_000);
 
+  test("no other act asks a loop again: a person's call, finished work and another request leave a request's loop alone", async () => {
+    const seam = Array<number>(228).fill(4);
+    seam[227] = 40;
+    const { rt, jobs, world } = await loopAsked(seam);
+    const others = [
+      { kind: "stage_call", stageId: "takes", callId: "call_takes_back" },
+      { kind: "work_finished" },
+      { kind: "agent_request", stageId: "takes", candidateId: `cand_${"b".repeat(32)}` },
+    ] as const;
+    for (const act of others) await advanceStudioProduction(rt, ADDRESS, act, DEPS);
+    expect(jobs).toEqual([]);
+    expect(await readStudioArtifact(world.db, { ...ADDRESS, artifactId: "take/SH02/2" })).toBeNull();
+    // Its own act is the one that answers it, once.
+    const stepped = await advanceStudioProduction(rt, ADDRESS, ACT, DEPS);
+    expect(stepped.held).toEqual([expect.objectContaining({ detail: STUDIO_LOOP_SEAM_JUMPS })]);
+    expect(jobs.length).toBeGreaterThan(0);
+  }, 60_000);
+
   test("a request that does not ask for a loop makes no loop", async () => {
     const { rt, jobs } = await loopAsked(Array<number>(228).fill(4));
     await rt.db.transaction(async (tx) => {

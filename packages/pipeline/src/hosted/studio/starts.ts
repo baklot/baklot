@@ -270,6 +270,14 @@ export async function enumerateStudioCallStarts(rt: StudioRuntime, address: Stud
   }
  }
 
+ // Narration, Music and Sound effects: the units a Send back on them remakes, and the units an Accept of their input stages lets them make.
+ // Each is one admitted operation, charged to this call's budget by the driver that queues it, so the price shown is the cap admission enforces.
+ const [{ studioAudioCallItems }, { STUDIO_GATE_RELEASE: gateRelease }] = await Promise.all([import("./production-audio-stage.ts"), import("./release-data.ts")]);
+ for (const item of await studioAudioCallItems({ rt, address, reads: { release: rt.release ?? gateRelease, agentGrants: [] } }, stageId, call)) {
+  items.push(item);
+  if (!stages.includes(item.stageId)) stages.push(item.stageId);
+ }
+
  // Hosted agent work, the gate reads, and the reads of what the work makes.
  if (hosted) {
   const { previewStudioCallAgentWork } = await import("./agent-work.ts");

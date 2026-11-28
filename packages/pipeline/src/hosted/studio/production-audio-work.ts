@@ -16,9 +16,13 @@ import { studioArtifactPointerPath, type StudioArtifactSnapshot, type StudioBind
 import { StudioControllerRefused, type StudioAddress } from "./controller-core.ts";
 import { graphStateOf } from "./evaluation.ts";
 import { studioArtifactInputDigest } from "./graph.ts";
+import { readStudioCallBudget, studioCallBudgetId } from "./call-budget.ts";
+import { readStudioSpeakerRightsHold } from "./production-rights.ts";
 import { enqueueStudioMediaJob, type StudioMediaJobInput } from "./media-jobs.ts";
-import { studioProductionMusicDraft, studioProductionScorePlan, studioProductionSoundBeds, studioProductionSoundDraft, studioProductionSpeechDraft, studioProductionVoiceLines } from "./production-audio.ts";
-import { STUDIO_KEPT_CUE, STUDIO_KEPT_LINE, readStudioAudioOwed, studioAudioFrontStep, studioAudioUnitsOf, STUDIO_AUDIO_STAGES, type StudioAudioOwed, type StudioAudioStage, type StudioAudioUnit } from "./production-audio-read.ts";
+import { readStageCalls, type StageId } from "./stage-calls.ts";
+import { loadStudioStageRegistry } from "./stage-registry.ts";
+import { studioAnimaticHoldTiming, studioProductionMusicDraft, studioProductionScorePlan, studioProductionSoundBeds, studioProductionSoundDraft, studioProductionSpeechDraft, studioProductionVoiceLines } from "./production-audio.ts";
+import { STUDIO_KEPT_CUE, STUDIO_KEPT_LINE, readStudioAudioOwed, studioAudioScratchOf, studioAudioFrontStep, studioAudioUnitsOf, STUDIO_AUDIO_STAGES, type StudioAudioOwed, type StudioAudioStage, type StudioAudioUnit } from "./production-audio-read.ts";
 import type { StudioProductionRead } from "./production-read.ts";
 
 export { STUDIO_KEPT_CUE, STUDIO_KEPT_LINE } from "./production-audio-read.ts";
@@ -79,7 +83,7 @@ function draftOf(state: StudioBindingState, unit: StudioAudioUnit, steering: str
     return made.kind === "held" ? { kind: "held", reason: made.reason, detail: made.detail } : { kind: "ready", draft: made.draft };
   }
   if (unit.stage === "score") {
-    const cues = studioProductionScorePlan(plan, state.policy.animaticSound.music, null);
+    const cues = studioProductionScorePlan(plan, state.policy.animaticSound.music, studioAnimaticHoldTiming(state));
     const cue = cues.kind === "ready" ? cues.cues.find((item) => `cue/${item.number}` === unit.key) : undefined;
     if (cue === undefined) return { kind: "held", reason: "binding_unavailable", detail: "The cue is not in the plan." };
     const directions = state.artifacts.get("directions")?.content;
@@ -96,19 +100,6 @@ function jobSummary(unit: StudioAudioUnit): string {
   if (unit.stage === "voice") return `Narration of ${unit.label}`;
   if (unit.stage === "score") return `Music for ${unit.label}`;
   return `Sound bed for ${unit.label}`;
-}
-
-/** The animatic's own take of a line or the whole program, when it is current: what a kept take is made over. */
-function scratchOf(state: StudioBindingState, unit: StudioAudioUnit, units: readonly StudioAudioUnit[]): StudioArtifactSnapshot | null {
-  const id = unit.stage === "voice" ? `scratch-narration/${unit.mediaUnit.id}` : unit.stage === "score" && units.length === 1 ? "temp-score" : null;
-  const snapshot = id === null ? undefined : state.artifacts.get(id);
-  return snapshot === undefined || snapshot.content !== null || !studioArtifactCurrencyOf(state, snapshot) ? null : snapshot;
-}
-
-function studioArtifactCurrencyOf(state: StudioBindingState, snapshot: StudioArtifactSnapshot): boolean {
-  const graph = graphStateOf(state);
-  const digest = studioArtifactInputDigest(graph, snapshot.artifactId);
-  return digest.ok && snapshot.inputDigest === digest.digest;
 }
 
 /** Records a take over the animatic's bytes: the same file, no job, no cost. The write holds the scratch revision it was made over. */
@@ -139,6 +130,29 @@ async function keepTake(ctx: StudioAudioStepContext, unit: StudioAudioUnit, scra
     throw error;
   }
   return true;
+}
+
+export const STUDIO_AUDIO_NO_PRICE = "No price was confirmed for this make. Set a spending limit, then accept or send back again so the price is shown first.";
+
+/**
+ * The call budget a paid make draws on: the Send back that asked for the unit, else the newest Accept of one of the stage's input
+ * stages, which is the call whose price line covered the first make. Null when no call recorded a confirmed price (a limit was not set,
+ * or the call started nothing priced): nothing is queued then, since a make no confirmed price covers is not the person's to have spent.
+ */
+async function confirmedBudgetOf(ctx: StudioAudioStepContext, stage: StudioAudioStage, owedCallId: string | null): Promise<string | null> {
+  let callId = owedCallId;
+  if (callId === null) {
+    let newest: { readonly id: string; readonly createdAt: string } | null = null;
+    for (const input of loadStudioStageRegistry().byId[stage].inputs) {
+      if (input === "*") continue;
+      const accept = (await readStageCalls(ctx.rt.db, ctx.address, input satisfies string as StageId)).filter((call) => call.call === "accept").at(-1);
+      if (accept !== undefined && (newest === null || accept.createdAt > newest.createdAt)) newest = accept;
+    }
+    callId = newest?.id ?? null;
+  }
+  if (callId === null) return null;
+  const budgetId = studioCallBudgetId("stage_call", callId);
+  return await readStudioCallBudget(ctx.rt.db, ctx.address, budgetId) === null ? null : budgetId;
 }
 
 /** The unit's enqueue refused or held at admission: nothing was sent, and the unit says why. */
@@ -179,10 +193,12 @@ export async function stepStudioAudio(ctx: StudioAudioStepContext): Promise<Stud
     const requested = await ctx.requested?.(stage) ?? null;
     /** The words an agent's request or the person's notes give a unit, and when it was asked for; null when nothing asked for it. */
     const askOf = (unit: StudioAudioUnit): StudioAudioAsk | null => {
-      const fromAgent = requested?.units.get(unit.key);
-      if (requested !== null && fromAgent !== undefined) return { steering: fromAgent === "" ? null : fromAgent, at: Math.max(requested.at, owed?.at ?? 0) };
+      // Only a unit the newest Send back names is asked for. A request an agent stored may word the change; it cannot add a unit.
       const fromNotes = owed?.units.get(unit.key);
-      return owed === null || fromNotes === undefined ? null : { steering: fromNotes === "" ? null : fromNotes, at: owed.at };
+      if (owed === null || fromNotes === undefined) return null;
+      const fromAgent = requested?.units.get(unit.key);
+      if (requested !== null && fromAgent !== undefined) return { steering: fromAgent === "" ? null : fromAgent, at: Math.max(requested.at, owed.at) };
+      return { steering: fromNotes === "" ? null : fromNotes, at: owed.at };
     };
     // A unit someone asked for has its answer when its take is newer than the ask; any other unit is due while it has no current take.
     const due: { readonly unit: StudioAudioUnit; readonly ask: StudioAudioAsk | null }[] = [];
@@ -203,7 +219,7 @@ export async function stepStudioAudio(ctx: StudioAudioStepContext): Promise<Stud
     if (!await ctx.accepted(stage)) continue;
     for (const { unit, ask } of due) {
       if (ask === null) {
-        const scratch = scratchOf(state, unit, listed.units);
+        const scratch = studioAudioScratchOf(state, unit, listed.units);
         if (scratch !== null && await keepTake(ctx, unit, scratch)) return { kept: [unit.key], enqueued: [] };
       }
       const owedAt = ask === null ? null : ask.at;
@@ -227,13 +243,27 @@ export async function stepStudioAudio(ctx: StudioAudioStepContext): Promise<Stud
         ctx.hold(unit.key, "binding_unavailable", bound.reasons.join("; "));
         continue;
       }
+      // The speaker's own rights: the voice this line is made in must be covered for it, under the terms of the production's use.
+      const voiceRights = stage === "voice" && unit.speakerId !== null ? { speakerId: unit.speakerId, commercial: state.policy.nonCommercial !== true } : undefined;
+      if (voiceRights !== undefined) {
+        const refused = await readStudioSpeakerRightsHold(rt.db, address, voiceRights, unit.mediaUnit.id, new Date((rt.clock ?? Date.now)()).toISOString());
+        if (refused !== null) {
+          ctx.hold(unit.key, refused.reason, refused.detail);
+          continue;
+        }
+      }
       const input: StudioMediaJobInput = {
         operationClass: unit.operationClass, unit: unit.mediaUnit, stationId: stage, scope: null, draft: draft.draft, technique: null, pin: null,
-        attempt: front.attempt, plannedInputDigest: bound.digest,
+        attempt: front.attempt, plannedInputDigest: bound.digest, ...(voiceRights === undefined ? {} : { voiceRights }),
         result: { artifactId: unit.nextArtifactId, type: unit.stage === "voice" ? "voice-take" : unit.stage === "score" ? "score-take" : "sound", summary: jobSummary(unit), inputs: [] },
       };
+      const budgetId = await confirmedBudgetOf(ctx, stage, owed !== null && ask !== null ? owed.callId : null);
+      if (budgetId === null) {
+        ctx.hold(unit.key, "spend_refused", STUDIO_AUDIO_NO_PRICE);
+        continue;
+      }
       try {
-        const queued = await enqueueStudioMediaJob(rt.db, address, input, { ...(rt.clock === undefined ? {} : { clock: rt.clock }), expectedWorkEpoch: ctx.epoch });
+        const queued = await enqueueStudioMediaJob(rt.db, address, input, { ...(rt.clock === undefined ? {} : { clock: rt.clock }), expectedWorkEpoch: ctx.epoch, spendBudgetId: budgetId });
         return { kept: [], enqueued: [queued.actionId] };
       } catch (error) {
         if (holdOfError(ctx, unit, error) === "waiting") return { kept: [], enqueued: [] };

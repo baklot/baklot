@@ -11,9 +11,9 @@ import { hostedActionPath, type Action } from "../production-state.ts";
 import type { StudioArtifactSnapshot, StudioBindingState, StudioMediaOutcome } from "./contract.ts";
 import type { StudioAddress, StudioReader } from "./controller-core.ts";
 import { graphStateOf } from "./evaluation.ts";
-import { studioArtifactCurrency } from "./graph.ts";
+import { studioArtifactCurrency, studioArtifactInputDigest } from "./graph.ts";
 import { studioMediaStep } from "./media-step.ts";
-import { studioProductionScorePlan, studioProductionSoundBeds, studioProductionVoiceLines } from "./production-audio.ts";
+import { studioProductionScorePlan, studioProductionSoundBeds, studioProductionVoiceLines, studioAnimaticHoldTiming } from "./production-audio.ts";
 import { readStageCalls, readStageNotes, type StageId } from "./stage-calls.ts";
 
 /** The summaries of a take kept from the animatic, which is how the pages tell a kept take from a recorded one. */
@@ -48,6 +48,15 @@ export interface StudioAudioUnit {
   readonly shotId: string | null;
   /** The cue's or bed's length in seconds. */
   readonly seconds: number | null;
+}
+
+/** The animatic's own take of a line or the whole program, when it is current: what a kept take is made over, at no cost. */
+export function studioAudioScratchOf(state: StudioBindingState, unit: StudioAudioUnit, units: readonly StudioAudioUnit[]): StudioArtifactSnapshot | null {
+  const id = unit.stage === "voice" ? `scratch-narration/${unit.mediaUnit.id}` : unit.stage === "score" && units.length === 1 ? "temp-score" : null;
+  const snapshot = id === null ? undefined : state.artifacts.get(id);
+  if (snapshot === undefined || snapshot.content !== null) return null;
+  const digest = studioArtifactInputDigest(graphStateOf(state), snapshot.artifactId);
+  return digest.ok && snapshot.inputDigest === digest.digest ? snapshot : null;
 }
 
 export type StudioAudioUnits =
@@ -96,7 +105,7 @@ export function studioAudioUnitsOf(state: StudioBindingState, stage: StudioAudio
       };
     }
     if (stage === "score") {
-      const cues = studioProductionScorePlan(plan, state.policy.animaticSound.music, null);
+      const cues = studioProductionScorePlan(plan, state.policy.animaticSound.music, studioAnimaticHoldTiming(state));
       if (cues.kind === "held") return { kind: "held", reason: `The music ${cues.reason}.` };
       return {
         kind: "ready",
