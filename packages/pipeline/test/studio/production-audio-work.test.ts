@@ -110,6 +110,22 @@ describe("P5: narration, music and sound effects", () => {
     expect(outstanding.every((action: Action) => (action.payload as { operationClass?: string }).operationClass !== "final-voice")).toBe(true);
   });
 
+  test("a kept line that a person sends back is recorded again, never kept again", async () => {
+    const world = await audioWorld();
+    await writeMedia(world, "scratch-narration/l1", "scratch-narration", bytesOf("the animatic's line"));
+    await acceptAudioInputs(world);
+    const first = await step(world);
+    expect(first.opened).toContain("kept:line/l1");
+    // The cue the same call queued is finished so the engine is free.
+    for (const id of first.enqueued) await finishMediaAction(world, id);
+    await sendBackAudioStage(world, "voice", [{ kind: "time", ms: 0, sourceCueId: "l1" }], "Warmer.");
+    const again = await step(world);
+    expect(again.opened).not.toContain("kept:line/l1");
+    const payload = await mediaPayloadOf(world, again.enqueued[0]!);
+    expect(payload).toMatchObject({ operationClass: "final-voice", result: { artifactId: "voice-take/l1/3" } });
+    expect(await readStudioArtifact(world.db, { ...ADDRESS, artifactId: "voice-take/l1/3" })).toBeNull();
+  });
+
   test("the animatic's music is kept when the program is one cue", async () => {
     // The sound text moves the plan, which makes the seeded score take stale, so the cue is due.
     const world = await audioWorld({ sound: true });
