@@ -6,7 +6,7 @@ import type { RightsRecord } from "../../../../../core/src/studio/rights.ts";
 import { hostedProductionPath, type Production, type StateDatabase, type StateTransaction } from "../../production-state.ts";
 import { studioArtifactFence } from "../artifact-store.ts";
 import { productionMedium, readStudioCommission } from "../commission-store.ts";
-import { studioArtifactIndexPath, studioArtifactPointerPath, studioArtifactRevisionPath, type StudioArtifactIndex, type StudioBindingState } from "../contract.ts";
+import { studioArtifactIndexPath, studioArtifactPointerPath, studioArtifactRevisionPath, studioDigest, type StudioArtifactIndex, type StudioBindingState } from "../contract.ts";
 import { loadStudioBindingState } from "../controller.ts";
 import { STUDIO_ARTIFACT_INDEX_FORMAT } from "../kind.ts";
 import type { StudioAddress } from "../controller-core.ts";
@@ -171,19 +171,51 @@ export async function captureStudioAudioConsent(db: StateDatabase, address: Stud
 }
 
 export type StudioAudioConsentScope = { readonly refs: readonly ArtifactRef[]; readonly digests: readonly string[] };
-export type StudioCopiedConsent = { readonly address: StudioAddress; readonly snapshot: StudioAudioConsentSnapshot; readonly scope: StudioAudioConsentScope };
+type StudioCopiedConsentLink = {
+ readonly address: StudioAddress; readonly snapshot: StudioAudioConsentSnapshot;
+ readonly scope: StudioAudioConsentScope; readonly recordDigest: string;
+};
+export type StudioCopiedConsent = { readonly links: readonly StudioCopiedConsentLink[]; readonly complete: boolean };
 
-/** A shared-layer copy keeps the source production's recording lineage and consent. */
+/** Follow each immutable copy, checking the medium and recording lineage of its own production. */
 export async function captureStudioCopiedConsent(db: StateDatabase, accountId: string, revision: StudioRevision): Promise<StudioCopiedConsent | null> {
- const copy = revision.copiedFrom;
+ let copy = revision.copiedFrom;
  if (copy === undefined) return null;
- const address = { accountId, productionId: copy.productionId };
- const scope = { refs: [{ artifactId: copy.artifactId, revision: copy.revision, digest: copy.digest }], digests: [] };
- return { address, snapshot: await captureStudioAudioConsent(db, address, scope), scope };
+ const links: StudioCopiedConsentLink[] = [];
+ const seen = new Set<string>();
+ while (copy !== undefined) {
+  const key = JSON.stringify([copy.productionId, copy.artifactId, copy.revision, copy.digest]);
+  if (seen.has(key) || seen.size >= 64) return { links, complete: false };
+  seen.add(key);
+  const address: StudioAddress = { accountId, productionId: copy.productionId };
+  const ref = { artifactId: copy.artifactId, revision: copy.revision, digest: copy.digest };
+  const path = studioArtifactRevisionPath(accountId, address.productionId, ref.artifactId, ref.revision);
+  const [record, production]: [StudioRevision | null, Production | null] = await Promise.all([db.get<StudioRevision>(path), db.get<Production>(hostedProductionPath(accountId, address.productionId))]);
+  if (!production || production.id !== address.productionId || !record || !validateStudioRevision(record).valid
+   || !audioLineageTypeMatches(ref, record.type) || record.artifactId !== ref.artifactId || record.revision !== ref.revision || record.digest !== ref.digest) {
+   return { links, complete: false };
+  }
+  const scope = { refs: [ref], digests: [] };
+  links.push({ address, scope, snapshot: await captureStudioAudioConsent(db, address, scope), recordDigest: studioDigest(record) });
+  copy = record.copiedFrom;
+ }
+ return { links, complete: true };
 }
 
 export async function studioCopiedConsent(reader: Pick<StateTransaction, "get">, fence: StudioCopiedConsent | null, at: string): Promise<StudioRecordingConsent> {
- return fence === null ? { covered: true } : studioAudioReviewConsent(reader, fence.address, at, fence.snapshot, fence.scope);
+ if (fence === null) return { covered: true };
+ if (!fence.complete) return MISSING;
+ for (const link of fence.links) {
+  const ref = link.scope.refs[0]!;
+  const [record, production] = await Promise.all([
+   reader.get<StudioRevision>(studioArtifactRevisionPath(link.address.accountId, link.address.productionId, ref.artifactId, ref.revision)),
+   reader.get<Production>(hostedProductionPath(link.address.accountId, link.address.productionId)),
+  ]);
+  if (!production || production.id !== link.address.productionId || !record || studioDigest(record) !== link.recordDigest) return MISSING;
+  const consent = await studioAudioReviewConsent(reader, link.address, at, link.snapshot, link.scope);
+  if (!consent.covered) return consent;
+ }
+ return { covered: true };
 }
 
 /** A review copy is bound to its original programs and item sources, not other production media. */

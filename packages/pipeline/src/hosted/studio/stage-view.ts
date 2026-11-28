@@ -1790,16 +1790,7 @@ export async function prepareStudioStageDocumentHold<T extends Pick<StudioStageV
   if (snapshot.medium === "audio" && snapshot.fence !== expectedFence) {
     throw new StudioStageCallRefused("view_changed", "the stage changed while it was being read");
   }
-  if (snapshot.medium !== "audio") return {
-    view,
-    async assertCurrent(reader) {
-      const at = new Date((rt.clock ?? Date.now)()).toISOString();
-      if (!(await studioAudioReviewConsent(reader, address, at, snapshot, { refs: [], digests: [] })).covered) {
-        throw new StudioStageCallRefused("view_changed", "the stage changed while it was being read");
-      }
-    },
-  };
-  const patterns = studioStageDocumentInputs(view.stage.id, "audio");
+  const patterns = studioStageDocumentInputs(view.stage.id, snapshot.medium);
   const matches = (id: string, pattern: string): boolean => {
     const value = id.split("/"), parts = pattern.split("/");
     return value.length === parts.length && parts.every((part, index) => part === "*" || part === value[index]);
@@ -1859,14 +1850,23 @@ export async function prepareStudioStageDocumentHold<T extends Pick<StudioStageV
   }
   const refs: ArtifactRef[] = [];
   const copies: (StudioCopiedConsent | null)[] = [];
+  const addProductionRef = async (ref: ArtifactRef) => {
+    refs.push(ref);
+    if (snapshot.medium !== "picture") return;
+    const original = await readStudioArtifact(rt.db, { ...address, artifactId: ref.artifactId, revision: ref.revision });
+    if (original === null || original.revision.digest !== ref.digest) {
+      throw new StudioStageCallRefused("view_changed", "the stage changed while it was being read");
+    }
+    if (original.revision.copiedFrom !== undefined) copies.push(await captureStudioCopiedConsent(rt.db, address.accountId, original.revision));
+  };
   for (const ref of selected.values()) {
     const sources = state.layers?.sources.get(ref.artifactId);
     if (sources === undefined || sources.length === 0) {
-      refs.push(ref);
+      await addProductionRef(ref);
       continue;
     }
     for (const source of sources) {
-      if (source.layer.kind === "production") refs.push(source);
+      if (source.layer.kind === "production") await addProductionRef(source);
       else {
         const original = await readStudioLayerArtifact(rt.db, address.accountId, source.layer, source.artifactId, source.revision);
         if (original === null || original.revision.digest !== source.digest) {
@@ -1891,14 +1891,14 @@ export async function prepareStudioStageDocumentHold<T extends Pick<StudioStageV
   for (const note of notes) {
     if (note.anchor?.kind !== "line") continue;
     const artifact = await readStudioArtifact(rt.db, { ...address, artifactId: note.anchor.artifactId, revision: note.anchor.revision });
-    if (artifact !== null) refs.push(artifact.revision);
+    if (artifact !== null) await addProductionRef(artifact.revision);
   }
   if (view.candidate?.kind === "made") {
     for (const document of view.candidate.documents) {
-      if (document.base !== null) refs.push({ artifactId: document.artifactId, ...document.base });
+      if (document.base !== null) await addProductionRef({ artifactId: document.artifactId, ...document.base });
     }
   }
-  const primary = effectiveStageDefinition(loadStudioStageRegistry(), view.stage.id, { medium: "audio", form: null, story: null }).definition.artifacts.primary;
+  const primary = effectiveStageDefinition(loadStudioStageRegistry(), view.stage.id, { medium: snapshot.medium, form: null, story: null }).definition.artifacts.primary;
   const lastSource = primary === null ? undefined : state.layers?.sources.get(primary)?.at(-1);
   const history = await Promise.all(view.versions.map(async (version) => {
     if (primary === null) return { kind: "missing" as const };
@@ -1908,12 +1908,14 @@ export async function prepareStudioStageDocumentHold<T extends Pick<StudioStageV
         : { kind: "project" as const, copy: await captureStudioCopiedConsent(rt.db, address.accountId, artifact.revision) };
     }
     const artifact = await readStudioArtifact(rt.db, { ...address, artifactId: primary, revision: version.version });
-    return artifact === null ? { kind: "missing" as const } : { kind: "production" as const, ref: artifact.revision };
+    if (artifact === null) return { kind: "missing" as const };
+    if (snapshot.medium === "picture") return { kind: "project" as const, copy: await captureStudioCopiedConsent(rt.db, address.accountId, artifact.revision) };
+    return { kind: "production" as const, ref: artifact.revision };
   }));
   const historyCovered = async (reader: Pick<StateDatabase, "get">, item: typeof history[number], at: string): Promise<boolean> => {
-    if (item.kind === "missing") return false;
+    if (item.kind === "missing") return snapshot.medium === "picture";
     if (item.kind === "project") return (await studioCopiedConsent(reader, item.copy, at)).covered;
-    return (await studioAudioReviewConsent(reader, address, at, snapshot, { refs: [item.ref], digests: [] })).covered;
+    return snapshot.medium === "picture" || (await studioAudioReviewConsent(reader, address, at, snapshot, { refs: [item.ref], digests: [] })).covered;
   };
   const check = async (reader: Pick<StateDatabase, "get">): Promise<boolean> => {
     const at = new Date((rt.clock ?? Date.now)()).toISOString();

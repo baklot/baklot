@@ -213,7 +213,7 @@ export async function makeStudioListeningRough(
     if (!source) continue;
     const binding = { digest: source.inputDigest };
     const job: StudioMediaJobInput = {
-      operationClass: "scratch-narration", unit: { kind: "narration", id: `line-${studioDigest({ artifactId, binding: binding.digest }).slice(7, 47)}` },
+      operationClass: "scratch-narration", unit: { kind: "narration", id: `line-${studioDigest({ artifactId, binding: binding.digest, planRef }).slice(7, 47)}` },
       stationId: "screening", scope: null,
       draft: { kind: "speech", text: line.text, voice: { provider: narrator.provider, id: narrator.voiceId }, languageCode: null, settings: null },
       technique: null, pin: null, attempt: (previous?.revision ?? 0) + 1, plannedInputDigest: binding.digest, requiresGreenlight: true,
@@ -228,7 +228,7 @@ export async function makeStudioListeningRough(
   if (scoreSource) {
     const binding = { digest: scoreSource.inputDigest };
     const job: StudioMediaJobInput = {
-      operationClass: "temp-score", unit: { kind: "score", id: `score-${studioDigest({ binding: binding.digest }).slice(7, 47)}` },
+      operationClass: "temp-score", unit: { kind: "score", id: `score-${studioDigest({ binding: binding.digest, planRef }).slice(7, 47)}` },
       stationId: "screening", scope: null,
       draft: { kind: "music", brief: chosen.text.slice(0, 1000), title: `${plan.title}, temporary score`.slice(0, 80), durationSeconds: listeningRoughScoreSeconds(plan), instrumental: true },
       technique: null, pin: null, attempt: (oldScore?.revision ?? 0) + 1, plannedInputDigest: binding.digest, requiresGreenlight: true,

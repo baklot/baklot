@@ -18,8 +18,11 @@ import { readStageSourceFence } from "../../src/hosted/studio/stage-calls.ts";
 import { hostedProductionPath, type StateDatabase } from "../../src/hosted/production-state.ts";
 import type { StudioPerson } from "../../src/hosted/studio/contract.ts";
 import type { StudioAddress } from "../../src/hosted/studio/controller-core.ts";
+import { STUDIO_GATE_RELEASE } from "../../src/hosted/studio/release-data.ts";
+import { readStudioStageView } from "../../src/hosted/studio/stage-view.ts";
 import { audioRecordingFixture, AUDIO_CLOCK, AUDIO_NOW } from "./fixtures/audio-recording.ts";
 import { inheritedRecordingPlan } from "./fixtures/audio-plan-lineage.ts";
+import { seedStarterFixture } from "./fixtures/starter-production.ts";
 
 const projectLayer = { kind: "project" as const, projectId: "own" };
 const otherCast = { schemaVersion: 1, members: [{ role: "known_person", id: "other", name: "Other Guest", personId: "other-person", rightsRequired: { likeness: false, voice: true } }] };
@@ -363,6 +366,88 @@ describe("recording consent at worker boundaries", () => {
    expect(next.pointer?.digest).toBe(scope.refs[0]!.digest);
    expect(await checkConsent(target, { refs: [{ artifactId: "production-plan", ...next.pointer! }], digests: [] })).toEqual({ covered: true });
   } finally { await target.close(); await original.close(); }
+ });
+
+ for (const intermediate of [false, true]) test(`picture People holds inherited recording lineage${intermediate ? " through a picture copy" : ""}`, async () => {
+  const original = await audioRecordingFixture();
+  const cleanups: (() => Promise<void>)[] = [];
+  try {
+   const series = await readStudioArtifact(original.db, { ...original.address, artifactId: "series-state" });
+   if (!series || !series.content || typeof series.content !== "object" || Array.isArray(series.content)) throw new Error("series state missing");
+   await writeStudioArtifact(original.db, {
+    ...original.address, artifactId: "series-state", type: "series-state", baseRevision: series.revision.revision,
+    content: { ...series.content, episodeNumber: 2, inheritance: { kind: "locked", digest: `sha256:${"a".repeat(64)}` } },
+    author: original.person, origin: "human_edit", summary: "Distinct episode",
+   }, { clock: AUDIO_CLOCK });
+   await inheritedRecordingPlan(original);
+   const middle = intermediate ? await audioRecordingFixture({ db: original.db, accountId: original.address.accountId, productionId: "picture-consent-middle", picture: true, locked: false }) : null;
+   if (middle !== null) {
+    cleanups.push(middle.close);
+    const middleSeries = await readStudioArtifact(middle.db, { ...middle.address, artifactId: "series-state" });
+    if (!middleSeries || !middleSeries.content || typeof middleSeries.content !== "object" || Array.isArray(middleSeries.content)) throw new Error("middle series state missing");
+    await writeStudioArtifact(middle.db, {
+     ...middle.address, artifactId: "series-state", type: "series-state", baseRevision: middleSeries.revision.revision,
+     content: { ...middleSeries.content, episodeNumber: 3, inheritance: { kind: "locked", digest: `sha256:${"b".repeat(64)}` } },
+     author: middle.person, origin: "human_edit", summary: "Distinct episode",
+    }, { clock: AUDIO_CLOCK });
+   }
+   const productionId = await seedStarterFixture(original.rt, original.address.accountId, "Picture", "picture-consent-target");
+   const picture = { ...original, address: { ...original.address, productionId } };
+   const source = await readStudioArtifact(original.db, { ...original.address, artifactId: "cast" });
+   const shared = await readStudioLayerArtifact(original.db, original.address.accountId, projectLayer, "cast");
+   const middleCast = middle === null ? null : await readStudioArtifact(middle.db, { ...middle.address, artifactId: "cast" });
+   if (!source || !shared || (middle !== null && !middleCast)) throw new Error("cast missing");
+   const sourceCopy = { productionId: original.address.productionId, artifactId: "cast", revision: source.revision.revision, digest: source.revision.digest };
+   if (middle !== null && middleCast !== null) {
+    const pictureCopy = { productionId: middle.address.productionId, artifactId: "cast", revision: middleCast.revision.revision, digest: middleCast.revision.digest };
+    await picture.db.transaction(async (tx) => {
+     tx.set(studioArtifactRevisionPath(middle.address.accountId, middle.address.productionId, "cast", pictureCopy.revision), {
+      ...middleCast.revision, origin: "transform", author: { kind: "system", component: "test" }, inputDigest: sourceCopy.digest,
+      inputs: [{ artifactId: sourceCopy.artifactId, revision: sourceCopy.revision, digest: sourceCopy.digest }], copiedFrom: sourceCopy,
+     });
+     tx.set(studioLayerArtifactRevisionPath(picture.address.accountId, projectLayer, "cast", shared.revision.revision), {
+      ...shared.revision, origin: "change_request", proposalId: "share-test",
+      inputs: [{ artifactId: pictureCopy.artifactId, revision: pictureCopy.revision, digest: pictureCopy.digest }], copiedFrom: pictureCopy,
+     });
+    });
+   }
+   const options = { hasPasskey: false, timeZone: "UTC", reads: { release: STUDIO_GATE_RELEASE, agentGrants: [] } };
+   const readPeople = () => readStudioStageView(picture.rt, picture.address, picture.person, "people", options);
+   const fences: ((reader: Pick<StateDatabase, "get">) => Promise<void>)[] = [];
+   const allowed = await readStudioStageView(picture.rt, picture.address, picture.person, "people", options, undefined, (fence) => fences.push(fence));
+   expect(allowed.status.stamp).not.toBe("held");
+   expect(JSON.stringify(allowed.made)).toContain("Other Guest");
+   await original.withdraw("ana-ruiz");
+   const held = await readPeople();
+   expect(held.status).toMatchObject({ stamp: "held", line: "Words withheld because consent is not on record." });
+   expect(JSON.stringify(held)).not.toContain("Other Guest");
+   expect(JSON.stringify(held)).not.toContain("Ana Ruiz");
+   expect(fences).toHaveLength(1);
+   await expect(fences[0]!(picture.db)).rejects.toMatchObject({ code: "view_changed" });
+   await writeStudioLayerArtifacts(original.db, original.address.accountId, [{
+    layer: projectLayer, artifactId: "cast", type: "cast", baseRevision: shared.revision.revision,
+    content: { schemaVersion: 1, members: [{ role: "known_person", id: "clean", name: "Clean Guest", personId: "clean-person", rightsRequired: { likeness: false, voice: true } }] },
+    author: original.person, origin: "human_edit", summary: "Cast without recording lineage",
+   }], { clock: AUDIO_CLOCK });
+   const clean = await readPeople();
+   expect(clean.status.stamp).not.toBe("held");
+   expect(JSON.stringify(clean.made)).toContain("Clean Guest");
+  } finally { for (const close of cleanups) await close(); await original.close(); }
+ });
+
+ test("a picture production copy cycle fails closed", async () => {
+  const w = await audioRecordingFixture({ picture: true });
+  try {
+   const cast = await readStudioArtifact(w.db, { ...w.address, artifactId: "cast" });
+   if (!cast) throw new Error("picture cast missing");
+   const self = { productionId: w.address.productionId, artifactId: "cast", revision: cast.revision.revision, digest: cast.revision.digest };
+   await w.db.transaction(async (tx) => tx.set(studioArtifactRevisionPath(w.address.accountId, w.address.productionId, "cast", self.revision), {
+    ...cast.revision, origin: "transform", author: { kind: "system", component: "test" },
+    inputDigest: self.digest, inputs: [{ artifactId: self.artifactId, revision: self.revision, digest: self.digest }], copiedFrom: self,
+   }));
+   const captured = await captureStudioCopiedConsent(w.db, w.address.accountId, { ...cast.revision, copiedFrom: self });
+   expect(await studioCopiedConsent(w.db, captured, new Date(AUDIO_NOW).toISOString())).toEqual({ covered: false, reason: "rights_missing", withdrawnAt: null });
+  } finally { await w.close(); }
  });
 
  test("a historical copy follows its original even after the current source changed", async () => {
