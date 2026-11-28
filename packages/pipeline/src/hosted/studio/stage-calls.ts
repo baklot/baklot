@@ -566,6 +566,8 @@ export async function recordStageCall(rt: StudioRuntime, address: StudioAddress,
  */
 export async function recordImportedStageCall(rt: StudioRuntime, address: StudioAddress, input: StageCallInput): Promise<{ readonly callId: string; readonly epoch: string | null }> {
  if (input.view.imported !== true) throw new StateValueIntegrityError("recordImportedStageCall records a call on an import");
+ // An import starts nothing, so nothing is priced: a ceiling here would persist a call budget for work that cannot exist.
+ if (input.ceilingMicros !== undefined && input.ceilingMicros !== null) throw new StateValueIntegrityError("a call on an import starts nothing, so it carries no price");
  const { callId, epoch } = await recordCall(rt, address, input, input.expectedEpoch);
  return { callId, epoch };
 }
