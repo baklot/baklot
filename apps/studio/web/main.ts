@@ -44,6 +44,7 @@ import { toolScreen } from "./screens/tool.ts";
 import { techniqueScreen } from "./screens/technique.ts";
 import { sharedRefusal } from "./shared-refusals.ts";
 import { loadChecksStyles } from "./checks-styles.ts";
+import { loadWorkspaceStyles } from "./workspace-styles.ts";
 import { loadSharedStyles } from "./shared-styles.ts";
 import { loadBoardStyles } from "./board-styles.ts";
 import { stagePath } from "./stage/head.ts";
@@ -972,6 +973,8 @@ async function renderProductionLibrary(context: RouteContext): Promise<void> {
  */
 async function renderTeam(context: RouteContext, signedIn: SessionView, notice = "", keepScroll = false, epoch = workspaceEpoch): Promise<void> {
   const productionId = context.params.productionId ?? "";
+  // The pages' own stylesheet loads before they are drawn, so none appears unstyled; a sheet that fails leaves the page plain, not absent.
+  await loadWorkspaceStyles().catch(() => undefined);
   const baseline = await readLiveBaseline(productionId, browserLiveEnv(signedIn.csrfToken));
   const frame = await api.productionFrame(productionId);
   // A redraw lets a refused read throw, so it is asked again (renderStable) before the person is told the page is not theirs.
@@ -994,6 +997,8 @@ async function renderTeam(context: RouteContext, signedIn: SessionView, notice =
 /** Production settings: the owner and a delegate read it; a delegate sees no spend. Anyone else gets the frame's not-found page. */
 async function renderSettings(context: RouteContext, signedIn: SessionView, keepScroll = false, epoch = workspaceEpoch): Promise<void> {
   const productionId = context.params.productionId ?? "";
+  // The pages' own stylesheet loads before they are drawn, so none appears unstyled; a sheet that fails leaves the page plain, not absent.
+  await loadWorkspaceStyles().catch(() => undefined);
   const baseline = await readLiveBaseline(productionId, browserLiveEnv(signedIn.csrfToken));
   const frame = await api.productionFrame(productionId);
   const view = await workspaceApi.settings(productionId).catch(keepScroll ? rethrown : unlessNotFound);
@@ -1012,6 +1017,8 @@ async function renderSettings(context: RouteContext, signedIn: SessionView, keep
 /** A checkpoint: intent, produce or deliver, for the owner and a delegate. An unknown checkpoint, and anyone else, get the frame's not-found page. */
 async function renderCheckpoint(context: RouteContext, signedIn: SessionView, keepScroll = false, epoch = workspaceEpoch): Promise<void> {
   const productionId = context.params.productionId ?? "";
+  // The pages' own stylesheet loads before they are drawn, so none appears unstyled; a sheet that fails leaves the page plain, not absent.
+  await loadWorkspaceStyles().catch(() => undefined);
   const checkpoint = context.params.checkpoint ?? "";
   const baseline = await readLiveBaseline(productionId, browserLiveEnv(signedIn.csrfToken));
   const frame = await api.productionFrame(productionId);

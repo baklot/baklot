@@ -8,12 +8,12 @@
 .account.stack > .screen-head { margin-bottom: 0; }
 
 /* ---- A record: what it is on the left, the fact on the right (the account screens, Keys & spend, Review waiting work) */
-.account .rules > .rule:first-child, .spend-page .rules > .rule:first-child, .resume-page .rules > .rule:first-child, .workspace-page .rules > .rule:first-child { border-top: 0; padding-top: 0; }
-.account .rule, .spend-page .rule, .resume-page .rule, .workspace-page .rule { display: grid; grid-template-columns: minmax(8.5rem, 12rem) minmax(0, 1fr); gap: 4px 20px; padding: 12px 0; border-top: 1px solid var(--hair); }
-.account .rule > strong, .spend-page .rule > strong, .resume-page .rule > strong, .workspace-page .rule > strong { color: var(--ink-2); font-weight: 650; overflow-wrap: break-word; }
-.account .rule > div, .spend-page .rule > div, .resume-page .rule > div, .workspace-page .rule > div { min-width: 0; overflow-wrap: anywhere; }
+.account .rules > .rule:first-child, .spend-page .rules > .rule:first-child, .resume-page .rules > .rule:first-child { border-top: 0; padding-top: 0; }
+.account .rule, .spend-page .rule, .resume-page .rule { display: grid; grid-template-columns: minmax(8.5rem, 12rem) minmax(0, 1fr); gap: 4px 20px; padding: 12px 0; border-top: 1px solid var(--hair); }
+.account .rule > strong, .spend-page .rule > strong, .resume-page .rule > strong { color: var(--ink-2); font-weight: 650; overflow-wrap: break-word; }
+.account .rule > div, .spend-page .rule > div, .resume-page .rule > div { min-width: 0; overflow-wrap: anywhere; }
 @media (max-width: 480px) {
-  .account .rule, .spend-page .rule, .workspace-page .rule { grid-template-columns: minmax(0, 1fr); gap: 2px; }
+  .account .rule, .spend-page .rule { grid-template-columns: minmax(0, 1fr); gap: 2px; }
 }
 
 /* ---- The spending beside the providers. Its own class: the slate's .spend sentence is another thing ----------------- */
