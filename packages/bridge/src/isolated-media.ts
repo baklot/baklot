@@ -617,6 +617,7 @@ export class IsolatedMediaClient implements IsolatedMediaPort, IsolatedMeasurePo
   if (json.length < 2 || json.length > MEASURE_MAX_ENVELOPE_BYTES) throw new IsolatedMeasureError("invalid_request", "The measure envelope exceeds its limit");
   const staged: { readonly path: string }[] = [];
   let total = 0;
+  await boundary?.authorize();
   for (const file of envelope.data.files) {
    const item = await this.store.get(file.digest as ArtifactDigest).catch(() => { throw new IsolatedMeasureError("source_unreadable", `The file for ${file.role} could not be read`); });
    if (!item) throw new IsolatedMeasureError("source_missing", `The file for ${file.role} is missing`);
@@ -663,6 +664,7 @@ export class IsolatedMediaClient implements IsolatedMediaPort, IsolatedMeasurePo
   const requested = parts === undefined ? [{ digest: request.sourceDigest, mediaType: request.programMediaType }] : [...new Map(parts.map(part => [part.digest, part])).values()];
   const items: { digest: string; bytes: number; path: string }[] = [];
   let sourceBytes = 0;
+  await boundary?.authorize();
   for (const part of requested) {
    const item = await this.store.get(part.digest as ArtifactDigest).catch(() => { throw new ReviewMediaError("worker_unavailable", "Review source could not be read"); });
    if (!item) throw new ReviewMediaError("source_missing", "Review source is missing");
@@ -796,6 +798,7 @@ export class IsolatedMediaClient implements IsolatedMediaPort, IsolatedMeasurePo
  async transcribe(request: MeasuredTranscribeRequest & { readonly sourceDigest: ArtifactDigest }, out: ArtifactStore, boundary?: GcsSendBoundary): Promise<{ readonly outcome: TranscribeOutcome; readonly transcription: Transcription }> {
   if (!request || !validMeasuredSourceDuration(request.measuredSourceDurationMs)) throw new TranscribeError("duration_unavailable", "Measured source duration is unavailable");
   if (!validTranscribeRequest(request)) throw new TranscribeError("invalid_source", "Invalid transcription request");
+  await boundary?.authorize();
   const item = await this.store.get(request.sourceDigest).catch(() => { throw new TranscribeError("worker_unavailable", "Transcription source could not be read"); });
   if (!item) throw new TranscribeError("worker_unavailable", "Transcription source is unavailable");
   const info = await stat(item.path).catch(() => null);

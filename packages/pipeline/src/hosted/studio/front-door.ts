@@ -37,6 +37,7 @@ import { assertStudioPriceFence, readStudioPreparedPrice, studioDecisionPriceUnc
 import { readStudioReviewChallenge, type PreparedStudioDecision, type StudioCandidateDecisionBinding, type StudioDecisionWritePreparation } from "./review.ts";
 import { recordStaleDecisionRefusal } from "./review-refusals.ts";
 import {
+ assertStudioProposalConsent,
  studioAgentsViewOf,
  studioProductionOf,
  StudioViewRefused,
@@ -290,6 +291,7 @@ export async function studioProposalView(
    [reading.id, await studioProposalPreview(rt, address, { ...previewInput, readingId: reading.id })] as const));
   // An applied revision can make a reading preview fall back to the selected reading. Never label that diff as another.
   if (!preview.validation.ok || readings.every(([id, reading]) => reading.readingId === id)) {
+   await assertStudioProposalConsent(rt.db, address, record, rt.clock);
    return studioProposalViewOf(preview, record, input.person, Object.fromEntries(readings));
   }
  }

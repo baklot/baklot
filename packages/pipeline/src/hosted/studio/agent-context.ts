@@ -1,7 +1,7 @@
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
-import { artifactTypeSchema, engineGateSchema, type ArtifactType, type CreativeStation } from "../../../../core/src/studio/common.ts";
+import { artifactTypeSchema, engineGateSchema, type ArtifactRef, type ArtifactType, type CreativeStation } from "../../../../core/src/studio/common.ts";
 import { validateBrief } from "../../../../core/src/studio/documents/brief.ts";
 import { validateConstraints } from "../../../../core/src/studio/documents/constraints.ts";
 import type { StudioCommission } from "../../../../core/src/studio/commission.ts";
@@ -18,9 +18,10 @@ import type { StudioAgentWorkPorts } from "./agent-work.ts";
 import type { StudioStageDefinition } from "../../../../core/src/studio/stage.ts";
 import type { StageCall } from "../../../../core/src/studio/stage-call.ts";
 import type { StudioProductionView } from "./controller.ts";
+import { captureStudioAudioConsent, studioAudioReviewConsent, studioAudioReviewSourceScope, type StudioAudioConsentScope, type StudioAudioConsentSnapshot } from "./audio/consent.ts";
 import { assertStudioWorkActive } from "./resume-hold.ts";
 import { readStudioCommission } from "./commission-store.ts";
-import { shotUnit, studioDigest, studioProductionScope, studioSubjectKey, studioUnitOf, type StudioArtifactSnapshot, type StudioBindingState, type StudioEffectiveSource, type StudioGateActionPayload, type StudioRuntime } from "./contract.ts";
+import { shotUnit, studioArtifactRevisionPath, studioDigest, studioProductionScope, studioSubjectKey, studioUnitOf, type StudioArtifactSnapshot, type StudioBindingState, type StudioEffectiveSource, type StudioGateActionPayload, type StudioRuntime } from "./contract.ts";
 import { readStudioEffectiveDocument } from "./effective.ts";
 import { studioProduction, type StudioAddress } from "./controller-core.ts";
 import { parseStudioSelector, resolveStudioSelector, studioDecisionBinding, studioEntrySnapshot, studioEvidenceNodes, studioGateBinding } from "./graph.ts";
@@ -29,15 +30,16 @@ import { STUDIO_GATE_ACTION_FORMAT, STUDIO_GATE_ACTION_KIND } from "./kind.ts";
 import type { StudioMediaStore } from "./media-ports.ts";
 import type { StudioModelPart, StudioReviewRenditionRef } from "./model-call.ts";
 import { HUMAN_CURRENCY_KEYS } from "./review.ts";
-import { loadStudioReviewItems, readStudioReviewSound, studioReviewMediaFor } from "./review-media.ts";
+import { loadStudioReviewItems, readStudioReviewSound, readStudioReviewSource, studioReviewMediaFor } from "./review-media.ts";
 import { loadStageBindingSource, readStageCalls, stageBindingFrom, stageCallState, readStageNotes, readStageSourceFence, type StudioStageBinding, type StudioStageBindingSource, type StudioStageSourceFence } from "./stage-calls.ts";
 import { effectiveStageDefinition, loadStudioStageRegistry, studioEvidenceStation, studioStageNotApplicable, type StudioStageRegistry, type StudioStageScope } from "./stage-registry.ts";
 import { studioStageModuleFor } from "./stages/modules.ts";
 
 export type StudioAgentContextPart = StudioModelPart;
 export type StudioAgentContextResult =
-  | { readonly kind: "ready"; readonly context: StudioAgentContext; readonly parts: readonly StudioAgentContextPart[]; readonly evidence: readonly StudioReviewRenditionRef[]; readonly items: ReadonlyMap<string, StudioReviewItems>; readonly sourceFence: StudioStageSourceFence }
+  | { readonly kind: "ready"; readonly context: StudioAgentContext; readonly parts: readonly StudioAgentContextPart[]; readonly evidence: readonly StudioReviewRenditionRef[]; readonly items: ReadonlyMap<string, StudioReviewItems>; readonly sourceFence: StudioStageSourceFence; readonly consent: StudioAgentConsentFence }
   | { readonly kind: "held"; readonly reason: "context_too_large" | "binding_unavailable"; readonly detail: string; readonly media?: StudioAgentHoldMedia };
+export type StudioAgentConsentFence = { readonly snapshot: StudioAudioConsentSnapshot; readonly scope: StudioAudioConsentScope };
 
 type Item = StudioAgentContext["items"][number] & { readonly value: Json };
 export type StudioAgentBaseDocument = { readonly artifactId: string; readonly revision: number | null; readonly digest: string; readonly type: ArtifactType; readonly content: Json };
@@ -327,6 +329,7 @@ export async function assembleAgentContext(rt: StudioRuntime, address: StudioAdd
   const mediaKind = work.kind === "read" ? readTask?.medium : undefined;
   const targets = task.make?.targets ?? stage.artifacts.patterns;
   const items: Item[] = [];
+  const reviewConsent: { refs: ArtifactRef[]; digests: string[] } = { refs: [], digests: [] };
   const add = (kind: string, id: string, value: Json, digest = studioDigest(value)) => { items.push({ kind, id, digest, value }); };
   const sourceDigests = new Map<string, string>();
   const addSource = (row: StudioEffectiveSource): void => {
@@ -641,6 +644,14 @@ export async function assembleAgentContext(rt: StudioRuntime, address: StudioAdd
       if (!Number.isSafeInteger(review.version) || review.version < 1 || !/^rm_[a-f0-9]{40}$/.test(review.reviewMediaId) || !/^sha256:[a-f0-9]{64}$/.test(review.sourceDigest)) return { kind: "held", reason: "binding_unavailable", detail: STUDIO_AGENT_REVIEW_NOT_READY };
       const record = await currentReview(rt, address, need.stageId, review.version);
       if (!record || record.record.id !== review.reviewMediaId || record.record.sourceDigest !== review.sourceDigest || record.state.state !== "finished" || !record.state.outputs) return { kind: "held", reason: "binding_unavailable", detail: STUDIO_AGENT_REVIEW_NOT_READY };
+      if (scope.medium === "audio") {
+        if (!store) return held(STUDIO_AGENT_REVIEW_NOT_READY, review.version);
+        try {
+          const currentScope = studioAudioReviewSourceScope(await readStudioReviewSource(store, address, record.record));
+          reviewConsent.refs.push(...currentScope.refs);
+          reviewConsent.digests.push(...currentScope.digests);
+        } catch { return held(STUDIO_AGENT_REVIEW_NOT_READY, review.version); }
+      }
       const outputs = record.state.outputs;
       const loadedItems = await loadStudioReviewItems(rt.db, address, outputs);
       if (loadedItems) reviewItems.set(loadedItems.ref.digest, loadedItems);
@@ -737,8 +748,25 @@ export async function assembleAgentContext(rt: StudioRuntime, address: StudioAdd
   const bytes = Buffer.byteLength(text, "utf8");
   if (bytes > MAX_TEXT) return { kind: "held", reason: "context_too_large", detail: `The required context is ${bytes} bytes; the limit is ${MAX_TEXT}.` };
   const currentFence = await readStageSourceFence(rt.db, address, source.source.series?.id ?? null);
+  const consentSnapshot = await captureStudioAudioConsent(rt.db, address);
+  const candidates: ArtifactRef[] = [
+    ...work.bases,
+    ...[...usedDocuments.values()].map((artifact) => ({ artifactId: artifact.artifactId, revision: artifact.revision, digest: artifact.digest })),
+    ...inputMedia.map((entry) => entry.ref), ...gateMedia.map((entry) => entry.ref),
+  ];
+  const refs = await Promise.all(candidates.map(async (ref) => {
+    const record = await rt.db.get<{ readonly digest: string }>(studioArtifactRevisionPath(address.accountId, address.productionId, ref.artifactId, ref.revision));
+    return record !== null ? { ...ref, digest: record.digest }
+      : ref.artifactId.startsWith("recording/") || ref.artifactId.startsWith("transcript/") ? ref : null;
+  }));
+  const consent: StudioAgentConsentFence = { snapshot: consentSnapshot, scope: {
+    refs: [...refs.filter((ref): ref is ArtifactRef => ref !== null), ...reviewConsent.refs], digests: reviewConsent.digests,
+  } };
+  if (!(await rt.db.transaction((tx) => studioAudioReviewConsent(tx, address, new Date((rt.clock ?? Date.now)()).toISOString(), consent.snapshot, consent.scope))).covered) {
+    return { kind: "held", reason: "binding_unavailable", detail: STUDIO_AGENT_REVIEW_NOT_READY };
+  }
   if (studioDigest(currentFence) !== studioDigest(source.source)) throw new StateConflict("binding_moved");
-  return { kind: "ready", context, parts: [{ kind: "text", text }, ...mediaParts], evidence, items: reviewItems, sourceFence: source.source };
+  return { kind: "ready", context, parts: [{ kind: "text", text }, ...mediaParts], evidence, items: reviewItems, sourceFence: source.source, consent };
 }
 
 function itemWords(item: StudioAgentContext["items"][number]): string {

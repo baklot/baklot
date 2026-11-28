@@ -7,8 +7,9 @@ import { validateReservationBudgetKind } from "../budget-state.ts";
 import { validateAccountedOperation } from "../operation-accounting.ts";
 import { readOperationLedger } from "../operation-ledger.ts";
 import type { ProviderOperation } from "../operation-state.ts";
-import { hostedProductionPath, StateConflict, type Json, type Production, type StateDatabase } from "../production-state.ts";
+import { hostedProductionPath, StateConflict, type Json, type Production, type StateDatabase, type StateTransaction } from "../production-state.ts";
 import { loadJsonValueByDigest, StateValueIntegrityError } from "../state-values.ts";
+import { captureStudioCopiedConsent, studioCopiedConsent, type StudioCopiedConsent } from "./audio/consent.ts";
 import { loadStudioArtifacts, readStudioArtifact } from "./artifact-store.ts";
 import type { StudioOperationExtras } from "./admission.ts";
 import { readStudioAssetFee } from "./asset-fee-record.ts";
@@ -46,6 +47,29 @@ function count(n: number, singular: string, plural = `${singular}s`): string { r
 function projectHref(id: string): string { return `/projects/${encodeURIComponent(id)}`; }
 function assetId(asset: StudioAssetRef): string {
  return asset.type === "product" || asset.type === "ident" ? `${asset.type}/${asset.key}` : asset.type;
+}
+
+/** Bind shared copies to the source production's immutable revision and current recording consent. */
+export async function captureStudioSharedConsent(db: StateDatabase, accountId: string, items: readonly { readonly asset: StudioAssetRef; readonly version: number }[]): Promise<StudioCopiedConsent[]> {
+ const fences: StudioCopiedConsent[] = [];
+ const seen = new Set<string>();
+ for (const { asset, version } of items) {
+  if (asset.type === "rights" || version < 1) continue;
+  const artifactId = assetId(asset), key = JSON.stringify([asset.projectId, artifactId, version]);
+  if (seen.has(key)) continue;
+  seen.add(key);
+  const revision = await readStudioLayerArtifact(db, accountId, { kind: "project", projectId: asset.projectId }, artifactId, version);
+  if (revision === null) throw new StudioSharedRefused("view_changed", "The shared asset changed while it was being read.");
+  const fence = await captureStudioCopiedConsent(db, accountId, revision.revision);
+  if (fence !== null) fences.push(fence);
+ }
+ return fences;
+}
+
+export async function assertStudioSharedConsent(reader: Pick<StateTransaction, "get">, fences: readonly StudioCopiedConsent[], at: string): Promise<void> {
+ for (const fence of fences) if (!(await studioCopiedConsent(reader, fence, at)).covered) {
+  throw new StudioSharedRefused("view_changed", "Recording consent changed while the shared asset was being read.");
+ }
 }
 function kindWord(project: StudioProjectNode, parent?: StudioProjectNode): string {
  if (project.kind === "other") return project.label!;
@@ -332,16 +356,26 @@ function makingSummary(asset: StudioAssetRef, making: StudioAssetMaking): Studio
 async function assetsAt(rt: StudioRuntime, accountId: string, project: StudioProjectNode): Promise<StudioSharedAssetSummary[]> {
  const layer = { kind: "project" as const, projectId: project.projectId };
  const [snapshots, rights, indexed] = await Promise.all([loadStudioLayerArtifacts(rt.db, accountId, layer, sharedLayerTypes(project.kind)), listStudioRights(rt.db, accountId, [layer]), readStudioSharedAssetIndex(rt.db, accountId, project.projectId)]);
- const assets: StudioSharedAssetSummary[] = [];
- for (const snapshot of snapshots) for (const asset of assetParts(snapshot, project.projectId)) {
-  const selected = studioAssetContent(asset, snapshot.content);
-  if (selected !== null) assets.push(summaryOf(project, asset, selected, snapshot.revision, await readStudioAssetState(rt.db, accountId, asset)));
+ const assets: StudioSharedAssetSummary[] = [], withheld = new Set<string>();
+ for (const snapshot of snapshots) {
+  const source = await readStudioLayerArtifact(rt.db, accountId, layer, snapshot.artifactId, snapshot.revision);
+  if (source === null || source.revision.digest !== snapshot.digest) throw new StudioSharedRefused("view_changed", "The shared asset changed while it was being read.");
+  const fence = await captureStudioCopiedConsent(rt.db, accountId, source.revision);
+  if (!(await rt.db.transaction((tx) => studioCopiedConsent(tx, fence, new Date((rt.clock ?? Date.now)()).toISOString()))).covered) {
+   withheld.add(snapshot.artifactId);
+   continue;
+  }
+  for (const asset of assetParts(snapshot, project.projectId)) {
+   const selected = studioAssetContent(asset, snapshot.content);
+   if (selected !== null) assets.push(summaryOf(project, asset, selected, snapshot.revision, await readStudioAssetState(rt.db, accountId, asset)));
+  }
  }
  for (const right of rights) if (right.cites === null) {
   const asset: StudioAssetRef = { projectId: project.projectId, type: "rights", key: right.useId };
   assets.push(summaryOf(project, asset, right as unknown as Json, 1, await readStudioAssetState(rt.db, accountId, asset)));
  }
  for (const asset of indexed) {
+  if (withheld.has(assetId(asset))) continue;
   if (assets.some((item) => item.asset.type === asset.type && item.asset.key === asset.key)) continue;
   const state = await readStudioAssetState(rt.db, accountId, asset);
   // With nothing accepted yet, the owner still finds a version that waits, or the first version they sent back, or the make that has produced no version.
@@ -605,6 +639,10 @@ async function assetValue(rt: StudioRuntime, accountId: string, projects: Studio
 async function assetDocuments(db: StateDatabase, accountId: string, asset: StudioAssetRef, pending: StudioAssetState["pending"]) {
  const layer = { kind: "project" as const, projectId: asset.projectId };
  const current = asset.type === "rights" ? null : await readStudioLayerArtifact(db, accountId, layer, assetId(asset));
+ if (current !== null) {
+  const fence = await captureStudioCopiedConsent(db, accountId, current.revision);
+  if (!(await db.transaction((tx) => studioCopiedConsent(tx, fence, new Date().toISOString()))).covered) throw new StudioSharedRefused("not_found", "Recording consent is unavailable.");
+ }
  const right = asset.type === "rights" ? await readStudioRightsRecord(db, accountId, layer, asset.key) : null;
  let document: Json | null = asset.type === "rights" ? right as unknown as Json | null : current?.content ?? null;
  let selected = studioAssetContent(asset, document);

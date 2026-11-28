@@ -118,7 +118,7 @@ export function productionLibraryScreenView(view: StudioProductionLibraryView, o
   return url;
  };
  return { productionId: view.productionId, kinds: view.kinds.filter((kind) => kind.id !== "all"), kind: view.kind === "all" ? null : view.kind,
-  items: view.items.map((item) => ({ kind: item.kind, caption: item.caption, text: item.text, details: item.details, model: item.model,
+  items: view.items.map((item) => ({ artifactId: item.artifactId, kind: item.kind, caption: item.caption, text: item.text, details: item.details, model: item.model,
    settled: owner && item.settledMicros !== null ? studioMoney(item.settledMicros) : null, stage: item.stage === null ? null : { id: item.stage.id, label: item.stage.label },
-   media: { kind: item.media.kind, url: urlOf(item) } })) };
+   held: item.held, media: item.held === null ? { kind: item.media.kind, url: urlOf(item) } : null })) };
 }

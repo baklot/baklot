@@ -9,6 +9,7 @@ import type { StudioGateRelease } from "../../../../core/src/studio/gate-release
 import type { AgentExecutorChoice } from "./agent-executor.ts";
 import { parseStudioTitle, studioTitlePath } from "./title.ts";
 import type { CreativeStation } from "../../../../core/src/studio/common.ts";
+import { captureStudioAudioConsent, studioAudioReviewConsent } from "./audio/consent.ts";
 import { readStudioArtifact } from "./artifact-store.ts";
 import { changeScopeOf } from "./change-scope.ts";
 import { effectiveStageDefinition, loadStudioStageRegistry } from "./stage-registry.ts";
@@ -209,6 +210,21 @@ export interface StudioProposalPageView extends StudioProposalView {
  readonly stageLink: { readonly text: string; readonly path: string };
 }
 
+/** A proposal's diff may quote the exact base revision, including its recorded input lineage. */
+export async function assertStudioProposalConsent(db: StateDatabase, address: StudioAddress, record: StudioProposalRecord, clock: () => number = Date.now): Promise<void> {
+ const target = record.request.target;
+ const base = await readStudioArtifact(db, { ...address, artifactId: target.artifactId, revision: target.baseRevision });
+ if (base === null) {
+  if (target.artifactId.startsWith("recording/") || target.artifactId.startsWith("transcript/")) throw new StudioViewRefused("not_found", "Recording consent is unavailable.");
+  return;
+ }
+ const snapshot = await captureStudioAudioConsent(db, address);
+ const ref = { artifactId: base.revision.artifactId, revision: base.revision.revision, digest: base.revision.digest };
+ if (!(await db.transaction((tx) => studioAudioReviewConsent(tx, address, new Date(clock()).toISOString(), snapshot, { refs: [ref], digests: [] }))).covered) {
+  throw new StudioViewRefused("not_found", "Recording consent is unavailable.");
+ }
+}
+
 export async function studioProposalPageView(db: StateDatabase, address: StudioAddress, record: StudioProposalRecord, view: StudioProposalView): Promise<StudioProposalPageView> {
  const target = record.request.target;
  const base = await readStudioArtifact(db, { ...address, artifactId: target.artifactId, revision: target.baseRevision });
@@ -217,6 +233,7 @@ export async function studioProposalPageView(db: StateDatabase, address: StudioA
  if (scope === null) throw new StudioViewRefused("not_found", "proposal stage not found");
  const registry = loadStudioStageRegistry();
  const label = effectiveStageDefinition(registry, scope.stageId, { medium, form: null, story: null }).definition.label;
+ await assertStudioProposalConsent(db, address, record);
  return {
   ...view,
   stageId: scope.stageId,

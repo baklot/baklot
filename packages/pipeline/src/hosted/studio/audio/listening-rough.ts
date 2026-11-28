@@ -32,6 +32,7 @@ export { readStudioListeningRoughAcceptance } from "./authorization.ts";
 import { STUDIO_GATE_RELEASE } from "../release-data.ts";
 import { readStudioListeningAcceptance, type StudioListeningAcceptance } from "./acceptance-order.ts";
 import { armStudioSendPermit } from "../send-permit.ts";
+import { captureStudioAudioConsent, studioAudioReviewConsent } from "./consent.ts";
 import { studioAudioLinesOf, studioAudioPlanOf, studioAudioRecordingsInOrder, studioAudioSpeakersOf } from "./plan.ts";
 
 export class StudioListeningRoughRefused extends Error {
@@ -167,7 +168,12 @@ export async function makeStudioListeningRough(
   const planArtifact = state.artifacts.get("production-plan"), script = state.artifacts.get("script"), voiceArtifact = state.artifacts.get("voice-direction");
   const castArtifact = state.artifacts.get("cast"), recordingArtifact = state.artifacts.get("recording-plan"), directionArtifact = state.artifacts.get("directions");
   const cast = validateCast(castArtifact?.content), voice = validateVoiceDirection(voiceArtifact?.content), directions = validateDirections(directionArtifact?.content);
-  if (!planArtifact || !script || !voiceArtifact || !castArtifact || !recordingArtifact || !cast.valid || !voice.valid || !directions.valid || !directions.value.chosen) return { kind: "held", detail: "The recording plan, cast, voice direction or chosen direction is unavailable." };
+  if (!planArtifact || !script || !voiceArtifact || !castArtifact || !recordingArtifact || !directionArtifact || !cast.valid || !voice.valid || !directions.valid || !directions.value.chosen) return { kind: "held", detail: "The recording plan, cast, voice direction or chosen direction is unavailable." };
+  const consentSnapshot = await captureStudioAudioConsent(rt.db, address);
+  const authoringRefs = (await Promise.all([script, voiceArtifact, castArtifact, recordingArtifact, directionArtifact].map(async ({ artifactId, revision }) => {
+    const own = await readStudioArtifact(rt.db, { ...address, artifactId, revision });
+    return own === null ? null : { artifactId, revision, digest: own.revision.digest };
+  }))).filter((ref): ref is ArtifactRef => ref !== null);
   const chosen = directions.value.alternatives[directions.value.chosen];
   const narrator = cast.value.members.find((member) => member.role === "narrator");
   if (!chosen || !narrator || narrator.role !== "narrator" || (narrator.provider !== "elevenLabs" && narrator.provider !== "atlasCloud")) return { kind: "held", detail: "The narrator's supported voice is unavailable." };
@@ -191,6 +197,7 @@ export async function makeStudioListeningRough(
   }
   const assertSpend = async (tx: StateTransaction) => {
     await assertAccepted(tx);
+    if (!(await studioAudioReviewConsent(tx, address, new Date((rt.clock ?? Date.now)()).toISOString(), consentSnapshot, { refs: authoringRefs, digests: [] })).covered) throw new StateConflict("Recording consent is unavailable.");
     if (options.expectedAcceptance !== undefined && studioDigest(await readStudioListeningAcceptance(tx, address)) !== studioDigest(options.expectedAcceptance)) {
       throw new StateConflict("The listening rough acceptance changed before enqueue.");
     }
@@ -264,6 +271,8 @@ export async function makeStudioListeningRough(
   const guard = async (tx: StateTransaction) => {
     await assertStudioWorkActive(tx, address, epoch);
     await assertAccepted(tx);
+    const mediaRefs = refs.filter((ref) => ref.artifactId === "temp-score" || ref.artifactId.startsWith("scratch-narration/"));
+    if (!(await studioAudioReviewConsent(tx, address, new Date((rt.clock ?? Date.now)()).toISOString(), consentSnapshot, { refs: [...authoringRefs, ...mediaRefs], digests: mediaRefs.map((ref) => ref.digest) })).covered) throw new StateConflict("Recording consent is unavailable.");
     if (!sameStudioCommitFence(fence, await studioCommitFence(tx, address))) throw new StateConflict("The listening rough inputs changed.");
     const pointers = await Promise.all(refs.map((ref) => tx.get<StudioPointer>(studioArtifactPointerPath(address.accountId, address.productionId, ref.artifactId))));
     const moved = pointers.findIndex((pointer, index) => !pointer || pointer.revision !== refs[index]!.revision || pointer.digest !== refs[index]!.digest);

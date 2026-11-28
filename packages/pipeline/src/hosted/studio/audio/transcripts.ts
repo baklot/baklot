@@ -8,10 +8,9 @@ import { StateConflict, type StateDatabase, type StateTransaction } from "../../
 import { readStudioArtifact, studioArtifactFence, writeStudioArtifact, StudioArtifactConflict } from "../artifact-store.ts";
 import { studioArtifactPointerPath, studioDigest, type StudioRuntime } from "../contract.ts";
 import type { StudioAddress } from "../controller-core.ts";
-import { ledgerRights } from "../production-rights.ts";
 import { assertStudioWorkActive } from "../resume-hold.ts";
 import { armStudioSendPermit } from "../send-permit.ts";
-import { captureStudioAudioConsent, studioRecordingConsent } from "./consent.ts";
+import { captureStudioAudioConsent, studioAudioReviewConsent } from "./consent.ts";
 
 function transcriptId(file: ArtifactRef, recordingId: string): string {
  const prefix = `recording/${recordingId}/`;
@@ -50,11 +49,11 @@ export async function readStudioTranscripts(db: StateDatabase, address: StudioAd
    const pointer = await tx.get<StudioPointer>(studioArtifactPointerPath(address.accountId, address.productionId, "recording-set"));
    if (!pointer || pointer.revision !== set.pointer.revision || pointer.digest !== set.pointer.digest) return null;
    if (snapshot.medium === "audio" && await studioArtifactFence(tx, address) !== snapshot.fence) return null;
-   const records = await ledgerRights(tx, address), at = new Date(clock()).toISOString();
+   const at = new Date(clock()).toISOString();
    const result: StudioTranscriptRead[] = [];
    for (const [index, item] of parsed.value.items.entries()) {
     if (item.file === null) continue;
-    const consent = studioRecordingConsent(records, item.recordingId, item.file, at, snapshot.medium === "audio" ? snapshot.plan : null);
+    const consent = await studioAudioReviewConsent(tx, address, at, snapshot, { refs: [item.file], digests: [item.file.digest] });
     if (!consent.covered) result.push({ recordingId: item.recordingId, withheld: consent.reason });
     else if (values[index] !== null) result.push(values[index]!);
    }
@@ -85,13 +84,12 @@ export async function transcribeStudioRecording(rt: StudioRuntime, address: Stud
  const snapshot = await captureStudioAudioConsent(rt.db, address);
  if (snapshot.medium !== "audio") throw new StateConflict("recording plan unavailable");
  const assertCurrent = async (tx: StateTransaction) => {
-  const [set, actual, records] = await Promise.all([
+  const [set, actual] = await Promise.all([
    tx.get<StudioPointer>(studioArtifactPointerPath(address.accountId, address.productionId, "recording-set")),
    tx.get<StudioPointer>(studioArtifactPointerPath(address.accountId, address.productionId, file.artifactId)),
-   ledgerRights(tx, address),
   ]);
   if (!set || set.revision !== pointer.revision || set.digest !== pointer.digest || !actual || actual.digest !== file.digest || actual.revision !== file.revision) throw new StateConflict("recording changed");
-  if (await studioArtifactFence(tx, address) !== snapshot.fence || !studioRecordingConsent(records, recordingId, file, new Date((rt.clock ?? Date.now)()).toISOString(), snapshot.plan).covered) throw new StateConflict("recording consent unavailable");
+  if (!(await studioAudioReviewConsent(tx, address, new Date((rt.clock ?? Date.now)()).toISOString(), snapshot, { refs: [file], digests: [file.digest] })).covered) throw new StateConflict("recording consent unavailable");
  };
  const permit = await armStudioSendPermit(rt, address, { kind: "decoder", expectedEpoch: epoch, ttlMs: TRANSCRIBE_TIMEOUT_MS + 60_000 + 2 * rt.maxClockSkewMs, subject: { operation: "transcribe-recording", recording: file }, guard: assertCurrent });
  const controller = new AbortController();

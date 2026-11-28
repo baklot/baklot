@@ -232,7 +232,7 @@ export function createStudioAgentWorkAdapter(options: {
         const value = item.value as { noteId: string; body: string; anchor: unknown };
         return { noteId: value.noteId, body: value.body, anchor: value.anchor };
       });
-      fence = await fenceAgentReviewMedia(rt, address, fence, assembled.parts, assembled.evidence, assembled.items);
+      fence = await fenceAgentReviewMedia(rt, address, fence, assembled.parts, assembled.evidence, assembled.items, assembled.consent);
       const sent = await recordAgentWorkSend(rt, address, { workId: claimed.workId, lease, instructionsDigest: instructions.digest, context: assembled.context, fence });
       const challengeId = agentWorkChallenge(sent);
       if (challengeId === null) throw new StateValueIntegrityError("served work has no challenge");
@@ -266,7 +266,7 @@ export function createStudioAgentWorkAdapter(options: {
       let fence = await prepareAgentWorkFence(rt, address, work.workId);
       const assembled = await assembleAgentContext(rt, address, work, { reviewSource }, { expectedEpoch: lease.workEpoch ?? null });
       if (assembled.kind !== "ready" || work.context === null || canonicalStateJson(assembled.context) !== canonicalStateJson(work.context) || studioDigest(assembled.sourceFence) !== studioDigest(fence.source)) throw new StateConflict("binding_moved");
-      fence = await fenceAgentReviewMedia(rt, address, fence, assembled.parts, assembled.evidence, assembled.items);
+      fence = await fenceAgentReviewMedia(rt, address, fence, assembled.parts, assembled.evidence, assembled.items, assembled.consent);
       const checked = instructions.answerSchemaName === "agent_read" ? validateAgentRead(work, answer, work.context, medium)
         : instructions.answerSchemaName === "agent_generation" ? validateAgentGeneration(work, answer, work.context, medium)
           : await validateAgentMade(rt, address, work, answer, work.context);

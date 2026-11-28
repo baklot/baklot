@@ -37,6 +37,7 @@ export async function runIsolatedListeningRough(transport: ListeningTransport, r
  const unique = [...new Map(refs.map((ref) => [ref.digest, ref])).values()];
  const inputs: { digest: string; bytes: number; path: string }[] = [];
  let inputBytes = 0;
+ await boundary?.authorize();
  for (const ref of unique) {
   const stored = await transport.store.get(ref.digest as ArtifactDigest);
   if (!stored) throw new ReviewMediaError("source_missing", "Listening rough audio is missing");

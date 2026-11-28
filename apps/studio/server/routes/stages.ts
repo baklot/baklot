@@ -5,6 +5,9 @@ import type { StudioPerson } from "../../../../packages/pipeline/src/hosted/stud
 import type { StudioAddress } from "../../../../packages/pipeline/src/hosted/studio/controller-core.ts";
 import { studioAccessOf, StudioAccessRefused, type StudioAccess } from "../../../../packages/pipeline/src/hosted/studio/access.ts";
 import { productionMedium } from "../../../../packages/pipeline/src/hosted/studio/commission-store.ts";
+import { readStudioTranscripts } from "../../../../packages/pipeline/src/hosted/studio/audio/transcripts.ts";
+import { captureStudioAudioConsent, studioAudioReviewConsent } from "../../../../packages/pipeline/src/hosted/studio/audio/consent.ts";
+import { readStudioArtifact } from "../../../../packages/pipeline/src/hosted/studio/artifact-store.ts";
 import { readScopedStudioHome, readScopedStudioFrame, readScopedStudioStageView } from "../../../../packages/pipeline/src/hosted/studio/scope.ts";
 import { readStudioHomeGroups } from "../../../../packages/pipeline/src/hosted/studio/shared-views.ts";
 import { isStudioProductionArchived } from "../../../../packages/pipeline/src/hosted/studio/production-listing.ts";
@@ -243,7 +246,32 @@ export function stageRoutes(rt: StudioRuntime): StudioRouteModule {
         await guarded(async () => {
           const access = await accessOf(rt, ctx, session);
           const options = await optionsOf(rt, access.address.accountId, timeZoneOf(ctx.url.searchParams.get("tz")), session.accountId);
-          ctx.json(200, await readScopedStudioStageView(rt, access, stageId, options, (accountId) => listAgentGrants({ db: rt.db }, accountId)));
+          const view = await readScopedStudioStageView(rt, access, stageId, options, (accountId) => listAgentGrants({ db: rt.db }, accountId));
+          if (stageId === "pages" && "blocks" in view.made) {
+            const blocks = view.made.blocks;
+            const pages = blocks.filter((block) => block.type === "page" && block.artifactId !== null && block.revision !== null);
+            if (pages.length > 0) {
+              const snapshot = await captureStudioAudioConsent(rt.db, access.address);
+              const refs = await Promise.all(pages.map(async (page) => {
+                if (page.type !== "page" || page.artifactId === null || page.revision === null) throw new HttpError(409, "view_changed");
+                const artifact = await readStudioArtifact(rt.db, { ...access.address, artifactId: page.artifactId, revision: page.revision });
+                if (artifact === null) throw new HttpError(409, "view_changed");
+                return { artifactId: page.artifactId, revision: page.revision, digest: artifact.revision.digest };
+              }));
+              if (!(await rt.db.transaction((tx) => studioAudioReviewConsent(tx, access.address, new Date((rt.clock ?? Date.now)()).toISOString(), snapshot, { refs, digests: [] }))).covered) throw new HttpError(409, "view_changed");
+            }
+            const spoken = blocks.flatMap((block, index) => block.type === "heading" && block.text.startsWith("As it was spoken: ")
+              ? [{ id: block.text.slice("As it was spoken: ".length), next: blocks[index + 1] }] : []);
+            if (spoken.length > 0) {
+              const current = await readStudioTranscripts(rt.db, access.address, rt.clock);
+              for (const item of spoken) {
+                const transcript = current.find((entry) => entry.recordingId === item.id);
+                const expected = transcript === undefined ? null : "withheld" in transcript ? "Words withheld because consent is not on record." : transcript.text;
+                if (item.next?.type !== "read" || item.next.text !== expected) throw new HttpError(409, "view_changed");
+              }
+            }
+          }
+          ctx.json(200, view);
         });
       },
     },

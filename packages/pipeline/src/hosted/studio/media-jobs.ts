@@ -28,6 +28,7 @@ import { assertStateMutationBudget } from "../state-values.ts";
 import { admitStudioRequest, capIn, createStudioOperationAuthority, loadStudioAdmissionFacts, selectionDraftOver, storedRoutingOf, StudioAdmissionHeld, StudioCatalogChanged, type PreparedStudioAdmission, type StudioAdmissionContext, type StudioReadmissionBound } from "./admission.ts";
 import { animaticGreenlightBudgetId, assertAnimaticSpendStillAuthorized, STUDIO_GREENLIGHT_HELD_DETAIL, StudioGreenlightGone } from "./animatic-greenlight.ts";
 import { assertStudioListeningAuthorization, assertStudioListeningCallsCurrent, STUDIO_LISTENING_ACCEPTANCE_HELD_DETAIL, StudioListeningAcceptanceGone } from "./audio/authorization.ts";
+import { captureStudioAudioConsent, studioAudioReviewConsent, studioProviderInputHasRecording, type StudioAudioConsentSnapshot } from "./audio/consent.ts";
 import { productionMedium } from "./commission-store.ts";
 import { assertStudioAssetGenerationRequestCurrent, prepareStudioAssetGenerationRequestInTransaction, readStudioAssetGenerationRequest, recoverDeclinedStudioAssetGeneration, type StudioAssetGenerationOwnerFence, type StudioAssetGenerationRequest, type StudioAssetGenerationRequestInput } from "./asset-generation-request.ts";
 import { isRecordedMadeAssetRefusal, proposeStudioMadeAsset } from "./asset-result.ts";
@@ -220,6 +221,11 @@ function mediaRefs(draft: StudioMediaRequestDraft): readonly { readonly ref: Stu
  }
 }
 
+function mediaConsentScope(payload: StudioMediaActionPayload) {
+ const inputs = mediaRefs(payload.draft).map(({ ref }) => ({ artifactId: ref.artifactId, revision: ref.revision, digest: ref.digest }));
+ return { refs: [...payload.result.inputs, ...inputs], digests: inputs.map((ref) => ref.digest) };
+}
+
 async function assertInputs(db: StateDatabase, address: StudioAddress, draft: StudioMediaRequestDraft): Promise<void> {
  for (const { ref, prefix } of mediaRefs(draft)) {
   if (!ref.mediaType.startsWith(prefix)) throw new StateConflict("provider input media type does not match the job");
@@ -266,9 +272,20 @@ function isAnimaticSource(operationClass: string, result: StudioMediaResultTarge
 async function graphBinding(db: StateDatabase, address: StudioAddress, operationClass: string, result: StudioMediaResultTarget): Promise<{ readonly digest: string; readonly inputs: readonly ArtifactRef[] } | null> {
  if (operationClass === "board-study") return boardStudyBinding(db, address, result);
  if (!isAnimaticSource(operationClass, result)) return null;
- const binding = studioArtifactInputDigest(await loadStudioBindingState(db, address), result.artifactId);
+ const state = await loadStudioBindingState(db, address);
+ const binding = studioArtifactInputDigest(state, result.artifactId);
  if (!binding.ok) throw new StudioAdmissionHeld("prohibition", "The animatic inputs are unavailable. Nothing was sent or reserved.");
- return { digest: binding.digest, inputs: [] };
+ const ids = result.type === "scratch-narration"
+  ? ["script", "voice-direction", "cast", ...(state.medium === "audio" ? ["recording-plan"] : [])]
+  : ["brief", "constraints", "deliverables", "recording-plan", "directions"];
+ const inputs: ArtifactRef[] = [];
+ for (const artifactId of ids) {
+  const bound = state.artifacts.get(artifactId);
+  if (bound === undefined) continue;
+  const own = await readStudioArtifact(db, { ...address, artifactId, revision: bound.revision });
+  if (own !== null && own.revision.digest === bound.digest) inputs.push({ artifactId, revision: bound.revision, digest: bound.digest });
+ }
+ return { digest: binding.digest, inputs };
 }
 
 /** The accepted call cannot move between scheduling, admission, and dispatch. */
@@ -632,6 +649,11 @@ async function prepareMedia(db: StateDatabase, address: StudioAddress, payload: 
   if (request.actionId !== actionId) throw new StateConflict("asset generation action changed");
  }
  assertTechniqueImage(payload, true);
+ if (await db.transaction((tx) => studioProviderInputHasRecording(tx, address, mediaConsentScope(payload)))) throw new StudioAdmissionHeld("prohibition", "Recording-derived provider inputs are unavailable. Nothing was sent or reserved.");
+ const consent = await captureStudioAudioConsent(db, address);
+ if (!(await db.transaction((tx) => studioAudioReviewConsent(tx, address, new Date((runtime.clock ?? Date.now)()).toISOString(), consent, mediaConsentScope(payload)))).covered) {
+  throw new StudioAdmissionHeld("prohibition", "Recording consent is unavailable. Nothing was sent or reserved.");
+ }
  if ((payload.operationClass === "still-edit" && payload.technique !== "edit-by-note" && payload.technique !== "stage-real-product") ||
   (payload.operationClass === "shot-edit" && payload.technique !== "edit-by-note")) throw new StudioAdmissionHeld("prohibition", EDIT_DETAIL);
  if (payload.studyAuthorization !== undefined) {
@@ -737,12 +759,13 @@ function authorityOf(db: StateDatabase, address: StudioAddress, runtime: StudioM
    // consumed: a permit issued before a crash is consumed by the recovery, long after the reservation, and the reservation's fence
    // is not compared then. The fence is read first, so the transaction that issues or consumes the permit refuses a later decision.
    const action = await db.get<Action>(hostedActionPath(address.accountId, lease.actionId));
-   if ((action?.payload as unknown as StudioMediaActionPayload | undefined)?.requiresGreenlight !== true) return null;
+   const consent = await captureStudioAudioConsent(db, address);
+   if ((action?.payload as unknown as StudioMediaActionPayload | undefined)?.requiresGreenlight !== true) return { consent };
    const greenlightFence = await studioCommitFence(db, address);
    const payload = action!.payload as unknown as StudioMediaActionPayload;
    if (payload.listeningAuthorization !== undefined) await assertStudioListeningAuthorization(db, address, runtime.release, payload.listeningAuthorization);
    else await assertAnimaticSpendStillAuthorized(db, address, runtime.release);
-   return { greenlightFence };
+   return { greenlightFence, consent };
   },
   quote: async (tx, context) => {
    const payload = context.action.payload as unknown as StudioMediaActionPayload;
@@ -753,6 +776,11 @@ function authorityOf(db: StateDatabase, address: StudioAddress, runtime: StudioM
    await base.dispatch(tx, context);
    const payload = context.action.payload as unknown as StudioMediaActionPayload;
    if (context.phase !== "dispatch") return;
+   if (await studioProviderInputHasRecording(tx, address, mediaConsentScope(payload))) throw new StateConflict("recording-derived provider input is prohibited");
+   const consent = (context.preparedAuthority as { readonly consent?: StudioAudioConsentSnapshot } | null | undefined)?.consent;
+   if (consent === undefined) throw new StateConflict("recording consent snapshot unavailable");
+   const coverage = await studioAudioReviewConsent(tx, address, new Date((runtime.clock ?? Date.now)()).toISOString(), consent, mediaConsentScope(payload));
+   if (!coverage.covered) throw new StudioRightsHeld(coverage.reason, "Recording consent is unavailable.");
    if (payload.studyAuthorization !== undefined) await assertStudyAuthorization(tx, address, studyAuthorizationSchema.parse(payload.studyAuthorization), false);
    if (payload.listeningAuthorization !== undefined) await assertStudioListeningCallsCurrent(tx, address, payload.listeningAuthorization);
    if (payload.requiresGreenlight === true) {
@@ -1094,10 +1122,15 @@ async function dispatch(db: StateDatabase, address: StudioAddress, lease: Lease,
  const fetchState = { refusal: null } as StudioMediaFetchState;
  let sent: StudioSendResult;
  let refusedAtWire: "greenlight_gone" | "listening_acceptance_gone" | null = null;
+ let recordingInputRefused = false;
  try {
   sent = await withHostedExecution(() => withHostedSpendAuthority(async (transport) => {
    if (operationTransportDigest(transport) !== prepared.transportDigest) throw new StateConflict("media submit differs from its authorized transport");
    await assertClaim(db, address, lease, revision, runtime);
+   if (await db.transaction((tx) => studioProviderInputHasRecording(tx, address, mediaConsentScope(payload)))) {
+    recordingInputRefused = true;
+    throw new StateConflict("recording-derived provider input is prohibited");
+   }
    // A paid animatic source is sent only while the board's greenlight stands, asked last: in the continuation that makes the request.
    if (payload.requiresGreenlight === true) {
     try { await assertGreenlightAtWire(db, address, runtime.release, payload); }
@@ -1109,6 +1142,10 @@ async function dispatch(db: StateDatabase, address: StudioAddress, lease: Lease,
    }
   }, () => runtime.transport.send({ operationClass: payload.operationClass, transport: prepared.transport, handle: prepared.handle }, sendContext(address, operation, payload, key, runtime, lease, fetchState))));
  } catch (error) { sent = { providerJobId: null, failed: error instanceof Error ? error.message : String(error) }; }
+ if (recordingInputRefused) {
+  await operations.cancelReservedOperation(operation.id, { guard: guardClaim(address, lease, revision, runtime), refusedBeforeWire: sendPermit });
+  return finish(db, address, lease, revision, runtime, { outcome: "held", reason: "prohibition", detail: "Recording-derived provider inputs are unavailable. Nothing was sent." });
+ }
  // The authority threw ahead of the scope's one request, so none was made: the consumed permit is released, and the source is held as it is at admission.
  if (refusedAtWire) {
   await operations.cancelReservedOperation(operation.id, { guard: guardClaim(address, lease, revision, runtime), refusedBeforeWire: sendPermit, reason: refusedAtWire });

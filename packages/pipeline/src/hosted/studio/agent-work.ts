@@ -24,8 +24,9 @@ import { agentWorkAuthority } from "./agent-work-authority.ts";
 import { readStudioAgentReviewSource } from "./agent-review-source.ts";
 import type { StudioAgentReviewSourcePort } from "./agent-ports.ts";
 import type { StudioStoredMedia } from "./media-ports.ts";
+import { captureStudioAudioConsent, studioAudioReviewConsent } from "./audio/consent.ts";
 import { studioGrantedMediaFrom } from "./media-store.ts";
-import { assembleAgentContext, effectiveSources, STUDIO_AGENT_REVIEW_NOT_READY, studioAgentGateNodes, studioAgentInputAccepted, studioAgentMediaOwner, studioAgentRequiredInputs, studioAgentStageScope, type StudioAgentContextPart } from "./agent-context.ts";
+import { assembleAgentContext, effectiveSources, STUDIO_AGENT_REVIEW_NOT_READY, studioAgentGateNodes, studioAgentInputAccepted, studioAgentMediaOwner, studioAgentRequiredInputs, studioAgentStageScope, type StudioAgentConsentFence, type StudioAgentContextPart } from "./agent-context.ts";
 import { agentCandidateHeadPath, agentCandidatePath, agentWorkIndexPath, agentWorkOpenFits, agentWorkOpenPath, agentWorkPath, closeProductionAgentWork, effectiveAgentExecutor, pruneTerminalAgentWork, readAgentWork, readAgentWorkIndex, readAgentWorkOpen, readStageAgentReadHead, readStageAgentState, studioCandidateTargetDigest, type StudioStageAgentState } from "./agent-records.ts";
 import { readAgentExecutor } from "./agent-executor.ts";
 import { loadStudioAgentTasks } from "./agent-instructions.ts";
@@ -308,6 +309,7 @@ export interface StudioAgentInputFence {
   readonly notesStage: CreativeStation;
   readonly candidate: { readonly stageId: CreativeStation; readonly id: string; readonly headDigest: string; readonly recordDigest: string } | null;
   readonly reviewMedia?: readonly { readonly ref: StudioReviewRenditionRef; readonly snapshotDigest: string }[];
+  readonly consent?: StudioAgentConsentFence;
   readonly provenance: readonly { readonly path: string; readonly digest: string }[];
 }
 export async function prepareAgentWorkFence(rt: StudioRuntime, address: StudioAddress, id: string): Promise<StudioAgentInputFence> {
@@ -316,6 +318,7 @@ export async function prepareAgentWorkFence(rt: StudioRuntime, address: StudioAd
   if (work === null || work.state !== "running" || work.lease === null) throw new StateConflict("work is not claimed");
   await assertStudioWorkActive(rt.db, address, work.lease.workEpoch ?? null);
   const [env, commission] = await Promise.all([prepareEnvironment(rt, address), commissionOf(rt, address)]);
+  const consent: StudioAgentConsentFence = { snapshot: await captureStudioAudioConsent(rt.db, address), scope: { refs: [], digests: [] } };
   if (work.kind === "make" && inputDigest(work.stageId, env, commission, address.productionId)?.digest !== work.inputBindingDigest) throw new StateConflict("binding_moved");
   for (const base of work.bases) {
     const current = env.source.snapshots.find((item) => item.artifactId === base.artifactId);
@@ -341,7 +344,7 @@ export async function prepareAgentWorkFence(rt: StudioRuntime, address: StudioAd
     if (makers.unknown !== null || makers.roles.has(work.role)) throw new StateConflict("binding_moved");
     mergeProvenance(provenance, makers.fences);
   }
-  return { productionId: address.productionId, workId: id, source: env.source.source, heads: [...env.heads].map(([stageId, head]) => ({ stageId, digest: studioDigest(head) })), commissionDigest: commission?.digest ?? null, notesHeadDigest: studioDigest(notesHead), notesStage, candidate, provenance: [...provenance].map(([path, digest]) => ({ path, digest })) };
+  return { productionId: address.productionId, workId: id, source: env.source.source, heads: [...env.heads].map(([stageId, head]) => ({ stageId, digest: studioDigest(head) })), commissionDigest: commission?.digest ?? null, notesHeadDigest: studioDigest(notesHead), notesStage, candidate, consent, provenance: [...provenance].map(([path, digest]) => ({ path, digest })) };
 }
 
 function matchesReviewRendition(ref: StudioReviewRenditionRef, current: StudioReviewMediaRead | null, items: StudioReviewItems | null = null): boolean {
@@ -351,8 +354,9 @@ function matchesReviewRendition(ref: StudioReviewRenditionRef, current: StudioRe
 }
 
 /** Bind each exact served rendition to its current indexed, finished review copy. */
-export async function fenceAgentReviewMedia(rt: StudioRuntime, address: StudioAddress, fence: StudioAgentInputFence, parts: readonly StudioAgentContextPart[], evidence: readonly StudioReviewRenditionRef[] = [], items: ReadonlyMap<string, StudioReviewItems> = new Map()): Promise<StudioAgentInputFence> {
+export async function fenceAgentReviewMedia(rt: StudioRuntime, address: StudioAddress, fence: StudioAgentInputFence, parts: readonly StudioAgentContextPart[], evidence: readonly StudioReviewRenditionRef[] = [], items: ReadonlyMap<string, StudioReviewItems> = new Map(), consent?: StudioAgentConsentFence): Promise<StudioAgentInputFence> {
   const snapshots: { ref: StudioReviewRenditionRef; snapshotDigest: string }[] = [];
+  if (fence.consent?.snapshot.medium === "audio" && consent === undefined) throw new StateConflict("binding_moved");
   const refs = [...parts.flatMap((part) => part.kind !== "text" && "rendition" in part ? [part.rendition] : []), ...evidence];
   for (const ref of refs) {
     const current = await studioReviewMediaFor(rt.db, address, ref.stageId, ref.version);
@@ -362,12 +366,13 @@ export async function fenceAgentReviewMedia(rt: StudioRuntime, address: StudioAd
     if (snapshots.some((item) => item.ref.stageId === ref.stageId && item.ref.version === ref.version && item.snapshotDigest !== snapshotDigest)) throw new StateConflict("binding_moved");
     snapshots.push({ ref, snapshotDigest });
   }
-  return { ...fence, reviewMedia: snapshots };
+  return { ...fence, reviewMedia: snapshots, ...(consent === undefined ? {} : { consent }) };
 }
 /** A send's reservation and dispatch authorization must call this before their writes. */
 export async function assertAgentWorkFenceInTransaction(tx: StateTransaction, rt: StudioRuntime, address: StudioAddress, fence: StudioAgentInputFence, lease: AgentWorkLease, runner?: AgentRunnerLease): Promise<void> {
   await assertStudioWorkActive(tx, address, lease.workEpoch ?? null);
   if (runner !== undefined && (runner.workEpoch ?? null) !== (lease.workEpoch ?? null)) throw new StateConflict("stale or expired runner lease");
+  if (fence.consent !== undefined && !(await studioAudioReviewConsent(tx, address, new Date(nowOf(rt)).toISOString(), fence.consent.snapshot, fence.consent.scope)).covered) throw new StateConflict("binding_moved");
   if (fence.productionId !== address.productionId) throw new StateConflict("binding_moved");
   const [work, index, source, heads, notes, commission, candidateHead, candidateRecord, provenance, reviewMedia] = await Promise.all([
     readAgentWork(tx, address, fence.workId), readAgentWorkIndex(tx, address),
