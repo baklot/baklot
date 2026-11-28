@@ -15,7 +15,7 @@ import { ProductionRepository, hostedProductionPath, type Json, type Production 
 import { readStudioArtifact, writeStudioArtifact } from "../../src/hosted/studio/artifact-store.ts";
 import { studioCommissionPolicy } from "../../src/hosted/studio/commission.ts";
 import { INTENT_UNIT, studioDigest, studioHeadPath, studioPolicyPath, type StudioRuntime } from "../../src/hosted/studio/contract.ts";
-import { enqueueStudioGateAction, finishStudioGateAction, loadStudioBindingState, openStudioIntentReview, readStudioLiveReviewBindings, recompileStudioPlan, startStudioIntent } from "../../src/hosted/studio/controller.ts";
+import { enqueueStudioGateAction, finishStudioGateAction, loadStudioBindingState, openStudioIntentReview, readStudioLiveReviewBindings, readStudioProductionView, recompileStudioPlan, startStudioIntent } from "../../src/hosted/studio/controller.ts";
 import { loadStudioRun, readStudioHead, type StudioAddress } from "../../src/hosted/studio/controller-core.ts";
 import { studioArtifactInputDigest } from "../../src/hosted/studio/graph.ts";
 import { STUDIO_STAGE_CALL_HEAD_FORMAT } from "../../src/hosted/studio/kind.ts";
@@ -28,6 +28,8 @@ import { loadStudioStageRegistry } from "../../src/hosted/studio/stage-registry.
 import { addStudioRecording } from "../../src/hosted/studio/audio/recordings.ts";
 import { makeStudioListeningRough } from "../../src/hosted/studio/audio/listening-rough.ts";
 import { readStudioTranscripts, transcribeStudioRecording } from "../../src/hosted/studio/audio/transcripts.ts";
+import { advanceEditorial } from "../../src/hosted/studio/editorial/advance.ts";
+import { canMakeFinal } from "../../src/hosted/studio/editorial/finishing-candidates.ts";
 import { AUDIO_CLOCK, audioRecordingFixture } from "./fixtures/audio-recording.ts";
 import { passkeyResponse, testPasskeyVerifier } from "./fixtures/greenlight-passkey.ts";
 import { f1Release } from "./fixtures/synthetic-production.ts";
@@ -146,6 +148,14 @@ describe("sound intent through recording with a worker-rendered seeded rough", (
       expect(transcript).toMatchObject({ recordingId: "R01", text: "Hello, world!", recording: { digest: `sha256:${hex}` } });
       expect(await readStudioTranscripts(w.db, w.address)).toEqual([transcript]);
       expect((await ledgerRights(w.db, w.address)).some((use) => use.kind === "consent" && use.scopeId === "R01" && use.cites === grant.useId)).toBe(true);
+      const view = await readStudioProductionView(w.db, w.address, release);
+      expect(view.state.medium).toBe("audio");
+      expect(view.state.audioPlan?.ok).toBe(true);
+      expect(view.state.plan).toEqual({ ok: false, failures: [{ field: "medium", reason: "a sound-only production has no picture plan" }] });
+      const editorial = { ...rt, editorial: { worker: null, jobs: { start: async () => false } } };
+      expect(await advanceEditorial(editorial, w.address)).toEqual({ renderIds: [], started: false });
+      expect(await canMakeFinal(editorial, w.address)).toMatchObject({ ok: false, line: "This stage waits for the picture lock: the picture has to stop changing first." });
+      expect((await loadStudioRun(w.db, w.address, (await readStudioHead(w.db, w.address))!)).run.stations.find((station) => station.slug === "produce")?.status).not.toBe("locked");
     } finally { await source.dispose(); await speech.dispose(); await w.close(); }
   }, 180_000);
 });

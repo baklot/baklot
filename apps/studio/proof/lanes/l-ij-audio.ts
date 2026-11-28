@@ -423,6 +423,7 @@ async function runAudio(stack: LaneStack): Promise<readonly string[]> {
     requireThat(transcript && "text" in transcript && transcript.text === "Hello, world!" && transcript.recording.digest === `sha256:${wav.hex}`, `fake speech transcript missing or mismatched: ${JSON.stringify(transcripts)}`);
     lines.push("transcript written for R01 by the fake speech tool: Hello, world!");
   }
+  lines.push("not proven: audio final lock needs the sound-only editorial timeline (finished-cut requires picture-treatment, plans.ts requires a renderable picture), owned by the cut lane");
 
   await screenshotStages(stack, productionId, lines);
   const state = await loadStudioBindingState(db, address);
