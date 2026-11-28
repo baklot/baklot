@@ -1,3 +1,4 @@
+import { studioActionBudgetId, studioCallBudgetId } from "../../src/hosted/studio/call-budget.ts";
 import { describe, expect, test } from "bun:test";
 import workFixture from "../../../../contracts/studio/agent-work/valid-queued.json";
 import { studioAgentWorkRecordSchema } from "../../../core/src/studio/agent-work.ts";
@@ -518,6 +519,24 @@ describe("agent gate work leases", () => {
       expect(observed.writes()).toBe(0);
       expect(JSON.stringify(await Promise.all(paths.map((path) => f.db.get(path))))).toBe(before);
     }
+  });
+
+  test("Make again keeps the budget the held work drew on: the retry of work held for want of room is not an unpriced start", async () => {
+    const f = await heldGateForRetry("assistant");
+    const budgetId = studioCallBudgetId("stage_call", "call_original");
+    await f.db.transaction(async (tx) => {
+      const previous = await readAgentWork(tx, ADDRESS, f.work.workId);
+      if (!previous) throw new Error("gate fixture missing");
+      tx.set(agentWorkPath(ADDRESS, previous.workId), { ...previous, startedBy: { ...previous.startedBy, kind: "stage_call", id: "call_original" } });
+    });
+    expect(await studioActionBudgetId(f.db, ADDRESS, { studioWorkId: f.work.workId })).toBe(budgetId);
+    const view = await readStudioStageCallView(f.rt, ADDRESS, OWNER, "script-review", viewOptions);
+    const retry = await queueMakeAgain(f.rt, ADDRESS, { person: OWNER, stageId: "script-review", viewDigest: view.viewDigest, options: viewOptions });
+    if (!retry.workId) throw new Error("retry missing");
+    const next = await readAgentWork(f.db, ADDRESS, retry.workId);
+    expect(next?.startedBy.kind).toBe("make_again");
+    expect(next?.budgetId).toBe(budgetId);
+    expect(await studioActionBudgetId(f.db, ADDRESS, { studioWorkId: retry.workId })).toBe(budgetId);
   });
 
   test("gate retry claim refuses a forged handoff or a live predecessor", async () => {

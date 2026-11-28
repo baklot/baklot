@@ -1,3 +1,5 @@
+import { confirmStudioStudyPrice } from "./study-price.ts";
+import { STUDIO_UNPRICED_BUDGET, studioActionBudgetId, studioCallBudgetId, studioOperationBudgetId, studioWorkBilledTo } from "./call-budget.ts";
 import { randomBytes } from "node:crypto";
 import { studioAgentItemPatterns, studioAgentTaskSchema, type StudioAgentTask } from "../../../../core/src/studio/agent-task.ts";
 import type { StudioStageDefinition } from "../../../../core/src/studio/stage.ts";
@@ -203,6 +205,41 @@ async function prepareEnvironment(rt: StudioRuntime, address: StudioAddress): Pr
   }
   const notApplicable = new Set(rows.filter((row) => row.notApplicable !== null).map((row) => row.stage.id));
   return { source, scope, stages: new Map(rows.map((row) => [row.stage.id, row.stage])), bindings: new Map(rows.map((row) => [row.stage.id, row.binding])), heads: new Map(rows.map((row) => [row.stage.id, row.head])), calls: new Map(rows.map((row) => [row.stage.id, row.calls])), inputs, notApplicable };
+}
+
+/** The id a pricing preview gives the call the owner has not yet made. */
+export const STUDIO_HYPOTHETICAL_CALL_ID = "call_preview";
+
+/** A stage call the owner is about to make, for a pricing preview: nothing records it. */
+export interface StudioHypotheticalCall {
+  readonly stageId: CreativeStation;
+  readonly call: "accept" | "send_back";
+  readonly person: StudioPerson;
+  readonly at: string;
+}
+
+/**
+ * The environment as the engine would find it once the call was recorded: the call stands on the stage's binding, an accept
+ * counts as its accepted input, and a send back names the notes still open (none open means no call can be made, and the
+ * environment is returned as it is).
+ */
+async function withHypotheticalCall(rt: StudioRuntime, address: StudioAddress, env: PreparedEnvironment, hypothetical: StudioHypotheticalCall): Promise<PreparedEnvironment> {
+  const { stageId, call, person, at } = hypothetical;
+  const stage = env.stages.get(stageId);
+  const binding = env.bindings.get(stageId);
+  if (stage === undefined || binding === undefined || env.notApplicable.has(stageId)) return env;
+  const existing = env.calls.get(stageId) ?? [];
+  let noteIds: string[] = [];
+  if (call === "send_back") {
+    const states = noteStates(await readStageNotes(rt.db, address, stageId), await readStageNoteSends(rt.db, address, stageId, existing, env.scope));
+    noteIds = states.filter((item) => item.state === "open" && (stage.decision !== null || item.note.madeOn.bindingDigest === binding.digest)).map((item) => item.note.id);
+    if (noteIds.length === 0) return env;
+  }
+  const recorded: StageCall = { schemaVersion: 1, id: STUDIO_HYPOTHETICAL_CALL_ID, productionId: address.productionId, stageId, call, binding: { artifacts: [...binding.artifacts], evidence: [...binding.evidence], digest: binding.digest }, version: null, noteIds, actor: person, createdAt: at };
+  const inputs = new Map(env.inputs);
+  if (call === "accept") inputs.set(stageId, { stageId, bindingDigest: binding.digest, kind: stage.decision === null ? "stage_call" : "decision", id: recorded.id, at, person });
+  else inputs.delete(stageId);
+  return { ...env, calls: new Map(env.calls).set(stageId, [...existing, recorded]), inputs };
 }
 /** The environment that launch and claim checks read input acceptance from. Prepared outside any transaction, checked inside one. */
 export async function prepareAgentInputEnvironment(rt: StudioRuntime, address: StudioAddress): Promise<PreparedEnvironment | null> {
@@ -599,9 +636,11 @@ async function requiredInstrumentsPassed(env: PreparedEnvironment, stageId: Crea
     });
   });
 }
-type NewWork = Pick<StudioAgentWorkRecord, "stageId" | "role" | "kind" | "startedBy" | "bases" | "from" | "subject" | "noteIds" | "notesStageId" | "inputBindingDigest" | "attempt">;
+type NewWork = Pick<StudioAgentWorkRecord, "stageId" | "role" | "kind" | "startedBy" | "bases" | "from" | "subject" | "noteIds" | "notesStageId" | "inputBindingDigest" | "attempt"> & { readonly budgetId?: string };
 
 interface AgentReadSubject {
+  /** The budget of the action that made the revision this subject is, when it was generated. */
+  readonly budgetId?: string;
   readonly subject: Extract<NonNullable<StudioAgentWorkRecord["subject"]>, { readonly kind: "candidate" | "revision" }>;
   readonly startedBy: StudioAgentWorkRecord["startedBy"];
   readonly bases: StudioAgentWorkRecord["bases"];
@@ -623,7 +662,9 @@ async function collectAgentReadSubjects(
     const source = await readAgentWork(rt.db, address, state.candidate.workId);
     if (!source || source.state !== "done" || source.kind === "read" || source.startedBy.person.kind !== "person"
       || source.resultId !== state.candidate.candidateId || source.role !== state.candidate.role) return [];
-    return [{ subject: { kind: "candidate", candidateId: state.candidate.candidateId }, startedBy: source.startedBy, bases: source.bases, makers: { roles: new Set([state.candidate.role]), unknown: null, fences: new Map() } }];
+    // The review of a candidate draws on what the maker drew on: a retry's origin is Make again, which names no call.
+    const budgetId = await studioActionBudgetId(rt.db, address, { studioWorkId: source.workId });
+    return [{ subject: { kind: "candidate", candidateId: state.candidate.candidateId }, startedBy: source.startedBy, bases: source.bases, makers: { roles: new Set([state.candidate.role]), unknown: null, fences: new Map() }, ...(budgetId === null ? {} : { budgetId }) }];
   }
   if (!await requiredInstrumentsPassed(env, stage.id)) return [];
   let refs: StudioAgentWorkRecord["bases"] = env.bindings.get(stage.id)?.artifacts ?? [];
@@ -651,9 +692,12 @@ async function collectAgentReadSubjects(
       ? { kind: "version", stageId: stage.id, id: `${item.artifactId}/${item.revision}`, at: artifact.revision.createdAt, person: artifact.revision.author }
       : inputDigest(stage.id, env, commission, address.productionId)?.startedBy ?? null;
     if (startedBy === null) continue;
+    // A generated revision (a study) was paid for under the action that made it: its review shares that amount.
+    const budgetId = artifact.revision.author.kind === "person" || artifact.revision.operationId === undefined ? null
+      : await studioOperationBudgetId(rt.db, address, artifact.revision.operationId) ?? STUDIO_UNPRICED_BUDGET;
     const makers = await agentRowMakers(rt.db, address.accountId, { layer: { kind: "production", productionId: address.productionId }, artifactId: item.artifactId, revision: item.revision, digest: item.digest });
     mergeProvenance(watchedProvenance, makers.fences);
-    subjects.push({ subject: { kind: "revision", artifactId: item.artifactId, revision: item.revision, digest: item.digest }, startedBy, bases: [item], makers });
+    subjects.push({ subject: { kind: "revision", artifactId: item.artifactId, revision: item.revision, digest: item.digest }, startedBy, bases: [item], makers, ...(budgetId === null ? {} : { budgetId }) });
   }
   return subjects;
 }
@@ -883,7 +927,7 @@ export async function prepareStudioApprovalReads(tx: StateTransaction, address: 
 }
 
 /** Records only work caused by a recorded act. Dispatch is the caller's responsibility. */
-async function advanceAgentWorkOnce(rt: StudioRuntime, address: StudioAddress, act: StudioAgentAct, taskFor: StudioAgentTaskLookup, ports: StudioAgentWorkPorts, expectedEpoch: string | null, preview?: AgentPreviewCollector, scope?: StudioReplayScope): Promise<StudioAgentAdvanceResult> {
+async function advanceAgentWorkOnce(rt: StudioRuntime, address: StudioAddress, act: StudioAgentAct, taskFor: StudioAgentTaskLookup, ports: StudioAgentWorkPorts, expectedEpoch: string | null, preview?: AgentPreviewCollector, scope?: StudioReplayScope, hypothetical?: StudioHypotheticalCall): Promise<StudioAgentAdvanceResult> {
   const reviewSource: StudioAgentReviewSourcePort | undefined = ports.reviewSource === undefined ? undefined : async (runtime, target, input) => {
     if (preview === undefined) await assertStudioWorkActive(runtime.db, target, expectedEpoch);
     return ports.reviewSource!(runtime, target, input);
@@ -895,7 +939,8 @@ async function advanceAgentWorkOnce(rt: StudioRuntime, address: StudioAddress, a
   // the intent step first. Those reads need the board's free instrument evidence before they are judged.
   const studyAdvisory = act.kind === "stage_call" || act.kind === "decision";
   if (studyAdvisory && preview === undefined && scope === undefined) await runFreeIntentInstruments(rt.db, address, { isProven: rt.isProven, catalog: rt.catalog, measure: rt.measure, editJudge: rt.editJudge, clock: rt.clock, release: rt.release ?? STUDIO_GATE_RELEASE, leaseMs: rt.leaseMs, maxClockSkewMs: rt.maxClockSkewMs, expectedEpoch });
-  const env = await prepareEnvironment(rt, address);
+  const prepared = await prepareEnvironment(rt, address);
+  const env = hypothetical === undefined ? prepared : await withHypotheticalCall(rt, address, prepared, hypothetical);
   const view = await env.source.productionView();
   const proposals: NewWork[] = [];
   const watchedNotes = new Map<CreativeStation, string>();
@@ -1064,7 +1109,7 @@ async function advanceAgentWorkOnce(rt: StudioRuntime, address: StudioAddress, a
         else subjects.set(key, { value, reads: [read] });
       }
     }
-    for (const { value: { subject, startedBy, bases, makers }, reads } of subjects.values()) {
+    for (const { value: { subject, startedBy, bases, makers, budgetId }, reads } of subjects.values()) {
       if (makers.unknown !== null) continue;
       const eligibleReads = reads.filter((read) => !makers.roles.has(read.role));
       const isMediaStage = act.kind === "media_ready" && stage.id === act.stageId;
@@ -1074,7 +1119,7 @@ async function advanceAgentWorkOnce(rt: StudioRuntime, address: StudioAddress, a
       for (const read of eligibleReads) {
         const timed = read.medium === "video" || read.medium === "audio";
         if (timed && media?.kind !== "ready" && media?.kind !== "no_source") continue;
-        proposals.push({ stageId: stage.id, role: read.role, kind: "read", startedBy, bases, from: null, subject, noteIds: [], notesStageId: null, inputBindingDigest: studioDigest({ subject, role: read.role }), attempt: 1 });
+        proposals.push({ stageId: stage.id, role: read.role, kind: "read", startedBy, bases, from: null, subject, noteIds: [], notesStageId: null, inputBindingDigest: studioDigest({ subject, role: read.role }), attempt: 1, ...(budgetId === undefined ? {} : { budgetId }) });
       }
     }
   }
@@ -1579,12 +1624,13 @@ async function gateReviewSourcesReady(rt: StudioRuntime, address: StudioAddress,
   return true;
 }
 
-async function advanceAgentGateWorkOnce(rt: StudioRuntime, address: StudioAddress, act: StudioAgentAct | null, taskFor: StudioAgentTaskLookup, ports: StudioAgentWorkPorts, expectedEpoch: string | null, preview?: AgentPreviewCollector, scope?: StudioReplayScope): Promise<StudioAgentAdvanceResult> {
+async function advanceAgentGateWorkOnce(rt: StudioRuntime, address: StudioAddress, act: StudioAgentAct | null, taskFor: StudioAgentTaskLookup, ports: StudioAgentWorkPorts, expectedEpoch: string | null, preview?: AgentPreviewCollector, scope?: StudioReplayScope, hypothetical?: StudioHypotheticalCall): Promise<StudioAgentAdvanceResult> {
   const production = await rt.db.get<Production>(hostedProductionPath(address.accountId, address.productionId));
   if (production === null || production.status === "cancelled" || production.status === "completed") return { workIds: [], dispatch: false };
-  const [env, commission, observedIndex, actions] = await Promise.all([
+  const [prepared, commission, observedIndex, actions] = await Promise.all([
     prepareEnvironment(rt, address), commissionOf(rt, address), readAgentWorkIndex(rt.db, address), outstandingStudioActions(rt.db, address),
   ]);
+  const env = hypothetical === undefined ? prepared : await withHypotheticalCall(rt, address, prepared, hypothetical);
   const view = await env.source.productionView();
   const watchedWorks = new Map<string, string>();
   let startedBy: StudioAgentWorkRecord["startedBy"] | null = null;
@@ -1891,6 +1937,81 @@ export async function prepareStudioAgentContinuation(
   };
 }
 
+/** One piece of hosted agent work a stage call would start, with the operation it is billed as. */
+export interface StudioCallAgentStart {
+  readonly stageId: CreativeStation;
+  readonly kind: "make" | "revise" | "read";
+  readonly role: StudioAgentWorkRecord["role"];
+  /** A read of a plan gate, linked to its gate action, and not of a document or a candidate. */
+  readonly gate: boolean;
+  readonly operationClass: "agent-authoring" | "model-review";
+  /**
+   * Whether admission debits THIS call's budget for this work (`studioWorkBilledTo`): only billed work is part of the price the call
+   * shows. Work of an earlier call (a candidate review that inherited its budget) or of none is not. Work that is not billed (a read of something the owner wrote) still spends on the production's budget, so the check on
+   * who may authorize a start counts every start.
+   */
+  readonly billed: boolean;
+}
+
+/** The two shapes of a maker effect's evidence: a newly proposed piece of work, or the requeue of work that already exists (`{ work, act, moved, media }`). */
+type StudioAgentEffectEvidence =
+  | (Pick<StudioAgentWorkRecord, "stageId" | "kind" | "role" | "startedBy"> & { readonly budgetId?: string })
+  | { readonly work: Pick<StudioAgentWorkRecord, "stageId" | "kind" | "role" | "startedBy" | "budgetId"> };
+
+/** One maker effect as a start of paid work, whether it proposes new work or requeues held work; null where nothing the studio spends on starts. */
+export function studioAgentStartOfEffect(effect: Pick<StudioAgentContinuationEffect, "operationClass" | "evidence">, callBudgetId: string): StudioCallAgentStart | null {
+  if (effect.operationClass === null) return null;
+  const evidence = effect.evidence as StudioAgentEffectEvidence;
+  const record = "work" in evidence ? evidence.work : evidence;
+  return { stageId: record.stageId, kind: record.kind, role: record.role, gate: false, operationClass: effect.operationClass, billed: studioWorkBilledTo(record, callBudgetId) };
+}
+
+export interface StudioCallAgentPreview {
+  readonly starts: readonly StudioCallAgentStart[];
+  /** Work the call may start whose inputs could not be resolved before it runs: it cannot be bounded. */
+  readonly unresolved: boolean;
+}
+
+/**
+ * The hosted agent work a stage call would start, found by the rules that start it: the engine's own makers, revisions and
+ * reads for the call as if recorded, and the gate reads the same call links (the live after-act runs both), with nothing
+ * written. Work that already exists is not repeated, as it is not in the real pass. An assistant-executed effect has no
+ * operation class: only the studio's own work spends.
+ */
+export async function previewStudioCallAgentWork(rt: StudioRuntime, address: StudioAddress, hypothetical: StudioHypotheticalCall, taskFor: StudioAgentTaskLookup): Promise<StudioCallAgentPreview> {
+  const { runtime } = observeAgentPreview(rt, address);
+  const makers: AgentPreviewCollector = { effects: [], deadlines: [], gateOrigin: "none" };
+  const gates: AgentPreviewCollector = { effects: [], deadlines: [], gateOrigin: "none" };
+  const previewPorts: StudioAgentWorkPorts = {
+    reviewSource: (current, target, input) => readStudioAgentReviewSource(current, target, input, "state"),
+    readMediaMetadata: (target, digest) => studioGrantedMediaFrom(runtime.db, target, digest, true),
+  };
+  const act: StudioAgentAct = { kind: "stage_call", stageId: hypothetical.stageId, callId: STUDIO_HYPOTHETICAL_CALL_ID };
+  let unresolved = false;
+  try {
+    await advanceAgentWorkOnce(runtime, address, act, taskFor, previewPorts, null, makers, undefined, hypothetical);
+    await advanceAgentGateWorkOnce(runtime, address, act, taskFor, previewPorts, null, gates, undefined, hypothetical);
+  } catch (error) {
+    // Work whose inputs cannot be resolved now (a gate's maker source, a task, a record) is resolved only when it runs: say so
+    // instead of pricing it as nothing.
+    if (!(error instanceof StateValueIntegrityError)) throw error;
+    unresolved = true;
+  }
+  if (gates.gateOrigin === "unresolved") unresolved = true;
+  const starts: StudioCallAgentStart[] = [];
+  for (const effect of makers.effects) {
+    const start = studioAgentStartOfEffect(effect, studioCallBudgetId("stage_call", STUDIO_HYPOTHETICAL_CALL_ID));
+    if (start !== null) starts.push(start);
+  }
+  for (const effect of gates.effects) {
+    // A gate effect with linked work is work that already exists; only an unlinked gate is a new read.
+    const evidence = effect.evidence as { readonly work?: unknown; readonly role?: StudioAgentWorkRecord["role"] };
+    if (effect.operationClass === null || effect.state !== "ready" || effect.stationId === null || evidence.work !== null || evidence.role === undefined) continue;
+    starts.push({ stageId: effect.stationId, kind: "read", role: evidence.role, gate: true, operationClass: effect.operationClass, billed: true });
+  }
+  return { starts, unresolved };
+}
+
 /** Resolve prospective gate makers without constructing an action or writing a plan. */
 export async function prepareStudioAgentGateProvenance(rt: StudioRuntime, address: StudioAddress, input: {
   readonly gate: StudioGateActionPayload["gate"];
@@ -2191,7 +2312,7 @@ export async function supersedeAgentWork(rt: StudioRuntime, address: StudioAddre
 }
 
 export interface StudioMakeAgainInput { readonly person: StudioPerson; readonly stageId: CreativeStation; readonly viewDigest: string; readonly options: StudioStageViewOptions }
-export interface StudioMakeAgainResult { readonly workId: string | null; readonly dispatch: boolean; readonly superseded?: boolean; readonly capacity?: { readonly openWork: number } }
+export interface StudioMakeAgainResult { readonly workId: string | null; readonly dispatch: boolean; readonly studyPriced?: true; readonly superseded?: boolean; readonly capacity?: { readonly openWork: number } }
 async function queueMakeAgainOnce(rt: StudioRuntime, address: StudioAddress, input: StudioMakeAgainInput, expectedEpoch: string | null): Promise<StudioMakeAgainResult & { readonly token?: StudioActToken }> {
   if (input.person.kind !== "person" || input.person.accountId !== address.accountId) throw new StateConflict("not_found");
   const view = await readStudioStageCallView(rt, address, input.person, input.stageId, input.options);
@@ -2243,11 +2364,13 @@ async function queueMakeAgainOnce(rt: StudioRuntime, address: StudioAddress, inp
         return { workId: null, dispatch: false, superseded: true };
       }
     }
+    // The retry draws on the budget the held work drew on: a retry of work held for want of room is not a new, unpriced start.
+    const inheritedBudget = await studioActionBudgetId(tx, address, { studioWorkId: previous.workId });
     const attempt = previous.attempt + 1; const id = studioAgentWorkId(address.productionId, previous.stageId, previous.kind, previous.role, previous.inputBindingDigest, attempt);
     if (await readAgentWork(tx, address, id)) throw new StateConflict("nothing_to_make_again");
     const old = checkedWork({ ...previous, state: "superseded", lease: null, hold: null, updatedAt: at });
     const { connectedFailures: _connectedFailures, authorizedEpoch: _authorizedEpoch, releaseHoldId: _releaseHoldId, ...previousWithoutFailures } = previous;
-    const next = checkedWork({ ...previousWithoutFailures, workId: id, attempt, authorizedEpoch: expectedEpoch, executor: null, startedBy: { kind: "make_again", stageId: input.stageId, id: againId, at, person: input.person }, state: "queued", hold: null, lease: null, instructionsDigest: null, contextDigest: null, context: null, operationIds: [], resultId: null, createdAt: at, updatedAt: at });
+    const next = checkedWork({ ...previousWithoutFailures, workId: id, attempt, authorizedEpoch: expectedEpoch, executor: null, ...(inheritedBudget === null ? {} : { budgetId: inheritedBudget }), startedBy: { kind: "make_again", stageId: input.stageId, id: againId, at, person: input.person }, state: "queued", hold: null, lease: null, instructionsDigest: null, contextDigest: null, context: null, operationIds: [], resultId: null, createdAt: at, updatedAt: at });
     const nextIndex = studioAgentWorkIndexSchema.parse({ ...index, open: [...index.open.filter((item) => item.workId !== previous.workId), workEntry(next)] });
     const items = open.items.filter((item) => item.productionId !== address.productionId || item.workId !== previous.workId);
     items.push({ productionId: address.productionId, workId: id });
@@ -2278,6 +2401,8 @@ async function queueMakeAgainOnce(rt: StudioRuntime, address: StudioAddress, inp
 export async function queueMakeAgain(rt: StudioRuntime, address: StudioAddress, input: StudioMakeAgainInput, expectedEpoch?: string | null): Promise<StudioMakeAgainResult> {
   if (input.person.kind !== "person" || input.person.accountId !== address.accountId) throw new StateConflict("not_found");
   const fence = await assertStudioWorkActive(rt.db, address, expectedEpoch);
+  // A held study row waiting for a price: Make again confirms the price shown for it rather than retrying agent work.
+  if (await confirmStudioStudyPrice(rt, address, { person: input.person, stageId: input.stageId, expectedEpoch: fence.epoch })) return { workId: null, dispatch: false, studyPriced: true };
   let result = await queueMakeAgainOnce(rt, address, input, fence.epoch);
   if (result.capacity !== undefined && await pruneTerminalAgentWork(rt, address.accountId) > 0) result = await queueMakeAgainOnce(rt, address, input, fence.epoch);
   const { token, ...answer } = result;

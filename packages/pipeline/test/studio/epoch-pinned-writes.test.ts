@@ -1,3 +1,5 @@
+import { setAgentExecutor } from "../../src/hosted/studio/agent-executor.ts";
+import { studioCallStartsDetailed } from "../../src/hosted/studio/starts.ts";
 import { describe, expect, test } from "bun:test";
 import { randomUUID } from "node:crypto";
 import type { StudioPolicySnapshot } from "../../../core/src/studio/policy.ts";
@@ -269,6 +271,44 @@ describe("epoch-pinned writes", () => {
     const world = await memberWorld();
     const prepared = await studioPrepareStageDecision(world.rt, address, world.input, world.options);
     expect(prepared.challengeId).toStartWith("challenge-");
+  });
+
+  test("P1: a pause that commits after the challenge is written and before its price is recorded refuses the prepare and leaves no price record under the production", async () => {
+    const world = await memberWorld();
+    const written: string[] = [];
+    let paused = false;
+    const wrapped: StateDatabase = {
+      get: <T>(path: string) => world.db.get<T>(path),
+      listActions: (account, production) => world.db.listActions(account, production),
+      transaction: async <T>(body: (tx: StateTransaction) => Promise<T>) => {
+        const mine: string[] = [];
+        const result = await world.db.transaction((tx) => body({
+          get: <V>(path: string) => tx.get<V>(path),
+          create: (path, value) => { mine.push(path); tx.create(path, value); },
+          set: (path, value) => { mine.push(path); tx.set(path, value); },
+          delete: (path) => { mine.push(path); tx.delete(path); },
+        }));
+        written.push(...mine);
+        // The challenge has just committed: the owner's pause (and resume) lands before anything else the prepare writes.
+        if (!paused && mine.some((path) => path.includes("/reviewChallenges/") || path.includes("/challenges/"))) { paused = true; await pauseAndResume(world.db); }
+        return result;
+      },
+    };
+    const outcome = await studioPrepareStageDecision({ ...world.rt, db: wrapped }, address, world.input, world.options).then(() => "prepared", (error: unknown) => error);
+    expect(paused).toBe(true);
+    expect(outcome).toMatchObject({ name: "StudioWorkStopped" });
+    expect(written.filter((path) => path.includes("/priceFences/"))).toEqual([]);
+  });
+
+  test("P2: an approver is refused a greenlight whose only new work is a hosted read of something the owner wrote, which no call price counts", async () => {
+    const world = await memberWorld();
+    await setAgentExecutor(world.rt, address, { person: owner, executor: "studio", expectedRevision: 0 });
+    const detail = await studioCallStartsDetailed(world.rt, address, "storyboard");
+    // Nothing in the price (version-origin reads are billed to no call), but paid work all the same.
+    expect(detail?.ceilings.accept ?? null).toBeNull();
+    expect(detail?.startsPaidWork.accept).toBe(true);
+    const outcome = await studioPrepareStageDecision(world.rt, address, world.input, world.options).then(() => "prepared", (error: unknown) => error);
+    expect(outcome).toMatchObject({ code: "price_unconfirmed", message: "This decision starts paid work with no price shown. The owner must confirm the price." });
   });
 
   test("C2: a member revoked after the prepare's access check writes no challenge", async () => {

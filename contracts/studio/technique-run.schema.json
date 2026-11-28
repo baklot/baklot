@@ -60,7 +60,9 @@
               "one-filter-every-shot",
               "speech-matches-line",
               "model-size-measured",
-              "operation-exact"
+              "operation-exact",
+              "sketch-per-shot",
+              "sketch-keeps-the-look"
             ]
           },
           "from": {
@@ -195,7 +197,9 @@
               "one-filter-every-shot",
               "speech-matches-line",
               "model-size-measured",
-              "operation-exact"
+              "operation-exact",
+              "sketch-per-shot",
+              "sketch-keeps-the-look"
             ]
           },
           "tool": {

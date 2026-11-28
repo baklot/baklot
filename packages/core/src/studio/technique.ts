@@ -3,7 +3,7 @@ import { creativeStationSchema, operationClassSchema } from "./common.ts";
 import { studioGuaranteeCheckedBySchema, studioGuaranteeIdSchema } from "./guarantees.ts";
 import { validateWithZod, type StudioValidationResult } from "./validation.ts";
 
-export const STUDIO_TECHNIQUE_SCHEMA_SHA256 = "3b1518312a24ee726db32fa256f84c1c2ead2d5ee3cc3d387de0ba1b2aff4957";
+export const STUDIO_TECHNIQUE_SCHEMA_SHA256 = "f03ccaf3664f975ff41dc018b639b19043c11acfd693083b7d3827a6b6fefe21";
 const id = z.string().regex(/^[a-z][a-z0-9-]*$/);
 const text = z.string().min(1);
 export const studioTechniqueAskKindSchema = z.enum(["mechanical-change", "turntable", "shot-from-still", "loop", "speak-line", "intro-compose"]);
