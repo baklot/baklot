@@ -435,7 +435,20 @@ reviewed(["route GET /api/studio/productions/:id/stages/:stageId"], "Every stage
 ]);
 reviewed(["route POST /api/studio/productions/:id/stages/:stageId/notes", "route POST /api/studio/productions/:id/stages/:stageId/notes/:noteId/withdraw", "route POST /api/studio/productions/:id/stages/:stageId/calls", "route POST /api/studio/productions/:id/stages/:stageId/retry", "route POST /api/studio/productions/:id/stages/:stageId/calls/prepare", "route POST /api/studio/productions/:id/stages/:stageId/calls/record", "route POST /api/studio/productions/:id/stages/:stageId/notes/:noteId/answer"], "Note, call and retry actions return their own decision or status, not recording bytes or transcript revisions.");
 reviewed(["route GET /api/studio/archived", "route POST /api/studio/productions/:id/archive", "route POST /api/studio/productions/:id/restore", "route POST /api/studio/productions/:id/pause", "route GET /api/studio/productions/:id/resume", "route POST /api/studio/productions/:id/resume"], "Archive, pause and resume expose production state and work summaries, not recording material.");
-reviewed(["route GET /api/studio/productions/:id/notes-calls", "route GET /api/studio/productions/:id/history"], "Review history exposes notes and calls, not recording files or transcript revisions.");
+reviewed(["route GET /api/studio/productions/:id/notes-calls"], "Notes can quote recording-derived documents; every projected stage is rechecked in the aggregate response transaction.", [
+  routeGuard("apps/studio/server/routes/review.ts", "GET /api/studio/productions/:id/notes-calls", "readStudioNotesCalls"),
+  guard("packages/pipeline/src/hosted/studio/review-pages.ts", "readStudioNotesCalls", "readScopedStudioStageView"),
+  { ...guard("packages/pipeline/src/hosted/studio/review-pages.ts", "readStudioNotesCalls", "assertCurrent"), insideCall: "transaction" },
+  guard("packages/pipeline/src/hosted/studio/scope.ts", "readScopedStudioStageView", "captureFence"),
+  guard("packages/pipeline/src/hosted/studio/stage-view.ts", "holdStudioStageDocuments", "captureConsent"),
+]);
+reviewed(["route GET /api/studio/productions/:id/history"], "Revision summaries can contain recording-derived words; every projected stage is rechecked in the aggregate response transaction.", [
+  routeGuard("apps/studio/server/routes/review.ts", "GET /api/studio/productions/:id/history", "readStudioHistory"),
+  guard("packages/pipeline/src/hosted/studio/review-pages.ts", "readStudioHistory", "readScopedStudioStageView"),
+  { ...guard("packages/pipeline/src/hosted/studio/review-pages.ts", "readStudioHistory", "assertCurrent"), insideCall: "transaction" },
+  guard("packages/pipeline/src/hosted/studio/scope.ts", "readScopedStudioStageView", "captureFence"),
+  guard("packages/pipeline/src/hosted/studio/stage-view.ts", "holdStudioStageDocuments", "captureConsent"),
+]);
 reviewed(["route POST /api/studio/productions/:id/stages/:stageId/review-media", "route GET /api/studio/productions/:id/stages/:stageId/review-media/:recordId"], "Review-copy creation and status check the recording lineage with the canonical consent decision.", [
   routeGuard("apps/studio/server/routes/review.ts", "POST /api/studio/productions/:id/stages/:stageId/review-media", "studioAudioReviewConsent"),
   routeGuard("apps/studio/server/routes/review.ts", "GET /api/studio/productions/:id/stages/:stageId/review-media/:recordId", "studioAudioReviewConsent", "transaction"),

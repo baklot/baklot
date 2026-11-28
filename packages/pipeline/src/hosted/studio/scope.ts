@@ -1025,14 +1025,16 @@ export async function readScopedStudioMemberStage(rt: StudioRuntime, access: Stu
 }
 
 export async function readScopedStudioStageView(rt: StudioRuntime, access: StudioAccess, stageId: StageId,
-  options: StudioStageViewOptions, ownerAgentGrants: StudioOwnerAgentGrants): Promise<StudioStageView | StudioMemberStageView> {
+  options: StudioStageViewOptions, ownerAgentGrants: StudioOwnerAgentGrants,
+  captureFence?: (assertCurrent: (reader: ScopeReader) => Promise<void>) => void): Promise<StudioStageView | StudioMemberStageView> {
   if (access.viewer.kind === "member") {
     const result = await readScopedStudioMemberStage(rt, access, stageId, options, ownerAgentGrants);
     await finishScopedRead(rt, access, result.assertCurrent);
+    captureFence?.(result.assertCurrent);
     return result.view;
   }
   await checkAccess(rt, access);
-  return readStudioStageView(rt, access.address, access.person, stageId, options, () => checkAccess(rt, access));
+  return readStudioStageView(rt, access.address, access.person, stageId, options, () => checkAccess(rt, access), captureFence);
 }
 
 /** Rebuilds the same member view as GET; only its freshly checked handler digest may be forwarded. */

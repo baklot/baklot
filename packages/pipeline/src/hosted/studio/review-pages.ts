@@ -191,10 +191,11 @@ export async function readStudioNotesCalls(rt: StudioRuntime, access: StudioAcce
   });
   const options: StudioStageViewOptions = { reads, hasPasskey: true, timeZone };
   const items: StudioNotesCallsView["items"][number][] = [];
+  const stageFences: ((reader: StudioReader) => Promise<void>)[] = [];
   for (const record of snapshot.records) {
     const stage = { id: record.stage.id, label: record.stage.label };
     const view = record.notes.length > 0 || (access.viewer.kind === "member" && record.calls.length > 0)
-      ? await readScopedStudioStageView(rt, access, stage.id, options, ownerAgentGrants) : null;
+      ? await readScopedStudioStageView(rt, access, stage.id, options, ownerAgentGrants, (fence) => stageFences.push(fence)) : null;
     if (view !== null && record.notes.length > 0) {
       for (const note of view.notes) {
         if (!record.notes.some((stored) => stored.note.id === note.id && stored.note.createdAt === note.createdAt)) throw new StudioReviewRefused("view_changed");
@@ -242,6 +243,7 @@ export async function readStudioNotesCalls(rt: StudioRuntime, access: StudioAcce
       const [notes, calls] = await Promise.all([readStageNotesHead(tx, access.address, record.stage.id), readStageCallsHead(tx, access.address, record.stage.id)]);
       if (studioDigest(notes) !== studioDigest(record.notesHead) || studioDigest(calls) !== studioDigest(record.callsHead)) throw new StudioReviewRefused("view_changed");
     }
+    for (const assertCurrent of stageFences) await assertCurrent(tx);
   });
   items.sort((a, b) => b.at.localeCompare(a.at));
   return { productionId: access.address.productionId, items };
@@ -253,11 +255,12 @@ export async function readStudioHistory(rt: StudioRuntime, access: StudioAccess,
   await rt.db.transaction((tx) => assertStudioAccessCurrent(tx, access));
   const options: StudioStageViewOptions = { reads, hasPasskey: true, timeZone };
   const groups: StudioHistoryView["groups"][number][] = [];
+  const stageFences: ((reader: StudioReader) => Promise<void>)[] = [];
   for (const stage of loadStudioStageRegistry().inPhaseOrder) {
     if (stage.artifacts.primary === null) continue;
     const pointer = await rt.db.get(studioArtifactPointerPath(access.address.accountId, access.address.productionId, stage.artifacts.primary));
     if (pointer === null) continue;
-    const view = await readScopedStudioStageView(rt, access, stage.id, options, ownerAgentGrants);
+    const view = await readScopedStudioStageView(rt, access, stage.id, options, ownerAgentGrants, (fence) => stageFences.push(fence));
     if (view.versions.length === 0) continue;
     groups.push({
       stage: { id: stage.id, label: stage.label }, versions: view.versions.map((version) => ({
@@ -265,6 +268,9 @@ export async function readStudioHistory(rt: StudioRuntime, access: StudioAccess,
       }))
     });
   }
-  await rt.db.transaction((tx) => assertStudioAccessCurrent(tx, access));
+  await rt.db.transaction(async (tx) => {
+    await assertStudioAccessCurrent(tx, access);
+    for (const assertCurrent of stageFences) await assertCurrent(tx);
+  });
   return { productionId: access.address.productionId, groups };
 }

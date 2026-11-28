@@ -1744,7 +1744,7 @@ const STAGE_CONSENT_HOLD = "Words withheld because consent is not on record.";
  * several documents, so suppress its accompanying notes, candidate, reads and details as well.
  */
 export async function prepareStudioStageDocumentHold<T extends Pick<StudioStageView,
-  "stage" | "status" | "call" | "made" | "madeWhen" | "notes" | "tools" | "agents" | "detailsNote" |
+  "stage" | "status" | "version" | "call" | "made" | "madeWhen" | "notes" | "tools" | "agents" | "detailsNote" |
   "versions" | "files" | "inherited" | "share" | "change" | "viewDigest"> & { readonly candidate?: StudioCandidatePreview | null }>(
   rt: StudioRuntime, address: StudioAddress, view: T, binding: StudioStageBinding, state: StudioBindingState, expectedFence: string,
 ): Promise<{ readonly view: T; readonly assertCurrent: (reader: Pick<StateDatabase, "get">) => Promise<void> }> {
@@ -1904,23 +1904,28 @@ export async function prepareStudioStageDocumentHold<T extends Pick<StudioStageV
   if (result.covered) return { view: { ...view, versions: view.versions.filter((_, index) => result.history[index]) }, assertCurrent };
   const held = {
     ...view,
+    version: null,
     status: { stamp: "held", word: "Held", line: STAGE_CONSENT_HOLD, links: [], engine: null },
     call: { kind: "waiting", line: STAGE_CONSENT_HOLD, question: null, target: null, invite: null, links: [] },
     made: { kind: "document", madeBy: null, blocks: [{ type: "read", text: STAGE_CONSENT_HOLD }] },
     madeWhen: null, notes: [], tools: [], agents: [], detailsNote: [], versions: [], files: [],
     inherited: [], share: null, change: null,
     ...(view.candidate === undefined ? {} : { candidate: null }),
-    viewDigest: studioDigest({ view: view.viewDigest, consent: "held" }),
+    viewDigest: "",
   } as T;
-  return { view: held, assertCurrent };
+  const { viewDigest: _originalDigest, ...publicView } = held;
+  return { view: { ...held, viewDigest: studioDigest(publicView) }, assertCurrent };
 }
 
 export async function holdStudioStageDocuments<T extends Pick<StudioStageView,
-  "stage" | "status" | "call" | "made" | "madeWhen" | "notes" | "tools" | "agents" | "detailsNote" |
+  "stage" | "status" | "version" | "call" | "made" | "madeWhen" | "notes" | "tools" | "agents" | "detailsNote" |
   "versions" | "files" | "inherited" | "share" | "change" | "viewDigest"> & { readonly candidate?: StudioCandidatePreview | null }>(
   rt: StudioRuntime, address: StudioAddress, view: T, binding: StudioStageBinding, state: StudioBindingState, expectedFence: string,
+  captureConsent?: (assertCurrent: (reader: Pick<StateDatabase, "get">) => Promise<void>) => void,
 ): Promise<T> {
-  return (await prepareStudioStageDocumentHold(rt, address, view, binding, state, expectedFence)).view;
+  const prepared = await prepareStudioStageDocumentHold(rt, address, view, binding, state, expectedFence);
+  captureConsent?.(prepared.assertCurrent);
+  return prepared.view;
 }
 
 async function viewOnce(rt: StudioRuntime, address: StudioAddress, person: StudioPerson, stageId: StageId,
@@ -2137,7 +2142,8 @@ async function viewOnce(rt: StudioRuntime, address: StudioAddress, person: Studi
 }
 
 export async function readStudioStageView(rt: StudioRuntime, address: StudioAddress, person: StudioPerson,
-  stageId: StageId, options: StudioStageViewOptions, beforeConsent?: () => Promise<void>): Promise<StudioStageView> {
+  stageId: StageId, options: StudioStageViewOptions, beforeConsent?: () => Promise<void>,
+  captureConsent?: (assertCurrent: (reader: Pick<StateDatabase, "get">) => Promise<void>) => void): Promise<StudioStageView> {
   if (loadStudioStageRegistry().byId[stageId] === undefined) throw new StudioViewRefused("not_found", "stage not found");
   return withProjection(rt, address, person, options, stageId, true,
     (projection, normalizedOptions) => viewOnce(rt, address, person, stageId, normalizedOptions, projection),
@@ -2145,6 +2151,6 @@ export async function readStudioStageView(rt: StudioRuntime, address: StudioAddr
       const binding = requireStage(projection, stageId).binding;
       if (binding === null) throw new StateValueIntegrityError("the selected stage has no binding");
       if (beforeConsent !== undefined) await beforeConsent();
-      return holdStudioStageDocuments(rt, address, result, binding, projection.production.state, projection.source.source.artifacts);
+      return holdStudioStageDocuments(rt, address, result, binding, projection.production.state, projection.source.source.artifacts, captureConsent);
     });
 }
