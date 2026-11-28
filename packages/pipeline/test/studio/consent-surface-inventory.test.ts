@@ -3,6 +3,9 @@ import { readFileSync } from "node:fs";
 import { dirname, join, posix } from "node:path";
 import { fileURLToPath } from "node:url";
 import ts from "typescript";
+import { STUDIO_AUDIO_STAGE_DOCUMENT_INPUTS, STUDIO_STAGE_DOCUMENT_INPUTS } from "../../src/hosted/studio/stages/modules.ts";
+import { STUDIO_AUDIO_COMPILED_CONTRACT_TYPES } from "../../src/hosted/studio/contract.ts";
+import { effectiveStageDefinition, loadStudioStageRegistry } from "../../src/hosted/studio/stage-registry.ts";
 
 /**
  * This is a review tripwire, not a proof that a consent decision dominates every response. It inventories the actual
@@ -198,6 +201,23 @@ function registeredTools(read: Source): string[] {
     }
   }
   return names;
+}
+
+/** Enumerate actual stage registrations and the modules they import, including audio overrides. */
+function registeredStages(read: Source, file: string, name: string, medium: string): string[] {
+  const sf = parse(file, read(file));
+  const bindings = imports(sf);
+  const registry = unwrap(variable(sf, name).initializer!);
+  if (!ts.isObjectLiteralExpression(registry)) throw new Error(`${name} is not a literal stage registry`);
+  return registry.properties.map((entry) => {
+    if (!ts.isPropertyAssignment(entry) && !ts.isShorthandPropertyAssignment(entry)) throw new Error(`${name} has an unsupported stage registration`);
+    const id = nodeName(entry.name);
+    const value = ts.isShorthandPropertyAssignment(entry) ? entry.name : entry.initializer;
+    if (!id || !ts.isIdentifier(value)) throw new Error(`${name} has a dynamic stage registration`);
+    const module = bindings.get(value.text);
+    if (!module) throw new Error(`${name}.${id} has no imported module`);
+    return `stage ${medium} ${id}@${module}`;
+  });
 }
 
 function functionType(sf: ts.SourceFile, type: ts.TypeNode | undefined): boolean {
@@ -400,8 +420,14 @@ reviewed(["route GET /api/studio/productions/:id/proposals/:proposalId"], "Propo
   guard("packages/pipeline/src/hosted/studio/views.ts", "assertStudioProposalConsent", "studioAudioReviewConsent"),
 ]);
 reviewed(["route GET /api/studio/home", "route GET /api/studio/productions/:id"], "Home and production overview expose stage summaries and navigation, not recording bytes or transcript text.");
-reviewed(["route GET /api/studio/productions/:id/stages/:stageId"], "Stage documents can include spoken words: Pages uses the guarded transcript reader and the route rechecks the displayed projection before its response.", [
+reviewed(["route GET /api/studio/productions/:id/stages/:stageId"], "Every stage projection checks bound and declared document lineage; Pages also rechecks guarded transcript text before responding.", [
   routeGuard("apps/studio/server/routes/stages.ts", "GET /api/studio/productions/:id/stages/:stageId", "readScopedStudioStageView"),
+  guard("packages/pipeline/src/hosted/studio/stage-view.ts", "readStudioStageView", "holdStudioStageDocuments"),
+  guard("packages/pipeline/src/hosted/studio/scope.ts", "memberStage", "prepareStudioStageDocumentHold"),
+  guard("packages/pipeline/src/hosted/studio/stage-view.ts", "holdStudioStageDocuments", "prepareStudioStageDocumentHold"),
+  guard("packages/pipeline/src/hosted/studio/stage-view.ts", "prepareStudioStageDocumentHold", "studioStageDocumentInputs"),
+  guard("packages/pipeline/src/hosted/studio/stage-view.ts", "prepareStudioStageDocumentHold", "studioAudioReviewConsent"),
+  guard("packages/pipeline/src/hosted/studio/stage-view.ts", "prepareStudioStageDocumentHold", "transaction"),
   routeGuard("apps/studio/server/routes/stages.ts", "GET /api/studio/productions/:id/stages/:stageId", "readStudioTranscripts"),
   guard("packages/pipeline/src/hosted/studio/audio/stages/pages.ts", "made", "readStudioTranscripts"),
   guard(TRANSCRIPTS, "readStudioTranscripts", "studioAudioReviewConsent"),
@@ -502,6 +528,81 @@ const expectedMounts = [
   "agentWorkRoutes@apps/studio/server/routes/agent-work.ts", "toolsRoutes@apps/studio/server/routes/tools.ts",
 ];
 
+const pictureStages = "animatic archive audience beat-map bridges brief claims constitution constraints continuity cut cut-review deliverable-intent destinations dialogue-voice direction-book directions episode-arc master-spec mix package pages people picture premise proof-of-concept qc references release score screening script-review series-memory shot-plan shot-review sound sound-edit sources storyboard synopsis takes titles-captions treatment voice".split(" ");
+const audioStages = "shot-plan bridges screening voice sources pages".split(" ");
+const stageRoot = "packages/pipeline/src/hosted/studio";
+const stageGuards: readonly Guard[] = [
+  guard(`${stageRoot}/stage-view.ts`, "readStudioStageView", "holdStudioStageDocuments"),
+  guard(`${stageRoot}/scope.ts`, "memberStage", "prepareStudioStageDocumentHold"),
+  guard(`${stageRoot}/stage-view.ts`, "holdStudioStageDocuments", "prepareStudioStageDocumentHold"),
+  guard(`${stageRoot}/stage-view.ts`, "prepareStudioStageDocumentHold", "studioStageDocumentInputs"),
+  guard(`${stageRoot}/stage-view.ts`, "prepareStudioStageDocumentHold", "studioAudioReviewConsent"),
+  guard(`${stageRoot}/stage-view.ts`, "prepareStudioStageDocumentHold", "transaction"),
+];
+const stageReviews: Record<string, Review> = {};
+for (const [medium, stages] of [["picture", pictureStages], ["audio", audioStages]] as const) {
+  for (const id of stages) {
+    const file = `${stageRoot}/${medium === "audio" ? "audio/" : ""}stages/${id}.ts`;
+    stageReviews[`stage ${medium} ${id}@${file}`] = {
+      why: "Bound artifacts and declared extra document inputs are held by the final stage projection.",
+      guards: stageGuards,
+    };
+  }
+}
+
+const extraDocuments: Readonly<Record<string, readonly string[]>> = {
+  "beat-map": ["script"], claims: ["references"], "dialogue-voice": ["script", "cast"],
+  "direction-book": ["directions", "premise", "constraints", "poc-study/*"], pages: ["constraints"],
+  screening: ["animatic"],
+  "series-memory": ["series-state", "brand", "product", "ident", "direction-book", "cast", "canon", "references", "@series"],
+  "shot-plan": ["script", "constraints"], "shot-review": ["reel/takes"],
+  storyboard: ["script", "constraints", "shot-contract/*", "board", "board-study/*"],
+};
+const audioPlanDocuments = ["@audio-plan"];
+const audioExtraDocuments = {
+  "shot-plan": audioPlanDocuments, bridges: [...audioPlanDocuments, "animatic"], screening: ["animatic"],
+  voice: [...audioPlanDocuments, "recording-set", "@transcripts"], sources: [...audioPlanDocuments, "source/*", "recording/*/*"], pages: ["constraints", "@transcripts"],
+};
+
+function allRegisteredStages(read: Source): string[] {
+  return [
+    ...registeredStages(read, `${stageRoot}/stages/index.ts`, "STUDIO_STAGE_MODULES", "picture"),
+    ...registeredStages(read, `${stageRoot}/audio/stages/index.ts`, "STUDIO_AUDIO_STAGE_MODULES", "audio"),
+  ];
+}
+
+/** Static document reads must be covered by the stage binding, an extra pattern, or the compiled audio plan. */
+function unreviewedStageInputs(file: string, text: string, patterns: readonly string[]): string[] {
+  const sf = parse(file, text);
+  const found = new Set<string>();
+  visit(sf, (node) => {
+    if (ts.isPropertyAccessExpression(node) && node.name.text === "series" && node.expression.getText(sf).endsWith(".binding")
+      && !patterns.includes("@series")) found.add("@series");
+    if (!ts.isCallExpression(node)) return;
+    const callee = node.expression;
+    if (ts.isIdentifier(callee) && callee.text === "readStudioArtifact") {
+      const address = node.arguments[1];
+      if (address && ts.isObjectLiteralExpression(address)) {
+        const id = propertyValue(address, "artifactId");
+        if (id && ts.isStringLiteral(id)) found.add(id.text);
+      }
+    }
+    if (ts.isPropertyAccessExpression(callee) && (callee.name.text === "get" || callee.name.text === "has")
+      && callee.expression.getText(sf).endsWith(".binding.artifacts")) {
+      const id = node.arguments[0];
+      if (id && ts.isStringLiteral(id)) found.add(id.text);
+    }
+    if (ts.isIdentifier(callee) && callee.text === "studioAudioPlanOf" && !patterns.includes("@audio-plan")) found.add("@audio-plan");
+    if (ts.isIdentifier(callee) && callee.text === "readStudioTranscripts" && !patterns.includes("@transcripts")) found.add("@transcripts");
+  });
+  const matches = (id: string, pattern: string): boolean => {
+    const actual = id.split("/"), expected = pattern.split("/");
+    return actual.length === expected.length && expected.every((part, index) => part === "*" || part === actual[index]);
+  };
+  return [...found].filter((id) => !patterns.some((pattern) => matches(id, pattern)
+    || (pattern === "@audio-plan" && (STUDIO_AUDIO_COMPILED_CONTRACT_TYPES as readonly string[]).includes(id)))).sort();
+}
+
 describe("recording consent surface inventory", () => {
   test("every mounted route, MCP tool and work port has a current, scoped review", () => {
     const mounts = mountedRoutes(source);
@@ -510,6 +611,42 @@ describe("recording consent surface inventory", () => {
     const routes = routeFiles.flatMap((file) => routesOf(file, source(file)).map((route) => route.key));
     const actual = [...routes, ...registeredTools(source), ...registeredWork(source)];
     expect(inventoryProblems(actual, reviews, source)).toEqual([]);
+  });
+
+  test("every registered stage declares its document inputs and uses the final recording hold", () => {
+    expect(inventoryProblems(allRegisteredStages(source), stageReviews, source)).toEqual([]);
+    expect(Object.keys(STUDIO_STAGE_DOCUMENT_INPUTS).sort()).toEqual([...pictureStages].sort());
+    for (const id of pictureStages) {
+      expect(STUDIO_STAGE_DOCUMENT_INPUTS[id as keyof typeof STUDIO_STAGE_DOCUMENT_INPUTS]).toEqual(extraDocuments[id] ?? []);
+    }
+    expect(STUDIO_AUDIO_STAGE_DOCUMENT_INPUTS).toEqual(audioExtraDocuments);
+    const registry = loadStudioStageRegistry();
+    for (const [medium, stages] of [["picture", pictureStages], ["audio", audioStages]] as const) {
+      for (const name of stages) {
+        const id = name as keyof typeof STUDIO_STAGE_DOCUMENT_INPUTS;
+        const definition = effectiveStageDefinition(registry, id, { medium, form: null, story: null }).definition;
+        const extras = medium === "audio" ? STUDIO_AUDIO_STAGE_DOCUMENT_INPUTS[id] ?? STUDIO_STAGE_DOCUMENT_INPUTS[id] : STUDIO_STAGE_DOCUMENT_INPUTS[id];
+        const patterns = [...definition.artifacts.patterns, ...(definition.artifacts.primary === null ? [] : [definition.artifacts.primary]), ...extras];
+        const file = `${stageRoot}/${medium === "audio" ? "audio/" : ""}stages/${id}.ts`;
+        expect({ id, unreviewed: unreviewedStageInputs(file, source(file), patterns) }).toEqual({ id, unreviewed: [] });
+      }
+    }
+  });
+
+  test("a new stage module cannot inherit another module's consent review", () => {
+    const file = "registry.ts";
+    const text = `import { stage as old } from "./old.ts"; import { stage as added } from "./added.ts"; const STAGES = { old, added };`;
+    const entries = registeredStages(() => text, file, "STAGES", "audio");
+    const reviewedStages: Record<string, Review> = {
+      "stage audio old@old.ts": { why: "The existing stage has a reviewed document lineage check." },
+    };
+    expect(inventoryProblems(entries, reviewedStages, () => text)).toEqual(["stage audio added@added.ts: not reviewed for recording consent"]);
+    expect(unreviewedStageInputs("new.ts", `async function made(ctx) { return readStudioArtifact(ctx.rt.db, { ...ctx.address, artifactId: "new-document" }); }`, []))
+      .toEqual(["new-document"]);
+    expect(unreviewedStageInputs("new.ts", `async function made(ctx) { return readStudioTranscripts(ctx.rt.db, ctx.address); }`, []))
+      .toEqual(["@transcripts"]);
+    expect(unreviewedStageInputs("new.ts", `function made(ctx) { return ctx.binding.series?.artifacts; }`, []))
+      .toEqual(["@series"]);
   });
 
   test("an added route, MCP tool or work executor cannot inherit an old review", () => {

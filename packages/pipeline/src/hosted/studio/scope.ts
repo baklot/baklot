@@ -24,7 +24,7 @@ import { effectiveStageDefinition, loadStudioStageRegistry, type StudioStageRegi
 import { studioStageModuleFor } from "./stages/modules.ts";
 import { studioShownDocumentAllowed, studioShownDocuments } from "./shown-documents.ts";
 import {
-  readStudioHomeView, readStudioProductionFrame, readStudioStageView, studioDayMonth, studioNothingMade,
+  prepareStudioStageDocumentHold, readStudioHomeView, readStudioProductionFrame, readStudioStageView, studioDayMonth, studioNothingMade,
   type StageId, type StageLink, type StudioHomeView, type StudioMediaRef, type StudioProductionFrameView,
   type StudioStageCall, type StudioStageMade, type StudioMadeBy, type StudioStageNote, type StudioBlock, type StudioStageView, type StudioStageViewOptions,
 } from "./stage-view.ts";
@@ -1005,14 +1005,16 @@ async function memberStage(rt: StudioRuntime, access: StudioAccess & { readonly 
     versionAuthors, callActor, memberDecision, hasPasskey: options.hasPasskey,
     madeAuthor: current?.revision.author ?? null, timeZone: options.timeZone, restrictedStages: restrictedReviewStages(registry, access, review, scope.medium)
   });
+  const consent = await prepareStudioStageDocumentHold(rt, address, view, binding, (await source.productionView()).state, source.source.artifacts);
   const reviewHead = studioDigest(review.head);
   const assertCurrent = async (reader: ScopeReader): Promise<void> => {
     if (studioDigest(await reader.get(studioReviewHeadPath(address.accountId, address.productionId))) !== reviewHead) {
       throw new StudioStageCallRefused("view_changed", "the stage changed while it was being read");
     }
     await assertScopedReadCurrent(reader, address, source.source, heads, callHeads, mediaFences);
+    await consent.assertCurrent(reader);
   };
-  return { view, assertCurrent, handlerDigest: memberDecision?.viewDigest ?? null };
+  return { view: consent.view, assertCurrent, handlerDigest: memberDecision?.viewDigest ?? null };
 }
 
 /** Pair this projection with assertStudioAccessCurrent and assertCurrent in the same response transaction. */
@@ -1030,9 +1032,7 @@ export async function readScopedStudioStageView(rt: StudioRuntime, access: Studi
     return result.view;
   }
   await checkAccess(rt, access);
-  const view = await readStudioStageView(rt, access.address, access.person, stageId, options);
-  await checkAccess(rt, access);
-  return view;
+  return readStudioStageView(rt, access.address, access.person, stageId, options, () => checkAccess(rt, access));
 }
 
 /** Rebuilds the same member view as GET; only its freshly checked handler digest may be forwarded. */

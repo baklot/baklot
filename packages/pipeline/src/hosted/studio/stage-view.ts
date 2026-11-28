@@ -5,6 +5,7 @@ import { statusReasonCodeSchema, type ArtifactRef, type ControlMedium, type Crea
 import { studioGuaranteeIdSchema } from "../../../../core/src/studio/guarantees.ts";
 import { PROVIDER_RECORDS } from "../../../../core/src/provider-records.ts";
 import { validateBrief, type Brief } from "../../../../core/src/studio/documents/brief.ts";
+import { validateRecordingSet } from "../../../../core/src/studio/documents/recording-set.ts";
 import { validateShotContract } from "../../../../core/src/studio/documents/shot-contract.ts";
 import type { StudioStageDefinition } from "../../../../core/src/studio/stage.ts";
 import type { StudioProjectKind } from "../../../../core/src/studio/projects.ts";
@@ -26,6 +27,7 @@ import { agentWorkAvailability } from "./agent-availability.ts";
 import { loadStudioAgentTasks } from "./agent-instructions.ts";
 import { readStudioAgentCandidateView } from "./agent-candidates.ts";
 import { readStudioArtifact, type StudioArtifactRead } from "./artifact-store.ts";
+import { captureStudioAudioConsent, captureStudioCopiedConsent, studioAudioReviewConsent, studioCopiedConsent, type StudioCopiedConsent } from "./audio/consent.ts";
 import { studioAnchorPointsAt, studioAnchorWords, textAt } from "./anchors.ts";
 import { productionMedium, readStudioCommission } from "./commission-store.ts";
 import { studioArtifactPointerPath, studioArtifactRevisionPath, studioDigest, studioProductionScope, studioSubjectKey, type StudioArtifactSnapshot, type StudioBindingState, type StudioCheckRead, type StudioEffectiveSource, type StudioPerson, type StudioRuntime, type StudioSubject } from "./contract.ts";
@@ -53,7 +55,7 @@ import {
 } from "./stage-calls.ts";
 import { makerAvailability } from "./stage-executor.ts";
 import { effectiveStageDefinition, loadStudioStageRegistry, studioEvidenceStation, type StudioStageRegistry, type StudioStageScope } from "./stage-registry.ts";
-import { studioStageModuleFor } from "./stages/modules.ts";
+import { studioStageDocumentInputs, studioStageModuleFor } from "./stages/modules.ts";
 import { studioCallStartsDetailed, type StudioStageStartsDetail } from "./starts.ts";
 import { studioPersistedTechnique } from "./made-technique.ts";
 import { readStudioStudyRouteHold } from "./study-request.ts";
@@ -679,7 +681,8 @@ async function projectOnce(rt: StudioRuntime, address: StudioAddress, person: St
 }
 
 async function withProjection<T>(rt: StudioRuntime, address: StudioAddress, person: StudioPerson, options: StudioStageViewOptions,
-  selected: StageId | null, includeSpend: boolean, build: (projection: StudioProjection, options: StudioStageViewOptions) => Promise<T>): Promise<T> {
+  selected: StageId | null, includeSpend: boolean, build: (projection: StudioProjection, options: StudioStageViewOptions) => Promise<T>,
+  finalize?: (projection: StudioProjection, result: T) => Promise<T>): Promise<T> {
   assertPerson(address, person);
   let timeZone = options.timeZone || "UTC";
   try { new Intl.DateTimeFormat("en-GB", { timeZone }); } catch { timeZone = "UTC"; }
@@ -699,7 +702,7 @@ async function withProjection<T>(rt: StudioRuntime, address: StudioAddress, pers
         || (selected !== null && studioDigest(notes) !== studioDigest(projection.stages.get(selected)!.notesHead))) {
         throw new StudioStageCallRefused("view_changed", "the stage changed while it was being read");
       }
-      return result;
+      return finalize === undefined ? result : await finalize(projection, result);
     } catch (error) {
       if (!(error instanceof StudioStageCallRefused) || error.code !== "view_changed" || attempt === 1) throw error;
     }
@@ -1734,6 +1737,140 @@ function inheritedOf(projection: StudioProjection, stage: StageProjection): Stud
   return result;
 }
 
+const STAGE_CONSENT_HOLD = "Words withheld because consent is not on record.";
+
+/**
+ * Hold the complete projection when one of its document inputs is held. A block can combine
+ * several documents, so suppress its accompanying notes, candidate, reads and details as well.
+ */
+export async function prepareStudioStageDocumentHold<T extends Pick<StudioStageView,
+  "stage" | "status" | "call" | "made" | "madeWhen" | "notes" | "tools" | "agents" | "detailsNote" |
+  "versions" | "files" | "inherited" | "share" | "change" | "viewDigest"> & { readonly candidate?: StudioCandidatePreview | null }>(
+  rt: StudioRuntime, address: StudioAddress, view: T, binding: StudioStageBinding, state: StudioBindingState, expectedFence: string,
+): Promise<{ readonly view: T; readonly assertCurrent: (reader: Pick<StateDatabase, "get">) => Promise<void> }> {
+  const snapshot = await captureStudioAudioConsent(rt.db, address);
+  if ((state.medium ?? "picture") !== snapshot.medium) {
+    throw new StudioStageCallRefused("view_changed", "the stage changed while it was being read");
+  }
+  if (snapshot.medium === "audio" && snapshot.fence !== expectedFence) {
+    throw new StudioStageCallRefused("view_changed", "the stage changed while it was being read");
+  }
+  if (snapshot.medium !== "audio") return {
+    view,
+    async assertCurrent(reader) {
+      const at = new Date((rt.clock ?? Date.now)()).toISOString();
+      if (!(await studioAudioReviewConsent(reader, address, at, snapshot, { refs: [], digests: [] })).covered) {
+        throw new StudioStageCallRefused("view_changed", "the stage changed while it was being read");
+      }
+    },
+  };
+  const patterns = studioStageDocumentInputs(view.stage.id, "audio");
+  const matches = (id: string, pattern: string): boolean => {
+    const value = id.split("/"), parts = pattern.split("/");
+    return value.length === parts.length && parts.every((part, index) => part === "*" || part === value[index]);
+  };
+  const selected = new Map<string, ArtifactRef>();
+  for (const ref of binding.artifacts) selected.set(ref.artifactId, ref);
+  for (const artifact of state.artifacts.values()) {
+    if (patterns.some((pattern) => matches(artifact.artifactId, pattern))) selected.set(artifact.artifactId, artifact);
+  }
+  if (patterns.includes("@audio-plan") && state.audioPlan?.ok) {
+    for (const input of state.audioPlan.plan.contractDocuments) {
+      const artifact = state.artifacts.get(input.artifactId);
+      if (artifact === undefined || artifact.digest !== input.digest) {
+        throw new StudioStageCallRefused("view_changed", "the stage changed while it was being read");
+      }
+      selected.set(artifact.artifactId, artifact);
+    }
+  }
+  if (patterns.includes("@transcripts")) {
+    const set = state.artifacts.get("recording-set");
+    if (set !== undefined) {
+      const parsed = validateRecordingSet(set.content);
+      if (!parsed.valid) throw new StateValueIntegrityError("the recording set does not match its document schema");
+      for (const item of parsed.value.items) {
+        if (item.file === null) continue;
+        const prefix = `recording/${item.recordingId}/`;
+        const ordinal = item.file.artifactId.startsWith(prefix) ? item.file.artifactId.slice(prefix.length) : "";
+        if (!/^[1-9][0-9]*$/.test(ordinal)) throw new StateValueIntegrityError("the recording set names an invalid recording");
+        const transcript = state.artifacts.get(`transcript/${item.recordingId}/${ordinal}`);
+        if (transcript !== undefined) selected.set(transcript.artifactId, transcript);
+      }
+    }
+  }
+  const refs: ArtifactRef[] = [];
+  const copies: (StudioCopiedConsent | null)[] = [];
+  for (const ref of selected.values()) {
+    const sources = state.layers?.sources.get(ref.artifactId);
+    if (sources === undefined || sources.length === 0) {
+      refs.push(ref);
+      continue;
+    }
+    for (const source of sources) {
+      if (source.layer.kind === "production") refs.push(source);
+      else {
+        const original = await readStudioLayerArtifact(rt.db, address.accountId, source.layer, source.artifactId, source.revision);
+        if (original === null || original.revision.digest !== source.digest) {
+          throw new StudioStageCallRefused("view_changed", "the stage changed while it was being read");
+        }
+        copies.push(await captureStudioCopiedConsent(rt.db, address.accountId, original.revision));
+      }
+    }
+  }
+  if (patterns.includes("@series") && state.series !== null && state.series !== undefined) {
+    const layer = { kind: "project" as const, projectId: state.series.seriesId };
+    for (const artifact of state.series.artifacts.values()) {
+      const original = await readStudioLayerArtifact(rt.db, address.accountId, layer, artifact.artifactId, artifact.revision);
+      if (original === null || original.revision.digest !== artifact.digest
+        || original.pointer.revision !== artifact.revision || original.pointer.digest !== artifact.digest) {
+        throw new StudioStageCallRefused("view_changed", "the stage changed while it was being read");
+      }
+      copies.push(await captureStudioCopiedConsent(rt.db, address.accountId, original.revision));
+    }
+  }
+  const notes = [...view.notes, ...(view.candidate?.notes ?? [])];
+  for (const note of notes) {
+    if (note.anchor?.kind !== "line") continue;
+    const artifact = await readStudioArtifact(rt.db, { ...address, artifactId: note.anchor.artifactId, revision: note.anchor.revision });
+    if (artifact !== null) refs.push(artifact.revision);
+  }
+  if (view.candidate?.kind === "made") {
+    for (const document of view.candidate.documents) {
+      if (document.base !== null) refs.push({ artifactId: document.artifactId, ...document.base });
+    }
+  }
+  const check = async (reader: Pick<StateDatabase, "get">): Promise<boolean> => {
+    const at = new Date((rt.clock ?? Date.now)()).toISOString();
+    if (!(await studioAudioReviewConsent(reader, address, at, snapshot, { refs, digests: [] })).covered) return false;
+    for (const copy of copies) if (!(await studioCopiedConsent(reader, copy, at)).covered) return false;
+    return true;
+  };
+  const covered = await rt.db.transaction(check);
+  const assertCurrent = async (reader: Pick<StateDatabase, "get">): Promise<void> => {
+    if (covered && !(await check(reader))) throw new StudioStageCallRefused("view_changed", "the stage changed while it was being read");
+  };
+  if (covered) return { view, assertCurrent };
+  const held = {
+    ...view,
+    status: { stamp: "held", word: "Held", line: STAGE_CONSENT_HOLD, links: [], engine: null },
+    call: { kind: "waiting", line: STAGE_CONSENT_HOLD, question: null, target: null, invite: null, links: [] },
+    made: { kind: "document", madeBy: null, blocks: [{ type: "read", text: STAGE_CONSENT_HOLD }] },
+    madeWhen: null, notes: [], tools: [], agents: [], detailsNote: [], versions: [], files: [],
+    inherited: [], share: null, change: null,
+    ...(view.candidate === undefined ? {} : { candidate: null }),
+    viewDigest: studioDigest({ view: view.viewDigest, consent: "held" }),
+  } as T;
+  return { view: held, assertCurrent };
+}
+
+export async function holdStudioStageDocuments<T extends Pick<StudioStageView,
+  "stage" | "status" | "call" | "made" | "madeWhen" | "notes" | "tools" | "agents" | "detailsNote" |
+  "versions" | "files" | "inherited" | "share" | "change" | "viewDigest"> & { readonly candidate?: StudioCandidatePreview | null }>(
+  rt: StudioRuntime, address: StudioAddress, view: T, binding: StudioStageBinding, state: StudioBindingState, expectedFence: string,
+): Promise<T> {
+  return (await prepareStudioStageDocumentHold(rt, address, view, binding, state, expectedFence)).view;
+}
+
 async function viewOnce(rt: StudioRuntime, address: StudioAddress, person: StudioPerson, stageId: StageId,
   options: StudioStageViewOptions, projection: StudioProjection): Promise<StudioStageView> {
   const selected = requireStage(projection, stageId);
@@ -1948,7 +2085,14 @@ async function viewOnce(rt: StudioRuntime, address: StudioAddress, person: Studi
 }
 
 export async function readStudioStageView(rt: StudioRuntime, address: StudioAddress, person: StudioPerson,
-  stageId: StageId, options: StudioStageViewOptions): Promise<StudioStageView> {
+  stageId: StageId, options: StudioStageViewOptions, beforeConsent?: () => Promise<void>): Promise<StudioStageView> {
   if (loadStudioStageRegistry().byId[stageId] === undefined) throw new StudioViewRefused("not_found", "stage not found");
-  return withProjection(rt, address, person, options, stageId, true, (projection, normalizedOptions) => viewOnce(rt, address, person, stageId, normalizedOptions, projection));
+  return withProjection(rt, address, person, options, stageId, true,
+    (projection, normalizedOptions) => viewOnce(rt, address, person, stageId, normalizedOptions, projection),
+    async (projection, result) => {
+      const binding = requireStage(projection, stageId).binding;
+      if (binding === null) throw new StateValueIntegrityError("the selected stage has no binding");
+      if (beforeConsent !== undefined) await beforeConsent();
+      return holdStudioStageDocuments(rt, address, result, binding, projection.production.state, projection.source.source.artifacts);
+    });
 }
