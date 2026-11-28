@@ -35,8 +35,8 @@ import type { StudioReviewState } from "./review.ts";
 import { studioClassHold } from "./class-holds.ts";
 import { studioRequestShape, type StudioRequestShapeResult } from "./request-shape.ts";
 import { isStudioChecks, isStudioLibrary, STUDIO_LIBRARY_PRODUCTION_ID } from "./library.ts";
-import { StudioCallBudgetExceeded, studioCallBudgetRoom } from "./call-budget.ts";
-import { readStudioAssetRightsHold, readStudioRightsHold, studioClassExercisesRights } from "./production-rights.ts";
+import { STUDIO_CONFIRMED_PRICE_REQUIRED, StudioCallBudgetExceeded, studioCallBudgetRoom } from "./call-budget.ts";
+import { readStudioAssetRightsHold, readStudioRightsHold, readStudioSpeakerRightsHold, studioClassExercisesRights, type StudioSpeakerVoiceUse } from "./production-rights.ts";
 import { readStudioAssetGenerationRequest } from "./asset-generation-request.ts";
 import { StudioRightsHeld, studioRightsHoldDetail } from "./rights-ledger.ts";
 
@@ -563,7 +563,11 @@ async function rightsHoldOf(reader: Pick<StateTransaction, "get">, address: Stud
  }
  if (stationId === null || stationId === undefined) return null;
  const hold = await readStudioRightsHold(reader, address, at);
- return hold === null ? null : { reason: hold.reason, detail: studioRightsHoldDetail(hold) };
+ if (hold !== null) return { reason: hold.reason, detail: studioRightsHoldDetail(hold) };
+ // A spoken line, and a lip sync that joins it to a take, are also covered for the speaker: the voice, the line (and shot), the terms asked for.
+ const voiceRights = typeof payload === "object" && payload !== null ? (payload as { readonly voiceRights?: StudioSpeakerVoiceUse }).voiceRights : undefined;
+ if ((operationClass === "final-voice" || operationClass === "lip-sync") && voiceRights !== undefined) return readStudioSpeakerRightsHold(reader, address, voiceRights, at);
+ return null;
 }
 
 /** Prepares and prices the eligible models, then binds the selected request and its exact quote. */
@@ -577,6 +581,7 @@ export async function admitStudioRequest<Request, Payload>(input: StudioAdmitInp
  if (remaining === 0) throw new StudioAdmissionHeld("spend_refused", "the original request ceiling has no room remaining");
  // The price the person confirmed for the call that started this work: what is left of it caps the request, and none left holds it.
  const callRoom = await studioCallBudgetRoom(db, input.address, actionId);
+ if ((input.payload as { readonly requiresConfirmedPrice?: true } | null)?.requiresConfirmedPrice === true && callRoom === null) throw new StudioAdmissionHeld("spend_refused", STUDIO_CONFIRMED_PRICE_REQUIRED);
  if (callRoom !== null && callRoom.remainingMicros === 0) throw new StudioAdmissionHeld("spend_refused", new StudioCallBudgetExceeded(callRoom.ceilingMicros, 0, null).message);
  const signed = input.signedRemaining ?? null;
  if (signed === 0) throw new StudioAdmissionHeld("spend_refused", "the ceiling you allowed for this shot's new tries has no room remaining");

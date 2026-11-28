@@ -1,21 +1,9 @@
 // build.ts substitutes the path of this revision's provenanced stylesheet.
+import { lazySheet } from "./lazy-sheet.ts";
 declare const STUDIO_SHARED_STYLESHEET_URL: string;
 
-let loaded: Promise<void> | undefined;
-
-export function loadSharedStyles(): Promise<void> {
-  if (loaded !== undefined) return loaded;
-  const { promise, resolve, reject } = Promise.withResolvers<void>();
-  loaded = promise;
-  const link = document.createElement("link");
-  link.rel = "stylesheet";
-  link.href = STUDIO_SHARED_STYLESHEET_URL;
-  link.addEventListener("load", () => resolve(), { once: true });
-  link.addEventListener("error", () => {
-    link.remove();
-    loaded = undefined;
-    reject(new Error("Shared stylesheet could not be loaded"));
-  }, { once: true });
-  document.head.append(link);
-  return promise;
-}
+/**
+ * The shared pages' sheet, loaded with their lazy chunk, so the eager app.css carries none of it. It settles on load, on error or at the shared deadline (lazy-sheet.ts): a page
+ * that waits for it takes its plain fallback when it fails, and a later page asks again.
+ */
+export const loadSharedStyles = lazySheet(STUDIO_SHARED_STYLESHEET_URL, "Shared");

@@ -164,6 +164,10 @@ export type StudioArtifactSnapshot = {
   readonly boardIndex?: StudioBoardIndex;
   /** Present on animatic revisions made by the animatic maker: the measurement, the timeline file and the files it names. */
   readonly animatic?: StudioAnimaticEvidenceRecord;
+  /** Present on a take a lip sync made: the take and the voice take it joined, as recorded. Its input digest names both, so its currency reads them. */
+  readonly joined?: readonly { readonly artifactId: string; readonly revision: number; readonly digest: string }[];
+  /** Speech operation facts resolved from a voice take's recorded lineage. */
+  readonly voice?: { readonly provider: string; readonly voiceId: string; readonly settings: Json };
 };
 
 type StudioBindingLayer = { readonly kind: "project"; readonly projectId: string };
@@ -485,6 +489,10 @@ export interface StudioMediaActionPayload {
   readonly studyAuthorization?: StudioStudyAuthorization;
   /** A paid animatic source: admission holds it unless the board's greenlight stands. Not part of the action's identity. */
   readonly requiresGreenlight?: true;
+  /** A narration line's speaker and the terms it is made under: asked of the rights ledger at admission. */
+  readonly voiceRights?: { readonly speakerId: string; readonly commercial: boolean; readonly lineId: string; readonly shotId?: string };
+  /** Paid production audio: admitted only under a call or decision budget with a finite confirmed ceiling. */
+  readonly requiresConfirmedPrice?: true;
 }
 
 /** Why a paid request was held: a spending reason, or a right the production relies on that no longer covers it (R7). */
@@ -876,6 +884,8 @@ export interface StudioEditorialRuntime {
 
 /** What the front door is built over. `interpreter` null means Change is unavailable for the account. */
 export interface StudioRuntime {
+  /** Set only where a path records and consumes a speech verification of a lip-synced take. None does yet: lip sync is held, unpaid and unpriced. */
+  readonly lipSyncSpeechVerified?: true;
   db: StateDatabase;
   /** Test-only simulation, accepted only for an in-memory database. It is not rollout evidence. */
   testOnlySimulatedHoldWriterCutover?: (reader: Pick<StateTransaction, "get">) => Promise<boolean>;
