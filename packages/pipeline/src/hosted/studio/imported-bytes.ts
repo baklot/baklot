@@ -8,6 +8,11 @@
  * "other bytes" as one appended to it. A file that is not a well-formed container of its type, or is animated, is held by name and never
  * stored. Recordings and JSON are checked by their start; they are held from playback anyway (imported-recordings.ts).
  */
+/**
+ * How an import's files become records, including the form images are kept in. It is part of every import's source digest, so a change of projection
+ * is a new import of the same files: replaying an earlier import from unchanged files refreshes it once, then it is unchanged. Bump it when it changes.
+ */
+export const IMPORT_PROJECTION_VERSION = "3";
 
 const ascii = (bytes: Uint8Array, from: number, to: number): string => String.fromCharCode(...bytes.subarray(from, to));
 const u32be = (bytes: Uint8Array, at: number): number => ((bytes[at]! << 24) | (bytes[at + 1]! << 16) | (bytes[at + 2]! << 8) | bytes[at + 3]!) >>> 0;
@@ -88,7 +93,11 @@ function canonicalJpeg(bytes: Uint8Array): Uint8Array | null {
     if (length < 2 || at + 2 + length > bytes.length) return null;
     const segmentEnd = at + 2 + length;
     if (JPEG_KEPT_SEGMENTS.has(marker)) {
-      if (marker !== 0xc4 && marker !== 0xdb && marker !== 0xdd) frames += 1;
+      if (marker !== 0xc4 && marker !== 0xdb && marker !== 0xdd) {
+        frames += 1;
+        // A frame's height of 0 is defined by a DNL segment after the first scan, and DNL is not kept: a file that needs it is held, not drawn differently.
+        if (length < 8 || ((bytes[at + 5]! << 8) | bytes[at + 6]!) === 0) return null;
+      }
       for (let copy = at; copy < segmentEnd; copy += 1) out.push(bytes[copy]!);
     } else if (marker === 0xda) {
       scans += 1;
