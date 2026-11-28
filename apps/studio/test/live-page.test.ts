@@ -149,10 +149,10 @@ describe("a live change that arrives while a refused pin's words wait to be put 
     const route = new AbortController();
     const key = keptKey("p", `stage-${++stages}`);
     const log = { redraws: 0, newVersion: 0 };
-    const state = { typed: false };
+    const state = { typed: false, gate: Promise.resolve() };
     const live: LivePage = {
       signal: route.signal, csrfToken: "csrf", productionId: "p", stageId: "storyboard", view: viewOf("seen"), frame: frameOf("seen"), baseline: null,
-      readFrame: async () => frameOf("changed"), readView: async () => viewOf("changed"),
+      readFrame: async () => frameOf("changed"), readView: async () => { await state.gate; return viewOf("changed"); },
       redraw: async () => { log.redraws++; },
     };
     const recheck = oneRecheck((run) => whenKeptWordsSettle(key, c.after, run, c.now), () => refresh.touch(true));
@@ -165,9 +165,10 @@ describe("a live change that arrives while a refused pin's words wait to be put 
         newVersion: () => { log.newVersion++; },
       }, viewNamed),
     });
-    route.signal.addEventListener("abort", () => { refresh.stop(); recheck.cancel(); }, { once: true });
+    const stop = (): void => { refresh.stop(); recheck.cancel(); };
+    route.signal.addEventListener("abort", stop, { once: true });
     const leave = () => leaveKept(key, { frame: 0, draft: { body: "kept words", anchor: null }, at: c.now() });
-    return { c, refresh, log, state, key, route, leave };
+    return { c, refresh, log, state, key, route, leave, stop };
   }
 
   test("a lone change while the words wait, and they never come back, ends with the page drawn once the wait is over", async () => {
@@ -188,6 +189,26 @@ describe("a live change that arrives while a refused pin's words wait to be put 
     expect(log.redraws).toBe(1);
     await c.advance(120_000);
     expect(log.redraws).toBe(1);
+    expect(c.pending()).toBe(0);
+  });
+
+  test("a page let go of while a check is still reading: the check resumes and arms no timer, and draws nothing", async () => {
+    const { c, refresh, log, state, leave, stop } = kept();
+    leave();
+    // The stage read is slow: the check is in it when the page is let go of (a redraw of the same route stops the old page without aborting the route).
+    const open = Promise.withResolvers<void>();
+    state.gate = open.promise;
+    refresh.touch(true);
+    await c.advance(500);
+    stop();
+    expect(c.pending()).toBe(0);
+    // The read returns: the page is out of date and the words still wait, so the check asks for its recheck. Nothing may arm.
+    open.resolve();
+    await c.advance(0);
+    expect(c.pending()).toBe(0);
+    await c.advance(120_000);
+    expect(log.redraws).toBe(0);
+    expect(log.newVersion).toBe(0);
     expect(c.pending()).toBe(0);
   });
 
