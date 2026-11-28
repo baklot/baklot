@@ -10,6 +10,7 @@ import { writeImportedProduction, type ImportedProductionInput, type ImportedRec
 import { IMPORTED_RECORDING_HOLD_REASON } from "../../../packages/pipeline/src/hosted/studio/imported-recordings.ts";
 import type { StudioMediaRuntime } from "../../../packages/pipeline/src/hosted/studio/media-ports.ts";
 import { createStudioMediaStore } from "../../../packages/pipeline/src/hosted/studio/media-store.ts";
+import { mp4Bytes, pngBytes, withTrailing } from "../../../packages/pipeline/test/studio/fixtures/image-bytes.ts";
 import { createStudioRequestListener } from "../server/app.ts";
 import { signIn } from "./agent-support.ts";
 import { closeServer, listenLoopback, loopbackRequest, testDeps } from "./support.ts";
@@ -32,10 +33,10 @@ let productionId = "";
 
 const bytesOf = (text: string): Uint8Array => new TextEncoder().encode(text);
 const shaOf = (bytes: Uint8Array): string => createHash("sha256").update(bytes).digest("hex");
-const picture = new Uint8Array([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, ...bytesOf("a png, but kept as one")]);
+const picture = pngBytes();
 const sound = new Uint8Array([...bytesOf("RIFF"), 0, 0, 0, 0, ...bytesOf("WAVE"), ...bytesOf("a wav, but kept as one")]);
-// An MP4 container under an image label: what an unchecked sidecar can say.
-const disguisedBytes = new Uint8Array([0, 0, 0, 24, ...bytesOf("ftyp"), ...bytesOf("isom"), ...bytesOf("a disguised recording")]);
+// A whole PNG with an MP4 appended after IEND: a valid header and end marker do not make the body an image.
+const disguisedBytes = withTrailing(pngBytes(), mp4Bytes());
 
 const record = (name: string, kind: "image" | "audio", mediaType: string, bytes: Uint8Array): ImportedRecordInput => ({
   name, kind, mediaType, bytes, sha256: shaOf(bytes), size: bytes.byteLength, source: `exports/${name}`, recordedAt: null, content: null, durationSeconds: kind === "audio" ? 2 : null,
@@ -84,7 +85,7 @@ describe("an imported recording", () => {
     expect(audio.body).not.toContain("a wav, but kept as one");
     const image = await get(`/api/studio/productions/${productionId}/stages/brief/media/${shaOf(picture)}`);
     expect(image.status).toBe(200);
-    expect(image.body.endsWith("a png, but kept as one")).toBe(true);
+    expect(image.body.length).toBe(picture.byteLength);
   });
 
   test("a recording labelled as an image is named only: its bytes are checked, not its label", async () => {
@@ -94,6 +95,6 @@ describe("an imported recording", () => {
     expect(disguised?.summary).toBe("The studio does not keep this file: its bytes are not image/png.");
     const served = await get(`/api/studio/productions/${productionId}/stages/brief/media/${shaOf(disguisedBytes)}`);
     expect(served.status).not.toBe(200);
-    expect(served.body).not.toContain("a disguised");
+    expect(served.body).not.toContain("a recording");
   });
 });

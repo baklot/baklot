@@ -222,9 +222,17 @@ export async function writeImportedProduction(db: StateDatabase, input: Imported
   };
   // A stage head lists at most IMPORTED_STAGE_RECORD_LIMIT records (the schema's bound, which readers enforce): an import that would exceed it is
   // refused here, before any record, media file or head is written, so no index is ever committed that counts what a head cannot hold.
+  // The exact head each stage would publish (the list readStageHead will read, duplicates included) is validated here with the reader's own
+  // schema, so two records with one identity, or a stage over the bound, refuse the import before anything is staged.
   for (const stage of loadStudioStageRegistry().inPhaseOrder) {
-    const onStage = new Set(input.records.filter((item) => item.views.some((view) => view.stageId === stage.id)).map((item) => importedRecordIdOf(item.source, item.sha256))).size;
-    if (onStage > IMPORTED_STAGE_RECORD_LIMIT) throw new ImportedWriteRefused(`the stage ${stage.id} would hold ${onStage} records, and a stage holds at most ${IMPORTED_STAGE_RECORD_LIMIT}`);
+    const onStage = input.records.filter((item) => item.views.some((view) => view.stageId === stage.id));
+    if (onStage.length === 0) continue;
+    const recordIds = onStage.map((item) => importedRecordIdOf(item.source, item.sha256));
+    const duplicate = onStage.find((item, at) => recordIds.indexOf(recordIds[at]!) !== at);
+    if (duplicate !== undefined) throw new ImportedWriteRefused(`the stage ${stage.id} would list ${duplicate.name} twice: two records share a source and a digest`);
+    if (recordIds.length > IMPORTED_STAGE_RECORD_LIMIT) throw new ImportedWriteRefused(`the stage ${stage.id} would hold ${recordIds.length} records, and a stage holds at most ${IMPORTED_STAGE_RECORD_LIMIT}`);
+    const head = validateImportedStageHead({ schemaVersion: 1, format: "studio-imported-stage-v1", stageId: stage.id, version: 1, recordIds });
+    if (!head.valid) throw new ImportedWriteRefused(`the stage ${stage.id} would publish a head the reader rejects: ${JSON.stringify(head.failures)}`);
   }
   if (options.dryRun) return { productionId, outcome: "planned", ...counts };
   if (outcome === "unchanged") return { productionId, outcome, ...counts };

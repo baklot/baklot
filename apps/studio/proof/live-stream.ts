@@ -68,7 +68,7 @@ export async function checkLiveStream(input: LiveStreamCheck): Promise<LiveStrea
   if (!view.ok) throw new Error(`the stage did not open: ${view.status}`);
   const initial = await view.json() as { viewDigest?: unknown; notes?: unknown };
   if (!Array.isArray(initial.notes)) throw new Error("the stage view has no notes list");
-  if (initial.notes.length !== 0) throw new Error("STUDIO LIVE proof: the stage already holds notes other than the proof's; run it on a proof production with no other writer");
+  if (initial.notes.some((note) => note?.state !== "withdrawn")) throw new Error("STUDIO LIVE proof: the stage already holds notes other than the proof's; run it on a proof production with no other writer");
   if (typeof initial.viewDigest !== "string") throw new Error("the stage view has no digest");
   const baseline = await send(`${base}/changes`, { headers });
   const streamCursor = baseline.ok ? ((await baseline.json()) as { seq?: unknown }).seq : undefined;
@@ -129,7 +129,7 @@ export async function checkLiveStream(input: LiveStreamCheck): Promise<LiveStrea
     await reader?.cancel().catch(() => undefined);
     throw new Error("the stage view could not be read before pinning");
   }
-  if (beforeBody.notes.length !== 0) {
+  if (beforeBody.notes.some((note) => note?.state !== "withdrawn")) {
     controller.abort();
     await reader?.cancel().catch(() => undefined);
     throw new Error("STUDIO LIVE proof: the stage already holds notes other than the proof's; run it on a proof production with no other writer");
@@ -152,6 +152,7 @@ export async function checkLiveStream(input: LiveStreamCheck): Promise<LiveStrea
   }
   noteId = pinnedBody.noteId;
   let pollChangeMs: number | null = null;
+  let withdrawalConfirmed = false;
   try {
     const end = wrote + DELIVER_WITHIN_MS;
     while (Date.now() < end && (streamChangeMs === null || pollChangeMs === null)) {
@@ -168,7 +169,8 @@ export async function checkLiveStream(input: LiveStreamCheck): Promise<LiveStrea
     if (streamChangeMs !== null || pollChangeMs !== null) {
       const updated = await send(`${base}/stages/${stage}`, { headers });
       const updatedBody = updated.ok ? await updated.json() as { notes?: unknown } : null;
-      if (updatedBody === null || !Array.isArray(updatedBody.notes) || updatedBody.notes.length !== 1 || updatedBody.notes[0]?.id !== noteId) throw new Error("the pinned note is not the only note in the stage view");
+      const activeNotes = Array.isArray(updatedBody?.notes) ? updatedBody.notes.filter((note) => note?.state !== "withdrawn") : null;
+      if (activeNotes === null || activeNotes.length !== 1 || activeNotes[0]?.id !== noteId) throw new Error("the pinned note is not the only note in the stage view");
       const confirmed = await send(`${base}/changes?after=${encodeURIComponent(cursor)}`, { headers });
       const confirmedBody = confirmed.ok ? await confirmed.json() as { events?: unknown; reset?: unknown } : null;
       if (confirmedBody === null || confirmedBody.reset !== false || !Array.isArray(confirmedBody.events)) throw new Error("the note events could not be confirmed");
@@ -186,9 +188,15 @@ export async function checkLiveStream(input: LiveStreamCheck): Promise<LiveStrea
     controller.abort();
     await reader?.cancel().catch(() => undefined);
     await Promise.race([pending, new Promise((resolve) => setTimeout(resolve, 1000))]);
-    await post(`/stages/${stage}/notes/${encodeURIComponent(noteId)}/withdraw`, {});
+    try {
+      await post(`/stages/${stage}/notes/${encodeURIComponent(noteId)}/withdraw`, {});
+      const after = await send(`${base}/stages/${stage}`, { headers });
+      const afterBody = after.ok ? await after.json() as { notes?: unknown } : null;
+      withdrawalConfirmed = Array.isArray(afterBody?.notes) && afterBody.notes.some((note) => note?.id === noteId && note?.state === "withdrawn");
+    } catch { /* failed cleanup is reported below */ }
+    if (!withdrawalConfirmed) lines.push("STUDIO LIVE proof: the note could not be withdrawn");
   }
-  const ok = streamChangeMs !== null || pollChangeMs !== null;
+  const ok = withdrawalConfirmed && (streamChangeMs !== null || pollChangeMs !== null);
   return { mode: streaming && streamChangeMs !== null ? "stream" : pollChangeMs !== null ? "polling" : "none", readyMs, streamChangeMs, pollChangeMs, lines, ok };
 }
 

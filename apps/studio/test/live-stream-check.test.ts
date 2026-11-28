@@ -6,10 +6,12 @@ import { checkLiveStream } from "../proof/live-stream.ts";
  * script writes to. The real stream and polling routes are proven by live-routes.test.ts and the l-k lane; this proves what the check
  * measures, what it prints, when it fails, and that it withdraws the note it pinned.
  */
-function scriptedStudio(mode: "stream" | "polling-only" | "dead" | "reject" | "stall" | "unrelated" | "missing-note" | "missing-id" | "leftover" | "race") {
+function scriptedStudio(mode: "stream" | "polling-only" | "dead" | "reject" | "stall" | "unrelated" | "missing-note" | "missing-id" | "leftover" | "race" | "withdrawn" | "withdraw-fails") {
   const calls: string[] = [];
   let push: (text: string) => void = () => undefined;
   let changed = false;
+  let nextId = 0;
+  const notes: { id: string; state: string }[] = mode === "leftover" ? [{ id: "old", state: "open" }] : mode === "withdrawn" ? [{ id: "old", state: "withdrawn" }] : [];
   const script = async (url: string | URL | Request, init?: RequestInit): Promise<Response> => {
     const path = new URL(String(url)).pathname + new URL(String(url)).search;
     calls.push(`${init?.method ?? "GET"} ${path}`);
@@ -24,17 +26,25 @@ function scriptedStudio(mode: "stream" | "polling-only" | "dead" | "reject" | "s
       return new Response(new ReadableStream<Uint8Array>({
         start(controller) {
           push = (text) => controller.enqueue(encoder.encode(text));
-          if (mode === "stream" || mode === "unrelated" || mode === "missing-note" || mode === "missing-id" || mode === "race") push(`retry: 5000\nevent: ready\ndata: {"seq":"c0"}\n\n`);
+          if (mode === "stream" || mode === "unrelated" || mode === "missing-note" || mode === "missing-id" || mode === "race" || mode === "withdrawn" || mode === "withdraw-fails") push(`retry: 5000\nevent: ready\ndata: {"seq":"c0"}\n\n`);
         },
       }), { status: 200, headers: { "content-type": "text/event-stream" } });
     }
-    if (path.endsWith("/stages/brief")) return Response.json({ viewDigest: "sha256:view", notes: mode === "leftover" ? [{ id: "old", body: "Live stream check." }] : changed && mode !== "missing-note" ? [{ id: "note_abc123" }] : [] });
+    if (path.endsWith("/stages/brief")) return Response.json({ viewDigest: "sha256:view", notes: mode === "missing-note" && changed ? [] : notes });
     if (path.endsWith("/changes")) return Response.json({ seq: "c0", events: [], reset: false });
     if (path.includes("/changes?after=")) return Response.json({ seq: "c1", events: changed && mode !== "dead" ? [...(mode === "race" ? [{ seq: "other", stages: ["brief"], kinds: ["note"] }] : []), { seq: "c1", stages: mode === "unrelated" ? ["other"] : ["brief"], kinds: ["note"] }] : [], reset: mode === "unrelated" });
+    if (path.endsWith("/withdraw")) {
+      const id = path.split("/").at(-2);
+      const note = notes.find((item) => item.id === id);
+      if (note && mode !== "withdraw-fails") note.state = "withdrawn";
+      return Response.json({});
+    }
     if (path.endsWith("/notes")) {
       changed = true;
-      if (mode === "stream" || mode === "unrelated" || mode === "missing-note" || mode === "missing-id" || mode === "race") push(`id: ${mode === "race" ? "other" : "c1"}\nevent: change\ndata: {"seq":"${mode === "race" ? "other" : "c1"}","stages":["${mode === "unrelated" ? "other" : "brief"}"],"kinds":["note"]}\n\n`);
-      return Response.json(mode === "missing-id" ? { other: "note_abc123" } : { noteId: "note_abc123" });
+      const id = nextId++ === 0 ? "note_abc123" : `note_${nextId}`;
+      notes.push({ id, state: "open" });
+      if (mode === "stream" || mode === "unrelated" || mode === "missing-note" || mode === "missing-id" || mode === "race" || mode === "withdrawn" || mode === "withdraw-fails") push(`id: ${mode === "race" ? "other" : "c1"}\nevent: change\ndata: {"seq":"${mode === "race" ? "other" : "c1"}","stages":["${mode === "unrelated" ? "other" : "brief"}"],"kinds":["note"]}\n\n`);
+      return Response.json(mode === "missing-id" ? { other: id } : { noteId: id });
     }
     return Response.json({});
   };
@@ -61,6 +71,20 @@ describe("the deployed stream check", () => {
     const studio = scriptedStudio("leftover");
     await expect(checkLiveStream({ origin: "https://studio.example", cookie: "c", csrf: "x", productionId: "p1", fetch: studio.fetcher })).rejects.toThrow("STUDIO LIVE proof: the stage already holds notes other than the proof's; run it on a proof production with no other writer");
     expect(studio.calls.filter((call) => call.startsWith("POST"))).toEqual([]);
+  });
+
+  test("allows withdrawn notes and passes twice on the same stage", async () => {
+    const studio = scriptedStudio("withdrawn");
+    const input = { origin: "https://studio.example", cookie: "c", csrf: "x", productionId: "p1", fetch: studio.fetcher };
+    expect((await checkLiveStream(input)).ok).toBe(true);
+    expect((await checkLiveStream(input)).ok).toBe(true);
+  });
+
+  test("fails if withdrawal leaves the proof note active", async () => {
+    const studio = scriptedStudio("withdraw-fails");
+    const result = await checkLiveStream({ origin: "https://studio.example", cookie: "c", csrf: "x", productionId: "p1", fetch: studio.fetcher });
+    expect(result.ok).toBe(false);
+    expect(result.lines).toContain("STUDIO LIVE proof: the note could not be withdrawn");
   });
 
   test("rejects another writer's note event even when the proof note appears", async () => {
