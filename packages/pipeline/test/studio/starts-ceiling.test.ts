@@ -269,8 +269,9 @@ test("for every stage call, what is printed is admission's ceiling for what the 
   await chooseDirection(world);
   await acceptStage(world, "shot-plan");
   await acceptStage(world, "directions");
-  // The calls that start paid study work, every one of them: the three ordinary calls and the storyboard's rejection.
-  expect(await walkStageCalls(world)).toEqual(["directions:accept", "shot-plan:accept", "storyboard:send_back"]);
+  // The calls that start paid work, every one of them: the three ordinary calls, the storyboard's rejection, and the screening, whose
+  // decision prices the music cues it unlocks (the audio is made under the price that decision confirms).
+  expect(await walkStageCalls(world)).toEqual(["directions:accept", "screening:accept", "shot-plan:accept", "storyboard:send_back"]);
 });
 
 test("with the studio running the agent work and an animatic to buy for, every stage call still prints exactly the ceiling of what it starts", async () => {
