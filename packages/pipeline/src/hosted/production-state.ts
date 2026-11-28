@@ -54,6 +54,8 @@ export interface Action {
  studioRendererSource?: { readonly logicalStepId: string; readonly actionId: string; readonly inputDigest: string };
  /** Named study released by a Resume: its request, and the job identity it authorizes. Refused unless released. */
  studioStudySource?: { readonly stageId: string; readonly trigger: string; readonly logicalStepId: string; readonly inputDigest: string };
+ /** The confirmed call or decision price this action's operations count against (`call-budget.ts`). Absent: no confirmed price limits it. */
+ spendBudgetId?: string;
  createdAtMs: number;
  updatedAtMs: number;
  result: Json | null;
@@ -68,7 +70,7 @@ export interface Lease {
  workEpoch?: string | null;
  expiresAtMs: number;
 }
-export interface ActionSpec { id: string; kind: string; paid: boolean; payload: Json; releaseHoldId?: string; studioWorkId?: string; studioRendererSource?: { readonly logicalStepId: string; readonly actionId: string; readonly inputDigest: string }; studioStudySource?: { readonly stageId: string; readonly trigger: string; readonly logicalStepId: string; readonly inputDigest: string } }
+export interface ActionSpec { id: string; kind: string; paid: boolean; payload: Json; releaseHoldId?: string; studioWorkId?: string; studioRendererSource?: { readonly logicalStepId: string; readonly actionId: string; readonly inputDigest: string }; studioStudySource?: { readonly stageId: string; readonly trigger: string; readonly logicalStepId: string; readonly inputDigest: string }; spendBudgetId?: string }
 export interface EnqueueRequest {
  productionId: string;
  expectedRevision: number;
@@ -368,7 +370,8 @@ export class ProductionRepository {
     ...(request.action.releaseHoldId === undefined ? {} : { releaseHoldId: request.action.releaseHoldId }),
     ...(request.action.studioRendererSource === undefined ? {} : { studioRendererSource: request.action.studioRendererSource }),
     ...(request.action.studioStudySource === undefined ? {} : { studioStudySource: request.action.studioStudySource }),
-    ...(request.action.studioWorkId === undefined ? {} : { studioWorkId: request.action.studioWorkId })
+    ...(request.action.studioWorkId === undefined ? {} : { studioWorkId: request.action.studioWorkId }),
+    ...(request.action.spendBudgetId === undefined ? {} : { spendBudgetId: request.action.spendBudgetId })
    };
    if (action.paid) {
     if (!this.reservePaid) throw new StateConflict("paid reservation authority not configured");

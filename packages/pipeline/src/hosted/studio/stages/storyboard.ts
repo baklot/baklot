@@ -3,6 +3,7 @@ import { validateConstraints } from "../../../../../core/src/studio/documents/co
 import { validateScript } from "../../../../../core/src/studio/documents/script.ts";
 import { validateShotContract } from "../../../../../core/src/studio/documents/shot-contract.ts";
 import { StateValueIntegrityError } from "../../state-values.ts";
+import { boardExclusion } from "../board-exclusion.ts";
 import { loadStudioArtifacts, readStudioArtifact } from "../artifact-store.ts";
 import { studioDigest, studioReviewConsumedPath } from "../contract.ts";
 import { nowOf } from "../controller-core.ts";
@@ -103,7 +104,8 @@ export const stage: StudioStageModule = {
    } else madeBy = { maker: { kind: "system", label: latest.author.component }, at: latest.createdAt };
   }
   const lines = script?.valid ? script.value.lines : [];
-  const productionTextOnly = constraints?.valid === true && constraints.value.prohibitions.some((item) => item.kind === "generated_imagery");
+  const productionDetails = constraints?.valid === true ? constraints.value.prohibitions.filter((item) => item.kind === "generated_imagery").map((item) => item.detail) : [];
+  const productionTextOnly = productionDetails.length > 0;
   const sketches = new Map(await Promise.all(records.map(async ({ shot }) => {
    const artifactId = `board-study/${shot.id}`;
    const snapshot = ctx.binding.artifacts.get(artifactId);
@@ -126,7 +128,7 @@ export const stage: StudioStageModule = {
      const first = start === undefined || typeof start === "string" ? 0 : lines.findIndex((line) => line.beatId === start.beatId);
      const last = end === undefined || typeof end === "string" ? lines.length - 1 : lines.findLastIndex((line) => line.beatId === end.beatId);
      const line = shot.narration === undefined || first < 0 || last < first ? "" : lines.slice(first, last + 1).map((item) => item.text).join(" ");
-     return { shotId: shot.id, label, frames: shot.targetFrames, textOnly: productionTextOnly || shot.prohibitions.some((item) => item.kind === "generated_imagery"), clauses: shot.requiredVisible, line, sketch: sketches.get(shot.id) ?? null };
+     return { shotId: shot.id, label, frames: shot.targetFrames, textOnly: productionTextOnly || shot.prohibitions.some((item) => item.kind === "generated_imagery"), exclusion: boardExclusion(shot, productionDetails), clauses: shot.requiredVisible, line, sketch: sketches.get(shot.id) ?? null };
     })
    },
   };

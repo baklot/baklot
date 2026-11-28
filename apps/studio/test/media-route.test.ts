@@ -684,7 +684,7 @@ describe("studio media route", () => {
     const ref = (digit: string): StudioMediaRef => ({ artifactId: "fixture", revision: 1, digest: `sha256:${digit.repeat(64)}`, url: `/media/${digit}`, kind: "image" });
     const sketch = ref("1"), mark = ref("2"), boardRef = ref("3"), timeline = ref("4"), video = ref("5");
     const still = ref("6"), stillSketch = ref("7"), earlier = ref("8"), detail = ref("9");
-    const board = { cards: [{ shotId: "one", label: "One", frames: 1, textOnly: false, clauses: [], line: "", sketch: boardRef }] };
+    const board = { cards: [{ shotId: "one", label: "One", frames: 1, textOnly: false, exclusion: null, clauses: [], line: "", sketch: boardRef }] };
     const blocks: StudioBlock[] = [
       { type: "sketch", shotId: "one", media: sketch, caption: "" },
       { type: "mark", media: mark, background: "", caption: "" },
