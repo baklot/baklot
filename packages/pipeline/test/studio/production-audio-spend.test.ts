@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test";
-import type { CatalogEntry, Fact, ProviderCatalog } from "../../../core/src/provider-catalog-entry.ts";
+import type { CatalogEntry, Fact } from "../../../core/src/provider-catalog-entry.ts";
 import { MODEL_CAPABILITIES } from "../../../core/src/provider-catalog-entry.ts";
 import { studioRouteFor } from "../../../core/src/provider-endpoints.ts";
 import { quoteFromRate } from "../../../cli/src/studio/quote-source.ts";
@@ -8,7 +8,7 @@ import { hostedCredentialDocumentId } from "../../src/hosted/credential-identity
 import { operationClassSettingsPath } from "../../src/hosted/operation-class-settings.ts";
 import { currentHostedOperationId, hostedOperationPath, operationInputDigest, type ProviderOperation } from "../../src/hosted/operation-state.ts";
 import { hostedActionPath, type Json } from "../../src/hosted/production-state.ts";
-import { loadProviderCatalog } from "../../src/hosted/provider-catalog.ts";
+import { loadProviderCatalog, type ProviderCatalog } from "../../src/hosted/provider-catalog.ts";
 import type { StudioMediaRequest, StudioMediaTransport, StudioPerson, StudioRuntime } from "../../src/hosted/studio/contract.ts";
 import { loadStudioBindingState } from "../../src/hosted/studio/controller.ts";
 import { advanceStudioMediaJob, type StudioMediaRuntime } from "../../src/hosted/studio/media-jobs.ts";

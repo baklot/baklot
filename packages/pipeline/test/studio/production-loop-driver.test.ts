@@ -25,7 +25,7 @@ async function ownLoop(world: World): Promise<string> {
     const granted = await tx.get(hostedArtifactProductionGrantPath(ACCOUNT, digest, ADDRESS.productionId));
     if (owned === null) tx.create(hostedArtifactPath(ACCOUNT, digest), { digest, mediaType: "video/mp4", bytes: 4096, verifiedAtMs: clock() } satisfies OwnedArtifact);
     if (granted === null) tx.create(hostedArtifactProductionGrantPath(ACCOUNT, digest, ADDRESS.productionId), { digest, productionId: ADDRESS.productionId });
-  }, 60_000);
+  });
   return digest;
 }
 
@@ -46,7 +46,7 @@ async function loopAsked(seam: readonly number[]): Promise<{ readonly world: Wor
     });
     tx.set(agentCandidatePath(ADDRESS, candidate.candidateId), candidate);
     tx.set(agentCandidateHeadPath(ADDRESS, "takes"), { schemaVersion: 1, format: "studio-agent-candidate-head-v1", candidateId: candidate.candidateId });
-  }, 60_000);
+  });
   const { port, jobs } = probePort({ seam: seamOutput(seam) });
   const media: StudioMediaRuntime = {
     store: {

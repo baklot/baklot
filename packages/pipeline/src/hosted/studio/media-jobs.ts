@@ -239,12 +239,13 @@ function isAnimaticSource(operationClass: string, result: StudioMediaResultTarge
 /**
  * The production's own audio and lip sync results: the narration lines, music cues and sound beds the voice, score and sound stages make, and the take a lip
  * sync makes. Each is bound to the digest the graph computes for its artifact id, so the result stands as current and the next advance does not queue it again.
+ * The unit names the maker: a job whose unit is not the stage's own (a test job, a library job) is recorded under its request's digest as before.
  */
-function isProductionAudioResult(operationClass: string, result: StudioMediaResultTarget): boolean {
- return (operationClass === "final-voice" && result.type === "voice-take" && /^voice-take\/[A-Za-z0-9][A-Za-z0-9._-]*\/[1-9][0-9]*$/.test(result.artifactId))
-  || (operationClass === "score" && result.type === "score-take" && /^score-take\/[1-9][0-9]*$/.test(result.artifactId))
-  || (operationClass === "sound-effect" && result.type === "sound" && /^sound\/[A-Za-z0-9][A-Za-z0-9._-]*\/[1-9][0-9]*$/.test(result.artifactId))
-  || (operationClass === "lip-sync" && result.type === "take" && /^take\/[A-Za-z0-9][A-Za-z0-9._~-]*\/[1-9][0-9]*$/.test(result.artifactId));
+function isProductionAudioResult(operationClass: string, result: StudioMediaResultTarget, unitKind: string): boolean {
+ return (operationClass === "final-voice" && unitKind === "narration" && result.type === "voice-take" && /^voice-take\/[A-Za-z0-9][A-Za-z0-9._-]*\/[1-9][0-9]*$/.test(result.artifactId))
+  || (operationClass === "score" && unitKind === "score" && result.type === "score-take" && /^score-take\/[1-9][0-9]*$/.test(result.artifactId))
+  || (operationClass === "sound-effect" && unitKind === "sound" && result.type === "sound" && /^sound\/[A-Za-z0-9][A-Za-z0-9._-]*\/[1-9][0-9]*$/.test(result.artifactId))
+  || (operationClass === "lip-sync" && unitKind === "lip-sync" && result.type === "take" && /^take\/[A-Za-z0-9][A-Za-z0-9._~-]*\/[1-9][0-9]*$/.test(result.artifactId));
 }
 
 /**
@@ -254,9 +255,9 @@ function isProductionAudioResult(operationClass: string, result: StudioMediaResu
  * stands as current and the next advance does not queue the same source again. The production's voice, score, sound and lip
  * sync results bind the same way. Null for any other result, which is recorded under the request's own digest.
  */
-async function graphBinding(db: StateDatabase, address: StudioAddress, operationClass: string, result: StudioMediaResultTarget): Promise<{ readonly digest: string; readonly inputs: readonly ArtifactRef[] } | null> {
+async function graphBinding(db: StateDatabase, address: StudioAddress, operationClass: string, result: StudioMediaResultTarget, unitKind: string): Promise<{ readonly digest: string; readonly inputs: readonly ArtifactRef[] } | null> {
  if (operationClass === "board-study") return boardStudyBinding(db, address, result);
- const audio = isProductionAudioResult(operationClass, result);
+ const audio = isProductionAudioResult(operationClass, result, unitKind);
  if (!audio && !isAnimaticSource(operationClass, result)) return null;
  // A take's graph reads the still the person approved, which only the evaluated view resolves.
  const lipSync = audio && result.type === "take";
@@ -333,7 +334,7 @@ async function planStudioMediaJob(db: StateDatabase, address: StudioAddress, val
 }> {
  const { logicalStepId, actionId } = mediaStep(address, value);
  if (Buffer.byteLength(logicalStepId, "utf8") > 500) throw new StateConflict("media logical step id exceeds the operation store limit");
- const boardBinding = await graphBinding(db, address, value.operationClass, value.result);
+ const boardBinding = await graphBinding(db, address, value.operationClass, value.result, value.unit.kind);
  if (value.plannedInputDigest !== undefined && boardBinding !== null && boardBinding.digest !== value.plannedInputDigest) throw new StudioAdmissionHeld("prohibition", "The animatic's inputs changed since this source was planned. Nothing was sent or reserved.");
  const { plannedInputDigest: _planned, ...unplanned } = value;
  const normalized = { ...unplanned, requiredCapabilities: value.requiredCapabilities ?? [] };
@@ -612,7 +613,7 @@ async function prepareMedia(db: StateDatabase, address: StudioAddress, payload: 
    throw error;
   }
  }
- const bound = await graphBinding(db, address, payload.operationClass, payload.result);
+ const bound = await graphBinding(db, address, payload.operationClass, payload.result, payload.unit.kind);
  if (bound !== null && (payload.artifactInputDigest !== bound.digest || studioDigest(payload.result.inputs) !== studioDigest(bound.inputs))) {
   throw new StudioAdmissionHeld("prohibition", payload.operationClass === "board-study" ? "The storyboard inputs changed. Nothing was sent or reserved." : "The animatic inputs changed. Nothing was sent or reserved.");
  }
@@ -1319,7 +1320,7 @@ export async function advanceStudioMediaJob(db: StateDatabase, address: StudioAd
    }
    let rebuilt: MediaDispatchable | null = null;
    try {
-    const bound = await graphBinding(db, address, payload.operationClass, payload.result);
+    const bound = await graphBinding(db, address, payload.operationClass, payload.result, payload.unit.kind);
     if (bound !== null && (payload.artifactInputDigest !== bound.digest || studioDigest(payload.result.inputs) !== studioDigest(bound.inputs))) throw new StateConflict("graph-bound inputs moved");
     const draft = await trustedDraft(db, address, payload, runtime);
     const request: StudioMediaRequest = { ...draft, schemaVersion: 1, operationClass: payload.operationClass, provider: operation.provider, model: operation.model };
