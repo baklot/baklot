@@ -1045,7 +1045,7 @@ async function advanceAgentWorkOnce(rt: StudioRuntime, address: StudioAddress, a
             || state.work.some((work) => work.kind === "make" && (work.state === "queued" || work.state === "running" || work.state === "held")));
           if (!alreadyWorking && (check ? (await check(rt, address)).ok : act.kind !== "make_ready")) {
             const prior = state.candidate?.state === "current" ? await readAgentWork(rt.db, address, state.candidate.workId) : null;
-            if (!prior || prior.inputBindingDigest !== input.digest) proposals.push({ stageId: stage.id, role: task.make.role, kind: "make", startedBy: input.startedBy, bases: target.artifacts, from: null, subject: null, noteIds: [], notesStageId: null, inputBindingDigest: input.digest, attempt: 1 });
+            if (!prior || prior.inputBindingDigest !== input.digest) proposals.push({ stageId: stage.id, role: task.make.role, kind: "make", startedBy: input.startedBy, bases: target.artifacts.filter((artifact) => targets.some((pattern) => matches(artifact.artifactId, pattern))), from: null, subject: null, noteIds: [], notesStageId: null, inputBindingDigest: input.digest, attempt: 1 });
           }
         }
       }
@@ -1057,6 +1057,8 @@ async function advanceAgentWorkOnce(rt: StudioRuntime, address: StudioAddress, a
       const destination = task.revise.at ?? stage.id;
       const targetBinding = env.bindings.get(destination);
       if (targetBinding === undefined) throw new StateValueIntegrityError("revision destination is missing");
+      const targetPatterns = checkedTask(taskFor, destination)?.make?.targets ?? env.stages.get(destination)!.artifacts.patterns;
+      const bases = targetBinding.artifacts.filter((artifact) => targetPatterns.some((pattern) => matches(artifact.artifactId, pattern)));
       const calls = env.calls.get(stage.id) ?? [];
       const currentCall = stageCallState(calls, target.digest);
       const decisions = view.review.versions.flatMap((entry) => entry.decisions).filter((decision) => {
@@ -1085,7 +1087,7 @@ async function advanceAgentWorkOnce(rt: StudioRuntime, address: StudioAddress, a
           const candidateCall = sent.some((item) => belongsToCandidate(item.note));
           const noteIds = sent.filter((item) => candidateCall ? belongsToCandidate(item.note) : item.note.target === undefined).map((item) => item.note.id);
           const from = candidateCall && currentCandidate !== null ? { candidateId: currentCandidate.candidateId } : null;
-          if (noteIds.length > 0) proposals.push({ stageId: destination, role: task.revise.role, kind: "revise", startedBy: { kind: "stage_call", stageId: stage.id, id: currentCall.id, at: currentCall.createdAt, person: currentCall.actor }, bases: targetBinding.artifacts, from, subject: null, noteIds, notesStageId: stage.id, inputBindingDigest: studioDigest({ call: currentCall.id, destination }), attempt: 1 });
+          if (noteIds.length > 0) proposals.push({ stageId: destination, role: task.revise.role, kind: "revise", startedBy: { kind: "stage_call", stageId: stage.id, id: currentCall.id, at: currentCall.createdAt, person: currentCall.actor }, bases, from, subject: null, noteIds, notesStageId: stage.id, inputBindingDigest: studioDigest({ call: currentCall.id, destination }), attempt: 1 });
         }
         for (const decision of rejects) {
           if (decision.actor.kind !== "person") continue;
@@ -1101,7 +1103,7 @@ async function advanceAgentWorkOnce(rt: StudioRuntime, address: StudioAddress, a
             return anchor !== null && (("sourceShotId" in anchor && anchor.sourceShotId === decision.subject.shotId) || (anchor.kind === "object" && anchor.objectId === decision.subject.shotId));
           }).map((item) => item.note.id);
           const from = candidateId === null ? null : { candidateId };
-          if (noteIds.length > 0) proposals.push({ stageId: destination, role: task.revise.role, kind: "revise", startedBy: { kind: "decision", stageId: stage.id, id: decision.id, at: decision.createdAt, person: decision.actor }, bases: targetBinding.artifacts, from, subject: null, noteIds, notesStageId: stage.id, inputBindingDigest: studioDigest({ decision: decision.id, destination }), attempt: 1 });
+          if (noteIds.length > 0) proposals.push({ stageId: destination, role: task.revise.role, kind: "revise", startedBy: { kind: "decision", stageId: stage.id, id: decision.id, at: decision.createdAt, person: decision.actor }, bases, from, subject: null, noteIds, notesStageId: stage.id, inputBindingDigest: studioDigest({ decision: decision.id, destination }), attempt: 1 });
         }
       }
     }

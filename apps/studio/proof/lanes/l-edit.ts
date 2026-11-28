@@ -18,6 +18,8 @@ import { validateCaptions } from "../../../../packages/core/src/studio/documents
 import { advanceEditorial } from "../../../../packages/pipeline/src/hosted/studio/editorial/advance.ts";
 import { advanceFinalLock } from "../../../../packages/pipeline/src/hosted/studio/editorial/finishing-advance.ts";
 import { canMakeFinal, finishingLock, finishingStatusPath } from "../../../../packages/pipeline/src/hosted/studio/editorial/finishing-candidates.ts";
+import { studioReviewMediaFor, studioViewingDigests } from "../../../../packages/pipeline/src/hosted/studio/review-media.ts";
+import { editorialReviewSource } from "../../../../packages/pipeline/src/hosted/studio/stages/cut.ts";
 import { readStageBinding, readStageCalls, stageCallState } from "../../../../packages/pipeline/src/hosted/studio/stage-calls.ts";
 import { loadStudioStageRegistry } from "../../../../packages/pipeline/src/hosted/studio/stage-registry.ts";
 import { editorialRenderFor } from "../../../../packages/pipeline/src/hosted/studio/editorial/renders.ts";
@@ -94,8 +96,9 @@ async function submitDocuments(client: Client, bound: Bound, docs: readonly { ar
   });
 }
 
-async function completeRead(client: Client, productionId: string, stageId: string): Promise<void> {
-  const work = await readWork(client, productionId, stageId, "read");
+async function completeRead(client: Client, productionId: string, stageId: string, pending?: Work): Promise<void> {
+  const work = pending === undefined ? await readWork(client, productionId, stageId, "read")
+    : await tool(client, "studio_work_read", { workId: pending.workId }) as unknown as Bound;
   const cited = work.media.length > 0 ? work.media : work.material.items.filter((item) => item.kind === "subject");
   requireThat(cited.length > 0, `${stageId} read had no subject`);
   const result = await tool(client, "studio_read_submit", {
@@ -104,6 +107,35 @@ async function completeRead(client: Client, productionId: string, stageId: strin
   });
   requireThat(result.result === "recorded" || result.result === "pass" || (stageId !== "sound-edit" && result.result === "held"), `${stageId} read was refused: ${JSON.stringify(result)}`);
 }
+/** Wait for the exact revision's review copy, not merely the presence of queued work. */
+async function waitEditorialReadCopy(stack: LaneStack, address: { readonly accountId: string; readonly productionId: string }, stageId: "continuity" | "sound-edit", version: number): Promise<void> {
+  const end = Date.now() + WAIT_MS;
+  const runtime = studioRuntimeOf(stack.local.deps);
+  while (Date.now() < end) {
+    const [copy, source] = await Promise.all([
+      studioReviewMediaFor(stack.local.deps.db, address, stageId, version),
+      editorialReviewSource(runtime, address, version, stageId),
+    ]);
+    if (copy?.state.state === "failed") throw new Error(`${stageId} version ${version} review copy failed: ${JSON.stringify(copy.state.failure)}`);
+    if (copy && source && studioViewingDigests(copy).length > 0 && copy.record.sourceDigest === studioDigest(source)) return;
+    await Bun.sleep(300);
+  }
+  throw new Error(`${stageId} version ${version} review copy is not ready`);
+}
+
+/** Check the queued gate's actual call budget before the assistant claims and completes it. */
+async function pricedContinuityRead(stack: LaneStack, client: Client, address: { readonly accountId: string; readonly productionId: string }, version: number): Promise<Work> {
+  await waitEditorialReadCopy(stack, address, "continuity", version);
+  const pending = await findWork(client, address.productionId, "continuity", "read");
+  const work = await readAgentWork(stack.local.deps.db, address, pending.workId);
+  requireThat(work?.subject?.kind === "gate" && work.startedBy.kind === "stage_call", "the continuity read is not bound to a stage call and gate");
+  const budgetId = studioCallBudgetId("stage_call", work.startedBy.id);
+  const budget = await readStudioCallBudget(stack.local.deps.db, address, budgetId);
+  requireThat(budget?.ceilingMicros !== undefined && budget.ceilingMicros !== null && studioWorkBilledTo(work, budgetId),
+    "the continuity gate read does not have the confirmed call budget");
+  return pending;
+}
+
 
 async function callStage(page: Page, origin: string, productionId: string, root: string, stageId: string, call: "accept" | "send-back"): Promise<void> {
   const view = await waitStage(page, root, stageId, (value) =>
@@ -140,7 +172,9 @@ function firstCut(seed: SeededEditorialProduction): { timeline: Timeline; sound:
 }
 
 async function visit(page: Page, origin: string, productionId: string, stageId: string): Promise<void> {
+  const startedAt = Date.now();
   await page.goto(`${origin}/studio/${encodeURIComponent(productionId)}/${stageId}`, { waitUntil: "load" });
+  const loadedAt = Date.now();
   try {
     await page.waitForSelector(`main[data-screen="${stageId}"][data-ready="true"]`);
   } catch (error) {
@@ -148,10 +182,15 @@ async function visit(page: Page, origin: string, productionId: string, stageId: 
       const main = document.querySelector("main"), dialog = document.querySelector("dialog[open]");
       const describe = (element: Element | null) => element ? { tag: element.tagName, display: getComputedStyle(element).display,
         visibility: getComputedStyle(element).visibility, opacity: getComputedStyle(element).opacity, rect: element.getBoundingClientRect().toJSON() } : null;
-      return { url: location.href, main: main?.outerHTML.slice(0, 1000) ?? null, dialog: dialog?.outerHTML.slice(0, 1000) ?? null,
-        mainStyle: describe(main), bodyStyle: describe(document.body), htmlStyle: describe(document.documentElement) };
+      const resources = performance.getEntriesByType("resource").map((entry) => {
+        const item = entry as PerformanceResourceTiming;
+        return { path: new URL(item.name).pathname, initiator: item.initiatorType, startMs: Math.round(item.startTime), durationMs: Math.round(item.duration), responseEndMs: Math.round(item.responseEnd) };
+      }).filter((item) => item.path.startsWith("/api/studio/productions/") || /\/l-(?:edit|board)-.*\.css$/.test(item.path));
+      const sheets = Array.from(document.querySelectorAll<HTMLLinkElement>('link[rel="stylesheet"]'), (link) => ({ href: link.getAttribute("href"), loaded: link.sheet !== null }));
+      return { url: location.href, elapsedMs: Math.round(performance.now()), main: main?.outerHTML.slice(0, 1000) ?? null, dialog: dialog?.outerHTML.slice(0, 1000) ?? null,
+        mainStyle: describe(main), bodyStyle: describe(document.body), htmlStyle: describe(document.documentElement), resources, sheets };
     });
-    throw new Error(`${stageId} did not render: ${JSON.stringify(surface)}; ${error instanceof Error ? error.message : String(error)}`);
+    throw new Error(`${stageId} did not render: ${JSON.stringify({ ...surface, navigationMs: loadedAt - startedAt, totalMs: Date.now() - startedAt })}; ${error instanceof Error ? error.message : String(error)}`);
   }
 }
 
@@ -394,7 +433,8 @@ async function runEditorial(stack: LaneStack): Promise<StudioLaneResult> {
     lines.push("negative control: a submission answering the note without a change at its pin was refused unchanged_at_note; no answer was recorded");
     lines.push("compare: version 1 and version 2 differ at frame 60; frame kept");
     await callStage(page, stack.local.origin, seed.productionId, root, "cut", "accept");
-    await completeRead(client, seed.productionId, "continuity");
+    const continuity2 = await pricedContinuityRead(stack, client, address, 2);
+    await completeRead(client, seed.productionId, "continuity", continuity2);
     await completeRead(client, seed.productionId, "sound-edit");
     await callStage(page, stack.local.origin, seed.productionId, root, "continuity", "accept");
     await callStage(page, stack.local.origin, seed.productionId, root, "sound-edit", "accept");
@@ -525,6 +565,7 @@ async function runEditorial(stack: LaneStack): Promise<StudioLaneResult> {
     const soundResult = await submitDocuments(client, soundWork, [{ artifactId: "sound-edit", value: revisedSound }], [{ noteId: soundNote.noteId, body: "Adjusted the narration at the note." }]);
     requireThat(soundResult.result === "candidate", `sound revision was refused: ${JSON.stringify(soundResult)}`);
     await waitStage(page, root, "sound-edit", (view) => view.candidate != null && view.call.kind === "decide" && view.call.accept.enabled);
+    await completeRead(client, seed.productionId, "sound-edit");
     await callStage(page, stack.local.origin, seed.productionId, root, "sound-edit", "accept");
     const voidLine = "Made from version 2. Runs again when picture is locked.";
     await waitStage(page, root, "mix", (view) => JSON.stringify(view).includes(voidLine));
@@ -537,6 +578,10 @@ async function runEditorial(stack: LaneStack): Promise<StudioLaneResult> {
       "the sound revision did not void the current picture lock");
     lines.push("void: sound edit version 3 accepted; Mix: Made from version 2. Runs again when picture is locked.");
     await callStage(page, stack.local.origin, seed.productionId, root, "cut", "accept");
+    const continuity3 = await pricedContinuityRead(stack, client, address, 3);
+    await completeRead(client, seed.productionId, "continuity", continuity3);
+    await waitEditorialReadCopy(stack, address, "sound-edit", 3);
+    await completeRead(client, seed.productionId, "sound-edit");
     await callStage(page, stack.local.origin, seed.productionId, root, "continuity", "accept");
     await callStage(page, stack.local.origin, seed.productionId, root, "cut-review", "accept");
     const newMixWork = await readWork(client, seed.productionId, "mix", "make");
@@ -573,7 +618,7 @@ async function runEditorial(stack: LaneStack): Promise<StudioLaneResult> {
     const relocked = await readStudioProductionView(stack.local.deps.db, address, seed.release);
     requireThat(relocked.run?.run.stations.find((station) => station.slug === "deliver")?.units.some((unit) => unit.outputs.includes(studioDigest(revisedManifest.manifest))),
       "Deliver did not receive the revised produce manifest");
-    lines.push("reopened cut: owner locked version 3, accepted new Final checks, and Deliver received the second manifest");
+    lines.push("reopened cut: owner locked version 3, accepted new Final checks, and Deliver received the second produce cut manifest");
     const external = stack.session.nonLoopbackRequests().length + stack.local.vendor.refused();
     requireThat(external === 0, `the lane made ${external} non-loopback requests`);
     lines.push("network: 0 non-loopback requests");
