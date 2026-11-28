@@ -349,17 +349,20 @@ describe("declared tool command boundary", () => {
   test("review audio windows bind sound inputs and enforce the requested bounds", async () => {
     const fixture = await workspace();
     try {
-      const params = { input: "audio.wav", output: "window.m4a", start: "0.000000", duration: "0.333333", limit: 10000 };
-      const built = await buildToolCommand(registry, "ffmpeg", "review-audio-window", params, fixture);
+      const bytes = Buffer.from([0, 0, 0, 16, 102, 116, 121, 112, 105, 115, 111, 109, 0, 0, 0, 0, 0, 0, 0, 8, 109, 111, 111, 118]);
+      const source = await boundFile(fixture.directory, "copy.mp4", bytes, "audio/mp4");
+      const bound = { directory: fixture.directory, resolveInput: async () => source };
+      const params = { input: "copy.mp4", output: "window.m4a", start: "0.000000", duration: "0.333333", limit: 10000 };
+      const built = await buildToolCommand(registry, "ffmpeg", "review-audio-window", params, bound);
       const directory = await realpath(fixture.directory);
       expect(built.argv).toEqual([
         "ffmpeg", "-nostdin", "-y", "-v", "error", "-xerror", "-ss", "0.000000", "-t", "0.333333",
-        "-protocol_whitelist", "file", "-format_whitelist", "wav", "-f", "wav", "-i", await realpath(fixture.path),
+        "-protocol_whitelist", "file", "-format_whitelist", "mov", "-f", "mov", "-enable_drefs", "0", "-use_absolute_path", "0", "-i", await realpath(source.path),
         "-map", "0:a:0", "-vn", "-c:a", "aac", "-b:a", "128k", "-ar", "48000", "-ac", "2",
         "-movflags", "+faststart", "-f", "mp4", "-flush_packets", "1", "-fs", "10000", join(directory, "window.m4a"),
       ]);
-      await expect(buildToolCommand(registry, "ffmpeg", "review-audio-window", { ...params, duration: "0.000000" }, fixture)).rejects.toThrow("invalid review duration");
-      await expect(buildToolCommand(registry, "ffmpeg", "review-audio-window", { ...params, output: "../window.m4a" }, fixture)).rejects.toThrow("invalid output name");
+      await expect(buildToolCommand(registry, "ffmpeg", "review-audio-window", { ...params, duration: "0.000000" }, bound)).rejects.toThrow("invalid review duration");
+      await expect(buildToolCommand(registry, "ffmpeg", "review-audio-window", { ...params, output: "../window.m4a" }, bound)).rejects.toThrow("invalid output name");
     } finally { await rm(fixture.directory, { recursive: true, force: true }); }
   });
   test("binds audio probe and transcription format to the verified media type", async () => {
