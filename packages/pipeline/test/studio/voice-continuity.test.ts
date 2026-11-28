@@ -121,7 +121,9 @@ describe("document and candidate controls", () => {
   expect(candidate.value.controls.map((item) => item.expect)).toEqual(["pass", "not_pass", "not_pass", "not_pass"]);
   for (const item of candidate.value.controls) {
    expect(item.provenance.source.sha256).toBe(sourceDigest);
-   expect(item.input).toEqual(source.controls.find((control) => control.id === item.id)?.input);
+   const control = source.controls.find((candidateControl) => candidateControl.id === item.id);
+   if (control === undefined) throw new Error(`no control ${item.id}`);
+   expect<unknown>(item.input).toEqual(control.input);
    expect(entry.runControl(item.input, DEPS).result).toBe(item.expect === "pass" ? "pass" : "fail");
   }
  });
