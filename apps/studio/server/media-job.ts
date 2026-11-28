@@ -5,6 +5,7 @@ import { IsolatedMediaClient, isolatedStudioMediaProbe } from "../../../packages
 import { CloudGcsStorageDriver } from "../../../packages/core/src/gcs-driver.ts";
 import { GcsArtifactStore } from "../../../packages/core/src/gcs-store.ts";
 import { FirestoreStateDatabase } from "../../../packages/pipeline/src/hosted/firestore-state.ts";
+import { withStudioLiveFeed } from "../../../packages/pipeline/src/hosted/studio/live-feed.ts";
 import type { StudioAddress } from "../../../packages/pipeline/src/hosted/studio/controller-core.ts";
 import { createStudioMediaStore, STUDIO_MEDIA_PREFIX } from "../../../packages/pipeline/src/hosted/studio/media-store.ts";
 import { runStudioReviewMedia, type StudioReviewJobDisposition, type StudioReviewJobRuntime } from "../../../packages/pipeline/src/hosted/studio/review-media.ts";
@@ -74,9 +75,9 @@ export async function main(env: Readonly<Record<string, string | undefined>> = p
   const settings = readStudioMediaJobEnvironment(env);
   const { address, id, launch } = readStudioMediaJobArguments(args);
   const firestore = new Firestore({ projectId: settings.project, databaseId: settings.database });
+  // The job's writes leave an entry in the production's live feed, so a page open on it learns that its media is ready.
+  const db = withStudioLiveFeed(new FirestoreStateDatabase(firestore), { clock: () => Date.now() });
   try {
-    // K17: wrap this database in withStudioLiveFeed when the import lane supplies it.
-    const db = new FirestoreStateDatabase(firestore);
     const driver = new CloudGcsStorageDriver();
     const cacheDir = join(tmpdir(), "baklot-studio-media");
     // This store is independent of the measured store: probing a put must not recurse.
@@ -87,6 +88,8 @@ export async function main(env: Readonly<Record<string, string | undefined>> = p
       db, maxClockSkewMs: STUDIO_MAX_CLOCK_SKEW_MS, media: { store, tool: isolatedReviewMediaTool(client, store) },
     }, address, id, settings.runner, launch);
   } finally {
+    // The feed's entries are written after the job's transactions commit: they land before the connection goes.
+    await db.flushLive();
     await firestore.terminate();
   }
 }

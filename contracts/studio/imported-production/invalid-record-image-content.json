@@ -1,0 +1,21 @@
+{
+  "schemaVersion": 1,
+  "format": "studio-imported-record-v1",
+  "recordId": "r-0123456789abcdef01234568",
+  "stages": ["storyboard"],
+  "name": "Sketch",
+  "kind": "image",
+  "source": "example/sketch.jpg",
+  "recordedAt": null,
+  "bytes": 20,
+  "sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+  "mediaType": "image/jpeg",
+  "held": true,
+  "content": { "format": "json-pages-v1", "kind": "imported-record", "digest": "sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb", "bytes": 20, "pageCount": 1 },
+  "durationSeconds": null,
+  "summary": "Image record.",
+  "views": [],
+  "acceptance": null,
+  "checks": [],
+  "costMicros": null
+}

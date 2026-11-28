@@ -370,7 +370,7 @@ describe("the review lane's pages on the local stack", () => {
     const page = delegate.page;
     expect((await read<{ readonly standing: string }>(page, "/auth/session")).body.standing).toBe("member");
     await visit(page, `${root()}/brief`, "brief");
-    expect(await page.$$eval("#rail .aux a", (links) => links.map((link) => link.textContent))).toEqual(["Library", "Notes & calls", "History"]);
+    expect(await page.$$eval("#rail .aux a", (links) => links.map((link) => link.textContent))).toEqual(["Library", "Notes & calls", "History", "Team", "Production settings", "Intent", "Produce", "Deliver"]);
     // History sits in the rail's Workspace disclosure, which a person opens first.
     await page.click('#rail details[aria-label="Workspace"] > summary');
     await page.click('#rail .aux a[href$="/history"]');

@@ -1,0 +1,17 @@
+{
+  "schemaVersion": 1,
+  "format": "studio-presence-v1",
+  "productionId": "p-synthetic",
+  "viewers": [
+    {
+      "accountId": "acct-owner-1",
+      "stageId": "storyboard",
+      "until": "2026-11-20T10:01:15.000Z"
+    },
+    {
+      "accountId": "acct-approver-1",
+      "stageId": null,
+      "until": "2026-11-20T10:01:10.000Z"
+    }
+  ]
+}

@@ -1,0 +1,24 @@
+/* ---- Team, Production settings and the Checkpoints (a lazy sheet, loaded with those screens; build.ts names it l-workspace-<digest>.css) ----
+   The pages sit in the review pages' root (50-l-f-pages.css) and take the record rows and the stage list the stage page uses
+   (30-stage.css, 60-l-prov.css), scoped here to .workspace-page. Material, type, controls and statuses come from identity.css. */
+
+/* A record: what it is on the left, the fact on the right. */
+.workspace-page .rules > .rule:first-child { border-top: 0; padding-top: 0; }
+.workspace-page .rule { display: grid; grid-template-columns: minmax(8.5rem, 12rem) minmax(0, 1fr); gap: 4px 20px; padding: 12px 0; border-top: 1px solid var(--hair); }
+.workspace-page .rule > strong { color: var(--ink-2); font-weight: 650; overflow-wrap: break-word; }
+.workspace-page .rule > div { min-width: 0; overflow-wrap: anywhere; }
+@media (max-width: 480px) {
+  .workspace-page .rule { grid-template-columns: minmax(0, 1fr); gap: 2px; }
+}
+
+/* A checkpoint's stages, each with its status at the row's end. */
+.workspace-page .gate-list { margin: 0; padding: 0; list-style: none; }
+.workspace-page .gate-list > li { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 4px 16px; padding: 4px 0; border-top: 1px solid var(--hair); }
+.workspace-page .gate-list > li:first-child { border-top: 0; }
+
+/* Team: the Agents section is one child of the pane, so it spaces its own parts; Remove asks in place. */
+.workspace-page .team-agents > *, .workspace-page .import-record > * { min-width: 0; }
+.workspace-page .team-agents > * + *, .workspace-page .import-record > * + * { margin-top: 16px; }
+.workspace-page .team-remove { margin-top: 10px; }
+.workspace-page .team-confirm { flex: 1 1 100%; overflow-wrap: anywhere; }
+.workspace-page .import-record > summary { display: flex; align-items: center; min-height: 44px; cursor: pointer; font-weight: 650; }

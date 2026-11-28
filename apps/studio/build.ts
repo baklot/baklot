@@ -63,7 +63,7 @@ export async function buildStudioBundle(options: { readonly outDir?: string } = 
   await rm(outDir, { recursive: true, force: true });
   await mkdir(outDir, { recursive: true });
 
-  // Bun can put CSS imported by a lazy module in the entry's CSS. Build the shared pages' sheet and the Checks pages' sheet
+  // Bun can put CSS imported by a lazy module in the entry's CSS. Build the shared pages' sheet, the Checks pages' sheet and the workspace pages' sheet
   // separately and give this revision's JavaScript their exact URLs, so stale JS cannot pair with a different sheet after a
   // deploy. Each loads with its lazy screens, so neither weighs on the eager app.css.
   const stylesDir = path.join(here, "web/styles");
@@ -71,7 +71,8 @@ export async function buildStudioBundle(options: { readonly outDir?: string } = 
   const sharedStyleFiles = styleFiles.filter((file) => file.startsWith("65-l-assets"));
   const boardStyleFiles = styleFiles.filter((file) => file.startsWith("80-l-board"));
   const checksStyleFiles = styleFiles.filter((file) => file.startsWith("90-l-g"));
-  const appStyleFiles = styleFiles.filter((file) => !sharedStyleFiles.includes(file) && !boardStyleFiles.includes(file) && !checksStyleFiles.includes(file));
+  const workspaceStyleFiles = styleFiles.filter((file) => file.startsWith("85-l-workspace"));
+  const appStyleFiles = styleFiles.filter((file) => !sharedStyleFiles.includes(file) && !boardStyleFiles.includes(file) && !checksStyleFiles.includes(file) && !workspaceStyleFiles.includes(file));
   const sharedStyles = new Uint8Array(await (await bundleStyles(stylesDir, sharedStyleFiles)).arrayBuffer());
   const sharedStyleName = `l-assets-${digest(sharedStyles).slice(7)}.css`;
   await Bun.write(path.join(outDir, sharedStyleName), sharedStyles);
@@ -81,6 +82,9 @@ export async function buildStudioBundle(options: { readonly outDir?: string } = 
   const checksStyles = new Uint8Array(await (await bundleStyles(stylesDir, checksStyleFiles)).arrayBuffer());
   const checksStyleName = `l-g-${digest(checksStyles).slice(7)}.css`;
   await Bun.write(path.join(outDir, checksStyleName), checksStyles);
+  const workspaceStyles = new Uint8Array(await (await bundleStyles(stylesDir, workspaceStyleFiles)).arrayBuffer());
+  const workspaceStyleName = `l-workspace-${digest(workspaceStyles).slice(7)}.css`;
+  await Bun.write(path.join(outDir, workspaceStyleName), workspaceStyles);
   await Bun.write(path.join(outDir, "app.css"), await bundleStyles(stylesDir, appStyleFiles));
 
   const built = await Bun.build({
@@ -92,7 +96,7 @@ export async function buildStudioBundle(options: { readonly outDir?: string } = 
     sourcemap: "none",
     metafile: true,
     splitting: true,
-    define: { STUDIO_SHARED_STYLESHEET_URL: JSON.stringify(`/${sharedStyleName}`), STUDIO_BOARD_STYLESHEET_URL: JSON.stringify(`/${boardStyleName}`), STUDIO_CHECKS_STYLESHEET_URL: JSON.stringify(`/${checksStyleName}`) },
+    define: { STUDIO_SHARED_STYLESHEET_URL: JSON.stringify(`/${sharedStyleName}`), STUDIO_BOARD_STYLESHEET_URL: JSON.stringify(`/${boardStyleName}`), STUDIO_CHECKS_STYLESHEET_URL: JSON.stringify(`/${checksStyleName}`), STUDIO_WORKSPACE_STYLESHEET_URL: JSON.stringify(`/${workspaceStyleName}`) },
     naming: { entry: "app.js", chunk: "[name]-[hash].js" },
   });
   if (!built.success) {

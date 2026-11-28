@@ -1,0 +1,30 @@
+{
+  "seq": "W2JpcHd-hYyTmqGor7a9xMvS2eDn7vX8AwoRGB8mLTQ7QklQ",
+  "events": [
+    {
+      "seq": "AwoRGB8mLTQ7QklQV15lbHN6gYiPlp2kq7K5wMfO1dzj6vH4",
+      "at": "2026-11-20T10:00:02.000Z",
+      "stages": [
+        "storyboard"
+      ],
+      "kinds": [
+        "artifact"
+      ]
+    },
+    {
+      "seq": "W2JpcHd-hYyTmqGor7a9xMvS2eDn7vX8AwoRGB8mLTQ7QklQ",
+      "at": "2026-11-20T10:00:03.000Z",
+      "stages": "all",
+      "kinds": [
+        "team"
+      ]
+    }
+  ],
+  "reset": false,
+  "presence": [
+    {
+      "name": "Another reviewer",
+      "stageId": "storyboard"
+    }
+  ]
+}

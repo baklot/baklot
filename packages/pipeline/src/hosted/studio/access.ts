@@ -4,6 +4,7 @@ import { validateStudioPolicySnapshot } from "../../../../core/src/studio/policy
 import { hostedProductionPath, type Production, type StateDatabase, type StateTransaction } from "../production-state.ts";
 import { studioPolicyPath, type StudioPerson } from "./contract.ts";
 import type { StudioAddress } from "./controller-core.ts";
+import { isImportedState } from "./imported-kind.ts";
 import { isStudioState } from "./kind.ts";
 import { isStudioProductionArchived } from "./production-listing.ts";
 import type { StudioViewer } from "./stage-view.ts";
@@ -76,10 +77,7 @@ export function studioMemberEntries(value: unknown): readonly StudioMemberEntry[
 
 function studioOrImported(production: Production | null, productionId: string): production is Production {
   if (production === null || production.id !== productionId) return false;
-  if (isStudioState(production.state)) return true;
-  const state = production.state;
-  return state !== null && typeof state === "object" && !Array.isArray(state)
-    && state.hostedAdmission === "imported-v1" && state.stateFormat === "imported-state-v1";
+  return isStudioState(production.state) || isImportedState(production.state);
 }
 
 /** The account record's address and whether it holds a proof marker, or null when it is missing or malformed. */
@@ -94,7 +92,9 @@ async function memberAccess(reader: Pick<StateTransaction, "get">, person: Studi
   entry: StudioMemberEntry): Promise<StudioAccess | null> {
   const address = { accountId: entry.ownerAccountId, productionId: entry.productionId };
   const production = await reader.get<Production>(hostedProductionPath(address.accountId, address.productionId));
-  if (!studioOrImported(production, address.productionId)) return null;
+  // An imported production is read by its owner alone: the scoped member readers project a studio-v1 production, so a member
+  // of an import would meet a refusal at every read. Until member reads of an import are built, a grant on one opens nothing.
+  if (production === null || production.id !== address.productionId || !isStudioState(production.state)) return null;
   if (await isStudioProductionArchived(reader, address)) return null;
   const state = production.state;
   if (state === null || typeof state !== "object" || Array.isArray(state)

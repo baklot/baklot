@@ -176,6 +176,8 @@ const PATTERN_DOCUMENT_BLOCKS = {
   page: true, shots: true, beats: true, source: true, archive: true,
   sketch: false, release: false, board: false, mark: false, swatches: false,
   stills: false, uploads: false, "shot-details": false,
+  // Imported records are the owner's: a member has no access to an import, so no pattern document may carry them.
+  records: false,
 } as const satisfies Record<StudioBlock["type"], boolean>;
 
 /** A producer calls this with output made from this one stored artifact, never the combined owner view. */

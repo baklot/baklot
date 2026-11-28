@@ -1,0 +1,112 @@
+{
+  "schemaVersion": 1,
+  "format": "studio-presence-v1",
+  "productionId": "p-synthetic",
+  "viewers": [
+    {
+      "accountId": "viewer-00",
+      "stageId": null,
+      "until": "2026-11-20T10:01:15.000Z"
+    },
+    {
+      "accountId": "viewer-01",
+      "stageId": null,
+      "until": "2026-11-20T10:01:15.000Z"
+    },
+    {
+      "accountId": "viewer-02",
+      "stageId": null,
+      "until": "2026-11-20T10:01:15.000Z"
+    },
+    {
+      "accountId": "viewer-03",
+      "stageId": null,
+      "until": "2026-11-20T10:01:15.000Z"
+    },
+    {
+      "accountId": "viewer-04",
+      "stageId": null,
+      "until": "2026-11-20T10:01:15.000Z"
+    },
+    {
+      "accountId": "viewer-05",
+      "stageId": null,
+      "until": "2026-11-20T10:01:15.000Z"
+    },
+    {
+      "accountId": "viewer-06",
+      "stageId": null,
+      "until": "2026-11-20T10:01:15.000Z"
+    },
+    {
+      "accountId": "viewer-07",
+      "stageId": null,
+      "until": "2026-11-20T10:01:15.000Z"
+    },
+    {
+      "accountId": "viewer-08",
+      "stageId": null,
+      "until": "2026-11-20T10:01:15.000Z"
+    },
+    {
+      "accountId": "viewer-09",
+      "stageId": null,
+      "until": "2026-11-20T10:01:15.000Z"
+    },
+    {
+      "accountId": "viewer-10",
+      "stageId": null,
+      "until": "2026-11-20T10:01:15.000Z"
+    },
+    {
+      "accountId": "viewer-11",
+      "stageId": null,
+      "until": "2026-11-20T10:01:15.000Z"
+    },
+    {
+      "accountId": "viewer-12",
+      "stageId": null,
+      "until": "2026-11-20T10:01:15.000Z"
+    },
+    {
+      "accountId": "viewer-13",
+      "stageId": null,
+      "until": "2026-11-20T10:01:15.000Z"
+    },
+    {
+      "accountId": "viewer-14",
+      "stageId": null,
+      "until": "2026-11-20T10:01:15.000Z"
+    },
+    {
+      "accountId": "viewer-15",
+      "stageId": null,
+      "until": "2026-11-20T10:01:15.000Z"
+    },
+    {
+      "accountId": "viewer-16",
+      "stageId": null,
+      "until": "2026-11-20T10:01:15.000Z"
+    },
+    {
+      "accountId": "viewer-17",
+      "stageId": null,
+      "until": "2026-11-20T10:01:15.000Z"
+    },
+    {
+      "accountId": "viewer-18",
+      "stageId": null,
+      "until": "2026-11-20T10:01:15.000Z"
+    },
+    {
+      "accountId": "viewer-19",
+      "stageId": null,
+      "until": "2026-11-20T10:01:15.000Z"
+    },
+    {
+      "accountId": "viewer-20",
+      "stageId": null,
+      "until": "2026-11-20T10:01:15.000Z"
+    }
+  ]
+}

@@ -17,7 +17,7 @@ import { hostedArtifactProductionGrantPath, type ArtifactProductionGrant } from 
 import { readOwnedArtifact } from "../artifact-registry-v2.ts";
 import { BudgetRepository, type Budget } from "../budget-state.ts";
 import { loadProviderCatalog } from "../provider-catalog.ts";
-import { hostedActionPath, StateConflict, type Action, type Json, type StateDatabase } from "../production-state.ts";
+import { hostedActionPath, hostedProductionPath, StateConflict, type Action, type Json, type Production, type StateDatabase } from "../production-state.ts";
 import { canonicalStateJson, loadJsonValue, StateValueIntegrityError } from "../state-values.ts";
 import type { WorkflowBinding, WorkflowEvidence } from "../workflow-graph.ts";
 import type { StudioAgentWorkRecord } from "./agent-ports.ts";
@@ -36,6 +36,8 @@ import { studioAssetVersionRefs } from "./effective.ts";
 import { studioContinuationCounts } from "./follow-on.ts";
 import { CHECK_WORDS, measurementReason } from "./check-words.ts";
 import { STUDIO_DEPENDENCY_GRAPH, type StudioEvidenceNode } from "./dependency-graph.ts";
+import { isImportedState } from "./imported-kind.ts";
+import type * as ImportedReaders from "./imported.ts";
 import { STUDIO_GATE_ACTION_KIND } from "./kind.ts";
 import { studioArtifactCurrency, studioDecisionBinding, studioEvidenceNodes } from "./graph.ts";
 import { studioInterpretationAvailability } from "./interpretation-availability.ts";
@@ -110,6 +112,8 @@ export interface StudioProductionFrameView {
    */
   readonly paused: boolean;
   readonly followOn: number;
+  /** Present on an imported production: where it came from and when, for the banner every page of it carries. */
+  readonly imported?: { readonly sourceWords: string; readonly importedAt: string };
   readonly phases: readonly {
     readonly id: string; readonly name: string; readonly number: string;
     readonly stages: readonly (StageLink & { readonly purpose: string; readonly stamp: StageStamp; readonly word: string })[];
@@ -195,6 +199,8 @@ export interface StudioStageView {
   readonly detailsNote: readonly string[];
   readonly next: StageLink | null;
   readonly viewDigest: string;
+  /** True on a view of an imported production: its page draws the stage with the generic blocks, and nothing on it can change or spend. */
+  readonly imported?: true;
 }
 export interface StudioStageStatus {
   readonly stamp: StageStamp;
@@ -243,7 +249,7 @@ export type StudioMadeBy =
     | { readonly kind: "agent"; readonly role: string; readonly label: string; readonly executor: "hosted" | "connected"; readonly model: string | null; readonly client: string | null }
     | { readonly kind: "generation"; readonly provider: string; readonly model: string; readonly technique: { readonly id: string; readonly name: string } | null; readonly providerName: string; readonly modelName: string; readonly link: boolean }
     | { readonly kind: "tool"; readonly tool: string; readonly label: string; readonly version: string | null }
-    | { readonly kind: "system"; readonly label: string };
+    | { readonly kind: "system"; readonly label: string; /** A whole sentence to print instead of `Made by <label>`, when the system's words say more (an import). */ readonly line?: string };
     readonly at: string;
   }
   | { readonly maker: { readonly kind: "unknown"; readonly label: "Maker not recorded" }; readonly at: null };
@@ -268,7 +274,18 @@ export type StudioBlock =
   | { readonly type: "shot-details"; readonly shots: readonly StudioShotDetail[] }
   | { readonly type: "archive"; readonly rows: readonly { readonly what: string; readonly version: number; readonly date: string | null; readonly digest: string; readonly record: string }[] }
   | { readonly type: "release"; readonly gates: readonly (StageLink & { readonly stamp: StageStamp; readonly word: string })[] }
-  | { readonly type: "board"; readonly board: StudioBoard };
+  | { readonly type: "board"; readonly board: StudioBoard }
+  | { readonly type: "records"; readonly records: readonly StudioRecordItem[] };
+/** One record of an imported production, as the Imported records block lists it. */
+export interface StudioRecordItem {
+  readonly recordId: string; readonly name: string; readonly kind: "document" | "image" | "video" | "audio" | "other";
+  readonly summary: string; readonly recordedAt: string | null; readonly held: boolean;
+  /** A held image, video or audio file, served like any media of the stage. */
+  readonly media: StudioMediaRef | null;
+  readonly durationSeconds: number | null;
+  /** Where a held document's text is read; null for every other record. */
+  readonly textUrl: string | null;
+}
 export interface StudioEscalationChoice {
   readonly id: string; readonly label: string; readonly line: string; readonly enabled: boolean;
   readonly why: string | null; readonly link: { readonly href: string; readonly label: string } | null;
@@ -351,7 +368,7 @@ export interface StudioStageFile { readonly name: string; readonly bytes: number
 
 const UNCONFIRMED_CHECK = STUDIO_UNCONFIRMED_CHECK;
 
-export const STAGE_STATUS_WORDS = ["Accepted", "Waiting for you", "Sent back", "Out of date", "Not started", "Not needed", "In progress", "Held", "Failed", "Waiting for picture lock", "Waiting for the edit lock", "Cancelled"] as const;
+export const STAGE_STATUS_WORDS = ["Accepted", "Waiting for you", "Sent back", "Out of date", "Not started", "Not needed", "In progress", "Held", "Failed", "Waiting for picture lock", "Waiting for the edit lock", "Cancelled", "Imported"] as const;
 export const STAGE_REASON_LINES: Readonly<Record<StatusReasonCode, string>> = {
   evidence_missing: "A check ran but its result was not recorded.",
   instrument_unavailable: "A check could not run, so nothing was judged.",
@@ -449,6 +466,12 @@ const ENGINE_REASON_CODES: Readonly<Record<string, StatusReasonCode>> = {
 function reasonCode(reason: string): StatusReasonCode | null {
   const explicit = statusReasonCodeSchema.safeParse(reason.split(":", 1)[0]);
   return explicit.success ? explicit.data : ENGINE_REASON_CODES[reason] ?? null;
+}
+
+/** The line a stage prints for an engine reason, or an empty line when the reason has no words. */
+export function studioStageReasonLine(reason: string): string {
+  const code = reasonCode(reason);
+  return code === null ? "" : STAGE_REASON_LINES[code];
 }
 
 function assertPerson(address: StudioAddress, person: StudioPerson): void {
@@ -781,8 +804,16 @@ function frameOf(projection: StudioProjection, address: StudioAddress, spend: St
   };
 }
 
+/** The imported-production readers when the production is an import, else null. Loaded on demand: a studio production never needs them. */
+async function importedReaders(db: StateDatabase, address: StudioAddress): Promise<typeof ImportedReaders | null> {
+  const production = await db.get<Production>(hostedProductionPath(address.accountId, address.productionId));
+  return production !== null && isImportedState(production.state) ? import("./imported.ts") : null;
+}
+
 export async function readStudioProductionFrame(rt: StudioRuntime, address: StudioAddress, person: StudioPerson,
   options: StudioStageViewOptions): Promise<StudioProductionFrameView> {
+  const imported = await importedReaders(rt.db, address);
+  if (imported !== null) return imported.readImportedProductionFrame(rt.db, address, person, options);
   const frame = await withProjection(rt, address, person, options, null, true, async (projection) => {
     if (projection.spend === null) throw new StateValueIntegrityError("production spending was not read");
     return frameOf(projection, address, projection.spend);
@@ -817,6 +848,8 @@ export async function readStudioHomeView(rt: StudioRuntime, accountId: string, p
     archived: (await readStudioArchived(tx, accountId)).size,
   }));
   const items = await Promise.all(index.map(async ({ productionId }) => {
+    const imported = await importedReaders(rt.db, { accountId, productionId });
+    if (imported !== null) return imported.readImportedHomeItem(rt.db, { accountId, productionId }, person, options);
     const address = { accountId, productionId };
     return withProjection(rt, address, person, options, null, true, async (projection) => {
       if (projection.spend === null) throw new StateValueIntegrityError("production spending was not read");
@@ -901,6 +934,8 @@ function requireStage(projection: StudioProjection, id: StageId): StageProjectio
 export async function readStudioStageCallView(rt: StudioRuntime, address: StudioAddress, person: StudioPerson,
   stageId: StageId, options: StudioStageViewOptions): Promise<StudioStageCallView> {
   if (loadStudioStageRegistry().byId[stageId] === undefined) throw new StudioViewRefused("not_found", "stage not found");
+  const imported = await importedReaders(rt.db, address);
+  if (imported !== null) return imported.readImportedStageCallView(rt.db, address, person, stageId, options);
   const needsReadiness = STUDIO_STAGE_MODULES[stageId].callReadiness !== undefined;
   const hasMedia = "media" in rt && Boolean(rt.media);
   return withProjection(rt, address, person, options, stageId, needsReadiness || hasMedia, async (projection, normalizedOptions) => {
@@ -928,7 +963,7 @@ export async function readStudioStageCallView(rt: StudioRuntime, address: Studio
   });
 }
 
-async function principalName(db: StateDatabase, person: StudioPerson, principal: Principal,
+export async function principalName(db: StateDatabase, person: StudioPerson, principal: Principal,
   grants: StudioReads["agentGrants"]): Promise<string> {
   if (principal.kind === "person") {
     if (principal.accountId === person.accountId) return "you";
@@ -1928,5 +1963,7 @@ async function viewOnce(rt: StudioRuntime, address: StudioAddress, person: Studi
 export async function readStudioStageView(rt: StudioRuntime, address: StudioAddress, person: StudioPerson,
   stageId: StageId, options: StudioStageViewOptions): Promise<StudioStageView> {
   if (loadStudioStageRegistry().byId[stageId] === undefined) throw new StudioViewRefused("not_found", "stage not found");
+  const imported = await importedReaders(rt.db, address);
+  if (imported !== null) return imported.readImportedStageView(rt.db, address, person, stageId, options);
   return withProjection(rt, address, person, options, stageId, true, (projection, normalizedOptions) => viewOnce(rt, address, person, stageId, normalizedOptions, projection));
 }
