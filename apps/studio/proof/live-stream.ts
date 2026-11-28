@@ -50,7 +50,11 @@ function framesOf(buffer: string): { readonly frames: Frame[]; readonly rest: st
   return { frames, rest };
 }
 
-const noteIdIn = (text: string): string | null => /"(note_[A-Za-z0-9_-]{1,123})"/.exec(text)?.[1] ?? null;
+function isNoteChange(value: unknown, stage: string): boolean {
+  if (typeof value !== "object" || value === null) return false;
+  const event = value as { stages?: unknown; kinds?: unknown };
+  return Array.isArray(event.stages) && event.stages.includes(stage) && Array.isArray(event.kinds) && event.kinds.includes("note");
+}
 
 export async function checkLiveStream(input: LiveStreamCheck): Promise<LiveStreamResult> {
   const send = input.fetch ?? fetch;
@@ -69,13 +73,21 @@ export async function checkLiveStream(input: LiveStreamCheck): Promise<LiveStrea
 
   const controller = new AbortController();
   const opened = Date.now();
-  const stream = await send(`${base}/events${typeof cursor === "string" ? `?after=${encodeURIComponent(cursor)}` : ""}`, { headers: { ...headers, accept: "text/event-stream" }, signal: controller.signal });
+  const readyTimer = setTimeout(() => controller.abort(), READY_WITHIN_MS);
+  let stream: Response | undefined;
+  let unavailable: string | undefined;
+  try {
+    stream = await send(`${base}/events${typeof cursor === "string" ? `?after=${encodeURIComponent(cursor)}` : ""}`, { headers: { ...headers, accept: "text/event-stream" }, signal: controller.signal });
+    if (!stream.ok) unavailable = `HTTP ${stream.status}`;
+  } catch (error) {
+    if (!controller.signal.aborted) unavailable = error instanceof Error ? error.message : String(error);
+  }
   let readyMs: number | null = null;
   let streamChangeMs: number | null = null;
   let wrote = 0;
   let noteId: string | null = null;
   let endedBy = "the platform";
-  const reader = stream.body?.getReader();
+  const reader = unavailable === undefined ? stream?.body?.getReader() : undefined;
   const pending: Promise<void> = (async () => {
     if (reader === undefined) return;
     let rest = "";
@@ -87,47 +99,60 @@ export async function checkLiveStream(input: LiveStreamCheck): Promise<LiveStrea
         rest = parsed.rest;
         for (const frame of parsed.frames) {
           if (frame.event === "ready" && readyMs === null) readyMs = Date.now() - opened;
-          if (frame.event === "change" && wrote > 0 && streamChangeMs === null) streamChangeMs = Date.now() - wrote;
+          if (frame.event === "change" && wrote > 0 && streamChangeMs === null) {
+            try { if (isNoteChange(JSON.parse(frame.data), stage)) streamChangeMs = Date.now() - wrote; } catch { /* ignore malformed frames */ }
+          }
         }
       }
     } catch { /* aborted by the check */ }
   })();
 
   const until = async (done: () => boolean, ms: number): Promise<void> => { const end = Date.now() + ms; while (!done() && Date.now() < end) await new Promise((resolve) => setTimeout(resolve, 50)); };
-  await until(() => readyMs !== null, READY_WITHIN_MS);
+  await until(() => readyMs !== null || controller.signal.aborted || unavailable !== undefined || reader === undefined, Math.max(0, READY_WITHIN_MS - (Date.now() - opened)));
+  clearTimeout(readyTimer);
   const streaming = readyMs !== null;
-  lines.push(streaming ? `STUDIO LIVE stream: ready in ${readyMs} ms` : `STUDIO LIVE stream: no ready event within ${READY_WITHIN_MS / 1000} seconds; this deployment polls`);
+  lines.push(streaming ? `STUDIO LIVE stream: ready in ${readyMs} ms` : unavailable !== undefined ? `STUDIO LIVE stream: unavailable: ${unavailable}` : `STUDIO LIVE stream: no ready event within ${READY_WITHIN_MS / 1000} seconds; this deployment polls`);
 
   wrote = Date.now();
   const pinned = await post(`/stages/${stage}/notes`, { viewDigest, body: "Live stream check." });
   if (!pinned.ok) throw new Error(`the note was refused: ${pinned.status}`);
-  noteId = noteIdIn(await pinned.text());
-  if (streaming) {
-    await until(() => streamChangeMs !== null, DELIVER_WITHIN_MS);
-    lines.push(streamChangeMs === null ? `STUDIO LIVE stream: no change within ${DELIVER_WITHIN_MS / 1000} seconds` : `STUDIO LIVE stream: change arrived ${streamChangeMs} ms after the write`);
-    if (input.holdSeconds !== undefined && input.holdSeconds > 0) {
+  const pinnedBody = await pinned.json() as { noteId?: unknown };
+  if (typeof pinnedBody.noteId !== "string" || pinnedBody.noteId.length === 0) {
+    controller.abort();
+    await reader?.cancel().catch(() => undefined);
+    throw new Error("the note response has no note id");
+  }
+  noteId = pinnedBody.noteId;
+  let pollChangeMs: number | null = null;
+  try {
+    const end = wrote + DELIVER_WITHIN_MS;
+    while (Date.now() < end && (streamChangeMs === null || pollChangeMs === null)) {
+      if (pollChangeMs === null && typeof cursor === "string") {
+        const polled = await send(`${base}/changes?after=${encodeURIComponent(cursor)}`, { headers });
+        const body = polled.ok ? ((await polled.json()) as { events?: unknown }) : null;
+        if (body !== null && Array.isArray(body.events) && body.events.some((event) => isNoteChange(event, stage))) pollChangeMs = Date.now() - wrote;
+      }
+      if (streamChangeMs !== null && pollChangeMs !== null || !streaming && pollChangeMs !== null) break;
+      await new Promise((resolve) => setTimeout(resolve, 50));
+    }
+    if (streaming) lines.push(streamChangeMs === null ? `STUDIO LIVE stream: no change within ${DELIVER_WITHIN_MS / 1000} seconds` : `STUDIO LIVE stream: change arrived ${streamChangeMs} ms after the write`);
+    lines.push(pollChangeMs === null ? `STUDIO LIVE polling: no change within ${DELIVER_WITHIN_MS / 1000} seconds` : `STUDIO LIVE polling: change arrived ${pollChangeMs} ms after the write`);
+    if (streamChangeMs !== null || pollChangeMs !== null) {
+      const updated = await send(`${base}/stages/${stage}`, { headers });
+      const updatedBody = updated.ok ? await updated.json() as { notes?: unknown } : null;
+      if (updatedBody === null || !Array.isArray(updatedBody.notes) || !updatedBody.notes.some((note: { id?: unknown }) => note.id === noteId)) throw new Error("the pinned note is absent from the stage view");
+    }
+    if (streaming && input.holdSeconds !== undefined && input.holdSeconds > 0) {
       const held = Date.now();
-      await until(() => reader === undefined || controller.signal.aborted, input.holdSeconds * 1000);
+      await until(() => controller.signal.aborted, input.holdSeconds * 1000);
       lines.push(`STUDIO LIVE stream: held ${Math.round((Date.now() - held) / 1000)} seconds, ended by ${endedBy}`);
     }
+  } finally {
+    controller.abort();
+    await reader?.cancel().catch(() => undefined);
+    await Promise.race([pending, new Promise((resolve) => setTimeout(resolve, 1000))]);
+    await post(`/stages/${stage}/notes/${encodeURIComponent(noteId)}/withdraw`, {});
   }
-  controller.abort();
-  await reader?.cancel().catch(() => undefined);
-  await Promise.race([pending, new Promise((resolve) => setTimeout(resolve, 1000))]);
-
-  let pollChangeMs: number | null = null;
-  if (typeof cursor === "string") {
-    const end = Date.now() + DELIVER_WITHIN_MS;
-    while (pollChangeMs === null && Date.now() < end) {
-      const polled = await send(`${base}/changes?after=${encodeURIComponent(cursor)}`, { headers });
-      const body = polled.ok ? ((await polled.json()) as { events?: unknown; reset?: unknown }) : null;
-      if (body !== null && (body.reset === true || (Array.isArray(body.events) && body.events.length > 0))) pollChangeMs = Date.now() - wrote;
-      else await new Promise((resolve) => setTimeout(resolve, 500));
-    }
-  }
-  lines.push(pollChangeMs === null ? `STUDIO LIVE polling: no change within ${DELIVER_WITHIN_MS / 1000} seconds` : `STUDIO LIVE polling: change arrived ${pollChangeMs} ms after the write`);
-
-  if (noteId !== null) await post(`/stages/${stage}/notes/${noteId}/withdraw`, {});
   const ok = streamChangeMs !== null || pollChangeMs !== null;
   return { mode: streaming && streamChangeMs !== null ? "stream" : pollChangeMs !== null ? "polling" : "none", readyMs, streamChangeMs, pollChangeMs, lines, ok };
 }

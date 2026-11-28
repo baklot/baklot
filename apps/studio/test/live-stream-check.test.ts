@@ -6,7 +6,7 @@ import { checkLiveStream } from "../proof/live-stream.ts";
  * script writes to. The real stream and polling routes are proven by live-routes.test.ts and the l-k lane; this proves what the check
  * measures, what it prints, when it fails, and that it withdraws the note it pinned.
  */
-function scriptedStudio(mode: "stream" | "polling-only" | "dead") {
+function scriptedStudio(mode: "stream" | "polling-only" | "dead" | "reject" | "stall" | "unrelated" | "missing-note" | "missing-id") {
   const calls: string[] = [];
   let push: (text: string) => void = () => undefined;
   let changed = false;
@@ -14,21 +14,27 @@ function scriptedStudio(mode: "stream" | "polling-only" | "dead") {
     const path = new URL(String(url)).pathname + new URL(String(url)).search;
     calls.push(`${init?.method ?? "GET"} ${path}`);
     if (path.endsWith("/events") || path.includes("/events?")) {
+      if (mode === "reject") throw new Error("connection failed");
+      if (mode === "stall") {
+        const { promise, reject } = Promise.withResolvers<Response>();
+        init?.signal?.addEventListener("abort", () => reject(new Error("aborted")));
+        return await promise;
+      }
       const encoder = new TextEncoder();
       return new Response(new ReadableStream<Uint8Array>({
         start(controller) {
           push = (text) => controller.enqueue(encoder.encode(text));
-          if (mode === "stream") push(`retry: 5000\nevent: ready\ndata: {"seq":"c0"}\n\n`);
+          if (mode === "stream" || mode === "unrelated" || mode === "missing-note" || mode === "missing-id") push(`retry: 5000\nevent: ready\ndata: {"seq":"c0"}\n\n`);
         },
       }), { status: 200, headers: { "content-type": "text/event-stream" } });
     }
-    if (path.endsWith("/stages/brief")) return Response.json({ viewDigest: "sha256:view" });
+    if (path.endsWith("/stages/brief")) return Response.json({ viewDigest: "sha256:view", notes: changed && mode !== "missing-note" ? [{ id: "note_abc123" }] : [] });
     if (path.endsWith("/changes")) return Response.json({ seq: "c0", events: [], reset: false });
-    if (path.includes("/changes?after=")) return Response.json({ seq: "c1", events: changed && mode !== "dead" ? [{ seq: "c1", stages: ["brief"], kinds: ["note"] }] : [], reset: false });
+    if (path.includes("/changes?after=")) return Response.json({ seq: "c1", events: changed && mode !== "dead" ? [{ seq: "c1", stages: mode === "unrelated" ? ["other"] : ["brief"], kinds: ["note"] }] : [], reset: mode === "unrelated" });
     if (path.endsWith("/notes")) {
       changed = true;
-      if (mode === "stream") push(`id: c1\nevent: change\ndata: {"seq":"c1","stages":["brief"],"kinds":["note"]}\n\n`);
-      return Response.json({ noteId: "note_abc123" });
+      if (mode === "stream" || mode === "unrelated" || mode === "missing-note" || mode === "missing-id") push(`id: c1\nevent: change\ndata: {"seq":"c1","stages":["${mode === "unrelated" ? "other" : "brief"}"],"kinds":["note"]}\n\n`);
+      return Response.json(mode === "missing-id" ? { other: "note_abc123" } : { noteId: "note_abc123" });
     }
     return Response.json({});
   };
@@ -65,4 +71,35 @@ describe("the deployed stream check", () => {
     expect(result).toMatchObject({ ok: false, mode: "none" });
     expect(result.lines.at(-1)).toBe("STUDIO LIVE polling: no change within 10 seconds");
   }, 60_000);
+
+  test("falls back to polling when the connection rejects", async () => {
+    const studio = scriptedStudio("reject");
+    const result = await checkLiveStream({ origin: "https://studio.example", cookie: "c", csrf: "x", productionId: "p1", fetch: studio.fetcher });
+    expect(result).toMatchObject({ ok: true, mode: "polling" });
+    expect(result.lines[0]).toContain("unavailable");
+  });
+
+  test("aborts stalled headers and polls within the ready deadline", async () => {
+    const studio = scriptedStudio("stall");
+    const started = Date.now();
+    const result = await checkLiveStream({ origin: "https://studio.example", cookie: "c", csrf: "x", productionId: "p1", fetch: studio.fetcher });
+    expect(result).toMatchObject({ ok: true, mode: "polling" });
+    expect(Date.now() - started).toBeLessThan(6500);
+  }, 10_000);
+
+  test("rejects unrelated stream and polling events and resets", async () => {
+    const studio = scriptedStudio("unrelated");
+    const result = await checkLiveStream({ origin: "https://studio.example", cookie: "c", csrf: "x", productionId: "p1", fetch: studio.fetcher });
+    expect(result).toMatchObject({ ok: false, mode: "none" });
+  }, 30_000);
+
+  test("requires the exact noteId response field", async () => {
+    const studio = scriptedStudio("missing-id");
+    await expect(checkLiveStream({ origin: "https://studio.example", cookie: "c", csrf: "x", productionId: "p1", fetch: studio.fetcher })).rejects.toThrow("note id");
+  });
+
+  test("requires the pinned note in the stage view", async () => {
+    const studio = scriptedStudio("missing-note");
+    await expect(checkLiveStream({ origin: "https://studio.example", cookie: "c", csrf: "x", productionId: "p1", fetch: studio.fetcher })).rejects.toThrow("note");
+  });
 });

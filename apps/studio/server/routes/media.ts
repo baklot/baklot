@@ -8,6 +8,7 @@ import { studioDigest, type StudioRuntime } from "../../../../packages/pipeline/
 import { loadStudioBindingState } from "../../../../packages/pipeline/src/hosted/studio/controller.ts";
 import { STUDIO_MEDIA_TYPES, studioGrantedMediaFrom } from "../../../../packages/pipeline/src/hosted/studio/media-store.ts";
 import { isImportedState } from "../../../../packages/pipeline/src/hosted/studio/imported-kind.ts";
+import { importedRecordingHold } from "../../../../packages/pipeline/src/hosted/studio/imported-recordings.ts";
 import type { StudioMediaStore } from "../../../../packages/pipeline/src/hosted/studio/media-ports.ts";
 import { studioProjectsPath } from "../../../../packages/pipeline/src/hosted/studio/projects.ts";
 import { STUDIO_GATE_RELEASE } from "../../../../packages/pipeline/src/hosted/studio/release-data.ts";
@@ -125,6 +126,9 @@ export function studioMediaRoutes(rt: MediaRuntime): StudioRouteModule {
           const media = await store.stat(access.address, digest);
           if (ctx.signal.aborted) return;
           if (media === null || !STUDIO_MEDIA_TYPES.some((type) => type === media.mediaType)) return notFound();
+          // An imported recording stays unplayable until its consent is checked here (imported-recordings.ts holds the one switch).
+          const owning = await rt.db.get<Production>(hostedProductionPath(access.address.accountId, access.address.productionId));
+          if (owning !== null && isImportedState(owning.state) && importedRecordingHold({ kind: media.mediaType.split("/")[0] ?? "", mediaType: media.mediaType }) !== null) throw new HttpError(403, "recording_held");
           const assertCurrent = async () => {
             const projectPath = studioProjectsPath(access.address.accountId);
             const projectBefore = await rt.db.get(projectPath);

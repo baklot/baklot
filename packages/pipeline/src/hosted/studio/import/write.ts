@@ -15,7 +15,7 @@ import { studioProductionScope, type StudioPerson } from "../contract.ts";
 import { fenceStudioWorkDatabase } from "../controller-core.ts";
 import type { StudioAddress } from "../controller-core.ts";
 import {
-  importedIndexPath, importedProductionIdOf, importedRecordIdOf, importedRecordPath, importedSourceKeyOf, importedStageHeadPath, writeImportedProduction,
+  importedIndexPath, importedProductionIdOf, importedRecordIdOf, importedRecordPath, importedSourceKeyOf, importedStageHeadPath, isPublished, writeImportedProduction,
   type ImportedProductionInput, type ImportedRecordInput, type ImportedWriteOutcome,
 } from "../imported.ts";
 import type { StudioMediaStore } from "../media-ports.ts";
@@ -92,6 +92,7 @@ export async function verifyImportedProduction(db: StateDatabase, media: StudioM
   const state = validateImportedProductionState(stored.state);
   if (!state.valid) throw new ImportRunRefused(`${production.title}: the stored state is not valid`);
   if (state.value.import.sourceDigest !== production.state.import.sourceDigest) throw new ImportRunRefused(`${production.title}: the stored source digest is not the one imported`);
+  if (!await isPublished(db, address)) throw new ImportRunRefused(`${production.title}: the production is not in the account's listing after the write`);
   const indexed = validateImportedIndex(await db.get<unknown>(importedIndexPath(address)));
   if (!indexed.valid) throw new ImportRunRefused(`${production.title}: the stored index is not valid`);
   if (indexed.value.records !== production.records.length) throw new ImportRunRefused(`${production.title}: the index counts ${indexed.value.records} records, ${production.records.length} were imported`);
@@ -142,7 +143,9 @@ export async function runImport(input: ImportRunInput): Promise<ImportRunResult>
     const productionId = importedProductionIdOf(importedSourceKeyOf(production.state.import.source));
     const address: StudioAddress = { accountId: production.owner.accountId, productionId };
     try {
-      const fenced = input.dryRun ? input.db : (await fenceStudioWorkDatabase(input.db, address)).db;
+      // The fence is read in both modes, so a dry run reports the hold the confirmed run would meet; only a real run writes through it.
+      const fence = await fenceStudioWorkDatabase(input.db, address);
+      const fenced = input.dryRun ? input.db : fence.db;
       const written = await writeImportedProduction(fenced, { owner: production.owner, title: production.title, state: production.state, records: production.records, media: input.media }, { clock: input.clock, dryRun: input.dryRun });
       results.push({ production, ...written });
     } catch (error) {

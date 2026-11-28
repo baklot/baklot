@@ -27,6 +27,7 @@ async function readTheRecord(record: RecordItem, textUrl: string): Promise<void>
 /** A kept image, video or sound in the browser's own element: ranges and controls come from the media route, and a note on it pins to the stage. */
 function mediaOf(record: RecordItem): HTMLElement | null {
   const { media } = record;
+  if (record.playbackHold !== null) return h("p", { class: "record-hold", role: "status" }, record.playbackHold);
   if (media === null) return null;
   if (media.kind === "image") return h("img", { src: media.url, alt: record.name, loading: "lazy", class: "record-media" });
   if (media.kind === "video") return h("video", { src: media.url, controls: "", preload: "metadata", class: "record-media", "aria-label": record.name });

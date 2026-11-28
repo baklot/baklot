@@ -26,6 +26,7 @@ import type { StudioAddress } from "./controller-core.ts";
 import { isImportedState } from "./imported-kind.ts";
 import type { StudioMediaStore } from "./media-ports.ts";
 import { STUDIO_MEDIA_TYPES, studioMediaRef } from "./media-store.ts";
+import { importedRecordingHold } from "./imported-recordings.ts";
 import { parseStudioIndex, STUDIO_PRODUCTION_INDEX_FORMAT, studioIndexPath } from "./production-index.ts";
 import { isStudioProductionArchived } from "./production-listing.ts";
 import { placeStudioProduction } from "./projects.ts";
@@ -180,6 +181,12 @@ async function writeBatches(db: StateDatabase, documents: readonly { readonly pa
   }
 }
 
+/** Whether an import's index is valid and the account's listing names it: what a reader and the Productions page need before it counts as published. */
+export async function isPublished(db: Pick<StateDatabase, "get">, address: StudioAddress): Promise<boolean> {
+  const [index, listing] = await Promise.all([db.get<unknown>(importedIndexPath(address)), db.get<unknown>(studioIndexPath(address.accountId))]);
+  return index !== null && validateImportedIndex(index).valid && listing !== null && parseStudioIndex(listing).some((entry) => entry.productionId === address.productionId);
+}
+
 /**
  * Writes an import, or answers what it would write. The same source digest writes nothing (`unchanged`); a different one
  * rewrites the index, the stage heads and the records and updates `state.import` (`updated`): notes and calls stay, and
@@ -200,8 +207,10 @@ export async function writeImportedProduction(db: StateDatabase, input: Imported
   if (existing !== null && !isImportedState(existing.state)) throw new StateConflict("a production with this identity is not an import");
   const existingState = existing === null ? null : validateImportedProductionState(existing.state);
   if (existingState !== null && !existingState.valid) throw new StateValueIntegrityError("the stored import state is invalid");
+  // The same source digest is unchanged only while the import is fully published: a production that is present and not listed, or has no index, is completed again.
+  const published = existingState !== null && await isPublished(db, address);
   const outcome: Exclude<ImportedWriteOutcome, "planned"> = existingState === null ? "created"
-    : existingState.value.import.sourceDigest === state.value.import.sourceDigest ? "unchanged" : "updated";
+    : existingState.value.import.sourceDigest === state.value.import.sourceDigest && published ? "unchanged" : "updated";
   const counts = {
     records: input.records.length,
     held: input.records.filter((item) => keptOf(item, input.media)).length,
@@ -266,30 +275,34 @@ export async function writeImportedProduction(db: StateDatabase, input: Imported
   });
   if (!index.valid) throw new ImportedWriteRefused(`the import index is not valid: ${JSON.stringify(index.failures)}`);
 
+  // Records are content-addressed (an id is its source and digest), so writing them first changes nothing a reader follows.
   await writeBatches(db, records.map((record) => ({ path: importedRecordPath(address, record.recordId), value: record as unknown as Json })));
-  await writeBatches(db, heads.map((head) => ({ path: importedStageHeadPath(address, head.stageId), value: head as unknown as Json })));
-  await writeBatches(db, [
-    { path: importedIndexPath(address), value: index.value as unknown as Json },
-    { path: studioTitlePath(address.accountId, productionId), value: { format: STUDIO_TITLE_FORMAT, title } },
-  ]);
   const policy = validateStudioPolicySnapshot({ ...studioStarterPolicy(productionId, input.owner, at), gates: [], createdBy: IMPORT_SYSTEM });
   if (!policy.valid) throw new StateValueIntegrityError(`the import policy is not valid: ${JSON.stringify(policy.failures)}`);
   await db.transaction(async (tx) => {
     if (await tx.get(studioPolicyPath(address.accountId, productionId, 1)) === null) tx.create(studioPolicyPath(address.accountId, productionId, 1), policy.value as unknown as Json);
   });
   await placeStudioProduction(db, address, IMPORT_SYSTEM, { client: { projectId: "own" }, part: null }, null, { clock: options.clock });
+  // Everything a reader follows moves together: the stage heads, the index that counts them, the title, the production and its place in the
+  // account's listing. A reader sees the previous snapshot or this one, never a head that disagrees with its index, and a production that is
+  // present is always listed. (A stage that no longer has records keeps its old head document, which the new index does not count.)
+  const listingPath = studioIndexPath(address.accountId);
   await db.transaction(async (tx) => {
     const current = await tx.get<Production>(productionPath);
-    const next: Production = { id: productionId, revision: 0, status: "completed", state: state.value as unknown as Json, updatedAtMs: options.clock() };
-    if (current === null) tx.create(productionPath, next); else tx.set(productionPath, next);
-  });
-  await db.transaction(async (tx) => {
-    const path = studioIndexPath(address.accountId);
-    const stored = await tx.get<unknown>(path);
+    const stored = await tx.get<unknown>(listingPath);
     const entries = stored === null ? [] : parseStudioIndex(stored);
-    if (!entries.some((entry) => entry.productionId === productionId)) {
-      tx.set(path, { format: STUDIO_PRODUCTION_INDEX_FORMAT, productions: [...entries, { productionId, createdAt: at }] });
-    }
+    const documents: { readonly path: string; readonly value: Json }[] = [
+      ...heads.map((head) => ({ path: importedStageHeadPath(address, head.stageId), value: head as unknown as Json })),
+      { path: importedIndexPath(address), value: index.value as unknown as Json },
+      { path: studioTitlePath(address.accountId, productionId), value: { format: STUDIO_TITLE_FORMAT, title } },
+    ];
+    const next: Production = { id: productionId, revision: 0, status: "completed", state: state.value as unknown as Json, updatedAtMs: options.clock() };
+    const listing = entries.some((entry) => entry.productionId === productionId)
+      ? null : { format: STUDIO_PRODUCTION_INDEX_FORMAT, productions: [...entries, { productionId, createdAt: at }] };
+    assertStateMutationBudget([...documents.map((item) => item.value), next, ...(listing === null ? [] : [listing])]);
+    for (const item of documents) tx.set(item.path, item.value);
+    if (current === null) tx.create(productionPath, next); else tx.set(productionPath, next);
+    if (listing !== null) tx.set(listingPath, listing);
   });
   return { productionId, outcome, ...counts };
 }
@@ -515,9 +528,11 @@ function blocksOf(address: StudioAddress, stageId: StageId, version: number, rec
 
 function recordItemOf(address: StudioAddress, stageId: StageId, version: number, record: ImportedRecord): StudioRecordItem {
   const mediaKind = mediaKindOf(record.kind);
+  const playbackHold = record.held ? importedRecordingHold({ kind: record.kind, mediaType: record.mediaType }) : null;
   return {
     recordId: record.recordId, name: record.name, kind: record.kind, summary: record.summary, recordedAt: record.recordedAt, held: record.held,
-    media: record.held && mediaKind !== null ? studioMediaRef({ productionId: address.productionId, stageId, artifactId: `imported/${record.recordId}`, revision: version, digest: `sha256:${record.sha256}`, kind: mediaKind }) : null,
+    media: record.held && mediaKind !== null && playbackHold === null ? studioMediaRef({ productionId: address.productionId, stageId, artifactId: `imported/${record.recordId}`, revision: version, digest: `sha256:${record.sha256}`, kind: mediaKind }) : null,
+    playbackHold,
     durationSeconds: record.durationSeconds,
     textUrl: record.held && record.content !== null ? `/api/studio/productions/${encodeURIComponent(address.productionId)}/stages/${encodeURIComponent(stageId)}/imported/${record.recordId}` : null,
   };
