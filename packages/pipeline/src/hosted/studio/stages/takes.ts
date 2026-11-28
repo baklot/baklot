@@ -4,6 +4,7 @@
  */
 import { readStudioArtifact } from "../artifact-store.ts";
 import { readStudioProductionRead, type StudioProductionShotRead } from "../production-read.ts";
+import { studioLipSyncHeldLines } from "../production-audio-read.ts";
 import { failedWordsOf, heldLineOf, notedShotsOf, saysOf, takeNumberOf, takesReelReviewSource, UNKNOWN_MAKER } from "../production-stage-support.ts";
 import { studioTakesAcceptStartItems, studioTakesSendBackStartItems } from "../production-starts.ts";
 import { studioStartsOnStillWords, studioTakeMadeWithWords, studioTakeStateWords } from "../production-words.ts";
@@ -51,7 +52,9 @@ async function made(ctx: StudioStageContext): Promise<StudioStageMade> {
   if (read.plan === null || !read.shots.some((item) => item.take.ok)) return studioNothingMade();
   const madeBy = ctx.madeBy ?? UNKNOWN_MAKER;
   const says = saysOf(read);
+  const lipSyncHeld = studioLipSyncHeldLines(ctx.rt, read);
   const blocks: StudioBlock[] = [
+    ...lipSyncHeld.map((text): StudioBlock => ({ type: "read", text })),
     { type: "list", items: read.shots.filter((item) => item.take.ok).map((item) => `${item.shot.id}: ${says.get(item.shot.id) ?? ""}`) },
     { type: "table", head: ["Shot", "Take", "Made with", "Starts on the still", "State"], rows: await Promise.all(read.shots.map((item) => rowOf(ctx, read, item))) },
   ];

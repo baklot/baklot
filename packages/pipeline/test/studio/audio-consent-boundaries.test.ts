@@ -201,7 +201,7 @@ describe("recording consent at worker boundaries", () => {
   } finally { await w.close(); }
  });
 
- test("generated scratch and temporary score without a plan are held", async () => {
+ test("generated audio without a plan is held", async () => {
   const w = await audioRecordingFixture();
   try {
    await inheritedRecordingPlan(w);
@@ -209,7 +209,7 @@ describe("recording consent at worker boundaries", () => {
    if (!script) throw new Error("script missing");
    const scriptRef = { artifactId: "script", revision: script.revision.revision, digest: script.revision.digest };
    const refs = [];
-   for (const artifactId of ["scratch-narration/legacy", "temp-score"]) {
+   for (const artifactId of ["scratch-narration/legacy", "temp-score", "voice-take/line-1/1", "score-take/1", "sound/scene-1/1"]) {
     const ref = { artifactId, revision: 1, digest: studioDigest(artifactId) };
     await w.db.transaction(async (tx) => tx.create(studioArtifactRevisionPath(w.address.accountId, w.address.productionId, artifactId, 1), {
      ...ref, type: artifactId.split("/")[0], parentRevision: null, baseDigest: null, schemaVersion: null,
@@ -219,7 +219,11 @@ describe("recording consent at worker boundaries", () => {
     refs.push(ref);
    }
    const outcomes = [];
-   for (const ref of refs) outcomes.push({ artifactId: ref.artifactId, consent: await checkConsent(w, { refs: [ref], digests: [] }) });
+   for (const ref of refs) {
+    const scope = { refs: [ref], digests: [] };
+    outcomes.push({ artifactId: ref.artifactId, consent: await checkConsent(w, scope) });
+    expect(await studioProviderInputHasRecording(w.db, w.address, scope)).toBe(true);
+   }
    expect(outcomes).toEqual(refs.map(({ artifactId }) => ({
     artifactId, consent: { covered: false, reason: "rights_missing", withdrawnAt: null },
    })));

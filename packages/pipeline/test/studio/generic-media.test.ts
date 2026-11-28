@@ -129,7 +129,8 @@ test("the shared hook resolves the requested stage's own primary and validates b
   const old = mutable.sound!;
   mutable.sound = { ...old, artifacts: { ...old.artifacts, primary: "source/second" } };
   try {
-    expect(STUDIO_STAGE_MODULES.sound).toBe(genericStage);
+    // Sound effects has its own module now (L-PROD 7.3); the shared hook is still read directly below with the stage id it is asked for.
+    expect(STUDIO_STAGE_MODULES.sound).not.toBe(genericStage);
     const video = await genericStage.reviewSource!(w.rt, w.address, 1, "animatic");
     const audio = await genericStage.reviewSource!(w.rt, w.address, 1, "sound");
     // The animatic stage reads its own evidence first. A revision that carries none (this one is a bare video) is read as the shared hook reads it.

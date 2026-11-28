@@ -3,6 +3,7 @@
  * to show and what the checks found. It decides one shot's escalation, or the round of takes, on its own handler.
  */
 import { escalationDecision } from "../production-handlers.ts";
+import { STUDIO_LIPSYNC_UNAVAILABLE, studioLipSyncHeldLines } from "../production-audio-read.ts";
 import { readStudioProductionRead } from "../production-read.ts";
 import { checkLineOf, failedWordsOf, heldLineOf, imageRefOf, notedShotsOf, dayMonthOf, stoppedOnOf, takesReelReviewSource, UNKNOWN_MAKER } from "../production-stage-support.ts";
 import { studioEscalationStartItems, studioTakesSendBackStartItems } from "../production-starts.ts";
@@ -20,6 +21,7 @@ async function made(ctx: StudioStageContext): Promise<StudioStageMade> {
   const { plan } = read;
   const madeBy = ctx.madeBy ?? UNKNOWN_MAKER;
   const budget = read.view.state.policy.stillAttemptBudget;
+  const lipSyncHeld = new Set(studioLipSyncHeldLines(ctx.rt, read).map((line) => line.slice(0, line.indexOf(":"))));
   const shots: StudioShotDetail[] = await Promise.all(read.shots.map(async (item): Promise<StudioShotDetail> => {
     const stopped = stoppedOnOf(read.view.review, item.shot.id);
     const words = studioShotReviewWords({
@@ -30,11 +32,11 @@ async function made(ctx: StudioStageContext): Promise<StudioStageMade> {
       shotId: item.shot.id,
       still: item.approvedStill !== null && "artifactId" in item.approvedStill ? await imageRefOf(ctx, "sources", item.approvedStill.artifactId) : null,
       contract: studioShotContractRows(item.shot, plan),
-      checks: item.checks.map(checkLineOf), read: null, ...words,
+      checks: [...(lipSyncHeld.has(item.shot.id) ? [STUDIO_LIPSYNC_UNAVAILABLE] : []), ...item.checks.map(checkLineOf)], read: null, ...words,
       tries: studioTriesLine(item.attempts?.take.used ?? 0, item.attempts?.take.budget ?? budget),
     };
   }));
-  const blocks: StudioBlock[] = [{ type: "shot-details", shots }];
+  const blocks: StudioBlock[] = [...studioLipSyncHeldLines(ctx.rt, read).map((text): StudioBlock => ({ type: "read", text })), { type: "shot-details", shots }];
   const reel = ctx.binding.artifacts.get("reel/takes");
   const media = "media" in ctx.rt && ctx.rt.media;
   if (reel === undefined || !media) return { kind: "table", madeBy, blocks: [{ type: "read", text: TAKES_BEING_MADE }, ...blocks] };

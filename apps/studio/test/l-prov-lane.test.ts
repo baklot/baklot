@@ -46,7 +46,7 @@ describe("lane runner selection", () => {
   test("over the real lanes directory, the default skips study-hold and keeps the other lanes, and --lane study-hold still selects it", async () => {
     const names = await readdir(new URL("../proof/lanes/", import.meta.url));
     expect(names).toContain("study-hold.ts");
-    expect(selectLaneFiles(names, [])).toEqual(["archive-resume.ts", "frame.ts", "l-assets-2.ts", "l-assets.ts", "l-auth.ts", "l-edit-render.ts", "l-f.ts", "l-front.ts", "l-g.ts", "l-ij-audio.ts", "l-k.ts", "l-prod.ts", "l-prov.ts"]);
+    expect(selectLaneFiles(names, [])).toEqual(["archive-resume.ts", "frame.ts", "l-assets-2.ts", "l-assets.ts", "l-auth.ts", "l-edit-render.ts", "l-f.ts", "l-front.ts", "l-g.ts", "l-ij-audio.ts", "l-k.ts", "l-prod-audio.ts", "l-prod.ts", "l-prov.ts"]);
     expect(selectLaneFiles(names, ["--lane", "study-hold"])).toEqual(["study-hold.ts"]);
   });
 });

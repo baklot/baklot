@@ -22,6 +22,7 @@ import { captureStudioAudioConsent, studioAudioReviewConsent, studioAudioReviewS
 import { assertStudioWorkActive } from "./resume-hold.ts";
 import { readStudioCommission } from "./commission-store.ts";
 import { shotUnit, studioArtifactRevisionPath, studioDigest, studioProductionScope, studioSubjectKey, studioUnitOf, type StudioArtifactSnapshot, type StudioBindingState, type StudioEffectiveSource, type StudioGateActionPayload, type StudioRuntime } from "./contract.ts";
+import { STUDIO_AUDIO_STAGES, studioAudioUnitsOf } from "./production-audio-read.ts";
 import { readStudioEffectiveDocument } from "./effective.ts";
 import { studioProduction, type StudioAddress } from "./controller-core.ts";
 import { parseStudioSelector, resolveStudioSelector, studioDecisionBinding, studioEntrySnapshot, studioEvidenceNodes, studioGateBinding } from "./graph.ts";
@@ -506,6 +507,10 @@ export async function assembleAgentContext(rt: StudioRuntime, address: StudioAdd
     if (identity !== null && allowedKinds.has(identity.kind)) units.set(unit.id, studioDigest(unit));
   }
   if (work.kind === "revise" && revisionTask.revise?.returns === "generation_request") {
+    // Narration, Music and Sound effects remake one line, cue or scene: the request names it, so the material lists each.
+    const audio = STUDIO_AUDIO_STAGES.find((stage) => stage === work.stageId);
+    const listed = audio === undefined ? null : studioAudioUnitsOf(view.state, audio);
+    if (listed !== null && listed.kind === "ready") for (const unit of listed.units) units.set(unit.key, studioDigest({ key: unit.key, take: unit.take?.digest ?? null }));
     for (const [id, digest] of units) add("unit", id, { id }, digest);
   }
 
