@@ -13,7 +13,7 @@ import { advanceEditorial } from "../../../../packages/pipeline/src/hosted/studi
 import { editorialRenderFor } from "../../../../packages/pipeline/src/hosted/studio/editorial/renders.ts";
 import { readMediaFacts } from "../../../../packages/pipeline/src/hosted/studio/editorial/facts.ts";
 import { readStudioActJournal } from "../../../../packages/pipeline/src/hosted/studio/act-journal-store.ts";
-import { readAgentWorkIndex } from "../../../../packages/pipeline/src/hosted/studio/agent-records.ts";
+import { readAgentWork, readAgentWorkIndex } from "../../../../packages/pipeline/src/hosted/studio/agent-records.ts";
 import { readStudioArtifact } from "../../../../packages/pipeline/src/hosted/studio/artifact-store.ts";
 import { readStudioProductionView } from "../../../../packages/pipeline/src/hosted/studio/controller.ts";
 import { loadStudioRun, readStudioHead } from "../../../../packages/pipeline/src/hosted/studio/controller-core.ts";
@@ -23,7 +23,7 @@ import { connectProofAgent, listProductionWork, openProofMcp, revokeProofAgent }
 import { consentInBrowser } from "../consent.ts";
 import { makeEditorialFixture } from "../fixtures/editorial.ts";
 import { seedEditorialProduction, type SeededEditorialProduction } from "../fixtures/editorial-seed.ts";
-import type { LaneStack } from "../lanes.ts";
+import type { LaneStack, StudioLaneResult } from "../lanes.ts";
 import { addVirtualPasskey, compareReviewVersions, stepAndRead, waitForPlayer } from "../review-helpers.ts";
 import { stageJson } from "../stages.ts";
 
@@ -39,7 +39,10 @@ function requireThat(value: unknown, message: string): asserts value {
 
 async function tool(client: Client, name: string, args: Record<string, unknown>): Promise<Record<string, unknown>> {
   const answer = await client.callTool({ name, arguments: args });
-  const text = answer.content.filter((item) => item.type === "text").map((item) => item.text).join("");
+  if (!Array.isArray(answer.content)) throw new Error(`${name} returned no content`);
+  const text = answer.content.filter((item: unknown): item is { type: "text"; text: string } =>
+    typeof item === "object" && item !== null && Reflect.get(item, "type") === "text" && typeof Reflect.get(item, "text") === "string")
+    .map((item) => item.text).join("");
   const data = JSON.parse(text || "{}") as Record<string, unknown>;
   if (answer.isError) throw new Error(`${name} refused: ${JSON.stringify(data)}`);
   return data;
@@ -129,7 +132,7 @@ async function waitStage(page: Page, root: string, stageId: string, condition: (
   throw new Error(`${stageId} did not become ready: ${JSON.stringify({ status: view?.status, call: view?.call, candidate: view?.candidate })}`);
 }
 
-export async function run(stack: LaneStack): Promise<readonly string[]> {
+export async function run(stack: LaneStack): Promise<StudioLaneResult> {
   const dir = await mkdtemp(join(tmpdir(), "studio-l-edit-"));
   let restore: (() => void) | undefined;
   let client: Client | undefined;
@@ -137,6 +140,12 @@ export async function run(stack: LaneStack): Promise<readonly string[]> {
   let diagnostic: SeededEditorialProduction | undefined;
   const lines: string[] = [];
   try {
+    const filters = spawnSync("ffmpeg", ["-hide_banner", "-filters"], { encoding: "utf8" });
+    requireThat(filters.status === 0, "ffmpeg filters could not be read");
+    const drawtext = /\bdrawtext\b/.test(filters.stdout);
+    if (!drawtext && process.env["STUDIO_LANE_ALLOW_NO_DRAWTEXT"] !== "1") {
+      throw new Error("l-edit requires ffmpeg with drawtext; set STUDIO_LANE_ALLOW_NO_DRAWTEXT=1 only for a partial run, not proof");
+    }
     const fixture = await makeEditorialFixture(dir);
     const seed = await seedEditorialProduction(stack, fixture);
     diagnostic = seed;
@@ -219,7 +228,7 @@ export async function run(stack: LaneStack): Promise<readonly string[]> {
     requireThat(candidate2.candidate !== null, "version 2 is not waiting at First cut");
     requireThat(candidate2.candidate?.answers.some((item) => item.noteId === pinBody.noteId), "version 2 did not answer the pinned note");
     requireThat((await page.locator("main").innerText()).includes("Addressed in version 2"), "the page did not show the note as addressed in version 2");
-    const changes = candidate2.tools.find((row) => row.lead === "What changed");
+    const changes = (await stageJson<StudioStageView>(page, `${root}/stages/cut`)).tools.find((row) => row.lead === "What changed");
     requireThat(changes?.value.includes("1 picture") && changes.value.includes("0 sound"), `unexpected version change row: ${JSON.stringify(changes)}`);
     lines.push("version 2 waits at First cut; Addressed in version 2; What changed: 1 picture clip and 0 sound clips");
     lines.push("negative control: a submission answering the note without a change at its pin was refused unchanged_at_note; no answer was recorded");
@@ -230,8 +239,7 @@ export async function run(stack: LaneStack): Promise<readonly string[]> {
     await callStage(page, stack.local.origin, seed.productionId, root, "continuity", "accept");
     await callStage(page, stack.local.origin, seed.productionId, root, "sound-edit", "accept");
     await callStage(page, stack.local.origin, seed.productionId, root, "cut-review", "accept");
-    const mixView = await stageJson<StudioStageView>(page, `${root}/stages/mix`);
-    requireThat(JSON.stringify(mixView).includes("Choose how loud the film plays first."), "Mix did not wait for the owner to choose a standard");
+    await waitStage(page, root, "mix", (view) => JSON.stringify(view).includes("Choose how loud the film plays first."));
     lines.push("picture locked on version 2; Mix waits: Choose how loud the film plays first.");
     await visit(page, stack.local.origin, seed.productionId, "mix");
     const chooser = page.locator('fieldset input[type="radio"][value="ebu-r128"]');
@@ -257,9 +265,6 @@ export async function run(stack: LaneStack): Promise<readonly string[]> {
     const mixWork = await readWork(client, seed.productionId, "mix", "make");
     const mixResult = await submitDocuments(client, mixWork, [{ artifactId: "mix", value: mix }]);
     requireThat(mixResult.result === "candidate", `mix was refused: ${JSON.stringify(mixResult)}`);
-    const filters = spawnSync("ffmpeg", ["-hide_banner", "-filters"], { encoding: "utf8" });
-    requireThat(filters.status === 0, "ffmpeg filters could not be read");
-    const drawtext = /\bdrawtext\b/.test(filters.stdout);
     if (drawtext) {
       const titleWork = await readWork(client, seed.productionId, "titles-captions", "make");
       const titleSheet = titleWork.material.items.find((item) => item.id === "title-sheet")?.value;
@@ -305,7 +310,7 @@ export async function run(stack: LaneStack): Promise<readonly string[]> {
       const external = stack.session.nonLoopbackRequests().length + stack.local.vendor.refused();
       requireThat(external === 0, `the lane made ${external} non-loopback requests`);
       lines.push("network: 0 non-loopback requests");
-      return lines;
+      return { partial: true, lines };
     }
     const captions = await stageJson<StudioStageView>(page, `${root}/stages/titles-captions`);
     const captionLine = captions.tools.find((row) => row.lead === "Captions")?.value ?? "";
@@ -353,7 +358,8 @@ export async function run(stack: LaneStack): Promise<readonly string[]> {
         readStudioArtifact(db, { ...address, artifactId: "cut-proxy" }),
         editorialRenderFor(db, address, "cut", 1), readStudioProductionView(db, address, diagnostic.release),
       ]);
-      console.error("l-edit diagnostic", JSON.stringify({ address, journal, work, proxy: proxy?.revision, render: render && { state: render.state, kind: render.kind, failure: render.failure }, gates: view.evaluation?.graph, completed: lines }));
+      const editorialWork = await Promise.all(work.open.filter((item) => ["cut", "continuity", "sound-edit", "cut-review", "picture", "mix", "titles-captions", "qc"].includes(item.stageId)).map((item) => readAgentWork(db, address, item.workId)));
+      console.error("l-edit diagnostic", JSON.stringify({ address, journal, work, editorialWork, proxy: proxy?.revision, render: render && { state: render.state, kind: render.kind, failure: render.failure }, gates: view.evaluation?.graph, completed: lines }));
     }
     throw error;
   } finally {

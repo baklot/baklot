@@ -38,10 +38,17 @@ describe("editorial candidate acceptance currency", () => {
       const rt = { ...studioRuntimeOf({ ...deps, media }), release: seed.release };
       const timeline = { schemaVersion: 1, fps: 30,
         items: EDITORIAL_SHOT_IDS.map((shotId) => ({ kind: "take", shotId, take: seed.takes[shotId], inFrame: 0, outFrame: 45 })),
-        transitions: EDITORIAL_SHOT_IDS.slice(0, -1).map((from, i) => ({ from, to: EDITORIAL_SHOT_IDS[i + 1], method: "cut", frames: 0, audioRelation: "none" })) };
-      const sound = { schemaVersion: 2, duckRampFrames: 6, intentionalSilences: [], placements: Object.fromEntries(EDITORIAL_LINE_IDS.map((line, i) => [line,
-        { kind: "voice", artifact: seed.voices[line], anchor: { shotId: EDITORIAL_SHOT_IDS[i], offsetFrames: 0 }, sourceInFrame: 0,
-          durationInFrames: 45, volume: 1, duckTo: 0.25, fadeInFrames: 0, fadeOutFrames: 0 }])) };
+        transitions: EDITORIAL_SHOT_IDS.slice(1).map((to, i) => {
+          const from = EDITORIAL_SHOT_IDS[i];
+          if (from === undefined) throw new Error("a transition has no preceding shot");
+          return { from, to, method: "cut", frames: 0, audioRelation: "none" };
+        }) };
+      const sound = { schemaVersion: 2, duckRampFrames: 6, intentionalSilences: [], placements: Object.fromEntries(EDITORIAL_LINE_IDS.map((line, i) => {
+        const shotId = EDITORIAL_SHOT_IDS[i];
+        if (shotId === undefined) throw new Error(`line ${line} has no shot`);
+        return [line, { kind: "voice", artifact: seed.voices[line], anchor: { shotId, offsetFrames: 0 }, sourceInFrame: 0,
+          durationInFrames: 45, volume: 1, duckTo: 0.25, fadeInFrames: 0, fadeOutFrames: 0 }];
+      })) };
       const candidateId = candidateFixture.candidateId;
       const instructionsDigest = studioDigest("candidate instructions");
       let work = studioAgentWorkRecordSchema.parse({ ...workFixture, productionId: seed.productionId, stageId: "cut", role: "editor",

@@ -14,7 +14,8 @@ import { gradeWords, loudnessWords } from "./words-finishing.ts";
 function fact(lead: string, value: string, tool: string, record: StudioEditorialRender, options: { readonly command?: string | null; readonly digest?: string; readonly note?: string; readonly values?: Readonly<Record<string, string | number>> } = {}): StudioStageMeasurement {
   return { lead, value, tool, status: "passed", detail: { command: options.command ?? null, input: [`The render of version ${record.subject.version ?? 1}`], sha256: options.digest ?? record.planDigest,
     values: options.values ?? null, ran: record.updatedAt, ranWhen: null, note: options.note ?? null,
-    record: { instrument: tool, check: null, planRevision: null, notRequiredFor: null }, measuredTool: record.outcome?.tool.name, toolVersion: record.outcome?.tool.version } };
+    record: { instrument: tool, check: null, planRevision: null, notRequiredFor: null },
+    ...(record.outcome ? { measuredTool: record.outcome.tool.name, toolVersion: record.outcome.tool.version } : {}) } };
 }
 
 async function render(ctx: StudioStageContext): Promise<StudioEditorialRender | null> {
@@ -73,7 +74,7 @@ export async function finalMeasurements(ctx: StudioStageContext): Promise<readon
   if (!record || !facts) return [];
   const rows: StudioStageMeasurement[] = [];
   const probe = record.outcome?.measurements.find((item) => item.id === "frames");
-  if (facts.width !== null && facts.height !== null && facts.videoCodec !== null) rows.push(fact("Picture", `${facts.frames} frames, ${facts.width} by ${facts.height}, ${facts.fps} a second, ${facts.videoCodec === "h264" ? "H.264" : facts.videoCodec}.`, "Checked with ffprobe", record, { command: probe?.argv.join(" ") ?? null, digest: probe?.input }));
-  if (facts.audioCodec !== null && facts.sampleRate !== null && facts.channels !== null) rows.push(fact("Sound", `${facts.audioCodec.toUpperCase()}, ${facts.sampleRate / 1000} kHz, ${facts.channels === 2 ? "stereo" : `${facts.channels} channels`}.`, "Checked with ffprobe", record, { command: probe?.argv.join(" ") ?? null, digest: probe?.input }));
+  if (facts.width !== null && facts.height !== null && facts.videoCodec !== null) rows.push(fact("Picture", `${facts.frames} frames, ${facts.width} by ${facts.height}, ${facts.fps} a second, ${facts.videoCodec === "h264" ? "H.264" : facts.videoCodec}.`, "Checked with ffprobe", record, { command: probe?.argv.join(" ") ?? null, ...(probe ? { digest: probe.input } : {}) }));
+  if (facts.audioCodec !== null && facts.sampleRate !== null && facts.channels !== null) rows.push(fact("Sound", `${facts.audioCodec.toUpperCase()}, ${facts.sampleRate / 1000} kHz, ${facts.channels === 2 ? "stereo" : `${facts.channels} channels`}.`, "Checked with ffprobe", record, { command: probe?.argv.join(" ") ?? null, ...(probe ? { digest: probe.input } : {}) }));
   return rows;
 }

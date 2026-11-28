@@ -5,7 +5,7 @@ import { cutReviewTracks, type StudioCutModel } from "./cut-model.ts";
 export { cutReviewTracks } from "./cut-model.ts";
 
 /** The review copy is made from the rendered program; its clips still identify the original media. */
-export function cutReviewSource(model: StudioCutModel, render: { readonly productionId: string; readonly digest: string }, stageId: CreativeStation, version: number): StudioReviewSource {
+export function cutReviewSource(model: StudioCutModel, render: { readonly productionId: string; readonly digest: string; readonly audio?: string }, stageId: CreativeStation, version: number): StudioReviewSource {
   const tracks: StudioReviewSource["tracks"] = cutReviewTracks(model).map((track) => ({
     ...track, items: track.items.map((item, index) => {
       const duration = Math.min(item.duration, model.frames - item.start,
@@ -21,7 +21,10 @@ export function cutReviewSource(model: StudioCutModel, render: { readonly produc
     kind: "line" as const, id: item.id, label: item.label, text: item.description!, start: item.start, duration: item.duration,
   }));
   return { schemaVersion: 1, productionId: render.productionId, stageId, version, label: `Version ${version}`, title: "The cut",
-    rate: model.fps, frames: model.frames, programs: [{ key: "DEFAULT_MEDIA", digest: render.digest, mediaType: "video/mp4" }], tracks, markers, joins: null };
+    rate: model.fps, frames: model.frames, programs: [
+      { key: "DEFAULT_MEDIA", digest: render.digest, mediaType: "video/mp4" },
+      ...(render.audio === undefined ? [] : [{ key: "AUDIO" as const, digest: render.audio, mediaType: "audio/mp4" }]),
+    ], tracks, markers, joins: null };
 }
 
 export { gradeReviewSource, mixReviewSource, titledReviewSource, finishedReviewSource } from "./review-sources-finishing.ts";

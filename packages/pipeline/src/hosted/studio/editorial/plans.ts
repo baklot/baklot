@@ -42,7 +42,7 @@ export function cutPlan(input: CutPlanInput): StudioProgramPlan {
   const pictures = model.items.filter((item) => item.track === "V1");
   if (pictures.length === 0 || pictures.some((item) => item.source === null)) throw new Error("the cut has no renderable picture");
   const picture = pictures.map((item) => ({ id: item.id, input: item.source!.digest, inFrame: item.source!.inFrame, outFrame: item.source!.outFrame, grade: null }));
-  const joins = model.joins.map((join, after) => {
+  const joins: NonNullable<StudioProgramPlan["picture"]>["joins"] = model.joins.map((join, after) => {
     if (join.method !== "cut" && join.method !== "dissolve") throw new Error("unsupported_join");
     return { after, method: join.method, frames: join.frames };
   });

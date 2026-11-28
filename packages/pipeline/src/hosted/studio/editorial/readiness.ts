@@ -26,10 +26,10 @@ export function cutLockLine(input: {
 }
 
 /** A pass needs all three named edit-validity checks on the current binding. */
-export function editValidityStatus(checks: readonly { readonly check: string; readonly result: string }[]): CutLockValidity {
-  if (checks.some((check) => check.result === "fail")) return "fail";
+export function editValidityStatus(checks: readonly { readonly check: string; readonly result: string; readonly decides?: boolean }[]): CutLockValidity {
+  if (checks.some((check) => check.decides !== false && check.result === "fail")) return "fail";
   const names = ["builds", "handles", "placed"];
-  return checks.length === names.length && names.every((name) => checks.filter((check) => check.check === name && check.result === "pass").length === 1)
+  return checks.length === names.length && names.every((name) => checks.filter((check) => check.check === name && check.result === "pass" && check.decides !== false).length === 1)
     ? "pass" : "held";
 }
 
@@ -60,7 +60,7 @@ export async function cutLockReadiness(rt: StudioRuntime, address: StudioAddress
   let validity: CutLockValidity = "held";
   const unit = view.evaluation?.units.find((entry) => entry.unit.id === CUT_UNIT.id);
   const candidates = (view.run?.evidence ?? []).filter((evidence) => {
-    if (evidence.unitId !== CUT_UNIT.id || evidence.gate !== "cut_lock" || evidence.authority !== "instrument") return false;
+    if (evidence.unitId !== CUT_UNIT.id || evidence.gate !== "cut_lock" || evidence.authority !== "instrument" || evidence.decides === false || !evidence.instrumentAvailable) return false;
     const groups = unit?.instrumentBindings.cut_lock;
     const aggregate = unit?.bindings.cut_lock;
     const binding = evidence.cost === undefined ? groups?.judged === undefined && aggregate && studioDigest(aggregate) === studioDigest(evidence.binding)
@@ -78,7 +78,7 @@ export async function cutLockReadiness(rt: StudioRuntime, address: StudioAddress
     const checks = result.checks.flatMap((check) => {
       if (!check || typeof check !== "object" || Array.isArray(check) || check.instrument !== "edit-validity-buildtimeline"
         || typeof check.check !== "string" || typeof check.result !== "string") return [];
-      return [{ check: check.check, result: check.result }];
+      return [{ check: check.check, result: check.result, ...(check.decides === false ? { decides: false } : {}) }];
     });
     if (checks.length === 0) continue;
     validity = editValidityStatus(checks);

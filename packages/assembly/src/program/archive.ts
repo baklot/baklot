@@ -32,8 +32,9 @@ export async function createProgramTimelineArchive(input: {
     entries.set(name, path);
   }
   const zip = new yazl.ZipFile();
-  zip.on("error", (error) => zip.outputStream.destroy(error));
-  const done = pipeline(zip.outputStream, createWriteStream(input.output));
+  const output = createWriteStream(input.output);
+  zip.on("error", (error) => output.destroy(error));
+  const done = pipeline(zip.outputStream, output);
   const options = { mtime: DETERMINISTIC_ZIP_DATE, mode: DETERMINISTIC_FILE_MODE, forceZip64Format: true };
   try {
     // Sort every member together, exactly as the existing OTIOZ packer does.
@@ -46,7 +47,7 @@ export async function createProgramTimelineArchive(input: {
     zip.end({ forceZip64Format: true, comment: "" });
     await done;
   } catch (error) {
-    zip.outputStream.destroy();
+    output.destroy();
     await done.catch(() => {});
     await rm(input.output, { force: true });
     throw error;

@@ -86,6 +86,11 @@ const COMMANDS: readonly ProgramCommand[] = [
     params: { picture: input, sound: input, bitrate: text("^(256k|320k)$"), output }, media: ["picture", "sound"], mediaTypes: MEDIA,
   },
   {
+    tool: "ffmpeg", id: "l-edit-audio-copy", does: "Makes the mixed sound available as an audio-only review copy.",
+    argv: [...BASE, "-i", p("input"), "-map", "0:a:0", "-vn", "-c:a", "aac", "-b:a", p("bitrate"), "-ar", "48000", "-ac", "2", "-movflags", "+faststart", p("output")],
+    params: { input, bitrate: text("^(256k|320k)$"), output }, media: ["input"], mediaTypes: AUDIO,
+  },
+  {
     tool: "ffmpeg", id: "l-edit-ebur128", does: "Measures how loud it plays.",
     argv: [...MEASURE, "-i", p("input"), "-vn", "-filter_complex", "ebur128=peak=true", "-f", "null", "-"],
     params: { input }, media: ["input"], mediaTypes: MEDIA,
@@ -109,6 +114,10 @@ const COMMANDS: readonly ProgramCommand[] = [
     tool: "ffmpeg", id: "l-edit-silencedetect", does: "Finds the pauses in a line.",
     argv: [...MEASURE, "-i", p("input"), "-vn", "-af", "silencedetect=noise=-40dB:d=0.25", "-f", "null", "-"],
     params: { input }, media: ["input"], mediaTypes: MEDIA,
+  },
+  {
+    tool: "ffmpeg", id: "l-edit-filters", does: "Checks whether this ffmpeg can set titles.",
+    argv: ["ffmpeg", "-hide_banner", "-filters"], params: {}, media: [], mediaTypes: [],
   },
 ];
 

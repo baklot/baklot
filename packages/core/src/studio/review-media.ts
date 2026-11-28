@@ -5,7 +5,7 @@ import { artifactIdSchema, creativeStationSchema, digestSchema, nonNegativeInteg
 import { validateWithZod, type StudioValidationResult } from "./validation.ts";
 
 /** SHA-256 of contracts/studio/review-media.schema.json. */
-export const STUDIO_REVIEW_MEDIA_SCHEMA_SHA256 = "77444d4335a25de97673603c3b35c2e47e92e571a74070d9c68edb4a73c57449";
+export const STUDIO_REVIEW_MEDIA_SCHEMA_SHA256 = "67a1ee84534e5cf062559422623ed06191ac2a524188dd930848281cc9bb0368";
 
 export const REVIEW_MAX_ITEM_CLIPS = 240;
 export const REVIEW_MAX_STAGED_FILES = 6 + 200 + 3 * REVIEW_MAX_ITEM_CLIPS;
@@ -29,7 +29,7 @@ export function studioReviewMediaId(profile: StudioReviewProfile, sourceDigest: 
 }
 
 const text = z.string().refine(isStudioReviewText, "must be 1 to 500 characters");
-const key = z.enum(["DEFAULT_MEDIA", "AS_CUT", "GRADED"]);
+const key = z.enum(["DEFAULT_MEDIA", "AS_CUT", "GRADED", "AUDIO"]);
 const rate = z.number().int().min(1).max(120);
 const size = z.number().int().min(1).max(1536);
 const person = z.object({ kind: z.literal("person"), accountId: opaqueAccountIdSchema }).strict();
@@ -48,7 +48,9 @@ export const reviewSourceSchema = z.object({
 }).strict().superRefine((source, ctx) => {
   const issue = (path: (string | number)[], message: string) => ctx.addIssue({ code: z.ZodIssueCode.custom, path, message });
   const keys = source.programs.map((p) => p.key);
-  if (!(keys.length === 1 && keys[0] === "DEFAULT_MEDIA") && !(keys.length === 2 && keys.includes("AS_CUT") && keys.includes("GRADED"))) issue(["programs"], "choose DEFAULT_MEDIA or both AS_CUT and GRADED");
+  const primaryAndAudio = keys.length === 2 && keys[0] === "DEFAULT_MEDIA" && keys[1] === "AUDIO"
+    && source.programs[0]?.mediaType === "video/mp4" && source.programs[1]?.mediaType === "audio/mp4";
+  if (!(keys.length === 1 && keys[0] === "DEFAULT_MEDIA") && !(keys.length === 2 && keys.includes("AS_CUT") && keys.includes("GRADED")) && !primaryAndAudio) issue(["programs"], "choose DEFAULT_MEDIA alone, DEFAULT_MEDIA with AUDIO, or both AS_CUT and GRADED");
   if (new Set(source.tracks.map((t) => t.id)).size !== source.tracks.length) issue(["tracks"], "track ids must be unique");
   if (source.tracks.reduce((n, t) => n + t.items.length, 0) > 2000) issue(["tracks"], "at most 2000 items");
   if (source.itemClips) {

@@ -486,6 +486,62 @@
     },
     {
       "tool": "ffmpeg",
+      "id": "l-edit-audio-copy",
+      "argv": [
+        "ffmpeg",
+        "-nostdin",
+        "-y",
+        "-v",
+        "error",
+        "-xerror",
+        "-i",
+        {
+          "param": "input"
+        },
+        "-map",
+        "0:a:0",
+        "-vn",
+        "-c:a",
+        "aac",
+        "-b:a",
+        {
+          "param": "bitrate"
+        },
+        "-ar",
+        "48000",
+        "-ac",
+        "2",
+        "-movflags",
+        "+faststart",
+        {
+          "param": "output"
+        }
+      ],
+      "params": {
+        "input": {
+          "kind": "input",
+          "pattern": null,
+          "min": null,
+          "max": null
+        },
+        "bitrate": {
+          "kind": "text",
+          "pattern": "^(256k|320k)$",
+          "min": null,
+          "max": null
+        },
+        "output": {
+          "kind": "output",
+          "pattern": null,
+          "min": null,
+          "max": null
+        }
+      },
+      "does": "Makes the mixed sound available as an audio-only review copy.",
+      "timeoutMs": 1800000
+    },
+    {
+      "tool": "ffmpeg",
       "id": "l-edit-ebur128",
       "argv": [
         "ffmpeg",
@@ -662,7 +718,11 @@
     {
       "tool": "ffmpeg",
       "id": "l-edit-filters",
-      "argv": ["ffmpeg", "-hide_banner", "-filters"],
+      "argv": [
+        "ffmpeg",
+        "-hide_banner",
+        "-filters"
+      ],
       "params": {},
       "does": "Checks whether this ffmpeg can set titles.",
       "timeoutMs": 1800000

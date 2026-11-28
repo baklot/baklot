@@ -96,7 +96,12 @@ describe("editorial production seed", () => {
     if (!state.plan.ok) throw new Error(JSON.stringify(state.plan.failures));
     expect(state.plan.plan.fps).toBe(30);
     expect(state.plan.plan.shots.map((shot) => shot.id)).toEqual([...EDITORIAL_SHOT_IDS]);
-    expect(state.plan.plan.narration.map((cue) => [cue.id, cue.placement.shotId, cue.placement.offsetFrames])).toEqual(EDITORIAL_LINE_IDS.map((id, i) => [id, EDITORIAL_SHOT_IDS[i], 0]));
+    const expected = EDITORIAL_LINE_IDS.map((id, i) => {
+      const shotId = EDITORIAL_SHOT_IDS[i];
+      if (shotId === undefined) throw new Error(`line ${id} has no shot`);
+      return [id, shotId, 0];
+    });
+    expect(state.plan.plan.narration.map((cue) => [cue.id, cue.placement.shotId, cue.placement.offsetFrames])).toEqual(expected);
   });
 
   test("all three shot units actually pass and resolve their accepted takes", async () => {
@@ -135,7 +140,8 @@ describe("editorial production seed", () => {
   });
 
   test("First cut reads all four inputs as accepted", async () => {
-    const rt = { ...runtimeOver(db, null), release: seeded.release, media: { store, notify: async () => {} } } as StudioRuntime;
+    const rt: StudioRuntime = { ...runtimeOver(db, null), release: seeded.release,
+      media: { store, notify: async () => {}, tool: null, jobs: { start: async () => false } } };
     const page = await readStudioStageView(rt, seeded, { kind: "person", accountId }, "cut", { reads: { release: seeded.release, agentGrants: [] }, hasPasskey: true, timeZone: "UTC" });
     if (page.inputs === "every") throw new Error("First cut has no explicit inputs");
     expect(page.inputs.map(({ id, stamp }) => ({ id, stamp }))).toEqual([

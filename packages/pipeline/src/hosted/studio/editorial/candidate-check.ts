@@ -1,4 +1,4 @@
-import { findSpeechConflicts } from "../../../../../core/src/speech.ts";
+import { findSpeechConflicts, type SpeechSpan } from "../../../../../core/src/speech.ts";
 import type { StageNoteAnchor } from "../../../../../core/src/studio/stage-note.ts";
 import { validateSoundEdit } from "../../../../../core/src/studio/documents/sound-edit.ts";
 import { validateTimeline } from "../../../../../core/src/studio/documents/timeline.ts";
@@ -10,7 +10,7 @@ import type { StudioAddress } from "../controller-core.ts";
 import { readStageNotes } from "../stage-calls.ts";
 import type { StudioStageModule } from "../stages/generic.ts";
 import { readMediaFacts } from "./facts.ts";
-import { cutModelOf, cutReviewTracks, type StudioCutItem, type StudioCutModel } from "./cut-model.ts";
+import { cutModelOf, cutReviewTracks, cutVoiceSpeakers, type StudioCutItem, type StudioCutModel } from "./cut-model.ts";
 import { acceptedEditorialMedia, mediaFrames } from "./timing.ts";
 
 const equal = (a: unknown, b: unknown): boolean => studioDigest(a) === studioDigest(b);
@@ -160,7 +160,8 @@ export async function checkEditorialCandidate(rt: StudioRuntime, address: Studio
     starts.set(id, position);
     position += (item.kind === "take" ? item.outFrame - item.inFrame : item.durationInFrames) - (t.transitions[i]?.method === "dissolve" ? t.transitions[i]!.frames : 0);
   });
-  const speech: { id: string; startFrame: number; endFrame: number }[] = [];
+  const speakers = cutVoiceSpeakers(plan);
+  const speech: SpeechSpan[] = [];
   for (const [id, placement] of Object.entries(s.placements)) {
     const start = starts.get(placement.anchor.shotId);
     if (start === undefined) { codes.add("anchor_missing"); continue; }
@@ -170,7 +171,11 @@ export async function checkEditorialCandidate(rt: StudioRuntime, address: Studio
     if (!sameRef(placement.artifact, accepted)) codes.add("sound_not_accepted");
     const available = mediaFrames(facts.get(placement.artifact.digest), t.fps);
     if (available === null || placement.sourceInFrame + placement.durationInFrames > available) codes.add("short_source");
-    if (placement.kind === "voice") speech.push({ id, startFrame: start + placement.anchor.offsetFrames, endFrame: start + placement.anchor.offsetFrames + placement.durationInFrames });
+    if (placement.kind === "voice") {
+      const lineId = placement.artifact.artifactId.split("/")[1];
+      speech.push({ id, source: "cue", speakerId: lineId === undefined ? null : speakers.get(lineId) ?? null,
+        startFrame: start + placement.anchor.offsetFrames, endFrame: start + placement.anchor.offsetFrames + placement.durationInFrames });
+    }
   }
   if (findSpeechConflicts(speech).length > 0) codes.add("talk_over");
   for (const cue of plan.narration) {

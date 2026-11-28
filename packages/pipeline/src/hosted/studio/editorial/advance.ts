@@ -115,7 +115,7 @@ async function decisionSummary(rt: StudioRuntime, address: StudioAddress, state:
 /** Queue work on the live epoch. A second pass reuses the same render identities and does not restart young jobs. */
 export async function advanceEditorial(rt: StudioRuntime, address: StudioAddress, options: EditorialAdvanceOptions = {}): Promise<{ readonly renderIds: string[]; readonly started: boolean }> {
   if (!rt.editorial || !rt.media) {
-    await advanceFinalLock(rt, address, { expectedEpoch: options.expectedEpoch });
+    await advanceFinalLock(rt, address, options.expectedEpoch === undefined ? {} : { expectedEpoch: options.expectedEpoch });
     return { renderIds: [], started: false };
   }
   const epoch = (await assertStudioWorkActive(rt.db, address, options.expectedEpoch)).epoch;
@@ -238,7 +238,8 @@ export async function completeEditorialRender(rt: StudioRuntime, address: Studio
           },
         };
         const media = { ...rt.media, jobs };
-        const source = cutReviewSource(model, { productionId: address.productionId, digest: output.digest }, stageId, version);
+        const audio = stageId === "sound-edit" ? record.outcome.outputs.find((item) => item.name === "audio" && item.mediaType === "audio/mp4") : null;
+        const source = cutReviewSource(model, { productionId: address.productionId, digest: output.digest, ...(audio ? { audio: audio.digest } : {}) }, stageId, version);
         const requested = await requestStudioReviewMedia({ ...rt, media }, address, source, null, async (tx) => { await assertStudioWorkActive(tx, address, epoch); }, epoch);
         if (result.failure !== undefined) throw result.failure;
         if (requested.state.state === "finished") ready.push(stageId);

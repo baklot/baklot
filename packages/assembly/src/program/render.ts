@@ -47,7 +47,7 @@ export interface RenderOptions {
 }
 
 export interface RenderedFile {
-  readonly name: "program" | "preview" | "text-free" | "archive";
+  readonly name: "program" | "preview" | "audio" | "text-free" | "archive";
   readonly path: string;
   readonly digest: string;
   readonly bytes: number;
@@ -184,6 +184,11 @@ export async function renderProgram(input: StudioProgramPlan, options: RenderOpt
     const soundFile = plan.sound === null ? null : await buildSound(plan, { run, register, writeText, nameOf });
     const bitrate = plan.profile === "finished-v1" ? "320k" : "256k";
     const outputs: { readonly name: RenderedFile["name"]; readonly file: string; readonly mediaType: string }[] = [];
+    if (soundFile !== null && (plan.kind === "cut" || plan.kind === "mix" || plan.kind === "finished")) {
+      await run("ffmpeg", "l-edit-audio-copy", { input: soundFile, bitrate, output: "audio.m4a" });
+      await register("audio.m4a", "audio/mp4");
+      outputs.push({ name: "audio", file: "audio.m4a", mediaType: "audio/mp4" });
+    }
     const shown = picture === null ? null : picture.titled ?? picture.joined;
     if (plan.kind === "mix") {
       if (soundFile === null) throw new Refusal("invalid_plan", "a mix needs its sound");

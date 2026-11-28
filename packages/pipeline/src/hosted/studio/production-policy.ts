@@ -32,10 +32,10 @@ export function studioReviewGateRoute(release: StudioGateRelease | undefined, co
 }
 
 function produceGate(
- unitKind: "shot" | "audio",
- gate: "still" | "technical" | "review",
+ unitKind: "shot" | "audio" | "cut",
+ gate: "still" | "technical" | "review" | "cut_lock" | "assembly",
  authorities: StudioPolicyGateRecord["authorities"],
- humanStage?: "still" | "take",
+ humanStage?: "still" | "take" | "cut",
 ): StudioPolicyGateRecord {
  return studioPolicyDefSchemas.gate.parse({
   station: "produce",
@@ -60,5 +60,7 @@ export function studioProducePolicyGates(input: { readonly medium: "picture" | "
   produceGate("shot", "technical", ["instrument"]),
   route === "agent" ? produceGate("shot", "review", ["agent"]) : produceGate("shot", "review", ["human"], "take"),
   ...audio,
+  produceGate("cut", "cut_lock", ["instrument", "agent", "human"], "cut"),
+  produceGate("cut", "assembly", ["instrument"]),
  ];
 }

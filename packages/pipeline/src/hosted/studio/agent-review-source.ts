@@ -12,6 +12,7 @@ import { agentCandidateHeadPath, agentCandidatePath } from "./agent-records.ts";
 import { readStudioArtifact } from "./artifact-store.ts";
 import { studioGrantedMediaFrom } from "./media-store.ts";
 import type { StudioMediaStore } from "./media-ports.ts";
+import { studioArtifactCurrency } from "./graph.ts";
 import { editorialRenderFor } from "./editorial/renders.ts";
 import { studioReviewMediaFor } from "./review-media.ts";
 import { loadStageBindingSource, readStagePinsFence, stageBindingFrom } from "./stage-calls.ts";
@@ -46,6 +47,14 @@ export async function editorialSourceNamesSubject(
     : render.subject.stageId !== stageId || render.subject.candidateId !== candidate) return false;
   if (!source.programs.some((program) => render.outcome!.outputs.some((output) =>
     (output.name === "program" || output.name === "preview") && output.digest === program.digest && output.mediaType === program.mediaType))) return false;
+  if (source.programs.some((program) => program.key === "AUDIO" && !render.outcome!.outputs.some((output) =>
+    output.name === "audio" && output.digest === program.digest && output.mediaType === program.mediaType))) return false;
+  if (stageId === "continuity" && subject.kind === "revision" && subject.artifactId === "cut-proxy"
+    && render.writes?.artifactId === subject.artifactId && refs.length === 1) {
+    const ref = refs[0]!;
+    return ref.artifactId === subject.artifactId && ref.revision === subject.revision && ref.digest === subject.digest
+      && render.outcome.outputs.some((output) => output.name === "program" && output.digest === ref.digest);
+  }
   return refs.length > 0 && refs.every((ref) => render.inputs.some((input) =>
     input.artifactId === ref.artifactId && input.revision === ref.revision && input.digest === ref.digest));
 }
@@ -61,7 +70,8 @@ export async function readStudioAgentReviewSource(
 ): Promise<StudioAgentReviewSourceResult> {
   const registry = loadStudioStageRegistry();
   const [before, commission, pins] = await Promise.all([loadStageBindingSource(rt.db, address, rt.release), readStudioCommission(rt.db, address), readStagePinsFence(rt.db, address, input.stageId)]);
-  const scope = studioAgentStageScope(before, (await before.productionView()).state, commission);
+  const view = await before.productionView();
+  const scope = studioAgentStageScope(before, view.state, commission);
   const stage = effectiveStageDefinition(registry, input.stageId, scope).definition;
   const binding = await stageBindingFrom(rt.db, address, before, stage, scope);
   const stillCurrent = async (): Promise<boolean> => {
@@ -75,7 +85,9 @@ export async function readStudioAgentReviewSource(
   let candidateHeadRaw: unknown = null;
   if (subject.kind === "revision") {
     const found = before.snapshots.find((item) => item.artifactId === subject.artifactId && item.revision === subject.revision && item.digest === subject.digest);
-    if (!found || !binding.artifacts.some((item) => item.artifactId === subject.artifactId && item.revision === subject.revision && item.digest === subject.digest)) return { kind: "waiting" };
+    const cutOutput = input.stageId === "continuity" && subject.artifactId === "cut-proxy"
+      && found !== undefined && studioArtifactCurrency(view.state, "cut-proxy").current;
+    if (!found || (!cutOutput && !binding.artifacts.some((item) => item.artifactId === subject.artifactId && item.revision === subject.revision && item.digest === subject.digest))) return { kind: "waiting" };
     refs = [subject];
   } else {
     [candidateRaw, candidateHeadRaw] = await Promise.all([

@@ -69,7 +69,7 @@ async function candidateContent(rt: StudioRuntime, address: StudioAddress, stage
 }
 
 /** A current Final checks acceptance attempts the real produce lock even without a render worker. */
-export async function advanceFinalLock(rt: StudioRuntime, address: StudioAddress, options: { readonly expectedEpoch?: string | null } = {}): Promise<void> {
+export async function advanceFinalLock(rt: StudioRuntime, address: StudioAddress, options: { readonly expectedEpoch?: string | null | undefined } = {}): Promise<void> {
   const epoch = (await assertStudioWorkActive(rt.db, address, options.expectedEpoch)).epoch;
   const calls = await readStageCallsHead(rt.db, address, "qc");
   if (!calls || calls.callIds.length === 0) return;

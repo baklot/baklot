@@ -5,7 +5,7 @@ import { readStageNotes } from "../stage-calls.ts";
 import type { StudioStageMeasurement } from "../stage-view.ts";
 import type { StudioStageContext } from "../stages/generic.ts";
 import { compareCutVersions, editorialPin } from "./candidate-check.ts";
-import { cutModelOfCandidate, cutModelOfVersion, type StudioCutModel } from "./cut-model.ts";
+import { cutModelOfCandidate, cutModelOfVersion, cutVoiceSpeakers, type StudioCutModel } from "./cut-model.ts";
 import { editorialRenderFor } from "./renders.ts";
 import { soundNoteMeasurement, soundNoteSpan } from "./sound-notes.ts";
 import { lengthWords, loudnessWords } from "./words.ts";
@@ -85,7 +85,9 @@ export async function editorialMeasurements(ctx: StudioStageContext): Promise<re
     } else if (model.joins.length === 0) rows.push(factRow("Scene change", "One shot, so there is no join to measure.", `Measured with ffmpeg scdet on the render of version ${version}`, version, render, null));
   }
   if (ctx.definition.id === "sound-edit") {
-    const voices = model.items.filter((item) => item.track === "A1").map((item) => ({ id: item.id, startFrame: item.start, endFrame: item.start + item.duration }));
+    const speakers = cutVoiceSpeakers(ctx.binding.plan?.ok ? ctx.binding.plan.plan : null);
+    const voices = model.items.filter((item) => item.track === "A1").map((item) => ({ id: item.id, source: "cue" as const,
+      speakerId: item.cueId === null ? null : speakers.get(item.cueId) ?? null, startFrame: item.start, endFrame: item.start + item.duration }));
     const conflicts = findSpeechConflicts(voices);
     const row = factRow("Talk-over", conflicts.length === 0 ? "No two lines overlap." : `${conflicts.length} ${conflicts.length === 1 ? "pair of lines overlaps" : "pairs of lines overlap"}.`, "Counted in the edit decision", version, render, null, conflicts.length === 0 ? "passed" : "failed");
     rows.push({ ...row, detail: { ...row.detail, command: `findSpeechConflicts over the voice placements of version ${version}`, input: [`The edit decision of version ${version}`], sha256: ctx.binding.artifacts.get("edit-decision")!.digest } });

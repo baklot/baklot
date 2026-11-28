@@ -65,6 +65,8 @@ function matches(id: string, pattern: string): boolean {
 /** Resolve a gate input to its applicable media owner, preferring the evidence node's station. */
 export function studioAgentMediaOwner(registry: StudioStageRegistry, scope: StudioStageScope, station: string, artifactId: string): CreativeStation | null {
   const stationId = studioEvidenceStation(registry, station, scope);
+  // The proxy is derived media, not a stage pattern: adding it to patterns would invalidate calls on every render.
+  if (scope.medium === "picture" && stationId === "continuity" && artifactId === "cut-proxy") return stationId;
   let owner: CreativeStation | null = null;
   let ambiguous = false;
   for (const entry of registry.inPhaseOrder) {
@@ -580,8 +582,8 @@ export async function assembleAgentContext(rt: StudioRuntime, address: StudioAdd
   type ReadSubject = Extract<NonNullable<StudioAgentWorkRecord["subject"]>, { readonly kind: "candidate" | "revision" }>;
   type MediaNeed = { readonly stageId: CreativeStation; readonly subject: ReadSubject; readonly kind: "image" | "video" | "audio" | null };
   const needs: MediaNeed[] = [];
-  if (mediaKind && mediaKind !== "text") {
-    if (work.subject === null || work.subject.kind === "gate") return { kind: "held", reason: "binding_unavailable", detail: STUDIO_AGENT_REVIEW_NOT_READY };
+  if (mediaKind && mediaKind !== "text" && work.subject?.kind !== "gate") {
+    if (work.subject === null) return { kind: "held", reason: "binding_unavailable", detail: STUDIO_AGENT_REVIEW_NOT_READY };
     needs.push({ stageId: subjectInputStage ?? work.stageId, subject: work.subject, kind: mediaKind });
     if (work.subject.kind === "revision") {
       const binding = await stageBindingFrom(rt.db, address, source, stage, scope);
@@ -645,13 +647,20 @@ export async function assembleAgentContext(rt: StudioRuntime, address: StudioAdd
       const outputs = record.state.outputs;
       const loadedItems = await loadStudioReviewItems(rt.db, address, outputs);
       if (loadedItems) reviewItems.set(loadedItems.ref.digest, loadedItems);
-      const isItem = (kind === "video" || kind === "audio") && need.subject.kind === "revision" && need.subject.artifactId !== definition(need.stageId).artifacts.primary;
+      const isCutProgram = need.subject.kind === "revision" && (
+        (work.subject?.kind === "gate" && need.stageId === "continuity" && need.subject.artifactId === "cut-proxy")
+        || (need.stageId === "sound-edit" && need.subject.artifactId === "sound-edit")
+      );
+      const isItem = !isCutProgram && (kind === "video" || kind === "audio") && need.subject.kind === "revision" && need.subject.artifactId !== definition(need.stageId).artifacts.primary;
       const subjectRef = need.subject.kind === "revision" ? need.subject : null;
       const itemMatches = isItem && subjectRef ? loadedItems?.entries.filter((entry) => entry.source.artifactId === subjectRef.artifactId && entry.source.revision === subjectRef.revision && entry.source.digest === subjectRef.digest) ?? [] : [];
       if (isItem && (itemMatches.length !== 1 || !loadedItems)) return held(STUDIO_AGENT_REVIEW_NOT_READY, review.version);
       const item = isItem ? itemMatches[0]! : null;
       if (work.executor === "assistant" && (kind === "video" || kind === "audio")) {
-        const copySelection = item ? { role: "item" as const, track: item.track, id: item.id, index: loadedItems!.ref.digest } : { role: "proxy" as const, key: outputs.proxies.some((p) => p.key === "GRADED") ? "GRADED" as const : "DEFAULT_MEDIA" as const };
+        const copySelection = item ? { role: "item" as const, track: item.track, id: item.id, index: loadedItems!.ref.digest } : {
+          role: "proxy" as const, key: kind === "audio" && outputs.proxies.some((p) => p.key === "AUDIO") ? "AUDIO" as const
+            : outputs.proxies.some((p) => p.key === "GRADED") ? "GRADED" as const : "DEFAULT_MEDIA" as const,
+        };
         const copy = studioReviewRenditionFile(outputs, copySelection, loadedItems);
         if (!copy || copy.mediaType !== `${kind}/mp4`) return held(STUDIO_AGENT_REVIEW_NOT_READY, review.version);
         if (kind === "audio" && copy.bytes <= REVIEW_WHOLE_AUDIO_MAX_BYTES) {
@@ -704,7 +713,8 @@ export async function assembleAgentContext(rt: StudioRuntime, address: StudioAdd
         selection = { role: "item", track: item.track, id: item.id, index: loadedItems!.ref.digest };
         file = studioReviewRenditionFile(outputs, selection, loadedItems);
       } else {
-        const key = outputs.proxies.some((item) => item.key === "GRADED") ? "GRADED" : "DEFAULT_MEDIA";
+        const key = kind === "audio" && outputs.proxies.some((item) => item.key === "AUDIO") ? "AUDIO"
+          : outputs.proxies.some((item) => item.key === "GRADED") ? "GRADED" : "DEFAULT_MEDIA";
         selection = { role: "proxy", key };
         const found = outputs.proxies.filter((item) => item.key === key && item.mediaType === `${kind}/mp4`);
         file = found.length === 1 ? found[0]! : null;

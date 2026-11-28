@@ -32,7 +32,7 @@ describe("program worker archive", () => {
       expect(archive?.mediaType).toBe("application/zip");
       const verified = await verifyTimelineArchive(archive!.path);
       expect(verified.valid).toBe(true);
-      expect(verified.contentDigest).toBe(input.digest);
+      expect(verified.contentDigest === input.digest).toBe(true);
       expect(verified.mediaCount).toBe(1);
     } finally { await result.release(); }
   }, 120_000);

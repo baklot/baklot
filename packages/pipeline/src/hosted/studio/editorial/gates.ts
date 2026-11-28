@@ -1,11 +1,14 @@
 import { randomUUID } from "node:crypto";
-import { ProductionRepository, StateConflict } from "../../production-state.ts";
-import { CUT_UNIT, type StudioRuntime } from "../contract.ts";
+import { hostedActionId } from "../../controller.ts";
+import { hostedActionPath, ProductionRepository, StateConflict, type Action } from "../../production-state.ts";
+import { CUT_UNIT, studioDigest, type StudioRuntime } from "../contract.ts";
 import { enqueueStudioGateAction, readStudioProductionView, StudioControllerRefused } from "../controller.ts";
 import type { StudioAddress } from "../controller-core.ts";
 import { studioArtifactCurrency } from "../graph.ts";
 import { runStudioGate } from "../loop.ts";
 import { STUDIO_GATE_RELEASE } from "../release-data.ts";
+import { readStageBinding, readStageCalls, stageCallState } from "../stage-calls.ts";
+import { loadStudioStageRegistry } from "../stage-registry.ts";
 import { assertStudioWorkActive } from "../resume-hold.ts";
 import { readFinishedEvidence } from "./evidence.ts";
 
@@ -21,7 +24,7 @@ export async function advanceCutGates(rt: StudioRuntime, address: StudioAddress,
     setTimeout(resolve, ms);
     return promise;
   });
-  const optionsForGate = { release, clock: rt.clock, maxClockSkewMs: rt.maxClockSkewMs, expectedEpoch: epoch };
+  const optionsForGate = { release, ...(rt.clock === undefined ? {} : { clock: rt.clock }), maxClockSkewMs: rt.maxClockSkewMs, expectedEpoch: epoch };
   for (const [gate, authority] of [["cut_lock", "instrument"], ["assembly", "instrument"], ["cut_lock", "agent"]] as const) {
     for (let attempt = 0; attempt < ATTEMPTS; attempt++) {
       await assertStudioWorkActive(rt.db, address, epoch);
@@ -31,7 +34,13 @@ export async function advanceCutGates(rt: StudioRuntime, address: StudioAddress,
       const policy = view.state.policy.gates.find((entry) => entry.unitKind === "cut" && entry.gate === gate && entry.authorities.includes(authority));
       if (!policy) break;
       try {
-        const enqueued = await enqueueStudioGateAction(rt.db, address, { unit: CUT_UNIT, gate, authority, ...(authority === "instrument" ? { cost: "free" as const } : {}) }, optionsForGate);
+        const evaluated = view.evaluation?.units.find((item) => item.unit.id === CUT_UNIT.id);
+        const binding = authority === "instrument" ? evaluated?.instrumentBindings[gate]?.free : evaluated?.authorityBindings[gate]?.agent;
+        const actionId = binding === undefined ? null : hostedActionId(address.productionId, `gate/${CUT_UNIT.id}/${gate}/${authority}`, studioDigest(binding));
+        const existing = actionId === null ? null : await rt.db.get<Action>(hostedActionPath(address.accountId, actionId));
+        const enqueued = existing === null
+          ? await enqueueStudioGateAction(rt.db, address, { unit: CUT_UNIT, gate, authority, ...(authority === "instrument" ? { cost: "free" as const } : {}) }, optionsForGate)
+          : { action: existing, production: view.production };
         if (authority === "instrument" && (enqueued.action.status === "pending" || enqueued.action.status === "running")) {
           const repository = new ProductionRepository(rt.db, address.accountId, { maxClockSkewMs: rt.maxClockSkewMs, ...(rt.clock ? { clock: rt.clock } : {}) });
           const lease = await repository.claim(address.productionId, enqueued.action.id, enqueued.production.revision, "studio-editorial", randomUUID(), rt.leaseMs, epoch);
@@ -41,6 +50,16 @@ export async function advanceCutGates(rt: StudioRuntime, address: StudioAddress,
             ...(editorialEvidence === undefined ? {} : { editorialEvidence }),
             release, clock: rt.clock, leaseMs: rt.leaseMs, maxClockSkewMs: rt.maxClockSkewMs, expectedEpoch: epoch,
           });
+        }
+        if (authority === "agent" && (enqueued.action.status === "pending" || enqueued.action.status === "running")) {
+          const registry = loadStudioStageRegistry();
+          const { advanceStudioStageReads } = await import("../after-act.ts");
+          for (const stageId of ["cut", "sound-edit"] as const) {
+            const binding = await readStageBinding(rt.db, address, registry.byId[stageId], release);
+            const call = stageCallState(await readStageCalls(rt.db, address, stageId), binding.binding.digest);
+            if (call?.call !== "accept" || call.version !== view.state.artifacts.get("edit-decision")?.revision) continue;
+            await advanceStudioStageReads(rt, address, { kind: "stage_call", stageId, callId: call.id }, epoch);
+          }
         }
         break;
       } catch (error) {

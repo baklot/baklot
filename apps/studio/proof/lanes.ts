@@ -19,9 +19,18 @@ export interface LaneStack {
   readonly providers: ProviderLaneFakes;
 }
 
+export type StudioLaneResult = readonly string[] | { readonly partial: true; readonly lines: readonly string[] };
+
 interface Lane {
   readonly name: string;
-  run(stack: LaneStack): Promise<readonly string[]>;
+  run(stack: LaneStack): Promise<StudioLaneResult>;
+}
+
+/** An opt-in partial run is visible, but cannot be mistaken for a completed proof. */
+export function laneMessages(name: string, result: StudioLaneResult): string[] {
+  const partial = "partial" in result;
+  const lines = partial ? result.lines : result;
+  return [...lines.map((line) => `STUDIO LANE ${name}: ${line}`), `STUDIO LANE ${name} ${partial ? "PARTIAL (not proof)" : "OK"}`];
 }
 
 // study-hold is not proven: its acceptance expects one storyboard study, but a direct request runs every study its plan names within one sweep. Opt-in: --lane study-hold selects it.
@@ -82,11 +91,10 @@ async function main(): Promise<void> {
       // The selected filename came from the discovered lane directory.
       const lane: Lane = await import(new URL(file, directory).href);
       if (typeof lane.name !== "string" || lane.name !== file.slice(0, -3) || typeof lane.run !== "function") throw new Error(`${file} does not export the matching lane name and run`);
-      const lines = await lane.run(stack);
+      const result = await lane.run(stack);
       const external = session.nonLoopbackRequests();
       if (external.length !== 0 || local.vendor.refused() !== 0) throw new Error(`lane proof made non-loopback requests: ${external.join(", ")}`);
-      for (const line of lines) console.log(`STUDIO LANE ${lane.name}: ${line}`);
-      console.log(`STUDIO LANE ${lane.name} OK`);
+      for (const line of laneMessages(lane.name, result)) console.log(line);
     }
   } finally {
     await session?.close().catch(() => undefined);

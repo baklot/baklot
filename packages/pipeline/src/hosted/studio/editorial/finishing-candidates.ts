@@ -5,6 +5,7 @@ import { validateEpisodeArc } from "../../../../../core/src/studio/documents/epi
 import { validateMix } from "../../../../../core/src/studio/documents/mix.ts";
 import { validatePictureTreatment } from "../../../../../core/src/studio/documents/picture-treatment.ts";
 import { validateTitles, type Titles } from "../../../../../core/src/studio/documents/titles.ts";
+import type { StudioAgentWorkRecord } from "../../../../../core/src/studio/agent-work.ts";
 import type { StudioPolicySnapshot } from "../../../../../core/src/studio/policy.ts";
 import { hostedProductionPath, type Json } from "../../production-state.ts";
 import { loadJsonValue } from "../../state-values.ts";
@@ -33,7 +34,6 @@ type CandidateInput = Parameters<NonNullable<StudioStageModule["checkCandidate"]
 export function finishingStatusPath(address: StudioAddress): string {
   return `${hostedProductionPath(address.accountId, address.productionId)}/editorialStatus/current`;
 }
-type AgentContext = NonNullable<StudioStageModule["agentContext"]>;
 type MakeResult = { readonly ok: true } | { readonly ok: false; readonly line: string; readonly links: readonly [] };
 const waitingLock = { ok: false, line: "This stage waits for the picture lock: the picture has to stop changing first.", links: [] } as const;
 
@@ -111,7 +111,9 @@ export async function finishingNames(rt: StudioRuntime, address: StudioAddress):
 }
 
 /** Extra instructions are grounded in the current documents and the measured render. */
-export const finishingAgentContext: AgentContext = async (rt, address, work) => {
+export async function finishingAgentContext(
+  rt: StudioRuntime, address: StudioAddress, work: StudioAgentWorkRecord,
+): Promise<{ readonly kind: string; readonly value: Json } | null> {
   const { view, decision } = await finishingLock(rt, address);
   const notes = work.notesStageId === null ? [] : (await readStageNotes(rt.db, address, work.notesStageId))
     .filter((record) => work.noteIds.includes(record.note.id)).map(({ note }) => ({ noteId: note.id, body: note.body, anchor: note.anchor }));
@@ -142,7 +144,7 @@ export const finishingAgentContext: AgentContext = async (rt, address, work) => 
     return { kind: "title-sheet", value: { names: await finishingNames(rt, address), frames: model.frames, shots, current: current.valid ? current.value : null, notes } as Json };
   }
   return null;
-};
+}
 
 function changedTitles(before: Titles, after: Titles, start: number, duration: number): boolean {
   const ids = new Set([...Object.keys(before.titles), ...Object.keys(after.titles)]);

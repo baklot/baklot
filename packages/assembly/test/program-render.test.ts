@@ -26,6 +26,27 @@ function measured(outcome: StudioProgramOutcome, id: string, key: string): numbe
 }
 
 describe("editorial renderer", () => {
+  test("a cut carries a decodable audio-only copy of its mixed program", async () => {
+    const dir = jobDirectory(), picture = join(dir, "picture.mp4"), voice = join(dir, "voice.wav");
+    flatTake(picture, 1, 90);
+    toneWav(voice, 1, 440, -12);
+    const inputs = [stage(dir, picture, "video/mp4"), stage(dir, voice, "audio/wav")];
+    const cut = plan({ frames: FPS,
+      picture: { items: [{ id: "a", input: inputs[0]!.digest, inFrame: 0, outFrame: FPS, grade: null }], joins: [], titles: [] },
+      sound: { placements: [{ id: "voice", kind: "voice", input: inputs[1]!.digest, sourceInFrame: 0, startFrame: 0,
+        durationInFrames: FPS, volume: 1, duckTo: 1, fadeInFrames: 0, fadeOutFrames: 0 }], silences: [], duckRampFrames: 1, stems: null, loudness: null },
+      inputs });
+    const result = await renderProgram(cut, { directory: dir, fonts: FONTS, run: runner, ffmpegVersion });
+    expect(result.outcome.detail).toBe("");
+    const audio = result.files.find((file) => file.name === "audio");
+    expect(audio?.mediaType).toBe("audio/mp4");
+    if (!audio) throw new Error("no audio rendition");
+    const probe = Bun.spawnSync(["ffprobe", "-v", "error", "-show_entries", "stream=codec_type,codec_name:format=duration", "-of", "json", audio.path], { stdout: "pipe", stderr: "pipe" });
+    expect(probe.exitCode).toBe(0);
+    const facts = JSON.parse(probe.stdout.toString()) as { streams: { codec_type: string; codec_name: string }[]; format: { duration: string } };
+    expect(facts.streams).toEqual([{ codec_name: "aac", codec_type: "audio" }]);
+    expect(Math.abs(Number(facts.format.duration) - 1)).toBeLessThan(0.05);
+  }, 120_000);
   test("a three-shot cut renders to the plan's frames, rate, size and codec, and shows each take's own frames", async () => {
     const dir = jobDirectory();
     const a = join(dir, "a.mp4"), b = join(dir, "b.mp4"), c = join(dir, "c.mp4");

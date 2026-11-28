@@ -66,12 +66,14 @@ describe("finishing render", () => {
     expect(result.outcome.status).toBe("ok");
     const frames = result.outcome.measurements.find((entry) => entry.id === "frames");
     const probe = result.outcome.measurements.find((entry) => entry.id === "probe");
-    expect(frames?.command).toBe("l-edit-probe");
-    expect(probe?.command).toBe("l-edit-probe");
-    expect(frames?.input).toBe(result.files.find((file) => file.name === "program")?.digest);
+    const program = result.files.find((file) => file.name === "program");
+    if (!frames || !probe || !program) throw new Error("the renderer did not record both ffprobe measurements and the program");
+    expect(frames.command).toBe("l-edit-probe");
+    expect(probe.command).toBe("l-edit-probe");
+    expect(frames.input).toBe(program.digest);
     expect(probe?.input).toBe(source.digest);
-    expect(resolved).toContainEqual(frames?.argv);
-    expect(resolved).toContainEqual(probe?.argv);
+    expect(resolved).toContainEqual(frames.argv);
+    expect(resolved).toContainEqual(probe.argv);
     expect(frames?.values).toMatchObject({ frames: FPS, fps: FPS, width: W, height: H });
   }, 120_000);
   test("measures each populated stem with the declared sound and loudness commands", async () => {
@@ -118,7 +120,10 @@ describe("finishing render", () => {
     const inputs = [stage(dir, take, "video/mp4")];
     const plan: StudioProgramPlan = { schemaVersion: 1, kind: "finished", profile: "finished-v1", fps: FPS, width: W, height: H, frames: FPS,
       picture: { items: [{ id: "s1", input: inputs[0]!.digest, inFrame: 0, outFrame: FPS, grade: noGrade }], joins: [],
-        titles: [{ id: "title", text: "The title", placement: "center", face: "sans", size: "title", fromFrame: 0, toFrame: FPS }] },
+        titles: [
+          { id: "title", text: "The title", placement: "center", face: "sans", size: "title", fromFrame: 0, toFrame: FPS / 2 },
+          { id: "credit", text: "The credit", placement: "center", face: "serif", size: "title", fromFrame: FPS / 2, toFrame: FPS },
+        ] },
       sound: null, textFree: true, measure: { ...measure, levels: true }, archive: null, inputs };
     const result = await renderProgram(plan, { directory: dir, fonts, ffmpegVersion: "test", run: runner });
     expect(result.outcome.detail).toBe("");
@@ -126,6 +131,11 @@ describe("finishing render", () => {
     expect(result.files.some((file) => file.name === "text-free")).toBe(true);
     expect(result.outcome.measurements.some((item) => item.id === "levels")).toBe(true);
     const graded = result.files.find((file) => file.name === "text-free")!;
+    const titled = result.files.find((file) => file.name === "program")!;
+    const textFrames = centreLuma(titled.path, [0, FPS / 2]);
+    const cleanFrames = centreLuma(graded.path, [0, FPS / 2]);
+    expect(Math.abs(textFrames[0]! - cleanFrames[0]!)).toBeGreaterThan(1);
+    expect(Math.abs(textFrames[1]! - cleanFrames[1]!)).toBeGreaterThan(1);
     expect(centreLuma(graded.path, [0])[0]!).toBeGreaterThan(90);
   }, 120_000);
 
@@ -156,7 +166,7 @@ describe("finishing render", () => {
     expect(archive?.mediaType).toBe("application/zip");
     const verified = await verifyTimelineArchive(archive!.path);
     expect(verified.valid).toBe(true);
-    expect(verified.contentDigest).toBe(timelineInput.digest);
+    expect(verified.contentDigest === timelineInput.digest).toBe(true);
     expect(verified.mediaCount).toBe(3);
   }, 120_000);
 });

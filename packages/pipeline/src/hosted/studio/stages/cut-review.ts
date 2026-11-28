@@ -47,7 +47,7 @@ export const decision: StudioStageDecisionHandler = {
   async record(rt, address, input, options) {
     const readiness = await cutLockReadiness(rt, address, input.person, { release: rt.release ?? STUDIO_GATE_RELEASE, agentGrants: [] });
     if (!readiness.ready) throw new StudioStageCallRefused("not_ready", readiness.why ?? "The cut is not ready.");
-    const prepareWrites: StudioDecisionWritePreparation = Object.assign(async (reader, decisions) => {
+    const prepareWrites: StudioDecisionWritePreparation = Object.assign(async (reader: Parameters<StudioDecisionWritePreparation>[0], decisions: Parameters<StudioDecisionWritePreparation>[1]) => {
       const [cut, sound] = await Promise.all([readStageAgentState(reader, address, "cut"), readStageAgentState(reader, address, "sound-edit")]);
       if (cut.candidate?.state === "current" || sound.candidate?.state === "current") throw new StudioStageCallRefused("not_ready", "A new version is waiting for a call.");
       return options.prepareWrites ? options.prepareWrites(reader, decisions) : [];

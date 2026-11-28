@@ -90,7 +90,7 @@ export async function seedEditorialProduction(stack: LaneStack, fixture: Editori
     return stored.digest;
   };
   const seeded = await seedF3(db, {
-    clock, ownerAccountId: accountId,
+    clock, ownerAccountId: accountId, editorialPolicy: true,
     custom: {
       address, documents: editorialDocuments(), shotIds: EDITORIAL_SHOT_IDS, cueIds: EDITORIAL_LINE_IDS, soundId: "sound/s1/1",
       mediaDigest: async (artifactId) => audio[artifactId] === undefined ? null : put(audio[artifactId]!, "audio"),

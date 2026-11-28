@@ -15,6 +15,18 @@ import type { StudioAddress } from "../controller-core.ts";
 import { itemStarts } from "../edit-decision.ts";
 import { readMediaFacts } from "./facts.ts";
 
+/** Speakers attached to authored voice lines, without re-resolving their timing. */
+export function cutVoiceSpeakers(plan: ProductionPlanV3 | null): ReadonlyMap<string, string> {
+  const speakers = new Map<string, string>();
+  if (plan === null) return speakers;
+  for (const cue of plan.narration) if (cue.speakerId) speakers.set(cue.id, cue.speakerId);
+  for (const shot of plan.shots) {
+    const audio = shot.performance?.audio;
+    if (audio && "dialogue" in audio) for (const line of audio.dialogue) speakers.set(line.id, line.speakerId);
+  }
+  return speakers;
+}
+
 export type StudioCutTrack = "V1" | "A1" | "A2" | "A3" | "A4";
 export interface StudioCutSource {
   readonly artifactId: string;
