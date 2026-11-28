@@ -37,7 +37,15 @@ export interface StudioLoopAnswer {
   readonly take: { readonly artifactId: string; readonly revision: number; readonly digest: string };
   readonly outcome: "claimed" | "published" | "refused";
   readonly line: string;
+  /** The worker that holds the claim, and when its lease ends. A claim past its lease may be taken over; only its owner completes it. */
+  readonly owner: string;
+  readonly expiresAtMs: number;
 }
+
+/** How long a worker may hold a claim: the render and its measurement take seconds, and a Resume after a lost epoch finds the claim expired. */
+export const STUDIO_LOOP_CLAIM_LEASE_MS = 120_000;
+
+export type StudioLoopKey = Omit<StudioLoopAnswer, "outcome" | "line" | "owner" | "expiresAtMs">;
 
 export function studioLoopAnswerPath(address: StudioAddress, candidateId: string, shotId: string, takeDigest: string): string {
   return `${hostedProductionPath(address.accountId, address.productionId)}/loopAnswers/${studioDigest({ candidateId, shotId, takeDigest }).slice("sha256:".length)}`;
@@ -46,40 +54,50 @@ export function studioLoopAnswerPath(address: StudioAddress, candidateId: string
 export async function readStudioLoopAnswer(db: Pick<StateDatabase, "get">, address: StudioAddress, candidateId: string, shotId: string, takeDigest: string): Promise<StudioLoopAnswer | null> {
   const raw = await db.get<StudioLoopAnswer>(studioLoopAnswerPath(address, candidateId, shotId, takeDigest));
   if (raw === null) return null;
-  if (raw.format !== STUDIO_LOOP_ANSWER_FORMAT || raw.candidateId !== candidateId || raw.shotId !== shotId || (raw.outcome !== "claimed" && raw.outcome !== "published" && raw.outcome !== "refused")) throw new StateConflict("invalid loop answer");
+  if (raw.format !== STUDIO_LOOP_ANSWER_FORMAT || raw.candidateId !== candidateId || raw.shotId !== shotId || (raw.outcome !== "claimed" && raw.outcome !== "published" && raw.outcome !== "refused") || typeof raw.owner !== "string" || !Number.isSafeInteger(raw.expiresAtMs)) throw new StateConflict("invalid loop answer");
   return raw;
 }
 
+const nowOf = (rt: StudioRuntime): number => (rt.clock ?? Date.now)();
+
 /**
- * Claims a request's loop of a take before it is rendered: one worker creates the record under the work fence, and any other delivery of
- * the same request finds it and renders nothing. False when it was already claimed or answered. A claim is released only if the make fails
- * for a reason that is not an answer (the store, the tool), so a later delivery may try again.
+ * Claims a request's loop of a take before it is rendered, under the work fence: one worker creates the record with a lease, and any other
+ * delivery of the same request finds a live claim and renders nothing. A claim past its lease (its worker exited, or lost its epoch before it
+ * could finish) is taken over by the next delivery. Returns the owner token to complete with, or null when the request is answered or held by a live claim.
  */
-export async function claimStudioLoopRequest(rt: StudioRuntime, address: StudioAddress, epoch: string | null, answer: Omit<StudioLoopAnswer, "outcome" | "line">): Promise<boolean> {
+export async function claimStudioLoopRequest(rt: StudioRuntime, address: StudioAddress, epoch: string | null, key: StudioLoopKey): Promise<string | null> {
+  const owner = `loop_${randomBytes(12).toString("hex")}`;
   return rt.db.transaction(async (tx) => {
     await assertStudioWorkActive(tx, address, epoch);
-    const path = studioLoopAnswerPath(address, answer.candidateId, answer.shotId, answer.take.digest);
-    if ((await tx.get(path)) !== null) return false;
-    tx.create(path, { ...answer, outcome: "claimed", line: "" } satisfies StudioLoopAnswer);
+    const path = studioLoopAnswerPath(address, key.candidateId, key.shotId, key.take.digest);
+    const stored = await tx.get<StudioLoopAnswer>(path);
+    const now = nowOf(rt);
+    if (stored !== null && (stored.outcome !== "claimed" || stored.expiresAtMs > now)) return null;
+    const claim: StudioLoopAnswer = { ...key, outcome: "claimed", line: "", owner, expiresAtMs: now + STUDIO_LOOP_CLAIM_LEASE_MS };
+    if (stored === null) tx.create(path, claim); else tx.set(path, claim);
+    return owner;
+  });
+}
+
+/** Records what became of a request's loop, only if the claim is still this worker's. A worker whose lease was taken over writes nothing. */
+export async function recordStudioLoopAnswer(rt: StudioRuntime, address: StudioAddress, epoch: string | null, key: StudioLoopKey, owner: string, result: { readonly outcome: "published" | "refused"; readonly line: string }): Promise<boolean> {
+  return rt.db.transaction(async (tx) => {
+    await assertStudioWorkActive(tx, address, epoch);
+    const path = studioLoopAnswerPath(address, key.candidateId, key.shotId, key.take.digest);
+    const stored = await tx.get<StudioLoopAnswer>(path);
+    if (stored === null || stored.outcome !== "claimed" || stored.owner !== owner) return false;
+    tx.set(path, { ...key, outcome: result.outcome, line: result.line, owner, expiresAtMs: stored.expiresAtMs } satisfies StudioLoopAnswer);
     return true;
   });
 }
 
-/** Records what became of a claimed request's loop. */
-export async function recordStudioLoopAnswer(rt: StudioRuntime, address: StudioAddress, epoch: string | null, answer: StudioLoopAnswer): Promise<void> {
+/** Lets a later delivery try again at once after a make that failed without an answer, if the claim is still this worker's. */
+export async function releaseStudioLoopClaim(rt: StudioRuntime, address: StudioAddress, epoch: string | null, key: StudioLoopKey, owner: string): Promise<void> {
   await rt.db.transaction(async (tx) => {
     await assertStudioWorkActive(tx, address, epoch);
-    tx.set(studioLoopAnswerPath(address, answer.candidateId, answer.shotId, answer.take.digest), answer);
-  });
-}
-
-/** Lets a later delivery try again after a make that failed without an answer. */
-export async function releaseStudioLoopClaim(rt: StudioRuntime, address: StudioAddress, epoch: string | null, answer: Omit<StudioLoopAnswer, "outcome" | "line">): Promise<void> {
-  await rt.db.transaction(async (tx) => {
-    await assertStudioWorkActive(tx, address, epoch);
-    const path = studioLoopAnswerPath(address, answer.candidateId, answer.shotId, answer.take.digest);
+    const path = studioLoopAnswerPath(address, key.candidateId, key.shotId, key.take.digest);
     const stored = await tx.get<StudioLoopAnswer>(path);
-    if (stored?.outcome === "claimed") tx.delete(path);
+    if (stored?.outcome === "claimed" && stored.owner === owner) tx.delete(path);
   });
 }
 

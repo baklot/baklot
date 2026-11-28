@@ -5,7 +5,7 @@ import { readStudioProductionView } from "../../src/hosted/studio/controller.ts"
 import { graphStateOf } from "../../src/hosted/studio/evaluation.ts";
 import { studioCandidate } from "../../src/hosted/studio/evaluation.ts";
 import { studioArtifactInputDigest } from "../../src/hosted/studio/graph.ts";
-import { studioLipSyncOwedShots } from "../../src/hosted/studio/production-audio-read.ts";
+import { studioLipSyncSpeakingShots } from "../../src/hosted/studio/production-audio-read.ts";
 import { STUDIO_LIPSYNC_NO_PRICE, STUDIO_LIPSYNC_UNMEASURED, STUDIO_LIPSYNC_WAITS_FOR_CHECKS, readStudioLipSyncNeeds, stepStudioLipSync } from "../../src/hosted/studio/production-lipsync.ts";
 import { studioLipSyncInputDigest } from "../../src/hosted/studio/production-lipsync-binding.ts";
 import { readStudioProductionRead, type StudioProductionRead } from "../../src/hosted/studio/production-read.ts";
@@ -121,12 +121,13 @@ describe("P5: a take with a voice is not offered for approval until its speech h
     expect(studioTakeRoundReady(["SH02"], waiting)).toEqual([]);
   });
 
-  test("the lip syncs a call leaves owed are the speaking shots whose take does not carry the voice yet", async () => {
+  test("the shots whose person speaks a recorded line are those a lip sync is owed for, whether the take there now was synced or not", async () => {
     const unjoined = await readOf({ joined: false, named: "voice", checked: true });
-    expect(studioLipSyncOwedShots(unjoined.read)).toEqual(["SH02"]);
+    expect(studioLipSyncSpeakingShots(unjoined.read)).toEqual(["SH02"]);
     const joined = await readOf({ joined: true, named: "voice", checked: true });
-    expect(studioLipSyncOwedShots(joined.read)).toEqual([]);
+    expect(studioLipSyncSpeakingShots(joined.read)).toEqual(["SH02"]);
   });
+
 
   test("a shot that speaks no recorded line is offered as before", async () => {
     const { world, read } = await readOf({ joined: false, named: "voice", checked: true });
@@ -228,8 +229,16 @@ describe("P5: a lip sync is held unless a call's confirmed price and the speaker
     // A note about to be sent, pinned to SH02, which no call has recorded yet.
     await world_note(unjoined.world, "takes", "SH02");
     expect(await studioLipSyncCallItems(ctx, "takes", "send_back", unjoined.read)).toEqual([{ stageId: "takes", operationClass: "lip-sync", quantity: 1, attempts: 1 }]);
-    // Accept of Sources prices every owed shot; Takes' Accept prices none.
-    expect(await studioLipSyncCallItems(ctx, "sources", "accept", unjoined.read)).toHaveLength(1);
+    // An Accept of Takes starts no lip sync; the Sources decision's own is priced through the front door (production-lipsync-routes.test.ts).
     expect(await studioLipSyncCallItems(ctx, "takes", "accept", unjoined.read)).toEqual([]);
   });
+
+  test("a noted shot whose take was already synced is priced too: its replacement take has no voice joined", async () => {
+    const synced = await readOf({ joined: true, named: "voice", checked: true });
+    const ctx = { rt: synced.world.rt, address: ADDRESS, reads: { release: synced.world.release, agentGrants: [] } };
+    await world_note(synced.world, "takes", "SH02");
+    expect(await studioLipSyncCallItems(ctx, "takes", "send_back", synced.read)).toEqual([{ stageId: "takes", operationClass: "lip-sync", quantity: 1, attempts: 1 }]);
+    expect(await studioLipSyncCallItems(ctx, "shot-review", "send_back", synced.read)).toEqual([]);
+  });
+
 });

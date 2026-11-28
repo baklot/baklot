@@ -237,25 +237,6 @@ export async function studioAudioFrontStep(
   return { attempt: unit.nextAttempt + 50, step: { kind: "failed", detail: "Every attempt of this step has been used.", at: 0 } };
 }
 
-/**
- * The shots whose person speaks a line the studio records, and whose current take does not carry that voice yet: the shots a lip sync is
- * still owed for. Reads only the production, so a call's price line can name it before anything is made.
- */
-export function studioLipSyncOwedShots(read: StudioProductionRead): readonly string[] {
-  const voice = studioAudioUnitsOf(read.view.state, "voice");
-  if (voice.kind !== "ready") return [];
-  const owed: string[] = [];
-  for (const item of read.shots) {
-    const audio = item.shot.performance.audio;
-    if (item.shot.performance.characters.kind !== "present" || audio.mode !== "audio_conditioned_performance") continue;
-    const lineIds = [...(item.shot.narrationCueId === null ? [] : [item.shot.narrationCueId]), ...("dialogue" in audio ? audio.dialogue.map((line) => line.id) : [])];
-    if (!voice.units.some((unit) => lineIds.some((id) => unit.key === `line/${id}`))) continue;
-    const take = item.take.ok ? read.view.state.artifacts.get(item.take.artifactId) : undefined;
-    if (take?.joined === undefined) owed.push(item.shot.id);
-  }
-  return owed;
-}
-
 export const STUDIO_AUDIO_NO_PRICE = "No price was confirmed for this make. Set a spending limit, then accept or send back again so the price is shown first.";
 
 /** The decisions of a production's review, as budget resolution reads them. */
@@ -299,4 +280,19 @@ export async function studioAudioConfirmedBudget(db: StudioReader, address: Stud
     if (accept !== undefined) acts.push({ budgetId: studioCallBudgetId("stage_call", accept.id), at: accept.createdAt });
   }
   return studioNewestFiniteBudget(db, address, acts);
+}
+
+/**
+ * The shots whose person speaks a line the studio records: each one's take is joined to that line's voice, whether the take there now was
+ * made before or is the replacement a Send back asks for. Reads only the production, so a call's price can name it before anything is made.
+ */
+export function studioLipSyncSpeakingShots(read: StudioProductionRead): readonly string[] {
+  const voice = studioAudioUnitsOf(read.view.state, "voice");
+  if (voice.kind !== "ready") return [];
+  return read.shots.filter((item) => {
+    const audio = item.shot.performance.audio;
+    if (item.shot.performance.characters.kind !== "present" || audio.mode !== "audio_conditioned_performance") return false;
+    const lineIds = [...(item.shot.narrationCueId === null ? [] : [item.shot.narrationCueId]), ...("dialogue" in audio ? audio.dialogue.map((line) => line.id) : [])];
+    return voice.units.some((unit) => lineIds.some((id) => unit.key === `line/${id}`));
+  }).map((item) => item.shot.id);
 }

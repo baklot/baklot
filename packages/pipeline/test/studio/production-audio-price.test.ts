@@ -192,6 +192,8 @@ describe("P5: only a finite confirmed ceiling authorizes paid audio", () => {
   });
 });
 
+// The screening is decided by a screener through the review engine, not by the owner's passkey route, so the price it confirmed is recorded here
+// as the front door records it (the fixture does); the Sources decision, which the owner takes through the front door, is proven in production-lipsync-routes.test.ts.
 describe("P5: the screening decision's price pays for the music it unlocks", () => {
   test("a price shown at the Screening decision covers the cue work, and the driver draws on that decision's budget, never an older call's", async () => {
     const world = await priced();

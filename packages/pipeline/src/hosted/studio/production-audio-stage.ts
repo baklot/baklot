@@ -10,7 +10,7 @@ import type { StudioAddress } from "./controller-core.ts";
 import { validateCast } from "../../../../core/src/studio/documents/cast.ts";
 import { studioProductionSpeechDraft, studioProductionVoiceLines, studioUnsupportedVoiceSettings } from "./production-audio.ts";
 import type { StudioBindingState } from "./contract.ts";
-import { STUDIO_AUDIO_STAGES, STUDIO_KEPT_CUE, STUDIO_KEPT_LINE, studioAudioAnchorUnit, studioAudioConfirmedBudget, studioAudioFrontStep, studioAudioScratchOf, studioLipSyncOwedShots, studioAudioUnitsOf, type StudioAudioStage, type StudioAudioUnit } from "./production-audio-read.ts";
+import { STUDIO_AUDIO_STAGES, STUDIO_KEPT_CUE, STUDIO_KEPT_LINE, studioAudioAnchorUnit, studioAudioConfirmedBudget, studioAudioFrontStep, studioAudioScratchOf, studioLipSyncSpeakingShots, studioAudioUnitsOf, type StudioAudioStage, type StudioAudioUnit } from "./production-audio-read.ts";
 import { UNKNOWN_MAKER } from "./production-stage-support.ts";
 import { StudioReelUnavailable, studioReelPlan, studioReelReviewSource } from "./reels.ts";
 import { studioPlayerMade, type StudioReviewRuntime } from "./review-media.ts";
@@ -21,7 +21,7 @@ import { measurementReason } from "./check-words.ts";
 import { readStudioProductionView } from "./controller.ts";
 import { loadStudioStageRegistry } from "./stage-registry.ts";
 import { readStudioProductionRead, type StudioProductionRead } from "./production-read.ts";
-import { notedShotsOf } from "./production-stage-support.ts";
+import { notedShotsOf, openStillRoundOf } from "./production-stage-support.ts";
 import { readStudioProductionChecks, type StudioShotCheck } from "./production-checks.ts";
 
 const TRACK: Readonly<Record<StudioAudioStage, { readonly id: string; readonly title: string }>> = {
@@ -160,16 +160,22 @@ export async function studioAudioStartItems(ctx: AudioCallContext, stage: Studio
  */
 export async function studioLipSyncCallItems(ctx: AudioCallContext, stageId: "sources" | "takes" | "shot-review", call: "accept" | "send_back", given?: StudioProductionRead): Promise<readonly StudioStartsItem[]> {
   const read = given ?? await readStudioProductionRead(ctx.rt, ctx.address, ctx.reads);
-  const owed = studioLipSyncOwedShots(read);
-  if (owed.length === 0) return [];
-  let shots = owed;
-  if (call === "send_back") {
-    if (stageId === "sources") return [];
-    // The notes about to be sent: the open ones, which the call will record, not those of a Send back recorded before.
-    const pending = await notedShotsOf(ctx, stageId);
-    shots = owed.filter((id) => pending.has(id));
-  } else if (stageId !== "sources") return [];
-  return shots.map((): StudioStartsItem => ({ stageId: "takes", operationClass: "lip-sync", quantity: 1, attempts: 1 }));
+  const speaking = studioLipSyncSpeakingShots(read);
+  if (speaking.length === 0) return [];
+  const pending = await notedShotsOf(ctx, stageId);
+  let shots: readonly string[] = [];
+  if (stageId === "sources") {
+    // The round approves the shots its vector approves (studioStillVector): all of them on an Accept, the unnoted ones on a Send back. Their
+    // takes are made and joined to the voice under the price this decision confirms, so that is the set priced.
+    const round = openStillRoundOf(read.view.review);
+    if (round === null) return [];
+    if (call === "accept") shots = round.shotIds.some((id) => pending.has(id)) ? [] : round.shotIds;
+    else shots = pending.size === 0 ? [] : round.shotIds.filter((id) => !pending.has(id));
+  } else if (call === "send_back") {
+    // The take a noted shot is sent back for is replaced by a new one, which has no voice joined whatever the old one had.
+    shots = [...pending.keys()];
+  }
+  return speaking.filter((id) => shots.includes(id)).map((): StudioStartsItem => ({ stageId: "takes", operationClass: "lip-sync", quantity: 1, attempts: 1 }));
 }
 
 /**

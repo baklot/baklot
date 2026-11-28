@@ -398,22 +398,24 @@ async function stepLoops(ctx: Context, read: StudioProductionRead): Promise<bool
     const source = item?.take.ok === true ? read.view.state.artifacts.get(item.take.artifactId) : undefined;
     // The request's loop of this take was answered once: the answer stands, and the request is not rendered and measured again.
     const answered = source === undefined ? null : await readStudioLoopAnswer(ctx.rt.db, ctx.address, ask.candidateId, shotId, source.digest);
-    if (answered !== null) {
+    if (answered !== null && answered.outcome !== "claimed") {
       if (answered.outcome === "refused") hold(ctx, shotUnit(shotId).id, "decision_required", answered.line);
       continue;
     }
     if (source === undefined) continue;
     const key = { format: STUDIO_LOOP_ANSWER_FORMAT, candidateId: ask.candidateId, shotId, take: { artifactId: source.artifactId, revision: source.revision, digest: source.digest } } as const;
-    // Claimed under the work fence before anything is rendered: a second worker handed the same request finds the claim and renders nothing.
-    if (!await claimStudioLoopRequest(ctx.rt, ctx.address, ctx.epoch, key)) continue;
+    // Claimed under the work fence, with a lease, before anything is rendered: a second worker handed the same request finds a live claim and
+    // renders nothing, and one that finds an expired claim (its worker exited or lost its epoch) takes it over.
+    const owner = await claimStudioLoopRequest(ctx.rt, ctx.address, ctx.epoch, key);
+    if (owner === null) continue;
     let made: Awaited<ReturnType<typeof publishStudioLoop>>;
     try {
       made = await publishStudioLoop(ctx.rt, ctx.address, read, shotId, ctx.epoch);
     } catch (error) {
-      await releaseStudioLoopClaim(ctx.rt, ctx.address, ctx.epoch, key);
+      await releaseStudioLoopClaim(ctx.rt, ctx.address, ctx.epoch, key, owner);
       throw error;
     }
-    await recordStudioLoopAnswer(ctx.rt, ctx.address, ctx.epoch, { ...key, outcome: made.kind === "published" ? "published" : "refused", line: made.kind === "published" ? made.artifactId : made.line });
+    await recordStudioLoopAnswer(ctx.rt, ctx.address, ctx.epoch, key, owner, { outcome: made.kind === "published" ? "published" : "refused", line: made.kind === "published" ? made.artifactId : made.line });
     if (made.kind === "refused") {
       hold(ctx, shotUnit(shotId).id, "decision_required", made.line);
       continue;

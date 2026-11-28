@@ -7,7 +7,8 @@ import type { OwnedArtifact } from "../../src/hosted/artifact-registry-v2.ts";
 import { agentCandidateHeadPath, agentCandidatePath } from "../../src/hosted/studio/agent-records.ts";
 import { readStudioArtifact } from "../../src/hosted/studio/artifact-store.ts";
 import type { StudioMediaRuntime } from "../../src/hosted/studio/media-ports.ts";
-import { STUDIO_LOOP_GUARANTEE, STUDIO_LOOP_SEAM_JUMPS } from "../../src/hosted/studio/production-loop.ts";
+import { claimStudioLoopRequest, readStudioLoopAnswer, recordStudioLoopAnswer, STUDIO_LOOP_ANSWER_FORMAT, STUDIO_LOOP_CLAIM_LEASE_MS, STUDIO_LOOP_GUARANTEE, STUDIO_LOOP_SEAM_JUMPS } from "../../src/hosted/studio/production-loop.ts";
+import { readStudioProductionView } from "../../src/hosted/studio/controller.ts";
 import { advanceStudioProduction } from "../../src/hosted/studio/production-work.ts";
 import { studioStageCallPath } from "../../src/hosted/studio/stage-calls.ts";
 import { ACCOUNT, ADDRESS, clock } from "./fixtures/produce-flow.ts";
@@ -130,6 +131,35 @@ describe("P7: the driver answers a request that a shot loops", () => {
     const loops = jobs.filter((job) => job.command === "ffmpeg/loop-palindrome");
     expect(loops).toHaveLength(1);
     expect((await readStudioArtifact(world.db, { ...ADDRESS, artifactId: "take/SH02/2" }))?.pointer.type).toBe("take");
+  }, 60_000);
+
+  test("a claim past its lease is taken over by the next delivery, and the first worker's late completion writes nothing", async () => {
+    const { rt, jobs, world } = await loopAsked(Array<number>(228).fill(4));
+    let now = clock();
+    const timed = { ...rt, clock: () => now };
+    const state = (await readStudioProductionView(world.db, ADDRESS, world.release)).state;
+    const source = state.artifacts.get("take/SH02/1")!;
+    const key = { format: STUDIO_LOOP_ANSWER_FORMAT, candidateId: CANDIDATE_ID, shotId: "SH02", take: { artifactId: source.artifactId, revision: source.revision, digest: source.digest } } as const;
+    const first = await claimStudioLoopRequest(timed, ADDRESS, null, key);
+    expect(first).not.toBeNull();
+    // A live claim is respected: the driver renders nothing for it.
+    await advanceStudioProduction(timed, ADDRESS, ACT, DEPS);
+    expect(jobs).toEqual([]);
+    expect(await claimStudioLoopRequest(timed, ADDRESS, null, key)).toBeNull();
+    // The worker exits. Past the lease the next delivery takes the claim over.
+    now += STUDIO_LOOP_CLAIM_LEASE_MS + 1;
+    const second = await claimStudioLoopRequest(timed, ADDRESS, null, key);
+    expect(second).not.toBeNull();
+    expect(second).not.toBe(first);
+    // The first worker comes back late: it no longer owns the claim and answers nothing.
+    expect(await recordStudioLoopAnswer(timed, ADDRESS, null, key, first!, { outcome: "published", line: "take/SH02/2" })).toBe(false);
+    expect((await readStudioLoopAnswer(world.db, ADDRESS, CANDIDATE_ID, "SH02", source.digest))?.owner).toBe(second!);
+    // The takeover's own lease runs out unfinished: a delivery then renders and publishes the loop.
+    now += STUDIO_LOOP_CLAIM_LEASE_MS + 1;
+    const stepped = await advanceStudioProduction(timed, ADDRESS, ACT, DEPS);
+    expect(stepped.opened).toContain("loop:SH02");
+    expect((await readStudioArtifact(world.db, { ...ADDRESS, artifactId: "take/SH02/2" }))?.pointer.type).toBe("take");
+    expect((await readStudioLoopAnswer(world.db, ADDRESS, CANDIDATE_ID, "SH02", source.digest))?.outcome).toBe("published");
   }, 60_000);
 
   test("a request that does not ask for a loop makes no loop", async () => {
