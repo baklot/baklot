@@ -1,6 +1,7 @@
 import type { StudioProductionFrameView, StudioStageView } from "./api.ts";
 import { h } from "./dom.ts";
 import { browserLiveEnv, coalescedRefresh, presenceWords, startLive, type LiveEvent, type LiveState, type LiveViewer } from "./live.ts";
+import { keptWordsWaiting } from "./player/mount.ts";
 
 /** What a stage page holds its live connection with. */
 export interface LivePage {
@@ -15,8 +16,39 @@ export interface LivePage {
   readonly baseline: string | null;
   readonly readFrame: () => Promise<StudioProductionFrameView>;
   readonly readView: () => Promise<StudioStageView>;
-  /** Draws the page again from fresh reads. */
-  readonly redraw: () => void;
+  /** Draws the page again from fresh reads. It settles when the page has been drawn (or the draw was dropped), so a refresh can wait on it. */
+  readonly redraw: () => Promise<void>;
+}
+
+/** What the page check asks of the page it holds, apart from the reads. */
+export interface PageCheckUi {
+  /** Whether a person has typed words into the stage page, which a redraw would take out. */
+  readonly typedWords: () => boolean;
+  /** Says the stage has a new version, beside the words being typed. */
+  readonly newVersion: (version: number | null) => void;
+}
+
+/**
+ * One look at whether the page still shows what the server says: reads the frame (and the stage when the change named it), and draws the
+ * page again only when something it shows changed and no words are being typed. It does not return until that redraw has settled: the
+ * refresh that runs it counts it as still reading, so a second redraw never starts while the first is drawing, and one that arrived in the
+ * meantime is read once after it.
+ */
+export async function checkPage(page: LivePage, frameJson: string, ui: PageCheckUi, viewNamed: boolean): Promise<void> {
+  if (page.signal.aborted) return;
+  try {
+    const [frame, view] = await Promise.all([page.readFrame(), viewNamed ? page.readView() : Promise.resolve(null)]);
+    if (page.signal.aborted) return;
+    const viewChanged = view !== null && view.viewDigest !== page.view.viewDigest;
+    if (!viewChanged && JSON.stringify(frame) === frameJson) return;
+    if (ui.typedWords()) {
+      if (viewChanged) ui.newVersion(view.version);
+      return;
+    }
+    await page.redraw();
+  } catch {
+    // A read that failed says nothing about the page: the connection says so when it is lost.
+  }
 }
 
 /** A page asks again for a change at most this often. */
@@ -86,22 +118,11 @@ export function holdLive(page: LivePage): void {
     if (kept !== null) kept.textContent = words;
     else (field.closest("form") ?? field).after(h("p", { class: "status-line live-new-version", role: "status" }, words));
   };
-  const check = async (viewNamed: boolean): Promise<void> => {
-    if (page.signal.aborted) return;
-    try {
-      const [frame, view] = await Promise.all([page.readFrame(), viewNamed ? page.readView() : Promise.resolve(null)]);
-      if (page.signal.aborted) return;
-      const viewChanged = view !== null && view.viewDigest !== page.view.viewDigest;
-      if (!viewChanged && JSON.stringify(frame) === frameJson) return;
-      if (typedField() !== null) {
-        if (viewChanged) newVersion(view.version);
-        return;
-      }
-      page.redraw();
-    } catch {
-      // A read that failed says nothing about the page: the connection says so when it is lost.
-    }
-  };
+  const check = (viewNamed: boolean): Promise<void> => checkPage(page, frameJson, {
+    // Words a refused pin kept count as typed until the player drawn for the reread has put them back: until then no field shows them.
+    typedWords: () => typedField() !== null || keptWordsWaiting(page.productionId, page.stageId),
+    newVersion,
+  }, viewNamed);
   // One read at a time and at most one in 500 ms; a change that arrives while a read runs queues one more after it, so none is lost.
   const refresh = coalescedRefresh({ read: check, gapMs: REREAD_MS, after: browserLiveEnv(page.csrfToken).after });
   const onChange = (event: LiveEvent): void => refresh.touch(event.stages === "all" || event.stages.includes(page.stageId));
