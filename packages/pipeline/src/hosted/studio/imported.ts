@@ -26,6 +26,7 @@ import type { StudioAddress } from "./controller-core.ts";
 import { isImportedState } from "./imported-kind.ts";
 import type { StudioMediaStore } from "./media-ports.ts";
 import { STUDIO_MEDIA_TYPES, studioMediaRef } from "./media-store.ts";
+import { bytesMatchMediaType } from "./imported-bytes.ts";
 import { importedRecordingHold } from "./imported-recordings.ts";
 import { parseStudioIndex, STUDIO_PRODUCTION_INDEX_FORMAT, studioIndexPath } from "./production-index.ts";
 import { isStudioProductionArchived } from "./production-listing.ts";
@@ -163,10 +164,13 @@ export interface ImportedWriteResult {
   readonly stages: number;
 }
 
+/** The most records one stage of an import holds: the bound of a stage head (imported-production.schema.json), which every reader enforces. */
+export const IMPORTED_STAGE_RECORD_LIMIT = 500;
+
 /** Whether the record's content or bytes are kept: a document's content always, a media file's bytes only when a store is given and keeps its type. */
 function keptOf(item: ImportedRecordInput, media: StudioMediaStore | null): boolean {
   if (item.kind === "document" && item.content !== null) return true;
-  return item.bytes !== null && media !== null && STUDIO_MEDIA_TYPES.some((type) => type === item.mediaType);
+  return item.bytes !== null && media !== null && STUDIO_MEDIA_TYPES.some((type) => type === item.mediaType) && bytesMatchMediaType(item.mediaType, item.bytes);
 }
 
 function mediaKindOf(kind: ImportedRecord["kind"]): "image" | "video" | "audio" | null {
@@ -216,6 +220,12 @@ export async function writeImportedProduction(db: StateDatabase, input: Imported
     held: input.records.filter((item) => keptOf(item, input.media)).length,
     stages: new Set(input.records.flatMap((item) => item.views.map((view) => view.stageId))).size,
   };
+  // A stage head lists at most IMPORTED_STAGE_RECORD_LIMIT records (the schema's bound, which readers enforce): an import that would exceed it is
+  // refused here, before any record, media file or head is written, so no index is ever committed that counts what a head cannot hold.
+  for (const stage of loadStudioStageRegistry().inPhaseOrder) {
+    const onStage = new Set(input.records.filter((item) => item.views.some((view) => view.stageId === stage.id)).map((item) => importedRecordIdOf(item.source, item.sha256))).size;
+    if (onStage > IMPORTED_STAGE_RECORD_LIMIT) throw new ImportedWriteRefused(`the stage ${stage.id} would hold ${onStage} records, and a stage holds at most ${IMPORTED_STAGE_RECORD_LIMIT}`);
+  }
   if (options.dryRun) return { productionId, outcome: "planned", ...counts };
   if (outcome === "unchanged") return { productionId, outcome, ...counts };
 
@@ -236,6 +246,9 @@ export async function writeImportedProduction(db: StateDatabase, input: Imported
     } else if (item.bytes !== null) {
       if (input.media === null || !STUDIO_MEDIA_TYPES.some((type) => type === item.mediaType)) {
         summary = `The studio does not keep files of this type (${item.mediaType}).`;
+      } else if (!bytesMatchMediaType(item.mediaType, item.bytes)) {
+        // The label is the earlier engine's; the bytes are what was exported. A file that is not what it says is named, never stored or served.
+        summary = `The studio does not keep this file: its bytes are not ${item.mediaType}.`;
       } else {
         const { media } = input;
         const bytes = item.bytes;
@@ -383,23 +396,29 @@ function bindingOf(stage: { readonly head: ImportedStageHead | null; readonly re
 }
 
 async function projectOnce(db: StateDatabase, address: StudioAddress, person: StudioPerson, timeZone: string): Promise<Projection> {
-  const production = await db.get<Production>(hostedProductionPath(address.accountId, address.productionId));
-  if (production === null || !isImportedState(production.state)) throw new StudioViewRefused("not_found", "studio production not found");
-  const state = validateImportedProductionState(production.state);
-  if (!state.valid) throw new StateValueIntegrityError("the imported production state is invalid");
-  const [storedTitle, storedIndex] = await Promise.all([
-    db.get<unknown>(studioTitlePath(address.accountId, address.productionId)), db.get<unknown>(importedIndexPath(address)),
-  ]);
-  if (storedTitle === null) throw new StateValueIntegrityError("the imported production has no title record");
-  const index = validateImportedIndex(storedIndex);
-  if (!index.valid) throw new StateValueIntegrityError("the imported production has no valid index");
+  // The production, its index and the heads the index counts are read in one transaction, so a publish committed between the reads cannot
+  // pair the previous index with a new head. Records are content-addressed and stay readable, so they and the calls are read after it.
   const registry = loadStudioStageRegistry();
-  const scope: StudioStageScope = { medium: state.value.medium, form: state.value.form, story: state.value.story, seriesId: null };
+  const snapshot = await db.transaction(async (tx) => {
+    const production = await tx.get<Production>(hostedProductionPath(address.accountId, address.productionId));
+    if (production === null || !isImportedState(production.state)) throw new StudioViewRefused("not_found", "studio production not found");
+    const checked = validateImportedProductionState(production.state);
+    if (!checked.valid) throw new StateValueIntegrityError("the imported production state is invalid");
+    const [storedTitle, storedIndex] = await Promise.all([tx.get<unknown>(studioTitlePath(address.accountId, address.productionId)), tx.get<unknown>(importedIndexPath(address))]);
+    if (storedTitle === null) throw new StateValueIntegrityError("the imported production has no title record");
+    const counted = validateImportedIndex(storedIndex);
+    if (!counted.valid) throw new StateValueIntegrityError("the imported production has no valid index");
+    const heads = new Map<StageId, ImportedStageHead | null>();
+    for (const base of registry.inPhaseOrder) heads.set(base.id, (counted.value.stages[base.id] ?? 0) === 0 ? null : await readStageHead(tx, address, base.id));
+    return { state: checked.value, storedTitle, index: counted.value, heads };
+  });
+  const { state, storedTitle, index, heads } = snapshot;
+  const scope: StudioStageScope = { medium: state.medium, form: state.form, story: state.story, seriesId: null };
   const stages = new Map<StageId, StageProjection>();
   await Promise.all(registry.inPhaseOrder.map(async (base) => {
     const { definition, notApplicable } = effectiveStageDefinition(registry, base.id, scope);
-    const counted = index.value.stages[base.id] ?? 0;
-    const head = counted === 0 ? null : await readStageHead(db, address, base.id);
+    const counted = index.stages[base.id] ?? 0;
+    const head = heads.get(base.id) ?? null;
     if (counted > 0 && (head === null || head.recordIds.length !== counted)) throw new StateValueIntegrityError(`the imported stage ${base.id} disagrees with its index`);
     const records = head === null ? [] : await Promise.all(head.recordIds.map((id) => readRecord(db, address, id)));
     for (const record of records) if (!record.stages.includes(base.id)) throw new StateValueIntegrityError(`the imported record ${record.recordId} is not on ${base.id}`);
@@ -412,7 +431,7 @@ async function projectOnce(db: StateDatabase, address: StudioAddress, person: St
       status: statusOf({ notApplicable, records, current, person, timeZone }),
     });
   }));
-  return { state: state.value, title: parseStudioTitle(storedTitle), index: index.value, registry, scope, stages };
+  return { state, title: parseStudioTitle(storedTitle), index, registry, scope, stages };
 }
 
 /**

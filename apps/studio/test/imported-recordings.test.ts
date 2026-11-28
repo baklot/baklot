@@ -32,8 +32,10 @@ let productionId = "";
 
 const bytesOf = (text: string): Uint8Array => new TextEncoder().encode(text);
 const shaOf = (bytes: Uint8Array): string => createHash("sha256").update(bytes).digest("hex");
-const picture = bytesOf("not really a png, but kept as one");
-const sound = bytesOf("not really a wav, but kept as one");
+const picture = new Uint8Array([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, ...bytesOf("a png, but kept as one")]);
+const sound = new Uint8Array([...bytesOf("RIFF"), 0, 0, 0, 0, ...bytesOf("WAVE"), ...bytesOf("a wav, but kept as one")]);
+// An MP4 container under an image label: what an unchecked sidecar can say.
+const disguisedBytes = new Uint8Array([0, 0, 0, 24, ...bytesOf("ftyp"), ...bytesOf("isom"), ...bytesOf("a disguised recording")]);
 
 const record = (name: string, kind: "image" | "audio", mediaType: string, bytes: Uint8Array): ImportedRecordInput => ({
   name, kind, mediaType, bytes, sha256: shaOf(bytes), size: bytes.byteLength, source: `exports/${name}`, recordedAt: null, content: null, durationSeconds: kind === "audio" ? 2 : null,
@@ -56,7 +58,7 @@ beforeAll(async () => {
   cookie = (await signIn(deps, ACCOUNT)).cookie;
   productionId = (await writeImportedProduction(db, {
     owner: { kind: "person", accountId: ACCOUNT }, title: "Recordings", state, media: store,
-    records: [record("A picture", "image", "image/png", picture), record("A narration", "audio", "audio/wav", sound)],
+    records: [record("A picture", "image", "image/png", picture), record("A narration", "audio", "audio/wav", sound), record("A disguised recording", "image", "image/png", disguisedBytes)],
   }, { clock: () => Date.now(), dryRun: false })).productionId;
 });
 
@@ -79,9 +81,19 @@ describe("an imported recording", () => {
   test("is not served by the media route, while an image of the same import is", async () => {
     const audio = await get(`/api/studio/productions/${productionId}/stages/brief/media/${shaOf(sound)}`);
     expect(audio.status).not.toBe(200);
-    expect(audio.body).not.toContain("not really a wav");
+    expect(audio.body).not.toContain("a wav, but kept as one");
     const image = await get(`/api/studio/productions/${productionId}/stages/brief/media/${shaOf(picture)}`);
     expect(image.status).toBe(200);
-    expect(image.body).toBe("not really a png, but kept as one");
+    expect(image.body.endsWith("a png, but kept as one")).toBe(true);
+  });
+
+  test("a recording labelled as an image is named only: its bytes are checked, not its label", async () => {
+    const view = JSON.parse((await get(`/api/studio/productions/${productionId}/stages/brief`)).body) as { made: { blocks: { type: string; records?: { name: string; media: unknown; summary: string; held: boolean }[] }[] } };
+    const disguised = view.made.blocks.find((block) => block.type === "records")?.records?.find((item) => item.name === "A disguised recording");
+    expect(disguised).toMatchObject({ held: false, media: null });
+    expect(disguised?.summary).toBe("The studio does not keep this file: its bytes are not image/png.");
+    const served = await get(`/api/studio/productions/${productionId}/stages/brief/media/${shaOf(disguisedBytes)}`);
+    expect(served.status).not.toBe(200);
+    expect(served.body).not.toContain("a disguised");
   });
 });

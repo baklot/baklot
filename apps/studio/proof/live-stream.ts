@@ -66,10 +66,12 @@ export async function checkLiveStream(input: LiveStreamCheck): Promise<LiveStrea
 
   const view = await send(`${base}/stages/${stage}`, { headers });
   if (!view.ok) throw new Error(`the stage did not open: ${view.status}`);
-  const viewDigest = ((await view.json()) as { viewDigest?: unknown }).viewDigest;
-  if (typeof viewDigest !== "string") throw new Error("the stage view has no digest");
+  const initial = await view.json() as { viewDigest?: unknown; notes?: unknown };
+  if (!Array.isArray(initial.notes)) throw new Error("the stage view has no notes list");
+  if (initial.notes.length !== 0) throw new Error("STUDIO LIVE proof: the stage already holds notes other than the proof's; run it on a proof production with no other writer");
+  if (typeof initial.viewDigest !== "string") throw new Error("the stage view has no digest");
   const baseline = await send(`${base}/changes`, { headers });
-  const cursor = baseline.ok ? ((await baseline.json()) as { seq?: unknown }).seq : undefined;
+  const streamCursor = baseline.ok ? ((await baseline.json()) as { seq?: unknown }).seq : undefined;
 
   const controller = new AbortController();
   const opened = Date.now();
@@ -77,13 +79,14 @@ export async function checkLiveStream(input: LiveStreamCheck): Promise<LiveStrea
   let stream: Response | undefined;
   let unavailable: string | undefined;
   try {
-    stream = await send(`${base}/events${typeof cursor === "string" ? `?after=${encodeURIComponent(cursor)}` : ""}`, { headers: { ...headers, accept: "text/event-stream" }, signal: controller.signal });
+    stream = await send(`${base}/events${typeof streamCursor === "string" ? `?after=${encodeURIComponent(streamCursor)}` : ""}`, { headers: { ...headers, accept: "text/event-stream" }, signal: controller.signal });
     if (!stream.ok) unavailable = `HTTP ${stream.status}`;
   } catch (error) {
     if (!controller.signal.aborted) unavailable = error instanceof Error ? error.message : String(error);
   }
   let readyMs: number | null = null;
   let streamChangeMs: number | null = null;
+  let streamChangeSeq: string | null = null;
   let wrote = 0;
   let noteId: string | null = null;
   let endedBy = "the platform";
@@ -100,7 +103,13 @@ export async function checkLiveStream(input: LiveStreamCheck): Promise<LiveStrea
         for (const frame of parsed.frames) {
           if (frame.event === "ready" && readyMs === null) readyMs = Date.now() - opened;
           if (frame.event === "change" && wrote > 0 && streamChangeMs === null) {
-            try { if (isNoteChange(JSON.parse(frame.data), stage)) streamChangeMs = Date.now() - wrote; } catch { /* ignore malformed frames */ }
+            try {
+              const event = JSON.parse(frame.data) as { seq?: unknown };
+              if (isNoteChange(event, stage) && typeof event.seq === "string") {
+                streamChangeSeq = event.seq;
+                streamChangeMs = Date.now() - wrote;
+              }
+            } catch { /* ignore malformed frames */ }
           }
         }
       }
@@ -113,8 +122,27 @@ export async function checkLiveStream(input: LiveStreamCheck): Promise<LiveStrea
   const streaming = readyMs !== null;
   lines.push(streaming ? `STUDIO LIVE stream: ready in ${readyMs} ms` : unavailable !== undefined ? `STUDIO LIVE stream: unavailable: ${unavailable}` : `STUDIO LIVE stream: no ready event within ${READY_WITHIN_MS / 1000} seconds; this deployment polls`);
 
+  const beforePin = await send(`${base}/stages/${stage}`, { headers });
+  const beforeBody = beforePin.ok ? await beforePin.json() as { notes?: unknown; viewDigest?: unknown } : null;
+  if (beforeBody === null || !Array.isArray(beforeBody.notes) || typeof beforeBody.viewDigest !== "string") {
+    controller.abort();
+    await reader?.cancel().catch(() => undefined);
+    throw new Error("the stage view could not be read before pinning");
+  }
+  if (beforeBody.notes.length !== 0) {
+    controller.abort();
+    await reader?.cancel().catch(() => undefined);
+    throw new Error("STUDIO LIVE proof: the stage already holds notes other than the proof's; run it on a proof production with no other writer");
+  }
+  const pinBaseline = await send(`${base}/changes`, { headers });
+  const cursor = pinBaseline.ok ? ((await pinBaseline.json()) as { seq?: unknown }).seq : undefined;
+  if (typeof cursor !== "string") {
+    controller.abort();
+    await reader?.cancel().catch(() => undefined);
+    throw new Error("the changes cursor could not be read before pinning");
+  }
   wrote = Date.now();
-  const pinned = await post(`/stages/${stage}/notes`, { viewDigest, body: "Live stream check." });
+  const pinned = await post(`/stages/${stage}/notes`, { viewDigest: beforeBody.viewDigest, body: "Live stream check." });
   if (!pinned.ok) throw new Error(`the note was refused: ${pinned.status}`);
   const pinnedBody = await pinned.json() as { noteId?: unknown };
   if (typeof pinnedBody.noteId !== "string" || pinnedBody.noteId.length === 0) {
@@ -140,7 +168,14 @@ export async function checkLiveStream(input: LiveStreamCheck): Promise<LiveStrea
     if (streamChangeMs !== null || pollChangeMs !== null) {
       const updated = await send(`${base}/stages/${stage}`, { headers });
       const updatedBody = updated.ok ? await updated.json() as { notes?: unknown } : null;
-      if (updatedBody === null || !Array.isArray(updatedBody.notes) || !updatedBody.notes.some((note: { id?: unknown }) => note.id === noteId)) throw new Error("the pinned note is absent from the stage view");
+      if (updatedBody === null || !Array.isArray(updatedBody.notes) || updatedBody.notes.length !== 1 || updatedBody.notes[0]?.id !== noteId) throw new Error("the pinned note is not the only note in the stage view");
+      const confirmed = await send(`${base}/changes?after=${encodeURIComponent(cursor)}`, { headers });
+      const confirmedBody = confirmed.ok ? await confirmed.json() as { events?: unknown; reset?: unknown } : null;
+      if (confirmedBody === null || confirmedBody.reset !== false || !Array.isArray(confirmedBody.events)) throw new Error("the note events could not be confirmed");
+      const noteEvents = confirmedBody.events.filter((event) => isNoteChange(event, stage));
+      if (noteEvents.length !== 1) throw new Error("the stage received multiple or missing note events during the proof");
+      const firstEvent = noteEvents[0];
+      if (streamChangeSeq !== null && (typeof firstEvent !== "object" || firstEvent === null || !("seq" in firstEvent) || firstEvent.seq !== streamChangeSeq)) throw new Error("the stream did not deliver the first note event for the stage");
     }
     if (streaming && input.holdSeconds !== undefined && input.holdSeconds > 0) {
       const held = Date.now();
