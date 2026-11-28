@@ -129,6 +129,19 @@ test("the board, the starts line, the direction-book sketch and the source recor
     expect(await page.locator(".board-exclusions details").first().evaluate((element) => (element as HTMLDetailsElement).open)).toBe(true);
     expect(await page.locator(".board-exclusions dt").first().textContent()).toBe("Must show");
 
+    // The board's own sheet never answers: the page draws when its deadline has passed, with no sheet, and its text still reads as words.
+    const plain = await browser.context.newPage();
+    await plain.route("**/l-board-*.css", () => undefined);
+    await plain.goto(`${stack.origin}/studio/${pid}/storyboard`, { waitUntil: "load" });
+    await plain.waitForSelector('main[data-screen="storyboard"][data-ready="true"]', { timeout: 20_000 });
+    expect(await plain.locator('link[href^="/l-board-"]').count()).toBe(0);
+    expect(await plain.locator("ol.board").evaluate((element) => getComputedStyle(element).display)).toBe("block");
+    const caption = plain.locator("li", { has: plain.locator('.frame[data-shot="SH01"]') }).locator("figcaption");
+    expect(await caption.evaluate((element) => element.textContent)).toMatch(/^SH01 \d+ frames The room is bright\. Must show: the room composited$/);
+    // Rendered, each part is on a line of its own.
+    expect((await caption.evaluate((element) => (element as HTMLElement).innerText)).split("\n").map((line) => line.trim()).filter((line) => line !== "")).toEqual([expect.stringMatching(/^SH01 \d+ frames$/), "The room is bright.", "Must show: the room", "composited"]);
+    await plain.close();
+
     // SH01's study stays current, so accepting the shot list makes none for it; SH02's shot changes, so its study is stale and is the one study the planner would make.
     const sh02 = await readStudioArtifact(rt.db, { ...address, artifactId: "shot-contract/SH02" });
     if (!sh02 || sh02.content === null || typeof sh02.content !== "object" || Array.isArray(sh02.content)) throw new Error("fixture SH02 missing");
