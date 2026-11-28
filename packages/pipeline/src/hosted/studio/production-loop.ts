@@ -35,7 +35,7 @@ export interface StudioLoopAnswer {
   readonly candidateId: string;
   readonly shotId: string;
   readonly take: { readonly artifactId: string; readonly revision: number; readonly digest: string };
-  readonly outcome: "published" | "refused";
+  readonly outcome: "claimed" | "published" | "refused";
   readonly line: string;
 }
 
@@ -46,16 +46,40 @@ export function studioLoopAnswerPath(address: StudioAddress, candidateId: string
 export async function readStudioLoopAnswer(db: Pick<StateDatabase, "get">, address: StudioAddress, candidateId: string, shotId: string, takeDigest: string): Promise<StudioLoopAnswer | null> {
   const raw = await db.get<StudioLoopAnswer>(studioLoopAnswerPath(address, candidateId, shotId, takeDigest));
   if (raw === null) return null;
-  if (raw.format !== STUDIO_LOOP_ANSWER_FORMAT || raw.candidateId !== candidateId || raw.shotId !== shotId || (raw.outcome !== "published" && raw.outcome !== "refused")) throw new StateConflict("invalid loop answer");
+  if (raw.format !== STUDIO_LOOP_ANSWER_FORMAT || raw.candidateId !== candidateId || raw.shotId !== shotId || (raw.outcome !== "claimed" && raw.outcome !== "published" && raw.outcome !== "refused")) throw new StateConflict("invalid loop answer");
   return raw;
 }
 
-/** Records what became of a request's loop. A second record of the same question keeps the first. */
+/**
+ * Claims a request's loop of a take before it is rendered: one worker creates the record under the work fence, and any other delivery of
+ * the same request finds it and renders nothing. False when it was already claimed or answered. A claim is released only if the make fails
+ * for a reason that is not an answer (the store, the tool), so a later delivery may try again.
+ */
+export async function claimStudioLoopRequest(rt: StudioRuntime, address: StudioAddress, epoch: string | null, answer: Omit<StudioLoopAnswer, "outcome" | "line">): Promise<boolean> {
+  return rt.db.transaction(async (tx) => {
+    await assertStudioWorkActive(tx, address, epoch);
+    const path = studioLoopAnswerPath(address, answer.candidateId, answer.shotId, answer.take.digest);
+    if ((await tx.get(path)) !== null) return false;
+    tx.create(path, { ...answer, outcome: "claimed", line: "" } satisfies StudioLoopAnswer);
+    return true;
+  });
+}
+
+/** Records what became of a claimed request's loop. */
 export async function recordStudioLoopAnswer(rt: StudioRuntime, address: StudioAddress, epoch: string | null, answer: StudioLoopAnswer): Promise<void> {
   await rt.db.transaction(async (tx) => {
     await assertStudioWorkActive(tx, address, epoch);
+    tx.set(studioLoopAnswerPath(address, answer.candidateId, answer.shotId, answer.take.digest), answer);
+  });
+}
+
+/** Lets a later delivery try again after a make that failed without an answer. */
+export async function releaseStudioLoopClaim(rt: StudioRuntime, address: StudioAddress, epoch: string | null, answer: Omit<StudioLoopAnswer, "outcome" | "line">): Promise<void> {
+  await rt.db.transaction(async (tx) => {
+    await assertStudioWorkActive(tx, address, epoch);
     const path = studioLoopAnswerPath(address, answer.candidateId, answer.shotId, answer.take.digest);
-    if ((await tx.get(path)) === null) tx.create(path, answer);
+    const stored = await tx.get<StudioLoopAnswer>(path);
+    if (stored?.outcome === "claimed") tx.delete(path);
   });
 }
 

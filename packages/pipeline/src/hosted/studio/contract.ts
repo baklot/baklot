@@ -491,6 +491,8 @@ export interface StudioMediaActionPayload {
   readonly requiresGreenlight?: true;
   /** A narration line's speaker and the terms it is made under: asked of the rights ledger at admission. */
   readonly voiceRights?: { readonly speakerId: string; readonly commercial: boolean; readonly lineId: string; readonly shotId?: string };
+  /** Paid production audio: admitted only under a call or decision budget with a finite confirmed ceiling. */
+  readonly requiresConfirmedPrice?: true;
 }
 
 /** Why a paid request was held: a spending reason, or a right the production relies on that no longer covers it (R7). */

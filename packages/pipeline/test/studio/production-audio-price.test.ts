@@ -4,6 +4,7 @@ import { hostedOperationPath, currentHostedOperationId } from "../../src/hosted/
 import type { StudioRuntime } from "../../src/hosted/studio/contract.ts";
 import { outstandingStudioActions } from "../../src/hosted/studio/controller-core.ts";
 import { advanceStudioMediaJob } from "../../src/hosted/studio/media-jobs.ts";
+import { newStudioCallBudget, STUDIO_CONFIRMED_PRICE_REQUIRED, studioCallBudgetId } from "../../src/hosted/studio/call-budget.ts";
 import { STUDIO_AUDIO_NO_PRICE } from "../../src/hosted/studio/production-audio-work.ts";
 import { studioCallStartsDetailed } from "../../src/hosted/studio/starts.ts";
 import { loadStudioBindingState } from "../../src/hosted/studio/controller.ts";
@@ -24,6 +25,11 @@ async function priced(): Promise<World> {
   const armed: World = { ...world, rt };
   await setCaps(armed, { "final-voice": CAP, score: CAP, "sound-effect": CAP });
   return armed;
+}
+
+/** The narration jobs among the actions a call queued: the music and the beds draw on other acts' budgets. */
+async function voiceJobsOf(world: World, ids: readonly string[]) {
+  return (await Promise.all(ids.map((id) => mediaPayloadOf(world, id)))).filter((payload) => payload.operationClass === "final-voice");
 }
 
 describe("P5: the price the stage prints is the confirmed price the call carries", () => {
@@ -69,9 +75,8 @@ describe("P5: the price the stage prints is the confirmed price the call carries
     const unconfirmed = await priced();
     await acceptAudioInputs(unconfirmed, { confirmed: false });
     const stepped = await step(unconfirmed);
-    expect(stepped.enqueued).toEqual([]);
+    expect(await voiceJobsOf(unconfirmed, stepped.enqueued)).toEqual([]);
     expect(stepped.held).toContainEqual(expect.objectContaining({ unit: "line/l1", reason: "spend_refused", detail: STUDIO_AUDIO_NO_PRICE }));
-    expect(await outstandingStudioActions(unconfirmed.db, ADDRESS)).toEqual([]);
   });
 
   test("a Send back's make draws on that Send back's price, and on none when the call carried none", async () => {
@@ -120,22 +125,95 @@ describe("P5: music the animatic's timing unlocks after the call that priced the
   test("with no confirmed price behind what is left to make, the page says so, the driver holds it, and a Send back with a note carries the price that lets it be made", async () => {
     const world = await priced();
     await acceptAudioInputs(world, { confirmed: false });
-    const made = await STUDIO_STAGE_MODULES.score.made({
-      rt: world.rt, address: ADDRESS, person: person(ACCOUNT), reads: { release: world.release, agentGrants: [] }, definition: loadStudioStageRegistry().byId.score,
+    const made = await STUDIO_STAGE_MODULES.voice.made({
+      rt: world.rt, address: ADDRESS, person: person(ACCOUNT), reads: { release: world.release, agentGrants: [] }, definition: loadStudioStageRegistry().byId.voice,
       artifacts: [], primary: null, binding: await loadStudioBindingState(world.db, ADDRESS, world.release), placement: null, effective: null, madeBy: null,
     });
     if (made.kind !== "table") throw new Error(`the stage made ${made.kind}`);
     expect(made.blocks.some((block) => block.type === "read" && block.text === STUDIO_AUDIO_UNPRICED)).toBe(true);
     const held = await step(world);
     expect(held.held).toContainEqual(expect.objectContaining({ reason: "spend_refused", detail: STUDIO_AUDIO_NO_PRICE }));
-    // The way to a price: a note on the cue, then Send back. Its line prints the maximum and its call's budget pays for the make.
-    for (const stage of ["voice", "score", "sound"] as const) await noteAudioStage(world, stage, stage === "voice" ? { kind: "time", ms: 0, sourceCueId: "l1" } : null, "Make it.");
-    expect((await studioCallStartsDetailed(world.rt, ADDRESS, "score"))?.ceilings.sendBack).toBe(CAP);
-    const sent = await pressSendBack(world, "score");
+    // The music and beds the decisions priced are made meanwhile; the line waits.
+    for (const id of held.enqueued) await finishMediaAction(world, id);
+    // The way to a price: a note on the line, then Send back. Its line prints the maximum and its call's budget pays for the make.
+    await noteAudioStage(world, "voice", { kind: "time", ms: 0, sourceCueId: "l1" }, "Make it.");
+    expect((await studioCallStartsDetailed(world.rt, ADDRESS, "voice"))?.ceilings.sendBack).toBe(CAP);
+    const sent = await pressSendBack(world, "voice");
     const stepped = await step(world);
-    const jobs = await Promise.all(stepped.enqueued.map((id) => mediaPayloadOf(world, id)));
-    const scoreJob = stepped.enqueued.find((_, index) => jobs[index]!.operationClass === "score");
-    expect(scoreJob).toBeDefined();
-    expect((await world.db.get<Action>(hostedActionPath(ACCOUNT, scoreJob!)))?.spendBudgetId).toBe(`stage_call:${sent}`);
+    const voice = await voiceJobsOf(world, stepped.enqueued);
+    expect(voice).toHaveLength(1);
+    const id = stepped.enqueued.find((candidate) => candidate !== undefined && voice.length === 1);
+    const queued = (await Promise.all(stepped.enqueued.map(async (candidate) => ({ candidate, payload: await mediaPayloadOf(world, candidate) })))).find((entry) => entry.payload.operationClass === "final-voice")!;
+    expect(id).toBeDefined();
+    expect((await world.db.get<Action>(hostedActionPath(ACCOUNT, queued.candidate)))?.spendBudgetId).toBe(`stage_call:${sent}`);
+  });
+
+});
+
+describe("P5: only a finite confirmed ceiling authorizes paid audio", () => {
+  const unbounded = async (world: World, callId: string) => {
+    const budget = newStudioCallBudget(ADDRESS, studioCallBudgetId("stage_call", callId), null);
+    await world.db.transaction(async (tx) => { tx.set(budget.path, budget.value); });
+  };
+
+  test("a call that confirmed a price which could not be bounded buys nothing: the driver holds the make and nothing is queued", async () => {
+    const world = await priced();
+    await acceptAudioInputs(world, { confirmed: false });
+    for (const stage of ["dialogue-voice", "pages", "directions", "shot-plan"]) await unbounded(world, `call_${stage}_accept`);
+    const stepped = await step(world);
+    expect(await voiceJobsOf(world, stepped.enqueued)).toEqual([]);
+    expect(stepped.held).toContainEqual(expect.objectContaining({ unit: "line/l1", reason: "spend_refused", detail: STUDIO_AUDIO_NO_PRICE }));
+  });
+
+  test("an enqueue under a budget that limits nothing is refused before anything is written", async () => {
+    const world = await priced();
+    await acceptAudioInputs(world, { confirmed: false });
+    await unbounded(world, "call_pages_accept");
+    const { stepStudioAudio } = await import("../../src/hosted/studio/production-audio-work.ts");
+    const { readStudioProductionRead } = await import("../../src/hosted/studio/production-read.ts");
+    const read = await readStudioProductionRead(world.rt, ADDRESS, { release: world.release, agentGrants: [] });
+    const ctx = { rt: world.rt, address: ADDRESS, read, epoch: null, accepted: async () => true, hold: () => undefined };
+    expect(await voiceJobsOf(world, (await stepStudioAudio(ctx)).enqueued)).toEqual([]);
+  });
+
+  test("a budget that stops confirming a finite ceiling after the make was queued holds it at admission, with nothing reserved", async () => {
+    const world = await priced();
+    await acceptAudioInputs(world);
+    const queued = (await step(world)).enqueued[0]!;
+    const payload = await mediaPayloadOf(world, queued);
+    expect(payload.requiresConfirmedPrice).toBe(true);
+    const action = await world.db.get<Action>(hostedActionPath(ACCOUNT, queued));
+    await unbounded(world, action!.spendBudgetId!.slice("stage_call:".length));
+    const advanced = await advanceStudioMediaJob(world.db, ADDRESS, queued, mediaRuntime(world));
+    expect(advanced.kind).toBe("held");
+    const result = (await world.db.get<{ readonly result: { readonly reason?: string; readonly detail?: string } | null }>(hostedActionPath(ACCOUNT, queued)))?.result;
+    expect(result).toMatchObject({ reason: "spend_refused", detail: STUDIO_CONFIRMED_PRICE_REQUIRED });
+    expect(await world.db.get(hostedOperationPath(ACCOUNT, await currentHostedOperationId(world.db, ACCOUNT, ADDRESS.productionId, payload.logicalStepId)))).toBeNull();
+  });
+});
+
+describe("P5: the screening decision's price pays for the music it unlocks", () => {
+  test("a price shown at the Screening decision covers the cue work, and the driver draws on that decision's budget, never an older call's", async () => {
+    const world = await priced();
+    await acceptAudioInputs(world, { confirmed: false });
+    const detail = await studioCallStartsDetailed(world.rt, ADDRESS, "screening");
+    expect(detail?.ceilings.accept).toBe(CAP);
+    // The decision of the screening, recorded with the price it was confirmed at (the world's fixture does as the front door does).
+    const { studioDecisionPriceActs } = await import("../../src/hosted/studio/production-audio-read.ts");
+    const { readStudioProductionView } = await import("../../src/hosted/studio/controller.ts");
+    const view = await readStudioProductionView(world.db, ADDRESS, world.release);
+    const acts = studioDecisionPriceActs(view.review, "screening", null);
+    expect(acts.length).toBeGreaterThan(0);
+    let queued: string[] = [];
+    for (let turn = 0; turn < 6 && queued.length === 0; turn += 1) {
+      const stepped = await step(world);
+      for (const id of stepped.enqueued) {
+        const payload = await mediaPayloadOf(world, id);
+        if (payload.operationClass === "score") queued = [id]; else await finishMediaAction(world, id);
+      }
+    }
+    expect(queued).toHaveLength(1);
+    const action = await world.db.get<Action>(hostedActionPath(ACCOUNT, queued[0]!));
+    expect(acts.map((act) => act.budgetId)).toContain(action?.spendBudgetId ?? "");
   });
 });

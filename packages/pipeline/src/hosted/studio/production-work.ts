@@ -37,7 +37,7 @@ import { candidateAwaitsReview, readStudioProductionRead, stillRejectedByRound, 
 import { studioStillRoundStage, studioTakeRoundStage } from "./production-rounds.ts";
 import { buildStudioSourceLedger, renderStudioReel, requestStudioReelReviewMedia, StudioReelUnavailable, type StudioReelStage } from "./reels.ts";
 import { stepStudioAudio } from "./production-audio-work.ts";
-import { publishStudioLoop, readStudioLoopAnswer, recordStudioLoopAnswer, STUDIO_LOOP_ANSWER_FORMAT, STUDIO_LOOP_GUARANTEE } from "./production-loop.ts";
+import { claimStudioLoopRequest, publishStudioLoop, readStudioLoopAnswer, recordStudioLoopAnswer, releaseStudioLoopClaim, STUDIO_LOOP_ANSWER_FORMAT, STUDIO_LOOP_GUARANTEE } from "./production-loop.ts";
 import { STUDIO_AUDIO_STAGES, studioAudioUnitsOf, type StudioAudioStage } from "./production-audio-read.ts";
 import { readStudioLipSyncNeeds, stepStudioLipSync } from "./production-lipsync.ts";
 import { readStudioRequestedUnits, readStudioTakeAsks, studioAudioReviseUnits, studioSteeringLines, type StudioRevisedUnit } from "./production-revise.ts";
@@ -402,13 +402,18 @@ async function stepLoops(ctx: Context, read: StudioProductionRead): Promise<bool
       if (answered.outcome === "refused") hold(ctx, shotUnit(shotId).id, "decision_required", answered.line);
       continue;
     }
-    const made = await publishStudioLoop(ctx.rt, ctx.address, read, shotId, ctx.epoch);
-    if (source !== undefined) {
-      await recordStudioLoopAnswer(ctx.rt, ctx.address, ctx.epoch, {
-        format: STUDIO_LOOP_ANSWER_FORMAT, candidateId: ask.candidateId, shotId, take: { artifactId: source.artifactId, revision: source.revision, digest: source.digest },
-        outcome: made.kind === "published" ? "published" : "refused", line: made.kind === "published" ? made.artifactId : made.line,
-      });
+    if (source === undefined) continue;
+    const key = { format: STUDIO_LOOP_ANSWER_FORMAT, candidateId: ask.candidateId, shotId, take: { artifactId: source.artifactId, revision: source.revision, digest: source.digest } } as const;
+    // Claimed under the work fence before anything is rendered: a second worker handed the same request finds the claim and renders nothing.
+    if (!await claimStudioLoopRequest(ctx.rt, ctx.address, ctx.epoch, key)) continue;
+    let made: Awaited<ReturnType<typeof publishStudioLoop>>;
+    try {
+      made = await publishStudioLoop(ctx.rt, ctx.address, read, shotId, ctx.epoch);
+    } catch (error) {
+      await releaseStudioLoopClaim(ctx.rt, ctx.address, ctx.epoch, key);
+      throw error;
     }
+    await recordStudioLoopAnswer(ctx.rt, ctx.address, ctx.epoch, { ...key, outcome: made.kind === "published" ? "published" : "refused", line: made.kind === "published" ? made.artifactId : made.line });
     if (made.kind === "refused") {
       hold(ctx, shotUnit(shotId).id, "decision_required", made.line);
       continue;

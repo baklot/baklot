@@ -16,7 +16,9 @@ import { graphStateOf } from "./evaluation.ts";
 import { studioArtifactInputDigest } from "./graph.ts";
 import { enqueueStudioMediaJob, type StudioMediaJobInput } from "./media-jobs.ts";
 import { studioAudioUnitsOf, readStudioMediaStep } from "./production-audio-read.ts";
-import { readStudioCallBudget, studioCallBudgetId } from "./call-budget.ts";
+import { studioCallBudgetId } from "./call-budget.ts";
+import { studioDecisionPriceActs, studioNewestFiniteBudget, type StudioPriceAct } from "./production-audio-read.ts";
+import { studioNotedShotsOfCall } from "./production-revise.ts";
 import { ensureStudioSpeakerVoiceUse } from "./production-rights.ts";
 import { readStageCalls } from "./stage-calls.ts";
 import { studioLipSyncInputDigest } from "./production-lipsync-binding.ts";
@@ -95,18 +97,21 @@ async function inputRefOf(rt: StudioRuntime, address: StudioAddress, snapshot: S
 export const STUDIO_LIPSYNC_NO_PRICE = "No price was confirmed for the lip sync of this take, so nothing is sent. Send the take back or accept its sources again so the price is shown first.";
 
 /**
- * The call budget a lip sync draws on: the newest call on Sources, Takes or Shot review, the stages whose calls ask for the takes the voice
- * is joined to. Null when that call confirmed no price (its line printed none, or nothing was confirmed), which holds the make.
+ * The budget a lip sync draws on: the newest act that confirmed a price covering this shot. Two acts do: the passkey decision that approved
+ * the shot's still on Sources (its budget is `decision:<challengeId>`), and a Send back on Takes or Shot review with a note pinned to the shot.
+ * A later call that did not cover this shot is not it. Null when that act confirmed no finite ceiling, which holds the make.
  */
-async function lipSyncBudgetOf(ctx: StudioLipSyncContext): Promise<string | null> {
-  let newest: { readonly id: string; readonly createdAt: string } | null = null;
-  for (const stage of ["sources", "takes", "shot-review"] as const) {
-    const call = (await readStageCalls(ctx.rt.db, ctx.address, stage)).at(-1);
-    if (call !== undefined && (newest === null || call.createdAt > newest.createdAt)) newest = call;
+async function lipSyncBudgetOf(ctx: StudioLipSyncContext, shotId: string): Promise<string | null> {
+  const acts: StudioPriceAct[] = [...studioDecisionPriceActs(ctx.read.view.review, "still", shotId)];
+  const shotIds = ctx.read.shots.map((item) => item.shot.id);
+  for (const stage of ["takes", "shot-review"] as const) {
+    const sent = (await readStageCalls(ctx.rt.db, ctx.address, stage)).filter((call) => call.call === "send_back");
+    for (const call of sent) {
+      const named = await studioNotedShotsOfCall(ctx.rt, ctx.address, stage, call.noteIds, shotIds);
+      if (named.has(shotId)) acts.push({ budgetId: studioCallBudgetId("stage_call", call.id), at: call.createdAt });
+    }
   }
-  if (newest === null) return null;
-  const budgetId = studioCallBudgetId("stage_call", newest.id);
-  return await readStudioCallBudget(ctx.rt.db, ctx.address, budgetId) === null ? null : budgetId;
+  return studioNewestFiniteBudget(ctx.rt.db, ctx.address, acts);
 }
 
 /** Enqueues the first lip sync that is due. Returns the action it queued, or null when nothing is due or every due shot is held. */
@@ -141,7 +146,7 @@ export async function stepStudioLipSync(ctx: StudioLipSyncContext, needs: Readon
         continue;
       }
     }
-    const budgetId = await lipSyncBudgetOf(ctx);
+    const budgetId = await lipSyncBudgetOf(ctx, shotId);
     if (budgetId === null) {
       ctx.hold(unit, "spend_refused", STUDIO_LIPSYNC_NO_PRICE);
       continue;
@@ -158,7 +163,7 @@ export async function stepStudioLipSync(ctx: StudioLipSyncContext, needs: Readon
     ];
     const input: StudioMediaJobInput = {
       operationClass: "lip-sync", unit: step.unit, stationId: "takes", scope: null, draft: { kind: "lip_sync", video, audio }, technique: "speak-a-line", pin: null,
-      attempt: step.attempt, plannedInputDigest: studioLipSyncInputDigest(bound.digest, joined), ...(voiceRights === undefined ? {} : { voiceRights }),
+      attempt: step.attempt, plannedInputDigest: studioLipSyncInputDigest(bound.digest, joined), requiresConfirmedPrice: true as const, ...(voiceRights === undefined ? {} : { voiceRights }),
       result: {
         artifactId, type: "take", summary: `${shotId}, moved to the line's voice`,
         inputs: joined,

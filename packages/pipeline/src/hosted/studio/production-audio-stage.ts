@@ -20,8 +20,8 @@ import type { StudioStageContext, StudioStartsItem } from "./stages/generic.ts";
 import { measurementReason } from "./check-words.ts";
 import { readStudioProductionView } from "./controller.ts";
 import { loadStudioStageRegistry } from "./stage-registry.ts";
-import { readStudioProductionRead } from "./production-read.ts";
-import { studioNotedShots } from "./production-revise.ts";
+import { readStudioProductionRead, type StudioProductionRead } from "./production-read.ts";
+import { notedShotsOf } from "./production-stage-support.ts";
 import { readStudioProductionChecks, type StudioShotCheck } from "./production-checks.ts";
 
 const TRACK: Readonly<Record<StudioAudioStage, { readonly id: string; readonly title: string }>> = {
@@ -99,7 +99,7 @@ export async function studioAudioStageMade(ctx: StudioStageContext, stage: Studi
   const head = stage === "voice" ? ["Line", "What is said", "Heard back", "State"] : stage === "score" ? ["Cue", "From", "To", "State"] : ["Scene", "What it sounds like", "State"];
   const warning = stage === "voice" ? studioVoiceSettingWarning(view.state) : null;
   // Units still to make with no confirmed price behind them (cues the animatic's timing unlocked after the Accept that priced the stage, say): said here, with the way to a price.
-  const unpriced = listed.units.some((unit) => !unit.current) && await studioAudioConfirmedBudget(ctx.rt.db, ctx.address, stage, null) === null;
+  const unpriced = listed.units.some((unit) => !unit.current) && await studioAudioConfirmedBudget(ctx.rt.db, ctx.address, stage, null, view.review) === null;
   const blocks: StudioBlock[] = [
     ...(warning === null ? [] : [{ type: "read" as const, text: warning }]),
     ...(unpriced ? [{ type: "read" as const, text: STUDIO_AUDIO_UNPRICED }] : []),
@@ -158,15 +158,16 @@ export async function studioAudioStartItems(ctx: AudioCallContext, stage: Studio
  * made and joined to its voice, and a Send back remakes the take of each noted shot, which is joined again. One operation each, one try;
  * the driver charges each to the newest call on those stages.
  */
-async function studioLipSyncCallItems(ctx: AudioCallContext, stageId: "sources" | "takes" | "shot-review", call: "accept" | "send_back"): Promise<readonly StudioStartsItem[]> {
-  const read = await readStudioProductionRead(ctx.rt, ctx.address, ctx.reads);
+export async function studioLipSyncCallItems(ctx: AudioCallContext, stageId: "sources" | "takes" | "shot-review", call: "accept" | "send_back", given?: StudioProductionRead): Promise<readonly StudioStartsItem[]> {
+  const read = given ?? await readStudioProductionRead(ctx.rt, ctx.address, ctx.reads);
   const owed = studioLipSyncOwedShots(read);
   if (owed.length === 0) return [];
   let shots = owed;
   if (call === "send_back") {
     if (stageId === "sources") return [];
-    const noted = await studioNotedShots(ctx.rt, ctx.address, stageId, read.shots.map((item) => item.shot.id));
-    shots = noted === null ? [] : owed.filter((id) => noted.has(id));
+    // The notes about to be sent: the open ones, which the call will record, not those of a Send back recorded before.
+    const pending = await notedShotsOf(ctx, stageId);
+    shots = owed.filter((id) => pending.has(id));
   } else if (stageId !== "sources") return [];
   return shots.map((): StudioStartsItem => ({ stageId: "takes", operationClass: "lip-sync", quantity: 1, attempts: 1 }));
 }
@@ -185,7 +186,6 @@ export async function studioAudioCallItems(ctx: AudioCallContext, stageId: strin
   if (call !== "accept") return [];
   const registry = loadStudioStageRegistry();
   // A decision stage (the screening) is decided with its own price, not an Accept: the make is charged to the Accept of a call-based input.
-  if (registry.byId[stageId as keyof typeof registry.byId]?.decision !== null) return [];
   const waiting = STUDIO_AUDIO_STAGES.filter((stage) => (registry.byId[stage].inputs as readonly string[]).includes(stageId));
   if (waiting.length === 0) return [];
   const state = (await readStudioProductionView(ctx.rt.db, ctx.address, ctx.reads.release)).state;

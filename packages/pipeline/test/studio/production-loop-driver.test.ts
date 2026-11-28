@@ -124,6 +124,14 @@ describe("P7: the driver answers a request that a shot loops", () => {
     expect(await readStudioArtifact(world.db, { ...ADDRESS, artifactId: "take/SH02/2" })).toBeNull();
   }, 60_000);
 
+  test("two workers handed the same request at once render it once: the claim is taken under the work fence before the render", async () => {
+    const { rt, jobs, world } = await loopAsked(Array<number>(228).fill(4));
+    await Promise.all([advanceStudioProduction(rt, ADDRESS, ACT, DEPS), advanceStudioProduction(rt, ADDRESS, ACT, DEPS)]);
+    const loops = jobs.filter((job) => job.command === "ffmpeg/loop-palindrome");
+    expect(loops).toHaveLength(1);
+    expect((await readStudioArtifact(world.db, { ...ADDRESS, artifactId: "take/SH02/2" }))?.pointer.type).toBe("take");
+  }, 60_000);
+
   test("a request that does not ask for a loop makes no loop", async () => {
     const { rt, jobs } = await loopAsked(Array<number>(228).fill(4));
     await rt.db.transaction(async (tx) => {

@@ -15,7 +15,8 @@ import { graphStateOf } from "./evaluation.ts";
 import { studioArtifactCurrency, studioArtifactInputDigest } from "./graph.ts";
 import { studioMediaStep } from "./media-step.ts";
 import { studioProductionScorePlan, studioProductionSoundBeds, studioProductionVoiceLines, studioAnimaticHoldTiming } from "./production-audio.ts";
-import { readStudioCallBudget, studioCallBudgetId } from "./call-budget.ts";
+import type { StudioReviewState } from "./review.ts";
+import { readStudioFiniteCallBudgetId, studioCallBudgetId } from "./call-budget.ts";
 import { loadStudioStageRegistry } from "./stage-registry.ts";
 import { readStageCalls, readStageNotes, type StageId } from "./stage-calls.ts";
 
@@ -257,23 +258,45 @@ export function studioLipSyncOwedShots(read: StudioProductionRead): readonly str
 
 export const STUDIO_AUDIO_NO_PRICE = "No price was confirmed for this make. Set a spending limit, then accept or send back again so the price is shown first.";
 
+/** The decisions of a production's review, as budget resolution reads them. */
+export type StudioReviewedDecisions = StudioReviewState;
+
+/** One act that confirmed a price: the budget its record is under and when it was made. */
+export interface StudioPriceAct { readonly budgetId: string; readonly at: string }
+
+/** The approvals of a decision stage a person recorded, each with the budget its challenge confirmed: `decision:<challengeId>`. */
+export function studioDecisionPriceActs(review: StudioReviewedDecisions | null, humanStage: string, shotId: string | null): readonly StudioPriceAct[] {
+  if (review === null) return [];
+  return review.versions.flatMap((version) => version.decisions)
+    .filter((decision) => decision.stage === humanStage && decision.decision === "approve" && decision.actor.kind === "person" && (shotId === null ? decision.subject.kind === "production" : decision.subject.kind === "shot" && decision.subject.shotId === shotId))
+    .map((decision) => ({ budgetId: studioCallBudgetId("decision", decision.challengeId), at: decision.createdAt }));
+}
+
+/** The newest act, and its budget when that record confirms a finite ceiling. An older act's budget is never taken in its place. */
+export async function studioNewestFiniteBudget(db: StudioReader, address: StudioAddress, acts: readonly StudioPriceAct[]): Promise<string | null> {
+  // Acts in one instant: the later one listed wins (an input stage listed after another is decided after it).
+  const newest = acts.map((act, index) => ({ act, index })).sort((x, y) => y.act.at.localeCompare(x.act.at) || y.index - x.index)[0]?.act;
+  return newest === undefined ? null : readStudioFiniteCallBudgetId(db, address, newest.budgetId);
+}
+
 /**
- * The call budget a paid make draws on: the Send back that asked for the unit, else the newest Accept of one of the stage's input
- * stages, which is the call whose price line covered the first make. Null when no call recorded a confirmed price (a limit was not set,
- * or the call started nothing priced): nothing is queued then, since a make no confirmed price covers is not the person's to have spent.
+ * The budget a paid make draws on: the Send back that asked for the unit, else the newest act that confirmed a price on one of the stage's
+ * input stages (an Accept, or for a decision stage such as the screening, the passkey decision). Null when that act confirmed no finite
+ * ceiling (no limit set, nothing priced, or a price that could not be bounded), which holds the make.
  */
-export async function studioAudioConfirmedBudget(db: StudioReader, address: StudioAddress, stage: StudioAudioStage, owedCallId: string | null): Promise<string | null> {
-  let callId = owedCallId;
-  if (callId === null) {
-    let newest: { readonly id: string; readonly createdAt: string } | null = null;
-    for (const input of loadStudioStageRegistry().byId[stage].inputs) {
-      if (input === "*") continue;
-      const accept = (await readStageCalls(db, address, input satisfies string as StageId)).filter((call) => call.call === "accept").at(-1);
-      if (accept !== undefined && (newest === null || accept.createdAt > newest.createdAt)) newest = accept;
+export async function studioAudioConfirmedBudget(db: StudioReader, address: StudioAddress, stage: StudioAudioStage, owedCallId: string | null, review: StudioReviewedDecisions | null = null): Promise<string | null> {
+  if (owedCallId !== null) return readStudioFiniteCallBudgetId(db, address, studioCallBudgetId("stage_call", owedCallId));
+  const acts: StudioPriceAct[] = [];
+  const registry = loadStudioStageRegistry();
+  for (const input of registry.byId[stage].inputs) {
+    if (input === "*") continue;
+    const definition = registry.byId[input as keyof typeof registry.byId];
+    if (definition.decision !== null) {
+      acts.push(...studioDecisionPriceActs(review, definition.decision.humanStage, null));
+      continue;
     }
-    callId = newest?.id ?? null;
+    const accept = (await readStageCalls(db, address, input satisfies string as StageId)).filter((call) => call.call === "accept").at(-1);
+    if (accept !== undefined) acts.push({ budgetId: studioCallBudgetId("stage_call", accept.id), at: accept.createdAt });
   }
-  if (callId === null) return null;
-  const budgetId = studioCallBudgetId("stage_call", callId);
-  return await readStudioCallBudget(db, address, budgetId) === null ? null : budgetId;
+  return studioNewestFiniteBudget(db, address, acts);
 }

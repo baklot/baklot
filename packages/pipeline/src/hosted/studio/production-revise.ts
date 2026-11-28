@@ -114,6 +114,10 @@ export function studioSteeringLines(words: string): readonly string[] {
 }
 
 /** The shots the notes of a Send back are pinned to, with the notes' words. A note pinned to no shot names none. */
+export async function studioNotedShotsOfCall(rt: StudioRuntime, address: StudioAddress, stage: StudioReviseStage, noteIds: readonly string[], shotIds: readonly string[]): Promise<ReadonlySet<string>> {
+  return new Set((await notedShotBodies(rt, address, stage, noteIds, shotIds)).keys());
+}
+
 async function notedShotBodies(rt: StudioRuntime, address: StudioAddress, stage: StudioReviseStage, noteIds: readonly string[], shotIds: readonly string[]): Promise<Map<string, string[]>> {
   const bodies = new Map<string, string[]>();
   for (const { note, withdrawal } of await readStageNotes(rt.db, address, stage)) {
