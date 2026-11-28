@@ -561,7 +561,7 @@ const extraDocuments: Readonly<Record<string, readonly string[]>> = {
 const audioPlanDocuments = ["@audio-plan"];
 const audioExtraDocuments = {
   "shot-plan": audioPlanDocuments, bridges: [...audioPlanDocuments, "animatic"], screening: ["animatic"],
-  voice: [...audioPlanDocuments, "recording-set", "@transcripts"], sources: [...audioPlanDocuments, "source/*", "recording/*/*"], pages: ["constraints", "@transcripts"],
+  voice: [...audioPlanDocuments, "recording-set", "@transcripts", "@current-recordings"], sources: [...audioPlanDocuments, "source/*", "recording/*/*"], pages: ["constraints", "@transcripts"],
 };
 
 function allRegisteredStages(read: Source): string[] {

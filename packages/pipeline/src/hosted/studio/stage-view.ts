@@ -1769,6 +1769,24 @@ export async function prepareStudioStageDocumentHold<T extends Pick<StudioStageV
     const value = id.split("/"), parts = pattern.split("/");
     return value.length === parts.length && parts.every((part, index) => part === "*" || part === value[index]);
   };
+  let currentTakes: ReadonlySet<string> | null = null;
+  if (patterns.includes("@current-recordings")) {
+    const ids = new Set<string>();
+    const set = state.artifacts.get("recording-set");
+    if (set !== undefined) {
+      const parsed = validateRecordingSet(set.content);
+      if (!parsed.valid) throw new StateValueIntegrityError("the recording set does not match its document schema");
+      for (const item of parsed.value.items) {
+        if (item.file === null) continue;
+        const prefix = `recording/${item.recordingId}/`;
+        const ordinal = item.file.artifactId.startsWith(prefix) ? item.file.artifactId.slice(prefix.length) : "";
+        if (!/^[1-9][0-9]*$/.test(ordinal)) throw new StateValueIntegrityError("the recording set names an invalid recording");
+        ids.add(item.file.artifactId);
+        ids.add(`transcript/${item.recordingId}/${ordinal}`);
+      }
+    }
+    currentTakes = ids;
+  }
   const selected = new Map<string, ArtifactRef>();
   for (const ref of binding.artifacts) selected.set(ref.artifactId, ref);
   for (const artifact of state.artifacts.values()) {
@@ -1796,6 +1814,12 @@ export async function prepareStudioStageDocumentHold<T extends Pick<StudioStageV
         const transcript = state.artifacts.get(`transcript/${item.recordingId}/${ordinal}`);
         if (transcript !== undefined) selected.set(transcript.artifactId, transcript);
       }
+    }
+  }
+  if (currentTakes !== null) {
+    for (const id of selected.keys()) {
+      const type = state.artifacts.get(id)?.type;
+      if ((type === "recording" || type === "transcript") && !currentTakes.has(id)) selected.delete(id);
     }
   }
   const refs: ArtifactRef[] = [];
@@ -1839,17 +1863,45 @@ export async function prepareStudioStageDocumentHold<T extends Pick<StudioStageV
       if (document.base !== null) refs.push({ artifactId: document.artifactId, ...document.base });
     }
   }
+  const primary = effectiveStageDefinition(loadStudioStageRegistry(), view.stage.id, { medium: "audio", form: null, story: null }).definition.artifacts.primary;
+  const lastSource = primary === null ? undefined : state.layers?.sources.get(primary)?.at(-1);
+  const history = await Promise.all(view.versions.map(async (version) => {
+    if (primary === null) return { kind: "missing" as const };
+    if (lastSource?.layer.kind === "project") {
+      const artifact = await readStudioLayerArtifact(rt.db, address.accountId, lastSource.layer, primary, version.version);
+      return artifact === null ? { kind: "missing" as const }
+        : { kind: "project" as const, copy: await captureStudioCopiedConsent(rt.db, address.accountId, artifact.revision) };
+    }
+    const artifact = await readStudioArtifact(rt.db, { ...address, artifactId: primary, revision: version.version });
+    return artifact === null ? { kind: "missing" as const } : { kind: "production" as const, ref: artifact.revision };
+  }));
+  const historyCovered = async (reader: Pick<StateDatabase, "get">, item: typeof history[number], at: string): Promise<boolean> => {
+    if (item.kind === "missing") return false;
+    if (item.kind === "project") return (await studioCopiedConsent(reader, item.copy, at)).covered;
+    return (await studioAudioReviewConsent(reader, address, at, snapshot, { refs: [item.ref], digests: [] })).covered;
+  };
   const check = async (reader: Pick<StateDatabase, "get">): Promise<boolean> => {
     const at = new Date((rt.clock ?? Date.now)()).toISOString();
     if (!(await studioAudioReviewConsent(reader, address, at, snapshot, { refs, digests: [] })).covered) return false;
     for (const copy of copies) if (!(await studioCopiedConsent(reader, copy, at)).covered) return false;
     return true;
   };
-  const covered = await rt.db.transaction(check);
+  const result = await rt.db.transaction(async (tx) => {
+    const covered = await check(tx);
+    const at = new Date((rt.clock ?? Date.now)()).toISOString();
+    return { covered, history: covered ? await Promise.all(history.map((item) => historyCovered(tx, item, at))) : [] };
+  });
   const assertCurrent = async (reader: Pick<StateDatabase, "get">): Promise<void> => {
-    if (covered && !(await check(reader))) throw new StudioStageCallRefused("view_changed", "the stage changed while it was being read");
+    if (!result.covered) return;
+    if (!(await check(reader))) throw new StudioStageCallRefused("view_changed", "the stage changed while it was being read");
+    const at = new Date((rt.clock ?? Date.now)()).toISOString();
+    for (const [index, allowed] of result.history.entries()) {
+      if (allowed && !(await historyCovered(reader, history[index]!, at))) {
+        throw new StudioStageCallRefused("view_changed", "the stage changed while it was being read");
+      }
+    }
   };
-  if (covered) return { view, assertCurrent };
+  if (result.covered) return { view: { ...view, versions: view.versions.filter((_, index) => result.history[index]) }, assertCurrent };
   const held = {
     ...view,
     status: { stamp: "held", word: "Held", line: STAGE_CONSENT_HOLD, links: [], engine: null },

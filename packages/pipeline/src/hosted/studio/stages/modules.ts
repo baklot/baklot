@@ -7,7 +7,8 @@ import { STUDIO_STAGE_MODULES } from "./index.ts";
  * Additional documents read by stage renderers beyond their bound artifacts. Patterns name the
  * actual input documents, not every document in the production. Effective sources are resolved
  * by the stage consent projection. @audio-plan selects its compiled contract documents;
- * @transcripts selects current take transcripts; @series selects the bound series layer.
+ * @transcripts selects current take transcripts; @series selects the bound series layer;
+ * @current-recordings limits bound recording and transcript artifacts to the current takes.
  */
 export const STUDIO_STAGE_DOCUMENT_INPUTS: Readonly<Record<CreativeStation, readonly string[]>> = {
   "animatic": [], "archive": [], "audience": [], "beat-map": ["script"], "bridges": [],
@@ -28,7 +29,7 @@ export const STUDIO_AUDIO_STAGE_DOCUMENT_INPUTS: Readonly<Partial<Record<Creativ
   "shot-plan": AUDIO_PLAN_DOCUMENTS,
   bridges: [...AUDIO_PLAN_DOCUMENTS, "animatic"],
   screening: ["animatic"],
-  voice: [...AUDIO_PLAN_DOCUMENTS, "recording-set", "@transcripts"],
+  voice: [...AUDIO_PLAN_DOCUMENTS, "recording-set", "@transcripts", "@current-recordings"],
   sources: [...AUDIO_PLAN_DOCUMENTS, "source/*", "recording/*/*"],
   pages: ["constraints", "@transcripts"],
 };

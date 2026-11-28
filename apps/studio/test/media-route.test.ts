@@ -568,10 +568,15 @@ describe("studio media route", () => {
           });
           const set = await readStudioArtifact(w.db, { ...audio.address, artifactId: "recording-set" });
           await writeStudioArtifact(w.db, { ...audio.address, artifactId: "recording-set", type: "recording-set", baseRevision: set?.pointer.revision ?? null,
-            content: { schemaVersion: 1, items: [{ recordingId: "interview", file: ref }] }, author: audio.person, origin: "human_edit", summary: "Recording set.", inputs: [ref] }, { clock: () => AUDIO_NOW });
+            content: { schemaVersion: 1, items: [{ recordingId: "interview", file: ref }] }, author: audio.person, origin: "human_edit", summary: n === 1 ? "Private words from the old take." : "Recording set.", inputs: [ref] }, { clock: () => AUDIO_NOW });
           return ref;
         };
         const old = await add(1, oldGrant.useId, "2026-11-17");
+        await writeStudioArtifact(w.db, {
+          ...audio.address, artifactId: "transcript/interview/1", type: "transcript", baseRevision: null,
+          content: { schemaVersion: 1, recordingId: "interview", recording: old, words: [{ text: "Old private words", startMs: 0, endMs: 20 }], text: "Old private words" },
+          author: { kind: "system", component: "studio.transcribe" }, origin: "transform", summary: "Transcribed.", inputs: [old], inputDigest: old.digest,
+        }, { clock: () => AUDIO_NOW });
         await add(2, grant.useId);
         const rt: StudioReviewRuntime = { ...audio.rt, clock: () => AUDIO_NOW + 2 * 86_400_000, media: audio.media };
         const oldRough = await audio.store.put({ ...audio.address, unitId: "intent", operation: "older-rough" }, Buffer.from("old rough with a recording"), "audio/mp4");
@@ -618,9 +623,14 @@ describe("studio media route", () => {
           const voiceMedia = w.path("voice", voiceCopy.proxy.digest, audio.address.productionId);
           expect((await request(port, roughMedia, owner, { range: "bytes=0-4" })).status).toBe(206);
           expect((await request(port, voiceMedia, owner, { range: "bytes=0-4" })).status).toBe(206);
+          const access = await studioAccessOf(w.db, { accountId: audio.address.accountId, email: `${audio.address.accountId}@example.test` }, audio.address.productionId);
+          const voiceView = await readScopedStudioStageView(rt, access, "voice", OPTIONS, ownerAgentGrants);
+          expect(voiceView.made.kind).toBe("player");
+          expect(voiceView.versions.map((version) => version.version)).toEqual([2]);
+          expect(JSON.stringify(voiceView)).not.toContain("Private words from the old take.");
+          expect(JSON.stringify(voiceView)).not.toContain("Old private words");
           expect((await request(port, path("screening", roughCopy.id), owner)).status).toBe(200);
           expect((await request(port, path("voice", voiceCopy.id), owner)).status).toBe(200);
-          const access = await studioAccessOf(w.db, { accountId: audio.address.accountId, email: `${audio.address.accountId}@example.test` }, audio.address.productionId);
           const view = await readScopedStudioStageView(rt, access, "screening", OPTIONS, ownerAgentGrants);
           const body = Buffer.from(JSON.stringify({ viewDigest: view.viewDigest }));
           const opened = await loopbackRequest(port, { method: "POST", path: `/api/studio/productions/${audio.address.productionId}/stages/screening/review-media`,
