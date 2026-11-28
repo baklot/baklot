@@ -37,6 +37,7 @@ import { candidateAwaitsReview, readStudioProductionRead, stillRejectedByRound, 
 import { studioStillRoundStage, studioTakeRoundStage } from "./production-rounds.ts";
 import { buildStudioSourceLedger, renderStudioReel, requestStudioReelReviewMedia, StudioReelUnavailable, type StudioReelStage } from "./reels.ts";
 import { stepStudioAudio } from "./production-audio-work.ts";
+import { publishStudioLoop, STUDIO_LOOP_GUARANTEE } from "./production-loop.ts";
 import { STUDIO_AUDIO_STAGES, studioAudioUnitsOf, type StudioAudioStage } from "./production-audio-read.ts";
 import { readStudioLipSyncNeeds, stepStudioLipSync } from "./production-lipsync.ts";
 import { readStudioRequestedUnits, readStudioTakeAsks, studioAudioReviseUnits, studioSteeringLines, type StudioRevisedUnit } from "./production-revise.ts";
@@ -378,7 +379,29 @@ function nextTake(ctx: Context, read: StudioProductionRead, item: StudioProducti
   }
   const note = takeRejectNote(read.view.review, item.shot.id, item.take.digest);
   if (note !== null) return { steering: [note] };
+  // A request that needs a loop is answered by the loop, not by another generation.
+  if (ask?.requirements.includes(STUDIO_LOOP_GUARANTEE) === true) return null;
   return ask === undefined ? null : { steering: studioSteeringLines(ask.steering) };
+}
+
+/**
+ * Step 4b: a loop of a take a request asked for. The loop is free to make, so it is made on the act that carries the request and not on
+ * every finished piece of work: a loop whose seam jumps leaves no record, and a later wake does not try it again.
+ */
+async function stepLoops(ctx: Context, read: StudioProductionRead): Promise<boolean> {
+  if (ctx.act.kind === "work_finished" || ctx.rt.tools === undefined || ctx.rt.media === undefined) return false;
+  const asks = await readStudioTakeAsks(ctx.rt, ctx.address, read);
+  for (const [shotId, ask] of asks) {
+    if (!ask.requirements.includes(STUDIO_LOOP_GUARANTEE)) continue;
+    const made = await publishStudioLoop(ctx.rt, ctx.address, read, shotId, ctx.epoch);
+    if (made.kind === "refused") {
+      hold(ctx, shotUnit(shotId).id, "decision_required", made.line);
+      continue;
+    }
+    ctx.result.opened.push(`loop:${shotId}`);
+    return true;
+  }
+  return false;
 }
 
 /** Step 4: the next take of a shot whose still a person approved, one action at a time. */
@@ -649,6 +672,7 @@ async function advanceOnce(ctx: Context, read: StudioProductionRead): Promise<"p
   if (await stepGates(ctx, read)) return "action";
   const before = ctx.result.enqueued.length;
   if (await stepTakes(ctx, read) || await stepStills(ctx, read)) return ctx.result.enqueued.length > before ? "action" : "progressed";
+  if (await stepLoops(ctx, read)) return "progressed";
   if (await stepRounds(ctx, read)) return "progressed";
   const audio = await stepAudio(ctx, read);
   if (audio !== null) return audio;

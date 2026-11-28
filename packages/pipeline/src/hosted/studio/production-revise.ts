@@ -68,7 +68,7 @@ export async function studioProductionRevise(rt: StudioRuntime, address: StudioA
 }
 
 /** What a unit is asked for again with: the words, and when the ask was made. */
-export interface StudioRevisedUnit { readonly steering: string; readonly at: number }
+export interface StudioRevisedUnit { readonly steering: string; readonly at: number; readonly requirements: readonly string[] }
 
 async function currentRequest(rt: StudioRuntime, address: StudioAddress, stage: StudioReviseStage): Promise<StudioAgentCandidate | null> {
   const rawHead = await rt.db.get<unknown>(agentCandidateHeadPath(address, stage));
@@ -93,7 +93,8 @@ export async function readStudioRequestedUnits(rt: StudioRuntime, address: Studi
   const keys = resolve(candidate.generation.unit);
   if (keys === null) return null;
   const asked = new Map<string, StudioRevisedUnit>();
-  for (const key of keys) asked.set(key, { steering: candidate.generation.steeringNote, at });
+  const requirements = candidate.generation.requirements.map((item) => item.guarantee);
+  for (const key of keys) asked.set(key, { steering: candidate.generation.steeringNote, at, requirements });
   return asked;
 }
 
@@ -134,7 +135,7 @@ export async function readStudioTakeAsks(rt: StudioRuntime, address: StudioAddre
       const made = await readStudioArtifact(rt.db, { ...address, artifactId: item.take.artifactId });
       if (made !== null && Date.parse(made.revision.createdAt) >= at) continue;
       const previous = asks.get(shotId);
-      if (previous === undefined || previous.at < at) asks.set(shotId, { steering, at });
+      if (previous === undefined || previous.at < at) asks.set(shotId, { steering, at, requirements: requested?.get(shotId)?.requirements ?? [] });
     }
   }
   return asks;
