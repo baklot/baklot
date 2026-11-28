@@ -16,6 +16,10 @@ import { studioMediaStep } from "./media-step.ts";
 import { studioProductionScorePlan, studioProductionSoundBeds, studioProductionVoiceLines } from "./production-audio.ts";
 import { readStageCalls, readStageNotes, type StageId } from "./stage-calls.ts";
 
+/** The summaries of a take kept from the animatic, which is how the pages tell a kept take from a recorded one. */
+export const STUDIO_KEPT_LINE = "The animatic's narration of this line, kept as the final voice.";
+export const STUDIO_KEPT_CUE = "The animatic's music, kept as the first cue.";
+
 export type StudioAudioStage = "voice" | "score" | "sound";
 export const STUDIO_AUDIO_STAGES: readonly StudioAudioStage[] = ["voice", "score", "sound"];
 

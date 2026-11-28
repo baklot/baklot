@@ -238,17 +238,25 @@ describe("the one-byte change and the failing control (B5)", () => {
   }
  });
 
- test("a commercial adapter change moves the preflight and voice continuity closures", () => {
-  const changed = buildGateRelease(withChangedByte("packages/pipeline/src/hosted/studio/commercial-input.ts", "Supplies commercial preflight"));
-  for (const id of Object.keys(BASE.instruments)) {
-   if (id === "plan-preflight-new-checks" || id === "voice-continuity") {
-    expect(changed.instruments[id]!.implementationDigest).not.toBe(BASE.instruments[id]!.implementationDigest);
-    expect(changed.instruments[id]!.controls).toEqual(BASE.instruments[id]!.controls);
-   } else {
-    expect(changed.instruments[id]).toEqual(BASE.instruments[id]);
-   }
+test("a commercial adapter change moves the preflight closure and no other: voice continuity reads its own check, not the shared adapters", () => {
+ const changed = buildGateRelease(withChangedByte("packages/pipeline/src/hosted/studio/commercial-input.ts", "Supplies commercial preflight"));
+ for (const id of Object.keys(BASE.instruments)) {
+  if (id === "plan-preflight-new-checks") {
+   expect(changed.instruments[id]!.implementationDigest).not.toBe(BASE.instruments[id]!.implementationDigest);
+   expect(changed.instruments[id]!.controls).toEqual(BASE.instruments[id]!.controls);
+  } else {
+   expect(changed.instruments[id]).toEqual(BASE.instruments[id]);
   }
- });
+ }
+});
+
+test("a byte of the voice continuity check moves its closure and no other", () => {
+ const changed = buildGateRelease(withChangedByte("packages/pipeline/src/hosted/studio/voice-continuity-check.ts", "Compares each generated line"));
+ for (const id of Object.keys(BASE.instruments)) {
+  if (id === "voice-continuity") expect(changed.instruments[id]!.implementationDigest).not.toBe(BASE.instruments[id]!.implementationDigest);
+  else expect(changed.instruments[id]).toEqual(BASE.instruments[id]);
+ }
+});
 
  test("over the starter's state, that change moves studioGateBinding for board, and not for plan or greenlight", () => {
   const moved = buildGateRelease(withChangedByte(BOARD_SOURCE, "reads no file"));

@@ -18,11 +18,10 @@ import { graphStateOf } from "./evaluation.ts";
 import { studioArtifactInputDigest } from "./graph.ts";
 import { enqueueStudioMediaJob, type StudioMediaJobInput } from "./media-jobs.ts";
 import { studioProductionMusicDraft, studioProductionScorePlan, studioProductionSoundBeds, studioProductionSoundDraft, studioProductionSpeechDraft, studioProductionVoiceLines } from "./production-audio.ts";
-import { readStudioAudioOwed, studioAudioFrontStep, studioAudioUnitsOf, STUDIO_AUDIO_STAGES, type StudioAudioOwed, type StudioAudioStage, type StudioAudioUnit } from "./production-audio-read.ts";
+import { STUDIO_KEPT_CUE, STUDIO_KEPT_LINE, readStudioAudioOwed, studioAudioFrontStep, studioAudioUnitsOf, STUDIO_AUDIO_STAGES, type StudioAudioOwed, type StudioAudioStage, type StudioAudioUnit } from "./production-audio-read.ts";
 import type { StudioProductionRead } from "./production-read.ts";
 
-export const STUDIO_KEPT_LINE = "The animatic's narration of this line, kept as the final voice.";
-export const STUDIO_KEPT_CUE = "The animatic's music, kept as the first cue.";
+export { STUDIO_KEPT_CUE, STUDIO_KEPT_LINE } from "./production-audio-read.ts";
 const SYSTEM = { kind: "system", component: "studio.production-audio" } as const;
 
 /** What the driver lends this step. Holding a unit writes nothing; it only says why the unit waits. */
