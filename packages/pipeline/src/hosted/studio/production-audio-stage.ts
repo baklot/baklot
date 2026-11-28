@@ -10,7 +10,7 @@ import type { StudioAddress } from "./controller-core.ts";
 import { validateCast } from "../../../../core/src/studio/documents/cast.ts";
 import { studioProductionSpeechDraft, studioProductionVoiceLines, studioUnsupportedVoiceSettings } from "./production-audio.ts";
 import type { StudioBindingState } from "./contract.ts";
-import { STUDIO_AUDIO_STAGES, STUDIO_KEPT_CUE, STUDIO_KEPT_LINE, studioAudioAnchorUnit, studioAudioConfirmedBudget, studioAudioFrontStep, studioAudioScratchOf, studioLipSyncSpeakingShots, studioAudioUnitsOf, type StudioAudioStage, type StudioAudioUnit } from "./production-audio-read.ts";
+import { STUDIO_AUDIO_STAGES, STUDIO_KEPT_CUE, STUDIO_KEPT_LINE, studioAudioAnchorUnit, studioAudioConfirmedBudget, studioAudioFrontStep, studioAudioScratchOf, studioLipSyncOpen, studioLipSyncSpeakingShots, studioAudioUnitsOf, type StudioAudioStage, type StudioAudioUnit } from "./production-audio-read.ts";
 import { UNKNOWN_MAKER } from "./production-stage-support.ts";
 import { StudioReelUnavailable, studioReelPlan, studioReelReviewSource } from "./reels.ts";
 import { studioPlayerMade, type StudioReviewRuntime } from "./review-media.ts";
@@ -159,6 +159,8 @@ export async function studioAudioStartItems(ctx: AudioCallContext, stage: Studio
  * the driver charges each to the newest call on those stages.
  */
 export async function studioLipSyncCallItems(ctx: AudioCallContext, stageId: "sources" | "takes" | "shot-review", call: "accept" | "send_back", given?: StudioProductionRead): Promise<readonly StudioStartsItem[]> {
+  // Held: no lip sync is started while nothing can check its speech, so none is priced (the preview is what admission would reserve).
+  if (!studioLipSyncOpen(ctx.rt)) return [];
   const read = given ?? await readStudioProductionRead(ctx.rt, ctx.address, ctx.reads);
   const speaking = studioLipSyncSpeakingShots(read);
   if (speaking.length === 0) return [];

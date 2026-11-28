@@ -17,7 +17,11 @@ import { makeStudioLoop, measureStudioLoopSeam } from "./techniques/make-a-loop.
 
 export type StudioLoopResult =
   | { readonly kind: "published"; readonly artifactId: string }
-  | { readonly kind: "refused"; readonly line: string };
+  | { readonly kind: "refused"; readonly line: string }
+  /** The worker's claim was taken over (its lease ended and another delivery claimed the request): it published nothing and records nothing. */
+  | { readonly kind: "lost" };
+
+class StudioLoopClaimLost extends Error {}
 
 /** The guarantee an agent's request names when the shot has to loop. */
 export const STUDIO_LOOP_GUARANTEE = "loop-seamless";
@@ -105,7 +109,7 @@ export async function releaseStudioLoopClaim(rt: StudioRuntime, address: StudioA
  * Makes the loop of a shot's current take and publishes it as the next take. Refuses, writing nothing, when the seam jumps. The loop's
  * media is the technique's output, owned and granted by the render port that made it, and the write holds the take it was made from.
  */
-export async function publishStudioLoop(rt: StudioRuntime, address: StudioAddress, read: StudioProductionRead, shotId: string, epoch: string | null): Promise<StudioLoopResult> {
+export async function publishStudioLoop(rt: StudioRuntime, address: StudioAddress, read: StudioProductionRead, shotId: string, epoch: string | null, claim: { readonly key: StudioLoopKey; readonly owner: string }): Promise<StudioLoopResult> {
   const item = read.shots.find((entry) => entry.shot.id === shotId);
   const candidate = item?.take;
   if (candidate === undefined || !candidate.ok || !candidate.current) return { kind: "refused", line: "The shot has no current take to loop." };
@@ -122,13 +126,21 @@ export async function publishStudioLoop(rt: StudioRuntime, address: StudioAddres
   if (!bound.ok) return { kind: "refused", line: `The loop's inputs are unavailable: ${bound.reasons.join("; ")}` };
   const current = await readStudioArtifact(rt.db, { ...address, artifactId });
   if (current !== null) return { kind: "refused", line: `${artifactId} is already made.` };
-  await writeStudioArtifact(rt.db, {
-    ...address, artifactId, type: "take", baseRevision: null, content: null, digest: made.loop.digest, author: { kind: "system", component: "studio.production-loop" },
-    origin: "transform", summary: `${shotId}, made into a seamless loop`, inputs: [takeRef], inputDigest: bound.digest,
-  }, { ...(rt.clock === undefined ? {} : { clock: rt.clock }), expectedEpoch: epoch }, async (tx) => {
-    const pointer = await tx.get<{ revision: number; digest: string }>(studioArtifactPointerPath(address.accountId, address.productionId, take.artifactId));
-    if (pointer?.revision !== take.revision || pointer.digest !== take.digest) throw new StateConflict("The take moved while the loop was made.");
-    return null;
-  });
+  try {
+    await writeStudioArtifact(rt.db, {
+      ...address, artifactId, type: "take", baseRevision: null, content: null, digest: made.loop.digest, author: { kind: "system", component: "studio.production-loop" },
+      origin: "transform", summary: `${shotId}, made into a seamless loop`, inputs: [takeRef], inputDigest: bound.digest,
+    }, { ...(rt.clock === undefined ? {} : { clock: rt.clock }), expectedEpoch: epoch }, async (tx) => {
+      // The publication is fenced by the claim, in the same transaction as the take: a worker whose claim was taken over writes no take.
+      const stored = await tx.get<StudioLoopAnswer>(studioLoopAnswerPath(address, claim.key.candidateId, claim.key.shotId, claim.key.take.digest));
+      if (stored === null || stored.outcome !== "claimed" || stored.owner !== claim.owner) throw new StudioLoopClaimLost("the claim on this loop is no longer this worker's");
+      const pointer = await tx.get<{ revision: number; digest: string }>(studioArtifactPointerPath(address.accountId, address.productionId, take.artifactId));
+      if (pointer?.revision !== take.revision || pointer.digest !== take.digest) throw new StateConflict("The take moved while the loop was made.");
+      return null;
+    });
+  } catch (error) {
+    if (error instanceof StudioLoopClaimLost) return { kind: "lost" };
+    throw error;
+  }
   return { kind: "published", artifactId };
 }

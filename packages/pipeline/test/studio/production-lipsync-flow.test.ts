@@ -147,7 +147,8 @@ describe("P5: a lip sync is held unless a call's confirmed price and the speaker
     const take = state.artifacts.get("take/SH02/1")!;
     const voice = state.artifacts.get("voice-take/l1/2")!;
     const media = { store: { async stat(_address: unknown, digest: string) { return { digest, bytes: 4096, mediaType: digest === take.digest ? "video/mp4" : "audio/wav", durationSeconds: 5 }; } } };
-    const rt = { ...world.rt, media: media as never };
+    // These prove the paths behind the hold on lip sync, so the runtime here can check speech; no production runtime can yet.
+    const rt = { ...world.rt, lipSyncSpeechVerified: true as const, media: media as never };
     const read = await readStudioProductionRead(rt, ADDRESS, { release: world.release, agentGrants: [] });
     const needs = new Map([["SH02", { kind: "due" as const, take, voice, lineId: "l1", speakerId: "narrator" }]]);
     const held: [string, string, string][] = [];

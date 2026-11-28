@@ -104,3 +104,8 @@ export async function sourcesDecision(world: SpeakingWorld, call: "accept" | "se
   await studioRecordStageDecision(world.rt, ADDRESS, { person: world.owner, stageId: "sources", challengeId: prepared.challengeId, response: passkeyResponse(prepared) }, { verifier: testPasskeyVerifier });
   return { view, challengeId: prepared.challengeId };
 }
+
+/** The world as a runtime that can check the speech of a synced take would see it: the hold on lip sync is off, so the paths behind it can be proven. No production runtime is this. */
+export function speechVerified(world: SpeakingWorld): SpeakingWorld {
+  return { ...world, rt: { ...world.rt, lipSyncSpeechVerified: true } };
+}

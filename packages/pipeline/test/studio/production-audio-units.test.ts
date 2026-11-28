@@ -228,7 +228,7 @@ describe("lip sync", () => {
     const read = await readStudioProductionRead(world.rt, ADDRESS, { release: world.release, agentGrants: [] });
     const held: Array<[string, string, string]> = [];
     const needs = new Map<string, StudioLipSyncNeed>([["SH02", { kind: "held", reason: "decision_required", detail: "The shot list names a different voice file than the line's current voice take." }]]);
-    const queued = await stepStudioLipSync({ rt: world.rt, address: ADDRESS, read, epoch: null, hold: (unit, reason, detail) => { held.push([unit, reason, detail]); } }, needs);
+    const queued = await stepStudioLipSync({ rt: { ...world.rt, lipSyncSpeechVerified: true }, address: ADDRESS, read, epoch: null, hold: (unit, reason, detail) => { held.push([unit, reason, detail]); } }, needs);
     expect(queued).toBeNull();
     expect(held).toEqual([["shot/SH02", "decision_required", "The shot list names a different voice file than the line's current voice take."]]);
     void ACCOUNT;

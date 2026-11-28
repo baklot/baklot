@@ -410,11 +410,13 @@ async function stepLoops(ctx: Context, read: StudioProductionRead): Promise<bool
     if (owner === null) continue;
     let made: Awaited<ReturnType<typeof publishStudioLoop>>;
     try {
-      made = await publishStudioLoop(ctx.rt, ctx.address, read, shotId, ctx.epoch);
+      made = await publishStudioLoop(ctx.rt, ctx.address, read, shotId, ctx.epoch, { key, owner });
     } catch (error) {
       await releaseStudioLoopClaim(ctx.rt, ctx.address, ctx.epoch, key, owner);
       throw error;
     }
+    // A claim taken over by another delivery is that delivery's to answer: this worker published nothing and records nothing.
+    if (made.kind === "lost") continue;
     await recordStudioLoopAnswer(ctx.rt, ctx.address, ctx.epoch, key, owner, { outcome: made.kind === "published" ? "published" : "refused", line: made.kind === "published" ? made.artifactId : made.line });
     if (made.kind === "refused") {
       hold(ctx, shotUnit(shotId).id, "decision_required", made.line);

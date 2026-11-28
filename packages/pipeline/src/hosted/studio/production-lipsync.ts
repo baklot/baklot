@@ -17,7 +17,7 @@ import { studioArtifactInputDigest } from "./graph.ts";
 import { enqueueStudioMediaJob, type StudioMediaJobInput } from "./media-jobs.ts";
 import { studioAudioUnitsOf, readStudioMediaStep } from "./production-audio-read.ts";
 import { studioCallBudgetId } from "./call-budget.ts";
-import { studioDecisionPriceActs, studioNewestFiniteBudget, type StudioPriceAct } from "./production-audio-read.ts";
+import { STUDIO_LIPSYNC_UNAVAILABLE, studioDecisionPriceActs, studioLipSyncOpen, studioNewestFiniteBudget, type StudioPriceAct } from "./production-audio-read.ts";
 import { studioNotedShotsOfCall } from "./production-revise.ts";
 import { ensureStudioSpeakerVoiceUse } from "./production-rights.ts";
 import { readStageCalls } from "./stage-calls.ts";
@@ -50,6 +50,8 @@ async function needOf(rt: StudioRuntime, address: StudioAddress, read: StudioPro
   const lineIds = [...(shot.narrationCueId === null ? [] : [shot.narrationCueId]), ...("dialogue" in audio ? audio.dialogue.map((line) => line.id) : [])];
   const unit = voices.find((candidate) => lineIds.some((id) => candidate.key === `line/${id}`));
   if (unit === undefined || !item.take.ok || !item.take.current || item.gates.technical !== "passed") return null;
+  // The one hold: while nothing can check the speech of a synced take, nothing is started for it.
+  if (!studioLipSyncOpen(rt)) return { kind: "held", reason: "not_started", detail: STUDIO_LIPSYNC_UNAVAILABLE };
   const take = read.view.state.artifacts.get(item.take.artifactId);
   if (take === undefined) return null;
   // A take that already carries the line's voice is not finished until its speech is measured: nothing here hears it, so it is not offered for a round.
@@ -117,6 +119,10 @@ async function lipSyncBudgetOf(ctx: StudioLipSyncContext, shotId: string): Promi
 /** Enqueues the first lip sync that is due. Returns the action it queued, or null when nothing is due or every due shot is held. */
 export async function stepStudioLipSync(ctx: StudioLipSyncContext, needs: ReadonlyMap<string, StudioLipSyncNeed>): Promise<string | null> {
   const { rt, address } = ctx;
+  if (!studioLipSyncOpen(rt)) {
+    for (const shotId of needs.keys()) ctx.hold(`shot/${shotId}`, "not_started", STUDIO_LIPSYNC_UNAVAILABLE);
+    return null;
+  }
   for (const [shotId, need] of needs) {
     const unit = `shot/${shotId}`;
     if (need.kind === "held") {

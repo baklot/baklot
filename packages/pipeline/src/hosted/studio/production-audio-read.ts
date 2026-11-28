@@ -296,3 +296,21 @@ export function studioLipSyncSpeakingShots(read: StudioProductionRead): readonly
     return voice.units.some((unit) => lineIds.some((id) => unit.key === `line/${id}`));
   }).map((item) => item.shot.id);
 }
+
+/**
+ * The single hold on lip sync. A lip sync joins a voice to a take, and what comes back is judged only by a measurement that the take's speech matches
+ * the line; nothing records that measurement yet, so a synced take could never advance. Until a path that records and consumes it exists, no lip sync
+ * is started (no enqueue, no reservation), none is priced, and the shots it concerns say so. The code behind it stays, and runs where the runtime says
+ * speech is verified (`lipSyncSpeechVerified`), which no production runtime sets.
+ */
+export const STUDIO_LIPSYNC_UNAVAILABLE = "Lip sync is not available yet: nothing here can check that the picture matches the speech, so this shot is held rather than paid for.";
+
+export function studioLipSyncOpen(rt: { readonly lipSyncSpeechVerified?: true }): boolean {
+  return rt.lipSyncSpeechVerified === true;
+}
+
+/** One line for each speaking shot, saying the plain reason it is held. Empty when lip sync is open or no shot speaks. */
+export function studioLipSyncHeldLines(rt: { readonly lipSyncSpeechVerified?: true }, read: StudioProductionRead): readonly string[] {
+  if (studioLipSyncOpen(rt)) return [];
+  return studioLipSyncSpeakingShots(read).map((shotId) => `${shotId}: ${STUDIO_LIPSYNC_UNAVAILABLE}`);
+}

@@ -884,6 +884,8 @@ export interface StudioEditorialRuntime {
 
 /** What the front door is built over. `interpreter` null means Change is unavailable for the account. */
 export interface StudioRuntime {
+  /** Set only where a path records and consumes a speech verification of a lip-synced take. None does yet: lip sync is held, unpaid and unpriced. */
+  readonly lipSyncSpeechVerified?: true;
   db: StateDatabase;
   /** Test-only simulation, accepted only for an in-memory database. It is not rollout evidence. */
   testOnlySimulatedHoldWriterCutover?: (reader: Pick<StateTransaction, "get">) => Promise<boolean>;
