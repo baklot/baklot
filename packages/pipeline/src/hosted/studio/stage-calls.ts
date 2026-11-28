@@ -1,4 +1,6 @@
 import { randomBytes } from "node:crypto";
+import { newStudioCallBudget, studioCallBudgetId } from "./call-budget.ts";
+import type { StudioCallCeiling } from "./starts.ts";
 import { creativeStationSchema, principalSchema, type ArtifactRef, type CreativeStation, type Principal } from "../../../../core/src/studio/common.ts";
 import type { StudioGateRelease } from "../../../../core/src/studio/gate-release.ts";
 import { validateSeriesState } from "../../../../core/src/studio/documents/series-state.ts";
@@ -53,7 +55,7 @@ export interface StudioStageDecisionHandler {
  record(rt: StudioRuntime, address: StudioAddress, input: { person: StudioPerson; challengeId: string; response: Json }, options: { verifier: StudioAssertionVerifier; prepareWrites?: StudioDecisionWritePreparation }): Promise<{ readonly decisionIds: readonly string[] }>;
 }
 
-export type StudioStageCallRefusalCode = "not_found" | "view_changed" | "notes_open" | "note_required" | "not_waiting" | "not_ready" | "passkey_required" | "invalid_body" | "not_author" | "not_open" | "not_a_decision" | "not_eligible" | "challenge_expired" | "choice_unavailable" | "model_not_eligible";
+export type StudioStageCallRefusalCode = "not_found" | "view_changed" | "notes_open" | "note_required" | "not_waiting" | "not_ready" | "passkey_required" | "invalid_body" | "not_author" | "not_open" | "not_a_decision" | "not_eligible" | "challenge_expired" | "choice_unavailable" | "model_not_eligible" | "price_changed" | "price_unconfirmed";
 export class StudioStageCallRefused extends Error {
  constructor(readonly code: StudioStageCallRefusalCode, message: string, readonly line?: string) { super(message); this.name = "StudioStageCallRefused"; }
 }
@@ -123,6 +125,10 @@ export interface StudioStageCallView {
  readonly version: number | null;
  readonly binding: StudioStageBinding;
  readonly viewDigest: string;
+ /** The digest of the starts lines the stage shows (what the call starts and the most it can cost), when it shows any. It is part of `viewDigest`. */
+ readonly startsDigest?: string;
+ /** The amounts the two calls' starts lines print, in microdollars, or null where no amount is printed. The call records the one it makes as its confirmed price. */
+ readonly startsCeilings?: { readonly accept: StudioCallCeiling; readonly sendBack: StudioCallCeiling };
  /** The decision handler's own digest as this view was read, when the stage has one. The view digest covers it. */
  readonly decisionViewDigest?: string | null;
  readonly notReadyLine?: string;
@@ -285,11 +291,13 @@ export function stageCallState(calls: readonly StageCall[], bindingDigest: strin
  for (let index = calls.length - 1; index >= 0; index--) if (calls[index]!.binding.digest === bindingDigest) return calls[index]!;
  return null;
 }
-export function stageViewDigest(parts: { readonly binding: StudioStageBinding; readonly status: { readonly stamp: string; readonly word: string }; readonly notes: readonly StudioNoteState[]; readonly current: StageCall | StudioDecisionCall | null; readonly decisionViewDigest: string | null; readonly player?: string | null }): string {
+export function stageViewDigest(parts: { readonly binding: StudioStageBinding; readonly status: { readonly stamp: string; readonly word: string }; readonly notes: readonly StudioNoteState[]; readonly current: StageCall | StudioDecisionCall | null; readonly decisionViewDigest: string | null; readonly player?: string | null; readonly starts?: string | null }): string {
  const openNoteIds = parts.notes.filter((item) => item.state === "open" || item.state === "sent").map((item) => item.note.id).sort();
  return studioDigest({
   bindingDigest: parts.binding.digest, status: { stamp: parts.status.stamp, word: parts.status.word }, openNoteIds, currentCall: parts.current, decisionViewDigest: parts.decisionViewDigest,
-  ...(parts.player == null ? {} : { player: parts.player })
+  ...(parts.player == null ? {} : { player: parts.player }),
+  // What the call starts and the most it can cost is part of what the person decides on: a changed price is a changed view.
+  ...(parts.starts == null ? {} : { starts: parts.starts })
  });
 }
 export function stageCallFence(binding: StudioStageBinding, calls: StudioStageCallsHead | null, notes: StudioStageNotesHead | null, source: StudioStageSourceFence): StudioStageCallFence {
@@ -537,6 +545,8 @@ function nextId(prefix: "call" | "note"): string { return `${prefix}_${randomByt
 export interface StageCallInput {
  readonly person: StudioPerson; readonly call: "accept" | "send_back"; readonly clientViewDigest: string; readonly view: StudioStageCallView;
  readonly expectedEpoch?: string | null; readonly guard?: (tx: StateTransaction) => Promise<void>;
+ /** The amount the person was shown the call can cost, which the work it starts then counts against. Null: no number was shown (it could not be bounded, or nothing spends). */
+ readonly ceilingMicros?: StudioCallCeiling;
 }
 
 /**
@@ -588,8 +598,10 @@ async function recordCall(rt: StudioRuntime, address: StudioAddress, input: Stag
   const continuation = journal === null ? null : journal.append({ kind: "stage_call", stageId: input.view.stageId, callId });
   const study = imported ? null : studioStudyForCall({ stageId: input.view.stageId, call: input.call, callId });
   const studyWrite = study === null ? null : await prepareStudioStudyRequest(tx, address, { ...study, authorizedEpoch: workFence.epoch });
-  assertStateMutationBudget([head, checked.value, ...(journal?.mutationDocuments() ?? []), ...(studyWrite?.documents ?? [])]);
+  const budget = input.ceilingMicros === undefined || input.ceilingMicros === null ? null : newStudioCallBudget(address, studioCallBudgetId("stage_call", callId), input.ceilingMicros === "unbounded" ? null : input.ceilingMicros);
+  assertStateMutationBudget([head, checked.value, ...(journal?.mutationDocuments() ?? []), ...(studyWrite?.documents ?? []), ...(budget === null ? [] : [budget.value])]);
   tx.create(studioStageCallPath(address, input.view.stageId, callId), checked.value);
+  if (budget !== null) tx.create(budget.path, budget.value);
   tx.set(studioStageCallsHeadPath(address, input.view.stageId), head);
   journal?.write();
   studyWrite?.write(tx);

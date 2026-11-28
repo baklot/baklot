@@ -3,7 +3,7 @@ import { artifactIdSchema, digestSchema, positiveIntegerSchema, providerIdSchema
 import { studioGuaranteeIdSchema } from "./guarantees.ts";
 import { validateWithZod, type StudioValidationResult } from "./validation.ts";
 
-export const STUDIO_TECHNIQUE_RUN_SCHEMA_SHA256 = "a9ef2843ecf4121f97bb324e5a80aeb64d99ea5f8c3af9da05a09b4e615d4513";
+export const STUDIO_TECHNIQUE_RUN_SCHEMA_SHA256 = "90fafd8f81313df636a0ce30ca3e6e8b9c25e68279c2c99ea5310868fd7de98e";
 export const STUDIO_TECHNIQUE_RUN_FORMAT = "studio-technique-run-v1";
 const text = z.string().min(1);
 const id = z.string().regex(/^[a-z][a-z0-9-]*$/);

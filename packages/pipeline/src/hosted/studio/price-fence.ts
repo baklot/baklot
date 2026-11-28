@@ -1,0 +1,67 @@
+import { hostedProductionPath } from "../production-state.ts";
+import { productionBudgetPath, stationBudgetPath } from "../budget-state.ts";
+import { operationClassSettingsPath } from "../operation-class-settings.ts";
+import { creativeStationSchema } from "../../../../core/src/studio/common.ts";
+import { agentExecutorPath } from "./agent-records.ts";
+import { studioDigest } from "./contract.ts";
+import type { StudioAddress, StudioReader } from "./controller-core.ts";
+import { StudioStageCallRefused } from "./stage-calls.ts";
+import type { StudioCallCeiling } from "./starts.ts";
+
+/**
+ * The stored settings a stage call's price stands on: the account's per-operation caps, the production's spending limit, every
+ * station's spending limit (a station with less room than the caps imply lowers the printed amount) and who runs the agent
+ * work. Spending itself is not in it (the printed price already moves with the room that is left). A call reads it with the
+ * view it was shown and again where it commits, so a cap or limit moved in another tab between the two refuses the call.
+ *
+ * The fence tells the person the price moved. What stops the work from costing more than was shown is the call budget the
+ * confirmed amount is recorded as (`call-budget.ts`), which admission counts down.
+ */
+export async function studioPriceFence(reader: StudioReader, address: StudioAddress): Promise<string> {
+  const [caps, budget, executor, stations] = await Promise.all([
+    reader.get<unknown>(operationClassSettingsPath(address.accountId)),
+    reader.get<{ readonly limitMicros?: unknown } | null>(productionBudgetPath(address.accountId, address.productionId)),
+    reader.get<unknown>(agentExecutorPath(address.accountId)),
+    Promise.all(creativeStationSchema.options.map(async (stationId) => {
+      const station = await reader.get<{ readonly limitMicros?: unknown } | null>(stationBudgetPath(address.accountId, address.productionId, stationId));
+      return [stationId, station?.limitMicros ?? null] as const;
+    })),
+  ]);
+  return studioDigest({ caps, limit: budget?.limitMicros ?? null, executor, stations: stations.filter(([, limit]) => limit !== null) });
+}
+
+/**
+ * Whether a decision would start paid work whose price its recorder was not shown: the owner's own preview could not bound it
+ * (`"unbounded"`), or an approver, whose page hides prices, would start any paid work, priced or not (work in no call price still reserves production funds). Either is refused (`price_unconfirmed`).
+ */
+export function studioDecisionPriceUnconfirmed(input: { readonly shown: StudioCallCeiling; readonly approverStartsPaidWork: boolean }): boolean {
+  return input.shown === "unbounded" || input.approverStartsPaidWork;
+}
+
+/** Where a prepared decision keeps the price it was prepared under, until its passkey step records it. */
+export function studioPriceFencePath(address: StudioAddress, challengeId: string): string {
+  return `${hostedProductionPath(address.accountId, address.productionId)}/priceFences/${challengeId}`;
+}
+
+/** The price a decision was prepared under: the fence of the settings it stood on, and the amount the person was shown (null where none was). */
+export interface StudioPreparedPrice {
+  readonly fence: string;
+  readonly ceilingMicros: StudioCallCeiling;
+}
+
+/** The record a decision's preparation writes, in the transaction that creates its challenge. */
+export function studioPreparedPriceWrite(address: StudioAddress, challengeId: string, price: StudioPreparedPrice): { readonly path: string; readonly value: { readonly format: "studio-price-fence-v1"; readonly fence: string; readonly ceilingMicros: StudioCallCeiling } } {
+  return { path: studioPriceFencePath(address, challengeId), value: { format: "studio-price-fence-v1", fence: price.fence, ceilingMicros: price.ceilingMicros } };
+}
+
+/** Refuses with `price_changed` when the settings the price stands on moved since the fence was taken. */
+export async function assertStudioPriceFence(reader: StudioReader, address: StudioAddress, fence: string): Promise<void> {
+  if (await studioPriceFence(reader, address) !== fence) throw new StudioStageCallRefused("price_changed", "the price this call showed has changed");
+}
+
+/** The price a decision was prepared under, to be checked where its passkey step records it. Null when none was kept. */
+export async function readStudioPreparedPrice(reader: StudioReader, address: StudioAddress, challengeId: string): Promise<StudioPreparedPrice | null> {
+  const stored = await reader.get<{ readonly format: string; readonly fence: string; readonly ceilingMicros?: number | "unbounded" | null } | null>(studioPriceFencePath(address, challengeId));
+  if (stored?.format !== "studio-price-fence-v1" || typeof stored.fence !== "string") return null;
+  return { fence: stored.fence, ceilingMicros: stored.ceilingMicros === "unbounded" ? "unbounded" : typeof stored.ceilingMicros === "number" && Number.isSafeInteger(stored.ceilingMicros) && stored.ceilingMicros >= 0 ? stored.ceilingMicros : null };
+}
