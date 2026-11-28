@@ -18,9 +18,8 @@ import type { StudioGateRelease } from "../../../../core/src/studio/gate-release
 import { studioPipelineFor } from "./pipelines.ts";
 import type { BacklotRunState, StationRunState, UnitBeat, UnitRunState } from "../../run.ts";
 import type { PipelineSpec, StationSlug } from "../../schema.ts";
-import { StateConflict, type Json, type StateDatabase } from "../production-state.ts";
+import { StateConflict, type Json, type StateDatabase, type StateTransaction } from "../production-state.ts";
 import { loadHistory } from "../state-history.ts";
-import { canonicalStateJson } from "../state-values.ts";
 import {
  studioDigest,
  CUT_UNIT,
@@ -28,6 +27,8 @@ import {
  INTENT_UNIT,
  STUDIO_UNIT_GATES,
  studioProduceRefs,
+ shotUnit,
+ studioArtifactPointerPath,
  studioProductionScope,
  studioUnitOf,
  type StudioControllerHead,
@@ -50,9 +51,16 @@ import {
  type StudioCommitFence,
  type StudioCommitted,
 } from "./controller-core.ts";
+import { readStageCalls, readStageCallsHead, readStageSourceFence, stageCallState, type StudioStageBindingRead, type StudioStageCallsHead } from "./stage-calls.ts";
 
 /** A transition's result: the committed production and head, and the unit ids the transition resolved or reconciled. */
 export type StudioLockResult = StudioCommitted & { readonly units: readonly string[] };
+
+/** The Final checks acceptance and the exact source on which it was revalidated after resolving units. */
+export interface StudioProduceFinalAcceptance {
+ readonly binding: StudioStageBindingRead;
+ readonly callsHead: StudioStageCallsHead;
+}
 
 /** The view of a production that may move: started, active, and bound to the current plan pointer. */
 type LockableView = StudioProductionView & { readonly head: StudioControllerHead; readonly run: StudioRunValue; readonly evaluation: StudioEvaluation };
@@ -127,7 +135,7 @@ function withDeliverUnit(units: readonly UnitRunState[], outputs: readonly strin
 }
 
 /** The cut manifest a produce lock writes (L33): the edit decision, the cut lock decisions, the masters and every produce unit's bindings. */
-function cutManifestOf(view: LockableView) {
+function cutManifestOf(view: StudioProductionView, evaluation: StudioEvaluation) {
  const cutLockDecisionIds = view.human.evidence
   .filter((item) => item.unitId === CUT_UNIT.id && item.gate === "cut_lock")
   .map((item) => item.evidenceId)
@@ -136,7 +144,7 @@ function cutManifestOf(view: LockableView) {
   .filter((artifact) => artifact.type === "master")
   .map((artifact) => ({ artifactId: artifact.artifactId, digest: artifact.digest }))
   .sort((a, b) => (a.artifactId < b.artifactId ? -1 : a.artifactId > b.artifactId ? 1 : 0));
- const unitBindings = Object.fromEntries(view.evaluation.units.filter((item) => PRODUCE_KINDS.includes(item.unit.kind)).map((item) => [item.unit.id, item.bindings]));
+ const unitBindings = Object.fromEntries(evaluation.units.filter((item) => PRODUCE_KINDS.includes(item.unit.kind)).map((item) => [item.unit.id, item.bindings]));
  return { editDecisionDigest: view.state.artifacts.get("edit-decision")?.digest ?? null, cutLockDecisionIds, masterDigests, unitBindings };
 }
 
@@ -152,11 +160,20 @@ async function lockedManifestOf(db: StateDatabase, address: StudioAddress, head:
  return null;
 }
 
+/** The stored station flag can outlive its manifest. Compare it to every current produce binding. */
+export async function studioProduceLockCurrent(db: StateDatabase, address: StudioAddress, view: StudioProductionView): Promise<boolean> {
+ if (view.head === null || view.evaluation === null || view.run?.run.stations.find((station) => station.slug === "produce")?.status !== "locked") return false;
+ const locked = await lockedManifestOf(db, address, view.head);
+ if (locked === null) return false;
+ const manifest = cutManifestOf(view, view.evaluation);
+ return studioDigest(locked) === studioDigest(manifest);
+}
+
 /**
  * Commits one lock or resolve transition: the fences are the view's revision and head, the artifact and review fence the view
  * was evaluated under, and no action may be outstanding.
  */
-async function commitLock(db: StateDatabase, address: StudioAddress, view: LockableView, fence: StudioCommitFence, run: StudioRunValue, kind: string, payload: Json, options: StudioGateLeaseOptions): Promise<StudioCommitted> {
+async function commitLock(db: StateDatabase, address: StudioAddress, view: LockableView, fence: StudioCommitFence, run: StudioRunValue, kind: string, payload: Json, options: StudioGateLeaseOptions, guard?: (tx: StateTransaction) => Promise<void>): Promise<StudioCommitted> {
  const revision = view.production.revision;
  return commitStudioTransition(
   db,
@@ -169,6 +186,7 @@ async function commitLock(db: StateDatabase, address: StudioAddress, view: Locka
    payload,
    run,
    fence,
+   ...(guard === undefined ? {} : { guard }),
   },
   options,
  );
@@ -255,14 +273,15 @@ export async function resolveStudioUnits(db: StateDatabase, address: StudioAddre
  * deliver unit. The revision moves once. A produce lock on the same cut manifest as the latest one is refused as a duplicate;
  * a changed manifest with every unit passed locks again (S8 decision 5).
  */
-export async function lockStudioProduce(db: StateDatabase, address: StudioAddress, options: StudioGateLeaseOptions): Promise<StudioLockResult> {
+export async function lockStudioProduce(db: StateDatabase, address: StudioAddress, options: StudioGateLeaseOptions & { readonly finalAcceptance?: StudioProduceFinalAcceptance }): Promise<StudioLockResult> {
  const { view, fence } = await captureView(db, address, options.release);
  const intent = view.evaluation.graph.stations.find((station) => station.id === "intent");
  if (intent?.status !== "passed") throw new StudioControllerRefused("produce waits for intent to lock", [`intent is ${intent?.status ?? "absent"}`]);
- const manifest = cutManifestOf(view);
+ const manifest = cutManifestOf(view, view.evaluation);
+ const manifestDigest = studioDigest(manifest);
  if (stationOf(view.run.run, "produce").status === "locked") {
   const locked = await lockedManifestOf(db, address, view.head);
-  if (locked !== null && canonicalStateJson(locked) === canonicalStateJson(manifest)) throw new StateConflict("produce is already locked on this cut manifest");
+  if (locked !== null && studioDigest(locked) === manifestDigest) throw new StateConflict("produce is already locked on this cut manifest");
  }
  const units = view.evaluation.graph.stations.find((station) => station.id === "produce")?.units ?? [];
  if (units.length === 0) throw new StudioControllerRefused("produce has no units to lock", ["the run holds no produce unit"]);
@@ -273,7 +292,6 @@ export async function lockStudioProduce(db: StateDatabase, address: StudioAddres
 
  const at = iso(nowOf(options));
  const run = view.run.run;
- const manifestDigest = studioDigest(manifest);
  const next: BacklotRunState = {
   ...run,
   updatedAt: at,
@@ -285,6 +303,23 @@ export async function lockStudioProduce(db: StateDatabase, address: StudioAddres
   }),
  };
  const ids = units.map((unit) => unit.id);
- const committed = await commitLock(db, address, view, fence, { ...view.run, run: next }, "studio.lock", asJson({ station: "produce", manifest }), options);
+ const accepted = options.finalAcceptance;
+ const guard = accepted === undefined ? undefined : async (tx: StateTransaction): Promise<void> => {
+  const [calls, source, finished] = await Promise.all([
+   readStageCallsHead(tx, address, "qc"),
+   readStageSourceFence(tx, address, accepted.binding.source.series?.id ?? null),
+   tx.get<{ readonly revision: number; readonly digest: string }>(studioArtifactPointerPath(address.accountId, address.productionId, "finished-cut")),
+  ]);
+  const ref = accepted.binding.binding.artifacts.find((item) => item.artifactId === "finished-cut");
+  if (studioDigest(calls) !== studioDigest(accepted.callsHead) || studioDigest(source) !== studioDigest(accepted.binding.source)
+   || ref === undefined || finished?.revision !== ref.revision || finished.digest !== ref.digest) {
+   throw new StateConflict("the final checks acceptance or its render moved");
+  }
+  const call = stageCallState(await readStageCalls(tx, address, "qc", calls), accepted.binding.binding.digest);
+  if (call?.call !== "accept" || studioDigest(call.binding) !== studioDigest(accepted.binding.binding)) {
+   throw new StateConflict("the final checks acceptance or its assembly binding moved");
+  }
+ };
+ const committed = await commitLock(db, address, view, fence, { ...view.run, run: next }, "studio.lock", asJson({ station: "produce", manifest }), options, guard);
  return { ...committed, units: ids };
 }

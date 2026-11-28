@@ -1,5 +1,6 @@
 import { confirmStudioStudyPrice } from "./study-price.ts";
-import { STUDIO_UNPRICED_BUDGET, studioActionBudgetId, studioCallBudgetId, studioOperationBudgetId, studioWorkBilledTo } from "./call-budget.ts";
+import { hasFiniteStudioWorkBudget, hasStudioEditorialMakeConfirmation, isStudioEditorialStage, newStudioCallBudget, newStudioEditorialMakeConfirmation, readStudioCallBudget, STUDIO_EDITORIAL_PRICE_LINE, STUDIO_UNPRICED_BUDGET, StudioEditorialBudgetUnconfirmed, studioActionBudgetId, studioCallBudgetId, studioEditorialMakeBudgetId, studioEditorialMakeConfirmationPath, studioEditorialMakeNeedsConfirmation, studioOperationBudgetId, studioWorkBilledTo } from "./call-budget.ts";
+import { prepareStudioOpenWork } from "./open-work-index.ts";
 import { randomBytes } from "node:crypto";
 import { studioAgentItemPatterns, studioAgentTaskForMedium, studioAgentTaskSchema, type StudioAgentTask } from "../../../../core/src/studio/agent-task.ts";
 import type { StudioStageDefinition } from "../../../../core/src/studio/stage.ts";
@@ -53,6 +54,8 @@ import { effectiveStageDefinition, loadStudioStageRegistry, studioEvidenceStatio
 import { studioStageModuleFor } from "./stages/modules.ts";
 import { readStudioStageCallView, type StudioStageViewOptions } from "./stage-view.ts";
 import { STUDIO_GATE_RELEASE } from "./release-data.ts";
+import { assertStudioPriceFence, studioPriceFence } from "./price-fence.ts";
+import { studioEditorialHeldMake, studioEditorialHeldMakeStartsDetailed } from "./starts.ts";
 import { studioCommissionPath, parseStudioCommissionRecord, readStudioCommission } from "./commission-store.ts";
 import type { StudioProductionView } from "./controller.ts";
 import { STUDIO_DEPENDENCY_GRAPH } from "./dependency-graph.ts";
@@ -389,6 +392,7 @@ export async function assertAgentWorkFenceInTransaction(tx: StateTransaction, rt
   if (work === null) throw new StateConflict("work not found");
   const now = nowOf(rt);
   assertLease(work, lease, now, rt.maxClockSkewMs);
+  if (work.executor !== null && !await hasStudioEditorialMakeConfirmation(tx, address, work, work.executor)) throw new StudioEditorialBudgetUnconfirmed();
   if (work.executor === "studio") assertRunner(index, runner, now, rt.maxClockSkewMs);
   if (studioDigest(source) !== studioDigest(fence.source) || heads.some((head, i) => studioDigest(head) !== fence.heads[i]!.digest) || studioDigest(notes) !== fence.notesHeadDigest || (commission === null ? null : studioDigest(commission)) !== fence.commissionDigest || (fence.candidate !== null && (studioDigest(candidateHead) !== fence.candidate.headDigest || studioDigest(candidateRecord) !== fence.candidate.recordDigest))) throw new StateConflict("binding_moved");
   if (provenance.some((value, index) => studioDigest(value) !== fence.provenance[index]!.digest)) throw new StateConflict("binding_moved");
@@ -616,6 +620,10 @@ function matches(id: string, pattern: string): boolean {
   const actual = id.split("/"); const wanted = pattern.split("/");
   return actual.length === wanted.length && wanted.every((part, index) => part === "*" || part === actual[index]);
 }
+function readNeedsReviewCopy(stage: StudioStageDefinition, read: StudioAgentTask["reads"][number], medium: StudioMedium): boolean {
+  return read.medium === "video" || read.medium === "audio"
+    || (read.medium === "image" && studioStageModuleFor(stage.id, medium).reviewSourceDeferred === true);
+}
 async function requiredInstrumentsPassed(env: PreparedEnvironment, stageId: CreativeStation): Promise<boolean> {
   const view = await env.source.productionView();
   const registry = loadStudioStageRegistry();
@@ -652,6 +660,43 @@ interface AgentReadSubject {
   readonly bases: StudioAgentWorkRecord["bases"];
   readonly makers: StudioAgentMakers;
 }
+
+/** Bind a read of accepted editorial material to the particular acceptance that paid for it. */
+async function acceptedEditorialReadOrigin(
+  rt: StudioRuntime, address: StudioAddress, env: PreparedEnvironment, stageId: CreativeStation,
+  item: StudioAgentWorkRecord["bases"][number], watched: Map<string, string>,
+): Promise<StudioAgentWorkRecord["startedBy"] | null> {
+  const sources: readonly CreativeStation[] = stageId === "cut" || stageId === "sound-edit" || stageId === "cut-review"
+    ? ["cut", "sound-edit"] : stageId === "picture" || stageId === "mix" || stageId === "titles-captions" ? [stageId] : [];
+  if (sources.length === 0) return null;
+  const primary = env.bindings.get(stageId)?.artifacts.find((ref) => ref.artifactId === env.stages.get(stageId)?.artifacts.primary);
+  const derived = primary?.artifactId === "edit-decision" ? await readStudioArtifact(rt.db, { ...address, artifactId: primary.artifactId, revision: primary.revision }) : null;
+  const roots: StudioAgentWorkRecord["startedBy"][] = [];
+  for (const source of sources) {
+    const acceptance = env.inputs.get(source);
+    if (!acceptance || acceptance.kind !== "stage_call") continue;
+    const candidate = (await readStageAgentState(rt.db, address, source)).candidate;
+    if (!candidate || candidate.state !== "accepted") continue;
+    const expectedId = `call_${studioDigest({ stageId: source, candidateId: candidate.candidateId }).slice(7, 39)}`;
+    if (acceptance.id !== expectedId) continue;
+    const refs = candidate.documents.map((doc) => ({ artifactId: doc.artifactId, revision: (doc.base?.revision ?? 0) + 1, digest: doc.content.digest }));
+    const matchesRef = (a: { artifactId: string; revision: number; digest: string }, b: { artifactId: string; revision: number; digest: string }) =>
+      a.artifactId === b.artifactId && a.revision === b.revision && a.digest === b.digest;
+    const subjectMatches = refs.some((ref) => matchesRef(ref, item));
+    const derivedMatches = derived !== null && primary !== undefined && derived.pointer.digest === primary.digest
+      && refs.every((ref) => derived.revision.inputs?.some((input) => matchesRef(ref, input)))
+      && (matchesRef(primary, item) || subjectMatches);
+    if (!subjectMatches && !derivedMatches) continue;
+    if (derived !== null && !derivedMatches) continue;
+    const candidatePath = agentCandidatePath(address, candidate.candidateId);
+    const headPath = agentCandidateHeadPath(address, source);
+    watched.set(candidatePath, studioDigest(await rt.db.get(candidatePath)));
+    watched.set(headPath, studioDigest(await rt.db.get(headPath)));
+    roots.push({ kind: "stage_call", stageId: source, id: acceptance.id, at: acceptance.at, person: acceptance.person });
+  }
+  return roots.sort((a, b) => b.at.localeCompare(a.at) || b.id.localeCompare(a.id))[0] ?? null;
+}
+
 
 /** One subject resolver serves both media-ready admission and ordinary read proposals. */
 async function collectAgentReadSubjects(
@@ -694,12 +739,18 @@ async function collectAgentReadSubjects(
     if (!artifact || artifact.pointer.revision !== item.revision || artifact.pointer.digest !== item.digest) continue;
     if (selection === undefined && artifact.revision.author.kind !== "person" &&
       !(stage.maker.kind === "generation" && stage.artifacts.primary === null)) continue;
-    const startedBy: StudioAgentWorkRecord["startedBy"] | null = artifact.revision.author.kind === "person"
+    const ownAcceptance = isStudioEditorialStage(stage.id) ? env.inputs.get(stage.id) : undefined;
+    const inherited = ownAcceptance === undefined ? null : {
+      kind: ownAcceptance.kind, stageId: ownAcceptance.stageId, id: ownAcceptance.id, at: ownAcceptance.at, person: ownAcceptance.person,
+    };
+    const editorialOrigin = await acceptedEditorialReadOrigin(rt, address, env, stage.id, item, watchedProvenance)
+      ?? inherited ?? (isStudioEditorialStage(stage.id) ? inputDigest(stage.id, env, commission, address.productionId)?.startedBy ?? null : null);
+    const startedBy: StudioAgentWorkRecord["startedBy"] | null = editorialOrigin ?? (artifact.revision.author.kind === "person"
       ? { kind: "version", stageId: stage.id, id: `${item.artifactId}/${item.revision}`, at: artifact.revision.createdAt, person: artifact.revision.author }
-      : inputDigest(stage.id, env, commission, address.productionId)?.startedBy ?? null;
+      : inputDigest(stage.id, env, commission, address.productionId)?.startedBy ?? null);
     if (startedBy === null) continue;
-    // A generated revision (a study) was paid for under the action that made it: its review shares that amount.
-    const budgetId = artifact.revision.author.kind === "person" || artifact.revision.operationId === undefined ? null
+    // A generated study's review shares the action that made it; accepted editorial work shares its acceptance instead.
+    const budgetId = editorialOrigin !== null || artifact.revision.author.kind === "person" || artifact.revision.operationId === undefined ? null
       : await studioOperationBudgetId(rt.db, address, artifact.revision.operationId) ?? STUDIO_UNPRICED_BUDGET;
     const makers = await agentRowMakers(rt.db, address.accountId, { layer: { kind: "production", productionId: address.productionId }, artifactId: item.artifactId, revision: item.revision, digest: item.digest });
     mergeProvenance(watchedProvenance, makers.fences);
@@ -814,6 +865,7 @@ export async function prepareStudioApprovalReads(tx: StateTransaction, address: 
   readonly records: readonly (StudioAgentWorkRecord | null)[];
   readonly nowMs: number;
   readonly maxClockSkewMs: number;
+  readonly confirmedHeadroomMicros?: number;
 }): Promise<{ readonly documents: readonly unknown[]; write(): void }> {
   if (input.reads.length > STUDIO_RESUME_APPROVAL_READ_LIMIT || input.by.kind !== "person" || input.by.accountId !== address.accountId
     || !Number.isSafeInteger(input.nowMs) || input.nowMs < 0 || !Number.isSafeInteger(input.maxClockSkewMs) || input.maxClockSkewMs < 0
@@ -877,6 +929,10 @@ export async function prepareStudioApprovalReads(tx: StateTransaction, address: 
     if (action.status === "pending" && (action.owner !== null || action.claimId !== null || action.expiresAtMs !== null)) throw new StateValueIntegrityError("invalid pending gate");
     stageLink(action, work.workId, false);
   }
+  const approvalBudget = input.confirmedHeadroomMicros === undefined || choice.choice !== "studio"
+    || !input.reads.some((read) => isStudioEditorialStage(read.stageId)) ? null
+    : newStudioCallBudget(address, studioCallBudgetId("decision", `resume_${input.holdId}`), input.confirmedHeadroomMicros);
+  if (approvalBudget !== null && await tx.get(approvalBudget.path) !== null) throw new StateConflict("resume snapshot moved");
   const works: StudioAgentWorkRecord[] = [];
   const approvalActions = new Set<string>();
   let previousId = "";
@@ -891,6 +947,7 @@ export async function prepareStudioApprovalReads(tx: StateTransaction, address: 
       schemaVersion: 1, format: STUDIO_AGENT_WORK_FORMAT, workId: read.workId, productionId: address.productionId,
       stageId: read.stageId, role: read.role, kind: "read", executor: null,
       startedBy: { kind: "approval", stageId: read.stageId, id: input.holdId, at: input.at, person: input.by },
+      ...(approvalBudget !== null && isStudioEditorialStage(read.stageId) ? { budgetId: approvalBudget.value.budgetId } : {}),
       attempt: 1, bases: [], from: null, subject: { kind: "gate", actionId: read.actionId }, noteIds: [], notesStageId: null,
       inputBindingDigest: read.inputBindingDigest, authorizedEpoch: input.holdId, releaseHoldId: input.holdId,
       instructionsDigest: null, contextDigest: null, context: null, state: "queued", hold: null, lease: null,
@@ -917,7 +974,7 @@ export async function prepareStudioApprovalReads(tx: StateTransaction, address: 
   const nextIndex = studioAgentWorkIndexSchema.parse({ ...index, open: [...index.open, ...works.map(workEntry)] });
   const nextOpen = studioAgentWorkOpenSchema.parse({ ...open, items: [...open.items, ...works.map((work) => ({ productionId: address.productionId, workId: work.workId }))] });
   if (!agentWorkOpenFits(nextOpen)) throw new StateValueIntegrityError("agent work open index is full");
-  const documents: readonly unknown[] = [...works, ...updates.values(), ...(works.length === 0 ? [] : [nextIndex, nextOpen])];
+  const documents: readonly unknown[] = [...works, ...updates.values(), ...(works.length === 0 ? [] : [nextIndex, nextOpen]), ...(approvalBudget === null ? [] : [approvalBudget.value])];
   assertStateMutationBudget(documents);
   let written = false;
   return {
@@ -925,6 +982,7 @@ export async function prepareStudioApprovalReads(tx: StateTransaction, address: 
     write() {
       if (written) throw new StateConflict("approval reads already written");
       written = true;
+      if (approvalBudget !== null) tx.create(approvalBudget.path, approvalBudget.value);
       for (const work of works) tx.create(agentWorkPath(address, work.workId), work);
       for (const action of updates.values()) tx.set(hostedActionPath(address.accountId, action.id), action);
       if (works.length > 0) { tx.set(agentWorkIndexPath(address), nextIndex); tx.set(agentWorkOpenPath(address.accountId), nextOpen); }
@@ -1002,7 +1060,7 @@ async function advanceAgentWorkOnce(rt: StudioRuntime, address: StudioAddress, a
     const subjects = new Map<string, AgentReadSubject["subject"]>();
     let unknownMaker = false;
     for (const read of task?.reads ?? []) {
-      if (!read.enabled || read.gate || (read.medium !== "video" && read.medium !== "audio")) continue;
+      if (!read.enabled || read.gate || !readNeedsReviewCopy(stage, read, env.scope.medium)) continue;
       for (const value of await subjectsFor(stage, read.subjects)) {
         if (value.makers.unknown !== null) { unknownMaker = true; continue; }
         if (!value.makers.roles.has(read.role)) subjects.set(studioDigest(value.subject), value.subject);
@@ -1021,16 +1079,16 @@ async function advanceAgentWorkOnce(rt: StudioRuntime, address: StudioAddress, a
       ? "unverified" : validMediaEvent ? "confirmed" : "none";
   }
 
-  const humanAct = act.kind !== "work_finished" && act.kind !== "media_ready";
+  const humanAct = act.kind !== "work_finished" && act.kind !== "media_ready" && act.kind !== "make_ready";
   const stages = [...env.stages.values()].filter((stage) => act.kind === "work_finished" ? stage.id === finished!.stageId
-    : act.kind === "media_ready" ? stage.id === act.stageId : true);
+    : act.kind === "media_ready" || act.kind === "make_ready" ? stage.id === act.stageId : true);
   for (const stage of stages) {
     if (env.notApplicable.has(stage.id)) continue;
     const task = checkedTask(taskFor, stage.id, env.scope.medium);
     if (task === null) continue;
     const target = env.bindings.get(stage.id)!;
 
-    if (humanAct && task.make?.enabled && !(task.make.returns === "read" && task.make.gate)) {
+    if ((humanAct || act.kind === "make_ready") && task.make?.enabled && !(task.make.returns === "read" && task.make.gate)) {
       const input = inputDigest(stage.id, env, commission, address.productionId);
       if (input !== null) {
         const targets = task.make.targets;
@@ -1042,20 +1100,25 @@ async function advanceAgentWorkOnce(rt: StudioRuntime, address: StudioAddress, a
         });
         if (missing || stale || (task.make.returns === "read" && target.artifacts.length === 0)) {
           const check = studioStageModuleFor(stage.id, env.scope.medium).canMake;
-          if (!check || (await check(rt, address)).ok) {
-            const candidate = (await stateFor(stage.id)).candidate;
-            const prior = candidate?.state === "current" ? await readAgentWork(rt.db, address, candidate.workId) : null;
-            if (!prior || prior.inputBindingDigest !== input.digest) proposals.push({ stageId: stage.id, role: task.make.role, kind: "make", startedBy: input.startedBy, bases: target.artifacts, from: null, subject: null, noteIds: [], notesStageId: null, inputBindingDigest: input.digest, attempt: 1 });
+          const state = await stateFor(stage.id);
+          const alreadyWorking = act.kind === "make_ready" && (state.candidate?.state === "current"
+            || state.work.some((work) => work.kind === "make" && (work.state === "queued" || work.state === "running" || work.state === "held")));
+          if (!alreadyWorking && (check ? (await check(rt, address)).ok : act.kind !== "make_ready")) {
+            const prior = state.candidate?.state === "current" ? await readAgentWork(rt.db, address, state.candidate.workId) : null;
+            if (!prior || prior.inputBindingDigest !== input.digest) proposals.push({ stageId: stage.id, role: task.make.role, kind: "make", startedBy: input.startedBy, bases: target.artifacts.filter((artifact) => targets.some((pattern) => matches(artifact.artifactId, pattern))), from: null, subject: null, noteIds: [], notesStageId: null, inputBindingDigest: input.digest, attempt: 1 });
           }
         }
       }
     }
+    if (act.kind === "make_ready") continue;
 
 
     if (humanAct && task.revise?.enabled) {
       const destination = task.revise.at ?? stage.id;
       const targetBinding = env.bindings.get(destination);
       if (targetBinding === undefined) throw new StateValueIntegrityError("revision destination is missing");
+      const targetPatterns = checkedTask(taskFor, destination, env.scope.medium)?.make?.targets ?? env.stages.get(destination)!.artifacts.patterns;
+      const bases = targetBinding.artifacts.filter((artifact) => targetPatterns.some((pattern) => matches(artifact.artifactId, pattern)));
       const calls = env.calls.get(stage.id) ?? [];
       const currentCall = stageCallState(calls, target.digest);
       const decisions = view.review.versions.flatMap((entry) => entry.decisions).filter((decision) => {
@@ -1084,7 +1147,7 @@ async function advanceAgentWorkOnce(rt: StudioRuntime, address: StudioAddress, a
           const candidateCall = sent.some((item) => belongsToCandidate(item.note));
           const noteIds = sent.filter((item) => candidateCall ? belongsToCandidate(item.note) : item.note.target === undefined).map((item) => item.note.id);
           const from = candidateCall && currentCandidate !== null ? { candidateId: currentCandidate.candidateId } : null;
-          if (noteIds.length > 0) proposals.push({ stageId: destination, role: task.revise.role, kind: "revise", startedBy: { kind: "stage_call", stageId: stage.id, id: currentCall.id, at: currentCall.createdAt, person: currentCall.actor }, bases: targetBinding.artifacts, from, subject: null, noteIds, notesStageId: stage.id, inputBindingDigest: studioDigest({ call: currentCall.id, destination }), attempt: 1 });
+          if (noteIds.length > 0) proposals.push({ stageId: destination, role: task.revise.role, kind: "revise", startedBy: { kind: "stage_call", stageId: stage.id, id: currentCall.id, at: currentCall.createdAt, person: currentCall.actor }, bases, from, subject: null, noteIds, notesStageId: stage.id, inputBindingDigest: studioDigest({ call: currentCall.id, destination }), attempt: 1 });
         }
         for (const decision of rejects) {
           if (decision.actor.kind !== "person") continue;
@@ -1100,7 +1163,7 @@ async function advanceAgentWorkOnce(rt: StudioRuntime, address: StudioAddress, a
             return anchor !== null && (("sourceShotId" in anchor && anchor.sourceShotId === decision.subject.shotId) || (anchor.kind === "object" && anchor.objectId === decision.subject.shotId));
           }).map((item) => item.note.id);
           const from = candidateId === null ? null : { candidateId };
-          if (noteIds.length > 0) proposals.push({ stageId: destination, role: task.revise.role, kind: "revise", startedBy: { kind: "decision", stageId: stage.id, id: decision.id, at: decision.createdAt, person: decision.actor }, bases: targetBinding.artifacts, from, subject: null, noteIds, notesStageId: stage.id, inputBindingDigest: studioDigest({ decision: decision.id, destination }), attempt: 1 });
+          if (noteIds.length > 0) proposals.push({ stageId: destination, role: task.revise.role, kind: "revise", startedBy: { kind: "decision", stageId: stage.id, id: decision.id, at: decision.createdAt, person: decision.actor }, bases, from, subject: null, noteIds, notesStageId: stage.id, inputBindingDigest: studioDigest({ decision: decision.id, destination }), attempt: 1 });
         }
       }
     }
@@ -1119,12 +1182,12 @@ async function advanceAgentWorkOnce(rt: StudioRuntime, address: StudioAddress, a
       if (makers.unknown !== null) continue;
       const eligibleReads = reads.filter((read) => !makers.roles.has(read.role));
       const isMediaStage = act.kind === "media_ready" && stage.id === act.stageId;
-      const timed = eligibleReads.some((read) => read.medium === "video" || read.medium === "audio");
-      const media = reviewSource === undefined || !timed ? null : await reviewSource(rt, address, { stageId: stage.id, subject, version: isMediaStage ? act.version : null });
-      if (isMediaStage && (!timed || media?.kind !== "ready" || media.version !== act.version)) continue;
+      const needsMedia = eligibleReads.some((read) => readNeedsReviewCopy(stage, read, env.scope.medium));
+      const media = reviewSource === undefined || !needsMedia ? null : await reviewSource(rt, address, { stageId: stage.id, subject, version: isMediaStage ? act.version : null });
+      if (isMediaStage && (!needsMedia || media?.kind !== "ready" || media.version !== act.version)) continue;
       for (const read of eligibleReads) {
-        const timed = read.medium === "video" || read.medium === "audio";
-        if (timed && media?.kind !== "ready" && media?.kind !== "no_source") continue;
+        const needsMedia = readNeedsReviewCopy(stage, read, env.scope.medium);
+        if (needsMedia && media?.kind !== "ready" && media?.kind !== "no_source") continue;
         proposals.push({ stageId: stage.id, role: read.role, kind: "read", startedBy, bases, from: null, subject, noteIds: [], notesStageId: null, inputBindingDigest: studioDigest({ subject, role: read.role }), attempt: 1, ...(budgetId === undefined ? {} : { budgetId }) });
       }
     }
@@ -1221,6 +1284,7 @@ async function advanceAgentWorkOnce(rt: StudioRuntime, address: StudioAddress, a
         && readyMediaSubjects.has(studioDigest(old.subject)) && media.failure === null && media.stageId === act.stageId
         && (media.version === null || media.version === act.version) && currentMediaVersion(env, act.stageId) === act.version;
       if (!moved && !ready) continue;
+      if (choice.choice === "studio" && isStudioEditorialStage(old.stageId) && !await hasFiniteStudioWorkBudget(tx, address, old)) continue;
       if (!heldReadMayRequeue(old, expectedEpoch, release, choice.choice) || !reviewedAgentWork(scope, old.workId, old.inputBindingDigest, choice.choice)) { reviewBlocked = true; continue; }
       let currentSubject = false;
       if (old.subject?.kind === "revision") currentSubject = (await currentRevisionMakers(tx, address, old)).current;
@@ -1237,6 +1301,19 @@ async function advanceAgentWorkOnce(rt: StudioRuntime, address: StudioAddress, a
     }
     proposalsLoop: for (let i = 0; !incomplete && i < proposals.length; i++) {
       const proposal = proposals[i]!; const id = ids[i]!;
+      const heldForPrice = existing[i];
+      if (heldForPrice?.state === "held" && heldForPrice.hold?.detail === STUDIO_EDITORIAL_PRICE_LINE
+        && nextOpen.some((entry) => entry.workId === id)) {
+        if (heldForPrice.kind === "make") continue;
+        if (choice.choice === "studio" && !await hasFiniteStudioWorkBudget(tx, address, proposal)) continue;
+        if (!agentWorkMayRequeue(heldForPrice, expectedEpoch, release) || !reviewedAgentWork(scope, id, proposal.inputBindingDigest, choice.choice)) { reviewBlocked = true; continue; }
+        const { budgetId: _oldBudget, ...previous } = heldForPrice;
+        const resumed = checkedWork({ ...previous, ...proposal, state: "queued", hold: null, executor: null, lease: null, updatedAt: at });
+        const staged = stageChange(resumed, nextOpen.map((entry) => entry.workId === id ? workEntry(resumed) : entry), [...accountItems, { productionId: address.productionId, workId: id }]);
+        if (staged !== "applied") break;
+        queued.push(id);
+        continue;
+      }
       if (proposal.kind === "read" && proposal.subject?.kind === "candidate" && heldJournal !== null) {
         const candidate = liveStates.get(proposal.stageId)?.candidate;
         const entry = candidate?.candidateId === proposal.subject.candidateId
@@ -1292,9 +1369,14 @@ async function advanceAgentWorkOnce(rt: StudioRuntime, address: StudioAddress, a
         }
         continue;
       }
-      const work = checkedWork({ schemaVersion: 1, format: STUDIO_AGENT_WORK_FORMAT, workId: id, productionId: address.productionId, ...proposal, authorizedEpoch: expectedEpoch, ...(scope !== undefined ? { releaseHoldId: scope.release.holdId } : holdNew ? { releaseHoldId: expectedEpoch } : {}), executor: null, instructionsDigest: null, contextDigest: null, context: null, state: "queued", hold: null, lease: null, operationIds: [], resultId: null, createdAt: at, updatedAt: at });
-      const staged = stageChange(work, [...nextOpen, workEntry(work)], [...accountItems, { productionId: address.productionId, workId: id }]);
+      const deferredMake = proposal.kind === "make" && (act.kind === "make_ready"
+        || (proposal.startedBy.kind === "decision" && proposal.startedBy.stageId === "cut-review" && (proposal.stageId === "mix" || proposal.stageId === "titles-captions")));
+      const priceHeld = choice.choice === "studio" && isStudioEditorialStage(proposal.stageId)
+        && (deferredMake || !await hasFiniteStudioWorkBudget(tx, address, proposal));
+      const work = checkedWork({ schemaVersion: 1, format: STUDIO_AGENT_WORK_FORMAT, workId: id, productionId: address.productionId, ...proposal, ...(priceHeld && proposal.kind === "make" ? { budgetId: studioEditorialMakeBudgetId(id) } : {}), authorizedEpoch: expectedEpoch, ...(scope !== undefined ? { releaseHoldId: scope.release.holdId } : holdNew ? { releaseHoldId: expectedEpoch } : {}), executor: null, instructionsDigest: null, contextDigest: null, context: null, state: priceHeld ? "held" : "queued", hold: priceHeld ? { reason: "spend_refused", detail: STUDIO_EDITORIAL_PRICE_LINE } : null, lease: null, operationIds: [], resultId: null, createdAt: at, updatedAt: at });
+      const staged = stageChange(work, [...nextOpen, workEntry(work)], priceHeld ? accountItems : [...accountItems, { productionId: address.productionId, workId: id }]);
       if (staged !== "applied") break;
+      if (priceHeld) continue;
       if (holdNew) { heldCreated = true; reviewBlocked = true; }
       else queued.push(id);
     }
@@ -1337,6 +1419,7 @@ export async function hasClaimableStudioWorkInTransaction(
     }
     if (!workTaskEnabled(taskFor, work, medium)) continue;
     if (agentWorkAuthority(work, fence.epoch, "studio", release) === null) continue;
+    if (!await hasStudioEditorialMakeConfirmation(tx, address, work, "studio")) continue;
     if (work.state !== "queued" && !(work.state === "running" && work.lease !== null && work.lease.expiresAtMs + skew <= now)) continue;
     if (work.kind === "read" && work.subject?.kind === "candidate") {
       const state = await readStageAgentState(tx, address, work.stageId);
@@ -1464,6 +1547,7 @@ async function resumeMediaReads(rt: StudioRuntime, address: StudioAddress, act: 
       if (!current || canonicalStateJson(current) !== canonicalStateJson(work) ||
         (storedCommission === null ? null : studioDigest(storedCommission)) !== (commission?.digest ?? null) ||
         media.some((item, i) => !item || studioDigest(item) !== studioDigest(snapshots[i]))) return false;
+      if (choice.choice === "studio" && isStudioEditorialStage(current.stageId) && !await hasFiniteStudioWorkBudget(tx, address, current)) return false;
       if (!heldReadMayRequeue(current, expectedEpoch, release, choice.choice) || !reviewedAgentWork(scope, current.workId, current.inputBindingDigest, choice.choice)) return "review" as const;
       if (current.subject?.kind === "revision") {
         const live = await currentRevisionMakers(tx, address, current);
@@ -1495,7 +1579,7 @@ async function resumeMediaReads(rt: StudioRuntime, address: StudioAddress, act: 
 }
 
 export async function advanceAgentWork(rt: StudioRuntime, address: StudioAddress, act: StudioAgentAct, taskFor: StudioAgentTaskLookup, ports: StudioAgentWorkPorts = {}, expectedEpoch?: string | null, scope?: StudioReplayScope): Promise<StudioAgentAdvanceResult> {
-  if (!act || !["commission", "stage_call", "decision", "version", "make_again", "work_finished", "media_ready"].includes(act.kind)) return { workIds: [], dispatch: false };
+  if (!act || !["commission", "stage_call", "decision", "version", "make_again", "work_finished", "media_ready", "make_ready"].includes(act.kind)) return { workIds: [], dispatch: false };
   const fence = await readStudioWorkFence(rt.db, address);
   if (fence.state !== "active" || (expectedEpoch !== undefined && fence.epoch !== expectedEpoch)) {
     if (expectedEpoch !== undefined) throw new StudioWorkStopped(fence);
@@ -1512,7 +1596,7 @@ export async function advanceAgentWork(rt: StudioRuntime, address: StudioAddress
     ...(act.kind === "media_ready" ? { mediaDisposition: mergeMediaDisposition(resumed.mediaDisposition ?? "none", result.mediaDisposition ?? "none") } : {}),
     ...(resumed.incomplete === undefined ? {} : { incomplete: resumed.incomplete, capacity: resumed.capacity })
   };
-  const existingPinned = result.existingPinned === true || (scope === undefined && act.kind !== "media_ready" && !result.dispatch
+  const existingPinned = result.existingPinned === true || (scope === undefined && act.kind !== "media_ready" && act.kind !== "make_ready" && !result.dispatch
     && await pinClaimableStudioWork(rt, address, taskFor, fence.epoch));
   return {
     ...result, ...(result.workIds.length > 0 ? { durablyQueued: true as const } : {}),
@@ -1835,6 +1919,7 @@ async function advanceAgentGateWorkOnce(rt: StudioRuntime, address: StudioAddres
       if (!moved && !readyEvent) continue;
       const gate = gates.get(work.subject.actionId);
       if (!gate || !gate.eligible || (!moved && !gate.ready) || gate.stage.id !== work.stageId || gate.role !== work.role || !nextOpen.some((entry) => entry.workId === work.workId)) continue;
+      if (choice.choice === "studio" && isStudioEditorialStage(work.stageId) && !await hasFiniteStudioWorkBudget(tx, address, work)) continue;
       if (!heldReadMayRequeue(work, expectedEpoch, release, choice.choice) || !reviewedAgentWork(scope, work.workId, work.inputBindingDigest, choice.choice)) { reviewBlocked = true; continue; }
       const resumed = checkedWork({ ...work, state: "queued", hold: null, executor: null, lease: null, context: null, contextDigest: null, instructionsDigest: null, updatedAt: at });
       const items = accountItems.filter((entry) => entry.productionId !== address.productionId || entry.workId !== work.workId);
@@ -1845,17 +1930,32 @@ async function advanceAgentGateWorkOnce(rt: StudioRuntime, address: StudioAddres
     if (!full && !capacity) for (let index = 0; index < proposals.length; index++) {
       const proposal = proposals[index]!;
       const id = ids[index]!;
+      const priceHeld = current.find((work) => work?.subject?.kind === "gate" && proposal.subject?.kind === "gate"
+        && work.subject.actionId === proposal.subject.actionId && work.state === "held" && work.hold?.detail === STUDIO_EDITORIAL_PRICE_LINE);
+      if (priceHeld && nextOpen.some((entry) => entry.workId === priceHeld.workId)) {
+        if (choice.choice === "studio" && !await hasFiniteStudioWorkBudget(tx, address, proposal)) continue;
+        if (!agentWorkMayRequeue(priceHeld, expectedEpoch, release) || !reviewedAgentWork(scope, priceHeld.workId, priceHeld.inputBindingDigest, choice.choice)) { reviewBlocked = true; continue; }
+        const { budgetId: _oldBudget, ...previous } = priceHeld;
+        const resumed = checkedWork({ ...previous, ...proposal, state: "queued", hold: null, executor: null, lease: null, updatedAt: at });
+        const result = stageChange(resumed, nextOpen.map((entry) => entry.workId === priceHeld.workId ? workEntry(resumed) : entry), [...accountItems, { productionId: address.productionId, workId: priceHeld.workId }]);
+        if (result !== "applied") { full = result === "batch"; capacity = result === "capacity"; break; }
+        queued.push(priceHeld.workId);
+        continue;
+      }
       if (existing[index] !== null || current.some((work) => work?.subject?.kind === "gate"
         && proposal.subject?.kind === "gate" && work.subject.actionId === proposal.subject.actionId
         && nextOpen.some((entry) => entry.workId === work.workId))) continue;
       if (!reviewedAgentWork(scope, id, proposal.inputBindingDigest, choice.choice)) { reviewBlocked = true; continue; }
+      const withoutPrice = choice.choice === "studio" && isStudioEditorialStage(proposal.stageId) && !await hasFiniteStudioWorkBudget(tx, address, proposal);
       const work = checkedWork({
         schemaVersion: 1, format: STUDIO_AGENT_WORK_FORMAT, workId: id, productionId: address.productionId, ...proposal, authorizedEpoch: expectedEpoch, ...(scope !== undefined ? { releaseHoldId: scope.release.holdId } : holdNew ? { releaseHoldId: expectedEpoch } : {}),
-        executor: null, instructionsDigest: null, contextDigest: null, context: null, state: "queued", hold: null, lease: null,
+        executor: null, instructionsDigest: null, contextDigest: null, context: null, state: withoutPrice ? "held" : "queued",
+        hold: withoutPrice ? { reason: "spend_refused", detail: STUDIO_EDITORIAL_PRICE_LINE } : null, lease: null,
         operationIds: [], resultId: null, createdAt: at, updatedAt: at
       });
-      const result = stageChange(work, [...nextOpen, workEntry(work)], [...accountItems, { productionId: address.productionId, workId: id }]);
+      const result = stageChange(work, [...nextOpen, workEntry(work)], withoutPrice ? accountItems : [...accountItems, { productionId: address.productionId, workId: id }]);
       if (result !== "applied") { full = result === "batch"; capacity = result === "capacity"; break; }
+      if (withoutPrice) continue;
       if (holdNew) { heldCreated = true; reviewBlocked = true; }
       else queued.push(id);
     }
@@ -2134,6 +2234,17 @@ export async function claimAgentWork(rt: StudioRuntime, address: StudioAddress, 
     const release = fence.epoch === null ? null : await readStudioReviewedRelease(tx, address, fence.epoch);
     const authority = agentWorkAuthority(work, fence.epoch, requested, release);
     if (authority === null) return null;
+    if (!await hasStudioEditorialMakeConfirmation(tx, address, work, requested)
+      || (!assistant && isStudioEditorialStage(work.stageId) && !await hasFiniteStudioWorkBudget(tx, address, work))) {
+      const held = checkedWork({ ...work, ...(work.kind === "make" ? { budgetId: studioEditorialMakeBudgetId(work.workId) } : {}), state: "held", executor: null, lease: null, hold: { reason: "spend_refused", detail: STUDIO_EDITORIAL_PRICE_LINE }, updatedAt: new Date(now).toISOString() });
+      const nextIndex = studioAgentWorkIndexSchema.parse({ ...index, open: index.open.map((item) => item.workId === work.workId ? workEntry(held) : item) });
+      const nextOpen = studioAgentWorkOpenSchema.parse({ ...open, items: open.items.filter((item) => item.productionId !== address.productionId || item.workId !== work.workId) });
+      assertStateMutationBudget([held, nextIndex, nextOpen]);
+      tx.set(agentWorkPath(address, work.workId), held);
+      tx.set(agentWorkIndexPath(address), nextIndex);
+      tx.set(agentWorkOpenPath(address.accountId), nextOpen);
+      return null;
+    }
     if (authority === "reviewed" && !renewing) {
       const journal = await readStudioActJournal(tx, address);
       const running = index.open.filter((item) => item.state === "running").length;
@@ -2219,6 +2330,7 @@ export async function agentWorkFinishedOrigin(reader: StudioReader, rt: StudioRu
   assertLease(work, input.lease, now, rt.maxClockSkewMs);
   if (work.executor === "studio") assertRunner(await readAgentWorkIndex(reader, address), input.runner, now, rt.maxClockSkewMs);
   if (work.executor === null) throw new StateConflict("work has no executor");
+  if (!await hasStudioEditorialMakeConfirmation(reader, address, work, work.executor)) throw new StudioEditorialBudgetUnconfirmed();
   const retained = studioReleaseScope(work, fence.epoch) !== null;
   const release = fence.epoch === null ? null : await readStudioReviewedRelease(reader, address, fence.epoch);
   if (agentWorkAuthority(work, fence.epoch, work.executor, release) === null) throw new StateConflict("reviewed agent work unavailable");
@@ -2268,7 +2380,8 @@ export async function holdAgentWork(rt: StudioRuntime, address: StudioAddress, i
     assertLease(work, input.lease, now, rt.maxClockSkewMs);
     if (work.executor === "studio") assertRunner(index, input.runner, now, rt.maxClockSkewMs);
     if (!index.open.some((item) => item.workId === work.workId)) throw new StateValueIntegrityError("work is not indexed");
-    const next = checkedWork({ ...work, state: input.unusable ? "unusable" : "held", executor: null, hold: { reason: input.reason, detail: input.detail, ...(input.media === undefined ? {} : { media: input.media }) }, lease: null, updatedAt: new Date(now).toISOString() });
+    const priceHeldMake = !input.unusable && work.kind === "make" && isStudioEditorialStage(work.stageId) && input.detail === STUDIO_EDITORIAL_PRICE_LINE;
+    const next = checkedWork({ ...work, ...(priceHeldMake ? { budgetId: studioEditorialMakeBudgetId(work.workId) } : {}), state: input.unusable ? "unusable" : "held", executor: null, hold: { reason: input.reason, detail: input.detail, ...(input.media === undefined ? {} : { media: input.media }) }, lease: null, updatedAt: new Date(now).toISOString() });
     const nextIndex = studioAgentWorkIndexSchema.parse({ ...index, open: index.open.map((item) => item.workId === work.workId ? workEntry(next) : item) });
     const nextOpen = studioAgentWorkOpenSchema.parse({ ...open, items: open.items.filter((item) => item.productionId !== address.productionId || item.workId !== work.workId) });
     assertStateMutationBudget([next, nextIndex, nextOpen]); tx.set(agentWorkPath(address, work.workId), next); tx.set(agentWorkIndexPath(address), nextIndex); tx.set(agentWorkOpenPath(address.accountId), nextOpen); return next;
@@ -2372,23 +2485,27 @@ async function queueMakeAgainOnce(rt: StudioRuntime, address: StudioAddress, inp
         return { workId: null, dispatch: false, superseded: true };
       }
     }
-    // The retry draws on the budget the held work drew on: a retry of work held for want of room is not a new, unpriced start.
+    const ownConfirmation = studioEditorialMakeNeedsConfirmation(previous);
+    if (ownConfirmation && !await hasStudioEditorialMakeConfirmation(tx, address, previous, choice.choice)) throw new StateConflict(STUDIO_EDITORIAL_PRICE_LINE);
+    if (choice.choice === "studio" && isStudioEditorialStage(previous.stageId)
+      && (previous.hold?.detail === STUDIO_EDITORIAL_PRICE_LINE || !await hasFiniteStudioWorkBudget(tx, address, previous)))
+      throw new StateConflict(STUDIO_EDITORIAL_PRICE_LINE);
     const inheritedBudget = await studioActionBudgetId(tx, address, { studioWorkId: previous.workId });
     const attempt = previous.attempt + 1; const id = studioAgentWorkId(address.productionId, previous.stageId, previous.kind, previous.role, previous.inputBindingDigest, attempt);
     if (await readAgentWork(tx, address, id)) throw new StateConflict("nothing_to_make_again");
     const old = checkedWork({ ...previous, state: "superseded", lease: null, hold: null, updatedAt: at });
     const { connectedFailures: _connectedFailures, authorizedEpoch: _authorizedEpoch, releaseHoldId: _releaseHoldId, ...previousWithoutFailures } = previous;
-    const next = checkedWork({ ...previousWithoutFailures, workId: id, attempt, authorizedEpoch: expectedEpoch, executor: null, ...(inheritedBudget === null ? {} : { budgetId: inheritedBudget }), startedBy: { kind: "make_again", stageId: input.stageId, id: againId, at, person: input.person }, state: "queued", hold: null, lease: null, instructionsDigest: null, contextDigest: null, context: null, operationIds: [], resultId: null, createdAt: at, updatedAt: at });
+    const next = checkedWork({ ...previousWithoutFailures, workId: id, attempt, authorizedEpoch: expectedEpoch, executor: null, ...(ownConfirmation ? { budgetId: studioEditorialMakeBudgetId(id) } : inheritedBudget === null ? {} : { budgetId: inheritedBudget }), startedBy: { kind: "make_again", stageId: input.stageId, id: againId, at, person: input.person }, state: ownConfirmation ? "held" : "queued", hold: ownConfirmation ? { reason: "spend_refused", detail: STUDIO_EDITORIAL_PRICE_LINE } : null, lease: null, instructionsDigest: null, contextDigest: null, context: null, operationIds: [], resultId: null, createdAt: at, updatedAt: at });
     const nextIndex = studioAgentWorkIndexSchema.parse({ ...index, open: [...index.open.filter((item) => item.workId !== previous.workId), workEntry(next)] });
     const items = open.items.filter((item) => item.productionId !== address.productionId || item.workId !== previous.workId);
-    items.push({ productionId: address.productionId, workId: id });
+    if (!ownConfirmation) items.push({ productionId: address.productionId, workId: id });
     const nextOpen = studioAgentWorkOpenSchema.parse({ ...open, items });
     if (!agentWorkOpenFits(nextOpen)) return { workId: null, dispatch: false, capacity: { openWork: open.items.length } };
     // Before the first hold, Make again only creates the requested retry.
-    const journal = expectedEpoch === null ? null : await prepareStudioActJournal(tx, address, now, expectedEpoch);
+    const journal = expectedEpoch === null || ownConfirmation ? null : await prepareStudioActJournal(tx, address, now, expectedEpoch);
     const token = journal?.append({ kind: "make_again", stageId: input.stageId, workId: id });
     // The no-hold path has no journal to pin this retry for the scheduled sweep.
-    const markOpen = expectedEpoch === null ? await (await import("./open-work-index.ts")).prepareStudioOpenWork(tx, address, now) : null;
+    const markOpen = expectedEpoch === null && !ownConfirmation ? await prepareStudioOpenWork(tx, address, now) : null;
     const nextGate: Action | null = gateAction === null ? null : {
       ...gateAction, studioWorkId: id, studioWorkHandoff: {
         format: "studio-work-handoff-v1", workId: id, previousWorkId: previous.workId,
@@ -2402,7 +2519,7 @@ async function queueMakeAgainOnce(rt: StudioRuntime, address: StudioAddress, inp
     if (nextGate !== null) tx.set(hostedActionPath(address.accountId, nextGate.id), nextGate);
     markOpen?.();
     journal?.write();
-    return { workId: id, dispatch: choice.choice === "studio", ...(token === undefined ? {} : { token }) };
+    return { workId: id, dispatch: !ownConfirmation && choice.choice === "studio", ...(token === undefined ? {} : { token }) };
   });
 }
 
@@ -2420,6 +2537,68 @@ export async function queueMakeAgain(rt: StudioRuntime, address: StudioAddress, 
   }
   return answer;
 }
+/** Confirm exactly the displayed price for a held editorial make without authorizing a new unpriced retry. */
+export async function confirmStudioEditorialHeldMake(rt: StudioRuntime, address: StudioAddress, input: {
+  readonly person: StudioPerson; readonly stageId: CreativeStation; readonly startsDigest: string | undefined; readonly expectedEpoch: string | null;
+}): Promise<string> {
+  if (input.person.kind !== "person" || input.person.accountId !== address.accountId) throw new StateConflict("not_found");
+  const held = await studioEditorialHeldMake(rt, address, input.stageId);
+  if (held === null) throw new StateConflict("view_changed");
+  const priceFence = await studioPriceFence(rt.db, address);
+  const detail = await studioEditorialHeldMakeStartsDetailed(rt, address, held);
+  const ceiling = detail?.ceilings.accept;
+  if (typeof ceiling !== "number" || !Number.isSafeInteger(ceiling) || ceiling < 0 || detail?.quoteWorkId !== held.workId || detail.quoteExecutor === undefined
+    || input.startsDigest !== studioDigest({ starts: detail.starts, workId: held.workId, executor: detail.quoteExecutor })) throw new StateConflict("view_changed");
+  const quoteExecutor = detail.quoteExecutor;
+  const [env, commission] = await Promise.all([prepareEnvironment(rt, address), commissionOf(rt, address)]);
+  if (inputDigest(held.stageId, env, commission, address.productionId)?.digest !== held.inputBindingDigest
+    || held.bases.some((base) => !env.source.snapshots.some((item) => item.artifactId === base.artifactId && item.revision === base.revision && item.digest === base.digest)))
+    throw new StateConflict("view_changed");
+  const canMake = studioStageModuleFor(held.stageId, env.scope.medium).canMake;
+  if (canMake !== undefined && !(await canMake(rt, address)).ok) throw new StateConflict("view_changed");
+  const now = nowOf(rt);
+  const budgetId = studioEditorialMakeBudgetId(held.workId);
+  const confirmationPath = studioEditorialMakeConfirmationPath(address, held.workId);
+  return rt.db.transaction(async (tx) => {
+    await assertStudioWorkActive(tx, address, input.expectedEpoch);
+    await assertStudioPriceFence(tx, address, priceFence);
+    const [index, open, choice, current, storedCommission, existingBudget, existingConfirmation] = await Promise.all([
+      readAgentWorkIndex(tx, address), readAgentWorkOpen(tx, address.accountId), readAgentExecutor(tx, address.accountId),
+      readAgentWork(tx, address, held.workId), tx.get(studioCommissionPath(address)), readStudioCallBudget(tx, address, budgetId), tx.get(confirmationPath),
+      activeProduction(tx, address), assertEnvironment(tx, address, env),
+    ]);
+    if (choice.choice !== quoteExecutor.choice || choice.revision !== quoteExecutor.revision || current === null || studioDigest(current) !== studioDigest(held)
+      || (storedCommission === null ? null : studioDigest(storedCommission)) !== (commission?.digest ?? null)) throw new StateConflict("view_changed");
+    const priorCommitted = existingBudget?.committedMicros ?? 0;
+    const totalCeiling = ceiling + priorCommitted;
+    if (!Number.isSafeInteger(totalCeiling)) throw new StateConflict("view_changed");
+    const originalBudget = newStudioCallBudget(address, budgetId, totalCeiling);
+    const budget = { ...originalBudget, value: { ...originalBudget.value, committedMicros: priorCommitted } };
+    const confirmation = newStudioEditorialMakeConfirmation(address, held, input.person, input.expectedEpoch, choice, ceiling, new Date(now).toISOString(), priorCommitted);
+    const entry = index.open.find((item) => item.workId === held.workId);
+    if (!entry || entry.stageId !== held.stageId || entry.kind !== "make" || entry.state !== "held" || entry.executor !== held.executor
+      || open.items.some((item) => item.productionId === address.productionId && item.workId === held.workId)) throw new StateConflict("view_changed");
+    const release = input.expectedEpoch === null ? null : await readStudioReviewedRelease(tx, address, input.expectedEpoch);
+    const { releaseHoldId: _releaseHoldId, ...confirmedWork } = held;
+    const next = checkedWork({ ...confirmedWork, authorizedEpoch: input.expectedEpoch, budgetId, state: "queued", hold: null, executor: null, lease: null, updatedAt: new Date(now).toISOString() });
+    if (agentWorkAuthority(next, input.expectedEpoch, choice.choice, release) === null) throw new StateConflict("view_changed");
+    const nextIndex = studioAgentWorkIndexSchema.parse({ ...index, open: index.open.map((item) => item.workId === held.workId ? workEntry(next) : item) });
+    const nextOpen = studioAgentWorkOpenSchema.parse({ ...open, items: [...open.items, { productionId: address.productionId, workId: held.workId }] });
+    if (!agentWorkOpenFits(nextOpen)) throw new StateConflict("view_changed");
+    const markOpen = await prepareStudioOpenWork(tx, address, now);
+    assertStateMutationBudget([next, nextIndex, nextOpen, budget.value, confirmation.value, ...markOpen.documents]);
+    tx.set(agentWorkPath(address, held.workId), next);
+    tx.set(agentWorkIndexPath(address), nextIndex);
+    tx.set(agentWorkOpenPath(address.accountId), nextOpen);
+    if (existingBudget === null) tx.create(budget.path, budget.value);
+    else tx.set(budget.path, budget.value);
+    if (existingConfirmation === null) tx.create(confirmation.path, confirmation.value);
+    else tx.set(confirmation.path, confirmation.value);
+    markOpen();
+    return held.workId;
+  });
+}
+
 
 /** Persist the served manifest under the current work claim. */
 export async function recordAgentWorkSend(rt: StudioRuntime, address: StudioAddress, input: AgentWorkTransition & { readonly instructionsDigest: string; readonly context: StudioAgentContext; readonly fence?: StudioAgentInputFence }): Promise<StudioAgentWorkRecord> {
@@ -2470,19 +2649,23 @@ export async function releaseAgentWorkClaim(rt: StudioRuntime, address: StudioAd
     await assertStudioWorkActive(tx, address, input.lease.workEpoch ?? null);
     if (input.runner !== undefined && (input.runner.workEpoch ?? null) !== (input.lease.workEpoch ?? null)) throw new StateConflict("stale or expired runner lease");
     const now = nowOf(rt);
-    const [work, index] = await Promise.all([readAgentWork(tx, address, input.workId), readAgentWorkIndex(tx, address), activeProduction(tx, address)]);
+    const [work, index, open, choice] = await Promise.all([readAgentWork(tx, address, input.workId), readAgentWorkIndex(tx, address), readAgentWorkOpen(tx, address.accountId), readAgentExecutor(tx, address.accountId), activeProduction(tx, address)]);
     if (!work) throw new StateConflict("work not found");
     assertLease(work, input.lease, now, rt.maxClockSkewMs);
     if (work.executor === "studio") assertRunner(index, input.runner, now, rt.maxClockSkewMs);
     if (!index.open.some((item) => item.workId === work.workId)) throw new StateValueIntegrityError("work is not indexed");
-    const next = checkedWork({ ...work, state: "queued", executor: null, lease: null, hold: null, updatedAt: new Date(now).toISOString() });
+    const priceHeld = !await hasStudioEditorialMakeConfirmation(tx, address, work, choice.choice)
+      || (choice.choice === "studio" && isStudioEditorialStage(work.stageId) && !await hasFiniteStudioWorkBudget(tx, address, work));
+    const next = checkedWork({ ...work, state: priceHeld ? "held" : "queued", executor: null, lease: null,
+      hold: priceHeld ? { reason: "spend_refused", detail: STUDIO_EDITORIAL_PRICE_LINE } : null, updatedAt: new Date(now).toISOString() });
     const nextIndex = studioAgentWorkIndexSchema.parse({ ...index, open: index.open.map((item) => item.workId === work.workId ? workEntry(next) : item) });
-    const { prepareStudioOpenWork } = await import("./open-work-index.ts");
-    const markOpen = await prepareStudioOpenWork(tx, address, now);
-    assertStateMutationBudget([next, nextIndex, ...markOpen.documents]);
-    markOpen();
+    const nextOpen = priceHeld ? studioAgentWorkOpenSchema.parse({ ...open, items: open.items.filter((item) => item.productionId !== address.productionId || item.workId !== work.workId) }) : null;
+    const markOpen = priceHeld ? null : await prepareStudioOpenWork(tx, address, now);
+    assertStateMutationBudget([next, nextIndex, ...(nextOpen === null ? [] : [nextOpen]), ...(markOpen?.documents ?? [])]);
+    markOpen?.();
     tx.set(agentWorkPath(address, work.workId), next);
     tx.set(agentWorkIndexPath(address), nextIndex);
+    if (nextOpen !== null) tx.set(agentWorkOpenPath(address.accountId), nextOpen);
     return next;
   });
 }

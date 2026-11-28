@@ -48,6 +48,9 @@ function audioLineageTypeMatches(ref: ArtifactRef, type: ArtifactType): boolean 
 const GENERATED_AUDIO_TYPES: Readonly<Partial<Record<ArtifactType, true>>> = {
  "scratch-narration": true, "temp-score": true, "voice-take": true, "score-take": true, sound: true,
 };
+const PLAN_BOUND_TRANSFORMS: Readonly<Partial<Record<ArtifactType, true>>> = {
+ "scratch-narration": true, "temp-score": true,
+};
 
 /** A take needs both its recorded intake uses and every speaker in the current plan. */
 export function studioRecordingConsent(records: readonly RightsRecord[], recordingId: string, file: ArtifactRef, at: string, plan: ProductionPlanAudioV1 | null): StudioRecordingConsent {
@@ -261,7 +264,8 @@ export async function studioAudioConsentHold(reader: Pick<StateTransaction, "get
    : studioArtifactRevisionPath(address.accountId, productionId, ref.artifactId, ref.revision);
   const record = await reader.get<StudioRevision>(path);
   if (record === null || !validateStudioRevision(record).valid || !audioLineageTypeMatches(ref, record.type) || record.artifactId !== ref.artifactId || record.revision !== ref.revision || record.digest !== ref.digest) return MISSING;
-  if ((record.origin === "generation" || record.origin === "transform") && GENERATED_AUDIO_TYPES[record.type] === true) {
+  if ((record.origin === "generation" && GENERATED_AUDIO_TYPES[record.type] === true) ||
+   (record.origin === "transform" && PLAN_BOUND_TRANSFORMS[record.type] === true)) {
    let audio = sourceMedia.get(productionId);
    if (audio === undefined) {
     audio = await productionMedium(reader, { accountId: address.accountId, productionId }) === "audio";
@@ -433,7 +437,8 @@ export async function studioProviderInputHasRecording(reader: Pick<StateTransact
    audio = await productionMedium(reader, { accountId: address.accountId, productionId }) === "audio";
    media.set(productionId, audio);
   }
-  if (audio && (record.origin === "generation" || record.origin === "transform") && GENERATED_AUDIO_TYPES[record.type] === true && !record.inputs?.some((input) => input.artifactId === "production-plan")) return true;
+  if (audio && ((record.origin === "generation" && GENERATED_AUDIO_TYPES[record.type] === true) ||
+   (record.origin === "transform" && PLAN_BOUND_TRANSFORMS[record.type] === true)) && !record.inputs?.some((input) => input.artifactId === "production-plan")) return true;
   const readProvenance = audio ? artifactProvenanceReaders[record.type] : undefined;
   if (readProvenance !== undefined) {
    if (layer.kind !== "production") return true;

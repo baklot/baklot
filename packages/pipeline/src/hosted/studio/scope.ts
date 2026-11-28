@@ -25,7 +25,7 @@ import { studioStageModuleFor } from "./stages/modules.ts";
 import { studioShownDocumentAllowed, studioShownDocuments } from "./shown-documents.ts";
 import {
   prepareStudioStageDocumentHold, readStudioHomeView, readStudioProductionFrame, readStudioStageView, studioDayMonth, studioNothingMade,
-  type StageId, type StageLink, type StudioHomeView, type StudioMediaRef, type StudioProductionFrameView,
+  type StageId, type StageLink, type StudioHomeView, type StudioLoudnessChoice, type StudioMediaRef, type StudioProductionFrameView,
   type StudioStageCall, type StudioStageMade, type StudioMadeBy, type StudioStageNote, type StudioBlock, type StudioStageView, type StudioStageViewOptions,
 } from "./stage-view.ts";
 import type { StudioReads } from "./views.ts";
@@ -122,6 +122,8 @@ export interface StudioMemberStageView {
   readonly version: number | null;
   readonly call: StudioStageCall;
   readonly made: StudioStageMade;
+  /** Mix only: the owner's loudness choice as the owner's view has it, never choosable here (L-EDIT 6.7). */
+  readonly loudness?: StudioLoudnessChoice;
   readonly madeWhen: string | null;
   readonly inherited: StudioStageView["inherited"];
   readonly share: null;
@@ -677,6 +679,7 @@ export function scopeStudioStageView(input: StudioMemberProjectionInput): Studio
     stage: stage.stage, status,
     version: mediaVersions === null ? stage.version : made.kind === "player" && made.player.stageId === id ? made.player.current : null,
     call, made,
+    ...(stage.loudness === undefined ? {} : { loudness: { ...stage.loudness, canChoose: false } }),
     madeWhen: mediaVersions !== null || made.kind === "nothing" || made.kind === "not_applicable" || made.madeBy === null || made.madeBy.at === null ? null : stage.madeWhen,
     inherited: (maySeeInherited && !restricted ? stage.inherited : []).flatMap((from) => {
       if (from.links.length === 0) return [{ scope: from.scope, line: from.line, links: [], note: from.note }];

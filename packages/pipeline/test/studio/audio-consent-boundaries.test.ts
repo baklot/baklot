@@ -201,7 +201,7 @@ describe("recording consent at worker boundaries", () => {
   } finally { await w.close(); }
  });
 
- test("generated audio without a plan is held", async () => {
+ test("generated audio and listening rough transforms without a plan are held", async () => {
   const w = await audioRecordingFixture();
   try {
    await inheritedRecordingPlan(w);
@@ -209,12 +209,20 @@ describe("recording consent at worker boundaries", () => {
    if (!script) throw new Error("script missing");
    const scriptRef = { artifactId: "script", revision: script.revision.revision, digest: script.revision.digest };
    const refs = [];
-   for (const artifactId of ["scratch-narration/legacy", "temp-score", "voice-take/line-1/1", "score-take/1", "sound/scene-1/1"]) {
+   for (const { artifactId, origin } of [
+    { artifactId: "scratch-narration/legacy", origin: "transform" }, { artifactId: "temp-score", origin: "transform" },
+    { artifactId: "voice-take/line-1/1", origin: "generation" }, { artifactId: "score-take/1", origin: "generation" },
+    { artifactId: "sound/scene-1/1", origin: "generation" },
+   ] as const) {
     const ref = { artifactId, revision: 1, digest: studioDigest(artifactId) };
     await w.db.transaction(async (tx) => tx.create(studioArtifactRevisionPath(w.address.accountId, w.address.productionId, artifactId, 1), {
      ...ref, type: artifactId.split("/")[0], parentRevision: null, baseDigest: null, schemaVersion: null,
      createdAt: new Date(AUDIO_NOW).toISOString(), author: { kind: "system", component: "audio-test" },
-     origin: "transform", summary: "Unproven audio", inputs: [scriptRef], inputDigest: scriptRef.digest,
+     origin, summary: "Unproven audio", inputs: [scriptRef], inputDigest: scriptRef.digest,
+     ...(origin === "generation" ? {
+      operationId: `operation-${"a".repeat(64)}`,
+      generator: { provider: "fal", model: "audio-fixture", parametersDigest: scriptRef.digest, promptDigest: scriptRef.digest, catalogRevision: scriptRef.digest },
+     } : {}),
     }));
     refs.push(ref);
    }

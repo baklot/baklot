@@ -39,6 +39,7 @@ import { signInScreen } from "./screens/sign-in.ts";
 import { resumeDoneScreen, resumeNotPausedScreen, resumeScreen } from "./screens/resume.ts";
 import { spendScreen } from "./screens/spend.ts";
 import { stageScreen } from "./screens/stage.ts";
+import { STUDIO_CLIENT_STAGE_MODULES } from "./stages/index.ts";
 import { studioScreen, type StudioNotice } from "./screens/studio.ts";
 import { toolsScreen } from "./screens/tools.ts";
 import { toolScreen } from "./screens/tool.ts";
@@ -722,6 +723,8 @@ async function renderStage(context: RouteContext, signedIn: SessionView, notice 
   const known = frame.phases.some((phase) => phase.stages.some((stage) => stage.id === stageId));
   if (!known) return turn.current() ? showStageNotFound(frame) : undefined;
   const view = await api.stage(productionId, stageId);
+  // A stage with its own lazy sheet has it in before it is drawn, so it never shows unstyled; a sheet that failed draws plain.
+  await STUDIO_CLIENT_STAGE_MODULES[view.stage.id].styles?.().catch(() => undefined);
   if (view.stage.id === "storyboard") await (boardSheet ?? loadBoardStyles().catch(() => undefined));
   // A page drawn again from a live change, and one drawn again for a refused pin, can both be reading at once. The one that began last is the one
   // the person is waiting on and the one the kept words are put back into: drawing the other over it, after it, would take them out again.

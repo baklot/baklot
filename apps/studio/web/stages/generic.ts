@@ -18,6 +18,8 @@ export interface StudioClientStageModule {
    * page draws the stage's Change form beside it (`stage/change.ts`).
    */
   readonly made: (ctx: StudioStageModuleContext) => readonly HTMLElement[] | null;
+  /** The stage's own lazy sheet, in before the stage is drawn (main.ts), so app.css carries none of it. */
+  readonly styles?: () => Promise<void>;
 }
 
 /**

@@ -134,7 +134,8 @@ export function readStudioAgentTasks(
           if (destination.maker.kind !== "agent" || destination.maker.role !== task.revise.role) {
             throw new Error(`${path}: revision role must match the destination maker`);
           }
-          if (destinationTask.make?.returns !== "document") throw new Error(`${path}: revision destination has no document task`);
+          const reviseOnly = destinationId === id && destinationTask.make === null && destination.artifacts.patterns.length > 0;
+          if (destinationTask.make?.returns !== "document" && !reviseOnly) throw new Error(`${path}: revision destination has no document task`);
         } else if (destinationId !== id || stage.maker.kind !== "generation" || stage.readers[0] !== task.revise.role) {
           throw new Error(`${path}: generation revision must use the first reader of its generation stage`);
         }

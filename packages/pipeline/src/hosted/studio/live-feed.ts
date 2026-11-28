@@ -130,6 +130,7 @@ export const STUDIO_LIVE_FAMILIES: Readonly<Record<string, StudioLiveFamily>> = 
   ...family("none", "work", "An index of open agent work, written in the same transaction as the work records it lists, which name their stages.", ["agentWorkIndex"]),
   ...family("none", "work", "The act journal and the scheduling records no page reads; `studioWork/resumeHold`, which a page shows as paused, is everyone's.", ["studioWork"]),
   ...family("owner", "team", "Invitations are the owner's to send and to read; a member's page shows none.", ["invitations", "invitationIndex"]),
+  ...family("owner", "work", "Final checks can report a production refusal whose details are intended for the owner.", ["editorialStatus"]),
   ...family("owner", "work", MEMBERLESS, [
     "accounting", "assetFees", "assetMakes", "libraryFiles", "changeRequests", "changeAnswers", "changeSends", "proposals",
     "sharedProposals", "sharedProposalDecisions", "sharedProposalIndex", "sharedRecompiles", "assetNotes", "assetNoteAnswers",

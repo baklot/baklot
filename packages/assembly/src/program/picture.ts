@@ -64,8 +64,7 @@ export function titlesGraph(input: {
   readonly textfiles: readonly string[];
 }): string {
   const draws = input.titles.map((title, index) => [
-    "drawtext",
-    `fontfile=${input.fonts[title.face]}`,
+    `drawtext=fontfile=${input.fonts[title.face]}`,
     `textfile=${input.textfiles[index]}`,
     "expansion=none",
     `fontsize=${TITLE_SIZE[title.size]}`,

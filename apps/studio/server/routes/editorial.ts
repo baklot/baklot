@@ -1,7 +1,9 @@
 import { creativeStationSchema } from "../../../../packages/core/src/studio/common.ts";
 import { studioAccessOf, StudioAccessRefused, type StudioAccess } from "../../../../packages/pipeline/src/hosted/studio/access.ts";
 import { studioDigest, type StudioRuntime } from "../../../../packages/pipeline/src/hosted/studio/contract.ts";
+import { advanceEditorial } from "../../../../packages/pipeline/src/hosted/studio/editorial/advance.ts";
 import { readEditorialRender } from "../../../../packages/pipeline/src/hosted/studio/editorial/renders.ts";
+import { assertStudioWorkActive } from "../../../../packages/pipeline/src/hosted/studio/resume-hold.ts";
 import type { StageId } from "../../../../packages/pipeline/src/hosted/studio/stage-calls.ts";
 import { readStudioStageCallView, type StudioStageViewOptions } from "../../../../packages/pipeline/src/hosted/studio/stage-view.ts";
 import { STUDIO_GATE_RELEASE } from "../../../../packages/pipeline/src/hosted/studio/release-data.ts";
@@ -10,6 +12,7 @@ import { HttpError, type StudioContext, type StudioRouteModule } from "../http.t
 import { listAgentGrants } from "../oauth.ts";
 import { hasStudioPasskey } from "../passkeys.ts";
 import { requireBrowserSession, requireSignedInWrite } from "../session.ts";
+import { loudnessRoutes } from "./editorial-loudness.ts";
 
 const PRODUCTION_ID = /^[A-Za-z0-9_-]{1,100}$/;
 const RENDER_ID = /^render_[0-9a-f]{32}$/;
@@ -89,13 +92,14 @@ export function editorialRoutes(rt: StudioRuntime): StudioRouteModule {
         await guarded(async () => {
           const stageId = editorialStageOf(ctx);
           const access = await accessOf(rt, ctx, session.accountId);
+          const epoch = (await assertStudioWorkActive(rt.db, access.address)).epoch;
           const digest = viewDigestOf(bodyOf(ctx, ["viewDigest"]));
           const view = await fencedView(rt, access, stageId, await optionsOf(rt, access, ctx));
           if (view.viewDigest !== digest) throw new HttpError(409, "view_changed");
           if (access.viewer.kind === "member" && view.made.kind !== "player") throw new HttpError(404, "not_found");
-          // The stage plans that name this stage's renders land with the stage modules, which this build does not include.
-          // Until they do, the stage has nothing to request, and the route says so.
-          throw new HttpError(409, "nothing_to_render");
+          const requested = await advanceEditorial(rt, access.address, { stageId, expectedEpoch: epoch, retryFailed: true });
+          if (requested.renderIds.length === 0) throw new HttpError(409, "nothing_to_render");
+          ctx.json(200, requested);
         });
       },
     },
@@ -121,5 +125,5 @@ export function editorialRoutes(rt: StudioRuntime): StudioRouteModule {
       },
     },
   ];
-  return routes.map((route) => ({ ...route, bearerRefusalStatus: 401 as const }));
+  return [...routes, ...loudnessRoutes(rt)].map((route) => ({ ...route, bearerRefusalStatus: 401 as const }));
 }

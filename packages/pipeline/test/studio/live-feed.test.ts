@@ -8,6 +8,7 @@ import { hostedActionPath, hostedProductionPath, type StateDatabase } from "../.
 import type { StudioRuntime } from "../../src/hosted/studio/contract.ts";
 import { readStudioActJournal } from "../../src/hosted/studio/act-journal-store.ts";
 import { ensureStudioTitle } from "../../src/hosted/studio/commission.ts";
+import { editorialRenderPath } from "../../src/hosted/studio/editorial/render-read.ts";
 import { hasStudioHoldWriterCutover } from "../../src/hosted/studio/hold-writer-cutover.ts";
 import {
   bumpStudioLive, cutStudioLiveEvent, readStudioLiveChanges, readStudioLiveHead, readStudioPresence, STUDIO_LIVE_FAMILIES, studioLiveHeadPath, studioLiveInner,
@@ -110,6 +111,17 @@ describe("which stages a write touches", () => {
     expect(STUDIO_LIVE_FAMILIES["reviewChallenges"]?.scope).toBe("none");
   });
 
+  test("editorial, technique and policy families are listed once with their intended audiences", () => {
+    const source = readFileSync(join(import.meta.dir, "../../src/hosted/studio/live-feed.ts"), "utf8");
+    const registry = source.slice(source.indexOf("export const STUDIO_LIVE_FAMILIES"), source.indexOf("\n]);", source.indexOf("export const STUDIO_LIVE_FAMILIES")));
+    for (const name of ["mediaFacts", "editorialRenders", "editorialRenderIndex", "editorialStatus", "techniqueRuns"]) {
+      expect(STUDIO_LIVE_FAMILIES[name]).toMatchObject({ scope: "owner", kind: "work" });
+      expect(registry.split(`"${name}"`).length - 1).toBe(1);
+    }
+    expect(STUDIO_LIVE_FAMILIES.policy).toMatchObject({ scope: "all", kind: "team" });
+    expect(registry.split('"policy"').length - 1).toBe(1);
+  });
+
   test("the production's internal bookkeeping touches nothing, but the pause that a page shows is work", () => {
     for (const record of ["acts", "afterWork", "rendererWait", "sendPermits", "agentRetirement"]) {
       expect(studioLiveTouchOf(`${production}/studioWork/${record}`)).toBeNull();
@@ -129,6 +141,29 @@ describe("the live feed around a database", () => {
   async function entries(db: StateDatabase) {
     return (await readStudioLiveHead(db, address)).events;
   }
+
+  test("editorial render and refusal changes reach the owner feed, not a stage-limited member", async () => {
+    const db = new MemoryStateDatabase();
+    const live = withStudioLiveFeed(db, { clock });
+    await live.transaction(async (tx) => {
+      tx.set(editorialRenderPath(address, "render_test"), { stageId: "qc", state: "complete" });
+    });
+    await live.transaction(async (tx) => {
+      tx.set(`${production}/editorialStatus/current`, { reason: "owner-only refusal" });
+    });
+    await live.flushLive();
+    const head = await readStudioLiveHead(db, address);
+    expect(head.events).toEqual([
+      { seq: 1, at: AT, stages: "owner", kinds: ["work"] },
+      { seq: 2, at: AT, stages: "owner", kinds: ["work"] },
+    ]);
+    expect(studioLiveRead(head, 0, seeing("qc")).events).toEqual([]);
+    expect(studioLiveRead(head, 0, new Set(loadStudioStageRegistry().inPhaseOrder.map((stage) => stage.id))).events).toEqual([]);
+    expect(studioLiveRead(head, 0, "all").events).toEqual([
+      { seq: 1, at: AT, stages: "all", kinds: ["work"] },
+      { seq: 2, at: AT, stages: "all", kinds: ["work"] },
+    ]);
+  });
 
   test("a transaction leaves an entry for each set of stages it wrote to, kinds that wrote the same stages together, and a read or a failed write leaves none", async () => {
     const db = new MemoryStateDatabase();

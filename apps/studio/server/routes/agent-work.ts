@@ -4,10 +4,13 @@ import { StateConflict } from "../../../../packages/pipeline/src/hosted/producti
 import { requestAgentWorkDispatch } from "../../../../packages/pipeline/src/hosted/studio/agent-dispatch.ts";
 import { readAgentExecutor, setAgentExecutor } from "../../../../packages/pipeline/src/hosted/studio/agent-executor.ts";
 import { readAgentWorkIndex, readStageAgentState } from "../../../../packages/pipeline/src/hosted/studio/agent-records.ts";
-import { queueMakeAgain, type StudioMakeAgainResult } from "../../../../packages/pipeline/src/hosted/studio/agent-work.ts";
+import { confirmStudioEditorialHeldMake, queueMakeAgain, type StudioMakeAgainResult } from "../../../../packages/pipeline/src/hosted/studio/agent-work.ts";
+import { STUDIO_EDITORIAL_PRICE_LINE } from "../../../../packages/pipeline/src/hosted/studio/call-budget.ts";
 import type { StudioPerson } from "../../../../packages/pipeline/src/hosted/studio/contract.ts";
 import type { StudioAddress } from "../../../../packages/pipeline/src/hosted/studio/controller-core.ts";
 import type { StudioRuntime } from "../../../../packages/pipeline/src/hosted/studio/front-door.ts";
+import { confirmStudioEditorialPrice } from "../../../../packages/pipeline/src/hosted/studio/editorial/price.ts";
+import { StudioStageCallRefused } from "../../../../packages/pipeline/src/hosted/studio/stage-calls.ts";
 import { STUDIO_GATE_RELEASE } from "../../../../packages/pipeline/src/hosted/studio/release-data.ts";
 import { readStudioStageCallView, type StudioStageViewOptions } from "../../../../packages/pipeline/src/hosted/studio/stage-view.ts";
 import { assertStudioWorkActive, readStudioWorkFence, StudioWorkStopped } from "../../../../packages/pipeline/src/hosted/studio/resume-hold.ts";
@@ -40,6 +43,7 @@ const MAKE_AGAIN_REFUSALS: Readonly<Record<string, readonly [number, string]>> =
   view_changed: [409, "view_changed"],
   nothing_to_make_again: [409, "nothing_to_make_again"],
   "production is terminal": [409, "nothing_to_make_again"],
+  [STUDIO_EDITORIAL_PRICE_LINE]: [409, "price_unconfirmed"],
 };
 
 /** What a Make again answers. A queued retry names its work; otherwise the server's sentence says why nothing was queued. */
@@ -86,6 +90,9 @@ export function agentWorkRoutes(rt: StudioRuntime): StudioRouteModule {
             readAgentExecutor(rt.db, address.accountId), readStudioStageCallView(rt, address, person, stageId, options),
           ]);
           if (view.viewDigest !== viewDigest) throw new StateConflict("view_changed");
+          if (await confirmStudioEditorialPrice(rt, address, { person, stageId, startsDigest: view.startsDigest, expectedEpoch: epoch })) {
+            return { workId: null, dispatch: false, editorialPriced: true as const };
+          }
           const now = (rt.clock ?? Date.now)();
           const runnerActive = index.runner !== null && index.runner.expiresAtMs > now + rt.maxClockSkewMs;
           const queued = state.work.find((work) => work.state === "queued");
@@ -108,7 +115,30 @@ export function agentWorkRoutes(rt: StudioRuntime): StudioRouteModule {
           }
           return result;
         });
-        ctx.json(200, makeAgainAnswerOf(result));
+        ctx.json(200, "editorialPriced" in result ? { workId: null } : makeAgainAnswerOf(result));
+      },
+    },
+    {
+      method: "POST",
+      path: "/api/studio/productions/:id/stages/:stageId/work/confirm",
+      bearerRefusalStatus: 401,
+      handle: async (ctx) => {
+        const stageId = stageOf(ctx);
+        const session = await requireSignedInWrite(ctx);
+        const workId = await makeAgainRefusals(async () => {
+          const { address, epoch } = await addressOf(rt, ctx, session.accountId);
+          const body = objectBody(ctx, ["viewDigest", "tz"]);
+          const viewDigest = viewDigestOf(body);
+          const zone = body["tz"];
+          const options = await optionsOf(rt, session.accountId, typeof zone === "string" && TIME_ZONE.test(zone) ? zone : "");
+          const person: StudioPerson = { kind: "person", accountId: session.accountId };
+          const view = await readStudioStageCallView(rt, address, person, stageId, options);
+          if (view.viewDigest !== viewDigest) throw new StateConflict("view_changed");
+          const confirmed = await confirmStudioEditorialHeldMake(rt, address, { person, stageId, startsDigest: view.startsDigest, expectedEpoch: epoch });
+          if (rt.workDispatcher !== undefined) await requestAgentWorkDispatch(rt, address, epoch);
+          return confirmed;
+        });
+        ctx.json(200, { workId });
       },
     },
   ];
@@ -140,6 +170,7 @@ async function makeAgainRefusals<T>(action: () => Promise<T>): Promise<T> {
   } catch (error) {
     if (error instanceof StudioWorkStopped) throw error;
     if (error instanceof StudioViewRefused) throw new HttpError(VIEW_REFUSAL_STATUS[error.code], error.code === "not_studio" ? "not_found" : error.code);
+    if (error instanceof StudioStageCallRefused) throw new HttpError(409, error.code);
     const refusal = error instanceof StateConflict ? MAKE_AGAIN_REFUSALS[error.message] : undefined;
     if (refusal !== undefined) throw new HttpError(refusal[0], refusal[1]);
     throw error;

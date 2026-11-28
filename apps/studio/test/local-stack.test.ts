@@ -2,6 +2,8 @@ import { describe, expect, test } from "bun:test";
 import { MemoryStateDatabase } from "../../../packages/pipeline/src/hosted/memory-state.ts";
 import type { StateDatabase, StateTransaction } from "../../../packages/pipeline/src/hosted/production-state.ts";
 import { hasStudioHoldWriterCutover } from "../../../packages/pipeline/src/hosted/studio/hold-writer-cutover.ts";
+import { STUDIO_GATE_RELEASE } from "../../../packages/pipeline/src/hosted/studio/release-data.ts";
+import { f3Release } from "../../../packages/pipeline/test/studio/fixtures/produce-production.ts";
 import { studioRuntimeOf } from "../server/app.ts";
 import { startStudioLocalStack } from "../server/local-stack.ts";
 import type { StudioRouteModule } from "../server/http.ts";
@@ -26,6 +28,72 @@ describe("studio local stack", () => {
     } finally {
       await stack.close();
     }
+  });
+
+  test("a scoped test release is local to one in-memory stack and restores the shipped default", async () => {
+    const db = new MemoryStateDatabase();
+    const release = f3Release();
+    const releaseProbe: StudioRouteModule = [{
+      method: "GET", path: "/test/release",
+      handle: (ctx) => ctx.json(200, { overridden: studioRuntimeOf(ctx.deps).release === release }),
+    }];
+    const stack = await startStudioLocalStack({ db, bundleDir: await BUNDLE, routes: [releaseProbe] });
+    const other = await startStudioLocalStack({ db, bundleDir: await BUNDLE });
+    const probe = async () => JSON.parse((await loopbackRequest(stack.port, { method: "GET", path: "/test/release" })).body) as { overridden: boolean };
+    try {
+      const runtime = studioRuntimeOf(stack.deps);
+      const otherRuntime = studioRuntimeOf(other.deps);
+      expect(runtime.release).toBeUndefined();
+      expect(runtime.release ?? STUDIO_GATE_RELEASE).toBe(STUDIO_GATE_RELEASE);
+      expect(await probe()).toEqual({ overridden: false });
+      const restore = stack.setRelease(release);
+      expect(runtime.release).toBe(release);
+      expect(studioRuntimeOf(stack.deps).release).toBe(release);
+      expect(await probe()).toEqual({ overridden: true });
+      expect(otherRuntime.release).toBeUndefined();
+      const restoreDefault = stack.setRelease(null);
+      expect(runtime.release ?? STUDIO_GATE_RELEASE).toBe(STUDIO_GATE_RELEASE);
+      expect(restore).toThrow("restored in order");
+      restoreDefault();
+      expect(runtime.release).toBe(release);
+      restore();
+      restore();
+      expect(runtime.release).toBeUndefined();
+      expect(await probe()).toEqual({ overridden: false });
+      const preset = await startStudioLocalStack({ release, bundleDir: await BUNDLE });
+      try {
+        expect(studioRuntimeOf(preset.deps).release).toBe(release);
+        const restorePreset = preset.setRelease(null);
+        expect(studioRuntimeOf(preset.deps).release ?? STUDIO_GATE_RELEASE).toBe(STUDIO_GATE_RELEASE);
+        restorePreset();
+        expect(studioRuntimeOf(preset.deps).release).toBe(release);
+      } finally {
+        await preset.close();
+      }
+
+      const nonMemory: StateDatabase = {
+        get: <T>(path: string) => db.get<T>(path),
+        listActions: (account, productionId) => db.listActions(account, productionId),
+        transaction: <T>(body: (tx: StateTransaction) => Promise<T>) => db.transaction(body),
+      };
+      await expect(startStudioLocalStack({ db: nonMemory, release })).rejects.toThrow("in-memory non-production");
+
+      const original = process.env.NODE_ENV;
+      let denied: Promise<unknown>;
+      try {
+        process.env.NODE_ENV = "production";
+        expect(() => stack.setRelease(release)).toThrow("in-memory non-production");
+        denied = startStudioLocalStack({ release });
+      } finally {
+        if (original === undefined) delete process.env.NODE_ENV;
+        else process.env.NODE_ENV = original;
+      }
+      await expect(denied!).rejects.toThrow("in-memory non-production");
+    } finally {
+      await stack.close();
+      await other.close();
+    }
+    expect(() => stack.setRelease(release)).toThrow("closed");
   });
 
   test("hold cutover simulation is explicit and cannot attach to a non-memory store", async () => {

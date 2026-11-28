@@ -1,9 +1,11 @@
 import { randomUUID } from "node:crypto";
 import { startStudioCloudRunJob } from "../../../packages/bridge/src/cloud-run-job.ts";
 import { withArtifactScope } from "../../../packages/core/src/gcs-store.ts";
-import type { StudioEditorialRuntime } from "../../../packages/pipeline/src/hosted/studio/contract.ts";
+import type { StudioEditorialRuntime, StudioRuntime } from "../../../packages/pipeline/src/hosted/studio/contract.ts";
+import type { StudioMediaRuntime } from "../../../packages/pipeline/src/hosted/studio/media-ports.ts";
 import { runStudioEditorialRender, type StudioEditorialRenderRuntime } from "../../../packages/pipeline/src/hosted/studio/editorial/renders.ts";
 import type { VendorFetch } from "./deps.ts";
+import { localStudioMediaJob } from "./media-runtime.ts";
 import { programWorkerFromAssemblyUrl } from "./program-tool.ts";
 
 /** A render runs at most this long: the editorial job's task timeout (L-EDIT 5.6). */
@@ -53,20 +55,31 @@ const LOCAL_RENDER_RUNS = 4;
  * run again, as Cloud Run starts the task again after an exit of 1. The start does not wait for the render. `afterFinished`
  * is the wake: it runs once the render has finished, so the stage that asked for it can record the result (the animatic does).
  */
-export function localEditorialJobs(rt: StudioEditorialRenderRuntime, afterFinished?: (target: { readonly accountId: string; readonly productionId: string; readonly renderId: string }) => Promise<void>): StudioEditorialRuntime["jobs"] {
+export function localEditorialJobs(rt: StudioEditorialRenderRuntime | (() => StudioRuntime), afterFinished?: (target: { readonly accountId: string; readonly productionId: string; readonly renderId: string }) => Promise<void>): StudioEditorialRuntime["jobs"] {
   return {
     async start(target) {
-      void withArtifactScope({ untilMs: Date.now() + EDITORIAL_JOB_TIMEOUT_SECONDS * 1000 }, async () => {
-        for (let attempt = 1; attempt <= LOCAL_RENDER_RUNS; attempt++) {
-          const run = await runStudioEditorialRender(rt, { accountId: target.accountId, productionId: target.productionId }, target.renderId, { runner: `local-${randomUUID()}` });
-          if (run.disposition === "finished") {
-            await afterFinished?.(target);
-            return;
-          }
-          console.error(JSON.stringify({ event: "editorial_render_not_finished", disposition: run.disposition, renderId: target.renderId, attempt, detail: run.detail ?? null }));
-          if (run.disposition !== "retry") return;
+      void (async () => {
+        const runtime = typeof rt === "function" ? rt() : rt;
+        if (!runtime.media || !runtime.editorial) throw new Error("editorial runtime is unavailable");
+        const owned = "jobs" in runtime.media && "tool" in runtime.media
+          ? await localStudioMediaJob(runtime.media as StudioMediaRuntime) : null;
+        const jobRuntime = owned === null ? runtime : { ...runtime, media: owned.media };
+        try {
+          await withArtifactScope({ untilMs: Date.now() + EDITORIAL_JOB_TIMEOUT_SECONDS * 1000 }, async () => {
+            for (let attempt = 1; attempt <= LOCAL_RENDER_RUNS; attempt++) {
+              const run = await runStudioEditorialRender(jobRuntime as StudioEditorialRenderRuntime, { accountId: target.accountId, productionId: target.productionId }, target.renderId, { runner: `local-${randomUUID()}` });
+              if (run.disposition === "finished" || run.disposition === "settled") {
+                await afterFinished?.(target);
+                return;
+              }
+              console.error(JSON.stringify({ event: "editorial_render_not_finished", disposition: run.disposition, renderId: target.renderId, attempt, detail: run.detail ?? null }));
+              if (run.disposition !== "retry") return;
+            }
+          });
+        } finally {
+          await owned?.dispose();
         }
-      }).catch((error: unknown) => { console.error("Editorial render failed", error); });
+      })().catch((error: unknown) => { console.error("Editorial render failed", error); });
       return true;
     },
   };

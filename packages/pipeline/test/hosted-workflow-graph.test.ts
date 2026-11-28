@@ -210,6 +210,25 @@ describe("factory workflow graph", () => {
     }
   });
 
+  test("human reviews use their authority binding and still reject stale approvals", () => {
+    const input = fixture();
+    const human = { ...binding, artifactDigest: digest("1"), inputDigest: digest("2") };
+    const units = input.units.map((unit) => unit.unitId === "intent-unit"
+      ? { ...unit, authorityBindings: { greenlight: { human } } } : unit);
+    const evidence = input.evidence.map((entry) => entry.gate === "greenlight" && entry.authority === "human"
+      ? { ...entry, binding: human } : entry);
+    const reviews = input.humanAuthority!.reviews.map((review) => review.gate === "greenlight"
+      ? { ...review, binding: { ...review.binding, artifactDigest: human.artifactDigest, inputDigest: human.inputDigest } } : review);
+    const current = { ...input, units, evidence, humanAuthority: { ...input.humanAuthority!, reviews } };
+    expect(gate(current, 0, "greenlight").status).toBe("passed");
+    const stale = evidence.map((entry) => entry.gate === "greenlight" && entry.authority === "human"
+      ? { ...entry, binding: { ...human, artifactDigest: digest("3") } } : entry);
+    expect(gate({ ...current, evidence: stale }, 0, "greenlight").status).not.toBe("passed");
+    const staleReview = reviews.map((review) => review.gate === "greenlight"
+      ? { ...review, binding: { ...review.binding, inputDigest: digest("3") } } : review);
+    expect(gate({ ...current, humanAuthority: { ...input.humanAuthority!, reviews: staleReview } }, 0, "greenlight").status).not.toBe("passed");
+  });
+
   test("changed artifact invalidates its dependents but preserves an unaffected sibling", () => {
     const input = fixture();
     const produce = input.run.stations[1]!;

@@ -17,6 +17,7 @@ import { studioDigest, type StudioRuntime } from "./contract.ts";
 import type { StudioAddress } from "./controller-core.ts";
 import { effectiveStageDefinition, loadStudioStageRegistry } from "./stage-registry.ts";
 import { loadStudioTechniqueRegistry } from "./techniques.ts";
+import { STUDIO_STAGE_MODULES } from "./stages/index.ts";
 
 export type StudioAgentValidation<T> =
   | { readonly valid: true; readonly value: T }
@@ -47,10 +48,10 @@ function cleanValue(value: Json): Json {
   if (value !== null && typeof value === "object") return Object.fromEntries(Object.entries(value).map(([key, child]) => [key, cleanValue(child)]));
   return value;
 }
-function answerFailure(work: StudioAgentWorkRecord, answers: readonly { readonly noteId: string; readonly body: string }[]): StudioAgentValidation<never> | null {
+function answerFailure(work: StudioAgentWorkRecord, answers: readonly { readonly noteId: string; readonly body: string }[], checkedStage = false): StudioAgentValidation<never> | null {
   const wanted = work.kind === "revise" ? work.noteIds : [];
-  if (new Set(wanted).size !== wanted.length || answers.length !== wanted.length || new Set(answers.map((item) => item.noteId)).size !== answers.length || answers.some((item) => !wanted.includes(item.noteId))) {
-    return invalid("answers", "answer each work note exactly once and no other note");
+  if (new Set(wanted).size !== wanted.length || (!checkedStage && answers.length !== wanted.length) || new Set(answers.map((item) => item.noteId)).size !== answers.length || (!checkedStage && answers.some((item) => !wanted.includes(item.noteId)))) {
+    return invalid("answers", checkedStage ? "answer a note at most once" : "answer each work note exactly once and no other note");
   }
   if (answers.some((answer) => [...cleanText(answer.body)].length > 600)) return invalid("answers", "an answer exceeds the limit after text normalization");
   return null;
@@ -71,7 +72,8 @@ export async function validateAgentMade(rt: StudioRuntime, address: StudioAddres
   const supplied = wire.value as MadeWire;
   const manifestFailure = contextFailure(work, context);
   if (manifestFailure) return manifestFailure;
-  const notesFailure = answerFailure(work, supplied.answers);
+  const candidateCheck = STUDIO_STAGE_MODULES[work.stageId].checkCandidate;
+  const notesFailure = answerFailure(work, supplied.answers, candidateCheck !== undefined);
   if (notesFailure) return notesFailure;
   if (supplied.expectedEffects.some((effect) => [...cleanText(effect)].length > 300)) return invalid("expectedEffects", "an effect exceeds the limit after text normalization");
   if (work.productionId !== address.productionId || (work.kind !== "make" && work.kind !== "revise")) return invalid("work", "not document work in this production");
@@ -132,6 +134,21 @@ export async function validateAgentMade(rt: StudioRuntime, address: StudioAddres
     }
     documents.push({ artifactId: document.artifactId, operations });
   }
+  if (candidateCheck !== undefined) {
+    const candidateDocuments = documents.map((document) => {
+      const base = bases.find((item) => item.artifactId === document.artifactId);
+      const first = document.operations[0];
+      const content = document.operations.length === 1 && first?.op === "set" && first.path === "" && first.value !== undefined
+        ? first.value as Json : applyOperations(base?.content ?? null, document.operations);
+      return { artifactId: document.artifactId, content };
+    });
+    const codes = await candidateCheck(rt, address, {
+      work, base: bases.map((base) => ({ artifactId: base.artifactId, revision: base.revision ?? 0, digest: base.digest, content: base.content })),
+      documents: candidateDocuments, answers: cleanAnswers(supplied.answers),
+    });
+    if (codes.length > 0) return { valid: false, failures: codes.map((reason) => ({ field: "candidate", reason })) };
+  }
+  documents.sort((a, b) => targets.findIndex((pattern) => matches(a.artifactId, pattern)) - targets.findIndex((pattern) => matches(b.artifactId, pattern)));
   return { valid: true, value: { made: { documents, expectedEffects: supplied.expectedEffects.map(cleanText) }, answers: cleanAnswers(supplied.answers) } };
 }
 

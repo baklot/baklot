@@ -309,7 +309,7 @@ export async function runToolCommand(registry: StudioToolRegistry, toolId: strin
     cwd: workspace.directory, shell: false, detached: process.platform !== "win32", stdio: ["ignore", "pipe", "pipe"],
     env: {
       PATH: process.env.NODE_ENV !== "production" && process.env.BACKLOT_REVIEW_LOCAL_TOOLS === "1" && commandId.startsWith("review-")
-        ? (process.env.PATH ?? "") : "/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin",
+        ? (process.env.PATH ?? "") : "/opt/homebrew/opt/ffmpeg-full/bin:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin",
       HOME: workspace.directory, TMPDIR: workspace.directory, LANG: "C",
     },
   });

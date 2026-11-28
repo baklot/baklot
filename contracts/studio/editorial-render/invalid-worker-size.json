@@ -1,11 +1,12 @@
 {
   "format": "studio-editorial-render-v1",
   "schemaVersion": 1,
-  "renderId": "render_0326481ca0a7efc50f6224d7b5b86c1a",
+  "renderId": "render_56924bf5a625da64ed0373fa101d4e11",
   "productionId": "studio-proof",
   "kind": "cut",
   "profile": "cut-v1",
   "planDigest": "sha256:0000000000000000000000000000000000000000000000000000000000000008",
+  "identityVersion": 2,
   "subject": {
     "stageId": "cut",
     "version": 1,

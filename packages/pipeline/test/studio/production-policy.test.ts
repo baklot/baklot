@@ -5,6 +5,14 @@ import { readJson } from "../../../core/test/contracts/harness.ts";
 import { studioDigest } from "../../src/hosted/studio/contract.ts";
 import { STUDIO_GATE_RELEASE } from "../../src/hosted/studio/release-data.ts";
 import { STUDIO_PRODUCE_STILL_ATTEMPT_BUDGET, studioProducePolicyGates, studioReviewGateRoute } from "../../src/hosted/studio/production-policy.ts";
+import commissionFixture from "../../../../contracts/studio/commission/valid-film-brief.json";
+import { studioCommissionPath } from "../../src/hosted/studio/commission-store.ts";
+import { studioPolicyPath } from "../../src/hosted/studio/contract.ts";
+import { advanceCutGates } from "../../src/hosted/studio/editorial/gates.ts";
+import { readStudioPolicy, readStudioProduction } from "../../src/hosted/studio/production.ts";
+import { ADDRESS, OWNER, clock, runtimeOver, startedProduction } from "./fixtures/change-harness.ts";
+import { upgradeStudioCutPolicy } from "../../src/hosted/studio/production-policy.ts";
+import { STUDIO_RESUME_HOLD_FORMAT, studioResumeHoldPath } from "../../src/hosted/studio/resume-hold.ts";
 import { f3Policy } from "./fixtures/produce-production.ts";
 
 const validated = validateStudioGateRelease(readJson("contracts/studio/gate-release/valid-synthetic-release.json"));
@@ -36,6 +44,57 @@ const armed = BOTH.instruments["produce-assessment"]!.armed!;
 const confirmed = { cel_animation: armed.cel_animation!.confirmation, photoreal: armed.photoreal!.confirmation };
 
 describe("production policy", () => {
+ test("legacy picture snapshots acquire only missing cut policies once when editorial advances", async () => {
+  const db = await startedProduction();
+  const before = await readStudioPolicy(db, ADDRESS);
+  const old = { ...before, gates: before.gates.filter((gate) => gate.unitKind !== "cut") };
+  await db.transaction(async (tx) => { tx.set(studioPolicyPath(ADDRESS.accountId, ADDRESS.productionId, old.version), old); });
+  await advanceCutGates(runtimeOver(db, null), ADDRESS);
+  const upgraded = await readStudioPolicy(db, ADDRESS);
+  expect(upgraded.version).toBe(old.version + 1);
+  expect(upgraded.gates.slice(0, old.gates.length)).toEqual(old.gates);
+  expect(upgraded.gates.slice(old.gates.length)).toEqual(studioProducePolicyGates({ medium: "picture", confirmed: {} }).filter((gate) => gate.unitKind === "cut"));
+  const production = await readStudioProduction(db, ADDRESS);
+  await advanceCutGates(runtimeOver(db, null), ADDRESS);
+  expect(await readStudioPolicy(db, ADDRESS)).toEqual(upgraded);
+  expect(await readStudioProduction(db, ADDRESS)).toEqual(production);
+ });
+
+ test("legacy upgrade never loosens an existing cut gate or changes an audio policy", async () => {
+  for (const medium of ["picture", "audio"] as const) {
+   const db = await startedProduction();
+   const before = await readStudioPolicy(db, ADDRESS);
+   const cut = studioProducePolicyGates({ medium: "picture", confirmed: {} }).find((gate) => gate.gate === "cut_lock")!;
+   const strict = { ...cut, authorities: ["human"] as typeof cut.authorities };
+   const old = { ...before, gates: [...before.gates.filter((gate) => gate.unitKind !== "cut"), strict] };
+   await db.transaction(async (tx) => {
+    tx.set(studioPolicyPath(ADDRESS.accountId, ADDRESS.productionId, old.version), old);
+    tx.set(studioCommissionPath(ADDRESS), { format: "studio-commission-v1", commission: { ...commissionFixture, productionId: ADDRESS.productionId, medium, createdBy: OWNER, createdAt: new Date(clock()).toISOString() } });
+   });
+   await advanceCutGates(runtimeOver(db, null), ADDRESS);
+   const after = await readStudioPolicy(db, ADDRESS);
+   if (medium === "audio") expect(after).toEqual(old);
+   else {
+    expect(after.version).toBe(old.version + 1);
+    expect(after.gates.find((gate) => gate.unitKind === "cut" && gate.gate === "cut_lock")).toEqual(strict);
+    expect(after.gates.find((gate) => gate.unitKind === "cut" && gate.gate === "assembly")).toBeDefined();
+   }
+  }
+ });
+ test("the policy amendment is fenced inside the write transaction", async () => {
+  const db = await startedProduction();
+  const before = await readStudioPolicy(db, ADDRESS);
+  const old = { ...before, gates: before.gates.filter((gate) => gate.unitKind !== "cut") };
+  await db.transaction(async (tx) => {
+   tx.set(studioPolicyPath(ADDRESS.accountId, ADDRESS.productionId, old.version), old);
+   tx.set(studioResumeHoldPath(ADDRESS), { format: STUDIO_RESUME_HOLD_FORMAT, holdId: "11111111-1111-4111-8111-111111111111", archivedAt: new Date(clock()).toISOString(), archivedBy: OWNER, source: { kind: "legacy_archive_entry" }, state: "held" });
+  });
+  await expect(upgradeStudioCutPolicy(db, ADDRESS, null, clock)).rejects.toThrow();
+  expect(await readStudioPolicy(db, ADDRESS)).toEqual(old);
+  expect(await db.get(studioPolicyPath(ADDRESS.accountId, ADDRESS.productionId, old.version + 1))).toBeNull();
+ });
+
+
  test("unarmed, one-medium and judge-free releases keep the person as the check", () => {
   expect(studioReviewGateRoute(STUDIO_GATE_RELEASE, {})).toBe("person");
   expect(studioReviewGateRoute(withArming(undefined), confirmed)).toBe("person");
@@ -70,6 +129,8 @@ describe("production policy", () => {
    { unitKind: "shot", gate: "review", authorities: ["human"], humanStage: "take", minimumHumanApprovals: 1 },
    { unitKind: "audio", gate: "technical", authorities: ["instrument"], humanStage: undefined, minimumHumanApprovals: undefined },
    { unitKind: "audio", gate: "review", authorities: ["agent"], humanStage: undefined, minimumHumanApprovals: undefined },
+   { unitKind: "cut", gate: "cut_lock", authorities: ["instrument", "agent", "human"], humanStage: "cut", minimumHumanApprovals: 1 },
+   { unitKind: "cut", gate: "assembly", authorities: ["instrument"], humanStage: undefined, minimumHumanApprovals: undefined },
   ]);
   for (const gate of gates) {
    expect(gate.station).toBe("produce");

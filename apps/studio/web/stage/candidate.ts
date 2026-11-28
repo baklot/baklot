@@ -1,7 +1,7 @@
 import type { StudioCandidatePreview } from "../../../../packages/pipeline/src/hosted/studio/stage-view.ts";
 import { api, ApiError, type StudioStageView } from "../api.ts";
 import { type Child, h, timeElement } from "../dom.ts";
-import { ADD_A_NOTE, CANCEL, PIN_NOTE, WHAT_SHOULD_CHANGE } from "../player/words.ts";
+import { ADD_A_NOTE, CANCEL, PIN_NOTE, WHAT_SHOULD_CHANGE, addressedIn } from "../player/words.ts";
 import { NOTE_REQUIRED, stageRefusal } from "../refusals.ts";
 import { stamp } from "../screens/parts.ts";
 import type { StageScreenActions } from "../screens/stage.ts";
@@ -101,7 +101,7 @@ function proposedContent(view: StudioStageView, candidate: Extract<StudioCandida
  * The parts of the head: what it changes or asks for, what goes out of date, its answers to notes and its own check. An
  * answer quotes the note it answers only when that note came with the proposal; otherwise the answer stands alone.
  */
-function facts(candidate: StudioCandidatePreview): Child[] {
+function facts(view: StudioStageView, candidate: StudioCandidatePreview): Child[] {
   const answers = candidate.answers.length === 0 ? null : part(
     "candidate-answers-h",
     "Answers to notes",
@@ -110,6 +110,8 @@ function facts(candidate: StudioCandidatePreview): Child[] {
       return h(
         "li",
         { "data-answers-note": answer.noteId },
+        view.stage.id === "cut" && view.made.kind === "player"
+          ? h("span", { class: "stamp", "data-status": "pending" }, addressedIn(view.made.player.current)) : null,
         asked === null ? null : [h("p", { class: "note-meta" }, h("span", { class: "note-author" }, asked.author), `, ${asked.when}`), h("p", { class: "read" }, asked.body)],
         h("div", { class: "note-reply" }, h("p", { class: "note-meta" }, h("span", { class: "note-author" }, candidate.roleLabel)), h("p", { class: "read" }, answer.body)),
       );
@@ -262,7 +264,7 @@ export function candidateSection(view: StudioStageView, candidate: StudioCandida
       h("div", { class: "candidate-title" }, h("h2", { id: "candidate-h" }, "Proposal"), stamp("proposed")),
       h("p", { class: "candidate-by" }, madeBy(candidate)),
       h("p", { class: "candidate-lead" }, candidate.kind === "made" ? "It changes nothing until you accept it." : "It asks for a generation. Nothing has been generated from it."),
-      facts(candidate),
+      facts(view, candidate),
     ),
     candidate.kind === "made" ? proposedContent(view, candidate) : null,
     notes.element,

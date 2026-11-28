@@ -20,7 +20,7 @@ import { studioModelPageView, studioProviderPageView } from "../../../packages/p
 import { studioRequestShape } from "../../../packages/pipeline/src/hosted/studio/request-shape.ts";
 import { studioFetchPolicy } from "../server/runtime.ts";
 import { commissionProviderProof, compareKlingQuotes } from "../proof/lanes/l-prov.ts";
-import { selectLaneFiles } from "../proof/lanes.ts";
+import { laneMessages, selectLaneFiles } from "../proof/lanes.ts";
 
 const ACCOUNT = "provider-lane-test";
 
@@ -43,10 +43,14 @@ describe("lane runner selection", () => {
     expect(() => selectLaneFiles(files, ["--lane"])).toThrow("usage:");
     expect(() => selectLaneFiles([], [])).toThrow("no lane proofs found");
   });
+  test("an explicitly partial lane never prints OK", () => {
+    expect(laneMessages("l-edit", ["all checks ran"])).toEqual(["STUDIO LANE l-edit: all checks ran", "STUDIO LANE l-edit OK"]);
+    expect(laneMessages("l-edit", { partial: true, lines: ["titles unavailable"] })).toEqual(["STUDIO LANE l-edit: titles unavailable", "STUDIO LANE l-edit PARTIAL (not proof)"]);
+  });
   test("over the real lanes directory, the default skips study-hold and keeps the other lanes, and --lane study-hold still selects it", async () => {
     const names = await readdir(new URL("../proof/lanes/", import.meta.url));
     expect(names).toContain("study-hold.ts");
-    expect(selectLaneFiles(names, [])).toEqual(["archive-resume.ts", "frame.ts", "l-assets-2.ts", "l-assets.ts", "l-auth.ts", "l-edit-render.ts", "l-f.ts", "l-front.ts", "l-g.ts", "l-ij-audio.ts", "l-k.ts", "l-prod-audio.ts", "l-prod.ts", "l-prov.ts"]);
+    expect(selectLaneFiles(names, [])).toEqual(["archive-resume.ts", "frame.ts", "l-assets-2.ts", "l-assets.ts", "l-auth.ts", "l-edit-render.ts", "l-edit.ts", "l-f.ts", "l-front.ts", "l-g.ts", "l-ij-audio.ts", "l-k.ts", "l-prod-audio.ts", "l-prod.ts", "l-prov.ts"]);
     expect(selectLaneFiles(names, ["--lane", "study-hold"])).toEqual(["study-hold.ts"]);
   });
 });

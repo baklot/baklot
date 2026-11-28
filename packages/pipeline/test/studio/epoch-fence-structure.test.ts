@@ -32,6 +32,10 @@ export const ENTRY_POINTS: readonly EntryPoint[] = [
   { name: "openStudioReviewVersion", argument: 3, form: "options" },
   { name: "prepareStudioDecision", argument: 3, form: "options" },
   { name: "openStudioIntentReview", argument: 4, form: "options" },
+  { name: "requestEditorialRender", argument: 3, form: "options" },
+  { name: "rederiveStudioEditDecision", argument: 2, form: "options" },
+  { name: "advanceEditorial", argument: 2, form: "options" },
+  { name: "advanceFinishing", argument: 2, form: "options" },
 ];
 
 export interface Excused {

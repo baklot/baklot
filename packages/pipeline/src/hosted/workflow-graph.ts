@@ -224,14 +224,15 @@ function gateView(input: WorkflowGraphInput, station: StationSlug, unitId: strin
    const context = input.humanAuthority;
    const reviews = context?.reviews.filter((r) => r.station === station && r.unitId === unitId && r.gate === gate) ?? [];
    const review = reviews.length === 1 ? reviews[0] : undefined;
-   if (!context || !review || !humanPolicyMatches(review.binding, policy.humanStageId, binding)
+   const humanBinding = unit?.authorityBindings?.[gate]?.human ?? binding;
+   if (!context || !review || !humanPolicyMatches(review.binding, policy.humanStageId, humanBinding)
     || !nonempty(context.production.id) || !Number.isSafeInteger(context.production.revision)
     || context.production.revision < 0 || review.productionId !== context.production.id
     || !Number.isSafeInteger(review.productionRevision) || review.productionRevision < 0
     || review.productionRevision > context.production.revision || review.binding.ownerId !== context.production.ownerId
     || !nonempty(review.reviewVersion) || review.reviewVersion !== review.currentReviewVersion
     || (context.production.humanReview?.stageId === policy.humanStageId
-     && (!humanPolicyMatches(context.production.humanReview, policy.humanStageId, binding)
+     && (!humanPolicyMatches(context.production.humanReview, policy.humanStageId, humanBinding)
       || context.production.humanReview.ownerId !== review.binding.ownerId
       || context.production.humanReview.policyVersion !== review.binding.policyVersion
       || context.production.humanReview.eligibleReviewers.length !== review.binding.eligibleReviewers.length
