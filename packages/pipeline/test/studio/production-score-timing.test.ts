@@ -3,6 +3,7 @@ import { validateScript } from "../../../core/src/studio/documents/script.ts";
 import type { StudioArtifactSnapshot, StudioBindingState } from "../../src/hosted/studio/contract.ts";
 import { readStudioProductionView } from "../../src/hosted/studio/controller.ts";
 import { studioAnimaticHoldTiming, studioProductionScorePlan } from "../../src/hosted/studio/production-audio.ts";
+import { studioArtifactInputDigest } from "../../src/hosted/studio/graph.ts";
 import { studioAudioUnitsOf } from "../../src/hosted/studio/production-audio-read.ts";
 import { ADDRESS } from "./fixtures/produce-flow.ts";
 import { audioWorld } from "./fixtures/l-prod-audio-world.ts";
@@ -51,5 +52,29 @@ describe("P5: music cues authored at script holds are made ready by the animatic
     expect(studioAudioUnitsOf(patched, "score")).toEqual({ kind: "held", reason: "The music waits for the animatic's timing." });
     if (!state.plan.ok) throw new Error("no plan");
     expect(studioProductionScorePlan(state.plan.plan, state.policy.animaticSound.music, null)).toEqual({ kind: "held", reason: "waits for the animatic's timing" });
+  });
+});
+
+describe("P5: a music take is bound to the measured span of its cue", () => {
+  test("a replacement animatic that moves the hold moves the digest, so the take made for the old span is out of date", async () => {
+    const first = await breaking({ withAnimatic: true });
+    const animatic = first.state.artifacts.get("animatic")!;
+    const line = (animatic.animatic as unknown as { measurement: { lines: { lineId: string; startFrame: number; endFrame: number; meanVolumeDb: number }[] } }).measurement.lines[0]!;
+    const artifacts = new Map(first.state.artifacts).set("animatic", { ...animatic, animatic: { measurement: { lines: [{ ...line, endFrame: first.lineEnd + 6 }] } } } as unknown as StudioArtifactSnapshot);
+    const moved = { ...first.state, artifacts } as StudioBindingState;
+    const before = studioArtifactInputDigest(first.state, "score-take/1");
+    const after = studioArtifactInputDigest(moved, "score-take/1");
+    if (!before.ok || !after.ok) throw new Error("the cue has no digest");
+    expect(after.digest).not.toBe(before.digest);
+    // A cue the hold does not touch keeps its span, and so its digest.
+    const second = studioArtifactInputDigest(first.state, "score-take/2");
+    const secondMoved = studioArtifactInputDigest(moved, "score-take/2");
+    if (!second.ok || !secondMoved.ok) throw new Error("no digest");
+    expect(secondMoved.digest).not.toBe(second.digest);
+  });
+
+  test("a cue that waits for the animatic has no digest to be current under", async () => {
+    const { state } = await breaking({ withAnimatic: false });
+    expect(studioArtifactInputDigest(state, "score-take/1")).toEqual({ ok: false, reasons: ["the music cue waits for the animatic's timing"] });
   });
 });

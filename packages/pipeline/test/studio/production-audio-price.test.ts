@@ -6,7 +6,11 @@ import { outstandingStudioActions } from "../../src/hosted/studio/controller-cor
 import { advanceStudioMediaJob } from "../../src/hosted/studio/media-jobs.ts";
 import { STUDIO_AUDIO_NO_PRICE } from "../../src/hosted/studio/production-audio-work.ts";
 import { studioCallStartsDetailed } from "../../src/hosted/studio/starts.ts";
-import { ACCOUNT, ADDRESS } from "./fixtures/produce-flow.ts";
+import { loadStudioBindingState } from "../../src/hosted/studio/controller.ts";
+import { STUDIO_AUDIO_UNPRICED } from "../../src/hosted/studio/production-audio-stage.ts";
+import { loadStudioStageRegistry } from "../../src/hosted/studio/stage-registry.ts";
+import { STUDIO_STAGE_MODULES } from "../../src/hosted/studio/stages/index.ts";
+import { ACCOUNT, ADDRESS, person } from "./fixtures/produce-flow.ts";
 import type { World } from "./fixtures/l-prod-world.ts";
 import { acceptAudioInputs, audioWorld, finishMediaAction, mediaPayloadOf, noteAudioStage, pressSendBack } from "./fixtures/l-prod-audio-world.ts";
 import { audioCatalog, mediaRuntime, setCaps, step } from "./fixtures/l-prod-audio-spend.ts";
@@ -109,5 +113,29 @@ describe("P5: the price the stage prints is the confirmed price the call carries
     expect(result?.reason).toBe("spend_refused");
     expect(result?.detail).toContain("has no room");
     expect(await world.db.get(hostedOperationPath(ACCOUNT, await currentHostedOperationId(world.db, ACCOUNT, ADDRESS.productionId, payload.logicalStepId)))).toBeNull();
+  });
+});
+
+describe("P5: music the animatic's timing unlocks after the call that priced the stage", () => {
+  test("with no confirmed price behind what is left to make, the page says so, the driver holds it, and a Send back with a note carries the price that lets it be made", async () => {
+    const world = await priced();
+    await acceptAudioInputs(world, { confirmed: false });
+    const made = await STUDIO_STAGE_MODULES.score.made({
+      rt: world.rt, address: ADDRESS, person: person(ACCOUNT), reads: { release: world.release, agentGrants: [] }, definition: loadStudioStageRegistry().byId.score,
+      artifacts: [], primary: null, binding: await loadStudioBindingState(world.db, ADDRESS, world.release), placement: null, effective: null, madeBy: null,
+    });
+    if (made.kind !== "table") throw new Error(`the stage made ${made.kind}`);
+    expect(made.blocks.some((block) => block.type === "read" && block.text === STUDIO_AUDIO_UNPRICED)).toBe(true);
+    const held = await step(world);
+    expect(held.held).toContainEqual(expect.objectContaining({ reason: "spend_refused", detail: STUDIO_AUDIO_NO_PRICE }));
+    // The way to a price: a note on the cue, then Send back. Its line prints the maximum and its call's budget pays for the make.
+    for (const stage of ["voice", "score", "sound"] as const) await noteAudioStage(world, stage, stage === "voice" ? { kind: "time", ms: 0, sourceCueId: "l1" } : null, "Make it.");
+    expect((await studioCallStartsDetailed(world.rt, ADDRESS, "score"))?.ceilings.sendBack).toBe(CAP);
+    const sent = await pressSendBack(world, "score");
+    const stepped = await step(world);
+    const jobs = await Promise.all(stepped.enqueued.map((id) => mediaPayloadOf(world, id)));
+    const scoreJob = stepped.enqueued.find((_, index) => jobs[index]!.operationClass === "score");
+    expect(scoreJob).toBeDefined();
+    expect((await world.db.get<Action>(hostedActionPath(ACCOUNT, scoreJob!)))?.spendBudgetId).toBe(`stage_call:${sent}`);
   });
 });

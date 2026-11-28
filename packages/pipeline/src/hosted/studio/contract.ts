@@ -164,6 +164,8 @@ export type StudioArtifactSnapshot = {
   readonly boardIndex?: StudioBoardIndex;
   /** Present on animatic revisions made by the animatic maker: the measurement, the timeline file and the files it names. */
   readonly animatic?: StudioAnimaticEvidenceRecord;
+  /** Present on a take a lip sync made: the take and the voice take it joined, as recorded. Its input digest names both, so its currency reads them. */
+  readonly joined?: readonly { readonly artifactId: string; readonly revision: number; readonly digest: string }[];
   /** Speech operation facts resolved from a voice take's recorded lineage. */
   readonly voice?: { readonly provider: string; readonly voiceId: string; readonly settings: Json };
 };
@@ -488,7 +490,7 @@ export interface StudioMediaActionPayload {
   /** A paid animatic source: admission holds it unless the board's greenlight stands. Not part of the action's identity. */
   readonly requiresGreenlight?: true;
   /** A narration line's speaker and the terms it is made under: asked of the rights ledger at admission. */
-  readonly voiceRights?: { readonly speakerId: string; readonly commercial: boolean };
+  readonly voiceRights?: { readonly speakerId: string; readonly commercial: boolean; readonly lineId: string; readonly shotId?: string };
 }
 
 /** Why a paid request was held: a spending reason, or a right the production relies on that no longer covers it (R7). */

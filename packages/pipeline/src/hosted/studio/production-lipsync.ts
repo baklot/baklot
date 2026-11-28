@@ -16,13 +16,16 @@ import { graphStateOf } from "./evaluation.ts";
 import { studioArtifactInputDigest } from "./graph.ts";
 import { enqueueStudioMediaJob, type StudioMediaJobInput } from "./media-jobs.ts";
 import { studioAudioUnitsOf, readStudioMediaStep } from "./production-audio-read.ts";
+import { readStudioCallBudget, studioCallBudgetId } from "./call-budget.ts";
+import { ensureStudioSpeakerVoiceUse } from "./production-rights.ts";
+import { readStageCalls } from "./stage-calls.ts";
 import { studioLipSyncInputDigest } from "./production-lipsync-binding.ts";
 import type { StudioProductionRead, StudioProductionShotRead } from "./production-read.ts";
 import { takeNumberOf } from "./production-stage-support.ts";
 
 /** What a shot needs of lip sync now: the take and the voice take to join, or why it cannot be done. */
 export type StudioLipSyncNeed =
-  | { readonly kind: "due"; readonly take: StudioArtifactSnapshot; readonly voice: StudioArtifactSnapshot; readonly lineId: string }
+  | { readonly kind: "due"; readonly take: StudioArtifactSnapshot; readonly voice: StudioArtifactSnapshot; readonly lineId: string; readonly speakerId: string | null }
   | { readonly kind: "held"; readonly reason: StatusReasonCode; readonly detail: string };
 
 /** The shots whose take is waiting for lip sync, with the take and voice to join, or with why not. A shot with no line, or already synced, is not listed. */
@@ -38,7 +41,7 @@ export async function readStudioLipSyncNeeds(rt: StudioRuntime, address: StudioA
   return needs;
 }
 
-async function needOf(rt: StudioRuntime, address: StudioAddress, read: StudioProductionRead, item: StudioProductionShotRead, voices: readonly { readonly key: string; readonly take: StudioArtifactSnapshot | null; readonly current: boolean; readonly shotId: string | null }[]): Promise<StudioLipSyncNeed | null> {
+async function needOf(rt: StudioRuntime, address: StudioAddress, read: StudioProductionRead, item: StudioProductionShotRead, voices: readonly { readonly key: string; readonly take: StudioArtifactSnapshot | null; readonly current: boolean; readonly shotId: string | null; readonly speakerId: string | null }[]): Promise<StudioLipSyncNeed | null> {
   const { shot } = item;
   const audio = shot.performance.audio;
   if (shot.performance.characters.kind !== "present" || audio.mode !== "audio_conditioned_performance") return null;
@@ -47,13 +50,14 @@ async function needOf(rt: StudioRuntime, address: StudioAddress, read: StudioPro
   if (unit === undefined || !item.take.ok || !item.take.current || item.gates.technical !== "passed") return null;
   const take = read.view.state.artifacts.get(item.take.artifactId);
   if (take === undefined) return null;
-  const made = await readStudioArtifact(rt.db, { ...address, artifactId: take.artifactId });
-  if (made?.revision.inputs?.some((input) => input.artifactId.startsWith("voice-take/")) === true) return null;
+  // A take that already carries the line's voice is not finished until its speech is measured: nothing here hears it, so it is not offered for a round.
+  if (take.joined !== undefined) return { kind: "held", reason: "not_started", detail: STUDIO_LIPSYNC_UNMEASURED };
   const evaluation = read.view.evaluation;
   const checked = evaluation !== null && unitViewOf(evaluation.graph, AUDIO_UNIT.id)?.gates.find((gate) => gate.id === "technical")?.status === "passed";
   return studioLipSyncReadiness({ take, unit, inputAudioDigest: audio.inputAudioDigest, audioChecksPassed: checked });
 }
 
+export const STUDIO_LIPSYNC_UNMEASURED = "The voice is joined to this take, but its speech has not been measured against the line, so it is not offered for approval yet.";
 export const STUDIO_LIPSYNC_WAITS_FOR_CHECKS = "The audio checks have not passed on the voice yet, so it is not joined to the take. Nothing is spent until they have.";
 
 /**
@@ -63,7 +67,7 @@ export const STUDIO_LIPSYNC_WAITS_FOR_CHECKS = "The audio checks have not passed
  */
 export function studioLipSyncReadiness(input: {
   readonly take: StudioArtifactSnapshot;
-  readonly unit: { readonly key: string; readonly take: StudioArtifactSnapshot | null; readonly current: boolean };
+  readonly unit: { readonly key: string; readonly take: StudioArtifactSnapshot | null; readonly current: boolean; readonly speakerId?: string | null };
   readonly inputAudioDigest: string | null;
   readonly audioChecksPassed: boolean;
 }): StudioLipSyncNeed {
@@ -71,7 +75,7 @@ export function studioLipSyncReadiness(input: {
   if (unit.take === null || !unit.current) return { kind: "held", reason: "not_started", detail: "The line this shot speaks has no current voice take yet." };
   if (input.inputAudioDigest !== unit.take.digest) return { kind: "held", reason: "decision_required", detail: "The shot list names a different voice file than the line's current voice take." };
   if (!input.audioChecksPassed) return { kind: "held", reason: "not_started", detail: STUDIO_LIPSYNC_WAITS_FOR_CHECKS };
-  return { kind: "due", take: input.take, voice: unit.take, lineId: unit.key.slice("line/".length) };
+  return { kind: "due", take: input.take, voice: unit.take, lineId: unit.key.slice("line/".length), speakerId: unit.speakerId ?? null };
 }
 
 export interface StudioLipSyncContext {
@@ -86,6 +90,23 @@ async function inputRefOf(rt: StudioRuntime, address: StudioAddress, snapshot: S
   const media = await rt.media?.store.stat(address, snapshot.digest);
   if (media === null || media === undefined || media.digest !== snapshot.digest || !media.mediaType.startsWith(prefix)) return null;
   return { artifactId: snapshot.artifactId, revision: snapshot.revision, digest: snapshot.digest, mediaType: media.mediaType, durationSeconds: media.durationSeconds ?? null };
+}
+
+export const STUDIO_LIPSYNC_NO_PRICE = "No price was confirmed for the lip sync of this take, so nothing is sent. Send the take back or accept its sources again so the price is shown first.";
+
+/**
+ * The call budget a lip sync draws on: the newest call on Sources, Takes or Shot review, the stages whose calls ask for the takes the voice
+ * is joined to. Null when that call confirmed no price (its line printed none, or nothing was confirmed), which holds the make.
+ */
+async function lipSyncBudgetOf(ctx: StudioLipSyncContext): Promise<string | null> {
+  let newest: { readonly id: string; readonly createdAt: string } | null = null;
+  for (const stage of ["sources", "takes", "shot-review"] as const) {
+    const call = (await readStageCalls(ctx.rt.db, ctx.address, stage)).at(-1);
+    if (call !== undefined && (newest === null || call.createdAt > newest.createdAt)) newest = call;
+  }
+  if (newest === null) return null;
+  const budgetId = studioCallBudgetId("stage_call", newest.id);
+  return await readStudioCallBudget(ctx.rt.db, ctx.address, budgetId) === null ? null : budgetId;
 }
 
 /** Enqueues the first lip sync that is due. Returns the action it queued, or null when nothing is due or every due shot is held. */
@@ -111,6 +132,20 @@ export async function stepStudioLipSync(ctx: StudioLipSyncContext, needs: Readon
       ctx.hold(unit, "not_started", "The take or its voice is not in the media store.");
       continue;
     }
+    // The speaker's voice must be covered for this line and shot, the use recorded, as for the narration: the general scan finds only recorded uses.
+    const voiceRights = need.speakerId === null ? undefined : { speakerId: need.speakerId, commercial: ctx.read.view.state.policy.nonCommercial !== true, lineId: need.lineId, shotId };
+    if (voiceRights !== undefined) {
+      const refused = await ensureStudioSpeakerVoiceUse(rt.db, address, voiceRights, new Date((rt.clock ?? Date.now)()).toISOString());
+      if (refused !== null) {
+        ctx.hold(unit, refused.reason, refused.detail);
+        continue;
+      }
+    }
+    const budgetId = await lipSyncBudgetOf(ctx);
+    if (budgetId === null) {
+      ctx.hold(unit, "spend_refused", STUDIO_LIPSYNC_NO_PRICE);
+      continue;
+    }
     const artifactId = `take/${shotId}/${n + 1}`;
     const bound = studioArtifactInputDigest(graphStateOf(ctx.read.view.state), artifactId);
     if (!bound.ok) {
@@ -123,14 +158,14 @@ export async function stepStudioLipSync(ctx: StudioLipSyncContext, needs: Readon
     ];
     const input: StudioMediaJobInput = {
       operationClass: "lip-sync", unit: step.unit, stationId: "takes", scope: null, draft: { kind: "lip_sync", video, audio }, technique: "speak-a-line", pin: null,
-      attempt: step.attempt, plannedInputDigest: studioLipSyncInputDigest(bound.digest, joined),
+      attempt: step.attempt, plannedInputDigest: studioLipSyncInputDigest(bound.digest, joined), ...(voiceRights === undefined ? {} : { voiceRights }),
       result: {
         artifactId, type: "take", summary: `${shotId}, moved to the line's voice`,
         inputs: joined,
       },
     };
     try {
-      return (await enqueueStudioMediaJob(rt.db, address, input, { ...(rt.clock === undefined ? {} : { clock: rt.clock }), expectedWorkEpoch: ctx.epoch })).actionId;
+      return (await enqueueStudioMediaJob(rt.db, address, input, { ...(rt.clock === undefined ? {} : { clock: rt.clock }), expectedWorkEpoch: ctx.epoch, spendBudgetId: budgetId, release: rt.release ?? null })).actionId;
     } catch (error) {
       if (error instanceof StudioAdmissionHeld) ctx.hold(unit, "not_started", error.detail);
       else if (error instanceof StudioControllerRefused) ctx.hold(unit, "not_started", error.message);

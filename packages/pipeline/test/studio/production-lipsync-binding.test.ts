@@ -61,7 +61,7 @@ describe("P5: lip sync waits for the audio checks", () => {
 
   test("nothing is due until the checks have passed, then the line is due with its own voice", () => {
     expect(studioLipSyncReadiness({ ...ready, audioChecksPassed: false })).toEqual({ kind: "held", reason: "not_started", detail: STUDIO_LIPSYNC_WAITS_FOR_CHECKS });
-    expect(studioLipSyncReadiness({ ...ready, audioChecksPassed: true })).toEqual({ kind: "due", take, voice, lineId: "l1" });
+    expect(studioLipSyncReadiness({ ...ready, audioChecksPassed: true })).toEqual({ kind: "due", take, voice, lineId: "l1", speakerId: null });
   });
 
   test("a voice that is not current, or not the file the shot list names, is held for its own reason first", () => {

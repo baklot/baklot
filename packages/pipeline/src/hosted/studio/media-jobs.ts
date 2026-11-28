@@ -70,6 +70,8 @@ export interface StudioMediaJobInput {
  readonly plannedInputDigest?: string | undefined;
  /** A paid animatic source: queued, and admitted, only while the board's greenlight stands. Not part of the job's identity. */
  readonly requiresGreenlight?: true;
+ /** A spoken line's speaker, the line (and shot), and the terms it is made under: asked of the rights ledger at admission as well as before it is queued. */
+ readonly voiceRights?: { readonly speakerId: string; readonly commercial: boolean; readonly lineId: string; readonly shotId?: string };
 }
 
 export interface StudioMediaEnqueueOptions {
@@ -81,6 +83,8 @@ export interface StudioMediaEnqueueOptions {
  readonly studioStudySource?: StudioStudySource;
  /** The confirmed price the job's operations count against. Absent, a study takes its call's, and a paid animatic source the standing greenlight's. */
  readonly spendBudgetId?: string;
+ /** The gate release the production's graph is read under, for a result bound to graph digests (a lip sync's take). Absent, the shipped one. */
+ readonly release?: StudioGateRelease | null;
  /** Runs inside the enqueue transaction after the media fence and before the action is written; a throw writes nothing. */
  readonly guard?: (tx: StateTransaction, actionId: string) => Promise<(() => void) | void>;
 }
@@ -171,7 +175,7 @@ const jobSchema = z.object({
  studyAuthorization: studyAuthorizationSchema.optional(),
  plannedInputDigest: digestSchema.optional(),
  requiresGreenlight: z.literal(true).optional(),
- voiceRights: z.object({ speakerId: nonempty(200), commercial: z.boolean() }).strict().optional(),
+ voiceRights: z.object({ speakerId: nonempty(200), commercial: z.boolean(), lineId: nonempty(200), shotId: nonempty(200).optional() }).strict().optional(),
 }).strict();
 
 /** Library results live under their layer; production results keep their requested artifact id. */
@@ -260,14 +264,14 @@ function isProductionAudioResult(operationClass: string, result: StudioMediaResu
  * stands as current and the next advance does not queue the same source again. The production's voice, score, sound and lip
  * sync results bind the same way. Null for any other result, which is recorded under the request's own digest.
  */
-async function graphBinding(db: StateDatabase, address: StudioAddress, operationClass: string, result: StudioMediaResultTarget, unitKind: string): Promise<{ readonly digest: string; readonly inputs: readonly ArtifactRef[] } | null> {
+async function graphBinding(db: StateDatabase, address: StudioAddress, operationClass: string, result: StudioMediaResultTarget, unitKind: string, release: StudioGateRelease | null = null): Promise<{ readonly digest: string; readonly inputs: readonly ArtifactRef[] } | null> {
  if (operationClass === "board-study") return boardStudyBinding(db, address, result);
  const audio = isProductionAudioResult(operationClass, result, unitKind);
  if (!audio && !isAnimaticSource(operationClass, result)) return null;
  // A take's graph reads the still the person approved, which only the evaluated view resolves.
  const lipSync = audio && result.type === "take";
  const binding = lipSync
-  ? studioArtifactInputDigest(graphStateOf((await readStudioProductionView(db, address, null)).state), result.artifactId)
+  ? studioArtifactInputDigest(graphStateOf((await readStudioProductionView(db, address, release)).state), result.artifactId)
   : studioArtifactInputDigest(await loadStudioBindingState(db, address), result.artifactId);
  if (!binding.ok) throw new StudioAdmissionHeld("prohibition", audio ? "The inputs of this result are unavailable. Nothing was sent or reserved." : "The animatic inputs are unavailable. Nothing was sent or reserved.");
  if (lipSync) {
@@ -335,7 +339,7 @@ async function afterGreenlightHolds(db: StateDatabase, address: StudioAddress, v
 }
 
 /** Everything an enqueue of this job binds. Reads only, so a Resume preview can name jobs before anything is written. */
-async function planStudioMediaJob(db: StateDatabase, address: StudioAddress, value: StudioMediaJobInput): Promise<{
+async function planStudioMediaJob(db: StateDatabase, address: StudioAddress, value: StudioMediaJobInput, release: StudioGateRelease | null = null): Promise<{
  readonly logicalStepId: string;
  readonly boardBinding: { readonly digest: string; readonly inputs: readonly ArtifactRef[] } | null;
  readonly normalized: StudioMediaJobInput & { readonly requiredCapabilities: readonly ModelCapability[] };
@@ -345,7 +349,7 @@ async function planStudioMediaJob(db: StateDatabase, address: StudioAddress, val
 }> {
  const { logicalStepId, actionId } = mediaStep(address, value);
  if (Buffer.byteLength(logicalStepId, "utf8") > 500) throw new StateConflict("media logical step id exceeds the operation store limit");
- const boardBinding = await graphBinding(db, address, value.operationClass, value.result, value.unit.kind);
+ const boardBinding = await graphBinding(db, address, value.operationClass, value.result, value.unit.kind, release);
  if (value.plannedInputDigest !== undefined && boardBinding !== null && boardBinding.digest !== value.plannedInputDigest) throw new StudioAdmissionHeld("prohibition", "The animatic's inputs changed since this source was planned. Nothing was sent or reserved.");
  const { plannedInputDigest: _planned, ...unplanned } = value;
  const normalized = { ...unplanned, requiredCapabilities: value.requiredCapabilities ?? [] };
@@ -416,7 +420,7 @@ export async function enqueueStudioMediaJob(db: StateDatabase, address: StudioAd
  const fence = await studioCommitFence(db, address);
  if (value.requiresGreenlight === true) await assertAnimaticSpendStillAuthorized(db, address, null);
  // A source held only because the greenlight did not stand ended its action: its retry is the next attempt of its step.
- const planned = await planStudioMediaJob(db, address, value.requiresGreenlight === true ? await afterGreenlightHolds(db, address, value) : value);
+ const planned = await planStudioMediaJob(db, address, value.requiresGreenlight === true ? await afterGreenlightHolds(db, address, value) : value, options.release ?? null);
  const { logicalStepId, boardBinding, normalized, result, inputDigest, actionId } = planned;
  if ((options.releaseHoldId === undefined) !== (options.studioStudySource === undefined)) throw new StateConflict("media release provenance is incomplete");
  if (options.studioStudySource !== undefined && (options.studioStudySource.logicalStepId !== logicalStepId || options.studioStudySource.inputDigest !== inputDigest
@@ -628,7 +632,7 @@ async function prepareMedia(db: StateDatabase, address: StudioAddress, payload: 
    throw error;
   }
  }
- const bound = await graphBinding(db, address, payload.operationClass, payload.result, payload.unit.kind);
+ const bound = await graphBinding(db, address, payload.operationClass, payload.result, payload.unit.kind, runtime.release);
  if (bound !== null && (payload.artifactInputDigest !== bound.digest || studioDigest(payload.result.inputs) !== studioDigest(bound.inputs))) {
   throw new StudioAdmissionHeld("prohibition", payload.operationClass === "board-study" ? "The storyboard inputs changed. Nothing was sent or reserved." : "The animatic inputs changed. Nothing was sent or reserved.");
  }

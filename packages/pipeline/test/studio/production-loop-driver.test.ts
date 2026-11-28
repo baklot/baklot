@@ -110,6 +110,20 @@ describe("P7: the driver answers a request that a shot loops", () => {
     expect(jobs.length).toBeGreaterThan(0);
   }, 60_000);
 
+  test("a second delivery of the same request does not render and measure its loop again: the outcome is kept", async () => {
+    const seam = Array<number>(228).fill(4);
+    seam[227] = 40;
+    const { rt, jobs, world } = await loopAsked(seam);
+    const first = await advanceStudioProduction(rt, ADDRESS, ACT, DEPS);
+    expect(first.held).toEqual([expect.objectContaining({ detail: STUDIO_LOOP_SEAM_JUMPS })]);
+    const rendered = jobs.length;
+    expect(rendered).toBeGreaterThan(0);
+    const again = await advanceStudioProduction(rt, ADDRESS, ACT, DEPS);
+    expect(jobs.length).toBe(rendered);
+    expect(again.held).toEqual([expect.objectContaining({ detail: STUDIO_LOOP_SEAM_JUMPS })]);
+    expect(await readStudioArtifact(world.db, { ...ADDRESS, artifactId: "take/SH02/2" })).toBeNull();
+  }, 60_000);
+
   test("a request that does not ask for a loop makes no loop", async () => {
     const { rt, jobs } = await loopAsked(Array<number>(228).fill(4));
     await rt.db.transaction(async (tx) => {

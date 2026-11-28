@@ -175,6 +175,24 @@ export function studioUnsupportedVoiceSettings(provider: string, settings: unkno
  });
 }
 
+/**
+ * The measured span of the music cue a `score-take/<n>` is made for, as the policy's cue breaks and the animatic's hold frames place it now:
+ * the span the take's input digest names, so a replacement animatic that moves a cue makes the old take out of date. `held` while the breaks
+ * wait for the animatic's timing; null for an id that is not a cue of this production.
+ */
+export function studioScoreCueSpan(state: StudioBindingState, artifactId: string): { readonly startFrame: number; readonly endFrame: number } | "held" | null {
+ const number = /^score-take\/([1-9][0-9]*)$/.exec(artifactId)?.[1];
+ if (number === undefined || !state.plan.ok) return null;
+ try {
+  const cues = studioProductionScorePlan(state.plan.plan, state.policy.animaticSound.music, studioAnimaticHoldTiming(state));
+  if (cues.kind === "held") return "held";
+  const cue = cues.cues.find((item) => item.number === Number(number));
+  return cue === undefined ? null : { startFrame: cue.startFrame, endFrame: cue.endFrame };
+ } catch {
+  return null;
+ }
+}
+
 /** Authored hold ids require measured positions from the matching animatic; they are not shot ids. */
 export function studioProductionScorePlan(plan: ProductionPlanV3, music: unknown, timing: StudioAnimaticHoldTiming | null): StudioProductionScorePlan {
  if (music === null) return { kind: "ready", cues: studioProductionMusicCues(plan, null) };

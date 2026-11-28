@@ -10,7 +10,7 @@ import type { StudioAddress } from "./controller-core.ts";
 import { validateCast } from "../../../../core/src/studio/documents/cast.ts";
 import { studioProductionSpeechDraft, studioProductionVoiceLines, studioUnsupportedVoiceSettings } from "./production-audio.ts";
 import type { StudioBindingState } from "./contract.ts";
-import { STUDIO_AUDIO_STAGES, STUDIO_KEPT_CUE, STUDIO_KEPT_LINE, studioAudioAnchorUnit, studioAudioFrontStep, studioAudioScratchOf, studioAudioUnitsOf, type StudioAudioStage, type StudioAudioUnit } from "./production-audio-read.ts";
+import { STUDIO_AUDIO_STAGES, STUDIO_KEPT_CUE, STUDIO_KEPT_LINE, studioAudioAnchorUnit, studioAudioConfirmedBudget, studioAudioFrontStep, studioAudioScratchOf, studioLipSyncOwedShots, studioAudioUnitsOf, type StudioAudioStage, type StudioAudioUnit } from "./production-audio-read.ts";
 import { UNKNOWN_MAKER } from "./production-stage-support.ts";
 import { StudioReelUnavailable, studioReelPlan, studioReelReviewSource } from "./reels.ts";
 import { studioPlayerMade, type StudioReviewRuntime } from "./review-media.ts";
@@ -20,11 +20,14 @@ import type { StudioStageContext, StudioStartsItem } from "./stages/generic.ts";
 import { measurementReason } from "./check-words.ts";
 import { readStudioProductionView } from "./controller.ts";
 import { loadStudioStageRegistry } from "./stage-registry.ts";
+import { readStudioProductionRead } from "./production-read.ts";
+import { studioNotedShots } from "./production-revise.ts";
 import { readStudioProductionChecks, type StudioShotCheck } from "./production-checks.ts";
 
 const TRACK: Readonly<Record<StudioAudioStage, { readonly id: string; readonly title: string }>> = {
   voice: { id: "A1", title: "The narration" }, score: { id: "A2", title: "The music" }, sound: { id: "A3", title: "The sound effects" },
 };
+export const STUDIO_AUDIO_UNPRICED = "What is still to be made here has no confirmed price, so nothing is sent. Send it back with a note and the most it can cost is shown before you confirm.";
 export const AUDIO_BEING_MADE = "The sound is being put together for you to hear.";
 
 /** `m:ss` of a program frame. */
@@ -95,7 +98,13 @@ export async function studioAudioStageMade(ctx: StudioStageContext, stage: Studi
   }));
   const head = stage === "voice" ? ["Line", "What is said", "Heard back", "State"] : stage === "score" ? ["Cue", "From", "To", "State"] : ["Scene", "What it sounds like", "State"];
   const warning = stage === "voice" ? studioVoiceSettingWarning(view.state) : null;
-  const blocks: StudioBlock[] = [...(warning === null ? [] : [{ type: "read" as const, text: warning }]), { type: "table", head, rows }];
+  // Units still to make with no confirmed price behind them (cues the animatic's timing unlocked after the Accept that priced the stage, say): said here, with the way to a price.
+  const unpriced = listed.units.some((unit) => !unit.current) && await studioAudioConfirmedBudget(ctx.rt.db, ctx.address, stage, null) === null;
+  const blocks: StudioBlock[] = [
+    ...(warning === null ? [] : [{ type: "read" as const, text: warning }]),
+    ...(unpriced ? [{ type: "read" as const, text: STUDIO_AUDIO_UNPRICED }] : []),
+    { type: "table", head, rows },
+  ];
   const media = "media" in ctx.rt && ctx.rt.media;
   if (ctx.primary === null || !media) return { kind: "table", madeBy, blocks: [{ type: "read", text: AUDIO_BEING_MADE }, ...blocks] };
   const last = ctx.primary.revision.revision;
@@ -145,6 +154,24 @@ export async function studioAudioStartItems(ctx: AudioCallContext, stage: Studio
 }
 
 /**
+ * The lip syncs a call on Sources, Takes or Shot review leaves owed: an Accept of Sources lets every shot that speaks a recorded line be
+ * made and joined to its voice, and a Send back remakes the take of each noted shot, which is joined again. One operation each, one try;
+ * the driver charges each to the newest call on those stages.
+ */
+async function studioLipSyncCallItems(ctx: AudioCallContext, stageId: "sources" | "takes" | "shot-review", call: "accept" | "send_back"): Promise<readonly StudioStartsItem[]> {
+  const read = await readStudioProductionRead(ctx.rt, ctx.address, ctx.reads);
+  const owed = studioLipSyncOwedShots(read);
+  if (owed.length === 0) return [];
+  let shots = owed;
+  if (call === "send_back") {
+    if (stageId === "sources") return [];
+    const noted = await studioNotedShots(ctx.rt, ctx.address, stageId, read.shots.map((item) => item.shot.id));
+    shots = noted === null ? [] : owed.filter((id) => noted.has(id));
+  } else if (stageId !== "sources") return [];
+  return shots.map((): StudioStartsItem => ({ stageId: "takes", operationClass: "lip-sync", quantity: 1, attempts: 1 }));
+}
+
+/**
  * Everything a call on a stage starts of Narration, Music and Sound effects, for the one enumerator the price line is printed from:
  * a Send back on an audio stage remakes its noted units, and an Accept of an input stage lets the stages that wait for it make every unit
  * they have no current take of (the animatic's own take, kept at no cost, starts nothing). One operation for each unit, one try each. With no
@@ -152,6 +179,7 @@ export async function studioAudioStartItems(ctx: AudioCallContext, stage: Studio
  */
 export async function studioAudioCallItems(ctx: AudioCallContext, stageId: string, call: "accept" | "send_back"): Promise<readonly StudioStartsItem[]> {
   if (ctx.rt.media === undefined) return [];
+  if (stageId === "sources" || stageId === "takes" || stageId === "shot-review") return studioLipSyncCallItems(ctx, stageId, call);
   const own = STUDIO_AUDIO_STAGES.find((stage) => stage === stageId);
   if (own !== undefined) return studioAudioStartItems(ctx, own, call);
   if (call !== "accept") return [];

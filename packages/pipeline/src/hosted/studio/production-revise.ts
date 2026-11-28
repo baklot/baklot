@@ -125,7 +125,7 @@ async function notedShotBodies(rt: StudioRuntime, address: StudioAddress, stage:
 }
 
 /** The shots the newest Send back of Takes or Shot review names, or null when the newest call is not a Send back. */
-async function studioNotedShots(rt: StudioRuntime, address: StudioAddress, stage: StudioReviseStage, shotIds: readonly string[]): Promise<ReadonlySet<string> | null> {
+export async function studioNotedShots(rt: StudioRuntime, address: StudioAddress, stage: StudioReviseStage, shotIds: readonly string[]): Promise<ReadonlySet<string> | null> {
   const last = (await readStageCalls(rt.db, address, stage)).at(-1);
   if (last === undefined || last.call !== "send_back") return null;
   return new Set((await notedShotBodies(rt, address, stage, last.noteIds, shotIds)).keys());

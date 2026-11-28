@@ -4,9 +4,10 @@
  * publishing it is this request's (the technique's own note). The new take is checked and judged like any other: nothing here accepts it.
  */
 import { randomBytes } from "node:crypto";
-import { StateConflict } from "../production-state.ts";
+import { hostedProductionPath, StateConflict, type StateDatabase } from "../production-state.ts";
 import { readStudioArtifact, writeStudioArtifact } from "./artifact-store.ts";
-import { studioArtifactPointerPath, type StudioArtifactSnapshot, type StudioRuntime } from "./contract.ts";
+import { studioArtifactPointerPath, studioDigest, type StudioArtifactSnapshot, type StudioRuntime } from "./contract.ts";
+import { assertStudioWorkActive } from "./resume-hold.ts";
 import type { StudioAddress } from "./controller-core.ts";
 import { graphStateOf } from "./evaluation.ts";
 import { studioArtifactInputDigest } from "./graph.ts";
@@ -22,6 +23,41 @@ export type StudioLoopResult =
 export const STUDIO_LOOP_GUARANTEE = "loop-seamless";
 
 export const STUDIO_LOOP_SEAM_JUMPS = "The loop's seam jumps, so it was not made into a take.";
+
+/**
+ * The outcome of one request's loop of one take, kept so that a second delivery of the same request does not render and measure it again.
+ * It is keyed by the request and the take it was made from: a new take, or another request, is a new question. Written under the work fence.
+ */
+export const STUDIO_LOOP_ANSWER_FORMAT = "studio-loop-answer-v1";
+
+export interface StudioLoopAnswer {
+  readonly format: typeof STUDIO_LOOP_ANSWER_FORMAT;
+  readonly candidateId: string;
+  readonly shotId: string;
+  readonly take: { readonly artifactId: string; readonly revision: number; readonly digest: string };
+  readonly outcome: "published" | "refused";
+  readonly line: string;
+}
+
+export function studioLoopAnswerPath(address: StudioAddress, candidateId: string, shotId: string, takeDigest: string): string {
+  return `${hostedProductionPath(address.accountId, address.productionId)}/loopAnswers/${studioDigest({ candidateId, shotId, takeDigest }).slice("sha256:".length)}`;
+}
+
+export async function readStudioLoopAnswer(db: Pick<StateDatabase, "get">, address: StudioAddress, candidateId: string, shotId: string, takeDigest: string): Promise<StudioLoopAnswer | null> {
+  const raw = await db.get<StudioLoopAnswer>(studioLoopAnswerPath(address, candidateId, shotId, takeDigest));
+  if (raw === null) return null;
+  if (raw.format !== STUDIO_LOOP_ANSWER_FORMAT || raw.candidateId !== candidateId || raw.shotId !== shotId || (raw.outcome !== "published" && raw.outcome !== "refused")) throw new StateConflict("invalid loop answer");
+  return raw;
+}
+
+/** Records what became of a request's loop. A second record of the same question keeps the first. */
+export async function recordStudioLoopAnswer(rt: StudioRuntime, address: StudioAddress, epoch: string | null, answer: StudioLoopAnswer): Promise<void> {
+  await rt.db.transaction(async (tx) => {
+    await assertStudioWorkActive(tx, address, epoch);
+    const path = studioLoopAnswerPath(address, answer.candidateId, answer.shotId, answer.take.digest);
+    if ((await tx.get(path)) === null) tx.create(path, answer);
+  });
+}
 
 /**
  * Makes the loop of a shot's current take and publishes it as the next take. Refuses, writing nothing, when the seam jumps. The loop's

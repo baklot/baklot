@@ -2,12 +2,12 @@ import { OPERATION_CLASSES, type OperationClass, type ServiceCapability } from "
 import { recordIdSchema } from "../../../../core/src/studio/common.ts";
 import { STUDIO_OWN_PROJECT_ID, studioProjectChain, type StudioProjects } from "../../../../core/src/studio/projects.ts";
 import type { RightsRecord } from "../../../../core/src/studio/rights.ts";
-import type { StateTransaction } from "../production-state.ts";
+import { StateConflict, type StateDatabase, type StateTransaction } from "../production-state.ts";
 import { StateValueIntegrityError } from "../state-values.ts";
 import type { StudioAssetGenerationRequest } from "./asset-generation-request.ts";
 import type { StudioAddress } from "./controller-core.ts";
 import { readStudioProjects, studioPlacementOf } from "./projects.ts";
-import { readStudioRightsRecord, STUDIO_RIGHTS_ELSEWHERE_SENTENCE, STUDIO_RIGHTS_HELD_SENTENCE, STUDIO_RIGHTS_NONE_SENTENCE, StudioRightsHeld, studioRightsCover, studioRightsHold, studioRightsHoldDetail, studioRightsIndexPath, type StudioLayeredRightsRecord, type StudioRightsHold } from "./rights-ledger.ts";
+import { readStudioRightsRecord, STUDIO_RIGHTS_ELSEWHERE_SENTENCE, STUDIO_RIGHTS_HELD_SENTENCE, recordStudioRights, STUDIO_RIGHTS_NONE_SENTENCE, StudioRightsHeld, studioRightsCover, studioRightsHold, studioRightsHoldDetail, studioRightsIndexPath, type StudioLayeredRightsRecord, type StudioRightsHold } from "./rights-ledger.ts";
 import type { StudioWriteLayer } from "./scope-store.ts";
 
 /** Every record of the given layers with the layer it is recorded at, read inside the caller's transaction. */
@@ -63,23 +63,63 @@ export async function readStudioRightsHold(reader: Pick<StateTransaction, "get">
 /** A Shared library make's hold: why, and the sentence the owner reads. */
 export interface StudioAssetRightsRefusal { readonly reason: "rights_missing" | "rights_withdrawn"; readonly detail: string }
 
-/** The voice a narration line is made in, and the terms the use asks for: fixed when the line is queued, asked again at admission. */
-export interface StudioSpeakerVoiceUse { readonly speakerId: string; readonly commercial: boolean }
+/**
+ * The voice a spoken line is made in, and what it is made for: the speaker, the terms the use asks for, the line, and the shot when a lip
+ * sync joins that voice to a take. Fixed when the make is queued, asked again at admission and dispatch.
+ */
+export interface StudioSpeakerVoiceUse { readonly speakerId: string; readonly commercial: boolean; readonly lineId: string; readonly shotId?: string }
+
+const NO_VOICE_GRANT = "No grant for this voice is on record. Record the rights you have for it before it is used.";
+
+function speakerCover(records: readonly RightsRecord[], use: StudioSpeakerVoiceUse, at: string) {
+ const ask = (scope: "shot" | "cue", scopeId: string) => studioRightsCover(records, { kind: "voice", subject: use.speakerId, at, scope, scopeId, terms: { commercialUse: use.commercial ? "allowed" : "prohibited" } });
+ const shot = use.shotId === undefined ? null : ask("shot", use.shotId);
+ if (shot !== null && shot.covered) return { coverage: shot, scope: "shot" as const, scopeId: use.shotId! };
+ const cue = ask("cue", use.lineId);
+ // A grant withdrawn is said as withdrawn even when the shot-scoped ask came first and found nothing.
+ return { coverage: shot !== null && !cue.covered && shot.reason === "rights_withdrawn" ? shot : cue, scope: "cue" as const, scopeId: use.lineId };
+}
+
+function speakerRefusal(coverage: { readonly covered: false; readonly reason: "rights_missing" | "rights_withdrawn" }, anyRecord: boolean): StudioAssetRightsRefusal {
+ if (coverage.reason === "rights_withdrawn") return { reason: "rights_withdrawn", detail: `A grant for this voice was withdrawn. ${STUDIO_RIGHTS_HELD_SENTENCE}` };
+ return { reason: "rights_missing", detail: anyRecord ? "The rights on record for this voice do not cover this line, or the use it is made for." : NO_VOICE_GRANT };
+}
 
 /**
- * Whether the rights on record for the speaker's voice cover this line, with the terms the use asks for. A speaker the ledger holds no
- * voice record of is governed by none (a requirement is never inferred from a missing grant). A speaker it does hold a record of must be
- * covered for this line: a grant withdrawn, never given for this cue, or given without commercial use when the production is commercial,
- * holds the line. A listing is a snapshot: whoever spends on it asks again inside the transaction that authorizes the spend.
+ * Whether the rights on record for the speaker's voice cover this line, for the terms the use asks for. A speaker with no covering grant is
+ * held: a voice is not used on the strength of nothing. A listing is a snapshot: whoever spends on it asks again inside the transaction
+ * that authorizes the spend.
  */
-export async function readStudioSpeakerRightsHold(reader: Pick<StateTransaction, "get">, address: StudioAddress, use: StudioSpeakerVoiceUse, lineId: string, at: string): Promise<StudioAssetRightsRefusal | null> {
+export async function readStudioSpeakerRightsHold(reader: Pick<StateTransaction, "get">, address: StudioAddress, use: StudioSpeakerVoiceUse, at: string): Promise<StudioAssetRightsRefusal | null> {
  const records = await ledgerRights(reader, address);
- if (!records.some((record) => record.kind === "voice" && record.subject === use.speakerId)) return null;
- const coverage = studioRightsCover(records, { kind: "voice", subject: use.speakerId, at, scope: "cue", scopeId: lineId, terms: { commercialUse: use.commercial ? "allowed" : "prohibited" } });
- if (coverage.covered) return null;
- return coverage.reason === "rights_withdrawn"
-  ? { reason: "rights_withdrawn", detail: `A grant for this voice was withdrawn. ${STUDIO_RIGHTS_HELD_SENTENCE}` }
-  : { reason: "rights_missing", detail: "The rights on record for this voice do not cover this line, or the use it is made for." };
+ const { coverage } = speakerCover(records, use, at);
+ return coverage.covered ? null : speakerRefusal(coverage, records.some((record) => record.kind === "voice" && record.subject === use.speakerId));
+}
+
+/**
+ * Before a spoken line is queued: the same check, and the use recorded. The use is a voice use at the line's (or the shot's) scope that cites
+ * the grant covering it, so a grant withdrawn later is found by the production's own scan of the uses it relies on, and not only by this
+ * speaker's check. Recording it twice records it once.
+ */
+export async function ensureStudioSpeakerVoiceUse(db: StateDatabase, address: StudioAddress, use: StudioSpeakerVoiceUse, at: string): Promise<StudioAssetRightsRefusal | null> {
+ const records = await ledgerRights(db, address);
+ const { coverage, scope, scopeId } = speakerCover(records, use, at);
+ if (!coverage.covered) return speakerRefusal(coverage, records.some((record) => record.kind === "voice" && record.subject === use.speakerId));
+ const useId = `voice-use-${scope}-${scopeId}-${use.speakerId}`.replace(/[^A-Za-z0-9_-]/g, "-").slice(0, 128);
+ if (records.some((record) => record.useId === useId && record.status === "active" && record.cites === coverage.grant.useId)) return null;
+ const entry: RightsRecord = {
+  schemaVersion: 1, useId, kind: "voice", subject: use.speakerId, scope, scopeId, evidenceDigest: coverage.grant.evidenceDigest,
+  terms: { commercialUse: use.commercial ? "allowed" : "prohibited" }, recordedBy: { kind: "system", component: "studio.production-audio" },
+  recordedAt: at, status: "active", withdrawnAt: null, withdrawnBy: null, cites: coverage.grant.useId,
+ };
+ try {
+  await recordStudioRights(db, address.accountId, { kind: "production", productionId: address.productionId }, entry);
+ } catch (error) {
+  // Another call recorded the same use first: the record is there, which is all this asks.
+  if (!(error instanceof StateConflict)) throw error;
+  if (!(await ledgerRights(db, address)).some((record) => record.useId === useId)) throw error;
+ }
+ return null;
 }
 
 /** Every grant of the account that names this file, with the project it is recorded at: a file is the same file wherever it is used. */

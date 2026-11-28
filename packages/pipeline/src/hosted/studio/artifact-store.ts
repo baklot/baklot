@@ -562,7 +562,8 @@ export async function loadStudioArtifacts(db: StateDatabase, address: { readonly
       }
       const animatic = recorded === null ? null : await heldAnimaticEvidence(db, address, recorded);
       const voice = type === "voice-take" ? await voiceFacts(db, address, record) : undefined;
-      return { artifactId, type, revision: entry.revision, digest: entry.digest, content, inputDigest: record.inputDigest ?? null, ...(boardIndex === null ? {} : { boardIndex }), ...(animatic === null ? {} : { animatic }), ...(voice === undefined ? {} : { voice }) };
+      const joined = type === "take" && record.inputs?.some((input) => input.artifactId.startsWith("voice-take/")) === true ? record.inputs.map((input) => ({ artifactId: input.artifactId, revision: input.revision, digest: input.digest })) : undefined;
+      return { artifactId, type, revision: entry.revision, digest: entry.digest, content, inputDigest: record.inputDigest ?? null, ...(joined === undefined ? {} : { joined }), ...(boardIndex === null ? {} : { boardIndex }), ...(animatic === null ? {} : { animatic }), ...(voice === undefined ? {} : { voice }) };
     }));
     return artifacts.map((result) => valueOf(result));
   }));

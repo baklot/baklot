@@ -37,7 +37,7 @@ import { candidateAwaitsReview, readStudioProductionRead, stillRejectedByRound, 
 import { studioStillRoundStage, studioTakeRoundStage } from "./production-rounds.ts";
 import { buildStudioSourceLedger, renderStudioReel, requestStudioReelReviewMedia, StudioReelUnavailable, type StudioReelStage } from "./reels.ts";
 import { stepStudioAudio } from "./production-audio-work.ts";
-import { publishStudioLoop, STUDIO_LOOP_GUARANTEE } from "./production-loop.ts";
+import { publishStudioLoop, readStudioLoopAnswer, recordStudioLoopAnswer, STUDIO_LOOP_ANSWER_FORMAT, STUDIO_LOOP_GUARANTEE } from "./production-loop.ts";
 import { STUDIO_AUDIO_STAGES, studioAudioUnitsOf, type StudioAudioStage } from "./production-audio-read.ts";
 import { readStudioLipSyncNeeds, stepStudioLipSync } from "./production-lipsync.ts";
 import { readStudioRequestedUnits, readStudioTakeAsks, studioAudioReviseUnits, studioSteeringLines, type StudioRevisedUnit } from "./production-revise.ts";
@@ -394,7 +394,21 @@ async function stepLoops(ctx: Context, read: StudioProductionRead): Promise<bool
   const asks = await readStudioTakeAsks(ctx.rt, ctx.address, read);
   for (const [shotId, ask] of asks) {
     if (!ask.requirements.includes(STUDIO_LOOP_GUARANTEE) || ask.candidateId !== ctx.act.candidateId) continue;
+    const item = read.shots.find((entry) => entry.shot.id === shotId);
+    const source = item?.take.ok === true ? read.view.state.artifacts.get(item.take.artifactId) : undefined;
+    // The request's loop of this take was answered once: the answer stands, and the request is not rendered and measured again.
+    const answered = source === undefined ? null : await readStudioLoopAnswer(ctx.rt.db, ctx.address, ask.candidateId, shotId, source.digest);
+    if (answered !== null) {
+      if (answered.outcome === "refused") hold(ctx, shotUnit(shotId).id, "decision_required", answered.line);
+      continue;
+    }
     const made = await publishStudioLoop(ctx.rt, ctx.address, read, shotId, ctx.epoch);
+    if (source !== undefined) {
+      await recordStudioLoopAnswer(ctx.rt, ctx.address, ctx.epoch, {
+        format: STUDIO_LOOP_ANSWER_FORMAT, candidateId: ask.candidateId, shotId, take: { artifactId: source.artifactId, revision: source.revision, digest: source.digest },
+        outcome: made.kind === "published" ? "published" : "refused", line: made.kind === "published" ? made.artifactId : made.line,
+      });
+    }
     if (made.kind === "refused") {
       hold(ctx, shotUnit(shotId).id, "decision_required", made.line);
       continue;
@@ -527,14 +541,17 @@ export function takeRoundShots(read: StudioProductionRead): readonly string[] {
   return ready;
 }
 
+/** The shots a round may open for: those with no lip sync need of any kind, since a need is a voice not joined, not named, or not measured. */
+export function studioTakeRoundReady(shotIds: readonly string[], needs: ReadonlyMap<string, unknown>): readonly string[] {
+  return shotIds.filter((shotId) => !needs.has(shotId));
+}
+
 /** Step 7: one round of takes, opened for every take that passed its technical checks and waits for a person, once Takes is accepted. */
 async function stepTakeRound(ctx: Context, read: StudioProductionRead): Promise<boolean> {
   // A take whose person speaks a line the studio recorded is judged after its lip sync, which makes the take a person sees.
   const needs = await readStudioLipSyncNeeds(ctx.rt, ctx.address, read);
-  const ready = takeRoundShots(read).filter((shotId) => {
-    const need = needs.get(shotId);
-    return need === undefined || (need.kind === "held" && need.reason === "decision_required");
-  });
+  // A shot with any lip sync need is not judged: a voice file the shot list does not name, a voice not yet joined, and a joined take whose speech nobody has measured all wait.
+  const ready = studioTakeRoundReady(takeRoundShots(read), needs);
   if (ready.length === 0) return false;
   if (!await inputsAccepted(ctx, read, "shot-review")) return false;
   try {

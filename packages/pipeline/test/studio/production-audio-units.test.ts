@@ -11,7 +11,7 @@ import { readStudioProductionRead } from "../../src/hosted/studio/production-rea
 import { readStudioTakeAsks, studioAudioReviseUnits, studioPictureReviseShot, studioProductionRevise, studioSteeringLines } from "../../src/hosted/studio/production-revise.ts";
 import { readStudioProductionView } from "../../src/hosted/studio/controller.ts";
 import { studioStageCallPath } from "../../src/hosted/studio/stage-calls.ts";
-import { ACCOUNT, ADDRESS } from "./fixtures/produce-flow.ts";
+import { ACCOUNT, ADDRESS, clock } from "./fixtures/produce-flow.ts";
 import { DEPS, WORK, acceptedWorld, sendBackStage, takesMade } from "./fixtures/l-prod-world.ts";
 import { acceptAudioInputs, audioWorld, finishMediaAction, mediaPayloadOf, sendBackAudioStage } from "./fixtures/l-prod-audio-world.ts";
 import { stepStudioAudio } from "../../src/hosted/studio/production-audio-work.ts";
@@ -158,6 +158,27 @@ describe("a request on the production", () => {
     expect(acts).toEqual([]);
     await studioProductionRevise(rt, ADDRESS, request("shot/SH02"));
     expect(acts).toHaveLength(1);
+  });
+
+  test("a late agent reply does not buy a second attempt: the Send back's time decides whether the line was answered", async () => {
+    const world = await audioWorld();
+    await acceptAudioInputs(world);
+    const first = (await stepStudioAudio({ rt: { ...world.rt, media: {} as never }, address: ADDRESS, read: await readStudioProductionRead(world.rt, ADDRESS, { release: world.release, agentGrants: [] }), epoch: null, accepted: async () => true, hold: () => undefined })).enqueued;
+    for (const id of first) await finishMediaAction(world, id);
+    await sendBackAudioStage(world, "voice", [null], "Warmer.");
+    const ctxOf = async (requested: unknown) => ({ rt: { ...world.rt, media: {} as never }, address: ADDRESS, read: await readStudioProductionRead(world.rt, ADDRESS, { release: world.release, agentGrants: [] }), epoch: null, accepted: async () => true, hold: () => undefined, requested: async (stage: string) => stage === "voice" ? requested : null }) as never;
+    const voiceJobs = async (ids: readonly string[]) => (await Promise.all(ids.map((id) => mediaPayloadOf(world, id)))).filter((payload) => payload.operationClass === "final-voice");
+    const answer = await stepStudioAudio(await ctxOf(null));
+    expect(await voiceJobs(answer.enqueued)).toHaveLength(1);
+    // The make finishes after the Send back was recorded: that take answers it.
+    for (const id of answer.enqueued) await finishMediaAction(world, id, undefined, () => clock() + 60_000);
+    // The line has had its attempt for that Send back. The agent's reply, stamped an hour later, asks for nothing more.
+    const baseline = (await stepStudioAudio(await ctxOf(null))).enqueued;
+    expect(await voiceJobs(baseline)).toEqual([]);
+    // Another stage's job the call queued is finished, so nothing outstanding stands in the way of a second make.
+    for (const id of baseline) await finishMediaAction(world, id);
+    const late = await stepStudioAudio(await ctxOf({ units: new Map([["line/l1", "Warmer still."]]), at: Date.now() + 3_600_000 }));
+    expect(await voiceJobs(late.enqueued)).toEqual([]);
   });
 
   test("the driver makes nothing for a stored request when no Send back names the unit", async () => {

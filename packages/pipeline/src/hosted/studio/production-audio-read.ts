@@ -9,11 +9,14 @@ import type { OperationClass } from "../../../../core/src/operation-classes.ts";
 import type { StageNoteAnchor } from "../../../../core/src/studio/stage-note.ts";
 import { hostedActionPath, type Action } from "../production-state.ts";
 import type { StudioArtifactSnapshot, StudioBindingState, StudioMediaOutcome } from "./contract.ts";
+import type { StudioProductionRead } from "./production-read.ts";
 import type { StudioAddress, StudioReader } from "./controller-core.ts";
 import { graphStateOf } from "./evaluation.ts";
 import { studioArtifactCurrency, studioArtifactInputDigest } from "./graph.ts";
 import { studioMediaStep } from "./media-step.ts";
 import { studioProductionScorePlan, studioProductionSoundBeds, studioProductionVoiceLines, studioAnimaticHoldTiming } from "./production-audio.ts";
+import { readStudioCallBudget, studioCallBudgetId } from "./call-budget.ts";
+import { loadStudioStageRegistry } from "./stage-registry.ts";
 import { readStageCalls, readStageNotes, type StageId } from "./stage-calls.ts";
 
 /** The summaries of a take kept from the animatic, which is how the pages tell a kept take from a recorded one. */
@@ -231,4 +234,46 @@ export async function studioAudioFrontStep(
     return { attempt, step };
   }
   return { attempt: unit.nextAttempt + 50, step: { kind: "failed", detail: "Every attempt of this step has been used.", at: 0 } };
+}
+
+/**
+ * The shots whose person speaks a line the studio records, and whose current take does not carry that voice yet: the shots a lip sync is
+ * still owed for. Reads only the production, so a call's price line can name it before anything is made.
+ */
+export function studioLipSyncOwedShots(read: StudioProductionRead): readonly string[] {
+  const voice = studioAudioUnitsOf(read.view.state, "voice");
+  if (voice.kind !== "ready") return [];
+  const owed: string[] = [];
+  for (const item of read.shots) {
+    const audio = item.shot.performance.audio;
+    if (item.shot.performance.characters.kind !== "present" || audio.mode !== "audio_conditioned_performance") continue;
+    const lineIds = [...(item.shot.narrationCueId === null ? [] : [item.shot.narrationCueId]), ...("dialogue" in audio ? audio.dialogue.map((line) => line.id) : [])];
+    if (!voice.units.some((unit) => lineIds.some((id) => unit.key === `line/${id}`))) continue;
+    const take = item.take.ok ? read.view.state.artifacts.get(item.take.artifactId) : undefined;
+    if (take?.joined === undefined) owed.push(item.shot.id);
+  }
+  return owed;
+}
+
+export const STUDIO_AUDIO_NO_PRICE = "No price was confirmed for this make. Set a spending limit, then accept or send back again so the price is shown first.";
+
+/**
+ * The call budget a paid make draws on: the Send back that asked for the unit, else the newest Accept of one of the stage's input
+ * stages, which is the call whose price line covered the first make. Null when no call recorded a confirmed price (a limit was not set,
+ * or the call started nothing priced): nothing is queued then, since a make no confirmed price covers is not the person's to have spent.
+ */
+export async function studioAudioConfirmedBudget(db: StudioReader, address: StudioAddress, stage: StudioAudioStage, owedCallId: string | null): Promise<string | null> {
+  let callId = owedCallId;
+  if (callId === null) {
+    let newest: { readonly id: string; readonly createdAt: string } | null = null;
+    for (const input of loadStudioStageRegistry().byId[stage].inputs) {
+      if (input === "*") continue;
+      const accept = (await readStageCalls(db, address, input satisfies string as StageId)).filter((call) => call.call === "accept").at(-1);
+      if (accept !== undefined && (newest === null || accept.createdAt > newest.createdAt)) newest = accept;
+    }
+    callId = newest?.id ?? null;
+  }
+  if (callId === null) return null;
+  const budgetId = studioCallBudgetId("stage_call", callId);
+  return await readStudioCallBudget(db, address, budgetId) === null ? null : budgetId;
 }

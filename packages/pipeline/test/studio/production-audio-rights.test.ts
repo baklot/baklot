@@ -2,6 +2,7 @@ import { describe, expect, test } from "bun:test";
 import type { RightsRecord } from "../../../core/src/studio/rights.ts";
 import { currentHostedOperationId, hostedOperationPath } from "../../src/hosted/operation-state.ts";
 import { hostedActionPath } from "../../src/hosted/production-state.ts";
+import { ensureStudioSpeakerVoiceUse, ledgerRights, readStudioRightsHold } from "../../src/hosted/studio/production-rights.ts";
 import { recordStudioRights, studioRightsHistoryPath, studioRightsPath } from "../../src/hosted/studio/rights-ledger.ts";
 import { STUDIO_RIGHTS_HELD_SENTENCE } from "../../src/hosted/studio/rights-ledger.ts";
 import { ACCOUNT, ADDRESS, clock } from "./fixtures/produce-flow.ts";
@@ -22,7 +23,7 @@ function voiceGrant(overrides: Partial<RightsRecord> = {}): RightsRecord {
 }
 
 async function ready(grant: RightsRecord | null): Promise<World> {
-  const world = await audioWorld();
+  const world = await audioWorld({ voiceGrant: false });
   await acceptAudioInputs(world);
   if (grant !== null) await recordStudioRights(world.db, ACCOUNT, layer, grant);
   return world;
@@ -36,14 +37,15 @@ async function lineMade(world: World) {
 }
 
 describe("P5: a narration line is made only in a voice the rights on record cover", () => {
-  test("a speaker the ledger holds nothing of is governed by nothing, and the line is made as before", async () => {
-    const { voice } = await lineMade(await ready(null));
-    expect(voice?.voiceRights).toEqual({ speakerId: "narrator", commercial: false });
+  test("a speaker with no voice grant on record is held: a voice is not used on the strength of nothing", async () => {
+    const { stepped, voice } = await lineMade(await ready(null));
+    expect(voice).toBeUndefined();
+    expect(stepped.held).toContainEqual(expect.objectContaining({ unit: "line/l1", reason: "rights_missing", detail: expect.stringContaining("No grant for this voice") }));
   });
 
   test("a grant that covers the line, under the terms the production's use asks for (here a non-commercial one), lets it be made", async () => {
     const { voice } = await lineMade(await ready(voiceGrant()));
-    expect(voice).toMatchObject({ unit: { kind: "narration", id: "l1" }, voiceRights: { speakerId: "narrator", commercial: false } });
+    expect(voice).toMatchObject({ unit: { kind: "narration", id: "l1" }, voiceRights: { speakerId: "narrator", commercial: false, lineId: "l1" } });
   });
 
   test("a grant whose term has run out holds the line, and says so (the use is asked under the production's own terms)", async () => {
@@ -68,6 +70,21 @@ describe("P5: a narration line is made only in a voice the rights on record cove
     const { voice, stepped } = await lineMade(world);
     expect(voice).toBeUndefined();
     expect(stepped.held).toContainEqual(expect.objectContaining({ unit: "line/l1", reason: "rights_withdrawn", detail: expect.stringContaining(STUDIO_RIGHTS_HELD_SENTENCE) }));
+  });
+
+  test("the line's use is recorded citing the grant that covers it, once, so a grant withdrawn later is found by the production's own scan", async () => {
+    const grant = voiceGrant();
+    const world = await ready(grant);
+    await lineMade(world);
+    const uses = (await ledgerRights(world.db, ADDRESS)).filter((record) => record.useId !== grant.useId);
+    expect(uses).toEqual([expect.objectContaining({ kind: "voice", subject: "narrator", scope: "cue", scopeId: "l1", cites: grant.useId, status: "active" })]);
+    expect(await ensureStudioSpeakerVoiceUse(world.db, ADDRESS, { speakerId: "narrator", commercial: false, lineId: "l1" }, new Date(clock()).toISOString())).toBeNull();
+    expect((await ledgerRights(world.db, ADDRESS)).filter((record) => record.useId !== grant.useId)).toHaveLength(1);
+    await world.db.transaction(async (tx) => {
+      tx.set(studioRightsHistoryPath(ACCOUNT, layer, grant.useId, 1), grant);
+      tx.set(studioRightsPath(ACCOUNT, layer, grant.useId), { ...grant, status: "withdrawn", withdrawnAt: new Date(clock()).toISOString(), withdrawnBy: person });
+    });
+    expect(await readStudioRightsHold(world.db, ADDRESS, new Date(clock()).toISOString())).toMatchObject({ reason: "rights_withdrawn" });
   });
 
   test("a grant withdrawn after the line was queued holds it at admission: nothing is reserved", async () => {

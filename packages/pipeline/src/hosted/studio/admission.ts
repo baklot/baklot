@@ -564,11 +564,9 @@ async function rightsHoldOf(reader: Pick<StateTransaction, "get">, address: Stud
  if (stationId === null || stationId === undefined) return null;
  const hold = await readStudioRightsHold(reader, address, at);
  if (hold !== null) return { reason: hold.reason, detail: studioRightsHoldDetail(hold) };
- // A narration line is also covered for its speaker: the voice it is made in, under the terms it asks for.
- const media = typeof payload === "object" && payload !== null ? payload as { readonly unit?: { readonly kind?: unknown; readonly id?: unknown }; readonly voiceRights?: StudioSpeakerVoiceUse } : null;
- if (operationClass === "final-voice" && media?.voiceRights !== undefined && media.unit?.kind === "narration" && typeof media.unit.id === "string") {
-  return readStudioSpeakerRightsHold(reader, address, media.voiceRights, media.unit.id, at);
- }
+ // A spoken line, and a lip sync that joins it to a take, are also covered for the speaker: the voice, the line (and shot), the terms asked for.
+ const voiceRights = typeof payload === "object" && payload !== null ? (payload as { readonly voiceRights?: StudioSpeakerVoiceUse }).voiceRights : undefined;
+ if ((operationClass === "final-voice" || operationClass === "lip-sync") && voiceRights !== undefined) return readStudioSpeakerRightsHold(reader, address, voiceRights, at);
  return null;
 }
 
