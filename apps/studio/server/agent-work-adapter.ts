@@ -12,7 +12,7 @@ import { readAgentWork, readAgentWorkOpen } from "../../../packages/pipeline/src
 import { completeStudioAgentOutput, readStudioAgentRead } from "../../../packages/pipeline/src/hosted/studio/agent-reads.ts";
 import { validateAgentGeneration, validateAgentMade, validateAgentRead } from "../../../packages/pipeline/src/hosted/studio/agent-validate.ts";
 import { AGENT_STUDIO_LEASE_MS, agentWorkChallenge, assertAgentWorkFenceInTransaction, claimAgentWork, fenceAgentReviewMedia, holdAgentWork, prepareAgentWorkFence, recordAgentWorkSend, recordConnectedAgentFailure, releaseAgentWorkClaim, supersedeAgentWork, workTaskEnabled, type AgentWorkLease, type StudioAgentInputFence } from "../../../packages/pipeline/src/hosted/studio/agent-work.ts";
-import { readStudioCommission } from "../../../packages/pipeline/src/hosted/studio/commission-store.ts";
+import { productionMedium, readStudioCommission } from "../../../packages/pipeline/src/hosted/studio/commission-store.ts";
 import { studioDigest, type StudioGateActionPayload, type StudioRuntime } from "../../../packages/pipeline/src/hosted/studio/contract.ts";
 import { studioProduction, type StudioAddress } from "../../../packages/pipeline/src/hosted/studio/controller-core.ts";
 import { STUDIO_GATE_ACTION_FORMAT, STUDIO_GATE_ACTION_KIND } from "../../../packages/pipeline/src/hosted/studio/kind.ts";
@@ -124,8 +124,8 @@ export function createStudioAgentWorkAdapter(options: {
     requirePrincipal(input.principal);
     const now = nowOf(rt);
     const work = (await listAgentWorkForExecutor(rt, input.principal.onBehalfOf, "assistant"))
-      .filter((item) => (input.productionId === undefined || item.productionId === input.productionId) && workTaskEnabled(taskFor, item))
-      .sort((a, b) => a.createdAt.localeCompare(b.createdAt) || a.workId.localeCompare(b.workId)).slice(0, 50);
+      .filter((item) => input.productionId === undefined || item.productionId === input.productionId)
+      .sort((a, b) => a.createdAt.localeCompare(b.createdAt) || a.workId.localeCompare(b.workId));
     const registry = loadStudioStageRegistry();
     const productions = new Map<string, Promise<{ title: string | null; scope: StudioStageScope }>>();
     for (const item of work) if (!productions.has(item.productionId)) {
@@ -136,11 +136,12 @@ export function createStudioAgentWorkAdapter(options: {
       })());
     }
     return {
-      items: await Promise.all(work.map(async (item) => {
+      items: (await Promise.all(work.map(async (item) => {
         const production = await productions.get(item.productionId)!;
+        if (!workTaskEnabled(taskFor, item, production.scope.medium)) return null;
         const stage = effectiveStageDefinition(registry, item.stageId, production.scope).definition;
         return { workId: item.workId, productionId: item.productionId, productionTitle: production.title, stageId: item.stageId, stageLabel: stage.label, role: item.role, roleLabel: STUDIO_AGENT_ROLES[item.role].label, kind: item.kind, startedBy: { kind: item.startedBy.kind, at: item.startedBy.at }, claimed: item.lease !== null && item.lease.expiresAtMs > now + rt.maxClockSkewMs };
-      }))
+      }))).filter((item) => item !== null).slice(0, 50)
     };
   }
 
@@ -158,7 +159,7 @@ export function createStudioAgentWorkAdapter(options: {
     const lease = claimed.lease;
     let resolved = false;
     try {
-      const instructions = instructionsFor(claimed, { subjectMaker: SUBJECT_MAKER });
+      const instructions = instructionsFor(claimed, { subjectMaker: SUBJECT_MAKER, medium: await productionMedium(rt.db, address) });
       let fence: StudioAgentInputFence;
       try { fence = await prepareAgentWorkFence(rt, address, claimed.workId); }
       catch (error) {
@@ -250,7 +251,8 @@ export function createStudioAgentWorkAdapter(options: {
     if ((lease.workEpoch ?? null) !== epoch) throw new StudioAgentWorkRefused("not_found");
     if (lease.expiresAtMs <= nowOf(rt) + rt.maxClockSkewMs) throw new StudioAgentWorkRefused("lease_expired");
     if (agentWorkChallenge(work) !== input.challengeId) throw new StudioAgentWorkRefused("stale_challenge");
-    const instructions = instructionsFor(work, { subjectMaker: SUBJECT_MAKER });
+    const medium = await productionMedium(rt.db, address);
+    const instructions = instructionsFor(work, { subjectMaker: SUBJECT_MAKER, medium });
     if (instructions.digest !== work.instructionsDigest) throw new StudioAgentWorkRefused("binding_moved");
     if ((input.tool === "read") !== (instructions.answerSchemaName === "agent_read")) throw new StudioAgentWorkRefused("wrong_tool");
     const answer = input.tool === "read"
@@ -265,8 +267,8 @@ export function createStudioAgentWorkAdapter(options: {
       const assembled = await assembleAgentContext(rt, address, work, { reviewSource }, { expectedEpoch: lease.workEpoch ?? null });
       if (assembled.kind !== "ready" || work.context === null || canonicalStateJson(assembled.context) !== canonicalStateJson(work.context) || studioDigest(assembled.sourceFence) !== studioDigest(fence.source)) throw new StateConflict("binding_moved");
       fence = await fenceAgentReviewMedia(rt, address, fence, assembled.parts, assembled.evidence, assembled.items);
-      const checked = instructions.answerSchemaName === "agent_read" ? validateAgentRead(work, answer, work.context)
-        : instructions.answerSchemaName === "agent_generation" ? validateAgentGeneration(work, answer, work.context)
+      const checked = instructions.answerSchemaName === "agent_read" ? validateAgentRead(work, answer, work.context, medium)
+        : instructions.answerSchemaName === "agent_generation" ? validateAgentGeneration(work, answer, work.context, medium)
           : await validateAgentMade(rt, address, work, answer, work.context);
       if (!checked.valid) {
         const detail = checked.failures.map((failure) => `${failure.field}: ${failure.reason}`).join("; ").slice(0, 2000);

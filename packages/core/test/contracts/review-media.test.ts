@@ -32,6 +32,27 @@ describe("review media cross-field invariants", () => {
     expect(validateReviewSource({ ...parsed.value, programs: [parsed.value.programs[1]] }).valid).toBe(false);
     expect(validateReviewSource({ ...parsed.value, programs: [parsed.value.programs[0], parsed.value.programs[0]] }).valid).toBe(false);
   });
+  test("sound parts accept 2 to 500 audio files and reject picture or ambiguous programs", () => {
+    const cut = source();
+    const part = { digest: `sha256:${"a".repeat(64)}`, mediaType: "audio/wav" };
+    const make = (parts: unknown[]) => ({ ...cut, programs: [{ key: "DEFAULT_MEDIA", mediaType: "audio/mp4", parts }] });
+    const json = validatorFor("https://backlot.local/contracts/studio/review-media.schema.json#/$defs/source");
+    for (const count of [2, 500]) {
+      const value = make(Array.from({ length: count }, () => part));
+      expect(validateReviewSource(value).valid).toBe(true);
+      expect(json(value)).toBe(true);
+    }
+    for (const parts of [[], [part], Array.from({ length: 501 }, () => part), [part, { ...part, mediaType: "video/mp4" }], [part, { ...part, digest: "bad" }]]) {
+      const value = make(parts);
+      expect(validateReviewSource(value).valid).toBe(false);
+      expect(json(value)).toBe(false);
+    }
+    for (const change of [{ key: "AS_CUT" }, { mediaType: "video/mp4" }, { digest: part.digest }]) {
+      const value = { ...cut, programs: [{ key: "DEFAULT_MEDIA", mediaType: "audio/mp4", parts: [part, part], ...change }] };
+      expect(validateReviewSource(value).valid).toBe(false);
+      expect(json(value)).toBe(false);
+    }
+  });
   test("track identities and the global item cap are enforced", () => {
     const cut = source();
     expect(validateReviewSource({ ...cut, tracks: [cut.tracks[0], cut.tracks[0]] }).valid).toBe(false);

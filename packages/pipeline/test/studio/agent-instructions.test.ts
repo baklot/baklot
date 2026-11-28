@@ -125,6 +125,55 @@ describe("agent instructions and tasks", () => {
     inTemp((dir) => { mutate(dir, "agent-tasks", "brief", (value) => { (value.make as JsonObject).returns = "unknown_schema"; }); expect(() => readStudioAgentTasks(dir)).toThrow("returns"); });
   });
 
+  test("audio task roles and targets are checked against the audio stage definitions", () => {
+    inTemp((dir) => {
+      const tasks = readStudioAgentTasks(dir);
+      expect(tasks["shot-plan"].media?.audio.make?.role).toBe("producer");
+      expect(tasks.bridges.media?.audio.make?.targets).toEqual(["audio-relation/*"]);
+      expect(tasks.screening.media?.audio.reads[0]?.medium).toBe("audio");
+    });
+    inTemp((dir) => {
+      mutate(dir, "agent-tasks", "shot-plan", (value) => {
+        const audio = studioAgentTaskSchema.parse(value).media?.audio;
+        if (!audio?.make) throw new Error("missing audio make fixture");
+        audio.make.role = "art-director";
+        value.media = { audio };
+      });
+      expect(() => readStudioAgentTasks(dir)).toThrow("make.role");
+    });
+    inTemp((dir) => {
+      mutate(dir, "agent-tasks", "shot-plan", (value) => {
+        const audio = studioAgentTaskSchema.parse(value).media?.audio;
+        if (!audio?.reads[0]) throw new Error("missing audio read fixture");
+        audio.reads[0].role = "continuity";
+        value.media = { audio };
+      });
+      expect(() => readStudioAgentTasks(dir)).toThrow("reads[0].role");
+    });
+    inTemp((dir) => {
+      mutate(dir, "agent-tasks", "bridges", (value) => {
+        const audio = studioAgentTaskSchema.parse(value).media?.audio;
+        if (!audio?.make) throw new Error("missing audio make fixture");
+        audio.make.targets = ["transition-intent/*"];
+        value.media = { audio };
+      });
+      expect(() => readStudioAgentTasks(dir)).toThrow("make.targets");
+    });
+  });
+
+  test("instructions use the selected medium and retain the picture task when no sound arm exists", () => {
+    const tasks = loadStudioAgentTasks();
+    const make = { stageId: "shot-plan", role: "producer", kind: "make", notesStageId: null } as const;
+    const audio = instructionsFor(make, { medium: "audio" });
+    expect(audio.task).toBe(tasks["shot-plan"].media!.audio.make!.task);
+    expect(audio.maxOutputTokens).toBe(8192);
+    expect(codeOf(() => instructionsFor(make, { medium: "picture" }))).toBe("invalid_work");
+    const review = { stageId: "screening", role: "audience", kind: "read", notesStageId: null } as const;
+    expect(instructionsFor(review, { medium: "audio", subjectMaker: person }).task).toBe(tasks.screening.media!.audio.reads[0]!.task);
+    expect(codeOf(() => instructionsFor(review, { medium: "picture", subjectMaker: person }))).toBe("not_built");
+    expect(instructionsFor(stageWork, { medium: "audio" }).digest).toBe(instructionsFor(stageWork).digest);
+  });
+
   test("a routed revision resolves its source notes stage and destination task", () => {
     const tasks = loadStudioAgentTasks();
     const local = { ...tasks, continuity: { ...tasks.continuity, revise: { ...tasks.continuity.revise!, enabled: true } } };

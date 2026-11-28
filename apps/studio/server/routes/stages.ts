@@ -4,6 +4,7 @@ import type { Json } from "../../../../packages/pipeline/src/hosted/production-s
 import type { StudioPerson } from "../../../../packages/pipeline/src/hosted/studio/contract.ts";
 import type { StudioAddress } from "../../../../packages/pipeline/src/hosted/studio/controller-core.ts";
 import { studioAccessOf, StudioAccessRefused, type StudioAccess } from "../../../../packages/pipeline/src/hosted/studio/access.ts";
+import { productionMedium } from "../../../../packages/pipeline/src/hosted/studio/commission-store.ts";
 import { readScopedStudioHome, readScopedStudioFrame, readScopedStudioStageView } from "../../../../packages/pipeline/src/hosted/studio/scope.ts";
 import { readStudioHomeGroups } from "../../../../packages/pipeline/src/hosted/studio/shared-views.ts";
 import { isStudioProductionArchived } from "../../../../packages/pipeline/src/hosted/studio/production-listing.ts";
@@ -25,7 +26,7 @@ import { STUDIO_GATE_RELEASE } from "../../../../packages/pipeline/src/hosted/st
 import { StudioDecisionRefused } from "../../../../packages/pipeline/src/hosted/studio/review.ts";
 import { assertStageCallReady, StudioStageCallRefused, type StageId } from "../../../../packages/pipeline/src/hosted/studio/stage-calls.ts";
 import { readStudioStageCallView, type StudioStageViewOptions } from "../../../../packages/pipeline/src/hosted/studio/stage-view.ts";
-import { STUDIO_STAGE_MODULES } from "../../../../packages/pipeline/src/hosted/studio/stages/index.ts";
+import { studioStageModuleFor } from "../../../../packages/pipeline/src/hosted/studio/stages/modules.ts";
 import { studioProductionOf, StudioViewRefused } from "../../../../packages/pipeline/src/hosted/studio/views.ts";
 import { HttpError, type StudioContext, type StudioRoute, type StudioRouteModule } from "../http.ts";
 import { listAgentGrants } from "../oauth.ts";
@@ -323,8 +324,9 @@ export function stageRoutes(rt: StudioRuntime): StudioRouteModule {
           const expectedEpoch = (await assertStudioWorkActive(rt.db, address)).epoch;
           const body = objectBody(ctx, ["viewDigest", "call", "tz", "choice", "candidate"]);
           const call = prepareCallOf(body);
-          // Only a decision that offers choices takes a choose call; any other is refused as an unknown call, before anything is read.
-          if (call === "choose" && STUDIO_STAGE_MODULES[stageId].decision?.id !== "escalation") throw new HttpError(400, "invalid_body");
+          // Only a decision that offers choices takes a choose call.
+          const module = studioStageModuleFor(stageId, await productionMedium(rt.db, address));
+          if (call === "choose" && module.decision?.id !== "escalation") throw new HttpError(400, "invalid_body");
           const choice = choiceOf(body, call);
           const candidate = candidateOf(body);
           const input = {
@@ -333,7 +335,7 @@ export function stageRoutes(rt: StudioRuntime): StudioRouteModule {
             ownerAgentGrants: (accountId: string) => listAgentGrants({ db: rt.db }, accountId)
           };
           const options = await optionsOf(rt, address.accountId, timeZoneOf(body["tz"]), session.accountId);
-          if (candidate === undefined && access.viewer.kind === "owner" && STUDIO_STAGE_MODULES[stageId].callReadiness !== undefined) {
+          if (candidate === undefined && access.viewer.kind === "owner" && module.callReadiness !== undefined) {
             const view = await readStudioStageCallView(rt, address, input.person, stageId, options);
             if (view.decisionStage && view.viewDigest === input.viewDigest) assertStageCallReady(view);
           }
@@ -356,7 +358,7 @@ export function stageRoutes(rt: StudioRuntime): StudioRouteModule {
           const candidate = candidateOf(body);
           const person = personOf(session.accountId);
           const verifier = createStudioAssertionVerifier({ db: rt.db, rp: relyingPartyOf(ctx.deps.config), person });
-          const module = STUDIO_STAGE_MODULES[stageId];
+          const module = studioStageModuleFor(stageId, await productionMedium(rt.db, address));
           if (candidate === undefined && module.callReadiness !== undefined && module.decision !== undefined
             && await module.decision.prepared(rt, address, challengeId) !== null) {
             const options = await optionsOf(rt, address.accountId, "", session.accountId);

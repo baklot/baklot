@@ -11,7 +11,8 @@ import { parseStudioTitle, studioTitlePath } from "./title.ts";
 import type { CreativeStation } from "../../../../core/src/studio/common.ts";
 import { readStudioArtifact } from "./artifact-store.ts";
 import { changeScopeOf } from "./change-scope.ts";
-import { loadStudioStageRegistry } from "./stage-registry.ts";
+import { effectiveStageDefinition, loadStudioStageRegistry } from "./stage-registry.ts";
+import { productionMedium } from "./commission-store.ts";
 import { studioDayMonth, studioMoney, type StudioLineLink } from "./stage-view.ts";
 
 
@@ -211,9 +212,11 @@ export interface StudioProposalPageView extends StudioProposalView {
 export async function studioProposalPageView(db: StateDatabase, address: StudioAddress, record: StudioProposalRecord, view: StudioProposalView): Promise<StudioProposalPageView> {
  const target = record.request.target;
  const base = await readStudioArtifact(db, { ...address, artifactId: target.artifactId, revision: target.baseRevision });
- const scope = base === null ? null : changeScopeOf(base.revision.type);
+ const medium = await productionMedium(db, address);
+ const scope = base === null ? null : changeScopeOf(base.revision.type, medium);
  if (scope === null) throw new StudioViewRefused("not_found", "proposal stage not found");
- const label = loadStudioStageRegistry().byId[scope.stageId].label;
+ const registry = loadStudioStageRegistry();
+ const label = effectiveStageDefinition(registry, scope.stageId, { medium, form: null, story: null }).definition.label;
  return {
   ...view,
   stageId: scope.stageId,

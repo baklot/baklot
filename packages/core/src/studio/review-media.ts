@@ -5,7 +5,7 @@ import { artifactIdSchema, creativeStationSchema, digestSchema, nonNegativeInteg
 import { validateWithZod, type StudioValidationResult } from "./validation.ts";
 
 /** SHA-256 of contracts/studio/review-media.schema.json. */
-export const STUDIO_REVIEW_MEDIA_SCHEMA_SHA256 = "77444d4335a25de97673603c3b35c2e47e92e571a74070d9c68edb4a73c57449";
+export const STUDIO_REVIEW_MEDIA_SCHEMA_SHA256 = "c3b8a2b8bc7b8e55fae757df63b7e01e7ed41487ab3e43865cd025975d15a931";
 
 export const REVIEW_MAX_ITEM_CLIPS = 240;
 export const REVIEW_MAX_STAGED_FILES = 6 + 200 + 3 * REVIEW_MAX_ITEM_CLIPS;
@@ -33,7 +33,20 @@ const key = z.enum(["DEFAULT_MEDIA", "AS_CUT", "GRADED"]);
 const rate = z.number().int().min(1).max(120);
 const size = z.number().int().min(1).max(1536);
 const person = z.object({ kind: z.literal("person"), accountId: opaqueAccountIdSchema }).strict();
-const program = z.object({ key, digest: digestSchema, mediaType: text }).strict();
+const program = z.union([
+  z.object({ key, digest: digestSchema, mediaType: text }).strict(),
+  z.object({
+    key: z.literal("DEFAULT_MEDIA"), mediaType: z.literal("audio/mp4"),
+    parts: z.array(z.object({
+      digest: digestSchema,
+      mediaType: z.enum(["audio/mp4", "audio/mpeg", "audio/wav", "audio/x-wav", "audio/flac", "audio/x-flac"]),
+    }).strict()).min(2).max(500),
+  }).strict(),
+]);
+/** Identity of the ordered source files, independent of their transport and of the encoded copy. */
+export function studioReviewPartsDigest(parts: readonly { readonly digest: string; readonly mediaType: string }[]): string {
+  return `sha256:${createHash("sha256").update(JSON.stringify(parts.map(({ digest, mediaType }) => [digest, mediaType]))).digest("hex")}`;
+}
 const itemSource = z.object({ artifactId: artifactIdSchema, revision: positiveIntegerSchema, digest: digestSchema, start: nonNegativeIntegerSchema, duration: positiveIntegerSchema }).strict();
 const item = z.object({ id: text, label: text, description: text.nullable(), start: nonNegativeIntegerSchema, duration: positiveIntegerSchema, source: itemSource.nullable() }).strict();
 const track = z.object({ id: text, kind: z.enum(["Video", "Audio"]), label: text, items: z.array(item) }).strict();
@@ -162,8 +175,10 @@ const word = z.object({
   probability: z.number().finite().min(0).max(1).nullable(), voiced: z.boolean(),
 }).strict();
 const speech = z.discriminatedUnion("state", [
-  z.object({ state: z.literal("measured"), tool: z.object({ name: z.literal("whisper.cpp"), version: text }).strict(),
-    transcript: file, decodedMs: z.number().finite().positive(), text: z.string().max(2_000_000), words: z.array(word).max(200_000) }).strict(),
+  z.object({
+    state: z.literal("measured"), tool: z.object({ name: z.literal("whisper.cpp"), version: text }).strict(),
+    transcript: file, decodedMs: z.number().finite().positive(), text: z.string().max(2_000_000), words: z.array(word).max(200_000)
+  }).strict(),
   z.object({ state: z.literal("skipped") }).strict(),
   z.object({ state: z.literal("unavailable"), code: z.enum(["invalid_source", "source_unreadable", "source_missing", "too_long", "worker_unavailable", "duration_unavailable"]), detail: text }).strict(),
 ]);

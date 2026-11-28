@@ -26,7 +26,7 @@ import { loadStudioAgentTasks } from "./agent-instructions.ts";
 import { readStudioAgentCandidateView } from "./agent-candidates.ts";
 import { readStudioArtifact, type StudioArtifactRead } from "./artifact-store.ts";
 import { studioAnchorPointsAt, studioAnchorWords, textAt } from "./anchors.ts";
-import { readStudioCommission } from "./commission-store.ts";
+import { productionMedium, readStudioCommission } from "./commission-store.ts";
 import { studioArtifactPointerPath, studioArtifactRevisionPath, studioDigest, studioProductionScope, studioSubjectKey, type StudioArtifactSnapshot, type StudioBindingState, type StudioCheckRead, type StudioEffectiveSource, type StudioPerson, type StudioRuntime, type StudioSubject } from "./contract.ts";
 import { outstandingStudioActions, type StudioAddress } from "./controller-core.ts";
 import { unitViewOf, type StudioProductionView } from "./controller.ts";
@@ -52,7 +52,7 @@ import {
 } from "./stage-calls.ts";
 import { makerAvailability } from "./stage-executor.ts";
 import { effectiveStageDefinition, loadStudioStageRegistry, studioEvidenceStation, type StudioStageRegistry, type StudioStageScope } from "./stage-registry.ts";
-import { STUDIO_STAGE_MODULES } from "./stages/index.ts";
+import { studioStageModuleFor } from "./stages/modules.ts";
 import { readStudioStudyRouteHold } from "./study-request.ts";
 import { loadStudioTechniqueRegistry } from "./techniques.ts";
 import { readStudioTitle, STUDIO_COPY, STUDIO_NO_KEY_TEXT, StudioViewRefused, type StudioReads } from "./views.ts";
@@ -199,6 +199,13 @@ export interface StudioStageStatus {
   readonly line: string;
   readonly links: readonly StudioLineLink[];
   readonly engine: { readonly status: WorkflowStatus; readonly reason: StatusReasonCode | null; readonly missing: string | null } | null;
+}
+
+/** Scratch inputs alone cannot make the sound screening ready for a person. */
+export function studioSoundScreeningStatus(status: StudioStageStatus, medium: "picture" | "audio", stage: StageId, version: number | null): StudioStageStatus {
+  return medium === "audio" && stage === "screening" && version === null && status.word === "Waiting for you"
+    ? { ...status, stamp: "pending", word: "Not started", line: "Waiting for the listening rough.", links: [] }
+    : status;
 }
 /** Each line is a complete server-printed sentence, with amounts from studioMoney. */
 export interface StudioStageStarts {
@@ -427,6 +434,17 @@ interface StudioProjection {
   readonly stages: ReadonlyMap<StageId, StageProjection>;
 }
 
+/** Sound skips stages its medium does not need; picture retains the registry's exact sequence. */
+function nextStageId(projection: StudioProjection, stageId: StageId): StageId | undefined {
+  const order = projection.registry.inPhaseOrder;
+  const position = order.findIndex((item) => item.id === stageId);
+  for (let index = position + 1; index < order.length; index++) {
+    const candidate = order[index]!.id;
+    if (projection.scope.medium !== "audio" || projection.stages.get(candidate)?.notApplicable === null) return candidate;
+  }
+  return undefined;
+}
+
 // The workflow evaluator currently returns these strings, rather than reason codes.
 const ENGINE_REASON_CODES: Readonly<Record<string, StatusReasonCode>> = {
   "Gate evidence is missing": "evidence_missing",
@@ -612,7 +630,7 @@ async function projectOnce(rt: StudioRuntime, address: StudioAddress, person: St
   const relocationScope = scope.medium === "audio" ? scope : undefined;
   const projections = await Promise.all(registry.inPhaseOrder.map(async (base): Promise<StageProjection> => {
     const { definition, notApplicable } = effectiveStageDefinition(registry, base.id, scope);
-    const module = STUDIO_STAGE_MODULES[definition.id];
+    const module = studioStageModuleFor(definition.id, scope.medium);
     const [binding, decisionView] = await Promise.all([
       stageBindingFrom(db, address, source, definition, relocationScope),
       definition.decision !== null && module.decision !== undefined
@@ -645,7 +663,8 @@ async function projectOnce(rt: StudioRuntime, address: StudioAddress, person: St
     // Placed checks bind existing work but are not, by themselves, a stage's work to accept.
     const readinessBinding = binding.artifacts.length === 0 && binding.evidence.length > 0
       ? await stageBindingFrom(db, address, source, definition, relocationScope, false) : binding;
-    const status = studioStageStatusOf(definition, notApplicable, engine, current, readinessBinding, version, production, person, options.reads.agentGrants, options.timeZone, [], [], scope.medium);
+    const baseStatus = studioStageStatusOf(definition, notApplicable, engine, current, readinessBinding, version, production, person, options.reads.agentGrants, options.timeZone, [], [], scope.medium);
+    const status = studioSoundScreeningStatus(baseStatus, scope.medium, definition.id, version);
     return {
       definition, notApplicable, binding, artifacts, source: source.source, callsHead, watchCallsHead, calls,
       notesHead: selected === definition.id ? notesHead : null, notes, decisionStage, decisionView, current, engine, version, status
@@ -887,7 +906,7 @@ function requireStage(projection: StudioProjection, id: StageId): StageProjectio
 export async function readStudioStageCallView(rt: StudioRuntime, address: StudioAddress, person: StudioPerson,
   stageId: StageId, options: StudioStageViewOptions): Promise<StudioStageCallView> {
   if (loadStudioStageRegistry().byId[stageId] === undefined) throw new StudioViewRefused("not_found", "stage not found");
-  const needsReadiness = STUDIO_STAGE_MODULES[stageId].callReadiness !== undefined;
+  const needsReadiness = studioStageModuleFor(stageId, await productionMedium(rt.db, address)).callReadiness !== undefined;
   const hasMedia = "media" in rt && Boolean(rt.media);
   return withProjection(rt, address, person, options, stageId, needsReadiness || hasMedia, async (projection, normalizedOptions) => {
     const selected = requireStage(projection, stageId);
@@ -998,7 +1017,7 @@ function stageMadeOf(rt: StudioRuntime, address: StudioAddress, person: StudioPe
   if (selected.artifacts === null) throw new StateValueIntegrityError("stage artifacts were not read");
   const artifacts = selected.artifacts;
   const primary = artifacts.find((item) => item.revision.artifactId === selected.definition.artifacts.primary) ?? null;
-  const module = STUDIO_STAGE_MODULES[selected.definition.id];
+  const module = studioStageModuleFor(selected.definition.id, projection.scope.medium);
   const context = madeByOf(rt.db, person, selected.definition, artifacts, options.reads).then((maker) => ({
     rt, address, person, reads: options.reads,
     definition: selected.definition, artifacts, primary, madeBy: maker,
@@ -1013,7 +1032,7 @@ function stageMadeOf(rt: StudioRuntime, address: StudioAddress, person: StudioPe
 }
 
 async function noteViews(rt: StudioRuntime, address: StudioAddress, person: StudioPerson, reads: StudioReads,
-  stage: StageProjection, formatter: Intl.DateTimeFormat, made: Promise<StudioStageMade>,
+  stage: StageProjection, formatter: Intl.DateTimeFormat, made: Promise<StudioStageMade>, medium: StudioStageScope["medium"],
   allowTimelineSource?: StudioStageViewOptions["allowTimelineSource"]): Promise<StudioStageNote[]> {
   const notes = stage.notes, version = stage.version;
   const artifacts = stage.binding?.artifacts ?? [];
@@ -1058,7 +1077,7 @@ async function noteViews(rt: StudioRuntime, address: StudioAddress, person: Stud
     refs.push(image.ref);
     imageRefsByObject.set(image.objectId, refs);
   }
-  const hook = STUDIO_STAGE_MODULES[stage.definition.id].reviewSource;
+  const hook = studioStageModuleFor(stage.definition.id, medium).reviewSource;
   const versions = new Set<number>();
   if (notes.some(({ note }) => note.anchor?.kind === "timeline" && note.anchor.item !== null)) {
     if (version !== null) versions.add(version);
@@ -1137,9 +1156,7 @@ async function changeOf(rt: StudioRuntime, address: StudioAddress, stage: StageP
 async function callOf(rt: StudioRuntime, person: StudioPerson, projection: StudioProjection, stage: StageProjection,
   options: StudioStageViewOptions, formatter: Intl.DateTimeFormat): Promise<StudioStageCall> {
   const definition = stage.definition;
-  const order = projection.registry.inPhaseOrder;
-  const position = order.findIndex((item) => item.id === definition.id);
-  const nextId = order[position + 1]?.id;
+  const nextId = nextStageId(projection, definition.id);
   const next = nextId === undefined ? null : link(projection, nextId);
   if (stage.notApplicable !== null) {
     return {
@@ -1151,7 +1168,7 @@ async function callOf(rt: StudioRuntime, person: StudioPerson, projection: Studi
   const choicesOwed = stage.decisionStage && stage.decisionView?.ready === true && stage.decisionView.choices != null;
   if (stage.status.stamp === "waiting_human" || choicesOwed) {
     const notesOpen = stage.notes.some((note) => note.state === "open" || note.state === "sent");
-    const missingHandler = stage.decisionStage && STUDIO_STAGE_MODULES[definition.id].decision === undefined;
+    const missingHandler = stage.decisionStage && studioStageModuleFor(definition.id, projection.scope.medium).decision === undefined;
     const needsPasskey = !notesOpen && !missingHandler && stage.decisionStage && !options.hasPasskey;
     const why = notesOpen ? "Each open note needs an answer, or withdraw it, before you accept."
       : missingHandler ? "This call is not built yet."
@@ -1711,7 +1728,7 @@ async function viewOnce(rt: StudioRuntime, address: StudioAddress, person: Studi
   const measurements = selected.notApplicable !== null || module.measurements === undefined
     ? Promise.resolve([]) : context.then((ctx) => module.measurements!(ctx));
   const [notes, change, evidence, files, versions, ledger, initialMade, initialCall, extraMeasurements] = await Promise.all([
-    noteViews(rt, address, person, options.reads, selected, formatter, made, options.allowTimelineSource), changeOf(rt, address, selected, projection.placement),
+    noteViews(rt, address, person, options.reads, selected, formatter, made, projection.scope.medium, options.allowTimelineSource), changeOf(rt, address, selected, projection.placement),
     evidenceOf(rt.db, address, person, projection, selected, options.reads, formatter, projection.scope.medium === "audio" ? projection.scope : undefined, options.includeCandidate !== false), filesOf(rt.db, address, artifacts),
     versionsOf(rt.db, address, person, options.reads, primary, formatter), readStudioLedger(rt.db, address), made,
     callOf(rt, person, projection, selected, options, formatter), measurements,
@@ -1733,7 +1750,7 @@ async function viewOnce(rt: StudioRuntime, address: StudioAddress, person: Studi
       const sends = await readStageNoteSends(rt.db, address, sourceStage.definition.id, calls);
       const sourceNotes = noteStates(records.filter(({ note }) => note.target === undefined), sends).filter((entry) => entry.note.anchor?.kind === "timeline");
       const sourcePins = await noteViews(rt, address, person, options.reads, { ...sourceStage, notes: sourceNotes },
-        formatter, Promise.resolve(madeResult), options.allowTimelineSource);
+        formatter, Promise.resolve(madeResult), projection.scope.medium, options.allowTimelineSource);
       pins = [...sourcePins, ...pagePins];
       sourceFence = { stageId: sourceStage.definition.id, notesHead: studioDigest(notesHead), callsHead: studioDigest(callsHead), review };
     }
@@ -1756,9 +1773,13 @@ async function viewOnce(rt: StudioRuntime, address: StudioAddress, person: Studi
     const status = projection.stages.get(id)?.status;
     return status?.stamp === "passed" || status?.word === "Not needed";
   });
+  let stageWaitingLine = false;
   if (call.kind === "waiting" && madeResult.kind === "nothing" && inputsAccepted && module.waitingLine !== undefined) {
     const line = module.waitingLine(await context);
-    if (line !== null) call = { ...call, line };
+    if (line !== null) {
+      call = { ...call, line };
+      stageWaitingLine = true;
+    }
   }
   let makeRefused = false;
   if (call.kind === "waiting" && madeResult.kind === "nothing" && inputsAccepted && module.canMake !== undefined) {
@@ -1768,7 +1789,7 @@ async function viewOnce(rt: StudioRuntime, address: StudioAddress, person: Studi
       makeRefused = true;
     }
   }
-  if (!makeRefused && call.kind === "waiting" && selected.status.word === "Not started") {
+  if (!makeRefused && !stageWaitingLine && call.kind === "waiting" && selected.status.word === "Not started") {
     const override = module.makerAvailability === undefined ? null : await module.makerAvailability(await context);
     if (override === "not_built") {
       call = { ...call, line: "The studio cannot make this stage yet." };
@@ -1784,6 +1805,7 @@ async function viewOnce(rt: StudioRuntime, address: StudioAddress, person: Studi
       } else if (override === null && selected.definition.maker.kind === "agent" && options.includeCandidate !== false) {
         const available = await agentWorkAvailability(rt, address, stageId, "make", {
           taskFor: (id) => loadStudioAgentTasks()[id],
+          medium: projection.scope.medium,
         });
         if (available.state !== "ready") call = { ...call, line: available.line, links: available.links };
       } else if (override === null) {
@@ -1796,8 +1818,7 @@ async function viewOnce(rt: StudioRuntime, address: StudioAddress, person: Studi
   const phaseIndex = projection.registry.frame.phases.findIndex((phase) => phase.stages.includes(stageId));
   const phase = projection.registry.frame.phases[phaseIndex];
   if (phase === undefined) throw new StateValueIntegrityError("the stage has no phase");
-  const position = projection.registry.inPhaseOrder.findIndex((stage) => stage.id === stageId);
-  const nextId = projection.registry.inPhaseOrder[position + 1]?.id;
+  const nextId = nextStageId(projection, stageId);
   const inputs = selected.definition.inputs[0] === "*" ? "every" as const
     : selected.definition.inputs.filter((id): id is StageId => id !== "*").map((id) => statusLink(projection, id));
   const feeds = projection.registry.inPhaseOrder.filter((stage) => stage.id !== stageId
@@ -1821,7 +1842,7 @@ async function viewOnce(rt: StudioRuntime, address: StudioAddress, person: Studi
       const candidate = candidateView.candidate;
       const shared = {
         candidateId: candidate.candidateId, viewDigest: candidateView.viewDigest, targetDigest: candidateView.targetDigest,
-        notes: await noteViews(rt, address, person, options.reads, { ...selected, notes: candidateView.notes, version: null }, formatter, made, options.allowTimelineSource),
+        notes: await noteViews(rt, address, person, options.reads, { ...selected, notes: candidateView.notes, version: null }, formatter, made, projection.scope.medium, options.allowTimelineSource),
         role: candidate.role, roleLabel: STUDIO_AGENT_ROLES[candidate.role].label,
         executor: candidate.executor, createdAt: candidate.createdAt, answers: candidate.answers,
         expectedEffects: candidate.expectedEffects, goesOutOfDate: candidate.preview.goesOutOfDate,
@@ -1857,6 +1878,7 @@ async function viewOnce(rt: StudioRuntime, address: StudioAddress, person: Studi
     if (pending !== undefined && agent.candidate?.state !== "current") {
       const availability = await agentWorkAvailability(rt, address, stageId, pending.kind, {
         taskFor: (id) => loadStudioAgentTasks()[id],
+        medium: projection.scope.medium,
       });
       const active = pending.state === "running";
       const line = active ? (pending.executor === "assistant"

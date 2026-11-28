@@ -1,10 +1,11 @@
-import { creativeStationSchema, type ArtifactRef, type Principal } from "../../../../core/src/studio/common.ts";
+import { creativeStationSchema, type ArtifactRef, type Principal, type StudioMedium } from "../../../../core/src/studio/common.ts";
 import { validateStageNoteAnswer, validateStageNoteWithdrawal, type StageNoteAnchor } from "../../../../core/src/studio/stage-note.ts";
 import type { StateTransaction } from "../production-state.ts";
 import { assertStateMutationBudget, StateValueIntegrityError } from "../state-values.ts";
 import { assertStudioAccessCurrent, StudioAccessRefused, type StudioAccess } from "./access.ts";
 import { isStudioMediaAnchor } from "./anchors.ts";
 import { readStageAgentState, studioCandidateTargetDigest } from "./agent-records.ts";
+import { readStudioCommission } from "./commission-store.ts";
 import { studioArtifactPointerPath, studioDigest, type StudioPerson, type StudioRuntime } from "./contract.ts";
 import type { StudioReader } from "./controller-core.ts";
 import { studioReviewMediaFrom, studioViewingDigests } from "./review-media.ts";
@@ -17,7 +18,8 @@ import {
   stageCallFence, studioStageNoteAnswerPath, studioStageNotesHeadPath, studioStageNoteWithdrawalPath,
   type StageId, type StudioStageCallView,
 } from "./stage-calls.ts";
-import { loadStudioStageRegistry } from "./stage-registry.ts";
+import { studioShownDocumentAllowed } from "./shown-documents.ts";
+import { effectiveStageDefinition, loadStudioStageRegistry } from "./stage-registry.ts";
 import { studioDayMonth, type StageLink, type StudioStageNote, type StudioStageViewOptions } from "./stage-view.ts";
 import type { StudioReads } from "./views.ts";
 
@@ -40,17 +42,20 @@ export class StudioReviewRefused extends Error {
 const NOTE_ID = /^note_[A-Za-z0-9_-]{1,123}$/;
 
 /** The only shown references are those on a current review the member's role can see. */
-function shownDocuments(access: StudioAccess, review: StudioReviewState): readonly ArtifactRef[] {
+function shownDocuments(access: StudioAccess, review: StudioReviewState, medium: StudioMedium): readonly ArtifactRef[] {
   if (access.viewer.kind === "owner" || access.viewer.role === "delegate") return [];
   const role = access.viewer.role;
   const registry = loadStudioStageRegistry();
-  const direct = studioVisibleStages(registry, access.viewer, []);
-  const humans = new Set(registry.inPhaseOrder.flatMap((stage) =>
-    direct.has(stage.id) && stage.decision !== null ? [stage.decision.humanStage] : []));
+  const direct = studioVisibleStages(registry, access.viewer, [], medium);
+  const humans = new Set(registry.inPhaseOrder.flatMap((stage) => {
+    const definition = medium === "audio" ? effectiveStageDefinition(registry, stage.id, { medium, form: null, story: null }).definition : stage;
+    return direct.has(stage.id) && definition.decision !== null ? [definition.decision.humanStage] : [];
+  }));
   const current = new Set(Object.values(review.head?.current ?? {}));
   return review.versions.filter((record) => current.has(record.version.version) && humans.has(record.version.stage)
     && studioReviewVersionEligible(record.version, role, access.person.accountId))
-    .flatMap((record) => record.version.workingDocumentsShown);
+    .flatMap((record) => record.version.workingDocumentsShown.filter((ref) =>
+      medium !== "audio" || studioShownDocumentAllowed(record.version.stage, ref.artifactId)));
 }
 
 /** The same scope check runs on the writer's transaction snapshot. */
@@ -58,8 +63,9 @@ export async function assertStudioNoteStageAccess(reader: StudioReader, access: 
   await assertStudioAccessCurrent(reader, access);
   if (!creativeStationSchema.safeParse(stageId).success) throw new StudioAccessRefused();
   if (access.viewer.kind === "owner" || access.viewer.role === "delegate") return;
-  const review = await loadStudioReviewState(reader, access.address);
-  const visible = studioVisibleStages(loadStudioStageRegistry(), access.viewer, shownDocuments(access, review));
+  const [review, commission] = await Promise.all([loadStudioReviewState(reader, access.address), readStudioCommission(reader, access.address)]);
+  const medium = commission?.medium ?? "picture";
+  const visible = studioVisibleStages(loadStudioStageRegistry(), access.viewer, shownDocuments(access, review, medium), medium);
   if (!visible.has(stageId)) throw new StudioAccessRefused();
 }
 
@@ -168,10 +174,12 @@ export async function readStudioNotesCalls(rt: StudioRuntime, access: StudioAcce
   const registry = loadStudioStageRegistry();
   const snapshot = await rt.db.transaction(async (tx) => {
     await assertStudioAccessCurrent(tx, access);
-    const review = await loadStudioReviewState(tx, access.address);
-    const visible = studioVisibleStages(registry, access.viewer, shownDocuments(access, review));
+    const [review, commission] = await Promise.all([loadStudioReviewState(tx, access.address), readStudioCommission(tx, access.address)]);
+    const medium = commission?.medium ?? "picture";
+    const visible = studioVisibleStages(registry, access.viewer, shownDocuments(access, review, medium), medium);
     const stages = registry.inPhaseOrder.filter((stage) => visible.has(stage.id)
-      && !(access.viewer.kind === "member" && access.viewer.role === "screener" && stage.id !== "screening"));
+      && !(access.viewer.kind === "member" && access.viewer.role === "screener" && stage.id !== "screening"))
+      .map((stage) => medium === "audio" ? effectiveStageDefinition(registry, stage.id, { medium, form: null, story: null }).definition : stage);
     const records = await Promise.all(stages.map(async (stage) => {
       const [notesHead, callsHead] = await Promise.all([readStageNotesHead(tx, access.address, stage.id), readStageCallsHead(tx, access.address, stage.id)]);
       const calls = await readStageCalls(tx, access.address, stage.id, callsHead);

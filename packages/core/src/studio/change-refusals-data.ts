@@ -38,6 +38,10 @@ export const CHANGE_REFUSALS: Record<RefusalCode, ChangeRefusalRow> = {
         "layer": "server",
         "rule": "every path is inside the station's editable field paths",
         "serverValidation": 3
+      },
+      {
+        "layer": "server",
+        "rule": "an audio relation joins neighbouring recordings in recording-plan order, and recording identities cannot be changed"
       }
     ]
   },

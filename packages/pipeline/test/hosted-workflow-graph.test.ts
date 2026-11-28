@@ -48,6 +48,55 @@ function fixture(): WorkflowGraphInput {
   return { productionId: "production", pipeline, run, units, evidence, policies, humanAuthority: { production: { id: "production", revision: 2, ownerId: "owner" }, reviews } };
 }
 
+function audioFixture(): WorkflowGraphInput {
+  const loaded = loadPipeline(resolve(import.meta.dir, "../../../factories/audio"));
+  if (!loaded.ok) throw new Error(JSON.stringify(loaded.problems));
+  const audio = loaded.spec;
+  const units: WorkflowUnitInput[] = [];
+  const evidence: WorkflowEvidence[] = [];
+  const policies: GatePolicy[] = [];
+  const reviews: WorkflowHumanReview[] = [];
+  const specified: GatePolicy[] = [
+    { station: "intent", gate: "plan", authorities: ["instrument", "agent"] },
+    { station: "intent", gate: "greenlight", authorities: ["human"], humanStageId: "plan", minimumHumanApprovals: 1 },
+    { station: "intent", gate: "animatic", authorities: ["instrument"] },
+    { station: "intent", gate: "screening", authorities: ["instrument", "human"], humanStageId: "screening", minimumHumanApprovals: 1 },
+    { station: "produce", gate: "cut_lock", authorities: ["instrument", "human"], humanStageId: "cut", minimumHumanApprovals: 1 },
+    { station: "deliver", gate: "package", authorities: ["instrument", "human"], humanStageId: "package", minimumHumanApprovals: 1 },
+  ];
+  const stations = audio.stations.map((station) => {
+    const groups = station.slug === "produce"
+      ? [{ id: "produce-unit", gates: station.gates.filter((gate) => gate !== "cut_lock") }, { id: "cut", gates: ["cut_lock"] }]
+      : [{ id: `${station.slug}-unit`, gates: station.gates }];
+    const runUnits = groups.map(({ id, gates }) => {
+      units.push({ station: station.slug, unitId: id, dependsOn: [], status: "passed", bindings: Object.fromEntries(gates.map((gate) => [gate, binding])) });
+      for (const gate of gates) {
+        const policy = specified.find((item) => item.station === station.slug && item.gate === gate)
+          ?? { station: station.slug, gate, authorities: ["instrument"] as const };
+        policies.push(policy);
+        for (const authority of policy.authorities) {
+          const record: WorkflowEvidence = { station: station.slug, unitId: id, gate, binding, evidenceId: `${id}-${gate}-${authority}`, instrumentAvailable: true, result: "pass", authority };
+          if (authority === "human") {
+            const reviewBinding: HumanReviewBinding = { stageId: policy.humanStageId!, artifactDigest: binding.artifactDigest, inputDigest: binding.inputDigest, rubricDigest: binding.rubricDigest, configDigest: binding.configDigest, eligibleReviewers: ["reviewer"], ownerId: "owner", policyVersion: "policy-1" };
+            reviews.push({ station: station.slug, unitId: id, gate, binding: reviewBinding, productionId: "production", productionRevision: 1, reviewVersion: "1", currentReviewVersion: "1" });
+            evidence.push({ ...record, reviewerId: "reviewer", policyVersion: "policy-1", productionId: "production", productionRevision: 1, reviewVersion: "1" });
+          } else {
+            evidence.push(record);
+          }
+        }
+      }
+      return { id, outputs: [station.lockedArtifact], requiredGates: gates, beats: (["make", "challenge", "resolve"] as const).map((kind) => ({ kind, worker: "worker", note: "done", at: "now" })), gates: Object.fromEntries(gates.map((gate) => [gate, { status: "pass" as const, detail: "verified" }])) };
+    });
+    return { slug: station.slug, status: "locked" as const, lockedAt: "now", units: runUnits };
+  });
+  const run: BacklotRunState = { schemaVersion: 1, id: "audio-run", pipelineId: audio.id, status: "completed", activeStationIndex: 2, stations, createdAt: "now", updatedAt: "now" };
+  return { productionId: "production", pipeline: audio, run, units, evidence, policies, humanAuthority: { production: { id: "production", revision: 2, ownerId: "owner" }, reviews } };
+}
+
+function audioGate(input: WorkflowGraphInput, station: number, unitId: string, id: string) {
+  return evaluateWorkflowGraph(input).stations[station]!.units.find((unit) => unit.id === unitId)!.gates.find((item) => item.id === id)!;
+}
+
 function gate(input: WorkflowGraphInput, station: number, id: string) {
   return evaluateWorkflowGraph(input).stations[station]!.units[0]!.gates.find((item) => item.id === id)!;
 }
@@ -97,6 +146,68 @@ describe("factory workflow graph", () => {
     expect(gate({ ...input, evidence: [...withoutHuman, { ...withoutHuman.find((e) => e.gate === "greenlight")!, authority: "agent" }] }, 0, "greenlight").status).toBe("waiting_human");
     expect(gate({ ...input, evidence: input.evidence.map((e) => e.gate === "greenlight" && e.authority === "human" ? { ...e, reviewerId: "stranger" } : e) }, 0, "greenlight").status).toBe("waiting_human");
     expect(gate({ ...input, evidence: input.evidence.map((e) => e.gate === "greenlight" && e.authority === "human" ? { ...e, reviewVersion: "old" } : e) }, 0, "greenlight").status).toBe("waiting_human");
+  });
+
+  test("passes an audio greenlight approved at the recording plan", () => {
+    const input = audioFixture();
+    expect(input.run.pipelineId).toBe("audio");
+    expect(input.run.stations[0]!.units[0]!.requiredGates).toEqual(["plan", "greenlight", "animatic", "screening"]);
+    expect(audioGate(input, 0, "intent-unit", "greenlight").status).toBe("passed");
+    const graph = evaluateWorkflowGraph(input);
+    expect(graph.stations.map((station) => station.status)).toEqual(["passed", "passed", "passed"]);
+    expect(graph.status).toBe("passed");
+  });
+
+  test("refuses an audio greenlight approved at the board", () => {
+    const input = audioFixture();
+    const policies = input.policies.map((policy) => policy.station === "intent" && policy.gate === "greenlight" ? { ...policy, humanStageId: "board" } : policy);
+    const humanAuthority = { ...input.humanAuthority!, reviews: input.humanAuthority!.reviews.map((review) => review.station === "intent" && review.gate === "greenlight" ? { ...review, binding: { ...review.binding, stageId: "board" } } : review) };
+    expect(audioGate({ ...input, policies, humanAuthority }, 0, "intent-unit", "greenlight")).toMatchObject({
+      status: "held",
+      reason: "Audio factory human or instrument authority policy is incomplete",
+    });
+  });
+
+  test("audio plan and animatic use their non-human authorities", () => {
+    const input = audioFixture();
+    const plan = input.policies.find((policy) => policy.station === "intent" && policy.gate === "plan")!;
+    const animatic = input.policies.find((policy) => policy.station === "intent" && policy.gate === "animatic")!;
+    expect(plan.authorities).toEqual(["instrument", "agent"]);
+    expect(animatic.authorities).toEqual(["instrument"]);
+    expect(plan.humanStageId).toBeUndefined();
+    expect(animatic.humanStageId).toBeUndefined();
+    expect(audioGate(input, 0, "intent-unit", "plan").status).toBe("passed");
+    expect(audioGate(input, 0, "intent-unit", "animatic").status).toBe("passed");
+    const withoutPlanAgent = input.evidence.filter((record) => !(record.gate === "plan" && record.authority === "agent"));
+    expect(audioGate({ ...input, evidence: withoutPlanAgent }, 0, "intent-unit", "plan").status).toBe("waiting_agent");
+    const withoutPlanInstrument = input.evidence.filter((record) => !(record.gate === "plan" && record.authority === "instrument"));
+    expect(audioGate({ ...input, evidence: withoutPlanInstrument }, 0, "intent-unit", "plan").status).toBe("held");
+    const withoutAnimaticInstrument = input.evidence.filter((record) => !(record.gate === "animatic" && record.authority === "instrument"));
+    expect(audioGate({ ...input, evidence: withoutAnimaticInstrument }, 0, "intent-unit", "animatic").status).toBe("held");
+  });
+
+  test("audio human gates require their designated stages and authorities", () => {
+    const input = audioFixture();
+    const cases = [
+      { station: "intent", index: 0, unit: "intent-unit", gate: "greenlight", stage: "plan", wrong: "screening", instrument: false },
+      { station: "intent", index: 0, unit: "intent-unit", gate: "screening", stage: "screening", wrong: "plan", instrument: true },
+      { station: "produce", index: 1, unit: "cut", gate: "cut_lock", stage: "cut", wrong: "plan", instrument: true },
+      { station: "deliver", index: 2, unit: "deliver-unit", gate: "package", stage: "package", wrong: "plan", instrument: true },
+    ] as const;
+    for (const item of cases) {
+      const policy = input.policies.find((entry) => entry.station === item.station && entry.gate === item.gate)!;
+      expect(policy.humanStageId).toBe(item.stage);
+      expect(audioGate(input, item.index, item.unit, item.gate).status).toBe("passed");
+      const policies = input.policies.map((entry) => entry === policy ? { ...entry, humanStageId: item.wrong } : entry);
+      const humanAuthority = { ...input.humanAuthority!, reviews: input.humanAuthority!.reviews.map((review) => review.station === item.station && review.gate === item.gate ? { ...review, binding: { ...review.binding, stageId: item.wrong } } : review) };
+      expect(audioGate({ ...input, policies, humanAuthority }, item.index, item.unit, item.gate)).toMatchObject({ status: "held", reason: "Audio factory human or instrument authority policy is incomplete" });
+      const withoutHuman = input.policies.map((entry) => entry === policy ? { ...entry, authorities: ["instrument" as const] } : entry);
+      expect(audioGate({ ...input, policies: withoutHuman }, item.index, item.unit, item.gate)).toMatchObject({ status: "held", reason: "Audio factory human or instrument authority policy is incomplete" });
+      if (item.instrument) {
+        const withoutInstrument = input.policies.map((entry) => entry === policy ? { ...entry, authorities: ["human" as const] } : entry);
+        expect(audioGate({ ...input, policies: withoutInstrument }, item.index, item.unit, item.gate)).toMatchObject({ status: "held", reason: "Audio factory human or instrument authority policy is incomplete" });
+      }
+    }
   });
 
   test("changed artifact invalidates its dependents but preserves an unaffected sibling", () => {

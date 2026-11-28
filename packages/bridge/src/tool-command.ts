@@ -8,6 +8,7 @@ import { validateStudioToolCommandReferences, type StudioToolCommand } from "../
 import { studioProductionGraphInputs } from "../../pipeline/src/hosted/studio/l-prod-graphs.ts";
 import { isSafeStudioCommandText, studioMediaInputOptions, studioRepeatedInput, studioRepeatedInputName, studioToolArgvTemplate, studioToolInputCoder, studioToolOutputSuffix, validateStudioCommandSafety, type StudioToolRegistry } from "../../pipeline/src/hosted/studio/tools.ts";
 import { validateContainer } from "./inspection/container.ts";
+import { reviewAudioConcatGraph } from "./review-profile.ts";
 import { assertSafeSvgMark, SVG_MARK_LIMIT } from "./svg-mark.ts";
 
 export interface StudioCommandWorkspace {
@@ -36,6 +37,11 @@ const PRODUCTION_GRAPHS: Readonly<Record<string, true>> = {
   "loop-palindrome": true, "loop-seam": true, "audio-envelope": true, "still-hold": true, "source-conform": true,
 };
 function safeFilter(command: string, name: string, value: string): boolean {
+  if (command === "review-audio-concat") {
+    const match = /concat=n=([1-9]\d*):v=0:a=1\[out\]$/.exec(value);
+    const count = match ? Number(match[1]) : 0;
+    return name === "graph" && count >= 2 && count <= 500 && value === reviewAudioConcatGraph(count);
+  }
   if (Object.hasOwn(PRODUCTION_GRAPHS, command)) return name === "graph" && studioProductionGraphInputs(command, value) !== null;
   if (command === "review-picture" || command === "review-picture-short" || command === "review-window" || command === "review-window-short") {
     if (name === "picture-filter") {
@@ -175,7 +181,7 @@ async function verifiedRepeatedInput(name: string, directory: string, workspace:
     const mediaType = item.mediaType;
     studioMediaInputOptions(command, "input", mediaType);
     const path = await verifiedFile(item, directory);
-    const expected = studioRepeatedInputName(name, index);
+    const expected = studioRepeatedInputName(name, index, profile.max - 1);
     if (basename(path) !== expected || relative(directory, path) !== expected) throw new Error("input sequence is not the bound set");
     await validateMediaContent(path, mediaType!);
     files.push({ path, mediaType: mediaType! });
@@ -236,7 +242,7 @@ export async function buildToolCommand(registry: StudioToolRegistry, toolId: str
     const value = params[name];
     if (rule.kind === "number") {
       if (typeof value !== "number" || !Number.isFinite(value) || (rule.min !== null && value < rule.min) || (rule.max !== null && value > rule.max)) throw new Error(`invalid number: ${name}`);
-    } else if (typeof value !== "string" || value.length === 0 || value.length > 4096 || /[\x00-\x1f\x7f]/.test(value)) throw new Error(`invalid parameter: ${name}`);
+    } else if (typeof value !== "string" || value.length === 0 || value.length > (commandId === "review-audio-concat" && name === "graph" ? 65536 : 4096) || /[\x00-\x1f\x7f]/.test(value)) throw new Error(`invalid parameter: ${name}`);
     const text = String(value);
     if (rule.pattern !== null && !new RegExp(`^(?:${rule.pattern})$`).test(text)) throw new Error(`parameter does not match its pattern: ${name}`);
     if (rule.kind === "input") {
@@ -274,9 +280,9 @@ export async function buildToolCommand(registry: StudioToolRegistry, toolId: str
       values[name] = text;
     }
   }
-  if ((commandId === "review-picture-short" || commandId === "review-window-short" || commandId === "review-window") &&
+  if ((commandId === "review-picture-short" || commandId === "review-window-short" || commandId === "review-window" || commandId === "review-audio-window") &&
     (typeof params.duration !== "string" || Number(params.duration) <= 0 || Number(params.duration) > 216000)) throw new Error("invalid review duration");
-  if ((commandId === "review-window-short" || commandId === "review-window") &&
+  if ((commandId === "review-window-short" || commandId === "review-window" || commandId === "review-audio-window") &&
     (typeof params.start !== "string" || Number(params.start) > 216000)) throw new Error("invalid review start");
   if (toolId === "ffmpeg" && commandId === "speed") {
     const video = values["video-filter"], audio = values["audio-filter"];
@@ -287,6 +293,7 @@ export async function buildToolCommand(registry: StudioToolRegistry, toolId: str
     studioProductionGraphInputs(commandId, values.graph ?? "") !== (studioRepeatedInput(command) ? repeatedFiles.length : 1)) {
     throw new Error("unsafe filter parameter: graph");
   }
+  if (commandId === "review-audio-concat" && values.graph !== reviewAudioConcatGraph(repeatedFiles.length)) throw new Error("sound part graph does not match its inputs");
   const argv = studioToolArgvTemplate(command, mediaTypes, typeof params.format === "string" ? params.format : undefined)
     .map((part) => typeof part === "string" ? part : part.file === undefined ? values[part.param]! : repeatedFiles[part.file]!.path);
   return { command, argv, outputs };

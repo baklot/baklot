@@ -12,6 +12,7 @@ import { hostedActionPath, StateConflict, type Action, type Json } from "../prod
 import { canonicalStateJson, loadJsonValue, StateValueIntegrityError } from "../state-values.ts";
 import { readAgentWork, readAgentWorkIndex, agentCandidateHeadPath, agentCandidatePath } from "./agent-records.ts";
 import { loadStudioAgentTasks } from "./agent-instructions.ts";
+import { studioAgentTaskForMedium } from "../../../../core/src/studio/agent-task.ts";
 import type { StudioAgentRunnerLease } from "./agent-ports.ts";
 import type { StudioAgentWorkPorts } from "./agent-work.ts";
 import type { StudioStageDefinition } from "../../../../core/src/studio/stage.ts";
@@ -31,7 +32,7 @@ import { HUMAN_CURRENCY_KEYS } from "./review.ts";
 import { loadStudioReviewItems, readStudioReviewSound, studioReviewMediaFor } from "./review-media.ts";
 import { loadStageBindingSource, readStageCalls, stageBindingFrom, stageCallState, readStageNotes, readStageSourceFence, type StudioStageBinding, type StudioStageBindingSource, type StudioStageSourceFence } from "./stage-calls.ts";
 import { effectiveStageDefinition, loadStudioStageRegistry, studioEvidenceStation, studioStageNotApplicable, type StudioStageRegistry, type StudioStageScope } from "./stage-registry.ts";
-import { STUDIO_STAGE_MODULES } from "./stages/index.ts";
+import { studioStageModuleFor } from "./stages/modules.ts";
 
 export type StudioAgentContextPart = StudioModelPart;
 export type StudioAgentContextResult =
@@ -307,11 +308,13 @@ export async function assembleAgentContext(rt: StudioRuntime, address: StudioAdd
   const definition = (id: CreativeStation) => effectiveStageDefinition(registry, id, scope).definition;
   const stage = definition(work.stageId);
   const tasks = loadStudioAgentTasks();
-  const isRead = work.kind === "read" || (work.kind === "make" && tasks[work.stageId].make?.returns === "read");
+  const task = studioAgentTaskForMedium(tasks[work.stageId], scope.medium);
+  const revisionTask = studioAgentTaskForMedium(tasks[work.notesStageId ?? work.stageId], scope.medium);
+  const isRead = work.kind === "read" || (work.kind === "make" && task.make?.returns === "read");
   if (isRead && work.subject === null) fail("read has no bound subject");
-  const readTask = tasks[work.stageId].reads.find((read) => read.role === work.role);
+  const readTask = task.reads.find((read) => read.role === work.role);
   const mediaKind = work.kind === "read" ? readTask?.medium : undefined;
-  const targets = tasks[work.stageId].make?.targets ?? stage.artifacts.patterns;
+  const targets = task.make?.targets ?? stage.artifacts.patterns;
   const items: Item[] = [];
   const add = (kind: string, id: string, value: Json, digest = studioDigest(value)) => { items.push({ kind, id, digest, value }); };
   const sourceDigests = new Map<string, string>();
@@ -342,7 +345,7 @@ export async function assembleAgentContext(rt: StudioRuntime, address: StudioAdd
   for (const target of targets) {
     // Media reads use bound renditions, not schemas from an unbuilt authoring task.
     if (isRead && mediaKind !== undefined && mediaKind !== "text") continue;
-    if (tasks[work.stageId].make?.returns !== "document" && (work.kind !== "revise" || tasks[work.notesStageId ?? work.stageId].revise?.returns !== "document")) continue;
+    if (task.make?.returns !== "document" && (work.kind !== "revise" || revisionTask.revise?.returns !== "document")) continue;
     const type = typeOfId(target);
     if (types.has(type)) continue;
     types.add(type);
@@ -488,7 +491,7 @@ export async function assembleAgentContext(rt: StudioRuntime, address: StudioAdd
     const identity = studioUnitOf(unit.id);
     if (identity !== null && allowedKinds.has(identity.kind)) units.set(unit.id, studioDigest(unit));
   }
-  if (work.kind === "revise" && tasks[work.notesStageId ?? work.stageId].revise?.returns === "generation_request") {
+  if (work.kind === "revise" && revisionTask.revise?.returns === "generation_request") {
     for (const [id, digest] of units) add("unit", id, { id }, digest);
   }
 
@@ -714,7 +717,7 @@ export async function assembleAgentContext(rt: StudioRuntime, address: StudioAdd
   }
 
   await guardMedia();
-  const extra = await STUDIO_STAGE_MODULES[work.stageId].agentContext?.(rt, address, work);
+  const extra = await studioStageModuleFor(work.stageId, scope.medium).agentContext?.(rt, address, work);
   if (extra !== null && extra !== undefined) add("input", extra.kind, materialValue(extra.value));
   if (isRead && !items.some((item) => isStudioAgentReadMaterialKind(item.kind))) fail("read subject material is unavailable");
   const manifest = items.map(({ kind, id, digest }) => ({ kind, id, digest }));

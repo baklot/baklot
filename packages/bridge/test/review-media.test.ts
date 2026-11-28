@@ -8,10 +8,11 @@ import { connect, createServer, type ClientHttp2Session } from "node:http2";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { FileSystemArtifactStore } from "../../core/src/store.ts";
+import { studioReviewPartsDigest } from "../../core/src/studio/review-media.ts";
 import type { ArtifactDigest } from "../../core/src/domain.ts";
 import { IsolatedMediaClient, isolatedStudioMediaProbe } from "../src/isolated-media.ts";
 import { localInspectionRunner, localStudioMediaProbe } from "../src/local-inspection.ts";
-import { ReviewMediaError, runReviewMedia, type ReviewMediaOutcome } from "../src/inspection/review-media.ts";
+import { ReviewMediaError, runReviewMedia, runReviewMediaParts, type ReviewMediaOutcome } from "../src/inspection/review-media.ts";
 import { isServerHttp2Stream } from "../inspection-worker/server.ts";
 import { REVIEW_MEDIA_TIMEOUT_MS } from "../src/sandbox-launch.ts";
 import { MEDIA_PROBE_TIMEOUT_MS, reviewPictureArgs, reviewWindowArgs } from "../src/review-profile.ts";
@@ -331,8 +332,10 @@ describe("review media decoder", () => {
     expect(audioPeak(decodedAudio(source), 0, 4800)).toBeGreaterThan(0.05);
     const store = new FileSystemArtifactStore(dir), input = await store.put(source, "video/mp4");
     const client = new IsolatedMediaClient(store, { localRunner: localInspectionRunner() });
-    const result = await client.reviewMedia({ sourceDigest: input.digest, programMediaType: "video/mp4", rate,
-     windows: [{ start: 0, duration: 1 }, { start: 15, duration: 1 }, { start: 29, duration: 1 }] }, store);
+    const result = await client.reviewMedia({
+     sourceDigest: input.digest, programMediaType: "video/mp4", rate,
+     windows: [{ start: 0, duration: 1 }, { start: 15, duration: 1 }, { start: 29, duration: 1 }]
+    }, store);
     expect(result.windows.length).toBe(3);
     for (const window of result.windows) {
      const stored = await store.get(window.digest as ArtifactDigest);
@@ -436,6 +439,92 @@ describe("review media decoder", () => {
    expect(REVIEW_MEDIA_TIMEOUT_MS).toBe(1_800_000);
   } finally { await rm(dir, { recursive: true, force: true }); }
  }, 180_000);
+ it("cuts a sound window with no picture and keeps the requested audio interval", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "review-audio-window-"));
+  try {
+   const audio = join(dir, "sound.wav");
+   command("ffmpeg", ["-nostdin", "-y", "-v", "error", "-f", "lavfi", "-i", "sine=frequency=440:sample_rate=48000:duration=4", "-c:a", "pcm_s16le", audio]);
+   const store = new FileSystemArtifactStore(dir), stored = await store.put(audio, "audio/wav");
+   const client = new IsolatedMediaClient(store, { localRunner: localInspectionRunner() });
+   const outcome = await client.reviewMedia({ sourceDigest: stored.digest, programMediaType: "audio/wav", rate: 25, windows: [{ start: 25, duration: 50 }] }, store);
+   expect(outcome.windows).toHaveLength(1);
+   expect(outcome.windows[0]).toMatchObject({ start: 25, duration: 50 });
+   const window = await store.get(outcome.windows[0]!.digest as ArtifactDigest);
+   if (!window) throw new Error("Sound window missing");
+   const result = JSON.parse(command("ffprobe", ["-v", "error", "-show_entries", "stream=codec_type,sample_rate,channels:format=duration", "-of", "json", window.path]).toString("utf8")) as { streams: { codec_type: string; sample_rate: string; channels: number }[]; format: { duration: string } };
+   expect(result.streams).toEqual([{ codec_type: "audio", sample_rate: "48000", channels: 2 }]);
+   expect(Number(result.format.duration)).toBeCloseTo(2, 1);
+  } finally { await rm(dir, { recursive: true, force: true }); }
+ }, 180_000);
+ it("concatenates sound parts in order, resamples them and makes a sound window", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "review-parts-"));
+  try {
+   const one = join(dir, "one.wav"), two = join(dir, "two.mp3");
+   command("ffmpeg", ["-nostdin", "-y", "-v", "error", "-f", "lavfi", "-i", "sine=frequency=440:sample_rate=44100:duration=2", "-c:a", "pcm_s16le", one]);
+   command("ffmpeg", ["-nostdin", "-y", "-v", "error", "-f", "lavfi", "-i", "sine=frequency=880:sample_rate=32000:duration=2", "-c:a", "libmp3lame", two]);
+   const store = new FileSystemArtifactStore(dir), a = await store.put(one, "audio/wav"), b = await store.put(two, "audio/mpeg");
+   const parts = [{ digest: a.digest, mediaType: a.mediaType }, { digest: b.digest, mediaType: b.mediaType }];
+   const client = new IsolatedMediaClient(store, { localRunner: localInspectionRunner() });
+   const outcome = await client.reviewMedia({ sourceDigest: studioReviewPartsDigest(parts) as ArtifactDigest, programMediaType: "audio/mp4", rate: 25, windows: [{ start: 40, duration: 20 }], parts }, store);
+   expect(outcome.probe.durationSeconds).toBeCloseTo(4, 1);
+   expect(outcome.probe.rate).toBe(25);
+   expect(outcome.windows).toHaveLength(1);
+   const copy = await store.get(outcome.copy.digest as ArtifactDigest);
+   if (!copy) throw new Error("Review copy missing");
+   const samples = decodedAudio(copy.path);
+   const crossings = (start: number) => {
+    let count = 0;
+    for (let i = start + 1; i < start + 24000; i++) if (samples[i - 1]! <= 0 && samples[i]! > 0) count++;
+    return count;
+   };
+   expect(crossings(24000)).toBeGreaterThan(200);
+   expect(crossings(120000)).toBeGreaterThan(crossings(24000) * 1.8);
+  } finally { await rm(dir, { recursive: true, force: true }); }
+ }, 180_000);
+ it("stages repeated source parts as distinct files before checking the tool workspace", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "review-parts-inodes-"));
+  try {
+   const source = join(dir, "source.wav");
+   command("ffmpeg", ["-nostdin", "-y", "-v", "error", "-f", "lavfi", "-i", "sine=frequency=440:sample_rate=48000:duration=0.1", "-c:a", "pcm_s16le", source]);
+   const sourceDigest = digest(await readFile(source));
+   const parts = [{ digest: sourceDigest, mediaType: "audio/wav" }, { digest: sourceDigest, mediaType: "audio/wav" }];
+   const request = { sourceDigest: studioReviewPartsDigest(parts), programMediaType: "audio/mp4" as const, rate: 25, windows: [], parts };
+   await runReviewMediaParts(dir, request, new Map([[sourceDigest, source]]));
+   const original = await stat(source);
+   for (const name of ["part-0.audio", "part-1.audio"]) {
+    expect((await stat(join(dir, "concat-0-0", name))).ino).not.toBe(original.ino);
+   }
+  } finally { await rm(dir, { recursive: true, force: true }); }
+ }, 30_000);
+
+ it("rejects an unreadable sound part without storing review outputs", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "review-bad-part-"));
+  try {
+   const audio = join(dir, "one.wav");
+   command("ffmpeg", ["-nostdin", "-y", "-v", "error", "-f", "lavfi", "-i", "sine=frequency=440:duration=1", "-c:a", "pcm_s16le", audio]);
+   const store = new FileSystemArtifactStore(dir), a = await store.put(audio, "audio/wav"), b = await store.put(Buffer.from("not audio"), "audio/mpeg");
+   const parts = [{ digest: a.digest, mediaType: a.mediaType }, { digest: b.digest, mediaType: b.mediaType }];
+   const client = new IsolatedMediaClient(store, { localRunner: localInspectionRunner() });
+   let writes = 0;
+   const output = { ...store, get: store.get.bind(store), verify: store.verify.bind(store), put: async (...args: Parameters<typeof store.put>) => { writes++; return store.put(...args); } };
+   await expect(client.reviewMedia({ sourceDigest: studioReviewPartsDigest(parts) as ArtifactDigest, programMediaType: "audio/mp4", rate: 25, windows: [], parts }, output)).rejects.toMatchObject({ code: "source_unreadable" });
+   expect(writes).toBe(0);
+  } finally { await rm(dir, { recursive: true, force: true }); }
+ }, 180_000);
+
+ it("accepts 500 ordered sound parts without truncating the program", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "review-500-parts-"));
+  try {
+   const path = join(dir, "part.wav");
+   command("ffmpeg", ["-nostdin", "-y", "-v", "error", "-f", "lavfi", "-i", "sine=frequency=440:sample_rate=48000:duration=0.02", "-c:a", "pcm_s16le", path]);
+   const store = new FileSystemArtifactStore(dir), source = await store.put(path, "audio/wav");
+   const parts = Array.from({ length: 500 }, () => ({ digest: source.digest, mediaType: source.mediaType }));
+   const client = new IsolatedMediaClient(store, { localRunner: localInspectionRunner() });
+   const result = await client.reviewMedia({ sourceDigest: studioReviewPartsDigest(parts) as ArtifactDigest, programMediaType: "audio/mp4", rate: 25, windows: [], parts }, store);
+   expect(result.probe.durationSeconds).toBeCloseTo(10, 1);
+   expect(result.copy.frames).toBe(250);
+  } finally { await rm(dir, { recursive: true, force: true }); }
+ }, 180_000);
 
  it("measures the first source audio stream independently of video and retains microsecond precision", async () => {
   const dir = await mkdtemp(join(tmpdir(), "review-sound-duration-"));
@@ -455,8 +544,10 @@ describe("review media decoder", () => {
    const request = { sourceDigest: silentSource.digest, programMediaType: "audio/wav", rate: null, windows: [] };
    const first = await client.reviewMedia(request, store), second = await client.reviewMedia(request, store);
    expect(first.sound).toEqual(second.sound);
-   expect(first.sound).toEqual({ durationUs: Math.round(first.probe.durationSeconds * 1_000_000),
-    loudness: { integratedLufs: null, loudnessRangeLu: 0, truePeakDbtp: null } });
+   expect(first.sound).toEqual({
+    durationUs: Math.round(first.probe.durationSeconds * 1_000_000),
+    loudness: { integratedLufs: null, loudnessRangeLu: 0, truePeakDbtp: null }
+   });
    expect(first.sound!.durationUs % 1000).not.toBe(0);
   } finally { await rm(dir, { recursive: true, force: true }); }
  }, 180_000);
@@ -539,8 +630,10 @@ if (args.includes("ebur128=peak=true:framelog=quiet")) {
     const client = new IsolatedMediaClient(input, { localRunner: async () => frame(invalid, payload) });
     await expect(client.reviewMedia(request, output)).rejects.toThrow("Invalid review");
    }
-   const picture = { ...valid, probe: { ...valid.probe, audio: false, width: 100, height: 100 },
-    copy: { ...valid.copy, mediaType: "video/mp4", keyframeInterval: 13 }, sound: { durationUs: 1, loudness: null } } as ReviewMediaOutcome;
+   const picture = {
+    ...valid, probe: { ...valid.probe, audio: false, width: 100, height: 100 },
+    copy: { ...valid.copy, mediaType: "video/mp4", keyframeInterval: 13 }, sound: { durationUs: 1, loudness: null }
+   } as ReviewMediaOutcome;
    const client = new IsolatedMediaClient(input, { localRunner: async () => frame(picture, payload) });
    await expect(client.reviewMedia({ ...request, programMediaType: "video/mp4" }, output)).rejects.toThrow("Invalid review sound facts");
    const withAudio = { ...picture, probe: { ...picture.probe, audio: true }, sound: { durationUs: 1_000_000, loudness: sound.loudness } } as ReviewMediaOutcome;
@@ -649,8 +742,15 @@ if (args.includes("ebur128=peak=true:framelog=quiet")) {
   const server = createServer();
   try {
    const store = new FileSystemArtifactStore(dir), source = await store.put(Buffer.from("local source"), "audio/mpeg");
-   const payload = Buffer.from("encoded audio"), outcome = audioOutcome(source.digest, payload), wire = frame(outcome, payload);
+   const payload = Buffer.from("encoded audio");
    const windows = Array.from({ length: 200 }, () => ({ start: 0, duration: 150 }));
+   const base = audioOutcome(source.digest, payload);
+   const outcome: ReviewMediaOutcome = { ...base, windows: windows.map(({ start, duration }) => ({
+    digest: base.copy.digest, bytes: payload.length, start, duration: Math.min(duration, base.probe.frames - start),
+   })) };
+   const firstFrame = frame(outcome, payload);
+   const frameStart = 4 + firstFrame.readUInt32BE(0);
+   const wire = Buffer.concat([firstFrame, ...windows.map(() => firstFrame.subarray(frameStart))]);
    let metadata: unknown, received: Buffer<ArrayBufferLike> = Buffer.alloc(0), header = "", metadataHeader = "";
    server.on("stream", (stream, headers) => {
     if (!isServerHttp2Stream(stream)) throw new Error("Not an HTTP/2 server stream");

@@ -17,6 +17,7 @@ import { validateAgentGeneration, validateAgentMade } from "./agent-validate.ts"
 import { agentWorkChallenge, agentWorkFinishedOrigin, assertAgentWorkFenceInTransaction, fenceAgentReviewMedia, finishAgentWorkInTransaction, prepareAgentWorkFence, type AgentWorkLease, type AgentRunnerLease, type StudioAgentInputFence, type StudioAgentWorkPorts } from "./agent-work.ts";
 import { prepareStudioArtifactRevision, prepareStudioArtifactWrite, StudioArtifactConflict, writePreparedStudioArtifactRevisions, type StudioArtifactWrite } from "./artifact-store.ts";
 import { applyOperations, studioAfterChange, studioStaleOf } from "./change.ts";
+import { productionMedium } from "./commission-store.ts";
 import { studioDigest, studioProductionScope, type StudioPerson, type StudioRuntime } from "./contract.ts";
 import { loadStudioBindingState } from "./controller.ts";
 import { studioArtifactInputDigest } from "./graph.ts";
@@ -67,7 +68,7 @@ export async function prepareAgentCompletion(rt: StudioRuntime, address: StudioA
     const last = operations.filter((operation) => operation.state === "settled").at(-1);
     if (!last || last.provider !== executor.provider || last.model !== executor.model || `sha256:${last.requestDigest}` !== executor.promptDigest || last.stationId !== work.stageId || last.operationClass !== (work.kind === "read" ? "model-review" : "agent-authoring")) throw new StateConflict("executor provenance does not match the settled operation");
   }
-  const instructions = instructionsFor(work, { subjectMaker: { kind: "person" } });
+  const instructions = instructionsFor(work, { subjectMaker: { kind: "person" }, medium: await productionMedium(rt.db, address) });
   if (instructions.digest !== work.instructionsDigest) throw new StateConflict("instructions moved");
   const fence = await prepareAgentWorkFence(rt, address, work.workId);
   const served = await assembleAgentContext(rt, address, work, input.ports, { expectedEpoch: input.lease.workEpoch ?? null, ...(input.runner === undefined ? {} : { runner: input.runner }) });
@@ -156,7 +157,7 @@ export async function completeAgentCandidate(rt: StudioRuntime, address: StudioA
   if ((input.output.kind === "made") !== (prepared.instructions.answerSchemaName === "agent_made")) throw new StateConflict("output does not match task");
   const checked = input.output.kind === "made"
     ? await validateAgentMade(rt, address, work, wireMade(input.output), work.context!)
-    : validateAgentGeneration(work, { ...input.output.generation, answers: input.output.answers }, work.context!);
+    : validateAgentGeneration(work, { ...input.output.generation, answers: input.output.answers }, work.context!, await productionMedium(rt.db, address));
   if (!checked.valid) throw new StateConflict(`invalid agent output: ${checked.failures.map((failure) => `${failure.field}: ${failure.reason}`).join("; ")}`);
   const candidateId = `cand_${randomBytes(16).toString("hex")}`;
   const scope = studioProductionScope(address.accountId, address.productionId);

@@ -1,11 +1,13 @@
 import { changeOperationSchema, type ChangeOperation } from "../../../../core/src/studio/change-proposal.ts";
-import { artifactTypeSchema, type ArtifactType } from "../../../../core/src/studio/common.ts";
+import { artifactTypeSchema, type ArtifactType, type StudioMedium } from "../../../../core/src/studio/common.ts";
+import { studioAgentTaskForMedium } from "../../../../core/src/studio/agent-task.ts";
 import { studioAgentContextSchema, type StudioAgentContext, type StudioAgentWorkRecord } from "../../../../core/src/studio/agent-work.ts";
 import type { Json } from "../production-state.ts";
 import { canonicalStateJson } from "../state-values.ts";
 import { validateAgentAnswer } from "./agent-answers.ts";
-import { isStudioAgentReadMaterialKind, loadAgentBaseDocuments } from "./agent-context.ts";
+import { isStudioAgentReadMaterialKind, loadAgentBaseDocuments, studioAgentStageScope } from "./agent-context.ts";
 import { loadStudioAgentTasks } from "./agent-instructions.ts";
+import { readStudioCommission } from "./commission-store.ts";
 import type { StudioAgentOutput } from "./agent-ports.ts";
 import { readAgentWork } from "./agent-records.ts";
 import { loadStageBindingSource } from "./stage-calls.ts";
@@ -13,7 +15,7 @@ import { applyOperations, loadStudioChangeReads, refuseOperations, validateStudi
 import { studioChangeRules } from "./change-rules/index.ts";
 import { studioDigest, type StudioRuntime } from "./contract.ts";
 import type { StudioAddress } from "./controller-core.ts";
-import { loadStudioStageRegistry } from "./stage-registry.ts";
+import { effectiveStageDefinition, loadStudioStageRegistry } from "./stage-registry.ts";
 import { loadStudioTechniqueRegistry } from "./techniques.ts";
 
 export type StudioAgentValidation<T> =
@@ -76,12 +78,14 @@ export async function validateAgentMade(rt: StudioRuntime, address: StudioAddres
   const stored = await readAgentWork(rt.db, address, work.workId);
   if (!stored || stored.productionId !== work.productionId || stored.stageId !== work.stageId || stored.role !== work.role || stored.kind !== work.kind || stored.attempt !== work.attempt || stored.inputBindingDigest !== work.inputBindingDigest || canonicalStateJson(stored.bases) !== canonicalStateJson(work.bases) || canonicalStateJson(stored.from) !== canonicalStateJson(work.from) || canonicalStateJson(stored.subject) !== canonicalStateJson(work.subject) || canonicalStateJson(stored.startedBy) !== canonicalStateJson(work.startedBy) || stored.notesStageId !== work.notesStageId || canonicalStateJson(stored.noteIds) !== canonicalStateJson(work.noteIds) || (stored.context !== null && canonicalStateJson(stored.context) !== canonicalStateJson(context))) return invalid("work", "work does not belong to this account and production");
   const tasks = loadStudioAgentTasks();
-  const task = work.kind === "make" ? tasks[work.stageId].make : tasks[work.notesStageId ?? work.stageId].revise;
+  const [source, commission] = await Promise.all([loadStageBindingSource(rt.db, address, rt.release), readStudioCommission(rt.db, address)]);
+  const scope = studioAgentStageScope(source, (await source.productionView()).state, commission);
+  const targetTask = studioAgentTaskForMedium(tasks[work.stageId], scope.medium);
+  const task = work.kind === "make" ? targetTask.make : studioAgentTaskForMedium(tasks[work.notesStageId ?? work.stageId], scope.medium).revise;
   if (!task || task.returns !== "document" || task.role !== work.role || (work.kind === "revise" && "at" in task && (task.at ?? (work.notesStageId ?? work.stageId)) !== work.stageId)) return invalid("work", "the task does not make documents for this stage");
-  const stage = loadStudioStageRegistry().byId[work.stageId];
-  const targets = tasks[work.stageId].make?.targets ?? stage.artifacts.patterns;
+  const stage = effectiveStageDefinition(loadStudioStageRegistry(), work.stageId, scope).definition;
+  const targets = targetTask.make?.targets ?? stage.artifacts.patterns;
   if (work.kind === "make" && targets.some((pattern) => !supplied.documents.some((document) => matches(document.artifactId, pattern)))) return invalid("documents", "the make must provide every target");
-  const source = await loadStageBindingSource(rt.db, address, rt.release);
   const bases = await loadAgentBaseDocuments(rt, address, work, source);
   for (const base of bases) if (!context.items.some((item) => item.kind === "base" && item.id === base.artifactId && item.digest === base.digest)) return invalid("context", `base ${base.artifactId} was not in the material`);
   const reads = await loadStudioChangeReads(rt.db, address);
@@ -131,7 +135,7 @@ export async function validateAgentMade(rt: StudioRuntime, address: StudioAddres
   return { valid: true, value: { made: { documents, expectedEffects: supplied.expectedEffects.map(cleanText) }, answers: cleanAnswers(supplied.answers) } };
 }
 
-export function validateAgentGeneration(work: StudioAgentWorkRecord, answer: unknown, context: StudioAgentContext): StudioAgentValidation<{ readonly generation: Generation; readonly answers: Answers }> {
+export function validateAgentGeneration(work: StudioAgentWorkRecord, answer: unknown, context: StudioAgentContext, medium: StudioMedium = "picture"): StudioAgentValidation<{ readonly generation: Generation; readonly answers: Answers }> {
   const wire = validateAgentAnswer("agent_generation", answer);
   if (!wire.valid) return wire;
   const value = wire.value as GenerationWire;
@@ -142,7 +146,7 @@ export function validateAgentGeneration(work: StudioAgentWorkRecord, answer: unk
   if ([...cleanText(value.steeringNote)].length > 500) return invalid("steeringNote", "the note exceeds the limit after text normalization");
   if (value.requirements.some((item) => [...cleanText(item.reason)].length > 300)) return invalid("requirements", "a reason exceeds the limit after text normalization");
   if (work.kind !== "revise") return invalid("work", "generation requests revise existing work");
-  const task = loadStudioAgentTasks()[work.notesStageId ?? work.stageId].revise;
+  const task = studioAgentTaskForMedium(loadStudioAgentTasks()[work.notesStageId ?? work.stageId], medium).revise;
   if (!task || task.returns !== "generation_request" || task.role !== work.role || (task.at ?? (work.notesStageId ?? work.stageId)) !== work.stageId) return invalid("work", "the task does not request generation for this stage");
   if (!context.items.some((item) => item.kind === "unit" && item.id === value.unit)) return invalid("unit", "the unit was not listed in the material");
   for (const [index, requirement] of value.requirements.entries()) {
@@ -151,14 +155,14 @@ export function validateAgentGeneration(work: StudioAgentWorkRecord, answer: unk
   return { valid: true, value: { generation: { unit: value.unit, steeringNote: cleanText(value.steeringNote), requirements: value.requirements.map(({ guarantee, reason }) => ({ guarantee, reason: cleanText(reason) })) }, answers: cleanAnswers(value.answers) } };
 }
 
-export function validateAgentRead(work: StudioAgentWorkRecord, answer: unknown, context: StudioAgentContext): StudioAgentValidation<{ readonly read: Read; readonly answers: Answers }> {
+export function validateAgentRead(work: StudioAgentWorkRecord, answer: unknown, context: StudioAgentContext, medium: StudioMedium = "picture"): StudioAgentValidation<{ readonly read: Read; readonly answers: Answers }> {
   const wire = validateAgentAnswer("agent_read", answer);
   if (!wire.valid) return wire;
   const value = wire.value as ReadWire;
   const manifestFailure = contextFailure(work, context);
   if (manifestFailure) return manifestFailure;
   if ([...cleanText(value.text)].length > 2000) return invalid("text", "the read exceeds the limit after text normalization");
-  const task = loadStudioAgentTasks()[work.stageId];
+  const task = studioAgentTaskForMedium(loadStudioAgentTasks()[work.stageId], medium);
   const isRead = work.kind === "read"
     ? task.reads.some((read) => read.role === work.role) || (work.subject?.kind === "gate" && task.make?.returns === "read" && task.make.gate && task.make.role === work.role)
     : work.kind === "make" && task.make?.returns === "read" && task.make.role === work.role;

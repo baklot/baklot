@@ -20,7 +20,7 @@ import type { StudioGateRelease } from "../../../../core/src/studio/gate-release
 import type { ProductionPlanV3 } from "../../../../core/src/production-plan-v3.ts";
 import type { StudioConsumedSharedAsset } from "../../../../core/src/studio/revision.ts";
 import type { StudioReviewVersion } from "../../../../core/src/studio/review.ts";
-import { getDefaultPipelineSpec } from "../../gates.ts";
+import { studioPipelineFor } from "./pipelines.ts";
 import type { BacklotRunState, StationRunState } from "../../run.ts";
 import type { PipelineSpec, StationSlug } from "../../schema.ts";
 import { hostedActionId } from "../controller.ts";
@@ -42,6 +42,7 @@ import { buildStudioBindingState } from "./binding-state.ts";
 import {
  CUT_UNIT,
  INTENT_UNIT,
+ STUDIO_AUDIO_COMPILED_CONTRACT_TYPES,
  STUDIO_COMPILED_CONTRACT_TYPES,
  UNIT_KIND_STATION,
  shotUnit,
@@ -69,6 +70,8 @@ import { STUDIO_INSTRUMENTS } from "./instruments/index.ts";
 import { resolveStudioSelector, studioArtifactCurrency, studioArtifactInputDigest, studioDecisionBinding, studioEvidenceNodes, studioGateBinding } from "./graph.ts";
 import { STUDIO_GATE_ACTION_FORMAT, STUDIO_GATE_ACTION_KIND, STUDIO_HEAD_FORMAT, STUDIO_RUN_FORMAT, isStudioState } from "./kind.ts";
 import { compileStudioPlan, type StudioCompileDocument, type StudioPlanCompileResult } from "./plan-compile.ts";
+import { compileStudioAudioPlan, type StudioAudioPlanCompileResult } from "./plan-compile-audio.ts";
+import { productionMedium } from "./commission-store.ts";
 import { readStudioPolicy } from "./production.ts";
 import { loadStudioReviewState, openStudioReviewVersion, readStudioReviewChallenge, reviewTargetsOf, studioHumanAuthority, studioLiveFenceOf, studioReviewSequence, studioRoundArtifactDigest, type StudioHumanAuthority, type StudioLiveReview, type StudioReviewBinding, type StudioReviewState, type StudioRoundItem } from "./review.ts";
 import { readStudioReviewVersion } from "./review-records.ts";
@@ -268,8 +271,9 @@ export async function loadStudioBindingState(db: StateDatabase, address: StudioA
    const policy = await readStudioPolicy(db, address);
    const artifacts = await loadStudioArtifacts(db, address);
    const series = await loadStudioSeriesLink(db, address.accountId, artifacts);
+   const medium = await productionMedium(db, address);
    if (studioPlacementOf(await readStudioProjects(db, address.accountId), address.productionId) !== null) continue;
-   return buildStudioBindingState({ productionId: address.productionId, artifacts, policy, release, series });
+   return buildStudioBindingState({ productionId: address.productionId, artifacts, policy, release, series, medium });
   }
   const observed = new Map<string, string>();
   let moved = false;
@@ -295,6 +299,7 @@ export async function loadStudioBindingState(db: StateDatabase, address: StudioA
   let failed = false;
   try {
    const policy = await readStudioPolicy(reader, address);
+   const medium = await productionMedium(reader, address);
    const own = await loadStudioArtifacts(reader, address);
    const layers = await loadStudioLayers(reader, address);
    const { artifacts, sources } = effectiveStudioArtifacts(own, layers);
@@ -302,7 +307,7 @@ export async function loadStudioBindingState(db: StateDatabase, address: StudioA
     ? await loadStudioSeriesLink(reader, address.accountId, own)
     : layers.series === null ? null : { seriesId: layers.series.seriesId, artifacts: layers.seriesState };
    result = buildStudioBindingState({
-    productionId: address.productionId, artifacts, policy, release, series,
+    productionId: address.productionId, artifacts, policy, release, series, medium,
     ...(layers.placement === null ? {} : {
      layers: {
       placement: {
@@ -383,14 +388,19 @@ function consumedByCompiledPlan(state: StudioBindingState, plan: ProductionPlanV
  return result.length === 0 ? undefined : result;
 }
 
-/** Select and compile the exact contract inputs used by the intent loop. */
-export function compileStudioPlanFromState(state: StudioBindingState): StudioPlanCompileResult {
+/** What a compile of the current contract documents gives: plan v3 for picture, the audio plan for a sound-only production. */
+export type StudioMediumCompileResult = StudioPlanCompileResult | StudioAudioPlanCompileResult;
+
+/** Select and compile the exact contract inputs used by the intent loop, by the production's medium. */
+export function compileStudioPlanFromState(state: StudioBindingState): StudioMediumCompileResult {
+ const audio = (state.medium ?? "picture") === "audio";
+ const types: readonly string[] = audio ? STUDIO_AUDIO_COMPILED_CONTRACT_TYPES : STUDIO_COMPILED_CONTRACT_TYPES;
  const documents: StudioCompileDocument[] = [];
  for (const artifact of state.artifacts.values()) {
-  if (!(STUDIO_COMPILED_CONTRACT_TYPES as readonly string[]).includes(artifact.type) || artifact.content === null) continue;
+  if (!types.includes(artifact.type) || artifact.content === null) continue;
   documents.push({ artifactId: artifact.artifactId, type: artifact.type, revision: artifact.revision, digest: artifact.digest, content: artifact.content });
  }
- return compileStudioPlan(documents);
+ return audio ? compileStudioAudioPlan(documents) : compileStudioPlan(documents);
 }
 
 /**
@@ -433,7 +443,7 @@ export async function recompileStudioPlan(db: StateDatabase, address: StudioAddr
    digest: compiled.digest,
    author: { kind: "system", component: "studio.compile" },
    origin: "transform",
-   summary: "Compiled the contract documents into plan v3",
+   summary: (state.medium ?? "picture") === "audio" ? "Compiled the contract documents into the audio plan" : "Compiled the contract documents into plan v3",
    inputs: compiled.inputs,
    inputDigest: inputs.digest,
   },
@@ -449,7 +459,7 @@ export async function recompileStudioPlan(db: StateDatabase, address: StudioAddr
    },
   },
   undefined,
-  consumedByCompiledPlan(state, compiled.plan),
+  "recordings" in compiled.plan ? undefined : consumedByCompiledPlan(state, compiled.plan),
  ).catch((error: unknown) => {
   if (options.reviewedCompile !== undefined && (error instanceof StudioArtifactConflict || error instanceof StudioArtifactRefused)) throw new StudioIntentBindingChanged();
   throw error;
@@ -483,7 +493,7 @@ export async function startStudioIntent(db: StateDatabase, address: StudioAddres
 
  const scope = scopeOf(address);
  const at = nowOf(options);
- const published = await publishJsonValue(db, scope, "studio-run", asJson(intentRun(address.productionId, getDefaultPipelineSpec(), iso(at))));
+ const published = await publishJsonValue(db, scope, "studio-run", asJson(intentRun(address.productionId, studioPipelineFor(await productionMedium(db, address)), iso(at))));
  const productionPath = productionPathOf(address);
  const headPath = headPathOf(address);
 
@@ -610,7 +620,7 @@ async function viewOf(db: StateDatabase, address: StudioAddress, initialState: S
   const review = await loadStudioReviewState(db, address);
   const human = studioHumanAuthority(review, state.policy, production, address.accountId);
   const evaluation = run === null ? null : evaluateStudio({
-   state, run, human, policy: state.policy, pipeline: getDefaultPipelineSpec(),
+   state, run, human, policy: state.policy, pipeline: studioPipelineFor(state.medium ?? "picture"),
    productionId: address.productionId, confirmed, catalog, mediaOf: (current, unit, node) => {
     const entry = STUDIO_INSTRUMENTS[node.instrument];
     if (entry !== undefined && entry.kind === "media") {
@@ -905,7 +915,7 @@ export function studioGatePolicies(policy: StudioPolicySnapshot, station: Engine
 export async function readStudioWorkflow(db: StateDatabase, address: StudioAddress, options: { readonly release: StudioGateRelease }): Promise<StudioWorkflowView> {
  const production = await studioProduction(db, address);
  const state = await loadStudioBindingState(db, address, options.release);
- const pipeline = getDefaultPipelineSpec();
+ const pipeline = studioPipelineFor(state.medium ?? "picture");
  const intent = pipeline.stations.find((station) => station.slug === INTENT_STATION);
  if (intent === undefined) throw new StudioControllerRefused("the pipeline has no intent station", [INTENT_STATION]);
 
@@ -936,7 +946,7 @@ export async function readStudioWorkflow(db: StateDatabase, address: StudioAddre
   }
  }
 
- const plan = state.plan;
+ const plan = (state.medium ?? "picture") === "audio" && state.audioPlan !== undefined && state.audioPlan !== null ? state.audioPlan : state.plan;
  const head = view.head;
  return {
   productionId: address.productionId,

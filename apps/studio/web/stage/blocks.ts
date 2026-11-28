@@ -78,8 +78,10 @@ export function genericBlock(block: StudioBlock): HTMLElement | null {
               const hash = new Uint8Array(await crypto.subtle.digest("SHA-256", bytes));
               const hex = Array.from(hash, (byte) => byte.toString(16).padStart(2, "0")).join("");
               const record = await uploadStudioRecording(`${item.path}${hex}`, bytes, file.type);
-              if (typeof record.revision !== "number") throw new Error("invalid revision");
-              status.textContent = `Added as version ${record.revision}.`;
+              const ordinal = typeof record.artifactId === "string" ? /^recording\/[^/]+\/([1-9][0-9]*)$/.exec(record.artifactId) : null;
+              const version = ordinal === null ? record.revision : Number(ordinal[1]);
+              if (!Number.isSafeInteger(version) || version < 1) throw new Error("invalid revision");
+              status.textContent = `Added as version ${version}.`;
             } catch (error) {
               status.textContent = recordingRefusal(error);
             } finally {

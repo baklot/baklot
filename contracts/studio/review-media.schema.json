@@ -19,11 +19,22 @@
   "$defs": {
     "person": { "type": "object", "additionalProperties": false, "required": ["kind", "accountId"], "properties": { "kind": { "const": "person" }, "accountId": { "$ref": "https://backlot.local/contracts/studio/common.schema.json#/$defs/opaqueAccountId" } } },
     "text": { "type": "string", "minLength": 1, "maxLength": 500 },
-    "program": { "type": "object", "additionalProperties": false, "required": ["key", "digest", "mediaType"], "properties": {
-      "key": { "enum": ["DEFAULT_MEDIA", "AS_CUT", "GRADED"] },
-      "digest": { "$ref": "https://backlot.local/contracts/studio/common.schema.json#/$defs/digest" },
-      "mediaType": { "$ref": "https://backlot.local/contracts/studio/review-media.schema.json#/$defs/text" }
-    } },
+    "program": { "anyOf": [
+      { "type": "object", "additionalProperties": false, "required": ["key", "digest", "mediaType"], "properties": {
+        "key": { "enum": ["DEFAULT_MEDIA", "AS_CUT", "GRADED"] },
+        "digest": { "$ref": "https://backlot.local/contracts/studio/common.schema.json#/$defs/digest" },
+        "mediaType": { "$ref": "https://backlot.local/contracts/studio/review-media.schema.json#/$defs/text" }
+      } },
+      { "type": "object", "additionalProperties": false, "required": ["key", "mediaType", "parts"], "properties": {
+        "key": { "const": "DEFAULT_MEDIA" }, "mediaType": { "const": "audio/mp4" },
+        "parts": { "type": "array", "minItems": 2, "maxItems": 500, "items": {
+          "type": "object", "additionalProperties": false, "required": ["digest", "mediaType"], "properties": {
+            "digest": { "$ref": "https://backlot.local/contracts/studio/common.schema.json#/$defs/digest" },
+            "mediaType": { "enum": ["audio/mp4", "audio/mpeg", "audio/wav", "audio/x-wav", "audio/flac", "audio/x-flac"] }
+          }
+        } }
+      } }
+    ] },
     "itemSource": { "type": "object", "additionalProperties": false, "required": ["artifactId", "revision", "digest", "start", "duration"], "properties": {
       "artifactId": { "$ref": "https://backlot.local/contracts/studio/common.schema.json#/$defs/artifactId" },
       "revision": { "$ref": "https://backlot.local/contracts/studio/common.schema.json#/$defs/positiveInteger" },

@@ -4,63 +4,63 @@
     "invalid-armed-medium-unknown.json": {
       "class": "upgraded",
       "sources": ["contracts/studio/gate-release/valid-synthetic-release.json"],
-      "assumptions": [],
+      "assumptions": ["Based on an earlier synthetic release snapshot; its graph pin and instrument set predate the current valid fixture."],
       "dropped": [],
       "rejects": { "layer": "schema", "instancePath": "/instruments/still-decode-dimensions/armed", "keyword": "enum" }
     },
     "invalid-armed-empty.json": {
       "class": "upgraded",
       "sources": ["contracts/studio/gate-release/valid-synthetic-release.json"],
-      "assumptions": [],
+      "assumptions": ["Based on an earlier synthetic release snapshot; its graph pin and instrument set predate the current valid fixture."],
       "dropped": [],
       "rejects": { "layer": "schema", "instancePath": "/instruments/still-decode-dimensions/armed", "keyword": "minProperties" }
     },
     "invalid-armed-without-control.json": {
       "class": "upgraded",
       "sources": ["contracts/studio/gate-release/valid-synthetic-release.json"],
-      "assumptions": [],
+      "assumptions": ["Based on an earlier synthetic release snapshot; its graph pin and instrument set predate the current valid fixture."],
       "dropped": [],
       "rejects": { "layer": "schema", "instancePath": "/instruments/still-decode-dimensions/controls", "keyword": "required" }
     },
     "invalid-arming-extra-key.json": {
       "class": "upgraded",
       "sources": ["contracts/studio/gate-release/valid-synthetic-release.json"],
-      "assumptions": [],
+      "assumptions": ["Based on an earlier synthetic release snapshot; its graph pin and instrument set predate the current valid fixture."],
       "dropped": [],
       "rejects": { "layer": "schema", "instancePath": "/instruments/still-decode-dimensions/armed/image", "keyword": "additionalProperties" }
     },
     "invalid-call-id.json": {
       "class": "upgraded",
       "sources": ["contracts/studio/gate-release/valid-synthetic-release.json"],
-      "assumptions": [],
+      "assumptions": ["Based on an earlier synthetic release snapshot; its graph pin and instrument set predate the current valid fixture."],
       "dropped": [],
       "rejects": { "layer": "schema", "instancePath": "/instruments/still-decode-dimensions/armed/image/confirmation/callId", "keyword": "pattern" }
     },
     "invalid-checks-duplicate.json": {
       "class": "upgraded",
       "sources": ["contracts/studio/gate-release/valid-synthetic-release.json"],
-      "assumptions": [],
+      "assumptions": ["Based on an earlier synthetic release snapshot; its graph pin and instrument set predate the current valid fixture."],
       "dropped": [],
       "rejects": { "layer": "schema", "instancePath": "/instruments/still-decode-dimensions/armed/image/checks", "keyword": "uniqueItems" }
     },
     "invalid-checks-unsorted.json": {
       "class": "upgraded",
       "sources": ["contracts/studio/gate-release/valid-synthetic-release.json"],
-      "assumptions": [],
+      "assumptions": ["Based on an earlier synthetic release snapshot; its graph pin and instrument set predate the current valid fixture."],
       "dropped": [],
       "rejects": { "layer": "mirror", "field": "instruments.still-decode-dimensions.armed.image.checks[1]" }
     },
     "invalid-confirmation-without-digest.json": {
       "class": "upgraded",
       "sources": ["contracts/studio/gate-release/valid-synthetic-release.json"],
-      "assumptions": [],
+      "assumptions": ["Based on an earlier synthetic release snapshot; its graph pin and instrument set predate the current valid fixture."],
       "dropped": [],
       "rejects": { "layer": "schema", "instancePath": "/instruments/still-decode-dimensions/armed/image/confirmation", "keyword": "required" }
     },
     "invalid-judge-digest.json": {
       "class": "upgraded",
       "sources": ["contracts/studio/gate-release/valid-synthetic-release.json"],
-      "assumptions": [],
+      "assumptions": ["Based on an earlier synthetic release snapshot; its graph pin and instrument set predate the current valid fixture."],
       "dropped": [],
       "rejects": { "layer": "schema", "instancePath": "/instruments/produce-assessment/armed/photoreal/judge", "keyword": "anyOf" }
     },
@@ -69,7 +69,7 @@
       "sources": [
         "contracts/studio/gate-release/valid-synthetic-release.json"
       ],
-      "assumptions": [],
+      "assumptions": ["Based on an earlier synthetic release snapshot; its graph pin and instrument set predate the current valid fixture."],
       "dropped": [],
       "rejects": {
         "layer": "schema",
@@ -82,7 +82,7 @@
       "sources": [
         "contracts/studio/gate-release/valid-synthetic-release.json"
       ],
-      "assumptions": [],
+      "assumptions": ["Based on an earlier synthetic release snapshot; its graph pin and instrument set predate the current valid fixture."],
       "dropped": [],
       "rejects": {
         "layer": "schema",
@@ -95,7 +95,7 @@
       "sources": [
         "contracts/studio/gate-release/valid-synthetic-release.json"
       ],
-      "assumptions": [],
+      "assumptions": ["Based on an earlier synthetic release snapshot; its graph pin and instrument set predate the current valid fixture."],
       "dropped": [],
       "rejects": {
         "layer": "schema",
@@ -108,7 +108,7 @@
       "sources": [
         "contracts/studio/gate-release/valid-synthetic-release.json"
       ],
-      "assumptions": [],
+      "assumptions": ["Based on an earlier synthetic release snapshot; its graph pin and instrument set predate the current valid fixture."],
       "dropped": [],
       "rejects": {
         "layer": "schema",

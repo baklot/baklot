@@ -11,6 +11,7 @@ describe("shared registry and freeze invariants", () => {
   test("the runtime registry equals the authored data and validates", () => {
     expect(readJson("contracts/studio/shared-assets.json")).toEqual(STUDIO_SHARED_ASSETS);
     expect(validateSharedAssets(STUDIO_SHARED_ASSETS).valid).toBe(true);
+    expect(STUDIO_SHARED_ASSETS.rights.stages).toContain("people");
   });
 
   test("each asset type admits only its specified project kinds", () => {

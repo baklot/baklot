@@ -9,7 +9,7 @@
  */
 import { CHANGE_REFUSALS } from "../../../../core/src/studio/change-refusals-data.ts";
 import { validateChangeRequest, validateChangeProposal, type ChangeOperation, type ChangeProposal, type ChangeRefusal, type ChangeRequest } from "../../../../core/src/studio/change-proposal.ts";
-import { creativeStationSchema, prohibitionSchema, type ArtifactRef, type ArtifactType, type RefusalCode } from "../../../../core/src/studio/common.ts";
+import { creativeStationSchema, prohibitionSchema, type ArtifactRef, type ArtifactType, type RefusalCode, type StudioMedium } from "../../../../core/src/studio/common.ts";
 import type { SpendHoldReason } from "../../../../core/src/provider-vocabulary.ts";
 import type { StudioGateRelease } from "../../../../core/src/studio/gate-release.ts";
 import type { StudioRevision } from "../../../../core/src/studio/revision.ts";
@@ -22,7 +22,7 @@ import { assertStateMutationBudget, canonicalStateJson, StateValueIntegrityError
 import { loadStudioArtifacts, prepareStudioArtifactRevision, prepareStudioArtifactWrite, readStudioArtifact, studioArtifactFence, StudioArtifactConflict, writePreparedStudioArtifactRevisions } from "./artifact-store.ts";
 import { buildStudioBindingState } from "./binding-state.ts";
 import { changeScopeOf, isEditablePath, touchesProhibition, type StudioChangeScope } from "./change-scope.ts";
-import { readStudioCommission, studioCommissionPath } from "./commission-store.ts";
+import { productionMedium, readStudioCommission, studioCommissionPath } from "./commission-store.ts";
 import { studioChangeRules, type StudioChangeReads, type StudioChangeRuleInput } from "./change-rules/index.ts";
 import { PLAN_ARTIFACT, asJson, iso, loadStudioRun, nowOf, readStudioHead, studioProduction, type StudioAddress, type StudioClockOptions } from "./controller-core.ts";
 import { loadStudioBindingState } from "./controller.ts";
@@ -331,6 +331,7 @@ export async function loadStudioChangeReads(db: StateDatabase, address: StudioAd
   beatIds: beatIdsOf(document("beats")),
   scriptLineIds: idsOf(document("script"), "lines", "id"),
   referenceIds: idsOf(document("references"), "entries", "id"),
+  recordingPlan: document("recording-plan"),
   shotCanonKeys,
  };
 }
@@ -513,7 +514,7 @@ function chosenOperations(proposal: ChangeProposal, readingId: string | undefine
 export async function targetAt(db: StateDatabase, address: StudioAddress, artifactId: string, revision: number): Promise<Target> {
  const at = await readStudioArtifact(db, { accountId: address.accountId, productionId: address.productionId, artifactId, revision });
  if (at === null) throw new StudioChangeRefused("missing_requirements", `artifact ${artifactId} at revision ${revision} is not in this production`);
- const scope = changeScopeOf(at.revision.type);
+ const scope = changeScopeOf(at.revision.type, await productionMedium(db, address));
  if (scope === null) throw new StudioChangeRefused("out_of_scope", `${artifactId} is a ${at.revision.type}, which no change request may edit in this phase`);
  if (at.content === null) throw new StudioChangeRefused("missing_requirements", `${artifactId} at revision ${revision} has no content`);
  const current = await readStudioArtifact(db, { accountId: address.accountId, productionId: address.productionId, artifactId });
@@ -1083,7 +1084,7 @@ export async function studioProposalPreview(
  let preflight: StudioInstrumentResult | null = null;
  let compileFailures: StudioProposalPreview["compileFailures"] = [];
  if (operations !== null && baseContent !== null && !expired && applied === null) {
-  const scope = base === null ? null : changeScopeOf(base.revision.type);
+  const scope = base === null ? null : changeScopeOf(base.revision.type, await productionMedium(rt.db, address));
   const reads = await loadStudioChangeReads(rt.db, address);
   const check = scope === null ? null : refuseOperations(scope, operations, baseContent, reads);
   if (check === null) {
@@ -1132,9 +1133,9 @@ export async function studioProposalPreview(
 
 /* Accept and reject (06 section 2.6, L59) */
 
-function proposalAcceptedAct(record: StudioProposalRecord, type: ArtifactType, revision: number): StudioJournalAct {
+function proposalAcceptedAct(record: StudioProposalRecord, type: ArtifactType, revision: number, medium: StudioMedium): StudioJournalAct {
  const recorded = creativeStationSchema.safeParse(record.context.items.find((item) => item.kind === "station-scope")?.id);
- const stageId = recorded.success ? recorded.data : changeScopeOf(type)?.stageId ?? null;
+ const stageId = recorded.success ? recorded.data : changeScopeOf(type, medium)?.stageId ?? null;
  return stageId === null
   ? { kind: "proposal_accepted", proposalId: record.proposal.proposalId }
   : { kind: "version", stageId, artifactId: record.request.target.artifactId, revision };
@@ -1170,6 +1171,7 @@ export async function acceptStudioProposal(rt: StudioRuntime, address: StudioAdd
    || !resultsIn(base.content, operations, retried.revision.digest)) {
    throw new StudioChangeRefused("not_permitted", "this reading does not match the change already applied");
   }
+  const medium = await productionMedium(rt.db, address);
   const revision: ArtifactRef = { artifactId: target.artifactId, revision: retried.revision.revision, digest: retried.revision.digest };
   const result = await rt.db.transaction(async (tx) => {
    const existing = await tx.get<StudioProposalDecision>(decisionPath);
@@ -1185,7 +1187,7 @@ export async function acceptStudioProposal(rt: StudioRuntime, address: StudioAdd
    }
    const now = nowOf(clock);
    const journal = await prepareStudioActJournal(tx, address, now, workFence.epoch);
-   const token = journal.append(proposalAcceptedAct(record, retried.revision.type, revision.revision));
+   const token = journal.append(proposalAcceptedAct(record, retried.revision.type, revision.revision, medium));
    const decision: StudioProposalDecision = { format: STUDIO_PROPOSAL_DECISION_FORMAT, outcome: "accepted", actor: input.person, at: iso(now), revision };
    assertStateMutationBudget([decision, ...journal.mutationDocuments()]);
    tx.create(decisionPath, decision as unknown as Json);
@@ -1205,7 +1207,8 @@ export async function acceptStudioProposal(rt: StudioRuntime, address: StudioAdd
  const current = await currentOf(rt.db, address, target.artifactId);
  if (current === null) throw new StudioChangeRefused("missing_requirements", `${target.artifactId} has no current revision`);
  if (current.revision !== target.baseRevision) throw new StudioChangeRefused("expired", `the target is at revision ${current.revision}; this proposal names ${target.baseRevision}`);
- const scope = changeScopeOf(current.type);
+ const medium = await productionMedium(rt.db, address);
+ const scope = changeScopeOf(current.type, medium);
  if (scope === null) throw new StudioChangeRefused("out_of_scope", `${target.artifactId} is a ${current.type}, which no change request may edit in this phase`);
  const inherited = inheritedTouched(current.type, current.content, operations, await inheritedItems(rt.db, address, target.artifactId, current.type));
  if (inherited !== undefined) throw new StudioChangeRefused("inherited", inheritedRefusal(inherited).detail);
@@ -1249,7 +1252,7 @@ export async function acceptStudioProposal(rt: StudioRuntime, address: StudioAdd
    const revision = await prepareStudioArtifactRevision(tx, prepared, iso(now), workFence.epoch);
    await assertStudioLayerRefusalsCurrent(tx, layerFences);
    const journal = await prepareStudioActJournal(tx, address, now, workFence.epoch);
-   const token = journal.append(proposalAcceptedAct(record, revision.record.type, revision.record.revision));
+   const token = journal.append(proposalAcceptedAct(record, revision.record.type, revision.record.revision, medium));
    const ref: ArtifactRef = { artifactId: target.artifactId, revision: revision.record.revision, digest: revision.record.digest };
    const decision: StudioProposalDecision = { format: STUDIO_PROPOSAL_DECISION_FORMAT, outcome: "accepted", actor: input.person, at: iso(now), revision: ref };
    writePreparedStudioArtifactRevisions(tx, [revision], [{ path: decisionPath, value: decision, create: true }], journal.mutationDocuments());

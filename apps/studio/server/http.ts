@@ -20,6 +20,8 @@ export interface StudioRoute {
   readonly path: string;
   /** The largest body the route accepts. Defaults to JSON_BODY_LIMIT. */
   readonly bodyLimit?: number;
+  /** The error returned when this route's bounded request body exceeds its limit. */
+  readonly bodyLimitError?: string;
   /** The matched route handles Authorization itself, rather than using the browser-route refusal. */
   readonly allowAuthorization?: true;
   /** This route creates and owns its operation scopes instead of the ordinary request scope. */
@@ -432,7 +434,7 @@ export async function dispatchRequest(req: IncomingMessage, res: ServerResponse,
     const bounded = await readBounded(req, match.route.bodyLimit ?? JSON_BODY_LIMIT);
     if (bounded === null) {
       res.setHeader("connection", "close");
-      sendJson(res, 413, { error: "payload_too_large" });
+      sendJson(res, 413, { error: match.route.bodyLimitError ?? "payload_too_large" });
       return;
     }
     body = bounded;

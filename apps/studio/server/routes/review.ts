@@ -2,6 +2,7 @@ import { creativeStationSchema } from "../../../../packages/core/src/studio/comm
 import { validateReviewMediaRecord, type ReviewMediaFailure } from "../../../../packages/core/src/studio/review-media.ts";
 import { hostedProductionPath } from "../../../../packages/pipeline/src/hosted/production-state.ts";
 import { StudioAccessRefused, studioAccessOf, type StudioAccess } from "../../../../packages/pipeline/src/hosted/studio/access.ts";
+import { productionMedium } from "../../../../packages/pipeline/src/hosted/studio/commission-store.ts";
 import { studioDigest, type StudioRuntime } from "../../../../packages/pipeline/src/hosted/studio/contract.ts";
 import { StudioGreenlightRefused } from "../../../../packages/pipeline/src/hosted/studio/greenlight.ts";
 import { loadStudioReviewState, StudioDecisionRefused } from "../../../../packages/pipeline/src/hosted/studio/review.ts";
@@ -13,7 +14,7 @@ import { STUDIO_GATE_RELEASE } from "../../../../packages/pipeline/src/hosted/st
 import { readScopedStudioStageView, scopedStudioTimelineOptions, studioReviewMediaEligible } from "../../../../packages/pipeline/src/hosted/studio/scope.ts";
 import { StudioStageCallRefused, type StageId } from "../../../../packages/pipeline/src/hosted/studio/stage-calls.ts";
 import { readStudioStageCallView, type StudioStageViewOptions } from "../../../../packages/pipeline/src/hosted/studio/stage-view.ts";
-import { STUDIO_STAGE_MODULES } from "../../../../packages/pipeline/src/hosted/studio/stages/index.ts";
+import { studioStageModuleFor } from "../../../../packages/pipeline/src/hosted/studio/stages/modules.ts";
 import { StudioViewRefused } from "../../../../packages/pipeline/src/hosted/studio/views.ts";
 import { HttpError, type StudioContext, type StudioRouteModule } from "../http.ts";
 import { listAgentGrants } from "../oauth.ts";
@@ -173,7 +174,7 @@ export function studioReviewRoutes(rt: StudioRuntime): StudioRouteModule {
           const { view, call } = await fencedView(rt, access, stageId, options);
           if (view.viewDigest !== digest) throw new StudioReviewRefused("view_changed");
           if (access.viewer.kind === "member" && view.made.kind !== "player") throw new HttpError(404, "not_found");
-          const hook = STUDIO_STAGE_MODULES[stageId].reviewSource;
+          const hook = studioStageModuleFor(stageId, await productionMedium(rt.db, access.address)).reviewSource;
           const currentVersion = view.made.kind === "player" ? view.made.player.current : view.version;
           if (hook === undefined || currentVersion === null || !("media" in rt)) throw new HttpError(409, "nothing_to_show");
           if (access.viewer.kind === "member" && (view.made.kind !== "player" || view.made.player.stageId !== stageId ||

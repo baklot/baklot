@@ -54,7 +54,7 @@ import {
 import { STUDIO_DEPENDENCY_GRAPH, type StudioEvidenceNode, type StudioProductionForm } from "./dependency-graph.ts";
 import { isStudioState, STUDIO_GATE_ACTION_FORMAT, STUDIO_GATE_ACTION_KIND } from "./kind.ts";
 import { StudioFollowOnWaiting, studioAuthorizedInFlight } from "./held-gates.ts";
-import { parseStudioSelector, resolveStudioSelector, studioArtifactCurrency, studioArtifactInputDigest, studioEvidenceNodes, studioGateBinding } from "./graph.ts";
+import { parseStudioSelector, resolveStudioSelector, studioArtifactCurrency, studioArtifactInputDigest, studioEvidenceNodes, studioGateBinding, studioMediumExcludedNodes } from "./graph.ts";
 import { STUDIO_INSTRUMENTS, type StudioInstrumentDeps, type StudioInstrumentRegistry } from "./instruments/index.ts";
 import type { StudioMediaSubjects, StudioMeasurePort, StudioMeasureScope } from "./instruments/media/port.ts";
 import type { EditJudge } from "./edit-judge.ts";
@@ -918,10 +918,16 @@ export function instrumentOutcome(state: StudioBindingState, unitInput: UnitKind
  const confirmed = options.confirmed ?? new Map();
  const catalog = deps.catalog ?? [];
  const form = formOf(state);
- const notRequired: { instrument: string; form: string }[] = [];
+ const notRequired: { instrument: string; form: string; medium?: "audio" }[] = [];
  const parts: (StudioInstrumentCheck[] | Promise<StudioInstrumentCheck[]>)[] = [];
  const ran = new Set<string>();
  const nodes = (options.nodes ?? studioEvidenceNodes(state)).filter((node) => node.unitKind === unit.kind && node.gate === gate && node.authority === "instrument");
+ if (options.nodes === undefined) {
+  // A node outside the production's medium is listed as not required, never counted as passed.
+  for (const node of studioMediumExcludedNodes(state)) {
+   if (node.unitKind === unit.kind && node.gate === gate && node.authority === "instrument") notRequired.push({ instrument: node.instrument, form: form ?? "audio", medium: "audio" });
+  }
+ }
  for (const node of nodes) {
   if (form !== null && node.requiredFor !== undefined && !node.requiredFor.includes(form as StudioProductionForm)) {
    notRequired.push({ instrument: node.instrument, form });

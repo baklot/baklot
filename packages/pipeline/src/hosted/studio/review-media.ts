@@ -4,7 +4,7 @@ import type { OtioTimeline } from "../../../../assembly/src/otio/schema.ts";
 import { serializeOtio } from "../../../../assembly/src/otio/convert.ts";
 import { ReviewMediaError, type ReviewMediaOutcome } from "../../../../bridge/src/inspection/review-media.ts";
 import { REVIEW_MAX_FRAMES, REVIEW_MAX_WINDOWS, REVIEW_PROFILE_ID } from "../../../../bridge/src/review-profile.ts";
-import { reviewMediaOutputsSchema, reviewMediaItemsSchema, reviewMediaItemsRefSchema, reviewMediaStagedFilesSchema, reviewMediaOutputsRefSchema, reviewMediaFilesRefSchema, reviewSoundSchema, REVIEW_SOUND_MAX_BYTES, REVIEW_WHOLE_AUDIO_MAX_BYTES, REVIEW_OUTPUTS_MAX_BYTES, REVIEW_FILES_MAX_BYTES, validateReviewMediaRecord, validateReviewMediaState, validateReviewSource, type ReviewMediaFailure, type ReviewMediaOutputs, type ReviewMediaRecord, type ReviewMediaState, type StudioReviewSource, type StudioReviewItems, type StudioReviewSound, type StudioReviewSoundEntry, type StudioReviewItem } from "../../../../core/src/studio/review-media.ts";
+import { reviewMediaOutputsSchema, reviewMediaItemsSchema, reviewMediaItemsRefSchema, reviewMediaStagedFilesSchema, reviewMediaOutputsRefSchema, reviewMediaFilesRefSchema, reviewSoundSchema, studioReviewPartsDigest, REVIEW_SOUND_MAX_BYTES, REVIEW_WHOLE_AUDIO_MAX_BYTES, REVIEW_OUTPUTS_MAX_BYTES, REVIEW_FILES_MAX_BYTES, validateReviewMediaRecord, validateReviewMediaState, validateReviewSource, type ReviewMediaFailure, type ReviewMediaOutputs, type ReviewMediaRecord, type ReviewMediaState, type StudioReviewSource, type StudioReviewItems, type StudioReviewSound, type StudioReviewSoundEntry, type StudioReviewItem } from "../../../../core/src/studio/review-media.ts";
 import { TRANSCRIBE_MAX_WAV_BYTES, TranscribeError } from "../../../../bridge/src/inspection/transcribe.ts";
 import { REVIEW_MEDIA_TIMEOUT_MS, TRANSCRIBE_TIMEOUT_MS } from "../../../../bridge/src/sandbox-launch.ts";
 import { GcsPreconditionError, type GcsObjectMetadata } from "../../../../core/src/gcs-driver.ts";
@@ -1147,7 +1147,7 @@ async function deriveWithHeartbeat(rt: StudioReviewJobRuntime, address: StudioAd
   }, LEASE_MS / 3);
   try {
     if (!(await rt.db.transaction((tx) => readClaim(tx, rt, address, id, claim))).held) throw new MediaFailure("worker_unavailable", "Review lease was lost");
-    const send = await reviewDecoderSend(rt, address, id, claim, { operation: "derive", digest: input.program.digest, rate: input.rate, windows: input.windows }, REVIEW_MEDIA_TIMEOUT_MS, controller.signal);
+    const send = await reviewDecoderSend(rt, address, id, claim, { operation: "derive", digest: input.program.digest, ...(input.parts ? { parts: input.parts.map(({ digest, mediaType }) => ({ digest, mediaType })) } : {}), rate: input.rate, windows: input.windows }, REVIEW_MEDIA_TIMEOUT_MS, controller.signal);
     const output = await rt.media.tool.derive({ ...input, send });
     await renewal;
     if (!held) throw new MediaFailure("worker_unavailable", "Review lease was lost");
@@ -1541,20 +1541,28 @@ export async function runStudioReviewMedia(rt: StudioReviewJobRuntime, address: 
     if (declaredFrames !== null && (declaredFrames > REVIEW_MAX_FRAMES || joins.some((join) => join.at >= declaredFrames))) throw new MediaFailure(declaredFrames > REVIEW_MAX_FRAMES ? "too_long" : "invalid_source", "Review joins exceed the program");
     const active = source.programs.find((program) => program.key === "GRADED") ?? source.programs[0]!;
     const programs = [active, ...source.programs.filter((program) => program !== active)];
-    const requestedWindows = active.mediaType === "video/mp4" ? joins.map((join) => {
+    const requestedWindows = joins.map((join) => {
       const start = Math.max(0, join.at - 60);
       const end = source.frames === null ? join.at + 60 : Math.min(source.frames, join.at + 60);
       return { start, duration: end - start };
-    }) : [];
+    });
     const proxies: ReviewMediaOutputs["proxies"][number][] = [];
     let first: ReviewMediaOutcome | null = null;
     let windows: (ReviewMediaOutputs["windows"][number] & Join)[] = [];
     for (const program of programs) {
-      const media = await rt.media.store.stat(address, program.digest);
+      const parts: StudioStoredMedia[] | undefined = "parts" in program ? [] : undefined;
+      if ("parts" in program && parts) for (const part of program.parts) {
+        const stored = await rt.media.store.stat(address, part.digest);
+        if (!stored) throw new MediaFailure("source_missing", "A program part is missing");
+        if (stored.mediaType !== part.mediaType) throw new MediaFailure("invalid_source", "Program part media type does not match its source");
+        parts.push(stored);
+      }
+      const digest = "parts" in program ? studioReviewPartsDigest(program.parts) : program.digest;
+      const media = parts ? { digest, mediaType: "audio/mp4", bytes: parts.reduce((sum, part) => sum + part.bytes, 0), durationSeconds: null } : await rt.media.store.stat(address, digest);
       if (media === null) throw new MediaFailure("source_missing", "Program media is missing");
       if (media.mediaType !== program.mediaType) throw new MediaFailure("invalid_source", "Program media type does not match its source");
-      const outcome = await deriveWithHeartbeat(rt, address, id, claim, { owner, program: media, rate: source.rate, windows: program === active ? requestedWindows : [], guard });
-      if (outcome.sourceDigest !== program.digest || outcome.copy.frames !== outcome.probe.frames || !Number.isFinite(outcome.probe.durationSeconds) || outcome.probe.durationSeconds <= 0 ||
+      const outcome = await deriveWithHeartbeat(rt, address, id, claim, { owner, program: media, ...(parts ? { parts } : {}), rate: source.rate, windows: program === active ? requestedWindows : [], guard });
+      if (outcome.sourceDigest !== digest || outcome.copy.frames !== outcome.probe.frames || !Number.isFinite(outcome.probe.durationSeconds) || outcome.probe.durationSeconds <= 0 ||
         (source.rate !== null && source.rate !== outcome.probe.rate) || (source.frames !== null && source.frames !== outcome.probe.frames) ||
         (first !== null && (outcome.probe.rate !== first.probe.rate || outcome.probe.frames !== first.probe.frames || outcome.tool.version !== first.tool.version))) {
         throw new MediaFailure("invalid_source", "Program media does not match the review timeline");
@@ -1579,10 +1587,10 @@ export async function runStudioReviewMedia(rt: StudioReviewJobRuntime, address: 
     }
     if (first === null) throw new MediaFailure("invalid_source", "Review source has no program");
     for (const proxy of proxies) await verifyFile(rt.media.store, address, proxy, proxy.mediaType);
-    for (const window of windows) await verifyFile(rt.media.store, address, window, "video/mp4");
+    for (const window of windows) await verifyFile(rt.media.store, address, window, first.copy.mediaType);
     if (first.preview !== null) await verifyFile(rt.media.store, address, first.preview, "image/jpeg");
     if (first.strip !== null) await verifyFile(rt.media.store, address, first.strip, "image/jpeg");
-    const activeMedia = await rt.media.store.stat(address, active.digest);
+    const activeMedia = await rt.media.store.stat(address, "parts" in active ? first.copy.digest : active.digest);
     if (!activeMedia) throw new MediaFailure("source_missing", "Program media is missing");
     const soundEntries: StudioReviewSoundEntry[] = [
       await soundForTarget(rt, address, id, claim, attemptStarted, { kind: "program", key: active.key }, activeMedia, first.copy, first.sound),
@@ -1599,7 +1607,7 @@ export async function runStudioReviewMedia(rt: StudioReviewJobRuntime, address: 
         } catch { previousItems = null; previousSound = null; }
       }
     }
-    const speechCache = new Map<string, StudioReviewSoundEntry>([[JSON.stringify([active.digest, first.copy.mediaType === "audio/mp4" && first.copy.bytes <= REVIEW_WHOLE_AUDIO_MAX_BYTES]), soundEntries[0]!]]);
+    const speechCache = new Map<string, StudioReviewSoundEntry>([[JSON.stringify([activeMedia.digest, first.copy.mediaType === "audio/mp4" && first.copy.bytes <= REVIEW_WHOLE_AUDIO_MAX_BYTES]), soundEntries[0]!]]);
     for (const track of source.itemClips ? source.tracks : []) for (const item of track.items) {
       if (!item.source) continue;
       const ref = { artifactId: item.source.artifactId, revision: item.source.revision, digest: item.source.digest };
@@ -1747,7 +1755,7 @@ export async function readStudioReviewSound(store: StudioMediaStore, address: St
     const source = await readSource(store, address, read.record);
     const program = source.programs.find((entry) => entry.key === "GRADED") ?? source.programs[0];
     if (!active || !program || entries[0]?.target.kind !== "program" || entries[0].target.key !== active.key ||
-      entries[0].source.digest !== program.digest || entries[0].source.mediaType !== program.mediaType) return null;
+      entries[0].source.digest !== ("parts" in program ? active.digest : program.digest) || entries[0].source.mediaType !== program.mediaType) return null;
     if (!!outputs.items !== !!items || (outputs.items && canonicalStateJson(items?.ref) !== canonicalStateJson(outputs.items))) return null;
     if (entries.length !== 1 + (items?.entries.length ?? 0)) return null;
     const expectedItems = source.itemClips ? source.tracks.flatMap((track) => track.items.filter((item) => item.source).map((item) => ({ track: track.id, id: item.id, source: item.source! }))) : [];
@@ -2091,7 +2099,8 @@ export async function studioPlayerMade(rt: StudioReviewRuntime, address: StudioA
     const ref = (digest: string, kind: StudioMediaRef["kind"]) => studioMediaRef({ productionId: address.productionId, stageId: input.stageId, artifactId: read.record.id, revision: read.record.version, digest, kind });
     const media: Record<string, StudioMediaRef> = {};
     for (const proxy of read.state.outputs.proxies) media[studioReviewTargetUrl(proxy.digest, proxy.mediaType)] = ref(proxy.digest, proxy.mediaType.startsWith("audio/") ? "audio" : "video");
-    for (const window of read.state.outputs.windows) media[studioReviewTargetUrl(window.digest, "video/mp4")] = ref(window.digest, "video");
+    const windowMedia = read.state.outputs.proxies.find((proxy) => proxy.key === "GRADED")?.mediaType ?? read.state.outputs.proxies[0]?.mediaType;
+    if (windowMedia) for (const window of read.state.outputs.windows) media[studioReviewTargetUrl(window.digest, windowMedia)] = ref(window.digest, windowMedia === "audio/mp4" ? "audio" : "video");
     timelines.push({ version: read.record.version, label: source.label, otio: ref(read.state.outputs.timeline.digest, "timeline"), media });
   }
   const current = input.versions[input.versions.length - 1]!;

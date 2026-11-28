@@ -356,11 +356,11 @@ export function useSession(session: SessionView | null): void {
 }
 
 /** Sends recording bytes using the current session's CSRF token. */
-export async function uploadStudioRecording(path: string, bytes: ArrayBuffer, mediaType: string): Promise<{ revision: number }> {
+export async function uploadStudioRecording(path: string, bytes: ArrayBuffer, mediaType: string): Promise<{ artifactId?: string; revision: number; setRevision?: number }> {
   const headers: Record<string, string> = { accept: "application/json", "content-type": mediaType };
   if (sessionToken !== undefined) headers["x-csrf-token"] = sessionToken;
   const response = await fetch(path, { method: "PUT", credentials: "same-origin", headers, body: bytes });
-  return answer<{ revision: number }>(response);
+  return answer<{ artifactId?: string; revision: number; setRevision?: number }>(response);
 }
 
 /** The person's IANA time zone, which the server uses only for the day and month in lines. */

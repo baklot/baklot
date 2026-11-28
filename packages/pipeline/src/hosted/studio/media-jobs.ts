@@ -120,6 +120,8 @@ export interface StudioMediaStep { readonly kind: "sent" | "polled" | "finished"
 const SYSTEM = { kind: "system", component: "studio.media" } as const;
 const EDIT_DETAIL = "an edit runs only as a step of changing a still or a shot by a note, or of staging a real product";
 const DURATION_DETAIL = "The input's measured duration is unavailable. Nothing was sent or reserved.";
+export const STUDIO_MUSIC_MIN_SECONDS = 5;
+export const STUDIO_MUSIC_MAX_SECONDS = 240;
 const nonempty = (max: number) => z.string().min(1).max(max).refine((value) => /\S/.test(value));
 const inputRef = z.object({ artifactId: artifactIdSchema, revision: z.number().int().positive().safe(), digest: digestSchema, mediaType: nonempty(200), durationSeconds: z.number().finite().positive().nullable() }).strict();
 const area = z.object({ x: z.number().finite().min(0).max(1), y: z.number().finite().min(0).max(1), width: z.number().finite().positive().max(1), height: z.number().finite().positive().max(1) }).strict().refine((value) => value.x + value.width <= 1 && value.y + value.height <= 1).nullable();
@@ -131,7 +133,7 @@ const draftSchema = z.discriminatedUnion("kind", [
  z.object({ kind: z.literal("speech"), text: nonempty(5000), voice: z.object({ provider: z.enum(["elevenLabs", "atlasCloud"]), id: nonempty(200) }).strict(), languageCode: nonempty(50).nullable(), settings: z.unknown().nullable() }).strict(),
  z.object({ kind: z.literal("sound_effect"), description: nonempty(450), durationSeconds: z.number().finite().min(1).max(22) }).strict(),
  z.object({ kind: z.literal("lip_sync"), video: inputRef, audio: inputRef }).strict(),
- z.object({ kind: z.literal("music"), brief: nonempty(1000), title: nonempty(80), durationSeconds: z.number().finite().min(5).max(240), instrumental: z.boolean() }).strict(),
+ z.object({ kind: z.literal("music"), brief: nonempty(1000), title: nonempty(80), durationSeconds: z.number().finite().min(STUDIO_MUSIC_MIN_SECONDS).max(STUDIO_MUSIC_MAX_SECONDS), instrumental: z.boolean() }).strict(),
 ]);
 const priorOutcomeSchema = z.discriminatedUnion("outcome", [
  z.object({ outcome: z.literal("result"), artifactId: artifactIdSchema, revision: z.number().int().positive().safe(), digest: digestSchema, mediaType: nonempty(200), operationId: nonempty(500), provider: nonempty(200), model: nonempty(500) }).strict(),
