@@ -30,7 +30,7 @@ function boardTile(card: BoardCard): HTMLElement {
     shows === "" ? null : h("div", { class: "board-text" }, shows),
     card.clauses.length === 0 ? null : h("div", { class: "board-must" }, h("strong", null, "Must show: "), card.clauses.join("; ")),
     card.label === "" ? null : h("div", { class: "small" }, card.label),
-  ].filter((part): part is HTMLElement => part !== null);
+  ].filter((part): part is HTMLDivElement => part !== null);
   return h(
     "li",
     null,

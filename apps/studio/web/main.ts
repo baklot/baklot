@@ -45,6 +45,7 @@ import { toolScreen } from "./screens/tool.ts";
 import { techniqueScreen } from "./screens/technique.ts";
 import { sharedRefusal } from "./shared-refusals.ts";
 import { loadChecksStyles } from "./checks-styles.ts";
+import { LazySheetTimeout } from "./lazy-sheet.ts";
 import { loadWorkspaceStyles } from "./workspace-styles.ts";
 import { loadSharedStyles } from "./shared-styles.ts";
 import { loadBoardStyles } from "./board-styles.ts";
@@ -462,12 +463,13 @@ async function renderConsent(context: RouteContext, signedIn: SessionView): Prom
  */
 async function renderStudio(context: RouteContext, signedIn: SessionView, notice: StudioNotice | null = null): Promise<void> {
   // The owner's grouped home draws with the shared sheet, which starts with the read; one that is late or fails leaves it plain.
-  const sheet = signedIn.standing === "owner" ? loadSharedStyles().catch(() => undefined) : undefined;
+  const sheet = signedIn.standing === "owner" ? loadSharedStyles().then(() => true, (error: unknown) => error instanceof LazySheetTimeout) : undefined;
   const view = await api.studioHome();
   if (context.signal.aborted) return;
   if (view.grouping !== undefined) {
-    await (sheet ?? loadSharedStyles().catch(() => undefined));
+    const styled = await (sheet ?? loadSharedStyles().then(() => true, (error: unknown) => error instanceof LazySheetTimeout));
     if (context.signal.aborted) return;
+    if (!styled) return showMessage(STUDIO_UPDATED);
   }
   const clients = view.grouping?.showClients === true ? view.grouping.clients : null;
   const openClient = clients === null || !view.canCreate ? null : () => {
@@ -545,15 +547,12 @@ async function createProduction(body: StudioCommissionCreateBody): Promise<void>
   router.navigate(productionPath(created.productionId));
 }
 
-/** The shared screens' chunk and sheet, started together. A page starts them with its own reads and hands them to `sharedScreens`. A failed chunk is null; a failed sheet is not. */
+/** The shared screens' chunk and sheet, started together. A page starts them with its own reads and hands them to `sharedScreens`. A chunk or sheet that is gone is null (the update notice); a sheet that is only late is not. */
 function startSharedScreens() {
-  // Only a chunk that cannot be imported means the studio was updated under this tab. A sheet that fails or is late (its deadline) leaves
-  // the page plain: it never discards a read that succeeded, and it never shows the update notice.
-  const styled = loadSharedStyles().catch(() => undefined);
-  return import("./screens/shared.ts").then(async (module) => {
-    await styled;
-    return module;
-  }, () => null);
+  // A chunk or a sheet that is gone means the studio was updated under this tab. A sheet that is only late (its deadline) leaves the
+  // page plain: it never discards a read that succeeded, and it never shows the update notice.
+  const styled = loadSharedStyles().then(() => true, (error: unknown) => error instanceof LazySheetTimeout);
+  return import("./screens/shared.ts").then(async (module) => ((await styled) ? module : null), () => null);
 }
 
 /** A deploy can remove either asset while this tab still runs the old entry, and the sheet has a deadline. Wait for both before drawing. */

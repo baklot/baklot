@@ -1,6 +1,14 @@
 /** How long a lazy stylesheet may take before the page goes on without it. */
 export const LAZY_SHEET_DEADLINE_MS = 8000;
 
+/** A lazy sheet that did not answer in time: a slow request, not a sheet that is gone. A page may go on without it. */
+export class LazySheetTimeout extends Error {
+  constructor(label: string) {
+    super(`${label} stylesheet did not load in time`);
+    this.name = "LazySheetTimeout";
+  }
+}
+
 /**
  * One loader for a lazy stylesheet (the shared pages', the storyboard viewer's, the Checks pages', the workspace pages'). It adds
  * the sheet's link once and settles on `load`, on `error`, or at the deadline. An error or a deadline removes the link and forgets
@@ -16,7 +24,7 @@ export function lazySheet(href: string, label: string, deadlineMs: number = LAZY
     const link = document.createElement("link");
     link.rel = "stylesheet";
     link.href = href;
-    const timer = setTimeout(() => fail(new Error(`${label} stylesheet did not load in time`)), deadlineMs);
+    const timer = setTimeout(() => fail(new LazySheetTimeout(label)), deadlineMs);
     function fail(error: Error): void {
       clearTimeout(timer);
       link.remove();

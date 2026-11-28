@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
-import { LAZY_SHEET_DEADLINE_MS, lazySheet } from "../web/lazy-sheet.ts";
+import { LAZY_SHEET_DEADLINE_MS, LazySheetTimeout, lazySheet } from "../web/lazy-sheet.ts";
 
 /** A `<link>` as the loader uses one: attributes it sets, listeners it adds, and removal from the head. */
 class FakeLink {
@@ -122,9 +122,14 @@ describe("a lazy stylesheet", () => {
   test("the deadline is a failure of the sheet, with its own message, not of the page", async () => {
     const load = lazySheet("/l-x.css", "Workspace", 50);
     const stalled = load();
-    const rejection = stalled.then(() => "loaded", (error: Error) => error.message);
+    const rejection = stalled.then(() => "loaded", (error: Error) => [error instanceof LazySheetTimeout, error.message]);
     world.advance(50);
-    expect(await rejection).toBe("Workspace stylesheet did not load in time");
+    expect(await rejection).toEqual([true, "Workspace stylesheet did not load in time"]);
+    // A sheet that is gone is another failure, which a page may treat as a stale tab.
+    const gone = lazySheet("/l-y.css", "Y")();
+    const reason = gone.then(() => "loaded", (error: Error) => error instanceof LazySheetTimeout);
+    world.links.at(-1)!.fire("error");
+    expect(await reason).toBe(false);
   });
 
   test("each of the four loaders on its own sheet: stall, deadline, retry, kept", async () => {
