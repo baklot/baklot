@@ -15,7 +15,7 @@ import { operationClassSettingsPath } from "../../../../packages/pipeline/src/ho
 import { hostedActionPath, type Action } from "../../../../packages/pipeline/src/hosted/production-state.ts";
 import { loadHistory } from "../../../../packages/pipeline/src/hosted/state-history.ts";
 import { studioDigest, studioPolicyPath, studioProductionScope } from "../../../../packages/pipeline/src/hosted/studio/contract.ts";
-import { readStudioCallBudget, studioCallBudgetId, studioWorkBilledTo } from "../../../../packages/pipeline/src/hosted/studio/call-budget.ts";
+import { readStudioCallBudget, STUDIO_EDITORIAL_PRICE_LINE, studioCallBudgetId, studioEditorialMakeConfirmationPath, studioWorkBilledTo } from "../../../../packages/pipeline/src/hosted/studio/call-budget.ts";
 import { readStudioPolicy } from "../../../../packages/pipeline/src/hosted/studio/production.ts";
 import { validateCaptions } from "../../../../packages/core/src/studio/documents/captions.ts";
 import { advanceEditorial } from "../../../../packages/pipeline/src/hosted/studio/editorial/advance.ts";
@@ -514,6 +514,36 @@ async function runEditorial(stack: LaneStack): Promise<StudioLaneResult> {
     lines.push("deferred Titles: owner saw and confirmed its finite price; the same make queued with that budget");
     await chooseExecutor(page, "assistant", executor.revision + 1);
     lines.push("deferred Mix: owner saw and confirmed its finite price; the same make queued with that budget");
+    for (const item of [
+      { stageId: "mix", workId: heldEntry.workId, budgetId: pricedMix.budgetId },
+      { stageId: "titles-captions", workId: titleEntry.workId, budgetId: pricedTitles.budgetId },
+    ]) {
+      const reheld = await readAgentWork(stack.local.deps.db, address, item.workId);
+      requireThat(reheld?.state === "held" && reheld.hold?.detail === STUDIO_EDITORIAL_PRICE_LINE,
+        `${item.stageId} did not return to its price hold after the executor changed`);
+      const listed = await listProductionWork(client, seed.productionId);
+      requireThat(listed !== null && typeof listed === "object" && "items" in listed && Array.isArray(listed.items),
+        `the assistant's ${item.stageId} work list is unavailable`);
+      requireThat(!listed.items.some((work: unknown) => work !== null && typeof work === "object" && "workId" in work && work.workId === item.workId),
+        `the assistant could see ${item.stageId} before its price was reconfirmed`);
+      const freshPrice = await waitStage(page, root, item.stageId, (view) => view.call.kind === "waiting" && view.call.confirmMake === true);
+      requireThat(freshPrice.call.kind === "waiting" && freshPrice.call.line.includes("connected assistant") && freshPrice.call.line.includes("charges nothing"),
+        `${item.stageId} did not show the connected assistant's price`);
+      await visit(page, stack.local.origin, seed.productionId, item.stageId);
+      requireThat((await page.locator("main").innerText()).includes(freshPrice.call.line), `${item.stageId}'s new quote was not shown on the page`);
+      const response = page.waitForResponse((value) => new URL(value.url()).pathname === `${root}/stages/${item.stageId}/work/confirm` && value.request().method() === "POST");
+      await page.getByRole("button", { name: "Confirm this make" }).click();
+      const result = await response;
+      requireThat(result.status() === 200, `${item.stageId} assistant price confirmation refused: ${result.status()} ${await result.text()}`);
+      const requeued = await readAgentWork(stack.local.deps.db, address, item.workId);
+      requireThat(requeued?.state === "queued" && requeued.budgetId === item.budgetId,
+        `${item.stageId} did not requeue the same make under its own budget`);
+      const budget = await readStudioCallBudget(stack.local.deps.db, address, item.budgetId);
+      const confirmation = await stack.local.deps.db.get<{ executor?: unknown; ceilingMicros?: unknown }>(studioEditorialMakeConfirmationPath(address, item.workId));
+      requireThat(budget?.ceilingMicros === 0 && budget.committedMicros === 0 && confirmation?.executor === "assistant" && confirmation.ceilingMicros === 0,
+        `${item.stageId} did not record the assistant's zero-price confirmation`);
+    }
+    lines.push("executor change: Mix and Titles returned to a price hold; the owner confirmed the connected assistant's zero price for each");
     const standard = STUDIO_LOUDNESS_STANDARDS.standards.find((item) => item.id === "ebu-r128");
     requireThat(standard, "the EBU standard is absent");
     const grade = {
