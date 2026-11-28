@@ -164,6 +164,8 @@ export type StudioArtifactSnapshot = {
   readonly boardIndex?: StudioBoardIndex;
   /** Present on animatic revisions made by the animatic maker: the measurement, the timeline file and the files it names. */
   readonly animatic?: StudioAnimaticEvidenceRecord;
+  /** Speech operation facts resolved from a voice take's recorded lineage. */
+  readonly voice?: { readonly provider: string; readonly voiceId: string; readonly settings: Json };
 };
 
 type StudioBindingLayer = { readonly kind: "project"; readonly projectId: string };

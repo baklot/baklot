@@ -23,7 +23,7 @@ import { readStudioEscalationApplied } from "./applied-escalations.ts";
 import { studioRepairSteering } from "./check-words.ts";
 import { applyStudioEscalationOutcome, StudioEscalationInFlight, StudioEscalationRefused, studioEscalationConsentAuthority } from "./escalation.ts";
 import { readStudioCommission } from "./commission-store.ts";
-import { shotUnit, studioDigest, studioSubjectKey, INTENT_UNIT, type StudioGenerationAuthority, type StudioRunValue, type StudioRuntime, type StudioUnitRef } from "./contract.ts";
+import { AUDIO_UNIT, shotUnit, studioDigest, studioSubjectKey, INTENT_UNIT, type StudioGenerationAuthority, type StudioRunValue, type StudioRuntime, type StudioUnitRef } from "./contract.ts";
 import { enqueueStudioGateAction, unitViewOf } from "./controller.ts";
 import { outstandingStudioActions, studioSerializingAmong, StudioControllerRefused, type StudioAddress } from "./controller-core.ts";
 import { enqueueStudioGeneration } from "./generation.ts";
@@ -36,6 +36,10 @@ import { coverageKey, studioActCoverage, studioActUsedOnStep, studioAttemptHeld,
 import { candidateAwaitsReview, readStudioProductionRead, stillRejectedByRound, type StudioProductionRead, type StudioProductionShotRead } from "./production-read.ts";
 import { studioStillRoundStage, studioTakeRoundStage } from "./production-rounds.ts";
 import { buildStudioSourceLedger, renderStudioReel, requestStudioReelReviewMedia, StudioReelUnavailable, type StudioReelStage } from "./reels.ts";
+import { stepStudioAudio } from "./production-audio-work.ts";
+import { STUDIO_AUDIO_STAGES, studioAudioUnitsOf, type StudioAudioStage } from "./production-audio-read.ts";
+import { readStudioLipSyncNeeds, stepStudioLipSync } from "./production-lipsync.ts";
+import { readStudioRequestedUnits, readStudioTakeAsks, studioAudioReviseUnits, studioSteeringLines, type StudioRevisedUnit } from "./production-revise.ts";
 import { makeStudioTransformTake, type StudioEscalationTransform } from "./production-transforms.ts";
 import { STUDIO_GATE_RELEASE } from "./release-data.ts";
 import { readStudioWorkFence, StudioWorkStopped } from "./resume-hold.ts";
@@ -192,7 +196,7 @@ function missingFreeGroup(read: StudioProductionRead, unitId: string, gate: stri
 }
 
 /** Whether every input stage of one stage is accepted under its current binding, as an agent read is claimed. */
-async function inputsAccepted(ctx: Context, read: StudioProductionRead, stageId: "sources" | "takes" | "shot-review"): Promise<boolean> {
+async function inputsAccepted(ctx: Context, read: StudioProductionRead, stageId: "sources" | "takes" | "shot-review" | StudioAudioStage): Promise<boolean> {
   const { rt, address } = ctx;
   const intent = read.view.evaluation === null ? undefined : unitViewOf(read.view.evaluation.graph, INTENT_UNIT.id);
   try {
@@ -349,7 +353,7 @@ async function stepGates(ctx: Context, read: StudioProductionRead): Promise<bool
  * deciding technical failure buys one repair steered by what was measured, and a person's reject of this take buys the next
  * one steered by their note. An editorial failure never buys a take.
  */
-function nextTake(ctx: Context, read: StudioProductionRead, item: StudioProductionShotRead): { readonly steering: readonly string[] } | null {
+function nextTake(ctx: Context, read: StudioProductionRead, item: StudioProductionShotRead, ask?: StudioRevisedUnit): { readonly steering: readonly string[] } | null {
   const unit = shotUnit(item.shot.id).id;
   if (!hasArtifact(item.approvedStill) || hasArtifact(item.acceptedTake) || item.attempts === null) return null;
   if (item.attempts.escalation.required) {
@@ -373,15 +377,18 @@ function nextTake(ctx: Context, read: StudioProductionRead, item: StudioProducti
     }
   }
   const note = takeRejectNote(read.view.review, item.shot.id, item.take.digest);
-  return note === null ? null : { steering: [note] };
+  if (note !== null) return { steering: [note] };
+  return ask === undefined ? null : { steering: studioSteeringLines(ask.steering) };
 }
 
 /** Step 4: the next take of a shot whose still a person approved, one action at a time. */
 async function stepTakes(ctx: Context, read: StudioProductionRead): Promise<boolean> {
-  if (!read.shots.some((item) => nextTake(ctx, read, item) !== null)) return false;
+  // A Send back on Takes or Shot review asks a new take of each shot a note is pinned to, steered by the note.
+  const asks = await readStudioTakeAsks(ctx.rt, ctx.address, read);
+  if (!read.shots.some((item) => nextTake(ctx, read, item, asks.get(item.shot.id)) !== null)) return false;
   if (!await inputsAccepted(ctx, read, "takes")) return false;
   for (const item of read.shots) {
-    const next = nextTake(ctx, read, item);
+    const next = nextTake(ctx, read, item, asks.get(item.shot.id));
     if (next === null || await retryBlocked(ctx, read, item.shot.id, "take")) continue;
     if (await enqueue(ctx, read, item.shot.id, "take", next.steering)) return true;
   }
@@ -498,7 +505,12 @@ export function takeRoundShots(read: StudioProductionRead): readonly string[] {
 
 /** Step 7: one round of takes, opened for every take that passed its technical checks and waits for a person, once Takes is accepted. */
 async function stepTakeRound(ctx: Context, read: StudioProductionRead): Promise<boolean> {
-  const ready = takeRoundShots(read);
+  // A take whose person speaks a line the studio recorded is judged after its lip sync, which makes the take a person sees.
+  const needs = await readStudioLipSyncNeeds(ctx.rt, ctx.address, read);
+  const ready = takeRoundShots(read).filter((shotId) => {
+    const need = needs.get(shotId);
+    return need === undefined || (need.kind === "held" && need.reason === "decision_required");
+  });
   if (ready.length === 0) return false;
   if (!await inputsAccepted(ctx, read, "shot-review")) return false;
   try {
@@ -530,13 +542,21 @@ async function stepReels(ctx: Context, read: StudioProductionRead): Promise<bool
   const { rt, address } = ctx;
   if (ctx.act.kind !== "work_finished" || rt.tools === undefined || rt.media === undefined) return false;
   const reels = ctx.deps.reels ?? RENDER_IN_PROCESS;
-  try {
-    if (read.shots.some((item) => item.take.ok && item.take.current)) {
-      const made = await reels.render(rt, address, "takes", ctx.epoch);
-      const review = await reels.review(rt, address, "takes", ctx.epoch);
-      if (made.kind === "made") ctx.result.opened.push("reel:takes");
+  const shown: readonly StudioReelStage[] = ["takes", ...STUDIO_AUDIO_STAGES.filter((stage) => audioUnitsMade(read, stage))];
+  for (const stage of shown) {
+    if (stage === "takes" && !read.shots.some((item) => item.take.ok && item.take.current)) continue;
+    try {
+      const made = await reels.render(rt, address, stage, ctx.epoch);
+      const review = await reels.review(rt, address, stage, ctx.epoch);
+      if (made.kind === "made") ctx.result.opened.push(`reel:${stage}`);
       if (made.kind === "made" || review.started) return true;
+    } catch (error) {
+      if (!(error instanceof StudioReelUnavailable || error instanceof StateConflict)) throw error;
+      hold(ctx, stage, "not_started", error.message);
+      return false;
     }
+  }
+  try {
     const media = [...read.view.state.artifacts.values()].filter((item) => item.content === null);
     if (media.length === 0) return false;
     const stored = await rt.db.get<unknown>(`${hostedProductionPath(address.accountId, address.productionId)}/sourceLedger/current`);
@@ -554,6 +574,74 @@ async function stepReels(ctx: Context, read: StudioProductionRead): Promise<bool
   }
 }
 
+/** Whether the stage has a current take of at least one of its units, which is what its reel shows. */
+function audioUnitsMade(read: StudioProductionRead, stage: StudioAudioStage): boolean {
+  const listed = studioAudioUnitsOf(read.view.state, stage);
+  return listed.kind === "ready" && listed.units.some((unit) => unit.take !== null && unit.current);
+}
+
+/**
+ * Step 7: narration, music and sound beds, one at a time, once each stage's inputs are accepted: a take kept from the animatic costs
+ * nothing and leaves the engine free; any other make is one media job and ends the call until it finishes.
+ */
+async function stepAudio(ctx: Context, read: StudioProductionRead): Promise<"progressed" | "action" | null> {
+  const made = await stepStudioAudio({
+    rt: ctx.rt, address: ctx.address, read, epoch: ctx.epoch,
+    accepted: (stage) => inputsAccepted(ctx, read, stage),
+    hold: (unit, reason, detail) => hold(ctx, unit, reason, detail),
+    requested: async (stage) => {
+      const listed = studioAudioUnitsOf(read.view.state, stage);
+      if (listed.kind !== "ready") return null;
+      const asked = await readStudioRequestedUnits(ctx.rt, ctx.address, stage, (unit) => {
+        const named = studioAudioReviseUnits(unit, listed.units);
+        return named.ok ? named.keys : null;
+      });
+      if (asked === null) return null;
+      return { units: new Map([...asked].map(([key, value]) => [key, value.steering])), at: Math.max(0, ...[...asked.values()].map((value) => value.at)) };
+    },
+  });
+  if (made.kept.length > 0) {
+    ctx.result.opened.push(...made.kept.map((key) => `kept:${key}`));
+    return "progressed";
+  }
+  if (made.enqueued.length > 0) {
+    ctx.result.enqueued.push(...made.enqueued);
+    return "action";
+  }
+  return null;
+}
+
+/** Step 7b: lip sync for a take that passed its checks, once the line's voice is made. */
+async function stepLipSync(ctx: Context, read: StudioProductionRead): Promise<boolean> {
+  const needs = await readStudioLipSyncNeeds(ctx.rt, ctx.address, read);
+  if (needs.size === 0) return false;
+  const queued = await stepStudioLipSync({ rt: ctx.rt, address: ctx.address, read, epoch: ctx.epoch, hold: (unit, reason, detail) => hold(ctx, unit, reason, detail) }, needs);
+  if (queued === null) return false;
+  ctx.result.enqueued.push(queued);
+  return true;
+}
+
+/**
+ * Step 7c: the audio checks, once nothing more of the audio is due. Each take made moves the checks' binding, so they run when the
+ * set of takes is settled and not once for every take.
+ */
+async function stepAudioGate(ctx: Context, read: StudioProductionRead): Promise<boolean> {
+  if (!STUDIO_AUDIO_STAGES.some((stage) => audioUnitsMade(read, stage))) return false;
+  if (!missingFreeGroup(read, AUDIO_UNIT.id, "technical")) return false;
+  try {
+    await enqueueStudioGateAction(ctx.rt.db, ctx.address, { unit: AUDIO_UNIT, gate: "technical", authority: "instrument", cost: "free" }, leaseOptions(ctx));
+  } catch (error) {
+    // A plan written after the controller bound its head must be planned again before any check can run on it.
+    const replan = error instanceof StateConflict && /re-plan required/.test(error.message);
+    if (!(error instanceof StudioControllerRefused) && !replan) throw error;
+    hold(ctx, AUDIO_UNIT.id, "binding_unavailable", error.message);
+    return false;
+  }
+  ctx.result.opened.push(`gate:${AUDIO_UNIT.id}/technical`);
+  await runGates(ctx);
+  return true;
+}
+
 async function advanceOnce(ctx: Context, read: StudioProductionRead): Promise<"progressed" | "action" | "idle"> {
   if (await stepLock(ctx, read)) return "progressed";
   if (await stepOutcomes(ctx, read)) return "progressed";
@@ -562,6 +650,10 @@ async function advanceOnce(ctx: Context, read: StudioProductionRead): Promise<"p
   const before = ctx.result.enqueued.length;
   if (await stepTakes(ctx, read) || await stepStills(ctx, read)) return ctx.result.enqueued.length > before ? "action" : "progressed";
   if (await stepRounds(ctx, read)) return "progressed";
+  const audio = await stepAudio(ctx, read);
+  if (audio !== null) return audio;
+  if (await stepLipSync(ctx, read)) return "action";
+  if (await stepAudioGate(ctx, read)) return "action";
   if (await stepReels(ctx, read)) return "progressed";
   if (await stepTakeRound(ctx, read)) return "progressed";
   return "idle";
@@ -575,7 +667,7 @@ async function advanceOnce(ctx: Context, read: StudioProductionRead): Promise<"p
 function drivenGate(action: Action): boolean {
   if (action.kind !== STUDIO_GATE_ACTION_KIND) return false;
   const payload = parseStudioGateActionPayload(action.payload);
-  return payload !== null && payload.authority === "instrument" && (payload.cost ?? "free") === "free" && payload.unitId.startsWith("shot/");
+  return payload !== null && payload.authority === "instrument" && (payload.cost ?? "free") === "free" && (payload.unitId.startsWith("shot/") || payload.unitId === AUDIO_UNIT.id);
 }
 
 /**

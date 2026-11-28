@@ -17,7 +17,6 @@ import type { StudioGateRelease } from "../../../../core/src/studio/gate-release
 import { withHostedExecution, withHostedSpendAuthority } from "../../../../core/src/spend-authority.ts";
 import { hasArtifactProductionGrant, hostedArtifactPath } from "../artifact-grants.ts";
 import { createOwnedArtifactStore, type OwnedArtifact } from "../artifact-registry-v2.ts";
-import { hostedActionId } from "../controller.ts";
 import { captureProviderPollEvidence } from "../provider-poll-evidence.ts";
 import { prepareOperationIndexTransition, type ActionOperationIndex, type PreparedActionOperationMembership } from "../operation-index.ts";
 import { currentHostedOperationId, emptyActionOperationIndex, hostedActionOperationIndexPath, hostedOperationPath, nextStudioAdmissionOrdinal, operationInputDigest, operationTransportDigest, OperationRepository, prepareActionOperationMembership, type DispatchPermit, type OperationAuthority, type ProviderOperation } from "../operation-state.ts";
@@ -35,7 +34,9 @@ import { studioDigest, type StudioCredentials, type StudioInputRef, type StudioM
 import type { StudioStudySource } from "./contract.ts";
 import { assertStudioLease, asJson, outstandingStudioActions, sameStudioCommitFence, studioCommitFence, studioCommitFenceReviewLast, StudioControllerRefused, type StudioAddress, type StudioCommitFence } from "./controller-core.ts";
 import { loadStudioGenerationContext } from "./generation.ts";
-import { loadStudioBindingState } from "./controller.ts";
+import { loadStudioBindingState, readStudioProductionView } from "./controller.ts";
+import { graphStateOf } from "./evaluation.ts";
+import { studioMediaStep as mediaStep } from "./media-step.ts";
 import { studioArtifactInputDigest } from "./graph.ts";
 import { isStudioState, STUDIO_MEDIA_ACTION_FORMAT, STUDIO_MEDIA_ACTION_KIND } from "./kind.ts";
 import { isStudioLibrary, STUDIO_LIBRARY_PRODUCTION_ID } from "./library.ts";
@@ -236,18 +237,34 @@ function isAnimaticSource(operationClass: string, result: StudioMediaResultTarge
 }
 
 /**
+ * The production's own audio and lip sync results: the narration lines, music cues and sound beds the voice, score and sound stages make, and the take a lip
+ * sync makes. Each is bound to the digest the graph computes for its artifact id, so the result stands as current and the next advance does not queue it again.
+ */
+function isProductionAudioResult(operationClass: string, result: StudioMediaResultTarget): boolean {
+ return (operationClass === "final-voice" && result.type === "voice-take" && /^voice-take\/[A-Za-z0-9][A-Za-z0-9._-]*\/[1-9][0-9]*$/.test(result.artifactId))
+  || (operationClass === "score" && result.type === "score-take" && /^score-take\/[1-9][0-9]*$/.test(result.artifactId))
+  || (operationClass === "sound-effect" && result.type === "sound" && /^sound\/[A-Za-z0-9][A-Za-z0-9._-]*\/[1-9][0-9]*$/.test(result.artifactId))
+  || (operationClass === "lip-sync" && result.type === "take" && /^take\/[A-Za-z0-9][A-Za-z0-9._~-]*\/[1-9][0-9]*$/.test(result.artifactId));
+}
+
+/**
  * The artifact input digest a job's result is recorded under, from the dependency graph, with the inputs the result names.
  * A storyboard study binds to its shot and picture constraints. The animatic's scratch narration and temporary score (the
  * artifacts `scratch-narration/<line>` and `temp-score`) bind to what the graph says they were made from, so the result
- * stands as current and the next advance does not queue the same source again. Null for any other result, which is
- * recorded under the request's own digest.
+ * stands as current and the next advance does not queue the same source again. The production's voice, score, sound and lip
+ * sync results bind the same way. Null for any other result, which is recorded under the request's own digest.
  */
 async function graphBinding(db: StateDatabase, address: StudioAddress, operationClass: string, result: StudioMediaResultTarget): Promise<{ readonly digest: string; readonly inputs: readonly ArtifactRef[] } | null> {
  if (operationClass === "board-study") return boardStudyBinding(db, address, result);
- if (!isAnimaticSource(operationClass, result)) return null;
- const binding = studioArtifactInputDigest(await loadStudioBindingState(db, address), result.artifactId);
- if (!binding.ok) throw new StudioAdmissionHeld("prohibition", "The animatic inputs are unavailable. Nothing was sent or reserved.");
- return { digest: binding.digest, inputs: [] };
+ const audio = isProductionAudioResult(operationClass, result);
+ if (!audio && !isAnimaticSource(operationClass, result)) return null;
+ // A take's graph reads the still the person approved, which only the evaluated view resolves.
+ const lipSync = audio && result.type === "take";
+ const binding = lipSync
+  ? studioArtifactInputDigest(graphStateOf((await readStudioProductionView(db, address, null)).state), result.artifactId)
+  : studioArtifactInputDigest(await loadStudioBindingState(db, address), result.artifactId);
+ if (!binding.ok) throw new StudioAdmissionHeld("prohibition", audio ? "The inputs of this result are unavailable. Nothing was sent or reserved." : "The animatic inputs are unavailable. Nothing was sent or reserved.");
+ return { digest: binding.digest, inputs: audio ? result.inputs : [] };
 }
 
 /** The accepted call cannot move between scheduling, admission, and dispatch. */
@@ -284,11 +301,6 @@ async function assertPriorResult(db: StateDatabase, address: StudioAddress, logi
  if (!allowed) throw new StateConflict("prior media artifact is not granted to this address");
 }
 
-/** The logical step of a media job and the action that carries it. Both are made from the step alone, never from the job's input. */
-function mediaStep(address: StudioAddress, value: Pick<StudioMediaJobInput, "unit" | "operationClass" | "attempt">): { readonly logicalStepId: string; readonly actionId: string } {
- const logicalStepId = `media/${value.unit.kind}/${value.unit.id}/${value.operationClass}/${value.attempt}`;
- return { logicalStepId, actionId: hostedActionId(address.productionId, logicalStepId, studioDigest(logicalStepId)) };
-}
 
 /** A paid animatic source held only because the greenlight did not stand: nothing was sent, and nothing stays reserved. */
 function isGreenlightHold(action: Action): boolean {

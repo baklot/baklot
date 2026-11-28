@@ -224,12 +224,20 @@ export function studioProductionSoundBeds(plan: ProductionPlanV3): readonly Stud
  }]);
 }
 
-export function studioProductionMusicDraft(plan: ProductionPlanV3, cue: StudioProductionMusicCue, direction: string, theme: string | null) {
- const brief = [direction.trim(), ...(theme === null || theme.trim() === "" ? [] : [`Theme: ${theme.trim()}`])].filter(Boolean).join("\n").slice(0, 1000);
- if (!brief) throw new Error("a music cue needs a direction");
- return { kind: "music" as const, brief, title: `${plan.title}, cue ${cue.number}`.slice(0, 80), durationSeconds: cue.durationSeconds, instrumental: true as const };
+/** The words a person's note adds to a request: kept whole at the end, with what they follow cut to leave room within the bound. */
+export function studioProductionSteered(base: string, steering: string | null | undefined, bound: number): string {
+ const note = steering?.trim() ?? "";
+ if (note === "") return base.slice(0, bound);
+ const line = `\nChange: ${note}`.slice(0, bound);
+ return `${base.slice(0, Math.max(0, bound - line.length))}${line}`;
 }
 
-export function studioProductionSoundDraft(bed: StudioProductionSoundBed) {
- return { kind: "sound_effect" as const, description: bed.description, durationSeconds: bed.durationSeconds };
+export function studioProductionMusicDraft(plan: ProductionPlanV3, cue: StudioProductionMusicCue, direction: string, theme: string | null, steering?: string | null) {
+ const base = [direction.trim(), ...(theme === null || theme.trim() === "" ? [] : [`Theme: ${theme.trim()}`])].filter(Boolean).join("\n");
+ if (!base) throw new Error("a music cue needs a direction");
+ return { kind: "music" as const, brief: studioProductionSteered(base, steering, 1000), title: `${plan.title}, cue ${cue.number}`.slice(0, 80), durationSeconds: cue.durationSeconds, instrumental: true as const };
+}
+
+export function studioProductionSoundDraft(bed: StudioProductionSoundBed, steering?: string | null) {
+ return { kind: "sound_effect" as const, description: studioProductionSteered(bed.description, steering, 450), durationSeconds: bed.durationSeconds };
 }
