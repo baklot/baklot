@@ -358,14 +358,23 @@ async function renderAgents(signedIn: SessionView, notice = ""): Promise<void> {
 }
 
 /**
+ * The Checks pages' two sheets, started before the page's data is read so the two run together, and settled when both have loaded or
+ * failed (each has its own deadline): a sheet that does not arrive leaves the page plain, not absent.
+ */
+function checksSheets(): Promise<unknown> {
+  return Promise.all([loadSharedStyles(), loadChecksStyles()].map((sheet) => sheet.catch(() => undefined)));
+}
+
+/**
  * Checks, for a confirmer only. Anyone else is answered 404, and reads the not-found page as for a page that does not exist.
  * After a send the page is read again with what was sent, and focus goes back to Add example files; after the budget is set
  * it goes back to the budget's button.
  */
 async function renderChecks(context: RouteContext, signedIn: SessionView, notice: ChecksNotice | null = null): Promise<void> {
+  const styled = checksSheets();
   const view = await accountView(signedIn, () => checksApi.list(context.signal));
   if (view === null || context.signal.aborted) return;
-  const [{ checksScreen }] = await Promise.all([checksScreens(), loadSharedStyles().catch(() => undefined), loadChecksStyles().catch(() => undefined)]);
+  const [{ checksScreen }] = await Promise.all([checksScreens(), styled]);
   if (context.signal.aborted) return;
   drawChrome({ place: "checks" });
   show("checks", "Checks", [checksScreen(view, {
@@ -391,9 +400,10 @@ async function renderCheckSet(context: RouteContext, signedIn: SessionView, noti
   checkSetPoll?.abort();
   const instrument = context.params.instrument ?? "";
   const medium = context.params.medium ?? "";
+  const styled = checksSheets();
   const view = await accountView(signedIn, () => checksApi.set(instrument, medium, context.signal));
   if (view === null || context.signal.aborted) return;
-  const [{ checkSetScreen }] = await Promise.all([checkSetScreens(), loadSharedStyles().catch(() => undefined), loadChecksStyles().catch(() => undefined)]);
+  const [{ checkSetScreen }] = await Promise.all([checkSetScreens(), styled]);
   if (context.signal.aborted) return;
   drawChrome({ place: "checks" });
   const again = (next: string | null, nextFocus: CheckSetFocus, progress: PollProgress | null = null): Promise<void> =>
@@ -534,10 +544,15 @@ async function createProduction(body: StudioCommissionCreateBody): Promise<void>
   router.navigate(productionPath(created.productionId));
 }
 
-/** A deploy can remove either asset while this tab still runs the old entry. Wait for both before drawing. */
-async function sharedScreens(context: RouteContext) {
+/** The shared screens' chunk and sheet, started together. A page starts them with its own reads and hands them to `sharedScreens`. */
+function startSharedScreens() {
+  return Promise.all([import("./screens/shared.ts"), loadSharedStyles()]).then(([module]) => module, () => null);
+}
+
+/** A deploy can remove either asset while this tab still runs the old entry, and the sheet has a deadline. Wait for both before drawing. */
+async function sharedScreens(context: RouteContext, started = startSharedScreens()) {
   if (context.signal.aborted) return null;
-  const screens = await Promise.all([import("./screens/shared.ts"), loadSharedStyles()]).then(([module]) => module, () => null);
+  const screens = await started;
   if (context.signal.aborted) return null;
   if (screens === null) showMessage(STUDIO_UPDATED);
   return screens;
@@ -571,11 +586,12 @@ async function renderProject(context: RouteContext, signedIn: SessionView): Prom
  */
 async function renderSharedLibrary(context: RouteContext, signedIn: SessionView): Promise<void> {
   if (signedIn.standing === "member") return showMessage(NOT_AN_OWNER);
+  const started = startSharedScreens();
   const projectId = context.params.projectId ?? "";
   const view = await api.sharedLibrary(projectId, { kind: context.query.get("kind"), where: context.query.get("where") }).catch(unlessNotFound);
   if (context.signal.aborted) return;
   if (view === null) return renderNotFound();
-  const screens = await sharedScreens(context);
+  const screens = await sharedScreens(context, started);
   if (screens === null) return;
   drawChrome({ place: null });
   show("shared-library", `Shared library · ${view.client.title}`, [screens.sharedLibraryScreen(view, {
@@ -597,6 +613,7 @@ async function renderSharedLibrary(context: RouteContext, signedIn: SessionView)
 async function renderAsset(context: RouteContext, signedIn: SessionView, reloaded = false, kept = "", mayRefresh = true, carried: PollProgress | null = null): Promise<void> {
   if (context.signal.aborted || session !== signedIn) return;
   if (signedIn.standing === "member") return showMessage(NOT_AN_OWNER);
+  const started = startSharedScreens();
   const address = { projectId: context.params.projectId ?? "", type: context.params.type ?? "", key: context.params.key ?? "" };
   const read = await api.asset(address, signedIn.csrfToken, context.signal).then((view) => ({ view }), (error: unknown) => {
     if (error instanceof ApiError) {
@@ -616,7 +633,7 @@ async function renderAsset(context: RouteContext, signedIn: SessionView, reloade
     return guarded(context, (route, current) => renderAsset(route, current, reloaded, "", false, carried));
   }
   const view = read.view;
-  const screens = await sharedScreens(context);
+  const screens = await sharedScreens(context, started);
   if (screens === null || session !== signedIn) return;
   const asset = view.asset;
   drawChrome({ place: null });
@@ -690,6 +707,8 @@ async function renderStage(context: RouteContext, signedIn: SessionView, notice 
   if (turn === null) return;
   const productionId = context.params.productionId ?? "";
   const stageId = context.params.stageId ?? "";
+  // The storyboard viewer's sheet is lazy and starts with the reads; the page draws when both are in or the sheet's deadline passes.
+  const boardSheet = stageId === "storyboard" ? loadBoardStyles().catch(() => undefined) : undefined;
   // Where the page stands in the production's log, read before the frame and the stage: the connection opens after it, so a change
   // made between those reads and the stream opening reaches the page instead of being absorbed into the stream's first position.
   const baseline = await readLiveBaseline(productionId, browserLiveEnv(signedIn.csrfToken));
@@ -697,8 +716,7 @@ async function renderStage(context: RouteContext, signedIn: SessionView, notice 
   const known = frame.phases.some((phase) => phase.stages.some((stage) => stage.id === stageId));
   if (!known) return turn.current() ? showStageNotFound(frame) : undefined;
   const view = await api.stage(productionId, stageId);
-  // The storyboard viewer's sheet is lazy: it is in before the board is drawn, so the board never shows unstyled.
-  if (view.stage.id === "storyboard") await loadBoardStyles();
+  if (view.stage.id === "storyboard") await (boardSheet ?? loadBoardStyles().catch(() => undefined));
   // A page drawn again from a live change, and one drawn again for a refused pin, can both be reading at once. The one that began last is the one
   // the person is waiting on and the one the kept words are put back into: drawing the other over it, after it, would take them out again.
   if (!turn.current()) return;
@@ -947,12 +965,13 @@ async function renderProductionShared(context: RouteContext): Promise<void> {
   const frame = await api.productionFrame(productionId);
   if (context.signal.aborted) return;
   if (frame.viewer.kind === "member") return showStageNotFound(frame);
+  const started = startSharedScreens();
   const read = await api.productionShared(productionId).then((view) => ({ view }), (error: unknown) => {
     if (error instanceof ApiError && error.code === "unplaced") return { moving: sharedRefusal(error) };
     throw error;
   });
   if (context.signal.aborted) return;
-  const screens = await sharedScreens(context);
+  const screens = await sharedScreens(context, started);
   if (screens === null) return;
   const page = "view" in read ? screens.productionSharedScreen(frame, read.view) : h("div", { class: "frame-content assets-page" }, workspaceHead(frame, "Shared", read.moving));
   drawChrome({ place: null, frame });
@@ -965,12 +984,13 @@ async function renderProductionShared(context: RouteContext): Promise<void> {
  */
 async function renderProductionLibrary(context: RouteContext): Promise<void> {
   const productionId = context.params.productionId ?? "";
+  const started = startSharedScreens();
   const frame = await api.productionFrame(productionId);
   if (context.signal.aborted) return;
   const view = await api.productionLibrary(productionId, context.query.get("kind")).catch(unlessNotFound);
   if (context.signal.aborted) return;
   if (view === null) return showStageNotFound(frame);
-  const screens = await sharedScreens(context);
+  const screens = await sharedScreens(context, started);
   if (screens === null) return;
   drawChrome({ place: null, frame });
   show("library", `Library · ${frame.title}`, [frameShell(frame, null, screens.productionLibraryScreen(frame, view, {
@@ -984,12 +1004,14 @@ async function renderProductionLibrary(context: RouteContext): Promise<void> {
  */
 async function renderTeam(context: RouteContext, signedIn: SessionView, notice = "", keepScroll = false, epoch = workspaceEpoch): Promise<void> {
   const productionId = context.params.productionId ?? "";
-  // The pages' own stylesheet loads before they are drawn, so none appears unstyled; a sheet that fails leaves the page plain, not absent.
-  await loadWorkspaceStyles().catch(() => undefined);
+  // The pages' own stylesheet starts with their reads and is awaited just before they are drawn (a sheet that fails or is late leaves the
+  // page plain, not absent, and never holds the reads).
+  const styled = loadWorkspaceStyles().catch(() => undefined);
   const baseline = await readLiveBaseline(productionId, browserLiveEnv(signedIn.csrfToken));
   const frame = await api.productionFrame(productionId);
   // A redraw lets a refused read throw, so it is asked again (renderStable) before the person is told the page is not theirs.
   const view = await workspaceApi.team(productionId).catch(keepScroll ? rethrown : unlessNotFound);
+  await styled;
   if (context.signal.aborted || epoch !== workspaceEpoch) return;
   if (view === null) return showStageNotFound(frame);
   const again = (said: string): void => redrawWorkspace(context, epoch, () => renderTeam(context, signedIn, said, true, epoch));
@@ -1008,11 +1030,13 @@ async function renderTeam(context: RouteContext, signedIn: SessionView, notice =
 /** Production settings: the owner and a delegate read it; a delegate sees no spend. Anyone else gets the frame's not-found page. */
 async function renderSettings(context: RouteContext, signedIn: SessionView, keepScroll = false, epoch = workspaceEpoch): Promise<void> {
   const productionId = context.params.productionId ?? "";
-  // The pages' own stylesheet loads before they are drawn, so none appears unstyled; a sheet that fails leaves the page plain, not absent.
-  await loadWorkspaceStyles().catch(() => undefined);
+  // The pages' own stylesheet starts with their reads and is awaited just before they are drawn (a sheet that fails or is late leaves the
+  // page plain, not absent, and never holds the reads).
+  const styled = loadWorkspaceStyles().catch(() => undefined);
   const baseline = await readLiveBaseline(productionId, browserLiveEnv(signedIn.csrfToken));
   const frame = await api.productionFrame(productionId);
   const view = await workspaceApi.settings(productionId).catch(keepScroll ? rethrown : unlessNotFound);
+  await styled;
   if (context.signal.aborted || epoch !== workspaceEpoch) return;
   if (view === null) return showStageNotFound(frame);
   drawChrome({ place: null, frame });
@@ -1028,12 +1052,14 @@ async function renderSettings(context: RouteContext, signedIn: SessionView, keep
 /** A checkpoint: intent, produce or deliver, for the owner and a delegate. An unknown checkpoint, and anyone else, get the frame's not-found page. */
 async function renderCheckpoint(context: RouteContext, signedIn: SessionView, keepScroll = false, epoch = workspaceEpoch): Promise<void> {
   const productionId = context.params.productionId ?? "";
-  // The pages' own stylesheet loads before they are drawn, so none appears unstyled; a sheet that fails leaves the page plain, not absent.
-  await loadWorkspaceStyles().catch(() => undefined);
+  // The pages' own stylesheet starts with their reads and is awaited just before they are drawn (a sheet that fails or is late leaves the
+  // page plain, not absent, and never holds the reads).
+  const styled = loadWorkspaceStyles().catch(() => undefined);
   const checkpoint = context.params.checkpoint ?? "";
   const baseline = await readLiveBaseline(productionId, browserLiveEnv(signedIn.csrfToken));
   const frame = await api.productionFrame(productionId);
   const view = await workspaceApi.checkpoint(productionId, checkpoint as StudioCheckpointId).catch(keepScroll ? rethrown : unlessNotFound);
+  await styled;
   if (context.signal.aborted || epoch !== workspaceEpoch) return;
   if (view === null) return showStageNotFound(frame);
   drawChrome({ place: null, frame });
