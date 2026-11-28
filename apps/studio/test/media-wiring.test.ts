@@ -1,9 +1,11 @@
-import { afterAll, afterEach, expect, test } from "bun:test";
+import { afterAll, afterEach, expect, spyOn, test } from "bun:test";
 import { readFileSync } from "node:fs";
 import { createServer, request as httpRequest } from "node:http";
 import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { IsolatedMediaClient } from "../../../packages/bridge/src/isolated-media.ts";
+import type { ListeningRoughRequest } from "../../../packages/bridge/src/inspection/listening-rough-types.ts";
 import type { StudioReviewSource } from "../../../packages/core/src/studio/review-media.ts";
 import { MemoryGcsStorageDriver } from "../../../packages/core/src/gcs-driver.ts";
 import { withArtifactScope } from "../../../packages/core/src/gcs-store.ts";
@@ -144,7 +146,7 @@ test("media settings are all present or all absent", () => {
   expect(readDeployedConfig(deployedEnv(settings)).media).toEqual({ bucket: settings.STUDIO_MEDIA_BUCKET, inspectionUrl: settings.STUDIO_INSPECTION_URL, region: "us-central1", job: "studio-media" });
 });
 
-test("deployed startup constructs media without fetching credentials or calling the network", async () => {
+test("deployed startup wires listening rough to the isolated inspection client without calling the network", async () => {
   const listener = createServer(); const port = await listenLoopback(listener); await closeServer(listener);
   let tokens = 0, calls = 0;
   const studio = await startDeployedStudio(deployedEnv({
@@ -155,7 +157,21 @@ test("deployed startup constructs media without fetching credentials or calling 
     mediaDriver: new MemoryGcsStorageDriver(), mediaToken: async () => { tokens++; return "fake-token"; }, vendorFetch: async () => { calls++; throw new Error("unexpected fetch"); },
   });
   try {
-    expect(studio.deps.media?.tool).toBeNull();
+    const tool = studio.deps.media?.tool;
+    expect(typeof tool?.listeningRough).toBe("function");
+    if (!tool?.listeningRough) throw new Error("Deployed listening renderer missing");
+    const request = {} as ListeningRoughRequest;
+    const send = { authorize: async () => {}, signal: () => new AbortController().signal };
+    const refusal = new Error("inspection dispatch observed");
+    const dispatch = spyOn(IsolatedMediaClient.prototype, "listeningRough").mockRejectedValue(refusal);
+    try {
+      await expect(tool.listeningRough({
+        owner: { ...address, unitId: "animatic", operation: "wiring-test" }, request, guard: async () => {}, send,
+      })).rejects.toBe(refusal);
+      expect(dispatch).toHaveBeenCalledTimes(1);
+      expect(dispatch.mock.calls[0]?.[0]).toBe(request);
+      expect(dispatch.mock.calls[0]?.[2]).toBe(send);
+    } finally { dispatch.mockRestore(); }
     expect(tokens).toBe(0); expect(calls).toBe(0);
   } finally { await studio.close(); }
 });

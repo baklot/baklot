@@ -1,18 +1,19 @@
 import type { StudioAgentWorkRecord } from "../../../../../core/src/studio/agent-work.ts";
-import { hostedActionPath, type Action } from "../../production-state.ts";
 import type { StudioAct } from "../act.ts";
 import { animaticSpendStillAuthorized } from "../animatic-greenlight.ts";
-import { readStudioCallBudget, studioCallBudgetId } from "../call-budget.ts";
-import { INTENT_UNIT, studioDigest, studioReviewHeadPath, type StudioMediaActionPayload, type StudioRuntime } from "../contract.ts";
+import { readStudioCallBudget, studioCallBudgetId, studioDecisionBudgetId } from "../call-budget.ts";
+import { INTENT_UNIT, studioDigest, studioReviewHeadPath, type StudioListeningRoughAuthorization, type StudioRuntime } from "../contract.ts";
 import { loadStudioBindingState } from "../controller.ts";
 import { fenceStudioWorkDatabase, type StudioAddress } from "../controller-core.ts";
 import { studioArtifactCurrency, studioGateBinding } from "../graph.ts";
 import { StudioProductionWaiting } from "../held-gates.ts";
 import { STUDIO_LIBRARY_PRODUCTION_ID } from "../library.ts";
-import { STUDIO_MEDIA_ACTION_KIND } from "../kind.ts";
 import { StudioListeningAttemptsExhausted, StudioMediaSlotBusy } from "../media-jobs.ts";
 import { HUMAN_CURRENCY_KEYS, loadStudioReviewState, studioCurrentVersion } from "../review.ts";
+import { readStudioPreparedPrice } from "../price-fence.ts";
+import { readStageCalls, readStageCallsHead } from "../stage-calls.ts";
 import { STUDIO_GATE_RELEASE } from "../release-data.ts";
+import { readStudioListeningAcceptance, type StudioListeningAcceptance } from "./acceptance-order.ts";
 import { makeStudioListeningRough, readStudioListeningRoughAcceptance, StudioListeningRoughRefused, type StudioListeningRoughProgress } from "./listening-rough.ts";
 
 /** Resolve the approval that authorizes this make, not the later act that happened to wake it. */
@@ -40,28 +41,43 @@ export async function studioListeningRoughDue(rt: StudioRuntime, address: Studio
   return (await dueApproval(rt, address)) !== null;
 }
 
+/** Only the acceptance committed last can have priced the missing listening sources. */
+async function listeningBudget(
+  rt: StudioRuntime, address: StudioAddress, startedBy: StudioAgentWorkRecord["startedBy"],
+  accepted: StudioListeningRoughAuthorization["stages"], latest: StudioListeningAcceptance | null,
+): Promise<string | undefined> {
+  if (latest === null || latest.budgetId === null) return undefined;
+  if (latest.kind === "decision") {
+    if (latest.stageId !== "shot-plan" || latest.id !== startedBy.id) return undefined;
+    const decisionBudget = await studioDecisionBudgetId(rt.db, address, latest.id);
+    if (decisionBudget !== latest.budgetId) return undefined;
+    const prepared = await readStudioPreparedPrice(rt.db, address, decisionBudget.slice("decision:".length));
+    const budget = await readStudioCallBudget(rt.db, address, latest.budgetId);
+    if (budget === null || prepared === null || typeof prepared.ceilingMicros !== "number" || prepared.ceilingMicros !== budget.ceilingMicros) return undefined;
+  } else {
+    const stage = accepted.find((item) => item.id === latest.stageId && item.callId === latest.id);
+    if (!stage || latest.budgetId !== studioCallBudgetId("stage_call", stage.callId)) return undefined;
+    const head = await readStageCallsHead(rt.db, address, stage.id);
+    if (studioDigest(head) !== stage.headDigest) return undefined;
+    const call = (await readStageCalls(rt.db, address, stage.id, head)).find((item) => item.id === stage.callId);
+    if (!call || call.call !== "accept" || await readStudioCallBudget(rt.db, address, latest.budgetId) === null) return undefined;
+  }
+  return latest.budgetId;
+}
+
 /** An act wakes at most the next source or render under that act's work epoch. */
-export async function advanceStudioListeningRoughAfterAct(rt: StudioRuntime, address: StudioAddress, act: StudioAct, expectedEpoch: string | null): Promise<StudioListeningRoughProgress | null> {
+export async function advanceStudioListeningRoughAfterAct(rt: StudioRuntime, address: StudioAddress, _act: StudioAct, expectedEpoch: string | null): Promise<StudioListeningRoughProgress | null> {
   if (rt.media?.tool?.listeningRough === undefined) return null;
   const fenced = await fenceStudioWorkDatabase(rt.db, address, expectedEpoch);
   const runtime = { ...rt, db: fenced.db };
   const startedBy = await dueApproval(runtime, address);
   if (startedBy === null) return null;
   const accepted = await readStudioListeningRoughAcceptance(runtime, address);
-  let spendBudgetId: string | undefined;
-  if (act.kind === "stage_call" && accepted?.some((stage) => stage.id === act.stageId && stage.callId === act.callId)) {
-    const id = studioCallBudgetId("stage_call", act.callId);
-    if (await readStudioCallBudget(runtime.db, address, id) !== null) spendBudgetId = id;
-  } else if (act.kind === "action_finished") {
-    const action = await runtime.db.get<Action>(hostedActionPath(address.accountId, act.actionId));
-    const payload = action?.payload as unknown as StudioMediaActionPayload | undefined;
-    if (action?.kind === STUDIO_MEDIA_ACTION_KIND && action.spendBudgetId !== undefined && payload?.listeningAuthorization?.greenlightDecisionId === startedBy.id
-      && studioDigest(payload.listeningAuthorization.stages) === studioDigest(accepted) && await readStudioCallBudget(runtime.db, address, action.spendBudgetId) !== null) {
-      spendBudgetId = action.spendBudgetId;
-    }
-  }
+  if (accepted === null) return null;
+  const latest = await readStudioListeningAcceptance(runtime.db, address);
+  const spendBudgetId = await listeningBudget(runtime, address, startedBy, accepted, latest);
   try {
-    return await makeStudioListeningRough(runtime, address, { startedBy, expectedEpoch: fenced.epoch, ...(spendBudgetId === undefined ? {} : { spendBudgetId }) });
+    return await makeStudioListeningRough(runtime, address, { startedBy, expectedEpoch: fenced.epoch, expectedStages: accepted, expectedAcceptance: latest, ...(spendBudgetId === undefined ? {} : { spendBudgetId }) });
   } catch (error) {
     if (error instanceof StudioMediaSlotBusy) throw new StudioProductionWaiting();
     if (error instanceof StudioListeningAttemptsExhausted) return { kind: "held", detail: error.message };

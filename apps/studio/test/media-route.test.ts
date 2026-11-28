@@ -5,32 +5,37 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { MemoryGcsStorageDriver } from "../../../packages/core/src/gcs-driver.ts";
 import type { StudioPolicySnapshot } from "../../../packages/core/src/studio/policy.ts";
+import type { StudioReviewSource } from "../../../packages/core/src/studio/review-media.ts";
 import { hostedArtifactLayerGrantPath, hostedArtifactProductionGrantPath } from "../../../packages/pipeline/src/hosted/artifact-grants.ts";
 import { MemoryStateDatabase } from "../../../packages/pipeline/src/hosted/memory-state.ts";
 import { hostedProductionPath, type Production, type StateDatabase } from "../../../packages/pipeline/src/hosted/production-state.ts";
 import { studioAccessOf, studioInvitationPath, studioInvitationWithdrawalPath, studioMemberIndexPath, type StudioAccess } from "../../../packages/pipeline/src/hosted/studio/access.ts";
-import { studioCommissionPath } from "../../../packages/pipeline/src/hosted/studio/commission-store.ts";
-import { STUDIO_COMMISSION_FORMAT } from "../../../packages/pipeline/src/hosted/studio/kind.ts";
-import { recordStudioRights, studioRightsHistoryPath, studioRightsPath } from "../../../packages/pipeline/src/hosted/studio/rights-ledger.ts";
+import { readStudioArtifact, writeStudioArtifact } from "../../../packages/pipeline/src/hosted/studio/artifact-store.ts";
+import { ensureStudioTitle } from "../../../packages/pipeline/src/hosted/studio/commission.ts";
+import { addStudioRecording } from "../../../packages/pipeline/src/hosted/studio/audio/recordings.ts";
+import { recordStudioRights } from "../../../packages/pipeline/src/hosted/studio/rights-ledger.ts";
 import { studioHeadPath, studioPolicyPath, type StudioRuntime } from "../../../packages/pipeline/src/hosted/studio/contract.ts";
 import { createStudioProduction } from "../../../packages/pipeline/src/hosted/studio/front-door.ts";
 import { seedStarterFixture } from "../../../packages/pipeline/test/studio/fixtures/starter-production.ts";
+import { audioRecordingFixture, AUDIO_NOW } from "../../../packages/pipeline/test/studio/fixtures/audio-recording.ts";
 import { planStudioInvitation } from "../../../packages/pipeline/src/hosted/studio/invitations.ts";
 import { createStudioMediaStore, studioMediaRef } from "../../../packages/pipeline/src/hosted/studio/media-store.ts";
 import type { StudioMediaOwner, StudioMediaStore, StudioMediaRuntime } from "../../../packages/pipeline/src/hosted/studio/media-ports.ts";
 import { readStudioPlacement } from "../../../packages/pipeline/src/hosted/studio/projects.ts";
 import { STUDIO_GATE_RELEASE } from "../../../packages/pipeline/src/hosted/studio/release-data.ts";
-import { studioViewMediaDigests } from "../../../packages/pipeline/src/hosted/studio/review-media.ts";
+import { requestStudioReviewMedia, studioViewMediaDigests, type StudioReviewRuntime } from "../../../packages/pipeline/src/hosted/studio/review-media.ts";
 import { readScopedStudioStageView } from "../../../packages/pipeline/src/hosted/studio/scope.ts";
 import type { StageId, StudioBlock, StudioMediaRef, StudioStageMade } from "../../../packages/pipeline/src/hosted/studio/stage-view.ts";
+import { STUDIO_AUDIO_STAGE_MODULES } from "../../../packages/pipeline/src/hosted/studio/audio/stages/index.ts";
 import { STUDIO_STAGE_MODULES } from "../../../packages/pipeline/src/hosted/studio/stages/index.ts";
 import { createStudioRequestListener, studioRuntimeOf } from "../server/app.ts";
 import type { StudioServerDeps } from "../server/deps.ts";
 import { MEDIA_RANGE_CAP } from "../server/media-range.ts";
 import { studioMediaRoutes } from "../server/routes/media.ts";
+import { studioReviewRoutes } from "../server/routes/review.ts";
 import { revokeSession } from "../server/session.ts";
 import { signIn, withServer, type SignedIn } from "./agent-support.ts";
-import { closeServer, commissionBody, listenLoopback, testDeps } from "./support.ts";
+import { closeServer, commissionBody, listenLoopback, loopbackRequest, testDeps } from "./support.ts";
 
 const OWNER = "acct_media_owner";
 const SCREENER = "acct_media_screener";
@@ -134,6 +139,17 @@ interface MediaWorld {
 async function withWorld(run: (w: MediaWorld) => Promise<void>): Promise<void> {
   const w = await makeWorld();
   try { await run(w); } finally { await w.close(); }
+}
+
+async function detachFixtureEngine(db: MemoryStateDatabase, address: { accountId: string; productionId: string }) {
+  const path = hostedProductionPath(address.accountId, address.productionId);
+  const production = await db.get<Production>(path);
+  await ensureStudioTitle(db, address, "Recorded conversation");
+  if (!production || !production.state || typeof production.state !== "object" || Array.isArray(production.state)) throw new Error("fixture production missing");
+  await db.transaction(async (tx) => {
+    tx.delete(studioHeadPath(address.accountId, address.productionId));
+    tx.set(path, { ...production, state: { ...production.state as Record<string, unknown>, engine: null } });
+  });
 }
 
 async function makeWorld(): Promise<MediaWorld> {
@@ -452,41 +468,123 @@ describe("studio media route", () => {
     });
   });
 
-  test("withdrawal during a playback range read prevents every response byte", async () => {
+  test("withdrawal during a recorded playback range read prevents every response byte", async () => {
     await withWorld(async (w) => {
-      const production = await w.db.get<Production>(hostedProductionPath(OWNER, w.productionId));
-      if (!production || !production.state || typeof production.state !== "object" || Array.isArray(production.state)) throw new Error("fixture production missing");
-      await w.db.transaction(async (tx) => {
-        tx.set(hostedProductionPath(OWNER, w.productionId), { ...production, state: { ...production.state as Record<string, unknown>, engine: null } });
-        tx.delete(studioHeadPath(OWNER, w.productionId));
-        tx.set(studioCommissionPath(w.address), { format: STUDIO_COMMISSION_FORMAT, commission: {
-          schemaVersion: 1, productionId: w.productionId, title: "Audio", form: "podcast", medium: "audio", story: "factual essay",
-          container: "episode", ask: "Record a conversation.", createdAt: new Date(NOW).toISOString(), createdBy: PERSON,
-        } });
-      });
-      const layer = { kind: "project" as const, projectId: "own" };
-      const grant = { schemaVersion: 1 as const, useId: "guest-grant", kind: "consent" as const, subject: "guest",
-        scope: "project" as const, scopeId: "own", evidenceDigest: `sha256:${"a".repeat(64)}`,
-        terms: { commercialUse: "allowed" as const, territory: "worldwide" }, recordedBy: PERSON,
-        recordedAt: new Date(NOW - 60_000).toISOString(), status: "active" as const, withdrawnAt: null, withdrawnBy: null, cites: null };
-      await recordStudioRights(w.db, OWNER, layer, grant);
-      await recordStudioRights(w.db, OWNER, { kind: "production", productionId: w.productionId }, {
-        ...grant, useId: "consent-interview-1-guest", scope: "cue", scopeId: "interview", cites: grant.useId,
-      });
-      const media = await w.store.put(w.ownerOf("audio-playback"), Buffer.from("private audio"), "audio/mp4");
-      w.show("brief", [w.ref("brief", media.digest, "audio")]);
-      await withServer(w.deps, [studioMediaRoutes(w.rt)], async (port) => {
-        expect((await request(port, w.path("brief", media.digest), w.owner, { range: "bytes=0-5" })).status).toBe(206);
-        w.afterRead(async () => w.beforeFence(async () => {
-          await w.db.transaction(async (tx) => {
-            tx.create(studioRightsHistoryPath(OWNER, layer, grant.useId, 1), grant);
-            tx.set(studioRightsPath(OWNER, layer, grant.useId), { ...grant, status: "withdrawn", withdrawnAt: new Date(NOW).toISOString(), withdrawnBy: PERSON });
+      const audio = await audioRecordingFixture({ accountId: "acct_audio_media_owner", db: w.db });
+      try {
+        const owner = await signIn(w.deps, audio.address.accountId);
+        await audio.grant();
+        const added = await addStudioRecording(audio.rt, audio.address, audio.input);
+        const file = await readStudioArtifact(w.db, { ...audio.address, artifactId: added.artifactId });
+        if (!file) throw new Error("recording missing");
+        const ref = studioMediaRef({ productionId: audio.address.productionId, stageId: "brief", artifactId: added.artifactId, revision: added.revision, digest: file.revision.digest, kind: "audio" });
+        w.show("brief", [ref], audio.address.productionId);
+        let withdraw = false;
+        const store: StudioMediaStore = { ...audio.store, async readRange(...args) {
+          const bytes = await audio.store.readRange(...args);
+          if (withdraw) { withdraw = false; await audio.withdraw(); }
+          return bytes;
+        } };
+        await detachFixtureEngine(w.db, audio.address);
+        const rt = { ...audio.rt, media: { ...audio.media, store } };
+        await withServer(w.deps, [studioMediaRoutes(rt)], async (port) => {
+          const url = w.path("brief", file.revision.digest, audio.address.productionId);
+          expect((await request(port, url, owner, { range: "bytes=0-5" })).status).toBe(206);
+          withdraw = true;
+          const result = await request(port, url, owner, { range: "bytes=0-5" });
+          expectError(result, 404, "not_found");
+          expect(result.body.includes(audio.input.bytes.subarray(0, 6))).toBe(false);
+        });
+      } finally { await audio.close(); }
+    });
+  });
+
+  test("recording and synthetic review copies follow their own source consent", async () => {
+    await withWorld(async (w) => {
+      const audio = await audioRecordingFixture({ accountId: "acct_audio_media_owner", db: w.db });
+      const screening = STUDIO_AUDIO_STAGE_MODULES.screening!;
+      const originalReviewSource = Object.getOwnPropertyDescriptor(screening, "reviewSource")!;
+      try {
+        const owner = await signIn(w.deps, audio.address.accountId);
+        const grant = await audio.grant();
+        const oldGrant = { ...grant, useId: "old-take-grant", terms: { ...grant.terms, expires: "2026-11-17" } };
+        await recordStudioRights(w.db, audio.address.accountId, { kind: "project", projectId: "own" }, oldGrant);
+        const add = async (n: number, grantId: string, expires?: string) => {
+          const stored = await audio.store.put({ ...audio.address, unitId: "audio", operation: `take-${n}` }, Buffer.from(`recording take ${n}`), "audio/wav");
+          const ref = { artifactId: `recording/interview/${n}`, revision: 1, digest: stored.digest };
+          await writeStudioArtifact(w.db, { ...audio.address, ...ref, type: "recording", baseRevision: null, content: null, author: audio.person, origin: "human_edit", summary: "A recording.", inputs: [] }, { clock: () => AUDIO_NOW });
+          await recordStudioRights(w.db, audio.address.accountId, { kind: "production", productionId: audio.address.productionId }, {
+            ...grant, useId: `consent-interview-${n}-guest-a`, scope: "cue", scopeId: "interview", cites: grantId,
+            terms: { ...grant.terms, ...(expires ? { expires } : {}) },
           });
-        }));
-        const result = await request(port, w.path("brief", media.digest), w.owner, { range: "bytes=0-5" });
-        expectError(result, 404, "not_found");
-        expect(result.body.includes(Buffer.from("private"))).toBe(false);
-      });
+          const set = await readStudioArtifact(w.db, { ...audio.address, artifactId: "recording-set" });
+          await writeStudioArtifact(w.db, { ...audio.address, artifactId: "recording-set", type: "recording-set", baseRevision: set?.pointer.revision ?? null,
+            content: { schemaVersion: 1, items: [{ recordingId: "interview", file: ref }] }, author: audio.person, origin: "human_edit", summary: "Recording set.", inputs: [ref] }, { clock: () => AUDIO_NOW });
+          return ref;
+        };
+        const old = await add(1, oldGrant.useId, "2026-11-17");
+        await add(2, grant.useId);
+        const rt: StudioReviewRuntime = { ...audio.rt, clock: () => AUDIO_NOW + 2 * 86_400_000, media: audio.media };
+        const oldRough = await audio.store.put({ ...audio.address, unitId: "intent", operation: "older-rough" }, Buffer.from("old rough with a recording"), "audio/mp4");
+        await writeStudioArtifact(w.db, { ...audio.address, artifactId: "animatic", type: "animatic", baseRevision: null, content: null, digest: oldRough.digest,
+          author: audio.person, origin: "human_edit", summary: "Older rough.", inputs: [old] }, { clock: () => AUDIO_NOW });
+        const rough = await audio.store.put({ ...audio.address, unitId: "intent", operation: "synthetic-rough" }, Buffer.from("synthetic listening review"), "audio/mp4");
+        await writeStudioArtifact(w.db, { ...audio.address, artifactId: "animatic", type: "animatic", baseRevision: 1, content: null, digest: rough.digest,
+          author: audio.person, origin: "human_edit", summary: "Synthetic rough.", inputs: [] }, { clock: () => AUDIO_NOW });
+        const roughSource: StudioReviewSource = {
+          schemaVersion: 1, productionId: audio.address.productionId, stageId: "screening", version: 2, label: "Version 2", title: "The listening rough", rate: 25, frames: 50,
+          programs: [{ key: "DEFAULT_MEDIA", digest: rough.digest, mediaType: "audio/mp4" }],
+          tracks: [{ id: "A1", kind: "Audio", label: "Voices", items: [{ id: "line", label: "Line", description: null, start: 0, duration: 50,
+            source: { artifactId: "animatic", revision: 2, digest: rough.digest, start: 0, duration: 50 } }] }], markers: [], joins: null,
+        };
+        const oldSource: StudioReviewSource = { ...roughSource, version: 1, label: "Version 1",
+          programs: [{ key: "DEFAULT_MEDIA", digest: oldRough.digest, mediaType: "audio/mp4" }],
+          tracks: [{ id: "A1", kind: "Audio", label: "Voices", items: [{ id: "line", label: "Line", description: null, start: 0, duration: 50,
+            source: { artifactId: "animatic", revision: 1, digest: oldRough.digest, start: 0, duration: 50 } }] }],
+        };
+        const voiceSource = await STUDIO_AUDIO_STAGE_MODULES.voice!.reviewSource!(rt, audio.address, 2, "voice");
+        if (!voiceSource) throw new Error("current recording source unavailable");
+        const finishCopy = async (source: StudioReviewSource) => {
+          const requested = await requestStudioReviewMedia(rt, audio.address, source, null);
+          const owner = { ...audio.address, unitId: "audio", operation: `finished-${source.stageId}` };
+          const timeline = await audio.store.put(owner, Buffer.from(`timeline ${source.stageId}`), "application/json");
+          const proxy = await audio.store.put(owner, Buffer.from(`proxy ${source.stageId}`), "audio/mp4");
+          await w.db.transaction(async (tx) => tx.set(`${hostedProductionPath(audio.address.accountId, audio.address.productionId)}/reviewMedia/${requested.id}/state/current`, {
+            ...requested.state, state: "finished", outputs: {
+              rate: 25, frames: 50, timeline: { digest: timeline.digest, bytes: timeline.bytes },
+              proxies: [{ key: "DEFAULT_MEDIA", digest: proxy.digest, mediaType: "audio/mp4", bytes: proxy.bytes, frames: 50, width: null, height: null, audio: true, keyframeInterval: null, bFrames: 0, moovFirst: true }],
+              windows: [], tool: { name: "ffmpeg", version: "fixture" }, preview: null, strip: null,
+            },
+          }));
+          return { id: requested.id, proxy };
+        };
+        const roughCopy = await finishCopy(roughSource);
+        const voiceCopy = await finishCopy(voiceSource);
+        await detachFixtureEngine(w.db, audio.address);
+        Object.defineProperty(screening, "reviewSource", { configurable: true, value: async (_rt: unknown, _address: unknown, version: number) =>
+          version === 1 ? oldSource : version === 2 ? roughSource : null });
+        await withServer(w.deps, [studioMediaRoutes(rt), studioReviewRoutes(rt)], async (port) => {
+          const path = (stage: string, id: string) => `/api/studio/productions/${audio.address.productionId}/stages/${stage}/review-media/${id}`;
+          const roughMedia = w.path("screening", roughCopy.proxy.digest, audio.address.productionId);
+          const voiceMedia = w.path("voice", voiceCopy.proxy.digest, audio.address.productionId);
+          expect((await request(port, roughMedia, owner, { range: "bytes=0-4" })).status).toBe(206);
+          expect((await request(port, voiceMedia, owner, { range: "bytes=0-4" })).status).toBe(206);
+          expect((await request(port, path("screening", roughCopy.id), owner)).status).toBe(200);
+          expect((await request(port, path("voice", voiceCopy.id), owner)).status).toBe(200);
+          const access = await studioAccessOf(w.db, { accountId: audio.address.accountId, email: `${audio.address.accountId}@example.test` }, audio.address.productionId);
+          const view = await readScopedStudioStageView(rt, access, "screening", OPTIONS, ownerAgentGrants);
+          const body = Buffer.from(JSON.stringify({ viewDigest: view.viewDigest }));
+          const opened = await loopbackRequest(port, { method: "POST", path: `/api/studio/productions/${audio.address.productionId}/stages/screening/review-media`,
+            headers: { cookie: owner.cookie, "x-csrf-token": owner.csrf, origin: "http://localhost:4317", "content-type": "application/json", "content-length": String(body.length) }, body });
+          expect(opened.status).toBe(200);
+          expect(JSON.parse(opened.body)).toMatchObject({ ids: [roughCopy.id] });
+          await audio.withdraw();
+          expectError(await request(port, voiceMedia, owner, { range: "bytes=0-4" }), 404, "not_found");
+          expectError(await request(port, path("voice", voiceCopy.id), owner), 404, "not_found");
+          expect((await request(port, roughMedia, owner, { range: "bytes=0-4" })).status).toBe(206);
+          expect((await request(port, path("screening", roughCopy.id), owner)).status).toBe(200);
+        });
+      } finally { Object.defineProperty(screening, "reviewSource", originalReviewSource); await audio.close(); }
     });
   });
 

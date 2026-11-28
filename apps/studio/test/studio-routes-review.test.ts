@@ -459,7 +459,7 @@ describe("review routes", () => {
           return value;
         });
         try {
-          expectError(await request(port, "GET", `${base}/review-media/${id}`, w.owner), 404, "not_found");
+          expect((await request(port, "GET", `${base}/review-media/${id}`, w.owner)).status).toBe(200);
           expect(withdrawn).toBe(true);
         } finally { read.mockRestore(); }
       });

@@ -502,6 +502,16 @@ describe("the studio's own writers", () => {
     expect([...SHARED_STORE_FENCES].sort()).toEqual([...(service?.hold.kind === "fence" ? service.hold.reaches : [])].sort());
   });
 
+  test("listening acceptance order is written by the fenced stage-call and decision transactions", () => {
+    for (const [file, writer] of [
+      ["packages/pipeline/src/hosted/studio/stage-calls.ts", "recordStageCall"],
+      ["packages/pipeline/src/hosted/studio/review.ts", "recordStudioDecision"],
+    ] as const) {
+      const text = readFileSync(join(REPOSITORY, file), "utf8");
+      expect(unfencedWriteSites(file, text).filter((site) => site.site.includes(writer))).toEqual([]);
+    }
+  });
+
   test("the in-memory simulation seam is not reachable from a deployed process: only the runtime assembly, its types and the local stack name it", () => {
     const named = sourceFiles(REPOSITORY, ["apps/studio/server", "packages/pipeline/src"]).filter((file) => readFileSync(join(REPOSITORY, file), "utf8").includes("testOnlySimulatedHoldWriterCutover"));
     expect(named).toEqual([

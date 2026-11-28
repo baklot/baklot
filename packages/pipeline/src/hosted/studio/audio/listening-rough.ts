@@ -17,7 +17,8 @@ import type { StudioReviewSource } from "../../../../../core/src/studio/review-m
 import { parseStudioAnimaticEvidence, studioAnimaticEvidencePath, type StudioAnimaticEvidenceRecord } from "../animatic-record.ts";
 import { animaticSpendStillAuthorized } from "../animatic-greenlight.ts";
 import { readStudioArtifact, writeStudioArtifact } from "../artifact-store.ts";
-import { studioArtifactPointerPath, studioDigest, type StudioBindingState, type StudioRuntime } from "../contract.ts";
+import { studioArtifactPointerPath, studioDigest, type StudioBindingState, type StudioListeningRoughAuthorization, type StudioRuntime } from "../contract.ts";
+import { readStudioCallBudget } from "../call-budget.ts";
 import { loadStudioBindingState } from "../controller.ts";
 import { sameStudioCommitFence, studioCommitFence, type StudioAddress, type StudioReader } from "../controller-core.ts";
 import { studioArtifactCurrency, studioArtifactInputDigest } from "../graph.ts";
@@ -29,6 +30,7 @@ import { readStageCallsHead } from "../stage-calls.ts";
 import { readStudioListeningRoughAcceptance } from "./authorization.ts";
 export { readStudioListeningRoughAcceptance } from "./authorization.ts";
 import { STUDIO_GATE_RELEASE } from "../release-data.ts";
+import { readStudioListeningAcceptance, type StudioListeningAcceptance } from "./acceptance-order.ts";
 import { armStudioSendPermit } from "../send-permit.ts";
 import { studioAudioLinesOf, studioAudioPlanOf, studioAudioRecordingsInOrder, studioAudioSpeakersOf } from "./plan.ts";
 
@@ -141,7 +143,7 @@ export function studioListeningRoughSources(state: StudioBindingState): readonly
 export async function makeStudioListeningRough(
   rt: StudioRuntime,
   address: StudioAddress,
-  options: { readonly startedBy: StudioAgentWorkRecord["startedBy"]; readonly expectedEpoch?: string | null; readonly spendBudgetId?: string },
+  options: { readonly startedBy: StudioAgentWorkRecord["startedBy"]; readonly expectedEpoch?: string | null; readonly spendBudgetId?: string; readonly expectedStages?: StudioListeningRoughAuthorization["stages"]; readonly expectedAcceptance?: StudioListeningAcceptance | null },
 ): Promise<StudioListeningRoughProgress> {
   const epoch = options.expectedEpoch === undefined ? (await readStudioWorkFence(rt.db, address)).epoch : options.expectedEpoch;
   await assertStudioWorkActive(rt.db, address, epoch);
@@ -171,6 +173,7 @@ export async function makeStudioListeningRough(
   if (!chosen || !narrator || narrator.role !== "narrator" || (narrator.provider !== "elevenLabs" && narrator.provider !== "atlasCloud")) return { kind: "held", detail: "The narrator's supported voice is unavailable." };
   const acceptedStages = await readStudioListeningRoughAcceptance(rt, address);
   if (acceptedStages === null) return { kind: "held", detail: "The transcript and transitions are not accepted on their current inputs." };
+  if (options.expectedStages !== undefined && studioDigest(options.expectedStages) !== studioDigest(acceptedStages)) return { kind: "held", detail: "The transcript or transitions changed before the listening rough could start." };
   const assertAccepted = async (tx: StateTransaction) => {
     await assertStartedBy(tx);
     for (const stage of acceptedStages) if (studioDigest(await readStageCallsHead(tx, address, stage.id)) !== stage.headDigest) throw new StateConflict("A listening rough source is no longer accepted.");
@@ -183,6 +186,18 @@ export async function makeStudioListeningRough(
   }
   const planned = plannedListeningRoughLines(state);
   const sources = new Map(studioListeningRoughSources(state).map((source) => [source.artifactId, source]));
+  if (sources.size > 0 && (options.spendBudgetId === undefined || await readStudioCallBudget(rt.db, address, options.spendBudgetId) === null)) {
+    return { kind: "held", detail: "The confirmed price for the listening rough is unavailable. Nothing was queued or reserved." };
+  }
+  const assertSpend = async (tx: StateTransaction) => {
+    await assertAccepted(tx);
+    if (options.expectedAcceptance !== undefined && studioDigest(await readStudioListeningAcceptance(tx, address)) !== studioDigest(options.expectedAcceptance)) {
+      throw new StateConflict("The listening rough acceptance changed before enqueue.");
+    }
+    if (options.spendBudgetId === undefined || await readStudioCallBudget(tx, address, options.spendBudgetId) === null) {
+      throw new StateConflict("The confirmed price for the listening rough is unavailable.");
+    }
+  };
   for (const recording of planned) for (const line of recording.lines) {
     const artifactId = `scratch-narration/${line.id}`;
     const previous = state.artifacts.get(artifactId);
@@ -197,7 +212,7 @@ export async function makeStudioListeningRough(
       listeningAuthorization: { greenlightDecisionId: options.startedBy.id, stages: acceptedStages },
       result: { artifactId, type: "scratch-narration", summary: `Scratch narration for ${line.id}`, inputs: [] },
     };
-    const queued = await enqueueStudioMediaJob(rt.db, address, job, { ...(rt.clock ? { clock: rt.clock } : {}), ...(rt.release === undefined ? {} : { release: rt.release }), ...(options.spendBudgetId === undefined ? {} : { spendBudgetId: options.spendBudgetId }), expectedWorkEpoch: epoch, guard: assertAccepted });
+    const queued = await enqueueStudioMediaJob(rt.db, address, job, { ...(rt.clock ? { clock: rt.clock } : {}), ...(rt.release === undefined ? {} : { release: rt.release }), ...(options.spendBudgetId === undefined ? {} : { spendBudgetId: options.spendBudgetId }), expectedWorkEpoch: epoch, guard: assertSpend });
     return { kind: "queued", actionId: queued.actionId };
   }
   const oldScore = state.artifacts.get("temp-score");
@@ -212,7 +227,7 @@ export async function makeStudioListeningRough(
       listeningAuthorization: { greenlightDecisionId: options.startedBy.id, stages: acceptedStages },
       result: { artifactId: "temp-score", type: "temp-score", summary: "Temporary score for the listening rough", inputs: [] },
     };
-    const queued = await enqueueStudioMediaJob(rt.db, address, job, { ...(rt.clock ? { clock: rt.clock } : {}), ...(rt.release === undefined ? {} : { release: rt.release }), ...(options.spendBudgetId === undefined ? {} : { spendBudgetId: options.spendBudgetId }), expectedWorkEpoch: epoch, guard: assertAccepted });
+    const queued = await enqueueStudioMediaJob(rt.db, address, job, { ...(rt.clock ? { clock: rt.clock } : {}), ...(rt.release === undefined ? {} : { release: rt.release }), ...(options.spendBudgetId === undefined ? {} : { spendBudgetId: options.spendBudgetId }), expectedWorkEpoch: epoch, guard: assertSpend });
     return { kind: "queued", actionId: queued.actionId };
   }
   if (!oldScore) return { kind: "held", detail: "The temporary score is unavailable." };

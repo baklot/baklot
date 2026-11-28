@@ -16,7 +16,7 @@ import { encodeFirestoreDocument } from "../firestore-codec.ts";
 import type { StudioPerson, StudioRuntime } from "./contract.ts";
 import type { StudioAddress } from "./controller-core.ts";
 import { prepareStudioActJournal } from "./act-journal-store.ts";
-import { captureStudioAudioConsent, studioAudioReviewConsent, type StudioAudioConsentSnapshot } from "./audio/consent.ts";
+import { captureStudioAudioConsent, studioAudioReviewConsent, studioAudioReviewSourceScope, type StudioAudioConsentScope, type StudioAudioConsentSnapshot } from "./audio/consent.ts";
 import { assertStudioWorkActive, readStudioWorkFence } from "./resume-hold.ts";
 import { armStudioSendPermit } from "./send-permit.ts";
 import { parseStudioReviewSourceStagingName, parseStudioReviewStagingName, readStudioReviewSourceRecord, StudioMediaRefused, studioGrantedMediaFrom, studioMediaRef, studioReviewSourceFencePath, studioReviewSourcePath, studioReviewSourceStagingObjectName } from "./media-store.ts";
@@ -83,8 +83,8 @@ export class StudioReviewMediaRefused extends Error {
   }
 }
 
-async function assertAudioReviewConsent(tx: Pick<StateTransaction, "get">, address: StudioAddress, at: number, snapshot: StudioAudioConsentSnapshot): Promise<void> {
-  const consent = await studioAudioReviewConsent(tx, address, new Date(at).toISOString(), snapshot);
+async function assertAudioReviewConsent(tx: Pick<StateTransaction, "get">, address: StudioAddress, at: number, snapshot: StudioAudioConsentSnapshot, scope: StudioAudioConsentScope): Promise<void> {
+  const consent = await studioAudioReviewConsent(tx, address, new Date(at).toISOString(), snapshot, scope);
   if (!consent.covered) throw new StudioReviewMediaRefused("invalid_source", "Recording consent is unavailable");
 }
 
@@ -386,7 +386,7 @@ async function readSource(rt: StudioReviewJobRuntime | StudioMediaStore, address
       });
     }
   }
-  if (bytes === null || bytes.byteLength !== stored.bytes) throw new MediaFailure("source_missing", "Review source could not be read");
+  if (bytes === null || bytes.byteLength !== stored.bytes || `sha256:${createHash("sha256").update(bytes).digest("hex")}` !== record.sourceDigest) throw new MediaFailure("source_missing", "Review source could not be read");
   let value: unknown;
   try { value = JSON.parse(Buffer.from(bytes).toString("utf8")); }
   catch { throw new MediaFailure("invalid_source", "Review source is not JSON"); }
@@ -396,6 +396,8 @@ async function readSource(rt: StudioReviewJobRuntime | StudioMediaStore, address
   }
   return checked.value;
 }
+
+export { readSource as readStudioReviewSource };
 
 class MediaFailure extends Error {
   constructor(readonly code: ReviewMediaFailure["code"], message: string) { super(message); }
@@ -896,6 +898,9 @@ export function requestStudioReviewMedia(rt: StudioReviewRuntime, address: Studi
 export function requestStudioReviewMedia(rt: StudioReviewRuntime, address: StudioAddress, source: StudioReviewSource, by: StudioPerson, authorize: StudioReviewRequestAuthorization, expectedEpoch?: string | null): Promise<StudioReviewMediaRequestResult>;
 export async function requestStudioReviewMedia(rt: StudioReviewRuntime, address: StudioAddress, source: StudioReviewSource, by: StudioPerson | null, authorize?: StudioReviewRequestAuthorization, expectedEpoch?: string | null): Promise<StudioReviewMediaRequestResult> {
   if (by !== null && typeof authorize !== "function") throw new StudioReviewMediaRefused("not_found", "Production not found");
+  const checked = validateReviewSource(source);
+  if (!checked.valid || checked.value.productionId !== address.productionId) throw new StudioReviewMediaRefused("invalid_source", "Invalid review source");
+  const consentScope = studioAudioReviewSourceScope(checked.value);
   const consentSnapshot = await captureStudioAudioConsent(rt.db, address);
   const epoch = await rt.db.transaction(async (tx) => {
     if (authorize !== undefined) {
@@ -907,11 +912,9 @@ export async function requestStudioReviewMedia(rt: StudioReviewRuntime, address:
       };
       await authorize(readOnly);
     }
-    await assertAudioReviewConsent(tx, address, clock(rt), consentSnapshot);
+    await assertAudioReviewConsent(tx, address, clock(rt), consentSnapshot, consentScope);
     return (await assertStudioWorkActive(tx, address, expectedEpoch)).epoch;
   });
-  const checked = validateReviewSource(source);
-  if (!checked.valid || checked.value.productionId !== address.productionId) throw new StudioReviewMediaRefused("invalid_source", "Invalid review source");
   requireWritableProduction(await rt.db.get<Production>(hostedProductionPath(address.accountId, address.productionId)), address);
   const content = Buffer.from(canonicalStateJson(checked.value), "utf8");
   const digest = `sha256:${createHash("sha256").update(content).digest("hex")}`;
@@ -926,7 +929,7 @@ export async function requestStudioReviewMedia(rt: StudioReviewRuntime, address:
     ]);
     requireWritableProduction(production, address);
     if (authorize !== undefined) await authorize(tx);
-    await assertAudioReviewConsent(tx, address, clock(rt), consentSnapshot);
+    await assertAudioReviewConsent(tx, address, clock(rt), consentSnapshot, consentScope);
     const fence = await assertStudioWorkActive(tx, address, epoch);
     let state: StudioReviewMediaState;
     let start = false;
@@ -996,7 +999,7 @@ export async function requestStudioReviewMedia(rt: StudioReviewRuntime, address:
       tx.get<unknown>(stateDoc), tx.get<unknown>(claimDoc), tx.get<unknown>(attemptDoc),
       assertStudioWorkActive(tx, address, result.epoch),
     ]);
-    await assertAudioReviewConsent(tx, address, clock(rt), consentSnapshot);
+    await assertAudioReviewConsent(tx, address, clock(rt), consentSnapshot, consentScope);
     if (!unchanged(checkedState(rawState), rawClaim, rawAttempt)) throw new StateConflict("review source attempt lost");
   };
   try {
@@ -1116,10 +1119,17 @@ async function updateClaim(rt: StudioReviewJobRuntime, address: StudioAddress, i
 async function reviewDecoderSend(rt: StudioReviewJobRuntime, address: StudioAddress, id: string, claim: Claim, subject: unknown, timeoutMs: number, lost: AbortSignal): Promise<StudioReviewSend> {
   const skew = rt.maxClockSkewMs ?? 1_000;
   const consentSnapshot = await captureStudioAudioConsent(rt.db, address);
+  const record = checkedRecord(await rt.db.get<unknown>(recordPath(address, id)), address, id);
+  const scope = consentSnapshot.medium === "audio" ? studioAudioReviewSourceScope(await readSource(rt, address, record)) : { refs: [], digests: [] };
   const permit = await armStudioSendPermit({ db: rt.db, ...(rt.clock === undefined ? {} : { clock: rt.clock }), maxClockSkewMs: skew }, address, {
     kind: "decoder", subject: { recordId: id, ...claim, subject }, expectedEpoch: claim.epoch,
     ttlMs: timeoutMs + 60_000 + 2 * skew,
-    guard: async (tx) => { if (!(await readClaim(tx, rt, address, id, claim)).held) throw new StateConflict("review media lease lost"); await assertAudioReviewConsent(tx, address, clock(rt), consentSnapshot); },
+    guard: async (tx) => {
+      if (!(await readClaim(tx, rt, address, id, claim)).held) throw new StateConflict("review media lease lost");
+      const current = checkedRecord(await tx.get<unknown>(recordPath(address, id)), address, id);
+      if (canonicalStateJson(current) !== canonicalStateJson(record)) throw new StateConflict("review source changed");
+      await assertAudioReviewConsent(tx, address, clock(rt), consentSnapshot, scope);
+    },
   });
   return {
     recordId: id, ...claim,
@@ -2105,11 +2115,20 @@ export async function studioPlayerMade(rt: StudioReviewRuntime, address: StudioA
     range: input.range ?? null, current: input.versions[input.versions.length - 1]!, timelines: [], pins: [], state: "failed" as const,
     line: "The recording cannot be played because consent is unavailable.", records: [],
   }, blocks: [] as [] });
-  if (!(await rt.db.transaction((tx) => studioAudioReviewConsent(tx, address, new Date(clock(rt)).toISOString(), consentSnapshot))).covered) return held();
   const reads = await Promise.all(input.versions.map((version) => studioReviewMediaFor(rt.db, address, input.stageId, version)));
+  const scopes = await Promise.all(reads.map(async (read) => {
+    if (read === null || consentSnapshot.medium !== "audio") return null;
+    try { return studioAudioReviewSourceScope(await readSource(rt, address, read.record)); }
+    catch { return false as const; }
+  }));
+  const coverage = () => rt.db.transaction(async (tx) => Promise.all(scopes.map(async (scope) =>
+    scope === false ? false : scope === null ? true : (await studioAudioReviewConsent(tx, address, new Date(clock(rt)).toISOString(), consentSnapshot, scope)).covered)));
+  const allowed = await coverage();
+  if (!allowed[allowed.length - 1]) return held();
   const timelines: StudioPlayerTimeline[] = [];
   const records: string[] = [];
-  for (const read of reads) {
+  for (const [index, read] of reads.entries()) {
+    if (!allowed[index]) continue;
     if (read === null) continue;
     if (read.state.state === "queued" || read.state.state === "running") records.push(read.record.id);
     if (read.state.state !== "finished" || read.state.outputs === null) continue;
@@ -2121,7 +2140,8 @@ export async function studioPlayerMade(rt: StudioReviewRuntime, address: StudioA
     if (windowMedia) for (const window of read.state.outputs.windows) media[studioReviewTargetUrl(window.digest, windowMedia)] = ref(window.digest, windowMedia === "audio/mp4" ? "audio" : "video");
     timelines.push({ version: read.record.version, label: source.label, otio: ref(read.state.outputs.timeline.digest, "timeline"), media });
   }
-  if (!(await rt.db.transaction((tx) => studioAudioReviewConsent(tx, address, new Date(clock(rt)).toISOString(), consentSnapshot))).covered) return held();
+  const currentCoverage = await coverage();
+  if (allowed.some((wasAllowed, index) => wasAllowed && !currentCoverage[index])) return held();
   const current = input.versions[input.versions.length - 1]!;
   const currentRead = reads[reads.length - 1];
   const state: StudioPlayerSource["state"] = currentRead === null || currentRead === undefined ? "missing" : currentRead.state.state === "finished" ? "ready" : currentRead.state.state === "failed" ? "failed" : "preparing";

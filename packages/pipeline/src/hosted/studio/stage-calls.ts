@@ -15,6 +15,7 @@ import { isStudioMediaAnchor, studioAnchorShot, StudioAnchorRefused, validateStu
 import { assertStudioAccessCurrent, type StudioAccess } from "./access.ts";
 import { readStudioArtifact, studioArtifactFence, StudioArtifactRefused } from "./artifact-store.ts";
 import { readStudioCommission } from "./commission-store.ts";
+import { prepareStudioListeningAcceptance } from "./audio/acceptance-order.ts";
 import { studioDigest, type StudioArtifactSnapshot, type StudioAssertionVerifier, type StudioPerson, type StudioRuntime } from "./contract.ts";
 import { iso, nowOf, readStudioHead, type StudioAddress, type StudioReader } from "./controller-core.ts";
 import { readStudioProductionView, type StudioProductionView } from "./controller.ts";
@@ -562,9 +563,12 @@ export async function recordStageCall(rt: StudioRuntime, address: StudioAddress,
   const study = studioStudyForCall({ stageId: input.view.stageId, call: input.call, callId });
   const studyWrite = study === null ? null : await prepareStudioStudyRequest(tx, address, { ...study, authorizedEpoch: workFence.epoch });
   const budget = input.ceilingMicros === undefined || input.ceilingMicros === null ? null : newStudioCallBudget(address, studioCallBudgetId("stage_call", callId), input.ceilingMicros === "unbounded" ? null : input.ceilingMicros);
-  assertStateMutationBudget([head, checked.value, ...journal.mutationDocuments(), ...(studyWrite?.documents ?? []), ...(budget === null ? [] : [budget.value])]);
+  const listening = input.call === "accept" && (input.view.stageId === "pages" || input.view.stageId === "bridges")
+   ? await prepareStudioListeningAcceptance(tx, address, { kind: "stage_call", stageId: input.view.stageId, id: callId, budgetId: budget?.value.budgetId ?? null }) : null;
+  assertStateMutationBudget([head, checked.value, ...journal.mutationDocuments(), ...(studyWrite?.documents ?? []), ...(budget === null ? [] : [budget.value]), ...(listening === null ? [] : [listening.value])]);
   tx.create(studioStageCallPath(address, input.view.stageId, callId), checked.value);
   if (budget !== null) tx.create(budget.path, budget.value);
+  if (listening !== null) tx.set(listening.path, listening.value);
   tx.set(studioStageCallsHeadPath(address, input.view.stageId), head);
   journal.write();
   studyWrite?.write(tx);

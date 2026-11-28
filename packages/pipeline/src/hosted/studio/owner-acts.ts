@@ -376,7 +376,7 @@ if (act.kind === "set_checks_budget") {
  }
  if (act.kind === "grant_consent") {
   const choices = previous?.kind === "grant_consent" ? previous.choices : preparedConsent;
-  if (choices === undefined || !(await consentGrantChoicesCurrent(tx, choices))) refuse("moved", "the guest or project changed");
+  if (choices === undefined || !Object.hasOwn(choices, "audioPlanDigest") || !(await consentGrantChoicesCurrent(tx, choices))) refuse("moved", "the recording plan, guest or project changed");
   return { kind: "grant_consent", choices };
  }
  if (act.kind === "approve_asset_fee" || act.kind === "decline_asset_fee") {
@@ -505,7 +505,7 @@ async function validateAct(act: OwnerAct, bound: OwnerBound): Promise<void> {
  if (act.kind === "grant_consent" && bound.kind === "grant_consent") {
   if (!bound.choices.active) refuse("moved", "the production is not active");
   if (!bound.choices.places.some((place) => place.projectId === act.projectId)) refuse("invalid_payload", "the consent place is not in this production's project chain");
-  if (bound.choices.guests.filter((guest) => guest.personId === act.subject).length !== 1) refuse("invalid_payload", "the consent subject is not a known person in this production's cast");
+  if (bound.choices.guests.filter((guest) => guest.personId === act.subject).length !== 1) refuse("invalid_payload", "the consent subject is not a uniquely identified speaker in the current recording plan");
   return;
  }
  if (act.kind === "clear_breach" && bound.kind === "clear_breach") {

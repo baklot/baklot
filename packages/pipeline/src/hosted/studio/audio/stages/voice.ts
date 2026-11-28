@@ -44,14 +44,13 @@ export const stage: StudioStageModule = {
     if (items.length === 0) return null;
     const snapshot = await captureStudioAudioConsent(rt.db, address);
     if (snapshot.medium !== "audio") return null;
+    const files = items.map((item) => item.file!);
     const covered = () => rt.db.transaction(async (tx) => {
       const at = new Date((rt.clock ?? Date.now)()).toISOString();
-      if (!(await studioAudioReviewConsent(tx, address, at, snapshot)).covered) return false;
-      const rights = await ledgerRights(tx, address);
-      return items.every((item) => studioRecordingConsent(rights, item.recordingId, item.file!, at, snapshot.plan).covered);
+      return (await studioAudioReviewConsent(tx, address, at, snapshot, { refs: files, digests: files.map((file) => file.digest) })).covered;
     });
     if (!(await covered())) return null;
-    const files = items.map((item) => item.file!);
+
     const get = stat ?? (rt.media === undefined ? null : (target: StudioAddress, digest: string) => rt.media!.store.stat(target, digest));
     if (get === null) return null;
     const stored = await Promise.all(files.map((file) => get(address, file.digest)));

@@ -11,6 +11,7 @@ import { studioDigest, type StudioAssertionVerifier, type StudioPerson, type Stu
 import { acceptStudioAgentCandidate, candidateNotes, prepareStudioAgentCandidateAccept, prepareStudioAgentCandidateSendBack, prepareStudioCandidateNoteTarget, readStudioAgentCandidate, readStudioAgentCandidateView, sendBackStudioAgentCandidate } from "./agent-candidates.ts";
 import { readStageAgentState } from "./agent-records.ts";
 import { readStudioArtifact } from "./artifact-store.ts";
+import { prepareStudioListeningAcceptance } from "./audio/acceptance-order.ts";
 import { productionMedium } from "./commission-store.ts";
 import { createStudioCommission, type CreateStudioCommissionInput } from "./commission.ts";
 import { deliverStudioJournalAct } from "./act-journal.ts";
@@ -463,9 +464,14 @@ async function recordStageDecision(rt: StudioRuntime, address: StudioAddress, in
   if (prepared?.call === "accept") assertStageNotesCanAccept(await decisionNotes(reader, address, input.stageId, undefined, decisionCandidate));
   const own = candidateWrites === undefined ? [] : await candidateWrites(reader, decisions);
   // The work this decision starts counts against the amount it was confirmed at, one budget for the challenge however many decisions it records.
-  if (preparedPrice?.ceilingMicros == null) return own;
-  const budget = newStudioCallBudget(address, studioCallBudgetId("decision", input.challengeId), preparedPrice.ceilingMicros);
-  return [...own, { path: budget.path, value: { ...budget.value }, create: true }];
+  const budget = preparedPrice?.ceilingMicros == null ? null : newStudioCallBudget(address, studioCallBudgetId("decision", input.challengeId), preparedPrice.ceilingMicros);
+  const approval = input.stageId === "shot-plan" && prepared?.call === "accept"
+   ? decisions.find((decision) => decision.stage === "plan" && decision.subject.kind === "production" && decision.decision === "approve") : undefined;
+  const listening = approval === undefined ? null : await prepareStudioListeningAcceptance(reader, address, {
+   kind: "decision", stageId: "shot-plan", id: approval.id, budgetId: budget?.value.budgetId ?? null,
+  });
+  return [...own, ...(budget === null ? [] : [{ path: budget.path, value: { ...budget.value }, create: true }]),
+   ...(listening === null ? [] : [{ path: listening.path, value: { ...listening.value }, create: false }])];
  };
  const prepareWrites = Object.assign(prepareDecisionWrites, { stageId: input.stageId });
  const recordOptions = { ...options, prepareWrites };
