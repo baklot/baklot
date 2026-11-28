@@ -1962,7 +1962,10 @@ export async function prepareStudioStageDocumentHold<T extends Pick<StudioStageV
   }
   if (view.candidate?.kind === "made") {
     for (const document of view.candidate.documents) {
-      if (document.base !== null) await addProductionRef({ artifactId: document.artifactId, ...document.base });
+      if (document.base === null) continue;
+      const selectedBase = selected.get(document.artifactId);
+      if (selectedBase?.revision === document.base.revision && selectedBase.digest === document.base.digest) continue;
+      await addProductionRef({ artifactId: document.artifactId, ...document.base });
     }
   }
   const primary = effectiveStageDefinition(loadStudioStageRegistry(), view.stage.id, { medium: snapshot.medium, form: null, story: null }).definition.artifacts.primary;

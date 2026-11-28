@@ -521,6 +521,10 @@ reviewed(["route POST /__operator/proof-session", "route POST /__operator/tariff
 reviewed(["route POST /__work/sweep"], "The authenticated sweep responds with counts; the work callbacks it invokes are reviewed independently below.");
 reviewed(["route GET /api/studio/account/providers", "route GET /api/studio/account/providers/:provider", "route GET /api/studio/account/providers/:provider/models/:model", "route GET /api/studio/productions/:id/spend", "route GET /api/studio/productions/:id/activity", "route POST /api/studio/productions/:id/spend/settle/options", "route POST /api/studio/productions/:id/spend/settle"], "Provider, spend and activity views expose configuration or accounting records, not recording files or transcript revisions.");
 reviewed(["route POST /account/agents/executor", "route POST /api/studio/productions/:id/stages/:stageId/work/again"], "Executor selection and make-again enqueue work; they do not return its material.");
+reviewed(["route POST /api/studio/productions/:id/stages/:stageId/work/confirm"], "Editorial confirmation returns a work id; subsequent agent material is sent under the consent-aware work fence.", [
+  routeGuard("apps/studio/server/routes/agent-work.ts", "POST /api/studio/productions/:id/stages/:stageId/work/confirm", "confirmStudioEditorialHeldMake"),
+  ...agentGuards,
+]);
 reviewed(["route GET /api/studio/tools", "route GET /api/studio/tools/:tool", "route GET /api/studio/techniques/:technique"], "The catalog routes return tool and technique definitions, not a production's recording material.");
 
 reviewed(["tool studio_work_list"], "The work list returns work identities, roles and shared-work summaries, not material or audio bytes.");

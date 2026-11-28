@@ -169,7 +169,12 @@ async function screenshotStages(stack: LaneStack, productionId: string, lines: s
     for (const size of [{ width: 1440, height: 900 }, { width: 390, height: 844 }]) {
       await page.setViewportSize(size);
       await page.goto(`${stack.local.origin}/studio/${encodeURIComponent(productionId)}/${id}`, { waitUntil: "load" });
-      await page.waitForSelector('main[data-ready="true"]');
+      try {
+        await page.waitForSelector('main[data-ready="true"]');
+      } catch (error) {
+        const body = await page.locator("body").innerText().catch(() => "");
+        throw new Error(`${id} at ${size.width}px did not become ready: ${body.slice(0, 800)} (${error instanceof Error ? error.message : String(error)})`);
+      }
       const screen = await page.locator("main").getAttribute("data-screen");
       requireThat(screen === id, `${id} rendered as ${screen ?? "unknown"} at ${size.width}px`);
       if (id === "people") {
