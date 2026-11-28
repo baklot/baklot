@@ -292,8 +292,13 @@ async function advanceProduction(rt: StudioRuntime, address: StudioAddress, act:
 }
 
 /** Editorial is loaded lazily to keep render generation off the front-door static import closure. */
-async function advanceEditorialStep(rt: StudioRuntime, address: StudioAddress, _act: StudioAct, expectedEpoch: string | null, scope?: StudioReplayScope): Promise<void> {
-  if (scope !== undefined) return;
+async function advanceEditorialStep(rt: StudioRuntime, address: StudioAddress, act: StudioAct, expectedEpoch: string | null, scope?: StudioReplayScope): Promise<void> {
+  if (scope !== undefined) {
+    if (scope.source.kind !== "journal" || act.kind !== "stage_call" || act.stageId !== "qc") return;
+    const { advanceFinalLock } = await import("./editorial/finishing-advance.ts");
+    await advanceFinalLock(rt, address, { expectedEpoch, expectedCallId: act.callId });
+    return;
+  }
   const { advanceEditorial } = await import("./editorial/advance.ts");
   await advanceEditorial(rt, address, { expectedEpoch });
 }

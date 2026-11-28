@@ -15,6 +15,7 @@ import { studioArtifactPointerPath, studioDigest, studioProductionScope, type St
 import { readStudioProductionView } from "../controller.ts";
 import { StudioControllerRefused, type StudioAddress } from "../controller-core.ts";
 import { graphStateOf } from "../evaluation.ts";
+import { StudioProductionWaiting } from "../held-gates.ts";
 import { studioArtifactCurrency, studioArtifactInputDigest } from "../graph.ts";
 import { lockStudioProduce, resolveStudioUnits, studioProduceLockCurrent } from "../lock.ts";
 import type { StudioMediaLaunch } from "../media-ports.ts";
@@ -69,15 +70,32 @@ async function candidateContent(rt: StudioRuntime, address: StudioAddress, stage
 }
 
 /** A current Final checks acceptance attempts the real produce lock even without a render worker. */
-export async function advanceFinalLock(rt: StudioRuntime, address: StudioAddress, options: { readonly expectedEpoch?: string | null | undefined } = {}): Promise<void> {
+export async function advanceFinalLock(rt: StudioRuntime, address: StudioAddress, options: { readonly expectedEpoch?: string | null | undefined; readonly expectedCallId?: string } = {}): Promise<void> {
   const epoch = (await assertStudioWorkActive(rt.db, address, options.expectedEpoch)).epoch;
   const calls = await readStageCallsHead(rt.db, address, "qc");
-  if (!calls || calls.callIds.length === 0) return;
+  if (!calls || calls.callIds.length === 0) {
+    if (options.expectedCallId !== undefined) throw new StateConflict("the reviewed final checks call is missing");
+    return;
+  }
+  const recorded = await readStageCalls(rt.db, address, "qc", calls);
+  if (options.expectedCallId !== undefined) {
+    const original = recorded.find((call) => call.id === options.expectedCallId);
+    if (!original) throw new StateConflict("the reviewed final checks call is missing");
+    if (original.call !== "accept") return;
+  }
   const { view, decision } = await finishingLock(rt, address);
-  if (!decision || await studioProduceLockCurrent(rt.db, address, view)) return;
+  if (!decision) {
+    if (options.expectedCallId !== undefined) throw new StudioProductionWaiting();
+    return;
+  }
+  if (await studioProduceLockCurrent(rt.db, address, view)) return;
   const binding = await readStageBinding(rt.db, address, loadStudioStageRegistry().byId.qc, rt.release ?? STUDIO_GATE_RELEASE);
-  if (stageCallState(await readStageCalls(rt.db, address, "qc", calls), binding.binding.digest)?.call !== "accept") return;
-  if (!(await canMakeFinal(rt, address)).ok) return;
+  const accepted = stageCallState(recorded, binding.binding.digest);
+  if (accepted?.call !== "accept" || (options.expectedCallId !== undefined && accepted.id !== options.expectedCallId)) return;
+  if (!(await canMakeFinal(rt, address)).ok) {
+    if (options.expectedCallId !== undefined) throw new StudioProductionWaiting();
+    return;
+  }
   const source = await readStageSourceFence(rt.db, address);
   try {
     const lockOptions = { release: rt.release ?? STUDIO_GATE_RELEASE, maxClockSkewMs: rt.maxClockSkewMs, expectedEpoch: epoch, ...(rt.clock ? { clock: rt.clock } : {}) };
@@ -106,6 +124,7 @@ export async function advanceFinalLock(rt: StudioRuntime, address: StudioAddress
       if (pointer?.digest !== decision.digest || studioDigest(source) !== studioDigest(currentSource) || studioDigest(calls) !== studioDigest(currentCalls)) throw new StateConflict("the finishing call moved");
       tx.set(finishingStatusPath(address), { format: "studio-finishing-status-v1", editDigest: decision.digest, sourceDigest: studioDigest(source), callsDigest: studioDigest(calls), reason });
     });
+    if (options.expectedCallId !== undefined) throw new StudioProductionWaiting();
   }
 }
 

@@ -3,7 +3,7 @@ import { productionBudgetPath, type Budget } from "../../src/hosted/budget-state
 import { MemoryStateDatabase } from "../../src/hosted/memory-state.ts";
 import { emptyActionOperationIndex, hostedActionOperationIndexPath, OperationRepository } from "../../src/hosted/operation-state.ts";
 import { hostedActionPath, hostedProductionPath, type Action, type Lease, type Production } from "../../src/hosted/production-state.ts";
-import { newStudioCallBudget, prepareStudioCallBudgetCharge, readStudioCallBudget, STUDIO_CALL_BUDGET_FORMAT, StudioCallBudgetExceeded, studioCallBudgetId, studioCallBudgetPath, studioActionBudgetId, studioDecisionBudgetId, studioOperationBudgetId } from "../../src/hosted/studio/call-budget.ts";
+import { newStudioCallBudget, newStudioEditorialMakeConfirmation, prepareStudioCallBudgetCharge, readStudioCallBudget, STUDIO_CALL_BUDGET_FORMAT, StudioCallBudgetExceeded, studioCallBudgetId, studioCallBudgetPath, studioActionBudgetId, studioDecisionBudgetId, studioOperationBudgetId } from "../../src/hosted/studio/call-budget.ts";
 import { studioReviewDecisionPath } from "../../src/hosted/studio/contract.ts";
 import { ADDRESS, clock, startedProduction } from "./fixtures/change-harness.ts";
 import workFixture from "../../../../contracts/studio/agent-work/valid-queued.json";
@@ -86,6 +86,40 @@ test("a legacy queued cut continuity read cannot reserve without a finite confir
   await w.db.transaction(async (tx) => { tx.set(confirmed.path, confirmed.value); });
   await reserve();
   expect(await readStudioCallBudget(w.db, ADDRESS, budgetId)).toMatchObject({ ceilingMicros: 100000, committedMicros: 60000 });
+});
+
+test("a deferred maker cannot reserve an inherited or own budget without its own price confirmation", async () => {
+  const w = await world(100_000, null);
+  const work = studioAgentWorkRecordSchema.parse({ ...workFixture, productionId: ADDRESS.productionId, stageId: "cut", role: "editor", kind: "make",
+    budgetId: `editorial_make:${workFixture.workId}`, startedBy: { ...workFixture.startedBy, kind: "stage_call", stageId: "voice", id: "call_one" } });
+  const own = newStudioCallBudget(ADDRESS, work.budgetId!, 100_000);
+  await w.db.transaction(async (tx) => {
+    tx.set(agentWorkPath(ADDRESS, work.workId), work);
+    tx.create(own.path, own.value);
+  });
+  for (const action of [{ studioWorkId: work.workId }, { studioWorkId: work.workId, spendBudgetId: budgetId }]) {
+    await expect(w.db.transaction(async (tx) => {
+      const charge = await prepareStudioCallBudgetCharge(tx, ADDRESS, action, 60_000);
+      charge();
+    })).rejects.toThrow("confirmed price");
+  }
+  const confirmation = newStudioEditorialMakeConfirmation(ADDRESS, work, { kind: "person", accountId: ADDRESS.accountId }, null, 100_000, new Date(NOW).toISOString());
+  await w.db.transaction(async (tx) => { tx.create(confirmation.path, { ...confirmation.value, person: { kind: "agent", id: "editor" } }); });
+  await expect(w.db.transaction(async (tx) => {
+    const charge = await prepareStudioCallBudgetCharge(tx, ADDRESS, { studioWorkId: work.workId }, 60_000);
+    charge();
+  })).rejects.toThrow("confirmed price");
+  await w.db.transaction(async (tx) => { tx.set(confirmation.path, confirmation.value); });
+  await expect(w.db.transaction(async (tx) => {
+    const charge = await prepareStudioCallBudgetCharge(tx, ADDRESS, { studioWorkId: work.workId, spendBudgetId: budgetId }, 60_000);
+    charge();
+  })).rejects.toThrow("confirmed price");
+  await w.db.transaction(async (tx) => {
+    const charge = await prepareStudioCallBudgetCharge(tx, ADDRESS, { studioWorkId: work.workId }, 60_000);
+    charge();
+  });
+  expect((await readStudioCallBudget(w.db, ADDRESS, own.value.budgetId))?.committedMicros).toBe(60_000);
+  expect((await readStudioCallBudget(w.db, ADDRESS, budgetId))?.committedMicros).toBe(0);
 });
 
 test("a budget record that does not validate is refused rather than ignored", async () => {

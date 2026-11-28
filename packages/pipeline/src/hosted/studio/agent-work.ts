@@ -1,5 +1,5 @@
 import { confirmStudioStudyPrice } from "./study-price.ts";
-import { hasFiniteStudioWorkBudget, isStudioEditorialStage, newStudioCallBudget, STUDIO_EDITORIAL_PRICE_LINE, STUDIO_UNPRICED_BUDGET, studioActionBudgetId, studioCallBudgetId, studioOperationBudgetId, studioWorkBilledTo } from "./call-budget.ts";
+import { hasFiniteStudioWorkBudget, hasStudioEditorialMakeConfirmation, isStudioEditorialStage, newStudioCallBudget, newStudioEditorialMakeConfirmation, readStudioCallBudget, STUDIO_EDITORIAL_PRICE_LINE, STUDIO_UNPRICED_BUDGET, studioActionBudgetId, studioCallBudgetId, studioEditorialMakeBudgetId, studioEditorialMakeConfirmationPath, studioEditorialMakeNeedsConfirmation, studioOperationBudgetId, studioWorkBilledTo } from "./call-budget.ts";
 import { prepareStudioOpenWork } from "./open-work-index.ts";
 import { randomBytes } from "node:crypto";
 import { studioAgentItemPatterns, studioAgentTaskSchema, type StudioAgentTask } from "../../../../core/src/studio/agent-task.ts";
@@ -1366,7 +1366,7 @@ async function advanceAgentWorkOnce(rt: StudioRuntime, address: StudioAddress, a
         || (proposal.startedBy.kind === "decision" && proposal.startedBy.stageId === "cut-review" && (proposal.stageId === "mix" || proposal.stageId === "titles-captions")));
       const priceHeld = choice.choice === "studio" && isStudioEditorialStage(proposal.stageId)
         && (deferredMake || !await hasFiniteStudioWorkBudget(tx, address, proposal));
-      const work = checkedWork({ schemaVersion: 1, format: STUDIO_AGENT_WORK_FORMAT, workId: id, productionId: address.productionId, ...proposal, authorizedEpoch: expectedEpoch, ...(scope !== undefined ? { releaseHoldId: scope.release.holdId } : holdNew ? { releaseHoldId: expectedEpoch } : {}), executor: null, instructionsDigest: null, contextDigest: null, context: null, state: priceHeld ? "held" : "queued", hold: priceHeld ? { reason: "spend_refused", detail: STUDIO_EDITORIAL_PRICE_LINE } : null, lease: null, operationIds: [], resultId: null, createdAt: at, updatedAt: at });
+      const work = checkedWork({ schemaVersion: 1, format: STUDIO_AGENT_WORK_FORMAT, workId: id, productionId: address.productionId, ...proposal, ...(priceHeld && proposal.kind === "make" ? { budgetId: studioEditorialMakeBudgetId(id) } : {}), authorizedEpoch: expectedEpoch, ...(scope !== undefined ? { releaseHoldId: scope.release.holdId } : holdNew ? { releaseHoldId: expectedEpoch } : {}), executor: null, instructionsDigest: null, contextDigest: null, context: null, state: priceHeld ? "held" : "queued", hold: priceHeld ? { reason: "spend_refused", detail: STUDIO_EDITORIAL_PRICE_LINE } : null, lease: null, operationIds: [], resultId: null, createdAt: at, updatedAt: at });
       const staged = stageChange(work, [...nextOpen, workEntry(work)], priceHeld ? accountItems : [...accountItems, { productionId: address.productionId, workId: id }]);
       if (staged !== "applied") break;
       if (priceHeld) continue;
@@ -1411,6 +1411,7 @@ export async function hasClaimableStudioWorkInTransaction(
     }
     if (!workTaskEnabled(taskFor, work)) continue;
     if (agentWorkAuthority(work, fence.epoch, "studio", release) === null) continue;
+    if (!await hasStudioEditorialMakeConfirmation(tx, address, work)) continue;
     if (work.state !== "queued" && !(work.state === "running" && work.lease !== null && work.lease.expiresAtMs + skew <= now)) continue;
     if (work.kind === "read" && work.subject?.kind === "candidate") {
       const state = await readStageAgentState(tx, address, work.stageId);
@@ -2224,8 +2225,9 @@ export async function claimAgentWork(rt: StudioRuntime, address: StudioAddress, 
     const release = fence.epoch === null ? null : await readStudioReviewedRelease(tx, address, fence.epoch);
     const authority = agentWorkAuthority(work, fence.epoch, requested, release);
     if (authority === null) return null;
-    if (!assistant && isStudioEditorialStage(work.stageId) && !await hasFiniteStudioWorkBudget(tx, address, work)) {
-      const held = checkedWork({ ...work, state: "held", executor: null, lease: null, hold: { reason: "spend_refused", detail: STUDIO_EDITORIAL_PRICE_LINE }, updatedAt: new Date(now).toISOString() });
+    if (!await hasStudioEditorialMakeConfirmation(tx, address, work)
+      || (!assistant && isStudioEditorialStage(work.stageId) && !await hasFiniteStudioWorkBudget(tx, address, work))) {
+      const held = checkedWork({ ...work, ...(work.kind === "make" ? { budgetId: studioEditorialMakeBudgetId(work.workId) } : {}), state: "held", executor: null, lease: null, hold: { reason: "spend_refused", detail: STUDIO_EDITORIAL_PRICE_LINE }, updatedAt: new Date(now).toISOString() });
       const nextIndex = studioAgentWorkIndexSchema.parse({ ...index, open: index.open.map((item) => item.workId === work.workId ? workEntry(held) : item) });
       const nextOpen = studioAgentWorkOpenSchema.parse({ ...open, items: open.items.filter((item) => item.productionId !== address.productionId || item.workId !== work.workId) });
       assertStateMutationBudget([held, nextIndex, nextOpen]);
@@ -2368,7 +2370,8 @@ export async function holdAgentWork(rt: StudioRuntime, address: StudioAddress, i
     assertLease(work, input.lease, now, rt.maxClockSkewMs);
     if (work.executor === "studio") assertRunner(index, input.runner, now, rt.maxClockSkewMs);
     if (!index.open.some((item) => item.workId === work.workId)) throw new StateValueIntegrityError("work is not indexed");
-    const next = checkedWork({ ...work, state: input.unusable ? "unusable" : "held", executor: null, hold: { reason: input.reason, detail: input.detail, ...(input.media === undefined ? {} : { media: input.media }) }, lease: null, updatedAt: new Date(now).toISOString() });
+    const priceHeldMake = !input.unusable && work.kind === "make" && isStudioEditorialStage(work.stageId) && input.detail === STUDIO_EDITORIAL_PRICE_LINE;
+    const next = checkedWork({ ...work, ...(priceHeldMake ? { budgetId: studioEditorialMakeBudgetId(work.workId) } : {}), state: input.unusable ? "unusable" : "held", executor: null, hold: { reason: input.reason, detail: input.detail, ...(input.media === undefined ? {} : { media: input.media }) }, lease: null, updatedAt: new Date(now).toISOString() });
     const nextIndex = studioAgentWorkIndexSchema.parse({ ...index, open: index.open.map((item) => item.workId === work.workId ? workEntry(next) : item) });
     const nextOpen = studioAgentWorkOpenSchema.parse({ ...open, items: open.items.filter((item) => item.productionId !== address.productionId || item.workId !== work.workId) });
     assertStateMutationBudget([next, nextIndex, nextOpen]); tx.set(agentWorkPath(address, work.workId), next); tx.set(agentWorkIndexPath(address), nextIndex); tx.set(agentWorkOpenPath(address.accountId), nextOpen); return next;
@@ -2472,7 +2475,8 @@ async function queueMakeAgainOnce(rt: StudioRuntime, address: StudioAddress, inp
         return { workId: null, dispatch: false, superseded: true };
       }
     }
-    // The retry draws on the budget the held work drew on: a retry of work held for want of room is not a new, unpriced start.
+    const ownConfirmation = studioEditorialMakeNeedsConfirmation(previous);
+    if (ownConfirmation && !await hasStudioEditorialMakeConfirmation(tx, address, previous)) throw new StateConflict(STUDIO_EDITORIAL_PRICE_LINE);
     if (choice.choice === "studio" && isStudioEditorialStage(previous.stageId)
       && (previous.hold?.detail === STUDIO_EDITORIAL_PRICE_LINE || !await hasFiniteStudioWorkBudget(tx, address, previous)))
       throw new StateConflict(STUDIO_EDITORIAL_PRICE_LINE);
@@ -2481,17 +2485,17 @@ async function queueMakeAgainOnce(rt: StudioRuntime, address: StudioAddress, inp
     if (await readAgentWork(tx, address, id)) throw new StateConflict("nothing_to_make_again");
     const old = checkedWork({ ...previous, state: "superseded", lease: null, hold: null, updatedAt: at });
     const { connectedFailures: _connectedFailures, authorizedEpoch: _authorizedEpoch, releaseHoldId: _releaseHoldId, ...previousWithoutFailures } = previous;
-    const next = checkedWork({ ...previousWithoutFailures, workId: id, attempt, authorizedEpoch: expectedEpoch, executor: null, ...(inheritedBudget === null ? {} : { budgetId: inheritedBudget }), startedBy: { kind: "make_again", stageId: input.stageId, id: againId, at, person: input.person }, state: "queued", hold: null, lease: null, instructionsDigest: null, contextDigest: null, context: null, operationIds: [], resultId: null, createdAt: at, updatedAt: at });
+    const next = checkedWork({ ...previousWithoutFailures, workId: id, attempt, authorizedEpoch: expectedEpoch, executor: null, ...(ownConfirmation ? { budgetId: studioEditorialMakeBudgetId(id) } : inheritedBudget === null ? {} : { budgetId: inheritedBudget }), startedBy: { kind: "make_again", stageId: input.stageId, id: againId, at, person: input.person }, state: ownConfirmation ? "held" : "queued", hold: ownConfirmation ? { reason: "spend_refused", detail: STUDIO_EDITORIAL_PRICE_LINE } : null, lease: null, instructionsDigest: null, contextDigest: null, context: null, operationIds: [], resultId: null, createdAt: at, updatedAt: at });
     const nextIndex = studioAgentWorkIndexSchema.parse({ ...index, open: [...index.open.filter((item) => item.workId !== previous.workId), workEntry(next)] });
     const items = open.items.filter((item) => item.productionId !== address.productionId || item.workId !== previous.workId);
-    items.push({ productionId: address.productionId, workId: id });
+    if (!ownConfirmation) items.push({ productionId: address.productionId, workId: id });
     const nextOpen = studioAgentWorkOpenSchema.parse({ ...open, items });
     if (!agentWorkOpenFits(nextOpen)) return { workId: null, dispatch: false, capacity: { openWork: open.items.length } };
     // Before the first hold, Make again only creates the requested retry.
-    const journal = expectedEpoch === null ? null : await prepareStudioActJournal(tx, address, now, expectedEpoch);
+    const journal = expectedEpoch === null || ownConfirmation ? null : await prepareStudioActJournal(tx, address, now, expectedEpoch);
     const token = journal?.append({ kind: "make_again", stageId: input.stageId, workId: id });
     // The no-hold path has no journal to pin this retry for the scheduled sweep.
-    const markOpen = expectedEpoch === null ? await (await import("./open-work-index.ts")).prepareStudioOpenWork(tx, address, now) : null;
+    const markOpen = expectedEpoch === null && !ownConfirmation ? await prepareStudioOpenWork(tx, address, now) : null;
     const nextGate: Action | null = gateAction === null ? null : {
       ...gateAction, studioWorkId: id, studioWorkHandoff: {
         format: "studio-work-handoff-v1", workId: id, previousWorkId: previous.workId,
@@ -2505,7 +2509,7 @@ async function queueMakeAgainOnce(rt: StudioRuntime, address: StudioAddress, inp
     if (nextGate !== null) tx.set(hostedActionPath(address.accountId, nextGate.id), nextGate);
     markOpen?.();
     journal?.write();
-    return { workId: id, dispatch: choice.choice === "studio", ...(token === undefined ? {} : { token }) };
+    return { workId: id, dispatch: !ownConfirmation && choice.choice === "studio", ...(token === undefined ? {} : { token }) };
   });
 }
 
@@ -2542,34 +2546,43 @@ export async function confirmStudioEditorialHeldMake(rt: StudioRuntime, address:
   const canMake = STUDIO_STAGE_MODULES[held.stageId].canMake;
   if (canMake !== undefined && !(await canMake(rt, address)).ok) throw new StateConflict("view_changed");
   const now = nowOf(rt);
-  const budgetId = `editorial_make:${held.workId}`;
+  const budgetId = studioEditorialMakeBudgetId(held.workId);
+  const confirmationPath = studioEditorialMakeConfirmationPath(address, held.workId);
   return rt.db.transaction(async (tx) => {
     await assertStudioWorkActive(tx, address, input.expectedEpoch);
     await assertStudioPriceFence(tx, address, priceFence);
-    const [index, open, choice, current, storedCommission, existingBudget] = await Promise.all([
+    const [index, open, choice, current, storedCommission, existingBudget, existingConfirmation] = await Promise.all([
       readAgentWorkIndex(tx, address), readAgentWorkOpen(tx, address.accountId), readAgentExecutor(tx, address.accountId),
-      readAgentWork(tx, address, held.workId), tx.get(studioCommissionPath(address)), tx.get(newStudioCallBudget(address, budgetId, ceiling).path),
+      readAgentWork(tx, address, held.workId), tx.get(studioCommissionPath(address)), readStudioCallBudget(tx, address, budgetId), tx.get(confirmationPath),
       activeProduction(tx, address), assertEnvironment(tx, address, env),
     ]);
     if (choice.choice !== "studio" || current === null || studioDigest(current) !== studioDigest(held)
       || (storedCommission === null ? null : studioDigest(storedCommission)) !== (commission?.digest ?? null)
-      || existingBudget !== null) throw new StateConflict("view_changed");
+      || existingConfirmation !== null) throw new StateConflict("view_changed");
+    const priorCommitted = existingBudget?.committedMicros ?? 0;
+    const totalCeiling = ceiling + priorCommitted;
+    if (!Number.isSafeInteger(totalCeiling)) throw new StateConflict("view_changed");
+    const originalBudget = newStudioCallBudget(address, budgetId, totalCeiling);
+    const budget = { ...originalBudget, value: { ...originalBudget.value, committedMicros: priorCommitted } };
+    const confirmation = newStudioEditorialMakeConfirmation(address, held, input.person, input.expectedEpoch, ceiling, new Date(now).toISOString(), priorCommitted);
     const entry = index.open.find((item) => item.workId === held.workId);
     if (!entry || entry.stageId !== held.stageId || entry.kind !== "make" || entry.state !== "held" || entry.executor !== held.executor
       || open.items.some((item) => item.productionId === address.productionId && item.workId === held.workId)) throw new StateConflict("view_changed");
     const release = input.expectedEpoch === null ? null : await readStudioReviewedRelease(tx, address, input.expectedEpoch);
-    const next = checkedWork({ ...held, budgetId, state: "queued", hold: null, executor: null, lease: null, updatedAt: new Date(now).toISOString() });
+    const { releaseHoldId: _releaseHoldId, ...confirmedWork } = held;
+    const next = checkedWork({ ...confirmedWork, authorizedEpoch: input.expectedEpoch, budgetId, state: "queued", hold: null, executor: null, lease: null, updatedAt: new Date(now).toISOString() });
     if (agentWorkAuthority(next, input.expectedEpoch, "studio", release) === null) throw new StateConflict("view_changed");
     const nextIndex = studioAgentWorkIndexSchema.parse({ ...index, open: index.open.map((item) => item.workId === held.workId ? workEntry(next) : item) });
     const nextOpen = studioAgentWorkOpenSchema.parse({ ...open, items: [...open.items, { productionId: address.productionId, workId: held.workId }] });
     if (!agentWorkOpenFits(nextOpen)) throw new StateConflict("view_changed");
-    const budget = newStudioCallBudget(address, budgetId, ceiling);
     const markOpen = await prepareStudioOpenWork(tx, address, now);
-    assertStateMutationBudget([next, nextIndex, nextOpen, budget.value, ...markOpen.documents]);
+    assertStateMutationBudget([next, nextIndex, nextOpen, budget.value, confirmation.value, ...markOpen.documents]);
     tx.set(agentWorkPath(address, held.workId), next);
     tx.set(agentWorkIndexPath(address), nextIndex);
     tx.set(agentWorkOpenPath(address.accountId), nextOpen);
-    tx.create(budget.path, budget.value);
+    if (existingBudget === null) tx.create(budget.path, budget.value);
+    else tx.set(budget.path, budget.value);
+    tx.create(confirmation.path, confirmation.value);
     markOpen();
     return held.workId;
   });

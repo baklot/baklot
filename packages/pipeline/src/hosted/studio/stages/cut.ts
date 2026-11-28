@@ -9,7 +9,6 @@ import { studioPlayerMade, type StudioReviewRuntime } from "../review-media.ts";
 import { readStageNotes } from "../stage-calls.ts";
 import { readStudioTechniqueRun } from "../technique-runner.ts";
 import { studioNothingMade, type StudioBlock, type StudioStageMade } from "../stage-view.ts";
-import { advanceEditorial } from "../editorial/advance.ts";
 import { checkEditorialCandidate } from "../editorial/candidate-check.ts";
 import { editorialAgentContext, canMakeEditorial } from "../editorial/cut-sheet.ts";
 import { cutModelOfCandidate, cutModelOfVersion } from "../editorial/cut-model.ts";
@@ -94,6 +93,10 @@ export const stage: StudioStageModule = {
   makesFromMediaFacts: true,
   made: editorialMade, reviewSource: editorialReviewSource, reviewSourceStateOnly: true, reviewSourceDeferred: true,
   measurements: editorialMeasurements, agentContext: editorialAgentContext, checkCandidate: checkEditorialCandidate,
-  candidateRecorded: async (rt, address, { expectedEpoch }) => { await advanceEditorial(rt, address, { expectedEpoch }); },
+  candidateRecorded: async (rt, address, { expectedEpoch }) => {
+    // Render generation must stay outside the facade's static import closure.
+    const { advanceEditorial } = await import("../editorial/advance.ts");
+    await advanceEditorial(rt, address, { expectedEpoch });
+  },
   canMake: canMakeEditorial,
 };
