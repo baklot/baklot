@@ -125,9 +125,9 @@ function subjectKey(subject: Subject): string {
   return `${subject.stageId}/${subject.version ?? subject.candidateId}`;
 }
 
-function withRender(index: StudioEditorialRenderIndex, renderId: string, key: string, open: boolean): StudioEditorialRenderIndex {
+function withRender(index: StudioEditorialRenderIndex, renderId: string, key: string, open: boolean, setSubject = true): StudioEditorialRenderIndex {
   const ids = open ? (index.open.includes(renderId) ? index.open : [...index.open, renderId]) : index.open.filter((id) => id !== renderId);
-  return { ...index, bySubject: { ...index.bySubject, [key]: renderId }, open: ids };
+  return { ...index, bySubject: setSubject ? { ...index.bySubject, [key]: renderId } : index.bySubject, open: ids };
 }
 
 function checkedRecord(value: StudioEditorialRender): StudioEditorialRender {
@@ -168,14 +168,10 @@ async function readAuthorizedClaim(tx: StateTransaction, address: StudioAddress,
 }
 
 /**
- * Requests a render. The record and the index are written in one transaction. The plan is first stored under its
- * digest, so every record names a plan a job can read. The same plan renders once: a request for a settled plan with
- * the same inputs changes nothing, and a queued record older than a minute is started again. The record carries the
- * work epoch the production holds when the request commits. A request that starts a record again carries it to the epoch
- * now in force, and a record requested under an earlier epoch is started again at once, because no run could claim it.
- * A caller that began under an epoch passes it: the request is then refused, writing nothing, once the production holds
- * another, so a pause and a resume cannot move work the caller started into the new epoch. Without one, the request adopts
- * the epoch in force.
+ * Requests a subject-bound render. The record and index are written in one transaction, with its plan stored by digest.
+ * A settled output can be reused by another subject with the same plan. A queued record older than a minute is started again.
+ * The work epoch fences every request. A caller that began under an epoch passes it, so a pause and resume cannot move
+ * work into the new epoch. Without one, the request adopts the epoch in force.
  */
 export async function requestEditorialRender(
   rt: StudioEditorialRequestRuntime,
@@ -194,7 +190,7 @@ export async function requestEditorialRender(
   if (subject.candidateId !== null && writes !== null) throw new StudioEditorialRenderRefused("invalid_writes", "a candidate render writes no revision");
 
   const planDigest = studioDigest(plan);
-  const renderId = studioEditorialRenderId(input.kind, planDigest);
+  const renderId = studioEditorialRenderId(input.kind, planDigest, subject);
   const key = subjectKey(subject);
   const now = (rt.clock ?? Date.now)();
   const stamp = iso(now);
@@ -216,7 +212,7 @@ export async function requestEditorialRender(
     const indexPath = editorialRenderIndexPath(address);
     if (existing === null) {
       tx.create(path, checkedRecord({
-        format: "studio-editorial-render-v1", schemaVersion: 1, renderId, productionId: address.productionId,
+        format: "studio-editorial-render-v1", schemaVersion: 1, identityVersion: 2, renderId, productionId: address.productionId,
         kind: input.kind, profile: plan.profile, planDigest, subject, inputs: [...input.inputs], writes,
         state: "queued", attempt: 0, lease: null, outcome: null, timeline: input.timeline, failure: null,
         worker: WORKER, workEpoch: fence.epoch, createdAt: stamp, updatedAt: stamp,
@@ -317,7 +313,7 @@ async function claimRender(rt: StudioEditorialRenderRuntime, address: StudioAddr
         updatedAt: iso(now),
       });
       tx.set(editorialRenderPath(address, renderId), failed);
-      tx.set(editorialRenderIndexPath(address), checkedIndex(withRender(index, renderId, subjectKey(record.subject), false)));
+      tx.set(editorialRenderIndexPath(address), checkedIndex(withRender(index, renderId, subjectKey(record.subject), false, false)));
       return { kind: "failed", record: failed };
     }
     const running = checkedRecord({ ...record, state: "running", attempt, lease: { runner, untilMs: now + LEASE_MS }, updatedAt: iso(now) });
@@ -394,7 +390,10 @@ async function settleClaim(rt: StudioEditorialRenderRuntime, address: StudioAddr
       ...record, state: settlement.state, lease: null, outcome: settlement.outcome, failure: settlement.failure, updatedAt: stamp,
     });
     tx.set(editorialRenderPath(address, renderId), settled);
-    tx.set(editorialRenderIndexPath(address), checkedIndex(withRender(index, renderId, subjectKey(record.subject), false)));
+    const closed = withRender(index, renderId, subjectKey(record.subject), false, false);
+    const next = settlement.state === "finished" && settlement.outcome?.status === "ok" && settlement.outcome.outputs.length > 0
+      ? { ...closed, byPlan: { ...closed.byPlan, [record.planDigest]: renderId } } : closed;
+    tx.set(editorialRenderIndexPath(address), checkedIndex(next));
     return settled;
   });
 }
@@ -648,13 +647,34 @@ export async function runStudioEditorialRender(
     const sources: ProgramInputSource[] = [];
     for (const input of plan.inputs) sources.push(await sourceOf(rt.media.store, address, input));
     await renewClaim(rt, address, renderId, claim, now);
-    const cached = record.kind === "cut" && record.outcome?.status === "ok" ? record.outcome : null;
+    const index = await readIndex(rt.db, address);
+    const legacyId = `render_${createHash("sha256").update(JSON.stringify([record.kind, record.planDigest])).digest("hex").slice(0, 32)}`;
+    const previousId = index.byPlan?.[record.planDigest] ?? legacyId;
+    const previous = previousId !== renderId ? await readRecord(rt.db, address, previousId) : null;
+    const outcome = record.outcome?.status === "ok" ? record.outcome
+      : previous?.state === "finished" && previous.kind === record.kind && previous.planDigest === record.planDigest && previous.outcome?.status === "ok" ? previous.outcome : null;
+    let cached = outcome && outcome.outputs.length > 0 && (record.writes === null || outcome.outputs.some((output) => output.name === "program")) ? outcome : null;
+    if (cached) {
+      for (const output of cached.outputs) {
+        const stored = await rt.media.store.stat(address, output.digest);
+        if (!stored || stored.digest !== output.digest || stored.bytes !== output.bytes || stored.mediaType !== output.mediaType
+          || output.bytes === 0 || await rt.media.store.readRange(address, output.digest, { start: 0, end: 0 }) === null) {
+          cached = null;
+          break;
+        }
+      }
+    }
     if (cached !== null) {
-      const program = cached.outputs.find((output) => output.name === "program");
-      const stored = program === undefined ? null : await rt.media.store.stat(address, program.digest);
-      if (!program || !stored || stored.bytes !== program.bytes || stored.mediaType !== program.mediaType) throw new EditorialFailure("source_missing", "the prior render output is missing");
-      await writeRevision(rt, address, record, claim, stored);
-      const finished = await settleClaim(rt, address, renderId, claim, now, { state: "finished", outcome: cached, failure: null });
+      if (record.writes !== null) {
+        const program = cached.outputs.find((output) => output.name === "program");
+        const stored = program === undefined ? null : await rt.media.store.stat(address, program.digest);
+        if (!stored) throw new EditorialFailure("source_missing", "the prior render program is missing");
+        await writeRevision(rt, address, record, claim, stored);
+      }
+      const facts = FACT_KINDS[record.kind] === true
+        ? { probes: cached.probes.map((probe) => ({ ...probe, mediaType: mediaTypeOf(plan, probe.digest) })), silences: cached.silences, tool: cached.tool }
+        : undefined;
+      const finished = await settleClaim(rt, address, renderId, claim, now, { state: "finished", outcome: cached, failure: null, ...(facts === undefined ? {} : { facts }) });
       result = { disposition: "finished", record: finished };
     } else {
       const worker = rt.editorial.worker;

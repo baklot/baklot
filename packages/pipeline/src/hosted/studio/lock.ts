@@ -154,6 +154,17 @@ async function lockedManifestOf(db: StateDatabase, address: StudioAddress, head:
  return null;
 }
 
+/** The stored station flag can outlive the cut it locked. Compare its manifest to the current cut and decisions. */
+export async function studioProduceLockCurrent(db: StateDatabase, address: StudioAddress, view: StudioProductionView): Promise<boolean> {
+ if (view.head === null || view.run?.run.stations.find((station) => station.slug === "produce")?.status !== "locked") return false;
+ const manifest = await lockedManifestOf(db, address, view.head);
+ if (manifest === null || typeof manifest !== "object" || Array.isArray(manifest) || !Array.isArray(manifest.cutLockDecisionIds)) return false;
+ const decisions = view.human.evidence.filter((item) => item.unitId === CUT_UNIT.id && item.gate === "cut_lock")
+  .map((item) => item.evidenceId).sort();
+ return manifest.editDecisionDigest === (view.state.artifacts.get("edit-decision")?.digest ?? null)
+  && canonicalStateJson(manifest.cutLockDecisionIds) === canonicalStateJson(decisions);
+}
+
 /**
  * Commits one lock or resolve transition: the fences are the view's revision and head, the artifact and review fence the view
  * was evaluated under, and no action may be outstanding.

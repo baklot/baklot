@@ -497,6 +497,22 @@ describe("the studio's own writers", () => {
     expect([...SHARED_STORE_FENCES].sort()).toEqual([...(service?.hold.kind === "fence" ? service.hold.reaches : [])].sort());
   });
 
+  test("the editorial price confirmation writer enforces the work fence on its budget and journal transaction", () => {
+    const file = "packages/pipeline/src/hosted/studio/editorial/price.ts";
+    const text = readFileSync(join(REPOSITORY, file), "utf8");
+    expect(unfencedWriteSites(file, text)).toEqual([]);
+    const mutated = text.replace("await assertStudioWorkActive(tx, address, input.expectedEpoch);", "");
+    expect(mutated).not.toBe(text);
+    expect(unfencedWriteSites(file, mutated).length).toBeGreaterThan(0);
+    const policyFile = "packages/pipeline/src/hosted/studio/production-policy.ts";
+    const policy = readFileSync(join(REPOSITORY, policyFile), "utf8");
+    expect(callsOf(policyFile, policy).has("amendStudioPolicy")).toBe(true);
+    expect(callsOf(policyFile, policy).has("assertStudioWorkActive")).toBe(true);
+    const withoutFence = policy.replace("await assertStudioWorkActive(tx, address, expectedEpoch);", "");
+    expect(withoutFence).not.toBe(policy);
+    expect(callsOf(policyFile, withoutFence).has("assertStudioWorkActive")).toBe(false);
+  });
+
   test("the in-memory simulation seam is not reachable from a deployed process: only the runtime assembly, its types and the local stack name it", () => {
     const named = sourceFiles(REPOSITORY, ["apps/studio/server", "packages/pipeline/src"]).filter((file) => readFileSync(join(REPOSITORY, file), "utf8").includes("testOnlySimulatedHoldWriterCutover"));
     expect(named).toEqual([

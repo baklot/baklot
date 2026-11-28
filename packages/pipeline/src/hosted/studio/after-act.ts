@@ -343,8 +343,12 @@ export async function afterStudioAct(rt: StudioRuntime, address: StudioAddress, 
         return "delivered";
       }
     }
+    // Editorial candidates start paid follow-ons only from their price-bound stage call, after the edit is derived.
+    const candidateVersion = act.kind === "version" && ["cut", "sound-edit", "picture", "mix", "titles-captions"].includes(act.stageId)
+      && (await readStudioArtifact(rt.db, { ...address, artifactId: act.artifactId, revision: act.revision }))?.revision.origin === "agent_proposal";
     let held = false;
     for (const step of STUDIO_AFTER_ACT_STEPS) {
+      if (candidateVersion && step.name !== "editorial") continue;
       if (act.kind === "make_ready" && step.name !== "agent" && step.name !== "editorial") continue;
       if (step.name === "agent" && (act.kind === "proposal_accepted" || act.kind === "plan_assessed" || act.kind === "action_finished" || act.kind === "retry")) continue;
       await assertStudioWorkActive(rt.db, address, epoch);

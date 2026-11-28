@@ -398,6 +398,10 @@ export async function assembleAgentContext(rt: StudioRuntime, address: StudioAdd
       if (!matchesInput) continue;
       if (artifact.content === null) {
         if (!binding.artifacts.some((item) => item.artifactId === artifact.artifactId && item.revision === artifact.revision && item.digest === artifact.digest)) return { kind: "held", reason: "binding_unavailable", detail: STUDIO_AGENT_REVIEW_NOT_READY };
+        if (isRead && mediaKind !== undefined && mediaKind !== "text" && STUDIO_STAGE_MODULES[work.stageId].reviewSourceDeferred === true) {
+          add("input", artifact.artifactId, { revision: artifact.revision, content: null }, artifact.digest);
+          continue;
+        }
         if (!isRead) {
           const module = STUDIO_STAGE_MODULES[work.stageId];
           if (module.makesFromMediaFacts !== true || module.agentContext === undefined) return { kind: "held", reason: "binding_unavailable", detail: STUDIO_AGENT_REVIEW_NOT_READY };
@@ -547,7 +551,7 @@ export async function assembleAgentContext(rt: StudioRuntime, address: StudioAdd
   } else if (work.subject?.kind === "revision") {
     const subject = work.subject;
     subjectInputStage = inputMedia.find((item) => item.ref.artifactId === subject.artifactId && item.ref.revision === subject.revision && item.ref.digest === subject.digest)?.stageId;
-    if (!stage.artifacts.patterns.some((pattern) => matches(subject.artifactId, pattern)) && subjectInputStage === undefined) fail("read subject is not a stage artifact or accepted input");
+    if (subject.artifactId !== stage.artifacts.primary && !stage.artifacts.patterns.some((pattern) => matches(subject.artifactId, pattern)) && subjectInputStage === undefined) fail("read subject is not a stage artifact or accepted input");
     const found = source.snapshots.find((item) => item.artifactId === subject.artifactId && item.revision === subject.revision && item.digest === subject.digest);
     if (!found) fail("read subject is not current in this production");
     if (found.content !== null) add("subject", `${subject.artifactId}@${subject.revision}`, materialValue(found.content), subject.digest);

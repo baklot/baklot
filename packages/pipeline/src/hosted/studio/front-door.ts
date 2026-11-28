@@ -101,9 +101,16 @@ export async function studioStageCall(rt: StudioRuntime, address: StudioAddress,
  if (input.candidate !== undefined) {
   if (view.decisionStage) throw new StudioStageCallRefused("passkey_required", "this stage needs a passkey decision");
   if (agent.candidate?.state !== "current" || agent.candidate.candidateId !== input.candidate.candidateId) throw new StudioStageCallRefused("view_changed", "the candidate changed");
+  const editorial = ["cut", "sound-edit", "picture", "mix", "titles-captions"].includes(input.stageId);
+  if (editorial && input.call === "accept" && view.startsDigest !== undefined && input.startsDigest !== view.startsDigest)
+   throw new StudioStageCallRefused("price_unconfirmed", "Confirm the price shown before accepting.");
   assertStageCallReady(view);
   const ports = rt.agentReviewSource === undefined ? undefined : { reviewSource: rt.agentReviewSource };
-  const candidate = { person: input.person, ...input.candidate, expectedEpoch, guard: (reader: StudioReader) => assertStageCallReviewMediaCurrent(reader, address, view), ...(ports === undefined ? {} : { ports }) };
+  const ceiling = view.startsCeilings?.accept;
+  const candidate = { person: input.person, ...input.candidate, expectedEpoch,
+   ...(editorial && input.call === "accept" ? { ceilingMicros: typeof ceiling === "number" ? ceiling : null } : {}),
+   guard: async (reader: StudioReader) => { await assertStageCallReviewMediaCurrent(reader, address, view); if (editorial) await assertStudioPriceFence(reader, address, priceFence); },
+   ...(ports === undefined ? {} : { ports }) };
   if (input.call === "send_back") {
    const sent = await sendBackStudioAgentCandidate(rt, address, candidate);
    await deliverAcceptedAct(rt, address, sent.token, sent.epoch);

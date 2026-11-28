@@ -20,6 +20,7 @@ import { graphStateOf } from "../evaluation.ts";
 import { studioArtifactCurrency, studioArtifactInputDigest } from "../graph.ts";
 import type { StudioMediaLaunch } from "../media-ports.ts";
 import { STUDIO_GATE_RELEASE } from "../release-data.ts";
+import { upgradeStudioCutPolicy } from "../production-policy.ts";
 import { assertStudioWorkActive, StudioWorkStopped } from "../resume-hold.ts";
 import { requestStudioReviewMedia, runStudioReviewMedia } from "../review-media.ts";
 import { loadStudioStageRegistry } from "../stage-registry.ts";
@@ -36,7 +37,7 @@ import { advanceSoundNoteMeasurements } from "./sound-notes.ts";
 import { acceptedEditorialMedia } from "./timing.ts";
 
 interface Requested { readonly stageId: string; readonly renderId: string; readonly started: boolean }
-export interface EditorialAdvanceOptions { readonly expectedEpoch?: string | null; readonly stageId?: CreativeStation }
+export interface EditorialAdvanceOptions { readonly expectedEpoch?: string | null; readonly stageId?: CreativeStation; readonly retryFailed?: boolean }
 
 function ref(item: StudioArtifactSnapshot): ArtifactRef {
   return { artifactId: item.artifactId, revision: item.revision, digest: item.digest };
@@ -119,6 +120,7 @@ export async function advanceEditorial(rt: StudioRuntime, address: StudioAddress
     return { renderIds: [], started: false };
   }
   const epoch = (await assertStudioWorkActive(rt.db, address, options.expectedEpoch)).epoch;
+  await upgradeStudioCutPolicy(rt.db, address, epoch, rt.clock);
   const requestRt = { ...rt, media: rt.media, editorial: rt.editorial };
   const renders: Requested[] = [];
   let view = await readStudioProductionView(rt.db, address, rt.release ?? STUDIO_GATE_RELEASE);
@@ -171,7 +173,7 @@ export async function advanceEditorial(rt: StudioRuntime, address: StudioAddress
       if (saved.digest !== timelineDigest) throw new StateConflict("the timeline changed while it was stored");
     }
     const result = await requestEditorialRender(requestRt, address, { kind: "cut", subject: { stageId, ...subject }, plan: program,
-      inputs: [...documentRefs, ...sources], writes, timeline: { digest: timelineDigest } }, { expectedEpoch: epoch, retryFailed: options.stageId !== undefined });
+      inputs: [...documentRefs, ...sources], writes, timeline: { digest: timelineDigest } }, { expectedEpoch: epoch, retryFailed: options.retryFailed === true });
     if (result.state !== "finished" || result.started) renders.push({ stageId, renderId: result.renderId, started: result.started });
   }
   const wantsCut = options.stageId === undefined || ["cut", "continuity", "sound-edit", "cut-review"].includes(options.stageId);
@@ -187,8 +189,11 @@ export async function advanceEditorial(rt: StudioRuntime, address: StudioAddress
     if (model) await request(model, stageId, { version: null, candidateId: candidate.candidateId },
       candidate.documents.map((doc) => ({ artifactId: doc.artifactId, revision: (doc.base?.revision ?? 0) + 1, digest: doc.content.digest })));
   }
+  if (wantsCut && decision && studioArtifactCurrency(graphStateOf(state), "cut-proxy").current) {
+    await advanceCutGates(rt, address, { expectedEpoch: epoch });
+  }
   if (decision) renders.push(...await advanceSoundNoteMeasurements(rt, address, decision.revision, epoch, options.stageId));
-  const finishing = await advanceFinishing(rt, address, { expectedEpoch: epoch, ...(options.stageId === undefined ? {} : { stageId: options.stageId }) });
+  const finishing = await advanceFinishing(rt, address, { expectedEpoch: epoch, ...(options.stageId === undefined ? {} : { stageId: options.stageId }), retryFailed: options.retryFailed === true });
   renders.push(...finishing.renders);
   const visible = options.stageId === undefined ? renders : renders.filter((item) => item.stageId === options.stageId || (item.stageId === "cut" && ["continuity", "sound-edit", "cut-review"].includes(options.stageId!)));
   return { renderIds: [...new Set(visible.map((item) => item.renderId))], started: visible.some((item) => item.started) };

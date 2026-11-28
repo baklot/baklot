@@ -3,6 +3,7 @@ import { hostedActionPath, hostedProductionPath, StateConflict, type Action } fr
 import { readAgentWork } from "./agent-records.ts";
 import { studioReviewDecisionPath } from "./contract.ts";
 import type { StudioAddress, StudioReader } from "./controller-core.ts";
+import { STUDIO_GATE_ACTION_FORMAT, STUDIO_GATE_ACTION_KIND } from "./kind.ts";
 
 /**
  * The price a person confirmed for a stage call or a decision, carried into the work it starts.
@@ -45,6 +46,11 @@ export class StudioCallBudgetExceeded extends StateConflict {
     super(`The price confirmed for this call has no room for this work: ${neededMicros === null ? "" : `up to ${money(neededMicros)} needed, `}${money(remainingMicros)} left of ${money(ceilingMicros)}. Confirm a new price to continue.`);
     this.name = "StudioCallBudgetExceeded";
   }
+}
+
+export const STUDIO_EDITORIAL_PRICE_LINE = "The continuity read waits for a confirmed price. Set the Spending limits, then return here to confirm it.";
+export class StudioEditorialBudgetUnconfirmed extends StateConflict {
+  constructor() { super(STUDIO_EDITORIAL_PRICE_LINE); this.name = "StudioEditorialBudgetUnconfirmed"; }
 }
 
 function money(micros: number): string {
@@ -145,10 +151,20 @@ export async function studioCallBudgetRoom(reader: StudioReader, address: Studio
  */
 export async function prepareStudioCallBudgetCharge(tx: StudioReader & { set(path: string, value: unknown): void }, address: StudioAddress, action: Pick<Action, "spendBudgetId" | "studioWorkId">, micros: number): Promise<() => void> {
   const budgetId = await studioActionBudgetId(tx, address, action);
-  if (budgetId === null) return () => {};
-  const budget = await readStudioCallBudget(tx, address, budgetId);
-  if (budget === null || budget.ceilingMicros === null) return () => {};
+  const budget = budgetId === null ? null : await readStudioCallBudget(tx, address, budgetId);
+  if (budget === null || budget.ceilingMicros === null) {
+    const work = action.studioWorkId === undefined ? null : await readAgentWork(tx, address, action.studioWorkId);
+    if (work?.stageId === "continuity" && work.kind === "read" && work.subject?.kind === "gate") {
+      const gate = await tx.get<Action>(hostedActionPath(address.accountId, work.subject.actionId));
+      const payload = gate?.payload;
+      if (!gate || gate.kind !== STUDIO_GATE_ACTION_KIND || payload === null || typeof payload !== "object" || Array.isArray(payload)
+        || payload.format !== STUDIO_GATE_ACTION_FORMAT || payload.authority !== "agent")
+        throw new StateConflict("continuity gate action is unavailable");
+      if (payload.unitKind === "cut" && payload.gate === "cut_lock") throw new StudioEditorialBudgetUnconfirmed();
+    }
+    return () => {};
+  }
   const remaining = budget.ceilingMicros - budget.committedMicros;
   if (micros > remaining) throw new StudioCallBudgetExceeded(budget.ceilingMicros, Math.max(0, remaining), micros);
-  return () => { tx.set(studioCallBudgetPath(address, budgetId), { ...budget, committedMicros: budget.committedMicros + micros }); };
+  return () => { tx.set(studioCallBudgetPath(address, budget.budgetId), { ...budget, committedMicros: budget.committedMicros + micros }); };
 }

@@ -29,7 +29,7 @@
     "kind": "none"
   },
   "readers": [
-    "editor"
+    "continuity"
   ],
   "change": null,
   "flow": {

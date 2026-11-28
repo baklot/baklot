@@ -412,4 +412,37 @@ describe("agent maker provenance", () => {
     await expect(result).rejects.toThrow("view_changed");
     await expect(result).rejects.toBeInstanceOf(StateConflict);
   });
+
+  test("a derived edit retains the independent makers of picture and sound", async () => {
+    const reader = new RecordingReader();
+    const layer = production("episode-a");
+    const soundId = `cand_${"3".repeat(32)}`;
+    for (const [id, role, artifactId] of [[candidateId, "editor", "timeline"], [soundId, "sound-reviewer", "sound-edit"]] as const) {
+      reader.documents.set(agentCandidatePath(address(layer.productionId), id), studioAgentCandidateSchema.parse({
+        ...candidateFixture, candidateId: id, productionId: layer.productionId, role, state: "accepted",
+        documents: [{ ...candidateFixture.documents[0], artifactId }],
+      }));
+    }
+    const timeline = saveRevision(reader, layer, revision(1, { artifactId: "timeline", type: "timeline", origin: "agent_proposal", proposalId: candidateId }));
+    const sound = saveRevision(reader, layer, revision(1, { artifactId: "sound-edit", type: "sound-edit", origin: "agent_proposal", proposalId: soundId }));
+    const inputs = [timeline, sound].map(({ artifactId, revision, digest }) => ({ artifactId, revision, digest }));
+    const derived = saveRevision(reader, layer, revision(1, {
+      artifactId: "edit-decision", type: "edit-decision", author: { kind: "system", component: "studio.edit-decision" },
+      origin: "transform", inputs, inputDigest: studioDigest(inputs),
+    }));
+    const makers = await agentRowMakers(reader, accountId, derived);
+    expect(makers.roles).toEqual(new Set(["editor", "sound-reviewer"]));
+    expect(makers.unknown).toBeNull();
+    expect(makers.fences.size).toBe(2);
+    const missingInput = saveRevision(reader, layer, revision(2, {
+      artifactId: "edit-decision", type: "edit-decision", author: { kind: "system", component: "studio.edit-decision" },
+      origin: "transform", inputs: [inputs[0]], inputDigest: studioDigest([inputs[0]]),
+    }));
+    expect((await agentRowMakers(reader, accountId, missingInput)).unknown).toBe("edit decision inputs not recorded");
+    const brokenInput = saveRevision(reader, layer, revision(3, {
+      artifactId: "edit-decision", type: "edit-decision", author: { kind: "system", component: "studio.edit-decision" },
+      origin: "transform", inputs: [inputs[0], { ...inputs[1], digest: digest(90) }], inputDigest: studioDigest(inputs),
+    }));
+    await expect(agentRowMakers(reader, accountId, brokenInput)).rejects.toBeInstanceOf(StateValueIntegrityError);
+  });
 });

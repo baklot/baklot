@@ -1,12 +1,14 @@
 import { randomUUID } from "node:crypto";
 import { hostedActionId } from "../../controller.ts";
 import { hostedActionPath, ProductionRepository, StateConflict, type Action } from "../../production-state.ts";
+import { readStudioCallBudget, studioCallBudgetId } from "../call-budget.ts";
 import { CUT_UNIT, studioDigest, type StudioRuntime } from "../contract.ts";
 import { enqueueStudioGateAction, readStudioProductionView, StudioControllerRefused } from "../controller.ts";
 import type { StudioAddress } from "../controller-core.ts";
 import { studioArtifactCurrency } from "../graph.ts";
 import { runStudioGate } from "../loop.ts";
 import { STUDIO_GATE_RELEASE } from "../release-data.ts";
+import { upgradeStudioCutPolicy } from "../production-policy.ts";
 import { readStageBinding, readStageCalls, stageCallState } from "../stage-calls.ts";
 import { loadStudioStageRegistry } from "../stage-registry.ts";
 import { assertStudioWorkActive } from "../resume-hold.ts";
@@ -18,6 +20,7 @@ const RETRY_MS = 30_000;
 /** Run the free instrument group and queue the agent's cut read when the render inputs are current. */
 export async function advanceCutGates(rt: StudioRuntime, address: StudioAddress, options: { readonly expectedEpoch?: string | null; readonly sleep?: (ms: number) => Promise<void> } = {}): Promise<void> {
   const epoch = (await assertStudioWorkActive(rt.db, address, options.expectedEpoch)).epoch;
+  await upgradeStudioCutPolicy(rt.db, address, epoch, rt.clock);
   const release = rt.release ?? STUDIO_GATE_RELEASE;
   const sleep = options.sleep ?? ((ms: number) => {
     const { promise, resolve } = Promise.withResolvers<void>();
@@ -33,6 +36,18 @@ export async function advanceCutGates(rt: StudioRuntime, address: StudioAddress,
       if (!needed.every((id) => studioArtifactCurrency(view.state, id).current)) break;
       const policy = view.state.policy.gates.find((entry) => entry.unitKind === "cut" && entry.gate === gate && entry.authorities.includes(authority));
       if (!policy) break;
+      const confirmed: { stageId: "cut" | "sound-edit"; callId: string }[] = [];
+      if (authority === "agent") {
+        const registry = loadStudioStageRegistry();
+        for (const stageId of ["cut", "sound-edit"] as const) {
+          const binding = await readStageBinding(rt.db, address, registry.byId[stageId], release);
+          const call = stageCallState(await readStageCalls(rt.db, address, stageId), binding.binding.digest);
+          if (call?.call !== "accept" || call.version !== view.state.artifacts.get("edit-decision")?.revision) continue;
+          const budget = await readStudioCallBudget(rt.db, address, studioCallBudgetId("stage_call", call.id));
+          if (budget !== null && budget.ceilingMicros !== null) confirmed.push({ stageId, callId: call.id });
+        }
+        if (confirmed.length === 0) break;
+      }
       try {
         const evaluated = view.evaluation?.units.find((item) => item.unit.id === CUT_UNIT.id);
         const binding = authority === "instrument" ? evaluated?.instrumentBindings[gate]?.free : evaluated?.authorityBindings[gate]?.agent;
@@ -52,13 +67,10 @@ export async function advanceCutGates(rt: StudioRuntime, address: StudioAddress,
           });
         }
         if (authority === "agent" && (enqueued.action.status === "pending" || enqueued.action.status === "running")) {
-          const registry = loadStudioStageRegistry();
+          // Loaded lazily to avoid the after-act cycle.
           const { advanceStudioStageReads } = await import("../after-act.ts");
-          for (const stageId of ["cut", "sound-edit"] as const) {
-            const binding = await readStageBinding(rt.db, address, registry.byId[stageId], release);
-            const call = stageCallState(await readStageCalls(rt.db, address, stageId), binding.binding.digest);
-            if (call?.call !== "accept" || call.version !== view.state.artifacts.get("edit-decision")?.revision) continue;
-            await advanceStudioStageReads(rt, address, { kind: "stage_call", stageId, callId: call.id }, epoch);
+          for (const { stageId, callId } of confirmed) {
+            await advanceStudioStageReads(rt, address, { kind: "stage_call", stageId, callId }, epoch);
           }
         }
         break;

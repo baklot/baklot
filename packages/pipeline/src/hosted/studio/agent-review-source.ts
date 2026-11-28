@@ -121,7 +121,10 @@ export async function readStudioAgentReviewSource(
   const hook = module.reviewSource;
   if (!hook) return { kind: "waiting" };
   const primaryRef = refs.find((ref) => ref.artifactId === stage.artifacts.primary);
-  const version = subject.kind === "revision" ? primary?.revision : input.version ?? primaryRef?.revision;
+  const editorialCandidate = subject.kind === "candidate" && (input.stageId === "cut" || input.stageId === "sound-edit");
+  const candidateVersion = editorialCandidate ? (primary?.revision ?? 0) + 1 : primaryRef?.revision;
+  if (editorialCandidate && input.version !== null && input.version !== candidateVersion) return { kind: "waiting" };
+  const version = subject.kind === "revision" ? primary?.revision : input.version ?? candidateVersion;
   if (version === undefined || !Number.isSafeInteger(version) || version < 1 || (subject.kind === "revision" && input.version !== null && input.version !== version)) return { kind: "waiting" };
   if (mode === "state" && hook !== genericStage.reviewSource && module.reviewSourceStateOnly !== true) throw new StateConflict("preview_source_unclassified");
   const stateStat = (target: StudioAddress, digest: string) => studioGrantedMediaFrom(rt.db, target, digest, true);

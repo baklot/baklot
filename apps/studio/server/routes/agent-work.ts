@@ -8,6 +8,8 @@ import { queueMakeAgain, type StudioMakeAgainResult } from "../../../../packages
 import type { StudioPerson } from "../../../../packages/pipeline/src/hosted/studio/contract.ts";
 import type { StudioAddress } from "../../../../packages/pipeline/src/hosted/studio/controller-core.ts";
 import type { StudioRuntime } from "../../../../packages/pipeline/src/hosted/studio/front-door.ts";
+import { confirmStudioEditorialPrice } from "../../../../packages/pipeline/src/hosted/studio/editorial/price.ts";
+import { StudioStageCallRefused } from "../../../../packages/pipeline/src/hosted/studio/stage-calls.ts";
 import { STUDIO_GATE_RELEASE } from "../../../../packages/pipeline/src/hosted/studio/release-data.ts";
 import { readStudioStageCallView, type StudioStageViewOptions } from "../../../../packages/pipeline/src/hosted/studio/stage-view.ts";
 import { assertStudioWorkActive, readStudioWorkFence, StudioWorkStopped } from "../../../../packages/pipeline/src/hosted/studio/resume-hold.ts";
@@ -86,6 +88,9 @@ export function agentWorkRoutes(rt: StudioRuntime): StudioRouteModule {
             readAgentExecutor(rt.db, address.accountId), readStudioStageCallView(rt, address, person, stageId, options),
           ]);
           if (view.viewDigest !== viewDigest) throw new StateConflict("view_changed");
+          if (await confirmStudioEditorialPrice(rt, address, { person, stageId, startsDigest: view.startsDigest, expectedEpoch: epoch })) {
+            return { workId: null, dispatch: false, editorialPriced: true as const };
+          }
           const now = (rt.clock ?? Date.now)();
           const runnerActive = index.runner !== null && index.runner.expiresAtMs > now + rt.maxClockSkewMs;
           const queued = state.work.find((work) => work.state === "queued");
@@ -108,7 +113,7 @@ export function agentWorkRoutes(rt: StudioRuntime): StudioRouteModule {
           }
           return result;
         });
-        ctx.json(200, makeAgainAnswerOf(result));
+        ctx.json(200, "editorialPriced" in result ? { workId: null } : makeAgainAnswerOf(result));
       },
     },
   ];
@@ -140,6 +145,7 @@ async function makeAgainRefusals<T>(action: () => Promise<T>): Promise<T> {
   } catch (error) {
     if (error instanceof StudioWorkStopped) throw error;
     if (error instanceof StudioViewRefused) throw new HttpError(VIEW_REFUSAL_STATUS[error.code], error.code === "not_studio" ? "not_found" : error.code);
+    if (error instanceof StudioStageCallRefused) throw new HttpError(409, error.code);
     const refusal = error instanceof StateConflict ? MAKE_AGAIN_REFUSALS[error.message] : undefined;
     if (refusal !== undefined) throw new HttpError(refusal[0], refusal[1]);
     throw error;

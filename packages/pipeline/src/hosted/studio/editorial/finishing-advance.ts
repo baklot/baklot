@@ -16,7 +16,7 @@ import { readStudioProductionView } from "../controller.ts";
 import { StudioControllerRefused, type StudioAddress } from "../controller-core.ts";
 import { graphStateOf } from "../evaluation.ts";
 import { studioArtifactCurrency, studioArtifactInputDigest } from "../graph.ts";
-import { lockStudioProduce, resolveStudioUnits } from "../lock.ts";
+import { lockStudioProduce, resolveStudioUnits, studioProduceLockCurrent } from "../lock.ts";
 import type { StudioMediaLaunch } from "../media-ports.ts";
 import { STUDIO_GATE_RELEASE } from "../release-data.ts";
 import { assertStudioWorkActive } from "../resume-hold.ts";
@@ -74,7 +74,7 @@ export async function advanceFinalLock(rt: StudioRuntime, address: StudioAddress
   const calls = await readStageCallsHead(rt.db, address, "qc");
   if (!calls || calls.callIds.length === 0) return;
   const { view, decision } = await finishingLock(rt, address);
-  if (!decision || view.run?.run.stations.find((station) => station.slug === "produce")?.status === "locked") return;
+  if (!decision || await studioProduceLockCurrent(rt.db, address, view)) return;
   const binding = await readStageBinding(rt.db, address, loadStudioStageRegistry().byId.qc, rt.release ?? STUDIO_GATE_RELEASE);
   if (stageCallState(await readStageCalls(rt.db, address, "qc", calls), binding.binding.digest)?.call !== "accept") return;
   if (!(await canMakeFinal(rt, address)).ok) return;
@@ -104,7 +104,7 @@ export async function advanceFinalLock(rt: StudioRuntime, address: StudioAddress
 }
 
 /** Request all finishing renders whose source and human prerequisites are current. */
-export async function advanceFinishing(rt: StudioRuntime, address: StudioAddress, options: { readonly expectedEpoch?: string | null; readonly stageId?: CreativeStation } = {}): Promise<{ readonly renders: readonly Requested[] }> {
+export async function advanceFinishing(rt: StudioRuntime, address: StudioAddress, options: { readonly expectedEpoch?: string | null; readonly stageId?: CreativeStation; readonly retryFailed?: boolean } = {}): Promise<{ readonly renders: readonly Requested[] }> {
   const renders: Requested[] = [];
   if (options.stageId === undefined) await advanceFinalLock(rt, address, { expectedEpoch: options.expectedEpoch });
   if (!rt.media || !rt.editorial) return { renders };
@@ -128,14 +128,14 @@ export async function advanceFinishing(rt: StudioRuntime, address: StudioAddress
     const proposed = validatePictureTreatment(candidate?.content);
     if (!grade.valid && !proposed.valid) return { renders };
     const asCut = await requestEditorialRender(reqRt, address, { kind: "reel", subject: { stageId: "picture", version: null, candidateId: "reel" },
-      plan: reel, inputs: sources.refs, writes: null, timeline: null }, { expectedEpoch: epoch });
+      plan: reel, inputs: sources.refs, writes: null, timeline: null }, { expectedEpoch: epoch, retryFailed: options.retryFailed === true });
     if (asCut.state !== "finished" || asCut.started) renders.push({ stageId: "picture", renderId: asCut.renderId, started: asCut.started });
     const requests: { readonly treatment: PictureTreatment; readonly version: number | null; readonly candidateId: string | null; readonly docs: readonly ArtifactRef[] }[] = [];
     if (grade.valid && picture) requests.push({ treatment: grade.value, version: picture.revision, candidateId: null, docs: [ref(picture)] });
     if (proposed.valid && candidate) requests.push({ treatment: proposed.value, version: null, candidateId: candidate.id, docs: [candidate.ref] });
     for (const item of requests) {
       const result = await requestEditorialRender(reqRt, address, { kind: "graded", subject: { stageId: "picture", version: item.version, candidateId: item.candidateId },
-        plan: gradedPlan(reel, item.treatment), inputs: [...sources.refs, ...item.docs], writes: null, timeline: null }, { expectedEpoch: epoch });
+        plan: gradedPlan(reel, item.treatment), inputs: [...sources.refs, ...item.docs], writes: null, timeline: null }, { expectedEpoch: epoch, retryFailed: options.retryFailed === true });
       if (result.state !== "finished" || result.started) renders.push({ stageId: "picture", renderId: result.renderId, started: result.started });
     }
     return { renders };
@@ -155,7 +155,7 @@ export async function advanceFinishing(rt: StudioRuntime, address: StudioAddress
   const stageWanted = (id: CreativeStation) => options.stageId === undefined || options.stageId === id;
   const request = async (stageId: CreativeStation, program: StudioProgramPlan, subject: { readonly version: number | null; readonly candidateId: string | null }, docs: readonly StudioArtifactSnapshot[], writes: StudioEditorialRender["writes"] = null, timeline: StudioEditorialRender["timeline"] = null, proposed: readonly ArtifactRef[] = []) => {
     const result = await requestEditorialRender(reqRt, address, { kind: program.kind, subject: { stageId, ...subject }, plan: program,
-      inputs: [...docs.map(ref), ...sources.refs, ...proposed], writes, timeline }, { expectedEpoch: epoch });
+      inputs: [...docs.map(ref), ...sources.refs, ...proposed], writes, timeline }, { expectedEpoch: epoch, retryFailed: options.retryFailed === true });
     if (result.state !== "finished" || result.started) renders.push({ stageId, renderId: result.renderId, started: result.started });
   };
   const accepted = async (id: "picture" | "mix" | "titles-captions" | "qc") => {
@@ -177,7 +177,7 @@ export async function advanceFinishing(rt: StudioRuntime, address: StudioAddress
       const audio = sources.inputs.filter((item) => waiting.has(item.digest));
       const audioRefs = sources.refs.filter((item) => waiting.has(item.digest));
       if (audio.length === waiting.size) await requestEditorialRender(reqRt, address, { kind: "pauses", subject: { stageId: "titles-captions", version: decision.revision, candidateId: null },
-        plan: pausesPlan({ fps: model.fps, inputs: audio }), inputs: [ref(decision), ...audioRefs], writes: null, timeline: null }, { expectedEpoch: epoch });
+        plan: pausesPlan({ fps: model.fps, inputs: audio }), inputs: [ref(decision), ...audioRefs], writes: null, timeline: null }, { expectedEpoch: epoch, retryFailed: options.retryFailed === true });
     } else if (voices.length) await writeStudioCaptions(rt.db, address, { expectedEpoch: epoch, ...(rt.release ? { release: rt.release } : {}), ...(rt.clock ? { clock: rt.clock } : {}) });
   }
   const gradeAccepted = currentGrade.valid && picture && await accepted("picture") ? currentGrade.value : null;

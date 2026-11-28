@@ -56,7 +56,8 @@ import {
 import { makerAvailability } from "./stage-executor.ts";
 import { effectiveStageDefinition, loadStudioStageRegistry, studioEvidenceStation, type StudioStageRegistry, type StudioStageScope } from "./stage-registry.ts";
 import { STUDIO_STAGE_MODULES } from "./stages/index.ts";
-import { studioCallStartsDetailed, type StudioStageStartsDetail } from "./starts.ts";
+import { studioCallStartsDetailed, studioEditorialCandidateStartsDetailed, type StudioStageStartsDetail } from "./starts.ts";
+import { EDITORIAL_PRICE_LINE, studioEditorialPriceAwaiting } from "./editorial/price.ts";
 import { studioPersistedTechnique } from "./made-technique.ts";
 import { readStudioStudyRouteHold } from "./study-request.ts";
 import { loadStudioTechniqueRegistry } from "./techniques.ts";
@@ -912,7 +913,17 @@ function playerReviewMediaFence(made: StudioStageMade | null): StudioStageReview
 
 /** What the stage's call starts and the most it can cost, when the stage has a call to make. Null when it has none. */
 async function startsOf(rt: StudioRuntime, address: StudioAddress, stage: StageProjection): Promise<StudioStageStartsDetail | null> {
-  return stage.notApplicable === null && stage.status.stamp === "waiting_human" ? studioCallStartsDetailed(rt, address, stage.definition.id) : null;
+  if (stage.notApplicable !== null) return null;
+  const id = stage.definition.id;
+  if (id === "continuity" || id === "picture" || id === "mix" || id === "titles-captions") {
+    const waiting = await studioEditorialPriceAwaiting(rt, address, id);
+    if (waiting !== null) return studioEditorialCandidateStartsDetailed(rt, address, waiting.stageId);
+  }
+  if (["cut", "sound-edit", "picture", "mix", "titles-captions"].includes(id)
+    && (await readStageAgentState(rt.db, address, id)).candidate?.state === "current") {
+    return studioEditorialCandidateStartsDetailed(rt, address, id);
+  }
+  return stage.status.stamp === "waiting_human" ? studioCallStartsDetailed(rt, address, id) : null;
 }
 
 function currentCallView(stage: StageProjection, made: StudioStageMade | null = null, pins: StudioStagePinsFence | null = null, detail: StudioStageStartsDetail | null = null): StudioStageCallView {
@@ -1907,12 +1918,16 @@ async function viewOnce(rt: StudioRuntime, address: StudioAddress, person: Studi
         }))),
       } : { ...shared, kind: "generation_request", generation: studioCandidateGeneration(candidate.generation!) };
       status = { ...status, stamp: "waiting_human", word: "Waiting for you", line: "A candidate is waiting for you.", links: [], engine: null };
-      // The ordinary call's price describes the synthetic call a stage records, which is not what accepting or sending back a candidate does.
-      call = await callOf(rt, address, person, projection, { ...selected, status, notes: candidateView.notes }, options, formatter, null);
+      // Editorial acceptance records the call whose disclosed starts follow the accepted candidate.
+      const editorial = ["cut", "sound-edit", "picture", "mix", "titles-captions"].includes(stageId);
+      call = await callOf(rt, address, person, projection, { ...selected, status, notes: candidateView.notes }, options, formatter, editorial ? starts : null);
       if (madeResult.kind === "player" && madeResult.callReadiness?.ready === false && call.kind === "decide") {
         call = { ...call, accept: { ...call.accept, enabled: false, why: madeResult.callReadiness.line, whyLinks: [] }, sendBack: { ...call.sendBack, enabled: false } };
       }
       if (call.kind === "decide") {
+        if (candidateView.unresolvedWorkNotes) {
+          call = { ...call, accept: { ...call.accept, enabled: false, why: "Each open note needs an answer, or withdraw it, before you accept.", whyLinks: [] } };
+        }
         const projectHeld = candidate.kind === "made" && candidate.documents.some((document) =>
           projection.production.state.layers?.sources.get(document.artifactId)?.some((source) => source.layer.kind === "project") === true);
         if (candidate.kind === "generation_request" || projectHeld) {
@@ -1948,6 +1963,15 @@ async function viewOnce(rt: StudioRuntime, address: StudioAddress, person: Studi
     const links = [{ text: "Spending limits", path: "/account/limits" }];
     status = { ...status, stamp: "held", word: "Held", line: STUDIO_STUDY_PRICE_LINE, links };
     call = { kind: "waiting", line: STUDIO_STUDY_PRICE_LINE, question: selected.definition.question, target: null, invite: null, links, retry: true };
+  }
+  const waitingEditorialPrice = selected.notApplicable === null ? await studioEditorialPriceAwaiting(rt, address, stageId) : null;
+  if (waitingEditorialPrice !== null) {
+    const priced = typeof startsDetail?.ceilings.accept === "number";
+    const links = priced ? startsDetail?.starts.accept?.links ?? [] : [{ text: "Spending limits", path: "/account/limits" }];
+    const line = priced ? `${startsDetail?.starts.accept?.line ?? ""} Press Make again to confirm this price.`
+      : stageId === "continuity" ? EDITORIAL_PRICE_LINE : "The follow-on work waits for a confirmed price. Set the Spending limits, then return here to confirm it.";
+    status = { ...status, stamp: "held", word: "Held", line, links };
+    call = { kind: "waiting", line, question: selected.definition.question, target: null, invite: null, links, ...(priced ? { retry: true } : {}) };
   }
   if (stageId === "storyboard" && selected.notApplicable === null && await readStudioStudyRouteHold(rt.db, address, "storyboard")) {
     status = { ...status, stamp: "held", word: "Held", line: "The storyboard study waits for a verified image route.", links: [] };

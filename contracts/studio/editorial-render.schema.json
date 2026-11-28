@@ -77,6 +77,10 @@
         "planDigest": {
           "$ref": "https://backlot.local/contracts/studio/common.schema.json#/$defs/digest"
         },
+        "identityVersion": {
+          "const": 2,
+          "description": "Version 2 includes the subject in the render id. Omitted on legacy version 1 records."
+        },
         "subject": {
           "type": "object",
           "additionalProperties": false,
@@ -326,7 +330,7 @@
           "$ref": "https://backlot.local/contracts/studio/common.schema.json#/$defs/timestamp"
         }
       },
-      "description": "The render id is the first 32 hexadecimal digits of the canonical hash of kind and planDigest. The mirror checks it."
+      "description": "Identity version 2 hashes [kind, planDigest, [stageId, version, candidateId]]; legacy records without identityVersion hash [kind, planDigest]. The mirror checks it."
     },
     "index": {
       "type": "object",
@@ -354,6 +358,17 @@
             }
           },
           "description": "Render ids keyed by stage and version or candidate id."
+        },
+        "byPlan": {
+          "type": "object",
+          "additionalProperties": false,
+          "patternProperties": {
+            "^sha256:[0-9a-f]{64}$": {
+              "type": "string",
+              "pattern": "^render_[0-9a-f]{32}$"
+            }
+          },
+          "description": "Finished output-bearing renders keyed by plan digest for reuse by another subject."
         },
         "open": {
           "type": "array",

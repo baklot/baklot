@@ -610,6 +610,10 @@ function matches(id: string, pattern: string): boolean {
   const actual = id.split("/"); const wanted = pattern.split("/");
   return actual.length === wanted.length && wanted.every((part, index) => part === "*" || part === actual[index]);
 }
+function readNeedsReviewCopy(stage: StudioStageDefinition, read: StudioAgentTask["reads"][number]): boolean {
+  return read.medium === "video" || read.medium === "audio"
+    || (read.medium === "image" && STUDIO_STAGE_MODULES[stage.id].reviewSourceDeferred === true);
+}
 async function requiredInstrumentsPassed(env: PreparedEnvironment, stageId: CreativeStation): Promise<boolean> {
   const view = await env.source.productionView();
   const registry = loadStudioStageRegistry();
@@ -996,7 +1000,7 @@ async function advanceAgentWorkOnce(rt: StudioRuntime, address: StudioAddress, a
     const subjects = new Map<string, AgentReadSubject["subject"]>();
     let unknownMaker = false;
     for (const read of task?.reads ?? []) {
-      if (!read.enabled || read.gate || (read.medium !== "video" && read.medium !== "audio")) continue;
+      if (!read.enabled || read.gate || !readNeedsReviewCopy(stage, read)) continue;
       for (const value of await subjectsFor(stage, read.subjects)) {
         if (value.makers.unknown !== null) { unknownMaker = true; continue; }
         if (!value.makers.roles.has(read.role)) subjects.set(studioDigest(value.subject), value.subject);
@@ -1116,12 +1120,12 @@ async function advanceAgentWorkOnce(rt: StudioRuntime, address: StudioAddress, a
       if (makers.unknown !== null) continue;
       const eligibleReads = reads.filter((read) => !makers.roles.has(read.role));
       const isMediaStage = act.kind === "media_ready" && stage.id === act.stageId;
-      const timed = eligibleReads.some((read) => read.medium === "video" || read.medium === "audio");
-      const media = reviewSource === undefined || !timed ? null : await reviewSource(rt, address, { stageId: stage.id, subject, version: isMediaStage ? act.version : null });
-      if (isMediaStage && (!timed || media?.kind !== "ready" || media.version !== act.version)) continue;
+      const needsMedia = eligibleReads.some((read) => readNeedsReviewCopy(stage, read));
+      const media = reviewSource === undefined || !needsMedia ? null : await reviewSource(rt, address, { stageId: stage.id, subject, version: isMediaStage ? act.version : null });
+      if (isMediaStage && (!needsMedia || media?.kind !== "ready" || media.version !== act.version)) continue;
       for (const read of eligibleReads) {
-        const timed = read.medium === "video" || read.medium === "audio";
-        if (timed && media?.kind !== "ready" && media?.kind !== "no_source") continue;
+        const needsMedia = readNeedsReviewCopy(stage, read);
+        if (needsMedia && media?.kind !== "ready" && media?.kind !== "no_source") continue;
         proposals.push({ stageId: stage.id, role: read.role, kind: "read", startedBy, bases, from: null, subject, noteIds: [], notesStageId: null, inputBindingDigest: studioDigest({ subject, role: read.role }), attempt: 1, ...(budgetId === undefined ? {} : { budgetId }) });
       }
     }

@@ -3,9 +3,13 @@ import { productionBudgetPath, type Budget } from "../../src/hosted/budget-state
 import { MemoryStateDatabase } from "../../src/hosted/memory-state.ts";
 import { emptyActionOperationIndex, hostedActionOperationIndexPath, OperationRepository } from "../../src/hosted/operation-state.ts";
 import { hostedActionPath, hostedProductionPath, type Action, type Lease, type Production } from "../../src/hosted/production-state.ts";
-import { newStudioCallBudget, readStudioCallBudget, STUDIO_CALL_BUDGET_FORMAT, StudioCallBudgetExceeded, studioCallBudgetId, studioCallBudgetPath, studioActionBudgetId, studioDecisionBudgetId, studioOperationBudgetId } from "../../src/hosted/studio/call-budget.ts";
+import { newStudioCallBudget, prepareStudioCallBudgetCharge, readStudioCallBudget, STUDIO_CALL_BUDGET_FORMAT, StudioCallBudgetExceeded, studioCallBudgetId, studioCallBudgetPath, studioActionBudgetId, studioDecisionBudgetId, studioOperationBudgetId } from "../../src/hosted/studio/call-budget.ts";
 import { studioReviewDecisionPath } from "../../src/hosted/studio/contract.ts";
 import { ADDRESS, clock, startedProduction } from "./fixtures/change-harness.ts";
+import workFixture from "../../../../contracts/studio/agent-work/valid-queued.json";
+import { studioAgentWorkRecordSchema } from "../../../core/src/studio/agent-work.ts";
+import { agentWorkPath } from "../../src/hosted/studio/agent-records.ts";
+import { STUDIO_GATE_ACTION_FORMAT, STUDIO_GATE_ACTION_KIND } from "../../src/hosted/studio/kind.ts";
 
 const NOW = clock();
 const budgetId = studioCallBudgetId("stage_call", "call_one");
@@ -59,6 +63,29 @@ test("work that names no budget, or whose call recorded none (its price was with
   const unrecorded = await world(null);
   await begin(unrecorded, "first"); await begin(unrecorded, "second");
   expect(await readStudioCallBudget(unrecorded.db, ADDRESS, budgetId)).toBeNull();
+});
+
+test("a legacy queued cut continuity read cannot reserve without a finite confirmed call budget", async () => {
+  const w = await world(null, null);
+  const work = studioAgentWorkRecordSchema.parse({ ...workFixture, productionId: ADDRESS.productionId, stageId: "continuity", role: "continuity", kind: "read",
+    subject: { kind: "gate", actionId: "action-budget" }, startedBy: { ...workFixture.startedBy, kind: "stage_call", stageId: "cut", id: "call_one" } });
+  await w.db.transaction(async (tx) => {
+    const action = await tx.get<Action>(hostedActionPath(ADDRESS.accountId, "action-budget"));
+    tx.set(agentWorkPath(ADDRESS, work.workId), work);
+    tx.set(hostedActionPath(ADDRESS.accountId, "action-budget"), { ...action!, kind: STUDIO_GATE_ACTION_KIND, payload: { format: STUDIO_GATE_ACTION_FORMAT, gate: "cut_lock", unitKind: "cut", authority: "agent" } });
+  });
+  const reserve = () => w.db.transaction(async (tx) => {
+    const charge = await prepareStudioCallBudgetCharge(tx, ADDRESS, { studioWorkId: work.workId }, 60000);
+    charge();
+  });
+  await expect(reserve()).rejects.toThrow("continuity read waits for a confirmed price");
+  const unbounded = newStudioCallBudget(ADDRESS, budgetId, null);
+  await w.db.transaction(async (tx) => { tx.set(unbounded.path, unbounded.value); });
+  await expect(reserve()).rejects.toThrow("continuity read waits for a confirmed price");
+  const confirmed = newStudioCallBudget(ADDRESS, budgetId, 100000);
+  await w.db.transaction(async (tx) => { tx.set(confirmed.path, confirmed.value); });
+  await reserve();
+  expect(await readStudioCallBudget(w.db, ADDRESS, budgetId)).toMatchObject({ ceilingMicros: 100000, committedMicros: 60000 });
 });
 
 test("a budget record that does not validate is refused rather than ignored", async () => {

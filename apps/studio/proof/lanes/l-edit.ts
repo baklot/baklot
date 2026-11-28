@@ -10,6 +10,10 @@ import { validateScript } from "../../../../packages/core/src/studio/documents/s
 import type { Timeline } from "../../../../packages/core/src/studio/documents/timeline.ts";
 import { STUDIO_LOUDNESS_STANDARDS } from "../../../../packages/core/src/studio/loudness-standards.ts";
 import { hostedActionPath, type Action } from "../../../../packages/pipeline/src/hosted/production-state.ts";
+import { loadHistory } from "../../../../packages/pipeline/src/hosted/state-history.ts";
+import { studioDigest, studioPolicyPath, studioProductionScope } from "../../../../packages/pipeline/src/hosted/studio/contract.ts";
+import { readStudioCallBudget, studioCallBudgetId, studioWorkBilledTo } from "../../../../packages/pipeline/src/hosted/studio/call-budget.ts";
+import { readStudioPolicy } from "../../../../packages/pipeline/src/hosted/studio/production.ts";
 import { validateCaptions } from "../../../../packages/core/src/studio/documents/captions.ts";
 import { advanceEditorial } from "../../../../packages/pipeline/src/hosted/studio/editorial/advance.ts";
 import { advanceFinalLock } from "../../../../packages/pipeline/src/hosted/studio/editorial/finishing-advance.ts";
@@ -19,7 +23,9 @@ import { loadStudioStageRegistry } from "../../../../packages/pipeline/src/hoste
 import { editorialRenderFor } from "../../../../packages/pipeline/src/hosted/studio/editorial/renders.ts";
 import { readMediaFacts } from "../../../../packages/pipeline/src/hosted/studio/editorial/facts.ts";
 import { readStudioActJournal } from "../../../../packages/pipeline/src/hosted/studio/act-journal-store.ts";
-import { readAgentWork, readAgentWorkIndex } from "../../../../packages/pipeline/src/hosted/studio/agent-records.ts";
+import { readAgentWork, readAgentWorkIndex, readAgentWorkOpen } from "../../../../packages/pipeline/src/hosted/studio/agent-records.ts";
+import { listAgentWorkForExecutor, readAgentExecutor } from "../../../../packages/pipeline/src/hosted/studio/agent-executor.ts";
+import { studioEditorialPriceAwaiting } from "../../../../packages/pipeline/src/hosted/studio/editorial/price.ts";
 import { readStudioArtifact } from "../../../../packages/pipeline/src/hosted/studio/artifact-store.ts";
 import { readStudioProductionView } from "../../../../packages/pipeline/src/hosted/studio/controller.ts";
 import { loadStudioRun, readStudioHead } from "../../../../packages/pipeline/src/hosted/studio/controller-core.ts";
@@ -27,6 +33,7 @@ import type { StudioStageView } from "../../../../packages/pipeline/src/hosted/s
 import { studioRuntimeOf } from "../../server/app.ts";
 import { startStudioLocalStack, type StudioLocalStack } from "../../server/local-stack.ts";
 import { fakeSpeech } from "../../test/fake-speech.ts";
+import { loopbackFetch } from "../../test/agent-support.ts";
 import { connectProofAgent, listProductionWork, openProofMcp, revokeProofAgent } from "../agent.ts";
 import { openBrowserSession, type BrowserSession } from "../browser.ts";
 import { consentInBrowser } from "../consent.ts";
@@ -62,7 +69,10 @@ async function findWork(client: Client, productionId: string, stageId: string, k
   const end = Date.now() + WAIT_MS;
   let seen: unknown;
   while (Date.now() < end) {
-    seen = await listProductionWork(client, productionId);
+    try { seen = await listProductionWork(client, productionId); }
+    catch (error) {
+      throw new Error(`listing ${stageId} ${kind} work failed after ${JSON.stringify(seen)}: ${error instanceof Error ? error.message : String(error)}`);
+    }
     const items = (seen as { items?: Work[] }).items ?? [];
     const work = items.find((item) => item.stageId === stageId && item.kind === kind && !item.claimed);
     if (work) return work;
@@ -92,7 +102,7 @@ async function completeRead(client: Client, productionId: string, stageId: strin
     workId: work.workId, challengeId: work.challengeId, outcome: "no_concerns",
     text: "The fixture read found no concerns.", evidence: cited.slice(0, 50).map(({ id, digest }) => ({ id, digest })),
   });
-  requireThat(result.result === "recorded" || result.result === "pass" || result.result === "held", `${stageId} read was refused: ${JSON.stringify(result)}`);
+  requireThat(result.result === "recorded" || result.result === "pass" || (stageId !== "sound-edit" && result.result === "held"), `${stageId} read was refused: ${JSON.stringify(result)}`);
 }
 
 async function callStage(page: Page, origin: string, productionId: string, root: string, stageId: string, call: "accept" | "send-back"): Promise<void> {
@@ -131,7 +141,18 @@ function firstCut(seed: SeededEditorialProduction): { timeline: Timeline; sound:
 
 async function visit(page: Page, origin: string, productionId: string, stageId: string): Promise<void> {
   await page.goto(`${origin}/studio/${encodeURIComponent(productionId)}/${stageId}`, { waitUntil: "load" });
-  await page.waitForSelector(`main[data-screen="${stageId}"][data-ready="true"]`);
+  try {
+    await page.waitForSelector(`main[data-screen="${stageId}"][data-ready="true"]`);
+  } catch (error) {
+    const surface = await page.evaluate(() => {
+      const main = document.querySelector("main"), dialog = document.querySelector("dialog[open]");
+      const describe = (element: Element | null) => element ? { tag: element.tagName, display: getComputedStyle(element).display,
+        visibility: getComputedStyle(element).visibility, opacity: getComputedStyle(element).opacity, rect: element.getBoundingClientRect().toJSON() } : null;
+      return { url: location.href, main: main?.outerHTML.slice(0, 1000) ?? null, dialog: dialog?.outerHTML.slice(0, 1000) ?? null,
+        mainStyle: describe(main), bodyStyle: describe(document.body), htmlStyle: describe(document.documentElement) };
+    });
+    throw new Error(`${stageId} did not render: ${JSON.stringify(surface)}; ${error instanceof Error ? error.message : String(error)}`);
+  }
 }
 
 async function waitStage(page: Page, root: string, stageId: string, condition: (view: StudioStageView) => boolean): Promise<StudioStageView> {
@@ -143,6 +164,28 @@ async function waitStage(page: Page, root: string, stageId: string, condition: (
     await Bun.sleep(300);
   }
   throw new Error(`${stageId} did not become ready: ${JSON.stringify({ status: view?.status, call: view?.call, candidate: view?.candidate })}`);
+}
+
+async function requireCutLockWaiting(page: Page, root: string, missing: string): Promise<void> {
+  const view = await stageJson<StudioStageView>(page, `${root}/stages/cut-review`);
+  requireThat(view.call.kind !== "decide" || !view.call.accept.enabled, `cut lock was offered before ${missing} accepted`);
+}
+
+async function produceManifests(stack: LaneStack, address: { readonly accountId: string; readonly productionId: string }) {
+  const head = await readStudioHead(stack.local.deps.db, address);
+  requireThat(head, "produce history has no head");
+  const entries = await loadHistory(stack.local.deps.db, studioProductionScope(address.accountId, address.productionId), head);
+  return entries.flatMap((entry) => {
+    const payload = entry.payload;
+    if (entry.kind !== "studio.lock" || payload === null || typeof payload !== "object" || Array.isArray(payload) || payload.station !== "produce") return [];
+    const manifest = payload.manifest;
+    requireThat(manifest !== null && typeof manifest === "object" && !Array.isArray(manifest), "produce lock has no cut manifest");
+    const editDecisionDigest = manifest.editDecisionDigest;
+    const cutLockDecisionIds = manifest.cutLockDecisionIds;
+    requireThat(typeof editDecisionDigest === "string" && Array.isArray(cutLockDecisionIds)
+      && cutLockDecisionIds.every((id) => typeof id === "string"), "produce lock has an invalid cut manifest");
+    return [{ manifest, editDecisionDigest, cutLockDecisionIds }];
+  });
 }
 
 export async function run(shared: LaneStack): Promise<StudioLaneResult> {
@@ -202,11 +245,16 @@ async function runEditorial(stack: LaneStack): Promise<StudioLaneResult> {
     const seed = await seedEditorialProduction(stack, fixture);
     diagnostic = seed;
     const address = { accountId: seed.accountId, productionId: seed.productionId };
+    const originalPolicy = await readStudioPolicy(stack.local.deps.db, address);
+    requireThat(originalPolicy.version === 1, "the legacy fixture policy is not version 1");
+    const legacyPolicy = { ...originalPolicy, gates: originalPolicy.gates.filter((gate) => gate.unitKind !== "cut" || !["cut_lock", "assembly"].includes(gate.gate)) };
+    await stack.local.deps.db.transaction(async (tx) => { tx.set(studioPolicyPath(address.accountId, address.productionId, legacyPolicy.version), legacyPolicy); });
     const root = `/api/studio/productions/${encodeURIComponent(seed.productionId)}`;
     restore = stack.local.setRelease(seed.release);
     const { page } = stack.session;
     const credential = await addVirtualPasskey(page);
-    agent = await connectProofAgent({ origin: stack.local.origin, consent: consentInBrowser(page) });
+    // The scripted assistant uses the proof suite's fresh loopback sockets; Bun fetch reset this local MCP connection.
+    agent = await connectProofAgent({ origin: stack.local.origin, consent: consentInBrowser(page), fetch: loopbackFetch(stack.local.port) });
     client = await openProofMcp(agent);
     await visit(page, stack.local.origin, seed.productionId, "cut");
     const inputs = await stageJson<StudioStageView>(page, `${root}/stages/cut`);
@@ -237,6 +285,8 @@ async function runEditorial(stack: LaneStack): Promise<StudioLaneResult> {
     requireThat(submitted.result === "candidate", `First cut was refused: ${JSON.stringify(submitted)}`);
     const ready = await waitStage(page, root, "cut", (view) => view.candidate !== null && view.candidate !== undefined && view.call.kind === "decide" && view.call.accept.enabled);
     requireThat(ready.made.kind === "player", `First cut accepted candidate has no player: ${JSON.stringify({ made: ready.made, call: ready.call, candidate: ready.candidate })}`);
+    requireThat(ready.call.kind === "decide" && ready.call.starts?.accept?.line === "Accepting may start the continuity read with your connected assistant. The studio charges nothing.",
+      "First cut did not show the continuity read's starts line");
     await page.reload({ waitUntil: "load" });
     await waitForPlayer(page, "cut");
     const render = await editorialRenderFor(stack.local.deps.db, address, "cut", ready.candidate!.candidateId);
@@ -249,7 +299,20 @@ async function runEditorial(stack: LaneStack): Promise<StudioLaneResult> {
     const version = /^ffmpeg version (\S+)/.exec(ffmpeg.stdout)?.[1];
     requireThat(ffmpeg.status === 0 && version, "the host ffmpeg version is unavailable");
     lines.push(`render: probe, cut and review copy through declared commands; ffmpeg ${version}`);
+    await completeRead(client, seed.productionId, "cut");
+    await requireCutLockWaiting(page, root, "First cut");
     await callStage(page, stack.local.origin, seed.productionId, root, "cut", "accept");
+    await requireCutLockWaiting(page, root, "Continuity and Sound edit");
+    const cutBinding = await readStageBinding(stack.local.deps.db, address, loadStudioStageRegistry().byId.cut, seed.release);
+    const cutCall = stageCallState(await readStageCalls(stack.local.deps.db, address, "cut"), cutBinding.binding.digest);
+    requireThat(cutCall?.call === "accept", "the first cut acceptance did not record a current call");
+    const budgetId = studioCallBudgetId("stage_call", cutCall.id);
+    const budget = await readStudioCallBudget(stack.local.deps.db, address, budgetId);
+    requireThat(budget?.ceilingMicros === 0, "the continuity starts line did not record its zero call budget");
+    const pendingContinuity = await findWork(client, seed.productionId, "continuity", "read");
+    const continuityRead = await readAgentWork(stack.local.deps.db, address, pendingContinuity.workId);
+    requireThat(continuityRead, "the queued continuity read is missing");
+    if (continuityRead.subject?.kind === "gate") requireThat(studioWorkBilledTo(continuityRead, budgetId), "the continuity gate read does not use the accepted call's budget");
     await completeRead(client, seed.productionId, "continuity");
     await completeRead(client, seed.productionId, "sound-edit");
     const continuity = await stageJson<StudioStageView>(page, `${root}/stages/continuity`);
@@ -257,7 +320,34 @@ async function runEditorial(stack: LaneStack): Promise<StudioLaneResult> {
     const joinScores = render.outcome.measurements.find((measurement) => measurement.id === "joins")?.values.joins;
     requireThat(Array.isArray(joinScores) && joinScores.length === 2, "the render did not measure both joins");
     await callStage(page, stack.local.origin, seed.productionId, root, "continuity", "accept");
+    await requireCutLockWaiting(page, root, "Sound edit");
     await callStage(page, stack.local.origin, seed.productionId, root, "sound-edit", "accept");
+    const upgradedPolicy = await readStudioPolicy(stack.local.deps.db, address);
+    requireThat(upgradedPolicy.version === legacyPolicy.version + 1 && ["cut_lock", "assembly"].every((gate) =>
+      upgradedPolicy.gates.some((item) => item.unitKind === "cut" && item.gate === gate)), "legacy cut policy did not acquire both gates");
+    const gateDeadline = Date.now() + WAIT_MS;
+    let evidenceId: string | undefined;
+    let cutEvidenceIds: readonly string[] = [];
+    while (Date.now() < gateDeadline) {
+      const current = await readStudioProductionView(stack.local.deps.db, address, seed.release);
+      const binding = current.evaluation?.units.find((unit) => unit.unit.id === "cut")?.instrumentBindings["cut_lock"]?.free;
+      const evidence = current.run?.evidence.find((item) => item.unitId === "cut" && item.gate === "cut_lock" && item.authority === "instrument"
+        && binding !== undefined && studioDigest(item.binding) === studioDigest(binding));
+      const action = evidence && await stack.local.deps.db.get<Action>(hostedActionPath(address.accountId, evidence.evidenceId));
+      if (evidence && JSON.stringify(action?.result).includes("edit-validity-buildtimeline")) {
+        evidenceId = evidence.evidenceId;
+        cutEvidenceIds = (current.run?.evidence ?? []).filter((item) => item.unitId === "cut" && item.gate === "cut_lock" && item.authority === "instrument").map((item) => item.evidenceId).sort();
+        break;
+      }
+      await Bun.sleep(300);
+    }
+    requireThat(evidenceId, "the upgraded cut lock has no current edit-validity-buildtimeline evidence");
+    await withArtifactScope({ untilMs: Date.now() + WAIT_MS }, () => advanceEditorial(runtime, address));
+    requireThat(studioDigest(await readStudioPolicy(stack.local.deps.db, address)) === studioDigest(upgradedPolicy), "repeated advance changed the upgraded policy");
+    const repeatedView = await readStudioProductionView(stack.local.deps.db, address, seed.release);
+    requireThat(studioDigest((repeatedView.run?.evidence ?? []).filter((item) => item.unitId === "cut" && item.gate === "cut_lock" && item.authority === "instrument").map((item) => item.evidenceId).sort())
+      === studioDigest(cutEvidenceIds), "repeated advance changed cut evidence");
+    lines.push("legacy picture policy upgraded once with cut-lock and assembly gates");
     lines.push("first cut accepted; continuity and sound edit read version 1; scene change at 2 joins");
 
     await visit(page, stack.local.origin, seed.productionId, "cut-review");
@@ -348,7 +438,6 @@ async function runEditorial(stack: LaneStack): Promise<StudioLaneResult> {
       const titleResult = await submitDocuments(client, titleWork, [{ artifactId: "titles", value: titles }]);
       requireThat(titleResult.result === "candidate", `titles were refused: ${JSON.stringify(titleResult)}`);
     }
-    // Same-role candidate reads are excluded by the studio's maker-independence rule.
     for (const stageId of (drawtext ? ["picture", "mix", "titles-captions"] : ["picture", "mix"])) {
       await waitStage(page, root, stageId, (view) => view.candidate != null && view.call.kind === "decide" && view.call.accept.enabled);
     }
@@ -415,6 +504,8 @@ async function runEditorial(stack: LaneStack): Promise<StudioLaneResult> {
       await Bun.sleep(300);
     }
     requireThat(produceLocked, "the produce station did not lock");
+    const firstManifests = await produceManifests(stack, address);
+    requireThat(firstManifests.length === 1 && firstManifests[0]!.cutLockDecisionIds.length > 0, "the first produce manifest is missing its cut decision");
     lines.push("final checks: accepted; produce locked");
     await visit(page, stack.local.origin, seed.productionId, "sound-edit");
     await waitForPlayer(page, "sound-edit");
@@ -445,6 +536,44 @@ async function runEditorial(stack: LaneStack): Promise<StudioLaneResult> {
     requireThat(currentEdit?.revision === 3 && (currentLock === undefined || "unavailable" in currentLock || currentLock.digest !== currentEdit.digest),
       "the sound revision did not void the current picture lock");
     lines.push("void: sound edit version 3 accepted; Mix: Made from version 2. Runs again when picture is locked.");
+    await callStage(page, stack.local.origin, seed.productionId, root, "cut", "accept");
+    await callStage(page, stack.local.origin, seed.productionId, root, "continuity", "accept");
+    await callStage(page, stack.local.origin, seed.productionId, root, "cut-review", "accept");
+    const newMixWork = await readWork(client, seed.productionId, "mix", "make");
+    const newMixResult = await submitDocuments(client, newMixWork, [{ artifactId: "mix", value: mix }]);
+    requireThat(newMixResult.result === "candidate", `revised mix was refused: ${JSON.stringify(newMixResult)}`);
+    const newTitleWork = await readWork(client, seed.productionId, "titles-captions", "make");
+    const newTitleSheet = newTitleWork.material.items.find((item) => item.id === "title-sheet")?.value;
+    requireThat(newTitleSheet && typeof newTitleSheet === "object" && "names" in newTitleSheet && Array.isArray(newTitleSheet.names), "revised title work has no names");
+    const newNames = newTitleSheet.names.filter((item): item is string => typeof item === "string");
+    requireThat(newNames.length >= 2, "revised title work has fewer than two names");
+    const newTitles = { schemaVersion: 2, titles: {
+      first: { text: newNames[0]!, placement: "upper-third", face: "serif", size: "title", fromFrame: 0, toFrame: 45 },
+      second: { text: newNames[1]!, placement: "lower-third", face: "sans", size: "credit", fromFrame: 45, toFrame: 90 },
+    } };
+    const newTitleResult = await submitDocuments(client, newTitleWork, [{ artifactId: "titles", value: newTitles }]);
+    requireThat(newTitleResult.result === "candidate", `revised titles were refused: ${JSON.stringify(newTitleResult)}`);
+    for (const stageId of ["mix", "titles-captions"]) {
+      await waitStage(page, root, stageId, (view) => view.candidate != null && view.call.kind === "decide" && view.call.accept.enabled);
+      await callStage(page, stack.local.origin, seed.productionId, root, stageId, "accept");
+    }
+    await callStage(page, stack.local.origin, seed.productionId, root, "qc", "accept");
+    const relockDeadline = Date.now() + WAIT_MS;
+    let manifests = await produceManifests(stack, address);
+    while (manifests.length < 2 && Date.now() < relockDeadline) {
+      await Bun.sleep(300);
+      manifests = await produceManifests(stack, address);
+    }
+    requireThat(manifests.length === 2, `the revised cut did not write a second produce manifest: ${manifests.length}`);
+    const revisedManifest = manifests[1]!;
+    requireThat(revisedManifest.editDecisionDigest === currentEdit.digest && revisedManifest.editDecisionDigest !== firstManifests[0]!.editDecisionDigest,
+      "the second produce manifest did not bind the revised edit");
+    requireThat(revisedManifest.cutLockDecisionIds.length > 0 && studioDigest(revisedManifest.cutLockDecisionIds) !== studioDigest(firstManifests[0]!.cutLockDecisionIds),
+      "the second produce manifest did not bind the revised cut decision");
+    const relocked = await readStudioProductionView(stack.local.deps.db, address, seed.release);
+    requireThat(relocked.run?.run.stations.find((station) => station.slug === "deliver")?.units.some((unit) => unit.outputs.includes(studioDigest(revisedManifest.manifest))),
+      "Deliver did not receive the revised produce manifest");
+    lines.push("reopened cut: owner locked version 3, accepted new Final checks, and Deliver received the second manifest");
     const external = stack.session.nonLoopbackRequests().length + stack.local.vendor.refused();
     requireThat(external === 0, `the lane made ${external} non-loopback requests`);
     lines.push("network: 0 non-loopback requests");
@@ -481,14 +610,20 @@ async function runEditorial(stack: LaneStack): Promise<StudioLaneResult> {
           produce: after.run?.run.stations.find((station) => station.slug === "produce") };
       }
       const editorialWork = await Promise.all(work.open.filter((item) => ["cut", "continuity", "sound-edit", "cut-review", "picture", "mix", "titles-captions", "qc"].includes(item.stageId)).map((item) => readAgentWork(db, address, item.workId)));
-      console.error("l-edit diagnostic", JSON.stringify({ address, journal, work, editorialWork, proxy: proxy?.revision, render: render && { state: render.state, kind: render.kind, failure: render.failure }, gates: view.evaluation?.graph, assemblyActions, finalLockDebug, completed: lines }));
+      const runtime = studioRuntimeOf(stack.local.deps);
+      const [accountOpen, executor, visible, price] = await Promise.all([readAgentWorkOpen(db, address.accountId), readAgentExecutor(db, address.accountId),
+        listAgentWorkForExecutor(runtime, address.accountId, "assistant"), studioEditorialPriceAwaiting(runtime, address, "continuity")]);
+      console.error("l-edit diagnostic", JSON.stringify({ cause: error instanceof Error ? error.stack ?? error.message : String(error), address, journal, work, accountOpen, executor, visible: visible.map((item) => ({ workId: item.workId, stageId: item.stageId, kind: item.kind })), price, editorialWork, proxy: proxy?.revision, render: render && { state: render.state, kind: render.kind, failure: render.failure }, gates: view.evaluation?.graph, assemblyActions, finalLockDebug, completed: lines }));
     }
     throw error;
   } finally {
-    await client?.close();
-    if (agent) await revokeProofAgent(agent);
-    stack.speech.setToneCues(null);
-    restore?.();
-    await rm(dir, { recursive: true, force: true });
+    try {
+      await client?.close();
+      if (agent) await revokeProofAgent(agent);
+    } finally {
+      stack.speech.setToneCues(null);
+      restore?.();
+      await rm(dir, { recursive: true, force: true });
+    }
   }
 }

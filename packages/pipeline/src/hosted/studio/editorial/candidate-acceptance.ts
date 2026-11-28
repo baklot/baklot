@@ -5,6 +5,7 @@ import { readAgentWork, readStageAgentState } from "../agent-records.ts";
 import { deliverStudioJournalAct } from "../act-journal.ts";
 import { prepareStudioActJournal, readStudioActJournal } from "../act-journal-store.ts";
 import { readStudioArtifact } from "../artifact-store.ts";
+import { readStudioCallBudget, studioCallBudgetId } from "../call-budget.ts";
 import { studioDigest, type StudioRuntime } from "../contract.ts";
 import type { StudioAddress } from "../controller-core.ts";
 import { STUDIO_STAGE_CALL_HEAD_FORMAT } from "../kind.ts";
@@ -72,6 +73,14 @@ export async function recordAcceptedEditorialCalls(rt: StudioRuntime, address: S
       const head = await readStageCallsHead(tx, address, stageId);
       const calls = await readStageCalls(tx, address, stageId, head);
       if (stageCallState(calls, binding.binding.digest) !== null || await tx.get(studioStageCallPath(address, stageId, callId)) !== null) return null;
+      const budget = await readStudioCallBudget(tx, address, studioCallBudgetId("stage_call", callId));
+      if (budget === null || budget.ceilingMicros === null) {
+        const nextHead = { format: STUDIO_STAGE_CALL_HEAD_FORMAT, productionId: address.productionId, stageId, callIds: [...(head?.callIds ?? []), callId] };
+        assertStateMutationBudget([call.value, nextHead]);
+        tx.create(studioStageCallPath(address, stageId, callId), call.value);
+        tx.set(studioStageCallsHeadPath(address, stageId), nextHead);
+        return null;
+      }
       const nextHead = { format: STUDIO_STAGE_CALL_HEAD_FORMAT, productionId: address.productionId, stageId, callIds: [...(head?.callIds ?? []), callId] };
       const nextJournal = await prepareStudioActJournal(tx, address, (rt.clock ?? Date.now)(), expectedEpoch);
       const nextToken = nextJournal.append({ kind: "stage_call", stageId, callId });

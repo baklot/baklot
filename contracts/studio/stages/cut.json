@@ -27,7 +27,7 @@
     "role": "editor"
   },
   "readers": [
-    "editor"
+    "continuity"
   ],
   "change": null,
   "flow": {

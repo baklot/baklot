@@ -161,7 +161,7 @@ function decideRegion(view: StudioStageView, call: DecideCall, actions: StageScr
   const preview = view.viewer.kind === "owner" && "candidate" in view ? view.candidate ?? null : null;
   const candidate = preview === null ? undefined : { candidateId: preview.candidateId, viewDigest: preview.viewDigest };
   // The price the page showed travels with the call, so a price that changed since is refused as such.
-  const shown = view.call.kind === "decide" && view.call.startsDigest !== undefined && candidate === undefined ? { startsDigest: view.call.startsDigest } : {};
+  const shown = view.call.kind === "decide" && view.call.startsDigest !== undefined ? { startsDigest: view.call.startsDigest } : {};
   const run = async (action: Action): Promise<void> => {
     const disabled = buttons.map((button) => button.disabled);
     for (const button of buttons) button.disabled = true;

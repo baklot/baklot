@@ -97,7 +97,7 @@ export function editorialRoutes(rt: StudioRuntime): StudioRouteModule {
           const view = await fencedView(rt, access, stageId, await optionsOf(rt, access, ctx));
           if (view.viewDigest !== digest) throw new HttpError(409, "view_changed");
           if (access.viewer.kind === "member" && view.made.kind !== "player") throw new HttpError(404, "not_found");
-          const requested = await advanceEditorial(rt, access.address, { stageId, expectedEpoch: epoch });
+          const requested = await advanceEditorial(rt, access.address, { stageId, expectedEpoch: epoch, retryFailed: true });
           if (requested.renderIds.length === 0) throw new HttpError(409, "nothing_to_render");
           ctx.json(200, requested);
         });
