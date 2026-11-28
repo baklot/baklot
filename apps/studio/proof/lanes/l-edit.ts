@@ -25,11 +25,15 @@ import { readStudioProductionView } from "../../../../packages/pipeline/src/host
 import { loadStudioRun, readStudioHead } from "../../../../packages/pipeline/src/hosted/studio/controller-core.ts";
 import type { StudioStageView } from "../../../../packages/pipeline/src/hosted/studio/stage-view.ts";
 import { studioRuntimeOf } from "../../server/app.ts";
+import { startStudioLocalStack, type StudioLocalStack } from "../../server/local-stack.ts";
+import { fakeSpeech } from "../../test/fake-speech.ts";
 import { connectProofAgent, listProductionWork, openProofMcp, revokeProofAgent } from "../agent.ts";
+import { openBrowserSession, type BrowserSession } from "../browser.ts";
 import { consentInBrowser } from "../consent.ts";
 import { EDITORIAL_TONE_HZ, makeEditorialFixture } from "../fixtures/editorial.ts";
 import { seedEditorialProduction, type SeededEditorialProduction } from "../fixtures/editorial-seed.ts";
 import type { LaneStack, StudioLaneResult } from "../lanes.ts";
+import { seedLocalStarterProduction } from "../local-starter.ts";
 import { addVirtualPasskey, compareReviewVersions, stepAndRead, waitForPlayer } from "../review-helpers.ts";
 import { stageJson } from "../stages.ts";
 
@@ -92,10 +96,13 @@ async function completeRead(client: Client, productionId: string, stageId: strin
 }
 
 async function callStage(page: Page, origin: string, productionId: string, root: string, stageId: string, call: "accept" | "send-back"): Promise<void> {
-  const view = await waitStage(page, root, stageId, (value) => value.call.kind === "decide" && (call === "accept" ? value.call.accept.enabled : value.call.sendBack.enabled));
-  if (view.call.kind !== "decide") throw new Error(`${stageId} has no call`);
+  const view = await waitStage(page, root, stageId, (value) =>
+    value.call.kind === "decide" ? (call === "accept" ? value.call.accept.enabled : value.call.sendBack.enabled)
+      : call === "send-back" && value.call.kind === "made" && value.call.sendBack?.enabled === true);
+  const passkey = view.call.kind === "decide" ? (call === "accept" ? view.call.accept.passkey : view.call.sendBack.passkey)
+    : view.call.kind === "made" && call === "send-back" ? view.call.sendBack?.passkey : undefined;
+  if (passkey === undefined) throw new Error(`${stageId} has no call`);
   await visit(page, origin, productionId, stageId);
-  const passkey = call === "accept" ? view.call.accept.passkey : view.call.sendBack.passkey;
   const path = `${root}/stages/${stageId}/calls${passkey ? "/record" : ""}`;
   const response = page.waitForResponse((item) => new URL(item.url()).pathname === path && item.request().method() === "POST", { timeout: WAIT_MS });
   await page.locator(`[data-action="${call}"]`).click();
@@ -138,7 +145,46 @@ async function waitStage(page: Page, root: string, stageId: string, condition: (
   throw new Error(`${stageId} did not become ready: ${JSON.stringify({ status: view?.status, call: view?.call, candidate: view?.candidate })}`);
 }
 
-export async function run(stack: LaneStack): Promise<StudioLaneResult> {
+export async function run(shared: LaneStack): Promise<StudioLaneResult> {
+  const speech = await fakeSpeech();
+  let local: StudioLocalStack | undefined;
+  let session: BrowserSession | undefined;
+  try {
+    const email = "editorial-lane@baklot.test";
+    const providers = shared.providers;
+    local = await startStudioLocalStack({ accounts: [email], wireFakes: providers.wireFakes, providerIo: providers.io,
+      pricing: providers.pricing, providerAffiliates: providers.affiliates, inspectionSpawn: speech.spawn });
+    session = await openBrowserSession();
+    const { page } = session;
+    await page.goto(`${local.origin}/signin`, { waitUntil: "load" });
+    await page.waitForSelector('main[data-screen="signin"][data-ready="true"]');
+    await page.fill("#email", email);
+    await page.click('form[data-action="send-code"] button[type="submit"]');
+    await page.waitForSelector('form[data-action="sign-in"]:not([hidden])');
+    const message = local.resend.messages().filter((item) => item.to === email).at(-1);
+    const code = message === undefined ? undefined : /\b(\d{8})\b/.exec(message.text)?.[1];
+    requireThat(code, "the editorial sign-in message has no code");
+    await page.fill("#code", code);
+    await page.click('form[data-action="sign-in"] button[type="submit"]');
+    await page.waitForURL(/\/account\/passkey(?:\?.*)?$/);
+    const accountId = await page.evaluate(async () => {
+      const response = await fetch("/auth/session");
+      const body = await response.json() as { accountId?: unknown };
+      if (!response.ok || typeof body.accountId !== "string") throw new Error("editorial session has no account id");
+      return body.accountId;
+    });
+    const productionId = await seedLocalStarterProduction(local, accountId, "Editorial fixture");
+    providers.setAddress({ accountId, productionId });
+    return await runEditorial({ local, session, accountId, productionId, providers, speech });
+  } finally {
+    await session?.close();
+    await local?.close();
+    await speech.dispose();
+    shared.providers.setAddress({ accountId: shared.accountId, productionId: shared.productionId });
+  }
+}
+
+async function runEditorial(stack: LaneStack): Promise<StudioLaneResult> {
   const dir = await mkdtemp(join(tmpdir(), "studio-l-edit-"));
   let restore: (() => void) | undefined;
   let client: Client | undefined;
@@ -406,11 +452,12 @@ export async function run(stack: LaneStack): Promise<StudioLaneResult> {
   } catch (error) {
     if (diagnostic) {
       const address = { accountId: diagnostic.accountId, productionId: diagnostic.productionId };
+      const release = diagnostic.release;
       const db = stack.local.deps.db;
       const [journal, work, proxy, render, view] = await Promise.all([
         readStudioActJournal(db, address), readAgentWorkIndex(db, address),
         readStudioArtifact(db, { ...address, artifactId: "cut-proxy" }),
-        editorialRenderFor(db, address, "cut", 1), readStudioProductionView(db, address, diagnostic.release),
+        editorialRenderFor(db, address, "cut", 1), readStudioProductionView(db, address, release),
       ]);
       const assemblyActions = await Promise.all((view.run?.evidence ?? [])
         .filter((evidence) => evidence.unitId === "cut" && evidence.gate === "assembly" && evidence.authority === "instrument")
@@ -422,14 +469,14 @@ export async function run(stack: LaneStack): Promise<StudioLaneResult> {
       if (error instanceof Error && error.message === "the produce station did not lock") {
         const runtime = studioRuntimeOf(stack.local.deps);
         const calls = await Promise.all((["picture", "mix", "titles-captions", "qc"] as const).map(async (stageId) => {
-          const binding = await readStageBinding(db, address, loadStudioStageRegistry().byId[stageId], diagnostic.release);
+          const binding = await readStageBinding(db, address, loadStudioStageRegistry().byId[stageId], release);
           return { stageId, current: stageCallState(await readStageCalls(db, address, stageId), binding.binding.digest) };
         }));
         const before = { canMake: await canMakeFinal(runtime, address), lock: !!(await finishingLock(runtime, address)).decision,
           status: await db.get(finishingStatusPath(address)), calls };
         let retryError: string | null = null;
         try { await advanceFinalLock(runtime, address); } catch (retry) { retryError = retry instanceof Error ? retry.message : String(retry); }
-        const after = await readStudioProductionView(db, address, diagnostic.release);
+        const after = await readStudioProductionView(db, address, release);
         finalLockDebug = { before, retryError, afterStatus: await db.get(finishingStatusPath(address)),
           produce: after.run?.run.stations.find((station) => station.slug === "produce") };
       }

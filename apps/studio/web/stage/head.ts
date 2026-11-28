@@ -79,7 +79,24 @@ function callRegion(view: StudioStageView, actions: StageScreenActions, hooks: C
       return decideRegion(view, call, actions, hooks);
     case "made": {
       const next = call.next === null ? lit({ path: stagePath(view.productionId, "release") }, "Go to Release") : lit({ path: stagePath(view.productionId, call.next.id) }, `Next: ${call.next.label}`);
-      return h("div", { class: "stage-call" }, h("p", { class: "call-question" }, linkedLine(call.line, call.links)), then("You were asked: ", call.question), toolbar(next));
+      const sendBack = view.viewer.kind === "owner" && call.sendBack !== undefined
+        ? h("button", { type: "button", "data-action": "send-back", disabled: !call.sendBack.enabled }, "Send back") : null;
+      const alert = sendBack === null ? null : h("p", { class: "call-alert", role: "alert", hidden: true });
+      sendBack?.addEventListener("click", () => {
+        if (!view.notes.some((note) => note.state === "open")) {
+          hooks.openComposer(NOTE_REQUIRED);
+          return;
+        }
+        sendBack.disabled = true;
+        if (alert !== null) alert.hidden = true;
+        void api.stageCall(view.productionId, view.stage.id, { viewDigest: view.viewDigest, call: "send_back" })
+          .then(() => actions.reload()).catch((error: unknown) => {
+            if (error instanceof ApiError && error.code === "note_required") hooks.openComposer(NOTE_REQUIRED);
+            else if (alert !== null) { alert.textContent = stageRefusal(error); alert.hidden = false; }
+            sendBack.disabled = false;
+          });
+      });
+      return h("div", { class: "stage-call" }, h("p", { class: "call-question" }, linkedLine(call.line, call.links)), then("You were asked: ", call.question), toolbar(next, sendBack), alert);
     }
     case "running":
     case "waiting": {

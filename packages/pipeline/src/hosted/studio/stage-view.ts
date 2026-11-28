@@ -221,7 +221,7 @@ export type StudioStageCall = (
     readonly sendBack: { readonly enabled: boolean; readonly passkey: boolean };
     readonly invite: StudioLineLink | null;
   }
-  | { readonly kind: "made"; readonly outcome: "accepted" | "sent_back"; readonly by: string; readonly at: string; readonly line: string; readonly passkey: boolean; readonly question: string | null; readonly next: StageLink | null }
+  | { readonly kind: "made"; readonly outcome: "accepted" | "sent_back"; readonly by: string; readonly at: string; readonly line: string; readonly passkey: boolean; readonly question: string | null; readonly next: StageLink | null; readonly sendBack?: { readonly enabled: boolean; readonly passkey: false } }
   | { readonly kind: "running"; readonly line: string; readonly question: string | null; readonly target: StageLink | null }
   | { readonly kind: "waiting"; readonly line: string; readonly question: string | null; readonly target: StageLink | null; readonly invite: StudioLineLink | null; readonly retry?: boolean }
 ) & { readonly links: readonly StudioLineLink[] };
@@ -579,6 +579,12 @@ export function studioStageStatusOf(stage: StudioStageDefinition, notApplicable:
       engine.status === "waiting_agent" && grant === undefined ? [{ text: "Connect an assistant", path: "/account/agents" }] : []);
   }
   if (engine?.status === "cancelled") return result("pending", "Cancelled");
+  if (stage.flow.waitsForLock && current !== null && ("call" in current ? current.call === "accept" : current.outcome === "accepted")) {
+    for (const ref of binding?.artifacts ?? []) {
+      const currency = studioArtifactCurrency(production.state, ref.artifactId);
+      if (currency.recorded !== null && !currency.current) return result("stale", "Out of date");
+    }
+  }
   if (current !== null) {
     const accepted = "call" in current ? current.call === "accept" : current.outcome === "accepted";
     if (accepted) {
@@ -905,6 +911,7 @@ function currentCallView(stage: StageProjection, made: StudioStageMade | null = 
   return {
     stageId: stage.definition.id, decisionStage: stage.decisionStage,
     waiting: stage.status.stamp === "waiting_human", version: stage.version, binding: stage.binding,
+    ...(stage.definition.id === "sound-edit" && stage.status.stamp === "passed" && !stage.decisionStage && stage.current !== null && "call" in stage.current && stage.current.call === "accept" ? { reopenable: true } : {}),
     viewDigest: stageViewDigest({
       binding: stage.binding, status: stage.status, notes: stage.notes, current: stage.current,
       decisionViewDigest: stage.decisionView?.viewDigest ?? null, player: playerDigest(made, pins)
@@ -1220,7 +1227,8 @@ async function callOf(rt: StudioRuntime, person: StudioPerson, projection: Studi
     const line = `${who} ${action}${passkey ? " with a passkey" : ""} on ${dayMonth(at, formatter)}.`;
     return {
       kind: "made", outcome, by, at, line, links: [],
-      passkey, question: definition.question, next
+      passkey, question: definition.question, next,
+      ...(definition.id === "sound-edit" && outcome === "accepted" && !stage.decisionStage ? { sendBack: { enabled: true, passkey: false as const } } : {}),
     };
   }
   const targetId = definition.flow.gateTarget ?? nextId;
@@ -1786,6 +1794,9 @@ async function viewOnce(rt: StudioRuntime, address: StudioAddress, person: Studi
     madeResult = { ...madeResult, callReadiness: readiness };
     if (!readiness.ready && call.kind === "decide") {
       call = { ...call, accept: { ...call.accept, enabled: false, why: readiness.line, whyLinks: [] }, sendBack: { ...call.sendBack, enabled: false } };
+    }
+    if (!readiness.ready && call.kind === "made" && call.sendBack !== undefined) {
+      call = { ...call, sendBack: { ...call.sendBack, enabled: false } };
     }
   }
   const requiredInputs = selected.definition.inputs[0] === "*"

@@ -119,6 +119,8 @@ export interface StudioStageCallView {
  readonly stageId: StageId;
  readonly decisionStage: boolean;
  readonly waiting: boolean;
+ /** The accepted Sound edit can be sent back for a new sound-only revision. */
+ readonly reopenable?: boolean;
  readonly version: number | null;
  readonly binding: StudioStageBinding;
  readonly viewDigest: string;
@@ -491,8 +493,10 @@ async function checkView(reader: StudioReader, address: StudioAddress, person: S
  if ((stage.decision === null && view.decisionStage) || (stage.decision !== null && stage.decision.applies === "always" && !view.decisionStage)) throw new StateValueIntegrityError("stage decision status disagrees with the registry");
  return stage;
 }
-function checkWaiting(view: StudioStageCallView, calls: readonly StageCall[]): void {
- if (!view.waiting || (view.binding.artifacts.length === 0 && view.binding.evidence.length === 0) || (!view.decisionStage && stageCallState(calls, view.binding.digest) !== null)) refuse("not_waiting", "There is nothing to make a call on yet.");
+function checkWaiting(view: StudioStageCallView, calls: readonly StageCall[], action: "note" | "accept" | "send_back"): void {
+ const current = stageCallState(calls, view.binding.digest);
+ const reopen = view.stageId === "sound-edit" && !view.decisionStage && view.reopenable === true && current?.call === "accept" && action !== "accept";
+ if ((view.binding.artifacts.length === 0 && view.binding.evidence.length === 0) || (!reopen && (!view.waiting || (!view.decisionStage && current !== null)))) refuse("not_waiting", "There is nothing to make a call on yet.");
 }
 /** Refuses a call while its stage's review media is being prepared. */
 export function assertStageCallReady(view: StudioStageCallView): void {
@@ -543,7 +547,7 @@ export async function recordStageCall(rt: StudioRuntime, address: StudioAddress,
   await assertStudioWorkActive(tx, address, workFence.epoch);
   if (input.guard !== undefined) await input.guard(tx);
   const current = await stageContext(tx, address, input.view);
-  checkWaiting(input.view, current.calls);
+  checkWaiting(input.view, current.calls, input.call);
   await assertStageCallReviewMediaCurrent(tx, address, input.view);
   if (input.call === "accept") assertStageNotesCanAccept(current.notes);
   const noteIds = input.call === "send_back" ? assertStageNotesCanSendBack(current.notes, input.view.binding.digest) : [];
@@ -590,7 +594,7 @@ export async function pinStageNote(rt: StudioRuntime, address: StudioAddress, in
   await assertStudioWorkActive(tx, address, input.expectedEpoch);
   if (input.authorize !== undefined) await input.authorize(tx);
   const current = await stageContext(tx, address, input.view);
-  if (input.candidateTarget === undefined) checkWaiting(input.view, current.calls);
+  if (input.candidateTarget === undefined) checkWaiting(input.view, current.calls, "note");
   else if (input.authorize === undefined) refuse("not_eligible", "the candidate must be checked in this transaction");
   const targets = input.targets ?? { stageId: input.view.stageId, version: input.view.version, source: null, images: [], documents: [] };
   let anchor: StageNoteAnchor | null;

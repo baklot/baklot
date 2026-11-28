@@ -16,7 +16,10 @@ import { loadStudioStageRegistry } from "../stage-registry.ts";
 export async function recordAcceptedEditorialCalls(rt: StudioRuntime, address: StudioAddress, expectedEpoch: string | null): Promise<void> {
   const journal = await readStudioActJournal(rt.db, address);
   const stages = ["cut", "sound-edit", "picture", "mix", "titles-captions"] as const;
-  const entries = Object.values(journal?.entries ?? {}).filter((entry) => entry.act.kind === "version" && stages.some((stage) => stage === entry.act.stageId));
+  const entries = Object.values(journal?.entries ?? {}).filter((entry) => {
+    const act = entry.act;
+    return act.kind === "version" && stages.some((stage) => stage === act.stageId);
+  });
   for (const entry of entries) {
     if ((entry.authorizedEpoch ?? null) !== expectedEpoch) continue;
     const act = entry.act;
