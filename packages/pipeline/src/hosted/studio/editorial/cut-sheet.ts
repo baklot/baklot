@@ -14,6 +14,7 @@ import type { StudioLineLink } from "../stage-view.ts";
 import { cutModelOf } from "./cut-model.ts";
 import { editorialPin } from "./candidate-check.ts";
 import { readMediaFacts } from "./facts.ts";
+import { studioMeasurementFailureLine } from "./render-state.ts";
 import { acceptedEditorialMedia, mediaFrames, studioTimingSheet } from "./timing.ts";
 
 import { recordTimingSheet } from "./timing-run.ts";
@@ -25,12 +26,31 @@ async function cutInputs(rt: StudioRuntime, address: StudioAddress) {
   return { state, media, facts, timing: studioTimingSheet(state, facts) };
 }
 
-export async function canMakeEditorial(rt: StudioRuntime, address: StudioAddress): Promise<{ readonly ok: true } | { readonly ok: false; readonly line: string; readonly links: readonly StudioLineLink[] }> {
+export async function canMakeEditorial(rt: StudioRuntime, address: StudioAddress): Promise<{ readonly ok: true } | { readonly ok: false; readonly line: string; readonly links: readonly StudioLineLink[]; readonly renderRetry?: true }> {
   const { state, media, facts, timing } = await cutInputs(rt, address);
   const refs = [...media.takes.values(), ...media.voice.values(), ...media.music, ...media.sounds.map((item) => item.ref)];
   const missing = !state.plan.ok || state.plan.plan.shots.some((shot) => !media.takes.has(shot.id))
     || state.plan.plan.narration.some((cue) => !media.voice.has(cue.id)) || refs.some((ref) => !facts.has(ref.digest));
-  if (missing || !timing.ok && timing.reason === "media_missing") return { ok: false, line: "Measuring the takes, the narration and the music first.", links: [] };
+  if (missing || !timing.ok && timing.reason === "media_missing") {
+    const { editorialRenderFor } = await import("./renders.ts");
+    const probe = await editorialRenderFor(rt.db, address, "takes", state.artifacts.get("edit-decision")?.revision ?? 1);
+    const current = new Map(refs.map((ref) => [ref.artifactId, ref]));
+    const probeCurrent = probe?.kind === "probe" && probe.inputs.every((ref) => {
+      const live = current.get(ref.artifactId);
+      return live?.revision === ref.revision && live.digest === ref.digest;
+    }) && refs.filter((ref) => !facts.has(ref.digest)).every((ref) => probe.inputs.some((input) => input.digest === ref.digest));
+    if (probeCurrent && probe.state === "failed") {
+      return { ok: false, line: studioMeasurementFailureLine(probe.failure?.code ?? "render_failed"), links: [], renderRetry: true };
+    }
+    if (rt.media) {
+      const needed = refs.filter((ref) => !facts.has(ref.digest));
+      const sources = await Promise.all(needed.map((ref) => rt.media!.store.stat(address, ref.digest)));
+      if (sources.some((source) => source === null)) {
+        return { ok: false, line: studioMeasurementFailureLine("source_missing"), links: [], renderRetry: true };
+      }
+    }
+    return { ok: false, line: "Measuring the takes, the narration and the music first.", links: [] };
+  }
   if (!timing.ok) return { ok: false, line: "A transition needs more footage than the shots either side have.", links: [] };
   return { ok: true };
 }

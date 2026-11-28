@@ -235,7 +235,7 @@ export type StudioStageCall = (
   }
   | { readonly kind: "made"; readonly outcome: "accepted" | "sent_back"; readonly by: string; readonly at: string; readonly line: string; readonly passkey: boolean; readonly question: string | null; readonly next: StageLink | null; readonly sendBack?: { readonly enabled: boolean; readonly passkey: false }; readonly starts?: StudioStageStarts | null; readonly startsDigest?: string }
   | { readonly kind: "running"; readonly line: string; readonly question: string | null; readonly target: StageLink | null }
-  | { readonly kind: "waiting"; readonly line: string; readonly question: string | null; readonly target: StageLink | null; readonly invite: StudioLineLink | null; readonly retry?: boolean; readonly confirmMake?: boolean }
+  | { readonly kind: "waiting"; readonly line: string; readonly question: string | null; readonly target: StageLink | null; readonly invite: StudioLineLink | null; readonly retry?: boolean; readonly confirmMake?: boolean; readonly renderRetry?: boolean }
 ) & { readonly links: readonly StudioLineLink[] };
 /** One standard of contracts/studio/loudness-standards.json, as the Mix stage prints it: `${name}: ${targetLufs} LUFS, loudest peak ${maxTruePeakDbfs} dB`. */
 export interface StudioLoudnessOption {
@@ -1887,7 +1887,7 @@ async function viewOnce(rt: StudioRuntime, address: StudioAddress, person: Studi
   if (call.kind === "waiting" && madeResult.kind === "nothing" && inputsAccepted && module.canMake !== undefined) {
     const availability = await module.canMake(rt, address);
     if (!availability.ok) {
-      call = { ...call, line: availability.line, links: availability.links };
+      call = { ...call, line: availability.line, links: availability.links, ...(availability.renderRetry ? { renderRetry: true } : {}) };
       makeRefused = true;
     }
   }

@@ -226,8 +226,11 @@ export async function advanceFinishing(rt: StudioRuntime, address: StudioAddress
     if (waiting.size) {
       const audio = sources.inputs.filter((item) => waiting.has(item.digest));
       const audioRefs = sources.refs.filter((item) => waiting.has(item.digest));
-      if (audio.length === waiting.size) await requestEditorialRender(reqRt, address, { kind: "pauses", subject: { stageId: "titles-captions", version: decision.revision, candidateId: null },
-        plan: pausesPlan({ fps: model.fps, inputs: audio }), inputs: [ref(decision), ...audioRefs], writes: null, timeline: null }, { expectedEpoch: epoch, retryFailed: options.retryFailed === true });
+      if (audio.length === waiting.size) {
+        const result = await requestEditorialRender(reqRt, address, { kind: "pauses", subject: { stageId: "titles-captions", version: null, candidateId: `pauses_${decision.revision}` },
+          plan: pausesPlan({ fps: model.fps, inputs: audio }), inputs: [ref(decision), ...audioRefs], writes: null, timeline: null }, { expectedEpoch: epoch, retryFailed: options.retryFailed === true });
+        if (result.state !== "finished" || result.started) renders.push({ stageId: "titles-captions", renderId: result.renderId, started: result.started });
+      }
     } else if (voices.length) await writeStudioCaptions(rt.db, address, { expectedEpoch: epoch, ...(rt.release ? { release: rt.release } : {}), ...(rt.clock ? { clock: rt.clock } : {}) });
   }
   const gradeAccepted = currentGrade.valid && picture && await accepted("picture") ? currentGrade.value : null;
@@ -253,7 +256,7 @@ export async function advanceFinishing(rt: StudioRuntime, address: StudioAddress
     const value = validateTitles(candidate?.content);
     if (candidate && value.valid) await renderTitles(value.value, { version: null, candidateId: candidate.id }, [candidate.ref]);
   }
-  if (stageWanted("qc") && (await canMakeFinal(rt, address)).ok && currentGrade.valid && picture && currentMix.valid && mix && currentTitles.valid && titles) {
+  if (stageWanted("qc") && (await canMakeFinal(rt, address, { ignoreRenderFailure: true })).ok && currentGrade.valid && picture && currentMix.valid && mix && currentTitles.valid && titles) {
     const programMix = state.artifacts.get("program-mix");
     const currentFinished = state.artifacts.get("finished-cut");
     if (programMix && studioArtifactCurrency(graphStateOf(state), "program-mix").current && (!currentFinished || !studioArtifactCurrency(graphStateOf(state), "finished-cut").current)) {

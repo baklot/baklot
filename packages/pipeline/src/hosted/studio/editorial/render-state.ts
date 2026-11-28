@@ -22,6 +22,11 @@ export function studioRenderFailureLine(code: FailureCode): string {
   return `The cut could not be rendered. ${STUDIO_RENDER_FAILURE_WORDS[code]}`;
 }
 
+/** Measurement jobs are inputs to a render, not the render itself. */
+export function studioMeasurementFailureLine(code: FailureCode): string {
+  return `The studio could not measure the files. ${STUDIO_RENDER_FAILURE_WORDS[code]}`;
+}
+
 /**
  * A made region whose shown version comes from an editorial render, given the render record of that version (or of the
  * candidate shown), or null when none was asked for. Until the render is finished the region names it, so the page reads the
@@ -35,7 +40,8 @@ export function withEditorialRender<T extends PlayerMade>(made: T, record: Studi
   if (record.state === "failed") {
     return {
       ...made,
-      player: { ...made.player, state: "failed", line: studioRenderFailureLine(record.failure?.code ?? "render_failed"), records: [] },
+      player: { ...made.player, state: "failed", line: record.kind === "probe" || record.kind === "pauses"
+        ? studioMeasurementFailureLine(record.failure?.code ?? "render_failed") : studioRenderFailureLine(record.failure?.code ?? "render_failed"), records: [] },
       render: { renderId: record.renderId, state: "failed" },
     };
   }

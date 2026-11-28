@@ -233,7 +233,22 @@ describe("Mix's loudness choice and a failed render in the browser", () => {
       await page.setViewportSize({ width: 1440, height: 900 });
       await page.click('.made-player button[data-action="render-again"]');
       await page.waitForFunction(() => document.body.dataset.reloaded === "true");
-      expect(sent).toEqual([{ path: `/api/studio/productions/${ADDRESS.productionId}/stages/mix/render`, body: { viewDigest: failed.viewDigest } }]);
+      expect(sent).toEqual([{ path: `/api/studio/productions/${ADDRESS.productionId}/stages/mix/render`, body: { viewDigest: failed.viewDigest, retryFailed: true } }]);
+    });
+  }, BROWSER_TIMEOUT_MS);
+
+  test("a failed input measurement offers Try again in the waiting call region", async () => {
+    const line = "The studio could not measure the files. The studio's render worker did not answer.";
+    const failed = { ...chosen, made: { kind: "nothing", text: "Nothing here yet." },
+      call: { kind: "waiting", line, question: null, target: null, invite: null, links: [], renderRetry: true } } as unknown as StudioStageView;
+    await withBrowser([{ status: 200, body: { renderIds: [`render_${"1".repeat(32)}`], started: true } }], async ({ page }, sent) => {
+      await page.setViewportSize({ width: 1440, height: 900 });
+      await draw(page, failed);
+      expect(await page.textContent(".stage-call .call-question")).toBe(line);
+      await page.click('.stage-call button[data-action="render-again"]');
+      await page.waitForFunction(() => document.body.dataset.reloaded === "true");
+      expect(sent).toEqual([{ path: `/api/studio/productions/${ADDRESS.productionId}/stages/mix/render`,
+        body: { viewDigest: failed.viewDigest, retryFailed: true } }]);
     });
   }, BROWSER_TIMEOUT_MS);
 });

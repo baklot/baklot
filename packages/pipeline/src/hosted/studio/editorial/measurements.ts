@@ -7,7 +7,8 @@ import type { StudioStageContext } from "../stages/generic.ts";
 import { compareCutVersions, editorialPin } from "./candidate-check.ts";
 import { cutModelOfCandidate, cutModelOfVersion, cutVoiceSpeakers, type StudioCutModel } from "./cut-model.ts";
 import { editorialRenderFor } from "./renders.ts";
-import { soundNoteMeasurement, soundNoteSpan } from "./sound-notes.ts";
+import { soundNoteMeasurement, soundNoteMeasurementRender, soundNoteSpan } from "./sound-notes.ts";
+import { studioMeasurementFailureLine } from "./render-state.ts";
 import { lengthWords, loudnessWords } from "./words.ts";
 export { gradeMeasurements, mixMeasurements, captionMeasurements, finalMeasurements } from "./measurements-finishing.ts";
 
@@ -112,6 +113,13 @@ export async function editorialMeasurements(ctx: StudioStageContext): Promise<re
       if (withdrawal || answer?.version !== version || note.anchor?.kind !== "timeline" || !note.anchor.track?.startsWith("A")) continue;
       const span = soundNoteSpan(note.anchor, previous, model);
       if (!span) continue;
+      const failed = (await Promise.all([priorRender, render].map((item) => soundNoteMeasurementRender(ctx.rt.db, ctx.address, item, note.id, span))))
+        .find((item) => item?.state === "failed");
+      if (failed) {
+        const label = editorialPin(previous, note.anchor).items[0]?.label ?? note.anchor.itemLabel ?? note.anchor.trackLabel ?? "Sound";
+        rows.push(factRow(`${label} at your note`, studioMeasurementFailureLine(failed.failure?.code ?? "render_failed"), "Measured with ffmpeg astats on each version", version, render, null, "failed"));
+        continue;
+      }
       const [before, after] = await Promise.all([
         soundNoteMeasurement(ctx.rt.db, ctx.address, priorRender, note.id, span),
         soundNoteMeasurement(ctx.rt.db, ctx.address, render, note.id, span),

@@ -188,10 +188,10 @@ function firstCut(seed: SeededEditorialProduction): { timeline: Timeline; sound:
 
 async function visit(page: Page, origin: string, productionId: string, stageId: string): Promise<void> {
   const startedAt = Date.now();
-  await page.goto(`${origin}/studio/${encodeURIComponent(productionId)}/${stageId}`, { waitUntil: "load" });
+  await page.goto(`${origin}/studio/${encodeURIComponent(productionId)}/${stageId}`, { waitUntil: "load", timeout: WAIT_MS });
   const loadedAt = Date.now();
   try {
-    await page.waitForSelector(`main[data-screen="${stageId}"][data-ready="true"]`);
+    await page.waitForSelector(`main[data-screen="${stageId}"][data-ready="true"]`, { timeout: WAIT_MS });
   } catch (error) {
     const surface = await page.evaluate(() => {
       const main = document.querySelector("main"), dialog = document.querySelector("dialog[open]");
@@ -253,17 +253,17 @@ export async function run(shared: LaneStack): Promise<StudioLaneResult> {
       pricing: providers.pricing, providerAffiliates: providers.affiliates, inspectionSpawn: speech.spawn });
     session = await openBrowserSession();
     const { page } = session;
-    await page.goto(`${local.origin}/signin`, { waitUntil: "load" });
-    await page.waitForSelector('main[data-screen="signin"][data-ready="true"]');
+    await page.goto(`${local.origin}/signin`, { waitUntil: "load", timeout: WAIT_MS });
+    await page.waitForSelector('main[data-screen="signin"][data-ready="true"]', { timeout: WAIT_MS });
     await page.fill("#email", email);
     await page.click('form[data-action="send-code"] button[type="submit"]');
-    await page.waitForSelector('form[data-action="sign-in"]:not([hidden])');
+    await page.waitForSelector('form[data-action="sign-in"]:not([hidden])', { timeout: WAIT_MS });
     const message = local.resend.messages().filter((item) => item.to === email).at(-1);
     const code = message === undefined ? undefined : /\b(\d{8})\b/.exec(message.text)?.[1];
     requireThat(code, "the editorial sign-in message has no code");
     await page.fill("#code", code);
     await page.click('form[data-action="sign-in"] button[type="submit"]');
-    await page.waitForURL(/\/account\/passkey(?:\?.*)?$/);
+    await page.waitForURL(/\/account\/passkey(?:\?.*)?$/, { timeout: WAIT_MS });
     const accountId = await page.evaluate(async () => {
       const response = await fetch("/auth/session");
       const body = await response.json() as { accountId?: unknown };
@@ -413,12 +413,12 @@ async function runEditorial(stack: LaneStack): Promise<StudioLaneResult> {
     await page.locator('.player [data-player="note"]').click();
     await page.locator('.player-note-form input[name="pin"][value="moment"]').check();
     await page.locator(".player-note-form textarea").fill("Change this moment on SH002.");
-    const pinResponse = page.waitForResponse((item) => new URL(item.url()).pathname === `${root}/stages/cut-review/notes` && item.request().method() === "POST");
+    const pinResponse = page.waitForResponse((item) => new URL(item.url()).pathname === `${root}/stages/cut-review/notes` && item.request().method() === "POST", { timeout: WAIT_MS });
     await page.locator('.player-note-form [data-player="pin"]').click();
     const pin = await pinResponse;
     const pinBody = await pin.json() as { noteId?: string };
     requireThat(pin.status() === 200 && typeof pinBody.noteId === "string", `the note was refused: ${JSON.stringify(pinBody)}`);
-    await page.locator(".stage-notes li.note").filter({ hasText: "Change this moment on SH002." }).waitFor();
+    await page.locator(".stage-notes li.note").filter({ hasText: "Change this moment on SH002." }).waitFor({ timeout: WAIT_MS });
     await callStage(page, stack.local.origin, seed.productionId, root, "cut-review", "send-back");
     lines.push(`cut review: note pinned to SH002 at 00:00:02:00; sent back with passkey ${credential}`);
     const revise = await readWork(client, seed.productionId, "cut", "revise");
@@ -477,7 +477,7 @@ async function runEditorial(stack: LaneStack): Promise<StudioLaneResult> {
     const chooser = page.locator('fieldset input[type="radio"][value="ebu-r128"]');
     requireThat(await chooser.count() === 1, "Mix's loudness chooser is not present on the page");
     await chooser.check();
-    const loudnessResponse = page.waitForResponse((item) => new URL(item.url()).pathname === `${root}/loudness` && item.request().method() === "POST");
+    const loudnessResponse = page.waitForResponse((item) => new URL(item.url()).pathname === `${root}/loudness` && item.request().method() === "POST", { timeout: WAIT_MS });
     await page.getByRole("button", { name: "Use this standard" }).click();
     const chosen = await loudnessResponse;
     requireThat(chosen.status() === 200, `loudness choice refused: ${chosen.status()} ${await chosen.text()}`);
@@ -487,7 +487,7 @@ async function runEditorial(stack: LaneStack): Promise<StudioLaneResult> {
     const heldEntry = heldRecords.open.find((entry) => entry.stageId === "mix" && entry.kind === "make" && entry.state === "held");
     requireThat(heldEntry, "the deferred Mix maker was not held for its price");
     await visit(page, stack.local.origin, seed.productionId, "mix");
-    const confirmResponse = page.waitForResponse((item) => new URL(item.url()).pathname === `${root}/stages/mix/work/confirm` && item.request().method() === "POST");
+    const confirmResponse = page.waitForResponse((item) => new URL(item.url()).pathname === `${root}/stages/mix/work/confirm` && item.request().method() === "POST", { timeout: WAIT_MS });
     await page.getByRole("button", { name: "Confirm this make" }).click();
     const confirmed = await confirmResponse;
     requireThat(confirmed.status() === 200, `Mix price confirmation refused: ${confirmed.status()} ${await confirmed.text()}`);
@@ -502,7 +502,7 @@ async function runEditorial(stack: LaneStack): Promise<StudioLaneResult> {
       .find((entry) => entry.stageId === "titles-captions" && entry.kind === "make" && entry.state === "held");
     requireThat(titleEntry, "the deferred Titles maker was not held for its price");
     await visit(page, stack.local.origin, seed.productionId, "titles-captions");
-    const titleResponse = page.waitForResponse((item) => new URL(item.url()).pathname === `${root}/stages/titles-captions/work/confirm` && item.request().method() === "POST");
+    const titleResponse = page.waitForResponse((item) => new URL(item.url()).pathname === `${root}/stages/titles-captions/work/confirm` && item.request().method() === "POST", { timeout: WAIT_MS });
     await page.getByRole("button", { name: "Confirm this make" }).click();
     const titleConfirmed = await titleResponse;
     requireThat(titleConfirmed.status() === 200, `Titles price confirmation refused: ${titleConfirmed.status()} ${await titleConfirmed.text()}`);
@@ -531,7 +531,7 @@ async function runEditorial(stack: LaneStack): Promise<StudioLaneResult> {
         `${item.stageId} did not show the connected assistant's price`);
       await visit(page, stack.local.origin, seed.productionId, item.stageId);
       requireThat((await page.locator("main").innerText()).includes(freshPrice.call.line), `${item.stageId}'s new quote was not shown on the page`);
-      const response = page.waitForResponse((value) => new URL(value.url()).pathname === `${root}/stages/${item.stageId}/work/confirm` && value.request().method() === "POST");
+      const response = page.waitForResponse((value) => new URL(value.url()).pathname === `${root}/stages/${item.stageId}/work/confirm` && value.request().method() === "POST", { timeout: WAIT_MS });
       await page.getByRole("button", { name: "Confirm this make" }).click();
       const result = await response;
       requireThat(result.status() === 200, `${item.stageId} assistant price confirmation refused: ${result.status()} ${await result.text()}`);
@@ -648,7 +648,7 @@ async function runEditorial(stack: LaneStack): Promise<StudioLaneResult> {
     await page.locator('.player [data-player="note"]').click();
     await page.locator('.player-note-form input[name="pin"][value="moment"]').check();
     await page.locator(".player-note-form textarea").fill("Change the sound at this moment.");
-    const soundPin = page.waitForResponse((item) => new URL(item.url()).pathname === `${root}/stages/sound-edit/notes` && item.request().method() === "POST");
+    const soundPin = page.waitForResponse((item) => new URL(item.url()).pathname === `${root}/stages/sound-edit/notes` && item.request().method() === "POST", { timeout: WAIT_MS });
     await page.locator('.player-note-form [data-player="pin"]').click();
     const soundPinResult = await soundPin;
     const soundNote = await soundPinResult.json() as { noteId?: string };

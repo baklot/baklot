@@ -107,6 +107,8 @@ function callRegion(view: StudioStageView, actions: StageScreenActions, hooks: C
         ? h("button", { type: "button", class: "lit", "data-action": "make-again" }, "Make again") : null;
       const confirmMake = call.kind === "waiting" && call.confirmMake === true && view.viewer.kind === "owner"
         ? h("button", { type: "button", class: "lit", "data-action": "confirm-make" }, "Confirm this make") : null;
+      const renderRetry = call.kind === "waiting" && call.renderRetry === true && view.viewer.kind === "owner"
+        ? h("button", { type: "button", class: "lit", "data-action": "render-again" }, "Try again") : null;
       confirmMake?.addEventListener("click", () => {
         confirmMake.disabled = true;
         void api.confirmAgentMake(view.productionId, view.stage.id, view.viewDigest).then(() => actions.reload()).catch((error: unknown) => {
@@ -114,7 +116,14 @@ function callRegion(view: StudioStageView, actions: StageScreenActions, hooks: C
           confirmMake.disabled = false;
         });
       });
-      const alert = retry === null && confirmMake === null ? null : h("p", { class: "call-alert", role: "alert", hidden: true });
+      const alert = retry === null && confirmMake === null && renderRetry === null ? null : h("p", { class: "call-alert", role: "alert", hidden: true });
+      renderRetry?.addEventListener("click", () => {
+        renderRetry.disabled = true;
+        void api.requestRender(view.productionId, view.stage.id, { viewDigest: view.viewDigest, retryFailed: true }).then(() => actions.reload()).catch((error: unknown) => {
+          if (alert !== null) { alert.textContent = stageRefusal(error); alert.hidden = false; }
+          renderRetry.disabled = false;
+        });
+      });
       retry?.addEventListener("click", () => {
         retry.disabled = true;
         void api.makeAgentWorkAgain(view.productionId, view.stage.id, view.viewDigest).then(async (result) => {
@@ -127,15 +136,15 @@ function callRegion(view: StudioStageView, actions: StageScreenActions, hooks: C
       });
       // A held stage with no target, invite or retry has one way forward: its single recovery link (Connect an assistant,
       // Spending limits). It is the primary action, shown once: the sentence keeps its words and the link is the button.
-      const recovery = call.kind === "waiting" && view.status.stamp === "held" && call.target === null && invite === null && retry === null && confirmMake === null && call.links.length === 1
+      const recovery = call.kind === "waiting" && view.status.stamp === "held" && call.target === null && invite === null && retry === null && confirmMake === null && renderRetry === null && call.links.length === 1
         ? call.links[0] ?? null : null;
       return h(
         "div",
         { class: "stage-call" },
         h("p", { class: "call-question" }, recovery === null ? linkedLine(call.line, call.links) : call.line),
         then("When it is ready, you will be asked: ", call.question),
-        call.target === null && invite === null && retry === null && confirmMake === null && recovery === null ? null
-          : toolbar(call.target === null ? null : lit({ path: stagePath(view.productionId, call.target.id) }, `Go to ${call.target.label}`), invite, retry, confirmMake, recovery === null ? null : lit(recovery, recovery.text)),
+        call.target === null && invite === null && retry === null && confirmMake === null && renderRetry === null && recovery === null ? null
+          : toolbar(call.target === null ? null : lit({ path: stagePath(view.productionId, call.target.id) }, `Go to ${call.target.label}`), invite, retry, confirmMake, renderRetry, recovery === null ? null : lit(recovery, recovery.text)),
         alert,
       );
     }

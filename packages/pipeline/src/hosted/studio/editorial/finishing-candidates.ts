@@ -6,6 +6,7 @@ import { validateMix } from "../../../../../core/src/studio/documents/mix.ts";
 import { validatePictureTreatment } from "../../../../../core/src/studio/documents/picture-treatment.ts";
 import { validateTitles, type Titles } from "../../../../../core/src/studio/documents/titles.ts";
 import type { StudioAgentWorkRecord } from "../../../../../core/src/studio/agent-work.ts";
+import type { StudioEditorialRender } from "../../../../../core/src/studio/editorial-render.ts";
 import type { StudioPolicySnapshot } from "../../../../../core/src/studio/policy.ts";
 import { hostedProductionPath, type Json } from "../../production-state.ts";
 import { loadJsonValue } from "../../state-values.ts";
@@ -25,16 +26,16 @@ import { editorialPin } from "./candidate-check.ts";
 import { cutModelOf, cutModelOfVersion } from "./cut-model.ts";
 import { mixMatchesPolicy } from "./loudness.ts";
 import { editorialRenderFor } from "./renders.ts";
-import { withEditorialRender } from "./render-state.ts";
+import { studioMeasurementFailureLine, studioRenderFailureLine, withEditorialRender } from "./render-state.ts";
 import { readMediaFacts } from "./facts.ts";
-import { acceptedEditorialMedia, mediaFrames } from "./timing.ts";
+import { acceptedEditorialMedia, mediaFrames, takesAccepted } from "./timing.ts";
 
 type CandidateInput = Parameters<NonNullable<StudioStageModule["checkCandidate"]>>[2];
 
 export function finishingStatusPath(address: StudioAddress): string {
   return `${hostedProductionPath(address.accountId, address.productionId)}/editorialStatus/current`;
 }
-type MakeResult = { readonly ok: true } | { readonly ok: false; readonly line: string; readonly links: readonly [] };
+type MakeResult = { readonly ok: true } | { readonly ok: false; readonly line: string; readonly links: readonly []; readonly renderRetry?: true };
 const waitingLock = { ok: false, line: "This stage waits for the picture lock: the picture has to stop changing first.", links: [] } as const;
 
 /** A lock is current only when its resolved digest still names the edit decision. */
@@ -43,6 +44,46 @@ export async function finishingLock(rt: StudioRuntime, address: StudioAddress) {
   const decision = view.state.artifacts.get("edit-decision");
   const lock = view.state.qualified?.get("locked")?.get("cut");
   return { view, decision: decision && lock && !("unavailable" in lock) && lock.artifactId === decision.artifactId && lock.digest === decision.digest ? decision : null };
+}
+
+function renderInputsCurrent(record: StudioEditorialRender, state: StudioBindingState): boolean {
+  return record.inputs.every((input) => {
+    const current = state.artifacts.get(input.artifactId);
+    return current?.revision === input.revision && current.digest === input.digest;
+  });
+}
+
+async function failedPauses(rt: StudioRuntime, address: StudioAddress, state: StudioBindingState, version: number): Promise<StudioEditorialRender | null> {
+  const record = await editorialRenderFor(rt.db, address, "titles-captions", `pauses_${version}`);
+  if (record?.kind !== "pauses" || record.state !== "failed" || !renderInputsCurrent(record, state)) return null;
+  const voices = record.inputs.filter((input) => input.artifactId.startsWith("voice-take/"));
+  const facts = await readMediaFacts(rt.db, address, voices.map((item) => item.digest));
+  return voices.length > 0 && voices.every((item) => facts.get(item.digest)?.silences != null) ? null : record;
+}
+
+async function failedTakeProbe(rt: StudioRuntime, address: StudioAddress, state: StudioBindingState): Promise<StudioEditorialRender | null> {
+  if (state.artifacts.has("edit-decision")) return null;
+  const probe = await editorialRenderFor(rt.db, address, "picture", "take-probe");
+  if (probe?.kind !== "probe" || probe.state !== "failed") return null;
+  const takes = [...acceptedEditorialMedia(state).takes.values()];
+  if (!probe.inputs.every((input) => takes.some((take) => take.artifactId === input.artifactId && take.revision === input.revision && take.digest === input.digest))) return null;
+  const facts = await readMediaFacts(rt.db, address, takes.map((item) => item.digest));
+  return probe.inputs.some((input) => !facts.has(input.digest)) ? probe : null;
+}
+
+async function missingTakeSource(rt: StudioRuntime, address: StudioAddress, state: StudioBindingState): Promise<boolean> {
+  if (!rt.media || state.artifacts.has("edit-decision") || !takesAccepted(state)) return false;
+  const takes = [...acceptedEditorialMedia(state).takes.values()];
+  return (await Promise.all(takes.map((take) => rt.media!.store.stat(address, take.digest)))).some((item) => item === null);
+}
+
+export async function canMakePicture(rt: StudioRuntime, address: StudioAddress): Promise<MakeResult> {
+  const { state } = await readStudioProductionView(rt.db, address, rt.release ?? STUDIO_GATE_RELEASE);
+  const failed = await failedTakeProbe(rt, address, state);
+  if (!failed && await missingTakeSource(rt, address, state)) {
+    return { ok: false, line: studioMeasurementFailureLine("source_missing"), links: [], renderRetry: true };
+  }
+  return failed ? { ok: false, line: studioMeasurementFailureLine(failed.failure?.code ?? "render_failed"), links: [], renderRetry: true } : { ok: true };
 }
 
 /** Before a cut exists, Color compares every accepted take from its first frame. */
@@ -81,16 +122,26 @@ export async function canMakeMix(rt: StudioRuntime, address: StudioAddress): Pro
   return { ok: true };
 }
 export async function canMakeTitles(rt: StudioRuntime, address: StudioAddress): Promise<MakeResult> {
-  return (await finishingLock(rt, address)).decision ? { ok: true } : waitingLock;
+  const { view, decision } = await finishingLock(rt, address);
+  if (!decision) return waitingLock;
+  const failed = await failedPauses(rt, address, view.state, decision.revision);
+  return failed ? { ok: false, line: studioMeasurementFailureLine(failed.failure?.code ?? "render_failed"), links: [], renderRetry: true } : { ok: true };
 }
-export async function canMakeFinal(rt: StudioRuntime, address: StudioAddress): Promise<MakeResult> {
-  const { decision } = await finishingLock(rt, address);
+export async function canMakeFinal(rt: StudioRuntime, address: StudioAddress, options: { readonly ignoreRenderFailure?: boolean } = {}): Promise<MakeResult> {
+  const { view, decision } = await finishingLock(rt, address);
   if (!decision) return waitingLock;
   const registry = loadStudioStageRegistry();
   for (const id of ["picture", "mix", "titles-captions"] as const) {
     const binding = await readStageBinding(rt.db, address, registry.byId[id], rt.release ?? STUDIO_GATE_RELEASE);
     if (stageCallState(await readStageCalls(rt.db, address, id), binding.binding.digest)?.call !== "accept") {
       return { ok: false, line: "Accept Color, Mix and Titles & captions first.", links: [] };
+    }
+  }
+  if (!options.ignoreRenderFailure) {
+    const next = (view.state.artifacts.get("finished-cut")?.revision ?? 0) + 1;
+    const render = await editorialRenderFor(rt.db, address, "qc", next);
+    if (render?.kind === "finished" && render.state === "failed" && renderInputsCurrent(render, view.state)) {
+      return { ok: false, line: studioRenderFailureLine(render.failure?.code ?? "render_failed"), links: [], renderRetry: true };
     }
   }
   return { ok: true };
@@ -242,6 +293,34 @@ export async function finishingMade(ctx: StudioStageContext): Promise<StudioStag
       if (titles.length) blocks.push({ type: "rows", rows: titles.map((title, index) => [index === 0 ? "Title cards" : "", title.text]) });
     }
   }
-  const render = await editorialRenderFor(ctx.rt.db, ctx.address, id, pending && candidate ? candidate.candidateId : version);
+  let render = await editorialRenderFor(ctx.rt.db, ctx.address, id, pending && candidate ? candidate.candidateId : version);
+  if (id === "picture" && !ctx.binding.artifacts.has("edit-decision")) {
+    const probe = await failedTakeProbe(ctx.rt, ctx.address, ctx.binding);
+    const takes = [...acceptedEditorialMedia(ctx.binding).takes.values()];
+    if (probe) render = probe;
+    else {
+      const reel = await editorialRenderFor(ctx.rt.db, ctx.address, "picture", "reel");
+      if (reel?.state === "failed" && reel.inputs.every((input) =>
+        takes.some((take) => take.artifactId === input.artifactId && take.revision === input.revision && take.digest === input.digest))) render = reel;
+    }
+    if (!render && await missingTakeSource(ctx.rt, ctx.address, ctx.binding)) {
+      return { ...player, blocks, player: { ...player.player, state: "failed", line: studioMeasurementFailureLine("source_missing"), records: [] },
+        render: { renderId: null, state: "failed" } };
+    }
+  }
+  if (id === "picture") {
+    const decision = ctx.binding.artifacts.get("edit-decision");
+    const cut = decision ? await editorialRenderFor(ctx.rt.db, ctx.address, "cut", decision.revision) : null;
+    if (cut?.kind === "cut" && cut.state === "failed" && renderInputsCurrent(cut, ctx.binding)) render = cut;
+  }
+  if (id === "titles-captions") {
+    const decision = ctx.binding.artifacts.get("edit-decision");
+    const failed = decision ? await failedPauses(ctx.rt, ctx.address, ctx.binding, decision.revision) : null;
+    if (failed) render = failed;
+  }
+  if (id === "qc") {
+    const failed = await editorialRenderFor(ctx.rt.db, ctx.address, "qc", current + 1);
+    if (failed?.kind === "finished" && failed.state === "failed" && renderInputsCurrent(failed, ctx.binding)) render = failed;
+  }
   return withEditorialRender({ ...player, blocks }, render);
 }
