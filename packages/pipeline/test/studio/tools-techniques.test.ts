@@ -88,8 +88,8 @@ describe("tool and technique registries", () => {
       writeFileSync(join(dir, "tools/imagemagick.json"), JSON.stringify(tools.byId.imagemagick));
       const original = tools.commandsById["imagemagick/shared-mark-raster"]!;
       const save = (command: typeof original) => writeFileSync(join(dir, "tool-commands/lane-one.json"), JSON.stringify({ schemaVersion: 1, lane: "lane-one", commands: [command] }));
-      // 51 on main, plus 12 l-edit commands (E2), 12 assembly commands (CARRY) and the 2 l-prod commands that hold a still and conform licensed footage: the sum of the shipped tool-commands files.
-      expect(tools.commands).toHaveLength(77);
+      // 51 on main, plus 14 l-edit commands (E2, then the audio rendition and the frames probe of the finishing work), 12 assembly commands (CARRY) and the 2 l-prod commands that hold a still and conform licensed footage: the sum of the shipped tool-commands files.
+      expect(tools.commands).toHaveLength(79);
       save(original);
       expect(readStudioToolRegistry(dir).commands).toHaveLength(1);
       const noPattern = structuredClone(original);
