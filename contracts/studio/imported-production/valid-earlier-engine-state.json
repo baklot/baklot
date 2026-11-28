@@ -1,0 +1,18 @@
+{
+  "hostedAdmission": "imported-v1",
+  "stateFormat": "imported-state-v1",
+  "policyVersion": 1,
+  "import": {
+    "source": { "kind": "earlier-engine", "exportId": "20261116T100000Z", "sourceKind": "hosted", "sourceId": "production-1", "accountEmail": "person@example.com" },
+    "sourceDigest": "sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+    "importedAt": "2026-11-16T10:00:00Z",
+    "importedBy": { "kind": "system", "component": "import" },
+    "importId": "imp_0123456789abcdefghijklmnop",
+    "costMicros": null,
+    "costs": []
+  },
+  "form": "film",
+  "story": null,
+  "medium": "picture",
+  "recordedAs": null
+}

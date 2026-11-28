@@ -1,0 +1,17 @@
+{
+  "seq": 3,
+  "events": [
+    {
+      "seq": 2,
+      "at": "2026-11-20T10:00:02.000Z",
+      "stages": [
+        "storyboard"
+      ],
+      "kinds": [
+        "artifact"
+      ]
+    }
+  ],
+  "reset": false,
+  "presence": []
+}
