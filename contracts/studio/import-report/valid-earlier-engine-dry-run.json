@@ -1,0 +1,28 @@
+{
+  "schemaVersion": 1,
+  "format": "studio-import-v1",
+  "importId": "imp_zyxwvutsrqponmlkjihgfedcba",
+  "source": "earlier-engine",
+  "sourceRef": "20261120T101500Z",
+  "startedAt": "2026-11-28T10:00:00.000Z",
+  "finishedAt": "2026-11-28T10:00:09.000Z",
+  "dryRun": true,
+  "productions": [
+    {
+      "productionId": "imp-zyxwvutsrqponmlkjihgfedcba",
+      "ownerEmail": "owner@example.com",
+      "title": "Production plan one",
+      "outcome": "planned",
+      "records": 9,
+      "held": 6,
+      "notHeld": 3,
+      "stages": 5
+    }
+  ],
+  "refused": [{ "source": "earlier-engine\nperson@example.com\nhosted\nplan-two", "reason": "digest mismatch store-v2/sha256/ab/abcdef" }],
+  "owners": [
+    { "email": "owner@example.com", "approved": true, "productions": 1 },
+    { "email": "person@example.com", "approved": false, "productions": 0 }
+  ],
+  "totals": { "sources": 2, "productions": 1, "records": 9, "mediaFiles": 6, "bytes": 2048 }
+}

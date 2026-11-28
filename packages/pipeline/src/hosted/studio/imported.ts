@@ -9,6 +9,7 @@
  * the owner's Accept or Send back is an ordinary stage call (recorded, starting nothing) and nothing reads it as a decision.
  */
 import { createHash } from "node:crypto";
+import { withArtifactScope } from "../../../../core/src/gcs-store.ts";
 import type { Principal } from "../../../../core/src/studio/common.ts";
 import {
   validateImportedIndex, validateImportedProductionState, validateImportedRecord, validateImportedStageHead,
@@ -95,7 +96,8 @@ export function importedSourceKeyOf(source: ImportedSource): string {
     : `earlier-engine\n${source.accountEmail}\n${source.sourceKind}\n${source.sourceId}`;
 }
 
-function recordIdOf(source: string, sha256: string): string {
+/** `r-` and the first 24 hex characters of the SHA-256 of the record's source, a newline and its content digest. */
+export function importedRecordIdOf(source: string, sha256: string): string {
   return `r-${createHash("sha256").update(`${source}\n${sha256}`, "utf8").digest("hex").slice(0, 24)}`;
 }
 
@@ -151,6 +153,21 @@ export interface ImportedProductionInput {
 
 export type ImportedWriteOutcome = "created" | "unchanged" | "updated" | "planned";
 
+/** What a write holds, whatever its outcome: how many records, how many of them keep their content or bytes, and how many stages they fill. */
+export interface ImportedWriteResult {
+  readonly productionId: string;
+  readonly outcome: ImportedWriteOutcome;
+  readonly records: number;
+  readonly held: number;
+  readonly stages: number;
+}
+
+/** Whether the record's content or bytes are kept: a document's content always, a media file's bytes only when a store is given and keeps its type. */
+function keptOf(item: ImportedRecordInput, media: StudioMediaStore | null): boolean {
+  if (item.kind === "document" && item.content !== null) return true;
+  return item.bytes !== null && media !== null && STUDIO_MEDIA_TYPES.some((type) => type === item.mediaType);
+}
+
 function mediaKindOf(kind: ImportedRecord["kind"]): "image" | "video" | "audio" | null {
   return kind === "image" || kind === "video" || kind === "audio" ? kind : null;
 }
@@ -169,7 +186,7 @@ async function writeBatches(db: StateDatabase, documents: readonly { readonly pa
  * their bindings go out of date as on any production. Order is what keeps a half-written import from showing: records,
  * heads and index first, the production record after them, the account's index entry last.
  */
-export async function writeImportedProduction(db: StateDatabase, input: ImportedProductionInput, options: { readonly clock: () => number; readonly dryRun: boolean }): Promise<{ readonly productionId: string; readonly outcome: ImportedWriteOutcome }> {
+export async function writeImportedProduction(db: StateDatabase, input: ImportedProductionInput, options: { readonly clock: () => number; readonly dryRun: boolean }): Promise<ImportedWriteResult> {
   const productionId = importedProductionIdOf(importedSourceKeyOf(input.state.import.source));
   const address: StudioAddress = { accountId: input.owner.accountId, productionId };
   const state = validateImportedProductionState({ ...input.state, policyVersion: 1 });
@@ -185,15 +202,20 @@ export async function writeImportedProduction(db: StateDatabase, input: Imported
   if (existingState !== null && !existingState.valid) throw new StateValueIntegrityError("the stored import state is invalid");
   const outcome: Exclude<ImportedWriteOutcome, "planned"> = existingState === null ? "created"
     : existingState.value.import.sourceDigest === state.value.import.sourceDigest ? "unchanged" : "updated";
-  if (options.dryRun) return { productionId, outcome: "planned" };
-  if (outcome === "unchanged") return { productionId, outcome };
+  const counts = {
+    records: input.records.length,
+    held: input.records.filter((item) => keptOf(item, input.media)).length,
+    stages: new Set(input.records.flatMap((item) => item.views.map((view) => view.stageId))).size,
+  };
+  if (options.dryRun) return { productionId, outcome: "planned", ...counts };
+  if (outcome === "unchanged") return { productionId, outcome, ...counts };
 
   const registry = loadStudioStageRegistry();
   const scope = studioProductionScope(address.accountId, productionId);
   const at = new Date(options.clock()).toISOString();
   const records: ImportedRecord[] = [];
   for (const item of input.records) {
-    const recordId = recordIdOf(item.source, item.sha256);
+    const recordId = importedRecordIdOf(item.source, item.sha256);
     const stages = [...new Set(item.views.map((view) => view.stageId))];
     let content: ImportedRecord["content"] = null;
     let held = false;
@@ -206,7 +228,9 @@ export async function writeImportedProduction(db: StateDatabase, input: Imported
       if (input.media === null || !STUDIO_MEDIA_TYPES.some((type) => type === item.mediaType)) {
         summary = `The studio does not keep files of this type (${item.mediaType}).`;
       } else {
-        const stored = await input.media.put({ ...address, unitId: "import", operation: input.state.import.importId }, item.bytes, item.mediaType);
+        const { media } = input;
+        const bytes = item.bytes;
+        const stored = await withArtifactScope({ untilMs: Date.now() + 60_000 }, () => media.put({ ...address, unitId: "import", operation: input.state.import.importId }, bytes, item.mediaType));
         if (stored.digest !== `sha256:${item.sha256}`) throw new ImportedWriteRefused(`the bytes of ${item.name} do not hash to its record`);
         held = true;
       }
@@ -267,7 +291,7 @@ export async function writeImportedProduction(db: StateDatabase, input: Imported
       tx.set(path, { format: STUDIO_PRODUCTION_INDEX_FORMAT, productions: [...entries, { productionId, createdAt: at }] });
     }
   });
-  return { productionId, outcome };
+  return { productionId, outcome, ...counts };
 }
 
 // ---------------------------------------------------------------------------------------------------------------------

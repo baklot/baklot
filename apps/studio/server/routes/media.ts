@@ -1,12 +1,13 @@
 import { createHash } from "node:crypto";
 import { creativeStationSchema } from "../../../../packages/core/src/studio/common.ts";
 import { hasArtifactProductionGrant } from "../../../../packages/pipeline/src/hosted/artifact-grants.ts";
-import type { StateDatabase, StateTransaction } from "../../../../packages/pipeline/src/hosted/production-state.ts";
+import { hostedProductionPath, type Production, type StateDatabase, type StateTransaction } from "../../../../packages/pipeline/src/hosted/production-state.ts";
 import { StudioAccessRefused, assertStudioAccessCurrent, studioAccessOf, type StudioAccess } from "../../../../packages/pipeline/src/hosted/studio/access.ts";
 import { studioHasVisibleUnretiredMedia } from "../../../../packages/pipeline/src/hosted/studio/board-retirement-access.ts";
 import { studioDigest, type StudioRuntime } from "../../../../packages/pipeline/src/hosted/studio/contract.ts";
 import { loadStudioBindingState } from "../../../../packages/pipeline/src/hosted/studio/controller.ts";
 import { STUDIO_MEDIA_TYPES, studioGrantedMediaFrom } from "../../../../packages/pipeline/src/hosted/studio/media-store.ts";
+import { isImportedState } from "../../../../packages/pipeline/src/hosted/studio/imported-kind.ts";
 import type { StudioMediaStore } from "../../../../packages/pipeline/src/hosted/studio/media-ports.ts";
 import { studioProjectsPath } from "../../../../packages/pipeline/src/hosted/studio/projects.ts";
 import { STUDIO_GATE_RELEASE } from "../../../../packages/pipeline/src/hosted/studio/release-data.ts";
@@ -76,6 +77,9 @@ export function studioMediaRoutes(rt: MediaRuntime): StudioRouteModule {
   }
 
   async function assertUnretired(access: StudioAccess, view: Pick<StudioStageView, "made">, digest: string): Promise<void> {
+    // An import has no board and no plan, so nothing of it is retired or prohibited: its media is served on the same access, grant and view checks as any other.
+    const production = await rt.db.get<Production>(hostedProductionPath(access.address.accountId, access.address.productionId));
+    if (production !== null && isImportedState(production.state)) return;
     const state = await loadStudioBindingState(rt.db, access.address, rt.release ?? STUDIO_GATE_RELEASE);
     const retired = state.artifacts.get("board")?.boardIndex?.retiredStudies ?? [];
     const prohibitions = state.plan.ok ? state.plan.plan.prohibitions : null;
