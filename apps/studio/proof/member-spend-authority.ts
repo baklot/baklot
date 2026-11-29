@@ -1,24 +1,57 @@
 import { createHash } from "node:crypto";
+import type { Page } from "playwright";
+import { withArtifactScope } from "../../../packages/core/src/gcs-store.ts";
 import type { StudioPolicySnapshot } from "../../../packages/core/src/studio/policy.ts";
-import { hostedActionPath, hostedProductionPath, type Action, type Production, type StateDatabase } from "../../../packages/pipeline/src/hosted/production-state.ts";
+import { hostedActionPath, hostedProductionPath, type Action, type Json, type Production, type StateDatabase } from "../../../packages/pipeline/src/hosted/production-state.ts";
 import { studioAccessOf, studioInvitationPath, studioMemberIndexPath, type StudioAccess } from "../../../packages/pipeline/src/hosted/studio/access.ts";
 import { readStudioCallBudget, studioCallBudgetId } from "../../../packages/pipeline/src/hosted/studio/call-budget.ts";
 import { INTENT_UNIT, studioDigest, studioPolicyPath } from "../../../packages/pipeline/src/hosted/studio/contract.ts";
 import { openStudioIntentReview } from "../../../packages/pipeline/src/hosted/studio/controller.ts";
 import { confirmStudioDecisionPrice, readStudioDecisionPrice } from "../../../packages/pipeline/src/hosted/studio/decision-price.ts";
 import { studioPrepareStageDecision, studioRecordStageDecision } from "../../../packages/pipeline/src/hosted/studio/front-door.ts";
+import { studioWebAuthnChallenge } from "../../../packages/pipeline/src/hosted/studio/greenlight.ts";
 import { planStudioInvitation, studioInvitationIndexPath, studioInviteeIndexPath } from "../../../packages/pipeline/src/hosted/studio/invitations.ts";
 import { advanceStudioProduction } from "../../../packages/pipeline/src/hosted/studio/production-work.ts";
 import { readScopedStudioStageView } from "../../../packages/pipeline/src/hosted/studio/scope.ts";
 import { openStudioScreening } from "../../../packages/pipeline/src/hosted/studio/screening.ts";
 import { studioStageCallPath } from "../../../packages/pipeline/src/hosted/studio/stage-calls.ts";
-import { readStudioStageCallView, studioExactMoney } from "../../../packages/pipeline/src/hosted/studio/stage-view.ts";
+import { readStudioStageCallView, studioExactMoney, type StudioStageView } from "../../../packages/pipeline/src/hosted/studio/stage-view.ts";
 import { STUDIO_TITLE_FORMAT, studioTitlePath } from "../../../packages/pipeline/src/hosted/studio/title.ts";
-import { ACCOUNT, ADDRESS, APPROVER, CREDENTIAL, OPTIONS, RoutedTransport, SCREENER, clock, decide, opening, runGate, runtimeOf, seedWorld, verifier } from "../../../packages/pipeline/test/studio/fixtures/produce-flow.ts";
+import { ACCOUNT, ADDRESS, APPROVER, OPTIONS, RoutedTransport, SCREENER, clock, decide, opening, runGate, runtimeOf, seedWorld } from "../../../packages/pipeline/test/studio/fixtures/produce-flow.ts";
 import { DEPS, WORK, acceptStage, payloadOf, runAction, spend, studioRuntime, variedStills } from "../../../packages/pipeline/test/studio/fixtures/l-prod-world.ts";
+import { writeIdentity } from "../server/identity.ts";
+import { startStudioLocalStack, type StudioLocalStack } from "../server/local-stack.ts";
+import { createStudioAssertionVerifier, relyingPartyOf } from "../server/passkeys.ts";
+import { assertPasskey, openBrowserSession } from "./browser.ts";
+import type { LaneStack } from "./lanes.ts";
+import { addVirtualPasskey } from "./review-helpers.ts";
+import { stageJson } from "./stages.ts";
 
 function requireThat(value: unknown, message: string): asserts value {
   if (!value) throw new Error(message);
+}
+
+async function signIn(page: Page, local: StudioLocalStack, email: string, accountId: string): Promise<void> {
+  await page.goto(`${local.origin}/signin`, { waitUntil: "load" });
+  await page.waitForSelector('main[data-screen="signin"][data-ready="true"]');
+  await page.fill("#email", email);
+  await page.click('form[data-action="send-code"] button[type="submit"]');
+  await page.waitForSelector('form[data-action="sign-in"]:not([hidden])');
+  const code = local.resend.messages().filter((message) => message.to === email).at(-1)?.text.match(/\b\d{8}\b/)?.[0];
+  requireThat(code !== undefined, `no local sign-in code for ${email}`);
+  await page.fill("#code", code);
+  await page.click('form[data-action="sign-in"] button[type="submit"]');
+  await page.waitForURL(/\/account\/passkey(?:\?.*)?$/);
+  const session = await page.evaluate(async () => await (await fetch("/auth/session")).json() as { accountId?: unknown });
+  requireThat(session.accountId === accountId, `the local sign-in named ${String(session.accountId)} instead of ${accountId}`);
+}
+
+async function post(page: Page, target: string, data: unknown): Promise<{ status: number; body: Record<string, unknown> }> {
+  return page.evaluate(async ({ target, data }) => {
+    const session = await (await fetch("/auth/session")).json() as { csrfToken: string };
+    const response = await fetch(target, { method: "POST", credentials: "same-origin", headers: { "content-type": "application/json", "x-csrf-token": session.csrfToken }, body: JSON.stringify(data) });
+    return { status: response.status, body: await response.json() as Record<string, unknown> };
+  }, { target, data });
 }
 
 /** F3's reviewer is granted a real invitation and membership; neither is a simulated access object. */
@@ -41,20 +74,21 @@ async function inviteReviewer(db: StateDatabase, role: "approver" | "screener"):
     tx.set(studioInvitationIndexPath(ADDRESS), { ids: [...(index?.ids ?? []), invitationId] });
     tx.set(studioMemberIndexPath(actor.accountId), { format: "studio-member-v1", productions: [{ ownerAccountId: ACCOUNT, productionId: ADDRESS.productionId, invitationId, role }] });
     tx.set(studioInviteeIndexPath(email), { format: "studio-invitee-v1", entries: [{ ownerAccountId: ACCOUNT, productionId: ADDRESS.productionId, invitationId }] });
-    tx.set(`studioAccounts/${actor.accountId}`, { format: "studio-account-v1", email });
   });
   return studioAccessOf(db, { accountId: actor.accountId, email }, ADDRESS.productionId);
 }
 
-/** An armed in-memory F3 world. The checks, review copy and WebAuthn verifier are fixtures, not the shipped HTTP release. */
-export async function proveMemberSpendAuthority(): Promise<readonly string[]> {
+/** Armed F3 checks and a fixture review copy; passkeys are verified by the real local server verifier. */
+export async function proveMemberSpendAuthority(stack: LaneStack): Promise<readonly string[]> {
   const { db, release } = await seedWorld({ ownerAccountId: ACCOUNT });
   await db.transaction(async (tx) => {
-    tx.set(`studioAccounts/${ACCOUNT}`, { format: "studio-account-v1", email: "owner@example.test" });
+    writeIdentity(tx, "owner@example.test", ACCOUNT, Date.now());
+    writeIdentity(tx, "screener@example.test", SCREENER.accountId, Date.now());
+    writeIdentity(tx, "approver@example.test", APPROVER.accountId, Date.now());
     tx.set(studioTitlePath(ACCOUNT, ADDRESS.productionId), { format: STUDIO_TITLE_FORMAT, title: "Screening price" });
   });
   const screener = await inviteReviewer(db, "screener");
-  const approver = await inviteReviewer(db, "approver");
+  await inviteReviewer(db, "approver");
   const sourceBytes = Buffer.from(JSON.stringify({ schemaVersion: 1, productionId: ADDRESS.productionId, stageId: "animatic", version: 1, label: "Version 1", title: "The animatic", rate: 30, frames: 90, programs: [{ key: "DEFAULT_MEDIA", digest: studioDigest("program"), mediaType: "video/mp4" }], tracks: [], markers: [], joins: null }));
   const sourceDigest = `sha256:${createHash("sha256").update(sourceBytes).digest("hex")}`;
   const base = studioRuntime(db, release);
@@ -102,40 +136,80 @@ export async function proveMemberSpendAuthority(): Promise<readonly string[]> {
     requireThat(price.ceilingMicros === view.startsCeilings.accept, `${stageId} price differed from its page`);
     return price.ceilingMicros;
   };
-  const before = requests();
-  const refused = await prepare(screener, "screening").then(() => null, (error: unknown) => error);
-  requireThat(refused instanceof Error && "code" in refused && refused.code === "price_unconfirmed" && requests() === before, `screening refusal: ${String(refused)}`);
-  const screeningCeiling = await confirm("screening");
-  const screened = await prepare(screener, "screening");
-  const result = await studioRecordStageDecision(rt, ADDRESS, { person: SCREENER, stageId: "screening", challengeId: screened.challengeId, response: { challengeId: screened.challengeId, credentialId: CREDENTIAL }, access: screener }, { verifier });
-  const budgetId = studioCallBudgetId("decision", screened.challengeId);
-  requireThat(result.decisionIds.length > 0 && await readStudioDecisionPrice(db, ADDRESS, "screening", "accept") === null, "screening did not consume its price");
-  for (let turn = 0; turn < 24; turn++) {
-    const stepped = await advanceStudioProduction(rt, ADDRESS, turn === 0 ? { kind: "decision", stageId: "screening", decisionIds: result.decisionIds } : WORK, DEPS);
-    for (const actionId of stepped.enqueued) {
-      const action = await db.get<Action>(hostedActionPath(ACCOUNT, actionId));
-      const payload = await payloadOf(db, actionId);
-      if (payload.artifact === "shot-still" && payload.shotId !== "SH01") requireThat(action?.spendBudgetId === budgetId, `still ${payload.shotId} did not name ${budgetId}`);
-      const completed = await runAction(db, runtime, actionId);
-      requireThat(completed.outcome.outcome === "result", `still ended ${JSON.stringify(completed.outcome)}`);
+  const local = await startStudioLocalStack({ db, release, accounts: ["owner@example.test", "screener@example.test", "approver@example.test"], wireFakes: stack.providers.wireFakes, providerIo: stack.providers.io, pricing: stack.providers.pricing, providerAffiliates: stack.providers.affiliates });
+  const screenerSession = await openBrowserSession();
+  const approverSession = await openBrowserSession();
+  const cookies = await stack.session.context.cookies();
+  try {
+    const store = local.deps.media?.store;
+    requireThat(store !== undefined, "the local stack has no media store");
+    const stored = await withArtifactScope({ untilMs: Date.now() + 60_000 }, () => store.put({ ...ADDRESS, unitId: "screening-price", operation: "review-source" }, sourceBytes, "application/json"));
+    requireThat(stored.digest === sourceDigest, "the local review source digest changed");
+    const api = `/api/studio/productions/${encodeURIComponent(ADDRESS.productionId)}`;
+    await signIn(screenerSession.page, local, "screener@example.test", SCREENER.accountId);
+    await addVirtualPasskey(screenerSession.page);
+    const screenView = await stageJson<StudioStageView>(screenerSession.page, `${api}/stages/screening`);
+    const httpRefused = await post(screenerSession.page, `${api}/stages/screening/calls/prepare`, { viewDigest: screenView.viewDigest, call: "accept" });
+    const before = requests();
+    const refused = await prepare(screener, "screening").then(() => null, (error: unknown) => error);
+    requireThat(httpRefused.status === 409 && httpRefused.body.error === "price_unconfirmed" && refused instanceof Error && "code" in refused && refused.code === "price_unconfirmed" && before === 0, `screening refusal: ${JSON.stringify(httpRefused)} ${String(refused)}; still requests ${before}`);
+    const screeningCeiling = await confirm("screening");
+    const screened = await prepare(screener, "screening");
+    const assertion = await assertPasskey(screenerSession.page, studioWebAuthnChallenge(screened.challenge));
+    const verifier = createStudioAssertionVerifier({ db, rp: relyingPartyOf(local.deps.config), person: SCREENER });
+    const result = await studioRecordStageDecision(rt, ADDRESS, { person: SCREENER, stageId: "screening", challengeId: screened.challengeId, response: assertion as Json, access: screener }, { verifier });
+    const budgetId = studioCallBudgetId("decision", screened.challengeId);
+    requireThat(result.decisionIds.length > 0 && await readStudioDecisionPrice(db, ADDRESS, "screening", "accept") === null, "screening did not consume its price");
+    for (let turn = 0; turn < 24; turn++) {
+      const stepped = await advanceStudioProduction(rt, ADDRESS, turn === 0 ? { kind: "decision", stageId: "screening", decisionIds: result.decisionIds } : WORK, DEPS);
+      for (const actionId of stepped.enqueued) {
+        const action = await db.get<Action>(hostedActionPath(ACCOUNT, actionId));
+        const payload = await payloadOf(db, actionId);
+        if (payload.artifact === "shot-still" && payload.shotId !== "SH01") requireThat(action?.spendBudgetId === budgetId, `still ${payload.shotId} did not name ${budgetId}`);
+        const completed = await runAction(db, runtime, actionId);
+        requireThat(completed.outcome.outcome === "result", `still ended ${JSON.stringify(completed.outcome)}`);
+      }
+      if (stepped.enqueued.length === 0 && !stepped.opened.some((entry) => entry.startsWith("gate:"))) break;
     }
-    if (stepped.enqueued.length === 0 && !stepped.opened.some((entry) => entry.startsWith("gate:"))) break;
+    const sent = requests() - before;
+    const budget = await readStudioCallBudget(db, ADDRESS, budgetId);
+    requireThat(sent > 0 && budget?.ceilingMicros === screeningCeiling && budget.committedMicros > 0 && budget.committedMicros <= screeningCeiling, `screening did not fund stills: ${JSON.stringify({ sent, budget })}`);
+
+    await stack.session.context.clearCookies();
+    await signIn(stack.session.page, local, "owner@example.test", ACCOUNT);
+    await signIn(approverSession.page, local, "approver@example.test", APPROVER.accountId);
+    await addVirtualPasskey(approverSession.page);
+    const memberView = await stageJson<StudioStageView>(approverSession.page, `${api}/stages/sources`);
+    const denied = await post(approverSession.page, `${api}/stages/sources/calls/prepare`, { viewDigest: memberView.viewDigest, call: "accept" });
+    requireThat(denied.status === 409 && denied.body.error === "price_unconfirmed", `Sources refusal: ${JSON.stringify(denied)}`);
+    const ownerView = await stageJson<StudioStageView>(stack.session.page, `${api}/stages/sources`);
+    requireThat(ownerView.call.kind === "decide" && typeof ownerView.call.startsDigest === "string", `Sources has no owner price: ${JSON.stringify(ownerView.call)}`);
+    const confirmed = await post(stack.session.page, `${api}/stages/sources/price`, { viewDigest: ownerView.viewDigest, startsDigest: ownerView.call.startsDigest, call: "accept" });
+    requireThat(confirmed.status === 200 && typeof confirmed.body.ceilingMicros === "number", `Sources price confirmation failed: ${JSON.stringify(confirmed)}`);
+    const sourcesCeiling = confirmed.body.ceilingMicros;
+    const accepted = await post(approverSession.page, `${api}/stages/sources/calls/prepare`, { viewDigest: memberView.viewDigest, call: "accept" });
+    await Bun.sleep(5);
+    const second = await post(approverSession.page, `${api}/stages/sources/calls/prepare`, { viewDigest: memberView.viewDigest, call: "accept" });
+    requireThat(accepted.status === 200 && second.status === 200 && typeof accepted.body.challengeId === "string" && typeof accepted.body.webAuthnChallenge === "string" && typeof second.body.challengeId === "string" && typeof second.body.webAuthnChallenge === "string" && accepted.body.challengeId !== second.body.challengeId, `Sources did not prepare two challenges: ${JSON.stringify({ accepted, second })}`);
+    const firstAssertion = await assertPasskey(approverSession.page, accepted.body.webAuthnChallenge);
+    const recorded = await post(approverSession.page, `${api}/stages/sources/calls/record`, { challengeId: accepted.body.challengeId, response: firstAssertion });
+    const secondAssertion = await assertPasskey(approverSession.page, second.body.webAuthnChallenge);
+    const rejected = await post(approverSession.page, `${api}/stages/sources/calls/record`, { challengeId: second.body.challengeId, response: secondAssertion });
+    const sourcesBudget = await readStudioCallBudget(db, ADDRESS, studioCallBudgetId("decision", accepted.body.challengeId));
+    const secondBudget = await readStudioCallBudget(db, ADDRESS, studioCallBudgetId("decision", second.body.challengeId));
+    requireThat(recorded.status === 200 && rejected.status === 409 && sourcesBudget?.ceilingMicros === sourcesCeiling && secondBudget === null && await readStudioDecisionPrice(db, ADDRESS, "sources", "accept") === null, `Sources did not consume exactly one owner price: ${JSON.stringify({ recorded, rejected, sourcesBudget, secondBudget })}`);
+    requireThat(screenerSession.nonLoopbackRequests().length === 0 && approverSession.nonLoopbackRequests().length === 0 && local.vendor.refused() === 0, "the member price proof made a non-loopback request");
+    return [
+      `screening: the screener was refused (409 price_unconfirmed) with 0 still requests; the owner confirmed ${studioExactMoney(screeningCeiling)}; the screener approved with a passkey; ${sent} stills reserved ${studioExactMoney(budget.committedMicros)} of ${studioExactMoney(screeningCeiling)} under ${budgetId}`,
+      "screening proof: the refusal used HTTP on an armed F3 fixture; owner confirmation and the screener's passkey decision used the engine, with a fixture review copy",
+      `an approver's Sources call was refused until the owner confirmed ${studioExactMoney(sourcesCeiling)}; that confirmation funded one decision`,
+      "Sources proof: owner confirmation and two prepared challenges used HTTP; the first recorded, the second was refused, and the confirmation was consumed",
+    ];
+  } finally {
+    await screenerSession.close();
+    await approverSession.close();
+    await local.close();
+    await stack.session.context.clearCookies();
+    await stack.session.context.addCookies(cookies);
   }
-  const sent = requests() - before;
-  const budget = await readStudioCallBudget(db, ADDRESS, budgetId);
-  requireThat(sent > 0 && budget?.ceilingMicros === screeningCeiling && budget.committedMicros > 0 && budget.committedMicros <= screeningCeiling, `screening did not fund stills: ${JSON.stringify({ sent, budget })}`);
-  const denied = await prepare(approver, "sources").then(() => null, (error: unknown) => error);
-  requireThat(denied instanceof Error && "code" in denied && denied.code === "price_unconfirmed", `Sources refusal: ${String(denied)}`);
-  const sourcesCeiling = await confirm("sources");
-  const accepted = await prepare(approver, "sources");
-  const sourcesResult = await studioRecordStageDecision(rt, ADDRESS, { person: APPROVER, stageId: "sources", challengeId: accepted.challengeId, response: { challengeId: accepted.challengeId, credentialId: CREDENTIAL }, access: approver }, { verifier });
-  const sourcesBudget = await readStudioCallBudget(db, ADDRESS, studioCallBudgetId("decision", accepted.challengeId));
-  const again = await prepare(approver, "sources").then(() => null, (error: unknown) => error);
-  requireThat(sourcesResult.decisionIds.length > 0 && sourcesBudget?.ceilingMicros === sourcesCeiling && await readStudioDecisionPrice(db, ADDRESS, "sources", "accept") === null && again instanceof Error, "Sources did not consume exactly one owner price");
-  return [
-    `screening: the screener was refused (price_unconfirmed) with 0 still requests; the owner confirmed ${studioExactMoney(screeningCeiling)}; the screener approved with a fixture assertion; ${sent} stills reserved ${studioExactMoney(budget.committedMicros)} of ${studioExactMoney(screeningCeiling)} under ${budgetId}`,
-    "screening proof: engine calls on an armed F3 fixture, with a fixture verifier and review copy; no HTTP 409 or browser passkey was exercised because the shipped local screening checks are unarmed",
-    `an approver's Sources call was refused until the owner confirmed ${studioExactMoney(sourcesCeiling)}; that confirmation funded one decision`,
-    "Sources proof: engine calls on the same armed F3 fixture, with the fixture verifier; no HTTP route was exercised",
-  ];
 }
