@@ -1,10 +1,12 @@
 import { createHash } from "node:crypto";
 import { readFile } from "node:fs/promises";
+import { createServer, type Http2Server } from "node:http2";
+import type { AddressInfo } from "node:net";
 import { describe, expect, it } from "bun:test";
 import { loadStudioToolRegistry } from "../../pipeline/src/hosted/studio/tools.ts";
 import { validateRenderRequest } from "./execute.ts";
 import { RENDER_DIGEST_HEADER, RENDER_JOB_HEADER } from "./framing.ts";
-import { canaryJob, renderOrigin, runRenderCanary } from "./render-canary.ts";
+import { canaryJob, postHttp2, renderOrigin, runRenderCanary, type RenderPost, type RenderReply } from "./render-canary.ts";
 
 const SERVICE_URL = "https://studio-render.example.run.app";
 const TOKEN = "test-id-token";
@@ -24,14 +26,14 @@ interface Sent {
  * name server.ts, the client and the canary all import) and answers 400 without it, then replies with a framed outcome after a
  * 4-byte length, status 200, and the digest of the job header. The probe is the stream size it reports, or "refused" for a refused outcome.
  */
-function worker(probe: { width: number; height: number } | "refused" = { width: 64, height: 64 }) {
+function worker(probe: { width: number; height: number } | "refused" = { width: 64, height: 64 }, trailers: Record<string, unknown> = { "x-backlot-status": "ok" }) {
   const sent: Sent[] = [];
-  const fetch = (async (url: string | URL | Request, init?: RequestInit) => {
-    const headers = init?.headers as Record<string, string>;
+  const post: RenderPost = async (origin, init) => {
+    const headers = init.headers;
     const header = headers[RENDER_JOB_HEADER];
-    if (typeof header !== "string" || header.length < 1 || !/^[A-Za-z0-9_-]+$/.test(header)) return new Response("Invalid render job", { status: 400 });
+    if (typeof header !== "string" || header.length < 1 || !/^[A-Za-z0-9_-]+$/.test(header)) return { status: 400, headers: {}, trailers: {}, body: Buffer.from("Invalid render job") };
     const { jobId } = JSON.parse(Buffer.from(header, "base64url").toString("utf8")) as { jobId: string };
-    sent.push({ url: String(url), method: String(init?.method), headers, body: Buffer.from(init?.body as Uint8Array) });
+    sent.push({ url: `${origin}/render`, method: "POST", headers, body: init.body });
     const outcome = probe === "refused"
       ? { schemaVersion: 1, jobId, status: "refused", reason: "invalid job", outputs: [], values: {}, tool: TOOL, argv: ["ffprobe"], wallMs: 1 }
       : {
@@ -48,18 +50,15 @@ function worker(probe: { width: number; height: number } | "refused" = { width: 
     const json = Buffer.from(JSON.stringify(outcome));
     const length = Buffer.alloc(4);
     length.writeUInt32BE(json.length);
-    return new Response(Buffer.concat([length, json]), {
-      status: 200,
-      headers: { "content-type": "application/octet-stream", [RENDER_DIGEST_HEADER]: digest(header) },
-    });
-  }) as unknown as typeof fetch;
-  return { fetch, sent };
+    return { status: 200, headers: { "content-type": "application/octet-stream", [RENDER_DIGEST_HEADER]: digest(header) }, trailers, body: Buffer.concat([length, json]) } satisfies RenderReply;
+  };
+  return { post, sent };
 }
 
 describe("render canary", () => {
   it("passes when the worker probes the canary input at 64 by 64", async () => {
-    const { fetch, sent } = worker();
-    const result = await runRenderCanary({ serviceUrl: SERVICE_URL, idToken: TOKEN, input, fetch });
+    const { post, sent } = worker();
+    const result = await runRenderCanary({ serviceUrl: SERVICE_URL, idToken: TOKEN, input, post });
     expect(result).toEqual({ ok: true, detail: "render worker probed 64x64 for canary.mp4" });
     expect(sent).toHaveLength(1);
     const request = sent[0]!;
@@ -78,33 +77,33 @@ describe("render canary", () => {
   });
 
   it("fails when the worker cannot be reached", async () => {
-    const fetch = (async () => {
+    const post: RenderPost = async () => {
       throw new TypeError("fetch failed");
-    }) as unknown as typeof fetch;
-    const result = await runRenderCanary({ serviceUrl: SERVICE_URL, idToken: TOKEN, input, fetch });
+    };
+    const result = await runRenderCanary({ serviceUrl: SERVICE_URL, idToken: TOKEN, input, post });
     expect(result.ok).toBe(false);
     expect(result.detail).toBe("render worker unreachable: fetch failed");
   });
 
   it("fails when the probed size is not 64 by 64", async () => {
-    const { fetch } = worker({ width: 32, height: 64 });
-    expect(await runRenderCanary({ serviceUrl: SERVICE_URL, idToken: TOKEN, input, fetch })).toEqual({
+    const { post } = worker({ width: 32, height: 64 });
+    expect(await runRenderCanary({ serviceUrl: SERVICE_URL, idToken: TOKEN, input, post })).toEqual({
       ok: false,
       detail: "ffprobe reported 32x64, expected 64x64",
     });
   });
 
   it("fails when the worker refuses the caller, as a missing invoker grant would", async () => {
-    const fetch = (async () => new Response("Forbidden", { status: 403 })) as unknown as typeof fetch;
-    expect(await runRenderCanary({ serviceUrl: SERVICE_URL, idToken: TOKEN, input, fetch })).toEqual({
+    const post: RenderPost = async () => ({ status: 403, headers: {}, trailers: {}, body: Buffer.from("Forbidden") });
+    expect(await runRenderCanary({ serviceUrl: SERVICE_URL, idToken: TOKEN, input, post })).toEqual({
       ok: false,
       detail: "render worker answered 403",
     });
   });
 
   it("fails when the worker answers with a refused outcome", async () => {
-    const { fetch } = worker("refused");
-    expect(await runRenderCanary({ serviceUrl: SERVICE_URL, idToken: TOKEN, input, fetch })).toEqual({
+    const { post } = worker("refused");
+    expect(await runRenderCanary({ serviceUrl: SERVICE_URL, idToken: TOKEN, input, post })).toEqual({
       ok: false,
       detail: "render status refused: invalid job",
     });
@@ -115,8 +114,8 @@ describe("render canary", () => {
   });
 
   it("refuses a service URL that is not https before sending the token", async () => {
-    const { fetch, sent } = worker();
-    expect(await runRenderCanary({ serviceUrl: "http://studio-render.example.run.app", idToken: TOKEN, input, fetch })).toEqual({
+    const { post, sent } = worker();
+    expect(await runRenderCanary({ serviceUrl: "http://studio-render.example.run.app", idToken: TOKEN, input, post })).toEqual({
       ok: false,
       detail: "RENDER_URL is not a valid render service URL",
     });
@@ -129,5 +128,44 @@ describe("render canary", () => {
     expect(() => renderOrigin("https://user:secret@studio-render.example.run.app")).toThrow("invalid render service URL");
     expect(() => renderOrigin("https://studio-render.example.run.app/?x=1")).toThrow("invalid render service URL");
     expect(() => renderOrigin("http://studio-render.example.run.app")).toThrow("invalid render service URL");
+  });
+
+  it("fails a 200 with a matching digest and a valid outcome when the completion trailer is missing or not ok", async () => {
+    for (const trailers of [{}, { "x-backlot-status": "failed" }]) {
+      const { post } = worker({ width: 64, height: 64 }, trailers);
+      expect(await runRenderCanary({ serviceUrl: SERVICE_URL, idToken: TOKEN, input, post })).toEqual({ ok: false, detail: "render response did not complete cleanly" });
+    }
+  });
+
+  describe("over a real HTTP/2 connection", () => {
+    async function serve(trailer: boolean): Promise<{ readonly server: Http2Server; readonly url: string }> {
+      const server = createServer();
+      server.on("stream", (stream, requestHeaders) => {
+        const header = String(requestHeaders[RENDER_JOB_HEADER]);
+        const { jobId } = JSON.parse(Buffer.from(header, "base64url").toString("utf8")) as { jobId: string };
+        const json = Buffer.from(JSON.stringify({ schemaVersion: 1, jobId, status: "ok", reason: null, outputs: [], values: { streams: [{ codec_type: "video", width: 64, height: 64 }] }, tool: TOOL, argv: ["ffprobe"], wallMs: 1 }));
+        const length = Buffer.alloc(4);
+        length.writeUInt32BE(json.length);
+        stream.respond({ ":status": 200, [RENDER_DIGEST_HEADER]: digest(header) }, { waitForTrailers: true });
+        stream.once("wantTrailers", () => stream.sendTrailers(trailer ? { "x-backlot-status": "ok" } : {}));
+        stream.end(Buffer.concat([length, json]));
+      });
+      await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+      return { server, url: `http://127.0.0.1:${(server.address() as AddressInfo).port}` };
+    }
+
+    it("passes when the worker ends its reply with the clean trailer", async () => {
+      const { server, url } = await serve(true);
+      try {
+        expect(await runRenderCanary({ serviceUrl: url, idToken: TOKEN, input, post: postHttp2 })).toEqual({ ok: true, detail: "render worker probed 64x64 for canary.mp4" });
+      } finally { server.close(); }
+    });
+
+    it("fails when the worker's reply ends without the clean trailer", async () => {
+      const { server, url } = await serve(false);
+      try {
+        expect(await runRenderCanary({ serviceUrl: url, idToken: TOKEN, input, post: postHttp2 })).toEqual({ ok: false, detail: "render response did not complete cleanly" });
+      } finally { server.close(); }
+    });
   });
 });

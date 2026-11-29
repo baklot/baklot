@@ -225,7 +225,7 @@ const EXACT_MARK_COMMANDS: Readonly<Record<string, { readonly argv: readonly (st
   "opencv/trace-overlap": {
     argv: ["python3", "-I", "-c", "", exactParam("vector"), exactParam("picture"), exactParam("red"), exactParam("green"), exactParam("blue"), exactParam("tolerance")],
     programAt: 3,
-    programDigest: "sha256:ff3b10ec9a9248d903c7c590bd84a2c85c0d2a4fa30d4497811f5cbc9c43c48e",
+    programDigest: "sha256:b768707c1d6c92e94abb91340c790dfd167d73af0bb30050dd76012decb307d6",
     params: { vector: exactRule("input", PNG_NAME), picture: exactRule("input", PNG_NAME), red: exactRule("number", null, 0, 255), green: exactRule("number", null, 0, 255), blue: exactRule("number", null, 0, 255), tolerance: exactRule("number", null, 0, 255) },
   },
 };
