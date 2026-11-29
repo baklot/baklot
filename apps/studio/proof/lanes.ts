@@ -59,9 +59,37 @@ export function selectLaneFiles(filenames: readonly string[], argv: readonly str
   return [wanted];
 }
 
+/** GitHub Actions sets CI and GITHUB_ACTIONS to "true" on every runner. */
+export function inCi(env: Readonly<Record<string, string | undefined>>): boolean {
+  return env["CI"] === "true" || env["GITHUB_ACTIONS"] === "true";
+}
+
+/** Switches that let a lane run without something it needs and report a partial result. They are for a person at a desk, never for CI, where a partial run must not read as proof. */
+export const LANE_OVERRIDES: readonly string[] = ["STUDIO_LANE_ALLOW_NO_DRAWTEXT"];
+
+/** In CI, a set override fails the run before any lane starts: a workflow that set one would otherwise produce partial runs that pass. */
+export function refuseOverridesInCi(env: Readonly<Record<string, string | undefined>>): void {
+  if (!inCi(env)) return;
+  const set = LANE_OVERRIDES.filter((name) => (env[name] ?? "") !== "");
+  if (set.length > 0) throw new Error(`${set.join(", ")} must not be set in CI: it lets a lane run partially, and a partial run is not proof`);
+}
+
+/** In CI, a lane that returned a partial result fails the run, whatever set it up. Outside CI the partial run still prints PARTIAL (not proof) and exits 0, for a person. */
+export function requireCompleteInCi(name: string, result: StudioLaneResult, env: Readonly<Record<string, string | undefined>>): void {
+  if (inCi(env) && "partial" in result) throw new Error(`lane ${name} returned a partial result in CI: a partial run is not proof`);
+}
+
 async function main(): Promise<void> {
+  refuseOverridesInCi(process.env);
   const directory = new URL("./lanes/", import.meta.url);
-  const files = selectLaneFiles(await readdir(directory), process.argv.slice(2));
+  // --list prints the lanes the rest of the arguments select, one name a line, and starts nothing: pr.yml checks that each of them printed its OK line.
+  const args = process.argv.slice(2);
+  const listing = args.includes("--list");
+  const files = selectLaneFiles(await readdir(directory), args.filter((argument) => argument !== "--list"));
+  if (listing) {
+    for (const file of files) console.log(file.slice(0, -3));
+    return;
+  }
   const providers = await createProviderLaneFakes();
   // The lanes prove the studio's flows, not the recognizer: the real whisper model takes tens of seconds a clip on a CPU-only runner, and inspection-transcribe.test.ts keeps proving it.
   const speech = await fakeSpeech();
@@ -101,7 +129,9 @@ async function main(): Promise<void> {
       const result = await lane.run(stack);
       const external = session.nonLoopbackRequests();
       if (external.length !== 0 || local.vendor.refused() !== 0) throw new Error(`lane proof made non-loopback requests: ${external.join(", ")}`);
+      // A partial lane under CI is not proof: print it, then fail the run (the exit code is what the verify jobs trust).
       for (const line of laneMessages(lane.name, result)) console.log(line);
+      requireCompleteInCi(lane.name, result, process.env);
     }
   } finally {
     await session?.close().catch(() => undefined);
