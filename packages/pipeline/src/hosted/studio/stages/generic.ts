@@ -64,7 +64,7 @@ export interface StudioStageModule {
     readonly answers: readonly { readonly noteId: string; readonly body: string }[];
   }) => Promise<readonly string[]>;
   readonly candidateRecorded?: (rt: StudioRuntime, address: StudioAddress, input: { readonly candidateId: string; readonly expectedEpoch: string | null }) => Promise<void>;
-  readonly canMake?: (rt: StudioRuntime, address: StudioAddress) => Promise<{ readonly ok: true } | { readonly ok: false; readonly line: string; readonly links: readonly StudioLineLink[] }>;
+  readonly canMake?: (rt: StudioRuntime, address: StudioAddress) => Promise<{ readonly ok: true } | { readonly ok: false; readonly line: string; readonly links: readonly StudioLineLink[]; readonly renderRetry?: true }>;
 }
 
 /** How a review source finds the stored file behind a digest: the media store, or the granted-media state when the read may not contact media. */

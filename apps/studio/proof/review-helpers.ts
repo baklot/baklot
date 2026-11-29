@@ -93,7 +93,7 @@ export async function addVirtualPasskey(page: Page): Promise<string> {
 
 /** Wait for the actual mounted player, not only the stage's loading shell. */
 export async function waitForPlayer(page: Page, stageId: string): Promise<void> {
-  await page.waitForSelector(`main[data-screen="${stageId}"][data-ready="true"]`, { timeout: 30_000 });
+  await page.waitForSelector(`main[data-screen="${stageId}"][data-ready="true"]`, { timeout: 120_000 });
   await page.waitForSelector(".made-player .player video", { state: "attached", timeout: 120_000 });
   await page.waitForFunction(() => {
     const player = document.querySelector<HTMLElement>(".made-player .player");

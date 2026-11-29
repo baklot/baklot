@@ -95,6 +95,12 @@ class EditorialFailure extends Error {
   }
 }
 
+function failedRun(record: StudioEditorialRender | null): StudioEditorialRenderRun {
+  const failure = record?.failure;
+  const detail = failure ? `${failure.code}: ${failure.detail || "The worker gave no further detail."}` : "render_failed: No failure record was available.";
+  return { disposition: "failed", record, detail };
+}
+
 /** The claim this execution holds is no longer the record's claim. Nothing more is written. */
 class EditorialClaimLost extends Error {
   constructor() {
@@ -294,7 +300,8 @@ async function claimRender(rt: StudioEditorialRenderRuntime, address: StudioAddr
   return rt.db.transaction(async (tx): Promise<ClaimResult> => {
     const record = await readRecord(tx, address, renderId);
     if (record === null) return { kind: "missing", record: null };
-    if (record.state === "finished" || record.state === "failed") return { kind: "settled", record };
+    if (record.state === "finished") return { kind: "settled", record };
+    if (record.state === "failed") return { kind: "failed", record };
     if (record.state === "running" && record.lease !== null && record.lease.untilMs > now) return { kind: "busy", record };
     // A held or archived production claims nothing, and neither does one resumed under another epoch than the record was
     // requested under. The record waits in the queue, untouched, until a request under the epoch now in force restarts it.
@@ -535,7 +542,7 @@ async function conclude(
     const failed = await settleClaim(rt, address, record.renderId, claim, now, {
       state: "failed", outcome: recordable(outcome), failure: { code: outcome.reason ?? "render_failed", detail: outcome.detail.slice(0, 500) },
     });
-    return { disposition: "failed", record: failed };
+    return failedRun(failed);
   }
   // An outcome too large for its record is refused before any output or revision is written, so nothing is left half-finished.
   if (recordable(outcome) === null) throw new EditorialFailure("render_failed", "the render outcome is larger than its record allows");
@@ -588,7 +595,7 @@ async function recover(
         const failed = await settleClaim(rt, address, record.renderId, claim, now, {
           state: "failed", outcome: recordable(outcome), failure: { code: error.code, detail: error.message.slice(0, 500) },
         });
-        return { disposition: "failed", record: failed };
+        return failedRun(failed);
       } catch (stopped) {
         // The production was stopped before the failure could be recorded. The run has no authority left to settle the record.
         if (!(stopped instanceof StudioWorkStopped)) throw stopped;
@@ -636,6 +643,7 @@ export async function runStudioEditorialRender(
   const now = (): number => (rt.clock ?? Date.now)();
   const claimed = await claimRender(rt, address, renderId, options.runner, now());
   if (claimed.kind !== "claimed") {
+    if (claimed.kind === "failed") return failedRun(claimed.record);
     if (claimed.kind === "settled" && claimed.record?.state === "finished") return continueFinishedRender(rt, address, claimed.record, true);
     return { disposition: claimed.kind, record: claimed.record };
   }

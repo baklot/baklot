@@ -34,7 +34,7 @@ import { requestEditorialRender } from "./renders.ts";
 import { cutReviewSource } from "./review-sources.ts";
 import { programOtio } from "./timeline-file.ts";
 import { advanceSoundNoteMeasurements } from "./sound-notes.ts";
-import { acceptedEditorialMedia, firstCutMediaComplete } from "./timing.ts";
+import { acceptedEditorialMedia, firstCutMediaComplete, takesAccepted } from "./timing.ts";
 
 interface Requested { readonly stageId: string; readonly renderId: string; readonly started: boolean }
 export interface EditorialAdvanceOptions { readonly expectedEpoch?: string | null; readonly stageId?: CreativeStation; readonly retryFailed?: boolean }
@@ -129,10 +129,30 @@ export async function advanceEditorial(rt: StudioRuntime, address: StudioAddress
   const inputRefs = currentMedia(state);
   const facts = await readMediaFacts(rt.db, address, inputRefs.map((item) => item.digest));
   const missing = inputRefs.filter((item) => !facts.has(item.digest));
-  if (missing.length > 0 && firstCutMediaComplete(state) && (options.stageId === undefined || ["cut", "continuity", "sound-edit", "cut-review"].includes(options.stageId))) {
+  const wantsInputProbe = options.stageId === undefined || ["cut", "continuity", "sound-edit", "cut-review"].includes(options.stageId);
+  const fullInputsReady = firstCutMediaComplete(state);
+  if (missing.length > 0 && fullInputsReady && wantsInputProbe) {
     const inputs = await sourceInputs(rt, address, missing);
-    if (inputs) await requestEditorialRender(requestRt, address, { kind: "probe", subject: { stageId: "takes", version: state.artifacts.get("edit-decision")?.revision ?? 1, candidateId: null },
-      plan: probePlan({ fps: state.plan.plan.fps, inputs }), inputs: missing, writes: null, timeline: null }, { expectedEpoch: epoch });
+    if (inputs) {
+      const result = await requestEditorialRender(requestRt, address, { kind: "probe", subject: { stageId: "takes", version: state.artifacts.get("edit-decision")?.revision ?? 1, candidateId: null },
+        plan: probePlan({ fps: state.plan.plan.fps, inputs }), inputs: missing, writes: null, timeline: null },
+        { expectedEpoch: epoch, retryFailed: options.retryFailed === true });
+      if (result.state !== "finished" || result.started) renders.push({ stageId: "cut", renderId: result.renderId, started: result.started });
+    }
+  }
+  if (!state.artifacts.has("edit-decision") && takesAccepted(state)
+    && (options.stageId === "picture" || options.stageId === undefined && !fullInputsReady)) {
+    const takes = [...acceptedEditorialMedia(state).takes.values()].filter((item) => !facts.has(item.digest))
+      .sort((a, b) => a.artifactId.localeCompare(b.artifactId));
+    if (takes.length) {
+      const inputs = await sourceInputs(rt, address, takes);
+      if (inputs) {
+        const result = await requestEditorialRender(requestRt, address, { kind: "probe", subject: { stageId: "picture", version: null, candidateId: "take-probe" },
+          plan: probePlan({ fps: state.plan.plan.fps, inputs }), inputs: takes, writes: null, timeline: null },
+          { expectedEpoch: epoch, retryFailed: options.retryFailed === true });
+        if (result.state !== "finished" || result.started) renders.push({ stageId: "picture", renderId: result.renderId, started: result.started });
+      }
+    }
   }
   const timeline = state.artifacts.get("timeline"), sound = state.artifacts.get("sound-edit");
   if (timeline && sound && studioArtifactCurrency(graphStateOf(state), "timeline").current && studioArtifactCurrency(graphStateOf(state), "sound-edit").current) {
@@ -176,7 +196,7 @@ export async function advanceEditorial(rt: StudioRuntime, address: StudioAddress
       inputs: [...documentRefs, ...sources], writes, timeline: { digest: timelineDigest } }, { expectedEpoch: epoch, retryFailed: options.retryFailed === true });
     if (result.state !== "finished" || result.started) renders.push({ stageId, renderId: result.renderId, started: result.started });
   }
-  const wantsCut = options.stageId === undefined || ["cut", "continuity", "sound-edit", "cut-review"].includes(options.stageId);
+  const wantsCut = options.stageId === undefined || ["cut", "continuity", "sound-edit", "cut-review", "picture"].includes(options.stageId);
   if (wantsCut && decision && studioArtifactCurrency(graphStateOf(state), "edit-decision").current) {
     const model = await cutModelOfVersion(rt.db, address, decision.revision);
     if (model) await request(model, "cut", { version: decision.revision, candidateId: null });
@@ -189,13 +209,13 @@ export async function advanceEditorial(rt: StudioRuntime, address: StudioAddress
     if (model) await request(model, stageId, { version: null, candidateId: candidate.candidateId },
       candidate.documents.map((doc) => ({ artifactId: doc.artifactId, revision: (doc.base?.revision ?? 0) + 1, digest: doc.content.digest })));
   }
-  if (wantsCut && decision && studioArtifactCurrency(graphStateOf(state), "cut-proxy").current) {
+  if (wantsCut && options.stageId !== "picture" && decision && studioArtifactCurrency(graphStateOf(state), "cut-proxy").current) {
     await advanceCutGates(rt, address, { expectedEpoch: epoch });
   }
-  if (decision) renders.push(...await advanceSoundNoteMeasurements(rt, address, decision.revision, epoch, options.stageId));
+  if (decision) renders.push(...await advanceSoundNoteMeasurements(rt, address, decision.revision, epoch, options.stageId, options.retryFailed === true));
   const finishing = await advanceFinishing(rt, address, { expectedEpoch: epoch, ...(options.stageId === undefined ? {} : { stageId: options.stageId }), retryFailed: options.retryFailed === true });
   renders.push(...finishing.renders);
-  const visible = options.stageId === undefined ? renders : renders.filter((item) => item.stageId === options.stageId || (item.stageId === "cut" && ["continuity", "sound-edit", "cut-review"].includes(options.stageId!)));
+  const visible = options.stageId === undefined ? renders : renders.filter((item) => item.stageId === options.stageId || (item.stageId === "cut" && ["continuity", "sound-edit", "cut-review", "picture"].includes(options.stageId!)));
   return { renderIds: [...new Set(visible.map((item) => item.renderId))], started: visible.some((item) => item.started) };
 }
 

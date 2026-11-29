@@ -28,16 +28,23 @@ export function soundNoteMeasurementKey(programDigest: string, noteId: string, s
   return `astats_${studioDigest([programDigest, noteId, span]).slice(7, 39)}`;
 }
 
-export async function soundNoteMeasurement(db: StateDatabase, address: StudioAddress, render: StudioEditorialRender, noteId: string, span: SoundNoteSpan) {
+export async function soundNoteMeasurementRender(db: StateDatabase, address: StudioAddress, render: StudioEditorialRender, noteId: string, span: SoundNoteSpan): Promise<StudioEditorialRender | null> {
   const program = render.outcome?.outputs.find((output) => output.name === "program");
   if (!program) return null;
   const measured = await editorialRenderFor(db, address, "sound-edit", soundNoteMeasurementKey(program.digest, noteId, span));
-  if (measured?.kind !== "probe" || measured.state !== "finished" || measured.outcome?.status !== "ok") return null;
+  return measured?.kind === "probe" ? measured : null;
+}
+
+export async function soundNoteMeasurement(db: StateDatabase, address: StudioAddress, render: StudioEditorialRender, noteId: string, span: SoundNoteSpan) {
+  const program = render.outcome?.outputs.find((output) => output.name === "program");
+  if (!program) return null;
+  const measured = await soundNoteMeasurementRender(db, address, render, noteId, span);
+  if (measured?.state !== "finished" || measured.outcome?.status !== "ok") return null;
   return measured.outcome.measurements.find((item) => item.id === noteId && item.input === program.digest && item.command === "l-edit-astats") ?? null;
 }
 
 /** Queue a standalone astats job against existing rendered bytes, without re-rendering or replacing the cut. */
-export async function requestSoundNoteMeasurement(rt: StudioRuntime, address: StudioAddress, render: StudioEditorialRender, noteId: string, span: SoundNoteSpan, expectedEpoch: string | null) {
+export async function requestSoundNoteMeasurement(rt: StudioRuntime, address: StudioAddress, render: StudioEditorialRender, noteId: string, span: SoundNoteSpan, expectedEpoch: string | null, retryFailed = false) {
   if (!rt.media || !rt.editorial || render.state !== "finished" || render.outcome?.status !== "ok") return null;
   const program = render.outcome.outputs.find((output) => output.name === "program");
   if (!program) return null;
@@ -51,11 +58,11 @@ export async function requestSoundNoteMeasurement(rt: StudioRuntime, address: St
   return requestEditorialRender({ ...rt, media: rt.media, editorial: rt.editorial }, address, {
     kind: "probe", subject: { stageId: "sound-edit", version: null, candidateId: soundNoteMeasurementKey(program.digest, noteId, span) },
     plan, inputs: render.inputs, writes: null, timeline: null,
-  }, { expectedEpoch });
+  }, { expectedEpoch, retryFailed });
 }
 
 /** Queue both sides of answered audio notes for the current version or the waiting candidate. */
-export async function advanceSoundNoteMeasurements(rt: StudioRuntime, address: StudioAddress, currentVersion: number, expectedEpoch: string | null, onlyStage?: string): Promise<readonly { readonly stageId: string; readonly renderId: string; readonly started: boolean }[]> {
+export async function advanceSoundNoteMeasurements(rt: StudioRuntime, address: StudioAddress, currentVersion: number, expectedEpoch: string | null, onlyStage?: string, retryFailed = false): Promise<readonly { readonly stageId: string; readonly renderId: string; readonly started: boolean }[]> {
   const requested: { stageId: string; renderId: string; started: boolean }[] = [];
   const candidates = await Promise.all((["cut", "sound-edit"] as const).map(async (stageId) => {
     const candidate = (await readStageAgentState(rt.db, address, stageId)).candidate;
@@ -93,7 +100,7 @@ export async function advanceSoundNoteMeasurements(rt: StudioRuntime, address: S
       const span = soundNoteSpan(note.anchor, before, after);
       if (!span) continue;
       for (const render of [prior, current]) {
-        const result = await requestSoundNoteMeasurement(rt, address, render, note.id, span, expectedEpoch);
+        const result = await requestSoundNoteMeasurement(rt, address, render, note.id, span, expectedEpoch, retryFailed);
         if (result && (result.state !== "finished" || result.started)) requested.push({ stageId, renderId: result.renderId, started: result.started });
       }
     }

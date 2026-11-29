@@ -51,15 +51,18 @@ export function acceptedEditorialMedia(state: StudioBindingState): EditorialMedi
   return { takes, voice, music, sounds };
 }
 
-/**
- * Spec 3.1.2 step 1: the takes, the narration and the music are measured once First cut's inputs all have current accepted
- * media: every plan shot has its accepted take and every narration cue its current voice take. Until then nothing is probed,
- * so an act on a production that is still making those inputs starts no render.
- */
+/** A reel can be measured as soon as every plan shot has its current accepted take. */
+export function takesAccepted(state: StudioBindingState): boolean {
+  if (!state.plan.ok || state.plan.plan.shots.length === 0) return false;
+  const takes = acceptedEditorialMedia(state).takes;
+  return state.plan.plan.shots.every((shot) => takes.has(shot.id));
+}
+
+/** First cut additionally requires the current voice take for every narration cue. */
 export function firstCutMediaComplete(state: StudioBindingState): boolean {
-  if (!state.plan.ok) return false;
+  if (!state.plan.ok || state.plan.plan.shots.length === 0) return false;
   const media = acceptedEditorialMedia(state);
-  return state.plan.plan.shots.length > 0 && state.plan.plan.shots.every((shot) => media.takes.has(shot.id))
+  return state.plan.plan.shots.every((shot) => media.takes.has(shot.id))
     && state.plan.plan.narration.every((cue) => media.voice.has(cue.id));
 }
 

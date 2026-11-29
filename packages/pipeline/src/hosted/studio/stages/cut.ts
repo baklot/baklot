@@ -15,6 +15,7 @@ import { cutModelOfCandidate, cutModelOfVersion } from "../editorial/cut-model.t
 import { editorialMeasurements } from "../editorial/measurements.ts";
 import { editorialRenderFor } from "../editorial/renders.ts";
 import { withEditorialRender } from "../editorial/render-state.ts";
+import { soundNoteMeasurementRender, soundNoteSpan } from "../editorial/sound-notes.ts";
 import { cutReviewSource } from "../editorial/review-sources.ts";
 import { answeredLine } from "../editorial/words.ts";
 import type { StudioStageContext, StudioStageModule } from "./generic.ts";
@@ -82,9 +83,24 @@ export async function editorialMade(ctx: StudioStageContext): Promise<StudioStag
     const answered = notes.filter((entry) => entry.answer?.version === version);
     if (answered.length) blocks.push({ type: "read", text: answeredLine(answered.length, notes.filter((entry) => entry.answer?.version === version || entry.answer === null && entry.withdrawal === null).length) });
   }
-  const render = pending && agent.candidate
+  let render = pending && agent.candidate
     ? await editorialRenderFor(ctx.rt.db, ctx.address, own, agent.candidate.candidateId)
     : await editorialRenderFor(ctx.rt.db, ctx.address, "cut", version);
+  if ((ctx.definition.id === "sound-edit" || ctx.definition.id === "cut-review") && version > 1 && model && render?.state === "finished") {
+    const currentRender = render;
+    const previous = await cutModelOfVersion(ctx.rt.db, ctx.address, version - 1);
+    const prior = await editorialRenderFor(ctx.rt.db, ctx.address, "cut", version - 1);
+    if (previous && prior?.state === "finished") {
+      for (const { note, answer, withdrawal } of await readStageNotes(ctx.rt.db, ctx.address, ctx.definition.id)) {
+        if (withdrawal || answer?.version !== version) continue;
+        const span = soundNoteSpan(note.anchor, previous, model);
+        if (!span) continue;
+        const measurements = await Promise.all([prior, currentRender].map((item) => soundNoteMeasurementRender(ctx.rt.db, ctx.address, item, note.id, span)));
+        const failed = measurements.find((item) => item?.state === "failed");
+        if (failed) { render = failed; break; }
+      }
+    }
+  }
   return withEditorialRender({ ...player, blocks }, render);
 }
 

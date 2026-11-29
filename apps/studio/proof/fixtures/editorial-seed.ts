@@ -70,6 +70,11 @@ function editorialDocuments() {
 
 /** Creates the production only inside the lane's in-memory stack, with actual local fixture bytes. */
 export async function seedEditorialProduction(stack: LaneStack, fixture: EditorialFixture): Promise<SeededEditorialProduction> {
+  let mark = Date.now();
+  const leg = (name: string) => {
+    if (process.env["STUDIO_LANE_TIMINGS"] === "1") console.error(`L_EDIT_TIMING seed:${name} ${(Date.now() - mark) / 1000}`);
+    mark = Date.now();
+  };
   const { db, media } = stack.local.deps;
   if (!(db instanceof MemoryStateDatabase)) throw new Error("the editorial fixture writes only to an in-memory stack");
   if (media === undefined) throw new Error("the editorial fixture requires the stack's media store");
@@ -96,13 +101,17 @@ export async function seedEditorialProduction(stack: LaneStack, fixture: Editori
       mediaDigest: async (artifactId) => audio[artifactId] === undefined ? null : put(audio[artifactId]!, "audio"),
     },
   });
+  leg("seed-f3");
   await ensureStudioTitle(db, address, "Editorial fixture");
   await ensureStudioIndexEntry(db, accountId, productionId, new Date(clock()).toISOString());
   await lockIntent(db, seeded.release, actor, address);
+  leg("lock-intent");
   const transport = new RoutedTransport(spend, undefined, new RecordingTakeTransport(Object.fromEntries(EDITORIAL_SHOT_IDS.map((id) => [id, fixture.takes[id].bytes]))));
   const runtime = runtimeOf(seeded.release, spend, transport, accountId);
   await passAllShots(db, runtime, seeded.release, { address, shotIds: EDITORIAL_SHOT_IDS });
+  leg("pass-shots");
   await passAudio(db, seeded.release, address);
+  leg("pass-audio");
 
   const refs = await takeRefs(db, EDITORIAL_SHOT_IDS, address);
   for (const shotId of EDITORIAL_SHOT_IDS) {
@@ -120,11 +129,16 @@ export async function seedEditorialProduction(stack: LaneStack, fixture: Editori
     return { artifactId, revision: record.revision.revision, digest: record.revision.digest };
   };
   const voices = Object.fromEntries(await Promise.all(EDITORIAL_LINE_IDS.map(async (id) => [id, await ref(`voice-take/${id}/1`)] as const))) as Record<EditorialLineId, ArtifactRef>;
+  leg("store-media");
   const reelRuntime: StudioRuntime = { ...runtimeOver(db, null), release: seeded.release, media, tools: localStudioToolPort(media.store) };
   for (const stage of ["takes", "voice", "score", "sound"] as const) {
     await withArtifactScope({ untilMs: Date.now() + 10 * 60 * 1000 }, () => renderStudioReel(reelRuntime, address, stage, null));
+    leg(`render-reel:${stage}`);
   }
-  for (const stage of ["takes", "voice", "score", "sound", "direction-book", "pages"] as const) await acceptStage(db, stage, seeded.release, address, actor);
+  for (const stage of ["takes", "voice", "score", "sound", "direction-book", "pages"] as const) {
+    await acceptStage(db, stage, seeded.release, address, actor);
+    leg(`accept:${stage}`);
+  }
   return {
     ...address, release: seeded.release, shotIds: EDITORIAL_SHOT_IDS, lineIds: EDITORIAL_LINE_IDS,
     takes: refs as Record<EditorialShotId, ArtifactRef>, voices,

@@ -223,7 +223,7 @@ export const api = {
   chooseLoudness: (productionId: string, input: { readonly viewDigest: string; readonly standard: string }) =>
     postJson<{ readonly policyVersion: number }>(withZone(`${productionPath(productionId)}/loudness`), input, sessionToken),
   /** The page's fallback for an editorial render (L-EDIT 5.7): asks for the renders the stage shows and lacks, a failed one again. */
-  requestRender: (productionId: string, stageId: string, input: { readonly viewDigest: string }) =>
+  requestRender: (productionId: string, stageId: string, input: { readonly viewDigest: string; readonly retryFailed?: boolean }) =>
     postJson<{ readonly renderIds: readonly string[]; readonly started: boolean }>(withZone(`${stagePath(productionId, stageId)}/render`), input, sessionToken),
   /** Where one editorial render stands, read while the page waits on it. */
   render: (productionId: string, renderId: string) =>

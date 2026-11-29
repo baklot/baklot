@@ -19,14 +19,14 @@ const WAIT_LIMIT_MS = 20 * 60_000;
  */
 export function renderRegion(view: StudioStageView, made: PlayerMade, render: StudioMadeRender, actions: StageScreenActions): HTMLElement {
   const host = h("div", { class: "made-player", "data-artifact": true });
-  const ask = () => api.requestRender(view.productionId, view.stage.id, { viewDigest: view.viewDigest });
+  const ask = (retryFailed = false) => api.requestRender(view.productionId, view.stage.id, { viewDigest: view.viewDigest, ...(retryFailed ? { retryFailed: true } : {}) });
   if (render.state === "failed") {
     const line = h("p", { role: "alert" }, made.player.line);
     const again = h("button", { type: "button", class: "quiet", "data-action": "render-again" }, TRY_AGAIN);
     again.addEventListener("click", async () => {
       again.disabled = true;
       try {
-        await ask();
+        await ask(true);
       } catch (error) {
         // A request that did not arrive says so here; the stage read again says where any refused one stands.
         if (!(error instanceof ApiError)) {

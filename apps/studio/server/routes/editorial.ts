@@ -93,11 +93,13 @@ export function editorialRoutes(rt: StudioRuntime): StudioRouteModule {
           const stageId = editorialStageOf(ctx);
           const access = await accessOf(rt, ctx, session.accountId);
           const epoch = (await assertStudioWorkActive(rt.db, access.address)).epoch;
-          const digest = viewDigestOf(bodyOf(ctx, ["viewDigest"]));
+          const body = bodyOf(ctx, ["viewDigest", "retryFailed"]);
+          const digest = viewDigestOf(body);
+          if (body["retryFailed"] !== undefined && typeof body["retryFailed"] !== "boolean") throw new HttpError(400, "invalid_body");
           const view = await fencedView(rt, access, stageId, await optionsOf(rt, access, ctx));
           if (view.viewDigest !== digest) throw new HttpError(409, "view_changed");
           if (access.viewer.kind === "member" && view.made.kind !== "player") throw new HttpError(404, "not_found");
-          const requested = await advanceEditorial(rt, access.address, { stageId, expectedEpoch: epoch, retryFailed: true });
+          const requested = await advanceEditorial(rt, access.address, { stageId, expectedEpoch: epoch, retryFailed: body["retryFailed"] === true });
           if (requested.renderIds.length === 0) throw new HttpError(409, "nothing_to_render");
           ctx.json(200, requested);
         });
