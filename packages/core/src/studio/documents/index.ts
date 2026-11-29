@@ -42,8 +42,8 @@ import { validateSynopsis } from "./synopsis.ts";
 import { validateTimeline } from "./timeline.ts";
 import { validateTitles } from "./titles.ts";
 import { validateTranscript } from "./transcript.ts";
-import { validateTransition } from "./transition.ts";
-import { validateTransitionIntent } from "./transition-intent.ts";
+import { validateStoredTransition, validateTransition } from "./transition.ts";
+import { validateStoredTransitionIntent, validateTransitionIntent } from "./transition-intent.ts";
 import { validateTreatment } from "./treatment.ts";
 import { validateVoiceDirection } from "./voice-direction.ts";
 import type { StudioValidationResult } from "../validation.ts";
@@ -127,4 +127,23 @@ const VALIDATORS: Readonly<Partial<Record<ArtifactType, StudioDocumentValidator>
 /** The validator for a document type, or undefined when the store must refuse the type as a document. */
 export function studioDocumentValidator(type: ArtifactType): StudioDocumentValidator | undefined {
   return Object.hasOwn(VALIDATORS, type) ? VALIDATORS[type] : undefined;
+}
+
+/**
+ * Documents a stricter rule has since refused as new writes but that earlier productions already hold. A document of one of these types is read
+ * with the rules it was written under; every other type is read with the validator that guards writes.
+ */
+const STORED_VALIDATORS: Readonly<Partial<Record<ArtifactType, StudioDocumentValidator>>> = {
+  transition: registered((value) => {
+    if (value !== null && typeof value === "object" && !Array.isArray(value) && Object.hasOwn(value, "audioOverlapFrames")) {
+      return { valid: false, failures: [{ field: "value", reason: "Unrecognized key(s) in object: 'audioOverlapFrames'" }] };
+    }
+    return validateStoredTransition(value);
+  }),
+  "transition-intent": registered(validateStoredTransitionIntent),
+};
+
+/** The validator a stored document is read with: the stored rules where a type has them, otherwise the write validator. */
+export function studioStoredDocumentValidator(type: ArtifactType): StudioDocumentValidator | undefined {
+  return Object.hasOwn(STORED_VALIDATORS, type) ? STORED_VALIDATORS[type] : studioDocumentValidator(type);
 }

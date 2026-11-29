@@ -53,6 +53,12 @@ export interface StudioStageModule {
   readonly reviewSourceStateOnly?: true;
   /** A separate render owner prepares this source and emits media_ready once its copy is finished. */
   readonly reviewSourceDeferred?: true;
+  /**
+   * This stage's hosted agent work (its make, its revise and its reads) spends on a model that the call starting it cannot bound, so it waits
+   * for the owner to confirm a stated price before anything is reserved or sent. Every module whose review copy is made elsewhere
+   * (`reviewSourceDeferred`) has this without saying so; a module whose work starts from a call that prices nothing sets it.
+   */
+  readonly confirmsHostedPrice?: true;
   readonly starts?: (ctx: StudioStageContext, call: "accept" | "send_back" | "choose", choice: string | null) => Promise<readonly StudioStartsItem[]>;
   /** This maker consumes its accepted media as references plus its own measured-facts context, never as a claimed read. */
   readonly makesFromMediaFacts?: true;

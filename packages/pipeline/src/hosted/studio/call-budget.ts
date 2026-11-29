@@ -1,5 +1,6 @@
 import type { StudioAgentExecutorChoice } from "../../../../core/src/studio/agent-executor.ts";
 import type { StudioAgentWorkRecord } from "../../../../core/src/studio/agent-work.ts";
+import { studioStageNeedsConfirmedPrice } from "./price-gate.ts";
 import { hostedOperationPath } from "../operation-paths.ts";
 import { hostedActionPath, hostedProductionPath, StateConflict, type Action } from "../production-state.ts";
 import { readAgentExecutor, type AgentExecutorChoice } from "./agent-executor.ts";
@@ -56,8 +57,12 @@ export class StudioEditorialBudgetUnconfirmed extends StateConflict {
   constructor() { super(STUDIO_EDITORIAL_PRICE_LINE); this.name = "StudioEditorialBudgetUnconfirmed"; }
 }
 
+/**
+ * Whether a stage's hosted agent work needs a confirmed price (the name is the original editorial stages'; the rule is derived from the stage
+ * modules in `studioStageConfirmsHostedPrice`, so a stage is gated by what its module declares, never by a name listed here).
+ */
 export function isStudioEditorialStage(stageId: string): boolean {
-  return ["cut", "continuity", "sound-edit", "cut-review", "picture", "mix", "titles-captions", "qc"].includes(stageId);
+  return studioStageNeedsConfirmedPrice(stageId);
 }
 
 function money(micros: number): string {
@@ -237,7 +242,7 @@ export async function prepareStudioCallBudgetCharge(tx: StudioReader & { set(pat
   const budget = budgetId === null ? null : await readStudioCallBudget(tx, address, budgetId);
   if (budget === null || budget.ceilingMicros === null) {
     if (work !== null && isStudioEditorialStage(work.stageId)) throw new StudioEditorialBudgetUnconfirmed();
-    return () => {};
+    return () => { };
   }
   const remaining = budget.ceilingMicros - budget.committedMicros;
   if (micros > remaining) throw new StudioCallBudgetExceeded(budget.ceilingMicros, Math.max(0, remaining), micros);

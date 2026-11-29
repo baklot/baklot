@@ -1,6 +1,6 @@
 import type { ProductionPlanV3 } from "../../../../../core/src/production-plan-v3.ts";
-import { validateTransition, type Transition } from "../../../../../core/src/studio/documents/transition.ts";
-import { validateTransitionIntent, type TransitionIntent } from "../../../../../core/src/studio/documents/transition-intent.ts";
+import { validateStoredTransition, type Transition } from "../../../../../core/src/studio/documents/transition.ts";
+import { validateStoredTransitionIntent, type StoredTransitionIntent } from "../../../../../core/src/studio/documents/transition-intent.ts";
 import type { StudioArtifactSnapshot } from "../contract.ts";
 
 /**
@@ -9,13 +9,13 @@ import type { StudioArtifactSnapshot } from "../contract.ts";
  * segments meet. A contract transition wins over a working intent on the same pair, and the intent is listed as replaced.
  */
 export type StudioJoin =
-  | { readonly kind: "intent"; readonly from: string; readonly to: string; readonly document: TransitionIntent }
+  | { readonly kind: "intent"; readonly from: string; readonly to: string; readonly document: StoredTransitionIntent }
   | { readonly kind: "contract"; readonly from: string; readonly to: string; readonly document: Transition };
 
 export type StudioJoinList = {
   readonly joins: readonly StudioJoin[];
   /** Working intents a contract transition on the same pair replaced. */
-  readonly replaced: readonly TransitionIntent[];
+  readonly replaced: readonly StoredTransitionIntent[];
 };
 
 const EFFECT_WORDS: Readonly<Record<string, string>> = {
@@ -32,16 +32,16 @@ function insidePassage(plan: ProductionPlanV3, from: string, to: string): boolea
 /** Every join of the plan in plan order. A pair with neither an intent nor a transition has no join yet and is not listed. */
 export function studioJoinsOf(plan: ProductionPlanV3, artifacts: ReadonlyMap<string, StudioArtifactSnapshot>): StudioJoinList {
   const joins: StudioJoin[] = [];
-  const replaced: TransitionIntent[] = [];
+  const replaced: StoredTransitionIntent[] = [];
   for (let index = 0; index + 1 < plan.shots.length; index++) {
     const from = plan.shots[index]!.id;
     const to = plan.shots[index + 1]!.id;
     if (insidePassage(plan, from, to)) continue;
     const id = `${from}~${to}`;
     const contract = plan.transitions.find((transition) => transition.id === id);
-    const intent = validateTransitionIntent(artifacts.get(`transition-intent/${id}`)?.content);
+    const intent = validateStoredTransitionIntent(artifacts.get(`transition-intent/${id}`)?.content);
     if (contract !== undefined) {
-      const checked = validateTransition(contract);
+      const checked = validateStoredTransition(contract);
       if (checked.valid) joins.push({ kind: "contract", from, to, document: checked.value });
       if (intent.valid) replaced.push(intent.value);
     } else if (intent.valid) {

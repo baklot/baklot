@@ -19,6 +19,7 @@ export function audioRelationHow(relation: AudioRelationDocument, sampleRate: nu
 
 export const stage: StudioStageModule = {
   reviewSourceStateOnly: true,
+  confirmsHostedPrice: true,
   async reviewSource(rt, address, version, stageId) {
     if (stageId !== "bridges") return null;
     const source = await readStudioListeningRoughReviewSource(rt, address, version);
