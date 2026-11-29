@@ -20,8 +20,12 @@ import type { DeliveryWork } from "../../../core/src/studio/delivery-work.ts";
 import { StateConflict } from "../../src/hosted/production-state.ts";
 import { validateReviewSource } from "../../../core/src/studio/review-media.ts";
 import { validateScript } from "../../../core/src/studio/documents/script.ts";
-import { readStudioArtifact } from "../../src/hosted/studio/artifact-store.ts";
-import { readStudioProductionView } from "../../src/hosted/studio/controller.ts";
+import { readStudioArtifact, writeStudioArtifact } from "../../src/hosted/studio/artifact-store.ts";
+import { openStudioPackageReview, readStudioProductionView } from "../../src/hosted/studio/controller.ts";
+import { studioPackageCheckPassed } from "../../src/hosted/studio/delivery/package-check.ts";
+import type { Json } from "../../src/hosted/production-state.ts";
+import { studioReviewMediaFor } from "../../src/hosted/studio/review-media.ts";
+import { hostedProductionPath } from "../../src/hosted/production-state.ts";
 
 const lease: StudioDeliveryLease = { epoch: null, renew: async () => {}, assertHeld: async () => {} };
 const scoped = (run: () => Promise<void>) => withArtifactScope({ untilMs: Date.now() + 300_000 }, run);
@@ -204,5 +208,93 @@ test("a replayed package act queues one record", async () => {
     const first = await advanceStudioDeliveryWork(rt, ADDRESS, { kind: "state", cause: "package" });
     expect(first).toHaveLength(1);
     expect(await advanceStudioDeliveryWork(rt, ADDRESS, { kind: "state", cause: "package" })).toEqual([]);
+  });
+}, 300_000);
+
+test("a crashed package resumes after its manifest without making a new revision", async () => {
+  await scoped(async () => {
+    const { world, rt } = await packageWorld();
+    let now = clock();
+    const store = rt.media!.store;
+    let crash = true;
+    const failingStore = new Proxy(store, { get(target, key) {
+      if (key === "readRange") return async (...args: Parameters<typeof store.readRange>) => {
+        if (crash) { crash = false; throw new Error("crash after manifest"); }
+        return store.readRange(...args);
+      };
+      const value = Reflect.get(target, key, target);
+      return typeof value === "function" ? value.bind(target) : value;
+    } });
+    const runtime = { ...rt, clock: () => now, measure: measuring("pass"), media: { ...rt.media!, store: failingStore } };
+    const [id] = await advanceStudioDeliveryWork(runtime, ADDRESS, { kind: "state", cause: "interrupted-package" });
+    await expect(runStudioDeliveryWork(runtime, ADDRESS, id!, { runner: "crashed" })).rejects.toThrow("crash after manifest");
+    const before = await readStudioArtifact(world.db, { ...ADDRESS, artifactId: "delivery-manifest" });
+    expect(before).not.toBeNull();
+    now += 3_600_000;
+    expect(await advanceStudioDeliveryWork(runtime, ADDRESS, { kind: "state", cause: "resume-package" })).toContain(id!);
+    const resumed = await runStudioDeliveryWork(runtime, ADDRESS, id!, { runner: "resumed" });
+    expect(resumed.state).toBe("finished");
+    expect(resumed.outputs?.kind === "package" && resumed.outputs.gate?.result).toBe("pass");
+    const after = await readStudioArtifact(world.db, { ...ADDRESS, artifactId: "delivery-manifest" });
+    expect(after?.revision).toEqual(before?.revision);
+  });
+}, 300_000);
+
+for (const outcome of ["unchecked", "fail", "pass"] as const) {
+  test(`package review ${outcome === "pass" ? "opens after pass" : `refuses ${outcome} check`}`, async () => {
+    await scoped(async () => {
+      const { world, rt } = await packageWorld();
+      const pack = await packageRun(outcome === "unchecked" ? rt : { ...rt, measure: measuring(outcome) });
+      expect(pack.state).toBe("finished");
+      const input = { release: world.release, eligibleReviewersByRole: {}, viewingDigests: [], workingDocumentsShown: [] };
+      const open = () => openStudioPackageReview(world.db, ADDRESS, input, OPTIONS);
+      if (outcome === "pass") expect((await open()).stage).toBe("package");
+      else await expect(open()).rejects.toMatchObject({ name: "StudioControllerRefused" });
+    });
+  }, 300_000);
+}
+
+test("package review refuses a newer package after a passing precheck", async () => {
+  await scoped(async () => {
+    const { world, rt } = await packageWorld();
+    const pack = await packageRun({ ...rt, measure: measuring("pass") });
+    expect(pack.state).toBe("finished");
+    expect(studioPackageCheckPassed(await readStudioProductionView(world.db, ADDRESS, world.release))).toBe(true);
+    const manifest = await readStudioArtifact(world.db, { ...ADDRESS, artifactId: "delivery-manifest" });
+    if (!manifest || !manifest.content || typeof manifest.content !== "object" || Array.isArray(manifest.content)) throw new Error("missing manifest");
+    const handoff = manifest.content.handoff as { [key: string]: Json };
+    await writeStudioArtifact(world.db, {
+      ...ADDRESS, artifactId: "delivery-manifest", type: "delivery-manifest", baseRevision: manifest.revision.revision,
+      content: { ...manifest.content, handoff: { ...handoff, name: "replacement.otioz" } },
+      author: { kind: "system", component: "master" }, origin: "transform", inputs: manifest.revision.inputs,
+      inputDigest: manifest.revision.inputDigest ?? undefined, summary: "Replace the handoff."
+    }, OPTIONS);
+    const input = { release: world.release, eligibleReviewersByRole: {}, viewingDigests: [], workingDocumentsShown: [] };
+    await expect(openStudioPackageReview(world.db, ADDRESS, input, OPTIONS)).rejects.toMatchObject({ name: "StudioControllerRefused" });
+  });
+}, 300_000);
+
+test("a finished package retries when its review media failed", async () => {
+  await scoped(async () => {
+    const { world, rt } = await packageWorld();
+    const runtime = { ...rt, measure: measuring("pass") };
+    const first = await packageRun(runtime);
+    if (first.outputs?.kind !== "package") throw new Error("missing package outputs");
+    const media = await studioReviewMediaFor(world.db, ADDRESS, "package", first.outputs.manifest.revision);
+    if (!media) throw new Error("missing requested review media");
+    await world.db.transaction(async (tx) => {
+      tx.set(`${hostedProductionPath(ADDRESS.accountId, ADDRESS.productionId)}/reviewMedia/${media.record.id}/state/current`, {
+        ...media.state, state: "failed", runner: null, leaseUntil: null, outputs: null,
+        failure: { code: "source_missing", detail: "source was unavailable" },
+      });
+    });
+    const [id] = await advanceStudioDeliveryWork(runtime, ADDRESS, { kind: "state", cause: "retry-review-media" });
+    expect(id).toBeDefined();
+    expect(id).not.toBe(first.workId);
+    const retried = await runStudioDeliveryWork(runtime, ADDRESS, id!, { runner: "retry" });
+    expect(retried.state).toBe("finished");
+    if (retried.outputs?.kind !== "package") throw new Error("missing retried package outputs");
+    expect(retried.outputs.manifest).toEqual(first.outputs.manifest);
+    expect((await studioReviewMediaFor(world.db, ADDRESS, "package", first.outputs.manifest.revision))?.state.state).toBe("queued");
   });
 }, 300_000);

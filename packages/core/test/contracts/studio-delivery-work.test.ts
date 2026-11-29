@@ -11,12 +11,21 @@ describe("delivery work invariants", () => {
   expect(id).toMatch(/^dw_[0-9a-f]{64}$/);
   expect(id).not.toBe(deliveryWorkId("production-1", "masters", digest, 2));
   expect(id).not.toBe(deliveryWorkId("production-1", "package", digest, 1));
+  expect(id).toBe(deliveryWorkId("production-1", "masters", digest, 1, null));
+  expect(id).not.toBe(deliveryWorkId("production-1", "masters", digest, 1, "epoch-1"));
+  expect(deliveryWorkId("production-1", "masters", digest, 1, "epoch-1")).not.toBe(deliveryWorkId("production-1", "masters", digest, 1, "epoch-2"));
  });
  test("launch outcome is optional for older records and accepts only booleans", () => {
   expect(deliveryWorkSchema.safeParse({ ...valid, launchAccepted: false }).success).toBe(true);
   const { launchAccepted: _launchAccepted, ...legacy } = valid;
   expect(deliveryWorkSchema.safeParse(legacy).success).toBe(true);
   expect(deliveryWorkSchema.safeParse({ ...valid, launchAccepted: "false" }).success).toBe(false);
+ });
+ test("epoch is optional on older records and accepts a string or null", () => {
+  expect(deliveryWorkSchema.safeParse(valid).success).toBe(true);
+  expect(deliveryWorkSchema.safeParse({ ...valid, epoch: null }).success).toBe(true);
+  expect(deliveryWorkSchema.safeParse({ ...valid, epoch: "epoch-1" }).success).toBe(true);
+  expect(deliveryWorkSchema.safeParse({ ...valid, epoch: 42 }).success).toBe(false);
  });
  test("finished requires outputs and no failure, failed requires failure", () => {
   expect(deliveryWorkSchema.safeParse({ ...valid, outputs: null }).success).toBe(false);

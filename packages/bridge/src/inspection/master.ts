@@ -70,7 +70,10 @@ export async function runMaster(path: string, request: MasterRequest, runCommand
   const frames = video ? Number(video.nb_read_frames) : null;
   if (video && (!Number.isSafeInteger(frames) || !frames || !den || !num)) throw new MasterError("source_unreadable", "Picture facts unavailable");
   if (frames !== null && frames > 216000) throw new MasterError("too_long", "Program exceeds frame limit");
-  const sampleCount = audio.duration_ts && audio.time_base === `1/${audio.sample_rate}` ? Number(audio.duration_ts) : null;
+  const [timeNum, timeDen] = String(audio.time_base ?? "").split("/").map(Number);
+  const ticks = Number(audio.duration_ts);
+  const sampleCount = Number.isFinite(ticks) && ticks >= 0 && timeNum! > 0 && timeDen! > 0
+   ? Math.round(ticks * timeNum! / timeDen! * Number(audio.sample_rate)) : null;
   const format = String(data.format?.format_name ?? "");
   const container = format.includes("mp4") || format.includes("mov") ? (video ? "mp4" : "m4a") : format.split(",")[0];
   if (!container) throw new MasterError("source_unreadable", "Program container is unavailable");

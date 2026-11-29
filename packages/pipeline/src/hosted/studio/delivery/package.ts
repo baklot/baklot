@@ -26,7 +26,7 @@ import { STUDIO_INSTRUMENTS } from "../instruments/index.ts";
 import { studioProduceLockCurrent } from "../lock.ts";
 import { runStudioGate } from "../loop.ts";
 import { STUDIO_GATE_RELEASE } from "../release-data.ts";
-import { requestStudioReviewMedia } from "../review-media.ts";
+import { requestStudioReviewMedia, studioReviewMediaFor } from "../review-media.ts";
 import { readStageBinding, readStageCalls, readStageNotes, readStageNoteSends, noteStates, stageCallState } from "../stage-calls.ts";
 import { loadStudioStageRegistry } from "../stage-registry.ts";
 import { finishingLock } from "../editorial/finishing-candidates.ts";
@@ -101,7 +101,14 @@ export async function studioPackageStart(rt: StudioRuntime, address: StudioAddre
       const files = output.kind === "picture" ? [output.captions] : [output.transcript, output.chapters];
       return files.filter((file) => file !== null).length === item.files.length &&
         item.files.every((file) => files.some((entry) => entry?.digest === file.digest));
-    })) return null;
+    })) {
+    const manifest = inputs.state.artifacts.get("delivery-manifest")!;
+    const media = await studioReviewMediaFor(rt.db, address, "package", manifest.revision);
+    const gateId = packageGateActionId(rt, address, inputs.state);
+    const action = gateId === null ? null : await rt.db.get<Action>(hostedActionPath(address.accountId, gateId));
+    if (media !== null && media.state.state !== "failed" &&
+      action !== null && (action.status === "succeeded" || action.status === "pending" || action.status === "running")) return null;
+  }
   return { inputDigest: inputs.digest };
 }
 
@@ -222,10 +229,11 @@ export async function runStudioPackageWork(rt: StudioRuntime, address: StudioAdd
     // Stage registration reaches delivery work, so defer this dependency until the manifest exists.
     const { stage } = await import("../stages/package.ts");
     const reviewSource = await stage.reviewSource?.(rt, address, revision!.revision, "package");
-    if (reviewSource) await requestStudioReviewMedia({ ...rt, media: rt.media }, address, reviewSource, null, async (tx) => guard(tx));
+    if (!reviewSource) throw new StudioDeliveryFailure("store_failed", "the package review source is unavailable");
+    await requestStudioReviewMedia({ ...rt, media: rt.media }, address, reviewSource, null, async (tx) => guard(tx));
     const options = { release: rt.release ?? STUDIO_GATE_RELEASE, ...(rt.clock ? { clock: rt.clock } : {}), maxClockSkewMs: rt.maxClockSkewMs };
     // Idempotent: a rerun reuses the package gate action its binding already has, so a settled action is never enqueued again.
-    const gateId = packageGateActionId(rt, address, input.state);
+    const gateId = packageGateActionId(rt, address, (await readStudioProductionView(rt.db, address, rt.release ?? STUDIO_GATE_RELEASE)).state);
     const prior = gateId === null ? null : await rt.db.get<Action>(hostedActionPath(address.accountId, gateId));
     let gate: PackageOutputs["gate"] = prior === null ? null : settledGate(prior);
     if (prior === null) {

@@ -2,6 +2,7 @@ import { validateCurrentDeliveryManifest } from "../../../../../core/src/studio/
 import { validateMasterSpec } from "../../../../../core/src/studio/documents/master-spec.ts";
 import { deserializeOtio } from "../../../../../assembly/src/otio/convert.ts";
 import { readStudioArtifact } from "../artifact-store.ts";
+import { studioDeliveryManifestFiles } from "../delivery/manifest-files.ts";
 import { studioPlayerMade, type StudioReviewRuntime } from "../review-media.ts";
 import { studioNothingMade } from "../stage-view.ts";
 import type { StudioStageModule } from "./generic.ts";
@@ -66,11 +67,7 @@ export const stage: StudioStageModule = {
   const parsed = validateCurrentDeliveryManifest(ctx.primary?.content);
   if (!parsed.valid || work?.outputs?.kind !== "package") return { tools: [], files: [], delivery: null };
   const output = work.outputs;
-  const files = [{ name: output.handoff.name, bytes: output.handoff.bytes, sha256: output.handoff.digest }];
-  for (const item of Object.values(parsed.value.outputs)) {
-   files.push({ name: item.master.artifactId, bytes: item.master.byteCount, sha256: item.master.digest });
-   for (const file of item.kind === "picture" ? [item.captions] : [item.transcript, item.chapters]) if (file) files.push({ name: file.name, bytes: file.byteCount, sha256: file.digest });
-  }
+  const files = studioDeliveryManifestFiles(ctx.primary?.content);
   return { tools: [{ lead: "OTIO check", value: "The timeline opens and every clip's media is found.", tool: "Checked with the studio's timeline archive check", status: "passed", detail: { command: null, input: [`handoff of delivery-manifest revision ${output.manifest.revision}`], sha256: output.handoff.digest, values: { tracks: output.handoff.tracks, clips: output.handoff.clips, media: output.handoff.media }, ran: work.finishedAt, ranWhen: null, note: null, record: { instrument: "timeline-archive", check: null, planRevision: null, notRequiredFor: null } } }], files, delivery: null };
  },
 };

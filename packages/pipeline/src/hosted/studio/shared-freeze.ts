@@ -107,7 +107,7 @@ export async function currentStudioSharedFreezeFrom(reader: Pick<StateTransactio
     // readStudioPolicy only uses get; no effective-layer lookup is made here.
     const policy = await readStudioPolicy(reader as StateDatabase, address);
     const artifacts: StudioArtifactSnapshot[] = [];
-    for (const type of ["delivery-manifest", "master"] as const) {
+    for (const type of ["delivery-manifest", "master", "master-spec", "deliverables", "edit-decision", "finished-cut", "program-mix", "captions", "script"] as const) {
       const index = await reader.get<StudioArtifactIndex>(studioArtifactIndexPath(address.accountId, address.productionId, type));
       if (index === null) continue;
       if (index.format !== STUDIO_ARTIFACT_INDEX_FORMAT || index.type !== type) throw new StateValueIntegrityError("invalid artifact index");

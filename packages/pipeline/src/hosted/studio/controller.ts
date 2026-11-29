@@ -79,6 +79,7 @@ import { readStudioPolicy } from "./production.ts";
 import { loadStudioReviewState, openStudioReviewVersion, readStudioReviewChallenge, reviewTargetsOf, studioHumanAuthority, studioLiveFenceOf, studioReviewSequence, studioRoundArtifactDigest, type StudioHumanAuthority, type StudioLiveReview, type StudioReviewBinding, type StudioReviewState, type StudioRoundItem } from "./review.ts";
 import { readStudioReviewVersion } from "./review-records.ts";
 import { studioStageRequiresRenderedGateInputs } from "./rendered-gate-inputs.ts";
+import { studioPackageCheckPassed } from "./delivery/package-check.ts";
 import {
  PLAN_ARTIFACT,
  StudioControllerRefused,
@@ -1116,8 +1117,13 @@ export async function openStudioPackageReview(db: StateDatabase, address: Studio
  if (unit === undefined) throw new StudioControllerRefused("the release waits for the package check", ["the deliver unit does not exist"]);
  const packageWaiting = unit.waiting["package"];
  if (packageWaiting !== undefined) throw new StudioControllerRefused("the release waits for the package check", [`package ${packageWaiting}`]);
+ if (!studioPackageCheckPassed(view)) throw new StudioControllerRefused("the release waits for the package check", ["the current package check has not passed"]);
+ const checkedDecision = studioDecisionBinding(view.state, "package", { kind: "production" });
  const decision = studioDecisionBinding(state, "package", { kind: "production" });
  if (!decision.ok) throw new StudioControllerRefused("the release is not bound", decision.reasons);
+ if (!checkedDecision.ok || studioDigest(checkedDecision.binding) !== studioDigest(decision.binding)) {
+  throw new StudioControllerRefused("the release waits for the package check", ["the package changed while opening the review"]);
+ }
  return openStudioReviewVersion(db, address, { stage: "package", subject: { kind: "production" }, binding: decision.binding, ...openingOf(input, production), artifactFence, reviewSequence }, { ...options, expectedEpoch: fenced.epoch });
 }
 

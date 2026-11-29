@@ -93,7 +93,7 @@ export async function advanceStudioDeliveryWork(rt: StudioRuntime, address: Stud
   if (act.kind === "request" || (act.kind === "again" && act.stageId === "archive")) throw new Error("delivery export is not built here");
   const production = await rt.db.get<Production>(hostedProductionPath(address.accountId, address.productionId));
   if (!production || isImportedState(production.state) || !isStudioState(production.state)) return [];
-  await assertStudioWorkActive(rt.db, address, options.expectedEpoch);
+  const epoch = (await assertStudioWorkActive(rt.db, address, options.expectedEpoch)).epoch;
   const candidates = await Promise.all([(options.starts?.masters ?? studioMastersStart)(rt, address), (options.starts?.package ?? studioPackageStart)(rt, address)]);
   const queued: string[] = [];
   for (const [index, kind] of (["masters", "package"] as const).entries()) {
@@ -102,11 +102,14 @@ export async function advanceStudioDeliveryWork(rt: StudioRuntime, address: Stud
     const now = (rt.clock ?? Date.now)();
     const stamp = new Date(now).toISOString();
     const result = await rt.db.transaction(async (tx) => {
-      await assertStudioWorkActive(tx, address, options.expectedEpoch);
+      await assertStudioWorkActive(tx, address, epoch);
       const head = await readHead(tx, address);
       const previous = head.latest[kind] ? await readRecord(tx, address, head.latest[kind]!) : null;
       let attempt = 1;
-      if (previous?.inputDigest === candidate.inputDigest) {
+      if (previous?.inputDigest === candidate.inputDigest && previous.state === "finished") {
+        if (kind === "masters") return { id: previous.workId, start: false, queued: false };
+        attempt = previous.attempt + 1;
+      } else if (previous?.inputDigest === candidate.inputDigest && (previous.epoch ?? null) === epoch) {
         if (previous.state === "queued" || previous.state === "running") {
           const restart = previous.state === "queued" ? now - Date.parse(previous.updatedAt) > RESTART_MS : !previous.lease || Date.parse(previous.lease.until) <= now;
           if (restart) {
@@ -115,16 +118,15 @@ export async function advanceStudioDeliveryWork(rt: StudioRuntime, address: Stud
           }
           return { id: previous.workId, start: restart, queued: false };
         }
-        if (previous.state === "finished") return { id: previous.workId, start: false, queued: false };
         if (act.kind !== "again" || (kind === "masters" ? act.stageId !== "master-spec" : act.stageId !== "package")) return { id: previous.workId, start: false, queued: false };
         attempt = previous.attempt + 1;
       }
-      const id = deliveryWorkId(address.productionId, kind, candidate.inputDigest, attempt);
+      const id = deliveryWorkId(address.productionId, kind, candidate.inputDigest, attempt, epoch);
       const existing = await readRecord(tx, address, id);
       if (existing) return { id, start: false, queued: false };
       const value = checked({ schemaVersion: 1, format: "studio-delivery-work-v1", workId: id, productionId: address.productionId, kind,
         startedBy: { kind: act.kind === "state" ? "version" : act.kind, id: actId(act), at: stamp, person: act.person ?? null }, attempt,
-        inputDigest: candidate.inputDigest, state: "queued", lease: null, runner: null, outputs: null, failure: null, queuedAt: stamp, updatedAt: stamp, finishedAt: null });
+        inputDigest: candidate.inputDigest, epoch, state: "queued", lease: null, runner: null, outputs: null, failure: null, queuedAt: stamp, updatedAt: stamp, finishedAt: null });
       tx.create(recordPath(address, id), value);
       tx.set(headPath(address), deliveryWorkHeadSchema.parse({ ...head, workIds: [...head.workIds, id], latest: { ...head.latest, [kind]: id } }));
       return { id, start: true, queued: true };
@@ -133,6 +135,7 @@ export async function advanceStudioDeliveryWork(rt: StudioRuntime, address: Stud
     if (result.start) {
       const launchAccepted = rt.delivery ? await rt.delivery.jobs.start({ ...address, workId: result.id }) : false;
       await rt.db.transaction(async (tx) => {
+        await assertStudioWorkActive(tx, address, epoch);
         const current = await readRecord(tx, address, result.id);
         if (current?.state === "queued" && current.updatedAt === stamp) {
           tx.set(recordPath(address, result.id), checked({ ...current, launchAccepted }));
@@ -151,7 +154,15 @@ export async function runStudioDeliveryWork(rt: StudioRuntime, address: StudioAd
     if (!record) throw new Error("delivery work not found");
     if (record.kind === "export") throw new Error("delivery export is not built here");
     if (record.state !== "queued" && (record.state !== "running" || (record.lease && Date.parse(record.lease.until) > now()))) return { record, claimed: false };
-    epoch = (await assertStudioWorkActive(tx, address)).epoch;
+    epoch = record.epoch ?? null;
+    try {
+      await assertStudioWorkActive(tx, address, epoch);
+    } catch (error) {
+      if (!(error instanceof StudioWorkStopped) || error.fence.state !== "active") throw error;
+      const superseded = checked({ ...record, state: "superseded" });
+      tx.set(recordPath(address, workId), superseded);
+      return { record: superseded, claimed: false };
+    }
     const stamp = now();
     const running = checked({ ...record, state: "running", runner: options.runner, lease: { owner: "studio-delivery", claimId, until: new Date(stamp + LEASE_MS).toISOString() }, updatedAt: new Date(stamp).toISOString() });
     tx.set(recordPath(address, workId), running);

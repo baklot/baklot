@@ -8,6 +8,7 @@ import type { MasterOutcome } from "../../../bridge/src/inspection/master-contra
 import type { ArtifactDigest } from "../../../core/src/domain.ts";
 import type { DeliveryFailureCode } from "../../../core/src/studio/delivery-work.ts";
 import { assertStudioMasterOutcome } from "../../src/hosted/studio/delivery/master-check.ts";
+import { masterSpecConstraint } from "../../src/hosted/studio/delivery/master-spec-constraints.ts";
 
 const cues = [
   { cueId: "line-two", fromFrame: 30, toFrame: 48, text: "Second" },
@@ -56,6 +57,14 @@ describe("master output guards", () => {
     catch (error) { expect(error).toBeInstanceOf(StudioDeliveryFailure); expect((error as StudioDeliveryFailure).code).toBe(code); expect((error as StudioDeliveryFailure).deliverableId).toBe("16x9"); }
   }
   test("accepts a measured conforming master", () => { expect(() => assertStudioMasterOutcome(spec, outcome, 100)).not.toThrow(); });
+  test("checks each picture deliverable constraint and kind", () => {
+    const picture = { kind: "picture" as const, aspect: "16:9" as const, resolution: { width: 1920, height: 1080 }, fps: 24 };
+    expect(masterSpecConstraint(spec, picture)).toBeNull();
+    expect(masterSpecConstraint({ ...spec, raster: { width: 1280, height: 800 } }, picture)).toBe("aspect_differs");
+    expect(masterSpecConstraint({ ...spec, raster: { width: 3840, height: 2160 } }, picture)).toBe("cannot_upscale");
+    expect(masterSpecConstraint({ ...spec, fps: 30 }, picture)).toBe("rate_differs");
+    expect(masterSpecConstraint(spec, { kind: "sound", mixTarget: "stereo" })).toBe("format_differs");
+  });
   test("rejects upscaling", () => { rejected({ ...outcome, probe: { ...source, width: 1280, height: 720 } }, "cannot_upscale"); });
   test("rejects source true peak after gain", () => { rejected({ ...outcome, loudness: { ...outcome.loudness, truePeakDbfs: -2 } }, "true_peak"); });
   test("rejects wrong output loudness", () => { rejected({ ...outcome, output: { ...outcome.output, loudness: { ...outcome.output.loudness, integratedLufs: -20 } } }, "loudness"); });

@@ -10,6 +10,7 @@ import { isStudioMediaAnchor } from "./anchors.ts";
 import { loadStudioArtifacts, readStudioArtifact } from "./artifact-store.ts";
 import { readStudioCommission } from "./commission-store.ts";
 import { studioDigest, studioReviewHeadPath, type StudioRuntime } from "./contract.ts";
+import { studioDeliveryManifestFiles } from "./delivery/manifest-files.ts";
 import { studioMediaUrl } from "./media-store.ts";
 import { studioReviewMediaFor, studioReviewMediaFrom, studioViewingDigests, type StudioReviewMediaRead } from "./review-media.ts";
 import { studioReviewTargetUrl } from "./review-timeline.ts";
@@ -32,7 +33,7 @@ import type { StudioReads } from "./views.ts";
 
 export type StudioOwnerAgentGrants = (ownerAccountId: string) => Promise<StudioReads["agentGrants"]>;
 
-const APPROVER_STAGES: readonly StageId[] = ["storyboard", "sources", "shot-review", "cut-review", "release"];
+const APPROVER_STAGES: readonly StageId[] = ["storyboard", "sources", "shot-review", "cut-review", "package", "release"];
 const SCREENER_STAGES: readonly StageId[] = ["screening"];
 
 function matches(pattern: string, artifactId: string): boolean {
@@ -171,10 +172,13 @@ export function scopedStudioTimelineOptions(rt: StudioRuntime, access: StudioAcc
     ...options, allowTimelineSource: async (stageId, version) => {
       const allowed = await rt.db.transaction(async (tx) => {
         await assertStudioAccessCurrent(tx, access);
-        const [state, media] = await Promise.all([
+        const [state, media, manifest] = await Promise.all([
           loadStudioReviewState(tx, access.address), studioReviewMediaFrom(tx, access.address, stageId, version),
+          viewer.role === "approver" && stageId === "package"
+            ? readStudioArtifact({ get: tx.get.bind(tx), transaction: (body) => body(tx), listActions: async () => { throw new Error("actions are not read by scoped media"); } }, { ...access.address, artifactId: "delivery-manifest" }) : Promise.resolve(null),
         ]);
-        return media !== null && studioReviewMediaEligible(state, viewer.role, access.person.accountId, studioViewingDigests(media));
+        const direct = manifest !== null && manifest.revision.revision === version && studioDeliveryManifestFiles(manifest.content).length > 0;
+        return media !== null && (direct || studioReviewMediaEligible(state, viewer.role, access.person.accountId, studioViewingDigests(media)));
       });
       return allowed && (options.allowTimelineSource === undefined || await options.allowTimelineSource(stageId, version));
     }
@@ -227,6 +231,8 @@ export interface StudioMemberProjectionInput {
   readonly audioPlanMade?: StudioStageMade;
   /** Producer-built per-artifact results, never request data or a combined owner projection. */
   readonly patternDocuments?: readonly StudioMemberPatternDocument[];
+  /** Files computed from the currently bound, validated handoff manifest. */
+  readonly deliveryFiles?: StudioStageView["files"];
   readonly versionAuthors: ReadonlyMap<number, Principal>;
   readonly callActor: Principal | null;
   /** The handler's view of this call for the authenticated member, or null when no handler exists. */
@@ -688,7 +694,7 @@ export function scopeStudioStageView(input: StudioMemberProjectionInput): Studio
     }),
     share: null, change: null, notes,
     tools: restricted || soundPlan ? [] : stage.tools, agents: restricted || soundPlan ? [] : memberAgentReads(input), empty: stage.empty, detailsNote: stage.detailsNote,
-    versions, inputs, feeds: [], cost: [], files: [], next: nextVisible(registry, id, visible),
+    versions, inputs, feeds: [], cost: [], files: access.viewer.role === "approver" && (id === "package" || id === "release") ? [...(input.deliveryFiles ?? [])] : [], next: nextVisible(registry, id, visible),
   };
   return {
     ...result, viewDigest: studioMemberViewDigest(result, {
@@ -913,7 +919,12 @@ async function memberStage(rt: StudioRuntime, access: StudioAccess & { readonly 
     definition.decision !== null && module.decision !== undefined
       ? module.decision.view(rt, address, access.person, options.reads) : Promise.resolve(null),
   ]);
-  const shown = shownFor(registry, access, review, scope.medium);
+  const manifest = access.viewer.role === "approver" && (stageId === "package" || stageId === "release")
+    ? await readStudioArtifact(rt.db, { ...address, artifactId: "delivery-manifest" }) : null;
+  const deliveryFiles = manifest === null ? [] : studioDeliveryManifestFiles(manifest.content);
+  const directManifest = manifest !== null && deliveryFiles.length > 0
+    ? { artifactId: "delivery-manifest", revision: manifest.revision.revision, digest: manifest.revision.digest } : null;
+  const shown = [...shownFor(registry, access, review, scope.medium), ...(directManifest === null ? [] : [directManifest])];
   const visible = studioVisibleStages(registry, access.viewer, shown, scope.medium);
   if (!visible.has(stageId)) throw new StudioAccessRefused();
   const [records, calls] = await Promise.all([
@@ -969,7 +980,8 @@ async function memberStage(rt: StudioRuntime, access: StudioAccess & { readonly 
         versions: media.flatMap((item) => {
           if (item === null) return [];
           const digests = studioViewingDigests(item);
-          const eligible = studioReviewMediaEligible(review, access.viewer.role, access.person.accountId, digests);
+          const eligible = (sourceStage === "package" && directManifest !== null && item.record.version === directManifest.revision)
+            || studioReviewMediaEligible(review, access.viewer.role, access.person.accountId, digests);
           return [{ version: item.record.version, recordId: item.record.id, digests, eligible }];
         })
       };
@@ -1005,7 +1017,7 @@ async function memberStage(rt: StudioRuntime, access: StudioAccess & { readonly 
   const audioPlanDocuments = scope.medium === "audio" && stageId === "shot-plan" && access.viewer.role === "approver" && memberDecision?.ready === true
     ? studioShownDocuments("plan", await loadStudioArtifacts(rt.db, address)) : shown;
   const view = scopeStudioStageView({
-    access, registry, stage, frame, binding, notes, playerSource, shown, patternDocuments, medium: scope.medium,
+    access, registry, stage, frame, binding, notes, playerSource, shown, patternDocuments, medium: scope.medium, deliveryFiles,
     ...(scope.medium === "audio" && stageId === "shot-plan" && access.viewer.role === "approver"
       ? { audioPlanMade: await studioShownAudioPlanMade(rt, address, binding, audioPlanDocuments) } : {}),
     versionAuthors, callActor, memberDecision, hasPasskey: options.hasPasskey,

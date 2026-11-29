@@ -6,6 +6,7 @@ import type { StudioRuntime } from "../../src/hosted/studio/contract.ts";
 import type { StudioDeliveryLease } from "../../src/hosted/studio/delivery/work.ts";
 import type { MastersOutputs } from "../../../core/src/studio/delivery-work.ts";
 import { advanceStudioDeliveryWork as advanceWork, runStudioDeliveryWork as runWork, readLatestStudioDeliveryWork, readStudioMasterWork, StudioDeliveryClaimLost, StudioDeliverySuperseded } from "../../src/hosted/studio/delivery/work.ts";
+import { STUDIO_RESUME_HOLD_FORMAT, studioResumeHoldPath, type StudioResumeHold } from "../../src/hosted/studio/resume-hold.ts";
 
 const address = { accountId: "account", productionId: "production" };
 const digest = `sha256:${"1".repeat(64)}`;
@@ -34,6 +35,18 @@ async function setup(launch: boolean | null = false) {
   return { db, rt, calls, advance: (ms: number) => { now += ms; } };
 }
 const act = { kind: "state", cause: "test" } as const;
+const holdId = "03f16684-cb07-4897-82d8-0dbba29f369c";
+const person = { kind: "person" as const, accountId: address.accountId };
+const held: StudioResumeHold = {
+  format: STUDIO_RESUME_HOLD_FORMAT, holdId, archivedAt: "2026-01-01T00:00:00.000Z", archivedBy: person,
+  source: { kind: "pause_act", id: "pause" }, state: "held",
+};
+const released: StudioResumeHold = {
+  ...held, state: "released", release: { previewDigest: digest, at: "2026-01-01T00:00:00.000Z", by: person }, wake: "done",
+};
+async function setHold(db: MemoryStateDatabase, hold: StudioResumeHold) {
+  await db.transaction(async (tx) => tx.set(studioResumeHoldPath(address), hold));
+}
 describe("delivery work", () => {
   test("replayed acts queue once and restart old queued work", async () => {
     const { rt, calls, advance } = await setup();
@@ -47,6 +60,50 @@ describe("delivery work", () => {
     expect(calls).toEqual([actionId, actionId]);
     const finished = await runStudioDeliveryWork(rt, address, actionId, { runner: "runner" });
     expect(finished.state).toBe("finished");
+  });
+  test("a queued job cannot claim the epoch after pause and resume", async () => {
+    const { rt, db } = await setup(true);
+    const [id] = await advanceStudioDeliveryWork(rt, address, act);
+    const before = await readLatestStudioDeliveryWork(db, address, "masters");
+    expect(before?.epoch).toBeNull();
+    await setHold(db, held);
+    await expect(runStudioDeliveryWork(rt, address, id!, { runner: "stale" })).rejects.toThrow("production_paused");
+    await setHold(db, released);
+    let executed = false;
+    run = async () => { executed = true; return { kind: "masters", masters: [] }; };
+    const stale = await runStudioDeliveryWork(rt, address, id!, { runner: "stale" });
+    expect(stale).toEqual({ ...before!, state: "superseded" });
+    expect(executed).toBe(false);
+    const [fresh] = await advanceStudioDeliveryWork(rt, address, act);
+    expect(fresh).toBeDefined();
+    expect(fresh).not.toBe(id);
+    expect((await readLatestStudioDeliveryWork(db, address, "masters"))?.epoch).toBe(holdId);
+    expect(await advanceStudioDeliveryWork(rt, address, act)).toEqual([]);
+    expect((await runStudioDeliveryWork(rt, address, fresh!, { runner: "fresh" })).state).toBe("finished");
+  });
+  test("advance after resume does not restart an old queued record", async () => {
+    const { rt, db, calls, advance } = await setup(true);
+    const [old] = await advanceStudioDeliveryWork(rt, address, act);
+    await setHold(db, held);
+    await setHold(db, released);
+    advance(60_001);
+    const [fresh] = await advanceStudioDeliveryWork(rt, address, act);
+    expect(fresh).toBeDefined();
+    expect(fresh).not.toBe(old);
+    expect(calls).toEqual([old!, fresh!]);
+    expect(await advanceStudioDeliveryWork(rt, address, act)).toEqual([]);
+  });
+  test("pause during dispatch refuses the launch acknowledgment", async () => {
+    const { rt, db } = await setup(true);
+    const duringDispatch = {
+      ...rt,
+      delivery: { ...rt.delivery!, jobs: { start: async () => { await setHold(db, held); return true; } } },
+    } as StudioRuntime;
+    await expect(advanceStudioDeliveryWork(duringDispatch, address, act)).rejects.toThrow("production_paused");
+    const record = await readLatestStudioDeliveryWork(db, address, "masters");
+    expect(record?.state).toBe("queued");
+    expect(record?.epoch).toBeNull();
+    expect(record?.launchAccepted).toBeUndefined();
   });
   test("launch outcome, not queue age, determines the queued status line", async () => {
     for (const launch of [true, false, null] as const) {

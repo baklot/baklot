@@ -2,13 +2,13 @@ import { digestBytes } from "../fingerprint.ts";
 import { z } from "zod";
 import { artifactIdSchema, artifactRefSchema, digestSchema, nonEmptyStringSchema, nonNegativeIntegerSchema, positiveIntegerSchema, principalSchema, productionIdSchema, timestampSchema } from "./common.ts";
 import { validateWithZod, type StudioValidationResult } from "./validation.ts";
-export const DELIVERY_WORK_SCHEMA_SHA256 = "e7cb7b479790118de9acd74751b5c2a72f59491b46edfe095537ef65d5fb3a50";
+export const DELIVERY_WORK_SCHEMA_SHA256 = "96ce0cd37ffffd440f7211138a2269e76b2aaae4304efbe79f9d7f710cee0a89";
 export const DELIVERY_FAILURE_CODES = ["program_missing", "spec_missing", "cannot_upscale", "aspect_differs", "rate_differs", "true_peak", "loudness", "loudness_range", "frames_differ", "format_differs", "worker_unavailable", "source_unreadable", "too_long", "produce_not_locked", "handoff_invalid", "handoff_too_large", "store_failed", "gate_unavailable", "export_too_large", "files_mismatch", "records_missing"] as const;
 export type DeliveryFailureCode = typeof DELIVERY_FAILURE_CODES[number];
 const workId = z.string().regex(/^dw_[0-9a-f]{64}$/);
 const kind = z.enum(["masters", "package", "export"]);
-export function deliveryWorkId(productionId: string, kind: "masters" | "package" | "export", inputDigest: string, attempt: number): string {
-  return `dw_${digestBytes(JSON.stringify([productionId, kind, inputDigest, attempt])).slice("sha256:".length)}`;
+export function deliveryWorkId(productionId: string, kind: "masters" | "package" | "export", inputDigest: string, attempt: number, epoch: string | null = null): string {
+  return `dw_${digestBytes(JSON.stringify([productionId, kind, inputDigest, attempt, epoch])).slice("sha256:".length)}`;
 }
 export const deliveryWorkHeadSchema = z.object({ format: z.literal("studio-delivery-work-head-v1"), workIds: z.array(workId).max(2000), latest: z.object({ masters: workId.nullable(), package: workId.nullable(), export: workId.nullable() }).strict() }).strict();
 export type DeliveryWorkHead = z.infer<typeof deliveryWorkHeadSchema>;
@@ -23,7 +23,7 @@ const exportOutputs = z.object({ kind: z.literal("export"), number: positiveInte
 export type MastersOutputs = z.infer<typeof masters>;
 export type PackageOutputs = z.infer<typeof packageOutputs>;
 export type ExportOutputs = z.infer<typeof exportOutputs>;
-export const deliveryWorkSchema = z.object({ schemaVersion: z.literal(1), format: z.literal("studio-delivery-work-v1"), workId, productionId: productionIdSchema, kind, startedBy: z.object({ kind: z.enum(["stage_call", "decision", "version", "request", "again"]), id: nonEmptyStringSchema, at: timestampSchema, person: principalSchema.nullable() }).strict(), attempt: positiveIntegerSchema, inputDigest: digestSchema, state: z.enum(["queued", "running", "finished", "failed", "superseded"]), launchAccepted: z.boolean().optional(), lease: z.object({ owner: z.literal("studio-delivery"), claimId: nonEmptyStringSchema, until: timestampSchema }).strict().nullable(), runner: nonEmptyStringSchema.nullable(), outputs: z.discriminatedUnion("kind", [masters, packageOutputs, exportOutputs]).nullable(), failure: z.object({ code: z.enum(DELIVERY_FAILURE_CODES), detail: z.string().min(1).max(500), deliverableId: nonEmptyStringSchema.nullable() }).strict().nullable(), queuedAt: timestampSchema, updatedAt: timestampSchema, finishedAt: timestampSchema.nullable() }).strict().superRefine((record, ctx) => {
+export const deliveryWorkSchema = z.object({ schemaVersion: z.literal(1), format: z.literal("studio-delivery-work-v1"), workId, productionId: productionIdSchema, kind, startedBy: z.object({ kind: z.enum(["stage_call", "decision", "version", "request", "again"]), id: nonEmptyStringSchema, at: timestampSchema, person: principalSchema.nullable() }).strict(), attempt: positiveIntegerSchema, inputDigest: digestSchema, epoch: z.string().nullable().optional(), state: z.enum(["queued", "running", "finished", "failed", "superseded"]), launchAccepted: z.boolean().optional(), lease: z.object({ owner: z.literal("studio-delivery"), claimId: nonEmptyStringSchema, until: timestampSchema }).strict().nullable(), runner: nonEmptyStringSchema.nullable(), outputs: z.discriminatedUnion("kind", [masters, packageOutputs, exportOutputs]).nullable(), failure: z.object({ code: z.enum(DELIVERY_FAILURE_CODES), detail: z.string().min(1).max(500), deliverableId: nonEmptyStringSchema.nullable() }).strict().nullable(), queuedAt: timestampSchema, updatedAt: timestampSchema, finishedAt: timestampSchema.nullable() }).strict().superRefine((record, ctx) => {
  if (record.outputs && record.outputs.kind !== record.kind) ctx.addIssue({ code: z.ZodIssueCode.custom, path: ["outputs"], message: "outputs kind must match work kind" });
  if (record.state === "finished" && (!record.outputs || record.failure)) ctx.addIssue({ code: z.ZodIssueCode.custom, path: ["outputs"], message: "finished work needs outputs and no failure" });
  if (record.state === "failed" && !record.failure) ctx.addIssue({ code: z.ZodIssueCode.custom, path: ["failure"], message: "failed work needs a failure" });

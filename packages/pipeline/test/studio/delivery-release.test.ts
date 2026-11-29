@@ -1,7 +1,7 @@
 import { beforeAll, afterAll, describe } from "bun:test";
 import { startStudioLocalStack, type StudioLocalStack } from "../../../../apps/studio/server/local-stack.ts";
 import { studioRuntimeOf } from "../../../../apps/studio/server/app.ts";
-import { seedDeliveryCut, acceptDeliveryFixtureStage, writeDeliveryFixturePrograms, writeDeliveryFixtureSpecifications } from "../../../../apps/studio/proof/fixtures/delivery-production.ts";
+import { seedDeliveryCut, acceptDeliveryFixtureStage, writeDeliveryFixturePrograms, writeDeliveryFixtureSpecifications, reviseDeliveryMasterSpec } from "../../../../apps/studio/proof/fixtures/delivery-production.ts";
 import { writeIdentity } from "../../../../apps/studio/server/identity.ts";
 import type { StudioGateRelease } from "../../../core/src/studio/gate-release.ts";
 import type { PreparedStudioDecision } from "../../src/hosted/studio/review.ts";
@@ -9,9 +9,11 @@ import { advanceFinalLock } from "../../src/hosted/studio/editorial/finishing-ad
 import { advanceStudioDeliveryWork, readLatestStudioDeliveryWork } from "../../src/hosted/studio/delivery/work.ts";
 import { studioPrepareStageDecision, studioRecordStageDecision, studioStageView, studioPinStageNote } from "../../src/hosted/studio/front-door.ts";
 import { loadStudioLayers } from "../../src/hosted/studio/effective.ts";
-import { readStudioLayerArtifact, sharedLayerTypes, studioLayerArtifactIndexPath, writeStudioLayerArtifacts } from "../../src/hosted/studio/scope-store.ts";
+import { readStudioLayerArtifact, sharedLayerTypes, studioLayerArtifactIndexPath, studioLayerArtifactPointerPath, writeStudioLayerArtifacts } from "../../src/hosted/studio/scope-store.ts";
 import { MemoryStateDatabase } from "../../src/hosted/memory-state.ts";
 import { studioSharedFreezePath } from "../../src/hosted/studio/shared-freeze-path.ts";
+import { readCurrentStudioSharedFreeze } from "../../src/hosted/studio/shared-freeze.ts";
+import { studioStageNotesHeadPath } from "../../src/hosted/studio/stage-calls.ts";
 import { readStudioRelease } from "../../src/hosted/studio/delivery/release.ts";
 import { ensureStudioSpeakerVoiceUse } from "../../src/hosted/studio/production-rights.ts";
 import { recordStudioRights, studioRightsHistoryPath, studioRightsPath } from "../../src/hosted/studio/rights-ledger.ts";
@@ -19,7 +21,7 @@ import { CUT_UNIT } from "../../src/hosted/studio/contract.ts";
 import { ACCOUNT, person, runGate } from "./fixtures/produce-flow.ts";
 import { passkeyResponse } from "./fixtures/greenlight-passkey.ts";
 import { loadStudioReviewState } from "../../src/hosted/studio/review.ts";
-import type { StateDatabase } from "../../src/hosted/production-state.ts";
+import type { Json, StateDatabase } from "../../src/hosted/production-state.ts";
 import type { StudioRuntime } from "../../src/hosted/studio/contract.ts";
 import type { RightsRecord } from "../../../core/src/studio/rights.ts";
 import { expect, test } from "bun:test";
@@ -35,6 +37,9 @@ import { ADDRESS, seedWorld } from "./fixtures/produce-flow.ts";
 import { f1Policy } from "./fixtures/synthetic-production.ts";
 import { STUDIO_GATE_RELEASE } from "../../src/hosted/studio/release-data.ts";
 import { testPasskeyVerifier } from "./fixtures/greenlight-passkey.ts";
+import { loadStudioRun, readStudioHead } from "../../src/hosted/studio/controller-core.ts";
+import { publishJsonValue } from "../../src/hosted/state-values.ts";
+import { studioHeadPath, studioProductionScope } from "../../src/hosted/studio/contract.ts";
 
 test("release module can be imported before the stage registry", () => {
  const module = new URL("../../src/hosted/studio/delivery/release.ts", import.meta.url).pathname;
@@ -199,6 +204,105 @@ describe("release authority against a ready production", () => {
   expect(await readStudioRelease(db, ADDRESS, release)).not.toBeNull();
   expect((await view(rt)).status.word).toBe("Accepted");
   await expect(prepare(rt)).rejects.toMatchObject({ code: "not_ready", message: "This version is already released." });
+ }, 240_000);
+
+ test("master format change immediately voids release and shared freeze", async () => {
+  const { db, rt } = fresh();
+  await record(rt, await prepare(rt));
+  expect(await readStudioRelease(db, ADDRESS, release)).not.toBeNull();
+  expect(await readCurrentStudioSharedFreeze(db, ADDRESS)).not.toBeNull();
+  await reviseDeliveryMasterSpec({ db, release } as Parameters<typeof reviseDeliveryMasterSpec>[0], "16x9", (content) => ({
+   ...(content as Record<string, Json>), captionFormat: "none",
+  }));
+  expect(await readStudioRelease(db, ADDRESS, release)).toBeNull();
+  expect(await readCurrentStudioSharedFreeze(db, ADDRESS)).toBeNull();
+  expect((await view(rt)).status.word).toBe("Out of date");
+  const destinations = await studioStageView(rt, ADDRESS, owner, "destinations", options());
+  expect(destinations.delivery?.release.current).toBe(false);
+ }, 240_000);
+
+ test("master format not accepted refuses preparation on a ready store", async () => {
+  const { db, rt } = fresh();
+  await reviseDeliveryMasterSpec({ db, release } as Parameters<typeof reviseDeliveryMasterSpec>[0], "16x9", (content) => ({
+   ...(content as Record<string, Json>), captionFormat: "none",
+  }));
+  const readiness = await studioReleaseReadiness(rt, ADDRESS, owner, options().reads);
+  expect(readiness.ready).toBe(false);
+  expect(readiness.why).toContain("the master format");
+  await expect(prepare(rt)).rejects.toMatchObject({ code: "not_ready", message: readiness.why });
+  expect(await decisions(db)).toEqual([]);
+  expect(await db.get(studioSharedFreezePath(ADDRESS))).toBeNull();
+ }, 240_000);
+
+ test("a failed package inspection refuses preparation on a ready store", async () => {
+  const { db, rt } = fresh();
+  const head = await readStudioHead(db, ADDRESS);
+  if (head === null) throw new Error("fixture has no run");
+  const run = await loadStudioRun(db, ADDRESS, head);
+  const evidence = run.evidence.map((item) => item.unitId === DELIVER_UNIT.id && item.gate === "package" && item.authority === "instrument"
+   ? { ...item, result: "fail" as const } : item);
+  if (!evidence.some((item) => item.unitId === DELIVER_UNIT.id && item.gate === "package" && item.result === "fail")) throw new Error("fixture has no package inspection");
+  const runRef = await publishJsonValue(db, studioProductionScope(ACCOUNT, ADDRESS.productionId), "studio-run", { ...run, evidence } as unknown as Json);
+  await db.transaction(async (tx) => tx.set(studioHeadPath(ACCOUNT, ADDRESS.productionId), { ...head, runRef }));
+  const readiness = await studioReleaseReadiness(rt, ADDRESS, owner, options().reads);
+  expect(readiness.ready).toBe(false);
+  await expect(prepare(rt)).rejects.toMatchObject({ code: "not_ready", message: readiness.why });
+  expect(await decisions(db)).toEqual([]);
+  expect(await db.get(studioSharedFreezePath(ADDRESS))).toBeNull();
+ }, 240_000);
+
+ test("a prerequisite note changing after readiness refuses the release transaction", async () => {
+  const { db, rt } = fresh();
+  const prepared = await prepare(rt);
+  let injected = false;
+  const wrapped: StateDatabase = {
+   listActions: db.listActions.bind(db), transaction: db.transaction.bind(db),
+   async get<T>(path: string): Promise<T | null> {
+    if (!injected && path === studioReviewChallengePath(ACCOUNT, ADDRESS.productionId, prepared.challengeId)
+     && new Error().stack?.includes("recordStudioRoundCall")) {
+     injected = true;
+     const qc = await studioStageView(rt, ADDRESS, owner, "qc", options());
+     await studioPinStageNote(rt, ADDRESS, { person: owner, stageId: "qc", viewDigest: qc.viewDigest, body: "Recheck the finish.", expectedEpoch: null }, options());
+    }
+    return db.get<T>(path);
+   },
+  };
+  await expect(record({ ...rt, db: wrapped }, prepared)).rejects.toMatchObject({ code: "view_changed" });
+  expect(injected).toBe(true);
+  expect(await db.get(studioStageNotesHeadPath(ADDRESS, "qc"))).not.toBeNull();
+  expect(await decisions(db)).toEqual([]);
+  expect(await db.get(studioReviewConsumedPath(ACCOUNT, ADDRESS.productionId, prepared.challengeId))).toBeNull();
+  expect(await db.get(studioSharedFreezePath(ADDRESS))).toBeNull();
+ }, 240_000);
+
+ test("a freeze pointer conflict in the decision transaction maps to view_changed", async () => {
+  const { db, rt } = fresh();
+  const project = (await loadStudioLayers(db, ADDRESS)).chain.find((item) => sharedLayerTypes(item.kind).includes("cast"));
+  if (!project) throw new Error("fixture has no project layer for cast");
+  const layer = { kind: "project" as const, projectId: project.projectId };
+  await writeStudioLayerArtifacts(db, ACCOUNT, [{ layer, artifactId: "cast", type: "cast", baseRevision: null,
+   content: { schemaVersion: 1, members: [{ role: "character", id: "freeze-pointer", name: "Shared", visualIdentity: "A person." }] }, author: owner, origin: "human_edit", summary: "Shared cast" }]);
+  const prepared = await prepare(rt);
+  let injected = false;
+  const wrapped: StateDatabase = {
+   get: db.get.bind(db), listActions: db.listActions.bind(db),
+   transaction: (body) => db.transaction((tx) => body({
+    ...tx,
+    async get<T>(path: string): Promise<T | null> {
+     if (!injected && path === studioLayerArtifactPointerPath(ACCOUNT, layer, "cast")
+      && new Error().stack?.includes("writeStudioSharedFreeze")) {
+      injected = true;
+      return null;
+     }
+     return tx.get<T>(path);
+    },
+   })),
+  };
+  await expect(record({ ...rt, db: wrapped }, prepared)).rejects.toMatchObject({ code: "view_changed", message: "the shared assets moved before the release was recorded" });
+  expect(injected).toBe(true);
+  expect(await decisions(db)).toEqual([]);
+  expect(await db.get(studioReviewConsumedPath(ACCOUNT, ADDRESS.productionId, prepared.challengeId))).toBeNull();
+  expect(await db.get(studioSharedFreezePath(ADDRESS))).toBeNull();
  }, 240_000);
 
  test("withdrawal after readiness but before decision transaction rolls back all authority", async () => {

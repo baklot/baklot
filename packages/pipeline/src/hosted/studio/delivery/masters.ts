@@ -22,6 +22,8 @@ import { studioPodcastChapters, studioSidecarFilename, studioWebVtt } from "./si
 import { StudioDeliveryClaimLost, StudioDeliveryFailure, StudioDeliverySuperseded, type StudioDeliveryLease } from "./work.ts";
 import { StudioWorkStopped } from "../resume-hold.ts";
 import { assertStudioMasterOutcome } from "./master-check.ts";
+import { masterSpecConstraint } from "./master-spec-constraints.ts";
+import { readLatestStudioDeliveryWork } from "./work.ts";
 
 const ref = (a: StudioArtifactSnapshot): ArtifactRef => ({ artifactId: a.artifactId, revision: a.revision, digest: a.digest });
 interface Inputs {
@@ -45,7 +47,6 @@ async function inputsOf(rt: StudioRuntime, address: StudioAddress, requireWork: 
     const parsed = validateMasterSpec(artifact?.content);
     if (!artifact || !parsed.valid || parsed.value.deliverableId !== id || !studioArtifactCurrency(graph, artifact.artifactId).current) return null;
     const output = deliverables.value.outputs[key]!;
-    if (parsed.value.kind !== output.kind) return null;
     const program = state.artifacts.get(output.kind === "picture" ? "finished-cut" : "program-mix");
     if (!program || !studioArtifactCurrency(graph, program.artifactId).current) return null;
     specs.push({ spec: parsed.value, artifact, program });
@@ -54,10 +55,13 @@ async function inputsOf(rt: StudioRuntime, address: StudioAddress, requireWork: 
   const head = await readStageCallsHead(rt.db, address, "master-spec");
   const call = stageCallState(await readStageCalls(rt.db, address, "master-spec", head), binding.digest);
   if (!call || call.call !== "accept" || call.actor.kind !== "person") return null;
-  if (requireWork && specs.every(({ spec }) => studioArtifactCurrency(graph, `master/${spec.deliverableId}`).current)) return null;
   const finished = state.artifacts.get("finished-cut"), mix = state.artifacts.get("program-mix");
   const digest = studioDigest({ finishedCut: finished ? ref(finished) : null, programMix: mix ? ref(mix) : null,
     specifications: specs.map(({ artifact }) => ref(artifact)), captions: ref(captions), script: ref(script) });
+  if (requireWork && specs.every(({ spec }) => studioArtifactCurrency(graph, `master/${spec.deliverableId}`).current)) {
+    const latest = await readLatestStudioDeliveryWork(rt.db, address, "masters");
+    if (latest?.state === "finished" && latest.inputDigest === digest && latest.outputs?.kind === "masters") return null;
+  }
   return { state, specs, captions, script, digest };
 }
 export async function studioMastersStart(rt: StudioRuntime, address: StudioAddress): Promise<{ inputDigest: string } | null> {
@@ -74,6 +78,11 @@ export async function runStudioMastersWork(rt: StudioRuntime, address: StudioAdd
   }
   const inputs = await inputsOf(rt, address, false);
   if (!inputs || inputs.digest !== record.inputDigest) throw new StudioDeliverySuperseded();
+  if (wanted.valid) for (const { spec } of inputs.specs) {
+    const output = wanted.value.outputs[`master/${spec.deliverableId}`] ?? wanted.value.outputs[spec.deliverableId];
+    const code = masterSpecConstraint(spec, output);
+    if (code) throw new StudioDeliveryFailure(code, `The master specification does not match the accepted deliverable: ${code}.`, spec.deliverableId);
+  }
   const captionDoc = validateCaptions(inputs.captions.content), scriptDoc = validateScript(inputs.script.content);
   const brief = validateBrief(inputs.state.artifacts.get("brief")?.content);
   const decision = inputs.state.artifacts.get("edit-decision");

@@ -1,6 +1,8 @@
 import { studioDigest, studioSubjectKey } from "../contract.ts";
 import type { StudioProductionView } from "../controller.ts";
 import { nowOf } from "../controller-core.ts";
+import { readStudioArtifact } from "../artifact-store.ts";
+import { studioDeliveryManifestFiles } from "../delivery/manifest-files.ts";
 import { releaseDecision } from "../delivery/release.ts";
 import { readStudioRightsHold } from "../production-rights.ts";
 import { studioRightsHoldDetail } from "../rights-ledger.ts";
@@ -52,7 +54,8 @@ async function details(ctx: StudioStageContext): Promise<StudioStageDetails> {
    record: { instrument: "rights-record", check: null, planRevision: null, notRequiredFor: null },
   },
  };
- return { tools: [gate, rights], files: [], delivery: null };
+ const manifest = await readStudioArtifact(ctx.rt.db, { ...ctx.address, artifactId: "delivery-manifest" });
+ return { tools: [gate, rights], files: studioDeliveryManifestFiles(manifest?.content), delivery: null };
 }
 
 /**

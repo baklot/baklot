@@ -46,6 +46,7 @@ export function studioDeliveryRoutes(rt: StudioRuntime): StudioRouteModule {
           if (!frame.phases.some((phase) => phase.stages.some((stage) => stage.id === "package"))) throw new HttpError(404, "not_found");
         }
         const manifest = await readStudioArtifact(rt.db, { ...access.address, artifactId: "delivery-manifest", revision: Number(revision) });
+        if (access.viewer.kind === "member" && manifest !== null && manifest.pointer.revision !== Number(revision)) throw new HttpError(404, "not_found");
         const checked = manifest?.content === null || manifest === null ? null : validateCurrentDeliveryManifest(manifest.content);
         if (checked === null || !checked.valid) throw new HttpError(404, "not_found");
         const stored = await rt.media.store.stat(access.address, checked.value.handoff.contentDigest);

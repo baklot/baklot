@@ -1,7 +1,7 @@
 import { StateConflict, type StateDatabase } from "../../production-state.ts";
-import { nowOf, type StudioAddress } from "../controller-core.ts";
+import { nowOf, type StudioAddress, type StudioReader } from "../controller-core.ts";
 import { openStudioPackageReview, readStudioProductionView } from "../controller.ts";
-import { DELIVER_UNIT, studioDigest, studioReviewConsumedPath, studioSubjectKey, type StudioPerson, type StudioRuntime } from "../contract.ts";
+import { studioDigest, studioReviewConsumedPath, studioSubjectKey, type StudioPerson, type StudioRuntime } from "../contract.ts";
 import { studioDecisionBinding } from "../graph.ts";
 import { readStudioRightsHold } from "../production-rights.ts";
 import { readStudioPlacement } from "../projects.ts";
@@ -12,13 +12,14 @@ import { HUMAN_CURRENCY_KEYS } from "../human-currency.ts";
 import { studioRightsHoldDetail } from "../rights-ledger.ts";
 import { prepareStudioRoundCall, recordStudioRoundCall, studioRoundView, type StudioRoundStage } from "../rounds.ts";
 import { prepareStudioSharedFreeze, writeStudioSharedFreeze } from "../shared-freeze.ts";
-import { loadStageBindingSource, StudioStageCallRefused, type StudioStageDecisionHandler } from "../stage-calls.ts";
+import { loadStageBindingSource, readStageCallsHead, readStageNotesHead, readStageSourceFence, StudioStageCallRefused, type StudioStageDecisionHandler, type StudioStageSourceFence } from "../stage-calls.ts";
 import { loadStudioStageRegistry } from "../stage-registry.ts";
 import { readStudioProductionFrame, type StageId, type StageStamp } from "../stage-view.ts";
 import type { StudioReads } from "../views.ts";
+import { studioPackageCheckPassed } from "./package-check.ts";
 
 /** The release is the package review: one version over the production, opened at the call. */
-export const RELEASE_ROUND: StudioRoundStage = { stageId: "release", humanStage: "package", subject: { kind: "production" }, open: openStudioPackageReview, opensAtCall: true };
+export const RELEASE_ROUND: StudioRoundStage = { stageId: "release", humanStage: "package", subject: { kind: "production" }, open: openStudioPackageReview, opensAtCall: true, reviewMedia: { stageId: "package", artifactId: "delivery-manifest" } };
 
 /** What the production must have before Release can be decided: the stages it depends on, then Master format. */
 const RELEASE_STAGE_NAMES: Readonly<Partial<Record<StageId, string>>> = { "cut-review": "picture lock", mix: "the mix", qc: "the final checks", package: "the handoff", "master-spec": "the master format" };
@@ -42,18 +43,7 @@ export async function studioReleaseReadiness(rt: StudioRuntime, address: StudioA
  if (hold !== null) return { ready: false, why: `${hold.use.subject}: ${studioRightsHoldDetail(hold)}`, stamps: stamped };
  if (await readStudioPlacement(rt.db, address) === null) return { ready: false, why: "This production is being moved into its project. Reload the page to see it.", stamps: stamped };
  const view = await readStudioProductionView(rt.db, address, reads.release);
- const unit = view.evaluation?.units.find((candidate) => candidate.unit.id === DELIVER_UNIT.id);
- const checks = (view.run?.evidence ?? []).filter((evidence) => {
-  if (evidence.unitId !== DELIVER_UNIT.id || evidence.gate !== "package" || evidence.authority !== "instrument" || evidence.decides === false || unit === undefined) return false;
-  const groups = unit.instrumentBindings["package"];
-  const aggregate = unit.bindings["package"];
-  const live = evidence.cost === undefined
-   ? groups?.judged === undefined && aggregate !== undefined && studioDigest(aggregate) === studioDigest(evidence.binding)
-    ? aggregate : groups?.judged === undefined ? unit.authorityBindings["package"]?.instrument : undefined
-   : groups?.[evidence.cost];
-  return live !== undefined && studioDigest(evidence.binding) === studioDigest(live);
- });
- if (checks.at(-1)?.result !== "pass") return { ready: false, why: "Release waits for the package check. See Measured by tools on the handoff.", stamps: stamped };
+ if (!studioPackageCheckPassed(view)) return { ready: false, why: "Release waits for the package check. See Measured by tools on the handoff.", stamps: stamped };
  return { ready: true, why: null, stamps: stamped };
 }
 
@@ -72,7 +62,7 @@ export interface StudioReleaseRead {
  */
 export async function readStudioRelease(db: StateDatabase, address: StudioAddress, release: StudioGateRelease = STUDIO_GATE_RELEASE): Promise<StudioReleaseRead | null> {
  const production = await (await loadStageBindingSource(db, address, release)).productionView();
- if (production.review.head === null) return null;
+ if (production.review.head === null || !studioPackageCheckPassed(production)) return null;
  const manifest = production.state.artifacts.get("delivery-manifest");
  if (manifest === undefined) return null;
  const key = studioSubjectKey("package", { kind: "production" });
@@ -92,6 +82,35 @@ const ALREADY_RELEASED = "This version is already released.";
 
 function assertReady(readiness: StudioReleaseReadiness): void {
  if (!readiness.ready) throw new StudioStageCallRefused("not_ready", readiness.why ?? "Release is not ready.", readiness.why ?? undefined);
+}
+
+const RELEASE_INPUTS = ["cut-review", "mix", "qc", "package", "master-spec"] as const;
+interface ReleaseFence {
+ readonly source: StudioStageSourceFence;
+ readonly heads: string;
+}
+function releaseSourceDigest(source: StudioStageSourceFence): string {
+ return studioDigest({ ...source, reviewSequence: null });
+}
+async function releaseHeads(reader: StudioReader, address: StudioAddress): Promise<string> {
+ return studioDigest(await Promise.all(RELEASE_INPUTS.map(async (id) => ({
+  id, calls: await readStageCallsHead(reader, address, id), notes: await readStageNotesHead(reader, address, id),
+ }))));
+}
+async function assertReleaseFence(reader: StudioReader, address: StudioAddress, fence: ReleaseFence): Promise<void> {
+ const source = await readStageSourceFence(reader, address, fence.source.series?.id ?? null);
+ if (releaseSourceDigest(source) !== releaseSourceDigest(fence.source) || await releaseHeads(reader, address) !== fence.heads)
+  throw new StudioStageCallRefused("view_changed", "The release prerequisites changed before the decision was recorded.");
+}
+function fencedReleaseRuntime(rt: StudioRuntime, address: StudioAddress, fence: ReleaseFence): StudioRuntime {
+ const db: StateDatabase = {
+  get: rt.db.get.bind(rt.db), listActions: rt.db.listActions.bind(rt.db),
+  transaction: (body) => rt.db.transaction(async (tx) => {
+   await assertReleaseFence(tx, address, fence);
+   return body(tx);
+  }),
+ };
+ return { ...rt, db };
 }
 
 export const releaseDecision: StudioStageDecisionHandler = {
@@ -128,15 +147,20 @@ export const releaseDecision: StudioStageDecisionHandler = {
   const reads: StudioReads = { release: rt.release ?? STUDIO_GATE_RELEASE, agentGrants: [] };
   const challenge = await readStudioReviewChallenge(rt.db, address, input.challengeId);
   const approving = challenge?.challenge.decision === "approve";
+  let fence: ReleaseFence | null = null;
   if (approving) {
-   // The rights cover and every prerequisite are read again at the moment of release, not only when the page was shown.
+   // Capture both sides of the readiness read so the transaction fences exactly what was accepted.
+   const source = (await loadStageBindingSource(rt.db, address, reads.release)).source;
+   const heads = await releaseHeads(rt.db, address);
    assertReady(await studioReleaseReadiness(rt, address, input.person, reads));
    if (await readStudioRelease(rt.db, address, reads.release) !== null) throw new StudioStageCallRefused("not_ready", ALREADY_RELEASED, ALREADY_RELEASED);
+   fence = { source, heads };
+   await assertReleaseFence(rt.db, address, fence);
   }
   const prepareWrites: StudioDecisionWritePreparation | undefined = options.prepareWrites;
   try {
    const prepared = approving ? await prepareStudioSharedFreeze(rt.db, address) : null;
-   return await recordStudioRoundCall(rt, address, RELEASE_ROUND, { person: input.person, challengeId: input.challengeId, response: input.response }, {
+   return await recordStudioRoundCall(fence === null ? rt : fencedReleaseRuntime(rt, address, fence), address, RELEASE_ROUND, { person: input.person, challengeId: input.challengeId, response: input.response }, {
     verifier: options.verifier, ...(prepareWrites === undefined ? {} : { prepareWrites }),
     ...(prepared === null ? {} : {
      alongside: async (tx, decisions) => {

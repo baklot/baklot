@@ -102,9 +102,13 @@ it("masters a lavfi picture and rejects enlargement", async () => {
   const sound = await client.master({ ...req, sourceDigest: mixInput.digest, master: { ...req.master, kind: "sound", container: "wav", codec: "pcm_s24le", width: null, height: null, fps: null, sampleRate: 44100, channels: 1 } }, store);
   expect(sound.output.facts.sampleRate).toBe(44100);
   expect(sound.output.facts.channels).toBe(1);
+  expect(sound.output.facts.sampleCount).toBe(132300);
   for (const [container, codec] of [["m4a", "aac"], ["mp3", "mp3"]] as const) {
    const encoded = await client.master({ ...req, sourceDigest: mixInput.digest, master: { ...req.master, kind: "sound", container, codec, width: null, height: null, fps: null, sampleRate: 44100, channels: 1 } }, store);
    expect(encoded.output.facts.audioCodec).toBe(codec);
+   expect(encoded.output.facts.sampleCount).not.toBeNull();
+   if (container === "mp3") expect(Math.abs(encoded.output.facts.sampleCount! - sound.output.facts.sampleCount!)).toBeLessThanOrEqual(1152);
+   else expect(encoded.output.facts.sampleCount).toBe(132300);
   }
   const silentPicture = join(dir, "silent.mp4");
   const makeSilent = spawnSync("ffmpeg", ["-v", "error", "-y", "-f", "lavfi", "-i", "color=black:s=320x180:r=30:d=1", "-an", "-c:v", "libx264", silentPicture]);
