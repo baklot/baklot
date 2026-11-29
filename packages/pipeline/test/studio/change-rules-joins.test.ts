@@ -19,7 +19,7 @@ describe("join change rules", () => {
  });
  for (const type of ["transition", "transition-intent"] as const) {
   test(`${type} requires neighbours in forward plan order`, () => {
-   const method = type === "transition" ? { method: "match", correspondence: "graphic" } : { method: "cut" };
+   const method = type === "transition" ? { method: "match", correspondence: "graphic" } : { method: "cut", frames: 0 };
    expect(check(type, { ...join("A", "B"), ...method })).toBeNull();
    for (const [from, to] of [["A", "C"], ["B", "A"], ["X", "A"]]) {
     const result = check(type, { ...join(from!, to!), ...method });
@@ -34,7 +34,8 @@ describe("join change rules", () => {
   expect(check("transition", { ...join("A", "B"), method: "match", correspondence: "graphic" })).toBeNull();
  });
  test("a generated bridge needs a prompt", () => {
-  expect(check("transition", { ...join("A", "B"), method: "generated_bridge" })?.code).toBe("out_of_scope");
+  // The mirror refuses it first (a generated bridge carries its prompt), before the rule reads the plan.
+  expect(check("transition", { ...join("A", "B"), method: "generated_bridge" })?.code).toBe("unsupported");
   expect(check("transition", { ...join("A", "B"), method: "generated_bridge", prompt: "Move between shots" })).toBeNull();
  });
  test("stitched segments follow plan order", () => {
@@ -47,7 +48,7 @@ describe("join change rules", () => {
  test("effects require a kind and positive frames", () => {
   const effect = { ...join("A", "B"), method: "effect", effect: { kind: "fade_black", parameters: {} } };
   expect(check("transition-intent", effect)).toBeNull();
-  expect(check("transition-intent", { ...effect, frames: 0 })?.code).toBe("out_of_scope");
+  expect(check("transition-intent", { ...effect, frames: 0 })?.code).toBe("unsupported");
   expect(check("transition-intent", { ...effect, effect: { parameters: {} } })?.code).toBe("unsupported");
  });
 });
