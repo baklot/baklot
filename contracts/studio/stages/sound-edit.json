@@ -16,14 +16,14 @@
     "patterns": [
       "sound-edit"
     ],
-    "primary": "sound-edit"
+    "primary": "edit-decision"
   },
   "maker": {
     "kind": "agent",
     "role": "sound-reviewer"
   },
   "readers": [
-    "sound-reviewer"
+    "mix"
   ],
   "change": null,
   "flow": {

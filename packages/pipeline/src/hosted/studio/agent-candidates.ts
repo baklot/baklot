@@ -18,9 +18,11 @@ import { agentWorkChallenge, agentWorkFinishedOrigin, assertAgentWorkFenceInTran
 import { studioProductionRevise } from "./production-revise.ts";
 import { prepareStudioArtifactRevision, prepareStudioArtifactWrite, StudioArtifactConflict, writePreparedStudioArtifactRevisions, type StudioArtifactWrite } from "./artifact-store.ts";
 import { applyOperations, studioAfterChange, studioStaleOf } from "./change.ts";
-import { studioDigest, studioProductionScope, type StudioPerson, type StudioRuntime } from "./contract.ts";
+import { isStudioEditorialStage, newStudioCallBudget, STUDIO_EDITORIAL_PRICE_LINE, studioCallBudgetId } from "./call-budget.ts";
+import { readAgentExecutor } from "./agent-executor.ts";
+import { studioDigest, studioProductionScope, type StudioBindingState, type StudioPerson, type StudioRuntime } from "./contract.ts";
 import { loadStudioBindingState } from "./controller.ts";
-import { studioArtifactInputDigest } from "./graph.ts";
+import { resolveStudioSelector, studioArtifactInputDigest } from "./graph.ts";
 import { STUDIO_STAGE_CALL_HEAD_FORMAT } from "./kind.ts";
 import { assertStudioWorkActive, readStudioWorkFence, StudioWorkStopped } from "./resume-hold.ts";
 import { deliverStudioJournalAct } from "./act-journal.ts";
@@ -30,6 +32,7 @@ import { assertStudioLayerRefusalsCurrent, prepareStudioLayerRefusals, type Stud
 import { answerStageNote, assertStageNotesCanAccept, assertStageNotesCanSendBack, loadStageBindingSource, noteStates, openNoteBodies, readStageBinding, readStageCalls, readStageCallsHead, readStageNotes, readStageNotesHead, readStageNoteSends, readStageSourceFence, studioStageCallPath, studioStageCallsHeadPath, studioStageNotesHeadPath, StudioStageCallRefused, type StudioNoteState, type StudioStageBinding, type StudioStageCallsHead, type StudioStageNotesHead, type StudioStageNoteRecord, type StudioStageSourceFence } from "./stage-calls.ts";
 import { loadStudioStageRegistry } from "./stage-registry.ts";
 import { readStudioReviewChallenge, type StudioDecisionWritePreparation } from "./review.ts";
+import { STUDIO_STAGE_MODULES } from "./stages/index.ts";
 
 export interface StudioAgentCompletionInput {
   readonly output: StudioAgentOutput;
@@ -216,6 +219,8 @@ export async function completeAgentCandidate(rt: StudioRuntime, address: StudioA
     staged.flush();
     return journalToken;
   });
+  try { await STUDIO_STAGE_MODULES[work.stageId].candidateRecorded?.(rt, address, { candidateId, expectedEpoch: input.lease.workEpoch ?? null }); }
+  catch (error) { console.error("Candidate render continuation failed", error instanceof Error ? error.name : typeof error); }
   try { await deliverStudioJournalAct(rt, address, token, input.lease.workEpoch ?? null); }
   catch (error) { console.error("Agent result continuation failed", error instanceof Error ? error.name : typeof error); }
   // A request to make something again goes to the production, which checks it against what the stage makes and wakes the driver with it.
@@ -233,6 +238,7 @@ export interface StudioCandidateView {
   readonly decisionDigest: string;
   readonly targetDigest: string;
   readonly notes: readonly StudioNoteState[];
+  readonly unresolvedWorkNotes: boolean;
 }
 
 interface CandidateViewState {
@@ -299,7 +305,7 @@ async function candidateViewState(rt: StudioRuntime, address: StudioAddress, can
     get: async <T>(path: string): Promise<T | null> => {
       if (work.from !== null && path === agentCandidateHeadPath(address, work.stageId)) return { schemaVersion: 1, format: STUDIO_AGENT_CANDIDATE_HEAD_FORMAT, candidateId: work.from.candidateId } as T;
       if (work.notesStageId !== null && path === studioStageNotesHeadPath(address, work.notesStageId) && notesSourceHead !== null) {
-        return { ...notesSourceHead, notes: notesSourceHead.notes.map((entry) => work.noteIds.includes(entry.id) ? { ...entry, answer: false } : entry) } as T;
+        return { ...notesSourceHead, notes: notesSourceHead.notes.map((entry) => work.noteIds.includes(entry.id) ? { ...entry, answer: false, withdrawal: false } : entry) } as T;
       }
       return db.get<T>(path);
     },
@@ -350,6 +356,10 @@ export async function readStudioAgentCandidateView(rt: StudioRuntime, address: S
   const { viewDigest, source, ...material } = state;
   return {
     candidate: state.candidate, viewDigest, targetDigest: studioCandidateTargetDigest(state.candidate), notes: state.notes,
+    unresolvedWorkNotes: state.work.kind === "revise" && state.work.noteIds.some((id) => {
+      const record = state.notesSourceRecords.find((item) => item.note.id === id);
+      return !record || (record.answer === null && record.withdrawal === null);
+    }),
     decisionDigest: studioDigest({ ...material, source: { ...source, reviewSequence: null } })
   };
 }
@@ -370,7 +380,42 @@ export async function prepareStudioCandidateNoteTarget(rt: StudioRuntime, addres
   };
 }
 
-type CandidateActInput = { readonly person: StudioPerson; readonly candidateId: string; readonly viewDigest: string; readonly ports?: StudioAgentWorkPorts; readonly expectedEpoch?: string | null };
+type CandidateActInput = { readonly person: StudioPerson; readonly candidateId: string; readonly viewDigest: string; readonly ports?: StudioAgentWorkPorts; readonly expectedEpoch?: string | null; readonly ceilingMicros?: number | null; readonly guard?: (reader: StudioReader) => Promise<void> };
+
+/** Bind a candidate's whole document set against one evaluated input snapshot. */
+export function bindCandidateInputDigests(bindingState: StudioBindingState, writes: readonly StudioArtifactWrite[]): StudioArtifactWrite[] {
+  const after = studioAfterChange(bindingState, writes.map((write) => ({
+    artifactId: write.artifactId, type: write.type, revision: (write.baseRevision ?? 0) + 1,
+    digest: studioDigest(write.content), content: write.content, inputDigest: null,
+  })));
+  return writes.map((write) => {
+    const inputBinding = studioArtifactInputDigest(after, write.artifactId);
+    if (!inputBinding.ok) throw new StudioStageCallRefused("not_ready", `the candidate's graph inputs are unavailable: ${inputBinding.reasons.join("; ")}`,
+      "The inputs for this candidate are not ready.");
+    if (write.artifactId === "mix" || write.artifactId === "titles") {
+      const locked = resolveStudioSelector(after, "edit-decision@locked", {});
+      const entry = "unavailable" in locked ? undefined : locked.entries[0];
+      const edit = entry === undefined ? undefined : after.artifacts.get(entry.id);
+      if (edit === undefined || entry?.digest !== edit.digest) throw new StudioStageCallRefused("not_ready", "the locked edit revision is unavailable");
+      return { ...write, inputDigest: inputBinding.digest, inputs: [{ artifactId: edit.artifactId, revision: edit.revision, digest: edit.digest }] };
+    }
+    return { ...write, inputDigest: inputBinding.digest };
+  });
+}
+
+/** Revision work carries the sent notes, even when they belong to a different stage. */
+function assertRevisionNotesResolved(work: StudioAgentWorkRecord, records: readonly StudioStageNoteRecord[]): void {
+  if (work.kind !== "revise") return;
+  if (work.noteIds.some((id) => {
+    const record = records.find((item) => item.note.id === id);
+    return !record || (record.answer === null && record.withdrawal === null);
+  })) throw new StudioStageCallRefused("notes_open", "Each open note needs an answer, or withdraw it, before you accept.");
+}
+
+async function assertRevisionNotesResolvedIn(reader: StudioReader, address: StudioAddress, work: StudioAgentWorkRecord): Promise<void> {
+  const records = work.notesStageId === null ? [] : await readStageNotes(reader, address, work.notesStageId);
+  assertRevisionNotesResolved(work, records);
+}
 
 async function prepareCandidateAcceptance(rt: StudioRuntime, address: StudioAddress, input: CandidateActInput) {
   requirePerson(address, input.person);
@@ -378,8 +423,11 @@ async function prepareCandidateAcceptance(rt: StudioRuntime, address: StudioAddr
   await assertStudioWorkActive(rt.db, address, state.workEpoch);
   if (state.viewDigest !== input.viewDigest) throw new StudioStageCallRefused("view_changed", "the candidate view moved");
   assertStageNotesCanAccept(state.notes);
+  assertRevisionNotesResolved(state.work, state.notesSourceRecords);
   if (state.candidate.kind !== "made") throw new StudioStageCallRefused("not_ready", "a generation request is not a document to accept");
-  const bindingState = await loadStudioBindingState(rt.db, address, rt.release ?? null);
+  const source = await loadStageBindingSource(rt.db, address, rt.release);
+  if (studioDigest(source.source) !== studioDigest(state.source)) throw new StudioStageCallRefused("view_changed", "the candidate's inputs moved");
+  const bindingState = (await source.productionView()).state;
   const writes: StudioArtifactWrite[] = [];
   for (const doc of state.candidate.documents) {
     if (bindingState.layers?.sources.get(doc.artifactId)?.some((source) => source.layer.kind === "project")) {
@@ -394,14 +442,7 @@ async function prepareCandidateAcceptance(rt: StudioRuntime, address: StudioAddr
       summary: state.candidate.expectedEffects[0] ?? "Agent proposal accepted",
     });
   }
-  const after = studioAfterChange(bindingState, writes.map((write) => ({
-    artifactId: write.artifactId, type: write.type, revision: (write.baseRevision ?? 0) + 1,
-    digest: studioDigest(write.content), content: write.content, inputDigest: null,
-  })));
-  const boundWrites = writes.map((write) => {
-    const inputBinding = studioArtifactInputDigest(after, write.artifactId);
-    return inputBinding.ok ? { ...write, inputDigest: inputBinding.digest } : write;
-  });
+  const boundWrites = bindCandidateInputDigests(bindingState, writes);
   const layerWrites: StudioLayerWrite[] = boundWrites.map(({ accountId: _accountId, productionId, ...write }) => ({
     ...write, content: write.content!, layer: { kind: "production" as const, productionId },
   }));
@@ -420,13 +461,22 @@ export async function acceptStudioAgentCandidate(rt: StudioRuntime, address: Stu
     committed = await rt.db.transaction(async (raw) => {
       const staged = bufferedTransaction(raw); const tx = staged.tx;
       await assertCandidateFence(tx, address, state);
+      await input.guard?.(tx);
+      await assertRevisionNotesResolvedIn(tx, address, state.work);
       const preparedRevisions = await Promise.all(published.map((item) => prepareStudioArtifactRevision(tx, item, new Date((rt.clock ?? Date.now)()).toISOString(), state.workEpoch)));
       await assertStudioLayerRefusalsCurrent(tx, layerFence);
       const first = preparedRevisions[0]?.record;
       if (first === undefined) throw new StateConflict("candidate acceptance returned no revisions");
       const journal = await prepareStudioActJournal(tx, address, (rt.clock ?? Date.now)(), state.workEpoch);
       const token = journal.append({ kind: "version", stageId: state.candidate.stageId, artifactId: first.artifactId, revision: first.revision });
-      writePreparedStudioArtifactRevisions(tx, preparedRevisions, [{ path: agentCandidatePath(address, state.candidate.candidateId), value: { ...state.candidate, state: "accepted" }, create: false }], journal.mutationDocuments());
+      const editorial = ["cut", "sound-edit", "picture", "mix", "titles-captions"].includes(state.candidate.stageId);
+      const callId = `call_${studioDigest({ stageId: state.candidate.stageId, candidateId: state.candidate.candidateId }).slice(7, 39)}`;
+      const budget = editorial && typeof input.ceilingMicros === "number" ? newStudioCallBudget(address, studioCallBudgetId("stage_call", callId), input.ceilingMicros) : null;
+      if (budget && await tx.get(budget.path) !== null) throw new StateConflict("candidate call budget already exists");
+      writePreparedStudioArtifactRevisions(tx, preparedRevisions, [
+        { path: agentCandidatePath(address, state.candidate.candidateId), value: { ...state.candidate, state: "accepted" }, create: false },
+        ...(budget === null ? [] : [{ path: budget.path, value: budget.value, create: true }]),
+      ], journal.mutationDocuments());
       journal.write();
       staged.flush();
       return { revisions: preparedRevisions.map((item) => item.record), token };
@@ -454,6 +504,7 @@ export async function prepareStudioAgentCandidateAccept(rt: StudioRuntime, addre
       throw new StudioStageCallRefused("view_changed", "the decision was prepared for a different candidate");
     }
     await assertCandidateFence(reader, address, state);
+    await assertRevisionNotesResolvedIn(reader, address, state.work);
     const writes: { path: string; value: Json; create: boolean }[] = [];
     const tx: StateTransaction = {
       get: reader.get.bind(reader),
@@ -524,12 +575,19 @@ export async function sendBackStudioAgentCandidate(rt: StudioRuntime, address: S
   if (!checked.valid) throw new StateConflict("invalid candidate stage call");
   const token = await rt.db.transaction(async (tx) => {
     await assertCandidateFence(tx, address, state);
+    await input.guard?.(tx);
+    const editorial = isStudioEditorialStage(state.candidate.stageId);
+    if (editorial && (await readAgentExecutor(tx, address.accountId)).choice === "studio" && typeof input.ceilingMicros !== "number")
+      throw new StudioStageCallRefused("price_unconfirmed", STUDIO_EDITORIAL_PRICE_LINE, STUDIO_EDITORIAL_PRICE_LINE);
+    const budget = editorial && typeof input.ceilingMicros === "number"
+      ? newStudioCallBudget(address, studioCallBudgetId("stage_call", callId), input.ceilingMicros) : null;
     const journal = await prepareStudioActJournal(tx, address, (rt.clock ?? Date.now)(), state.workEpoch);
     const journalToken = journal.append({ kind: "stage_call", stageId: state.candidate.stageId, callId });
     const next = { ...state.candidate, state: "sent_back" as const };
     const nextHead = { format: STUDIO_STAGE_CALL_HEAD_FORMAT, productionId: address.productionId, stageId: state.candidate.stageId, callIds: [...(state.callsHead?.callIds ?? []), callId] };
-    assertStateMutationBudget([next, nextHead, checked.value, ...journal.mutationDocuments()]);
+    assertStateMutationBudget([next, nextHead, checked.value, ...journal.mutationDocuments(), ...(budget === null ? [] : [budget.value])]);
     tx.create(studioStageCallPath(address, state.candidate.stageId, callId), checked.value);
+    if (budget !== null) tx.create(budget.path, budget.value);
     tx.set(studioStageCallsHeadPath(address, state.candidate.stageId), nextHead);
     tx.set(agentCandidatePath(address, input.candidateId), next);
     journal.write();

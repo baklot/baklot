@@ -208,6 +208,15 @@ async function resolveRevision(reader: StudioReader, accountId: string, row: Stu
     if (revision.author.kind === "system" && revision.author.component === "studio.scope-migration") {
       return resolveRow(reader, accountId, parentRow(row, revision, true)!, memo, active);
     }
+    if (revision.author.kind === "system" && revision.author.component === "studio.edit-decision" && row.artifactId === "edit-decision") {
+      const inputs = revision.inputs ?? [];
+      if (inputs.length !== 2 || !inputs.some((input) => input.artifactId === "timeline") || !inputs.some((input) => input.artifactId === "sound-edit")) {
+        return emptyMakers("edit decision inputs not recorded");
+      }
+      const makers: StudioAgentMakers[] = [];
+      for (const input of inputs) makers.push(await resolveRow(reader, accountId, { ...row, ...input }, memo, active));
+      return combineMakers(makers);
+    }
     return emptyMakers();
   }
   throw new StateValueIntegrityError("unsupported maker revision origin");

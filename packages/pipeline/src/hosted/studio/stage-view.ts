@@ -2,6 +2,8 @@ import { STUDIO_STUDY_PRICE_LINE, studioStudyAwaitingPrice } from "./study-price
 import { STUDIO_AGENT_ROLES } from "../../../../core/src/studio/agent-roles.ts";
 import { studioAgentReadSchema, type StudioAgentCandidate, type StudioAgentRead } from "../../../../core/src/studio/agent-work.ts";
 import { statusReasonCodeSchema, type ArtifactRef, type ControlMedium, type CreativeStation, type Principal, type StatusReasonCode, type WorkflowStatus } from "../../../../core/src/studio/common.ts";
+import { STUDIO_LOUDNESS_STANDARDS } from "../../../../core/src/studio/loudness-standards.ts";
+import type { StudioPolicySnapshot } from "../../../../core/src/studio/policy.ts";
 import { studioGuaranteeIdSchema } from "../../../../core/src/studio/guarantees.ts";
 import { PROVIDER_RECORDS } from "../../../../core/src/provider-records.ts";
 import { validateBrief, type Brief } from "../../../../core/src/studio/documents/brief.ts";
@@ -56,7 +58,8 @@ import {
 import { makerAvailability } from "./stage-executor.ts";
 import { effectiveStageDefinition, loadStudioStageRegistry, studioEvidenceStation, type StudioStageRegistry, type StudioStageScope } from "./stage-registry.ts";
 import { STUDIO_STAGE_MODULES } from "./stages/index.ts";
-import { studioCallStartsDetailed, type StudioStageStartsDetail } from "./starts.ts";
+import { studioCallStartsDetailed, studioEditorialCandidateStartsDetailed, studioEditorialHeldMake, studioEditorialHeldMakeStartsDetailed, type StudioStageStartsDetail } from "./starts.ts";
+import { EDITORIAL_PRICE_LINE, studioEditorialPriceAwaiting } from "./editorial/price.ts";
 import { studioPersistedTechnique } from "./made-technique.ts";
 import { readStudioStudyRouteHold } from "./study-request.ts";
 import { loadStudioTechniqueRegistry } from "./techniques.ts";
@@ -180,6 +183,8 @@ export interface StudioStageView {
   readonly call: StudioStageCall;
   readonly made: StudioStageMade;
   readonly candidate?: StudioCandidatePreview | null;
+  /** Mix only (L-EDIT 3.5.2, 6.7): the loudness standards the owner chooses among, and the one the policy names. */
+  readonly loudness?: StudioLoudnessChoice;
   readonly madeWhen: string | null;
   readonly inherited: readonly StudioFrom[];
   readonly share: StudioShareOffer | null;
@@ -228,20 +233,55 @@ export type StudioStageCall = (
     readonly sendBack: { readonly enabled: boolean; readonly passkey: boolean };
     readonly invite: StudioLineLink | null;
   }
-  | { readonly kind: "made"; readonly outcome: "accepted" | "sent_back"; readonly by: string; readonly at: string; readonly line: string; readonly passkey: boolean; readonly question: string | null; readonly next: StageLink | null }
+  | { readonly kind: "made"; readonly outcome: "accepted" | "sent_back"; readonly by: string; readonly at: string; readonly line: string; readonly passkey: boolean; readonly question: string | null; readonly next: StageLink | null; readonly sendBack?: { readonly enabled: boolean; readonly passkey: false }; readonly starts?: StudioStageStarts | null; readonly startsDigest?: string }
   | { readonly kind: "running"; readonly line: string; readonly question: string | null; readonly target: StageLink | null }
-  | { readonly kind: "waiting"; readonly line: string; readonly question: string | null; readonly target: StageLink | null; readonly invite: StudioLineLink | null; readonly retry?: boolean }
+  | { readonly kind: "waiting"; readonly line: string; readonly question: string | null; readonly target: StageLink | null; readonly invite: StudioLineLink | null; readonly retry?: boolean; readonly confirmMake?: boolean; readonly renderRetry?: boolean }
 ) & { readonly links: readonly StudioLineLink[] };
+/** One standard of contracts/studio/loudness-standards.json, as the Mix stage prints it: `${name}: ${targetLufs} LUFS, loudest peak ${maxTruePeakDbfs} dB`. */
+export interface StudioLoudnessOption {
+  readonly id: string;
+  readonly name: string;
+  readonly targetLufs: number;
+  readonly maxTruePeakDbfs: number;
+}
+/**
+ * How loud the film plays (L-EDIT 6.7): every standard the owner may choose, the standard the production's policy names
+ * (its numbers as the policy recorded them) or null before one is chosen, and whether this reader is the one who chooses.
+ */
+export interface StudioLoudnessChoice {
+  readonly standards: readonly StudioLoudnessOption[];
+  readonly chosen: StudioLoudnessOption | null;
+  readonly canChoose: boolean;
+}
+/**
+ * The editorial render the shown version waits on, or failed in (L-EDIT 5.7, 6.11), and `missing` with no id when none was
+ * asked for. The page reads the render by its id while it is queued or running, asks the render route when there is none,
+ * and its Try again posts the render route; a review copy is not asked for until the render is made.
+ */
+export interface StudioMadeRender {
+  readonly renderId: string | null;
+  readonly state: "missing" | "queued" | "running" | "failed";
+}
 export type StudioStageMade =
   | { readonly kind: "not_applicable"; readonly text: string }
   | { readonly kind: "nothing"; readonly text: string }
   | { readonly kind: "document"; readonly madeBy: StudioMadeBy | null; readonly blocks: readonly StudioBlock[] }
   | { readonly kind: "table" | "checks"; readonly madeBy: StudioMadeBy; readonly blocks: readonly StudioBlock[] }
   | { readonly kind: "board"; readonly madeBy: StudioMadeBy; readonly board: StudioBoard }
-  | { readonly kind: "player"; readonly madeBy: StudioMadeBy; readonly player: StudioPlayerSource; readonly blocks: readonly StudioBlock[]; readonly callReadiness?: { readonly ready: true } | { readonly ready: false; readonly line: string } };
+  | { readonly kind: "player"; readonly madeBy: StudioMadeBy; readonly player: StudioPlayerSource; readonly blocks: readonly StudioBlock[]; readonly callReadiness?: { readonly ready: true } | { readonly ready: false; readonly line: string }; readonly render?: StudioMadeRender };
 
 export function studioNothingMade(): Extract<StudioStageMade, { readonly kind: "nothing" }> {
   return { kind: "nothing", text: "Nothing here yet." };
+}
+
+/** The Mix stage's loudness choice from the policy and the standards catalog. A policy names only a listed standard (policy.ts). */
+export function studioLoudnessChoice(policy: StudioPolicySnapshot, canChoose: boolean): StudioLoudnessChoice {
+  const standards = STUDIO_LOUDNESS_STANDARDS.standards.map(({ id, name, targetLufs, maxTruePeakDbfs }) => ({ id, name, targetLufs, maxTruePeakDbfs }));
+  const chosen = policy.programLoudness;
+  if (chosen === undefined) return { standards, chosen: null, canChoose };
+  const listed = standards.find((standard) => standard.id === chosen.standard);
+  if (listed === undefined) throw new StateValueIntegrityError(`the policy names loudness standard ${chosen.standard}, which is not listed`);
+  return { standards, chosen: { id: listed.id, name: listed.name, targetLufs: chosen.targetLufs, maxTruePeakDbfs: chosen.maxTruePeakDbfs }, canChoose };
 }
 export type StudioMadeBy =
   | {
@@ -570,6 +610,12 @@ export function studioStageStatusOf(stage: StudioStageDefinition, notApplicable:
       engine.status === "waiting_agent" && grant === undefined ? [{ text: "Connect an assistant", path: "/account/agents" }] : []);
   }
   if (engine?.status === "cancelled") return result("pending", "Cancelled");
+  if (stage.flow.waitsForLock && current !== null && ("call" in current ? current.call === "accept" : current.outcome === "accepted")) {
+    for (const ref of binding?.artifacts ?? []) {
+      const currency = studioArtifactCurrency(production.state, ref.artifactId);
+      if (currency.recorded !== null && !currency.current) return result("stale", "Out of date");
+    }
+  }
   if (current !== null) {
     const accepted = "call" in current ? current.call === "accept" : current.outcome === "accepted";
     if (accepted) {
@@ -902,23 +948,42 @@ function playerReviewMediaFence(made: StudioStageMade | null): StudioStageReview
 
 /** What the stage's call starts and the most it can cost, when the stage has a call to make. Null when it has none. */
 async function startsOf(rt: StudioRuntime, address: StudioAddress, stage: StageProjection): Promise<StudioStageStartsDetail | null> {
-  return stage.notApplicable === null && stage.status.stamp === "waiting_human" ? studioCallStartsDetailed(rt, address, stage.definition.id) : null;
+  if (stage.notApplicable !== null) return null;
+  const id = stage.definition.id;
+  const heldMake = await studioEditorialHeldMake(rt, address, id);
+  if (heldMake !== null) {
+    const price = await studioEditorialHeldMakeStartsDetailed(rt, address, heldMake);
+    if (price !== null) return price;
+  }
+  if (id === "continuity" || id === "picture" || id === "mix" || id === "titles-captions") {
+    const waiting = await studioEditorialPriceAwaiting(rt, address, id);
+    if (waiting !== null) return studioEditorialCandidateStartsDetailed(rt, address, waiting.stageId);
+  }
+  if (["cut", "sound-edit", "picture", "mix", "titles-captions"].includes(id)
+    && (await readStageAgentState(rt.db, address, id)).candidate?.state === "current") {
+    return studioEditorialCandidateStartsDetailed(rt, address, id);
+  }
+  if (id === "sound-edit" && stage.status.stamp === "passed" && stage.current !== null && "call" in stage.current && stage.current.call === "accept") {
+    return studioEditorialCandidateStartsDetailed(rt, address, id);
+  }
+  return stage.status.stamp === "waiting_human" ? studioCallStartsDetailed(rt, address, id) : null;
 }
 
 function currentCallView(stage: StageProjection, made: StudioStageMade | null = null, pins: StudioStagePinsFence | null = null, detail: StudioStageStartsDetail | null = null): StudioStageCallView {
   if (stage.binding === null || stage.source === null) throw new StateValueIntegrityError("the selected stage has no binding");
   const reviewMedia = playerReviewMediaFence(made);
   const starts = detail === null ? null : detail.starts;
-  const startsDigest = starts === null ? null : studioDigest(starts);
+  const startsDigest = starts === null ? null : detail?.quoteWorkId === undefined ? studioDigest(starts) : studioDigest({ starts, workId: detail.quoteWorkId, executor: detail.quoteExecutor });
   return {
     stageId: stage.definition.id, decisionStage: stage.decisionStage,
     waiting: stage.status.stamp === "waiting_human", version: stage.version, binding: stage.binding,
+    ...(stage.definition.id === "sound-edit" && stage.status.stamp === "passed" && !stage.decisionStage && stage.current !== null && "call" in stage.current && stage.current.call === "accept" ? { reopenable: true } : {}),
     viewDigest: stageViewDigest({
       binding: stage.binding, status: stage.status, notes: stage.notes, current: stage.current,
       decisionViewDigest: stage.decisionView?.viewDigest ?? null, player: playerDigest(made, pins), starts: startsDigest
     }),
     ...(startsDigest === null ? {} : { startsDigest }),
-    ...(detail === null ? {} : { startsCeilings: detail.ceilings }),
+    ...(detail === null ? {} : { startsCeilings: detail.ceilings, startsPaidWork: detail.startsPaidWork }),
     decisionViewDigest: stage.decisionView?.viewDigest ?? null,
     fence: stageCallFence(stage.binding, stage.callsHead, stage.notesHead, stage.source), ...(pins === null ? {} : { pins }),
     ...(reviewMedia === undefined ? {} : { reviewMedia }),
@@ -1233,8 +1298,10 @@ async function callOf(rt: StudioRuntime, address: StudioAddress, person: StudioP
     const passkey = stage.decisionStage;
     const line = `${who} ${action}${passkey ? " with a passkey" : ""} on ${dayMonth(at, formatter)}.`;
     return {
-      kind: "made", outcome, by, at, line, links: [],
-      passkey, question: definition.question, next
+      kind: "made", outcome, by, at, line, links: [], passkey, question: definition.question, next,
+      ...(definition.id === "sound-edit" && outcome === "accepted" && !stage.decisionStage ? {
+        sendBack: { enabled: true, passkey: false as const }, starts, ...(starts === null ? {} : { startsDigest: studioDigest(starts) }),
+      } : {}),
     };
   }
   const targetId = definition.flow.gateTarget ?? nextId;
@@ -1803,6 +1870,9 @@ async function viewOnce(rt: StudioRuntime, address: StudioAddress, person: Studi
     if (!readiness.ready && call.kind === "decide") {
       call = { ...call, accept: { ...call.accept, enabled: false, why: readiness.line, whyLinks: [] }, sendBack: { ...call.sendBack, enabled: false } };
     }
+    if (!readiness.ready && call.kind === "made" && call.sendBack !== undefined) {
+      call = { ...call, sendBack: { ...call.sendBack, enabled: false } };
+    }
   }
   const requiredInputs = selected.definition.inputs[0] === "*"
     ? projection.registry.inPhaseOrder.filter((stage) => stage.id !== stageId).map((stage) => stage.id)
@@ -1819,7 +1889,7 @@ async function viewOnce(rt: StudioRuntime, address: StudioAddress, person: Studi
   if (call.kind === "waiting" && madeResult.kind === "nothing" && inputsAccepted && module.canMake !== undefined) {
     const availability = await module.canMake(rt, address);
     if (!availability.ok) {
-      call = { ...call, line: availability.line, links: availability.links };
+      call = { ...call, line: availability.line, links: availability.links, ...(availability.renderRetry ? { renderRetry: true } : {}) };
       makeRefused = true;
     }
   }
@@ -1894,9 +1964,16 @@ async function viewOnce(rt: StudioRuntime, address: StudioAddress, person: Studi
         }))),
       } : { ...shared, kind: "generation_request", generation: studioCandidateGeneration(candidate.generation!) };
       status = { ...status, stamp: "waiting_human", word: "Waiting for you", line: "A candidate is waiting for you.", links: [], engine: null };
-      // The ordinary call's price describes the synthetic call a stage records, which is not what accepting or sending back a candidate does.
-      call = await callOf(rt, address, person, projection, { ...selected, status, notes: candidateView.notes }, options, formatter, null);
+      // Editorial acceptance records the call whose disclosed starts follow the accepted candidate.
+      const editorial = ["cut", "sound-edit", "picture", "mix", "titles-captions"].includes(stageId);
+      call = await callOf(rt, address, person, projection, { ...selected, status, notes: candidateView.notes }, options, formatter, editorial ? starts : null);
+      if (madeResult.kind === "player" && madeResult.callReadiness?.ready === false && call.kind === "decide") {
+        call = { ...call, accept: { ...call.accept, enabled: false, why: madeResult.callReadiness.line, whyLinks: [] }, sendBack: { ...call.sendBack, enabled: false } };
+      }
       if (call.kind === "decide") {
+        if (candidateView.unresolvedWorkNotes) {
+          call = { ...call, accept: { ...call.accept, enabled: false, why: "Each open note needs an answer, or withdraw it, before you accept.", whyLinks: [] } };
+        }
         const projectHeld = candidate.kind === "made" && candidate.documents.some((document) =>
           projection.production.state.layers?.sources.get(document.artifactId)?.some((source) => source.layer.kind === "project") === true);
         if (candidate.kind === "generation_request" || projectHeld) {
@@ -1915,15 +1992,20 @@ async function viewOnce(rt: StudioRuntime, address: StudioAddress, person: Studi
         taskFor: (id) => loadStudioAgentTasks()[id],
       });
       const active = pending.state === "running";
-      const line = active ? (pending.executor === "assistant"
+      const priceHeld = pending.state === "held" && pending.hold?.detail === EDITORIAL_PRICE_LINE;
+      const makePrice = priceHeld && pending.kind === "make" && startsDetail?.quoteWorkId === pending.workId ? startsDetail : null;
+      const confirmedPrice = typeof makePrice?.ceilings.accept === "number";
+      const line = priceHeld ? makePrice?.starts.accept?.line ?? (pending.kind === "make" ? "Make again starts this with your connected assistant." : EDITORIAL_PRICE_LINE) : active ? (pending.executor === "assistant"
         ? `Waiting for ${options.reads.agentGrants.find((grant) => pending.lease?.owner === `assistant:${grant.clientId}`)?.clientName ?? "your assistant"} to make it.`
         : "This stage is being made.")
         : availability.state === "ready" ? availability.line || "This stage is being made." : availability.line;
-      const held = !active && availability.state !== "ready";
-      const retry = pending.state === "held" || pending.state === "unusable" ||
-        (pending.state === "queued" && line === "This stage could not start. Make again starts it.");
-      status = { ...status, stamp: held ? "held" : "pending", word: held ? "Held" : "In progress", line, links: availability.links };
-      call = { kind: "waiting", line, question: selected.definition.question, target: null, invite: null, links: availability.links, ...(retry ? { retry: true } : {}) };
+      const held = priceHeld || (!active && availability.state !== "ready");
+      const retry = (!priceHeld && (pending.state === "held" || pending.state === "unusable" ||
+        (pending.state === "queued" && line === "This stage could not start. Make again starts it.")))
+        || (priceHeld && pending.kind === "make" && makePrice === null);
+      const links = priceHeld ? makePrice?.starts.accept?.links ?? (pending.kind === "make" ? [] : [{ text: "Spending limits", path: "/account/limits" }]) : availability.links;
+      status = { ...status, stamp: held ? "held" : "pending", word: held ? "Held" : "In progress", line, links };
+      call = { kind: "waiting", line, question: selected.definition.question, target: null, invite: null, links, ...(retry ? { retry: true } : {}), ...(confirmedPrice ? { confirmMake: true } : {}) };
     }
   }
   // A study whose call recorded no price waits for one; Make again on this row prices it.
@@ -1932,6 +2014,15 @@ async function viewOnce(rt: StudioRuntime, address: StudioAddress, person: Studi
     const links = [{ text: "Spending limits", path: "/account/limits" }];
     status = { ...status, stamp: "held", word: "Held", line: STUDIO_STUDY_PRICE_LINE, links };
     call = { kind: "waiting", line: STUDIO_STUDY_PRICE_LINE, question: selected.definition.question, target: null, invite: null, links, retry: true };
+  }
+  const waitingEditorialPrice = selected.notApplicable === null ? await studioEditorialPriceAwaiting(rt, address, stageId) : null;
+  if (waitingEditorialPrice !== null && startsDetail?.quoteWorkId === undefined) {
+    const priced = typeof startsDetail?.ceilings.accept === "number";
+    const links = priced ? startsDetail?.starts.accept?.links ?? [] : [{ text: "Spending limits", path: "/account/limits" }];
+    const line = priced ? `${startsDetail?.starts.accept?.line ?? ""} Press Make again to confirm this price.`
+      : stageId === "continuity" ? EDITORIAL_PRICE_LINE : "The follow-on work waits for a confirmed price. Set the Spending limits, then return here to confirm it.";
+    status = { ...status, stamp: "held", word: "Held", line, links };
+    call = { kind: "waiting", line, question: selected.definition.question, target: null, invite: null, links, ...(priced ? { retry: true } : {}) };
   }
   if (stageId === "storyboard" && selected.notApplicable === null && await readStudioStudyRouteHold(rt.db, address, "storyboard")) {
     status = { ...status, stamp: "held", word: "Held", line: "The storyboard study waits for a verified image route.", links: [] };
@@ -1948,6 +2039,8 @@ async function viewOnce(rt: StudioRuntime, address: StudioAddress, person: Studi
       craft: selected.definition.craft, purpose: selected.definition.purpose, question: selected.definition.question, kind: selected.definition.kind
     },
     status, version: selected.version, call, made: madeResult, candidate: candidatePreview, inherited: inheritedOf(projection, selected), share: await readStudioShareOffer(rt.db, address, stageId),
+    // The owner chooses how loud the film plays, on Mix alone; the view reads the policy the stage was read under.
+    ...(stageId === "mix" ? { loudness: studioLoudnessChoice(projection.production.state.policy, true) } : {}),
     madeWhen: madeResult.kind === "nothing" || madeResult.kind === "not_applicable" || madeResult.madeBy === null || madeResult.madeBy.at === null ? null : dayMonth(madeResult.madeBy.at, formatter),
     change, notes, tools: [...evidence.tools, ...extraMeasurements], agents: evidence.agents,
     empty: { tools: selected.definition.empty.tools ?? "No tool measures this stage.", agents: selected.definition.empty.agents ?? "No agent has read this stage." },

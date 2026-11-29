@@ -5,6 +5,9 @@ import { MemoryStateDatabase } from "../../src/hosted/memory-state.ts";
 import { hostedActionPath, hostedProductionPath } from "../../src/hosted/production-state.ts";
 import { importedIndexPath, importedProductionIdOf, importedRecordIdOf, importedRecordPath, importedStageHeadPath } from "../../src/hosted/studio/imported.ts";
 import { importReportPath, newImportId } from "../../src/hosted/studio/import/write.ts";
+import { studioEditorialMakeConfirmationPath } from "../../src/hosted/studio/call-budget.ts";
+import { finishingStatusPath } from "../../src/hosted/studio/editorial/finishing-candidates.ts";
+import { editorialRenderPath } from "../../src/hosted/studio/editorial/render-read.ts";
 import { studioIndexPath } from "../../src/hosted/studio/production-index.ts";
 import { STUDIO_STAGE_MODULES } from "../../src/hosted/studio/stages/index.ts";
 
@@ -51,5 +54,15 @@ describe("every document path the import and imported modules construct is a Fir
     ];
     expect(paths.length).toBeGreaterThan(15);
     for (const path of paths) expect(() => assertFirestoreDocumentPath(path)).not.toThrow();
+  });
+
+  test("the editorial paths the finishing stages add are Firestore document paths, including a render id that needs encoding", () => {
+    const paths = [
+      studioEditorialMakeConfirmationPath(address, "work_1"),
+      finishingStatusPath(address),
+      editorialRenderPath(address, "render_0123456789abcdef0123456789abcdef"),
+      editorialRenderPath(address, "a/b c\nrender"),
+    ];
+    for (const path of paths) expect(() => assertFirestoreDocumentPath(path), path).not.toThrow();
   });
 });

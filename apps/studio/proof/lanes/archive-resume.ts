@@ -557,7 +557,7 @@ export async function run(stack: LaneStack): Promise<readonly string[]> {
     await page.waitForSelector('main[data-screen="brief"][data-ready="true"]');
     await clickAccept(page, `F3 seeded production ${F3_PRODUCTION_ID} Brief`);
     await page.waitForFunction(() => document.querySelector(".stage-call")?.textContent?.includes("You accepted this on") === true);
-    member = await inviteAndSignIn({ local, session: owner, accountId: F3_ACCOUNT_ID, productionId: F3_PRODUCTION_ID, providers: stack.providers }, "approver");
+    member = await inviteAndSignIn({ local, session: owner, accountId: F3_ACCOUNT_ID, productionId: F3_PRODUCTION_ID, providers: stack.providers, speech: stack.speech }, "approver");
     activeOwner = await openBrowserSession();
     const activeAccountId = await signIn(activeOwner, local, ACTIVE_OWNER);
     requireThat(activeAccountId !== F3_ACCOUNT_ID, "the active control did not get its own account");

@@ -756,7 +756,7 @@ export async function resumeStudioProduction(rt: StudioRuntime, address: StudioA
       const approvals = await prepareStudioApprovalReads(tx, address, {
         reads: current.approvalReads, agentWork: current.agentWork, holdId: hold.holdId, at, by: person,
         executor: current.executor, index: current.agentIndex, open: current.accountOpen, records: current.agentRecords,
-        nowMs: now, maxClockSkewMs: rt.maxClockSkewMs,
+        nowMs: now, maxClockSkewMs: rt.maxClockSkewMs, confirmedHeadroomMicros: current.view.budget.remainingMicros,
       });
       const studyWrites = await stampNamedStudyRequests(tx, address, current.studies, hold.holdId);
       assertStateMutationBudget([released, event, ...(balance === null ? [] : [balance]), ...(markOpen?.documents ?? []), ...approvals.documents, ...studyWrites.map((write) => write.value)]);

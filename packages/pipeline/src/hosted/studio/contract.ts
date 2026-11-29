@@ -235,6 +235,16 @@ export interface StudioBindingState {
   readonly shotContracts: ReadonlyMap<string, StudioCompiledShotContract | { readonly unavailable: string }>;
   /** The qualified selectors (`@approved`, `@accepted`, `@locked`) resolved per unit. Absent: every qualifier is unavailable. */
   readonly qualified?: StudioQualifiedTable;
+  /** Verified bytes of the current finished render, loaded only for its assembly gate. */
+  readonly editorialEvidence?: {
+    readonly finishedCutDigest: string;
+    readonly editDecisionDigest: string;
+    readonly timelineDigest: string;
+    readonly archiveDigest: string;
+    readonly mediaDigests: readonly string[];
+    readonly timeline: { readonly takes: readonly { readonly digest: string; readonly inFrame: number; readonly outFrame: number }[];
+      readonly transitions: readonly { readonly method: "cut" | "dissolve"; readonly frames: number }[] };
+  };
   /** The series the production's own `series-state` names, with its artifacts, or null when the production has no episode state (L95). Absent: no series resolves. */
   readonly series?: { readonly seriesId: string; readonly artifacts: ReadonlyMap<string, StudioArtifactSnapshot> } | null;
   /** Provenance for effective documents is kept separately from their content digests. */

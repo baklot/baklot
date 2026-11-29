@@ -87,6 +87,8 @@ export interface StudioAdvanceRuntime {
  readonly measure?: StudioMeasurePort | undefined;
  /** Assembly's build as the judge of a cut's edit validity (the engine never imports assembly). Absent: the cut's edit validity holds. */
  readonly editJudge?: EditJudge | undefined;
+ /** Verified finished-render evidence supplied by the editorial job for this gate invocation. */
+ readonly editorialEvidence?: StudioBindingState["editorialEvidence"];
  readonly clock?: (() => number) | undefined;
  readonly leaseMs: number;
  /** Bind all advancement, including claims and publication, to this work epoch. */
@@ -126,6 +128,7 @@ interface Resolved {
  readonly release: StudioGateRelease;
  readonly deps: StudioInstrumentDeps;
  readonly measure?: StudioMeasurePort | undefined;
+ readonly editorialEvidence?: StudioBindingState["editorialEvidence"];
  readonly clock: () => number;
  readonly leaseMs: number;
  readonly maxClockSkewMs: number;
@@ -152,6 +155,7 @@ function resolve(runtime: StudioAdvanceRuntime): Resolved {
   release: runtime.release ?? STUDIO_GATE_RELEASE,
   deps: { isProven: runtime.isProven, catalog, editJudge: runtime.editJudge },
   measure: runtime.measure,
+  editorialEvidence: runtime.editorialEvidence,
   clock: runtime.clock ?? Date.now,
   leaseMs: runtime.leaseMs,
   maxClockSkewMs: runtime.maxClockSkewMs,
@@ -1098,7 +1102,8 @@ async function runGate(db: StateDatabase, address: StudioAddress, lease: Lease, 
    await assertStudioWorkActive(db, address, expectedEpoch);
    if (rt.clock() >= wake.untilMs) throw new StudioWakeDeferred();
   }
-  outcome = await instrumentOutcome(state, unit, payload.gate, lease.actionId, rt.release, rt.deps,
+  const measuredState = payload.gate === "assembly" && rt.editorialEvidence !== undefined ? { ...state, editorialEvidence: rt.editorialEvidence } : state;
+  outcome = await instrumentOutcome(measuredState, unit, payload.gate, lease.actionId, rt.release, rt.deps,
    { confirmed, scope: { address, claim: { lease, expectedRevision }, fence }, ...(selected === undefined ? {} : { nodes: selected }), ...(rt.measure === undefined ? {} : { measure: rt.measure }) });
  }
  return finishStudioGateAction(db, address, { lease, expectedRevision, outcome }, {

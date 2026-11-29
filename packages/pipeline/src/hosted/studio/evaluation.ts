@@ -26,7 +26,7 @@ import {
  type StudioRunValue,
  type StudioUnitRef,
 } from "./contract.ts";
-import { studioArtifactCurrency, studioEvidenceNodes, studioGateBinding } from "./graph.ts";
+import { studioArtifactCurrency, studioDecisionBinding, studioEvidenceNodes, studioGateBinding } from "./graph.ts";
 import type { StudioEvidenceNode } from "./dependency-graph.ts";
 import { studioAuthorityDecides, studioAuthorityUnarmed, studioInstrumentCost, type StudioConfirmedChecks, type StudioJudgeCatalogOffer } from "./control-standing.ts";
 import { STUDIO_INSTRUMENTS } from "./instruments/index.ts";
@@ -315,7 +315,9 @@ function workflowUnits(run: BacklotRunState, state: StudioBindingState, stale: R
   for (const gate of Object.keys(bindings)) {
    const perAuthority: Partial<Record<"instrument" | "agent" | "human", WorkflowBinding>> = {};
    for (const authority of ["instrument", "agent", "human"] as const) {
-    const result = studioGateBinding(graphStateOf(state), ref, gate as EngineGate, authority);
+    const result = authority === "human" && ref.kind === "cut" && gate === "cut_lock"
+     ? studioDecisionBinding(graphStateOf(state), "cut", { kind: "production" })
+     : studioGateBinding(graphStateOf(state), ref, gate as EngineGate, authority);
     if (result.ok) perAuthority[authority] = result.binding;
    }
    authorityBindings[gate] = perAuthority;

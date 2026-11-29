@@ -6,7 +6,7 @@ import { openBrowserSession } from "./browser.ts";
 import { startStudioLocalStack, type StudioLocalStack } from "../server/local-stack.ts";
 import { seedLocalStarterProduction } from "./local-starter.ts";
 import { createProviderLaneFakes, type ProviderLaneFakes } from "./lanes/l-prov.ts";
-import { fakeSpeech } from "../test/fake-speech.ts";
+import { fakeSpeech, type FakeSpeech } from "../test/fake-speech.ts";
 
 const PERSON = "reader@example.com";
 
@@ -17,35 +17,79 @@ export interface LaneStack {
   readonly accountId: string;
   readonly productionId: string;
   readonly providers: ProviderLaneFakes;
+  readonly speech: FakeSpeech;
 }
+
+export type StudioLaneResult = readonly string[] | { readonly partial: true; readonly lines: readonly string[] };
 
 interface Lane {
   readonly name: string;
-  run(stack: LaneStack): Promise<readonly string[]>;
+  run(stack: LaneStack): Promise<StudioLaneResult>;
+}
+
+/** An opt-in partial run is visible, but cannot be mistaken for a completed proof. */
+export function laneMessages(name: string, result: StudioLaneResult): string[] {
+  const partial = "partial" in result;
+  const lines = partial ? result.lines : result;
+  return [...lines.map((line) => `STUDIO LANE ${name}: ${line}`), `STUDIO LANE ${name} ${partial ? "PARTIAL (not proof)" : "OK"}`];
 }
 
 // study-hold is not proven: its acceptance expects one storyboard study, but a direct request runs every study its plan names within one sweep. Opt-in: --lane study-hold selects it.
 const UNPROVEN_BY_DEFAULT: ReadonlySet<string> = new Set(["study-hold.ts"]);
 
-/** Select by discovered lane filename; no selector runs every proven lane in filename order. */
+// The heavy lanes: proven, but so slow (l-edit renders a cut and walks every editorial stage, about 20 minutes on a CI runner) that they run in a job of their own
+// (pr.yml's verify-lane-edit, `--lane l-edit`) instead of serially behind the others. The default run skips them; `--lane <name>` runs one and `--all` runs every proven lane,
+// heavy ones included, in filename order, for a person at a desk. This is the one place the list is kept: pr.yml, ci-gate.ts and the tests read it from here.
+export const HEAVY_LANES: ReadonlySet<string> = new Set(["l-edit.ts"]);
+
+/** Select by discovered lane filename; no selector runs every proven, light lane in filename order. */
 export function selectLaneFiles(filenames: readonly string[], argv: readonly string[]): string[] {
   const files = filenames.filter((file) => file.endsWith(".ts")).sort();
   if (files.length === 0) throw new Error("no lane proofs found");
   const args = argv[0] === "--" ? argv.slice(1) : argv;
-  if (args.length === 0) {
-    const defaults = files.filter((file) => !UNPROVEN_BY_DEFAULT.has(file));
+  if (args.length === 0 || (args.length === 1 && args[0] === "--all")) {
+    const heavy = args.length === 0;
+    const defaults = files.filter((file) => !UNPROVEN_BY_DEFAULT.has(file) && !(heavy && HEAVY_LANES.has(file)));
     if (defaults.length === 0) throw new Error("no default lane proofs: name one with --lane <name>");
     return defaults;
   }
-  if (args.length !== 2 || args[0] !== "--lane" || !/^[a-z0-9][a-z0-9_-]*$/.test(args[1] ?? "")) throw new Error("usage: lanes.ts [--lane <name>]");
+  if (args.length !== 2 || args[0] !== "--lane" || !/^[a-z0-9][a-z0-9_-]*$/.test(args[1] ?? "")) throw new Error("usage: lanes.ts [--lane <name> | --all]");
   const wanted = `${args[1]}.ts`;
   if (!files.includes(wanted)) throw new Error(`unknown lane: ${args[1]}`);
   return [wanted];
 }
 
+/** GitHub Actions sets CI and GITHUB_ACTIONS to "true" on every runner. */
+export function inCi(env: Readonly<Record<string, string | undefined>>): boolean {
+  return env["CI"] === "true" || env["GITHUB_ACTIONS"] === "true";
+}
+
+/** Switches that let a lane run without something it needs and report a partial result. They are for a person at a desk, never for CI, where a partial run must not read as proof. */
+export const LANE_OVERRIDES: readonly string[] = ["STUDIO_LANE_ALLOW_NO_DRAWTEXT"];
+
+/** In CI, a set override fails the run before any lane starts: a workflow that set one would otherwise produce partial runs that pass. */
+export function refuseOverridesInCi(env: Readonly<Record<string, string | undefined>>): void {
+  if (!inCi(env)) return;
+  const set = LANE_OVERRIDES.filter((name) => (env[name] ?? "") !== "");
+  if (set.length > 0) throw new Error(`${set.join(", ")} must not be set in CI: it lets a lane run partially, and a partial run is not proof`);
+}
+
+/** In CI, a lane that returned a partial result fails the run, whatever set it up. Outside CI the partial run still prints PARTIAL (not proof) and exits 0, for a person. */
+export function requireCompleteInCi(name: string, result: StudioLaneResult, env: Readonly<Record<string, string | undefined>>): void {
+  if (inCi(env) && "partial" in result) throw new Error(`lane ${name} returned a partial result in CI: a partial run is not proof`);
+}
+
 async function main(): Promise<void> {
+  refuseOverridesInCi(process.env);
   const directory = new URL("./lanes/", import.meta.url);
-  const files = selectLaneFiles(await readdir(directory), process.argv.slice(2));
+  // --list prints the lanes the rest of the arguments select, one name a line, and starts nothing: pr.yml checks that each of them printed its OK line.
+  const args = process.argv.slice(2);
+  const listing = args.includes("--list");
+  const files = selectLaneFiles(await readdir(directory), args.filter((argument) => argument !== "--list"));
+  if (listing) {
+    for (const file of files) console.log(file.slice(0, -3));
+    return;
+  }
   const providers = await createProviderLaneFakes();
   // The lanes prove the studio's flows, not the recognizer: the real whisper model takes tens of seconds a clip on a CPU-only runner, and inspection-transcribe.test.ts keeps proving it.
   const speech = await fakeSpeech();
@@ -67,7 +111,7 @@ async function main(): Promise<void> {
     await page.goto(`${local.origin}/studio/${encodeURIComponent(productionId)}/brief`, { waitUntil: "load" });
     await page.waitForSelector('main[data-screen="brief"][data-ready="true"]');
     providers.setAddress({ accountId, productionId });
-    const stack: LaneStack = { local, session, accountId, productionId, providers };
+    const stack: LaneStack = { local, session, accountId, productionId, providers, speech };
     // Lane modules are discovered at runtime so future lanes need no central registry.
     let signedInAt = Date.now();
     for (const file of files) {
@@ -82,11 +126,12 @@ async function main(): Promise<void> {
       // The selected filename came from the discovered lane directory.
       const lane: Lane = await import(new URL(file, directory).href);
       if (typeof lane.name !== "string" || lane.name !== file.slice(0, -3) || typeof lane.run !== "function") throw new Error(`${file} does not export the matching lane name and run`);
-      const lines = await lane.run(stack);
+      const result = await lane.run(stack);
       const external = session.nonLoopbackRequests();
       if (external.length !== 0 || local.vendor.refused() !== 0) throw new Error(`lane proof made non-loopback requests: ${external.join(", ")}`);
-      for (const line of lines) console.log(`STUDIO LANE ${lane.name}: ${line}`);
-      console.log(`STUDIO LANE ${lane.name} OK`);
+      // A partial lane under CI is not proof: print it, then fail the run (the exit code is what the verify jobs trust).
+      for (const line of laneMessages(lane.name, result)) console.log(line);
+      requireCompleteInCi(lane.name, result, process.env);
     }
   } finally {
     await session?.close().catch(() => undefined);

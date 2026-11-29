@@ -26,11 +26,10 @@
     "primary": "edit-decision"
   },
   "maker": {
-    "kind": "agent",
-    "role": "editor"
+    "kind": "none"
   },
   "readers": [
-    "editor"
+    "continuity"
   ],
   "change": null,
   "flow": {

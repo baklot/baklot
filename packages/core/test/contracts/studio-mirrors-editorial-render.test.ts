@@ -26,10 +26,15 @@ describe("editorial contract data", () => {
     expect(createHash("sha256").update(readFileSync(repoPath(path))).digest("hex")).toBe(STUDIO_CAPTION_RULES_DATA_SHA256);
   });
 
-  test("the render identity depends on both kind and plan digest", () => {
+  test("render identity separates kind, plan, stage, revision and candidate", () => {
     const first = `sha256:${"1".repeat(64)}`;
     const second = `sha256:${"2".repeat(64)}`;
-    expect(studioEditorialRenderId("cut", first)).not.toBe(studioEditorialRenderId("finished", first));
-    expect(studioEditorialRenderId("cut", first)).not.toBe(studioEditorialRenderId("cut", second));
+    const subject = { stageId: "cut", version: 1, candidateId: null };
+    const id = studioEditorialRenderId("cut", first, subject);
+    expect(id).not.toBe(studioEditorialRenderId("finished", first, subject));
+    expect(id).not.toBe(studioEditorialRenderId("cut", second, subject));
+    expect(id).not.toBe(studioEditorialRenderId("cut", first, { ...subject, stageId: "picture" }));
+    expect(id).not.toBe(studioEditorialRenderId("cut", first, { ...subject, version: 2 }));
+    expect(id).not.toBe(studioEditorialRenderId("cut", first, { ...subject, version: null, candidateId: "candidate-1" }));
   });
 });

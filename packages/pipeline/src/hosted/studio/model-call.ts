@@ -17,7 +17,7 @@ import { prepareOperationIndexTransition, verifyPreparedActionOperationMembershi
 import type { OperationLedgerLayer } from "../operation-ledger.ts";
 import { loadProviderCatalog, type ProviderCatalog } from "../provider-catalog.ts";
 import { canonicalStateJson } from "../state-values.ts";
-import { StudioCallBudgetExceeded } from "./call-budget.ts";
+import { StudioCallBudgetExceeded, StudioEditorialBudgetUnconfirmed } from "./call-budget.ts";
 import { admitStudioRequest, capIn, loadStudioAdmissionFacts, selectionDraftOver, sharedAddressDraftOver, storedRoutingOf, studioReadmissionRemaining, StudioAdmissionHeld, StudioCatalogChanged, type StudioReadmissionBound, type StudioSelectionPlan, type StudioStateFence } from "./admission.ts";
 import { studioArtifactFence } from "./artifact-store.ts";
 import { assertStudioLease, type StudioAddress } from "./controller-core.ts";
@@ -556,7 +556,7 @@ async function runStudioModelCall(db: StateDatabase, address: StudioAddress, cla
   };
   const operations = new OperationRepository(db, address.accountId, { maxClockSkewMs: skew, clock, authority });
   const begun = await operations.beginOperation({ productionId: address.productionId, expectedRevision: claim.expectedRevision, lease: claim.lease, logicalStepId: options.logicalStepId, inputBindingDigest: prepared.requestDigest }).catch((error: unknown) => {
-   if (error instanceof StudioCallBudgetExceeded) throw new StudioAdmissionHeld("spend_refused", error.message);
+   if (error instanceof StudioCallBudgetExceeded || error instanceof StudioEditorialBudgetUnconfirmed) throw new StudioAdmissionHeld("spend_refused", error.message);
    if (error instanceof StateConflict && error.message === "resume release cap exceeded") throw new StudioAdmissionHeld("spend_refused", "the reviewed Resume spending ceiling has no room for this request");
    throw error;
   });

@@ -84,14 +84,15 @@ describe("agent instructions and tasks", () => {
       ...(entry.revise?.enabled ? [`${entry.stage}:revise`] : []),
       ...entry.reads.filter((read) => read.enabled).map((read) => `${entry.stage}:read:${read.role}`),
     ]).sort();
-    const authored = ["audience", "beat-map", "brief", "claims", "constitution", "constraints", "deliverable-intent", "dialogue-voice", "direction-book", "directions", "episode-arc", "pages", "people", "premise", "references", "series-memory", "shot-plan", "synopsis", "treatment"];
-    const readStages = ["audience", "beat-map", "brief", "claims", "constitution", "constraints", "dialogue-voice", "direction-book", "directions", "episode-arc", "pages", "people", "premise", "proof-of-concept", "references", "series-memory", "shot-plan", "storyboard", "synopsis", "treatment"];
+    const authored = ["audience", "beat-map", "brief", "claims", "constitution", "constraints", "deliverable-intent", "dialogue-voice", "direction-book", "directions", "episode-arc", "pages", "people", "premise", "references", "series-memory", "shot-plan", "synopsis", "treatment", "cut", "picture", "mix", "titles-captions"];
+    const readStages = ["audience", "beat-map", "brief", "claims", "constitution", "constraints", "dialogue-voice", "direction-book", "directions", "episode-arc", "pages", "people", "premise", "proof-of-concept", "references", "series-memory", "shot-plan", "storyboard", "synopsis", "treatment", "cut", "continuity", "sound-edit", "cut-review", "picture", "mix", "titles-captions"];
     const expected = authored.flatMap((id) => [`${id}:make`, `${id}:revise`]);
     for (const id of readStages) {
       const task = tasks[id as keyof typeof tasks];
       expected.push(`${id}:read:${task.reads[0]!.role}`);
     }
     expected.push("script-review:make");
+    expected.push("continuity:revise", "sound-edit:revise", "cut-review:revise");
     // The production's audio stages ship their agents with their stage pages: a revise that answers a Send back, and the read of each stage's reel.
     for (const [id, role] of [["voice", "voice-director"], ["score", "music"], ["sound", "sound-reviewer"]] as const) expected.push(`${id}:revise`, `${id}:read:${role}`);
     expect(enabled).toEqual(expected.sort());

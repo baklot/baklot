@@ -1,1 +1,1 @@
-export { genericStage as stage } from "./generic.ts";
+export { editorialStage as stage } from "../editorial/stage.ts";

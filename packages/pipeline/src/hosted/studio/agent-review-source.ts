@@ -12,6 +12,8 @@ import { agentCandidateHeadPath, agentCandidatePath } from "./agent-records.ts";
 import { readStudioArtifact } from "./artifact-store.ts";
 import { studioGrantedMediaFrom } from "./media-store.ts";
 import type { StudioMediaStore } from "./media-ports.ts";
+import { studioArtifactCurrency } from "./graph.ts";
+import { editorialRenderFor } from "./editorial/renders.ts";
 import { studioReviewMediaFor } from "./review-media.ts";
 import { loadStageBindingSource, readStagePinsFence, stageBindingFrom } from "./stage-calls.ts";
 import { effectiveStageDefinition, loadStudioStageRegistry } from "./stage-registry.ts";
@@ -26,6 +28,37 @@ function sourceNamesSubject(source: StudioReviewSource, primary: string | null, 
     || (primary === ref.artifactId && source.version === ref.revision && source.programs.some((program) => program.digest === ref.digest)));
 }
 
+/** Editorial programs are derived from document subjects rather than sharing their digests. */
+export async function editorialSourceNamesSubject(
+  rt: StudioRuntime, address: StudioAddress, stageId: CreativeStation,
+  subject: StudioAgentReviewSourceInput["subject"], source: StudioReviewSource, refs: readonly SubjectRef[], version: number,
+): Promise<boolean> {
+  const kinds: Partial<Record<CreativeStation, string>> = {
+    cut: "cut", continuity: "cut", "sound-edit": "cut", "cut-review": "cut",
+    picture: "graded", mix: "mix", "titles-captions": "titled", qc: "finished",
+  };
+  const kind = kinds[stageId];
+  if (kind === undefined) return false;
+  const candidate = subject.kind === "candidate" ? subject.candidateId : null;
+  const owner = candidate === null && kind === "cut" ? "cut" : stageId;
+  const render = await editorialRenderFor(rt.db, address, owner, candidate ?? version);
+  if (!render || render.kind !== kind || render.state !== "finished" || render.outcome?.status !== "ok") return false;
+  if (candidate === null ? render.subject.candidateId !== null || render.subject.version !== version
+    : render.subject.stageId !== stageId || render.subject.candidateId !== candidate) return false;
+  if (!source.programs.some((program) => render.outcome!.outputs.some((output) =>
+    (output.name === "program" || output.name === "preview") && output.digest === program.digest && output.mediaType === program.mediaType))) return false;
+  if (source.programs.some((program) => program.key === "AUDIO" && !render.outcome!.outputs.some((output) =>
+    output.name === "audio" && output.digest === program.digest && output.mediaType === program.mediaType))) return false;
+  if (stageId === "continuity" && subject.kind === "revision" && subject.artifactId === "cut-proxy"
+    && render.writes?.artifactId === subject.artifactId && refs.length === 1) {
+    const ref = refs[0]!;
+    return ref.artifactId === subject.artifactId && ref.revision === subject.revision && ref.digest === subject.digest
+      && render.outcome.outputs.some((output) => output.name === "program" && output.digest === ref.digest);
+  }
+  return refs.length > 0 && refs.every((ref) => render.inputs.some((input) =>
+    input.artifactId === ref.artifactId && input.revision === ref.revision && input.digest === ref.digest));
+}
+
 async function indexedReview(rt: StudioRuntime, address: StudioAddress, stageId: CreativeStation, version: number, mode: "state" | "execution") {
   try { return await studioReviewMediaFor(rt.db, address, stageId, version); }
   catch (error) { if (mode === "execution" && error instanceof StateConflict) return null; throw error; }
@@ -37,7 +70,8 @@ export async function readStudioAgentReviewSource(
 ): Promise<StudioAgentReviewSourceResult> {
   const registry = loadStudioStageRegistry();
   const [before, commission, pins] = await Promise.all([loadStageBindingSource(rt.db, address, rt.release), readStudioCommission(rt.db, address), readStagePinsFence(rt.db, address, input.stageId)]);
-  const scope = studioAgentStageScope(before, (await before.productionView()).state, commission);
+  const view = await before.productionView();
+  const scope = studioAgentStageScope(before, view.state, commission);
   const stage = effectiveStageDefinition(registry, input.stageId, scope).definition;
   const binding = await stageBindingFrom(rt.db, address, before, stage, scope);
   const stillCurrent = async (): Promise<boolean> => {
@@ -51,7 +85,9 @@ export async function readStudioAgentReviewSource(
   let candidateHeadRaw: unknown = null;
   if (subject.kind === "revision") {
     const found = before.snapshots.find((item) => item.artifactId === subject.artifactId && item.revision === subject.revision && item.digest === subject.digest);
-    if (!found || !binding.artifacts.some((item) => item.artifactId === subject.artifactId && item.revision === subject.revision && item.digest === subject.digest)) return { kind: "waiting" };
+    const cutOutput = input.stageId === "continuity" && subject.artifactId === "cut-proxy"
+      && found !== undefined && studioArtifactCurrency(view.state, "cut-proxy").current;
+    if (!found || (!cutOutput && !binding.artifacts.some((item) => item.artifactId === subject.artifactId && item.revision === subject.revision && item.digest === subject.digest))) return { kind: "waiting" };
     refs = [subject];
   } else {
     [candidateRaw, candidateHeadRaw] = await Promise.all([
@@ -85,7 +121,10 @@ export async function readStudioAgentReviewSource(
   const hook = module.reviewSource;
   if (!hook) return { kind: "waiting" };
   const primaryRef = refs.find((ref) => ref.artifactId === stage.artifacts.primary);
-  const version = subject.kind === "revision" ? primary?.revision : input.version ?? primaryRef?.revision;
+  const editorialCandidate = subject.kind === "candidate" && (input.stageId === "cut" || input.stageId === "sound-edit");
+  const candidateVersion = editorialCandidate ? (primary?.revision ?? 0) + 1 : primaryRef?.revision;
+  if (editorialCandidate && input.version !== null && input.version !== candidateVersion) return { kind: "waiting" };
+  const version = subject.kind === "revision" ? primary?.revision : input.version ?? candidateVersion;
   if (version === undefined || !Number.isSafeInteger(version) || version < 1 || (subject.kind === "revision" && input.version !== null && input.version !== version)) return { kind: "waiting" };
   if (mode === "state" && hook !== genericStage.reviewSource && module.reviewSourceStateOnly !== true) throw new StateConflict("preview_source_unclassified");
   const stateStat = (target: StudioAddress, digest: string) => studioGrantedMediaFrom(rt.db, target, digest, true);
@@ -97,7 +136,8 @@ export async function readStudioAgentReviewSource(
   if (hookSource === null) return { kind: "waiting" };
   const checked = validateReviewSource(hookSource);
   if (!checked.valid || checked.value.productionId !== address.productionId || checked.value.stageId !== input.stageId || checked.value.version !== version) return { kind: "waiting" };
-  if (subject.kind === "revision" && subject.artifactId !== stage.artifacts.primary) {
+  const editorialSubject = await editorialSourceNamesSubject(rt, address, input.stageId, subject, checked.value, refs, version);
+  if (!editorialSubject && subject.kind === "revision" && subject.artifactId !== stage.artifacts.primary) {
     if (!primary || checked.value.itemClips !== true || !checked.value.programs.some((program) => program.digest === primary.digest)) return { kind: "waiting" };
     let matches = 0;
     for (const track of checked.value.tracks) for (const item of track.items) {
@@ -106,7 +146,7 @@ export async function readStudioAgentReviewSource(
     if (matches !== 1) return { kind: "waiting" };
     const revision = await readStudioArtifact(rt.db, { ...address, artifactId: primary.artifactId, revision: version });
     if (!revision || revision.revision.digest !== primary.digest || revision.revision.inputs?.some((ref) => ref.artifactId === subject.artifactId && ref.revision === subject.revision && ref.digest === subject.digest) !== true) return { kind: "waiting" };
-  } else if (!sourceNamesSubject(checked.value, stage.artifacts.primary, refs)) return { kind: "waiting" };
+  } else if (!editorialSubject && !sourceNamesSubject(checked.value, stage.artifacts.primary, refs)) return { kind: "waiting" };
   const sourceDigest = studioDigest(hookSource);
   const record = await indexedReview(rt, address, input.stageId, version, mode);
   if (!record || record.record.id !== studioReviewMediaId(REVIEW_PROFILE_ID, sourceDigest) || record.record.sourceDigest !== sourceDigest) return { kind: "waiting" };

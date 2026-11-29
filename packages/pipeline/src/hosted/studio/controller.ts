@@ -1072,7 +1072,9 @@ export async function openStudioCutReview(db: StateDatabase, address: StudioAddr
  if (cutWaiting !== undefined) throw new StudioControllerRefused("the cut review waits for the cut's prerequisites", [`cut_lock ${cutWaiting}`]);
  const gate = studioGateBinding(state, CUT_UNIT, "cut_lock");
  if (!gate.ok) throw new StudioControllerRefused("the cut review is not bound", gate.reasons);
- return openStudioReviewVersion(db, address, { stage: "cut", subject: { kind: "production" }, binding: gate.binding, ...openingOf(input, production), artifactFence, reviewSequence }, { ...options, expectedEpoch: fenced.epoch });
+ const decision = studioDecisionBinding(state, "cut", { kind: "production" });
+ if (!decision.ok) throw new StudioControllerRefused("the cut decision is not bound", decision.reasons);
+ return openStudioReviewVersion(db, address, { stage: "cut", subject: { kind: "production" }, binding: decision.binding, ...openingOf(input, production), artifactFence, reviewSequence }, { ...options, expectedEpoch: fenced.epoch });
 }
 
 /** Opens an intent review: the greenlight for board or plan, or the screening (L22). */
@@ -1140,7 +1142,9 @@ export async function readStudioLiveReviewBindings(db: StateDatabase, address: S
   for (const target of reviewTargetsOf(record.version)) {
    const unit = studioUnitOf(target.unitId);
    if (unit === null || !challenge.subjectKeys.includes(target.subjectKey)) continue;
-   const gate = studioGateBinding(view.state, unit, target.gate as EngineGate);
+   const gate = record.version.stage === "cut"
+    ? studioDecisionBinding(view.state, "cut", record.version.subject)
+    : studioGateBinding(view.state, unit, target.gate as EngineGate);
    if (gate.ok) bindings[target.subjectKey] = gate.binding;
   }
   if (record.version.stage === "escalation") {

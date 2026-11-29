@@ -18,16 +18,16 @@
   "artifacts": {
     "patterns": [
       "timeline",
-      "cut-proxy"
+      "sound-edit"
     ],
-    "primary": "timeline"
+    "primary": "edit-decision"
   },
   "maker": {
     "kind": "agent",
     "role": "editor"
   },
   "readers": [
-    "editor"
+    "continuity"
   ],
   "change": null,
   "flow": {

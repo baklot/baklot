@@ -182,8 +182,9 @@ async function advanceAgents(rt: StudioRuntime, address: StudioAddress, act: Stu
     await assertStudioWorkActive(runtime.db, target, expectedEpoch);
     if (act.kind === "media_ready" && input.stageId === act.stageId && answer.kind === "ready" && answer.version === act.version) signalVerified = true;
     if (scope === undefined && answer.kind === "waiting" && signalVerified) {
-      if (expectedEpoch === null) await requestCurrentCopy(runtime, target, input, expectedEpoch);
-      else mediaReviewRequired = true;
+      if (expectedEpoch === null) {
+        if (STUDIO_STAGE_MODULES[input.stageId].reviewSourceDeferred !== true) await requestCurrentCopy(runtime, target, input, expectedEpoch);
+      } else mediaReviewRequired = true;
     }
     if (answer.kind === "failed") throw new StateConflict("review copy failed");
     return answer;
@@ -289,12 +290,25 @@ async function advanceProduction(rt: StudioRuntime, address: StudioAddress, act:
   const step = await rt.production.afterAct(rt, address, await productionActOf(rt, address, act));
   if (step.waiting === true && act.kind !== "commission") throw new StudioProductionWaiting();
 }
+
+/** Editorial is loaded lazily to keep render generation off the front-door static import closure. */
+async function advanceEditorialStep(rt: StudioRuntime, address: StudioAddress, act: StudioAct, expectedEpoch: string | null, scope?: StudioReplayScope): Promise<void> {
+  if (scope !== undefined) {
+    if (scope.source.kind !== "journal" || act.kind !== "stage_call" || act.stageId !== "qc") return;
+    const { advanceFinalLock } = await import("./editorial/finishing-advance.ts");
+    await advanceFinalLock(rt, address, { expectedEpoch, expectedCallId: act.callId });
+    return;
+  }
+  const { advanceEditorial } = await import("./editorial/advance.ts");
+  await advanceEditorial(rt, address, { expectedEpoch });
+}
 /** Advance intent before agent work, so gate actions exist before the agent step. */
 export const STUDIO_AFTER_ACT_STEPS: readonly { readonly name: (typeof STUDIO_AFTER_ACT_ORDER)[number]; readonly run: StudioAdvancer }[] = [
   { name: "intent", run: advanceIntent },
   { name: "study", run: advanceStudies },
   { name: "agent", run: advanceAgents },
   { name: "production", run: advanceProduction },
+  { name: "editorial", run: advanceEditorialStep },
 ];
 
 /** Advance each installed owner in order after the act's record has been written. */
@@ -336,8 +350,13 @@ export async function afterStudioAct(rt: StudioRuntime, address: StudioAddress, 
         return "delivered";
       }
     }
+    // Editorial candidates start paid follow-ons only from their price-bound stage call, after the edit is derived.
+    const candidateVersion = act.kind === "version" && ["cut", "sound-edit", "picture", "mix", "titles-captions"].includes(act.stageId)
+      && (await readStudioArtifact(rt.db, { ...address, artifactId: act.artifactId, revision: act.revision }))?.revision.origin === "agent_proposal";
     let held = false;
     for (const step of STUDIO_AFTER_ACT_STEPS) {
+      if (candidateVersion && step.name !== "editorial") continue;
+      if (act.kind === "make_ready" && step.name !== "agent" && step.name !== "editorial") continue;
       if (step.name === "agent" && (act.kind === "proposal_accepted" || act.kind === "plan_assessed" || act.kind === "action_finished" || act.kind === "retry")) continue;
       await assertStudioWorkActive(rt.db, address, epoch);
       if (scope !== undefined) await assertStudioReplayScope(rt.db, address, epoch, scope);

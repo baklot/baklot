@@ -24,7 +24,7 @@
     "role": "mix"
   },
   "readers": [
-    "mix"
+    "sound-reviewer"
   ],
   "change": null,
   "flow": {

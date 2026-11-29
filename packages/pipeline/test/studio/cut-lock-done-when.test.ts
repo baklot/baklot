@@ -239,8 +239,23 @@ describe("the masters: derivable only after the cut lock, written as transform r
     expect(() => assertStudioArtifactDerivable(stateBeforeCut, MASTER_ID)).toThrow(StudioControllerRefused);
 
     await passCutLock(db, release, takes);
-    await passAssembly(db, release);
     await writeFinishing(db);
+    await passAssembly(db, release);
+
+    const renderedState = await stateOf(db, release);
+    for (const [artifactId, sources] of [
+      ["cut-proxy", ["edit-decision"]],
+      ["program-mix", ["edit-decision", "mix"]],
+      ["finished-cut", ["edit-decision", "picture-treatment", "titles", "program-mix"]],
+    ] as const) {
+      const render = await readStudioArtifact(db, { ...ADDRESS, artifactId });
+      expect(render?.revision.origin).toBe("transform");
+      expect(render?.revision.inputs).toEqual(sources.map((source) => {
+        const item = renderedState.artifacts.get(source)!;
+        return { artifactId: source, revision: item.revision, digest: item.digest };
+      }));
+      expect(studioArtifactCurrency(renderedState, artifactId).current).toBe(true);
+    }
 
     const inputDigest = assertStudioArtifactDerivable(await stateOf(db, release), MASTER_ID);
     await writeMaster(db, ADDRESS, inputDigest);
@@ -257,8 +272,8 @@ describe("the masters: derivable only after the cut lock, written as transform r
     const takes = await takeRefs(db, GENERATED);
     await writeCut(db, takes);
     await passCutLock(db, release, takes);
-    await passAssembly(db, release);
     await writeFinishing(db);
+    await passAssembly(db, release);
     await writeMaster(db, ADDRESS, assertStudioArtifactDerivable(await stateOf(db, release), MASTER_ID));
     expect(await cutGateStatus(db, release, "cut_lock")).toBe("passed");
 

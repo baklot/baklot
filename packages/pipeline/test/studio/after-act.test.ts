@@ -51,7 +51,7 @@ describe("afterStudioAct", () => {
   test("installed advancers follow the fixed production turn order", () => {
     expect(STUDIO_AFTER_ACT_ORDER).toEqual(["intent", "study", "agent", "production", "editorial", "delivery"]);
     const names = STUDIO_AFTER_ACT_STEPS.map((step) => step.name);
-    expect(names).toContain("intent");
+    expect(names).toEqual(["intent", "study", "agent", "production", "editorial"]);
     const positions = names.map((name) => STUDIO_AFTER_ACT_ORDER.indexOf(name));
     expect(positions.every((position) => position >= 0)).toBe(true);
     expect(positions).toEqual([...new Set(positions)].sort((a, b) => a - b));

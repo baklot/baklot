@@ -31,7 +31,11 @@ runs:
   - name: Install native media tools
     shell: bash
     run: |
-      brew install ffmpeg imagemagick librsvg whisper.cpp tesseract
+      brew install ffmpeg-full imagemagick librsvg whisper.cpp tesseract
+      ffmpeg_bin="$(brew --prefix ffmpeg-full)/bin"
+      "$ffmpeg_bin/ffmpeg" -hide_banner -filters > "$RUNNER_TEMP/ffmpeg-filters.txt"
+      grep -q ' drawtext ' "$RUNNER_TEMP/ffmpeg-filters.txt"
+      echo "$ffmpeg_bin" >> "$GITHUB_PATH"
       brew install --cask blender
 
   - name: Install Python fixture dependencies

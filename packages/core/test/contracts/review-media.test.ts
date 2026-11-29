@@ -32,6 +32,16 @@ describe("review media cross-field invariants", () => {
     expect(validateReviewSource({ ...parsed.value, programs: [parsed.value.programs[1]] }).valid).toBe(false);
     expect(validateReviewSource({ ...parsed.value, programs: [parsed.value.programs[0], parsed.value.programs[0]] }).valid).toBe(false);
   });
+  test("a sound read can bind an audio rendition beside the video without accepting ambiguous programs", () => {
+    const cut = source();
+    const video = cut.programs[0]!;
+    const audio = { key: "AUDIO", digest: `sha256:${"b".repeat(64)}`, mediaType: "audio/mp4" };
+    expect(validateReviewSource({ ...cut, programs: [video, audio] }).valid).toBe(true);
+    expect(validateReviewSource({ ...cut, programs: [audio, video] }).valid).toBe(false);
+    expect(validateReviewSource({ ...cut, programs: [video, { ...audio, mediaType: "video/mp4" }] }).valid).toBe(false);
+    expect(validateReviewSource({ ...cut, programs: [audio] }).valid).toBe(false);
+    expect(validateReviewSource({ ...cut, programs: [video, video] }).valid).toBe(false);
+  });
   test("track identities and the global item cap are enforced", () => {
     const cut = source();
     expect(validateReviewSource({ ...cut, tracks: [cut.tracks[0], cut.tracks[0]] }).valid).toBe(false);

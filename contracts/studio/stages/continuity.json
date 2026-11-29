@@ -13,12 +13,11 @@
   "kind": "gate",
   "decision": null,
   "artifacts": {
-    "patterns": [],
-    "primary": null
+    "patterns": ["timeline"],
+    "primary": "edit-decision"
   },
   "maker": {
-    "kind": "agent",
-    "role": "continuity"
+    "kind": "none"
   },
   "readers": [
     "continuity"

@@ -122,6 +122,8 @@ export interface StudioStageCallView {
  readonly stageId: StageId;
  readonly decisionStage: boolean;
  readonly waiting: boolean;
+ /** The accepted Sound edit can be sent back for a new sound-only revision. */
+ readonly reopenable?: boolean;
  readonly version: number | null;
  readonly binding: StudioStageBinding;
  readonly viewDigest: string;
@@ -129,6 +131,8 @@ export interface StudioStageCallView {
  readonly startsDigest?: string;
  /** The amounts the two calls' starts lines print, in microdollars, or null where no amount is printed. The call records the one it makes as its confirmed price. */
  readonly startsCeilings?: { readonly accept: StudioCallCeiling; readonly sendBack: StudioCallCeiling };
+ /** Whether each call would queue paid work, including work whose price is withheld. */
+ readonly startsPaidWork?: { readonly accept: boolean; readonly sendBack: boolean };
  /** The decision handler's own digest as this view was read, when the stage has one. The view digest covers it. */
  readonly decisionViewDigest?: string | null;
  readonly notReadyLine?: string;
@@ -394,7 +398,7 @@ export async function stageBindingFrom(db: StateDatabase, address: StudioAddress
   ? station : studioEvidenceStation(loadStudioStageRegistry(), station, scope);
  // A decision that shows one document alone is a call on that document, though another stage makes it: the stage binds it without owning it.
  const shown = stage.decision === null ? undefined : STUDIO_SHOWN_DOCUMENTS.only[stage.decision.humanStage];
- const artifacts = snapshots.filter((item) => shown?.includes(item.artifactId) === true || stage.artifacts.patterns.some((pattern) => matchesPattern(item.artifactId, pattern))).map((item) => ({ artifactId: item.artifactId, revision: item.revision, digest: item.digest }));
+ const artifacts = snapshots.filter((item) => shown?.includes(item.artifactId) === true || item.artifactId === stage.artifacts.primary || stage.artifacts.patterns.some((pattern) => matchesPattern(item.artifactId, pattern))).map((item) => ({ artifactId: item.artifactId, revision: item.revision, digest: item.digest }));
  const evidence: { id: string; inputDigest: string }[] = [];
  const hasPlacedChecks = includePlacedChecks && Object.values(STUDIO_INSTRUMENTS).some((entry) => Object.values(entry.stages ?? {}).some((stages) => stages.includes(stage.id)));
  if (artifacts.length === 0 || hasPlacedChecks) {
@@ -402,6 +406,8 @@ export async function stageBindingFrom(db: StateDatabase, address: StudioAddress
   const nodes = studioEvidenceNodes(view.state, scope?.medium);
   const items = await Promise.allSettled([...(view.run?.evidence ?? []), ...view.human.evidence].map(async (item) => {
    const selectedEvidence: { id: string; inputDigest: string }[] = [];
+   // Final checks runs assembly after these calls. Its later evidence is displayed on both stages, but cannot invalidate the calls that made it possible.
+   if ((stage.id === "mix" || stage.id === "titles-captions") && item.unitId === "cut" && item.gate === "assembly" && item.authority === "instrument") return selectedEvidence;
    const unit = view.evaluation?.units.find((candidate) => candidate.unit.id === item.unitId);
    const groups = unit?.instrumentBindings[item.gate];
    const live = item.authority === "human" ? unit?.bindings[item.gate] : item.authority === "instrument"
@@ -504,8 +510,10 @@ async function checkView(reader: StudioReader, address: StudioAddress, person: S
  if (view.imported !== true && ((stage.decision === null && view.decisionStage) || (stage.decision !== null && stage.decision.applies === "always" && !view.decisionStage))) throw new StateValueIntegrityError("stage decision status disagrees with the registry");
  return stage;
 }
-function checkWaiting(view: StudioStageCallView, calls: readonly StageCall[]): void {
- if (!view.waiting || (view.binding.artifacts.length === 0 && view.binding.evidence.length === 0) || (!view.decisionStage && stageCallState(calls, view.binding.digest) !== null)) refuse("not_waiting", "There is nothing to make a call on yet.");
+function checkWaiting(view: StudioStageCallView, calls: readonly StageCall[], action: "note" | "accept" | "send_back"): void {
+ const current = stageCallState(calls, view.binding.digest);
+ const reopen = view.stageId === "sound-edit" && !view.decisionStage && view.reopenable === true && current?.call === "accept" && action !== "accept";
+ if ((view.binding.artifacts.length === 0 && view.binding.evidence.length === 0) || (!reopen && (!view.waiting || (!view.decisionStage && current !== null)))) refuse("not_waiting", "There is nothing to make a call on yet.");
 }
 /** Refuses a call while its stage's review media is being prepared. */
 export function assertStageCallReady(view: StudioStageCallView): void {
@@ -587,7 +595,7 @@ async function recordCall(rt: StudioRuntime, address: StudioAddress, input: Stag
   await assertStudioWorkActive(tx, address, workFence.epoch);
   if (input.guard !== undefined) await input.guard(tx);
   const current = await stageContext(tx, address, input.view);
-  checkWaiting(input.view, current.calls);
+  checkWaiting(input.view, current.calls, input.call);
   await assertStageCallReviewMediaCurrent(tx, address, input.view);
   if (input.call === "accept") assertStageNotesCanAccept(current.notes);
   const noteIds = input.call === "send_back" ? assertStageNotesCanSendBack(current.notes, input.view.binding.digest) : [];
@@ -637,7 +645,7 @@ export async function pinStageNote(rt: StudioRuntime, address: StudioAddress, in
   await assertStudioWorkActive(tx, address, input.expectedEpoch);
   if (input.authorize !== undefined) await input.authorize(tx);
   const current = await stageContext(tx, address, input.view);
-  if (input.candidateTarget === undefined) checkWaiting(input.view, current.calls);
+  if (input.candidateTarget === undefined) checkWaiting(input.view, current.calls, "note");
   else if (input.authorize === undefined) refuse("not_eligible", "the candidate must be checked in this transaction");
   const targets = input.targets ?? { stageId: input.view.stageId, version: input.view.version, source: null, images: [], documents: [] };
   let anchor: StageNoteAnchor | null;
