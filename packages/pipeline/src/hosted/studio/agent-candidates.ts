@@ -304,7 +304,16 @@ async function candidateViewState(rt: StudioRuntime, address: StudioAddress, can
     if (!record || record.withdrawal !== null || record.answer?.body !== answer.body || record.answer.version !== answerVersion(work, medium)) throw new StudioStageCallRefused("view_changed", "the candidate's note answers moved");
   }
   const previousCandidate = work.from === null ? null : await db.get(agentCandidatePath(address, work.from.candidateId));
-  const stageIds = loadStudioStageRegistry().inPhaseOrder.map((stage) => stage.id);
+  // The call heads the candidate was made on are those of the stages its context reads: its inputs. A call on any other stage, such as
+  // the one the studio records for the Mix a moment after it is accepted, is not part of what this candidate was made from, and must
+  // not make a person who loaded the page before it land read "the candidate view moved" when they accept.
+  const registry = loadStudioStageRegistry();
+  const definition = medium === "audio" && commission !== null
+    ? effectiveStageDefinition(registry, candidate.stageId, { medium: "audio", form: commission.form, story: commission.story }).definition
+    : registry.byId[candidate.stageId];
+  const stageIds = definition.inputs[0] === "*"
+    ? registry.inPhaseOrder.filter((stage) => stage.id !== candidate.stageId).map((stage) => stage.id)
+    : definition.inputs.filter((id): id is CreativeStation => id !== "*");
   const inputHeads = await Promise.all(stageIds.map((stage) => readStageCallsHead(db, address, stage)));
   // Reconstruct the material before this candidate's own note answers and head replacement.
   // No content is invented: these overlays only hide the two writes completion itself made.

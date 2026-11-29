@@ -33,7 +33,7 @@ describe("sound intent policy", () => {
   }
  });
 
- test("intent and production suppliers form a shot-free sound policy", () => {
+ test("intent and production suppliers form a shot-free sound policy with the edit lock and the assembly gate", () => {
   const produce = studioProducePolicyGates({ medium: "audio", release: STUDIO_GATE_RELEASE, confirmed: {} });
   const parsed = validateStudioPolicySnapshot({ ...f3Policy(), gates: [...STUDIO_AUDIO_INTENT_GATE_RECORDS, ...produce] });
   if (!parsed.valid) throw new Error(JSON.stringify(parsed.failures));
@@ -44,6 +44,8 @@ describe("sound intent policy", () => {
    ["intent", "intent", "screening"],
    ["produce", "audio", "technical"],
    ["produce", "audio", "review"],
+   ["produce", "cut", "cut_lock"],
+   ["produce", "cut", "assembly"],
   ]);
  });
 });

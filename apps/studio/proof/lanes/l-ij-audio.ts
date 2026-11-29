@@ -10,6 +10,8 @@ import { withArtifactScope } from "../../../../packages/core/src/gcs-store.ts";
 import { createStudioKieTransport } from "../../../../packages/cli/src/studio/kie-transport.ts";
 import { hostedActionPath, type Action } from "../../../../packages/pipeline/src/hosted/production-state.ts";
 import { validateProductionPlanAudioV1 } from "../../../../packages/core/src/production-plan-audio-v1.ts";
+import { graphStateOf } from "../../../../packages/pipeline/src/hosted/studio/evaluation.ts";
+import { studioArtifactCurrency } from "../../../../packages/pipeline/src/hosted/studio/graph.ts";
 import { readStudioArtifact, writeStudioArtifact } from "../../../../packages/pipeline/src/hosted/studio/artifact-store.ts";
 import { readStudioAnimaticEvidence } from "../../../../packages/pipeline/src/hosted/studio/animatic-record.ts";
 import { readStudioProductionView, loadStudioBindingState, recompileStudioPlan } from "../../../../packages/pipeline/src/hosted/studio/controller.ts";
@@ -91,6 +93,9 @@ async function submitDocuments(client: Client, bound: Bound, docs: readonly { ar
   });
 }
 
+/** Set by the run: what the store says about the currency of the artifacts a stage waits on, so a stage that never becomes ready names why. */
+let diagnoseStore: (() => Promise<string>) | null = null;
+
 async function waitStage(page: Page, root: string, stageId: string, condition: (view: StudioStageView) => boolean): Promise<StudioStageView> {
   const end = Date.now() + 120_000;
   let view: StudioStageView | undefined;
@@ -99,7 +104,7 @@ async function waitStage(page: Page, root: string, stageId: string, condition: (
     if (condition(view)) return view;
     await Bun.sleep(300);
   }
-  throw new Error(`${stageId} did not become ready: ${JSON.stringify({ status: view?.status, call: view?.call, candidate: view?.candidate })}`);
+  throw new Error(`${stageId} did not become ready: ${JSON.stringify({ status: view?.status, call: view?.call, candidate: view?.candidate })}; ${diagnoseStore === null ? "" : await diagnoseStore()}`);
 }
 
 function requireThat(value: unknown, message: string): asserts value {
@@ -258,6 +263,14 @@ async function runAudio(stack: LaneStack): Promise<readonly string[]> {
   const address = { accountId: stack.accountId, productionId };
   const db = stack.local.deps.db;
   const root = `/api/studio/productions/${encodeURIComponent(productionId)}`;
+  diagnoseStore = async () => {
+    const state = (await readStudioProductionView(db, address, STUDIO_GATE_RELEASE)).state;
+    return ["recording-set", "timeline", "sound-edit", "edit-decision", "cut-proxy", "captions", "program-mix"].map((id) => {
+      const held = state.artifacts.get(id);
+      const currency = studioArtifactCurrency(graphStateOf(state), id);
+      return `${id}@${held?.revision ?? "-"} current=${currency.current}${currency.reasons.length ? ` (${currency.reasons.join("; ").slice(0, 200)})` : ""}`;
+    }).join(" | ");
+  };
   stack.providers.setAddress(address);
   await seedAudioDocuments(db, address);
   const route = await readStudioArtifact(db, { ...address, artifactId: "routing/class/temp-score" });
@@ -495,12 +508,17 @@ async function runAudio(stack: LaneStack): Promise<readonly string[]> {
     lines.push("audio unit: both recordings measured by the audio technical gate, which passed");
     const listening = await stageJson<StudioStageView>(page, `${root}/stages/screening`);
     requireThat(listening.status.stamp === "passed", `the owner's Listening review is not accepted after the screener approved: ${JSON.stringify(listening.status)}`);
-    for (let i = 0; i < 200; i++) {
+    // The Recording call opens when the recordings' review copy plays, as a person waits for it. A copy that is still being prepared when this
+    // gives up is a failure that says so, never a silent fall-through to an accept the page correctly refuses.
+    let recordingReady = false;
+    const recordingUntil = Date.now() + 180_000;
+    for (let i = 0; Date.now() < recordingUntil; i++) {
       const view = await stageJson<StudioStageView>(page, `${root}/stages/voice`);
-      if (view.call.kind === "decide" && view.call.accept.enabled) break;
+      if (view.call.kind === "decide" && view.call.accept.enabled) { recordingReady = true; break; }
       if (i % 5 === 0) await nudgeStudioWork(work, address, { budgetMs: 60_000 });
       await Bun.sleep(100);
     }
+    requireThat(recordingReady, `Recording never became ready to accept within 180 seconds: ${JSON.stringify((await stageJson<StudioStageView>(page, `${root}/stages/voice`)).call)}`);
     const recordingCall = await decide(page, root, "voice");
     requireThat(recordingCall.ok, `Recording could not be accepted: ${recordingCall.detail} status=${JSON.stringify((await stageJson<StudioStageView>(page, `${root}/stages/voice`)).status)}`);
     lines.push("Listening review accepted for the owner; Recording accepted over HTTP");
@@ -520,13 +538,27 @@ async function runAudio(stack: LaneStack): Promise<readonly string[]> {
     const accepted = await decide(page, root, "cut");
     requireThat(accepted.ok, `First cut could not be accepted over HTTP: ${accepted.detail}`);
     const clickCall = async (id: string, passkey: boolean) => {
-      await waitStage(page, root, id, (view) => view.call.kind === "decide" && view.call.accept.enabled);
+      const first = await waitStage(page, root, id, (view) => view.call.kind === "decide" && view.call.accept.enabled);
       await page.goto(`${stack.local.origin}/studio/${encodeURIComponent(productionId)}/${id}`, { waitUntil: "load" });
       await page.waitForSelector(`main[data-screen="${id}"][data-ready="true"]`);
       const done = page.waitForResponse((item) => new URL(item.url()).pathname === `${root}/stages/${id}/calls${passkey ? "/record" : ""}` && item.request().method() === "POST", { timeout: 60_000 });
+      const shown = await stageJson<StudioStageView>(page, `${root}/stages/${id}`);
       await page.locator('[data-action="accept"]').click();
       const result = await done;
-      requireThat(result.status() === 200, `${id} accept refused: ${result.status()} ${await result.text()}`);
+      if (result.status() !== 200) {
+        // Name what moved between the view the page carried and the view now, so a refusal is a diagnosis and not a flake.
+        const now = await stageJson<StudioStageView>(page, `${root}/stages/${id}`);
+        const moved: string[] = [];
+        const walk = (path: string, before: unknown, after: unknown): void => {
+          if (JSON.stringify(before) === JSON.stringify(after)) return;
+          if (before !== null && after !== null && typeof before === "object" && typeof after === "object" && !Array.isArray(before)) {
+            for (const key of new Set([...Object.keys(before), ...Object.keys(after as object)])) walk(`${path}.${key}`, (before as Record<string, unknown>)[key], (after as Record<string, unknown>)[key]);
+          } else moved.push(`${path}: ${JSON.stringify(before)?.slice(0, 160)} -> ${JSON.stringify(after)?.slice(0, 160)}`);
+        };
+        walk("view(page load -> now)", shown, now);
+        walk("view(first ready read -> now)", first, now);
+        throw new Error(`${id} accept refused: ${result.status()} ${await result.text()}; moved since the page load: ${moved.slice(0, 12).join(" | ") || "nothing visible"}`);
+      }
     };
     await clickCall("continuity", false);
     await clickCall("sound-edit", false);

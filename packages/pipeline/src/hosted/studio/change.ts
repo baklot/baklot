@@ -896,7 +896,9 @@ function readsPlan(state: StudioBindingState, gate: string): boolean {
  */
 export function studioAfterChange(before: StudioBindingState, replacements: readonly StudioArtifactSnapshot[]): StudioBindingState {
  const changed = new Map(replacements.map((artifact) => [artifact.artifactId, artifact]));
- const artifacts = [...before.artifacts.values()].filter((artifact) => artifact.artifactId !== PLAN_ARTIFACT).map((artifact) => {
+ // A sound-only production's plan is the audio plan, which a change to its documents does not recompile here: it stays as it was.
+ const audio = before.medium === "audio";
+ const artifacts = [...before.artifacts.values()].filter((artifact) => audio || artifact.artifactId !== PLAN_ARTIFACT).map((artifact) => {
   const replacement = changed.get(artifact.artifactId);
   if (replacement !== undefined) changed.delete(artifact.artifactId);
   return replacement ?? artifact;
@@ -904,6 +906,8 @@ export function studioAfterChange(before: StudioBindingState, replacements: read
  artifacts.push(...changed.values());
  const binding = {
   productionId: before.productionId, policy: before.policy, release: before.release,
+  // The medium decides which graph inputs apply: a state without it reads as a picture production and drops the sound-only ones.
+  ...(before.medium === undefined ? {} : { medium: before.medium }),
   ...(before.series === undefined ? {} : { series: before.series === null ? null : { seriesId: before.series.seriesId, artifacts: [...before.series.artifacts.values()] } }),
   ...(before.layers === undefined ? {} : { layers: before.layers }),
  };
