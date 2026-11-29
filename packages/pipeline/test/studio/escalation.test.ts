@@ -18,6 +18,7 @@ import { applyStudioEscalationOutcome, prepareStudioEscalationChoice, prepareStu
 import { prepareStudioAdmission } from "../../src/hosted/studio/admission.ts";
 import { studioShotAttempts } from "../../src/hosted/studio/attempts.ts";
 import { enqueueStudioGeneration, loadStudioGenerationContext } from "../../src/hosted/studio/generation.ts";
+import { newStudioCallBudget, studioCallBudgetId } from "../../src/hosted/studio/call-budget.ts";
 import { readStudioProductionRead } from "../../src/hosted/studio/production-read.ts";
 import type { StudioReviewDecision } from "../../../core/src/studio/review.ts";
 import { challengeIdOf, loadStudioReviewState, type StudioReviewChallengeRecord, type StudioReviewConsumed, type StudioReviewState } from "../../src/hosted/studio/review.ts";
@@ -190,8 +191,11 @@ describe("escalation application", () => {
   expect(await loadStudioAppliedEscalations(world.db, ADDRESS, await loadStudioReviewState(world.db, ADDRESS))).toEqual([]);
   await expect(enqueueStudioGeneration(world.db, ADDRESS, { shotId: "SH03", artifact: "shot-still" }, { release: world.release, clock })).rejects.toThrow("an escalation is required");
   const consentPath = `${studioReviewChallengePath(ACCOUNT, ADDRESS.productionId, challengeId)}/escalationChoice/current`;
+  if (selected.choice.maximumMicros === null) throw new Error("fixture choice has no finite price");
+  const budget = newStudioCallBudget(ADDRESS, studioCallBudgetId("decision", challengeId), selected.choice.maximumMicros);
   await world.db.transaction(async (tx) => {
    tx.create(consentPath, { challengeId, shotId: "SH03", choiceId: selected.choice.id, maximumMicros: selected.choice.maximumMicros });
+   tx.create(budget.path, budget.value);
   });
   const approved: NonNullable<StudioEscalationApplyOptions["assertApprovedChoice"]> = async (tx, appliedDecision, current) => {
    const consent = await tx.get<{ challengeId: string; shotId: string; choiceId: string; maximumMicros: number }>(consentPath);
@@ -236,9 +240,9 @@ describe("escalation application", () => {
     },
    })),
   };
-  await expect(enqueueStudioGeneration(racing, ADDRESS, { shotId: "SH03", artifact: "shot-still" }, { release: world.release, clock })).rejects.toThrow("generation input moved");
+  await expect(enqueueStudioGeneration(racing, ADDRESS, { shotId: "SH03", artifact: "shot-still", spendBudgetId: budget.value.budgetId }, { release: world.release, clock })).rejects.toThrow("generation input moved");
 
-  const enqueued = await enqueueStudioGeneration(world.db, ADDRESS, { shotId: "SH03", artifact: "shot-still" }, { release: world.release, clock });
+  const enqueued = await enqueueStudioGeneration(world.db, ADDRESS, { shotId: "SH03", artifact: "shot-still", spendBudgetId: budget.value.budgetId }, { release: world.release, clock });
   expect(enqueued.payload.attempt).toBe(3);
   const lease = await claimAction(world.db, enqueued.actionId, enqueued.production.revision);
   const runtime = runtimeOf(world.release, spend);
