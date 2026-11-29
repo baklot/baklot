@@ -10,6 +10,7 @@ import { hostedProductionPath, type StateDatabase, type StateTransaction } from 
 import { withArtifactScope } from "../../../../../core/src/gcs-store.ts";
 import { canonicalStateJson, StateValueIntegrityError } from "../../state-values.ts";
 import { readStudioArtifact, writeStudioArtifact } from "../artifact-store.ts";
+import { captureStudioAudioConsent, studioAudioReviewConsent } from "../audio/consent.ts";
 import { studioArtifactPointerPath, studioDigest, type StudioEditorialRuntime, type StudioRuntime } from "../contract.ts";
 import type { StudioAddress } from "../controller-core.ts";
 import type { StudioMediaStore, StudioStoredMedia } from "../media-ports.ts";
@@ -99,6 +100,14 @@ function failedRun(record: StudioEditorialRender | null): StudioEditorialRenderR
   const failure = record?.failure;
   const detail = failure ? `${failure.code}: ${failure.detail || "The worker gave no further detail."}` : "render_failed: No failure record was available.";
   return { disposition: "failed", record, detail };
+}
+
+/** A sound-only render reads a recording that has no consent on record, or whose consent was withdrawn: it waits, and the attempt does not count. */
+class EditorialConsentHeld extends Error {
+  constructor(reason: string) {
+    super(`recording consent is ${reason}`);
+    this.name = "EditorialConsentHeld";
+  }
 }
 
 /** The claim this execution holds is no longer the record's claim. Nothing more is written. */
@@ -573,7 +582,7 @@ async function holdClaim(
   record: StudioEditorialRender,
   claim: Claim,
   now: () => number,
-  stopped: StudioWorkStopped,
+  stopped: StudioWorkStopped | EditorialConsentHeld,
 ): Promise<StudioEditorialRenderRun> {
   const held = await releaseClaim(rt, address, record.renderId, claim, now, true);
   return { disposition: "held", record: held, detail: stopped.message.slice(0, 500) };
@@ -602,7 +611,7 @@ async function recover(
         return await holdClaim(rt, address, record, claim, now, stopped);
       }
     }
-    if (error instanceof StudioWorkStopped) return await holdClaim(rt, address, record, claim, now, error);
+    if (error instanceof StudioWorkStopped || error instanceof EditorialConsentHeld) return await holdClaim(rt, address, record, claim, now, error);
     const queued = await releaseClaim(rt, address, record.renderId, claim, now);
     const detail = error instanceof Error ? `${error.name}: ${error.message}`.slice(0, 500) : "unknown error";
     return { disposition: "retry", record: queued, detail };
@@ -652,6 +661,10 @@ export async function runStudioEditorialRender(
   let result: StudioEditorialRenderRun;
   try {
     const plan = await readPlan(rt.media.store, address, record);
+    const scope = { refs: record.inputs, digests: plan.inputs.map((input) => input.digest) };
+    const consent = await captureStudioAudioConsent(rt.db, address, scope);
+    const covered = await rt.db.transaction((tx) => studioAudioReviewConsent(tx, address, iso(now()), consent, scope));
+    if (!covered.covered) throw new EditorialConsentHeld(covered.reason);
     const sources: ProgramInputSource[] = [];
     for (const input of plan.inputs) sources.push(await sourceOf(rt.media.store, address, input));
     await renewClaim(rt, address, renderId, claim, now);

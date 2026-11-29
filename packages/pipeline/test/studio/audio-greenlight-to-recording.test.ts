@@ -25,11 +25,15 @@ import { ledgerRights } from "../../src/hosted/studio/production-rights.ts";
 import { prepareStudioDecision, recordStudioDecision } from "../../src/hosted/studio/review.ts";
 import { readStageBinding, studioStageCallPath, studioStageCallsHeadPath } from "../../src/hosted/studio/stage-calls.ts";
 import { readStudioStageView } from "../../src/hosted/studio/stage-view.ts";
+import { STUDIO_TITLE_FORMAT, studioTitlePath } from "../../src/hosted/studio/title.ts";
 import { loadStudioStageRegistry } from "../../src/hosted/studio/stage-registry.ts";
 import { addStudioRecording } from "../../src/hosted/studio/audio/recordings.ts";
 import { makeStudioListeningRough } from "../../src/hosted/studio/audio/listening-rough.ts";
 import { readStudioTranscripts, transcribeStudioRecording } from "../../src/hosted/studio/audio/transcripts.ts";
 import { advanceEditorial } from "../../src/hosted/studio/editorial/advance.ts";
+import { lockStudioProduce } from "../../src/hosted/studio/lock.ts";
+import { studioRightsHistoryPath, studioRightsPath } from "../../src/hosted/studio/rights-ledger.ts";
+import type { RightsRecord } from "../../../core/src/studio/rights.ts";
 import { canMakeFinal } from "../../src/hosted/studio/editorial/finishing-candidates.ts";
 import { AUDIO_CLOCK, audioRecordingFixture } from "./fixtures/audio-recording.ts";
 import { passkeyResponse, testPasskeyVerifier } from "./fixtures/greenlight-passkey.ts";
@@ -129,6 +133,7 @@ describe("sound intent through recording with a worker-rendered seeded rough", (
       const screening = await approve(w.db, w.address, "screening", screener);
       expect(screening.decision).toBe("approve");
       // Regression (on main since #333): a human decision is recorded on the gate binding, so the stage view must judge it against that binding.
+      await w.db.transaction(async (tx) => tx.set(studioTitlePath(w.address.accountId, w.address.productionId), { format: STUDIO_TITLE_FORMAT, title: "A recorded conversation" }));
       const accepted = { hasPasskey: true, timeZone: "UTC", reads: { release, agentGrants: [] } };
       for (const stageId of ["shot-plan", "screening"] as const) {
         expect((await readStudioStageView({ ...w.rt, release, media: w.media }, w.address, w.person, stageId, accepted)).status.stamp).toBe("passed");
@@ -168,6 +173,20 @@ describe("sound intent through recording with a worker-rendered seeded rough", (
       expect(await advanceEditorial(editorial, w.address)).toEqual({ renderIds: [], started: false });
       expect(await canMakeFinal(editorial, w.address)).toMatchObject({ ok: false, line: "This stage waits for the picture lock: the picture has to stop changing first." });
       expect((await loadStudioRun(w.db, w.address, (await readStudioHead(w.db, w.address))!)).run.stations.find((station) => station.slug === "produce")?.status).not.toBe("locked");
+
+      // Recording consent holds the produce lock, ahead of the units' own gates: it is refused for the withdrawn consent, not for a unit that has not passed.
+      await expect(lockStudioProduce(w.db, w.address, leaseOptions)).rejects.toMatchObject({ message: "produce is not locked: a unit has not passed" });
+      const layer = { kind: "project" as const, projectId: "own" };
+      await w.db.transaction(async (tx) => {
+        const path = studioRightsPath(w.address.accountId, layer, grant.useId);
+        const original = await tx.get<RightsRecord>(path);
+        if (!original) throw new Error("the consent grant is missing");
+        tx.create(studioRightsHistoryPath(w.address.accountId, layer, original.useId, 1), original);
+        tx.set(path, { ...original, status: "withdrawn", withdrawnAt: new Date(AUDIO_CLOCK() - 1000).toISOString(), withdrawnBy: w.person });
+      });
+      await expect(lockStudioProduce(w.db, w.address, leaseOptions)).rejects.toMatchObject({
+        message: "produce is not locked: a recording has no consent on record", reasons: ["recording consent is rights_withdrawn"],
+      });
     } finally { await source.dispose(); await speech.dispose(); await w.close(); }
   }, 180_000);
 });

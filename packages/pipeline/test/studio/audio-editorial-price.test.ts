@@ -27,7 +27,7 @@ describe("the audio editorial makers wait for a confirmed price", () => {
 
       const workId = `work_${(stageId.length % 10).toString().repeat(64)}`;
       const work = { ...workFixture, workId, productionId: w.address.productionId, stageId, role: make.role, executor: "studio", state: "held",
-        hold: { reason: "spend_refused", detail: STUDIO_EDITORIAL_PRICE_LINE, at: "2026-11-15T12:00:00Z" },
+        hold: { reason: "spend_refused", detail: STUDIO_EDITORIAL_PRICE_LINE },
         budgetId: studioEditorialMakeBudgetId(workId) };
       await w.db.transaction(async (tx) => tx.set(agentWorkPath(w.address, workId), work));
       const record = await readAgentWork(w.db, w.address, workId);
