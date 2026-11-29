@@ -65,7 +65,7 @@ const IMPLEMENTED = ["animatic-currency", "animatic-render-otio", "audio-plan-pr
 const MEDIA_SETS: Readonly<Record<string, readonly string[]>> = {
  "container-facts-ffprobe": ["cel_animation", "photoreal"], "shot-inspection": ["cel_animation", "photoreal"], "still-decode-dimensions": ["image"],
  "still-forbidden-text": [], "still-plate-state": [], "technique-starts-on-still": ["cel_animation", "photoreal"],
- "passage-join-instruments": [], "bridge-continuity-composite": [],
+ "passage-join-instruments": ["cel_animation", "photoreal"], "bridge-continuity-composite": ["cel_animation", "photoreal"],
  ...Object.fromEntries(SOUND_INSTRUMENTS.map((id) => [id, ["audio"]])),
  "archive-matches-request": ["document"], "package-inspection": ["document"],
 };
