@@ -12,7 +12,7 @@ import { fenceStudioWorkDatabase, loadStudioRun, readStudioHead, type StudioAddr
 import { isStudioState } from "../kind.ts";
 import { studioConsentUseTerms } from "../production-rights.ts";
 import { readStudioPlacement } from "../projects.ts";
-import { prepareStudioRightsInTransaction, readStudioRightsByLayer, studioLiveRightsUses, studioRightsCover, studioRightsIndexPath } from "../rights-ledger.ts";
+import { prepareStudioRightsInTransaction, readStudioRightsByLayer, studioLiveRightsUses, studioRightsCover, studioRightsGrantCovers, studioRightsIndexPath } from "../rights-ledger.ts";
 import { assertStudioWorkActive, StudioWorkStopped } from "../resume-hold.ts";
 import { prepareStudioOpenWork } from "../open-work-index.ts";
 import { prepareStudioTranscription } from "./transcription-work.ts";
@@ -51,7 +51,9 @@ async function consentRecords(reader: Pick<StateTransaction, "get">, address: St
 function covers(records: readonly RightsRecord[], speakers: readonly { readonly id: string; readonly name: string; readonly role: string; readonly personId?: string }[], recordingId: string, at: string, terms: RightsRecord["terms"], cited?: readonly string[]): RightsRecord[] {
  return speakers.map((speaker, index) => {
   if (speaker.role !== "known_person" || !speaker.personId) throw new StudioRecordingRefused("consent_missing", consentLine(speaker.name, records, speaker.personId ?? "", false));
-  const result = studioRightsCover(records, { kind: "consent", subject: speaker.personId, at, scope: "cue", scopeId: recordingId, terms, ...(cited === undefined ? {} : { cites: cited[index]! }) });
+  // A new take is covered by the grant that is active for it. An earlier take that cites a withdrawn grant stays held on its own, and must not close intake.
+ const use = { kind: "consent" as const, subject: speaker.personId, at, scope: "cue" as const, scopeId: recordingId, terms };
+ const result = cited === undefined ? studioRightsGrantCovers(records, use) : studioRightsCover(records, { ...use, cites: cited[index]! });
   if (!result.covered) throw new StudioRecordingRefused(result.reason === "rights_withdrawn" ? "consent_withdrawn" : "consent_missing", consentLine(speaker.name, records, speaker.personId, result.reason === "rights_withdrawn", cited?.[index]));
   return result.grant;
  });
