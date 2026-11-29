@@ -596,7 +596,7 @@ for (const [medium, stages] of [["picture", pictureStages], ["audio", audioStage
 }
 
 const extraDocuments: Readonly<Record<string, readonly string[]>> = {
-  "beat-map": ["script"], claims: ["references"], "dialogue-voice": ["script", "cast"],
+  "beat-map": ["script"], bridges: ["animatic"], claims: ["references"], "dialogue-voice": ["script", "cast"],
   "direction-book": ["directions", "premise", "constraints", "poc-study/*"], pages: ["constraints"],
   screening: ["animatic"],
   "series-memory": ["series-state", "brand", "product", "ident", "direction-book", "cast", "canon", "references", "@series"],

@@ -11,7 +11,7 @@ import { STUDIO_STAGE_MODULES } from "./index.ts";
  * @current-recordings limits bound recording and transcript artifacts to the current takes.
  */
 export const STUDIO_STAGE_DOCUMENT_INPUTS: Readonly<Record<CreativeStation, readonly string[]>> = {
-  "animatic": [], "archive": [], "audience": [], "beat-map": ["script"], "bridges": [],
+  "animatic": [], "archive": [], "audience": [], "beat-map": ["script"], "bridges": ["animatic"],
   "brief": [], "claims": ["references"], "constitution": [], "constraints": [], "continuity": [],
   "cut": [], "cut-review": [], "deliverable-intent": [], "destinations": [],
   "dialogue-voice": ["script", "cast"], "direction-book": ["directions", "premise", "constraints", "poc-study/*"],

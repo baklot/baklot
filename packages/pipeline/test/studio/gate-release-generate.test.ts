@@ -60,7 +60,7 @@ const BOARD_MANIFEST = "manifests/studio-controls/board-index.json";
 const PICTURE = ["bridge-continuity-composite", "container-facts-ffprobe", "passage-join-instruments", "shot-inspection", "still-decode-dimensions", "still-forbidden-text", "still-plate-state", "technique-starts-on-still"]; // W2-MEASURE picture slice
 const SOUND_INSTRUMENTS = ["audio-cohesion-rendered-mix", "audio-duration-transcript-continuity", "loudness-measured", "narration-overlap", "score-duration-continuity", "sound-duration-continuity"];
 const DELIVERY = ["archive-matches-request", "caption-timing-vs-narration-cues", "claim-integrity", "conformance-to-locked-edit", "edit-validity-buildtimeline", "package-inspection"];
-const IMPLEMENTED = ["animatic-currency", "animatic-render-otio", "audio-plan-preflight", "authoring-checks", "board-index", "canon-guard", "intro-conformance", "intro-cut-conformance", "plan-preflight", "plan-preflight-new-checks", "voice-continuity", ...PICTURE, "series-inheritance-digest", "shared-inheritance-digest", ...SOUND_INSTRUMENTS, ...DELIVERY];
+const IMPLEMENTED = ["animatic-currency", "animatic-render-otio", "audio-plan-preflight", "authoring-checks", "board-index", "canon-guard", "intro-conformance", "intro-cut-conformance", "join-sound-timing", "plan-preflight", "plan-preflight-new-checks", "voice-continuity", ...PICTURE, "series-inheritance-digest", "shared-inheritance-digest", ...SOUND_INSTRUMENTS, ...DELIVERY];
 /** The control sets each media instrument carries: one per medium its graph nodes list that has a whole manifest. An instrument whose checks only a model reads has none. */
 const MEDIA_SETS: Readonly<Record<string, readonly string[]>> = {
  "container-facts-ffprobe": ["cel_animation", "photoreal"], "shot-inspection": ["cel_animation", "photoreal"], "still-decode-dimensions": ["image"],
@@ -433,10 +433,13 @@ describe("registry 8 re-binding", () => {
 describe("registry 18 unimplemented instruments", () => {
  test("required checks hold their gates while unarmed optional checks do not decide", async () => {
   const state = starterState(STUDIO_GATE_RELEASE);
+  // Cut timing is implemented; the unregistered path is exercised over a registry that lacks it, as the audio plan check is below.
+  const withoutTiming = { ...STUDIO_INSTRUMENTS };
+  delete withoutTiming["join-sound-timing"];
   for (const [kind, gate, instrument, holding] of [
    ["intent", "animatic", "join-sound-timing", []],
   ] as const) {
-   const outcome = await instrumentOutcome(state, { kind, id: kind, params: {} }, gate, `unregistered-${instrument}`, STUDIO_GATE_RELEASE, BASE_INPUT.deps);
+   const outcome = await instrumentOutcome(state, { kind, id: kind, params: {} }, gate, `unregistered-${instrument}`, STUDIO_GATE_RELEASE, BASE_INPUT.deps, { registry: withoutTiming });
    expect(outcome.checks?.find((check) => check.instrument === instrument)).toEqual({
     instrument, check: "release", result: "held", reasons: [`unimplemented: ${instrument} has no registry entry`], decides: false,
    });

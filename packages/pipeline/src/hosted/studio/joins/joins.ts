@@ -51,8 +51,11 @@ export function studioJoinsOf(plan: ProductionPlanV3, artifacts: ReadonlyMap<str
   return { joins, replaced };
 }
 
-/** How a join hands over, in words (3.1): the method, the frames, the sound across it, and each neighbour that has too little footage to spare. */
-export function studioJoinHow(join: StudioJoin, plan: ProductionPlanV3, bridgeArmed = false): string {
+/**
+ * How a join hands over, in words (3.1): the method, the frames, the sound across it, and each neighbour that has too little footage to
+ * spare. With no plan to read the neighbours' handles from, no shortfall is claimed.
+ */
+export function studioJoinHow(join: StudioJoin, plan: ProductionPlanV3 | null, bridgeArmed = false): string {
   const document = join.document;
   let how: string;
   if (document.method === "cut") how = "cut";
@@ -67,7 +70,7 @@ export function studioJoinHow(join: StudioJoin, plan: ProductionPlanV3, bridgeAr
   if (document.audioRelation === "j_cut") how += `, sound starts ${document.audioOverlapFrames ?? 0} frames before the picture`;
   if (document.audioRelation === "l_cut") how += `, sound carries ${document.audioOverlapFrames ?? 0} frames past the cut`;
   if (document.audioRelation === "continuous_bed") how += ", the music runs under it";
-  if (document.method !== "cut" && document.frames > 0) {
+  if (plan !== null && document.method !== "cut" && document.frames > 0) {
     for (const shotId of [join.from, join.to]) {
       const handle = plan.shots.find((shot) => shot.id === shotId)?.handleFrames ?? 0;
       if (handle < document.frames) how += ` (${shotId} has ${handle} frames to spare; this needs ${document.frames})`;
@@ -77,7 +80,7 @@ export function studioJoinHow(join: StudioJoin, plan: ProductionPlanV3, bridgeAr
 }
 
 /** The player's label for a join: `{from} to {to}: {how}` without the reason. */
-export function studioPlanJoinLabel(join: StudioJoin, plan: ProductionPlanV3, bridgeArmed = false): string {
+export function studioPlanJoinLabel(join: StudioJoin, plan: ProductionPlanV3 | null, bridgeArmed = false): string {
   return `${join.from} to ${join.to}: ${studioJoinHow(join, plan, bridgeArmed)}`;
 }
 

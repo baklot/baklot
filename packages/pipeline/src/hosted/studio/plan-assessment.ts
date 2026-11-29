@@ -34,6 +34,7 @@ import { deliverStudioJournalAct } from "./act-journal.ts";
 import { prepareStudioActJournal, type StudioActToken } from "./act-journal-store.ts";
 import { assertStudioWorkActive, readStudioReviewedRelease, readStudioWorkFence, studioReleaseScope, StudioWorkStopped } from "./resume-hold.ts";
 import { studioAgentReadWords } from "./agent-context.ts";
+import { omitHeldBridgeRequests } from "./joins/reader-scope.ts";
 import { newAgentReadId, recordAgentReadInTransaction } from "./agent-reads.ts";
 import { STUDIO_GATE_RELEASE } from "./release-data.ts";
 
@@ -232,7 +233,8 @@ export async function readStudioPlanBound(
   challengeId: planChallengeId(pending.action.id, pending.payload.binding),
   planRevision: pending.payload.planRevision,
   binding: pending.payload.binding,
-  plan: state.plan.plan,
+  // The assessing agent reads the plan, not what a held generated bridge would be sent: its prompt is not handed to a reader (L-IJ 3.5).
+  plan: omitHeldBridgeRequests(state.plan.plan),
   references: [],
   instruction: PLAN_INSTRUCTION,
   resultSchema: PLAN_RESULT_SCHEMA,
