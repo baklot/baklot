@@ -430,7 +430,7 @@ export async function studioRoundRosterChanged(rt: StudioRuntime, address: Studi
   return frozen !== null && (frozen.length !== live.length || frozen.some((id, index) => id !== live[index]));
 }
 
-function decisionParts(snapshot: RoundSnapshot, call: "accept" | "send_back", outcome?: StudioReviewOutcome): { readonly decision?: { readonly value: "approve" | "reject"; readonly reason?: string }; readonly vector?: readonly StudioVectorItem[]; readonly outcome?: StudioReviewOutcome } {
+function decisionParts(snapshot: RoundSnapshot, call: "accept" | "send_back", round: StudioRoundStage, outcome?: StudioReviewOutcome): { readonly decision?: { readonly value: "approve" | "reject"; readonly reason?: string }; readonly vector?: readonly StudioVectorItem[]; readonly outcome?: StudioReviewOutcome } {
   if (snapshot.view.version?.stage === "escalation") {
     if (outcome === undefined) throw new StudioRoundRefused("invalid_payload", "The escalation needs an outcome.");
     assertStageNotesCanAccept(snapshot.notes);
@@ -451,7 +451,7 @@ function decisionParts(snapshot: RoundSnapshot, call: "accept" | "send_back", ou
   }
   if (call === "accept") return { decision: { value: "approve" } };
   const open = snapshot.notes.filter((note) => note.state === "open");
-  if (!open.some((note) => note.note.anchor !== null)) throw new StudioRoundRefused("note_required", "Add a pinned note first.");
+  if (round.humanStage === "package" ? open.length === 0 : !open.some((note) => note.note.anchor !== null)) throw new StudioRoundRefused("note_required", round.humanStage === "package" ? "Add a note first." : "Add a pinned note first.");
   return { decision: { value: "reject", reason: open.map((note) => note.note.body).join("\n\n") } };
 }
 
@@ -481,13 +481,13 @@ export async function prepareStudioRoundCall(rt: StudioRuntime, address: StudioA
     if (snapshot.fence !== fence) throw new StudioRoundRefused("view_changed", "The review changed while it opened.");
     if (!snapshot.view.ready || snapshot.view.version === null) throw new StudioRoundRefused("not_ready", snapshot.view.why ?? "The review is not ready.");
   }
-  const parts = decisionParts(snapshot, input.call, input.outcome);
+  const parts = decisionParts(snapshot, input.call, round, input.outcome);
   const expected = snapshot.view.viewDigest;
   const guarded: StateDatabase = {
     get: rt.db.get.bind(rt.db), listActions: rt.db.listActions.bind(rt.db),
     transaction: (body) => rt.db.transaction(async (tx) => {
       await assertRoundSnapshot(tx, address, snapshot);
-      decisionParts(snapshot, input.call, input.outcome);
+      decisionParts(snapshot, input.call, round, input.outcome);
       return body(tx);
     }),
   };
@@ -512,7 +512,7 @@ export async function recordStudioRoundCall(rt: StudioRuntime, address: StudioAd
     throw new StudioRoundRefused("view_changed", "The review changed since it was shown.");
   }
   const call = challenge.challenge.vector?.some((item) => item.decision === "reject") || challenge.challenge.decision === "reject" ? "send_back" : "accept";
-  const parts = decisionParts(snapshot, call, challenge.challenge.outcome);
+  const parts = decisionParts(snapshot, call, round, challenge.challenge.outcome);
   if (canonicalStateJson(parts.vector ?? null) !== canonicalStateJson(challenge.challenge.vector ?? null)
     || canonicalStateJson(parts.decision?.value ?? null) !== canonicalStateJson(challenge.challenge.decision ?? null)
     || canonicalStateJson(parts.decision?.reason ?? null) !== canonicalStateJson(challenge.reason ?? null)) {

@@ -83,9 +83,7 @@ export async function writeStudioSharedFreeze(tx: StateTransaction, prepared: St
 }
 
 /** A freeze is current only while its approval remains the latest decision of the current package review. */
-export async function readCurrentStudioSharedFreeze(db: StateDatabase, address: StudioAddress): Promise<StudioSharedFreeze | null> {
-  return db.transaction(async (reader) => {
-    const stored = await reader.get<unknown>(studioSharedFreezePath(address));
+export async function currentStudioSharedFreezeFrom(reader: Pick<StateTransaction, "get">, address: StudioAddress, stored: unknown): Promise<StudioSharedFreeze | null> {
     if (stored === null) return null;
     const checked = validateSharedFreeze(stored);
     if (!checked.valid || checked.value.productionId !== address.productionId) throw new StateValueIntegrityError("invalid shared freeze");
@@ -106,14 +104,8 @@ export async function readCurrentStudioSharedFreeze(db: StateDatabase, address: 
       if (latest === null || decision.value.committedSequence > latest.committedSequence) latest = decision.value;
     }
     if (latest?.id !== checked.value.decisionId || latest.decision !== "approve") return null;
-    // Package decisions bind only production-owned manifests and masters. Read them in this
-    // transaction, without loading effective layers, which would recurse through this freeze.
-    const snapshot: StateDatabase = {
-      get: reader.get.bind(reader),
-      transaction: (body) => body(reader),
-      listActions: db.listActions.bind(db),
-    };
-    const policy = await readStudioPolicy(snapshot, address);
+    // readStudioPolicy only uses get; no effective-layer lookup is made here.
+    const policy = await readStudioPolicy(reader as StateDatabase, address);
     const artifacts: StudioArtifactSnapshot[] = [];
     for (const type of ["delivery-manifest", "master"] as const) {
       const index = await reader.get<StudioArtifactIndex>(studioArtifactIndexPath(address.accountId, address.productionId, type));
@@ -131,5 +123,8 @@ export async function readCurrentStudioSharedFreeze(db: StateDatabase, address: 
     const state = buildStudioBindingState({ productionId: address.productionId, artifacts, policy });
     const binding = studioDecisionBinding(state, "package", { kind: "production" });
     return binding.ok && HUMAN_CURRENCY_KEYS.every((key) => binding.binding[key] === latest!.digests[key]) ? checked.value : null;
-  });
+}
+
+export async function readCurrentStudioSharedFreeze(db: StateDatabase, address: StudioAddress): Promise<StudioSharedFreeze | null> {
+  return db.transaction(async (reader) => currentStudioSharedFreezeFrom(reader, address, await reader.get<unknown>(studioSharedFreezePath(address))));
 }

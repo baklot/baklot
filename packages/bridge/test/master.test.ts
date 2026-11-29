@@ -1,7 +1,7 @@
 import { expect, it } from "bun:test";
 import { spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
-import { mkdtemp, readFile, rm } from "node:fs/promises";
+import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { runMaster } from "../src/inspection/master.ts";
@@ -38,6 +38,24 @@ it("registers the commands used by the master worker", async () => {
  expect(calls.filter(id => !declared.has(id))).toEqual([]);
  declared.delete("ffmpeg/master-picture");
  expect(calls.filter(id => !declared.has(id))).toEqual(["ffmpeg/master-picture"]);
+});
+
+it("refuses a probe with no container", async () => {
+ const dir = await mkdtemp(join(tmpdir(), "master-container-"));
+ try {
+  const source = join(dir, "source.m4a");
+  await writeFile(source, "audio");
+  const req: MasterRequest = { sourceDigest: `sha256:${"0".repeat(64)}`, master: { kind: "sound", container: "m4a", codec: "aac", width: null, height: null, fps: null, sampleRate: 48000, channels: 2, programFrames: 90, loudness: { targetLufs: -20, toleranceLu: 0.5, maxLoudnessRangeLu: null, maxTruePeakDbfs: 0 } } };
+  const calls: string[] = [];
+  await expect(runMaster(source, req, async (_registry, tool, id) => {
+   calls.push(`${tool}/${id}`);
+   if (id !== "master-facts" && id !== "loudness") throw new Error(`unexpected command ${id}`);
+   return { tool: { id: tool, version: "test" }, argv: [id], exitCode: 0, outputs: {},
+    stdout: Buffer.from(JSON.stringify({ streams: [{ codec_type: "audio", codec_name: "aac", sample_rate: "48000", channels: 2 }], format: { format_name: "" } })),
+    stderr: Buffer.from("Summary:\n I: -20 LUFS\n LRA: 1 LU\n Peak: -2 dBFS") };
+  })).rejects.toMatchObject({ code: "source_unreadable", detail: "Program container is unavailable" });
+  expect(calls).toEqual(["ffprobe/master-facts", "ffmpeg/loudness"]);
+ } finally { await rm(dir, { recursive: true, force: true }); }
 });
 
 

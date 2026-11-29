@@ -16,7 +16,7 @@ import { hostedActionPath, hostedProductionPath, ProductionRepository, StateConf
 import { readStudioArtifact, writeStudioArtifact } from "../artifact-store.ts";
 import { loadHistory } from "../../state-history.ts";
 import { DELIVER_UNIT, studioArtifactPointerPath, studioDigest, studioProductionScope, type StudioArtifactSnapshot, type StudioBindingState, type StudioRuntime } from "../contract.ts";
-import { assertStudioArtifactDerivable, enqueueStudioGateAction, type StudioGateEnqueued } from "../controller.ts";
+import { assertStudioArtifactDerivable, enqueueStudioGateAction, readStudioProductionView, type StudioGateEnqueued } from "../controller.ts";
 import type { StudioAddress } from "../controller-core.ts";
 import { graphStateOf } from "../evaluation.ts";
 import { studioArtifactCurrency, studioEvidenceNodes, studioGateBinding } from "../graph.ts";
@@ -85,10 +85,13 @@ async function packageInputs(rt: StudioRuntime, address: StudioAddress) {
   return { state, view, decision, outputs, digest };
 }
 
-export async function studioPackageStart(rt: StudioRuntime, address: StudioAddress): Promise<{ inputDigest: string } | null> {
+type PackageLockPorts = { readonly readLockView?: typeof readStudioProductionView };
+
+export async function studioPackageStart(rt: StudioRuntime, address: StudioAddress, ports: PackageLockPorts = {}): Promise<{ inputDigest: string } | null> {
   const inputs = await packageInputs(rt, address);
-  // Race guard: packageInputs reads the same finishing and produce state, so this fires only when the produce lock moves between the two reads.
-  if (!inputs || !await studioProduceLockCurrent(rt.db, address, inputs.view)) return null;
+  if (!inputs) return null;
+  const lockView = await (ports.readLockView ?? readStudioProductionView)(rt.db, address, rt.release ?? STUDIO_GATE_RELEASE);
+  if (!await studioProduceLockCurrent(rt.db, address, lockView)) return null;
   const current = validateCurrentDeliveryManifest(inputs.state.artifacts.get("delivery-manifest")?.content);
   if (current.valid && studioArtifactCurrency(graphStateOf(inputs.state), "delivery-manifest").current &&
     current.value.editDecision.revision === inputs.decision.revision && current.value.editDecision.digest === inputs.decision.digest &&
@@ -102,13 +105,13 @@ export async function studioPackageStart(rt: StudioRuntime, address: StudioAddre
   return { inputDigest: inputs.digest };
 }
 
-export async function runStudioPackageWork(rt: StudioRuntime, address: StudioAddress, record: DeliveryWork, lease: StudioDeliveryLease, ports: { readonly verifyArchive?: typeof verifyTimelineArchive } = {}): Promise<PackageOutputs> {
+export async function runStudioPackageWork(rt: StudioRuntime, address: StudioAddress, record: DeliveryWork, lease: StudioDeliveryLease, ports: PackageLockPorts & { readonly verifyArchive?: typeof verifyTimelineArchive } = {}): Promise<PackageOutputs> {
   const input = await packageInputs(rt, address);
   if (!input || input.digest !== record.inputDigest) throw new StudioDeliverySuperseded();
   await lease.assertHeld();
-  // Race guard: packageInputs was read just above under the same fence, so this fires only when the produce lock moves between the reads.
-  if (!await studioProduceLockCurrent(rt.db, address, input.view)) {
-    const unit = input.view.evaluation?.graph.stations.find((station) => station.id === "produce")?.units.find((item) => item.status !== "passed");
+  const lockView = await (ports.readLockView ?? readStudioProductionView)(rt.db, address, rt.release ?? STUDIO_GATE_RELEASE);
+  if (!await studioProduceLockCurrent(rt.db, address, lockView)) {
+    const unit = lockView.evaluation?.graph.stations.find((station) => station.id === "produce")?.units.find((item) => item.status !== "passed");
     throw new StudioDeliveryFailure("produce_not_locked", `${unit?.id ?? "produce"} is ${unit?.status ?? "unlocked"}`);
   }
   const history = input.view.head ? await loadHistory(rt.db, studioProductionScope(address.accountId, address.productionId), input.view.head) : [];

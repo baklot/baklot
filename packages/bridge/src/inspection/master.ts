@@ -24,7 +24,7 @@ export function masterOutputPath(source: string, request: MasterRequest): string
 }
 
 /** Runs inside the decoder after the source digest has been verified. */
-export async function runMaster(path: string, request: MasterRequest): Promise<MasterOutcome> {
+export async function runMaster(path: string, request: MasterRequest, runCommand: typeof runToolCommand = runToolCommand): Promise<MasterOutcome> {
  const m = request?.master;
  if (!m || !/^sha256:[0-9a-f]{64}$/.test(request.sourceDigest) || !Number.isSafeInteger(m.programFrames) || m.programFrames < 1 || !m.loudness || !Number.isFinite(m.loudness.targetLufs) || !Number.isFinite(m.loudness.toleranceLu) || m.loudness.toleranceLu < 0 || !Number.isFinite(m.loudness.maxTruePeakDbfs) || (m.loudness.maxLoudnessRangeLu !== null && (!Number.isFinite(m.loudness.maxLoudnessRangeLu) || m.loudness.maxLoudnessRangeLu < 0)) || !Number.isSafeInteger(m.sampleRate) || m.sampleRate < 1 || !Number.isSafeInteger(m.channels) || m.channels < 1 || !["picture", "sound"].includes(m.kind)) throw new MasterError("source_unreadable", "Invalid master request");
  if (m.programFrames > 216000) throw new MasterError("too_long", "Program exceeds frame limit");
@@ -42,7 +42,7 @@ export async function runMaster(path: string, request: MasterRequest): Promise<M
  const registry = loadStudioToolRegistry();
  const run = async (tool: "ffmpeg" | "ffprobe", id: string, params: Record<string, string | number>) => {
   try {
-   const result = await runToolCommand(registry, tool, id, params, workspace);
+   const result = await runCommand(registry, tool, id, params, workspace);
    if (result.exitCode !== 0) throw new MasterError("source_unreadable", `${tool} failed`, result.stderr.toString("utf8").slice(-1000));
    return result;
   } catch (error) {

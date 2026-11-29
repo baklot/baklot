@@ -145,6 +145,7 @@ export const releaseDecision: StudioStageDecisionHandler = {
       if (hold !== null) throw new StudioStageCallRefused("not_ready", `${hold.use.subject}: ${studioRightsHoldDetail(hold)}`);
       const decision = decisions.find((item) => item.decision === "approve");
       if (decision === undefined) throw new StateConflict("a release records an approval");
+      // Defence in depth: the round's source fence also catches shared index changes before this transaction writes.
       await writeStudioSharedFreeze(tx, prepared, decision.id, decision.createdAt);
      },
     }),

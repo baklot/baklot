@@ -254,14 +254,8 @@ export async function run(stack: LaneStack): Promise<readonly string[]> {
     lines.push(`master-spec revision ${specRevision} voided release ${first.decisionId}: masters and package rebuilt promptly, package accepted; Release status now reads "${outOf.status.word}"`);
 
     // Second version: ready to release again, the challenge is kept for the rights controls.
-    let secondView = await stageJson<StudioStageView>(page, `${root}/stages/release`);
-    let secondPrepare = await post(page, `${root}/stages/release/calls/prepare`, { viewDigest: secondView.viewDigest, call: "accept", tz: "UTC" });
-    if (secondPrepare.status === 409 && JSON.stringify(secondPrepare.body).includes("view_changed")) {
-      // The round opens on the prepare, so the view read before it is stale: read the view again and prepare on that digest.
-      lines.push("second version prepare returned view_changed; re-read the view before preparing");
-      secondView = await stageJson<StudioStageView>(page, `${root}/stages/release`);
-      secondPrepare = await post(page, `${root}/stages/release/calls/prepare`, { viewDigest: secondView.viewDigest, call: "accept", tz: "UTC" });
-    }
+    const secondView = await stageJson<StudioStageView>(page, `${root}/stages/release`);
+    const secondPrepare = await post(page, `${root}/stages/release/calls/prepare`, { viewDigest: secondView.viewDigest, call: "accept", tz: "UTC" });
     const second = challengeOf(secondPrepare, "second version prepare");
     lines.push("second Release version: prepare accepted (challenge issued)");
 

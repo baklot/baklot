@@ -21,6 +21,7 @@ import { StateConflict } from "../../src/hosted/production-state.ts";
 import { validateReviewSource } from "../../../core/src/studio/review-media.ts";
 import { validateScript } from "../../../core/src/studio/documents/script.ts";
 import { readStudioArtifact } from "../../src/hosted/studio/artifact-store.ts";
+import { readStudioProductionView } from "../../src/hosted/studio/controller.ts";
 
 const lease: StudioDeliveryLease = { epoch: null, renew: async () => {}, assertHeld: async () => {} };
 const scoped = (run: () => Promise<void>) => withArtifactScope({ untilMs: Date.now() + 300_000 }, run);
@@ -112,6 +113,39 @@ test("studioPackageStart is null while the produce lock is stale", async () => {
     expect(await studioPackageStart(rt, ADDRESS)).toBeNull();
   });
 }, 300_000);
+test("package start refuses a lock that goes stale after its inputs are read", async () => {
+  await scoped(async () => {
+    const { world, rt } = await packageWorld();
+    let reads = 0;
+    const start = await studioPackageStart(rt, ADDRESS, { readLockView: async (...args) => {
+      reads++;
+      await reviseCaptions(world);
+      return readStudioProductionView(...args);
+    } });
+    expect(reads).toBe(1);
+    expect(start).toBeNull();
+  });
+}, 300_000);
+
+test("package work fails produce_not_locked when the lock goes stale after its inputs are read", async () => {
+  await scoped(async () => {
+    const { world, rt } = await packageWorld();
+    const start = await studioPackageStart(rt, ADDRESS);
+    if (start === null) throw new Error("the package is not startable");
+    let reads = 0;
+    const attempt = runStudioPackageWork(rt, ADDRESS, { inputDigest: start.inputDigest, workId: "work" } as DeliveryWork, lease, {
+      readLockView: async (...args) => {
+        reads++;
+        await reviseCaptions(world);
+        return readStudioProductionView(...args);
+      },
+    });
+    await expect(attempt).rejects.toMatchObject({ code: "produce_not_locked" });
+    expect(reads).toBe(1);
+    expect(await readStudioArtifact(world.db, { ...ADDRESS, artifactId: "delivery-manifest" })).toBeNull();
+  });
+}, 300_000);
+
 
 test("a package run whose inputs move before it starts is superseded and writes nothing", async () => {
   await scoped(async () => {
