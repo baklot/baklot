@@ -1,6 +1,7 @@
 import { describe, expect, test } from "bun:test";
 import { createHash } from "node:crypto";
 import type { OperationClass } from "../../../core/src/operation-classes.ts";
+import { fundBudget } from "./funding.ts";
 import { BudgetRepository, productionBudgetPath, reservationPath, type Budget, type Reservation } from "../../src/hosted/budget-state.ts";
 import { MemoryStateDatabase } from "../../src/hosted/memory-state.ts";
 import { appendOperationLedgerEntry, readOperationLedger } from "../../src/hosted/operation-ledger.ts";
@@ -58,8 +59,9 @@ async function fixture(options: Options = {}) {
     await budget.createProductionBudget(OTHER_PRODUCTION, RAISED_LIMIT);
   }
   const lease: Lease = { actionId: "action", productionId: PRODUCTION, owner: "worker", claimId: "claim", epoch: 1, expiresAtMs: 100_000 };
+  const spendBudgetId = await fundBudget(db, { accountId: ACCOUNT, productionId: PRODUCTION }, "proof-policy", RAISED_LIMIT);
   const action: Action = {
-    id: lease.actionId, productionId: PRODUCTION, kind: "studio.generate", paid: false,
+    id: lease.actionId, productionId: PRODUCTION, kind: "studio.generate", paid: false, spendBudgetId,
     payload: { format: "studio-generate-action-v1", mode: "transform", logicalStepId: "original", inputDigest: `sha256:${"a".repeat(64)}` },
     fingerprint: "fingerprint", status: "running", epoch: lease.epoch, owner: lease.owner, claimId: lease.claimId,
     expiresAtMs: lease.expiresAtMs, createdAtMs: NOW, updatedAtMs: NOW, result: null,
