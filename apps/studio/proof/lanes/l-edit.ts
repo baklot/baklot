@@ -52,8 +52,15 @@ import { stageJson } from "../stages.ts";
 export const name = "l-edit";
 const WAIT_MS = 120_000;
 
+// Keep frame 60 inside SH002, with enough narration for a caption on every shot.
+const SHOT_FRAMES = { SH001: 29, SH002: 32, SH003: 29 } as const;
+const CUT_FRAMES = SHOT_FRAMES.SH001 + SHOT_FRAMES.SH002 + SHOT_FRAMES.SH003;
 type Work = { readonly workId: string; readonly stageId: string; readonly kind: string; readonly claimed: boolean };
 type Bound = { readonly workId: string; readonly challengeId: string; readonly kind: string; readonly notes: readonly { readonly noteId: string; readonly body: string }[]; readonly material: { readonly items: readonly { readonly id: string; readonly digest: string; readonly kind: string; readonly value?: unknown }[] }; readonly media: readonly { readonly id: string; readonly digest: string }[] };
+function timing(name: string, start: number): void {
+  if (process.env["STUDIO_LANE_TIMINGS"] === "1") console.error(`L_EDIT_TIMING ${name} ${(Date.now() - start) / 1000}`);
+}
+
 
 function requireThat(value: unknown, message: string): asserts value {
   if (!value) throw new Error(message);
@@ -81,7 +88,7 @@ async function findWork(client: Client, productionId: string, stageId: string, k
     const items = (seen as { items?: Work[] }).items ?? [];
     const work = items.find((item) => item.stageId === stageId && item.kind === kind && !item.claimed);
     if (work) return work;
-    await Bun.sleep(300);
+    await Bun.sleep(100);
   }
   throw new Error(`no ${stageId} ${kind} work: ${JSON.stringify(seen)}`);
 }
@@ -112,6 +119,7 @@ async function completeRead(client: Client, productionId: string, stageId: strin
 }
 /** Wait for the exact revision's review copy, not merely the presence of queued work. */
 async function waitEditorialReadCopy(stack: LaneStack, address: { readonly accountId: string; readonly productionId: string }, stageId: "continuity" | "sound-edit", version: number): Promise<void> {
+  const start = Date.now();
   const end = Date.now() + WAIT_MS;
   const runtime = studioRuntimeOf(stack.local.deps);
   while (Date.now() < end) {
@@ -120,8 +128,11 @@ async function waitEditorialReadCopy(stack: LaneStack, address: { readonly accou
       editorialReviewSource(runtime, address, version, stageId),
     ]);
     if (copy?.state.state === "failed") throw new Error(`${stageId} version ${version} review copy failed: ${JSON.stringify(copy.state.failure)}`);
-    if (copy && source && studioViewingDigests(copy).length > 0 && copy.record.sourceDigest === studioDigest(source)) return;
-    await Bun.sleep(300);
+    if (copy && source && studioViewingDigests(copy).length > 0 && copy.record.sourceDigest === studioDigest(source)) {
+      timing(`review-copy:${stageId}:${version}`, start);
+      return;
+    }
+    await Bun.sleep(100);
   }
   throw new Error(`${stageId} version ${version} review copy is not ready`);
 }
@@ -170,25 +181,35 @@ async function chooseExecutor(page: Page, executor: "studio" | "assistant", expe
 function firstCut(seed: SeededEditorialProduction): { timeline: Timeline; sound: SoundEdit } {
   const timeline: Timeline = {
     schemaVersion: 1, fps: 30,
-    items: seed.shotIds.map((shotId) => ({ kind: "take" as const, shotId, take: seed.takes[shotId], inFrame: 0, outFrame: 45 })),
+    items: seed.shotIds.map((shotId) => ({ kind: "take" as const, shotId, take: seed.takes[shotId], inFrame: 0, outFrame: SHOT_FRAMES[shotId] })),
     transitions: [
       { from: "SH001", to: "SH002", method: "cut", frames: 0, audioRelation: "none" },
       { from: "SH002", to: "SH003", method: "cut", frames: 0, audioRelation: "none" },
     ],
   };
   const placements: SoundEdit["placements"] = {
-    L1: { kind: "voice", artifact: seed.voices.L1, anchor: { shotId: "SH001", offsetFrames: 0 }, sourceInFrame: 0, durationInFrames: 45, volume: 1, duckTo: 0.3, fadeInFrames: 0, fadeOutFrames: 0 },
-    L2: { kind: "voice", artifact: seed.voices.L2, anchor: { shotId: "SH002", offsetFrames: 0 }, sourceInFrame: 0, durationInFrames: 45, volume: 1, duckTo: 0.3, fadeInFrames: 0, fadeOutFrames: 0 },
-    L3: { kind: "voice", artifact: seed.voices.L3, anchor: { shotId: "SH003", offsetFrames: 0 }, sourceInFrame: 0, durationInFrames: 45, volume: 1, duckTo: 0.3, fadeInFrames: 0, fadeOutFrames: 15 },
-    MUSIC: { kind: "score", artifact: seed.score, anchor: { shotId: "SH001", offsetFrames: 0 }, sourceInFrame: 0, durationInFrames: 135, volume: 0.4, fadeInFrames: 0, fadeOutFrames: 0 },
-    BED: { kind: "bed", artifact: seed.bed, anchor: { shotId: "SH001", offsetFrames: 0 }, sourceInFrame: 0, durationInFrames: 90, volume: 0.4, fadeInFrames: 0, fadeOutFrames: 0, loop: false },
+    L1: { kind: "voice", artifact: seed.voices.L1, anchor: { shotId: "SH001", offsetFrames: 0 }, sourceInFrame: 0, durationInFrames: SHOT_FRAMES.SH001, volume: 1, duckTo: 0.3, fadeInFrames: 0, fadeOutFrames: 0 },
+    L2: { kind: "voice", artifact: seed.voices.L2, anchor: { shotId: "SH002", offsetFrames: 0 }, sourceInFrame: 0, durationInFrames: SHOT_FRAMES.SH002, volume: 1, duckTo: 0.3, fadeInFrames: 0, fadeOutFrames: 0 },
+    L3: { kind: "voice", artifact: seed.voices.L3, anchor: { shotId: "SH003", offsetFrames: 0 }, sourceInFrame: 0, durationInFrames: SHOT_FRAMES.SH003, volume: 1, duckTo: 0.3, fadeInFrames: 0, fadeOutFrames: 15 },
+    MUSIC: { kind: "score", artifact: seed.score, anchor: { shotId: "SH001", offsetFrames: 0 }, sourceInFrame: 0, durationInFrames: CUT_FRAMES, volume: 0.4, fadeInFrames: 0, fadeOutFrames: 0 },
+    BED: { kind: "bed", artifact: seed.bed, anchor: { shotId: "SH001", offsetFrames: 0 }, sourceInFrame: 0, durationInFrames: CUT_FRAMES, volume: 0.4, fadeInFrames: 0, fadeOutFrames: 0, loop: false },
   };
   return { timeline, sound: { schemaVersion: 2, placements, intentionalSilences: [], duckRampFrames: 10 } };
 }
 
 async function visit(page: Page, origin: string, productionId: string, stageId: string): Promise<void> {
   const startedAt = Date.now();
-  await page.goto(`${origin}/studio/${encodeURIComponent(productionId)}/${stageId}`, { waitUntil: "load", timeout: WAIT_MS });
+  const path = `/studio/${encodeURIComponent(productionId)}/${stageId}`;
+  const link = page.locator(`nav#rail a[href="${path}"]`);
+  if (await link.count() === 1) {
+    const shell = await page.locator("main > .shell").elementHandle({ timeout: WAIT_MS });
+    const group = link.locator("xpath=ancestor::details[1]");
+    if (await group.getAttribute("open") === null) await group.locator("summary").click();
+    await link.click();
+    if (shell !== null) await page.waitForFunction((old) => !old.isConnected, shell, { timeout: WAIT_MS });
+  } else {
+    await page.goto(`${origin}${path}`, { waitUntil: "load", timeout: WAIT_MS });
+  }
   const loadedAt = Date.now();
   try {
     await page.waitForSelector(`main[data-screen="${stageId}"][data-ready="true"]`, { timeout: WAIT_MS });
@@ -207,18 +228,24 @@ async function visit(page: Page, origin: string, productionId: string, stageId: 
     });
     throw new Error(`${stageId} did not render: ${JSON.stringify({ ...surface, navigationMs: loadedAt - startedAt, totalMs: Date.now() - startedAt })}; ${error instanceof Error ? error.message : String(error)}`);
   }
+  timing(`page:${stageId}`, startedAt);
 }
 
 async function waitStage(page: Page, root: string, stageId: string, condition: (view: StudioStageView) => boolean): Promise<StudioStageView> {
+  const start = Date.now();
   const end = Date.now() + WAIT_MS;
   let view: StudioStageView | undefined;
   while (Date.now() < end) {
     view = await stageJson<StudioStageView>(page, `${root}/stages/${stageId}`);
-    if (condition(view)) return view;
+    if (condition(view)) {
+      timing(`wait:${stageId}`, start);
+      return view;
+    }
     await Bun.sleep(300);
   }
   throw new Error(`${stageId} did not become ready: ${JSON.stringify({ status: view?.status, call: view?.call, candidate: view?.candidate })}`);
 }
+
 
 async function requireCutLockWaiting(page: Page, root: string, missing: string): Promise<void> {
   const view = await stageJson<StudioStageView>(page, `${root}/stages/cut-review`);
@@ -243,6 +270,7 @@ async function produceManifests(stack: LaneStack, address: { readonly accountId:
 }
 
 export async function run(shared: LaneStack): Promise<StudioLaneResult> {
+  const start = Date.now();
   const speech = await fakeSpeech();
   let local: StudioLocalStack | undefined;
   let session: BrowserSession | undefined;
@@ -277,6 +305,7 @@ export async function run(shared: LaneStack): Promise<StudioLaneResult> {
     await session?.close();
     await local?.close();
     await speech.dispose();
+    timing("total", start);
     shared.providers.setAddress({ accountId: shared.accountId, productionId: shared.productionId });
   }
 }
@@ -288,6 +317,17 @@ async function runEditorial(stack: LaneStack): Promise<StudioLaneResult> {
   let agent: Awaited<ReturnType<typeof connectProofAgent>> | undefined;
   let diagnostic: SeededEditorialProduction | undefined;
   const lines: string[] = [];
+  let mark = Date.now();
+  const leg = (name: string) => { timing(`leg:${name}`, mark); mark = Date.now(); };
+  const worker = stack.local.deps.editorial?.worker;
+  if (worker && process.env["STUDIO_LANE_TIMINGS"] === "1") {
+    const render = worker.render.bind(worker);
+    worker.render = async (plan, inputs) => {
+      const start = Date.now();
+      try { return await render(plan, inputs); }
+      finally { timing(`render:${plan.kind}:${studioDigest(plan).slice(7, 19)}`, start); }
+    };
+  }
   try {
     const filters = spawnSync("ffmpeg", ["-hide_banner", "-filters"], { encoding: "utf8" });
     requireThat(filters.status === 0, "ffmpeg filters could not be read");
@@ -296,7 +336,9 @@ async function runEditorial(stack: LaneStack): Promise<StudioLaneResult> {
       throw new Error("l-edit requires ffmpeg with drawtext; set STUDIO_LANE_ALLOW_NO_DRAWTEXT=1 only for a partial run, not proof");
     }
     const fixture = await makeEditorialFixture(dir);
+    leg("fixture-media");
     const seed = await seedEditorialProduction(stack, fixture);
+    leg("seed-production");
     diagnostic = seed;
     const address = { accountId: seed.accountId, productionId: seed.productionId };
     const originalPolicy = await readStudioPolicy(stack.local.deps.db, address);
@@ -318,6 +360,7 @@ async function runEditorial(stack: LaneStack): Promise<StudioLaneResult> {
     }
     const runtime = studioRuntimeOf(stack.local.deps);
     await withArtifactScope({ untilMs: Date.now() + WAIT_MS }, () => advanceEditorial(runtime, address));
+    leg("assistant-probe-and-first-cut-work");
     const work = await readWork(client, seed.productionId, "cut", "make");
     const cut = firstCut(seed);
     const script = validateScript((await readStudioArtifact(stack.local.deps.db, { ...address, artifactId: "script" }))?.content);
@@ -341,14 +384,15 @@ async function runEditorial(stack: LaneStack): Promise<StudioLaneResult> {
     const submitted = await submitDocuments(client, work, [{ artifactId: "timeline", value: cut.timeline }, { artifactId: "sound-edit", value: cut.sound }]);
     requireThat(submitted.result === "candidate", `First cut was refused: ${JSON.stringify(submitted)}`);
     const ready = await waitStage(page, root, "cut", (view) => view.candidate !== null && view.candidate !== undefined && view.call.kind === "decide" && view.call.accept.enabled);
+    leg("submit-and-render-cut-v1");
     requireThat(ready.made.kind === "player", `First cut accepted candidate has no player: ${JSON.stringify({ made: ready.made, call: ready.call, candidate: ready.candidate })}`);
     requireThat(ready.call.kind === "decide" && ready.call.starts?.accept?.line === "Accepting may start the continuity read with your connected assistant. The studio charges nothing.",
       "First cut did not show the continuity read's starts line");
-    await page.reload({ waitUntil: "load" });
+    await visit(page, stack.local.origin, seed.productionId, "cut");
     await waitForPlayer(page, "cut");
     const render = await editorialRenderFor(stack.local.deps.db, address, "cut", ready.candidate!.candidateId);
     requireThat(render?.state === "finished" && render.outcome?.status === "ok" && render.outcome.facts !== null, `candidate render did not finish: ${JSON.stringify(render?.failure)}`);
-    requireThat(render.outcome.facts.frames === 135 && render.outcome.facts.fps === 30, "candidate render has the wrong duration");
+    requireThat(render.outcome.facts.frames === CUT_FRAMES && render.outcome.facts.fps === 30, "candidate render has the wrong duration");
     lines.push(`first cut: version 1 rendered, ${render.outcome.facts.frames} frames at 30 fps, ${cut.timeline.items.length} picture clips and ${Object.keys(cut.sound.placements).length} sound clips`);
     const probe = await editorialRenderFor(stack.local.deps.db, address, "takes", 1);
     requireThat(probe?.kind === "probe" && probe.state === "finished" && probe.outcome?.status === "ok", "the input probe did not finish");
@@ -372,6 +416,7 @@ async function runEditorial(stack: LaneStack): Promise<StudioLaneResult> {
     if (continuityRead.subject?.kind === "gate") requireThat(studioWorkBilledTo(continuityRead, budgetId), "the continuity gate read does not use the accepted call's budget");
     await completeRead(client, seed.productionId, "continuity");
     await completeRead(client, seed.productionId, "sound-edit");
+    leg("v1-reads");
     const continuity = await stageJson<StudioStageView>(page, `${root}/stages/continuity`);
     requireThat(continuity.tools.some((row) => row.lead === "Scene change" && !row.value.includes("has not been measured")), "scene changes were not measured");
     const joinScores = render.outcome.measurements.find((measurement) => measurement.id === "joins")?.values.joins;
@@ -396,7 +441,7 @@ async function runEditorial(stack: LaneStack): Promise<StudioLaneResult> {
         cutEvidenceIds = (current.run?.evidence ?? []).filter((item) => item.unitId === "cut" && item.gate === "cut_lock" && item.authority === "instrument").map((item) => item.evidenceId).sort();
         break;
       }
-      await Bun.sleep(300);
+      await Bun.sleep(100);
     }
     requireThat(evidenceId, "the upgraded cut lock has no current edit-validity-buildtimeline evidence");
     await withArtifactScope({ untilMs: Date.now() + WAIT_MS }, () => advanceEditorial(runtime, address));
@@ -406,6 +451,7 @@ async function runEditorial(stack: LaneStack): Promise<StudioLaneResult> {
       === studioDigest(cutEvidenceIds), "repeated advance changed cut evidence");
     lines.push("legacy picture policy upgraded once with cut-lock and assembly gates");
     lines.push("first cut accepted; continuity and sound edit read version 1; scene change at 2 joins");
+    leg("v1-accept-and-cut-gate");
 
     await visit(page, stack.local.origin, seed.productionId, "cut-review");
     await waitForPlayer(page, "cut-review");
@@ -426,7 +472,7 @@ async function runEditorial(stack: LaneStack): Promise<StudioLaneResult> {
     const wrong = structuredClone(cut.timeline);
     const wrongShot = wrong.items[2];
     requireThat(wrongShot?.kind === "take", "SH003 is not a take");
-    wrongShot.inFrame = 15; wrongShot.outFrame = 60;
+    wrongShot.inFrame = 15; wrongShot.outFrame = 15 + SHOT_FRAMES.SH003;
     const rejected = await submitDocuments(client, revise, [{ artifactId: "timeline", value: wrong }, { artifactId: "sound-edit", value: cut.sound }], answer);
     requireThat(rejected.result === "refused" && JSON.stringify(rejected.refusal).includes("unchanged_at_note"), `wrong-shot answer was not refused: ${JSON.stringify(rejected)}`);
     const afterRefusal = await stageJson<StudioStageView>(page, `${root}/stages/cut-review`);
@@ -434,10 +480,11 @@ async function runEditorial(stack: LaneStack): Promise<StudioLaneResult> {
     const revised = structuredClone(cut.timeline);
     const changedShot = revised.items[1];
     requireThat(changedShot?.kind === "take", "SH002 is not a take");
-    changedShot.inFrame = 15; changedShot.outFrame = 60;
+    changedShot.inFrame = 15; changedShot.outFrame = 15 + SHOT_FRAMES.SH002;
     const accepted = await submitDocuments(client, revise, [{ artifactId: "timeline", value: revised }, { artifactId: "sound-edit", value: cut.sound }], answer);
     requireThat(accepted.result === "candidate", `the corrected revision was refused: ${JSON.stringify(accepted)}`);
     const candidate2 = await waitStage(page, root, "cut", (view) => view.candidate != null && view.call.kind === "decide" && view.call.accept.enabled);
+    leg("pin-revise-and-render-cut-v2");
     await visit(page, stack.local.origin, seed.productionId, "cut");
     await waitForPlayer(page, "cut");
     const beforeAfter = await compareReviewVersions(page, 60, 1);
@@ -456,6 +503,7 @@ async function runEditorial(stack: LaneStack): Promise<StudioLaneResult> {
     await completeRead(client, seed.productionId, "sound-edit");
     await callStage(page, stack.local.origin, seed.productionId, root, "continuity", "accept");
     await callStage(page, stack.local.origin, seed.productionId, root, "sound-edit", "accept");
+    leg("v2-compare-and-accept");
     // Pricing data is a local fixture. No hosted runner or provider is started in this stack.
     await stack.local.deps.db.transaction(async (tx) => {
       const path = productionBudgetPath(address.accountId, address.productionId);
@@ -473,6 +521,7 @@ async function runEditorial(stack: LaneStack): Promise<StudioLaneResult> {
     await callStage(page, stack.local.origin, seed.productionId, root, "cut-review", "accept");
     await waitStage(page, root, "mix", (view) => JSON.stringify(view).includes("Choose how loud the film plays first."));
     lines.push("picture locked on version 2; Mix waits: Choose how loud the film plays first.");
+    leg("lock-picture");
     await visit(page, stack.local.origin, seed.productionId, "mix");
     const chooser = page.locator('fieldset input[type="radio"][value="ebu-r128"]');
     requireThat(await chooser.count() === 1, "Mix's loudness chooser is not present on the page");
@@ -544,6 +593,7 @@ async function runEditorial(stack: LaneStack): Promise<StudioLaneResult> {
         `${item.stageId} did not record the assistant's zero-price confirmation`);
     }
     lines.push("executor change: Mix and Titles returned to a price hold; the owner confirmed the connected assistant's zero price for each");
+    leg("finish-price-confirmations");
     const standard = STUDIO_LOUDNESS_STANDARDS.standards.find((item) => item.id === "ebu-r128");
     requireThat(standard, "the EBU standard is absent");
     const grade = {
@@ -560,22 +610,10 @@ async function runEditorial(stack: LaneStack): Promise<StudioLaneResult> {
     const mixWork = await readWork(client, seed.productionId, "mix", "make");
     const mixResult = await submitDocuments(client, mixWork, [{ artifactId: "mix", value: mix }]);
     requireThat(mixResult.result === "candidate", `mix was refused: ${JSON.stringify(mixResult)}`);
-    if (drawtext) {
-      const titleWork = await readWork(client, seed.productionId, "titles-captions", "make");
-      const titleSheet = titleWork.material.items.find((item) => item.id === "title-sheet")?.value;
-      requireThat(titleSheet && typeof titleSheet === "object" && "names" in titleSheet && Array.isArray(titleSheet.names), "title work has no names");
-      const names = titleSheet.names.filter((item): item is string => typeof item === "string");
-      requireThat(names.length >= 2, "the title work has fewer than two authored names");
-      const titles = { schemaVersion: 2, titles: {
-        first: { text: names[0]!, placement: "upper-third", face: "serif", size: "title", fromFrame: 0, toFrame: 45 },
-        second: { text: names[1]!, placement: "lower-third", face: "sans", size: "credit", fromFrame: 45, toFrame: 90 },
-      } };
-      const titleResult = await submitDocuments(client, titleWork, [{ artifactId: "titles", value: titles }]);
-      requireThat(titleResult.result === "candidate", `titles were refused: ${JSON.stringify(titleResult)}`);
-    }
-    for (const stageId of (drawtext ? ["picture", "mix", "titles-captions"] : ["picture", "mix"])) {
+    for (const stageId of ["picture", "mix"]) {
       await waitStage(page, root, stageId, (view) => view.candidate != null && view.call.kind === "decide" && view.call.accept.enabled);
     }
+    leg("finish-candidates-and-renders");
     await visit(page, stack.local.origin, seed.productionId, "picture");
     await waitForPlayer(page, "picture");
     await page.locator('[data-player="grade:as-cut"]').click();
@@ -594,6 +632,20 @@ async function runEditorial(stack: LaneStack): Promise<StudioLaneResult> {
     lines.push(`mix: ${mixMatch[1]} LUFS against Television and streaming (EBU R 128); loudest peak ${mixMatch[2]} dB`);
     lines.push(`color: as cut and graded differ at frame 15; levels ${levelMatch[1]} to ${levelMatch[2]}`);
     await callStage(page, stack.local.origin, seed.productionId, root, "picture", "accept");
+    if (drawtext) {
+      // Wait for the accepted grade before starting titles, so the candidate uses its final graded plan.
+      const titleWork = await readWork(client, seed.productionId, "titles-captions", "make");
+      const titleSheet = titleWork.material.items.find((item) => item.id === "title-sheet")?.value;
+      requireThat(titleSheet && typeof titleSheet === "object" && "names" in titleSheet && Array.isArray(titleSheet.names), "title work has no names");
+      const names = titleSheet.names.filter((item): item is string => typeof item === "string");
+      requireThat(names.length >= 2, "the title work has fewer than two authored names");
+      const titles = { schemaVersion: 2, titles: {
+        first: { text: names[0]!, placement: "upper-third", face: "serif", size: "title", fromFrame: 0, toFrame: 45 },
+        second: { text: names[1]!, placement: "lower-third", face: "sans", size: "credit", fromFrame: 45, toFrame: 90 },
+      } };
+      const titleResult = await submitDocuments(client, titleWork, [{ artifactId: "titles", value: titles }]);
+      requireThat(titleResult.result === "candidate", `titles were refused: ${JSON.stringify(titleResult)}`);
+    }
     await callStage(page, stack.local.origin, seed.productionId, root, "mix", "accept");
     if (!drawtext) {
       const captionArtifact = await readStudioArtifact(stack.local.deps.db, { ...address, artifactId: "captions" });
@@ -606,12 +658,14 @@ async function runEditorial(stack: LaneStack): Promise<StudioLaneResult> {
       lines.push("network: 0 non-loopback requests");
       return { partial: true, lines };
     }
+    await waitStage(page, root, "titles-captions", (view) => view.candidate != null && view.call.kind === "decide" && view.call.accept.enabled);
     const captions = await waitStage(page, root, "titles-captions", (view) => view.tools.some((row) => row.lead === "Captions" && /^\d+ captions/.test(row.value)));
     const captionLine = captions.tools.find((row) => row.lead === "Captions")?.value ?? "";
     const captionCount = /^(\d+) captions/.exec(captionLine);
     requireThat(captionCount, `captions were not measured: ${captionLine}`);
     lines.push(`titles and captions: ${captionCount[1]} captions timed at pauses; 2 title cards`);
     await callStage(page, stack.local.origin, seed.productionId, root, "titles-captions", "accept");
+    leg("finish-inspection-and-accept");
     const assemblyDeadline = Date.now() + WAIT_MS;
     let assembly: { status: string; reason: string } | undefined;
     while (Date.now() < assemblyDeadline) {
@@ -619,7 +673,7 @@ async function runEditorial(stack: LaneStack): Promise<StudioLaneResult> {
       assembly = current.evaluation?.graph.stations.flatMap((station) => station.units)
         .find((unit) => unit.id === "cut")?.gates.find((gate) => gate.id === "assembly");
       if (assembly?.status === "passed" || assembly?.status === "failed") break;
-      await Bun.sleep(300);
+      await Bun.sleep(100);
     }
     requireThat(assembly?.status === "passed", `Final checks did not settle passing: ${JSON.stringify(assembly)}`);
     const qcReady = await waitStage(page, root, "qc", (view) => view.call.kind === "decide" && view.call.accept.enabled);
@@ -636,12 +690,13 @@ async function runEditorial(stack: LaneStack): Promise<StudioLaneResult> {
       const head = await readStudioHead(stack.local.deps.db, address);
       produceLocked = head !== null && (await loadStudioRun(stack.local.deps.db, address, head)).run.stations.some((station) => station.slug === "produce" && station.status === "locked");
       if (produceLocked) break;
-      await Bun.sleep(300);
+      await Bun.sleep(100);
     }
     requireThat(produceLocked, "the produce station did not lock");
     const firstManifests = await produceManifests(stack, address);
     requireThat(firstManifests.length === 1 && firstManifests[0]!.cutLockDecisionIds.length > 0, "the first produce manifest is missing its cut decision");
     lines.push("final checks: accepted; produce locked");
+    leg("first-final-render-and-lock");
     await visit(page, stack.local.origin, seed.productionId, "sound-edit");
     await waitForPlayer(page, "sound-edit");
     await stepAndRead(page, 50);
@@ -680,6 +735,7 @@ async function runEditorial(stack: LaneStack): Promise<StudioLaneResult> {
     requireThat(currentEdit?.revision === 3 && (currentLock === undefined || "unavailable" in currentLock || currentLock.digest !== currentEdit.digest),
       "the sound revision did not void the current picture lock");
     lines.push("void: sound edit version 3 accepted; Mix: Made from version 2. Runs again when picture is locked.");
+    leg("sound-revision-and-void");
     await callStage(page, stack.local.origin, seed.productionId, root, "cut", "accept");
     const continuity3 = await pricedContinuityRead(stack, client, address, 3);
     await completeRead(client, seed.productionId, "continuity", continuity3);
@@ -687,6 +743,7 @@ async function runEditorial(stack: LaneStack): Promise<StudioLaneResult> {
     await completeRead(client, seed.productionId, "sound-edit");
     await callStage(page, stack.local.origin, seed.productionId, root, "continuity", "accept");
     await callStage(page, stack.local.origin, seed.productionId, root, "cut-review", "accept");
+    leg("v3-reads-and-relock");
     const newMixWork = await readWork(client, seed.productionId, "mix", "make");
     const newMixResult = await submitDocuments(client, newMixWork, [{ artifactId: "mix", value: mix }]);
     requireThat(newMixResult.result === "candidate", `revised mix was refused: ${JSON.stringify(newMixResult)}`);
@@ -709,7 +766,7 @@ async function runEditorial(stack: LaneStack): Promise<StudioLaneResult> {
     const relockDeadline = Date.now() + WAIT_MS;
     let manifests = await produceManifests(stack, address);
     while (manifests.length < 2 && Date.now() < relockDeadline) {
-      await Bun.sleep(300);
+      await Bun.sleep(100);
       manifests = await produceManifests(stack, address);
     }
     requireThat(manifests.length === 2, `the revised cut did not write a second produce manifest: ${manifests.length}`);
@@ -722,6 +779,7 @@ async function runEditorial(stack: LaneStack): Promise<StudioLaneResult> {
     requireThat(relocked.run?.run.stations.find((station) => station.slug === "deliver")?.units.some((unit) => unit.outputs.includes(studioDigest(revisedManifest.manifest))),
       "Deliver did not receive the revised produce manifest");
     lines.push("reopened cut: owner locked version 3, accepted new Final checks, and Deliver received the second produce cut manifest");
+    leg("second-final-render-and-deliver");
     const external = stack.session.nonLoopbackRequests().length + stack.local.vendor.refused();
     requireThat(external === 0, `the lane made ${external} non-loopback requests`);
     lines.push("network: 0 non-loopback requests");
