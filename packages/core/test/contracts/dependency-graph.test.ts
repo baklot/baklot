@@ -1168,8 +1168,9 @@ describe("audio and passage graph contracts", () => {
     expect(audio?.requiredForMedium).toEqual(["audio"]);
     expect(audio?.decides).toBe("required");
     const frames = graph.evidence.filter((node) => node.instrument === "technique-starts-on-still");
+    // The passage unit has no node of its own for this check: each segment is a shot unit, frame-matched at its own take.
     expect(frames.map((node) => [node.station, node.unitKind, node.decides, node.requiredForMedium])).toEqual([
-      ["takes", "shot", "when_armed", ["picture"]], ["bridges", "passage", "when_armed", ["picture"]],
+      ["takes", "shot", "when_armed", ["picture"]],
     ]);
     expect(graph.evidence.find((node) => node.instrument === "passage-join-instruments")?.decides).toBe("when_armed");
     expect(graph.evidence.find((node) => node.instrument === "bridge-continuity-composite")?.decides).toBe("required");

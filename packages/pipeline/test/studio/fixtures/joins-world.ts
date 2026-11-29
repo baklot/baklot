@@ -1,5 +1,6 @@
 import type { Json, StateDatabase } from "../../../src/hosted/production-state.ts";
 import type { StudioGateRelease } from "../../../../core/src/studio/gate-release.ts";
+import type { StudioAddress } from "../../../src/hosted/studio/controller-core.ts";
 import { upgradeStudioCutPolicy } from "../../../src/hosted/studio/production-policy.ts";
 import { ADDRESS, FLOW_TAKE_FRAMES, clock } from "./produce-flow.ts";
 import { f3Documents, seedF3 } from "./produce-production.ts";
@@ -36,11 +37,11 @@ export function joinsDocuments() {
 }
 
 /** Seeds the joins production into `db`, upgrades its policy with the join gate records, and returns the release. */
-export async function seedJoinsProduction(db: StateDatabase, ownerAccountId?: string): Promise<StudioGateRelease> {
+export async function seedJoinsProduction(db: StateDatabase, ownerAccountId?: string, address: StudioAddress = ADDRESS): Promise<StudioGateRelease> {
   const seeded = await seedF3(db, {
     clock, ...(ownerAccountId === undefined ? {} : { ownerAccountId }),
-    custom: { address: ADDRESS, documents: joinsDocuments(), shotIds: ["SH01", "SH02", "SH03", "SH04"], cueIds: ["l1"], mediaDigest: async () => null },
+    custom: { address, documents: joinsDocuments(), shotIds: ["SH01", "SH02", "SH03", "SH04"], cueIds: ["l1"], mediaDigest: async () => null },
   });
-  await upgradeStudioCutPolicy(db, ADDRESS, null, clock);
+  await upgradeStudioCutPolicy(db, address, null, clock);
   return seeded.release;
 }
