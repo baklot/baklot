@@ -4,6 +4,23 @@
  * the picture checks (the measure lane has not merged, so each free check passes, or fails on a measured size where the lane
  * asks it to) and the takes reel's review copy (the render worker's output).
  */
+import type { Page } from "playwright";
+import type { Action } from "../../../../packages/pipeline/src/hosted/production-state.ts";
+import { hostedActionPath } from "../../../../packages/pipeline/src/hosted/production-state.ts";
+import { studioCallBudgetId, studioCallBudgetPath, type StudioCallBudget } from "../../../../packages/pipeline/src/hosted/studio/call-budget.ts";
+import type { StudioGenerationRequest, StudioPreparedTransport, StudioSendResult } from "../../../../packages/pipeline/src/hosted/studio/contract.ts";
+import { outstandingStudioActions } from "../../../../packages/pipeline/src/hosted/studio/controller-core.ts";
+import { studioActPaths } from "../../../../packages/pipeline/src/hosted/studio/production-authority.ts";
+import { readStudioStageCallView, studioExactMoney, type StudioStageView } from "../../../../packages/pipeline/src/hosted/studio/stage-view.ts";
+import { studioPrepareStageDecision, studioRecordStageDecision } from "../../../../packages/pipeline/src/hosted/studio/front-door.ts";
+import { ensureStudioIndexEntry, ensureStudioTitle } from "../../../../packages/pipeline/src/hosted/studio/commission.ts";
+import { RecordingTakeTransport } from "../../../../packages/pipeline/test/studio/fixtures/produce-flow.ts";
+import { driveStudioProduction, sendBackStage } from "../../../../packages/pipeline/test/studio/fixtures/l-prod-world.ts";
+import { startStudioLocalStack, type StudioLocalStack } from "../../server/local-stack.ts";
+import { writeIdentity } from "../../server/identity.ts";
+import { assertPasskey } from "../browser.ts";
+import { addVirtualPasskey } from "../review-helpers.ts";
+import { stageJson } from "../stages.ts";
 import { readStudioArtifact } from "../../../../packages/pipeline/src/hosted/studio/artifact-store.ts";
 import { loadStudioBindingState, openStudioTakeRound, readStudioWorkflow } from "../../../../packages/pipeline/src/hosted/studio/controller.ts";
 import { enqueueStudioGeneration } from "../../../../packages/pipeline/src/hosted/studio/generation.ts";
@@ -44,6 +61,161 @@ async function providerOf(world: World, artifactId: string): Promise<string> {
   return generator === undefined ? "the studio's own tools" : generator.provider;
 }
 
+async function post(page: Page, path: string, body: unknown): Promise<{ status: number; body: unknown }> {
+  return page.evaluate(async ({ target, data }) => {
+    const session = await (await fetch("/auth/session")).json() as { csrfToken: string };
+    const response = await fetch(target, {
+      method: "POST", credentials: "same-origin",
+      headers: { "content-type": "application/json", "x-csrf-token": session.csrfToken }, body: JSON.stringify(data),
+    });
+    return { status: response.status, body: await response.json() };
+  }, { target: path, data: body });
+}
+
+/** Exercise the owner's price and retry over the real routes, using F3 and an HTTP video fake bound to loopback. */
+async function spendProof(stack: LaneStack): Promise<readonly string[]> {
+  const email = "l-prod-owner@example.test";
+  const received: StudioGenerationRequest[] = [];
+  const video = Bun.serve({
+    hostname: "127.0.0.1", port: 0,
+    async fetch(request) {
+      if (request.method !== "POST" || new URL(request.url).pathname !== "/takes") return new Response(null, { status: 404 });
+      received.push(await request.json() as StudioGenerationRequest);
+      return new Response(new Uint8Array(stack.providers.video), { headers: { "content-type": "video/mp4" } });
+    },
+  });
+  class LoopbackTakeTransport extends RecordingTakeTransport {
+    override async send(prepared: StudioPreparedTransport): Promise<StudioSendResult> {
+      const response = await fetch(`http://127.0.0.1:${video.port}/takes`, {
+        method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(prepared.handle),
+      });
+      if (!response.ok) throw new Error(`loopback video fake refused: ${response.status}`);
+      return { providerJobId: `loopback-take-${received.length}`, result: { bytes: new Uint8Array(await response.arrayBuffer()), mediaType: "video/mp4" } };
+    }
+  }
+  const cookies = await stack.session.context.cookies();
+  let local: StudioLocalStack | undefined;
+  try {
+    const seeded = await acceptedWorld({ ownerAccountId: ACCOUNT });
+    const world: World = { ...seeded, runtime: runtimeOf(seeded.release, spend, new RoutedTransport(spend, variedStills(), new LoopbackTakeTransport())) };
+    await world.db.transaction(async (tx) => { writeIdentity(tx, email, ACCOUNT, Date.now()); });
+    await ensureStudioTitle(world.db, ADDRESS, "Sources price proof");
+    await ensureStudioIndexEntry(world.db, ACCOUNT, ADDRESS.productionId, new Date(clock()).toISOString());
+    await acceptStage(world.db, "references");
+    await acceptStage(world.db, "shot-plan");
+    // The fixture's fixed clock puts the two setup acts at the same instant. Make the references acceptance later than screening.
+    const referencePath = studioActPaths.call(ADDRESS, "references", "call_references");
+    const reference = await world.db.get<Record<string, unknown>>(referencePath);
+    requireThat(reference !== null, "the references acceptance is missing");
+    await world.db.transaction(async (tx) => { tx.set(referencePath, { ...reference, createdAt: new Date(clock() + 1).toISOString() }); });
+    const stills = await makeAll(world, DEPS);
+    requireThat(stills.length === F3_SHOT_IDS.length && stills.every((item) => item.artifact === "shot-still"), `HTTP proof did not make its still round: ${JSON.stringify(stills)}`);
+
+    local = await startStudioLocalStack({ db: world.db, accounts: [email], release: world.release });
+    const { page } = stack.session;
+    await page.goto(`${local.origin}/signin`, { waitUntil: "load" });
+    await page.waitForSelector('main[data-screen="signin"][data-ready="true"]');
+    await page.fill("#email", email);
+    await page.click('form[data-action="send-code"] button[type="submit"]');
+    await page.waitForSelector('form[data-action="sign-in"]:not([hidden])');
+    let code: string | undefined;
+    for (let i = 0; i < 200 && code === undefined; i++) {
+      code = local.resend.messages().filter((message) => message.to === email).at(-1)?.text.match(/\b\d{8}\b/)?.[0];
+      if (code === undefined) await Bun.sleep(25);
+    }
+    requireThat(code !== undefined, "the local owner sign-in code was not captured");
+    await page.fill("#code", code);
+    await page.click('form[data-action="sign-in"] button[type="submit"]');
+    await page.waitForURL(/\/account\/passkey(?:\?.*)?$/);
+    await addVirtualPasskey(page);
+
+    const root = `/api/studio/productions/${encodeURIComponent(ADDRESS.productionId)}`;
+    const shown = await stageJson<StudioStageView>(page, `${root}/stages/sources`);
+    requireThat(shown.call.kind === "decide" && shown.call.accept.enabled && shown.call.accept.passkey && shown.call.starts?.accept !== null, `Sources cannot be decided: ${JSON.stringify(shown.call)}`);
+    const line = shown.call.starts?.accept?.line ?? "";
+    const priced = /^(Accepting starts Takes: at most (\$[\d.]+) on the production owner's keys\.)/.exec(line);
+    requireThat(priced !== null, `Sources did not show the take price: ${line}`);
+    const prepared = await post(page, `${root}/stages/sources/calls/prepare`, {
+      viewDigest: shown.viewDigest, startsDigest: shown.call.startsDigest, call: "accept",
+    });
+    const challenge = prepared.body as { challengeId?: unknown; webAuthnChallenge?: unknown };
+    requireThat(prepared.status === 200 && typeof challenge.challengeId === "string" && typeof challenge.webAuthnChallenge === "string", `Sources prepare failed: ${JSON.stringify(prepared)}`);
+    const assertion = await assertPasskey(page, challenge.webAuthnChallenge);
+    const recorded = await post(page, `${root}/stages/sources/calls/record`, { challengeId: challenge.challengeId, response: assertion });
+    requireThat(recorded.status === 200, `Sources record failed: ${JSON.stringify(recorded)}`);
+    const decisionId = studioCallBudgetId("decision", challenge.challengeId);
+    const budgetPath = studioCallBudgetPath(ADDRESS, decisionId);
+    const budget = await world.db.get<StudioCallBudget>(budgetPath);
+    requireThat(budget !== null && budget.ceilingMicros !== null && studioExactMoney(budget.ceilingMicros) === priced[2], `Sources price differs from its recorded budget: ${JSON.stringify({ line, budget })}`);
+    const amount = studioExactMoney(budget.ceilingMicros);
+    const lines = [`Sources over HTTP: the line read "${priced[1]}" and the decision recorded ${decisionId} at ${amount}`];
+
+    const next = async (): Promise<{ id: string; action: Action }> => {
+      let pending = (await outstandingStudioActions(world.db, ADDRESS)).find((action) => action.kind === "studio.generate");
+      if (pending === undefined) {
+        const stepped = await driveStudioProduction(world, DEPS);
+        const id = stepped.enqueued[0];
+        requireThat(id !== undefined, `the production queued no generation: ${JSON.stringify(stepped)}`);
+        pending = await world.db.get<Action>(hostedActionPath(ACCOUNT, id)) ?? undefined;
+      }
+      requireThat(pending !== undefined, "the generation action is missing");
+      return { id: pending.id, action: pending };
+    };
+    // SH01 is a local composite; SH02 is the first take sent to the loopback video fake.
+    const composite = await next();
+    requireThat((await payloadOf(world.db, composite.id)).shotId === "SH01", "the composite did not start first");
+    requireThat((await runAction(world.db, world.runtime, composite.id)).outcome.outcome === "result", "the composite take did not finish");
+    const first = await next();
+    requireThat((await payloadOf(world.db, first.id)).shotId === "SH02" && first.action.spendBudgetId === decisionId, `the first paid take did not name ${decisionId}`);
+    requireThat((await runAction(world.db, world.runtime, first.id)).outcome.outcome === "result", "the first paid take did not finish");
+    const committed = await world.db.get<StudioCallBudget>(budgetPath);
+    requireThat(committed !== null && committed.ceilingMicros === budget.ceilingMicros && committed.committedMicros > 0 && committed.committedMicros <= committed.ceilingMicros && received.length > 0,
+      `the take did not reserve against the displayed price: ${JSON.stringify({ committed, requests: received.length })}`);
+    lines.push(`takes reserved ${studioExactMoney(committed.committedMicros)} of ${amount} under ${decisionId}; video requests sent ${received.length}`);
+
+    // A legacy unpriced Send back is the newest act for SH03; it must not inherit the preceding decision's price.
+    await Bun.sleep(5);
+    const callId = await sendBackStage(world.db, "takes", ["SH03"], world.release, { unpriced: true });
+    const callPath = studioActPaths.call(ADDRESS, "takes", callId);
+    const call = await world.db.get<Record<string, unknown>>(callPath);
+    requireThat(call !== null, "the unpriced Send back is missing");
+    await world.db.transaction(async (tx) => { tx.set(callPath, { ...call, createdAt: new Date().toISOString() }); });
+    const blocked = await next();
+    requireThat((await payloadOf(world.db, blocked.id)).shotId === "SH03" && blocked.action.spendBudgetId === undefined, "the unpriced take borrowed an older budget");
+    const before = received.length;
+    const held = await runAction(world.db, world.runtime, blocked.id);
+    requireThat(held.outcome.outcome === "held" && held.outcome.reason === "spend_refused" && received.length === before,
+      `the unpriced take did not hold before send: ${JSON.stringify(held.outcome)}`);
+    const heldView = await stageJson<StudioStageView>(page, `${root}/stages/sources`);
+    const block = heldView.made.kind === "table" ? heldView.made.blocks.find((entry) => entry.type === "stills") : undefined;
+    requireThat(block?.type === "stills", "Sources did not show its still cards");
+    const retry = block.cards.find((card) => card.shotId === "SH03")?.retry;
+    requireThat(retry !== null && retry !== undefined && retry.stageId === "takes" && retry.price.kind === "priced", `SH03 has no priced retry: ${JSON.stringify(retry)}`);
+    const retryLine = /^Try again starts the take: at most (\$[\d.]+) on your keys\.$/.exec(retry.price.line);
+    requireThat(retryLine !== null, `the retry price line differed: ${retry.price.line}`);
+    const pressed = await post(page, `${root}/stages/${retry.stageId}/retry`, { shotId: "SH03", retryId: retry.retryId, priceDigest: retry.price.digest });
+    requireThat(pressed.status === 200, `Try again failed: ${JSON.stringify(pressed)}`);
+    const retryBudgetId = studioCallBudgetId("retry", retry.retryId);
+    const retryBudget = await world.db.get<StudioCallBudget>(studioCallBudgetPath(ADDRESS, retryBudgetId));
+    requireThat(retryBudget !== null && retryBudget.ceilingMicros !== null && studioExactMoney(retryBudget.ceilingMicros) === retryLine[1], `Try again recorded a different price: ${JSON.stringify(retryBudget)}`);
+    const retried = await next();
+    const payload = await payloadOf(world.db, retried.id);
+    requireThat(payload.shotId === "SH03" && payload.authority?.kind === "retry" && payload.authority.retryId === retry.retryId && retried.action.spendBudgetId === retryBudgetId,
+      `the retry action did not name its act and budget: ${JSON.stringify({ payload, action: retried.action })}`);
+    requireThat((await runAction(world.db, world.runtime, retried.id)).outcome.outcome === "result" && received.length === before + 1, "the priced retry did not send one take");
+    const chargedRetry = await world.db.get<StudioCallBudget>(studioCallBudgetPath(ADDRESS, retryBudgetId));
+    requireThat(chargedRetry !== null && chargedRetry.committedMicros > 0 && chargedRetry.ceilingMicros !== null && chargedRetry.committedMicros <= chargedRetry.ceilingMicros, "the retry did not reserve against its price");
+    lines.push(`a take with no confirmed price was held (spend_refused) with 0 video requests; Try again read "at most ${retryLine[1]}"; after the press it ran under ${retryBudgetId}`);
+    requireThat(local.vendor.refused() === 0 && stack.session.nonLoopbackRequests().length === 0, "the HTTP price proof made a non-loopback request");
+    return lines;
+  } finally {
+    await local?.close();
+    video.stop(true);
+    await stack.session.context.clearCookies();
+    await stack.session.context.addCookies(cookies);
+  }
+}
+
 export async function run(stack: LaneStack): Promise<readonly string[]> {
   const lines: string[] = [];
 
@@ -64,7 +236,7 @@ export async function run(stack: LaneStack): Promise<readonly string[]> {
   requireThat(round.view.review.versions.filter((record) => record.version.stage === "still").length === 1, "one still round was not opened");
   const starts = await STUDIO_STAGE_MODULES.sources.starts!(await contextOf(world, "sources"), "accept", null);
   const seconds = starts.reduce((total, item) => total + item.quantity, 0);
-  lines.push(`Sources before the call: Accepting starts ${starts.length} takes, ${seconds} seconds of shot-video at 2 tries each (the page's line waits for the call region's starts)`);
+  lines.push(`Sources before the call: Accepting starts ${starts.length} takes, ${seconds} seconds of shot-video at 2 tries each`);
 
   await decide(world.db, world.release, APPROVER, await latestVersion(world.db), {
     vector: F3_SHOT_IDS.map((shotId) => shotId === "SH03" ? { shotId, decision: "reject" as const, reason: "The light is wrong." } : { shotId, decision: "approve" as const }),
@@ -93,8 +265,9 @@ export async function run(stack: LaneStack): Promise<readonly string[]> {
   const model = shown.choices.find((choice) => choice.id.startsWith("model:atlasCloud/") && choice.enabled);
   requireThat(model !== undefined, "no eligible model of another provider is offered");
   const offered = await studioEscalationChoices(stuck.rt, ADDRESS, "SH03", stuck.reads);
-  const prepared = await escalationDecision.prepare(stuck.rt, ADDRESS, { person: stuck.owner, viewDigest: shown.viewDigest, call: "accept", reason: null, choice: model.id });
-  const recorded = await escalationDecision.record(stuck.rt, ADDRESS, { person: stuck.owner, challengeId: prepared.challengeId, response: { challengeId: prepared.challengeId, credentialId: CREDENTIAL } }, { verifier });
+  const callView = await readStudioStageCallView(stuck.rt, ADDRESS, stuck.owner, "shot-review", { reads: stuck.reads, hasPasskey: true, timeZone: "UTC" });
+  const prepared = await studioPrepareStageDecision(stuck.rt, ADDRESS, { person: stuck.owner, stageId: "shot-review", viewDigest: callView.viewDigest, call: "choose", choice: model.id }, { reads: stuck.reads, hasPasskey: true, timeZone: "UTC" });
+  const recorded = await studioRecordStageDecision(stuck.rt, ADDRESS, { person: stuck.owner, stageId: "shot-review", challengeId: prepared.challengeId, response: { challengeId: prepared.challengeId, credentialId: CREDENTIAL } }, { verifier });
   const applied = await advanceStudioProduction(stuck.rt, ADDRESS, { kind: "decision", stageId: "shot-review", decisionIds: recorded.decisionIds }, DEPS);
   requireThat(applied.enqueued.length === 1, "the chosen model was not applied");
   const third = await payloadOf(stuck.world.db, applied.enqueued[0]!);
@@ -149,6 +322,8 @@ export async function run(stack: LaneStack): Promise<readonly string[]> {
     lines.push(`${words.title} page before the stills: ${shown}; measured at ${STUDIO_VIEWPORTS.length} viewports with the keyboard`);
   }
   await page.setViewportSize(DESKTOP_VIEWPORT);
+
+  lines.push(...await spendProof(stack));
 
   const external = stack.session.nonLoopbackRequests().length + stack.local.vendor.refused();
   requireThat(external === 0, `the lane made ${external} non-loopback requests`);

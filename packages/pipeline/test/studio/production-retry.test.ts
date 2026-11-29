@@ -47,7 +47,7 @@ import { afterStudioAct } from "../../src/hosted/studio/after-act.ts";
 import { studioDigest, type StudioGenerationAuthority, type StudioRuntime } from "../../src/hosted/studio/contract.ts";
 import { loadStudioRun, outstandingStudioActions, readStudioHead, studioProduction, StudioControllerRefused } from "../../src/hosted/studio/controller-core.ts";
 import { finishStudioGateAction, loadStudioBindingState, recompileStudioPlan, replanStudioProduction } from "../../src/hosted/studio/controller.ts";
-import { enqueueStudioGeneration } from "../../src/hosted/studio/generation.ts";
+import { enqueueFundedGeneration as enqueueStudioGeneration } from "./funding.ts";
 import { StudioProductionWaiting, STUDIO_WAITING_RETRY_MS } from "../../src/hosted/studio/held-gates.ts";
 import { STUDIO_GATE_ACTION_KIND, STUDIO_GENERATE_ACTION_KIND, STUDIO_INTERPRET_ACTION_FORMAT, STUDIO_INTERPRET_ACTION_KIND } from "../../src/hosted/studio/kind.ts";
 import { lockStudioIntent } from "../../src/hosted/studio/lock.ts";
@@ -62,6 +62,11 @@ import { ACCOUNT, ADDRESS, LEASE_MS, OPTIONS, OWNER, SKEW_MS, claimAction, clock
 import {
   DEPS, acceptStage, driveStudioProduction, failTechnical, leaveHeldCheck, ownedWorld, passIntentGates, payloadOf, releaseHold, runAction, runCalls, sendBackStage, served, setOperationCaps, sourcesCards, stillsHeldWorld, takesHeldWorld, type World,
 } from "./fixtures/l-prod-world.ts";
+
+function retryPrice(retry: { readonly price: { readonly kind: "priced"; readonly digest: string } | { readonly kind: "held"; readonly line: string } }): string {
+  if (retry.price.kind !== "priced") throw new Error(retry.price.line);
+  return retry.price.digest;
+}
 
 /**
  * The act delivered, then each generation run and its completion delivered the way the sweep does, until nothing is queued. A
@@ -127,7 +132,7 @@ describe("a person's act goes on through every held shot it covers", () => {
     expect(await outstandingStudioActions(world.db, ADDRESS)).toEqual([]);
     // The person's own Try again on one shot is.
     const retry = (await sourcesCards(world)).get("SH03")!.retry!;
-    await studioRetryHeldStep(rt, ADDRESS, { person: world.owner, stageId: "takes", shotId: "SH03", retryId: retry.retryId });
+    await studioRetryHeldStep(rt, ADDRESS, { person: world.owner, stageId: "takes", shotId: "SH03", retryId: retry.retryId, priceDigest: retryPrice(retry) });
     const [open] = await outstandingStudioActions(world.db, ADDRESS);
     expect(await payloadOf(world.db, open!.id)).toMatchObject({ shotId: "SH03", artifact: "take", authority: { kind: "retry", stageId: "takes", retryId: retry.retryId } });
     expect((await runAction(world.db, world.runtime, open!.id)).outcome.outcome).toBe("result");
@@ -144,7 +149,7 @@ describe("a person's act goes on through every held shot it covers", () => {
     expect(await outstandingStudioActions(world.db, ADDRESS)).toEqual([]);
     // A new act does: the person's Try again names the new hold.
     const retry = (await sourcesCards(world)).get("SH02")!.retry!;
-    await studioRetryHeldStep(rt, ADDRESS, { person: world.owner, stageId: "takes", shotId: "SH02", retryId: retry.retryId });
+    await studioRetryHeldStep(rt, ADDRESS, { person: world.owner, stageId: "takes", shotId: "SH02", retryId: retry.retryId, priceDigest: retryPrice(retry) });
     const [open] = await outstandingStudioActions(world.db, ADDRESS);
     expect(await payloadOf(world.db, open!.id)).toMatchObject({ shotId: "SH02", artifact: "take", authority: { kind: "retry", retryId: retry.retryId } });
   });
@@ -162,11 +167,14 @@ describe("a person's act goes on through every held shot it covers", () => {
     await afterStudioAct(rt, ADDRESS, { kind: "action_finished", actionId: sh02!.id });
     const [sh03] = await outstandingStudioActions(world.db, ADDRESS);
     expect(await payloadOf(world.db, sh03!.id)).toMatchObject({ shotId: "SH03", artifact: "take", authority: first });
+    // Spec C5: the owner can press Try again only after a finite price is shown.
+    await setOperationCaps(world.db, { "shot-still": 1_000_000, "shot-video": 8_000_000 }, 3);
     // The person presses Try again on SH02's new hold while SH03 is in flight: the press is kept behind it.
     const retry = (await sourcesCards(world)).get("SH02")!.retry!;
-    await studioRetryHeldStep(rt, ADDRESS, { person: world.owner, stageId: "takes", shotId: "SH02", retryId: retry.retryId });
+    await studioRetryHeldStep(rt, ADDRESS, { person: world.owner, stageId: "takes", shotId: "SH02", retryId: retry.retryId, priceDigest: retryPrice(retry) });
     const [kept] = await retriesKept(world);
     expect(await outstandingStudioActions(world.db, ADDRESS)).toHaveLength(1);
+    await setOperationCaps(world.db, { "shot-still": 1_000_000 }, 4);
     // SH03's try ends held and its completion is delayed. The kept Try again is delivered first: it tries SH02, which ends held again.
     expect((await runAction(world.db, world.runtime, sh03!.id)).outcome.outcome).toBe("held");
     expect(await deliverStudioJournalAct({ ...rt, clock: () => clock() + 120_000 }, ADDRESS, { key: kept!.key, tokenId: kept!.tokenId }, null)).toBe("delivered");
@@ -275,7 +283,7 @@ describe("an act covers one try of a step, however its deliveries overlap", () =
     const { world } = await takesHeldWorld();
     const rt = served(world, { runGates: failTechnical("SH02", 1) });
     const retry = (await sourcesCards(world)).get("SH02")!.retry!;
-    await studioRetryHeldStep(rt, ADDRESS, { person: world.owner, stageId: "takes", shotId: "SH02", retryId: retry.retryId });
+    await studioRetryHeldStep(rt, ADDRESS, { person: world.owner, stageId: "takes", shotId: "SH02", retryId: retry.retryId, priceDigest: retryPrice(retry) });
     const made: string[] = [];
     for (let turn = 0; turn < 6; turn += 1) {
       const [open] = await outstandingStudioActions(world.db, ADDRESS);
@@ -324,7 +332,7 @@ describe("a Try again names the inputs it would run under, and is never answered
     const rt = served(world);
     const seen = (await sourcesCards(world)).get("SH03")!.retry!;
     // The person's press is recorded. This runtime has no driver, so it queues nothing yet.
-    await studioRetryHeldStep(world.rt, ADDRESS, { person: world.owner, stageId: "sources", shotId: "SH03", retryId: seen.retryId });
+    await studioRetryHeldStep(world.rt, ADDRESS, { person: world.owner, stageId: "sources", shotId: "SH03", retryId: seen.retryId, priceDigest: retryPrice(seen) });
     const record = await world.db.get<StudioRetryRecord>(studioActPaths.retry(ADDRESS, seen.retryId));
     expect(record?.inputDigest).toMatch(/^sha256:[0-9a-f]{64}$/);
     // The attempt history, and with it the hold, is kept by the replan.
@@ -334,7 +342,7 @@ describe("a Try again names the inputs it would run under, and is never answered
     expect(stale).toBeInstanceOf(StudioControllerRefused);
     expect((stale as StudioControllerRefused).message).toContain("have moved");
     // A page opened before the replan presses the old id: refused, and nothing is queued.
-    expect(await refusal(() => studioRetryHeldStep(rt, ADDRESS, { person: world.owner, stageId: "sources", shotId: "SH03", retryId: seen.retryId }))).toBe("view_changed");
+    expect(await refusal(() => studioRetryHeldStep(rt, ADDRESS, { person: world.owner, stageId: "sources", shotId: "SH03", retryId: seen.retryId, priceDigest: retryPrice(seen) }))).toBe("view_changed");
     expect(await outstandingStudioActions(world.db, ADDRESS)).toEqual([]);
     // The driver, delivered the old act, starts nothing under it either.
     const late = await rt.production!.afterAct(rt, ADDRESS, { kind: "retry", stageId: "sources", retryId: seen.retryId });
@@ -349,7 +357,7 @@ describe("a Try again names the inputs it would run under, and is never answered
     await replanSH03(world);
     const now = (await sourcesCards(world)).get("SH03")!.retry!;
     expect(now.retryId).not.toBe(seen.retryId);
-    await studioRetryHeldStep(rt, ADDRESS, { person: world.owner, stageId: "sources", shotId: "SH03", retryId: now.retryId });
+    await studioRetryHeldStep(rt, ADDRESS, { person: world.owner, stageId: "sources", shotId: "SH03", retryId: now.retryId, priceDigest: retryPrice(now) });
     const open = await Promise.all((await outstandingStudioActions(world.db, ADDRESS)).map((action) => payloadOf(world.db, action.id)));
     expect(open.map((payload) => [payload.shotId, payload.artifact, payload.authority?.kind === "retry" ? payload.authority.retryId : null])).toContainEqual(["SH03", "shot-still", now.retryId]);
   });
@@ -373,7 +381,7 @@ describe("a Try again names the inputs it would run under, and is never answered
     const read = await leaveHeldCheck(world, "SH01", "agent");
     const rt = served(world);
     const retry = (await sourcesCards(world)).get("SH03")!.retry!;
-    const error = await studioRetryHeldStep(rt, ADDRESS, { person: world.owner, stageId: "sources", shotId: "SH03", retryId: retry.retryId }).then(() => null, (caught: unknown) => caught);
+    const error = await studioRetryHeldStep(rt, ADDRESS, { person: world.owner, stageId: "sources", shotId: "SH03", retryId: retry.retryId, priceDigest: retryPrice(retry) }).then(() => null, (caught: unknown) => caught);
     expect(error).toBeInstanceOf(StudioStageCallRefused);
     expect((error as StudioStageCallRefused).code).toBe("not_ready");
     expect((error as StudioStageCallRefused).line).toContain("Try again once it has finished");
@@ -390,7 +398,7 @@ describe("a Try again names the inputs it would run under, and is never answered
     const rt: StudioRuntime = { ...driver, production: { afterAct: driver.production!.afterAct, blocker: async () => null } };
     const request = await leaveInterpretation(world);
     const retry = (await sourcesCards(world)).get("SH03")!.retry!;
-    const press = () => studioRetryHeldStep(rt, ADDRESS, { person: world.owner, stageId: "sources", shotId: "SH03", retryId: retry.retryId });
+    const press = () => studioRetryHeldStep(rt, ADDRESS, { person: world.owner, stageId: "sources", shotId: "SH03", retryId: retry.retryId, priceDigest: retryPrice(retry) });
     const error = await press().then(() => null, (caught: unknown) => caught);
     expect(error).toBeInstanceOf(StudioStageCallRefused);
     expect((error as StudioStageCallRefused).code).toBe("not_ready");
@@ -411,7 +419,7 @@ describe("a Try again names the inputs it would run under, and is never answered
     const driver = served(world);
     const rt: StudioRuntime = { ...driver, production: { afterAct: async () => { throw new Error("the store is away"); }, blocker: async () => null } };
     const retry = (await sourcesCards(world)).get("SH03")!.retry!;
-    await studioRetryHeldStep(rt, ADDRESS, { person: world.owner, stageId: "sources", shotId: "SH03", retryId: retry.retryId });
+    await studioRetryHeldStep(rt, ADDRESS, { person: world.owner, stageId: "sources", shotId: "SH03", retryId: retry.retryId, priceDigest: retryPrice(retry) });
     // The call and its journal entry stay, due again after a pause with the failure counted: the sweep delivers them.
     expect(await world.db.get(studioActPaths.retry(ADDRESS, retry.retryId))).not.toBeNull();
     expect((await retriesKept(world)).map((entry) => [entry.act, entry.failures])).toEqual([[{ kind: "retry", stageId: "sources", retryId: retry.retryId }, 1]]);
@@ -422,7 +430,7 @@ describe("a Try again names the inputs it would run under, and is never answered
     const rt = served(world);
     const cards = await sourcesCards(world);
     const retryOf = (shotId: string) => cards.get(shotId)!.retry!.retryId;
-    const press = (shotId: string) => studioRetryHeldStep(rt, ADDRESS, { person: world.owner, stageId: "sources", shotId, retryId: retryOf(shotId) });
+    const press = (shotId: string) => studioRetryHeldStep(rt, ADDRESS, { person: world.owner, stageId: "sources", shotId, retryId: retryOf(shotId), priceDigest: retryPrice(cards.get(shotId)!.retry!) });
     // SH02's still is under way.
     await press("SH02");
     const [first] = await outstandingStudioActions(world.db, ADDRESS);
@@ -496,7 +504,7 @@ describe("a Try again is the authority for the one step its record names, and fo
     expect(first.ended).toEqual({ "shot-still:SH01": "result", "shot-still:SH02": "held", "shot-still:SH03": "held" });
     const rt = served(world);
     const retry = (await sourcesCards(world)).get("SH03")!.retry!;
-    await studioRetryHeldStep(rt, ADDRESS, { person: world.owner, stageId: "sources", shotId: "SH03", retryId: retry.retryId });
+    await studioRetryHeldStep(rt, ADDRESS, { person: world.owner, stageId: "sources", shotId: "SH03", retryId: retry.retryId, priceDigest: retryPrice(retry) });
     const [open] = await outstandingStudioActions(world.db, ADDRESS);
     expect(await payloadOf(world.db, open!.id)).toMatchObject({ shotId: "SH03", artifact: "shot-still", authority: { kind: "retry", retryId: retry.retryId } });
     expect((await runAction(world.db, world.runtime, open!.id)).outcome.outcome).toBe("result");
@@ -513,7 +521,7 @@ describe("a Try again is the authority for the one step its record names, and fo
     const rt = served(world);
     const cards = await sourcesCards(world);
     const retryOf = (shotId: string) => cards.get(shotId)!.retry!.retryId;
-    const press = (shotId: string) => studioRetryHeldStep(rt, ADDRESS, { person: world.owner, stageId: "sources", shotId, retryId: retryOf(shotId) });
+    const press = (shotId: string) => studioRetryHeldStep(rt, ADDRESS, { person: world.owner, stageId: "sources", shotId, retryId: retryOf(shotId), priceDigest: retryPrice(cards.get(shotId)!.retry!) });
     await press("SH03");
     const [first] = await outstandingStudioActions(world.db, ADDRESS);
     // SH04's press waits behind SH03's work and is kept.
@@ -533,7 +541,7 @@ describe("a Try again is the authority for the one step its record names, and fo
     const { world } = await untriedWorld();
     const retry = (await sourcesCards(world)).get("SH03")!.retry!;
     // Recorded and delivered on a runtime with no driver: it queues nothing.
-    await studioRetryHeldStep(world.rt, ADDRESS, { person: world.owner, stageId: "sources", shotId: "SH03", retryId: retry.retryId });
+    await studioRetryHeldStep(world.rt, ADDRESS, { person: world.owner, stageId: "sources", shotId: "SH03", retryId: retry.retryId, priceDigest: retryPrice(retry) });
     const act = { kind: "retry", stageId: "sources", retryId: retry.retryId } as const;
     const refusedFor = async (shotId: string, artifact: "shot-still" | "take") => {
       const error = await queueOf(world, shotId, artifact, act).then(() => null, (caught: unknown) => caught);
@@ -555,7 +563,7 @@ describe("a Try again is the authority for the one step its record names, and fo
   test("admission holds an action that carries a Try again for another step, even when the queue did not write it", async () => {
     const { world } = await untriedWorld();
     const retry = (await sourcesCards(world)).get("SH03")!.retry!;
-    await studioRetryHeldStep(world.rt, ADDRESS, { person: world.owner, stageId: "sources", shotId: "SH03", retryId: retry.retryId });
+    await studioRetryHeldStep(world.rt, ADDRESS, { person: world.owner, stageId: "sources", shotId: "SH03", retryId: retry.retryId, priceDigest: retryPrice(retry) });
     const act = { kind: "retry", stageId: "sources", retryId: retry.retryId } as const;
     // SH04's still is queued as the production's own work, and the request it stored is then made to carry SH03's Try again.
     const queued = await queueOf(world, "SH04", "shot-still", { kind: "work_finished" });
@@ -755,8 +763,9 @@ describe("the person's Try again on a held step", () => {
   test("the same hold is one retry however often it is pressed: the second press records nothing again and waits for the work in flight", async () => {
     const { world } = await stillsHeldWorld();
     const rt = served(world);
-    const r2 = (await sourcesCards(world)).get("SH02")!.retry!.retryId;
-    const press = () => studioRetryHeldStep(rt, ADDRESS, { person: world.owner, stageId: "sources", shotId: "SH02", retryId: r2 });
+    const card = (await sourcesCards(world)).get("SH02")!.retry!;
+    const r2 = card.retryId;
+    const press = () => studioRetryHeldStep(rt, ADDRESS, { person: world.owner, stageId: "sources", shotId: "SH02", retryId: r2, priceDigest: retryPrice(card) });
     await press();
     const [open] = await outstandingStudioActions(world.db, ADDRESS);
     expect(await payloadOf(world.db, open!.id)).toMatchObject({ shotId: "SH02", authority: { kind: "retry", retryId: r2 } });
@@ -778,23 +787,27 @@ describe("the person's Try again on a held step", () => {
   test("a try that ended held again is a new hold with a new retry; the old one is used, and restoring the cap starts nothing", async () => {
     const { world } = await stillsHeldWorld({ restore: false });
     const rt = served(world);
-    const idOf = async (shotId: string) => (await sourcesCards(world)).get(shotId)!.retry!.retryId;
-    const press = (shotId: string, retryId: string) => studioRetryHeldStep(rt, ADDRESS, { person: world.owner, stageId: "sources", shotId, retryId });
-    const first = await idOf("SH03");
-    // The cap is still missing: the person's try is held again, and nothing tries again by itself.
-    await press("SH03", first);
+    // Spec C5: the press requires the finite price visible before the cap changes again.
+    await setOperationCaps(world.db, { "shot-still": 1_000_000, "shot-video": 8_000_000 }, 3);
+    const first = (await sourcesCards(world)).get("SH03")!.retry!;
+    const press = (retry: typeof first) => studioRetryHeldStep(rt, ADDRESS, { person: world.owner, stageId: "sources", shotId: "SH03", retryId: retry.retryId, priceDigest: retryPrice(retry) });
+    await press(first);
     const [open] = await outstandingStudioActions(world.db, ADDRESS);
+    await setOperationCaps(world.db, { "shot-video": 8_000_000 }, 4);
     expect((await runAction(world.db, world.runtime, open!.id)).outcome.outcome).toBe("held");
     await afterStudioAct(rt, ADDRESS, { kind: "action_finished", actionId: open!.id });
     expect(await outstandingStudioActions(world.db, ADDRESS)).toEqual([]);
-    const again = await idOf("SH03");
-    expect(again).not.toBe(first);
-    expect(await refusal(() => press("SH03", first))).toBe("view_changed");
-    // The cap is back. The new hold's Try again starts the still.
-    await setOperationCaps(world.db, { "shot-still": 1_000_000, "shot-video": 8_000_000 }, 3);
-    await press("SH03", again);
+    const unpriced = (await sourcesCards(world)).get("SH03")!.retry!;
+    expect(unpriced.retryId).not.toBe(first.retryId);
+    expect(unpriced.price.kind).toBe("held");
+    expect(await refusal(() => press(first))).toBe("view_changed");
+    await setOperationCaps(world.db, { "shot-still": 1_000_000, "shot-video": 8_000_000 }, 5);
+    expect(await outstandingStudioActions(world.db, ADDRESS)).toEqual([]);
+    const again = (await sourcesCards(world)).get("SH03")!.retry!;
+    expect(again.retryId).toBe(unpriced.retryId);
+    await press(again);
     const [retried] = await outstandingStudioActions(world.db, ADDRESS);
-    expect(await payloadOf(world.db, retried!.id)).toMatchObject({ shotId: "SH03", authority: { kind: "retry", retryId: again } });
+    expect(await payloadOf(world.db, retried!.id)).toMatchObject({ shotId: "SH03", authority: { kind: "retry", retryId: again.retryId } });
     expect((await runAction(world.db, world.runtime, retried!.id)).outcome.outcome).toBe("result");
   });
 
@@ -806,7 +819,7 @@ describe("the person's Try again on a held step", () => {
     await releaseHold(world);
     const rt = served(world);
     const retry = (await sourcesCards(world)).get("SH03")!.retry!;
-    const press = () => studioRetryHeldStep(rt, ADDRESS, { person: world.owner, stageId: "sources", shotId: "SH03", retryId: retry.retryId });
+    const press = () => studioRetryHeldStep(rt, ADDRESS, { person: world.owner, stageId: "sources", shotId: "SH03", retryId: retry.retryId, priceDigest: retryPrice(retry) });
     const refused = await press().then(() => null, (caught: unknown) => caught);
     expect(refused).toBeInstanceOf(StudioStageCallRefused);
     expect((refused as StudioStageCallRefused).code).toBe("not_ready");

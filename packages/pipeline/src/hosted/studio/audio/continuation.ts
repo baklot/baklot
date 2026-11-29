@@ -64,7 +64,7 @@ async function listeningBudget(
     const head = await readStageCallsHead(rt.db, address, stage.id);
     if (studioDigest(head) !== stage.headDigest) return undefined;
     const call = (await readStageCalls(rt.db, address, stage.id, head)).find((item) => item.id === stage.callId);
-    if (!call || call.call !== "accept" || await readStudioCallBudget(rt.db, address, latest.budgetId) === null) return undefined;
+    if (!call || call.call !== "accept" || (await readStudioCallBudget(rt.db, address, latest.budgetId))?.ceilingMicros == null) return undefined;
   }
   return latest.budgetId;
 }

@@ -54,6 +54,7 @@ import {
   type StudioAdmissionFacts,
 } from "../../src/hosted/studio/admission.ts";
 import type { StudioReviewState } from "../../src/hosted/studio/review.ts";
+import { fundBudget } from "./funding.ts";
 
 /** Phase C3 and C4 slice S2: candidate selection, requests, and admission through beginOperation. No network, no spend. */
 
@@ -470,12 +471,13 @@ function takePayload(inputDigest: string, overrides: Partial<StudioGenerateActio
 
 /** Enqueues one studio generation action and claims it. The lease is what begin and prepare take. */
 async function enqueue(r: Rig, actionId: string, expectedRevision: number, payload: StudioGenerateActionPayload): Promise<{ lease: Lease; expectedRevision: number }> {
+  const spendBudgetId = await fundBudget(r.db, { accountId: ACCOUNT, productionId: "film" });
   await r.productions.enqueue({
     productionId: "film",
     expectedRevision,
     nextStatus: "active",
     nextState: { hostedAdmission: STUDIO_ADMISSION, stateFormat: STUDIO_STATE_FORMAT, policyVersion: 1, engine: null },
-    action: { id: actionId, kind: STUDIO_GENERATE_ACTION_KIND, paid: false, payload: payload as unknown as Json },
+    action: { id: actionId, kind: STUDIO_GENERATE_ACTION_KIND, paid: false, payload: payload as unknown as Json, spendBudgetId },
   });
   await r.db.transaction(async (tx) => {
     const path = hostedActionOperationIndexPath(ACCOUNT, actionId);

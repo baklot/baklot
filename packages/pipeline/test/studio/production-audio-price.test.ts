@@ -152,8 +152,8 @@ describe("P5: music the animatic's timing unlocks after the call that priced the
 
 describe("P5: only a finite confirmed ceiling authorizes paid audio", () => {
   const unbounded = async (world: World, callId: string) => {
-    const budget = newStudioCallBudget(ADDRESS, studioCallBudgetId("stage_call", callId), null);
-    await world.db.transaction(async (tx) => { tx.set(budget.path, budget.value); });
+    const budget = newStudioCallBudget(ADDRESS, studioCallBudgetId("stage_call", callId), 0);
+    await world.db.transaction(async (tx) => { tx.set(budget.path, { ...budget.value, ceilingMicros: null }); });
   };
 
   test("a call that confirmed a price which could not be bounded buys nothing: the driver holds the make and nothing is queued", async () => {
@@ -181,7 +181,8 @@ describe("P5: only a finite confirmed ceiling authorizes paid audio", () => {
     await acceptAudioInputs(world);
     const queued = (await step(world)).enqueued[0]!;
     const payload = await mediaPayloadOf(world, queued);
-    expect(payload.requiresConfirmedPrice).toBe(true);
+    // Spec C1: media pricing is required by operation class, not by an opt-in flag.
+    expect(payload).not.toHaveProperty("requiresConfirmedPrice");
     const action = await world.db.get<Action>(hostedActionPath(ACCOUNT, queued));
     await unbounded(world, action!.spendBudgetId!.slice("stage_call:".length));
     const advanced = await advanceStudioMediaJob(world.db, ADDRESS, queued, mediaRuntime(world));

@@ -21,6 +21,7 @@ import { ensureStudioChecks, ensureStudioLibrary, isStudioChecks, isStudioLibrar
 import { STUDIO_ARCHIVED_FORMAT, studioArchivedPath } from "../../src/hosted/studio/production-listing.ts";
 import { STUDIO_RESUME_HOLD_FORMAT, studioResumeHoldPath } from "../../src/hosted/studio/resume-hold.ts";
 import { ADDRESS, NOW_MS, PERSON, budgetsOf, changeContext, changeRequest, fakesWith, interpreterFor, newLog, providerPort, requestCounts, seed, storedOperations, testKeys } from "./fixtures/interpretation-harness.ts";
+import { fundBudget } from "./funding.ts";
 
 const ACCOUNT = "ledger-account";
 const FILM = "film";
@@ -77,12 +78,14 @@ async function harness(options: { db?: StateDatabase; productionId?: string; sta
  else await new ProductionRepository(db, ACCOUNT, { clock: () => NOW, maxClockSkewMs: 0 }).create(productionId, state);
  if (productionId !== studioLibraryAddress(ACCOUNT).productionId && productionId !== studioChecksAddress(ACCOUNT).productionId && options.productionLimit !== null) await budget.createProductionBudget(productionId, options.productionLimit ?? 1000);
  if (options.stationLimit !== null && options.stationLimit !== undefined) await budget.createStationBudget(productionId, STAGE, options.stationLimit);
+ const spendBudgetId = productionId === studioLibraryAddress(ACCOUNT).productionId || options.operationClass === "gate-instrument"
+  ? undefined : await fundBudget(db, { accountId: ACCOUNT, productionId });
  const leases: Lease[] = [];
  await db.transaction(async (tx) => {
   for (let n = 0; n < (options.count ?? 1); n++) {
    const id = `action-${n}`;
    const lease: Lease = { actionId: id, productionId, owner: "worker", claimId: `claim-${n}`, epoch: 1, expiresAtMs: 10_000 };
-   const action: Action = { id, productionId, kind: "studio.generate", paid: false, payload: { operationClass: options.operationClass ?? "shot-still", stationId: options.station ?? null }, fingerprint: id, status: "running", epoch: 1, owner: lease.owner, claimId: lease.claimId, expiresAtMs: lease.expiresAtMs, createdAtMs: NOW, updatedAtMs: NOW, result: null };
+   const action: Action = { id, productionId, kind: "studio.generate", paid: false, payload: { operationClass: options.operationClass ?? "shot-still", stationId: options.station ?? null }, fingerprint: id, status: "running", epoch: 1, owner: lease.owner, claimId: lease.claimId, expiresAtMs: lease.expiresAtMs, createdAtMs: NOW, updatedAtMs: NOW, result: null, ...(spendBudgetId === undefined ? {} : { spendBudgetId }) };
    tx.create(hostedActionPath(ACCOUNT, id), action);
    tx.create(hostedActionOperationIndexPath(ACCOUNT, id), emptyActionOperationIndex(productionId, id));
    leases.push(lease);

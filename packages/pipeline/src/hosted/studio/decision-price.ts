@@ -134,10 +134,14 @@ export async function confirmStudioDecisionPrice(rt: StudioRuntime, address: Stu
   const view = await readStudioStageCallView(rt, address, input.person, input.stageId, input.options);
   if (!view.decisionStage) throw new StudioStageCallRefused("not_a_decision", "this stage has no decision open");
   if (view.viewDigest !== input.viewDigest) throw new StudioStageCallRefused("view_changed", "the stage changed while it was being read");
-  if (input.call !== "choose" && input.startsDigest !== (view.startsDigest ?? null)) throw new StudioStageCallRefused("price_changed", "the price this call showed has changed");
+  // The owner confirms a price their own page printed: a call whose page showed no finite number (no starts line, a hold, "unbounded") has nothing to confirm.
+  const shown = input.call === "choose" ? null : (input.call === "accept" ? view.startsCeilings?.accept : view.startsCeilings?.sendBack) ?? null;
+  if (input.call !== "choose" && typeof shown !== "number") throw new StudioStageCallRefused("not_eligible", STUDIO_DECISION_PRICE_NOT_ELIGIBLE, STUDIO_DECISION_PRICE_NOT_ELIGIBLE);
+  if (input.call !== "choose" && input.startsDigest !== (view.startsDigest ?? "")) throw new StudioStageCallRefused("price_changed", "the price this call showed has changed");
   const quote = await studioDecisionPriceQuote(rt, address, { stageId: input.stageId, call: input.call, choice: input.choice, reads: input.options.reads });
   if (!quote.startsPaid) throw new StudioStageCallRefused("not_eligible", "This call starts no paid work, so there is no price to confirm.");
   if (typeof quote.ceiling !== "number") throw new StudioStageCallRefused("not_eligible", quote.line ?? STUDIO_DECISION_PRICE_NOT_ELIGIBLE, quote.line ?? STUDIO_DECISION_PRICE_NOT_ELIGIBLE);
+  if (input.call !== "choose" && quote.ceiling !== shown) throw new StudioStageCallRefused("price_changed", "the price this call showed has changed");
   const record: StudioDecisionPrice = {
     format: STUDIO_DECISION_PRICE_FORMAT, stageId: input.stageId, call: input.call, choice: input.choice, whatDigest: quote.whatDigest,
     ceilingMicros: quote.ceiling, fence: priceFence, authorizedEpoch: fence.epoch, person: { kind: "person", accountId: address.accountId },

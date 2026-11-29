@@ -15,7 +15,8 @@ import { createStudioOperationAuthority, prepareStudioAdmission, studioGeneratio
 import { loadStudioBindingState } from "../../src/hosted/studio/controller.ts";
 import { loadStudioRun, readStudioHead } from "../../src/hosted/studio/controller-core.ts";
 import { shotUnit, studioArtifactIndexPath, studioArtifactPointerPath, studioDigest, studioReviewHeadPath, type StudioArtifactSnapshot, type StudioBindingState, type StudioGenerateActionPayload, type StudioMediaTransport, type StudioQuoteSource, type StudioStillRenderer } from "../../src/hosted/studio/contract.ts";
-import { beginStudioGeneration, enqueueStudioGeneration, executeStudioGeneration, loadStudioGenerationContext } from "../../src/hosted/studio/generation.ts";
+import { beginStudioGeneration, executeStudioGeneration, loadStudioGenerationContext } from "../../src/hosted/studio/generation.ts";
+import { enqueueFundedGeneration as enqueueStudioGeneration, fundBudget } from "./funding.ts";
 import { studioArtifactInputDigest } from "../../src/hosted/studio/graph.ts";
 import { STUDIO_ARTIFACT_INDEX_FORMAT, STUDIO_GENERATE_ACTION_FORMAT, STUDIO_GENERATE_ACTION_KIND } from "../../src/hosted/studio/kind.ts";
 import { enqueueStudioMediaJob } from "../../src/hosted/studio/media-jobs.ts";
@@ -76,7 +77,7 @@ async function rig() {
     const production = await repository.getProduction(PRODUCTION);
     if (production === null) throw new Error("fixture production missing");
     const queued = await repository.enqueue({ productionId: PRODUCTION, expectedRevision: production.revision, nextStatus: "active", nextState: production.state,
-      action: { id: "take-test", kind: STUDIO_GENERATE_ACTION_KIND, paid: false, payload: payload as unknown as Json } });
+      action: { id: "take-test", kind: STUDIO_GENERATE_ACTION_KIND, paid: false, payload: payload as unknown as Json, spendBudgetId: await fundBudget(db, ADDRESS) } });
     await db.transaction(async (tx) => { tx.set(hostedActionOperationIndexPath(ACCOUNT, "take-test"), emptyActionOperationIndex(PRODUCTION, "take-test")); });
     const lease = await repository.claim(PRODUCTION, "take-test", queued.production.revision, "worker", "claim", 60_000);
     if (lease === null) throw new Error("claim failed");

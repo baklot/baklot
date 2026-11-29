@@ -13,6 +13,7 @@ import { readStudioResumeView, resumeStudioProduction } from "../../src/hosted/s
 import { STUDIO_RESUME_HOLD_FORMAT, studioResumeActPath, studioResumeBalancePath, studioResumeHoldPath, type StudioReviewedResumeAct } from "../../src/hosted/studio/resume-hold.ts";
 import { STUDIO_TITLE_FORMAT, studioTitlePath } from "../../src/hosted/studio/title.ts";
 import { runtimeWithFixedReadiness } from "./fixtures/readiness-port.ts";
+import { fundBudget } from "./funding.ts";
 
 const address = { accountId: "account", productionId: "film" };
 const holdId = "11111111-1111-4111-8111-111111111111";
@@ -29,7 +30,7 @@ async function fixture(options: { maximum?: number; liveLimit?: number; stationL
  await budget.createProductionBudget(address.productionId, options.liveLimit ?? 1_000_000);
  if (options.stationLimit !== undefined) await budget.createStationBudget(address.productionId, "pages", options.stationLimit);
  const lease: Lease = { actionId: "action", productionId: address.productionId, owner: "worker", claimId: "claim", epoch: 1, workEpoch: holdId, expiresAtMs: 100_000 };
- const action: Action = { id: lease.actionId, productionId: address.productionId, kind: "studio.generate", paid: false, payload: { format: "studio-generate-action-v1", mode: "transform", logicalStepId: "original", inputDigest: previewDigest }, fingerprint: "fingerprint", status: "running", epoch: lease.epoch, owner: lease.owner, claimId: lease.claimId, expiresAtMs: lease.expiresAtMs, workEpoch: holdId, createdAtMs: 1_000, updatedAtMs: 1_000, result: null, authorizedEpoch: holdId, ...(options.released === false ? {} : { releaseHoldId: holdId, studioRendererSource: { logicalStepId: "original", actionId: "original-action", inputDigest: previewDigest } }) };
+ const action: Action = { id: lease.actionId, productionId: address.productionId, kind: "studio.generate", paid: false, payload: { format: "studio-generate-action-v1", mode: "transform", logicalStepId: "original", inputDigest: previewDigest }, fingerprint: "fingerprint", status: "running", epoch: lease.epoch, owner: lease.owner, claimId: lease.claimId, expiresAtMs: lease.expiresAtMs, workEpoch: holdId, createdAtMs: 1_000, updatedAtMs: 1_000, result: null, authorizedEpoch: holdId, spendBudgetId: await fundBudget(db, address), ...(options.released === false ? {} : { releaseHoldId: holdId, studioRendererSource: { logicalStepId: "original", actionId: "original-action", inputDigest: previewDigest } }) };
  const act: StudioReviewedResumeAct = { format: "studio-resume-act-v2", act: "resume", holdId, previewDigest, at, by: actor, approvedHeadroomMicros: options.approved ?? 500_000, journal: [], afterWork: [], instrumentGates: [], rendererWaits: [{ logicalStepId: "original", actionId: "original-action", inputDigest: previewDigest }], agentWork: [] };
  await db.transaction(async (tx) => {
   tx.create(hostedActionPath(address.accountId, action.id), action);

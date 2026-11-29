@@ -193,7 +193,7 @@ export async function makeStudioListeningRough(
   }
   const planned = plannedListeningRoughLines(state);
   const sources = new Map(studioListeningRoughSources(state).map((source) => [source.artifactId, source]));
-  if (sources.size > 0 && (options.spendBudgetId === undefined || await readStudioCallBudget(rt.db, address, options.spendBudgetId) === null)) {
+  if (sources.size > 0 && (options.spendBudgetId === undefined || (await readStudioCallBudget(rt.db, address, options.spendBudgetId))?.ceilingMicros == null)) {
     return { kind: "held", detail: "The confirmed price for the listening rough is unavailable. Nothing was queued or reserved." };
   }
   const assertSpend = async (tx: StateTransaction) => {
@@ -202,7 +202,7 @@ export async function makeStudioListeningRough(
     if (options.expectedAcceptance !== undefined && studioDigest(await readStudioListeningAcceptance(tx, address)) !== studioDigest(options.expectedAcceptance)) {
       throw new StateConflict("The listening rough acceptance changed before enqueue.");
     }
-    if (options.spendBudgetId === undefined || await readStudioCallBudget(tx, address, options.spendBudgetId) === null) {
+    if (options.spendBudgetId === undefined || (await readStudioCallBudget(tx, address, options.spendBudgetId))?.ceilingMicros == null) {
       throw new StateConflict("The confirmed price for the listening rough is unavailable.");
     }
   };

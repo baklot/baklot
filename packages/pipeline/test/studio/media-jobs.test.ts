@@ -34,7 +34,7 @@ import type { ProviderCatalog } from "../../src/hosted/provider-catalog.ts";
 import { readStudioArtifact, writeStudioArtifact } from "../../src/hosted/studio/artifact-store.ts";
 import { commitStudioTransition, loadStudioRun, readStudioHead, studioProduction } from "../../src/hosted/studio/controller-core.ts";
 import { loadStudioBindingState } from "../../src/hosted/studio/controller.ts";
-import { enqueueStudioGeneration } from "../../src/hosted/studio/generation.ts";
+import { enqueueFundedGeneration as enqueueStudioGeneration, enqueueFundedMediaJob, fundBudget } from "./funding.ts";
 import { studioArtifactCurrency, studioArtifactInputDigest, studioGateBinding } from "../../src/hosted/studio/graph.ts";
 import { loadStudioReviewState, openStudioReviewVersion, prepareStudioDecision, recordStudioDecision } from "../../src/hosted/studio/review.ts";
 import { readStageBinding } from "../../src/hosted/studio/stage-calls.ts";
@@ -42,7 +42,7 @@ import { loadStudioStageRegistry } from "../../src/hosted/studio/stage-registry.
 import { AUDIO_UNIT, CUT_UNIT, INTENT_UNIT, shotUnit, STUDIO_UNIT_GATES, studioArtifactPointerPath, studioArtifactRevisionPath, studioDigest, studioReviewHeadPath, type StudioInputRef, type StudioMediaRequest, type StudioMediaRequestDraft, type StudioMediaTransport, type StudioQuoteSource, type StudioRunValue } from "../../src/hosted/studio/contract.ts";
 import { studioLibraryAddress, ensureStudioLibrary } from "../../src/hosted/studio/library.ts";
 import { StudioMediaFetchRefused, type StudioMediaFetchBinding } from "../../src/hosted/studio/media-fetch.ts";
-import { advanceStudioMediaJob, cancelStudioMediaJob, enqueueStudioMediaJob, readStudioMediaJob, STUDIO_POLL_UNUSABLE_LIMIT_MS, studioMediaJobIdentity, type StudioMediaJobInput, type StudioMediaRuntime } from "../../src/hosted/studio/media-jobs.ts";
+import { advanceStudioMediaJob, cancelStudioMediaJob, enqueueStudioMediaJob as enqueueUnfundedMediaJob, readStudioMediaJob, STUDIO_POLL_UNUSABLE_LIMIT_MS, studioMediaJobIdentity, type StudioMediaJobInput, type StudioMediaRuntime } from "../../src/hosted/studio/media-jobs.ts";
 import { STUDIO_GREENLIGHT_HELD_DETAIL } from "../../src/hosted/studio/animatic-greenlight.ts";
 import { studioProviderInputHasRecording } from "../../src/hosted/studio/audio/consent.ts";
 
@@ -62,6 +62,11 @@ import { F3_ACCOUNT_ID, F3_OWNER_ID, F3_PRODUCTION_ID, F3_SHOT_IDS, f3Documents,
 const ACCOUNT = F3_ACCOUNT_ID;
 const ADDRESS = { accountId: ACCOUNT, productionId: F3_PRODUCTION_ID };
 const LIBRARY = studioLibraryAddress(ACCOUNT);
+// Library makes use their fee flow; animatic sources use the greenlight's budget.
+const enqueueStudioMediaJob: typeof enqueueUnfundedMediaJob = (db, address, input, options) =>
+ address.productionId === LIBRARY.productionId || input.requiresGreenlight === true
+  ? enqueueUnfundedMediaJob(db, address, input, options)
+  : enqueueFundedMediaJob(db, address, input, options);
 const NOW = Date.UTC(2026, 10, 16);
 const UNKNOWN = { unknown: true } as const;
 const fact = <T>(value: T): Fact<T> => ({ value, source: { kind: "measurement", observedAt: "2026-11-16T00:00:00Z" } });
@@ -305,6 +310,7 @@ async function decideBoard(db: StateDatabase, version: number, decision: { reado
  const at = boardDecisionAt += 60_000;
  const prepared = await prepareStudioDecision(db, ADDRESS, { actor: BOARD_APPROVER, version, decision }, { clock: () => at });
  await recordStudioDecision(db, ADDRESS, { challengeId: prepared.challengeId, actor: BOARD_APPROVER, response: { challengeId: prepared.challengeId, credentialId: "test-credential" } }, { verifier: boardVerifier, clock: () => at });
+ if (decision.value === "approve") await fundBudget(db, ADDRESS, prepared.challengeId);
 }
 
 /** A placed production with its documents whose board the approver has approved: the state a paid animatic source is bought under. `board` is the approved version. */
@@ -2651,7 +2657,7 @@ describe("studio media jobs", () => {
   const second = wiredTransport(w);
   expect((await advanceStudioMediaJob(w.db, ADDRESS, again.actionId, { ...w.runtime, transport: second.transport })).kind).toBe("finished");
   expect(second.wire).toHaveLength(1);
-});
+ });
 
  test("a board sent back after the guard's last read is a request already in flight: it is made, and the source finishes as any other", async () => {
   const w = await greenlitSources();

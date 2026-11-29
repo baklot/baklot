@@ -13,6 +13,7 @@ import { STUDIO_GENERATE_ACTION_FORMAT } from "../../src/hosted/studio/kind.ts";
 import { loadStudioReviewState, type StudioReviewState } from "../../src/hosted/studio/review.ts";
 import { seedF3 } from "./fixtures/produce-production.ts";
 import { claimAction, generate, judgeStillGate, lockIntent, reviewStills, runGate, runtimeOf, seedWorld, type Spend } from "./fixtures/produce-flow.ts";
+import { enqueueFundedGeneration } from "./funding.ts";
 
 const ACCOUNT = "f3-account";
 const PRODUCTION = "f3-produce";
@@ -111,7 +112,7 @@ describe("take steering reaches the request and the input digest", () => {
   expect(first.finished.outcome.outcome).toBe("result");
   await runGate(db, release, shotUnit(SHOT), "technical", "instrument", { result: "fail", detail: "wrong_size" });
   const steering = studioRepairSteering([sizeFailure]);
-  const next = await enqueueStudioGeneration(db, ADDRESS, { shotId: SHOT, artifact: "take", steering, technique: "still-before-video" }, { release, clock });
+  const next = await enqueueFundedGeneration(db, ADDRESS, { shotId: SHOT, artifact: "take", steering, technique: "still-before-video" }, { release, clock });
   expect(next.payload.startFrame).toEqual(first.enqueued.payload.startFrame);
   expect(next.payload.contextDigest).toBe(first.enqueued.payload.inputDigest);
   expect(next.payload.inputDigest).not.toBe(first.enqueued.payload.inputDigest);

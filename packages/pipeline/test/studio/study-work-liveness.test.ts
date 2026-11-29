@@ -152,7 +152,7 @@ async function acceptStage(db: MemoryStateDatabase, stageId: "shot-plan" | "dire
   const binding = (await readStageBinding(db, address, loadStudioStageRegistry().byId[stageId])).binding;
   const call = { schemaVersion: 1, id: callId, productionId: address.productionId, stageId, call: "accept", binding, version: null, noteIds: [], actor: person, createdAt: new Date(0).toISOString() };
   // The commit also records the price the call was confirmed at; its studies wait for one.
-  const budget = newStudioCallBudget(address, studioCallBudgetId("stage_call", callId), null);
+  const budget = newStudioCallBudget(address, studioCallBudgetId("stage_call", callId), 1_000_000_000_000);
   await db.transaction(async (tx) => {
     tx.create(budget.path, budget.value);
     tx.set(studioStageCallPath(address, stageId, callId), call);

@@ -19,7 +19,8 @@ import { hostedActionPath, hostedProductionPath, ProductionRepository, type Acti
 import type { StudioMediaRequest, StudioMediaTransport, StudioRuntime } from "../../src/hosted/studio/contract.ts";
 import { outstandingStudioActions } from "../../src/hosted/studio/controller-core.ts";
 import { writeStudioArtifact } from "../../src/hosted/studio/artifact-store.ts";
-import { advanceStudioMediaJob, enqueueStudioMediaJob, type StudioMediaRuntime } from "../../src/hosted/studio/media-jobs.ts";
+import { advanceStudioMediaJob, type StudioMediaRuntime } from "../../src/hosted/studio/media-jobs.ts";
+import { enqueueFundedMediaJob as enqueueStudioMediaJob } from "./funding.ts";
 import { planStudioStudies, type StudioStudyJobPlan } from "../../src/hosted/studio/intent-generation.ts";
 import { STUDIO_STAGE_CALL_HEAD_FORMAT } from "../../src/hosted/studio/kind.ts";
 import { createStudioMediaStore } from "../../src/hosted/studio/media-store.ts";
@@ -124,7 +125,7 @@ async function acceptShotPlan(db: MemoryStateDatabase): Promise<void> {
   const binding = (await readStageBinding(db, address, loadStudioStageRegistry().byId["shot-plan"])).binding;
   const call = { schemaVersion: 1, id: TRIGGER_CALL_ID, productionId: address.productionId, stageId: "shot-plan", call: "accept", binding, version: null, noteIds: [], actor: person, createdAt: new Date(0).toISOString() };
   // The commit also records the price the call was confirmed at; its studies wait for one.
-  const budget = newStudioCallBudget(address, studioCallBudgetId("stage_call", TRIGGER_CALL_ID), null);
+  const budget = newStudioCallBudget(address, studioCallBudgetId("stage_call", TRIGGER_CALL_ID), 1_000_000_000_000);
   await db.transaction(async (tx) => {
     tx.create(budget.path, budget.value);
     tx.set(studioStageCallPath(address, "shot-plan", TRIGGER_CALL_ID), call);

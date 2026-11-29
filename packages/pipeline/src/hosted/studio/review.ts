@@ -724,7 +724,8 @@ export async function recordStudioDecision(db: StateDatabase, address: StudioAdd
    if (paths.has(write.path)) throw new StateValueIntegrityError("decision writes repeat a document path");
    paths.add(write.path);
   }
-  assertStateMutationBudget([...writes.map((write) => "remove" in write ? null : write.value), ...journalWrites.map((write) => "remove" in write ? null : write.value), ...(studyWrite?.documents ?? [])]);
+  // A delete writes no value: it counts as one (empty) document against the budget.
+  assertStateMutationBudget([...writes.map((write) => "remove" in write ? {} : write.value), ...journalWrites.map((write) => "remove" in write ? {} : write.value), ...(studyWrite?.documents ?? [])]);
   for (const write of [...writes, ...journalWrites]) {
    if ("remove" in write) tx.delete(write.path);
    else if (write.create) tx.create(write.path, write.value);

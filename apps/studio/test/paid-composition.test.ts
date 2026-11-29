@@ -1,6 +1,7 @@
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import { readStudioLedger, type LedgerRow } from "../../../packages/pipeline/src/hosted/studio/provider-views.ts";
-import { enqueueStudioMediaJob, readStudioMediaJob } from "../../../packages/pipeline/src/hosted/studio/media-jobs.ts";
+import { readStudioMediaJob } from "../../../packages/pipeline/src/hosted/studio/media-jobs.ts";
+import { enqueueFundedMediaJob as enqueueStudioMediaJob } from "../../../packages/pipeline/test/studio/funding.ts";
 import type { VendorFetch } from "../server/deps.ts";
 import { nudgeStudioWork } from "../../../packages/pipeline/src/hosted/studio/work-index.ts";
 import { buildPaidQuotePlan, paidCapOf, paidJobOf, paidStep, type PaidQuotePlan } from "../proof/paid-plan.ts";

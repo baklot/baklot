@@ -21,6 +21,7 @@ import { loadProviderCatalog } from "../../src/hosted/provider-catalog.ts";
 import { operationClassSettingsPath } from "../../src/hosted/operation-class-settings.ts";
 import { hostedCredentialDocumentId } from "../../src/hosted/credential-identity.ts";
 import { f1Policy } from "./fixtures/synthetic-production.ts";
+import { fundBudget } from "./funding.ts";
 
 const ACCOUNT = "spend-test";
 const ADDRESS = { accountId: ACCOUNT, productionId: "film-a" };
@@ -132,11 +133,12 @@ async function admissionWorld() {
  const budgets = new BudgetRepository(db, ACCOUNT);
  await budgets.createProductionBudget(ADDRESS.productionId, LIMIT);
  const lease: Lease = { actionId: "racing-action", productionId: ADDRESS.productionId, owner: "worker", claimId: "claim", epoch: 1, expiresAtMs: NOW + 100_000 };
+ const spendBudgetId = await fundBudget(db, ADDRESS);
  await db.transaction(async (tx) => {
   const action: Action = {
    id: lease.actionId, productionId: ADDRESS.productionId, kind: "studio.generate", paid: false,
    payload: { operationClass: "shot-still" }, fingerprint: "fixture", status: "running", epoch: 1, owner: lease.owner,
-   claimId: lease.claimId, expiresAtMs: lease.expiresAtMs, createdAtMs: NOW, updatedAtMs: NOW, result: null
+   claimId: lease.claimId, expiresAtMs: lease.expiresAtMs, createdAtMs: NOW, updatedAtMs: NOW, result: null, spendBudgetId
   };
   tx.create(hostedActionPath(ACCOUNT, lease.actionId), action);
   tx.create(hostedActionOperationIndexPath(ACCOUNT, lease.actionId), emptyActionOperationIndex(ADDRESS.productionId, lease.actionId));

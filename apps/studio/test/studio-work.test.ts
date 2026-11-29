@@ -17,7 +17,7 @@ import { BudgetRepository, legacyAccountBudgetPath, type Reservation } from "../
 import { operationClassSettingsPath } from "../../../packages/pipeline/src/hosted/operation-class-settings.ts";
 import { loadProviderCatalog } from "../../../packages/pipeline/src/hosted/provider-catalog.ts";
 import { readStudioArtifact } from "../../../packages/pipeline/src/hosted/studio/artifact-store.ts";
-import { enqueueStudioMediaJob } from "../../../packages/pipeline/src/hosted/studio/media-jobs.ts";
+import { enqueueFundedMediaJob as enqueueStudioMediaJob } from "../../../packages/pipeline/test/studio/funding.ts";
 import { createStudioMediaStore, STUDIO_MEDIA_MAX_BYTES, STUDIO_MEDIA_PREFIX } from "../../../packages/pipeline/src/hosted/studio/media-store.ts";
 import { commissionStudioProduction, readStudioPolicy } from "../../../packages/pipeline/src/hosted/studio/production.ts";
 import { STUDIO_GENERATE_ACTION_FORMAT, STUDIO_GENERATE_ACTION_KIND } from "../../../packages/pipeline/src/hosted/studio/kind.ts";

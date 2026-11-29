@@ -6,7 +6,7 @@ import { STUDIO_LIPSYNC_UNAVAILABLE, readStudioMediaStep, studioDecisionPriceAct
 import { readStudioLipSyncNeeds, stepStudioLipSync } from "../../src/hosted/studio/production-lipsync.ts";
 import { readStudioProductionRead } from "../../src/hosted/studio/production-read.ts";
 import { recordStudioRights } from "../../src/hosted/studio/rights-ledger.ts";
-import { studioCallStartPlans } from "../../src/hosted/studio/starts.ts";
+import { studioCallStartPlans, studioCallStartsDetailed } from "../../src/hosted/studio/starts.ts";
 import { readStudioStageView, type StudioBlock } from "../../src/hosted/studio/stage-view.ts";
 import { ACCOUNT, ADDRESS, clock } from "./fixtures/produce-flow.ts";
 import { DEPS, makeAll } from "./fixtures/l-prod-world.ts";
@@ -62,7 +62,10 @@ describe("P5: with speech verification, a Sources decision prices the lip syncs 
     );
     expect(held).toEqual([]);
     expect((await world.db.get<Action>(hostedActionPath(ACCOUNT, queued!)))?.spendBudgetId).toBe(`decision:${challengeId}`);
-    expect(await mediaPayloadOf(world, queued!)).toMatchObject({ operationClass: "lip-sync", requiresConfirmedPrice: true, voiceRights: { speakerId: HERO, lineId: SPOKEN_LINE, shotId: "SH02" } });
+    const payload = await mediaPayloadOf(world, queued!);
+    expect(payload).toMatchObject({ operationClass: "lip-sync", voiceRights: { speakerId: HERO, lineId: SPOKEN_LINE, shotId: "SH02" } });
+    // Spec C1: the class requires a price without a payload opt-in.
+    expect(payload).not.toHaveProperty("requiresConfirmedPrice");
   }, 120_000);
 });
 
@@ -83,11 +86,14 @@ describe("P1: while nothing can check the speech of a synced take, lip sync is h
     expect(lipSyncs(plans.accept.operations)).toEqual([]);
     const open = await studioCallStartPlans(speechVerified(world).rt, ADDRESS, "sources");
     expect(lipSyncs(open.accept.operations)).toHaveLength(1);
+    // Spend-authority spec C3: Sources prices its takes even while lip sync is unavailable.
+    const expected = (await studioCallStartsDetailed(world.rt, ADDRESS, "sources"))?.ceilings.accept;
+    expect(typeof expected).toBe("number");
+    expect(expected as number).toBeGreaterThan(0);
     const { view, challengeId } = await sourcesDecision(world, "accept");
     const recorded = await readStudioCallBudget(world.db, ADDRESS, `decision:${challengeId}`);
-    // The speaking shot is the only paid work this Accept could start, so with it held the Accept prices nothing, and no budget covers a lip sync.
-    expect(view.startsCeilings?.accept ?? null).toBeNull();
-    expect(recorded?.ceilingMicros ?? null).toBeNull();
+    expect(view.startsCeilings?.accept).toBe(expected);
+    expect(recorded?.ceilingMicros).toBe(expected);
   }, 120_000);
 
   test("the driver enqueues no lip sync and reserves nothing, even for a due need, and holds the shot with the plain reason", async () => {

@@ -20,7 +20,7 @@ const CHOICE_MAX_LENGTH = 300;
 
 /** Status and code only: engine messages never reach a refusal body. */
 const REFUSAL_STATUS: Readonly<Record<string, number>> = {
-  invalid_body: 400, not_eligible: 403, not_found: 404, not_a_decision: 409, not_open: 409, price_changed: 409, view_changed: 409,
+  invalid_body: 400, not_eligible: 403, not_found: 404, not_studio: 404, not_a_decision: 409, not_open: 409, price_changed: 409, view_changed: 409,
 };
 
 /**

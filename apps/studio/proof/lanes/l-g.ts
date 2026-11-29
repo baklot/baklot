@@ -330,6 +330,9 @@ export async function run(_stack: LaneStack): Promise<readonly string[]> {
 
     requireThat(local.vendor.refused() === 0, `the lane's stack refused ${local.vendor.refused()} vendor requests`);
     lines.push(`network: ${local.vendor.served()} vendor requests served by the Gemini fake, ${local.vendor.refused()} refused, ${gemini.generations.length} generation`);
+    const external = local.vendor.refused() + _stack.local.vendor.refused() + _stack.session.nonLoopbackRequests().length;
+    requireThat(external === 0, `the lane made ${external} non-loopback requests`);
+    lines.push(`network: ${external} non-loopback requests`);
     return lines;
   } finally {
     await local?.close();

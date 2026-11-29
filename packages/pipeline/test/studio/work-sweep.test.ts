@@ -25,6 +25,7 @@ import { requestAgentWorkDispatch } from "../../src/hosted/studio/agent-dispatch
 import { claimAgentRunner } from "../../src/hosted/studio/agent-work.ts";
 import { studioArchivedPath } from "../../src/hosted/studio/production-listing.ts";
 import { STUDIO_RESUME_HOLD_FORMAT, studioResumeActPath, studioResumeHoldPath, type StudioResumeGate, type StudioResumeHold } from "../../src/hosted/studio/resume-hold.ts";
+import { fundBudget } from "./funding.ts";
 
 const RELEASE = `sha256:${"a".repeat(64)}`;
 const RELEASE_NEXT = `sha256:${"b".repeat(64)}`;
@@ -112,7 +113,7 @@ async function admission(h: Harness, a: StudioAddress, id: string, kind: string,
  if (!(await h.db.get<Production>(hostedProductionPath(a.accountId, a.productionId)))) await production(h, a);
  if (!(await budget.getProductionBudget(a.productionId))) await budget.createProductionBudget(a.productionId, 10_000);
  const lease: Lease = { actionId: id, productionId: a.productionId, owner: "old-worker", claimId: `claim-${id}`, epoch: 1, expiresAtMs: h.clock() + 100_000 };
- const running: Action = { ...action(a, id, kind), status: "running", owner: lease.owner, claimId: lease.claimId, epoch: lease.epoch, expiresAtMs: lease.expiresAtMs };
+ const running: Action = { ...action(a, id, kind), status: "running", owner: lease.owner, claimId: lease.claimId, epoch: lease.epoch, expiresAtMs: lease.expiresAtMs, spendBudgetId: await fundBudget(h.db, a) };
  await h.db.transaction(async (tx) => {
   tx.create(hostedActionPath(a.accountId, id), running);
   tx.create(hostedActionOperationIndexPath(a.accountId, id), emptyActionOperationIndex(a.productionId, id));

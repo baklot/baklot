@@ -3,7 +3,7 @@ import type { StudioGateRelease } from "../../../core/src/studio/gate-release.ts
 import type { StateDatabase } from "../../src/hosted/production-state.ts";
 import { AUDIO_UNIT, CUT_UNIT, shotUnit } from "../../src/hosted/studio/contract.ts";
 import { enqueueStudioGateAction, finishStudioGateAction, openStudioStillRound } from "../../src/hosted/studio/controller.ts";
-import { enqueueStudioGeneration } from "../../src/hosted/studio/generation.ts";
+import { enqueueFundedGeneration as enqueueStudioGeneration } from "./funding.ts";
 import { lockStudioProduce, resolveStudioUnits } from "../../src/hosted/studio/lock.ts";
 import { F3_SHOT_IDS } from "./fixtures/produce-production.ts";
 import {

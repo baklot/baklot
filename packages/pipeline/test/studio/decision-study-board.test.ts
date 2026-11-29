@@ -4,7 +4,7 @@ import { setAgentExecutor } from "../../src/hosted/studio/agent-executor.ts";
 import { readAgentWork, readAgentWorkIndex } from "../../src/hosted/studio/agent-records.ts";
 import { ACCEPT_UPLOADS, ACCEPT_WRITING_COMMITS } from "./fixtures/decision-study-board-accept-writes.ts";
 import { afterEach, describe, expect, test } from "bun:test";
-import { newStudioCallBudget, readStudioCallBudget, studioActionBudgetId, STUDIO_CALL_BUDGET_FORMAT, studioCallBudgetId, studioCallBudgetPath } from "../../src/hosted/studio/call-budget.ts";
+import { newStudioCallBudget, readStudioCallBudget, studioActionBudgetId, STUDIO_CALL_BUDGET_FORMAT, studioCallBudgetId, studioCallBudgetPath, studioStudyBudgetId } from "../../src/hosted/studio/call-budget.ts";
 import { hostedAccountKey } from "../../src/hosted/production-state.ts";
 import { productionBudgetPath, type Budget } from "../../src/hosted/budget-state.ts";
 import { STUDIO_MEDIA_ACTION_KIND } from "../../src/hosted/studio/kind.ts";
@@ -252,7 +252,7 @@ async function rejectStoryboard(w: World, db: StateDatabase): Promise<string> {
     clock: w.clock, live, verifier: { verify: async () => ({ credentialId: "credential-owner" }) },
   });
   // The front door records the price the rejection was confirmed at with the decision; this lower-level path records it itself.
-  const budget = newStudioCallBudget(address, studioCallBudgetId("decision", prepared.challengeId), null);
+  const budget = newStudioCallBudget(address, studioCallBudgetId("decision", prepared.challengeId), 100_000);
   await db.transaction(async (tx) => { tx.create(budget.path, budget.value); });
   expect(decisions).toHaveLength(1);
   return decisions[0]!.id;
@@ -385,7 +385,6 @@ describe("decision-started storyboard study: when the board index appears", () =
   for (const priced of [true, false]) test(`(c4) the review of a proof-of-concept study made by ${priced ? "a priced" : "an unpriced"} action draws on ${priced ? "that action's budget, not the call the accepted inputs were rooted in" : "no budget, and is not charged to another call"}`, async () => {
     const w = await world();
     const epoch = await heldAndResumed(w);
-    await setAgentExecutor(w.rt, address, { person, executor: "studio", expectedRevision: 0 });
     await writeStudioArtifact(w.db, { ...address, artifactId: "premise", type: "premise", baseRevision: null, content: { schemaVersion: 1, statement: "A room changes as the day passes." }, author: person, origin: "human_edit", summary: "Premise" });
     await writeStudioArtifact(w.db, { ...address, artifactId: "directions", type: "directions", baseRevision: null, content: { schemaVersion: 1, chosen: "warm", alternatives: { warm: { text: "Warm light across a quiet room." }, cold: { text: "Blue light." } } }, author: person, origin: "human_edit", summary: "Directions" });
     const shotPlan = await readStudioStageCallView(w.rt, address, person, "shot-plan", options);
@@ -394,16 +393,28 @@ describe("decision-started storyboard study: when the board index appears", () =
     const callId = callIdOf(await studioStageCall(w.rt, address, { person, stageId: "directions", call: "accept", viewDigest: directions.viewDigest }, options));
     const rooted = studioCallBudgetId("stage_call", callId);
     const other = studioCallBudgetId("stage_call", "call_that_made_the_study");
+    const otherBudget = newStudioCallBudget(address, other, 100_000);
+    await w.db.transaction(async (tx) => { tx.set(otherBudget.path, otherBudget.value); });
+    await setAgentExecutor(w.rt, address, { person, executor: "studio", expectedRevision: 0 });
     for (let round = 0; round < 12; round++) {
       await advanceStudioStudyPass(w.rt, address, epoch);
       const pending = (await w.db.listActions(hostedAccountKey(address.accountId), address.productionId)).filter((item) => item.kind === STUDIO_MEDIA_ACTION_KIND && item.status !== "succeeded");
       if (pending.length === 0) break;
-      // The study is made under an action of its own: another call's budget, or none.
-      await w.db.transaction(async (tx) => {
-        const { spendBudgetId: _removed, ...rest } = pending[0]!;
-        tx.set(hostedActionPath(address.accountId, pending[0]!.id), priced ? { ...rest, spendBudgetId: other } : rest);
+      const actionId = pending[0]!.id;
+      // All new media runs under a finite owner-confirmed budget (spec C1).
+      await w.db.transaction(async (tx) => { tx.set(hostedActionPath(address.accountId, actionId), { ...pending[0]!, spendBudgetId: other }); });
+      for (let step = 0; step < 8 && (await w.db.get<Action>(hostedActionPath(address.accountId, actionId)))?.status !== "succeeded"; step++) {
+        await advanceStudioMediaJob(w.db, address, actionId, { ...w.media, claimDeadlineMs: w.clock() + 60_000, expectedWorkEpoch: epoch });
+      }
+      expect((await w.db.get<Action>(hostedActionPath(address.accountId, actionId)))?.status).toBe("succeeded");
+      if (!priced) await w.db.transaction(async (tx) => {
+        // Model an operation made before the change, whose stored action named no call budget.
+        const stored = await tx.get<Action>(hostedActionPath(address.accountId, actionId));
+        if (!stored) throw new Error("completed study action missing");
+        const { spendBudgetId: _removed, ...legacy } = stored;
+        tx.set(hostedActionPath(address.accountId, actionId), legacy);
       });
-      await completeJob(w, pending[0]!.id, epoch);
+      await afterStudioAct(w.rt, address, { kind: "action_finished", actionId }, epoch);
     }
     await advanceStudioStudyPass(w.rt, address, epoch);
     const index = await readAgentWorkIndex(w.db, address);
@@ -432,6 +443,8 @@ describe("decision-started storyboard study: when the board index appears", () =
     const queued = async () => (await w.db.listActions(hostedAccountKey(address.accountId), address.productionId)).filter((item) => item.kind === STUDIO_MEDIA_ACTION_KIND);
     await advanceStudioStudyPass(w.rt, address, epoch);
     expect(await queued()).toEqual([]);
+    const unpricedRow = await readStudioStageView(w.rt, address, person, "storyboard", options);
+    expect(unpricedRow.status).toMatchObject({ stamp: "held", line: STUDIO_STUDY_PRICE_LINE });
     // The owner sets the cap afterwards: the study still waits for a price someone confirmed.
     await settings({ "board-study": { maxOperationMicroUsd: 1000 }, "poc-study": { maxOperationMicroUsd: 1000 } }, 3);
     await advanceStudioStudyPass(w.rt, address, epoch);
@@ -439,15 +452,22 @@ describe("decision-started storyboard study: when the board index appears", () =
     expect(await readStudioCallBudget(w.db, address, studioCallBudgetId("stage_call", callId))).toBeNull();
     // The held row says what to do, and doing it works: Make again prices the study at what it would be confirmed at now.
     const row = await readStudioStageView(w.rt, address, person, "storyboard", options);
-    expect(row.status).toMatchObject({ stamp: "held", line: STUDIO_STUDY_PRICE_LINE });
-    expect(row.call).toMatchObject({ kind: "waiting", line: STUDIO_STUDY_PRICE_LINE, retry: true });
-    const priced = await queueMakeAgain(w.rt, address, { person, stageId: "storyboard", viewDigest: row.viewDigest, options }, epoch);
+    expect(row.status).toMatchObject({ stamp: "held", line: "Make again starts the studies: at most $0.004 on your keys." });
+    expect(row.call).toMatchObject({ kind: "waiting", line: row.status.line, retry: true });
+    if (row.call.kind !== "waiting" || typeof row.call.priceDigest !== "string") throw new Error("held study has no price digest");
+    const budgetId = studioStudyBudgetId("storyboard", `call:${callId}`);
+    await expect(queueMakeAgain(w.rt, address, { person, stageId: "storyboard", viewDigest: row.viewDigest, priceDigest: "stale", options }, epoch)).rejects.toThrow("price changed");
+    expect(await readStudioCallBudget(w.db, address, budgetId)).toBeNull();
+    expect(await queued()).toEqual([]);
+    const priced = await queueMakeAgain(w.rt, address, { person, stageId: "storyboard", viewDigest: row.viewDigest, priceDigest: row.call.priceDigest, options }, epoch);
     expect(priced).toMatchObject({ studyPriced: true });
-    const budget = await readStudioCallBudget(w.db, address, studioCallBudgetId("stage_call", callId));
-    expect(typeof budget?.ceilingMicros).toBe("number");
+    // Spec C5 and C6: the new confirmation writes a distinct study budget and never alters the old call.
+    const budget = await readStudioCallBudget(w.db, address, budgetId);
+    expect(budget?.ceilingMicros).toBe(4_000);
+    expect(await readStudioCallBudget(w.db, address, studioCallBudgetId("stage_call", callId))).toBeNull();
     const started = await queued();
     expect(started.length).toBeGreaterThan(0);
-    for (const action of started) expect(action.spendBudgetId).toBe(studioCallBudgetId("stage_call", callId));
+    for (const action of started) expect(action.spendBudgetId).toBe(budgetId);
     // Nothing waits for a price any more, so the row no longer asks for one.
     expect((await readStudioStageView(w.rt, address, person, "storyboard", options)).call).not.toMatchObject({ retry: true });
   });

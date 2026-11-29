@@ -8,6 +8,7 @@ import type { OperationAuthority, VerifiedAccountingObservation } from "../src/h
 import { ProductionRepository } from "../src/hosted/production-state.ts";
 import type { StateDatabase } from "../src/hosted/production-state.ts";
 import { STUDIO_RESUME_HOLD_FORMAT, studioResumeHoldPath } from "../src/hosted/studio/resume-hold.ts";
+import { fundBudget } from "./studio/funding.ts";
 
 function cases(name: string, database: () => StateDatabase): void {
  describe(name, () => {
@@ -85,7 +86,8 @@ function cases(name: string, database: () => StateDatabase): void {
    const state = { hostedAdmission: "studio-v1", stateFormat: "studio-state-v1" };
    await productions.create("film", state);
    await budget.createProductionBudget("film", 100);
-   await productions.enqueue({ productionId: "film", expectedRevision: 0, nextStatus: "active", nextState: state, action: { id: "action", kind: "generate", paid: false, payload: null } });
+   const spendBudgetId = await fundBudget(db, address);
+   await productions.enqueue({ productionId: "film", expectedRevision: 0, nextStatus: "active", nextState: state, action: { id: "action", kind: "generate", paid: false, payload: null, spendBudgetId } });
    await db.transaction(async (tx) => { tx.create(hostedActionOperationIndexPath("account", "action"), emptyActionOperationIndex("film", "action")); });
    const lease = await productions.claim("film", "action", 1, "worker", "claim", 1_000, null);
    if (!lease) throw new Error("missing claim");

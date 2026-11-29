@@ -32,34 +32,38 @@ export type StudioStepAct = StudioPriceAct;
 export async function studioShotStepActs(rt: StudioRuntime, address: StudioAddress, read: StudioProductionRead, shotId: string, kind: "still" | "take"): Promise<readonly StudioStepAct[]> {
   const { db } = rt;
   const review = read.view.review;
-  const acts: StudioStepAct[] = [];
+  // Acts are listed in the order that causes them (a still follows the screening or the references accept and is judged by a Sources decision; a take follows
+  // a Sources approval, is sent back by a Takes or Shot review call, and is judged by a take decision; an escalation and the owner's Try again come last), which
+  // only orders acts that share one budget: acts with different budgets at one instant are ambiguous and hold the step (`studioShotStepBudget`).
+  const calls: StudioStepAct[] = [];
+  if (kind === "still") {
+    calls.push(...studioDecisionPriceActs(review, "screening", null));
+    const accepts = (await readStageCalls(db, address, "references")).filter((call) => call.call === "accept");
+    for (const call of accepts) calls.push({ budgetId: studioCallBudgetId("stage_call", call.id), at: call.createdAt });
+  } else {
+    const shotIds = read.shots.map((item) => item.shot.id);
+    for (const stage of ["takes", "shot-review"] as const satisfies readonly StudioReviseStage[]) {
+      for (const call of (await readStageCalls(db, address, stage)).filter((item) => item.call === "send_back")) {
+        if ((await studioNotedShotsOfCall(rt, address, stage, call.noteIds, shotIds)).has(shotId)) calls.push({ budgetId: studioCallBudgetId("stage_call", call.id), at: call.createdAt });
+      }
+    }
+  }
+  const sourcesDecisions: StudioStepAct[] = [];
+  const laterDecisions: StudioStepAct[] = [];
   for (const record of review.versions) {
     for (const decision of record.decisions) {
       if (decision.actor.kind !== "person" || decision.subject.kind !== "shot" || decision.subject.shotId !== shotId) continue;
       const budgetId = studioCallBudgetId("decision", decision.challengeId);
       // Approving a still starts its take and rejecting it asks a new still (the same rule `studioActCoverage` reads).
-      if (decision.stage === "still" && (decision.decision === "reject") === (kind === "still")) acts.push({ budgetId, at: decision.createdAt });
-      else if (decision.stage === "take" && decision.decision === "reject" && kind === "take") acts.push({ budgetId, at: decision.createdAt });
+      if (decision.stage === "still" && (decision.decision === "reject") === (kind === "still")) sourcesDecisions.push({ budgetId, at: decision.createdAt });
+      else if (decision.stage === "take" && decision.decision === "reject" && kind === "take") laterDecisions.push({ budgetId, at: decision.createdAt });
       else if (decision.stage === "escalation" && decision.outcome?.kind === "execute_substitution" && "model" in decision.outcome) {
         const applied = await readStudioEscalationApplied(db, address, decision.id);
-        if (applied !== null && applied.context === kind) acts.push({ budgetId, at: decision.createdAt });
+        if (applied !== null && applied.context === kind) laterDecisions.push({ budgetId, at: decision.createdAt });
       }
     }
   }
-  if (kind === "still") {
-    acts.push(...studioDecisionPriceActs(review, "screening", null));
-    const accepts = (await readStageCalls(db, address, "references")).filter((call) => call.call === "accept");
-    for (const call of accepts) acts.push({ budgetId: studioCallBudgetId("stage_call", call.id), at: call.createdAt });
-  } else {
-    const shotIds = read.shots.map((item) => item.shot.id);
-    for (const stage of ["takes", "shot-review"] as const satisfies readonly StudioReviseStage[]) {
-      for (const call of (await readStageCalls(db, address, stage)).filter((item) => item.call === "send_back")) {
-        if ((await studioNotedShotsOfCall(rt, address, stage, call.noteIds, shotIds)).has(shotId)) acts.push({ budgetId: studioCallBudgetId("stage_call", call.id), at: call.createdAt });
-      }
-    }
-  }
-  acts.push(...await studioShotRetryActs(rt, address, read, shotId, kind));
-  return acts;
+  return [...(kind === "still" ? [...calls, ...sourcesDecisions] : [...sourcesDecisions, ...calls]), ...laterDecisions, ...await studioShotRetryActs(rt, address, read, shotId, kind)];
 }
 
 /**
@@ -85,10 +89,14 @@ async function studioShotRetryActs(rt: StudioRuntime, address: StudioAddress, re
 
 /**
  * The newest act covering this shot's still or take, and its budget when that record confirms a finite ceiling. Null holds the step. An
- * older act's budget is never taken in its place.
+ * older act's budget is never taken in its place. Acts of different kinds carry no shared sequence, so two acts with different budgets at the
+ * same instant leave no newest one: the step is held, and the owner's Try again (a newer act) prices it.
  */
 export async function studioShotStepBudget(rt: StudioRuntime, address: StudioAddress, read: StudioProductionRead, shotId: string, kind: "still" | "take"): Promise<string | null> {
-  return studioNewestFiniteBudget(rt.db, address, await studioShotStepActs(rt, address, read, shotId, kind));
+  const acts = await studioShotStepActs(rt, address, read, shotId, kind);
+  const newest = acts.reduce<string | null>((latest, act) => latest === null || act.at > latest ? act.at : latest, null);
+  if (new Set(acts.filter((act) => act.at === newest).map((act) => act.budgetId)).size > 1) return null;
+  return studioNewestFiniteBudget(rt.db, address, acts);
 }
 
 /** What a held step's card shows beside Try again: the most the retry can cost, and the digest the press names, or why no price can be shown. */

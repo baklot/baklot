@@ -17,7 +17,8 @@ import { hostedActionPath, hostedProductionPath, ProductionRepository, type Acti
 import type { StudioMediaRequest, StudioMediaTransport, StudioRuntime } from "../../src/hosted/studio/contract.ts";
 import { outstandingStudioActions } from "../../src/hosted/studio/controller-core.ts";
 import { writeStudioArtifact } from "../../src/hosted/studio/artifact-store.ts";
-import { advanceStudioMediaJob, enqueueStudioMediaJob, studioMediaJobIdentity, type StudioMediaRuntime } from "../../src/hosted/studio/media-jobs.ts";
+import { advanceStudioMediaJob, studioMediaJobIdentity, type StudioMediaRuntime } from "../../src/hosted/studio/media-jobs.ts";
+import { enqueueFundedMediaJob as enqueueStudioMediaJob } from "./funding.ts";
 import { STUDIO_GATE_ACTION_KIND } from "../../src/hosted/studio/kind.ts";
 import { planStudioStudies, type StudioStudyJobPlan } from "../../src/hosted/studio/intent-generation.ts";
 import { afterStudioAct } from "../../src/hosted/studio/after-act.ts";
