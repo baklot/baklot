@@ -43,7 +43,7 @@ import { STUDIO_DEPENDENCY_GRAPH, type StudioEvidenceNode } from "./dependency-g
 import { isImportedState } from "./imported-kind.ts";
 import type * as ImportedReaders from "./imported.ts";
 import { STUDIO_GATE_ACTION_KIND } from "./kind.ts";
-import { studioArtifactCurrency, studioDecisionBinding, studioEvidenceNodes } from "./graph.ts";
+import { studioArtifactCurrency, studioDecisionBinding, studioEvidenceNodes, studioRecordedDecisionBinding } from "./graph.ts";
 import { studioInterpretationAvailability } from "./interpretation-availability.ts";
 import { readStudioLedger, type LedgerReadout, type LedgerRow } from "./provider-views.ts";
 import { HUMAN_CURRENCY_KEYS, studioReviewSequence } from "./review.ts";
@@ -666,7 +666,7 @@ async function recordedDecision(db: StateDatabase, person: StudioPerson, reads: 
   const candidates = production.review.versions.flatMap((record) => record.decisions).filter((decision) => {
     if (decision.stage !== stage.decision?.humanStage || decision.decision === undefined) return false;
     if (production.review.head?.current[studioSubjectKey(decision.stage, decision.subject)] !== decision.version) return false;
-    const live = studioDecisionBinding(production.state, decision.stage, decision.subject);
+    const live = studioRecordedDecisionBinding(production.state, decision.stage, decision.subject);
     return live.ok && HUMAN_CURRENCY_KEYS.every((key) => live.binding[key] === decision.digests[key]);
   });
   candidates.sort((a, b) => b.committedSequence - a.committedSequence);

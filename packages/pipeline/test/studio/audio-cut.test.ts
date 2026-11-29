@@ -1,4 +1,5 @@
 import { describe, expect, test } from "bun:test";
+import type { Transcript } from "../../../core/src/studio/documents/transcript.ts";
 import { validateSoundEdit } from "../../../core/src/studio/documents/sound-edit.ts";
 import { validateTimeline } from "../../../core/src/studio/documents/timeline.ts";
 import { deriveStudioAudioCaptions } from "../../src/hosted/studio/editorial/captions.ts";
@@ -51,8 +52,8 @@ describe("the sound-only cut", () => {
   });
   test("captions follow the transcript's word times and caption every recording", () => {
     const model = cutModelOf(cut.timeline, cut.soundEdit, new Map(), null, null, "audio");
-    const transcript = (id: string, file: StudioAudioCutRecording["file"]) => [id, { schemaVersion: 1 as const, recordingId: id, recording: file, text: "Hello there. Second sentence here.",
-      words: [{ text: "Hello", startMs: 0, endMs: 400 }, { text: "there.", startMs: 400, endMs: 1200 }, { text: "Second", startMs: 2000, endMs: 2600 }, { text: "sentence", startMs: 2600, endMs: 3200 }, { text: "here.", startMs: 3200, endMs: 4000 }] }] as const;
+    const transcript = (id: string, file: StudioAudioCutRecording["file"]): [string, Transcript] => [id, { schemaVersion: 1, recordingId: id, recording: file, text: "Hello there. Second sentence here.",
+      words: [{ text: "Hello", startMs: 0, endMs: 400 }, { text: "there.", startMs: 400, endMs: 1200 }, { text: "Second", startMs: 2000, endMs: 2600 }, { text: "sentence", startMs: 2600, endMs: 3200 }, { text: "here.", startMs: 3200, endMs: 4000 }] }];
     const spoken = new Map(recordings.map((item) => transcript(item.recordingId, item.file)));
     const captions = deriveStudioAudioCaptions(model, spoken)!;
     expect(captions.cues.map((cue) => cue.cueId)).toEqual(["R01-1", "R01-2", "R02-1", "R02-2"]);

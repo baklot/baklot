@@ -441,6 +441,17 @@ async function runAudio(stack: LaneStack): Promise<readonly string[]> {
     }
     requireThat(technical === "passed", `the audio unit's technical gate did not pass on the recordings: ${technical}`);
     lines.push("audio unit: both recordings measured by the audio technical gate, which passed");
+    const listening = await stageJson<StudioStageView>(page, `${root}/stages/screening`);
+    requireThat(listening.status.stamp === "passed", `the owner's Listening review is not accepted after the screener approved: ${JSON.stringify(listening.status)}`);
+    for (let i = 0; i < 200; i++) {
+      const view = await stageJson<StudioStageView>(page, `${root}/stages/voice`);
+      if (view.call.kind === "decide" && view.call.accept.enabled) break;
+      if (i % 5 === 0) await nudgeStudioWork(work, address, { budgetMs: 60_000 });
+      await Bun.sleep(100);
+    }
+    const recordingCall = await decide(page, root, "voice");
+    requireThat(recordingCall.ok, `Recording could not be accepted: ${recordingCall.detail} status=${JSON.stringify((await stageJson<StudioStageView>(page, `${root}/stages/voice`)).status)}`);
+    lines.push("Listening review accepted for the owner; Recording accepted over HTTP");
   }
   lines.push("not proven over HTTP: the sound-only cut, Mix, Chapters & transcript, Final checks and the final lock. The engine is built and unit-proven (audio-cut.test.ts, program-render.test.ts); the lane tail that drives them through the stage calls is not written yet");
 

@@ -11,6 +11,8 @@ import type { StudioAddress } from "../controller-core.ts";
 import { assertStudioWorkActive } from "../resume-hold.ts";
 import { armStudioSendPermit } from "../send-permit.ts";
 import { captureStudioAudioConsent, studioAudioReviewConsent } from "./consent.ts";
+import { loadStudioBindingState } from "../controller.ts";
+import { studioArtifactInputDigest } from "../graph.ts";
 
 function transcriptId(file: ArtifactRef, recordingId: string): string {
  const prefix = `recording/${recordingId}/`;
@@ -107,8 +109,11 @@ export async function transcribeStudioRecording(rt: StudioRuntime, address: Stud
   const value = { schemaVersion: 1 as const, recordingId, recording: file, words: result.transcription.words.map(({ text, startMs, endMs }) => ({ text, startMs, endMs })), text: result.transcription.text };
   const checked = validateTranscript(value);
   if (!checked.valid) throw new StateConflict("invalid transcript from transcription tool");
+  // The graph's own digest of the transcript's inputs, so the transcript reads as current while its recording is.
+  const input = studioArtifactInputDigest(await loadStudioBindingState(rt.db, address), transcriptId(file, recordingId));
+  if (!input.ok) throw new StateConflict(`transcript inputs unavailable: ${input.reasons.join("; ")}`);
   try {
-   await writeStudioArtifact(rt.db, { ...address, artifactId: transcriptId(file, recordingId), type: "transcript", baseRevision: null, content: value, author: { kind: "system", component: "studio.transcribe" }, origin: "transform", summary: `Transcribed with ${result.outcome.tool.name} ${result.outcome.tool.version}`, inputs: [file], inputDigest: studioDigest([file]) }, { ...(rt.clock === undefined ? {} : { clock: rt.clock }), expectedEpoch: epoch, guard: assertCurrent });
+   await writeStudioArtifact(rt.db, { ...address, artifactId: transcriptId(file, recordingId), type: "transcript", baseRevision: null, content: value, author: { kind: "system", component: "studio.transcribe" }, origin: "transform", summary: `Transcribed with ${result.outcome.tool.name} ${result.outcome.tool.version}`, inputs: [file], inputDigest: input.digest }, { ...(rt.clock === undefined ? {} : { clock: rt.clock }), expectedEpoch: epoch, guard: assertCurrent });
   } catch (error) {
    if (!(error instanceof StudioArtifactConflict)) throw error;
    const visible = (await readStudioTranscripts(rt.db, address, rt.clock)).find((item) => item.recordingId === recordingId);
