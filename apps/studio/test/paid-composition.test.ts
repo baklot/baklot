@@ -1,4 +1,7 @@
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
+import { OPERATION_CLASSES, type OperationClass } from "../../../packages/core/src/operation-classes.ts";
+import { hostedAccountKey } from "../../../packages/pipeline/src/hosted/production-state.ts";
+import { readStudioCallBudget } from "../../../packages/pipeline/src/hosted/studio/call-budget.ts";
 import { readStudioLedger, type LedgerRow } from "../../../packages/pipeline/src/hosted/studio/provider-views.ts";
 import { readStudioMediaJob } from "../../../packages/pipeline/src/hosted/studio/media-jobs.ts";
 import { enqueueFundedMediaJob as enqueueStudioMediaJob } from "../../../packages/pipeline/test/studio/funding.ts";
@@ -251,6 +254,29 @@ describe("the whole composition on fakes", () => {
   expect(run.fakes.kie.jobs().every((job) => job.model !== "kling-video-v4-0-image-to-video")).toBe(true);
  });
 
+ test("each media send has its own finite stand-in confirmation, including the shot stills and takes", async () => {
+  const { db, address } = run.world;
+  const ledger = await readStudioLedger(db, address);
+  const actions = new Map((await db.listActions(hostedAccountKey(address.accountId), address.productionId)).map((action) => [action.id, action]));
+  const budgetIds = new Set<string>();
+  for (const row of ledger.rows) {
+   const definition = OPERATION_CLASSES[row.operationClass as OperationClass];
+   if (definition === undefined) throw new Error(`unknown operation class ${row.operationClass}`);
+   if (definition.spendClass === "analysis") continue;
+   const operation = ledger.operations.get(row.operationId)?.op;
+   const budgetId = operation === undefined ? undefined : actions.get(operation.parentActionId)?.spendBudgetId;
+   if (budgetId === undefined) throw new Error(`${row.operationId} has no confirmed budget`);
+   expect(budgetId).toMatch(/^decision:paid-(route|shot)-/);
+   expect(budgetIds.has(budgetId)).toBe(false);
+   budgetIds.add(budgetId);
+   const budget = await readStudioCallBudget(db, address, budgetId);
+   expect(budget).toMatchObject({ budgetId, committedMicros: row.maximumMicros });
+   if (budget?.ceilingMicros === null || budget === null) throw new Error(`${budgetId} has no finite ceiling`);
+   expect(budget.ceilingMicros).toBeGreaterThanOrEqual(row.maximumMicros);
+  }
+  expect(budgetIds.size).toBeGreaterThan(0);
+ });
+
  test("authorizes each request at the lower of its reviewed ceiling and twice the quote the studio bound for it, the take at twice the tier it is sent at, and holds the run to its cap, whose plan worst case fits", () => {
   const report = reportOf();
   expect(run.plan.maxHeldMicros).toBeLessThanOrEqual(run.world.runCapMicros);
@@ -317,6 +343,7 @@ describe("the whole composition on fakes", () => {
   expect(lines.filter((line) => /first frame: ssim .*matches the approved still$/.test(line))).toHaveLength(2);
   expect(lines.some((line) => /^STUDIO PAID ROUTE 9 oxen shot-video: .* deferred: decision D5 \(a\)/.test(line))).toBe(true);
   expect(lines.filter((line) => line.startsWith("STUDIO PAID ROUTES STAND-IN "))).toHaveLength(3);
+  expect(lines.some((line) => line.startsWith("STUDIO PAID ROUTES STAND-IN ") && line.includes("owner price confirmations"))).toBe(true);
   expect(lines.some((line) => /^STUDIO PAID ROUTES TOTAL settled \$.*of the \$15\.00 cap: 15 sent, 5 refused, 1 deferred, 0 stopped$/.test(line))).toBe(true);
  });
 

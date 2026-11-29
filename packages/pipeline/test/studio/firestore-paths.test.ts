@@ -6,6 +6,7 @@ import { hostedActionPath, hostedProductionPath } from "../../src/hosted/product
 import { importedIndexPath, importedProductionIdOf, importedRecordIdOf, importedRecordPath, importedStageHeadPath } from "../../src/hosted/studio/imported.ts";
 import { importReportPath, newImportId } from "../../src/hosted/studio/import/write.ts";
 import { studioEditorialMakeConfirmationPath } from "../../src/hosted/studio/call-budget.ts";
+import { studioDecisionPricePath } from "../../src/hosted/studio/decision-price.ts";
 import { finishingStatusPath } from "../../src/hosted/studio/editorial/finishing-candidates.ts";
 import { editorialRenderPath } from "../../src/hosted/studio/editorial/render-read.ts";
 import { studioListeningAcceptancePath } from "../../src/hosted/studio/audio/acceptance-order.ts";
@@ -57,6 +58,14 @@ describe("every document path the import and imported modules construct is a Fir
     ];
     expect(paths.length).toBeGreaterThan(15);
     for (const path of paths) expect(() => assertFirestoreDocumentPath(path)).not.toThrow();
+  });
+
+  test("decision prices use one Firestore document for each stage and call", () => {
+    for (const call of ["accept", "send_back", "choose"] as const) {
+      const path = studioDecisionPricePath(address, "sources", call);
+      expect(path).toEndWith(`/decisionPrices/sources-${call}`);
+      expect(() => assertFirestoreDocumentPath(path)).not.toThrow();
+    }
   });
 
   test("the audio and editorial paths these stages add are Firestore document paths, including a render id that needs encoding", () => {
