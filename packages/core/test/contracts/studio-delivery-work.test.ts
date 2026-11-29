@@ -1,0 +1,24 @@
+import { describe, expect, test } from "bun:test";
+import { deliveryWorkHeadSchema, deliveryWorkId, deliveryWorkSchema } from "../../src/studio/delivery-work.ts";
+import { deliveryLinkHeadSchema } from "../../src/studio/delivery-link.ts";
+import { readJson } from "./harness.ts";
+
+const valid = readJson("contracts/studio/delivery-work/valid-masters.json") as Record<string, unknown>;
+describe("delivery work invariants", () => {
+ test("identity uses canonical array and changes on every input", () => {
+  const digest = `sha256:${"1".repeat(64)}`;
+  const id = deliveryWorkId("production-1", "masters", digest, 1);
+  expect(id).toMatch(/^dw_[0-9a-f]{64}$/);
+  expect(id).not.toBe(deliveryWorkId("production-1", "masters", digest, 2));
+  expect(id).not.toBe(deliveryWorkId("production-1", "package", digest, 1));
+ });
+ test("finished requires outputs and no failure, failed requires failure", () => {
+  expect(deliveryWorkSchema.safeParse({ ...valid, outputs: null }).success).toBe(false);
+  expect(deliveryWorkSchema.safeParse({ ...valid, failure: { code: "program_missing", detail: "missing", deliverableId: null } }).success).toBe(false);
+  expect(deliveryWorkSchema.safeParse({ ...valid, state: "failed", failure: null }).success).toBe(false);
+ });
+ test("heads reject invalid ids and oversized work lists", () => {
+  expect(deliveryWorkHeadSchema.safeParse({ format: "studio-delivery-work-head-v1", workIds: Array(2001).fill(`dw_${"1".repeat(64)}`), latest: { masters: null, package: null, export: null } }).success).toBe(false);
+  expect(deliveryLinkHeadSchema.safeParse({ format: "studio-delivery-links-head-v1", linkIds: ["invalid"] }).success).toBe(false);
+ });
+});

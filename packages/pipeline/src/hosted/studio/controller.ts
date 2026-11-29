@@ -41,6 +41,7 @@ import { studioShotAttempts, type StudioShotAttempts } from "./attempts.ts";
 import { buildStudioBindingState } from "./binding-state.ts";
 import {
  CUT_UNIT,
+ DELIVER_UNIT,
  INTENT_UNIT,
  STUDIO_COMPILED_CONTRACT_TYPES,
  UNIT_KIND_STATION,
@@ -1075,6 +1076,27 @@ export async function openStudioCutReview(db: StateDatabase, address: StudioAddr
  const decision = studioDecisionBinding(state, "cut", { kind: "production" });
  if (!decision.ok) throw new StudioControllerRefused("the cut decision is not bound", decision.reasons);
  return openStudioReviewVersion(db, address, { stage: "cut", subject: { kind: "production" }, binding: decision.binding, ...openingOf(input, production), artifactFence, reviewSequence }, { ...options, expectedEpoch: fenced.epoch });
+}
+
+/**
+ * Opens the release review: one version over the production, bound to the deliver unit's package gate. It waits for the
+ * package check, so a release is never opened over a handoff nobody has checked.
+ */
+export async function openStudioPackageReview(db: StateDatabase, address: StudioAddress, input: StudioOpeningInput, options: StudioClockOptions = {}): Promise<StudioReviewVersion> {
+ const fenced = await fenceStudioWorkDatabase(db, address, options.expectedEpoch);
+ db = fenced.db;
+ const artifactFence = await studioArtifactFence(db, address);
+ const reviewSequence = await studioReviewSequence(db, address);
+ const production = await studioProduction(db, address);
+ const state = await loadStudioBindingState(db, address, input.release);
+ const view = await readStudioProductionView(db, address, input.release);
+ const unit = view.evaluation?.units.find((candidate) => candidate.unit.id === DELIVER_UNIT.id);
+ if (unit === undefined) throw new StudioControllerRefused("the release waits for the package check", ["the deliver unit does not exist"]);
+ const packageWaiting = unit.waiting["package"];
+ if (packageWaiting !== undefined) throw new StudioControllerRefused("the release waits for the package check", [`package ${packageWaiting}`]);
+ const decision = studioDecisionBinding(state, "package", { kind: "production" });
+ if (!decision.ok) throw new StudioControllerRefused("the release is not bound", decision.reasons);
+ return openStudioReviewVersion(db, address, { stage: "package", subject: { kind: "production" }, binding: decision.binding, ...openingOf(input, production), artifactFence, reviewSequence }, { ...options, expectedEpoch: fenced.epoch });
 }
 
 /** Opens an intent review: the greenlight for board or plan, or the screening (L22). */

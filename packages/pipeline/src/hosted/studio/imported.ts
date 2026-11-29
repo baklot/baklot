@@ -699,6 +699,7 @@ export function readImportedStageView(db: StateDatabase, address: StudioAddress,
       versions: version === null ? [] : [{ version, date: importedAt, when: studioDayMonth(importedAt, timeZone), summary: `Imported from ${importedSourceWords(projection.state)}`, by: "Imported", origin: "import", proposalId: null }],
       inputs, feeds, spend: spendOf(projection.state), costNote: null, costEmpty: "What this production cost before import is on Production settings.", cost: [],
       files: stage.records.filter((record) => record.held).map((record) => ({ name: record.name, bytes: record.bytes, sha256: `sha256:${record.sha256}` })),
+      delivery: null,
       detailsNote: stage.definition.detailsNote ?? [], next, viewDigest: callView.viewDigest, imported: true,
     };
   });

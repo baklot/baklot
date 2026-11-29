@@ -23,7 +23,13 @@
     "role": "producer"
   },
   "readers": [],
-  "change": null,
+  "change": {
+    "artifactType": "master-spec",
+    "editablePaths": ["/loudness/targetLufs", "/loudness/toleranceLu", "/loudness/maxLoudnessRangeLu", "/loudness/maxTruePeakDbfs", "/raster/width", "/raster/height", "/captionFormat", "/container", "/codec", "/sampleRate", "/channels", "/transcript", "/chapters"],
+    "maxOperations": 8,
+    "maxChangedBytes": 2000,
+    "context": ["deliverables"]
+  },
   "flow": {
     "waitsForLock": false,
     "gate": null,

@@ -1,11 +1,13 @@
 import type { ChangeOperation, ChangeRefusal } from "../../../../../core/src/studio/change-proposal.ts";
 import type { StudioCommission } from "../../../../../core/src/studio/commission.ts";
+import type { Deliverables } from "../../../../../core/src/studio/documents/deliverables.ts";
 import type { Json } from "../../production-state.ts";
 
 /** Current production facts used by document rules. */
 export interface StudioChangeReads {
  readonly commission: StudioCommission | null;
  readonly brief: { readonly form: string; readonly story: string; readonly container: string } | null;
+ readonly deliverables?: Deliverables | null;
  readonly medium: "picture" | "audio" | null;
  readonly beatIds: ReadonlySet<string>;
  readonly scriptLineIds: ReadonlySet<string>;

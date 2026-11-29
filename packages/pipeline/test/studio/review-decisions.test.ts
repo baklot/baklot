@@ -196,6 +196,36 @@ async function recordAs(db: StateDatabase, challengeId: string, actor: Principal
  return recordStudioDecision(db, ADDRESS, { challengeId, actor, response: assertion(challengeId) }, { verifier, clock: options.clock ?? clock, ...(live === undefined ? {} : { live }) });
 }
 
+test("decision companion writes commit and roll back with the decision", async () => {
+ const db = await commissioned();
+ await openProductionStage(db, "board", "companion");
+ const prepared = await prepareAs(db, OWNER, 1, { decision: { value: "approve" } });
+ const headPath = studioReviewHeadPath(ACCOUNT, PRODUCTION);
+ const consumedPath = studioReviewConsumedPath(ACCOUNT, PRODUCTION, prepared.challengeId);
+ const head = await db.get(headPath);
+ let decisionId = "";
+ const input = { challengeId: prepared.challengeId, actor: OWNER, response: assertion(prepared.challengeId) };
+ await expect(recordStudioDecision(db, ADDRESS, input, {
+  verifier, clock, alongside: async (tx, decisions) => {
+   decisionId = decisions[0]!.id;
+   tx.create("companion/record", { decisionId });
+   throw new Error("companion failed");
+  },
+ })).rejects.toThrow("companion failed");
+ expect(await db.get(headPath)).toEqual(head);
+ expect(await db.get(consumedPath)).toBeNull();
+ expect(await db.get(studioReviewDecisionPath(ACCOUNT, PRODUCTION, decisionId))).toBeNull();
+ expect(await db.get("companion/record")).toBeNull();
+ const decisions = await recordStudioDecision(db, ADDRESS, input, {
+  verifier, clock, alongside: async (tx, created) => {
+   tx.create("companion/record", { decisionId: created[0]!.id });
+  },
+ });
+ expect(await db.get("companion/record")).toEqual({ decisionId: decisions[0]!.id });
+ expect(await db.get(consumedPath)).not.toBeNull();
+ expect(await db.get(studioReviewDecisionPath(ACCOUNT, PRODUCTION, decisions[0]!.id))).not.toBeNull();
+});
+
 async function refusalOf(attempt: Promise<unknown>): Promise<string> {
  try {
   await attempt;

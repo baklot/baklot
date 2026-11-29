@@ -195,6 +195,13 @@ export const api = {
   studioHome: () => getJson<StudioHomeView>(withZone("/api/studio/home")),
   productionFrame: (productionId: string, signal?: AbortSignal) => getJson<StudioProductionFrameView>(withZone(productionPath(productionId)), undefined, signal),
   stage: (productionId: string, stageId: string) => getJson<StudioStageView>(withZone(stagePath(productionId, stageId))),
+  deliveryTimeline: (productionId: string, revision: number) => getJson<unknown>(`${productionPath(productionId)}/delivery/timeline/${encodeURIComponent(revision)}`, sessionToken),
+  deliveryLink: (productionId: string, input: { readonly stageId: "destinations" | "archive"; readonly viewDigest: string; readonly file: string }) =>
+    postJson<{ readonly linkId: string; readonly url: string; readonly expiresAt: string; readonly line: string }>(withZone(`${productionPath(productionId)}/delivery/links`), input, sessionToken),
+  deliveryExport: (productionId: string, viewDigest: string) =>
+    postJson<{ readonly workId: string }>(withZone(`${productionPath(productionId)}/delivery/exports`), { viewDigest }, sessionToken),
+  deliveryAgain: (productionId: string, stageId: string, viewDigest: string) =>
+    postJson<{ readonly workId: string }>(withZone(`${productionPath(productionId)}/delivery/again`), { stageId, viewDigest }, sessionToken),
   pinStageNote: (productionId: string, stageId: string, input: { viewDigest: string; body: string; anchor?: StudioNoteAnchor }) =>
     postJson<{ noteId: string }>(`${stagePath(productionId, stageId)}/notes`, { ...input, tz: timeZone() }, sessionToken),
   pinCandidateNote: (productionId: string, stageId: string, input: { candidateId: string; viewDigest: string; body: string }) =>

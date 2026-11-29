@@ -3,6 +3,7 @@ import type { ProductionPlanShotV3, ProductionPlanV3 } from "../../../../core/sr
 import type { ArtifactRef, ArtifactType, AspectRatio, AudioMode, ControlMedium, CreativeStation, EngineGate, EngineStation, HumanStage, ModelCapability, OperationClass, Principal, UnitKind } from "../../../../core/src/studio/common.ts";
 import type { StudioPolicySnapshot } from "../../../../core/src/studio/policy.ts";
 import type { StudioGateRelease } from "../../../../core/src/studio/gate-release.ts";
+import type { StudioDeliveryRuntime } from "./delivery-ports.ts";
 import type { StudioProjectKind } from "../../../../core/src/studio/projects.ts";
 import type { StudioAssetVersionRef } from "../../../../core/src/studio/asset-ref.ts";
 import type { BacklotRunState } from "../../run.ts";
@@ -910,6 +911,7 @@ export interface StudioRuntime {
   interpreter: StudioChangeInterpreter | null;
   /** The gate release used by post-act advancement, when not using the shipped release. */
   release?: StudioGateRelease;
+  delivery?: StudioDeliveryRuntime;
   catalog?: readonly CatalogEntry[];
   agentExecutor?: StudioHostedExecutor;
   workDispatcher?: StudioWorkDispatcher;

@@ -1,0 +1,49 @@
+import { randomUUID } from "node:crypto";
+import { withArtifactScope } from "../../../packages/core/src/gcs-store.ts";
+import { afterStudioAct } from "../../../packages/pipeline/src/hosted/studio/after-act.ts";
+import type { StudioRuntime } from "../../../packages/pipeline/src/hosted/studio/contract.ts";
+import { runStudioDeliveryWork } from "../../../packages/pipeline/src/hosted/studio/delivery/work.ts";
+import type { StudioDeliveryJobs, StudioMasterTool } from "../../../packages/pipeline/src/hosted/studio/delivery-ports.ts";
+import type { StudioMediaRuntime } from "../../../packages/pipeline/src/hosted/studio/media-ports.ts";
+import { localStudioMediaJob } from "./media-runtime.ts";
+
+/** A delivery run holds the artifact scope this long: the job's task timeout (spec 4.9, 3600 s). */
+const DELIVERY_JOB_TIMEOUT_SECONDS = 3600;
+
+/** The master tool over a media runtime's decoder client, or null where that runtime cannot reach the worker. */
+export function studioMasterToolOf(media: StudioMediaRuntime): StudioMasterTool | null {
+  const tool = media.tool;
+  if (tool === null || tool === undefined || tool.master === undefined) return null;
+  return { master: (input, out) => tool.master!(input, out) };
+}
+
+/**
+ * Runs delivery work in this process on the local stack, the way the deployed job does. The start does not wait: the run
+ * claims the record, makes what it names and writes `finished` or `failed`. Once it ends, the next step is woken like any
+ * finished work, so the package work starts when the masters are made. A start that cannot reach a runtime leaves the
+ * record queued and answers false.
+ */
+export function localDeliveryJobs(runtimeOf: () => StudioRuntime): StudioDeliveryJobs {
+  return {
+    async start(target) {
+      const runtime = runtimeOf();
+      if (runtime.media === undefined || runtime.delivery === undefined) return false;
+      const media = runtime.media;
+      const delivery = runtime.delivery;
+      void (async () => {
+        const owned = "jobs" in media && "tool" in media ? await localStudioMediaJob(media) : null;
+        const jobRuntime: StudioRuntime = owned === null ? runtime : { ...runtime, media: owned.media, delivery: { ...delivery, tool: studioMasterToolOf(owned.media) } };
+        const address = { accountId: target.accountId, productionId: target.productionId };
+        try {
+          await withArtifactScope({ untilMs: Date.now() + DELIVERY_JOB_TIMEOUT_SECONDS * 1000 }, async () => {
+            await runStudioDeliveryWork(jobRuntime, address, target.workId, { runner: `local-${randomUUID()}` });
+          });
+        } finally {
+          await owned?.dispose();
+        }
+        await afterStudioAct(runtime, address, { kind: "work_finished", workId: target.workId });
+      })().catch((error: unknown) => { console.error("Delivery work failed", error); });
+      return true;
+    },
+  };
+}

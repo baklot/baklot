@@ -13,15 +13,21 @@
   "kind": "projection",
   "decision": null,
   "artifacts": {
-    "patterns": [],
-    "primary": null
+    "patterns": ["destinations"],
+    "primary": "destinations"
   },
   "maker": {
     "kind": "agent",
     "role": "producer"
   },
   "readers": [],
-  "change": null,
+  "change": {
+    "artifactType": "destinations",
+    "editablePaths": ["/destinations/{key}", "/destinations/{key}/name", "/destinations/{key}/deliverables"],
+    "maxOperations": 8,
+    "maxChangedBytes": 2000,
+    "context": ["deliverables", "brief"]
+  },
   "flow": {
     "waitsForLock": false,
     "gate": null,

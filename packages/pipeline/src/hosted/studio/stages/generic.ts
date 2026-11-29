@@ -17,11 +17,29 @@ import type { StudioMakerAvailability } from "../stage-executor.ts";
 import { studioNothingMade, type StudioBlock, type StudioLineLink, type StudioMadeBy, type StudioStageMade, type StudioStageMeasurement } from "../stage-view.ts";
 import type { StudioReads } from "../views.ts";
 import type { StudioStoredMedia } from "../media-ports.ts";
+import type { StateDatabase } from "../../production-state.ts";
+import type { StudioProductionView } from "../controller.ts";
+import type { StudioDeliveryView, StudioStageFile, StudioStageStatus } from "../stage-view.ts";
+
+export interface StudioStageStatusContext {
+  readonly db: StateDatabase;
+  readonly address: StudioAddress;
+  readonly definition: StudioStageDefinition;
+  readonly production: StudioProductionView;
+  readonly timeZone: string;
+}
+
+export interface StudioStageDetails {
+  readonly tools: readonly StudioStageMeasurement[];
+  readonly files: readonly StudioStageFile[];
+  readonly delivery: StudioDeliveryView | null;
+}
 
 export interface StudioStageContext {
   readonly rt: StudioRuntime;
   readonly address: StudioAddress;
   readonly person: StudioPerson;
+  readonly timeZone: string;
   readonly reads: StudioReads;
   readonly definition: StudioStageDefinition;
   readonly artifacts: readonly StudioArtifactRead[];
@@ -42,6 +60,8 @@ export interface StudioStartsItem {
 export interface StudioStageModule {
   readonly made: (ctx: StudioStageContext) => Promise<StudioStageMade>;
   readonly decision?: StudioStageDecisionHandler;
+  readonly status?: (ctx: StudioStageStatusContext) => Promise<StudioStageStatus | null>;
+  readonly details?: (ctx: StudioStageContext) => Promise<StudioStageDetails>;
   /** Shot list reads the production's medium asynchronously; callers await this and fall back on null. */
   readonly makerAvailability?: (ctx: StudioStageContext) => StudioMakerAvailability | null | Promise<StudioMakerAvailability | null>;
   readonly measurements?: (ctx: StudioStageContext) => Promise<readonly StudioStageMeasurement[]>;

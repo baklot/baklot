@@ -27,6 +27,7 @@ import { studioReviewRoutes } from "./routes/review.ts";
 import { studioMediaRoutes } from "./routes/media.ts";
 import { checksRoutes } from "./routes/checks.ts";
 import { editorialRoutes } from "./routes/editorial.ts";
+import { studioDeliveryRoutes } from "./routes/delivery.ts";
 import { studioInvitationRoutes } from "./routes/invitations.ts";
 import { studioWorkspaceRoutes } from "./routes/workspace.ts";
 import { studioSharedRoutes } from "./routes/shared.ts";
@@ -66,7 +67,7 @@ export function studioRenderOutputStore(store: StudioMediaStore, address: Studio
 }
 
 /** Shared controller and agent ports for the server and the editorial job. No server credentials are needed here. */
-export function studioWorkerRuntimeOf(deps: Pick<StudioServerDeps, "db" | "clock" | "catalog" | "measure" | "media" | "editorial" | "workDispatcher">): StudioRuntime {
+export function studioWorkerRuntimeOf(deps: Pick<StudioServerDeps, "db" | "clock" | "catalog" | "measure" | "media" | "editorial" | "delivery" | "workDispatcher">): StudioRuntime {
   let predicate: IsProvenPredicate | undefined;
   const measure = deps.measure ?? deps.media?.measure;
   return {
@@ -85,6 +86,7 @@ export function studioWorkerRuntimeOf(deps: Pick<StudioServerDeps, "db" | "clock
     ...(deps.workDispatcher === undefined ? {} : { workDispatcher: deps.workDispatcher }),
     production: createStudioProductionPort(),
     ...(deps.editorial === undefined ? {} : { editorial: deps.editorial }),
+    ...(deps.delivery === undefined ? {} : { delivery: deps.delivery }),
   };
 }
 
@@ -165,6 +167,7 @@ export function createStudioRequestListener(deps: StudioServerDeps, extraModules
     studioMediaRoutes(runtime),
     checksRoutes(),
     editorialRoutes(runtime),
+    studioDeliveryRoutes(runtime),
     studioInvitationRoutes(runtime),
     studioWorkspaceRoutes(runtime),
     studioSharedRoutes(runtime),

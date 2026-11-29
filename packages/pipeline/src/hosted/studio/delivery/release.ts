@@ -1,0 +1,146 @@
+import { StateConflict, type StateDatabase } from "../../production-state.ts";
+import { nowOf, type StudioAddress } from "../controller-core.ts";
+import { openStudioPackageReview, readStudioProductionView } from "../controller.ts";
+import { DELIVER_UNIT, studioDigest, studioReviewConsumedPath, studioSubjectKey, type StudioPerson, type StudioRuntime } from "../contract.ts";
+import { studioDecisionBinding } from "../graph.ts";
+import { readStudioRightsHold } from "../production-rights.ts";
+import { readStudioPlacement } from "../projects.ts";
+import { STUDIO_GATE_RELEASE } from "../release-data.ts";
+import type { StudioGateRelease } from "../../../../../core/src/studio/gate-release.ts";
+import { HUMAN_CURRENCY_KEYS, readStudioReviewChallenge, type StudioDecisionWritePreparation } from "../review.ts";
+import { studioRightsHoldDetail } from "../rights-ledger.ts";
+import { prepareStudioRoundCall, recordStudioRoundCall, studioRoundView, type StudioRoundStage } from "../rounds.ts";
+import { prepareStudioSharedFreeze, writeStudioSharedFreeze } from "../shared-freeze.ts";
+import { loadStageBindingSource, StudioStageCallRefused, type StudioStageDecisionHandler } from "../stage-calls.ts";
+import { loadStudioStageRegistry } from "../stage-registry.ts";
+import { readStudioProductionFrame, type StageId, type StageStamp } from "../stage-view.ts";
+import type { StudioReads } from "../views.ts";
+
+/** The release is the package review: one version over the production, opened at the call. */
+export const RELEASE_ROUND: StudioRoundStage = { stageId: "release", humanStage: "package", subject: { kind: "production" }, open: openStudioPackageReview, opensAtCall: true };
+
+/** What the production must have before Release can be decided: the stages it depends on, then Master format. */
+const RELEASE_STAGE_NAMES: Readonly<Partial<Record<StageId, string>>> = { "cut-review": "picture lock", mix: "the mix", qc: "the final checks", package: "the handoff", "master-spec": "the master format" };
+
+export interface StudioReleaseReadiness { readonly ready: boolean; readonly why: string | null; readonly stamps: readonly { readonly id: StageId; readonly stamp: StageStamp }[] }
+
+function joined(words: readonly string[]): string {
+ return words.length < 2 ? words.join("") : `${words.slice(0, -1).join(", ")} and ${words[words.length - 1]}`;
+}
+
+/** The first unmet condition of a release, in the order the person reads it, and the stamps it was read from. */
+export async function studioReleaseReadiness(rt: StudioRuntime, address: StudioAddress, person: StudioPerson, reads: StudioReads): Promise<StudioReleaseReadiness> {
+ const registry = loadStudioStageRegistry();
+ const depends = [...(registry.byId.release.flow.gate ?? []), "master-spec" as const] as readonly StageId[];
+ const frame = await readStudioProductionFrame(rt, address, person, { reads, hasPasskey: true, timeZone: "UTC" });
+ const stamps = new Map(frame.phases.flatMap((phase) => phase.stages.map((stage) => [stage.id as StageId, stage.stamp] as const)));
+ const stamped = depends.map((id) => ({ id, stamp: stamps.get(id) ?? ("pending" as StageStamp) }));
+ const waiting = stamped.filter((item) => item.stamp !== "passed").map((item) => RELEASE_STAGE_NAMES[item.id] ?? registry.byId[item.id]?.label ?? item.id);
+ if (waiting.length > 0) return { ready: false, why: `Release waits for ${joined(waiting)}.`, stamps: stamped };
+ const hold = await readStudioRightsHold(rt.db, address, new Date(nowOf(rt)).toISOString());
+ if (hold !== null) return { ready: false, why: `${hold.use.subject}: ${studioRightsHoldDetail(hold)}`, stamps: stamped };
+ if (await readStudioPlacement(rt.db, address) === null) return { ready: false, why: "This production is being moved into its project. Reload the page to see it.", stamps: stamped };
+ const view = await readStudioProductionView(rt.db, address, reads.release);
+ const unit = view.evaluation?.units.find((candidate) => candidate.unit.id === DELIVER_UNIT.id);
+ const live = unit?.authorityBindings["package"]?.instrument;
+ const passed = live !== undefined && (view.run?.evidence ?? []).some((evidence) => evidence.unitId === DELIVER_UNIT.id && evidence.gate === "package"
+  && evidence.authority === "instrument" && evidence.decides !== false && evidence.result === "pass" && studioDigest(evidence.binding) === studioDigest(live));
+ if (!passed) return { ready: false, why: "Release waits for the package check. See Measured by tools on the handoff.", stamps: stamped };
+ return { ready: true, why: null, stamps: stamped };
+}
+
+export interface StudioReleaseRead {
+ readonly decisionId: string;
+ readonly version: number;
+ readonly manifest: { readonly revision: number; readonly digest: string };
+ readonly by: { readonly kind: "person"; readonly accountId: string } | { readonly kind: string; readonly accountId?: string };
+ readonly at: string;
+}
+
+/**
+ * The release now in force: the current approve decision on the production's package review whose binding is still the live
+ * one, with the delivery manifest it was made on. A new manifest or master revision, or a change of the gate's rubric or
+ * configuration, voids it, and nothing is ever edited or deleted.
+ */
+export async function readStudioRelease(db: StateDatabase, address: StudioAddress, release: StudioGateRelease = STUDIO_GATE_RELEASE): Promise<StudioReleaseRead | null> {
+ const production = await (await loadStageBindingSource(db, address, release)).productionView();
+ if (production.review.head === null) return null;
+ const manifest = production.state.artifacts.get("delivery-manifest");
+ if (manifest === undefined) return null;
+ const key = studioSubjectKey("package", { kind: "production" });
+ const candidates = production.review.versions.flatMap((record) => record.decisions).filter((decision) => {
+  if (decision.stage !== "package" || decision.decision === undefined) return false;
+  if (production.review.head?.current[studioSubjectKey(decision.stage, decision.subject)] !== decision.version || studioSubjectKey(decision.stage, decision.subject) !== key) return false;
+  const live = studioDecisionBinding(production.state, "package", decision.subject);
+  return live.ok && HUMAN_CURRENCY_KEYS.every((digest) => live.binding[digest] === decision.digests[digest]);
+ });
+ candidates.sort((a, b) => b.committedSequence - a.committedSequence);
+ const current = candidates[0];
+ if (current === undefined || current.decision !== "approve") return null;
+ return { decisionId: current.id, version: current.version, manifest: { revision: manifest.revision, digest: manifest.digest }, by: current.actor, at: current.createdAt };
+}
+
+const ALREADY_RELEASED = "This version is already released.";
+
+function assertReady(readiness: StudioReleaseReadiness): void {
+ if (!readiness.ready) throw new StudioStageCallRefused("not_ready", readiness.why ?? "Release is not ready.", readiness.why ?? undefined);
+}
+
+export const releaseDecision: StudioStageDecisionHandler = {
+ id: "release",
+ async view(rt, address, person, reads) {
+  const readiness = await studioReleaseReadiness(rt, address, person, reads);
+  if (!readiness.ready) return { ready: false, why: readiness.why, viewDigest: studioDigest({ person, why: readiness.why, stamps: readiness.stamps }), current: null };
+  const round = await studioRoundView(rt, address, person, RELEASE_ROUND, reads);
+  return { ready: round.ready, why: round.why, viewDigest: studioDigest({ round: round.viewDigest, stamps: readiness.stamps }), current: round.current };
+ },
+ async prepare(rt, address, input) {
+  const reads: StudioReads = { release: rt.release ?? STUDIO_GATE_RELEASE, agentGrants: [] };
+  const readiness = await studioReleaseReadiness(rt, address, input.person, reads);
+  assertReady(readiness);
+  if (await readStudioRelease(rt.db, address, reads.release) !== null) throw new StudioStageCallRefused("not_ready", ALREADY_RELEASED, ALREADY_RELEASED);
+  const round = await studioRoundView(rt, address, input.person, RELEASE_ROUND, reads);
+  if (studioDigest({ round: round.viewDigest, stamps: readiness.stamps }) !== input.viewDigest) throw new StudioStageCallRefused("view_changed", "the release changed while the decision was prepared");
+  if (!round.ready) throw new StudioStageCallRefused("not_ready", round.why ?? "Release is not ready.", round.why ?? undefined);
+  return prepareStudioRoundCall(rt, address, RELEASE_ROUND, { person: input.person, viewDigest: round.viewDigest, call: input.call, reason: input.reason });
+ },
+ async prepared(rt, address, challengeId) {
+  const challenge = await readStudioReviewChallenge(rt.db, address, challengeId);
+  const expires = challenge === null ? NaN : Date.parse(challenge.expiresAt);
+  if (challenge === null || challenge.challenge.stage !== "package"
+   || (challenge.challenge.decision !== "approve" && challenge.challenge.decision !== "reject")
+   || !Number.isFinite(expires) || nowOf(rt) >= expires
+   || await rt.db.get(studioReviewConsumedPath(address.accountId, address.productionId, challengeId)) !== null) return null;
+  return { call: challenge.challenge.decision === "approve" ? "accept" : "send_back" };
+ },
+ async record(rt, address, input, options) {
+  const reads: StudioReads = { release: rt.release ?? STUDIO_GATE_RELEASE, agentGrants: [] };
+  const challenge = await readStudioReviewChallenge(rt.db, address, input.challengeId);
+  const approving = challenge?.challenge.decision === "approve";
+  if (approving) {
+   // The rights cover and every prerequisite are read again at the moment of release, not only when the page was shown.
+   assertReady(await studioReleaseReadiness(rt, address, input.person, reads));
+   if (await readStudioRelease(rt.db, address, reads.release) !== null) throw new StudioStageCallRefused("not_ready", ALREADY_RELEASED, ALREADY_RELEASED);
+  }
+  const prepared = approving ? await prepareStudioSharedFreeze(rt.db, address) : null;
+  const prepareWrites: StudioDecisionWritePreparation | undefined = options.prepareWrites;
+  try {
+   return await recordStudioRoundCall(rt, address, RELEASE_ROUND, { person: input.person, challengeId: input.challengeId, response: input.response }, {
+    verifier: options.verifier, ...(prepareWrites === undefined ? {} : { prepareWrites }),
+    ...(prepared === null ? {} : {
+     alongside: async (tx, decisions) => {
+      // Inside the decision's own transaction: a use whose grant was withdrawn since the page was read refuses the whole decision.
+      const hold = await readStudioRightsHold(tx, address, decisions[0]?.createdAt ?? new Date(nowOf(rt)).toISOString());
+      if (hold !== null) throw new StudioStageCallRefused("not_ready", `${hold.use.subject}: ${studioRightsHoldDetail(hold)}`);
+      const decision = decisions.find((item) => item.decision === "approve");
+      if (decision === undefined) throw new StateConflict("a release records an approval");
+      await writeStudioSharedFreeze(tx, prepared, decision.id, decision.createdAt);
+     },
+    }),
+   });
+  } catch (error) {
+   if (error instanceof StateConflict && /before the release|while preparing the freeze/.test(error.message)) throw new StudioStageCallRefused("view_changed", "the shared assets moved before the release was recorded");
+   throw error;
+  }
+ },
+};

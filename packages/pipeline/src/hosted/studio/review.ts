@@ -208,6 +208,7 @@ export interface RecordStudioDecisionOptions extends StudioClockOptions {
  /** Read-only guard in the decision transaction, before any write. */
  readonly guard?: (tx: StateTransaction) => Promise<void>;
  readonly prepareWrites?: StudioDecisionWritePreparation;
+ readonly alongside?: (tx: StateTransaction, decisions: readonly StudioReviewDecision[]) => Promise<void>;
 }
 
 /** An eligibility grant that held when a decision was recorded (L26). */
@@ -725,6 +726,7 @@ export async function recordStudioDecision(db: StateDatabase, address: StudioAdd
    if (paths.has(write.path)) throw new StateValueIntegrityError("decision writes repeat a document path");
    paths.add(write.path);
   }
+  if (options.alongside !== undefined) await options.alongside(tx, decisions);
   assertStateMutationBudget([...writes.map((write) => write.value), ...journalWrites.map((write) => "remove" in write ? null : write.value), ...(studyWrite?.documents ?? [])]);
   for (const write of [...writes, ...journalWrites]) {
    if ("remove" in write) tx.delete(write.path);

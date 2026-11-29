@@ -36,6 +36,17 @@ const PRODUCTION_GRAPHS: Readonly<Record<string, true>> = {
   "loop-palindrome": true, "loop-seam": true, "audio-envelope": true, "still-hold": true, "source-conform": true,
 };
 function safeFilter(command: string, name: string, value: string): boolean {
+  if (command.startsWith("master-")) {
+    if (name === "gain-filter") {
+      const match = /^volume=(-?\d+(?:\.\d+)?)dB$/.exec(value);
+      return match !== null && Math.abs(Number(match[1])) <= 100;
+    }
+    if (name === "picture-filter" && command === "master-picture") {
+      const match = /^scale=([1-9]\d{0,3}):([1-9]\d{0,3}):flags=lanczos,format=yuv420p$/.exec(value);
+      return match !== null && Number(match[1]) <= 8192 && Number(match[2]) <= 8192;
+    }
+    return false;
+  }
   if (Object.hasOwn(PRODUCTION_GRAPHS, command)) return name === "graph" && studioProductionGraphInputs(command, value) !== null;
   if (command === "review-picture" || command === "review-picture-short" || command === "review-window" || command === "review-window-short") {
     if (name === "picture-filter") {
@@ -98,7 +109,7 @@ const MAX_OUTPUT = 4 * 1024 * 1024;
  * about 97 KB a minute at any rate. At 256 MiB the runner reads about 4.5 hours of 60 fps levels, 19 hours of 60 fps scene scores
  * and 46 hours of loudness. The render keeps a summary of the scene scores, so its outcome does not grow with the cut. A longer cut
  * fails with the output limit. */
-const PER_FRAME_OUTPUT: Readonly<Record<string, true>> = { "l-edit-ebur128": true, "l-edit-scdet": true, "l-edit-signalstats": true };
+const PER_FRAME_OUTPUT: Readonly<Record<string, true>> = { "l-edit-ebur128": true, "l-edit-scdet": true, "l-edit-signalstats": true, "loudness": true };
 export function outputLimit(toolId: string, commandId: string): number {
   if (toolId === "ffprobe" && (commandId === "review-keyframes" || commandId === "assembly-timing-packets")) return 32 * 1024 * 1024;
   if (toolId === "ffmpeg" && PER_FRAME_OUTPUT[commandId] === true) return 256 * 1024 * 1024;

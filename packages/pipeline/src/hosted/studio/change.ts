@@ -14,6 +14,7 @@ import type { SpendHoldReason } from "../../../../core/src/provider-vocabulary.t
 import type { StudioGateRelease } from "../../../../core/src/studio/gate-release.ts";
 import type { StudioRevision } from "../../../../core/src/studio/revision.ts";
 import type { StudioReviewDecision } from "../../../../core/src/studio/review.ts";
+import type { Deliverables } from "../../../../core/src/studio/documents/deliverables.ts";
 import { studioDocumentValidator } from "../../../../core/src/studio/documents/index.ts";
 import { sharedAssetDefinitionOf, STUDIO_SHARED_ASSETS } from "../../../../core/src/studio/shared-assets.ts";
 import { hostedOperationPath, type ProviderOperation } from "../operation-state.ts";
@@ -321,10 +322,17 @@ export async function loadStudioChangeReads(db: StateDatabase, address: StudioAd
   for (const key of artifact.content.canonKeys) if (typeof key === "string") shotCanonKeys.add(key);
  }
  const brief = document("brief");
+ const deliverables = document("deliverables");
+ // The binding module imports this pipeline through the registry; defer it to avoid an initialization cycle.
+ const { readStageBinding, readStageCalls, stageCallState } = await import("./stage-calls.ts");
+ const { loadStudioStageRegistry } = await import("./stage-registry.ts");
+ const binding = await readStageBinding(db, address, loadStudioStageRegistry().byId["deliverable-intent"]);
+ const accepted = stageCallState(await readStageCalls(db, address, "deliverable-intent"), binding.binding.digest);
  const constraints = document("constraints");
  const timebase = isRecord(constraints) && isRecord(constraints.timebase) ? constraints.timebase : null;
  return {
   commission,
+  deliverables: accepted?.call === "accept" && accepted.actor.kind === "person" && isRecord(deliverables) && isRecord(deliverables.outputs) ? deliverables as unknown as Deliverables : null,
   brief: isRecord(brief) && typeof brief.form === "string" && typeof brief.story === "string" && typeof brief.container === "string"
    ? { form: brief.form, story: brief.story, container: brief.container } : null,
   medium: commission?.medium ?? (timebase?.kind === "picture" || timebase?.kind === "audio" ? timebase.kind : null),

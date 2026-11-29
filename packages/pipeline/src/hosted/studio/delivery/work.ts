@@ -1,0 +1,182 @@
+import { randomUUID } from "node:crypto";
+import { deliveryWorkHeadSchema, deliveryWorkId, validateDeliveryWork, type DeliveryWork, type DeliveryWorkHead } from "../../../../../core/src/studio/delivery-work.ts";
+import type { CreativeStation } from "../../../../../core/src/studio/common.ts";
+import { hostedProductionPath, type Production, type StateDatabase, type StateTransaction } from "../../production-state.ts";
+import { StateValueIntegrityError } from "../../state-values.ts";
+import type { StudioPerson, StudioRuntime } from "../contract.ts";
+import type { StudioAddress } from "../controller-core.ts";
+import { isStudioState } from "../kind.ts";
+import { isImportedState } from "../imported-kind.ts";
+import { assertStudioWorkActive, StudioWorkStopped } from "../resume-hold.ts";
+import { studioMastersStart, runStudioMastersWork } from "./masters.ts";
+import { studioPackageStart, runStudioPackageWork } from "./package.ts";
+import { StudioDeliveryFailure } from "./failure.ts";
+export { StudioDeliveryFailure } from "./failure.ts";
+
+export type StudioDeliveryAct =
+  | { readonly kind: "stage_call"; readonly stageId: CreativeStation; readonly id: string; readonly person?: StudioPerson | null }
+  | { readonly kind: "decision"; readonly stageId: CreativeStation; readonly ids: readonly string[]; readonly person?: StudioPerson | null }
+  | { readonly kind: "version"; readonly artifactId: string; readonly revision: number; readonly person?: StudioPerson | null }
+  | { readonly kind: "request"; readonly person?: StudioPerson | null; readonly exportOf: "archive" }
+  | { readonly kind: "again"; readonly person?: StudioPerson | null; readonly stageId: "master-spec" | "package" | "archive" }
+  | { readonly kind: "state"; readonly cause: string; readonly person?: StudioPerson | null };
+export class StudioDeliverySuperseded extends Error { constructor() { super("delivery inputs moved"); this.name = "StudioDeliverySuperseded"; } }
+export class StudioDeliveryClaimLost extends Error { constructor() { super("delivery claim lost"); this.name = "StudioDeliveryClaimLost"; } }
+export interface StudioDeliveryLease {
+  renew(): Promise<void>;
+  assertHeld(reader?: Pick<StateTransaction, "get">): Promise<void>;
+}
+export interface StudioMasterWorkView { readonly state: "not_started" | "queued" | "running" | "finished" | "failed"; readonly line: string }
+const LEASE_MS = 15 * 60 * 1000;
+const RESTART_MS = 60 * 1000;
+const headPath = (a: StudioAddress) => `${hostedProductionPath(a.accountId, a.productionId)}/deliveryWork/head`;
+const recordPath = (a: StudioAddress, id: string) => `${headPath(a)}/records/${id}`;
+type Reader = Pick<StateTransaction, "get">;
+async function readHead(db: Reader, address: StudioAddress): Promise<DeliveryWorkHead> {
+  const value = await db.get<unknown>(headPath(address));
+  if (value === null) return { format: "studio-delivery-work-head-v1", workIds: [], latest: { masters: null, package: null, export: null } };
+  const checked = deliveryWorkHeadSchema.safeParse(value);
+  if (!checked.success) throw new StateValueIntegrityError("delivery work head is invalid");
+  return checked.data;
+}
+function checked(value: unknown): DeliveryWork {
+  const result = validateDeliveryWork(value);
+  if (!result.valid) throw new StateValueIntegrityError("delivery work record is invalid");
+  return result.value;
+}
+async function readRecord(db: Reader, address: StudioAddress, id: string): Promise<DeliveryWork | null> {
+  if (!/^dw_[0-9a-f]{64}$/.test(id)) throw new Error("invalid delivery work id");
+  const value = await db.get<unknown>(recordPath(address, id));
+  if (value === null) return null;
+  const record = checked(value);
+  if (record.workId !== id || record.productionId !== address.productionId) throw new StateValueIntegrityError("delivery work identity differs");
+  return record;
+}
+export async function readLatestStudioDeliveryWork(db: Reader, address: StudioAddress, kind: DeliveryWork["kind"]): Promise<DeliveryWork | null> {
+  const id = (await readHead(db, address)).latest[kind];
+  return id === null ? null : readRecord(db, address, id);
+}
+function failureLine(failure: NonNullable<DeliveryWork["failure"]>): string {
+  switch (failure.code) {
+    case "program_missing": return "The finished program is not made yet.";
+    case "spec_missing": return `No master format is set for ${failure.deliverableId ?? "this deliverable"}.`;
+    case "worker_unavailable": return "The studio's media tool did not answer.";
+    case "source_unreadable": return "The finished program could not be read.";
+    case "too_long": return "It is longer than the studio can master yet.";
+    case "aspect_differs": return "Its shape differs from the deliverable's. Change the deliverable instead.";
+    default: return failure.detail;
+  }
+}
+export async function readStudioMasterWork(db: Reader, address: StudioAddress): Promise<StudioMasterWorkView> {
+  const work = await readLatestStudioDeliveryWork(db, address, "masters");
+  if (!work || work.state === "superseded") return { state: "not_started", line: "The master is made once Color, Mix and Titles & captions are accepted after picture lock, and this stage is accepted." };
+  if (work.state === "failed") return { state: "failed", line: `The master could not be made. ${work.failure ? failureLine(work.failure) : "The studio's media tool did not answer."}` };
+  if (work.state === "finished") {
+    const date = new Date(work.finishedAt ?? work.updatedAt).toLocaleDateString("en-GB", { day: "numeric", month: "long", timeZone: "UTC" });
+    const bytes = work.outputs?.kind === "masters" ? work.outputs.masters.reduce((sum, item) => sum + item.master.bytes, 0) : 0;
+    return { state: "finished", line: `The master was made on ${date}: ${bytes.toLocaleString("en-US")} bytes.` };
+  }
+  return { state: work.state, line: work.state === "queued" && Date.now() - Date.parse(work.updatedAt) > RESTART_MS ? "The studio could not start making the master. Make again starts it." : "The master is being made." };
+}
+function actId(act: StudioDeliveryAct): string {
+  switch (act.kind) {
+    case "stage_call": return act.id;
+    case "decision": return act.ids.join(",") || act.stageId;
+    case "version": return `${act.artifactId}/${act.revision}`;
+    case "request": return act.exportOf;
+    case "again": return act.stageId;
+    case "state": return act.cause;
+  }
+}
+export async function advanceStudioDeliveryWork(rt: StudioRuntime, address: StudioAddress, act: StudioDeliveryAct, options: { readonly expectedEpoch?: string | null } = {}): Promise<readonly string[]> {
+  if (act.kind === "request" || (act.kind === "again" && act.stageId === "archive")) throw new Error("delivery export is not built here");
+  const production = await rt.db.get<Production>(hostedProductionPath(address.accountId, address.productionId));
+  if (!production || isImportedState(production.state) || !isStudioState(production.state)) return [];
+  await assertStudioWorkActive(rt.db, address, options.expectedEpoch);
+  const candidates = await Promise.all([studioMastersStart(rt, address), studioPackageStart(rt, address)]);
+  const queued: string[] = [];
+  for (const [index, kind] of (["masters", "package"] as const).entries()) {
+    const candidate = candidates[index];
+    if (!candidate) continue;
+    const now = (rt.clock ?? Date.now)();
+    const stamp = new Date(now).toISOString();
+    const result = await rt.db.transaction(async (tx) => {
+      await assertStudioWorkActive(tx, address, options.expectedEpoch);
+      const head = await readHead(tx, address);
+      const previous = head.latest[kind] ? await readRecord(tx, address, head.latest[kind]!) : null;
+      let attempt = 1;
+      if (previous?.inputDigest === candidate.inputDigest) {
+        if (previous.state === "queued" || previous.state === "running") {
+          const restart = previous.state === "queued" ? now - Date.parse(previous.updatedAt) > RESTART_MS : !previous.lease || Date.parse(previous.lease.until) <= now;
+          if (restart) tx.set(recordPath(address, previous.workId), checked({ ...previous, updatedAt: stamp }));
+          return { id: previous.workId, start: restart, queued: false };
+        }
+        if (previous.state === "finished") return { id: previous.workId, start: false, queued: false };
+        if (act.kind !== "again" || (kind === "masters" ? act.stageId !== "master-spec" : act.stageId !== "package")) return { id: previous.workId, start: false, queued: false };
+        attempt = previous.attempt + 1;
+      }
+      const id = deliveryWorkId(address.productionId, kind, candidate.inputDigest, attempt);
+      const existing = await readRecord(tx, address, id);
+      if (existing) return { id, start: false, queued: false };
+      const value = checked({ schemaVersion: 1, format: "studio-delivery-work-v1", workId: id, productionId: address.productionId, kind,
+        startedBy: { kind: act.kind === "state" ? "version" : act.kind, id: actId(act), at: stamp, person: act.person ?? null }, attempt,
+        inputDigest: candidate.inputDigest, state: "queued", lease: null, runner: null, outputs: null, failure: null, queuedAt: stamp, updatedAt: stamp, finishedAt: null });
+      tx.create(recordPath(address, id), value);
+      tx.set(headPath(address), deliveryWorkHeadSchema.parse({ ...head, workIds: [...head.workIds, id], latest: { ...head.latest, [kind]: id } }));
+      return { id, start: true, queued: true };
+    });
+    if (result.queued || result.start) queued.push(result.id);
+    if (result.start && rt.delivery) await rt.delivery.jobs.start({ ...address, workId: result.id });
+  }
+  return queued;
+}
+export async function runStudioDeliveryWork(rt: StudioRuntime, address: StudioAddress, workId: string, options: { readonly runner: string }): Promise<DeliveryWork> {
+  const now = () => (rt.clock ?? Date.now)();
+  const claimId = randomUUID();
+  let epoch: string | null = null;
+  const initial = await rt.db.transaction(async (tx) => {
+    const record = await readRecord(tx, address, workId);
+    if (!record) throw new Error("delivery work not found");
+    if (record.kind === "export") throw new Error("delivery export is not built here");
+    if (record.state !== "queued" && (record.state !== "running" || (record.lease && Date.parse(record.lease.until) > now()))) return { record, claimed: false };
+    epoch = (await assertStudioWorkActive(tx, address)).epoch;
+    const stamp = now();
+    const running = checked({ ...record, state: "running", runner: options.runner, lease: { owner: "studio-delivery", claimId, until: new Date(stamp + LEASE_MS).toISOString() }, updatedAt: new Date(stamp).toISOString() });
+    tx.set(recordPath(address, workId), running);
+    return { record: running, claimed: true };
+  });
+  if (!initial.claimed) return initial.record;
+  const assertHeld = async (reader: Reader = rt.db): Promise<void> => {
+    await assertStudioWorkActive(reader, address, epoch);
+    const current = await readRecord(reader, address, workId);
+    if (!current || current.state !== "running" || current.lease?.claimId !== claimId || Date.parse(current.lease.until) <= now()) throw new StudioDeliveryClaimLost();
+  };
+  const lease: StudioDeliveryLease = {
+    assertHeld,
+    renew: async () => { await rt.db.transaction(async (tx) => { await assertHeld(tx); const current = (await readRecord(tx, address, workId))!; const stamp = now(); tx.set(recordPath(address, workId), checked({ ...current, lease: { ...current.lease!, until: new Date(stamp + LEASE_MS).toISOString() }, updatedAt: new Date(stamp).toISOString() })); }); },
+  };
+  let state: "finished" | "failed" | "superseded" = "finished";
+  let outputs: DeliveryWork["outputs"] = null;
+  let failure: DeliveryWork["failure"] = null;
+  let renewalError: unknown = null;
+  const timer = setInterval(() => { lease.renew().catch((error: unknown) => { renewalError = error; }); }, LEASE_MS / 3);
+  try {
+    outputs = initial.record.kind === "masters" ? await runStudioMastersWork(rt, address, initial.record, lease) : await runStudioPackageWork(rt, address, initial.record, lease);
+    if (renewalError !== null) throw renewalError;
+  } catch (error) {
+    if (error instanceof StudioDeliveryClaimLost || error instanceof StudioWorkStopped) throw error;
+    if (error instanceof StudioDeliverySuperseded) state = "superseded";
+    else if (error instanceof StudioDeliveryFailure) { state = "failed"; failure = { code: error.code, detail: error.detail.slice(0, 500) || error.code, deliverableId: error.deliverableId }; }
+    else throw error;
+  } finally {
+    clearInterval(timer);
+  }
+  return rt.db.transaction(async (tx) => {
+    await assertHeld(tx);
+    const record = (await readRecord(tx, address, workId))!;
+    const stamp = new Date(now()).toISOString();
+    const settled = checked({ ...record, state, outputs, failure, lease: null, finishedAt: stamp, updatedAt: stamp });
+    tx.set(recordPath(address, workId), settled);
+    return settled;
+  });
+}

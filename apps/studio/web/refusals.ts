@@ -311,6 +311,14 @@ export function stageRefusal(error: unknown): string {
   if (fenced !== null) return fenced;
   if (error instanceof ApiError) {
     switch (error.code) {
+      case "not_owner": return "Only the owner of this production can do this.";
+      case "not_released": return "Nothing is released yet.";
+      case "release_moved": return "The release no longer holds. Reload to see what changed.";
+      case "file_not_released": return "That file is not part of the current release.";
+      case "file_unverified": return "That file does not match its digest, so no link was made.";
+      case "signer_unavailable": return "The studio cannot make links here.";
+      case "export_running": return "An audit export is already being made.";
+      case "nothing_to_make_again": return "There is nothing to make again here.";
       case "choice_unavailable":
         return "That choice is not open for this shot any more. Reload and choose again.";
       case "model_not_eligible":

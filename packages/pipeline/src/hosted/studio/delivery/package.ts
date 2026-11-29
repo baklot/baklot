@@ -1,0 +1,208 @@
+import { createHash, randomUUID } from "node:crypto";
+import { mkdtemp, readFile, rm, stat } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import type { ArtifactDigest } from "../../../../../core/src/domain.ts";
+import type { ArtifactRef, CreativeStation } from "../../../../../core/src/studio/common.ts";
+import type { DeliveryWork, MastersOutputs, PackageOutputs } from "../../../../../core/src/studio/delivery-work.ts";
+import { validateDeliverables } from "../../../../../core/src/studio/documents/deliverables.ts";
+import { validateCurrentDeliveryManifest } from "../../../../../core/src/studio/documents/delivery-manifest.ts";
+import { validateCaptions } from "../../../../../core/src/studio/documents/captions.ts";
+import { validateBrief } from "../../../../../core/src/studio/documents/brief.ts";
+import { serializeOtio } from "../../../../../assembly/src/otio/convert.ts";
+import { verifyTimelineArchive } from "../../../../../assembly/src/otio/archive.ts";
+import { createProgramTimelineArchive } from "../../../../../assembly/src/program/archive.ts";
+import { hostedProductionPath, ProductionRepository, type Json, type Production } from "../../production-state.ts";
+import { readStudioArtifact, writeStudioArtifact } from "../artifact-store.ts";
+import { loadHistory } from "../../state-history.ts";
+import { DELIVER_UNIT, studioArtifactPointerPath, studioDigest, studioProductionScope, type StudioArtifactSnapshot, type StudioRuntime } from "../contract.ts";
+import { assertStudioArtifactDerivable, enqueueStudioGateAction } from "../controller.ts";
+import type { StudioAddress } from "../controller-core.ts";
+import { graphStateOf } from "../evaluation.ts";
+import { studioArtifactCurrency } from "../graph.ts";
+import { studioProduceLockCurrent } from "../lock.ts";
+import { runStudioGate } from "../loop.ts";
+import { STUDIO_GATE_RELEASE } from "../release-data.ts";
+import { requestStudioReviewMedia } from "../review-media.ts";
+import { readStageBinding, readStageCalls, readStageNotes, readStageNoteSends, noteStates, stageCallState } from "../stage-calls.ts";
+import { loadStudioStageRegistry } from "../stage-registry.ts";
+import { finishingLock } from "../editorial/finishing-candidates.ts";
+import { cutModelOfVersion } from "../editorial/cut-model.ts";
+import { buildStudioHandoffTimeline } from "./handoff.ts";
+import { studioHandoffFilename } from "./sidecars.ts";
+import { readLatestStudioDeliveryWork, StudioDeliveryFailure, StudioDeliverySuperseded, type StudioDeliveryLease } from "./work.ts";
+
+const ref = (a: StudioArtifactSnapshot): ArtifactRef => ({ artifactId: a.artifactId, revision: a.revision, digest: a.digest });
+const stages = ["cut", "continuity", "sound-edit", "cut-review", "picture", "mix", "titles-captions", "qc"] as const satisfies readonly CreativeStation[];
+
+async function packageInputs(rt: StudioRuntime, address: StudioAddress) {
+  const release = rt.release ?? STUDIO_GATE_RELEASE;
+  const { view, decision } = await finishingLock(rt, address);
+  if (!decision) return null;
+  const binding = await readStageBinding(rt.db, address, loadStudioStageRegistry().byId.qc, release);
+  const call = stageCallState(await readStageCalls(rt.db, address, "qc"), binding.binding.digest);
+  if (call?.call !== "accept" || call.actor.kind !== "person") return null;
+  const state = view.state;
+  const deliverables = validateDeliverables(state.artifacts.get("deliverables")?.content);
+  const latest = await readLatestStudioDeliveryWork(rt.db, address, "masters");
+  if (!deliverables.valid || latest?.state !== "finished" || latest.outputs?.kind !== "masters") return null;
+  const ids = Object.keys(deliverables.value.outputs).map((key) => key.startsWith("master/") ? key.slice(7) : key).sort();
+  if (ids.length !== latest.outputs.masters.length) return null;
+  const graph = graphStateOf(state);
+  const outputs: MastersOutputs["masters"][number][] = [];
+  for (const id of ids) {
+    const item = latest.outputs.masters.find((candidate) => candidate.deliverableId === id);
+    const master = state.artifacts.get(`master/${id}`), spec = state.artifacts.get(`master-spec/${id}`);
+    if (!item || !master || !spec || !studioArtifactCurrency(graph, master.artifactId).current ||
+      master.revision !== item.master.revision || master.digest !== item.master.digest ||
+      spec.revision !== item.specification.revision || spec.digest !== item.specification.digest) return null;
+    outputs.push(item);
+  }
+  const digest = studioDigest({ masters: outputs.map((item) => ({ master: { artifactId: item.master.artifactId, revision: item.master.revision, digest: item.master.digest }, files: item.files.map((file) => ({ kind: file.kind, digest: file.digest })) })), specifications: outputs.map((item) => item.specification), editDecision: ref(decision) });
+  return { state, view, decision, outputs, digest };
+}
+
+export async function studioPackageStart(rt: StudioRuntime, address: StudioAddress): Promise<{ inputDigest: string } | null> {
+  const inputs = await packageInputs(rt, address);
+  if (!inputs || !await studioProduceLockCurrent(rt.db, address, inputs.view)) return null;
+  const current = validateCurrentDeliveryManifest(inputs.state.artifacts.get("delivery-manifest")?.content);
+  if (current.valid && studioArtifactCurrency(graphStateOf(inputs.state), "delivery-manifest").current &&
+    current.value.editDecision.revision === inputs.decision.revision && current.value.editDecision.digest === inputs.decision.digest &&
+    Object.keys(current.value.outputs).length === inputs.outputs.length && inputs.outputs.every((item) => {
+      const output = current.value.outputs[item.deliverableId];
+      if (!output || output.master.digest !== item.master.digest || output.specification.digest !== item.specification.digest || output.specification.revision !== item.specification.revision) return false;
+      const files = output.kind === "picture" ? [output.captions] : [output.transcript, output.chapters];
+      return files.filter((file) => file !== null).length === item.files.length &&
+        item.files.every((file) => files.some((entry) => entry?.digest === file.digest));
+    })) return null;
+  return { inputDigest: inputs.digest };
+}
+
+export async function runStudioPackageWork(rt: StudioRuntime, address: StudioAddress, record: DeliveryWork, lease: StudioDeliveryLease, ports: { readonly verifyArchive?: typeof verifyTimelineArchive } = {}): Promise<PackageOutputs> {
+  const input = await packageInputs(rt, address);
+  if (!input || input.digest !== record.inputDigest) throw new StudioDeliverySuperseded();
+  await lease.assertHeld();
+  if (!await studioProduceLockCurrent(rt.db, address, input.view)) {
+    const unit = input.view.evaluation?.graph.stations.find((station) => station.id === "produce")?.units.find((item) => item.status !== "passed");
+    throw new StudioDeliveryFailure("produce_not_locked", `${unit?.id ?? "produce"} is ${unit?.status ?? "unlocked"}`);
+  }
+  const history = input.view.head ? await loadHistory(rt.db, studioProductionScope(address.accountId, address.productionId), input.view.head) : [];
+  const locked = [...history].reverse().find((entry) => entry.kind === "studio.lock" && entry.payload !== null && typeof entry.payload === "object" && !Array.isArray(entry.payload) && entry.payload.station === "produce");
+  const lockRevision = locked?.productionRevisionAfter ?? null;
+  if (!rt.media) throw new StudioDeliveryFailure("store_failed", "the media store is unavailable");
+  const brief = validateBrief(input.state.artifacts.get("brief")?.content);
+  const captions = validateCaptions(input.state.artifacts.get("captions")?.content);
+  const model = await cutModelOfVersion(rt.db, address, input.decision.revision);
+  if (!brief.valid || !captions.valid || !model) throw new StudioDeliveryFailure("handoff_invalid", "the locked cut documents are unavailable");
+  const chosen = [...input.outputs].sort((a, b) => Number(a.facts.videoCodec === null) - Number(b.facts.videoCodec === null) || (a.deliverableId < b.deliverableId ? -1 : a.deliverableId > b.deliverableId ? 1 : 0))[0]!;
+  const masterMedia = await rt.media.store.stat(address, chosen.master.digest);
+  if (!masterMedia || masterMedia.bytes !== chosen.master.bytes) throw new StudioDeliveryFailure("store_failed", "the master is unavailable");
+  const refs = [ref(input.decision), ...input.outputs.flatMap((item) => [item.master, item.specification])];
+  const guard = async (tx: Parameters<StudioDeliveryLease["assertHeld"]>[0]) => {
+    await lease.assertHeld(tx);
+    const production = await tx!.get<Production>(hostedProductionPath(address.accountId, address.productionId));
+    if (!production || production.revision !== input.view.production.revision) throw new StudioDeliverySuperseded();
+    for (const item of refs) {
+      const pointer = await tx!.get<{ revision: number; digest: string }>(studioArtifactPointerPath(address.accountId, address.productionId, item.artifactId));
+      if (!pointer || pointer.revision !== item.revision || pointer.digest !== item.digest) throw new StudioDeliverySuperseded();
+    }
+  };
+  const owner = { ...address, unitId: "deliver", operation: record.workId };
+  const store = rt.media.store.artifactStore(owner, guard, { files: "publish" });
+  const source = await store.get(chosen.master.digest as ArtifactDigest);
+  if (!source) throw new StudioDeliveryFailure("store_failed", "the master could not be read");
+  const noteLists = await Promise.all(stages.map(async (stage) => noteStates(await readStageNotes(rt.db, address, stage), await readStageNoteSends(rt.db, address, stage))));
+  const picture = chosen.facts.videoCodec !== null;
+  const rate = picture ? chosen.facts.fps : chosen.facts.sampleRate;
+  const duration = picture ? chosen.facts.frames : chosen.facts.sampleCount;
+  if (!rate || !duration) throw new StudioDeliveryFailure("handoff_invalid", "the master has no duration or rate");
+  const items = model.items.filter((item) => item.track === "V1" && item.source !== null);
+  const chapters: { id: string; text: string; start: number; duration: number }[] = [];
+  const chapterFile = !picture ? chosen.files.find((file) => file.kind === "chapters") : undefined;
+  if (chapterFile) {
+    const stored = await store.get(chapterFile.digest as ArtifactDigest);
+    if (!stored) throw new StudioDeliveryFailure("store_failed", "the chapters file is unavailable");
+    let raw: unknown;
+    try { raw = JSON.parse(await readFile(stored.path, "utf8")); }
+    catch { throw new StudioDeliveryFailure("handoff_invalid", "the chapters file is invalid"); }
+    if (!raw || typeof raw !== "object" || !("chapters" in raw) || !Array.isArray(raw.chapters)) throw new StudioDeliveryFailure("handoff_invalid", "the chapters file is invalid");
+    const entries = raw.chapters;
+    for (const [index, entry] of entries.entries()) {
+      if (!entry || typeof entry !== "object" || typeof entry.startTime !== "number" || !Number.isFinite(entry.startTime) || entry.startTime < 0 || typeof entry.title !== "string") {
+        throw new StudioDeliveryFailure("handoff_invalid", "a chapter is invalid");
+      }
+      const start = Math.round(entry.startTime * rate);
+      const next = entries[index + 1];
+      const end = next && typeof next.startTime === "number" ? Math.round(next.startTime * rate) : duration;
+      if (end <= start || end > duration) throw new StudioDeliveryFailure("handoff_invalid", "chapter timing is invalid");
+      chapters.push({ id: `chapter-${index + 1}`, text: entry.title, start, duration: end - start });
+    }
+  }
+  const cues = picture ? captions.value.cues : captions.value.cues.map((cue) => ({
+    ...cue,
+    fromFrame: Math.round(cue.fromFrame * rate / model.fps), toFrame: Math.round(cue.toFrame * rate / model.fps)
+  }));
+  const timeline = buildStudioHandoffTimeline({
+    title: brief.value.title, production: address.productionId,
+    editDecision: { revision: input.decision.revision, digest: input.decision.digest }, master: { ...chosen.master, deliverableId: chosen.deliverableId, mediaType: masterMedia.mediaType },
+    kind: picture ? "picture" : "sound", rate, duration,
+    items: items.map((item, index) => ({ start: item.start, duration: (items[index + 1]?.start ?? model.frames) - item.start, source: item.source! })),
+    captions: cues, chapters, notes: noteLists.flat()
+  });
+  const text = serializeOtio(timeline), contentDigest = `sha256:${createHash("sha256").update(text).digest("hex")}`;
+  const current = await readStudioArtifact(rt.db, { ...address, artifactId: "delivery-manifest" });
+  const name = studioHandoffFilename(brief.value.title, (current?.revision.revision ?? 0) + 1);
+  const dir = await mkdtemp(join(tmpdir(), "studio-handoff-"));
+  try {
+    const path = join(dir, name);
+    try { await createProgramTimelineArchive({ timeline: text, timelineDigest: contentDigest, media: [{ digest: source.digest, path: source.path }], output: path }); }
+    catch (error) { throw new StudioDeliveryFailure("handoff_invalid", error instanceof Error ? error.message : String(error)); }
+    const size = (await stat(path)).size;
+    if (size > 2 * 1024 * 1024 * 1024) throw new StudioDeliveryFailure("handoff_too_large", "the handoff exceeds 2 GiB");
+    const verified = await (ports.verifyArchive ?? verifyTimelineArchive)(path);
+    if (!verified.valid || verified.mediaCount !== 1) throw new StudioDeliveryFailure("handoff_invalid", verified.errors.join("; ") || "the archive must contain one media file");
+    await lease.assertHeld();
+    const archive = await store.put(path, "application/zip");
+    const content = await store.put(new TextEncoder().encode(text), "application/json");
+    const outputs: Record<string, unknown> = {};
+    for (const item of input.outputs) {
+      const media = await rt.media.store.stat(address, item.master.digest);
+      if (!media || media.bytes !== item.master.bytes) throw new StudioDeliveryFailure("store_failed", `master ${item.deliverableId} is unavailable`);
+      for (const sidecar of item.files) {
+        const stored = await rt.media.store.stat(address, sidecar.digest);
+        if (!stored || stored.bytes !== sidecar.bytes || stored.mediaType !== sidecar.mediaType) throw new StudioDeliveryFailure("store_failed", `${sidecar.kind} for ${item.deliverableId} is unavailable`);
+      }
+      const f = item.facts;
+      const file = (kind: "captions" | "transcript" | "chapters") => { const x = item.files.find((entry) => entry.kind === kind); return x ? { digest: x.digest, byteCount: x.bytes, mediaType: x.mediaType, name: x.name } : null; };
+      const common = {
+        deliverableId: item.deliverableId, master: { artifactId: item.master.artifactId, digest: item.master.digest, byteCount: media.bytes }, specification: item.specification,
+        measuredLoudness: { integratedLufs: f.integratedLufs, loudnessRangeLu: f.loudnessRangeLu, truePeakDbfs: f.truePeakDbfs }
+      };
+      outputs[item.deliverableId] = f.videoCodec !== null ? { ...common, kind: "picture", raster: { width: f.width, height: f.height }, fps: f.fps, frameCount: f.frames, captions: file("captions") }
+        : { ...common, kind: "sound", sampleRate: f.sampleRate, channels: f.channels, sampleCount: f.sampleCount, transcript: file("transcript"), chapters: file("chapters") };
+    }
+    const manifest = { schemaVersion: 1, editDecision: { revision: input.decision.revision, digest: input.decision.digest }, handoff: { digest: archive.digest, byteCount: archive.bytes, contentDigest: content.digest, name, deliverableId: chosen.deliverableId }, outputs };
+    const parsed = validateCurrentDeliveryManifest(manifest);
+    if (!parsed.valid) throw new StudioDeliveryFailure("handoff_invalid", "the delivery manifest is invalid");
+    let revision = current?.revision;
+    if (!revision || revision.digest !== studioDigest(manifest)) revision = await writeStudioArtifact(rt.db, { ...address, artifactId: "delivery-manifest", type: "delivery-manifest", baseRevision: current?.revision.revision ?? null, content: manifest as Json, author: { kind: "system", component: "master" }, origin: "transform", inputs: refs.map(({ artifactId, revision, digest }) => ({ artifactId, revision, digest })), inputDigest: assertStudioArtifactDerivable(input.state, "delivery-manifest"), summary: `Packed ${input.outputs.length} ${input.outputs.length === 1 ? "master" : "masters"} and the handoff.` }, { clock: rt.clock, guard });
+    await lease.assertHeld();
+    // Stage registration reaches delivery work, so defer this dependency until the manifest exists.
+    const { stage } = await import("../stages/package.ts");
+    const reviewSource = await stage.reviewSource?.(rt, address, revision!.revision, "package");
+    if (reviewSource) await requestStudioReviewMedia({ ...rt, media: rt.media }, address, reviewSource, null, async (tx) => guard(tx));
+    const options = { release: rt.release ?? STUDIO_GATE_RELEASE, clock: rt.clock, maxClockSkewMs: rt.maxClockSkewMs };
+    const enqueued = await enqueueStudioGateAction(rt.db, address, { unit: DELIVER_UNIT, gate: "package", authority: "instrument" }, options);
+    let gate: PackageOutputs["gate"] = null;
+    if (rt.measure) {
+      const repository = new ProductionRepository(rt.db, address.accountId, { maxClockSkewMs: rt.maxClockSkewMs, clock: rt.clock });
+      const claim = await repository.claim(address.productionId, enqueued.action.id, enqueued.production.revision, "studio-delivery", randomUUID(), rt.leaseMs);
+      if (claim) {
+        const done = await runStudioGate(rt.db, address, claim, enqueued.production.revision, { isProven: rt.isProven, catalog: rt.catalog, measure: rt.measure, editJudge: rt.editJudge, release: options.release, clock: rt.clock, leaseMs: rt.leaseMs, maxClockSkewMs: rt.maxClockSkewMs });
+        const result = done.evidence.result;
+        gate = { actionId: done.action.id, result: result === "pass" ? "pass" : result === "fail" ? "fail" : "held" };
+      }
+    }
+    return { kind: "package", produceLock: lockRevision === null ? null : { revision: lockRevision }, manifest: { revision: revision!.revision, digest: revision!.digest }, handoff: { digest: archive.digest, bytes: archive.bytes, contentDigest: content.digest, contentBytes: content.bytes, name, tracks: timeline.tracks.children.length, clips: (picture ? items.length : 0) + 1, media: verified.mediaCount }, gate };
+  } finally { await rm(dir, { recursive: true, force: true }); }
+}

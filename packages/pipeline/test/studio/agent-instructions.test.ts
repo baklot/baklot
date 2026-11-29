@@ -92,6 +92,7 @@ describe("agent instructions and tasks", () => {
       expected.push(`${id}:read:${task.reads[0]!.role}`);
     }
     expected.push("script-review:make");
+    expected.push("destinations:make", "destinations:revise", "master-spec:make");
     expected.push("continuity:revise", "sound-edit:revise", "cut-review:revise");
     // The production's audio stages ship their agents with their stage pages: a revise that answers a Send back, and the read of each stage's reel.
     for (const [id, role] of [["voice", "voice-director"], ["score", "music"], ["sound", "sound-reviewer"]] as const) expected.push(`${id}:revise`, `${id}:read:${role}`);

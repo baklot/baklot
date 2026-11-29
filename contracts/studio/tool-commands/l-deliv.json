@@ -1,0 +1,530 @@
+{
+  "schemaVersion": 1,
+  "lane": "l-deliv",
+  "commands": [
+    {
+      "tool": "ffmpeg",
+      "id": "master-picture",
+      "argv": [
+        "ffmpeg",
+        "-v",
+        "error",
+        "-xerror",
+        "-nostdin",
+        "-y",
+        "-i",
+        {
+          "param": "input"
+        },
+        "-map",
+        "0:v:0",
+        "-map",
+        "0:a:0",
+        "-vf",
+        {
+          "param": "picture-filter"
+        },
+        "-fps_mode",
+        "passthrough",
+        "-c:v",
+        "libx264",
+        "-preset",
+        "slow",
+        "-crf",
+        "16",
+        "-profile:v",
+        "high",
+        "-pix_fmt",
+        "yuv420p",
+        "-colorspace",
+        "bt709",
+        "-color_primaries",
+        "bt709",
+        "-color_trc",
+        "bt709",
+        "-x264-params",
+        "open-gop=0",
+        "-c:a",
+        "aac",
+        "-b:a",
+        "320k",
+        "-ar",
+        "48000",
+        "-ac",
+        "2",
+        "-af",
+        {
+          "param": "gain-filter"
+        },
+        "-map_metadata",
+        "-1",
+        "-map_chapters",
+        "-1",
+        "-fflags",
+        "+bitexact",
+        "-flags:v",
+        "+bitexact",
+        "-flags:a",
+        "+bitexact",
+        "-movflags",
+        "+faststart",
+        "-f",
+        "mp4",
+        {
+          "param": "output"
+        }
+      ],
+      "params": {
+        "input": {
+          "kind": "input",
+          "pattern": null,
+          "min": null,
+          "max": null
+        },
+        "picture-filter": {
+          "kind": "filter",
+          "pattern": "^scale=[0-9]+:[0-9]+:flags=lanczos,format=yuv420p$",
+          "min": null,
+          "max": null
+        },
+        "gain-filter": {
+          "kind": "filter",
+          "pattern": "^volume=-?[0-9]+(?:\\.[0-9]+)?dB$",
+          "min": null,
+          "max": null
+        },
+        "output": {
+          "kind": "output",
+          "pattern": null,
+          "min": null,
+          "max": null
+        }
+      },
+      "does": "Runs the fixed master-picture operation.",
+      "timeoutMs": 1800000
+    },
+    {
+      "tool": "ffmpeg",
+      "id": "master-picture-video-copy",
+      "argv": [
+        "ffmpeg",
+        "-v",
+        "error",
+        "-xerror",
+        "-nostdin",
+        "-y",
+        "-i",
+        {
+          "param": "input"
+        },
+        "-map",
+        "0:v:0",
+        "-map",
+        "0:a:0",
+        "-fps_mode",
+        "passthrough",
+        "-c:v",
+        "copy",
+        "-c:a",
+        "aac",
+        "-b:a",
+        "320k",
+        "-ar",
+        "48000",
+        "-ac",
+        "2",
+        "-af",
+        {
+          "param": "gain-filter"
+        },
+        "-map_metadata",
+        "-1",
+        "-map_chapters",
+        "-1",
+        "-fflags",
+        "+bitexact",
+        "-flags:v",
+        "+bitexact",
+        "-flags:a",
+        "+bitexact",
+        "-movflags",
+        "+faststart",
+        "-f",
+        "mp4",
+        {
+          "param": "output"
+        }
+      ],
+      "params": {
+        "input": {
+          "kind": "input",
+          "pattern": null,
+          "min": null,
+          "max": null
+        },
+        "gain-filter": {
+          "kind": "filter",
+          "pattern": "^volume=-?[0-9]+(?:\\.[0-9]+)?dB$",
+          "min": null,
+          "max": null
+        },
+        "output": {
+          "kind": "output",
+          "pattern": null,
+          "min": null,
+          "max": null
+        }
+      },
+      "does": "Runs the fixed master-picture-video-copy operation.",
+      "timeoutMs": 1800000
+    },
+    {
+      "tool": "ffmpeg",
+      "id": "master-picture-copy",
+      "argv": [
+        "ffmpeg",
+        "-v",
+        "error",
+        "-xerror",
+        "-nostdin",
+        "-y",
+        "-i",
+        {
+          "param": "input"
+        },
+        "-map",
+        "0:v:0",
+        "-map",
+        "0:a:0",
+        "-c",
+        "copy",
+        "-map_metadata",
+        "-1",
+        "-map_chapters",
+        "-1",
+        "-fflags",
+        "+bitexact",
+        "-movflags",
+        "+faststart",
+        "-f",
+        "mp4",
+        {
+          "param": "output"
+        }
+      ],
+      "params": {
+        "input": {
+          "kind": "input",
+          "pattern": null,
+          "min": null,
+          "max": null
+        },
+        "output": {
+          "kind": "output",
+          "pattern": null,
+          "min": null,
+          "max": null
+        }
+      },
+      "does": "Runs the fixed master-picture-copy operation.",
+      "timeoutMs": 1800000
+    },
+    {
+      "tool": "ffmpeg",
+      "id": "master-sound-aac",
+      "argv": [
+        "ffmpeg",
+        "-v",
+        "error",
+        "-xerror",
+        "-nostdin",
+        "-y",
+        "-i",
+        {
+          "param": "input"
+        },
+        "-map",
+        "0:a:0",
+        "-vn",
+        "-c:a",
+        "aac",
+        "-b:a",
+        "256k",
+        "-ar",
+        {
+          "param": "sample-rate"
+        },
+        "-ac",
+        {
+          "param": "channels"
+        },
+        "-af",
+        {
+          "param": "gain-filter"
+        },
+        "-map_metadata",
+        "-1",
+        "-fflags",
+        "+bitexact",
+        "-movflags",
+        "+faststart",
+        "-f",
+        "ipod",
+        {
+          "param": "output"
+        }
+      ],
+      "params": {
+        "input": {
+          "kind": "input",
+          "pattern": null,
+          "min": null,
+          "max": null
+        },
+        "sample-rate": {
+          "kind": "number",
+          "pattern": "^[0-9]+$",
+          "min": 1,
+          "max": 192000
+        },
+        "channels": {
+          "kind": "number",
+          "pattern": "^[0-9]+$",
+          "min": 1,
+          "max": 8
+        },
+        "gain-filter": {
+          "kind": "filter",
+          "pattern": "^volume=-?[0-9]+(?:\\.[0-9]+)?dB$",
+          "min": null,
+          "max": null
+        },
+        "output": {
+          "kind": "output",
+          "pattern": null,
+          "min": null,
+          "max": null
+        }
+      },
+      "does": "Runs the fixed master-sound-aac operation.",
+      "timeoutMs": 1800000
+    },
+    {
+      "tool": "ffmpeg",
+      "id": "master-sound-mp3",
+      "argv": [
+        "ffmpeg",
+        "-v",
+        "error",
+        "-xerror",
+        "-nostdin",
+        "-y",
+        "-i",
+        {
+          "param": "input"
+        },
+        "-map",
+        "0:a:0",
+        "-vn",
+        "-c:a",
+        "libmp3lame",
+        "-b:a",
+        "192k",
+        "-ar",
+        {
+          "param": "sample-rate"
+        },
+        "-ac",
+        {
+          "param": "channels"
+        },
+        "-af",
+        {
+          "param": "gain-filter"
+        },
+        "-map_metadata",
+        "-1",
+        "-fflags",
+        "+bitexact",
+        "-id3v2_version",
+        "3",
+        "-write_xing",
+        "1",
+        "-f",
+        "mp3",
+        {
+          "param": "output"
+        }
+      ],
+      "params": {
+        "input": {
+          "kind": "input",
+          "pattern": null,
+          "min": null,
+          "max": null
+        },
+        "sample-rate": {
+          "kind": "number",
+          "pattern": "^[0-9]+$",
+          "min": 1,
+          "max": 192000
+        },
+        "channels": {
+          "kind": "number",
+          "pattern": "^[0-9]+$",
+          "min": 1,
+          "max": 8
+        },
+        "gain-filter": {
+          "kind": "filter",
+          "pattern": "^volume=-?[0-9]+(?:\\.[0-9]+)?dB$",
+          "min": null,
+          "max": null
+        },
+        "output": {
+          "kind": "output",
+          "pattern": null,
+          "min": null,
+          "max": null
+        }
+      },
+      "does": "Runs the fixed master-sound-mp3 operation.",
+      "timeoutMs": 1800000
+    },
+    {
+      "tool": "ffmpeg",
+      "id": "master-sound-wav",
+      "argv": [
+        "ffmpeg",
+        "-v",
+        "error",
+        "-xerror",
+        "-nostdin",
+        "-y",
+        "-i",
+        {
+          "param": "input"
+        },
+        "-map",
+        "0:a:0",
+        "-vn",
+        "-c:a",
+        "pcm_s24le",
+        "-ar",
+        {
+          "param": "sample-rate"
+        },
+        "-ac",
+        {
+          "param": "channels"
+        },
+        "-af",
+        {
+          "param": "gain-filter"
+        },
+        "-map_metadata",
+        "-1",
+        "-fflags",
+        "+bitexact",
+        "-f",
+        "wav",
+        {
+          "param": "output"
+        }
+      ],
+      "params": {
+        "input": {
+          "kind": "input",
+          "pattern": null,
+          "min": null,
+          "max": null
+        },
+        "sample-rate": {
+          "kind": "number",
+          "pattern": "^[0-9]+$",
+          "min": 1,
+          "max": 192000
+        },
+        "channels": {
+          "kind": "number",
+          "pattern": "^[0-9]+$",
+          "min": 1,
+          "max": 8
+        },
+        "gain-filter": {
+          "kind": "filter",
+          "pattern": "^volume=-?[0-9]+(?:\\.[0-9]+)?dB$",
+          "min": null,
+          "max": null
+        },
+        "output": {
+          "kind": "output",
+          "pattern": null,
+          "min": null,
+          "max": null
+        }
+      },
+      "does": "Runs the fixed master-sound-wav operation.",
+      "timeoutMs": 1800000
+    },
+    {
+      "tool": "ffmpeg",
+      "id": "loudness",
+      "argv": [
+        "ffmpeg",
+        "-nostdin",
+        "-v",
+        "info",
+        "-nostats",
+        "-i",
+        {
+          "param": "input"
+        },
+        "-map",
+        "0:a:0",
+        "-filter_complex",
+        "[0:a:0]ebur128=peak=true",
+        "-f",
+        "null",
+        "-"
+      ],
+      "params": {
+        "input": {
+          "kind": "input",
+          "pattern": null,
+          "min": null,
+          "max": null
+        }
+      },
+      "does": "Runs the fixed loudness operation.",
+      "timeoutMs": 1800000
+    },
+    {
+      "tool": "ffprobe",
+      "id": "master-facts",
+      "argv": [
+        "ffprobe",
+        "-v",
+        "error",
+        "-count_frames",
+        "-show_streams",
+        "-show_format",
+        "-of",
+        "json",
+        {
+          "param": "input"
+        }
+      ],
+      "params": {
+        "input": {
+          "kind": "input",
+          "pattern": null,
+          "min": null,
+          "max": null
+        }
+      },
+      "does": "Runs the fixed master-facts operation.",
+      "timeoutMs": 1800000
+    }
+  ]
+}
