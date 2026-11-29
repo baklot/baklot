@@ -61,7 +61,7 @@ export async function runStudioRenderJob(
     outcome.tool.id !== command.tool || outcome.tool.version !== registry.byId[command.tool]?.version) throw new Error("the render outcome does not match the command");
   const actualNames = outcome.outputs.map(output => output.name).sort();
   if (JSON.stringify(actualNames) !== JSON.stringify(expectedNames) || new Set(actualNames).size !== actualNames.length ||
-    outcome.outputs.some(output => output.mediaType !== (output.name.endsWith(".mp4") ? "video/mp4" : output.name.endsWith(".m4a") ? "audio/mp4" : null))) {
+    outcome.outputs.some(output => output.mediaType !== (output.name.endsWith(".mp4") ? "video/mp4" : output.name.endsWith(".m4a") ? "audio/mp4" : output.name.endsWith(".png") ? "image/png" : null))) {
     throw new Error("the render outputs do not match the command");
   }
   if (outcome.argv.length !== template.length || template.some((part, index) => {

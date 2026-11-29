@@ -42,6 +42,7 @@ import { STUDIO_AUDIO_STAGES, studioAudioUnitsOf, type StudioAudioStage } from "
 import { readStudioLipSyncNeeds, stepStudioLipSync } from "./production-lipsync.ts";
 import { readStudioRequestedUnits, readStudioTakeAsks, studioAudioReviseUnits, studioSteeringLines, type StudioRevisedUnit } from "./production-revise.ts";
 import { makeStudioTransformTake, type StudioEscalationTransform } from "./production-transforms.ts";
+import { extractStudioPassageStill, passageStillSource, STUDIO_PASSAGE_STILL_WAITS, type StudioPassageStillMade, type StudioPassageStillSource } from "./joins/passage-stills.ts";
 import { STUDIO_GATE_RELEASE } from "./release-data.ts";
 import { readStudioWorkFence, StudioWorkStopped } from "./resume-hold.ts";
 import { openStudioRound, StudioRoundRefused } from "./rounds.ts";
@@ -64,6 +65,8 @@ export interface StudioProductionDeps {
   readonly transform?: StudioEscalationTransform;
   /** What makes a stage's reel, its review copy and the source ledger. The default runs the render commands in this process. */
   readonly reels?: StudioProductionReels;
+  /** Cuts the still of a later segment of a stitched passage from the previous segment's accepted take. The default runs the declared worker command. */
+  readonly passageStill?: (rt: StudioRuntime, address: StudioAddress, shotId: string, expectedEpoch: string | null) => Promise<StudioPassageStillMade>;
 }
 
 /** The three things step 8 asks of the render worker, apart so a test can stand in for the worker. */
@@ -475,9 +478,40 @@ async function stepStills(ctx: Context, read: StudioProductionRead): Promise<boo
   if (!await inputsAccepted(ctx, read, "sources")) return false;
   for (const item of read.shots) {
     if (!stillDue(ctx, read, item) || await retryBlocked(ctx, read, item.shot.id, "still")) continue;
+    // A later segment of a stitched passage starts on the last frame of the segment before it: that frame is cut, not generated, and costs nothing.
+    const source = passageStillSource(read.view.state, item.shot.id);
+    if (source !== null) {
+      if (await cutPassageStill(ctx, item.shot.id, source)) return true;
+      continue;
+    }
     if (await enqueue(ctx, read, item.shot.id, "shot-still", stillRepairSteering(item))) return true;
   }
   return false;
+}
+
+/** Cuts a stitched segment's still from the previous accepted take. A still that waits, or that was already cut from this take, says so and writes nothing. */
+async function cutPassageStill(ctx: Context, shotId: string, source: StudioPassageStillSource): Promise<boolean> {
+  const unit = shotUnit(shotId).id;
+  if ("unavailable" in source) {
+    hold(ctx, unit, "not_started", STUDIO_PASSAGE_STILL_WAITS);
+    return false;
+  }
+  try {
+    const made = await (ctx.deps.passageStill ?? extractStudioPassageStill)(ctx.rt, ctx.address, shotId, ctx.epoch);
+    if (made.kind === "current") {
+      // The still is that frame already: a person who does not want it changes the take it comes from, and a new accepted take makes a new still.
+      hold(ctx, unit, "decision_required", `${shotId} starts on the last frame of the accepted take of ${source.fromShotId}. Change that take to change this still.`);
+      return false;
+    }
+    ctx.result.opened.push(`passage-still:${shotId}`);
+    return true;
+  } catch (error) {
+    if (error instanceof StateConflict || error instanceof StudioControllerRefused) {
+      hold(ctx, unit, "not_started", error.message);
+      return false;
+    }
+    throw error;
+  }
 }
 
 /** Enqueues one generation under the authority that covers its step. A shot whose enqueue the engine refuses is left for a later act and the next shot is tried. */

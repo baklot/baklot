@@ -201,6 +201,10 @@ const MEDIA_INPUTS: Readonly<Record<string, {
     argv: [...PRODUCTION_BASE, "-protocol_whitelist", "file,pipe", "-i", param("input"), ...PRODUCTION_PICTURE],
     mediaTypes: REVIEW_VIDEO, filter: "graph",
   },
+  "ffmpeg/passage-still": {
+    argv: ["ffmpeg", "-nostdin", "-v", "error", "-xerror", "-protocol_whitelist", "file,pipe", "-i", param("input"), "-vf", param("frame"), "-frames:v", "1", "-an", "-update", "1", "-y", param("output")],
+    mediaTypes: REVIEW_VIDEO, filter: "frame",
+  },
 };
 /** Reject declarations whose dynamic positions have no reviewed tool grammar. */
 export function validateStudioCommandSafety(command: StudioToolCommand): void {

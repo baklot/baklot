@@ -4,10 +4,14 @@ import type { StudioAddress } from "../../../src/hosted/studio/controller-core.t
 import { upgradeStudioCutPolicy } from "../../../src/hosted/studio/production-policy.ts";
 import { openStudioTakeRound, readStudioWorkflow } from "../../../src/hosted/studio/controller.ts";
 import { MemoryStateDatabase } from "../../../src/hosted/memory-state.ts";
+import { extractStudioPassageStill } from "../../../src/hosted/studio/joins/passage-stills.ts";
 import { readStudioProductionRead } from "../../../src/hosted/studio/production-read.ts";
-import { ADDRESS, APPROVER, FLOW_TAKE_FRAMES, OPTIONS, RoutedTransport, clock, decide, lockIntent, opening, runtimeOf } from "./produce-flow.ts";
+import { passageClip } from "../../../../bridge/test/fixtures/passage-clip.ts";
+import { ADDRESS, APPROVER, FLOW_TAKE_FRAMES, OPTIONS, OWNER, RecordingTakeTransport, RoutedTransport, clock, decide, lockIntent, opening, runtimeOf } from "./produce-flow.ts";
+import { localRenderTools } from "./local-render-tools.ts";
 import { spend } from "./l-prod-spend-setup.ts";
-import { DEPS, acceptStage, driveStudioProduction, makeAll, studioRuntime, variedStills, type World } from "./l-prod-world.ts";
+import { DEPS, acceptStage, addressOf, driveStudioProduction, makeAll, studioRuntime, variedStills, type World } from "./l-prod-world.ts";
+import type { StudioProductionDeps } from "../../../src/hosted/studio/production-work.ts";
 import { f3Documents, seedF3 } from "./produce-production.ts";
 
 /**
@@ -51,22 +55,36 @@ export async function seedJoinsProduction(db: StateDatabase, ownerAccountId?: st
   return seeded.release;
 }
 
+/**
+ * A world over a production already seeded and locked in `db` (a lane's, under its own account, or F3's): the driver runs the real
+ * `extractStudioPassageStill` with the worker's own executor and real ffmpeg, and every take is a real clip, so a stitched passage's
+ * still is cut from the last frame of a take and is not generated.
+ */
+export function joinsWorldOver(db: StateDatabase, release: StudioGateRelease, address: StudioAddress): World {
+  const clip = passageClip();
+  const takes = new RecordingTakeTransport({ SH01: clip, SH02: clip, SH03: clip, SH04: clip });
+  const runtime = runtimeOf(release, spend, new RoutedTransport(spend, variedStills(), takes), address.accountId);
+  const render = localRenderTools(db, runtime.artifacts);
+  return { db, release, address, rt: { ...studioRuntime(db, release), tools: render.tools, media: render.media }, runtime };
+}
+
 /** The joins production on a fresh database, review by a person, intent locked: the world the driver runs in. */
 export async function joinsWorld(): Promise<World> {
   const db = new MemoryStateDatabase();
   const release = await seedJoinsProduction(db, undefined, ADDRESS, "human");
   await lockIntent(db, release);
-  return { db, release, rt: studioRuntime(db, release), runtime: runtimeOf(release, spend, new RoutedTransport(spend, variedStills())) };
+  return joinsWorldOver(db, release, ADDRESS);
 }
+
 
 /** Status of each produce unit, by unit id. */
 export async function joinsUnitStatuses(w: World): Promise<Readonly<Record<string, string>>> {
-  const view = await readStudioWorkflow(w.db, ADDRESS, { release: w.release });
+  const view = await readStudioWorkflow(w.db, addressOf(w), { release: w.release });
   return Object.fromEntries(view.graph!.stations.find((station) => station.id === "produce")!.units.map((unit) => [unit.id, unit.status]));
 }
 
 async function newestRound(w: World): Promise<{ readonly stage: string; readonly version: number; readonly ids: readonly string[] } | null> {
-  const read = await readStudioProductionRead(w.rt, ADDRESS, { release: w.release, agentGrants: [] });
+  const read = await readStudioProductionRead(w.rt, addressOf(w), { release: w.release, agentGrants: [] });
   const newest = read.view.review.versions.at(-1);
   if (newest === undefined || newest.version.round === undefined) return null;
   return { stage: newest.version.stage, version: newest.version.version, ids: newest.version.round.items.map((item: { readonly shotId: string }) => item.shotId) };
@@ -74,37 +92,45 @@ async function newestRound(w: World): Promise<{ readonly stage: string; readonly
 
 /**
  * Runs the real driver, and a person's calls at the engine, until the stitched passage P1 is passed (or the turns run out): the stills
- * of the shots that can be made, their round, the takes, their round, then SH04's still from SH03's accepted take, its round and its take.
- * Returns what the driver made, in order, as `artifact:shot`.
+ * of the shots that can be made, their round, the takes, their round, then SH04's still cut from SH03's accepted take, its round and its
+ * take. Returns what the driver made, in order, as `artifact:shot`; the still it cut is `passage-still:SH04`. `owner` is the person who
+ * opens the rounds (the production's owner, for a world over a lane's own production).
  */
-export async function driveJoinsToPassage(w: World): Promise<readonly string[]> {
-  await acceptStage(w.db, "references");
-  await acceptStage(w.db, "shot-plan");
+export async function driveJoinsToPassage(w: World, owner = OWNER, passageStill?: NonNullable<StudioProductionDeps["passageStill"]>): Promise<readonly string[]> {
+  const address = addressOf(w);
+  await acceptStage(w.db, "references", undefined, address, owner);
+  await acceptStage(w.db, "shot-plan", undefined, address, owner);
   const made: string[] = [];
   const decided = new Set<string>();
+  const deps: StudioProductionDeps = { ...DEPS, passageStill: passageStill ?? (async (...args) => {
+    const cut = await extractStudioPassageStill(...args);
+    if (cut.kind === "made") made.push(`passage-still:${args[2]}`);
+    return cut;
+  }) };
   for (let turn = 0; turn < 10; turn++) {
-    made.push(...(await makeAll(w, DEPS)).map((payload) => `${payload.artifact}:${payload.shotId}`));
+    const payloads = (await makeAll(w, deps)).map((payload) => `${payload.artifact}:${payload.shotId}`);
+    made.push(...payloads);
     let current = await newestRound(w);
     if (current !== null && current.stage === "still" && !decided.has(`still:${current.version}`)) {
       decided.add(`still:${current.version}`);
-      await decide(w.db, w.release, APPROVER, current.version, { vector: current.ids.map((shotId) => ({ shotId, decision: "approve" as const })) });
+      await decide(w.db, w.release, APPROVER, current.version, { vector: current.ids.map((shotId) => ({ shotId, decision: "approve" as const })) }, address);
       continue;
     }
     if (current === null || current.stage !== "take") {
       const takes = made.filter((entry) => entry.startsWith("take:")).map((entry) => entry.slice(5)).filter((shotId) => !decided.has(`take:${shotId}`));
       if (takes.length > 0) {
-        await acceptStage(w.db, "takes", w.release);
-        await openStudioTakeRound(w.db, ADDRESS, { ...opening(w.release), shotIds: takes }, OPTIONS);
+        await acceptStage(w.db, "takes", w.release, address, owner);
+        await openStudioTakeRound(w.db, address, { ...opening(w.release, owner), shotIds: takes }, OPTIONS);
         current = await newestRound(w);
       }
     }
     if (current !== null && current.stage === "take" && !decided.has(`take-round:${current.version}`)) {
       decided.add(`take-round:${current.version}`);
       for (const shotId of current.ids) decided.add(`take:${shotId}`);
-      await decide(w.db, w.release, APPROVER, current.version, { vector: current.ids.map((shotId) => ({ shotId, decision: "approve" as const })) });
+      await decide(w.db, w.release, APPROVER, current.version, { vector: current.ids.map((shotId) => ({ shotId, decision: "approve" as const })) }, address);
       continue;
     }
-    await driveStudioProduction(w, DEPS);
+    await driveStudioProduction(w, deps);
     if ((await joinsUnitStatuses(w))["passage/P1"] === "passed") break;
   }
   return made;

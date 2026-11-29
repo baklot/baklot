@@ -211,7 +211,7 @@ function runHasUnit(run: StudioRunValue, unitId: string): boolean {
 }
 
 /** The attempt number of a new attempt: one past every counted attempt and every stored revision of the kind (L19). */
-function nextAttemptNumber(state: StudioBindingState, run: StudioRunValue, kind: "still" | "take", shotId: string): number {
+export function nextAttemptNumber(state: StudioBindingState, run: Pick<StudioRunValue, "attempts"> | null, kind: "still" | "take", shotId: string): number {
  const unitId = shotUnit(shotId).id;
  const prefix = kind === "still" ? `shot-still/${shotId}/` : `take/${shotId}/`;
  let highest = 0;
@@ -221,7 +221,7 @@ function nextAttemptNumber(state: StudioBindingState, run: StudioRunValue, kind:
   if (/^[1-9][0-9]*$/.test(n)) highest = Math.max(highest, Number(n));
  }
  // A not_submitted attempt never counted, so its number is reused: the re-admission advances the ordinal instead (R3).
- for (const attempt of run.attempts ?? []) {
+ for (const attempt of run?.attempts ?? []) {
   if (attempt.unitId === unitId && attempt.kind === kind && attempt.outcome !== "not_submitted" && attempt.outcome !== "held") highest = Math.max(highest, attempt.n);
  }
  return highest + 1;
