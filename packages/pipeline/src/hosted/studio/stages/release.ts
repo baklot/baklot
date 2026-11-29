@@ -1,9 +1,12 @@
-import { studioDigest } from "../contract.ts";
+import { studioDigest, studioSubjectKey } from "../contract.ts";
+import type { StudioProductionView } from "../controller.ts";
 import { nowOf } from "../controller-core.ts";
 import { releaseDecision } from "../delivery/release.ts";
 import { readStudioRightsHold } from "../production-rights.ts";
 import { studioRightsHoldDetail } from "../rights-ledger.ts";
-import { readStudioProductionFrame, studioNothingMade, type StageId, type StudioStageMeasurement } from "../stage-view.ts";
+import { studioDecisionBinding } from "../graph.ts";
+import { HUMAN_CURRENCY_KEYS } from "../review.ts";
+import { readStudioProductionFrame, studioNothingMade, type StageId, type StudioStageMeasurement, type StudioStageStatus } from "../stage-view.ts";
 import type { StudioStageContext, StudioStageDetails, StudioStageModule } from "./generic.ts";
 
 /** The four stages Release depends on, in the order the page lists them, with the words the page prints for each. */
@@ -52,8 +55,24 @@ async function details(ctx: StudioStageContext): Promise<StudioStageDetails> {
  return { tools: [gate, rights], files: [], delivery: null };
 }
 
+/**
+ * A release made earlier whose binding no longer holds reads Out of date: a new master or manifest voided it, and the page says
+ * so instead of offering a first release. Nothing is deleted. A release still in force, or none ever made, answers null.
+ */
+async function status(ctx: { readonly production: StudioProductionView }): Promise<StudioStageStatus | null> {
+ const { review, state } = ctx.production;
+ if (review.head === null) return null;
+ const key = studioSubjectKey("package", { kind: "production" });
+ const approvals = review.versions.flatMap((record) => record.decisions).filter((decision) => decision.stage === "package" && decision.decision === "approve" && studioSubjectKey(decision.stage, decision.subject) === key);
+ if (approvals.length === 0) return null;
+ const live = studioDecisionBinding(state, "package", { kind: "production" });
+ const inForce = live.ok && approvals.some((decision) => review.head!.current[key] === decision.version && HUMAN_CURRENCY_KEYS.every((digest) => live.binding[digest] === decision.digests[digest]));
+ return inForce ? null : { stamp: "stale", word: "Out of date", line: "", links: [], engine: null };
+}
+
 export const stage: StudioStageModule = {
- decision: releaseDecision,
+ get decision() { return releaseDecision; },
+ status,
  details,
  async made(ctx) {
   if (ctx.artifacts.length === 0 || ctx.primary === null) return studioNothingMade();

@@ -5,11 +5,15 @@ import { validateStudioPointer, type StudioPointer } from "../../../../core/src/
 import { hostedProductionPath, StateConflict, type StateDatabase, type StateTransaction } from "../production-state.ts";
 import { canonicalStateJson, StateValueIntegrityError } from "../state-values.ts";
 import { loadStudioArtifacts } from "./artifact-store.ts";
-import { studioReviewDecisionPath, studioReviewHeadPath, studioSubjectKey, type StudioArtifactIndex } from "./contract.ts";
+import { studioArtifactIndexPath, studioArtifactPointerPath, studioReviewDecisionPath, studioReviewHeadPath, studioSubjectKey, type StudioArtifactIndex, type StudioArtifactSnapshot } from "./contract.ts";
+import { buildStudioBindingState } from "./binding-state.ts";
+import { studioDecisionBinding } from "./graph.ts";
+import { readStudioPolicy } from "./production.ts";
+import { HUMAN_CURRENCY_KEYS } from "./review.ts";
 import type { StudioAddress } from "./controller-core.ts";
 import { effectiveStudioArtifacts, loadStudioLayers, type StudioLayerSnapshot } from "./effective.ts";
 import { sharedLayerTypes, studioLayerArtifactIndexPath as sharedLayerIndexPath, studioLayerArtifactPointerPath as sharedLayerPointerPath, type StudioLayer } from "./scope-store.ts";
-import { STUDIO_REVIEW_HEAD_FORMAT } from "./kind.ts";
+import { STUDIO_ARTIFACT_INDEX_FORMAT, STUDIO_REVIEW_HEAD_FORMAT } from "./kind.ts";
 import { readStudioReviewVersion, type StudioReviewHead } from "./review-records.ts";
 import { studioProjectsPath } from "./projects.ts";
 
@@ -103,6 +107,31 @@ export async function readCurrentStudioSharedFreeze(db: StateDatabase, address: 
       if (!decision.valid || decision.value.id !== id || decision.value.version !== versionNumber || decision.value.stage !== "package" || decision.value.subject.kind !== "production") throw new StateValueIntegrityError("invalid package review decision");
       if (latest === null || decision.value.committedSequence > latest.committedSequence) latest = decision.value;
     }
-    return latest?.id === checked.value.decisionId && latest.decision === "approve" ? checked.value : null;
+    if (latest?.id !== checked.value.decisionId || latest.decision !== "approve") return null;
+    // Package decisions bind only production-owned manifests and masters. Read them in this
+    // transaction, without loading effective layers, which would recurse through this freeze.
+    const snapshot: StateDatabase = {
+      get: reader.get.bind(reader),
+      transaction: (body) => body(reader),
+      listActions: db.listActions.bind(db),
+    };
+    const policy = await readStudioPolicy(snapshot, address);
+    const artifacts: StudioArtifactSnapshot[] = [];
+    for (const type of ["delivery-manifest", "master"] as const) {
+      const index = await reader.get<StudioArtifactIndex>(studioArtifactIndexPath(address.accountId, address.productionId, type));
+      if (index === null) continue;
+      if (index.format !== STUDIO_ARTIFACT_INDEX_FORMAT || index.type !== type) throw new StateValueIntegrityError("invalid artifact index");
+      for (const [artifactId, entry] of Object.entries(index.entries)) {
+        const pointer = await reader.get<StudioPointer>(studioArtifactPointerPath(address.accountId, address.productionId, artifactId));
+        if (pointer === null || !validateStudioPointer(pointer).valid || pointer.type !== type
+          || pointer.artifactId !== artifactId || pointer.revision !== entry.revision || pointer.digest !== entry.digest) {
+          throw new StateValueIntegrityError("artifact index is out of step with its pointer");
+        }
+        artifacts.push({ artifactId, type, revision: entry.revision, digest: entry.digest, content: null, inputDigest: null });
+      }
+    }
+    const state = buildStudioBindingState({ productionId: address.productionId, artifacts, policy });
+    const binding = studioDecisionBinding(state, "package", { kind: "production" });
+    return binding.ok && HUMAN_CURRENCY_KEYS.every((key) => binding.binding[key] === latest!.digests[key]) ? checked.value : null;
   });
 }

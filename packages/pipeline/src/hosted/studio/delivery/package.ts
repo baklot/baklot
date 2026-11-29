@@ -12,14 +12,17 @@ import { validateBrief } from "../../../../../core/src/studio/documents/brief.ts
 import { serializeOtio } from "../../../../../assembly/src/otio/convert.ts";
 import { verifyTimelineArchive } from "../../../../../assembly/src/otio/archive.ts";
 import { createProgramTimelineArchive } from "../../../../../assembly/src/program/archive.ts";
-import { hostedProductionPath, ProductionRepository, type Json, type Production } from "../../production-state.ts";
+import { hostedActionPath, hostedProductionPath, ProductionRepository, StateConflict, type Action, type Json, type Production } from "../../production-state.ts";
 import { readStudioArtifact, writeStudioArtifact } from "../artifact-store.ts";
 import { loadHistory } from "../../state-history.ts";
-import { DELIVER_UNIT, studioArtifactPointerPath, studioDigest, studioProductionScope, type StudioArtifactSnapshot, type StudioRuntime } from "../contract.ts";
-import { assertStudioArtifactDerivable, enqueueStudioGateAction } from "../controller.ts";
+import { DELIVER_UNIT, studioArtifactPointerPath, studioDigest, studioProductionScope, type StudioArtifactSnapshot, type StudioBindingState, type StudioRuntime } from "../contract.ts";
+import { assertStudioArtifactDerivable, enqueueStudioGateAction, type StudioGateEnqueued } from "../controller.ts";
 import type { StudioAddress } from "../controller-core.ts";
 import { graphStateOf } from "../evaluation.ts";
-import { studioArtifactCurrency } from "../graph.ts";
+import { studioArtifactCurrency, studioEvidenceNodes, studioGateBinding } from "../graph.ts";
+import { hostedActionId } from "../../controller.ts";
+import { studioInstrumentCost } from "../control-standing.ts";
+import { STUDIO_INSTRUMENTS } from "../instruments/index.ts";
 import { studioProduceLockCurrent } from "../lock.ts";
 import { runStudioGate } from "../loop.ts";
 import { STUDIO_GATE_RELEASE } from "../release-data.ts";
@@ -34,6 +37,26 @@ import { readLatestStudioDeliveryWork, StudioDeliveryFailure, StudioDeliverySupe
 
 const ref = (a: StudioArtifactSnapshot): ArtifactRef => ({ artifactId: a.artifactId, revision: a.revision, digest: a.digest });
 const stages = ["cut", "continuity", "sound-edit", "cut-review", "picture", "mix", "titles-captions", "qc"] as const satisfies readonly CreativeStation[];
+/** The manifest without the name its handoff carries. */
+function withoutHandoffName(manifest: { readonly handoff: { readonly name: string } }): string {
+  const { name: _name, ...handoff } = manifest.handoff;
+  return studioDigest({ ...manifest, handoff });
+}
+/** The package gate's action id, derived as controller.ts derives it for this binding. Null when the gate is not admitted on this state. */
+function packageGateActionId(rt: StudioRuntime, address: StudioAddress, state: StudioBindingState): string | null {
+  const release = rt.release ?? STUDIO_GATE_RELEASE;
+  const nodes = studioEvidenceNodes(state).filter((node) => node.unitKind === DELIVER_UNIT.kind && node.gate === "package" && node.authority === "instrument");
+  const group = nodes.length === 0 ? undefined : { cost: "free" as const, instruments: nodes.filter((node) => studioInstrumentCost({ node, state, unit: DELIVER_UNIT, release, registry: STUDIO_INSTRUMENTS }) === "free").map((node) => node.instrument) };
+  const bound = studioGateBinding(state, DELIVER_UNIT, "package", "instrument", group);
+  return bound.ok ? hostedActionId(address.productionId, `gate/${DELIVER_UNIT.id}/package/instrument`, studioDigest(bound.binding)) : null;
+}
+/** A settled package gate: its outcome when it succeeded, null while it is pending or running (it wakes the work when it finishes). */
+function settledGate(action: Action): PackageOutputs["gate"] {
+  const outcome = action.result;
+  if (action.status !== "succeeded" || outcome === null || typeof outcome !== "object" || Array.isArray(outcome)) return null;
+  const result = outcome.result;
+  return result === "pass" || result === "fail" || result === "held" ? { actionId: action.id, result } : null;
+}
 
 async function packageInputs(rt: StudioRuntime, address: StudioAddress) {
   const release = rt.release ?? STUDIO_GATE_RELEASE;
@@ -64,6 +87,7 @@ async function packageInputs(rt: StudioRuntime, address: StudioAddress) {
 
 export async function studioPackageStart(rt: StudioRuntime, address: StudioAddress): Promise<{ inputDigest: string } | null> {
   const inputs = await packageInputs(rt, address);
+  // Race guard: packageInputs reads the same finishing and produce state, so this fires only when the produce lock moves between the two reads.
   if (!inputs || !await studioProduceLockCurrent(rt.db, address, inputs.view)) return null;
   const current = validateCurrentDeliveryManifest(inputs.state.artifacts.get("delivery-manifest")?.content);
   if (current.valid && studioArtifactCurrency(graphStateOf(inputs.state), "delivery-manifest").current &&
@@ -82,6 +106,7 @@ export async function runStudioPackageWork(rt: StudioRuntime, address: StudioAdd
   const input = await packageInputs(rt, address);
   if (!input || input.digest !== record.inputDigest) throw new StudioDeliverySuperseded();
   await lease.assertHeld();
+  // Race guard: packageInputs was read just above under the same fence, so this fires only when the produce lock moves between the reads.
   if (!await studioProduceLockCurrent(rt.db, address, input.view)) {
     const unit = input.view.evaluation?.graph.stations.find((station) => station.id === "produce")?.units.find((item) => item.status !== "passed");
     throw new StudioDeliveryFailure("produce_not_locked", `${unit?.id ?? "produce"} is ${unit?.status ?? "unlocked"}`);
@@ -142,6 +167,7 @@ export async function runStudioPackageWork(rt: StudioRuntime, address: StudioAdd
     ...cue,
     fromFrame: Math.round(cue.fromFrame * rate / model.fps), toFrame: Math.round(cue.toFrame * rate / model.fps)
   }));
+  if (cues.some((cue) => cue.fromFrame < 0 || cue.toFrame <= cue.fromFrame || cue.toFrame > duration)) throw new StudioDeliveryFailure("handoff_invalid", "a caption cue falls outside the program");
   const timeline = buildStudioHandoffTimeline({
     title: brief.value.title, production: address.productionId,
     editDecision: { revision: input.decision.revision, digest: input.decision.digest }, master: { ...chosen.master, deliverableId: chosen.deliverableId, mediaType: masterMedia.mediaType },
@@ -184,23 +210,39 @@ export async function runStudioPackageWork(rt: StudioRuntime, address: StudioAdd
     const manifest = { schemaVersion: 1, editDecision: { revision: input.decision.revision, digest: input.decision.digest }, handoff: { digest: archive.digest, byteCount: archive.bytes, contentDigest: content.digest, name, deliverableId: chosen.deliverableId }, outputs };
     const parsed = validateCurrentDeliveryManifest(manifest);
     if (!parsed.valid) throw new StudioDeliveryFailure("handoff_invalid", "the delivery manifest is invalid");
+    // A rerun over unchanged inputs names the same package: the handoff name carries the next revision, so the name is left out of the comparison.
+    const stored = current === null ? null : validateCurrentDeliveryManifest(current.content);
+    const unchanged = stored?.valid === true && studioDigest(withoutHandoffName(stored.value)) === studioDigest(withoutHandoffName(parsed.value));
     let revision = current?.revision;
-    if (!revision || revision.digest !== studioDigest(manifest)) revision = await writeStudioArtifact(rt.db, { ...address, artifactId: "delivery-manifest", type: "delivery-manifest", baseRevision: current?.revision.revision ?? null, content: manifest as Json, author: { kind: "system", component: "master" }, origin: "transform", inputs: refs.map(({ artifactId, revision, digest }) => ({ artifactId, revision, digest })), inputDigest: assertStudioArtifactDerivable(input.state, "delivery-manifest"), summary: `Packed ${input.outputs.length} ${input.outputs.length === 1 ? "master" : "masters"} and the handoff.` }, { clock: rt.clock, guard });
+    if (!unchanged && (!revision || revision.digest !== studioDigest(manifest))) revision = await writeStudioArtifact(rt.db, { ...address, artifactId: "delivery-manifest", type: "delivery-manifest", baseRevision: current?.revision.revision ?? null, content: manifest as Json, author: { kind: "system", component: "master" }, origin: "transform", inputs: refs.map(({ artifactId, revision, digest }) => ({ artifactId, revision, digest })), inputDigest: assertStudioArtifactDerivable(input.state, "delivery-manifest"), summary: `Packed ${input.outputs.length} ${input.outputs.length === 1 ? "master" : "masters"} and the handoff.` }, { ...(rt.clock ? { clock: rt.clock } : {}), guard });
     await lease.assertHeld();
     // Stage registration reaches delivery work, so defer this dependency until the manifest exists.
     const { stage } = await import("../stages/package.ts");
     const reviewSource = await stage.reviewSource?.(rt, address, revision!.revision, "package");
     if (reviewSource) await requestStudioReviewMedia({ ...rt, media: rt.media }, address, reviewSource, null, async (tx) => guard(tx));
-    const options = { release: rt.release ?? STUDIO_GATE_RELEASE, clock: rt.clock, maxClockSkewMs: rt.maxClockSkewMs };
-    const enqueued = await enqueueStudioGateAction(rt.db, address, { unit: DELIVER_UNIT, gate: "package", authority: "instrument" }, options);
-    let gate: PackageOutputs["gate"] = null;
-    if (rt.measure) {
-      const repository = new ProductionRepository(rt.db, address.accountId, { maxClockSkewMs: rt.maxClockSkewMs, clock: rt.clock });
-      const claim = await repository.claim(address.productionId, enqueued.action.id, enqueued.production.revision, "studio-delivery", randomUUID(), rt.leaseMs);
-      if (claim) {
-        const done = await runStudioGate(rt.db, address, claim, enqueued.production.revision, { isProven: rt.isProven, catalog: rt.catalog, measure: rt.measure, editJudge: rt.editJudge, release: options.release, clock: rt.clock, leaseMs: rt.leaseMs, maxClockSkewMs: rt.maxClockSkewMs });
-        const result = done.evidence.result;
-        gate = { actionId: done.action.id, result: result === "pass" ? "pass" : result === "fail" ? "fail" : "held" };
+    const options = { release: rt.release ?? STUDIO_GATE_RELEASE, ...(rt.clock ? { clock: rt.clock } : {}), maxClockSkewMs: rt.maxClockSkewMs };
+    // Idempotent: a rerun reuses the package gate action its binding already has, so a settled action is never enqueued again.
+    const gateId = packageGateActionId(rt, address, input.state);
+    const prior = gateId === null ? null : await rt.db.get<Action>(hostedActionPath(address.accountId, gateId));
+    let gate: PackageOutputs["gate"] = prior === null ? null : settledGate(prior);
+    if (prior === null) {
+      let enqueued: StudioGateEnqueued | null = null;
+      try {
+        enqueued = await enqueueStudioGateAction(rt.db, address, { unit: DELIVER_UNIT, gate: "package", authority: "instrument" }, options);
+      } catch (error) {
+        // A racing run enqueued the same binding first: reuse its action. Any other refusal is the caller's.
+        const raced = error instanceof StateConflict && gateId !== null ? await rt.db.get<Action>(hostedActionPath(address.accountId, gateId)) : null;
+        if (raced === null) throw error;
+        gate = settledGate(raced);
+      }
+      if (enqueued !== null && rt.measure) {
+        const repository = new ProductionRepository(rt.db, address.accountId, { maxClockSkewMs: rt.maxClockSkewMs, ...(rt.clock ? { clock: rt.clock } : {}) });
+        const claim = await repository.claim(address.productionId, enqueued.action.id, enqueued.production.revision, "studio-delivery", randomUUID(), rt.leaseMs);
+        if (claim) {
+          const done = await runStudioGate(rt.db, address, claim, enqueued.production.revision, { isProven: rt.isProven, catalog: rt.catalog, measure: rt.measure, editJudge: rt.editJudge, release: options.release, clock: rt.clock, leaseMs: rt.leaseMs, maxClockSkewMs: rt.maxClockSkewMs });
+          const result = done.evidence.result;
+          gate = { actionId: done.action.id, result: result === "pass" ? "pass" : result === "fail" ? "fail" : "held" };
+        }
       }
     }
     return { kind: "package", produceLock: lockRevision === null ? null : { revision: lockRevision }, manifest: { revision: revision!.revision, digest: revision!.digest }, handoff: { digest: archive.digest, bytes: archive.bytes, contentDigest: content.digest, contentBytes: content.bytes, name, tracks: timeline.tracks.children.length, clips: (picture ? items.length : 0) + 1, media: verified.mediaCount }, gate };

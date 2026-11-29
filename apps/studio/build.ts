@@ -73,7 +73,8 @@ export async function buildStudioBundle(options: { readonly outDir?: string } = 
   const checksStyleFiles = styleFiles.filter((file) => file.startsWith("90-l-g"));
   const editStyleFiles = styleFiles.filter((file) => file.startsWith("80-l-edit"));
   const workspaceStyleFiles = styleFiles.filter((file) => file.startsWith("85-l-workspace"));
-  const appStyleFiles = styleFiles.filter((file) => !sharedStyleFiles.includes(file) && !boardStyleFiles.includes(file) && !checksStyleFiles.includes(file) && !workspaceStyleFiles.includes(file) && !editStyleFiles.includes(file));
+  const delivStyleFiles = styleFiles.filter((file) => file.startsWith("85-l-deliv"));
+  const appStyleFiles = styleFiles.filter((file) => !sharedStyleFiles.includes(file) && !boardStyleFiles.includes(file) && !checksStyleFiles.includes(file) && !workspaceStyleFiles.includes(file) && !editStyleFiles.includes(file) && !delivStyleFiles.includes(file));
   const sharedStyles = new Uint8Array(await (await bundleStyles(stylesDir, sharedStyleFiles)).arrayBuffer());
   const sharedStyleName = `l-assets-${digest(sharedStyles).slice(7)}.css`;
   await Bun.write(path.join(outDir, sharedStyleName), sharedStyles);
@@ -89,6 +90,9 @@ export async function buildStudioBundle(options: { readonly outDir?: string } = 
   const workspaceStyles = new Uint8Array(await (await bundleStyles(stylesDir, workspaceStyleFiles)).arrayBuffer());
   const workspaceStyleName = `l-workspace-${digest(workspaceStyles).slice(7)}.css`;
   await Bun.write(path.join(outDir, workspaceStyleName), workspaceStyles);
+  const delivStyles = new Uint8Array(await (await bundleStyles(stylesDir, delivStyleFiles)).arrayBuffer());
+  const delivStyleName = `l-deliv-${digest(delivStyles).slice(7)}.css`;
+  await Bun.write(path.join(outDir, delivStyleName), delivStyles);
   await Bun.write(path.join(outDir, "app.css"), await bundleStyles(stylesDir, appStyleFiles));
 
   const built = await Bun.build({
@@ -103,7 +107,7 @@ export async function buildStudioBundle(options: { readonly outDir?: string } = 
     define: {
       STUDIO_SHARED_STYLESHEET_URL: JSON.stringify(`/${sharedStyleName}`), STUDIO_BOARD_STYLESHEET_URL: JSON.stringify(`/${boardStyleName}`),
       STUDIO_CHECKS_STYLESHEET_URL: JSON.stringify(`/${checksStyleName}`), STUDIO_WORKSPACE_STYLESHEET_URL: JSON.stringify(`/${workspaceStyleName}`),
-      STUDIO_EDIT_STYLESHEET_URL: JSON.stringify(`/${editStyleName}`),
+      STUDIO_EDIT_STYLESHEET_URL: JSON.stringify(`/${editStyleName}`), STUDIO_DELIV_STYLESHEET_URL: JSON.stringify(`/${delivStyleName}`),
     },
     naming: { entry: "app.js", chunk: "[name]-[hash].js" },
   });

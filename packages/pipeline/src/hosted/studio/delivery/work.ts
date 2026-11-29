@@ -67,16 +67,16 @@ function failureLine(failure: NonNullable<DeliveryWork["failure"]>): string {
     default: return failure.detail;
   }
 }
-export async function readStudioMasterWork(db: Reader, address: StudioAddress): Promise<StudioMasterWorkView> {
+export async function readStudioMasterWork(db: Reader, address: StudioAddress, timeZone: string): Promise<StudioMasterWorkView> {
   const work = await readLatestStudioDeliveryWork(db, address, "masters");
   if (!work || work.state === "superseded") return { state: "not_started", line: "The master is made once Color, Mix and Titles & captions are accepted after picture lock, and this stage is accepted." };
   if (work.state === "failed") return { state: "failed", line: `The master could not be made. ${work.failure ? failureLine(work.failure) : "The studio's media tool did not answer."}` };
   if (work.state === "finished") {
-    const date = new Date(work.finishedAt ?? work.updatedAt).toLocaleDateString("en-GB", { day: "numeric", month: "long", timeZone: "UTC" });
+    const date = new Date(work.finishedAt ?? work.updatedAt).toLocaleDateString("en-GB", { day: "numeric", month: "long", timeZone });
     const bytes = work.outputs?.kind === "masters" ? work.outputs.masters.reduce((sum, item) => sum + item.master.bytes, 0) : 0;
     return { state: "finished", line: `The master was made on ${date}: ${bytes.toLocaleString("en-US")} bytes.` };
   }
-  return { state: work.state, line: work.state === "queued" && Date.now() - Date.parse(work.updatedAt) > RESTART_MS ? "The studio could not start making the master. Make again starts it." : "The master is being made." };
+  return { state: work.state, line: work.state === "queued" && work.launchAccepted === false ? "The studio could not start making the master. Make again starts it." : "The master is being made." };
 }
 function actId(act: StudioDeliveryAct): string {
   switch (act.kind) {
@@ -108,7 +108,10 @@ export async function advanceStudioDeliveryWork(rt: StudioRuntime, address: Stud
       if (previous?.inputDigest === candidate.inputDigest) {
         if (previous.state === "queued" || previous.state === "running") {
           const restart = previous.state === "queued" ? now - Date.parse(previous.updatedAt) > RESTART_MS : !previous.lease || Date.parse(previous.lease.until) <= now;
-          if (restart) tx.set(recordPath(address, previous.workId), checked({ ...previous, updatedAt: stamp }));
+          if (restart) {
+            const { launchAccepted: _launchAccepted, ...pending } = previous;
+            tx.set(recordPath(address, previous.workId), checked({ ...pending, updatedAt: stamp }));
+          }
           return { id: previous.workId, start: restart, queued: false };
         }
         if (previous.state === "finished") return { id: previous.workId, start: false, queued: false };
@@ -126,7 +129,15 @@ export async function advanceStudioDeliveryWork(rt: StudioRuntime, address: Stud
       return { id, start: true, queued: true };
     });
     if (result.queued || result.start) queued.push(result.id);
-    if (result.start && rt.delivery) await rt.delivery.jobs.start({ ...address, workId: result.id });
+    if (result.start) {
+      const launchAccepted = rt.delivery ? await rt.delivery.jobs.start({ ...address, workId: result.id }) : false;
+      await rt.db.transaction(async (tx) => {
+        const current = await readRecord(tx, address, result.id);
+        if (current?.state === "queued" && current.updatedAt === stamp) {
+          tx.set(recordPath(address, result.id), checked({ ...current, launchAccepted }));
+        }
+      });
+    }
   }
   return queued;
 }

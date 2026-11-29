@@ -2,6 +2,7 @@ import { describe, expect, test } from "bun:test";
 import type { ArtifactType } from "../../../core/src/studio/common.ts";
 import type { StudioLayer } from "../../../core/src/studio/shared-freeze.ts";
 import type { StudioPointer, StudioRevision } from "../../../core/src/studio/revision.ts";
+import type { StudioReviewVersion } from "../../../core/src/studio/review.ts";
 import { MemoryStateDatabase } from "../../src/hosted/memory-state.ts";
 import { StateConflict, type Json, type StateDatabase, type StateTransaction } from "../../src/hosted/production-state.ts";
 import { publishJsonValue, StateValueIntegrityError } from "../../src/hosted/state-values.ts";
@@ -13,6 +14,7 @@ import { STUDIO_ARTIFACT_INDEX_FORMAT, STUDIO_REVIEW_HEAD_FORMAT, STUDIO_REVIEW_
 import { placeStudioProduction } from "../../src/hosted/studio/projects.ts";
 import { prepareStudioSharedFreeze, readCurrentStudioSharedFreeze, studioSharedFreezePath, writeStudioSharedFreeze } from "../../src/hosted/studio/shared-freeze.ts";
 import { seedLegacyStarter } from "./fixtures/legacy-starter.ts";
+import { approveReleaseFreeze } from "./fixtures/release-approval.ts";
 
 const accountId = "assets-account";
 const address = { accountId, productionId: "assets-production" };
@@ -52,10 +54,7 @@ async function placed(db: StateDatabase, kind: "series" | "campaign" = "series")
   return { kind: "project", projectId: result.projectId };
 }
 
-const binding = {
-  artifactDigest: studioDigest("artifact"), inputDigest: studioDigest("input"), rubricDigest: studioDigest("rubric"),
-  configDigest: studioDigest("config"), controlDigest: studioDigest("control"), implementationDigest: studioDigest("implementation"),
-};
+let binding: StudioReviewVersion["binding"];
 function reviewVersion(version: number) {
   return { schemaVersion: 1, productionId: address.productionId, stage: "package", subject: { kind: "production" }, version, binding, eligibleReviewersByRole: { approver: [person] }, viewingDigests: [], workingDocumentsShown: [], policySnapshotVersion: 1, createdAt: at };
 }
@@ -70,14 +69,7 @@ function versionState(version: number, decisionIds: string[]) {
 }
 
 async function approveAndFreeze(db: StateDatabase): Promise<void> {
-  const prepared = await prepareStudioSharedFreeze(db, address);
-  await db.transaction(async (tx) => {
-    await writeStudioSharedFreeze(tx, prepared, "release_1", at);
-    tx.set(studioReviewHeadPath(accountId, address.productionId), reviewHead(1));
-    tx.set(studioReviewVersionPath(accountId, address.productionId, 1), reviewVersion(1));
-    tx.set(studioReviewVersionStatePath(accountId, address.productionId, 1), versionState(1, ["release_1"]));
-    tx.set(studioReviewDecisionPath(accountId, address.productionId, "release_1"), reviewDecision("release_1", 1, "approve", 1));
-  });
+  binding = await approveReleaseFreeze(db, address, person, clock);
 }
 
 describe("shared effective documents", () => {

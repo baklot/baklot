@@ -15,9 +15,9 @@ mock.module("../../src/hosted/studio/delivery/masters.ts", () => ({
 }));
 mock.module("../../src/hosted/studio/delivery/package.ts", () => ({ studioPackageStart: async () => null, runStudioPackageWork: async () => { throw new Error("unexpected package"); } }));
 // The runner modules must be mocked before the work module is loaded.
-const { advanceStudioDeliveryWork, runStudioDeliveryWork, readLatestStudioDeliveryWork, StudioDeliveryClaimLost, StudioDeliverySuperseded } = await import("../../src/hosted/studio/delivery/work.ts");
+const { advanceStudioDeliveryWork, runStudioDeliveryWork, readLatestStudioDeliveryWork, readStudioMasterWork, StudioDeliveryClaimLost, StudioDeliverySuperseded } = await import("../../src/hosted/studio/delivery/work.ts");
 
-async function setup() {
+async function setup(launch: boolean | null = false) {
   const db = new MemoryStateDatabase();
   await db.transaction(async (tx) => tx.create(hostedProductionPath(address.accountId, address.productionId), {
     id: address.productionId, revision: 1, status: "active", updatedAtMs: 0,
@@ -25,7 +25,7 @@ async function setup() {
   }));
   let now = Date.UTC(2026, 0, 1);
   const calls: string[] = [];
-  const rt = { db, clock: () => now, delivery: { jobs: { start: async ({ workId }: { workId: string }) => { calls.push(workId); return false; } }, signer: null, tool: null } } as unknown as StudioRuntime;
+  const rt = { db, clock: () => now, delivery: launch === null ? undefined : { jobs: { start: async ({ workId }: { workId: string }) => { calls.push(workId); return launch; } }, signer: null, tool: null } } as unknown as StudioRuntime;
   start = true; run = async () => ({ kind: "masters", masters: [] });
   return { db, rt, calls, advance: (ms: number) => { now += ms; } };
 }
@@ -39,9 +39,29 @@ describe("delivery work", () => {
     expect(calls).toEqual([...first]);
     advance(60_001);
     expect(await advanceStudioDeliveryWork(rt, address, act)).toEqual(first);
-    expect(calls).toEqual([first[0], first[0]]);
-    const finished = await runStudioDeliveryWork(rt, address, first[0]!, { runner: "runner" });
+    const actionId = first[0]; if (!actionId) throw new Error("Expected a queued action");
+    expect(calls).toEqual([actionId, actionId]);
+    const finished = await runStudioDeliveryWork(rt, address, actionId, { runner: "runner" });
     expect(finished.state).toBe("finished");
+  });
+  test("launch outcome, not queue age, determines the queued status line", async () => {
+    for (const launch of [true, false, null] as const) {
+      const { rt, db, advance } = await setup(launch);
+      await advanceStudioDeliveryWork(rt, address, act);
+      advance(120_000);
+      const view = await readStudioMasterWork(db, address, "UTC");
+      expect(view.state).toBe("queued");
+      expect(view.line).toBe(launch === false || launch === null
+        ? "The studio could not start making the master. Make again starts it."
+        : "The master is being made.");
+    }
+  });
+  test("finished date is displayed in the reader's time zone", async () => {
+    const { rt, db } = await setup(true);
+    const [id] = await advanceStudioDeliveryWork(rt, address, act);
+    await runStudioDeliveryWork(rt, address, id!, { runner: "runner" });
+    expect((await readStudioMasterWork(db, address, "America/Los_Angeles")).line).toContain("31 December");
+    expect((await readStudioMasterWork(db, address, "UTC")).line).toContain("1 January");
   });
   test("superseded execution is recorded without output", async () => {
     const { rt } = await setup();

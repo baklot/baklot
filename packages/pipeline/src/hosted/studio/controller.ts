@@ -1164,8 +1164,8 @@ export async function readStudioLiveReviewBindings(db: StateDatabase, address: S
   for (const target of reviewTargetsOf(record.version)) {
    const unit = studioUnitOf(target.unitId);
    if (unit === null || !challenge.subjectKeys.includes(target.subjectKey)) continue;
-   const gate = record.version.stage === "cut"
-    ? studioDecisionBinding(view.state, "cut", record.version.subject)
+   const gate = record.version.stage === "cut" || record.version.stage === "package"
+    ? studioDecisionBinding(view.state, record.version.stage, record.version.subject)
     : studioGateBinding(view.state, unit, target.gate as EngineGate);
    if (gate.ok) bindings[target.subjectKey] = gate.binding;
   }

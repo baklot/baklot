@@ -7,7 +7,7 @@ import { readStudioRightsHold } from "../production-rights.ts";
 import { readStudioPlacement } from "../projects.ts";
 import { STUDIO_GATE_RELEASE } from "../release-data.ts";
 import type { StudioGateRelease } from "../../../../../core/src/studio/gate-release.ts";
-import { HUMAN_CURRENCY_KEYS, readStudioReviewChallenge, type StudioDecisionWritePreparation } from "../review.ts";
+import { HUMAN_CURRENCY_KEYS, readStudioReviewChallenge, StudioDecisionRefused, type StudioDecisionWritePreparation } from "../review.ts";
 import { studioRightsHoldDetail } from "../rights-ledger.ts";
 import { prepareStudioRoundCall, recordStudioRoundCall, studioRoundView, type StudioRoundStage } from "../rounds.ts";
 import { prepareStudioSharedFreeze, writeStudioSharedFreeze } from "../shared-freeze.ts";
@@ -42,10 +42,17 @@ export async function studioReleaseReadiness(rt: StudioRuntime, address: StudioA
  if (await readStudioPlacement(rt.db, address) === null) return { ready: false, why: "This production is being moved into its project. Reload the page to see it.", stamps: stamped };
  const view = await readStudioProductionView(rt.db, address, reads.release);
  const unit = view.evaluation?.units.find((candidate) => candidate.unit.id === DELIVER_UNIT.id);
- const live = unit?.authorityBindings["package"]?.instrument;
- const passed = live !== undefined && (view.run?.evidence ?? []).some((evidence) => evidence.unitId === DELIVER_UNIT.id && evidence.gate === "package"
-  && evidence.authority === "instrument" && evidence.decides !== false && evidence.result === "pass" && studioDigest(evidence.binding) === studioDigest(live));
- if (!passed) return { ready: false, why: "Release waits for the package check. See Measured by tools on the handoff.", stamps: stamped };
+ const checks = (view.run?.evidence ?? []).filter((evidence) => {
+  if (evidence.unitId !== DELIVER_UNIT.id || evidence.gate !== "package" || evidence.authority !== "instrument" || evidence.decides === false || unit === undefined) return false;
+  const groups = unit.instrumentBindings["package"];
+  const aggregate = unit.bindings["package"];
+  const live = evidence.cost === undefined
+   ? groups?.judged === undefined && aggregate !== undefined && studioDigest(aggregate) === studioDigest(evidence.binding)
+    ? aggregate : groups?.judged === undefined ? unit.authorityBindings["package"]?.instrument : undefined
+   : groups?.[evidence.cost];
+  return live !== undefined && studioDigest(evidence.binding) === studioDigest(live);
+ });
+ if (checks.at(-1)?.result !== "pass") return { ready: false, why: "Release waits for the package check. See Measured by tools on the handoff.", stamps: stamped };
  return { ready: true, why: null, stamps: stamped };
 }
 
@@ -114,6 +121,9 @@ export const releaseDecision: StudioStageDecisionHandler = {
   return { call: challenge.challenge.decision === "approve" ? "accept" : "send_back" };
  },
  async record(rt, address, input, options) {
+  if (await rt.db.get(studioReviewConsumedPath(address.accountId, address.productionId, input.challengeId)) !== null) {
+   throw new StudioDecisionRefused("challenge_consumed", "the challenge was already consumed");
+  }
   const reads: StudioReads = { release: rt.release ?? STUDIO_GATE_RELEASE, agentGrants: [] };
   const challenge = await readStudioReviewChallenge(rt.db, address, input.challengeId);
   const approving = challenge?.challenge.decision === "approve";
@@ -122,9 +132,9 @@ export const releaseDecision: StudioStageDecisionHandler = {
    assertReady(await studioReleaseReadiness(rt, address, input.person, reads));
    if (await readStudioRelease(rt.db, address, reads.release) !== null) throw new StudioStageCallRefused("not_ready", ALREADY_RELEASED, ALREADY_RELEASED);
   }
-  const prepared = approving ? await prepareStudioSharedFreeze(rt.db, address) : null;
   const prepareWrites: StudioDecisionWritePreparation | undefined = options.prepareWrites;
   try {
+   const prepared = approving ? await prepareStudioSharedFreeze(rt.db, address) : null;
    return await recordStudioRoundCall(rt, address, RELEASE_ROUND, { person: input.person, challengeId: input.challengeId, response: input.response }, {
     verifier: options.verifier, ...(prepareWrites === undefined ? {} : { prepareWrites }),
     ...(prepared === null ? {} : {

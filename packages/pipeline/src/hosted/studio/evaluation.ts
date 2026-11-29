@@ -317,7 +317,9 @@ function workflowUnits(run: BacklotRunState, state: StudioBindingState, stale: R
    for (const authority of ["instrument", "agent", "human"] as const) {
     const result = authority === "human" && ref.kind === "cut" && gate === "cut_lock"
      ? studioDecisionBinding(graphStateOf(state), "cut", { kind: "production" })
-     : studioGateBinding(graphStateOf(state), ref, gate as EngineGate, authority);
+     : authority === "human" && ref.kind === "deliver" && gate === "package"
+      ? studioDecisionBinding(graphStateOf(state), "package", { kind: "production" })
+      : studioGateBinding(graphStateOf(state), ref, gate as EngineGate, authority);
     if (result.ok) perAuthority[authority] = result.binding;
    }
    authorityBindings[gate] = perAuthority;

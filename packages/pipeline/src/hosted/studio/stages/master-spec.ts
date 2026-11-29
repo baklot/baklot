@@ -31,7 +31,7 @@ export const stage: StudioStageModule = {
     : [["Sound", `${{ m4a: "AAC in M4A", mp3: "MP3", wav: "WAV, 24-bit" }[spec.container]}, ${spec.sampleRate / 1000} kHz, ${spec.channels === 1 ? "mono" : "stereo"}`], ...loudness, ["Transcript", spec.transcript === "webvtt" ? "A WebVTT file" : "None"], ["Chapters", spec.chapters === "podcast-json" ? "A podcast chapters file" : "None"]];
    blocks.push({ type: "rows", rows });
   });
-  blocks.push({ type: "list", items: [(await readStudioMasterWork(ctx.rt.db, ctx.address)).line] });
+  blocks.push({ type: "list", items: [(await readStudioMasterWork(ctx.rt.db, ctx.address, ctx.timeZone)).line] });
   return { kind: "document", madeBy: ctx.madeBy, blocks };
  },
  async details(ctx) {

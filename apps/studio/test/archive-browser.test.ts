@@ -174,6 +174,7 @@ function briefView(entry: Production): StudioStageView {
     versions: [{ version: 1, date: "2026-11-16T09:00:00.000Z", when: "16 November", summary: "The brief", by: "you", origin: "human_edit", proposalId: null }],
     inputs: [], feeds: [], spend: entry.spend, costNote: null, costEmpty: "No generation at this stage.", cost: [], files: [], detailsNote: [], next: null,
     viewDigest: "sha256:brief",
+    delivery: null,
   };
 }
 

@@ -7,6 +7,7 @@ import type { StudioPolicySnapshot } from "../../../../core/src/studio/policy.ts
 import { studioGuaranteeIdSchema } from "../../../../core/src/studio/guarantees.ts";
 import { PROVIDER_RECORDS } from "../../../../core/src/provider-records.ts";
 import { validateBrief, type Brief } from "../../../../core/src/studio/documents/brief.ts";
+import { validateMasterSpec } from "../../../../core/src/studio/documents/master-spec.ts";
 import { validateShotContract } from "../../../../core/src/studio/documents/shot-contract.ts";
 import type { StudioStageDefinition } from "../../../../core/src/studio/stage.ts";
 import type { StudioProjectKind } from "../../../../core/src/studio/projects.ts";
@@ -1248,6 +1249,17 @@ async function changeOf(rt: StudioRuntime, address: StudioAddress, stage: StageP
     targets = shots.map(({ item, shot }) => ({
       artifactId: item.revision.artifactId, baseRevision: item.revision.revision,
       label: `${shot.id}: ${shot.subjectAction ?? shot.narrativePurpose}`,
+    }));
+  } else if (stage.definition.id === "master-spec") {
+    const specs = (stage.artifacts ?? []).filter((item) => item.revision.type === scope.artifactType).map((item) => {
+      const spec = validateMasterSpec(item.content);
+      if (!spec.valid) throw new StateValueIntegrityError("the master specification does not match its document schema");
+      return { item, spec: spec.value };
+    }).sort((a, b) => a.spec.deliverableId.localeCompare(b.spec.deliverableId));
+    const headings = specs.map(({ spec }) => spec.kind === "picture" ? `${spec.raster.width} by ${spec.raster.height} picture and sound` : "The soundtrack alone");
+    targets = specs.map(({ item, spec }, index) => ({
+      artifactId: item.revision.artifactId, baseRevision: item.revision.revision,
+      label: headings.filter((heading) => heading === headings[index]).length > 1 ? `${headings[index]} (${spec.deliverableId})` : headings[index]!,
     }));
   } else {
     return null;

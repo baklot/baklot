@@ -1,5 +1,5 @@
 import { randomUUID } from "node:crypto";
-import { withArtifactScope } from "../../../packages/core/src/gcs-store.ts";
+import { outsideArtifactScope, withArtifactScope } from "../../../packages/core/src/gcs-store.ts";
 import { afterStudioAct } from "../../../packages/pipeline/src/hosted/studio/after-act.ts";
 import type { StudioRuntime } from "../../../packages/pipeline/src/hosted/studio/contract.ts";
 import { runStudioDeliveryWork } from "../../../packages/pipeline/src/hosted/studio/delivery/work.ts";
@@ -21,7 +21,8 @@ export function studioMasterToolOf(media: StudioMediaRuntime): StudioMasterTool 
  * Runs delivery work in this process on the local stack, the way the deployed job does. The start does not wait: the run
  * claims the record, makes what it names and writes `finished` or `failed`. Once it ends, the next step is woken like any
  * finished work, so the package work starts when the masters are made. A start that cannot reach a runtime leaves the
- * record queued and answers false.
+ * record queued and answers false. The run starts outside any artifact scope: a package queued by the masters' finish is
+ * started from inside the masters job's scope, which has ended by the time the package runs.
  */
 export function localDeliveryJobs(runtimeOf: () => StudioRuntime): StudioDeliveryJobs {
   return {
@@ -30,7 +31,7 @@ export function localDeliveryJobs(runtimeOf: () => StudioRuntime): StudioDeliver
       if (runtime.media === undefined || runtime.delivery === undefined) return false;
       const media = runtime.media;
       const delivery = runtime.delivery;
-      void (async () => {
+      const run = async (): Promise<void> => {
         const owned = "jobs" in media && "tool" in media ? await localStudioMediaJob(media) : null;
         const jobRuntime: StudioRuntime = owned === null ? runtime : { ...runtime, media: owned.media, delivery: { ...delivery, tool: studioMasterToolOf(owned.media) } };
         const address = { accountId: target.accountId, productionId: target.productionId };
@@ -42,7 +43,8 @@ export function localDeliveryJobs(runtimeOf: () => StudioRuntime): StudioDeliver
           await owned?.dispose();
         }
         await afterStudioAct(runtime, address, { kind: "work_finished", workId: target.workId });
-      })().catch((error: unknown) => { console.error("Delivery work failed", error); });
+      };
+      void outsideArtifactScope(run).catch((error: unknown) => { console.error("Delivery work failed", error); });
       return true;
     },
   };

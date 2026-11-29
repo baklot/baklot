@@ -3,8 +3,6 @@ import { validateMasterSpec, type MasterSpec } from "../../../../../core/src/stu
 import { validateCaptions } from "../../../../../core/src/studio/documents/captions.ts";
 import { validateScript } from "../../../../../core/src/studio/documents/script.ts";
 import { validateBrief } from "../../../../../core/src/studio/documents/brief.ts";
-import { validateEditDecision } from "../../../../../core/src/studio/documents/edit-decision.ts";
-import { validateTimeline } from "../../../../../core/src/studio/documents/timeline.ts";
 import type { ArtifactRef } from "../../../../../core/src/studio/common.ts";
 import type { DeliveryWork, MastersOutputs } from "../../../../../core/src/studio/delivery-work.ts";
 import type { ArtifactDigest } from "../../../../../core/src/domain.ts";
@@ -12,13 +10,14 @@ import type { StateTransaction } from "../../production-state.ts";
 import { MasterError } from "../../../../../bridge/src/inspection/master.ts";
 import { studioArtifactPointerPath, studioDigest, type StudioArtifactSnapshot, type StudioBindingState, type StudioRuntime } from "../contract.ts";
 import type { StudioAddress } from "../controller-core.ts";
-import { assertStudioArtifactDerivable, loadStudioBindingState } from "../controller.ts";
+import { assertStudioArtifactDerivable, readStudioProductionView } from "../controller.ts";
 import { graphStateOf } from "../evaluation.ts";
 import { studioArtifactCurrency } from "../graph.ts";
 import { readStageBinding, readStageCalls, readStageCallsHead, stageCallState } from "../stage-calls.ts";
 import { loadStudioStageRegistry } from "../stage-registry.ts";
 import { STUDIO_GATE_RELEASE } from "../release-data.ts";
 import { readStudioArtifact, writeStudioArtifact } from "../artifact-store.ts";
+import { cutModelOfVersion } from "../editorial/cut-model.ts";
 import { studioPodcastChapters, studioSidecarFilename, studioWebVtt } from "./sidecars.ts";
 import { StudioDeliveryClaimLost, StudioDeliveryFailure, StudioDeliverySuperseded, type StudioDeliveryLease } from "./work.ts";
 import { StudioWorkStopped } from "../resume-hold.ts";
@@ -33,7 +32,7 @@ interface Inputs {
   readonly digest: string;
 }
 async function inputsOf(rt: StudioRuntime, address: StudioAddress, requireWork: boolean): Promise<Inputs | null> {
-  const state = await loadStudioBindingState(rt.db, address, rt.release ?? STUDIO_GATE_RELEASE);
+  const { state } = await readStudioProductionView(rt.db, address, rt.release ?? STUDIO_GATE_RELEASE);
   const deliverables = validateDeliverables(state.artifacts.get("deliverables")?.content);
   const captions = state.artifacts.get("captions"), script = state.artifacts.get("script");
   if (!deliverables.valid || !captions || !script) return null;
@@ -66,7 +65,7 @@ export async function studioMastersStart(rt: StudioRuntime, address: StudioAddre
   return inputs ? { inputDigest: inputs.digest } : null;
 }
 export async function runStudioMastersWork(rt: StudioRuntime, address: StudioAddress, record: DeliveryWork, lease: StudioDeliveryLease): Promise<MastersOutputs> {
-  const state = await loadStudioBindingState(rt.db, address, rt.release ?? STUDIO_GATE_RELEASE);
+  const { state } = await readStudioProductionView(rt.db, address, rt.release ?? STUDIO_GATE_RELEASE);
   const wanted = validateDeliverables(state.artifacts.get("deliverables")?.content);
   if (wanted.valid) for (const [key, item] of Object.entries(wanted.value.outputs)) {
     const id = key.startsWith("master/") ? key.slice(7) : key;
@@ -77,12 +76,12 @@ export async function runStudioMastersWork(rt: StudioRuntime, address: StudioAdd
   if (!inputs || inputs.digest !== record.inputDigest) throw new StudioDeliverySuperseded();
   const captionDoc = validateCaptions(inputs.captions.content), scriptDoc = validateScript(inputs.script.content);
   const brief = validateBrief(inputs.state.artifacts.get("brief")?.content);
-  const edit = validateEditDecision(inputs.state.artifacts.get("edit-decision")?.content);
-  const timeline = validateTimeline(inputs.state.artifacts.get("timeline")?.content);
-  if (!captionDoc.valid || !scriptDoc.valid || !brief.valid || !edit.valid || !timeline.valid) throw new StudioDeliveryFailure("spec_missing", "master documents are invalid");
-  const programFrames = edit.value.takes.reduce((n, take) => n + take.outFrame - take.inFrame, 0)
-    - edit.value.transitions.filter((transition) => transition.method === "dissolve").reduce((n, transition) => n + transition.frames, 0);
-  const rate = timeline.value.fps;
+  const decision = inputs.state.artifacts.get("edit-decision");
+  if (!captionDoc.valid || !scriptDoc.valid || !brief.valid || !decision) throw new StudioDeliveryFailure("spec_missing", "master documents are invalid");
+  const model = await cutModelOfVersion(rt.db, address, decision.revision);
+  if (!model) throw new StudioDeliveryFailure("spec_missing", "the locked cut documents are unavailable");
+  const programFrames = model.frames;
+  const rate = model.fps;
   if (!programFrames) throw new StudioDeliveryFailure("program_missing", "the locked cut has no picture timing");
   const outputs: MastersOutputs["masters"] = [];
   const allRefs = [inputs.captions, inputs.script, ...inputs.specs.flatMap(({ artifact, program }) => [artifact, program]), ...["edit-decision", "deliverables", "timeline"].flatMap((id) => { const item = inputs.state.artifacts.get(id); return item ? [item] : []; })].map(ref);
@@ -124,11 +123,11 @@ export async function runStudioMastersWork(rt: StudioRuntime, address: StudioAdd
     const refs = [ref(program), ref(artifact), ref(inputs.captions), ref(inputs.script)];
     const current = await readStudioArtifact(rt.db, { ...address, artifactId: `master/${id}` });
     let revision = current?.revision;
-    if (!current || current.revision.digest !== stored.digest) {
+    if (!current || current.revision.digest !== stored.digest || current.revision.inputDigest !== inputDigest) {
       const summary = spec.kind === "picture" ? `Mastered to ${spec.raster.width} by ${spec.raster.height}, ${spec.fps} frames a second, H.264 and AAC.`
         : `Mastered to ${spec.container.toUpperCase()}, ${spec.sampleRate / 1000} kHz, ${spec.channels === 1 ? "mono" : "stereo"}.`;
       revision = await writeStudioArtifact(rt.db, { ...address, artifactId: `master/${id}`, type: "master", baseRevision: current?.revision.revision ?? null,
-        content: null, digest: stored.digest, author: { kind: "system", component: "master" }, origin: "transform", inputs: refs, inputDigest, summary }, { clock: rt.clock, guard });
+        content: null, digest: stored.digest, author: { kind: "system", component: "master" }, origin: "transform", inputs: refs, inputDigest, summary }, { ...(rt.clock ? { clock: rt.clock } : {}), guard });
     }
     const files: MastersOutputs["masters"][number]["files"] = [];
     const put = async (kind: "captions" | "transcript" | "chapters", value: string, mediaType: string) => {

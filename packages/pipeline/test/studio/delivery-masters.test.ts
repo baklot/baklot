@@ -61,4 +61,5 @@ describe("master output guards", () => {
   test("rejects wrong output loudness", () => { rejected({ ...outcome, output: { ...outcome.output, loudness: { ...outcome.output.loudness, integratedLufs: -20 } } }, "loudness"); });
   test("rejects a frame count change", () => { rejected({ ...outcome, output: { ...outcome.output, facts: { ...output, frames: 99 } } }, "frames_differ"); });
   test("rejects a different output format", () => { rejected({ ...outcome, output: { ...outcome.output, facts: { ...output, container: "wav" } } }, "format_differs"); });
+  test("rejects a gain the worker did not compute from the measured loudness", () => { rejected({ ...outcome, gainDb: 1 }, "loudness"); });
 });

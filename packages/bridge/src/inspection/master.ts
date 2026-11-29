@@ -19,7 +19,8 @@ export class MasterError extends Error {
  constructor(readonly code: MasterFailureCode, message: string, detail?: string) {
   const publicMessage = code === "source_unreadable" ? "The finished program could not be read." : code === "worker_unavailable" ? "The studio's media tool did not answer." : code === "too_long" ? "It is longer than the studio can master yet." : message;
   super(publicMessage);
-  this.detail = detail ?? (message === publicMessage ? undefined : message);
+  const internalDetail = detail ?? (message === publicMessage ? undefined : message);
+  if (internalDetail !== undefined) this.detail = internalDetail;
   this.name = "MasterError";
  }
 }
@@ -79,6 +80,7 @@ export async function runMaster(path: string, request: MasterRequest): Promise<M
   const sampleCount = audio.duration_ts && audio.time_base === `1/${audio.sample_rate}` ? Number(audio.duration_ts) : null;
   const format = String(data.format?.format_name ?? "");
   const container = format.includes("mp4") || format.includes("mov") ? (video ? "mp4" : "m4a") : format.split(",")[0];
+  if (!container) throw new MasterError("source_unreadable", "Program container is unavailable");
   return { facts: { container, videoCodec: video?.codec_name ?? null, audioCodec: audio.codec_name, width: video?.width ?? null, height: video?.height ?? null, fps: video ? num! / den! : null, frames, sampleRate: Number(audio.sample_rate), channels: Number(audio.channels), sampleCount: Number.isSafeInteger(sampleCount) ? sampleCount : null, ...loudness }, loudness, probeCommand: probe.argv.join(" "), loudnessCommand: loud.argv.join(" ") };
  };
  const words = (value: number) => new Intl.NumberFormat("en-US", { maximumFractionDigits: 1 }).format(value);

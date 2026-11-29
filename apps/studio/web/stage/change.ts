@@ -20,7 +20,7 @@ function changeControl(view: StudioStageView, change: StudioStageChange, session
   const form = h(
     "form",
     { class: change.available ? "change glass-pane" : "change glass-pane unavailable", "data-change-control": true, "data-action": change.available ? "change" : null, novalidate: true },
-    which === null ? null : h("div", { class: "change-which" }, h("label", { for: "change-target" }, "Which shot"), which),
+    which === null ? null : h("div", { class: "change-which" }, h("label", { for: "change-target" }, view.stage.id === "master-spec" ? "Which master" : "Which shot"), which),
     h("label", { for: "change-text" }, "Describe the change"),
     h("div", { class: "change-entry" }, text, submit),
     h("div", { class: "off" }, off, change.link === null ? null : h("a", { class: "button", href: change.link.href }, change.link.label)),

@@ -910,6 +910,7 @@ async function memberStage(rt: StudioRuntime, access: StudioAccess & { readonly 
       }
       const made = await STUDIO_STAGE_MODULES[stageId].made({
         rt, address, person: owner, reads: options.reads,
+        timeZone: options.timeZone,
         definition, artifacts: [artifact], primary: null, effective: null,
         binding: bindingState, placement,
         madeBy: stage.made.kind === "nothing" || stage.made.kind === "not_applicable" ? null : stage.made.madeBy

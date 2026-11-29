@@ -12,6 +12,12 @@ describe("delivery work invariants", () => {
   expect(id).not.toBe(deliveryWorkId("production-1", "masters", digest, 2));
   expect(id).not.toBe(deliveryWorkId("production-1", "package", digest, 1));
  });
+ test("launch outcome is optional for older records and accepts only booleans", () => {
+  expect(deliveryWorkSchema.safeParse({ ...valid, launchAccepted: false }).success).toBe(true);
+  const { launchAccepted: _launchAccepted, ...legacy } = valid;
+  expect(deliveryWorkSchema.safeParse(legacy).success).toBe(true);
+  expect(deliveryWorkSchema.safeParse({ ...valid, launchAccepted: "false" }).success).toBe(false);
+ });
  test("finished requires outputs and no failure, failed requires failure", () => {
   expect(deliveryWorkSchema.safeParse({ ...valid, outputs: null }).success).toBe(false);
   expect(deliveryWorkSchema.safeParse({ ...valid, failure: { code: "program_missing", detail: "missing", deliverableId: null } }).success).toBe(false);
