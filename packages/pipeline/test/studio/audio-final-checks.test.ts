@@ -12,6 +12,7 @@ import { rederiveStudioEditDecision } from "../../src/hosted/studio/edit-decisio
 import { studioAudioFirstCut } from "../../src/hosted/studio/editorial/audio-cut.ts";
 import { completeFinishingRender } from "../../src/hosted/studio/editorial/finishing-advance.ts";
 import { finishingStageAcceptances } from "../../src/hosted/studio/editorial/finishing-candidates.ts";
+import { studioDigest } from "../../src/hosted/studio/contract.ts";
 import { finishingReviewSource } from "../../src/hosted/studio/editorial/review-sources-finishing.ts";
 import { STUDIO_STAGE_CALL_HEAD_FORMAT } from "../../src/hosted/studio/kind.ts";
 import { lockStudioProduce, resolveStudioUnits } from "../../src/hosted/studio/lock.ts";
@@ -154,6 +155,19 @@ test("audio Final checks plays the exact mixed program and holds it after consen
       programs: [{ key: "DEFAULT_MEDIA", digest: wav.digest, mediaType: "audio/wav" }]
     });
     if (!source) throw new Error("final program has no review source");
+
+    // Captions mark the copy only when they were made from the edit the program was mixed from: a Mix that finishes before the captions are made
+    // again must not carry the words of a take the new edit no longer has.
+    const captionMarkers = async () => (await finishingReviewSource(w.rt, w.address, program.revision, "qc"))?.markers.filter((marker) => marker.kind === "caption").map((marker) => marker.text) ?? [];
+    const captions = (words: string, inputs: typeof editRef[], baseRevision: number | null) => writeStudioArtifact(w.db, {
+      ...w.address, artifactId: "captions", type: "captions", baseRevision, content: { schemaVersion: 1, timingSource: "narration_cues", cues: [{ cueId: "interview-1", text: words, fromFrame: 0, toFrame: 30 }] },
+      author: { kind: "system", component: "test" }, origin: "transform", summary: "Captions", inputs, inputDigest: editRef.digest,
+    }, { clock: AUDIO_CLOCK });
+    expect(await captionMarkers()).toEqual([]);
+    await captions("The removed take's words", [{ ...editRef, revision: editRef.revision + 1, digest: studioDigest("an earlier or later edit") }], null);
+    expect(await captionMarkers()).toEqual([]);
+    await captions("The words of this edit", [editRef], 1);
+    expect(await captionMarkers()).toEqual(["The words of this edit"]);
 
     // The recording fixture's short run is enough for intake, not the stage-view evaluator.
     const head = await readStudioHead(w.db, w.address);

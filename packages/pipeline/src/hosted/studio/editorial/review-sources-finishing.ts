@@ -49,8 +49,15 @@ async function programMixReviewSource(rt: StudioRuntime, address: StudioAddress,
   if (!stored || stored.mediaType !== "audio/wav") return null;
   const model = await cutModelOfVersion(rt.db, address, editRef.revision);
   if (!model || model.medium !== "audio") return null;
+  // The captions that are live are not necessarily the ones this edit was captioned with: a targeted Mix can finish before captions are made
+  // again. Only captions derived from this edit revision, from transcripts of recordings this program was mixed from, mark this copy.
   const captionArtifact = await readStudioArtifact(rt.db, { ...address, artifactId: "captions" });
-  const parsed = captionArtifact ? validateCaptions(captionArtifact.content) : null;
+  const derived = captionArtifact?.revision.inputs ?? [];
+  const mixed = mix.revision.inputs ?? [];
+  const bound = captionArtifact !== null
+    && derived.some((item) => item.artifactId === "edit-decision" && item.revision === editRef.revision && item.digest === editRef.digest)
+    && derived.filter((item) => item.artifactId.startsWith("transcript/")).every((item) => mixed.some((input) => input.artifactId === `recording/${item.artifactId.slice("transcript/".length)}`));
+  const parsed = bound && captionArtifact ? validateCaptions(captionArtifact.content) : null;
   return { ...finishedReviewSource(model, { productionId: address.productionId, digest: mix.revision.digest, mediaType: "audio/wav" }, "qc", version, parsed?.valid ? parsed.value : null), title: "The final program" };
 }
 

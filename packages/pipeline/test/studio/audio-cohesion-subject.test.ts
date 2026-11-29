@@ -107,3 +107,30 @@ test("cohesion holds for untimed transcript text but accepts a genuinely silent 
  if ("unavailable" in silent) throw new Error(silent.unavailable);
  expect(mixCohesionInputSchema.parse(silent.subjects[0]!.input).speech).toEqual(control.expectedSpeech.slice(1));
 });
+
+test("the authored hand-over is excused from talk-over only: the first speaker is still required to be heard through it", async () => {
+ const instrument = STUDIO_INSTRUMENTS["audio-cohesion-rendered-mix"] as StudioMediaInstrumentEntry;
+ const built = instrument.subject(binding("j_cut"), { kind: "audio", id: "audio", params: {} });
+ if ("unavailable" in built) throw new Error(built.unavailable);
+ const subject = built.subjects[0]!;
+ const input = mixCohesionInputSchema.parse(subject.input);
+ // The first line is audible through its whole span, and stands excused from the next voice from where it begins.
+ expect(input.speech[0]).toMatchObject({ id: "R01", startFrame: 0, endFrame: 180, handoverFrame: 150 });
+ expect(input.speech[1]).toMatchObject({ id: "R02", startFrame: 150 });
+ const directory = mkdtempSync(join(tmpdir(), "audio-subject-"));
+ try {
+  const path = join(directory, "mix.wav");
+  writeFileSync(path, wav());
+  const talkOver = async (value: unknown) => {
+   const operation = soundMeasureOperations({ transcribe: async () => ({ words: [], version: "fixture" }) })[SOUND_OPERATIONS.mixCohesion]!;
+   const file = { ...subject.files[0]!, path, name: "mix.wav", bytes: 1, mediaType: "audio/wav" };
+   const tool = Object.assign(async () => ({ tool: { id: "ffmpeg", version: "fixture" }, argv: [], stdout: Buffer.alloc(0), stderr: Buffer.alloc(0), exitCode: 0, outputs: { output: path }, line: "fixture decode" }), { bind() { } }) as MeasureTool;
+   const context: MeasureContext = { operation: SOUND_OPERATIONS.mixCohesion, input: value, checks: ["talk_over"], documents: subject.documents, files: [file], file: () => file, directory, tool, ranAt: "2026-11-24T12:00:00Z", models: "local" };
+   return (await operation(context))[0]!;
+  };
+  expect(await talkOver(subject.input)).toMatchObject({ check: "talk_over", result: "pass" });
+  // Without the stated hand-over the same audible overlap is two voices talking at once.
+  const unexcused = { ...input, speech: input.speech.map(({ handoverFrame: _handover, ...line }) => line) };
+  expect(await talkOver(unexcused)).toMatchObject({ check: "talk_over", result: "fail", reasons: ["talk_over"] });
+ } finally { rmSync(directory, { recursive: true, force: true }); }
+});
