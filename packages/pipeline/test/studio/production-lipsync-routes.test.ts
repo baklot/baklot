@@ -92,8 +92,8 @@ describe("P1: while nothing can check the speech of a synced take, lip sync is h
     expect(expected as number).toBeGreaterThan(0);
     const { view, challengeId } = await sourcesDecision(world, "accept");
     const recorded = await readStudioCallBudget(world.db, ADDRESS, `decision:${challengeId}`);
-    expect(view.startsCeilings?.accept).toBe(expected);
-    expect(recorded?.ceilingMicros).toBe(expected);
+    expect(view.startsCeilings?.accept).toBe(expected as number);
+    expect(recorded?.ceilingMicros).toBe(expected as number);
   }, 120_000);
 
   test("the driver enqueues no lip sync and reserves nothing, even for a due need, and holds the shot with the plain reason", async () => {

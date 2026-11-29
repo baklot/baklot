@@ -63,7 +63,7 @@ export async function proveUnboundedStudy(stack: LaneStack): Promise<string> {
   const wire = Bun.serve({ hostname: "127.0.0.1", port: 0, async fetch(request) {
     if (request.method !== "POST" || new URL(request.url).pathname !== "/image") return new Response(null, { status: 404 });
     received.push(await request.json() as StudioMediaRequest);
-    return new Response(syntheticPng(320, 180), { headers: { "content-type": "image/png" } });
+    return new Response(new Blob([syntheticPng(320, 180)]), { headers: { "content-type": "image/png" } });
   } });
   try {
     const { page } = browser;
@@ -93,7 +93,7 @@ export async function proveUnboundedStudy(stack: LaneStack): Promise<string> {
     await writeStudioArtifact(db, { ...ADDRESS, artifactId: "directions", type: "directions", baseRevision: null, content: { schemaVersion: 1, chosen: "warm", alternatives: { warm: { text: "Warm light across a quiet room." }, cold: { text: "Blue light." } } }, author: person, origin: "human_edit", summary: "Directions" }, { clock });
     const options = { reads: { release, agentGrants: [] }, hasPasskey: false, timeZone: "UTC" };
     const view = await readStudioStageCallView(rt, ADDRESS, person, "directions", options);
-    requireThat(view.startsCeilings?.accept === "unbounded", `Directions did not show an unbounded price: ${JSON.stringify(view.starts)}`);
+    requireThat(view.startsCeilings?.accept === "unbounded", `Directions did not show an unbounded price: ${JSON.stringify(view.startsCeilings)}`);
     const call = await studioStageCall(rt, ADDRESS, { person, stageId: "directions", call: "accept", viewDigest: view.viewDigest, ...(view.startsDigest === undefined ? {} : { startsDigest: view.startsDigest }) }, options);
     requireThat(typeof call.callId === "string", "the unbounded Directions call has no id");
     const request = await readStudioStudyRequest(db, ADDRESS, "proof-of-concept");
@@ -142,7 +142,7 @@ export async function proveUnboundedStudy(stack: LaneStack): Promise<string> {
     const media = studioMediaRuntimeOf(local.deps, rt, ADDRESS, action.id, "unbounded-study-proof");
     const outcome = await advanceStudioMediaJob(db, ADDRESS, action.id, { ...media, transport, quotes, clock: Date.now, withClaimScope: (current, run) => withArtifactScope({ untilMs: current.expiresAtMs - rt.maxClockSkewMs }, run) });
     const charged = await readStudioCallBudget(db, ADDRESS, budgetId);
-    requireThat(outcome.kind === "finished" && received.length === 1 && charged !== null && charged.committedMicros > 0 && charged.committedMicros <= price.ceilingMicros, `the priced study did not finish: ${JSON.stringify({ outcome, charged, requests: received.length })}`);
+    requireThat(outcome.kind === "finished" && (received.length as number) === 1 && charged !== null && charged.committedMicros > 0 && charged.committedMicros <= price.ceilingMicros, `the priced study did not finish: ${JSON.stringify({ outcome, charged, requests: received.length })}`);
     requireThat(browser.nonLoopbackRequests().length === 0 && local.vendor.refused() === 0, "the study proof made a non-loopback request");
     return `a call whose most is not known recorded no price; the study waited with 0 image requests; Make again priced it at ${studioExactMoney(price.ceilingMicros)} and it ran under ${budgetId}`;
   } finally {

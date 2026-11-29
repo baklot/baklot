@@ -47,7 +47,7 @@ const MAKE_AGAIN_REFUSALS: Readonly<Record<string, readonly [number, string]>> =
 };
 
 /** What a Make again answers. A queued retry names its work; otherwise the server's sentence says why nothing was queued. */
-export type StudioMakeAgainAnswer = { readonly workId: string } | { readonly workId: null; readonly line: string };
+export type StudioMakeAgainAnswer = { readonly workId: string } | { readonly workId: null; readonly line?: string };
 
 /**
  * Who does the agent work, and Make again (L-AGENTS 3.4, 5.1). Both are a person's browser acts: the session, the exact
