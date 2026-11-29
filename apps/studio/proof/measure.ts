@@ -61,7 +61,7 @@ export async function measureStudioPage(page: Page, options: MeasureOptions = {}
   await settleStudioPage(page);
   const measured = (await page.evaluate(measureInPage, options)) as PageMeasurement;
   const failures = [...measured.failures];
-  if (options.keyboard === true) failures.push(...(await checkKeyboard(page)));
+  if (options.keyboard === true) failures.push(...(await checkStudioKeyboard(page)));
   return { screen: measured.screen, viewport: measured.viewport, failures, minima: measured.minima, counts: measured.counts, geometry: measured.geometry };
 }
 
@@ -268,11 +268,28 @@ function measureInPage(options: MeasureOptions): PageMeasurement {
   }
 }
 
+/** How many reads of the Tab order a page may spoil by drawing itself again before the check gives up on it. */
+const KEYBOARD_READS = 4;
+
 /**
  * Tab through every visible control in order. Each must be reached, and the focused control must show an outline of
  * at least 2 px with 3 to 1 contrast against what is behind it (13 section 7, every control shows focus).
+ *
+ * A live page draws itself again when the server says something changed, at a moment no caller controls, and a redraw
+ * between the list of controls and the last Tab replaces the nodes that list names. A read that lost its controls that
+ * way says nothing about the Tab order, so it is discarded and taken again once the page has settled. A read in which no
+ * control was lost is never taken again: a control Tab cannot reach fails on the first read.
  */
-async function checkKeyboard(page: Page): Promise<string[]> {
+export async function checkStudioKeyboard(page: Page): Promise<string[]> {
+  for (let read = 1; ; read += 1) {
+    const { failures, redrawn } = await tabThroughControls(page);
+    if (!redrawn) return failures;
+    if (read === KEYBOARD_READS) return [`The page was drawn again under ${KEYBOARD_READS} reads of its Tab order in a row, so its Tab order was not read`];
+    await settleStudioPage(page);
+  }
+}
+
+async function tabThroughControls(page: Page): Promise<{ failures: string[]; redrawn: boolean }> {
   const controls = await page.evaluate(() => {
     const selector = "a[href], button, input:not([type=hidden]), textarea, select, summary, [tabindex]";
     const visible = (element: Element): boolean => {
@@ -285,6 +302,8 @@ async function checkKeyboard(page: Page): Promise<string[]> {
       }
       return true;
     };
+    // Marks left by an earlier read (another width, an earlier attempt) would be counted as this read's controls.
+    document.querySelectorAll("[data-measure-id]").forEach((element) => element.removeAttribute("data-measure-id"));
     const found = Array.from(document.querySelectorAll(selector)).filter(visible);
     found.forEach((element, index) => element.setAttribute("data-measure-id", String(index)));
     // A named radio group is one Tab stop, as the platform makes it: its checked radio, or its first radio while none is
@@ -304,6 +323,7 @@ async function checkKeyboard(page: Page): Promise<string[]> {
     (document.activeElement as HTMLElement | null)?.blur();
     window.scrollTo(0, 0);
     return {
+      marked: found.length,
       ids: expected.map((element) => element.getAttribute("data-measure-id") ?? ""),
       playerStops: document.querySelectorAll(".player-track, .player-panel:not([hidden])").length,
     };
@@ -331,5 +351,9 @@ async function checkKeyboard(page: Page): Promise<string[]> {
   for (const id of controls.ids) {
     if (!reached.has(id)) failures.push(`Control ${id} not reached by Tab`);
   }
-  return failures;
+  // A page that draws itself again while it is tabbed replaces the controls that were marked, so a Tab lands on controls that
+  // carry no mark and every control after the redraw reads as unreached. That is the page changing under the read, not a
+  // control Tab cannot reach: the marks that are gone say so, and the read is taken again on the page as it now is.
+  const redrawn = failures.length > 0 && (await page.evaluate(() => document.querySelectorAll("[data-measure-id]").length)) < controls.marked;
+  return { failures, redrawn };
 }
