@@ -10,7 +10,7 @@ import type { StateDatabase } from "../../production-state.ts";
 import { readStudioArtifact } from "../artifact-store.ts";
 import { loadJsonValue } from "../../state-values.ts";
 import { readStageAgentState } from "../agent-records.ts";
-import { studioProductionScope, type StudioRuntime } from "../contract.ts";
+import { shotUnit, studioPassageResolve, studioProductionScope, type StudioBindingState, type StudioRuntime } from "../contract.ts";
 import type { StudioAddress } from "../controller-core.ts";
 import { itemStarts } from "../edit-decision.ts";
 import { readMediaFacts } from "./facts.ts";
@@ -66,6 +66,16 @@ export function cutModelOf(
   plan: ProductionPlanV3 | null = null,
 ): StudioCutModel {
   const starts = itemStarts(timeline);
+  // A sound placement may anchor to a segment of a placed passage: it starts where the passage's targets put that segment.
+  const insidePassage = new Map<string, number>();
+  for (const item of timeline.items) {
+    const planned = item.kind === "passage" ? plan?.passages.find((passage) => passage.id === item.passageId) : undefined;
+    let at = planned === undefined ? 0 : starts.get(item.kind === "passage" ? item.passageId : "")!;
+    for (const segment of planned?.segments ?? []) {
+      insidePassage.set(segment, at);
+      at += plan!.shots.find((shot) => shot.id === segment)?.targetFrames ?? 0;
+    }
+  }
   const descriptions = new Map((plan?.shots ?? []).map((shot) => [shot.id, shot.subjectAction ?? shot.narrativePurpose]));
   const picture: StudioCutItem[] = timeline.items.map((item) => {
     const id = item.kind === "passage" ? item.passageId : item.shotId;
@@ -83,7 +93,7 @@ export function cutModelOf(
   const counters = { score: 0, bed: 0, effect: 0 };
   const sound: StudioCutItem[] = [];
   for (const [id, placement] of Object.entries(soundEdit.placements)) {
-    const shotStart = starts.get(placement.anchor.shotId);
+    const shotStart = starts.get(placement.anchor.shotId) ?? insidePassage.get(placement.anchor.shotId);
     if (shotStart === undefined) throw new Error(`placement ${id} anchors to an absent shot`);
     const rawStart = shotStart + placement.anchor.offsetFrames;
     const start = Math.max(0, rawStart);
@@ -161,6 +171,40 @@ export async function cutModelOfCandidate(rt: StudioRuntime, address: StudioAddr
   const plan = productionPlanV3Schema.safeParse(currentPlan?.content);
   if (!timeline.valid || !sound.valid || script !== null && !script.valid) return null;
   return cutModelOf(timeline.value, sound.value, new Map(), script?.valid ? script.value : null, plan.success ? plan.data : null);
+}
+
+/**
+ * The model the renderers draw: each placed passage that has resolved, and that the timeline names by the digest it resolved to, becomes
+ * the accepted take of each of its segments in order (trimmed past the segment's handle), meeting on cuts. A passage that has not
+ * resolved stays an item with no source, which the render refuses. The media of a segment is the accepted take, never a digest of the passage.
+ */
+export function expandResolvedPassages(model: StudioCutModel, state: StudioBindingState): StudioCutModel {
+  if (!state.plan.ok || !model.timeline.items.some((item) => item.kind === "passage")) return model;
+  const plan = state.plan.plan;
+  const placed = new Map(model.timeline.items.flatMap((item) => item.kind === "passage" ? [[item.passageId, item.digest] as const] : []));
+  const items: StudioCutItem[] = [];
+  const joins: StudioCutModel["joins"][number][] = [];
+  model.items.filter((item) => item.track === "V1").forEach((item, index) => {
+    const resolved = placed.has(item.id) ? studioPassageResolve(state, item.id) : null;
+    const expanded = resolved !== null && resolved.digest === placed.get(item.id) ? resolved.segments : null;
+    const segments = expanded?.map((shotId) => ({ shotId, shot: plan.shots.find((candidate) => candidate.id === shotId), take: state.qualified?.get("accepted")?.get(shotUnit(shotId).id) }));
+    const complete = segments !== undefined && segments.every((segment) => segment.shot !== undefined && segment.take !== undefined && "digest" in segment.take && state.artifacts.has(segment.take.artifactId));
+    if (!complete) items.push(item);
+    else {
+      let at = item.start;
+      segments.forEach(({ shotId, shot, take }, inner) => {
+        const entry = take as { readonly artifactId: string; readonly digest: string };
+        const target = shot!.targetFrames;
+        items.push({ track: "V1", id: shotId, label: shotId, description: null, start: at, duration: target, shotId, cueId: null, placement: null,
+          source: { artifactId: entry.artifactId, revision: state.artifacts.get(entry.artifactId)!.revision, digest: entry.digest, inFrame: shot!.handleFrames, outFrame: shot!.handleFrames + target } });
+        if (inner > 0) joins.push({ at, from: segments[inner - 1]!.shotId, to: shotId, method: "cut", frames: 0 });
+        at += target;
+      });
+    }
+    const outgoing = model.joins[index];
+    if (outgoing !== undefined) joins.push(outgoing);
+  });
+  return { ...model, items: [...items, ...model.items.filter((item) => item.track !== "V1")], joins };
 }
 
 /** Assign overlapping audio items to stable, non-overlapping lanes without changing their spans. */

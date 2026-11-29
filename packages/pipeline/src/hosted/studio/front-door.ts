@@ -117,12 +117,10 @@ export async function studioStageCall(rt: StudioRuntime, address: StudioAddress,
   assertStageCallReady(view);
   const ports = rt.agentReviewSource === undefined ? undefined : { reviewSource: rt.agentReviewSource };
   const ceiling = input.call === "accept" ? view.startsCeilings?.accept : view.startsCeilings?.sendBack;
-  const candidate = {
-   person: input.person, ...input.candidate, expectedEpoch,
+  const candidate = { person: input.person, ...input.candidate, expectedEpoch,
    ...(editorial ? { ceilingMicros: typeof ceiling === "number" ? ceiling : null } : {}),
    guard: async (reader: StudioReader) => { await assertStageCallReviewMediaCurrent(reader, address, view); if (editorial) await assertStudioPriceFence(reader, address, priceFence); },
-   ...(ports === undefined ? {} : { ports })
-  };
+   ...(ports === undefined ? {} : { ports }) };
   if (input.call === "send_back") {
    const sent = await sendBackStudioAgentCandidate(rt, address, candidate);
    await deliverAcceptedAct(rt, address, sent.token, sent.epoch);
@@ -501,7 +499,7 @@ async function recordStageDecision(rt: StudioRuntime, address: StudioAddress, in
    kind: "decision", stageId: "shot-plan", id: approval.id, budgetId: budget?.value.budgetId ?? null,
   });
   return [...own, ...(budget === null ? [] : [{ path: budget.path, value: { ...budget.value }, create: true }]),
-  ...(listening === null ? [] : [{ path: listening.path, value: { ...listening.value }, create: false }])];
+   ...(listening === null ? [] : [{ path: listening.path, value: { ...listening.value }, create: false }])];
  };
  const prepareWrites = Object.assign(prepareDecisionWrites, { stageId: input.stageId });
  const recordOptions = { ...options, prepareWrites };

@@ -242,7 +242,7 @@ export async function prepareStudioCallBudgetCharge(tx: StudioReader & { set(pat
   const budget = budgetId === null ? null : await readStudioCallBudget(tx, address, budgetId);
   if (budget === null || budget.ceilingMicros === null) {
     if (work !== null && isStudioEditorialStage(work.stageId)) throw new StudioEditorialBudgetUnconfirmed();
-    return () => { };
+    return () => {};
   }
   const remaining = budget.ceilingMicros - budget.committedMicros;
   if (micros > remaining) throw new StudioCallBudgetExceeded(budget.ceilingMicros, Math.max(0, remaining), micros);

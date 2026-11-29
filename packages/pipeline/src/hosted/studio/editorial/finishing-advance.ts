@@ -26,7 +26,7 @@ import { readStageBinding, readStageCalls, readStageCallsHead, readStageSourceFe
 import { loadStudioStageRegistry, studioStageNotApplicable } from "../stage-registry.ts";
 import { recordFinishingTechnique } from "../techniques/finishing-run.ts";
 import { writeStudioCaptions } from "./captions.ts";
-import { cutModelOfVersion, type StudioCutModel } from "./cut-model.ts";
+import { cutModelOfVersion, expandResolvedPassages, type StudioCutModel } from "./cut-model.ts";
 import { readMediaFacts } from "./facts.ts";
 import { canMakeFinal, colorReelModel, editorialStageScope, finishingLock, finishingStatusPath } from "./finishing-candidates.ts";
 import { cutPlan, pausesPlan, reelPlan } from "./plans.ts";
@@ -194,8 +194,10 @@ export async function advanceFinishing(rt: StudioRuntime, address: StudioAddress
     }
     return { renders };
   }
-  const model = await cutModelOfVersion(rt.db, address, decision.revision);
-  if (!model) return { renders };
+  const authored = await cutModelOfVersion(rt.db, address, decision.revision);
+  if (!authored) return { renders };
+  const model = expandResolvedPassages(authored, state);
+  if (model.items.some((item) => item.track === "V1" && item.source === null)) return { renders };
   const sources = await sourceInputs(rt, address, model);
   if (!sources) return { renders };
   for (const item of sources.refs) {
