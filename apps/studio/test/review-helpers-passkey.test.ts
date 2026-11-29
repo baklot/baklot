@@ -27,17 +27,16 @@ async function signIn(local: StudioLocalStack, page: Page): Promise<void> {
 
 /** A stack and a browser signed in as the person, the state a lane finds the shared session in when it starts. The stack closes with the browser, whatever happens. */
 async function withSignedInPerson(body: (local: StudioLocalStack, session: BrowserSession) => Promise<void>): Promise<void> {
-  const local = await startStudioLocalStack({ accounts: [PERSON], bundleDir: await testBundleDirectory() });
+  skew.ms = 0;
+  const local = await startStudioLocalStack({ accounts: [PERSON], bundleDir: await testBundleDirectory(), clock: { now: () => Date.now() + skew.ms } });
   await withBrowser(() => local.close(), () => openBrowserSession(), async (session) => {
     await signIn(local, session.page);
     await body(local, session);
   });
 }
 
-/** The studio's clock stands a fresh window and a second past the sign-in, as the shared session's does at the lane after a long one. */
-function lapseFreshWindow(local: StudioLocalStack): void {
-  Object.assign(local.deps, { clock: { now: () => Date.now() + FRESH_WINDOW_MS + 1_000 } });
-}
+/** How far the studio's clock stands past real time. The stack reads this clock on every request, so moving it moves the studio's own sense of the fresh window. */
+const skew = { ms: 0 };
 
 async function isFresh(page: Page): Promise<boolean> {
   return page.evaluate(async () => {
@@ -74,7 +73,7 @@ describe("enrolling a virtual passkey on a page whose sign-in may have outlived 
 
   test("past the window the screen offers no button; the page signs in again with the new code and then enrols", async () => {
     await withSignedInPerson(async (local, session) => {
-      lapseFreshWindow(local);
+      skew.ms = FRESH_WINDOW_MS + 1_000;
       // The premise: the state the lane meets is the studio's own, a screen that says to sign in again and has no button.
       expect(await isFresh(session.page)).toBe(false);
       const screen = await passkeyScreen(session.page, local.origin);
@@ -91,7 +90,7 @@ describe("enrolling a virtual passkey on a page whose sign-in may have outlived 
 
   test("past the window, a page given no mail capture stops by name and neither signs in nor enrols", async () => {
     await withSignedInPerson(async (local, session) => {
-      lapseFreshWindow(local);
+      skew.ms = FRESH_WINDOW_MS + 1_000;
       const sent = local.resend.messages().length;
       await expect(addVirtualPasskey(session.page)).rejects.toThrow("asks to sign in again, and this page was given no mail capture");
       expect(local.resend.messages().length).toBe(sent);
