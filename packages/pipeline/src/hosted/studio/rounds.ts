@@ -1,4 +1,4 @@
-import type { HumanStage, Role } from "../../../../core/src/studio/common.ts";
+import type { HumanStage, Role, StudioMedium } from "../../../../core/src/studio/common.ts";
 import type { StudioPolicySnapshot } from "../../../../core/src/studio/policy.ts";
 import type { StudioReviewOutcome, StudioReviewVersion } from "../../../../core/src/studio/review.ts";
 import type { Json, StateDatabase, StateTransaction } from "../production-state.ts";
@@ -138,17 +138,18 @@ async function accessFor(tx: StateTransaction, address: StudioAddress, person: S
   return access;
 }
 
-function canDecide(access: StudioAccess, policy: StudioPolicySnapshot, round: StudioRoundStage): boolean {
+function canDecide(access: StudioAccess, policy: StudioPolicySnapshot, round: StudioRoundStage, medium: StudioMedium): boolean {
   if (studioEligibility(policy, access.person, round.humanStage, access.address.accountId) === null) return false;
   if (access.viewer.kind === "owner") return true;
   if (access.viewer.role === "delegate") return false;
-  const direct = studioVisibleStages(loadStudioStageRegistry(), access.viewer, []);
+  const direct = studioVisibleStages(loadStudioStageRegistry(), access.viewer, [], medium);
   return direct.has(round.stageId) && (access.viewer.role !== "screener" || round.humanStage === "screening");
 }
 
-function mediaTarget(round: StudioRoundStage): { readonly stageId: StageId; readonly artifactId: string } | null {
+/** The media target is the copy the person is shown for this medium. */
+export function studioRoundMediaTarget(round: StudioRoundStage, medium: StudioMedium): { readonly stageId: StageId; readonly artifactId: string } | null {
   if (round.reviewMedia !== undefined) return round.reviewMedia;
-  if (round.humanStage === "screening") return { stageId: "animatic", artifactId: "animatic" };
+  if (round.humanStage === "screening") return { stageId: medium === "audio" ? "screening" : "animatic", artifactId: "animatic" };
   if (round.humanStage === "take") return { stageId: "takes", artifactId: "reel/takes" };
   if (round.humanStage === "cut") return { stageId: "cut", artifactId: "edit-decision" };
   return null;
@@ -160,7 +161,7 @@ interface RoundMediaSnapshot {
   readonly read: StudioReviewMediaRead | null;
 }
 async function mediaOf(db: StateDatabase, address: StudioAddress, round: StudioRoundStage, production: StudioProductionView): Promise<RoundMediaSnapshot> {
-  const target = mediaTarget(round);
+  const target = studioRoundMediaTarget(round, production.state.medium ?? "picture");
   if (target === null) return { required: false, target: null, read: null };
   const artifact = production.state.artifacts.get(target.artifactId);
   if (artifact === undefined) return { required: true, target: null, read: null };
@@ -299,7 +300,7 @@ async function roundSnapshot(rt: StudioRuntime, address: StudioAddress, person: 
   const items = record === null ? [] : currentItems(review, record);
   const version = record?.version ?? null;
   const live = rosterOf(reviewersOf(round, production.state.policy, review, address.accountId));
-  const eligible = canDecide(access, production.state.policy, round) && independentReviewer(round, record, person, live);
+  const eligible = canDecide(access, production.state.policy, round, production.state.medium ?? "picture") && independentReviewer(round, record, person, live);
   const eligibleScreeners = reviewersOf(round, production.state.policy, review, address.accountId).screener ?? [];
   const decisions = record?.decisions.filter((decision) => decision.decision !== undefined
     && (version?.round === undefined || decision.subject.kind === "shot" && items.includes(decision.subject.shotId))) ?? [];
@@ -325,7 +326,10 @@ async function roundSnapshot(rt: StudioRuntime, address: StudioAddress, person: 
   const invite = round.humanStage === "screening" && access.viewer.kind === "owner" && eligibleScreeners.length === 0
     ? { text: "Invite a screener", path: `/studio/${encodeURIComponent(address.productionId)}/invite?role=screener` } : null;
   const why = !eligible ? (round.humanStage === "screening" && access.viewer.kind === "owner"
-    ? "A screener makes this call: someone who did not make the film. Invite one to watch it straight through." : "You are not asked to make this call.")
+    ? production.state.medium === "audio"
+      ? "A screener makes this call: someone who did not make the episode. Invite one to listen straight through."
+      : "A screener makes this call: someone who did not make the film. Invite one to watch it straight through."
+    : "You are not asked to make this call.")
     : !mediaReady ? "The review copy is still being prepared."
     : !versionCurrent && !round.opensAtCall ? "Nothing is open for your call here yet." : null;
   const openNoteIds = notes.filter((note) => note.state === "open" || note.state === "sent").map((note) => note.note.id).sort();

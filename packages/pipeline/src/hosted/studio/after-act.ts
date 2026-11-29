@@ -11,11 +11,11 @@ import { loadStudioAgentTasks } from "./agent-instructions.ts";
 import { advanceAgentGateWork, advanceAgentWork, closeProductionAgentWork } from "./agent-work.ts";
 import type { StudioAgentReviewSourcePort } from "./agent-ports.ts";
 import { readStudioArtifact } from "./artifact-store.ts";
-import { readStudioCommission, studioCommissionPath } from "./commission-store.ts";
+import { productionMedium, readStudioCommission, studioCommissionPath } from "./commission-store.ts";
 import { requestStudioReviewMedia, studioReviewCopyHandoff } from "./review-media.ts";
 import { loadStageBindingSource, readStagePinsFence, readStageSourceFence, stageBindingFrom } from "./stage-calls.ts";
 import { effectiveStageDefinition, loadStudioStageRegistry } from "./stage-registry.ts";
-import { STUDIO_STAGE_MODULES } from "./stages/index.ts";
+import { studioStageModuleFor } from "./stages/modules.ts";
 import { STUDIO_GENERATE_ACTION_KIND, STUDIO_INTERPRET_ACTION_KIND, STUDIO_MEDIA_ACTION_KIND } from "./kind.ts";
 import { isStudioLibrary, STUDIO_LIBRARY_PRODUCTION_ID } from "./library.ts";
 import { recoverFinishedStudioAssetGeneration } from "./asset-generation-request.ts";
@@ -122,12 +122,13 @@ async function requestCurrentCopy(rt: StudioRuntime, address: StudioAddress, inp
     boundSubject.revision !== subject.revision || boundSubject.digest !== subject.digest) {
     throw new StateConflict("review copy source unavailable");
   }
-  const hook = STUDIO_STAGE_MODULES[input.stageId].reviewSource;
+  const hook = studioStageModuleFor(input.stageId, scope.medium).reviewSource;
   if (hook === undefined) throw new StateConflict("review copy source unavailable");
   const source = await hook(rt, address, primary.revision, input.stageId);
   const checked = validateReviewSource(source);
   if (!checked.valid || checked.value.productionId !== address.productionId || checked.value.stageId !== input.stageId ||
-    checked.value.version !== primary.revision || !checked.value.programs.some((item) => item.digest === primary.digest)) throw new StateConflict("review copy source unavailable");
+    checked.value.version !== primary.revision || !(checked.value.programs.some((item) => "digest" in item && item.digest === primary.digest) ||
+      checked.value.tracks.some((track) => track.items.some((item) => item.source?.artifactId === primary.artifactId && item.source.revision === primary.revision && item.source.digest === primary.digest)))) throw new StateConflict("review copy source unavailable");
   if (subject.artifactId !== primary.artifactId) {
     const matching = checked.value.tracks.flatMap((track) => track.items).filter((item) => item.source?.artifactId === subject.artifactId &&
       item.source.revision === subject.revision && item.source.digest === subject.digest);
@@ -183,7 +184,7 @@ async function advanceAgents(rt: StudioRuntime, address: StudioAddress, act: Stu
     if (act.kind === "media_ready" && input.stageId === act.stageId && answer.kind === "ready" && answer.version === act.version) signalVerified = true;
     if (scope === undefined && answer.kind === "waiting" && signalVerified) {
       if (expectedEpoch === null) {
-        if (STUDIO_STAGE_MODULES[input.stageId].reviewSourceDeferred !== true) await requestCurrentCopy(runtime, target, input, expectedEpoch);
+        if (studioStageModuleFor(input.stageId, await productionMedium(runtime.db, target)).reviewSourceDeferred !== true) await requestCurrentCopy(runtime, target, input, expectedEpoch);
       } else mediaReviewRequired = true;
     }
     if (answer.kind === "failed") throw new StateConflict("review copy failed");
@@ -240,6 +241,8 @@ async function advanceStudies(rt: StudioRuntime, address: StudioAddress, act: St
   if (pass.boardChanged) await advanceIntent(rt, address, act, expectedEpoch, scope);
   // The animatic follows the greenlight and each source or copy that finishes. A reviewed pass starts nothing new. Dynamic like the engine above: the maker reaches generation.
   if (scope === undefined) await (await import("./animatic-continuation.ts")).advanceStudioAnimaticAfterAct(rt, address, expectedEpoch);
+  // The listening maker also reaches generation and must stay outside the front-door static import closure.
+  if (scope === undefined) await (await import("./audio/continuation.ts")).advanceStudioListeningRoughAfterAct(rt, address, act, expectedEpoch);
   // Raised after the board-changed intent advance, so one request's held reads cannot skip the others.
   if (pass.held) throw new StudioFollowOnHeld();
 }

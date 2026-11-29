@@ -1,5 +1,19 @@
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import { MemoryStateDatabase } from "../../../packages/pipeline/src/hosted/memory-state.ts";
+import { hostedProductionPath, type Json, type Production } from "../../../packages/pipeline/src/hosted/production-state.ts";
+import { publishJsonValue } from "../../../packages/pipeline/src/hosted/state-values.ts";
+import { readStudioArtifact, writeStudioArtifact } from "../../../packages/pipeline/src/hosted/studio/artifact-store.ts";
+import { addStudioRecording } from "../../../packages/pipeline/src/hosted/studio/audio/recordings.ts";
+import { studioHeadPath, studioProductionScope, type StudioControllerHead } from "../../../packages/pipeline/src/hosted/studio/contract.ts";
+import { recompileStudioPlan, startStudioIntent } from "../../../packages/pipeline/src/hosted/studio/controller.ts";
+import { loadStudioRun } from "../../../packages/pipeline/src/hosted/studio/controller-core.ts";
+import { importedStageHeadPath, readImportedRecordText, writeImportedProduction } from "../../../packages/pipeline/src/hosted/studio/imported.ts";
+import { inviteToStudioProduction } from "../../../packages/pipeline/src/hosted/studio/invitations.ts";
+import { STUDIO_TITLE_FORMAT, studioTitlePath } from "../../../packages/pipeline/src/hosted/studio/title.ts";
+import { audioRecordingFixture, AUDIO_CLOCK } from "../../../packages/pipeline/test/studio/fixtures/audio-recording.ts";
+import { studioWorkspaceRoutes } from "../server/routes/workspace.ts";
+import { signIn as signInDirect, withServer } from "./agent-support.ts";
+import { loopbackRequest, testDeps } from "./support.ts";
 import type { StudioProductionFrameView } from "../../../packages/pipeline/src/hosted/studio/stage-view.ts";
 import type { StudioCheckpointView, StudioProductionSettingsView } from "../../../packages/pipeline/src/hosted/studio/workspace.ts";
 import type { StudioTeamView } from "../../../packages/pipeline/src/hosted/studio/team.ts";
@@ -180,3 +194,101 @@ test("a checkpoint's stages are the frame's stages of the same phases", async ()
   const phases = new Set(["commission", "concept", "world", "structure", "script", "direction"]);
   expect(intent.stages.map(({ id, stamp, word }) => ({ id, stamp, word }))).toEqual(frame.phases.filter((phase) => phases.has(phase.id)).flatMap((phase) => phase.stages.map(({ id, stamp, word }) => ({ id, stamp, word }))));
 }, TIMEOUT_MS);
+
+test("workspace pages return metadata, not recording-derived documents or external mirror content", async () => {
+  const w = await audioRecordingFixture({ locked: false });
+  try {
+    const headPath = studioHeadPath(w.address.accountId, w.address.productionId);
+    const productionPath = hostedProductionPath(w.address.accountId, w.address.productionId);
+    const production = await w.db.get<Production>(productionPath);
+    if (!production || !production.state || typeof production.state !== "object" || Array.isArray(production.state)) throw new Error("audio production missing");
+    await w.db.transaction(async (tx) => {
+      tx.set(studioTitlePath(w.address.accountId, w.address.productionId), { format: STUDIO_TITLE_FORMAT, title: "A recorded conversation" });
+      tx.delete(headPath);
+      tx.set(productionPath, { ...production, state: { ...production.state as Record<string, Json>, engine: null } });
+    });
+    const compiled = await recompileStudioPlan(w.db, w.address, { clock: AUDIO_CLOCK });
+    if (!compiled.pointer || compiled.failures.length) throw new Error(JSON.stringify(compiled.failures));
+    await startStudioIntent(w.db, w.address, { clock: AUDIO_CLOCK });
+    const head = await w.db.get<StudioControllerHead>(headPath);
+    if (!head) throw new Error("audio head missing");
+    const run = await loadStudioRun(w.db, w.address, head);
+    const locked = { ...run, run: { ...run.run, stations: run.run.stations.map((station) => station.slug === "intent" ? { ...station, status: "locked" } : station) } };
+    const runRef = await publishJsonValue(w.db, studioProductionScope(w.address.accountId, w.address.productionId), "studio-run", locked as unknown as Json);
+    await w.db.transaction(async (tx) => tx.set(headPath, { ...head, runRef }));
+    await w.grant();
+    const added = await addStudioRecording(w.rt, w.address, w.input);
+    const recording = { artifactId: added.artifactId, revision: added.revision, digest: `sha256:${w.input.hex}` };
+    const secret = "Private transcript and recording-derived heading";
+    const transcript = { schemaVersion: 1 as const, recordingId: "interview", recording, words: [{ text: secret, startMs: 0, endMs: 20 }], text: secret };
+    const written = await writeStudioArtifact(w.db, {
+      ...w.address, artifactId: "transcript/interview/1", type: "transcript", baseRevision: null, content: transcript,
+      author: { kind: "system", component: "studio.transcribe" }, origin: "transform", summary: secret,
+      inputs: [recording], inputDigest: recording.digest,
+    }, { clock: AUDIO_CLOCK });
+    const script = await readStudioArtifact(w.db, { ...w.address, artifactId: "script" });
+    if (!script || !script.content || typeof script.content !== "object" || Array.isArray(script.content) || !Array.isArray(script.content["scenes"])) throw new Error("script missing");
+    const content = { ...script.content, scenes: script.content["scenes"].map((scene) => {
+      if (!scene || typeof scene !== "object" || Array.isArray(scene)) throw new Error("scene missing");
+      return { ...scene, heading: secret };
+    }) };
+    await writeStudioArtifact(w.db, {
+      ...w.address, artifactId: "script", type: "script", baseRevision: script.pointer.revision, content,
+      author: w.person, origin: "human_edit", summary: secret,
+      inputs: [{ artifactId: written.artifactId, revision: written.revision, digest: written.digest }], inputDigest: written.digest,
+    }, { clock: AUDIO_CLOCK });
+    const deps = testDeps({ db: w.db, clock: { now: AUDIO_CLOCK } });
+    const ownerSession = await signInDirect(deps, w.address.accountId);
+    const delegateSession = await signInDirect(deps, "workspace_audio_delegate");
+    await inviteToStudioProduction(w.rt, w.address, { owner: w.person, email: "workspace_audio_delegate@example.test", role: "delegate", mintAccount: async () => "workspace_audio_delegate" });
+
+    const mirror = await writeImportedProduction(w.db, {
+      owner: w.person, title: "External audio mirror", media: null,
+      records: [{
+        name: "Transcript", kind: "document", source: "transcript.json", recordedAt: null, mediaType: "application/json",
+        bytes: null, sha256: "a".repeat(64), size: secret.length, content: { text: secret }, durationSeconds: null,
+        summary: secret, views: [{ stageId: "pages", blocks: [{ type: "read", text: secret }] }], acceptance: null, checks: [], costMicros: null,
+      }],
+      state: {
+        hostedAdmission: "imported-v1", stateFormat: "imported-state-v1", form: "podcast", story: "documentary/interview", medium: "audio", recordedAs: null,
+        import: {
+          source: { kind: "repository", path: "test/external-mirror", revision: "b".repeat(40) }, sourceDigest: `sha256:${"c".repeat(64)}`,
+          importedAt: new Date(AUDIO_CLOCK()).toISOString(), importedBy: { kind: "system", component: "import" }, importId: "external-audio",
+          costMicros: null, costs: [],
+        },
+      },
+    }, { clock: AUDIO_CLOCK, dryRun: false });
+    const mirrorAddress = { accountId: w.address.accountId, productionId: mirror.productionId };
+    const mirrorHead = await w.db.get<{ readonly recordIds: readonly string[] }>(importedStageHeadPath(mirrorAddress, "pages"));
+    if (!mirrorHead?.recordIds[0]) throw new Error("imported transcript missing");
+    await withServer(deps, [studioWorkspaceRoutes(w.rt)], async (port) => {
+      const paths = ["/team", "/settings", "/checkpoints/intent", "/checkpoints/produce", "/checkpoints/deliver"];
+      for (const withdrawn of [false, true]) {
+        if (withdrawn) await w.withdraw();
+        for (const [productionId, sessions] of [
+          [w.address.productionId, [ownerSession, delegateSession]],
+          [mirror.productionId, [ownerSession]],
+        ] as const) {
+          for (const session of sessions) for (const path of paths) {
+            const response = await loopbackRequest(port, { method: "GET", path: `/api/studio/productions/${productionId}${path}`, headers: { cookie: session.cookie } });
+            expect([path, response.status]).toEqual([path, 200]);
+            expect(response.body).not.toContain(secret);
+            const view = JSON.parse(response.body) as Record<string, unknown>;
+            if (path === "/team") {
+              expect(Object.keys(view).sort()).toEqual(["agents", "changes", "imported", "mayManage", "owner", "people", "productionId", "title"]);
+            } else if (path === "/settings") {
+              expect(Object.keys(view).sort()).toEqual(["imported", "leftLine", "limitsLink", "productionId", "rows", "spend", "title"]);
+            } else {
+              expect(Object.keys(view).sort()).toEqual(["checkpoint", "heading", "line", "productionId", "stages", "stamp", "title", "word"]);
+              for (const stage of view["stages"] as readonly Record<string, unknown>[]) expect(Object.keys(stage).sort()).toEqual(["id", "label", "stamp", "word"]);
+            }
+          }
+        }
+      }
+      // An external mirror has no studio source reference: its own record remains readable, even after this grant was withdrawn.
+      expect((await readImportedRecordText(w.db, mirrorAddress, "pages", mirrorHead.recordIds[0]!))?.text).toBe(secret);
+    });
+  } finally {
+    await w.close();
+  }
+});

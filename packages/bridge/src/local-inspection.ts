@@ -5,7 +5,7 @@ import { join } from "node:path";
 import { Readable } from "node:stream";
 import { pipeline } from "node:stream/promises";
 import type { ArtifactStore } from "../../core/src/ports.ts";
-import { IsolatedMediaClient, isolatedStudioMediaProbe } from "./isolated-media.ts";
+import { frameTimelineInspection, IsolatedMediaClient, isolatedStudioMediaProbe } from "./isolated-media.ts";
 import { DECODER_TIMEOUT_MS, REVIEW_MEDIA_TIMEOUT_MS } from "./sandbox-launch.ts";
 import { MEDIA_PROBE_TIMEOUT_MS } from "./review-profile.ts";
 
@@ -24,10 +24,12 @@ export function localInspectionRunner(options: LocalInspectionRunnerOptions = {}
  return async (operation, metadata, bytes) => {
   if (process.env.NODE_ENV === "production") throw new Error("Local inspection is unavailable in production");
   if (!("operation" in metadata) || metadata.operation !== operation) throw new Error("Decoder operation does not match metadata");
-  const encoded = Buffer.from(JSON.stringify(metadata), "utf8").toString("base64url");
-  if (encoded.length > 16384) throw new Error("Decoder request metadata exceeds its limit");
-  const limit = operation === "review_media" ? MAX_REVIEW_RESPONSE : MAX_RESPONSE;
-  const operationTimeout = operation === "review_media" ? REVIEW_MEDIA_TIMEOUT_MS : operation === "probe_media" ? MEDIA_PROBE_TIMEOUT_MS : DECODER_TIMEOUT_MS;
+  const framed = (operation === "review_media" && "parts" in metadata) || operation === "listening_rough"
+   ? frameTimelineInspection(metadata, Readable.from([bytes])) : null;
+  const encoded = framed ? operation === "listening_rough" ? "listening-rough-v1" : "review-media-v1" : Buffer.from(JSON.stringify(metadata), "utf8").toString("base64url");
+  if (!framed && encoded.length > 16384) throw new Error("Decoder request metadata exceeds its limit");
+  const limit = operation === "review_media" || operation === "listening_rough" ? MAX_REVIEW_RESPONSE : MAX_RESPONSE;
+  const operationTimeout = operation === "review_media" || operation === "listening_rough" ? REVIEW_MEDIA_TIMEOUT_MS : operation === "probe_media" ? MEDIA_PROBE_TIMEOUT_MS : DECODER_TIMEOUT_MS;
   const timeout = options.timeoutMs ?? operationTimeout;
   if (!Number.isSafeInteger(timeout) || timeout < 1 || timeout > operationTimeout) throw new Error("Invalid local decoder timeout");
   const spool = await mkdtemp(join(tmpdir(), "backlot-local-inspection-"));
@@ -61,7 +63,7 @@ export function localInspectionRunner(options: LocalInspectionRunnerOptions = {}
    child.once("error", result.reject);
    child.once("close", code => result.resolve(code));
    try {
-    const [, code] = await Promise.all([pipeline(Readable.from([bytes]), child.stdin), result.promise]);
+    const [, code] = await Promise.all([pipeline(framed?.stream ?? Readable.from([bytes]), child.stdin), result.promise]);
     if (failure) throw failure;
     if (code !== 0) throw new Error(`Local decoder failed: ${Buffer.concat(errors).toString("utf8").slice(-1000)}`);
     return Buffer.concat(chunks);

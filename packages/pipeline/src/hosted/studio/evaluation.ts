@@ -253,7 +253,7 @@ function waitsOf(ref: StudioUnitRef, unavailable: Readonly<Record<string, readon
 }
 
 /** The audio media a unit resolves to (03 section 1.2): the voice, score and sound artifacts of the production. */
-const AUDIO_MEDIA_TYPES: readonly string[] = ["voice-take", "score-take", "sound"];
+const AUDIO_MEDIA_TYPES: readonly string[] = ["voice-take", "score-take", "sound", "recording"];
 
 /** The shot ids a passage unit joins, in order: the compiled plan's passage, else the passage document's own segments. Null when neither names it. */
 function passageSegments(state: StudioBindingState, unit: StudioUnitRef): readonly string[] | null {
@@ -289,7 +289,9 @@ function joinDependencies(ref: StudioUnitRef, state: StudioBindingState): string
 export function liveResolveOutputs(unit: StudioUnitRef, state: StudioBindingState): readonly string[] | null {
  switch (unit.kind) {
   case "intent": {
-   const digests = ["production-plan", "board", "animatic"].map((artifactId) => state.artifacts.get(artifactId)?.digest);
+   // A sound-only production has no board: its intent is the plan and the listening rough (the animatic artifact).
+   const ids = (state.medium ?? "picture") === "audio" ? ["production-plan", "animatic"] : ["production-plan", "board", "animatic"];
+   const digests = ids.map((artifactId) => state.artifacts.get(artifactId)?.digest);
    return digests.every((digest): digest is string => digest !== undefined) ? digests : null;
   }
   case "shot":

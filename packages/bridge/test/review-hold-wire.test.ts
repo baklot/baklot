@@ -79,7 +79,7 @@ describe("review decoder send fence", () => {
     async complete() { completed++; },
    };
    expect(await client.reviewMedia({ sourceDigest: source.digest, programMediaType: "audio/mpeg", rate: 25, windows: [] }, store, boundary)).toEqual(outcome);
-   expect([requests, authorizations, signals, completed]).toEqual([1, 1, 1, 1]);
+   expect([requests, authorizations, signals, completed]).toEqual([1, 2, 1, 1]);
    expect(await store.verify(outputDigest)).toBe(true);
   } finally { server.close(); await rm(dir, { recursive: true, force: true }); }
  });

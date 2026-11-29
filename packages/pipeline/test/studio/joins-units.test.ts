@@ -36,7 +36,7 @@ describe("units of a plan with a passage and a generated bridge", () => {
     await seedJoinsProduction(db);
     const state = await loadStudioBindingState(db, ADDRESS, null);
     if (!state.plan.ok) throw new Error(JSON.stringify(state.plan.failures));
-    expect(studioProduceRefs(state.plan.plan).map((ref) => ref.id)).toEqual(PRODUCE_UNITS);
+    expect(studioProduceRefs(state).map((ref) => ref.id)).toEqual(PRODUCE_UNITS);
     expect(studioUnitOf("passage/P1")).toEqual(passageUnit("P1"));
     expect(studioUnitOf(`bridge/${BRIDGE_ID}`)).toEqual(bridgeUnit("SH02", "SH03"));
   });

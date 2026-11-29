@@ -51,12 +51,7 @@
     },
     "prompt": {
       "$ref": "https://backlot.local/contracts/studio/common.schema.json#/$defs/nonEmptyString",
-      "description": "The prompt of a generated bridge. Its name is a choice, not a spec field.",
-      "x-finding": {
-        "ref": "docs/plans/studio-application/stations/06-direction-and-preproduction.md station 23, change loop (06:161)",
-        "status": "open",
-        "note": "The bridge prompt fields are named in the spec but not defined; this optional string is the narrowest shape, and its name needs review."
-      }
+      "description": "The prompt of a generated bridge. Its name is a choice, not a spec field."
     }
   },
   "allOf": [
@@ -95,6 +90,31 @@
           "properties": {
             "correspondence": {}
           }
+        }
+      }
+    },
+    {
+      "description": "A generated bridge carries its prompt (L-IJ 5.1).",
+      "if": {
+        "type": "object",
+        "required": [
+          "method"
+        ],
+        "properties": {
+          "method": {
+            "const": "generated_bridge"
+          }
+        }
+      },
+      "then": {
+        "type": "object",
+        "additionalProperties": true,
+        "description": "a generated bridge requires its prompt (L-IJ 5.1)",
+        "required": [
+          "prompt"
+        ],
+        "properties": {
+          "prompt": {}
         }
       }
     }

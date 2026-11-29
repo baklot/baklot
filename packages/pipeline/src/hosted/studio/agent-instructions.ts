@@ -3,12 +3,12 @@ import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { studioAgentRoleIdSchema, validateStudioAgentCharter, type StudioAgentCharter } from "../../../../core/src/studio/agent-charter.ts";
 import { validateStudioAgentRules, type StudioAgentRules } from "../../../../core/src/studio/agent-rules.ts";
-import { validateStudioAgentTask, validateStudioAgentTaskForStage, type StudioAgentTask } from "../../../../core/src/studio/agent-task.ts";
-import { creativeStationSchema, type CreativeStation } from "../../../../core/src/studio/common.ts";
+import { studioAgentTaskForMedium, validateStudioAgentTask, validateStudioAgentTaskForStage, type StudioAgentTask } from "../../../../core/src/studio/agent-task.ts";
+import { creativeStationSchema, type CreativeStation, type StudioMedium } from "../../../../core/src/studio/common.ts";
 import type { StudioAgentWorkRecord } from "../../../../core/src/studio/agent-work.ts";
 import { studioDigest } from "./contract.ts";
 import { AGENT_ANSWER_SCHEMAS, type AgentAnswerSchemaName } from "./agent-answers.ts";
-import { loadStudioStageRegistry, type StudioStageRegistry } from "./stage-registry.ts";
+import { effectiveStageDefinition, loadStudioStageRegistry, type StudioStageRegistry } from "./stage-registry.ts";
 
 type Role = StudioAgentCharter["role"];
 export interface StudioAgentInstructionRegistry {
@@ -21,6 +21,7 @@ export interface StudioAgentInstructionSelection {
   readonly subjectMaker?: StudioAgentSubjectMaker | null;
   readonly instructions?: StudioAgentInstructionRegistry;
   readonly tasks?: StudioAgentTasks;
+  readonly medium?: StudioMedium;
 }
 export interface StudioAgentInstructions {
   readonly rules: readonly string[];
@@ -98,40 +99,50 @@ export function readStudioAgentTasks(
     if (Object.hasOwn(tasks, task.stage)) throw new Error(`${path}: duplicate task stage`);
     tasks[task.stage] = task;
   }
+  const audioScope = { medium: "audio" as const, form: null, story: null };
+  const audioStages = Object.fromEntries(creativeStationSchema.options.map((id) =>
+    [id, effectiveStageDefinition(registry, id, audioScope).definition])) as Record<CreativeStation, typeof registry.byId[CreativeStation]>;
+  const audioTasks = Object.fromEntries(creativeStationSchema.options.map((id) =>
+    [id, studioAgentTaskForMedium(tasks[id], "audio")])) as Record<CreativeStation, StudioAgentTask>;
   for (const id of creativeStationSchema.options) {
     const path = join(taskDirectory, `${id}.json`);
-    const task = tasks[id];
+    const base = tasks[id];
     const stage = registry.byId[id];
     if (!stage) throw new Error(`${path}: stage is absent from registry`);
-    requireValid(path, validateStudioAgentTaskForStage(task, stage, registry.byId, tasks));
-    const roles = [task.make?.role, task.revise?.role, ...task.reads.map((read) => read.role)];
-    for (const role of roles) {
-      if (role !== undefined && !Object.hasOwn(instructions.charters, role)) throw new Error(`${path}: role ${role} has no charter`);
-    }
-    if (task.make !== null) {
-      if (stage.maker.kind !== "agent" || task.make.role !== stage.maker.role) throw new Error(`${path}: make role must match the stage maker`);
-      if (new Set(task.make.targets).size !== task.make.targets.length) throw new Error(`${path}: duplicate make target`);
-    }
-    const readers = new Set<Role>();
-    for (const read of task.reads) {
-      if (readers.has(read.role)) throw new Error(`${path}: duplicate read role ${read.role}`);
-      readers.add(read.role);
-    }
-    if (task.revise !== null) {
-      const destinationId = task.revise.at ?? id;
-      const destination = registry.byId[destinationId];
-      const destinationTask = tasks[destinationId];
-      if (!destination || !destinationTask) throw new Error(`${path}: revision destination is absent`);
-      if (task.revise.returns === "document") {
-        if (destination.maker.kind !== "agent" || destination.maker.role !== task.revise.role) {
-          throw new Error(`${path}: revision role must match the destination maker`);
-        }
-        const reviseOnly = destinationId === id && destinationTask.make === null && destination.artifacts.patterns.length > 0;
-        if (destinationTask.make?.returns !== "document" && !reviseOnly) throw new Error(`${path}: revision destination has no document task`);
-      } else if (destinationId !== id || stage.maker.kind !== "generation" || stage.readers[0] !== task.revise.role) {
-        throw new Error(`${path}: generation revision must use the first reader of its generation stage`);
+    const validateArm = (task: StudioAgentTask, stage: typeof registry.byId[CreativeStation],
+      stages: typeof registry.byId, armTasks: StudioAgentTasks): void => {
+      requireValid(path, validateStudioAgentTaskForStage(task, stage, stages, armTasks));
+      const roles = [task.make?.role, task.revise?.role, ...task.reads.map((read) => read.role)];
+      for (const role of roles) {
+        if (role !== undefined && !Object.hasOwn(instructions.charters, role)) throw new Error(`${path}: role ${role} has no charter`);
       }
-    }
+      if (task.make !== null) {
+        if (stage.maker.kind !== "agent" || task.make.role !== stage.maker.role) throw new Error(`${path}: make role must match the stage maker`);
+        if (new Set(task.make.targets).size !== task.make.targets.length) throw new Error(`${path}: duplicate make target`);
+      }
+      const readers = new Set<Role>();
+      for (const read of task.reads) {
+        if (readers.has(read.role)) throw new Error(`${path}: duplicate read role ${read.role}`);
+        readers.add(read.role);
+      }
+      if (task.revise !== null) {
+        const destinationId = task.revise.at ?? id;
+        const destination = stages[destinationId];
+        const destinationTask = armTasks[destinationId];
+        if (!destination || !destinationTask) throw new Error(`${path}: revision destination is absent`);
+        if (task.revise.returns === "document") {
+          if (destination.maker.kind !== "agent" || destination.maker.role !== task.revise.role) {
+            throw new Error(`${path}: revision role must match the destination maker`);
+          }
+          const reviseOnly = destinationId === id && destinationTask.make === null && destination.artifacts.patterns.length > 0;
+          if (destinationTask.make?.returns !== "document" && !reviseOnly) throw new Error(`${path}: revision destination has no document task`);
+        } else if (destinationId !== id || stage.maker.kind !== "generation" || stage.readers[0] !== task.revise.role) {
+          throw new Error(`${path}: generation revision must use the first reader of its generation stage`);
+        }
+      }
+    };
+    validateArm(base, stage, registry.byId, tasks);
+    if (base.media !== undefined) validateArm(audioTasks[id], audioStages[id], audioStages, audioTasks);
   }
   return tasks;
 }
@@ -152,12 +163,14 @@ export function instructionsFor(
 ): StudioAgentInstructions {
   const tasks = options.tasks ?? loadStudioAgentTasks();
   const registry = options.instructions ?? loadStudioAgentInstructions();
-  const stageTask = tasks[work.stageId];
-  if (!stageTask) throw new StudioAgentInstructionsRefused("not_built", "No task is registered for this stage.");
+  const declaredTask = tasks[work.stageId];
+  if (!declaredTask) throw new StudioAgentInstructionsRefused("not_built", "No task is registered for this stage.");
+  const stageTask = studioAgentTaskForMedium(declaredTask, options.medium ?? "picture");
   let selected: { readonly role: Role; readonly task: string; readonly maxOutputTokens: number; readonly enabled: boolean; readonly returns?: string } | null | undefined;
   if (work.kind === "make") selected = stageTask.make;
   else if (work.kind === "revise") {
-    const source = work.notesStageId === null ? stageTask : tasks[work.notesStageId];
+    const sourceTask = work.notesStageId === null ? declaredTask : tasks[work.notesStageId];
+    const source = sourceTask === undefined ? undefined : studioAgentTaskForMedium(sourceTask, options.medium ?? "picture");
     const revision = source?.revise;
     if (source && revision && (revision.at ?? source.stage) !== work.stageId) {
       throw new StudioAgentInstructionsRefused("invalid_work", "The revision does not name its task's destination.");

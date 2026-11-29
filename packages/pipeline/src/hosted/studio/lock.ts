@@ -15,9 +15,9 @@
  * passed, so the cut manifest is written, produce locks and deliver is created. A changed cut manifest locks again.
  */
 import type { StudioGateRelease } from "../../../../core/src/studio/gate-release.ts";
-import { getDefaultPipelineSpec } from "../../gates.ts";
+import { studioPipelineFor } from "./pipelines.ts";
 import type { BacklotRunState, StationRunState, UnitBeat, UnitRunState } from "../../run.ts";
-import type { StationSlug } from "../../schema.ts";
+import type { PipelineSpec, StationSlug } from "../../schema.ts";
 import { StateConflict, type Json, type StateDatabase, type StateTransaction } from "../production-state.ts";
 import { loadHistory } from "../state-history.ts";
 import {
@@ -101,8 +101,8 @@ function stationOf(run: BacklotRunState, slug: StationSlug): StationRunState {
 }
 
 /** The pass loop of a station's units (L34): make, challenge and the terminal resolve worker, from the station spec. */
-function passLoopOf(slug: StationSlug, at: string): UnitBeat[] {
- const station = getDefaultPipelineSpec().stations.find((item) => item.slug === slug);
+function passLoopOf(slug: StationSlug, at: string, pipeline: PipelineSpec): UnitBeat[] {
+ const station = pipeline.stations.find((item) => item.slug === slug);
  const workers = station?.workers ?? [];
  const [make, challenge] = workers;
  const resolve = workers[workers.length - 1];
@@ -207,7 +207,9 @@ export async function lockStudioIntent(db: StateDatabase, address: StudioAddress
  }
  const outputs = liveResolveOutputs(INTENT_UNIT, view.state);
  if (outputs === null) throw new StudioControllerRefused("intent has no current plan, board and animatic to lock", ["production-plan, board or animatic is missing"]);
- const plan = view.state.plan;
+ const audio = (view.state.medium ?? "picture") === "audio";
+ const plan = audio ? view.state.audioPlan : view.state.plan;
+ if (plan === null || plan === undefined) throw new StudioControllerRefused("the plan does not compile", ["the audio plan is missing"]);
  if (!plan.ok) throw new StudioControllerRefused("the plan does not compile", plan.failures.map((failure) => `${failure.field}: ${failure.reason}`));
 
  const at = iso(nowOf(options));
@@ -215,7 +217,8 @@ export async function lockStudioIntent(db: StateDatabase, address: StudioAddress
  const intentUnit = stationOf(run, "intent").units.find((unit) => unit.id === INTENT_UNIT.id);
  if (intentUnit === undefined) throw new StudioControllerRefused("the run holds no intent unit", [INTENT_UNIT.id]);
  const produce = stationOf(run, "produce");
- const produceUnits = produceUnitsOf(produce.units, studioProduceRefs(plan.plan));
+ const pipeline = studioPipelineFor(view.state.medium ?? "picture");
+ const produceUnits = produceUnitsOf(produce.units, studioProduceRefs(view.state));
  const units = produceUnits.map((unit) => unit.id);
  const removed = produce.units.map((unit) => unit.id).filter((id) => !units.includes(id));
  const next: BacklotRunState = {
@@ -223,7 +226,7 @@ export async function lockStudioIntent(db: StateDatabase, address: StudioAddress
   updatedAt: at,
   activeStationIndex: run.stations.findIndex((station) => station.slug === "produce"),
   stations: run.stations.map((station): StationRunState => {
-   if (station.slug === "intent") return { ...station, status: "locked", lockedAt: at, units: [{ ...intentUnit, outputs, beats: passLoopOf("intent", at) }] };
+   if (station.slug === "intent") return { ...station, status: "locked", lockedAt: at, units: [{ ...intentUnit, outputs, beats: passLoopOf("intent", at, pipeline) }] };
    if (station.slug === "produce") return { ...station, status: station.status === "locked" ? "locked" : "active", units: produceUnits };
    return station;
   }),
@@ -241,7 +244,7 @@ export async function resolveStudioUnits(db: StateDatabase, address: StudioAddre
  const { view, fence } = await captureView(db, address, options.release);
  const at = iso(nowOf(options));
  const resolved: string[] = [];
- const passLoop = passLoopOf("produce", at);
+ const passLoop = passLoopOf("produce", at, studioPipelineFor(view.state.medium ?? "picture"));
  const units = stationOf(view.run.run, "produce").units.map((unit): UnitRunState => {
   const ref = studioUnitOf(unit.id);
   if (ref === null || !PRODUCE_KINDS.includes(ref.kind)) return unit;

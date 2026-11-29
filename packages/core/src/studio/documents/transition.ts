@@ -11,7 +11,7 @@ import {
 import { validateWithZod, type StudioValidationResult } from "../validation.ts";
 
 /** The sha256 of contracts/studio/documents/transition.schema.json. The mirror agreement test checks this pin. */
-export const TRANSITION_SCHEMA_SHA256 = "6ae883333e3c8b2d120787b6130d5cabb73f10b44888e64165146e8dff9526f3";
+export const TRANSITION_SCHEMA_SHA256 = "2f5ad2e775efb165077a2faac2d6e54e6c897a51826a404cd49dc7b0b3b9f34b";
 
 /**
  * A contract transition between two shots: a match or a generated bridge (phase 6, station 23).
@@ -42,6 +42,9 @@ export const transitionSchema = z
     }
     if (transition.method === "match" && transition.correspondence === undefined) {
       ctx.addIssue({ code: z.ZodIssueCode.custom, path: ["correspondence"], message: "required for a match" });
+    }
+    if (transition.method === "generated_bridge" && transition.prompt === undefined) {
+      ctx.addIssue({ code: z.ZodIssueCode.custom, path: ["prompt"], message: "required for a generated bridge" });
     }
     if (transition.method !== "match" && transition.correspondence !== undefined) {
       ctx.addIssue({ code: z.ZodIssueCode.custom, path: ["correspondence"], message: "allowed only for a match" });

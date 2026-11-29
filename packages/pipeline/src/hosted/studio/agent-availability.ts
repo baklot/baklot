@@ -1,11 +1,12 @@
 import { STUDIO_AGENT_ROLES } from "../../../../core/src/studio/agent-roles.ts";
-import { studioAgentTaskSchema, type StudioAgentTask } from "../../../../core/src/studio/agent-task.ts";
-import type { CreativeStation, StatusReasonCode } from "../../../../core/src/studio/common.ts";
+import { studioAgentTaskForMedium, studioAgentTaskSchema, type StudioAgentTask } from "../../../../core/src/studio/agent-task.ts";
+import type { CreativeStation, StatusReasonCode, StudioMedium } from "../../../../core/src/studio/common.ts";
 import { hostedProductionPath, type Production } from "../production-state.ts";
 import { StateValueIntegrityError } from "../state-values.ts";
 import type { StudioRuntime } from "./contract.ts";
 import type { StudioAddress } from "./controller-core.ts";
 import { readAgentExecutor } from "./agent-executor.ts";
+import { productionMedium } from "./commission-store.ts";
 import { agentWorkOpenHasRoom, readAgentWorkIndex, readAgentWorkOpen, readStageAgentState } from "./agent-records.ts";
 import { STAGE_REASON_LINES, type StudioLineLink } from "./stage-view.ts";
 
@@ -22,12 +23,13 @@ export interface StudioAgentAvailability {
 export async function agentWorkAvailability(rt: StudioRuntime, address: StudioAddress, stageId: CreativeStation, kind: "make" | "revise" | "read", options: {
   readonly taskFor: StudioAgentTaskLookup;
   readonly role?: StudioAgentTask["reads"][number]["role"];
+  readonly medium?: StudioMedium;
 }): Promise<StudioAgentAvailability> {
   const rawTask = options.taskFor(stageId);
   if (rawTask === null) return { state: "not_built", line: "The studio cannot make this stage yet.", links: [], reason: null };
   const parsed = studioAgentTaskSchema.safeParse(rawTask);
   if (!parsed.success || parsed.data.stage !== stageId) throw new StateValueIntegrityError("invalid stage agent task");
-  const task = parsed.data;
+  const task = studioAgentTaskForMedium(parsed.data, options.medium ?? await productionMedium(rt.db, address));
   const selected = kind === "read" ? task.reads.find((item) => item.enabled && (options.role === undefined || item.role === options.role)) : task[kind];
   if (!selected?.enabled) return { state: "not_built", line: "The studio cannot make this stage yet.", links: [], reason: null };
   const role = STUDIO_AGENT_ROLES[selected.role].label.toLowerCase();

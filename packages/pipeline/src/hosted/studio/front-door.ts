@@ -11,6 +11,8 @@ import { studioDigest, type StudioAssertionVerifier, type StudioPerson, type Stu
 import { acceptStudioAgentCandidate, candidateNotes, prepareStudioAgentCandidateAccept, prepareStudioAgentCandidateSendBack, prepareStudioCandidateNoteTarget, readStudioAgentCandidate, readStudioAgentCandidateView, sendBackStudioAgentCandidate } from "./agent-candidates.ts";
 import { readStageAgentState } from "./agent-records.ts";
 import { readStudioArtifact } from "./artifact-store.ts";
+import { prepareStudioListeningAcceptance } from "./audio/acceptance-order.ts";
+import { productionMedium } from "./commission-store.ts";
 import { createStudioCommission, type CreateStudioCommissionInput } from "./commission.ts";
 import { deliverStudioJournalAct } from "./act-journal.ts";
 import { readStudioActJournal, type StudioActToken } from "./act-journal-store.ts";
@@ -26,9 +28,9 @@ import { isStudioMediaAnchor, type StudioAnchorTargets } from "./anchors.ts";
 import { studioReviewMediaFor, studioReviewMediaFrom, type StudioReviewMediaRead } from "./review-media.ts";
 import { prepareStudioGreenlight, recordStudioGreenlight } from "./greenlight.ts";
 import { assertStageCallReady, assertStageCallReviewMediaCurrent, assertStageNotesCanAccept, assertStageNotesCanSendBack, noteStates, openNoteBodies, pinStageNote, readStageCalls, readStageCallsHead, readStageNoteSends, readStageNotes, readStageNotesHead, readStagePinsFence, readStageSourceFence, recordImportedStageCall, recordStageCall, stageCallFence, StudioStageCallRefused, withdrawStageNote, type StudioNoteState, type StudioStageCallView, type StudioStageDecisionHandler } from "./stage-calls.ts";
-import { loadStudioStageRegistry } from "./stage-registry.ts";
+import { effectiveStageDefinition, loadStudioStageRegistry } from "./stage-registry.ts";
 import { readStudioHomeView, readStudioProductionFrame, readStudioStageCallView, readStudioStageView, type StageId, type StudioHomeView, type StudioProductionFrameView, type StudioStageView, type StudioStageViewOptions } from "./stage-view.ts";
-import { STUDIO_STAGE_MODULES } from "./stages/index.ts";
+import { studioStageModuleFor } from "./stages/modules.ts";
 import { isStudioEditorialStage, newStudioCallBudget, STUDIO_EDITORIAL_PRICE_LINE, studioCallBudgetId } from "./call-budget.ts";
 import { studioCallStartsDetailed } from "./starts.ts";
 import { readAgentExecutor } from "./agent-executor.ts";
@@ -36,6 +38,7 @@ import { assertStudioPriceFence, readStudioPreparedPrice, studioDecisionPriceUnc
 import { readStudioReviewChallenge, type PreparedStudioDecision, type StudioCandidateDecisionBinding, type StudioDecisionWritePreparation } from "./review.ts";
 import { recordStaleDecisionRefusal } from "./review-refusals.ts";
 import {
+ assertStudioProposalConsent,
  studioAgentsViewOf,
  studioProductionOf,
  StudioViewRefused,
@@ -218,7 +221,7 @@ export async function studioPinStageNote(rt: StudioRuntime, address: StudioAddre
  if (isStudioMediaAnchor(input.anchor) && shown.made.kind === "player") {
   sourceStage = shown.made.player.stageId;
   sourceVersion = shown.made.player.current;
-  const hook = STUDIO_STAGE_MODULES[sourceStage].reviewSource;
+  const hook = studioStageModuleFor(sourceStage, await productionMedium(rt.db, address)).reviewSource;
   const timeline = shown.made.player.timelines.find((item) => item.version === sourceVersion);
   if (hook !== undefined && timeline !== undefined) {
    const [candidate, record] = await Promise.all([hook(rt, address, sourceVersion, sourceStage), studioReviewMediaFor(rt.db, address, sourceStage, sourceVersion)]);
@@ -306,6 +309,7 @@ export async function studioProposalView(
    [reading.id, await studioProposalPreview(rt, address, { ...previewInput, readingId: reading.id })] as const));
   // An applied revision can make a reading preview fall back to the selected reading. Never label that diff as another.
   if (!preview.validation.ok || readings.every(([id, reading]) => reading.readingId === id)) {
+   await assertStudioProposalConsent(rt.db, address, record, rt.clock);
    return studioProposalViewOf(preview, record, input.person, Object.fromEntries(readings));
   }
  }
@@ -342,8 +346,9 @@ export async function studioPrepareStageDecision(rt: StudioRuntime, address: Stu
  const fenced = await fenceStudioWorkDatabase(rt.db, address, input.expectedEpoch);
  const fencedDb: StateDatabase = member === undefined ? fenced.db : memberFencedDatabase(fenced.db, member);
  const fencedRuntime = { ...rt, db: fencedDb };
- const definition = loadStudioStageRegistry().byId[input.stageId];
- const handler = decisionHandler(input.stageId);
+ const medium = await productionMedium(rt.db, address);
+ const definition = effectiveStageDefinition(loadStudioStageRegistry(), input.stageId, { medium, form: null, story: null }).definition;
+ const handler = decisionHandler(input.stageId, medium);
  if (definition.decision?.applies === "when_open" && !(await handler.view(rt, address, input.person, options.reads)).ready) {
   throw new StudioStageCallRefused("not_a_decision", "this stage has no decision open");
  }
@@ -449,7 +454,7 @@ export async function studioRecordStageDecision(rt: StudioRuntime, address: Stud
 async function recordStageDecision(rt: StudioRuntime, address: StudioAddress, input: StudioRecordStageDecisionInput, options: { readonly verifier: StudioAssertionVerifier }): Promise<{ readonly decisionIds: readonly string[] }> {
  const member = input.access?.viewer.kind === "member" ? input.access : undefined;
  if (member === undefined) await assertStudioPerson(rt.db, address, input.person);
- const handler = decisionHandler(input.stageId);
+ const handler = decisionHandler(input.stageId, await productionMedium(rt.db, address));
  const prepared = await handler.prepared(rt, address, input.challengeId);
  const challenge = await readStudioReviewChallenge(rt.db, address, input.challengeId);
  const binding = challenge?.candidateBinding;
@@ -487,9 +492,14 @@ async function recordStageDecision(rt: StudioRuntime, address: StudioAddress, in
   if (prepared?.call === "accept") assertStageNotesCanAccept(await decisionNotes(reader, address, input.stageId, undefined, decisionCandidate));
   const own = candidateWrites === undefined ? [] : await candidateWrites(reader, decisions);
   // The work this decision starts counts against the amount it was confirmed at, one budget for the challenge however many decisions it records.
-  if (preparedPrice?.ceilingMicros == null) return own;
-  const budget = newStudioCallBudget(address, studioCallBudgetId("decision", input.challengeId), preparedPrice.ceilingMicros);
-  return [...own, { path: budget.path, value: { ...budget.value }, create: true }];
+  const budget = preparedPrice?.ceilingMicros == null ? null : newStudioCallBudget(address, studioCallBudgetId("decision", input.challengeId), preparedPrice.ceilingMicros);
+  const approval = input.stageId === "shot-plan" && prepared?.call === "accept"
+   ? decisions.find((decision) => decision.stage === "plan" && decision.subject.kind === "production" && decision.decision === "approve") : undefined;
+  const listening = approval === undefined ? null : await prepareStudioListeningAcceptance(reader, address, {
+   kind: "decision", stageId: "shot-plan", id: approval.id, budgetId: budget?.value.budgetId ?? null,
+  });
+  return [...own, ...(budget === null ? [] : [{ path: budget.path, value: { ...budget.value }, create: true }]),
+   ...(listening === null ? [] : [{ path: listening.path, value: { ...listening.value }, create: false }])];
  };
  const prepareWrites = Object.assign(prepareDecisionWrites, { stageId: input.stageId });
  const recordOptions = { ...options, prepareWrites };
@@ -519,10 +529,11 @@ async function recordStageDecision(rt: StudioRuntime, address: StudioAddress, in
  return recorded;
 }
 
-function decisionHandler(stageId: StageId): StudioStageDecisionHandler {
- const definition = loadStudioStageRegistry().byId[stageId];
- if (definition === undefined) throw new StudioStageCallRefused("not_found", "stage not found");
- const handler = STUDIO_STAGE_MODULES[stageId].decision;
+function decisionHandler(stageId: StageId, medium: "picture" | "audio"): StudioStageDecisionHandler {
+ const registry = loadStudioStageRegistry();
+ if (registry.byId[stageId] === undefined) throw new StudioStageCallRefused("not_found", "stage not found");
+ const definition = effectiveStageDefinition(registry, stageId, { medium, form: null, story: null }).definition;
+ const handler = studioStageModuleFor(stageId, medium).decision;
  if (definition.decision === null || handler === undefined || handler.id !== definition.decision.handler) {
   throw new StudioStageCallRefused("not_a_decision", "this stage has no decision handler");
  }

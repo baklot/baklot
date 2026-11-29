@@ -5,11 +5,11 @@ export const REVIEW_MAX_WINDOW_FRAMES = 150;
 export const REVIEW_AUDIO_RATE = 25;
 export const MEDIA_PROBE_TIMEOUT_MS = 120_000;
 
-export type ReviewProgramMediaType = "video/mp4" | "audio/mp4" | "audio/mpeg" | "audio/wav";
+export type ReviewProgramMediaType = "video/mp4" | "audio/mp4" | "audio/mpeg" | "audio/wav" | "audio/x-wav" | "audio/flac" | "audio/x-flac";
 export interface ReviewWindow { readonly start: number; readonly duration: number }
 
 export function reviewInputOptions(mediaType: ReviewProgramMediaType): string[] {
- const format = mediaType === "audio/mpeg" ? "mp3" : mediaType === "audio/wav" ? "wav" : "mov";
+ const format = mediaType === "audio/mpeg" ? "mp3" : mediaType === "audio/wav" || mediaType === "audio/x-wav" ? "wav" : mediaType === "audio/flac" || mediaType === "audio/x-flac" ? "flac" : "mov";
  const options = ["-protocol_whitelist", "file", "-format_whitelist", format, "-f", format];
  if (format === "mov") options.push("-enable_drefs", "0", "-use_absolute_path", "0");
  return options;
@@ -60,7 +60,18 @@ export function reviewAudioArgs(source: string, output: string, mediaType: Revie
   "-af", "aresample=async=1:first_pts=0", "-movflags", "+faststart", "-f", "mp4", output];
 }
 
-export function reviewWindowArgs(source: string, output: string, rate: number, window: ReviewWindow): string[] {
+/** Closed graph: each input is normalized before concatenation in source order. */
+export function reviewAudioConcatGraph(count: number): string {
+ if (!Number.isSafeInteger(count) || count < 2 || count > 500) throw new Error("Invalid sound part count");
+ const inputs = Array.from({ length: count }, (_, index) => `[${index}:a:0]aresample=48000,aformat=channel_layouts=stereo,asetpts=PTS-STARTPTS[a${index}]`);
+ return `${inputs.join(";")};${inputs.map((_, index) => `[a${index}]`).join("")}concat=n=${count}:v=0:a=1[out]`;
+}
+
+export function reviewWindowArgs(source: string, output: string, rate: number, window: ReviewWindow, kind: "video/mp4" | "audio/mp4" = "video/mp4"): string[] {
+ if (kind === "audio/mp4") return ["-nostdin", "-y", "-v", "error", "-xerror",
+  "-ss", (window.start / rate).toFixed(6), "-t", (window.duration / rate).toFixed(6),
+  ...reviewInputOptions("audio/mp4"), "-i", source, "-map", "0:a:0", "-vn",
+  "-c:a", "aac", "-b:a", "128k", "-ar", "48000", "-ac", "2", "-movflags", "+faststart", "-f", "mp4", output];
  return ["-nostdin", "-y", "-v", "error", "-xerror", "-ss", (window.start / rate).toFixed(6),
   ...reviewInputOptions("video/mp4"), "-i", source, "-t", (window.duration / rate).toFixed(6),
   "-map", "0:v:0", "-map", "0:a:0?", "-frames:v", String(window.duration),

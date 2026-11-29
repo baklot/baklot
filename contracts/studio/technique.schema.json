@@ -237,7 +237,8 @@
         "l-prod",
         "l-edit",
         "l-auth",
-        "l-assets"
+        "l-assets",
+        "l-ij"
       ]
     },
     "implementation": {

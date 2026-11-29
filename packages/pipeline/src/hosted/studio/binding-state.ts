@@ -2,15 +2,19 @@ import type { StudioPolicySnapshot } from "../../../../core/src/studio/policy.ts
 import type { StudioGateRelease } from "../../../../core/src/studio/gate-release.ts";
 import type { Json } from "../production-state.ts";
 import { StateValueIntegrityError } from "../state-values.ts";
+import type { StudioMedium } from "../../../../core/src/studio/common.ts";
 import {
+  STUDIO_AUDIO_COMPILED_CONTRACT_TYPES,
   STUDIO_COMPILED_CONTRACT_TYPES,
   type StudioArtifactSnapshot,
+  type StudioAudioPlanResolution,
   type StudioBindingState,
   type StudioCompiledShotContract,
   type StudioPlanResolution,
 } from "./contract.ts";
 import { STUDIO_DEPENDENCY_GRAPH_SHA256 } from "./dependency-graph.ts";
 import { compiledShotContract, compileStudioPlan, type StudioCompileDocument } from "./plan-compile.ts";
+import { compileStudioAudioPlan } from "./plan-compile-audio.ts";
 
 const SHOT_PREFIX = "shot-contract/";
 
@@ -24,6 +28,8 @@ export function buildStudioBindingState(input: {
   readonly artifacts: readonly StudioArtifactSnapshot[];
   readonly policy: StudioPolicySnapshot;
   readonly release?: StudioGateRelease | null;
+  /** The production's medium (the commission's). Absent: picture. */
+  readonly medium?: StudioMedium;
   /** The series the production's series-state names (L95), with its artifacts. Null when the production holds no episode state. */
   readonly series?: { readonly seriesId: string; readonly artifacts: readonly StudioArtifactSnapshot[] } | null;
   readonly layers?: StudioBindingState["layers"];
@@ -41,11 +47,16 @@ export function buildStudioBindingState(input: {
   const directionBook = findContent(input.artifacts, "direction-book");
   const constraints = findContent(input.artifacts, "constraints");
 
-  const compiledInputs = input.artifacts.filter((artifact) => (STUDIO_COMPILED_CONTRACT_TYPES as readonly string[]).includes(artifact.type));
+  const medium = input.medium ?? "picture";
+  const compiledTypes: readonly string[] = medium === "audio" ? STUDIO_AUDIO_COMPILED_CONTRACT_TYPES : STUDIO_COMPILED_CONTRACT_TYPES;
+  const compiledInputs = input.artifacts.filter((artifact) => compiledTypes.includes(artifact.type));
   const missing = compiledInputs.filter((artifact) => artifact.content === null);
   let plan: StudioPlanResolution;
+  let audioPlan: StudioAudioPlanResolution | null = null;
   if (missing.length > 0) {
-    plan = { ok: false, failures: missing.map((artifact) => ({ artifactId: artifact.artifactId, field: "content", reason: "has no content to compile" })) };
+    const failures = missing.map((artifact) => ({ artifactId: artifact.artifactId, field: "content", reason: "has no content to compile" }));
+    plan = { ok: false, failures };
+    if (medium === "audio") audioPlan = { ok: false, failures };
   } else {
     const documents: StudioCompileDocument[] = compiledInputs.map((artifact) => ({
       artifactId: artifact.artifactId,
@@ -54,8 +65,15 @@ export function buildStudioBindingState(input: {
       digest: artifact.digest,
       content: artifact.content as Json,
     }));
-    const compiled = compileStudioPlan(documents);
-    plan = compiled.ok ? { ok: true, digest: compiled.digest, plan: compiled.plan } : { ok: false, failures: compiled.failures };
+    if (medium === "audio") {
+      // A sound-only production has no picture plan: the plan field says so, and the audio plan carries the compile.
+      plan = { ok: false, failures: [{ field: "medium", reason: "a sound-only production has no picture plan" }] };
+      const compiled = compileStudioAudioPlan(documents);
+      audioPlan = compiled.ok ? { ok: true, digest: compiled.digest, plan: compiled.plan } : { ok: false, failures: compiled.failures };
+    } else {
+      const compiled = compileStudioPlan(documents);
+      plan = compiled.ok ? { ok: true, digest: compiled.digest, plan: compiled.plan } : { ok: false, failures: compiled.failures };
+    }
   }
 
   const shotContracts = new Map<string, StudioCompiledShotContract | { readonly unavailable: string }>();
@@ -87,7 +105,7 @@ export function buildStudioBindingState(input: {
   }
 
   const series = seriesOf(input.series);
-  return { productionId: input.productionId, artifacts, policy: input.policy, release, plan, shotContracts, ...(series === undefined ? {} : { series }), ...(input.layers === undefined ? {} : { layers: input.layers }) };
+  return { productionId: input.productionId, artifacts, policy: input.policy, release, plan, medium, audioPlan, shotContracts, ...(series === undefined ? {} : { series }), ...(input.layers === undefined ? {} : { layers: input.layers }) };
 }
 
 function findContent(artifacts: readonly StudioArtifactSnapshot[], type: StudioArtifactSnapshot["type"]): Json | null {

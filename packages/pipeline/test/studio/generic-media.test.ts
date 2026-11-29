@@ -136,8 +136,8 @@ test("the shared hook resolves the requested stage's own primary and validates b
     // The animatic stage reads its own evidence first. A revision that carries none (this one is a bare video) is read as the shared hook reads it.
     expect(await STUDIO_STAGE_MODULES.animatic.reviewSource!(w.rt, w.address, 1, "animatic")).toEqual(video);
     expect(await STUDIO_STAGE_MODULES.animatic.reviewSource!(w.plain, w.address, 1, "animatic")).toBeNull();
-    expect(video?.programs[0]?.digest).toBe(picture.revision.digest);
-    expect(audio?.programs[0]?.digest).toBe(sound.revision.digest);
+    expect(video?.programs[0]).toMatchObject({ digest: picture.revision.digest });
+    expect(audio?.programs[0]).toMatchObject({ digest: sound.revision.digest });
     expect(video).toMatchObject({ stageId: "animatic", version: 1, tracks: [{ id: "V1", label: "Picture" }] });
     expect(audio).toMatchObject({ stageId: "sound", version: 1, tracks: [{ id: "A1", label: "Sound" }] });
     expect(validateReviewSource(video).valid).toBe(true);

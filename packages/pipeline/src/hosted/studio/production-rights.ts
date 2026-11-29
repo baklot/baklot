@@ -6,8 +6,9 @@ import { StateConflict, type StateDatabase, type StateTransaction } from "../pro
 import { StateValueIntegrityError } from "../state-values.ts";
 import type { StudioAssetGenerationRequest } from "./asset-generation-request.ts";
 import type { StudioAddress } from "./controller-core.ts";
+import { readStudioPolicy } from "./production.ts";
 import { readStudioProjects, studioPlacementOf } from "./projects.ts";
-import { readStudioRightsRecord, STUDIO_RIGHTS_ELSEWHERE_SENTENCE, STUDIO_RIGHTS_HELD_SENTENCE, recordStudioRights, STUDIO_RIGHTS_NONE_SENTENCE, StudioRightsHeld, studioRightsCover, studioRightsHold, studioRightsHoldDetail, studioRightsIndexPath, type StudioLayeredRightsRecord, type StudioRightsHold } from "./rights-ledger.ts";
+import { readStudioRightsRecord, STUDIO_RIGHTS_ELSEWHERE_SENTENCE, STUDIO_RIGHTS_HELD_SENTENCE, recordStudioRights, STUDIO_RIGHTS_NONE_SENTENCE, StudioRightsHeld, studioLiveRightsUses, studioRightsCover, studioRightsHold, studioRightsHoldDetail, studioRightsIndexPath, type StudioLayeredRightsRecord, type StudioRightsHold } from "./rights-ledger.ts";
 import type { StudioWriteLayer } from "./scope-store.ts";
 
 /** Every record of the given layers with the layer it is recorded at, read inside the caller's transaction. */
@@ -46,6 +47,17 @@ export async function ledgerRights(tx: Pick<StateTransaction, "get">, address: S
  return recordsOfLayers(tx, address.accountId, layers);
 }
 
+/** The production policy is read on the same snapshot as the rights check. */
+export async function studioConsentUseTerms(reader: Pick<StateTransaction, "get">, address: StudioAddress): Promise<RightsRecord["terms"]> {
+ const db: StateDatabase = {
+  get: reader.get.bind(reader),
+  async transaction() { throw new Error("policy lookup cannot open a transaction"); },
+  async listActions() { throw new Error("policy lookup cannot list actions"); },
+ };
+ const policy = await readStudioPolicy(db, address);
+ return { commercialUse: policy.nonCommercial === true ? "prohibited" : "allowed" };
+}
+
 /** The work that makes a picture, a voice or a sound: what a person's likeness, voice or a licence covers. Reading and checking work (text, review, vision) uses none of them. */
 const RIGHTS_EXERCISED_BY: Readonly<Partial<Record<ServiceCapability, true>>> = { image: true, video: true, image_edit: true, video_edit: true, mesh: true, speech: true, music: true, sound_effect: true, lip_sync: true };
 export function studioClassExercisesRights(operationClass: OperationClass): boolean {
@@ -57,7 +69,14 @@ export function studioClassExercisesRights(operationClass: OperationClass): bool
  * a caller that spends on it reads this again inside the transaction that authorizes the spend, before its first write.
  */
 export async function readStudioRightsHold(reader: Pick<StateTransaction, "get">, address: StudioAddress, at: string): Promise<StudioRightsHold | null> {
- return studioRightsHold(await ledgerRights(reader, address), at);
+ const records = await ledgerRights(reader, address);
+ const hold = studioRightsHold(records, at);
+ if (hold !== null) return hold;
+ const restricted = studioLiveRightsUses(records).filter((use) => use.kind === "consent" && use.terms.commercialUse === "prohibited");
+ if (restricted.length === 0 || (await studioConsentUseTerms(reader, address)).commercialUse === "prohibited") return null;
+ const use = restricted[0]!;
+ const grants = records.filter((record) => record.cites === null && record.useId === use.cites && record.kind === use.kind && record.subject === use.subject);
+ return { reason: "rights_missing", use, grant: grants.length === 1 ? grants[0]! : null };
 }
 
 /** A Shared library make's hold: why, and the sentence the owner reads. */

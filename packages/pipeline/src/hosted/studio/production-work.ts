@@ -264,15 +264,17 @@ async function runGates(ctx: Context): Promise<void> {
 /** Step 1: lock intent once every intent gate has passed, and resolve the produce units whose gates have all passed. */
 async function stepLock(ctx: Context, read: StudioProductionRead): Promise<boolean> {
   const { view, plan } = read;
-  if (view.run === null || view.evaluation === null || plan === null) return false;
+  const audio = view.state.medium === "audio" && view.state.audioPlan?.ok === true;
+  if (view.run === null || view.evaluation === null || (plan === null && !audio)) return false;
   const graph = view.evaluation.graph;
   const intent = unitViewOf(graph, INTENT_UNIT.id);
   const gatesPassed = intent !== undefined && intent.gates.length > 0 && intent.gates.every((gate) => gate.status === "passed");
   if (gatesPassed) {
-    const locked = graph.stations.find((station) => station.id === "intent")?.status === "passed" && intent.status === "passed";
+    const locked = graph.stations.find((station) => station.id === "intent")?.status === "passed" && intent.status === "passed"
+      && (!audio || view.run.run.stations.find((station) => station.slug === "intent")?.status === "locked");
     const have = new Set((view.run.run.stations.find((station) => station.slug === "produce")?.units ?? []).map((unit) => unit.id));
-    const wanted = plan.shots.map((shot) => shotUnit(shot.id).id);
-    const reconciled = wanted.every((id) => have.has(id)) && [...have].every((id) => !id.startsWith("shot/") || wanted.includes(id));
+    const wanted = audio ? ["audio", "cut"] : plan!.shots.map((shot) => shotUnit(shot.id).id);
+    const reconciled = wanted.every((id) => have.has(id)) && [...have].every((id) => audio ? wanted.includes(id) : !id.startsWith("shot/") || wanted.includes(id));
     if (!locked || !reconciled) {
       try {
         await lockStudioIntent(ctx.rt.db, ctx.address, { ...leaseOptions(ctx) });
@@ -284,6 +286,7 @@ async function stepLock(ctx: Context, read: StudioProductionRead): Promise<boole
       }
     }
   }
+  if (plan === null) return false;
   const resolvable = plan.shots.some((shot) => {
     const judged = unitViewOf(graph, shotUnit(shot.id).id);
     return judged !== undefined && judged.gates.length > 0 && judged.gates.every((gate) => gate.status === "passed") && judged.status !== "passed";
@@ -828,7 +831,11 @@ export async function advanceStudioProduction(rt: StudioRuntime, address: Studio
   for (let step = 0; step < (deps.maxSteps ?? MAX_STEPS); step++) {
     if (await blockedByOutstanding(ctx)) break;
     const read = await readStudioProductionRead(rt, address, ctx.reads);
-    if (read.view.head === null || read.view.run === null || read.view.evaluation === null || read.plan === null) break;
+    if (read.view.head === null || read.view.run === null || read.view.evaluation === null) break;
+    if (read.plan === null) {
+      if (read.view.state.medium === "audio" && read.view.state.audioPlan?.ok) await stepLock(ctx, read);
+      break;
+    }
     if (await advanceOnce(ctx, read) !== "progressed") break;
   }
   return result;

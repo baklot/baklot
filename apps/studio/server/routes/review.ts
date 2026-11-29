@@ -2,11 +2,13 @@ import { creativeStationSchema } from "../../../../packages/core/src/studio/comm
 import { validateReviewMediaRecord, type ReviewMediaFailure } from "../../../../packages/core/src/studio/review-media.ts";
 import { hostedProductionPath, type Production } from "../../../../packages/pipeline/src/hosted/production-state.ts";
 import { StudioAccessRefused, studioAccessOf, type StudioAccess } from "../../../../packages/pipeline/src/hosted/studio/access.ts";
+import { captureStudioAudioConsent, studioAudioReviewConsent, studioAudioReviewSourceScope, type StudioAudioConsentScope } from "../../../../packages/pipeline/src/hosted/studio/audio/consent.ts";
+import { productionMedium } from "../../../../packages/pipeline/src/hosted/studio/commission-store.ts";
 import { isImportedState } from "../../../../packages/pipeline/src/hosted/studio/imported-kind.ts";
 import { studioDigest, type StudioRuntime } from "../../../../packages/pipeline/src/hosted/studio/contract.ts";
 import { StudioGreenlightRefused } from "../../../../packages/pipeline/src/hosted/studio/greenlight.ts";
 import { loadStudioReviewState, StudioDecisionRefused } from "../../../../packages/pipeline/src/hosted/studio/review.ts";
-import { requestStudioReviewMedia, studioReviewMediaFor, studioReviewMediaFrom, studioViewingDigests, StudioReviewMediaRefused, type StudioReviewRuntime } from "../../../../packages/pipeline/src/hosted/studio/review-media.ts";
+import { readStudioReviewSource, requestStudioReviewMedia, studioReviewMediaFor, studioReviewMediaFrom, studioViewingDigests, StudioReviewMediaRefused, type StudioReviewRuntime } from "../../../../packages/pipeline/src/hosted/studio/review-media.ts";
 import { StudioReviewWorkFullError } from "../../../../packages/pipeline/src/hosted/studio/review-media-index.ts";
 import { assertStudioMemberMediaNoteAccess, assertStudioNoteStageAccess, assertStudioReviewFence, readStudioHistory, readStudioNotesCalls, StudioReviewRefused, writeStudioNoteAnswer } from "../../../../packages/pipeline/src/hosted/studio/review-pages.ts";
 import { assertStudioWorkActive } from "../../../../packages/pipeline/src/hosted/studio/resume-hold.ts";
@@ -14,7 +16,7 @@ import { STUDIO_GATE_RELEASE } from "../../../../packages/pipeline/src/hosted/st
 import { readScopedStudioStageView, scopedStudioTimelineOptions, studioReviewMediaEligible } from "../../../../packages/pipeline/src/hosted/studio/scope.ts";
 import { StudioStageCallRefused, type StageId } from "../../../../packages/pipeline/src/hosted/studio/stage-calls.ts";
 import { readStudioStageCallView, type StudioStageViewOptions } from "../../../../packages/pipeline/src/hosted/studio/stage-view.ts";
-import { STUDIO_STAGE_MODULES } from "../../../../packages/pipeline/src/hosted/studio/stages/index.ts";
+import { studioStageModuleFor } from "../../../../packages/pipeline/src/hosted/studio/stages/modules.ts";
 import { StudioViewRefused } from "../../../../packages/pipeline/src/hosted/studio/views.ts";
 import { HttpError, type StudioContext, type StudioRouteModule } from "../http.ts";
 import { listAgentGrants } from "../oauth.ts";
@@ -178,7 +180,7 @@ export function studioReviewRoutes(rt: StudioRuntime): StudioRouteModule {
           const { view, call } = await fencedView(rt, access, stageId, options);
           if (view.viewDigest !== digest) throw new StudioReviewRefused("view_changed");
           if (access.viewer.kind === "member" && view.made.kind !== "player") throw new HttpError(404, "not_found");
-          const hook = STUDIO_STAGE_MODULES[stageId].reviewSource;
+          const hook = studioStageModuleFor(stageId, await productionMedium(rt.db, access.address)).reviewSource;
           const currentVersion = view.made.kind === "player" ? view.made.player.current : view.version;
           if (hook === undefined || currentVersion === null || !("media" in rt)) throw new HttpError(409, "nothing_to_show");
           if (access.viewer.kind === "member" && (view.made.kind !== "player" || view.made.player.stageId !== stageId ||
@@ -191,8 +193,14 @@ export function studioReviewRoutes(rt: StudioRuntime): StudioRouteModule {
           }
           const sources = candidates.filter((source) => source !== null);
           if (sources.length === 0 || !sources.some((source) => source.version === currentVersion)) throw new HttpError(409, "nothing_to_show");
+          const consentSnapshot = await captureStudioAudioConsent(rt.db, access.address);
           const results = [];
           for (const source of sources) {
+            const consent = await rt.db.transaction((tx) => studioAudioReviewConsent(tx, access.address, new Date((rt.clock ?? Date.now)()).toISOString(), consentSnapshot, studioAudioReviewSourceScope(source)));
+            if (!consent.covered) {
+              if (source.version === currentVersion) throw new HttpError(404, "not_found");
+              continue;
+            }
             results.push(await requestStudioReviewMedia(rt as StudioReviewRuntime, access.address, source, access.person, async (tx) => {
               await assertStudioNoteStageAccess(tx, access, stageId);
               await assertStudioReviewFence(tx, access, call);
@@ -233,7 +241,19 @@ export function studioReviewRoutes(rt: StudioRuntime): StudioRouteModule {
             || checked.value.version > currentVersion) throw new HttpError(404, "not_found");
           const read = await studioReviewMediaFor(rt.db, access.address, stageId, checked.value.version);
           if (read === null || read.record.id !== id) throw new HttpError(404, "not_found");
-          await rt.db.transaction(async (tx) => { await assertStudioNoteStageAccess(tx, access, stageId); await assertStudioReviewFence(tx, access, call); });
+          const consentSnapshot = await captureStudioAudioConsent(rt.db, access.address);
+          let consentScope: StudioAudioConsentScope = { refs: [], digests: [] };
+          if (consentSnapshot.medium === "audio") {
+            if (!rt.media) throw new HttpError(404, "not_found");
+            try { consentScope = studioAudioReviewSourceScope(await readStudioReviewSource({ db: rt.db, media: rt.media }, access.address, read.record)); }
+            catch { throw new HttpError(404, "not_found"); }
+          }
+          await rt.db.transaction(async (tx) => {
+            await assertStudioNoteStageAccess(tx, access, stageId);
+            await assertStudioReviewFence(tx, access, call);
+            if (studioDigest(await studioReviewMediaFrom(tx, access.address, stageId, checked.value.version)) !== studioDigest(read)) throw new HttpError(404, "not_found");
+            if (!(await studioAudioReviewConsent(tx, access.address, new Date((rt.clock ?? Date.now)()).toISOString(), consentSnapshot, consentScope)).covered) throw new HttpError(404, "not_found");
+          });
           const state = read.state.state;
           const line = state === "finished" ? "" : state === "failed" && read.state.failure !== null
             ? `The review copy could not be made. ${FAILURE_LINES[read.state.failure.code]}` : "Preparing this for review.";

@@ -8,6 +8,7 @@ import { hostedArtifactPath, type OwnedArtifact } from "../artifact-registry-v2.
 import { assertProviderAssetUrl } from "../provider-asset.ts";
 import { type Action, hostedActionPath, hostedProductionPath, StateConflict, type Production, type StateDatabase } from "../production-state.ts";
 import { approvedStartFrame } from "./admission.ts";
+import { studioProviderInputHasRecording } from "./audio/consent.ts";
 import { readStudioArtifact } from "./artifact-store.ts";
 import type { StudioBindingState, StudioInputRef, StudioMediaActionPayload, StudioStartFrame } from "./contract.ts";
 import { studioArtifactPointerPath, studioDigest } from "./contract.ts";
@@ -192,6 +193,8 @@ async function guardedBinding(
   const granted = await hasArtifactProductionGrant(tx, address.accountId, digest, address.productionId);
   const artifactId = input?.artifactId ?? startFrame?.artifactId;
   const pointer = artifactId === undefined ? null : await tx.get<StudioPointer>(studioArtifactPointerPath(address.accountId, address.productionId, artifactId));
+  const refs = pointer === null ? [] : [{ artifactId: pointer.artifactId, revision: pointer.revision, digest: pointer.digest }];
+  if (await studioProviderInputHasRecording(tx, address, { refs, digests: [digest] })) throw new StateConflict("recording-derived provider input is prohibited");
   if (production === null || production.revision !== claim.expectedRevision) throw new StateConflict("production revision moved since the claim");
   assertStudioLease(action, claim.lease, address.productionId, (options.clock ?? Date.now)(), options.maxClockSkewMs);
   if (input !== null) {
