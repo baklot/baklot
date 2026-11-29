@@ -43,7 +43,8 @@ runs:
     run: |
       # setup-uv already creates the configured Python environment.
       .venv/bin/python --version
-      uv pip install --python .venv/bin/python Pillow numpy
+      # opencv-python-headless 4.10 matches python3-opencv=4.10.0 pinned in packages/bridge/render-worker.Dockerfile (place-the-mark's overlap controls import cv2).
+      uv pip install --python .venv/bin/python Pillow numpy "opencv-python-headless==4.10.0.84"
       echo "${{ github.workspace }}/.venv/bin" >> "$GITHUB_PATH"
 
   - name: Install calibrated speech models
