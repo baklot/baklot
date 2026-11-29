@@ -4,6 +4,7 @@ import { chooseProgramLoudness, StudioLoudnessRefused } from "../../../../packag
 import { STUDIO_GATE_RELEASE } from "../../../../packages/pipeline/src/hosted/studio/release-data.ts";
 import { readScopedStudioStageView, scopedStudioTimelineOptions } from "../../../../packages/pipeline/src/hosted/studio/scope.ts";
 import { readStudioStageCallView } from "../../../../packages/pipeline/src/hosted/studio/stage-view.ts";
+import { studioProductionOf, StudioViewRefused } from "../../../../packages/pipeline/src/hosted/studio/views.ts";
 import { HttpError, type StudioRouteModule } from "../http.ts";
 import { listAgentGrants } from "../oauth.ts";
 import { hasStudioPasskey } from "../passkeys.ts";
@@ -24,6 +25,10 @@ export function loudnessRoutes(rt: StudioRuntime): StudioRouteModule {
       if (account?.format !== "studio-account-v1" || typeof account.email !== "string") throw new HttpError(404, "not_found");
       const access = await studioAccessOf(rt.db, { accountId: session.accountId, email: account.email }, productionId);
       if (access.viewer.kind !== "owner") throw new HttpError(403, "not_an_owner");
+      // An imported production is a frozen artifact: only a studio production takes a policy change. studioProductionOf is the choke point the
+      // other studio write routes use (a miss and an import both answer 404, as work/again does), and it runs before any view is read.
+      try { await studioProductionOf(rt.db, access.address); }
+      catch (error) { if (error instanceof StudioViewRefused) throw new HttpError(404, "not_found"); throw error; }
       const raw = ctx.readJson();
       if (raw === null || typeof raw !== "object" || Array.isArray(raw) || Object.keys(raw).some((key) => key !== "viewDigest" && key !== "standard")) throw new HttpError(400, "invalid_body");
       const body = raw as Record<string, unknown>;
