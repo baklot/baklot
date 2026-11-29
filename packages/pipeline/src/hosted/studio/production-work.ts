@@ -514,9 +514,27 @@ export function stillRoundShots(read: StudioProductionRead): { readonly ready: r
     if (escalated || held || failedCheck) continue;
     if (item.still.ok && item.still.current && stillInOpenRound(read.view.review, item.shot.id, item.still.digest)) continue;
     if (item.still.ok && item.still.current && item.gates.still === "waiting_human" && !stillRejectedByRound(read.view.review, item.shot.id, item.still.digest)) ready.push(item.shot.id);
-    else pending++;
+    else if (!awaitsPreviousSegment(read, item.shot.id)) pending++;
   }
   return { ready, pending };
+}
+
+/**
+ * Whether a shot is a later segment of a stitched passage whose previous segment has no accepted take yet. Its still is the last frame of
+ * that take, so it cannot be made first, and the round of the stills that can be made is not held back for it: it gets its own round
+ * once its predecessor's take is accepted (L-IJ 3.3). Without this the passage's first still could never be approved.
+ */
+function awaitsPreviousSegment(read: StudioProductionRead, shotId: string): boolean {
+  for (const artifact of read.view.state.artifacts.values()) {
+    if (artifact.type !== "passage" || artifact.content === null || typeof artifact.content !== "object" || Array.isArray(artifact.content)) continue;
+    const { construction, segments } = artifact.content;
+    if (construction !== "stitched" || !Array.isArray(segments)) continue;
+    const at = segments.indexOf(shotId);
+    if (at < 1) continue;
+    const previous = read.shots.find((item) => item.shot.id === segments[at - 1]);
+    if (previous === undefined || !hasArtifact(previous.acceptedTake)) return true;
+  }
+  return false;
 }
 
 /** Step 6: one round of stills, opened when every shot without an approved still has a checked one or cannot go on. */

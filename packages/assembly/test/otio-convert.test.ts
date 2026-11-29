@@ -208,6 +208,39 @@ describe("OTIO model fidelity", () => {
     expect(decoded.shots[0]).toMatchObject({ durationInFrames: 60, inFrame: 4, outFrame: 74, incomingDissolveFrames: 12 });
   });
 
+  it("exports each effect as a custom transition that names it, over the same frames, and reads it back", () => {
+    for (const kind of ["fade_black", "fade_white", "slide_left", "slide_right", "zoom_in"] as const) {
+      const shots = [
+        placed("A", D1, 0, 60, { outgoingDissolveFrames: 12 }),
+        placed("B", D2, 48, 60, { incomingDissolveFrames: 12 }),
+      ];
+      const otio = assemblyToOtio(cut(shots, {
+        totalFrames: 108,
+        media: [video(D1, "A"), video(D2, "B")],
+        timeline: { fps, totalFrames: 108, shots, transitions: [{ fromShotId: shotId("A"), toShotId: shotId("B"), kind, frames: 12, startFrame: 48 }], narration: [] },
+      }));
+      const transition = videoTracks(otio)[0]!.children.find((child) => child.OTIO_SCHEMA === "Transition.1");
+      expect(transition).toMatchObject({ name: kind, transition_type: "Custom_Transition", metadata: { backlot: { effect: kind } }, in_offset: { value: 6 }, out_offset: { value: 6 } });
+      const decoded = otioToAssembly(otio);
+      expect(decoded.timeline.transitions[0]).toMatchObject({ kind, frames: 12, inOffsetFrames: 6, outOffsetFrames: 6 });
+      expect(decoded.shots.map((shot) => shot.timelineStartFrame)).toEqual([0, 48]);
+    }
+  });
+
+  it("refuses a custom transition that names no effect Backlot draws", () => {
+    const shots = [placed("A", D1, 0, 60, { outgoingDissolveFrames: 12 }), placed("B", D2, 48, 60, { incomingDissolveFrames: 12 })];
+    const otio = assemblyToOtio(cut(shots, {
+      totalFrames: 108,
+      media: [video(D1, "A"), video(D2, "B")],
+      timeline: { fps, totalFrames: 108, shots, transitions: [{ fromShotId: shotId("A"), toShotId: shotId("B"), kind: "zoom_in", frames: 12, startFrame: 48 }], narration: [] },
+    }));
+    const track = videoTracks(otio)[0]!;
+    const index = track.children.findIndex((child) => child.OTIO_SCHEMA === "Transition.1");
+    const children = track.children.map((child, at) => at === index ? { ...child, metadata: { backlot: { effect: "film_burn" } } } : child);
+    const tampered = { ...otio, tracks: { ...otio.tracks, children: otio.tracks.children.map((item) => item === track ? { ...item, children } : item) } } as unknown as OtioTimeline;
+    expect(() => otioToAssembly(tampered)).toThrow("unsupported transition");
+  });
+
   it("encodes even, odd, and chained dissolves with the actual offsets", () => {
     const even = [
       placed("A", D1, 0, 60, { outgoingDissolveFrames: 12 }),

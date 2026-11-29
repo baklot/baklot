@@ -1035,7 +1035,8 @@ export async function openStudioStillRound(db: StateDatabase, address: StudioAdd
  const artifactFence = await studioArtifactFence(db, address);
  const reviewSequence = await studioReviewSequence(db, address);
  const production = await studioProduction(db, address);
- const state = await loadStudioBindingState(db, address, input.release);
+ // A stitched segment's still is made from the previous segment's accepted take, which only the production view's qualified table carries.
+ const state = (await readStudioProductionView(db, address, input.release)).state;
  const shotIds = [...new Set(input.shotIds)].sort();
  if (shotIds.length === 0) throw new StudioControllerRefused("a still round names at least one shot", ["no shot is named"]);
  const items = shotIds.map((shotId) => stillRoundItem(state, shotId));

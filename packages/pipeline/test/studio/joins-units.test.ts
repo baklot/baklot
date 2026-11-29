@@ -10,6 +10,7 @@ import { studioJoinHow, studioJoinLine, studioJoinsOf, studioPassageLine } from 
 import { readStudioPolicy } from "../../src/hosted/studio/production.ts";
 import { STUDIO_GATE_RELEASE } from "../../src/hosted/studio/release-data.ts";
 import { studioUnitOf } from "../../src/hosted/studio/contract.ts";
+import { studioGenerationRequest, studioStepInputs } from "../../src/hosted/studio/admission.ts";
 import { enqueueStudioGeneration } from "../../src/hosted/studio/generation.ts";
 import { ADDRESS, RoutedTransport, clock, lockIntent, runtimeOf } from "./fixtures/produce-flow.ts";
 import { spend } from "./fixtures/l-prod-spend-setup.ts";
@@ -110,6 +111,19 @@ describe("a generated bridge stays held", () => {
     const refused = await enqueueStudioGeneration(world.db, ADDRESS, { shotId: "SH02", artifact: "take", endFrame: { artifactId: "take/SH03/1", digest: studioDigest("end") } } as never, { release: world.release, clock }).then(() => null, (error: unknown) => error);
     expect(refused).toBeInstanceOf(StudioControllerRefused);
     expect((refused as StudioControllerRefused).reasons).toContain("unarmed");
+  });
+
+  test("each layer refuses an end frame by itself: the request builder and the admission of a stored step (the enqueue copy is covered above)", async () => {
+    const world = await lockedWorld();
+    const state = await loadStudioBindingState(world.db, ADDRESS, world.release);
+    const end = { artifactId: "take/SH03/1", digest: studioDigest("end") };
+    const refusal = (run: () => unknown) => { try { run(); return null; } catch (error) { return error; } };
+    const built = refusal(() => studioGenerationRequest({ state, shotId: "SH02", operationClass: "shot-still", model: { provider: "fal", model: "m" }, startFrame: null, steering: [], endFrame: end }));
+    expect(built).toBeInstanceOf(StudioControllerRefused);
+    expect((built as StudioControllerRefused).reasons).toContain("unarmed");
+    const stored = refusal(() => studioStepInputs({} as never, { unitId: "shot/SH02", shotId: "SH02", artifact: "shot-still", operationClass: "shot-still", endFrame: { artifactId: "take/SH03/1", revision: 1, digest: studioDigest("end") } } as never));
+    expect(stored).toBeInstanceOf(StudioControllerRefused);
+    expect((stored as StudioControllerRefused).reasons).toContain("unarmed");
   });
 
   test("the driver makes the stills of the shots it can, queues and sends nothing for the bridge, and leaves the bridge unit unpassed", async () => {

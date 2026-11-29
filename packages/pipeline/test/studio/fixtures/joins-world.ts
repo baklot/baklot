@@ -2,7 +2,12 @@ import type { Json, StateDatabase } from "../../../src/hosted/production-state.t
 import type { StudioGateRelease } from "../../../../core/src/studio/gate-release.ts";
 import type { StudioAddress } from "../../../src/hosted/studio/controller-core.ts";
 import { upgradeStudioCutPolicy } from "../../../src/hosted/studio/production-policy.ts";
-import { ADDRESS, FLOW_TAKE_FRAMES, clock } from "./produce-flow.ts";
+import { openStudioTakeRound, readStudioWorkflow } from "../../../src/hosted/studio/controller.ts";
+import { MemoryStateDatabase } from "../../../src/hosted/memory-state.ts";
+import { readStudioProductionRead } from "../../../src/hosted/studio/production-read.ts";
+import { ADDRESS, APPROVER, FLOW_TAKE_FRAMES, OPTIONS, RoutedTransport, clock, decide, lockIntent, opening, runtimeOf } from "./produce-flow.ts";
+import { spend } from "./l-prod-spend-setup.ts";
+import { DEPS, acceptStage, driveStudioProduction, makeAll, studioRuntime, variedStills, type World } from "./l-prod-world.ts";
 import { f3Documents, seedF3 } from "./produce-production.ts";
 
 /**
@@ -37,11 +42,70 @@ export function joinsDocuments() {
 }
 
 /** Seeds the joins production into `db`, upgrades its policy with the join gate records, and returns the release. */
-export async function seedJoinsProduction(db: StateDatabase, ownerAccountId?: string, address: StudioAddress = ADDRESS): Promise<StudioGateRelease> {
+export async function seedJoinsProduction(db: StateDatabase, ownerAccountId?: string, address: StudioAddress = ADDRESS, reviewRoute?: "agent" | "human"): Promise<StudioGateRelease> {
   const seeded = await seedF3(db, {
-    clock, ...(ownerAccountId === undefined ? {} : { ownerAccountId }),
+    clock, ...(ownerAccountId === undefined ? {} : { ownerAccountId }), ...(reviewRoute === undefined ? {} : { reviewRoute }),
     custom: { address, documents: joinsDocuments(), shotIds: ["SH01", "SH02", "SH03", "SH04"], cueIds: ["l1"], mediaDigest: async () => null },
   });
   await upgradeStudioCutPolicy(db, address, null, clock);
   return seeded.release;
+}
+
+/** The joins production on a fresh database, review by a person, intent locked: the world the driver runs in. */
+export async function joinsWorld(): Promise<World> {
+  const db = new MemoryStateDatabase();
+  const release = await seedJoinsProduction(db, undefined, ADDRESS, "human");
+  await lockIntent(db, release);
+  return { db, release, rt: studioRuntime(db, release), runtime: runtimeOf(release, spend, new RoutedTransport(spend, variedStills())) };
+}
+
+/** Status of each produce unit, by unit id. */
+export async function joinsUnitStatuses(w: World): Promise<Readonly<Record<string, string>>> {
+  const view = await readStudioWorkflow(w.db, ADDRESS, { release: w.release });
+  return Object.fromEntries(view.graph!.stations.find((station) => station.id === "produce")!.units.map((unit) => [unit.id, unit.status]));
+}
+
+async function newestRound(w: World): Promise<{ readonly stage: string; readonly version: number; readonly ids: readonly string[] } | null> {
+  const read = await readStudioProductionRead(w.rt, ADDRESS, { release: w.release, agentGrants: [] });
+  const newest = read.view.review.versions.at(-1);
+  if (newest === undefined || newest.version.round === undefined) return null;
+  return { stage: newest.version.stage, version: newest.version.version, ids: newest.version.round.items.map((item: { readonly shotId: string }) => item.shotId) };
+}
+
+/**
+ * Runs the real driver, and a person's calls at the engine, until the stitched passage P1 is passed (or the turns run out): the stills
+ * of the shots that can be made, their round, the takes, their round, then SH04's still from SH03's accepted take, its round and its take.
+ * Returns what the driver made, in order, as `artifact:shot`.
+ */
+export async function driveJoinsToPassage(w: World): Promise<readonly string[]> {
+  await acceptStage(w.db, "references");
+  await acceptStage(w.db, "shot-plan");
+  const made: string[] = [];
+  const decided = new Set<string>();
+  for (let turn = 0; turn < 10; turn++) {
+    made.push(...(await makeAll(w, DEPS)).map((payload) => `${payload.artifact}:${payload.shotId}`));
+    let current = await newestRound(w);
+    if (current !== null && current.stage === "still" && !decided.has(`still:${current.version}`)) {
+      decided.add(`still:${current.version}`);
+      await decide(w.db, w.release, APPROVER, current.version, { vector: current.ids.map((shotId) => ({ shotId, decision: "approve" as const })) });
+      continue;
+    }
+    if (current === null || current.stage !== "take") {
+      const takes = made.filter((entry) => entry.startsWith("take:")).map((entry) => entry.slice(5)).filter((shotId) => !decided.has(`take:${shotId}`));
+      if (takes.length > 0) {
+        await acceptStage(w.db, "takes", w.release);
+        await openStudioTakeRound(w.db, ADDRESS, { ...opening(w.release), shotIds: takes }, OPTIONS);
+        current = await newestRound(w);
+      }
+    }
+    if (current !== null && current.stage === "take" && !decided.has(`take-round:${current.version}`)) {
+      decided.add(`take-round:${current.version}`);
+      for (const shotId of current.ids) decided.add(`take:${shotId}`);
+      await decide(w.db, w.release, APPROVER, current.version, { vector: current.ids.map((shotId) => ({ shotId, decision: "approve" as const })) });
+      continue;
+    }
+    await driveStudioProduction(w, DEPS);
+    if ((await joinsUnitStatuses(w))["passage/P1"] === "passed") break;
+  }
+  return made;
 }
