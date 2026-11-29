@@ -1,4 +1,4 @@
-import { readStudioCallBudget, studioActionBudgetId, studioCallBudgetId } from "../../src/hosted/studio/call-budget.ts";
+import { newStudioCallBudget, readStudioCallBudget, studioActionBudgetId, studioCallBudgetId } from "../../src/hosted/studio/call-budget.ts";
 import { describe, expect, test } from "bun:test";
 import workFixture from "../../../../contracts/studio/agent-work/valid-queued.json";
 import { studioAgentWorkRecordSchema } from "../../../core/src/studio/agent-work.ts";
@@ -525,10 +525,12 @@ describe("agent gate work leases", () => {
   test("Make again on a non-editorial gate read does not inherit the preceding act's budget", async () => {
     const f = await heldGateForRetry("assistant");
     const budgetId = studioCallBudgetId("stage_call", "call_original");
+    const budget = newStudioCallBudget(ADDRESS, budgetId, 2);
     await f.db.transaction(async (tx) => {
       const previous = await readAgentWork(tx, ADDRESS, f.work.workId);
       if (!previous) throw new Error("gate fixture missing");
-      tx.set(agentWorkPath(ADDRESS, previous.workId), { ...previous, startedBy: { ...previous.startedBy, kind: "stage_call", id: "call_original" } });
+      tx.set(budget.path, budget.value);
+      tx.set(agentWorkPath(ADDRESS, previous.workId), { ...previous, budgetId, startedBy: { ...previous.startedBy, kind: "stage_call", id: "call_original" } });
     });
     expect(await studioActionBudgetId(f.db, ADDRESS, { studioWorkId: f.work.workId })).toBe(budgetId);
     const view = await readStudioStageCallView(f.rt, ADDRESS, OWNER, "script-review", viewOptions);
@@ -539,6 +541,7 @@ describe("agent gate work leases", () => {
     // Spec C6: a non-editorial Make again is a new owner act under the standing limits.
     expect(next?.budgetId).toBeUndefined();
     expect(await studioActionBudgetId(f.db, ADDRESS, { studioWorkId: retry.workId })).toBeNull();
+    expect(await readStudioCallBudget(f.db, ADDRESS, budgetId)).toEqual(budget.value);
   });
 
   test("gate retry claim refuses a forged handoff or a live predecessor", async () => {

@@ -18,6 +18,7 @@ import { createStudioElevenLabsTransport } from "../../../cli/src/studio/elevenl
 import { createStudioQuoteSource } from "../../../cli/src/studio/quote-source.ts";
 import { f1Policy, F1_PRODUCTION_ID } from "./fixtures/synthetic-production.ts";
 import { MemoryArtifacts } from "./fixtures/produce-flow.ts";
+import { fundBudget } from "./funding.ts";
 
 const accountId = "ceiling-admission";
 const productionId = F1_PRODUCTION_ID;
@@ -32,6 +33,7 @@ test("real admissions stay below the cap-based ceiling for narration longer than
  const db = new MemoryStateDatabase();
  const budget = new BudgetRepository(db, accountId);
  await commissionStudioProduction(db, { accountId, productionId, budgetLimitMicros: 1_000_000, policy: f1Policy() }, { clock });
+ const spendBudgetId = await fundBudget(db, address, "owner-voice-price");
  await budget.createStationBudget(productionId, "voice", 1_000_000);
  const catalog = loadProviderCatalog();
  const entry = catalog.entry("elevenLabs", model);
@@ -60,7 +62,7 @@ test("real admissions stay below the cap-based ceiling for narration longer than
   for (let n = 0; n < 3; n++) {
    const actionId = `voice-action-${n}`;
    const lease: Lease = { actionId, productionId, owner: "worker", claimId: `claim-${n}`, epoch: 1, expiresAtMs: now + 60_000 };
-   const action: Action = { id: actionId, productionId, kind: "studio.media", paid: false, payload: { operationClass: "final-voice" }, fingerprint: actionId, status: "running", epoch: 1, owner: lease.owner, claimId: lease.claimId, expiresAtMs: lease.expiresAtMs, createdAtMs: now, updatedAtMs: now, result: null };
+   const action: Action = { id: actionId, productionId, kind: "studio.media", paid: false, payload: { operationClass: "final-voice" }, fingerprint: actionId, status: "running", epoch: 1, owner: lease.owner, claimId: lease.claimId, expiresAtMs: lease.expiresAtMs, createdAtMs: now, updatedAtMs: now, result: null, spendBudgetId };
    tx.create(hostedActionPath(accountId, actionId), action);
    tx.create(hostedActionOperationIndexPath(accountId, actionId), emptyActionOperationIndex(productionId, actionId));
    leases.push(lease);
