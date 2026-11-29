@@ -625,3 +625,47 @@ describe("declared tool command boundary", () => {
     } finally { await rm(directory, { recursive: true, force: true }); }
   });
 });
+
+describe("the interpreter a declared python3 command starts", () => {
+  const unused = join(tmpdir(), "no-such-interpreter");
+  test("is python3 on the command's PATH unless a local stack names one, and only a local stack can", async () => {
+    const { studioToolExecutable } = await import("../src/tool-command.ts");
+    expect(studioToolExecutable("python3", {})).toBe("python3");
+    expect(studioToolExecutable("python3", { BACKLOT_LOCAL_PYTHON: "" })).toBe("python3");
+    expect(studioToolExecutable("python3", { BACKLOT_LOCAL_PYTHON: process.execPath })).toBe(process.execPath);
+    // The setting replaces python3 only: a declared ffmpeg, or any other name, never changes.
+    expect(studioToolExecutable("ffmpeg", { BACKLOT_LOCAL_PYTHON: process.execPath })).toBe("ffmpeg");
+    // Production ignores it.
+    expect(studioToolExecutable("python3", { BACKLOT_LOCAL_PYTHON: process.execPath, NODE_ENV: "production" })).toBe("python3");
+    // An unusable setting is refused, not ignored.
+    expect(() => studioToolExecutable("python3", { BACKLOT_LOCAL_PYTHON: "python3" })).toThrow("absolute path");
+    expect(() => studioToolExecutable("python3", { BACKLOT_LOCAL_PYTHON: unused })).toThrow("absolute path");
+  });
+
+  test("runs the declared opencv/trace-overlap on the named interpreter, which is not on the command's PATH, and records python3", async () => {
+    const directory = await mkdtemp(join(tmpdir(), "studio-interpreter-"));
+    const before = process.env.BACKLOT_LOCAL_PYTHON;
+    try {
+      // A stand-in for the interpreter that holds the provisioned dependencies in the real stack: here it only says it was the one started.
+      const interpreter = join(directory, "venv-python");
+      await writeFile(interpreter, "#!/bin/sh\necho '{\"started\":\"the named interpreter\"}'\n", { mode: 0o755 });
+      const png = Buffer.alloc(24);
+      Buffer.from([137, 80, 78, 71, 13, 10, 26, 10]).copy(png); png.write("IHDR", 12);
+      const path = join(directory, "image.png");
+      await writeFile(path, png);
+      const bound = { path, digest: sha(png), mediaType: "image/png" };
+      const job = { directory, resolveInput: async (name: string) => ["vector.png", "plate.png", "picture.png"].includes(name) ? bound : null };
+      const params = { vector: "vector.png", plate: "plate.png", picture: "picture.png", red: 230, green: 57, blue: 70, tolerance: 8 };
+      process.env.BACKLOT_LOCAL_PYTHON = interpreter;
+      const named = await runToolCommand(registry, "opencv", "trace-overlap", params, job);
+      expect(JSON.parse(named.stdout.toString())).toEqual({ started: "the named interpreter" });
+      expect(named.argv.slice(0, 3)).toEqual(["python3", "-I", "-c"]);
+      delete process.env.BACKLOT_LOCAL_PYTHON;
+      const imageDefault = await runToolCommand(registry, "opencv", "trace-overlap", params, job);
+      expect(imageDefault.stdout.toString()).not.toContain("the named interpreter");
+    } finally {
+      if (before === undefined) delete process.env.BACKLOT_LOCAL_PYTHON; else process.env.BACKLOT_LOCAL_PYTHON = before;
+      await rm(directory, { recursive: true, force: true });
+    }
+  });
+});

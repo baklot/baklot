@@ -219,13 +219,13 @@ const EXACT_MARK_COMMANDS: Readonly<Record<string, { readonly argv: readonly (st
     params: { input: exactRule("input", PNG_NAME), extent: exactRule("filter", "^[1-9][0-9]{0,3}x[1-9][0-9]{0,3}$"), points: exactRule("filter", "^[0-9]{1,4},[0-9]{1,4}( [0-9]{1,4},[0-9]{1,4}){7}$"), output: exactRule("output", PNG_NAME) },
   },
   "imagemagick/composite-mark": {
-    argv: ["magick", exactParam("input"), exactParam("layer"), "-composite", exactParam("output")],
+    argv: ["magick", exactParam("input"), "-colorspace", "sRGB", exactParam("layer"), "-composite", exactParam("output")],
     params: { input: exactRule("input", PNG_NAME), layer: exactRule("input", PNG_NAME), output: exactRule("output", PNG_NAME) },
   },
   "opencv/trace-overlap": {
     argv: ["python3", "-I", "-c", "", exactParam("vector"), exactParam("plate"), exactParam("picture"), exactParam("red"), exactParam("green"), exactParam("blue"), exactParam("tolerance")],
     programAt: 3,
-    programDigest: "sha256:a6e27d7ea833f9fc880bd67e78a8d8d8de79c4bda9ea47ba30d0f76f61e137a7",
+    programDigest: "sha256:aac0aa52af04b7057af29fb13079ed2ac501970bdd7ca0cf1b7e0ccc9f002f9b",
     params: { vector: exactRule("input", PNG_NAME), plate: exactRule("input", PNG_NAME), picture: exactRule("input", PNG_NAME), red: exactRule("number", null, 0, 255), green: exactRule("number", null, 0, 255), blue: exactRule("number", null, 0, 255), tolerance: exactRule("number", null, 0, 255) },
   },
 };

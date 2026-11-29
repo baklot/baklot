@@ -1,6 +1,6 @@
 import { spawn } from "node:child_process";
 import { createHash } from "node:crypto";
-import { createReadStream } from "node:fs";
+import { createReadStream, existsSync } from "node:fs";
 import { lstat, open, readFile, readdir, realpath } from "node:fs/promises";
 import { basename, isAbsolute, join, relative, sep } from "node:path";
 import { isSafeStudioToolFileName } from "../../core/src/studio/render-job.ts";
@@ -303,12 +303,25 @@ export async function buildToolCommand(registry: StudioToolRegistry, toolId: str
   return { command, argv, outputs };
 }
 
+/**
+ * Which program a declared executable starts. A declared command names `python3`, and in the render image that is the image's pinned
+ * interpreter on the command's fixed PATH. A local stack (never production) may name the interpreter that holds its provisioned
+ * dependencies, as an absolute path in BACKLOT_LOCAL_PYTHON: it replaces only `python3`, the command's recorded argv still reads
+ * `python3`, and the command's PATH and environment stay the fixed ones. An unusable setting is refused, not ignored.
+ */
+export function studioToolExecutable(declared: string, env: Readonly<Record<string, string | undefined>> = process.env): string {
+  const chosen = env.BACKLOT_LOCAL_PYTHON;
+  if (declared !== "python3" || chosen === undefined || chosen === "" || env.NODE_ENV === "production") return declared;
+  if (!isAbsolute(chosen) || !existsSync(chosen)) throw new Error("BACKLOT_LOCAL_PYTHON must be the absolute path of an existing interpreter");
+  return chosen;
+}
+
 /** Runs one declared command without a shell or inherited credentials. */
 export async function runToolCommand(registry: StudioToolRegistry, toolId: string, commandId: string, params: Readonly<Record<string, string | number>>, workspace: StudioCommandWorkspace): Promise<StudioCommandResult> {
   const built = await buildToolCommand(registry, toolId, commandId, params, workspace);
   const deadline = workspace.deadlineMs ?? built.command.timeoutMs;
   if (!Number.isFinite(deadline) || deadline <= 0) throw new Error("command deadline expired");
-  const executable = built.argv[0]!;
+  const executable = studioToolExecutable(built.argv[0]!);
   const child = spawn(executable, built.argv.slice(1), {
     cwd: workspace.directory, shell: false, detached: process.platform !== "win32", stdio: ["ignore", "pipe", "pipe"],
     env: {

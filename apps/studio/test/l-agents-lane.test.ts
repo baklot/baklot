@@ -3,7 +3,8 @@ import { EgressRefused } from "../server/deps.ts";
 import { PROOF_AGENT_REDIRECT_URI } from "../proof/agent.ts";
 import { openBrowserSession } from "../proof/browser.ts";
 import { consentInBrowser } from "../proof/consent.ts";
-import { run, type Lane, type LaneStep } from "../proof/lanes/l-agents.ts";
+import { run, STEPS, type Lane, type LaneStep } from "../proof/lanes/l-agents.ts";
+import type { StudioLaneResult } from "../proof/lanes.ts";
 import { createProviderLaneFakes } from "../proof/lanes/l-prov.ts";
 import { testBundleDirectory } from "./bundle.ts";
 import { withBrowser } from "./browser-fixture.ts";
@@ -33,7 +34,7 @@ const reachVendor: LaneStep = async (lane: Lane) => {
 };
 
 /** The lane on a stack of its own, running the given steps in place of its own. */
-async function runLane(steps: readonly LaneStep[]): Promise<readonly string[]> {
+async function runLane(steps: readonly LaneStep[]): Promise<StudioLaneResult> {
   return run({ ...SHARED, providers: await createProviderLaneFakes() }, { steps, bundleDir: await testBundleDirectory() });
 }
 
@@ -49,6 +50,31 @@ describe("the l-agents lane checks the browser and the server it drives itself",
 
   test("a vendor request that the lane's own server refuses fails the lane", async () => {
     await expect(runLane([reachVendor])).rejects.toThrow("lane proof made non-loopback requests: ; refused vendor requests 1");
+  }, LANE_TIMEOUT_MS);
+});
+
+/** The lane's mark step, with the interpreter setting and the CI variables the test names for its duration. */
+async function runMarkStep(env: Readonly<Record<string, string | undefined>>): Promise<StudioLaneResult> {
+  const before = Object.fromEntries(Object.keys(env).map((key) => [key, process.env[key]]));
+  for (const [key, value] of Object.entries(env)) { if (value === undefined) delete process.env[key]; else process.env[key] = value; }
+  try { return await runLane([STEPS[STEPS.length - 1]!]); }
+  finally { for (const [key, value] of Object.entries(before)) { if (value === undefined) delete process.env[key]; else process.env[key] = value; } }
+}
+
+// An interpreter that exits 1 stands for one without OpenCV: the declared setting is the interpreter the step looks for it in.
+const NO_OPENCV = "/usr/bin/false";
+describe("the l-agents lane when mark placement cannot run", () => {
+  test("outside CI it returns the PARTIAL result, not a plain pass, and says the guarantee was not measured", async () => {
+    const result = await runMarkStep({ PYTHON_PATH: NO_OPENCV, CI: undefined, GITHUB_ACTIONS: undefined });
+    expect(Array.isArray(result)).toBe(false);
+    if (Array.isArray(result)) throw new Error("the lane returned a plain pass");
+    const partial = result as { readonly partial: true; readonly lines: readonly string[] };
+    expect(partial.partial).toBe(true);
+    expect(partial.lines.join("\n")).toContain("the mark-exact guarantee was not measured");
+  }, LANE_TIMEOUT_MS);
+
+  test("under CI it fails the lane", async () => {
+    await expect(runMarkStep({ PYTHON_PATH: NO_OPENCV, CI: "true" })).rejects.toThrow("the render worker cannot find opencv");
   }, LANE_TIMEOUT_MS);
 });
 

@@ -782,7 +782,8 @@ export function studioArtifactCurrency(
   return { artifactId, current: false, recorded, recomputed: null, reasons: [`no artifact type matches ${artifactId}`] };
  }
  if (!studioArtifactHasGraphInputs(state, artifactId)) {
-  return { artifactId, current: false, recorded, recomputed: null, reasons: ["the type has no graph inputs, so currency is not reported"] };
+  // A digest stored on a revision of such a type (an agent proposal accepted before accepts stopped recording one) is not a recorded input: it has nothing to be compared with.
+  return { artifactId, current: false, recorded: null, recomputed: null, reasons: ["the type has no graph inputs, so currency is not reported"] };
  }
  const computed = studioArtifactInputDigest(state, artifactId);
  // A take a lip sync made is recorded under its graph inputs and the two files it joined; read as the make reads them, from what is current now.
