@@ -689,7 +689,7 @@ function gateRunReasons(view: StudioProductionView, evaluation: StudioEvaluation
   const cutLock = gateStatusOf(evaluation.graph, CUT_UNIT.id, "cut_lock");
   if (cutLock !== "passed") reasons.push(`assembly waits for cut_lock to pass: cut_lock is ${cutLock ?? "absent"}`);
   if (studioStageRequiresRenderedGateInputs("qc")) {
-   for (const artifactId of ["program-mix", "finished-cut"] as const) {
+   for (const artifactId of view.state.medium === "audio" ? ["program-mix"] as const : ["program-mix", "finished-cut"] as const) {
     const artifact = studioArtifactCurrency(view.state, artifactId);
     if (!artifact.current) reasons.push(`${artifactId} is not current: ${artifact.reasons.join("; ") || "no current revision"}`);
    }

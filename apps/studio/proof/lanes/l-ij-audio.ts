@@ -137,15 +137,18 @@ async function createPodcast(stack: LaneStack): Promise<string> {
 async function decide(page: Page, root: string, id: string): Promise<{ ok: boolean; passkey: boolean; detail: string }> {
   const view = await stageJson<StudioStageView>(page, `${root}/stages/${id}`);
   if (view.call.kind !== "decide" || !view.call.accept.enabled) return { ok: false, passkey: false, detail: JSON.stringify(view.call) };
+  // A current assistant candidate must be named, as the page does; without it the route refuses with not_eligible.
+  const named = view.candidate == null ? {} : { candidate: { candidateId: view.candidate.candidateId, viewDigest: view.candidate.viewDigest } };
+  const starts = view.call.startsDigest === undefined ? {} : { startsDigest: view.call.startsDigest };
   if (!view.call.accept.passkey) {
-    const recorded = await post(page, `${root}/stages/${id}/calls`, { viewDigest: view.viewDigest, ...(view.call.startsDigest === undefined ? {} : { startsDigest: view.call.startsDigest }), call: "accept" });
+    const recorded = await post(page, `${root}/stages/${id}/calls`, { viewDigest: view.viewDigest, ...starts, call: "accept", ...named });
     return { ok: recorded.status === 200, passkey: false, detail: JSON.stringify(recorded) };
   }
-  const prepared = await post(page, `${root}/stages/${id}/calls/prepare`, { viewDigest: view.viewDigest, ...(view.call.startsDigest === undefined ? {} : { startsDigest: view.call.startsDigest }), call: "accept" });
-  const challenge = prepared.body as { challengeId?: unknown; webAuthnChallenge?: unknown };
+  const prepared = await post(page, `${root}/stages/${id}/calls/prepare`, { viewDigest: view.viewDigest, ...starts, call: "accept", ...named });
+  const challenge = prepared.body as { challengeId?: unknown; webAuthnChallenge?: unknown; candidate?: unknown };
   if (prepared.status !== 200 || typeof challenge.challengeId !== "string" || typeof challenge.webAuthnChallenge !== "string") return { ok: false, passkey: true, detail: JSON.stringify(prepared) };
   const assertion = await assertPasskey(page, challenge.webAuthnChallenge);
-  const recorded = await post(page, `${root}/stages/${id}/calls/record`, { challengeId: challenge.challengeId, response: assertion });
+  const recorded = await post(page, `${root}/stages/${id}/calls/record`, { challengeId: challenge.challengeId, response: assertion, ...(challenge.candidate === undefined ? {} : { candidate: challenge.candidate }) });
   return { ok: recorded.status === 200, passkey: true, detail: JSON.stringify(recorded) };
 }
 
@@ -514,13 +517,8 @@ async function runAudio(stack: LaneStack): Promise<readonly string[]> {
     const candidate = await waitStage(page, root, "cut", (view) => view.candidate != null && view.call.kind === "decide" && view.call.accept.enabled);
     requireThat(candidate.made.kind === "player", `the first cut has no player: ${candidate.made.kind}`);
     lines.push("First cut: the editor's suggested sound-only cut accepted as a candidate, rendered to a WAV program with a review copy");
-    await page.goto(`${stack.local.origin}/studio/${encodeURIComponent(productionId)}/cut`, { waitUntil: "load" });
-    await page.waitForSelector('main[data-screen="cut"][data-ready="true"]');
-    const answered = page.waitForResponse((item) => new URL(item.url()).pathname === `${root}/stages/cut/calls` && item.request().method() === "POST", { timeout: 60_000 });
-    await page.locator('[data-action="accept"]').click();
-    const response = await answered;
-    const accepted = { ok: response.status() === 200, detail: `${response.status()} ${await response.text()}` };
-    requireThat(accepted.ok, `First cut could not be accepted: ${accepted.detail}`);
+    const accepted = await decide(page, root, "cut");
+    requireThat(accepted.ok, `First cut could not be accepted over HTTP: ${accepted.detail}`);
     const clickCall = async (id: string, passkey: boolean) => {
       await waitStage(page, root, id, (view) => view.call.kind === "decide" && view.call.accept.enabled);
       await page.goto(`${stack.local.origin}/studio/${encodeURIComponent(productionId)}/${id}`, { waitUntil: "load" });
@@ -542,6 +540,22 @@ async function runAudio(stack: LaneStack): Promise<readonly string[]> {
     }
     await clickCall("cut-review", true);
     lines.push("edit locked: Cut review accepted with a passkey");
+    {
+      // The fake recognizer hears a recording by its tone: each recording's words sit where its voice is placed in the program, and the
+      // earlier voice stops where the next one begins, as the join's hand-over states.
+      const spoken = await readStudioTranscripts(db, address);
+      const timeline = sheet.suggested.timeline as { fps: number; items: { passageId: string; durationInFrames: number }[]; transitions: { method: string; frames: number }[] };
+      const tones: Record<string, number> = { R01: 440, R02: 523 };
+      let start = 0;
+      stack.speech.setToneCues(timeline.items.map((item, index) => {
+        const transcript = spoken.find((entry) => entry.recordingId === item.passageId && "text" in entry);
+        requireThat(transcript !== undefined && "text" in transcript && tones[item.passageId] !== undefined, `no transcript or tone for ${item.passageId}`);
+        const next = timeline.transitions[index], overlap = next?.method === "dissolve" ? next.frames : 0;
+        const cue = { frequency: tones[item.passageId]!, fromMs: Math.round(start * 1000 / timeline.fps), toMs: Math.round((start + item.durationInFrames - overlap) * 1000 / timeline.fps), text: transcript.text };
+        start += item.durationInFrames - overlap;
+        return cue;
+      }));
+    }
     await page.goto(`${stack.local.origin}/studio/${encodeURIComponent(productionId)}/mix`, { waitUntil: "load" });
     await page.waitForSelector('main[data-screen="mix"][data-ready="true"]');
     await page.locator('fieldset input[type="radio"][value="apple-podcasts"]').check();
@@ -595,8 +609,8 @@ async function runAudio(stack: LaneStack): Promise<readonly string[]> {
     const programMix = await readStudioArtifact(db, { ...address, artifactId: "program-mix" });
     requireThat(programMix !== null, "the program mix was not made");
     lines.push(`program mix made over HTTP: program-mix revision ${programMix.revision.revision} (${programMix.revision.digest.slice(0, 19)}); Mix, Chapters & transcript and Final checks accepted`);
-    if (locked) lines.push("final lock: produce locked on the program mix");
-    else lines.push("not proven: the final lock. After Final checks was accepted the cut's assembly gate (loudness, audio cohesion, caption timing on the program mix) still reads 'Gate has not run', so produce does not lock; the sound-only assembly gate run is unfinished");
+    requireThat(locked, "produce did not lock after Final checks was accepted");
+    lines.push("final lock: Final checks accepted, the assembly gate (loudness, audio cohesion, caption timing) passed on the program mix, and produce locked");
   }
   
   await screenshotStages(stack, productionId, lines);
@@ -604,6 +618,7 @@ async function runAudio(stack: LaneStack): Promise<readonly string[]> {
   requireThat(state.medium === "audio", `production medium was ${state.medium ?? "unset"}`);
   return lines;
   } finally {
+    stack.speech.setToneCues(null);
     await screener.session.close();
   }
 }

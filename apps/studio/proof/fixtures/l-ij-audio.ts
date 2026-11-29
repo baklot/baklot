@@ -61,7 +61,11 @@ export async function proofWav(seconds = 6, hertz = 440): Promise<{ readonly byt
   try {
     const file = join(dir, "recording.wav");
     toneWav(file, seconds, hertz, -18);
-    const bytes = await readFile(file);
+    // A recording settles at its end: a tone stopped at full level is the abrupt ending the audio check refuses.
+    const faded = join(dir, "faded.wav");
+    const fade = Bun.spawnSync(["ffmpeg", "-nostdin", "-v", "error", "-y", "-i", file, "-af", `afade=t=out:st=${Math.max(0, seconds - 1)}:d=1`, "-c:a", "pcm_s16le", faded]);
+    if (fade.exitCode !== 0) throw new Error(`the proof recording could not be faded: ${fade.stderr.toString()}`);
+    const bytes = await readFile(faded);
     return { bytes, hex: createHash("sha256").update(bytes).digest("hex") };
   } finally {
     await rm(dir, { recursive: true, force: true });

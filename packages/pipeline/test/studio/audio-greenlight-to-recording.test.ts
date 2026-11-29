@@ -17,13 +17,14 @@ import { studioCommissionPolicy } from "../../src/hosted/studio/commission.ts";
 import { INTENT_UNIT, studioDigest, studioHeadPath, studioPolicyPath, type StudioRuntime } from "../../src/hosted/studio/contract.ts";
 import { enqueueStudioGateAction, finishStudioGateAction, loadStudioBindingState, openStudioIntentReview, readStudioLiveReviewBindings, readStudioProductionView, recompileStudioPlan, startStudioIntent } from "../../src/hosted/studio/controller.ts";
 import { loadStudioRun, readStudioHead, type StudioAddress } from "../../src/hosted/studio/controller-core.ts";
-import { studioArtifactInputDigest } from "../../src/hosted/studio/graph.ts";
+import { studioArtifactCurrency, studioArtifactInputDigest } from "../../src/hosted/studio/graph.ts";
 import { STUDIO_STAGE_CALL_HEAD_FORMAT } from "../../src/hosted/studio/kind.ts";
 import { advanceStudioProduction } from "../../src/hosted/studio/production-work.ts";
 import { STUDIO_MEDIA_PREFIX } from "../../src/hosted/studio/media-store.ts";
 import { ledgerRights } from "../../src/hosted/studio/production-rights.ts";
 import { prepareStudioDecision, recordStudioDecision } from "../../src/hosted/studio/review.ts";
 import { readStageBinding, studioStageCallPath, studioStageCallsHeadPath } from "../../src/hosted/studio/stage-calls.ts";
+import { readStudioStageView } from "../../src/hosted/studio/stage-view.ts";
 import { loadStudioStageRegistry } from "../../src/hosted/studio/stage-registry.ts";
 import { addStudioRecording } from "../../src/hosted/studio/audio/recordings.ts";
 import { makeStudioListeningRough } from "../../src/hosted/studio/audio/listening-rough.ts";
@@ -127,6 +128,11 @@ describe("sound intent through recording with a worker-rendered seeded rough", (
       await passFixtureGate(w.db, w.address, "screening", "instrument");
       const screening = await approve(w.db, w.address, "screening", screener);
       expect(screening.decision).toBe("approve");
+      // Regression (on main since #333): a human decision is recorded on the gate binding, so the stage view must judge it against that binding.
+      const accepted = { hasPasskey: true, timeZone: "UTC", reads: { release, agentGrants: [] } };
+      for (const stageId of ["shot-plan", "screening"] as const) {
+        expect((await readStudioStageView({ ...w.rt, release, media: w.media }, w.address, w.person, stageId, accepted)).status.stamp).toBe("passed");
+      }
       const step = await advanceStudioProduction(rt, w.address, { kind: "work_finished" });
       expect(step.held).toEqual([]);
       const head = await readStudioHead(w.db, w.address);
@@ -147,6 +153,12 @@ describe("sound intent through recording with a worker-rendered seeded rough", (
       if (transcript === null) throw new Error("the fake recognizer returned no transcript");
       expect(transcript).toMatchObject({ recordingId: "R01", text: "Hello, world!", recording: { digest: `sha256:${hex}` } });
       expect(await readStudioTranscripts(w.db, w.address)).toEqual([transcript]);
+      // Regression (fixed from main): the transcript carries the graph's own digest of its inputs, so it reads as current while its recording is.
+      const afterTranscript = await loadStudioBindingState(w.db, w.address, release);
+      const transcriptBinding = studioArtifactInputDigest(afterTranscript, "transcript/R01/1");
+      const storedTranscript = await readStudioArtifact(w.db, { ...w.address, artifactId: "transcript/R01/1" });
+      expect(transcriptBinding.ok && storedTranscript?.revision.inputDigest === transcriptBinding.digest).toBe(true);
+      expect(studioArtifactCurrency(afterTranscript, "transcript/R01/1").current).toBe(true);
       expect((await ledgerRights(w.db, w.address)).some((use) => use.kind === "consent" && use.scopeId === "R01" && use.cites === grant.useId)).toBe(true);
       const view = await readStudioProductionView(w.db, w.address, release);
       expect(view.state.medium).toBe("audio");
