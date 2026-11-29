@@ -461,6 +461,9 @@ reviewed(["route GET /api/studio/productions/:id/checkpoints/:checkpoint"], "Che
   routeGuard("apps/studio/server/routes/workspace.ts", "GET /api/studio/productions/:id/checkpoints/:checkpoint", "readStudioCheckpoint"),
 ]);
 reviewed(["route POST /api/studio/productions/:id/stages/:stageId/notes", "route POST /api/studio/productions/:id/stages/:stageId/notes/:noteId/withdraw", "route POST /api/studio/productions/:id/stages/:stageId/calls", "route POST /api/studio/productions/:id/stages/:stageId/retry", "route POST /api/studio/productions/:id/stages/:stageId/calls/prepare", "route POST /api/studio/productions/:id/stages/:stageId/calls/record", "route POST /api/studio/productions/:id/stages/:stageId/notes/:noteId/answer"], "Note, call and retry actions return their own decision or status, not recording bytes or transcript revisions.");
+reviewed(["route POST /api/studio/productions/:id/stages/:stageId/price"], "The owner's price confirmation returns only the numeric ceiling, and refusal responses contain codes rather than recording or transcript material.", [
+  routeGuard("apps/studio/server/routes/decision-prices.ts", "POST /api/studio/productions/:id/stages/:stageId/price", "confirmStudioDecisionPrice"),
+]);
 reviewed(["route GET /api/studio/archived", "route POST /api/studio/productions/:id/archive", "route POST /api/studio/productions/:id/restore", "route POST /api/studio/productions/:id/pause", "route GET /api/studio/productions/:id/resume", "route POST /api/studio/productions/:id/resume"], "Archive, pause and resume expose production state and work summaries, not recording material.");
 reviewed(["route GET /api/studio/productions/:id/notes-calls"], "Notes can quote recording-derived documents; every projected stage is rechecked in the aggregate response transaction.", [
   routeGuard("apps/studio/server/routes/review.ts", "GET /api/studio/productions/:id/notes-calls", "readStudioNotesCalls"),
@@ -565,6 +568,7 @@ const expectedMounts = [
   "archiveRoutes@apps/studio/server/routes/archive.ts", "studioReviewRoutes@apps/studio/server/routes/review.ts",
   "studioMediaRoutes@apps/studio/server/routes/media.ts", "recordingsRoutes@apps/studio/server/routes/recordings.ts",
   "checksRoutes@apps/studio/server/routes/checks.ts", "editorialRoutes@apps/studio/server/routes/editorial.ts",
+  "decisionPriceRoutes@apps/studio/server/routes/decision-prices.ts",
   "studioInvitationRoutes@apps/studio/server/routes/invitations.ts", "studioSharedRoutes@apps/studio/server/routes/shared.ts",
   "oauthRoutes@apps/studio/server/routes/oauth.ts", "mcpRoutes@apps/studio/server/mcp.ts",
   "operatorProofRoutes@apps/studio/server/operator-proof.ts", "studioWorkRoutes@apps/studio/server/routes/work.ts",
