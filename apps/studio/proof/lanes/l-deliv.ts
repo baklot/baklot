@@ -10,6 +10,7 @@ import { recordStudioRights, studioRightsHistoryPath, studioRightsPath } from ".
 import type { RightsRecord } from "../../../../packages/core/src/studio/rights.ts";
 import { advanceFinalLock } from "../../../../packages/pipeline/src/hosted/studio/editorial/finishing-advance.ts";
 import { CUT_UNIT } from "../../../../packages/pipeline/src/hosted/studio/contract.ts";
+import { runStudioReviewMedia, studioReviewMediaFor } from "../../../../packages/pipeline/src/hosted/studio/review-media.ts";
 import { ACCOUNT, ADDRESS, runGate } from "../../../../packages/pipeline/test/studio/fixtures/produce-flow.ts";
 import type { StudioStageView } from "../../../../packages/pipeline/src/hosted/studio/stage-view.ts";
 import { writeIdentity } from "../../server/identity.ts";
@@ -188,6 +189,21 @@ export async function run(stack: LaneStack): Promise<readonly string[]> {
     const packed = await finishedWork(() => readLatestStudioDeliveryWork(world.db, ADDRESS, "package"), null, "package");
     requireThat(packed.outputs?.kind === "package" && packed.outputs.gate?.result === "pass", `package check did not pass: ${JSON.stringify(packed.outputs)}`);
     lines.push(`handoff packed: delivery-manifest revision ${packed.outputs.manifest.revision}; package check passed`);
+    // The invited approver and the owner are shown the Handoff's own review copy: it must exist and be finished before Release prepares.
+    const finishPackageCopy = async (manifestRevision: number): Promise<void> => {
+      const copyOf = () => studioReviewMediaFor(world.db, ADDRESS, "package", manifestRevision);
+      const copyRequested = await copyOf();
+      requireThat(copyRequested !== null, `the package review copy for manifest revision ${manifestRevision} was not requested`);
+      if (runtime.media) await runStudioReviewMedia({ db: world.db, media: runtime.media }, ADDRESS, copyRequested.record.id, { runner: "l-deliv" });
+      let copy = await copyOf();
+      for (let i = 0; i < 900 && copy?.state.state !== "finished" && copy?.state.state !== "failed"; i++) {
+        await Bun.sleep(200);
+        copy = await copyOf();
+      }
+      requireThat(copy?.state.state === "finished", `the package review copy did not finish: ${JSON.stringify(copy?.state)}`);
+      lines.push(`handoff review copy finished for manifest revision ${manifestRevision}`);
+    };
+    await finishPackageCopy(packed.outputs.manifest.revision);
     await acceptDeliveryFixtureStage(world, "package");
 
     // Stale digest: the view read before the package was accepted is refused.
@@ -243,6 +259,7 @@ export async function run(stack: LaneStack): Promise<readonly string[]> {
     }
     requireThat(repackaged && repackaged.workId !== packed.workId && repackaged.state === "finished", `package did not promptly finish after masters: ${JSON.stringify({ repackaged, status: packageView.status })}`);
     requireThat(repackaged.outputs?.kind === "package" && repackaged.outputs.gate?.result === "pass", `the rebuilt package did not pass: ${JSON.stringify(repackaged.outputs)}`);
+    await finishPackageCopy(repackaged.outputs.manifest.revision);
     await acceptDeliveryFixtureStage(world, "package");
     requireThat(await readStudioRelease(world.db, ADDRESS, world.release) === null, "the master-spec revision did not void the release");
     const outOf = await stageJson<StudioStageView>(page, `${root}/stages/release`);
