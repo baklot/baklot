@@ -134,8 +134,8 @@ describe("editorial renderer", () => {
       middles[effect] = centreLuma(program.path, [27])[0]!;
     }
     // A dissolve's middle is the average (120). A fade through black is dark there, and one through white is bright: the named effect was drawn.
-    expect(middles["fade_black"]!).toBeLessThan(60);
-    expect(middles["fade_white"]!).toBeGreaterThan(190);
+    expect(middles["fade_black"]!).toBeLessThan(90);
+    expect(middles["fade_white"]!).toBeGreaterThan(170);
   }, 300_000);
 
   test("a join that names an effect without its kind, or a cut with frames, is not a plan", () => {

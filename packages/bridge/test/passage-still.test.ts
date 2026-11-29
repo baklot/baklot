@@ -94,6 +94,20 @@ describe("the passage still op", () => {
     } finally { await rm(dir.directory, { recursive: true, force: true }); }
   });
 
+  test("the bridge's own frame grammar refuses a bad filter even when the declared pattern is loosened", async () => {
+    // Two layers guard the frame parameter: the contract pattern and the bridge's own grammar. Each is proven alone, so removing either fails here.
+    const dir = await job();
+    try {
+      const loosened = structuredClone(registry.commandsById["ffmpeg/passage-still"]!);
+      loosened.params.frame = { ...loosened.params.frame!, pattern: ".+" };
+      const weak = { ...registry, commandsById: { ...registry.commandsById, "ffmpeg/passage-still": loosened } };
+      for (const frame of [`${frameOf(last)},scale=1:1`, "movie=/etc/passwd", "select=eq(n\\,01)", "select=eq(n\\,10000000)", "select='eq(n\\,19)'"]) {
+        await expect(buildToolCommand(weak, "ffmpeg", "passage-still", { ...params(last), frame }, dir)).rejects.toThrow("unsafe filter parameter: frame");
+      }
+      await expect(buildToolCommand(weak, "ffmpeg", "passage-still", params(last), dir)).resolves.toBeDefined();
+    } finally { await rm(dir.directory, { recursive: true, force: true }); }
+  });
+
   test("refuses another input name, another output name, a taken output and a file that is not the bound take", async () => {
     const dir = await job();
     try {

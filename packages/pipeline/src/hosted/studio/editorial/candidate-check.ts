@@ -24,7 +24,7 @@ function neighbours(model: StudioCutModel, id: string): readonly (string | null)
   return [picture[index - 1]?.id ?? null, picture[index + 1]?.id ?? null];
 }
 function joinsOf(model: StudioCutModel, id: string): unknown {
-  return model.joins.filter((join) => join.from === id || join.to === id).map(({ from, to, method, frames, effect }) => ({ from, to, method, frames, effect }));
+  return model.joins.filter((join) => join.from === id || join.to === id).map(({ from, to, method, frames, effect }) => ({ from, to, method, frames, ...(effect === undefined ? {} : { effect }) }));
 }
 function itemChanged(base: StudioCutModel, next: StudioCutModel, item: StudioCutItem): boolean {
   const other = next.items.find((entry) => keyOf(entry) === keyOf(item));

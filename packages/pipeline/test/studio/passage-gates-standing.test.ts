@@ -28,14 +28,14 @@ describe("the passage's measuring check", () => {
 
 const digest = (value: string) => `sha256:${value.repeat(64)}`;
 const binding: WorkflowBinding = { artifactDigest: digest("a"), inputDigest: digest("b"), rubricDigest: digest("c"), configDigest: digest("d"), controlDigest: digest("e"), implementationDigest: digest("f") };
-const pass: WorkflowEvidence = { station: "bridges", unitId: "passage/P1", gate: "technical", binding, evidenceId: "instrument", instrumentAvailable: true, result: "pass", authority: "instrument" };
+const pass: WorkflowEvidence = { station: "produce", unitId: "passage/P1", gate: "technical", binding, evidenceId: "instrument", instrumentAvailable: true, result: "pass", authority: "instrument" };
 const input = (unit: object, evidence: readonly WorkflowEvidence[]): WorkflowGraphInput => ({
   productionId: "p", pipeline: { id: "film" }, run: {},
-  units: [{ station: "bridges", unitId: "passage/P1", unitKind: "passage", dependsOn: [], bindings: { technical: binding }, status: "pending", ...unit }],
-  policies: [{ station: "bridges", unitKind: "passage", gate: "technical", authorities: ["instrument"] }],
+  units: [{ station: "produce", unitId: "passage/P1", unitKind: "passage", dependsOn: [], bindings: { technical: binding }, status: "pending", ...unit }],
+  policies: [{ station: "produce", unitKind: "passage", gate: "technical", authorities: ["instrument"] }],
   evidence,
 } as unknown as WorkflowGraphInput);
-const gate = (graph: WorkflowGraphInput, run: "pass" | "env_blocked" | null = "pass") => evaluateWorkflowGate(graph, "bridges", "passage/P1", "technical", binding, run ?? undefined);
+const gate = (graph: WorkflowGraphInput, run: "pass" | "env_blocked" | null = "pass") => evaluateWorkflowGate(graph, "produce", "passage/P1", "technical", binding, run ?? undefined);
 
 describe("an unarmed required gate never satisfies a resolution", () => {
   test("it holds as unarmed whatever the run reads and whatever evidence stands on it; armed, a deciding pass resolves it", () => {
