@@ -12,7 +12,7 @@
  */
 import { describe, expect, test } from "bun:test";
 import { studioDigest, studioReviewConsumedPath, type StudioGenerationAuthority } from "../../src/hosted/studio/contract.ts";
-import { enqueueFundedGeneration as enqueueStudioGeneration } from "./funding.ts";
+import { enqueueFundedGeneration as enqueueStudioGeneration, fundBudget } from "./funding.ts";
 import { outstandingStudioActions, StudioControllerRefused } from "../../src/hosted/studio/controller-core.ts";
 import { studioPrepareStageDecision } from "../../src/hosted/studio/front-door.ts";
 import { readStudioStageCallView, readStudioStageView } from "../../src/hosted/studio/stage-view.ts";
@@ -254,8 +254,11 @@ describe("the ceiling a person signed binds every try of the pinned model", () =
     const { world, rt } = stuck;
     const { model, prepared } = await chooseModel(stuck);
     // The passkey allowed two tries at the 1,000,000 cap: 2,000,000 for both together.
+    if (model.maximumMicros === null) throw new Error("The chosen model has no finite price");
     expect(model.maximumMicros).toBe(2_000_000);
     const recorded = await escalationDecision.record(rt, ADDRESS, passkey(stuck.owner, prepared.challengeId), { verifier });
+    // Spend-authority spec C3: the front door records the chosen model's signed maximum for this challenge.
+    await fundBudget(world.db, ADDRESS, prepared.challengeId, model.maximumMicros);
     const decision = { kind: "decision", stageId: "shot-review", decisionIds: recorded.decisionIds } as const;
     const applied = await advanceStudioProduction(rt, ADDRESS, decision, DEPS);
     expect(applied.enqueued).toHaveLength(1);
@@ -271,15 +274,18 @@ describe("the ceiling a person signed binds every try of the pinned model", () =
     // The decision's one try is used: delivered again it starts nothing. The person's Try again on the held still brings the retry, and a request inside what was signed is made.
     expect((await advanceStudioProduction(rt, ADDRESS, decision, DEPS)).enqueued).toEqual([]);
     const owned = { ...world, rt, owner: stuck.owner };
+    // Spend-authority spec C1: separate acts with different budgets need distinct timestamps.
+    let retryTime = clock();
+    const retryRt = { ...rt, clock: () => ++retryTime, production: createStudioProductionPort(DEPS) };
     const again = async () => {
       const retry = (await sourcesCards(owned)).get("SH03")!.retry!;
-      await studioRetryHeldStep({ ...rt, production: createStudioProductionPort(DEPS) }, ADDRESS, { person: stuck.owner, stageId: "sources", shotId: "SH03", retryId: retry.retryId, priceDigest: retryPrice(retry) });
+      await studioRetryHeldStep(retryRt, ADDRESS, { person: stuck.owner, stageId: "sources", shotId: "SH03", retryId: retry.retryId, priceDigest: retryPrice(retry) });
       return (await outstandingStudioActions(world.db, ADDRESS)).map((action) => action.id);
     };
     const retried = await again();
     expect(retried).toHaveLength(1);
     const made = await runAction(world.db, priced(1_500_000), retried[0]!);
-    if (made.outcome.outcome !== "result" || made.outcome.operationId === null) throw new Error(`the try inside the ceiling ended ${made.outcome.outcome}`);
+    if (made.outcome.outcome !== "result" || made.outcome.operationId === null) throw new Error(`the try inside the ceiling ended ${JSON.stringify(made.outcome)}`);
     const left = await studioSignedCeilingRemaining(world.db, ADDRESS, { ceilingMicros: 2_000_000, operationIds: [made.outcome.operationId] });
     expect(left).toBeLessThan(2_000_000);
 

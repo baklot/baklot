@@ -786,7 +786,9 @@ describe("the person's Try again on a held step", () => {
 
   test("a try that ended held again is a new hold with a new retry; the old one is used, and restoring the cap starts nothing", async () => {
     const { world } = await stillsHeldWorld({ restore: false });
-    const rt = served(world);
+    // Spend-authority spec C1: different retry budgets must not have the same act timestamp.
+    let retryTime = clock();
+    const rt = { ...served(world), clock: () => ++retryTime };
     // Spec C5: the press requires the finite price visible before the cap changes again.
     await setOperationCaps(world.db, { "shot-still": 1_000_000, "shot-video": 8_000_000 }, 3);
     const first = (await sourcesCards(world)).get("SH03")!.retry!;
@@ -808,7 +810,7 @@ describe("the person's Try again on a held step", () => {
     await press(again);
     const [retried] = await outstandingStudioActions(world.db, ADDRESS);
     expect(await payloadOf(world.db, retried!.id)).toMatchObject({ shotId: "SH03", authority: { kind: "retry", retryId: again.retryId } });
-    expect((await runAction(world.db, world.runtime, retried!.id)).outcome.outcome).toBe("result");
+    expect((await runAction(world.db, world.runtime, retried!.id)).outcome).toMatchObject({ outcome: "result" });
   });
 
   test("a Try again pressed while work a Resume left held blocks the production is refused with the reason and records nothing, and is heard once that work is cleared", async () => {
