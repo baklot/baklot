@@ -82,24 +82,17 @@ describe("units of a plan with a passage and a generated bridge", () => {
 });
 
 describe("a generated bridge stays held", () => {
-  test("makeStudioBridge answers held before anything is queued, reserved or sent, under the released instruments", async () => {
+  test("makeStudioBridge answers held before anything is queued, reserved or sent, whether or not the composite check decides", async () => {
     const world = await lockedWorld();
-    const before = (await world.db.listActions(hostedAccountKey(ADDRESS.accountId), ADDRESS.productionId)).length;
-    const made = await makeStudioBridge(world.db, ADDRESS, { from: "SH02", to: "SH03", frames: 12, prompt: BRIDGE_PROMPT }, { release: world.release });
-    expect(made).toEqual({ held: "unarmed", line: STUDIO_BRIDGE_HELD_LINE });
-    expect((await world.db.listActions(hostedAccountKey(ADDRESS.accountId), ADDRESS.productionId)).length).toBe(before);
-  });
-
-  test("a release that arms the composite does not make the studio queue a bridge either: it is refused, and nothing is queued", async () => {
-    const world = await lockedWorld();
+    const actions = async () => (await world.db.listActions(hostedAccountKey(ADDRESS.accountId), ADDRESS.productionId)).length;
+    const before = await actions();
     const base = STUDIO_GATE_RELEASE.instruments["bridge-continuity-composite"]!;
-    const armed = {
-      ...world.release,
-      instruments: { ...world.release.instruments, "bridge-continuity-composite": { ...base, implementationDigest: studioDigest({ armed: "the bridge" }), controls: { photoreal: studioDigest({ controls: "photoreal" }), cel_animation: studioDigest({ controls: "cel" }) } } },
-    };
-    const before = (await world.db.listActions(hostedAccountKey(ADDRESS.accountId), ADDRESS.productionId)).length;
-    await expect(makeStudioBridge(world.db, ADDRESS, { from: "SH02", to: "SH03", frames: 12, prompt: BRIDGE_PROMPT }, { release: armed })).rejects.toBeInstanceOf(StudioControllerRefused);
-    expect((await world.db.listActions(hostedAccountKey(ADDRESS.accountId), ADDRESS.productionId)).length).toBe(before);
+    const withControls = { ...world.release, instruments: { ...world.release.instruments, "bridge-continuity-composite": { ...base, implementationDigest: base.implementationDigest ?? studioDigest({ armed: "the bridge" }), controls: { photoreal: studioDigest({ set: "photoreal" }), cel_animation: studioDigest({ set: "cel" }) } } } };
+    const withoutControls = { ...world.release, instruments: { ...world.release.instruments, "bridge-continuity-composite": { ...base, controls: {} } } };
+    const transition = { from: "SH02", to: "SH03", frames: 12, prompt: BRIDGE_PROMPT };
+    expect(await makeStudioBridge(world.db, ADDRESS, transition, { release: withoutControls })).toEqual({ held: "unarmed", line: STUDIO_BRIDGE_HELD_LINE });
+    expect(await makeStudioBridge(world.db, ADDRESS, transition, { release: withControls })).toEqual({ held: "no_route", line: STUDIO_BRIDGE_HELD_LINE });
+    expect(await actions()).toBe(before);
   });
 
   test("a bridge request is made from the frames on both sides and a prompt, and refused without any of them", () => {
@@ -151,7 +144,7 @@ describe("the words of a join", () => {
     expect(studioPassageLine(plan.passages[0]!)).toBe("P1: SH03, then SH04, made shot by shot, each starting on the last frame of the one before. One unbroken push through the warm room.");
     const thin = { ...plan, shots: plan.shots.map((shot) => shot.id === "SH02" ? { ...shot, handleFrames: 10 } : shot) };
     expect(studioJoinHow(joins[0]!, thin)).toContain("(SH02 has 10 frames to spare; this needs 12)");
-    const intent = { kind: "intent" as const, from: "SH01", to: "SH02", document: { schemaVersion: 1 as const, id: "SH01~SH02", from: "SH01", to: "SH02", intent: "A new place.", method: "effect" as const, frames: 8, audioRelation: "j_cut" as const, audioOverlapFrames: 6, effect: { kind: "fade_black", parameters: {} } } };
+    const intent = { kind: "intent" as const, from: "SH01", to: "SH02", document: { schemaVersion: 1 as const, id: "SH01~SH02", from: "SH01", to: "SH02", intent: "A new place.", method: "effect" as const, frames: 8, audioRelation: "j_cut" as const, audioOverlapFrames: 6, effect: { kind: "fade_black" as const, parameters: {} } } };
     expect(studioJoinHow(intent, plan)).toBe("fade through black over 8 frames, sound starts 6 frames before the picture (SH01 has 0 frames to spare; this needs 8)");
     expect(studioJoinHow({ ...intent, document: { ...intent.document, method: "dissolve" as const, audioRelation: "l_cut" as const, effect: undefined } }, plan)).toBe("dissolve over 8 frames, sound carries 6 frames past the cut (SH01 has 0 frames to spare; this needs 8)");
     expect(studioJoinHow({ ...intent, document: { ...intent.document, method: "cut" as const, frames: 0, audioRelation: "none" as const, effect: undefined } }, plan)).toBe("cut");

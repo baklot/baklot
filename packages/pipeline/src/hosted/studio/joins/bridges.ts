@@ -15,12 +15,16 @@ export const STUDIO_BRIDGE_INSTRUMENT = "bridge-continuity-composite";
 
 /** The words the page and the unit's line give for a held bridge. */
 export const STUDIO_BRIDGE_HELD_LINE =
-  "Generated bridges are held. The check that compares a bridge with the shots either side has no confirmed examples yet, so the studio does not make them. Ask for a cut, a dissolve or a match instead.";
+  "Generated bridges are held. The studio has no route that makes one and sends nothing for it, whatever its check says. Ask for a cut, a dissolve or a match instead.";
 
 export type StudioBridgeTransition = { readonly from: string; readonly to: string; readonly prompt?: string; readonly frames: number };
 
-/** What `makeStudioBridge` answered: the bridge is held and nothing was queued, reserved or sent. */
-export type StudioBridgeHeld = { readonly held: "unarmed"; readonly line: string };
+/**
+ * What `makeStudioBridge` answered: the bridge is held and nothing was queued, reserved or sent. `unarmed`: the composite check does not
+ * decide for the production's medium. `no_route`: it does decide (committed controls), and the studio has no generation route that takes a
+ * bridge target, so there is still nothing to send.
+ */
+export type StudioBridgeHeld = { readonly held: "unarmed" | "no_route"; readonly line: string };
 
 /**
  * What a bridge is generated from (L-IJ 3.5): the last frame of the shot before and the first frame of the shot after, and the
@@ -49,9 +53,9 @@ export function bridgeGenerationRequest(
 }
 
 /**
- * Makes a generated bridge, which this build does not do: while the composite check does not decide for the production's medium the
- * answer is `held`, with nothing queued, no spend reserved and no request sent. A release that arms the check does not make the
- * studio queue one either: the generation queue takes no bridge target in this build, so that is refused rather than left to send.
+ * Makes a generated bridge, which this build does not do: the answer is always `held`, with nothing queued, no spend reserved and no
+ * request sent. While the composite check does not decide for the production's medium the reason is `unarmed`. A release that arms the
+ * check does not make the studio queue one either: the generation queue takes no bridge target in this build, so the reason is `no_route`.
  */
 export async function makeStudioBridge(
   db: StateDatabase,
@@ -65,6 +69,5 @@ export async function makeStudioBridge(
   const medium = state.plan.ok ? state.plan.plan.shots.find((shot) => shot.id === transition.from)?.measures?.medium : undefined;
   const standing = medium === undefined ? { holds: "unarmed" as const }
     : studioCheckStanding({ node, medium, release: options.release, confirmed: new Map(), judgeModel: null, judged: false });
-  if ("holds" in standing) return { held: "unarmed", line: STUDIO_BRIDGE_HELD_LINE };
-  throw new StudioControllerRefused("the studio does not generate bridges in this build", [`${transition.from}~${transition.to}: the generation queue takes no bridge target`]);
+  return { held: "holds" in standing ? "unarmed" : "no_route", line: STUDIO_BRIDGE_HELD_LINE };
 }

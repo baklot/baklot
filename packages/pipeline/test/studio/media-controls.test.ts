@@ -69,8 +69,6 @@ function subjectOf(manifest: StudioMediaControls, control: StudioMediaControl): 
 const coveredBy = (entry: StudioMediaInstrumentEntry, manifest: StudioMediaControls): string[] =>
  Object.keys(entry.labels).filter((check) => entry.judged.includes(check) === (manifest.kind === "read"));
 
-const NO_SET_YET: ReadonlySet<string> = new Set(["passage-join-instruments", "bridge-continuity-composite"]);
-
 describe("the media manifests", () => {
  test("every media instrument that has a check a tool measures has a set for each medium its graph nodes list, and nothing else is here", () => {
   const nodes = (STUDIO_DEPENDENCY_GRAPH.evidence as unknown as readonly StudioEvidenceNode[]).filter((node) => node.authority === "instrument");
@@ -78,8 +76,6 @@ describe("the media manifests", () => {
   for (const [id, entry] of MEDIA_ENTRIES) {
    // A set judges the checks a tool measures; an instrument whose every check a model reads has none.
    if (Object.keys(entry.labels).every((check) => entry.judged.includes(check))) continue;
-   // The join checks have no recorded failure to build a set from (the record's real cuts are off the repository), so they carry no set: the passage checks only advise, and the bridge composite stays required and unarmed, which holds the bridge.
-   if (NO_SET_YET.has(id)) continue;
    for (const node of nodes.filter((item) => item.instrument === id)) for (const medium of node.media) expected.add(`${id}.${medium}`);
   }
   expect(MANIFESTS.map(({ manifest }) => `${manifest.instrument}.${manifest.medium}`).sort()).toEqual([...expected].sort());
