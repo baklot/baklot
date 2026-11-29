@@ -9,8 +9,12 @@ import type { StudioMediaStore, StudioReviewMediaTool } from "../../../packages/
 /** The engine has checked the production's grant before the decoder reads the program. */
 export function isolatedReviewMediaTool(client: IsolatedMediaPort, store: StudioMediaStore): StudioReviewMediaTool {
   return {
-    derive({ owner, program, rate, windows, guard, send }) {
-      return client.reviewMedia({ sourceDigest: program.digest as ArtifactDigest, programMediaType: program.mediaType, rate, windows }, store.artifactStore(owner, guard, { reviewSend: send }), send);
+    derive({ owner, program, parts, rate, windows, guard, send }) {
+      return client.reviewMedia({ sourceDigest: program.digest as ArtifactDigest, programMediaType: program.mediaType, rate, windows, ...(parts === undefined ? {} : { parts: parts.map(({ digest, mediaType }) => ({ digest, mediaType })) }) }, store.artifactStore(owner, guard, { reviewSend: send }), send);
+    },
+    async listeningRough({ owner, request, guard, send }) {
+      if (!client.listeningRough) throw new Error("The isolated listening rough renderer is unavailable");
+      return client.listeningRough(request, store.artifactStore(owner, guard), send);
     },
     async transcribe({ source, measuredDurationMs, send }) {
       const dir = await mkdtemp(join(tmpdir(), "studio-transcription-"));

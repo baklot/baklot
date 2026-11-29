@@ -1,4 +1,4 @@
-import { describe, expect, test } from "bun:test";
+import { describe, expect, spyOn, test } from "bun:test";
 import { createHash } from "node:crypto";
 import { readFileSync } from "node:fs";
 import { mkdtemp, rm } from "node:fs/promises";
@@ -12,14 +12,16 @@ import type { StageNote } from "../../../packages/core/src/studio/stage-note.ts"
 import { MemoryStateDatabase } from "../../../packages/pipeline/src/hosted/memory-state.ts";
 import { hostedProductionPath, type Production } from "../../../packages/pipeline/src/hosted/production-state.ts";
 import { studioAccessOf, studioInvitationPath, studioInvitationWithdrawalPath, studioMemberIndexPath } from "../../../packages/pipeline/src/hosted/studio/access.ts";
-import { studioDigest, studioPolicyPath } from "../../../packages/pipeline/src/hosted/studio/contract.ts";
+import { studioCommissionPath } from "../../../packages/pipeline/src/hosted/studio/commission-store.ts";
+import { studioDigest, studioHeadPath, studioPolicyPath } from "../../../packages/pipeline/src/hosted/studio/contract.ts";
 import { createStudioProduction, studioPinStageNote } from "../../../packages/pipeline/src/hosted/studio/front-door.ts";
 import { planStudioInvitation } from "../../../packages/pipeline/src/hosted/studio/invitations.ts";
-import { STUDIO_STAGE_NOTE_HEAD_FORMAT } from "../../../packages/pipeline/src/hosted/studio/kind.ts";
+import { STUDIO_COMMISSION_FORMAT, STUDIO_STAGE_NOTE_HEAD_FORMAT } from "../../../packages/pipeline/src/hosted/studio/kind.ts";
 import { readStudioReviewWorkIndex, STUDIO_REVIEW_WORK_MAX, writeStudioReviewWorkIndex } from "../../../packages/pipeline/src/hosted/studio/review-media-index.ts";
 import { createStudioMediaStore, studioMediaRef } from "../../../packages/pipeline/src/hosted/studio/media-store.ts";
 import { STUDIO_GATE_RELEASE } from "../../../packages/pipeline/src/hosted/studio/release-data.ts";
 import { openStudioReviewVersion } from "../../../packages/pipeline/src/hosted/studio/review.ts";
+import { recordStudioRights, studioRightsHistoryPath, studioRightsPath } from "../../../packages/pipeline/src/hosted/studio/rights-ledger.ts";
 import { studioReviewTargetUrl } from "../../../packages/pipeline/src/hosted/studio/review-timeline.ts";
 import { writeStudioNoteAnswer, writeStudioNoteWithdrawal } from "../../../packages/pipeline/src/hosted/studio/review-pages.ts";
 import { studioResumeHoldPath } from "../../../packages/pipeline/src/hosted/studio/resume-hold.ts";
@@ -423,6 +425,43 @@ describe("review routes", () => {
         const second = await request(port, "GET", `${base}/review-media/${playerOpened.ids[1]!}`, w.owner);
         expect(second.status).toBe(200);
         expect(JSON.parse(second.body)).toEqual({ state: "queued", line: "Preparing this for review." });
+        const layer = { kind: "project" as const, projectId: "own" };
+        const grant = { schemaVersion: 1 as const, useId: "review-guest-grant", kind: "consent" as const, subject: "review-guest",
+          scope: "project" as const, scopeId: "own", evidenceDigest: `sha256:${"a".repeat(64)}`,
+          terms: { commercialUse: "allowed" as const, territory: "worldwide" }, recordedBy: PERSON,
+          recordedAt: new Date(NOW - 60_000).toISOString(), status: "active" as const, withdrawnAt: null, withdrawnBy: null, cites: null };
+        await recordStudioRights(w.db, OWNER, layer, grant);
+        await recordStudioRights(w.db, OWNER, { kind: "production", productionId: w.productionId }, {
+          ...grant, useId: "consent-interview-1-guest", scope: "cue", scopeId: "interview", cites: grant.useId,
+        });
+        const production = await w.db.get<Production>(hostedProductionPath(OWNER, w.productionId));
+        if (!production || !production.state || typeof production.state !== "object" || Array.isArray(production.state)) throw new Error("production missing");
+        await w.db.transaction(async (tx) => {
+          tx.set(hostedProductionPath(OWNER, w.productionId), { ...production, state: { ...production.state as Record<string, unknown>, engine: null } });
+          tx.delete(studioHeadPath(OWNER, w.productionId));
+          tx.set(studioCommissionPath(w.address), { format: STUDIO_COMMISSION_FORMAT, commission: {
+            schemaVersion: 1, productionId: w.productionId, title: "Audio", form: "podcast", medium: "audio", story: "factual essay",
+            container: "episode", ask: "Record a conversation.", createdAt: new Date(NOW).toISOString(), createdBy: PERSON,
+          } });
+        });
+        expect((await request(port, "GET", `${base}/review-media/${id}`, w.owner)).status).toBe(200);
+        const get = w.db.get.bind(w.db);
+        let withdrawn = false;
+        const read = spyOn(w.db, "get").mockImplementation(async <T>(path: string): Promise<T | null> => {
+          const value = await get<T>(path);
+          if (!withdrawn && path === `${hostedProductionPath(OWNER, w.productionId)}/reviewMedia/${id}`) {
+            withdrawn = true;
+            await w.db.transaction(async (tx) => {
+              tx.create(studioRightsHistoryPath(OWNER, layer, grant.useId, 1), grant);
+              tx.set(studioRightsPath(OWNER, layer, grant.useId), { ...grant, status: "withdrawn", withdrawnAt: new Date(NOW).toISOString(), withdrawnBy: PERSON });
+            });
+          }
+          return value;
+        });
+        try {
+          expect((await request(port, "GET", `${base}/review-media/${id}`, w.owner)).status).toBe(200);
+          expect(withdrawn).toBe(true);
+        } finally { read.mockRestore(); }
       });
     } finally {
       if (original === undefined) Reflect.deleteProperty(STUDIO_STAGE_MODULES.brief, "reviewSource");

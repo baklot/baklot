@@ -7,6 +7,10 @@ import { isStudioState } from "../../../../packages/pipeline/src/hosted/studio/k
 import type { StudioPerson } from "../../../../packages/pipeline/src/hosted/studio/contract.ts";
 import type { StudioAddress } from "../../../../packages/pipeline/src/hosted/studio/controller-core.ts";
 import { studioAccessOf, StudioAccessRefused, type StudioAccess } from "../../../../packages/pipeline/src/hosted/studio/access.ts";
+import { productionMedium } from "../../../../packages/pipeline/src/hosted/studio/commission-store.ts";
+import { readStudioTranscripts } from "../../../../packages/pipeline/src/hosted/studio/audio/transcripts.ts";
+import { captureStudioAudioConsent, studioAudioReviewConsent } from "../../../../packages/pipeline/src/hosted/studio/audio/consent.ts";
+import { readStudioArtifact } from "../../../../packages/pipeline/src/hosted/studio/artifact-store.ts";
 import { readScopedStudioHome, readScopedStudioFrame, readScopedStudioStageView } from "../../../../packages/pipeline/src/hosted/studio/scope.ts";
 import { readStudioHomeGroups } from "../../../../packages/pipeline/src/hosted/studio/shared-views.ts";
 import { isStudioProductionArchived } from "../../../../packages/pipeline/src/hosted/studio/production-listing.ts";
@@ -28,8 +32,8 @@ import { STUDIO_GATE_RELEASE } from "../../../../packages/pipeline/src/hosted/st
 import { StudioDecisionRefused } from "../../../../packages/pipeline/src/hosted/studio/review.ts";
 import { assertStageCallReady, StudioStageCallRefused, type StageId } from "../../../../packages/pipeline/src/hosted/studio/stage-calls.ts";
 import { readStudioStageCallView, type StudioStageViewOptions } from "../../../../packages/pipeline/src/hosted/studio/stage-view.ts";
-import { STUDIO_STAGE_MODULES } from "../../../../packages/pipeline/src/hosted/studio/stages/index.ts";
-import { StudioViewRefused } from "../../../../packages/pipeline/src/hosted/studio/views.ts";
+import { studioStageModuleFor } from "../../../../packages/pipeline/src/hosted/studio/stages/modules.ts";
+import { studioProductionOf, StudioViewRefused } from "../../../../packages/pipeline/src/hosted/studio/views.ts";
 import { HttpError, type StudioContext, type StudioRoute, type StudioRouteModule } from "../http.ts";
 import { listAgentGrants } from "../oauth.ts";
 import { createStudioAssertionVerifier, hasStudioPasskey, relyingPartyOf } from "../passkeys.ts";
@@ -247,7 +251,32 @@ export function stageRoutes(rt: StudioRuntime): StudioRouteModule {
         await guarded(async () => {
           const access = await accessOf(rt, ctx, session);
           const options = await optionsOf(rt, access.address.accountId, timeZoneOf(ctx.url.searchParams.get("tz")), session.accountId);
-          ctx.json(200, await readScopedStudioStageView(rt, access, stageId, options, (accountId) => listAgentGrants({ db: rt.db }, accountId)));
+          const view = await readScopedStudioStageView(rt, access, stageId, options, (accountId) => listAgentGrants({ db: rt.db }, accountId));
+          if (stageId === "pages" && !("imported" in view && view.imported === true) && "blocks" in view.made) {
+            const blocks = view.made.blocks;
+            const pages = blocks.filter((block) => block.type === "page" && block.artifactId !== null && block.revision !== null);
+            if (pages.length > 0) {
+              const snapshot = await captureStudioAudioConsent(rt.db, access.address);
+              const refs = await Promise.all(pages.map(async (page) => {
+                if (page.type !== "page" || page.artifactId === null || page.revision === null) throw new HttpError(409, "view_changed");
+                const artifact = await readStudioArtifact(rt.db, { ...access.address, artifactId: page.artifactId, revision: page.revision });
+                if (artifact === null) throw new HttpError(409, "view_changed");
+                return { artifactId: page.artifactId, revision: page.revision, digest: artifact.revision.digest };
+              }));
+              if (!(await rt.db.transaction((tx) => studioAudioReviewConsent(tx, access.address, new Date((rt.clock ?? Date.now)()).toISOString(), snapshot, { refs, digests: [] }))).covered) throw new HttpError(409, "view_changed");
+            }
+            const spoken = blocks.flatMap((block, index) => block.type === "heading" && block.text.startsWith("As it was spoken: ")
+              ? [{ id: block.text.slice("As it was spoken: ".length), next: blocks[index + 1] }] : []);
+            if (spoken.length > 0) {
+              const current = await readStudioTranscripts(rt.db, access.address, rt.clock);
+              for (const item of spoken) {
+                const transcript = current.find((entry) => entry.recordingId === item.id);
+                const expected = transcript === undefined ? null : "withheld" in transcript ? "Words withheld because consent is not on record." : transcript.text;
+                if (item.next?.type !== "read" || item.next.text !== expected) throw new HttpError(409, "view_changed");
+              }
+            }
+          }
+          ctx.json(200, view);
         });
       },
     },
@@ -353,8 +382,9 @@ export function stageRoutes(rt: StudioRuntime): StudioRouteModule {
           const expectedEpoch = (await assertStudioWorkActive(rt.db, address)).epoch;
           const body = objectBody(ctx, ["viewDigest", "startsDigest", "call", "tz", "choice", "candidate"]);
           const call = prepareCallOf(body);
-          // Only a decision that offers choices takes a choose call; any other is refused as an unknown call, before anything is read.
-          if (call === "choose" && STUDIO_STAGE_MODULES[stageId].decision?.id !== "escalation") throw new HttpError(400, "invalid_body");
+          // Only a decision that offers choices takes a choose call.
+          const module = studioStageModuleFor(stageId, await productionMedium(rt.db, address));
+          if (call === "choose" && module.decision?.id !== "escalation") throw new HttpError(400, "invalid_body");
           const choice = choiceOf(body, call);
           const candidate = candidateOf(body);
           const input = {
@@ -363,7 +393,7 @@ export function stageRoutes(rt: StudioRuntime): StudioRouteModule {
             ownerAgentGrants: (accountId: string) => listAgentGrants({ db: rt.db }, accountId)
           };
           const options = await optionsOf(rt, address.accountId, timeZoneOf(body["tz"]), session.accountId);
-          if (candidate === undefined && access.viewer.kind === "owner" && STUDIO_STAGE_MODULES[stageId].callReadiness !== undefined) {
+          if (candidate === undefined && access.viewer.kind === "owner" && module.callReadiness !== undefined) {
             const view = await readStudioStageCallView(rt, address, input.person, stageId, options);
             if (view.decisionStage && view.viewDigest === input.viewDigest) assertStageCallReady(view);
           }
@@ -386,7 +416,7 @@ export function stageRoutes(rt: StudioRuntime): StudioRouteModule {
           const candidate = candidateOf(body);
           const person = personOf(session.accountId);
           const verifier = createStudioAssertionVerifier({ db: rt.db, rp: relyingPartyOf(ctx.deps.config), person });
-          const module = STUDIO_STAGE_MODULES[stageId];
+          const module = studioStageModuleFor(stageId, await productionMedium(rt.db, address));
           if (candidate === undefined && module.callReadiness !== undefined && module.decision !== undefined
             && await module.decision.prepared(rt, address, challengeId) !== null) {
             const options = await optionsOf(rt, address.accountId, "", session.accountId);

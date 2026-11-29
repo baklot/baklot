@@ -2,10 +2,10 @@
  * The registry defines which document fields a stage may change and the bounds of a proposal.
  * Paths are exact JSON Pointers with tokens for an array index or a keyed member.
  */
-import type { ArtifactType, CreativeStation } from "../../../../core/src/studio/common.ts";
+import type { ArtifactType, CreativeStation, StudioMedium } from "../../../../core/src/studio/common.ts";
 import type { ChangeOperation } from "../../../../core/src/studio/change-proposal.ts";
 import type { StudioStageChangeScope } from "../../../../core/src/studio/stage.ts";
-import { loadStudioStageRegistry } from "./stage-registry.ts";
+import { effectiveStageDefinition, loadStudioStageRegistry } from "./stage-registry.ts";
 import { studioChangeRules } from "./change-rules/index.ts";
 
 export type StudioChangeScope = StudioStageChangeScope & {
@@ -19,8 +19,10 @@ export const STUDIO_CHANGE_BOUNDS = { maxOperations: 8, maxChangedBytes: 2_000 }
 
 
 /** The scope of a target type, or null when no stage permits changes to it. */
-export function changeScopeOf(type: ArtifactType): StudioChangeScope | null {
- const stage = loadStudioStageRegistry().inPhaseOrder.find((entry) => entry.change?.artifactType === type);
+export function changeScopeOf(type: ArtifactType, medium: StudioMedium = "picture"): StudioChangeScope | null {
+ const registry = loadStudioStageRegistry();
+ const stage = registry.inPhaseOrder.map((entry) => effectiveStageDefinition(registry, entry.id, { medium, form: null, story: null }))
+  .find((entry) => (medium === "picture" || entry.notApplicable === null) && entry.definition.change?.artifactType === type)?.definition;
  if (stage?.change === null || stage?.change === undefined) return null;
  const operationRestrictions = studioChangeRules(type)?.operationRestrictions;
  return { ...stage.change, stageId: stage.id, ...(operationRestrictions === undefined ? {} : { operationRestrictions }) };

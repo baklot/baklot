@@ -50,6 +50,7 @@ describe("the embedded studio dependency graph", () => {
       { selector: "script#line({lineId})", edge: "generated_from" },
       { selector: "voice-direction#line({lineId})", edge: "generated_from" },
       { selector: "cast", edge: "generated_from" },
+      { selector: "recording-plan", edge: "generated_from", requiredForMedium: ["audio"] },
     ]);
     expect(STUDIO_DEPENDENCY_GRAPH.artifactTypes["temp-score"].inputs).toEqual([
       { selector: "production-plan", edge: "generated_from" },
@@ -62,6 +63,9 @@ describe("the embedded studio dependency graph", () => {
       { selector: "scratch-narration", edge: "derives" },
       { selector: "temp-score", edge: "derives" },
       { selector: "transition-intent", edge: "derives" },
+      { selector: "script", edge: "derives", requiredForMedium: ["audio"] },
+      { selector: "recording-plan", edge: "derives", requiredForMedium: ["audio"] },
+      { selector: "audio-relation", edge: "derives", requiredForMedium: ["audio"] },
     ]);
     expect(STUDIO_DEPENDENCY_GRAPH.projections["script#line"]).toEqual({
       source: "artifact", args: "selector", description: "The script line with the id named by the argument.",

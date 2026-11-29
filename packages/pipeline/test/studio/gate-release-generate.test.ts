@@ -60,7 +60,7 @@ const BOARD_MANIFEST = "manifests/studio-controls/board-index.json";
 const PICTURE = ["container-facts-ffprobe", "shot-inspection", "still-decode-dimensions", "still-forbidden-text", "still-plate-state", "technique-starts-on-still"]; // W2-MEASURE picture slice
 const SOUND_INSTRUMENTS = ["audio-cohesion-rendered-mix", "audio-duration-transcript-continuity", "loudness-measured", "narration-overlap", "score-duration-continuity", "sound-duration-continuity"];
 const DELIVERY = ["archive-matches-request", "caption-timing-vs-narration-cues", "claim-integrity", "conformance-to-locked-edit", "edit-validity-buildtimeline", "package-inspection"];
-const IMPLEMENTED = ["animatic-currency", "animatic-render-otio", "authoring-checks", "board-index", "canon-guard", "intro-conformance", "intro-cut-conformance", "plan-preflight", "plan-preflight-new-checks", "voice-continuity", ...PICTURE, "series-inheritance-digest", "shared-inheritance-digest", ...SOUND_INSTRUMENTS, ...DELIVERY];
+const IMPLEMENTED = ["animatic-currency", "animatic-render-otio", "audio-plan-preflight", "authoring-checks", "board-index", "canon-guard", "intro-conformance", "intro-cut-conformance", "plan-preflight", "plan-preflight-new-checks", "voice-continuity", ...PICTURE, "series-inheritance-digest", "shared-inheritance-digest", ...SOUND_INSTRUMENTS, ...DELIVERY];
 /** The control sets each media instrument carries: one per medium its graph nodes list that has a whole manifest. An instrument whose checks only a model reads has none. */
 const MEDIA_SETS: Readonly<Record<string, readonly string[]>> = {
  "container-facts-ffprobe": ["cel_animation", "photoreal"], "shot-inspection": ["cel_animation", "photoreal"], "still-decode-dimensions": ["image"],
@@ -425,7 +425,7 @@ describe("registry 8 re-binding", () => {
    }
    for (const check of after.checks ?? []) observed.add(check.instrument);
   }
-  expect([...observed].sort()).toEqual(IMPLEMENTED.filter((id) => id !== "intro-cut-conformance" && id !== "voice-continuity" && STUDIO_INSTRUMENTS[id]?.kind !== "media" && !DELIVERY.includes(id) && STUDIO_INSTRUMENTS[id]?.requiredArtifacts === undefined).sort());
+  expect([...observed].sort()).toEqual(IMPLEMENTED.filter((id) => id !== "intro-cut-conformance" && id !== "audio-plan-preflight" && id !== "voice-continuity" && STUDIO_INSTRUMENTS[id]?.kind !== "media" && !DELIVERY.includes(id) && STUDIO_INSTRUMENTS[id]?.requiredArtifacts === undefined).sort());
  });
 });
 
@@ -450,9 +450,16 @@ describe("registry 18 unimplemented instruments", () => {
   expect(studioEvidenceNodes(state).some((node) => node.instrument === "audio-plan-preflight")).toBe(false);
   const picture = instrumentOutcome(state, "intent", "plan", "unregistered-audio-plan-preflight", STUDIO_GATE_RELEASE, BASE_INPUT.deps);
   expect(picture.checks?.some((check) => check.instrument === "audio-plan-preflight")).toBe(false);
-  const audio = instrumentOutcome(state, "intent", "plan", "unregistered-audio-plan-preflight", STUDIO_GATE_RELEASE, BASE_INPUT.deps, { nodes: audioPlan });
+  const audio = instrumentOutcome(state, "intent", "plan", "audio-plan-preflight", STUDIO_GATE_RELEASE, BASE_INPUT.deps, { nodes: audioPlan });
   expect(audio).toMatchObject({ result: "env_blocked", instrumentAvailable: false });
-  expect(audio.checks).toEqual([{
+  expect(audio.checks).toEqual(["envelope", "outputs"].map((check) => ({
+   instrument: "audio-plan-preflight", check, result: "held", reasons: ["binding_unavailable: the audio plan does not compile"],
+  })));
+  const registry = { ...STUDIO_INSTRUMENTS };
+  delete registry["audio-plan-preflight"];
+  const missing = instrumentOutcome(state, "intent", "plan", "missing-audio-plan-preflight", STUDIO_GATE_RELEASE, BASE_INPUT.deps, { nodes: audioPlan, registry });
+  expect(missing).toMatchObject({ result: "env_blocked", instrumentAvailable: false });
+  expect(missing.checks).toEqual([{
    instrument: "audio-plan-preflight", check: "release", result: "held", reasons: ["unimplemented: audio-plan-preflight has no registry entry"],
   }]);
  });

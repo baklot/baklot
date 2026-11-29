@@ -8,6 +8,7 @@ import { studioGuaranteeIdSchema } from "../../../../core/src/studio/guarantees.
 import { PROVIDER_RECORDS } from "../../../../core/src/provider-records.ts";
 import { validateBrief, type Brief } from "../../../../core/src/studio/documents/brief.ts";
 import { validateMasterSpec } from "../../../../core/src/studio/documents/master-spec.ts";
+import { validateRecordingSet } from "../../../../core/src/studio/documents/recording-set.ts";
 import { validateShotContract } from "../../../../core/src/studio/documents/shot-contract.ts";
 import type { StudioStageDefinition } from "../../../../core/src/studio/stage.ts";
 import type { StudioProjectKind } from "../../../../core/src/studio/projects.ts";
@@ -29,8 +30,9 @@ import { agentWorkAvailability } from "./agent-availability.ts";
 import { loadStudioAgentTasks } from "./agent-instructions.ts";
 import { readStudioAgentCandidateView } from "./agent-candidates.ts";
 import { readStudioArtifact, type StudioArtifactRead } from "./artifact-store.ts";
+import { captureStudioAudioConsent, captureStudioCopiedConsent, studioAudioReviewConsent, studioCopiedConsent, type StudioCopiedConsent } from "./audio/consent.ts";
 import { studioAnchorPointsAt, studioAnchorWords, textAt } from "./anchors.ts";
-import { readStudioCommission } from "./commission-store.ts";
+import { productionMedium, readStudioCommission } from "./commission-store.ts";
 import { studioArtifactPointerPath, studioArtifactRevisionPath, studioDigest, studioProductionScope, studioSubjectKey, type StudioArtifactSnapshot, type StudioBindingState, type StudioCheckRead, type StudioEffectiveSource, type StudioPerson, type StudioRuntime, type StudioSubject } from "./contract.ts";
 import { outstandingStudioActions, type StudioAddress } from "./controller-core.ts";
 import { unitViewOf, type StudioProductionView } from "./controller.ts";
@@ -59,7 +61,7 @@ import {
 } from "./stage-calls.ts";
 import { makerAvailability } from "./stage-executor.ts";
 import { effectiveStageDefinition, loadStudioStageRegistry, studioEvidenceStation, type StudioStageRegistry, type StudioStageScope } from "./stage-registry.ts";
-import { STUDIO_STAGE_MODULES } from "./stages/index.ts";
+import { studioStageDocumentInputs, studioStageModuleFor } from "./stages/modules.ts";
 import { studioCallStartsDetailed, studioEditorialCandidateStartsDetailed, studioEditorialHeldMake, studioEditorialHeldMakeStartsDetailed, type StudioStageStartsDetail } from "./starts.ts";
 import { EDITORIAL_PRICE_LINE, studioEditorialPriceAwaiting } from "./editorial/price.ts";
 import { studioPersistedTechnique } from "./made-technique.ts";
@@ -230,6 +232,13 @@ export interface StudioStageStatus {
   readonly line: string;
   readonly links: readonly StudioLineLink[];
   readonly engine: { readonly status: WorkflowStatus; readonly reason: StatusReasonCode | null; readonly missing: string | null } | null;
+}
+
+/** Scratch inputs alone cannot make the sound screening ready for a person. */
+export function studioSoundScreeningStatus(status: StudioStageStatus, medium: "picture" | "audio", stage: StageId, version: number | null): StudioStageStatus {
+  return medium === "audio" && stage === "screening" && version === null && status.word === "Waiting for you"
+    ? { ...status, stamp: "pending", word: "Not started", line: "Waiting for the listening rough.", links: [] }
+    : status;
 }
 /** Each line is a complete server-printed sentence, with amounts from studioMoney. */
 export interface StudioStageStarts {
@@ -508,6 +517,17 @@ interface StudioProjection {
   readonly stages: ReadonlyMap<StageId, StageProjection>;
 }
 
+/** Sound skips stages its medium does not need; picture retains the registry's exact sequence. */
+function nextStageId(projection: StudioProjection, stageId: StageId): StageId | undefined {
+  const order = projection.registry.inPhaseOrder;
+  const position = order.findIndex((item) => item.id === stageId);
+  for (let index = position + 1; index < order.length; index++) {
+    const candidate = order[index]!.id;
+    if (projection.scope.medium !== "audio" || projection.stages.get(candidate)?.notApplicable === null) return candidate;
+  }
+  return undefined;
+}
+
 // The workflow evaluator currently returns these strings, rather than reason codes.
 const ENGINE_REASON_CODES: Readonly<Record<string, StatusReasonCode>> = {
   "Gate evidence is missing": "evidence_missing",
@@ -700,7 +720,7 @@ async function projectOnce(rt: StudioRuntime, address: StudioAddress, person: St
   const relocationScope = scope.medium === "audio" ? scope : undefined;
   const projections = await Promise.all(registry.inPhaseOrder.map(async (base): Promise<StageProjection> => {
     const { definition, notApplicable } = effectiveStageDefinition(registry, base.id, scope);
-    const module = STUDIO_STAGE_MODULES[definition.id];
+    const module = studioStageModuleFor(definition.id, scope.medium);
     const [binding, decisionView] = await Promise.all([
       stageBindingFrom(db, address, source, definition, relocationScope),
       definition.decision !== null && module.decision !== undefined
@@ -732,11 +752,12 @@ async function projectOnce(rt: StudioRuntime, address: StudioAddress, person: St
     // Placed checks bind existing work but are not, by themselves, a stage's work to accept.
     const readinessBinding = binding.artifacts.length === 0 && binding.evidence.length > 0
       ? await stageBindingFrom(db, address, source, definition, relocationScope, false) : binding;
-    let status = studioStageStatusOf(definition, notApplicable, engine, current, readinessBinding, version, production, person, options.reads.agentGrants, options.timeZone, [], [], scope.medium);
+    let baseStatus = studioStageStatusOf(definition, notApplicable, engine, current, readinessBinding, version, production, person, options.reads.agentGrants, options.timeZone, [], [], scope.medium);
     if (module.status !== undefined && notApplicable === null && !["failed", "held", "stale", "running", "waiting_provider", "waiting_agent", "cancelled"].includes(engine?.status ?? "")) {
       const moduleStatus = await module.status({ db, address, definition, production, timeZone: options.timeZone });
-      status = studioStageStatusOf(definition, notApplicable, engine, current, readinessBinding, version, production, person, options.reads.agentGrants, options.timeZone, [], [], scope.medium, moduleStatus);
+      baseStatus = studioStageStatusOf(definition, notApplicable, engine, current, readinessBinding, version, production, person, options.reads.agentGrants, options.timeZone, [], [], scope.medium, moduleStatus);
     }
+    const status = studioSoundScreeningStatus(baseStatus, scope.medium, definition.id, version);
     return {
       definition, notApplicable, binding, artifacts, source: source.source, callsHead, watchCallsHead, calls,
       notesHead: selected === definition.id ? notesHead : null, notes, decisionStage, decisionView, current, engine, version, status
@@ -746,7 +767,8 @@ async function projectOnce(rt: StudioRuntime, address: StudioAddress, person: St
 }
 
 async function withProjection<T>(rt: StudioRuntime, address: StudioAddress, person: StudioPerson, options: StudioStageViewOptions,
-  selected: StageId | null, includeSpend: boolean, build: (projection: StudioProjection, options: StudioStageViewOptions) => Promise<T>): Promise<T> {
+  selected: StageId | null, includeSpend: boolean, build: (projection: StudioProjection, options: StudioStageViewOptions) => Promise<T>,
+  finalize?: (projection: StudioProjection, result: T) => Promise<T>): Promise<T> {
   assertPerson(address, person);
   let timeZone = options.timeZone || "UTC";
   try { new Intl.DateTimeFormat("en-GB", { timeZone }); } catch { timeZone = "UTC"; }
@@ -766,7 +788,7 @@ async function withProjection<T>(rt: StudioRuntime, address: StudioAddress, pers
         || (selected !== null && studioDigest(notes) !== studioDigest(projection.stages.get(selected)!.notesHead))) {
         throw new StudioStageCallRefused("view_changed", "the stage changed while it was being read");
       }
-      return result;
+      return finalize === undefined ? result : await finalize(projection, result);
     } catch (error) {
       if (!(error instanceof StudioStageCallRefused) || error.code !== "view_changed" || attempt === 1) throw error;
     }
@@ -1018,7 +1040,7 @@ export async function readStudioStageCallView(rt: StudioRuntime, address: Studio
   if (loadStudioStageRegistry().byId[stageId] === undefined) throw new StudioViewRefused("not_found", "stage not found");
   const imported = await importedReaders(rt.db, address);
   if (imported !== null) return imported.readImportedStageCallView(rt.db, address, person, stageId, options);
-  const needsReadiness = STUDIO_STAGE_MODULES[stageId].callReadiness !== undefined;
+  const needsReadiness = studioStageModuleFor(stageId, await productionMedium(rt.db, address)).callReadiness !== undefined;
   const hasMedia = "media" in rt && Boolean(rt.media);
   return withProjection(rt, address, person, options, stageId, needsReadiness || hasMedia, async (projection, normalizedOptions) => {
     const selected = requireStage(projection, stageId);
@@ -1131,7 +1153,7 @@ function stageMadeOf(rt: StudioRuntime, address: StudioAddress, person: StudioPe
   if (selected.artifacts === null) throw new StateValueIntegrityError("stage artifacts were not read");
   const artifacts = selected.artifacts;
   const primary = artifacts.find((item) => item.revision.artifactId === selected.definition.artifacts.primary) ?? null;
-  const module = STUDIO_STAGE_MODULES[selected.definition.id];
+  const module = studioStageModuleFor(selected.definition.id, projection.scope.medium);
   const context = madeByOf(rt.db, address, person, selected.definition, artifacts, options.reads).then((maker) => ({
     rt, address, person, reads: options.reads, timeZone: options.timeZone || "UTC",
     definition: selected.definition, artifacts, primary, madeBy: maker,
@@ -1146,7 +1168,7 @@ function stageMadeOf(rt: StudioRuntime, address: StudioAddress, person: StudioPe
 }
 
 async function noteViews(rt: StudioRuntime, address: StudioAddress, person: StudioPerson, reads: StudioReads,
-  stage: StageProjection, formatter: Intl.DateTimeFormat, made: Promise<StudioStageMade>,
+  stage: StageProjection, formatter: Intl.DateTimeFormat, made: Promise<StudioStageMade>, medium: StudioStageScope["medium"],
   allowTimelineSource?: StudioStageViewOptions["allowTimelineSource"]): Promise<StudioStageNote[]> {
   const notes = stage.notes, version = stage.version;
   const artifacts = stage.binding?.artifacts ?? [];
@@ -1191,7 +1213,7 @@ async function noteViews(rt: StudioRuntime, address: StudioAddress, person: Stud
     refs.push(image.ref);
     imageRefsByObject.set(image.objectId, refs);
   }
-  const hook = STUDIO_STAGE_MODULES[stage.definition.id].reviewSource;
+  const hook = studioStageModuleFor(stage.definition.id, medium).reviewSource;
   const versions = new Set<number>();
   if (notes.some(({ note }) => note.anchor?.kind === "timeline" && note.anchor.item !== null)) {
     if (version !== null) versions.add(version);
@@ -1281,9 +1303,7 @@ async function changeOf(rt: StudioRuntime, address: StudioAddress, stage: StageP
 async function callOf(rt: StudioRuntime, address: StudioAddress, person: StudioPerson, projection: StudioProjection, stage: StageProjection,
   options: StudioStageViewOptions, formatter: Intl.DateTimeFormat, starts: StudioStageStarts | null): Promise<StudioStageCall> {
   const definition = stage.definition;
-  const order = projection.registry.inPhaseOrder;
-  const position = order.findIndex((item) => item.id === definition.id);
-  const nextId = order[position + 1]?.id;
+  const nextId = nextStageId(projection, definition.id);
   const next = nextId === undefined ? null : link(projection, nextId);
   if (stage.notApplicable !== null) {
     return {
@@ -1295,7 +1315,7 @@ async function callOf(rt: StudioRuntime, address: StudioAddress, person: StudioP
   const choicesOwed = stage.decisionStage && stage.decisionView?.ready === true && stage.decisionView.choices != null;
   if (stage.status.stamp === "waiting_human" || choicesOwed) {
     const notesOpen = stage.notes.some((note) => note.state === "open" || note.state === "sent");
-    const missingHandler = stage.decisionStage && STUDIO_STAGE_MODULES[definition.id].decision === undefined;
+    const missingHandler = stage.decisionStage && studioStageModuleFor(definition.id, projection.scope.medium).decision === undefined;
     const needsPasskey = !notesOpen && !missingHandler && stage.decisionStage && !options.hasPasskey;
     const why = notesOpen ? "Each open note needs an answer, or withdraw it, before you accept."
       : missingHandler ? "This call is not built yet."
@@ -1847,6 +1867,205 @@ function inheritedOf(projection: StudioProjection, stage: StageProjection): Stud
   return result;
 }
 
+const STAGE_CONSENT_HOLD = "Words withheld because consent is not on record.";
+
+/**
+ * Hold the complete projection when one of its document inputs is held. A block can combine
+ * several documents, so suppress its accompanying notes, candidate, reads and details as well.
+ */
+export async function prepareStudioStageDocumentHold<T extends Pick<StudioStageView,
+  "stage" | "status" | "version" | "call" | "made" | "madeWhen" | "notes" | "tools" | "agents" | "detailsNote" |
+  "versions" | "files" | "inherited" | "share" | "change" | "viewDigest"> & { readonly candidate?: StudioCandidatePreview | null }>(
+  rt: StudioRuntime, address: StudioAddress, view: T, binding: StudioStageBinding, state: StudioBindingState, expectedFence: string,
+): Promise<{ readonly view: T; readonly assertCurrent: (reader: Pick<StateDatabase, "get">) => Promise<void> }> {
+  const snapshot = await captureStudioAudioConsent(rt.db, address);
+  if ((state.medium ?? "picture") !== snapshot.medium) {
+    throw new StudioStageCallRefused("view_changed", "the stage changed while it was being read");
+  }
+  if (snapshot.medium === "audio" && snapshot.fence !== expectedFence) {
+    throw new StudioStageCallRefused("view_changed", "the stage changed while it was being read");
+  }
+  const patterns = studioStageDocumentInputs(view.stage.id, snapshot.medium);
+  const matches = (id: string, pattern: string): boolean => {
+    const value = id.split("/"), parts = pattern.split("/");
+    return value.length === parts.length && parts.every((part, index) => part === "*" || part === value[index]);
+  };
+  let currentTakes: ReadonlySet<string> | null = null;
+  if (patterns.includes("@current-recordings")) {
+    const ids = new Set<string>();
+    const set = state.artifacts.get("recording-set");
+    if (set !== undefined) {
+      const parsed = validateRecordingSet(set.content);
+      if (!parsed.valid) throw new StateValueIntegrityError("the recording set does not match its document schema");
+      for (const item of parsed.value.items) {
+        if (item.file === null) continue;
+        const prefix = `recording/${item.recordingId}/`;
+        const ordinal = item.file.artifactId.startsWith(prefix) ? item.file.artifactId.slice(prefix.length) : "";
+        if (!/^[1-9][0-9]*$/.test(ordinal)) throw new StateValueIntegrityError("the recording set names an invalid recording");
+        ids.add(item.file.artifactId);
+        ids.add(`transcript/${item.recordingId}/${ordinal}`);
+      }
+    }
+    currentTakes = ids;
+  }
+  const selected = new Map<string, ArtifactRef>();
+  for (const ref of binding.artifacts) selected.set(ref.artifactId, ref);
+  for (const artifact of state.artifacts.values()) {
+    if (patterns.some((pattern) => matches(artifact.artifactId, pattern))) selected.set(artifact.artifactId, artifact);
+  }
+  if (patterns.includes("@audio-plan") && state.audioPlan?.ok) {
+    for (const input of state.audioPlan.plan.contractDocuments) {
+      const artifact = state.artifacts.get(input.artifactId);
+      if (artifact === undefined || artifact.digest !== input.digest) {
+        throw new StudioStageCallRefused("view_changed", "the stage changed while it was being read");
+      }
+      selected.set(artifact.artifactId, artifact);
+    }
+  }
+  if (patterns.includes("@transcripts")) {
+    const set = state.artifacts.get("recording-set");
+    if (set !== undefined) {
+      const parsed = validateRecordingSet(set.content);
+      if (!parsed.valid) throw new StateValueIntegrityError("the recording set does not match its document schema");
+      for (const item of parsed.value.items) {
+        if (item.file === null) continue;
+        const prefix = `recording/${item.recordingId}/`;
+        const ordinal = item.file.artifactId.startsWith(prefix) ? item.file.artifactId.slice(prefix.length) : "";
+        if (!/^[1-9][0-9]*$/.test(ordinal)) throw new StateValueIntegrityError("the recording set names an invalid recording");
+        const transcript = state.artifacts.get(`transcript/${item.recordingId}/${ordinal}`);
+        if (transcript !== undefined) selected.set(transcript.artifactId, transcript);
+      }
+    }
+  }
+  if (currentTakes !== null) {
+    for (const id of selected.keys()) {
+      const type = state.artifacts.get(id)?.type;
+      if ((type === "recording" || type === "transcript") && !currentTakes.has(id)) selected.delete(id);
+    }
+  }
+  const refs: ArtifactRef[] = [];
+  const copies: (StudioCopiedConsent | null)[] = [];
+  const addProductionRef = async (ref: ArtifactRef) => {
+    refs.push(ref);
+    if (snapshot.medium !== "picture") return;
+    const original = await readStudioArtifact(rt.db, { ...address, artifactId: ref.artifactId, revision: ref.revision });
+    if (original === null || original.revision.digest !== ref.digest) {
+      throw new StudioStageCallRefused("view_changed", "the stage changed while it was being read");
+    }
+    if (original.revision.copiedFrom !== undefined) copies.push(await captureStudioCopiedConsent(rt.db, address.accountId, original.revision));
+  };
+  for (const ref of selected.values()) {
+    const sources = state.layers?.sources.get(ref.artifactId);
+    if (sources === undefined || sources.length === 0) {
+      await addProductionRef(ref);
+      continue;
+    }
+    for (const source of sources) {
+      if (source.layer.kind === "production") await addProductionRef(source);
+      else {
+        const original = await readStudioLayerArtifact(rt.db, address.accountId, source.layer, source.artifactId, source.revision);
+        if (original === null || original.revision.digest !== source.digest) {
+          throw new StudioStageCallRefused("view_changed", "the stage changed while it was being read");
+        }
+        copies.push(await captureStudioCopiedConsent(rt.db, address.accountId, original.revision));
+      }
+    }
+  }
+  if (patterns.includes("@series") && state.series !== null && state.series !== undefined) {
+    const layer = { kind: "project" as const, projectId: state.series.seriesId };
+    // A released production reads the series revisions it froze. The series' own pointer is free to move on, so the frozen revision is
+    // held by its digest alone; an unfrozen production reads the pointer, so a pointer that moved is a view that changed.
+    const frozen = state.layers?.freeze !== undefined && state.layers.freeze !== null;
+    for (const artifact of state.series.artifacts.values()) {
+      const original = await readStudioLayerArtifact(rt.db, address.accountId, layer, artifact.artifactId, artifact.revision);
+      if (original === null || original.revision.digest !== artifact.digest
+        || (!frozen && (original.pointer.revision !== artifact.revision || original.pointer.digest !== artifact.digest))) {
+        throw new StudioStageCallRefused("view_changed", "the stage changed while it was being read");
+      }
+      copies.push(await captureStudioCopiedConsent(rt.db, address.accountId, original.revision));
+    }
+  }
+  const notes = [...view.notes, ...(view.candidate?.notes ?? [])];
+  for (const note of notes) {
+    if (note.anchor?.kind !== "line") continue;
+    const artifact = await readStudioArtifact(rt.db, { ...address, artifactId: note.anchor.artifactId, revision: note.anchor.revision });
+    if (artifact !== null) await addProductionRef(artifact.revision);
+  }
+  if (view.candidate?.kind === "made") {
+    for (const document of view.candidate.documents) {
+      if (document.base === null) continue;
+      const selectedBase = selected.get(document.artifactId);
+      if (selectedBase?.revision === document.base.revision && selectedBase.digest === document.base.digest) continue;
+      await addProductionRef({ artifactId: document.artifactId, ...document.base });
+    }
+  }
+  const primary = effectiveStageDefinition(loadStudioStageRegistry(), view.stage.id, { medium: snapshot.medium, form: null, story: null }).definition.artifacts.primary;
+  const lastSource = primary === null ? undefined : state.layers?.sources.get(primary)?.at(-1);
+  const history = await Promise.all(view.versions.map(async (version) => {
+    if (primary === null) return { kind: "missing" as const };
+    if (lastSource?.layer.kind === "project") {
+      const artifact = await readStudioLayerArtifact(rt.db, address.accountId, lastSource.layer, primary, version.version);
+      return artifact === null ? { kind: "missing" as const }
+        : { kind: "project" as const, copy: await captureStudioCopiedConsent(rt.db, address.accountId, artifact.revision) };
+    }
+    const artifact = await readStudioArtifact(rt.db, { ...address, artifactId: primary, revision: version.version });
+    if (artifact === null) return { kind: "missing" as const };
+    if (snapshot.medium === "picture") return { kind: "project" as const, copy: await captureStudioCopiedConsent(rt.db, address.accountId, artifact.revision) };
+    return { kind: "production" as const, ref: artifact.revision };
+  }));
+  const historyCovered = async (reader: Pick<StateDatabase, "get">, item: typeof history[number], at: string): Promise<boolean> => {
+    if (item.kind === "missing") return snapshot.medium === "picture";
+    if (item.kind === "project") return (await studioCopiedConsent(reader, item.copy, at)).covered;
+    return snapshot.medium === "picture" || (await studioAudioReviewConsent(reader, address, at, snapshot, { refs: [item.ref], digests: [] })).covered;
+  };
+  const check = async (reader: Pick<StateDatabase, "get">): Promise<boolean> => {
+    const at = new Date((rt.clock ?? Date.now)()).toISOString();
+    if (!(await studioAudioReviewConsent(reader, address, at, snapshot, { refs, digests: [] })).covered) return false;
+    for (const copy of copies) if (!(await studioCopiedConsent(reader, copy, at)).covered) return false;
+    return true;
+  };
+  const result = await rt.db.transaction(async (tx) => {
+    const covered = await check(tx);
+    const at = new Date((rt.clock ?? Date.now)()).toISOString();
+    return { covered, history: covered ? await Promise.all(history.map((item) => historyCovered(tx, item, at))) : [] };
+  });
+  const assertCurrent = async (reader: Pick<StateDatabase, "get">): Promise<void> => {
+    if (!result.covered) return;
+    if (!(await check(reader))) throw new StudioStageCallRefused("view_changed", "the stage changed while it was being read");
+    const at = new Date((rt.clock ?? Date.now)()).toISOString();
+    for (const [index, allowed] of result.history.entries()) {
+      if (allowed && !(await historyCovered(reader, history[index]!, at))) {
+        throw new StudioStageCallRefused("view_changed", "the stage changed while it was being read");
+      }
+    }
+  };
+  if (result.covered) return { view: { ...view, versions: view.versions.filter((_, index) => result.history[index]) }, assertCurrent };
+  const held = {
+    ...view,
+    version: null,
+    status: { stamp: "held", word: "Held", line: STAGE_CONSENT_HOLD, links: [], engine: null },
+    call: { kind: "waiting", line: STAGE_CONSENT_HOLD, question: null, target: null, invite: null, links: [] },
+    made: { kind: "document", madeBy: null, blocks: [{ type: "read", text: STAGE_CONSENT_HOLD }] },
+    madeWhen: null, notes: [], tools: [], agents: [], detailsNote: [], versions: [], files: [],
+    inherited: [], share: null, change: null,
+    ...(view.candidate === undefined ? {} : { candidate: null }),
+    viewDigest: "",
+  } as T;
+  const { viewDigest: _originalDigest, ...publicView } = held;
+  return { view: { ...held, viewDigest: studioDigest(publicView) }, assertCurrent };
+}
+
+export async function holdStudioStageDocuments<T extends Pick<StudioStageView,
+  "stage" | "status" | "version" | "call" | "made" | "madeWhen" | "notes" | "tools" | "agents" | "detailsNote" |
+  "versions" | "files" | "inherited" | "share" | "change" | "viewDigest"> & { readonly candidate?: StudioCandidatePreview | null }>(
+  rt: StudioRuntime, address: StudioAddress, view: T, binding: StudioStageBinding, state: StudioBindingState, expectedFence: string,
+  captureConsent?: (assertCurrent: (reader: Pick<StateDatabase, "get">) => Promise<void>) => void,
+): Promise<T> {
+  const prepared = await prepareStudioStageDocumentHold(rt, address, view, binding, state, expectedFence);
+  captureConsent?.(prepared.assertCurrent);
+  return prepared.view;
+}
+
 async function viewOnce(rt: StudioRuntime, address: StudioAddress, person: StudioPerson, stageId: StageId,
   options: StudioStageViewOptions, projection: StudioProjection): Promise<StudioStageView> {
   const selected = requireStage(projection, stageId);
@@ -1859,7 +2078,7 @@ async function viewOnce(rt: StudioRuntime, address: StudioAddress, person: Studi
   const startsDetail = await startsOf(rt, address, selected);
   const starts = startsDetail?.starts ?? null;
   const [notes, change, evidence, files, versions, ledger, initialMade, initialCall, extraMeasurements, details] = await Promise.all([
-    noteViews(rt, address, person, options.reads, selected, formatter, made, options.allowTimelineSource), changeOf(rt, address, selected, projection.placement),
+    noteViews(rt, address, person, options.reads, selected, formatter, made, projection.scope.medium, options.allowTimelineSource), changeOf(rt, address, selected, projection.placement),
     evidenceOf(rt.db, address, person, projection, selected, options.reads, formatter, projection.scope.medium === "audio" ? projection.scope : undefined, options.includeCandidate !== false), filesOf(rt.db, address, artifacts),
     versionsOf(rt.db, address, person, options.reads, primary, formatter), readStudioLedger(rt.db, address), made,
     callOf(rt, address, person, projection, selected, options, formatter, starts), measurements,
@@ -1882,7 +2101,7 @@ async function viewOnce(rt: StudioRuntime, address: StudioAddress, person: Studi
       const sends = await readStageNoteSends(rt.db, address, sourceStage.definition.id, calls);
       const sourceNotes = noteStates(records.filter(({ note }) => note.target === undefined), sends).filter((entry) => entry.note.anchor?.kind === "timeline");
       const sourcePins = await noteViews(rt, address, person, options.reads, { ...sourceStage, notes: sourceNotes },
-        formatter, Promise.resolve(madeResult), options.allowTimelineSource);
+        formatter, Promise.resolve(madeResult), projection.scope.medium, options.allowTimelineSource);
       pins = [...sourcePins, ...pagePins];
       sourceFence = { stageId: sourceStage.definition.id, notesHead: studioDigest(notesHead), callsHead: studioDigest(callsHead), review };
     }
@@ -1908,9 +2127,13 @@ async function viewOnce(rt: StudioRuntime, address: StudioAddress, person: Studi
     const status = projection.stages.get(id)?.status;
     return status?.stamp === "passed" || status?.word === "Not needed";
   });
+  let stageWaitingLine = false;
   if (call.kind === "waiting" && madeResult.kind === "nothing" && inputsAccepted && module.waitingLine !== undefined) {
     const line = module.waitingLine(await context);
-    if (line !== null) call = { ...call, line };
+    if (line !== null) {
+      call = { ...call, line };
+      stageWaitingLine = true;
+    }
   }
   let makeRefused = false;
   if (call.kind === "waiting" && madeResult.kind === "nothing" && inputsAccepted && module.canMake !== undefined) {
@@ -1920,7 +2143,7 @@ async function viewOnce(rt: StudioRuntime, address: StudioAddress, person: Studi
       makeRefused = true;
     }
   }
-  if (!makeRefused && call.kind === "waiting" && selected.status.word === "Not started") {
+  if (!makeRefused && !stageWaitingLine && call.kind === "waiting" && selected.status.word === "Not started") {
     const override = module.makerAvailability === undefined ? null : await module.makerAvailability(await context);
     if (override === "not_built") {
       call = { ...call, line: "The studio cannot make this stage yet." };
@@ -1936,6 +2159,7 @@ async function viewOnce(rt: StudioRuntime, address: StudioAddress, person: Studi
       } else if (override === null && selected.definition.maker.kind === "agent" && options.includeCandidate !== false) {
         const available = await agentWorkAvailability(rt, address, stageId, "make", {
           taskFor: (id) => loadStudioAgentTasks()[id],
+          medium: projection.scope.medium,
         });
         if (available.state !== "ready") call = { ...call, line: available.line, links: available.links };
       } else if (override === null) {
@@ -1948,8 +2172,7 @@ async function viewOnce(rt: StudioRuntime, address: StudioAddress, person: Studi
   const phaseIndex = projection.registry.frame.phases.findIndex((phase) => phase.stages.includes(stageId));
   const phase = projection.registry.frame.phases[phaseIndex];
   if (phase === undefined) throw new StateValueIntegrityError("the stage has no phase");
-  const position = projection.registry.inPhaseOrder.findIndex((stage) => stage.id === stageId);
-  const nextId = projection.registry.inPhaseOrder[position + 1]?.id;
+  const nextId = nextStageId(projection, stageId);
   const inputs = selected.definition.inputs[0] === "*" ? "every" as const
     : selected.definition.inputs.filter((id): id is StageId => id !== "*").map((id) => statusLink(projection, id));
   const feeds = projection.registry.inPhaseOrder.filter((stage) => stage.id !== stageId
@@ -1973,7 +2196,7 @@ async function viewOnce(rt: StudioRuntime, address: StudioAddress, person: Studi
       const candidate = candidateView.candidate;
       const shared = {
         candidateId: candidate.candidateId, viewDigest: candidateView.viewDigest, targetDigest: candidateView.targetDigest,
-        notes: await noteViews(rt, address, person, options.reads, { ...selected, notes: candidateView.notes, version: null }, formatter, made, options.allowTimelineSource),
+        notes: await noteViews(rt, address, person, options.reads, { ...selected, notes: candidateView.notes, version: null }, formatter, made, projection.scope.medium, options.allowTimelineSource),
         role: candidate.role, roleLabel: STUDIO_AGENT_ROLES[candidate.role].label,
         executor: candidate.executor, createdAt: candidate.createdAt, answers: candidate.answers,
         expectedEffects: candidate.expectedEffects, goesOutOfDate: candidate.preview.goesOutOfDate,
@@ -2017,6 +2240,7 @@ async function viewOnce(rt: StudioRuntime, address: StudioAddress, person: Studi
     if (pending !== undefined && agent.candidate?.state !== "current") {
       const availability = await agentWorkAvailability(rt, address, stageId, pending.kind, {
         taskFor: (id) => loadStudioAgentTasks()[id],
+        medium: projection.scope.medium,
       });
       const active = pending.state === "running";
       const priceHeld = pending.state === "held" && pending.hold?.detail === EDITORIAL_PRICE_LINE;
@@ -2083,9 +2307,21 @@ async function viewOnce(rt: StudioRuntime, address: StudioAddress, person: Studi
 }
 
 export async function readStudioStageView(rt: StudioRuntime, address: StudioAddress, person: StudioPerson,
-  stageId: StageId, options: StudioStageViewOptions): Promise<StudioStageView> {
+  stageId: StageId, options: StudioStageViewOptions, beforeConsent?: () => Promise<void>,
+  captureConsent?: (assertCurrent: (reader: Pick<StateDatabase, "get">) => Promise<void>) => void): Promise<StudioStageView> {
   if (loadStudioStageRegistry().byId[stageId] === undefined) throw new StudioViewRefused("not_found", "stage not found");
   const imported = await importedReaders(rt.db, address);
-  if (imported !== null) return imported.readImportedStageView(rt.db, address, person, stageId, options);
-  return withProjection(rt, address, person, options, stageId, true, (projection, normalizedOptions) => viewOnce(rt, address, person, stageId, normalizedOptions, projection));
+  if (imported !== null) {
+    const result = await imported.readImportedStageView(rt.db, address, person, stageId, options);
+    if (beforeConsent !== undefined) await beforeConsent();
+    return result;
+  }
+  return withProjection(rt, address, person, options, stageId, true,
+    (projection, normalizedOptions) => viewOnce(rt, address, person, stageId, normalizedOptions, projection),
+    async (projection, result) => {
+      const binding = requireStage(projection, stageId).binding;
+      if (binding === null) throw new StateValueIntegrityError("the selected stage has no binding");
+      if (beforeConsent !== undefined) await beforeConsent();
+      return holdStudioStageDocuments(rt, address, result, binding, projection.production.state, projection.source.source.artifacts, captureConsent);
+    });
 }

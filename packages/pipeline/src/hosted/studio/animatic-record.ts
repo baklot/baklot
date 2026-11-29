@@ -1,6 +1,8 @@
 import { createHash } from "node:crypto";
 import { z } from "zod";
 import { digestSchema } from "../../../../core/src/studio/common.ts";
+import { studioAgentWorkStartedBySchema } from "../../../../core/src/studio/agent-work.ts";
+import { reviewSourceSchema } from "../../../../core/src/studio/review-media.ts";
 import { hostedProductionPath } from "../production-state.ts";
 import { StateValueIntegrityError } from "../state-values.ts";
 import { studioArtifactRevisionPath } from "./contract.ts";
@@ -18,6 +20,28 @@ export const STUDIO_ANIMATIC_TIMELINE_MAX_BYTES = 192 * 1024;
 
 const MEDIA_PATH = /^media\/[a-f0-9]{64}\.(mp4|mp3|wav|flac|m4a|json|png|jpg)$/;
 const fileSchema = z.object({ digest: digestSchema, bytes: z.number().int().positive(), mediaType: z.string().min(1).max(200) }).strict();
+export const studioListeningCueSheetSchema = z.object({
+  rate: z.number().int().min(8000).max(192000),
+  totalSamples: z.number().int().positive().safe(),
+  lines: z.array(z.object({
+    lineId: z.string().min(1), recordingId: z.string().min(1),
+    startSample: z.number().int().nonnegative().safe(), endSample: z.number().int().positive().safe(),
+  }).strict()),
+  relations: z.array(z.object({
+    from: z.string().min(1), to: z.string().min(1), relation: z.enum(["none", "j_cut", "l_cut", "continuous_bed"]),
+    overlapSamples: z.number().int().nonnegative().safe(), atSample: z.number().int().nonnegative().safe(),
+  }).strict()),
+}).strict().superRefine((sheet, ctx) => {
+  const ids = new Set<string>();
+  for (const [index, line] of sheet.lines.entries()) {
+    if (ids.has(line.lineId) || line.startSample >= line.endSample || line.endSample > sheet.totalSamples) ctx.addIssue({ code: z.ZodIssueCode.custom, path: ["lines", index], message: "line identity or sample range is invalid" });
+    ids.add(line.lineId);
+  }
+  for (const [index, relation] of sheet.relations.entries()) {
+    if (relation.atSample >= sheet.totalSamples || ((relation.relation === "j_cut" || relation.relation === "l_cut") !== (relation.overlapSamples > 0))) ctx.addIssue({ code: z.ZodIssueCode.custom, path: ["relations", index], message: "relation timing is invalid" });
+  }
+});
+export type StudioListeningCueSheet = z.infer<typeof studioListeningCueSheetSchema>;
 
 export const studioAnimaticEvidenceSchema = z.object({
   format: z.literal(STUDIO_ANIMATIC_EVIDENCE_FORMAT),
@@ -28,6 +52,7 @@ export const studioAnimaticEvidenceSchema = z.object({
   /** Every file the timeline names, taken into the media store under its digest before the revision was written. */
   media: z.record(z.string(), fileSchema),
   /** The render the measurement was taken from, and the picture and sound it made. */
+  audio: z.object({ cueSheet: studioListeningCueSheetSchema, reviewSource: reviewSourceSchema, deliveryDirectionApplied: z.literal(false).optional(), startedBy: studioAgentWorkStartedBySchema.optional() }).strict().optional(),
   render: z.object({ renderId: z.string().regex(/^render_[0-9a-f]{32}$/), program: fileSchema }).strict(),
 }).strict();
 export type StudioAnimaticEvidenceRecord = z.infer<typeof studioAnimaticEvidenceSchema>;

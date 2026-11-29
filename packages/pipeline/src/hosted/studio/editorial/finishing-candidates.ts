@@ -12,6 +12,7 @@ import { hostedProductionPath, type Json } from "../../production-state.ts";
 import { loadJsonValue } from "../../state-values.ts";
 import { readStageAgentState } from "../agent-records.ts";
 import { studioDigest, studioProductionScope, type StudioBindingState, type StudioRuntime } from "../contract.ts";
+import { productionMedium, readStudioCommission } from "../commission-store.ts";
 import type { StudioAddress } from "../controller-core.ts";
 import { readStudioProductionView } from "../controller.ts";
 import { readStudioPlacement } from "../projects.ts";
@@ -19,7 +20,7 @@ import { UNKNOWN_MAKER } from "../production-stage-support.ts";
 import { studioPlayerMade, type StudioReviewRuntime } from "../review-media.ts";
 import { STUDIO_GATE_RELEASE } from "../release-data.ts";
 import { readStageBinding, readStageCalls, readStageCallsHead, readStageNotes, readStageSourceFence, stageCallState } from "../stage-calls.ts";
-import { loadStudioStageRegistry } from "../stage-registry.ts";
+import { effectiveStageDefinition, loadStudioStageRegistry, studioStageNotApplicable, type StudioStageScope } from "../stage-registry.ts";
 import { studioNothingMade, type StudioBlock, type StudioStageMade } from "../stage-view.ts";
 import type { StudioStageContext, StudioStageModule } from "../stages/generic.ts";
 import { editorialPin } from "./candidate-check.ts";
@@ -127,16 +128,49 @@ export async function canMakeTitles(rt: StudioRuntime, address: StudioAddress): 
   const failed = await failedPauses(rt, address, view.state, decision.revision);
   return failed ? { ok: false, line: studioMeasurementFailureLine(failed.failure?.code ?? "render_failed"), links: [], renderRetry: true } : { ok: true };
 }
+/** The same production scope used when presenting stage definitions and calls. */
+export async function editorialStageScope(rt: StudioRuntime, address: StudioAddress, state: StudioBindingState): Promise<StudioStageScope> {
+  const [commission, placement] = await Promise.all([readStudioCommission(rt.db, address), readStudioPlacement(rt.db, address)]);
+  const brief = validateBrief(state.artifacts.get("brief")?.content);
+  return {
+    medium: state.medium ?? commission?.medium ?? await productionMedium(rt.db, address),
+    form: commission?.form ?? (brief.valid ? brief.value.form : null),
+    story: commission?.story ?? (brief.valid ? brief.value.story : null),
+    seriesId: placement?.seriesId ?? null,
+  };
+}
+
+/** Require current calls on the effective Final checks inputs, excluding stages that do not apply. */
+export async function finishingStageAcceptances(rt: StudioRuntime, address: StudioAddress, state: StudioBindingState): Promise<MakeResult> {
+  const registry = loadStudioStageRegistry();
+  const scope = await editorialStageScope(rt, address, state);
+  const qc = effectiveStageDefinition(registry, "qc", scope).definition;
+  const ids = qc.inputs[0] === "*"
+    ? registry.inPhaseOrder.filter((stage) => stage.id !== "qc").map((stage) => stage.id)
+    : qc.inputs.filter((id) => id !== "*");
+  const stages = ids.filter((id) => studioStageNotApplicable(registry, id, scope) === null)
+    .map((id) => effectiveStageDefinition(registry, id, scope).definition);
+  const labels = stages.map((stage) => stage.label);
+  const names = labels.length > 1 ? `${labels.slice(0, -1).join(", ")} and ${labels.at(-1)}` : labels[0] ?? "";
+  for (const stage of stages) {
+    const binding = await readStageBinding(rt.db, address, stage, rt.release ?? STUDIO_GATE_RELEASE);
+    if (stageCallState(await readStageCalls(rt.db, address, stage.id), binding.binding.digest)?.call !== "accept") {
+      return { ok: false, line: `Accept ${names} first.`, links: [] };
+    }
+  }
+  return { ok: true };
+}
+
+/**
+ * Whether the final check can be made: the picture is locked, every stage it reads that applies to this production has been accepted, and
+ * the last attempt at this final render did not fail on inputs that are still current. A caller about to retry that render passes
+ * `ignoreRenderFailure`, because the failure is the reason it is retrying.
+ */
 export async function canMakeFinal(rt: StudioRuntime, address: StudioAddress, options: { readonly ignoreRenderFailure?: boolean } = {}): Promise<MakeResult> {
   const { view, decision } = await finishingLock(rt, address);
   if (!decision) return waitingLock;
-  const registry = loadStudioStageRegistry();
-  for (const id of ["picture", "mix", "titles-captions"] as const) {
-    const binding = await readStageBinding(rt.db, address, registry.byId[id], rt.release ?? STUDIO_GATE_RELEASE);
-    if (stageCallState(await readStageCalls(rt.db, address, id), binding.binding.digest)?.call !== "accept") {
-      return { ok: false, line: "Accept Color, Mix and Titles & captions first.", links: [] };
-    }
-  }
+  const accepted = await finishingStageAcceptances(rt, address, view.state);
+  if (!accepted.ok) return accepted;
   if (!options.ignoreRenderFailure) {
     const next = (view.state.artifacts.get("finished-cut")?.revision ?? 0) + 1;
     const render = await editorialRenderFor(rt.db, address, "qc", next);

@@ -20,6 +20,7 @@ import { armStudioSendPermit, type StudioSendCapacity } from "./send-permit.ts";
 import { readStudioPlacement, readStudioProjects } from "./projects.ts";
 import { studioProjectChain } from "../../../../core/src/studio/projects.ts";
 import type { StageId, StudioMediaRef } from "./stage-view.ts";
+import { studioAudioDigestConsent } from "./audio/consent.ts";
 import type { StudioLayerMediaOwner, StudioMediaIntegrity, StudioMediaOwner, StudioMediaStore, StudioMediaWriteGuard, StudioReviewSend, StudioReviewStagingStore, StudioStagedReviewFile, StudioStoredMedia } from "./media-ports.ts";
 
 export const STUDIO_MEDIA_PREFIX = "store-v2";
@@ -1016,7 +1017,11 @@ export function createStudioMediaStore(input: {
       const inner = artifactStore(owner, guard, options);
       return {
         put: (source, mediaType) => tracked(() => inner.put(source, mediaType)),
-        get: (digest) => tracked(() => inner.get(digest)),
+        get: (digest) => tracked(async () => {
+          if (!(await studioAudioDigestConsent(db, owner, digest, input.clock)).covered) return null;
+          const file = await inner.get(digest);
+          return file !== null && (await studioAudioDigestConsent(db, owner, digest, input.clock)).covered ? file : null;
+        }),
         verify: (digest) => tracked(() => inner.verify(digest)),
       };
     },
@@ -1058,7 +1063,10 @@ export function createStudioMediaStore(input: {
       return { kind: result.kind, bytes: record.bytes, mediaType: record.mediaType };
     }),
     readRange: (address, digest, range, signal) => tracked(() =>
-      readAuthorizedRange(() => stat(address, digest), digest, range, signal)),
+      readAuthorizedRange(async () => {
+        const record = await stat(address, digest);
+        return record !== null && (await studioAudioDigestConsent(db, address, digest, input.clock)).covered ? record : null;
+      }, digest, range, signal)),
   };
 }
 

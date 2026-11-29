@@ -4,9 +4,11 @@
  * mirror, and `routing` uses the routing record validator, which adds the pin refinement the schema cannot state.
  */
 import { validateProductionPlanV3 } from "../../production-plan-v3.ts";
+import { validateProductionPlan } from "../../production-plan.ts";
 import { validateRoutingRecord } from "../../routing-record.ts";
 import type { ArtifactType } from "../common.ts";
 import { validateAudience } from "./audience.ts";
+import { validateAudioRelation } from "./audio-relation.ts";
 import { validateBeats } from "./beats.ts";
 import { validateBrand } from "./brand.ts";
 import { validateBrief } from "./brief.ts";
@@ -30,6 +32,8 @@ import { validatePictureTreatment } from "./picture-treatment.ts";
 import { validatePremise } from "./premise.ts";
 import { validateProduct } from "./product.ts";
 import { validateReferences } from "./references.ts";
+import { validateRecordingPlan } from "./recording-plan.ts";
+import { validateRecordingSet } from "./recording-set.ts";
 import { validateScript } from "./script.ts";
 import { validateSeriesState } from "./series-state.ts";
 import { validateShotContract } from "./shot-contract.ts";
@@ -37,7 +41,9 @@ import { validateSoundEdit } from "./sound-edit.ts";
 import { validateSynopsis } from "./synopsis.ts";
 import { validateTimeline } from "./timeline.ts";
 import { validateTitles } from "./titles.ts";
+import { validateTranscript } from "./transcript.ts";
 import { validateTransition } from "./transition.ts";
+import { validateTransitionIntent } from "./transition-intent.ts";
 import { validateTreatment } from "./treatment.ts";
 import { validateVoiceDirection } from "./voice-direction.ts";
 import type { StudioValidationResult } from "../validation.ts";
@@ -62,6 +68,7 @@ function registered(validate: (value: unknown) => MirrorResult): StudioDocumentV
 
 const VALIDATORS: Readonly<Partial<Record<ArtifactType, StudioDocumentValidator>>> = {
   brief: registered(validateBrief),
+  "audio-relation": registered(validateAudioRelation),
   brand: registered(validateBrand),
   audience: registered(validateAudience),
   constraints: registered(validateConstraints),
@@ -92,9 +99,13 @@ const VALIDATORS: Readonly<Partial<Record<ArtifactType, StudioDocumentValidator>
   }),
   passage: registered(validatePassage),
   "picture-treatment": registered(validatePictureTreatment),
+  "recording-plan": registered(validateRecordingPlan),
+  "recording-set": registered(validateRecordingSet),
   "shot-contract": registered(validateShotContract),
   "voice-direction": registered(validateVoiceDirection),
   timeline: registered(validateTimeline),
+  transcript: registered(validateTranscript),
+  "transition-intent": registered(validateTransitionIntent),
   titles: registered(validateTitles),
   "sound-edit": registered(validateSoundEdit),
   "edit-decision": registered(validateEditDecision),
@@ -106,7 +117,9 @@ const VALIDATORS: Readonly<Partial<Record<ArtifactType, StudioDocumentValidator>
         && Object.hasOwn(item, "audioOverlapFrames"))) {
       return { valid: false, failures: [{ field: "value", reason: "Unrecognized key(s) in object: 'audioOverlapFrames'" }] };
     }
-    return validateProductionPlanV3(value);
+    return value !== null && typeof value === "object" && "medium" in value && value.medium === "audio"
+      ? validateProductionPlan(value)
+      : validateProductionPlanV3(value);
   }),
   routing: registered(validateRoutingRecord),
 };

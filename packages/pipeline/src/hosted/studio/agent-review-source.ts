@@ -18,14 +18,14 @@ import { studioReviewMediaFor } from "./review-media.ts";
 import { loadStageBindingSource, readStagePinsFence, stageBindingFrom } from "./stage-calls.ts";
 import { effectiveStageDefinition, loadStudioStageRegistry } from "./stage-registry.ts";
 import { genericStage, genericStudioReviewSource } from "./stages/generic.ts";
-import { STUDIO_STAGE_MODULES } from "./stages/index.ts";
+import { studioStageModuleFor } from "./stages/modules.ts";
 
 interface SubjectRef { readonly artifactId: string; readonly revision: number; readonly digest: string }
 
 /** The stage hook must identify the actual subject, not merely another item at the same version. */
 function sourceNamesSubject(source: StudioReviewSource, primary: string | null, refs: readonly SubjectRef[]): boolean {
   return refs.some((ref) => source.tracks.some((track) => track.items.some((item) => item.source !== null && item.source.artifactId === ref.artifactId && item.source.revision === ref.revision && item.source.digest === ref.digest))
-    || (primary === ref.artifactId && source.version === ref.revision && source.programs.some((program) => program.digest === ref.digest)));
+    || (primary === ref.artifactId && source.version === ref.revision && source.programs.some((program) => "digest" in program && program.digest === ref.digest)));
 }
 
 /** Editorial programs are derived from document subjects rather than sharing their digests. */
@@ -45,7 +45,7 @@ export async function editorialSourceNamesSubject(
   if (!render || render.kind !== kind || render.state !== "finished" || render.outcome?.status !== "ok") return false;
   if (candidate === null ? render.subject.candidateId !== null || render.subject.version !== version
     : render.subject.stageId !== stageId || render.subject.candidateId !== candidate) return false;
-  if (!source.programs.some((program) => render.outcome!.outputs.some((output) =>
+  if (!source.programs.some((program) => "digest" in program && render.outcome!.outputs.some((output) =>
     (output.name === "program" || output.name === "preview") && output.digest === program.digest && output.mediaType === program.mediaType))) return false;
   if (source.programs.some((program) => program.key === "AUDIO" && !render.outcome!.outputs.some((output) =>
     output.name === "audio" && output.digest === program.digest && output.mediaType === program.mediaType))) return false;
@@ -117,7 +117,7 @@ export async function readStudioAgentReviewSource(
   const primary = binding.artifacts.find((item) => item.artifactId === stage.artifacts.primary);
   if (subject.kind === "revision" && primary && input.version !== null && input.version !== primary.revision) return { kind: "waiting" };
   if (still) return await stillCurrent() ? { kind: "no_source" } : { kind: "waiting" };
-  const module = STUDIO_STAGE_MODULES[input.stageId];
+  const module = studioStageModuleFor(input.stageId, scope.medium);
   const hook = module.reviewSource;
   if (!hook) return { kind: "waiting" };
   const primaryRef = refs.find((ref) => ref.artifactId === stage.artifacts.primary);
@@ -138,7 +138,7 @@ export async function readStudioAgentReviewSource(
   if (!checked.valid || checked.value.productionId !== address.productionId || checked.value.stageId !== input.stageId || checked.value.version !== version) return { kind: "waiting" };
   const editorialSubject = await editorialSourceNamesSubject(rt, address, input.stageId, subject, checked.value, refs, version);
   if (!editorialSubject && subject.kind === "revision" && subject.artifactId !== stage.artifacts.primary) {
-    if (!primary || checked.value.itemClips !== true || !checked.value.programs.some((program) => program.digest === primary.digest)) return { kind: "waiting" };
+    if (!primary || checked.value.itemClips !== true || !sourceNamesSubject(checked.value, stage.artifacts.primary, [primary])) return { kind: "waiting" };
     let matches = 0;
     for (const track of checked.value.tracks) for (const item of track.items) {
       if (item.source !== null && item.source.artifactId === subject.artifactId && item.source.revision === subject.revision && item.source.digest === subject.digest) matches++;

@@ -1,4 +1,5 @@
 import type { ArtifactType } from "../../../../../core/src/studio/common.ts";
+import { rules as audioRelation } from "./audio-relation.ts";
 import { rules as audience } from "./audience.ts";
 import { rules as beats } from "./beats.ts";
 import { rules as brief } from "./brief.ts";
@@ -19,6 +20,7 @@ import { rules as passage } from "./passage.ts";
 import { rules as pictureTreatment } from "./picture-treatment.ts";
 import { rules as premise } from "./premise.ts";
 import { rules as productionPlan } from "./production-plan.ts";
+import { rules as recordingPlan } from "./recording-plan.ts";
 import { rules as references } from "./references.ts";
 import { rules as routing } from "./routing.ts";
 import { rules as script } from "./script.ts";
@@ -36,10 +38,10 @@ import type { StudioChangeRules } from "./types.ts";
 export type { StudioChangeReads, StudioChangeRuleInput, StudioChangeRules } from "./types.ts";
 
 const RULES: Readonly<Partial<Record<ArtifactType, StudioChangeRules>>> = {
- audience, beats, brief, canon, captions, cast, claims, constraints, deliverables, destinations,
+ "audio-relation": audioRelation, audience, beats, brief, canon, captions, cast, claims, constraints, deliverables, destinations,
  "direction-book": directionBook, directions, "edit-decision": editDecision, "episode-arc": episodeArc,
  "master-spec": masterSpec, mix, passage, "picture-treatment": pictureTreatment, premise,
- "production-plan": productionPlan, references, routing, script, "series-state": seriesState,
+ "production-plan": productionPlan, "recording-plan": recordingPlan, references, routing, script, "series-state": seriesState,
  "shot-contract": shotContract, "sound-edit": soundEdit, synopsis, timeline, titles,
  transition, "transition-intent": transitionIntent, treatment, "voice-direction": voiceDirection,
 };

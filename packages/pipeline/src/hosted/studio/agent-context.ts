@@ -1,7 +1,7 @@
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
-import { artifactTypeSchema, engineGateSchema, type ArtifactType, type CreativeStation } from "../../../../core/src/studio/common.ts";
+import { artifactTypeSchema, engineGateSchema, type ArtifactRef, type ArtifactType, type CreativeStation } from "../../../../core/src/studio/common.ts";
 import { validateBrief } from "../../../../core/src/studio/documents/brief.ts";
 import { validateConstraints } from "../../../../core/src/studio/documents/constraints.ts";
 import type { StudioCommission } from "../../../../core/src/studio/commission.ts";
@@ -12,14 +12,16 @@ import { hostedActionPath, StateConflict, type Action, type Json } from "../prod
 import { canonicalStateJson, loadJsonValue, StateValueIntegrityError } from "../state-values.ts";
 import { readAgentWork, readAgentWorkIndex, agentCandidateHeadPath, agentCandidatePath } from "./agent-records.ts";
 import { loadStudioAgentTasks } from "./agent-instructions.ts";
+import { studioAgentTaskForMedium } from "../../../../core/src/studio/agent-task.ts";
 import type { StudioAgentRunnerLease } from "./agent-ports.ts";
 import type { StudioAgentWorkPorts } from "./agent-work.ts";
 import type { StudioStageDefinition } from "../../../../core/src/studio/stage.ts";
 import type { StageCall } from "../../../../core/src/studio/stage-call.ts";
 import type { StudioProductionView } from "./controller.ts";
+import { captureStudioAudioConsent, studioAudioReviewConsent, studioAudioReviewSourceScope, type StudioAudioConsentScope, type StudioAudioConsentSnapshot } from "./audio/consent.ts";
 import { assertStudioWorkActive } from "./resume-hold.ts";
 import { readStudioCommission } from "./commission-store.ts";
-import { shotUnit, studioDigest, studioProductionScope, studioSubjectKey, studioUnitOf, type StudioArtifactSnapshot, type StudioBindingState, type StudioEffectiveSource, type StudioGateActionPayload, type StudioRuntime } from "./contract.ts";
+import { shotUnit, studioArtifactRevisionPath, studioDigest, studioProductionScope, studioSubjectKey, studioUnitOf, type StudioArtifactSnapshot, type StudioBindingState, type StudioEffectiveSource, type StudioGateActionPayload, type StudioRuntime } from "./contract.ts";
 import { STUDIO_AUDIO_STAGES, studioAudioUnitsOf } from "./production-audio-read.ts";
 import { readStudioEffectiveDocument } from "./effective.ts";
 import { studioProduction, type StudioAddress } from "./controller-core.ts";
@@ -29,15 +31,16 @@ import { STUDIO_GATE_ACTION_FORMAT, STUDIO_GATE_ACTION_KIND } from "./kind.ts";
 import type { StudioMediaStore } from "./media-ports.ts";
 import type { StudioModelPart, StudioReviewRenditionRef } from "./model-call.ts";
 import { HUMAN_CURRENCY_KEYS } from "./human-currency.ts";
-import { loadStudioReviewItems, readStudioReviewSound, studioReviewMediaFor } from "./review-media.ts";
+import { loadStudioReviewItems, readStudioReviewSound, readStudioReviewSource, studioReviewMediaFor } from "./review-media.ts";
 import { loadStageBindingSource, readStageCalls, stageBindingFrom, stageCallState, readStageNotes, readStageSourceFence, type StudioStageBinding, type StudioStageBindingSource, type StudioStageSourceFence } from "./stage-calls.ts";
 import { effectiveStageDefinition, loadStudioStageRegistry, studioEvidenceStation, studioStageNotApplicable, type StudioStageRegistry, type StudioStageScope } from "./stage-registry.ts";
-import { STUDIO_STAGE_MODULES } from "./stages/index.ts";
+import { studioStageModuleFor } from "./stages/modules.ts";
 
 export type StudioAgentContextPart = StudioModelPart;
 export type StudioAgentContextResult =
-  | { readonly kind: "ready"; readonly context: StudioAgentContext; readonly parts: readonly StudioAgentContextPart[]; readonly evidence: readonly StudioReviewRenditionRef[]; readonly items: ReadonlyMap<string, StudioReviewItems>; readonly sourceFence: StudioStageSourceFence }
+  | { readonly kind: "ready"; readonly context: StudioAgentContext; readonly parts: readonly StudioAgentContextPart[]; readonly evidence: readonly StudioReviewRenditionRef[]; readonly items: ReadonlyMap<string, StudioReviewItems>; readonly sourceFence: StudioStageSourceFence; readonly consent: StudioAgentConsentFence }
   | { readonly kind: "held"; readonly reason: "context_too_large" | "binding_unavailable"; readonly detail: string; readonly media?: StudioAgentHoldMedia };
+export type StudioAgentConsentFence = { readonly snapshot: StudioAudioConsentSnapshot; readonly scope: StudioAudioConsentScope };
 
 type Item = StudioAgentContext["items"][number] & { readonly value: Json };
 export type StudioAgentBaseDocument = { readonly artifactId: string; readonly revision: number | null; readonly digest: string; readonly type: ArtifactType; readonly content: Json };
@@ -148,7 +151,12 @@ async function candidateOf(rt: StudioRuntime, address: StudioAddress, work: Stud
   const candidate = studioAgentCandidateSchema.safeParse(raw);
   const head = studioAgentCandidateHeadSchema.safeParse(rawHead);
   if (!candidate.success || !head.success || candidate.data.candidateId !== id || candidate.data.productionId !== address.productionId || candidate.data.stageId !== work.stageId || candidate.data.state !== state || head.data.candidateId !== id) fail("candidate is not current for this production and stage");
-  const patterns = loadStudioStageRegistry().byId[work.stageId].artifacts.patterns;
+  const registry = loadStudioStageRegistry();
+  const commission = await readStudioCommission(rt.db, address);
+  const stage = commission?.medium === "audio"
+    ? effectiveStageDefinition(registry, work.stageId, { medium: "audio", form: commission.form, story: commission.story }).definition
+    : registry.byId[work.stageId];
+  const patterns = stage.artifacts.patterns;
   const ids = candidate.data.documents.map((document) => document.artifactId);
   if (new Set(ids).size !== ids.length || ids.some((artifactId) => !patterns.some((pattern) => matches(artifactId, pattern)))) fail("candidate contains an artifact outside its stage");
   return candidate.data;
@@ -192,7 +200,13 @@ export function studioAgentGateNodes(
 /** The same production-scoped content is used for the prompt and for the authoring checks. */
 export async function loadAgentBaseDocuments(rt: StudioRuntime, address: StudioAddress, work: StudioAgentWorkRecord, binding?: StudioStageBindingSource): Promise<readonly StudioAgentBaseDocument[]> {
   const source = binding ?? await loadStageBindingSource(rt.db, address, rt.release);
-  if (binding !== undefined && work.bases.length > 0) await stageBindingFrom(rt.db, address, source, loadStudioStageRegistry().byId[work.stageId]);
+  if (binding !== undefined && work.bases.length > 0) {
+    const registry = loadStudioStageRegistry();
+    const commission = await readStudioCommission(rt.db, address);
+    const scope = commission?.medium === "audio" ? { medium: "audio" as const, form: commission.form, story: commission.story } : undefined;
+    const stage = scope === undefined ? registry.byId[work.stageId] : effectiveStageDefinition(registry, work.stageId, scope).definition;
+    await stageBindingFrom(rt.db, address, source, stage, scope);
+  }
   const documents: StudioAgentBaseDocument[] = [];
   const seen = new Set<string>();
   for (const base of work.bases) {
@@ -311,12 +325,15 @@ export async function assembleAgentContext(rt: StudioRuntime, address: StudioAdd
   const definition = (id: CreativeStation) => effectiveStageDefinition(registry, id, scope).definition;
   const stage = definition(work.stageId);
   const tasks = loadStudioAgentTasks();
-  const isRead = work.kind === "read" || (work.kind === "make" && tasks[work.stageId].make?.returns === "read");
+  const task = studioAgentTaskForMedium(tasks[work.stageId], scope.medium);
+  const revisionTask = studioAgentTaskForMedium(tasks[work.notesStageId ?? work.stageId], scope.medium);
+  const isRead = work.kind === "read" || (work.kind === "make" && task.make?.returns === "read");
   if (isRead && work.subject === null) fail("read has no bound subject");
-  const readTask = tasks[work.stageId].reads.find((read) => read.role === work.role);
+  const readTask = task.reads.find((read) => read.role === work.role);
   const mediaKind = work.kind === "read" ? readTask?.medium : undefined;
-  const targets = tasks[work.stageId].make?.targets ?? stage.artifacts.patterns;
+  const targets = task.make?.targets ?? stage.artifacts.patterns;
   const items: Item[] = [];
+  const reviewConsent: { refs: ArtifactRef[]; digests: string[] } = { refs: [], digests: [] };
   const add = (kind: string, id: string, value: Json, digest = studioDigest(value)) => { items.push({ kind, id, digest, value }); };
   const sourceDigests = new Map<string, string>();
   const addSource = (row: StudioEffectiveSource): void => {
@@ -346,7 +363,7 @@ export async function assembleAgentContext(rt: StudioRuntime, address: StudioAdd
   for (const target of targets) {
     // Media reads use bound renditions, not schemas from an unbuilt authoring task.
     if (isRead && mediaKind !== undefined && mediaKind !== "text") continue;
-    if (tasks[work.stageId].make?.returns !== "document" && (work.kind !== "revise" || tasks[work.notesStageId ?? work.stageId].revise?.returns !== "document")) continue;
+    if (task.make?.returns !== "document" && (work.kind !== "revise" || revisionTask.revise?.returns !== "document")) continue;
     const type = typeOfId(target);
     if (types.has(type)) continue;
     types.add(type);
@@ -399,12 +416,12 @@ export async function assembleAgentContext(rt: StudioRuntime, address: StudioAdd
       if (!matchesInput) continue;
       if (artifact.content === null) {
         if (!binding.artifacts.some((item) => item.artifactId === artifact.artifactId && item.revision === artifact.revision && item.digest === artifact.digest)) return { kind: "held", reason: "binding_unavailable", detail: STUDIO_AGENT_REVIEW_NOT_READY };
-        if (isRead && mediaKind !== undefined && mediaKind !== "text" && STUDIO_STAGE_MODULES[work.stageId].reviewSourceDeferred === true) {
+        if (isRead && mediaKind !== undefined && mediaKind !== "text" && studioStageModuleFor(work.stageId, scope.medium).reviewSourceDeferred === true) {
           add("input", artifact.artifactId, { revision: artifact.revision, content: null }, artifact.digest);
           continue;
         }
         if (!isRead) {
-          const module = STUDIO_STAGE_MODULES[work.stageId];
+          const module = studioStageModuleFor(work.stageId, scope.medium);
           if (module.makesFromMediaFacts !== true || module.agentContext === undefined) return { kind: "held", reason: "binding_unavailable", detail: STUDIO_AGENT_REVIEW_NOT_READY };
           needsMediaFacts = true;
           add("input", artifact.artifactId, { revision: artifact.revision, content: null }, artifact.digest);
@@ -504,7 +521,7 @@ export async function assembleAgentContext(rt: StudioRuntime, address: StudioAdd
     const identity = studioUnitOf(unit.id);
     if (identity !== null && allowedKinds.has(identity.kind)) units.set(unit.id, studioDigest(unit));
   }
-  if (work.kind === "revise" && tasks[work.notesStageId ?? work.stageId].revise?.returns === "generation_request") {
+  if (work.kind === "revise" && revisionTask.revise?.returns === "generation_request") {
     // Narration, Music and Sound effects remake one line, cue or scene: the request names it, so the material lists each.
     const audio = STUDIO_AUDIO_STAGES.find((stage) => stage === work.stageId);
     const listed = audio === undefined ? null : studioAudioUnitsOf(view.state, audio);
@@ -647,6 +664,14 @@ export async function assembleAgentContext(rt: StudioRuntime, address: StudioAdd
       if (!Number.isSafeInteger(review.version) || review.version < 1 || !/^rm_[a-f0-9]{40}$/.test(review.reviewMediaId) || !/^sha256:[a-f0-9]{64}$/.test(review.sourceDigest)) return { kind: "held", reason: "binding_unavailable", detail: STUDIO_AGENT_REVIEW_NOT_READY };
       const record = await currentReview(rt, address, need.stageId, review.version);
       if (!record || record.record.id !== review.reviewMediaId || record.record.sourceDigest !== review.sourceDigest || record.state.state !== "finished" || !record.state.outputs) return { kind: "held", reason: "binding_unavailable", detail: STUDIO_AGENT_REVIEW_NOT_READY };
+      if (scope.medium === "audio") {
+        if (!store) return held(STUDIO_AGENT_REVIEW_NOT_READY, review.version);
+        try {
+          const currentScope = studioAudioReviewSourceScope(await readStudioReviewSource(store, address, record.record));
+          reviewConsent.refs.push(...currentScope.refs);
+          reviewConsent.digests.push(...currentScope.digests);
+        } catch { return held(STUDIO_AGENT_REVIEW_NOT_READY, review.version); }
+      }
       const outputs = record.state.outputs;
       const loadedItems = await loadStudioReviewItems(rt.db, address, outputs);
       if (loadedItems) reviewItems.set(loadedItems.ref.digest, loadedItems);
@@ -742,7 +767,7 @@ export async function assembleAgentContext(rt: StudioRuntime, address: StudioAdd
   }
 
   await guardMedia();
-  const extra = await STUDIO_STAGE_MODULES[work.stageId].agentContext?.(rt, address, work);
+  const extra = await studioStageModuleFor(work.stageId, scope.medium).agentContext?.(rt, address, work);
   if (needsMediaFacts && (extra === null || extra === undefined)) return { kind: "held", reason: "binding_unavailable", detail: STUDIO_AGENT_REVIEW_NOT_READY };
   if (extra !== null && extra !== undefined) add("input", extra.kind, materialValue(extra.value));
   if (isRead && !items.some((item) => isStudioAgentReadMaterialKind(item.kind))) fail("read subject material is unavailable");
@@ -752,8 +777,25 @@ export async function assembleAgentContext(rt: StudioRuntime, address: StudioAdd
   const bytes = Buffer.byteLength(text, "utf8");
   if (bytes > MAX_TEXT) return { kind: "held", reason: "context_too_large", detail: `The required context is ${bytes} bytes; the limit is ${MAX_TEXT}.` };
   const currentFence = await readStageSourceFence(rt.db, address, source.source.series?.id ?? null);
+  const consentSnapshot = await captureStudioAudioConsent(rt.db, address);
+  const candidates: ArtifactRef[] = [
+    ...work.bases,
+    ...[...usedDocuments.values()].map((artifact) => ({ artifactId: artifact.artifactId, revision: artifact.revision, digest: artifact.digest })),
+    ...inputMedia.map((entry) => entry.ref), ...gateMedia.map((entry) => entry.ref),
+  ];
+  const refs = await Promise.all(candidates.map(async (ref) => {
+    const record = await rt.db.get<{ readonly digest: string }>(studioArtifactRevisionPath(address.accountId, address.productionId, ref.artifactId, ref.revision));
+    return record !== null ? { ...ref, digest: record.digest }
+      : ref.artifactId.startsWith("recording/") || ref.artifactId.startsWith("transcript/") ? ref : null;
+  }));
+  const consent: StudioAgentConsentFence = { snapshot: consentSnapshot, scope: {
+    refs: [...refs.filter((ref): ref is ArtifactRef => ref !== null), ...reviewConsent.refs], digests: reviewConsent.digests,
+  } };
+  if (!(await rt.db.transaction((tx) => studioAudioReviewConsent(tx, address, new Date((rt.clock ?? Date.now)()).toISOString(), consent.snapshot, consent.scope))).covered) {
+    return { kind: "held", reason: "binding_unavailable", detail: STUDIO_AGENT_REVIEW_NOT_READY };
+  }
   if (studioDigest(currentFence) !== studioDigest(source.source)) throw new StateConflict("binding_moved");
-  return { kind: "ready", context, parts: [{ kind: "text", text }, ...mediaParts], evidence, items: reviewItems, sourceFence: source.source };
+  return { kind: "ready", context, parts: [{ kind: "text", text }, ...mediaParts], evidence, items: reviewItems, sourceFence: source.source, consent };
 }
 
 function itemWords(item: StudioAgentContext["items"][number]): string {

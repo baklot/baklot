@@ -779,6 +779,33 @@
     },
     {
       "tool": "ffmpeg",
+      "id": "review-audio-concat",
+      "argv": ["ffmpeg", "-nostdin", "-y", "-v", "error", "-xerror", "-filter_complex_threads", "1", "-i", { "param": "input" }, "-filter_complex", { "param": "graph" }, "-map", "[out]", "-vn", "-c:a", "pcm_s16le", "-ar", "48000", "-ac", "2", "-f", "wav", "-flush_packets", "1", "-fs", { "param": "limit" }, { "param": "output" }],
+      "params": {
+        "input": { "kind": "input", "pattern": "^part-%d\\.audio$", "min": null, "max": null },
+        "graph": { "kind": "filter", "pattern": ".+", "min": null, "max": null },
+        "limit": { "kind": "number", "pattern": "^[1-9][0-9]*$", "min": 1, "max": 2147483648 },
+        "output": { "kind": "output", "pattern": null, "min": null, "max": null }
+      },
+      "does": "Normalizes and concatenates ordered sound parts.",
+      "timeoutMs": 1800000
+    },
+    {
+      "tool": "ffmpeg",
+      "id": "review-audio-window",
+      "argv": ["ffmpeg", "-nostdin", "-y", "-v", "error", "-xerror", "-ss", { "param": "start" }, "-t", { "param": "duration" }, "-i", { "param": "input" }, "-map", "0:a:0", "-vn", "-c:a", "aac", "-b:a", "128k", "-ar", "48000", "-ac", "2", "-movflags", "+faststart", "-f", "mp4", "-flush_packets", "1", "-fs", { "param": "limit" }, { "param": "output" }],
+      "params": {
+        "start": { "kind": "time", "pattern": "^[0-9]+\\.[0-9]{6}$", "min": null, "max": null },
+        "duration": { "kind": "time", "pattern": "^[0-9]+\\.[0-9]{6}$", "min": null, "max": null },
+        "input": { "kind": "input", "pattern": null, "min": null, "max": null },
+        "limit": { "kind": "number", "pattern": "^[1-9][0-9]*$", "min": 1, "max": 2147483648 },
+        "output": { "kind": "output", "pattern": null, "min": null, "max": null }
+      },
+      "does": "Cuts a sound review window.",
+      "timeoutMs": 1800000
+    },
+    {
+      "tool": "ffmpeg",
       "id": "review-preview",
       "argv": [
         "ffmpeg",

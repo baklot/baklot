@@ -14,7 +14,8 @@ import { assertStateMutationBudget, StateValueIntegrityError } from "../state-va
 import { isStudioMediaAnchor, studioAnchorShot, StudioAnchorRefused, validateStudioAnchor, type StudioAnchorTargets } from "./anchors.ts";
 import { assertStudioAccessCurrent, type StudioAccess } from "./access.ts";
 import { readStudioArtifact, studioArtifactFence, StudioArtifactRefused } from "./artifact-store.ts";
-import { readStudioCommission } from "./commission-store.ts";
+import { productionMedium, readStudioCommission } from "./commission-store.ts";
+import { prepareStudioListeningAcceptance } from "./audio/acceptance-order.ts";
 import { studioDigest, type StudioArtifactSnapshot, type StudioAssertionVerifier, type StudioPerson, type StudioRuntime } from "./contract.ts";
 import { iso, nowOf, readStudioHead, type StudioAddress, type StudioReader } from "./controller-core.ts";
 import { readStudioProductionView, type StudioProductionView } from "./controller.ts";
@@ -261,7 +262,7 @@ export function noteStates(records: readonly StudioStageNoteRecord[], sends: rea
 export async function readStageNoteSends(reader: StudioReader, address: StudioAddress, stageId: StageId, calls?: readonly StageCall[], scope?: StudioStageScope): Promise<readonly StudioNoteSend[]> {
  const sends: StudioNoteSend[] = (calls ?? await readStageCalls(reader, address, stageId)).filter((call) => call.call === "send_back").map((call) => ({ kind: "stage_call", callId: call.id, noteIds: call.noteIds, at: call.createdAt }));
  const commission = scope === undefined ? await readStudioCommission(reader, address) : null;
- const actualScope = scope ?? { medium: commission?.medium ?? "picture", form: commission?.form ?? null, story: commission?.story ?? null };
+ const actualScope = scope ?? { medium: commission?.medium ?? await productionMedium(reader, address), form: commission?.form ?? null, story: commission?.story ?? null };
  const stage = effectiveStageDefinition(loadStudioStageRegistry(), stageId, actualScope).definition;
  if (stage.decision !== null) {
   const review = await loadStudioReviewState(reader, address);
@@ -505,7 +506,7 @@ async function checkView(reader: StudioReader, address: StudioAddress, person: S
  validStage(view.stageId);
  if (clientViewDigest !== view.viewDigest) refuse("view_changed", "the stage changed while it was being read");
  const commission = await readStudioCommission(reader, address);
- const scope = { medium: commission?.medium ?? "picture", form: commission?.form ?? null, story: commission?.story ?? null } as const;
+ const scope = { medium: commission?.medium ?? await productionMedium(reader, address), form: commission?.form ?? null, story: commission?.story ?? null } as const;
  const stage = effectiveStageDefinition(loadStudioStageRegistry(), view.stageId, scope).definition;
  // An import's stages are never decisions, whatever the registry says of the stage in a studio production.
  if (view.imported !== true && ((stage.decision === null && view.decisionStage) || (stage.decision !== null && stage.decision.applies === "always" && !view.decisionStage))) throw new StateValueIntegrityError("stage decision status disagrees with the registry");
@@ -610,9 +611,12 @@ async function recordCall(rt: StudioRuntime, address: StudioAddress, input: Stag
   const study = imported ? null : studioStudyForCall({ stageId: input.view.stageId, call: input.call, callId });
   const studyWrite = study === null ? null : await prepareStudioStudyRequest(tx, address, { ...study, authorizedEpoch: workFence.epoch });
   const budget = input.ceilingMicros === undefined || input.ceilingMicros === null ? null : newStudioCallBudget(address, studioCallBudgetId("stage_call", callId), input.ceilingMicros === "unbounded" ? null : input.ceilingMicros);
-  assertStateMutationBudget([head, checked.value, ...(journal?.mutationDocuments() ?? []), ...(studyWrite?.documents ?? []), ...(budget === null ? [] : [budget.value])]);
+  const listening = !imported && input.call === "accept" && (input.view.stageId === "pages" || input.view.stageId === "bridges")
+   ? await prepareStudioListeningAcceptance(tx, address, { kind: "stage_call", stageId: input.view.stageId, id: callId, budgetId: budget?.value.budgetId ?? null }) : null;
+  assertStateMutationBudget([head, checked.value, ...(journal?.mutationDocuments() ?? []), ...(studyWrite?.documents ?? []), ...(budget === null ? [] : [budget.value]), ...(listening === null ? [] : [listening.value])]);
   tx.create(studioStageCallPath(address, input.view.stageId, callId), checked.value);
   if (budget !== null) tx.create(budget.path, budget.value);
+  if (listening !== null) tx.set(listening.path, listening.value);
   tx.set(studioStageCallsHeadPath(address, input.view.stageId), head);
   journal?.write();
   studyWrite?.write(tx);

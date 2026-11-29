@@ -1,6 +1,7 @@
 import { createHash, type KeyLike } from "node:crypto";
 import type { ProductionPlanShotV3, ProductionPlanV3 } from "../../../../core/src/production-plan-v3.ts";
-import type { ArtifactRef, ArtifactType, AspectRatio, AudioMode, ControlMedium, CreativeStation, EngineGate, EngineStation, HumanStage, ModelCapability, OperationClass, Principal, UnitKind } from "../../../../core/src/studio/common.ts";
+import type { ProductionPlanAudioV1 } from "../../../../core/src/production-plan-audio-v1.ts";
+import type { ArtifactRef, ArtifactType, AspectRatio, AudioMode, ControlMedium, CreativeStation, EngineGate, EngineStation, HumanStage, ModelCapability, OperationClass, Principal, StudioMedium, UnitKind } from "../../../../core/src/studio/common.ts";
 import type { StudioPolicySnapshot } from "../../../../core/src/studio/policy.ts";
 import type { StudioGateRelease } from "../../../../core/src/studio/gate-release.ts";
 import type { StudioDeliveryRuntime } from "./delivery-ports.ts";
@@ -101,7 +102,7 @@ export type StudioGateOutcome = {
   /** The instrument checks behind the result, shown on screen and stored in the action result (L50). Absent when no instrument ran. */
   readonly checks?: readonly StudioInstrumentCheck[];
   /** The instruments the graph does not require for this production's form, each listed and never counted as passed (L84). */
-  readonly notRequired?: readonly { readonly instrument: string; readonly form: string }[];
+  readonly notRequired?: readonly { readonly instrument: string; readonly form: string; readonly medium?: StudioMedium }[];
   /** Who made the assessment when it is not an instrument: a connected agent on behalf of an account (L87). */
   readonly actor?: Principal;
 };
@@ -222,6 +223,11 @@ export type StudioPlanResolution =
   | { readonly ok: true; readonly digest: string; readonly plan: ProductionPlanV3 }
   | { readonly ok: false; readonly failures: readonly StudioCompileFailure[] };
 
+/** The compiled audio plan of a sound-only production, or every reason it does not compile. */
+export type StudioAudioPlanResolution =
+  | { readonly ok: true; readonly digest: string; readonly plan: ProductionPlanAudioV1 }
+  | { readonly ok: false; readonly failures: readonly StudioCompileFailure[] };
+
 /**
  * Everything a binding reads, resolved against current revisions. Keys: the artifact id for `artifacts`; the shot id
  * for `shotContracts`.
@@ -233,6 +239,10 @@ export interface StudioBindingState {
   /** The gate release the process runs (L20). Null when the process supplies none; then no gate binds. */
   readonly release: StudioGateRelease | null;
   readonly plan: StudioPlanResolution;
+  /** `picture` when absent: a production without a commission, and every fixture written before the audio factory. */
+  readonly medium?: StudioMedium;
+  /** The audio plan of a sound-only production; null for picture. Absent only in fixtures written before the audio factory. */
+  readonly audioPlan?: StudioAudioPlanResolution | null;
   readonly shotContracts: ReadonlyMap<string, StudioCompiledShotContract | { readonly unavailable: string }>;
   /** The qualified selectors (`@approved`, `@accepted`, `@locked`) resolved per unit. Absent: every qualifier is unavailable. */
   readonly qualified?: StudioQualifiedTable;
@@ -467,6 +477,18 @@ export interface StudioStudyAuthorization {
     readonly series: { readonly id: string; readonly index: string } | null;
   };
 }
+/** The exact approvals and artifact bindings authorizing a sound-only listening rough source. */
+export interface StudioListeningRoughAuthorization {
+  readonly greenlightDecisionId: string;
+  readonly stages: readonly {
+    readonly id: "pages" | "bridges";
+    readonly callId: string;
+    readonly bindingDigest: string;
+    readonly headDigest: string;
+    readonly artifacts: readonly ArtifactRef[];
+  }[];
+}
+
 
 /** The reviewed release's named study: the request, and the job identity it authorizes. */
 export interface StudioStudySource {
@@ -500,6 +522,7 @@ export interface StudioMediaActionPayload {
   readonly studyAuthorization?: StudioStudyAuthorization;
   /** A paid animatic source: admission holds it unless the board's greenlight stands. Not part of the action's identity. */
   readonly requiresGreenlight?: true;
+  readonly listeningAuthorization?: StudioListeningRoughAuthorization;
   /** A narration line's speaker and the terms it is made under: asked of the rights ledger at admission. */
   readonly voiceRights?: { readonly speakerId: string; readonly commercial: boolean; readonly lineId: string; readonly shotId?: string };
   /** Paid production audio: admitted only under a call or decision budget with a finite confirmed ceiling. */
@@ -701,6 +724,34 @@ export const STUDIO_COMPILED_CONTRACT_TYPES: readonly ArtifactType[] = [
 
 /** The document types the compile cannot run without (L9). Every other compiled type is optional. */
 export const STUDIO_REQUIRED_COMPILE_TYPES: readonly ArtifactType[] = ["brief", "constraints", "cast", "canon"];
+
+/** The document types the compile reads for the audio plan (L-IJ 4.5), in no particular order. */
+export const STUDIO_AUDIO_COMPILED_CONTRACT_TYPES: readonly ArtifactType[] = [
+  "brief",
+  "cast",
+  "constraints",
+  "deliverables",
+  "canon",
+  "references",
+  "beats",
+  "script",
+  "voice-direction",
+  "claims",
+  "recording-plan",
+];
+
+/** The document types the audio compile cannot run without. */
+export const STUDIO_AUDIO_REQUIRED_COMPILE_TYPES: readonly ArtifactType[] = ["brief", "constraints", "cast", "canon", "script", "voice-direction", "recording-plan"];
+
+/**
+ * The produce units a production runs, in order. Picture: one unit per plan shot, then audio and cut. Sound: audio and cut,
+ * never a shot (L-IJ 3.3, 4.4). A picture plan that does not compile has no shot units.
+ */
+export function studioProduceRefs(state: StudioBindingState): readonly StudioUnitRef[] {
+  if ((state.medium ?? "picture") === "audio") return [AUDIO_UNIT, CUT_UNIT];
+  const shots = state.plan.ok ? state.plan.plan.shots.map((shot) => shotUnit(shot.id)) : [];
+  return [...shots, AUDIO_UNIT, CUT_UNIT];
+}
 
 /** The pointers a compiled shot contract inherits from other documents (L5). */
 export const SHOT_CONTRACT_INHERITS: Readonly<Partial<Record<ArtifactType, readonly string[]>>> = {

@@ -39,7 +39,7 @@ describe("tool and technique registries", () => {
   test("loads the shipped records once and keeps unbuilt instruments pending", () => {
     expect(loadStudioToolRegistry()).toBe(tools);
     expect(loadStudioTechniqueRegistry()).toBe(loadStudioTechniqueRegistry());
-    for (const id of ["mechanical-fix", "edit-by-note", "turntable", "stage-real-product", "composite-real-product", "place-the-mark", "sketch-each-shot"]) {
+    for (const id of ["mechanical-fix", "edit-by-note", "turntable", "stage-real-product", "composite-real-product", "place-the-mark", "assemble-listening-rough", "sketch-each-shot"]) {
       expect(Object.hasOwn(loadStudioTechniqueRegistry().byId, id)).toBe(true);
     }
     const sketch = loadStudioTechniqueRegistry().byId["sketch-each-shot"]!;
@@ -88,8 +88,8 @@ describe("tool and technique registries", () => {
       writeFileSync(join(dir, "tools/imagemagick.json"), JSON.stringify(tools.byId.imagemagick));
       const original = tools.commandsById["imagemagick/shared-mark-raster"]!;
       const save = (command: typeof original) => writeFileSync(join(dir, "tool-commands/lane-one.json"), JSON.stringify({ schemaVersion: 1, lane: "lane-one", commands: [command] }));
-      // The shipped command sets contain 79 existing commands and 8 delivery commands.
-      expect(tools.commands).toHaveLength(87);
+      // The fixed command registry includes editorial, assembly, production, sound review, and delivery commands.
+      expect(tools.commands).toHaveLength(89);
       save(original);
       expect(readStudioToolRegistry(dir).commands).toHaveLength(1);
       const noPattern = structuredClone(original);

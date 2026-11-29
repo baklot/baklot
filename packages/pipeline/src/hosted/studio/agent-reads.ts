@@ -87,7 +87,7 @@ export async function completeAgentRead(rt: StudioRuntime, address: StudioAddres
   const prepared = await prepareAgentCompletion(rt, address, input);
   const { work } = prepared;
   const retained = studioReleaseScope(work, input.lease.workEpoch ?? null) !== null;
-  const checked = validateAgentRead(work, input.output.read, work.context!);
+  const checked = validateAgentRead(work, input.output.read, work.context!, (await readStudioCommission(rt.db, address))?.medium ?? "picture");
   if (!checked.valid) throw new StateConflict(`invalid agent read: ${checked.failures.map((failure) => `${failure.field}: ${failure.reason}`).join("; ")}`);
   if (!work.subject) throw new StateConflict("read has no subject");
   const gate = work.subject.kind === "gate" ? gateActionLease(await rt.db.get<Action>(hostedActionPath(address.accountId, work.subject.actionId)), address, work, input) : null;

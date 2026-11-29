@@ -359,6 +359,7 @@ async function runEditorial(stack: LaneStack): Promise<StudioLaneResult> {
       throw new Error(`First cut inputs are not accepted: ${JSON.stringify({ inputs: inputs.inputs, audio: audio.map(({ stage, view }) => ({ stage, status: view.status, call: view.call })) })}`);
     }
     const runtime = studioRuntimeOf(stack.local.deps);
+    console.log("l-edit proof: advancing first cut");
     await withArtifactScope({ untilMs: Date.now() + WAIT_MS }, () => advanceEditorial(runtime, address));
     leg("assistant-probe-and-first-cut-work");
     const work = await readWork(client, seed.productionId, "cut", "make");
@@ -382,6 +383,7 @@ async function runEditorial(stack: LaneStack): Promise<StudioLaneResult> {
       return { frequency: EDITORIAL_TONE_HZ[id], fromMs, toMs: fromMs + Math.round(placement.durationInFrames * 1000 / cut.timeline.fps), text: line.text };
     }));
     const submitted = await submitDocuments(client, work, [{ artifactId: "timeline", value: cut.timeline }, { artifactId: "sound-edit", value: cut.sound }]);
+    console.log("l-edit proof: waiting for first cut candidate");
     requireThat(submitted.result === "candidate", `First cut was refused: ${JSON.stringify(submitted)}`);
     const ready = await waitStage(page, root, "cut", (view) => view.candidate !== null && view.candidate !== undefined && view.call.kind === "decide" && view.call.accept.enabled);
     leg("submit-and-render-cut-v1");
@@ -401,6 +403,7 @@ async function runEditorial(stack: LaneStack): Promise<StudioLaneResult> {
     requireThat(ffmpeg.status === 0 && version, "the host ffmpeg version is unavailable");
     lines.push(`render: probe, cut and review copy through declared commands; ffmpeg ${version}`);
     await completeRead(client, seed.productionId, "cut");
+    console.log("l-edit proof: accepting first cut");
     await requireCutLockWaiting(page, root, "First cut");
     await callStage(page, stack.local.origin, seed.productionId, root, "cut", "accept");
     await requireCutLockWaiting(page, root, "Continuity and Sound edit");
@@ -415,6 +418,7 @@ async function runEditorial(stack: LaneStack): Promise<StudioLaneResult> {
     requireThat(continuityRead, "the queued continuity read is missing");
     if (continuityRead.subject?.kind === "gate") requireThat(studioWorkBilledTo(continuityRead, budgetId), "the continuity gate read does not use the accepted call's budget");
     await completeRead(client, seed.productionId, "continuity");
+    console.log("l-edit proof: finishing continuity and sound reads");
     await completeRead(client, seed.productionId, "sound-edit");
     leg("v1-reads");
     const continuity = await stageJson<StudioStageView>(page, `${root}/stages/continuity`);
@@ -450,6 +454,7 @@ async function runEditorial(stack: LaneStack): Promise<StudioLaneResult> {
     requireThat(studioDigest((repeatedView.run?.evidence ?? []).filter((item) => item.unitId === "cut" && item.gate === "cut_lock" && item.authority === "instrument").map((item) => item.evidenceId).sort())
       === studioDigest(cutEvidenceIds), "repeated advance changed cut evidence");
     lines.push("legacy picture policy upgraded once with cut-lock and assembly gates");
+    console.log("l-edit proof: cut inputs accepted");
     lines.push("first cut accepted; continuity and sound edit read version 1; scene change at 2 joins");
     leg("v1-accept-and-cut-gate");
 
@@ -466,6 +471,7 @@ async function runEditorial(stack: LaneStack): Promise<StudioLaneResult> {
     requireThat(pin.status() === 200 && typeof pinBody.noteId === "string", `the note was refused: ${JSON.stringify(pinBody)}`);
     await page.locator(".stage-notes li.note").filter({ hasText: "Change this moment on SH002." }).waitFor({ timeout: WAIT_MS });
     await callStage(page, stack.local.origin, seed.productionId, root, "cut-review", "send-back");
+    console.log("l-edit proof: reviewing revised cut");
     lines.push(`cut review: note pinned to SH002 at 00:00:02:00; sent back with passkey ${credential}`);
     const revise = await readWork(client, seed.productionId, "cut", "revise");
     const answer = [{ noteId: pinBody.noteId, body: "Changed the noted picture." }];
@@ -497,6 +503,7 @@ async function runEditorial(stack: LaneStack): Promise<StudioLaneResult> {
     lines.push("version 2 waits at First cut; Addressed in version 2; What changed: 1 picture clip and 0 sound clips");
     lines.push("negative control: a submission answering the note without a change at its pin was refused unchanged_at_note; no answer was recorded");
     lines.push("compare: version 1 and version 2 differ at frame 60; frame kept");
+    console.log("l-edit proof: accepting revised cut");
     await callStage(page, stack.local.origin, seed.productionId, root, "cut", "accept");
     const continuity2 = await pricedContinuityRead(stack, client, address, 2);
     await completeRead(client, seed.productionId, "continuity", continuity2);
@@ -519,6 +526,7 @@ async function runEditorial(stack: LaneStack): Promise<StudioLaneResult> {
     requireThat(executor.choice === "assistant", "the proof assistant was not the selected executor");
     await chooseExecutor(page, "studio", executor.revision);
     await callStage(page, stack.local.origin, seed.productionId, root, "cut-review", "accept");
+    console.log("l-edit proof: confirming finishing prices");
     await waitStage(page, root, "mix", (view) => JSON.stringify(view).includes("Choose how loud the film plays first."));
     lines.push("picture locked on version 2; Mix waits: Choose how loud the film plays first.");
     leg("lock-picture");
@@ -647,6 +655,7 @@ async function runEditorial(stack: LaneStack): Promise<StudioLaneResult> {
       requireThat(titleResult.result === "candidate", `titles were refused: ${JSON.stringify(titleResult)}`);
     }
     await callStage(page, stack.local.origin, seed.productionId, root, "mix", "accept");
+    console.log("l-edit proof: assembling final checks");
     if (!drawtext) {
       const captionArtifact = await readStudioArtifact(stack.local.deps.db, { ...address, artifactId: "captions" });
       const captionDocument = validateCaptions(captionArtifact?.content);

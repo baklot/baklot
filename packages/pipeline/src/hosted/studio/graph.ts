@@ -41,14 +41,20 @@ import type { WorkflowBinding } from "../workflow-graph.ts";
 
 const GRAPH: StudioDependencyGraph = STUDIO_DEPENDENCY_GRAPH;
 
-/** Productions without the audio factory use picture. E1c supplies the commission's medium here. */
-function studioProductionMedium(_state: StudioBindingState): StudioMedium {
- return "picture";
+/** The production's medium: the commission's, read into the binding state. A state with none is a picture production. */
+function studioProductionMedium(state: StudioBindingState): StudioMedium {
+ return state.medium ?? "picture";
 }
 
 /** Evidence applicable to the production's medium; an absent restriction applies to both. */
 export function studioEvidenceNodes(state: StudioBindingState, medium: StudioMedium = studioProductionMedium(state)): readonly StudioEvidenceNode[] {
  return GRAPH.evidence.filter((node) => node.requiredForMedium === undefined || node.requiredForMedium.includes(medium));
+}
+
+/** The evidence the production's medium does not require: picture-only nodes for a sound-only production, listed and never counted as passed. */
+export function studioMediumExcludedNodes(state: StudioBindingState, medium: StudioMedium = studioProductionMedium(state)): readonly StudioEvidenceNode[] {
+ if (medium === "picture") return [];
+ return GRAPH.evidence.filter((node) => node.requiredForMedium !== undefined && !node.requiredForMedium.includes(medium));
 }
 
 type Params = Readonly<Record<string, string>>;
@@ -437,6 +443,10 @@ export function studioEntrySnapshot(state: StudioBindingState, entry: { readonly
 function resolveArtifactSelector(state: StudioBindingState, parsed: StudioSelector, params: Params, text: string): Outcome {
  if (artifactTypeNode(parsed.type) === undefined) return unavailable(`${parsed.type} is not an artifact type`);
  if (parsed.type === "production-plan") {
+  if (studioProductionMedium(state) === "audio") {
+   if (!state.audioPlan?.ok) return unavailable(planUnavailable(state.audioPlan?.failures ?? []));
+   return { selector: text, entries: [{ id: "production-plan", digest: state.audioPlan.digest }] };
+  }
   if (!state.plan.ok) return unavailable(planUnavailable(state.plan.failures));
   return { selector: text, entries: [{ id: "production-plan", digest: state.plan.digest }] };
  }
@@ -615,12 +625,17 @@ export function studioGateBinding(state: StudioBindingState, unit: StudioUnitRef
  const station = UNIT_KIND_STATION[unit.kind];
  const record = state.policy.gates.find((item) => item.station === station && item.unitKind === unit.kind && item.gate === gate);
  if (record === undefined) return { ok: false, reasons: [`no policy record for ${station} ${unit.kind} ${gate}`] };
+ // Sound's greenlight is the plan decision. The shared evidence node also binds the picture board, which must not
+ // enter the sound gate's currency: the recorded plan decision and the displayed decision then disagree.
+ const audioGreenlight = studioProductionMedium(state) === "audio" && unit.kind === "intent" && gate === "greenlight";
+ const audioDecision = audioGreenlight ? GRAPH.decisions.find((item) => item.stage === "plan" && item.subject === "production" && item.gate === gate) : undefined;
+ if (audioGreenlight && audioDecision === undefined) return { ok: false, reasons: ["no plan decision node for the audio greenlight"] };
 
  const reasons = new Set<string>();
  const inputs = new Map<string, StudioResolution>();
  const firstResolutions: StudioResolution[] = [];
  for (const node of nodes) {
-  const binds = node.inputs.filter((input) => input.edge === "binds").map((input) => input.selector);
+  const binds = (audioDecision !== undefined && node.authority === "human" ? audioDecision.inputs : node.inputs).filter((input) => input.edge === "binds").map((input) => input.selector);
   const first = binds[0];
   if (first === undefined) {
    reasons.add(`${node.instrument} declares no binds input`);
@@ -704,6 +719,7 @@ export function studioArtifactInputDigest(
  const reasons: string[] = [];
  const resolutions: StudioResolution[] = [];
  for (const input of found.node.inputs) {
+  if (input.requiredForMedium !== undefined && !input.requiredForMedium.includes(studioProductionMedium(state))) continue;
   const outcome = resolveStudioSelector(state, input.selector, found.params);
   if ("unavailable" in outcome) reasons.push(`${substitute(input.selector, found.params)}: ${outcome.unavailable}`);
   else resolutions.push(outcome);
@@ -746,7 +762,7 @@ export function studioArtifactCurrency(
  if (found === undefined) {
   return { artifactId, current: false, recorded, recomputed: null, reasons: [`no artifact type matches ${artifactId}`] };
  }
- if (found.node.inputs.length === 0) {
+ if (!found.node.inputs.some((input) => input.requiredForMedium === undefined || input.requiredForMedium.includes(studioProductionMedium(state)))) {
   return { artifactId, current: false, recorded, recomputed: null, reasons: ["the type has no graph inputs, so currency is not reported"] };
  }
  const computed = studioArtifactInputDigest(state, artifactId);

@@ -38,6 +38,7 @@ import { isStudioChecks, isStudioLibrary, STUDIO_LIBRARY_PRODUCTION_ID } from ".
 import { STUDIO_CONFIRMED_PRICE_REQUIRED, StudioCallBudgetExceeded, studioCallBudgetRoom } from "./call-budget.ts";
 import { readStudioAssetRightsHold, readStudioRightsHold, readStudioSpeakerRightsHold, studioClassExercisesRights, type StudioSpeakerVoiceUse } from "./production-rights.ts";
 import { readStudioAssetGenerationRequest } from "./asset-generation-request.ts";
+import { readStudioCommission } from "./commission-store.ts";
 import { StudioRightsHeld, studioRightsHoldDetail } from "./rights-ledger.ts";
 
 /** The studio state an admission reads: the binding state with its qualified table, the run and the reviews. */
@@ -196,7 +197,8 @@ export async function loadStudioAdmissionFacts(db: StateDatabase, address: Studi
   }
  }
  const budgets = new BudgetRepository(db, address.accountId);
- const stationId = library || checks ? null : owningStation(operationClass, requestingStation ?? undefined);
+ const medium = library || checks ? undefined : (await readStudioCommission(db, address))?.medium;
+ const stationId = library || checks ? null : owningStation(operationClass, requestingStation ?? undefined, medium);
 const productionBudget = library ? null : await budgets.getProductionBudget(address.productionId);
  const stationBudget = stationId === null ? null : await budgets.getStationBudget(address.productionId, stationId);
  return {

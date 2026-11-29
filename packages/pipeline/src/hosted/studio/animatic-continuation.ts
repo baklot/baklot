@@ -1,4 +1,5 @@
 import { StudioAnimaticRefused } from "./animatic.ts";
+import { advanceStudioListeningScreening } from "./audio/continuation.ts";
 import { animaticSpendStillAuthorized } from "./animatic-greenlight.ts";
 import { advanceStudioAnimatic, studioAnimaticCurrent, type StudioAnimaticProgress } from "./animatic-make.ts";
 import { studioAnimaticWorkPath } from "./animatic-record.ts";
@@ -77,7 +78,12 @@ export async function resumeStudioAnimatic(rt: StudioRuntime, address: StudioAdd
  */
 export async function kickStudioAnimatic(rt: StudioRuntime, address: StudioAddress, log: (line: string) => void = console.log): Promise<void> {
   try {
-    if (!studioAnimaticCurrent(await loadStudioBindingState(rt.db, address, rt.release ?? STUDIO_GATE_RELEASE))) return;
+    const state = await loadStudioBindingState(rt.db, address, rt.release ?? STUDIO_GATE_RELEASE);
+    if (state.medium === "audio") {
+      await advanceStudioListeningScreening(rt, address);
+      return;
+    }
+    if (!studioAnimaticCurrent(state)) return;
     await advanceStudioAnimaticAfterAct(rt, address);
   } catch (error) { if (!(error instanceof StudioWorkStopped)) log(`studio animatic advance failed: ${address.productionId}`); }
 }
