@@ -48,7 +48,8 @@ test("a candidate's recorded input digest equals the digest of the audio product
       const recorded = bound.find((write) => write.artifactId === artifactId)!.inputDigest;
       const current = studioArtifactInputDigest(after, artifactId);
       expect(current.ok).toBe(true);
-      expect(recorded).toBe(current.ok ? current.digest : null);
+      const landed: string | null = current.ok ? current.digest : null;
+      expect(recorded === undefined ? null : recorded).toEqual(landed);
       expect(studioArtifactCurrency(after, artifactId).current).toBe(true);
     }
   } finally { await w.close(); }

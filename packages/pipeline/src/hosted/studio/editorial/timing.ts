@@ -9,7 +9,8 @@ import { arrangeEditorialTiming, type StudioTimingSheet } from "../techniques/ti
 export type { StudioTimingSheet } from "../techniques/time-cut-to-narration.ts";
 
 /** The rate a sound-only cut is edited at: its timeline has no picture to set one, and frames only index its spans. */
-export const STUDIO_AUDIO_CUT_FPS = 30;
+export { STUDIO_AUDIO_CUT_FPS } from "../audio/relations.ts";
+import { STUDIO_AUDIO_CUT_FPS } from "../audio/relations.ts";
 
 /** The frame geometry the editorial path cuts to. A sound-only production has a rate and no picture size. */
 export interface EditorialPlanFacts {
