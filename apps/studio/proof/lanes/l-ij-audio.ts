@@ -1,5 +1,6 @@
 import type { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { mkdir } from "node:fs/promises";
+import { STUDIO_LOUDNESS_STANDARDS } from "../../../../packages/core/src/studio/loudness-standards.ts";
 import { advanceEditorial } from "../../../../packages/pipeline/src/hosted/studio/editorial/advance.ts";
 import { loopbackFetch } from "../../test/agent-support.ts";
 import { connectProofAgent, listProductionWork, openProofMcp } from "../agent.ts";
@@ -11,7 +12,6 @@ import { hostedActionPath, type Action } from "../../../../packages/pipeline/src
 import { validateProductionPlanAudioV1 } from "../../../../packages/core/src/production-plan-audio-v1.ts";
 import { readStudioArtifact, writeStudioArtifact } from "../../../../packages/pipeline/src/hosted/studio/artifact-store.ts";
 import { readStudioAnimaticEvidence } from "../../../../packages/pipeline/src/hosted/studio/animatic-record.ts";
-import { studioGateBinding } from "../../../../packages/pipeline/src/hosted/studio/graph.ts";
 import { readStudioProductionView, loadStudioBindingState, recompileStudioPlan } from "../../../../packages/pipeline/src/hosted/studio/controller.ts";
 import { loadStudioRun, outstandingStudioActions, readStudioHead } from "../../../../packages/pipeline/src/hosted/studio/controller-core.ts";
 import { advanceStudio } from "../../../../packages/pipeline/src/hosted/studio/loop.ts";
@@ -540,19 +540,65 @@ async function runAudio(stack: LaneStack): Promise<readonly string[]> {
       if (i % 4 === 0) await withArtifactScope({ untilMs: Date.now() + 120_000 }, () => advanceEditorial(rt, address));
       await Bun.sleep(250);
     }
-    { const pv = await readStudioProductionView(db, address, STUDIO_GATE_RELEASE); const b = studioGateBinding(pv.state, { kind: "cut", id: "cut", params: {} }, "cut_lock"); console.error("DBG bind " + JSON.stringify(b.ok ? "ok" : b.reasons));
-      for (const un of pv.evaluation?.graph.stations.flatMap((st) => st.units) ?? []) console.error(`DBG ${un.id} ${un.status} ${un.reason ?? ""} :: ` + un.gates.map((g) => `${g.id}=${g.status}(${g.reason})`).join(" | "));
-      console.error("DBG evidence " + JSON.stringify((pv.run?.evidence ?? []).filter((e) => e.unitId === "cut").map((e) => [e.gate, e.authority, e.result])));
-      console.error("DBG artifacts " + [...pv.state.artifacts.keys()].filter((k) => /edit|cut|timeline|sound-edit/.test(k)).join(",")); }
     await clickCall("cut-review", true);
     lines.push("edit locked: Cut review accepted with a passkey");
-    for (const id of ["mix", "titles-captions", "qc"]) {
-      const view = await waitStage(page, root, id, () => true);
-      console.error(`TAIL ${id} ${JSON.stringify({ status: view.status, call: view.call, made: view.made.kind })}`);
+    await page.goto(`${stack.local.origin}/studio/${encodeURIComponent(productionId)}/mix`, { waitUntil: "load" });
+    await page.waitForSelector('main[data-screen="mix"][data-ready="true"]');
+    await page.locator('fieldset input[type="radio"][value="apple-podcasts"]').check();
+    const chosen = page.waitForResponse((item) => new URL(item.url()).pathname === `${root}/loudness` && item.request().method() === "POST", { timeout: 60_000 });
+    await page.getByRole("button", { name: "Use this standard" }).click();
+    requireThat((await chosen).status() === 200, "the loudness choice was refused");
+    const confirm = async (id: string) => {
+      await page.goto(`${stack.local.origin}/studio/${encodeURIComponent(productionId)}/${id}`, { waitUntil: "load" });
+      await page.waitForSelector(`main[data-screen="${id}"][data-ready="true"]`);
+      const button = page.getByRole("button", { name: "Confirm this make" });
+      if (await button.count() === 1) {
+        const done = page.waitForResponse((item) => new URL(item.url()).pathname === `${root}/stages/${id}/work/confirm` && item.request().method() === "POST", { timeout: 60_000 });
+        await button.click();
+        requireThat((await done).status() === 200, `${id} price confirmation refused`);
+        return true;
+      }
+      return false;
+    };
+    const mixConfirmed = await confirm("mix");
+    const mixWork = await readWork(client, productionId, "mix", "make");
+    const standard = STUDIO_LOUDNESS_STANDARDS.standards.find((item) => item.id === "apple-podcasts")!;
+    const mixDoc = { schemaVersion: 2, standard: standard.id, program: { targetLufs: standard.targetLufs, toleranceLu: standard.toleranceLu, maxTruePeakDbfs: standard.maxTruePeakDbfs, maxLoudnessRangeLu: standard.maxLoudnessRangeLu },
+      rule: "linear", stems: { voice: { gainDb: 0 }, score: { gainDb: 0 }, bed: { gainDb: 0 }, effect: { gainDb: 0 } } };
+    requireThat((await submitDocuments(client, mixWork, [{ artifactId: "mix", value: mixDoc }])).result === "candidate", "the mix was refused");
+    const titlesConfirmed = await confirm("titles-captions");
+    const titleWork = await readWork(client, productionId, "titles-captions", "make");
+    const chapterSheet = titleWork.material.items.find((item) => item.id === "chapter-sheet")?.value as { names?: string[]; recordings?: { start: number; frames: number; heading: string | null }[] } | undefined;
+    requireThat(chapterSheet?.recordings?.length === 2, `the chapter sheet is missing: ${JSON.stringify(titleWork.material.items.map((item) => item.id))}`);
+    const chapters = Object.fromEntries(chapterSheet.recordings.map((item, index) => [`C${index + 1}`, { text: item.heading ?? chapterSheet.names![0]!, placement: "lower-third", face: "sans", size: "title", fromFrame: item.start, toFrame: chapterSheet.recordings![index + 1]?.start ?? item.start + item.frames }]));
+    const chapterResult = await submitDocuments(client, titleWork, [{ artifactId: "titles", value: { schemaVersion: 2, titles: chapters } }]);
+    requireThat(chapterResult.result === "candidate", `the chapters were refused: ${JSON.stringify(chapterResult)} sheet=${JSON.stringify(chapterSheet)}`);
+    lines.push(`Mix and Chapters made by the connected assistant (price confirmations shown: mix=${mixConfirmed}, chapters=${titlesConfirmed}); loudness standard apple-podcasts`);
+    await waitStage(page, root, "mix", (view) => view.candidate != null && view.call.kind === "decide" && view.call.accept.enabled);
+    await clickCall("mix", false);
+    await waitStage(page, root, "titles-captions", (view) => view.call.kind === "decide" && view.call.accept.enabled);
+    await clickCall("titles-captions", false);
+    for (let i = 0; i < 120; i++) {
+      const view = await stageJson<StudioStageView>(page, `${root}/stages/qc`);
+      if (view.call.kind === "decide" && view.call.accept.enabled) break;
+      if (i % 4 === 0) await withArtifactScope({ untilMs: Date.now() + 120_000 }, () => advanceEditorial(rt, address));
+      await Bun.sleep(250);
     }
+    await clickCall("qc", false);
+    let locked = false;
+    for (let i = 0; i < 120 && !locked; i++) {
+      await withArtifactScope({ untilMs: Date.now() + 120_000 }, () => advanceEditorial(rt, address));
+      const head = await readStudioHead(db, address);
+      locked = head !== null && (await loadStudioRun(db, address, head)).run.stations.some((station) => station.slug === "produce" && station.status === "locked");
+      if (!locked) await Bun.sleep(250);
+    }
+    const programMix = await readStudioArtifact(db, { ...address, artifactId: "program-mix" });
+    requireThat(programMix !== null, "the program mix was not made");
+    lines.push(`program mix made over HTTP: program-mix revision ${programMix.revision.revision} (${programMix.revision.digest.slice(0, 19)}); Mix, Chapters & transcript and Final checks accepted`);
+    if (locked) lines.push("final lock: produce locked on the program mix");
+    else lines.push("not proven: the final lock. After Final checks was accepted the cut's assembly gate (loudness, audio cohesion, caption timing on the program mix) still reads 'Gate has not run', so produce does not lock; the sound-only assembly gate run is unfinished");
   }
-  lines.push("not proven over HTTP: the sound-only cut, Mix, Chapters & transcript, Final checks and the final lock. The engine is built and unit-proven (audio-cut.test.ts, program-render.test.ts); the lane tail that drives them through the stage calls is not written yet");
-
+  
   await screenshotStages(stack, productionId, lines);
   const state = await loadStudioBindingState(db, address);
   requireThat(state.medium === "audio", `production medium was ${state.medium ?? "unset"}`);
