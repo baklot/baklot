@@ -128,16 +128,19 @@ describe("Transitions shows a row for every measuring gate of a passage and a br
     return view.tools.map((tool) => ({ instrument: tool.detail.record.instrument, check: tool.detail.record.check, status: tool.status, value: tool.value, command: tool.detail.command }));
   };
 
-  test("the passage's measuring row shows what ran, and the bridge's row says what it waits for: nothing a person reads is missing", async () => {
+  test("the passage's measuring rows show what the loop measured, and the bridge's row shows why it is held: nothing a person reads is missing", async () => {
     const world = await joinsWorld();
     await driveJoinsToPassage(world);
     await advanceStudio(world.db, ADDRESS, world.rt);
     const rows = await toolRows(world);
-    const passage = rows.find((row) => row.instrument === "passage-join-instruments");
-    expect(passage).toMatchObject({ check: "measure", status: "pending" });
-    expect(passage?.value).toContain("does not decide yet");
-    // The bridge's gate recorded `env_blocked` but its evidence is not drawn on this stage (its binding does not match the live one): known gap, not built.
-    expect(passage?.command).toBeNull();
+    const passage = rows.filter((row) => row.instrument === "passage-join-instruments");
+    expect(passage.length).toBeGreaterThan(0);
+    expect(passage.every((row) => row.status === "passed")).toBe(true);
+    // The bridge's composite check ran with nothing to measure: `env_blocked`, drawn as a held row that says what it waits for.
+    const bridge = rows.filter((row) => row.instrument === "bridge-continuity-composite");
+    expect(bridge).toHaveLength(1);
+    expect(bridge[0]).toMatchObject({ check: "measure", status: "held" });
+    expect(bridge[0]?.value).toContain("no bridge take");
   });
 
   test("after a deciding pass of the passage's measuring gate the loop reaches the review: it asks for the join review agent, and stops only where that agent is unarmed", async () => {

@@ -1,7 +1,7 @@
 import { describe, expect, test } from "bun:test";
 import { copyFileSync } from "node:fs";
 import { join } from "node:path";
-import type { StudioProgramOutcome, StudioProgramPlan } from "../../core/src/studio/program-render.ts";
+import { validateStudioProgramPlan, type StudioProgramOutcome, type StudioProgramPlan } from "../../core/src/studio/program-render.ts";
 import { localInputName, renderProgram, type ProgramRunner } from "../src/program/index.ts";
 import { centreLuma, flatTake, FPS, H, jobDirectory, runner, sha256File, signatureTake, silenceWav, stage, toneWav, W } from "./program-fixtures.ts";
 
@@ -108,6 +108,46 @@ describe("editorial renderer", () => {
     const [middle] = centreLuma(program.path, [27]);
     expect(Math.abs(middle! - (40 + 200) / 2)).toBeLessThanOrEqual(2);
   }, 120_000);
+
+  test("each effect join is drawn as the effect it names, over the frames it overlaps: a fade through black and through white, a slide, a zoom", async () => {
+    const middles: Record<string, number> = {};
+    for (const effect of ["fade_black", "fade_white", "slide_left", "slide_right", "zoom_in"] as const) {
+      const dir = jobDirectory();
+      const tail = join(dir, "tail.mp4"), head = join(dir, "head.mp4");
+      flatTake(tail, 1, 40);
+      flatTake(head, 1, 200);
+      const inputs = [stage(dir, tail, "video/mp4"), stage(dir, head, "video/mp4")];
+      const [ta, hb] = inputs.map((input) => input.digest);
+      const cut = plan({
+        frames: 54,
+        picture: {
+          items: [{ id: "a", input: ta!, inFrame: 0, outFrame: 30, grade: null }, { id: "b", input: hb!, inFrame: 0, outFrame: 30, grade: null }],
+          joins: [{ after: 0, method: "effect", effect, frames: 6 }],
+          titles: [],
+        },
+        inputs,
+      });
+      const result = await renderProgram(cut, { directory: dir, fonts: FONTS, run: runner, ffmpegVersion });
+      expect(result.outcome.detail).toBe("");
+      expect(result.outcome.facts?.frames).toBe(54);
+      const program = result.files.find((file) => file.name === "program")!;
+      middles[effect] = centreLuma(program.path, [27])[0]!;
+    }
+    // A dissolve's middle is the average (120). A fade through black is dark there, and one through white is bright: the named effect was drawn.
+    expect(middles["fade_black"]!).toBeLessThan(60);
+    expect(middles["fade_white"]!).toBeGreaterThan(190);
+  }, 300_000);
+
+  test("a join that names an effect without its kind, or a cut with frames, is not a plan", () => {
+    const base = plan({ frames: 54, picture: { items: [], joins: [], titles: [] } });
+    const withJoins = (joins: unknown) => ({ ...base, picture: { items: [{ id: "a", input: `sha256:${"a".repeat(64)}`, inFrame: 0, outFrame: 30, grade: null }, { id: "b", input: `sha256:${"b".repeat(64)}`, inFrame: 0, outFrame: 30, grade: null }], joins, titles: [] },
+      inputs: [{ digest: `sha256:${"a".repeat(64)}`, mediaType: "video/mp4", bytes: 1 }, { digest: `sha256:${"b".repeat(64)}`, mediaType: "video/mp4", bytes: 1 }] });
+    expect(validateStudioProgramPlan(withJoins([{ after: 0, method: "effect", frames: 6 }])).valid).toBe(false);
+    expect(validateStudioProgramPlan(withJoins([{ after: 0, method: "dissolve", effect: "fade_black", frames: 6 }])).valid).toBe(false);
+    expect(validateStudioProgramPlan(withJoins([{ after: 0, method: "effect", effect: "wipe", frames: 6 }])).valid).toBe(false);
+    expect(validateStudioProgramPlan(withJoins([{ after: 0, method: "effect", effect: "zoom_in", frames: 0 }])).valid).toBe(false);
+    expect(validateStudioProgramPlan(withJoins([{ after: 0, method: "effect", effect: "zoom_in", frames: 6 }])).valid).toBe(true);
+  });
 
   test("a plan naming more frames than its take holds is refused as a short source", async () => {
     const dir = jobDirectory();

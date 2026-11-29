@@ -8,6 +8,7 @@ import { advanceStudioProduction } from "../../src/hosted/studio/production-work
 import { PASSAGE_CLIP } from "../../../bridge/test/fixtures/passage-clip.ts";
 import { BRIDGE_ID, driveJoinsToPassage, joinsWorld } from "./fixtures/joins-world.ts";
 import { ADDRESS } from "./fixtures/produce-flow.ts";
+import { studioArtifactPointerPath } from "../../src/hosted/studio/contract.ts";
 import { acceptStage, DEPS, makeAll, WORK, type World } from "./fixtures/l-prod-world.ts";
 
 /**
@@ -34,9 +35,9 @@ function spied(world: World, replace: (job: StudioRenderJob, real: () => Promise
   const inner = world.rt.tools!;
   const jobs: StudioRenderJob[] = [];
   const tools: StudioToolPort = {
-    async run(address, job, owner, epoch) {
+    async run(address, job, owner, epoch, guard) {
       jobs.push(job);
-      const real = () => inner.run(address, job, owner, epoch);
+      const real = () => inner.run(address, job, owner, epoch, guard);
       return (await replace(job, real)) ?? real();
     },
   };
@@ -59,7 +60,7 @@ describe("cutting the still of a stitched segment from the previous accepted tak
     const made = await extractStudioPassageStill(spy.rt, ADDRESS, "SH04");
     if (made.kind !== "made") throw new Error(`the still was ${made.kind}`);
     expect(made.artifactId).toBe("shot-still/SH04/1");
-    expect(spy.jobs.map((job) => job.command)).toEqual(["ffprobe/streams", "ffmpeg/passage-still", "ffprobe/streams"]);
+    expect(spy.jobs.map((job) => job.command)).toEqual(["ffprobe/review-count", "ffmpeg/passage-still", "ffprobe/streams"]);
     expect(spy.jobs[1]!.params).toEqual({ input: "take.mp4", frame: `select=eq(n\\,${PASSAGE_CLIP.frames - 1})`, output: "passage-still.png" });
     expect(spy.jobs.every((job) => job.inputs.length === 1 && job.deadlineMs === 600000)).toBe(true);
     const stored = await readStudioArtifact(world.db, { ...ADDRESS, artifactId: made.artifactId });
@@ -131,9 +132,9 @@ describe("cutting the still of a stitched segment from the previous accepted tak
 
   test("refuses a take with no measurable picture", async () => {
     const world = await HELD_AT_SH04();
-    const blind = spied(world, async (job, real) => job.command === "ffprobe/streams" && job.inputs[0]!.mediaType === "video/mp4" ? { ...(await real()), values: { streams: [] } } : null);
+    const blind = spied(world, async (job, real) => job.command === "ffprobe/review-count" ? { ...(await real()), values: { streams: [] } } : null);
     await expect(extractStudioPassageStill(blind.rt, ADDRESS, "SH04")).rejects.toThrow("has no measurable picture");
-    expect(blind.jobs.map((job) => job.command)).toEqual(["ffprobe/streams"]);
+    expect(blind.jobs.map((job) => job.command)).toEqual(["ffprobe/review-count"]);
     expect(await artifactIds(world, "SH04")).toEqual([]);
   });
 
@@ -161,6 +162,47 @@ describe("cutting the still of a stitched segment from the previous accepted tak
     await expect(extractStudioPassageStill(moved.rt, ADDRESS, "SH04")).rejects.toThrow("The take moved while the still was cut.");
     expect(landed).toMatchObject({ kind: "made", artifactId: "shot-still/SH04/1" });
     expect(await artifactIds(world, "SH04")).toEqual(["shot-still/SH04/1"]);
+  });
+
+  test("cuts the last decoded frame when the container names no frame count, and ignores a container count that is wrong", async () => {
+    const world = await buildHeldWorld();
+    const probed = (rewrite: (video: Record<string, unknown>) => Record<string, unknown>) => spied(world, async (job, real) => {
+      if (job.command !== "ffprobe/review-count") return null;
+      const outcome = await real();
+      const streams = (outcome.values.streams as Record<string, unknown>[]).map((stream) => stream.codec_type === "video" ? rewrite(stream) : stream);
+      return { ...outcome, values: { ...outcome.values, streams } as StudioRenderOutcome["values"] };
+    });
+    const frameOf = (spy: Spy): unknown => spy.jobs.find((job) => job.command === "ffmpeg/passage-still")?.params.frame;
+    // A container count that disagrees with the decoded frames never picks the frame.
+    const lying = probed((video) => ({ ...video, nb_frames: String(PASSAGE_CLIP.frames + 40) }));
+    await expect(extractStudioPassageStill(lying.rt, ADDRESS, "SH04")).resolves.toMatchObject({ kind: "made" });
+    expect(frameOf(lying)).toBe(`select=eq(n\\,${PASSAGE_CLIP.frames - 1})`);
+    // An MP4 whose container reports no nb_frames at all: the counted frames are all there is.
+    const other = await buildHeldWorld();
+    const bare = spied(other, async (job, real) => {
+      if (job.command !== "ffprobe/review-count") return null;
+      const outcome = await real();
+      const streams = (outcome.values.streams as Record<string, unknown>[]).map((stream) => { const { nb_frames: _count, ...rest } = stream; return rest; });
+      return { ...outcome, values: { ...outcome.values, streams } as StudioRenderOutcome["values"] };
+    });
+    await expect(extractStudioPassageStill(bare.rt, ADDRESS, "SH04")).resolves.toMatchObject({ kind: "made" });
+    expect(frameOf(bare)).toBe(`select=eq(n\\,${PASSAGE_CLIP.frames - 1})`);
+  });
+
+  test("a take replaced after the probe gets no still: the worker's grant is refused in its own transaction, before anything is stored", async () => {
+    const world = await buildHeldWorld();
+    let granted = false;
+    const replaced = spied(world, async (job, real) => {
+      if (job.command !== "ffmpeg/passage-still") return null;
+      // The race, made deterministic: the accepted take is replaced after the probe and the first check, and before the worker grants the PNG.
+      await world.db.transaction(async (tx) => { tx.set(studioArtifactPointerPath(ADDRESS.accountId, ADDRESS.productionId, "take/SH03/1"), { revision: 9, digest: `sha256:${"9".repeat(64)}` }); });
+      const outcome = await real();
+      granted = true;
+      return outcome;
+    });
+    await expect(extractStudioPassageStill(replaced.rt, ADDRESS, "SH04")).rejects.toThrow("The take moved while the still was cut.");
+    expect(granted).toBe(false);
+    expect(await artifactIds(world, "SH04")).toEqual([]);
   });
 
   test("a bridge is never cut or generated: the take of the shots either side is all the driver ever sends", async () => {

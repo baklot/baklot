@@ -18,7 +18,7 @@ import {
  CUT_UNIT,
  UNIT_KIND_STATION,
  shotUnit,
- studioProduceRefs,
+ studioMissingJoinUnits,
  studioPassageResolve,
  studioPassageSegments,
  bridgeUnit,
@@ -521,11 +521,9 @@ function unitStatusIn(view: WorkflowGraphView, unitId: string): WorkflowStatus {
  * unit and audio have passed on the view. Undefined when they all have; otherwise the reason names each that has not.
  */
 function cutHoldOf(run: BacklotRunState, view: WorkflowGraphView, state: StudioBindingState): string | undefined {
- const held = new Set(unitRefsOf(run).map((ref) => ref.id));
  // A run locked before its plan named passages or generated bridges holds no unit for them. The cut still waits on each: a join
  // the plan requires and the run lacks is a join nobody has judged (L-IJ 3.3).
- const missing = studioProduceRefs(state).filter((ref) => (ref.kind === "passage" || ref.kind === "bridge") && !held.has(ref.id))
-  .map((ref) => `${ref.id} has no unit in the run`);
+ const missing = studioMissingJoinUnits(state, unitRefsOf(run).map((ref) => ref.id)).map((id) => `${id} has no unit in the run`);
  const pending = unitRefsOf(run)
   .filter((ref) => ref.kind === "shot" || ref.kind === "passage" || ref.kind === "bridge" || ref.id === AUDIO_UNIT.id)
   .flatMap((ref) => {

@@ -3,10 +3,14 @@ import type { StudioGateRelease } from "../../../../core/src/studio/gate-release
 import type { StudioAddress } from "../../../src/hosted/studio/controller-core.ts";
 import { upgradeStudioCutPolicy } from "../../../src/hosted/studio/production-policy.ts";
 import { openStudioTakeRound, readStudioWorkflow } from "../../../src/hosted/studio/controller.ts";
+import { advanceStudio } from "../../../src/hosted/studio/loop.ts";
 import { MemoryStateDatabase } from "../../../src/hosted/memory-state.ts";
 import { extractStudioPassageStill } from "../../../src/hosted/studio/joins/passage-stills.ts";
 import { readStudioProductionRead } from "../../../src/hosted/studio/production-read.ts";
-import { passageClip } from "../../../../bridge/test/fixtures/passage-clip.ts";
+import { passageClip, passageFollowClip } from "../../../../bridge/test/fixtures/passage-clip.ts";
+import { resolve } from "node:path";
+import { measureOutcomeSchema } from "../../../src/hosted/studio/instruments/media/wire.ts";
+import type { StudioMeasurePort } from "../../../src/hosted/studio/instruments/media/port.ts";
 import { ADDRESS, APPROVER, FLOW_TAKE_FRAMES, OPTIONS, OWNER, RecordingTakeTransport, RoutedTransport, clock, decide, lockIntent, opening, runtimeOf } from "./produce-flow.ts";
 import { localRenderTools } from "./local-render-tools.ts";
 import { spend } from "./l-prod-spend-setup.ts";
@@ -62,10 +66,37 @@ export async function seedJoinsProduction(db: StateDatabase, ownerAccountId?: st
  */
 export function joinsWorldOver(db: StateDatabase, release: StudioGateRelease, address: StudioAddress): World {
   const clip = passageClip();
-  const takes = new RecordingTakeTransport({ SH01: clip, SH02: clip, SH03: clip, SH04: clip });
+  // SH04 follows SH03 in the stitched passage: it starts on SH03's last frame, so the join between them has no visible cut.
+  const takes = new RecordingTakeTransport({ SH01: clip, SH02: clip, SH03: clip, SH04: passageFollowClip() });
   const runtime = runtimeOf(release, spend, new RoutedTransport(spend, variedStills(), takes), address.accountId);
   const render = localRenderTools(db, runtime.artifacts);
-  return { db, release, address, rt: { ...studioRuntime(db, release), tools: render.tools, media: render.media }, runtime };
+  return { db, release, address, rt: { ...studioRuntime(db, release), tools: render.tools, media: render.media, measure: decoderMeasurePort(runtime.artifacts) }, runtime };
+}
+
+const DECODER = resolve(import.meta.dir, "../../../../bridge/inspection-worker/decode.ts");
+
+/**
+ * The measurement port with the worker's own decoder (the process the inspection worker runs, over the bytes the production stored): a
+ * measurement is a real `join_window` over real frames. It reads no grant; the lane and the deployed port do (apps/studio/server/measure-port.ts).
+ */
+export function decoderMeasurePort(artifacts: { bytesOf(digest: string): { readonly bytes: Uint8Array; readonly mediaType: string } }): StudioMeasurePort {
+  return {
+    async measure(request) {
+      const files = request.subject.files.map((file) => ({ file, stored: artifacts.bytesOf(file.digest) }));
+      const envelope = {
+        format: "studio-measure-v1", operation: request.operation, input: request.subject.input, checks: request.checks, documents: request.subject.documents,
+        files: files.map(({ file, stored }) => ({ role: file.role, digest: file.digest, bytes: stored.bytes.byteLength, mediaType: stored.mediaType, label: file.label })),
+      };
+      const json = Buffer.from(JSON.stringify(envelope));
+      const head = Buffer.alloc(4);
+      head.writeUInt32BE(json.length);
+      const metadata = Buffer.from(JSON.stringify({ operation: "measure" })).toString("base64url");
+      const result = Bun.spawnSync([process.execPath, "run", DECODER, metadata], { stdin: Buffer.concat([head, json, ...files.map(({ stored }) => Buffer.from(stored.bytes))]), stdout: "pipe", stderr: "pipe" });
+      if (result.exitCode !== 0) return { unavailable: `the decoder failed: ${result.stderr.toString().slice(-300)}` };
+      const outcome = measureOutcomeSchema.parse(JSON.parse(result.stdout.toString()));
+      return outcome.kind === "measure" ? { checks: outcome.checks } : { unavailable: outcome.reason };
+    },
+  };
 }
 
 /** The joins production on a fresh database, review by a person, intent locked: the world the driver runs in. */
@@ -130,6 +161,9 @@ export async function driveJoinsToPassage(w: World, owner = OWNER, passageStill?
       await decide(w.db, w.release, APPROVER, current.version, { vector: current.ids.map((shotId) => ({ shotId, decision: "approve" as const })) }, address);
       continue;
     }
+    await driveStudioProduction(w, deps);
+    // The passage's measuring gate is measured by the loop (joins/gate-actions.ts); the driver then resolves the unit it has passed.
+    await advanceStudio(w.db, address, w.rt);
     await driveStudioProduction(w, deps);
     if ((await joinsUnitStatuses(w))["passage/P1"] === "passed") break;
   }

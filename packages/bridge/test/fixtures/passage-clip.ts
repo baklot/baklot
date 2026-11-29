@@ -27,6 +27,25 @@ export function passageClip(): Buffer {
   }
 }
 
+/**
+ * The clip that follows `passageClip` in a stitched passage: the segment after starts on the last frame of the one before, so its first
+ * frame is flat grey 12 * (frames - 1) and it keeps rising from there (clamped at white). Joined to `passageClip` it has no visible cut.
+ */
+export function passageFollowClip(): Buffer {
+  const directory = mkdtempSync(join(tmpdir(), "passage-follow-"));
+  try {
+    const start = PASSAGE_CLIP.step * (PASSAGE_CLIP.frames - 1);
+    const argv = passageClipArgv(join(directory, "take.mp4"));
+    const filter = argv.indexOf("-vf") + 1;
+    argv[filter] = `format=yuv420p,geq=lum='clip(${start}+${PASSAGE_CLIP.step}*N,0,255)':cb=128:cr=128`;
+    const result = Bun.spawnSync(argv, { stdout: "pipe", stderr: "pipe" });
+    if (result.exitCode !== 0) throw new Error(`ffmpeg could not make the follow clip: ${result.stderr.toString().slice(-400)}`);
+    return readFileSync(join(directory, "take.mp4"));
+  } finally {
+    rmSync(directory, { recursive: true, force: true });
+  }
+}
+
 /** The grey of the one frame a still holds: its luma, read back by scaling the picture to a single pixel. */
 export function stillLuma(path: string): number {
   const result = Bun.spawnSync(["ffmpeg", "-nostdin", "-v", "error", "-i", path, "-vf", "scale=1:1:flags=area,format=gray", "-frames:v", "1", "-f", "rawvideo", "-"], { stdout: "pipe", stderr: "pipe" });

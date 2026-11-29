@@ -4,7 +4,7 @@ import { Readable } from "node:stream";
 import { executeRenderJob } from "../../../../bridge/render-worker/execute.ts";
 import { hostedArtifactPath, hostedArtifactProductionGrantPath } from "../../../src/hosted/artifact-grants.ts";
 import type { StateDatabase } from "../../../src/hosted/production-state.ts";
-import type { StudioRenderJob, StudioToolPort } from "../../../src/hosted/studio/agent-ports.ts";
+import type { StudioRenderJob, StudioToolGrantGuard, StudioToolPort } from "../../../src/hosted/studio/agent-ports.ts";
 import type { StudioRuntime } from "../../../src/hosted/studio/contract.ts";
 import type { StudioAddress } from "../../../src/hosted/studio/controller-core.ts";
 import type { StudioStoredMedia } from "../../../src/hosted/studio/media-ports.ts";
@@ -40,8 +40,10 @@ export function localRenderTools(db: StateDatabase, artifacts: MemoryArtifacts):
     if (worked !== undefined) return worked;
     return artifacts.bytesOf(digest);
   };
-  const own = async (address: StudioAddress, digest: string, mediaType: string, bytes: number): Promise<void> => {
+  const own = async (address: StudioAddress, digest: string, mediaType: string, bytes: number, guard?: StudioToolGrantGuard): Promise<void> => {
     await db.transaction(async (tx) => {
+      // The deployed store runs the caller's guard in the grant's own transaction (apps/studio/server/app.ts): a refusal grants nothing.
+      if (guard !== undefined) await guard(tx);
       const owned = hostedArtifactPath(address.accountId, digest);
       const grant = hostedArtifactProductionGrantPath(address.accountId, digest, address.productionId);
       const [existingOwned, existingGrant] = await Promise.all([tx.get(owned), tx.get(grant)]);
@@ -50,7 +52,7 @@ export function localRenderTools(db: StateDatabase, artifacts: MemoryArtifacts):
     });
   };
   const tools: StudioToolPort = {
-    async run(address, job) {
+    async run(address, job, _owner, _epoch, guard) {
       jobs.push(job);
       const frames = job.inputs.map((input) => {
         const stored = bytesOf(input.digest);
@@ -65,7 +67,7 @@ export function localRenderTools(db: StateDatabase, artifacts: MemoryArtifacts):
           const bytes = new Uint8Array(await readFile(file.path));
           made.set(file.digest, { bytes, mediaType: output.mediaType });
           await artifacts.put(bytes, output.mediaType);
-          await own(address, file.digest, output.mediaType, bytes.byteLength);
+          await own(address, file.digest, output.mediaType, bytes.byteLength, guard);
         }
         return { ...execution.outcome, values: JSON.parse(JSON.stringify(execution.outcome.values)) };
       } finally {

@@ -809,6 +809,15 @@ export function studioProduceRefs(state: StudioBindingState): readonly StudioUni
   ];
 }
 
+/**
+ * The passage and bridge units the plan names and the run does not hold (L-IJ 3.3). A run locked before the plan named a join, or before
+ * the policy knew these units, holds none for it: a join nobody has judged, which the cut waits on and the intent lock reconciles.
+ */
+export function studioMissingJoinUnits(state: StudioBindingState, held: Iterable<string>): readonly string[] {
+  const have = new Set(held);
+  return studioProduceRefs(state).filter((ref) => (ref.kind === "passage" || ref.kind === "bridge") && !have.has(ref.id)).map((ref) => ref.id);
+}
+
 /** The pointers a compiled shot contract inherits from other documents (L5). */
 export const SHOT_CONTRACT_INHERITS: Readonly<Partial<Record<ArtifactType, readonly string[]>>> = {
   "direction-book": ["/shotDefaults"],

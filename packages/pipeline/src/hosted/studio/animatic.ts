@@ -46,7 +46,7 @@ export interface StudioAnimaticLine {
 /** The join between two neighbouring shots as the plan's working transition says it (L-IJ 3.1); a pair with none is a cut. */
 export interface StudioAnimaticJoin {
   readonly method: "cut" | "dissolve" | "effect";
-  readonly effect?: StudioTransitionEffectKind;
+  readonly effect?: StudioTransitionEffectKind | undefined;
   readonly frames: number;
 }
 export interface StudioAnimaticSources {
@@ -54,7 +54,7 @@ export interface StudioAnimaticSources {
   readonly plan: { readonly revision: number; readonly digest: string; readonly fps: number; readonly width: number; readonly height: number };
   readonly shots: readonly StudioAnimaticShot[];
   /** One join per adjacent pair of shots. Absent: every pair is a cut. */
-  readonly joins?: readonly StudioAnimaticJoin[];
+  readonly joins?: readonly StudioAnimaticJoin[] | undefined;
   readonly lines: readonly StudioAnimaticLine[];
   readonly score: StudioAnimaticFile | null;
 }
@@ -98,6 +98,14 @@ function checkFile(file: StudioAnimaticFile, what: string, kind: "video" | "audi
 }
 
 /**
+ * The frames the clip of a shot must hold for the joins on either side of it: the shot's own frames, plus the later half of the join before
+ * it (frames after the cut) and the earlier half of the join after it (frames before the cut). A cut adds none.
+ */
+export function studioAnimaticClipFrames(shotFrames: number, joinBeforeFrames: number, joinAfterFrames: number): number {
+  return shotFrames + joinOffsets(joinBeforeFrames).inOffset + joinOffsets(joinAfterFrames).outOffset;
+}
+
+/**
  * The program plan and the timeline for one animatic. Both are built from the same sources, so the file the gate reads and
  * the picture the renderer makes cannot name different media.
  */
@@ -119,22 +127,16 @@ export function buildStudioAnimatic(sources: StudioAnimaticSources): StudioAnima
     checkFile(shot.clip, `the picture of shot ${shot.shotId}`, "video");
     frames += shot.frames;
   }
-  // The picture overlaps at each dissolve and effect, so the program is shorter by those frames. The plan places narration on the plan's
-  // own frames, so a line moves earlier by the overlaps before the shot it starts in: it still starts with the same shot.
-  const overlaps = drawnJoins.map((join) => (join.method === "cut" ? 0 : join.frames));
+  // A dissolve or an effect overlaps the two shots it joins, centred on the cut, so the program keeps the plan's own length and the plan's
+  // own narration frames: each shot's clip holds its frames plus the half of each join that lands on it (the half before the cut on the
+  // shot that ends, the other half on the shot that begins), and the placed picture keeps the shot's frames.
+  const heldFrames = sources.shots.map((shot, index) => studioAnimaticClipFrames(shot.frames, index === 0 ? 0 : drawnJoins[index - 1]!.frames, drawnJoins[index]?.frames ?? 0));
   sources.shots.forEach((shot, index) => {
-    const around = (index === 0 ? 0 : overlaps[index - 1]!) + (overlaps[index] ?? 0);
-    if (around >= shot.frames) refuse(`shot ${shot.shotId} has ${shot.frames} frames, too few for the joins on either side of it (${around})`);
+    const behind = index === 0 ? 0 : joinOffsets(drawnJoins[index - 1]!.frames).outOffset, ahead = drawnJoins[index] === undefined ? 0 : joinOffsets(drawnJoins[index]!.frames).inOffset;
+    if (behind + ahead >= shot.frames) refuse(`shot ${shot.shotId} has ${shot.frames} frames, too few for the joins on either side of it`);
   });
-  const planStarts = sources.shots.map((_, index) => sources.shots.slice(0, index).reduce((sum, shot) => sum + shot.frames, 0));
-  const shifted = (startFrame: number): number => {
-    let shotIndex = 0;
-    planStarts.forEach((start, index) => { if (start <= startFrame) shotIndex = index; });
-    return startFrame - overlaps.slice(0, shotIndex).reduce((sum, overlap) => sum + overlap, 0);
-  };
-  frames -= overlaps.reduce((sum, overlap) => sum + overlap, 0);
   if (frames > 216000) refuse("the animatic is longer than the renderer holds");
-  const lines = sources.lines.map((line) => ({ ...line, startFrame: shifted(line.startFrame) })).sort((a, b) => a.startFrame - b.startFrame);
+  const lines = [...sources.lines].sort((a, b) => a.startFrame - b.startFrame);
   const placed: { readonly line: StudioAnimaticLine; readonly frames: number }[] = [];
   let cursor = 0;
   for (const line of lines) {
@@ -167,12 +169,12 @@ export function buildStudioAnimatic(sources: StudioAnimaticSources): StudioAnima
   const picture: OtioTrackChild[] = [];
   sources.shots.forEach((shot, index) => {
     const incoming = index === 0 ? null : drawnJoins[index - 1]!, outgoing = drawnJoins[index] ?? null;
+    // The clip holds `heldFrames[index]`; the placed picture is the shot's own frames, after the half of the join before it.
     const inOffset = incoming === null || incoming.method === "cut" ? 0 : joinOffsets(incoming.frames).inOffset;
-    const outOffset = outgoing === null || outgoing.method === "cut" ? 0 : joinOffsets(outgoing.frames).outOffset;
     picture.push({
-      OTIO_SCHEMA: "Clip.2", name: shot.shotId, source_range: createTimeRange(inOffset, shot.frames - inOffset - outOffset, fps),
+      OTIO_SCHEMA: "Clip.2", name: shot.shotId, source_range: createTimeRange(inOffset, shot.frames, fps),
       metadata: { backlot: { schemaVersion: 1, role: "shot", shotId: shot.shotId } },
-      media_references: reference(shot.clip, shot.frames), active_media_reference_key: "DEFAULT_MEDIA",
+      media_references: reference(shot.clip, heldFrames[index]!), active_media_reference_key: "DEFAULT_MEDIA",
     });
     if (outgoing !== null && outgoing.method !== "cut") picture.push(otioJoinTransition(outgoing, fps));
   });
@@ -214,7 +216,7 @@ export function buildStudioAnimatic(sources: StudioAnimaticSources): StudioAnima
   const program: StudioProgramPlan = {
     schemaVersion: 1, kind: "cut", profile: "cut-v1", fps, width, height, frames,
     picture: {
-      items: sources.shots.map((shot, index) => ({ id: `shot-${index}`, input: shot.clip.digest, inFrame: 0, outFrame: shot.frames, grade: null })),
+      items: sources.shots.map((shot, index) => ({ id: `shot-${index}`, input: shot.clip.digest, inFrame: 0, outFrame: heldFrames[index]!, grade: null })),
       joins: drawnJoins.map((join, after) => join.method === "effect" ? { after, method: "effect" as const, effect: join.effect, frames: join.frames } : { after, method: join.method, frames: join.frames }),
       titles: [],
     },

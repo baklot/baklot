@@ -4,7 +4,7 @@ import { pictureFilterSchema } from "./documents/picture-treatment.ts";
 import { TRANSITION_EFFECT_KINDS } from "./documents/transition-intent.ts";
 import { validateWithZod, type StudioValidationResult } from "./validation.ts";
 
-export const STUDIO_PROGRAM_RENDER_SCHEMA_SHA256 = "ee50c60cc177a60dc7ab4dcd89dea4a255d03282a58855f9a08512a626546b41";
+export const STUDIO_PROGRAM_RENDER_SCHEMA_SHA256 = "6c0dcaaad88856dfc6a82237143b8cffedffeabc67271007ac8582cef37f0ff5";
 const nonnegative = z.number().int().min(0);
 const positive = z.number().int().min(1);
 const gain = z.number().min(-30).max(12).multipleOf(0.1);
