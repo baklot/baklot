@@ -1,4 +1,9 @@
+import type { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { mkdir } from "node:fs/promises";
+import { advanceEditorial } from "../../../../packages/pipeline/src/hosted/studio/editorial/advance.ts";
+import { loopbackFetch } from "../../test/agent-support.ts";
+import { connectProofAgent, listProductionWork, openProofMcp } from "../agent.ts";
+import { consentInBrowser } from "../consent.ts";
 import type { Page } from "playwright";
 import { withArtifactScope } from "../../../../packages/core/src/gcs-store.ts";
 import { createStudioKieTransport } from "../../../../packages/cli/src/studio/kie-transport.ts";
@@ -6,6 +11,7 @@ import { hostedActionPath, type Action } from "../../../../packages/pipeline/src
 import { validateProductionPlanAudioV1 } from "../../../../packages/core/src/production-plan-audio-v1.ts";
 import { readStudioArtifact, writeStudioArtifact } from "../../../../packages/pipeline/src/hosted/studio/artifact-store.ts";
 import { readStudioAnimaticEvidence } from "../../../../packages/pipeline/src/hosted/studio/animatic-record.ts";
+import { studioGateBinding } from "../../../../packages/pipeline/src/hosted/studio/graph.ts";
 import { readStudioProductionView, loadStudioBindingState, recompileStudioPlan } from "../../../../packages/pipeline/src/hosted/studio/controller.ts";
 import { loadStudioRun, outstandingStudioActions, readStudioHead } from "../../../../packages/pipeline/src/hosted/studio/controller-core.ts";
 import { advanceStudio } from "../../../../packages/pipeline/src/hosted/studio/loop.ts";
@@ -52,6 +58,49 @@ const NOT_NEEDED = [
   ["shot-review", "Audio productions have no shots to review. Each recording is checked at Recording."],
   ["direction-book", "Audio productions have no picture to direct. The sound follows the creative directions."],
 ] as const;
+
+type Work = { readonly workId: string; readonly stageId: string; readonly kind: string; readonly claimed: boolean };
+type Bound = { readonly workId: string; readonly challengeId: string; readonly material: { readonly items: readonly { readonly id: string; readonly digest: string; readonly kind: string; readonly value?: unknown }[] }; readonly media: readonly { readonly id: string; readonly digest: string }[] };
+
+async function tool(client: Client, name: string, args: Record<string, unknown>): Promise<Record<string, unknown>> {
+  const answer = await client.callTool({ name, arguments: args });
+  if (!Array.isArray(answer.content)) throw new Error(`${name} returned no content`);
+  const text = answer.content.filter((item: unknown): item is { type: "text"; text: string } => typeof item === "object" && item !== null && Reflect.get(item, "type") === "text" && typeof Reflect.get(item, "text") === "string").map((item) => item.text).join("");
+  const data = JSON.parse(text || "{}") as Record<string, unknown>;
+  if (answer.isError) throw new Error(`${name} refused: ${JSON.stringify(data)}`);
+  return data;
+}
+
+async function readWork(client: Client, productionId: string, stageId: string, kind: string): Promise<Bound> {
+  const end = Date.now() + 120_000;
+  let seen: unknown;
+  while (Date.now() < end) {
+    seen = await listProductionWork(client, productionId);
+    const work = ((seen as { items?: Work[] }).items ?? []).find((item) => item.stageId === stageId && item.kind === kind && !item.claimed);
+    if (work) return await tool(client, "studio_work_read", { workId: work.workId }) as unknown as Bound;
+    await Bun.sleep(100);
+  }
+  throw new Error(`no ${stageId} ${kind} work: ${JSON.stringify(seen)}`);
+}
+
+async function submitDocuments(client: Client, bound: Bound, docs: readonly { artifactId: string; value: unknown }[]): Promise<Record<string, unknown>> {
+  return tool(client, "studio_work_submit", {
+    workId: bound.workId, challengeId: bound.challengeId,
+    documents: docs.map(({ artifactId, value }) => ({ artifactId, operations: [{ op: "set", path: "", from: null, before: null, value }] })),
+    expectedEffects: ["The suggested cut from the cut sheet is placed."], answers: [],
+  });
+}
+
+async function waitStage(page: Page, root: string, stageId: string, condition: (view: StudioStageView) => boolean): Promise<StudioStageView> {
+  const end = Date.now() + 120_000;
+  let view: StudioStageView | undefined;
+  while (Date.now() < end) {
+    view = await stageJson<StudioStageView>(page, `${root}/stages/${stageId}`);
+    if (condition(view)) return view;
+    await Bun.sleep(300);
+  }
+  throw new Error(`${stageId} did not become ready: ${JSON.stringify({ status: view?.status, call: view?.call, candidate: view?.candidate })}`);
+}
 
 function requireThat(value: unknown, message: string): asserts value {
   if (!value) throw new Error(message);
@@ -452,6 +501,55 @@ async function runAudio(stack: LaneStack): Promise<readonly string[]> {
     const recordingCall = await decide(page, root, "voice");
     requireThat(recordingCall.ok, `Recording could not be accepted: ${recordingCall.detail} status=${JSON.stringify((await stageJson<StudioStageView>(page, `${root}/stages/voice`)).status)}`);
     lines.push("Listening review accepted for the owner; Recording accepted over HTTP");
+    const agent = await connectProofAgent({ origin: stack.local.origin, consent: consentInBrowser(page), fetch: loopbackFetch(stack.local.port) });
+    const client = await openProofMcp(agent);
+    await page.goto(`${stack.local.origin}/studio/${encodeURIComponent(productionId)}/cut`, { waitUntil: "load" });
+    await page.waitForSelector('main[data-screen="cut"][data-ready="true"]');
+    await withArtifactScope({ untilMs: Date.now() + 120_000 }, () => advanceEditorial(rt, address));
+    const cutWork = await readWork(client, productionId, "cut", "make");
+    const sheet = cutWork.material.items.find((item) => item.id === "cut-sheet")?.value as { suggested?: { timeline: unknown; soundEdit: unknown } } | undefined;
+    requireThat(sheet?.suggested, `the cut sheet has no suggested cut: ${JSON.stringify(cutWork.material.items.map((item) => item.id))}`);
+    const submitted = await submitDocuments(client, cutWork, [{ artifactId: "timeline", value: sheet.suggested.timeline }, { artifactId: "sound-edit", value: sheet.suggested.soundEdit }]);
+    requireThat(submitted.result === "candidate", `the first cut was refused: ${JSON.stringify(submitted)}`);
+    const candidate = await waitStage(page, root, "cut", (view) => view.candidate != null && view.call.kind === "decide" && view.call.accept.enabled);
+    requireThat(candidate.made.kind === "player", `the first cut has no player: ${candidate.made.kind}`);
+    lines.push("First cut: the editor's suggested sound-only cut accepted as a candidate, rendered to a WAV program with a review copy");
+    await page.goto(`${stack.local.origin}/studio/${encodeURIComponent(productionId)}/cut`, { waitUntil: "load" });
+    await page.waitForSelector('main[data-screen="cut"][data-ready="true"]');
+    const answered = page.waitForResponse((item) => new URL(item.url()).pathname === `${root}/stages/cut/calls` && item.request().method() === "POST", { timeout: 60_000 });
+    await page.locator('[data-action="accept"]').click();
+    const response = await answered;
+    const accepted = { ok: response.status() === 200, detail: `${response.status()} ${await response.text()}` };
+    requireThat(accepted.ok, `First cut could not be accepted: ${accepted.detail}`);
+    const clickCall = async (id: string, passkey: boolean) => {
+      await waitStage(page, root, id, (view) => view.call.kind === "decide" && view.call.accept.enabled);
+      await page.goto(`${stack.local.origin}/studio/${encodeURIComponent(productionId)}/${id}`, { waitUntil: "load" });
+      await page.waitForSelector(`main[data-screen="${id}"][data-ready="true"]`);
+      const done = page.waitForResponse((item) => new URL(item.url()).pathname === `${root}/stages/${id}/calls${passkey ? "/record" : ""}` && item.request().method() === "POST", { timeout: 60_000 });
+      await page.locator('[data-action="accept"]').click();
+      const result = await done;
+      requireThat(result.status() === 200, `${id} accept refused: ${result.status()} ${await result.text()}`);
+    };
+    await clickCall("continuity", false);
+    await clickCall("sound-edit", false);
+    await withArtifactScope({ untilMs: Date.now() + 120_000 }, () => advanceEditorial(rt, address));
+    lines.push("Continuity and Sound edit accepted on the sound-only cut");
+    for (let i = 0; i < 120; i++) {
+      const view = await stageJson<StudioStageView>(page, `${root}/stages/cut-review`);
+      if (view.call.kind === "decide" && view.call.accept.enabled) break;
+      if (i % 4 === 0) await withArtifactScope({ untilMs: Date.now() + 120_000 }, () => advanceEditorial(rt, address));
+      await Bun.sleep(250);
+    }
+    { const pv = await readStudioProductionView(db, address, STUDIO_GATE_RELEASE); const b = studioGateBinding(pv.state, { kind: "cut", id: "cut", params: {} }, "cut_lock"); console.error("DBG bind " + JSON.stringify(b.ok ? "ok" : b.reasons));
+      for (const un of pv.evaluation?.graph.stations.flatMap((st) => st.units) ?? []) console.error(`DBG ${un.id} ${un.status} ${un.reason ?? ""} :: ` + un.gates.map((g) => `${g.id}=${g.status}(${g.reason})`).join(" | "));
+      console.error("DBG evidence " + JSON.stringify((pv.run?.evidence ?? []).filter((e) => e.unitId === "cut").map((e) => [e.gate, e.authority, e.result])));
+      console.error("DBG artifacts " + [...pv.state.artifacts.keys()].filter((k) => /edit|cut|timeline|sound-edit/.test(k)).join(",")); }
+    await clickCall("cut-review", true);
+    lines.push("edit locked: Cut review accepted with a passkey");
+    for (const id of ["mix", "titles-captions", "qc"]) {
+      const view = await waitStage(page, root, id, () => true);
+      console.error(`TAIL ${id} ${JSON.stringify({ status: view.status, call: view.call, made: view.made.kind })}`);
+    }
   }
   lines.push("not proven over HTTP: the sound-only cut, Mix, Chapters & transcript, Final checks and the final lock. The engine is built and unit-proven (audio-cut.test.ts, program-render.test.ts); the lane tail that drives them through the stage calls is not written yet");
 

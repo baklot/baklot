@@ -286,6 +286,12 @@ async function stepLock(ctx: Context, read: StudioProductionRead): Promise<boole
       }
     }
   }
+  if (audio) {
+    // A sound-only production's one unit to resolve is its audio unit, once its checks have passed on the recordings.
+    const judged = unitViewOf(graph, AUDIO_UNIT.id);
+    if (judged === undefined || judged.gates.length === 0 || judged.gates.some((gate) => gate.status !== "passed") || judged.status === "passed") return false;
+    return (await resolveStudioUnits(ctx.rt.db, ctx.address, { ...leaseOptions(ctx) })).units.length > 0;
+  }
   if (plan === null) return false;
   const resolvable = plan.shots.some((shot) => {
     const judged = unitViewOf(graph, shotUnit(shot.id).id);
