@@ -1,0 +1,44 @@
+import type { ArtifactRef } from "../../../../../core/src/studio/common.ts";
+import type { StateDatabase, StateTransaction } from "../../production-state.ts";
+import { readStudioCommission } from "../commission-store.ts";
+import type { StudioBindingState } from "../contract.ts";
+import { loadStudioBindingState } from "../controller.ts";
+import type { StudioAddress } from "../controller-core.ts";
+import { StudioStageCallRefused } from "../stage-calls.ts";
+import { captureStudioAudioConsent, studioAudioReviewConsent } from "./consent.ts";
+import { lockedCutRecordings } from "./cut-recordings.ts";
+
+/** The stage view's own line for material whose recording consent is not on record. */
+const CALL_CONSENT_HOLD = "The recording cannot be played because consent is unavailable.";
+
+/** The bound artifacts that are made from recordings and name them in their lineage: the program, its proxy, and the captions made from transcripts. */
+function recordingDerived(artifact: ArtifactRef): boolean {
+ return artifact.artifactId === "program-mix" || artifact.artifactId === "cut-proxy" || artifact.artifactId === "captions" || artifact.artifactId.startsWith("transcript/");
+}
+
+/**
+ * A call that accepts recording-derived material is recorded only while every recording that material is made from still has consent.
+ * The refs are the recordings in the cut (or the current takes before a cut exists) and the recording-derived artifacts the call binds.
+ * The returned guard reads the rights again inside the transaction that records the call, so a withdrawal between the view and the
+ * commit refuses the call instead of recording an acceptance on material that is already held. Null for a picture production.
+ */
+export async function studioAudioCallConsentGuard(
+ rt: { readonly db: StateDatabase; readonly clock?: () => number; readonly release?: Parameters<typeof loadStudioBindingState>[2] },
+ address: StudioAddress, binding: { readonly artifacts: readonly ArtifactRef[] },
+): Promise<((reader: Pick<StateTransaction, "get">) => Promise<void>) | null> {
+ if ((await readStudioCommission(rt.db, address))?.medium !== "audio") return null;
+ const state: StudioBindingState = await loadStudioBindingState(rt.db, address, rt.release ?? null);
+ const refs = new Map<string, ArtifactRef>();
+ for (const ref of [...lockedCutRecordings(state), ...binding.artifacts.filter(recordingDerived)]) {
+  refs.set(`${ref.artifactId}@${ref.revision}:${ref.digest}`, { artifactId: ref.artifactId, revision: ref.revision, digest: ref.digest });
+ }
+ if (refs.size === 0) return null;
+ const scope = { refs: [...refs.values()], digests: [] as string[] };
+ const snapshot = await captureStudioAudioConsent(rt.db, address, scope);
+ const check = async (reader: Pick<StateTransaction, "get">): Promise<void> => {
+  const held = await studioAudioReviewConsent(reader, address, new Date((rt.clock ?? Date.now)()).toISOString(), snapshot, scope);
+  if (!held.covered) throw new StudioStageCallRefused("not_ready", CALL_CONSENT_HOLD, CALL_CONSENT_HOLD);
+ };
+ await check(rt.db);
+ return check;
+}

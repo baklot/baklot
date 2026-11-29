@@ -585,8 +585,11 @@ async function conclude(
 ): Promise<StudioEditorialRenderRun> {
   const outcome = work.outcome;
   if (outcome.status !== "ok") {
+    // A worker that cannot read a recording any more reports an ordinary failed outcome, not an exception: a withdrawal holds the job here too,
+    // and the attempt is given back, rather than closing the render as a failure it did not have.
     const failed = await settleClaim(rt, address, record.renderId, claim, now, {
       state: "failed", outcome: recordable(outcome), failure: { code: outcome.reason ?? "render_failed", detail: outcome.detail.slice(0, 500) },
+      consent: await consentGuard(rt, address, record, plan, now),
     });
     return failedRun(failed);
   }

@@ -126,7 +126,7 @@ test("the authored hand-over is excused from talk-over only: the first speaker i
    const file = { ...subject.files[0]!, path, name: "mix.wav", bytes: 1, mediaType: "audio/wav" };
    const tool = Object.assign(async () => ({ tool: { id: "ffmpeg", version: "fixture" }, argv: [], stdout: Buffer.alloc(0), stderr: Buffer.alloc(0), exitCode: 0, outputs: { output: path }, line: "fixture decode" }), { bind() { } }) as MeasureTool;
    const context: MeasureContext = { operation: SOUND_OPERATIONS.mixCohesion, input: value, checks: ["talk_over"], documents: subject.documents, files: [file], file: () => file, directory, tool, ranAt: "2026-11-24T12:00:00Z", models: "local" };
-   return (await operation(context))[0]!;
+   return (await operation(context) as readonly object[])[0]!;
   };
   expect(await talkOver(subject.input)).toMatchObject({ check: "talk_over", result: "pass" });
   // Without the stated hand-over the same audible overlap is two voices talking at once.
