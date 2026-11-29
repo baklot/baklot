@@ -19,7 +19,7 @@ import { assertStudioPriceFence, studioPriceFence } from "./price-fence.ts";
 import { StudioStageCallRefused } from "./stage-calls.ts";
 import { readStudioStageCallView, studioExactMoney, type StageId, type StudioPriceConfirmation, type StudioPriceConfirmations, type StudioStageViewOptions } from "./stage-view.ts";
 import { studioCallStartsDetailed, type StudioCallCeiling, type StudioStageStartsDetail } from "./starts.ts";
-import { studioStageModuleFor } from "./stages/modules.ts";
+// The stage modules load this module through the stage view: they are loaded where a choice is priced.
 import type { StudioReads } from "./views.ts";
 
 export const STUDIO_DECISION_PRICE_FORMAT = "studio-decision-price-v1";
@@ -80,6 +80,7 @@ function pricedChoices(value: unknown): readonly PricedChoice[] {
 export async function studioDecisionPriceQuote(rt: StudioRuntime, address: StudioAddress, input: { readonly stageId: StageId; readonly call: StudioDecisionCall; readonly choice: string | null; readonly reads: StudioReads }): Promise<StudioDecisionPriceQuote> {
   if (input.call === "choose") {
     // The price of a choice is the signed maximum of that option: the ceiling its passkey consents to, never the stage's send back.
+    const { studioStageModuleFor } = await import("./stages/modules.ts");
     const handler = studioStageModuleFor(input.stageId, await productionMedium(rt.db, address)).decision;
     const shown = handler === undefined ? null : await handler.view(rt, address, { kind: "person", accountId: address.accountId }, input.reads);
     const found = pricedChoices(shown?.choices).find((item) => item.id === input.choice && item.enabled);

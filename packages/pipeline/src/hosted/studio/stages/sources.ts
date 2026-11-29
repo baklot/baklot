@@ -10,7 +10,7 @@ import { stillDecision } from "../production-handlers.ts";
 import { readStudioProductionRead } from "../production-read.ts";
 import { dayMonthOf, failedWordsOf, heldLineOf, imageRefOf, notedShotsOf, openStillRoundOf, personNameOf, saysOf, stillApprovalOf, UNKNOWN_MAKER } from "../production-stage-support.ts";
 import { studioRetryOffer } from "../production-authority.ts";
-import { studioRetryHeldPrice } from "../production-price.ts";
+// production-price reaches the stage view and the starts, which load the stage modules: it is loaded where it is used.
 import { studioSourcesStartItems } from "../production-starts.ts";
 import { studioShotContractRows, studioStillCardWords, studioStillSourceWords, studioStillsLine, studioTriesLine } from "../production-words.ts";
 import { studioNothingMade, type StudioBlock, type StudioStageMade, type StudioStillCard } from "../stage-view.ts";
@@ -50,7 +50,7 @@ async function made(ctx: StudioStageContext): Promise<StudioStageMade> {
     const retryKind = approved ? "take" : "still";
     const offer = read.view.run === null ? null
       : studioRetryOffer(read.view.run, shotId, retryKind, item.attempts?.[retryKind].inputDigest ?? null);
-    const priced = offer === null ? null : await studioRetryHeldPrice(ctx.rt, ctx.address, read, shotId, retryKind, offer.retryId);
+    const priced = offer === null ? null : await (await import("../production-price.ts")).studioRetryHeldPrice(ctx.rt, ctx.address, read, shotId, retryKind, offer.retryId);
     // The amount stays on the server: the card shows the line and names the digest the press binds.
     const retry = offer === null || priced === null ? null : { ...offer, price: priced.kind === "priced" ? { kind: "priced" as const, line: priced.line, digest: priced.digest } : priced };
     const words = studioStillCardWords({
