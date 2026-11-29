@@ -44,6 +44,7 @@ import { studioLibraryAddress, ensureStudioLibrary } from "../../src/hosted/stud
 import { StudioMediaFetchRefused, type StudioMediaFetchBinding } from "../../src/hosted/studio/media-fetch.ts";
 import { advanceStudioMediaJob, cancelStudioMediaJob, enqueueStudioMediaJob, readStudioMediaJob, STUDIO_POLL_UNUSABLE_LIMIT_MS, studioMediaJobIdentity, type StudioMediaJobInput, type StudioMediaRuntime } from "../../src/hosted/studio/media-jobs.ts";
 import { STUDIO_GREENLIGHT_HELD_DETAIL } from "../../src/hosted/studio/animatic-greenlight.ts";
+import { studioProviderInputHasRecording } from "../../src/hosted/studio/audio/consent.ts";
 
 import { publishStudioProviderInput, type StudioArtifactSigner } from "../../src/hosted/studio/provider-asset.ts";
 import { commissionStudioProduction } from "../../src/hosted/studio/production.ts";
@@ -905,6 +906,27 @@ describe("studio media jobs", () => {
    expect((await w.budget.getProductionBudget(ADDRESS.productionId))?.reservedMicros).toBe(100);
    expect((await w.db.get<Reservation>(reservationPath(ACCOUNT, view.operationId!)))?.stationId).toBeUndefined();
   }
+ });
+
+ test("picture lip-sync accepts a voice input whose artifact id uses the voice namespace", async () => {
+  const w = await world("lip-sync", ["kie"]);
+  const input = await inputFor(w, "lip-sync");
+  if (input.draft.kind !== "lip_sync") throw new Error("wrong fixture");
+  const audio = { ...input.draft.audio, artifactId: "voice/provider-proof-voice/1" };
+  await writeStudioArtifact(w.db, {
+   ...ADDRESS, artifactId: audio.artifactId, type: "voice-take", baseRevision: null, content: null, digest: audio.digest,
+   author: { kind: "system", component: "provider-proof" }, origin: "transform", summary: "Local voice input",
+   inputs: [], inputDigest: studioDigest({ input: audio.artifactId }),
+  }, { clock: () => NOW });
+  const queued = await enqueueStudioMediaJob(w.db, ADDRESS, { ...input, draft: { ...input.draft, audio } }, { clock: () => NOW });
+  expect((await advanceStudioMediaJob(w.db, ADDRESS, queued.actionId, w.runtime)).kind).toBe("finished");
+  expect((await readStudioMediaJob(w.db, ADDRESS, queued.actionId)).outcome?.outcome).toBe("result");
+  expect(w.sent).toHaveLength(1);
+  const revision = await readStudioArtifact(w.db, { ...ADDRESS, artifactId: audio.artifactId });
+  if (!revision) throw new Error("picture voice missing");
+  const ref = { artifactId: audio.artifactId, revision: audio.revision, digest: audio.digest };
+  await w.db.transaction(async (tx) => tx.set(studioArtifactRevisionPath(ACCOUNT, ADDRESS.productionId, ref.artifactId, ref.revision), { ...revision.revision, inputs: [ref] }));
+  expect(await studioProviderInputHasRecording(w.db, ADDRESS, { refs: [ref], digests: [] })).toBe(false);
  });
 
  test("a board study records the graph input digest, not its action idempotency digest", async () => {
@@ -2099,6 +2121,35 @@ describe("studio media jobs", () => {
   expect(await publishStudioProviderInput(w.db, ADDRESS, claim, input.draft.base, sign, options)).toEqual(first);
   await expect(publishStudioProviderInput(w.db, ADDRESS, claim, { ...input.draft.base, digest: `sha256:${"f".repeat(64)}` }, sign, options)).rejects.toThrow(/not named/);
   expect(signatures).toBe(1);
+ });
+
+ test("a recording-derived provider input is never signed, even before consent is withdrawn", async () => {
+  const w = await world("still-edit", ["fal"]);
+  const input = await inputFor(w, "still-edit");
+  if (input.draft.kind !== "image_edit") throw new Error("wrong fixture");
+  const owned = createOwnedArtifactStore({ accountId: ACCOUNT, source: { productionId: ADDRESS.productionId, unitId: "recording", operation: "fixture" }, state: w.db, store: w.store });
+  const media = await owned.put(Buffer.from("private recording"), "audio/wav");
+  const recording = await writeStudioArtifact(w.db, { ...ADDRESS, artifactId: "recording/guest/1", type: "recording", baseRevision: null, content: null, digest: media.digest, author: { kind: "person", accountId: ACCOUNT }, origin: "human_edit", summary: "Recording", inputs: [] }, { clock: () => NOW });
+  const base = await readStudioArtifact(w.db, { ...ADDRESS, artifactId: input.draft.base.artifactId });
+  if (!base) throw new Error("source still missing");
+  await w.db.transaction(async (tx) => tx.set(studioArtifactRevisionPath(ACCOUNT, ADDRESS.productionId, base.revision.artifactId, base.revision.revision), {
+   ...base.revision, inputs: [{ artifactId: recording.artifactId, revision: recording.revision, digest: recording.digest }],
+  }));
+  const queued = await enqueueStudioMediaJob(w.db, ADDRESS, input);
+  const production = await w.db.get<Production>(hostedProductionPath(ACCOUNT, ADDRESS.productionId));
+  if (!production) throw new Error("production missing");
+  const lease = await new ProductionRepository(w.db, ACCOUNT, { clock: () => NOW, maxClockSkewMs: 0 }).claim(ADDRESS.productionId, queued.actionId, production.revision, "test", "claim", 1000);
+  if (!lease) throw new Error("claim missing");
+  let signatures = 0;
+  const sign = async () => { signatures++; return { url: "https://storage.googleapis.com/signed", expiresAtMs: NOW + 100_000 }; };
+  const options = { clock: () => NOW, maxClockSkewMs: 0, minValidityMs: 10, maxValidityMs: 100_000, allowedHosts: ["storage.googleapis.com"] };
+  await expect(publishStudioProviderInput(w.db, ADDRESS, { lease, expectedRevision: production.revision }, input.draft.base, sign, options)).rejects.toThrow("recording-derived provider input is prohibited");
+  expect(signatures).toBe(0);
+  await new ProductionRepository(w.db, ACCOUNT, { clock: () => NOW, maxClockSkewMs: 0 }).release(ADDRESS.productionId, production.revision, lease);
+  await advanceStudioMediaJob(w.db, ADDRESS, queued.actionId, w.runtime);
+  expect((await readStudioMediaJob(w.db, ADDRESS, queued.actionId)).outcome).toMatchObject({ outcome: "held", reason: "prohibition" });
+  expect(w.prepared).toEqual([]);
+  expect(w.sent).toEqual([]);
  });
 
  test("a 2 MiB input passes only owned metadata to a verifying signer without materializing the store", async () => {

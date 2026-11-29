@@ -81,6 +81,27 @@ describe("agent contract context", () => {
     if (!wrong.valid) expect(wrong.failures.map((f) => f.field)).toEqual(["role"]);
   });
 
+  test("the audio task arm matches the schema and rejects malformed overrides", () => {
+    const validate = validatorFor("https://backlot.local/contracts/studio/agent-task.schema.json");
+    const parsed = validateStudioAgentTask(readJson("contracts/studio/agent-tasks/shot-plan.json"));
+    if (!parsed.valid || !parsed.value.media?.audio.make) throw new Error("invalid audio task fixture");
+    const task = parsed.value;
+    const audio = task.media!.audio;
+    expect(validate(task)).toBe(true);
+    const { reads: _reads, ...withoutReads } = audio;
+    const invalid = [
+      { ...task, media: {} },
+      { ...task, media: { audio: withoutReads } },
+      { ...task, media: { audio: { ...audio, unexpected: true } } },
+      { ...task, media: { audio: { ...audio, make: { ...audio.make!, maxOutputTokens: 0 } } } },
+      { ...task, media: { audio: { ...audio, reads: [{ ...audio.reads[0]!, gate: true, subjects: "primary" }] } } },
+    ];
+    for (const value of invalid) {
+      expect(validate(value)).toBe(false);
+      expect(validateStudioAgentTask(value).valid).toBe(false);
+    }
+  });
+
   test("a task cannot be checked against a different stage", () => {
     const task = readJson("contracts/studio/agent-task/valid-pages.json");
     const stage = validateStudioStageDefinition(readJson("contracts/studio/stages/audience.json"));

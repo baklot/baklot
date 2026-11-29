@@ -25,10 +25,10 @@ export class StudioGreenlightGone extends Error {
 export const STUDIO_GREENLIGHT_HELD_DETAIL = "The greenlight no longer stands. Nothing was sent, and nothing stays reserved.";
 
 /**
- * Whether the board's greenlight stands on this state: the board's current review version is bound to the greenlight the
- * state computes now, so a board or a plan that changed since voids it even before a new version opens, and the latest
- * decision on that version is an approval, so a board sent back since does not stand. The state is the caller's; the review
- * records are read now.
+ * Whether the greenlight stands on this state: the current review version of the greenlight's stage (the board for picture, the
+ * plan for a sound-only production) is bound to the greenlight the state computes now, so a board or a plan that changed since
+ * voids it even before a new version opens, and the latest decision on that version is an approval, so a plan sent back since
+ * does not stand. The state is the caller's; the review records are read now.
  */
 export async function animaticSpendStillAuthorized(db: StateDatabase, address: StudioAddress, state: StudioBindingState): Promise<boolean> {
   return await animaticGreenlightDecisionId(db, address, state) !== null;
@@ -38,7 +38,7 @@ export async function animaticSpendStillAuthorized(db: StateDatabase, address: S
 export async function animaticGreenlightDecisionId(db: StateDatabase, address: StudioAddress, state: StudioBindingState): Promise<string | null> {
   const live = studioGateBinding(state, INTENT_UNIT, "greenlight");
   if (!live.ok) return null;
-  const board = studioCurrentVersion(await loadStudioReviewState(db, address), "board", { kind: "production" });
+  const board = studioCurrentVersion(await loadStudioReviewState(db, address), (state.medium ?? "picture") === "audio" ? "plan" : "board", { kind: "production" });
   if (board === null || !HUMAN_CURRENCY_KEYS.every((key) => board.version.binding[key] === live.binding[key])) return null;
   let latest: (typeof board.decisions)[number] | undefined;
   for (const decision of board.decisions) if (decision.decision !== undefined && (latest === undefined || decision.committedSequence > latest.committedSequence)) latest = decision;

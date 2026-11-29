@@ -26,7 +26,10 @@ let importedId = "";
 
 const sha = (character: string): string => character.repeat(64);
 const record: ImportedRecordInput = {
-  name: "Brief", sha256: sha("a"), views: [{ stageId: "brief", blocks: [] }], kind: "document", source: "manifests/Brief.json", recordedAt: "2026-10-02T09:00:00.000Z",
+  name: "Brief", sha256: sha("a"), views: [
+    { stageId: "brief", blocks: [] },
+    { stageId: "pages", blocks: [{ type: "heading", text: "As it was spoken: imported-recording" }, { type: "read", text: "An imported transcript." }] },
+  ], kind: "document", source: "manifests/Brief.json", recordedAt: "2026-10-02T09:00:00.000Z",
   mediaType: "application/json", bytes: null, size: 20, content: { text: "Brief as it was kept." }, durationSeconds: null,
   summary: "Brief kept from the repository.", acceptance: null, checks: [], costMicros: null,
 };
@@ -65,6 +68,19 @@ describe("an account that holds an imported production", () => {
     // Its home lists both, the import as the import it is.
     const items = body(await get("/api/studio/home?tz=UTC"))["items"] as readonly { readonly productionId: string }[];
     expect(items.map((item) => item.productionId).sort()).toEqual([importedId, studioId].sort());
+  });
+
+  test("reads imported transcript text without treating it as a live recording", async () => {
+    const reply = await get(`/api/studio/productions/${importedId}/stages/pages`);
+    expect(reply.status).toBe(200);
+    expect(body(reply)).toMatchObject({
+      imported: true,
+      made: { kind: "document", blocks: [
+        { type: "heading", text: "As it was spoken: imported-recording" },
+        { type: "read", text: "An imported transcript." },
+        expect.objectContaining({ type: "records" }),
+      ] },
+    });
   });
 
   test("has limits for the productions that have them: the import is not listed, is not the one named when none is asked for, and is not found by name", async () => {

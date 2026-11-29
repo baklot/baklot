@@ -143,7 +143,7 @@ export interface ProviderOperation extends TrustedQuote {
  dispatchConsumed?: boolean;
  createdAtMs?: number;
  accounting?: OperationAccounting;
- notSubmittedReason?: "catalog_changed" | "greenlight_gone";
+ notSubmittedReason?: "catalog_changed" | "greenlight_gone" | "listening_acceptance_gone";
 }
 export interface OperationContext { production: Production; action: Omit<Action, "payload" | "result"> & Partial<Pick<Action, "payload" | "result">>; lease: Lease; preparedAuthority?: unknown }
 export interface OperationAuthority {
@@ -177,7 +177,7 @@ export interface CancelReservedOptions {
   */
  readonly refusedBeforeWire?: DispatchPermit;
  /** Records why the cancellation ends in a retry: a catalog change requires a fresh admission; a greenlight that no longer stands ends the action as a hold that is asked for again. */
- readonly reason?: "catalog_changed" | "greenlight_gone";
+ readonly reason?: "catalog_changed" | "greenlight_gone" | "listening_acceptance_gone";
 }
 export interface OperationTransport { endpointId: string; url: string; method: string; bodyDigest: string }
 export function operationTransportDigest(transport: OperationTransport): string {

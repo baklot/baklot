@@ -1,11 +1,12 @@
 import type { CreativeStation, StatusReasonCode } from "../../../../core/src/studio/common.ts";
-import type { StudioRuntime } from "./contract.ts";
+import { studioDigest, type StudioRuntime } from "./contract.ts";
 import { readAgentExecutor, reholdUnconfirmedEditorialWork, type AgentExecutorChoice } from "./agent-executor.ts";
+import { productionMedium } from "./commission-store.ts";
 import { nowOf, type StudioAddress } from "./controller-core.ts";
 import type { StudioCeilingItem, StudioCostCeiling } from "./ceiling-types.ts";
 import { readStudioProductionSpend, STAGE_REASON_LINES, studioExactMoney, type StudioLineLink, type StudioStageStarts } from "./stage-view.ts";
 import type { StudioAgentTaskLookup } from "./agent-availability.ts";
-import { loadStudioStageRegistry } from "./stage-registry.ts";
+import { effectiveStageDefinition, loadStudioStageRegistry } from "./stage-registry.ts";
 import { studioStudyForCall, studioStudyForRejection, type StudioStudyStage } from "./study-request.ts";
 import { loadStudioAgentTasks } from "./agent-instructions.ts";
 import { AGENT_WORK_ATTEMPT_LIMIT } from "./agent-answers.ts";
@@ -66,6 +67,7 @@ function heldLink(reason: StatusReasonCode): readonly StudioLineLink[] {
 export const STUDIO_PRICE_COVERS = "This price covers the studies and agent reads this call starts.";
 export const STUDIO_PRICE_EXCLUDES = "It does not cap work you authorize separately, such as accepting or sending back an agent's proposal, a new version of your own, the review of something you wrote yourself, or a decision recorded another way.";
 export const STUDIO_PRICE_SCOPE = `${STUDIO_PRICE_COVERS} ${STUDIO_PRICE_EXCLUDES}`;
+export const STUDIO_AUDIO_PRICE_SCOPE = `This price covers the listening rough sources and the other priced work this call starts. ${STUDIO_PRICE_EXCLUDES}`;
 /**
  * Said after a price when the same action also starts reviews it does not cover. It names no author: those reviews are of work
  * the owner wrote (no call budget) or of work an earlier call's price already covers, and the sentence is true for both.
@@ -92,6 +94,7 @@ interface StartLineInput {
  readonly withheld?: readonly string[];
  /** The call also starts paid work that is in no price (reviews of something the owner wrote). */
  readonly uncapped?: boolean;
+ readonly priceScope?: string;
 }
 
 function studioStartOf(input: StartLineInput): StartOf | null {
@@ -127,7 +130,7 @@ function studioStartOf(input: StartLineInput): StartOf | null {
  const ceilingMicros = Number(total < remaining ? total : remaining);
  const shown = studioExactMoney(ceilingMicros);
  const suffix = held.length === 0 ? "" : ` Some work cannot start yet: ${STAGE_REASON_LINES[held[0]!.reason]}`;
- return { line: `${lead}: at most ${shown} on the production owner's keys.${suffix} ${STUDIO_PRICE_SCOPE}${uncapped ? ` ${STUDIO_UNCAPPED_REVIEWS}` : ""}`, links: held.length === 0 ? [] : heldLink(held[0]!.reason), ceilingMicros };
+ return { line: `${lead}: at most ${shown} on the production owner's keys.${suffix} ${input.priceScope ?? STUDIO_PRICE_SCOPE}${uncapped ? ` ${STUDIO_UNCAPPED_REVIEWS}` : ""}`, links: held.length === 0 ? [] : heldLink(held[0]!.reason), ceilingMicros };
 }
 
 /** The caller supplies the actual stage hook's operation list and each triggered agent ceiling. */
@@ -150,15 +153,21 @@ export interface StudioStageStartsDetail {
 
 export async function studioStageStartsDetailed(rt: StudioRuntime, address: StudioAddress, plans: StudioCallStartPlans, budget: { readonly budgetMicros: number | null; readonly spentMicros: number }): Promise<StudioStageStartsDetail | null> {
  const registry = loadStudioStageRegistry();
+ const medium = await productionMedium(rt.db, address);
  const line = async (call: "accept" | "send_back", work: StudioCallStartWork): Promise<StartOf | null> => {
   // The headline names the stations the price covers: reviews outside it are named in their own sentence.
   const ids = [...new Set([...work.stages, ...work.operations.map((item) => item.stageId)])];
   if (ids.length === 0 && work.withheld.length > 0) throw new Error("withheld work names no stage");
-  const labels = ids.map((id) => {
+  const stageLabels = ids.map((id) => {
    const stage = registry.byId[id];
    if (stage === undefined) throw new Error(`unknown start stage ${id}`);
-   return stage.label;
+   if (medium !== "audio") return stage.label;
+   const scope = { medium, form: null, story: null } as const;
+   const effective = effectiveStageDefinition(registry, id, scope);
+   const shown = effective.notApplicable?.go ?? id;
+   return effectiveStageDefinition(registry, shown, scope).definition.label;
   });
+  const labels = medium === "audio" ? [...new Set(stageLabels)] : stageLabels;
   const groups = new Map<string, StudioCeilingItem[]>();
   for (const item of work.operations) {
    const key = `${item.stageId}\u0000${item.operationClass}`;
@@ -169,7 +178,8 @@ export async function studioStageStartsDetailed(rt: StudioRuntime, address: Stud
   // Loaded here, not at the top: admission reaches the media engine, which the front door must not import.
  const { studioClassCeiling } = await import("./spend.ts");
  const ceilings = [...work.agentCeilings, ...await Promise.all([...groups.values()].map((items) => studioClassCeiling(rt, address, items)))];
-  return studioStartOf({ call, labels, budgetMicros: budget.budgetMicros, spentMicros: budget.spentMicros, ceilings, withheld: work.withheld, uncapped: work.uncapped.length > 0 });
+  const audioSources = medium === "audio" && work.operations.some((item) => item.operationClass === "scratch-narration" || item.operationClass === "temp-score");
+  return studioStartOf({ call, labels, budgetMicros: budget.budgetMicros, spentMicros: budget.spentMicros, ceilings, withheld: work.withheld, uncapped: work.uncapped.length > 0, ...(audioSources ? { priceScope: STUDIO_AUDIO_PRICE_SCOPE } : {}) });
  };
  const [accept, sendBack] = await Promise.all([line("accept", plans.accept), line("send_back", plans.sendBack)]);
  if (accept === null && sendBack === null) return null;
@@ -216,6 +226,72 @@ function grouped(items: readonly StudioCeilingItem[]): StudioCeilingItem[] {
  */
 function readsOf(lookup: StudioAgentTaskLookup, stageId: CreativeStation, madeBy: string | null): number {
  return (lookup(stageId)?.reads ?? []).filter((read) => read.enabled && !read.gate && read.role !== madeBy).length;
+}
+
+/**
+ * The listening rough can start when the last of its three inputs is accepted. Price the missing sources against the same
+ * accepted bindings and current artifacts the continuation reads, with only the call being previewed assumed accepted.
+ */
+async function listeningStarts(rt: StudioRuntime, address: StudioAddress, stageId: CreativeStation, call: Call): Promise<{ readonly items: readonly StudioCeilingItem[]; readonly withheld: readonly string[] }> {
+ const none = { items: [], withheld: [] } as const;
+ if (call !== "accept" || !["shot-plan", "pages", "bridges"].includes(stageId) || rt.media?.tool?.listeningRough === undefined) return none;
+ if (await productionMedium(rt.db, address) !== "audio") return none;
+ const [
+  { loadStudioBindingState }, { STUDIO_GATE_RELEASE }, { animaticSpendStillAuthorized },
+  { readStudioCommission }, { loadStageBindingSource, stageBindingFrom, readStageCalls, readStageCallsHead, stageCallState },
+  { studioArtifactCurrency }, { validateAudioRelation }, { validateCast }, { validateVoiceDirection }, { validateDirections },
+  { listeningRoughLoudness, studioListeningRoughSources, StudioListeningRoughRefused },
+ ] = await Promise.all([
+  import("./controller.ts"), import("./release-data.ts"), import("./animatic-greenlight.ts"),
+  import("./commission-store.ts"), import("./stage-calls.ts"), import("./graph.ts"),
+  import("../../../../core/src/studio/documents/audio-relation.ts"), import("../../../../core/src/studio/documents/cast.ts"),
+  import("../../../../core/src/studio/documents/voice-direction.ts"), import("../../../../core/src/studio/documents/directions.ts"),
+  import("./audio/listening-rough.ts"),
+ ]);
+ const release = rt.release ?? STUDIO_GATE_RELEASE;
+ const [state, commission, source] = await Promise.all([
+  loadStudioBindingState(rt.db, address, release), readStudioCommission(rt.db, address), loadStageBindingSource(rt.db, address, release),
+ ]);
+ if (state.medium !== "audio" || !state.audioPlan?.ok) return none;
+ if (state.artifacts.get("animatic")?.animatic?.audio && studioArtifactCurrency(state, "animatic").current) return none;
+ if (stageId !== "shot-plan" && !await animaticSpendStillAuthorized(rt.db, address, state)) return none;
+ const scope = { medium: "audio" as const, form: commission?.form ?? null, story: commission?.story ?? null, seriesId: source.source.series?.id ?? null };
+ const registry = loadStudioStageRegistry();
+ for (const id of ["pages", "bridges"] as const) {
+  if (id === stageId) continue;
+  const stage = effectiveStageDefinition(registry, id, scope).definition;
+  const head = await readStageCallsHead(rt.db, address, id);
+  const binding = await stageBindingFrom(rt.db, address, source, stage, scope);
+  const current = stageCallState(await readStageCalls(rt.db, address, id, head), binding.digest);
+  if (current?.call !== "accept" || studioDigest(await readStageCallsHead(rt.db, address, id)) !== studioDigest(head)) return none;
+ }
+ const plan = state.audioPlan.plan;
+ try { listeningRoughLoudness(plan); }
+ catch (error) { if (error instanceof StudioListeningRoughRefused) return none; throw error; }
+ const voice = validateVoiceDirection(state.artifacts.get("voice-direction")?.content);
+ const cast = validateCast(state.artifacts.get("cast")?.content);
+ const directions = validateDirections(state.artifacts.get("directions")?.content);
+ if (!state.artifacts.has("script") || !state.artifacts.has("recording-plan")
+  || !voice.valid || !cast.valid || !directions.valid || !directions.value.chosen || !directions.value.alternatives[directions.value.chosen]) return none;
+ if (!state.artifacts.has("production-plan")) return { items: [], withheld: ["the listening rough whose plan is compiled when this call runs"] };
+ const narrator = cast.value.members.find((member) => member.role === "narrator");
+ if (!narrator || narrator.role !== "narrator" || (narrator.provider !== "elevenLabs" && narrator.provider !== "atlasCloud")) return none;
+ const recordings = [...plan.recordings].sort((a, b) => a.order - b.order);
+ for (let index = 1; index < recordings.length; index++) {
+  const from = recordings[index - 1]!.id, to = recordings[index]!.id;
+  const relation = validateAudioRelation(state.artifacts.get(`audio-relation/${from}~${to}`)?.content);
+  if (!relation.valid || relation.value.from !== from || relation.value.to !== to) return none;
+ }
+ try {
+  const sources = studioListeningRoughSources(state);
+  return {
+   items: sources.map((item) => ({ stageId: item.stationId, operationClass: item.operationClass, quantity: 1, attempts: 1 })),
+   withheld: [],
+  };
+ } catch (error) {
+  if (error instanceof StudioListeningRoughRefused) return none;
+  throw error;
+ }
 }
 
 /** What one call can start: bounded operations, and what is started that cannot be bounded. Everything the preview prints comes from here. */
@@ -327,6 +403,9 @@ export async function enumerateStudioCallStarts(rt: StudioRuntime, address: Stud
    }
   }
  }
+ const audio = await listeningStarts(rt, address, stageId, call);
+ items.push(...audio.items);
+ if (audio.withheld.length > 0) { stages.push("screening"); withheld.push(...audio.withheld); }
  return { stages, items: grouped(items), uncapped: grouped(uncapped), withheld };
 }
 

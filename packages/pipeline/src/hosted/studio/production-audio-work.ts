@@ -103,6 +103,11 @@ function jobSummary(unit: StudioAudioUnit): string {
 async function keepTake(ctx: StudioAudioStepContext, unit: StudioAudioUnit, scratch: StudioArtifactSnapshot): Promise<boolean> {
   const { rt, address } = ctx;
   const state = graphStateOf(ctx.read.view.state);
+  const plan = state.medium === "audio" ? state.artifacts.get("production-plan") : undefined;
+  if (state.medium === "audio" && plan === undefined) {
+    ctx.hold(unit.key, "binding_unavailable", "The sound production plan is unavailable.");
+    return false;
+  }
   const bound = studioArtifactInputDigest(state, unit.nextArtifactId);
   if (!bound.ok) {
     ctx.hold(unit.key, "binding_unavailable", bound.reasons.join("; "));
@@ -113,10 +118,14 @@ async function keepTake(ctx: StudioAudioStepContext, unit: StudioAudioUnit, scra
     await writeStudioArtifact(rt.db, {
       ...address, artifactId: unit.nextArtifactId, type: unit.stage === "voice" ? "voice-take" : "score-take", baseRevision: current?.pointer.revision ?? null,
       content: null, digest: scratch.digest, author: SYSTEM, origin: "transform", summary: unit.stage === "voice" ? STUDIO_KEPT_LINE : STUDIO_KEPT_CUE,
-      inputs: [ref(scratch)], inputDigest: bound.digest,
+      inputs: plan === undefined ? [ref(scratch)] : [ref(scratch), ref(plan)], inputDigest: bound.digest,
     }, { ...(rt.clock === undefined ? {} : { clock: rt.clock }), expectedEpoch: ctx.epoch }, async (tx) => {
       const pointer = await tx.get<{ revision: number; digest: string }>(studioArtifactPointerPath(address.accountId, address.productionId, scratch.artifactId));
       if (pointer?.revision !== scratch.revision || pointer.digest !== scratch.digest) throw new StateConflict("The animatic's take moved while it was kept.");
+      if (plan !== undefined) {
+        const currentPlan = await tx.get<{ revision: number; digest: string }>(studioArtifactPointerPath(address.accountId, address.productionId, "production-plan"));
+        if (currentPlan?.revision !== plan.revision || currentPlan.digest !== plan.digest) throw new StateConflict("The sound production plan moved while the take was kept.");
+      }
       return null;
     });
   } catch (error) {
@@ -218,6 +227,11 @@ export async function stepStudioAudio(ctx: StudioAudioStepContext): Promise<Stud
         ctx.hold(unit.key, "binding_unavailable", bound.reasons.join("; "));
         continue;
       }
+      const audioPlan = state.medium === "audio" ? state.artifacts.get("production-plan") : undefined;
+      if (state.medium === "audio" && audioPlan === undefined) {
+        ctx.hold(unit.key, "binding_unavailable", "The sound production plan is unavailable.");
+        continue;
+      }
       // The speaker's own rights: the voice this line is made in must be covered for it, under the terms of the production's use, and the use is recorded.
       const voiceRights = stage === "voice" && unit.speakerId !== null ? { speakerId: unit.speakerId, commercial: state.policy.nonCommercial !== true, lineId: unit.mediaUnit.id } : undefined;
       if (voiceRights !== undefined) {
@@ -230,7 +244,7 @@ export async function stepStudioAudio(ctx: StudioAudioStepContext): Promise<Stud
       const input: StudioMediaJobInput = {
         operationClass: unit.operationClass, unit: unit.mediaUnit, stationId: stage, scope: null, draft: draft.draft, technique: null, pin: null,
         attempt: front.attempt, plannedInputDigest: bound.digest, requiresConfirmedPrice: true as const, ...(voiceRights === undefined ? {} : { voiceRights }),
-        result: { artifactId: unit.nextArtifactId, type: unit.stage === "voice" ? "voice-take" : unit.stage === "score" ? "score-take" : "sound", summary: jobSummary(unit), inputs: [] },
+        result: { artifactId: unit.nextArtifactId, type: unit.stage === "voice" ? "voice-take" : unit.stage === "score" ? "score-take" : "sound", summary: jobSummary(unit), inputs: audioPlan === undefined ? [] : [ref(audioPlan)] },
       };
       const budgetId = await studioAudioConfirmedBudget(rt.db, address, stage, owed !== null && ask !== null ? owed.callId : null, read.view.review);
       if (budgetId === null) {

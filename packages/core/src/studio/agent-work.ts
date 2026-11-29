@@ -38,6 +38,14 @@ const candidateSubjectSchema = z.object({ kind: z.literal("candidate"), candidat
 const revisionSubjectSchema = z.object({ kind: z.literal("revision"), artifactId: artifactIdSchema, revision: positiveIntegerSchema, digest: digestSchema }).strict();
 const workGateSubjectSchema = z.object({ kind: z.literal("gate"), actionId: nonEmptyStringSchema }).strict();
 const readGateSubjectSchema = z.object({ kind: z.literal("gate"), actionId: nonEmptyStringSchema, gate: engineGateSchema, unitId: nonEmptyStringSchema }).strict();
+export const studioAgentWorkStartedBySchema = z.object({
+  kind: z.enum(["commission", "stage_call", "decision", "version", "make_again", "approval"]),
+  stageId: creativeStationSchema,
+  id: nonEmptyStringSchema,
+  at: timestampSchema,
+  person: principalSchema,
+}).strict();
+
 
 export const studioAgentWorkRecordSchema = z.object({
   schemaVersion: z.literal(1),
@@ -48,13 +56,7 @@ export const studioAgentWorkRecordSchema = z.object({
   role: studioAgentRoleIdSchema,
   kind: studioAgentWorkKindSchema,
   executor: studioAgentExecutorChoiceSchema.nullable(),
-  startedBy: z.object({
-    kind: z.enum(["commission", "stage_call", "decision", "version", "make_again", "approval"]),
-    stageId: creativeStationSchema,
-    id: nonEmptyStringSchema,
-    at: timestampSchema,
-    person: principalSchema,
-  }).strict(),
+  startedBy: studioAgentWorkStartedBySchema,
   attempt: positiveIntegerSchema,
   connectedFailures: z.union([z.literal(1), z.literal(2)]).optional(),
   bases: z.array(artifactRefSchema),

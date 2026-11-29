@@ -50,6 +50,7 @@ const INSTRUMENTS_DIR = "packages/pipeline/src/hosted/studio/instruments";
  * runs through. A byte in index.ts or controls.ts therefore moves all five digests; a byte in one module moves only its own.
  */
 export const INSTRUMENT_MODULES: Readonly<Record<string, string>> = {
+ "audio-plan-preflight": `${INSTRUMENTS_DIR}/audio-plan-preflight.ts`,
  "plan-preflight": `${INSTRUMENTS_DIR}/plan-preflight.ts`,
  "plan-preflight-new-checks": `${INSTRUMENTS_DIR}/new-checks.ts`,
  "canon-guard": `${INSTRUMENTS_DIR}/canon-guard.ts`,

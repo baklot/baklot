@@ -98,7 +98,7 @@ export const STUDIO_SHARED_ASSETS = {
     ident: { layers: ["client", "brand", "campaign"], merge: "one_layer", assets: "whole", kind: "intros-idents", stages: ["cut", "titles-captions"] },
   },
   intro: { name: "Intro", kind: "intros-idents", stages: ["series-memory", "cut"] },
-  rights: { kind: "sources-rights", stages: ["sources", "voice", "score"] },
+  rights: { kind: "sources-rights", stages: ["sources", "voice", "score", "people"] },
 } as const satisfies { readonly types: Readonly<Record<StudioSharedAssetType, StudioSharedAssetDefinition>> } & Record<string, unknown>;
 
 export function sharedAssetDefinitionOf(type: ArtifactType): StudioSharedAssetDefinition | undefined {

@@ -8,6 +8,9 @@ import { importReportPath, newImportId } from "../../src/hosted/studio/import/wr
 import { studioEditorialMakeConfirmationPath } from "../../src/hosted/studio/call-budget.ts";
 import { finishingStatusPath } from "../../src/hosted/studio/editorial/finishing-candidates.ts";
 import { editorialRenderPath } from "../../src/hosted/studio/editorial/render-read.ts";
+import { studioListeningAcceptancePath } from "../../src/hosted/studio/audio/acceptance-order.ts";
+import { studioAudioPlanProvenancePath } from "../../src/hosted/studio/audio/plan-provenance.ts";
+import { studioTranscriptionJobsPath } from "../../src/hosted/studio/audio/transcription-work.ts";
 import { studioIndexPath } from "../../src/hosted/studio/production-index.ts";
 import { STUDIO_STAGE_MODULES } from "../../src/hosted/studio/stages/index.ts";
 
@@ -56,8 +59,12 @@ describe("every document path the import and imported modules construct is a Fir
     for (const path of paths) expect(() => assertFirestoreDocumentPath(path)).not.toThrow();
   });
 
-  test("the editorial paths the finishing stages add are Firestore document paths, including a render id that needs encoding", () => {
+  test("the audio and editorial paths these stages add are Firestore document paths, including a render id that needs encoding", () => {
+    const digest = `sha256:${"a".repeat(64)}`;
     const paths = [
+      studioListeningAcceptancePath(address),
+      studioAudioPlanProvenancePath(address, 3, digest),
+      studioTranscriptionJobsPath(address),
       studioEditorialMakeConfirmationPath(address, "work_1"),
       finishingStatusPath(address),
       editorialRenderPath(address, "render_0123456789abcdef0123456789abcdef"),

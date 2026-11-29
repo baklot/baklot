@@ -12,9 +12,16 @@ export const STUDIO_SHOWN_DOCUMENTS: {
   readonly only: Readonly<Partial<Record<HumanStage, readonly string[]>>>;
 } = {
   common: ["audience", "premise", "synopsis", "treatment", "episode-arc"],
-  stages: { board: ["script"], still: ["direction-book"], cut: ["script"] },
+  stages: { board: ["script"], plan: ["script", "recording-plan"], still: ["direction-book"], cut: ["script"] },
   only: { screening: ["animatic"] },
 };
+
+/** Whether this artifact is one of the documents the decision is allowed to show. */
+export function studioShownDocumentAllowed(stage: HumanStage, artifactId: string): boolean {
+  const only = STUDIO_SHOWN_DOCUMENTS.only[stage];
+  return only !== undefined ? only.includes(artifactId)
+    : STUDIO_SHOWN_DOCUMENTS.common.includes(artifactId) || (STUDIO_SHOWN_DOCUMENTS.stages[stage]?.includes(artifactId) ?? false);
+}
 
 /** Current document revisions shown with this stage, in artifact ID order. */
 export function studioShownDocuments(stage: HumanStage, artifacts: readonly StudioArtifactSnapshot[]): readonly ArtifactRef[] {

@@ -102,6 +102,19 @@ export interface StudioResumeReply {
   readonly deferred?: true;
 }
 
+export interface ConsentGrantChoices {
+  readonly active: boolean;
+  readonly guests: readonly { readonly personId: string; readonly name: string }[];
+  readonly places: readonly { readonly projectId: string; readonly title: string; readonly kind: string }[];
+}
+export interface ConsentGrantInput {
+  readonly kind: "consent";
+  readonly projectId: string;
+  readonly subject: string;
+  readonly evidence: string;
+  readonly commercialUse: "allowed" | "prohibited";
+  readonly expires?: string;
+}
 /**
  * New production's contract (commission-contract.ts, the server's own types): the clients and their project trees the
  * person may place a production in, the create body with its placement choice, and the codes a refused create answers.
@@ -315,6 +328,11 @@ export const api = {
   grantWithdrawalOptions: (csrfToken: string, asset: SharedAssetAddress) => postJson<OwnerActStep>(`${sharedAssetPath(asset)}/withdraw/options`, {}, csrfToken),
   withdrawGrant: (csrfToken: string, asset: SharedAssetAddress, challengeId: string, response: unknown) =>
     postJson<unknown>(`${sharedAssetPath(asset)}/withdraw`, { challengeId, response }, csrfToken),
+  consentChoices: (productionId: string) => getJson<ConsentGrantChoices>(`${productionPath(productionId)}/consent`),
+  prepareConsent: (csrfToken: string, productionId: string, input: ConsentGrantInput) =>
+    postJson<OwnerActStep>(`${productionPath(productionId)}/consent/options`, input, csrfToken),
+  recordConsent: (csrfToken: string, productionId: string, challengeId: string, response: unknown) =>
+    postJson<{ readonly ok: true; readonly grant: { readonly useId: string } }>(`${productionPath(productionId)}/consent`, { challengeId, response }, csrfToken),
   /** A production's Shared page: what it takes from the projects above it and what it adds. */
   productionShared: (productionId: string) => getJson<ProductionSharedView>(`${productionPath(productionId)}/shared`),
   /** A production's Library, showing one kind, or All when the kind is null. */
@@ -367,11 +385,11 @@ export function useSession(session: SessionView | null): void {
 }
 
 /** Sends recording bytes using the current session's CSRF token. */
-export async function uploadStudioRecording(path: string, bytes: ArrayBuffer, mediaType: string): Promise<{ revision: number }> {
+export async function uploadStudioRecording(path: string, bytes: ArrayBuffer, mediaType: string): Promise<{ artifactId?: string; revision: number; setRevision?: number }> {
   const headers: Record<string, string> = { accept: "application/json", "content-type": mediaType };
   if (sessionToken !== undefined) headers["x-csrf-token"] = sessionToken;
   const response = await fetch(path, { method: "PUT", credentials: "same-origin", headers, body: bytes });
-  return answer<{ revision: number }>(response);
+  return answer<{ artifactId?: string; revision: number; setRevision?: number }>(response);
 }
 
 /** The person's IANA time zone, which the server uses only for the day and month in lines. */

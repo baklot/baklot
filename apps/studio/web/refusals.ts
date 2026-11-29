@@ -410,6 +410,7 @@ export function recordingRefusal(error: unknown): string {
         if (typeof error.body["line"] === "string" && error.body["line"] !== "") return error.body["line"];
         break;
       case "digest_mismatch": return "The file changed on the way. Send it again.";
+      case "payload_too_large":
       case "too_large": return "A recording can be at most 256 MB.";
       case "not_audio_file": return "The studio reads WAV, MP3, M4A and FLAC recordings.";
     }

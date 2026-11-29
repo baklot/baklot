@@ -3,8 +3,8 @@ import type { LaneStack } from "../lanes.ts";
 
 /**
  * W1-FRONT: the visitor's way to the commission form, on the local stack, signed in. A film is made under a new client and
- * a new campaign and is seen in the production list. A podcast is made under a new series, and its Shot list says the studio
- * cannot make it yet. Once that series holds the podcast, the place decides the defaults: with no place a new production
+ * a new campaign and is seen in the production list. A podcast is made under a new series, and its Recording plan waits for
+ * the transcript and interview plan. Once that series holds the podcast, the place decides the defaults: with no place a new production
  * starts at Fiction and Picture and sound, and one opened in the series starts at that episode's story and Sound only. The
  * label gaps and top alignment on both screens are measured by the PATH runner.
  */
@@ -17,7 +17,7 @@ const SHOW = "Night desk";
 const PODCAST_TITLE = "Night desk pilot";
 const PODCAST_STORY = "factual essay";
 const FICTION = "scripted fiction";
-const SHOT_LIST_LINE = "The studio cannot make this stage yet.";
+const RECORDING_PLAN_LINE = "This stage starts when Transcript & interview plan is accepted.";
 
 function requireThat(value: unknown, message: string): asserts value {
   if (!value) throw new Error(message);
@@ -80,8 +80,8 @@ export async function run(stack: LaneStack): Promise<readonly string[]> {
   await page.goto(`${origin}/studio/${encodeURIComponent(podcast)}/shot-plan`, { waitUntil: "load" });
   await page.waitForSelector('main[data-screen="shot-plan"][data-ready="true"]');
   const line = (await page.locator(".stage-call .call-question").first().innerText()).trim();
-  requireThat(line === SHOT_LIST_LINE, `the podcast's Shot list says "${line}", not "${SHOT_LIST_LINE}"`);
-  lines.push(`podcast: ${PODCAST_TITLE} under a new series opens on its brief; its Shot list says "${SHOT_LIST_LINE}"`);
+  requireThat(line === RECORDING_PLAN_LINE, `the podcast's Recording plan says "${line}", not "${RECORDING_PLAN_LINE}"`);
+  lines.push(`podcast: ${PODCAST_TITLE} under a new series opens on its brief; its Recording plan says "${RECORDING_PLAN_LINE}"`);
 
   // The series now holds an episode, so the place has a sibling to offer. The control is the pair: with no place the page
   // starts at the defaults, and opened in the series it starts at that episode's story and medium.

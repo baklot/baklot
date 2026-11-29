@@ -188,6 +188,23 @@
           }
         }
       }
+    },
+    "media": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["audio"],
+      "properties": {
+        "audio": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["make", "revise", "reads"],
+          "properties": {
+            "make": { "$ref": "https://backlot.local/contracts/studio/agent-task.schema.json#/properties/make" },
+            "revise": { "$ref": "https://backlot.local/contracts/studio/agent-task.schema.json#/properties/revise" },
+            "reads": { "$ref": "https://backlot.local/contracts/studio/agent-task.schema.json#/properties/reads" }
+          }
+        }
+      }
     }
   },
   "description": "The loader checks roles, targets and return types against the stage registry and registered document validators."

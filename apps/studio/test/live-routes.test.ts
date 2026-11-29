@@ -4,9 +4,12 @@ import { createHash } from "node:crypto";
 import { MemoryStateDatabase } from "../../../packages/pipeline/src/hosted/memory-state.ts";
 import { hostedProductionPath, type Production } from "../../../packages/pipeline/src/hosted/production-state.ts";
 import { studioInviteeIndexPath } from "../../../packages/pipeline/src/hosted/studio/invitations.ts";
+import { writeStudioArtifact } from "../../../packages/pipeline/src/hosted/studio/artifact-store.ts";
+import { addStudioRecording } from "../../../packages/pipeline/src/hosted/studio/audio/recordings.ts";
 import { bumpStudioLive, studioLiveHeadPath, withStudioLiveFeed, type StudioLiveVisible } from "../../../packages/pipeline/src/hosted/studio/live-feed.ts";
 import { writeImportedProduction, type ImportedProductionInput, type ImportedRecordInput } from "../../../packages/pipeline/src/hosted/studio/imported.ts";
 import { seedStarterFixture } from "../../../packages/pipeline/test/studio/fixtures/starter-production.ts";
+import { audioRecordingFixture, AUDIO_CLOCK } from "../../../packages/pipeline/test/studio/fixtures/audio-recording.ts";
 import { createStudioRequestListener, studioRuntimeOf, type StudioRequestListener } from "../server/app.ts";
 import { readStudioConfig } from "../server/config.ts";
 import { createVendorFetchGuard } from "../server/deps.ts";
@@ -14,7 +17,7 @@ import type { StudioContext, StudioStream } from "../server/http.ts";
 import { createCapturedResend } from "../server/mail.ts";
 import { studioLiveRoutes, type StudioLiveRouteOptions } from "../server/routes/live.ts";
 import { csrfTokenFor, sessionCookieName, sessionPath } from "../server/session.ts";
-import { signIn } from "./agent-support.ts";
+import { signIn, withServer } from "./agent-support.ts";
 import { MAIL_FROM, MAIL_KEY, sessionSetCookie, tokenOf } from "./sign-in-harness.ts";
 import { closeServer, listenLoopback, loopbackRequest, testDeps } from "./support.ts";
 
@@ -909,4 +912,60 @@ describe("an imported production over HTTP", () => {
     const listed = await call("GET", `/api/studio/productions/${id}/invitations`, owner);
     expect([listed.status, json(listed)]).toEqual([200, { items: [] }]);
   });
+});
+
+test("live polls and streams send only change metadata after recording consent is withdrawn", async () => {
+  const w = await audioRecordingFixture();
+  try {
+    const live = withStudioLiveFeed(w.db, { clock: AUDIO_CLOCK });
+    const deps = testDeps({ db: w.db, clock: { now: AUDIO_CLOCK } });
+    const session = { ...(await signIn(deps, w.address.accountId)), accountId: w.address.accountId };
+    await w.grant();
+    const added = await addStudioRecording(w.rt, w.address, w.input);
+    const recording = { artifactId: added.artifactId, revision: added.revision, digest: `sha256:${w.input.hex}` };
+    const secret = "Recording-derived transcript words, not a live event";
+    const transcript = { schemaVersion: 1 as const, recordingId: "interview", recording, words: [{ text: secret, startMs: 0, endMs: 20 }], text: secret };
+    const first = await writeStudioArtifact(live, {
+      ...w.address, artifactId: "transcript/interview/1", type: "transcript", baseRevision: null, content: transcript,
+      author: { kind: "system", component: "studio.transcribe" }, origin: "transform", summary: secret,
+      inputs: [recording], inputDigest: recording.digest,
+    }, { clock: AUDIO_CLOCK });
+    await live.flushLive();
+    const base = `/api/studio/productions/${w.address.productionId}`;
+    await withServer(deps, [studioLiveRoutes(w.rt, { tickMs: 5 })], async (port) => {
+      const requestPoll = (after?: string) => loopbackRequest(port, {
+        method: "GET", path: `${base}/changes${after === undefined ? "" : `?after=${encodeURIComponent(after)}`}`, headers: { cookie: session.cookie },
+      });
+      const initial = await requestPoll();
+      expect(initial.status).toBe(200);
+      const cursor = (JSON.parse(initial.body) as Poll).seq;
+      const stream = await openEvents(port, `${base}/events?after=${encodeURIComponent(cursor)}`, session);
+      try {
+        expect(stream.status).toBe(200);
+        const ready = await stream.waitFor((frame) => frame.event === "ready");
+        expect(Object.keys(ready.data)).toEqual(["seq"]);
+        await w.withdraw();
+        await writeStudioArtifact(live, {
+          ...w.address, artifactId: "transcript/interview/1", type: "transcript", baseRevision: first.revision, content: transcript,
+          author: { kind: "system", component: "studio.transcribe" }, origin: "transform", summary: secret,
+          inputs: [recording], inputDigest: recording.digest,
+        }, { clock: AUDIO_CLOCK });
+        await live.flushLive();
+        const changed = await stream.waitFor((frame) => frame.event === "change" && kindsOf(frame).includes("artifact"));
+        expect(Object.keys(changed.data).sort()).toEqual(["at", "kinds", "seq", "stages"]);
+        const response = await requestPoll(cursor);
+        expect(response.status).toBe(200);
+        const polled = JSON.parse(response.body) as Poll;
+        expect(polled.events.length).toBeGreaterThan(0);
+        for (const event of polled.events) expect(Object.keys(event).sort()).toEqual(["at", "kinds", "seq", "stages"]);
+        expect(JSON.stringify(stream.frames)).not.toContain(secret);
+        expect(response.body).not.toContain(secret);
+      } finally {
+        stream.close();
+        await stream.closed;
+      }
+    });
+  } finally {
+    await w.close();
+  }
 });

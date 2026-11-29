@@ -79,7 +79,7 @@ describe("studio review media engine", () => {
         const copy = await store.put(input.owner, Buffer.from(`copy-${input.program.digest}-${call}`), picture ? "video/mp4" : "audio/mp4", input.guard, input.send);
         const windows = [];
         for (const [index, item] of input.windows.entries()) {
-          const file = await store.put(input.owner, Buffer.from(`window-${input.program.digest}-${call}-${index}`), "video/mp4", input.guard, input.send);
+          const file = await store.put(input.owner, Buffer.from(`window-${input.program.digest}-${call}-${index}`), picture ? "video/mp4" : "audio/mp4", input.guard, input.send);
           windows.push({ digest: file.digest, bytes: file.bytes, start: item.start, duration: Math.min(item.duration, frames - item.start) });
         }
         const preview = picture ? await store.put(input.owner, Buffer.from(`preview-${input.program.digest}-${call}`), "image/jpeg", input.guard) : null;
@@ -1941,6 +1941,48 @@ describe("studio review media engine", () => {
     expect(programOf(readTimeline(JSON.parse(Buffer.from(bytes).toString("utf8"))), null)?.audioOnly).toBe(true);
     const player = await studioPlayerMade(w.rt, ADDRESS, { stageId: "voice", madeBy: MADE_BY, title: "The recording", focus: "sound", versions: [1] });
     expect(Object.values(player.player.timelines[0]!.media).map((ref) => ref.kind)).toEqual(["audio"]);
+  });
+
+  test("derives ordered sound parts and publishes sound windows", async () => {
+    const w = await world();
+    const one = await w.store.put(OWNER, Buffer.from("first recording"), "audio/wav");
+    const two = await w.store.put(OWNER, Buffer.from("second recording"), "audio/mpeg");
+    const track = w.source.tracks[1]!;
+    const source = {
+      ...w.source, stageId: "voice" as const, version: 1, label: "Version 1", title: "The recordings",
+      frames: null, rate: 25, markers: [], joins: [{ at: 50, before: "R1", after: "R2", label: "R1 to R2" }],
+      programs: [{ key: "DEFAULT_MEDIA" as const, mediaType: "audio/mp4" as const, parts: [
+        { digest: one.digest, mediaType: "audio/wav" as const }, { digest: two.digest, mediaType: "audio/mpeg" as const },
+      ] }],
+      tracks: [{ ...track, items: [{ ...track.items[0]!, duration: 1 }] }],
+    };
+    const requested = await requestStudioReviewMedia(w.rt, ADDRESS, source, null);
+    const state = await runStudioReviewMedia(w.rt, ADDRESS, requested.id, { runner: "sound-parts" });
+    expect(state.state).toBe("finished");
+    expect(w.calls[0]?.parts?.map((part) => part.digest)).toEqual([one.digest, two.digest]);
+    expect(state.outputs!.windows).toHaveLength(1);
+    const window = state.outputs!.windows[0]!;
+    expect((await w.store.stat(ADDRESS, window.digest))?.mediaType).toBe("audio/mp4");
+    const player = await studioPlayerMade(w.rt, ADDRESS, { stageId: "voice", madeBy: MADE_BY, title: "The recordings", focus: "sound", versions: [1] });
+    expect(Object.values(player.player.timelines[0]!.media).every((ref) => ref.kind === "audio")).toBe(true);
+  });
+
+  test("missing sound parts fail before the decoder is called", async () => {
+    const w = await world();
+    const one = await w.store.put(OWNER, Buffer.from("first recording"), "audio/wav");
+    const track = w.source.tracks[1]!;
+    const source = {
+      ...w.source, stageId: "voice" as const, version: 1, frames: null, rate: null, markers: [], joins: null,
+      programs: [{ key: "DEFAULT_MEDIA" as const, mediaType: "audio/mp4" as const, parts: [
+        { digest: one.digest, mediaType: "audio/wav" as const }, { digest: `sha256:${"f".repeat(64)}`, mediaType: "audio/wav" as const },
+      ] }],
+      tracks: [{ ...track, items: [{ ...track.items[0]!, duration: 1 }] }],
+    };
+    const requested = await requestStudioReviewMedia(w.rt, ADDRESS, source, null);
+    const state = await runStudioReviewMedia(w.rt, ADDRESS, requested.id, { runner: "missing-part" });
+    expect(state.failure?.code).toBe("source_missing");
+    expect(w.calls).toHaveLength(0);
+    expect(state.outputs).toBeNull();
   });
 
   test("an ambiguous false launch remains queued even without a local tool", async () => {

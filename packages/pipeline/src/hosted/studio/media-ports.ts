@@ -6,6 +6,7 @@ import type { CreativeStation } from "../../../../core/src/studio/common.ts";
 import type { StudioLayer } from "../../../../core/src/studio/shared-freeze.ts";
 import type { StudioReviewVersion } from "../../../../core/src/studio/review.ts";
 import type { ReviewMediaOutcome } from "../../../../bridge/src/inspection/review-media.ts";
+import type { ListeningRoughOutcome, ListeningRoughRequest } from "../../../../bridge/src/inspection/listening-rough-types.ts";
 import type { TranscribeOutcome, Transcription } from "../../../../bridge/src/inspection/transcribe.ts";
 import type { ArtifactWriteGuard } from "../artifact-registry-v2.ts";
 import type { StateTransaction } from "../production-state.ts";
@@ -83,7 +84,8 @@ export interface StudioReviewSend extends GcsSendBoundary {
   readonly workSignal: AbortSignal;
 }
 export interface StudioReviewMediaTool {
-  derive(input: { readonly owner: StudioMediaOwner; readonly program: StudioStoredMedia; readonly rate: number | null; readonly windows: readonly { readonly start: number; readonly duration: number }[]; readonly guard: (tx: StateTransaction) => Promise<void>; readonly send: StudioReviewSend }): Promise<ReviewMediaOutcome>;
+  derive(input: { readonly owner: StudioMediaOwner; readonly program: StudioStoredMedia; readonly parts?: readonly StudioStoredMedia[]; readonly rate: number | null; readonly windows: readonly { readonly start: number; readonly duration: number }[]; readonly guard: (tx: StateTransaction) => Promise<void>; readonly send: StudioReviewSend }): Promise<ReviewMediaOutcome>;
+  listeningRough?(input: { readonly owner: StudioMediaOwner; readonly request: ListeningRoughRequest; readonly guard: (tx: StateTransaction) => Promise<void>; readonly send: GcsSendBoundary }): Promise<ListeningRoughOutcome>;
   transcribe(input: { readonly source: StudioStoredMedia; readonly measuredDurationMs: number; readonly send: StudioReviewSend }): Promise<{ readonly outcome: TranscribeOutcome; readonly transcription: Transcription }>;
 }
 /**

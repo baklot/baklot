@@ -4,7 +4,7 @@ import type { Json, StateTransaction } from "../../../packages/pipeline/src/host
 import { canonicalStateJson } from "../../../packages/pipeline/src/hosted/state-values.ts";
 import type { StudioRuntime } from "../../../packages/pipeline/src/hosted/studio/contract.ts";
 import { readStudioArchived } from "../../../packages/pipeline/src/hosted/studio/production-listing.ts";
-import { readStudioSharedAgentAsset, type StudioSharedAgentAsset } from "../../../packages/pipeline/src/hosted/studio/shared-views.ts";
+import { assertStudioSharedConsent, captureStudioSharedConsent, readStudioSharedAgentAsset, type StudioSharedAgentAsset } from "../../../packages/pipeline/src/hosted/studio/shared-views.ts";
 import { listStudioSharedWork, readStudioSharedWork, readStudioSharedWorkBrief, recordStudioSharedAgentOutput } from "../../../packages/pipeline/src/hosted/studio/shared-work.ts";
 import { STUDIO_AGENT_ROLES } from "../../../packages/core/src/studio/agent-roles.ts";
 import { observeStudioSharedReads, proposeStudioSharedChange, readStudioAssetState, studioAssetPath, StudioSharedRefused, type StudioSharedChangeFence } from "../../../packages/pipeline/src/hosted/studio/shared-change.ts";
@@ -107,6 +107,7 @@ async function call(rt: StudioRuntime, agent: StudioSharedAgent, name: string, a
    if (error instanceof StudioSharedRefused && error.code === "not_found" && openWork.some((work) => work.kind === "make")) return { document: null, version: 0, uses: [], pending: null };
    throw error;
   });
+  const consent = await captureStudioSharedConsent(observed.reader, accountId, [{ asset, version: view.version }]);
   const visibleUses = (archived: ReadonlyMap<string, unknown>) => view.uses.filter((use) => !archived.has(use.productionId)).map(({ productionId, title }) => ({ productionId, title }));
   const checkMaterial = async (tx: Reader) => {
    const uses = visibleUses(await readStudioArchived(tx, accountId));
@@ -114,6 +115,7 @@ async function call(rt: StudioRuntime, agent: StudioSharedAgent, name: string, a
     throw new StudioSharedRefused("not_found", "Asset not found.");
    }
    // The final bearer check and the current proposal, pointers, uses and payload belong to the same snapshot.
+   await assertStudioSharedConsent(tx, consent, new Date((rt.clock ?? Date.now)()).toISOString());
    await observed.assertCurrent(tx);
    return uses;
   };

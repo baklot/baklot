@@ -23,12 +23,12 @@ import { STUDIO_GATE_RELEASE } from "../release-data.ts";
 import { assertStudioWorkActive } from "../resume-hold.ts";
 import { requestStudioReviewMedia, runStudioReviewMedia } from "../review-media.ts";
 import { readStageBinding, readStageCalls, readStageCallsHead, readStageSourceFence, stageCallState, StudioStageCallRefused } from "../stage-calls.ts";
-import { loadStudioStageRegistry } from "../stage-registry.ts";
+import { loadStudioStageRegistry, studioStageNotApplicable } from "../stage-registry.ts";
 import { recordFinishingTechnique } from "../techniques/finishing-run.ts";
 import { writeStudioCaptions } from "./captions.ts";
 import { cutModelOfVersion, type StudioCutModel } from "./cut-model.ts";
 import { readMediaFacts } from "./facts.ts";
-import { canMakeFinal, colorReelModel, finishingLock, finishingStatusPath } from "./finishing-candidates.ts";
+import { canMakeFinal, colorReelModel, editorialStageScope, finishingLock, finishingStatusPath } from "./finishing-candidates.ts";
 import { cutPlan, pausesPlan, reelPlan } from "./plans.ts";
 import { FinishingPlanRefused, finishedPlan, gradedPlan, mixPlan, titledPlan } from "./plans-finishing.ts";
 import { finishingReviewSource } from "./review-sources-finishing.ts";
@@ -163,8 +163,12 @@ export async function advanceFinishing(rt: StudioRuntime, address: StudioAddress
   const { view, decision: locked } = await finishingLock(rt, address);
   const state = view.state;
   if (!state.plan.ok) return { renders };
+  const registry = loadStudioStageRegistry();
+  const scope = await editorialStageScope(rt, address, state);
+  const applicable = (id: CreativeStation) => studioStageNotApplicable(registry, id, scope) === null;
   const decision = state.artifacts.get("edit-decision");
   if (!decision) {
+    if (!applicable("picture")) return { renders };
     if (options.stageId !== undefined && options.stageId !== "picture") return { renders };
     const model = await colorReelModel(rt, address, state);
     if (!model) return { renders };
@@ -202,14 +206,14 @@ export async function advanceFinishing(rt: StudioRuntime, address: StudioAddress
   const base = cutPlan({ model, width: plan.resolution.width, height: plan.resolution.height, inputs: sources.inputs, duckRampFrames: model.soundEdit.duckRampFrames });
   const picture = state.artifacts.get("picture-treatment"), mix = state.artifacts.get("mix"), titles = state.artifacts.get("titles");
   const currentGrade = validatePictureTreatment(picture?.content), currentMix = validateMix(mix?.content), currentTitles = validateTitles(titles?.content);
-  const stageWanted = (id: CreativeStation) => options.stageId === undefined || options.stageId === id;
+  const stageWanted = (id: CreativeStation) => applicable(id) && (options.stageId === undefined || options.stageId === id);
   const request = async (stageId: CreativeStation, program: StudioProgramPlan, subject: { readonly version: number | null; readonly candidateId: string | null }, docs: readonly StudioArtifactSnapshot[], writes: StudioEditorialRender["writes"] = null, timeline: StudioEditorialRender["timeline"] = null, proposed: readonly ArtifactRef[] = []) => {
     const result = await requestEditorialRender(reqRt, address, { kind: program.kind, subject: { stageId, ...subject }, plan: program,
       inputs: [...docs.map(ref), ...sources.refs, ...proposed], writes, timeline }, { expectedEpoch: epoch, retryFailed: options.retryFailed === true });
     if (result.state !== "finished" || result.started) renders.push({ stageId, renderId: result.renderId, started: result.started });
   };
   const accepted = async (id: "picture" | "mix" | "titles-captions" | "qc") => {
-    const binding = await readStageBinding(rt.db, address, loadStudioStageRegistry().byId[id], rt.release ?? STUDIO_GATE_RELEASE);
+    const binding = await readStageBinding(rt.db, address, registry.byId[id], rt.release ?? STUDIO_GATE_RELEASE);
     return stageCallState(await readStageCalls(rt.db, address, id), binding.binding.digest)?.call === "accept";
   };
   if (stageWanted("picture")) {
@@ -233,7 +237,7 @@ export async function advanceFinishing(rt: StudioRuntime, address: StudioAddress
       }
     } else if (voices.length) await writeStudioCaptions(rt.db, address, { expectedEpoch: epoch, ...(rt.release ? { release: rt.release } : {}), ...(rt.clock ? { clock: rt.clock } : {}) });
   }
-  const gradeAccepted = currentGrade.valid && picture && await accepted("picture") ? currentGrade.value : null;
+  const gradeAccepted = applicable("picture") && currentGrade.valid && picture && await accepted("picture") ? currentGrade.value : null;
   if (stageWanted("mix") && state.policy.programLoudness) {
     const renderMix = async (value: Mix, subject: { readonly version: number | null; readonly candidateId: string | null }, proposed: readonly ArtifactRef[] = []) => {
       let program: StudioProgramPlan;

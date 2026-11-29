@@ -11,7 +11,7 @@ import { readStudioStageView, type StudioStageViewOptions } from "../../src/host
 import { createStudioProject, readStudioProjects, type StudioPlacementChoice } from "../../src/hosted/studio/projects.ts";
 import { STUDIO_GATE_RELEASE } from "../../src/hosted/studio/release-data.ts";
 
-/** New production's place-dependent answers: the podcast flag on a new series, the sibling defaults, the Shot list of a podcast. */
+/** New production's place-dependent answers: the podcast flag on a new series, sibling defaults, and the Recording plan. */
 const ACCOUNT = "acct_new_places_owner";
 const OTHER = "acct_new_places_other";
 const OWNER: StudioPerson = { kind: "person", accountId: ACCOUNT };
@@ -19,7 +19,6 @@ const STRANGER: StudioPerson = { kind: "person", accountId: OTHER };
 const CLOCK = Date.UTC(2026, 10, 23, 12);
 const isProven = createIsProvenFromRegistry(loadControlsRegistry());
 const OPTIONS: StudioStageViewOptions = { hasPasskey: false, timeZone: "UTC", reads: { release: STUDIO_GATE_RELEASE, agentGrants: [] } };
-const SHOT_LIST_LINE = "The studio cannot make this stage yet.";
 
 type Form = "film" | "episodic" | "commercial" | "podcast";
 type Medium = "picture" | "audio";
@@ -58,12 +57,15 @@ describe("New production's place answers", () => {
   expect(choices.projects.find((project) => project.title === "The films")?.kindWord).toBe("Series");
  });
 
- test("the Shot list of a podcast says it is not built, and no later stage starts", async () => {
+ test("a podcast's recording plan waits for its transcript and interview plan, and no later stage starts", async () => {
   const db = new MemoryStateDatabase();
   const { productionId } = await create(db, "show-shots", "podcast", "audio", "documentary/interview", newSeries("The show"));
   const address = { accountId: ACCOUNT, productionId };
   const shot = await readStudioStageView(runtime(db), address, OWNER, "shot-plan", OPTIONS);
-  expect(shot.call).toMatchObject({ kind: "waiting", line: SHOT_LIST_LINE });
+  expect(shot.call).toMatchObject({
+   kind: "waiting", line: "This stage starts when Transcript & interview plan is accepted.",
+   question: "Is this the recording plan?", target: { id: "pages", label: "Transcript & interview plan" },
+  });
   const order = loadStudioStageRegistry().inPhaseOrder.map((definition) => definition.id);
   const later = order.slice(order.indexOf("shot-plan") + 1);
   expect(later.length).toBeGreaterThan(0);
