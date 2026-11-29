@@ -1,4 +1,5 @@
 import { expect, test } from "bun:test";
+import { readFileSync } from "node:fs";
 import { productionBudgetPath, type Budget } from "../../src/hosted/budget-state.ts";
 import { hostedCredentialDocumentId } from "../../src/hosted/credential-identity.ts";
 import { operationClassSettingsPath } from "../../src/hosted/operation-class-settings.ts";
@@ -79,4 +80,21 @@ test("with the studio executor, a read is priced with the model-review cap and n
   expect(read).toEqual({ kind: "priced", maximumMicros: REVIEW_CAP * 2, withinLimits: true });
   expect(make).toEqual({ kind: "priced", maximumMicros: AUTHORING_CAP * 2, withinLimits: true });
   expect(read).not.toEqual(make);
+});
+
+test("the number a person is shown is the number production enforces: one function computes both, for every stage, kind and cap state", async () => {
+  for (const caps of [{ authoring: AUTHORING_CAP, review: REVIEW_CAP }, { review: REVIEW_CAP }, { authoring: 1 }, {}]) {
+    const rt = await seed(caps);
+    await chooseStudio(rt);
+    for (const stageId of ["brief", "pages"] as const) {
+      for (const kind of ["make", "revise", "read"] as const) {
+        expect(await studioAgentWorkCeiling(rt, ADDRESS, { stageId, kind })).toEqual(await studioHostedWorkCeiling(rt, ADDRESS, { stageId, kind }));
+      }
+    }
+  }
+  // Production takes the bound from studioHostedWorkCeiling and prices nothing itself, so the two cannot drift.
+  const source = readFileSync(new URL("../../src/hosted/studio/agent-hosted.ts", import.meta.url), "utf8");
+  expect(source).toContain("await studioHostedWorkCeiling(rt, address, { stageId: work.stageId, kind: work.kind })");
+  expect(source).not.toContain("studioClassCeiling");
+  expect(source).toMatch(/ceilingMicros: approved\.maximumMicros/);
 });
