@@ -20,7 +20,7 @@ import { studioModelPageView, studioProviderPageView } from "../../../packages/p
 import { studioRequestShape } from "../../../packages/pipeline/src/hosted/studio/request-shape.ts";
 import { studioFetchPolicy } from "../server/runtime.ts";
 import { commissionProviderProof, compareKlingQuotes } from "../proof/lanes/l-prov.ts";
-import { laneMessages, selectLaneFiles } from "../proof/lanes.ts";
+import { HEAVY_LANES, laneMessages, selectLaneFiles } from "../proof/lanes.ts";
 
 const ACCOUNT = "provider-lane-test";
 
@@ -47,11 +47,24 @@ describe("lane runner selection", () => {
     expect(laneMessages("l-edit", ["all checks ran"])).toEqual(["STUDIO LANE l-edit: all checks ran", "STUDIO LANE l-edit OK"]);
     expect(laneMessages("l-edit", { partial: true, lines: ["titles unavailable"] })).toEqual(["STUDIO LANE l-edit: titles unavailable", "STUDIO LANE l-edit PARTIAL (not proof)"]);
   });
-  test("over the real lanes directory, the default skips study-hold and keeps the other thirteen, and --lane study-hold still selects it", async () => {
+  test("over the real lanes directory, the default skips study-hold and the heavy l-edit, and --lane or --all still select them", async () => {
     const names = await readdir(new URL("../proof/lanes/", import.meta.url));
     expect(names).toContain("study-hold.ts");
-    expect(selectLaneFiles(names, [])).toEqual(["archive-resume.ts", "frame.ts", "l-assets-2.ts", "l-assets.ts", "l-auth.ts", "l-edit-render.ts", "l-edit.ts", "l-f.ts", "l-front.ts", "l-g.ts", "l-k.ts", "l-prod-audio.ts", "l-prod.ts", "l-prov.ts"]);
+    expect(names).toContain("l-edit.ts");
+    expect([...HEAVY_LANES]).toEqual(["l-edit.ts"]);
+    expect(selectLaneFiles(names, [])).toEqual(["archive-resume.ts", "frame.ts", "l-assets-2.ts", "l-assets.ts", "l-auth.ts", "l-edit-render.ts", "l-f.ts", "l-front.ts", "l-g.ts", "l-k.ts", "l-prod-audio.ts", "l-prod.ts", "l-prov.ts"]);
+    expect(selectLaneFiles(names, ["--lane", "l-edit"])).toEqual(["l-edit.ts"]);
+    expect(selectLaneFiles(names, ["--", "--lane", "l-edit"])).toEqual(["l-edit.ts"]);
+    expect(selectLaneFiles(names, ["--all"])).toEqual(["archive-resume.ts", "frame.ts", "l-assets-2.ts", "l-assets.ts", "l-auth.ts", "l-edit-render.ts", "l-edit.ts", "l-f.ts", "l-front.ts", "l-g.ts", "l-k.ts", "l-prod-audio.ts", "l-prod.ts", "l-prov.ts"]);
     expect(selectLaneFiles(names, ["--lane", "study-hold"])).toEqual(["study-hold.ts"]);
+    // Together the default and the heavy lanes are every proven lane: nothing falls between the two CI jobs.
+    expect([...selectLaneFiles(names, []), ...[...HEAVY_LANES]].sort()).toEqual(selectLaneFiles(names, ["--all"]));
+  });
+  test("the default and the heavy lane are a partition of the proven lanes", () => {
+    const files = ["a.ts", "l-edit.ts", "study-hold.ts", "z.ts"];
+    expect(selectLaneFiles(files, [])).toEqual(["a.ts", "z.ts"]);
+    expect(selectLaneFiles(files, ["--all"])).toEqual(["a.ts", "l-edit.ts", "z.ts"]);
+    expect(() => selectLaneFiles(files, ["--all", "--lane", "a"])).toThrow("usage:");
   });
 });
 

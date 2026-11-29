@@ -37,17 +37,23 @@ export function laneMessages(name: string, result: StudioLaneResult): string[] {
 // study-hold is not proven: its acceptance expects one storyboard study, but a direct request runs every study its plan names within one sweep. Opt-in: --lane study-hold selects it.
 const UNPROVEN_BY_DEFAULT: ReadonlySet<string> = new Set(["study-hold.ts"]);
 
-/** Select by discovered lane filename; no selector runs every proven lane in filename order. */
+// The heavy lanes: proven, but so slow (l-edit renders a cut and walks every editorial stage, about 20 minutes on a CI runner) that they run in a job of their own
+// (pr.yml's verify-lane-edit, `--lane l-edit`) instead of serially behind the others. The default run skips them; `--lane <name>` runs one and `--all` runs every proven lane,
+// heavy ones included, in filename order, for a person at a desk. This is the one place the list is kept: pr.yml, ci-gate.ts and the tests read it from here.
+export const HEAVY_LANES: ReadonlySet<string> = new Set(["l-edit.ts"]);
+
+/** Select by discovered lane filename; no selector runs every proven, light lane in filename order. */
 export function selectLaneFiles(filenames: readonly string[], argv: readonly string[]): string[] {
   const files = filenames.filter((file) => file.endsWith(".ts")).sort();
   if (files.length === 0) throw new Error("no lane proofs found");
   const args = argv[0] === "--" ? argv.slice(1) : argv;
-  if (args.length === 0) {
-    const defaults = files.filter((file) => !UNPROVEN_BY_DEFAULT.has(file));
+  if (args.length === 0 || (args.length === 1 && args[0] === "--all")) {
+    const heavy = args.length === 0;
+    const defaults = files.filter((file) => !UNPROVEN_BY_DEFAULT.has(file) && !(heavy && HEAVY_LANES.has(file)));
     if (defaults.length === 0) throw new Error("no default lane proofs: name one with --lane <name>");
     return defaults;
   }
-  if (args.length !== 2 || args[0] !== "--lane" || !/^[a-z0-9][a-z0-9_-]*$/.test(args[1] ?? "")) throw new Error("usage: lanes.ts [--lane <name>]");
+  if (args.length !== 2 || args[0] !== "--lane" || !/^[a-z0-9][a-z0-9_-]*$/.test(args[1] ?? "")) throw new Error("usage: lanes.ts [--lane <name> | --all]");
   const wanted = `${args[1]}.ts`;
   if (!files.includes(wanted)) throw new Error(`unknown lane: ${args[1]}`);
   return [wanted];
