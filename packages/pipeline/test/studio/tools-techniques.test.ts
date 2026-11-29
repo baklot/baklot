@@ -89,7 +89,7 @@ describe("tool and technique registries", () => {
       const original = tools.commandsById["imagemagick/shared-mark-raster"]!;
       const save = (command: typeof original) => writeFileSync(join(dir, "tool-commands/lane-one.json"), JSON.stringify({ schemaVersion: 1, lane: "lane-one", commands: [command] }));
       // The fixed command registry includes editorial, assembly, production, and sound review commands.
-      expect(tools.commands).toHaveLength(81);
+      expect(tools.commands).toHaveLength(82);
       save(original);
       expect(readStudioToolRegistry(dir).commands).toHaveLength(1);
       const noPattern = structuredClone(original);
