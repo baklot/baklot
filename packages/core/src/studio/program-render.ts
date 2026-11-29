@@ -3,7 +3,7 @@ import { digestSchema, localIdSchema, nonEmptyStringSchema } from "./common.ts";
 import { pictureFilterSchema } from "./documents/picture-treatment.ts";
 import { validateWithZod, type StudioValidationResult } from "./validation.ts";
 
-export const STUDIO_PROGRAM_RENDER_SCHEMA_SHA256 = "53e4fce1cd13665ccfcd999f79e281d66b2cacbb3ff94ea4dfb1850e8113a5e1";
+export const STUDIO_PROGRAM_RENDER_SCHEMA_SHA256 = "ee50c60cc177a60dc7ab4dcd89dea4a255d03282a58855f9a08512a626546b41";
 const nonnegative = z.number().int().min(0);
 const positive = z.number().int().min(1);
 const gain = z.number().min(-30).max(12).multipleOf(0.1);
@@ -112,7 +112,7 @@ export const studioProgramOutcomeSchema = z.object({
   schemaVersion: z.literal(1), status: z.enum(["ok", "refused", "failed"]),
   reason: z.enum(["invalid_plan", "input_mismatch", "too_large", "short_source", "unsupported_join", "render_failed", "timeout"]).nullable(),
   detail: z.string().max(500),
-  outputs: z.array(z.object({ name: z.enum(["program", "preview", "text-free", "archive"]), digest: digestSchema, bytes: nonnegative, mediaType: nonEmptyStringSchema }).strict()),
+  outputs: z.array(z.object({ name: z.enum(["program", "preview", "audio", "text-free", "archive"]), digest: digestSchema, bytes: nonnegative, mediaType: nonEmptyStringSchema }).strict()),
   facts: z.object({ frames: positive, fps: z.number().min(0), width: positive.nullable(), height: positive.nullable(), videoCodec: z.string().nullable(), audioCodec: z.string().nullable(), sampleRate: positive.nullable(), channels: positive.nullable() }).strict().nullable(),
   measurements: z.array(z.object({ id: localIdSchema, command: nonEmptyStringSchema, argv: z.array(z.string()), input: digestSchema, values: z.record(z.string(), z.unknown()) }).strict()),
   probes: z.array(z.object({ digest: digestSchema, frames: nonnegative.nullable(), rate: nullableNumber, durationSeconds: z.number().min(0), width: positive.nullable(), height: positive.nullable(), audio: z.boolean() }).strict()),

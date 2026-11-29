@@ -1,6 +1,7 @@
 import { createHash, type KeyLike } from "node:crypto";
 import type { ProductionPlanShotV3, ProductionPlanV3 } from "../../../../core/src/production-plan-v3.ts";
-import type { ArtifactRef, ArtifactType, AspectRatio, AudioMode, ControlMedium, CreativeStation, EngineGate, EngineStation, HumanStage, ModelCapability, OperationClass, Principal, UnitKind } from "../../../../core/src/studio/common.ts";
+import type { ProductionPlanAudioV1 } from "../../../../core/src/production-plan-audio-v1.ts";
+import type { ArtifactRef, ArtifactType, AspectRatio, AudioMode, ControlMedium, CreativeStation, EngineGate, EngineStation, HumanStage, ModelCapability, OperationClass, Principal, StudioMedium, UnitKind } from "../../../../core/src/studio/common.ts";
 import type { StudioPolicySnapshot } from "../../../../core/src/studio/policy.ts";
 import type { StudioGateRelease } from "../../../../core/src/studio/gate-release.ts";
 import type { StudioProjectKind } from "../../../../core/src/studio/projects.ts";
@@ -22,6 +23,7 @@ import type { StudioAgentReadinessPort, StudioAgentReviewSourcePort, StudioHoste
 import type { StudioMediaRuntime } from "./media-ports.ts";
 import type { StudioProgramWorker } from "../../../../bridge/src/program-client.ts";
 import type { StudioMeasurePort } from "./instruments/media/port.ts";
+import type { EditJudge } from "./edit-judge.ts";
 import type { StudioProductionPort } from "./production-ports.ts";
 import type { StudioBoardIndex } from "./board-index-record.ts";
 import type { StudioAnimaticEvidenceRecord } from "./animatic-record.ts";
@@ -99,7 +101,7 @@ export type StudioGateOutcome = {
   /** The instrument checks behind the result, shown on screen and stored in the action result (L50). Absent when no instrument ran. */
   readonly checks?: readonly StudioInstrumentCheck[];
   /** The instruments the graph does not require for this production's form, each listed and never counted as passed (L84). */
-  readonly notRequired?: readonly { readonly instrument: string; readonly form: string }[];
+  readonly notRequired?: readonly { readonly instrument: string; readonly form: string; readonly medium?: StudioMedium }[];
   /** Who made the assessment when it is not an instrument: a connected agent on behalf of an account (L87). */
   readonly actor?: Principal;
 };
@@ -163,6 +165,10 @@ export type StudioArtifactSnapshot = {
   readonly boardIndex?: StudioBoardIndex;
   /** Present on animatic revisions made by the animatic maker: the measurement, the timeline file and the files it names. */
   readonly animatic?: StudioAnimaticEvidenceRecord;
+  /** Present on a take a lip sync made: the take and the voice take it joined, as recorded. Its input digest names both, so its currency reads them. */
+  readonly joined?: readonly { readonly artifactId: string; readonly revision: number; readonly digest: string }[];
+  /** Speech operation facts resolved from a voice take's recorded lineage. */
+  readonly voice?: { readonly provider: string; readonly voiceId: string; readonly settings: Json };
 };
 
 type StudioBindingLayer = { readonly kind: "project"; readonly projectId: string };
@@ -216,6 +222,11 @@ export type StudioPlanResolution =
   | { readonly ok: true; readonly digest: string; readonly plan: ProductionPlanV3 }
   | { readonly ok: false; readonly failures: readonly StudioCompileFailure[] };
 
+/** The compiled audio plan of a sound-only production, or every reason it does not compile. */
+export type StudioAudioPlanResolution =
+  | { readonly ok: true; readonly digest: string; readonly plan: ProductionPlanAudioV1 }
+  | { readonly ok: false; readonly failures: readonly StudioCompileFailure[] };
+
 /**
  * Everything a binding reads, resolved against current revisions. Keys: the artifact id for `artifacts`; the shot id
  * for `shotContracts`.
@@ -227,9 +238,23 @@ export interface StudioBindingState {
   /** The gate release the process runs (L20). Null when the process supplies none; then no gate binds. */
   readonly release: StudioGateRelease | null;
   readonly plan: StudioPlanResolution;
+  /** `picture` when absent: a production without a commission, and every fixture written before the audio factory. */
+  readonly medium?: StudioMedium;
+  /** The audio plan of a sound-only production; null for picture. Absent only in fixtures written before the audio factory. */
+  readonly audioPlan?: StudioAudioPlanResolution | null;
   readonly shotContracts: ReadonlyMap<string, StudioCompiledShotContract | { readonly unavailable: string }>;
   /** The qualified selectors (`@approved`, `@accepted`, `@locked`) resolved per unit. Absent: every qualifier is unavailable. */
   readonly qualified?: StudioQualifiedTable;
+  /** Verified bytes of the current finished render, loaded only for its assembly gate. */
+  readonly editorialEvidence?: {
+    readonly finishedCutDigest: string;
+    readonly editDecisionDigest: string;
+    readonly timelineDigest: string;
+    readonly archiveDigest: string;
+    readonly mediaDigests: readonly string[];
+    readonly timeline: { readonly takes: readonly { readonly digest: string; readonly inFrame: number; readonly outFrame: number }[];
+      readonly transitions: readonly { readonly method: "cut" | "dissolve"; readonly frames: number }[] };
+  };
   /** The series the production's own `series-state` names, with its artifacts, or null when the production has no episode state (L95). Absent: no series resolves. */
   readonly series?: { readonly seriesId: string; readonly artifacts: ReadonlyMap<string, StudioArtifactSnapshot> } | null;
   /** Provenance for effective documents is kept separately from their content digests. */
@@ -325,7 +350,24 @@ export type StudioAttempt = {
   readonly artifactId: string | null;
   readonly outcome: "result" | "failed" | "not_submitted" | "held";
   readonly at: string;
+  /**
+   * The digest of the person's act the action ran under, when it recorded one (`StudioGenerationAuthority`). A held step is
+   * retried once by an act: an attempt this act already made, ended held again, is that retry used.
+   */
+  readonly by?: string;
 };
+
+/**
+ * The act that covers a generation, as the driver ran under it: a person's call or decision on a stage, a person's Try again on one
+ * shot, or work that finished. It is recorded on the action so what was spent can be traced to the act that allowed it, and so the
+ * generation's completion goes on under the same act for the next shot that act covers.
+ */
+export type StudioGenerationAuthority =
+  | { readonly kind: "stage_call"; readonly stageId: string; readonly callId: string }
+  | { readonly kind: "retry"; readonly stageId: string; readonly retryId: string }
+  | { readonly kind: "decision"; readonly stageId: string; readonly decisionIds: readonly string[] }
+  | { readonly kind: "agent_request"; readonly stageId: string; readonly candidateId: string }
+  | { readonly kind: "work_finished" };
 
 /** The payload of a studio generation action, as stored in `hostedAccounts/<acct>/actions/`. */
 export type StudioGenerateActionPayload = {
@@ -341,10 +383,20 @@ export type StudioGenerateActionPayload = {
   readonly inputDigest: string;
   readonly planRevision: number;
   readonly planDigest: string;
+  /** The graph context retained for attempt accounting and artifact currency when request steering changes. */
+  readonly contextDigest?: string;
+  /** New takes bind the exact approved still; actions stored before this field have none. */
+  readonly startFrame?: ArtifactRef | null;
+  /** Reserved for a bridge request, which its owning lane gates. A take with one is refused until that check is armed. */
+  readonly endFrame?: ArtifactRef | null;
+  readonly steering?: readonly string[];
+  readonly technique?: string | null;
+  /** The act the driver ran under when it queued this generation. Absent on actions queued before the driver existed. */
+  readonly authority?: StudioGenerationAuthority;
 };
 
 /** The approved still a take starts from. */
-export type StudioStartFrame = { readonly artifactId: string; readonly digest: string };
+export type StudioStartFrame = { readonly artifactId: string; readonly digest: string; readonly revision?: number };
 
 /** The typed studio generation request. The transport prepares the exact wire request from it. */
 export type StudioGenerationRequest = {
@@ -363,6 +415,8 @@ export type StudioGenerationRequest = {
   readonly durationSeconds: number | null;
   readonly audioMode: AudioMode | null;
   readonly startFrame: StudioStartFrame | null;
+  /** The transitions lane supplies this only after its bridge continuity check is armed. */
+  readonly endFrame?: StudioStartFrame;
   readonly seed: null;
 };
 
@@ -422,6 +476,18 @@ export interface StudioStudyAuthorization {
     readonly series: { readonly id: string; readonly index: string } | null;
   };
 }
+/** The exact approvals and artifact bindings authorizing a sound-only listening rough source. */
+export interface StudioListeningRoughAuthorization {
+  readonly greenlightDecisionId: string;
+  readonly stages: readonly {
+    readonly id: "pages" | "bridges";
+    readonly callId: string;
+    readonly bindingDigest: string;
+    readonly headDigest: string;
+    readonly artifacts: readonly ArtifactRef[];
+  }[];
+}
+
 
 /** The reviewed release's named study: the request, and the job identity it authorizes. */
 export interface StudioStudySource {
@@ -455,13 +521,21 @@ export interface StudioMediaActionPayload {
   readonly studyAuthorization?: StudioStudyAuthorization;
   /** A paid animatic source: admission holds it unless the board's greenlight stands. Not part of the action's identity. */
   readonly requiresGreenlight?: true;
+  readonly listeningAuthorization?: StudioListeningRoughAuthorization;
+  /** A narration line's speaker and the terms it is made under: asked of the rights ledger at admission. */
+  readonly voiceRights?: { readonly speakerId: string; readonly commercial: boolean; readonly lineId: string; readonly shotId?: string };
+  /** Paid production audio: admitted only under a call or decision budget with a finite confirmed ceiling. */
+  readonly requiresConfirmedPrice?: true;
 }
+
+/** Why a paid request was held: a spending reason, or a right the production relies on that no longer covers it (R7). */
+export type StudioAdmissionHoldReason = SpendHoldReason | "rights_missing" | "rights_withdrawn";
 
 export type StudioMediaOutcome =
   | { readonly outcome: "result"; readonly artifactId: string; readonly revision: number; readonly digest: string; readonly mediaType: string; readonly operationId: string; readonly provider: string; readonly model: string }
   | { readonly outcome: "failed"; readonly reason: string; readonly operationId: string | null }
   | { readonly outcome: "not_submitted"; readonly operationId: string | null }
-  | { readonly outcome: "held"; readonly reason: SpendHoldReason | "submission_unknown"; readonly detail: string };
+  | { readonly outcome: "held"; readonly reason: StudioAdmissionHoldReason | "submission_unknown"; readonly detail: string };
 
 export interface StudioMediaJobView {
   readonly actionId: string;
@@ -608,7 +682,9 @@ export interface StudioStillRenderer {
     readonly width: number;
     readonly height: number;
     readonly frames: number | null;
-  }): Promise<{ readonly bytes: Uint8Array; readonly mediaType: string }>;
+    /** A take's current approved still, which a transform starts from; null while making a still. */
+    readonly startFrame: ArtifactRef | null;
+  }): Promise<{ readonly bytes: Uint8Array; readonly mediaType: string; /** The still the renderer started from. A take is refused unless it names the bound one. */ readonly usedStartFrame?: ArtifactRef }>;
 }
 
 /** Verifies a person's passkey response to a review challenge and names the credential it used. The process injects it. */
@@ -648,6 +724,34 @@ export const STUDIO_COMPILED_CONTRACT_TYPES: readonly ArtifactType[] = [
 /** The document types the compile cannot run without (L9). Every other compiled type is optional. */
 export const STUDIO_REQUIRED_COMPILE_TYPES: readonly ArtifactType[] = ["brief", "constraints", "cast", "canon"];
 
+/** The document types the compile reads for the audio plan (L-IJ 4.5), in no particular order. */
+export const STUDIO_AUDIO_COMPILED_CONTRACT_TYPES: readonly ArtifactType[] = [
+  "brief",
+  "cast",
+  "constraints",
+  "deliverables",
+  "canon",
+  "references",
+  "beats",
+  "script",
+  "voice-direction",
+  "claims",
+  "recording-plan",
+];
+
+/** The document types the audio compile cannot run without. */
+export const STUDIO_AUDIO_REQUIRED_COMPILE_TYPES: readonly ArtifactType[] = ["brief", "constraints", "cast", "canon", "script", "voice-direction", "recording-plan"];
+
+/**
+ * The produce units a production runs, in order. Picture: one unit per plan shot, then audio and cut. Sound: audio and cut,
+ * never a shot (L-IJ 3.3, 4.4). A picture plan that does not compile has no shot units.
+ */
+export function studioProduceRefs(state: StudioBindingState): readonly StudioUnitRef[] {
+  if ((state.medium ?? "picture") === "audio") return [AUDIO_UNIT, CUT_UNIT];
+  const shots = state.plan.ok ? state.plan.plan.shots.map((shot) => shotUnit(shot.id)) : [];
+  return [...shots, AUDIO_UNIT, CUT_UNIT];
+}
+
 /** The pointers a compiled shot contract inherits from other documents (L5). */
 export const SHOT_CONTRACT_INHERITS: Readonly<Partial<Record<ArtifactType, readonly string[]>>> = {
   "direction-book": ["/shotDefaults"],
@@ -661,6 +765,11 @@ export const SHOT_CONTRACT_INHERITS: Readonly<Partial<Record<ArtifactType, reado
  */
 export function studioDigest(value: unknown): string {
   return `sha256:${createHash("sha256").update(canonicalStateJson(value), "utf8").digest("hex")}`;
+}
+
+/** Preserve the graph context while distinguishing requests that carry different changes: steering, a technique, a bridge frame. */
+export function studioGenerationInputDigest(contextDigest: string, steering: readonly string[], technique: string | null, endFrame: StudioStartFrame | null = null): string {
+  return steering.length === 0 && technique === null && endFrame === null ? contextDigest : studioDigest({ contextDigest, steering, technique, endFrame });
 }
 
 const pad20 = (value: number): string => String(value).padStart(20, "0");
@@ -836,6 +945,8 @@ export interface StudioEditorialRuntime {
 
 /** What the front door is built over. `interpreter` null means Change is unavailable for the account. */
 export interface StudioRuntime {
+  /** Set only where a path records and consumes a speech verification of a lip-synced take. None does yet: lip sync is held, unpaid and unpriced. */
+  readonly lipSyncSpeechVerified?: true;
   db: StateDatabase;
   /** Test-only simulation, accepted only for an in-memory database. It is not rollout evidence. */
   testOnlySimulatedHoldWriterCutover?: (reader: Pick<StateTransaction, "get">) => Promise<boolean>;
@@ -858,6 +969,8 @@ export interface StudioRuntime {
   agentReviewSource?: StudioAgentReviewSourcePort;
   media?: StudioMediaRuntime;
   measure?: StudioMeasurePort;
+  /** Assembly's build as the judge of a cut's edit validity. The engine never imports assembly, so the process supplies it; without it the check holds. */
+  editJudge?: EditJudge | undefined;
   tools?: StudioToolPort;
   production?: StudioProductionPort;
   /** Absent in a process with no editorial renders configured. */

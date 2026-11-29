@@ -1,13 +1,14 @@
 import { createHash } from "node:crypto";
-import { createReadStream } from "node:fs";
-import { open, stat } from "node:fs/promises";
+import { constants, createReadStream } from "node:fs";
+import { copyFile, mkdir, open, stat } from "node:fs/promises";
 import { basename, dirname, join } from "node:path";
 import type { ConstituentFile } from "../media-framing.ts";
 import { loadStudioToolRegistry } from "../../../pipeline/src/hosted/studio/tools.ts";
 import { runToolCommand, type StudioCommandInput } from "../tool-command.ts";
+import { studioReviewPartsDigest } from "../../../core/src/studio/review-media.ts";
 import {
  REVIEW_AUDIO_RATE, REVIEW_MAX_FRAMES, REVIEW_MAX_WINDOWS, REVIEW_MAX_WINDOW_FRAMES, MEDIA_PROBE_TIMEOUT_MS,
- reviewAudioArgs, reviewInputOptions, reviewKeyframeInterval, reviewPictureArgs, reviewWindowArgs,
+ reviewAudioArgs, reviewAudioConcatGraph, reviewInputOptions, reviewKeyframeInterval, reviewPictureArgs, reviewWindowArgs,
  type ReviewProgramMediaType, type ReviewWindow,
 } from "../review-profile.ts";
 import { validateContainer } from "./container.ts";
@@ -20,6 +21,7 @@ export interface ReviewMediaRequest {
  readonly programMediaType: string;
  readonly rate: number | null;
  readonly windows: readonly ReviewWindow[];
+ readonly parts?: readonly { readonly digest: string; readonly mediaType: string }[];
 }
 export interface ReviewMediaOptions { readonly maxOutputBytes?: number }
 export interface ReviewImage {
@@ -83,7 +85,11 @@ function reviewRunner(source: string, digest: string, mediaType: string): { read
     id = filter?.startsWith("select=") ? "review-strip" : "review-preview";
     params.filter = filter ?? "";
    } else if (filter === null) {
-    id = "review-audio";
+    id = args.includes("-ss") ? "review-audio-window" : "review-audio";
+    if (id === "review-audio-window") {
+     params.start = argument("-ss");
+     params.duration = argument("-t");
+    }
    } else {
     const window = args.includes("-ss");
     const short = args.includes("-bsf:a");
@@ -146,8 +152,10 @@ async function reviewLoudness(runTool: ReviewTool, path: string, mediaType: Revi
  const rangeValue = Number(range), peakValue = peak === "-inf" ? null : Number(peak);
  if ((integratedValue !== null && !Number.isFinite(integratedValue)) || !Number.isFinite(rangeValue) || rangeValue < 0 ||
   (peakValue !== null && !Number.isFinite(peakValue))) throw new ReviewMediaError("source_unreadable", "Invalid loudness summary");
- return { integratedLufs: integratedValue === null || integratedValue <= -70 ? null : integratedValue,
-  loudnessRangeLu: rangeValue, truePeakDbtp: peakValue };
+ return {
+  integratedLufs: integratedValue === null || integratedValue <= -70 ? null : integratedValue,
+  loudnessRangeLu: rangeValue, truePeakDbtp: peakValue
+ };
 }
 
 /** Reads only container metadata inside the decoder. No review copy is made. */
@@ -198,7 +206,7 @@ function validRate(rate: unknown): rate is number {
  return typeof rate === "number" && Number.isSafeInteger(rate) && rate >= 1 && rate <= 120;
 }
 function mediaTypeOf(value: string): ReviewProgramMediaType {
- if (value === "video/mp4" || value === "audio/mp4" || value === "audio/mpeg" || value === "audio/wav") return value;
+ if (["video/mp4", "audio/mp4", "audio/mpeg", "audio/wav", "audio/x-wav", "audio/flac", "audio/x-flac"].includes(value)) return value as ReviewProgramMediaType;
  throw new ReviewMediaError("invalid_source", "Unsupported review media type");
 }
 function validateRequest(request: ReviewMediaRequest): void {
@@ -295,7 +303,7 @@ export async function runReviewMedia(path: string, request: ReviewMediaRequest, 
   if (frames < 1) throw new ReviewMediaError("source_unreadable", "Source has no frames at the review rate");
   const version = (await runTool("ffmpeg", ["-version"])).match(/^ffmpeg version\s+(\S+)/m)?.[1];
   if (!version || version.length > 200) throw new ReviewMediaError("worker_unavailable", "ffmpeg version unavailable");
-  const metadataBudget = 4096 + (picture ? request.windows.length * 256 : 0);
+  const metadataBudget = 4096 + request.windows.length * 256;
   let used = metadataBudget;
   async function encodeBounded(args: string[], output: string, fileLimit = MAX_BYTES): Promise<ConstituentFile> {
    const available = Math.min(fileLimit, limit - used - 83);
@@ -334,13 +342,18 @@ export async function runReviewMedia(path: string, request: ReviewMediaRequest, 
   if (used > limit) throw new ReviewMediaError("too_long", "Review output exceeds its limit");
   const files: ConstituentFile[] = [copyFile];
   const windows: Array<{ digest: string; bytes: number; start: number; duration: number }> = [];
-  if (picture) for (const [index, window] of request.windows.entries()) {
+  for (const [index, window] of request.windows.entries()) {
    if (window.start >= frames) throw new ReviewMediaError("invalid_source", "Window starts outside the program");
    const bounded = { start: window.start, duration: Math.min(window.duration, frames - window.start) };
-   const windowPath = join(dir, `review-window-${index}.mp4`);
-   const file = await encodeBounded(reviewWindowArgs(copyPath, windowPath, rate, bounded), windowPath);
-   const windowFacts = await checkPicture(runTool, windowPath, bounded.duration, rate);
-   if (checked?.audio && !windowFacts.audio) throw new ReviewMediaError("source_unreadable", "The review window lost its sound track");
+   const windowPath = join(dir, `review-window-${index}.${picture ? "mp4" : "m4a"}`);
+   const file = await encodeBounded(reviewWindowArgs(copyPath, windowPath, rate, bounded, picture ? "video/mp4" : "audio/mp4"), windowPath);
+   if (picture) {
+    const windowFacts = await checkPicture(runTool, windowPath, bounded.duration, rate);
+    if (checked?.audio && !windowFacts.audio) throw new ReviewMediaError("source_unreadable", "The review window lost its sound track");
+   } else {
+    const audioWindow = await probe(runTool, windowPath, "audio/mp4");
+    if (!audioWindow.streams!.some(item => item.codec_type === "audio") || audioWindow.streams!.some(item => item.codec_type === "video") || !await moovFirst(windowPath)) throw new ReviewMediaError("source_unreadable", "The sound window is unreadable");
+   }
    files.push(file);
    windows.push({ digest: file.digest, bytes: file.size, ...bounded });
   }
@@ -377,5 +390,57 @@ export async function runReviewMedia(path: string, request: ReviewMediaRequest, 
  } catch (error) {
   if (error instanceof ReviewMediaError) throw error;
   throw new ReviewMediaError("source_unreadable", error instanceof Error ? error.message : "Media could not be decoded");
+ }
+}
+
+/** The decoder verifies each framed file against its digest before passing it here. */
+export async function runReviewMediaParts(
+ directory: string, request: ReviewMediaRequest,
+ files: ReadonlyMap<string, string>, options: ReviewMediaOptions = {},
+): Promise<ReviewMediaResult> {
+ const parts = request.parts;
+ if (!parts || parts.length < 2 || parts.length > 500 || request.programMediaType !== "audio/mp4" ||
+  parts.some(part => !/^sha256:[0-9a-f]{64}$/.test(part.digest) || !["audio/mp4", "audio/mpeg", "audio/wav", "audio/x-wav", "audio/flac", "audio/x-flac"].includes(part.mediaType)) ||
+  studioReviewPartsDigest(parts) !== request.sourceDigest) throw new ReviewMediaError("invalid_source", "Invalid sound parts");
+ let sequence: { path: string; digest: string; mediaType: string }[] = parts.map(part => {
+  const path = files.get(part.digest);
+  if (!path) throw new ReviewMediaError("source_missing", "A sound part is missing");
+  return { path, digest: part.digest, mediaType: part.mediaType };
+ });
+ try {
+  let level = 0;
+  while (sequence.length > 1) {
+   const next: typeof sequence = [];
+   for (let start = 0; start < sequence.length; start += 64) {
+    const group = sequence.slice(start, start + 64);
+    if (group.length === 1) { next.push(group[0]!); continue; }
+    const work = join(directory, `concat-${level}-${start}`);
+    await mkdir(work, { mode: 0o700 });
+    const inputs: typeof sequence = [];
+    for (const [index, part] of group.entries()) {
+     const path = join(work, `part-${index}.audio`);
+     // Hard links can resolve to another link's path on macOS, outside this command's private workspace.
+     await copyFile(part.path, path, constants.COPYFILE_FICLONE);
+     inputs.push({ ...part, path });
+    }
+    const workspace = { directory: work, resolveInput: async (name: string): Promise<StudioCommandInput | null> => name === "part-%d.audio" ? { sequence: inputs } : null, deadlineMs: TOOL_TIMEOUT_MS };
+    const result = await runToolCommand(loadStudioToolRegistry(), "ffmpeg", "review-audio-concat", {
+     input: "part-%d.audio", graph: reviewAudioConcatGraph(inputs.length), limit: MAX_BYTES, output: "parts.wav",
+    }, workspace);
+    if (result.exitCode !== 0) throw new ReviewMediaError("source_unreadable", "A sound part could not be decoded");
+    const rendered = await outputFile(join(work, "parts.wav"));
+    if (rendered.size >= MAX_BYTES) throw new ReviewMediaError("too_long", "Concatenated sound exceeds the media limit");
+    next.push({ path: rendered.path, digest: rendered.digest, mediaType: "audio/wav" });
+   }
+   sequence = next;
+   level++;
+  }
+  const rendered = sequence[0]!;
+  const { parts: _parts, ...single } = request;
+  const review = await runReviewMedia(rendered.path, { ...single, sourceDigest: rendered.digest, programMediaType: "audio/wav" }, options);
+  return { ...review, outcome: { ...review.outcome, sourceDigest: request.sourceDigest } };
+ } catch (error) {
+  if (error instanceof ReviewMediaError) throw error;
+  throw new ReviewMediaError("source_unreadable", error instanceof Error ? error.message : "A sound part could not be decoded");
  }
 }

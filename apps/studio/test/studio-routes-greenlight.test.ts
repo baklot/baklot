@@ -2,8 +2,9 @@ import { afterEach, describe, expect, test } from "bun:test";
 import { MemoryStateDatabase } from "../../../packages/pipeline/src/hosted/memory-state.ts";
 import { hostedProductionPath, type Json, type StateDatabase } from "../../../packages/pipeline/src/hosted/production-state.ts";
 import { readStudioPolicy } from "../../../packages/pipeline/src/hosted/studio/production.ts";
+import { isStudioLiveRecord, readStudioLiveHead } from "../../../packages/pipeline/src/hosted/studio/live-feed.ts";
 import { readStudioReviewRefusals, studioReviewRefusalHeadPath, studioReviewRefusalPath } from "../../../packages/pipeline/src/hosted/studio/review-refusals.ts";
-import { studioPolicyPath } from "../../../packages/pipeline/src/hosted/studio/contract.ts";
+import { studioPolicyPath, studioReviewChallengePath } from "../../../packages/pipeline/src/hosted/studio/contract.ts";
 import type { StudioLocalStack } from "../server/local-stack.ts";
 import { pathsWithPrefix } from "./browser-acts.ts";
 import { acceptedProduction, assertionFor, greenlightOf, preparedOf, prepareWith, recordWith, SECOND_TEXT, STALE_VIEW_DIGEST } from "./greenlight-support.ts";
@@ -34,9 +35,12 @@ async function productionSnapshot(db: MemoryStateDatabase, accountId: string, pr
   return JSON.stringify(pairs);
 }
 
-/** The same records as a map from path to value, so a test can name exactly which records a refused request changed. */
+/**
+ * The same records as a map from path to value, so a test can name exactly which records a refused request changed. The live feed's own
+ * record, which it writes after any committed write to the production, is not one of the engine's: nothing reads it but the pages.
+ */
 async function productionRecords(db: MemoryStateDatabase, accountId: string, productionId: string): Promise<ReadonlyMap<string, string>> {
-  const paths = pathsWithPrefix(db, hostedProductionPath(accountId, productionId)).sort();
+  const paths = pathsWithPrefix(db, hostedProductionPath(accountId, productionId)).filter((path) => !isStudioLiveRecord(path)).sort();
   return new Map(await Promise.all(paths.map(async (path) => [path, JSON.stringify(await db.get<Json>(path))] as const)));
 }
 
@@ -168,6 +172,25 @@ describe("a refused greenlight writes nothing to the production", () => {
     expect(shown.call).toMatchObject({ kind: "decide", accept: { enabled: true, passkey: true, hasPasskey: true } });
     preparedOf(await prepareWith(stack, session, productionId, shown.viewDigest));
     expect(await productionSnapshot(db, session.accountId, productionId)).not.toBe(before);
+  });
+
+  test("a prepare writes a passkey challenge that tells the live feed nothing: a person's private preparation is no change anyone should see", async () => {
+    const { stack, db, session, productionId } = await owner("greenlight-private");
+    const address = { accountId: session.accountId, productionId };
+    const shown = await greenlightOf(stack, session, productionId);
+    // The first prepare opens the review version, which is a change everyone with the production may see, and writes a challenge.
+    const first = preparedOf(await prepareWith(stack, session, productionId, shown.viewDigest));
+    const settled = async () => {
+      await Bun.sleep(100);
+      return readStudioLiveHead(db, address);
+    };
+    const before = await settled();
+    expect(before.events.length).toBeGreaterThan(0);
+    // The second writes only another challenge, bound to the same person: the production's own records change, and the feed is told nothing.
+    const second = preparedOf(await prepareWith(stack, session, productionId, shown.viewDigest));
+    expect(second.challengeId).not.toBe(first.challengeId);
+    expect(await db.get(studioReviewChallengePath(address.accountId, address.productionId, second.challengeId))).not.toBeNull();
+    expect(await settled()).toEqual(before);
   });
 
   test("an owner whose grant is revoked answers not_eligible on prepare, and nothing is written", async () => {

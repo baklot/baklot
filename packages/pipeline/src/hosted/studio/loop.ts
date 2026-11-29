@@ -35,7 +35,7 @@ import {
  type StudioGateFinished,
  type StudioProductionView,
 } from "./controller.ts";
-import { fenceStudioWorkDatabase, outstandingStudioActions, readStudioHead, readStudioPlanPointer, studioCommitFence, studioProduction, studioSerializingActions, type StudioAddress } from "./controller-core.ts";
+import { fenceStudioWorkDatabase, outstandingStudioActions, readStudioHead, readStudioPlanPointer, studioCommitFence, studioProduction, studioSerializingActions, type StudioAddress, type StudioCommitFence } from "./controller-core.ts";
 import {
  INTENT_UNIT,
  studioDigest,
@@ -54,10 +54,12 @@ import {
 import { STUDIO_DEPENDENCY_GRAPH, type StudioEvidenceNode, type StudioProductionForm } from "./dependency-graph.ts";
 import { isStudioState, STUDIO_GATE_ACTION_FORMAT, STUDIO_GATE_ACTION_KIND } from "./kind.ts";
 import { StudioFollowOnWaiting, studioAuthorizedInFlight } from "./held-gates.ts";
-import { parseStudioSelector, resolveStudioSelector, studioArtifactCurrency, studioArtifactInputDigest, studioEvidenceNodes, studioGateBinding } from "./graph.ts";
+import { parseStudioSelector, resolveStudioSelector, studioArtifactCurrency, studioArtifactInputDigest, studioEvidenceNodes, studioGateBinding, studioMediumExcludedNodes } from "./graph.ts";
 import { STUDIO_INSTRUMENTS, type StudioInstrumentDeps, type StudioInstrumentRegistry } from "./instruments/index.ts";
-import type { StudioMediaSubjects, StudioMeasurePort } from "./instruments/media/port.ts";
-import { loadStudioCheckCalls, studioAuthorityUnarmed, studioCheckArming, studioCheckStanding, studioInstrumentCost, type StudioConfirmedChecks } from "./control-standing.ts";
+import type { StudioMediaSubjects, StudioMeasurePort, StudioMeasureScope } from "./instruments/media/port.ts";
+import type { EditJudge } from "./edit-judge.ts";
+import type { StudioGenerationClaim } from "./generation-claim.ts";
+import { loadStudioCheckCalls, studioAuthorityUnarmed, studioCheckArming, studioCheckStanding, studioEmptyMeansNotApplicable, studioInstrumentCost, type StudioConfirmedChecks } from "./control-standing.ts";
 import { readStudioProduction } from "./production.ts";
 import { STUDIO_GATE_RELEASE } from "./release-data.ts";
 import { assertStudioWorkActive, readStudioReviewedRelease, studioReleaseScope, StudioWorkStopped, type StudioResumeGate } from "./resume-hold.ts";
@@ -83,6 +85,10 @@ export interface StudioAdvanceRuntime {
  readonly release?: StudioGateRelease | undefined;
  /** Free media measurements use the process's port; the engine never imports a worker. */
  readonly measure?: StudioMeasurePort | undefined;
+ /** Assembly's build as the judge of a cut's edit validity (the engine never imports assembly). Absent: the cut's edit validity holds. */
+ readonly editJudge?: EditJudge | undefined;
+ /** Verified finished-render evidence supplied by the editorial job for this gate invocation. */
+ readonly editorialEvidence?: StudioBindingState["editorialEvidence"];
  readonly clock?: (() => number) | undefined;
  readonly leaseMs: number;
  /** Bind all advancement, including claims and publication, to this work epoch. */
@@ -122,6 +128,7 @@ interface Resolved {
  readonly release: StudioGateRelease;
  readonly deps: StudioInstrumentDeps;
  readonly measure?: StudioMeasurePort | undefined;
+ readonly editorialEvidence?: StudioBindingState["editorialEvidence"];
  readonly clock: () => number;
  readonly leaseMs: number;
  readonly maxClockSkewMs: number;
@@ -146,8 +153,9 @@ function resolve(runtime: StudioAdvanceRuntime): Resolved {
  const catalog = runtime.catalog ?? defaultCatalog;
  return {
   release: runtime.release ?? STUDIO_GATE_RELEASE,
-  deps: { isProven: runtime.isProven, catalog },
+  deps: { isProven: runtime.isProven, catalog, editJudge: runtime.editJudge },
   measure: runtime.measure,
+  editorialEvidence: runtime.editorialEvidence,
   clock: runtime.clock ?? Date.now,
   leaseMs: runtime.leaseMs,
   maxClockSkewMs: runtime.maxClockSkewMs,
@@ -197,6 +205,22 @@ export interface StudioIntentContinuationProjection {
  readonly gates: readonly { readonly gate: string; readonly stationId: CreativeStation; readonly role: string; readonly operationClass: "model-review" }[];
  readonly evidence: readonly { readonly path: string; readonly digest: string }[];
  revalidate(reader: Pick<StateTransaction, "get">): Promise<boolean>;
+}
+
+/**
+ * Whether a media instrument has a file to measure on the intent unit now. A node whose subjects are unavailable or empty runs no
+ * measurement (it holds, or has nothing to check, without reaching the worker), so the preview has no measurement to bound for it:
+ * the intent animatic's narration check sits on every production and measures nothing until the plan has narration and the animatic
+ * holds its scratch takes. This asks whether a measurement happens, not whether the check holds: that is studioAuthorityUnarmed's.
+ * A subject builder that throws counts as measuring.
+ */
+function measuresNow(state: StudioBindingState, node: StudioEvidenceNode): boolean {
+ const entry = STUDIO_INSTRUMENTS[node.instrument];
+ if (entry === undefined || entry.kind !== "media") return false;
+ try {
+  const subjects = entry.subject(state, INTENT_UNIT);
+  return "subjects" in subjects && subjects.subjects.length > 0;
+ } catch { return true; }
 }
 
 /** Bound the ordinary intent pass's possible effects without performing the pass or publishing a plan. */
@@ -276,7 +300,7 @@ export async function prepareStudioIntentContinuation(rt: StudioRuntime, address
      return payload === null || unit === null || studioEvidenceNodes(binding).some((node) => node.unitKind === unit.kind
       && node.gate === payload.gate && node.authority === "instrument" && STUDIO_INSTRUMENTS[node.instrument]?.kind === "media");
     }) || instrumentGates.some((gate) => studioEvidenceNodes(binding).some((node) => node.unitKind === INTENT_UNIT.kind
-     && node.gate === gate && node.authority === "instrument" && STUDIO_INSTRUMENTS[node.instrument]?.kind === "media"
+     && node.gate === gate && node.authority === "instrument" && measuresNow(binding, node)
      && studioInstrumentCost({ node, state: binding, unit: INTENT_UNIT, release, registry: STUDIO_INSTRUMENTS }) !== "judged")))) {
      state = "unresolved";
     } else {
@@ -290,7 +314,7 @@ export async function prepareStudioIntentContinuation(rt: StudioRuntime, address
       const [view, commission] = await Promise.all([source.productionView(), readStudioCommission(db, address)]);
       const scope = studioAgentStageScope(source, view.state, commission);
       const tasks = loadStudioAgentTasks();
-      const resolved = resolve({ isProven: rt.isProven, catalog: rt.catalog, release, clock: rt.clock, leaseMs: rt.leaseMs, maxClockSkewMs: rt.maxClockSkewMs });
+      const resolved = resolve({ isProven: rt.isProven, catalog: rt.catalog, editJudge: rt.editJudge, release, clock: rt.clock, leaseMs: rt.leaseMs, maxClockSkewMs: rt.maxClockSkewMs });
       const confirmed = await loadStudioCheckCalls(db, release, resolved.deps.catalog ?? []);
       for (const gate of possible) {
        const nodes = studioEvidenceNodes(view.state).filter((node) => node.unitKind === INTENT_UNIT.kind && node.gate === gate && node.authority === "agent");
@@ -388,8 +412,11 @@ async function gateNeedsReview(loop: Loop, action: Action): Promise<boolean> {
  return !await reviewedGate(loop, action);
 }
 
-/** Claim-time lease epochs cannot authorize an older action. */
-async function gateAuthorized(reader: Pick<StateTransaction, "get">, address: StudioAddress, action: Action, epoch: string | null, scope?: StudioReplayScope, reviewed?: StudioResumeGate): Promise<boolean> {
+/**
+ * Claim-time lease epochs cannot authorize an older action. This is the one rule for whether a gate may be claimed: the loop claims by it,
+ * and the production driver waits only for a gate it allows, so a gate a Resume left held (the release does not name it) is never waited for.
+ */
+export async function gateAuthorized(reader: Pick<StateTransaction, "get">, address: StudioAddress, action: Action, epoch: string | null, scope?: StudioReplayScope, reviewed?: StudioResumeGate): Promise<boolean> {
  await assertStudioWorkActive(reader, address, epoch);
  if (scope !== undefined) {
   const { assertStudioReplayScope } = await import("./after-act.ts");
@@ -458,6 +485,18 @@ function reasonsOf(error: unknown): string[] {
 
 class StudioWakeDeferred extends Error { }
 
+/**
+ * The lease a gate action is claimed for. A gate that runs a media instrument measures through the process's port, and the result
+ * commits under the lease that claimed the action, so a lease shorter than the measurement would discard a finished measurement and
+ * run it again. The port stops every measurement at its deadlineMs, so the claim is the runtime's lease plus that.
+ */
+function gateLeaseMs(rt: Resolved, unit: StudioUnitRef | null, payload: { readonly gate: string; readonly authority: string } | null): number {
+ const allowance = rt.measure?.deadlineMs ?? 0;
+ if (allowance <= 0 || unit === null || payload === null || payload.authority !== "instrument") return rt.leaseMs;
+ const measures = EVIDENCE.some((node) => node.unitKind === unit.kind && node.gate === payload.gate && node.authority === "instrument" && STUDIO_INSTRUMENTS[node.instrument]?.kind === "media");
+ return measures ? rt.leaseMs + allowance : rt.leaseMs;
+}
+
 /** Claims one studio gate action and runs it. Returns false when the claim is unavailable. */
 async function claimAndRun(loop: Loop, action: Action, gate: string, authority: "instrument" | "agent", freeOnly = false, wake?: { readonly reviewed: StudioResumeGate; readonly untilMs: number }): Promise<boolean> {
  const production = await studioProduction(loop.db, loop.address);
@@ -492,7 +531,7 @@ async function claimAndRun(loop: Loop, action: Action, gate: string, authority: 
  });
  const claimId = `${STUDIO_LOOP_OWNER}:${action.id}:${action.epoch + 1}:${production.revision}`;
  let lease: Lease | null;
- try { lease = await repository.claim(loop.address.productionId, action.id, production.revision, STUDIO_LOOP_OWNER, claimId, loop.rt.leaseMs, loop.epoch); }
+ try { lease = await repository.claim(loop.address.productionId, action.id, production.revision, STUDIO_LOOP_OWNER, claimId, gateLeaseMs(loop.rt, unit, payload), loop.epoch); }
  catch (error) { if (error instanceof StudioWakeDeferred) return false; throw error; }
  if (lease === null) return false;
  try {
@@ -870,6 +909,8 @@ export interface StudioInstrumentOutcomeOptions {
  readonly measure?: StudioMeasurePort;
  readonly registry?: StudioInstrumentRegistry;
  readonly nodes?: readonly StudioEvidenceNode[];
+ /** Where the measurement runs: the production whose grants the files are read through, the gate action's claim a paid read is metered under, and the state fence the gate's binding was read from (#279). */
+ readonly scope?: { readonly address: StudioAddress; readonly claim?: StudioGenerationClaim | undefined; readonly fence?: StudioCommitFence | undefined };
 }
 
 /** A unit-kind-only call is synchronous for the document-only legacy callers. */
@@ -881,10 +922,16 @@ export function instrumentOutcome(state: StudioBindingState, unitInput: UnitKind
  const confirmed = options.confirmed ?? new Map();
  const catalog = deps.catalog ?? [];
  const form = formOf(state);
- const notRequired: { instrument: string; form: string }[] = [];
+ const notRequired: { instrument: string; form: string; medium?: "audio" }[] = [];
  const parts: (StudioInstrumentCheck[] | Promise<StudioInstrumentCheck[]>)[] = [];
  const ran = new Set<string>();
  const nodes = (options.nodes ?? studioEvidenceNodes(state)).filter((node) => node.unitKind === unit.kind && node.gate === gate && node.authority === "instrument");
+ if (options.nodes === undefined) {
+  // A node outside the production's medium is listed as not required, never counted as passed.
+  for (const node of studioMediumExcludedNodes(state)) {
+   if (node.unitKind === unit.kind && node.gate === gate && node.authority === "instrument") notRequired.push({ instrument: node.instrument, form: form ?? "audio", medium: "audio" });
+  }
+ }
  for (const node of nodes) {
   if (form !== null && node.requiredFor !== undefined && !node.requiredFor.includes(form as StudioProductionForm)) {
    notRequired.push({ instrument: node.instrument, form });
@@ -937,6 +984,14 @@ export function instrumentOutcome(state: StudioBindingState, unitInput: UnitKind
    }]);
    continue;
   }
+  if (subjects.subjects.length === 0 && node.decides === "required" && !studioEmptyMeansNotApplicable(registry, node.instrument)) {
+   // The evaluated view holds such a check (studioAuthorityUnarmed). The run records the same hold, never a pass that measured nothing.
+   parts.push([{
+    instrument: node.instrument, check: "measure", result: "held",
+    reasons: [`no_subject: ${node.instrument} found nothing to measure for this unit, and its entry does not say that means the check does not apply`]
+   }]);
+   continue;
+  }
   for (const subject of subjects.subjects) {
    const medium = subject.medium;
    const standing = studioCheckStanding({ node, medium, release, confirmed, judgeModel: null, catalog, judged: false });
@@ -961,7 +1016,9 @@ export function instrumentOutcome(state: StudioBindingState, unitInput: UnitKind
    const checks = Object.keys(entry.labels).filter((check) => !entry.judged.includes(check)
     || (node.decides !== "never" && arming?.judge != null && arming.checks.includes(check)));
    const judge = checks.some((check) => entry.judged.includes(check)) ? arming?.judge ?? null : null;
-   parts.push(Promise.resolve().then(() => entry.operation(subject, { measure, checks, judge })).then((measured): StudioInstrumentCheck[] => {
+   const scope: StudioMeasureScope | undefined = options.scope === undefined ? undefined
+    : { ...options.scope, node, step: studioDigest({ actionId, instrument: node.instrument, medium, files: subject.files.map((file) => file.digest), checks }) };
+   parts.push(Promise.resolve().then(() => entry.operation(subject, { measure, checks, judge, ...(scope === undefined ? {} : { scope }) })).then((measured): StudioInstrumentCheck[] => {
     if ("unavailable" in measured) return [{
      instrument: node.instrument, check: "measure", medium, result: "held", reasons: [measured.unavailable],
      ...(standing.decides === false ? { decides: false as const } : {})
@@ -1026,7 +1083,8 @@ async function runGate(db: StateDatabase, address: StudioAddress, lease: Lease, 
  const unit = studioUnitOf(payload.unitId);
  if (unit === null) throw new StudioControllerRefused("unknown unit", [`action ${lease.actionId} names no studio unit`]);
  const fence = await studioCommitFence(db, address);
- const state = await loadStudioBindingState(db, address, rt.release);
+ // The state the gate was enqueued on: the evaluated one. A take gate's `@approved` still and a cut gate's accepted takes exist only in the evaluation's qualified table, so a plain binding state could neither rebuild their binding nor give an instrument its subject.
+ const state = (await readStudioProductionView(db, address, rt.release)).state;
  const selected = payload.authority === "instrument" && payload.cost !== undefined ? nodesOfCost(state, unit, payload.gate, payload.cost) : undefined;
  const group = selected === undefined ? undefined : { cost: payload.cost!, instruments: selected.map((node) => node.instrument) };
  const aggregate = payload.authority === "instrument" && payload.cost === undefined && nodesOfCost(state, unit, payload.gate, "judged").length === 0
@@ -1050,8 +1108,9 @@ async function runGate(db: StateDatabase, address: StudioAddress, lease: Lease, 
    await assertStudioWorkActive(db, address, expectedEpoch);
    if (rt.clock() >= wake.untilMs) throw new StudioWakeDeferred();
   }
-  outcome = await instrumentOutcome(state, unit, payload.gate, lease.actionId, rt.release, rt.deps,
-   { confirmed, ...(selected === undefined ? {} : { nodes: selected }), ...(rt.measure === undefined ? {} : { measure: rt.measure }) });
+  const measuredState = payload.gate === "assembly" && rt.editorialEvidence !== undefined ? { ...state, editorialEvidence: rt.editorialEvidence } : state;
+  outcome = await instrumentOutcome(measuredState, unit, payload.gate, lease.actionId, rt.release, rt.deps,
+   { confirmed, scope: { address, claim: { lease, expectedRevision }, fence }, ...(selected === undefined ? {} : { nodes: selected }), ...(rt.measure === undefined ? {} : { measure: rt.measure }) });
  }
  return finishStudioGateAction(db, address, { lease, expectedRevision, outcome }, {
   clock: rt.clock, maxClockSkewMs: rt.maxClockSkewMs, fence, expectedEpoch,

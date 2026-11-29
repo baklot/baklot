@@ -18,14 +18,14 @@
       "titles",
       "captions"
     ],
-    "primary": null
+    "primary": "titles"
   },
   "maker": {
     "kind": "agent",
     "role": "caption"
   },
   "readers": [
-    "caption"
+    "voice-director"
   ],
   "change": null,
   "flow": {

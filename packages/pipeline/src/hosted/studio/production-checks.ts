@@ -27,10 +27,10 @@ export interface StudioShotCheck {
 }
 
 /** Only the latest instrument result for each shot gate and cost group on the current binding is shown. */
-export async function readStudioProductionChecks(rt: StudioRuntime, address: StudioAddress, view: StudioProductionView): Promise<ReadonlyMap<string, readonly StudioShotCheck[]>> {
+export async function readStudioProductionChecks(rt: StudioRuntime, address: StudioAddress, view: StudioProductionView, kinds: readonly string[] = ["shot"]): Promise<ReadonlyMap<string, readonly StudioShotCheck[]>> {
  const result = new Map<string, StudioShotCheck[]>();
  if (view.run === null || view.evaluation === null) return result;
- const units = new Map(view.evaluation.units.filter((entry) => entry.unit.kind === "shot").map((entry) => [entry.unit.id, entry] as const));
+ const units = new Map(view.evaluation.units.filter((entry) => kinds.includes(entry.unit.kind)).map((entry) => [entry.unit.id, entry] as const));
  const same = (left: WorkflowBinding, right: WorkflowBinding) => studioDigest(left) === studioDigest(right);
  const latest = new Map<string, WorkflowEvidence>();
  for (const evidence of view.run.evidence) {

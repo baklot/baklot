@@ -18,9 +18,9 @@ import type { ArtifactRef, EngineGate, EngineStation, HumanStage, UnitKind } fro
 import type { StudioPolicySnapshot } from "../../../../core/src/studio/policy.ts";
 import type { StudioGateRelease } from "../../../../core/src/studio/gate-release.ts";
 import type { ProductionPlanV3 } from "../../../../core/src/production-plan-v3.ts";
-import type { StudioConsumedSharedAsset } from "../../../../core/src/studio/revision.ts";
+import type { StudioConsumedSharedAsset, StudioRevision } from "../../../../core/src/studio/revision.ts";
 import type { StudioReviewVersion } from "../../../../core/src/studio/review.ts";
-import { getDefaultPipelineSpec } from "../../gates.ts";
+import { studioPipelineFor } from "./pipelines.ts";
 import type { BacklotRunState, StationRunState } from "../../run.ts";
 import type { PipelineSpec, StationSlug } from "../../schema.ts";
 import { hostedActionId } from "../controller.ts";
@@ -36,17 +36,20 @@ import { loadStudioSeriesLink } from "./scope-store.ts";
 import { effectiveStudioArtifacts, loadStudioLayers, studioAssetVersionRefs } from "./effective.ts";
 import { readStudioProjects, studioPlacementOf } from "./projects.ts";
 import { assertStudioWorkActive, type StudioResumeIntent, type StudioResumePlanRef } from "./resume-hold.ts";
+import { loadStudioAppliedEscalations } from "./applied-escalations.ts";
 import { studioShotAttempts, type StudioShotAttempts } from "./attempts.ts";
 import { buildStudioBindingState } from "./binding-state.ts";
 import {
  CUT_UNIT,
  INTENT_UNIT,
+ STUDIO_AUDIO_COMPILED_CONTRACT_TYPES,
  STUDIO_COMPILED_CONTRACT_TYPES,
  UNIT_KIND_STATION,
  shotUnit,
  studioSubjectKey,
  studioUnitOf,
  studioDigest,
+ studioArtifactRevisionPath,
  type StudioArtifactSnapshot,
  type StudioBindingState,
  type StudioCompileFailure,
@@ -68,10 +71,13 @@ import { STUDIO_INSTRUMENTS } from "./instruments/index.ts";
 import { resolveStudioSelector, studioArtifactCurrency, studioArtifactInputDigest, studioDecisionBinding, studioEvidenceNodes, studioGateBinding } from "./graph.ts";
 import { STUDIO_GATE_ACTION_FORMAT, STUDIO_GATE_ACTION_KIND, STUDIO_HEAD_FORMAT, STUDIO_RUN_FORMAT, isStudioState } from "./kind.ts";
 import { compileStudioPlan, type StudioCompileDocument, type StudioPlanCompileResult } from "./plan-compile.ts";
+import { compileStudioAudioPlan, type StudioAudioPlanCompileResult } from "./plan-compile-audio.ts";
+import { readStudioAudioPlanProvenance, studioAudioPlanProvenancePath, studioAudioPlanSources } from "./audio/plan-provenance.ts";
+import { productionMedium } from "./commission-store.ts";
 import { readStudioPolicy } from "./production.ts";
-import { loadStudioReviewState, openStudioReviewVersion, readStudioReviewChallenge, reviewTargetsOf, studioHumanAuthority, studioLiveFenceOf, studioReviewSequence, type StudioHumanAuthority, type StudioLiveReview, type StudioReviewBinding, type StudioReviewState, type StudioRoundItem } from "./review.ts";
+import { loadStudioReviewState, openStudioReviewVersion, readStudioReviewChallenge, reviewTargetsOf, studioHumanAuthority, studioLiveFenceOf, studioReviewSequence, studioRoundArtifactDigest, type StudioHumanAuthority, type StudioLiveReview, type StudioReviewBinding, type StudioReviewState, type StudioRoundItem } from "./review.ts";
 import { readStudioReviewVersion } from "./review-records.ts";
-import { STUDIO_STAGE_MODULES } from "./stages/index.ts";
+import { studioStageRequiresRenderedGateInputs } from "./rendered-gate-inputs.ts";
 import {
  PLAN_ARTIFACT,
  StudioControllerRefused,
@@ -222,6 +228,11 @@ export interface StudioStillRoundInput extends StudioOpeningInput {
  readonly shotIds: readonly string[];
 }
 
+/** A take round judges the current take of each shot named. */
+export interface StudioTakeRoundInput extends StudioOpeningInput {
+ readonly shotIds: readonly string[];
+}
+
 /** The intent review stages: the greenlight at board or plan, and the screening (03 section 1.1). */
 export type StudioIntentReviewStage = Extract<HumanStage, "board" | "plan" | "screening">;
 
@@ -262,8 +273,9 @@ export async function loadStudioBindingState(db: StateDatabase, address: StudioA
    const policy = await readStudioPolicy(db, address);
    const artifacts = await loadStudioArtifacts(db, address);
    const series = await loadStudioSeriesLink(db, address.accountId, artifacts);
+   const medium = await productionMedium(db, address);
    if (studioPlacementOf(await readStudioProjects(db, address.accountId), address.productionId) !== null) continue;
-   return buildStudioBindingState({ productionId: address.productionId, artifacts, policy, release, series });
+   return buildStudioBindingState({ productionId: address.productionId, artifacts, policy, release, series, medium });
   }
   const observed = new Map<string, string>();
   let moved = false;
@@ -289,6 +301,7 @@ export async function loadStudioBindingState(db: StateDatabase, address: StudioA
   let failed = false;
   try {
    const policy = await readStudioPolicy(reader, address);
+   const medium = await productionMedium(reader, address);
    const own = await loadStudioArtifacts(reader, address);
    const layers = await loadStudioLayers(reader, address);
    const { artifacts, sources } = effectiveStudioArtifacts(own, layers);
@@ -296,7 +309,7 @@ export async function loadStudioBindingState(db: StateDatabase, address: StudioA
     ? await loadStudioSeriesLink(reader, address.accountId, own)
     : layers.series === null ? null : { seriesId: layers.series.seriesId, artifacts: layers.seriesState };
    result = buildStudioBindingState({
-    productionId: address.productionId, artifacts, policy, release, series,
+    productionId: address.productionId, artifacts, policy, release, series, medium,
     ...(layers.placement === null ? {} : {
      layers: {
       placement: {
@@ -377,14 +390,19 @@ function consumedByCompiledPlan(state: StudioBindingState, plan: ProductionPlanV
  return result.length === 0 ? undefined : result;
 }
 
-/** Select and compile the exact contract inputs used by the intent loop. */
-export function compileStudioPlanFromState(state: StudioBindingState): StudioPlanCompileResult {
+/** What a compile of the current contract documents gives: plan v3 for picture, the audio plan for a sound-only production. */
+export type StudioMediumCompileResult = StudioPlanCompileResult | StudioAudioPlanCompileResult;
+
+/** Select and compile the exact contract inputs used by the intent loop, by the production's medium. */
+export function compileStudioPlanFromState(state: StudioBindingState): StudioMediumCompileResult {
+ const audio = (state.medium ?? "picture") === "audio";
+ const types: readonly string[] = audio ? STUDIO_AUDIO_COMPILED_CONTRACT_TYPES : STUDIO_COMPILED_CONTRACT_TYPES;
  const documents: StudioCompileDocument[] = [];
  for (const artifact of state.artifacts.values()) {
-  if (!(STUDIO_COMPILED_CONTRACT_TYPES as readonly string[]).includes(artifact.type) || artifact.content === null) continue;
+  if (!types.includes(artifact.type) || artifact.content === null) continue;
   documents.push({ artifactId: artifact.artifactId, type: artifact.type, revision: artifact.revision, digest: artifact.digest, content: artifact.content });
  }
- return compileStudioPlan(documents);
+ return audio ? compileStudioAudioPlan(documents) : compileStudioPlan(documents);
 }
 
 /**
@@ -404,7 +422,16 @@ export async function recompileStudioPlan(db: StateDatabase, address: StudioAddr
   if (!compiled.ok) throw new StudioIntentBindingChanged();
  }
  if (!compiled.ok) return { changed: false, pointer, failures: compiled.failures };
- if (pointer !== null && pointer.digest === compiled.digest) return { changed: false, pointer, failures: [] };
+ const audioSources = "recordings" in compiled.plan ? await studioAudioPlanSources(db, address, state, compiled.inputs) : null;
+ if (pointer !== null && pointer.digest === compiled.digest) {
+  if (audioSources === null) return { changed: false, pointer, failures: [] };
+  const plan = await db.get<StudioRevision>(studioArtifactRevisionPath(address.accountId, address.productionId, PLAN_ARTIFACT, pointer.revision));
+  const previous = plan === null ? null : readStudioAudioPlanProvenance(
+   await db.get(studioAudioPlanProvenancePath(address, pointer.revision, pointer.digest)),
+   { artifactId: PLAN_ARTIFACT, revision: pointer.revision, digest: pointer.digest }, plan.inputs,
+  );
+  if (previous !== null && canonicalStateJson(previous.inputs) === canonicalStateJson(audioSources)) return { changed: false, pointer, failures: [] };
+ }
 
  const inputs = studioArtifactInputDigest(state, PLAN_ARTIFACT);
  if (!inputs.ok) {
@@ -427,7 +454,7 @@ export async function recompileStudioPlan(db: StateDatabase, address: StudioAddr
    digest: compiled.digest,
    author: { kind: "system", component: "studio.compile" },
    origin: "transform",
-   summary: "Compiled the contract documents into plan v3",
+   summary: (state.medium ?? "picture") === "audio" ? "Compiled the contract documents into the audio plan" : "Compiled the contract documents into plan v3",
    inputs: compiled.inputs,
    inputDigest: inputs.digest,
   },
@@ -443,7 +470,8 @@ export async function recompileStudioPlan(db: StateDatabase, address: StudioAddr
    },
   },
   undefined,
-  consumedByCompiledPlan(state, compiled.plan),
+  "recordings" in compiled.plan ? undefined : consumedByCompiledPlan(state, compiled.plan),
+  audioSources ?? undefined,
  ).catch((error: unknown) => {
   if (options.reviewedCompile !== undefined && (error instanceof StudioArtifactConflict || error instanceof StudioArtifactRefused)) throw new StudioIntentBindingChanged();
   throw error;
@@ -477,7 +505,7 @@ export async function startStudioIntent(db: StateDatabase, address: StudioAddres
 
  const scope = scopeOf(address);
  const at = nowOf(options);
- const published = await publishJsonValue(db, scope, "studio-run", asJson(intentRun(address.productionId, getDefaultPipelineSpec(), iso(at))));
+ const published = await publishJsonValue(db, scope, "studio-run", asJson(intentRun(address.productionId, studioPipelineFor(await productionMedium(db, address)), iso(at))));
  const productionPath = productionPathOf(address);
  const headPath = headPathOf(address);
 
@@ -604,7 +632,7 @@ async function viewOf(db: StateDatabase, address: StudioAddress, initialState: S
   const review = await loadStudioReviewState(db, address);
   const human = studioHumanAuthority(review, state.policy, production, address.accountId);
   const evaluation = run === null ? null : evaluateStudio({
-   state, run, human, policy: state.policy, pipeline: getDefaultPipelineSpec(),
+   state, run, human, policy: state.policy, pipeline: studioPipelineFor(state.medium ?? "picture"),
    productionId: address.productionId, confirmed, catalog, mediaOf: (current, unit, node) => {
     const entry = STUDIO_INSTRUMENTS[node.instrument];
     if (entry !== undefined && entry.kind === "media") {
@@ -652,7 +680,7 @@ function gateRunReasons(view: StudioProductionView, evaluation: StudioEvaluation
  if (gate === "cut_lock") {
   const decision = studioArtifactCurrency(view.state, "edit-decision");
   if (!decision.current) reasons.push(`the edit decision is not current: ${decision.reasons.join("; ") || "no current revision"}`);
-  if (STUDIO_STAGE_MODULES.cut.requiresRenderedGateInputs) {
+  if (studioStageRequiresRenderedGateInputs("cut")) {
    const proxy = studioArtifactCurrency(view.state, "cut-proxy");
    if (!proxy.current) reasons.push(`the cut proxy is not current: ${proxy.reasons.join("; ") || "no current revision"}`);
   }
@@ -660,7 +688,7 @@ function gateRunReasons(view: StudioProductionView, evaluation: StudioEvaluation
  if (gate === "assembly") {
   const cutLock = gateStatusOf(evaluation.graph, CUT_UNIT.id, "cut_lock");
   if (cutLock !== "passed") reasons.push(`assembly waits for cut_lock to pass: cut_lock is ${cutLock ?? "absent"}`);
-  if (STUDIO_STAGE_MODULES.qc.requiresRenderedGateInputs) {
+  if (studioStageRequiresRenderedGateInputs("qc")) {
    for (const artifactId of ["program-mix", "finished-cut"] as const) {
     const artifact = studioArtifactCurrency(view.state, artifactId);
     if (!artifact.current) reasons.push(`${artifactId} is not current: ${artifact.reasons.join("; ") || "no current revision"}`);
@@ -899,7 +927,7 @@ export function studioGatePolicies(policy: StudioPolicySnapshot, station: Engine
 export async function readStudioWorkflow(db: StateDatabase, address: StudioAddress, options: { readonly release: StudioGateRelease }): Promise<StudioWorkflowView> {
  const production = await studioProduction(db, address);
  const state = await loadStudioBindingState(db, address, options.release);
- const pipeline = getDefaultPipelineSpec();
+ const pipeline = studioPipelineFor(state.medium ?? "picture");
  const intent = pipeline.stations.find((station) => station.slug === INTENT_STATION);
  if (intent === undefined) throw new StudioControllerRefused("the pipeline has no intent station", [INTENT_STATION]);
 
@@ -930,7 +958,7 @@ export async function readStudioWorkflow(db: StateDatabase, address: StudioAddre
   }
  }
 
- const plan = state.plan;
+ const plan = (state.medium ?? "picture") === "audio" && state.audioPlan !== undefined && state.audioPlan !== null ? state.audioPlan : state.plan;
  const head = view.head;
  return {
   productionId: address.productionId,
@@ -966,12 +994,12 @@ function stillRoundItem(state: StudioBindingState, shotId: string): StudioRoundI
  return { shotId, stillDigest: candidate.digest, contractDigest: contract.digest, canonRefsDigest: studioDigest(canon.entries), binding: gate.binding };
 }
 
-/** The binding of a round (L25, 03 section 4.2): the sorted four-tuples, the sorted item bindings, and the gate's digests. */
+/** The binding of a round (L25, 03 section 4.2): the sorted tuples, the sorted item bindings, and the gate's digests. */
 function roundBinding(items: readonly StudioRoundItem[]): StudioReviewBinding {
  const sorted = [...items].sort((a, b) => (a.shotId < b.shotId ? -1 : a.shotId > b.shotId ? 1 : 0));
  const first = sorted[0]!.binding;
  return {
-  artifactDigest: studioDigest(sorted.map(({ shotId, stillDigest, contractDigest, canonRefsDigest }) => ({ shotId, stillDigest, contractDigest, canonRefsDigest }))),
+  artifactDigest: studioRoundArtifactDigest(items),
   inputDigest: studioDigest(sorted.map((item) => item.binding)),
   rubricDigest: first.rubricDigest,
   configDigest: first.configDigest,
@@ -1015,6 +1043,44 @@ export async function openStudioStillRound(db: StateDatabase, address: StudioAdd
  return openStudioReviewVersion(db, address, { stage: "still", round: items, binding: roundBinding(items), ...openingOf(input, production), artifactFence, reviewSequence, candidates }, { ...options, expectedEpoch: fenced.epoch });
 }
 
+/** The take a round judges for one shot, beside the approved still it was made from: its review gate's binding and the digests the round records. */
+function takeRoundItem(state: StudioBindingState, shotId: string): StudioRoundItem {
+ const candidate = studioCandidate(state, "take", shotId);
+ if (!candidate.ok || !candidate.current) throw new StudioControllerRefused(`shot ${shotId} has no current take to review`, candidate.reasons);
+ const approved = state.qualified?.get("approved")?.get(shotUnit(shotId).id);
+ if (approved === undefined || !("artifactId" in approved)) throw new StudioControllerRefused(`shot ${shotId} has no approved still behind its take`, [shotId]);
+ const gate = studioGateBinding(state, shotUnit(shotId), "review");
+ if (!gate.ok) throw new StudioControllerRefused(`the review gate of ${shotId} is unbound`, gate.reasons);
+ const contract = state.shotContracts.get(shotId);
+ if (contract === undefined || !("digest" in contract)) throw new StudioControllerRefused(`shot ${shotId} has no compiled contract`, [shotId]);
+ return { shotId, takeDigest: candidate.digest, contractDigest: contract.digest, stillDigest: approved.digest, binding: gate.binding };
+}
+
+/**
+ * Opens a round of takes: one version over the current take of each shot named, current for each of them. It mirrors the
+ * round of stills, and judges the review gate, so the person is the check while no confirmed judge decides it.
+ */
+export async function openStudioTakeRound(db: StateDatabase, address: StudioAddress, input: StudioTakeRoundInput, options: StudioClockOptions = {}): Promise<StudioReviewVersion> {
+ const fenced = await fenceStudioWorkDatabase(db, address, options.expectedEpoch);
+ db = fenced.db;
+ const artifactFence = await studioArtifactFence(db, address);
+ const reviewSequence = await studioReviewSequence(db, address);
+ // The approved still behind each take is read from the qualified table, which only the production view computes.
+ const view = await readStudioProductionView(db, address, input.release);
+ if (view.run === null) throw new StudioControllerRefused("the production has no run to review takes of", ["intent is not started"]);
+ const production = view.production;
+ const state = view.state;
+ const shotIds = [...new Set(input.shotIds)].sort();
+ if (shotIds.length === 0) throw new StudioControllerRefused("a take round names at least one shot", ["no shot is named"]);
+ const items = shotIds.map((shotId) => takeRoundItem(state, shotId));
+ const candidates = Object.fromEntries(shotIds.map((shotId) => {
+  const candidate = studioCandidate(state, "take", shotId);
+  if (!candidate.ok || !candidate.current) throw new StudioControllerRefused(`shot ${shotId} has no current take to review`, candidate.reasons);
+  return [shotId, candidate.artifactId];
+ }));
+ return openStudioReviewVersion(db, address, { stage: "take", round: items, binding: roundBinding(items), ...openingOf(input, production), artifactFence, reviewSequence, candidates }, { ...options, expectedEpoch: fenced.epoch });
+}
+
 /** Opens the cut review: one version over the production, bound to the cut lock gate (L20, L33). */
 export async function openStudioCutReview(db: StateDatabase, address: StudioAddress, input: StudioOpeningInput, options: StudioClockOptions = {}): Promise<StudioReviewVersion> {
  const fenced = await fenceStudioWorkDatabase(db, address, options.expectedEpoch);
@@ -1028,7 +1094,9 @@ export async function openStudioCutReview(db: StateDatabase, address: StudioAddr
  if (cutWaiting !== undefined) throw new StudioControllerRefused("the cut review waits for the cut's prerequisites", [`cut_lock ${cutWaiting}`]);
  const gate = studioGateBinding(state, CUT_UNIT, "cut_lock");
  if (!gate.ok) throw new StudioControllerRefused("the cut review is not bound", gate.reasons);
- return openStudioReviewVersion(db, address, { stage: "cut", subject: { kind: "production" }, binding: gate.binding, ...openingOf(input, production), artifactFence, reviewSequence }, { ...options, expectedEpoch: fenced.epoch });
+ const decision = studioDecisionBinding(state, "cut", { kind: "production" });
+ if (!decision.ok) throw new StudioControllerRefused("the cut decision is not bound", decision.reasons);
+ return openStudioReviewVersion(db, address, { stage: "cut", subject: { kind: "production" }, binding: decision.binding, ...openingOf(input, production), artifactFence, reviewSequence }, { ...options, expectedEpoch: fenced.epoch });
 }
 
 /** Opens an intent review: the greenlight for board or plan, or the screening (L22). */
@@ -1056,7 +1124,8 @@ export async function openStudioEscalation(db: StateDatabase, address: StudioAdd
  const reviewSequence = await studioReviewSequence(db, address);
  const view = await readStudioProductionView(db, address, input.release);
  if (view.run === null) throw new StudioControllerRefused("the production has no run to escalate", ["intent is not started"]);
- const attempts = studioShotAttempts({ state: view.state, run: view.run, review: view.review, policy: view.state.policy, shotId });
+ const applied = await loadStudioAppliedEscalations(db, address, view.review);
+ const attempts = studioShotAttempts({ state: view.state, run: view.run, review: view.review, policy: view.state.policy, shotId, applied });
  if (!attempts.escalation.required) throw new StudioControllerRefused(`shot ${shotId} needs no escalation`, [`its still and take budgets are not used up for ${shotId}`]);
  const bound = studioDecisionBinding(view.state, "escalation", { kind: "shot", shotId });
  if (!bound.ok) throw new StudioControllerRefused(`the escalation of ${shotId} is not bound`, bound.reasons);
@@ -1095,7 +1164,9 @@ export async function readStudioLiveReviewBindings(db: StateDatabase, address: S
   for (const target of reviewTargetsOf(record.version)) {
    const unit = studioUnitOf(target.unitId);
    if (unit === null || !challenge.subjectKeys.includes(target.subjectKey)) continue;
-   const gate = studioGateBinding(view.state, unit, target.gate as EngineGate);
+   const gate = record.version.stage === "cut"
+    ? studioDecisionBinding(view.state, "cut", record.version.subject)
+    : studioGateBinding(view.state, unit, target.gate as EngineGate);
    if (gate.ok) bindings[target.subjectKey] = gate.binding;
   }
   if (record.version.stage === "escalation") {

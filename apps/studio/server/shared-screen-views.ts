@@ -6,6 +6,8 @@ import type { AssetScreenView, ProductionLibraryView, ProductionSharedView, Proj
 import type { StudioAssetRef } from "../../../packages/core/src/studio/asset-ref.ts";
 import type { StudioAssetMaking } from "../../../packages/pipeline/src/hosted/studio/asset-new.ts";
 import { studioDigest } from "../../../packages/pipeline/src/hosted/studio/contract.ts";
+import { STUDIO_SHARED_ASSETS } from "../../../packages/core/src/studio/shared-assets.ts";
+import type { StudioSharedWorkBrief } from "../../../packages/pipeline/src/hosted/studio/shared-work.ts";
 
 function sharedProject(project: StudioProjectRow): SharedProject {
  return { projectId: project.projectId, kind: project.kind, title: project.title, kindWord: project.kindWord, placeName: project.placeName };
@@ -81,6 +83,22 @@ export function makingScreenView(accountId: string, asset: StudioAssetRef, holde
  };
 }
 
+/** A request queued for the connected assistant, before its first proposal: the page says it is being made, in the mock's words. */
+export function queuedScreenView(accountId: string, asset: StudioAssetRef, holder: SharedProject, brief: StudioSharedWorkBrief, hasPasskey: boolean): AssetScreenView {
+ const request = brief.request;
+ const name = request?.name ?? asset.key;
+ return {
+  accountId, asset, name, kindLabel: STUDIO_SHARED_ASSETS.kinds.find((entry) => entry.id === request?.kind)?.label ?? "Shared asset", holder, craft: null,
+  purpose: request?.words ?? "A shared asset your assistant is making.", state: { kind: "making", status: "queued" },
+  call: { kind: "made", line: "", mayAsk: false }, madeBy: null, blocks: [], image: null,
+  checked: { tools: [], reads: [], empty: "Nothing to check yet.", toolsEmpty: "No tool measures this.", agentsEmpty: "No agent has read this yet." },
+  files: (request?.files ?? []).map((file) => ({ name: file.name, line: `Added by you, ${studioDayMonth(brief.createdAt, "UTC")}` })),
+  versions: [], compare: null, uses: [], ifYouAccept: [], notes: [], withdraw: null, value: null, recompileWaiting: 0,
+  making: { actionId: brief.workId, status: "queued", version: 1, quote: null, held: null, hasPasskey, again: null },
+  viewDigest: studioDigest({ asset, workId: brief.workId, status: "queued" }),
+ };
+}
+
 export function productionSharedScreenView(view: StudioProductionSharedView): ProductionSharedView {
  return { productionId: view.productionId, partOf: view.partOf.map(sharedProject), noun: view.noun, continuity: view.continuity, released: view.released,
   groups: view.groups.map((group) => ({ from: sharedProject(group.project), assets: group.assets.map((item) => ({ asset: item.asset, name: item.name, version: item.version, state: item.state, usedOn: item.stages.map(({ id, label }) => ({ id, label })), link: item.link })) })), adds: view.adds };
@@ -100,7 +118,7 @@ export function productionLibraryScreenView(view: StudioProductionLibraryView, o
   return url;
  };
  return { productionId: view.productionId, kinds: view.kinds.filter((kind) => kind.id !== "all"), kind: view.kind === "all" ? null : view.kind,
-  items: view.items.map((item) => ({ kind: item.kind, caption: item.caption, text: item.text, details: item.details, model: item.model,
+  items: view.items.map((item) => ({ artifactId: item.artifactId, kind: item.kind, caption: item.caption, text: item.text, details: item.details, model: item.model,
    settled: owner && item.settledMicros !== null ? studioMoney(item.settledMicros) : null, stage: item.stage === null ? null : { id: item.stage.id, label: item.stage.label },
-   media: { kind: item.media.kind, url: urlOf(item) } })) };
+   held: item.held, media: item.held === null ? { kind: item.media.kind, url: urlOf(item) } : null })) };
 }

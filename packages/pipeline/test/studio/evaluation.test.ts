@@ -17,7 +17,7 @@ import {
 } from "../../src/hosted/studio/contract.ts";
 import { STUDIO_RUN_FORMAT } from "../../src/hosted/studio/kind.ts";
 import { evaluateStudio, studioCandidate, studioUnitPolicies, type StudioEvaluation } from "../../src/hosted/studio/evaluation.ts";
-import { studioArtifactInputDigest, studioGateBinding } from "../../src/hosted/studio/graph.ts";
+import { studioArtifactInputDigest, studioDecisionBinding, studioGateBinding } from "../../src/hosted/studio/graph.ts";
 import type { StudioHumanAuthority } from "../../src/hosted/studio/review.ts";
 import type { Json } from "../../src/hosted/production-state.ts";
 import { loadPipeline } from "../../src/load.ts";
@@ -162,7 +162,9 @@ function passed(state: StudioBindingState, unitId: string, gate: EngineGate, aut
 }
 
 function approval(state: StudioBindingState, unitId: string, gate: EngineGate, stage: string, approved: Approved = {}): Approval {
-  const binding = bindingOf(state, unitId, gate, approved);
+  const decision = stage === "cut" ? studioDecisionBinding({ ...state, qualified: tableOf(approved) }, "cut", { kind: "production" }) : null;
+  if (decision !== null && !decision.ok) throw new Error(decision.reasons.join("; "));
+  const binding = decision?.ok ? decision.binding : bindingOf(state, unitId, gate, approved);
   const station = stationOf(unitId);
   return {
     review: {

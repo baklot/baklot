@@ -557,7 +557,7 @@ export async function run(stack: LaneStack): Promise<readonly string[]> {
     await page.waitForSelector('main[data-screen="brief"][data-ready="true"]');
     await clickAccept(page, `F3 seeded production ${F3_PRODUCTION_ID} Brief`);
     await page.waitForFunction(() => document.querySelector(".stage-call")?.textContent?.includes("You accepted this on") === true);
-    member = await inviteAndSignIn({ local, session: owner, accountId: F3_ACCOUNT_ID, productionId: F3_PRODUCTION_ID, providers: stack.providers }, "approver");
+    member = await inviteAndSignIn({ local, session: owner, accountId: F3_ACCOUNT_ID, productionId: F3_PRODUCTION_ID, providers: stack.providers, speech: stack.speech }, "approver");
     activeOwner = await openBrowserSession();
     const activeAccountId = await signIn(activeOwner, local, ACTIVE_OWNER);
     requireThat(activeAccountId !== F3_ACCOUNT_ID, "the active control did not get its own account");
@@ -709,7 +709,7 @@ export async function run(stack: LaneStack): Promise<readonly string[]> {
     const studio = { ...studioRuntimeOf(local.deps), release: seeded.release, workDispatcher: { async dispatch() { jobs++; } } };
     const jobRuntime = { ...studio, agentExecutor: { async run() { hostedExecutions++; } } };
     const jobOptions = { taskFor: () => null, complete: async () => { throw new Error("a stopped worker attempted completion"); }, budgetMs: 1_000 };
-    const renderer = { maxOutputBytes: 1_000_000, async render(input: { readonly width: number; readonly height: number }) { renders++; return { bytes: syntheticPng(input.width, input.height), mediaType: "image/png" }; } };
+    const renderer = { maxOutputBytes: 1_000_000, async render(input: { readonly width: number; readonly height: number; readonly startFrame: { readonly artifactId: string; readonly revision: number; readonly digest: string } | null }) { renders++; return { bytes: syntheticPng(input.width, input.height), mediaType: "image/png", ...(input.startFrame === null ? {} : { usedStartFrame: input.startFrame }) }; } };
     const worker = studioWorkRuntime(local.deps, studio, { renderer, log: () => undefined });
     const vendorStart = local.vendor.served();
     await unchanged(db, async () => {
@@ -744,7 +744,8 @@ export async function run(stack: LaneStack): Promise<readonly string[]> {
 
     await member.session.page.goto(`${local.origin}/studio/${F3_PRODUCTION_ID}/storyboard`, { waitUntil: "load" });
     try {
-      await member.session.page.waitForSelector('main[data-screen="storyboard"][data-ready="true"]', { timeout: 10_000 });
+      // 30 seconds, as l-k waits for the same screen: 10 seconds was a race on a loaded macOS runner (the page had rendered by the time the failure read it).
+      await member.session.page.waitForSelector('main[data-screen="storyboard"][data-ready="true"]', { timeout: 30_000 });
     } catch (error) {
       const main = member.session.page.locator("main");
       throw new Error(`member paused Storyboard unavailable at ${member.session.page.url()}: ${await main.innerText().catch(() => "no main")}`, { cause: error });

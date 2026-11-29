@@ -3,7 +3,7 @@ import type { StudioHistoryView, StudioNotesCallsView } from "../../../packages/
 import type { StudioMemberFrameView, StudioMemberStageView, StudioScopedHomeView } from "../../../packages/pipeline/src/hosted/studio/scope.ts";
 import type { StudioHomeGroups } from "../../../packages/pipeline/src/hosted/studio/shared-views.ts";
 import type {
-  AssetScreenView, FeeDecisionPrepareBody, FeeDecisionPrepareReply, FeeDecisionRecordBody, FeeDecisionRecordReply, LibraryFileReply,
+  AssetScreenView, FeeDecisionPrepareBody, FeeDecisionPrepareReply, FeeDecisionRecordBody, FeeDecisionRecordReply, LibraryFileReply, LibraryFileRights,
   NewProjectRequest, ProductionLibraryView, ProductionSharedView, ProjectScreenView, SharedAssetCallRequest, SharedAssetMakeBody,
   SharedAssetMakeReply, SharedLibraryView,
 } from "./api-shared.ts";
@@ -15,11 +15,21 @@ import type { StageId, StudioNoteAnchor, StudioProductionFrameView as StudioOwne
 import type { StudioToolsView, StudioToolView, StudioTechniqueView } from "../../../packages/pipeline/src/hosted/studio/tool-views.ts";
 import type { StudioArchivedItem, StudioArchivedView } from "../../../packages/pipeline/src/hosted/studio/production-archive.ts";
 import type { StudioResumeDeferral, StudioResumeItem, StudioResumeRefusalCode, StudioResumeView } from "../../../packages/pipeline/src/hosted/studio/resume-hold.ts";
+import type {
+  StudioCheckPrepareRequest, StudioCheckRunRequest, StudioCheckSetView, StudioChecksBudgetOptions, StudioChecksBudgetRecord, StudioChecksBudgetRequest, StudioChecksView,
+} from "../../../packages/pipeline/src/hosted/studio/checks-view.ts";
+
+/** The Checks screens' views (checks-view.ts), as the server's types. */
+export type {
+  StudioCheckAbsentView, StudioCheckExampleMedia, StudioCheckExampleView, StudioCheckPrepareRequest, StudioCheckRunRequest, StudioCheckSetView,
+  StudioChecksBudget, StudioChecksBudgetOptions, StudioChecksBudgetRecord, StudioChecksBudgetRequest,
+  StudioChecksFileRef, StudioChecksGroupName, StudioChecksRow, StudioChecksView, StudioChecksWord,
+} from "../../../packages/pipeline/src/hosted/studio/checks-view.ts";
 
 /** The stage views, as the server's types (type-only: no server code reaches the client). */
 export type {
-  StageId, StageLink, StageStamp, StudioBlock, StudioBoard, StudioLineLink, StudioMadeBy, StudioMediaRef, StudioNoteAnchor,
-  StudioPlayerSource, StudioSpendView, StudioStageCall, StudioStageChange, StudioStageCost, StudioStageFile,
+  StageId, StageLink, StageStamp, StudioBlock, StudioBoard, StudioLineLink, StudioLoudnessChoice, StudioLoudnessOption, StudioMadeBy, StudioMadeRender,
+  StudioMediaRef, StudioNoteAnchor, StudioPlayerSource, StudioSpendView, StudioStageCall, StudioStageChange, StudioStageCost, StudioStageFile,
   StudioStageMade, StudioStageMeasurement, StudioStageNote, StudioStageRead, StudioStageStatus, StudioStageVersion,
 } from "../../../packages/pipeline/src/hosted/studio/stage-view.ts";
 /** The review pages' views and the roles an owner invites, as the server's types. */
@@ -92,6 +102,19 @@ export interface StudioResumeReply {
   readonly deferred?: true;
 }
 
+export interface ConsentGrantChoices {
+  readonly active: boolean;
+  readonly guests: readonly { readonly personId: string; readonly name: string }[];
+  readonly places: readonly { readonly projectId: string; readonly title: string; readonly kind: string }[];
+}
+export interface ConsentGrantInput {
+  readonly kind: "consent";
+  readonly projectId: string;
+  readonly subject: string;
+  readonly evidence: string;
+  readonly commercialUse: "allowed" | "prohibited";
+  readonly expires?: string;
+}
 /**
  * New production's contract (commission-contract.ts, the server's own types): the clients and their project trees the
  * person may place a production in, the create body with its placement choice, and the codes a refused create answers.
@@ -109,6 +132,11 @@ export interface SessionView {
   readonly standing: "owner" | "member";
   readonly fresh: boolean;
   readonly csrfToken: string;
+  /**
+   * Whether the person is a confirmer, who alone reaches Checks (L-G 11.2). A server that does not send it is read as
+   * false, so the link is drawn only when the session says so.
+   */
+  readonly canCheck?: boolean;
 }
 
 /** A refusal or failure from the server. `code` is the server's error code; `body` is the whole JSON answer. */
@@ -178,7 +206,7 @@ export const api = {
   requestCode: (email: string) => postJson<{ status: string }>("/auth/code", { email }),
   verifyCode: (email: string, code: string) => postJson<{ status: string; accountId: string }>("/auth/verify", { email, code }),
   studioHome: () => getJson<StudioHomeView>(withZone("/api/studio/home")),
-  productionFrame: (productionId: string) => getJson<StudioProductionFrameView>(withZone(productionPath(productionId))),
+  productionFrame: (productionId: string, signal?: AbortSignal) => getJson<StudioProductionFrameView>(withZone(productionPath(productionId)), undefined, signal),
   stage: (productionId: string, stageId: string) => getJson<StudioStageView>(withZone(stagePath(productionId, stageId))),
   pinStageNote: (productionId: string, stageId: string, input: { viewDigest: string; body: string; anchor?: StudioNoteAnchor }) =>
     postJson<{ noteId: string }>(`${stagePath(productionId, stageId)}/notes`, { ...input, tz: timeZone() }, sessionToken),
@@ -191,11 +219,25 @@ export const api = {
   answerStageNote: (productionId: string, stageId: string, noteId: string, input: { viewDigest: string; body: string }) => postJson<{ noteId: string }>(withZone(`${stagePath(productionId, stageId)}/notes/${encodeURIComponent(noteId)}/answer`), input, sessionToken),
   requestReviewMedia: (productionId: string, stageId: string, input: { viewDigest: string }) => postJson<{ ids: readonly string[]; started: boolean }>(withZone(`${stagePath(productionId, stageId)}/review-media`), input, sessionToken),
   reviewMedia: (productionId: string, stageId: string, recordId: string) => getJson<{ state: "queued" | "running" | "finished" | "failed"; line: string }>(`${stagePath(productionId, stageId)}/review-media/${encodeURIComponent(recordId)}`),
-  stageCall: (productionId: string, stageId: string, input: { viewDigest: string; call: "accept" | "send_back"; candidate?: { candidateId: string; viewDigest: string } }) =>
+  /** The owner's loudness standard (L-EDIT 5.7), chosen on the Mix stage the page showed: its view digest and the standard's id. */
+  chooseLoudness: (productionId: string, input: { readonly viewDigest: string; readonly standard: string }) =>
+    postJson<{ readonly policyVersion: number }>(withZone(`${productionPath(productionId)}/loudness`), input, sessionToken),
+  /** The page's fallback for an editorial render (L-EDIT 5.7): asks for the renders the stage shows and lacks, a failed one again. */
+  requestRender: (productionId: string, stageId: string, input: { readonly viewDigest: string; readonly retryFailed?: boolean }) =>
+    postJson<{ readonly renderIds: readonly string[]; readonly started: boolean }>(withZone(`${stagePath(productionId, stageId)}/render`), input, sessionToken),
+  /** Where one editorial render stands, read while the page waits on it. */
+  render: (productionId: string, renderId: string) =>
+    getJson<{ readonly state: "queued" | "running" | "finished" | "failed" }>(`${productionPath(productionId)}/renders/${encodeURIComponent(renderId)}`),
+  stageCall: (productionId: string, stageId: string, input: { viewDigest: string; startsDigest?: string; call: "accept" | "send_back"; candidate?: { candidateId: string; viewDigest: string } }) =>
     postJson<{ callId: string | null }>(`${stagePath(productionId, stageId)}/calls`, { ...input, tz: timeZone() }, sessionToken),
+  /** A person's Try again on one shot's held still (on Sources) or take (on Takes): the hold the card showed, named, so a hold that moved is refused. */
+  retryHeldStep: (productionId: string, stageId: string, input: { shotId: string; retryId: string }) =>
+    postJson<{ retryId: string }>(`${stagePath(productionId, stageId)}/retry`, input, sessionToken),
   makeAgentWorkAgain: (productionId: string, stageId: string, viewDigest: string) =>
     postJson<{ readonly workId: string | null; readonly line?: string }>(`${stagePath(productionId, stageId)}/work/again`, { viewDigest, tz: timeZone() }, sessionToken),
-  prepareStageDecision: (productionId: string, stageId: string, input: { viewDigest: string; candidate?: { candidateId: string; viewDigest: string } } & ({ call: "accept" | "send_back" } | { call: "choose"; choice: string })) =>
+  confirmAgentMake: (productionId: string, stageId: string, viewDigest: string) =>
+    postJson<{ readonly workId: string }>(`${stagePath(productionId, stageId)}/work/confirm`, { viewDigest, tz: timeZone() }, sessionToken),
+  prepareStageDecision: (productionId: string, stageId: string, input: { viewDigest: string; startsDigest?: string; candidate?: { candidateId: string; viewDigest: string } } & ({ call: "accept" | "send_back" } | { call: "choose"; choice: string })) =>
     postJson<{ challengeId: string; webAuthnChallenge: string; candidate?: { candidateId: string; viewDigest: string } }>(`${stagePath(productionId, stageId)}/calls/prepare`, { ...input, tz: timeZone() }, sessionToken),
   recordStageDecision: (productionId: string, stageId: string, input: { challengeId: string; response: unknown; candidate?: { candidateId: string; viewDigest: string } }) =>
     postJson<{ callId: null; decisionIds: readonly string[] }>(`${stagePath(productionId, stageId)}/calls/record`, input, sessionToken),
@@ -265,9 +307,13 @@ export const api = {
     postJson<{ readonly noteId: string }>(`${sharedAssetPath(asset)}/notes`, { viewDigest, body }, csrfToken),
   withdrawAssetNote: (csrfToken: string, asset: SharedAssetAddress, noteId: string) =>
     postJson<unknown>(`${sharedAssetPath(asset)}/notes/${encodeURIComponent(noteId)}/withdraw`, {}, csrfToken),
-  /** One client file for the library: its bytes as the body, its media type and its percent-encoded name in the headers. */
-  uploadLibraryFile: async (csrfToken: string, file: File): Promise<LibraryFileReply> => {
-    const headers = { accept: "application/json", "content-type": file.type, "x-csrf-token": csrfToken, "x-file-name": encodeURIComponent(file.name) };
+  /** One client file for the library: its bytes as the body, its media type and its percent-encoded name in the headers, and what its owner says about the rights to it. */
+  uploadLibraryFile: async (csrfToken: string, file: File, rights: LibraryFileRights): Promise<LibraryFileReply> => {
+    const headers: Record<string, string> = {
+      accept: "application/json", "content-type": file.type, "x-csrf-token": csrfToken, "x-file-name": encodeURIComponent(file.name),
+      "x-holder-id": rights.holderId, "x-rights-basis": rights.basis, "x-rights-commercial": String(rights.commercialEditing),
+    };
+    if (rights.where !== "") headers["x-rights-where"] = encodeURIComponent(rights.where);
     const response = await fetch("/api/studio/library/files", { method: "POST", credentials: "same-origin", headers, body: file });
     return answer<LibraryFileReply>(response);
   },
@@ -282,6 +328,11 @@ export const api = {
   grantWithdrawalOptions: (csrfToken: string, asset: SharedAssetAddress) => postJson<OwnerActStep>(`${sharedAssetPath(asset)}/withdraw/options`, {}, csrfToken),
   withdrawGrant: (csrfToken: string, asset: SharedAssetAddress, challengeId: string, response: unknown) =>
     postJson<unknown>(`${sharedAssetPath(asset)}/withdraw`, { challengeId, response }, csrfToken),
+  consentChoices: (productionId: string) => getJson<ConsentGrantChoices>(`${productionPath(productionId)}/consent`),
+  prepareConsent: (csrfToken: string, productionId: string, input: ConsentGrantInput) =>
+    postJson<OwnerActStep>(`${productionPath(productionId)}/consent/options`, input, csrfToken),
+  recordConsent: (csrfToken: string, productionId: string, challengeId: string, response: unknown) =>
+    postJson<{ readonly ok: true; readonly grant: { readonly useId: string } }>(`${productionPath(productionId)}/consent`, { challengeId, response }, csrfToken),
   /** A production's Shared page: what it takes from the projects above it and what it adds. */
   productionShared: (productionId: string) => getJson<ProductionSharedView>(`${productionPath(productionId)}/shared`),
   /** A production's Library, showing one kind, or All when the kind is null. */
@@ -290,6 +341,37 @@ export const api = {
   shareStage: (csrfToken: string, productionId: string, input: { readonly stageId: StageId; readonly viewDigest: string }) =>
     postJson<{ readonly proposalId: string; readonly assetPath: string }>(`${productionPath(productionId)}/shared/share`, input, csrfToken),
 };
+
+/**
+ * The Checks screens' calls (L-G 11.2), for a confirmer only: anyone else is answered 404 on every one. Every write passes
+ * the CSRF token the session reported (L69), as the provider screens' calls do.
+ */
+export const checksApi = {
+  list: (signal?: AbortSignal) => getJson<StudioChecksView>(CHECKS_PATH, undefined, signal),
+  set: (instrument: string, medium: string, signal?: AbortSignal) => getJson<StudioCheckSetView>(checkSetPath(instrument, medium), undefined, signal),
+  /** Sends one example file's bytes, addressed by their SHA-256, with the media type the view names for it. */
+  putFile: async (csrfToken: string, sha256: string, mediaType: string, bytes: ArrayBuffer): Promise<{ readonly stored: true }> => {
+    const headers: Record<string, string> = { accept: "application/json", "content-type": mediaType, "x-csrf-token": csrfToken };
+    const response = await fetch(`${CHECKS_PATH}/files/sha256/${encodeURIComponent(sha256)}`, { method: "PUT", credentials: "same-origin", headers, body: bytes });
+    return answer<{ readonly stored: true }>(response);
+  },
+  run: (csrfToken: string, instrument: string, medium: string, body: StudioCheckRunRequest) =>
+    postJson<{ readonly runId: string }>(`${checkSetPath(instrument, medium)}/runs`, body, csrfToken),
+  prepare: (csrfToken: string, instrument: string, medium: string, body: StudioCheckPrepareRequest) =>
+    postJson<{ readonly challengeId: string; readonly webAuthnChallenge: string }>(`${checkSetPath(instrument, medium)}/calls/prepare`, body, csrfToken),
+  record: (csrfToken: string, instrument: string, medium: string, challengeId: string, response: unknown) =>
+    postJson<{ readonly callId: string }>(`${checkSetPath(instrument, medium)}/calls/record`, { challengeId, response }, csrfToken),
+  /** The Checks budget judge reads are spent from: prepared on the amount, then recorded with the passkey's response. */
+  budgetOptions: (csrfToken: string, body: StudioChecksBudgetRequest) => postJson<StudioChecksBudgetOptions>(`${CHECKS_PATH}/budget/options`, body, csrfToken),
+  budgetRecord: (csrfToken: string, challengeId: string, response: unknown) =>
+    postJson<StudioChecksBudgetRecord>(`${CHECKS_PATH}/budget`, { challengeId, response }, csrfToken),
+};
+
+const CHECKS_PATH = "/api/studio/checks";
+
+function checkSetPath(instrument: string, medium: string): string {
+  return `${CHECKS_PATH}/${encodeURIComponent(instrument)}/${encodeURIComponent(medium)}`;
+}
 
 /**
  * The CSRF token of the session the page last read. The stage calls take no token argument: the page sets it when it reads
@@ -303,11 +385,11 @@ export function useSession(session: SessionView | null): void {
 }
 
 /** Sends recording bytes using the current session's CSRF token. */
-export async function uploadStudioRecording(path: string, bytes: ArrayBuffer, mediaType: string): Promise<{ revision: number }> {
+export async function uploadStudioRecording(path: string, bytes: ArrayBuffer, mediaType: string): Promise<{ artifactId?: string; revision: number; setRevision?: number }> {
   const headers: Record<string, string> = { accept: "application/json", "content-type": mediaType };
   if (sessionToken !== undefined) headers["x-csrf-token"] = sessionToken;
   const response = await fetch(path, { method: "PUT", credentials: "same-origin", headers, body: bytes });
-  return answer<{ revision: number }>(response);
+  return answer<{ artifactId?: string; revision: number; setRevision?: number }>(response);
 }
 
 /** The person's IANA time zone, which the server uses only for the day and month in lines. */

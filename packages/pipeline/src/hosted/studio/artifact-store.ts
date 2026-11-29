@@ -18,7 +18,9 @@ import { studioProjectChain, validateStudioProjects } from "../../../../core/src
 import { sharedAssetDefinitionOf } from "../../../../core/src/studio/shared-assets.ts";
 import { hasArtifactProductionGrant, hostedArtifactPath } from "../artifact-grants.ts";
 import type { OwnedArtifact } from "../artifact-registry-v2.ts";
-import { hostedProductionPath, StateConflict, type Json, type Production, type StateDatabase, type StateTransaction } from "../production-state.ts";
+import { hostedActionPath, hostedProductionPath, StateConflict, type Action, type Json, type Production, type StateDatabase, type StateTransaction } from "../production-state.ts";
+import { hostedOperationPath } from "../operation-paths.ts";
+import type { ProviderOperation } from "../operation-state.ts";
 import {
   assertStateMutationBudget,
   loadJsonValueByDigest,
@@ -42,7 +44,7 @@ import {
 } from "./contract.ts";
 import { readStudioBoardIndex } from "./board-index-record.ts";
 import { readStudioAnimaticEvidence, type StudioAnimaticEvidenceRecord } from "./animatic-record.ts";
-import { STUDIO_ARTIFACT_INDEX_FORMAT, isStudioState } from "./kind.ts";
+import { STUDIO_ARTIFACT_INDEX_FORMAT, STUDIO_MEDIA_ACTION_FORMAT, STUDIO_MEDIA_ACTION_KIND, isStudioState } from "./kind.ts";
 import { assertStudioWorkActive } from "./resume-hold.ts";
 import { assertStudioLayerRefusalsCurrent, prepareStudioLayerRefusals, readStudioLayerArtifact, sharedLayerTypes, studioLayerArtifactIndexPath, studioLayerArtifactPointerPath, studioLayerArtifactRevisionPath, studioLayerStateScope } from "./scope-store.ts";
 import { studioProjectsPath } from "./projects.ts";
@@ -50,6 +52,7 @@ import { readStudioRightsRecord } from "./rights-ledger.ts";
 import { studioSharedFreezePath } from "./shared-freeze.ts";
 import type { StudioReviewHead, StudioReviewVersionState } from "./review-records.ts";
 import { isStudioLibrary, STUDIO_LIBRARY_PRODUCTION_ID } from "./library.ts";
+import { readStudioAudioPlanProvenance, studioAudioPlanProvenancePath, type StudioAudioPlanProvenance } from "./audio/plan-provenance.ts";
 
 export type StudioGenerator = NonNullable<StudioRevision["generator"]>;
 
@@ -72,6 +75,31 @@ async function heldAnimaticEvidence(reader: Pick<StateTransaction, "get">, addre
   const entries = Object.entries(record.media);
   const held = await Promise.all(entries.map(([, file]) => productionHoldsFile(reader, address, file)));
   return { ...record, media: Object.fromEntries(entries.filter((_entry, index) => held[index])) };
+}
+
+/** A kept take inherits only its exact scratch revision's speech operation. Unknown lineage is not voice evidence. */
+async function voiceFacts(reader: Pick<StateTransaction, "get">, address: { readonly accountId: string; readonly productionId: string }, revision: StudioRevision): Promise<StudioArtifactSnapshot["voice"] | undefined> {
+  let source = revision;
+  if (revision.origin === "transform") {
+    const input = revision.inputs?.[0];
+    const line = /^voice-take\/([^/]+)\/[1-9][0-9]*$/.exec(revision.artifactId)?.[1];
+    if (input === undefined || line === undefined || input.artifactId !== `scratch-narration/${line}` || input.digest !== revision.digest) return undefined;
+    const stored = await reader.get<StudioRevision>(studioArtifactRevisionPath(address.accountId, address.productionId, input.artifactId, input.revision));
+    if (stored === null || !validateStudioRevision(stored).valid || stored.type !== "scratch-narration" || stored.artifactId !== input.artifactId || stored.revision !== input.revision || stored.digest !== input.digest) return undefined;
+    source = stored;
+  }
+  if (source.origin !== "generation" || source.operationId === undefined) return undefined;
+  const operation = await reader.get<ProviderOperation>(hostedOperationPath(address.accountId, source.operationId));
+  if (operation === null || operation.id !== source.operationId || operation.productionId !== address.productionId || operation.resultDigest !== source.digest || typeof operation.parentActionId !== "string" || operation.parentActionId.length === 0 || Buffer.byteLength(operation.parentActionId, "utf8") > 500) return undefined;
+  const action = await reader.get<Action>(hostedActionPath(address.accountId, operation.parentActionId));
+  if (action === null || action.id !== operation.parentActionId || action.productionId !== address.productionId || action.kind !== STUDIO_MEDIA_ACTION_KIND) return undefined;
+  const payload = action.payload;
+  if (payload === null || typeof payload !== "object" || Array.isArray(payload) || payload.format !== STUDIO_MEDIA_ACTION_FORMAT) return undefined;
+  const draft = payload.draft;
+  if (draft === null || typeof draft !== "object" || Array.isArray(draft) || draft.kind !== "speech" || !Object.hasOwn(draft, "settings") || draft.settings === undefined) return undefined;
+  const voice = draft.voice;
+  if (voice === null || typeof voice !== "object" || Array.isArray(voice) || typeof voice.provider !== "string" || voice.provider.trim() === "" || typeof voice.id !== "string" || voice.id.trim() === "") return undefined;
+  return { provider: voice.provider, voiceId: voice.id, settings: draft.settings };
 }
 
 /** The write was refused by a mirror or a store rule. Nothing was written. */
@@ -439,9 +467,14 @@ export function writePreparedStudioArtifactRevisions(tx: StateTransaction, revis
   }
 }
 
-/** Runs guards before installation. The final argument is internal producer evidence, never request-supplied data. */
-export async function writeStudioArtifact(db: StateDatabase, write: StudioArtifactWrite, options: StudioStoreOptions = {}, guard?: StudioArtifactWriteGuard, consumedSharedAssets?: readonly StudioConsumedSharedAsset[]): Promise<StudioRevision> {
+/** Runs guards before installation. The last arguments are internal producer evidence, never request-supplied data. */
+export async function writeStudioArtifact(db: StateDatabase, write: StudioArtifactWrite, options: StudioStoreOptions = {}, guard?: StudioArtifactWriteGuard, consumedSharedAssets?: readonly StudioConsumedSharedAsset[], audioSources?: StudioAudioPlanProvenance["inputs"]): Promise<StudioRevision> {
   const address = { accountId: write.accountId, productionId: write.productionId };
+  if (audioSources !== undefined && (write.artifactId !== "production-plan" || write.type !== "production-plan" || write.origin !== "transform"
+    || write.author.kind !== "system" || write.author.component !== "studio.compile"
+    || write.content === null || typeof write.content !== "object" || Array.isArray(write.content) || write.content.medium !== "audio")) {
+    refuse("audio provenance belongs only to a compiled audio plan");
+  }
   const production = await db.get<Production>(hostedProductionPath(write.accountId, write.productionId));
   const workFence = production !== null && isStudioState(production.state) ? await assertStudioWorkActive(db, address, options.expectedEpoch) : null;
   const guarded: StateDatabase = workFence === null ? db : {
@@ -467,7 +500,10 @@ export async function writeStudioArtifact(db: StateDatabase, write: StudioArtifa
     const revision = await prepareStudioArtifactRevision(tx, prepared, createdAt, workFence === null ? undefined : workFence.epoch);
     await assertStudioLayerRefusalsCurrent(tx, fences);
     if (options.guard !== undefined) await options.guard(tx);
-    writePreparedStudioArtifactRevisions(tx, [revision]);
+    const ref = { artifactId: revision.record.artifactId, revision: revision.record.revision, digest: revision.record.digest };
+    const provenance = audioSources === undefined ? null : { format: "studio-audio-plan-provenance-v1", plan: ref, inputs: audioSources };
+    if (provenance !== null && readStudioAudioPlanProvenance(provenance, ref, revision.record.inputs) === null) refuse("invalid audio plan provenance");
+    writePreparedStudioArtifactRevisions(tx, [revision], provenance === null ? [] : [{ path: studioAudioPlanProvenancePath(address, ref.revision, ref.digest), value: provenance, create: true }]);
     return revision.record;
   });
 }
@@ -534,7 +570,9 @@ export async function loadStudioArtifacts(db: StateDatabase, address: { readonly
         throw new StateValueIntegrityError("animatic evidence sidecar is missing");
       }
       const animatic = recorded === null ? null : await heldAnimaticEvidence(db, address, recorded);
-      return { artifactId, type, revision: entry.revision, digest: entry.digest, content, inputDigest: record.inputDigest ?? null, ...(boardIndex === null ? {} : { boardIndex }), ...(animatic === null ? {} : { animatic }) };
+      const voice = type === "voice-take" ? await voiceFacts(db, address, record) : undefined;
+      const joined = type === "take" && record.inputs?.some((input) => input.artifactId.startsWith("voice-take/")) === true ? record.inputs.map((input) => ({ artifactId: input.artifactId, revision: input.revision, digest: input.digest })) : undefined;
+      return { artifactId, type, revision: entry.revision, digest: entry.digest, content, inputDigest: record.inputDigest ?? null, ...(joined === undefined ? {} : { joined }), ...(boardIndex === null ? {} : { boardIndex }), ...(animatic === null ? {} : { animatic }), ...(voice === undefined ? {} : { voice }) };
     }));
     return artifacts.map((result) => valueOf(result));
   }));

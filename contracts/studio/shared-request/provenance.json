@@ -1,0 +1,40 @@
+{
+  "schemaVersion": 1,
+  "fixtures": {
+    "valid-words.json": {
+      "class": "synthetic",
+      "sources": [
+        "contracts/studio/shared-request.schema.json"
+      ],
+      "assumptions": [
+        "A person asks the studio to make a character from words."
+      ],
+      "dropped": []
+    },
+    "valid-brand-files.json": {
+      "class": "synthetic",
+      "sources": [
+        "contracts/studio/shared-request.schema.json"
+      ],
+      "assumptions": [
+        "A person adds a client's brand files."
+      ],
+      "dropped": []
+    },
+    "invalid-empty-name.json": {
+      "class": "synthetic",
+      "sources": [
+        "contracts/studio/shared-request/valid-words.json"
+      ],
+      "assumptions": [
+        "A request has a name."
+      ],
+      "dropped": [],
+      "rejects": {
+        "layer": "schema",
+        "instancePath": "/name",
+        "keyword": "minLength"
+      }
+    }
+  }
+}

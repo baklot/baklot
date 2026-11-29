@@ -1,5 +1,6 @@
 import { randomUUID } from "node:crypto";
 import type { StudioAgentWorkRecord } from "../../../../core/src/studio/agent-work.ts";
+import { creativeStationSchema } from "../../../../core/src/studio/common.ts";
 import { hostedProductionPath, StateConflict, type StateTransaction } from "../production-state.ts";
 import { assertStateMutationBudget } from "../state-values.ts";
 import type { StudioAct } from "./act.ts";
@@ -59,12 +60,14 @@ function validAct(value: unknown): value is StudioJournalAct {
   switch (act.kind) {
     case "stage_call": return station() && id(act.callId) && Object.keys(act).length === 3;
     case "decision": return station() && Array.isArray(act.decisionIds) && act.decisionIds.length > 0 && act.decisionIds.every(id) && Object.keys(act).length === 3;
+    case "retry": return station() && id(act.retryId) && Object.keys(act).length === 3;
     case "version": return station() && id(act.artifactId) && Number.isSafeInteger(act.revision) && (act.revision as number) > 0 && Object.keys(act).length === 4;
     case "proposal_accepted": return id(act.proposalId) && Object.keys(act).length === 2;
     case "plan_assessed": return id(act.actionId) && Object.keys(act).length === 2;
     case "make_again": return station() && id(act.workId) && Object.keys(act).length === 3;
     case "work_finished": return id(act.workId) && Object.keys(act).length === 2;
     case "media_ready": return station() && Number.isSafeInteger(act.version) && (act.version as number) > 0 && Object.keys(act).length === 3;
+    case "make_ready": return creativeStationSchema.safeParse(act.stageId).success && (act.cause === "media_facts" || act.cause === "policy") && Object.keys(act).length === 3;
     default: return false;
   }
 }

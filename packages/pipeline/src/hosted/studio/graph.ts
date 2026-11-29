@@ -35,18 +35,26 @@ import {
  type StudioEvidenceNode,
  type StudioProjectionNode,
 } from "./dependency-graph.ts";
+import { studioProductionVoiceReads, studioScoreCueSpan } from "./production-audio.ts";
+import { studioLipSyncInputDigest } from "./production-lipsync-binding.ts";
 import type { WorkflowBinding } from "../workflow-graph.ts";
 
 const GRAPH: StudioDependencyGraph = STUDIO_DEPENDENCY_GRAPH;
 
-/** Productions without the audio factory use picture. E1c supplies the commission's medium here. */
-function studioProductionMedium(_state: StudioBindingState): StudioMedium {
- return "picture";
+/** The production's medium: the commission's, read into the binding state. A state with none is a picture production. */
+function studioProductionMedium(state: StudioBindingState): StudioMedium {
+ return state.medium ?? "picture";
 }
 
 /** Evidence applicable to the production's medium; an absent restriction applies to both. */
 export function studioEvidenceNodes(state: StudioBindingState, medium: StudioMedium = studioProductionMedium(state)): readonly StudioEvidenceNode[] {
  return GRAPH.evidence.filter((node) => node.requiredForMedium === undefined || node.requiredForMedium.includes(medium));
+}
+
+/** The evidence the production's medium does not require: picture-only nodes for a sound-only production, listed and never counted as passed. */
+export function studioMediumExcludedNodes(state: StudioBindingState, medium: StudioMedium = studioProductionMedium(state)): readonly StudioEvidenceNode[] {
+ if (medium === "picture") return [];
+ return GRAPH.evidence.filter((node) => node.requiredForMedium !== undefined && !node.requiredForMedium.includes(medium));
 }
 
 type Params = Readonly<Record<string, string>>;
@@ -335,6 +343,42 @@ function passagePrevious(state: StudioBindingState, parsed: StudioSelector, para
  return "unavailable" in take ? take : { selector: text, entries: [take] };
 }
 
+/**
+ * The current revision of each artifact a selector's pattern matches. A gate that compares an artifact by its revision (a delivery
+ * manifest records the revision of each master specification) binds the revision as well as the content, since a write can raise a
+ * revision and leave the digest as it was. A revision is a number, so each entry's digest is the digest of that number.
+ */
+function artifactRevisions(state: StudioBindingState, parsed: StudioSelector, params: Params, text: string): Outcome {
+ const resolved = resolveArtifactSelector(state, parsed, params, text);
+ if ("unavailable" in resolved) return resolved;
+ return { selector: text, entries: resolved.entries.map(({ id }) => ({ id, digest: studioDigest({ revision: state.artifacts.get(id)?.revision ?? null }) })) };
+}
+
+/** The current revision of the artifact the cut's locked edit decision names. */
+function lockedEditRevision(state: StudioBindingState, _parsed: StudioSelector, _params: Params, text: string): Outcome {
+ const locked = state.qualified?.get("locked")?.get(CUT_UNIT.id);
+ if (locked === undefined) return unavailable(`${text}: the locked edit decision is not available`);
+ if ("unavailable" in locked) return unavailable(`${text}: ${locked.unavailable}`);
+ const current = state.artifacts.get(locked.artifactId);
+ if (current === undefined) return unavailable(`${text}: ${locked.artifactId} has no current revision`);
+ return { selector: text, entries: [{ id: locked.artifactId, digest: studioDigest({ revision: current.revision }) }] };
+}
+
+/**
+ * production-plan#voice-lines: each line the plan voices, by id, with whether it is narration and its words. The audio technical
+ * gate's voice check requires a take of each narration line and measures each take against its line's words, so the gate binds
+ * these and nothing else of the plan: a shot added, or a frame count moved, leaves the entries as they were. Unavailable while the
+ * plan does not compile or its lines do not read.
+ */
+function voiceLines(state: StudioBindingState, _parsed: StudioSelector, _params: Params, text: string): Outcome {
+ if (!state.plan.ok) return unavailable(planUnavailable(state.plan.failures));
+ try {
+  return { selector: text, entries: sortEntries(studioProductionVoiceReads(state.plan.plan).map((read) => ({ id: read.id, digest: studioDigest(read) }))) };
+ } catch (error) {
+  return unavailable(`${text}: ${error instanceof Error ? error.message : "the lines the plan voices cannot be read"}`);
+ }
+}
+
 const PROJECTION_HANDLERS: Readonly<Record<string, (state: StudioBindingState, parsed: StudioSelector, params: Params, text: string) => Outcome>> = {
  "production-plan#shared-layers": sharedLayers,
  "cast#present": castPresent,
@@ -347,6 +391,9 @@ const PROJECTION_HANDLERS: Readonly<Record<string, (state: StudioBindingState, p
  "constraints#picture": pictureFormat,
  "constraints#prohibitions": (state, _parsed, _params, text) => documentField(state, "constraints", "prohibitions", text),
  "direction-book#shot-defaults": (state, _parsed, _params, text) => documentField(state, "direction-book", "shotDefaults", text),
+ "master-spec#revision": artifactRevisions,
+ "edit-decision#locked-revision": lockedEditRevision,
+ "production-plan#voice-lines": voiceLines,
 };
 
 /** Every artifact id of the type the selector may match: the current revisions, plus the compiled shot contracts. */
@@ -396,6 +443,10 @@ export function studioEntrySnapshot(state: StudioBindingState, entry: { readonly
 function resolveArtifactSelector(state: StudioBindingState, parsed: StudioSelector, params: Params, text: string): Outcome {
  if (artifactTypeNode(parsed.type) === undefined) return unavailable(`${parsed.type} is not an artifact type`);
  if (parsed.type === "production-plan") {
+  if (studioProductionMedium(state) === "audio") {
+   if (!state.audioPlan?.ok) return unavailable(planUnavailable(state.audioPlan?.failures ?? []));
+   return { selector: text, entries: [{ id: "production-plan", digest: state.audioPlan.digest }] };
+  }
   if (!state.plan.ok) return unavailable(planUnavailable(state.plan.failures));
   return { selector: text, entries: [{ id: "production-plan", digest: state.plan.digest }] };
  }
@@ -574,12 +625,17 @@ export function studioGateBinding(state: StudioBindingState, unit: StudioUnitRef
  const station = UNIT_KIND_STATION[unit.kind];
  const record = state.policy.gates.find((item) => item.station === station && item.unitKind === unit.kind && item.gate === gate);
  if (record === undefined) return { ok: false, reasons: [`no policy record for ${station} ${unit.kind} ${gate}`] };
+ // Sound's greenlight is the plan decision. The shared evidence node also binds the picture board, which must not
+ // enter the sound gate's currency: the recorded plan decision and the displayed decision then disagree.
+ const audioGreenlight = studioProductionMedium(state) === "audio" && unit.kind === "intent" && gate === "greenlight";
+ const audioDecision = audioGreenlight ? GRAPH.decisions.find((item) => item.stage === "plan" && item.subject === "production" && item.gate === gate) : undefined;
+ if (audioGreenlight && audioDecision === undefined) return { ok: false, reasons: ["no plan decision node for the audio greenlight"] };
 
  const reasons = new Set<string>();
  const inputs = new Map<string, StudioResolution>();
  const firstResolutions: StudioResolution[] = [];
  for (const node of nodes) {
-  const binds = node.inputs.filter((input) => input.edge === "binds").map((input) => input.selector);
+  const binds = (audioDecision !== undefined && node.authority === "human" ? audioDecision.inputs : node.inputs).filter((input) => input.edge === "binds").map((input) => input.selector);
   const first = binds[0];
   if (first === undefined) {
    reasons.add(`${node.instrument} declares no binds input`);
@@ -663,18 +719,39 @@ export function studioArtifactInputDigest(
  const reasons: string[] = [];
  const resolutions: StudioResolution[] = [];
  for (const input of found.node.inputs) {
+  if (input.requiredForMedium !== undefined && !input.requiredForMedium.includes(studioProductionMedium(state))) continue;
   const outcome = resolveStudioSelector(state, input.selector, found.params);
   if ("unavailable" in outcome) reasons.push(`${substitute(input.selector, found.params)}: ${outcome.unavailable}`);
   else resolutions.push(outcome);
  }
  if (reasons.length > 0) return { ok: false, reasons };
- return { ok: true, digest: studioDigest(sortResolutions(resolutions).map(resolutionJson)) };
+ const digest = studioDigest(sortResolutions(resolutions).map(resolutionJson));
+ // A music take is bound to the measured span of its cue as well as to the plan: a replacement animatic that moves the cue moves the digest.
+ const span = studioScoreCueSpan(state, artifactId);
+ if (span === "held") return { ok: false, reasons: ["the music cue waits for the animatic's timing"] };
+ return { ok: true, digest: span === null ? digest : studioDigest({ inputs: digest, cue: span }) };
 }
 
 /**
  * Whether an artifact's recorded input digest still matches its current inputs. Only artifacts with graph inputs have
  * a currency: for any other type `current` is false and the reason says currency is not reported.
  */
+/**
+ * The digest a lip sync's take would be recorded under now: the graph's digest and the current revisions of the files it joined. A voice take
+ * with a newer number, or a source that is not current any more, gives a digest the take was not recorded under, so the take reads out of date.
+ */
+function studioJoinedCurrentDigest(state: StudioBindingState, graphDigest: string, joined: readonly { readonly artifactId: string; readonly revision: number; readonly digest: string }[]): { readonly digest: string | null; readonly reason?: string } {
+ const now: { artifactId: string; revision: number; digest: string }[] = [];
+ for (const input of joined) {
+  const current = state.artifacts.get(input.artifactId);
+  if (current === undefined) return { digest: null, reason: "a file this take joined is gone" };
+  now.push({ artifactId: input.artifactId, revision: current.revision, digest: current.digest });
+  const voice = /^voice-take\/([A-Za-z0-9][A-Za-z0-9._-]*)\/([1-9][0-9]*)$/.exec(input.artifactId);
+  if (voice !== null && state.artifacts.has(`voice-take/${voice[1]}/${Number(voice[2]) + 1}`)) return { digest: null, reason: "a newer voice take of this line exists" };
+ }
+ return { digest: studioLipSyncInputDigest(graphDigest, now) };
+}
+
 export function studioArtifactCurrency(
  state: StudioBindingState,
  artifactId: string,
@@ -685,16 +762,18 @@ export function studioArtifactCurrency(
  if (found === undefined) {
   return { artifactId, current: false, recorded, recomputed: null, reasons: [`no artifact type matches ${artifactId}`] };
  }
- if (found.node.inputs.length === 0) {
+ if (!found.node.inputs.some((input) => input.requiredForMedium === undefined || input.requiredForMedium.includes(studioProductionMedium(state)))) {
   return { artifactId, current: false, recorded, recomputed: null, reasons: ["the type has no graph inputs, so currency is not reported"] };
  }
  const computed = studioArtifactInputDigest(state, artifactId);
- const recomputed = computed.ok ? computed.digest : null;
+ // A take a lip sync made is recorded under its graph inputs and the two files it joined; read as the make reads them, from what is current now.
+ const joined = snapshot?.joined === undefined || !computed.ok ? null : studioJoinedCurrentDigest(state, computed.digest, snapshot.joined);
+ const recomputed = joined === null ? (computed.ok ? computed.digest : null) : joined.digest;
  const reasons: string[] = [];
  if (snapshot === undefined) reasons.push("no current revision");
  if (!computed.ok) reasons.push(...computed.reasons);
  else if (snapshot !== undefined && recorded === null) reasons.push("no recorded input digest");
- else if (recorded !== null && recorded !== computed.digest) reasons.push("recorded input digest differs from the current inputs");
- const current = snapshot !== undefined && computed.ok && recorded !== null && recorded === computed.digest;
+ else if (recorded !== null && recorded !== recomputed) reasons.push(joined?.reason ?? "recorded input digest differs from the current inputs");
+ const current = snapshot !== undefined && computed.ok && recorded !== null && recorded === recomputed;
  return { artifactId, current, recorded, recomputed, reasons };
 }

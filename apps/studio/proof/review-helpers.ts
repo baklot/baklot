@@ -116,6 +116,9 @@ export async function addVirtualPasskey(page: Page, mail?: SignInMail): Promise<
   const origin = new URL(page.url()).origin;
   await page.goto(`${origin}/account/passkey`, { waitUntil: "load" });
   await page.waitForSelector('main[data-screen="passkey"][data-ready="true"]');
+  // The page offers the button only on a fresh sign-in. A page that signed in earlier signs in again when it was given the mail
+  // capture; without it, say so now: a click would wait out its own timeout, and the answer's timeout would fire first and read
+  // as a request that never came.
   const add = page.getByRole("button", { name: "Add a passkey" });
   if (await add.count() === 0) {
     const said = (await page.locator("main").innerText()).replace(/\s+/g, " ").trim();
@@ -123,11 +126,13 @@ export async function addVirtualPasskey(page: Page, mail?: SignInMail): Promise<
     if (mail === undefined) throw new Error(`the passkey screen asks to sign in again, and this page was given no mail capture to read the new code from: ${said}`);
     await signInAgain(page, mail);
   }
-  // The wait and the click go together: a click that cannot happen fails here, not as a wait nothing reads.
-  const [response] = await Promise.all([
-    page.waitForResponse((reply) => new URL(reply.url()).pathname === "/account/passkeys/verify", { timeout: 20_000 }),
-    add.click(),
-  ]);
+  const answer = page.waitForResponse((response) => new URL(response.url()).pathname === "/account/passkeys/verify", { timeout: 20_000 });
+  const settled = answer.then(() => undefined, () => undefined);
+  await add.click();
+  await settled;
+  const response = await answer.catch(async (error: unknown) => {
+    throw new Error(`no passkey verification was sent in 20s; the page says "${await page.locator("#passkey-status").innerText()}"`, { cause: error });
+  });
   const body = await response.json() as { credentialId?: unknown; error?: unknown };
   if (response.status() !== 200 || typeof body.credentialId !== "string") throw new Error(`virtual passkey refused: ${response.status()} ${String(body.error ?? "")}`);
   await page.waitForSelector('#passkey-status:has-text("Passkey added.")');
@@ -136,7 +141,7 @@ export async function addVirtualPasskey(page: Page, mail?: SignInMail): Promise<
 
 /** Wait for the actual mounted player, not only the stage's loading shell. */
 export async function waitForPlayer(page: Page, stageId: string): Promise<void> {
-  await page.waitForSelector(`main[data-screen="${stageId}"][data-ready="true"]`, { timeout: 30_000 });
+  await page.waitForSelector(`main[data-screen="${stageId}"][data-ready="true"]`, { timeout: 120_000 });
   await page.waitForSelector(".made-player .player video", { state: "attached", timeout: 120_000 });
   await page.waitForFunction(() => {
     const player = document.querySelector<HTMLElement>(".made-player .player");

@@ -1,3 +1,4 @@
+import { readStudioCallBudget, studioActionBudgetId, studioCallBudgetId } from "../../src/hosted/studio/call-budget.ts";
 import { describe, expect, test } from "bun:test";
 import workFixture from "../../../../contracts/studio/agent-work/valid-queued.json";
 import { studioAgentWorkRecordSchema } from "../../../core/src/studio/agent-work.ts";
@@ -31,6 +32,7 @@ import { commissionStudioProduction } from "../../src/hosted/studio/production.t
 import { STUDIO_STARTER, studioStarterPolicy } from "../../src/hosted/studio/starter.ts";
 import { validateBrief } from "../../../core/src/studio/documents/brief.ts";
 import { validateConstraints } from "../../../core/src/studio/documents/constraints.ts";
+import { studioAgentWorkId } from "../../src/hosted/studio/agent-work-id.ts";
 
 const taskFor = (stage: CreativeStation) => stage === "script-review" ? loadStudioAgentTasks()[stage] : null;
 const viewOptions = { reads: { release: STUDIO_GATE_RELEASE, agentGrants: [] }, hasPasskey: true, timeZone: "UTC" };
@@ -520,6 +522,24 @@ describe("agent gate work leases", () => {
     }
   });
 
+  test("Make again keeps the budget the held work drew on: the retry of work held for want of room is not an unpriced start", async () => {
+    const f = await heldGateForRetry("assistant");
+    const budgetId = studioCallBudgetId("stage_call", "call_original");
+    await f.db.transaction(async (tx) => {
+      const previous = await readAgentWork(tx, ADDRESS, f.work.workId);
+      if (!previous) throw new Error("gate fixture missing");
+      tx.set(agentWorkPath(ADDRESS, previous.workId), { ...previous, startedBy: { ...previous.startedBy, kind: "stage_call", id: "call_original" } });
+    });
+    expect(await studioActionBudgetId(f.db, ADDRESS, { studioWorkId: f.work.workId })).toBe(budgetId);
+    const view = await readStudioStageCallView(f.rt, ADDRESS, OWNER, "script-review", viewOptions);
+    const retry = await queueMakeAgain(f.rt, ADDRESS, { person: OWNER, stageId: "script-review", viewDigest: view.viewDigest, options: viewOptions });
+    if (!retry.workId) throw new Error("retry missing");
+    const next = await readAgentWork(f.db, ADDRESS, retry.workId);
+    expect(next?.startedBy.kind).toBe("make_again");
+    expect(next?.budgetId).toBe(budgetId);
+    expect(await studioActionBudgetId(f.db, ADDRESS, { studioWorkId: retry.workId })).toBe(budgetId);
+  });
+
   test("gate retry claim refuses a forged handoff or a live predecessor", async () => {
     for (const defect of ["marker-work", "previous-subject", "previous-lease", "changed-origin"] as const) {
       const f = await heldGateForRetry("assistant");
@@ -878,4 +898,29 @@ describe("agent gate work leases", () => {
       }
     }
   });
+});
+
+test("a hosted editorial resume approval records and inherits the confirmed resume ceiling", async () => {
+  const holdId = "22222222-2222-4222-8222-222222222222";
+  const at = new Date(CLOCK_MS).toISOString();
+  const { db, gate } = await pendingGate();
+  const rt = runtimeOver(db, null);
+  await setAgentExecutor(rt, ADDRESS, { person: OWNER, executor: "studio", expectedRevision: 0 });
+  await db.transaction(async (tx) => {
+    tx.set(studioResumeHoldPath(ADDRESS), { format: STUDIO_RESUME_HOLD_FORMAT, holdId, archivedAt: at, archivedBy: OWNER, source: { kind: "legacy_archive_entry" }, state: "held" });
+  });
+  const binding = studioDigest({ actionId: gate.action.id, binding: gate.binding });
+  const workId = studioAgentWorkId(ADDRESS.productionId, "continuity", "read", "continuity", binding, 1);
+  const read = { workId, actionId: gate.action.id, fingerprint: gate.action.fingerprint, inputBindingDigest: binding,
+    executor: "studio" as const, stageId: "continuity" as const, role: "continuity" as const };
+  const named = { workId, inputBindingDigest: binding, executor: "studio" as const };
+  const index = await readAgentWorkIndex(db, ADDRESS), open = await readAgentWorkOpen(db, ADDRESS.accountId);
+  await db.transaction(async (tx) => {
+    const prepared = await prepareStudioApprovalReads(tx, ADDRESS, { reads: [read], agentWork: [named], holdId, at, by: OWNER,
+      executor: { choice: "studio", revision: 1 }, index, open, records: [], nowMs: CLOCK_MS, maxClockSkewMs: 1_000, confirmedHeadroomMicros: 90_000 });
+    prepared.write();
+  });
+  const budgetId = studioCallBudgetId("decision", `resume_${holdId}`);
+  expect(await readStudioCallBudget(db, ADDRESS, budgetId)).toMatchObject({ ceilingMicros: 90_000, committedMicros: 0 });
+  expect(await studioActionBudgetId(db, ADDRESS, { studioWorkId: workId })).toBe(budgetId);
 });

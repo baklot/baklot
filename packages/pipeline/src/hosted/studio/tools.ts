@@ -63,6 +63,7 @@ const REVIEW_COMMANDS: Readonly<Record<string, { readonly argv: readonly (string
   "ffmpeg/review-window": { argv: [...REVIEW_BASE, "-ss", param("start"), "-i", param("input"), "-t", param("duration"), "-map", "0:v:0", "-map", "0:a:0?", "-frames:v", param("frames"), ...REVIEW_PICTURE.slice(4), ...REVIEW_TAIL], mediaTypes: REVIEW_VIDEO },
   "ffmpeg/review-window-short": { argv: [...REVIEW_BASE, "-ss", param("start"), "-i", param("input"), "-t", param("duration"), "-map", "0:v:0", "-map", "0:a:0?", "-frames:v", param("frames"), ...REVIEW_PICTURE.slice(4), "-bsf:a", param("bitstream-filter"), ...REVIEW_TAIL], mediaTypes: REVIEW_VIDEO },
   "ffmpeg/review-audio": { argv: [...REVIEW_BASE, "-i", param("input"), "-map", "0:a:0", "-vn", "-c:a", "aac", "-b:a", "128k", "-ar", "48000", "-ac", "2", "-af", "aresample=async=1:first_pts=0", "-movflags", "+faststart", "-f", "mp4", ...REVIEW_OUTPUT], mediaTypes: REVIEW_MEDIA_TYPES },
+  "ffmpeg/review-audio-window": { argv: [...REVIEW_BASE, "-ss", param("start"), "-t", param("duration"), "-i", param("input"), "-map", "0:a:0", "-vn", "-c:a", "aac", "-b:a", "128k", "-ar", "48000", "-ac", "2", "-movflags", "+faststart", "-f", "mp4", ...REVIEW_OUTPUT], mediaTypes: ["audio/mp4"] },
   "ffmpeg/review-preview": { argv: REVIEW_IMAGE, mediaTypes: REVIEW_VIDEO },
   "ffmpeg/review-strip": { argv: REVIEW_IMAGE, mediaTypes: REVIEW_VIDEO },
 };
@@ -93,6 +94,10 @@ const MEDIA_INPUTS: Readonly<Record<string, {
   readonly files?: { readonly min: number; readonly max: number; readonly name: string };
 }>> = {
   ...REVIEW_COMMANDS,
+  "ffmpeg/review-audio-concat": {
+    argv: [...REVIEW_BASE, "-filter_complex_threads", "1", "-i", param("input"), "-filter_complex", param("graph"), "-map", "[out]", "-vn", "-c:a", "pcm_s16le", "-ar", "48000", "-ac", "2", "-f", "wav", ...REVIEW_OUTPUT],
+    mediaTypes: AUDIO_MEDIA, filter: "graph", files: { min: 2, max: 500, name: "part-%d.audio" },
+  },
   "ffprobe/streams": {
     argv: ["ffprobe", "-v", "error", "-show_streams", "-show_format", "-of", "json", { param: "input" }],
     mediaTypes: [...STILL_MEDIA, ...AUDIO_MEDIA, "video/mp4"],
@@ -189,6 +194,14 @@ const MEDIA_INPUTS: Readonly<Record<string, {
     argv: [...PRODUCTION_BASE, "-protocol_whitelist", "file,pipe", "-i", param("input"), ...PRODUCTION_MEASURE],
     mediaTypes: REVIEW_MEDIA_TYPES, filter: "graph",
   },
+  "ffmpeg/still-hold": {
+    argv: [...PRODUCTION_BASE, "-protocol_whitelist", "file,pipe", "-loop", "1", "-i", param("input"), ...PRODUCTION_PICTURE],
+    mediaTypes: STILL_MEDIA, filter: "graph",
+  },
+  "ffmpeg/source-conform": {
+    argv: [...PRODUCTION_BASE, "-protocol_whitelist", "file,pipe", "-i", param("input"), ...PRODUCTION_PICTURE],
+    mediaTypes: REVIEW_VIDEO, filter: "graph",
+  },
 };
 
 const PNG_NAME = "^[A-Za-z0-9][A-Za-z0-9._-]*\\.png$";
@@ -259,9 +272,9 @@ export function validateStudioCommandSafety(command: StudioToolCommand): void {
       "-c:v", "libx264", "-pix_fmt", "yuv420p", "-movflags", "+faststart", "-y", { param: "output" }];
     const input = command.params.input, output = command.params.output;
     if (JSON.stringify(command.argv) !== JSON.stringify(expected) ||
-        Object.keys(command.params).sort().join(",") !== "input,output" ||
-        !input || input.kind !== "input" || input.pattern !== "^turntable-frame-%d\\.png$" ||
-        !output || output.kind !== "output" || output.pattern !== "^[A-Za-z0-9][A-Za-z0-9._-]*\\.mp4$") {
+      Object.keys(command.params).sort().join(",") !== "input,output" ||
+      !input || input.kind !== "input" || input.pattern !== "^turntable-frame-%d\\.png$" ||
+      !output || output.kind !== "output" || output.pattern !== "^[A-Za-z0-9][A-Za-z0-9._-]*\\.mp4$") {
       throw new Error("turntable encoder must use its fixed frame and output grammar");
     }
   }
@@ -335,7 +348,8 @@ export function validateStudioCommandSafety(command: StudioToolCommand): void {
         (command.id === "speed" && arg.param === "audio-filter" && previous === "-af") ||
         (review !== undefined && ((arg.param === "sound-filter" && previous === "-af") || (arg.param === "bitstream-filter" && previous === "-bsf:a")))); break;
       case "number": safe = executable === "ffmpeg" && (previous === "-framerate" || previous === "-frames:v" ||
-        (review !== undefined && ((arg.param === "keyframes" && (previous === "-g" || previous === "-keyint_min")) || (arg.param === "limit" && previous === "-fs")))); break;
+        (review !== undefined && arg.param === "keyframes" && (previous === "-g" || previous === "-keyint_min")) ||
+        ((review !== undefined || command.id === "review-audio-concat") && arg.param === "limit" && previous === "-fs")); break;
       case "time": safe = executable === "ffmpeg" && (previous === "-ss" || previous === "-t" || previous === "-to"); break;
     }
     if (!safe) throw new Error(`${arg.param}: no safe argument grammar for this tool position`);
@@ -374,9 +388,9 @@ export function studioMediaInputOptions(command: StudioToolCommand, parameter: s
   const protocol = command.argv.includes("-protocol_whitelist") ? [] : ["-protocol_whitelist", Object.hasOwn(REVIEW_COMMANDS, `${command.tool}/${command.id}`) ? "file" : "file,pipe"];
   if (mediaType.startsWith("image/")) {
     const codec = mediaType === "image/png" ? "png" : mediaType === "image/jpeg" ? "mjpeg" : "webp";
-    if (command.tool === "ffmpeg" && ["contact-sheet", "image-to-video", "encode-turntable"].includes(command.id)) {
+    if (command.tool === "ffmpeg" && ["contact-sheet", "image-to-video", "encode-turntable", "still-hold"].includes(command.id)) {
       return [...protocol, "-format_whitelist", "image2", "-codec_whitelist", codec,
-      ...(command.id === "image-to-video" ? ["-f", "image2", "-pattern_type", "none"] : []), "-c:v", codec];
+      ...(command.id === "image-to-video" || command.id === "still-hold" ? ["-f", "image2", "-pattern_type", "none"] : []), "-c:v", codec];
     }
     const format = mediaType === "image/png" ? "png_pipe" : mediaType === "image/jpeg" ? "jpeg_pipe" : "webp_pipe";
     return [...protocol, "-format_whitelist", format, "-codec_whitelist", codec, "-f", format];
@@ -396,8 +410,8 @@ export function studioRepeatedInput(command: StudioToolCommand): { readonly min:
   return MEDIA_INPUTS[`${command.tool}/${command.id}`]?.files ?? null;
 }
 
-export function studioRepeatedInputName(name: string, index: number): string {
-  if (!/^[^%]*%d[^%]*$/.test(name) || !Number.isInteger(index) || index < 0 || index > 15) {
+export function studioRepeatedInputName(name: string, index: number, maxIndex = 15): string {
+  if (!/^[^%]*%d[^%]*$/.test(name) || !Number.isInteger(index) || index < 0 || index > maxIndex || maxIndex > 499) {
     throw new Error("invalid repeated input name or index");
   }
   return name.replace("%d", String(index));

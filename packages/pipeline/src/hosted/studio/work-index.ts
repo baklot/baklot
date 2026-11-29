@@ -16,12 +16,13 @@ import { readAgentExecutor } from "./agent-executor.ts";
 import { effectiveAgentExecutor, readAgentWork, readAgentWorkIndex, readAgentWorkOpen } from "./agent-records.ts";
 import { assertStudioWorkActive, readStudioReviewedRelease, readStudioResumeHold, readStudioWorkFence, studioReleaseScope, studioResumeHoldPath, StudioWorkStopped, type StudioReviewedResumeAct, type StudioResumeGate, type StudioResumeHold, type StudioWorkFence } from "./resume-hold.ts";
 import { studioAfterWorkHeld, studioJournalEntryHeld } from "./follow-on.ts";
-import { StudioFollowOnWaiting } from "./held-gates.ts";
+import { StudioFollowOnWaiting, StudioProductionWaiting, STUDIO_WAITING_RETRY_MS } from "./held-gates.ts";
 import type { StudioReplayScope } from "./after-act.ts";
 import { STUDIO_OPEN_WORK_IDLE_PASSES, STUDIO_OPEN_WORK_INDEX_PATH as INDEX_PATH, checkedStudioOpenWorkIndex as checkedIndex, studioOpenWorkKey as workKey, studioOpenWorkMemberPath as memberPath, markStudioOpenWork, prepareStudioOpenWorkPass, type StudioOpenWorkEntry, type StudioOpenWorkIndex } from "./open-work-index.ts";
 import { readStudioStudyRequests, type StudioStudyRequest } from "./study-request.ts";
 import { studioDigest } from "./contract.ts";
 import { studioAnimaticWorkPath } from "./animatic-record.ts";
+import { readStudioTranscriptionJobs } from "./audio/transcription-work.ts";
 
 const OPEN_STATES: Readonly<Partial<Record<ProviderOperation["state"], true>>> = { reserved: true, dispatching: true, acknowledged: true, result_ready: true, unknown: true };
 
@@ -50,10 +51,11 @@ export async function clearStudioOpenWork(db: StateDatabase, address: StudioAddr
   if (OPEN_STATES[operation.state]) return false;
  }
  return db.transaction(async (tx) => {
-  const [stored, currentProduction, obligations, journal, fence, hold, agentIndex, accountOpen, animaticWork] = await Promise.all([
+  const [stored, currentProduction, obligations, journal, fence, hold, agentIndex, accountOpen, animaticWork, transcriptions] = await Promise.all([
    tx.get<StudioOpenWorkIndex>(INDEX_PATH), tx.get<Production>(productionPath), readStudioAfterWork(tx, address),
    readStudioActJournal(tx, address), readStudioWorkFence(tx, address), readStudioResumeHold(tx, address),
    readAgentWorkIndex(tx, address), readAgentWorkOpen(tx, address.accountId), tx.get<unknown>(studioAnimaticWorkPath(address)),
+   readStudioTranscriptionJobs(tx, address),
   ]);
   const rendererWait = currentProduction && !terminalProduction(currentProduction) ? await readStudioRendererWait(tx, address) : [];
   const index = checkedIndex(stored);
@@ -64,6 +66,7 @@ export async function clearStudioOpenWork(db: StateDatabase, address: StudioAddr
   if (journal && Object.keys(journal.entries).length > 0) return false;
   // An animatic render in flight belongs to the sweep: the deployed job that renders it cannot tell the studio it has finished.
   if (animaticWork !== null) return false;
+  if (!terminalProduction(currentProduction) && transcriptions !== null && Object.values(transcriptions.jobs).some((job) => job.state !== "done")) return false;
   if (hold?.state === "released" && hold.wake === "pending") return false;
   if (!terminalProduction(currentProduction) && rendererWait.length > 0) return false;
   const studyRequests = await readStudioStudyRequests(tx, address);
@@ -112,7 +115,7 @@ export interface StudioWorkRuntime {
  stepMedia(address: StudioAddress, actionId: string, untilMs: number, expectedEpoch?: string | null): Promise<StudioWorkStep>;
  stepGeneration(address: StudioAddress, actionId: string, untilMs: number, expectedEpoch?: string | null): Promise<StudioWorkStep>;
  afterWork(address: StudioAddress, actionId: string, expectedEpoch: string | null, scope?: StudioReplayScope): Promise<"delivered" | "stopped" | "held">;
- deliverJournalAct?(address: StudioAddress, token: StudioActToken, expectedEpoch: string | null): Promise<"delivered" | "stopped" | "held">;
+ deliverJournalAct?(address: StudioAddress, token: StudioActToken, expectedEpoch: string | null): Promise<"delivered" | "stopped" | "held" | "waiting">;
  resumeGates?(address: StudioAddress, gates: readonly StudioResumeGate[], expectedEpoch: string | null, untilMs: number): Promise<void>;
  dispatchAgentWork?(address: StudioAddress, expectedEpoch: string | null): Promise<{ readonly ok: true } | { readonly ok: false; readonly error: unknown; readonly deferred?: true }>;
  retireAgentReads?(address: StudioAddress, expectedEpoch: string | null, after?: string): Promise<{ readonly retired: number; readonly nextCursor: string | null }>;
@@ -123,6 +126,7 @@ export interface StudioWorkRuntime {
  resumeStudyRequest?(address: StudioAddress, request: StudioStudyRequest, expectedEpoch: string | null, untilMs: number): Promise<StudioStudyResume>;
  /** Record the animatic's finished render, or drop one that cannot be recorded: `stopped` when the production holds another epoch. */
  resumeAnimatic?(address: StudioAddress, expectedEpoch: string | null): Promise<"done" | "stopped">;
+ resumeTranscriptions?(address: StudioAddress, expectedEpoch: string | null, untilMs: number): Promise<void>;
  reclaimStaging?(untilMs: number): Promise<StudioStagingReclaim>;
  refreshChecks?: StudioRefreshChecksPort;
  accountsPage?(after: string | null, limit: number): Promise<readonly string[]>;
@@ -365,6 +369,19 @@ async function deferAfterWork(rt: StudioWorkRuntime, address: StudioAddress, act
   writeAfterWork(tx, address, before, { format: "studio-after-work-v3", obligations: { ...before!.obligations, [actionId]: { ...obligation, dueAtMs, failures } } });
  });
 }
+/** The obligation of a production call that waits for work only another invocation can finish: it stays, with its failures as they were, due again after a pause. */
+async function waitAfterWork(rt: StudioWorkRuntime, address: StudioAddress, actionId: string, tokenId: string, expectedEpoch: string | null): Promise<void> {
+ await rt.db.transaction(async (tx) => {
+  const [before, fence] = await Promise.all([readStudioAfterWork(tx, address), readStudioWorkFence(tx, address)]);
+  if (fence.state !== "active" || fence.epoch !== expectedEpoch) return;
+  const obligation = before && Object.hasOwn(before.obligations, actionId) ? before.obligations[actionId] : undefined;
+  if (!obligation || obligation.tokenId !== tokenId) return;
+  if (!(await afterWorkAuthority(tx, address, actionId, tokenId, expectedEpoch)).allowed) return;
+  const dueAtMs = rt.clock() + STUDIO_WAITING_RETRY_MS;
+  if (!Number.isSafeInteger(dueAtMs)) throw new StateConflict("after-work retry overflow");
+  writeAfterWork(tx, address, before, { format: "studio-after-work-v3", obligations: { ...before!.obligations, [actionId]: { ...obligation, dueAtMs } } });
+ });
+}
 /** Independently accepted obligations are distinct from tokens retained across a hold. */
 async function afterWorkAuthority(reader: Pick<StateTransaction, "get">, address: StudioAddress, actionId: string, tokenId: string, epoch: string | null): Promise<{ readonly allowed: boolean; readonly scope?: StudioReplayScope; readonly release?: StudioReviewedResumeAct }> {
  const obligation = (await readStudioAfterWork(reader, address))?.obligations[actionId];
@@ -419,6 +436,7 @@ async function deliverAfterWork(rt: StudioWorkRuntime, address: StudioAddress, a
    return;
   }
  } catch (error) {
+  if (error instanceof StudioProductionWaiting) { await waitAfterWork(rt, address, actionId, tokenId, expectedEpoch); return; }
   if (error instanceof StudioWorkStopped || error instanceof StudioFollowOnWaiting) return;
   await deferAfterWork(rt, address, actionId, tokenId, true, expectedEpoch);
   throw error;
@@ -1216,6 +1234,10 @@ async function workProduction(rt: StudioWorkRuntime, address: StudioAddress, unt
   if (!terminalProduction(production) && rt.resumeAnimatic && rt.clock() < untilMs && await rt.db.get<unknown>(studioAnimaticWorkPath(address)) !== null) {
    await assertStudioWorkActive(rt.db, address, epoch);
    if (await rt.resumeAnimatic(address, epoch) === "stopped") return;
+  }
+  if (!terminalProduction(production) && rt.resumeTranscriptions && rt.clock() < untilMs && await readStudioTranscriptionJobs(rt.db, address) !== null) {
+   await assertStudioWorkActive(rt.db, address, epoch);
+   await rt.resumeTranscriptions(address, epoch, untilMs);
   }
   if (!terminalProduction(production)) {
    for (let n = 0; n < WORK_STEP_LIMIT && rt.clock() < untilMs; n++) {

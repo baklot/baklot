@@ -6,14 +6,16 @@ import type { StudioAddress } from "./controller-core.ts";
 import { readStudioReviewedRelease, readStudioWorkFence, studioReleaseScope } from "./resume-hold.ts";
 import { readStudioActJournal, studioActJournalPath, type StudioActJournal, type StudioActToken } from "./act-journal-store.ts";
 import { studioJournalEntryHeld } from "./follow-on.ts";
-import { StudioFollowOnWaiting } from "./held-gates.ts";
+import { StudioFollowOnWaiting, StudioProductionWaiting, STUDIO_WAITING_RETRY_MS } from "./held-gates.ts";
 
 
 /**
  * Deliver the original act and acknowledge only its exact token under the same
  * active epoch. A stopped attempt does not alter its deadline or failure count.
+ * A production act that found work it cannot clear is kept and due again after a pause ("waiting"), so the sweep goes on to the next entry.
+ * A reviewed follow-on waiting for authorized work in flight is kept exactly as it was ("stopped").
  */
-export async function deliverStudioJournalAct(rt: StudioRuntime, address: StudioAddress, token: StudioActToken, expectedEpoch?: string | null): Promise<"delivered" | "stopped" | "held"> {
+export async function deliverStudioJournalAct(rt: StudioRuntime, address: StudioAddress, token: StudioActToken, expectedEpoch?: string | null): Promise<"delivered" | "stopped" | "held" | "waiting"> {
   const [journal, fence] = await Promise.all([readStudioActJournal(rt.db, address), readStudioWorkFence(rt.db, address)]);
   const entry = journal?.entries[token.key];
   if (!entry || entry.tokenId !== token.tokenId) return "delivered";
@@ -36,6 +38,7 @@ export async function deliverStudioJournalAct(rt: StudioRuntime, address: Studio
       held = true;
     }
   } catch (error) {
+    if (error instanceof StudioProductionWaiting) return deferWaitingEntry(rt, address, token, fence.epoch);
     if (error instanceof StudioFollowOnWaiting) return "stopped";
     const changed = await rt.db.transaction(async (tx) => {
       const [current, currentFence] = await Promise.all([readStudioActJournal(tx, address), readStudioWorkFence(tx, address)]);
@@ -86,5 +89,21 @@ export async function deliverStudioJournalAct(rt: StudioRuntime, address: Studio
       tx.set(studioActJournalPath(address), next);
     }
     return "delivered";
+  });
+}
+
+/** The production act waits for work only another invocation can finish: it stays, with its failures as they were, due again after a pause. */
+async function deferWaitingEntry(rt: StudioRuntime, address: StudioAddress, token: StudioActToken, epoch: string | null): Promise<"waiting" | "stopped"> {
+  return rt.db.transaction(async (tx) => {
+    const [current, fence] = await Promise.all([readStudioActJournal(tx, address), readStudioWorkFence(tx, address)]);
+    if (fence.state !== "active" || fence.epoch !== epoch) return "stopped";
+    const saved = current?.entries[token.key];
+    if (!saved || saved.tokenId !== token.tokenId) return "waiting";
+    const dueAtMs = (rt.clock ?? Date.now)() + STUDIO_WAITING_RETRY_MS;
+    if (!Number.isSafeInteger(dueAtMs) || dueAtMs < 0) throw new StateConflict("act journal retry overflow");
+    const next = { format: "studio-act-journal-v1", entries: { ...current!.entries, [token.key]: { ...saved, dueAtMs } } } satisfies StudioActJournal;
+    assertStateMutationBudget([next]);
+    tx.set(studioActJournalPath(address), next);
+    return "waiting";
   });
 }

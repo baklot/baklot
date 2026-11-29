@@ -4,6 +4,7 @@ import type { ControlMedium } from "../../../../core/src/studio/common.ts";
 import type { StudioCheckJudge } from "../../../../core/src/studio/gate-release.ts";
 import type { Json, StateDatabase, StateTransaction } from "../production-state.ts";
 import { studioDigest, type StudioAssertionVerifier, type StudioPerson } from "./contract.ts";
+import { STUDIO_INSTRUMENTS } from "./instruments/index.ts";
 import { STUDIO_CHALLENGE_LIFETIME_MS } from "./review.ts";
 
 export type StudioCheckRefusal = "not_found" | "view_changed" | "files_missing" | "run_not_met" | "note_required" | "challenge_consumed" | "challenge_expired" | "invalid_assertion";
@@ -68,6 +69,14 @@ export async function loadStudioCheckCandidate(sources: Pick<StudioCheckSources,
  }));
  return { manifest, manifestDigest: hash(bytes), files };
 }
+
+/** Only files of checks this set can run are required for a mechanical confirmation. */
+export function studioCheckFilesMissing(candidate: StudioCheckCandidate): boolean {
+ const entry = STUDIO_INSTRUMENTS[candidate.manifest.instrument];
+ const unbuilt = candidate.manifest.kind === "measurement" && entry?.kind === "media" ? entry.judged : [];
+ const required = new Set(candidate.manifest.controls.filter(control => !unbuilt.includes(control.check)).flatMap(control => control.subject.media.map(file => file.sha256)));
+ return candidate.files.some(file => required.has(file.sha256) && !file.present);
+}
 interface Head { readonly runId: string; readonly runDigest: string }
 interface CallHead { readonly callId: string }
 interface Bound { readonly manifestDigest: string; readonly runId: string; readonly runDigest: string; readonly checks: readonly string[]; readonly judge: StudioCheckJudge | null; readonly callHead: string | null; readonly goodCount: number; readonly badCount: number; readonly met: boolean }
@@ -81,13 +90,26 @@ function validateRun(candidate: StudioCheckCandidate, run: StudioCheckRun, head:
  if (checks.length === 0 || new Set(checks).size !== checks.length || checks.some((v, i) => v !== run.checks[i])) return refuse("run_not_met");
  if ((candidate.manifest.kind === "read") !== (run.judge !== null)) return refuse("run_not_met");
  const controls = candidate.manifest.controls;
+ const entry = STUDIO_INSTRUMENTS[candidate.manifest.instrument];
+ const unbuilt = candidate.manifest.kind === "measurement" && entry?.kind === "media" ? entry.judged : [];
+ const active = controls.filter(control => !unbuilt.includes(control.check));
+ const expectedChecks = [...new Set(active.map(control => control.check))].sort();
  const unique = new Set(controls.map(c => c.id)).size === controls.length && run.results.length === controls.length && new Set(run.results.map(r => r.controlId)).size === run.results.length;
- const met = unique && controls.every(control => {
+ const covered = checks.length === expectedChecks.length && checks.every((check, index) => check === expectedChecks[index]);
+ const met = unique && covered && active.length > 0 && controls.every(control => {
   const result = run.results.find(r => r.controlId === control.id);
-  return result !== undefined && result.outcome === control.expect && (control.expect !== "not_pass" || result.reason === control.reason);
- }) && checks.every(check => controls.some(c => c.check === check && c.expect === "pass") && controls.some(c => c.check === check && c.expect === "not_pass"));
+  if (unbuilt.includes(control.check)) return result?.outcome === "not_pass" && result.reason === "not_built_here";
+  return result !== undefined && result.reason !== "could_not_run" && result.reason !== "not_built_here" && result.outcome === control.expect && (control.expect !== "not_pass" || result.reason === control.reason);
+ }) && checks.every(check => active.some(c => c.check === check && c.expect === "pass") && active.some(c => c.check === check && c.expect === "not_pass"));
  return { manifestDigest: candidate.manifestDigest, runId: run.runId, runDigest: head.runDigest, checks, judge: run.judge, callHead: null, met,
-  goodCount: controls.filter(c => c.expect === "pass").length, badCount: controls.filter(c => c.expect === "not_pass").length };
+  goodCount: active.filter(c => c.expect === "pass").length, badCount: active.filter(c => c.expect === "not_pass").length };
+}
+
+/** A view may show a run as met only under the same rules the confirmation uses. */
+export function studioCheckRunMet(candidate: StudioCheckCandidate, run: StudioCheckRun | null): boolean {
+ if (run === null) return false;
+ try { return validateRun(candidate, run, { runId: run.runId, runDigest: digest(run) }).met; }
+ catch (error) { if (error instanceof StudioCheckRefused) return false; throw error; }
 }
 async function current(tx: StateTransaction, candidate: StudioCheckCandidate, judge: StudioCheckJudge | null): Promise<Bound> {
  const { instrument, medium } = candidate.manifest;
@@ -102,7 +124,7 @@ async function current(tx: StateTransaction, candidate: StudioCheckCandidate, ju
 export function studioCheckViewDigest(candidate: StudioCheckCandidate, bound: Bound | null): string {
  return digest({ schema: "studio-check-view-v1", manifestDigest: candidate.manifestDigest, files: candidate.files, bound });
 }
-export async function readStudioCheckView(db: StateDatabase, sources: StudioCheckSources, instrument: string, medium: ControlMedium, actor: StudioPerson, judge: StudioCheckJudge | null = null): Promise<{ candidate: StudioCheckCandidate; viewDigest: string; latestCall: StudioCheckCall | null; run: StudioCheckRun | null }> {
+export async function readStudioCheckView(db: StateDatabase, sources: StudioCheckSources, instrument: string, medium: ControlMedium, actor: StudioPerson, judge: StudioCheckJudge | null = null): Promise<{ candidate: StudioCheckCandidate; viewDigest: string; latestCall: StudioCheckCall | null; run: StudioCheckRun | null; runHead: Head | null; callHead: CallHead | null }> {
  const candidate = await loadStudioCheckCandidate(sources, instrument, medium);
  return db.transaction(async tx => {
   if (!(await sources.allowed(actor, tx))) return refuse("not_found");
@@ -110,19 +132,22 @@ export async function readStudioCheckView(db: StateDatabase, sources: StudioChec
   const callHead = await tx.get<CallHead>(studioCheckCallHeadPath(instrument, medium, candidate.manifestDigest, judge));
   const latestCall = callHead === null ? null : await tx.get<StudioCheckCall>(studioCheckCallPath(instrument, medium, callHead.callId));
   const run = head === null ? null : await tx.get<StudioCheckRun>(studioCheckRunPath(instrument, medium, head.runId));
-  if (head === null) return { candidate, latestCall, run, viewDigest: studioCheckViewDigest(candidate, null) };
+  if (head === null) return { candidate, latestCall: null, run, runHead: head, callHead, viewDigest: studioCheckViewDigest(candidate, null) };
   try {
-   return { candidate, latestCall, run, viewDigest: studioCheckViewDigest(candidate, await current(tx, candidate, judge)) };
+   const bound = await current(tx, candidate, judge);
+   const expectedRecord = latestCall === null ? null : digest({ schema: "studio-check-confirmation-v1", instrument, medium, manifestDigest: bound.manifestDigest, runId: bound.runId, runDigest: bound.runDigest, checks: bound.checks, judge: bound.judge });
+   const validCall = latestCall !== null && latestCall.callId === callHead?.callId && latestCall.instrument === instrument && latestCall.medium === medium && latestCall.manifestDigest === bound.manifestDigest && latestCall.runId === bound.runId && latestCall.runDigest === bound.runDigest && digest(latestCall.checks) === digest(bound.checks) && digest(latestCall.judge) === digest(bound.judge) && latestCall.recordDigest === expectedRecord && (latestCall.call !== "accept" || bound.met);
+   return { candidate, latestCall: validCall ? latestCall : null, run, runHead: head, callHead, viewDigest: studioCheckViewDigest(candidate, bound) };
   } catch (error) {
    if (!(error instanceof StudioCheckRefused) || (error.code !== "view_changed" && error.code !== "run_not_met")) throw error;
-   return { candidate, latestCall, run: null, viewDigest: digest({ schema: "studio-check-stale-view-v1", manifestDigest: candidate.manifestDigest, files: candidate.files, head, callHead }) };
+   return { candidate, latestCall: null, run: null, runHead: head, callHead, viewDigest: digest({ schema: "studio-check-stale-view-v1", manifestDigest: candidate.manifestDigest, files: candidate.files, head, callHead }) };
   }
  });
 }
 export async function prepareStudioCheckCall(db: StateDatabase, instrument: string, medium: ControlMedium, input: { readonly actor: StudioPerson; readonly viewDigest: string; readonly call: "accept" | "send_back"; readonly note: string | null; readonly judge?: StudioCheckJudge | null }, options: StudioCheckCallOptions): Promise<{ challengeId: string; challenge: Challenge }> {
  if (input.call === "send_back" && !input.note?.trim()) return refuse("note_required");
  const candidate = await loadStudioCheckCandidate(options.sources, instrument, medium);
- if (input.call === "accept" && candidate.files.some(file => !file.present)) return refuse("files_missing");
+ if (input.call === "accept" && studioCheckFilesMissing(candidate)) return refuse("files_missing");
  const now = (options.clock ?? Date.now)();
  return db.transaction(async tx => {
   if (!(await options.sources.allowed(input.actor, tx))) return refuse("not_found");
@@ -146,7 +171,7 @@ export async function recordStudioCheckCall(db: StateDatabase, instrument: strin
  if (!credentialId?.trim()) return refuse("invalid_assertion");
  const candidate = await loadStudioCheckCandidate(options.sources, instrument, medium);
  if (candidate.manifestDigest !== challenge.bound.manifestDigest) return refuse("view_changed");
- if (challenge.call === "accept" && candidate.files.some(file => !file.present)) return refuse("files_missing");
+ if (challenge.call === "accept" && studioCheckFilesMissing(candidate)) return refuse("files_missing");
  return db.transaction(async tx => {
   const stored = await tx.get<Challenge>(path);
   const consumed = await tx.get(studioCheckConsumedPath(instrument, medium, input.challengeId));

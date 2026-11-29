@@ -1,0 +1,282 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://backlot.local/contracts/studio/live.schema.json",
+  "title": "Studio live feed",
+  "description": "The change log a production keeps for the pages open on it, who is on each stage, and what a page is told of both. The log holds global sequence numbers; a page is never shown one: each person's positions are opaque cursors that move only for what that person may see.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "schemaVersion",
+    "format",
+    "seq",
+    "evicted",
+    "events"
+  ],
+  "properties": {
+    "schemaVersion": {
+      "const": 1
+    },
+    "format": {
+      "const": "studio-live-head-v1"
+    },
+    "seq": {
+      "$ref": "https://backlot.local/contracts/studio/common.schema.json#/$defs/nonNegativeInteger"
+    },
+    "evicted": {
+      "$ref": "https://backlot.local/contracts/studio/live.schema.json#/$defs/positions"
+    },
+    "events": {
+      "type": "array",
+      "maxItems": 920,
+      "items": {
+        "$ref": "https://backlot.local/contracts/studio/live.schema.json#/$defs/event"
+      }
+    }
+  },
+  "$defs": {
+    "positions": {
+      "description": "The newest change that has left the log from each place it is kept: from the changes that name every stage (all), from the ones for the owner alone (owner), and for each stage a change named. A change leaves a place only when the 20 newer ones that name it are held, so what a person who may see some stages is sent depends on those stages alone.",
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "all",
+        "owner",
+        "stages"
+      ],
+      "properties": {
+        "all": {
+          "$ref": "https://backlot.local/contracts/studio/common.schema.json#/$defs/nonNegativeInteger"
+        },
+        "owner": {
+          "$ref": "https://backlot.local/contracts/studio/common.schema.json#/$defs/nonNegativeInteger"
+        },
+        "stages": {
+          "description": "One position for each stage some event named, keyed by the stage. The map is open because a stage is a key, not a field: any stage of the production may be named, and a stage no event named has no key.",
+          "type": "object",
+          "propertyNames": {
+            "$ref": "https://backlot.local/contracts/studio/common.schema.json#/$defs/creativeStation"
+          },
+          "additionalProperties": {
+            "$ref": "https://backlot.local/contracts/studio/common.schema.json#/$defs/positiveInteger"
+          }
+        }
+      }
+    },
+    "event": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "seq",
+        "at",
+        "stages",
+        "kinds"
+      ],
+      "properties": {
+        "seq": {
+          "$ref": "https://backlot.local/contracts/studio/common.schema.json#/$defs/positiveInteger"
+        },
+        "at": {
+          "$ref": "https://backlot.local/contracts/studio/common.schema.json#/$defs/timestamp"
+        },
+        "stages": {
+          "oneOf": [
+            {
+              "const": "all"
+            },
+            {
+              "const": "owner"
+            },
+            {
+              "type": "array",
+              "minItems": 1,
+              "maxItems": 44,
+              "uniqueItems": true,
+              "items": {
+                "$ref": "https://backlot.local/contracts/studio/common.schema.json#/$defs/creativeStation"
+              }
+            }
+          ]
+        },
+        "kinds": {
+          "type": "array",
+          "minItems": 1,
+          "maxItems": 6,
+          "uniqueItems": true,
+          "items": {
+            "enum": [
+              "artifact",
+              "call",
+              "note",
+              "team",
+              "work",
+              "import"
+            ]
+          }
+        }
+      }
+    },
+    "cursor": {
+      "description": "A person's position in a production's log, as the page is given it: opaque, and the same for the same position. It carries nothing a person may not see, and means nothing to any other person or production.",
+      "type": "string",
+      "pattern": "^[A-Za-z0-9_-]{48}$"
+    },
+    "wireEvent": {
+      "description": "An event as one person is told it: its stages cut to the ones they may see, its position their own cursor.",
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "seq",
+        "at",
+        "stages",
+        "kinds"
+      ],
+      "properties": {
+        "seq": {
+          "$ref": "https://backlot.local/contracts/studio/live.schema.json#/$defs/cursor"
+        },
+        "at": {
+          "$ref": "https://backlot.local/contracts/studio/common.schema.json#/$defs/timestamp"
+        },
+        "stages": {
+          "oneOf": [
+            {
+              "const": "all"
+            },
+            {
+              "type": "array",
+              "minItems": 1,
+              "maxItems": 44,
+              "uniqueItems": true,
+              "items": {
+                "$ref": "https://backlot.local/contracts/studio/common.schema.json#/$defs/creativeStation"
+              }
+            }
+          ]
+        },
+        "kinds": {
+          "type": "array",
+          "minItems": 1,
+          "maxItems": 6,
+          "uniqueItems": true,
+          "items": {
+            "enum": [
+              "artifact",
+              "call",
+              "note",
+              "team",
+              "work",
+              "import"
+            ]
+          }
+        }
+      }
+    },
+    "presence": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "schemaVersion",
+        "format",
+        "productionId",
+        "viewers"
+      ],
+      "properties": {
+        "schemaVersion": {
+          "const": 1
+        },
+        "format": {
+          "const": "studio-presence-v1"
+        },
+        "productionId": {
+          "$ref": "https://backlot.local/contracts/studio/common.schema.json#/$defs/productionId"
+        },
+        "viewers": {
+          "type": "array",
+          "maxItems": 20,
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": [
+              "accountId",
+              "stageId",
+              "until"
+            ],
+            "properties": {
+              "accountId": {
+                "$ref": "https://backlot.local/contracts/studio/common.schema.json#/$defs/opaqueAccountId"
+              },
+              "stageId": {
+                "anyOf": [
+                  {
+                    "$ref": "https://backlot.local/contracts/studio/common.schema.json#/$defs/creativeStation"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
+              "until": {
+                "$ref": "https://backlot.local/contracts/studio/common.schema.json#/$defs/timestamp"
+              }
+            }
+          }
+        }
+      }
+    },
+    "changes": {
+      "description": "The polling answer: the same events the stream sends, in the same words, and the person's cursor after them.",
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "seq",
+        "events",
+        "reset",
+        "presence"
+      ],
+      "properties": {
+        "seq": {
+          "$ref": "https://backlot.local/contracts/studio/live.schema.json#/$defs/cursor"
+        },
+        "events": {
+          "type": "array",
+          "maxItems": 20,
+          "items": {
+            "$ref": "https://backlot.local/contracts/studio/live.schema.json#/$defs/wireEvent"
+          }
+        },
+        "reset": {
+          "type": "boolean"
+        },
+        "presence": {
+          "type": "array",
+          "maxItems": 20,
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": [
+              "name",
+              "stageId"
+            ],
+            "properties": {
+              "name": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 320
+              },
+              "stageId": {
+                "anyOf": [
+                  {
+                    "$ref": "https://backlot.local/contracts/studio/common.schema.json#/$defs/creativeStation"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+}

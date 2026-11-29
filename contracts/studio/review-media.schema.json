@@ -19,11 +19,22 @@
   "$defs": {
     "person": { "type": "object", "additionalProperties": false, "required": ["kind", "accountId"], "properties": { "kind": { "const": "person" }, "accountId": { "$ref": "https://backlot.local/contracts/studio/common.schema.json#/$defs/opaqueAccountId" } } },
     "text": { "type": "string", "minLength": 1, "maxLength": 500 },
-    "program": { "type": "object", "additionalProperties": false, "required": ["key", "digest", "mediaType"], "properties": {
-      "key": { "enum": ["DEFAULT_MEDIA", "AS_CUT", "GRADED"] },
-      "digest": { "$ref": "https://backlot.local/contracts/studio/common.schema.json#/$defs/digest" },
-      "mediaType": { "$ref": "https://backlot.local/contracts/studio/review-media.schema.json#/$defs/text" }
-    } },
+    "program": { "anyOf": [
+      { "type": "object", "additionalProperties": false, "required": ["key", "digest", "mediaType"], "properties": {
+        "key": { "enum": ["DEFAULT_MEDIA", "AS_CUT", "GRADED", "AUDIO"] },
+        "digest": { "$ref": "https://backlot.local/contracts/studio/common.schema.json#/$defs/digest" },
+        "mediaType": { "$ref": "https://backlot.local/contracts/studio/review-media.schema.json#/$defs/text" }
+      } },
+      { "type": "object", "additionalProperties": false, "required": ["key", "mediaType", "parts"], "properties": {
+        "key": { "const": "DEFAULT_MEDIA" }, "mediaType": { "const": "audio/mp4" },
+        "parts": { "type": "array", "minItems": 2, "maxItems": 500, "items": {
+          "type": "object", "additionalProperties": false, "required": ["digest", "mediaType"], "properties": {
+            "digest": { "$ref": "https://backlot.local/contracts/studio/common.schema.json#/$defs/digest" },
+            "mediaType": { "enum": ["audio/mp4", "audio/mpeg", "audio/wav", "audio/x-wav", "audio/flac", "audio/x-flac"] }
+          }
+        } }
+      } }
+    ] },
     "itemSource": { "type": "object", "additionalProperties": false, "required": ["artifactId", "revision", "digest", "start", "duration"], "properties": {
       "artifactId": { "$ref": "https://backlot.local/contracts/studio/common.schema.json#/$defs/artifactId" },
       "revision": { "$ref": "https://backlot.local/contracts/studio/common.schema.json#/$defs/positiveInteger" },
@@ -52,7 +63,7 @@
     "join": { "type": "object", "additionalProperties": false, "required": ["at", "before", "after", "label"], "properties": {
       "at": { "$ref": "https://backlot.local/contracts/studio/common.schema.json#/$defs/nonNegativeInteger" }, "before": { "$ref": "https://backlot.local/contracts/studio/review-media.schema.json#/$defs/text" }, "after": { "$ref": "https://backlot.local/contracts/studio/review-media.schema.json#/$defs/text" }, "label": { "$ref": "https://backlot.local/contracts/studio/review-media.schema.json#/$defs/text" }
     } },
-    "source": { "type": "object", "additionalProperties": false, "required": ["schemaVersion", "productionId", "stageId", "version", "label", "title", "rate", "frames", "programs", "tracks", "markers", "joins"], "description": "Track ids are unique; track items do not overlap and fit the program. Unknown frames allow exactly one item per track starting at zero. Markers fit the program. At most 2000 items occur across all tracks. Programs are either DEFAULT_MEDIA alone or AS_CUT and GRADED together.", "properties": {
+    "source": { "type": "object", "additionalProperties": false, "required": ["schemaVersion", "productionId", "stageId", "version", "label", "title", "rate", "frames", "programs", "tracks", "markers", "joins"], "description": "Track ids are unique; track items do not overlap and fit the program. Unknown frames allow exactly one item per track starting at zero. Markers fit the program. At most 2000 items occur across all tracks. Programs are DEFAULT_MEDIA alone, DEFAULT_MEDIA followed by AUDIO, or AS_CUT and GRADED together.", "properties": {
       "schemaVersion": { "const": 1 }, "productionId": { "$ref": "https://backlot.local/contracts/studio/common.schema.json#/$defs/productionId" }, "stageId": { "$ref": "https://backlot.local/contracts/studio/common.schema.json#/$defs/creativeStation" }, "version": { "$ref": "https://backlot.local/contracts/studio/common.schema.json#/$defs/positiveInteger" },
       "label": { "$ref": "https://backlot.local/contracts/studio/review-media.schema.json#/$defs/text" }, "title": { "$ref": "https://backlot.local/contracts/studio/review-media.schema.json#/$defs/text" },
       "rate": { "anyOf": [{ "type": "integer", "minimum": 1, "maximum": 120 }, { "type": "null" }] }, "frames": { "anyOf": [{ "$ref": "https://backlot.local/contracts/studio/common.schema.json#/$defs/positiveInteger" }, { "type": "null" }] },
@@ -64,7 +75,7 @@
     } },
     "file": { "type": "object", "additionalProperties": false, "required": ["digest", "bytes"], "properties": { "digest": { "$ref": "https://backlot.local/contracts/studio/common.schema.json#/$defs/digest" }, "bytes": { "$ref": "https://backlot.local/contracts/studio/common.schema.json#/$defs/positiveInteger" } } },
     "proxy": { "type": "object", "additionalProperties": false, "required": ["key", "digest", "mediaType", "bytes", "frames", "width", "height", "audio", "keyframeInterval", "bFrames", "moovFirst"], "properties": {
-      "key": { "enum": ["DEFAULT_MEDIA", "AS_CUT", "GRADED"] }, "digest": { "$ref": "https://backlot.local/contracts/studio/common.schema.json#/$defs/digest" }, "mediaType": { "$ref": "https://backlot.local/contracts/studio/review-media.schema.json#/$defs/text" }, "bytes": { "$ref": "https://backlot.local/contracts/studio/common.schema.json#/$defs/positiveInteger" },
+      "key": { "enum": ["DEFAULT_MEDIA", "AS_CUT", "GRADED", "AUDIO"] }, "digest": { "$ref": "https://backlot.local/contracts/studio/common.schema.json#/$defs/digest" }, "mediaType": { "$ref": "https://backlot.local/contracts/studio/review-media.schema.json#/$defs/text" }, "bytes": { "$ref": "https://backlot.local/contracts/studio/common.schema.json#/$defs/positiveInteger" },
       "frames": { "$ref": "https://backlot.local/contracts/studio/common.schema.json#/$defs/positiveInteger" }, "width": { "anyOf": [{ "$ref": "https://backlot.local/contracts/studio/common.schema.json#/$defs/positiveInteger" }, { "type": "null" }] }, "height": { "anyOf": [{ "$ref": "https://backlot.local/contracts/studio/common.schema.json#/$defs/positiveInteger" }, { "type": "null" }] }, "audio": { "type": "boolean" }, "keyframeInterval": { "anyOf": [{ "$ref": "https://backlot.local/contracts/studio/common.schema.json#/$defs/positiveInteger" }, { "type": "null" }] }, "bFrames": { "type": "integer", "const": 0 }, "moovFirst": { "type": "boolean" }
     } },
     "window": { "anyOf": [
@@ -101,7 +112,7 @@
       "digest": { "$ref": "https://backlot.local/contracts/studio/common.schema.json#/$defs/digest" }, "generation": { "$ref": "https://backlot.local/contracts/studio/common.schema.json#/$defs/positiveInteger" }, "bytes": { "type": "integer", "minimum": 1, "maximum": 2147483648 }, "mediaType": { "$ref": "https://backlot.local/contracts/studio/review-media.schema.json#/$defs/text" }
     } } },
     "soundTarget": { "anyOf": [
-      { "type": "object", "additionalProperties": false, "required": ["kind", "key"], "properties": { "kind": { "const": "program" }, "key": { "enum": ["DEFAULT_MEDIA", "AS_CUT", "GRADED"] } } },
+      { "type": "object", "additionalProperties": false, "required": ["kind", "key"], "properties": { "kind": { "const": "program" }, "key": { "enum": ["DEFAULT_MEDIA", "AS_CUT", "GRADED", "AUDIO"] } } },
       { "type": "object", "additionalProperties": false, "required": ["kind", "track", "id"], "properties": { "kind": { "const": "item" }, "track": { "$ref": "https://backlot.local/contracts/studio/review-media.schema.json#/$defs/text" }, "id": { "$ref": "https://backlot.local/contracts/studio/review-media.schema.json#/$defs/text" } } }
     ] },
     "soundSource": { "type": "object", "additionalProperties": false, "required": ["digest", "mediaType"], "properties": { "digest": { "$ref": "https://backlot.local/contracts/studio/common.schema.json#/$defs/digest" }, "mediaType": { "enum": ["video/mp4", "audio/mp4", "audio/mpeg", "audio/wav"] } } },

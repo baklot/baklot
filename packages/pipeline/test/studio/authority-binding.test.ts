@@ -14,6 +14,7 @@ import { completeStudioPlanAssessment, readStudioPlanBound } from "../../src/hos
 import { STUDIO_GATE_RELEASE } from "../../src/hosted/studio/release-data.ts";
 import { commissionStudioProduction, readStudioPolicy } from "../../src/hosted/studio/production.ts";
 import { f1Policy, confirmedProduceRelease, f1Release } from "./fixtures/synthetic-production.ts";
+import { fixtureCheckRun } from "./fixtures/check-run.ts";
 import { validateStudioPolicySnapshot } from "../../../core/src/studio/policy.ts";
 import { seedStudioStarter } from "../../src/hosted/studio/starter.ts";
 import { readStudioStageView } from "../../src/hosted/studio/stage-view.ts";
@@ -187,16 +188,20 @@ test("a mixed gate refresh reruns free nodes without running or replacing its ju
  const medium = "document";
  const entry = release.instruments[instrument]!;
  const manifestDigest = entry.controls[medium]!;
- const runId = "mixed-set";
- const runDigest = studioDigest(runId);
- const checks = ["sight"];
- const judge = { model: { provider: "openai", model: "fixture" }, identity: null, instructionsDigest: studioDigest("instructions") };
- const recordDigest = studioDigest({ schema: "studio-check-confirmation-v1", instrument, medium, manifestDigest, runId, runDigest, checks, judge });
- const callId = `check-call-${studioDigest("mixed-call")}`;
- const armed = { ...release, instruments: { ...release.instruments, [instrument]: { ...entry,
+const runId = "mixed-set";
+const checks = ["sight"];
+const judge = { model: { provider: "openai", model: "fixture" }, identity: null, instructionsDigest: studioDigest("instructions") };
+const run = fixtureCheckRun(instrument, medium, manifestDigest, runId, checks, judge);
+const runDigest = run.head.runDigest;
+const recordDigest = studioDigest({ schema: "studio-check-confirmation-v1", instrument, medium, manifestDigest, runId, runDigest, checks, judge });
+const callId = `check-call-${studioDigest("mixed-call")}`;
+const armed = { ...release, instruments: { ...release.instruments, [instrument]: { ...entry,
   armed: { document: { confirmation: { callId, recordDigest }, checks, judge } } } } };
- await db.transaction(async (tx) => tx.set(`studioChecks/${instrument}~${medium}/calls/${Buffer.from(callId).toString("base64url")}`,
-  { format: "studio-check-call-v1", callId, call: "accept", instrument, medium, manifestDigest, runId, runDigest, checks, judge, recordDigest }));
+await db.transaction(async (tx) => {
+  tx.set(`studioChecks/${instrument}~${medium}/calls/${Buffer.from(callId).toString("base64url")}`,
+    { format: "studio-check-call-v1", callId, call: "accept", instrument, medium, manifestDigest, runId, runDigest, checks, judge, recordDigest });
+  for (const item of run.withCall(callId)) tx.set(item.path, item.value);
+});
  const registry = STUDIO_INSTRUMENTS as Record<string, StudioInstrumentEntry>;
  const original = registry[instrument]!;
  registry[instrument] = { kind: "media", name: "Fixture", labels: { sight: "Sight" }, judged: ["sight"],

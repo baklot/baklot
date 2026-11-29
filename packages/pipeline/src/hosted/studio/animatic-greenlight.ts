@@ -2,6 +2,7 @@ import type { StudioGateRelease } from "../../../../core/src/studio/gate-release
 import type { StateDatabase } from "../production-state.ts";
 import { INTENT_UNIT, type StudioBindingState } from "./contract.ts";
 import { loadStudioBindingState } from "./controller.ts";
+import { studioDecisionBudgetId } from "./call-budget.ts";
 import type { StudioAddress } from "./controller-core.ts";
 import { studioGateBinding } from "./graph.ts";
 import { STUDIO_GATE_RELEASE } from "./release-data.ts";
@@ -24,19 +25,24 @@ export class StudioGreenlightGone extends Error {
 export const STUDIO_GREENLIGHT_HELD_DETAIL = "The greenlight no longer stands. Nothing was sent, and nothing stays reserved.";
 
 /**
- * Whether the board's greenlight stands on this state: the board's current review version is bound to the greenlight the
- * state computes now, so a board or a plan that changed since voids it even before a new version opens, and the latest
- * decision on that version is an approval, so a board sent back since does not stand. The state is the caller's; the review
- * records are read now.
+ * Whether the greenlight stands on this state: the current review version of the greenlight's stage (the board for picture, the
+ * plan for a sound-only production) is bound to the greenlight the state computes now, so a board or a plan that changed since
+ * voids it even before a new version opens, and the latest decision on that version is an approval, so a plan sent back since
+ * does not stand. The state is the caller's; the review records are read now.
  */
 export async function animaticSpendStillAuthorized(db: StateDatabase, address: StudioAddress, state: StudioBindingState): Promise<boolean> {
+  return await animaticGreenlightDecisionId(db, address, state) !== null;
+}
+
+/** The decision that is the board's standing greenlight, or null when none stands (see `animaticSpendStillAuthorized`). The price confirmed for that decision is what the animatic's sources count against. */
+export async function animaticGreenlightDecisionId(db: StateDatabase, address: StudioAddress, state: StudioBindingState): Promise<string | null> {
   const live = studioGateBinding(state, INTENT_UNIT, "greenlight");
-  if (!live.ok) return false;
-  const board = studioCurrentVersion(await loadStudioReviewState(db, address), "board", { kind: "production" });
-  if (board === null || !HUMAN_CURRENCY_KEYS.every((key) => board.version.binding[key] === live.binding[key])) return false;
+  if (!live.ok) return null;
+  const board = studioCurrentVersion(await loadStudioReviewState(db, address), (state.medium ?? "picture") === "audio" ? "plan" : "board", { kind: "production" });
+  if (board === null || !HUMAN_CURRENCY_KEYS.every((key) => board.version.binding[key] === live.binding[key])) return null;
   let latest: (typeof board.decisions)[number] | undefined;
   for (const decision of board.decisions) if (decision.decision !== undefined && (latest === undefined || decision.committedSequence > latest.committedSequence)) latest = decision;
-  return latest?.decision === "approve";
+  return latest?.decision === "approve" ? latest.id : null;
 }
 
 /**
@@ -48,4 +54,10 @@ export async function animaticSpendStillAuthorized(db: StateDatabase, address: S
 export async function assertAnimaticSpendStillAuthorized(db: StateDatabase, address: StudioAddress, release: StudioGateRelease | null): Promise<void> {
   const state = await loadStudioBindingState(db, address, release ?? STUDIO_GATE_RELEASE);
   if (!await animaticSpendStillAuthorized(db, address, state)) throw new StudioGreenlightGone();
+}
+
+/** The budget a paid animatic source counts against: the confirmed price of the board's standing greenlight, or undefined when none stands or none was recorded. */
+export async function animaticGreenlightBudgetId(db: StateDatabase, address: StudioAddress, release: StudioGateRelease | null): Promise<string | undefined> {
+  const id = await animaticGreenlightDecisionId(db, address, await loadStudioBindingState(db, address, release ?? STUDIO_GATE_RELEASE));
+  return id === null ? undefined : (await studioDecisionBudgetId(db, address, id)) ?? undefined;
 }

@@ -1,0 +1,21 @@
+{
+  "schemaVersion": 1,
+  "format": "studio-imported-record-v1",
+  "recordId": "r-0123456789abcdef01234567",
+  "stages": ["storyboard"],
+  "name": "Board",
+  "kind": "document",
+  "source": "example/board.json",
+  "recordedAt": null,
+  "bytes": 20,
+  "sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+  "mediaType": "application/json",
+  "held": true,
+  "content": null,
+  "durationSeconds": null,
+  "summary": "Board record.",
+  "views": [{ "stageId": "storyboard", "blocks": [{ "type": "board", "board": { "cards": [] } }] }],
+  "acceptance": null,
+  "checks": [],
+  "costMicros": null
+}

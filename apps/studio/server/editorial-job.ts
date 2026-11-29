@@ -1,6 +1,8 @@
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { Firestore } from "@google-cloud/firestore";
+import { SecretManagerServiceClient } from "@google-cloud/secret-manager";
+import { createCloudRunJobDispatcher } from "../../../packages/bridge/src/cloud-run-job.ts";
 import { IsolatedMediaClient, isolatedStudioMediaProbe } from "../../../packages/bridge/src/isolated-media.ts";
 import { CloudGcsStorageDriver } from "../../../packages/core/src/gcs-driver.ts";
 import { GcsArtifactStore, withArtifactScope } from "../../../packages/core/src/gcs-store.ts";
@@ -8,10 +10,17 @@ import { FirestoreStateDatabase } from "../../../packages/pipeline/src/hosted/fi
 import type { StudioAddress } from "../../../packages/pipeline/src/hosted/studio/controller-core.ts";
 import { runStudioEditorialRender, type StudioEditorialRenderRuntime } from "../../../packages/pipeline/src/hosted/studio/editorial/renders.ts";
 import { createStudioMediaStore, STUDIO_MEDIA_PREFIX } from "../../../packages/pipeline/src/hosted/studio/media-store.ts";
+import { loadStudioStageRegistry } from "../../../packages/pipeline/src/hosted/studio/stage-registry.ts";
+import { studioWorkerRuntimeOf } from "./app.ts";
 import { STUDIO_MAX_CLOCK_SKEW_MS } from "./clock.ts";
 import { parseAssemblyOrigin } from "./config.ts";
 import { readStudioMediaJobEnvironment } from "./media-job.ts";
-import { programWorkerFromAssemblyUrl } from "./program-tool.ts";
+import { deployedEditorialRuntime } from "./editorial-jobs.ts";
+import { keysOf } from "./interpreter.ts";
+import { studioMeasurePortOf } from "./measure-port.ts";
+import { cloudRunMediaJobs } from "./media-jobs.ts";
+import { isolatedReviewMediaTool } from "./media-tool.ts";
+import { studioModelPortOf } from "./model-port.ts";
 
 const EDITORIAL_JOB_TIMEOUT_MS = 3600 * 1000;
 const RENDER_ID = /^render_[0-9a-f]{32}$/;
@@ -35,6 +44,24 @@ export function readStudioEditorialAssemblyUrl(env: Readonly<Record<string, stri
   return parseAssemblyOrigin(value);
 }
 
+/** Job names and secret reference are required for follow-on work; malformed configuration never starts a job. */
+export function readEditorialContinuationSettings(env: Readonly<Record<string, string | undefined>>) {
+  const job = (name: string) => {
+    const match = /^([a-z0-9]+(?:-[a-z0-9]+)*)\/([a-z](?:[a-z0-9-]{0,61}[a-z0-9])?)$/.exec(env[name]?.trim() ?? "");
+    if (!match) throw new Error(`${name} must be a region and job name`);
+    return { region: match[1]!, job: match[2]! };
+  };
+  const work = env["STUDIO_WORK_JOB"]?.trim() ?? "";
+  if (!/^projects\/(?:[a-z][a-z0-9-]{4,28}[a-z0-9]|[0-9]+)\/locations\/[a-z0-9]+(?:-[a-z0-9]+)*\/jobs\/[a-z](?:[a-z0-9-]{0,61}[a-z0-9])?$/.test(work)) {
+    throw new Error("STUDIO_WORK_JOB must be a Cloud Run job resource");
+  }
+  const vault = env["STUDIO_VAULT_MASTER_SECRET"]?.trim() ?? "";
+  if (!/^projects\/[a-z][a-z0-9-]{4,28}[a-z0-9]\/secrets\/[A-Za-z0-9_-]+\/versions\/[A-Za-z0-9_-]+$/.test(vault)) {
+    throw new Error("STUDIO_VAULT_MASTER_SECRET must be a secret version");
+  }
+  return { media: job("STUDIO_MEDIA_JOB"), editorial: job("STUDIO_EDITORIAL_JOB"), work, vault };
+}
+
 /** Exits 0 when the render finished or was already settled. Any other outcome exits 1, so the run is retried or reported. */
 export async function executeStudioEditorialJob(rt: StudioEditorialRenderRuntime, address: StudioAddress, renderId: string, runner: string): Promise<0 | 1> {
   const run = await runStudioEditorialRender(rt, address, renderId, { runner });
@@ -46,7 +73,20 @@ export async function executeStudioEditorialJob(rt: StudioEditorialRenderRuntime
 export async function main(env: Readonly<Record<string, string | undefined>> = process.env, args: readonly string[] = process.argv.slice(2)): Promise<0 | 1> {
   const settings = readStudioMediaJobEnvironment(env);
   const assemblyUrl = readStudioEditorialAssemblyUrl(env);
+  const continuation = readEditorialContinuationSettings(env);
   const { address, renderId } = readStudioEditorialJobArguments(args);
+  loadStudioStageRegistry();
+  const secrets = new SecretManagerServiceClient();
+  let vaultMaster: Uint8Array;
+  try {
+    const [version] = await secrets.accessSecretVersion({ name: continuation.vault });
+    const data = version.payload?.data;
+    if (!data) throw new Error("the STUDIO_VAULT_MASTER_SECRET payload must be 32 bytes");
+    vaultMaster = typeof data === "string" ? Buffer.from(data, "utf8") : data;
+    if (vaultMaster.byteLength !== 32) throw new Error("the STUDIO_VAULT_MASTER_SECRET payload must be 32 bytes");
+  } finally {
+    await secrets.close();
+  }
   const firestore = new Firestore({ projectId: settings.project, databaseId: settings.database });
   try {
     const db = new FirestoreStateDatabase(firestore);
@@ -56,8 +96,15 @@ export async function main(env: Readonly<Record<string, string | undefined>> = p
     const client = new IsolatedMediaClient(source, { decoderServiceUrl: settings.inspectionUrl });
     const store = createStudioMediaStore({ db, bucket: settings.bucket, driver, cacheDir, probe: isolatedStudioMediaProbe(client), maxClockSkewMs: STUDIO_MAX_CLOCK_SKEW_MS });
     try {
-      const rt: StudioEditorialRenderRuntime = { db, media: { store }, editorial: { worker: programWorkerFromAssemblyUrl(assemblyUrl) } };
-      return await withArtifactScope({ untilMs: Date.now() + EDITORIAL_JOB_TIMEOUT_MS }, () => executeStudioEditorialJob(rt, address, renderId, settings.runner));
+      const clock = { now: () => Date.now() };
+      const measure = studioMeasurePortOf({ db, media: store, worker: client, model: { port: studioModelPortOf(fetch), keys: keysOf({ db, vaultMaster, clock }) }, clock: clock.now, maxClockSkewMs: STUDIO_MAX_CLOCK_SKEW_MS });
+      const media = { store, tool: isolatedReviewMediaTool(client, store), measure,
+        jobs: cloudRunMediaJobs({ project: settings.project, ...continuation.media, fetch }),
+        notify: async () => { throw new Error("review notifications are unavailable in the editorial job"); } };
+      const editorial = deployedEditorialRuntime({ project: settings.project, ...continuation.editorial, assemblyUrl }, { fetch });
+      const workDispatcher = createCloudRunJobDispatcher({ job: continuation.work, fetch });
+      const rt = studioWorkerRuntimeOf({ db, clock, media, editorial, workDispatcher });
+      return await withArtifactScope({ untilMs: Date.now() + EDITORIAL_JOB_TIMEOUT_MS }, () => executeStudioEditorialJob({ ...rt, media, editorial }, address, renderId, settings.runner));
     } finally {
       await store.dispose?.();
     }

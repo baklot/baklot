@@ -3,7 +3,8 @@ import type { StudioRuntime } from "./contract.ts";
 import type { StudioAddress } from "./controller-core.ts";
 import { AGENT_WORK_ATTEMPT_LIMIT } from "./agent-answers.ts";
 import { readAgentExecutor } from "./agent-executor.ts";
-import { studioClassCeiling, type StudioCostCeiling } from "./spend.ts";
+import type { StudioCostCeiling } from "./ceiling-types.ts";
+import { studioClassCeiling } from "./spend.ts";
 
 /*
  * These ceilings live apart from agent-availability.ts on purpose. The stage view imports that module, so everything it imports is in

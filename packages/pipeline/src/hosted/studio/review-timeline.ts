@@ -70,7 +70,7 @@ export function buildStudioReviewTimeline(input: StudioReviewTimelineInput): Stu
     metadata: { backlot: { production: source.productionId, stage: source.stageId, version: source.version, label: source.label, sourceDigest: input.sourceDigest, profile: REVIEW_PROFILE_ID } },
     tracks: {
       OTIO_SCHEMA: "Stack.1", name: "", source_range: range(0, frames), effects: [], markers, enabled: true,
-      metadata: { backlot: { windows: input.windows.map((window) => ({ at: window.at, before: window.before, after: window.after, label: window.label, start: window.start, duration: window.duration, target_url: studioReviewTargetUrl(window.digest, "video/mp4") })) } },
+      metadata: { backlot: { windows: input.windows.map((window) => ({ at: window.at, before: window.before, after: window.after, label: window.label, start: window.start, duration: window.duration, target_url: studioReviewTargetUrl(window.digest, input.proxies.find((proxy) => proxy.key === activeKey)?.mediaType ?? "video/mp4") })) } },
       children: tracks,
     },
   };

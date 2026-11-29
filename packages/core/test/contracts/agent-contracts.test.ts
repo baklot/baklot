@@ -29,6 +29,18 @@ runMirrorAgreement("contracts/studio/agent-candidate.schema.json", zodMirror(val
 runMirrorAgreement("contracts/studio/agent-read.schema.json", zodMirror(validateStudioAgentRead, studioAgentReadDefValidators), AGENT_READ_SCHEMA_SHA256);
 
 describe("agent contract context", () => {
+  test("work may carry the budget it draws on, and that budget is not empty", () => {
+    const validate = validatorFor("https://backlot.local/contracts/studio/agent-work.schema.json");
+    const budgeted = readJson("contracts/studio/agent-work/valid-budgeted.json") as Record<string, unknown>;
+    expect(typeof budgeted.budgetId).toBe("string");
+    expect(validate(budgeted)).toBe(true);
+    expect(validateStudioAgentWorkRecord(budgeted).valid).toBe(true);
+    for (const value of [{ ...budgeted, budgetId: "" }, { ...budgeted, budgetId: 3 }]) {
+      expect(validate(value)).toBe(false);
+      expect(validateStudioAgentWorkRecord(value).valid).toBe(false);
+    }
+  });
+
   test("approval work requires a person and a matching released hold", () => {
     const validate = validatorFor("https://backlot.local/contracts/studio/agent-work.schema.json");
     const legacy = readJson("contracts/studio/agent-work/valid-queued.json") as Record<string, unknown>;
@@ -67,6 +79,27 @@ describe("agent contract context", () => {
     const wrong = validateStudioAgentCharter(value, "producer");
     expect(wrong.valid).toBe(false);
     if (!wrong.valid) expect(wrong.failures.map((f) => f.field)).toEqual(["role"]);
+  });
+
+  test("the audio task arm matches the schema and rejects malformed overrides", () => {
+    const validate = validatorFor("https://backlot.local/contracts/studio/agent-task.schema.json");
+    const parsed = validateStudioAgentTask(readJson("contracts/studio/agent-tasks/shot-plan.json"));
+    if (!parsed.valid || !parsed.value.media?.audio.make) throw new Error("invalid audio task fixture");
+    const task = parsed.value;
+    const audio = task.media!.audio;
+    expect(validate(task)).toBe(true);
+    const { reads: _reads, ...withoutReads } = audio;
+    const invalid = [
+      { ...task, media: {} },
+      { ...task, media: { audio: withoutReads } },
+      { ...task, media: { audio: { ...audio, unexpected: true } } },
+      { ...task, media: { audio: { ...audio, make: { ...audio.make!, maxOutputTokens: 0 } } } },
+      { ...task, media: { audio: { ...audio, reads: [{ ...audio.reads[0]!, gate: true, subjects: "primary" }] } } },
+    ];
+    for (const value of invalid) {
+      expect(validate(value)).toBe(false);
+      expect(validateStudioAgentTask(value).valid).toBe(false);
+    }
   });
 
   test("a task cannot be checked against a different stage", () => {

@@ -1,0 +1,13 @@
+/* The editorial stages (L-EDIT 6.2 to 6.5), loaded with those stages (edit-styles.ts). The server's lines under the player
+   (what the version holds, which notes it answers, which version waits) read as one passage in order, on the made region's
+   text edge; the player and its panes are L-F's own. */
+
+.stage-page:is([data-stage="cut"], [data-stage="continuity"], [data-stage="sound-edit"], [data-stage="cut-review"], [data-stage="picture"], [data-stage="mix"], [data-stage="titles-captions"], [data-stage="qc"]) .stage-made > p.read {
+  max-width: 68ch;
+  padding: 0 24px 0 26px;
+}
+.stage-page:is([data-stage="cut"], [data-stage="continuity"], [data-stage="sound-edit"], [data-stage="cut-review"], [data-stage="picture"], [data-stage="mix"], [data-stage="titles-captions"], [data-stage="qc"]) .stage-made > p.read + p.read { margin-top: -4px; }
+
+@media (max-width: 700px) {
+  .stage-page:is([data-stage="cut"], [data-stage="continuity"], [data-stage="sound-edit"], [data-stage="cut-review"], [data-stage="picture"], [data-stage="mix"], [data-stage="titles-captions"], [data-stage="qc"]) .stage-made > p.read { padding-inline: 18px 16px; }
+}

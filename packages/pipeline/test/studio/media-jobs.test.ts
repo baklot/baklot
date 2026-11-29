@@ -44,11 +44,14 @@ import { studioLibraryAddress, ensureStudioLibrary } from "../../src/hosted/stud
 import { StudioMediaFetchRefused, type StudioMediaFetchBinding } from "../../src/hosted/studio/media-fetch.ts";
 import { advanceStudioMediaJob, cancelStudioMediaJob, enqueueStudioMediaJob, readStudioMediaJob, STUDIO_POLL_UNUSABLE_LIMIT_MS, studioMediaJobIdentity, type StudioMediaJobInput, type StudioMediaRuntime } from "../../src/hosted/studio/media-jobs.ts";
 import { STUDIO_GREENLIGHT_HELD_DETAIL } from "../../src/hosted/studio/animatic-greenlight.ts";
+import { studioProviderInputHasRecording } from "../../src/hosted/studio/audio/consent.ts";
 
 import { publishStudioProviderInput, type StudioArtifactSigner } from "../../src/hosted/studio/provider-asset.ts";
 import { commissionStudioProduction } from "../../src/hosted/studio/production.ts";
 import { studioResumeActPath, studioResumeHoldPath } from "../../src/hosted/studio/resume-hold.ts";
 import { placeStudioProduction } from "../../src/hosted/studio/projects.ts";
+import type { RightsRecord } from "../../../core/src/studio/rights.ts";
+import { readStudioRightsRecord, recordStudioRights, studioRightsHistoryPath, studioRightsPath } from "../../src/hosted/studio/rights-ledger.ts";
 import { authorizeStudioQuoteRead, recordStudioQuoteEvidence, STUDIO_QUOTE_EVIDENCE_FORMAT } from "../../src/hosted/studio/quotes.ts";
 import { clearStudioOpenWork, readStudioOpenWork } from "../../src/hosted/studio/work-index.ts";
 import { markStudioOpenWork } from "../../src/hosted/studio/open-work-index.ts";
@@ -903,6 +906,27 @@ describe("studio media jobs", () => {
    expect((await w.budget.getProductionBudget(ADDRESS.productionId))?.reservedMicros).toBe(100);
    expect((await w.db.get<Reservation>(reservationPath(ACCOUNT, view.operationId!)))?.stationId).toBeUndefined();
   }
+ });
+
+ test("picture lip-sync accepts a voice input whose artifact id uses the voice namespace", async () => {
+  const w = await world("lip-sync", ["kie"]);
+  const input = await inputFor(w, "lip-sync");
+  if (input.draft.kind !== "lip_sync") throw new Error("wrong fixture");
+  const audio = { ...input.draft.audio, artifactId: "voice/provider-proof-voice/1" };
+  await writeStudioArtifact(w.db, {
+   ...ADDRESS, artifactId: audio.artifactId, type: "voice-take", baseRevision: null, content: null, digest: audio.digest,
+   author: { kind: "system", component: "provider-proof" }, origin: "transform", summary: "Local voice input",
+   inputs: [], inputDigest: studioDigest({ input: audio.artifactId }),
+  }, { clock: () => NOW });
+  const queued = await enqueueStudioMediaJob(w.db, ADDRESS, { ...input, draft: { ...input.draft, audio } }, { clock: () => NOW });
+  expect((await advanceStudioMediaJob(w.db, ADDRESS, queued.actionId, w.runtime)).kind).toBe("finished");
+  expect((await readStudioMediaJob(w.db, ADDRESS, queued.actionId)).outcome?.outcome).toBe("result");
+  expect(w.sent).toHaveLength(1);
+  const revision = await readStudioArtifact(w.db, { ...ADDRESS, artifactId: audio.artifactId });
+  if (!revision) throw new Error("picture voice missing");
+  const ref = { artifactId: audio.artifactId, revision: audio.revision, digest: audio.digest };
+  await w.db.transaction(async (tx) => tx.set(studioArtifactRevisionPath(ACCOUNT, ADDRESS.productionId, ref.artifactId, ref.revision), { ...revision.revision, inputs: [ref] }));
+  expect(await studioProviderInputHasRecording(w.db, ADDRESS, { refs: [ref], digests: [] })).toBe(false);
  });
 
  test("a board study records the graph input digest, not its action idempotency digest", async () => {
@@ -2099,6 +2123,35 @@ describe("studio media jobs", () => {
   expect(signatures).toBe(1);
  });
 
+ test("a recording-derived provider input is never signed, even before consent is withdrawn", async () => {
+  const w = await world("still-edit", ["fal"]);
+  const input = await inputFor(w, "still-edit");
+  if (input.draft.kind !== "image_edit") throw new Error("wrong fixture");
+  const owned = createOwnedArtifactStore({ accountId: ACCOUNT, source: { productionId: ADDRESS.productionId, unitId: "recording", operation: "fixture" }, state: w.db, store: w.store });
+  const media = await owned.put(Buffer.from("private recording"), "audio/wav");
+  const recording = await writeStudioArtifact(w.db, { ...ADDRESS, artifactId: "recording/guest/1", type: "recording", baseRevision: null, content: null, digest: media.digest, author: { kind: "person", accountId: ACCOUNT }, origin: "human_edit", summary: "Recording", inputs: [] }, { clock: () => NOW });
+  const base = await readStudioArtifact(w.db, { ...ADDRESS, artifactId: input.draft.base.artifactId });
+  if (!base) throw new Error("source still missing");
+  await w.db.transaction(async (tx) => tx.set(studioArtifactRevisionPath(ACCOUNT, ADDRESS.productionId, base.revision.artifactId, base.revision.revision), {
+   ...base.revision, inputs: [{ artifactId: recording.artifactId, revision: recording.revision, digest: recording.digest }],
+  }));
+  const queued = await enqueueStudioMediaJob(w.db, ADDRESS, input);
+  const production = await w.db.get<Production>(hostedProductionPath(ACCOUNT, ADDRESS.productionId));
+  if (!production) throw new Error("production missing");
+  const lease = await new ProductionRepository(w.db, ACCOUNT, { clock: () => NOW, maxClockSkewMs: 0 }).claim(ADDRESS.productionId, queued.actionId, production.revision, "test", "claim", 1000);
+  if (!lease) throw new Error("claim missing");
+  let signatures = 0;
+  const sign = async () => { signatures++; return { url: "https://storage.googleapis.com/signed", expiresAtMs: NOW + 100_000 }; };
+  const options = { clock: () => NOW, maxClockSkewMs: 0, minValidityMs: 10, maxValidityMs: 100_000, allowedHosts: ["storage.googleapis.com"] };
+  await expect(publishStudioProviderInput(w.db, ADDRESS, { lease, expectedRevision: production.revision }, input.draft.base, sign, options)).rejects.toThrow("recording-derived provider input is prohibited");
+  expect(signatures).toBe(0);
+  await new ProductionRepository(w.db, ACCOUNT, { clock: () => NOW, maxClockSkewMs: 0 }).release(ADDRESS.productionId, production.revision, lease);
+  await advanceStudioMediaJob(w.db, ADDRESS, queued.actionId, w.runtime);
+  expect((await readStudioMediaJob(w.db, ADDRESS, queued.actionId)).outcome).toMatchObject({ outcome: "held", reason: "prohibition" });
+  expect(w.prepared).toEqual([]);
+  expect(w.sent).toEqual([]);
+ });
+
  test("a 2 MiB input passes only owned metadata to a verifying signer without materializing the store", async () => {
   const w = await world("still-edit", ["fal"]);
   const job = await inputFor(w, "still-edit");
@@ -2738,6 +2791,69 @@ describe("studio media jobs", () => {
   const view = await readStudioMediaJob(w.db, ADDRESS, queued.actionId);
   expect(view.outcome).toMatchObject({ outcome: "not_submitted" });
   expect((await w.db.get<ProviderOperation>(hostedOperationPath(ACCOUNT, view.operationId!)))?.notSubmittedReason).toBeUndefined();
+  expect(w.sent).toEqual([]);
+ });
+});
+
+describe("rights a production's recorded use relies on, at the media worker", () => {
+ const own = { kind: "project", projectId: "own" } as const;
+ const production = { kind: "production", productionId: ADDRESS.productionId } as const;
+ const account = { kind: "person", accountId: ACCOUNT } as const;
+ const SENTENCE = "The likeness grant for Host was withdrawn on 16 November. Productions that relied on it are held until each use is recorded under a new grant.";
+ const entry = (useId: string, extra: Partial<RightsRecord>): RightsRecord => ({
+  schemaVersion: 1, useId, kind: "likeness", subject: "Host", scope: "project", scopeId: "own", evidenceDigest: `sha256:${"a".repeat(64)}`,
+  terms: { commercialUse: "allowed" }, recordedBy: account, recordedAt: new Date(NOW - 86_400_000).toISOString(), status: "active", withdrawnAt: null, withdrawnBy: null, cites: null, ...extra,
+ });
+ /** A poc-study world whose production relies on a grant of its client through one recorded use of the host's likeness. */
+ async function relied() {
+  const w = await world("poc-study", ["fal"]);
+  await placeStudioProduction(w.db, ADDRESS, account, { client: { projectId: "own" }, part: null }, null, { clock: () => NOW });
+  await recordStudioRights(w.db, ACCOUNT, own, entry("grant_a", {}));
+  await recordStudioRights(w.db, ACCOUNT, production, entry("use_a", { scope: "shot", scopeId: "SH02", cites: "grant_a", recordedAt: new Date(NOW - 3_600_000).toISOString() }));
+  const queued = await enqueueStudioMediaJob(w.db, ADDRESS, await inputFor(w, "poc-study"), { clock: () => NOW });
+  return { w, queued };
+ }
+ /** The writes the owner's withdrawal makes: the grant as it was goes to history, and the record becomes withdrawn. */
+ async function withdraw(w: Harness): Promise<void> {
+  const grant = await readStudioRightsRecord(w.db, ACCOUNT, own, "grant_a");
+  if (grant === null) throw new Error("the grant is missing");
+  await w.db.transaction(async (tx) => {
+   tx.create(studioRightsHistoryPath(ACCOUNT, own, "grant_a", 1), grant);
+   tx.set(studioRightsPath(ACCOUNT, own, "grant_a"), { ...grant, status: "withdrawn", withdrawnAt: new Date(NOW).toISOString(), withdrawnBy: account });
+  });
+ }
+ const held = { outcome: "held", reason: "rights_withdrawn", detail: SENTENCE } as const;
+
+ test("a grant withdrawn before admission holds the job with the sentence and reserves nothing", async () => {
+  const { w, queued } = await relied();
+  await withdraw(w);
+  await advanceStudioMediaJob(w.db, ADDRESS, queued.actionId, w.runtime);
+  expect((await readStudioMediaJob(w.db, ADDRESS, queued.actionId)).outcome).toEqual(held);
+  expect(await readOperationLedger(w.db, ACCOUNT, ADDRESS.productionId)).toEqual([]);
+  expect(w.sent).toEqual([]);
+ });
+
+ test("a grant withdrawn after admission and before the reservation holds the job with the sentence instead of failing the worker", async () => {
+  const { w, queued } = await relied();
+  let landed = false;
+  const runtime: StudioMediaRuntime = { ...w.runtime, quotes: { quote: async (input) => { if (!landed) { landed = true; await withdraw(w); } return w.runtime.quotes.quote(input); } } };
+  await advanceStudioMediaJob(w.db, ADDRESS, queued.actionId, runtime);
+  expect(landed).toBe(true);
+  expect((await readStudioMediaJob(w.db, ADDRESS, queued.actionId)).outcome).toEqual(held);
+  expect(await readOperationLedger(w.db, ACCOUNT, ADDRESS.productionId)).toEqual([]);
+  expect((await w.budget.getProductionBudget(ADDRESS.productionId))?.reservedMicros).toBe(0);
+  expect(w.sent).toEqual([]);
+ });
+
+ test("a grant withdrawn after the reservation releases only the unsent reservation and holds the job with the sentence, not a bare not-submitted", async () => {
+  const { w, queued } = await relied();
+  const runtime: StudioMediaRuntime = { ...w.runtime, credentials: { ...w.runtime.credentials, forOperation: async () => { await withdraw(w); return "test-key"; } } };
+  await advanceStudioMediaJob(w.db, ADDRESS, queued.actionId, runtime);
+  expect((await readStudioMediaJob(w.db, ADDRESS, queued.actionId)).outcome).toEqual(held);
+  const rows = await readOperationLedger(w.db, ACCOUNT, ADDRESS.productionId);
+  expect(rows).toHaveLength(1);
+  expect(await w.db.get<ProviderOperation>(hostedOperationPath(ACCOUNT, rows[0]!.operationId))).toMatchObject({ state: "not_submitted", dispatchNonce: null, actualMicros: 0 });
+  expect((await w.budget.getProductionBudget(ADDRESS.productionId))?.reservedMicros).toBe(0);
   expect(w.sent).toEqual([]);
  });
 });

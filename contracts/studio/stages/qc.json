@@ -1,7 +1,7 @@
 {
   "schemaVersion": 1,
   "id": "qc",
-  "evidence": { "selectors": [] },
+  "evidence": { "selectors": [{ "gate": "assembly", "authority": "instrument" }] },
   "label": "Final checks",
   "craft": "Also called QC",
   "purpose": "The finished film checked by tools before anything is delivered.",
@@ -15,8 +15,8 @@
   "kind": "gate",
   "decision": null,
   "artifacts": {
-    "patterns": [],
-    "primary": null
+    "patterns": ["finished-cut"],
+    "primary": "finished-cut"
   },
   "maker": {
     "kind": "tool",

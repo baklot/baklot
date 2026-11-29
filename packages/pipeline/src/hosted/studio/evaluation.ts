@@ -26,7 +26,7 @@ import {
  type StudioRunValue,
  type StudioUnitRef,
 } from "./contract.ts";
-import { studioArtifactCurrency, studioEvidenceNodes, studioGateBinding } from "./graph.ts";
+import { studioArtifactCurrency, studioDecisionBinding, studioEvidenceNodes, studioGateBinding } from "./graph.ts";
 import type { StudioEvidenceNode } from "./dependency-graph.ts";
 import { studioAuthorityDecides, studioAuthorityUnarmed, studioInstrumentCost, type StudioConfirmedChecks, type StudioJudgeCatalogOffer } from "./control-standing.ts";
 import { STUDIO_INSTRUMENTS } from "./instruments/index.ts";
@@ -251,7 +251,7 @@ function waitsOf(ref: StudioUnitRef, unavailable: Readonly<Record<string, readon
 }
 
 /** The audio media a unit resolves to (03 section 1.2): the voice, score and sound artifacts of the production. */
-const AUDIO_MEDIA_TYPES: readonly string[] = ["voice-take", "score-take", "sound"];
+const AUDIO_MEDIA_TYPES: readonly string[] = ["voice-take", "score-take", "sound", "recording"];
 
 /**
  * The outputs a unit resolves to under the live state (L35): the plan, board and animatic digests for intent, the accepted
@@ -261,7 +261,9 @@ const AUDIO_MEDIA_TYPES: readonly string[] = ["voice-take", "score-take", "sound
 export function liveResolveOutputs(unit: StudioUnitRef, state: StudioBindingState): readonly string[] | null {
  switch (unit.kind) {
   case "intent": {
-   const digests = ["production-plan", "board", "animatic"].map((artifactId) => state.artifacts.get(artifactId)?.digest);
+   // A sound-only production has no board: its intent is the plan and the listening rough (the animatic artifact).
+   const ids = (state.medium ?? "picture") === "audio" ? ["production-plan", "animatic"] : ["production-plan", "board", "animatic"];
+   const digests = ids.map((artifactId) => state.artifacts.get(artifactId)?.digest);
    return digests.every((digest): digest is string => digest !== undefined) ? digests : null;
   }
   case "shot":
@@ -315,7 +317,9 @@ function workflowUnits(run: BacklotRunState, state: StudioBindingState, stale: R
   for (const gate of Object.keys(bindings)) {
    const perAuthority: Partial<Record<"instrument" | "agent" | "human", WorkflowBinding>> = {};
    for (const authority of ["instrument", "agent", "human"] as const) {
-    const result = studioGateBinding(graphStateOf(state), ref, gate as EngineGate, authority);
+    const result = authority === "human" && ref.kind === "cut" && gate === "cut_lock"
+     ? studioDecisionBinding(graphStateOf(state), "cut", { kind: "production" })
+     : studioGateBinding(graphStateOf(state), ref, gate as EngineGate, authority);
     if (result.ok) perAuthority[authority] = result.binding;
    }
    authorityBindings[gate] = perAuthority;
@@ -333,7 +337,7 @@ function workflowUnits(run: BacklotRunState, state: StudioBindingState, stale: R
      && (typeof form !== "string" || node.requiredFor === undefined || (node.requiredFor as readonly string[]).includes(form)));
     const standing = {
      nodes: matching, release: state.release, confirmed: input.confirmed,
-     catalog: input.catalog ?? [], mediaOf: (node: StudioEvidenceNode) => input.mediaOf?.(state, ref, node) ?? null
+     catalog: input.catalog ?? [], mediaOf: (node: StudioEvidenceNode) => input.mediaOf?.(state, ref, node) ?? null, registry: STUDIO_INSTRUMENTS
     };
     if (authority === "instrument") {
      for (const cost of ["free", "judged"] as const) {

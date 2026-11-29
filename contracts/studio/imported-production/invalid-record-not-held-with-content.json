@@ -1,0 +1,21 @@
+{
+  "schemaVersion": 1,
+  "format": "studio-imported-record-v1",
+  "recordId": "r-0123456789abcdef01234567",
+  "stages": ["pages"],
+  "name": "Script",
+  "kind": "document",
+  "source": "example/script.json",
+  "recordedAt": null,
+  "bytes": 20,
+  "sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+  "mediaType": "application/json",
+  "held": false,
+  "content": { "format": "json-pages-v1", "kind": "imported-record", "digest": "sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb", "bytes": 20, "pageCount": 1 },
+  "durationSeconds": null,
+  "summary": "Not kept.",
+  "views": [],
+  "acceptance": null,
+  "checks": [],
+  "costMicros": null
+}

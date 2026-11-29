@@ -2,6 +2,7 @@ import { uploadStudioRecording, type StudioBlock } from "../api.ts";
 import { h } from "../dom.ts";
 import { recordingRefusal } from "../refusals.ts";
 import { linkedLine } from "./head.ts";
+import { recordsBlock } from "./records.ts";
 
 /** One row of a record: what it is on the left, the fact on the right (the mock's `.rule`). */
 export function ruleRow(label: string, value: Node | string): HTMLElement {
@@ -78,8 +79,10 @@ export function genericBlock(block: StudioBlock): HTMLElement | null {
               const hash = new Uint8Array(await crypto.subtle.digest("SHA-256", bytes));
               const hex = Array.from(hash, (byte) => byte.toString(16).padStart(2, "0")).join("");
               const record = await uploadStudioRecording(`${item.path}${hex}`, bytes, file.type);
-              if (typeof record.revision !== "number") throw new Error("invalid revision");
-              status.textContent = `Added as version ${record.revision}.`;
+              const ordinal = typeof record.artifactId === "string" ? /^recording\/[^/]+\/([1-9][0-9]*)$/.exec(record.artifactId) : null;
+              const version = ordinal === null ? record.revision : Number(ordinal[1]);
+              if (!Number.isSafeInteger(version) || version < 1) throw new Error("invalid revision");
+              status.textContent = `Added as version ${version}.`;
             } catch (error) {
               status.textContent = recordingRefusal(error);
             } finally {
@@ -102,16 +105,19 @@ export function genericBlock(block: StudioBlock): HTMLElement | null {
         ),
       );
     case "source":
-      // A supporting passage is the source's own words, quoted verbatim: it carries `data-source-passage`, so the dash rule
-      // of the page measure (proof/measure.ts) sets aside the dashes the source printed there, and only there.
-      return h("div", { class: "rules" }, block.entries.map((entry) => [
+      // References and Fact check (the mock's `sourceRows`): each source its own record, in the order the server sent them. A
+      // supporting passage is the source's own words, quoted verbatim: it carries `data-source-passage`, so the dash rule of
+      // the page measure (proof/measure.ts) sets aside the dashes the source printed there, and only there.
+      return h("div", { class: "source-records" }, block.entries.map((entry) => h(
+        "div",
+        { class: "rules", "data-source": entry.id ?? "" },
         entry.id === null ? null : ruleRow("Source", h("span", { class: "id" }, entry.id)),
         ruleRow("Claim", entry.claim),
         entry.supportingPassage === null ? null : ruleRow("Supporting passage", h("p", { class: "read", "data-source-passage": true }, entry.supportingPassage)),
         entry.useLimit === null ? null : ruleRow("Use limit", entry.useLimit),
         entry.published === null ? null : ruleRow("Published", entry.published),
         entry.note === null ? null : h("p", { class: "read" }, entry.note),
-      ]));
+      )));
     case "sketch":
       return h("figure", { class: "viewer" },
         h("img", { src: block.media.url, alt: block.caption, "data-anchor-artifact": block.media.artifactId, "data-anchor-revision": block.media.revision, "data-anchor-digest": block.media.digest }),
@@ -141,6 +147,8 @@ export function genericBlock(block: StudioBlock): HTMLElement | null {
           ),
         ),
       );
+    case "records":
+      return recordsBlock(block);
     default:
       return null;
   }

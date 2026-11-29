@@ -5,7 +5,7 @@ import { creativeStationSchema, type CreativeStation } from "../../../../core/sr
 import { studioReviewRenditionFile, studioReviewRenditionSchema, type StudioReviewItems, type StudioReviewRenditionRef } from "../../../../core/src/studio/review-media.ts";
 export type { StudioReviewRendition, StudioReviewRenditionRef } from "../../../../core/src/studio/review-media.ts";
 import { OPERATION_CLASSES, type OperationClass } from "../../../../core/src/operation-classes.ts";
-import { selectProvider, type SelectionInput, type SelectionQuote, type UnitRequirements } from "../../../../core/src/provider-selection.ts";
+import { selectProvider, type SelectionQuote, type UnitRequirements } from "../../../../core/src/provider-selection.ts";
 import type { ModelRef } from "../../../../core/src/provider-vocabulary.ts";
 import { studioRouteFor } from "../../../../core/src/provider-endpoints.ts";
 import { withHostedExecution, withHostedSpendAuthority, type ArmFreeSend } from "../../../../core/src/spend-authority.ts";
@@ -17,13 +17,15 @@ import { prepareOperationIndexTransition, verifyPreparedActionOperationMembershi
 import type { OperationLedgerLayer } from "../operation-ledger.ts";
 import { loadProviderCatalog, type ProviderCatalog } from "../provider-catalog.ts";
 import { canonicalStateJson } from "../state-values.ts";
-import { admitStudioRequest, capIn, loadStudioAdmissionFacts, selectionDraftOver, storedRoutingOf, studioReadmissionRemaining, StudioAdmissionHeld, StudioCatalogChanged, type StudioReadmissionBound, type StudioSelectionPlan, type StudioStateFence } from "./admission.ts";
+import { StudioCallBudgetExceeded, StudioEditorialBudgetUnconfirmed } from "./call-budget.ts";
+import { admitStudioRequest, capIn, loadStudioAdmissionFacts, selectionDraftOver, sharedAddressDraftOver, storedRoutingOf, studioReadmissionRemaining, StudioAdmissionHeld, StudioCatalogChanged, type StudioReadmissionBound, type StudioSelectionPlan, type StudioStateFence } from "./admission.ts";
 import { studioArtifactFence } from "./artifact-store.ts";
 import { assertStudioLease, type StudioAddress } from "./controller-core.ts";
 import { studioDigest, studioReviewHeadPath, type StudioInputRef, type StudioPreparedTransport } from "./contract.ts";
 import type { StudioGenerationClaim } from "./generation-claim.ts";
 import { interpretationQuote, quoteRefusal, rateGeminiInterpretationReceipt, rateOpenAIInterpretationReceipt, type InterpretationFacts, type InterpretationMediaKind, type InterpretationUsageEvidence } from "./interpretation-pricing.ts";
 import { STUDIO_CHECKS_PRODUCTION_ID, STUDIO_LIBRARY_PRODUCTION_ID } from "./library.ts";
+import { StudioChecksBudgetHeld, checksSpendHeldAs } from "./checks-budget.ts";
 import { isStudioState } from "./kind.ts";
 import { assertStudioWorkActive, StudioWorkStopped } from "./resume-hold.ts";
 import { armStudioSendPermit } from "./send-permit.ts";
@@ -233,6 +235,18 @@ function requestCarriesCredential(request: StudioModelCallRequest, bytes: Iterab
 /** One call on the account's key, admitted and settled by the operation repository. */
 export async function callStudioModel(db: StateDatabase, address: StudioAddress, claim: StudioGenerationClaim, request: StudioModelCallRequest, port: StudioModelPort, options: StudioModelCallOptions): Promise<StudioModelCallResult> {
  try {
+  return await admittedStudioModelCall(db, address, claim, request, port, options);
+ } catch (error) {
+  // A reservation the Checks budget cannot cover is refused as spent; nothing has been sent when the reservation fails.
+  if (address.productionId === STUDIO_CHECKS_PRODUCTION_ID && error instanceof StateConflict && (error.message === "budget cap exceeded" || error.message === "budget breached")) {
+   throw new StudioChecksBudgetHeld("checks_budget_spent");
+  }
+  throw error;
+ }
+}
+
+async function admittedStudioModelCall(db: StateDatabase, address: StudioAddress, claim: StudioGenerationClaim, request: StudioModelCallRequest, port: StudioModelPort, options: StudioModelCallOptions): Promise<StudioModelCallResult> {
+ try {
   return await runStudioModelCall(db, address, claim, request, port, options);
  } catch (error) {
   if (!(error instanceof StudioCatalogChanged)) throw error;
@@ -383,11 +397,13 @@ async function runStudioModelCall(db: StateDatabase, address: StudioAddress, cla
  const requirements: UnitRequirements = { generatorProhibited: false, capabilities: required, limits: {}, commercialUse: options.commercial !== false };
  let plan: StudioSelectionPlan;
  if (address.productionId === STUDIO_LIBRARY_PRODUCTION_ID || address.productionId === STUDIO_CHECKS_PRODUCTION_ID) {
+  if (address.productionId === STUDIO_CHECKS_PRODUCTION_ID) {
+   // The Checks budget is the ceiling: unset and spent are refused before the cap, the route or any quote is read.
+   if (!facts.productionBudgetSet) throw new StudioChecksBudgetHeld("checks_budget_unset");
+   if (facts.budgets.production.breached || facts.budgets.production.availableMicroUsd <= 0) throw new StudioChecksBudgetHeld("checks_budget_spent");
+  }
   if (facts.cap.kind === "unset") throw new StudioAdmissionHeld("spend_refused", `no operation cap is set for ${request.operationClass}`);
-  const entries = facts.catalog.forClass(request.operationClass);
-  const candidates = entries.map(({ provider, model }) => ({ provider, model }));
-  const rule: SelectionInput["rule"] = { mode: request.pin === null ? "cheapest_eligible" : "pinned", permitted: candidates, fallback: false, estimates: false, ...(request.pin === null ? {} : { pin: request.pin }) };
-  plan = { status: "ready", draft: { quoteCandidates: candidates, input: { accountId: address.accountId, candidates, rule, requirements: { ...requirements, capabilities: [...new Set([...definition.requiredCapabilities, ...required])] }, catalog: { kind: "consulted", revision: facts.catalog.revision, entries, nowDate: facts.nowDate }, credentials: [...facts.credentials].map(([provider, value]) => ({ provider, state: value.state === "active" || value.state === "revoked" || value.state === "failing" ? value.state : "missing" })), maxOperationMicroUsd: facts.cap.maxOperationMicroUsd, budgets: { kind: "consulted", production: facts.budgets.production, ...(facts.budgets.station ? { station: facts.budgets.station } : {}) } } } };
+  plan = sharedAddressDraftOver({ accountId: address.accountId, operationClass: request.operationClass, facts, requirements, pin: request.pin, maxOperationMicroUsd: facts.cap.maxOperationMicroUsd });
  } else {
   const routing = await storedRoutingOf(db, address, `routing/class/${request.operationClass}`);
   plan = selectionDraftOver({ accountId: address.accountId, operationClass: request.operationClass, facts, requirements, routing: () => ({ classRecord: routing, shotRecord: null }) });
@@ -479,6 +495,9 @@ async function runStudioModelCall(db: StateDatabase, address: StudioAddress, cla
    providerParts.set(provider, converted);
   }
   const pricedFacts = new Map<string, InterpretationFacts>();
+  const checksSpend = address.productionId === STUDIO_CHECKS_PRODUCTION_ID
+   ? { available: facts.budgets.production.availableMicroUsd, cap: facts.cap.kind === "set" ? facts.cap.maxOperationMicroUsd : null, breached: facts.budgets.production.breached }
+   : null;
   const prepared = await admitStudioRequest({
    db, address, actionId, operationClass: request.operationClass, scope, payload: { logicalStepId: options.logicalStepId }, facts, plan, fence,
    logicalStepId: options.logicalStepId, expectedOrdinal, readmissionBound, clock, lease: claim.lease, maxClockSkewMs: skew,
@@ -511,7 +530,7 @@ async function runStudioModelCall(db: StateDatabase, address: StudioAddress, cla
     if (maximum === null || maximum < 1) return null;
     return { ...candidate, ref: `quote:${operationInputDigest({ evidence: count.evidenceDigest, maximum, model: modelKey(candidate) })}`, accountId: address.accountId, maximumMicroUsd: maximum, source: "provider_facts", current: true } satisfies SelectionQuote;
    },
-  });
+  }).catch((error: unknown) => { throw checksSpendHeldAs(error, checksSpend) ?? error; });
   const priced = pricedFacts.get(modelKey(prepared.chosen));
   if (!priced) throw new StateConflict("the selected model has no source facts");
   const route = studioRouteFor(prepared.chosen.provider, request.operationClass);
@@ -551,6 +570,7 @@ async function runStudioModelCall(db: StateDatabase, address: StudioAddress, cla
   };
   const operations = new OperationRepository(db, address.accountId, { maxClockSkewMs: skew, clock, authority });
   const begun = await operations.beginOperation({ productionId: address.productionId, expectedRevision: claim.expectedRevision, lease: claim.lease, logicalStepId: options.logicalStepId, inputBindingDigest: prepared.requestDigest }).catch((error: unknown) => {
+   if (error instanceof StudioCallBudgetExceeded || error instanceof StudioEditorialBudgetUnconfirmed) throw new StudioAdmissionHeld("spend_refused", error.message);
    if (error instanceof StateConflict && error.message === "resume release cap exceeded") throw new StudioAdmissionHeld("spend_refused", "the reviewed Resume spending ceiling has no room for this request");
    throw error;
   });

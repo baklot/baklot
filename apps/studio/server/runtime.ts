@@ -34,6 +34,7 @@ import type { StudioRendererWaitEntry } from "../../../packages/pipeline/src/hos
 import type { StudioStudyRequest } from "../../../packages/pipeline/src/hosted/studio/study-request.ts";
 import { resumeStudioStudyRequest } from "../../../packages/pipeline/src/hosted/studio/study-work.ts";
 import { resumeStudioAnimatic } from "../../../packages/pipeline/src/hosted/studio/animatic-continuation.ts";
+import { resumeStudioTranscriptions } from "../../../packages/pipeline/src/hosted/studio/audio/transcription-work.ts";
 import { STUDIO_GENERATE_ACTION_FORMAT, STUDIO_GENERATE_ACTION_KIND } from "../../../packages/pipeline/src/hosted/studio/kind.ts";
 import { publishStudioStartFrame } from "../../../packages/pipeline/src/hosted/studio/provider-asset.ts";
 import { STUDIO_GATE_RELEASE } from "../../../packages/pipeline/src/hosted/studio/release-data.ts";
@@ -861,7 +862,7 @@ export function studioWorkRuntime(deps: StudioServerDeps, studio: StudioRuntime,
   deliverJournalAct: (address, token, expectedEpoch) => deliverStudioJournalAct(studio, address, token, expectedEpoch),
   async resumeGates(address, gates, expectedEpoch, untilMs) {
    await resumeStudioInstrumentGates(db, address, gates, {
-    isProven: studio.isProven, catalog: studio.catalog, measure: studio.measure, clock, untilMs,
+    isProven: studio.isProven, catalog: studio.catalog, measure: studio.measure, editJudge: studio.editJudge, clock, untilMs,
     release: studio.release ?? STUDIO_GATE_RELEASE, leaseMs: studio.leaseMs, maxClockSkewMs: studio.maxClockSkewMs, expectedEpoch,
    });
   },
@@ -877,6 +878,7 @@ export function studioWorkRuntime(deps: StudioServerDeps, studio: StudioRuntime,
   resumeStudyRequest: (address: StudioAddress, request: StudioStudyRequest, expectedEpoch: string | null, untilMs: number) =>
    resumeStudioStudyRequest(studio, address, request, expectedEpoch, untilMs),
   resumeAnimatic: (address: StudioAddress, expectedEpoch: string | null) => resumeStudioAnimatic(studio, address, expectedEpoch),
+  resumeTranscriptions: (address, expectedEpoch, untilMs) => resumeStudioTranscriptions(studio, address, expectedEpoch, untilMs),
   async reconcileUnknown(address, operation, guard, saved, save, deadlines) {
    const release = await providerPermitUntil(deadlines.admissionUntilMs, clock);
    if (release === null) return "pending";

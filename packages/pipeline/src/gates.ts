@@ -29,45 +29,49 @@ export function isDeclaredGate(gate: string): boolean {
  return Object.prototype.hasOwnProperty.call(GATE_COMMANDS, gate);
 }
 
-let cachedDefaultSpec: PipelineSpec | null = null;
+const cachedSpecs = new Map<"film" | "audio", PipelineSpec>();
 
-export function resolveDefaultFactoryDir(): string {
- const configured = process.env.BACKLOT_FACTORY_DIR;
+export function resolveFactoryDir(factory: "film" | "audio"): string {
+ const configured = factory === "film" ? process.env.BACKLOT_FACTORY_DIR : undefined;
  if (configured !== undefined) {
   if (!configured.trim()) throw new Error("BACKLOT_FACTORY_DIR must not be empty");
   return resolve(configured);
  }
- // Check relative to cwd
- const cwdFactory = resolve(process.cwd(), "factories/film");
+ const factoryPath = `factories/${factory}`;
+ const cwdFactory = resolve(process.cwd(), factoryPath);
  if (existsSync(cwdFactory)) {
   return cwdFactory;
  }
- // Check relative to this file
- const relativeFactory = resolve(dirname(fileURLToPath(import.meta.url)), "../../../factories/film");
+ const relativeFactory = resolve(dirname(fileURLToPath(import.meta.url)), `../../../${factoryPath}`);
  if (existsSync(relativeFactory)) {
   return relativeFactory;
  }
  return cwdFactory;
 }
 
-export function getDefaultPipelineSpec(): PipelineSpec {
- if (cachedDefaultSpec) {
-  return cachedDefaultSpec;
+export function getPipelineSpec(factory: "film" | "audio"): PipelineSpec {
+ const cached = cachedSpecs.get(factory);
+ if (cached) {
+  return cached;
  }
- const factoryDir = resolveDefaultFactoryDir();
+ const factoryDir = resolveFactoryDir(factory);
  const res = loadPipeline(factoryDir);
  if (!res.ok) {
   const errorDetails = res.problems
    .map((p) => `${p.file} [${p.field}]: ${p.reason}`)
    .join("; ");
-  throw new Error(`Failed to load default pipeline spec from '${factoryDir}': ${errorDetails}`);
+  throw new Error(`Failed to load ${factory} pipeline spec from '${factoryDir}': ${errorDetails}`);
  }
- cachedDefaultSpec = res.spec;
+ cachedSpecs.set(factory, res.spec);
  return res.spec;
 }
 
+export function getDefaultPipelineSpec(): PipelineSpec {
+ return getPipelineSpec("film");
+}
+
 export function clearPipelineCache(): void {
- cachedDefaultSpec = null;
+ cachedSpecs.clear();
 }
 
 /**

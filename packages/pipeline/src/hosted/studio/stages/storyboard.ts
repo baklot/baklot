@@ -3,11 +3,13 @@ import { validateConstraints } from "../../../../../core/src/studio/documents/co
 import { validateScript } from "../../../../../core/src/studio/documents/script.ts";
 import { validateShotContract } from "../../../../../core/src/studio/documents/shot-contract.ts";
 import { StateValueIntegrityError } from "../../state-values.ts";
+import { boardExclusion } from "../board-exclusion.ts";
 import { loadStudioArtifacts, readStudioArtifact } from "../artifact-store.ts";
 import { studioDigest, studioReviewConsumedPath } from "../contract.ts";
 import { nowOf } from "../controller-core.ts";
 import type { StudioRuntime as StudioFacadeRuntime } from "../front-door.ts";
-import { prepareStudioGreenlight, readStudioGreenlightView, recordStudioGreenlight } from "../greenlight.ts";
+import { prepareStudioGreenlight, readStudioGreenlightView, recordStudioGreenlight, studioGreenlightStage } from "../greenlight.ts";
+import { readStudioCommission } from "../commission-store.ts";
 import { studioArtifactCurrency } from "../graph.ts";
 import { studioMediaRef } from "../media-store.ts";
 import { readStudioPolicy } from "../production.ts";
@@ -20,20 +22,23 @@ import type { StudioStageModule } from "./generic.ts";
 export const decision: StudioStageDecisionHandler = {
  id: "greenlight",
  async view(rt, address, person, reads) {
-  const [view, policy, review] = await Promise.all([
+  const [view, policy, review, commission] = await Promise.all([
    readStudioGreenlightView(rt.db, address, reads.release),
    readStudioPolicy(rt.db, address),
    loadStudioReviewState(rt.db, address),
+   readStudioCommission(rt.db, address),
   ]);
-  const eligible = studioEligibility(policy, person, "board", address.accountId) !== null;
-  const currentVersion = studioCurrentVersion(review, "board", { kind: "production" });
+  const medium = commission?.medium ?? "picture";
+  const stage = studioGreenlightStage(medium);
+  const eligible = studioEligibility(policy, person, stage, address.accountId) !== null;
+  const currentVersion = studioCurrentVersion(review, stage, { kind: "production" });
   const binding = view.ok ? view.view.greenlight : null;
   const latest = currentVersion?.decisions.filter((item) => item.decision !== undefined
    && binding !== null && HUMAN_CURRENCY_KEYS.every((key) => item.digests[key] === binding[key]))
    .sort((a, b) => b.committedSequence - a.committedSequence)[0];
   return {
    ready: view.ok && eligible,
-   why: !eligible ? "You cannot make this call." : view.ok ? null : "The plan and board checks must finish before you can make this call.",
+   why: !eligible ? "You cannot make this call." : view.ok ? null : medium === "audio" ? "The plan checks must finish before you can make this call." : "The plan and board checks must finish before you can make this call.",
    viewDigest: view.ok ? view.digest : studioDigest(view),
    current: latest === undefined ? null : {
     outcome: latest.decision === "approve" ? "accepted" : "sent_back",
@@ -52,7 +57,8 @@ export const decision: StudioStageDecisionHandler = {
  async prepared(rt, address, challengeId) {
   const challenge = await readStudioReviewChallenge(rt.db, address, challengeId);
   const expires = challenge === null ? NaN : Date.parse(challenge.expiresAt);
-  if (challenge === null || challenge.challenge.stage !== "board"
+  const stage = studioGreenlightStage((await readStudioCommission(rt.db, address))?.medium ?? "picture");
+  if (challenge === null || challenge.challenge.stage !== stage
    || (challenge.challenge.decision !== "approve" && challenge.challenge.decision !== "reject")
    || !Number.isFinite(expires) || nowOf(rt) >= expires
    || await rt.db.get(studioReviewConsumedPath(address.accountId, address.productionId, challengeId)) !== null) return null;
@@ -103,7 +109,8 @@ export const stage: StudioStageModule = {
    } else madeBy = { maker: { kind: "system", label: latest.author.component }, at: latest.createdAt };
   }
   const lines = script?.valid ? script.value.lines : [];
-  const productionTextOnly = constraints?.valid === true && constraints.value.prohibitions.some((item) => item.kind === "generated_imagery");
+  const productionDetails = constraints?.valid === true ? constraints.value.prohibitions.filter((item) => item.kind === "generated_imagery").map((item) => item.detail) : [];
+  const productionTextOnly = productionDetails.length > 0;
   const sketches = new Map(await Promise.all(records.map(async ({ shot }) => {
    const artifactId = `board-study/${shot.id}`;
    const snapshot = ctx.binding.artifacts.get(artifactId);
@@ -126,7 +133,7 @@ export const stage: StudioStageModule = {
      const first = start === undefined || typeof start === "string" ? 0 : lines.findIndex((line) => line.beatId === start.beatId);
      const last = end === undefined || typeof end === "string" ? lines.length - 1 : lines.findLastIndex((line) => line.beatId === end.beatId);
      const line = shot.narration === undefined || first < 0 || last < first ? "" : lines.slice(first, last + 1).map((item) => item.text).join(" ");
-     return { shotId: shot.id, label, frames: shot.targetFrames, textOnly: productionTextOnly || shot.prohibitions.some((item) => item.kind === "generated_imagery"), clauses: shot.requiredVisible, line, sketch: sketches.get(shot.id) ?? null };
+     return { shotId: shot.id, label, frames: shot.targetFrames, textOnly: productionTextOnly || shot.prohibitions.some((item) => item.kind === "generated_imagery"), exclusion: boardExclusion(shot, productionDetails), clauses: shot.requiredVisible, line, sketch: sketches.get(shot.id) ?? null };
     })
    },
   };

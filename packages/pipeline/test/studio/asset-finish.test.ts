@@ -181,6 +181,11 @@ function proposalsRefusedWhile(db: MemoryStateDatabase, control: { on: boolean }
   }))) as typeof db.transaction;
 }
 
+/** The owner's reference image, uploaded with their declaration, which is the source licence a paid make from a client's file needs. */
+async function uploadReference(w: World) {
+  return storeStudioLibraryUpload(w.rt, ACCOUNT, { name: "Reference.png", declaredType: "image/png", bytes: REFERENCE }, OWNER, ownerFence, { holderId: "own", basis: "licensed", where: null, commercialEditing: true });
+}
+
 /** A world with the library, the owner, a fal key, a fake provider that finishes, and a fake fal result host. Nothing leaves the process. */
 async function world(options: { readonly corruptResult?: boolean; readonly unreachableAtProposal?: boolean; readonly failedPoll?: boolean } = {}): Promise<World> {
   const db = new MemoryStateDatabase();
@@ -258,7 +263,7 @@ async function decide(w: World, actionId: string, maximumMicros: number): Promis
 
 /** Make, quote, approve and send once. The job then waits for the fake provider's answer. Nothing here proposes the make. */
 async function sentMake(w: World, token: string) {
-  const file = await storeStudioLibraryUpload(w.rt, ACCOUNT, { name: "Reference.png", declaredType: "image/png", bytes: REFERENCE }, OWNER, ownerFence);
+  const file = await uploadReference(w);
   const made = await makeStudioFreeformAsset(w.rt, ACCOUNT, { token, holderId: "own", kind: "characters-voices", name: "Host", words: WORDS, file }, OWNER, ownerFence);
   await advanceStudioMediaJob(w.db, ADDRESS, made.actionId, w.runtime);
   await decide(w, made.actionId, 100);
@@ -302,7 +307,7 @@ async function placeProduction(w: World): Promise<void> {
 describe("a finished freeform make becomes the made version of its character", () => {
   test("is proposed as version 1, accepted with the page's digests, read at version 1 with its settled cost, and read by a production under the same holder", async () => {
     const w = await world();
-    const file = await storeStudioLibraryUpload(w.rt, ACCOUNT, { name: "Reference.png", declaredType: "image/png", bytes: REFERENCE }, OWNER, ownerFence);
+    const file = await uploadReference(w);
 
     // 1. The make, on the own project, which holds cast.
     const made = await makeStudioFreeformAsset(w.rt, ACCOUNT, { token: "make-host-finish", holderId: "own", kind: "characters-voices", name: "Host", words: WORDS, file }, OWNER, ownerFence);
@@ -410,7 +415,7 @@ describe("a finished freeform make becomes the made version of its character", (
     expect(await request()).toMatchObject({ status: "abandoned" });
 
     // The owner makes again in the same project: the slot is free, and a second character is requested and quoted.
-    const file = await storeStudioLibraryUpload(w.rt, ACCOUNT, { name: "Reference.png", declaredType: "image/png", bytes: REFERENCE }, OWNER, ownerFence);
+    const file = await uploadReference(w);
     const second = await makeStudioFreeformAsset(w.rt, ACCOUNT, { token: "make-guide-after-failure", holderId: "own", kind: "characters-voices", name: "Guide", words: "A guide in a green jacket.", file }, OWNER, ownerFence);
     await advanceStudioMediaJob(w.db, ADDRESS, second.actionId, w.runtime);
     expect(await readStudioAssetMaking(w.db, ACCOUNT, second.asset)).toMatchObject({ status: "quote", fee: { revision: 1, maximumMicros: 100 } });
@@ -429,7 +434,7 @@ describe("a finished freeform make becomes the made version of its character", (
 
   test("a make held because the provider key is missing reserved nothing that is still open, so the sweep ends it and frees the slot", async () => {
     const w = await world();
-    const file = await storeStudioLibraryUpload(w.rt, ACCOUNT, { name: "Reference.png", declaredType: "image/png", bytes: REFERENCE }, OWNER, ownerFence);
+    const file = await uploadReference(w);
     const made = await makeStudioFreeformAsset(w.rt, ACCOUNT, { token: "make-host-no-key", holderId: "own", kind: "characters-voices", name: "Host", words: WORDS, file }, OWNER, ownerFence);
     await advanceStudioMediaJob(w.db, ADDRESS, made.actionId, w.runtime);
     await decide(w, made.actionId, 100);
@@ -445,7 +450,7 @@ describe("a finished freeform make becomes the made version of its character", (
 
   test("a replay of the make's own token returns the same make before its proposal, after it, and after the request was abandoned, and takes nothing new", async () => {
     const replayOf = async (w: World, token: string) => {
-      const file = await storeStudioLibraryUpload(w.rt, ACCOUNT, { name: "Reference.png", declaredType: "image/png", bytes: REFERENCE }, OWNER, ownerFence);
+      const file = await uploadReference(w);
       return makeStudioFreeformAsset(w.rt, ACCOUNT, { token, holderId: "own", kind: "characters-voices", name: "Host", words: WORDS, file }, OWNER, ownerFence);
     };
     const requestOf = (w: World, requestId: string) => w.db.get(studioAssetGenerationRequestPath(ACCOUNT, requestId));
@@ -472,7 +477,7 @@ describe("a finished freeform make becomes the made version of its character", (
 
   test("a make whose dispatch permit was refused stays on its page as one that did not start, is listed as held, and can be made again once the sweep frees its slot", async () => {
     const w = await world();
-    const file = await storeStudioLibraryUpload(w.rt, ACCOUNT, { name: "Reference.png", declaredType: "image/png", bytes: REFERENCE }, OWNER, ownerFence);
+    const file = await uploadReference(w);
     const made = await makeStudioFreeformAsset(w.rt, ACCOUNT, { token: "make-host-refused", holderId: "own", kind: "characters-voices", name: "Host", words: WORDS, file }, OWNER, ownerFence);
     await advanceStudioMediaJob(w.db, ADDRESS, made.actionId, w.runtime);
     await decide(w, made.actionId, 100);
@@ -484,7 +489,7 @@ describe("a finished freeform make becomes the made version of its character", (
     expect(await readStudioMediaJob(w.db, ADDRESS, made.actionId)).toMatchObject({ state: "done", outcome: { outcome: "not_submitted" } });
     // The page and the library keep the make, as held, and offer it again. Before, both dropped it.
     expect(await readStudioAssetMaking(w.db, ACCOUNT, made.asset)).toMatchObject({ status: "held", retry: true, held: "The studio did not send this to the provider, so the make has not started and nothing was charged. Make it again." });
-    const listed = async () => (await readStudioSharedLibrary(w.rt, ACCOUNT, OWNER, "own")).groups.flatMap((group) => group.assets);
+    const listed = async () => (await readStudioSharedLibrary(w.rt, ACCOUNT, OWNER, "own")).groups.flatMap((group) => group.assets).filter((asset) => asset.kindId !== "sources-rights");
     expect(await listed()).toMatchObject([{ asset: CAST, word: "Held", state: { kind: "making", status: "held" } }]);
     // The sweep ends the request and frees the slot, and the owner makes the same thing again as a new attempt, which is quoted.
     expect(await afterStudioAct(w.rt, ADDRESS, { kind: "action_finished", actionId: made.actionId })).toBe("delivered");
@@ -497,7 +502,7 @@ describe("a finished freeform make becomes the made version of its character", (
 
   test("the identical request after the character is accepted returns the same make, with its original base, and makes nothing new", async () => {
     const w = await world();
-    const file = await storeStudioLibraryUpload(w.rt, ACCOUNT, { name: "Reference.png", declaredType: "image/png", bytes: REFERENCE }, OWNER, ownerFence);
+    const file = await uploadReference(w);
     const input = { token: "make-host-finish", holderId: "own", kind: "characters-voices", name: "Host", words: WORDS, file };
     const made = await finishedMake(w);
     await settleBilled(w, made.actionId);
@@ -519,7 +524,7 @@ describe("a finished freeform make becomes the made version of its character", (
     await settleBilled(w, first.actionId);
     await acceptOwnerProposal(w, (await readStudioAssetState(w.db, ACCOUNT, CAST)).pending!.proposalId);
     expect(await readStudioAssetMaking(w.db, ACCOUNT, first.asset)).toBeNull();
-    const file = await storeStudioLibraryUpload(w.rt, ACCOUNT, { name: "Reference.png", declaredType: "image/png", bytes: REFERENCE }, OWNER, ownerFence);
+    const file = await uploadReference(w);
     const second = await makeStudioFreeformAsset(w.rt, ACCOUNT, { token: "make-guide-second", holderId: "own", kind: "characters-voices", name: "Guide", words: "A guide in a green jacket.", file }, OWNER, ownerFence);
     expect(await readStudioAssetMaking(w.db, ACCOUNT, second.asset)).toMatchObject({ status: "pricing", version: 2 });
     await advanceStudioMediaJob(w.db, ADDRESS, second.actionId, w.runtime);
@@ -528,9 +533,9 @@ describe("a finished freeform make becomes the made version of its character", (
 
   test("the library lists a make that has no version yet, with its status, from the make until its proposal takes its place", async () => {
     const w = await world();
-    const listed = async () => (await readStudioSharedLibrary(w.rt, ACCOUNT, OWNER, "own")).groups.flatMap((group) => group.assets);
+    const listed = async () => (await readStudioSharedLibrary(w.rt, ACCOUNT, OWNER, "own")).groups.flatMap((group) => group.assets).filter((asset) => asset.kindId !== "sources-rights");
     expect(await listed()).toEqual([]);
-    const file = await storeStudioLibraryUpload(w.rt, ACCOUNT, { name: "Reference.png", declaredType: "image/png", bytes: REFERENCE }, OWNER, ownerFence);
+    const file = await uploadReference(w);
     const made = await makeStudioFreeformAsset(w.rt, ACCOUNT, { token: "make-host-listed", holderId: "own", kind: "characters-voices", name: "Host", words: WORDS, file }, OWNER, ownerFence);
     expect(await listed()).toMatchObject([{ asset: CAST, name: "Host", summary: WORDS, version: 0, word: "Being made", state: { kind: "making", status: "pricing" } }]);
     await advanceStudioMediaJob(w.db, ADDRESS, made.actionId, w.runtime);
@@ -543,12 +548,12 @@ describe("a finished freeform make becomes the made version of its character", (
     expect(await listed()).toMatchObject([{ asset: CAST, state: { kind: "waiting" } }]);
 
     const declined = await world();
-    const again = await storeStudioLibraryUpload(declined.rt, ACCOUNT, { name: "Reference.png", declaredType: "image/png", bytes: REFERENCE }, OWNER, ownerFence);
+    const again = await uploadReference(declined);
     const refused = await makeStudioFreeformAsset(declined.rt, ACCOUNT, { token: "make-host-declined", holderId: "own", kind: "characters-voices", name: "Host", words: WORDS, file: again }, OWNER, ownerFence);
     await advanceStudioMediaJob(declined.db, ADDRESS, refused.actionId, declined.runtime);
     const decline = await prepareOwnerAct(declined.db, ACCOUNT, { actor: OWNER, act: { kind: "decline_asset_fee", actionId: refused.actionId, revision: 1, maximumMicros: 100 } }, ownerOptions);
     await recordOwnerAct(declined.db, ACCOUNT, { actor: OWNER, challengeId: decline.challengeId, response: "passkey-ok" }, { ...ownerOptions, verifier });
-    expect((await readStudioSharedLibrary(declined.rt, ACCOUNT, OWNER, "own")).groups.flatMap((group) => group.assets)).toMatchObject([{ word: "Quote declined", state: { kind: "making", status: "declined" } }]);
+    expect((await readStudioSharedLibrary(declined.rt, ACCOUNT, OWNER, "own")).groups.flatMap((group) => group.assets).filter((asset) => asset.kindId !== "sources-rights")).toMatchObject([{ word: "Quote declined", state: { kind: "making", status: "declined" } }]);
   });
 
   test("a corrupted result is refused: the make is abandoned, the cast slot is free, and a second make in the same project proceeds", async () => {
@@ -567,7 +572,7 @@ describe("a finished freeform make becomes the made version of its character", (
     expect(await advanceStudioMediaJob(w.db, ADDRESS, made.actionId, w.runtime)).toMatchObject({ kind: "nothing" });
 
     // The owner makes again in the same project: a second character is requested and quoted.
-    const file = await storeStudioLibraryUpload(w.rt, ACCOUNT, { name: "Reference.png", declaredType: "image/png", bytes: REFERENCE }, OWNER, ownerFence);
+    const file = await uploadReference(w);
     const second = await makeStudioFreeformAsset(w.rt, ACCOUNT, { token: "make-guide", holderId: "own", kind: "characters-voices", name: "Guide", words: "A guide in a green jacket.", file }, OWNER, ownerFence);
     expect(second.asset).toEqual({ projectId: "own", type: "cast", key: "guide" });
     await advanceStudioMediaJob(w.db, ADDRESS, second.actionId, w.runtime);
@@ -650,7 +655,7 @@ describe("a finished freeform make becomes the made version of its character", (
     expect(await readStudioAssetMaking(w.db, ACCOUNT, made.asset)).toMatchObject({ status: "held", held: "The make could not be kept after three tries, so nothing was kept as the asset. Make it again. You approved at most $0.0001. The provider's charge is not settled yet." });
 
     // The owner makes again in the same project: the slot is free, and a second character is requested and quoted.
-    const file = await storeStudioLibraryUpload(w.rt, ACCOUNT, { name: "Reference.png", declaredType: "image/png", bytes: REFERENCE }, OWNER, ownerFence);
+    const file = await uploadReference(w);
     const second = await makeStudioFreeformAsset(w.rt, ACCOUNT, { token: "make-guide-after-refusals", holderId: "own", kind: "characters-voices", name: "Guide", words: "A guide in a green jacket.", file }, OWNER, ownerFence);
     expect(second.asset).toEqual({ projectId: "own", type: "cast", key: "guide" });
     await advanceStudioMediaJob(w.db, ADDRESS, second.actionId, w.runtime);

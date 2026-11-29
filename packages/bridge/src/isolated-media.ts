@@ -16,8 +16,13 @@ import {
 } from "./media-framing.ts";
 import { ASSEMBLY_METADATA_LIMIT, DECODER_TIMEOUT_MS, REVIEW_MEDIA_TIMEOUT_MS, TRANSCRIBE_TIMEOUT_MS } from "./sandbox-launch.ts";
 import { ReviewMediaError, type ReviewMediaFailureCode, type ReviewMediaOutcome, type ReviewMediaRequest } from "./inspection/review-media.ts";
+import { runIsolatedListeningRough } from "./listening-client.ts";
+import type { ListeningRoughOutcome, ListeningRoughRequest } from "./inspection/listening-rough-types.ts";
 import { readTranscriptionResponse, TRANSCRIBE_MAX_RESPONSE_BYTES, validMeasuredSourceDuration, validTranscribeRequest, TranscribeError, type MeasuredTranscribeRequest, type TranscribeOutcome, type Transcription } from "./inspection/transcribe.ts";
 import { MEDIA_PROBE_TIMEOUT_MS, REVIEW_MAX_FRAMES, REVIEW_MAX_WINDOWS, REVIEW_MAX_WINDOW_FRAMES, reviewKeyframeInterval } from "./review-profile.ts";
+import { studioReviewPartsDigest } from "../../core/src/studio/review-media.ts";
+import { MEASURE_FORMAT, MEASURE_MAX_ENVELOPE_BYTES, measureEnvelopeSchema, measureOutcomeSchema, unaccountedChecks, type MeasureFile, type MeasureOutcome } from "../../pipeline/src/hosted/studio/instruments/media/wire.ts";
+import { skipAllowed } from "../../pipeline/src/hosted/studio/instruments/media/measure-skips.ts";
 export type { ReviewImage, ReviewSound, ReviewMediaFailureCode, ReviewMediaOutcome, ReviewMediaRequest, ReviewMediaResult } from "./inspection/review-media.ts";
 export { ReviewMediaError } from "./inspection/review-media.ts";
 export type { MeasuredTranscribeRequest, TranscribeOutcome, TranscribeRequest, Transcription, TranscribedWord } from "./inspection/transcribe.ts";
@@ -113,6 +118,7 @@ export interface IsolatedMediaClientOptions {
 
 export interface IsolatedMediaPort {
  reviewMedia(req: ReviewMediaRequest & { readonly sourceDigest: ArtifactDigest }, out: ArtifactStore, boundary?: GcsSendBoundary): Promise<ReviewMediaOutcome>;
+ listeningRough?(req: ListeningRoughRequest, out: ArtifactStore, boundary?: GcsSendBoundary): Promise<ListeningRoughOutcome>;
  transcribe(req: MeasuredTranscribeRequest & { readonly sourceDigest: ArtifactDigest }, out: ArtifactStore, boundary?: GcsSendBoundary): Promise<{ readonly outcome: TranscribeOutcome; readonly transcription: Transcription }>;
  probeMedia(source: { readonly path: string }, mediaType: string, boundary?: GcsSendBoundary): Promise<{ readonly durationSeconds: number }>;
  technicalGate(store: ArtifactStore): TechnicalGate;
@@ -142,6 +148,31 @@ export interface IsolatedMediaPort {
   readonly height: number;
   readonly aspectRatio: string;
  }): Promise<PackageInspectionResult>;
+}
+
+/** One studio measure request: the operation, the files it reads by digest and what the instrument measures them against. */
+export interface IsolatedMeasureRequest {
+ readonly operation: string;
+ readonly files: readonly MeasureFile[];
+ /** The documents the expectation was read from, shown behind Details. */
+ readonly documents: readonly string[];
+ readonly input: unknown;
+ readonly checks: readonly string[];
+}
+
+/** What a process that measures studio media needs of its inspection client. */
+export interface IsolatedMeasurePort {
+ measure(req: IsolatedMeasureRequest, boundary?: GcsSendBoundary): Promise<MeasureOutcome>;
+}
+
+export type IsolatedMeasureErrorCode = "invalid_request" | "source_missing" | "source_unreadable" | "invalid_outcome";
+
+/** A measure request this client refused, or an answer it could not accept. A decoder that did not answer throws as the other operations do. */
+export class IsolatedMeasureError extends Error {
+ constructor(readonly code: IsolatedMeasureErrorCode, message: string) {
+  super(message);
+  this.name = "IsolatedMeasureError";
+ }
 }
 
 function parseTechnicalReport(
@@ -353,13 +384,14 @@ function parseReviewOutcome(value: unknown, request: ReviewMediaRequest): Review
    previous = frame;
   }
   if (maxStep && maxStep - minStep > 1) throw new Error("Uneven review strip frames");
-  for (let index = 0; index < value.windows.length; index++) {
-   const window: unknown = value.windows[index], expected = request.windows[index]!;
-   if (!reviewFile(window) || window.start !== expected.start || expected.start >= probe.frames ||
-    window.duration !== Math.min(expected.duration, probe.frames - expected.start)) throw new Error("Review window does not match its request");
-  }
- } else if (probe.width !== null || probe.height !== null || !probe.audio || value.windows.length || value.preview !== null || value.strip !== null) {
+ } else if (probe.width !== null || probe.height !== null || !probe.audio || value.preview !== null || value.strip !== null) {
   throw new Error("Invalid review sound outputs");
+ }
+ if (value.windows.length !== request.windows.length) throw new Error("Review windows are incomplete");
+ for (let index = 0; index < value.windows.length; index++) {
+  const window: unknown = value.windows[index], expected = request.windows[index]!;
+  if (!reviewFile(window) || window.start !== expected.start || expected.start >= probe.frames ||
+   window.duration !== Math.min(expected.duration, probe.frames - expected.start)) throw new Error("Review window does not match its request");
  }
  return value as unknown as ReviewMediaOutcome;
 }
@@ -424,7 +456,7 @@ export function discardSource(stream: Readable): void {
 }
 
 
-export class IsolatedMediaClient implements IsolatedMediaPort {
+export class IsolatedMediaClient implements IsolatedMediaPort, IsolatedMeasurePort {
  private readonly audience?: string;
  private readonly tokenProvider: (audience: string) => Promise<string>;
  private readonly dial: (origin: string) => ClientHttp2Session;
@@ -580,21 +612,90 @@ export class IsolatedMediaClient implements IsolatedMediaPort {
   return { durationSeconds: raw.durationSeconds };
  }
 
+ /**
+  * Measures digest-bound files with one registered worker operation (studio measure, wire.ts). Every file is read from this
+  * client's store by its digest and verified before the request is framed, and the worker verifies each again against the
+  * envelope. The production's grant over each digest is the caller's to check first, as it is for every other read here.
+  * The answer must account for every check that was asked for, once each, as a result or an explicit skip, and never carry a
+  * model read: a worker runs none. A gate folds only the rows it is given, so an answer that leaves a requested check out
+  * would let it pass unmeasured; the whole answer is refused instead.
+  */
+ async measure(request: IsolatedMeasureRequest, boundary?: GcsSendBoundary): Promise<MeasureOutcome> {
+  const envelope = measureEnvelopeSchema.safeParse({ format: MEASURE_FORMAT, operation: request.operation, files: request.files, documents: request.documents, input: request.input, checks: request.checks });
+  if (!envelope.success) throw new IsolatedMeasureError("invalid_request", `Invalid measure request: ${envelope.error.issues.map((issue) => `${issue.path.join(".") || "request"}: ${issue.message}`).join("; ")}`);
+  const json = Buffer.from(JSON.stringify(envelope.data), "utf8");
+  if (json.length < 2 || json.length > MEASURE_MAX_ENVELOPE_BYTES) throw new IsolatedMeasureError("invalid_request", "The measure envelope exceeds its limit");
+  const staged: { readonly path: string }[] = [];
+  let total = 0;
+  await boundary?.authorize();
+  for (const file of envelope.data.files) {
+   const item = await this.store.get(file.digest as ArtifactDigest).catch(() => { throw new IsolatedMeasureError("source_unreadable", `The file for ${file.role} could not be read`); });
+   if (!item) throw new IsolatedMeasureError("source_missing", `The file for ${file.role} is missing`);
+   const info = await stat(item.path).catch(() => null);
+   if (!info?.isFile() || info.size !== file.bytes || item.bytes !== file.bytes || item.digest !== file.digest) throw new IsolatedMeasureError("source_unreadable", `The file for ${file.role} is not the declared size and digest`);
+   if (!await this.store.verify(file.digest as ArtifactDigest).catch(() => false)) throw new IsolatedMeasureError("source_unreadable", `The file for ${file.role} does not match its digest`);
+   total += file.bytes;
+   staged.push({ path: item.path });
+  }
+  if (total > MAX_SOURCE_BYTES) throw new IsolatedMeasureError("invalid_request", "The measured files exceed the media limit");
+  const prefix = Buffer.alloc(4);
+  prefix.writeUInt32BE(json.length);
+  const stream = Readable.from((async function*() {
+   yield prefix;
+   yield json;
+   for (const file of staged) yield* createReadStream(file.path);
+  })());
+  const raw = await this.callDecoderStream("measure", { operation: "measure" }, stream, 4 + json.length + total, DECODER_TIMEOUT_MS, boundary);
+  const outcome = measureOutcomeSchema.safeParse(raw);
+  if (!outcome.success) throw new IsolatedMeasureError("invalid_outcome", "The isolated decoder answered a measure request with an invalid outcome");
+  if (outcome.data.operation !== request.operation) throw new IsolatedMeasureError("invalid_outcome", "The isolated decoder answered another operation");
+  if (outcome.data.kind === "measure") {
+   const problem = unaccountedChecks(request.checks, outcome.data, (check, reason) => skipAllowed(request.operation, request.input, check, reason));
+   if (problem !== null) throw new IsolatedMeasureError("invalid_outcome", `The isolated decoder did not answer exactly the checks that were asked for: ${problem}`);
+  }
+  return outcome.data;
+ }
+
+ async listeningRough(request: ListeningRoughRequest, out: ArtifactStore, boundary?: GcsSendBoundary): Promise<ListeningRoughOutcome> {
+  return runIsolatedListeningRough({ store: this.store, audience: this.audience, token: this.tokenProvider, dial: this.dial, localRunner: this.options.localRunner }, request, out, boundary);
+ }
+
  async reviewMedia(request: ReviewMediaRequest & { readonly sourceDigest: ArtifactDigest }, out: ArtifactStore, boundary?: GcsSendBoundary): Promise<ReviewMediaOutcome> {
   if (!request || typeof request.sourceDigest !== "string" || !DIGEST_REGEX.test(request.sourceDigest) || !Array.isArray(request.windows) || request.windows.length > REVIEW_MAX_WINDOWS ||
    request.windows.some(window => !window || !Number.isSafeInteger(window.start) || window.start < 0 || !positiveInteger(window.duration, REVIEW_MAX_WINDOW_FRAMES)) ||
    (request.rate !== null && !positiveInteger(request.rate, 120)) ||
-   !["video/mp4", "audio/mp4", "audio/mpeg", "audio/wav"].includes(request.programMediaType)) {
+   !["video/mp4", "audio/mp4", "audio/mpeg", "audio/wav", "audio/x-wav", "audio/flac", "audio/x-flac"].includes(request.programMediaType)) {
    throw new ReviewMediaError("invalid_source", "Invalid review media request");
   }
-  const item = await this.store.get(request.sourceDigest).catch(() => { throw new ReviewMediaError("worker_unavailable", "Review source could not be read"); });
-  if (!item) throw new ReviewMediaError("source_missing", "Review source is missing");
-  const info = await stat(item.path).catch(() => null);
-  if (info?.isFile() && info.size > MAX_SOURCE_BYTES) throw new ReviewMediaError("too_long", "Review source exceeds the media limit");
-  if (!info?.isFile() || info.size < 1 || info.size !== item.bytes) throw new ReviewMediaError("worker_unavailable", "Review source has an invalid size");
-  const verified = item.digest === request.sourceDigest && await this.store.verify(request.sourceDigest).catch(() => false);
-  if (!verified) throw new ReviewMediaError("worker_unavailable", "Review source could not be verified");
-  const metadata = { operation: "review_media", sourceDigest: request.sourceDigest, programMediaType: request.programMediaType, rate: request.rate, windows: request.windows };
+  const parts = request.parts;
+  if (parts !== undefined && (!Array.isArray(parts) || parts.length < 2 || parts.length > 500 || request.programMediaType !== "audio/mp4" ||
+   parts.some(part => !part || !DIGEST_REGEX.test(part.digest) || !["audio/mp4", "audio/mpeg", "audio/wav", "audio/x-wav", "audio/flac", "audio/x-flac"].includes(part.mediaType)) ||
+   studioReviewPartsDigest(parts) !== request.sourceDigest)) throw new ReviewMediaError("invalid_source", "Invalid sound parts");
+  const requested = parts === undefined ? [{ digest: request.sourceDigest, mediaType: request.programMediaType }] : [...new Map(parts.map(part => [part.digest, part])).values()];
+  const items: { digest: string; bytes: number; path: string }[] = [];
+  let sourceBytes = 0;
+  await boundary?.authorize();
+  for (const part of requested) {
+   const item = await this.store.get(part.digest as ArtifactDigest).catch(() => { throw new ReviewMediaError("worker_unavailable", "Review source could not be read"); });
+   if (!item) throw new ReviewMediaError("source_missing", "Review source is missing");
+   const info = await stat(item.path).catch(() => null);
+   if (info?.isFile() && (sourceBytes += info.size) > MAX_SOURCE_BYTES) throw new ReviewMediaError("too_long", "Review source exceeds the media limit");
+   if (!info?.isFile() || info.size < 1 || info.size !== item.bytes) throw new ReviewMediaError("worker_unavailable", "Review source has an invalid size");
+   if (parts !== undefined && item.mediaType !== part.mediaType) throw new ReviewMediaError("invalid_source", "Sound part media type does not match its source");
+   if (item.digest !== part.digest || !await this.store.verify(item.digest).catch(() => false)) throw new ReviewMediaError("worker_unavailable", "Review source could not be verified");
+   items.push(item);
+  }
+  const metadata = { operation: "review_media", sourceDigest: request.sourceDigest, programMediaType: request.programMediaType, rate: request.rate, windows: request.windows, ...(parts === undefined ? {} : { parts }) };
+  const inputStream = () => parts === undefined ? createReadStream(items[0]!.path) : Readable.from((async function*() {
+   for (const item of items) {
+    const digest = Buffer.from(item.digest), header = Buffer.alloc(4 + digest.length + 8);
+    header.writeUInt32BE(digest.length); digest.copy(header, 4); header.writeBigUInt64BE(BigInt(item.bytes), 4 + digest.length);
+    yield header;
+    for await (const chunk of createReadStream(item.path)) yield chunk;
+   }
+  })());
+  const inputBytes = sourceBytes + (parts === undefined ? 0 : items.reduce((sum, item) => sum + Buffer.byteLength(item.digest) + 12, 0));
+  if (inputBytes > MAX_SOURCE_BYTES) throw new ReviewMediaError("too_long", "Review source exceeds the media limit");
   const workDir = await mkdtemp(join(tmpdir(), "backlot-review-client-"));
   let session: ClientHttp2Session | undefined;
   let wireStream: ClientHttp2Stream | undefined;
@@ -608,7 +709,7 @@ export class IsolatedMediaClient implements IsolatedMediaPort {
    let upload: Promise<void> | undefined;
    if (this.options.localRunner) {
     const chunks: Buffer[] = [];
-    for await (const chunk of createReadStream(item.path)) chunks.push(Buffer.from(chunk));
+    for await (const chunk of inputStream()) chunks.push(Buffer.from(chunk));
     await boundary?.authorize();
     signal = boundary?.signal();
     signal?.throwIfAborted();
@@ -619,7 +720,7 @@ export class IsolatedMediaClient implements IsolatedMediaPort {
     if (!this.options.decoderServiceUrl || !this.audience) throw new ReviewMediaError("worker_unavailable", "Isolated decoder service is not configured");
     const token = await this.tokenProvider(this.audience);
     if (!token || /[\r\n]/.test(token)) throw new ReviewMediaError("worker_unavailable", "Decoder IAM token issuance failed");
-    wireSource = createReadStream(item.path);
+    wireSource = inputStream();
     const framed = frameTimelineInspection(metadata, wireSource);
     await boundary?.authorize();
     signal = boundary?.signal();
@@ -628,7 +729,7 @@ export class IsolatedMediaClient implements IsolatedMediaPort {
     session.on("error", () => { });
     const stream = session.request({
      ":method": "POST", ":path": "/inspect", authorization: `Bearer ${token}`, "content-type": "application/octet-stream",
-     "content-length": String(info.size + framed.metadataBytes + 4), "x-backlot-inspection": "review-media-v1",
+     "content-length": String(inputBytes + framed.metadataBytes + 4), "x-backlot-inspection": "review-media-v1",
     });
     wireStream = stream;
     abort = () => { wireSource?.destroy(); framed.stream.destroy(); stream.close(constants.NGHTTP2_CANCEL); session?.destroy(); };
@@ -667,7 +768,7 @@ export class IsolatedMediaClient implements IsolatedMediaPort {
    const outcome = parseReviewOutcome(JSON.parse((await parser.getExactBytes(length)).toString("utf8")), request);
    const outputs = [
     { digest: outcome.copy.digest, bytes: outcome.copy.bytes, mediaType: outcome.copy.mediaType },
-    ...outcome.windows.map(window => ({ digest: window.digest, bytes: window.bytes, mediaType: "video/mp4" })),
+    ...outcome.windows.map(window => ({ digest: window.digest, bytes: window.bytes, mediaType: outcome.copy.mediaType })),
     ...(outcome.preview ? [outcome.preview] : []),
     ...(outcome.strip ? [outcome.strip] : []),
    ];
@@ -707,6 +808,7 @@ export class IsolatedMediaClient implements IsolatedMediaPort {
  async transcribe(request: MeasuredTranscribeRequest & { readonly sourceDigest: ArtifactDigest }, out: ArtifactStore, boundary?: GcsSendBoundary): Promise<{ readonly outcome: TranscribeOutcome; readonly transcription: Transcription }> {
   if (!request || !validMeasuredSourceDuration(request.measuredSourceDurationMs)) throw new TranscribeError("duration_unavailable", "Measured source duration is unavailable");
   if (!validTranscribeRequest(request)) throw new TranscribeError("invalid_source", "Invalid transcription request");
+  await boundary?.authorize();
   const item = await this.store.get(request.sourceDigest).catch(() => { throw new TranscribeError("worker_unavailable", "Transcription source could not be read"); });
   if (!item) throw new TranscribeError("worker_unavailable", "Transcription source is unavailable");
   const info = await stat(item.path).catch(() => null);

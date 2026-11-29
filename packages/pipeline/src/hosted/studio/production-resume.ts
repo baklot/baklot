@@ -151,7 +151,7 @@ async function prepareSnapshot(rt: StudioRuntime, address: StudioAddress): Promi
     || new Set(actions.map((action) => action.id)).size !== actions.length) throw refusal(address, "unresolved_work");
   const journal = await readStudioActJournal(rt.db, address);
   const acts = Object.values(journal?.entries ?? {}).filter((entry) =>
-    entry.act.kind !== "proposal_accepted" && entry.act.kind !== "plan_assessed");
+    entry.act.kind !== "proposal_accepted" && entry.act.kind !== "plan_assessed" && entry.act.kind !== "retry");
   const agentEffects: { key: string; projection: StudioAgentContinuationPreview }[] = [];
   const hasAgentGate = actions.some((action) => action.kind === STUDIO_GATE_ACTION_KIND
     && typeof action.payload === "object" && action.payload !== null && !Array.isArray(action.payload) && action.payload.authority === "agent");
@@ -443,7 +443,7 @@ async function snapshotInTransaction(tx: StateTransaction, rt: StudioRuntime, ad
   for (const entry of Object.values(journal?.entries ?? {})) {
     const stageId = "stageId" in entry.act ? entry.act.stageId : null;
     const projection = prepared.agentEffects.find((item) => item.key === entry.key)?.projection;
-    const hasAgentStep = entry.act.kind !== "proposal_accepted" && entry.act.kind !== "plan_assessed";
+    const hasAgentStep = entry.act.kind !== "proposal_accepted" && entry.act.kind !== "plan_assessed" && entry.act.kind !== "retry";
     if (hasAgentStep && (projection === undefined || projection.gateOrigin === "unresolved")) unresolved = true;
     const releasable = projection?.effects.filter((effect) => effect.state === "ready" || effect.state === "waiting") ?? [];
     if (releasable.some((effect) => effect.executor === null)) unresolved = true;
@@ -756,7 +756,7 @@ export async function resumeStudioProduction(rt: StudioRuntime, address: StudioA
       const approvals = await prepareStudioApprovalReads(tx, address, {
         reads: current.approvalReads, agentWork: current.agentWork, holdId: hold.holdId, at, by: person,
         executor: current.executor, index: current.agentIndex, open: current.accountOpen, records: current.agentRecords,
-        nowMs: now, maxClockSkewMs: rt.maxClockSkewMs,
+        nowMs: now, maxClockSkewMs: rt.maxClockSkewMs, confirmedHeadroomMicros: current.view.budget.remainingMicros,
       });
       const studyWrites = await stampNamedStudyRequests(tx, address, current.studies, hold.holdId);
       assertStateMutationBudget([released, event, ...(balance === null ? [] : [balance]), ...(markOpen?.documents ?? []), ...approvals.documents, ...studyWrites.map((write) => write.value)]);

@@ -12,6 +12,7 @@ import { signHostedProviderArtifact } from "../../../packages/cli/src/hosted-pro
 import { GcsArtifactStore } from "../../../packages/core/src/gcs-store.ts";
 import { STUDIO_MEDIA_PREFIX } from "../../../packages/pipeline/src/hosted/studio/media-store.ts";
 import type { GcsStorageDriver } from "../../../packages/core/src/gcs-driver.ts";
+import { CloudGcsStorageDriver } from "../../../packages/core/src/gcs-driver.ts";
 import { FirestoreStateDatabase } from "../../../packages/pipeline/src/hosted/firestore-state.ts";
 import type { StateDatabase } from "../../../packages/pipeline/src/hosted/production-state.ts";
 import { studioDatabaseIdentity } from "../../../packages/pipeline/src/hosted/studio/hold-writer-cutover.ts";
@@ -23,6 +24,7 @@ import { STUDIO_DIST_DIR } from "../build.ts";
 import { loadStudioBundle, studioAssetRoutes, studioShellRoutes } from "./static.ts";
 import { deployedStudioMediaRuntime, STUDIO_ARTIFACT_CACHE } from "./media-runtime.ts";
 import { deployedEditorialRuntime } from "./editorial-jobs.ts";
+import { createStudioChecksRuntime } from "./checks-store.ts";
 
 /** The vault master is 32 bytes (L68). */
 const VAULT_MASTER_BYTES = 32;
@@ -36,6 +38,7 @@ export interface DeployedInjection {
   /** The fetch vendor clients and the Resend sender use. Deployed it is the platform fetch. */
   readonly vendorFetch?: VendorFetch;
   readonly mediaDriver?: GcsStorageDriver;
+  readonly checksDriver?: GcsStorageDriver;
   readonly mediaToken?: () => Promise<string>;
   readonly providerIo?: StudioProviderIo;
   readonly providerStorage?: Storage;
@@ -132,9 +135,18 @@ export async function startDeployedStudio(env: Readonly<Record<string, string | 
     media: deployedStudioMediaRuntime(baseDeps, mediaSettings, { project: environment.gcpProject, ...(injected.mediaToken === undefined ? {} : { token: injected.mediaToken }), ...(injected.mediaDriver === undefined ? {} : { driver: injected.mediaDriver }) }),
     ...(providerIo === undefined ? {} : { providerIo }),
   };
-  const editorialSettings = environment.editorial;
-  const deps: StudioServerDeps = editorialSettings === undefined ? mediaDeps : {
+  const checksDeps: StudioServerDeps = environment.checksBucket === undefined || mediaSettings === undefined ? mediaDeps : {
     ...mediaDeps,
+    checks: createStudioChecksRuntime(mediaDeps, {
+      db: mediaDeps.db, bucket: environment.checksBucket,
+      driver: injected.checksDriver ?? injected.mediaDriver ?? new CloudGcsStorageDriver(),
+      cacheDir: join(tmpdir(), "baklot-studio-checks"), cache: STUDIO_ARTIFACT_CACHE,
+      inspection: { decoderServiceUrl: mediaSettings.inspectionUrl },
+    }),
+  };
+  const editorialSettings = environment.editorial;
+  const deps: StudioServerDeps = editorialSettings === undefined ? checksDeps : {
+    ...checksDeps,
     editorial: deployedEditorialRuntime({ project: environment.gcpProject, ...editorialSettings }, { fetch: baseDeps.vendorFetch }),
   };
   const server = createStudioServer(deps, [studioAssetRoutes(bundle)], [studioShellRoutes(bundle)]);

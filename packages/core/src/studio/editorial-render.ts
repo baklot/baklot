@@ -4,7 +4,7 @@ import { artifactIdSchema, creativeStationSchema, digestSchema, nonEmptyStringSc
 import { studioProgramOutcomeSchema } from "./program-render.ts";
 import { validateWithZod, type StudioValidationResult } from "./validation.ts";
 
-export const STUDIO_EDITORIAL_RENDER_SCHEMA_SHA256 = "7be6b061f12dc78cc6b49fda34d9064e38257615e49d095531f405d992bdfae8";
+export const STUDIO_EDITORIAL_RENDER_SCHEMA_SHA256 = "344ee5764dccfec985fe7fcd52f32d1527b5b855c1597bd64f8c0efa7011eb94";
 const renderId = z.string().regex(/^render_[0-9a-f]{32}$/);
 const nonnegative = z.number().int().min(0);
 const positive = z.number().int().min(1);
@@ -14,14 +14,18 @@ const profile = z.enum(["probe-v1", "cut-v1", "mix-v1", "finished-v1"]);
 /** The work epoch a render was requested under: the id of the hold in force, or null before any hold. */
 const workEpoch = z.string().regex(/^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/).nullable();
 
-/** The canonical input is a two-string JSON array, whose order is significant. */
-export function studioEditorialRenderId(kind: string, planDigest: string): string {
+/** Identity version 2 separates subjects while the plan digest continues to identify reusable output. */
+export function studioEditorialRenderId(kind: string, planDigest: string, subject: { readonly stageId: string; readonly version: number | null; readonly candidateId: string | null }): string {
+  return `render_${createHash("sha256").update(JSON.stringify([kind, planDigest, [subject.stageId, subject.version, subject.candidateId]])).digest("hex").slice(0, 32)}`;
+}
+
+function legacyRenderId(kind: string, planDigest: string): string {
   return `render_${createHash("sha256").update(JSON.stringify([kind, planDigest])).digest("hex").slice(0, 32)}`;
 }
 
 export const studioEditorialRenderSchema = z.object({
   format: z.literal("studio-editorial-render-v1"), schemaVersion: z.literal(1), renderId,
-  productionId: productionIdSchema, kind, profile, planDigest: digestSchema,
+  productionId: productionIdSchema, kind, profile, planDigest: digestSchema, identityVersion: z.literal(2).optional(),
   subject: z.object({ stageId: creativeStationSchema, version: positive.nullable(), candidateId: nonEmptyStringSchema.nullable() }).strict(),
   inputs: z.array(artifactRef),
   writes: z.object({ artifactId: z.enum(["cut-proxy", "program-mix", "finished-cut"]), inputs: z.array(artifactRef), inputDigest: digestSchema }).strict().nullable(),
@@ -33,13 +37,14 @@ export const studioEditorialRenderSchema = z.object({
   workEpoch,
   createdAt: timestampSchema, updatedAt: timestampSchema,
 }).strict().superRefine((record, ctx) => {
-  if (record.renderId !== studioEditorialRenderId(record.kind, record.planDigest)) {
-    ctx.addIssue({ code: z.ZodIssueCode.custom, path: ["renderId"], message: "does not match the kind and plan digest" });
+  const expected = record.identityVersion === 2 ? studioEditorialRenderId(record.kind, record.planDigest, record.subject) : legacyRenderId(record.kind, record.planDigest);
+  if (record.renderId !== expected) {
+    ctx.addIssue({ code: z.ZodIssueCode.custom, path: ["renderId"], message: "does not match the render identity" });
   }
 });
 export const studioEditorialRenderIndexSchema = z.object({
   format: z.literal("studio-editorial-render-index-v1"), schemaVersion: z.literal(1),
-  bySubject: z.record(z.string().regex(/^[a-z][a-z0-9-]*\/[A-Za-z0-9_-]+$/), renderId), open: z.array(renderId),
+  bySubject: z.record(z.string().regex(/^[a-z][a-z0-9-]*\/[A-Za-z0-9_-]+$/), renderId), byPlan: z.record(digestSchema, renderId).optional(), open: z.array(renderId),
 }).strict();
 export const studioEditorialMediaFactsSchema = z.object({
   format: z.literal("studio-media-facts-v1"), schemaVersion: z.literal(1), digest: digestSchema, mediaType: nonEmptyStringSchema,

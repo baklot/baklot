@@ -1,3 +1,4 @@
+import { newStudioCallBudget, studioCallBudgetId } from "../../src/hosted/studio/call-budget.ts";
 import { afterEach, describe, expect, test } from "bun:test";
 import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
@@ -150,7 +151,10 @@ function sweepOf(w: World): StudioWorkRuntime {
 async function acceptStage(db: MemoryStateDatabase, stageId: "shot-plan" | "directions", callId: string): Promise<void> {
   const binding = (await readStageBinding(db, address, loadStudioStageRegistry().byId[stageId])).binding;
   const call = { schemaVersion: 1, id: callId, productionId: address.productionId, stageId, call: "accept", binding, version: null, noteIds: [], actor: person, createdAt: new Date(0).toISOString() };
+  // The commit also records the price the call was confirmed at; its studies wait for one.
+  const budget = newStudioCallBudget(address, studioCallBudgetId("stage_call", callId), null);
   await db.transaction(async (tx) => {
+    tx.create(budget.path, budget.value);
     tx.set(studioStageCallPath(address, stageId, callId), call);
     tx.set(studioStageCallsHeadPath(address, stageId), { format: STUDIO_STAGE_CALL_HEAD_FORMAT, productionId: address.productionId, stageId, callIds: [callId] });
   });
@@ -395,8 +399,10 @@ describe("study work liveness", () => {
 
 /** The owner's shot-plan accept with the study path off: the request is written and the held intent gate it leaves is outstanding. */
 async function acceptShotPlanWithoutStudy(w: World): Promise<string> {
-  const shotPlan = await readStudioStageCallView(w.rt, address, person, "shot-plan", options);
-  const { callId } = await studioStageCall({ ...w.rt, media: undefined } as unknown as StudioRuntime, address, { person, stageId: "shot-plan", call: "accept", viewDigest: shotPlan.viewDigest }, options) as { callId: string };
+  // Read with the runtime that makes the call: the stage's price depends on whether it has media to make a study with.
+  const withoutMedia = { ...w.rt, media: undefined } as unknown as StudioRuntime;
+  const shotPlan = await readStudioStageCallView(withoutMedia, address, person, "shot-plan", options);
+  const { callId } = await studioStageCall(withoutMedia, address, { person, stageId: "shot-plan", call: "accept", viewDigest: shotPlan.viewDigest }, options) as { callId: string };
   return callId;
 }
 

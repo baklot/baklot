@@ -1,5 +1,11 @@
 import { validateStudioGateRelease, type StudioCheckConfirmationRef, type StudioGateRelease } from "../../../../core/src/studio/gate-release.ts";
 import { studioPolicyDefSchemas, type StudioPolicySnapshot } from "../../../../core/src/studio/policy.ts";
+import type { StateDatabase } from "../production-state.ts";
+import { StateConflict } from "../production-state.ts";
+import { readStudioCommission } from "./commission-store.ts";
+import type { StudioAddress } from "./controller-core.ts";
+import { amendStudioPolicy, readStudioPolicy } from "./production.ts";
+import { assertStudioWorkActive } from "./resume-hold.ts";
 import { studioDigest } from "./contract.ts";
 
 /** The initial still budget for a new production; existing policy snapshots keep their own budget. */
@@ -10,8 +16,15 @@ export type StudioPolicyGateRecord = StudioPolicySnapshot["gates"][number];
 /** Confirmations already verified against the stored accepted calls for produce-assessment. */
 export type StudioProduceConfirmations = Readonly<Partial<Record<"cel_animation" | "photoreal", StudioCheckConfirmationRef>>>;
 
-/** Picture productions need a verified judge for both media before the agent is the authority. */
-export function studioReviewGateRoute(release: StudioGateRelease, confirmed: StudioProduceConfirmations): "agent" | "person" {
+/**
+ * Picture productions need a verified judge for both media before the agent is the authority. With no release a production has
+ * no confirmed call, so a person is the check; a confirmation is only read against the release it names.
+ */
+export function studioReviewGateRoute(release: StudioGateRelease | undefined, confirmed: StudioProduceConfirmations): "agent" | "person" {
+ if (release === undefined) {
+  if (Object.keys(confirmed).length > 0) throw new Error("a confirmed judge is read against the gate release");
+  return "person";
+ }
  const checked = validateStudioGateRelease(release);
  if (!checked.valid) throw new Error(`invalid gate release: ${JSON.stringify(checked.failures)}`);
  const armed = checked.value.instruments["produce-assessment"]?.armed;
@@ -25,10 +38,10 @@ export function studioReviewGateRoute(release: StudioGateRelease, confirmed: Stu
 }
 
 function produceGate(
- unitKind: "shot" | "audio",
- gate: "still" | "technical" | "review",
+ unitKind: "shot" | "audio" | "cut",
+ gate: "still" | "technical" | "review" | "cut_lock" | "assembly",
  authorities: StudioPolicyGateRecord["authorities"],
- humanStage?: "still" | "take",
+ humanStage?: "still" | "take" | "cut",
 ): StudioPolicyGateRecord {
  return studioPolicyDefSchemas.gate.parse({
   station: "produce",
@@ -42,8 +55,8 @@ function produceGate(
  });
 }
 
-/** Gate records for a new policy snapshot. An existing production keeps the records it was commissioned with. */
-export function studioProducePolicyGates(input: { readonly medium: "picture" | "audio"; readonly release: StudioGateRelease; readonly confirmed: StudioProduceConfirmations }): readonly StudioPolicyGateRecord[] {
+/** Gate records for a new policy snapshot; later upgrades preserve every existing record. */
+export function studioProducePolicyGates(input: { readonly medium: "picture" | "audio"; readonly release?: StudioGateRelease; readonly confirmed: StudioProduceConfirmations }): readonly StudioPolicyGateRecord[] {
  const route = studioReviewGateRoute(input.release, input.confirmed);
  if (input.medium !== "picture" && input.medium !== "audio") throw new Error("invalid production medium");
  const audio = [produceGate("audio", "technical", ["instrument"]), produceGate("audio", "review", ["agent"])];
@@ -53,5 +66,28 @@ export function studioProducePolicyGates(input: { readonly medium: "picture" | "
   produceGate("shot", "technical", ["instrument"]),
   route === "agent" ? produceGate("shot", "review", ["agent"]) : produceGate("shot", "review", ["human"], "take"),
   ...audio,
+  produceGate("cut", "cut_lock", ["instrument", "agent", "human"], "cut"),
+  produceGate("cut", "assembly", ["instrument"]),
  ];
+}
+
+/** Upgrade old picture snapshots at an existing policy step boundary, retaining every prior gate unchanged. */
+export async function upgradeStudioCutPolicy(db: StateDatabase, address: StudioAddress, expectedEpoch: string | null, clock?: () => number): Promise<void> {
+ const commission = await readStudioCommission(db, address);
+ // Productions predating commission records are picture, as in productionMedium().
+ if (commission !== null && commission.medium !== "picture") return;
+ const policy = await readStudioPolicy(db, address);
+ const missing = studioProducePolicyGates({ medium: "picture", confirmed: {} })
+  .filter((gate) => gate.unitKind === "cut" && !policy.gates.some((existing) => existing.unitKind === gate.unitKind && existing.gate === gate.gate));
+ if (missing.length === 0) return;
+ const next = { ...policy, version: policy.version + 1, gates: [...policy.gates, ...missing] };
+ const guarded: StateDatabase = {
+  get: db.get.bind(db), listActions: db.listActions.bind(db),
+  transaction: (body) => db.transaction(async (tx) => {
+   await assertStudioWorkActive(tx, address, expectedEpoch);
+   if (studioDigest(await readStudioCommission(tx, address)) !== studioDigest(commission)) throw new StateConflict("production commission changed");
+   return body(tx);
+  }),
+ };
+ await amendStudioPolicy(guarded, { ...address, expectedVersion: policy.version, policy: next }, clock === undefined ? {} : { clock });
 }

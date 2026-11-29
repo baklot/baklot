@@ -32,6 +32,10 @@ export const ENTRY_POINTS: readonly EntryPoint[] = [
   { name: "openStudioReviewVersion", argument: 3, form: "options" },
   { name: "prepareStudioDecision", argument: 3, form: "options" },
   { name: "openStudioIntentReview", argument: 4, form: "options" },
+  { name: "requestEditorialRender", argument: 3, form: "options" },
+  { name: "rederiveStudioEditDecision", argument: 2, form: "options" },
+  { name: "advanceEditorial", argument: 2, form: "options" },
+  { name: "advanceFinishing", argument: 2, form: "options" },
 ];
 
 export interface Excused {
@@ -48,6 +52,10 @@ export interface Excused {
  * lands. The test fails when an entry stops matching an unpinned call, so a fixed call cannot stay excused.
  */
 export const EXCUSED: readonly Excused[] = [
+  {
+    file: "packages/pipeline/src/hosted/studio/import/write.ts", enclosing: "runImport", callee: "fenceStudioWorkDatabase", kind: "stopped",
+    reason: "An import has no work epoch of its own to expect: it reads the epoch current when each production's write begins and writes through that fence, so a paused or stopped hold refuses it. Nothing earlier chose the epoch.",
+  },
 ];
 
 export interface Call {

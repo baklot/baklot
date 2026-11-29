@@ -8,6 +8,8 @@ import { STUDIO_GATE_RELEASE } from "../../src/hosted/studio/release-data.ts";
 import { loadStudioStageRegistry } from "../../src/hosted/studio/stage-registry.ts";
 import { loadStudioTechniqueRegistry, type StudioTechniqueControls, type StudioTechniqueRegistry } from "../../src/hosted/studio/techniques.ts";
 import { readStudioTechniqueControls, studioTechniqueView, studioToolsView, studioToolView } from "../../src/hosted/studio/tool-views.ts";
+import { fixtureCheckRun } from "./fixtures/check-run.ts";
+import { studioCheckRunHeadPath } from "../../src/hosted/studio/control-sets.ts";
 
 const registry = loadStudioTechniqueRegistry();
 const stages = loadStudioStageRegistry();
@@ -124,11 +126,13 @@ describe("tools and techniques views", () => {
         const words = registry.guarantees.guarantees[guarantee.id];
         expect(row.says).toBe(words.says);
         expect(row.check.line).toBe(`Checked by: ${words.check}${/[.!?]$/.test(words.check) ? "" : "."}`);
-        expect(row.state).toBe("pending");
-        expect(row.notice).toBe(pending);
+        // Admission enforces its own guarantee (studioGuaranteeStatus), so it reads guaranteed with no control; every other guarantee waits for its armed check.
+        const byAdmission = guarantee.checkedBy.kind === "admission";
+        expect(row.state).toBe(byAdmission ? "guaranteed" : "pending");
+        expect(row.notice).toBe(byAdmission ? null : pending);
         const withoutControls = studioTechniqueView(technique.id, { registry, stages, controls: unarmed })!.guarantees[i]!;
-        expect(withoutControls.state).toBe("pending");
-        expect(withoutControls.notice).toBe(pending);
+        expect(withoutControls.state).toBe(byAdmission ? "guaranteed" : "pending");
+        expect(withoutControls.notice).toBe(byAdmission ? null : pending);
         const confirmed = studioTechniqueView(technique.id, { registry, stages, controls: armed })!.guarantees[i]!;
         expect(confirmed.state).toBe("guaranteed");
         expect(confirmed.notice).toBeNull();
@@ -139,13 +143,13 @@ describe("tools and techniques views", () => {
     expect(studioTechniqueView("constructor", { registry, stages })).toBeNull();
   });
 
-  test("the assembly hold applies only while compose-the-intro lacks an implementation", () => {
+  test("the assembly hold applies only while compose-the-intro lacks an implementation, and the registered one has none", () => {
     const compose = registry.byId["compose-the-intro"]!;
-    expect(compose.implementation).toBeNull();
-    expect(studioTechniqueView(compose.id, { registry, stages })?.availability).toBe("This technique waits for the assembly service.");
-    const implemented = { ...compose, implementation: registry.byId.turntable!.implementation };
-    const withImplementation: StudioTechniqueRegistry = { ...registry, byId: { ...registry.byId, [compose.id]: implemented } };
-    expect(studioTechniqueView(compose.id, { registry: withImplementation, stages })?.availability).toBeNull();
+    expect(compose.implementation).not.toBeNull();
+    expect(studioTechniqueView(compose.id, { registry, stages })?.availability).toBeNull();
+    const withdrawn = { ...compose, implementation: null };
+    const withoutImplementation: StudioTechniqueRegistry = { ...registry, byId: { ...registry.byId, [compose.id]: withdrawn } };
+    expect(studioTechniqueView(compose.id, { registry: withoutImplementation, stages })?.availability).toBe("This technique waits for the assembly service.");
     // place-the-mark is built by the agents lane: its record names its implementation, so its view holds nothing back.
     const mark = registry.byId["place-the-mark"]!;
     expect(mark.implementation).toEqual({ module: "techniques/place-the-mark.ts", export: "run", asks: ["mark-place"] });
@@ -174,7 +178,9 @@ describe("tools and techniques views", () => {
     expect(media).toEqual(["document"]);
     const checks = Object.keys(STUDIO_INSTRUMENTS[id]!.labels).sort();
     const manifestDigest = `sha256:${"a".repeat(64)}`;
-    const runId = "run-one", runDigest = `sha256:${"b".repeat(64)}`;
+    const runId = "run-one";
+    const run = fixtureCheckRun(id, "document", manifestDigest, runId, checks, null);
+    const runDigest = run.head.runDigest;
     const callId = `check-call-sha256:${"c".repeat(64)}`;
     const recordDigest = studioDigest({ schema: "studio-check-confirmation-v1", instrument: id, medium: "document", manifestDigest, runId, runDigest, checks, judge: null });
     const entry = { implementationDigest: `sha256:${"d".repeat(64)}`, controls: { document: manifestDigest }, armed: { document: { confirmation: { callId, recordDigest }, checks, judge: null } } };
@@ -184,10 +190,15 @@ describe("tools and techniques views", () => {
     expect((await readStudioTechniqueControls(db, release)).isArmed(id)).toBe(false);
     await db.transaction(async (tx) => { tx.set(path, { ...record, manifestDigest: `sha256:${"e".repeat(64)}` }); });
     expect((await readStudioTechniqueControls(db, release)).isArmed(id)).toBe(false);
-    await db.transaction(async (tx) => { tx.set(path, record); });
+    await db.transaction(async (tx) => { tx.set(path, record); for (const item of run.withCall(callId)) tx.set(item.path, item.value); });
     const controls = await readStudioTechniqueControls(db, release);
     expect(controls.isRegistered(id)).toBe(true);
     expect(controls.isArmed(id)).toBe(true);
+    const headPath = studioCheckRunHeadPath(id, "document", manifestDigest, null);
+    await db.transaction(async (tx) => { tx.set(headPath, { runId: "run-two", runDigest: studioDigest("run-two") }); });
+    expect((await readStudioTechniqueControls(db, release)).isArmed(id)).toBe(false);
+    await db.transaction(async (tx) => { tx.set(headPath, run.head); });
+    expect((await readStudioTechniqueControls(db, release)).isArmed(id)).toBe(true);
     expect(controls.isRegistered("unknown")).toBe(false);
     const staleGraph: StudioGateRelease = { ...release, graphSha256: "0".repeat(64) };
     expect((await readStudioTechniqueControls(db, staleGraph)).isArmed(id)).toBe(false);

@@ -1,6 +1,6 @@
 {
   "schemaVersion": 1,
-  "stage": "takes",
+  "stage": "shot-review",
   "make": null,
   "revise": null,
   "reads": [

@@ -8,8 +8,10 @@ import { prepareOwnerAct, recordOwnerAct, type OwnerActChallengeRecord, type Own
 import type { StudioAddress } from "../../../../packages/pipeline/src/hosted/studio/controller-core.ts";
 import { hostedProductionPath, type Json, type Production } from "../../../../packages/pipeline/src/hosted/production-state.ts";
 import { readAgentExecutor } from "../../../../packages/pipeline/src/hosted/studio/agent-executor.ts";
-import { readAgentWorkOpen } from "../../../../packages/pipeline/src/hosted/studio/agent-records.ts";
+import { readAgentWork, readAgentWorkOpen } from "../../../../packages/pipeline/src/hosted/studio/agent-records.ts";
+import { hasStudioEditorialMakeConfirmation } from "../../../../packages/pipeline/src/hosted/studio/call-budget.ts";
 import { isStudioProductionArchived, readStudioListedProductions } from "../../../../packages/pipeline/src/hosted/studio/production-listing.ts";
+import { isImportedState } from "../../../../packages/pipeline/src/hosted/studio/imported-kind.ts";
 import { loadStudioProposal, StudioChangeRefused } from "../../../../packages/pipeline/src/hosted/studio/change.ts";
 import { quoteStudioChange, sendStudioChange, studioChangeRequestView } from "../../../../packages/pipeline/src/hosted/studio/change-quote.ts";
 import { StudioCommissionMismatch } from "../../../../packages/pipeline/src/hosted/studio/commission.ts";
@@ -80,7 +82,13 @@ export function studioRoutes(rt: StudioRuntime): StudioRouteModule {
       const ids = [...new Set(items.map((item) => item.productionId))];
       const productions = await Promise.all(ids.map((id) => tx.get<Production>(hostedProductionPath(session.accountId, id))));
       const active = new Set(ids.filter((_, i) => productions[i] !== null && productions[i]?.status !== "completed" && productions[i]?.status !== "cancelled"));
-      return { executor, openWorkCount: items.filter((item) => active.has(item.productionId)).length };
+      const eligible = await Promise.all(items.map(async (item) => {
+       if (!active.has(item.productionId)) return false;
+       const address = { accountId: session.accountId, productionId: item.productionId };
+       const work = await readAgentWork(tx, address, item.workId);
+       return work === null || await hasStudioEditorialMakeConfirmation(tx, address, work, executor.choice);
+      }));
+      return { executor, openWorkCount: eligible.filter(Boolean).length };
      }),
     ]);
     ctx.json(200, studioAgentsView(person, grants, {
@@ -260,6 +268,9 @@ async function studioAddressOf(rt: StudioRuntime, ctx: StudioContext, accountId:
  const productionId = ctx.params["id"] ?? "";
  if (!PRODUCTION_ID.test(productionId)) throw new HttpError(404, "not_found");
  const address: StudioAddress = { accountId, productionId };
+ // An imported production cannot be changed: its pages say so and so does the server.
+ const stored = await rt.db.get<Production>(hostedProductionPath(accountId, productionId));
+ if (stored !== null && isImportedState(stored.state)) throw new HttpError(409, "read_only");
  await refusals(() => studioProductionOf(rt.db, address));
  if (await isStudioProductionArchived(rt.db, address)) throw new HttpError(404, "not_found");
  return address;

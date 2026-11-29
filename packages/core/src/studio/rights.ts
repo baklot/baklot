@@ -2,7 +2,7 @@ import { z } from "zod";
 import { dateSchema, digestSchema, localIdSchema, nonEmptyStringSchema, principalSchema, recordIdSchema, timestampSchema } from "./common.ts";
 import { validateWithZod, type StudioValidationResult } from "./validation.ts";
 
-export const STUDIO_RIGHTS_SCHEMA_SHA256 = "db0235ea6c0cff55cb2d1fad3cc3fe2dfd82aee479e05052c413de7d3ab2615c";
+export const STUDIO_RIGHTS_SCHEMA_SHA256 = "d5b75df62bb2fad87e1cd6bcf7a044a98b84560ee9db366b572cfc8fdf9769b7";
 
 export const rightsRecordSchema = z.object({
   schemaVersion: z.literal(1),
@@ -19,6 +19,7 @@ export const rightsRecordSchema = z.object({
   withdrawnAt: timestampSchema.nullable(),
   withdrawnBy: principalSchema.nullable(),
   cites: recordIdSchema.nullable(),
+  replaces: recordIdSchema.nullable().optional(),
 }).strict().superRefine((entry, ctx) => {
   if (entry.scope !== "production" && entry.scopeId === undefined) {
     ctx.addIssue({ code: z.ZodIssueCode.custom, path: ["scopeId"], message: "A non-production scope requires its id" });
@@ -28,6 +29,9 @@ export const rightsRecordSchema = z.object({
   }
   if (entry.status === "withdrawn" && (entry.withdrawnAt === null || entry.withdrawnBy === null)) {
     ctx.addIssue({ code: z.ZodIssueCode.custom, path: ["status"], message: "A withdrawn grant needs its time and principal" });
+  }
+  if (entry.replaces !== undefined && entry.replaces !== null && (entry.cites === null || entry.replaces === entry.useId)) {
+    ctx.addIssue({ code: z.ZodIssueCode.custom, path: ["replaces"], message: "Only a use replaces another use, and never itself" });
   }
 });
 

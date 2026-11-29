@@ -79,14 +79,51 @@ function callRegion(view: StudioStageView, actions: StageScreenActions, hooks: C
       return decideRegion(view, call, actions, hooks);
     case "made": {
       const next = call.next === null ? lit({ path: stagePath(view.productionId, "release") }, "Go to Release") : lit({ path: stagePath(view.productionId, call.next.id) }, `Next: ${call.next.label}`);
-      return h("div", { class: "stage-call" }, h("p", { class: "call-question" }, linkedLine(call.line, call.links)), then("You were asked: ", call.question), toolbar(next));
+      const sendBack = view.viewer.kind === "owner" && call.sendBack !== undefined
+        ? h("button", { type: "button", "data-action": "send-back", disabled: !call.sendBack.enabled }, "Send back") : null;
+      const alert = sendBack === null ? null : h("p", { class: "call-alert", role: "alert", hidden: true });
+      sendBack?.addEventListener("click", () => {
+        if (!view.notes.some((note) => note.state === "open")) {
+          hooks.openComposer(NOTE_REQUIRED);
+          return;
+        }
+        sendBack.disabled = true;
+        if (alert !== null) alert.hidden = true;
+        void api.stageCall(view.productionId, view.stage.id, { viewDigest: view.viewDigest, call: "send_back", ...(call.startsDigest === undefined ? {} : { startsDigest: call.startsDigest }) })
+          .then(() => actions.reload()).catch((error: unknown) => {
+            if (error instanceof ApiError && error.code === "note_required") hooks.openComposer(NOTE_REQUIRED);
+            else if (alert !== null) { alert.textContent = stageRefusal(error); alert.hidden = false; }
+            sendBack.disabled = false;
+          });
+      });
+      return h("div", { class: "stage-call" }, h("p", { class: "call-question" }, linkedLine(call.line, call.links)), then("You were asked: ", call.question),
+        call.starts?.sendBack == null ? null : h("p", { class: "call-then", "data-starts": "send-back" }, linkedLine(call.starts.sendBack.line, call.starts.sendBack.links)),
+        toolbar(next, sendBack), alert);
     }
     case "running":
     case "waiting": {
       const invite = call.kind === "waiting" && call.invite !== null ? inviteLink(call.invite) : null;
       const retry = call.kind === "waiting" && call.retry === true && view.viewer.kind === "owner"
         ? h("button", { type: "button", class: "lit", "data-action": "make-again" }, "Make again") : null;
-      const alert = retry === null ? null : h("p", { class: "call-alert", role: "alert", hidden: true });
+      const confirmMake = call.kind === "waiting" && call.confirmMake === true && view.viewer.kind === "owner"
+        ? h("button", { type: "button", class: "lit", "data-action": "confirm-make" }, "Confirm this make") : null;
+      const renderRetry = call.kind === "waiting" && call.renderRetry === true && view.viewer.kind === "owner"
+        ? h("button", { type: "button", class: "lit", "data-action": "render-again" }, "Try again") : null;
+      confirmMake?.addEventListener("click", () => {
+        confirmMake.disabled = true;
+        void api.confirmAgentMake(view.productionId, view.stage.id, view.viewDigest).then(() => actions.reload()).catch((error: unknown) => {
+          if (alert !== null) { alert.textContent = stageRefusal(error); alert.hidden = false; }
+          confirmMake.disabled = false;
+        });
+      });
+      const alert = retry === null && confirmMake === null && renderRetry === null ? null : h("p", { class: "call-alert", role: "alert", hidden: true });
+      renderRetry?.addEventListener("click", () => {
+        renderRetry.disabled = true;
+        void api.requestRender(view.productionId, view.stage.id, { viewDigest: view.viewDigest, retryFailed: true }).then(() => actions.reload()).catch((error: unknown) => {
+          if (alert !== null) { alert.textContent = stageRefusal(error); alert.hidden = false; }
+          renderRetry.disabled = false;
+        });
+      });
       retry?.addEventListener("click", () => {
         retry.disabled = true;
         void api.makeAgentWorkAgain(view.productionId, view.stage.id, view.viewDigest).then(async (result) => {
@@ -99,15 +136,15 @@ function callRegion(view: StudioStageView, actions: StageScreenActions, hooks: C
       });
       // A held stage with no target, invite or retry has one way forward: its single recovery link (Connect an assistant,
       // Spending limits). It is the primary action, shown once: the sentence keeps its words and the link is the button.
-      const recovery = call.kind === "waiting" && view.status.stamp === "held" && call.target === null && invite === null && retry === null && call.links.length === 1
+      const recovery = call.kind === "waiting" && view.status.stamp === "held" && call.target === null && invite === null && retry === null && confirmMake === null && renderRetry === null && call.links.length === 1
         ? call.links[0] ?? null : null;
       return h(
         "div",
         { class: "stage-call" },
         h("p", { class: "call-question" }, recovery === null ? linkedLine(call.line, call.links) : call.line),
         then("When it is ready, you will be asked: ", call.question),
-        call.target === null && invite === null && retry === null && recovery === null ? null
-          : toolbar(call.target === null ? null : lit({ path: stagePath(view.productionId, call.target.id) }, `Go to ${call.target.label}`), invite, retry, recovery === null ? null : lit(recovery, recovery.text)),
+        call.target === null && invite === null && retry === null && confirmMake === null && renderRetry === null && recovery === null ? null
+          : toolbar(call.target === null ? null : lit({ path: stagePath(view.productionId, call.target.id) }, `Go to ${call.target.label}`), invite, retry, confirmMake, renderRetry, recovery === null ? null : lit(recovery, recovery.text)),
         alert,
       );
     }
@@ -143,6 +180,8 @@ function decideRegion(view: StudioStageView, call: DecideCall, actions: StageScr
   type Action = { readonly call: "accept" | "send_back"; readonly passkey: boolean } | { readonly call: "choose"; readonly choice: string; readonly passkey: true };
   const preview = view.viewer.kind === "owner" && "candidate" in view ? view.candidate ?? null : null;
   const candidate = preview === null ? undefined : { candidateId: preview.candidateId, viewDigest: preview.viewDigest };
+  // The price the page showed travels with the call, so a price that changed since is refused as such.
+  const shown = view.call.kind === "decide" && view.call.startsDigest !== undefined ? { startsDigest: view.call.startsDigest } : {};
   const run = async (action: Action): Promise<void> => {
     const disabled = buttons.map((button) => button.disabled);
     for (const button of buttons) button.disabled = true;
@@ -151,7 +190,7 @@ function decideRegion(view: StudioStageView, call: DecideCall, actions: StageScr
       if (action.passkey) {
         const input = action.call === "choose"
           ? { viewDigest: view.viewDigest, call: action.call, choice: action.choice, ...(candidate === undefined ? {} : { candidate }) }
-          : { viewDigest: view.viewDigest, call: action.call, ...(candidate === undefined ? {} : { candidate }) };
+          : { viewDigest: view.viewDigest, ...shown, call: action.call, ...(candidate === undefined ? {} : { candidate }) };
         const prepared = await api.prepareStageDecision(view.productionId, view.stage.id, input);
         if (candidate !== undefined && prepared.candidate === undefined) throw new Error("the prepared decision did not name the candidate");
         const response = await signWithPasskey(prepared.webAuthnChallenge);
@@ -159,7 +198,7 @@ function decideRegion(view: StudioStageView, call: DecideCall, actions: StageScr
           challengeId: prepared.challengeId, response, ...(prepared.candidate === undefined ? {} : { candidate: prepared.candidate }),
         });
       } else {
-        await api.stageCall(view.productionId, view.stage.id, { viewDigest: view.viewDigest, call: action.call, ...(candidate === undefined ? {} : { candidate }) });
+        await api.stageCall(view.productionId, view.stage.id, { viewDigest: view.viewDigest, ...shown, call: action.call, ...(candidate === undefined ? {} : { candidate }) });
       }
       await actions.reload();
     } catch (error) {
@@ -190,6 +229,9 @@ function decideRegion(view: StudioStageView, call: DecideCall, actions: StageScr
     call.heading == null ? null : h("h3", { class: "call-heading" }, call.heading),
     call.question === null ? null : h("p", { class: "call-question" }, call.question),
     call.note == null ? null : h("p", { class: "call-note" }, call.note),
+    // What each call starts and the most it can cost, as the server printed it from the ceiling admission enforces.
+    call.starts?.accept == null ? null : h("p", { class: "call-then", "data-starts": "accept" }, linkedLine(call.starts.accept.line, call.starts.accept.links)),
+    call.starts?.sendBack == null ? null : h("p", { class: "call-then", "data-starts": "send-back" }, linkedLine(call.starts.sendBack.line, call.starts.sendBack.links)),
     controls,
     call.accept.why === null ? null : h("p", { class: "call-then" }, linkedLine(call.accept.why, call.accept.whyLinks)),
     // The person who makes this call may not be on the production yet: the server says whom to invite.

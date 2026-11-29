@@ -15,6 +15,7 @@ import type { StudioAgentOutput, StudioAgentReviewSourcePort, StudioAgentWorkRec
 import { readAgentWork, readStageAgentState } from "./agent-records.ts";
 import { AGENT_STUDIO_LEASE_MS, assertAgentWorkFenceInTransaction, fenceAgentReviewMedia, holdAgentWork, prepareAgentWorkFence, recordAgentWorkOperation, recordAgentWorkSend, releaseAgentWorkClaim, studioAgentWorkActionId, supersedeAgentWork, type AgentWorkLease, type AgentRunnerLease, type StudioAgentInputFence } from "./agent-work.ts";
 import { validateAgentGeneration, validateAgentMade, validateAgentRead } from "./agent-validate.ts";
+import { productionMedium } from "./commission-store.ts";
 import { studioArtifactPointerPath, studioDigest, type StudioGateActionPayload, type StudioRuntime } from "./contract.ts";
 import { asJson, assertStudioLease, outstandingStudioActions, studioProduction, type StudioAddress } from "./controller-core.ts";
 import { runHostedTextCall, submitted } from "./hosted-text-call.ts";
@@ -358,12 +359,13 @@ export function createHostedAgentExecutor(options: StudioHostedAgentExecutorOpti
           }
           const inputFence = await prepareAgentWorkFence(rt, address, work.workId);
           const maker = await subjectMaker(rt.db, address, work);
-          const instructions = instructionsFor(work, maker === undefined ? {} : { subjectMaker: maker });
+          const medium = await productionMedium(rt.db, address);
+          const instructions = instructionsFor(work, maker === undefined ? { medium } : { subjectMaker: maker, medium });
           await assertStudioWorkActive(rt.db, address, lease.workEpoch ?? null);
           const assembled = await assembleAgentContext(rt, address, work, options.reviewSource === undefined ? {} : { reviewSource: options.reviewSource }, { expectedEpoch: lease.workEpoch ?? null, runner: context.runner });
           if (assembled.kind === "held") return hold(assembled.reason, assembled.detail, assembled.media ? { media: assembled.media } : {});
           if (studioDigest(assembled.sourceFence) !== studioDigest(inputFence.source)) return moved();
-          const fence = await fenceAgentReviewMedia(rt, address, inputFence, assembled.parts, assembled.evidence, assembled.items);
+          const fence = await fenceAgentReviewMedia(rt, address, inputFence, assembled.parts, assembled.evidence, assembled.items, assembled.consent);
           await rt.db.transaction(async (tx) => { await assertAgentWorkFenceInTransaction(tx, rt, address, fence, lease, context.runner); await subjectMaker(tx, address, work); });
           await recordAgentWorkSend(rt, address, { ...transition, instructionsDigest: instructions.digest, context: assembled.context, fence });
           const policy = await readStudioPolicy(rt.db, address);
@@ -387,8 +389,8 @@ export function createHostedAgentExecutor(options: StudioHostedAgentExecutorOpti
             stationId: work.stageId,
             stepOf: (attempt) => stepOf(work, attempt),
             baseRequest: { pin, instructions: instructions.text, parts: assembled.parts, schema: asJson(instructions.answerSchema), maxOutputTokens: instructions.maxOutputTokens },
-            validate: async (answer) => instructions.answerSchemaName === "agent_read" ? validateAgentRead(work, answer, assembled.context)
-              : instructions.answerSchemaName === "agent_generation" ? validateAgentGeneration(work, answer, assembled.context)
+            validate: async (answer) => instructions.answerSchemaName === "agent_read" ? validateAgentRead(work, answer, assembled.context, medium)
+              : instructions.answerSchemaName === "agent_generation" ? validateAgentGeneration(work, answer, assembled.context, medium)
                 : await validateAgentMade(rt, address, work, answer, assembled.context),
             renewLease: async () => {
               if (gate) actionLease = await repository.renew(address.productionId, production.revision, activeLease(), AGENT_STUDIO_LEASE_MS);

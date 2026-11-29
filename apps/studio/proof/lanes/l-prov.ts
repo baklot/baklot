@@ -88,6 +88,8 @@ export interface ProviderLaneFakes {
   readonly pricing: StudioPricing;
   readonly affiliates: Readonly<Record<string, AffiliateLink | null>>;
   io(deps: StudioServerDeps): StudioProviderIo;
+  /** Opt in to decodable synthetic speech and music for a sound-only proof, then restore the recorded fakes. */
+  setSyntheticAudio(enabled: boolean): Promise<void>;
   setAddress(value: StudioAddress): void;
   billingReads(): number;
 }
@@ -99,6 +101,10 @@ export async function createProviderLaneFakes(): Promise<ProviderLaneFakes> {
   const video = new Uint8Array(Buffer.from((await exec("ffmpeg", ["-nostdin", "-v", "error", "-f", "lavfi", "-i", "color=c=black:s=320x180:r=24", "-t", "5", "-c:v", "libx264", "-pix_fmt", "yuv420p", "-movflags", "frag_keyframe+empty_moov", "-f", "mp4", "pipe:1"], { encoding: "buffer", maxBuffer: 2 * 1024 * 1024 })).stdout));
   const fal = createFalWireFake({ apiKey: FAL_KEY, statusScript: ["COMPLETED"], imageBytes: (_path, width, height) => syntheticPng(width, height) });
   const atlasCloud = createAtlasWireFake();
+  let syntheticAtlas: AtlasWireFake | null = null;
+  let syntheticKie: KieWireFake | null = null;
+  let syntheticAudio: Uint8Array<ArrayBuffer> | null = null;
+  let audioMode = false;
   // The KIE result is the lane's own five-second mp4: the fake's default bytes are not decodable video, and the store measures them.
   const kie = createKieWireFake({ apiKey: KIE_KEY, outputBytes: video });
   const oxen = createOxenWireFake({ apiKey: OXEN_FAKE_KEY });
@@ -107,8 +113,14 @@ export async function createProviderLaneFakes(): Promise<ProviderLaneFakes> {
   let billingReads = 0;
   const wireFakes: VendorFetchMount[] = [
     ...STUDIO_FAKE_HOSTS.fal.map((host) => ({ host, fetch: fal.fetch })),
-    ...STUDIO_FAKE_HOSTS.atlasCloud.map((host) => ({ host, fetch: atlasCloud.fetch })),
-    ...STUDIO_FAKE_HOSTS.kie.map((host) => ({ host, fetch: kie.fetch })),
+    ...STUDIO_FAKE_HOSTS.atlasCloud.map((host) => ({
+      host, fetch: async (input: string | URL | Request, init?: RequestInit) => {
+        const response = await (audioMode ? syntheticAtlas! : atlasCloud).fetch(input, init);
+        if (!audioMode || !response.ok || (init?.method ?? "GET") !== "GET" || !response.headers.get("content-type")?.startsWith("audio/")) return response;
+        return new Response(syntheticAudio!, { status: response.status, headers: { "content-type": "audio/mpeg", "content-length": String(syntheticAudio!.byteLength) } });
+      },
+    })),
+    ...STUDIO_FAKE_HOSTS.kie.map((host) => ({ host, fetch: (input: string | URL | Request, init?: RequestInit) => (audioMode ? syntheticKie! : kie).fetch(input, init) })),
     ...STUDIO_FAKE_HOSTS.oxen.map((host) => ({ host, fetch: oxen.fetch })),
     ...STUDIO_FAKE_HOSTS.gemini.map((host) => ({ host, fetch: gemini.fetch })),
     ...STUDIO_FAKE_HOSTS.elevenLabs.map((host) => ({
@@ -117,8 +129,9 @@ export async function createProviderLaneFakes(): Promise<ProviderLaneFakes> {
         const target = new URL(input instanceof Request ? input.url : String(input));
         if (!response.ok || init?.method !== "POST" || !target.pathname.startsWith("/v1/text-to-speech/")) return response;
         const headers = new Headers(response.headers);
-        headers.set("content-length", String(audio.byteLength));
-        return new Response(audio, { status: response.status, headers });
+        const body = audioMode ? syntheticAudio! : audio;
+        headers.set("content-length", String(body.byteLength));
+        return new Response(body, { status: response.status, headers });
       }
     })),
     {
@@ -168,10 +181,18 @@ export async function createProviderLaneFakes(): Promise<ProviderLaneFakes> {
     };
   }
   return {
-    wireFakes, io, fal, atlasCloud, kie, oxen, elevenLabs, gemini, video, lipSyncAudio,
+    wireFakes, io, fal, get atlasCloud() { return audioMode ? syntheticAtlas! : atlasCloud; }, get kie() { return audioMode ? syntheticKie! : kie; }, oxen, elevenLabs, gemini, video, lipSyncAudio,
     pricing: { trustedTariffKeys: {}, quoteMaxAgeMs: 600_000 },
     affiliates: { kie: { link: REFERRAL, program: "local proof", enrolledOn: "2026-11-18" } },
     setAddress(value: StudioAddress) { address = value; },
+    async setSyntheticAudio(enabled) {
+      if (enabled && syntheticAudio === null) {
+        syntheticAudio = new Uint8Array(Buffer.from((await exec("ffmpeg", ["-nostdin", "-v", "error", "-f", "lavfi", "-i", "sine=frequency=440:sample_rate=48000:duration=2", "-ac", "2", "-f", "mp3", "pipe:1"], { encoding: "buffer", maxBuffer: 1024 * 1024 })).stdout));
+        syntheticAtlas = createAtlasWireFake({ syntheticAudio: true });
+        syntheticKie = createKieWireFake({ apiKey: KIE_KEY, outputBytes: syntheticAudio, steps: [{ state: "success" }] });
+      }
+      audioMode = enabled;
+    },
     billingReads: () => billingReads,
   };
 }

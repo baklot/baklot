@@ -67,14 +67,15 @@ function placementChain(placement: SoundPlacement, index: number, input: SoundMi
  * The whole sound graph: every placement, the four stems, the silences, the length of the picture, and the
  * loudness filter when one is given. The output label is `[a]`, sampled at 48 kHz stereo.
  */
-export function soundMixGraph(input: SoundMixInput, loudness: string | null): string {
+export function soundMixGraph(input: SoundMixInput, loudness: string | null, onlyStem?: SoundKind): string {
   const { fps, frames } = input;
   const voices = input.placements.filter((placement) => placement.kind === "voice");
+  const placements = onlyStem === undefined ? input.placements : input.placements.filter((placement) => placement.kind === onlyStem);
   const lines: string[] = [];
-  input.placements.forEach((placement, index) => lines.push(placementChain(placement, index, input, voices)));
+  placements.forEach((placement, index) => lines.push(placementChain(placement, index, input, voices)));
   const stemLabels: string[] = [];
   for (const kind of KINDS) {
-    const labels = input.placements.map((placement, index) => (placement.kind === kind ? `[p${index}]` : "")).filter(Boolean);
+    const labels = placements.map((placement, index) => (placement.kind === kind ? `[p${index}]` : "")).filter(Boolean);
     const gain = input.stems?.[kind] ?? 0;
     const out = `g_${kind}`;
     if (labels.length === 0) {

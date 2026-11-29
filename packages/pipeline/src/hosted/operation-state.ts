@@ -16,6 +16,7 @@ import { appendOperationLedgerEntry, type OperationLedgerLayer } from "./operati
 import { isStudioChecks, isStudioLibrary, STUDIO_LIBRARY_PRODUCTION_ID } from "./studio/library.ts";
 import { prepareStudioFeeReservationInTransaction, verifyStudioFeeDispatchInTransaction } from "./studio/asset-fees.ts";
 import { assertStudioProofAdmission } from "./studio/proof-policy.ts";
+import { prepareStudioCallBudgetCharge } from "./studio/call-budget.ts";
 export { hostedOperationPath } from "./operation-paths.ts";
 export { emptyActionOperationIndex, hostedActionOperationIndexPath, prepareActionOperationMembership, readActionOperationIndexInTransaction, verifyPreparedActionOperationMembershipInTransaction } from "./operation-index.ts";
 export type { ActionOperationIndex, PreparedActionOperationMembership } from "./operation-index.ts";
@@ -142,7 +143,7 @@ export interface ProviderOperation extends TrustedQuote {
  dispatchConsumed?: boolean;
  createdAtMs?: number;
  accounting?: OperationAccounting;
- notSubmittedReason?: "catalog_changed" | "greenlight_gone";
+ notSubmittedReason?: "catalog_changed" | "greenlight_gone" | "listening_acceptance_gone";
 }
 export interface OperationContext { production: Production; action: Omit<Action, "payload" | "result"> & Partial<Pick<Action, "payload" | "result">>; lease: Lease; preparedAuthority?: unknown }
 export interface OperationAuthority {
@@ -176,7 +177,7 @@ export interface CancelReservedOptions {
   */
  readonly refusedBeforeWire?: DispatchPermit;
  /** Records why the cancellation ends in a retry: a catalog change requires a fresh admission; a greenlight that no longer stands ends the action as a hold that is asked for again. */
- readonly reason?: "catalog_changed" | "greenlight_gone";
+ readonly reason?: "catalog_changed" | "greenlight_gone" | "listening_acceptance_gone";
 }
 export interface OperationTransport { endpointId: string; url: string; method: string; bodyDigest: string }
 export function operationTransportDigest(transport: OperationTransport): string {
@@ -503,8 +504,11 @@ export class OperationRepository {
     // SR1-PROOF-SPEND-CAPS and SR1-PROOF-KEY-PROVENANCE: every studio provider operation is admitted here, so a proof-marked
     // account's request, run and account ceilings and its key provenance are checked in the transaction that reserves it. They
     // only read, and every other read of the admission has happened.
+    let chargeBudget: () => void = () => {};
     if (studio) {
      await assertStudioProofAdmission(tx, { accountId: this.accountId, productionId: request.productionId, operationClass, provider: quote.provider, credentialRevision: quote.credentialRevision, maximumMicros: quote.maximumMicros, now: this.now() });
+     // The price the person confirmed for the call that started this work is a cap on it: the reservation counts against it here.
+     chargeBudget = await prepareStudioCallBudgetCharge(tx, { accountId: this.accountId, productionId: request.productionId }, context.action, quote.maximumMicros);
     }
     const operation: ProviderOperation = { ...quote, ...(operationClass === undefined ? {} : { operationClass }), id, productionId: request.productionId, parentActionId: context.action.id, logicalStepId: request.logicalStepId, inputBindingDigest: request.inputBindingDigest, indexOrdinal: append.ordinal, state: "reserved", dispatchNonce: null, providerJobId: null, acknowledgementDigest: null, resultDigest: null, costEvidenceDigest: null, actualMicros: null, createdAtMs: this.now(), accounting: { schema: 1, basis: "pending" }, ...(studio ? { admissionOrdinal: ordinal } : {}), ...(isStudioState(context.production.state) ? { workEpoch: request.lease.workEpoch ?? null } : {}), ...(releaseHoldId === undefined ? {} : { releaseHoldId }) };
     if (operation.estimateConsent) {
@@ -526,6 +530,7 @@ export class OperationRepository {
      const fee = await prepareStudioFeeReservationInTransaction(tx, this.accountId, { requestId: assetGenerationRequestIdOf(context.action), operation, membership: feeMembership });
      fee.commit();
     } else await this.budget.reserveInTransaction(tx, request.productionId, id, quote.maximumMicros, quote.stationId === undefined ? undefined : { stationId: quote.stationId, ...(studio ? { optional: true as const } : {}) }, isStudioState(context.production.state) ? request.lease.workEpoch ?? null : undefined, releaseHoldId);
+    chargeBudget();
     tx.create(path, operation);
     if (admissionPath) {
      const record: OperationAdmission = { format: "operation-admission-v1", productionId: request.productionId, logicalStepId: request.logicalStepId, ordinal, operationId: id };

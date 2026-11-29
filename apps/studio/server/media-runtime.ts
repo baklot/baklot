@@ -7,7 +7,7 @@ import { localInspectionRunner, localStudioMediaProbe, type LocalInspectionRunne
 import { CloudGcsStorageDriver, MemoryGcsStorageDriver, type GcsStorageDriver } from "../../../packages/core/src/gcs-driver.ts";
 import { destroyPrivateArtifactCacheRoot, GcsArtifactStore } from "../../../packages/core/src/gcs-store.ts";
 import { createStudioMediaStore, STUDIO_MEDIA_PREFIX } from "../../../packages/pipeline/src/hosted/studio/media-store.ts";
-import type { StudioMediaRuntime, StudioReviewOpened } from "../../../packages/pipeline/src/hosted/studio/media-ports.ts";
+import type { StudioMediaRuntime, StudioMediaStore, StudioReviewOpened } from "../../../packages/pipeline/src/hosted/studio/media-ports.ts";
 import { loadStudioStageRegistry } from "../../../packages/pipeline/src/hosted/studio/stage-registry.ts";
 import { readStudioTitle } from "../../../packages/pipeline/src/hosted/studio/views.ts";
 import { STUDIO_MAX_CLOCK_SKEW_MS } from "./clock.ts";
@@ -19,10 +19,25 @@ import { reviewReadyMail } from "./invitation-mail.ts";
 import { createResendSender, ResendRefusal } from "./mail.ts";
 import { cloudRunMediaJobs, localMediaJobs } from "./media-jobs.ts";
 import { isolatedReviewMediaTool } from "./media-tool.ts";
+import { studioMeasurePortOf } from "./measure-port.ts";
+import { keysOf } from "./interpreter.ts";
+import { studioModelPortOf } from "./model-port.ts";
 
 /** The long-lived Studio server shares one scoped artifact cache across its stores. */
 export const STUDIO_ARTIFACT_CACHE_MAX_BYTES = 1_073_741_824;
 export const STUDIO_ARTIFACT_CACHE = { maxBytes: STUDIO_ARTIFACT_CACHE_MAX_BYTES, requireScope: true } as const;
+
+interface LocalMediaJob {
+  readonly media: StudioMediaRuntime;
+  dispose(): Promise<void>;
+}
+const LOCAL_MEDIA_JOB_FACTORIES = new WeakMap<StudioMediaRuntime, () => Promise<LocalMediaJob>>();
+
+/** The editorial and media workers share the same uncached, job-private store construction. */
+export function localStudioMediaJob(media: StudioMediaRuntime): Promise<LocalMediaJob | null> {
+  const create = LOCAL_MEDIA_JOB_FACTORIES.get(media);
+  return create === undefined ? Promise.resolve(null) : create();
+}
 
 export async function notifyStudioReviewOpened(deps: StudioServerDeps, event: StudioReviewOpened): Promise<void> {
   if (deps.mail === undefined) return;
@@ -54,7 +69,11 @@ export function deployedStudioMediaRuntime(deps: StudioServerDeps, settings: Non
   const source = new GcsArtifactStore({ bucket: settings.bucket, storageDriver: driver, localCacheDir: cacheDir, prefix: STUDIO_MEDIA_PREFIX, immutableWrites: true, cache: STUDIO_ARTIFACT_CACHE });
   const client = new IsolatedMediaClient(source, { decoderServiceUrl: settings.inspectionUrl });
   const store = createStudioMediaStore({ db: deps.db, bucket: settings.bucket, driver, cacheDir, cache: STUDIO_ARTIFACT_CACHE, probe: isolatedStudioMediaProbe(client), clock: () => deps.clock.now(), maxClockSkewMs: STUDIO_MAX_CLOCK_SKEW_MS });
-  return { store, tool: null, jobs: cloudRunMediaJobs({ project: input.project, region: settings.region, job: settings.job, ...(input.token === undefined ? {} : { token: input.token }), fetch: deps.vendorFetch }), notify: (event) => notifyStudioReviewOpened(deps, event) };
+  return {
+    store, tool: isolatedReviewMediaTool(client, store),
+    measure: studioMeasurePortOf({ db: deps.db, media: store, worker: client, model: { port: studioModelPortOf(deps.vendorFetch), keys: keysOf(deps) }, offers: () => deps.catalog ?? [], clock: () => deps.clock.now(), maxClockSkewMs: STUDIO_MAX_CLOCK_SKEW_MS }),
+    jobs: cloudRunMediaJobs({ project: input.project, region: settings.region, job: settings.job, ...(input.token === undefined ? {} : { token: input.token }), fetch: deps.vendorFetch }), notify: (event) => notifyStudioReviewOpened(deps, event),
+  };
 }
 
 /** `inspectionSpawn` lets a test run the decoder with other tools on its path; it is for local stacks and tests only. */
@@ -65,33 +84,40 @@ export function localStudioMediaRuntime(deps: StudioServerDeps, options: { reado
   const cacheDir = join(tmpdir(), `baklot-studio-local-media-${randomUUID()}`);
   const source = new GcsArtifactStore({ bucket, storageDriver: driver, localCacheDir: cacheDir, prefix: STUDIO_MEDIA_PREFIX, immutableWrites: true, cache: STUDIO_ARTIFACT_CACHE });
   const store = createStudioMediaStore({ db: deps.db, bucket, driver, cacheDir, cache: STUDIO_ARTIFACT_CACHE, probe: localStudioMediaProbe(source), clock: () => deps.clock.now(), maxClockSkewMs: STUDIO_MAX_CLOCK_SKEW_MS });
-  const tool = isolatedReviewMediaTool(new IsolatedMediaClient(source, { localRunner: localInspectionRunner(runnerOptions) }), store);
+  const client = new IsolatedMediaClient(source, { localRunner: localInspectionRunner(runnerOptions) });
+  const tool = isolatedReviewMediaTool(client, store);
+  const createJob = async (): Promise<LocalMediaJob> => {
+    const jobCacheDir = join(tmpdir(), `baklot-studio-local-job-${randomUUID()}`);
+    const jobSource = new GcsArtifactStore({ bucket, storageDriver: driver, localCacheDir: jobCacheDir, prefix: STUDIO_MEDIA_PREFIX, immutableWrites: true, privateCacheRoot: true });
+    let jobStore: StudioMediaStore | undefined;
+    try {
+      jobStore = createStudioMediaStore({ db: deps.db, bucket, driver, cacheDir: jobCacheDir, privateCacheRoot: true, probe: localStudioMediaProbe(jobSource), clock: () => deps.clock.now(), maxClockSkewMs: STUDIO_MAX_CLOCK_SKEW_MS });
+      const ownedStore = jobStore;
+      const jobTool = isolatedReviewMediaTool(new IsolatedMediaClient(jobSource, { localRunner: localInspectionRunner(runnerOptions) }), ownedStore);
+      return { media: { ...media, store: ownedStore, tool: jobTool }, async dispose() {
+        await ownedStore.dispose!();
+        await jobSource.dispose();
+        await destroyPrivateArtifactCacheRoot(jobCacheDir);
+      } };
+    } catch (error) {
+      if (jobStore !== undefined) await jobStore.dispose!();
+      await jobSource.dispose();
+      await destroyPrivateArtifactCacheRoot(jobCacheDir);
+      throw error;
+    }
+  };
   const media: StudioMediaRuntime = {
     store, tool,
+    measure: studioMeasurePortOf({ db: deps.db, media: store, worker: client, model: { port: studioModelPortOf(deps.vendorFetch), keys: keysOf(deps) }, offers: () => deps.catalog ?? [], clock: () => deps.clock.now(), maxClockSkewMs: STUDIO_MAX_CLOCK_SKEW_MS }),
     jobs: {
       start: async (target) => {
-        const jobCacheDir = join(tmpdir(), `baklot-studio-local-job-${randomUUID()}`);
-        const jobSource = new GcsArtifactStore({ bucket, storageDriver: driver, localCacheDir: jobCacheDir, prefix: STUDIO_MEDIA_PREFIX, immutableWrites: true, privateCacheRoot: true });
-        let jobStore: ReturnType<typeof createStudioMediaStore> | undefined;
-        try {
-          jobStore = createStudioMediaStore({ db: deps.db, bucket, driver, cacheDir: jobCacheDir, privateCacheRoot: true, probe: localStudioMediaProbe(jobSource), clock: () => deps.clock.now(), maxClockSkewMs: STUDIO_MAX_CLOCK_SKEW_MS });
-          const ownedStore = jobStore;
-          const jobTool = isolatedReviewMediaTool(new IsolatedMediaClient(jobSource, { localRunner: localInspectionRunner(runnerOptions) }), ownedStore);
-          const jobMedia = { ...media, store: ownedStore, tool: jobTool };
-          return await localMediaJobs({ ...studioRuntimeOf(deps), media: jobMedia }, async () => {
-            await ownedStore.dispose!();
-            await jobSource.dispose();
-            await destroyPrivateArtifactCacheRoot(jobCacheDir);
-          }).start(target);
-        } catch (error) {
-          if (jobStore !== undefined) await jobStore.dispose!();
-          await jobSource.dispose();
-          await destroyPrivateArtifactCacheRoot(jobCacheDir);
-          throw error;
-        }
+        const job = await createJob();
+        try { return await localMediaJobs({ ...studioRuntimeOf(deps), media: job.media }, () => job.dispose()).start(target); }
+        catch (error) { await job.dispose(); throw error; }
       }
     },
     notify: (event) => notifyStudioReviewOpened(deps, event),
   };
+  LOCAL_MEDIA_JOB_FACTORIES.set(media, createJob);
   return media;
 }

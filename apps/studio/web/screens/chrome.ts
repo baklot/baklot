@@ -6,11 +6,13 @@ import { spendBlock } from "./studio.ts";
  * The page the person is on, for `aria-current`. The studio's own link is current on Productions only; Providers is
  * current on the providers list, a provider's page and a model's page.
  */
-export type ChromePlace = "studio" | "passkey" | "providers" | "limits" | "agents" | "tools" | null;
+export type ChromePlace = "studio" | "passkey" | "providers" | "limits" | "agents" | "checks" | "tools" | null;
 
 export interface ChromeOptions {
   /** The email of the signed-in person, or null when signed out. */
   readonly email: string | null;
+  /** Whether the person is a confirmer: only then does the bar carry Checks, after Connected agents (L-G 11.2). */
+  readonly canCheck: boolean;
   /** The signed-in person's standing: an invited member's bar carries Passkey and Sign out and no owner's link. */
   readonly standing: "owner" | "member" | null;
   /** The page the person is on: its link alone carries `aria-current`. */
@@ -69,6 +71,7 @@ export function renderChrome(topbar: Element, options: ChromeOptions): void {
           h("a", { href: "/account/providers", "aria-current": current(options.place === "providers") }, "Providers"),
           h("a", { href: "/tools", "aria-current": current(options.place === "tools") }, "Tools"),
           h("a", { href: "/account/agents", "aria-current": current(options.place === "agents") }, "Connected agents"),
+          options.canCheck ? h("a", { href: "/account/checks", "aria-current": current(options.place === "checks") }, "Checks") : null,
           h("a", { href: "/account/limits", "aria-current": current(options.place === "limits") }, "Spending limits"),
         ],
       )

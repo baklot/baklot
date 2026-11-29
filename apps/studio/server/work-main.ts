@@ -7,8 +7,10 @@ import { loadStudioAgentTasks } from "../../../packages/pipeline/src/hosted/stud
 import { requestSuccessorAgentWorkDispatch } from "../../../packages/pipeline/src/hosted/studio/agent-dispatch.ts";
 import { completeStudioAgentOutput } from "../../../packages/pipeline/src/hosted/studio/agent-reads.ts";
 import { FirestoreStateDatabase } from "../../../packages/pipeline/src/hosted/firestore-state.ts";
+import { withStudioLiveFeed, type StudioLiveDatabase } from "../../../packages/pipeline/src/hosted/studio/live-feed.ts";
 import type { StateDatabase } from "../../../packages/pipeline/src/hosted/production-state.ts";
 import type { StudioAgentTaskLookup } from "../../../packages/pipeline/src/hosted/studio/agent-availability.ts";
+import { productionMedium } from "../../../packages/pipeline/src/hosted/studio/commission-store.ts";
 import { readAgentExecutor } from "../../../packages/pipeline/src/hosted/studio/agent-executor.ts";
 import type { StudioAgentOutput, StudioAgentRunContext, StudioAgentRunnerLease, StudioAgentWorkLease, StudioAgentWorkRecord } from "../../../packages/pipeline/src/hosted/studio/agent-ports.ts";
 import { effectiveAgentExecutor, readAgentWork, readAgentWorkIndex } from "../../../packages/pipeline/src/hosted/studio/agent-records.ts";
@@ -55,14 +57,14 @@ function nowOf(rt: StudioRuntime): number {
 
 /** Read the stored records, not index order, to preserve oldest-first execution. */
 async function claimable(rt: StudioRuntime, address: StudioAddress, taskFor: StudioAgentTaskLookup, expectedEpoch: string | null): Promise<StudioAgentWorkRecord[]> {
-  const [index, choice, fence] = await Promise.all([readAgentWorkIndex(rt.db, address), readAgentExecutor(rt.db, address.accountId), readStudioWorkFence(rt.db, address)]);
+  const [index, choice, fence, medium] = await Promise.all([readAgentWorkIndex(rt.db, address), readAgentExecutor(rt.db, address.accountId), readStudioWorkFence(rt.db, address), productionMedium(rt.db, address)]);
   if (fence.state !== "active" || fence.epoch !== expectedEpoch) return [];
   const records = await Promise.all(index.open.map((entry) => readAgentWork(rt.db, address, entry.workId)));
   const now = nowOf(rt);
   const result: StudioAgentWorkRecord[] = [];
   for (const work of records) {
     if (work === null) throw new Error("agent work index names missing work");
-    if (effectiveAgentExecutor(work, choice.choice, now, rt.maxClockSkewMs) === "studio" && workTaskEnabled(taskFor, work)) result.push(work);
+    if (effectiveAgentExecutor(work, choice.choice, now, rt.maxClockSkewMs) === "studio" && workTaskEnabled(taskFor, work, medium)) result.push(work);
   }
   return result.sort((a, b) => Date.parse(a.createdAt) - Date.parse(b.createdAt) || a.workId.localeCompare(b.workId));
 }
@@ -333,11 +335,14 @@ export async function startDeployedWork(env: Readonly<Record<string, string | un
 export async function main(env: Readonly<Record<string, string | undefined>> = process.env, args: readonly string[] = process.argv.slice(2)): Promise<void> {
   const secrets = new SecretManagerServiceClient();
   let firestore: Firestore | undefined;
+  let live: StudioLiveDatabase | undefined;
   try {
     await startDeployedWork(env, args, {
       openDatabase: (projectId, databaseId) => {
         firestore = new Firestore({ projectId, databaseId });
-        return new FirestoreStateDatabase(firestore);
+        // The work's writes leave an entry in the production's live feed, so a page open on it learns that the work moved.
+        live = withStudioLiveFeed(new FirestoreStateDatabase(firestore), { clock: () => Date.now() });
+        return live;
       },
       secrets: {
         async access(name) {
@@ -349,6 +354,8 @@ export async function main(env: Readonly<Record<string, string | undefined>> = p
       },
     });
   } finally {
+    // The feed's entries are written after the work's transactions commit: they land before the connection goes.
+    await live?.flushLive();
     await Promise.all([firestore?.terminate(), secrets.close()]);
   }
 }

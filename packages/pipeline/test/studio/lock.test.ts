@@ -17,6 +17,9 @@ import { rederiveStudioEditDecision } from "../../src/hosted/studio/edit-decisio
 import { studioArtifactInputDigest } from "../../src/hosted/studio/graph.ts";
 import { prepareStudioDecision, recordStudioDecision, type StudioDecisionInput } from "../../src/hosted/studio/review.ts";
 import { amendStudioPolicy } from "../../src/hosted/studio/production.ts";
+// The controller judges the cut gate from a stage registry that stages/index.ts binds when it loads (rendered-gate-inputs.ts), so a test that locks the cut loads it.
+import "../../src/hosted/studio/stages/index.ts";
+import { passAssembly } from "./fixtures/produce-flow.ts";
 import { F3_ACCOUNT_ID, F3_GENERATED_SHOT_IDS, F3_PRODUCTION_ID, F3_SHOT_IDS, f3Policy, f3SoundEdit, f3Timeline, seedF3 } from "./fixtures/produce-production.ts";
 
 /**
@@ -198,6 +201,20 @@ async function writeEditorial(db: StateDatabase, release: StudioGateRelease): Pr
   if (!derived.changed) throw new Error("the edit decision was not derived");
 }
 
+/** Records the cut proxy with the current edit binding, as required by the registered cut stage. */
+async function writeCutProxy(db: StateDatabase, release: StudioGateRelease): Promise<void> {
+  const state = await loadStudioBindingState(db, ADDRESS, release);
+  const edit = state.artifacts.get("edit-decision");
+  if (!edit) throw new Error("the edit decision is missing");
+  const binding = studioArtifactInputDigest(state, "cut-proxy");
+  if (!binding.ok) throw new Error(binding.reasons.join("; "));
+  const digest = studioDigest({ f3CutProxy: edit.digest });
+  await ownMedia(db, digest, "video/mp4");
+  await writeStudioArtifact(db, { ...ADDRESS, artifactId: "cut-proxy", type: "cut-proxy",
+    baseRevision: state.artifacts.get("cut-proxy")?.revision ?? null, content: null, digest, author: SYSTEM, origin: "transform",
+    inputs: [{ artifactId: edit.artifactId, revision: edit.revision, digest: edit.digest }], inputDigest: binding.digest, summary: "F3 cut proxy" }, { clock });
+}
+
 /** Drives the produce units to every gate passed: the shots, audio, the cut lock and assembly. */
 async function passProduce(db: StateDatabase, release: StudioGateRelease): Promise<void> {
   await passShots(db, release);
@@ -205,11 +222,11 @@ async function passProduce(db: StateDatabase, release: StudioGateRelease): Promi
   await pass(db, AUDIO_UNIT, "review", "agent", release);
   await resolveStudioUnits(db, ADDRESS, { ...OPTIONS, release });
   await writeEditorial(db, release);
+  await writeCutProxy(db, release);
   const cut = await openStudioCutReview(db, ADDRESS, opening(release), OPTIONS);
   await decide(db, cut.version, APPROVER, { decision: { value: "approve" } });
   await pass(db, CUT_UNIT, "cut_lock", "instrument", release);
-  await pass(db, CUT_UNIT, "assembly", "instrument", release);
-  await pass(db, CUT_UNIT, "assembly", "agent", release);
+  await passAssembly(db, release);
 }
 
 /** Every intent gate of the intent unit, read from the view. */
@@ -489,11 +506,11 @@ describe("lock: fences, the cut's prerequisites and the produce re-lock (S8 deci
 
     await trimTake(db);
     expect((await rederiveStudioEditDecision(db, ADDRESS, OPTIONS)).changed).toBe(true);
+    await writeCutProxy(db, release);
     const cut = await openStudioCutReview(db, ADDRESS, opening(release), OPTIONS);
     await decide(db, cut.version, APPROVER, { decision: { value: "approve" } });
     await pass(db, CUT_UNIT, "cut_lock", "instrument", release);
-    await pass(db, CUT_UNIT, "assembly", "instrument", release);
-    await pass(db, CUT_UNIT, "assembly", "agent", release);
+    await passAssembly(db, release);
     await resolveStudioUnits(db, ADDRESS, { ...OPTIONS, release });
     const before = await productionOf(db);
 

@@ -1,11 +1,13 @@
 import { changeOperationSchema, type ChangeOperation } from "../../../../core/src/studio/change-proposal.ts";
-import { artifactTypeSchema, type ArtifactType } from "../../../../core/src/studio/common.ts";
+import { artifactTypeSchema, type ArtifactType, type StudioMedium } from "../../../../core/src/studio/common.ts";
+import { studioAgentTaskForMedium } from "../../../../core/src/studio/agent-task.ts";
 import { studioAgentContextSchema, type StudioAgentContext, type StudioAgentWorkRecord } from "../../../../core/src/studio/agent-work.ts";
 import type { Json } from "../production-state.ts";
 import { canonicalStateJson } from "../state-values.ts";
 import { validateAgentAnswer } from "./agent-answers.ts";
-import { isStudioAgentReadMaterialKind, loadAgentBaseDocuments } from "./agent-context.ts";
+import { isStudioAgentReadMaterialKind, loadAgentBaseDocuments, studioAgentStageScope } from "./agent-context.ts";
 import { loadStudioAgentTasks } from "./agent-instructions.ts";
+import { readStudioCommission } from "./commission-store.ts";
 import type { StudioAgentOutput } from "./agent-ports.ts";
 import { readAgentWork } from "./agent-records.ts";
 import { loadStageBindingSource } from "./stage-calls.ts";
@@ -13,8 +15,9 @@ import { applyOperations, loadStudioChangeReads, refuseOperations, validateStudi
 import { studioChangeRules } from "./change-rules/index.ts";
 import { studioDigest, type StudioRuntime } from "./contract.ts";
 import type { StudioAddress } from "./controller-core.ts";
-import { loadStudioStageRegistry } from "./stage-registry.ts";
+import { effectiveStageDefinition, loadStudioStageRegistry } from "./stage-registry.ts";
 import { loadStudioTechniqueRegistry } from "./techniques.ts";
+import { STUDIO_STAGE_MODULES } from "./stages/index.ts";
 
 export type StudioAgentValidation<T> =
   | { readonly valid: true; readonly value: T }
@@ -45,10 +48,10 @@ function cleanValue(value: Json): Json {
   if (value !== null && typeof value === "object") return Object.fromEntries(Object.entries(value).map(([key, child]) => [key, cleanValue(child)]));
   return value;
 }
-function answerFailure(work: StudioAgentWorkRecord, answers: readonly { readonly noteId: string; readonly body: string }[]): StudioAgentValidation<never> | null {
+function answerFailure(work: StudioAgentWorkRecord, answers: readonly { readonly noteId: string; readonly body: string }[], checkedStage = false): StudioAgentValidation<never> | null {
   const wanted = work.kind === "revise" ? work.noteIds : [];
-  if (new Set(wanted).size !== wanted.length || answers.length !== wanted.length || new Set(answers.map((item) => item.noteId)).size !== answers.length || answers.some((item) => !wanted.includes(item.noteId))) {
-    return invalid("answers", "answer each work note exactly once and no other note");
+  if (new Set(wanted).size !== wanted.length || (!checkedStage && answers.length !== wanted.length) || new Set(answers.map((item) => item.noteId)).size !== answers.length || (!checkedStage && answers.some((item) => !wanted.includes(item.noteId)))) {
+    return invalid("answers", checkedStage ? "answer a note at most once" : "answer each work note exactly once and no other note");
   }
   if (answers.some((answer) => [...cleanText(answer.body)].length > 600)) return invalid("answers", "an answer exceeds the limit after text normalization");
   return null;
@@ -69,19 +72,22 @@ export async function validateAgentMade(rt: StudioRuntime, address: StudioAddres
   const supplied = wire.value as MadeWire;
   const manifestFailure = contextFailure(work, context);
   if (manifestFailure) return manifestFailure;
-  const notesFailure = answerFailure(work, supplied.answers);
+  const candidateCheck = STUDIO_STAGE_MODULES[work.stageId].checkCandidate;
+  const notesFailure = answerFailure(work, supplied.answers, candidateCheck !== undefined);
   if (notesFailure) return notesFailure;
   if (supplied.expectedEffects.some((effect) => [...cleanText(effect)].length > 300)) return invalid("expectedEffects", "an effect exceeds the limit after text normalization");
   if (work.productionId !== address.productionId || (work.kind !== "make" && work.kind !== "revise")) return invalid("work", "not document work in this production");
   const stored = await readAgentWork(rt.db, address, work.workId);
   if (!stored || stored.productionId !== work.productionId || stored.stageId !== work.stageId || stored.role !== work.role || stored.kind !== work.kind || stored.attempt !== work.attempt || stored.inputBindingDigest !== work.inputBindingDigest || canonicalStateJson(stored.bases) !== canonicalStateJson(work.bases) || canonicalStateJson(stored.from) !== canonicalStateJson(work.from) || canonicalStateJson(stored.subject) !== canonicalStateJson(work.subject) || canonicalStateJson(stored.startedBy) !== canonicalStateJson(work.startedBy) || stored.notesStageId !== work.notesStageId || canonicalStateJson(stored.noteIds) !== canonicalStateJson(work.noteIds) || (stored.context !== null && canonicalStateJson(stored.context) !== canonicalStateJson(context))) return invalid("work", "work does not belong to this account and production");
   const tasks = loadStudioAgentTasks();
-  const task = work.kind === "make" ? tasks[work.stageId].make : tasks[work.notesStageId ?? work.stageId].revise;
+  const [source, commission] = await Promise.all([loadStageBindingSource(rt.db, address, rt.release), readStudioCommission(rt.db, address)]);
+  const scope = studioAgentStageScope(source, (await source.productionView()).state, commission);
+  const targetTask = studioAgentTaskForMedium(tasks[work.stageId], scope.medium);
+  const task = work.kind === "make" ? targetTask.make : studioAgentTaskForMedium(tasks[work.notesStageId ?? work.stageId], scope.medium).revise;
   if (!task || task.returns !== "document" || task.role !== work.role || (work.kind === "revise" && "at" in task && (task.at ?? (work.notesStageId ?? work.stageId)) !== work.stageId)) return invalid("work", "the task does not make documents for this stage");
-  const stage = loadStudioStageRegistry().byId[work.stageId];
-  const targets = tasks[work.stageId].make?.targets ?? stage.artifacts.patterns;
+  const stage = effectiveStageDefinition(loadStudioStageRegistry(), work.stageId, scope).definition;
+  const targets = targetTask.make?.targets ?? stage.artifacts.patterns;
   if (work.kind === "make" && targets.some((pattern) => !supplied.documents.some((document) => matches(document.artifactId, pattern)))) return invalid("documents", "the make must provide every target");
-  const source = await loadStageBindingSource(rt.db, address, rt.release);
   const bases = await loadAgentBaseDocuments(rt, address, work, source);
   for (const base of bases) if (!context.items.some((item) => item.kind === "base" && item.id === base.artifactId && item.digest === base.digest)) return invalid("context", `base ${base.artifactId} was not in the material`);
   const reads = await loadStudioChangeReads(rt.db, address);
@@ -128,10 +134,25 @@ export async function validateAgentMade(rt: StudioRuntime, address: StudioAddres
     }
     documents.push({ artifactId: document.artifactId, operations });
   }
+  if (candidateCheck !== undefined) {
+    const candidateDocuments = documents.map((document) => {
+      const base = bases.find((item) => item.artifactId === document.artifactId);
+      const first = document.operations[0];
+      const content = document.operations.length === 1 && first?.op === "set" && first.path === "" && first.value !== undefined
+        ? first.value as Json : applyOperations(base?.content ?? null, document.operations);
+      return { artifactId: document.artifactId, content };
+    });
+    const codes = await candidateCheck(rt, address, {
+      work, base: bases.map((base) => ({ artifactId: base.artifactId, revision: base.revision ?? 0, digest: base.digest, content: base.content })),
+      documents: candidateDocuments, answers: cleanAnswers(supplied.answers),
+    });
+    if (codes.length > 0) return { valid: false, failures: codes.map((reason) => ({ field: "candidate", reason })) };
+  }
+  documents.sort((a, b) => targets.findIndex((pattern) => matches(a.artifactId, pattern)) - targets.findIndex((pattern) => matches(b.artifactId, pattern)));
   return { valid: true, value: { made: { documents, expectedEffects: supplied.expectedEffects.map(cleanText) }, answers: cleanAnswers(supplied.answers) } };
 }
 
-export function validateAgentGeneration(work: StudioAgentWorkRecord, answer: unknown, context: StudioAgentContext): StudioAgentValidation<{ readonly generation: Generation; readonly answers: Answers }> {
+export function validateAgentGeneration(work: StudioAgentWorkRecord, answer: unknown, context: StudioAgentContext, medium: StudioMedium = "picture"): StudioAgentValidation<{ readonly generation: Generation; readonly answers: Answers }> {
   const wire = validateAgentAnswer("agent_generation", answer);
   if (!wire.valid) return wire;
   const value = wire.value as GenerationWire;
@@ -142,7 +163,7 @@ export function validateAgentGeneration(work: StudioAgentWorkRecord, answer: unk
   if ([...cleanText(value.steeringNote)].length > 500) return invalid("steeringNote", "the note exceeds the limit after text normalization");
   if (value.requirements.some((item) => [...cleanText(item.reason)].length > 300)) return invalid("requirements", "a reason exceeds the limit after text normalization");
   if (work.kind !== "revise") return invalid("work", "generation requests revise existing work");
-  const task = loadStudioAgentTasks()[work.notesStageId ?? work.stageId].revise;
+  const task = studioAgentTaskForMedium(loadStudioAgentTasks()[work.notesStageId ?? work.stageId], medium).revise;
   if (!task || task.returns !== "generation_request" || task.role !== work.role || (task.at ?? (work.notesStageId ?? work.stageId)) !== work.stageId) return invalid("work", "the task does not request generation for this stage");
   if (!context.items.some((item) => item.kind === "unit" && item.id === value.unit)) return invalid("unit", "the unit was not listed in the material");
   for (const [index, requirement] of value.requirements.entries()) {
@@ -151,14 +172,14 @@ export function validateAgentGeneration(work: StudioAgentWorkRecord, answer: unk
   return { valid: true, value: { generation: { unit: value.unit, steeringNote: cleanText(value.steeringNote), requirements: value.requirements.map(({ guarantee, reason }) => ({ guarantee, reason: cleanText(reason) })) }, answers: cleanAnswers(value.answers) } };
 }
 
-export function validateAgentRead(work: StudioAgentWorkRecord, answer: unknown, context: StudioAgentContext): StudioAgentValidation<{ readonly read: Read; readonly answers: Answers }> {
+export function validateAgentRead(work: StudioAgentWorkRecord, answer: unknown, context: StudioAgentContext, medium: StudioMedium = "picture"): StudioAgentValidation<{ readonly read: Read; readonly answers: Answers }> {
   const wire = validateAgentAnswer("agent_read", answer);
   if (!wire.valid) return wire;
   const value = wire.value as ReadWire;
   const manifestFailure = contextFailure(work, context);
   if (manifestFailure) return manifestFailure;
   if ([...cleanText(value.text)].length > 2000) return invalid("text", "the read exceeds the limit after text normalization");
-  const task = loadStudioAgentTasks()[work.stageId];
+  const task = studioAgentTaskForMedium(loadStudioAgentTasks()[work.stageId], medium);
   const isRead = work.kind === "read"
     ? task.reads.some((read) => read.role === work.role) || (work.subject?.kind === "gate" && task.make?.returns === "read" && task.make.gate && task.make.role === work.role)
     : work.kind === "make" && task.make?.returns === "read" && task.make.role === work.role;

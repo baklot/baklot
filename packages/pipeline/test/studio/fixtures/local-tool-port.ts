@@ -1,16 +1,16 @@
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { basename, join } from "node:path";
 import { runToolCommand } from "../../../../bridge/src/tool-command.ts";
 import { withArtifactScope } from "../../../../core/src/gcs-store.ts";
 import type { StudioRenderOutcome, StudioToolPort } from "../../../src/hosted/studio/agent-ports.ts";
 import type { StudioMediaStore } from "../../../src/hosted/studio/media-ports.ts";
-import { loadStudioToolRegistry } from "../../../src/hosted/studio/tools.ts";
+import { loadStudioToolRegistry, studioRepeatedInput, studioRepeatedInputName } from "../../../src/hosted/studio/tools.ts";
 
 const EXTENSIONS: Readonly<Record<string, string>> = {
-  "image/png": ".png", "image/jpeg": ".jpg", "image/webp": ".webp", "video/mp4": ".mp4", "audio/wav": ".wav", "audio/x-wav": ".wav", "audio/mpeg": ".mp3",
+  "image/png": ".png", "image/jpeg": ".jpg", "image/webp": ".webp", "video/mp4": ".mp4", "audio/wav": ".wav", "audio/x-wav": ".wav", "audio/mpeg": ".mp3", "audio/mp4": ".m4a",
 };
-const TYPES: Readonly<Record<string, string>> = { ".mp4": "video/mp4", ".png": "image/png", ".wav": "audio/wav", ".json": "application/json" };
+const TYPES: Readonly<Record<string, string>> = { ".mp4": "video/mp4", ".m4a": "audio/mp4", ".png": "image/png", ".wav": "audio/wav", ".json": "application/json" };
 /** What a job may take beyond its own deadline to move its files: the store of a running studio holds cached bytes for a scope that ends. */
 const STORE_SLACK_MS = 60_000;
 
@@ -27,24 +27,33 @@ export function localStudioToolPort(store: StudioMediaStore): StudioToolPort {
     const started = Date.now();
     const [tool, command] = job.command.split("/") as [string, string];
     try {
+      const definition = registry.commandsById[job.command];
+      if (!definition) throw new Error(`unknown tool command ${job.command}`);
+      const repeated = studioRepeatedInput(definition);
       const inputs = new Map<string, { path: string; digest: string; mediaType: string }>();
       for (const input of job.inputs) {
         const bytes = await store.readRange(address, input.digest, { start: 0, end: input.bytes - 1 });
         if (bytes === null) throw new Error("a tool input is not in the store");
-        const path = join(directory, `${input.name}${EXTENSIONS[input.mediaType] ?? ""}`);
+        const path = join(directory, repeated ? input.name : `${input.name}${EXTENSIONS[input.mediaType] ?? ""}`);
         writeFileSync(path, bytes);
         inputs.set(input.name, { path, digest: input.digest, mediaType: input.mediaType });
       }
       const result = await runToolCommand(registry, tool, command, job.params as Readonly<Record<string, string | number>>, {
-        directory, deadlineMs: job.deadlineMs, resolveInput: async (name) => inputs.get(name) ?? null,
+        directory, deadlineMs: job.deadlineMs, resolveInput: async (name) => {
+          if (repeated && name === repeated.name) {
+            const sequence = job.inputs.map((_, index) => inputs.get(studioRepeatedInputName(name, index)));
+            return sequence.every((item) => item !== undefined) ? { sequence } : null;
+          }
+          return inputs.get(name) ?? null;
+        },
       });
       const outcome = { schemaVersion: 1 as const, jobId: job.jobId, tool: { id: tool, version: result.tool.version }, argv: result.argv, wallMs: Date.now() - started };
       if (result.exitCode !== 0) return { ...outcome, status: "failed", reason: "render_failed", outputs: [], values: {} };
       const outputs = [];
-      for (const [name, path] of Object.entries(result.outputs)) {
+      for (const path of Object.values(result.outputs)) {
         const mediaType = TYPES[path.slice(path.lastIndexOf("."))] ?? "application/octet-stream";
         const media = await store.put({ ...address, unitId: owner.unitId, operation: owner.operation }, readFileSync(path), mediaType);
-        outputs.push({ name, digest: media.digest, bytes: media.bytes, mediaType: media.mediaType });
+        outputs.push({ name: basename(path), digest: media.digest, bytes: media.bytes, mediaType: media.mediaType });
       }
       return { ...outcome, status: "ok", reason: null, outputs, values: {} };
     } finally {

@@ -7,6 +7,7 @@ import { validateAccountedOperation } from "../operation-accounting.ts";
 import { hostedOperationPath, type ProviderOperation } from "../operation-state.ts";
 import { StateConflict, type StateDatabase, type StateTransaction } from "../production-state.ts";
 import { StateValueIntegrityError } from "../state-values.ts";
+import { captureStudioAudioConsent, studioAudioReviewConsent } from "./audio/consent.ts";
 import { loadStudioArtifacts, readStudioArtifact } from "./artifact-store.ts";
 import { studioArtifactIndexPath, studioArtifactPointerPath, studioDigest, type StudioArtifactIndex, type StudioRuntime } from "./contract.ts";
 import type { StudioAddress } from "./controller-core.ts";
@@ -56,6 +57,7 @@ export interface StudioProductionLibraryItem {
   readonly stage: { readonly id: StageId; readonly label: string; readonly href: string } | null;
   readonly media: StudioProductionLibraryMedia;
   readonly mediaType: string;
+  readonly held: "rights_missing" | "rights_withdrawn" | null;
   readonly bytes: number;
   readonly durationSeconds: number | null;
 }
@@ -99,10 +101,15 @@ function mediaKindOf(mediaType: string): StudioProductionLibraryMediaKind {
   return "other";
 }
 
+/** A render is never in a stage's patterns (a render landing must not move a call), so the library names the stage that shows it. */
+const RENDER_STAGE: Readonly<Record<string, StageId>> = { "cut-proxy": "cut", "program-mix": "mix", "finished-cut": "qc" };
+
 function stageOf(productionId: string, artifactId: string, type: ArtifactType): StudioProductionLibraryItem["stage"] {
   if (!matchesMediaIdentity(type, artifactId)) return null;
   const parts = artifactId.split("/");
-  const stage = loadStudioStageRegistry().inPhaseOrder.find(({ artifacts }) => artifacts.patterns.some((pattern) => {
+  const registry = loadStudioStageRegistry();
+  const shown = RENDER_STAGE[artifactId];
+  const stage = shown !== undefined ? registry.byId[shown] : registry.inPhaseOrder.find(({ artifacts }) => artifacts.patterns.some((pattern) => {
     const expected = pattern.split("/");
     return expected.length === parts.length && expected.every((part, index) => part === "*" || part === parts[index]);
   }));
@@ -152,15 +159,16 @@ async function actualSettlement(db: StateDatabase, address: StudioAddress, revis
 }
 
 function itemOf(address: StudioAddress, revision: StudioRevision, media: StudioStoredMedia,
-  text: string | null, settledMicros: number | null): StudioProductionLibraryItem {
+  text: string | null, settledMicros: number | null, held: StudioProductionLibraryItem["held"]): StudioProductionLibraryItem {
   const details = [`Version ${revision.revision}`];
   if (media.durationSeconds !== null) details.push(`Duration: ${media.durationSeconds} seconds`);
   return {
     artifactId: revision.artifactId, type: revision.type, revision: revision.revision, digest: revision.digest,
-    kind: categoryOf(revision.type), caption: revision.summary, text, details, createdAt: revision.createdAt,
+    kind: categoryOf(revision.type), caption: held === null ? revision.summary : revision.type === "recording" ? `Recording ${revision.artifactId.split("/")[1]} withheld` : "Media withheld", text: held === null ? text : null,
+    details: held === null ? details : [...details, held === "rights_withdrawn" ? "Consent withdrawn" : "Consent required"], createdAt: revision.createdAt,
     model: revision.generator?.model ?? null, settledMicros, stage: stageOf(address.productionId, revision.artifactId, revision.type),
     media: { artifactId: revision.artifactId, revision: revision.revision, digest: revision.digest, kind: mediaKindOf(media.mediaType) },
-    mediaType: media.mediaType, bytes: media.bytes, durationSeconds: media.durationSeconds,
+    mediaType: media.mediaType, bytes: media.bytes, durationSeconds: media.durationSeconds, held,
   };
 }
 
@@ -187,6 +195,9 @@ export async function readStudioProductionLibraryMedia(
   if (index.format !== STUDIO_ARTIFACT_INDEX_FORMAT || index.type !== pointer.type || typeof index.entries !== "object"
     || index.entries === null || Array.isArray(index.entries)) throw new StateValueIntegrityError("invalid artifact index");
   if (!Object.hasOwn(index.entries, artifactId)) return null;
+  const snapshot = await captureStudioAudioConsent(rt.db, address);
+  const consent = await rt.db.transaction((tx) => studioAudioReviewConsent(tx, address, new Date((rt.clock ?? Date.now)()).toISOString(), snapshot, { refs: [ref.data], digests: [digest] }));
+  if (!consent.covered) return null;
   const stored = await rt.media.store.stat(address, digest);
   return stored !== null && stored.digest === digest ? stored : null;
 }
@@ -226,6 +237,7 @@ export async function readStudioProductionLibrary(rt: StudioRuntime, address: St
   if (selected === undefined) throw new StudioProductionLibraryKindRefused();
   const types: readonly ArtifactType[] = selected.id === "all" ? mediaTypes : selected.types;
   const { snapshots, basis } = await discoverLibrary(rt.db, address, types);
+  const consentSnapshot = await captureStudioAudioConsent(rt.db, address);
   if (snapshots.length > 0 && rt.media === undefined) throw new StateConflict("production library media store unavailable");
   const shownByStage = new Map<StageId, Promise<readonly ArtifactRef[]>>();
   const items = (await Promise.all(snapshots.map(async (snapshot) => {
@@ -241,10 +253,13 @@ export async function readStudioProductionLibrary(rt: StudioRuntime, address: St
       const media = shownDigest === undefined ? await rt.media!.store.stat(address, revision.digest)
         : await rt.db.transaction((tx) => studioGrantedMediaFrom(tx, address, shownDigest, false));
       if (media === null || media.digest !== revision.digest) return null;
+      const ref = { artifactId: revision.artifactId, revision: revision.revision, digest: revision.digest };
+      const consent = await rt.db.transaction((tx) => studioAudioReviewConsent(tx, address, new Date((rt.clock ?? Date.now)()).toISOString(), consentSnapshot, { refs: [ref], digests: [ref.digest] }));
+      const held = consent.covered ? null : consent.reason;
       const [text, settledMicros] = await Promise.all([
-        citedText(rt.db, address, revision), shownDigest === undefined ? actualSettlement(rt.db, address, revision) : null,
+        held === null ? citedText(rt.db, address, revision) : null, shownDigest === undefined ? actualSettlement(rt.db, address, revision) : null,
       ]);
-      return itemOf(address, revision, media, text, settledMicros);
+      return itemOf(address, revision, media, text, settledMicros, held);
     };
     if (scopeStage === undefined) return Promise.all(Array.from({ length: snapshot.revision }, (_, index) => resolve(index + 1)));
     const stage = stageOf(address.productionId, snapshot.artifactId, snapshot.type);
@@ -271,6 +286,11 @@ export async function readStudioProductionLibrary(rt: StudioRuntime, address: St
     assertCurrent: async (reader) => {
       for (const [path, expected] of basis) {
         if (studioDigest(await reader.get(path)) !== expected) throw new StudioProductionLibraryChanged("The library changed while it was being read");
+      }
+      for (const item of items) {
+        const ref = { artifactId: item.artifactId, revision: item.revision, digest: item.digest };
+        const consent = await studioAudioReviewConsent(reader, address, new Date((rt.clock ?? Date.now)()).toISOString(), consentSnapshot, { refs: [ref], digests: [ref.digest] });
+        if ((consent.covered ? null : consent.reason) !== item.held) throw new StudioProductionLibraryChanged("Recording consent changed while the library was being read");
       }
     },
   };

@@ -21,6 +21,10 @@
           "layer": "server",
           "rule": "every path is inside the station's editable field paths",
           "serverValidation": 3
+        },
+        {
+          "layer": "server",
+          "rule": "an audio relation joins neighbouring recordings in recording-plan order, and recording identities cannot be changed"
         }
       ],
       "message": "This stage cannot change that field. It is changed on the named stage",

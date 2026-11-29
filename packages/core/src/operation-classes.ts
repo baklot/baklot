@@ -1,4 +1,4 @@
-import type { ModelCapability } from "./studio/common.ts";
+import type { ModelCapability, StudioMedium } from "./studio/common.ts";
 
 /**
  * The operation classes (studio-application phase E, DISPATCH.md section 4.3, contract A; 02 section 9.4).
@@ -237,7 +237,8 @@ export const OPERATION_CLASSES: Readonly<Record<OperationClass, OperationClassDe
  * The station that owns an operation. A fixed class has one station. A requesting class is owned by
  * whichever station asked for it, so it requires one.
  */
-export function owningStation(operationClass: OperationClass, requestingStation?: string): string {
+export function owningStation(operationClass: OperationClass, requestingStation?: string, medium?: StudioMedium): string {
+  if (medium === "audio" && (operationClass === "scratch-narration" || operationClass === "temp-score")) return "screening";
   const { owningStation: owner } = OPERATION_CLASSES[operationClass];
   if (owner.kind === "fixed") return owner.station;
   if (requestingStation === undefined || requestingStation.trim() === "") {

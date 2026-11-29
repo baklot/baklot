@@ -1,16 +1,19 @@
 import { createHash } from "node:crypto";
 import { creativeStationSchema } from "../../../../packages/core/src/studio/common.ts";
 import { hasArtifactProductionGrant } from "../../../../packages/pipeline/src/hosted/artifact-grants.ts";
-import type { StateDatabase, StateTransaction } from "../../../../packages/pipeline/src/hosted/production-state.ts";
+import { hostedProductionPath, type Production, type StateDatabase, type StateTransaction } from "../../../../packages/pipeline/src/hosted/production-state.ts";
 import { StudioAccessRefused, assertStudioAccessCurrent, studioAccessOf, type StudioAccess } from "../../../../packages/pipeline/src/hosted/studio/access.ts";
+import { captureStudioAudioConsent, studioAudioReviewConsent, studioAudioReviewSourceScope, type StudioAudioConsentScope } from "../../../../packages/pipeline/src/hosted/studio/audio/consent.ts";
 import { studioHasVisibleUnretiredMedia } from "../../../../packages/pipeline/src/hosted/studio/board-retirement-access.ts";
 import { studioDigest, type StudioRuntime } from "../../../../packages/pipeline/src/hosted/studio/contract.ts";
 import { loadStudioBindingState } from "../../../../packages/pipeline/src/hosted/studio/controller.ts";
 import { STUDIO_MEDIA_TYPES, studioGrantedMediaFrom } from "../../../../packages/pipeline/src/hosted/studio/media-store.ts";
+import { isImportedState } from "../../../../packages/pipeline/src/hosted/studio/imported-kind.ts";
+import { importedRecordingHold } from "../../../../packages/pipeline/src/hosted/studio/imported-recordings.ts";
 import type { StudioMediaStore } from "../../../../packages/pipeline/src/hosted/studio/media-ports.ts";
 import { studioProjectsPath } from "../../../../packages/pipeline/src/hosted/studio/projects.ts";
 import { STUDIO_GATE_RELEASE } from "../../../../packages/pipeline/src/hosted/studio/release-data.ts";
-import { studioReviewMediaFrom, studioViewingDigests, studioViewMediaDigests } from "../../../../packages/pipeline/src/hosted/studio/review-media.ts";
+import { readStudioReviewSource, studioReviewMediaFrom, studioViewingDigests, studioViewMediaDigests, studioViewMediaRefs } from "../../../../packages/pipeline/src/hosted/studio/review-media.ts";
 import { readScopedStudioFrame, readScopedStudioStageView, scopedStudioTimelineOptions } from "../../../../packages/pipeline/src/hosted/studio/scope.ts";
 import { readStageCallsHead, readStageNotesHead, readStagePinsFence, readStageSourceFence, stageCallFence, StudioStageCallRefused, type StageId } from "../../../../packages/pipeline/src/hosted/studio/stage-calls.ts";
 import { readStudioStageCallView, type StudioStageView, type StudioStageViewOptions } from "../../../../packages/pipeline/src/hosted/studio/stage-view.ts";
@@ -76,6 +79,9 @@ export function studioMediaRoutes(rt: MediaRuntime): StudioRouteModule {
   }
 
   async function assertUnretired(access: StudioAccess, view: Pick<StudioStageView, "made">, digest: string): Promise<void> {
+    // An import has no board and no plan, so nothing of it is retired or prohibited: its media is served on the same access, grant and view checks as any other.
+    const production = await rt.db.get<Production>(hostedProductionPath(access.address.accountId, access.address.productionId));
+    if (production !== null && isImportedState(production.state)) return;
     const state = await loadStudioBindingState(rt.db, access.address, rt.release ?? STUDIO_GATE_RELEASE);
     const retired = state.artifacts.get("board")?.boardIndex?.retiredStudies ?? [];
     const prohibitions = state.plan.ok ? state.plan.plan.prohibitions : null;
@@ -121,6 +127,9 @@ export function studioMediaRoutes(rt: MediaRuntime): StudioRouteModule {
           const media = await store.stat(access.address, digest);
           if (ctx.signal.aborted) return;
           if (media === null || !STUDIO_MEDIA_TYPES.some((type) => type === media.mediaType)) return notFound();
+          // An imported recording stays unplayable until its consent is checked here (imported-recordings.ts holds the one switch).
+          const owning = await rt.db.get<Production>(hostedProductionPath(access.address.accountId, access.address.productionId));
+          if (owning !== null && isImportedState(owning.state) && importedRecordingHold({ kind: media.mediaType.split("/")[0] ?? "", mediaType: media.mediaType }) !== null) throw new HttpError(403, "recording_held");
           const assertCurrent = async () => {
             const projectPath = studioProjectsPath(access.address.accountId);
             const projectBefore = await rt.db.get(projectPath);
@@ -136,10 +145,31 @@ export function studioMediaRoutes(rt: MediaRuntime): StudioRouteModule {
             const mediaFences = await Promise.all(copies.map(async (copy) => {
               const read = await studioReviewMediaFrom(rt.db, access.address, after.reviewMedia!.stageId, copy.version);
               if (read !== null && (read.record.id !== copy.recordId || studioDigest(studioViewingDigests(read)) !== studioDigest(copy.viewingDigests))) return notFound();
-              return { version: copy.version, value: studioDigest(read) };
+              return { version: copy.version, value: studioDigest(read), read };
             }));
             const token = sessionTokenOf(ctx.headers, sessionCookieName(ctx.deps.config));
             if (token === undefined) throw new HttpError(401, "unauthenticated");
+            const consentSnapshot = await captureStudioAudioConsent(rt.db, access.address);
+            const consentScope: { refs: StudioAudioConsentScope["refs"][number][]; digests: string[] } = { refs: [], digests: [] };
+            if (consentSnapshot.medium === "audio") {
+              const refs = studioViewMediaRefs(current).filter((ref) => ref.digest === digest);
+              if (refs.length === 0) return notFound();
+              for (const ref of refs) {
+                if (ref.artifactId.startsWith("rm_")) {
+                  const copy = mediaFences.find((entry) => entry.version === ref.revision && entry.read?.record.id === ref.artifactId);
+                  if (!copy?.read || !studioViewingDigests(copy.read).includes(digest)) return notFound();
+                  let source;
+                  try { source = await readStudioReviewSource({ db: rt.db, media: { store, tool: null } }, access.address, copy.read.record); }
+                  catch { return notFound(); }
+                  const scope = studioAudioReviewSourceScope(source);
+                  consentScope.refs.push(...scope.refs);
+                  consentScope.digests.push(...scope.digests);
+                } else {
+                  consentScope.refs.push({ artifactId: ref.artifactId, revision: ref.revision, digest: ref.digest });
+                  consentScope.digests.push(ref.digest);
+                }
+              }
+            }
             await rt.db.transaction(async function mediaResponseFence(tx: StateTransaction) {
               const db: StateDatabase = {
                 get: tx.get.bind(tx), transaction: (body) => body(tx),
@@ -148,6 +178,7 @@ export function studioMediaRoutes(rt: MediaRuntime): StudioRouteModule {
               const currentSession = await loadSession({ ...ctx.deps, db }, token, ctx.deps.clock.now());
               if (currentSession === null || currentSession.accountId !== session.accountId || currentSession.email !== session.email) throw new HttpError(401, "unauthenticated");
               await assertStudioAccessCurrent(tx, access);
+              if (!(await studioAudioReviewConsent(tx, access.address, new Date((rt.clock ?? Date.now)()).toISOString(), consentSnapshot, consentScope)).covered) return notFound();
               const [source, notes, calls, projects, grants, passkey, stored] = await Promise.all([
                 readStageSourceFence(tx, access.address, after.fence.source.series?.id ?? null),
                 readStageNotesHead(tx, access.address, stageId), readStageCallsHead(tx, access.address, stageId),

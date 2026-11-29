@@ -20,7 +20,7 @@ import { studioModelPageView, studioProviderPageView } from "../../../packages/p
 import { studioRequestShape } from "../../../packages/pipeline/src/hosted/studio/request-shape.ts";
 import { studioFetchPolicy } from "../server/runtime.ts";
 import { commissionProviderProof, compareKlingQuotes } from "../proof/lanes/l-prov.ts";
-import { selectLaneFiles } from "../proof/lanes.ts";
+import { HEAVY_LANES, LANE_OVERRIDES, inCi, laneMessages, refuseOverridesInCi, requireCompleteInCi, selectLaneFiles } from "../proof/lanes.ts";
 
 const ACCOUNT = "provider-lane-test";
 
@@ -43,11 +43,61 @@ describe("lane runner selection", () => {
     expect(() => selectLaneFiles(files, ["--lane"])).toThrow("usage:");
     expect(() => selectLaneFiles([], [])).toThrow("no lane proofs found");
   });
-  test("over the real lanes directory, the default skips study-hold and keeps the other ten, and --lane study-hold still selects it", async () => {
+  test("an explicitly partial lane never prints OK", () => {
+    expect(laneMessages("l-edit", ["all checks ran"])).toEqual(["STUDIO LANE l-edit: all checks ran", "STUDIO LANE l-edit OK"]);
+    expect(laneMessages("l-edit", { partial: true, lines: ["titles unavailable"] })).toEqual(["STUDIO LANE l-edit: titles unavailable", "STUDIO LANE l-edit PARTIAL (not proof)"]);
+  });
+  test("over the real lanes directory, the default skips study-hold and the heavy l-edit, and --lane or --all still select them", async () => {
     const names = await readdir(new URL("../proof/lanes/", import.meta.url));
     expect(names).toContain("study-hold.ts");
-    expect(selectLaneFiles(names, [])).toEqual(["archive-resume.ts", "frame.ts", "l-agents.ts", "l-assets-2.ts", "l-assets.ts", "l-auth.ts", "l-edit-render.ts", "l-f.ts", "l-front.ts", "l-prov.ts"]);
+    expect(names).toContain("l-edit.ts");
+    expect([...HEAVY_LANES]).toEqual(["l-edit.ts"]);
+    expect(selectLaneFiles(names, [])).toEqual(["archive-resume.ts", "frame.ts", "l-agents.ts", "l-assets-2.ts", "l-assets.ts", "l-auth.ts", "l-edit-render.ts", "l-f.ts", "l-front.ts", "l-g.ts", "l-ij-audio.ts", "l-k.ts", "l-prod-audio.ts", "l-prod.ts", "l-prov.ts"]);
+    expect(selectLaneFiles(names, ["--lane", "l-edit"])).toEqual(["l-edit.ts"]);
+    expect(selectLaneFiles(names, ["--", "--lane", "l-edit"])).toEqual(["l-edit.ts"]);
+    expect(selectLaneFiles(names, ["--lane", "l-agents"])).toEqual(["l-agents.ts"]);
+    expect(selectLaneFiles(names, ["--all"])).toEqual(["archive-resume.ts", "frame.ts", "l-agents.ts", "l-assets-2.ts", "l-assets.ts", "l-auth.ts", "l-edit-render.ts", "l-edit.ts", "l-f.ts", "l-front.ts", "l-g.ts", "l-ij-audio.ts", "l-k.ts", "l-prod-audio.ts", "l-prod.ts", "l-prov.ts"]);
     expect(selectLaneFiles(names, ["--lane", "study-hold"])).toEqual(["study-hold.ts"]);
+    // Together the default and the heavy lanes are every proven lane: nothing falls between the two CI jobs.
+    expect([...selectLaneFiles(names, []), ...[...HEAVY_LANES]].sort()).toEqual(selectLaneFiles(names, ["--all"]));
+  });
+  test("the default and the heavy lane are a partition of the proven lanes", () => {
+    const files = ["a.ts", "l-edit.ts", "study-hold.ts", "z.ts"];
+    expect(selectLaneFiles(files, [])).toEqual(["a.ts", "z.ts"]);
+    expect(selectLaneFiles(files, ["--all"])).toEqual(["a.ts", "l-edit.ts", "z.ts"]);
+    expect(() => selectLaneFiles(files, ["--all", "--lane", "a"])).toThrow("usage:");
+  });
+});
+
+describe("a partial lane is not proof in CI", () => {
+  const partial = { partial: true as const, lines: ["titles unavailable"] };
+  test("CI is what GitHub sets, and only then does a partial lane fail", () => {
+    expect(inCi({ CI: "true" })).toBe(true);
+    expect(inCi({ GITHUB_ACTIONS: "true" })).toBe(true);
+    expect(inCi({})).toBe(false);
+    expect(inCi({ CI: "false", GITHUB_ACTIONS: "" })).toBe(false);
+    expect(() => requireCompleteInCi("l-edit", partial, { CI: "true" })).toThrow("partial result in CI");
+    expect(() => requireCompleteInCi("l-edit", partial, { GITHUB_ACTIONS: "true" })).toThrow("partial result in CI");
+    // A complete lane passes in CI, and a person at a desk may still run a partial lane (it prints PARTIAL and exits 0).
+    expect(() => requireCompleteInCi("l-edit", ["all checks ran"], { CI: "true" })).not.toThrow();
+    expect(() => requireCompleteInCi("l-edit", partial, {})).not.toThrow();
+  });
+  test("a lane override set in CI is refused before any lane starts, and is a person's choice elsewhere", () => {
+    expect(LANE_OVERRIDES).toContain("STUDIO_LANE_ALLOW_NO_DRAWTEXT");
+    for (const name of LANE_OVERRIDES) {
+      expect(() => refuseOverridesInCi({ CI: "true", [name]: "1" })).toThrow(`${name} must not be set in CI`);
+      expect(() => refuseOverridesInCi({ GITHUB_ACTIONS: "true", [name]: "anything" })).toThrow("must not be set in CI");
+      expect(() => refuseOverridesInCi({ CI: "true", [name]: "" })).not.toThrow();
+      expect(() => refuseOverridesInCi({ [name]: "1" })).not.toThrow();
+    }
+    expect(() => refuseOverridesInCi({ CI: "true" })).not.toThrow();
+  });
+  test("the runner applies both checks: the override before any lane starts, the partial result after each lane that ran", async () => {
+    const source = await Bun.file(new URL("../proof/lanes.ts", import.meta.url)).text();
+    const main = source.slice(source.indexOf("async function main()"));
+    expect(main.indexOf("refuseOverridesInCi(process.env);")).toBeGreaterThan(0);
+    expect(main.indexOf("refuseOverridesInCi(process.env);")).toBeLessThan(main.indexOf("createProviderLaneFakes()"));
+    expect(main.indexOf("const result = await lane.run(stack);")).toBeLessThan(main.indexOf("requireCompleteInCi(lane.name, result, process.env);"));
   });
 });
 

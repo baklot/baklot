@@ -4,8 +4,9 @@ import { mkdir, mkdtemp, readFile, realpath, rm, symlink, writeFile } from "node
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { StudioToolCommand } from "../../core/src/studio/tool-command.ts";
-import { STUDIO_AUDIO_ENVELOPE_GRAPH, studioAudioJoinGraph, studioAudioSegmentGraph, studioLoopPalindromeGraph, studioLoopSeamGraph, studioPictureJoinGraph, studioPictureSegmentGraph } from "../../pipeline/src/hosted/studio/l-prod-graphs.ts";
+import { STUDIO_AUDIO_ENVELOPE_GRAPH, studioAudioJoinGraph, studioAudioSegmentGraph, studioLoopPalindromeGraph, studioLoopSeamGraph, studioPictureJoinGraph, studioPictureSegmentGraph, studioSourceConformGraph, studioStillHoldGraph } from "../../pipeline/src/hosted/studio/l-prod-graphs.ts";
 import { loadStudioToolRegistry, validateStudioCommandSafety } from "../../pipeline/src/hosted/studio/tools.ts";
+import { reviewAudioConcatGraph } from "../src/review-profile.ts";
 import { buildToolCommand, runToolCommand } from "../src/tool-command.ts";
 
 const registry = loadStudioToolRegistry();
@@ -303,11 +304,12 @@ describe("declared tool command boundary", () => {
         filter: "scale=320:180:flags=bicubic",
       };
       const commands = registry.commands.filter((command) => command.id.startsWith("review-"));
-      expect(commands).toHaveLength(13);
+      expect(commands).toHaveLength(15);
       for (const command of commands) {
         const altered = structuredClone(command);
         altered.argv.push("-report");
         expect(() => validateStudioCommandSafety(altered)).toThrow();
+        if (command.id === "review-audio-concat" || command.id === "review-audio-window") continue;
         const params = Object.fromEntries(Object.keys(command.params).map((key) => [key, values[key]!]));
         if (command.id.endsWith("-short")) params["sound-filter"] = "aresample=async=1:first_pts=0,atrim=end_sample=400,volume=0,asetpts=PTS-STARTPTS,apad=whole_len=400";
         if (command.id === "review-strip") params.filter = "select='eq(n\\,0)+eq(n\\,1)',scale=256:144:flags=bicubic,tile=2x1";
@@ -321,6 +323,47 @@ describe("declared tool command boundary", () => {
       widened.params.limit!.max = 999999999999;
       expect(() => validateStudioCommandSafety(widened)).toThrow("fixed bounds");
     } finally { await rm(directory, { recursive: true, force: true }); }
+  });
+  test("review audio concat binds each source and refuses a mismatched or unsafe graph", async () => {
+    const fixture = await workspace();
+    try {
+      const bytes = await readFile(fixture.path);
+      const parts = await Promise.all(["part-0.audio", "part-1.audio"].map((name) => boundFile(fixture.directory, name, bytes, "audio/wav")));
+      const bound = { directory: fixture.directory, resolveInput: async () => ({ sequence: parts }) };
+      const graph = reviewAudioConcatGraph(2);
+      const params = { input: "part-%d.audio", graph, limit: 10000, output: "out.wav" };
+      const built = await buildToolCommand(registry, "ffmpeg", "review-audio-concat", params, bound);
+      const dir = await realpath(fixture.directory);
+      const fileOptions = ["-protocol_whitelist", "file,pipe", "-format_whitelist", "wav", "-f", "wav", "-i"];
+      expect(built.argv).toEqual([
+        "ffmpeg", "-nostdin", "-y", "-v", "error", "-xerror", "-filter_complex_threads", "1",
+        ...fileOptions, join(dir, "part-0.audio"), ...fileOptions, join(dir, "part-1.audio"),
+        "-filter_complex", graph, "-map", "[out]", "-vn", "-c:a", "pcm_s16le", "-ar", "48000", "-ac", "2",
+        "-f", "wav", "-flush_packets", "1", "-fs", "10000", join(dir, "out.wav"),
+      ]);
+      await expect(buildToolCommand(registry, "ffmpeg", "review-audio-concat", { ...params, graph: reviewAudioConcatGraph(3) }, bound)).rejects.toThrow("sound part graph does not match its inputs");
+      await expect(buildToolCommand(registry, "ffmpeg", "review-audio-concat", { ...params, graph: `${graph};movie=/etc/passwd` }, bound)).rejects.toThrow("unsafe filter");
+      await expect(buildToolCommand(registry, "ffmpeg", "review-audio-concat", { ...params, input: "../part-%d.audio" }, bound)).rejects.toThrow();
+    } finally { await rm(fixture.directory, { recursive: true, force: true }); }
+  });
+  test("review audio windows bind sound inputs and enforce the requested bounds", async () => {
+    const fixture = await workspace();
+    try {
+      const bytes = Buffer.from([0, 0, 0, 16, 102, 116, 121, 112, 105, 115, 111, 109, 0, 0, 0, 0, 0, 0, 0, 8, 109, 111, 111, 118]);
+      const source = await boundFile(fixture.directory, "copy.mp4", bytes, "audio/mp4");
+      const bound = { directory: fixture.directory, resolveInput: async () => source };
+      const params = { input: "copy.mp4", output: "window.m4a", start: "0.000000", duration: "0.333333", limit: 10000 };
+      const built = await buildToolCommand(registry, "ffmpeg", "review-audio-window", params, bound);
+      const directory = await realpath(fixture.directory);
+      expect(built.argv).toEqual([
+        "ffmpeg", "-nostdin", "-y", "-v", "error", "-xerror", "-ss", "0.000000", "-t", "0.333333",
+        "-protocol_whitelist", "file", "-format_whitelist", "mov", "-f", "mov", "-enable_drefs", "0", "-use_absolute_path", "0", "-i", await realpath(source.path),
+        "-map", "0:a:0", "-vn", "-c:a", "aac", "-b:a", "128k", "-ar", "48000", "-ac", "2",
+        "-movflags", "+faststart", "-f", "mp4", "-flush_packets", "1", "-fs", "10000", join(directory, "window.m4a"),
+      ]);
+      await expect(buildToolCommand(registry, "ffmpeg", "review-audio-window", { ...params, duration: "0.000000" }, bound)).rejects.toThrow("invalid review duration");
+      await expect(buildToolCommand(registry, "ffmpeg", "review-audio-window", { ...params, output: "../window.m4a" }, bound)).rejects.toThrow("invalid output name");
+    } finally { await rm(fixture.directory, { recursive: true, force: true }); }
   });
   test("binds audio probe and transcription format to the verified media type", async () => {
     const directory = await mkdtemp(join(tmpdir(), "studio-audio-profile-"));
@@ -524,6 +567,34 @@ describe("declared tool command boundary", () => {
       expect(built.argv).toContain("wav");
       await expect(runToolCommand(registry, "ffmpeg", "audio-envelope", { ...envelope, graph: `${envelope.graph};movie=file` }, audioWorkspace))
         .rejects.toThrow("unsafe filter parameter: graph");
+    } finally { await rm(directory, { recursive: true, force: true }); }
+  });
+  test("builds the still hold and licensed footage cut from one bound input and refuses another command's graph", async () => {
+    const directory = await mkdtemp(join(tmpdir(), "studio-hold-profiles-"));
+    try {
+      const png = Buffer.concat([Buffer.from([137, 80, 78, 71, 13, 10, 26, 10, 0, 0, 0, 13]), Buffer.from("IHDR", "ascii"), Buffer.alloc(8)]);
+      const mov = Buffer.from([0, 0, 0, 16, 102, 116, 121, 112, 105, 115, 111, 109, 0, 0, 0, 0, 0, 0, 0, 8, 109, 111, 111, 118]);
+      const still = await boundFile(directory, "still.png", png, "image/png");
+      const footage = await boundFile(directory, "source.mp4", mov, "video/mp4");
+      const holdParams = { input: "still.png", output: "hold.mp4", graph: studioStillHoldGraph({ width: 640, height: 360, fps: 24, frames: 52 }) };
+      const conformParams = { input: "source.mp4", output: "conformed.mp4", graph: studioSourceConformGraph({ width: 640, height: 360, fps: 24, start: 6, frames: 52 }) };
+      const stillWorkspace = { directory, resolveInput: async () => still };
+      const footageWorkspace = { directory, resolveInput: async () => footage };
+      const held = await buildToolCommand(registry, "ffmpeg", "still-hold", holdParams, stillWorkspace);
+      expect(held.argv).toContain(await realpath(still.path));
+      expect(held.argv).toContain(holdParams.graph);
+      expect(held.argv.slice(held.argv.indexOf("-loop"), held.argv.indexOf("-loop") + 2)).toEqual(["-loop", "1"]);
+      expect(held.argv).toContain("none");
+      const conformed = await buildToolCommand(registry, "ffmpeg", "source-conform", conformParams, footageWorkspace);
+      expect(conformed.argv).toContain(await realpath(footage.path));
+      expect(conformed.argv).toContain(conformParams.graph);
+      expect(conformed.argv).not.toContain("-loop");
+      await expect(buildToolCommand(registry, "ffmpeg", "still-hold", { ...holdParams, graph: conformParams.graph }, stillWorkspace)).rejects.toThrow("unsafe filter parameter: graph");
+      await expect(buildToolCommand(registry, "ffmpeg", "source-conform", { ...conformParams, graph: holdParams.graph }, footageWorkspace)).rejects.toThrow("unsafe filter parameter: graph");
+      await expect(buildToolCommand(registry, "ffmpeg", "still-hold", { ...holdParams, graph: `${holdParams.graph};movie=file` }, stillWorkspace)).rejects.toThrow("unsafe filter parameter: graph");
+      await expect(buildToolCommand(registry, "ffmpeg", "still-hold", { ...holdParams, output: "other.mp4" }, stillWorkspace)).rejects.toThrow("does not match its pattern");
+      await expect(buildToolCommand(registry, "ffmpeg", "still-hold", holdParams, { directory, resolveInput: async () => footage })).rejects.toThrow("unsupported media type");
+      await expect(buildToolCommand(registry, "ffmpeg", "source-conform", conformParams, { directory, resolveInput: async () => still })).rejects.toThrow("unsupported media type");
     } finally { await rm(directory, { recursive: true, force: true }); }
   });
   test("refuses external MP4 data references in repeated inputs before execution", async () => {

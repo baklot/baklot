@@ -32,6 +32,7 @@ const SKIPPED_DIRECTORIES: ReadonlySet<string> = new Set(["node_modules", "test"
 const WORK_STARTERS = [
   "enqueueStudioGeneration", "enqueueStudioGateAction", "claimAgentWork", "claimAgentRunner", "startStudioIntent", "writeStudioArtifact", "recordStageCall",
   "requestAgentWorkDispatch", "requestStudioReviewMedia", "runProductionWork", "armStudioSendPermit", "startStudioCloudRunJob", "sendStudioChange",
+  "prepareStudioTranscription", "resumeStudioTranscriptions",
 ] as const;
 const ATTESTATION_READER = "packages/pipeline/src/hosted/studio/hold-writer-cutover.ts";
 const ATTESTATION_OPERATOR = "scripts/studio-migrations/hold-readiness.ts";
@@ -282,6 +283,10 @@ describe("the inventory analyzer", () => {
     expect(inventoryProblems(starting, [quiet(reasonable)], [])).toEqual([
       "ledger: says it touches no work state but calls enqueueStudioGeneration", "ledger: says it touches no work state but calls claimAgentWork",
     ]);
+    const transcription = repo({ "scripts/ledger.ts": `${OPENS}await prepareStudioTranscription(tx, address);\nawait resumeStudioTranscriptions(rt, address);\n` });
+    expect(inventoryProblems(transcription, [quiet(reasonable)], [])).toEqual([
+      "ledger: says it touches no work state but calls prepareStudioTranscription", "ledger: says it touches no work state but calls resumeStudioTranscriptions",
+    ]);
   });
 
   test("a reader that opens a transaction is reported, and an entry cannot be both a reader and a writer", () => {
@@ -495,6 +500,65 @@ describe("the studio's own writers", () => {
     expect(sharedStoreProblems(REPOSITORY, STUDIO_SHARED_STORE_WRITE_SITES)).toEqual([]);
     const service = STUDIO_HOLD_WRITERS.find((entry) => entry.hold.kind === "fence");
     expect([...SHARED_STORE_FENCES].sort()).toEqual([...(service?.hold.kind === "fence" ? service.hold.reaches : [])].sort());
+  });
+
+  test("listening acceptance order is written by the fenced stage-call and decision transactions", () => {
+    for (const [file, writer] of [
+      ["packages/pipeline/src/hosted/studio/stage-calls.ts", "recordStageCall"],
+      ["packages/pipeline/src/hosted/studio/review.ts", "recordStudioDecision"],
+    ] as const) {
+      const text = readFileSync(join(REPOSITORY, file), "utf8");
+      expect(unfencedWriteSites(file, text).filter((site) => site.site.includes(writer))).toEqual([]);
+    }
+  });
+
+  test("the editorial price confirmation writer enforces the work fence on its budget and journal transaction", () => {
+    const file = "packages/pipeline/src/hosted/studio/editorial/price.ts";
+    const text = readFileSync(join(REPOSITORY, file), "utf8");
+    expect(unfencedWriteSites(file, text)).toEqual([]);
+    const workFile = "packages/pipeline/src/hosted/studio/agent-work.ts";
+    const workText = readFileSync(join(REPOSITORY, workFile), "utf8");
+    const start = workText.indexOf("export async function confirmStudioEditorialHeldMake");
+    const end = workText.indexOf("export async function recordAgentWorkSend", start);
+    expect(start).toBeGreaterThanOrEqual(0);
+    expect(end).toBeGreaterThan(start);
+    const confirm = workText.slice(start, end);
+    expect(confirm).toContain("tx.create(confirmation.path, confirmation.value)");
+    expect(unfencedWriteSites(workFile, confirm)).toEqual([]);
+    const unsafeConfirm = confirm.replace("await assertStudioWorkActive(tx, address, input.expectedEpoch);", "");
+    expect(unsafeConfirm).not.toBe(confirm);
+    expect(unfencedWriteSites(workFile, unsafeConfirm).length).toBeGreaterThan(0);
+    const holdStart = workText.indexOf("export async function holdAgentWork");
+    const holdEnd = workText.indexOf("export async function recordConnectedAgentFailure", holdStart);
+    expect(holdStart).toBeGreaterThanOrEqual(0);
+    expect(holdEnd).toBeGreaterThan(holdStart);
+    const hold = workText.slice(holdStart, holdEnd);
+    expect(hold).toContain("studioEditorialMakeBudgetId(work.workId)");
+    expect(unfencedWriteSites(workFile, hold)).toEqual([]);
+    const unsafeHold = hold.replace("await assertStudioWorkActive(tx, address, input.lease.workEpoch ?? null);", "");
+    expect(unsafeHold).not.toBe(hold);
+    expect(unfencedWriteSites(workFile, unsafeHold).length).toBeGreaterThan(0);
+    const executorFile = "packages/pipeline/src/hosted/studio/agent-executor.ts";
+    const executorText = readFileSync(join(REPOSITORY, executorFile), "utf8");
+    const reholdStart = executorText.indexOf("export async function reholdUnconfirmedEditorialWork");
+    const reholdEnd = executorText.indexOf("/** Changes the choice", reholdStart);
+    expect(reholdStart).toBeGreaterThanOrEqual(0);
+    expect(reholdEnd).toBeGreaterThan(reholdStart);
+    const rehold = executorText.slice(reholdStart, reholdEnd);
+    expect(unfencedWriteSites(executorFile, rehold)).toEqual([]);
+    const unsafeRehold = rehold.replace("await assertStudioWorkActive(tx, address, initialFence.epoch);", "");
+    expect(unsafeRehold).not.toBe(rehold);
+    expect(unfencedWriteSites(executorFile, unsafeRehold).length).toBeGreaterThan(0);
+    const mutated = text.replace("await assertStudioWorkActive(tx, address, input.expectedEpoch);", "");
+    expect(mutated).not.toBe(text);
+    expect(unfencedWriteSites(file, mutated).length).toBeGreaterThan(0);
+    const policyFile = "packages/pipeline/src/hosted/studio/production-policy.ts";
+    const policy = readFileSync(join(REPOSITORY, policyFile), "utf8");
+    expect(callsOf(policyFile, policy).has("amendStudioPolicy")).toBe(true);
+    expect(callsOf(policyFile, policy).has("assertStudioWorkActive")).toBe(true);
+    const withoutFence = policy.replace("await assertStudioWorkActive(tx, address, expectedEpoch);", "");
+    expect(withoutFence).not.toBe(policy);
+    expect(callsOf(policyFile, withoutFence).has("assertStudioWorkActive")).toBe(false);
   });
 
   test("the in-memory simulation seam is not reachable from a deployed process: only the runtime assembly, its types and the local stack name it", () => {

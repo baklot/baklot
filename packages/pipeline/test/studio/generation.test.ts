@@ -71,6 +71,8 @@ import {
   type StudioGenerationRuntime,
 } from "../../src/hosted/studio/generation.ts";
 import { createStudioOperationAuthority } from "../../src/hosted/studio/admission.ts";
+import type { RightsRecord } from "../../../core/src/studio/rights.ts";
+import { readStudioRightsRecord, recordStudioRights, studioRightsHistoryPath, studioRightsPath } from "../../src/hosted/studio/rights-ledger.ts";
 import type { WorkflowBinding, WorkflowEvidence } from "../../src/hosted/workflow-graph.ts";
 import { F3_ACCOUNT_ID, F3_OWNER_ID, F3_PRODUCTION_ID, F3_SHOT_IDS, seedF3, type F3Seeded } from "./fixtures/produce-production.ts";
 
@@ -162,7 +164,7 @@ const quotes: StudioQuoteSource = {
 };
 
 const renderer: StudioStillRenderer = {
-  render: async ({ width, height }) => ({ bytes: syntheticPng(width, height, "gradient"), mediaType: "image/png" }),
+  render: async ({ width, height, startFrame }) => ({ bytes: syntheticPng(width, height, "gradient"), mediaType: "image/png", ...(startFrame === null ? {} : { usedStartFrame: startFrame }) }),
 };
 
 /** Accepts only a response that names the challenge and the known credential. */
@@ -449,12 +451,30 @@ describe("the take: admitted only under a current approval, from the approved st
 
     const request = w.transport.sent.at(-1)!;
     expect(request.operationClass).toBe("shot-video");
-    expect(request.startFrame).toEqual({ artifactId: "shot-still/SH02/1", digest: approved.digest });
+    expect(request.startFrame).toEqual({ artifactId: "shot-still/SH02/1", revision: 1, digest: approved.digest });
     const operation = await operationOf(w.db, "shot/SH02/take/1");
     expect(operation!.requestDigest).toBe(operationInputDigest(request as unknown as Json));
     expect(operation!.state).toBe("result_ready");
     const takeArtifact = await readStudioArtifact(w.db, { accountId: ACCOUNT, productionId: PRODUCTION, artifactId: "take/SH02/1" });
     expect(takeArtifact!.revision.origin).toBe("generation");
+  });
+
+  test("a stored take action without the new payload fields keeps its original request shape", async () => {
+    const w = await world();
+    const still = await enqueueStudioGeneration(w.db, ADDRESS, { shotId: "SH02", artifact: "shot-still" }, { release: w.seeded.release, clock });
+    await executeStudioGeneration(w.db, ADDRESS, await claim(w.db, still.actionId, still.production.revision), w.runtime);
+    await judgeStill(w.db, w.seeded.release, "SH02", { decision: "approve" });
+    const take = await enqueueStudioGeneration(w.db, ADDRESS, { shotId: "SH02", artifact: "take" }, { release: w.seeded.release, clock });
+    const path = hostedActionPath(ACCOUNT, take.actionId);
+    await w.db.transaction(async (tx) => {
+      const action = await tx.get<Action>(path);
+      if (action === null || typeof action.payload !== "object" || action.payload === null || Array.isArray(action.payload)) throw new Error("the take action is missing");
+      const { startFrame: _startFrame, endFrame: _endFrame, steering: _steering, technique: _technique, contextDigest: _contextDigest, ...legacy } = action.payload;
+      tx.set(path, { ...action, payload: legacy });
+    });
+    const finished = await executeStudioGeneration(w.db, ADDRESS, await claim(w.db, take.actionId, take.production.revision), w.runtime);
+    expect(finished.outcome.outcome).toBe("result");
+    expect(w.transport.sent.at(-1)?.startFrame).toEqual({ artifactId: "shot-still/SH02/1", digest: take.payload.startFrame!.digest });
   });
 
   test("an acknowledged Oxen take prepared with the earlier folder completes and publishes without resubmitting", async () => {
@@ -1376,9 +1396,9 @@ describe("recovery, retries and fences: a provider answer is never lost or resen
     const lease = await claim(w.db, enqueued.actionId, enqueued.production.revision);
     const { promise: gate, resolve: open } = Promise.withResolvers<void>();
     const slowRenderer: StudioStillRenderer = {
-      render: async ({ width, height }) => {
+      render: async ({ width, height, startFrame }) => {
         await gate;
-        return { bytes: syntheticPng(width, height, "blank"), mediaType: "image/png" };
+        return { bytes: syntheticPng(width, height, "blank"), mediaType: "image/png", ...(startFrame === null ? {} : { usedStartFrame: startFrame }) };
       },
     };
     const slow = executeStudioGeneration(w.db, ADDRESS, lease, { ...w.runtime, renderer: slowRenderer });
@@ -1967,5 +1987,74 @@ describe("catalog changes before generation dispatch", () => {
     expect(finished.outcome.outcome).toBe("result");
     expect((await readStudioArtifact(w.db, { ...ADDRESS, artifactId: "shot-still/SH02/1" }))?.revision.generator?.catalogRevision).toBe(admittedRevision);
     expect(current.revision).not.toBe(admittedRevision);
+  });
+});
+
+describe("rights a recorded use relies on: a withdrawal lands between the preparation and the reservation or the dispatch (R7)", () => {
+  const STILL = { shotId: "SH02", artifact: "shot-still" } as const;
+  const own = { kind: "project", projectId: "own" } as const;
+  const production = { kind: "production", productionId: PRODUCTION } as const;
+  const SENTENCE = "The likeness grant for Host was withdrawn on 12 November. Productions that relied on it are held until each use is recorded under a new grant.";
+  const account: PersonPrincipal = { kind: "person", accountId: ACCOUNT };
+  const entry = (useId: string, extra: Partial<RightsRecord>): RightsRecord => ({
+    schemaVersion: 1, useId, kind: "likeness", subject: "Host", scope: "project", scopeId: "own", evidenceDigest: `sha256:${"a".repeat(64)}`,
+    terms: { commercialUse: "allowed" }, recordedBy: account, recordedAt: new Date(CLOCK_MS - 86_400_000).toISOString(), status: "active", withdrawnAt: null, withdrawnBy: null, cites: null, ...extra,
+  });
+  /** The production, placed under a series by its seed, relies on a grant of its client through one recorded use of the host's likeness. */
+  async function relied(w: World): Promise<void> {
+    await recordStudioRights(w.db, ACCOUNT, own, entry("grant_a", {}));
+    await recordStudioRights(w.db, ACCOUNT, production, entry("use_a", { scope: "shot", scopeId: "SH02", cites: "grant_a", recordedAt: new Date(CLOCK_MS - 3_600_000).toISOString() }));
+  }
+  /** The writes the owner's withdrawal makes: the grant as it was goes to history, and the record becomes withdrawn. */
+  async function withdraw(w: World): Promise<void> {
+    const grant = await readStudioRightsRecord(w.db, ACCOUNT, own, "grant_a");
+    if (grant === null) throw new Error("the grant is missing");
+    await w.db.transaction(async (tx) => {
+      tx.create(studioRightsHistoryPath(ACCOUNT, own, "grant_a", 1), grant);
+      tx.set(studioRightsPath(ACCOUNT, own, "grant_a"), { ...grant, status: "withdrawn", withdrawnAt: NOW, withdrawnBy: account });
+    });
+  }
+  async function claimed(w: World) {
+    const enqueued = await enqueueStudioGeneration(w.db, ADDRESS, STILL, { release: w.seeded.release, clock });
+    return claim(w.db, enqueued.actionId, enqueued.production.revision);
+  }
+
+  test("a grant withdrawn before admission holds the work with the sentence and reserves nothing", async () => {
+    const w = await world();
+    await relied(w);
+    await withdraw(w);
+    const finished = await executeStudioGeneration(w.db, ADDRESS, await claimed(w), w.runtime);
+    expect(finished.outcome).toEqual({ outcome: "held", reason: "rights_withdrawn", detail: SENTENCE });
+    expect(await operationOf(w.db, "shot/SH02/still/1")).toBeNull();
+    expect(w.transport.sent).toHaveLength(0);
+  });
+
+  test("a grant withdrawn after admission and before the reservation holds the work with the sentence instead of failing it", async () => {
+    const w = await world();
+    await relied(w);
+    let landed = false;
+    const runtime: StudioGenerationRuntime = { ...w.runtime, quotes: { quote: async (input) => { if (!landed) { landed = true; await withdraw(w); } return quotes.quote(input); } } };
+    const finished = await executeStudioGeneration(w.db, ADDRESS, await claimed(w), runtime);
+    expect(landed).toBe(true);
+    expect(finished.outcome).toEqual({ outcome: "held", reason: "rights_withdrawn", detail: SENTENCE });
+    expect(await operationOf(w.db, "shot/SH02/still/1")).toBeNull();
+    expect(w.transport.sent).toHaveLength(0);
+  });
+
+  test("a grant withdrawn after the reservation stops the permit, releases only the unsent reservation and keeps the reason and the sentence", async () => {
+    const w = await world();
+    await relied(w);
+    const runtime: StudioGenerationRuntime = { ...w.runtime, credentials: { ...w.runtime.credentials, forOperation: async () => { await withdraw(w); return "test-key"; } } };
+    const finished = await executeStudioGeneration(w.db, ADDRESS, await claimed(w), runtime);
+    expect(finished.outcome).toMatchObject({ outcome: "not_submitted", reason: "rights_withdrawn", detail: SENTENCE });
+    expect(await operationOf(w.db, "shot/SH02/still/1")).toMatchObject({ state: "not_submitted", dispatchNonce: null, actualMicros: 0 });
+    expect(w.transport.sent).toHaveLength(0);
+  });
+
+  test("a grant that is still active changes nothing", async () => {
+    const w = await world();
+    await relied(w);
+    const finished = await executeStudioGeneration(w.db, ADDRESS, await claimed(w), w.runtime);
+    expect(finished.outcome).toMatchObject({ outcome: "result" });
   });
 });

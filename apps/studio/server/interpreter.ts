@@ -81,7 +81,7 @@ export function studioTextPortOf(deps: StudioServerDeps): StudioTextPort {
 }
 
 /** The account's saved key for one provider at one credential revision, read from the vault. Null when none is held. */
-function keysOf(deps: StudioServerDeps): (accountId: string, provider: string, credentialRevision: number) => Promise<string | null> {
+export function keysOf(deps: Pick<StudioServerDeps, "db" | "vaultMaster" | "clock">): (accountId: string, provider: string, credentialRevision: number) => Promise<string | null> {
  const vault = studioVault(deps);
  return async (accountId, provider, credentialRevision) => {
   if (!isTextProvider(provider)) return null;

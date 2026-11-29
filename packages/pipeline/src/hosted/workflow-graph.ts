@@ -158,6 +158,24 @@ function humanPolicyMatches(review: HumanReviewBinding | undefined, stageId: str
   && review.rubricDigest === binding.rubricDigest && review.configDigest === binding.configDigest;
 }
 
+const PIPELINE_HUMAN_STAGES: Readonly<Record<"film" | "audio", Partial<Record<StationSlug, Readonly<Record<string, string>>>>>> = {
+ film: {
+  intent: { greenlight: "board", screening: "screening" },
+  produce: { still: "still", cut_lock: "cut" },
+  deliver: { package: "package" },
+ },
+ audio: {
+  intent: { greenlight: "plan", screening: "screening" },
+  produce: { cut_lock: "cut" },
+  deliver: { package: "package" },
+ },
+};
+
+function pipelineHumanStage(pipelineId: string, station: StationSlug, gate: string): string | undefined {
+ if (pipelineId !== "film" && pipelineId !== "audio") return undefined;
+ return PIPELINE_HUMAN_STAGES[pipelineId][station]?.[gate];
+}
+
 function gateView(input: WorkflowGraphInput, station: StationSlug, unitId: string, gate: string, binding: WorkflowBinding | undefined, runStatus: RunGateStatus | undefined): GateView {
  const unit = input.units.find((u) => u.station === station && u.unitId === unitId);
  const policy = input.policies.find((p) => p.station === station && p.unitKind === unit?.unitKind && p.gate === gate);
@@ -165,16 +183,12 @@ function gateView(input: WorkflowGraphInput, station: StationSlug, unitId: strin
   || policy.authorities.some((a) => !["instrument", "agent", "human"].includes(a))) {
   return { id: gate, status: "held", reason: "Gate authority policy unavailable or invalid" };
  }
- // These authority requirements are part of the film station contracts, not verdict metadata.
- const filmHumanStage = input.pipeline.id !== "film" ? undefined
-  : station === "intent" && gate === "greenlight" ? "board"
-   : station === "intent" && gate === "screening" ? "screening"
-    : station === "deliver" && gate === "package" ? "package"
-     : station === "produce" && gate === "still" ? "still"
-      : station === "produce" && gate === "cut_lock" ? "cut" : undefined;
- if (filmHumanStage && (!policy.authorities.includes("human") || policy.humanStageId !== filmHumanStage
+ // Human authority is fixed by the factory, not verdict metadata.
+ const humanStage = pipelineHumanStage(input.pipeline.id, station, gate);
+ if (humanStage && (!policy.authorities.includes("human") || policy.humanStageId !== humanStage
   || ((gate === "screening" || gate === "package" || gate === "still" || gate === "cut_lock") && !policy.authorities.includes("instrument")))) {
-  return { id: gate, status: "held", reason: "Film factory human or instrument authority policy is incomplete" };
+  const factory = input.pipeline.id === "film" ? "Film" : "Audio";
+  return { id: gate, status: "held", reason: `${factory} factory human or instrument authority policy is incomplete` };
  }
  if (!validBinding(binding)) {
   const waiting = unit?.waiting && Object.hasOwn(unit.waiting, gate) ? unit.waiting[gate] : undefined;
@@ -210,14 +224,15 @@ function gateView(input: WorkflowGraphInput, station: StationSlug, unitId: strin
    const context = input.humanAuthority;
    const reviews = context?.reviews.filter((r) => r.station === station && r.unitId === unitId && r.gate === gate) ?? [];
    const review = reviews.length === 1 ? reviews[0] : undefined;
-   if (!context || !review || !humanPolicyMatches(review.binding, policy.humanStageId, binding)
+   const humanBinding = unit?.authorityBindings?.[gate]?.human ?? binding;
+   if (!context || !review || !humanPolicyMatches(review.binding, policy.humanStageId, humanBinding)
     || !nonempty(context.production.id) || !Number.isSafeInteger(context.production.revision)
     || context.production.revision < 0 || review.productionId !== context.production.id
     || !Number.isSafeInteger(review.productionRevision) || review.productionRevision < 0
     || review.productionRevision > context.production.revision || review.binding.ownerId !== context.production.ownerId
     || !nonempty(review.reviewVersion) || review.reviewVersion !== review.currentReviewVersion
     || (context.production.humanReview?.stageId === policy.humanStageId
-     && (!humanPolicyMatches(context.production.humanReview, policy.humanStageId, binding)
+     && (!humanPolicyMatches(context.production.humanReview, policy.humanStageId, humanBinding)
       || context.production.humanReview.ownerId !== review.binding.ownerId
       || context.production.humanReview.policyVersion !== review.binding.policyVersion
       || context.production.humanReview.eligibleReviewers.length !== review.binding.eligibleReviewers.length

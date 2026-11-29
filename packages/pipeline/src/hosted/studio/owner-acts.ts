@@ -13,7 +13,7 @@
  * act record and the consumption, so the settlement, the record and the consumption commit together.
  */
 import { z } from "zod";
-import { recordIdSchema, type Principal } from "../../../../core/src/studio/common.ts";
+import { dateSchema, localIdSchema, recordIdSchema, type Principal } from "../../../../core/src/studio/common.ts";
 import { validateRightsRecord, type RightsRecord } from "../../../../core/src/studio/rights.ts";
 import { operationCapFor, type OperationCap } from "../../../../core/src/operation-class-settings.ts";
 import { OPERATION_CLASS_IDS, type OperationClass } from "../../../../core/src/operation-classes.ts";
@@ -36,8 +36,9 @@ import { isStudioState, STUDIO_ADMISSION } from "./kind.ts";
 import { isStudioChecks, isStudioLibrary, STUDIO_CHECKS_PRODUCTION_ID, STUDIO_LIBRARY_PRODUCTION_ID } from "./library.ts";
 import { ownerActChallengePath, ownerActConsumedPath, ownerActId, ownerActPath } from "./owner-act-paths.ts";
 import { STUDIO_CHALLENGE_LIFETIME_MS } from "./review.ts";
-import { readStudioRightsRecord, studioRightsHistoryPath, studioRightsPath } from "./rights-ledger.ts";
+import { prepareStudioRightsInTransaction, readStudioRightsRecord, StudioRightsHeld, studioRightsHistoryPath, studioRightsPath } from "./rights-ledger.ts";
 import type { StudioWriteLayer } from "./scope-store.ts";
+import { consentGrantChoicesCurrent, readConsentGrantChoices, type ConsentGrantChoices } from "./consent-grant.ts";
 import { readStudioSettlementHold, studioProviderFailureSnapshotDigest, unverifiedHoldOf, unverifiedWriteOffEvidence, verifyStudioProviderFailureInTransaction, type StudioProviderFailureSnapshot, type StudioSettlementHold, type UnverifiedHold } from "./settlement.ts";
 import { oxenWriteOffHeldBack, unverifiedWriteOffHold } from "./unverified-write-off.ts";
 import { markStudioOpenWork } from "./open-work-index.ts";
@@ -48,7 +49,7 @@ export const OWNER_ACT_FORMAT = "owner-act-v1" as const;
 /** The states a write-off settles from: submitted, with no settlement evidence (L54, 02 section 9.2). */
 const WRITE_OFF_STATES: readonly ProviderOperation["state"][] = ["dispatching", "acknowledged", "result_ready", "unknown"];
 
-export type StudioOwnerActRefusalCode = "not_found" | "not_owner" | "expired" | "consumed" | "moved" | "invalid_payload" | "verifier_refused" | "below_committed" | "too_many_runs";
+export type StudioOwnerActRefusalCode = "not_found" | "not_owner" | "expired" | "consumed" | "moved" | "invalid_payload" | "verifier_refused" | "below_committed" | "too_many_runs" | "rights_missing" | "rights_withdrawn";
 
 export class StudioOwnerActRefused extends Error {
  constructor(readonly code: StudioOwnerActRefusalCode, message: string) {
@@ -64,7 +65,12 @@ function refuse(code: StudioOwnerActRefusalCode, message: string): never {
 /** An asset-fee decision that is unavailable is a refusal, not an internal state conflict. */
 async function refusingAssetFee<T>(code: "invalid_payload" | "moved", prepare: () => Promise<T>): Promise<T> {
  try { return await prepare(); }
- catch (error) { if (error instanceof StateConflict) refuse(code, "the asset fee cannot take this decision"); throw error; }
+ catch (error) {
+  // A source licence withdrawn since the fee was quoted refuses the approval in the owner's own words.
+  if (error instanceof StudioRightsHeld) refuse(error.reason, error.detail);
+  if (error instanceof StateConflict) refuse(code, "the asset fee cannot take this decision");
+  throw error;
+ }
 }
 
 /** The breach a clear_breach names: settled operations whose amount exceeded their maximum, or the budget's own figures. */
@@ -89,7 +95,9 @@ export type OwnerAct =
  | { readonly kind: "write_off_many"; readonly operationIds: readonly string[]; readonly productionId?: string }
  | { readonly kind: "stop_waiting_change"; readonly productionId: string; readonly requestId: string; readonly acknowledgeLostAnswer: true }
  | { readonly kind: "clear_breach"; readonly target: BudgetTarget; readonly limitMicros: number; readonly evidence: OwnerBreachEvidence }
+ | { readonly kind: "set_checks_budget"; readonly limitMicros: number }
  | { readonly kind: "withdraw_rights_grant"; readonly layer: StudioWriteLayer; readonly recordId: string }
+ | { readonly kind: "grant_consent"; readonly productionId: string; readonly projectId: string; readonly subject: string; readonly evidence: string; readonly commercialUse: "allowed" | "prohibited"; readonly expires?: string }
  | { readonly kind: "approve_asset_fee" | "decline_asset_fee"; readonly actionId: string; readonly revision: number; readonly maximumMicros: number }
  | { readonly kind: "set_limit"; readonly targets: readonly OwnerLimitEntry[]; readonly studioOnly?: true }
  | ({ readonly kind: "set_limit" } & OwnerClassCap);
@@ -115,7 +123,13 @@ const actSchema = z.union([
  z.object({ kind: z.literal("write_off_many"), operationIds: z.array(nonEmpty).min(1).max(50), productionId: nonEmpty.optional() }).strict(),
  z.object({ kind: z.literal("stop_waiting_change"), productionId: budgetProductionId.refine((id) => Buffer.byteLength(id, "utf8") <= 500), requestId: recordIdSchema, acknowledgeLostAnswer: z.literal(true) }).strict(),
  z.object({ kind: z.literal("clear_breach"), target: budgetTargetSchema, limitMicros: money, evidence: evidenceSchema }).strict(),
+ z.object({ kind: z.literal("set_checks_budget"), limitMicros: money }).strict(),
  z.object({ kind: z.literal("withdraw_rights_grant"), layer: rightsLayerSchema, recordId: recordIdSchema }).strict(),
+ z.object({ kind: z.literal("grant_consent"), productionId: budgetProductionId, projectId: recordIdSchema, subject: localIdSchema,
+  evidence: z.string().trim().min(1).max(2000), commercialUse: z.enum(["allowed", "prohibited"]), expires: dateSchema.refine((value) => {
+   const at = Date.parse(value);
+   return Number.isFinite(at) && new Date(at).toISOString().slice(0, 10) === value;
+  }).optional() }).strict(),
  z.object({ kind: z.enum(["approve_asset_fee", "decline_asset_fee"]), actionId: nonEmpty, revision: z.number().int().positive().safe(), maximumMicros: z.number().int().positive().safe() }).strict(),
  z.object({ kind: z.literal("set_limit"), targets: z.array(z.union([z.object({ target: budgetTargetSchema, limitMicros: money }).strict(), z.object({ operationClass: operationClassSchema, maxOperationMicroUsd: z.number().int().safe().min(1) }).strict()])).min(1), studioOnly: z.literal(true).optional() }).strict(),
  z.object({ kind: z.literal("set_limit"), operationClass: operationClassSchema, maxOperationMicroUsd: z.number().int().safe().min(1) }).strict(),
@@ -175,6 +189,8 @@ export type OwnerBound =
  | { readonly kind: "stop_waiting_change"; readonly loss: StudioChangeLossBound; readonly maxClockSkewMs: number }
  | { readonly kind: "clear_breach"; readonly budget: OwnerBudgetState | null; readonly evidence: readonly (OwnerOperationState | null)[] }
  | { readonly kind: "withdraw_rights_grant"; readonly record: RightsRecord | null }
+ | { readonly kind: "grant_consent"; readonly choices: ConsentGrantChoices }
+ | { readonly kind: "set_checks_budget"; readonly budget: OwnerBudgetState | null; readonly productionExists: boolean }
  | { readonly kind: "asset_fee"; readonly identity: StudioAssetFee["identity"]; readonly revision: number; readonly quote: StudioAssetFee["quote"]; readonly approval: Pick<NonNullable<StudioAssetFee["approval"]>, "revision" | "maximumMicros" | "actId" | "atMs"> | null; readonly declined: StudioAssetFee["declined"] }
  | { readonly kind: "set_limit_entries"; readonly entries: readonly OwnerLimitBound[] }
  | { readonly kind: "set_limit_cap"; readonly revision: number; readonly cap: OperationCap };
@@ -280,7 +296,7 @@ async function unknownHeldBackInTransaction(tx: StateTransaction, accountId: str
  return parent === null || oxenWriteOffHeldBack(record, parent.updatedAtMs, nowMs);
 }
 
-async function readBound(tx: StateTransaction, accountId: string, act: OwnerAct, previous?: OwnerBound, snapshots: FailureSnapshots = new Map(), feeMemberships: FeeMemberships = new Map(), nowMs: number | null = null, maxClockSkewMs: number | null = null): Promise<OwnerBound> {
+async function readBound(tx: StateTransaction, accountId: string, act: OwnerAct, previous?: OwnerBound, snapshots: FailureSnapshots = new Map(), feeMemberships: FeeMemberships = new Map(), nowMs: number | null = null, maxClockSkewMs: number | null = null, preparedConsent?: ConsentGrantChoices): Promise<OwnerBound> {
  if (act.kind === "stop_waiting_change") {
   if (nowMs === null || maxClockSkewMs === null || !Number.isSafeInteger(maxClockSkewMs) || maxClockSkewMs < 0) refuse("invalid_payload", "the change send clock bound is unavailable");
   return { kind: "stop_waiting_change", loss: await readStudioChangeLossBound(tx, { accountId, productionId: act.productionId }, act.requestId, nowMs, maxClockSkewMs), maxClockSkewMs };
@@ -352,8 +368,16 @@ async function readBound(tx: StateTransaction, accountId: string, act: OwnerAct,
   if (act.evidence.kind === "settled_overrun") for (const id of act.evidence.operationIds) evidence.push(await readOperation(tx, accountId, id));
   return { kind: "clear_breach", budget: await readBudget(tx, accountId, act.target), evidence };
  }
+if (act.kind === "set_checks_budget") {
+ return { kind: "set_checks_budget", budget: await readBudget(tx, accountId, { kind: "production", productionId: STUDIO_CHECKS_PRODUCTION_ID }), productionExists: (await tx.get<Production>(hostedProductionPath(accountId, STUDIO_CHECKS_PRODUCTION_ID))) !== null };
+}
  if (act.kind === "withdraw_rights_grant") {
   return { kind: "withdraw_rights_grant", record: await readStudioRightsRecord(tx, accountId, act.layer, act.recordId) };
+ }
+ if (act.kind === "grant_consent") {
+  const choices = previous?.kind === "grant_consent" ? previous.choices : preparedConsent;
+  if (choices === undefined || !Object.hasOwn(choices, "audioPlanDigest") || !(await consentGrantChoicesCurrent(tx, choices))) refuse("moved", "the recording plan, guest or project changed");
+  return { kind: "grant_consent", choices };
  }
  if (act.kind === "approve_asset_fee" || act.kind === "decline_asset_fee") {
   const fee = await readStudioAssetFee(tx, accountId, act.actionId);
@@ -478,6 +502,12 @@ async function validateAct(act: OwnerAct, bound: OwnerBound): Promise<void> {
   if (bound.record.status === "withdrawn") refuse("moved", "the rights grant was already withdrawn");
   return;
  }
+ if (act.kind === "grant_consent" && bound.kind === "grant_consent") {
+  if (!bound.choices.active) refuse("moved", "the production is not active");
+  if (!bound.choices.places.some((place) => place.projectId === act.projectId)) refuse("invalid_payload", "the consent place is not in this production's project chain");
+  if (bound.choices.guests.filter((guest) => guest.personId === act.subject).length !== 1) refuse("invalid_payload", "the consent subject is not a uniquely identified speaker in the current recording plan");
+  return;
+ }
  if (act.kind === "clear_breach" && bound.kind === "clear_breach") {
   const budget = bound.budget;
   if (budget === null) refuse("invalid_payload", "the budget does not exist");
@@ -495,6 +525,10 @@ async function validateAct(act: OwnerAct, bound: OwnerBound): Promise<void> {
   }
   return;
  }
+if (act.kind === "set_checks_budget" && bound.kind === "set_checks_budget") {
+ const figures = bound.budget;
+ if (figures !== null && act.limitMicros < figures.spentMicros + figures.reservedMicros) refuse("below_committed", "the limit is below spent plus reserved");
+}
  if (act.kind === "set_limit" && "targets" in act && bound.kind === "set_limit_entries") {
   for (const [index, entry] of act.targets.entries()) {
    const current = bound.entries[index];
@@ -559,6 +593,20 @@ async function applyAct(db: StateDatabase, tx: StateTransaction, accountId: stri
   tx.set(studioRightsPath(accountId, act.layer, act.recordId), next.value);
   return { subject: jsonOf({ kind: "rights_grant", layer: act.layer, recordId: act.recordId }), after: jsonOf(next.value), evidence: jsonOf({}) };
  }
+ if (act.kind === "grant_consent") {
+  if (bound.kind !== "grant_consent" || actor.kind !== "person") mismatch();
+  const layer = { kind: "project" as const, projectId: act.projectId };
+  const declaration = { format: "studio-consent-declaration-v1", productionId: act.productionId, subject: act.subject, evidence: act.evidence };
+  const grant: RightsRecord = {
+   schemaVersion: 1, useId: `consent-${studioDigest({ challengeId }).slice(7, 39)}`, kind: "consent", subject: act.subject,
+   scope: "project", scopeId: act.projectId, evidenceDigest: studioDigest(declaration),
+   terms: { commercialUse: act.commercialUse, ...(act.expires === undefined ? {} : { expires: act.expires }) },
+   recordedBy: actor, recordedAt: new Date(at).toISOString(), status: "active", withdrawnAt: null, withdrawnBy: null, cites: null,
+  };
+  const write = await prepareStudioRightsInTransaction(tx, accountId, layer, grant);
+  write();
+  return { subject: jsonOf({ kind: "rights_grant", layer, recordId: grant.useId }), after: jsonOf(grant), evidence: jsonOf(declaration) };
+ }
  if (act.kind === "clear_breach") {
   if (bound.kind !== "clear_breach" || bound.budget === null) mismatch();
   await new BudgetRepository(db, accountId).clearBreachInTransaction(tx, act.target, { revision: bound.budget.revision, limitMicros: act.limitMicros });
@@ -568,6 +616,20 @@ async function applyAct(db: StateDatabase, tx: StateTransaction, accountId: stri
    evidence: jsonOf(act.evidence),
   };
  }
+if (act.kind === "set_checks_budget") {
+ if (bound.kind !== "set_checks_budget") mismatch();
+ const path = productionBudgetPath(accountId, STUDIO_CHECKS_PRODUCTION_ID);
+ if (!bound.productionExists) tx.create(hostedProductionPath(accountId, STUDIO_CHECKS_PRODUCTION_ID), jsonOf({ id: STUDIO_CHECKS_PRODUCTION_ID, revision: 0, status: "active", state: { format: "studio-checks-v1" }, updatedAtMs: at } satisfies Production));
+ // The ceiling the owner sets covers spent plus reserved (checked at prepare and again at commit), so it lifts the breach:
+ // the overrun itself stays in the operation ledger.
+ if (bound.budget === null) {
+  tx.create(path, jsonOf({ limitMicros: act.limitMicros, reservedMicros: 0, spentMicros: 0, breached: false, revision: 1 } satisfies Budget));
+  return { subject: jsonOf({ kind: "checks_budget" }), after: jsonOf({ revision: 1, limitMicros: act.limitMicros, breached: false }), evidence: jsonOf({}) };
+ }
+ const budget = bound.budget;
+ tx.set(path, jsonOf({ limitMicros: act.limitMicros, reservedMicros: budget.reservedMicros, spentMicros: budget.spentMicros, breached: false, revision: budget.revision + 1 } satisfies Budget));
+ return { subject: jsonOf({ kind: "checks_budget" }), after: jsonOf({ revision: budget.revision + 1, limitMicros: act.limitMicros, breached: false }), evidence: jsonOf({}) };
+}
  if ("targets" in act) {
   if (bound.kind !== "set_limit_entries") mismatch();
   // Every read comes before the first write: a cap entry's settings are read here, then the budgets and the cap write.
@@ -719,11 +781,12 @@ export async function prepareOwnerAct(db: StateDatabase, accountId: string, inpu
  if (!(await options.authority.isAccountOwner(accountId, input.actor))) refuse("not_owner", "the person does not own this account");
  const failures = await prepareFailureSnapshots(db, accountId, act, options);
  const feeMemberships = await prepareFeeMemberships(db, accountId, act);
+ const consent = act.kind === "grant_consent" ? await readConsentGrantChoices(db, { accountId, productionId: act.productionId }) : undefined;
  const failureDigests = Object.fromEntries([...failures].map(([id, snapshot]) => [id, studioProviderFailureSnapshotDigest(snapshot)]));
  return db.transaction(async (tx) => {
   const now = nowOf(options);
   await requireOwner(tx, options, accountId, input.actor);
-  const bound = await readBound(tx, accountId, act, undefined, failures, feeMemberships, now, options.maxClockSkewMs ?? null);
+  const bound = await readBound(tx, accountId, act, undefined, failures, feeMemberships, now, options.maxClockSkewMs ?? null, consent);
   await validateAct(act, bound);
   const challenge: OwnerActChallengeRecord = {
    format: OWNER_ACT_CHALLENGE_FORMAT,

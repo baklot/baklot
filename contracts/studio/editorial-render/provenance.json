@@ -5,7 +5,7 @@
       "class": "synthetic",
       "sources": [],
       "assumptions": [
-        "A completed cut render with a derived id."
+        "A completed cut render with a subject-bound version 2 identity."
       ],
       "dropped": [],
       "target": "#/$defs/render"
@@ -65,7 +65,7 @@
         "contracts/studio/editorial-render/valid-render.json#/workEpoch"
       ],
       "assumptions": [
-        "A render requested before any hold names no epoch."
+        "A legacy version 1 render requested before any hold names no epoch."
       ],
       "dropped": [],
       "target": "#/$defs/render"

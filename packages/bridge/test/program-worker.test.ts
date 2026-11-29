@@ -4,7 +4,7 @@ import { connect, type ClientHttp2Session } from "node:http2";
 import { once } from "node:events";
 import { existsSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { basename, join } from "node:path";
 import type { AddressInfo } from "node:net";
 import { fileURLToPath } from "node:url";
 import { renderProgram } from "../../assembly/src/program/index.ts";
@@ -222,7 +222,11 @@ describe("the local program runner", () => {
       const direct = await renderProgram(plan, { directory, fonts: fontFiles(), run: runner, ffmpegVersion: registry.byId.ffmpeg!.version });
       const { wallMs: _localWall, ...localOutcome } = local.outcome;
       const { wallMs: _directWall, ...directOutcome } = direct.outcome;
-      expect(localOutcome).toEqual(directOutcome);
+      // Each run uses its own private directory. Compare the probe's full template and the same output basename, not that directory.
+      const withoutWorkspace = (outcome: typeof localOutcome) => ({ ...outcome, measurements: outcome.measurements.map((measurement) =>
+        measurement.command === "l-edit-probe" ? { ...measurement, argv: measurement.argv.map((arg, index) =>
+          index === measurement.argv.length - 1 ? `<workspace>/${basename(arg)}` : arg) } : measurement) });
+      expect(withoutWorkspace(localOutcome)).toEqual(withoutWorkspace(directOutcome));
       expect(local.outcome).toMatchObject({ status: "ok", facts: { frames: 114, fps: FPS, width: W, height: H, videoCodec: "h264" } });
       expect(local.outputs.map(({ name, digest, bytes, mediaType }) => ({ name, digest, bytes, mediaType })))
         .toEqual(direct.files.map(({ name, digest, bytes, mediaType }) => ({ name, digest, bytes, mediaType })));

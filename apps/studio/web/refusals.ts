@@ -293,6 +293,12 @@ export const NOTE_REQUIRED = "Add a note first: say what should change.";
 /** What an invited member reads where a page or an action is the production owner's alone (`not_an_owner`). */
 export const NOT_AN_OWNER = "This is for the production's owner.";
 
+/** What a choice of loudness standard says when none of the listed standards was chosen (`invalid_standard`, L-EDIT 6.7). */
+export const CHOOSE_A_STANDARD = "Choose one of the standards.";
+
+/** What a write says while the studio holds the production's policy for a step (`policy_busy`). */
+export const POLICY_BUSY = "The studio is finishing a step on this production. Try again in a moment.";
+
 /** What a write refused for its CSRF token or its origin says: the page is read again before the write is sent again. */
 export const REQUEST_REFUSED = "The studio refused this request. Reload the page and try again.";
 
@@ -309,6 +315,10 @@ export function stageRefusal(error: unknown): string {
         return "That choice is not open for this shot any more. Reload and choose again.";
       case "model_not_eligible":
         return "That model cannot make this shot on your keys.";
+      case "price_unconfirmed":
+        return "This decision starts paid work with no price shown. The owner must confirm the price.";
+      case "price_changed":
+        return "The price changed since you opened this stage. Reload to see the new amount, then make the call again.";
       case "view_changed":
       case "binding_moved":
       case "version_superseded":
@@ -319,6 +329,8 @@ export function stageRefusal(error: unknown): string {
         return NOTE_REQUIRED;
       case "not_waiting":
         return "There is nothing to make a call on yet.";
+      case "not_open":
+        return "That step is not held now. Reload to see where it stands.";
       case "passkey_required":
         return "This call needs your passkey. Reload and make the call again.";
       case "not_a_decision":
@@ -332,7 +344,9 @@ export function stageRefusal(error: unknown): string {
       case "loudness_fixed":
         return "The mix has been made, so this standard stays.";
       case "invalid_standard":
-        return "Choose one of the standards.";
+        return CHOOSE_A_STANDARD;
+      case "policy_busy":
+        return POLICY_BUSY;
       case "not_author":
         return "Only the person who pinned this note can withdraw it.";
       case "already_answered":
@@ -371,7 +385,7 @@ export function invitationRefusal(error: unknown, email: string): string {
       case "screener_conflict":
         return "This person approves on this production, so they cannot also screen it.";
       case "policy_busy":
-        return "The studio is finishing a step on this production. Try again in a moment.";
+        return POLICY_BUSY;
       case "too_many_invitations":
         return "This production has reached its limit of 20 invitations.";
       case "invalid_email":
@@ -396,6 +410,7 @@ export function recordingRefusal(error: unknown): string {
         if (typeof error.body["line"] === "string" && error.body["line"] !== "") return error.body["line"];
         break;
       case "digest_mismatch": return "The file changed on the way. Send it again.";
+      case "payload_too_large":
       case "too_large": return "A recording can be at most 256 MB.";
       case "not_audio_file": return "The studio reads WAV, MP3, M4A and FLAC recordings.";
     }
@@ -407,6 +422,12 @@ export function recordingRefusal(error: unknown): string {
 export const FILES_FIRST = "Add the client's files first.";
 /** The one kind the studio makes from words and a file, said when another is chosen (`kind_not_made`). */
 export const KIND_NOT_MADE = "The studio can make characters and voices. It cannot make this kind yet.";
+/** The sentence for a picture added with no word on its rights (`rights_required`): the studio records the answer as the owner's source licence. */
+export const RIGHTS_FIRST = "Say what rights you have for this picture.";
+/** The sentence for a picture whose rights are declared without the word that they allow commercial editing and use (`rights_required`). */
+export const COMMERCIAL_FIRST = "Confirm that this licence allows commercial editing and use.";
+/** The sentence for a picture refused because its rights were withdrawn while it was being added (`rights_moved`). */
+export const RIGHTS_MOVED = "The rights for this picture changed while it was being added. Add it again and say what rights you have for it.";
 /** The picture types the library takes. */
 export const PICTURE_TYPES = "Add a PNG, JPEG or WebP picture.";
 /** The sentence for a name the studio cannot use (`invalid_name`). */
@@ -425,6 +446,10 @@ export function libraryFileRefusal(error: unknown): string {
       case "payload_too_large": return FILE_TOO_LARGE;
       case "invalid_name": return NAME_INVALID;
       case "invalid_file": return "This file could not be read. Add another.";
+      case "rights_required": return RIGHTS_FIRST;
+      case "rights_moved": return RIGHTS_MOVED;
+      case "invalid_body": return "The rights for this picture could not be read. Choose them again.";
+      case "holder_unavailable": return "This place is not available. Choose another.";
       case "library_unavailable": return "The library cannot take files right now. Try again.";
       case "csrf_refused":
       case "origin_refused": return REQUEST_REFUSED;
@@ -441,6 +466,7 @@ export function assetMakeRefusal(error: unknown): string {
       case "file_required": return FILES_FIRST;
       case "invalid_name": return NAME_INVALID;
       case "holder_unavailable": return HOLDER_UNAVAILABLE;
+      case "kind_not_here": return "This kind cannot be shared in that place. Choose another place, or another kind.";
       case "payload_too_large": return FILE_TOO_LARGE;
       case "name_taken": return "Something shared there already has this name.";
       case "busy": return "Something is already being made there. Try again once it is ready.";
@@ -458,10 +484,79 @@ export function feeRefusal(error: unknown): string {
   if (error instanceof ApiError) {
     switch (error.code) {
       case "moved": return "The quote changed. Reload to see the new one.";
+      case "rights_withdrawn": return "The source licence for this file was withdrawn. Productions that relied on it are held until each use is recorded under a new grant.";
+      case "rights_missing": return "The rights on record for this file do not cover this use. Add the picture again and say what rights you have for it.";
       case "not_found": return "This quote is not open any more. Reload to see where it stands.";
       case "csrf_refused":
       case "origin_refused": return REQUEST_REFUSED;
     }
   }
   return passkeyRefusal(error);
+}
+
+/** What a Checks page says when the examples moved on after it was read (409 `view_changed`); the page is read again under it. */
+export const CHECKS_CHANGED = "These examples changed after this page was read. Here they are as they are now.";
+
+/** What the Checks budget form says of an amount it cannot read; nothing is sent. */
+export const CHECKS_BUDGET_AMOUNT = "Enter the budget in dollars, with up to six decimal places.";
+
+/** What the Checks page says once the budget was set and the page read again under it. */
+export const CHECKS_BUDGET_SET = "Checks budget set.";
+
+/** A line the server put in a refusal's body (`line`, else `message`), or null. */
+function serverLine(error: ApiError): string | null {
+  for (const field of ["line", "message"]) {
+    const value = error.body[field];
+    if (typeof value === "string" && value.trim() !== "") return value.trim();
+  }
+  return null;
+}
+
+/**
+ * What a refused Checks run or call says (L-G 10, routes/checks.ts). A spend refusal of a judged read prints the line the
+ * admission sent with it; anything not the route's own is the passkey step's refusal.
+ */
+export function checksRefusal(error: unknown): string {
+  if (error instanceof ApiError) {
+    switch (error.code) {
+      case "view_changed": return CHECKS_CHANGED;
+      case "files_missing": return "Some example files are not stored yet. Add them, then run the check.";
+      case "run_not_met": return "Every example must come out as expected before you accept. Run the check again once they do.";
+      case "note_required": return NOTE_REQUIRED;
+      case "passkey_required": return "This call needs your passkey. Add one, then make the call.";
+      case "challenge_expired": return "That took too long. Make the call again.";
+      case "challenge_consumed": return "That call was already recorded.";
+      case "invalid_assertion": return "The passkey could not be verified. Try again.";
+      case "not_found": return "This check is not open to you.";
+      case "csrf_refused":
+      case "origin_refused": return REQUEST_REFUSED;
+    }
+    // A refused spend (the Checks budget unset or spent, or the read's admission: a key, a cap, a route) carries its own words in `line`.
+    const line = serverLine(error);
+    if (line !== null) return line;
+    switch (error.code) {
+      case "key_missing": return "No key is saved for this provider. Save one on Providers, then run the read.";
+      case "spend_refused":
+      case "budget_exceeded":
+      case "cap_missing": return "Your spending limits do not allow this read. Change them on Spending limits, then run it.";
+      case "rate_limited": return "Too many runs at once. Wait a moment and run it again.";
+      case "route_unavailable": return "The model for this read cannot be reached on your keys right now. Try again later.";
+    }
+  }
+  return passkeyRefusal(error);
+}
+
+/** What a refused example file says, after its name (PUT /api/studio/checks/files/sha256/:hex). */
+export function checkFileRefusal(error: unknown): string {
+  if (error instanceof ApiError) {
+    switch (error.code) {
+      case "not_named": return "No check names this file, so it was not stored.";
+      case "digest_mismatch": return "The file changed on the way. Pick the folder again.";
+      case "too_large":
+      case "payload_too_large": return "A file can be at most 256 MB.";
+      case "csrf_refused":
+      case "origin_refused": return REQUEST_REFUSED;
+    }
+  }
+  return UNREACHABLE;
 }
