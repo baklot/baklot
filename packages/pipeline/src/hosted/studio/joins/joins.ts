@@ -93,3 +93,16 @@ export function studioPassageLine(passage: ProductionPlanV3["passages"][number],
       : bridgeArmed ? "joined by generated bridges" : "joined by generated bridges, held";
   return `${passage.id}: ${passage.segments.join(", then ")}, ${construction}. ${passage.intent}`;
 }
+
+/**
+ * The join whose window holds a frame of the review source: a note pinned to that frame is a note on that join (L-IJ 3.2). A join is at the
+ * frame the next shot starts on, and its window is `window` frames either side. The nearest join wins when two windows overlap.
+ */
+export function joinAtFrame<T extends { readonly at: number }>(joins: readonly T[], frame: number, window: number): T | null {
+  let best: T | null = null;
+  for (const join of joins) {
+    const distance = Math.abs(frame - join.at);
+    if (distance <= window && (best === null || distance < Math.abs(frame - best.at))) best = join;
+  }
+  return best;
+}

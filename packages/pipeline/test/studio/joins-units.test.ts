@@ -6,7 +6,8 @@ import { StudioControllerRefused } from "../../src/hosted/studio/controller-core
 import { bridgeUnit, passageUnit, studioDigest, studioProduceRefs, type StudioBindingState } from "../../src/hosted/studio/contract.ts";
 import { liveResolveOutputs } from "../../src/hosted/studio/evaluation.ts";
 import { bridgeGenerationRequest, makeStudioBridge, STUDIO_BRIDGE_HELD_LINE } from "../../src/hosted/studio/joins/bridges.ts";
-import { studioJoinHow, studioJoinLine, studioJoinsOf, studioPassageLine } from "../../src/hosted/studio/joins/joins.ts";
+import { passageStillSource } from "../../src/hosted/studio/joins/passage-stills.ts";
+import { joinAtFrame, studioJoinHow, studioJoinLine, studioJoinsOf, studioPassageLine } from "../../src/hosted/studio/joins/joins.ts";
 import { readStudioPolicy } from "../../src/hosted/studio/production.ts";
 import { STUDIO_GATE_RELEASE } from "../../src/hosted/studio/release-data.ts";
 import { studioUnitOf } from "../../src/hosted/studio/contract.ts";
@@ -162,5 +163,28 @@ describe("the words of a join", () => {
     expect(studioJoinHow(intent, plan)).toBe("fade through black over 8 frames, sound starts 6 frames before the picture (SH01 has 0 frames to spare; this needs 8)");
     expect(studioJoinHow({ ...intent, document: { ...intent.document, method: "dissolve" as const, audioRelation: "l_cut" as const, effect: undefined } }, plan)).toBe("dissolve over 8 frames, sound carries 6 frames past the cut (SH01 has 0 frames to spare; this needs 8)");
     expect(studioJoinHow({ ...intent, document: { ...intent.document, method: "cut" as const, frames: 0, audioRelation: "none" as const, effect: undefined } }, plan)).toBe("cut");
+  });
+});
+
+describe("where a stitched segment's still comes from, and which join a frame belongs to", () => {
+  test("a later segment starts on the previous segment's accepted take, and waits while there is none", async () => {
+    const db = new MemoryStateDatabase();
+    await seedJoinsProduction(db);
+    const state = await loadStudioBindingState(db, ADDRESS, null);
+    expect(passageStillSource(state, "SH03")).toBeNull();
+    expect(passageStillSource(state, "SH01")).toBeNull();
+    expect(passageStillSource(state, "SH04")).toEqual({ unavailable: "SH03 has no accepted take for SH04 to start on" });
+    const take = { artifactId: "take/SH03/1", digest: studioDigest({ take: "SH03" }) };
+    const accepted = { ...state, qualified: new Map([["approved", new Map()], ["accepted", new Map([["shot/SH03", take]])], ["locked", new Map()]]) } as unknown as StudioBindingState;
+    expect(passageStillSource(accepted, "SH04")).toEqual({ kind: "previous_take", fromShotId: "SH03", take });
+  });
+
+  test("a note on a frame belongs to the nearest join whose window holds it, and to none outside every window", () => {
+    const joins = [{ at: 48, id: "a" }, { at: 96, id: "b" }, { at: 104, id: "c" }];
+    expect(joinAtFrame(joins, 50, 6)?.id).toBe("a");
+    expect(joinAtFrame(joins, 100, 6)?.id).toBe("b");
+    expect(joinAtFrame(joins, 101, 6)?.id).toBe("c");
+    expect(joinAtFrame(joins, 70, 6)).toBeNull();
+    expect(joinAtFrame([], 10, 6)).toBeNull();
   });
 });
