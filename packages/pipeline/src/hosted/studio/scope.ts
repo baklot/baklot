@@ -27,7 +27,7 @@ import { studioShownDocumentAllowed, studioShownDocuments } from "./shown-docume
 import {
   prepareStudioStageDocumentHold, readStudioHomeView, readStudioProductionFrame, readStudioStageView, studioDayMonth, studioNothingMade,
   type StageId, type StageLink, type StudioHomeView, type StudioLoudnessChoice, type StudioMediaRef, type StudioProductionFrameView,
-  type StudioStageCall, type StudioStageMade, type StudioMadeBy, type StudioStageNote, type StudioBlock, type StudioStageView, type StudioStageViewOptions,
+  type StudioStageCall, type StudioStageMade, type StudioMadeBy, type StudioStageNote, type StudioBlock, type StudioStageView, type StudioStageViewOptions, type StudioStageFile,
 } from "./stage-view.ts";
 import type { StudioReads } from "./views.ts";
 
@@ -138,7 +138,7 @@ export interface StudioMemberStageView {
   readonly inputs: Exclude<StudioStageView["inputs"], "every">;
   readonly feeds: readonly [];
   readonly cost: readonly [];
-  readonly files: readonly [];
+  readonly files: readonly StudioStageFile[];
   readonly next: StageLink | null;
   readonly viewDigest: string;
 }

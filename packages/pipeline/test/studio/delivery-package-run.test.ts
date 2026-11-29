@@ -301,8 +301,8 @@ test("package review refuses a newer package after a passing precheck", async ()
     await writeStudioArtifact(world.db, {
       ...ADDRESS, artifactId: "delivery-manifest", type: "delivery-manifest", baseRevision: manifest.revision.revision,
       content: { ...manifest.content, handoff: { ...handoff, name: "replacement.otioz" } },
-      author: { kind: "system", component: "master" }, origin: "transform", inputs: manifest.revision.inputs,
-      inputDigest: manifest.revision.inputDigest ?? undefined, summary: "Replace the handoff."
+      author: { kind: "system", component: "master" }, origin: "transform",
+      ...(manifest.revision.inputDigest ? { inputs: manifest.revision.inputs ?? [], inputDigest: manifest.revision.inputDigest } : {}), summary: "Replace the handoff."
     }, OPTIONS);
     const input = { release: world.release, eligibleReviewersByRole: {}, viewingDigests: [], workingDocumentsShown: [] };
     await expect(openStudioPackageReview(world.db, ADDRESS, input, OPTIONS)).rejects.toMatchObject({ name: "StudioControllerRefused" });
@@ -349,8 +349,8 @@ test("package review refuses when its checked binding moves during opening", asy
           await writeStudioArtifact(world.db, {
             ...ADDRESS, artifactId: "delivery-manifest", type: "delivery-manifest", baseRevision: manifest.revision.revision,
             content: { ...manifest.content as { [key: string]: Json }, handoff: { ...handoff, name: "checked-new.otioz" } },
-            author: { kind: "system", component: "master" }, origin: "transform", inputs: manifest.revision.inputs,
-            inputDigest: manifest.revision.inputDigest ?? undefined, summary: "Replace the handoff."
+            author: { kind: "system", component: "master" }, origin: "transform",
+            ...(manifest.revision.inputDigest ? { inputs: manifest.revision.inputs ?? [], inputDigest: manifest.revision.inputDigest } : {}), summary: "Replace the handoff."
           }, OPTIONS);
           await runGate(world.db, world.release, DELIVER_UNIT, "package", "instrument");
         }

@@ -233,7 +233,7 @@ describe("release authority against a ready production", () => {
   if (!manifest) throw new Error("package review did not bind its manifest");
   const copy = await studioReviewMediaFor(db, ADDRESS, "package", manifest.revision);
   if (!copy) throw new Error("package review copy is missing");
-  expect(review.version.viewingDigests).toEqual(studioViewingDigests(copy));
+  expect(review.version.viewingDigests).toEqual([...studioViewingDigests(copy)]);
   expect(review.version.viewingDigests.length).toBeGreaterThan(0);
   expect(review.version.workingDocumentsShown.some((item) => item.artifactId.startsWith("master-spec/"))).toBe(true);
   const result = await record(rt, prepared);
