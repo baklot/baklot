@@ -69,6 +69,8 @@ export const INSTRUMENT_MODULES: Readonly<Record<string, string>> = {
  "container-facts-ffprobe": `${INSTRUMENTS_DIR}/media/picture.ts`,
  "shot-inspection": `${INSTRUMENTS_DIR}/media/picture.ts`,
  "technique-starts-on-still": `${INSTRUMENTS_DIR}/media/picture.ts`,
+ "passage-join-instruments": `${INSTRUMENTS_DIR}/media/joins.ts`,
+ "bridge-continuity-composite": `${INSTRUMENTS_DIR}/media/joins.ts`,
  // W2-MEASURE sound slice: the six sound instruments share one host module.
  "narration-overlap": `${INSTRUMENTS_DIR}/media/sound.ts`,
  "audio-duration-transcript-continuity": `${INSTRUMENTS_DIR}/media/sound.ts`,
@@ -113,6 +115,8 @@ export const INSTRUMENT_WORKERS: Readonly<Record<string, InstrumentWorker>> = {
  "container-facts-ffprobe": PICTURE_WORKER,
  "shot-inspection": PICTURE_WORKER,
  "technique-starts-on-still": PICTURE_WORKER,
+ "passage-join-instruments": PICTURE_WORKER,
+ "bridge-continuity-composite": PICTURE_WORKER,
  "narration-overlap": SOUND_WORKER,
  "audio-duration-transcript-continuity": SOUND_WORKER,
  "score-duration-continuity": SOUND_WORKER,

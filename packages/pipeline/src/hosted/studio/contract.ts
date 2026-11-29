@@ -284,23 +284,58 @@ export function shotUnit(shotId: string): StudioUnitRef {
   return { kind: "shot", id: `${SHOT_UNIT_PREFIX}${shotId}`, params: { shotId } };
 }
 
-/** The unit a unit id names, or null for an id no studio unit carries. Passage and bridge units are not created in C3 or C4. */
+const PASSAGE_UNIT_PREFIX = "passage/";
+const BRIDGE_UNIT_PREFIX = "bridge/";
+
+/** The unit of one plan passage: `passage/<id>`, whose parameter is the passage id (L-IJ 3.3). Its segments are shot units. */
+export function passageUnit(id: string): StudioUnitRef {
+  return { kind: "passage", id: `${PASSAGE_UNIT_PREFIX}${id}`, params: { id } };
+}
+
+/** The unit of one generated bridge: `bridge/<from>~<to>`, parameters the two shot ids (L-IJ 3.3). */
+export function bridgeUnit(from: string, to: string): StudioUnitRef {
+  return { kind: "bridge", id: `${BRIDGE_UNIT_PREFIX}${from}~${to}`, params: { from, to } };
+}
+
+/** The unit a unit id names, or null for an id no studio unit carries. */
 export function studioUnitOf(unitId: string): StudioUnitRef | null {
   if (unitId === INTENT_UNIT.id) return INTENT_UNIT;
   if (unitId === AUDIO_UNIT.id) return AUDIO_UNIT;
   if (unitId === CUT_UNIT.id) return CUT_UNIT;
   if (unitId === DELIVER_UNIT.id) return DELIVER_UNIT;
   if (unitId.startsWith(SHOT_UNIT_PREFIX) && unitId.length > SHOT_UNIT_PREFIX.length) return shotUnit(unitId.slice(SHOT_UNIT_PREFIX.length));
+  if (unitId.startsWith(PASSAGE_UNIT_PREFIX) && unitId.length > PASSAGE_UNIT_PREFIX.length) return passageUnit(unitId.slice(PASSAGE_UNIT_PREFIX.length));
+  if (unitId.startsWith(BRIDGE_UNIT_PREFIX)) {
+    const [from, to, ...rest] = unitId.slice(BRIDGE_UNIT_PREFIX.length).split("~");
+    if (from !== undefined && to !== undefined && from !== "" && to !== "" && rest.length === 0) return bridgeUnit(from, to);
+  }
   return null;
 }
 
 /** The gates each produce and deliver unit kind carries. Checked against the graph's evidence nodes and the policy records. */
-export const STUDIO_UNIT_GATES: Readonly<Record<"shot" | "audio" | "cut" | "deliver", readonly EngineGate[]>> = {
+export const STUDIO_UNIT_GATES: Readonly<Record<"shot" | "audio" | "passage" | "bridge" | "cut" | "deliver", readonly EngineGate[]>> = {
   shot: ["still", "technical", "review"],
   audio: ["technical", "review"],
+  passage: ["technical", "review"],
+  bridge: ["bridge_continuity", "review"],
   cut: ["cut_lock", "assembly"],
   deliver: ["package"],
 };
+
+/**
+ * The produce units a plan holds, in order: `shot/<id>` for every plan shot, `passage/<id>` for every plan passage,
+ * `bridge/<from>~<to>` for every plan transition whose method is a generated bridge, then audio and cut (L-IJ 3.3).
+ * A passage or bridge that leaves the plan leaves the run, as a dropped shot does.
+ */
+export function studioProduceRefs(plan: ProductionPlanV3): StudioUnitRef[] {
+  return [
+    ...plan.shots.map((shot) => shotUnit(shot.id)),
+    ...plan.passages.map((passage) => passageUnit(passage.id)),
+    ...plan.transitions.filter((transition) => transition.method === "generated_bridge").map((transition) => bridgeUnit(transition.from, transition.to)),
+    AUDIO_UNIT,
+    CUT_UNIT,
+  ];
+}
 
 /** Takes one shot may generate under one take context: a first take and one repair. */
 export const STUDIO_VIDEO_ATTEMPT_BUDGET = 2;

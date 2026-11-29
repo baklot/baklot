@@ -20,6 +20,8 @@ export const CHECK_WORDS: Readonly<Record<string, { readonly name: string; reado
  "package-inspection": { name: "Checked the package", labels: { manifest: "Manifest", files: "Every file", sizes: "Sizes", spec: "As specified" } },
  "claim-integrity": { name: "Checked for banned claims", labels: { claims: "Banned claims" } },
  "text-integrity-titled-windows": { name: "Read with Tesseract, then a vision model", labels: { text: "Titles read cleanly" } },
+ "passage-join-instruments": { name: "Measured with ffmpeg at each join", labels: { continuity: "No visible cut", light: "Light holds", camera: "Camera holds" } },
+ "bridge-continuity-composite": { name: "Measured with ffmpeg at both joins", labels: { start: "Starts on the shot before", end: "Ends on the shot after", continuity_in: "No visible cut going in", continuity_out: "No visible cut coming out" } },
 };
 
 export function measurementReason(reason: string, values: Readonly<Record<string, string | number>>): string | null {
@@ -29,6 +31,8 @@ export function measurementReason(reason: string, values: Readonly<Record<string
   overlap: "Two lines overlap.", digest_mismatch: "A file does not match its recorded digest.",
   handle_deficit: "A clip needs more footage than its take has.", off_cue: "A caption is off its line.",
   sound_missing: "The take has no sound, but the plan requires it.", measurement_unavailable: "The measurement is not available.",
+  visible_cut: "There is a visible cut at the join.", light_jump: "The light jumps at the join.", camera_jump: "The camera jumps at the join.",
+  bridge_start_moved: "The bridge does not start on the shot before it.", bridge_end_moved: "The bridge does not end on the shot after it.",
   not_moving: "The picture barely moves; it reads as a still.", camera_shake: "The camera shakes.", // W2-MEASURE picture slice
   // W2-MEASURE sound slice.
   silent: "The sound is silent.", dropout: "The sound drops out partway through.", abrupt_cut: "The sound is cut off suddenly while it is loud.",

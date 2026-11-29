@@ -38,6 +38,7 @@ import { validateSynopsis } from "./synopsis.ts";
 import { validateTimeline } from "./timeline.ts";
 import { validateTitles } from "./titles.ts";
 import { validateTransition } from "./transition.ts";
+import { validateTransitionIntent } from "./transition-intent.ts";
 import { validateTreatment } from "./treatment.ts";
 import { validateVoiceDirection } from "./voice-direction.ts";
 import type { StudioValidationResult } from "../validation.ts";
@@ -84,6 +85,7 @@ const VALIDATORS: Readonly<Partial<Record<ArtifactType, StudioDocumentValidator>
   "direction-book": registered(validateDirectionBook),
   ident: registered(validateIdent),
   product: registered(validateProduct),
+  "transition-intent": registered(validateTransitionIntent),
   transition: registered((value) => {
     if (value !== null && typeof value === "object" && !Array.isArray(value) && Object.hasOwn(value, "audioOverlapFrames")) {
       return { valid: false, failures: [{ field: "value", reason: "Unrecognized key(s) in object: 'audioOverlapFrames'" }] };

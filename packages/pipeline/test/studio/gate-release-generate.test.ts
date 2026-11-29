@@ -57,7 +57,7 @@ const BASE: StudioGateRelease = buildGateRelease(BASE_INPUT);
 const RELEASE_SCHEMA = "contracts/studio/gate-release.schema.json";
 const BOARD_SOURCE = "packages/pipeline/src/hosted/studio/instruments/board-index.ts";
 const BOARD_MANIFEST = "manifests/studio-controls/board-index.json";
-const PICTURE = ["container-facts-ffprobe", "shot-inspection", "still-decode-dimensions", "still-forbidden-text", "still-plate-state", "technique-starts-on-still"]; // W2-MEASURE picture slice
+const PICTURE = ["bridge-continuity-composite", "container-facts-ffprobe", "passage-join-instruments", "shot-inspection", "still-decode-dimensions", "still-forbidden-text", "still-plate-state", "technique-starts-on-still"]; // W2-MEASURE picture slice
 const SOUND_INSTRUMENTS = ["audio-cohesion-rendered-mix", "audio-duration-transcript-continuity", "loudness-measured", "narration-overlap", "score-duration-continuity", "sound-duration-continuity"];
 const DELIVERY = ["archive-matches-request", "caption-timing-vs-narration-cues", "claim-integrity", "conformance-to-locked-edit", "edit-validity-buildtimeline", "package-inspection"];
 const IMPLEMENTED = ["animatic-currency", "animatic-render-otio", "authoring-checks", "board-index", "canon-guard", "intro-conformance", "intro-cut-conformance", "plan-preflight", "plan-preflight-new-checks", "voice-continuity", ...PICTURE, "series-inheritance-digest", "shared-inheritance-digest", ...SOUND_INSTRUMENTS, ...DELIVERY];
@@ -65,6 +65,7 @@ const IMPLEMENTED = ["animatic-currency", "animatic-render-otio", "authoring-che
 const MEDIA_SETS: Readonly<Record<string, readonly string[]>> = {
  "container-facts-ffprobe": ["cel_animation", "photoreal"], "shot-inspection": ["cel_animation", "photoreal"], "still-decode-dimensions": ["image"],
  "still-forbidden-text": [], "still-plate-state": [], "technique-starts-on-still": ["cel_animation", "photoreal"],
+ "passage-join-instruments": [], "bridge-continuity-composite": [],
  ...Object.fromEntries(SOUND_INSTRUMENTS.map((id) => [id, ["audio"]])),
  "archive-matches-request": ["document"], "package-inspection": ["document"],
 };
@@ -523,7 +524,7 @@ describe("the media control sets and the worker in the release (W2-MEASURE)", ()
  let closures: Readonly<Record<string, Record<string, string>>> | undefined;
  const closuresOf = (): Readonly<Record<string, Record<string, string>>> =>
   closures ??= Object.fromEntries(Object.entries(INSTRUMENT_MODULES).map(([id, module]) => [id, implementationClosure(id, module, readRepo)]));
- const picture = ["container-facts-ffprobe", "shot-inspection", "still-decode-dimensions", "technique-starts-on-still"];
+ const picture = ["bridge-continuity-composite", "container-facts-ffprobe", "passage-join-instruments", "shot-inspection", "still-decode-dimensions", "technique-starts-on-still"];
  const cases: readonly (readonly [string, readonly string[]])[] = [
   ["packages/bridge/inspection-worker/measure-picture-ops.ts", picture],
   ["packages/bridge/inspection-worker/measure-sound-ops.ts", SOUND_INSTRUMENTS],

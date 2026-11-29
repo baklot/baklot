@@ -13,6 +13,7 @@
 import type { ArtifactDigest, ShotId } from "../../core/src/domain.ts";
 import {
   buildTimeline,
+  TRANSITION_EFFECT_KINDS,
   type MeasuredNarrationCueInput,
   type ShotTimelineInput,
   type Timeline,
@@ -63,6 +64,7 @@ export interface EditTimelineTransition {
   readonly from: string;
   readonly to: string;
   readonly method: "cut" | "dissolve" | "effect";
+  readonly effect?: { readonly kind: string; readonly parameters: Readonly<Record<string, unknown>> } | undefined;
   readonly frames: number;
 }
 
@@ -308,9 +310,8 @@ function checkShotSequence(plan: EditPlan, placed: readonly string[], failures: 
 }
 
 /**
- * The timeline's transitions as assembly's specs, one per adjacent pair of items. Returns null when the transitions do
- * not describe the items, after recording why. An effect with an overlap is a dissolve (its overlap needs handles, as a
- * dissolve's does); an effect with no overlap is a cut.
+ * The timeline's transitions as assembly's specs, one per adjacent pair of items. A legacy effect without a kind
+ * retains the existing dissolve or cut behavior according to its overlap.
  */
 function transitionsFor(timeline: EditTimeline, failures: EditFailure[]): TransitionSpec[] | null {
   const ids = timeline.items.map((item) => (item.kind === "passage" ? item.passageId : item.shotId));
@@ -339,7 +340,18 @@ function transitionsFor(timeline: EditTimeline, failures: EditFailure[]): Transi
       consistent = false;
       continue;
     }
-    const kind = transition.method === "dissolve" || (transition.method === "effect" && transition.frames > 0) ? "dissolve" : "cut";
+    let kind: TransitionSpec["kind"] = transition.method === "effect"
+      ? transition.frames > 0 ? "dissolve" : "cut"
+      : transition.method;
+    if (transition.method === "effect" && transition.effect) {
+      const effectKind = TRANSITION_EFFECT_KINDS.find((candidate) => candidate === transition.effect?.kind);
+      if (!effectKind) {
+        failures.push({ kind: "transition_mismatch", index, message: `Transition ${index} has unknown effect ${transition.effect.kind}` });
+        consistent = false;
+        continue;
+      }
+      kind = effectKind;
+    }
     if ((kind === "cut") !== (transition.frames === 0)) {
       failures.push({
         kind: "transition_mismatch",

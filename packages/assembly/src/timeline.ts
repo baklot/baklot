@@ -66,13 +66,15 @@ export function measuredSecondsToFrames(seconds: number, fps: number): number {
   return Number(frames);
 }
 
-export type TransitionKind = "cut" | "dissolve";
+export const TRANSITION_EFFECT_KINDS = ["fade_black", "fade_white", "slide_left", "slide_right", "zoom_in"] as const;
+export const TRANSITION_KINDS = ["cut", "dissolve", ...TRANSITION_EFFECT_KINDS] as const;
+export type TransitionKind = (typeof TRANSITION_KINDS)[number];
 
 export interface TransitionSpec {
   readonly fromShotId: ShotId;
   readonly toShotId: ShotId;
   readonly kind: TransitionKind;
-  /** Number of frames for the transition. Must be 0 for cut, > 0 for dissolve. */
+  /** Number of frames for the transition. Must be 0 for a cut, positive for an overlap. */
   readonly frames: number;
 }
 
@@ -160,6 +162,8 @@ export interface TimelineShotPlacement {
   readonly outFrame: number;
   readonly incomingDissolveFrames: number;
   readonly outgoingDissolveFrames: number;
+  readonly incomingTransitionKind?: TransitionKind | undefined;
+  readonly outgoingTransitionKind?: TransitionKind | undefined;
   /** Resolved against this placement's trim: source frames and a definite gain. */
   readonly nativeSpeech?: (NativeSpeech & { readonly fromFrame: number; readonly toFrame: number; readonly volume: number }) | undefined;
 }
@@ -194,6 +198,11 @@ export type TimelineError =
       readonly actualFrames: number;
       readonly transitionIndex: number;
       readonly side: "incoming" | "outgoing";
+      readonly message: string;
+    }
+  | {
+      readonly kind: "invalid_transition";
+      readonly transitionIndex: number;
       readonly message: string;
     }
   | {
@@ -268,8 +277,14 @@ export function buildTimeline(options: BuildTimelineOptions): TimelineResult {
       spec = options.defaultTransition ?? { kind: "cut", frames: 0 };
     }
 
-    // Validate dissolve frames
-    if (spec.kind === "dissolve") {
+    if (!Number.isInteger(spec.frames) || (spec.kind === "cut" ? spec.frames !== 0 : spec.frames <= 0)) {
+      return {
+        ok: false,
+        error: { kind: "invalid_transition", transitionIndex: i, message: `Invalid ${spec.kind} duration: ${spec.frames} frames` },
+      };
+    }
+
+    if (spec.kind !== "cut") {
       const dissolveFrames = spec.frames;
 
       // Check outgoing shot's handleFrames
@@ -283,7 +298,7 @@ export function buildTimeline(options: BuildTimelineOptions): TimelineResult {
             actualFrames: fromShot.handleFrames,
             transitionIndex: i,
             side: "outgoing",
-            message: `Shot ${fromShot.id} has only ${fromShot.handleFrames} handle frames, but dissolve requires ${dissolveFrames} frames`,
+            message: `Shot ${fromShot.id} has only ${fromShot.handleFrames} handle frames, but ${spec.kind} requires ${dissolveFrames} frames`,
           },
         };
       }
@@ -299,7 +314,7 @@ export function buildTimeline(options: BuildTimelineOptions): TimelineResult {
             actualFrames: toShot.handleFrames,
             transitionIndex: i,
             side: "incoming",
-            message: `Shot ${toShot.id} has only ${toShot.handleFrames} handle frames, but dissolve requires ${dissolveFrames} frames`,
+            message: `Shot ${toShot.id} has only ${toShot.handleFrames} handle frames, but ${spec.kind} requires ${dissolveFrames} frames`,
           },
         };
       }
@@ -319,8 +334,8 @@ export function buildTimeline(options: BuildTimelineOptions): TimelineResult {
     const incomingT = i > 0 ? resolvedTransitions[i - 1] : null;
     const outgoingT = i < transitionCount ? resolvedTransitions[i] : null;
 
-    const incomingDissolve = incomingT && incomingT.kind === "dissolve" ? incomingT.frames : 0;
-    const outgoingDissolve = outgoingT && outgoingT.kind === "dissolve" ? outgoingT.frames : 0;
+    const incomingDissolve = incomingT && incomingT.kind !== "cut" ? incomingT.frames : 0;
+    const outgoingDissolve = outgoingT && outgoingT.kind !== "cut" ? outgoingT.frames : 0;
 
     const durationInFrames = shot.targetFrames;
     const timelineStartFrame = currentStartFrame;
@@ -339,6 +354,8 @@ export function buildTimeline(options: BuildTimelineOptions): TimelineResult {
         outFrame: durationInFrames,
         incomingDissolveFrames: incomingDissolve,
         outgoingDissolveFrames: outgoingDissolve,
+        ...(incomingDissolve && incomingT!.kind !== "dissolve" ? { incomingTransitionKind: incomingT!.kind } : {}),
+        ...(outgoingDissolve && outgoingT!.kind !== "dissolve" ? { outgoingTransitionKind: outgoingT!.kind } : {}),
         ...(shot.digest ? { digest: shot.digest } : {}),
       });
     } else {
@@ -369,12 +386,14 @@ export function buildTimeline(options: BuildTimelineOptions): TimelineResult {
       outFrame,
       incomingDissolveFrames: incomingDissolve,
       outgoingDissolveFrames: outgoingDissolve,
+      ...(incomingDissolve && incomingT!.kind !== "dissolve" ? { incomingTransitionKind: incomingT!.kind } : {}),
+      ...(outgoingDissolve && outgoingT!.kind !== "dissolve" ? { outgoingTransitionKind: outgoingT!.kind } : {}),
       ...(placedNativeSpeech ? { nativeSpeech: placedNativeSpeech } : {}),
     });
     }
 
     if (outgoingT) {
-      const dissolveOverlap = outgoingT.kind === "dissolve" ? outgoingT.frames : 0;
+      const dissolveOverlap = outgoingT.kind !== "cut" ? outgoingT.frames : 0;
       transitionPlacements.push({
         fromShotId: shot.id,
         toShotId: shots[i + 1]!.id,

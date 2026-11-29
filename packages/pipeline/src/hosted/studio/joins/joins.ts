@@ -1,0 +1,95 @@
+import type { ProductionPlanV3 } from "../../../../../core/src/production-plan-v3.ts";
+import { validateTransition, type Transition } from "../../../../../core/src/studio/documents/transition.ts";
+import { validateTransitionIntent, type TransitionIntent } from "../../../../../core/src/studio/documents/transition-intent.ts";
+import type { StudioArtifactSnapshot } from "../contract.ts";
+
+/**
+ * The joins of a production (L-IJ 3.1): the hand-over between each two neighbouring shots, as the editor's working intent or the
+ * contract transition (a match or a generated bridge) says. A pair inside a passage has no join of its own: the passage says how its
+ * segments meet. A contract transition wins over a working intent on the same pair, and the intent is listed as replaced.
+ */
+export type StudioJoin =
+  | { readonly kind: "intent"; readonly from: string; readonly to: string; readonly document: TransitionIntent }
+  | { readonly kind: "contract"; readonly from: string; readonly to: string; readonly document: Transition };
+
+export type StudioJoinList = {
+  readonly joins: readonly StudioJoin[];
+  /** Working intents a contract transition on the same pair replaced. */
+  readonly replaced: readonly TransitionIntent[];
+};
+
+const EFFECT_WORDS: Readonly<Record<string, string>> = {
+  fade_black: "fade through black", fade_white: "fade through white", slide_left: "slide to the left",
+  slide_right: "slide to the right", zoom_in: "zoom in",
+};
+const CORRESPONDENCE_WORDS: Readonly<Record<string, string>> = { graphic: "shape", action: "action", gaze: "look", motion: "movement" };
+
+/** The shot pairs inside a passage: its segments are adjacent in the plan's shot order. */
+function insidePassage(plan: ProductionPlanV3, from: string, to: string): boolean {
+  return plan.passages.some((passage) => passage.segments.some((segment, index) => segment === from && passage.segments[index + 1] === to));
+}
+
+/** Every join of the plan in plan order. A pair with neither an intent nor a transition has no join yet and is not listed. */
+export function studioJoinsOf(plan: ProductionPlanV3, artifacts: ReadonlyMap<string, StudioArtifactSnapshot>): StudioJoinList {
+  const joins: StudioJoin[] = [];
+  const replaced: TransitionIntent[] = [];
+  for (let index = 0; index + 1 < plan.shots.length; index++) {
+    const from = plan.shots[index]!.id;
+    const to = plan.shots[index + 1]!.id;
+    if (insidePassage(plan, from, to)) continue;
+    const id = `${from}~${to}`;
+    const contract = plan.transitions.find((transition) => transition.id === id);
+    const intent = validateTransitionIntent(artifacts.get(`transition-intent/${id}`)?.content);
+    if (contract !== undefined) {
+      const checked = validateTransition(contract);
+      if (checked.valid) joins.push({ kind: "contract", from, to, document: checked.value });
+      if (intent.valid) replaced.push(intent.value);
+    } else if (intent.valid) {
+      joins.push({ kind: "intent", from, to, document: intent.value });
+    }
+  }
+  return { joins, replaced };
+}
+
+/** How a join hands over, in words (3.1): the method, the frames, the sound across it, and each neighbour that has too little footage to spare. */
+export function studioJoinHow(join: StudioJoin, plan: ProductionPlanV3, bridgeArmed = false): string {
+  const document = join.document;
+  let how: string;
+  if (document.method === "cut") how = "cut";
+  else if (document.method === "dissolve") how = `dissolve over ${document.frames} frames`;
+  else if (document.method === "effect") {
+    const kind = "effect" in document && document.effect !== undefined ? document.effect.kind : "";
+    how = `${EFFECT_WORDS[kind] ?? kind} over ${document.frames} frames`;
+  } else if (document.method === "match") {
+    const correspondence = "correspondence" in document && document.correspondence !== undefined ? document.correspondence : "graphic";
+    how = `match cut on the ${CORRESPONDENCE_WORDS[correspondence] ?? correspondence}`;
+  } else how = `generated bridge over ${document.frames} frames${bridgeArmed ? "" : ", held"}`;
+  if (document.audioRelation === "j_cut") how += `, sound starts ${document.audioOverlapFrames ?? 0} frames before the picture`;
+  if (document.audioRelation === "l_cut") how += `, sound carries ${document.audioOverlapFrames ?? 0} frames past the cut`;
+  if (document.audioRelation === "continuous_bed") how += ", the music runs under it";
+  if (document.method !== "cut" && document.frames > 0) {
+    for (const shotId of [join.from, join.to]) {
+      const handle = plan.shots.find((shot) => shot.id === shotId)?.handleFrames ?? 0;
+      if (handle < document.frames) how += ` (${shotId} has ${handle} frames to spare; this needs ${document.frames})`;
+    }
+  }
+  return how;
+}
+
+/** The player's label for a join: `{from} to {to}: {how}` without the reason. */
+export function studioPlanJoinLabel(join: StudioJoin, plan: ProductionPlanV3, bridgeArmed = false): string {
+  return `${join.from} to ${join.to}: ${studioJoinHow(join, plan, bridgeArmed)}`;
+}
+
+/** The list line for a join: `{from} to {to}: {how}. {intent}` (3.1). */
+export function studioJoinLine(join: StudioJoin, plan: ProductionPlanV3, bridgeArmed = false): string {
+  return `${studioPlanJoinLabel(join, plan, bridgeArmed)}. ${join.document.intent}`;
+}
+
+/** The line for a passage: `{id}: {segments joined with ", then "}, {construction}. {intent}` (3.1). */
+export function studioPassageLine(passage: ProductionPlanV3["passages"][number], bridgeArmed = false): string {
+  const construction = passage.construction === "whole" ? "one take"
+    : passage.construction === "stitched" ? "made shot by shot, each starting on the last frame of the one before"
+      : bridgeArmed ? "joined by generated bridges" : "joined by generated bridges, held";
+  return `${passage.id}: ${passage.segments.join(", then ")}, ${construction}. ${passage.intent}`;
+}

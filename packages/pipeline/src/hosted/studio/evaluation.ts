@@ -17,6 +17,8 @@ import {
  AUDIO_UNIT,
  CUT_UNIT,
  UNIT_KIND_STATION,
+ shotUnit,
+ bridgeUnit,
  studioDigest,
  studioUnitOf,
  type StudioBindingState,
@@ -253,6 +255,32 @@ function waitsOf(ref: StudioUnitRef, unavailable: Readonly<Record<string, readon
 /** The audio media a unit resolves to (03 section 1.2): the voice, score and sound artifacts of the production. */
 const AUDIO_MEDIA_TYPES: readonly string[] = ["voice-take", "score-take", "sound"];
 
+/** The shot ids a passage unit joins, in order: the compiled plan's passage, else the passage document's own segments. Null when neither names it. */
+function passageSegments(state: StudioBindingState, unit: StudioUnitRef): readonly string[] | null {
+ const id = unit.params["id"];
+ if (id === undefined) return null;
+ if (state.plan.ok) {
+  const planned = state.plan.plan.passages.find((passage) => passage.id === id);
+  if (planned !== undefined) return planned.segments;
+ }
+ const content = state.artifacts.get(unit.id)?.content;
+ const segments = typeof content === "object" && content !== null && !Array.isArray(content) ? content["segments"] : undefined;
+ return Array.isArray(segments) && segments.every((item) => typeof item === "string") ? segments as string[] : null;
+}
+
+/**
+ * What a passage or bridge unit waits for (L-IJ 3.3): a passage on the shot unit of each segment, and on the bridge unit of each
+ * join of a bridged passage; a bridge on the shot units either side of it. Every other unit depends on nothing here.
+ */
+function joinDependencies(ref: StudioUnitRef, state: StudioBindingState): string[] {
+ if (ref.kind === "bridge") return [shotUnit(ref.params["from"] ?? "").id, shotUnit(ref.params["to"] ?? "").id];
+ if (ref.kind !== "passage") return [];
+ const segments = passageSegments(state, ref) ?? [];
+ const planned = state.plan.ok ? state.plan.plan.passages.find((passage) => passage.id === ref.params["id"]) : undefined;
+ const bridges = planned?.construction === "bridged" ? segments.slice(1).map((to, index) => bridgeUnit(segments[index]!, to).id) : [];
+ return [...segments.map((shotId) => shotUnit(shotId).id), ...bridges];
+}
+
 /**
  * The outputs a unit resolves to under the live state (L35): the plan, board and animatic digests for intent, the accepted
  * take for a shot, the current edit decision for cut, and the sorted audio media for audio. Null when an input does not
@@ -267,6 +295,24 @@ export function liveResolveOutputs(unit: StudioUnitRef, state: StudioBindingStat
   case "shot":
   case "cut": {
    const entry = state.qualified?.get(unit.kind === "shot" ? "accepted" : "locked")?.get(unit.id);
+   return entry !== undefined && "digest" in entry ? [entry.digest] : null;
+  }
+  case "passage": {
+   // The passage document's revision and the accepted take of each segment in segment order; null until every segment has one (L-IJ 3.3).
+   const passage = state.artifacts.get(unit.id);
+   const segments = passageSegments(state, unit);
+   if (passage === undefined || segments === null) return null;
+   const takes: { readonly artifactId: string; readonly digest: string }[] = [];
+   for (const shotId of segments) {
+    const entry = state.qualified?.get("accepted")?.get(shotUnit(shotId).id);
+    if (entry === undefined || !("digest" in entry)) return null;
+    takes.push({ artifactId: entry.artifactId, digest: entry.digest });
+   }
+   return [studioDigest({ passage: { artifactId: passage.artifactId, revision: passage.revision, digest: passage.digest }, takes })];
+  }
+  case "bridge": {
+   // The bridge's accepted take. No qualifier resolves one while the bridge check is unarmed, so a bridge never resolves in this build.
+   const entry = state.qualified?.get("accepted")?.get(unit.id);
    return entry !== undefined && "digest" in entry ? [entry.digest] : null;
   }
   case "audio": {
@@ -298,7 +344,7 @@ type CutHolds = Readonly<Record<string, string>>;
 
 function workflowUnits(run: BacklotRunState, state: StudioBindingState, stale: ReadonlyMap<string, string>, holds: CutHolds, input: EvaluateStudioInput): { units: WorkflowUnitInput[]; evaluations: StudioUnitEvaluation[] } {
  const refs = unitRefsOf(run);
- const cutDependencies = refs.filter((ref) => ref.kind === "shot" || ref.id === AUDIO_UNIT.id).map((ref) => ref.id);
+ const cutDependencies = refs.filter((ref) => ref.kind === "shot" || ref.kind === "passage" || ref.kind === "bridge" || ref.id === AUDIO_UNIT.id).map((ref) => ref.id);
  const units: WorkflowUnitInput[] = [];
  const evaluations: StudioUnitEvaluation[] = [];
  for (const ref of refs) {
@@ -358,7 +404,7 @@ function workflowUnits(run: BacklotRunState, state: StudioBindingState, stale: R
   units.push({
    station: UNIT_KIND_STATION[ref.kind],
    unitId: ref.id,
-   dependsOn: ref.kind === CUT_UNIT.kind ? cutDependencies : [],
+   dependsOn: ref.kind === CUT_UNIT.kind ? cutDependencies : joinDependencies(ref, state),
    bindings,
    authorityBindings,
    instrumentBindings,
@@ -486,7 +532,7 @@ function unitStatusIn(view: WorkflowGraphView, unitId: string): WorkflowStatus {
  */
 function cutHoldOf(run: BacklotRunState, view: WorkflowGraphView): string | undefined {
  const pending = unitRefsOf(run)
-  .filter((ref) => ref.kind === "shot" || ref.id === AUDIO_UNIT.id)
+  .filter((ref) => ref.kind === "shot" || ref.kind === "passage" || ref.kind === "bridge" || ref.id === AUDIO_UNIT.id)
   .flatMap((ref) => {
    const status = unitStatusIn(view, ref.id);
    return status === "passed" ? [] : [`${ref.id} is ${status}`];

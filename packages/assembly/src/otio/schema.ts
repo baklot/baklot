@@ -1,5 +1,6 @@
 import type { ArtifactDigest, ShotId } from "../../../core/src/domain.ts";
 import type { NativeSpeech } from "../../../core/src/speech.ts";
+import type { TransitionKind } from "../timeline.ts";
 import type {
   AssemblyBedPlacement,
   AssemblyEffectPlacement,
@@ -230,6 +231,8 @@ export type ResolvedAssemblyShot =
   readonly durationInFrames: number;
   readonly incomingDissolveFrames?: number | undefined;
   readonly outgoingDissolveFrames?: number | undefined;
+  readonly incomingTransitionKind?: TransitionKind | undefined;
+  readonly outgoingTransitionKind?: TransitionKind | undefined;
   readonly nativeSpeech?: (NativeSpeech & {
     readonly fromFrame: number;
     readonly toFrame: number;
@@ -251,6 +254,8 @@ export type ResolvedAssemblyShot =
     readonly durationInFrames: number;
     readonly incomingDissolveFrames?: number | undefined;
     readonly outgoingDissolveFrames?: number | undefined;
+    readonly incomingTransitionKind?: TransitionKind | undefined;
+    readonly outgoingTransitionKind?: TransitionKind | undefined;
   };
 
 export interface ResolvedAssemblyNarration {
