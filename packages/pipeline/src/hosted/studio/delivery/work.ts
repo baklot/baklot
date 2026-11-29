@@ -23,6 +23,7 @@ export type StudioDeliveryAct =
 export class StudioDeliverySuperseded extends Error { constructor() { super("delivery inputs moved"); this.name = "StudioDeliverySuperseded"; } }
 export class StudioDeliveryClaimLost extends Error { constructor() { super("delivery claim lost"); this.name = "StudioDeliveryClaimLost"; } }
 export interface StudioDeliveryLease {
+  readonly epoch: string | null;
   renew(): Promise<void>;
   assertHeld(reader?: Pick<StateTransaction, "get">): Promise<void>;
 }
@@ -88,12 +89,12 @@ function actId(act: StudioDeliveryAct): string {
     case "state": return act.cause;
   }
 }
-export async function advanceStudioDeliveryWork(rt: StudioRuntime, address: StudioAddress, act: StudioDeliveryAct, options: { readonly expectedEpoch?: string | null } = {}): Promise<readonly string[]> {
+export async function advanceStudioDeliveryWork(rt: StudioRuntime, address: StudioAddress, act: StudioDeliveryAct, options: { readonly expectedEpoch?: string | null; readonly starts?: { readonly masters: typeof studioMastersStart; readonly package: typeof studioPackageStart } } = {}): Promise<readonly string[]> {
   if (act.kind === "request" || (act.kind === "again" && act.stageId === "archive")) throw new Error("delivery export is not built here");
   const production = await rt.db.get<Production>(hostedProductionPath(address.accountId, address.productionId));
   if (!production || isImportedState(production.state) || !isStudioState(production.state)) return [];
   await assertStudioWorkActive(rt.db, address, options.expectedEpoch);
-  const candidates = await Promise.all([studioMastersStart(rt, address), studioPackageStart(rt, address)]);
+  const candidates = await Promise.all([(options.starts?.masters ?? studioMastersStart)(rt, address), (options.starts?.package ?? studioPackageStart)(rt, address)]);
   const queued: string[] = [];
   for (const [index, kind] of (["masters", "package"] as const).entries()) {
     const candidate = candidates[index];
@@ -141,7 +142,7 @@ export async function advanceStudioDeliveryWork(rt: StudioRuntime, address: Stud
   }
   return queued;
 }
-export async function runStudioDeliveryWork(rt: StudioRuntime, address: StudioAddress, workId: string, options: { readonly runner: string }): Promise<DeliveryWork> {
+export async function runStudioDeliveryWork(rt: StudioRuntime, address: StudioAddress, workId: string, options: { readonly runner: string; readonly execute?: { readonly masters: typeof runStudioMastersWork; readonly package: typeof runStudioPackageWork } }): Promise<DeliveryWork> {
   const now = () => (rt.clock ?? Date.now)();
   const claimId = randomUUID();
   let epoch: string | null = null;
@@ -163,6 +164,7 @@ export async function runStudioDeliveryWork(rt: StudioRuntime, address: StudioAd
     if (!current || current.state !== "running" || current.lease?.claimId !== claimId || Date.parse(current.lease.until) <= now()) throw new StudioDeliveryClaimLost();
   };
   const lease: StudioDeliveryLease = {
+    epoch,
     assertHeld,
     renew: async () => { await rt.db.transaction(async (tx) => { await assertHeld(tx); const current = (await readRecord(tx, address, workId))!; const stamp = now(); tx.set(recordPath(address, workId), checked({ ...current, lease: { ...current.lease!, until: new Date(stamp + LEASE_MS).toISOString() }, updatedAt: new Date(stamp).toISOString() })); }); },
   };
@@ -172,7 +174,7 @@ export async function runStudioDeliveryWork(rt: StudioRuntime, address: StudioAd
   let renewalError: unknown = null;
   const timer = setInterval(() => { lease.renew().catch((error: unknown) => { renewalError = error; }); }, LEASE_MS / 3);
   try {
-    outputs = initial.record.kind === "masters" ? await runStudioMastersWork(rt, address, initial.record, lease) : await runStudioPackageWork(rt, address, initial.record, lease);
+    outputs = initial.record.kind === "masters" ? await (options.execute?.masters ?? runStudioMastersWork)(rt, address, initial.record, lease) : await (options.execute?.package ?? runStudioPackageWork)(rt, address, initial.record, lease);
     if (renewalError !== null) throw renewalError;
   } catch (error) {
     if (error instanceof StudioDeliveryClaimLost || error instanceof StudioWorkStopped) throw error;

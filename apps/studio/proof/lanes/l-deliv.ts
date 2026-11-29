@@ -4,7 +4,7 @@ import { readStudioRelease } from "../../../../packages/pipeline/src/hosted/stud
 import { writeImportedProduction } from "../../../../packages/pipeline/src/hosted/studio/imported.ts";
 import { hostedProductionPath } from "../../../../packages/pipeline/src/hosted/production-state.ts";
 import { readStudioStageView } from "../../../../packages/pipeline/src/hosted/studio/stage-view.ts";
-import { studioSharedFreezePath } from "../../../../packages/pipeline/src/hosted/studio/shared-freeze.ts";
+import { studioSharedFreezePath } from "../../../../packages/pipeline/src/hosted/studio/shared-freeze-path.ts";
 import { ensureStudioSpeakerVoiceUse } from "../../../../packages/pipeline/src/hosted/studio/production-rights.ts";
 import { recordStudioRights, studioRightsHistoryPath, studioRightsPath } from "../../../../packages/pipeline/src/hosted/studio/rights-ledger.ts";
 import type { RightsRecord } from "../../../../packages/core/src/studio/rights.ts";

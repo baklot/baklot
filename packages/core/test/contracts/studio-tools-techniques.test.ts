@@ -65,7 +65,7 @@ function evidenceMatches(tool: StudioTool): boolean {
 describe("studio tool and technique records", () => {
   const tools = readdirSync(repoPath("contracts/studio/tools")).filter((n) => n.endsWith(".json")).sort().map((name) => readTool(name.slice(0, -5)));
   test("every tool agrees with its committed version and licence evidence", () => {
-    for (const tool of tools) expect(evidenceMatches(tool)).toBe(true);
+    for (const tool of tools) expect(evidenceMatches(tool), tool.id).toBe(true);
   });
   test("version, licence, and source digest disagreements are rejected", () => {
     const tool = readTool("ffmpeg");

@@ -1,4 +1,4 @@
-import type { MasterRequest, MasterOutcome } from "../../../../bridge/src/inspection/master.ts";
+import type { MasterRequest, MasterOutcome } from "../../../../bridge/src/inspection/master-contract.ts";
 import type { StudioMediaOwner, StudioStoredMedia } from "./media-ports.ts";
 import type { ArtifactStore } from "../../../../core/src/ports.ts";
 

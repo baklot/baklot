@@ -1,5 +1,5 @@
 import type { MasterSpec } from "../../../../../core/src/studio/documents/master-spec.ts";
-import type { MasterOutcome } from "../../../../../bridge/src/inspection/master.ts";
+import type { MasterOutcome } from "../../../../../bridge/src/inspection/master-contract.ts";
 import { StudioDeliveryFailure } from "./failure.ts";
 
 /** Checks the source and measured output independently of the worker's own checks. */

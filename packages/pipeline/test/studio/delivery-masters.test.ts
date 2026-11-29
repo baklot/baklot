@@ -4,7 +4,7 @@ import { studioDeliverySlug, studioExportFilename, studioHandoffFilename, studio
 import { StudioDeliveryFailure } from "../../src/hosted/studio/delivery/failure.ts";
 import type { Script } from "../../../core/src/studio/documents/script.ts";
 import type { PictureMasterSpec } from "../../../core/src/studio/documents/master-spec.ts";
-import type { MasterOutcome } from "../../../bridge/src/inspection/master.ts";
+import type { MasterOutcome } from "../../../bridge/src/inspection/master-contract.ts";
 import type { ArtifactDigest } from "../../../core/src/domain.ts";
 import type { DeliveryFailureCode } from "../../../core/src/studio/delivery-work.ts";
 import { assertStudioMasterOutcome } from "../../src/hosted/studio/delivery/master-check.ts";

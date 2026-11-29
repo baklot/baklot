@@ -22,7 +22,7 @@ import { validateReviewSource } from "../../../core/src/studio/review-media.ts";
 import { validateScript } from "../../../core/src/studio/documents/script.ts";
 import { readStudioArtifact } from "../../src/hosted/studio/artifact-store.ts";
 
-const lease: StudioDeliveryLease = { renew: async () => {}, assertHeld: async () => {} };
+const lease: StudioDeliveryLease = { epoch: null, renew: async () => {}, assertHeld: async () => {} };
 const scoped = (run: () => Promise<void>) => withArtifactScope({ untilMs: Date.now() + 300_000 }, run);
 
 /**

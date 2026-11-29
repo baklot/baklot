@@ -120,6 +120,8 @@ describe("which stages a write touches", () => {
     }
     expect(STUDIO_LIVE_FAMILIES.policy).toMatchObject({ scope: "all", kind: "team" });
     expect(registry.split('"policy"').length - 1).toBe(1);
+    expect(STUDIO_LIVE_FAMILIES.deliveryWork).toMatchObject({ scope: "owner", kind: "work" });
+    expect(studioLiveTouchOf(`${production}/deliveryWork/head`)).toEqual({ production: address, stages: "owner", kind: "work" });
   });
 
   test("the production's internal bookkeeping touches nothing, but the pause that a page shows is work", () => {

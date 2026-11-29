@@ -3,7 +3,7 @@ import "../../src/hosted/studio/stages/index.ts";
 import { buildStudioBindingState } from "../../src/hosted/studio/binding-state.ts";
 import { DELIVER_UNIT, studioDigest, studioReviewConsumedPath, studioReviewChallengePath } from "../../src/hosted/studio/contract.ts";
 import { studioDecisionBinding, studioGateBinding } from "../../src/hosted/studio/graph.ts";
-import { HUMAN_CURRENCY_KEYS } from "../../src/hosted/studio/review.ts";
+import { HUMAN_CURRENCY_KEYS } from "../../src/hosted/studio/human-currency.ts";
 import { releaseDecision, studioReleaseReadiness } from "../../src/hosted/studio/delivery/release.ts";
 import { ensureStudioTitle } from "../../src/hosted/studio/commission.ts";
 import { studioRuntime } from "./fixtures/l-prod-world.ts";

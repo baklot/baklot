@@ -12,7 +12,8 @@ import { effectiveStudioArtifacts, loadStudioLayers, readStudioEffectiveDocument
 import { readStudioLayerArtifact, studioLayerArtifactIndexPath as sharedLayerIndexPath, studioLayerArtifactPointerPath as sharedLayerPointerPath, studioLayerStateScope as sharedLayerScope } from "../../src/hosted/studio/scope-store.ts";
 import { STUDIO_ARTIFACT_INDEX_FORMAT, STUDIO_REVIEW_HEAD_FORMAT, STUDIO_REVIEW_VERSION_STATE_FORMAT } from "../../src/hosted/studio/kind.ts";
 import { placeStudioProduction } from "../../src/hosted/studio/projects.ts";
-import { prepareStudioSharedFreeze, readCurrentStudioSharedFreeze, studioSharedFreezePath, writeStudioSharedFreeze } from "../../src/hosted/studio/shared-freeze.ts";
+import { prepareStudioSharedFreeze, readCurrentStudioSharedFreeze, writeStudioSharedFreeze } from "../../src/hosted/studio/shared-freeze.ts";
+import { studioSharedFreezePath } from "../../src/hosted/studio/shared-freeze-path.ts";
 import { seedLegacyStarter } from "./fixtures/legacy-starter.ts";
 import { approveReleaseFreeze } from "./fixtures/release-approval.ts";
 

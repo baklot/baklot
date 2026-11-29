@@ -2,19 +2,20 @@ import { validateReviewDecision, type StudioReviewDecision } from "../../../../c
 import { validateSharedFreeze, type StudioSharedFreeze } from "../../../../core/src/studio/shared-freeze.ts";
 import type { StudioProjectKind } from "../../../../core/src/studio/projects.ts";
 import { validateStudioPointer, type StudioPointer } from "../../../../core/src/studio/revision.ts";
-import { hostedProductionPath, StateConflict, type StateDatabase, type StateTransaction } from "../production-state.ts";
+import { StateConflict, type StateDatabase, type StateTransaction } from "../production-state.ts";
 import { canonicalStateJson, StateValueIntegrityError } from "../state-values.ts";
 import { loadStudioArtifacts } from "./artifact-store.ts";
 import { studioArtifactIndexPath, studioArtifactPointerPath, studioReviewDecisionPath, studioReviewHeadPath, studioSubjectKey, type StudioArtifactIndex, type StudioArtifactSnapshot } from "./contract.ts";
 import { buildStudioBindingState } from "./binding-state.ts";
 import { studioDecisionBinding } from "./graph.ts";
 import { readStudioPolicy } from "./production.ts";
-import { HUMAN_CURRENCY_KEYS } from "./review.ts";
+import { HUMAN_CURRENCY_KEYS } from "./human-currency.ts";
 import type { StudioAddress } from "./controller-core.ts";
 import { effectiveStudioArtifacts, loadStudioLayers, type StudioLayerSnapshot } from "./effective.ts";
 import { sharedLayerTypes, studioLayerArtifactIndexPath as sharedLayerIndexPath, studioLayerArtifactPointerPath as sharedLayerPointerPath, type StudioLayer } from "./scope-store.ts";
 import { STUDIO_ARTIFACT_INDEX_FORMAT, STUDIO_REVIEW_HEAD_FORMAT } from "./kind.ts";
 import { readStudioReviewVersion, type StudioReviewHead } from "./review-records.ts";
+import { studioSharedFreezePath } from "./shared-freeze-path.ts";
 import { studioProjectsPath } from "./projects.ts";
 
 export interface StudioSharedFreezePrepared {
@@ -24,9 +25,6 @@ export interface StudioSharedFreezePrepared {
   readonly indexes: readonly { readonly path: string; readonly value: StudioArtifactIndex | null }[];
 }
 
-export function studioSharedFreezePath(address: StudioAddress): string {
-  return `${hostedProductionPath(address.accountId, address.productionId)}/studioSharedFreeze/current`;
-}
 
 /** Reads every current source and the indexes that fence additions as well as changed pointers. */
 export async function prepareStudioSharedFreeze(db: StateDatabase, address: StudioAddress): Promise<StudioSharedFreezePrepared> {

@@ -49,7 +49,7 @@ import { assertStudioWorkActive } from "./resume-hold.ts";
 import { assertStudioLayerRefusalsCurrent, prepareStudioLayerRefusals, readStudioLayerArtifact, sharedLayerTypes, studioLayerArtifactIndexPath, studioLayerArtifactPointerPath, studioLayerArtifactRevisionPath, studioLayerStateScope } from "./scope-store.ts";
 import { studioProjectsPath } from "./projects.ts";
 import { readStudioRightsRecord } from "./rights-ledger.ts";
-import { studioSharedFreezePath } from "./shared-freeze.ts";
+import { studioSharedFreezePath } from "./shared-freeze-path.ts";
 import type { StudioReviewHead, StudioReviewVersionState } from "./review-records.ts";
 import { isStudioLibrary, STUDIO_LIBRARY_PRODUCTION_ID } from "./library.ts";
 

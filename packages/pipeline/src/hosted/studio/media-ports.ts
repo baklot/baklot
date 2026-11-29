@@ -7,7 +7,7 @@ import type { StudioLayer } from "../../../../core/src/studio/shared-freeze.ts";
 import type { StudioReviewVersion } from "../../../../core/src/studio/review.ts";
 import type { ReviewMediaOutcome } from "../../../../bridge/src/inspection/review-media.ts";
 import type { TranscribeOutcome, Transcription } from "../../../../bridge/src/inspection/transcribe.ts";
-import type { MasterOutcome, MasterRequest } from "../../../../bridge/src/inspection/master.ts";
+import type { MasterOutcome, MasterRequest } from "../../../../bridge/src/inspection/master-contract.ts";
 import type { ArtifactWriteGuard } from "../artifact-registry-v2.ts";
 import type { StateTransaction } from "../production-state.ts";
 import type { PreparedJsonValues } from "../state-prepared-values.ts";

@@ -30,7 +30,8 @@ import { studioArtifactCurrency, studioDecisionBinding, studioEvidenceNodes, stu
 import type { StudioEvidenceNode } from "./dependency-graph.ts";
 import { studioAuthorityDecides, studioAuthorityUnarmed, studioInstrumentCost, type StudioConfirmedChecks, type StudioJudgeCatalogOffer } from "./control-standing.ts";
 import { STUDIO_INSTRUMENTS } from "./instruments/index.ts";
-import { HUMAN_CURRENCY_KEYS, type StudioHumanAuthority } from "./review.ts";
+import type { StudioHumanAuthority } from "./review.ts";
+import { HUMAN_CURRENCY_KEYS } from "./human-currency.ts";
 import {
  evaluateWorkflowGraph,
  type GatePolicy,

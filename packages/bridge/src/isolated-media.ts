@@ -16,14 +16,15 @@ import {
 } from "./media-framing.ts";
 import { ASSEMBLY_METADATA_LIMIT, DECODER_TIMEOUT_MS, REVIEW_MEDIA_TIMEOUT_MS, TRANSCRIBE_TIMEOUT_MS } from "./sandbox-launch.ts";
 import { ReviewMediaError, type ReviewMediaFailureCode, type ReviewMediaOutcome, type ReviewMediaRequest } from "./inspection/review-media.ts";
-import { MasterError, type MasterFailureCode, type MasterOutcome, type MasterRequest } from "./inspection/master.ts";
+import { MasterError } from "./inspection/master.ts";
+import type { MasterFailureCode, MasterOutcome, MasterRequest } from "./inspection/master-contract.ts";
 import { readTranscriptionResponse, TRANSCRIBE_MAX_RESPONSE_BYTES, validMeasuredSourceDuration, validTranscribeRequest, TranscribeError, type MeasuredTranscribeRequest, type TranscribeOutcome, type Transcription } from "./inspection/transcribe.ts";
 import { MEDIA_PROBE_TIMEOUT_MS, REVIEW_MAX_FRAMES, REVIEW_MAX_WINDOWS, REVIEW_MAX_WINDOW_FRAMES, reviewKeyframeInterval } from "./review-profile.ts";
 import { MEASURE_FORMAT, MEASURE_MAX_ENVELOPE_BYTES, measureEnvelopeSchema, measureOutcomeSchema, unaccountedChecks, type MeasureFile, type MeasureOutcome } from "../../pipeline/src/hosted/studio/instruments/media/wire.ts";
 import { skipAllowed } from "../../pipeline/src/hosted/studio/instruments/media/measure-skips.ts";
 export type { ReviewImage, ReviewSound, ReviewMediaFailureCode, ReviewMediaOutcome, ReviewMediaRequest, ReviewMediaResult } from "./inspection/review-media.ts";
 export { ReviewMediaError } from "./inspection/review-media.ts";
-export type { MasterFacts, MasterFailureCode, MasterLoudness, MasterOutcome, MasterRequest } from "./inspection/master.ts";
+export type { MasterFacts, MasterFailureCode, MasterLoudness, MasterOutcome, MasterRequest } from "./inspection/master-contract.ts";
 export { MasterError } from "./inspection/master.ts";
 export type { MeasuredTranscribeRequest, TranscribeOutcome, TranscribeRequest, Transcription, TranscribedWord } from "./inspection/transcribe.ts";
 export { TranscribeError, TRANSCRIBE_MAX_WAV_BYTES } from "./inspection/transcribe.ts";

@@ -1,21 +1,25 @@
-import { describe, expect, mock, test } from "bun:test";
+import { describe, expect, test } from "bun:test";
 import { MemoryStateDatabase } from "../../src/hosted/memory-state.ts";
 import { hostedProductionPath } from "../../src/hosted/production-state.ts";
 import { STUDIO_ADMISSION, STUDIO_STATE_FORMAT } from "../../src/hosted/studio/kind.ts";
 import type { StudioRuntime } from "../../src/hosted/studio/contract.ts";
 import type { StudioDeliveryLease } from "../../src/hosted/studio/delivery/work.ts";
+import type { MastersOutputs } from "../../../core/src/studio/delivery-work.ts";
+import { advanceStudioDeliveryWork as advanceWork, runStudioDeliveryWork as runWork, readLatestStudioDeliveryWork, readStudioMasterWork, StudioDeliveryClaimLost, StudioDeliverySuperseded } from "../../src/hosted/studio/delivery/work.ts";
 
 const address = { accountId: "account", productionId: "production" };
 const digest = `sha256:${"1".repeat(64)}`;
 let start = true;
-let run: (lease: StudioDeliveryLease) => Promise<unknown> = async () => ({ kind: "masters", masters: [] });
-mock.module("../../src/hosted/studio/delivery/masters.ts", () => ({
-  studioMastersStart: async () => start ? { inputDigest: digest } : null,
-  runStudioMastersWork: async (_rt: unknown, _address: unknown, _record: unknown, lease: StudioDeliveryLease) => run(lease),
-}));
-mock.module("../../src/hosted/studio/delivery/package.ts", () => ({ studioPackageStart: async () => null, runStudioPackageWork: async () => { throw new Error("unexpected package"); } }));
-// The runner modules must be mocked before the work module is loaded.
-const { advanceStudioDeliveryWork, runStudioDeliveryWork, readLatestStudioDeliveryWork, readStudioMasterWork, StudioDeliveryClaimLost, StudioDeliverySuperseded } = await import("../../src/hosted/studio/delivery/work.ts");
+let run: (lease: StudioDeliveryLease) => Promise<MastersOutputs> = async () => ({ kind: "masters", masters: [] });
+const starts = { masters: async () => start ? { inputDigest: digest } : null, package: async () => null };
+const execute = {
+  masters: async (_rt: StudioRuntime, _address: typeof address, _record: unknown, lease: StudioDeliveryLease) => run(lease),
+  package: async (): Promise<never> => { throw new Error("unexpected package"); },
+};
+const advanceStudioDeliveryWork = (rt: StudioRuntime, target: typeof address, act: Parameters<typeof advanceWork>[2]) =>
+  advanceWork(rt, target, act, { starts });
+const runStudioDeliveryWork = (rt: StudioRuntime, target: typeof address, id: string, options: { readonly runner: string }) =>
+  runWork(rt, target, id, { ...options, execute });
 
 async function setup(launch: boolean | null = false) {
   const db = new MemoryStateDatabase();

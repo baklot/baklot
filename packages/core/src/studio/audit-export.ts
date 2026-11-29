@@ -3,7 +3,7 @@ import { artifactIdSchema, artifactTypeSchema, digestSchema, nonEmptyStringSchem
 import { studioRevisionSchema } from "./revision.ts";
 import { validateWithZod, type StudioValidationResult } from "./validation.ts";
 
-export const AUDIT_EXPORT_SCHEMA_SHA256 = "52347af87c287786976e0ece11849415bb4a0c2ecb87c6c8fe7468b150cf2aca";
+export const AUDIT_EXPORT_SCHEMA_SHA256 = "5913d1002200804e85d4967557b342a2c71cf08e6bc965f1dbfc3b0bb9781d1c";
 type Json = null | boolean | number | string | Json[] | { [key: string]: Json };
 const json: z.ZodType<Json> = z.lazy(() => z.union([z.null(), z.boolean(), z.number().finite(), z.string(), z.array(json), z.record(z.string(), json)]));
 const jsonArray = z.array(json);

@@ -43,7 +43,8 @@ import { parseStudioSelector, resolveStudioSelector, studioArtifactCurrency, stu
 import { STUDIO_INSTRUMENTS } from "./instruments/index.ts";
 import { isStudioState, STUDIO_GATE_ACTION_FORMAT, STUDIO_GATE_ACTION_KIND } from "./kind.ts";
 import type { StudioReviewRenditionRef } from "./model-call.ts";
-import { HUMAN_CURRENCY_KEYS, readStudioReviewChallenge } from "./review.ts";
+import { readStudioReviewChallenge } from "./review.ts";
+import { HUMAN_CURRENCY_KEYS } from "./human-currency.ts";
 import { studioReviewMediaFor, studioReviewMediaFrom, type StudioReviewMediaRead } from "./review-media.ts";
 import {
   loadStageBindingSource, noteStates, readStageCalls, readStageCallsHead, readStageNotes, readStageNoteSends,

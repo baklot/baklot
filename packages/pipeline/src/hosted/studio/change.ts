@@ -60,7 +60,7 @@ import {
  type StudioProposalRecord,
  type StudioRuntime,
 } from "./contract.ts";
-import { HUMAN_CURRENCY_KEYS } from "./review.ts";
+import { HUMAN_CURRENCY_KEYS } from "./human-currency.ts";
 import { readStudioReviewVersion, type StudioReviewHead } from "./review-records.ts";
 
 const NO_INTERPRETER = "No interpreter is available for this account yet.";

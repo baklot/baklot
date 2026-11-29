@@ -5,7 +5,7 @@ import { releaseDecision } from "../delivery/release.ts";
 import { readStudioRightsHold } from "../production-rights.ts";
 import { studioRightsHoldDetail } from "../rights-ledger.ts";
 import { studioDecisionBinding } from "../graph.ts";
-import { HUMAN_CURRENCY_KEYS } from "../review.ts";
+import { HUMAN_CURRENCY_KEYS } from "../human-currency.ts";
 import { readStudioProductionFrame, studioNothingMade, type StageId, type StudioStageMeasurement, type StudioStageStatus } from "../stage-view.ts";
 import type { StudioStageContext, StudioStageDetails, StudioStageModule } from "./generic.ts";
 

@@ -17,6 +17,7 @@
  * the verifier ran refuses the decision (phase C3 L25).
  */
 import { creativeStationSchema, digestSchema, type ArtifactRef, type CreativeStation, type DecisionValue, type HumanStage, type Principal, type Role } from "../../../../core/src/studio/common.ts";
+import { HUMAN_CURRENCY_KEYS } from "./human-currency.ts";
 import { studioAgentCandidateHeadSchema, studioAgentCandidateIdSchema, studioAgentCandidateSchema } from "../../../../core/src/studio/agent-work.ts";
 import { validateStudioPolicySnapshot, type StudioPolicySnapshot } from "../../../../core/src/studio/policy.ts";
 import {
@@ -290,8 +291,6 @@ function assertChallengeBinding(address: StudioAddress, id: string, record: Stud
  return prepared.epoch;
 }
 
-/** The four digests a human decision is current on (phase C2 L23): the bytes judged, their inputs, the rubric and the config. */
-export const HUMAN_CURRENCY_KEYS = ["artifactDigest", "inputDigest", "rubricDigest", "configDigest"] as const;
 
 async function readHead(reader: StudioReader, address: StudioAddress): Promise<StudioReviewHead | null> {
  const head = await reader.get<StudioReviewHead>(studioReviewHeadPath(address.accountId, address.productionId));
