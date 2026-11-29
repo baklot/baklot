@@ -137,11 +137,12 @@ describe("Transitions shows a row for every measuring gate of a passage and a br
     const passage = rows.filter((row) => row.instrument === "passage-join-instruments");
     expect(passage.length).toBeGreaterThan(0);
     expect(passage.every((row) => row.status === "passed")).toBe(true);
-    // The bridge's composite check ran with nothing to measure: `env_blocked`, drawn as a held row that says what it waits for.
+    // The bridge's composite check ran with nothing to measure: `env_blocked`. Its row is drawn: it could not run, and a person is the check.
     const bridge = rows.filter((row) => row.instrument === "bridge-continuity-composite");
     expect(bridge).toHaveLength(1);
-    expect(bridge[0]).toMatchObject({ check: "measure", status: "held" });
-    expect(bridge[0]?.value).toContain("no bridge take");
+    expect(bridge[0]).toMatchObject({ check: "measure", status: "pending" });
+    expect(bridge[0]?.value).toContain("Could not run.");
+    expect(bridge[0]?.value).toContain("A person is the check here.");
   });
 
   test("after a deciding pass of the passage's measuring gate the loop reaches the review: it asks for the join review agent, and stops only where that agent is unarmed", async () => {
