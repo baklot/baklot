@@ -4,13 +4,14 @@ import { validateSoundEdit } from "../../../../../core/src/studio/documents/soun
 import { validateTimeline } from "../../../../../core/src/studio/documents/timeline.ts";
 import { validateScript } from "../../../../../core/src/studio/documents/script.ts";
 import { readStudioArtifact } from "../artifact-store.ts";
-import { studioDigest, type StudioRuntime } from "../contract.ts";
-import { readStudioProductionView } from "../controller.ts";
+import { passageUnit, studioDigest, studioPassageResolve, type StudioRuntime } from "../contract.ts";
+import { readStudioProductionView, unitViewOf } from "../controller.ts";
 import type { StudioAddress } from "../controller-core.ts";
 import { readStageNotes } from "../stage-calls.ts";
 import type { StudioStageModule } from "../stages/generic.ts";
 import { readMediaFacts } from "./facts.ts";
 import { cutModelOf, cutReviewTracks, cutVoiceSpeakers, type StudioCutItem, type StudioCutModel } from "./cut-model.ts";
+import { studioRenderableJoin, studioTransitionOverlap } from "../../../../../core/src/studio/joins.ts";
 import { acceptedEditorialMedia, mediaFrames } from "./timing.ts";
 
 const equal = (a: unknown, b: unknown): boolean => studioDigest(a) === studioDigest(b);
@@ -23,7 +24,7 @@ function neighbours(model: StudioCutModel, id: string): readonly (string | null)
   return [picture[index - 1]?.id ?? null, picture[index + 1]?.id ?? null];
 }
 function joinsOf(model: StudioCutModel, id: string): unknown {
-  return model.joins.filter((join) => join.from === id || join.to === id).map(({ from, to, method, frames }) => ({ from, to, method, frames }));
+  return model.joins.filter((join) => join.from === id || join.to === id).map(({ from, to, method, frames, effect }) => ({ from, to, method, frames, effect }));
 }
 function itemChanged(base: StudioCutModel, next: StudioCutModel, item: StudioCutItem): boolean {
   const other = next.items.find((entry) => keyOf(entry) === keyOf(item));
@@ -114,7 +115,8 @@ export async function checkEditorialCandidate(rt: StudioRuntime, address: Studio
   const codes = new Set<string>();
   if (input.work.stageId === "cut" && !input.documents.some((item) => item.artifactId === "timeline")) codes.add("shot_missing");
   if ((input.work.stageId === "cut" || input.work.stageId === "sound-edit") && !input.documents.some((item) => item.artifactId === "sound-edit")) codes.add("sound_not_accepted");
-  const { state } = await (ports.production ?? readStudioProductionView)(rt.db, address, rt.release ?? null);
+  const view = await (ports.production ?? readStudioProductionView)(rt.db, address, rt.release ?? null);
+  const { state } = view;
   if (!state.plan.ok) return ["shot_missing"];
   const plan = state.plan.plan;
   const media = (ports.media ?? acceptedEditorialMedia)(state);
@@ -130,26 +132,40 @@ export async function checkEditorialCandidate(rt: StudioRuntime, address: Studio
   if (!sound.valid) return ["sound_not_accepted"];
   const t = timeline.value, s = sound.value;
   if (t.fps !== plan.fps) codes.add("wrong_rate");
-  const shotIds = t.items.map((item) => item.kind === "passage" ? item.passageId : item.shotId);
+  // A passage is a valid item only once its unit has resolved on the live takes of its segments and the item names that resolve. It is
+  // then the segments it joins, in plan order. An unresolved passage is refused as an accepted take is: the shots under it are not ready.
+  const segmentsOf = new Map<string, readonly string[]>();
+  for (const item of t.items) {
+    if (item.kind !== "passage") continue;
+    const planned = plan.passages.find((passage) => passage.id === item.passageId);
+    const unit = passageUnit(item.passageId);
+    const resolved = view.evaluation == null ? false : unitViewOf(view.evaluation.graph, unit.id)?.status === "passed";
+    const target = planned === undefined ? 0 : planned.segments.reduce((sum, id) => sum + (plan.shots.find((shot) => shot.id === id)?.targetFrames ?? 0), 0);
+    if (planned !== undefined && resolved && studioPassageResolve(state, item.passageId)?.digest === item.digest && item.durationInFrames === target) segmentsOf.set(item.passageId, planned.segments);
+    else codes.add("take_not_accepted");
+  }
+  const shotIds = t.items.flatMap((item) => item.kind === "passage" ? segmentsOf.get(item.passageId) ?? [item.passageId] : [item.shotId]);
   const expected = plan.shots.map((shot) => shot.id);
   if (shotIds.length !== expected.length || new Set(shotIds).size !== expected.length || expected.some((id) => !shotIds.includes(id))
     || (input.work.kind !== "revise" && !equal(shotIds, expected))) codes.add("shot_missing");
   const digests = [...t.items.map((item) => item.kind === "take" ? item.take.digest : item.digest), ...Object.values(s.placements).map((item) => item.artifact.digest)];
   const facts = await (ports.facts ?? readMediaFacts)(rt.db, address, digests);
   for (const item of t.items) {
+    if (item.kind === "passage") continue;
     if (item.kind !== "take" || !sameRef(item.take, media.takes.get(item.shotId))) { codes.add("take_not_accepted"); continue; }
     const available = mediaFrames(facts.get(item.take.digest), t.fps);
     if (available === null || item.outFrame > available) codes.add("short_source");
   }
   t.transitions.forEach((join, index) => {
-    if (join.method === "effect") codes.add("unsupported_join");
-    if (join.method !== "dissolve") return;
+    const drawn = studioRenderableJoin(join);
+    if (drawn === null) { codes.add("unsupported_join"); return; }
+    if (drawn.method === "cut") return;
     const left = t.items[index]!, right = t.items[index + 1]!;
     const length = (item: typeof left) => item.kind === "take" ? item.outFrame - item.inFrame : item.durationInFrames;
     const previous = t.transitions[index - 1];
     const next = t.transitions[index + 1];
-    if (join.frames + (previous?.method === "dissolve" ? previous.frames : 0) > length(left)
-      || join.frames + (next?.method === "dissolve" ? next.frames : 0) > length(right)) codes.add("handle_deficit");
+    if (join.frames + (previous === undefined ? 0 : studioTransitionOverlap(previous)) > length(left)
+      || join.frames + (next === undefined ? 0 : studioTransitionOverlap(next)) > length(right)) codes.add("handle_deficit");
   });
   const scriptDoc = state.artifacts.get("script");
   const script = scriptDoc?.content == null ? null : validateScript(scriptDoc.content);
@@ -158,7 +174,13 @@ export async function checkEditorialCandidate(rt: StudioRuntime, address: Studio
   t.items.forEach((item, i) => {
     const id = item.kind === "passage" ? item.passageId : item.shotId;
     starts.set(id, position);
-    position += (item.kind === "take" ? item.outFrame - item.inFrame : item.durationInFrames) - (t.transitions[i]?.method === "dissolve" ? t.transitions[i]!.frames : 0);
+    // The segments of a resolved passage start where their targets say, one after another, with no join between them.
+    let inside = position;
+    for (const segment of item.kind === "passage" ? segmentsOf.get(item.passageId) ?? [] : []) {
+      starts.set(segment, inside);
+      inside += plan.shots.find((shot) => shot.id === segment)?.targetFrames ?? 0;
+    }
+    position += (item.kind === "take" ? item.outFrame - item.inFrame : item.durationInFrames) - (t.transitions[i] === undefined ? 0 : studioTransitionOverlap(t.transitions[i]!));
   });
   const speakers = cutVoiceSpeakers(plan);
   const speech: SpeechSpan[] = [];

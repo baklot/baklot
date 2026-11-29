@@ -11,6 +11,7 @@ import { type Json, type StateDatabase } from "../production-state.ts";
 import { canonicalStateJson } from "../state-values.ts";
 import { writeStudioArtifact } from "./artifact-store.ts";
 import { studioDigest } from "./contract.ts";
+import { studioTransitionOverlap } from "../../../../core/src/studio/joins.ts";
 import { loadStudioBindingState, StudioControllerRefused, type StudioAddress, type StudioClockOptions } from "./controller.ts";
 import { readStudioWorkFence } from "./resume-hold.ts";
 import { studioArtifactInputDigest } from "./graph.ts";
@@ -55,8 +56,8 @@ function itemSpan(item: TimelineItem): { inFrame: number; outFrame: number } {
 }
 
 /**
- * Timeline start frame of every item. A dissolve overlaps the item it leads into by its frames (otio-proof.ts:501-503);
- * a cut and an effect do not overlap.
+ * Timeline start frame of every item. A dissolve and a drawn effect overlap the item they lead into by their frames
+ * (otio-proof.ts:501-503, and the assembly timeline's own rule); a cut does not.
  */
 export function itemStarts(timeline: Timeline): Map<string, number> {
  const starts = new Map<string, number>();
@@ -66,7 +67,7 @@ export function itemStarts(timeline: Timeline): Map<string, number> {
   if (starts.has(key)) throw new Error(`item ${key} is placed twice`);
   starts.set(key, start);
   const next = timeline.transitions[index];
-  const overlap = next !== undefined && next.method === "dissolve" ? next.frames : 0;
+  const overlap = next === undefined ? 0 : studioTransitionOverlap(next);
   const span = itemSpan(item);
   start += span.outFrame - span.inFrame - overlap;
  });

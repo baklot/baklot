@@ -3,7 +3,7 @@ import { createIsProvenFromRegistry, loadControlsRegistry, type IsProvenPredicat
 import { RenderWorkerClient } from "../../../packages/bridge/src/render-client.ts";
 import { studioRenderJobSchema } from "../../../packages/core/src/studio/render-job.ts";
 import { asJson, type StudioAddress } from "../../../packages/pipeline/src/hosted/studio/controller-core.ts";
-import type { StudioToolOutputOwner, StudioToolPort } from "../../../packages/pipeline/src/hosted/studio/agent-ports.ts";
+import type { StudioToolGrantGuard, StudioToolOutputOwner, StudioToolPort } from "../../../packages/pipeline/src/hosted/studio/agent-ports.ts";
 import { assertStudioWorkActive } from "../../../packages/pipeline/src/hosted/studio/resume-hold.ts";
 import type { StudioMediaStore } from "../../../packages/pipeline/src/hosted/studio/media-ports.ts";
 import type { ArtifactStore } from "../../../packages/core/src/ports.ts";
@@ -60,10 +60,14 @@ const LEASE_MS = 30_000;
 
 /**
  * The store a render's outputs are written through. Each output grant is written only while the production is still
- * active under expectedEpoch, the epoch the caller fenced with, so a pause or archive refuses the grant.
+ * active under expectedEpoch, the epoch the caller fenced with, so a pause or archive refuses the grant. A caller's own `guard`
+ * runs in the same transaction, so an output whose subject has moved (a replaced take) is never granted.
  */
-export function studioRenderOutputStore(store: StudioMediaStore, address: StudioAddress, owner: StudioToolOutputOwner, expectedEpoch: string | null): ArtifactStore {
-  return store.artifactStore({ ...address, ...owner }, async (tx) => { await assertStudioWorkActive(tx, address, expectedEpoch); });
+export function studioRenderOutputStore(store: StudioMediaStore, address: StudioAddress, owner: StudioToolOutputOwner, expectedEpoch: string | null, guard?: StudioToolGrantGuard): ArtifactStore {
+  return store.artifactStore({ ...address, ...owner }, async (tx) => {
+    await assertStudioWorkActive(tx, address, expectedEpoch);
+    if (guard !== undefined) await guard(tx);
+  });
 }
 
 /** Shared controller and agent ports for the server and the editorial job. No server credentials are needed here. */
@@ -97,8 +101,8 @@ export function studioRuntimeOf(deps: StudioServerDeps): StudioRuntime {
   const media = deps.media;
   const renderUrl = deps.renderUrl;
   const tools: StudioToolPort | undefined = media === undefined || renderUrl === undefined ? undefined : {
-    async run(address, job, owner, expectedEpoch) {
-      const store = studioRenderOutputStore(media.store, address, owner, expectedEpoch);
+    async run(address, job, owner, expectedEpoch, guard) {
+      const store = studioRenderOutputStore(media.store, address, owner, expectedEpoch, guard);
       const outcome = await new RenderWorkerClient(store, { serviceUrl: renderUrl }).render(studioRenderJobSchema.parse(job));
       return { ...outcome, values: Object.fromEntries(Object.entries(outcome.values).map(([key, value]) => [key, asJson(value)])) };
     },

@@ -4,7 +4,7 @@ import type { CreativeStation, StatusReasonCode } from "../../../../core/src/stu
 export type { StudioAgentWorkRecord } from "../../../../core/src/studio/agent-work.ts";
 import type { ChangeOperation } from "../../../../core/src/studio/change-proposal.ts";
 import type { StudioReviewPermanentCode } from "../../../../core/src/studio/review-media.ts";
-import type { Json } from "../production-state.ts";
+import type { Json, StateTransaction } from "../production-state.ts";
 import type { StudioRuntime } from "./contract.ts";
 import type { StudioAddress } from "./controller-core.ts";
 export interface StudioAgentReviewSourceInput {
@@ -101,7 +101,12 @@ export interface StudioToolOutputOwner {
   readonly unitId: string;
   readonly operation: string;
 }
+/** A check the port runs in the transaction that records each output grant, in addition to the epoch fence; a refusal writes no grant. */
+export type StudioToolGrantGuard = (tx: StateTransaction) => Promise<void>;
 export interface StudioToolPort {
-  /** Output grants are written only while the production stays active under expectedEpoch, the epoch the caller fenced with. */
-  run(address: StudioAddress, job: StudioRenderJob, owner: StudioToolOutputOwner, expectedEpoch: string | null): Promise<StudioRenderOutcome>;
+  /**
+   * Output grants are written only while the production stays active under expectedEpoch, the epoch the caller fenced with, and, when
+   * the caller names one, only while its `guard` passes in the grant's own transaction.
+   */
+  run(address: StudioAddress, job: StudioRenderJob, owner: StudioToolOutputOwner, expectedEpoch: string | null, guard?: StudioToolGrantGuard): Promise<StudioRenderOutcome>;
 }

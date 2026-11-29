@@ -23,7 +23,7 @@ import { readStudioEscalationApplied } from "./applied-escalations.ts";
 import { studioRepairSteering } from "./check-words.ts";
 import { applyStudioEscalationOutcome, StudioEscalationInFlight, StudioEscalationRefused, studioEscalationConsentAuthority } from "./escalation.ts";
 import { readStudioCommission } from "./commission-store.ts";
-import { AUDIO_UNIT, shotUnit, studioDigest, studioSubjectKey, INTENT_UNIT, type StudioGenerationAuthority, type StudioRunValue, type StudioRuntime, type StudioUnitRef } from "./contract.ts";
+import { AUDIO_UNIT, shotUnit, studioDigest, studioProduceRefs, studioSubjectKey, INTENT_UNIT, type StudioGenerationAuthority, type StudioRunValue, type StudioRuntime, type StudioUnitRef } from "./contract.ts";
 import { enqueueStudioGateAction, unitViewOf } from "./controller.ts";
 import { outstandingStudioActions, studioSerializingAmong, StudioControllerRefused, type StudioAddress } from "./controller-core.ts";
 import { enqueueStudioGeneration } from "./generation.ts";
@@ -276,8 +276,9 @@ async function stepLock(ctx: Context, read: StudioProductionRead): Promise<boole
     const locked = graph.stations.find((station) => station.id === "intent")?.status === "passed" && intent.status === "passed"
       && (!audio || view.run.run.stations.find((station) => station.slug === "intent")?.status === "locked");
     const have = new Set((view.run.run.stations.find((station) => station.slug === "produce")?.units ?? []).map((unit) => unit.id));
-    const wanted = audio ? ["audio", "cut"] : plan!.shots.map((shot) => shotUnit(shot.id).id);
-    const reconciled = wanted.every((id) => have.has(id)) && [...have].every((id) => audio ? wanted.includes(id) : !id.startsWith("shot/") || wanted.includes(id));
+    const wanted = audio ? ["audio", "cut"] : studioProduceRefs(view.state).filter((ref) => ref.kind === "shot" || ref.kind === "passage" || ref.kind === "bridge").map((ref) => ref.id);
+    const joined = (id: string): boolean => id.startsWith("shot/") || id.startsWith("passage/") || id.startsWith("bridge/");
+    const reconciled = wanted.every((id) => have.has(id)) && [...have].every((id) => audio ? wanted.includes(id) : !joined(id) || wanted.includes(id));
     if (!locked || !reconciled) {
       try {
         await lockStudioIntent(ctx.rt.db, ctx.address, { ...leaseOptions(ctx) });

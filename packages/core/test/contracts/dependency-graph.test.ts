@@ -1172,7 +1172,7 @@ describe("audio and passage graph contracts", () => {
     expect(frames.map((node) => [node.station, node.unitKind, node.decides, node.requiredForMedium])).toEqual([
       ["takes", "shot", "when_armed", ["picture"]],
     ]);
-    expect(graph.evidence.find((node) => node.instrument === "passage-join-instruments")?.decides).toBe("when_armed");
+    expect(graph.evidence.find((node) => node.instrument === "passage-join-instruments")?.decides).toBe("required");
     expect(graph.evidence.find((node) => node.instrument === "bridge-continuity-composite")?.decides).toBe("required");
   });
 });
@@ -1211,7 +1211,7 @@ describe("evidence decision policy", () => {
     const whenArmed: Record<string, true> = {
       "source-capture-citation-assessment": true, "still-forbidden-text": true, "still-plate-state": true, "shot-inspection": true,
       "audio-review": true, "inspect-cut-windows": true, "text-integrity-titled-windows": true, "final-evaluation-report": true,
-      "passage-join-instruments": true, "join-review-agent": true, "identity-garment-continuity": true,
+      "join-review-agent": true, "identity-garment-continuity": true,
       "score-duration-continuity": true, "sound-duration-continuity": true, "voice-continuity": true,
       "shared-inheritance-digest": true, "intro-conformance": true, "intro-cut-conformance": true,
       "join-sound-timing": true, "technique-starts-on-still": true,

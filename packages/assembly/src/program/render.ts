@@ -5,7 +5,7 @@ import { join } from "node:path";
 import { deliveryConformFilter } from "../assemble.ts";
 import { validateStudioProgramPlan, type StudioProgramOutcome, type StudioProgramPlan } from "../../../core/src/studio/program-render.ts";
 import { createProgramTimelineArchive } from "./archive.ts";
-import { dissolveGraph, pieceGraph, titlesGraph, type PictureFilter, type TitleSpec } from "./picture.ts";
+import { joinGraph, pieceGraph, titlesGraph, type JoinGraphKind, type PictureFilter, type TitleSpec } from "./picture.ts";
 import { linearGainGraph, soundMixGraph, type SoundKind, type SoundMixInput, type SoundPlacement } from "./sound.ts";
 import { joinFrames, parseAstatsPeak, parseEbur128, parseProbe, parseScdet, parseSignalstats, parseSilences, summarizeJoins, type ProbeFacts } from "./measure.ts";
 import { gopFor, PROGRAM_PICTURE_PROFILES, timescaleFor, type PictureEncode } from "./profiles.ts";
@@ -307,8 +307,12 @@ interface PictureContext {
   readonly fonts: ProgramFonts;
 }
 
-const dissolvedFrames = (between: { readonly method: string; readonly frames: number } | null): number =>
-  between?.method === "dissolve" ? between.frames : 0;
+type PictureJoin = NonNullable<StudioProgramPlan["picture"]>["joins"][number];
+
+/** How a join draws: a dissolve, a named effect, or null for a cut. Dissolves and effects overlap their neighbours alike. */
+const joinKindOf = (between: PictureJoin | null): JoinGraphKind | null =>
+  between === null || between.method === "cut" ? null : between.method === "dissolve" ? "dissolve" : (between.effect ?? null);
+const dissolvedFrames = (between: PictureJoin | null): number => joinKindOf(between) === null ? 0 : between!.frames;
 
 /**
  * Cuts every item, makes each dissolve from the handles of its neighbours, joins the pieces in order with the concat
@@ -346,7 +350,7 @@ async function buildPicture(
     const tailName = `tail-${index}.mp4`, headName = `head-${index + 1}.mp4`, dissolveName = `dissolve-${index}.mp4`;
     await piece(tailName, item.input, item.outFrame - tail, tail, item.grade);
     await piece(headName, next.input, next.inFrame, tail, next.grade);
-    await writeText(`${dissolveName}.graph`, dissolveGraph({ frames: tail, fps }));
+    await writeText(`${dissolveName}.graph`, joinGraph({ frames: tail, fps, kind: joinKindOf(picture.joins[index]!)! }));
     await run("ffmpeg", "l-edit-picture-dissolve", { a: tailName, b: headName, graph: `${dissolveName}.graph`, output: dissolveName, ...encode });
     await register(dissolveName, "video/mp4");
     const held = (await probeOf(run, dissolveName)).frames ?? 0;

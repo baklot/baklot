@@ -9,7 +9,7 @@ import { sameStudioCommitFence, studioCommitFence, type StudioAddress } from "..
 import { graphStateOf, studioCandidate } from "../evaluation.ts";
 import { nextAttemptNumber } from "../generation.ts";
 import { studioArtifactInputDigest } from "../graph.ts";
-import { measuredPicture, ownedMedia } from "../production-transforms.ts";
+import { ownedMedia } from "../production-transforms.ts";
 import { runStudioRenderJob } from "../render-receipt.ts";
 import { STUDIO_GATE_RELEASE } from "../release-data.ts";
 
@@ -47,6 +47,19 @@ export type StudioPassageStillMade =
   | { readonly kind: "made"; readonly artifactId: string; readonly revision: number; readonly digest: string; readonly take: ArtifactRef }
   /** The shot's current still was already cut from this take and is current: nothing was cut and nothing was written. */
   | { readonly kind: "current"; readonly artifactId: string; readonly take: ArtifactRef };
+
+/** The decoded picture of a `review-count` probe: one video stream with its counted frames (`nb_read_frames`), never the container's `nb_frames`. */
+function decodedPicture(probe: StudioRenderOutcome): { readonly frames: number; readonly width: number; readonly height: number } | null {
+ const streams = probe.values.streams;
+ if (!Array.isArray(streams)) return null;
+ const videos = (streams as readonly unknown[]).filter((entry): entry is Record<string, unknown> => !!entry && typeof entry === "object" && !Array.isArray(entry) && "codec_type" in entry && entry.codec_type === "video");
+ if (videos.length !== 1) return null;
+ const video = videos[0]!;
+ const counted = video.nb_read_frames;
+ const frames = typeof counted === "string" && /^[1-9][0-9]*$/.test(counted) ? Number(counted) : null;
+ const { width, height } = video;
+ return frames === null || !Number.isSafeInteger(frames) || typeof width !== "number" || typeof height !== "number" ? null : { frames, width, height };
+}
 
 /** The size of a probed picture: a still has no frame count, so it is not read the way a take is. */
 function sizeOf(probe: StudioRenderOutcome): { readonly width: number; readonly height: number } | null {
@@ -98,25 +111,33 @@ export async function extractStudioPassageStill(rt: StudioRuntime, address: Stud
   const job = (body: Pick<StudioRenderJob, "command" | "params">, input: StudioRenderJob["inputs"][number]): StudioRenderJob =>
     ({ schemaVersion: 1, jobId: `tech_${randomBytes(16).toString("hex")}`, ...body, inputs: [input], deadlineMs: 600000 });
   const takeInput = { name: "take.mp4", digest: take.digest, bytes: media.bytes, mediaType: "video/mp4" } as const;
-  const picture = measuredPicture(await runStudioRenderJob(rt, address, job({ command: "ffprobe/streams", params: { input: takeInput.name } }, takeInput), owner, expectedEpoch));
+  // The decoded frame count, which the take gate reads (`ffprobe/review-count`): a container's `nb_frames` is optional and may not match.
+  const picture = decodedPicture(await runStudioRenderJob(rt, address, job({ command: "ffprobe/review-count", params: { input: takeInput.name } }, takeInput), owner, expectedEpoch));
   if (picture === null || picture.frames < 1) throw new StateConflict(`The take of ${source.fromShotId} has no measurable picture.`);
+
+  /** The take the still is cut from is still the accepted one, the production is unchanged, and the take's media is owned and granted. */
+  const takeCurrent = async (tx: StateTransaction): Promise<void> => {
+   if (!sameStudioCommitFence(await studioCommitFence(tx, address), fence)) throw new StateConflict("The take moved while the still was cut.");
+   const pointer = await tx.get<{ revision: number; digest: string }>(studioArtifactPointerPath(address.accountId, address.productionId, take.artifactId));
+   if (pointer?.revision !== take.revision || pointer.digest !== take.digest) throw new StateConflict("The take moved while the still was cut.");
+   await ownedMedia(tx, address, take, ["video/mp4"]);
+  };
+  // Fenced twice before the worker grants the PNG: here, so a replaced take is never cut, and again inside the grant itself.
+  await rt.db.transaction(takeCurrent);
   const made = await runStudioRenderJob(rt, address, job({
-    command: "ffmpeg/passage-still", params: { input: takeInput.name, frame: `select=eq(n\\,${picture.frames - 1})`, output: "passage-still.png" },
-  }, takeInput), owner, expectedEpoch);
+   command: "ffmpeg/passage-still", params: { input: takeInput.name, frame: `select=eq(n\\,${picture.frames - 1})`, output: "passage-still.png" },
+  }, takeInput), owner, expectedEpoch, takeCurrent);
   const output = made.outputs[0];
   if (made.outputs.length !== 1 || output === undefined || output.mediaType !== "image/png" || output.bytes < 1) throw new StateConflict("The tool made no still.");
   const measured = sizeOf(await runStudioRenderJob(rt, address, job(
-    { command: "ffprobe/streams", params: { input: "still.png" } }, { name: "still.png", digest: output.digest, bytes: output.bytes, mediaType: "image/png" },
+   { command: "ffprobe/streams", params: { input: "still.png" } }, { name: "still.png", digest: output.digest, bytes: output.bytes, mediaType: "image/png" },
   ), owner, expectedEpoch));
   if (measured === null || measured.width !== picture.width || measured.height !== picture.height) throw new StateConflict("The still the tool made is not the take's size.");
 
   const outputRef: ArtifactRef = { artifactId, revision: 1, digest: output.digest };
   const recheck = async (tx: StateTransaction): Promise<void> => {
-    if (!sameStudioCommitFence(await studioCommitFence(tx, address), fence)) throw new StateConflict("The take moved while the still was cut.");
-    const pointer = await tx.get<{ revision: number; digest: string }>(studioArtifactPointerPath(address.accountId, address.productionId, take.artifactId));
-    if (pointer?.revision !== take.revision || pointer.digest !== take.digest) throw new StateConflict("The take moved while the still was cut.");
-    await ownedMedia(tx, address, take, ["video/mp4"]);
-    await ownedMedia(tx, address, outputRef, ["image/png"]);
+   await takeCurrent(tx);
+   await ownedMedia(tx, address, outputRef, ["image/png"]);
   };
   await rt.db.transaction(recheck);
   const prepared = await prepareStudioArtifactWrite(rt.db, {

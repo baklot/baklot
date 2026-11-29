@@ -1,4 +1,5 @@
 import type { StudioProgramPlan } from "../../../../../core/src/studio/program-render.ts";
+import { studioRenderableJoin } from "../../../../../core/src/studio/joins.ts";
 import type { StudioCutModel } from "./cut-model.ts";
 
 export type ProgramInputs = StudioProgramPlan["inputs"];
@@ -43,8 +44,9 @@ export function cutPlan(input: CutPlanInput): StudioProgramPlan {
   if (pictures.length === 0 || pictures.some((item) => item.source === null)) throw new Error("the cut has no renderable picture");
   const picture = pictures.map((item) => ({ id: item.id, input: item.source!.digest, inFrame: item.source!.inFrame, outFrame: item.source!.outFrame, grade: null }));
   const joins: NonNullable<StudioProgramPlan["picture"]>["joins"] = model.joins.map((join, after) => {
-    if (join.method !== "cut" && join.method !== "dissolve") throw new Error("unsupported_join");
-    return { after, method: join.method, frames: join.frames };
+    const drawn = studioRenderableJoin({ method: join.method, frames: join.frames, effect: join.effect === undefined ? undefined : { kind: join.effect } });
+    if (drawn === null) throw new Error("unsupported_join");
+    return drawn.method === "effect" ? { after, method: "effect" as const, effect: drawn.effect, frames: drawn.frames } : { after, method: drawn.method, frames: drawn.frames };
   });
   const placements = model.items.filter((item) => item.placement !== null && item.source !== null).map((item) => {
     const placement = item.placement!;

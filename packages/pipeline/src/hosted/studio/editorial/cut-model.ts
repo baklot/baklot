@@ -51,7 +51,7 @@ export interface StudioCutModel {
   readonly fps: number;
   readonly frames: number;
   readonly items: readonly StudioCutItem[];
-  readonly joins: readonly { readonly at: number; readonly from: string; readonly to: string; readonly method: string; readonly frames: number }[];
+  readonly joins: readonly { readonly at: number; readonly from: string; readonly to: string; readonly method: string; readonly frames: number; readonly effect?: string }[];
   readonly silences: SoundEdit["intentionalSilences"];
   readonly timeline: Timeline;
   readonly soundEdit: SoundEdit;
@@ -108,6 +108,7 @@ export function cutModelOf(
   }
   const joins = timeline.transitions.map((join) => ({
     at: starts.get(join.to)!, from: join.from, to: join.to, method: join.method, frames: join.frames,
+    ...(join.effect === undefined ? {} : { effect: join.effect.kind }),
   }));
   return { fps: timeline.fps, frames, items: [...picture, ...sound], joins, silences: soundEdit.intentionalSilences, timeline, soundEdit };
 }

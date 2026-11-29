@@ -307,6 +307,35 @@ export function bridgeUnit(from: string, to: string): StudioUnitRef {
   return { kind: "bridge", id: `${BRIDGE_UNIT_PREFIX}${from}~${to}`, params: { from, to } };
 }
 
+/** The shot ids a passage joins, in order: the compiled plan's passage, else the passage document's own segments. Null when neither names it. */
+export function studioPassageSegments(state: StudioBindingState, id: string): readonly string[] | null {
+  if (state.plan.ok) {
+    const planned = state.plan.plan.passages.find((passage) => passage.id === id);
+    if (planned !== undefined) return planned.segments;
+  }
+  const content = state.artifacts.get(passageUnit(id).id)?.content;
+  const segments = typeof content === "object" && content !== null && !Array.isArray(content) ? content["segments"] : undefined;
+  return Array.isArray(segments) && segments.every((item) => typeof item === "string") ? segments as string[] : null;
+}
+
+/**
+ * What a passage resolves to under the state (L-IJ 3.3): its segments and one digest over the passage document's revision and the accepted
+ * take of each segment in segment order. Null until the passage document is current and every segment has an accepted take. A cut places a
+ * passage by this digest, so a passage whose takes or document moved is no longer the one the cut names.
+ */
+export function studioPassageResolve(state: StudioBindingState, id: string): { readonly segments: readonly string[]; readonly digest: string } | null {
+  const passage = state.artifacts.get(passageUnit(id).id);
+  const segments = studioPassageSegments(state, id);
+  if (passage === undefined || segments === null) return null;
+  const takes: { readonly artifactId: string; readonly digest: string }[] = [];
+  for (const shotId of segments) {
+    const entry = state.qualified?.get("accepted")?.get(shotUnit(shotId).id);
+    if (entry === undefined || !("digest" in entry)) return null;
+    takes.push({ artifactId: entry.artifactId, digest: entry.digest });
+  }
+  return { segments, digest: studioDigest({ passage: { artifactId: passage.artifactId, revision: passage.revision, digest: passage.digest }, takes }) };
+}
+
 /** The unit a unit id names, or null for an id no studio unit carries. */
 export function studioUnitOf(unitId: string): StudioUnitRef | null {
   if (unitId === INTENT_UNIT.id) return INTENT_UNIT;
