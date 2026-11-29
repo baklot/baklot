@@ -630,7 +630,9 @@ export function studioStageStatusOf(stage: StudioStageDefinition, notApplicable:
       engine.status === "waiting_agent" && grant === undefined ? [{ text: "Connect an assistant", path: "/account/agents" }] : []);
   }
   if (engine?.status === "cancelled") return result("pending", "Cancelled");
-  if (stage.flow.waitsForLock && current !== null && ("call" in current ? current.call === "accept" : current.outcome === "accepted")) {
+  // A sound-only First cut waits on no lock, but its timeline and sound edit derive from the recording set: after a take is replaced it
+  // can no longer be locked, so an acceptance of the old cut must not still read Accepted.
+  if ((stage.flow.waitsForLock || (medium === "audio" && stage.id === "cut")) && current !== null && ("call" in current ? current.call === "accept" : current.outcome === "accepted")) {
     for (const ref of binding?.artifacts ?? []) {
       const currency = studioArtifactCurrency(production.state, ref.artifactId);
       if (currency.recorded !== null && !currency.current) return result("stale", "Out of date");
