@@ -4,6 +4,7 @@ import { nowOf } from "../controller-core.ts";
 import { readStudioArtifact } from "../artifact-store.ts";
 import { studioDeliveryManifestFiles } from "../delivery/manifest-files.ts";
 import { releaseDecision } from "../delivery/release.ts";
+import { studioPackageCheckPassed } from "../delivery/package-check.ts";
 import { readStudioRightsHold } from "../production-rights.ts";
 import { studioRightsHoldDetail } from "../rights-ledger.ts";
 import { studioDecisionBinding } from "../graph.ts";
@@ -21,7 +22,7 @@ const GATES: readonly { readonly id: StageId; readonly label: string; readonly s
 
 async function gateRows(ctx: StudioStageContext) {
  const reads = ctx.reads;
- const frame = await readStudioProductionFrame(ctx.rt, ctx.address, ctx.person, { reads, hasPasskey: true, timeZone: "UTC" });
+ const frame = await readStudioProductionFrame(ctx.rt, ctx.address, { kind: "person", accountId: ctx.address.accountId }, { reads, hasPasskey: true, timeZone: "UTC" });
  const stages = new Map(frame.phases.flatMap((phase) => phase.stages.map((stage) => [stage.id as StageId, stage] as const)));
  return GATES.map((gate) => {
   const stage = stages.get(gate.id);
@@ -69,7 +70,7 @@ async function status(ctx: { readonly production: StudioProductionView }): Promi
  const approvals = review.versions.flatMap((record) => record.decisions).filter((decision) => decision.stage === "package" && decision.decision === "approve" && studioSubjectKey(decision.stage, decision.subject) === key);
  if (approvals.length === 0) return null;
  const live = studioDecisionBinding(state, "package", { kind: "production" });
- const inForce = live.ok && approvals.some((decision) => review.head!.current[key] === decision.version && HUMAN_CURRENCY_KEYS.every((digest) => live.binding[digest] === decision.digests[digest]));
+ const inForce = studioPackageCheckPassed(ctx.production) && live.ok && approvals.some((decision) => review.head!.current[key] === decision.version && HUMAN_CURRENCY_KEYS.every((digest) => live.binding[digest] === decision.digests[digest]));
  return inForce ? null : { stamp: "stale", word: "Out of date", line: "", links: [], engine: null };
 }
 

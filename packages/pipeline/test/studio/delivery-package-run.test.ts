@@ -8,7 +8,7 @@ import type { StudioLocalStack } from "../../../../apps/studio/server/local-stac
 import { acceptDeliveryFixtureStage, seedDeliveryCut, writeDeliveryFixturePrograms, writeDeliveryFixtureSpecifications } from "../../../../apps/studio/proof/fixtures/delivery-production.ts";
 import { ADDRESS, OPTIONS, clock, runGate, writeNamedDocument, type Seeded } from "./fixtures/produce-flow.ts";
 import { studioRuntime } from "./fixtures/l-prod-world.ts";
-import { CUT_UNIT } from "../../src/hosted/studio/contract.ts";
+import { CUT_UNIT, DELIVER_UNIT, studioArtifactIndexPath } from "../../src/hosted/studio/contract.ts";
 import { advanceStudioDeliveryWork, readLatestStudioDeliveryWork, runStudioDeliveryWork, StudioDeliveryFailure, StudioDeliverySuperseded, type StudioDeliveryLease } from "../../src/hosted/studio/delivery/work.ts";
 import { runStudioPackageWork, studioPackageStart } from "../../src/hosted/studio/delivery/package.ts";
 import { advanceFinalLock } from "../../src/hosted/studio/editorial/finishing-advance.ts";
@@ -83,6 +83,7 @@ test("a locked cut packs a handoff, its review source validates, and the gate ha
     const { world, rt } = await packageWorld();
     const pack = await packageRun(rt);
     expect(pack.state, JSON.stringify(pack.failure)).toBe("finished");
+    expect(await studioPackageStart(rt, ADDRESS)).toBeNull();
     if (pack.outputs?.kind !== "package") throw new Error("missing package outputs");
     expect(pack.outputs.gate).toBeNull();
     const manifest = await readStudioArtifact(world.db, { ...ADDRESS, artifactId: "delivery-manifest" });
@@ -240,6 +241,40 @@ test("a crashed package resumes after its manifest without making a new revision
   });
 }, 300_000);
 
+test("a package resumes when review media exists but the gate was not enqueued", async () => {
+  await scoped(async () => {
+    const { world, rt } = await packageWorld();
+    let now = clock();
+    const runtime = { ...rt, clock: () => now, measure: measuring("pass") };
+    const [id] = await advanceStudioDeliveryWork(runtime, ADDRESS, { kind: "state", cause: "before-gate" });
+    let crash = true;
+    const db = {
+      get: world.db.get.bind(world.db),
+      listActions: world.db.listActions.bind(world.db),
+      transaction: <T>(body: Parameters<typeof world.db.transaction<T>>[0]) => world.db.transaction((tx) => body({
+        ...tx,
+        create: (path, value) => {
+          if (crash && path.startsWith("hostedAccounts/") && path.includes("/actions/")) {
+            crash = false;
+            throw new Error("crash before gate enqueue");
+          }
+          tx.create(path, value);
+        },
+      })),
+    };
+    await expect(runStudioDeliveryWork({ ...runtime, db }, ADDRESS, id!, { runner: "crashed" })).rejects.toThrow("crash before gate enqueue");
+    const manifest = await readStudioArtifact(world.db, { ...ADDRESS, artifactId: "delivery-manifest" });
+    if (!manifest) throw new Error("missing manifest");
+    expect(await studioReviewMediaFor(world.db, ADDRESS, "package", manifest.revision.revision)).not.toBeNull();
+    now += 3_600_000;
+    expect(await advanceStudioDeliveryWork(runtime, ADDRESS, { kind: "state", cause: "resume-gate" })).toContain(id!);
+    const resumed = await runStudioDeliveryWork(runtime, ADDRESS, id!, { runner: "resumed" });
+    expect(resumed.state).toBe("finished");
+    expect(resumed.outputs?.kind === "package" && resumed.outputs.gate?.result).toBe("pass");
+    expect((await readStudioArtifact(world.db, { ...ADDRESS, artifactId: "delivery-manifest" }))?.revision).toEqual(manifest.revision);
+  });
+}, 300_000);
+
 for (const outcome of ["unchecked", "fail", "pass"] as const) {
   test(`package review ${outcome === "pass" ? "opens after pass" : `refuses ${outcome} check`}`, async () => {
     await scoped(async () => {
@@ -296,5 +331,38 @@ test("a finished package retries when its review media failed", async () => {
     if (retried.outputs?.kind !== "package") throw new Error("missing retried package outputs");
     expect(retried.outputs.manifest).toEqual(first.outputs.manifest);
     expect((await studioReviewMediaFor(world.db, ADDRESS, "package", first.outputs.manifest.revision))?.state.state).toBe("queued");
+  });
+}, 300_000);
+
+test("package review refuses when its checked binding moves during opening", async () => {
+  await scoped(async () => {
+    const { world, rt } = await packageWorld();
+    expect((await packageRun({ ...rt, measure: measuring("pass") })).state).toBe("finished");
+    const manifest = await readStudioArtifact(world.db, { ...ADDRESS, artifactId: "delivery-manifest" });
+    if (!manifest || !manifest.content || typeof manifest.content !== "object" || Array.isArray(manifest.content)) throw new Error("missing manifest");
+    const handoff = manifest.content.handoff as { [key: string]: Json };
+    const indexPath = studioArtifactIndexPath(ADDRESS.accountId, ADDRESS.productionId, "delivery-manifest");
+    let indexReads = 0;
+    const db = {
+      get: async <T>(path: string): Promise<T | null> => {
+        if (path === indexPath && ++indexReads === 3) {
+          await writeStudioArtifact(world.db, {
+            ...ADDRESS, artifactId: "delivery-manifest", type: "delivery-manifest", baseRevision: manifest.revision.revision,
+            content: { ...manifest.content as { [key: string]: Json }, handoff: { ...handoff, name: "checked-new.otioz" } },
+            author: { kind: "system", component: "master" }, origin: "transform", inputs: manifest.revision.inputs,
+            inputDigest: manifest.revision.inputDigest ?? undefined, summary: "Replace the handoff."
+          }, OPTIONS);
+          await runGate(world.db, world.release, DELIVER_UNIT, "package", "instrument");
+        }
+        return world.db.get<T>(path);
+      },
+      transaction: world.db.transaction.bind(world.db),
+      listActions: world.db.listActions.bind(world.db),
+    };
+    const input = { release: world.release, eligibleReviewersByRole: {}, viewingDigests: [], workingDocumentsShown: [] };
+    await expect(openStudioPackageReview(db, ADDRESS, input, OPTIONS)).rejects.toMatchObject({
+      name: "StudioControllerRefused", reasons: ["the package changed while opening the review"],
+    });
+    expect(indexReads).toBeGreaterThanOrEqual(3);
   });
 }, 300_000);

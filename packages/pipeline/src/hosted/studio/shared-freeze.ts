@@ -82,7 +82,7 @@ export async function writeStudioSharedFreeze(tx: StateTransaction, prepared: St
   tx.set(studioSharedFreezePath(prepared.address), checked.value);
 }
 
-/** A freeze is current only while its approval remains the latest decision of the current package review. */
+/** Freeze currency is input-digest based; readStudioRelease also requires a current passing package check. */
 export async function currentStudioSharedFreezeFrom(reader: Pick<StateTransaction, "get">, address: StudioAddress, stored: unknown): Promise<StudioSharedFreeze | null> {
     if (stored === null) return null;
     const checked = validateSharedFreeze(stored);

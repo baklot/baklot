@@ -1,6 +1,6 @@
 import { StateConflict, type StateDatabase } from "../../production-state.ts";
 import { nowOf, type StudioAddress, type StudioReader } from "../controller-core.ts";
-import { openStudioPackageReview, readStudioProductionView } from "../controller.ts";
+import { openStudioPackageReview } from "../controller.ts";
 import { studioDigest, studioReviewConsumedPath, studioSubjectKey, type StudioPerson, type StudioRuntime } from "../contract.ts";
 import { studioDecisionBinding } from "../graph.ts";
 import { readStudioRightsHold } from "../production-rights.ts";
@@ -31,10 +31,10 @@ function joined(words: readonly string[]): string {
 }
 
 /** The first unmet condition of a release, in the order the person reads it, and the stamps it was read from. */
-export async function studioReleaseReadiness(rt: StudioRuntime, address: StudioAddress, person: StudioPerson, reads: StudioReads): Promise<StudioReleaseReadiness> {
+export async function studioReleaseReadiness(rt: StudioRuntime, address: StudioAddress, _person: StudioPerson, reads: StudioReads): Promise<StudioReleaseReadiness> {
  const registry = loadStudioStageRegistry();
  const depends = [...(registry.byId.release.flow.gate ?? []), "master-spec" as const] as readonly StageId[];
- const frame = await readStudioProductionFrame(rt, address, person, { reads, hasPasskey: true, timeZone: "UTC" });
+ const frame = await readStudioProductionFrame(rt, address, { kind: "person", accountId: address.accountId }, { reads, hasPasskey: true, timeZone: "UTC" });
  const stamps = new Map(frame.phases.flatMap((phase) => phase.stages.map((stage) => [stage.id as StageId, stage.stamp] as const)));
  const stamped = depends.map((id) => ({ id, stamp: stamps.get(id) ?? ("pending" as StageStamp) }));
  const waiting = stamped.filter((item) => item.stamp !== "passed").map((item) => RELEASE_STAGE_NAMES[item.id] ?? registry.byId[item.id]?.label ?? item.id);
@@ -42,8 +42,6 @@ export async function studioReleaseReadiness(rt: StudioRuntime, address: StudioA
  const hold = await readStudioRightsHold(rt.db, address, new Date(nowOf(rt)).toISOString());
  if (hold !== null) return { ready: false, why: `${hold.use.subject}: ${studioRightsHoldDetail(hold)}`, stamps: stamped };
  if (await readStudioPlacement(rt.db, address) === null) return { ready: false, why: "This production is being moved into its project. Reload the page to see it.", stamps: stamped };
- const view = await readStudioProductionView(rt.db, address, reads.release);
- if (!studioPackageCheckPassed(view)) return { ready: false, why: "Release waits for the package check. See Measured by tools on the handoff.", stamps: stamped };
  return { ready: true, why: null, stamps: stamped };
 }
 
@@ -89,9 +87,6 @@ interface ReleaseFence {
  readonly source: StudioStageSourceFence;
  readonly heads: string;
 }
-function releaseSourceDigest(source: StudioStageSourceFence): string {
- return studioDigest({ ...source, reviewSequence: null });
-}
 async function releaseHeads(reader: StudioReader, address: StudioAddress): Promise<string> {
  return studioDigest(await Promise.all(RELEASE_INPUTS.map(async (id) => ({
   id, calls: await readStageCallsHead(reader, address, id), notes: await readStageNotesHead(reader, address, id),
@@ -99,7 +94,7 @@ async function releaseHeads(reader: StudioReader, address: StudioAddress): Promi
 }
 async function assertReleaseFence(reader: StudioReader, address: StudioAddress, fence: ReleaseFence): Promise<void> {
  const source = await readStageSourceFence(reader, address, fence.source.series?.id ?? null);
- if (releaseSourceDigest(source) !== releaseSourceDigest(fence.source) || await releaseHeads(reader, address) !== fence.heads)
+ if (studioDigest(source) !== studioDigest(fence.source) || await releaseHeads(reader, address) !== fence.heads)
   throw new StudioStageCallRefused("view_changed", "The release prerequisites changed before the decision was recorded.");
 }
 function fencedReleaseRuntime(rt: StudioRuntime, address: StudioAddress, fence: ReleaseFence): StudioRuntime {
