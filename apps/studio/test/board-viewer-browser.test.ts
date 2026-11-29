@@ -132,8 +132,11 @@ test("the board, the starts line, the direction-book sketch and the source recor
     // The board's own sheet never answers: the page draws when its deadline has passed, with no sheet, and its text still reads as words.
     const plain = await browser.context.newPage();
     await plain.route("**/l-board-*.css", () => undefined);
-    await plain.goto(`${stack.origin}/studio/${pid}/storyboard`, { waitUntil: "load" });
-    await plain.waitForSelector('main[data-screen="storyboard"][data-ready="true"]', { timeout: 20_000 });
+    // Wait for the navigation to commit, not for `load`: a held request for a sheet the page added before it loaded keeps `load` from firing at all, so a
+    // goto that waits for it hits Playwright's 30 s default on a loaded runner (it did, at 32.58 s). The ready wait below is the page's own proof it drew,
+    // and it is allowed far longer than the 8 s sheet deadline it waits out.
+    await plain.goto(`${stack.origin}/studio/${pid}/storyboard`, { waitUntil: "commit" });
+    await plain.waitForSelector('main[data-screen="storyboard"][data-ready="true"]', { timeout: 60_000 });
     expect(await plain.locator('link[href^="/l-board-"]').count()).toBe(0);
     expect(await plain.locator("ol.board").evaluate((element) => getComputedStyle(element).display)).toBe("block");
     const caption = plain.locator("li", { has: plain.locator('.frame[data-shot="SH01"]') }).locator("figcaption");
