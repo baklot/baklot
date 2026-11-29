@@ -2491,7 +2491,10 @@ async function queueMakeAgainOnce(rt: StudioRuntime, address: StudioAddress, inp
     if (choice.choice === "studio" && isStudioEditorialStage(previous.stageId)
       && (previous.hold?.detail === STUDIO_EDITORIAL_PRICE_LINE || !await hasFiniteStudioWorkBudget(tx, address, previous)))
       throw new StateConflict(STUDIO_EDITORIAL_PRICE_LINE);
-    const inheritedBudget = await studioActionBudgetId(tx, address, { studioWorkId: previous.workId });
+    // Make again is the owner's own new act: it never reuses the price an earlier act confirmed (a ceiling is never raised, a new price is a new record). Analysis work
+    // (a make, a revise, a read of something that is not editorial) runs under the standing limits like any work a person starts. Editorial work keeps the finite call
+    // budget its stage requires, or the owner's own confirmation of this make.
+    const inheritedBudget = isStudioEditorialStage(previous.stageId) ? await studioActionBudgetId(tx, address, { studioWorkId: previous.workId }) : null;
     const attempt = previous.attempt + 1; const id = studioAgentWorkId(address.productionId, previous.stageId, previous.kind, previous.role, previous.inputBindingDigest, attempt);
     if (await readAgentWork(tx, address, id)) throw new StateConflict("nothing_to_make_again");
     const old = checkedWork({ ...previous, state: "superseded", lease: null, hold: null, updatedAt: at });

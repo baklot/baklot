@@ -1,5 +1,6 @@
 import { studioStudyAwaitingPrice, studioStudyHeldPrice } from "./study-price.ts";
 import { studioAnimaticAwaitingPrice, studioAnimaticHeldPrice } from "./animatic-price.ts";
+import { studioPriceConfirmations } from "./decision-price.ts";
 import { STUDIO_AGENT_ROLES } from "../../../../core/src/studio/agent-roles.ts";
 import { studioAgentReadSchema, type StudioAgentCandidate, type StudioAgentRead } from "../../../../core/src/studio/agent-work.ts";
 import { statusReasonCodeSchema, type ArtifactRef, type ControlMedium, type CreativeStation, type Principal, type StatusReasonCode, type WorkflowStatus } from "../../../../core/src/studio/common.ts";
@@ -229,6 +230,14 @@ export interface StudioStageStarts {
   readonly accept: { readonly line: string; readonly links: readonly StudioLineLink[] } | null;
   readonly sendBack: { readonly line: string; readonly links: readonly StudioLineLink[] } | null;
 }
+/** One call's price confirmation: `needed` shows the owner the price and a Confirm button; `confirmed` says what was confirmed. */
+export interface StudioPriceConfirmation { readonly state: "needed" | "confirmed"; readonly line: string }
+export interface StudioPriceConfirmations {
+  readonly accept: StudioPriceConfirmation | null;
+  readonly sendBack: StudioPriceConfirmation | null;
+  /** By choice id, for a decision with model choices: each choice that starts paid work. */
+  readonly choices?: Readonly<Record<string, StudioPriceConfirmation>>;
+}
 export type StudioStageCall = (
   | { readonly kind: "not_applicable"; readonly text: string; readonly go: StageLink | null; readonly next: StageLink | null }
   | {
@@ -242,6 +251,8 @@ export type StudioStageCall = (
     readonly accept: { readonly label: string; readonly enabled: boolean; readonly why: string | null; readonly whyLinks: readonly StudioLineLink[]; readonly passkey: boolean; readonly hasPasskey: boolean };
     readonly sendBack: { readonly enabled: boolean; readonly passkey: boolean };
     readonly invite: StudioLineLink | null;
+    /** Owner only: whether the owner has confirmed the price of what a member's decision on each call would start. */
+    readonly priceConfirmation?: StudioPriceConfirmations;
   }
   | { readonly kind: "made"; readonly outcome: "accepted" | "sent_back"; readonly by: string; readonly at: string; readonly line: string; readonly passkey: boolean; readonly question: string | null; readonly next: StageLink | null; readonly sendBack?: { readonly enabled: boolean; readonly passkey: false }; readonly starts?: StudioStageStarts | null; readonly startsDigest?: string }
   | { readonly kind: "running"; readonly line: string; readonly question: string | null; readonly target: StageLink | null }
@@ -2257,6 +2268,8 @@ async function viewOnce(rt: StudioRuntime, address: StudioAddress, person: Studi
   if (stageId === "storyboard" && selected.notApplicable === null && await readStudioStudyRouteHold(rt.db, address, "storyboard")) {
     status = { ...status, stamp: "held", word: "Held", line: "The storyboard study waits for a verified image route.", links: [] };
   }
+  // The owner confirms the price of what a member's decision starts, first: each paid call says whether this owner has confirmed it.
+  if (call.kind === "decide") call = { ...call, priceConfirmation: await studioPriceConfirmations(rt, address, stageId, startsDetail, call.choices) };
   const callView = currentCallView(selected, madeResult, sourceFence, startsDetail);
   const cost = stageCosts(ledger, stageId);
   const listedSpent = cost.reduce((sum, row) => sum + (row.exact.spentMicros ?? 0), 0);

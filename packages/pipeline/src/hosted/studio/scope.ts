@@ -371,8 +371,12 @@ function memberCall(input: StudioMemberProjectionInput, visible: ReadonlySet<Sta
     const why = notesOpen ? "Each open note needs an answer, or withdraw it, before you accept."
       : input.hasPasskey ? null : "Add a passkey";
     const next = `/studio/${encodeURIComponent(access.address.productionId)}/${stageId}`;
+    // A member is never shown an amount: only whether the owner has confirmed the price of what this call would start.
+    const owners = stage.call.kind === "decide" ? stage.call.priceConfirmation : undefined;
+    const asked = [owners?.accept, owners?.sendBack, ...Object.values(owners?.choices ?? {})].filter((item) => item !== null && item !== undefined);
+    const priceNote = asked.length === 0 ? null : asked.every((item) => item.state === "confirmed") ? "The owner has confirmed the price." : "The owner must confirm the price first.";
     return {
-      kind: "decide", question: stage.stage.question, starts: null,
+      kind: "decide", question: stage.stage.question, starts: null, ...(priceNote === null ? {} : { note: priceNote }),
       accept: {
         label: definitionFor(registry, stageId, input.medium ?? "picture").accept, enabled: why === null, why,
         whyLinks: why === "Add a passkey" ? [{ text: "Add a passkey", path: `/account/passkey?next=${encodeURIComponent(next)}` }] : [],

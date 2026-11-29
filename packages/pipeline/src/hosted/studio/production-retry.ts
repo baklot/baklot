@@ -19,6 +19,8 @@ import { StateValueIntegrityError, assertStateMutationBudget } from "../state-va
 import { hostedProductionPath, type Production } from "../production-state.ts";
 import { deliverStudioJournalAct } from "./act-journal.ts";
 import { prepareStudioActJournal, type StudioActToken } from "./act-journal-store.ts";
+import { newStudioCallBudget, studioCallBudgetId } from "./call-budget.ts";
+import { studioRetryHeldPrice } from "./production-price.ts";
 import { studioDigest, type StudioPerson, type StudioRuntime } from "./contract.ts";
 import { readStudioHead, type StudioAddress } from "./controller-core.ts";
 import {
@@ -41,6 +43,8 @@ export interface StudioRetryInput {
   readonly shotId: string;
   /** The retry the page showed: the id of the hold the person saw, with the inputs the step would run under. */
   readonly retryId: string;
+  /** The digest of the price the card showed beside Try again: the press records that price as the budget the retry draws on, and a price that moved is refused. */
+  readonly priceDigest?: string | undefined;
   readonly expectedEpoch?: string | null;
 }
 
@@ -66,6 +70,10 @@ export async function studioRetryHeldStep(rt: StudioRuntime, address: StudioAddr
   if (inputDigest === null) throw new StudioStageCallRefused("not_open", "That step's inputs cannot be read now.");
   const retryId = studioRetryId({ stageId, shotId: input.shotId, kind, heldAt: held.attempt.at, tries: held.tries, inputDigest });
   if (retryId !== input.retryId) throw new StudioStageCallRefused("view_changed", "The step changed while you were looking at it.");
+  // The price the card showed: recomputed now, and the press must name its digest. No finite price is no Try again, and a price that moved is refused.
+  const price = await studioRetryHeldPrice(rt, address, read, input.shotId, kind, retryId);
+  if (price.kind !== "priced") throw new StudioStageCallRefused("not_eligible", price.line);
+  if (input.priceDigest !== price.digest) throw new StudioStageCallRefused("price_changed", "The price changed since this page showed it.");
   // Work that blocks the production is outstanding: work an earlier Resume left held, which nothing will run before a later Resume, or an
   // action of another owner (an agent's read, a check of the intent). The driver stops at it and keeps nothing, so a press recorded now
   // would be heard by no one: the person is told why and what to do, and nothing is recorded. Held work cannot appear within one hold, and
@@ -87,8 +95,10 @@ export async function studioRetryHeldStep(rt: StudioRuntime, address: StudioAddr
       format: STUDIO_RETRY_FORMAT, id: retryId, productionId: address.productionId, stageId, shotId: input.shotId, kind,
       heldAt: held.attempt.at, tries: held.tries, inputDigest, actor: { kind: "person", accountId: input.person.accountId }, createdAt: new Date(now).toISOString(),
     };
-    assertStateMutationBudget([...(record === null ? [] : [record]), ...journal.mutationDocuments()]);
+    const budget = record === null ? null : newStudioCallBudget(address, studioCallBudgetId("retry", retryId), price.ceilingMicros);
+    assertStateMutationBudget([...(record === null ? [] : [record]), ...(budget === null ? [] : [budget.value]), ...journal.mutationDocuments()]);
     if (record !== null) tx.create(path, record);
+    if (budget !== null) tx.create(budget.path, budget.value);
     journal.write();
     return continuation;
   });

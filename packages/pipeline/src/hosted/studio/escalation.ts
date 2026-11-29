@@ -311,6 +311,15 @@ export function studioEscalationConsentPath(address: StudioAddress, challengeId:
  return `${studioReviewChallengePath(address.accountId, address.productionId, challengeId)}/escalationChoice/current`;
 }
 
+/**
+ * The signed maximum of the choice a challenge consented to: what a model choice may spend, and the amount the decision's budget is
+ * recorded at. Null for a choice that costs nothing and for a challenge with no consent.
+ */
+export async function studioEscalationConsentMaximum(reader: Reader, address: StudioAddress, challengeId: string): Promise<number | null> {
+ const consent = await reader.get<StudioEscalationConsent>(studioEscalationConsentPath(address, challengeId));
+ return consent === null || typeof consent.maximumMicros !== "number" ? null : consent.maximumMicros;
+}
+
 /** Records the consent of a prepared escalation call once. A second record of the same challenge must be the same consent. */
 export async function recordStudioEscalationConsent(db: StateDatabase, address: StudioAddress, input: { readonly challengeId: string; readonly shotId: string; readonly selection: StudioEscalationSelection }): Promise<StudioEscalationConsent> {
  const consent: StudioEscalationConsent = { challengeId: input.challengeId, shotId: input.shotId, choiceId: input.selection.choice.id, maximumMicros: input.selection.choice.maximumMicros, choicesDigest: input.selection.choicesDigest };

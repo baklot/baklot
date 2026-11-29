@@ -43,6 +43,7 @@ import { studioAgentReviewSource } from "./agent-review-source.ts";
 import { loadStudioAgentTasks } from "../../../packages/pipeline/src/hosted/studio/agent-instructions.ts";
 import { providersAgentReadiness } from "../../../packages/pipeline/src/hosted/studio/agent-readiness.ts";
 import { agentWorkRoutes } from "./routes/agent-work.ts";
+import { decisionPriceRoutes } from "./routes/decision-prices.ts";
 import { toolsRoutes } from "./routes/tools.ts";
 import { studioLiveRoutes } from "./routes/live.ts";
 import { createStudioProductionPort } from "../../../packages/pipeline/src/hosted/studio/production-work.ts";
@@ -178,6 +179,7 @@ export function createStudioRequestListener(deps: StudioServerDeps, extraModules
     [studioLimitsViewRoute],
     operatorTariffRoutes(served),
     agentWorkRoutes(runtime),
+    decisionPriceRoutes(runtime),
     toolsRoutes(runtime.release ?? STUDIO_GATE_RELEASE),
     studioLiveRoutes(runtime),
   ];

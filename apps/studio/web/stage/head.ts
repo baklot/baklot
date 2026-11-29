@@ -223,6 +223,23 @@ function decideRegion(view: StudioStageView, call: DecideCall, actions: StageScr
     : h("div", { class: "choices" }, choices.map(({ choice, button }) =>
       h("div", null, button, h("p", null, choice.line), choice.why === null ? null : h("p", null, choice.why),
         choice.link === null ? null : h("a", { href: choice.link.href }, choice.link.label))), addPasskey);
+  // The owner confirms the price of what an approver's or a screener's decision starts, first: the server says what each call needs and what was confirmed.
+  const confirmation = (name: string, item: { readonly state: "needed" | "confirmed"; readonly line: string } | null | undefined, input: { readonly call: "accept" | "send_back" | "choose"; readonly choice?: string }): HTMLElement | null => {
+    if (item === null || item === undefined || view.viewer.kind !== "owner") return null;
+    if (item.state === "confirmed") return h("p", { class: "call-then", "data-price": "confirmed", "data-call": name }, item.line);
+    const button = h("button", { type: "button", "data-action": "confirm-price", "data-call": name }, "Confirm this price");
+    button.addEventListener("click", () => {
+      button.disabled = true;
+      void api.confirmDecisionPrice(view.productionId, view.stage.id, { viewDigest: view.viewDigest, startsDigest: call.startsDigest ?? "", ...input })
+        .then(() => actions.reload()).catch((error: unknown) => { show(stageRefusal(error)); button.disabled = false; });
+    });
+    return h("div", { class: "toolbar" }, button, h("p", { class: "call-then", "data-price": "needed", "data-call": name }, item.line));
+  };
+  const prices = [
+    confirmation("accept", call.priceConfirmation?.accept, { call: "accept" }),
+    confirmation("send-back", call.priceConfirmation?.sendBack, { call: "send_back" }),
+    ...Object.entries(call.priceConfirmation?.choices ?? {}).map(([id, item]) => confirmation(`choose-${id}`, item, { call: "choose", choice: id })),
+  ];
   return h(
     "div",
     { class: "stage-call" },
@@ -232,6 +249,7 @@ function decideRegion(view: StudioStageView, call: DecideCall, actions: StageScr
     // What each call starts and the most it can cost, as the server printed it from the ceiling admission enforces.
     call.starts?.accept == null ? null : h("p", { class: "call-then", "data-starts": "accept" }, linkedLine(call.starts.accept.line, call.starts.accept.links)),
     call.starts?.sendBack == null ? null : h("p", { class: "call-then", "data-starts": "send-back" }, linkedLine(call.starts.sendBack.line, call.starts.sendBack.links)),
+    ...prices,
     controls,
     call.accept.why === null ? null : h("p", { class: "call-then" }, linkedLine(call.accept.why, call.accept.whyLinks)),
     // The person who makes this call may not be on the production yet: the server says whom to invite.

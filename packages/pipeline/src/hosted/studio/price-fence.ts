@@ -32,10 +32,10 @@ export async function studioPriceFence(reader: StudioReader, address: StudioAddr
 
 /**
  * Whether a decision would start paid work whose price its recorder was not shown: the owner's own preview could not bound it
- * (`"unbounded"`), or an approver, whose page hides prices, would start any paid work, priced or not (work in no call price still reserves production funds). Either is refused (`price_unconfirmed`).
+ * (`"unbounded"`), which is refused (`price_unconfirmed`). A member's decision is covered by the owner's confirmation (decision-price.ts).
  */
-export function studioDecisionPriceUnconfirmed(input: { readonly shown: StudioCallCeiling; readonly approverStartsPaidWork: boolean }): boolean {
-  return input.shown === "unbounded" || input.approverStartsPaidWork;
+export function studioDecisionPriceUnconfirmed(input: { readonly shown: StudioCallCeiling }): boolean {
+  return input.shown === "unbounded";
 }
 
 /** Where a prepared decision keeps the price it was prepared under, until its passkey step records it. */
@@ -43,15 +43,25 @@ export function studioPriceFencePath(address: StudioAddress, challengeId: string
   return `${hostedProductionPath(address.accountId, address.productionId)}/priceFences/${challengeId}`;
 }
 
+/**
+ * What a member's decision stands on when it starts paid work: the owner's confirmed price for this stage and call (decision-price.ts),
+ * which the recording spends. A decision that starts no paid work is `free`. A member's prepared price with neither was prepared before
+ * the owner confirmed first, and is refused where it is recorded.
+ */
+export type StudioPreparedConsumes =
+  | { readonly kind: "owner_price"; readonly stageId: string; readonly call: "accept" | "send_back" | "choose"; readonly whatDigest: string }
+  | { readonly kind: "free" };
+
 /** The price a decision was prepared under: the fence of the settings it stood on, and the amount the person was shown (null where none was). */
 export interface StudioPreparedPrice {
   readonly fence: string;
   readonly ceilingMicros: StudioCallCeiling;
+  readonly consumes?: StudioPreparedConsumes;
 }
 
 /** The record a decision's preparation writes, in the transaction that creates its challenge. */
-export function studioPreparedPriceWrite(address: StudioAddress, challengeId: string, price: StudioPreparedPrice): { readonly path: string; readonly value: { readonly format: "studio-price-fence-v1"; readonly fence: string; readonly ceilingMicros: StudioCallCeiling } } {
-  return { path: studioPriceFencePath(address, challengeId), value: { format: "studio-price-fence-v1", fence: price.fence, ceilingMicros: price.ceilingMicros } };
+export function studioPreparedPriceWrite(address: StudioAddress, challengeId: string, price: StudioPreparedPrice): { readonly path: string; readonly value: { readonly format: "studio-price-fence-v1"; readonly fence: string; readonly ceilingMicros: StudioCallCeiling; readonly consumes?: StudioPreparedConsumes } } {
+  return { path: studioPriceFencePath(address, challengeId), value: { format: "studio-price-fence-v1", fence: price.fence, ceilingMicros: price.ceilingMicros, ...(price.consumes === undefined ? {} : { consumes: price.consumes }) } };
 }
 
 /** Refuses with `price_changed` when the settings the price stands on moved since the fence was taken. */
@@ -59,9 +69,24 @@ export async function assertStudioPriceFence(reader: StudioReader, address: Stud
   if (await studioPriceFence(reader, address) !== fence) throw new StudioStageCallRefused("price_changed", "the price this call showed has changed");
 }
 
+function consumesOf(value: unknown): StudioPreparedConsumes | undefined {
+  const item = value as { readonly kind?: unknown; readonly stageId?: unknown; readonly call?: unknown; readonly whatDigest?: unknown } | null;
+  if (item === null || typeof item !== "object") return undefined;
+  if (item.kind === "free") return { kind: "free" };
+  if (item.kind === "owner_price" && typeof item.stageId === "string" && typeof item.whatDigest === "string" && (item.call === "accept" || item.call === "send_back" || item.call === "choose")) {
+    return { kind: "owner_price", stageId: item.stageId, call: item.call, whatDigest: item.whatDigest };
+  }
+  return undefined;
+}
+
 /** The price a decision was prepared under, to be checked where its passkey step records it. Null when none was kept. */
 export async function readStudioPreparedPrice(reader: StudioReader, address: StudioAddress, challengeId: string): Promise<StudioPreparedPrice | null> {
-  const stored = await reader.get<{ readonly format: string; readonly fence: string; readonly ceilingMicros?: number | "unbounded" | null } | null>(studioPriceFencePath(address, challengeId));
+  const stored = await reader.get<{ readonly format: string; readonly fence: string; readonly ceilingMicros?: number | "unbounded" | null; readonly consumes?: unknown } | null>(studioPriceFencePath(address, challengeId));
   if (stored?.format !== "studio-price-fence-v1" || typeof stored.fence !== "string") return null;
-  return { fence: stored.fence, ceilingMicros: stored.ceilingMicros === "unbounded" ? "unbounded" : typeof stored.ceilingMicros === "number" && Number.isSafeInteger(stored.ceilingMicros) && stored.ceilingMicros >= 0 ? stored.ceilingMicros : null };
+  const consumes = consumesOf(stored.consumes);
+  return {
+    fence: stored.fence,
+    ceilingMicros: stored.ceilingMicros === "unbounded" ? "unbounded" : typeof stored.ceilingMicros === "number" && Number.isSafeInteger(stored.ceilingMicros) && stored.ceilingMicros >= 0 ? stored.ceilingMicros : null,
+    ...(consumes === undefined ? {} : { consumes }),
+  };
 }

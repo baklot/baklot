@@ -32,10 +32,11 @@ import { effectiveStageDefinition, loadStudioStageRegistry } from "./stage-regis
 import { readStudioHomeView, readStudioProductionFrame, readStudioStageCallView, readStudioStageView, type StageId, type StudioHomeView, type StudioProductionFrameView, type StudioStageView, type StudioStageViewOptions } from "./stage-view.ts";
 import { studioStageModuleFor } from "./stages/modules.ts";
 import { isStudioEditorialStage, newStudioCallBudget, STUDIO_EDITORIAL_PRICE_LINE, studioCallBudgetId } from "./call-budget.ts";
-import { studioCallStartsDetailed } from "./starts.ts";
+import { readStudioDecisionPrice, studioDecisionPriceHolds, studioDecisionPricePath, studioDecisionPriceQuote, type StudioDecisionPrice } from "./decision-price.ts";
+import { studioEscalationConsentMaximum } from "./escalation.ts";
 import { readAgentExecutor } from "./agent-executor.ts";
-import { assertStudioPriceFence, readStudioPreparedPrice, studioDecisionPriceUnconfirmed, studioPreparedPriceWrite, studioPriceFence } from "./price-fence.ts";
-import { readStudioReviewChallenge, type PreparedStudioDecision, type StudioCandidateDecisionBinding, type StudioDecisionWritePreparation } from "./review.ts";
+import { assertStudioPriceFence, readStudioPreparedPrice, studioDecisionPriceUnconfirmed, studioPreparedPriceWrite, studioPriceFence, type StudioPreparedConsumes } from "./price-fence.ts";
+import { readStudioReviewChallenge, type PreparedStudioDecision, type StudioCandidateDecisionBinding, type StudioDecisionExtraWrite, type StudioDecisionWritePreparation } from "./review.ts";
 import { recordStaleDecisionRefusal } from "./review-refusals.ts";
 import {
  assertStudioProposalConsent,
@@ -394,20 +395,34 @@ export async function studioPrepareStageDecision(rt: StudioRuntime, address: Stu
  // The price this decision was prepared under travels with its challenge to the passkey step that records it: the fence of the
  // settings it stood on, and the amount the page showed, which the work the decision starts then counts against. It is written
  // through the work-fenced database, so a pause or archive that commits first refuses the write and leaves nothing under the production.
- const shownCeiling = (input.call === "accept" ? view.startsCeilings?.accept : view.startsCeilings?.sendBack) ?? null;
- // A person may only record a decision whose price they were shown, and a price that could not be bounded is no price: an
- // approver's page hides prices, and the owner's preview of one is not theirs to confirm.
- // What an approver would start is read from the enumerator itself, not from a page they never saw: every paid start, priced or not.
- const approverStartsPaid = member === undefined ? false : (await studioCallStartsDetailed(rt, address, input.stageId))?.startsPaidWork[input.call === "accept" ? "accept" : "sendBack"] ?? false;
+ const shownCeiling = input.call === "choose" ? null : (input.call === "accept" ? view.startsCeilings?.accept : view.startsCeilings?.sendBack) ?? null;
+ // A person may only record a decision whose price an owner was shown, and a price that could not be bounded is no price. What a decision
+ // would start is read from the enumerator itself, not from a page a member never saw: every paid start, priced or not. A member's decision
+ // that starts paid work is recorded only under the finite price the owner confirmed for exactly this stage, call, choice and work, which
+ // the recording spends (decision-price.ts). One that starts none stands on nothing.
+ const quote = await studioDecisionPriceQuote(rt, address, { stageId: input.stageId, call: input.call, choice, reads: options.reads });
+ let ownerPrice: StudioDecisionPrice | null = null;
+ let consumes: StudioPreparedConsumes | undefined;
+ if (member !== undefined) {
+ if (quote.startsPaid) {
+  ownerPrice = await readStudioDecisionPrice(rt.db, address, input.stageId, input.call);
+  if (!studioDecisionPriceHolds(ownerPrice, { stageId: input.stageId, call: input.call, choice, whatDigest: quote.whatDigest, fence: priceFence, epoch: fenced.epoch })) throw new StudioStageCallRefused("price_unconfirmed", PRICE_UNCONFIRMED);
+  consumes = { kind: "owner_price", stageId: input.stageId, call: input.call, whatDigest: quote.whatDigest };
+ } else consumes = { kind: "free" };
+ }
  if (isStudioEditorialStage(input.stageId) && handlerCall === "send_back"
-  && (await readAgentExecutor(rt.db, address.accountId)).choice === "studio" && view.startsPaidWork?.sendBack !== false
-  && (member !== undefined || typeof shownCeiling !== "number" || view.startsDigest === undefined || input.startsDigest !== view.startsDigest))
-  throw new StudioStageCallRefused("price_unconfirmed", STUDIO_EDITORIAL_PRICE_LINE, STUDIO_EDITORIAL_PRICE_LINE);
- if (studioDecisionPriceUnconfirmed({ shown: shownCeiling, approverStartsPaidWork: approverStartsPaid })) throw new StudioStageCallRefused("price_unconfirmed", PRICE_UNCONFIRMED);
+ && (await readAgentExecutor(rt.db, address.accountId)).choice === "studio" && view.startsPaidWork?.sendBack !== false
+ && (member !== undefined || typeof shownCeiling !== "number" || view.startsDigest === undefined || input.startsDigest !== view.startsDigest))
+ throw new StudioStageCallRefused("price_unconfirmed", STUDIO_EDITORIAL_PRICE_LINE, STUDIO_EDITORIAL_PRICE_LINE);
+ if (studioDecisionPriceUnconfirmed({ shown: shownCeiling })) throw new StudioStageCallRefused("price_unconfirmed", PRICE_UNCONFIRMED);
  const remember = async <T extends PreparedStudioDecision>(decision: T): Promise<T> => {
-  const write = studioPreparedPriceWrite(address, decision.challengeId, { fence: priceFence, ceilingMicros: shownCeiling });
-  await fencedDb.transaction(async (tx) => { tx.set(write.path, write.value); });
-  return decision;
+ // An escalation's choice is priced at its signed maximum, read from the consent its challenge was prepared with: never the send back's price.
+ const chosen = input.call === "choose" ? await studioEscalationConsentMaximum(rt.db, address, decision.challengeId) : null;
+ if (ownerPrice !== null && input.call === "choose" && chosen !== ownerPrice.ceilingMicros) throw new StudioStageCallRefused("price_changed", "the price this call showed has changed");
+ const ceilingMicros = input.call === "choose" ? chosen : ownerPrice !== null ? ownerPrice.ceilingMicros : shownCeiling;
+ const write = studioPreparedPriceWrite(address, decision.challengeId, { fence: priceFence, ceilingMicros, ...(consumes === undefined ? {} : { consumes }) });
+ await fencedDb.transaction(async (tx) => { tx.set(write.path, write.value); });
+ return decision;
  };
  if (member !== undefined && handler.id === "greenlight") {
   return remember(await prepareStudioGreenlight(fencedDb, address, {
@@ -491,14 +506,26 @@ async function recordStageDecision(rt: StudioRuntime, address: StudioAddress, in
   if (member === undefined && input.candidate === undefined && (await readStageAgentState(reader, address, input.stageId)).candidate?.state === "current") throw new StudioStageCallRefused("view_changed", "a candidate is waiting for this decision");
   if (prepared?.call === "accept") assertStageNotesCanAccept(await decisionNotes(reader, address, input.stageId, undefined, decisionCandidate));
   const own = candidateWrites === undefined ? [] : await candidateWrites(reader, decisions);
+  // A member's decision stands on the owner's confirmed price, spent here by this one decision: a challenge prepared before the owner confirmed
+  // first, or a confirmation another decision already spent, records nothing. The record is read here, in the transaction that deletes it.
+  const spent: StudioDecisionExtraWrite[] = [];
+  if (member !== undefined) {
+   const consumes = preparedPrice?.consumes;
+   if (consumes === undefined) throw new StudioStageCallRefused("price_unconfirmed", PRICE_UNCONFIRMED);
+   if (consumes.kind === "owner_price") {
+    const record = await readStudioDecisionPrice(reader, address, consumes.stageId, consumes.call);
+    if (record === null || record.whatDigest !== consumes.whatDigest || record.ceilingMicros !== preparedPrice?.ceilingMicros || record.fence !== preparedPrice.fence || record.authorizedEpoch !== decisionEpoch) throw new StudioStageCallRefused("price_unconfirmed", PRICE_UNCONFIRMED);
+    spent.push({ path: studioDecisionPricePath(address, consumes.stageId, consumes.call), remove: true });
+   }
+  }
   // The work this decision starts counts against the amount it was confirmed at, one budget for the challenge however many decisions it records.
-  const budget = preparedPrice?.ceilingMicros == null ? null : newStudioCallBudget(address, studioCallBudgetId("decision", input.challengeId), preparedPrice.ceilingMicros);
+  const budget = typeof preparedPrice?.ceilingMicros === "number" ? newStudioCallBudget(address, studioCallBudgetId("decision", input.challengeId), preparedPrice.ceilingMicros) : null;
   const approval = input.stageId === "shot-plan" && prepared?.call === "accept"
    ? decisions.find((decision) => decision.stage === "plan" && decision.subject.kind === "production" && decision.decision === "approve") : undefined;
   const listening = approval === undefined ? null : await prepareStudioListeningAcceptance(reader, address, {
    kind: "decision", stageId: "shot-plan", id: approval.id, budgetId: budget?.value.budgetId ?? null,
   });
-  return [...own, ...(budget === null ? [] : [{ path: budget.path, value: { ...budget.value }, create: true }]),
+  return [...own, ...spent, ...(budget === null ? [] : [{ path: budget.path, value: { ...budget.value }, create: true }]),
    ...(listening === null ? [] : [{ path: listening.path, value: { ...listening.value }, create: false }])];
  };
  const prepareWrites = Object.assign(prepareDecisionWrites, { stageId: input.stageId });

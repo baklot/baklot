@@ -192,11 +192,10 @@ export interface StudioLiveReview {
  readonly artifactFence: string;
 }
 
-export interface StudioDecisionExtraWrite {
- readonly path: string;
- readonly value: Json;
- readonly create: boolean;
-}
+export type StudioDecisionExtraWrite =
+ | { readonly path: string; readonly value: Json; readonly create: boolean }
+ /** Deletes a record in the decision's transaction: the owner's confirmed price a member's decision spends. */
+ | { readonly path: string; readonly remove: true };
 
 /** Reads and prepares companion records after decision validation, before the first write. */
 export type StudioDecisionWritePreparation = ((reader: StudioReader, decisions: readonly StudioReviewDecision[]) => Promise<readonly StudioDecisionExtraWrite[]>) & { readonly stageId?: CreativeStation };
@@ -725,7 +724,7 @@ export async function recordStudioDecision(db: StateDatabase, address: StudioAdd
    if (paths.has(write.path)) throw new StateValueIntegrityError("decision writes repeat a document path");
    paths.add(write.path);
   }
-  assertStateMutationBudget([...writes.map((write) => write.value), ...journalWrites.map((write) => "remove" in write ? null : write.value), ...(studyWrite?.documents ?? [])]);
+  assertStateMutationBudget([...writes.map((write) => "remove" in write ? null : write.value), ...journalWrites.map((write) => "remove" in write ? null : write.value), ...(studyWrite?.documents ?? [])]);
   for (const write of [...writes, ...journalWrites]) {
    if ("remove" in write) tx.delete(write.path);
    else if (write.create) tx.create(write.path, write.value);
