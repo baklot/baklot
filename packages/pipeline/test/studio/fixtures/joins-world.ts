@@ -52,7 +52,7 @@ export function joinsDocuments() {
 /** Seeds the joins production into `db`, upgrades its policy with the join gate records, and returns the release. */
 export async function seedJoinsProduction(db: StateDatabase, ownerAccountId?: string, address: StudioAddress = ADDRESS, reviewRoute?: "agent" | "human"): Promise<StudioGateRelease> {
   const seeded = await seedF3(db, {
-    clock, unarmedInstruments: ["passage-join-instruments"], ...(ownerAccountId === undefined ? {} : { ownerAccountId }), ...(reviewRoute === undefined ? {} : { reviewRoute }),
+    clock, unarmedInstruments: ["passage-join-instruments", "bridge-continuity-composite"], ...(ownerAccountId === undefined ? {} : { ownerAccountId }), ...(reviewRoute === undefined ? {} : { reviewRoute }),
     custom: { address, documents: joinsDocuments(), shotIds: ["SH01", "SH02", "SH03", "SH04"], cueIds: ["l1"], mediaDigest: async () => null },
   });
   await upgradeStudioCutPolicy(db, address, null, clock);

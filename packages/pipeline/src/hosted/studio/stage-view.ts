@@ -559,8 +559,12 @@ function scopeOf(brief: Brief | null, registry: StudioStageRegistry, placement: 
 
 function matches(id: string, pattern: string): boolean {
   const parts = id.split("/");
-  const expected = pattern.replace(/\{[^}]+\}/g, "*").split("/");
-  return parts.length === expected.length && expected.every((part, index) => part === "*" || part === parts[index]);
+  const expected = pattern.split("/");
+  // A placeholder stands for any text inside its segment, so `bridge/{from}~{to}` matches `bridge/SH02~SH03`.
+  return parts.length === expected.length && expected.every((part, index) => {
+    const literal = part.split(/\{[^}]+\}/g).map((piece) => piece.replace(/[.*+?^${}()|[\]\\]/g, "\\$&"));
+    return new RegExp(`^${literal.join(".+")}$`).test(parts[index]!);
+  });
 }
 
 function selectedNode(stage: StudioStageDefinition, node: StudioEvidenceNode, scope?: StudioStageScope): boolean {
