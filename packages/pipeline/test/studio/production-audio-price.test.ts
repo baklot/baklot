@@ -1,7 +1,7 @@
 import { describe, expect, test } from "bun:test";
 import { hostedActionPath, type Action } from "../../src/hosted/production-state.ts";
 import { hostedOperationPath, currentHostedOperationId } from "../../src/hosted/operation-state.ts";
-import type { StudioRuntime } from "../../src/hosted/studio/contract.ts";
+import { studioReviewDecisionPath, type StudioRuntime } from "../../src/hosted/studio/contract.ts";
 import { outstandingStudioActions } from "../../src/hosted/studio/controller-core.ts";
 import { advanceStudioMediaJob } from "../../src/hosted/studio/media-jobs.ts";
 import { newStudioCallBudget, STUDIO_CONFIRMED_PRICE_REQUIRED, studioCallBudgetId } from "../../src/hosted/studio/call-budget.ts";
@@ -11,7 +11,7 @@ import { loadStudioBindingState } from "../../src/hosted/studio/controller.ts";
 import { STUDIO_AUDIO_UNPRICED } from "../../src/hosted/studio/production-audio-stage.ts";
 import { loadStudioStageRegistry } from "../../src/hosted/studio/stage-registry.ts";
 import { STUDIO_STAGE_MODULES } from "../../src/hosted/studio/stages/index.ts";
-import { ACCOUNT, ADDRESS, person } from "./fixtures/produce-flow.ts";
+import { ACCOUNT, ADDRESS, clock, person } from "./fixtures/produce-flow.ts";
 import type { World } from "./fixtures/l-prod-world.ts";
 import { acceptAudioInputs, audioWorld, finishMediaAction, mediaPayloadOf, noteAudioStage, pressSendBack } from "./fixtures/l-prod-audio-world.ts";
 import { audioCatalog, mediaRuntime, setCaps, step } from "./fixtures/l-prod-audio-spend.ts";
@@ -207,6 +207,15 @@ describe("P5: the screening decision's price pays for the music it unlocks", () 
     const view = await readStudioProductionView(world.db, ADDRESS, world.release);
     const acts = studioDecisionPriceActs(view.review, "screening", null);
     expect(acts.length).toBeGreaterThan(0);
+    // Spend-authority spec C1: the newest covering act pays; the screening is later than the synthetic input calls.
+    const screening = view.review.versions.flatMap((version) => version.decisions).find((decision) =>
+      decision.stage === "screening" && decision.decision === "approve" && decision.actor.kind === "person" && decision.subject.kind === "production");
+    if (screening === undefined) throw new Error("Missing screening approval");
+    await world.db.transaction(async (tx) => {
+      tx.set(studioReviewDecisionPath(ACCOUNT, ADDRESS.productionId, screening.id), {
+        ...screening, createdAt: new Date(Math.max(clock(), Date.parse(screening.createdAt)) + 1).toISOString(),
+      });
+    });
     let queued: string[] = [];
     for (let turn = 0; turn < 6 && queued.length === 0; turn += 1) {
       const stepped = await step(world);
