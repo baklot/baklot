@@ -223,10 +223,10 @@ const EXACT_MARK_COMMANDS: Readonly<Record<string, { readonly argv: readonly (st
     params: { input: exactRule("input", PNG_NAME), layer: exactRule("input", PNG_NAME), output: exactRule("output", PNG_NAME) },
   },
   "opencv/trace-overlap": {
-    argv: ["python3", "-I", "-c", "", exactParam("vector"), exactParam("picture"), exactParam("red"), exactParam("green"), exactParam("blue"), exactParam("tolerance")],
+    argv: ["python3", "-I", "-c", "", exactParam("vector"), exactParam("plate"), exactParam("picture"), exactParam("red"), exactParam("green"), exactParam("blue"), exactParam("tolerance")],
     programAt: 3,
-    programDigest: "sha256:b768707c1d6c92e94abb91340c790dfd167d73af0bb30050dd76012decb307d6",
-    params: { vector: exactRule("input", PNG_NAME), picture: exactRule("input", PNG_NAME), red: exactRule("number", null, 0, 255), green: exactRule("number", null, 0, 255), blue: exactRule("number", null, 0, 255), tolerance: exactRule("number", null, 0, 255) },
+    programDigest: "sha256:a6e27d7ea833f9fc880bd67e78a8d8d8de79c4bda9ea47ba30d0f76f61e137a7",
+    params: { vector: exactRule("input", PNG_NAME), plate: exactRule("input", PNG_NAME), picture: exactRule("input", PNG_NAME), red: exactRule("number", null, 0, 255), green: exactRule("number", null, 0, 255), blue: exactRule("number", null, 0, 255), tolerance: exactRule("number", null, 0, 255) },
   },
 };
 /** Object keys are sorted, so a comparison does not depend on the order a file lists them. */

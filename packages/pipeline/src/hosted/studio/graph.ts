@@ -732,6 +732,25 @@ export function studioArtifactInputDigest(
  return { ok: true, digest: span === null ? digest : studioDigest({ inputs: digest, cue: span }) };
 }
 
+/** Whether any of the artifact's declared graph inputs applies in this production's medium. A type with none has no input digest and no currency. */
+export function studioArtifactHasGraphInputs(state: StudioBindingState, artifactId: string): boolean {
+ const found = artifactTypeOf(artifactId);
+ return found !== undefined && found.node.inputs.some((input) => input.requiredForMedium === undefined || input.requiredForMedium.includes(studioProductionMedium(state)));
+}
+
+/**
+ * The input digest to record on a revision written from outside the graph (a person's accept of an agent proposal): the graph's digest
+ * for a type that has graph inputs, and null for one that has none, which is what a revision the owner writes records for it. The
+ * currency check reads a recorded digest on a type with no inputs as out of date, so none may be recorded there.
+ */
+export function studioRecordedInputDigest(
+ state: StudioBindingState,
+ artifactId: string,
+): { ok: true; digest: string | null } | { ok: false; reasons: string[] } {
+ if (artifactTypeOf(artifactId) !== undefined && !studioArtifactHasGraphInputs(state, artifactId)) return { ok: true, digest: null };
+ return studioArtifactInputDigest(state, artifactId);
+}
+
 /**
  * Whether an artifact's recorded input digest still matches its current inputs. Only artifacts with graph inputs have
  * a currency: for any other type `current` is false and the reason says currency is not reported.
@@ -762,7 +781,7 @@ export function studioArtifactCurrency(
  if (found === undefined) {
   return { artifactId, current: false, recorded, recomputed: null, reasons: [`no artifact type matches ${artifactId}`] };
  }
- if (!found.node.inputs.some((input) => input.requiredForMedium === undefined || input.requiredForMedium.includes(studioProductionMedium(state)))) {
+ if (!studioArtifactHasGraphInputs(state, artifactId)) {
   return { artifactId, current: false, recorded, recomputed: null, reasons: ["the type has no graph inputs, so currency is not reported"] };
  }
  const computed = studioArtifactInputDigest(state, artifactId);
