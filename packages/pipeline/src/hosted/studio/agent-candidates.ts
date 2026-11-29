@@ -481,7 +481,7 @@ export async function acceptStudioAgentCandidate(rt: StudioRuntime, address: Stu
       if (first === undefined) throw new StateConflict("candidate acceptance returned no revisions");
       const journal = await prepareStudioActJournal(tx, address, (rt.clock ?? Date.now)(), state.workEpoch);
       const token = journal.append({ kind: "version", stageId: state.candidate.stageId, artifactId: first.artifactId, revision: first.revision });
-      const editorial = ["cut", "sound-edit", "picture", "mix", "titles-captions"].includes(state.candidate.stageId);
+      const editorial = isStudioEditorialStage(state.candidate.stageId);
       const callId = `call_${studioDigest({ stageId: state.candidate.stageId, candidateId: state.candidate.candidateId }).slice(7, 39)}`;
       const budget = editorial && typeof input.ceilingMicros === "number" ? newStudioCallBudget(address, studioCallBudgetId("stage_call", callId), input.ceilingMicros) : null;
       if (budget && await tx.get(budget.path) !== null) throw new StateConflict("candidate call budget already exists");

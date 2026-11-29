@@ -111,16 +111,18 @@ export async function studioStageCall(rt: StudioRuntime, address: StudioAddress,
  if (input.candidate !== undefined) {
   if (view.decisionStage) throw new StudioStageCallRefused("passkey_required", "this stage needs a passkey decision");
   if (agent.candidate?.state !== "current" || agent.candidate.candidateId !== input.candidate.candidateId) throw new StudioStageCallRefused("view_changed", "the candidate changed");
-  const editorial = ["cut", "sound-edit", "picture", "mix", "titles-captions"].includes(input.stageId);
+  const editorial = isStudioEditorialStage(input.stageId);
   if (editorial && input.call === "accept" && view.startsDigest !== undefined && input.startsDigest !== view.startsDigest)
    throw new StudioStageCallRefused("price_unconfirmed", "Confirm the price shown before accepting.");
   assertStageCallReady(view);
   const ports = rt.agentReviewSource === undefined ? undefined : { reviewSource: rt.agentReviewSource };
   const ceiling = input.call === "accept" ? view.startsCeilings?.accept : view.startsCeilings?.sendBack;
-  const candidate = { person: input.person, ...input.candidate, expectedEpoch,
+  const candidate = {
+   person: input.person, ...input.candidate, expectedEpoch,
    ...(editorial ? { ceilingMicros: typeof ceiling === "number" ? ceiling : null } : {}),
    guard: async (reader: StudioReader) => { await assertStageCallReviewMediaCurrent(reader, address, view); if (editorial) await assertStudioPriceFence(reader, address, priceFence); },
-   ...(ports === undefined ? {} : { ports }) };
+   ...(ports === undefined ? {} : { ports })
+  };
   if (input.call === "send_back") {
    const sent = await sendBackStudioAgentCandidate(rt, address, candidate);
    await deliverAcceptedAct(rt, address, sent.token, sent.epoch);
@@ -499,7 +501,7 @@ async function recordStageDecision(rt: StudioRuntime, address: StudioAddress, in
    kind: "decision", stageId: "shot-plan", id: approval.id, budgetId: budget?.value.budgetId ?? null,
   });
   return [...own, ...(budget === null ? [] : [{ path: budget.path, value: { ...budget.value }, create: true }]),
-   ...(listening === null ? [] : [{ path: listening.path, value: { ...listening.value }, create: false }])];
+  ...(listening === null ? [] : [{ path: listening.path, value: { ...listening.value }, create: false }])];
  };
  const prepareWrites = Object.assign(prepareDecisionWrites, { stageId: input.stageId });
  const recordOptions = { ...options, prepareWrites };

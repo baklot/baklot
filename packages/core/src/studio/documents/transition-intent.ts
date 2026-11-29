@@ -21,3 +21,25 @@ export type TransitionIntent = z.infer<typeof transitionIntentSchema>;
 export function validateTransitionIntent(value: unknown): StudioValidationResult<TransitionIntent> {
   return validateWithZod(transitionIntentSchema, value);
 }
+
+/**
+ * An intent stored before the effect vocabulary, the audio overlap rule and the frames rule were enforced: an effect names any kind and carries
+ * any parameters, the audio overlap is optional whatever the relation, and a cut or a dissolve carries any frame count.
+ */
+export type StoredTransitionIntent = Omit<TransitionIntent, "effect"> & { readonly effect?: { readonly kind: string; readonly parameters: Readonly<Record<string, unknown>> } | undefined };
+const storedTransitionIntentSchema = z.object({
+  schemaVersion: z.literal(1), id: transitionIdSchema, from: localIdSchema, to: localIdSchema,
+  intent: nonEmptyStringSchema, method: editorialTransitionMethodSchema, frames: nonNegativeIntegerSchema,
+  audioRelation: audioRelationSchema, audioOverlapFrames: z.number().int().min(1).max(300).optional(),
+  effect: z.object({ kind: nonEmptyStringSchema, parameters: z.record(z.unknown()) }).strict().optional(),
+}).strict().superRefine((value, ctx) => {
+  if (value.id !== `${value.from}~${value.to}`) ctx.addIssue({ code: z.ZodIssueCode.custom, path: ["id"], message: "must be from and to joined by ~" });
+  if ((value.method === "effect") !== (value.effect !== undefined)) ctx.addIssue({ code: z.ZodIssueCode.custom, path: ["effect"], message: value.method === "effect" ? "required for an effect" : "allowed only for an effect" });
+});
+/**
+ * For a document already stored: the rules stored documents were held to when they were written, so a production made before the newer rules still
+ * reads. A revision written now is held to `validateTransitionIntent`.
+ */
+export function validateStoredTransitionIntent(value: unknown): StudioValidationResult<StoredTransitionIntent> {
+  return validateWithZod(storedTransitionIntentSchema, value);
+}

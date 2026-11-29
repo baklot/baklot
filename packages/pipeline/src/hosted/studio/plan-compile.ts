@@ -13,7 +13,7 @@ import { validatePassage, type Passage } from "../../../../core/src/studio/docum
 import { validateReferences, type References } from "../../../../core/src/studio/documents/references.ts";
 import { validateScript, type Script } from "../../../../core/src/studio/documents/script.ts";
 import { validateShotContract, type ShotContract } from "../../../../core/src/studio/documents/shot-contract.ts";
-import { validateTransition, type Transition } from "../../../../core/src/studio/documents/transition.ts";
+import { validateStoredTransition, type Transition } from "../../../../core/src/studio/documents/transition.ts";
 import { validateVoiceDirection, type VoiceDirection } from "../../../../core/src/studio/documents/voice-direction.ts";
 import type { Json } from "../production-state.ts";
 import {
@@ -198,7 +198,8 @@ function mirror(doc: StudioCompileDocument): MirrorResult {
       return result.valid ? { valid: true, typed: { type: "shot-contract", value: result.value } } : result;
     }
     case "transition": {
-      const result = validateTransition(value);
+      // A document already stored reads whatever rules it was written under; the strict validator holds what is written now.
+      const result = validateStoredTransition(value);
       return result.valid ? { valid: true, typed: { type: "transition", value: result.value } } : result;
     }
     case "passage": {

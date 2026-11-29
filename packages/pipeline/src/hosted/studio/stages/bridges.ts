@@ -1,12 +1,14 @@
-import type { ProductionPlanV3 } from "../../../../../core/src/production-plan-v3.ts";
-import { validateTransitionIntent } from "../../../../../core/src/studio/documents/transition-intent.ts";
+import { validateProductionPlanV3, type ProductionPlanV3 } from "../../../../../core/src/production-plan-v3.ts";
+import { validateStoredTransitionIntent } from "../../../../../core/src/studio/documents/transition-intent.ts";
 import type { StudioReviewSource } from "../../../../../core/src/studio/review-media.ts";
+import type { StateDatabase } from "../../production-state.ts";
+import { loadStudioArtifacts, readStudioArtifact } from "../artifact-store.ts";
+import type { StudioAddress } from "../controller-core.ts";
 import type { StudioArtifactSnapshot } from "../contract.ts";
 import { studioArtifactCurrency } from "../graph.ts";
 import { STUDIO_BRIDGE_HELD_LINE } from "../joins/bridges.ts";
 import { studioJoinLine, studioJoinsOf, studioPassageLine, studioPlanJoinLabel, type StudioJoin } from "../joins/joins.ts";
 import { UNKNOWN_MAKER } from "../production-stage-support.ts";
-import { STUDIO_GATE_RELEASE } from "../release-data.ts";
 import { studioPlayerMade, type StudioReviewRuntime } from "../review-media.ts";
 import { studioNothingMade, type StudioBlock } from "../stage-view.ts";
 import { stage as animaticStage } from "./animatic.ts";
@@ -35,7 +37,7 @@ function joinLabel(before: string, after: string, plan: ProductionPlanV3 | null,
 
 /** The working join between two shots when no plan is there to pair the shots, or null when none is written or it does not validate. */
 function workingJoin(before: string, after: string, artifacts: ReadonlyMap<string, StudioArtifactSnapshot>): StudioJoin | null {
-  const checked = validateTransitionIntent(artifacts.get(`transition-intent/${before}~${after}`)?.content);
+  const checked = validateStoredTransitionIntent(artifacts.get(`transition-intent/${before}~${after}`)?.content);
   return checked.valid ? { kind: "intent", from: before, to: after, document: checked.value } : null;
 }
 
@@ -57,6 +59,31 @@ export function studioAnimaticJoins(source: StudioReviewSource, plan: Production
 }
 
 /**
+ * What a given animatic's joins are labelled from: the plan that revision was made from (the production-plan revision it records as an input)
+ * and the working intents as they stood when it was made, never the production's current plan and intents, which a later change may have
+ * moved. A revision that records no plan is labelled from its working intents alone, and claims no more than their own words.
+ */
+export async function studioAnimaticJoinsInputs(db: StateDatabase, address: StudioAddress, version: number): Promise<{ readonly plan: ProductionPlanV3 | null; readonly artifacts: ReadonlyMap<string, StudioArtifactSnapshot> }> {
+  const animatic = await readStudioArtifact(db, { ...address, artifactId: "animatic", revision: version });
+  if (animatic === null) return { plan: null, artifacts: new Map() };
+  const planRef = animatic.revision.inputs?.find((ref) => ref.artifactId === "production-plan");
+  const recorded = planRef === undefined ? null : await readStudioArtifact(db, { ...address, artifactId: "production-plan", revision: planRef.revision });
+  const checked = recorded === null || recorded.revision.digest !== planRef?.digest ? null : validateProductionPlanV3(recorded.content);
+  const plan = checked !== null && checked.valid && checked.plan !== undefined ? checked.plan : null;
+  const artifacts = new Map<string, StudioArtifactSnapshot>();
+  for (const current of await loadStudioArtifacts(db, address, ["transition-intent"])) {
+    // The newest revision made no later than the animatic: step back through the revisions the intent has had.
+    for (let revision = current.revision; revision >= 1; revision--) {
+      const read = await readStudioArtifact(db, { ...address, artifactId: current.artifactId, revision });
+      if (read === null || read.revision.createdAt > animatic.revision.createdAt) continue;
+      artifacts.set(current.artifactId, { artifactId: current.artifactId, type: "transition-intent", revision, digest: read.revision.digest, content: read.content, inputDigest: null });
+      break;
+    }
+  }
+  return { plan, artifacts };
+}
+
+/**
  * Transitions (L-IJ 3.2). The page lists every join in plain words, plan order: how the picture hands over, the sound across it, any
  * neighbour with too little footage to spare, and why. A passage is listed under Passages. A generated bridge is listed as held, and a
  * read says why the studio does not make one. Once the animatic exists the page plays it in the timeline player with a window around every
@@ -65,14 +92,13 @@ export function studioAnimaticJoins(source: StudioReviewSource, plan: Production
 export const stage: StudioStageModule = {
   ...genericStage,
   reviewSourceStateOnly: true,
+  confirmsHostedPrice: true,
   async reviewSource(rt, address, version, stageId, stat) {
     if (stageId !== "bridges") return null;
     const source = await animaticStage.reviewSource!(rt, address, version, "animatic", stat);
     if (source === null) return null;
-    // The controller reaches the stage modules, so it is loaded when a source is asked for, not when this module is.
-    const { loadStudioBindingState } = await import("../controller.ts");
-    const state = await loadStudioBindingState(rt.db, address, rt.release ?? STUDIO_GATE_RELEASE);
-    const joins = studioAnimaticJoins(source, state.plan.ok ? state.plan.plan : null, state.artifacts);
+    const { plan, artifacts } = await studioAnimaticJoinsInputs(rt.db, address, version);
+    const joins = studioAnimaticJoins(source, plan, artifacts);
     return { ...source, stageId: "bridges", title: "The animatic", joins };
   },
   async made(ctx) {
