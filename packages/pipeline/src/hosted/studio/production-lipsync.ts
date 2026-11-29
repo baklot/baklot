@@ -169,7 +169,7 @@ export async function stepStudioLipSync(ctx: StudioLipSyncContext, needs: Readon
     ];
     const input: StudioMediaJobInput = {
       operationClass: "lip-sync", unit: step.unit, stationId: "takes", scope: null, draft: { kind: "lip_sync", video, audio }, technique: "speak-a-line", pin: null,
-      attempt: step.attempt, plannedInputDigest: studioLipSyncInputDigest(bound.digest, joined), requiresConfirmedPrice: true as const, ...(voiceRights === undefined ? {} : { voiceRights }),
+      attempt: step.attempt, plannedInputDigest: studioLipSyncInputDigest(bound.digest, joined), ...(voiceRights === undefined ? {} : { voiceRights }),
       result: {
         artifactId, type: "take", summary: `${shotId}, moved to the line's voice`,
         inputs: joined,

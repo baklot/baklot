@@ -243,7 +243,7 @@ export async function stepStudioAudio(ctx: StudioAudioStepContext): Promise<Stud
       }
       const input: StudioMediaJobInput = {
         operationClass: unit.operationClass, unit: unit.mediaUnit, stationId: stage, scope: null, draft: draft.draft, technique: null, pin: null,
-        attempt: front.attempt, plannedInputDigest: bound.digest, requiresConfirmedPrice: true as const, ...(voiceRights === undefined ? {} : { voiceRights }),
+        attempt: front.attempt, plannedInputDigest: bound.digest, ...(voiceRights === undefined ? {} : { voiceRights }),
         result: { artifactId: unit.nextArtifactId, type: unit.stage === "voice" ? "voice-take" : unit.stage === "score" ? "score-take" : "sound", summary: jobSummary(unit), inputs: audioPlan === undefined ? [] : [ref(audioPlan)] },
       };
       const budgetId = await studioAudioConfirmedBudget(rt.db, address, stage, owed !== null && ask !== null ? owed.callId : null, read.view.review);

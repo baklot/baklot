@@ -1,5 +1,5 @@
 import { randomUUID } from "node:crypto";
-import { readStudioFiniteCallBudgetId, STUDIO_CONFIRMED_PRICE_REQUIRED, StudioCallBudgetExceeded, studioCallBudgetId } from "./call-budget.ts";
+import { readStudioFiniteCallBudgetId, STUDIO_CONFIRMED_PRICE_REQUIRED, StudioCallBudgetExceeded, studioCallBudgetId, studioSpendNeedsConfirmedPrice } from "./call-budget.ts";
 import { z } from "zod";
 import type { ArtifactDigest } from "../../../../core/src/domain.ts";
 import type { ArtifactStore } from "../../../../core/src/ports.ts";
@@ -76,8 +76,6 @@ export interface StudioMediaJobInput {
  readonly listeningAuthorization?: StudioListeningRoughAuthorization;
  /** A spoken line's speaker, the line (and shot), and the terms it is made under: asked of the rights ledger at admission as well as before it is queued. */
  readonly voiceRights?: { readonly speakerId: string; readonly commercial: boolean; readonly lineId: string; readonly shotId?: string };
- /** Paid production audio: queued and admitted only under a budget with a finite confirmed ceiling. */
- readonly requiresConfirmedPrice?: true;
 }
 
 export interface StudioMediaEnqueueOptions {
@@ -194,7 +192,6 @@ const jobSchema = z.object({
  plannedInputDigest: digestSchema.optional(),
  requiresGreenlight: z.literal(true).optional(),
  listeningAuthorization: listeningAuthorizationSchema.optional(),
- requiresConfirmedPrice: z.literal(true).optional(),
  voiceRights: z.object({ speakerId: nonempty(200), commercial: z.boolean(), lineId: nonempty(200), shotId: nonempty(200).optional() }).strict().optional(),
 }).strict();
 
@@ -538,13 +535,13 @@ export async function enqueueStudioMediaJob(db: StateDatabase, address: StudioAd
  const payload: StudioMediaActionPayload = { format: STUDIO_MEDIA_ACTION_FORMAT, ...normalized, result, logicalStepId, expectedOrdinal, inputDigest, ...(boardBinding === null ? {} : { artifactInputDigest: boardBinding.digest }) };
  const clock = options.clock ?? Date.now;
  // The confirmed price this job counts against: its call's, or for a paid animatic source the board's standing greenlight's.
- if (value.requiresConfirmedPrice === true) {
-  // Held here as well as at admission: nothing is queued on a budget that limits nothing.
-  const finite = options.spendBudgetId === undefined ? null : await readStudioFiniteCallBudgetId(db, address, options.spendBudgetId);
-  if (finite === null) throw new StudioAdmissionHeld("spend_refused", STUDIO_CONFIRMED_PRICE_REQUIRED);
- }
  const spendBudgetId = options.spendBudgetId ?? (value.studyAuthorization !== undefined ? studioCallBudgetId("stage_call", value.studyAuthorization.callId)
   : value.requiresGreenlight === true ? await animaticGreenlightBudgetId(db, address, options.release ?? null) : undefined);
+ if (studioSpendNeedsConfirmedPrice(address, value.operationClass)) {
+  // Held here as well as at admission: nothing is queued on a budget that limits nothing.
+  const finite = spendBudgetId === undefined ? null : await readStudioFiniteCallBudgetId(db, address, spendBudgetId);
+  if (finite === null) throw new StudioAdmissionHeld("spend_refused", STUDIO_CONFIRMED_PRICE_REQUIRED);
+ }
  const repository = new ProductionRepository(db, address.accountId, { clock, maxClockSkewMs: 0 });
  try {
   await repository.enqueue({

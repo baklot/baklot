@@ -40,11 +40,7 @@ export function studioSourcesStartItems(input: {
   if (hasPassedTake || shot.stillSource !== "generated") continue;
   const seconds = studioShotVideoSeconds(shot);
   items.push({ stageId: "takes", operationClass: "shot-video", quantity: seconds, attempts: 2 });
-  const audio = shot.performance.audio;
-  const hasLine = shot.narrationCueId !== null || ("dialogue" in audio && audio.dialogue.length > 0);
-  if (shot.performance.characters.kind === "present" && audio.mode === "audio_conditioned_performance" && hasLine) {
-   items.push({ stageId: "takes", operationClass: "lip-sync", quantity: seconds, attempts: 1 });
-  }
+  // The lip sync of a speaking shot is counted once, by `studioLipSyncCallItems`, which names the shots whose voice is recorded.
  }
  return items;
 }
@@ -78,4 +74,21 @@ export function studioEscalationStartItems(input: {
  return input.context === "still"
   ? [{ stageId: "sources", operationClass: "shot-still", quantity: 1, attempts: 2 }]
   : [{ stageId: "takes", operationClass: "shot-video", quantity: studioShotVideoSeconds(input.shot), attempts: 2 }];
+}
+
+/**
+ * The stills a call starts that is the last input a Sources round waits for (the screening's approval, or accepting references while the
+ * screening stands): one shot-still item for each generated shot that has no approved still, each at every try the still budget has left.
+ * A shot that is not generated (a composite, an excerpt or a capture) makes its still locally, which is no spend.
+ */
+export function studioFirstStillStartItems(input: {
+ readonly shots: readonly { readonly shot: ProductionPlanShotV3; readonly approvedStill: boolean; readonly stillAttemptsRemaining: number }[];
+}): readonly StudioStartsItem[] {
+ const items: StudioStartsItem[] = [];
+ for (const { shot, approvedStill, stillAttemptsRemaining } of input.shots) {
+  if (!Number.isSafeInteger(stillAttemptsRemaining) || stillAttemptsRemaining < 0) throw new Error(`invalid still budget for ${shot.id}`);
+  if (approvedStill || shot.stillSource !== "generated" || stillAttemptsRemaining === 0) continue;
+  items.push({ stageId: "sources", operationClass: "shot-still", quantity: 1, attempts: stillAttemptsRemaining });
+ }
+ return items;
 }

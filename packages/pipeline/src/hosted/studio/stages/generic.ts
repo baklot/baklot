@@ -39,6 +39,9 @@ export interface StudioStartsItem {
   readonly attempts: number;
 }
 
+/** What a stage hook reads to name the work a call starts: the runtime, the production and the release the pages are read under. */
+export type StudioStartsContext = Pick<StudioStageContext, "rt" | "address" | "reads">;
+
 export interface StudioStageModule {
   readonly made: (ctx: StudioStageContext) => Promise<StudioStageMade>;
   readonly decision?: StudioStageDecisionHandler;
@@ -53,7 +56,7 @@ export interface StudioStageModule {
   readonly reviewSourceStateOnly?: true;
   /** A separate render owner prepares this source and emits media_ready once its copy is finished. */
   readonly reviewSourceDeferred?: true;
-  readonly starts?: (ctx: StudioStageContext, call: "accept" | "send_back" | "choose", choice: string | null) => Promise<readonly StudioStartsItem[]>;
+  readonly starts?: (ctx: StudioStartsContext, call: "accept" | "send_back" | "choose", choice: string | null) => Promise<readonly StudioStartsItem[]>;
   /** This maker consumes its accepted media as references plus its own measured-facts context, never as a claimed read. */
   readonly makesFromMediaFacts?: true;
   readonly agentContext?: (rt: StudioRuntime, address: StudioAddress, work: StudioAgentWorkRecord) => Promise<{ readonly kind: string; readonly value: Json } | null>;

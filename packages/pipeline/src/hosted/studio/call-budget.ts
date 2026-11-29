@@ -7,6 +7,8 @@ import { readAgentWork } from "./agent-records.ts";
 import { studioReviewDecisionPath } from "./contract.ts";
 import type { StudioAddress, StudioReader } from "./controller-core.ts";
 import type { StudioPerson } from "./contract.ts";
+import { STUDIO_LIBRARY_PRODUCTION_ID } from "./library.ts";
+import { OPERATION_CLASSES, type OperationClass } from "../../../../core/src/operation-classes.ts";
 
 /**
  * The price a person confirmed for a stage call or a decision, carried into the work it starts.
@@ -17,14 +19,15 @@ import type { StudioPerson } from "./contract.ts";
  * read, a gate read, an animatic source) counts its reservation against it in the transaction that reserves it. An operation
  * that would take the total past the confirmed amount is refused there, and the work is held with a plain sentence.
  *
- * Non-editorial work that names no budget is not limited here; hosted editorial work always requires a finite call budget.
+ * Analysis work that names no budget is not limited here; hosted editorial work always requires a finite call budget. Media work
+ * (every class that is not analysis, outside the shared library) always requires one: see `studioSpendNeedsConfirmedPrice`.
  */
 export const STUDIO_CALL_BUDGET_FORMAT = "studio-call-budget-v1";
 
 export interface StudioCallBudget {
   readonly format: typeof STUDIO_CALL_BUDGET_FORMAT;
   readonly budgetId: string;
-  /** Null: the person confirmed a call whose most could not be known, so nothing here limits it. */
+  /** Null on a record written before a price was required: it is no price. Nothing writes one now, and media never counts it as a limit. */
   readonly ceilingMicros: number | null;
   /** The sum of the maximums of every operation admitted under the budget, whatever each went on to cost. */
   readonly committedMicros: number;
@@ -81,8 +84,8 @@ export async function readStudioCallBudget(reader: StudioReader, address: Studio
 }
 
 /** The record a call or decision writes, in its own transaction, for the amount the person was shown. */
-export function newStudioCallBudget(address: StudioAddress, budgetId: string, ceilingMicros: number | null): { readonly path: string; readonly value: StudioCallBudget } {
-  if (ceilingMicros !== null && (!Number.isSafeInteger(ceilingMicros) || ceilingMicros < 0)) throw new StateConflict("invalid call budget ceiling");
+export function newStudioCallBudget(address: StudioAddress, budgetId: string, ceilingMicros: number): { readonly path: string; readonly value: StudioCallBudget } {
+  if (!Number.isSafeInteger(ceilingMicros) || ceilingMicros < 0) throw new StateConflict("invalid call budget ceiling");
   return { path: studioCallBudgetPath(address, budgetId), value: { format: STUDIO_CALL_BUDGET_FORMAT, budgetId, ceilingMicros, committedMicros: 0 } };
 }
 
@@ -229,12 +232,14 @@ export async function studioCallBudgetRoom(reader: StudioReader, address: Studio
  * takes every read before its first write); the returned function writes the new total and is called with the other writes.
  * Refuses when the confirmed price has no room.
  */
-export async function prepareStudioCallBudgetCharge(tx: StudioReader & { set(path: string, value: unknown): void }, address: StudioAddress, action: Pick<Action, "spendBudgetId" | "studioWorkId">, micros: number): Promise<() => void> {
+export async function prepareStudioCallBudgetCharge(tx: StudioReader & { set(path: string, value: unknown): void }, address: StudioAddress, action: Pick<Action, "spendBudgetId" | "studioWorkId">, micros: number, operationClass: OperationClass | undefined): Promise<() => void> {
   const work = action.studioWorkId === undefined ? null : await readAgentWork(tx, address, action.studioWorkId);
   const budgetId = action.spendBudgetId ?? (work === null ? null : await studioWorkBudgetId(tx, address, work));
   if (work !== null && (!await hasStudioEditorialMakeConfirmation(tx, address, work, "studio")
     || (studioEditorialMakeNeedsConfirmation(work) && (work.executor !== "studio" || budgetId !== studioEditorialMakeBudgetId(work.workId))))) throw new StudioEditorialBudgetUnconfirmed();
   const budget = budgetId === null ? null : await readStudioCallBudget(tx, address, budgetId);
+  // Checked here and again at admission: media spend never reserves without a finite price an owner confirmed for the act that started it.
+  if (studioSpendNeedsConfirmedPrice(address, operationClass) && (budget === null || budget.ceilingMicros === null)) throw new StudioConfirmedPriceRequired();
   if (budget === null || budget.ceilingMicros === null) {
     if (work !== null && isStudioEditorialStage(work.stageId)) throw new StudioEditorialBudgetUnconfirmed();
     return () => {};
@@ -254,3 +259,19 @@ export async function readStudioFiniteCallBudgetId(reader: StudioReader, address
 }
 
 export const STUDIO_CONFIRMED_PRICE_REQUIRED = "This make needs a confirmed price with a limit, and none covers it. Nothing was sent or reserved.";
+
+/**
+ * Whether a provider operation in this production needs a finite price an owner confirmed for the act that started it. Media
+ * (every class that is not analysis) does; an unknown class counts as media. Analysis spend keeps PR #328's rule, and the shared
+ * library's fee flow is approved through its own fee, not a call or decision.
+ */
+export function studioSpendNeedsConfirmedPrice(address: StudioAddress, operationClass: OperationClass | undefined): boolean {
+  if (address.productionId === STUDIO_LIBRARY_PRODUCTION_ID) return false;
+  if (operationClass === undefined) return true;
+  return OPERATION_CLASSES[operationClass]?.spendClass !== "analysis";
+}
+
+/** The reservation of a media operation that no finite confirmed price covers. */
+export class StudioConfirmedPriceRequired extends StateConflict {
+  constructor() { super(STUDIO_CONFIRMED_PRICE_REQUIRED); this.name = "StudioConfirmedPriceRequired"; }
+}

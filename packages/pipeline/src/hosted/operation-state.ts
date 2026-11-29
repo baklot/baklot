@@ -508,7 +508,7 @@ export class OperationRepository {
     if (studio) {
      await assertStudioProofAdmission(tx, { accountId: this.accountId, productionId: request.productionId, operationClass, provider: quote.provider, credentialRevision: quote.credentialRevision, maximumMicros: quote.maximumMicros, now: this.now() });
      // The price the person confirmed for the call that started this work is a cap on it: the reservation counts against it here.
-     chargeBudget = await prepareStudioCallBudgetCharge(tx, { accountId: this.accountId, productionId: request.productionId }, context.action, quote.maximumMicros);
+     chargeBudget = await prepareStudioCallBudgetCharge(tx, { accountId: this.accountId, productionId: request.productionId }, context.action, quote.maximumMicros, operationClass);
     }
     const operation: ProviderOperation = { ...quote, ...(operationClass === undefined ? {} : { operationClass }), id, productionId: request.productionId, parentActionId: context.action.id, logicalStepId: request.logicalStepId, inputBindingDigest: request.inputBindingDigest, indexOrdinal: append.ordinal, state: "reserved", dispatchNonce: null, providerJobId: null, acknowledgementDigest: null, resultDigest: null, costEvidenceDigest: null, actualMicros: null, createdAtMs: this.now(), accounting: { schema: 1, basis: "pending" }, ...(studio ? { admissionOrdinal: ordinal } : {}), ...(isStudioState(context.production.state) ? { workEpoch: request.lease.workEpoch ?? null } : {}), ...(releaseHoldId === undefined ? {} : { releaseHoldId }) };
     if (operation.estimateConsent) {

@@ -13,7 +13,7 @@ import { studioRetryOffer } from "../production-authority.ts";
 import { studioSourcesStartItems } from "../production-starts.ts";
 import { studioShotContractRows, studioStillCardWords, studioStillSourceWords, studioStillsLine, studioTriesLine } from "../production-words.ts";
 import { studioNothingMade, type StudioBlock, type StudioStageMade, type StudioStillCard } from "../stage-view.ts";
-import { genericStage, type StudioStageContext, type StudioStageModule, type StudioStartsItem } from "./generic.ts";
+import { genericStage, type StudioStageContext, type StudioStageModule, type StudioStartsContext, type StudioStartsItem } from "./generic.ts";
 
 async function ledgerOf(ctx: StudioStageContext) {
   const stored = await ctx.rt.db.get<unknown>(`${hostedProductionPath(ctx.address.accountId, ctx.address.productionId)}/sourceLedger/current`);
@@ -90,7 +90,7 @@ async function made(ctx: StudioStageContext): Promise<StudioStageMade> {
 }
 
 /** What the round's call starts: the takes the accepted stills let begin, or the stills sent back. */
-async function starts(ctx: StudioStageContext, call: "accept" | "send_back" | "choose"): Promise<readonly StudioStartsItem[]> {
+async function starts(ctx: StudioStartsContext, call: "accept" | "send_back" | "choose"): Promise<readonly StudioStartsItem[]> {
   if (call === "choose") return [];
   const read = await readStudioProductionRead(ctx.rt, ctx.address, ctx.reads);
   const round = openStillRoundOf(read.view.review);

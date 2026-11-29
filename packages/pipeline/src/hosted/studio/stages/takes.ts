@@ -10,7 +10,7 @@ import { studioTakesAcceptStartItems, studioTakesSendBackStartItems } from "../p
 import { studioStartsOnStillWords, studioTakeMadeWithWords, studioTakeStateWords } from "../production-words.ts";
 import { studioPlayerMade, type StudioReviewRuntime } from "../review-media.ts";
 import { generationNames, studioNothingMade, type StudioBlock, type StudioStageMade } from "../stage-view.ts";
-import { genericStage, type StudioStageContext, type StudioStageModule, type StudioStartsItem } from "./generic.ts";
+import { genericStage, type StudioStageContext, type StudioStageModule, type StudioStartsContext, type StudioStartsItem } from "./generic.ts";
 
 const FRAME_MATCH = "technique-starts-on-still";
 export const TAKES_BEING_MADE = "The takes are being put together for you to watch.";
@@ -69,7 +69,7 @@ async function made(ctx: StudioStageContext): Promise<StudioStageMade> {
 }
 
 /** What the call starts: Shot review's reads when an agent decides, or a take for each shot that carries a note. */
-async function starts(ctx: StudioStageContext, call: "accept" | "send_back" | "choose"): Promise<readonly StudioStartsItem[]> {
+async function starts(ctx: StudioStartsContext, call: "accept" | "send_back" | "choose"): Promise<readonly StudioStartsItem[]> {
   if (call === "choose") return [];
   const read = await readStudioProductionRead(ctx.rt, ctx.address, ctx.reads);
   if (read.plan === null) return [];
