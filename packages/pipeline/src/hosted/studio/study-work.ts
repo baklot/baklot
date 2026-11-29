@@ -1,5 +1,5 @@
 import { hostedActionPath, StateConflict, type Action, type StateDatabase, type StateTransaction } from "../production-state.ts";
-import { readStudioCallBudget, studioCallBudgetId, studioDecisionBudgetId } from "./call-budget.ts";
+import { studyBudgetOption } from "./study-price.ts";
 import { StateValueIntegrityError } from "../state-values.ts";
 import { readStudioArtifact } from "./artifact-store.ts";
 import { deriveStudioBoard } from "./board.ts";
@@ -77,11 +77,11 @@ async function advanceRequest(rt: StudioRuntime, address: StudioAddress, request
     return { outcome: "complete", boardChanged, heldReads };
   }
   const job = plan.jobs[0]!;
-  // A study waits for a confirmed ceiling: the price its call or rejection was recorded at, or the record that the person
-  // confirmed knowing it could not be bounded. With none (no cap, no limit, nothing yet able to start), it is not queued.
-  const budget = await studyBudgetOption(rt.db, address, current.trigger);
-  if (budget.spendBudgetId === undefined || await readStudioCallBudget(rt.db, address, budget.spendBudgetId) === null) {
-    return { outcome: "waiting", boardChanged, reason: "The study waits for a confirmed price: make the call again once the spending limit and the study's cap are set." };
+  // A study waits for a finite confirmed ceiling: the price its call or rejection was recorded at, or the one the owner's Make again
+  // confirmed for the held study. With none (no cap, no limit, a call whose most was not known), nothing is queued and nothing is sent.
+  const budget = await studyBudgetOption(rt.db, address, current.stageId, current.trigger);
+  if (budget.spendBudgetId === undefined) {
+    return { outcome: "waiting", boardChanged, reason: "The study waits for a confirmed price: the owner prices it with Make again once the spending limit and the study's cap are set." };
   }
   if (pass !== null && !pass.named.has(`${job.logicalStepId}\n${job.inputDigest}`)) return { outcome: "waiting", boardChanged, reason: "the Resume release does not name the next study job" };
   const enqueued = await enqueueStudioMediaJob(rt.db, address, job.input, {
@@ -221,12 +221,4 @@ export async function prepareStudioStudyContinuation(rt: StudioRuntime, address:
   const jobs = plan.jobs.map(({ logicalStepId, inputDigest }) => ({ logicalStepId, inputDigest }))
     .sort((a, b) => (a.logicalStepId < b.logicalStepId ? -1 : a.logicalStepId > b.logicalStepId ? 1 : 0));
   return { availability: "ready", jobs, revalidate };
-}
-
-/** The confirmed price a study request's work counts against: its trigger is `call:<id>` or `decision:<id>`. */
-async function studyBudgetOption(db: StateDatabase, address: StudioAddress, trigger: string): Promise<{ readonly spendBudgetId?: string }> {
-  const [kind, ...rest] = trigger.split(":");
-  const id = rest.join(":");
-  const budgetId = kind === "call" ? studioCallBudgetId("stage_call", id) : await studioDecisionBudgetId(db, address, id);
-  return budgetId === null ? {} : { spendBudgetId: budgetId };
 }

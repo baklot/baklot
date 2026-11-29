@@ -126,7 +126,7 @@ function callRegion(view: StudioStageView, actions: StageScreenActions, hooks: C
       });
       retry?.addEventListener("click", () => {
         retry.disabled = true;
-        void api.makeAgentWorkAgain(view.productionId, view.stage.id, view.viewDigest).then(async (result) => {
+        void api.makeAgentWorkAgain(view.productionId, view.stage.id, view.viewDigest, call.kind === "waiting" ? call.priceDigest : undefined).then(async (result) => {
           if (result.line !== undefined && alert !== null) { alert.textContent = result.line; alert.hidden = false; retry.disabled = false; }
           else await actions.reload();
         }).catch((error: unknown) => {

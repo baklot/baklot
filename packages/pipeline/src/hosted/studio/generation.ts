@@ -87,6 +87,8 @@ export interface StudioGenerationTarget {
  readonly technique?: string;
  /** The act that covers this spend. The action keeps it. */
  readonly authority?: StudioGenerationAuthority;
+ /** The budget of the newest act that covers this step (`production-price.ts`). It is the action's, outside the payload digest; with none, admission holds the step. */
+ readonly spendBudgetId?: string;
  /** Bridge requests stay refused until the transitions lane installs its continuity gate and transport. */
  readonly endFrame?: ArtifactRef;
 }
@@ -388,6 +390,7 @@ async function enqueueStudioGenerationWithWait(db: StateDatabase, address: Studi
   nextState: production.state,
   action: {
    id: actionId, kind: STUDIO_GENERATE_ACTION_KIND, paid: false, payload: asJson(payload),
+   ...(target.spendBudgetId === undefined ? {} : { spendBudgetId: target.spendBudgetId }),
    ...(reviewedRenderer === undefined || resume === null ? {} : { releaseHoldId: reviewedRenderer.holdId, studioRendererSource: { logicalStepId: resume.logicalStepId, actionId: resume.actionId, inputDigest: resume.inputDigest } })
   },
   guard: async (tx) => {

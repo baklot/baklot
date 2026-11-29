@@ -80,8 +80,9 @@ export function agentWorkRoutes(rt: StudioRuntime): StudioRouteModule {
         const session = await requireSignedInWrite(ctx);
         const result = await makeAgainRefusals(async () => {
           const { address, epoch } = await addressOf(rt, ctx, session.accountId);
-          const body = objectBody(ctx, ["viewDigest", "tz"]);
+          const body = objectBody(ctx, ["viewDigest", "tz", "priceDigest"]);
           const viewDigest = viewDigestOf(body);
+          const priceDigest = typeof body["priceDigest"] === "string" && body["priceDigest"].length > 0 && body["priceDigest"].length <= DIGEST_MAX_LENGTH ? body["priceDigest"] : undefined;
           const zone = body["tz"];
           const options = await optionsOf(rt, session.accountId, typeof zone === "string" && TIME_ZONE.test(zone) ? zone : "");
           const person: StudioPerson = { kind: "person", accountId: session.accountId };
@@ -107,7 +108,7 @@ export function agentWorkRoutes(rt: StudioRuntime): StudioRouteModule {
             if (!dispatch.ok) await assertStudioWorkActive(rt.db, address, epoch);
             return { workId: queued.workId, dispatch: true };
           }
-          const result = await queueMakeAgain(rt, address, { person, stageId, viewDigest, options }, epoch);
+          const result = await queueMakeAgain(rt, address, { person, stageId, viewDigest, options, ...(priceDigest === undefined ? {} : { priceDigest }) }, epoch);
           // Before any hold, Make again has no journal continuation to request the runner.
           if (epoch === null && result.workId !== null && result.dispatch && rt.workDispatcher !== undefined) {
             const dispatch = await requestAgentWorkDispatch(rt, address, null, undefined, { makeAgainWorkId: result.workId });

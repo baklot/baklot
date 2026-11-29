@@ -1,4 +1,5 @@
-import { STUDIO_STUDY_PRICE_LINE, studioStudyAwaitingPrice } from "./study-price.ts";
+import { studioStudyAwaitingPrice, studioStudyHeldPrice } from "./study-price.ts";
+import { studioAnimaticAwaitingPrice, studioAnimaticHeldPrice } from "./animatic-price.ts";
 import { STUDIO_AGENT_ROLES } from "../../../../core/src/studio/agent-roles.ts";
 import { studioAgentReadSchema, type StudioAgentCandidate, type StudioAgentRead } from "../../../../core/src/studio/agent-work.ts";
 import { statusReasonCodeSchema, type ArtifactRef, type ControlMedium, type CreativeStation, type Principal, type StatusReasonCode, type WorkflowStatus } from "../../../../core/src/studio/common.ts";
@@ -244,7 +245,7 @@ export type StudioStageCall = (
   }
   | { readonly kind: "made"; readonly outcome: "accepted" | "sent_back"; readonly by: string; readonly at: string; readonly line: string; readonly passkey: boolean; readonly question: string | null; readonly next: StageLink | null; readonly sendBack?: { readonly enabled: boolean; readonly passkey: false }; readonly starts?: StudioStageStarts | null; readonly startsDigest?: string }
   | { readonly kind: "running"; readonly line: string; readonly question: string | null; readonly target: StageLink | null }
-  | { readonly kind: "waiting"; readonly line: string; readonly question: string | null; readonly target: StageLink | null; readonly invite: StudioLineLink | null; readonly retry?: boolean; readonly confirmMake?: boolean; readonly renderRetry?: boolean }
+  | { readonly kind: "waiting"; readonly line: string; readonly question: string | null; readonly target: StageLink | null; readonly invite: StudioLineLink | null; readonly retry?: boolean; readonly confirmMake?: boolean; readonly renderRetry?: boolean; /** The digest of the price the owner's Make again confirms, named by the press so a price that changed since is refused. */ readonly priceDigest?: string }
 ) & { readonly links: readonly StudioLineLink[] };
 /** One standard of contracts/studio/loudness-standards.json, as the Mix stage prints it: `${name}: ${targetLufs} LUFS, loudest peak ${maxTruePeakDbfs} dB`. */
 export interface StudioLoudnessOption {
@@ -341,6 +342,8 @@ export interface StudioEscalationChoice {
   readonly id: string; readonly label: string; readonly line: string; readonly enabled: boolean;
   readonly why: string | null; readonly link: { readonly href: string; readonly label: string } | null;
 }
+/** What a held step's Try again shows the owner before it is pressed: the most it can cost and the digest the press names, or why no price can be shown. */
+export type StudioRetryPriceView = { readonly kind: "priced"; readonly line: string; readonly digest: string } | { readonly kind: "held"; readonly line: string };
 export interface StudioStillCard {
   readonly shotId: string; readonly says: string;
   readonly still: StudioMediaRef | null; readonly sketch: StudioMediaRef | null;
@@ -348,7 +351,7 @@ export interface StudioStillCard {
   readonly source: string; readonly stamp: StageStamp; readonly word: string; readonly line: string; readonly tries: string;
   readonly earlier: readonly { readonly still: StudioMediaRef; readonly reason: string; readonly date: string }[];
   /** A step of this shot that ended held, which only the person's Try again starts again: the stage the call is made on, and the hold it names. */
-  readonly retry: { readonly stageId: "sources" | "takes"; readonly retryId: string } | null;
+  readonly retry: { readonly stageId: "sources" | "takes"; readonly retryId: string; readonly price: StudioRetryPriceView } | null;
 }
 export interface StudioShotDetail {
   readonly shotId: string; readonly still: StudioMediaRef | null;
@@ -2232,12 +2235,15 @@ async function viewOnce(rt: StudioRuntime, address: StudioAddress, person: Studi
       call = { kind: "waiting", line, question: selected.definition.question, target: null, invite: null, links, ...(retry ? { retry: true } : {}), ...(confirmedPrice ? { confirmMake: true } : {}) };
     }
   }
-  // A study whose call recorded no price waits for one; Make again on this row prices it.
+  // A study (or the animatic's sources) with no finite price waits for one; Make again on this row prices it, at the amount the row shows.
   const awaitingPrice = selected.notApplicable === null && rt.media !== undefined ? await studioStudyAwaitingPrice(rt.db, address, stageId) : null;
-  if (awaitingPrice !== null) {
-    const links = [{ text: "Spending limits", path: "/account/limits" }];
-    status = { ...status, stamp: "held", word: "Held", line: STUDIO_STUDY_PRICE_LINE, links };
-    call = { kind: "waiting", line: STUDIO_STUDY_PRICE_LINE, question: selected.definition.question, target: null, invite: null, links, retry: true };
+  const awaitingAnimatic = selected.notApplicable === null && awaitingPrice === null && stageId === "animatic" ? await studioAnimaticAwaitingPrice(rt, address) : null;
+  const heldPrice = awaitingPrice !== null ? await studioStudyHeldPrice(rt, address, awaitingPrice.request)
+    : awaitingAnimatic !== null ? await studioAnimaticHeldPrice(rt, address, awaitingAnimatic) : null;
+  if (heldPrice !== null) {
+    const links = [...heldPrice.links];
+    status = { ...status, stamp: "held", word: "Held", line: heldPrice.line, links };
+    call = { kind: "waiting", line: heldPrice.line, question: selected.definition.question, target: null, invite: null, links, retry: true, ...(heldPrice.digest === null ? {} : { priceDigest: heldPrice.digest }) };
   }
   const waitingEditorialPrice = selected.notApplicable === null ? await studioEditorialPriceAwaiting(rt, address, stageId) : null;
   if (waitingEditorialPrice !== null && startsDetail?.quoteWorkId === undefined) {

@@ -1,3 +1,4 @@
+import { OPERATION_CLASSES } from "../../../../core/src/operation-classes.ts";
 import type { CreativeStation, StatusReasonCode } from "../../../../core/src/studio/common.ts";
 import { studioDigest, type StudioRuntime } from "./contract.ts";
 import { readAgentExecutor, reholdUnconfirmedEditorialWork, type AgentExecutorChoice } from "./agent-executor.ts";
@@ -147,6 +148,11 @@ export interface StudioStageStartsDetail {
   * price: work that is in no price still reserves production funds.
   */
  readonly startsPaidWork: { readonly accept: boolean; readonly sendBack: boolean };
+ /**
+  * The digest of what each call starts (its stages, operations, uncapped and withheld work) with no amount in it, so production spending
+  * moving does not change it. A price an owner confirms for a member's decision is bound to it.
+  */
+ readonly whatDigest?: { readonly accept: string; readonly sendBack: string };
  readonly quoteWorkId?: string;
  readonly quoteExecutor?: AgentExecutorChoice;
 }
@@ -177,14 +183,15 @@ export async function studioStageStartsDetailed(rt: StudioRuntime, address: Stud
   }
   // Loaded here, not at the top: admission reaches the media engine, which the front door must not import.
  const { studioClassCeiling } = await import("./spend.ts");
- const ceilings = [...work.agentCeilings, ...await Promise.all([...groups.values()].map((items) => studioClassCeiling(rt, address, items)))];
+ const analysis = (items: readonly StudioCeilingItem[]): boolean => OPERATION_CLASSES[items[0]!.operationClass].spendClass === "analysis";
+ const ceilings = [...work.agentCeilings, ...await Promise.all([...groups.values()].map((items) => analysis(items) ? studioAgentItemCeiling(rt, address, items) : studioClassCeiling(rt, address, items)))];
   const audioSources = medium === "audio" && work.operations.some((item) => item.operationClass === "scratch-narration" || item.operationClass === "temp-score");
   return studioStartOf({ call, labels, budgetMicros: budget.budgetMicros, spentMicros: budget.spentMicros, ceilings, withheld: work.withheld, uncapped: work.uncapped.length > 0, ...(audioSources ? { priceScope: STUDIO_AUDIO_PRICE_SCOPE } : {}) });
  };
  const [accept, sendBack] = await Promise.all([line("accept", plans.accept), line("send_back", plans.sendBack)]);
  if (accept === null && sendBack === null) return null;
  const plain = (start: StartOf | null): StartLine | null => start === null ? null : { line: start.line, links: start.links };
- return { starts: { accept: plain(accept), sendBack: plain(sendBack) }, ceilings: { accept: accept?.ceilingMicros ?? null, sendBack: sendBack?.ceilingMicros ?? null }, startsPaidWork: { accept: startsPaid(plans.accept), sendBack: startsPaid(plans.sendBack) } };
+ return { starts: { accept: plain(accept), sendBack: plain(sendBack) }, ceilings: { accept: accept?.ceilingMicros ?? null, sendBack: sendBack?.ceilingMicros ?? null }, startsPaidWork: { accept: startsPaid(plans.accept), sendBack: startsPaid(plans.sendBack) }, whatDigest: { accept: whatDigestOf(plans.accept), sendBack: whatDigestOf(plans.sendBack) } };
 }
 
 const NO_WORK: StudioCallStartWork = { stages: [], operations: [], agentCeilings: [], uncapped: [], withheld: [] };
@@ -192,6 +199,33 @@ const NO_WORK: StudioCallStartWork = { stages: [], operations: [], agentCeilings
 /** Whether a call starts any paid work: priced, in no price, or not yet knowable. */
 function startsPaid(work: StudioCallStartWork): boolean {
  return work.operations.length > 0 || work.uncapped.length > 0 || work.agentCeilings.length > 0 || work.withheld.length > 0;
+}
+
+/**
+ * The ceiling of hosted analysis work (an agent's make or read, a gate read): one seam, so the cap the line prints and the cap the executor
+ * enforces come from one function. Today it prices the items with the class caps admission enforces; the per-item ceiling of the hosted
+ * executor replaces its body when it lands.
+ */
+export async function studioAgentItemCeiling(rt: StudioRuntime, address: StudioAddress, items: readonly StudioCeilingItem[]): Promise<StudioCostCeiling> {
+ // Loaded here, not at the top: admission reaches the media engine, which the front door must not import.
+ const { studioClassCeiling } = await import("./spend.ts");
+ return studioClassCeiling(rt, address, items);
+}
+
+/**
+ * The most a set of operations can cost through the class caps and the production's headroom admission enforces, or null when no finite
+ * price can be shown for it (no limit set, a hold). The amount a retry, a re-price or a decision records as its confirmed price.
+ */
+export async function studioItemsCeilingMicros(rt: StudioRuntime, address: StudioAddress, operations: readonly StudioCeilingItem[]): Promise<number | null> {
+ const spend = await readStudioProductionSpend(rt.db, address);
+ const detail = await studioStageStartsDetailed(rt, address, { accept: { ...NO_WORK, operations }, sendBack: NO_WORK }, { budgetMicros: spend.budgetMicros, spentMicros: spend.spentMicros });
+ const ceiling = detail?.ceilings.accept ?? null;
+ return typeof ceiling === "number" ? ceiling : null;
+}
+
+/** What a call starts, with no amount in it: the stages, the operations by stage, class, quantity and tries, the uncapped reviews and the withheld words. */
+function whatDigestOf(work: StudioCallStartWork): string {
+ return studioDigest({ stages: work.stages, operations: work.operations, uncapped: work.uncapped, withheld: work.withheld });
 }
 /** The id the preview gives the call the owner has not yet made. */
 const PREVIEW_CALL_ID = "call_preview";
@@ -359,6 +393,15 @@ export async function enumerateStudioCallStarts(rt: StudioRuntime, address: Stud
  for (const item of await studioAudioCallItems({ rt, address, reads: { release: rt.release ?? gateRelease, agentGrants: [] } }, stageId, call)) {
   items.push(item);
   if (!stages.includes(item.stageId)) stages.push(item.stageId);
+ }
+
+ // Picture work: the media the called stage's own hook names (takes, stills sent back), and the first stills the call that completes Sources' inputs starts.
+ // Each is one admitted operation charged to the decision or call that starts it, so the price shown is the cap admission enforces.
+ {
+  // Loaded here, not at the top: the production read reaches the engine, which the front door's import closure must not include.
+  const { studioModuleStartItems, studioFirstStillCallItems } = await import("./production-call-starts.ts");
+  const pictureCtx = { rt, address, reads: { release: rt.release ?? gateRelease, agentGrants: [] } };
+  items.push(...await studioModuleStartItems(pictureCtx, stageId, call), ...await studioFirstStillCallItems(pictureCtx, stageId, call));
  }
 
  // Hosted agent work, the gate reads, and the reads of what the work makes.

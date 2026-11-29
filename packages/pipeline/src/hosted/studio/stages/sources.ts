@@ -10,6 +10,7 @@ import { stillDecision } from "../production-handlers.ts";
 import { readStudioProductionRead } from "../production-read.ts";
 import { dayMonthOf, failedWordsOf, heldLineOf, imageRefOf, notedShotsOf, openStillRoundOf, personNameOf, saysOf, stillApprovalOf, UNKNOWN_MAKER } from "../production-stage-support.ts";
 import { studioRetryOffer } from "../production-authority.ts";
+import { studioRetryHeldPrice } from "../production-price.ts";
 import { studioSourcesStartItems } from "../production-starts.ts";
 import { studioShotContractRows, studioStillCardWords, studioStillSourceWords, studioStillsLine, studioTriesLine } from "../production-words.ts";
 import { studioNothingMade, type StudioBlock, type StudioStageMade, type StudioStillCard } from "../stage-view.ts";
@@ -47,8 +48,11 @@ async function made(ctx: StudioStageContext): Promise<StudioStageMade> {
     // A step that ended held started nothing and charged no try: only a person's Try again starts it again, named by the hold and by the inputs it would run under. An approved shot's first take is held, never its still.
     const approved = item.gates.still === "passed";
     const retryKind = approved ? "take" : "still";
-    const retry = read.view.run === null ? null
+    const offer = read.view.run === null ? null
       : studioRetryOffer(read.view.run, shotId, retryKind, item.attempts?.[retryKind].inputDigest ?? null);
+    const priced = offer === null ? null : await studioRetryHeldPrice(ctx.rt, ctx.address, read, shotId, retryKind, offer.retryId);
+    // The amount stays on the server: the card shows the line and names the digest the press binds.
+    const retry = offer === null || priced === null ? null : { ...offer, price: priced.kind === "priced" ? { kind: "priced" as const, line: priced.line, digest: priced.digest } : priced };
     const words = studioStillCardWords({
       gate: item.gates.still, stillMade: stillId !== null,
       approvedBy: approval === null ? null : await personNameOf(ctx, approval.actor.accountId),

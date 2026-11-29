@@ -33,6 +33,7 @@ import type { StudioProductionAct, StudioProductionBlocker, StudioProductionPort
 import { parseStudioGateActionPayload } from "./held-gates.ts";
 import { STUDIO_GATE_ACTION_KIND, STUDIO_GENERATE_ACTION_KIND, STUDIO_MEDIA_ACTION_KIND } from "./kind.ts";
 import { coverageKey, studioActCoverage, studioActUsedOnStep, studioAttemptHeld, studioPersonsAct, studioRetryNamesHold } from "./production-authority.ts";
+import { studioShotStepBudget } from "./production-price.ts";
 import { candidateAwaitsReview, readStudioProductionRead, stillRejectedByRound, type StudioProductionRead, type StudioProductionShotRead } from "./production-read.ts";
 import { studioStillRoundStage, studioTakeRoundStage } from "./production-rounds.ts";
 import { buildStudioSourceLedger, renderStudioReel, requestStudioReelReviewMedia, StudioReelUnavailable, type StudioReelStage } from "./reels.ts";
@@ -484,7 +485,9 @@ async function stepStills(ctx: Context, read: StudioProductionRead): Promise<boo
 async function enqueue(ctx: Context, read: StudioProductionRead, shotId: string, artifact: "shot-still" | "take", steering: readonly string[] = []): Promise<boolean> {
   try {
     const authority = await authorityFor(ctx, read, shotId, artifact === "take" ? "take" : "still");
-    const enqueued = await enqueueStudioGeneration(ctx.rt.db, ctx.address, { shotId, artifact, ...(steering.length === 0 ? {} : { steering }), authority }, { release: ctx.reads.release, ...(ctx.rt.clock === undefined ? {} : { clock: ctx.rt.clock }) });
+    // The budget of the newest act that covers this step: with none finite the step is queued without one and admission holds it, which records the held attempt Try again prices.
+    const spendBudgetId = await studioShotStepBudget(ctx.rt, ctx.address, read, shotId, artifact === "take" ? "take" : "still");
+    const enqueued = await enqueueStudioGeneration(ctx.rt.db, ctx.address, { shotId, artifact, ...(steering.length === 0 ? {} : { steering }), authority, ...(spendBudgetId === null ? {} : { spendBudgetId }) }, { release: ctx.reads.release, ...(ctx.rt.clock === undefined ? {} : { clock: ctx.rt.clock }) });
     ctx.result.enqueued.push(enqueued.actionId);
     return true;
   } catch (error) {

@@ -1,4 +1,5 @@
 import { confirmStudioStudyPrice } from "./study-price.ts";
+import { confirmStudioAnimaticPrice } from "./animatic-price.ts";
 import { hasFiniteStudioWorkBudget, hasStudioEditorialMakeConfirmation, isStudioEditorialStage, newStudioCallBudget, newStudioEditorialMakeConfirmation, readStudioCallBudget, STUDIO_EDITORIAL_PRICE_LINE, STUDIO_UNPRICED_BUDGET, StudioEditorialBudgetUnconfirmed, studioActionBudgetId, studioCallBudgetId, studioEditorialMakeBudgetId, studioEditorialMakeConfirmationPath, studioEditorialMakeNeedsConfirmation, studioOperationBudgetId, studioWorkBilledTo } from "./call-budget.ts";
 import { prepareStudioOpenWork } from "./open-work-index.ts";
 import { randomBytes } from "node:crypto";
@@ -2432,7 +2433,7 @@ export async function supersedeAgentWork(rt: StudioRuntime, address: StudioAddre
   });
 }
 
-export interface StudioMakeAgainInput { readonly person: StudioPerson; readonly stageId: CreativeStation; readonly viewDigest: string; readonly options: StudioStageViewOptions }
+export interface StudioMakeAgainInput { readonly person: StudioPerson; readonly stageId: CreativeStation; readonly viewDigest: string; readonly options: StudioStageViewOptions; /** The digest of the price a held row showed: a Make again that prices held media names it. */ readonly priceDigest?: string }
 export interface StudioMakeAgainResult { readonly workId: string | null; readonly dispatch: boolean; readonly studyPriced?: true; readonly superseded?: boolean; readonly capacity?: { readonly openWork: number } }
 async function queueMakeAgainOnce(rt: StudioRuntime, address: StudioAddress, input: StudioMakeAgainInput, expectedEpoch: string | null): Promise<StudioMakeAgainResult & { readonly token?: StudioActToken }> {
   if (input.person.kind !== "person" || input.person.accountId !== address.accountId) throw new StateConflict("not_found");
@@ -2527,7 +2528,8 @@ export async function queueMakeAgain(rt: StudioRuntime, address: StudioAddress, 
   if (input.person.kind !== "person" || input.person.accountId !== address.accountId) throw new StateConflict("not_found");
   const fence = await assertStudioWorkActive(rt.db, address, expectedEpoch);
   // A held study row waiting for a price: Make again confirms the price shown for it rather than retrying agent work.
-  if (await confirmStudioStudyPrice(rt, address, { person: input.person, stageId: input.stageId, expectedEpoch: fence.epoch })) return { workId: null, dispatch: false, studyPriced: true };
+  if (await confirmStudioStudyPrice(rt, address, { person: input.person, stageId: input.stageId, priceDigest: input.priceDigest, expectedEpoch: fence.epoch })
+    || await confirmStudioAnimaticPrice(rt, address, { person: input.person, stageId: input.stageId, priceDigest: input.priceDigest, expectedEpoch: fence.epoch })) return { workId: null, dispatch: false, studyPriced: true };
   let result = await queueMakeAgainOnce(rt, address, input, fence.epoch);
   if (result.capacity !== undefined && await pruneTerminalAgentWork(rt, address.accountId) > 0) result = await queueMakeAgainOnce(rt, address, input, fence.epoch);
   const { token, ...answer } = result;

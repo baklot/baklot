@@ -33,13 +33,23 @@ export interface StudioCallBudget {
   readonly committedMicros: number;
 }
 
-export type StudioCallBudgetKind = "stage_call" | "decision";
+export type StudioCallBudgetKind = "stage_call" | "decision" | "retry" | "study" | "animatic";
 
 /** Recorded on a read of a study made by an action that drew on no budget: the read draws on none either, and is not charged to another call. */
 export const STUDIO_UNPRICED_BUDGET = "unpriced";
 
 export function studioCallBudgetId(kind: StudioCallBudgetKind, id: string): string {
   return `${kind}:${id}`;
+}
+
+/** What re-prices a held study: `study:<stageId>:<trigger>`, written only by the owner's Make again at the amount the held row showed. */
+export function studioStudyBudgetId(stageId: string, trigger: string): string {
+  return studioCallBudgetId("study", `${stageId}:${trigger}`);
+}
+
+/** What re-prices a held animatic source: `animatic:<greenlightChallengeId>`, written only by the owner's Make again. */
+export function studioAnimaticBudgetId(challengeId: string): string {
+  return studioCallBudgetId("animatic", challengeId);
 }
 
 export function studioCallBudgetPath(address: StudioAddress, budgetId: string): string {

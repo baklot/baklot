@@ -2,7 +2,7 @@ import type { StudioGateRelease } from "../../../../core/src/studio/gate-release
 import type { StateDatabase } from "../production-state.ts";
 import { INTENT_UNIT, type StudioBindingState } from "./contract.ts";
 import { loadStudioBindingState } from "./controller.ts";
-import { studioDecisionBudgetId } from "./call-budget.ts";
+import { readStudioFiniteCallBudgetId, studioAnimaticBudgetId, studioCallBudgetId, studioDecisionBudgetId } from "./call-budget.ts";
 import type { StudioAddress } from "./controller-core.ts";
 import { studioGateBinding } from "./graph.ts";
 import { STUDIO_GATE_RELEASE } from "./release-data.ts";
@@ -56,8 +56,23 @@ export async function assertAnimaticSpendStillAuthorized(db: StateDatabase, addr
   if (!await animaticSpendStillAuthorized(db, address, state)) throw new StudioGreenlightGone();
 }
 
-/** The budget a paid animatic source counts against: the confirmed price of the board's standing greenlight, or undefined when none stands or none was recorded. */
-export async function animaticGreenlightBudgetId(db: StateDatabase, address: StudioAddress, release: StudioGateRelease | null): Promise<string | undefined> {
+/**
+ * The challenge of the board's standing greenlight decision, whose recorded price (`decision:<challengeId>`) is what the animatic's
+ * sources count against, and whose owner re-price (`animatic:<challengeId>`) replaces it. Null when none stands.
+ */
+export async function animaticGreenlightChallengeId(db: StateDatabase, address: StudioAddress, release: StudioGateRelease | null): Promise<string | null> {
   const id = await animaticGreenlightDecisionId(db, address, await loadStudioBindingState(db, address, release ?? STUDIO_GATE_RELEASE));
-  return id === null ? undefined : (await studioDecisionBudgetId(db, address, id)) ?? undefined;
+  const budgetId = id === null ? null : await studioDecisionBudgetId(db, address, id);
+  return budgetId === null ? null : budgetId.slice("decision:".length);
+}
+
+/**
+ * The budget a paid animatic source counts against: the owner's re-price of the greenlight when it is finite, else the price confirmed
+ * with the greenlight itself, or undefined when no greenlight stands. Whether the record named exists and is finite is the enqueue's to
+ * check: a source with no finite price holds there.
+ */
+export async function animaticGreenlightBudgetId(db: StateDatabase, address: StudioAddress, release: StudioGateRelease | null): Promise<string | undefined> {
+  const challengeId = await animaticGreenlightChallengeId(db, address, release);
+  if (challengeId === null) return undefined;
+  return (await readStudioFiniteCallBudgetId(db, address, studioAnimaticBudgetId(challengeId))) ?? studioCallBudgetId("decision", challengeId);
 }

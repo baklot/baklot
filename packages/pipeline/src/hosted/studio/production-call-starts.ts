@@ -7,10 +7,8 @@
 import { OPERATION_CLASSES } from "../../../../core/src/operation-classes.ts";
 import type { CreativeStation } from "../../../../core/src/studio/common.ts";
 import { productionMedium } from "./commission-store.ts";
-import type { StudioAddress } from "./controller-core.ts";
-import type { StudioRuntime } from "./contract.ts";
 import { studioFirstStillStartItems } from "./production-starts.ts";
-import { readStudioProductionRead } from "./production-read.ts";
+import { readStudioProductionRead, type StudioProductionRead } from "./production-read.ts";
 import { studioStageModuleFor } from "./stages/modules.ts";
 import type { StudioStartsContext, StudioStartsItem } from "./stages/generic.ts";
 
@@ -47,7 +45,7 @@ export async function studioFirstStillCallItems(ctx: StudioStartsContext, stageI
 }
 
 /** Whether every input of Sources but this one is accepted under its current binding, and this one is not: accepting it is what lets the first stills begin. */
-async function sourcesWaitOnlyOn(ctx: StudioStartsContext, read: Awaited<ReturnType<typeof readStudioProductionRead>>, stageId: "references" | "screening"): Promise<boolean> {
+async function sourcesWaitOnlyOn(ctx: StudioStartsContext, read: StudioProductionRead, stageId: "references" | "screening"): Promise<boolean> {
   const [{ studioAgentInputAccepted, studioAgentRequiredInputs, studioAgentStageScope }, { loadStageBindingSource, stageBindingFrom, readStageCalls }, { readStudioCommission }, { effectiveStageDefinition, loadStudioStageRegistry }, { INTENT_UNIT }, { unitViewOf }] = await Promise.all([
     import("./agent-context.ts"), import("./stage-calls.ts"), import("./commission-store.ts"), import("./stage-registry.ts"), import("./contract.ts"), import("./controller.ts"),
   ]);
@@ -69,7 +67,5 @@ async function sourcesWaitOnlyOn(ctx: StudioStartsContext, read: Awaited<ReturnT
     }
     if (!accepted) return false;
   }
-  return sources.inputs.includes(stageId);
+  return (sources.inputs as readonly string[]).includes(stageId);
 }
-
-export type { StudioRuntime, StudioAddress };

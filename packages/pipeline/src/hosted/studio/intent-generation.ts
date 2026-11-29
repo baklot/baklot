@@ -14,6 +14,7 @@ import { loadStudioBindingState } from "./controller.ts";
 import { outstandingStudioActions, type StudioAddress } from "./controller-core.ts";
 import { studioArtifactCurrency, studioArtifactInputDigest } from "./graph.ts";
 import { blockingStudioActions, enqueueStudioMediaJob, studioMediaJobIdentity, type StudioMediaEnqueueOptions, type StudioMediaJobInput } from "./media-jobs.ts";
+import { StudioAdmissionHeld } from "./admission.ts";
 import { studioProductionMusicDraft, studioProductionSpeechDraft, studioProductionVoiceLines } from "./production-audio.ts";
 import { STUDIO_GATE_RELEASE } from "./release-data.ts";
 import { studioPocStudyCurrent, studioPocStudyInputs } from "./poc-study-currency.ts";
@@ -271,6 +272,12 @@ export async function makeStudioAnimaticSources(rt: StudioRuntime, address: Stud
   if (plan.kind === "complete") return { kind: "complete" };
   const { requireGreenlight, ...enqueue } = options;
   const job = plan.jobs[0]!.input;
-  const queued = await enqueueStudioMediaJob(rt.db, address, requireGreenlight === true ? { ...job, requiresGreenlight: true } : job, { ...(rt.clock === undefined ? {} : { clock: rt.clock }), ...enqueue });
-  return { kind: "queued", actionId: queued.actionId };
+  try {
+    const queued = await enqueueStudioMediaJob(rt.db, address, requireGreenlight === true ? { ...job, requiresGreenlight: true } : job, { ...(rt.clock === undefined ? {} : { clock: rt.clock }), ...enqueue });
+    return { kind: "queued", actionId: queued.actionId };
+  } catch (error) {
+    // A source no finite price covers is held here, before anything is queued, reserved or sent: the owner prices it with Make again.
+    if (error instanceof StudioAdmissionHeld && error.reason === "spend_refused") return { kind: "waiting", reason: error.detail };
+    throw error;
+  }
 }
