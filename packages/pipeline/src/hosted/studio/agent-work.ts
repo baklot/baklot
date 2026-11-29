@@ -40,7 +40,7 @@ import { studioArtifactPointerPath, studioArtifactRevisionPath, studioDigest, st
 import { assertActive, outstandingStudioActions, type StudioAddress, type StudioReader } from "./controller-core.ts";
 import { studioJournalEntryHeld } from "./follow-on.ts";
 import { studioInstrumentCost } from "./control-standing.ts";
-import { parseStudioSelector, resolveStudioSelector, studioArtifactCurrency, studioDecisionBinding, studioEntrySnapshot, studioEvidenceNodes, studioGateBinding } from "./graph.ts";
+import { parseStudioSelector, resolveStudioSelector, studioArtifactCurrency, studioBoundInputs, studioDecisionBinding, studioEntrySnapshot, studioEvidenceNodes, studioGateBinding } from "./graph.ts";
 import { STUDIO_INSTRUMENTS } from "./instruments/index.ts";
 import { isStudioState, STUDIO_GATE_ACTION_FORMAT, STUDIO_GATE_ACTION_KIND } from "./kind.ts";
 import type { StudioReviewRenditionRef } from "./model-call.ts";
@@ -581,8 +581,7 @@ async function gateSourceRows(
   const nodes = studioAgentGateNodes(view.state, env.scope.medium, stage, selection.gate, selection.unit.kind);
   if (nodes.length === 0) throw new StateValueIntegrityError("gate action has no registered read for this stage");
   const rows: StudioMakerRow[] = [];
-  for (const node of nodes) for (const input of node.inputs) {
-    if (input.edge !== "binds") continue;
+  for (const node of nodes) for (const input of studioBoundInputs(view.state, node)) {
     if (compiledPlanWillChange && selection.gate === "plan" && selection.unit.kind === "intent" && input.selector === "production-plan") continue;
     const selector = parseStudioSelector(input.selector);
     if (!selector.series && !Object.hasOwn(STUDIO_DEPENDENCY_GRAPH.artifactTypes, selector.type)) continue;
@@ -1673,8 +1672,7 @@ async function gateReviewSourcesReady(rt: StudioRuntime, address: StudioAddress,
   let needsMedia = nodes.some((node) => node.media.some((kind) => kind !== "document"));
   const media = new Map<string, { readonly stageId: CreativeStation; readonly subject: Extract<NonNullable<StudioAgentWorkRecord["subject"]>, { readonly kind: "revision" }> }>();
   const registry = loadStudioStageRegistry();
-  for (const node of nodes) for (const input of node.inputs) {
-    if (input.edge !== "binds") continue;
+  for (const node of nodes) for (const input of studioBoundInputs(view.state, node)) {
     const parsed = parseStudioSelector(input.selector);
     if (parsed.series || !Object.hasOwn(STUDIO_DEPENDENCY_GRAPH.artifactTypes, parsed.type)) continue;
     const resolved = resolveStudioSelector(view.state, input.selector, gate.unit.params);

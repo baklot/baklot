@@ -9,7 +9,7 @@ import { CUT_UNIT, DELIVER_UNIT, INTENT_UNIT, shotUnit, studioDigest, studioRevi
 import { readStudioWorkFence } from "./resume-hold.ts";
 import { readStudioLiveReviewBindings, type StudioOpeningInput, type StudioProductionView } from "./controller.ts";
 import type { StudioAddress, StudioClockOptions } from "./controller-core.ts";
-import { resolveStudioSelector, studioDecisionBinding, studioGateBinding } from "./graph.ts";
+import { resolveStudioSelector, studioBoundInputs, studioDecisionBinding, studioGateBinding } from "./graph.ts";
 import { STUDIO_GATE_RELEASE } from "./release-data.ts";
 import { studioReviewMediaFor, studioViewingDigests, type StudioReviewMediaRead } from "./review-media.ts";
 import { HUMAN_CURRENCY_KEYS, loadStudioReviewState, prepareStudioDecision, readStudioReviewChallenge, recordStudioDecision, reviewTargetsOf, StudioDecisionRefused, studioCurrentVersion, studioEligibility, type PreparedStudioDecision, type StudioDecisionWritePreparation, type StudioReviewState, type StudioReviewVersionRecord, type StudioVectorItem } from "./review.ts";
@@ -201,9 +201,9 @@ function liveRoundInputs(production: StudioProductionView, round: StudioRoundSta
       : unit === null || gate === null ? null : studioGateBinding(state, unit, gate);
     const selectors: string[] = stage === "escalation"
       ? STUDIO_DEPENDENCY_GRAPH.decisions.filter((item) => item.stage === stage && item.subject === subject.kind)
-        .flatMap((item) => item.inputs.filter((input) => input.edge === "binds").map((input) => input.selector))
+        .flatMap((item) => studioBoundInputs(state, item).map((input) => input.selector))
       : STUDIO_DEPENDENCY_GRAPH.evidence.filter((item) => unit !== null && item.unitKind === unit.kind && item.gate === gate)
-        .flatMap((item) => item.inputs.filter((input) => input.edge === "binds").map((input) => input.selector));
+        .flatMap((item) => studioBoundInputs(state, item).map((input) => input.selector));
     const params = unit?.params ?? (subject.kind === "shot" ? { shotId: subject.shotId } : {});
     const inputs = [...new Set(selectors)].sort().map((selector) => {
       const resolved = resolveStudioSelector(state, selector, params);

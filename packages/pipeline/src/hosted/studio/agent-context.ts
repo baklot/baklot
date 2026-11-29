@@ -25,7 +25,7 @@ import { shotUnit, studioArtifactRevisionPath, studioDigest, studioProductionSco
 import { STUDIO_AUDIO_STAGES, studioAudioUnitsOf } from "./production-audio-read.ts";
 import { readStudioEffectiveDocument } from "./effective.ts";
 import { studioProduction, type StudioAddress } from "./controller-core.ts";
-import { parseStudioSelector, resolveStudioSelector, studioDecisionBinding, studioEntrySnapshot, studioEvidenceNodes, studioGateBinding } from "./graph.ts";
+import { parseStudioSelector, resolveStudioSelector, studioDecisionBinding, studioBoundInputs, studioEntrySnapshot, studioEvidenceNodes, studioGateBinding } from "./graph.ts";
 import { STUDIO_DEPENDENCY_GRAPH } from "./dependency-graph.ts";
 import { STUDIO_GATE_ACTION_FORMAT, STUDIO_GATE_ACTION_KIND } from "./kind.ts";
 import type { StudioMediaStore } from "./media-ports.ts";
@@ -452,8 +452,7 @@ export async function assembleAgentContext(rt: StudioRuntime, address: StudioAdd
     const nodes = studioAgentGateNodes(view.state, scope.medium, stage, payload.gate, unit.kind);
     if (nodes.length === 0) fail("gate action has no registered read for this stage");
     gateNeedsMedia = nodes.some((node) => node.media.some((kind) => kind !== "document"));
-    for (const node of nodes) for (const input of node.inputs) {
-      if (input.edge !== "binds") continue;
+    for (const node of nodes) for (const input of studioBoundInputs(view.state, node)) {
       const parsed = parseStudioSelector(input.selector);
       if (parsed.series) { gateSeriesSelectors.add(input.selector); continue; }
       if (!Object.hasOwn(STUDIO_DEPENDENCY_GRAPH.artifactTypes, parsed.type)) continue;

@@ -42,6 +42,15 @@ import type { WorkflowBinding } from "../workflow-graph.ts";
 const GRAPH: StudioDependencyGraph = STUDIO_DEPENDENCY_GRAPH;
 
 /** The production's medium: the commission's, read into the binding state. A state with none is a picture production. */
+/**
+ * The inputs a node binds for this production's medium. An input scoped to a medium moves no binding of another medium: a picture
+ * production resolves none of an audio input, so adding one for audio leaves every picture digest as it was.
+ */
+export function studioBoundInputs(state: StudioBindingState, node: { readonly inputs: readonly { readonly selector: string; readonly edge: string; readonly requiredForMedium?: readonly StudioMedium[] }[] }): readonly { readonly selector: string }[] {
+ const medium = studioProductionMedium(state);
+ return node.inputs.filter((input) => input.edge === "binds" && (input.requiredForMedium === undefined || input.requiredForMedium.includes(medium)));
+}
+
 function studioProductionMedium(state: StudioBindingState): StudioMedium {
  return state.medium ?? "picture";
 }
@@ -637,7 +646,7 @@ export function studioGateBinding(state: StudioBindingState, unit: StudioUnitRef
  const inputs = new Map<string, StudioResolution>();
  const firstResolutions: StudioResolution[] = [];
  for (const node of nodes) {
-  const binds = (audioDecision !== undefined && node.authority === "human" ? audioDecision.inputs : node.inputs).filter((input) => input.edge === "binds").map((input) => input.selector);
+  const binds = studioBoundInputs(state, audioDecision !== undefined && node.authority === "human" ? audioDecision : node).map((input) => input.selector);
   const first = binds[0];
   if (first === undefined) {
    reasons.add(`${node.instrument} declares no binds input`);
@@ -689,7 +698,7 @@ export function studioDecisionBinding(state: StudioBindingState, stage: string, 
 
  const reasons = new Set<string>();
  const inputs = new Map<string, StudioResolution>();
- const binds = node.inputs.filter((input) => input.edge === "binds").map((input) => input.selector);
+ const binds = studioBoundInputs(state, node).map((input) => input.selector);
  for (const raw of binds) {
   const outcome = resolveStudioSelector(state, raw, params);
   if ("unavailable" in outcome) reasons.add(`${substitute(raw, params)}: ${outcome.unavailable}`);
