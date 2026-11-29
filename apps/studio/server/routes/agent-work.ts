@@ -184,6 +184,8 @@ async function makeAgainRefusals<T>(action: () => Promise<T>): Promise<T> {
  */
 function makeAgainAnswerOf(result: StudioMakeAgainResult): StudioMakeAgainAnswer {
   if (result.workId !== null) return { workId: result.workId };
+  // A held study or animatic row priced by the owner's Make again: the price was recorded and the work resumed, with no agent work queued.
+  if (result.studyPriced === true) return { workId: null };
   if (result.capacity !== undefined) {
     return { workId: null, line: `This account has ${result.capacity.openWork.toLocaleString("en-US")} pieces of work open, the most it can hold. New work starts when some of it finishes.` };
   }
