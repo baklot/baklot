@@ -661,7 +661,8 @@ export async function runStudioEditorialRender(
   let result: StudioEditorialRenderRun;
   try {
     const plan = await readPlan(rt.media.store, address, record);
-    const scope = { refs: record.inputs, digests: plan.inputs.map((input) => input.digest) };
+    // Only the recordings carry consent; the documents a render also names are not lineage the consent walk reads.
+    const scope = { refs: record.inputs.filter((input) => input.artifactId.startsWith("recording/")), digests: plan.inputs.map((input) => input.digest) };
     const consent = await captureStudioAudioConsent(rt.db, address, scope);
     const covered = await rt.db.transaction((tx) => studioAudioReviewConsent(tx, address, iso(now()), consent, scope));
     if (!covered.covered) throw new EditorialConsentHeld(covered.reason);
