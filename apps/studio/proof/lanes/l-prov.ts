@@ -19,9 +19,10 @@ import { MemoryStateDatabase } from "../../../../packages/pipeline/src/hosted/me
 import { emptyActionOperationIndex, hostedActionOperationIndexPath } from "../../../../packages/pipeline/src/hosted/operation-state.ts";
 import { readOperationLedger } from "../../../../packages/pipeline/src/hosted/operation-ledger.ts";
 import { loadProviderCatalog, type ProviderCatalog } from "../../../../packages/pipeline/src/hosted/provider-catalog.ts";
-import { hostedActionPath, hostedProductionPath, ProductionRepository, type Json, type Production, type StateDatabase } from "../../../../packages/pipeline/src/hosted/production-state.ts";
+import { hostedActionPath, hostedProductionPath, ProductionRepository, type Action, type Json, type Production, type StateDatabase } from "../../../../packages/pipeline/src/hosted/production-state.ts";
 import { admitStudioRequest, capIn, type StudioAdmissionFacts, type StudioSelectionPlan } from "../../../../packages/pipeline/src/hosted/studio/admission.ts";
 import { readStudioArtifact, writeStudioArtifact } from "../../../../packages/pipeline/src/hosted/studio/artifact-store.ts";
+import { newStudioCallBudget, readStudioCallBudget, studioCallBudgetId } from "../../../../packages/pipeline/src/hosted/studio/call-budget.ts";
 import type { StudioActivityView } from "../../../../packages/pipeline/src/hosted/studio/activity.ts";
 import { studioDigest, type StudioGenerationRequest, type StudioInputRef, type StudioMediaRequest, type StudioMediaRequestDraft, type StudioPricing } from "../../../../packages/pipeline/src/hosted/studio/contract.ts";
 import { outstandingStudioActions, type StudioAddress } from "../../../../packages/pipeline/src/hosted/studio/controller-core.ts";
@@ -242,8 +243,19 @@ export async function compareKlingQuotes(kiePrice: number, atlasPrice: number): 
   const plan: StudioSelectionPlan = { status: "ready", draft: { quoteCandidates: models, input: { accountId: facts.accountId, candidates: models, rule, requirements: { generatorProhibited: false, capabilities: [], limits: {}, commercialUse: false }, catalog: { kind: "consulted", revision: scoped.revision, entries: offers, nowDate: facts.nowDate }, credentials: models.map(({ provider }) => ({ provider, state: "active" })), maxOperationMicroUsd: 1_000_000, budgets: { kind: "not_consulted" } } } };
   const request: StudioGenerationRequest = { schemaVersion: 1, operationClass: "shot-video", shotId: "shot", provider: "kie", model: "kling-3.0/video", prompt: "A moving light", steering: [], width: 1280, height: 720, aspect: "16:9", fps: 24, frames: 120, durationSeconds: 5, audioMode: "none", startFrame: { artifactId: "still", digest: `sha256:${"a".repeat(64)}` }, seed: null };
   const prepared: string[] = [], quoted: string[] = [], quotes: SelectionQuote[] = [];
+  // The comparison stands in for the owner's confirmation; its in-memory action can only quote under this finite price.
+  const db = new MemoryStateDatabase();
+  const address = { accountId: facts.accountId, productionId: facts.productionId };
+  const actionId = "quote-proof";
+  const spendBudgetId = studioCallBudgetId("decision", actionId);
+  const budget = newStudioCallBudget(address, spendBudgetId, funds.availableMicroUsd);
+  const action: Action = {
+    id: actionId, productionId: address.productionId, kind: "studio.generate", paid: false, payload: null, fingerprint: actionId,
+    status: "pending", epoch: 0, owner: null, claimId: null, expiresAtMs: null, createdAtMs: 100, updatedAtMs: 100, result: null, spendBudgetId,
+  };
+  await db.transaction(async (tx) => { tx.create(budget.path, budget.value); tx.create(hostedActionPath(address.accountId, actionId), action); });
   const result = await admitStudioRequest({
-    db: new MemoryStateDatabase(), address: { accountId: facts.accountId, productionId: facts.productionId }, actionId: "quote-proof", operationClass: "shot-video", payload: {}, facts, plan,
+    db, address, actionId, operationClass: "shot-video", payload: {}, facts, plan,
     fence: { artifacts: "fence", reviewSequence: null }, logicalStepId: "comparison", expectedOrdinal: 0, clock: () => 100,
     requestShape: studioRequestShape,
     requestFor: (model: ModelRef): StudioGenerationRequest => ({ ...request, ...model }),
@@ -371,11 +383,19 @@ async function reviewFixture(stack: LaneStack): Promise<number> {
   return result.settledMicros;
 }
 
+/** Each local proof request stands in for the owner's finite confirmation of that exact case. */
+async function proofMediaBudget(db: StateDatabase, address: StudioAddress, input: StudioMediaJobInput): Promise<string> {
+  const budgetId = studioCallBudgetId("decision", `provider-proof-${studioDigest(input)}`);
+  const budget = newStudioCallBudget(address, budgetId, 1_000_000);
+  await db.transaction(async (tx) => { if (await readStudioCallBudget(tx, address, budgetId) === null) tx.create(budget.path, budget.value); });
+  return budgetId;
+}
+
 async function drive(stack: LaneStack, address: StudioAddress, input: StudioMediaJobInput) {
   const db = stack.local.deps.db;
   const step = `media ${input.operationClass}/${input.unit.id}`;
   await requireIdle(db, address, step);
-  const queued = await enqueueStudioMediaJob(db, address, input).catch(async (error: unknown) => {
+  const queued = await enqueueStudioMediaJob(db, address, input, { spendBudgetId: await proofMediaBudget(db, address, input) }).catch(async (error: unknown) => {
     const actions = await outstandingDetails(db, address);
     throw new Error(`${step} at ${address.productionId} enqueue failed: ${error instanceof Error ? error.message : String(error)}; outstanding actions: ${JSON.stringify(actions)}`, { cause: error });
   });
@@ -431,10 +451,10 @@ async function refuseUnroutedJob(stack: LaneStack, address: StudioAddress, input
   return `${pin?.provider ?? "unpinned"} ${input.operationClass} (${pin?.model ?? "none"}): no row, refused before send, reason route_unavailable: ${held}; ${note}; 0 submits, 0 operations`;
 }
 
-/** A job the enqueue refuses writes nothing: no ledger row and no open action. */
+/** A refused job leaves no ledger row or open action. */
 async function refusedAtEnqueue(db: StateDatabase, address: StudioAddress, input: StudioMediaJobInput): Promise<string> {
   const ledgerBefore = (await readOperationLedger(db, address.accountId, address.productionId)).length;
-  const message = await enqueueStudioMediaJob(db, address, input).then(() => null, (error: unknown) => error instanceof Error ? error.message : String(error));
+  const message = await enqueueStudioMediaJob(db, address, input, { spendBudgetId: await proofMediaBudget(db, address, input) }).then(() => null, (error: unknown) => error instanceof Error ? error.message : String(error));
   requireThat(message !== null && (await readOperationLedger(db, address.accountId, address.productionId)).length === ledgerBefore && (await outstandingDetails(db, address)).length === 0, `${input.operationClass} was accepted or left a row: ${String(message)}`);
   return message ?? "";
 }
@@ -450,6 +470,7 @@ export async function run(initial: LaneStack): Promise<readonly string[]> {
   const root = `${origin}/studio/${encodeURIComponent(stack.productionId)}`;
   const api = `/api/studio/productions/${encodeURIComponent(stack.productionId)}`;
   const lines: string[] = [`starter outstanding: ${JSON.stringify(starterActions)}; provider jobs use a separate commissioned production`];
+  lines.push("media prices: the run stands in for the owner confirming a separate $1.00 limit for each local fixture request");
   await addVirtualPasskey(page);
   await visit(page, `${origin}/account/keys`, "providers");
   const providers = await view<StudioProvidersView>(page, "/api/studio/account/providers?category=video");
@@ -515,6 +536,7 @@ export async function run(initial: LaneStack): Promise<readonly string[]> {
   const first = await compareKlingQuotes(377_500, 560_000), second = await compareKlingQuotes(600_000, 560_000);
   requireThat(first.provider === "kie" && second.provider === "atlasCloud" && first.maximum === 377_500 && second.maximum === 560_000 && [first, second].every((item) => item.prepared.slice().sort().join() === "atlasCloud,kie" && item.quoted.slice().sort().join() === "atlasCloud,kie"), "like-for-like request quotes did not flip the selection");
   lines.push("selection: both fitting Kling offers prepared and quoted; changing the test prices changes the selected provider");
+  lines.push("selection price: the comparison stands in for the owner confirming a $1.00 limit; it sends no provider request");
 
   await visit(page, `${origin}/account/limits?${new URLSearchParams({ productionId: stack.productionId })}`, "limits");
   await page.fill("#limits-production-budget", "2");

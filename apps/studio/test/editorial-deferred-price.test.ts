@@ -91,9 +91,9 @@ describe("deferred editorial maker price", () => {
         for (const provider of ["fal", "atlasCloud", "kie", "oxen"]) tx.delete(`providerCredentials/${hostedCredentialDocumentId(ACCOUNT, provider)}`);
       });
       for (const provider of ["gemini", "openai", "fal", "atlasCloud", "kie", "oxen"] as const) await studioVault(deps).save({ accountId: ACCOUNT }, provider, "fixture-key");
-      // This earlier call has a finite price for its own work, not the still-deferred First cut.
-      const inherited = newStudioCallBudget(seed, studioCallBudgetId("stage_call", "call_voice"), 1);
-      if (inheritedPrice) await db.transaction(async (tx) => { tx.create(inherited.path, inherited.value); });
+      // Spend authority 4.3: the latest covering act is the sound call, and its price cannot fund the deferred cut.
+      const inherited = newStudioCallBudget(seed, studioCallBudgetId("stage_call", "call_sound"), 1);
+      await db.transaction(async (tx) => { if (inheritedPrice) tx.set(inherited.path, inherited.value); else tx.delete(inherited.path); });
       const tasks = loadStudioAgentTasks();
       await advanceAgentWork(rt, seed, { kind: "make_ready", stageId: "cut", cause: "media_facts" }, (id) => tasks[id]);
       if (scenario === "price hold after a claim") {
@@ -111,8 +111,8 @@ describe("deferred editorial maker price", () => {
       expect(work?.hold?.detail).toBe(STUDIO_EDITORIAL_PRICE_LINE);
       if (!work) throw new Error("the deferred maker was not held");
       expect(work.budgetId).toBe(`editorial_make:${work.workId}`);
-      expect(work.startedBy).toMatchObject({ kind: "stage_call", id: "call_voice" });
-      await advanceAgentWork(rt, seed, { kind: "stage_call", stageId: "voice", callId: "call_voice" }, (id) => tasks[id]);
+      expect(work.startedBy).toMatchObject({ kind: "stage_call", id: "call_sound" });
+      await advanceAgentWork(rt, seed, { kind: "stage_call", stageId: "sound", callId: "call_sound" }, (id) => tasks[id]);
       expect((await readAgentWork(db, seed, work.workId))?.state).toBe("held");
       const spend = await readStudioProductionSpend(db, seed);
       if (spend.budgetMicros === null) throw new Error("the fixture must have a production budget");

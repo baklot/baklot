@@ -1,6 +1,6 @@
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import { OPERATION_CLASSES, type OperationClass } from "../../../packages/core/src/operation-classes.ts";
-import { hostedAccountKey } from "../../../packages/pipeline/src/hosted/production-state.ts";
+import { hostedActionPath } from "../../../packages/pipeline/src/hosted/production-state.ts";
 import { readStudioCallBudget } from "../../../packages/pipeline/src/hosted/studio/call-budget.ts";
 import { readStudioLedger, type LedgerRow } from "../../../packages/pipeline/src/hosted/studio/provider-views.ts";
 import { readStudioMediaJob } from "../../../packages/pipeline/src/hosted/studio/media-jobs.ts";
@@ -257,14 +257,14 @@ describe("the whole composition on fakes", () => {
  test("each media send has its own finite stand-in confirmation, including the shot stills and takes", async () => {
   const { db, address } = run.world;
   const ledger = await readStudioLedger(db, address);
-  const actions = new Map((await db.listActions(hostedAccountKey(address.accountId), address.productionId)).map((action) => [action.id, action]));
   const budgetIds = new Set<string>();
   for (const row of ledger.rows) {
    const definition = OPERATION_CLASSES[row.operationClass as OperationClass];
    if (definition === undefined) throw new Error(`unknown operation class ${row.operationClass}`);
    if (definition.spendClass === "analysis") continue;
    const operation = ledger.operations.get(row.operationId)?.op;
-   const budgetId = operation === undefined ? undefined : actions.get(operation.parentActionId)?.spendBudgetId;
+   const action = operation === undefined ? null : await db.get<{ spendBudgetId?: string }>(hostedActionPath(address.accountId, operation.parentActionId));
+   const budgetId = action?.spendBudgetId;
    if (budgetId === undefined) throw new Error(`${row.operationId} has no confirmed budget`);
    expect(budgetId).toMatch(/^decision:paid-(route|shot)-/);
    expect(budgetIds.has(budgetId)).toBe(false);
