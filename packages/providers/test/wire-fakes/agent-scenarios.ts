@@ -30,6 +30,25 @@ export const AGENT_SCENARIO_READ_TEXT = "The script holds together from setup to
 export const AGENT_SCENARIO_ANSWER_TEXT = "Changed the line you pointed to. Nothing else in the script moved.";
 /** The effect line the fake reports for a revise. Fake-authored. */
 export const AGENT_SCENARIO_EFFECT = "Changes the one line the note names.";
+/** The effect line the fake reports for a make. Fake-authored. */
+export const AGENT_SCENARIO_MAKE_EFFECT = "Records who the episode is for, where they watch and what they should feel.";
+/**
+ * The document the fake answers a hosted make with, by stage: the cheapest real stage whose make the hosted executor runs, the
+ * audience (the producer's make, read from the brief alone). Each is the one root `set` of a document that satisfies the stage's
+ * own document schema (core/src/studio/documents/audience.ts). Fake-authored: nothing here is a model's output, and a stage with
+ * no entry here has no make answer.
+ */
+export const AGENT_SCENARIO_MAKE_DOCUMENTS: Readonly<Record<string, { readonly artifactId: string; readonly document: unknown }>> = {
+  audience: {
+    artifactId: "audience",
+    document: {
+      schemaVersion: 1,
+      viewer: "A homeowner weighing a battery for the garage, watching on a phone between jobs.",
+      setting: "At home in the evening, with the app open and a quote in the other hand.",
+      experience: "Leaves sure what the card promises and what it does not.",
+    },
+  },
+};
 
 const KINDS: Readonly<Record<string, true>> = { make: true, revise: true, read: true };
 
@@ -90,7 +109,8 @@ function anchoredLineOf(note: AgentMaterialItem): string | null {
 /**
  * The agent answer for one piece of agent work, or null when the request is not agent work. A read cites the first
  * item of its material. A revise changes the text the first note is anchored to in each base document, and answers
- * every note once. A make is not answered here: no fake serves a document made from words alone.
+ * every note once. A make is answered only for a stage in AGENT_SCENARIO_MAKE_DOCUMENTS, with that stage's whole document as one
+ * root `set`; any other make is not answered here.
  */
 export function agentWorkAnswer(text: string | null): unknown | null {
   const work = parseAgentWork(text);
@@ -114,6 +134,10 @@ export function agentWorkAnswer(text: string | null): unknown | null {
       expectedEffects: documents.length === 0 ? [] : [AGENT_SCENARIO_EFFECT],
       answers: notes.map((note) => ({ noteId: note.id, body: AGENT_SCENARIO_ANSWER_TEXT })),
     };
+  }
+  const made = AGENT_SCENARIO_MAKE_DOCUMENTS[work.stageId];
+  if (work.kind === "make" && made !== undefined) {
+    return { documents: [{ artifactId: made.artifactId, operations: [{ op: "set", path: "", from: null, before: null, value: made.document }] }], expectedEffects: [AGENT_SCENARIO_MAKE_EFFECT], answers: [] };
   }
   return null;
 }

@@ -1,6 +1,7 @@
 import { describe, expect, test } from "bun:test";
 import Ajv2020 from "ajv/dist/2020";
 import { AGENT_MADE_SCHEMA, AGENT_READ_SCHEMA, validateAgentAnswer } from "../../src/hosted/studio/agent-answers.ts";
+import { validateAudience } from "../../../core/src/studio/documents/audience.ts";
 import { agentWorkAnswer } from "../../../providers/test/wire-fakes/agent-scenarios.ts";
 
 /**
@@ -9,7 +10,7 @@ import { agentWorkAnswer } from "../../../providers/test/wire-fakes/agent-scenar
  * studio refuses would stop every lane that relies on it, so the fakes' answers are pinned to both.
  */
 const digest = (letter: string): string => `sha256:${letter.repeat(64)}`;
-const message = (kind: string, items: unknown[]): string => JSON.stringify({ work: { kind, stageId: "pages" }, material: { items, digest: digest("0") } });
+const message = (kind: string, items: unknown[], stageId = "pages"): string => JSON.stringify({ work: { kind, stageId }, material: { items, digest: digest("0") } });
 const compile = (schema: object) => new Ajv2020({ strict: false, allErrors: false }).compile(schema);
 
 const revise = message("revise", [
@@ -28,6 +29,14 @@ describe("agent scenario answers follow the answer schemas", () => {
     const answer = agentWorkAnswer(message("read", [{ kind: "subject", id: "pages@3", digest: digest("a"), value: {} }]));
     expect(compile(AGENT_READ_SCHEMA)(answer)).toBe(true);
     expect(validateAgentAnswer("agent_read", answer).valid).toBe(true);
+  });
+
+  test("a make answer satisfies the made schema, its validator and the audience document schema", () => {
+    const answer = agentWorkAnswer(message("make", [{ kind: "stage", id: "audience", digest: digest("a"), value: {} }], "audience")) as { documents: { artifactId: string; operations: { value: unknown }[] }[] };
+    expect(compile(AGENT_MADE_SCHEMA)(answer)).toBe(true);
+    expect(validateAgentAnswer("agent_made", answer).valid).toBe(true);
+    expect(answer.documents.map((document) => document.artifactId)).toEqual(["audience"]);
+    expect(validateAudience(answer.documents[0]!.operations[0]!.value).valid).toBe(true);
   });
 
   test("an operation with no `from` key is refused by both checks", () => {

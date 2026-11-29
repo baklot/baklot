@@ -28,6 +28,14 @@ describe("agent scenario fake", () => {
     expect(pointer).toEqual({ path: "/lines/0/text", value: "One." });
   });
 
+  test("a make of the audience is answered with one root set of the whole document, and a make of a stage with no entry is not answered", () => {
+    const answer = agentWorkAnswer(message("make", "audience", [{ kind: "stage", id: "audience", digest: "sha256:a", value: {} }])) as { documents: { artifactId: string; operations: { op: string; path: string }[] }[]; expectedEffects: string[]; answers: unknown[] };
+    expect(answer.documents.map((document) => [document.artifactId, document.operations.map((operation) => `${operation.op} ${JSON.stringify(operation.path)}`)])).toEqual([["audience", ['set ""']]]);
+    expect(answer.expectedEffects).toHaveLength(1);
+    expect(answer.answers).toEqual([]);
+    expect(agentWorkAnswer(message("make", "treatment", []))).toBeNull();
+  });
+
   test("a request that is not agent work is not answered here", () => {
     expect(agentWorkAnswer('Replace "a" with "b" on a script line.')).toBeNull();
     expect(agentWorkAnswer(JSON.stringify({ work: { kind: "publish", stageId: "pages" }, material: { items: [] } }))).toBeNull();
