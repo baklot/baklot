@@ -598,6 +598,10 @@ async function runAudio(stack: LaneStack): Promise<readonly string[]> {
       if (i % 4 === 0) await withArtifactScope({ untilMs: Date.now() + 120_000 }, () => advanceEditorial(rt, address));
       await Bun.sleep(250);
     }
+    const finalChecks = await stageJson<StudioStageView>(page, `${root}/stages/qc`);
+    requireThat(finalChecks.made.kind === "player" && finalChecks.made.player.state === "ready" && finalChecks.made.player.timelines.length === 1,
+      `Final checks has no playable program: ${finalChecks.made.kind} ${JSON.stringify(finalChecks.made.kind === "player" ? finalChecks.made.player.state : null)}`);
+    lines.push("Final checks plays the program mix it binds (a review copy of that exact revision)");
     await clickCall("qc", false);
     let locked = false;
     for (let i = 0; i < 120 && !locked; i++) {
@@ -611,6 +615,39 @@ async function runAudio(stack: LaneStack): Promise<readonly string[]> {
     lines.push(`program mix made over HTTP: program-mix revision ${programMix.revision.revision} (${programMix.revision.digest.slice(0, 19)}); Mix, Chapters & transcript and Final checks accepted`);
     requireThat(locked, "produce did not lock after Final checks was accepted");
     lines.push("final lock: Final checks accepted, the assembly gate (loudness, audio cohesion, caption timing) passed on the program mix, and produce locked");
+    {
+      // The owner withdraws Ana Ruiz's consent in the shared library, over HTTP with a passkey, and every surface that carries R01 is held.
+      type LibraryRow = { artifactId: string; held: string | null; media: { url: string } | null };
+      const readLibrary = () => page.evaluate(async (target) => {
+        const response = await fetch(target, { credentials: "same-origin" });
+        return { status: response.status, body: await response.json() as { items?: LibraryRow[] } };
+      }, `${root}/library`);
+      const rows = async () => {
+        const library = await readLibrary();
+        requireThat(library.status === 200 && library.body.items, `library read refused: ${library.status}`);
+        return library.body.items;
+      };
+      const program = (await rows()).find((item) => item.artifactId === "program-mix");
+      requireThat(program !== undefined && program.held === null && program.media !== null, `program-mix is not served before the withdrawal: ${JSON.stringify(program)}`);
+      const served = await page.evaluate(async (target) => (await fetch(target, { credentials: "same-origin" })).status, program.media!.url);
+      requireThat(served === 200, `the program mix did not play before the withdrawal: ${served}`);
+      const withdraw = `/api/studio/projects/${encodeURIComponent(place.projectId)}/shared/rights/${encodeURIComponent(grantId)}/withdraw`;
+      const preparedWithdrawal = await post(page, `${withdraw}/options`, {});
+      const step = preparedWithdrawal.body as { challengeId?: unknown; webAuthnChallenge?: unknown };
+      requireThat(preparedWithdrawal.status === 200 && typeof step.challengeId === "string" && typeof step.webAuthnChallenge === "string", `consent withdrawal could not prepare: ${JSON.stringify(preparedWithdrawal)}`);
+      const withdrawn = await post(page, withdraw, { challengeId: step.challengeId, response: await assertPasskey(page, step.webAuthnChallenge) });
+      requireThat(withdrawn.status === 200, `consent withdrawal refused: ${JSON.stringify(withdrawn)}`);
+      const after = await rows();
+      const heldProgram = after.find((item) => item.artifactId === "program-mix");
+      const heldTake = after.find((item) => item.artifactId === "recording/R01/1");
+      requireThat(heldProgram?.held === "rights_withdrawn" && heldProgram.media === null, `program-mix is not held after the withdrawal: ${JSON.stringify(heldProgram)}`);
+      requireThat(heldTake?.held === "rights_withdrawn" && heldTake.media === null, `recording R01 is not held after the withdrawal: ${JSON.stringify(heldTake)}`);
+      const stillServed = await page.evaluate(async (target) => (await fetch(target, { credentials: "same-origin" })).status, program.media!.url);
+      requireThat(stillServed === 404, `the program mix still plays after the withdrawal: ${stillServed}`);
+      const heldFinal = await stageJson<StudioStageView>(page, `${root}/stages/qc`);
+      requireThat(heldFinal.status.stamp === "held" && heldFinal.made.kind !== "player", `Final checks is not held after the withdrawal: ${heldFinal.status.stamp} ${heldFinal.made.kind}`);
+      lines.push("consent withdrawn over HTTP (passkey): program-mix and recording R01 are held in the Library, their media returns 404, and Final checks no longer plays the program");
+    }
   }
   
   await screenshotStages(stack, productionId, lines);

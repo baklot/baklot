@@ -6,7 +6,7 @@ import {
 import { validateStudioProgramPlan, type StudioProgramOutcome, type StudioProgramPlan } from "../../../../../core/src/studio/program-render.ts";
 import type { StudioPointer } from "../../../../../core/src/studio/revision.ts";
 import type { ProgramInputSource, ProgramWorkerOutput, ProgramWorkerResult, StudioProgramWorker } from "../../../../../bridge/src/program-client.ts";
-import { hostedProductionPath, type StateDatabase, type StateTransaction } from "../../production-state.ts";
+import { hostedProductionPath, StateConflict, type StateDatabase, type StateTransaction } from "../../production-state.ts";
 import { withArtifactScope } from "../../../../../core/src/gcs-store.ts";
 import { canonicalStateJson, StateValueIntegrityError } from "../../state-values.ts";
 import { readStudioArtifact, writeStudioArtifact } from "../artifact-store.ts";
@@ -103,11 +103,25 @@ function failedRun(record: StudioEditorialRender | null): StudioEditorialRenderR
 }
 
 /** A sound-only render reads a recording that has no consent on record, or whose consent was withdrawn: it waits, and the attempt does not count. */
-class EditorialConsentHeld extends Error {
+class EditorialConsentHeld extends StateConflict {
   constructor(reason: string) {
     super(`recording consent is ${reason}`);
     this.name = "EditorialConsentHeld";
   }
+}
+
+/**
+ * A render that fails after a recording's consent was withdrawn failed because of it: the worker cannot read the recording any
+ * more, or the store refused it. That is a hold, never a retry and never a terminal failure of the render.
+ */
+async function heldForConsent(rt: StudioEditorialRenderRuntime, address: StudioAddress, record: StudioEditorialRender, plan: StudioProgramPlan | null, now: () => number, error: unknown): Promise<unknown> {
+  if (plan === null || error instanceof EditorialConsentHeld || error instanceof EditorialClaimLost || error instanceof StudioWorkStopped) return error;
+  try {
+    await rt.db.transaction(await consentGuard(rt, address, record, plan, now));
+  } catch (held) {
+    if (held instanceof EditorialConsentHeld) return held;
+  }
+  return error;
 }
 
 /** The claim this execution holds is no longer the record's claim. Nothing more is written. */
@@ -128,6 +142,24 @@ class EditorialInputsMoved extends Error {
 
 function iso(ms: number): string {
   return new Date(ms).toISOString();
+}
+
+/** Runs inside the transaction that publishes: refuses it while a recording the render reads has no consent on record. */
+type ConsentGuard = (reader: Pick<StateTransaction, "get">) => Promise<void>;
+
+/**
+ * The consent of the recordings a render reads, captured now. A withdrawal changes the rights ledger and no artifact pointer, so no
+ * claim or input check sees it: the returned guard reads the ledger again where the result is published, and is captured as late
+ * as the step allows so that only a withdrawal, not an unrelated write to the production, holds the render. Only the recordings
+ * carry consent; the documents a render also names are not lineage the consent walk reads.
+ */
+async function consentGuard(rt: StudioEditorialRenderRuntime, address: StudioAddress, record: StudioEditorialRender, plan: StudioProgramPlan, now: () => number): Promise<ConsentGuard> {
+  const scope = { refs: record.inputs.filter((input) => input.artifactId.startsWith("recording/")), digests: plan.inputs.map((input) => input.digest) };
+  const snapshot = await captureStudioAudioConsent(rt.db, address, scope);
+  return async (reader) => {
+    const covered = await studioAudioReviewConsent(reader, address, iso(now()), snapshot, scope);
+    if (!covered.covered) throw new EditorialConsentHeld(covered.reason);
+  };
 }
 
 
@@ -389,6 +421,8 @@ interface Settlement {
   readonly state: "finished" | "failed";
   readonly outcome: StudioProgramOutcome | null;
   readonly failure: StudioEditorialRender["failure"];
+  /** Checked in the settling transaction: a finished render whose recordings lost their consent is held, not recorded as finished. */
+  readonly consent?: ConsentGuard;
   /** The probes and silences of a probe or pause render, written in the same transaction. */
   readonly facts?: { readonly probes: readonly StudioProbedMedia[]; readonly silences: StudioSilenceReport; readonly tool: StudioProgramOutcome["tool"] };
 }
@@ -398,6 +432,7 @@ async function settleClaim(rt: StudioEditorialRenderRuntime, address: StudioAddr
   const stamp = iso(now());
   return rt.db.transaction(async (tx) => {
     const record = await readAuthorizedClaim(tx, address, renderId, claim);
+    await settlement.consent?.(tx);
     const index = await readIndex(tx, address);
     if (settlement.facts !== undefined) {
       await putMediaFacts(tx, address, settlement.facts.probes, settlement.facts.silences, renderId, { probedAt: stamp, tool: settlement.facts.tool });
@@ -477,9 +512,9 @@ async function sourceOf(store: StudioMediaStore, address: StudioAddress, input: 
 }
 
 /** Stores one worker output from its verified path under the render's owner, and reads it back. */
-async function storeOutput(rt: StudioEditorialRenderRuntime, address: StudioAddress, renderId: string, claim: Claim, output: ProgramWorkerOutput): Promise<StudioStoredMedia> {
+async function storeOutput(rt: StudioEditorialRenderRuntime, address: StudioAddress, renderId: string, claim: Claim, output: ProgramWorkerOutput, consent: ConsentGuard): Promise<StudioStoredMedia> {
   const owner = { accountId: address.accountId, productionId: address.productionId, unitId: "cut", operation: renderId };
-  const stored = await rt.media.store.artifactStore(owner, async (tx) => { await readAuthorizedClaim(tx, address, renderId, claim); }).put(output.path, output.mediaType);
+  const stored = await rt.media.store.artifactStore(owner, async (tx) => { await readAuthorizedClaim(tx, address, renderId, claim); await consent(tx); }).put(output.path, output.mediaType);
   if (stored.digest !== output.digest || stored.bytes !== output.bytes) throw new EditorialFailure("render_failed", "an output changed after it was verified");
   const media = await rt.media.store.stat(address, stored.digest);
   if (media === null) throw new Error("a stored render output is not readable from this production");
@@ -496,6 +531,7 @@ async function writeRevision(
   record: StudioEditorialRender,
   claim: Claim,
   program: StudioStoredMedia,
+  consent: ConsentGuard,
 ): Promise<boolean> {
   const writes = record.writes;
   if (writes === null) return false;
@@ -514,6 +550,7 @@ async function writeRevision(
       expectedEpoch: record.workEpoch,
       guard: async (tx) => {
         await readClaimed(tx, address, record.renderId, claim);
+        await consent(tx);
         for (const ref of refs) {
           const pointer = await tx.get<StudioPointer>(studioArtifactPointerPath(accountId, productionId, ref.artifactId));
           if (pointer === null || pointer.revision !== ref.revision || pointer.digest !== ref.digest) throw new EditorialInputsMoved(ref.artifactId);
@@ -522,7 +559,7 @@ async function writeRevision(
     });
     return true;
   } catch (error) {
-    if (error instanceof EditorialClaimLost) throw error;
+    if (error instanceof EditorialClaimLost || error instanceof EditorialConsentHeld) throw error;
     const after = await readStudioArtifact(rt.db, { accountId, productionId, artifactId });
     const moved = (current?.pointer.revision ?? null) !== (after?.pointer.revision ?? null) || (current?.pointer.digest ?? null) !== (after?.pointer.digest ?? null);
     if (error instanceof EditorialInputsMoved || moved) return false;
@@ -556,17 +593,17 @@ async function conclude(
   // An outcome too large for its record is refused before any output or revision is written, so nothing is left half-finished.
   if (recordable(outcome) === null) throw new EditorialFailure("render_failed", "the render outcome is larger than its record allows");
   const stored = new Map<string, StudioStoredMedia>();
-  for (const output of work.outputs) stored.set(output.name, await storeOutput(rt, address, record.renderId, claim, output));
+  for (const output of work.outputs) stored.set(output.name, await storeOutput(rt, address, record.renderId, claim, output, await consentGuard(rt, address, record, plan, now)));
   if (record.writes !== null) {
     const program = stored.get("program");
     if (program === undefined) throw new EditorialFailure("render_failed", "the render produced no program output");
-    await writeRevision(rt, address, record, claim, program);
+    await writeRevision(rt, address, record, claim, program, await consentGuard(rt, address, record, plan, now));
   }
   const facts = FACT_KINDS[record.kind] === true
     ? { probes: outcome.probes.map((probe) => ({ ...probe, mediaType: mediaTypeOf(plan, probe.digest) })), silences: outcome.silences, tool: outcome.tool }
     : undefined;
   const finished = await settleClaim(rt, address, record.renderId, claim, now, {
-    state: "finished", outcome, failure: null, ...(facts === undefined ? {} : { facts }),
+    state: "finished", outcome, failure: null, consent: await consentGuard(rt, address, record, plan, now), ...(facts === undefined ? {} : { facts }),
   });
   return { disposition: "finished", record: finished };
 }
@@ -659,15 +696,15 @@ export async function runStudioEditorialRender(
   const { record, claim } = claimed;
   let work: ProgramWorkerResult | null = null;
   let result: StudioEditorialRenderRun;
+  let rendering: StudioProgramPlan | null = null;
   try {
     const plan = await readPlan(rt.media.store, address, record);
-    // Only the recordings carry consent; the documents a render also names are not lineage the consent walk reads.
-    const scope = { refs: record.inputs.filter((input) => input.artifactId.startsWith("recording/")), digests: plan.inputs.map((input) => input.digest) };
-    const consent = await captureStudioAudioConsent(rt.db, address, scope);
-    const covered = await rt.db.transaction((tx) => studioAudioReviewConsent(tx, address, iso(now()), consent, scope));
-    if (!covered.covered) throw new EditorialConsentHeld(covered.reason);
+    rendering = plan;
+    await rt.db.transaction(await consentGuard(rt, address, record, plan, now));
     const sources: ProgramInputSource[] = [];
     for (const input of plan.inputs) sources.push(await sourceOf(rt.media.store, address, input));
+    // Hashing the inputs reads the store for as long as the recordings are large: the consent is read again before they are sent on.
+    await rt.db.transaction(await consentGuard(rt, address, record, plan, now));
     await renewClaim(rt, address, renderId, claim, now);
     const index = await readIndex(rt.db, address);
     const legacyId = `render_${createHash("sha256").update(JSON.stringify([record.kind, record.planDigest])).digest("hex").slice(0, 32)}`;
@@ -691,12 +728,12 @@ export async function runStudioEditorialRender(
         const program = cached.outputs.find((output) => output.name === "program");
         const stored = program === undefined ? null : await rt.media.store.stat(address, program.digest);
         if (!stored) throw new EditorialFailure("source_missing", "the prior render program is missing");
-        await writeRevision(rt, address, record, claim, stored);
+        await writeRevision(rt, address, record, claim, stored, await consentGuard(rt, address, record, plan, now));
       }
       const facts = FACT_KINDS[record.kind] === true
         ? { probes: cached.probes.map((probe) => ({ ...probe, mediaType: mediaTypeOf(plan, probe.digest) })), silences: cached.silences, tool: cached.tool }
         : undefined;
-      const finished = await settleClaim(rt, address, renderId, claim, now, { state: "finished", outcome: cached, failure: null, ...(facts === undefined ? {} : { facts }) });
+      const finished = await settleClaim(rt, address, renderId, claim, now, { state: "finished", outcome: cached, failure: null, consent: await consentGuard(rt, address, record, plan, now), ...(facts === undefined ? {} : { facts }) });
       result = { disposition: "finished", record: finished };
     } else {
       const worker = rt.editorial.worker;
@@ -707,7 +744,7 @@ export async function runStudioEditorialRender(
     }
   } catch (error) {
     if (error instanceof EditorialClaimLost) return { disposition: "lost", record: null };
-    return await recover(rt, address, record, claim, now, error, work?.outcome ?? null);
+    return await recover(rt, address, record, claim, now, await heldForConsent(rt, address, record, rendering, now, error), work?.outcome ?? null);
   } finally {
     if (work !== null) await work.release().catch((error: unknown) => { console.error("Editorial render output release failed", error); });
   }

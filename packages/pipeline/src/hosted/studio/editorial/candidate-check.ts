@@ -247,7 +247,11 @@ async function checkAudioCandidate(rt: StudioRuntime, address: StudioAddress, in
   t.transitions.forEach((join, index) => {
     if (join.method === "effect") codes.add("unsupported_join");
     const relation = relations.get(`${join.from}~${join.to}`);
-    if (relation !== undefined && join.audioRelation !== relation.relation) codes.add("relation_mismatch");
+    const authored = relation?.relation ?? "none";
+    const overlap = authored === "j_cut" || authored === "l_cut";
+    if (join.audioRelation !== authored || (overlap
+      ? join.method !== "dissolve" || join.frames !== relation!.overlapFrames
+      : join.method === "dissolve" && join.frames > 0)) codes.add("relation_mismatch");
     if (join.method !== "dissolve") return;
     const left = lengths.get(join.from), right = lengths.get(join.to);
     const previous = t.transitions[index - 1], next = t.transitions[index + 1];

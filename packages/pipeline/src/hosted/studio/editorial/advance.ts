@@ -28,6 +28,7 @@ import { recordAcceptedEditorialCalls } from "./candidate-acceptance.ts";
 import { cutModelOf, cutModelOfVersion, type StudioCutModel } from "./cut-model.ts";
 import { readMediaFacts } from "./facts.ts";
 import { advanceFinalLock, advanceFinishing, completeFinishingRender } from "./finishing-advance.ts";
+import { studioRecordingLineage } from "./audio-lineage.ts";
 import { advanceCutGates } from "./gates.ts";
 import { cutPlan, probePlan, type ProgramInputs } from "./plans.ts";
 import { requestEditorialRender } from "./renders.ts";
@@ -184,7 +185,7 @@ export async function advanceEditorial(rt: StudioRuntime, address: StudioAddress
       const persisted = await readStudioArtifact(rt.db, { ...address, artifactId: "edit-decision", revision: decision.revision });
       if (!persisted || persisted.revision.digest !== decision.digest) return;
       documentRefs = [ref(decision), ...(persisted.revision.inputs ?? [])];
-      writes = { artifactId: "cut-proxy", inputs: [ref(decision)], inputDigest: binding.digest };
+      writes = { artifactId: "cut-proxy", inputs: [ref(decision), ...studioRecordingLineage(sources)], inputDigest: binding.digest };
     }
     const types = new Map(media.map((item) => [item.digest, item.mediaType]));
     const timelineData = new TextEncoder().encode(serializeOtio(programOtio(model, types, { productionId: address.productionId, width: frame.width, height: frame.height, seed: studioDigest(model.timeline) })));

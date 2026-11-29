@@ -28,6 +28,7 @@ import {
  INTENT_UNIT,
  STUDIO_UNIT_GATES,
  studioProduceRefs,
+ type StudioBindingState,
  shotUnit,
  studioArtifactPointerPath,
  studioProductionScope,
@@ -52,8 +53,12 @@ import {
  type StudioCommitFence,
  type StudioCommitted,
 } from "./controller-core.ts";
-import { readStageCalls, readStageCallsHead, readStageSourceFence, stageCallState, type StudioStageBindingRead, type StudioStageCallsHead } from "./stage-calls.ts";
+import { readStageCalls, readStageCallsHead, readStageSourceFence, stageCallState, type StageId, type StudioStageBindingRead, type StudioStageCallsHead } from "./stage-calls.ts";
 import { captureStudioAudioConsent, studioAudioReviewConsent } from "./audio/consent.ts";
+import { validateRecordingSet } from "../../../../core/src/studio/documents/recording-set.ts";
+import { validateSoundEdit } from "../../../../core/src/studio/documents/sound-edit.ts";
+import { studioRecordingLineage } from "./editorial/audio-lineage.ts";
+import type { ArtifactRef } from "../../../../core/src/studio/common.ts";
 
 /** A transition's result: the committed production and head, and the unit ids the transition resolved or reconciled. */
 export type StudioLockResult = StudioCommitted & { readonly units: readonly string[] };
@@ -62,6 +67,8 @@ export type StudioLockResult = StudioCommitted & { readonly units: readonly stri
 export interface StudioProduceFinalAcceptance {
  readonly binding: StudioStageBindingRead;
  readonly callsHead: StudioStageCallsHead;
+ /** The stages Final checks reads, each with the call it was accepted on. A call sent back after this was read refuses the lock. */
+ readonly inputs?: readonly { readonly stageId: StageId; readonly binding: StudioStageBindingRead; readonly callsHead: StudioStageCallsHead | null }[];
 }
 
 /** The view of a production that may move: started, active, and bound to the current plan pointer. */
@@ -270,14 +277,29 @@ export async function resolveStudioUnits(db: StateDatabase, address: StudioAddre
 }
 
 /**
- * A sound-only production locks only while every recording in it has consent on record. The check reads the rights again where the
+ * The exact recording revisions the locked cut is made from: those its sound edit places, and the program mix it made, whose
+ * inputs name them. A take that was replaced stays indexed under its old artifact id, and is not part of the cut. Until a cut
+ * exists there is nothing to name, so the current takes stand in for it.
+ */
+function lockedCutRecordings(state: StudioBindingState): ArtifactRef[] {
+ const program = state.artifacts.get(studioFinalProgramArtifact(state.medium));
+ const sound = validateSoundEdit(state.artifacts.get("sound-edit")?.content);
+ const placed = studioRecordingLineage(sound.valid ? Object.values(sound.value.placements).map((placement) => placement.artifact) : []);
+ if (program === undefined && placed.length === 0) {
+  const set = validateRecordingSet(state.artifacts.get("recording-set")?.content);
+  return studioRecordingLineage(set.valid ? set.value.items.flatMap((item) => item.file === null ? [] : [item.file]) : []);
+ }
+ return [...placed, ...(program === undefined ? [] : [{ artifactId: program.artifactId, revision: program.revision, digest: program.digest }])];
+}
+
+/**
+ * A sound-only production locks only while every recording in its locked cut has consent on record. The check reads the rights again where the
  * lock commits (the returned fence runs in that transaction), so a withdrawal cannot slip in after the check. Null for a picture
  * production, whose rights the release covers.
  */
 async function recordingConsentFence(db: StateDatabase, address: StudioAddress, view: LockableView, options: StudioGateLeaseOptions): Promise<((reader: Pick<StateTransaction, "get">) => Promise<void>) | null> {
  if (view.state.medium !== "audio") return null;
- const refs = [...view.state.artifacts.values()].filter((artifact) => artifact.type === "recording")
-  .map(({ artifactId, revision, digest }) => ({ artifactId, revision, digest }));
+ const refs = lockedCutRecordings(view.state);
  const scope = { refs, digests: refs.map((ref) => ref.digest) };
  const snapshot = await captureStudioAudioConsent(db, address, scope);
  const check = async (reader: Pick<StateTransaction, "get">): Promise<void> => {
@@ -341,6 +363,12 @@ export async function lockStudioProduce(db: StateDatabase, address: StudioAddres
   const call = stageCallState(await readStageCalls(tx, address, "qc", calls), accepted.binding.binding.digest);
   if (call?.call !== "accept" || studioDigest(call.binding) !== studioDigest(accepted.binding.binding)) {
    throw new StateConflict("the final checks acceptance or its assembly binding moved");
+  }
+  for (const input of accepted.inputs ?? []) {
+   const head = await readStageCallsHead(tx, address, input.stageId);
+   if (studioDigest(head) !== studioDigest(input.callsHead)) throw new StateConflict(`the ${input.stageId} call moved after final checks were accepted`);
+   const held = head === null ? undefined : stageCallState(await readStageCalls(tx, address, input.stageId, head), input.binding.binding.digest);
+   if (held?.call !== "accept") throw new StateConflict(`the ${input.stageId} acceptance was withdrawn after final checks were accepted`);
   }
  };
  const guard = consentFence === null ? acceptanceGuard : async (tx: StateTransaction): Promise<void> => {

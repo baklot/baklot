@@ -4,6 +4,7 @@ import { validateCaptions } from "../../../../../core/src/studio/documents/capti
 import type { StudioReviewSource } from "../../../../../core/src/studio/review-media.ts";
 import { readStageAgentState } from "../agent-records.ts";
 import { readStudioArtifact } from "../artifact-store.ts";
+import { productionMedium } from "../commission-store.ts";
 import type { StudioRuntime } from "../contract.ts";
 import type { StudioAddress } from "../controller-core.ts";
 import { readStudioProductionView } from "../controller.ts";
@@ -36,8 +37,26 @@ export function finishedReviewSource(model: StudioCutModel, render: Program, sta
   return { ...titledReviewSource(model, render, stageId, version, captions), title: "The finished film" };
 }
 
+/**
+ * The review source of a sound-only production's Final checks: the exact program-mix revision the call binds. That revision
+ * is the mixed WAV itself, and it names the edit decision it was made from, so there is no finished-cut render to look for.
+ */
+async function programMixReviewSource(rt: StudioRuntime, address: StudioAddress, version: number): Promise<StudioReviewSource | null> {
+  const mix = await readStudioArtifact(rt.db, { ...address, artifactId: "program-mix", revision: version });
+  const editRef = mix?.revision.inputs?.find((item) => item.artifactId === "edit-decision");
+  if (!mix || !editRef || !rt.media) return null;
+  const stored = await rt.media.store.stat(address, mix.revision.digest);
+  if (!stored || stored.mediaType !== "audio/wav") return null;
+  const model = await cutModelOfVersion(rt.db, address, editRef.revision);
+  if (!model || model.medium !== "audio") return null;
+  const captionArtifact = await readStudioArtifact(rt.db, { ...address, artifactId: "captions" });
+  const parsed = captionArtifact ? validateCaptions(captionArtifact.content) : null;
+  return { ...finishedReviewSource(model, { productionId: address.productionId, digest: mix.revision.digest, mediaType: "audio/wav" }, "qc", version, parsed?.valid ? parsed.value : null), title: "The final program" };
+}
+
 /** Resolve the real output and its cut model, never a not-yet-rendered document as playable media. */
 export async function finishingReviewSource(rt: StudioRuntime, address: StudioAddress, version: number, stageId: CreativeStation): Promise<StudioReviewSource | null> {
+  if (stageId === "qc" && await productionMedium(rt.db, address) === "audio") return programMixReviewSource(rt, address, version);
   const primaryId = stageId === "picture" ? "picture-treatment" : stageId === "mix" ? "mix" : stageId === "titles-captions" ? "titles" : "finished-cut";
   const [primary, edit, captionArtifact, agent] = await Promise.all([
     readStudioArtifact(rt.db, { ...address, artifactId: primaryId }), readStudioArtifact(rt.db, { ...address, artifactId: "edit-decision" }),

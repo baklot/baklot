@@ -142,16 +142,21 @@ export async function editorialStageScope(rt: StudioRuntime, address: StudioAddr
   };
 }
 
-/** Require current calls on the effective Final checks inputs, excluding stages that do not apply. */
-export async function finishingStageAcceptances(rt: StudioRuntime, address: StudioAddress, state: StudioBindingState): Promise<MakeResult> {
+/** The stages Final checks reads that apply to this production, as their effective definitions. */
+export async function finishingInputStages(rt: StudioRuntime, address: StudioAddress, state: StudioBindingState) {
   const registry = loadStudioStageRegistry();
   const scope = await editorialStageScope(rt, address, state);
   const qc = effectiveStageDefinition(registry, "qc", scope).definition;
   const ids = qc.inputs[0] === "*"
     ? registry.inPhaseOrder.filter((stage) => stage.id !== "qc").map((stage) => stage.id)
     : qc.inputs.filter((id) => id !== "*");
-  const stages = ids.filter((id) => studioStageNotApplicable(registry, id, scope) === null)
+  return ids.filter((id) => studioStageNotApplicable(registry, id, scope) === null)
     .map((id) => effectiveStageDefinition(registry, id, scope).definition);
+}
+
+/** Require current calls on the effective Final checks inputs, excluding stages that do not apply. */
+export async function finishingStageAcceptances(rt: StudioRuntime, address: StudioAddress, state: StudioBindingState): Promise<MakeResult> {
+  const stages = await finishingInputStages(rt, address, state);
   const labels = stages.map((stage) => stage.label);
   const names = labels.length > 1 ? `${labels.slice(0, -1).join(", ")} and ${labels.at(-1)}` : labels[0] ?? "";
   for (const stage of stages) {
@@ -404,6 +409,15 @@ async function audioFinishingMade(ctx: StudioStageContext, id: "titles-captions"
         blocks.push({ type: "read", text: `The production cannot move to delivery yet: ${status.reason.replace(/\.$/, "")}.` });
       }
     }
+  }
+  // The program Final checks is accepted on is played here, from the review copy of the exact program-mix revision the call binds.
+  const program = id === "qc" ? ctx.binding.artifacts.get("program-mix") : undefined;
+  if (program !== undefined && ctx.rt.media) {
+    const maker = ctx.primary ? { maker: { kind: "tool" as const, tool: "final-checks", label: "The final checks", version: null }, at: ctx.primary.revision.createdAt } : madeBy;
+    const player = await studioPlayerMade(ctx.rt as StudioReviewRuntime, ctx.address, {
+      stageId: id, madeBy: maker, title: "The final program", focus: "review", versions: [program.revision],
+    });
+    return { ...player, blocks };
   }
   return blocks.length === 0 ? studioNothingMade() : { kind: "document", madeBy, blocks };
 }

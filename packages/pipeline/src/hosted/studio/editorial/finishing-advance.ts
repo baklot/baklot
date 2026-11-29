@@ -7,6 +7,7 @@ import { validatePictureTreatment, type PictureTreatment } from "../../../../../
 import { validateTitles, type Titles } from "../../../../../core/src/studio/documents/titles.ts";
 import type { StudioEditorialRender } from "../../../../../core/src/studio/editorial-render.ts";
 import type { StudioProgramPlan } from "../../../../../core/src/studio/program-render.ts";
+import type { StudioReviewSource } from "../../../../../core/src/studio/review-media.ts";
 import { StateConflict } from "../../production-state.ts";
 import { loadJsonValue } from "../../state-values.ts";
 import { readStudioArtifact } from "../artifact-store.ts";
@@ -29,7 +30,8 @@ import { recordFinishingTechnique } from "../techniques/finishing-run.ts";
 import { writeStudioCaptions } from "./captions.ts";
 import { cutModelOfVersion, type StudioCutModel } from "./cut-model.ts";
 import { readMediaFacts } from "./facts.ts";
-import { canMakeFinal, colorReelModel, editorialStageScope, finishingLock, finishingStatusPath } from "./finishing-candidates.ts";
+import { studioRecordingLineage } from "./audio-lineage.ts";
+import { canMakeFinal, colorReelModel, editorialStageScope, finishingInputStages, finishingLock, finishingStatusPath } from "./finishing-candidates.ts";
 import { editorialPlanFacts } from "./timing.ts";
 import { cutPlan, pausesPlan, reelPlan } from "./plans.ts";
 import { FinishingPlanRefused, finishedPlan, gradedPlan, mixPlan, titledPlan } from "./plans-finishing.ts";
@@ -134,7 +136,11 @@ export async function advanceFinalLock(rt: StudioRuntime, address: StudioAddress
     });
     if (studioDigest(refreshed.binding) !== studioDigest(binding.binding)) throw new StateConflict("the final checks binding moved");
     if (studioDigest(await readStageCallsHead(rt.db, address, "qc")) !== studioDigest(calls)) throw new StateConflict("the final checks call moved");
-    await lockStudioProduce(rt.db, address, { ...lockOptions, finalAcceptance: { binding: refreshed, callsHead: calls } });
+    // Each stage Final checks reads is fenced where the lock commits: a call sent back after this point refuses the lock.
+    const inputs = await Promise.all((await finishingInputStages(rt, address, view.state)).map(async (stage) => ({
+      stageId: stage.id, binding: await readStageBinding(rt.db, address, stage, lockOptions.release), callsHead: await readStageCallsHead(rt.db, address, stage.id),
+    })));
+    await lockStudioProduce(rt.db, address, { ...lockOptions, finalAcceptance: { binding: refreshed, callsHead: calls, inputs } });
     await rt.db.transaction(async (tx) => {
       await assertStudioWorkActive(tx, address, epoch);
       const existing = await tx.get(finishingStatusPath(address));
@@ -251,7 +257,7 @@ export async function advanceFinishing(rt: StudioRuntime, address: StudioAddress
       let program: StudioProgramPlan;
       try { program = mixPlan(base, value, state.policy); } catch (error) { if (error instanceof FinishingPlanRefused && error.code === "no_technique") return; throw error; }
       const binding = studioArtifactInputDigest(graphStateOf(state), "program-mix");
-      const writes = subject.version !== null && mix && binding.ok ? { artifactId: "program-mix" as const, inputs: [ref(decision), ref(mix)], inputDigest: binding.digest } : null;
+      const writes = subject.version !== null && mix && binding.ok ? { artifactId: "program-mix" as const, inputs: [ref(decision), ref(mix), ...studioRecordingLineage(sources.refs)], inputDigest: binding.digest } : null;
       await request("mix", program, subject, [decision, ...(subject.version !== null && mix ? [mix] : [])], writes, null, proposed);
     };
     if (currentMix.valid && mix && studioArtifactCurrency(graphStateOf(state), "mix").current) await renderMix(currentMix.value, { version: mix.revision, candidateId: null });
@@ -315,7 +321,21 @@ export async function completeFinishingRender(rt: StudioRuntime, address: Studio
   const view = await readStudioProductionView(rt.db, address, rt.release ?? STUDIO_GATE_RELEASE);
   const version = record.subject.version ?? ((view.state.artifacts.get(primary)?.revision ?? 0) + 1);
   const source = await finishingReviewSource(rt, address, version, stageId);
-  if (!source) return;
+  if (source) await finishReviewHandoff(rt, address, epoch, stageId, version, source);
+  // A sound-only production locks on its program mix, so Final checks plays that exact revision: it has no finished render.
+  if (record.writes?.artifactId === "program-mix") {
+    const mixed = view.state.artifacts.get("program-mix");
+    const made = record.outcome?.outputs.find((item) => item.name === "program");
+    if (mixed && made?.digest === mixed.digest) {
+      const final = await finishingReviewSource(rt, address, mixed.revision, "qc");
+      if (final) await finishReviewHandoff(rt, address, epoch, "qc", mixed.revision, final);
+    }
+  }
+}
+
+/** Request the review copy of one stage's source and, once it is ready, let the stage read it. */
+async function finishReviewHandoff(rt: StudioRuntime, address: StudioAddress, epoch: string | null, stageId: CreativeStation, version: number, source: StudioReviewSource): Promise<void> {
+  if (!rt.media) return;
   const result: { failure?: unknown } = {};
   const jobs = rt.media.tool === null ? rt.media.jobs : {
     start: async (target: StudioMediaLaunch) => {

@@ -2,10 +2,12 @@ import { STUDIO_CAPTION_RULES, type StudioCaptionRules } from "../../../../../co
 import type { Captions } from "../../../../../core/src/studio/documents/captions.ts";
 import { validateScript, type Script } from "../../../../../core/src/studio/documents/script.ts";
 import type { StudioGateRelease } from "../../../../../core/src/studio/gate-release.ts";
-import { StateConflict, type StateDatabase } from "../../production-state.ts";
+import { StateConflict, type StateDatabase, type StateTransaction } from "../../production-state.ts";
 import { canonicalStateJson } from "../../state-values.ts";
-import { writeStudioArtifact } from "../artifact-store.ts";
-import { studioDigest } from "../contract.ts";
+import type { ArtifactRef } from "../../../../../core/src/studio/common.ts";
+import { readStudioArtifact, writeStudioArtifact } from "../artifact-store.ts";
+import { captureStudioAudioConsent, studioAudioReviewConsent } from "../audio/consent.ts";
+import { studioArtifactPointerPath, studioDigest } from "../contract.ts";
 import { type StudioAddress, type StudioClockOptions } from "../controller-core.ts";
 import { readStudioProductionView } from "../controller.ts";
 import { studioArtifactInputDigest } from "../graph.ts";
@@ -169,6 +171,9 @@ export function deriveStudioAudioCaptions(locked: StudioCutModel, transcripts: R
     });
     timed.forEach((cue, index) => cues.push({ cueId: `${item.cueId}-${index + 1}`, text: cue.text, fromFrame: cue.fromFrame, toFrame: cue.toFrame }));
   }
+  // A J-cut or L-cut plays two recordings together, so one recording's last cue can start after the next recording's first: the
+  // document keeps program order, which the caption timing check holds every cue list to.
+  cues.sort((a, b) => a.fromFrame - b.fromFrame || a.toFrame - b.toFrame || (a.cueId < b.cueId ? -1 : a.cueId > b.cueId ? 1 : 0));
   return cues.length === 0 ? null : { schemaVersion: 1, timingSource: "narration_cues", cues };
 }
 
@@ -188,6 +193,9 @@ export async function writeStudioCaptions(db: StateDatabase, address: StudioAddr
   const voices = model.items.filter((item) => item.track === "A1" && item.source !== null);
   if (voices.length === 0) return { changed: false, waiting: true };
   let content: Captions;
+  // The transcripts a sound-only caption is made from, and the consent they were read under; checked again where the captions are written.
+  let transcripts: ArtifactRef[] = [];
+  let consent: ((tx: Pick<StateTransaction, "get">) => Promise<void>) | null = null;
   if (model.medium === "audio") {
     // A recording's words are its own: the transcript times them, and one whose consent is withdrawn is withheld, so it captions nothing.
     const read = await readStudioTranscripts(db, address, options.clock);
@@ -195,6 +203,21 @@ export async function writeStudioCaptions(db: StateDatabase, address: StudioAddr
     const derived = deriveStudioAudioCaptions(model, spoken);
     if (derived === null) return { changed: false, waiting: true };
     content = derived;
+    for (const entry of spoken.values()) {
+      if (!voices.some((item) => item.cueId === entry.recordingId)) continue;
+      const [, id, ordinal] = entry.recording.artifactId.split("/");
+      const stored = await readStudioArtifact(db, { ...address, artifactId: `transcript/${id}/${ordinal}` });
+      if (stored === null) return { changed: false, waiting: true };
+      transcripts.push({ artifactId: stored.revision.artifactId, revision: stored.revision.revision, digest: stored.revision.digest });
+    }
+    transcripts = transcripts.sort((a, b) => a.artifactId.localeCompare(b.artifactId));
+    // Withdrawing a grant moves no artifact, so the stage source fence cannot see it: the ledger is read again in the writing transaction.
+    const scope = { refs: transcripts, digests: [] };
+    const snapshot = await captureStudioAudioConsent(db, address, scope);
+    consent = async (tx) => {
+      const held = await studioAudioReviewConsent(tx, address, new Date((options.clock ?? Date.now)()).toISOString(), snapshot, scope);
+      if (!held.covered) throw new StateConflict(`captions are held: recording consent is ${held.reason}`);
+    };
   } else {
     const facts = await readMediaFacts(db, address, voices.map((item) => item.source!.digest));
     if (voices.some((item) => facts.get(item.source!.digest)?.silences == null)) return { changed: false, waiting: true };
@@ -211,8 +234,13 @@ export async function writeStudioCaptions(db: StateDatabase, address: StudioAddr
   await writeStudioArtifact(db, {
     ...address, artifactId: "captions", type: "captions", baseRevision: prior?.revision ?? null,
     content: JSON.parse(canonicalStateJson(content)), digest, author: { kind: "system", component: "studio.captions" }, origin: "transform",
-    summary: "Timed captions to the locked narration", inputs: [decision, sound, script].map(({ artifactId, revision, digest }) => ({ artifactId, revision, digest })), inputDigest: input.digest,
+    summary: "Timed captions to the locked narration", inputs: [...[decision, sound, script].map(({ artifactId, revision, digest }) => ({ artifactId, revision, digest })), ...transcripts], inputDigest: input.digest,
   }, { ...options, expectedEpoch: fence.epoch, guard: async (tx) => {
+    await consent?.(tx);
+    for (const used of transcripts) {
+      const pointer = await tx.get<{ readonly revision: number; readonly digest: string }>(studioArtifactPointerPath(address.accountId, address.productionId, used.artifactId));
+      if (pointer?.revision !== used.revision || pointer.digest !== used.digest) throw new StateConflict("a transcript changed while captions were made");
+    }
     const now = await readStageSourceFence(tx, address);
     if (studioDigest(source) !== studioDigest(now)) throw new StateConflict("the locked edit or script changed while captions were made");
   } });

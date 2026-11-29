@@ -36,7 +36,7 @@ describe("the sound-only cut", () => {
     expect(plan).toMatchObject({ kind: "cut", picture: null, width: null, height: null, frames: 315 });
     expect(plan.sound && "placements" in plan.sound ? plan.sound.placements.map((item) => item.id) : []).toEqual(["R01", "R02"]);
   });
-  const input = (timeline: unknown, soundEdit: unknown, recs = held) => ({ plan: null, timeline, soundEdit, accepted: null, recordings: recs });
+  const input = (timeline: unknown, soundEdit: unknown, recs = held) => ({ plan: null, timeline, soundEdit, accepted: null, recordings: recs, relations: [...relations.values()] });
   test("edit validity passes the cut and fails a missing recording, a stale file and an unexplained talk-over", () => {
     expect(checkEditValidityInstrument(input(cut.timeline, cut.soundEdit), undefined).result).toBe("pass");
     const missing = { ...cut.timeline, items: cut.timeline.items.slice(0, 1), transitions: [] };
