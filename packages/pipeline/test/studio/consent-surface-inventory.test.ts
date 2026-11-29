@@ -25,6 +25,7 @@ const CONSENT = "packages/pipeline/src/hosted/studio/audio/consent.ts";
 const LIBRARY = "packages/pipeline/src/hosted/studio/production-library.ts";
 const SHARED = "apps/studio/server/routes/shared.ts";
 const MEDIA_STORE = "packages/pipeline/src/hosted/studio/media-store.ts";
+const DELIVERY = "apps/studio/server/routes/delivery.ts";
 const AGENT_WORK = "packages/pipeline/src/hosted/studio/agent-work.ts";
 const ADAPTER = "apps/studio/server/agent-work-adapter.ts";
 const HOSTED = "packages/pipeline/src/hosted/studio/agent-hosted.ts";
@@ -512,6 +513,10 @@ reviewed(["route GET /api/studio/productions/:id/library/media/:hex"], "Library 
   routeGuard(SHARED, "GET /api/studio/productions/:id/library/media/:hex", "studioAudioReviewConsent", "librarySnapshot"),
   guard(LIBRARY, "readStudioProductionLibraryMedia", "studioAudioReviewConsent"), ...digestGuards,
 ]);
+reviewed(["route GET /api/studio/productions/:id/delivery/timeline/:revision"], "The handoff timeline is read by digest from the media store, whose stat and readRange return nothing unless that digest's recording consent is covered; a refusal is a 404.", [
+  routeGuard(DELIVERY, "GET /api/studio/productions/:id/delivery/timeline/:revision", "readRange"),
+  ...digestGuards,
+]);
 reviewed(["route GET /api/studio/productions/:id/consent", "route POST /api/studio/productions/:id/consent/options", "route POST /api/studio/productions/:id/consent", "route POST /api/studio/projects/:projectId/shared/rights/:key/withdraw/options", "route POST /api/studio/projects/:projectId/shared/rights/:key/withdraw"], "Consent and rights routes return grant or withdrawal decisions rather than recording contents.");
 reviewed(["route POST /api/studio/library/files", "route POST /api/studio/shared/make", "route POST /api/studio/shared/fee/:actionId/prepare", "route POST /api/studio/shared/fee/:actionId/record"], "Shared asset upload and generation routes return intake, authorization or operation status rather than production recording bytes.");
 reviewed(["route GET /.well-known/oauth-protected-resource", "route GET /.well-known/oauth-authorization-server", "route POST /oauth/register", "route GET /oauth/authorize", "route GET /oauth/consent/:requestId", "route POST /oauth/consent/:requestId", "route POST /oauth/token", "route POST /oauth/revoke", "route POST /account/agents/:grantId/revoke"], "OAuth routes return discovery, grant or token results, not production artifacts.");
@@ -571,6 +576,7 @@ const expectedMounts = [
   "providerRoutes@apps/studio/server/routes/providers.ts", "operatorTariffRoutes@apps/studio/server/operator-tariffs.ts",
   "agentWorkRoutes@apps/studio/server/routes/agent-work.ts", "toolsRoutes@apps/studio/server/routes/tools.ts",
   "studioLiveRoutes@apps/studio/server/routes/live.ts", "studioWorkspaceRoutes@apps/studio/server/routes/workspace.ts",
+  "studioDeliveryRoutes@apps/studio/server/routes/delivery.ts",
 ];
 
 const pictureStages = "animatic archive audience beat-map bridges brief claims constitution constraints continuity cut cut-review deliverable-intent destinations dialogue-voice direction-book directions episode-arc master-spec mix package pages people picture premise proof-of-concept qc references release score screening script-review series-memory shot-plan shot-review sound sound-edit sources storyboard synopsis takes titles-captions treatment voice".split(" ");
@@ -601,6 +607,8 @@ const extraDocuments: Readonly<Record<string, readonly string[]>> = {
   screening: ["animatic"],
   "series-memory": ["series-state", "brand", "product", "ident", "direction-book", "cast", "canon", "references", "@series"],
   "shot-plan": ["script", "constraints"], "shot-review": ["reel/takes"],
+  destinations: ["deliverables", "delivery-manifest"],
+  "master-spec": ["brief"],
   storyboard: ["script", "constraints", "shot-contract/*", "board", "board-study/*"],
 };
 const audioPlanDocuments = ["@audio-plan"];
