@@ -291,8 +291,10 @@ async function stepLock(ctx: Context, read: StudioProductionRead): Promise<boole
     }
   }
   if (plan === null) return false;
-  const resolvable = plan.shots.some((shot) => {
-    const judged = unitViewOf(graph, shotUnit(shot.id).id);
+  // A passage or a bridge resolves as a shot does, once every one of its gates has passed on the current binding.
+  const resolvable = studioProduceRefs(view.state).some((ref) => {
+    if (ref.kind !== "shot" && ref.kind !== "passage" && ref.kind !== "bridge") return false;
+    const judged = unitViewOf(graph, ref.id);
     return judged !== undefined && judged.gates.length > 0 && judged.gates.every((gate) => gate.status === "passed") && judged.status !== "passed";
   });
   if (!resolvable) return false;

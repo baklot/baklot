@@ -5,7 +5,6 @@ import { bridgeUnit, passageUnit, shotUnit } from "../../src/hosted/studio/contr
 import { readStudioStageView } from "../../src/hosted/studio/stage-view.ts";
 import { STUDIO_TITLE_FORMAT, studioTitlePath } from "../../src/hosted/studio/title.ts";
 import type { World } from "./fixtures/l-prod-world.ts";
-import { runGate } from "./fixtures/produce-flow.ts";
 import { loadStudioBindingState, readStudioProductionView } from "../../src/hosted/studio/controller.ts";
 import { enqueueStudioJoinGateActions, studioJoinGates, studioJoinUnits, type StudioJoinGateSteps } from "../../src/hosted/studio/joins/gate-actions.ts";
 import { advanceStudio } from "../../src/hosted/studio/loop.ts";
@@ -69,23 +68,25 @@ describe("the passage and bridge gate step asks the loop for each unit's two gat
 });
 
 describe("the loop enqueues and runs the gate of a passage whose takes are accepted, and a bridge's gate never passes", () => {
-  test("the passage's measuring gate gets its action once its binding is available; nothing stands on it before, and a second pass adds nothing", async () => {
+  test("the passage's measuring gate is enqueued and decides once its binding is available, nothing stands on it before, and a later pass adds nothing", async () => {
+    const before = await joinsWorld();
+    expect(await evidenceOf(before.db, before.release, "passage/P1")).toEqual([]);
     const world = await joinsWorld();
+    // The driver runs the loop, so the gate has its action as soon as both segments' takes are accepted.
     await driveJoinsToPassage(world);
-    expect(await evidenceOf(world.db, world.release, "passage/P1")).toEqual([]);
-
-    const first = await advanceStudio(world.db, ADDRESS, world.rt);
-    expect(first.actions.filter((action) => action.gate === "technical" && action.authority === "instrument").map((action) => action.step)).toEqual(["enqueued", "finished"]);
-    expect(first.actions.find((action) => action.gate === "technical" && action.step === "finished")?.result).toBe("pass");
     const recorded = await evidenceOf(world.db, world.release, "passage/P1");
-    expect(recorded.filter((item) => item.gate === "technical" && item.authority === "instrument")).toHaveLength(1);
+    const measured = recorded.filter((item) => item.gate === "technical" && item.authority === "instrument");
+    expect(measured).toHaveLength(1);
+    expect(measured[0]).toMatchObject({ result: "pass", instrumentAvailable: true });
+    // The join instruments decide on their committed controls (D3(c)): the record is not marked as advice.
+    expect(measured[0]?.decides).toBeUndefined();
 
-    // The review waits on a measuring gate that decided: the join instruments are unarmed here, so nothing was decided and no agent is asked.
-    expect(first.actions.some((action) => action.authority === "agent")).toBe(false);
+    // The review agent is advisory and unarmed here: no agent is asked and nothing is recorded for the review.
     expect(recorded.some((item) => item.gate === "review")).toBe(false);
 
-    const second = await advanceStudio(world.db, ADDRESS, world.rt);
-    expect(second.actions.filter((action) => action.step === "enqueued" || action.step === "finished").map((action) => action.gate)).not.toContain("technical");
+    const next = await advanceStudio(world.db, ADDRESS, world.rt);
+    expect(next.actions.filter((action) => action.step === "enqueued" || action.step === "finished").map((action) => action.gate)).not.toContain("technical");
+    expect(next.actions.some((action) => action.authority === "agent")).toBe(false);
     expect((await evidenceOf(world.db, world.release, "passage/P1")).filter((item) => item.gate === "technical")).toHaveLength(1);
   });
 
@@ -93,11 +94,11 @@ describe("the loop enqueues and runs the gate of a passage whose takes are accep
     const world = await joinsWorld();
     await driveJoinsToPassage(world);
     const unit = `bridge/${BRIDGE_ID}`;
+    // The driver's own loop passes already ran the composite check once: held, and never run again.
+    expect((await evidenceOf(world.db, world.release, unit)).map((item) => [item.gate, item.result])).toEqual([["bridge_continuity", "env_blocked"]]);
     for (let pass = 0; pass < 2; pass++) {
       const advanced = await advanceStudio(world.db, ADDRESS, world.rt);
-      const finished = advanced.actions.filter((action) => action.gate === "bridge_continuity" && action.step === "finished");
-      if (pass === 0) expect(finished.map((action) => action.result)).toEqual(["env_blocked"]);
-      else expect(finished).toEqual([]);
+      expect(advanced.actions.filter((action) => action.gate === "bridge_continuity" && action.step === "finished")).toEqual([]);
     }
     const recorded = await evidenceOf(world.db, world.release, unit);
     expect(recorded.map((item) => [item.gate, item.result])).toEqual([["bridge_continuity", "env_blocked"]]);
@@ -146,14 +147,12 @@ describe("Transitions shows a row for every measuring gate of a passage and a br
   test("after a deciding pass of the passage's measuring gate the loop reaches the review: it asks for the join review agent, and stops only where that agent is unarmed", async () => {
     const world = await joinsWorld();
     await driveJoinsToPassage(world);
-    await runGate(world.db, world.release, passageUnit("P1"), "technical", "instrument", { result: "pass", instrumentAvailable: true, detail: "measured" }, ADDRESS);
     const advanced = await advanceStudio(world.db, ADDRESS, world.rt);
     const asked = advanced.actions.some((action) => action.gate === "review" && action.authority === "agent");
     const waits = advanced.waiting.find((wait) => wait.step === "passage/P1 review agent");
     expect(asked || waits?.reasons.some((reason) => reason.startsWith("unarmed: join-review-agent")) === true).toBe(true);
     // Without the deciding pass the review is never reached: no action and no wait for it.
     const fresh = await joinsWorld();
-    await driveJoinsToPassage(fresh);
     const before = await advanceStudio(fresh.db, ADDRESS, fresh.rt);
     expect(before.actions.some((action) => action.gate === "review")).toBe(false);
     expect(before.waiting.some((wait) => wait.step === "passage/P1 review agent")).toBe(false);
