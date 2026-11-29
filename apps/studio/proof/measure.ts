@@ -41,6 +41,8 @@ export interface MeasureResult {
   readonly minima: Readonly<Record<string, number | null>>;
   readonly counts: Readonly<Record<string, number>>;
   readonly geometry: Readonly<Record<string, { top: number; bottom: number; viewportHeight: number }>>;
+  /** How many times the screen was read: more than one when the page drew itself again under a read. */
+  readonly reads: number;
 }
 
 interface PageMeasurement {
@@ -52,17 +54,47 @@ interface PageMeasurement {
   readonly geometry: Record<string, { top: number; bottom: number; viewportHeight: number }>;
 }
 
+/** How many reads of one screen a page may spoil by drawing itself again before the measurement gives up on it. */
+const MEASURE_READS = 4;
+
+/** The words of a page that never held still long enough to be read. */
+const DRAWN_AGAIN = `The page was drawn again under ${MEASURE_READS} reads in a row, so it was not measured`;
+/** The words of a page that dropped keyboard focus when it drew itself again. */
+const FOCUS_LOST = "Keyboard focus was lost when the page was drawn again: the next Tab went back to the top of the page";
+
 /**
  * Measures the page as it is now. The caller has navigated and waited for the screen to be ready. The page is settled
  * first (settle.ts): fonts, styles, images, animations, the window's size and the page's own frame work are all done, so
  * the layout read is the one a person sees and does not depend on how fast the machine draws frames.
+ *
+ * A live page draws itself again when the server says something changed, at a moment no caller controls, and says so on its main
+ * region (`data-draws`, one more with every draw). A read (the layout and, when asked, the Tab order) during which that count changed
+ * was taken across two screens and is taken again whole, once the page has settled; a read during which it did not change is final,
+ * whatever it found. Keyboard focus lost to a draw is a failure of the page and is never discarded with the read.
  */
 export async function measureStudioPage(page: Page, options: MeasureOptions = {}): Promise<MeasureResult> {
-  await settleStudioPage(page);
-  const measured = (await page.evaluate(measureInPage, options)) as PageMeasurement;
-  const failures = [...measured.failures];
-  if (options.keyboard === true) failures.push(...(await checkStudioKeyboard(page)));
-  return { screen: measured.screen, viewport: measured.viewport, failures, minima: measured.minima, counts: measured.counts, geometry: measured.geometry };
+  let focusLost = false;
+  for (let read = 1; ; read += 1) {
+    await settleStudioPage(page);
+    const before = await drawsOf(page);
+    const measured = (await page.evaluate(measureInPage, options)) as PageMeasurement;
+    const failures = [...measured.failures];
+    if (options.keyboard === true) {
+      const scan = await tabThroughControls(page);
+      failures.push(...scan.failures);
+      focusLost ||= scan.focusLost;
+    }
+    const redrawn = before !== (await drawsOf(page));
+    if (redrawn && read < MEASURE_READS) continue;
+    if (redrawn) failures.splice(0, failures.length, DRAWN_AGAIN);
+    if (focusLost) failures.push(FOCUS_LOST);
+    return { screen: measured.screen, viewport: measured.viewport, failures, minima: measured.minima, counts: measured.counts, geometry: measured.geometry, reads: read };
+  }
+}
+
+/** How many times the page has drawn itself, as its main region counts them, or null for a page that does not count. */
+function drawsOf(page: Page): Promise<string | null> {
+  return page.evaluate(() => document.querySelector("main")?.getAttribute("data-draws") ?? null);
 }
 
 /**
@@ -268,28 +300,12 @@ function measureInPage(options: MeasureOptions): PageMeasurement {
   }
 }
 
-/** How many reads of the Tab order a page may spoil by drawing itself again before the check gives up on it. */
-const KEYBOARD_READS = 4;
-
 /**
  * Tab through every visible control in order. Each must be reached, and the focused control must show an outline of
- * at least 2 px with 3 to 1 contrast against what is behind it (13 section 7, every control shows focus).
- *
- * A live page draws itself again when the server says something changed, at a moment no caller controls, and a redraw
- * between the list of controls and the last Tab replaces the nodes that list names. A read that lost its controls that
- * way says nothing about the Tab order, so it is discarded and taken again once the page has settled. A read in which no
- * control was lost is never taken again: a control Tab cannot reach fails on the first read.
+ * at least 2 px with 3 to 1 contrast against what is behind it (13 section 7, every control shows focus). `focusLost` says
+ * the page drew itself again while it was tabbed and left focus on the body instead of the equivalent control.
  */
-export async function checkStudioKeyboard(page: Page): Promise<string[]> {
-  for (let read = 1; ; read += 1) {
-    const { failures, redrawn } = await tabThroughControls(page);
-    if (!redrawn) return failures;
-    if (read === KEYBOARD_READS) return [`The page was drawn again under ${KEYBOARD_READS} reads of its Tab order in a row, so its Tab order was not read`];
-    await settleStudioPage(page);
-  }
-}
-
-async function tabThroughControls(page: Page): Promise<{ failures: string[]; redrawn: boolean }> {
+async function tabThroughControls(page: Page): Promise<{ failures: string[]; focusLost: boolean }> {
   const controls = await page.evaluate(() => {
     const selector = "a[href], button, input:not([type=hidden]), textarea, select, summary, [tabindex]";
     const visible = (element: Element): boolean => {
@@ -302,7 +318,7 @@ async function tabThroughControls(page: Page): Promise<{ failures: string[]; red
       }
       return true;
     };
-    // Marks left by an earlier read (another width, an earlier attempt) would be counted as this read's controls.
+    // Marks left by an earlier read (another width, another attempt) would be mistaken for this read's controls.
     document.querySelectorAll("[data-measure-id]").forEach((element) => element.removeAttribute("data-measure-id"));
     const found = Array.from(document.querySelectorAll(selector)).filter(visible);
     found.forEach((element, index) => element.setAttribute("data-measure-id", String(index)));
@@ -323,7 +339,7 @@ async function tabThroughControls(page: Page): Promise<{ failures: string[]; red
     (document.activeElement as HTMLElement | null)?.blur();
     window.scrollTo(0, 0);
     return {
-      marked: found.length,
+      draws: document.querySelector("main")?.getAttribute("data-draws") ?? null,
       ids: expected.map((element) => element.getAttribute("data-measure-id") ?? ""),
       playerStops: document.querySelectorAll(".player-track, .player-panel:not([hidden])").length,
     };
@@ -331,29 +347,56 @@ async function tabThroughControls(page: Page): Promise<{ failures: string[]; red
   const expected = new Set(controls.ids);
   const reached = new Set<string>();
   const failures: string[] = [];
+  let focusLost = false;
+  let seenDraws = controls.draws;
+  let held = false;
+  let heldLast = false;
   for (let step = 0; step < controls.ids.length + controls.playerStops + 4 && reached.size < controls.ids.length; step += 1) {
+    // A draw that landed since the last Tab must have left focus on a control. A page that drops focus to the body when it draws
+    // again sends the next Tab back to the top of the document, which is a miss of the page and is kept however the read ends.
+    const between = await page.evaluate(focusNow);
+    if (between.draws !== seenDraws) {
+      if (held && between.active === null) focusLost = true;
+      seenDraws = between.draws;
+    }
     await page.keyboard.press("Tab");
-    const focus = await page.evaluate(() => {
-      const active = document.activeElement;
-      if (active === null || active === document.body) return null;
-      const style = getComputedStyle(active);
-      const width = parseFloat(style.outlineWidth);
-      return {
-        id: active.getAttribute("data-measure-id"),
-        label: (active as HTMLElement).innerText?.slice(0, 30) || active.id || active.tagName,
-        outlined: style.outlineStyle !== "none" && width >= 2 && active.matches(":focus-visible"),
-      };
-    });
-    if (focus === null || focus.id === null) continue;
-    if (expected.has(focus.id)) reached.add(focus.id);
-    if (!focus.outlined) failures.push(`Focus not visible on "${focus.label}"`);
+    const focus = await page.evaluate(focusNow);
+    if (focus.draws !== seenDraws) {
+      // The Tab of the last control leaves the page, and that is not a draw losing focus.
+      if (focus.active === null && !(held && heldLast)) focusLost = true;
+      seenDraws = focus.draws;
+    }
+    held = focus.active !== null;
+    heldLast = focus.active?.last === true;
+    if (focus.active === null || focus.active.id === null) continue;
+    if (expected.has(focus.active.id)) reached.add(focus.active.id);
+    if (!focus.active.outlined) failures.push(`Focus not visible on "${focus.active.label}"`);
   }
   for (const id of controls.ids) {
     if (!reached.has(id)) failures.push(`Control ${id} not reached by Tab`);
   }
-  // A page that draws itself again while it is tabbed replaces the controls that were marked, so a Tab lands on controls that
-  // carry no mark and every control after the redraw reads as unreached. That is the page changing under the read, not a
-  // control Tab cannot reach: the marks that are gone say so, and the read is taken again on the page as it now is.
-  const redrawn = failures.length > 0 && (await page.evaluate(() => document.querySelectorAll("[data-measure-id]").length)) < controls.marked;
-  return { failures, redrawn };
+  return { failures, focusLost };
+}
+
+/**
+ * In the page: how many times it has been drawn, and what holds focus. A page that does not count its draws reads as one that never
+ * draws again. `last` says nothing comes after the focused control in Tab order, so the next Tab leaves the page.
+ */
+function focusNow(): { draws: string | null; active: { id: string | null; label: string; outlined: boolean; last: boolean } | null } {
+  const draws = document.querySelector("main")?.getAttribute("data-draws") ?? null;
+  const active = document.activeElement;
+  if (active === null || active === document.body) return { draws, active: null };
+  const style = getComputedStyle(active);
+  const width = parseFloat(style.outlineWidth);
+  const stops = Array.from(document.querySelectorAll<HTMLElement>("a[href], button, input:not([type=hidden]), textarea, select, summary, [tabindex]"))
+    .filter((element) => element.tabIndex >= 0 && !(element as HTMLButtonElement).disabled && element.getClientRects().length > 0);
+  return {
+    draws,
+    active: {
+      id: active.getAttribute("data-measure-id"),
+      label: (active as HTMLElement).innerText?.slice(0, 30) || active.id || active.tagName,
+      outlined: style.outlineStyle !== "none" && width >= 2 && active.matches(":focus-visible"),
+      last: stops.at(-1) === active,
+    },
+  };
 }

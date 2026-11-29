@@ -2,6 +2,7 @@ import type { StudioProductionFrameView, StudioStageView } from "./api.ts";
 import { h } from "./dom.ts";
 import { browserLiveEnv, coalescedRefresh, presenceWords, startLive, type LiveEvent, type LiveState, type LiveViewer } from "./live.ts";
 import { keptKey, keptWordsWaiting, whenKeptWordsSettle } from "./player/kept-words.ts";
+import { inUse, unsentChoice, watchTouched, whenIdle } from "./live-guard.ts";
 
 /** What a stage page holds its live connection with. */
 export interface LivePage {
@@ -22,14 +23,23 @@ export interface LivePage {
 
 /** What the page check asks of the page it holds, apart from the reads. */
 export interface PageCheckUi {
-  /** Whether a person has typed words into the stage page, which a redraw would take out. */
+  /** Whether the stage page holds something a person has not sent (words typed, a choice made), which a redraw would take out. */
   readonly typedWords: () => boolean;
   /** Whether words a refused pin kept are waiting for the player of the reread to put them back, so no field shows them yet. */
   readonly keptWordsWaiting: () => boolean;
   /** Asks for one more look at the page when those words are put back or the wait for them ends. Asking again while one is queued does nothing. */
   readonly recheckWhenSettled: () => void;
+  /** Whether a person is in the middle of something a redraw would cut off: in a field, or a recording playing. */
+  readonly busy?: () => boolean;
+  /** Asks for one more look at the page when that stops being true. Asking again while one is queued does nothing. */
+  readonly recheckWhenIdle?: () => void;
   /** Says the stage has a new version, beside the words being typed. */
   readonly newVersion: (version: number | null) => void;
+}
+
+/** The page check for the stage page as it is in the browser: what a person has typed or chosen, and what they are in the middle of, are read from the page itself. */
+export function pageCheckUi(rest: Omit<PageCheckUi, "typedWords" | "busy">): PageCheckUi {
+  return { ...rest, typedWords: () => unsentChoice() !== null, busy: inUse };
 }
 
 /**
@@ -53,6 +63,11 @@ export async function checkPage(page: LivePage, frameJson: string, ui: PageCheck
       // Nothing shows the words yet, and a redraw would take them out. Look again when they are put back or the wait for them ends: no other
       // change may arrive to prompt it, and the page would be left showing a stage that has moved on.
       ui.recheckWhenSettled();
+      return;
+    }
+    if (ui.busy?.() === true) {
+      // A person is in a field or a recording is playing, and a redraw would cut either off. Look again when focus leaves the field or the recording stops.
+      ui.recheckWhenIdle?.();
       return;
     }
     await page.redraw();
@@ -93,12 +108,6 @@ const BACK_MS = 4000;
 let letGo: (() => void) | null = null;
 
 const LOST = "The studio cannot be reached. What you see may be out of date. Anything you are typing is kept.";
-
-/** The field a person is typing in on the stage page, when it holds words. */
-function typedField(): HTMLTextAreaElement | null {
-  const field = document.querySelector<HTMLTextAreaElement>('[data-screen="stage"] textarea');
-  return field !== null && field.value.trim() !== "" ? field : null;
-}
 
 /**
  * The line a page says when the studio cannot be reached, and `Back online.` for a moment when it is again (L-K 4.2). It writes
@@ -145,24 +154,27 @@ export function holdLive(page: LivePage): void {
     if (words !== null) document.querySelector('[data-screen="stage"] .stage-head > .stage-status')?.after(h("p", { class: "presence" }, words));
   };
   const newVersion = (version: number | null): void => {
-    const field = typedField();
+    const field = unsentChoice();
     if (field === null || version === null) return;
-    const words = `This stage has a new version. Your text is kept: check it against version ${version} before you send it.`;
-    const kept = document.querySelector(".live-new-version");
-    if (kept !== null) kept.textContent = words;
+    const kept = field instanceof HTMLTextAreaElement || (field instanceof HTMLInputElement && field.type !== "radio" && field.type !== "checkbox") ? "text" : "choice";
+    const words = `This stage has a new version. Your ${kept} is kept: check it against version ${version} before you send it.`;
+    const shown = document.querySelector(".live-new-version");
+    if (shown !== null) shown.textContent = words;
     else (field.closest("form") ?? field).after(h("p", { class: "status-line live-new-version", role: "status" }, words));
   };
   const env = browserLiveEnv(page.csrfToken);
-  const check = (viewNamed: boolean): Promise<void> => checkPage(page, frameJson, {
-    typedWords: () => typedField() !== null,
+  const check = (viewNamed: boolean): Promise<void> => checkPage(page, frameJson, pageCheckUi({
     keptWordsWaiting: () => keptWordsWaiting(keptKey(page.productionId, page.stageId)),
     recheckWhenSettled: () => recheck.queue(),
+    recheckWhenIdle: () => idle.queue(),
     newVersion,
-  }, viewNamed);
+  }), viewNamed);
   // One read at a time and at most one in 500 ms; a change that arrives while a read runs queues one more after it, so none is lost.
   const refresh = coalescedRefresh({ read: check, gapMs: REREAD_MS, after: env.after });
   // A change that arrived while a refused pin's words were waiting to be put back is looked at again once they are, or the wait ends.
   const recheck = oneRecheck((run) => whenKeptWordsSettle(keptKey(page.productionId, page.stageId), env.after, run), () => refresh.touch(true));
+  // A change that arrived while a person was in a field, or a recording was playing, is looked at again when focus leaves the field or the recording stops.
+  const idle = oneRecheck(whenIdle, () => refresh.touch(true));
   const onChange = (event: LiveEvent): void => refresh.touch(event.stages === "all" || event.stages.includes(page.stageId));
 
   const live = startLive(page.productionId, {
@@ -170,11 +182,14 @@ export function holdLive(page: LivePage): void {
     onReset: () => refresh.touch(true),
   }, browserLiveEnv(page.csrfToken), { after: page.baseline });
   live.setStage(page.stageId);
+  const stopTouched = watchTouched();
   const stop = (): void => {
     live.stop();
     refresh.stop();
     lines.stop();
     recheck.cancel();
+    idle.cancel();
+    stopTouched();
     if (letGo === stop) letGo = null;
   };
   letGo = stop;

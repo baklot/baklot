@@ -1,19 +1,24 @@
 import { afterAll, afterEach, beforeAll, describe, expect, test } from "bun:test";
 import type { Page } from "playwright";
 import { openBrowserSession, type BrowserSession } from "../proof/browser.ts";
-import { checkStudioKeyboard } from "../proof/measure.ts";
+import { measureStudioPage } from "../proof/measure.ts";
 
 /**
- * The Tab check every browser measurement takes (proof/measure.ts). Its two negative controls: a control Tab cannot reach
- * fails the read, and a page that draws itself again under the read (a live page does when the server says something
- * changed, at a moment the caller does not choose) is read again and not blamed for it. Take the reachability check out of
- * the helper and the first test fails; take the read-again out and the redraw tests fail.
+ * The Tab check of a browser measurement (proof/measure.ts), with the reads it took counted. Its negative controls: a control Tab
+ * cannot reach fails on the one read it takes; a page that draws itself again under a read (a live page does when the server says
+ * something changed, and counts the draw in `main`'s `data-draws`) is read again whole and passes when the draw carried focus; a
+ * page that keeps drawing fails as unmeasured after the cap, which is four reads; and a page that drops focus when it draws fails
+ * whatever the retry shows. A cap of three or five reads, a retry of a stable page, or a discarded focus loss fails one of them.
  */
 
 const TIMEOUT_MS = 120_000;
+const CAP = 4;
 const STYLE = "<style>:focus-visible{outline:3px solid #000}button{display:block;width:120px;height:44px}</style>";
+/** The failures of the Tab check and of the draw count, apart from the layout rules these small pages are not written to meet. */
+const KEYBOARD = /Tab|[Ff]ocus|drawn again/;
 
 let session: BrowserSession;
+const opened: Page[] = [];
 
 beforeAll(async () => {
   session = await openBrowserSession({});
@@ -22,8 +27,6 @@ beforeAll(async () => {
 afterAll(async () => {
   await session?.close();
 }, TIMEOUT_MS);
-
-const opened: Page[] = [];
 
 afterEach(async () => {
   await Promise.all(opened.splice(0).map((page) => page.close()));
@@ -37,58 +40,83 @@ async function open(body: string): Promise<Page> {
   return page;
 }
 
-/** A page that draws all its buttons again, as new nodes, on a Tab keydown: `draws` says how many Tabs do so. */
-const REDRAWING = (draws: number): string => `
-<main id="work"></main>
+async function keyboardRead(page: Page): Promise<{ failures: readonly string[]; reads: number }> {
+  const measured = await measureStudioPage(page, { keyboard: true });
+  return { failures: measured.failures.filter((failure) => KEYBOARD.test(failure)), reads: measured.reads };
+}
+
+/**
+ * A page that draws all its buttons again, as new nodes, and counts the draw in `main`'s `data-draws`. `trigger` is the page script
+ * that decides when: it calls `draw(carry)`, where `carry` puts focus back on the button at the same place.
+ */
+const DRAWING = (trigger: string): string => `
+<main data-draws="0"></main>
 <script>
-  let drawn = 0;
-  const draw = () => {
-    drawn += 1;
-    document.getElementById("work").replaceChildren(...["One", "Two", "Three", "Four", "Five"].map((name) => {
-      const button = document.createElement("button");
-      button.textContent = name;
-      return button;
-    }));
+  const main = document.querySelector("main");
+  let draws = 0;
+  const build = () => main.replaceChildren(...["One", "Two", "Three", "Four", "Five"].map((name) => {
+    const button = document.createElement("button");
+    button.textContent = name;
+    return button;
+  }));
+  const draw = (carry) => {
+    const place = Array.from(main.children).indexOf(document.activeElement);
+    draws += 1;
+    build();
+    main.setAttribute("data-draws", String(draws));
+    if (carry && place >= 0) main.children[place].focus();
   };
-  draw();
-  drawn = 0;
-  document.addEventListener("keydown", (event) => {
-    if (event.key === "Tab" && drawn < ${draws}) draw();
-  }, true);
+  build();
+  ${trigger}
 </script>`;
 
 describe("the Tab check of a browser measurement", () => {
-  test("a page whose every control Tab reaches passes", async () => {
-    const page = await open('<button>One</button><a href="#two">Two</a><input aria-label="Three"><button>Four</button>');
-    expect(await checkStudioKeyboard(page)).toEqual([]);
+  test("a page whose every control Tab reaches passes on one read", async () => {
+    const page = await open('<main data-draws="0"><button>One</button><a href="#two">Two</a><input aria-label="Three"><button>Four</button></main>');
+    expect(await keyboardRead(page)).toEqual({ failures: [], reads: 1 });
   }, TIMEOUT_MS);
 
-  test("a page that starts with a control focused still has its whole Tab order read", async () => {
-    const page = await open('<button>One</button><button id="two">Two</button><button>Three</button>');
+  test("a page that starts with a control focused still has its whole Tab order read, on one read", async () => {
+    const page = await open('<main data-draws="0"><button>One</button><button id="two">Two</button><button>Three</button></main>');
     await page.focus("#two");
-    expect(await checkStudioKeyboard(page)).toEqual([]);
+    expect(await keyboardRead(page)).toEqual({ failures: [], reads: 1 });
   }, TIMEOUT_MS);
 
-  test("a control Tab cannot reach fails, on the first read", async () => {
-    const page = await open(`<button id="trap">One</button><button>Two</button><button>Three</button>
+  test("a control Tab cannot reach fails, and the page that holds it is read once", async () => {
+    const page = await open(`<main data-draws="0"><button id="trap">One</button><button>Two</button><button>Three</button></main>
       <script>document.getElementById("trap").addEventListener("keydown", (event) => { if (event.key === "Tab") event.preventDefault(); });</script>`);
-    expect(await checkStudioKeyboard(page)).toEqual(["Control 1 not reached by Tab", "Control 2 not reached by Tab"]);
+    expect(await keyboardRead(page)).toEqual({ failures: ["Control 1 not reached by Tab", "Control 2 not reached by Tab"], reads: 1 });
   }, TIMEOUT_MS);
 
-  test("a control with no visible focus fails", async () => {
-    const page = await open('<button>One</button><button style="outline:none">Two</button>');
-    expect(await checkStudioKeyboard(page)).toEqual(['Focus not visible on "Two"']);
+  test("controls the page's own focus handling disables or removes still fail as unreached, on one read", async () => {
+    const page = await open(`<main data-draws="0"><button id="one">One</button><button id="two">Two</button><button id="three">Three</button><button id="four">Four</button></main>
+      <script>
+        document.getElementById("one").addEventListener("focus", () => { document.getElementById("two").disabled = true; document.getElementById("three").remove(); });
+      </script>`);
+    expect(await keyboardRead(page)).toEqual({ failures: ["Control 1 not reached by Tab", "Control 2 not reached by Tab"], reads: 1 });
   }, TIMEOUT_MS);
 
-  test("a page that draws its controls again once while they are tabbed is read again and passes", async () => {
-    const page = await open(REDRAWING(1));
-    expect(await checkStudioKeyboard(page)).toEqual([]);
+  test("a control with no visible focus fails on one read", async () => {
+    const page = await open('<main data-draws="0"><button>One</button><button style="outline:none">Two</button></main>');
+    expect(await keyboardRead(page)).toEqual({ failures: ['Focus not visible on "Two"'], reads: 1 });
   }, TIMEOUT_MS);
 
-  test("a page that draws itself again on every read is reported as not read, not as unreachable controls", async () => {
-    const page = await open(REDRAWING(1_000_000));
-    const failures = await checkStudioKeyboard(page);
-    expect(failures).toHaveLength(1);
-    expect(failures[0]).toMatch(/was drawn again under \d+ reads of its Tab order/);
+  test("a page that draws its controls again once under the read, carrying focus, is read a second time and passes", async () => {
+    const page = await open(DRAWING('let drawn = 0; document.addEventListener("keydown", (event) => { if (event.key === "Tab" && drawn === 0) { drawn += 1; draw(true); } }, true);'));
+    expect(await keyboardRead(page)).toEqual({ failures: [], reads: 2 });
+  }, TIMEOUT_MS);
+
+  test("a page that draws again on every Tab fails as not measured after exactly the cap", async () => {
+    const page = await open(DRAWING('document.addEventListener("keydown", (event) => { if (event.key === "Tab") draw(true); }, true);'));
+    const { failures, reads } = await keyboardRead(page);
+    expect(reads).toBe(CAP);
+    expect(failures).toEqual([`The page was drawn again under ${CAP} reads in a row, so it was not measured`]);
+  }, TIMEOUT_MS);
+
+  test("a page that drops keyboard focus when it draws again fails, though its read is taken again", async () => {
+    const page = await open(DRAWING('let drawn = 0; document.addEventListener("focusin", (event) => { if (event.target.textContent === "Three" && drawn === 0) { drawn += 1; queueMicrotask(() => draw(false)); } });'));
+    const { failures, reads } = await keyboardRead(page);
+    expect(reads).toBe(2);
+    expect(failures).toEqual(["Keyboard focus was lost when the page was drawn again: the next Tab went back to the top of the page"]);
   }, TIMEOUT_MS);
 });

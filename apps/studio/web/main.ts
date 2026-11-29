@@ -11,6 +11,7 @@ import { inviteScreen } from "./review/invite.ts";
 import { notesCallsScreen, workspaceHead } from "./review/notes-calls.ts";
 import { MAKING_POLL, pollProgress, pollUntilChanged, type PollProgress } from "./poll.ts";
 import { holdLive } from "./live-page.ts";
+import { keepPlace } from "./focus-carry.ts";
 import { RenderOrder } from "./render-order.ts";
 import { browserLiveEnv, readLiveBaseline } from "./live.ts";
 import { Router, type RouteContext, type RouteHandler } from "./router.ts";
@@ -218,10 +219,20 @@ async function sent<T>(write: Promise<T>): Promise<T> {
   }
 }
 
+/**
+ * Draws a screen into the page. `main`'s `data-draws` counts the draws, so a reader of the page (the proof's Tab check) can tell that
+ * a draw landed between two reads. A draw that keeps the scroll is a redraw in place, and focus inside `main` is carried to the
+ * equivalent control of the new page (focus-carry.ts).
+ */
 function show(name: string, title: string, nodes: Node[], options: { keepScroll?: boolean } = {}): void {
-  replaceChildren(main, ...nodes);
-  main.dataset.screen = name;
-  main.dataset.ready = "true";
+  const draw = (): void => {
+    replaceChildren(main, ...nodes);
+    main.dataset.screen = name;
+    main.dataset.ready = "true";
+    main.dataset.draws = String(Number(main.dataset.draws ?? "0") + 1);
+  };
+  if (options.keepScroll === true) keepPlace(main, draw);
+  else draw();
   document.title = `${title} · Baklot`;
   if (options.keepScroll !== true) window.scrollTo(0, 0);
 }
@@ -231,10 +242,13 @@ function showMessage(text: string): void {
   show("message", "Baklot", [h("section", { class: "glass-pane note-pane" }, h("p", { class: "empty", role: "alert" }, text))]);
 }
 
-/** The top bar for the session the page holds. A member's frame carries no spend, so inside it the bar shows none. */
-function drawChrome(options: { place: ChromePlace; frame?: StudioProductionFrameView; about?: boolean }): void {
+/**
+ * The top bar for the session the page holds. A member's frame carries no spend, so inside it the bar shows none. A bar drawn again
+ * beside a page drawn again in place (`inPlace`) keeps focus where it was, so a live refresh does not take it from a person on the bar.
+ */
+function drawChrome(options: { place: ChromePlace; frame?: StudioProductionFrameView; about?: boolean; inPlace?: boolean }): void {
   const frame = options.frame;
-  renderChrome(topbar, {
+  const draw = (): void => renderChrome(topbar, {
     email: session?.email ?? null,
     canCheck: session?.canCheck === true,
     standing: session?.standing ?? null,
@@ -245,6 +259,8 @@ function drawChrome(options: { place: ChromePlace; frame?: StudioProductionFrame
     onAbout: openAbout,
     onPhases: bindPhasesToggle,
   });
+  if (options.inPlace === true) keepPlace(topbar, draw);
+  else draw();
 }
 
 async function signOut(): Promise<void> {
@@ -734,7 +750,7 @@ async function renderStage(context: RouteContext, signedIn: SessionView, notice 
     go: (path) => router.navigate(path),
   });
   const content = notice === "" ? stage : h("div", { class: "frame-content" }, h("p", { class: "frame-notice glass-pane", role: "status" }, notice), stage);
-  drawChrome({ place: null, frame });
+  drawChrome({ place: null, frame, inPlace: keepScroll });
   show(stageId, `${view.stage.label} · ${frame.title}`, [frameShell(frame, stageId, content)], { keepScroll });
   holdLive({
     signal: context.signal, csrfToken: signedIn.csrfToken, productionId, stageId, view, frame, baseline,
