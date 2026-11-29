@@ -51,6 +51,7 @@ const INSTRUMENTS_DIR = "packages/pipeline/src/hosted/studio/instruments";
  */
 export const INSTRUMENT_MODULES: Readonly<Record<string, string>> = {
  "audio-plan-preflight": `${INSTRUMENTS_DIR}/audio-plan-preflight.ts`,
+ "join-sound-timing": `${INSTRUMENTS_DIR}/join-sound-timing.ts`,
  "plan-preflight": `${INSTRUMENTS_DIR}/plan-preflight.ts`,
  "plan-preflight-new-checks": `${INSTRUMENTS_DIR}/new-checks.ts`,
  "canon-guard": `${INSTRUMENTS_DIR}/canon-guard.ts`,

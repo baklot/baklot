@@ -1,21 +1,84 @@
-import { studioNothingMade, type StudioBlock } from "../stage-view.ts";
+import type { ProductionPlanV3 } from "../../../../../core/src/production-plan-v3.ts";
+import { validateTransitionIntent } from "../../../../../core/src/studio/documents/transition-intent.ts";
+import type { StudioReviewSource } from "../../../../../core/src/studio/review-media.ts";
+import type { StudioArtifactSnapshot } from "../contract.ts";
+import { studioArtifactCurrency } from "../graph.ts";
 import { STUDIO_BRIDGE_HELD_LINE } from "../joins/bridges.ts";
-import { studioJoinLine, studioJoinsOf, studioPassageLine } from "../joins/joins.ts";
+import { studioJoinLine, studioJoinsOf, studioPassageLine, studioPlanJoinLabel, type StudioJoin } from "../joins/joins.ts";
+import { UNKNOWN_MAKER } from "../production-stage-support.ts";
+import { STUDIO_GATE_RELEASE } from "../release-data.ts";
+import { studioPlayerMade, type StudioReviewRuntime } from "../review-media.ts";
+import { studioNothingMade, type StudioBlock } from "../stage-view.ts";
+import { stage as animaticStage } from "./animatic.ts";
 import { genericStage, type StudioStageModule } from "./generic.ts";
+
+/** The most joins a review source may declare (the source schema's own bound). Past it the source declares none and the player finds each cut itself. */
+const MAX_DECLARED_JOINS = 200;
+const TEXT = 500;
+const clip = (value: string): string => [...value].slice(0, TEXT).join("");
+
+/**
+ * The words for one cut of the animatic, `{before} to {after}: {how}`, from the join object the production holds for that pair. A pair inside
+ * a passage names its passage; a pair with no join written yet is named alone. With no plan to read, no handle shortfall is claimed.
+ */
+function joinLabel(before: string, after: string, plan: ProductionPlanV3 | null, artifacts: ReadonlyMap<string, StudioArtifactSnapshot>): string {
+  if (plan !== null) {
+    const passage = plan.passages.find((item) => item.segments.some((segment, index) => segment === before && item.segments[index + 1] === after));
+    if (passage !== undefined) return `${before} to ${after}: inside passage ${passage.id}`;
+  }
+  const join = plan === null ? null : studioJoinsOf(plan, artifacts).joins.find((item) => item.from === before && item.to === after) ?? null;
+  if (join !== null) return studioPlanJoinLabel(join, plan);
+  // Without the plan only a working intent can be read, and only its own words are claimed.
+  const intent = plan === null ? workingJoin(before, after, artifacts) : null;
+  return intent === null ? `${before} to ${after}` : studioPlanJoinLabel(intent, null);
+}
+
+/** The working join between two shots when no plan is there to pair the shots, or null when none is written or it does not validate. */
+function workingJoin(before: string, after: string, artifacts: ReadonlyMap<string, StudioArtifactSnapshot>): StudioJoin | null {
+  const checked = validateTransitionIntent(artifacts.get(`transition-intent/${before}~${after}`)?.content);
+  return checked.valid ? { kind: "intent", from: before, to: after, document: checked.value } : null;
+}
+
+/**
+ * The cut points of an animatic's picture, declared on its review source so the review copy cuts a window around each one and the player
+ * loops it (L-IJ 3.2): a join is the frame the next shot starts on, and its words come from the join objects, not from the two item names.
+ */
+export function studioAnimaticJoins(source: StudioReviewSource, plan: ProductionPlanV3 | null, artifacts: ReadonlyMap<string, StudioArtifactSnapshot>): StudioReviewSource["joins"] {
+  const track = source.tracks.find((item) => item.kind === "Video");
+  if (track === undefined) return [];
+  const items = [...track.items].sort((a, b) => a.start - b.start);
+  const joins: NonNullable<StudioReviewSource["joins"]> = [];
+  for (let index = 1; index < items.length; index++) {
+    const before = items[index - 1]!, after = items[index]!;
+    if (before.start + before.duration !== after.start) continue;
+    joins.push({ at: after.start, before: clip(before.id), after: clip(after.id), label: clip(joinLabel(before.id, after.id, plan, artifacts)) });
+  }
+  return joins.length > MAX_DECLARED_JOINS ? null : joins;
+}
 
 /**
  * Transitions (L-IJ 3.2). The page lists every join in plain words, plan order: how the picture hands over, the sound across it, any
  * neighbour with too little footage to spare, and why. A passage is listed under Passages. A generated bridge is listed as held, and a
- * read says why the studio does not make one. The animatic player with a loop on each join is not drawn here: it needs the review
- * source's join windows, which no stage draws yet, so the generic review source stands.
+ * read says why the studio does not make one. Once the animatic exists the page plays it in the timeline player with a window around every
+ * cut: the person selects a join, loops it with its sound, and plays it beside the version before.
  */
 export const stage: StudioStageModule = {
   ...genericStage,
+  reviewSourceStateOnly: true,
+  async reviewSource(rt, address, version, stageId, stat) {
+    if (stageId !== "bridges") return null;
+    const source = await animaticStage.reviewSource!(rt, address, version, "animatic", stat);
+    if (source === null) return null;
+    // The controller reaches the stage modules, so it is loaded when a source is asked for, not when this module is.
+    const { loadStudioBindingState } = await import("../controller.ts");
+    const state = await loadStudioBindingState(rt.db, address, rt.release ?? STUDIO_GATE_RELEASE);
+    const joins = studioAnimaticJoins(source, state.plan.ok ? state.plan.plan : null, state.artifacts);
+    return { ...source, stageId: "bridges", title: "The animatic", joins };
+  },
   async made(ctx) {
     if (ctx.madeBy === null || !ctx.binding.plan.ok) return studioNothingMade();
     const plan = ctx.binding.plan.plan;
     const { joins, replaced } = studioJoinsOf(plan, ctx.binding.artifacts);
-    if (joins.length === 0 && plan.passages.length === 0) return studioNothingMade();
     const blocks: StudioBlock[] = [];
     if (joins.length > 0) blocks.push({ type: "list", items: joins.map((join) => studioJoinLine(join, plan)) });
     if (replaced.length > 0) blocks.push({ type: "read", text: `A contract transition replaces the working join${replaced.length === 1 ? "" : "s"} ${replaced.map((item) => item.id).join(", ")}.` });
@@ -23,6 +86,17 @@ export const stage: StudioStageModule = {
     if (plan.transitions.some((transition) => transition.method === "generated_bridge") || plan.passages.some((passage) => passage.construction === "bridged")) {
       blocks.push({ type: "read", text: STUDIO_BRIDGE_HELD_LINE });
     }
-    return { kind: "document", madeBy: ctx.madeBy, blocks };
+    const animatic = ctx.binding.artifacts.get("animatic");
+    if (animatic === undefined || !("media" in ctx.rt) || !ctx.rt.media) {
+      if (joins.length === 0 && plan.passages.length === 0) return studioNothingMade();
+      return { kind: "document", madeBy: ctx.madeBy, blocks };
+    }
+    if (!studioArtifactCurrency(ctx.binding, "animatic").current) blocks.push({ type: "read", text: "The player shows an animatic made before something it was made from changed." });
+    const count = Math.min(animatic.revision, 5);
+    const versions = Array.from({ length: count }, (_, index) => animatic.revision - count + index + 1);
+    const made = await studioPlayerMade(ctx.rt as StudioReviewRuntime, ctx.address, {
+      stageId: "bridges", madeBy: ctx.madeBy ?? UNKNOWN_MAKER, title: "The animatic", focus: "picture", versions,
+    });
+    return { ...made, blocks };
   },
 };
