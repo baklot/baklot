@@ -216,8 +216,8 @@
       "screening": { "maker": { "kind": "agent", "role": "editor" }, "artifacts": { "patterns": ["animatic", "scratch-narration/*", "temp-score"], "primary": "animatic" }, "inputs": ["shot-plan", "bridges", "pages"] },
       "sources": { "kind": "authoring", "decision": null, "artifacts": { "patterns": ["source/*", "recording/*/*"], "primary": null } },
       "voice": { "artifacts": { "patterns": ["recording/*/*", "transcript/*/*", "recording-set"], "primary": "recording-set" }, "maker": { "kind": "none" }, "readers": ["voice-director"], "inputs": ["shot-plan", "screening"] },
-      "cut": { "inputs": ["voice", "score", "sound"] },
-      "qc": { "inputs": ["mix", "titles-captions"] }
+      "cut": { "inputs": ["voice"] },
+      "qc": { "artifacts": { "patterns": ["program-mix"], "primary": "program-mix" }, "inputs": ["mix", "titles-captions"] }
     }
   },
   "notApplicable": [

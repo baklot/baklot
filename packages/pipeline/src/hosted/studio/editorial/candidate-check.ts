@@ -4,14 +4,15 @@ import { validateSoundEdit } from "../../../../../core/src/studio/documents/soun
 import { validateTimeline } from "../../../../../core/src/studio/documents/timeline.ts";
 import { validateScript } from "../../../../../core/src/studio/documents/script.ts";
 import { readStudioArtifact } from "../artifact-store.ts";
-import { studioDigest, type StudioRuntime } from "../contract.ts";
+import { studioDigest, type StudioBindingState, type StudioRuntime } from "../contract.ts";
 import { readStudioProductionView } from "../controller.ts";
 import type { StudioAddress } from "../controller-core.ts";
 import { readStageNotes } from "../stage-calls.ts";
 import type { StudioStageModule } from "../stages/generic.ts";
 import { readMediaFacts } from "./facts.ts";
 import { cutModelOf, cutReviewTracks, cutVoiceSpeakers, type StudioCutItem, type StudioCutModel } from "./cut-model.ts";
-import { acceptedEditorialMedia, mediaFrames } from "./timing.ts";
+import { studioAudioCutRelations } from "./audio-cut.ts";
+import { acceptedEditorialMedia, editorialPlanFacts, mediaFrames } from "./timing.ts";
 
 const equal = (a: unknown, b: unknown): boolean => studioDigest(a) === studioDigest(b);
 const overlaps = (a: number, duration: number, b: number, length: number): boolean => a < b + length && b < a + duration;
@@ -115,6 +116,7 @@ export async function checkEditorialCandidate(rt: StudioRuntime, address: Studio
   if (input.work.stageId === "cut" && !input.documents.some((item) => item.artifactId === "timeline")) codes.add("shot_missing");
   if ((input.work.stageId === "cut" || input.work.stageId === "sound-edit") && !input.documents.some((item) => item.artifactId === "sound-edit")) codes.add("sound_not_accepted");
   const { state } = await (ports.production ?? readStudioProductionView)(rt.db, address, rt.release ?? null);
+  if (state.medium === "audio") return checkAudioCandidate(rt, address, input, state, codes, ports);
   if (!state.plan.ok) return ["shot_missing"];
   const plan = state.plan.plan;
   const media = (ports.media ?? acceptedEditorialMedia)(state);
@@ -190,6 +192,106 @@ export async function checkEditorialCandidate(rt: StudioRuntime, address: Studio
     if (oldTimeline.valid && oldSound.valid && !codes.has("anchor_missing")) {
       const base = cutModelOf(oldTimeline.value, oldSound.value, facts, script?.valid ? script.value : null);
       const candidate = cutModelOf(t, s, facts, script?.valid ? script.value : null);
+      if (equal(oldTimeline.value, t) && equal(oldSound.value, s)) codes.add("nothing_changed");
+      const notes = input.work.notesStageId === null ? [] : await (ports.notes ?? readStageNotes)(rt.db, address, input.work.notesStageId);
+      for (const answer of input.answers) {
+        const record = notes.find((entry) => entry.note.id === answer.noteId && input.work.noteIds.includes(answer.noteId));
+        if (!record) { codes.add("unknown_note"); continue; }
+        if (!changedAt(base, candidate, record.note.anchor).changed) codes.add(`unchanged_at_note:${answer.noteId}`);
+      }
+    }
+  } else if (input.answers.length > 0) codes.add("unknown_note");
+  return [...codes];
+}
+
+/**
+ * The same rules for a sound-only cut: every recording is in the cut once, whole at most, in plan order, at the file the
+ * production holds now; each hand-over is the one the editor wrote; every voice sits at its own recording; and two voices are
+ * heard together only across a J-cut or L-cut, for as long as that hand-over overlaps and no longer.
+ */
+async function checkAudioCandidate(rt: StudioRuntime, address: StudioAddress, input: CandidateInput, state: StudioBindingState, codes: Set<string>, ports: {
+  readonly facts?: typeof readMediaFacts;
+  readonly artifact?: typeof readStudioArtifact;
+  readonly notes?: typeof readStageNotes;
+}): Promise<readonly string[]> {
+  const geometry = editorialPlanFacts(state);
+  if (geometry === null || !state.audioPlan?.ok) return ["shot_missing"];
+  const document = (id: string) => input.documents.find((item) => item.artifactId === id)?.content;
+  const baseContent = (id: string) => input.base.find((item) => item.artifactId === id)?.content;
+  const [currentTimeline, currentSound] = await Promise.all([
+    (ports.artifact ?? readStudioArtifact)(rt.db, { ...address, artifactId: "timeline" }),
+    (ports.artifact ?? readStudioArtifact)(rt.db, { ...address, artifactId: "sound-edit" }),
+  ]);
+  const timeline = validateTimeline(document("timeline") ?? baseContent("timeline") ?? currentTimeline?.content);
+  const sound = validateSoundEdit(document("sound-edit") ?? baseContent("sound-edit") ?? currentSound?.content);
+  if (!timeline.valid) return ["shot_missing"];
+  if (!sound.valid) return ["sound_not_accepted"];
+  const t = timeline.value, s = sound.value;
+  if (t.fps !== geometry.fps) codes.add("wrong_rate");
+  const media = acceptedEditorialMedia(state);
+  const expected = [...state.audioPlan.plan.recordings].sort((a, b) => a.order - b.order).map((recording) => recording.id);
+  const placed = t.items.map((item) => item.kind === "passage" ? item.passageId : item.shotId);
+  if (placed.length !== expected.length || new Set(placed).size !== expected.length || expected.some((id) => !placed.includes(id))
+    || (input.work.kind !== "revise" && !equal(placed, expected))) codes.add("recording_missing");
+  const facts = await (ports.facts ?? readMediaFacts)(rt.db, address, [...t.items.flatMap((item) => item.kind === "passage" ? [item.digest] : []), ...Object.values(s.placements).map((item) => item.artifact.digest)]);
+  const lengths = new Map<string, number>();
+  for (const item of t.items) {
+    if (item.kind !== "passage") { codes.add("recording_not_current"); continue; }
+    const file = media.voice.get(item.passageId);
+    if (file === undefined || file.digest !== item.digest) { codes.add("recording_not_current"); continue; }
+    const available = mediaFrames(facts.get(item.digest), t.fps);
+    if (available === null || item.durationInFrames > available) codes.add("short_source");
+    lengths.set(item.passageId, item.durationInFrames);
+  }
+  const relations = studioAudioCutRelations(state);
+  t.transitions.forEach((join, index) => {
+    if (join.method === "effect") codes.add("unsupported_join");
+    const relation = relations.get(`${join.from}~${join.to}`);
+    if (relation !== undefined && join.audioRelation !== relation.relation) codes.add("relation_mismatch");
+    if (join.method !== "dissolve") return;
+    const left = lengths.get(join.from), right = lengths.get(join.to);
+    const previous = t.transitions[index - 1], next = t.transitions[index + 1];
+    if (left === undefined || right === undefined || join.frames + (previous?.method === "dissolve" ? previous.frames : 0) > left
+      || join.frames + (next?.method === "dissolve" ? next.frames : 0) > right) codes.add("handle_deficit");
+  });
+  const starts = new Map<string, number>();
+  let position = 0;
+  t.items.forEach((item, i) => {
+    starts.set(item.kind === "passage" ? item.passageId : item.shotId, position);
+    position += (item.kind === "take" ? item.outFrame - item.inFrame : item.durationInFrames) - (t.transitions[i]?.method === "dissolve" ? t.transitions[i]!.frames : 0);
+  });
+  const voices = new Map<string, { readonly passage: string; readonly start: number; readonly end: number }>();
+  for (const [id, placement] of Object.entries(s.placements)) {
+    const start = starts.get(placement.anchor.shotId);
+    if (start === undefined) { codes.add("anchor_missing"); continue; }
+    const accepted = placement.kind === "voice" ? media.voice.get(placement.artifact.artifactId.split("/")[1] ?? "")
+      : placement.kind === "score" ? media.music.find((ref) => sameRef(placement.artifact, ref))
+      : media.sounds.find((entry) => sameRef(placement.artifact, entry.ref))?.ref;
+    if (!sameRef(placement.artifact, accepted)) codes.add("sound_not_accepted");
+    const available = mediaFrames(facts.get(placement.artifact.digest), t.fps);
+    if (available === null || placement.sourceInFrame + placement.durationInFrames > available) codes.add("short_source");
+    if (placement.kind === "voice") voices.set(id, { passage: placement.anchor.shotId, start: start + placement.anchor.offsetFrames, end: start + placement.anchor.offsetFrames + placement.durationInFrames });
+  }
+  // Each recording has exactly one voice, at its own passage, and the only overlap a voice may have is its join's.
+  for (const id of expected) {
+    const matching = Object.entries(s.placements).filter(([, entry]) => entry.kind === "voice" && entry.artifact.artifactId.split("/")[1] === id);
+    if (matching.length !== 1 || matching[0]![1].anchor.shotId !== id || matching[0]![1].anchor.offsetFrames !== 0) codes.add("line_off_shot");
+  }
+  const ids = [...voices.keys()];
+  for (let a = 0; a < ids.length; a++) for (let b = a + 1; b < ids.length; b++) {
+    const first = voices.get(ids[a]!)!, second = voices.get(ids[b]!)!;
+    const overlap = Math.min(first.end, second.end) - Math.max(first.start, second.start);
+    if (overlap <= 0) continue;
+    const joined = t.transitions.find((join) => join.method === "dissolve" && (join.from === first.passage && join.to === second.passage || join.from === second.passage && join.to === first.passage));
+    if (joined === undefined || overlap > joined.frames) codes.add("talk_over");
+  }
+  if (input.answers.some((answer) => !input.work.noteIds.includes(answer.noteId))) codes.add("unknown_note");
+  if (input.work.kind === "revise") {
+    const oldTimeline = validateTimeline(baseContent("timeline") ?? currentTimeline?.content);
+    const oldSound = validateSoundEdit(baseContent("sound-edit") ?? currentSound?.content);
+    if (oldTimeline.valid && oldSound.valid && !codes.has("anchor_missing")) {
+      const base = cutModelOf(oldTimeline.value, oldSound.value, facts, null, null, "audio");
+      const candidate = cutModelOf(t, s, facts, null, null, "audio");
       if (equal(oldTimeline.value, t) && equal(oldSound.value, s)) codes.add("nothing_changed");
       const notes = input.work.notesStageId === null ? [] : await (ports.notes ?? readStageNotes)(rt.db, address, input.work.notesStageId);
       for (const answer of input.answers) {

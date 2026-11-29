@@ -1,7 +1,9 @@
 import { validateBrief } from "../../../../../core/src/studio/documents/brief.ts";
 import { validateCast } from "../../../../../core/src/studio/documents/cast.ts";
 import { validateDirectionBook } from "../../../../../core/src/studio/documents/direction-book.ts";
+import { validateCaptions } from "../../../../../core/src/studio/documents/captions.ts";
 import { validateEpisodeArc } from "../../../../../core/src/studio/documents/episode-arc.ts";
+import { validateScript } from "../../../../../core/src/studio/documents/script.ts";
 import { validateMix } from "../../../../../core/src/studio/documents/mix.ts";
 import { validatePictureTreatment } from "../../../../../core/src/studio/documents/picture-treatment.ts";
 import { validateTitles, type Titles } from "../../../../../core/src/studio/documents/titles.ts";
@@ -171,7 +173,8 @@ export async function canMakeFinal(rt: StudioRuntime, address: StudioAddress, op
   if (!decision) return waitingLock;
   const accepted = await finishingStageAcceptances(rt, address, view.state);
   if (!accepted.ok) return accepted;
-  if (!options.ignoreRenderFailure) {
+  // A sound-only production has no finished render whose failure could be waiting here.
+  if (!options.ignoreRenderFailure && view.state.medium !== "audio") {
     const next = (view.state.artifacts.get("finished-cut")?.revision ?? 0) + 1;
     const render = await editorialRenderFor(rt.db, address, "qc", next);
     if (render?.kind === "finished" && render.state === "failed" && renderInputsCurrent(render, view.state)) {
@@ -189,7 +192,10 @@ export async function finishingNames(rt: StudioRuntime, address: StudioAddress):
   const arc = validateEpisodeArc(view.state.artifacts.get("episode-arc")?.content);
   const placement = await readStudioPlacement(rt.db, address);
   const series = placement?.chain.find((item) => item.projectId === placement.seriesId);
-  const names = [brief.valid ? brief.value.title : null, series?.title ?? null,
+  const script = validateScript(view.state.artifacts.get("script")?.content);
+  // The chapters of a sound-only production are named for the parts of the episode, as its script heads them.
+  const headings = view.state.medium === "audio" && script.valid ? (script.value.scenes ?? []).map((scene) => scene.heading) : [];
+  const names = [...headings, brief.valid ? brief.value.title : null, series?.title ?? null,
     arc.valid ? `Episode ${arc.value.episodeNumber}: ${arc.value.title}` : null, arc.valid ? arc.value.title : null,
     ...(cast.valid ? cast.value.members.map((member) => member.name) : [])];
   return [...new Set(names.filter((name): name is string => typeof name === "string" && name.length > 0))];
@@ -220,6 +226,15 @@ export async function finishingAgentContext(
     }));
     const current = validateMix(view.state.artifacts.get("mix")?.content);
     return { kind: "mix-sheet", value: { standard: view.state.policy.programLoudness ?? null, stems, current: current.valid ? current.value : null, notes } as Json };
+  }
+  if (work.stageId === "titles-captions" && model.medium === "audio") {
+    const current = validateTitles(view.state.artifacts.get("titles")?.content);
+    const script = validateScript(view.state.artifacts.get("script")?.content);
+    const planned = view.state.audioPlan?.ok ? view.state.audioPlan.plan.recordings : [];
+    const headings = new Map(script.valid ? (script.value.scenes ?? []).map((scene) => [scene.id, scene.heading] as const) : []);
+    const recordings = model.items.filter((item) => item.track === "A1").map((item) => ({ recordingId: item.cueId ?? item.id, start: item.start, frames: item.duration,
+      heading: headings.get(planned.find((entry) => entry.id === item.cueId)?.segmentId ?? "") ?? null }));
+    return { kind: "chapter-sheet", value: { names: await finishingNames(rt, address), frames: model.frames, recordings, current: current.valid ? current.value : null, notes } as Json };
   }
   if (work.stageId === "titles-captions") {
     const current = validateTitles(view.state.artifacts.get("titles")?.content);
@@ -295,6 +310,7 @@ export async function checkFinishingCandidate(rt: StudioRuntime, address: Studio
 export async function finishingMade(ctx: StudioStageContext): Promise<StudioStageMade> {
   const id = ctx.definition.id;
   if (id !== "picture" && id !== "mix" && id !== "titles-captions" && id !== "qc") return studioNothingMade();
+  if (ctx.binding.medium === "audio" && (id === "titles-captions" || id === "qc")) return audioFinishingMade(ctx, id);
   const current = ctx.primary?.revision.revision ?? 0;
   const candidate = id === "qc" ? null : (await readStageAgentState(ctx.rt.db, ctx.address, id)).candidate;
   const pending = candidate?.state === "current" && candidate.kind === "made";
@@ -357,4 +373,37 @@ export async function finishingMade(ctx: StudioStageContext): Promise<StudioStag
     if (failed?.kind === "finished" && failed.state === "failed" && renderInputsCurrent(failed, ctx.binding)) render = failed;
   }
   return withEditorialRender({ ...player, blocks }, render);
+}
+
+/**
+ * Chapters & transcript and Final checks for a sound-only production. There is no picture to put a title on and no finished
+ * film to render, so each shows what it holds as a document: the chapters, the transcript's captions, and the program mix the
+ * production locks on.
+ */
+async function audioFinishingMade(ctx: StudioStageContext, id: "titles-captions" | "qc"): Promise<StudioStageMade> {
+  const madeBy = ctx.madeBy ?? UNKNOWN_MAKER;
+  const blocks: StudioBlock[] = [];
+  if (id === "titles-captions") {
+    const candidate = (await readStageAgentState(ctx.rt.db, ctx.address, id)).candidate;
+    const document = candidate?.state === "current" && candidate.kind === "made" ? candidate.documents.find((item) => item.artifactId === "titles") : null;
+    const value = document ? await loadJsonValue(ctx.rt.db, studioProductionScope(ctx.address.accountId, ctx.address.productionId), document.content) : ctx.primary?.content;
+    const parsed = validateTitles(value);
+    if (parsed.valid) {
+      const chapters = Object.values(parsed.value.titles).sort((a, b) => a.fromFrame - b.fromFrame);
+      blocks.push({ type: "rows", rows: chapters.map((chapter, index) => [`Chapter ${index + 1}`, chapter.text]) });
+    }
+    const captions = validateCaptions(ctx.binding.artifacts.get("captions")?.content);
+    if (captions.valid) blocks.push({ type: "read", text: `${captions.value.cues.length} caption ${captions.value.cues.length === 1 ? "cue" : "cues"}, timed to what was said.` });
+  } else {
+    const mix = ctx.binding.artifacts.get("program-mix");
+    blocks.push({ type: "read", text: mix === undefined ? "The program mix is not made yet." : `The program mix, version ${mix.revision}, is what this production locks on.` });
+    const status = await ctx.rt.db.get<{ readonly format?: string; readonly editDigest?: string; readonly sourceDigest?: string; readonly callsDigest?: string; readonly reason?: string }>(finishingStatusPath(ctx.address));
+    if (status?.format === "studio-finishing-status-v1" && status.editDigest === ctx.binding.artifacts.get("edit-decision")?.digest && typeof status.reason === "string" && status.reason) {
+      const [source, calls] = await Promise.all([readStageSourceFence(ctx.rt.db, ctx.address), readStageCallsHead(ctx.rt.db, ctx.address, "qc")]);
+      if (status.sourceDigest === studioDigest(source) && status.callsDigest === studioDigest(calls)) {
+        blocks.push({ type: "read", text: `The production cannot move to delivery yet: ${status.reason.replace(/\.$/, "")}.` });
+      }
+    }
+  }
+  return blocks.length === 0 ? studioNothingMade() : { kind: "document", madeBy, blocks };
 }

@@ -12,6 +12,8 @@ import { studioArtifactInputDigest } from "../graph.ts";
 import { STUDIO_GATE_RELEASE } from "../release-data.ts";
 import { assertStudioWorkActive } from "../resume-hold.ts";
 import { readStageSourceFence } from "../stage-calls.ts";
+import type { Transcript } from "../../../../../core/src/studio/documents/transcript.ts";
+import { readStudioTranscripts } from "../audio/transcripts.ts";
 import { cutModelOfVersion, type StudioCutModel } from "./cut-model.ts";
 import { readMediaFacts } from "./facts.ts";
 
@@ -128,6 +130,48 @@ export function deriveStudioCaptions(locked: StudioCutModel, script: Script, pau
   return { schemaVersion: 1, timingSource: "narration_cues", cues };
 }
 
+/**
+ * Caption a sound-only cut from what was said: each recording's words, grouped into sentences and kept to the caption rules,
+ * timed by the transcript's own word times on the cut. Null while a recording has no transcript to caption from.
+ */
+export function deriveStudioAudioCaptions(locked: StudioCutModel, transcripts: ReadonlyMap<string, Transcript>, rules: StudioCaptionRules = STUDIO_CAPTION_RULES): Captions | null {
+  const cues: Captions["cues"] = [];
+  const minimum = Math.ceil(rules.minDurationSeconds * locked.fps), maximum = Math.floor(rules.maxDurationSeconds * locked.fps);
+  for (const item of locked.items.filter((entry) => entry.track === "A1").sort((a, b) => a.start - b.start)) {
+    const transcript = item.cueId === null ? undefined : transcripts.get(item.cueId);
+    if (transcript === undefined || item.source === null) return null;
+    const end = item.start + item.duration;
+    const frameOf = (ms: number): number => item.start + Math.round(ms * locked.fps / 1000) - item.source!.inFrame;
+    const inside = transcript.words.filter((word) => frameOf(word.endMs) > item.start && frameOf(word.startMs) < end);
+    const timed: Cue[] = [];
+    let group: typeof inside = [];
+    const flush = (): void => {
+      if (group.length === 0) return;
+      const text = group.map((word) => word.text).join(" ");
+      const fromFrame = Math.max(item.start, frameOf(group[0]!.startMs));
+      const toFrame = Math.min(end, Math.max(fromFrame + 1, frameOf(group[group.length - 1]!.endMs)));
+      timed.push({ text: wrap(text, rules) ?? text, fromFrame, toFrame });
+      group = [];
+    };
+    for (const word of inside) {
+      const next = [...group, word].map((entry) => entry.text).join(" ");
+      if (group.length > 0 && (wrap(next, rules) === null || frameOf(word.endMs) - frameOf(group[0]!.startMs) > maximum)) flush();
+      group.push(word);
+      if (/[.!?]["'\u201d\u2019)]*$/.test(word.text)) flush();
+    }
+    flush();
+    // A recording with nothing recognised in it still has to be captioned, or its voice would play with no caption.
+    if (timed.length === 0) timed.push({ text: transcript.text.trim() === "" ? "[no speech]" : wrap(transcript.text.trim(), rules) ?? transcript.text.trim(), fromFrame: item.start, toFrame: end });
+    timed.forEach((cue, index) => {
+      const after = timed[index + 1]?.fromFrame ?? end;
+      if (cue.toFrame - cue.fromFrame < minimum) cue.toFrame = Math.min(Math.max(cue.toFrame, cue.fromFrame + minimum), Math.max(after, cue.toFrame));
+      if (cue.toFrame - cue.fromFrame < minimum) cue.fromFrame = Math.max(index > 0 ? timed[index - 1]!.toFrame : item.start, cue.toFrame - minimum);
+    });
+    timed.forEach((cue, index) => cues.push({ cueId: `${item.cueId}-${index + 1}`, text: cue.text, fromFrame: cue.fromFrame, toFrame: cue.toFrame }));
+  }
+  return cues.length === 0 ? null : { schemaVersion: 1, timingSource: "narration_cues", cues };
+}
+
 /** Derive only against a current lock and measured pauses; the write checks the same source and hold epoch. */
 export async function writeStudioCaptions(db: StateDatabase, address: StudioAddress, options: StudioClockOptions & { readonly release?: StudioGateRelease } = {}): Promise<{ readonly changed: boolean; readonly waiting: boolean }> {
   const fence = await assertStudioWorkActive(db, address, options.expectedEpoch);
@@ -143,10 +187,20 @@ export async function writeStudioCaptions(db: StateDatabase, address: StudioAddr
   if (model === null) return { changed: false, waiting: true };
   const voices = model.items.filter((item) => item.track === "A1" && item.source !== null);
   if (voices.length === 0) return { changed: false, waiting: true };
-  const facts = await readMediaFacts(db, address, voices.map((item) => item.source!.digest));
-  if (voices.some((item) => facts.get(item.source!.digest)?.silences == null)) return { changed: false, waiting: true };
-  const pauses = new Map([...facts].map(([digest, item]) => [digest, item.silences ?? []] as const));
-  const content = deriveStudioCaptions(model, checkedScript.value, pauses);
+  let content: Captions;
+  if (model.medium === "audio") {
+    // A recording's words are its own: the transcript times them, and one whose consent is withdrawn is withheld, so it captions nothing.
+    const read = await readStudioTranscripts(db, address, options.clock);
+    const spoken = new Map(read.flatMap((entry) => "words" in entry ? [[entry.recordingId, entry] as const] : []));
+    const derived = deriveStudioAudioCaptions(model, spoken);
+    if (derived === null) return { changed: false, waiting: true };
+    content = derived;
+  } else {
+    const facts = await readMediaFacts(db, address, voices.map((item) => item.source!.digest));
+    if (voices.some((item) => facts.get(item.source!.digest)?.silences == null)) return { changed: false, waiting: true };
+    const pauses = new Map([...facts].map(([digest, item]) => [digest, item.silences ?? []] as const));
+    content = deriveStudioCaptions(model, checkedScript.value, pauses);
+  }
   const digest = studioDigest(content);
   const input = studioArtifactInputDigest(view.state, "captions");
   if (!input.ok) return { changed: false, waiting: true };

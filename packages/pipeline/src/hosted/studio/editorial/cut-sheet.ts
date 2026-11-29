@@ -6,7 +6,9 @@ import type { Json } from "../../production-state.ts";
 import { studioAnchorWords } from "../anchors.ts";
 import { loadAgentBaseDocuments } from "../agent-context.ts";
 import { readStudioArtifact } from "../artifact-store.ts";
-import type { StudioRuntime } from "../contract.ts";
+import type { StudioBindingState, StudioRuntime } from "../contract.ts";
+import type { StudioEditorialMediaFacts } from "../../../../../core/src/studio/editorial-render.ts";
+import { readStudioTranscripts } from "../audio/transcripts.ts";
 import { readStudioProductionView } from "../controller.ts";
 import type { StudioAddress } from "../controller-core.ts";
 import { readStageNotes } from "../stage-calls.ts";
@@ -15,7 +17,8 @@ import { cutModelOf } from "./cut-model.ts";
 import { editorialPin } from "./candidate-check.ts";
 import { readMediaFacts } from "./facts.ts";
 import { studioMeasurementFailureLine } from "./render-state.ts";
-import { acceptedEditorialMedia, mediaFrames, studioTimingSheet } from "./timing.ts";
+import { studioAudioCutRecordings, studioAudioCutRelations, studioAudioFirstCut } from "./audio-cut.ts";
+import { acceptedEditorialMedia, editorialPlanFacts, firstCutMediaComplete, mediaFrames, studioTimingSheet } from "./timing.ts";
 
 import { recordTimingSheet } from "./timing-run.ts";
 async function cutInputs(rt: StudioRuntime, address: StudioAddress) {
@@ -23,13 +26,16 @@ async function cutInputs(rt: StudioRuntime, address: StudioAddress) {
   const media = acceptedEditorialMedia(state);
   const digests = [...media.takes.values(), ...media.voice.values(), ...media.music, ...media.sounds.map((item) => item.ref)].map((item) => item.digest);
   const facts = await readMediaFacts(rt.db, address, digests);
-  return { state, media, facts, timing: studioTimingSheet(state, facts) };
+  // A sound-only cut has nothing to time to narration: its recordings keep the length they were made with.
+  return { state, media, facts, timing: state.medium === "audio" ? ({ ok: true, fps: editorialPlanFacts(state)?.fps ?? 30, frames: 0, shots: [], lines: [] } as const) : studioTimingSheet(state, facts) };
 }
 
 export async function canMakeEditorial(rt: StudioRuntime, address: StudioAddress): Promise<{ readonly ok: true } | { readonly ok: false; readonly line: string; readonly links: readonly StudioLineLink[]; readonly renderRetry?: true }> {
   const { state, media, facts, timing } = await cutInputs(rt, address);
   const refs = [...media.takes.values(), ...media.voice.values(), ...media.music, ...media.sounds.map((item) => item.ref)];
-  const missing = !state.plan.ok || state.plan.plan.shots.some((shot) => !media.takes.has(shot.id))
+  const soundOnly = state.medium === "audio";
+  const missing = soundOnly ? !firstCutMediaComplete(state) || refs.some((ref) => !facts.has(ref.digest))
+    : !state.plan.ok || state.plan.plan.shots.some((shot) => !media.takes.has(shot.id))
     || state.plan.plan.narration.some((cue) => !media.voice.has(cue.id)) || refs.some((ref) => !facts.has(ref.digest));
   if (missing || !timing.ok && timing.reason === "media_missing") {
     const { editorialRenderFor } = await import("./renders.ts");
@@ -49,7 +55,7 @@ export async function canMakeEditorial(rt: StudioRuntime, address: StudioAddress
         return { ok: false, line: studioMeasurementFailureLine("source_missing"), links: [], renderRetry: true };
       }
     }
-    return { ok: false, line: "Measuring the takes, the narration and the music first.", links: [] };
+    return { ok: false, line: soundOnly ? "Measuring the recordings first." : "Measuring the takes, the narration and the music first.", links: [] };
   }
   if (!timing.ok) return { ok: false, line: "A transition needs more footage than the shots either side have.", links: [] };
   return { ok: true };
@@ -58,6 +64,7 @@ export async function canMakeEditorial(rt: StudioRuntime, address: StudioAddress
 /** Material shown to the editor and sound reviewer, including the base passage each note names. */
 export async function editorialAgentContext(rt: StudioRuntime, address: StudioAddress, work: StudioAgentWorkRecord): Promise<{ readonly kind: string; readonly value: Json } | null> {
   const { state, media, facts, timing } = await cutInputs(rt, address);
+  if (state.medium === "audio") return audioCutSheet(rt, address, work, state, facts);
   if (!state.plan.ok || !timing.ok) return null;
   if (work.stageId === "cut" && (work.kind === "make" || work.kind === "revise")) await recordTimingSheet(rt, address, work, timing, facts);
   const plan = state.plan.plan;
@@ -92,6 +99,46 @@ export async function editorialAgentContext(rt: StudioRuntime, address: StudioAd
         track: pin?.track ?? null, items: pin?.items.map((item) => item.id) ?? [], start: pin?.start ?? 0, duration: pin?.duration ?? timing.frames };
     }),
     rules: { lineOnShot: true, answers: "Answer only a note whose pin you changed." },
+  };
+  return { kind: "cut-sheet", value: JSON.parse(JSON.stringify(payload)) as Json };
+}
+
+/** What the editor is given for a sound-only cut: each recording with its length and words, each hand-over, and the cut they call for. */
+async function audioCutSheet(rt: StudioRuntime, address: StudioAddress, work: StudioAgentWorkRecord, state: StudioBindingState, facts: ReadonlyMap<string, StudioEditorialMediaFacts>): Promise<{ readonly kind: string; readonly value: Json } | null> {
+  const geometry = editorialPlanFacts(state);
+  if (geometry === null || !state.audioPlan?.ok) return null;
+  const audioPlan = state.audioPlan.plan;
+  const recordings = studioAudioCutRecordings(state, facts);
+  const relations = studioAudioCutRelations(state);
+  const suggested = studioAudioFirstCut(recordings, relations, geometry.fps);
+  if (suggested === null) return null;
+  const transcripts = await readStudioTranscripts(rt.db, address, rt.clock);
+  const bases = await loadAgentBaseDocuments(rt, address, work);
+  const [currentTimeline, currentSound] = await Promise.all([
+    readStudioArtifact(rt.db, { ...address, artifactId: "timeline" }), readStudioArtifact(rt.db, { ...address, artifactId: "sound-edit" }),
+  ]);
+  const timeline = validateTimeline(bases.find((item) => item.artifactId === "timeline")?.content ?? currentTimeline?.content);
+  const sound = validateSoundEdit(bases.find((item) => item.artifactId === "sound-edit")?.content ?? currentSound?.content);
+  const model = timeline.valid && sound.valid ? cutModelOf(timeline.value, sound.value, facts, null, null, "audio") : null;
+  const decision = state.artifacts.get("edit-decision");
+  const notes = work.notesStageId === null ? [] : (await readStageNotes(rt.db, address, work.notesStageId)).filter((entry) => work.noteIds.includes(entry.note.id));
+  const payload = {
+    medium: "audio", fps: geometry.fps, sampleRate: audioPlan.sampleRate,
+    recordings: recordings.map((item) => {
+      const spoken = transcripts.find((entry) => entry.recordingId === item.recordingId);
+      return { recordingId: item.recordingId, order: item.order, file: item.file, frames: item.frames,
+        speakers: audioPlan.recordings.find((entry) => entry.id === item.recordingId)?.speakerIds ?? [],
+        words: spoken !== undefined && "text" in spoken ? spoken.text : null };
+    }),
+    relations: [...relations.values()],
+    suggested,
+    base: model === null ? null : { version: decision?.revision ?? 0, items: model.items.map(({ track, id, label, start, duration, source }) => ({ track, id, label, start, duration, source })) },
+    notes: notes.map(({ note }) => {
+      const pin = model === null ? null : editorialPin(model, note.anchor);
+      return { noteId: note.id, stageId: note.stageId, body: note.body, words: studioAnchorWords(note.anchor, { lineText: () => null }),
+        track: pin?.track ?? null, items: pin?.items.map((item) => item.id) ?? [], start: pin?.start ?? 0, duration: pin?.duration ?? model?.frames ?? 0 };
+    }),
+    rules: { recordingsWhole: "Every recording is in the cut once, in plan order, as a passage; its voice is placed at that passage.", overlap: "Voices overlap only across a J-cut or L-cut, for the overlap the hand-over states.", answers: "Answer only a note whose pin you changed." },
   };
   return { kind: "cut-sheet", value: JSON.parse(JSON.stringify(payload)) as Json };
 }

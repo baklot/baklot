@@ -197,6 +197,9 @@ export async function renderProgram(input: StudioProgramPlan, options: RenderOpt
         await mux("preview.mp4", shown, soundFile, bitrate, run, register);
         outputs.push({ name: "preview", file: "preview.mp4", mediaType: "video/mp4" });
       }
+    } else if (shown === null && plan.kind === "cut" && soundFile !== null) {
+      // A sound-only cut has no picture to carry its sound: the mixed WAV is the program.
+      outputs.push({ name: "program", file: soundFile, mediaType: "audio/wav" });
     } else if (shown !== null) {
       if (soundFile !== null) {
         await mux("program.mp4", shown, soundFile, bitrate, run, register);

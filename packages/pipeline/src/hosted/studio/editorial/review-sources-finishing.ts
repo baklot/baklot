@@ -13,7 +13,7 @@ import { cutModelOfVersion, type StudioCutModel } from "./cut-model.ts";
 import { editorialRenderFor } from "./renders.ts";
 import { cutReviewSource } from "./review-sources.ts";
 
-type Program = { readonly productionId: string; readonly digest: string; readonly audio?: string };
+type Program = { readonly productionId: string; readonly digest: string; readonly mediaType?: string; readonly audio?: string };
 
 export function gradeReviewSource(model: StudioCutModel, render: Program & { readonly asCut: string }, stageId: CreativeStation, version: number): StudioReviewSource {
   return { ...cutReviewSource(model, render, stageId, version), programs: [
@@ -53,10 +53,12 @@ export async function finishingReviewSource(rt: StudioRuntime, address: StudioAd
   const model = edit ? await cutModelOfVersion(rt.db, address, editVersion)
     : await colorReelModel(rt, address, (await readStudioProductionView(rt.db, address, rt.release ?? STUDIO_GATE_RELEASE)).state);
   if (!model) return null;
-  const output = record.outcome.outputs.find((item) => item.name === (stageId === "mix" ? "preview" : "program"));
-  if (!output || output.mediaType !== "video/mp4") return null;
-  const audio = stageId === "mix" ? record.outcome.outputs.find((item) => item.name === "audio" && item.mediaType === "audio/mp4") : null;
-  const program = { productionId: address.productionId, digest: output.digest, ...(audio ? { audio: audio.digest } : {}) };
+  // A sound-only mix has no preview video: its program is the mixed WAV itself.
+  const soundOnly = model.medium === "audio";
+  const output = record.outcome.outputs.find((item) => item.name === (stageId === "mix" && !soundOnly ? "preview" : "program"));
+  if (!output || output.mediaType !== (soundOnly ? "audio/wav" : "video/mp4")) return null;
+  const audio = stageId === "mix" && !soundOnly ? record.outcome.outputs.find((item) => item.name === "audio" && item.mediaType === "audio/mp4") : null;
+  const program = { productionId: address.productionId, digest: output.digest, mediaType: output.mediaType, ...(audio ? { audio: audio.digest } : {}) };
   if (stageId === "picture") {
     const cut = edit ? await editorialRenderFor(rt.db, address, "cut", editVersion) : await editorialRenderFor(rt.db, address, "picture", "reel");
     const original = cut?.outcome?.outputs.find((item) => item.name === "program" && item.mediaType === "video/mp4");

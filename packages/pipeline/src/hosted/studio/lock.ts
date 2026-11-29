@@ -22,6 +22,7 @@ import { StateConflict, type Json, type StateDatabase, type StateTransaction } f
 import { loadHistory } from "../state-history.ts";
 import {
  studioDigest,
+ studioFinalProgramArtifact,
  CUT_UNIT,
  DELIVER_UNIT,
  INTENT_UNIT,
@@ -304,13 +305,14 @@ export async function lockStudioProduce(db: StateDatabase, address: StudioAddres
  };
  const ids = units.map((unit) => unit.id);
  const accepted = options.finalAcceptance;
+ const finalArtifact = studioFinalProgramArtifact(view.state.medium);
  const guard = accepted === undefined ? undefined : async (tx: StateTransaction): Promise<void> => {
   const [calls, source, finished] = await Promise.all([
    readStageCallsHead(tx, address, "qc"),
    readStageSourceFence(tx, address, accepted.binding.source.series?.id ?? null),
-   tx.get<{ readonly revision: number; readonly digest: string }>(studioArtifactPointerPath(address.accountId, address.productionId, "finished-cut")),
+   tx.get<{ readonly revision: number; readonly digest: string }>(studioArtifactPointerPath(address.accountId, address.productionId, finalArtifact)),
   ]);
-  const ref = accepted.binding.binding.artifacts.find((item) => item.artifactId === "finished-cut");
+  const ref = accepted.binding.binding.artifacts.find((item) => item.artifactId === finalArtifact);
   if (studioDigest(calls) !== studioDigest(accepted.callsHead) || studioDigest(source) !== studioDigest(accepted.binding.source)
    || ref === undefined || finished?.revision !== ref.revision || finished.digest !== ref.digest) {
    throw new StateConflict("the final checks acceptance or its render moved");

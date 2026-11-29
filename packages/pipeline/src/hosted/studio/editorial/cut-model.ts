@@ -13,6 +13,7 @@ import { readStageAgentState } from "../agent-records.ts";
 import { studioProductionScope, type StudioRuntime } from "../contract.ts";
 import type { StudioAddress } from "../controller-core.ts";
 import { itemStarts } from "../edit-decision.ts";
+import { productionMedium } from "../commission-store.ts";
 import { readMediaFacts } from "./facts.ts";
 
 /** Speakers attached to authored voice lines, without re-resolving their timing. */
@@ -48,6 +49,8 @@ export interface StudioCutItem {
   readonly placement: SoundEdit["placements"][string] | null;
 }
 export interface StudioCutModel {
+  /** A sound-only cut has no picture track: its timeline items give the spans, and the sound edit places the voices. */
+  readonly medium: "picture" | "audio";
   readonly fps: number;
   readonly frames: number;
   readonly items: readonly StudioCutItem[];
@@ -64,10 +67,13 @@ export function cutModelOf(
   _facts: ReadonlyMap<string, StudioEditorialMediaFacts>,
   script: Script | null,
   plan: ProductionPlanV3 | null = null,
+  medium: "picture" | "audio" = "picture",
 ): StudioCutModel {
   const starts = itemStarts(timeline);
   const descriptions = new Map((plan?.shots ?? []).map((shot) => [shot.id, shot.subjectAction ?? shot.narrativePurpose]));
-  const picture: StudioCutItem[] = timeline.items.map((item) => {
+  const idOf = (item: Timeline["items"][number]): string => item.kind === "passage" ? item.passageId : item.shotId;
+  const spanOf = (item: Timeline["items"][number]): number => item.kind === "take" ? item.outFrame - item.inFrame : item.durationInFrames;
+  const picture: StudioCutItem[] = medium === "audio" ? [] : timeline.items.map((item) => {
     const id = item.kind === "passage" ? item.passageId : item.shotId;
     const inFrame = item.kind === "take" ? item.inFrame : 0;
     const outFrame = item.kind === "take" ? item.outFrame : item.durationInFrames;
@@ -78,7 +84,8 @@ export function cutModelOf(
     };
   });
   const last = picture[picture.length - 1];
-  const frames = last === undefined ? 0 : last.start + last.duration;
+  const frames = medium === "audio" ? timeline.items.reduce((end, item) => Math.max(end, starts.get(idOf(item))! + spanOf(item)), 0)
+    : last === undefined ? 0 : last.start + last.duration;
   const lines = new Map((script?.lines ?? []).map((line, index) => [line.id, { ...line, number: index + 1 }]));
   const counters = { score: 0, bed: 0, effect: 0 };
   const sound: StudioCutItem[] = [];
@@ -109,7 +116,7 @@ export function cutModelOf(
   const joins = timeline.transitions.map((join) => ({
     at: starts.get(join.to)!, from: join.from, to: join.to, method: join.method, frames: join.frames,
   }));
-  return { fps: timeline.fps, frames, items: [...picture, ...sound], joins, silences: soundEdit.intentionalSilences, timeline, soundEdit };
+  return { medium, fps: timeline.fps, frames, items: [...picture, ...sound], joins, silences: soundEdit.intentionalSilences, timeline, soundEdit };
 }
 
 /** Read the exact document revisions bound by an edit decision, never today's pointers. */
@@ -139,7 +146,7 @@ export async function cutModelOfVersion(db: StateDatabase, address: StudioAddres
     ...Object.values(sound.value.placements).map((placement) => placement.artifact.digest),
   ];
   const facts = await readMediaFacts(db, address, digests);
-  return cutModelOf(timeline.value, sound.value, facts, script?.valid ? script.value : null, plan.success ? plan.data : null);
+  return cutModelOf(timeline.value, sound.value, facts, script?.valid ? script.value : null, plan.success ? plan.data : null, await productionMedium(db, address));
 }
 
 /** A waiting candidate is read by its immutable content references, with untouched documents from the current cut. */
@@ -159,7 +166,7 @@ export async function cutModelOfCandidate(rt: StudioRuntime, address: StudioAddr
   const script = currentScript?.content == null ? null : validateScript(currentScript.content);
   const plan = productionPlanV3Schema.safeParse(currentPlan?.content);
   if (!timeline.valid || !sound.valid || script !== null && !script.valid) return null;
-  return cutModelOf(timeline.value, sound.value, new Map(), script?.valid ? script.value : null, plan.success ? plan.data : null);
+  return cutModelOf(timeline.value, sound.value, new Map(), script?.valid ? script.value : null, plan.success ? plan.data : null, await productionMedium(rt.db, address));
 }
 
 /** Assign overlapping audio items to stable, non-overlapping lanes without changing their spans. */

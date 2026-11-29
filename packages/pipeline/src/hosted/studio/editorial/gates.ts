@@ -32,7 +32,7 @@ export async function advanceCutGates(rt: StudioRuntime, address: StudioAddress,
     for (let attempt = 0; attempt < ATTEMPTS; attempt++) {
       await assertStudioWorkActive(rt.db, address, epoch);
       const view = await readStudioProductionView(rt.db, address, release);
-      const needed = gate === "cut_lock" ? ["edit-decision", "cut-proxy"] : ["program-mix", "finished-cut"];
+      const needed = gate === "cut_lock" ? ["edit-decision", "cut-proxy"] : view.state.medium === "audio" ? ["program-mix"] : ["program-mix", "finished-cut"];
       if (!needed.every((id) => studioArtifactCurrency(view.state, id).current)) break;
       const policy = view.state.policy.gates.find((entry) => entry.unitKind === "cut" && entry.gate === gate && entry.authorities.includes(authority));
       if (!policy) break;

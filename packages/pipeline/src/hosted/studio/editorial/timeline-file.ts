@@ -4,8 +4,8 @@ import type { StudioCutItem, StudioCutModel, StudioCutTrack } from "./cut-model.
 
 export interface ProgramTimelineMetadata {
   readonly productionId: string;
-  readonly width: number;
-  readonly height: number;
+  readonly width: number | null;
+  readonly height: number | null;
   readonly seed: string;
 }
 
@@ -66,6 +66,6 @@ export function programOtio(model: StudioCutModel, mediaTypes: ReadonlyMap<strin
     }
     lanes.forEach((lane, index) => tracks.push({ OTIO_SCHEMA: "Track.1", name: `${track.id} ${track.label}${index === 0 ? "" : ` ${index + 1}`}`, kind: "Audio", children: lane.children }));
   }
-  return { OTIO_SCHEMA: "Timeline.1", name: "The cut", metadata: { backlot: { schemaVersion: 1, ...meta, fps } },
+  return { OTIO_SCHEMA: "Timeline.1", name: "The cut", metadata: { backlot: { schemaVersion: 1, ...meta, width: meta.width ?? 0, height: meta.height ?? 0, fps } },
     global_start_time: createRationalTime(0, fps), tracks: { OTIO_SCHEMA: "Stack.1", children: tracks } };
 }

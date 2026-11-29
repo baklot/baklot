@@ -6,7 +6,7 @@ import { hostedActionPath, type Action } from "../../../../packages/pipeline/src
 import { validateProductionPlanAudioV1 } from "../../../../packages/core/src/production-plan-audio-v1.ts";
 import { readStudioArtifact, writeStudioArtifact } from "../../../../packages/pipeline/src/hosted/studio/artifact-store.ts";
 import { readStudioAnimaticEvidence } from "../../../../packages/pipeline/src/hosted/studio/animatic-record.ts";
-import { loadStudioBindingState, recompileStudioPlan } from "../../../../packages/pipeline/src/hosted/studio/controller.ts";
+import { readStudioProductionView, loadStudioBindingState, recompileStudioPlan } from "../../../../packages/pipeline/src/hosted/studio/controller.ts";
 import { loadStudioRun, outstandingStudioActions, readStudioHead } from "../../../../packages/pipeline/src/hosted/studio/controller-core.ts";
 import { advanceStudio } from "../../../../packages/pipeline/src/hosted/studio/loop.ts";
 import { advanceStudioMediaJob, readStudioMediaJob } from "../../../../packages/pipeline/src/hosted/studio/media-jobs.ts";
@@ -383,11 +383,11 @@ async function runAudio(stack: LaneStack): Promise<readonly string[]> {
     const wav = await proofWav();
     await page.goto(`${stack.local.origin}/studio/${encodeURIComponent(productionId)}/voice`, { waitUntil: "load" });
     await page.waitForSelector('main[data-screen="voice"][data-ready="true"]');
-    const input = page.locator('.stage-made input[type="file"]').first();
-    requireThat(await input.count() === 1, "Recording did not offer its upload input");
-    const put = async () => {
-      const answer = page.waitForResponse((response) => new URL(response.url()).pathname === `${root}/recordings/R01/files/sha256/${wav.hex}` && response.request().method() === "PUT");
-      await input.setInputFiles({ name: "recording.wav", mimeType: "audio/wav", buffer: Buffer.from(wav.bytes) });
+    const inputs = page.locator('.stage-made input[type="file"]');
+    requireThat(await inputs.count() === 2, "Recording did not offer one upload input per recording");
+    const put = async (recordingId = "R01", file = wav) => {
+      const answer = page.waitForResponse((response) => new URL(response.url()).pathname === `${root}/recordings/${recordingId}/files/sha256/${file.hex}` && response.request().method() === "PUT");
+      await inputs.nth(recordingId === "R01" ? 0 : 1).setInputFiles({ name: "recording.wav", mimeType: "audio/wav", buffer: Buffer.from(file.bytes) });
       const response = await answer;
       return { status: response.status(), body: await response.json() as { error?: string; line?: string } };
     };
@@ -422,8 +422,27 @@ async function runAudio(stack: LaneStack): Promise<readonly string[]> {
     const transcript = transcripts.find((item) => item.recordingId === "R01" && "text" in item);
     requireThat(transcript && "text" in transcript && transcript.text === "Hello, world!" && transcript.recording.digest === `sha256:${wav.hex}`, `fake speech transcript missing or mismatched: ${JSON.stringify(transcripts)}`);
     lines.push("transcript written for R01 by the fake speech tool: Hello, world!");
+    const wav2 = await proofWav(6, 523);
+    const second = await put("R02", wav2);
+    requireThat(second.status === 200, `recording R02 failed: ${JSON.stringify(second)}`);
+    for (let i = 0; i < 100 && !transcripts.some((item) => item.recordingId === "R02" && "text" in item); i++) {
+      await nudgeStudioWork(work, address, { budgetMs: 60_000 });
+      await Bun.sleep(100);
+      transcripts = await readStudioTranscripts(db, address);
+    }
+    requireThat(transcripts.some((item) => item.recordingId === "R02" && "text" in item), "the transcript for R02 is missing");
+    lines.push("recording R02 added; transcript written");
+    let technical: string | undefined;
+    for (let i = 0; i < 100 && technical !== "passed"; i++) {
+      await nudgeStudioWork(work, address, { budgetMs: 60_000 });
+      const produced = await readStudioProductionView(db, address, STUDIO_GATE_RELEASE);
+      technical = produced.evaluation?.graph.stations.flatMap((station) => station.units).find((unit) => unit.id === "audio")?.gates.find((gate) => gate.id === "technical")?.status;
+      if (technical !== "passed") await Bun.sleep(100);
+    }
+    requireThat(technical === "passed", `the audio unit's technical gate did not pass on the recordings: ${technical}`);
+    lines.push("audio unit: both recordings measured by the audio technical gate, which passed");
   }
-  lines.push("not proven: audio final lock needs the sound-only editorial timeline (finished-cut requires picture-treatment, plans.ts requires a renderable picture), owned by the cut lane");
+  lines.push("not proven over HTTP: the sound-only cut, Mix, Chapters & transcript, Final checks and the final lock. The engine is built and unit-proven (audio-cut.test.ts, program-render.test.ts); the lane tail that drives them through the stage calls is not written yet");
 
   await screenshotStages(stack, productionId, lines);
   const state = await loadStudioBindingState(db, address);

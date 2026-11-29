@@ -56,11 +56,11 @@ export async function seedAudioDocuments(db: StateDatabase, address: StudioAddre
 
 
 /** An actual local WAV, not an invented recording or a request to a voice provider. */
-export async function proofWav(): Promise<{ readonly bytes: Uint8Array; readonly hex: string }> {
+export async function proofWav(seconds = 6, hertz = 440): Promise<{ readonly bytes: Uint8Array; readonly hex: string }> {
   const dir = await mkdtemp(join(tmpdir(), "l-ij-audio-"));
   try {
     const file = join(dir, "recording.wav");
-    toneWav(file, 2, 440, -18);
+    toneWav(file, seconds, hertz, -18);
     const bytes = await readFile(file);
     return { bytes, hex: createHash("sha256").update(bytes).digest("hex") };
   } finally {

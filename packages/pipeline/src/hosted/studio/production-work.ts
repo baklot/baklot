@@ -695,6 +695,29 @@ async function stepAudioGate(ctx: Context, read: StudioProductionRead): Promise<
   return true;
 }
 
+/**
+ * A sound-only production has no takes: its audio unit's checks run once every planned recording is in, on the recordings
+ * themselves. Each recording added moves the checks' binding, so they wait for the whole set rather than running for each.
+ */
+async function stepRecordingGate(ctx: Context, read: StudioProductionRead): Promise<boolean> {
+  const state = read.view.state;
+  if (state.medium !== "audio" || !state.audioPlan?.ok) return false;
+  const held = new Set([...state.artifacts.keys()].filter((id) => /^recording\/[^/]+\/[1-9][0-9]*$/.test(id)).map((id) => id.split("/")[1]!));
+  if (!state.audioPlan.plan.recordings.every((recording) => held.has(recording.id))) return false;
+  if (!missingFreeGroup(read, AUDIO_UNIT.id, "technical")) return false;
+  try {
+    await enqueueStudioGateAction(ctx.rt.db, ctx.address, { unit: AUDIO_UNIT, gate: "technical", authority: "instrument", cost: "free" }, leaseOptions(ctx));
+  } catch (error) {
+    const replan = error instanceof StateConflict && /re-plan required/.test(error.message);
+    if (!(error instanceof StudioControllerRefused) && !replan) throw error;
+    hold(ctx, AUDIO_UNIT.id, "binding_unavailable", error.message);
+    return false;
+  }
+  ctx.result.opened.push(`gate:${AUDIO_UNIT.id}/technical`);
+  await runGates(ctx);
+  return true;
+}
+
 async function advanceOnce(ctx: Context, read: StudioProductionRead): Promise<"progressed" | "action" | "idle"> {
   if (await stepLock(ctx, read)) return "progressed";
   if (await stepOutcomes(ctx, read)) return "progressed";
@@ -833,7 +856,10 @@ export async function advanceStudioProduction(rt: StudioRuntime, address: Studio
     const read = await readStudioProductionRead(rt, address, ctx.reads);
     if (read.view.head === null || read.view.run === null || read.view.evaluation === null) break;
     if (read.plan === null) {
-      if (read.view.state.medium === "audio" && read.view.state.audioPlan?.ok) await stepLock(ctx, read);
+      if (read.view.state.medium === "audio" && read.view.state.audioPlan?.ok) {
+        if (await stepLock(ctx, read)) continue;
+        await stepRecordingGate(ctx, read);
+      }
       break;
     }
     if (await advanceOnce(ctx, read) !== "progressed") break;

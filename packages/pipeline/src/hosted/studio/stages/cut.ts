@@ -33,8 +33,8 @@ export async function editorialReviewSource(rt: StudioRuntime, address: StudioAd
     : await editorialRenderFor(rt.db, address, "cut", version);
   const program = render?.state === "finished" ? render.outcome?.outputs.find((output) => output.name === "program") : null;
   if (!program) return null;
-  const audio = stageId === "sound-edit" ? render?.outcome?.outputs.find((output) => output.name === "audio" && output.mediaType === "audio/mp4") : null;
-  return cutReviewSource(model, { productionId: address.productionId, digest: program.digest, ...(audio ? { audio: audio.digest } : {}) }, stageId, version);
+  const audio = stageId === "sound-edit" && model.medium === "picture" ? render?.outcome?.outputs.find((output) => output.name === "audio" && output.mediaType === "audio/mp4") : null;
+  return cutReviewSource(model, { productionId: address.productionId, digest: program.digest, mediaType: program.mediaType, ...(audio ? { audio: audio.digest } : {}) }, stageId, version);
 }
 
 export async function editorialMade(ctx: StudioStageContext): Promise<StudioStageMade> {

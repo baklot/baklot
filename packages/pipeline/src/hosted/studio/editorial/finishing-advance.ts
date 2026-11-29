@@ -11,7 +11,8 @@ import { StateConflict } from "../../production-state.ts";
 import { loadJsonValue } from "../../state-values.ts";
 import { readStudioArtifact } from "../artifact-store.ts";
 import { readStageAgentState } from "../agent-records.ts";
-import { studioArtifactPointerPath, studioDigest, studioProductionScope, type StudioArtifactSnapshot, type StudioRuntime } from "../contract.ts";
+import { studioArtifactPointerPath, studioDigest, studioFinalProgramArtifact, studioProductionScope, type StudioArtifactSnapshot, type StudioRuntime } from "../contract.ts";
+import { productionMedium } from "../commission-store.ts";
 import { readStudioProductionView } from "../controller.ts";
 import { StudioControllerRefused, type StudioAddress } from "../controller-core.ts";
 import { graphStateOf } from "../evaluation.ts";
@@ -29,6 +30,7 @@ import { writeStudioCaptions } from "./captions.ts";
 import { cutModelOfVersion, type StudioCutModel } from "./cut-model.ts";
 import { readMediaFacts } from "./facts.ts";
 import { canMakeFinal, colorReelModel, editorialStageScope, finishingLock, finishingStatusPath } from "./finishing-candidates.ts";
+import { editorialPlanFacts } from "./timing.ts";
 import { cutPlan, pausesPlan, reelPlan } from "./plans.ts";
 import { FinishingPlanRefused, finishedPlan, gradedPlan, mixPlan, titledPlan } from "./plans-finishing.ts";
 import { finishingReviewSource } from "./review-sources-finishing.ts";
@@ -82,6 +84,7 @@ export async function advanceFinalLock(rt: StudioRuntime, address: StudioAddress
     return;
   }
   const recorded = await readStageCalls(rt.db, address, "qc", calls);
+  const medium = await productionMedium(rt.db, address);
   if (options.expectedCallId !== undefined) {
     const original = recorded.find((call) => call.id === options.expectedCallId);
     if (!original) throw new StateConflict("the reviewed final checks call is missing");
@@ -91,7 +94,7 @@ export async function advanceFinalLock(rt: StudioRuntime, address: StudioAddress
       return;
     }
     // The accepted render and its edit input are immutable; a newer revision proves supersession even when @locked is unavailable.
-    const finished = original.binding.artifacts.find((item) => item.artifactId === "finished-cut");
+    const finished = original.binding.artifacts.find((item) => item.artifactId === studioFinalProgramArtifact(medium));
     if (!finished) throw new StudioProductionWaiting();
     const reviewed = await readStudioArtifact(rt.db, { ...address, artifactId: finished.artifactId, revision: finished.revision });
     if (!reviewed || reviewed.revision.digest !== finished.digest) throw new StateConflict("the reviewed finished cut is unavailable");
@@ -162,7 +165,9 @@ export async function advanceFinishing(rt: StudioRuntime, address: StudioAddress
   const reqRt = { ...rt, media: rt.media, editorial: rt.editorial };
   const { view, decision: locked } = await finishingLock(rt, address);
   const state = view.state;
-  if (!state.plan.ok) return { renders };
+  const geometry = editorialPlanFacts(state);
+  if (geometry === null) return { renders };
+  const soundOnly = geometry.medium === "audio";
   const registry = loadStudioStageRegistry();
   const scope = await editorialStageScope(rt, address, state);
   const applicable = (id: CreativeStation) => studioStageNotApplicable(registry, id, scope) === null;
@@ -174,6 +179,7 @@ export async function advanceFinishing(rt: StudioRuntime, address: StudioAddress
     if (!model) return { renders };
     const sources = await sourceInputs(rt, address, model);
     if (!sources) return { renders };
+    if (!state.plan.ok) return { renders };
     const plan = state.plan.plan;
     const reel = reelPlan({ model, width: plan.resolution.width, height: plan.resolution.height, inputs: sources.inputs, duckRampFrames: model.soundEdit.duckRampFrames });
     const picture = state.artifacts.get("picture-treatment");
@@ -202,8 +208,7 @@ export async function advanceFinishing(rt: StudioRuntime, address: StudioAddress
     const live = state.artifacts.get(item.artifactId);
     if (!live || live.revision !== item.revision || live.digest !== item.digest) return { renders };
   }
-  const plan = state.plan.plan;
-  const base = cutPlan({ model, width: plan.resolution.width, height: plan.resolution.height, inputs: sources.inputs, duckRampFrames: model.soundEdit.duckRampFrames });
+  const base = cutPlan({ model, width: geometry.width, height: geometry.height, inputs: sources.inputs, duckRampFrames: model.soundEdit.duckRampFrames });
   const picture = state.artifacts.get("picture-treatment"), mix = state.artifacts.get("mix"), titles = state.artifacts.get("titles");
   const currentGrade = validatePictureTreatment(picture?.content), currentMix = validateMix(mix?.content), currentTitles = validateTitles(titles?.content);
   const stageWanted = (id: CreativeStation) => applicable(id) && (options.stageId === undefined || options.stageId === id);
@@ -223,7 +228,10 @@ export async function advanceFinishing(rt: StudioRuntime, address: StudioAddress
     if (candidate && grade.valid) await request("picture", gradedPlan(base, grade.value), { version: null, candidateId: candidate.id }, [decision], null, null, [candidate.ref]);
   }
   if (!locked) return { renders };
-  if (stageWanted("titles-captions")) {
+  if (stageWanted("titles-captions") && soundOnly) {
+    // A recording's captions come from its transcript, so there are no pauses to measure first.
+    await writeStudioCaptions(rt.db, address, { expectedEpoch: epoch, ...(rt.release ? { release: rt.release } : {}), ...(rt.clock ? { clock: rt.clock } : {}) });
+  } else if (stageWanted("titles-captions")) {
     const voices = model.items.filter((item) => item.track === "A1" && item.source !== null);
     const facts = await readMediaFacts(rt.db, address, voices.map((item) => item.source!.digest));
     const waiting = new Set(voices.filter((item) => facts.get(item.source!.digest)?.silences == null).map((item) => item.source!.digest));
@@ -251,7 +259,8 @@ export async function advanceFinishing(rt: StudioRuntime, address: StudioAddress
     const value = validateMix(candidate?.content);
     if (candidate && value.valid) await renderMix(value.value, { version: null, candidateId: candidate.id }, [candidate.ref]);
   }
-  if (stageWanted("titles-captions")) {
+  // A sound-only production has no picture to put title cards on: its chapters are a document, never a render.
+  if (stageWanted("titles-captions") && !soundOnly) {
     const renderTitles = async (value: Titles, subject: { readonly version: number | null; readonly candidateId: string | null }, proposed: readonly ArtifactRef[] = []) => {
       await request("titles-captions", titledPlan(base, value, gradeAccepted || null), subject, [decision, ...(subject.version !== null && titles ? [titles] : []), ...(gradeAccepted && picture ? [picture] : [])], null, null, proposed);
     };
@@ -260,7 +269,8 @@ export async function advanceFinishing(rt: StudioRuntime, address: StudioAddress
     const value = validateTitles(candidate?.content);
     if (candidate && value.valid) await renderTitles(value.value, { version: null, candidateId: candidate.id }, [candidate.ref]);
   }
-  if (stageWanted("qc") && (await canMakeFinal(rt, address, { ignoreRenderFailure: true })).ok && currentGrade.valid && picture && currentMix.valid && mix && currentTitles.valid && titles) {
+  // A sound-only production finishes at its program mix: there is no finished render to make.
+  if (stageWanted("qc") && !soundOnly && (await canMakeFinal(rt, address, { ignoreRenderFailure: true })).ok && currentGrade.valid && picture && currentMix.valid && mix && currentTitles.valid && titles) {
     const programMix = state.artifacts.get("program-mix");
     const currentFinished = state.artifacts.get("finished-cut");
     if (programMix && studioArtifactCurrency(graphStateOf(state), "program-mix").current && (!currentFinished || !studioArtifactCurrency(graphStateOf(state), "finished-cut").current)) {
@@ -268,7 +278,7 @@ export async function advanceFinishing(rt: StudioRuntime, address: StudioAddress
       const binding = studioArtifactInputDigest(graphStateOf(state), "finished-cut");
       if (stored && binding.ok) {
         const types = new Map(sources.inputs.map((item) => [item.digest, item.mediaType]));
-        const text = serializeOtio(programOtio(model, types, { productionId: address.productionId, width: plan.resolution.width, height: plan.resolution.height, seed: studioDigest(model.timeline) }));
+        const text = serializeOtio(programOtio(model, types, { productionId: address.productionId, width: geometry.width, height: geometry.height, seed: studioDigest(model.timeline) }));
         const owner = { ...address, unitId: "cut", operation: `timeline-${studioDigest(model.timeline).slice(7, 39)}` };
         const timeline = await withArtifactScope({ untilMs: Date.now() + rt.leaseMs }, () => rt.media!.store.put(owner, new TextEncoder().encode(text), "application/json", async (tx) => { await assertStudioWorkActive(tx, address, epoch); }, undefined, epoch));
         const output = finishedPlan(base, currentTitles.value, currentGrade.value,

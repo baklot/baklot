@@ -26,6 +26,27 @@ function measured(outcome: StudioProgramOutcome, id: string, key: string): numbe
 }
 
 describe("editorial renderer", () => {
+  test("a sound-only cut has no picture: its program is the mixed WAV, at the plan's frames, with the second voice overlapping the first", async () => {
+    const dir = jobDirectory(), one = join(dir, "one.wav"), two = join(dir, "two.wav");
+    toneWav(one, 2, 440, -18);
+    toneWav(two, 2, 660, -18);
+    const inputs = [stage(dir, one, "audio/wav"), stage(dir, two, "audio/wav")];
+    const placement = (id: string, input: string, startFrame: number) => ({ id, kind: "voice" as const, input, sourceInFrame: 0, startFrame,
+      durationInFrames: 2 * FPS, volume: 1, duckTo: 1, fadeInFrames: 0, fadeOutFrames: 0 });
+    // The second recording starts a half second before the first ends: 3.5 seconds of program.
+    const cut = plan({ frames: 3.5 * FPS, width: null, height: null,
+      sound: { placements: [placement("R01", inputs[0]!.digest, 0), placement("R02", inputs[1]!.digest, 1.5 * FPS)], silences: [], duckRampFrames: 1, stems: null, loudness: null },
+      measure: { ...NO_MEASURE, loudness: true }, inputs });
+    const result = await renderProgram(cut, { directory: dir, fonts: FONTS, run: runner, ffmpegVersion });
+    expect(result.outcome.detail).toBe("");
+    expect(result.outcome.status).toBe("ok");
+    const program = result.files.find((file) => file.name === "program");
+    expect(program?.mediaType).toBe("audio/wav");
+    expect(result.outcome.facts).toMatchObject({ frames: 3.5 * FPS, width: null, height: null, videoCodec: null });
+    expect(result.files.some((file) => file.mediaType === "video/mp4")).toBe(false);
+    expect(result.outcome.measurements.some((entry) => entry.id === "loudness")).toBe(true);
+  }, 120_000);
+
   test("a cut carries a decodable audio-only copy of its mixed program", async () => {
     const dir = jobDirectory(), picture = join(dir, "picture.mp4"), voice = join(dir, "voice.wav");
     flatTake(picture, 1, 90);

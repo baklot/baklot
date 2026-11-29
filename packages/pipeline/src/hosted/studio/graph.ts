@@ -371,6 +371,8 @@ function lockedEditRevision(state: StudioBindingState, _parsed: StudioSelector, 
  * plan does not compile or its lines do not read.
  */
 function voiceLines(state: StudioBindingState, _parsed: StudioSelector, _params: Params, text: string): Outcome {
+ // A sound-only production voices nothing itself: every voice in it is a recording, which the recording plan binds.
+ if (studioProductionMedium(state) === "audio") return { selector: text, entries: [] };
  if (!state.plan.ok) return unavailable(planUnavailable(state.plan.failures));
  try {
   return { selector: text, entries: sortEntries(studioProductionVoiceReads(state.plan.plan).map((read) => ({ id: read.id, digest: studioDigest(read) }))) };
