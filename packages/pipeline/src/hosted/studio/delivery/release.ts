@@ -69,7 +69,7 @@ export async function readStudioReleaseState(db: StateDatabase, address: StudioA
  return db.transaction(async (tx) => {
   const stored = await tx.get<unknown>(studioSharedFreezePath(address));
   if (stored === null) return { state: "none" };
-  const freeze = await currentStudioSharedFreezeFrom(tx, address, stored);
+  const freeze = await currentStudioSharedFreezeFrom(tx, address, stored, { agreement: true });
   if (freeze === null) {
    const checked = validateSharedFreeze(stored);
    if (!checked.valid) throw new StateValueIntegrityError("invalid shared freeze");

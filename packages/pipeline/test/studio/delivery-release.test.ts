@@ -14,11 +14,13 @@ import { loadStudioLayers } from "../../src/hosted/studio/effective.ts";
 import { readStudioLayerArtifact, sharedLayerTypes, studioLayerArtifactIndexPath, writeStudioLayerArtifacts } from "../../src/hosted/studio/scope-store.ts";
 import { MemoryStateDatabase } from "../../src/hosted/memory-state.ts";
 import { studioSharedFreezePath } from "../../src/hosted/studio/shared-freeze-path.ts";
-import { currentStudioSharedFreezeFrom, readCurrentStudioSharedFreeze } from "../../src/hosted/studio/shared-freeze.ts";
+import { currentStudioSharedFreezeFrom, readCurrentStudioSharedFreeze, type StudioSharedFreeze } from "../../src/hosted/studio/shared-freeze.ts";
 import { studioStageCallPath, studioStageCallsHeadPath, studioStageNotePath, studioStageNotesHeadPath } from "../../src/hosted/studio/stage-calls.ts";
-import { readStudioRelease } from "../../src/hosted/studio/delivery/release.ts";
+import { readStudioRelease, readStudioReleaseState } from "../../src/hosted/studio/delivery/release.ts";
 import { ensureStudioSpeakerVoiceUse } from "../../src/hosted/studio/production-rights.ts";
 import { recordStudioRights, studioRightsHistoryPath, studioRightsPath } from "../../src/hosted/studio/rights-ledger.ts";
+import { studioArtifactPointerPath, type StudioArtifactIndex } from "../../src/hosted/studio/contract.ts";
+import { stage as destinationsStage } from "../../src/hosted/studio/stages/destinations.ts";
 import { CUT_UNIT, studioArtifactIndexPath } from "../../src/hosted/studio/contract.ts";
 import { ACCOUNT, person, runGate, type Seeded } from "./fixtures/produce-flow.ts";
 import { passkeyResponse } from "./fixtures/greenlight-passkey.ts";
@@ -438,29 +440,54 @@ describe("release authority against a ready production", () => {
   expect(destinations.delivery?.release.current).toBe(false);
  }, 240_000);
 
- test("a master specification revision committed between the freeze's index read and its next read is a changed view, never an integrity error", async () => {
+ test("a master specification revision committed after the freeze's index read is read as the index it observed, never an integrity error", async () => {
   const { db, rt } = fresh();
   await record(rt, await prepare(rt));
   const stored = await db.get<unknown>(studioSharedFreezePath(ADDRESS));
   expect(stored).not.toBeNull();
   const specIndex = studioArtifactIndexPath(ACCOUNT, ADDRESS.productionId, "master-spec");
-  let revised = false;
+  const revisionsOf = (index: StudioArtifactIndex | null) => Object.values(index?.entries ?? {}).map((entry) => entry.revision);
+  const revisionsBefore = revisionsOf(await db.get<StudioArtifactIndex>(specIndex));
+  let observed: number[] | null = null;
   // A plain database, as the commit-fence readers and the round openers pass: each get is its own read, so a commit can land between two of them.
   const plain = {
    get: async <T,>(path: string): Promise<T | null> => {
     const value = await db.get<T>(path);
-    if (path === specIndex && !revised) {
-     revised = true;
+    if (path === specIndex && observed === null) {
+     observed = revisionsOf(await db.get<StudioArtifactIndex>(path));
      await reviseDeliveryMasterSpec({ ...world, db, release }, "16x9", (content) => ({ ...(content as Record<string, Json>), captionFormat: "none" }));
     }
     return value;
    },
   };
   const during = await currentStudioSharedFreezeFrom(plain, ADDRESS, stored);
-  expect(revised).toBe(true);
-  // The read answered from what it saw (the index it read), and a read taken after the commit agrees the release is void.
-  expect(during === null || during.decisionId !== undefined).toBe(true);
+  // The index-only read observed exactly the revisions that were approved, and answers from them: that is the freeze as it was, with no error.
+  expect(observed).toEqual(revisionsBefore);
+  expect(during).toEqual(stored as StudioSharedFreeze);
+  // A read taken after the commit, inside one snapshot, agrees the release is void.
   expect(await readCurrentStudioSharedFreeze(db, ADDRESS)).toBeNull();
+  expect(await readStudioRelease(db, ADDRESS)).toBeNull();
+ }, 240_000);
+
+ test("a persisted index and pointer disagreement fails closed in the release read, the freeze read and Destinations", async () => {
+  const { db, rt } = fresh();
+  await record(rt, await prepare(rt));
+  expect(await readStudioRelease(db, ADDRESS)).not.toBeNull();
+  const pointerPath = studioArtifactPointerPath(ACCOUNT, ADDRESS.productionId, "delivery-manifest");
+  const pointer = (await db.get<Record<string, unknown>>(pointerPath))!;
+  // The index still holds the approved revision; the pointer names another valid revision.
+  await db.transaction(async (tx) => tx.set(pointerPath, { ...pointer, revision: Number(pointer.revision) + 1, digest: studioDigest("a-different-manifest") }));
+  expect(await readStudioRelease(db, ADDRESS)).toBeNull();
+  expect(await readCurrentStudioSharedFreeze(db, ADDRESS)).toBeNull();
+  expect((await readStudioReleaseState(db, ADDRESS)).state).toBe("voided");
+  // The Destinations stage's own read (stages/destinations.ts details) takes the release from the same transaction read; nothing from the pointer's revision is listed.
+  // Only the fields that read uses are supplied; the rest of the context is not read by it.
+  const context = { rt, address: ADDRESS, person: owner, reads: { release, agentGrants: [] }, timeZone: "UTC" } as unknown as Parameters<NonNullable<typeof destinationsStage.details>>[0];
+  const details = await destinationsStage.details!(context);
+  expect(details.delivery?.release.current).toBe(false);
+  expect(details.delivery?.files).toEqual([]);
+  // The full projection refuses outright on the same persisted disagreement: it shows nothing.
+  await expect(studioStageView(rt, ADDRESS, owner, "destinations", options())).rejects.toThrow("out of step");
  }, 240_000);
 
  for (const input of ["finished-cut", "program-mix", "captions", "script", "deliverables", "edit-decision"] as const) {
