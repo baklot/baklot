@@ -126,16 +126,31 @@ function stageView(id: DelivStage, released: boolean): StudioStageView {
   }
 }
 
-const state = { released: false, timelineReads: [] as string[], timelineFails: false };
+const state = { released: false, timelineReads: [] as string[], timelineFails: false, failed: false, member: false, againRequests: [] as unknown[], againError: "" };
 
 function stub(): StudioRouteModule {
   return [
-    { method: "GET", path: "/auth/session", handle: (ctx: StudioContext) => ctx.json(200, { accountId: "acct_deliv", email: "owner@example.test", standing: "owner", fresh: true, csrfToken: "csrf-deliv" }) },
+    { method: "GET", path: "/auth/session", handle: (ctx: StudioContext) => ctx.json(200, { accountId: "acct_deliv", email: "owner@example.test", standing: state.member ? "member" : "owner", fresh: true, csrfToken: "csrf-deliv" }) },
     { method: "GET", path: "/api/studio/productions/:id", handle: (ctx: StudioContext) => ctx.json(200, frameView()) },
     { method: "GET", path: "/api/studio/productions/:id/stages/:stageId", handle: (ctx: StudioContext) => {
       const id = ctx.params["stageId"] ?? "";
       if (!STAGES.some((stage) => stage.id === id)) return ctx.json(404, { error: "not_found" });
-      ctx.json(200, stageView(id as DelivStage, state.released));
+      const view = stageView(id as DelivStage, state.released);
+      const retry = state.failed && (id === "master-spec" || id === "package") ? {
+        release: { line: "", current: false }, files: [], links: [], owner: true, timeline: null,
+        again: { kind: id === "master-spec" ? "masters" : "package", line: id === "master-spec" ? "The master could not be made. The studio could not store a file." : "The handoff could not be made." },
+        exportable: false, note: null,
+      } : null;
+      ctx.json(200, { ...view, viewer: state.member ? { kind: "member", role: "approver" } : view.viewer,
+        ...(retry === null ? {} : { delivery: retry }),
+        ...(state.failed && id === "package" ? { made: { kind: "nothing", text: "Nothing was made." } } : {}),
+      });
+    } },
+    { method: "POST", path: "/api/studio/productions/:id/delivery/again", handle: (ctx: StudioContext) => {
+      state.againRequests.push(ctx.readJson());
+      if (state.againError !== "") return ctx.json(409, { error: state.againError });
+      state.failed = false;
+      ctx.json(200, { workId: "dw_test" });
     } },
     { method: "GET", path: "/api/studio/productions/:id/delivery/timeline/:revision", handle: (ctx: StudioContext) => {
       state.timelineReads.push(ctx.params["revision"] ?? "");
@@ -253,6 +268,41 @@ describe("the delivery stages' client modules", () => {
     await page.keyboard.press("Escape");
     await page.waitForFunction(() => document.querySelector("dialog")?.open === false);
     state.timelineFails = false;
+  }, TIMEOUT_MS);
+
+  test("Make again reaches delivery for an owner and is absent for a member", async () => {
+    const page = session.page;
+    state.failed = true;
+    state.member = false;
+    state.againRequests = [];
+    await open(page, "master-spec");
+    const button = page.locator("button.lit[data-action='delivery-again']");
+    expect(await button.count()).toBe(1);
+    expect(await button.textContent()).toBe("Make again");
+    state.againError = "view_changed";
+    await button.click();
+    await page.waitForSelector("[role='alert']:not([hidden])");
+    expect(await mainText(page)).toContain("This stage changed while you were reading it.");
+    state.againError = "";
+    await button.click();
+    await page.waitForFunction(() => document.querySelector("button[data-action='delivery-again']") === null);
+    expect(state.againRequests).toEqual([
+      { stageId: "master-spec", viewDigest: "sha256:view" },
+      { stageId: "master-spec", viewDigest: "sha256:view" },
+    ]);
+    state.failed = true;
+    await open(page, "package");
+    expect(await page.locator("button.lit[data-action='delivery-again']").count()).toBe(1);
+    state.member = true;
+    await open(page, "master-spec");
+    expect(await page.locator("button[data-action='delivery-again']").count()).toBe(0);
+    state.failed = false;
+    await open(page, "package");
+    await page.click("button[data-action='open-timeline']");
+    await page.waitForSelector("dialog[open] pre.otio-file");
+    expect(await page.locator("dialog").textContent()).toContain("Notes are left out of this copy.");
+    await page.keyboard.press("Escape");
+    state.member = false;
   }, TIMEOUT_MS);
 
   test("at every viewport the four stages measure clean", async () => {

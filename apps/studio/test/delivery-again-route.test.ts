@@ -1,0 +1,135 @@
+import { expect, test } from "bun:test";
+import { deliveryWorkId, type DeliveryWorkHead } from "../../../packages/core/src/studio/delivery-work.ts";
+import { hostedProductionPath } from "../../../packages/pipeline/src/hosted/production-state.ts";
+import { readStudioArtifact } from "../../../packages/pipeline/src/hosted/studio/artifact-store.ts";
+import { studioDigest } from "../../../packages/pipeline/src/hosted/studio/contract.ts";
+import { advanceStudioDeliveryWork, readLatestStudioDeliveryWork, runStudioDeliveryWork, StudioDeliveryFailure } from "../../../packages/pipeline/src/hosted/studio/delivery/work.ts";
+import { writeImportedProduction, type ImportedProductionInput } from "../../../packages/pipeline/src/hosted/studio/imported.ts";
+import { studioInviteeIndexPath } from "../../../packages/pipeline/src/hosted/studio/invitations.ts";
+import { STUDIO_RESUME_HOLD_FORMAT, studioResumeHoldPath } from "../../../packages/pipeline/src/hosted/studio/resume-hold.ts";
+import { ACCOUNT, ADDRESS, clock, person } from "../../../packages/pipeline/test/studio/fixtures/produce-flow.ts";
+import { acceptDeliveryFixtureStage, seedDeliveryCut, writeDeliveryFixturePrograms, writeDeliveryFixtureSpecifications } from "../proof/fixtures/delivery-production.ts";
+import { studioRuntimeOf } from "../server/app.ts";
+import { localStudioMediaRuntime } from "../server/media-runtime.ts";
+import { studioDeliveryRoutes } from "../server/routes/delivery.ts";
+import { stageRoutes } from "../server/routes/stages.ts";
+import { signIn, withServer, type SignedIn } from "./agent-support.ts";
+import { loopbackRequest, testDeps } from "./support.ts";
+
+const ORIGIN = "http://localhost:4317";
+const importedState: ImportedProductionInput["state"] = {
+  hostedAdmission: "imported-v1", stateFormat: "imported-state-v1",
+  import: { source: { kind: "repository", path: "fixture/again", revision: "a".repeat(40) }, sourceDigest: `sha256:${"e".repeat(64)}`,
+    importedAt: "2026-11-14T10:00:00.000Z", importedBy: { kind: "system", component: "import" }, importId: "imp-again", costMicros: 0, costs: [] },
+  form: "film", story: "scripted fiction", medium: "picture", recordedAs: "A pilot",
+};
+
+test("Make again is owner-only, view-bound and idempotent on failed masters", async () => {
+  const world = await seedDeliveryCut();
+  const deps = testDeps({ db: world.db, clock: { now: clock } });
+  const media = localStudioMediaRuntime(deps);
+  const launches: string[] = [];
+  try {
+    for (const stage of ["picture", "mix", "titles-captions"] as const) await acceptDeliveryFixtureStage(world, stage);
+    await writeDeliveryFixturePrograms(world, { deps: { media } } as never);
+    await writeDeliveryFixtureSpecifications(world);
+    await acceptDeliveryFixtureStage(world, "master-spec");
+    const rt = { ...studioRuntimeOf(deps), release: world.release, media,
+      delivery: { tool: null, signer: null, jobs: { start: async (input: { workId: string }) => { launches.push(input.workId); return true; } } } };
+    const [failedId] = await advanceStudioDeliveryWork(rt, ADDRESS, { kind: "state", cause: "fixture" });
+    if (!failedId) throw new Error("fixture did not queue masters");
+    const failed = await runStudioDeliveryWork(rt, ADDRESS, failedId, { runner: "test", execute: {
+      masters: async () => { throw new StudioDeliveryFailure("store_failed", "private engine detail"); },
+      package: async () => { throw new Error("unexpected package"); },
+    } });
+    expect(failed.state).toBe("failed");
+    const owner = await signIn(deps, ACCOUNT);
+    const member = await signIn(deps, "acct_again_member");
+    const other = await signIn(deps, "acct_again_other");
+    await world.db.transaction(async (tx) => tx.set(studioInviteeIndexPath("acct_again_member@example.test"), { format: "studio-invitee-v1", entries: [] }));
+    const imported = await writeImportedProduction(world.db, { owner: person(ACCOUNT), title: "Imported", state: importedState, records: [{ name: "Brief", sha256: "a".repeat(64), views: [{ stageId: "brief", blocks: [] }], kind: "document", source: "brief.json", recordedAt: "2026-10-02T09:00:00.000Z", mediaType: "application/json", bytes: null, size: 1, content: { text: "Brief" }, durationSeconds: null, summary: "Brief", acceptance: null, checks: [], costMicros: 0 }], media: null }, { clock, dryRun: false });
+    await withServer(deps, [studioDeliveryRoutes(rt), stageRoutes(rt)], async (port) => {
+      const base = `/api/studio/productions/${ADDRESS.productionId}`;
+      const send = (session: SignedIn, body: unknown, id = ADDRESS.productionId, extra: Record<string, string> = {}) => {
+        const bytes = Buffer.from(JSON.stringify(body));
+        return loopbackRequest(port, { method: "POST", path: `/api/studio/productions/${id}/delivery/again`, body: bytes,
+          headers: { origin: ORIGIN, cookie: session.cookie, "x-csrf-token": session.csrf, "content-type": "application/json", ...extra } });
+      };
+      const stage = async () => {
+        const response = await loopbackRequest(port, { method: "GET", path: `${base}/stages/master-spec?tz=UTC`, headers: { cookie: owner.cookie } });
+        expect(response.status).toBe(200);
+        return JSON.parse(response.body);
+      };
+      const view = await stage();
+      expect(view.delivery.again.kind).toBe("masters");
+      expect(JSON.stringify(view.made)).toContain("The master could not be made. The studio could not store a file.");
+      const body = { stageId: "master-spec", viewDigest: view.viewDigest, tz: "UTC" };
+      const answer = async (session: SignedIn, data: unknown, id?: string, extra?: Record<string, string>) => {
+        const reply = await send(session, data, id, extra);
+        return [reply.status, JSON.parse(reply.body).error] as const;
+      };
+      expect(await answer(member, body)).toEqual([403, "not_an_owner"]);
+      expect(await answer(other, body)).toEqual([404, "not_found"]);
+      expect(await answer(owner, body, imported.productionId)).toEqual([404, "not_found"]);
+      expect(await answer(owner, body, "not_a_production")).toEqual([404, "not_found"]);
+      expect(await answer(owner, body, undefined, { authorization: "Bearer fake" })).toEqual([401, "bearer_refused"]);
+      expect(await answer(owner, { ...body, extra: true })).toEqual([400, "invalid_body"]);
+      expect(await answer(owner, { ...body, stageId: "archive" })).toEqual([400, "invalid_body"]);
+      expect(await answer(owner, { ...body, viewDigest: "stale-view" })).toEqual([409, "view_changed"]);
+      const path = `${hostedProductionPath(ADDRESS.accountId, ADDRESS.productionId)}/deliveryWork/head/records/${failedId}`;
+      await world.db.transaction(async (tx) => tx.set(path, { ...failed, state: "finished", failure: null, outputs: { kind: "masters", masters: [] }, finishedAt: new Date(clock()).toISOString() }));
+      expect(await answer(owner, body)).toEqual([409, "nothing_to_make_again"]);
+      await world.db.transaction(async (tx) => tx.set(path, failed));
+      const hold = { format: STUDIO_RESUME_HOLD_FORMAT, holdId: "03f16684-cb07-4897-82d8-0dbba29f369c", archivedAt: new Date(clock()).toISOString(), archivedBy: person(ACCOUNT), source: { kind: "pause_act", id: "pause" }, state: "held" };
+      await world.db.transaction(async (tx) => tx.set(studioResumeHoldPath(ADDRESS), hold));
+      expect(await answer(owner, body)).toEqual([409, "production_paused"]);
+      await world.db.transaction(async (tx) => tx.set(studioResumeHoldPath(ADDRESS), { ...hold, state: "released", release: { previewDigest: studioDigest("reviewed"), at: new Date(clock()).toISOString(), by: person(ACCOUNT) }, wake: "done" }));
+      const before = await stage();
+      const retry = await send(owner, { ...body, viewDigest: before.viewDigest });
+      expect(retry.status).toBe(200);
+      const workId = JSON.parse(retry.body).workId;
+      expect(workId).toMatch(/^dw_[0-9a-f]{64}$/);
+      expect(workId).not.toBe(failedId);
+      const latest = await readLatestStudioDeliveryWork(world.db, ADDRESS, "masters");
+      expect(latest).toMatchObject({ workId, state: "queued", attempt: 2, epoch: hold.holdId, startedBy: { kind: "again", person: person(ACCOUNT) } });
+      const head = await world.db.get<{ workIds: string[] }>(`${hostedProductionPath(ADDRESS.accountId, ADDRESS.productionId)}/deliveryWork/head`);
+      expect(head?.workIds).toEqual([failedId, workId]);
+      expect(launches).toEqual([failedId, workId]);
+      const repeated = await send(owner, { ...body, viewDigest: before.viewDigest });
+      expect(repeated.status).toBe(409);
+      expect((await world.db.get<{ workIds: string[] }>(`${hostedProductionPath(ADDRESS.accountId, ADDRESS.productionId)}/deliveryWork/head`))?.workIds).toEqual([failedId, workId]);
+      expect(await readStudioArtifact(world.db, { ...ADDRESS, artifactId: "master/16x9" })).toBeNull();
+      expect(JSON.stringify((await stage()).made)).toContain("The master is being made.");
+      const headPath = `${hostedProductionPath(ADDRESS.accountId, ADDRESS.productionId)}/deliveryWork/head`;
+      const packageDigest = studioDigest("handoff");
+      const packageId = deliveryWorkId(ADDRESS.productionId, "package", packageDigest, 1, hold.holdId);
+      const packagePath = `${headPath}/records/${packageId}`;
+      const pending = { ...failed, workId: packageId, kind: "package", inputDigest: packageDigest, epoch: hold.holdId,
+        state: "queued", failure: null, outputs: null, finishedAt: null, lease: null, runner: null, launchAccepted: false };
+      await world.db.transaction(async (tx) => {
+        const current = await tx.get<DeliveryWorkHead>(headPath);
+        if (!current) throw new Error("missing delivery head");
+        tx.set(headPath, { ...current, workIds: [...current.workIds, packageId], latest: { ...current.latest, package: packageId } });
+        tx.set(packagePath, pending);
+      });
+      const handoff = async () => {
+        const response = await loopbackRequest(port, { method: "GET", path: `${base}/stages/package?tz=UTC`, headers: { cookie: owner.cookie } });
+        expect(response.status).toBe(200);
+        return JSON.parse(response.body);
+      };
+      const stale = await handoff();
+      expect(stale.status).toMatchObject({ stamp: "held", word: "Held", line: "The studio could not start making the handoff. Make again starts it." });
+      expect(stale.delivery.again.kind).toBe("package");
+      await world.db.transaction(async (tx) => tx.set(packagePath, { ...pending, launchAccepted: true }));
+      const fresh = await handoff();
+      expect(fresh.status).toMatchObject({ stamp: "pending", word: "In progress", line: "The handoff is being made." });
+      expect(fresh.delivery).toBeNull();
+      await world.db.transaction(async (tx) => tx.set(packagePath, { ...pending, state: "failed", failure: { code: "store_failed", detail: "private engine detail", deliverableId: null }, finishedAt: new Date(clock()).toISOString() }));
+      const failedHandoff = await handoff();
+      expect(failedHandoff.status).toMatchObject({ stamp: "held", word: "Held", line: "The handoff could not be made: The studio could not store a file." });
+      expect(failedHandoff.delivery.again.kind).toBe("package");
+    });
+  } finally {
+    await media.store.dispose?.();
+  }
+}, 75_000);

@@ -754,7 +754,7 @@ async function projectOnce(rt: StudioRuntime, address: StudioAddress, person: St
       ? await stageBindingFrom(db, address, source, definition, relocationScope, false) : binding;
     let baseStatus = studioStageStatusOf(definition, notApplicable, engine, current, readinessBinding, version, production, person, options.reads.agentGrants, options.timeZone, [], [], scope.medium);
     if (module.status !== undefined && notApplicable === null && !["failed", "held", "stale", "running", "waiting_provider", "waiting_agent", "cancelled"].includes(engine?.status ?? "")) {
-      const moduleStatus = await module.status({ db, address, definition, production, timeZone: options.timeZone });
+      const moduleStatus = await module.status({ db, address, definition, production, timeZone: options.timeZone, now: (rt.clock ?? Date.now)() });
       baseStatus = studioStageStatusOf(definition, notApplicable, engine, current, readinessBinding, version, production, person, options.reads.agentGrants, options.timeZone, [], [], scope.medium, moduleStatus);
     }
     const status = studioSoundScreeningStatus(baseStatus, scope.medium, definition.id, version);

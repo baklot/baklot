@@ -1,6 +1,6 @@
 import { loadDeliveryStyles } from "../deliv-styles.ts";
 import { h } from "../dom.ts";
-import { documentBlocks, fileList } from "./delivery.ts";
+import { deliveryAgain, documentBlocks, fileList } from "./delivery.ts";
 import type { StudioClientStageModule } from "./generic.ts";
 
 /**
@@ -9,8 +9,9 @@ import type { StudioClientStageModule } from "./generic.ts";
  */
 export const stage: StudioClientStageModule = {
   styles: loadDeliveryStyles,
-  made({ view }) {
-    if (view.made.kind !== "document") return null;
-    return [h("div", { class: "made-doc glass-page delivery-doc", "data-artifact": true }, documentBlocks(view), fileList(view))];
+  made({ view, actions }) {
+    const again = deliveryAgain(view, actions, view.made.kind !== "document");
+    if (view.made.kind !== "document") return again === null ? null : [again];
+    return [h("div", { class: "made-doc glass-page delivery-doc", "data-artifact": true }, documentBlocks(view), fileList(view), again)];
   },
 };

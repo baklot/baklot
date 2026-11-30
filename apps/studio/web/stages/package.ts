@@ -1,7 +1,7 @@
 import { loadDeliveryStyles } from "../deliv-styles.ts";
 import { h } from "../dom.ts";
 import { mountStagePlayer } from "../player/mount.ts";
-import { fileList, openTimelineFile, timelineName } from "./delivery.ts";
+import { deliveryAgain, fileList, openTimelineFile, timelineName } from "./delivery.ts";
 import type { StudioClientStageModule } from "./generic.ts";
 
 /**
@@ -11,7 +11,8 @@ import type { StudioClientStageModule } from "./generic.ts";
 export const stage: StudioClientStageModule = {
   styles: loadDeliveryStyles,
   made({ view, actions }) {
-    if (view.made.kind !== "player") return null;
+    const again = deliveryAgain(view, actions, view.made.kind !== "player");
+    if (view.made.kind !== "player") return again === null ? null : [again];
     const player = mountStagePlayer(view, actions);
     const name = timelineName(view);
     const revision = view.version;
@@ -22,7 +23,7 @@ export const stage: StudioClientStageModule = {
     }
     return [
       player,
-      h("div", { class: "made-doc glass-page delivery-doc" }, open === null ? null : h("div", { class: "toolbar" }, open), fileList(view)),
+      h("div", { class: "made-doc glass-page delivery-doc" }, open === null ? null : h("div", { class: "toolbar" }, open), fileList(view), again),
     ];
   },
 };
