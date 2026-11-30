@@ -483,8 +483,8 @@ export async function studioEditorialHeldMakeStartsDetailed(rt: StudioRuntime, a
 }
 
 
-/** The editorial candidate's future cut gate is not yet present in the ordinary call preview. */
-export async function studioEditorialCandidateStartsDetailed(rt: StudioRuntime, address: StudioAddress, stageId: CreativeStation): Promise<StudioStageStartsDetail | null> {
+/** Price the work a candidate's acceptance or send-back can start. */
+export async function studioEditorialCandidateStartsDetailed(rt: StudioRuntime, address: StudioAddress, stageId: CreativeStation, hasOpenCandidateNote = true): Promise<StudioStageStartsDetail | null> {
  const plans = await studioCallStartPlans(rt, address, stageId);
  const hosted = (await readAgentExecutor(rt.db, address.accountId)).choice === "studio";
  const tasks = loadStudioAgentTasks();
@@ -504,7 +504,7 @@ export async function studioEditorialCandidateStartsDetailed(rt: StudioRuntime, 
  const revise = tasks[stageId]?.revise;
  const destination = revise?.at ?? stageId;
  const reviseReads = revise?.enabled ? (tasks[destination]?.reads ?? []).filter((read) => read.enabled && !read.gate && read.role !== revise.role).length : 0;
- const sendBack = hosted && revise?.enabled ? {
+ const sendBack = !hasOpenCandidateNote ? NO_WORK : hosted && revise?.enabled ? {
   ...plans.sendBack,
   operations: [...plans.sendBack.operations,
    { stageId: destination, operationClass: "agent-authoring" as const, quantity: 1, attempts: AGENT_WORK_ATTEMPT_LIMIT },
@@ -520,7 +520,12 @@ export async function studioEditorialCandidateStartsDetailed(rt: StudioRuntime, 
   };
  }
  const spend = await readStudioProductionSpend(rt.db, address);
- const calculated = await studioStageStartsDetailed(rt, address, { accept, sendBack }, { budgetMicros: spend.budgetMicros, spentMicros: spend.spentMicros });
+ const priced = await studioStageStartsDetailed(rt, address, { accept, sendBack }, { budgetMicros: spend.budgetMicros, spentMicros: spend.spentMicros });
+ const calculated = hasOpenCandidateNote ? priced : {
+  starts: { accept: priced?.starts.accept ?? null, sendBack: { line: "Sending it back starts no hosted work.", links: [] } },
+  ceilings: { accept: priced?.ceilings.accept ?? null, sendBack: 0 },
+  startsPaidWork: { accept: priced?.startsPaidWork.accept ?? false, sendBack: false },
+ };
  if (calculated === null) return null;
  const sendBackLine = calculated.starts.sendBack;
  const detail = {

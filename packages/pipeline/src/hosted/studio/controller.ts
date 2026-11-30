@@ -68,6 +68,7 @@ import { STUDIO_DEPENDENCY_GRAPH } from "./dependency-graph.ts";
 import { evaluateStudio, graphStateOf, studioCandidate, studioUnitPolicies, type StudioEvaluation, type StudioUnitEvaluation } from "./evaluation.ts";
 import { loadStudioCheckCalls, studioInstrumentCost, studioSubjectMedia, type StudioConfirmedChecks, type StudioJudgeCatalogOffer } from "./control-standing.ts";
 import { STUDIO_INSTRUMENTS } from "./instruments/index.ts";
+import { readStudioJoinHumanAuthority } from "./joins/gate-actions.ts";
 import { resolveStudioSelector, studioArtifactCurrency, studioArtifactInputDigest, studioDecisionBinding, studioEvidenceNodes, studioGateBinding } from "./graph.ts";
 import { STUDIO_GATE_ACTION_FORMAT, STUDIO_GATE_ACTION_KIND, STUDIO_HEAD_FORMAT, STUDIO_RUN_FORMAT, isStudioState } from "./kind.ts";
 import { compileStudioPlan, type StudioCompileDocument, type StudioPlanCompileResult } from "./plan-compile.ts";
@@ -621,6 +622,7 @@ export function gateStatusOf(graph: WorkflowGraphView, unitId: string, gate: str
  */
 let checkCatalog: readonly StudioJudgeCatalogOffer[] | undefined;
 
+
 async function viewOf(db: StateDatabase, address: StudioAddress, initialState: StudioBindingState, initialProduction: Production): Promise<StudioProductionView> {
  const catalog = checkCatalog ??= loadProviderCatalog().entries;
  let state = initialState;
@@ -630,9 +632,9 @@ async function viewOf(db: StateDatabase, address: StudioAddress, initialState: S
   const head = await readHead(db, address);
   const run = head === null ? null : await loadStudioRun(db, address, head);
   const review = await loadStudioReviewState(db, address);
-  const human = studioHumanAuthority(review, state.policy, production, address.accountId);
-  const evaluation = run === null ? null : evaluateStudio({
-   state, run, human, policy: state.policy, pipeline: studioPipelineFor(state.medium ?? "picture"),
+  let human = studioHumanAuthority(review, state.policy, production, address.accountId);
+  const project = (authority: StudioHumanAuthority) => run === null ? null : evaluateStudio({
+   state, run, human: authority, policy: state.policy, pipeline: studioPipelineFor(state.medium ?? "picture"),
    productionId: address.productionId, confirmed, catalog, mediaOf: (current, unit, node) => {
     const entry = STUDIO_INSTRUMENTS[node.instrument];
     if (entry !== undefined && entry.kind === "media") {
@@ -642,6 +644,12 @@ async function viewOf(db: StateDatabase, address: StudioAddress, initialState: S
     return studioSubjectMedia({ state: current, unit, node });
    }
   });
+  let evaluation = project(human);
+  if (evaluation !== null) {
+   const preliminary: StudioProductionView = { production, state: { ...state, qualified: evaluation.qualified }, head, run, review, human, evaluation, checkCalls: confirmed, checkCatalog: catalog };
+   const joined = await readStudioJoinHumanAuthority(db, address, preliminary);
+   if (joined.evidence.length !== human.evidence.length) { human = joined; evaluation = project(human); }
+  }
   const again = state.release === null ? new Map() : await loadStudioCheckCalls(db, state.release, catalog);
   const ordered = (calls: StudioConfirmedChecks) => [...calls.entries()].sort(([a], [b]) => a < b ? -1 : a > b ? 1 : 0);
   if (studioDigest(ordered(confirmed)) === studioDigest(ordered(again))) {

@@ -138,7 +138,7 @@ const EXPECTED_DECISIONS: { stage: string; gate: string; subject: string; binds:
   },
   { stage: "take", gate: "review", subject: "shot", binds: ["take/{shotId}/{n}", "shot-contract/{shotId}", "shot-still/{shotId}@approved"] },
   { stage: "escalation", gate: "review", subject: "shot", binds: ["shot-contract/{shotId}", "shot-still/{shotId}/{n}", "take/{shotId}/{n}"] },
-  { stage: "cut", gate: "cut_lock", subject: "production", binds: ["edit-decision"] },
+  { stage: "cut", gate: "cut_lock", subject: "production", binds: ["edit-decision", "transition-intent", "transition"] },
   { stage: "package", gate: "package", subject: "production", binds: ["delivery-manifest", "master/{deliverable}"] },
 ];
 

@@ -20,6 +20,7 @@ import { studioDigest, type StudioArtifactSnapshot, type StudioAssertionVerifier
 import { iso, nowOf, readStudioHead, type StudioAddress, type StudioReader } from "./controller-core.ts";
 import { readStudioProductionView, type StudioProductionView } from "./controller.ts";
 import { studioEvidenceNodes } from "./graph.ts";
+import { studioJoinReviewMarkers } from "./joins/gate-actions.ts";
 import { prepareStudioStudyRequest, studioStudyForCall } from "./study-request.ts";
 import { STUDIO_INSTRUMENTS, studioCheckOnStage, studioInstrumentOnStage } from "./instruments/index.ts";
 import { isImportedState } from "./imported-kind.ts";
@@ -458,6 +459,7 @@ export async function stageBindingFrom(db: StateDatabase, address: StudioAddress
    return selectedEvidence;
   }));
   evidence.push(...items.flatMap((result) => settledValue(result)));
+  if (stage.id === "bridges" && includePlacedChecks) evidence.push(...studioJoinReviewMarkers(view));
  }
  return studioStageBindingOf(artifacts, evidence);
 }

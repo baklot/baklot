@@ -33,7 +33,7 @@ import {
 } from "./contract.ts";
 import { studioArtifactCurrency, studioDecisionBinding, studioEvidenceNodes, studioGateBinding } from "./graph.ts";
 import type { StudioEvidenceNode } from "./dependency-graph.ts";
-import { studioAuthorityDecides, studioAuthorityUnarmed, studioInstrumentCost, type StudioConfirmedChecks, type StudioJudgeCatalogOffer } from "./control-standing.ts";
+import { studioAuthorityDecides, studioAuthorityUnarmed, studioInstrumentCost, studioSubjectMedia, type StudioConfirmedChecks, type StudioJudgeCatalogOffer } from "./control-standing.ts";
 import { STUDIO_INSTRUMENTS } from "./instruments/index.ts";
 import { HUMAN_CURRENCY_KEYS, type StudioHumanAuthority } from "./review.ts";
 import {
@@ -144,14 +144,20 @@ export function studioCandidate(state: StudioBindingState, type: "shot-still" | 
  * station and unit kind; this keeps every record, so two unit kinds that share a gate name stay apart.
  */
 export function studioUnitPolicies(policy: StudioPolicySnapshot): GatePolicy[] {
- return policy.gates.map((record) => ({
-  gate: record.gate,
-  station: record.station,
-  unitKind: record.unitKind,
-  authorities: [...record.authorities],
-  ...(record.minimumHumanApprovals !== undefined ? { minimumHumanApprovals: record.minimumHumanApprovals } : {}),
-  ...(record.humanStage !== undefined ? { humanStageId: record.humanStage } : {}),
- }));
+ return policy.gates.map((record) => {
+  const joinReview = record.station === "produce" && record.gate === "review" && (record.unitKind === "passage" || record.unitKind === "bridge");
+  return {
+   gate: record.gate,
+   station: record.station,
+   unitKind: record.unitKind,
+   authorities: joinReview ? record.authorities.filter((authority) => authority !== "human") : [...record.authorities],
+   ...(joinReview && !record.authorities.includes("human") ? { minimumHumanApprovals: 1, humanStageId: "take" }
+    : {
+     ...(record.minimumHumanApprovals !== undefined ? { minimumHumanApprovals: record.minimumHumanApprovals } : {}),
+     ...(record.humanStage !== undefined ? { humanStageId: record.humanStage } : {})
+    }),
+  };
+ });
 }
 
 /** The qualified table of the three strata: one map per qualifier, keyed by unit id. */
@@ -358,7 +364,7 @@ function workflowUnits(run: BacklotRunState, state: StudioBindingState, stale: R
    }
    authorityBindings[gate] = perAuthority;
   }
-  const nonDecidingAuthorities: Record<string, ("instrument" | "agent")[]> = {};
+  const nonDecidingAuthorities: Record<string, ("instrument" | "agent" | "human")[]> = {};
   const unarmedAuthorities: Record<string, ("instrument" | "agent")[]> = {};
   const instrumentBindings: Record<string, Partial<Record<"free" | "judged", WorkflowBinding>>> = {};
   const decidingInstrumentGroups: Record<string, ("free" | "judged")[]> = {};
@@ -371,7 +377,7 @@ function workflowUnits(run: BacklotRunState, state: StudioBindingState, stale: R
      && (typeof form !== "string" || node.requiredFor === undefined || (node.requiredFor as readonly string[]).includes(form)));
     const standing = {
      nodes: matching, release: state.release, confirmed: input.confirmed,
-     catalog: input.catalog ?? [], mediaOf: (node: StudioEvidenceNode) => input.mediaOf?.(state, ref, node) ?? null, registry: STUDIO_INSTRUMENTS
+     catalog: input.catalog ?? [], mediaOf: (node: StudioEvidenceNode) => input.mediaOf === undefined ? studioSubjectMedia({ state, unit: ref, node }) : input.mediaOf(state, ref, node), registry: STUDIO_INSTRUMENTS
     };
     if (authority === "instrument") {
      for (const cost of ["free", "judged"] as const) {
@@ -385,9 +391,10 @@ function workflowUnits(run: BacklotRunState, state: StudioBindingState, stale: R
      }
     }
     if (studioAuthorityUnarmed(standing)) (unarmedAuthorities[gate] ??= []).push(authority);
-    if (!studioAuthorityDecides(standing)) {
-     (nonDecidingAuthorities[gate] ??= []).push(authority);
-    }
+    const decides = studioAuthorityDecides(standing);
+    if (!decides) (nonDecidingAuthorities[gate] ??= []).push(authority);
+    if (authority === "agent" && matching.length > 0 && decides && gate === "review"
+     && (ref.kind === "passage" || ref.kind === "bridge")) (nonDecidingAuthorities[gate] ??= []).push("human");
    }
   }
   evaluations.push({ unit: ref, bindings, authorityBindings, instrumentBindings, unavailable, waiting });
@@ -418,7 +425,8 @@ function workflowUnits(run: BacklotRunState, state: StudioBindingState, stale: R
  * (controller-wake-v2.ts:41). A gate that also lists an instrument gets no entry here: its instrument runs it.
  */
 export function withHumanGateRunStatus(run: BacklotRunState, policies: readonly GatePolicy[], humanEvidence: readonly WorkflowEvidence[]): BacklotRunState {
- const humanOnly = policies.filter((policy) => policy.authorities.length === 1 && policy.authorities[0] === "human");
+ const humanOnly = policies.filter((policy) => policy.authorities.includes("human")
+  && (policy.authorities.length === 1 || (policy.gate === "review" && (policy.unitKind === "passage" || policy.unitKind === "bridge"))));
  const decided = new Set(humanEvidence.map((item) => `${item.station}\0${item.unitId}\0${item.gate}`));
  if (humanOnly.length === 0 || decided.size === 0) return run;
  let changed = false;
@@ -488,7 +496,7 @@ export function evaluateStudio(input: EvaluateStudioInput): StudioEvaluation {
  }
 
  // Stratum 3, locked: cut_lock reads no qualifier, so it is judged over the first two strata alone.
-const cutHold = cutHoldOf(run, judge(tableOf(approved, accepted, locked)), state);
+ const cutHold = cutHoldOf(run, judge(tableOf(approved, accepted, locked)), state);
  const lockHolds: CutHolds = cutHold === undefined ? {} : { cut_lock: cutHold };
  // The assembly cuts the picture, so it waits for cut_lock to pass (02 section 5.2): pending, with the upstream reason.
  const cutLock = gateStatusIn(judge(tableOf(approved, accepted, locked), lockHolds), CUT_UNIT.id, "cut_lock");

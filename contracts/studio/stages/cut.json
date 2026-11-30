@@ -8,6 +8,7 @@
   "question": "Is it ready for a full review?",
   "accept": "Accept",
   "inputs": [
+    "bridges",
     "takes",
     "voice",
     "score",

@@ -27,7 +27,7 @@ import type { StudioAgentWorkRecord } from "./agent-ports.ts";
 import { agentReadPath, readAgentWork, readStageAgentReadHead, readStageAgentState } from "./agent-records.ts";
 import { agentWorkAvailability } from "./agent-availability.ts";
 import { loadStudioAgentTasks } from "./agent-instructions.ts";
-import { readStudioAgentCandidateView } from "./agent-candidates.ts";
+import { candidateNotes, readStudioAgentCandidateView } from "./agent-candidates.ts";
 import { readStudioArtifact, type StudioArtifactRead } from "./artifact-store.ts";
 import { captureStudioAudioConsent, captureStudioCopiedConsent, studioAudioReviewConsent, studioCopiedConsent, type StudioCopiedConsent } from "./audio/consent.ts";
 import { studioAnchorPointsAt, studioAnchorWords, textAt } from "./anchors.ts";
@@ -45,6 +45,7 @@ import type * as ImportedReaders from "./imported.ts";
 import { STUDIO_GATE_ACTION_KIND } from "./kind.ts";
 import { studioArtifactCurrency, studioDecisionBinding, studioEvidenceNodes } from "./graph.ts";
 import { studioInterpretationAvailability } from "./interpretation-availability.ts";
+import { studioJoinNeedsHuman } from "./joins/gate-actions.ts";
 import { readStudioLedger, type LedgerReadout, type LedgerRow } from "./provider-views.ts";
 import { HUMAN_CURRENCY_KEYS, studioReviewSequence } from "./review.ts";
 import type { StudioPlayerSource } from "./review-media.ts";
@@ -562,10 +563,12 @@ function matches(id: string, pattern: string): boolean {
   const expected = pattern.split("/");
   // A placeholder stands for any text inside its segment, so `bridge/{from}~{to}` matches `bridge/SH02~SH03`.
   return parts.length === expected.length && expected.every((part, index) => {
+    if (part === "*") return true;
     const literal = part.split(/\{[^}]+\}/g).map((piece) => piece.replace(/[.*+?^${}()|[\]\\]/g, "\\$&"));
     return new RegExp(`^${literal.join(".+")}$`).test(parts[index]!);
   });
 }
+export { matches as studioStagePatternMatches };
 
 function selectedNode(stage: StudioStageDefinition, node: StudioEvidenceNode, scope?: StudioStageScope): boolean {
   if ((scope === undefined ? node.station : studioEvidenceStation(loadStudioStageRegistry(), node.station, scope)) === stage.id) return true;
@@ -576,6 +579,9 @@ function selectedNode(stage: StudioStageDefinition, node: StudioEvidenceNode, sc
 function stageEngine(stage: StudioStageDefinition, production: StudioProductionView, rejectedSubjectKey: string | null = null, scope?: StudioStageScope): EngineStatus | null {
   const evaluation = production.evaluation;
   if (production.run === null || evaluation === null) return null;
+  if (stage.id === "bridges" && studioJoinNeedsHuman(production)) {
+    return { status: "waiting_human", reason: null, missing: null };
+  }
   const candidates: EngineStatus[] = [];
   for (const unit of evaluation.units) {
     const view = unitViewOf(evaluation.graph, unit.unit.id);
@@ -634,7 +640,7 @@ export function studioStageStatusOf(stage: StudioStageDefinition, notApplicable:
       engine.status === "waiting_agent" && grant === undefined ? [{ text: "Connect an assistant", path: "/account/agents" }] : []);
   }
   if (engine?.status === "cancelled") return result("pending", "Cancelled");
-  if (stage.flow.waitsForLock && current !== null && ("call" in current ? current.call === "accept" : current.outcome === "accepted")) {
+  if ((stage.flow.waitsForLock || stage.id === "cut") && current !== null && ("call" in current ? current.call === "accept" : current.outcome === "accepted")) {
     for (const ref of binding?.artifacts ?? []) {
       const currency = studioArtifactCurrency(production.state, ref.artifactId);
       if (currency.recorded !== null && !currency.current) return result("stale", "Out of date");
@@ -985,9 +991,14 @@ async function startsOf(rt: StudioRuntime, address: StudioAddress, stage: StageP
     const waiting = await studioEditorialPriceAwaiting(rt, address, id);
     if (waiting !== null) return studioEditorialCandidateStartsDetailed(rt, address, waiting.stageId);
   }
-  if (["cut", "sound-edit", "picture", "mix", "titles-captions"].includes(id)
-    && (await readStageAgentState(rt.db, address, id)).candidate?.state === "current") {
-    return studioEditorialCandidateStartsDetailed(rt, address, id);
+  if (["bridges", "cut", "sound-edit", "picture", "mix", "titles-captions"].includes(id)) {
+    const candidate = (await readStageAgentState(rt.db, address, id)).candidate;
+    if (candidate?.state === "current") {
+      if (id !== "bridges") return studioEditorialCandidateStartsDetailed(rt, address, id);
+      const [records, sends] = await Promise.all([readStageNotes(rt.db, address, id), readStageNoteSends(rt.db, address, id)]);
+      const hasOpenNote = noteStates(candidateNotes(records, candidate), sends).some((note) => note.state === "open");
+      return studioEditorialCandidateStartsDetailed(rt, address, id, hasOpenNote);
+    }
   }
   if (id === "sound-edit" && stage.status.stamp === "passed" && stage.current !== null && "call" in stage.current && stage.current.call === "accept") {
     return studioEditorialCandidateStartsDetailed(rt, address, id);
@@ -1864,10 +1875,6 @@ export async function prepareStudioStageDocumentHold<T extends Pick<StudioStageV
     throw new StudioStageCallRefused("view_changed", "the stage changed while it was being read");
   }
   const patterns = studioStageDocumentInputs(view.stage.id, snapshot.medium);
-  const matches = (id: string, pattern: string): boolean => {
-    const value = id.split("/"), parts = pattern.split("/");
-    return value.length === parts.length && parts.every((part, index) => part === "*" || part === value[index]);
-  };
   let currentTakes: ReadonlySet<string> | null = null;
   if (patterns.includes("@current-recordings")) {
     const ids = new Set<string>();
@@ -2192,7 +2199,7 @@ async function viewOnce(rt: StudioRuntime, address: StudioAddress, person: Studi
       } : { ...shared, kind: "generation_request", generation: studioCandidateGeneration(candidate.generation!) };
       status = { ...status, stamp: "waiting_human", word: "Waiting for you", line: "A candidate is waiting for you.", links: [], engine: null };
       // Editorial acceptance records the call whose disclosed starts follow the accepted candidate.
-      const editorial = ["cut", "sound-edit", "picture", "mix", "titles-captions"].includes(stageId);
+      const editorial = ["bridges", "cut", "sound-edit", "picture", "mix", "titles-captions"].includes(stageId);
       call = await callOf(rt, address, person, projection, { ...selected, status, notes: candidateView.notes }, options, formatter, editorial ? starts : null);
       if (madeResult.kind === "player" && madeResult.callReadiness?.ready === false && call.kind === "decide") {
         call = { ...call, accept: { ...call.accept, enabled: false, why: madeResult.callReadiness.line, whyLinks: [] }, sendBack: { ...call.sendBack, enabled: false } };

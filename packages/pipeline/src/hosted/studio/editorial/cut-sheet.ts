@@ -12,7 +12,7 @@ import type { StudioAddress } from "../controller-core.ts";
 import { readStageNotes } from "../stage-calls.ts";
 import type { StudioLineLink } from "../stage-view.ts";
 import { cutModelOf } from "./cut-model.ts";
-import { editorialPin } from "./candidate-check.ts";
+import { editorialJoinIntents, editorialPin } from "./candidate-check.ts";
 import { readMediaFacts } from "./facts.ts";
 import { studioMeasurementFailureLine } from "./render-state.ts";
 import { acceptedEditorialMedia, mediaFrames, studioTimingSheet } from "./timing.ts";
@@ -56,18 +56,23 @@ export async function canMakeEditorial(rt: StudioRuntime, address: StudioAddress
 }
 
 /** Material shown to the editor and sound reviewer, including the base passage each note names. */
-export async function editorialAgentContext(rt: StudioRuntime, address: StudioAddress, work: StudioAgentWorkRecord): Promise<{ readonly kind: string; readonly value: Json } | null> {
-  const { state, media, facts, timing } = await cutInputs(rt, address);
+export async function editorialAgentContext(rt: StudioRuntime, address: StudioAddress, work: StudioAgentWorkRecord, ports: {
+  readonly inputs?: typeof cutInputs;
+  readonly bases?: typeof loadAgentBaseDocuments;
+  readonly artifact?: typeof readStudioArtifact;
+  readonly recordTiming?: typeof recordTimingSheet;
+} = {}): Promise<{ readonly kind: string; readonly value: Json } | null> {
+  const { state, media, facts, timing } = await (ports.inputs ?? cutInputs)(rt, address);
   if (!state.plan.ok || !timing.ok) return null;
-  if (work.stageId === "cut" && (work.kind === "make" || work.kind === "revise")) await recordTimingSheet(rt, address, work, timing, facts);
+  if (work.stageId === "cut" && (work.kind === "make" || work.kind === "revise")) await (ports.recordTiming ?? recordTimingSheet)(rt, address, work, timing, facts);
   const plan = state.plan.plan;
   const scriptDoc = state.artifacts.get("script");
   const script = scriptDoc?.content == null ? null : validateScript(scriptDoc.content);
   if (!script?.valid) return null;
   const scriptLines = new Map(script.value.lines.map((line, index) => [line.id, { line, number: index + 1 }]));
-  const bases = await loadAgentBaseDocuments(rt, address, work);
+  const bases = await (ports.bases ?? loadAgentBaseDocuments)(rt, address, work);
   const [currentTimeline, currentSound] = await Promise.all([
-    readStudioArtifact(rt.db, { ...address, artifactId: "timeline" }), readStudioArtifact(rt.db, { ...address, artifactId: "sound-edit" }),
+    (ports.artifact ?? readStudioArtifact)(rt.db, { ...address, artifactId: "timeline" }), (ports.artifact ?? readStudioArtifact)(rt.db, { ...address, artifactId: "sound-edit" }),
   ]);
   const timeline = validateTimeline(bases.find((item) => item.artifactId === "timeline")?.content ?? currentTimeline?.content);
   const sound = validateSoundEdit(bases.find((item) => item.artifactId === "sound-edit")?.content ?? currentSound?.content);
@@ -84,6 +89,7 @@ export async function editorialAgentContext(rt: StudioRuntime, address: StudioAd
       voice: { ...media.voice.get(cue.id)!, frames: mediaFrames(facts.get(media.voice.get(cue.id)!.digest), plan.fps) } })),
     music: media.music.map((item) => ({ ...item, frames: mediaFrames(facts.get(item.digest), plan.fps) })),
     sounds: media.sounds.map((item) => ({ ...item.ref, frames: mediaFrames(facts.get(item.ref.digest), plan.fps), shotId: item.shotId })),
+    joins: await editorialJoinIntents(rt, address, state, ports.artifact),
     timing: { shots: timing.shots, lines: timing.lines.map(({ lineId, start }) => ({ lineId, start })) },
     base: model === null ? null : { version: decision?.revision ?? 0, items: model.items.map(({ track, id, label, start, duration, source }) => ({ track, id, label, start, duration, source })) },
     notes: notes.map(({ note }) => {
@@ -91,7 +97,8 @@ export async function editorialAgentContext(rt: StudioRuntime, address: StudioAd
       return { noteId: note.id, stageId: note.stageId, body: note.body, words: studioAnchorWords(note.anchor, { lineText: () => null }),
         track: pin?.track ?? null, items: pin?.items.map((item) => item.id) ?? [], start: pin?.start ?? 0, duration: pin?.duration ?? timing.frames };
     }),
-    rules: { lineOnShot: true, answers: "Answer only a note whose pin you changed." },
+    rules: { lineOnShot: true, answers: "Answer only a note whose pin you changed.",
+      joins: "Keep the listed joins. Revise Transitions before changing one. A match is a cut; a generated bridge is held." },
   };
   return { kind: "cut-sheet", value: JSON.parse(JSON.stringify(payload)) as Json };
 }

@@ -195,7 +195,11 @@ function gateView(input: WorkflowGraphInput, station: StationSlug, unitId: strin
   return nonempty(waiting) ? { id: gate, status: "pending", reason: waiting } : { id: gate, status: "held", reason: "Current evidence binding unavailable or invalid" };
  }
  const records = input.evidence.filter((e) => e.station === station && e.unitId === unitId && e.gate === gate);
- const decidingAuthorities = policy.authorities.filter((authority) => authority === "human" || !unit?.nonDecidingAuthorities?.[gate]?.includes(authority));
+ const decidingAuthorities = policy.authorities.filter((authority) => {
+  if (authority !== "human") return !unit?.nonDecidingAuthorities?.[gate]?.includes(authority);
+  return !((unit?.unitKind === "passage" || unit?.unitKind === "bridge") && gate === "review"
+   && unit.nonDecidingAuthorities?.[gate]?.includes("human"));
+ });
  if (decidingAuthorities.length === 0) {
   if (policy.authorities.some((authority) => unit?.unarmedAuthorities?.[gate]?.includes(authority))) return { id: gate, status: "held", reason: "unarmed" };
   return { id: gate, status: "passed", reason: "No deciding authority is required" };

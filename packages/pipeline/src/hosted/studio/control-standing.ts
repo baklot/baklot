@@ -4,7 +4,7 @@ import { validatePassage } from "../../../../core/src/studio/documents/passage.t
 import type { StudioCheckArming, StudioCheckJudge, StudioGateRelease } from "../../../../core/src/studio/gate-release.ts";
 import type { ModelRef } from "../../../../core/src/provider-vocabulary.ts";
 import type { StateDatabase, StateTransaction } from "../production-state.ts";
-import { studioDigest, type StudioBindingState, type StudioCheckRead, type StudioUnitRef } from "./contract.ts";
+import { studioDigest, studioPassageSegments, type StudioBindingState, type StudioCheckRead, type StudioUnitRef } from "./contract.ts";
 import { studioCheckCallHeadPath, studioCheckCallPath, studioCheckRunHeadPath, studioCheckRunPath } from "./control-sets.ts";
 import { STUDIO_DEPENDENCY_GRAPH, STUDIO_DEPENDENCY_GRAPH_SHA256, type StudioEvidenceNode } from "./dependency-graph.ts";
 import { studioArtifactCurrency } from "./graph.ts";
@@ -217,6 +217,20 @@ export function studioSubjectMedia(input: {
  }
  if (subjects !== undefined && "subjects" in subjects) return subjects.subjects.map((subject) => subject.medium);
  if (node.media.length === 1) return node.media;
+ if (unit.kind === "passage" || unit.kind === "bridge") {
+  if (!state.plan.ok) return null;
+  const ids = unit.kind === "passage"
+   ? studioPassageSegments(state, unit.params["id"] ?? "")
+   : [unit.params["from"] ?? "", unit.params["to"] ?? ""];
+  if (ids === null || ids.length === 0) return null;
+  const media = new Set<ControlMedium>();
+  for (const id of ids) {
+   const medium = state.plan.plan.shots.find((shot) => shot.id === id)?.measures?.medium;
+   if (medium === undefined || !node.media.includes(medium)) return null;
+   media.add(medium);
+  }
+  return [...media];
+ }
  if (unit.kind === "shot" && state.plan.ok) {
   const medium = state.plan.plan.shots.find((shot) => shot.id === unit.params["shotId"])?.measures?.medium;
   if (medium !== undefined && node.media.includes(medium)) return [medium];

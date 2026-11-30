@@ -3,10 +3,13 @@ import type { StageNoteAnchor } from "../../../../../core/src/studio/stage-note.
 import { validateSoundEdit } from "../../../../../core/src/studio/documents/sound-edit.ts";
 import { validateTimeline } from "../../../../../core/src/studio/documents/timeline.ts";
 import { validateScript } from "../../../../../core/src/studio/documents/script.ts";
+import { validateStoredTransitionIntent } from "../../../../../core/src/studio/documents/transition-intent.ts";
+import { validateStoredTransition } from "../../../../../core/src/studio/documents/transition.ts";
 import { readStudioArtifact } from "../artifact-store.ts";
-import { passageUnit, studioDigest, studioPassageResolve, type StudioRuntime } from "../contract.ts";
+import { passageUnit, studioDigest, studioPassageResolve, type StudioBindingState, type StudioRuntime } from "../contract.ts";
 import { readStudioProductionView, unitViewOf } from "../controller.ts";
 import type { StudioAddress } from "../controller-core.ts";
+import { studioJoinsOf } from "../joins/joins.ts";
 import { readStageNotes } from "../stage-calls.ts";
 import type { StudioStageModule } from "../stages/generic.ts";
 import { readMediaFacts } from "./facts.ts";
@@ -101,6 +104,25 @@ export function compareCutVersions(base: StudioCutModel, candidate: StudioCutMod
     passageSound: items.filter((item) => item.track !== "V1" && inPassage(item)).length };
 }
 
+/** Read each join the plan uses at the exact revision and digest held by the production view. */
+export async function editorialJoinIntents(rt: StudioRuntime, address: StudioAddress, state: StudioBindingState,
+  artifact: typeof readStudioArtifact = readStudioArtifact) {
+  if (!state.plan.ok || (!state.plan.plan.transitions?.length && ![...state.artifacts.keys()].some((id) => id.startsWith("transition-intent/")))) return [];
+  const joins = studioJoinsOf(state.plan.plan, state.artifacts).joins;
+  return Promise.all(joins.map(async (join) => {
+    const id = `${join.kind === "intent" ? "transition-intent" : "transition"}/${join.from}~${join.to}`;
+    const snapshot = state.artifacts.get(id);
+    if (snapshot === undefined) throw new Error(`The accepted Transitions intent ${id} is unavailable.`);
+    const found = await artifact(rt.db, { ...address, artifactId: id, revision: snapshot.revision });
+    const checked = found === null ? null : join.kind === "intent" ? validateStoredTransitionIntent(found.content) : validateStoredTransition(found.content);
+    if (found === null || found.revision.revision !== snapshot.revision || found.revision.digest !== snapshot.digest
+      || studioDigest(found.content) !== snapshot.digest || !checked?.valid || !equal(checked.value, join.document)) {
+      throw new Error(`The accepted Transitions intent ${id} at revision ${snapshot.revision} is unavailable or changed.`);
+    }
+    return { ref: { artifactId: id, revision: snapshot.revision, digest: snapshot.digest }, document: checked.value };
+  }));
+}
+
 type CandidateInput = Parameters<NonNullable<StudioStageModule["checkCandidate"]>>[2];
 const sameRef = (a: { artifactId: string; revision: number; digest: string }, b: { artifactId: string; revision: number; digest: string } | undefined): boolean =>
   b !== undefined && a.artifactId === b.artifactId && a.revision === b.revision && a.digest === b.digest;
@@ -148,6 +170,16 @@ export async function checkEditorialCandidate(rt: StudioRuntime, address: Studio
   const expected = plan.shots.map((shot) => shot.id);
   if (shotIds.length !== expected.length || new Set(shotIds).size !== expected.length || expected.some((id) => !shotIds.includes(id))
     || (input.work.kind !== "revise" && !equal(shotIds, expected))) codes.add("shot_missing");
+  const boundaries = t.items.map((item) => item.kind === "passage" ? segmentsOf.get(item.passageId) ?? [] : [item.shotId]);
+  for (const { document } of await editorialJoinIntents(rt, address, state, ports.artifact)) {
+    const index = t.transitions.findIndex((_join, i) => boundaries[i]?.at(-1) === document.from && boundaries[i + 1]?.[0] === document.to);
+    const actual = t.transitions[index];
+    if (actual === undefined || !equal(
+      { method: actual.method, frames: actual.frames, audioRelation: actual.audioRelation, effect: actual.effect ?? null },
+      { method: document.method === "match" ? "cut" : document.method, frames: document.frames, audioRelation: document.audioRelation,
+        effect: "effect" in document ? document.effect ?? null : null },
+    )) codes.add(`Join ${document.from} to ${document.to} differs from the accepted Transitions intent. Revise Transitions first.`);
+  }
   const digests = [...t.items.map((item) => item.kind === "take" ? item.take.digest : item.digest), ...Object.values(s.placements).map((item) => item.artifact.digest)];
   const facts = await (ports.facts ?? readMediaFacts)(rt.db, address, digests);
   for (const item of t.items) {

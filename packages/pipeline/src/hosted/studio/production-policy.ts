@@ -72,30 +72,29 @@ export function studioProducePolicyGates(input: { readonly medium: "picture" | "
  ];
 }
 
-/**
- * The gate records of the passage and bridge units (L-IJ 3.3). A passage is measured at its joins and read by an agent. A generated
- * bridge is held by its composite continuity check, which is required and unarmed, and read by an agent. No person decides either:
- * the cut lock binds them (12 section 5.1).
- */
+/** A confirmed join reviewer decides; otherwise a person reviews the current work. */
 export function studioJoinPolicyGates(): readonly StudioPolicyGateRecord[] {
  return [
   produceGate("passage", "technical", ["instrument"]),
-  produceGate("passage", "review", ["agent"]),
+  produceGate("passage", "review", ["agent", "human"], "take"),
   produceGate("bridge", "bridge_continuity", ["instrument"]),
-  produceGate("bridge", "review", ["agent"]),
+  produceGate("bridge", "review", ["agent", "human"], "take"),
  ];
 }
 
-/** Upgrade old picture snapshots at an existing policy step boundary, retaining every prior gate unchanged. */
+/** Upgrade old picture snapshots at an existing policy step boundary, preserving unrelated gates. */
 export async function upgradeStudioCutPolicy(db: StateDatabase, address: StudioAddress, expectedEpoch: string | null, clock?: () => number): Promise<void> {
  const commission = await readStudioCommission(db, address);
  // Productions predating commission records are picture, as in productionMedium().
  if (commission !== null && commission.medium !== "picture") return;
  const policy = await readStudioPolicy(db, address);
+ const gates = policy.gates.map((gate) => gate.station === "produce" && gate.gate === "review"
+  && (gate.unitKind === "passage" || gate.unitKind === "bridge") && !gate.authorities.includes("human")
+  ? { ...gate, authorities: [...gate.authorities, "human" as const], humanStage: "take" as const, minimumHumanApprovals: 1 } : gate);
  const missing = studioProducePolicyGates({ medium: "picture", confirmed: {} })
-  .filter((gate) => (gate.unitKind === "cut" || gate.unitKind === "passage" || gate.unitKind === "bridge") && !policy.gates.some((existing) => existing.unitKind === gate.unitKind && existing.gate === gate.gate));
- if (missing.length === 0) return;
- const next = { ...policy, version: policy.version + 1, gates: [...policy.gates, ...missing] };
+  .filter((gate) => (gate.unitKind === "cut" || gate.unitKind === "passage" || gate.unitKind === "bridge") && !gates.some((existing) => existing.unitKind === gate.unitKind && existing.gate === gate.gate));
+ if (missing.length === 0 && gates.every((gate, index) => gate === policy.gates[index])) return;
+ const next = { ...policy, version: policy.version + 1, gates: [...gates, ...missing] };
  const guarded: StateDatabase = {
   get: db.get.bind(db), listActions: db.listActions.bind(db),
   transaction: (body) => db.transaction(async (tx) => {

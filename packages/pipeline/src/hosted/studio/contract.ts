@@ -253,7 +253,7 @@ export interface StudioBindingState {
     readonly archiveDigest: string;
     readonly mediaDigests: readonly string[];
     readonly timeline: { readonly takes: readonly { readonly digest: string; readonly inFrame: number; readonly outFrame: number }[];
-      readonly transitions: readonly { readonly method: "cut" | "dissolve"; readonly frames: number }[] };
+      readonly transitions: readonly ({ readonly method: "cut" | "dissolve"; readonly frames: number } | { readonly method: "effect"; readonly frames: number; readonly effect: string })[] };
   };
   /** The series the production's own `series-state` names, with its artifacts, or null when the production has no episode state (L95). Absent: no series resolves. */
   readonly series?: { readonly seriesId: string; readonly artifacts: ReadonlyMap<string, StudioArtifactSnapshot> } | null;

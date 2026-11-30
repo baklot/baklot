@@ -1,6 +1,7 @@
 import { createHash } from "node:crypto";
 import { deserializeOtio, extractMediaReferences, type OtioTimeline, type OtioTrack, type OtioTrackChild } from "../../../../../assembly/src/otio/index.ts";
 import { withArtifactScope } from "../../../../../core/src/gcs-store.ts";
+import { TRANSITION_EFFECT_KINDS } from "../../../../../core/src/studio/documents/transition-intent.ts";
 import type { StudioBindingState, StudioRuntime } from "../contract.ts";
 import type { StudioAddress } from "../controller-core.ts";
 import { studioArtifactCurrency } from "../graph.ts";
@@ -8,7 +9,7 @@ import { editorialRenderFor } from "./renders.ts";
 
 type Evidence = NonNullable<StudioBindingState["editorialEvidence"]>;
 
-/** Interpret the actual OTIO video track, restoring both sides of every dissolve. */
+/** Interpret the actual OTIO video track, restoring both sides of every overlap. */
 export function finishedTimelineOf(timeline: OtioTimeline): Evidence["timeline"] {
   const fps = timeline.metadata?.backlot?.fps;
   if (typeof fps !== "number" || !Number.isSafeInteger(fps) || fps <= 0 || !Array.isArray(timeline.tracks?.children)) throw new Error("invalid timeline rate or tracks");
@@ -17,15 +18,21 @@ export function finishedTimelineOf(timeline: OtioTimeline): Evidence["timeline"]
   const children: readonly OtioTrackChild[] = video[0]!.children;
   const refs = new Map(extractMediaReferences(timeline).map((item) => [item.targetUrl, item.digest]));
   const takes: { digest: string; inFrame: number; outFrame: number }[] = [];
-  const transitions: { method: "cut" | "dissolve"; frames: number }[] = [];
-  let pending: { method: "dissolve"; frames: number } | null = null;
+  const transitions: Evidence["timeline"]["transitions"][number][] = [];
+  let pending: Evidence["timeline"]["transitions"][number] | null = null;
   for (let index = 0; index < children.length; index++) {
     const item = children[index]!;
     if (item.OTIO_SCHEMA === "Transition.1") {
-      if (!takes.length || pending || item.transition_type !== "SMPTE_Dissolve" || item.in_offset.rate !== fps || item.out_offset.rate !== fps
+      if (!takes.length || pending || item.in_offset.rate !== fps || item.out_offset.rate !== fps
         || !Number.isSafeInteger(item.in_offset.value) || !Number.isSafeInteger(item.out_offset.value) || item.in_offset.value < 0 || item.out_offset.value < 0
         || item.in_offset.value + item.out_offset.value < 1) throw new Error("invalid timeline transition");
-      pending = { method: "dissolve", frames: item.in_offset.value + item.out_offset.value };
+      const backlot = item.metadata?.["backlot"];
+      const effect = typeof backlot === "object" && backlot !== null && "effect" in backlot ? backlot.effect : undefined;
+      const frames = item.in_offset.value + item.out_offset.value;
+      if (item.transition_type === "SMPTE_Dissolve" && effect === undefined) pending = { method: "dissolve", frames };
+      else if (item.transition_type === "Custom_Transition" && typeof effect === "string" && item.name === effect
+        && TRANSITION_EFFECT_KINDS.some((kind) => kind === effect)) pending = { method: "effect", frames, effect };
+      else throw new Error("invalid timeline transition");
       continue;
     }
     if (item.OTIO_SCHEMA !== "Clip.2" || item.source_range === null) throw new Error("the picture track contains an unsupported item");

@@ -2,10 +2,12 @@ import { validateProductionPlanV3, type ProductionPlanV3 } from "../../../../../
 import { validateStoredTransitionIntent } from "../../../../../core/src/studio/documents/transition-intent.ts";
 import type { StudioReviewSource } from "../../../../../core/src/studio/review-media.ts";
 import type { StateDatabase } from "../../production-state.ts";
-import { loadStudioArtifacts, readStudioArtifact } from "../artifact-store.ts";
+import { readStudioArtifact } from "../artifact-store.ts";
 import type { StudioAddress } from "../controller-core.ts";
 import type { StudioArtifactSnapshot } from "../contract.ts";
 import { studioArtifactCurrency } from "../graph.ts";
+import { readStudioProductionView } from "../controller.ts";
+import { studioJoinNeedsHuman } from "../joins/gate-actions.ts";
 import { STUDIO_BRIDGE_HELD_LINE } from "../joins/bridges.ts";
 import { studioJoinLine, studioJoinsOf, studioPassageLine, studioPlanJoinLabel, type StudioJoin } from "../joins/joins.ts";
 import { UNKNOWN_MAKER } from "../production-stage-support.ts";
@@ -59,9 +61,8 @@ export function studioAnimaticJoins(source: StudioReviewSource, plan: Production
 }
 
 /**
- * What a given animatic's joins are labelled from: the plan that revision was made from (the production-plan revision it records as an input)
- * and the working intents as they stood when it was made, never the production's current plan and intents, which a later change may have
- * moved. A revision that records no plan is labelled from its working intents alone, and claims no more than their own words.
+ * What a given animatic's joins are labelled from: the plan and working intents it records as inputs, never the production's current
+ * documents. A missing or mismatched input contributes no label; older revisions without intent inputs claim no intent words.
  */
 export async function studioAnimaticJoinsInputs(db: StateDatabase, address: StudioAddress, version: number): Promise<{ readonly plan: ProductionPlanV3 | null; readonly artifacts: ReadonlyMap<string, StudioArtifactSnapshot> }> {
   const animatic = await readStudioArtifact(db, { ...address, artifactId: "animatic", revision: version });
@@ -71,14 +72,11 @@ export async function studioAnimaticJoinsInputs(db: StateDatabase, address: Stud
   const checked = recorded === null || recorded.revision.digest !== planRef?.digest ? null : validateProductionPlanV3(recorded.content);
   const plan = checked !== null && checked.valid && checked.plan !== undefined ? checked.plan : null;
   const artifacts = new Map<string, StudioArtifactSnapshot>();
-  for (const current of await loadStudioArtifacts(db, address, ["transition-intent"])) {
-    // The newest revision made no later than the animatic: step back through the revisions the intent has had.
-    for (let revision = current.revision; revision >= 1; revision--) {
-      const read = await readStudioArtifact(db, { ...address, artifactId: current.artifactId, revision });
-      if (read === null || read.revision.createdAt > animatic.revision.createdAt) continue;
-      artifacts.set(current.artifactId, { artifactId: current.artifactId, type: "transition-intent", revision, digest: read.revision.digest, content: read.content, inputDigest: null });
-      break;
-    }
+  for (const ref of animatic.revision.inputs ?? []) {
+    if (!ref.artifactId.startsWith("transition-intent/")) continue;
+    const read = await readStudioArtifact(db, { ...address, artifactId: ref.artifactId, revision: ref.revision });
+    if (read === null || read.revision.type !== "transition-intent" || read.revision.digest !== ref.digest) continue;
+    artifacts.set(ref.artifactId, { artifactId: ref.artifactId, type: "transition-intent", revision: ref.revision, digest: ref.digest, content: read.content, inputDigest: null });
   }
   return { plan, artifacts };
 }
@@ -101,6 +99,15 @@ export const stage: StudioStageModule = {
     const joins = studioAnimaticJoins(source, plan, artifacts);
     return { ...source, stageId: "bridges", title: "The animatic", joins };
   },
+  async callReadiness(ctx) {
+    if (!ctx.binding.plan.ok || (ctx.binding.plan.plan.passages.length === 0
+      && !ctx.binding.plan.plan.transitions.some((transition) => transition.method === "generated_bridge"))) return { ready: true };
+    const view = await readStudioProductionView(ctx.rt.db, ctx.address, ctx.rt.release ?? null);
+    if (!studioJoinNeedsHuman(view)) return { ready: true };
+    const reel = ctx.binding.artifacts.get("reel/takes");
+    return reel !== undefined && studioArtifactCurrency(ctx.binding, "reel/takes").current && !!ctx.rt.media
+      ? { ready: true } : { ready: false, line: "The current takes must be ready to play before you review the joins." };
+  },
   async made(ctx) {
     if (ctx.madeBy === null || !ctx.binding.plan.ok) return studioNothingMade();
     const plan = ctx.binding.plan.plan;
@@ -111,6 +118,18 @@ export const stage: StudioStageModule = {
     if (plan.passages.length > 0) blocks.push({ type: "heading", text: "Passages" }, { type: "list", items: plan.passages.map((passage) => studioPassageLine(passage)) });
     if (plan.transitions.some((transition) => transition.method === "generated_bridge") || plan.passages.some((passage) => passage.construction === "bridged")) {
       blocks.push({ type: "read", text: STUDIO_BRIDGE_HELD_LINE });
+    }
+    if (plan.passages.length > 0 || plan.transitions.some((transition) => transition.method === "generated_bridge")) {
+      const view = await readStudioProductionView(ctx.rt.db, ctx.address, ctx.rt.release ?? null);
+      if (studioJoinNeedsHuman(view)) {
+        blocks.push({ type: "read", text: "The join needs your review. Watch the current takes before accepting." });
+        const reel = ctx.binding.artifacts.get("reel/takes");
+        if (reel === undefined || !studioArtifactCurrency(ctx.binding, "reel/takes").current || !ctx.rt.media) return { kind: "document", madeBy: ctx.madeBy, blocks };
+        const made = await studioPlayerMade(ctx.rt as StudioReviewRuntime, ctx.address, {
+          stageId: "takes", madeBy: ctx.madeBy, title: "The takes", focus: "picture", versions: [reel.revision],
+        });
+        return { ...made, blocks };
+      }
     }
     const animatic = ctx.binding.artifacts.get("animatic");
     if (animatic === undefined || !("media" in ctx.rt) || !ctx.rt.media) {

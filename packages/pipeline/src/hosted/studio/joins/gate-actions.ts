@@ -1,5 +1,15 @@
 import type { EngineGate } from "../../../../../core/src/studio/common.ts";
-import { STUDIO_UNIT_GATES, studioProduceRefs, type StudioBindingState, type StudioUnitRef } from "../contract.ts";
+import { STUDIO_UNIT_GATES, studioDigest, studioProduceRefs, type StudioBindingState, type StudioUnitRef } from "../contract.ts";
+import { validateStageCall, type StageCall } from "../../../../../core/src/studio/stage-call.ts";
+import type { WorkflowEvidence, WorkflowHumanReview } from "../../workflow-graph.ts";
+import type { StudioProductionView } from "../controller.ts";
+import type { StudioHumanAuthority } from "../review.ts";
+import { studioAuthorityDecides, studioSubjectMedia } from "../control-standing.ts";
+import { studioArtifactCurrency, studioEvidenceNodes } from "../graph.ts";
+import { hostedProductionPath, StateConflict, type StateDatabase } from "../../production-state.ts";
+import { StateValueIntegrityError } from "../../state-values.ts";
+import { STUDIO_STAGE_CALL_HEAD_FORMAT } from "../kind.ts";
+import type { StudioAddress } from "../controller-core.ts";
 
 /**
  * The gate actions of passages and bridges (L-IJ 3.3). A passage is measured at its joins and then read by an agent; a generated bridge
@@ -39,4 +49,89 @@ export async function enqueueStudioJoinGateActions(steps: StudioJoinGateSteps, s
     if (await steps.agent(unit, review, measure)) changed = true;
   }
   return changed;
+}
+
+/** True when a measured join needs a person because its review agent cannot decide. */
+export function studioJoinNeedsHuman(view: StudioProductionView): boolean {
+  const nodes = studioEvidenceNodes(view.state);
+  return (view.evaluation?.units ?? []).some(({ unit }) => {
+    if (unit.kind !== "passage" && unit.kind !== "bridge") return false;
+    const result = view.evaluation!.graph.stations.flatMap((station) => station.units).find((item) => item.id === unit.id);
+    const { measure, review } = studioJoinGates(unit);
+    if (result?.gates.find((gate) => gate.id === measure)?.status !== "passed" || result.gates.find((gate) => gate.id === review)?.status === "passed") return false;
+    const matching = nodes.filter((node) => node.unitKind === unit.kind && node.gate === review && node.authority === "agent");
+    return matching.length === 0 || !studioAuthorityDecides({ nodes: matching, release: view.state.release, confirmed: view.checkCalls,
+      catalog: view.checkCatalog, mediaOf: (node) => studioSubjectMedia({ state: view.state, unit, node }) });
+  });
+}
+
+/** Bind the current measured join and the reel shown for its human review into the stage call. */
+export function studioJoinReviewMarkers(view: StudioProductionView): readonly { readonly id: string; readonly inputDigest: string }[] {
+  const reel = view.state.artifacts.get("reel/takes");
+  if (reel === undefined || !studioArtifactCurrency(view.state, "reel/takes").current) return [];
+  const nodes = studioEvidenceNodes(view.state);
+  return (view.evaluation?.units ?? []).flatMap(({ unit, bindings }) => {
+    if (unit.kind !== "passage" && unit.kind !== "bridge") return [];
+    const { measure, review } = studioJoinGates(unit);
+    const result = view.evaluation!.graph.stations.flatMap((station) => station.units).find((item) => item.id === unit.id);
+    const matching = nodes.filter((node) => node.unitKind === unit.kind && node.gate === review && node.authority === "agent");
+    if (result?.gates.find((gate) => gate.id === measure)?.status !== "passed" || bindings[measure] === undefined
+      || bindings.review === undefined || (matching.length > 0 && studioAuthorityDecides({ nodes: matching, release: view.state.release,
+        confirmed: view.checkCalls, catalog: view.checkCatalog, mediaOf: (node) => studioSubjectMedia({ state: view.state, unit, node }) }))) return [];
+    return [{ id: `join-review/${unit.id}`, inputDigest: studioDigest({ measure: bindings[measure], review: bindings.review,
+      reel: { revision: reel.revision, digest: reel.digest } }) }];
+  });
+}
+
+/** Project a current Transitions call into the existing human gate authority for the joins it actually measured. */
+export function studioJoinHumanAuthority(view: StudioProductionView, call: StageCall, accountId: string): StudioHumanAuthority {
+  const reviews: WorkflowHumanReview[] = [...view.human.humanAuthority.reviews];
+  const evidence: WorkflowEvidence[] = [...view.human.evidence];
+  if (call.call !== "accept" || call.actor.kind !== "person" || call.stageId !== "bridges"
+    || call.actor.accountId !== accountId || call.productionId !== view.production.id) return view.human;
+  const policyVersion = String(view.state.policy.version);
+  const markers = studioJoinReviewMarkers(view);
+  for (const unit of view.evaluation?.units ?? []) {
+    if (unit.unit.kind !== "passage" && unit.unit.kind !== "bridge") continue;
+    const marker = markers.find((item) => item.id === `join-review/${unit.unit.id}`);
+    if (marker === undefined || !call.binding.evidence.some((entry) => entry.id === marker.id && entry.inputDigest === marker.inputDigest)) continue;
+    const measure = unit.unit.kind === "passage" ? "technical" : "bridge_continuity";
+    const instrument = unit.unit.kind === "passage" ? "passage-join-instruments" : "bridge-continuity-composite";
+    const result = view.evaluation!.graph.stations.flatMap((station) => station.units).find((item) => item.id === unit.unit.id);
+    const binding = unit.authorityBindings.review?.human;
+    if (binding === undefined || result?.gates.find((gate) => gate.id === measure)?.status !== "passed") continue;
+    const measured = view.run?.evidence.some((item) => item.unitId === unit.unit.id && item.gate === measure && item.authority === "instrument"
+      && item.result === "pass" && item.instrumentAvailable && item.decides !== false
+      && call.binding.evidence.some((entry) => entry.id.startsWith(`${item.evidenceId}/${instrument}/`) && entry.inputDigest === item.binding.inputDigest));
+    if (!measured) continue;
+    const humanBinding = { stageId: "take", artifactDigest: binding.artifactDigest, inputDigest: binding.inputDigest,
+      rubricDigest: binding.rubricDigest, configDigest: binding.configDigest, eligibleReviewers: [call.actor.accountId],
+      ownerId: view.human.humanAuthority.production.ownerId, policyVersion };
+    const common = { station: "produce" as const, unitId: unit.unit.id, gate: "review", productionId: view.production.id,
+      productionRevision: view.production.revision, reviewVersion: call.id };
+    reviews.push({ ...common, binding: humanBinding, currentReviewVersion: call.id });
+    evidence.push({ ...common, binding, evidenceId: call.id, instrumentAvailable: true, result: "pass", authority: "human",
+      reviewerId: call.actor.accountId, policyVersion, recordedAt: call.createdAt });
+  }
+  return { humanAuthority: { ...view.human.humanAuthority, reviews }, evidence };
+}
+
+/** Read the latest Transitions call without importing the generated release into the controller's closure. */
+export async function readStudioJoinHumanAuthority(db: StateDatabase, address: StudioAddress, view: StudioProductionView): Promise<StudioHumanAuthority> {
+  if (view.evaluation === null || !view.evaluation.units.some((item) => item.unit.kind === "passage" || item.unit.kind === "bridge")) return view.human;
+  const path = `${hostedProductionPath(address.accountId, address.productionId)}/stageCalls/bridges`;
+  const head = await db.get<{ format: string; productionId: string; stageId: string; callIds: string[] }>(path);
+  if (head === null) return view.human;
+  if (head.format !== STUDIO_STAGE_CALL_HEAD_FORMAT || head.productionId !== address.productionId || head.stageId !== "bridges"
+    || !Array.isArray(head.callIds) || head.callIds.some((id) => typeof id !== "string" || !/^call_[A-Za-z0-9_-]{1,123}$/.test(id))
+    || new Set(head.callIds).size !== head.callIds.length) throw new StateValueIntegrityError("invalid stage calls head");
+  const id = head.callIds.at(-1);
+  if (id === undefined) return view.human;
+  const checked = validateStageCall(await db.get<unknown>(`${path}/records/${id}`));
+  if (!checked.valid || checked.value.id !== id || checked.value.stageId !== "bridges" || checked.value.productionId !== address.productionId
+    || checked.value.binding.digest !== studioDigest({ artifacts: checked.value.binding.artifacts, evidence: checked.value.binding.evidence })) {
+    throw new StateValueIntegrityError(`stage call ${id} is missing or invalid`);
+  }
+  if (studioDigest(head) !== studioDigest(await db.get(path))) throw new StateConflict("Transitions calls changed while the production was read");
+  return studioJoinHumanAuthority(view, checked.value, address.accountId);
 }

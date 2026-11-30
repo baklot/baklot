@@ -10,9 +10,9 @@ import type { StateDatabase } from "../../production-state.ts";
 import { readStudioArtifact } from "../artifact-store.ts";
 import { loadJsonValue } from "../../state-values.ts";
 import { readStageAgentState } from "../agent-records.ts";
-import { shotUnit, studioPassageResolve, studioProductionScope, type StudioBindingState, type StudioRuntime } from "../contract.ts";
+import { studioProductionScope, type StudioBindingState, type StudioRuntime } from "../contract.ts";
 import type { StudioAddress } from "../controller-core.ts";
-import { itemStarts } from "../edit-decision.ts";
+import { expandPassageTimeline, itemStarts } from "../edit-decision.ts";
 import { readMediaFacts } from "./facts.ts";
 
 /** Speakers attached to authored voice lines, without re-resolving their timing. */
@@ -179,31 +179,22 @@ export async function cutModelOfCandidate(rt: StudioRuntime, address: StudioAddr
  * resolved stays an item with no source, which the render refuses. The media of a segment is the accepted take, never a digest of the passage.
  */
 export function expandResolvedPassages(model: StudioCutModel, state: StudioBindingState): StudioCutModel {
-  if (!state.plan.ok || !model.timeline.items.some((item) => item.kind === "passage")) return model;
-  const plan = state.plan.plan;
-  const placed = new Map(model.timeline.items.flatMap((item) => item.kind === "passage" ? [[item.passageId, item.digest] as const] : []));
-  const items: StudioCutItem[] = [];
-  const joins: StudioCutModel["joins"][number][] = [];
-  model.items.filter((item) => item.track === "V1").forEach((item, index) => {
-    const resolved = placed.has(item.id) ? studioPassageResolve(state, item.id) : null;
-    const expanded = resolved !== null && resolved.digest === placed.get(item.id) ? resolved.segments : null;
-    const segments = expanded?.map((shotId) => ({ shotId, shot: plan.shots.find((candidate) => candidate.id === shotId), take: state.qualified?.get("accepted")?.get(shotUnit(shotId).id) }));
-    const complete = segments !== undefined && segments.every((segment) => segment.shot !== undefined && segment.take !== undefined && "digest" in segment.take && state.artifacts.has(segment.take.artifactId));
-    if (!complete) items.push(item);
-    else {
-      let at = item.start;
-      segments.forEach(({ shotId, shot, take }, inner) => {
-        const entry = take as { readonly artifactId: string; readonly digest: string };
-        const target = shot!.targetFrames;
-        items.push({ track: "V1", id: shotId, label: shotId, description: null, start: at, duration: target, shotId, cueId: null, placement: null,
-          source: { artifactId: entry.artifactId, revision: state.artifacts.get(entry.artifactId)!.revision, digest: entry.digest, inFrame: shot!.handleFrames, outFrame: shot!.handleFrames + target } });
-        if (inner > 0) joins.push({ at, from: segments[inner - 1]!.shotId, to: shotId, method: "cut", frames: 0 });
-        at += target;
-      });
-    }
-    const outgoing = model.joins[index];
-    if (outgoing !== undefined) joins.push(outgoing);
+  if (!model.timeline.items.some((item) => item.kind === "passage")) return model;
+  const timeline = expandPassageTimeline(model.timeline, state);
+  if (timeline === null) return model;
+  const starts = itemStarts(timeline);
+  const originals = new Set(model.timeline.items.flatMap((item) => item.kind === "passage" ? [] : [item.shotId]));
+  const picture = new Map(model.items.filter((item) => item.track === "V1" && originals.has(item.id)).map((item) => [item.id, item]));
+  const items: StudioCutItem[] = timeline.items.map((item) => {
+    const id = item.kind === "passage" ? item.passageId : item.shotId;
+    const original = picture.get(id);
+    if (original) return original;
+    if (item.kind !== "take") throw new Error(`passage segment ${id} has no accepted take`);
+    return { track: "V1", id, label: id, description: null, start: starts.get(id)!, duration: item.outFrame - item.inFrame,
+      shotId: id, cueId: null, placement: null, source: { ...item.take, inFrame: item.inFrame, outFrame: item.outFrame } };
   });
+  const joins = timeline.transitions.map((join) => ({ at: starts.get(join.to)!, from: join.from, to: join.to, method: join.method,
+    frames: join.frames, ...(join.effect === undefined ? {} : { effect: join.effect.kind }) }));
   return { ...model, items: [...items, ...model.items.filter((item) => item.track !== "V1")], joins };
 }
 

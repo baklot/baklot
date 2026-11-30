@@ -68,7 +68,13 @@ export function joinsWorldOver(db: StateDatabase, release: StudioGateRelease, ad
   const clip = passageClip();
   // SH04 follows SH03 in the stitched passage: it starts on SH03's last frame, so the join between them has no visible cut.
   const takes = new RecordingTakeTransport({ SH01: clip, SH02: clip, SH03: clip, SH04: passageFollowClip() });
-  const runtime = runtimeOf(release, spend, new RoutedTransport(spend, variedStills(), takes), address.accountId);
+  const base = runtimeOf(release, spend, new RoutedTransport(spend, variedStills(), takes), address.accountId);
+  const runtime = {
+    ...base, renderer: {
+      ...base.renderer, render: async (input: Parameters<NonNullable<typeof base.renderer>["render"]>[0]) =>
+        input.artifact === "take" ? { bytes: clip, mediaType: "video/mp4", ...(input.startFrame === null ? {} : { usedStartFrame: input.startFrame }) } : base.renderer!.render(input)
+    }
+  };
   const render = localRenderTools(db, runtime.artifacts);
   return { db, release, address, rt: { ...studioRuntime(db, release), tools: render.tools, media: render.media, measure: decoderMeasurePort(runtime.artifacts) }, runtime };
 }
@@ -127,17 +133,19 @@ async function newestRound(w: World): Promise<{ readonly stage: string; readonly
  * take. Returns what the driver made, in order, as `artifact:shot`; the still it cut is `passage-still:SH04`. `owner` is the person who
  * opens the rounds (the production's owner, for a world over a lane's own production).
  */
-export async function driveJoinsToPassage(w: World, owner = OWNER, passageStill?: NonNullable<StudioProductionDeps["passageStill"]>): Promise<readonly string[]> {
+export async function driveJoinsToPassage(w: World, owner = OWNER, passageStill?: NonNullable<StudioProductionDeps["passageStill"]>, stopAtTechnicalPass = false): Promise<readonly string[]> {
   const address = addressOf(w);
   await acceptStage(w.db, "references", undefined, address, owner);
   await acceptStage(w.db, "shot-plan", undefined, address, owner);
   const made: string[] = [];
   const decided = new Set<string>();
-  const deps: StudioProductionDeps = { ...DEPS, passageStill: passageStill ?? (async (...args) => {
-    const cut = await extractStudioPassageStill(...args);
-    if (cut.kind === "made") made.push(`passage-still:${args[2]}`);
-    return cut;
-  }) };
+  const deps: StudioProductionDeps = {
+    ...DEPS, passageStill: passageStill ?? (async (...args) => {
+      const cut = await extractStudioPassageStill(...args);
+      if (cut.kind === "made") made.push(`passage-still:${args[2]}`);
+      return cut;
+    })
+  };
   for (let turn = 0; turn < 10; turn++) {
     const payloads = (await makeAll(w, deps)).map((payload) => `${payload.artifact}:${payload.shotId}`);
     made.push(...payloads);
@@ -165,6 +173,11 @@ export async function driveJoinsToPassage(w: World, owner = OWNER, passageStill?
     // The passage's measuring gate is measured by the loop (joins/gate-actions.ts); the driver then resolves the unit it has passed.
     await advanceStudio(w.db, address, w.rt);
     await driveStudioProduction(w, deps);
+    if (stopAtTechnicalPass) {
+      const view = await readStudioWorkflow(w.db, address, { release: w.release });
+      const passage = view.graph?.stations.flatMap((station) => station.units).find((unit) => unit.id === "passage/P1");
+      if (passage?.gates.find((gate) => gate.id === "technical")?.status === "passed") break;
+    }
     if ((await joinsUnitStatuses(w))["passage/P1"] === "passed") break;
   }
   return made;

@@ -313,6 +313,8 @@ export async function makeStudioAnimatic(rt: StudioAnimaticMakeRuntime, address:
     const document = found.document;
     const drawn = studioRenderableJoin({ method: document.method, frames: document.frames, effect: document.effect });
     if (drawn === null) return { kind: "held", reason: "sources_missing", detail: `The join from ${found.from} to ${found.to} cannot be drawn in the animatic.` };
+    const intent = state.artifacts.get(`transition-intent/${found.from}~${found.to}`)!;
+    refs.push({ artifactId: intent.artifactId, revision: intent.revision, digest: intent.digest });
     joins.push(drawn.method === "effect" ? { method: "effect", effect: drawn.effect, frames: drawn.frames } : { method: drawn.method, frames: drawn.frames });
   }
   const shots: StudioAnimaticSources["shots"][number][] = [];

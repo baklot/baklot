@@ -156,7 +156,7 @@ export async function advanceEditorial(rt: StudioRuntime, address: StudioAddress
   }
   const timeline = state.artifacts.get("timeline"), sound = state.artifacts.get("sound-edit");
   if (timeline && sound && studioArtifactCurrency(graphStateOf(state), "timeline").current && studioArtifactCurrency(graphStateOf(state), "sound-edit").current) {
-    await rederiveStudioEditDecision(rt.db, address, { expectedEpoch: epoch, ...(rt.clock ? { clock: rt.clock } : {}), summary: await decisionSummary(rt, address, state) });
+    await rederiveStudioEditDecision(rt.db, address, { expectedEpoch: epoch, release: rt.release ?? STUDIO_GATE_RELEASE, ...(rt.clock ? { clock: rt.clock } : {}), summary: await decisionSummary(rt, address, state) });
     view = await readStudioProductionView(rt.db, address, rt.release ?? STUDIO_GATE_RELEASE);
     state = view.state;
     await recordAcceptedEditorialCalls(rt, address, epoch);

@@ -60,7 +60,7 @@ import { STUDIO_INSTRUMENTS, type StudioInstrumentDeps, type StudioInstrumentReg
 import type { StudioMediaSubjects, StudioMeasurePort, StudioMeasureScope } from "./instruments/media/port.ts";
 import type { EditJudge } from "./edit-judge.ts";
 import type { StudioGenerationClaim } from "./generation-claim.ts";
-import { loadStudioCheckCalls, studioAuthorityDecides, studioAuthorityUnarmed, studioCheckArming, studioCheckStanding, studioEmptyMeansNotApplicable, studioInstrumentCost, type StudioConfirmedChecks } from "./control-standing.ts";
+import { loadStudioCheckCalls, studioAuthorityDecides, studioAuthorityUnarmed, studioCheckArming, studioCheckStanding, studioEmptyMeansNotApplicable, studioInstrumentCost, studioSubjectMedia, type StudioConfirmedChecks } from "./control-standing.ts";
 import { readStudioProduction } from "./production.ts";
 import { STUDIO_GATE_RELEASE } from "./release-data.ts";
 import { assertStudioWorkActive, readStudioReviewedRelease, studioReleaseScope, StudioWorkStopped, type StudioResumeGate } from "./resume-hold.ts";
@@ -718,10 +718,11 @@ async function enqueueUnitAgentGate(loop: Loop, unit: StudioUnitRef, station: st
  if (evidenceOn(view.run, gate, "agent", bound.binding, unit.id).length > 0) return false;
  const confirmed = await loadStudioCheckCalls(loop.db, loop.rt.release, loop.rt.deps.catalog ?? []);
  const nodes = studioEvidenceNodes(view.state).filter((node) => node.unitKind === unit.kind && node.gate === gate && node.authority === "agent");
- const blocked = nodes.find((node) => studioAuthorityUnarmed({ nodes: [node], release: loop.rt.release, confirmed, catalog: loop.rt.deps.catalog ?? [] }))
-  // A join's review is advisory until its agent is confirmed (D3): unarmed, a person is the check, so no machine action is queued for it.
+ const standing = { release: loop.rt.release, confirmed, catalog: loop.rt.deps.catalog ?? [], mediaOf: (node: StudioEvidenceNode) => studioSubjectMedia({ state: view.state, unit, node }) };
+ const blocked = nodes.find((node) => studioAuthorityUnarmed({ ...standing, nodes: [node] }))
+  // An unconfirmed join review requires a person instead of queueing a machine read.
   ?? (unit.kind === "passage" || unit.kind === "bridge"
-   ? nodes.find((node) => !studioAuthorityDecides({ nodes: [node], release: loop.rt.release, confirmed, catalog: loop.rt.deps.catalog ?? [] }))
+   ? nodes.find((node) => !studioAuthorityDecides({ ...standing, nodes: [node] }))
    : undefined);
  if (blocked !== undefined) {
   loop.waiting.push({ step: `${waitLabel(unit, gate)} agent`, reasons: [`unarmed: ${blocked.instrument}`] });

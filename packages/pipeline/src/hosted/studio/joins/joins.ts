@@ -67,8 +67,8 @@ export function studioJoinHow(join: StudioJoin, plan: ProductionPlanV3 | null, b
     const correspondence = "correspondence" in document && document.correspondence !== undefined ? document.correspondence : "graphic";
     how = `match cut on the ${CORRESPONDENCE_WORDS[correspondence] ?? correspondence}`;
   } else how = `generated bridge over ${document.frames} frames${bridgeArmed ? "" : ", held"}`;
-  if (document.audioRelation === "j_cut") how += `, sound starts ${document.audioOverlapFrames ?? 0} frames before the picture`;
-  if (document.audioRelation === "l_cut") how += `, sound carries ${document.audioOverlapFrames ?? 0} frames past the cut`;
+  if (document.audioRelation === "j_cut") how += document.audioOverlapFrames === undefined ? ", sound starts before the picture (overlap not specified)" : `, sound starts ${document.audioOverlapFrames} frames before the picture`;
+  if (document.audioRelation === "l_cut") how += document.audioOverlapFrames === undefined ? ", sound carries past the cut (overlap not specified)" : `, sound carries ${document.audioOverlapFrames} frames past the cut`;
   if (document.audioRelation === "continuous_bed") how += ", the music runs under it";
   if (plan !== null && document.method !== "cut" && document.frames > 0) {
     for (const shotId of [join.from, join.to]) {

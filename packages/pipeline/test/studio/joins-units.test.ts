@@ -61,7 +61,7 @@ describe("units of a plan with a passage and a generated bridge", () => {
     await seedJoinsProduction(db);
     const policy = await readStudioPolicy(db, ADDRESS);
     const records = policy.gates.filter((gate) => gate.unitKind === "passage" || gate.unitKind === "bridge").map((gate) => [gate.unitKind, gate.gate, gate.authorities.join("+")]);
-    expect(records).toEqual([["passage", "technical", "instrument"], ["passage", "review", "agent"], ["bridge", "bridge_continuity", "instrument"], ["bridge", "review", "agent"]]);
+    expect(records).toEqual([["passage", "technical", "instrument"], ["passage", "review", "agent+human"], ["bridge", "bridge_continuity", "instrument"], ["bridge", "review", "agent+human"]]);
   });
 
   test("a passage resolves to its document and the accepted take of each segment, and to nothing until each segment has one", async () => {
