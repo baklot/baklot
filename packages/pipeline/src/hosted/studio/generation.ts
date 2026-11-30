@@ -34,6 +34,7 @@ import { loadStudioAppliedEscalations } from "./applied-escalations.ts";
 import { studioShotAttempts } from "./attempts.ts";
 import { coverageKey, STUDIO_ACT_USE_FORMAT, studioActCoverage, studioActPaths, studioAttemptHeld, studioPersonsAct, studioRetryNamesHold, type StudioActUseRecord } from "./production-authority.ts";
 import { studioShotWork } from "./production-starts.ts";
+import { StudioCallBudgetExceeded, StudioConfirmedPriceRequired } from "./call-budget.ts";
 import {
  assertActive,
  asJson,
@@ -629,6 +630,7 @@ export async function beginStudioGeneration(db: StateDatabase, address: StudioAd
  const begun = await new OperationRepository(db, accountId, { maxClockSkewMs: runtime.maxClockSkewMs, clock: runtime.clock ?? Date.now, authority: once }).beginOperation({ productionId, expectedRevision: claim.expectedRevision, lease: claim.lease, logicalStepId: payload.logicalStepId, inputBindingDigest: prepared.requestDigest }).catch((error: unknown) => {
   // A grant withdrawn between the preparation and the reservation stops the spend inside the transaction: nothing was reserved, so the work is held with the sentence.
   if (error instanceof StudioRightsHeld) throw new StudioAdmissionHeld(error.reason, error.detail);
+  if (error instanceof StudioCallBudgetExceeded || error instanceof StudioConfirmedPriceRequired) throw new StudioAdmissionHeld("spend_refused", error.message);
   throw error;
  });
  if (begun.disposition !== "send") refuse("the operation is already in flight", [begun.operation.state]);

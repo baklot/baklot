@@ -218,6 +218,29 @@ test("a class absent from a finite allowance holds without spending a try and th
   await confirmAndRunHeldTake(world);
 });
 
+test("a reservation losing its allowance after admission records a held take the owner can reprice", async () => {
+  const world = await stillRoundWorld();
+  const { budgetId } = await approveSources(world);
+  expect((await runAction(world.db, world.runtime, (await nextAction(world)).id)).outcome.outcome).toBe("result");
+  const action = await nextAction(world);
+  expect(action.payload.shotId).toBe("SH02");
+  let changed = false;
+  const runtime = { ...world.runtime, quotes: { quote: async (input: Parameters<typeof world.runtime.quotes.quote>[0]) => {
+    const quote = await world.runtime.quotes.quote(input);
+    if (!changed) {
+      changed = true;
+      const budget = (await readStudioCallBudget(world.db, ADDRESS, budgetId))!;
+      await world.db.transaction(async (tx) => tx.set(studioCallBudgetPath(ADDRESS, budgetId), { ...budget, allowance: [] }));
+    }
+    return quote;
+  } } };
+  const before = world.runtime.routed.takes.sent.length;
+  expect((await runAction(world.db, runtime, action.id)).outcome).toMatchObject({ outcome: "held", reason: "spend_refused" });
+  expect(changed).toBe(true);
+  expect(world.runtime.routed.takes.sent).toHaveLength(before);
+  await confirmAndRunHeldTake(world);
+});
+
 test("ambiguous simultaneous acts hold a take until the owner confirms a new retry", async () => {
   const world = await stillRoundWorld();
   await approveSources(world);
