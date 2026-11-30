@@ -11,6 +11,10 @@ import { prepareStudioOpenWork } from "./open-work-index.ts";
 type StudioAddress = { readonly accountId: string; readonly productionId: string };
 export type StudioJournalAct = Exclude<StudioAct, { readonly kind: "commission" | "restored" | "action_finished" }>;
 export interface StudioActToken { readonly key: string; readonly tokenId: string }
+/** The pause before a failed delivery is tried again: a minute, doubling with each failure up to an hour. `failures` is the count before this one. */
+export function studioJournalBackoffMs(failures: number): number {
+  return Math.min(3_600_000, 60_000 * 2 ** Math.min(failures, 6));
+}
 export interface StudioJournalEntry extends StudioActToken {
   readonly act: StudioJournalAct;
   readonly dueAtMs: number;

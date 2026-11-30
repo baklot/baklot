@@ -16,6 +16,11 @@ export interface MailMessage {
   readonly text: string;
   readonly html: string;
   readonly inline: readonly MailInlineImage[];
+  /**
+   * Resend's `Idempotency-Key`: a second request with the same key within 24 hours gets the first one's answer and sends nothing.
+   * Up to 256 characters. A guard against a duplicate only; whoever sends decides alone whether a message is owed.
+   */
+  readonly idempotencyKey?: string;
 }
 
 export interface EmailSender {
@@ -57,6 +62,7 @@ export function createResendSender(options: ResendSenderOptions): EmailSender {
           authorization: `Bearer ${options.apiKey}`,
           "content-type": "application/json",
           "user-agent": STUDIO_USER_AGENT,
+          ...(message.idempotencyKey === undefined ? {} : { "idempotency-key": message.idempotencyKey }),
         },
         body: JSON.stringify({
           from: message.from,

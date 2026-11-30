@@ -40,6 +40,7 @@ import { publishStudioStartFrame } from "../../../packages/pipeline/src/hosted/s
 import { STUDIO_GATE_RELEASE } from "../../../packages/pipeline/src/hosted/studio/release-data.ts";
 import { afterStudioAct } from "../../../packages/pipeline/src/hosted/studio/after-act.ts";
 import { deliverStudioJournalAct } from "../../../packages/pipeline/src/hosted/studio/act-journal.ts";
+import { deliverReviewNotices, reviewNoticeSenderOf } from "../../../packages/pipeline/src/hosted/studio/review-notices.ts";
 import { requestAgentWorkDispatch } from "../../../packages/pipeline/src/hosted/studio/agent-dispatch.ts";
 import { retireObsoleteStudioRevisionReads } from "../../../packages/pipeline/src/hosted/studio/agent-work.ts";
 import { loadStudioAgentTasks } from "../../../packages/pipeline/src/hosted/studio/agent-instructions.ts";
@@ -860,6 +861,10 @@ export function studioWorkRuntime(deps: StudioServerDeps, studio: StudioRuntime,
   },
   afterWork: (address, actionId, expectedEpoch, scope) => afterStudioAct(studio, address, { kind: "action_finished", actionId }, expectedEpoch, scope),
   deliverJournalAct: (address, token, expectedEpoch) => deliverStudioJournalAct(studio, address, token, expectedEpoch),
+  async deliverReviewNotices(address) {
+   const send = reviewNoticeSenderOf(studio);
+   if (send !== null) await deliverReviewNotices(studio, address, send);
+  },
   async resumeGates(address, gates, expectedEpoch, untilMs) {
    await resumeStudioInstrumentGates(db, address, gates, {
     isProven: studio.isProven, catalog: studio.catalog, measure: studio.measure, editJudge: studio.editJudge, clock, untilMs,

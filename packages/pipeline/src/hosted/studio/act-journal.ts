@@ -4,7 +4,7 @@ import { assertStateMutationBudget } from "../state-values.ts";
 import { studioDigest, type StudioRuntime } from "./contract.ts";
 import type { StudioAddress } from "./controller-core.ts";
 import { readStudioReviewedRelease, readStudioWorkFence, studioReleaseScope } from "./resume-hold.ts";
-import { readStudioActJournal, studioActJournalPath, type StudioActJournal, type StudioActToken } from "./act-journal-store.ts";
+import { readStudioActJournal, studioActJournalPath, studioJournalBackoffMs, type StudioActJournal, type StudioActToken } from "./act-journal-store.ts";
 import { studioJournalEntryHeld } from "./follow-on.ts";
 import { StudioFollowOnWaiting, StudioProductionWaiting, STUDIO_WAITING_RETRY_MS } from "./held-gates.ts";
 
@@ -48,7 +48,7 @@ export async function deliverStudioJournalAct(rt: StudioRuntime, address: Studio
       // A concurrent delivery may already have scheduled this same token.
       if (saved.failures !== entry.failures || saved.dueAtMs !== entry.dueAtMs) return true;
       const failures = saved.failures + 1;
-      const delay = Math.min(3_600_000, 60_000 * 2 ** Math.min(saved.failures, 6));
+      const delay = studioJournalBackoffMs(saved.failures);
       const dueAtMs = (rt.clock ?? Date.now)() + delay;
       if (!Number.isSafeInteger(failures) || !Number.isSafeInteger(dueAtMs) || dueAtMs < 0) throw new StateConflict("act journal retry overflow");
       const next = { format: "studio-act-journal-v1", entries: { ...current!.entries, [token.key]: { ...saved, failures, dueAtMs } } } satisfies StudioActJournal;

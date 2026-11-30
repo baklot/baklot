@@ -22,6 +22,7 @@ import { STUDIO_OPEN_WORK_IDLE_PASSES, STUDIO_OPEN_WORK_INDEX_PATH as INDEX_PATH
 import { readStudioStudyRequests, type StudioStudyRequest } from "./study-request.ts";
 import { studioDigest } from "./contract.ts";
 import { studioAnimaticWorkPath } from "./animatic-record.ts";
+import { hasPendingReviewNotices } from "./review-notices.ts";
 import { readStudioTranscriptionJobs } from "./audio/transcription-work.ts";
 
 const OPEN_STATES: Readonly<Partial<Record<ProviderOperation["state"], true>>> = { reserved: true, dispatching: true, acknowledged: true, result_ready: true, unknown: true };
@@ -51,11 +52,11 @@ export async function clearStudioOpenWork(db: StateDatabase, address: StudioAddr
   if (OPEN_STATES[operation.state]) return false;
  }
  return db.transaction(async (tx) => {
-  const [stored, currentProduction, obligations, journal, fence, hold, agentIndex, accountOpen, animaticWork, transcriptions] = await Promise.all([
+  const [stored, currentProduction, obligations, journal, fence, hold, agentIndex, accountOpen, animaticWork, transcriptions, pendingNotices] = await Promise.all([
    tx.get<StudioOpenWorkIndex>(INDEX_PATH), tx.get<Production>(productionPath), readStudioAfterWork(tx, address),
    readStudioActJournal(tx, address), readStudioWorkFence(tx, address), readStudioResumeHold(tx, address),
    readAgentWorkIndex(tx, address), readAgentWorkOpen(tx, address.accountId), tx.get<unknown>(studioAnimaticWorkPath(address)),
-   readStudioTranscriptionJobs(tx, address),
+   readStudioTranscriptionJobs(tx, address), hasPendingReviewNotices(tx, address),
   ]);
   const rendererWait = currentProduction && !terminalProduction(currentProduction) ? await readStudioRendererWait(tx, address) : [];
   const index = checkedIndex(stored);
@@ -63,7 +64,9 @@ export async function clearStudioOpenWork(db: StateDatabase, address: StudioAddr
   if (fence.state !== "active" || fence.epoch !== workFence.epoch || current === undefined || current.revision !== before.revision) return false;
   if (!currentProduction || (terminal && currentProduction.status !== "completed" && currentProduction.status !== "cancelled")) return false;
   if (obligations && Object.keys(obligations.obligations).length > 0) return false;
-  if (journal && Object.keys(journal.entries).length > 0) return false;
+ if (journal && Object.keys(journal.entries).length > 0) return false;
+ // A person owed the "review is open" mail keeps the production in discovery until the mail is sent, skipped or refused for good.
+ if (pendingNotices) return false;
   // An animatic render in flight belongs to the sweep: the deployed job that renders it cannot tell the studio it has finished.
   if (animaticWork !== null) return false;
   if (!terminalProduction(currentProduction) && transcriptions !== null && Object.values(transcriptions.jobs).some((job) => job.state !== "done")) return false;
@@ -116,6 +119,8 @@ export interface StudioWorkRuntime {
  stepGeneration(address: StudioAddress, actionId: string, untilMs: number, expectedEpoch?: string | null): Promise<StudioWorkStep>;
  afterWork(address: StudioAddress, actionId: string, expectedEpoch: string | null, scope?: StudioReplayScope): Promise<"delivered" | "stopped" | "held">;
  deliverJournalAct?(address: StudioAddress, token: StudioActToken, expectedEpoch: string | null): Promise<"delivered" | "stopped" | "held" | "waiting">;
+ /** Sends the "review is open" mail still owed for the production, from its notice records. Absent in a process with no mail to send. */
+ deliverReviewNotices?(address: StudioAddress, expectedEpoch: string | null): Promise<void>;
  resumeGates?(address: StudioAddress, gates: readonly StudioResumeGate[], expectedEpoch: string | null, untilMs: number): Promise<void>;
  dispatchAgentWork?(address: StudioAddress, expectedEpoch: string | null): Promise<{ readonly ok: true } | { readonly ok: false; readonly error: unknown; readonly deferred?: true }>;
  retireAgentReads?(address: StudioAddress, expectedEpoch: string | null, after?: string): Promise<{ readonly retired: number; readonly nextCursor: string | null }>;
@@ -1020,6 +1025,13 @@ async function recoverJournal(rt: StudioWorkRuntime, address: StudioAddress, unt
  }
 }
 
+/** Sends the "review is open" mail a crash or a refusal left unsent. The record names what is owed; nothing is scanned for it. */
+async function recoverReviewNotices(rt: StudioWorkRuntime, address: StudioAddress, epoch: string | null): Promise<void> {
+ if (!rt.deliverReviewNotices || !await hasPendingReviewNotices(rt.db, address)) return;
+ await assertStudioWorkActive(rt.db, address, epoch);
+ await rt.deliverReviewNotices(address, epoch);
+}
+
 const WAKE_LAUNCH_RETRY_MS = 60_000;
 interface RetirementCursor {
  readonly format: "studio-agent-retirement-cursor-v1";
@@ -1203,6 +1215,7 @@ async function workProduction(rt: StudioWorkRuntime, address: StudioAddress, unt
  catch (error) { if (reportFailure(error)) return; }
  try {
   await recoverJournal(rt, address, untilMs, epoch);
+  await recoverReviewNotices(rt, address, epoch);
   await recoverAfterWork(rt, address, untilMs, epoch);
  } catch (error) { if (reportFailure(error)) return; }
  try {
