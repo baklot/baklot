@@ -60,3 +60,47 @@ export function buildStudioHandoffTimeline(input: StudioHandoffInput): OtioTimel
     tracks: { OTIO_SCHEMA: "Stack.1", children: tracks, markers }
   } as unknown as OtioTimeline; // The shared OTIO type narrows metadata to assembly-only fields.
 }
+
+/** Build an approver's timeline from the stored handoff without carrying private fields forward. */
+export function studioMemberHandoffTimeline(stored: OtioTimeline): OtioTimeline {
+  const backlot = stored.metadata.backlot as unknown as {
+    profile: string; production: string;
+    editDecision: { revision: number; digest: string };
+    master: { deliverableId: string; artifactId: string; revision: number; digest: string };
+  };
+  const timeRange = (value: NonNullable<OtioClip["source_range"]>) => ({
+    OTIO_SCHEMA: "TimeRange.1" as const,
+    start_time: { OTIO_SCHEMA: "RationalTime.1" as const, value: value.start_time.value, rate: value.start_time.rate },
+    duration: { OTIO_SCHEMA: "RationalTime.1" as const, value: value.duration.value, rate: value.duration.rate },
+  });
+  return {
+    OTIO_SCHEMA: "Timeline.1", name: stored.name,
+    metadata: { backlot: {
+      profile: backlot.profile, production: backlot.production,
+      editDecision: { revision: backlot.editDecision.revision, digest: backlot.editDecision.digest },
+      master: { deliverableId: backlot.master.deliverableId, artifactId: backlot.master.artifactId, revision: backlot.master.revision, digest: backlot.master.digest },
+    } },
+    tracks: {
+      OTIO_SCHEMA: "Stack.1",
+      children: stored.tracks.children.filter((track): track is OtioTrack => track.OTIO_SCHEMA === "Track.1").map((track) => ({
+        OTIO_SCHEMA: "Track.1", name: track.name, kind: track.kind,
+        children: track.children.filter((child): child is OtioClip => child.OTIO_SCHEMA === "Clip.2").map((clip) => {
+          const reference = clip.media_references.DEFAULT_MEDIA!;
+          return {
+            OTIO_SCHEMA: "Clip.2", name: clip.name,
+            source_range: clip.source_range === null ? null : timeRange(clip.source_range),
+            media_references: { DEFAULT_MEDIA: {
+              OTIO_SCHEMA: "ExternalReference.1", target_url: reference.target_url,
+              available_range: reference.available_range == null ? reference.available_range : timeRange(reference.available_range),
+            } },
+            active_media_reference_key: clip.active_media_reference_key,
+          };
+        }),
+      })),
+      markers: (stored.tracks.markers ?? []).filter((marker) => marker.color === "GREEN" || marker.color === "BLUE").map((marker) => ({
+        OTIO_SCHEMA: marker.OTIO_SCHEMA, name: marker.name, color: marker.color, comment: marker.comment,
+        marked_range: timeRange(marker.marked_range),
+      })),
+    },
+  } as unknown as OtioTimeline;
+}
