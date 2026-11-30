@@ -3,7 +3,7 @@ import { artifactIdSchema, digestSchema, positiveIntegerSchema, providerIdSchema
 import { studioGuaranteeIdSchema } from "./guarantees.ts";
 import { validateWithZod, type StudioValidationResult } from "./validation.ts";
 
-export const STUDIO_TECHNIQUE_RUN_SCHEMA_SHA256 = "90fafd8f81313df636a0ce30ca3e6e8b9c25e68279c2c99ea5310868fd7de98e";
+export const STUDIO_TECHNIQUE_RUN_SCHEMA_SHA256 = "ef5e8f9e58799e0614461cee7674a50342552abcff415c9389382310de00f5a9";
 export const STUDIO_TECHNIQUE_RUN_FORMAT = "studio-technique-run-v1";
 const text = z.string().min(1);
 const id = z.string().regex(/^[a-z][a-z0-9-]*$/);
@@ -17,7 +17,7 @@ const measurement = z.object({ guarantee: studioGuaranteeIdSchema, tool: id.opti
 export const studioTechniqueRunSchema = z.object({
   schemaVersion: z.literal(1), runId: recordIdSchema, techniqueId: id, registryDigest: digestSchema, implementationDigest: digestSchema.optional(),
   requirements: z.array(z.object({ guarantee: studioGuaranteeIdSchema, from }).strict()),
-  tools: z.array(z.object({ id, version: text, argv: z.array(text) }).strict()),
+  tools: z.array(z.object({ id, version: text, argv: z.array(text), reportedRuntime: z.object({ interpreter: text, python: text, cv2: text }).strict().optional() }).strict()),
   models: z.array(z.object({ provider: providerIdSchema, model: text, operationId: recordIdSchema }).strict()),
   measurements: z.array(measurement),
   outputs: z.array(z.object({ artifactId: artifactIdSchema, revision: positiveIntegerSchema, digest: digestSchema }).strict()),

@@ -58,6 +58,28 @@ export function requestAgentWorkDispatch(rt: StudioRuntime, address: StudioAddre
 export async function requestAgentWorkDispatch(
   rt: StudioRuntime, address: StudioAddress, expectedEpoch?: string | null, expectedExecutorRevision?: number, makeAgain?: StudioMakeAgainLaunch,
 ): Promise<AgentDispatchResult> {
+  return requestDispatch(rt, address, expectedEpoch, expectedExecutorRevision, makeAgain, undefined);
+}
+
+/**
+ * The progress a run recorded under the launch ticket its own claim consumed. The successor request names that ticket, so the
+ * skip it earns is the run's own and cannot be borrowed from a ticket another launch has consumed since.
+ */
+export interface StudioSuccessorProgress { readonly consumedAttemptId: string }
+
+/**
+ * The runner's own successor, requested after its run. The run derives `progress` from the claims it ended (an outcome it
+ * wrote) and from the ticket its own claim consumed, never from a caller. Only that progress, under that ticket, lets the
+ * successor skip the permit check and the backoff the ticket set. A run with no ticket, or with no progress, passes nothing and
+ * waits out the backoff.
+ */
+export function requestSuccessorAgentWorkDispatch(rt: StudioRuntime, address: StudioAddress, expectedEpoch: string | null, progress: StudioSuccessorProgress | undefined): Promise<AgentDispatchResult> {
+  return requestDispatch(rt, address, expectedEpoch, undefined, undefined, progress);
+}
+
+async function requestDispatch(
+  rt: StudioRuntime, address: StudioAddress, expectedEpoch: string | null | undefined, expectedExecutorRevision: number | undefined, makeAgain: StudioMakeAgainLaunch | undefined, progress: StudioSuccessorProgress | undefined,
+): Promise<AgentDispatchResult> {
   if (rt.workDispatcher === undefined) return { ok: false, error: new Error("agent work dispatcher is unavailable"), deferred: true };
   const now = () => (rt.clock ?? Date.now)();
   try {
@@ -78,10 +100,16 @@ export async function requestAgentWorkDispatch(
         || choice.choice !== "studio" || (expectedExecutorRevision !== undefined && choice.revision !== expectedExecutorRevision)
         || !production || !isStudioState(production.state) || production.status === "cancelled" || production.status === "completed") return null;
       if (index.runner !== null && index.runner.expiresAtMs + rt.maxClockSkewMs > nowMs) return null;
-      if (index.launch?.sendPermit !== undefined && index.launch.sendPermit.expiresAtMs + rt.maxClockSkewMs > nowMs) return null;
       const previous = index.launch;
+      // The successor skips the permit check and the launch backoff only for the ticket its own run consumed and recorded progress
+      // under: the index must still hold that ticket, consumed, and not failed at its sender. A request that was lost can still have
+      // started the runner, and leaves a ticket that is consumed and failed, so its retry window stands. A later ticket has a window
+      // of its own, and a progress that names another ticket earns nothing against it.
+      const afterProgress = progress !== undefined && previous !== undefined && previous.attemptId === progress.consumedAttemptId
+        && previous.consumed === true && previous.state !== "failed";
+      if (index.launch?.sendPermit !== undefined && !afterProgress && index.launch.sendPermit.expiresAtMs + rt.maxClockSkewMs > nowMs) return null;
       const due = previous?.nextAttemptAtMs ?? (previous ? Date.parse(previous.at) + AGENT_LAUNCH_RETRY_MS : 0);
-      if (previous && nowMs < due && !await makeAgainSkipsRetryDelay(tx, address, index, previous, expectedEpoch, fence.epoch, makeAgain)) return null;
+      if (previous && !afterProgress && nowMs < due && !await makeAgainSkipsRetryDelay(tx, address, index, previous, expectedEpoch, fence.epoch, makeAgain)) return null;
       if (!await hasClaimableStudioWorkInTransaction(tx, address, index, taskFor, nowMs, rt.maxClockSkewMs, inputs)) return null;
       const sameTicket = previous !== undefined && previous.epoch === fence.epoch && previous.consumed !== true
         && (previous.executorRevision === undefined || previous.executorRevision === choice.revision);
