@@ -16,7 +16,7 @@ import { assertStudioAccessCurrent, type StudioAccess } from "./access.ts";
 import { readStudioArtifact, studioArtifactFence, StudioArtifactRefused } from "./artifact-store.ts";
 import { productionMedium, readStudioCommission } from "./commission-store.ts";
 import { prepareStudioListeningAcceptance } from "./audio/acceptance-order.ts";
-import { assertStudioConsentFence, prepareStudioDecisionConsent, STUDIO_RECORDING_HELD_LINE, StudioConsentFenceMoved, StudioConsentHeld, type StudioDecisionSubject } from "./audio/consent-fence.ts";
+import { prepareStudioDecisionConsent, STUDIO_RECORDING_HELD_LINE, StudioConsentFenceMoved, StudioConsentHeld, withStudioConsentClearance, writeStudioDecision, type StudioConsentClearance, type StudioDecisionSubject } from "./audio/consent-fence.ts";
 import { studioDigest, type StudioArtifactSnapshot, type StudioAssertionVerifier, type StudioPerson, type StudioRuntime } from "./contract.ts";
 import { iso, nowOf, readStudioHead, type StudioAddress, type StudioReader } from "./controller-core.ts";
 import { readStudioProductionView, type StudioProductionView } from "./controller.ts";

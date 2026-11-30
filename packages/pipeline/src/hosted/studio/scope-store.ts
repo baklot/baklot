@@ -390,7 +390,7 @@ async function prepareSharedRevision(tx: StateTransaction, accountId: string, pr
   if (write.proposalId !== undefined) candidate.proposalId = write.proposalId;
   const sources = write.lineage?.from === "sources" ? write.lineage.refs : [];
   if (prepared.copiedFrom !== undefined && write.origin === "change_request") {
-    candidate.inputs = [{ artifactId: prepared.copiedFrom.artifactId, revision: prepared.copiedFrom.revision, digest: prepared.copiedFrom.digest }, ...sources];
+    candidate.inputs = [{ artifactId: prepared.copiedFrom.artifactId, revision: prepared.copiedFrom.revision, digest: prepared.copiedFrom.digest }, ...sources.filter((ref) => ref.artifactId !== prepared.copiedFrom?.artifactId || ref.revision !== prepared.copiedFrom?.revision || ref.digest !== prepared.copiedFrom?.digest)];
   } else if (write.inputs !== undefined || sources.length > 0) candidate.inputs = [...(write.inputs ?? []), ...sources];
   if (write.inputDigest !== undefined) candidate.inputDigest = write.inputDigest;
   if (prepared.copiedFrom !== undefined) candidate.copiedFrom = prepared.copiedFrom;
