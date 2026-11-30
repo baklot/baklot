@@ -8,8 +8,11 @@ import { loadProviderCatalog, type ProviderCatalog } from "../provider-catalog.t
 import type { StateDatabase } from "../production-state.ts";
 import { capIn } from "./admission.ts";
 import { selectionCredentials, studioCredentialStandings, type StudioCredentialStanding } from "./credential-standing.ts";
+import { studioReferenceQuotesFor } from "./provider-pages.ts";
+import type { StudioReferenceQuote, StudioReferenceQuotePort } from "./reference-quote.ts";
 import type { StudioProviderStandingNote, StudioRouteHold } from "./route-hold.ts";
 import { studioRequestShape } from "./request-shape.ts";
+import { studioMoney } from "./stage-view.ts";
 import type { StudioUse } from "./provider-use.ts";
 
 /** Ordered from the least to the most usable. Credit is reserved for PR-2 and is unreachable in this view. */
@@ -52,7 +55,7 @@ const LEGEND: readonly StudioCapabilityLegendItem[] = [
  { state: "key_failing", label: "Your key was refused", line: "The provider refused the key you saved." },
  { state: "needs_key", label: "Needs your key", line: "No key is saved for this provider." },
  { state: "non_commercial_only", label: "Non-commercial work only", line: "Non-commercial work only: its terms are not confirmed for commercial use, or they prohibit it." },
- { state: "held", label: "Held", line: "The studio holds this route: 3D delivery, deferred by the owner, or its result route is not verified yet." },
+ { state: "held", label: "Held", line: "The studio holds this work when its route is held or a bound price is unavailable." },
  { state: "not_capable", label: "Not confirmed", line: "Its models are not confirmed to do this the way the studio asks." },
  { state: "listed", label: "Listed", line: "Listed. The studio cannot use it yet, for the reason the provider's row gives." },
  { state: "not_offered", label: "Does not offer this", line: "The provider offers no model for this kind of work." },
@@ -66,6 +69,10 @@ export interface StudioClassCapability {
  /** The state in the fewest words, for a provider's card. */
  readonly short: string;
  readonly requestDependent: boolean;
+ /** A lower bound valid for every supported request, or null when that is not known. */
+ readonly minimumMicroUsd: number | null;
+ /** At least one otherwise eligible offer has no known request-independent lower bound. */
+ readonly quoteAtRun: boolean;
 }
 export interface StudioCapabilityCell {
  readonly kind: StudioKindId;
@@ -119,6 +126,7 @@ export interface StudioCoverageKind {
  readonly path: string | null;
  readonly linkText: string | null;
  readonly missingCaps: readonly { readonly operationClass: OperationClass; readonly label: string }[];
+ readonly insufficientCaps: readonly { readonly operationClass: OperationClass; readonly label: string; readonly minimumMicroUsd: number }[];
 }
 export interface StudioCoverage {
  readonly headline: string;
@@ -131,13 +139,14 @@ export interface StudioCoverage {
 export interface StudioCoverageOptions {
  readonly use: StudioUse;
  readonly now: number;
+ readonly quotes: StudioReferenceQuotePort;
  readonly catalog?: ProviderCatalog;
  readonly holdOf: (provider: string, operationClass: OperationClass) => StudioRouteHold | null;
  readonly standingOf: Readonly<Record<string, StudioProviderStandingNote>>;
 }
 
 const rank = (state: StudioCapabilityState): number => STUDIO_CELL_STATES.indexOf(state);
-const credentialBlocked = (item: CandidateResult): boolean => item.excluded === undefined || item.excluded.step === 6;
+const credentialBlocked = (item: CandidateResult): boolean => item.excluded === undefined || item.excluded.step === 6 || item.excluded.step === 7;
 
 /** "a", "a and b", "a, b and c". */
 export function studioWordList(items: readonly string[]): string {
@@ -148,8 +157,8 @@ export function studioKindWords(label: string): string {
  return label.charAt(0).toLowerCase() + label.slice(1);
 }
 
-/** Run the admission selector with synthetic quotes, stopping before pricing and account budgets. */
-function classSelection(accountId: string, operationClass: OperationClass, catalog: ProviderCatalog, entries: readonly CatalogEntry[], credentials: readonly CredentialState[], commercial: boolean, now: number): readonly CandidateResult[] {
+/** Run eligibility with actual reference bounds. Runtime-priced offers have no artificial quote. */
+function classSelection(accountId: string, operationClass: OperationClass, catalog: ProviderCatalog, entries: readonly CatalogEntry[], credentials: readonly CredentialState[], commercial: boolean, now: number, references: readonly StudioReferenceQuote[]): readonly CandidateResult[] {
  if (entries.length === 0) return [];
  const candidates = entries.map(({ provider, model }) => ({ provider, model }));
  const selected = selectProvider({
@@ -157,15 +166,26 @@ function classSelection(accountId: string, operationClass: OperationClass, catal
   rule: { mode: "cheapest_eligible", permitted: candidates, fallback: false, estimates: false },
   requirements: { generatorProhibited: false, capabilities: OPERATION_CLASSES[operationClass].requiredCapabilities, limits: {}, commercialUse: commercial },
   catalog: { kind: "consulted", revision: catalog.revision, entries, nowDate: new Date(now).toISOString().slice(0, 10) }, credentials,
-  quotes: candidates.map((item, index) => ({ ...item, ref: `coverage-${index}`, accountId, maximumMicroUsd: 1, source: "provider_facts", current: true })),
+  quotes: references.flatMap((quote, index) => quote.maximumMicroUsd === null ? [] : [{ provider: quote.provider, model: quote.model, ref: `coverage-${index}`, accountId, maximumMicroUsd: quote.maximumMicroUsd, source: "provider_facts" as const, current: true }]),
   maxOperationMicroUsd: Number.MAX_SAFE_INTEGER, budgets: { kind: "not_consulted" },
  });
  if (selected.status === "refused") throw new Error(`provider coverage selection refused: ${selected.detail}`);
  return selected.considered;
 }
 
-function classCell(operationClass: OperationClass, state: StudioCapabilityState, text = CELL_TEXT[state], requestDependent = false, short = CELL_SHORT[state]): StudioClassCapability {
- return { operationClass, label: OPERATION_CLASSES[operationClass].job, state, text, short, requestDependent };
+function classCell(operationClass: OperationClass, state: StudioCapabilityState, text = CELL_TEXT[state], requestDependent = false, short = CELL_SHORT[state], minimumMicroUsd: number | null = null, quoteAtRun = false): StudioClassCapability {
+ return { operationClass, label: OPERATION_CLASSES[operationClass].job, state, text, short, requestDependent, minimumMicroUsd, quoteAtRun };
+}
+
+/** A reference job is a universal minimum only for fixed-price requests or a fixed tariff. */
+function minimumBound(entry: CatalogEntry, quote: StudioReferenceQuote): number | null {
+ if (quote.basis === "tariff") return quote.maximumMicroUsd;
+ if (quote.basis !== "catalog_rate" || !("value" in entry.quoteRate)) return null;
+ if (entry.meshWhiteRate !== undefined || entry.meshTexturedMultiplier !== undefined) return null;
+ switch (entry.quoteRate.value.unit) {
+  case "per_request": case "per_output": case "per_image": case "per_model": return quote.maximumMicroUsd;
+  default: return null;
+ }
 }
 
 /** The key's stamp in the words the provider's own page uses for it. */
@@ -185,7 +205,7 @@ export async function studioCapabilityMatrix(db: StateDatabase, accountId: strin
  const standings = await studioCredentialStandings(db, accountId, providers);
  const credentials = selectionCredentials(standings);
  const standingByProvider = new Map(standings.map((standing) => [standing.provider, standing]));
- const byClass = new Map<OperationClass, { readonly all: readonly CatalogEntry[]; readonly allowed: readonly CatalogEntry[]; readonly requested: readonly CandidateResult[]; readonly nonCommercial: readonly CandidateResult[] }>();
+ const byClass = new Map<OperationClass, { readonly all: readonly CatalogEntry[]; readonly allowed: readonly CatalogEntry[]; readonly quotes: readonly StudioReferenceQuote[]; readonly requested: readonly CandidateResult[]; readonly nonCommercial: readonly CandidateResult[] }>();
  for (const kind of STUDIO_KINDS) for (const operationClass of kind.classes) {
   const all = catalog.forClass(operationClass);
   const allowed = all.filter((entry) => {
@@ -193,9 +213,10 @@ export async function studioCapabilityMatrix(db: StateDatabase, accountId: strin
    const shape = studioRequestShape(entry);
    return shape.usable || shape.reason === "depends_on_request";
   });
-  const requested = classSelection(accountId, operationClass, catalog, allowed, credentials, options.use === "commercial", options.now);
-  const nonCommercial = options.use === "non_commercial" ? requested : classSelection(accountId, operationClass, catalog, allowed, credentials, false, options.now);
-  byClass.set(operationClass, { all, allowed, requested, nonCommercial });
+  const quotes = await studioReferenceQuotesFor({ ...catalog, forClass: () => allowed }, [operationClass], options.quotes);
+  const requested = classSelection(accountId, operationClass, catalog, allowed, credentials, options.use === "commercial", options.now, quotes);
+  const nonCommercial = options.use === "non_commercial" ? requested : classSelection(accountId, operationClass, catalog, allowed, credentials, false, options.now, quotes);
+  byClass.set(operationClass, { all, allowed, quotes, requested, nonCommercial });
  }
  const rows = providers.map((provider): StudioCapabilityRow => {
   const standing: StudioCredentialStanding = standingByProvider.get(provider)!;
@@ -212,15 +233,22 @@ export async function studioCapabilityMatrix(db: StateDatabase, accountId: strin
     const dependent = data.allowed.some((entry) => entry.provider === provider && capable.some((candidate) => candidate.model === entry.model) && !studioRequestShape(entry).usable);
     const hold = options.holdOf(provider, cls);
     if (hold !== null) return classCell(cls, "held", `${CELL_TEXT.held}: ${hold.reason}.`, dependent, HOLD_SHORT[hold.kind]);
-    const relevant = data.requested.filter((candidate) => candidate.provider === provider);
-    if (relevant.some((candidate) => candidate.excluded === undefined)) {
-     if (standing.probe === "unprobed") return classCell(cls, "ready", "Ready. Key not checked.", dependent, "Ready, key not checked");
-     if (standing.probe === "unreachable") return classCell(cls, "ready", "Ready. The key test did not get an answer.", dependent, "Ready, its key test did not answer");
-     return classCell(cls, "ready", CELL_TEXT.ready, dependent);
+    const quoteOf = (candidate: CandidateResult) => data.quotes.find((quote) => quote.provider === candidate.provider && quote.model === candidate.model)!;
+    const quotable = capable.filter((candidate) => quoteOf(candidate).basis !== "none");
+    if (quotable.length === 0) return classCell(cls, "held", "No bound price is confirmed for this work.", dependent, "Held: price unconfirmed");
+    const relevant = data.requested.filter((candidate) => candidate.provider === provider && quotable.some((item) => item.model === candidate.model));
+    const available = relevant.filter((candidate) => candidate.excluded === undefined || (candidate.excluded.code === "no_quote" && quoteOf(candidate).basis === "vendor_prices_each_request"));
+    if (available.length > 0) {
+     const minimums = available.map((candidate) => minimumBound(data.allowed.find((entry) => entry.provider === provider && entry.model === candidate.model)!, quoteOf(candidate)));
+     const quoteAtRun = minimums.some((minimum) => minimum === null);
+     const minimum = quoteAtRun ? null : Math.min(...minimums as number[]);
+     if (standing.probe === "unprobed") return classCell(cls, "ready", "Ready. Key not checked.", dependent, "Ready, key not checked", minimum, quoteAtRun);
+     if (standing.probe === "unreachable") return classCell(cls, "ready", "Ready. The key test did not get an answer.", dependent, "Ready, its key test did not answer", minimum, quoteAtRun);
+     return classCell(cls, "ready", CELL_TEXT.ready, dependent, CELL_SHORT.ready, minimum, quoteAtRun);
     }
     if (relevant.some((candidate) => candidate.excluded?.code === "credential_failing")) return classCell(cls, "key_failing", CELL_TEXT.key_failing, dependent);
     if (relevant.some((candidate) => candidate.excluded?.code === "credential_missing" || candidate.excluded?.code === "credential_revoked")) return classCell(cls, "needs_key", CELL_TEXT.needs_key, dependent);
-    const licenceBlocks = relevant.filter((candidate) => (candidate.excluded?.code === "licence_unknown" || candidate.excluded?.code === "licence_prohibited") && capable.some((item) => item.model === candidate.model));
+    const licenceBlocks = relevant.filter((candidate) => (candidate.excluded?.code === "licence_unknown" || candidate.excluded?.code === "licence_prohibited") && quotable.some((item) => item.model === candidate.model));
     if (licenceBlocks.length > 0) return classCell(cls, "non_commercial_only", licenceBlocks.some((candidate) => candidate.excluded?.code === "licence_unknown") ? CELL_TEXT.non_commercial_only : "Non-commercial work only: its terms prohibit commercial use", dependent);
     return classCell(cls, "not_capable");
    });
@@ -271,17 +299,31 @@ export async function studioCoverage(db: StateDatabase, accountId: string, optio
   const cells = matrix.rows.map((row) => row.cells.find((cell) => cell.kind === kind.id)!);
   const best = cells.reduce((a, b) => rank(a.state) >= rank(b.state) ? a : b);
   const missingCaps = kind.classes.filter((cls) => caps.get(cls)!.kind === "unset").map((operationClass) => ({ operationClass, label: OPERATION_CLASSES[operationClass].job }));
-  if (best.state === "ready" && missingCaps.length === 0) return { id: kind.id, label: kind.label, state: best.state, ready: true, fixable: false, reason: "Ready", path: null, linkText: null, missingCaps };
-  if (best.state === "ready") return { id: kind.id, label: kind.label, state: best.state, ready: false, fixable: true, reason: "Set the making cap", path: "/account/limits", linkText: "Set the making cap", missingCaps };
+  const insufficientCaps: { operationClass: OperationClass; label: string; minimumMicroUsd: number }[] = [];
+  if (best.state === "ready") {
+   const readyCells = cells.filter((cell) => cell.state === "ready");
+   let quoteAtRun = false;
+   for (const cls of kind.classes) {
+    const offers = readyCells.map((cell) => cell.classes.find((item) => item.operationClass === cls)!);
+    const cap = caps.get(cls)!;
+    if (offers.some((offer) => offer.quoteAtRun)) { quoteAtRun = true; continue; }
+    const minimum = Math.min(...offers.map((offer) => offer.minimumMicroUsd!));
+    if (cap.kind === "set" && cap.maxOperationMicroUsd < minimum) insufficientCaps.push({ operationClass: cls, label: OPERATION_CLASSES[cls].job, minimumMicroUsd: minimum });
+   }
+   const first = insufficientCaps[0];
+   if (first !== undefined) return { id: kind.id, label: kind.label, state: best.state, ready: false, fixable: true, reason: `The making cap for ${first.label} must be at least ${studioMoney(first.minimumMicroUsd)}.`, path: "/account/limits", linkText: "Set the making cap", missingCaps, insufficientCaps };
+   if (missingCaps.length > 0) return { id: kind.id, label: kind.label, state: best.state, ready: false, fixable: true, reason: "Set the making cap", path: "/account/limits", linkText: "Set the making cap", missingCaps, insufficientCaps };
+   return { id: kind.id, label: kind.label, state: best.state, ready: true, fixable: false, reason: quoteAtRun ? "Ready. The making cap is checked when the run is quoted." : "Ready", path: null, linkText: null, missingCaps, insufficientCaps };
+  }
   if (best.state === "needs_key" || best.state === "key_failing" || best.state === "out_of_credit") {
    // Name the providers whose key or credit would fix it, as setup lists them.
    const names = matrix.rows.filter((_row, index) => cells[index]!.state === best.state).map((row) => row.name);
    const reason = best.state === "needs_key" ? `Needs your key for ${studioWordList(names)}`
     : best.state === "key_failing" ? `Your ${studioWordList(names)} ${names.length === 1 ? "key was" : "keys were"} refused`
      : best.text;
-   return { id: kind.id, label: kind.label, state: best.state, ready: false, fixable: true, reason, path: "/account/setup", linkText: "Set up providers", missingCaps };
+   return { id: kind.id, label: kind.label, state: best.state, ready: false, fixable: true, reason, path: "/account/setup", linkText: "Set up providers", missingCaps, insufficientCaps };
   }
-  return { id: kind.id, label: kind.label, state: best.state, ready: false, fixable: false, reason: cannotReason(best), path: null, linkText: null, missingCaps };
+  return { id: kind.id, label: kind.label, state: best.state, ready: false, fixable: false, reason: cannotReason(best), path: null, linkText: null, missingCaps, insufficientCaps };
  });
  const ready = kinds.filter((kind) => kind.ready).length;
  const addable = kinds.filter((kind) => kind.fixable).map((kind) => studioKindWords(kind.label));

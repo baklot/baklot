@@ -3,6 +3,8 @@ import { OPERATION_CLASS_IDS, type OperationClass } from "../../../core/src/oper
 import { PROVIDER_RECORDS } from "../../../core/src/provider-records.ts";
 import type { CatalogEntry } from "../../../core/src/provider-catalog-entry.ts";
 import { PROVIDER_STANDING, studioRouteHoldOf } from "../../../../apps/studio/server/route-holds.ts";
+import { studioReferenceQuotes } from "../../../../apps/studio/server/reference-quotes.ts";
+import { testDeps } from "../../../../apps/studio/test/support.ts";
 import { hostedCredentialDocumentId } from "../../src/hosted/credential-identity.ts";
 import { MemoryStateDatabase } from "../../src/hosted/memory-state.ts";
 import { operationClassSettingsPath } from "../../src/hosted/operation-class-settings.ts";
@@ -12,7 +14,7 @@ import { PROVIDER_PROBE_FORMAT, providerProbePath } from "../../src/hosted/studi
 
 const account = "coverage";
 const now = Date.UTC(2026, 10, 30);
-const options: StudioCoverageOptions = { use: "commercial", now, holdOf: studioRouteHoldOf, standingOf: PROVIDER_STANDING };
+const options: StudioCoverageOptions = { use: "commercial", now, holdOf: studioRouteHoldOf, standingOf: PROVIDER_STANDING, quotes: studioReferenceQuotes(testDeps({ clock: { now: () => now } }), account) };
 const source = { kind: "provider_document" as const, observedAt: "2026-11-16", url: "https://example.org/terms" };
 
 function catalogOf(entries: readonly CatalogEntry[]): ProviderCatalog {
@@ -27,7 +29,7 @@ async function caps(db: MemoryStateDatabase, classes: readonly OperationClass[])
 
 function still(licence: CatalogEntry["licence"]): CatalogEntry {
  const base = loadProviderCatalog().forClass("shot-still").find((entry) => entry.provider === "fal")!;
- return { ...base, operationClasses: ["poc-study", "board-study", "shot-still"], licence, deprecation: { value: { status: "active" }, source } };
+ return { ...base, operationClasses: ["poc-study", "board-study", "shot-still"], quoteRate: { value: { amountMicroUsd: 20_000, unit: "per_image", tier: "fixture" }, source }, licence, deprecation: { value: { status: "active" }, source } };
 }
 
 test("the matrix presents the catalog, holds and the owner's saved keys", async () => {
@@ -48,7 +50,7 @@ test("the matrix presents the catalog, holds and the owner's saved keys", async 
   ["atlasCloud", ["held", "held", "held", "held", "held", "held", "not_offered", "not_capable", "held", "not_capable", "not_capable", "not_capable"]],
   ["kie", ["held", "held", "not_capable", "not_offered", "not_offered", "not_capable", "not_offered", "held", "held", "not_offered", "not_offered", "not_offered"]],
   ["oxen", ["held", "not_offered", "not_offered", "not_offered", "not_offered", "not_offered", "not_offered", "not_offered", "not_offered", "not_capable", "not_capable", "not_capable"]],
-  ["elevenLabs", ["not_offered", "not_offered", "not_offered", "not_offered", "not_offered", "ready", "non_commercial_only", "not_offered", "not_capable", "not_offered", "not_offered", "not_offered"]],
+  ["elevenLabs", ["not_offered", "not_offered", "not_offered", "not_offered", "not_offered", "ready", "held", "not_offered", "not_capable", "not_offered", "not_offered", "not_offered"]],
   ["luma", ["listed", "not_offered", "not_offered", "not_offered", "not_offered", "not_offered", "not_offered", "not_offered", "not_offered", "not_offered", "not_offered", "not_offered"]],
   ["minimax", ["listed", "not_offered", "not_offered", "not_offered", "not_offered", "not_offered", "not_offered", "not_offered", "not_offered", "not_offered", "not_offered", "not_offered"]],
   ["replicate", ["listed", "not_offered", "listed", "not_offered", "not_offered", "listed", "not_offered", "not_offered", "listed", "not_offered", "not_offered", "not_offered"]],
@@ -118,7 +120,7 @@ test("rows carry the key stamp and a short state, the legend explains the marks,
  expect(kind("review").reason).toBe("Needs your key for OpenAI and Gemini");
  expect(kind("speech").reason).toBe("Needs your key for ElevenLabs");
  expect(kind("models-3d").reason).toBe("The studio cannot make this yet. The studio holds this route: 3D models are held until the render worker can receive a model without the studio server reading it.");
- expect(kind("sound-effects").reason).toBe("The studio cannot make this yet: its terms are not confirmed for commercial use, so it is for non-commercial work only.");
+ expect(kind("sound-effects").reason).toBe("The studio cannot make this yet. No bound price is confirmed for this work.");
  expect(freshCoverage.setupLine).toBe("You can add change a still, speech, review, checks and reading and writing in setup.");
 
  for (const provider of ["kie", "openai", "gemini", "elevenLabs"]) await saveKey(db, provider);
@@ -155,4 +157,108 @@ test("rows carry the key stamp and a short state, the legend explains the marks,
  await probe("openai", "openai.models", "forbidden");
  const refused = await studioCoverage(db, account, options);
  expect(refused.kinds.find((item) => item.id === "review")!.reason).toBe("Your OpenAI and Gemini keys were refused");
+});
+
+test("an unknown sound effect quote cannot make the kind ready for either use", async () => {
+ const db = new MemoryStateDatabase();
+ await saveKey(db, "elevenLabs");
+ await caps(db, ["sound-effect"]);
+ const entry: CatalogEntry = {
+  ...loadProviderCatalog().forClass("sound-effect").find((item) => item.provider === "elevenLabs")!,
+  quoteRate: { unknown: true },
+  licence: { commercialUse: { value: "allowed", source } },
+  deprecation: { value: { status: "active" }, source },
+ };
+ const quotes = { async quote(item: CatalogEntry, operationClass: OperationClass) {
+  return { provider: item.provider, model: item.model, operationClass, basis: "none" as const, maximumMicroUsd: null, source: null };
+ } };
+ for (const use of ["commercial", "non_commercial"] as const) {
+  const local = { ...options, use, catalog: catalogOf([entry]), quotes, holdOf: () => null, standingOf: {} };
+  const matrix = await studioCapabilityMatrix(db, account, local);
+  const cell = matrix.rows.find((row) => row.provider === "elevenLabs")!.cells.find((item) => item.kind === "sound-effects")!;
+  expect(cell.state).toBe("held");
+  expect(cell.text).toBe("No bound price is confirmed for this work.");
+  const coverage = await studioCoverage(db, account, { ...local, matrix });
+  expect(coverage.kinds.find((item) => item.id === "sound-effects")).toMatchObject({
+   ready: false, fixable: false, reason: "The studio cannot make this yet. No bound price is confirmed for this work.",
+  });
+  expect(coverage.ready).toBe(0);
+ }
+ const priced: CatalogEntry = { ...entry, quoteRate: { value: { amountMicroUsd: 100, unit: "per_request", tier: "fixture" }, source } };
+ const pricedCoverage = await studioCoverage(db, account, { ...options, catalog: catalogOf([priced]), holdOf: () => null, standingOf: {} });
+ expect(pricedCoverage.kinds.find((item) => item.id === "sound-effects")!.ready).toBe(true);
+});
+
+test("a cap below the least fixed bound blocks coverage and equality is allowed", async () => {
+ const db = new MemoryStateDatabase();
+ await saveKey(db, "fal");
+ const entries = loadProviderCatalog().forClass("still-edit").filter((entry) => entry.provider === "fal");
+ const quotes = { async quote(entry: CatalogEntry, operationClass: OperationClass) {
+  if (!("value" in entry.quoteRate)) throw new Error("fixture needs a rate");
+  return { provider: entry.provider, model: entry.model, operationClass, basis: "catalog_rate" as const, maximumMicroUsd: entry.quoteRate.value.amountMicroUsd, source: { label: source.url, url: source.url, observedAt: source.observedAt } };
+ } };
+ const local = { ...options, catalog: catalogOf(entries), quotes, holdOf: () => null, standingOf: {} };
+ const setCap = (amount: number) => db.transaction(async (tx) => {
+  tx.set(operationClassSettingsPath(account), { schemaVersion: 1, revision: 1, classes: { "still-edit": { maxOperationMicroUsd: amount } } });
+ });
+ await setCap(10_000);
+ const tooLow = await studioCoverage(db, account, local);
+ expect(tooLow.kinds.find((kind) => kind.id === "still-changes")).toMatchObject({
+  ready: false, fixable: true, path: "/account/limits", reason: "The making cap for Changing a still by a note must be at least $0.0398.",
+  insufficientCaps: [{ operationClass: "still-edit", label: "Changing a still by a note", minimumMicroUsd: 39_800 }],
+ });
+ expect(tooLow.ready).toBe(0);
+ await setCap(39_800);
+ expect((await studioCoverage(db, account, local)).kinds.find((kind) => kind.id === "still-changes")!.ready).toBe(true);
+});
+
+test("a runtime vendor quote remains possible but its cap is checked when quoted", async () => {
+ const db = new MemoryStateDatabase();
+ await saveKey(db, "atlasCloud");
+ const base = loadProviderCatalog().forClass("still-edit").find((entry) => entry.provider === "atlasCloud")!;
+ const entry: CatalogEntry = { ...base, licence: { commercialUse: { value: "allowed", source } }, deprecation: { value: { status: "active" }, source } };
+ const quotes = { async quote(item: CatalogEntry, operationClass: OperationClass) {
+  return { provider: item.provider, model: item.model, operationClass, basis: "vendor_prices_each_request" as const, maximumMicroUsd: null, source: null };
+ } };
+ await db.transaction(async (tx) => {
+  tx.set(operationClassSettingsPath(account), { schemaVersion: 1, revision: 1, classes: { "still-edit": { maxOperationMicroUsd: 1 } } });
+ });
+ const coverage = await studioCoverage(db, account, { ...options, catalog: catalogOf([entry]), quotes, holdOf: () => null, standingOf: {} });
+ expect(coverage.kinds.find((kind) => kind.id === "still-changes")).toMatchObject({
+  ready: true, reason: "Ready. The making cap is checked when the run is quoted.",
+ });
+});
+
+test("every class in a grouped kind needs a cap covering its least fixed bound", async () => {
+ const db = new MemoryStateDatabase();
+ await saveKey(db, "fal");
+ const entry = still({ commercialUse: { value: "allowed", source } });
+ await db.transaction(async (tx) => {
+  tx.set(operationClassSettingsPath(account), { schemaVersion: 1, revision: 1, classes: {
+   "poc-study": { maxOperationMicroUsd: 20_000 }, "board-study": { maxOperationMicroUsd: 10_000 }, "shot-still": { maxOperationMicroUsd: 20_000 },
+  } });
+ });
+ const coverage = await studioCoverage(db, account, { ...options, catalog: catalogOf([entry]), holdOf: () => null, standingOf: {} });
+ expect(coverage.kinds.find((kind) => kind.id === "stills")).toMatchObject({
+  ready: false, fixable: true, reason: "The making cap for Storyboard sketches must be at least $0.02.",
+ });
+});
+
+test("every real routed provider and class without a reference quote stays out of Ready", async () => {
+ const db = new MemoryStateDatabase();
+ const catalog = loadProviderCatalog();
+ for (const provider of ["fal", "atlasCloud", "kie", "oxen", "elevenLabs", "openai", "gemini"]) await saveKey(db, provider);
+ for (const use of ["commercial", "non_commercial"] as const) {
+  const matrix = await studioCapabilityMatrix(db, account, { ...options, use, catalog, holdOf: () => null, standingOf: {} });
+  for (const row of matrix.rows.filter((item) => item.routed)) {
+   for (const cell of row.cells) for (const cls of cell.classes) {
+    const entries = catalog.forClass(cls.operationClass).filter((entry) => entry.provider === row.provider);
+    if (entries.length === 0) continue;
+    const references = await Promise.all(entries.map((entry) => options.quotes.quote(entry, cls.operationClass)));
+    if (references.every((reference) => reference.basis === "none")) {
+     expect(["ready", "needs_key", "key_failing", "out_of_credit"]).not.toContain(cls.state);
+    }
+   }
+  }
+ }
 });

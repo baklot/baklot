@@ -170,9 +170,10 @@ export async function studioSetupView(db: StateDatabase, accountId: string, opti
    skipLine: `If you skip ${record.name}, the studio looks for the fewest other providers that add ${adds}.`,
   };
  });
- const limitKinds = coverage.kinds.filter((kind) => (kind.state === "ready" || chosenRows.some((row) => row.covers.includes(kind.id))) && kind.missingCaps.length > 0);
- const limits = limitKinds.length === 0 ? null : { title: "Set the making caps", classes: limitKinds.flatMap((kind) => kind.missingCaps), path: "/account/limits", text: "Set the making caps" };
- const limitsLine = limitKinds.length > 0 ? `Nothing is spent on ${studioWordList(limitKinds.map((kind) => studioKindWords(kind.label)))} until each has a making cap.`
+ const limitKinds = coverage.kinds.filter((kind) => (kind.state === "ready" || chosenRows.some((row) => row.covers.includes(kind.id))) && (kind.missingCaps.length > 0 || kind.insufficientCaps.length > 0));
+ const limits = limitKinds.length === 0 ? null : { title: "Set the making caps", classes: limitKinds.flatMap((kind) => [...kind.missingCaps, ...kind.insufficientCaps.map(({ operationClass, label }) => ({ operationClass, label }))]), path: "/account/limits", text: "Set the making caps" };
+ const limitsLine = limitKinds.some((kind) => kind.insufficientCaps.length > 0) ? `Check the making caps for ${studioWordList(limitKinds.map((kind) => studioKindWords(kind.label)))} before spending.`
+  : limitKinds.length > 0 ? `Nothing is spent on ${studioWordList(limitKinds.map((kind) => studioKindWords(kind.label)))} until each has a making cap.`
   : coverage.ready > 0 ? "Every kind of work the studio can make has a making cap." : "Each kind of work you add needs a making cap before anything is spent on it.";
  const skippedNames = skipped.map((provider) => PROVIDER_RECORDS[provider]!.name);
  return {

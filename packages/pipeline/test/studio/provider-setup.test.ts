@@ -7,9 +7,16 @@ import { operationClassSettingsPath } from "../../src/hosted/operation-class-set
 import { loadProviderCatalog, type ProviderCatalog } from "../../src/hosted/provider-catalog.ts";
 import { PROVIDER_PROBE_FORMAT, providerProbePath } from "../../src/hosted/studio/probe-record.ts";
 import { studioSetupPath, studioSetupSkip, studioSetupView, studioSmallestCover, type StudioCoverCandidate } from "../../src/hosted/studio/provider-setup.ts";
+import type { StudioReferenceQuotePort } from "../../src/hosted/studio/reference-quote.ts";
 
 const account = "setup";
 const source = { kind: "provider_document" as const, observedAt: "2026-11-16", url: "https://example.org/model" };
+const quotes: StudioReferenceQuotePort = { async quote(entry, operationClass) {
+ const common = { provider: entry.provider, model: entry.model, operationClass };
+ if (entry.provider === "atlasCloud") return { ...common, basis: "vendor_prices_each_request", maximumMicroUsd: null, source: null };
+ if (!("value" in entry.quoteRate)) return { ...common, basis: "none", maximumMicroUsd: null, source: null };
+ return { ...common, basis: "catalog_rate", maximumMicroUsd: entry.quoteRate.value.amountMicroUsd, source: { label: source.url, url: source.url, observedAt: source.observedAt } };
+} };
 const kinds: StudioKindId[] = ["shots", "stills", "speech"];
 
 test("set cover chooses provider count before known prices and then total price and ids", () => {
@@ -51,11 +58,11 @@ test("a large registry uses greedy coverage, then price and bytewise ids", () =>
 test("skip and resume recompute from storage, and limits follow newly coverable work", async () => {
  const db = new MemoryStateDatabase();
  const base = loadProviderCatalog().forClass("shot-still").find((entry) => entry.provider === "fal")!;
- const fal: CatalogEntry = { ...base, provider: "fal", model: "fal-test", operationClasses: ["poc-study", "board-study", "shot-still"], licence: { commercialUse: { value: "allowed", source } }, deprecation: { value: { status: "active" }, source } };
+ const fal: CatalogEntry = { ...base, provider: "fal", model: "fal-test", operationClasses: ["poc-study", "board-study", "shot-still"], quoteRate: { value: { amountMicroUsd: 20_000, unit: "per_image", tier: "fixture" }, source }, licence: { commercialUse: { value: "allowed", source } }, deprecation: { value: { status: "active" }, source } };
  const atlas: CatalogEntry = { ...fal, provider: "atlasCloud", model: "atlas-test" };
  const entries = [fal, atlas];
  const catalog: ProviderCatalog = { revision: "test", entries, entry: (p, m) => entries.find((e) => e.provider === p && e.model === m), forClass: (cls) => entries.filter((e) => e.operationClasses.includes(cls)) };
- const options = { use: "commercial" as const, now: Date.UTC(2026, 10, 30), holdOf: () => null, standingOf: {}, catalog, priceOf: () => 100, affiliates: { atlasCloud: { link: "https://example.org/referral", program: "test", enrolledOn: "2026-11-16" } } };
+ const options = { use: "commercial" as const, now: Date.UTC(2026, 10, 30), holdOf: () => null, standingOf: {}, catalog, quotes, priceOf: () => 100, affiliates: { atlasCloud: { link: "https://example.org/referral", program: "test", enrolledOn: "2026-11-16" } } };
  const initial = await studioSetupView(db, account, options);
  expect(initial.steps.map((step) => step.provider)).toEqual(["atlasCloud"]);
  expect(initial.steps[0]?.covers.map((row) => row.id)).toEqual(["stills"]);
@@ -83,11 +90,11 @@ test("skip and resume recompute from storage, and limits follow newly coverable 
 test("each step says what it adds and what skipping it does; the limits and skipped lines follow storage", async () => {
  const db = new MemoryStateDatabase();
  const base = loadProviderCatalog().forClass("shot-still").find((entry) => entry.provider === "fal")!;
- const fal: CatalogEntry = { ...base, provider: "fal", model: "fal-test", operationClasses: ["poc-study", "board-study", "shot-still"], licence: { commercialUse: { value: "allowed", source } }, deprecation: { value: { status: "active" }, source } };
+ const fal: CatalogEntry = { ...base, provider: "fal", model: "fal-test", operationClasses: ["poc-study", "board-study", "shot-still"], quoteRate: { value: { amountMicroUsd: 20_000, unit: "per_image", tier: "fixture" }, source }, licence: { commercialUse: { value: "allowed", source } }, deprecation: { value: { status: "active" }, source } };
  const atlas: CatalogEntry = { ...fal, provider: "atlasCloud", model: "atlas-test" };
  const entries = [fal, atlas];
  const catalog: ProviderCatalog = { revision: "test", entries, entry: (p, m) => entries.find((e) => e.provider === p && e.model === m), forClass: (cls) => entries.filter((e) => e.operationClasses.includes(cls)) };
- const options = { use: "commercial" as const, now: Date.UTC(2026, 10, 30), holdOf: () => null, standingOf: {}, catalog, priceOf: () => 100 };
+ const options = { use: "commercial" as const, now: Date.UTC(2026, 10, 30), holdOf: () => null, standingOf: {}, catalog, quotes, priceOf: () => 100 };
  const initial = await studioSetupView(db, account, options);
  const step = initial.steps[0]!;
  expect(step.provider).toBe("atlasCloud");
@@ -123,4 +130,43 @@ test("each step says what it adds and what skipping it does; the limits and skip
  const capped = await studioSetupView(db, account, options);
  expect(capped.coverage.ready).toBe(1);
  expect(capped.limitsLine).toBe("Every kind of work the studio can make has a making cap.");
+});
+
+test("setup never offers a key for sound effects with no quote path", async () => {
+ const db = new MemoryStateDatabase();
+ const entry: CatalogEntry = {
+  ...loadProviderCatalog().forClass("sound-effect").find((item) => item.provider === "elevenLabs")!,
+  quoteRate: { unknown: true },
+  licence: { commercialUse: { value: "allowed", source } },
+  deprecation: { value: { status: "active" }, source },
+ };
+ const entries = [entry];
+ const catalog: ProviderCatalog = { revision: "test", entries, entry: (p, m) => entries.find((e) => e.provider === p && e.model === m), forClass: (cls) => entries.filter((e) => e.operationClasses.includes(cls)) };
+ const noQuote = { async quote(item: CatalogEntry, operationClass: typeof entry.operationClasses[number]) {
+  return { provider: item.provider, model: item.model, operationClass, basis: "none" as const, maximumMicroUsd: null, source: null };
+ } };
+ for (const use of ["commercial", "non_commercial"] as const) {
+  const view = await studioSetupView(db, account, { use, now: Date.UTC(2026, 10, 30), holdOf: () => null, standingOf: {}, catalog, quotes: noQuote, priceOf: () => null });
+  expect(view.steps).toEqual([]);
+  expect(view.coverage.kinds.find((kind) => kind.id === "sound-effects")!.reason).toContain("No bound price is confirmed");
+ }
+ const priced: CatalogEntry = { ...entry, quoteRate: { value: { amountMicroUsd: 100, unit: "per_request", tier: "fixture" }, source } };
+ const pricedCatalog: ProviderCatalog = { revision: "test", entries: [priced], entry: (p, m) => p === priced.provider && m === priced.model ? priced : undefined, forClass: (cls) => priced.operationClasses.includes(cls) ? [priced] : [] };
+ const pricedView = await studioSetupView(db, account, { use: "commercial", now: Date.UTC(2026, 10, 30), holdOf: () => null, standingOf: {}, catalog: pricedCatalog, quotes, priceOf: () => 100 });
+ expect(pricedView.steps.map((step) => step.provider)).toEqual(["elevenLabs"]);
+});
+
+test("setup names the class when a saved provider's cap is too low", async () => {
+ const db = new MemoryStateDatabase();
+ const base = loadProviderCatalog().forClass("still-edit").find((entry) => entry.provider === "fal")!;
+ const entry: CatalogEntry = { ...base, quoteRate: { value: { amountMicroUsd: 20_000, unit: "per_image", tier: "fixture" }, source }, licence: { commercialUse: { value: "allowed", source } }, deprecation: { value: { status: "active" }, source } };
+ const catalog: ProviderCatalog = { revision: "test", entries: [entry], entry: (p, m) => p === entry.provider && m === entry.model ? entry : undefined, forClass: (cls) => entry.operationClasses.includes(cls) ? [entry] : [] };
+ await db.transaction(async (tx) => {
+  tx.set(`providerCredentials/${hostedCredentialDocumentId(account, "fal")}`, { schema: 1, revision: 1, state: "active" });
+  tx.set(operationClassSettingsPath(account), { schemaVersion: 1, revision: 1, classes: { "still-edit": { maxOperationMicroUsd: 10_000 } } });
+ });
+ const view = await studioSetupView(db, account, { use: "commercial", now: Date.UTC(2026, 10, 30), holdOf: () => null, standingOf: {}, catalog, quotes, priceOf: () => 20_000 });
+ expect(view.steps).toEqual([]);
+ expect(view.limits?.classes).toEqual([{ operationClass: "still-edit", label: "Changing a still by a note" }]);
+ expect(view.limitsLine).toBe("Check the making caps for change a still before spending.");
 });

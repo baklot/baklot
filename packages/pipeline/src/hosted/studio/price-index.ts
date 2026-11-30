@@ -1,5 +1,7 @@
 import { studioKind, STUDIO_KINDS, type StudioKindId } from "../../../../core/src/kinds-of-work.ts";
 import type { CatalogEntry, FactSource } from "../../../../core/src/provider-catalog-entry.ts";
+import { KIE_SHOT_VIDEO_MODEL } from "../../../../core/src/kie-request-shape.ts";
+import { studioRouteFor } from "../../../../core/src/provider-endpoints.ts";
 import { OPERATION_CLASSES, type OperationClass } from "../../../../core/src/operation-classes.ts";
 import { PROVIDER_CATEGORIES, PROVIDER_RECORDS } from "../../../../core/src/provider-records.ts";
 import { loadProviderCatalog, type ProviderCatalog } from "../provider-catalog.ts";
@@ -109,11 +111,17 @@ export async function studioPriceIndexView(db: StateDatabase, accountId: string,
   if (listedSource !== null) readDays.push(listedSource.observedAt);
   const units: Record<string, string> = { per_second_output: "per second", per_minute_output: "per minute", per_image: "per image", per_megapixel: "per megapixel", per_request: "per request", per_output: "per output", per_model: "per model", per_1k_characters: "per 1,000 characters", per_million_input_tokens: "per million input tokens", per_million_output_tokens: "per million output tokens", unstated: "with unit not stated" };
   const rate = "value" in entry.listPrice ? entry.listPrice.value : null;
-  const rateWords = rate === null ? null : `${studioMoney(rate.amountMicroUsd)} ${units[rate.unit]}${rate.outputAmountMicroUsd === undefined ? "" : ` and ${studioMoney(rate.outputAmountMicroUsd)} per million output tokens`}`;
-  const listedLine = rateWords === null ? `Listed price unknown. ${sourceLine(listedSource)}` : `Listed price: ${rateWords}.${listed === null ? " Reference price cannot be compared." : ` Reference price: ${studioMoney(listed)}.`} ${sourceLine(listedSource)}`;
-  const listedNote = rateWords === null ? "Listed price unknown." : `${rateWords}.${listed === null ? " Reference price cannot be compared." : ""}`;
-  const referenceLine = quote.basis === "vendor_prices_each_request" ? `The vendor prices each request. ${sourceLine(quote.source)}` : quote.maximumMicroUsd === null ? `Reference price unknown. ${sourceLine(quote.source)}` : `Bound reference price: ${studioMoney(quote.maximumMicroUsd)}, based on ${studioQuoteBasis(quote)}. ${sourceLine(quote.source)}`;
-  const referenceNote = quote.basis === "vendor_prices_each_request" ? "The vendor prices each request." : quote.maximumMicroUsd === null ? "None." : `Based on ${studioQuoteBasis(quote)}.`;
+  const unstated = rate?.unit === "unstated";
+  const rateWords = rate === null || unstated ? null : `${studioMoney(rate.amountMicroUsd)} ${units[rate.unit]}${rate.outputAmountMicroUsd === undefined ? "" : ` and ${studioMoney(rate.outputAmountMicroUsd)} per million output tokens`}`;
+  const listedNote = unstated ? "The listed unit is not stated, so the price cannot be compared." : rateWords === null ? "Listed price unknown." : `${rateWords}.${listed === null ? " Reference price cannot be compared." : ""}`;
+  const listedLine = `${rateWords === null ? listedNote : `Listed price: ${rateWords}.${listed === null ? " Reference price cannot be compared." : ` Reference price: ${studioMoney(listed)}.`}`} ${sourceLine(listedSource)}`;
+  const tier = "value" in entry.quoteRate ? entry.quoteRate.value.tier : null;
+  const tierLine = tier === null ? "" : ` The sourced rate is for the ${tier} tier.`;
+  // This transport sends std or pro for the only KIE shot model, never its catalog's 4K tier.
+  const differentTier = entry.provider === "kie" && entry.model === KIE_SHOT_VIDEO_MODEL && cls === "shot-video" && tier !== null && /^4k(?:-|$)/i.test(tier);
+  const referenceNote = `${quote.basis === "vendor_prices_each_request" ? "The vendor prices each request." : quote.maximumMicroUsd === null ? "None." : `Based on ${studioQuoteBasis(quote)}.`}${tierLine}${differentTier && quote.maximumMicroUsd !== null ? " The studio sends a different tier, so this amount is an admission ceiling." : ""}`;
+  const referenceHead = quote.basis === "vendor_prices_each_request" ? "" : quote.maximumMicroUsd === null ? "Reference price unknown." : unstated ? "A bound reference price is available." : `Bound reference price: ${studioMoney(quote.maximumMicroUsd)}.`;
+  const referenceLine = [referenceHead, referenceNote, sourceLine(quote.source)].filter(Boolean).join(" ");
   const evaluation = result?.status === "refused" ? undefined : result?.considered.find((item) => item.provider === entry.provider && item.model === entry.model);
   const eligibility = standing.eligibility.status === "refused" ? undefined : standing.eligibility.considered.find((item) => item.provider === entry.provider && item.model === entry.model);
   const isPick = chosen?.provider === entry.provider && chosen.model === entry.model;
@@ -130,7 +138,7 @@ export async function studioPriceIndexView(db: StateDatabase, accountId: string,
   group.offers.push({
    provider: entry.provider, providerName: PROVIDER_RECORDS[entry.provider]?.name ?? entry.provider, model: entry.model, name: entry.name, operationClass: cls,
    listed: { micros: listed, rateMicros: rate?.amountMicroUsd ?? null, unit: rate?.unit ?? null, outputRateMicros: rate?.outputAmountMicroUsd ?? null, line: listedLine, amount: listed === null ? null : studioMoney(listed), note: listedNote, cite: citeOf(listedSource), source: listedSource },
-   reference: { ...quote, line: referenceLine, amount: quote.basis === "vendor_prices_each_request" || quote.maximumMicroUsd === null ? null : studioMoney(quote.maximumMicroUsd), note: referenceNote, cite: citeOf(quote.source) }, standing: status, standingLine,
+   reference: { ...quote, line: referenceLine, amount: unstated || quote.basis === "vendor_prices_each_request" || quote.maximumMicroUsd === null ? null : studioMoney(quote.maximumMicroUsd), note: referenceNote, cite: citeOf(quote.source) }, standing: status, standingLine,
    hold: hold?.kind === "result_route_unverified" ? `The studio holds this route: ${hold.reason}. ${hold.sentence}` : null
   });
  }
@@ -158,14 +166,24 @@ function catalogLine(revision: string, read: string | null): string {
 export async function studioKindReferencePrices(catalog: ProviderCatalog, port: StudioReferenceQuotePort): Promise<(provider: string, kind: StudioKindId) => number | null> {
  const values = new Map<string, number>();
  for (const kind of STUDIO_KINDS) {
-  const cls = kind.classes[0]!;
-  const quotes = await studioReferenceQuotesFor(catalog, [cls], port);
-  for (const quote of quotes) {
-   const entry = catalog.entry(quote.provider, quote.model);
-   const amount = entry === undefined ? null : studioEstimateAmount(entry, cls, quote);
-   if (amount === null || !Number.isSafeInteger(amount) || amount < 0) continue;
-   const key = JSON.stringify([quote.provider, kind.id]);
-   values.set(key, Math.min(values.get(key) ?? amount, amount));
+  const available = new Map<string, Set<OperationClass>>();
+  const firstClassPrices = new Map<string, number>();
+  for (const cls of kind.classes) {
+   const quotes = await studioReferenceQuotesFor(catalog, [cls], port);
+   for (const quote of quotes) {
+    const entry = catalog.entry(quote.provider, quote.model);
+    if (entry === undefined || quote.basis === "none" || studioRouteFor(quote.provider, cls) === null) continue;
+    const classes = available.get(quote.provider) ?? new Set<OperationClass>();
+    classes.add(cls);
+    available.set(quote.provider, classes);
+    if (cls !== kind.classes[0]) continue;
+    const amount = studioEstimateAmount(entry, cls, quote);
+    if (amount !== null && Number.isSafeInteger(amount) && amount >= 0) firstClassPrices.set(quote.provider, Math.min(firstClassPrices.get(quote.provider) ?? amount, amount));
+   }
+  }
+  for (const [provider, classes] of available) {
+   const amount = firstClassPrices.get(provider);
+   if (amount !== undefined && kind.classes.every((cls) => classes.has(cls))) values.set(JSON.stringify([provider, kind.id]), amount);
   }
  }
  return (provider, kind) => values.get(JSON.stringify([provider, kind])) ?? null;

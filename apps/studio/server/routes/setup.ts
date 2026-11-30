@@ -25,10 +25,13 @@ function useOf(ctx: StudioContext): StudioUse {
 
 /** Account setup reads and writes are owner-only. The application mounts this route module. */
 export function setupRoutes(deps: StudioServerDeps, options: { readonly priceOf?: StudioReferencePrice } = {}): StudioRouteModule {
- const view = async (accountId: string, use: StudioUse) => studioSetupView(deps.db, accountId, {
-  use, now: deps.clock.now(), holdOf: studioRouteHoldOf, standingOf: PROVIDER_STANDING,
-  priceOf: options.priceOf ?? await studioKindReferencePrices(loadProviderCatalog(), studioReferenceQuotes(deps, accountId)), ...(deps.providerAffiliates === undefined ? {} : { affiliates: deps.providerAffiliates }),
- });
+ const view = async (accountId: string, use: StudioUse) => {
+  const quotes = studioReferenceQuotes(deps, accountId);
+  return studioSetupView(deps.db, accountId, {
+   use, now: deps.clock.now(), holdOf: studioRouteHoldOf, standingOf: PROVIDER_STANDING, quotes,
+   priceOf: options.priceOf ?? await studioKindReferencePrices(loadProviderCatalog(), quotes), ...(deps.providerAffiliates === undefined ? {} : { affiliates: deps.providerAffiliates }),
+  });
+ };
  return [
   {
    method: "GET", path: "/api/studio/account/setup", bearerRefusalStatus: 401,

@@ -82,9 +82,9 @@ export function providerRoutes(deps: StudioServerDeps): StudioRouteModule {
     const category = ctx.url.searchParams.get("category") ?? "video";
     if (!PROVIDER_CATEGORIES.some((item) => item.id === category)) throw new HttpError(400, "invalid_payload");
     const use = useOf(ctx);
-    const options = { use, now: deps.clock.now(), holdOf: studioRouteHoldOf, standingOf: PROVIDER_STANDING };
+    const options = { use, now: deps.clock.now(), holdOf: studioRouteHoldOf, standingOf: PROVIDER_STANDING, quotes: studioReferenceQuotes(deps, person.accountId) };
     const [view, matrix] = await Promise.all([
-     studioProvidersView(deps.db, person.accountId, category as StudioCategoryId, { now: options.now, timeZone: timeZoneOf(ctx), use, quotes: studioReferenceQuotes(deps, person.accountId), holdOf: studioRouteHoldOf }),
+     studioProvidersView(deps.db, person.accountId, category as StudioCategoryId, { now: options.now, timeZone: timeZoneOf(ctx), use, quotes: options.quotes, holdOf: studioRouteHoldOf }),
      studioCapabilityMatrix(deps.db, person.accountId, options),
     ]);
     const coverage = await studioCoverage(deps.db, person.accountId, { ...options, matrix });
@@ -95,7 +95,7 @@ export function providerRoutes(deps: StudioServerDeps): StudioRouteModule {
    method: "GET", path: "/api/studio/account/coverage", bearerRefusalStatus: 401,
    handle: async (ctx) => {
     const person = await owner(ctx);
-    ctx.json(200, await studioCoverage(deps.db, person.accountId, { use: useOf(ctx), now: deps.clock.now(), holdOf: studioRouteHoldOf, standingOf: PROVIDER_STANDING }));
+    ctx.json(200, await studioCoverage(deps.db, person.accountId, { use: useOf(ctx), now: deps.clock.now(), holdOf: studioRouteHoldOf, standingOf: PROVIDER_STANDING, quotes: studioReferenceQuotes(deps, person.accountId) }));
    },
   },
   {

@@ -15,7 +15,7 @@ function fixture() {
  if (!base) throw new Error("missing usable KIE fixture");
  const common = { ...base, operationClasses: ["shot-video" as const], requestShape: undefined, capabilities: { ...base.capabilities, startFrame: { value: true as const, source }, imageToVideo: { value: true as const, source } }, deprecation: { value: { status: "active" as const }, source } };
  const kie: CatalogEntry = { ...common, provider: "kie", model: "reference-kie", name: "KIE reference", identity: { unknown: true }, listPrice: { value: { amountMicroUsd: 900, unit: "per_request" }, source }, licence: { commercialUse: { unknown: true } } };
- const atlas: CatalogEntry = { ...common, provider: "atlasCloud", model: "reference-atlas", name: "Atlas reference", identity: { value: { id: "shared", name: "Shared model" }, source }, listPrice: { value: { amountMicroUsd: 200, unit: "per_request" }, source }, licence: { commercialUse: { value: "allowed", source } } };
+ const atlas: CatalogEntry = { ...common, provider: "atlasCloud", model: "reference-atlas", name: "Atlas reference", identity: { value: { id: "shared", name: "Shared model" }, source }, quoteRate: { unknown: true }, listPrice: { value: { amountMicroUsd: 200, unit: "per_request" }, source }, licence: { commercialUse: { value: "allowed", source } } };
  const oxen: CatalogEntry = { ...atlas, provider: "oxen", model: "reference-oxen", name: "Oxen reference", listPrice: { value: { amountMicroUsd: 1, unit: "per_request" }, source } };
  const entries = [kie, atlas, oxen];
  const catalog: ProviderCatalog = { revision: "fixture-revision", entries, entry: (p, m) => entries.find((entry) => entry.provider === p && entry.model === m), forClass: (cls) => entries.filter((entry) => entry.operationClasses.includes(cls)) };
@@ -102,7 +102,7 @@ test("each offer carries its amounts apart from their notes and cites, and the k
  const kie = offers.find((offer) => offer.provider === "kie")!;
  expect([kie.listed.amount, kie.reference.amount]).toEqual(["$0.0009", "$0.0001"]);
  expect(kie.listed.note).toBe("$0.0009 per request.");
- expect(kie.reference.note).toBe("Based on the provider's sourced rate.");
+ expect(kie.reference.note).toBe("Based on the provider's sourced rate. The sourced rate is for the 4k-no-audio tier.");
  // A source whose label is its address is cited by the page's host, with the day it was read.
  const cite = { text: "example.test", href: source.url, date: "15 November 2026" };
  expect([kie.listed.cite, kie.reference.cite]).toEqual([cite, cite]);
@@ -126,4 +126,49 @@ test("the days listed prices were read say the month and year once where they re
  expect(studioReadRange(["2026-11-16", "2026-11-11", "2026-11-13"])).toBe("11 to 16 November 2026");
  expect(studioReadRange(["2026-11-02", "2026-10-28"])).toBe("28 October to 2 November 2026");
  expect(studioReadRange(["2027-01-04", "2026-12-30"])).toBe("30 December 2026 to 4 January 2027");
+});
+
+test("an unstated listed unit keeps its citation but shows no dollar figure in offer sentences", async () => {
+ const { entries, port, holdOf } = fixture();
+ const changed = entries.map((entry) => entry.provider === "atlasCloud" || entry.provider === "kie" ? { ...entry, listPrice: { value: { amountMicroUsd: 100_000, unit: "unstated" as const }, source } } : entry);
+ const catalog: ProviderCatalog = { revision: "test", entries: changed, entry: (p, m) => changed.find((entry) => entry.provider === p && entry.model === m), forClass: (cls) => changed.filter((entry) => entry.operationClasses.includes(cls)) };
+ const view = await studioPriceIndexView(await configured(), "account", "shots", "commercial", { catalog, quotes: port, holdOf });
+ const offer = view.groups.flatMap((group) => group.offers).find((item) => item.provider === "atlasCloud")!;
+ expect(offer.listed.amount).toBeNull();
+ expect(offer.listed.note).toBe("The listed unit is not stated, so the price cannot be compared.");
+ expect([offer.listed.line, offer.listed.note, offer.reference.line, offer.reference.note].join(" ")).not.toContain("$");
+ expect(offer.listed.cite).toEqual({ text: "example.test", href: source.url, date: "15 November 2026" });
+ const bound = view.groups.flatMap((group) => group.offers).find((item) => item.provider === "kie")!;
+ expect(bound.reference.maximumMicroUsd).toBe(100);
+ expect(bound.reference.amount).toBeNull();
+ expect([bound.listed.line, bound.listed.note, bound.reference.line, bound.reference.note].join(" ")).not.toContain("$");
+});
+
+test("tiered quote rates name the tier and the proven KIE mismatch is a ceiling", async () => {
+ const { entries, port, holdOf } = fixture();
+ const changed = entries.map((entry) => entry.provider === "kie"
+  ? { ...entry, model: "kling-3.0/video", quoteRate: { value: { amountMicroUsd: 377_500, unit: "per_second_output" as const, tier: "4k-no-audio" }, source } }
+  : entry.provider === "oxen" ? { ...entry, quoteRate: { value: { amountMicroUsd: 20, unit: "per_request" as const, tier: "special" }, source } } : entry);
+ const catalog: ProviderCatalog = { revision: "test", entries: changed, entry: (p, m) => changed.find((entry) => entry.provider === p && entry.model === m), forClass: (cls) => changed.filter((entry) => entry.operationClasses.includes(cls)) };
+ const view = await studioPriceIndexView(await configured(), "account", "shots", "commercial", { catalog, quotes: port, holdOf });
+ const offers = view.groups.flatMap((group) => group.offers);
+ const kie = offers.find((item) => item.provider === "kie")!;
+ expect(kie.reference.note).toContain("4k-no-audio");
+ expect(kie.reference.note).toContain("The studio sends a different tier, so this amount is an admission ceiling.");
+ expect(kie.reference.line).toContain(kie.reference.note);
+ const other = offers.find((item) => item.provider === "oxen")!;
+ expect(other.reference.note).toContain("special");
+ expect(other.reference.note).not.toContain("different tier");
+});
+
+test("setup has no reference for a provider missing a grouped class quote", async () => {
+ const base = loadProviderCatalog().forClass("shot-still").find((entry) => entry.provider === "fal")!;
+ const entry: CatalogEntry = { ...base, operationClasses: ["poc-study", "board-study", "shot-still"] };
+ const catalog: ProviderCatalog = { revision: "test", entries: [entry], entry: (p, m) => entry.provider === p && entry.model === m ? entry : undefined, forClass: (cls) => entry.operationClasses.includes(cls) ? [entry] : [] };
+ const port: StudioReferenceQuotePort = { async quote(item, operationClass) {
+  const common = { provider: item.provider, model: item.model, operationClass };
+  return operationClass === "board-study" ? { ...common, basis: "none", maximumMicroUsd: null, source: null }
+   : { ...common, basis: "catalog_rate", maximumMicroUsd: 100, source: { label: source.url, url: source.url, observedAt: source.observedAt } };
+ } };
+ expect((await studioKindReferencePrices(catalog, port))("fal", "stills")).toBeNull();
 });
