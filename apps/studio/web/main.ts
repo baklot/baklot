@@ -308,15 +308,18 @@ async function renderPasskey(context: RouteContext, signedIn: SessionView): Prom
 
 /**
  * An account page's view. The server answers an invited member's read with 404, as for a page that does not exist: the
- * member reads that the page is the owner's, and the owner reads that it is not found. Null when the page said so.
+ * member reads that the page is the owner's, and the owner reads that it is not found. Null when the page said so. A read
+ * the render's signal has ended says nothing, whatever it ended in: a newer render owns the screen, and an older refusal or
+ * an aborted fetch must not replace it, including after the not-found page's own session check.
  */
-async function accountView<T>(signedIn: SessionView, read: () => Promise<T>): Promise<T | null> {
+async function accountView<T>(signedIn: SessionView, signal: AbortSignal, read: () => Promise<T>): Promise<T | null> {
   try {
     return await read();
   } catch (error) {
+    if (signal.aborted) return null;
     if (!(error instanceof ApiError) || error.status !== 404) throw error;
     if (signedIn.standing === "member") showMessage(NOT_AN_OWNER);
-    else await renderNotFound();
+    else await renderNotFound({ signal });
     return null;
   }
 }
@@ -355,7 +358,7 @@ function rereadWith(context: RouteContext, path: string, next: (base: URLSearchP
 async function renderProviders(context: RouteContext, signedIn: SessionView, focus: string | null = null): Promise<void> {
   const styled = capabilitiesSheet();
   const use = useOf(context.query);
-  const view = await accountView(signedIn, () => providersApi.providers(context.query.get("category"), use));
+  const view = await accountView(signedIn, context.signal, () => providersApi.providers(context.query.get("category"), use, context.signal));
   if (view === null || context.signal.aborted) return;
   const [{ capabilitiesSection }] = await Promise.all([capabilitiesScreens(), styled]);
   if (context.signal.aborted) return;
@@ -379,7 +382,7 @@ const FIRST_PRICED_KIND = "shots";
 /** Prices for the kind of work its `kind` query names and the use its `use` query names. Choosing either reads it again in place. */
 async function renderPrices(context: RouteContext, signedIn: SessionView, focus: string | null = null): Promise<void> {
   const styled = capabilitiesSheet();
-  const view = await accountView(signedIn, () => providersApi.prices(context.query.get("kind") ?? FIRST_PRICED_KIND, useOf(context.query)));
+  const view = await accountView(signedIn, context.signal, () => providersApi.prices(context.query.get("kind") ?? FIRST_PRICED_KIND, useOf(context.query), context.signal));
   if (view === null || context.signal.aborted) return;
   const [{ pricesScreen }] = await Promise.all([pricesScreens(), styled]);
   if (context.signal.aborted) return;
@@ -403,7 +406,7 @@ async function renderPrices(context: RouteContext, signedIn: SessionView, focus:
 async function renderSetup(context: RouteContext, signedIn: SessionView, focus: string | null = null): Promise<void> {
   const styled = capabilitiesSheet();
   const use = useOf(context.query);
-  const view = await accountView(signedIn, () => providersApi.setup(use));
+  const view = await accountView(signedIn, context.signal, () => providersApi.setup(use, context.signal));
   if (view === null || context.signal.aborted) return;
   const [{ setupScreen }] = await Promise.all([setupScreens(), styled]);
   if (context.signal.aborted) return;
@@ -419,7 +422,7 @@ async function renderSetup(context: RouteContext, signedIn: SessionView, focus: 
  * server's notice. A `category` query scrolls to that category's models, as a category link from another page asks.
  */
 async function renderProvider(context: RouteContext, signedIn: SessionView, notice: KeyNotice = null, reloaded = false): Promise<void> {
-  const view = await accountView(signedIn, () => providersApi.provider(context.params.provider ?? ""));
+  const view = await accountView(signedIn, context.signal, () => providersApi.provider(context.params.provider ?? ""));
   if (view === null || context.signal.aborted) return;
   drawChrome({ place: "providers" });
   const reload = (next: KeyNotice) => renderProvider(context, signedIn, next, true).catch((error: unknown) => failed(error, context.signal));
@@ -429,7 +432,7 @@ async function renderProvider(context: RouteContext, signedIn: SessionView, noti
 }
 
 async function renderModel(context: RouteContext, signedIn: SessionView): Promise<void> {
-  const view = await accountView(signedIn, () => providersApi.model(context.params.provider ?? "", context.params.model ?? ""));
+  const view = await accountView(signedIn, context.signal, () => providersApi.model(context.params.provider ?? "", context.params.model ?? ""));
   if (view === null || context.signal.aborted) return;
   drawChrome({ place: "providers" });
   show("model", view.name, [modelScreen(view)]);
@@ -437,7 +440,7 @@ async function renderModel(context: RouteContext, signedIn: SessionView): Promis
 
 /** Spending limits for the production its `productionId` query names, or the newest one. Saving reads it again in place. */
 async function renderLimits(context: RouteContext, signedIn: SessionView, notice = "", reloaded = false): Promise<void> {
-  const view = await accountView(signedIn, () => providersApi.limits(context.query.get("productionId")));
+  const view = await accountView(signedIn, context.signal, () => providersApi.limits(context.query.get("productionId")));
   if (view === null || context.signal.aborted) return;
   drawChrome({ place: "limits" });
   show("limits", "Spending limits", [limitsScreen(view, signedIn, {
@@ -467,7 +470,7 @@ function checksSheets(): Promise<unknown> {
  */
 async function renderChecks(context: RouteContext, signedIn: SessionView, notice: ChecksNotice | null = null): Promise<void> {
   const styled = checksSheets();
-  const view = await accountView(signedIn, () => checksApi.list(context.signal));
+  const view = await accountView(signedIn, context.signal, () => checksApi.list(context.signal));
   if (view === null || context.signal.aborted) return;
   const [{ checksScreen }] = await Promise.all([checksScreens(), styled]);
   if (context.signal.aborted) return;
@@ -496,7 +499,7 @@ async function renderCheckSet(context: RouteContext, signedIn: SessionView, noti
   const instrument = context.params.instrument ?? "";
   const medium = context.params.medium ?? "";
   const styled = checksSheets();
-  const view = await accountView(signedIn, () => checksApi.set(instrument, medium, context.signal));
+  const view = await accountView(signedIn, context.signal, () => checksApi.set(instrument, medium, context.signal));
   if (view === null || context.signal.aborted) return;
   const [{ checkSetScreen }] = await Promise.all([checkSetScreens(), styled]);
   if (context.signal.aborted) return;
@@ -561,7 +564,7 @@ async function renderConsent(context: RouteContext, signedIn: SessionView): Prom
 async function renderStudio(context: RouteContext, signedIn: SessionView, notice: StudioNotice | null = null): Promise<void> {
   // The owner's grouped home draws with the shared sheet, which starts with the read; one that is late or fails leaves it plain.
   const sheet = signedIn.standing === "owner" ? loadSharedStyles().then(() => true, (error: unknown) => error instanceof LazySheetTimeout) : undefined;
-  const coverage = signedIn.standing === "owner" ? setupCoverage() : null;
+  const coverage = signedIn.standing === "owner" ? setupCoverage(context.signal) : null;
   const view = await api.studioHome();
   if (context.signal.aborted) return;
   if (view.grouping !== undefined) {
@@ -589,10 +592,11 @@ async function renderStudio(context: RouteContext, signedIn: SessionView, notice
 
 /**
  * What the studio can make, for the owner's home: the server's coverage when setup can add kinds of work, read with the
- * capability pages' sheet the notice draws with; null when it cannot, and when the read fails in any way.
+ * capability pages' sheet the notice draws with; null when it cannot, and when the read fails in any way. The home's signal
+ * ends the read when the owner leaves the home.
  */
-function setupCoverage(): Promise<StudioCoverage | null> {
-  return providersApi.coverage().then(async (read) => {
+function setupCoverage(signal: AbortSignal): Promise<StudioCoverage | null> {
+  return providersApi.coverage(signal).then(async (read) => {
     if (read.setupLine === null) return null;
     await capabilitiesSheet();
     return read;
@@ -1194,9 +1198,13 @@ async function renderCheckpoint(context: RouteContext, signedIn: SessionView, ke
   });
 }
 
-/** An address the studio has no page for. The bar is drawn for the session the person has, signed in or not. */
-async function renderNotFound(): Promise<void> {
+/**
+ * An address the studio has no page for. The bar is drawn for the session the person has, signed in or not. A render the
+ * signal has ended while the session was checked draws nothing: a newer page owns the screen.
+ */
+async function renderNotFound(context?: { readonly signal: AbortSignal }): Promise<void> {
   await currentSession();
+  if (context?.signal.aborted === true) return;
   drawChrome({ place: null });
   show("not-found", "Not found", [
     h(

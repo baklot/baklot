@@ -32,17 +32,19 @@ const LIMITS_PATH = "/api/studio/account/limits";
 export const providersApi = {
   /**
    * A category the server does not know is refused. With none, the server opens on its first category. The matrix is read for
-   * commercial work unless the page asks for non-commercial work.
+   * commercial work unless the page asks for non-commercial work. A page that reads again in place passes the render's
+   * signal here and on Prices and Setup, so a superseded read is aborted and its answer, a refusal included, never arrives.
    */
-  providers: (category: string | null, use: StudioUse = "commercial") => getJson<StudioProvidersPage>(`/api/studio/account/providers?${new URLSearchParams({
+  providers: (category: string | null, use: StudioUse = "commercial", signal?: AbortSignal) => getJson<StudioProvidersPage>(`/api/studio/account/providers?${new URLSearchParams({
     ...(category === null ? {} : { category }), ...(use === "commercial" ? {} : { use }), tz: timeZone(),
-  })}`),
-  /** What the studio can make, for the owner's notice on the studio home. */
-  coverage: () => getJson<StudioCoverage>("/api/studio/account/coverage"),
+  })}`, undefined, signal),
+  /** What the studio can make, for the owner's notice on the studio home. The home's signal ends the read when it is left. */
+  coverage: (signal?: AbortSignal) => getJson<StudioCoverage>("/api/studio/account/coverage", undefined, signal),
   /** The price index for one kind of work and one use. A kind the server does not know is refused. */
-  prices: (kind: string, use: StudioUse) => getJson<StudioPriceIndexView>(`/api/studio/account/prices?${new URLSearchParams({ kind, use })}`),
+  prices: (kind: string, use: StudioUse, signal?: AbortSignal) => getJson<StudioPriceIndexView>(`/api/studio/account/prices?${new URLSearchParams({ kind, use })}`, undefined, signal),
   /** Setup for one use: what the studio can make and the steps that add the rest, for commercial work unless it names the other. */
-  setup: (use: StudioUse) => getJson<StudioSetupView>(use === "commercial" ? "/api/studio/account/setup" : `/api/studio/account/setup?${new URLSearchParams({ use })}`),
+  setup: (use: StudioUse, signal?: AbortSignal) =>
+    getJson<StudioSetupView>(use === "commercial" ? "/api/studio/account/setup" : `/api/studio/account/setup?${new URLSearchParams({ use })}`, undefined, signal),
   /** Skips a provider in setup, or brings it back. The answer is setup read again for the same use. */
   setupSkip: (csrfToken: string, provider: string, skipped: boolean, use: StudioUse) =>
     postJson<StudioSetupView>(use === "commercial" ? "/api/studio/account/setup/skip" : `/api/studio/account/setup/skip?${new URLSearchParams({ use })}`, { provider, skipped }, csrfToken),
