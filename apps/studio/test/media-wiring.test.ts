@@ -382,15 +382,33 @@ test("a crash between the version's commit and the send leaves the mail to the s
     await openStudioRound(diedAfterCommit(rt), target, boardRound);
     expect(stack.resend.messages().slice(before)).toEqual([]);
     const sweep = studioWorkRuntime(stack.deps, rt, { log: () => undefined });
-    // Two sweeps and the inline deliverer reach the owed mail together: one request goes out.
+    // Only the sweep delivers here: nothing else reaches the owed mail.
+    await nudgeStudioWork(sweep, target, { budgetMs: 10_000 });
+    await nudgeStudioWork(sweep, target, { budgetMs: 10_000 });
+    const sent = stack.resend.messages().slice(before);
+    expect(sent.map((mail) => mail.to)).toEqual(["approver@example.test"]);
+    const [accountId] = await noticeRecipients(stack.deps.db, target, 1);
+    expect(stack.resend.requests().slice(requestsBefore).map((request) => request.headers["idempotency-key"])).toEqual([`${productionId}:v1:${accountId}`]);
+  } finally { await stack.close(); }
+});
+
+test("two sweeps and the inline deliverer racing on one owed mail send one request, with its key", async () => {
+  const stack = await startChangeStack({ accounts: [LISTED], inspectionSpawn: speech.spawn });
+  try {
+    const session = await signIn(stack, LISTED);
+    const productionId = await inviteApprover(stack, session, "review-mail-race");
+    const before = stack.resend.messages().length;
+    const requestsBefore = stack.resend.requests().length;
+    const target = { accountId: session.accountId, productionId };
+    const rt = studioRuntimeOf(stack.deps);
+    await openStudioRound(diedAfterCommit(rt), target, boardRound);
+    const sweep = studioWorkRuntime(stack.deps, rt, { log: () => undefined });
     await Promise.all([
       nudgeStudioWork(sweep, target, { budgetMs: 10_000 }),
       nudgeStudioWork(sweep, target, { budgetMs: 10_000 }),
       deliverReviewNotices(rt, target, reviewNoticeSenderOf(rt)!, 1),
     ]);
-    await nudgeStudioWork(sweep, target, { budgetMs: 10_000 });
-    const sent = stack.resend.messages().slice(before);
-    expect(sent.map((mail) => mail.to)).toEqual(["approver@example.test"]);
+    expect(stack.resend.messages().slice(before).map((mail) => mail.to)).toEqual(["approver@example.test"]);
     const [accountId] = await noticeRecipients(stack.deps.db, target, 1);
     expect(stack.resend.requests().slice(requestsBefore).map((request) => request.headers["idempotency-key"])).toEqual([`${productionId}:v1:${accountId}`]);
   } finally { await stack.close(); }
