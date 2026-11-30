@@ -1,3 +1,4 @@
+import { OPERATION_CLASSES } from "../../../../core/src/operation-classes.ts";
 import type { CreativeStation, HumanStage, StatusReasonCode } from "../../../../core/src/studio/common.ts";
 import { studioDigest, studioReviewHeadPath, type StudioRuntime } from "./contract.ts";
 import { readAgentExecutor, reholdUnconfirmedEditorialWork, type AgentExecutorChoice } from "./agent-executor.ts";
@@ -212,6 +213,15 @@ const NO_WORK: StudioCallStartWork = { stages: [], operations: [], agentCeilings
 /** Whether a call starts any paid work: priced, in no price, or not yet knowable. */
 function startsPaid(work: StudioCallStartWork): boolean {
  return work.operations.length > 0 || work.uncapped.length > 0 || work.agentCeilings.length > 0 || work.withheld.length > 0;
+}
+
+/**
+ * Whether a call starts media: work that needs a finite price an owner confirmed. Analysis (agent text, model reads, gates) keeps PR #328's
+ * standing limits and is not in it. A detail with no priced work reads as every paid start.
+ */
+export function studioStartsMedia(detail: Pick<StudioStageStartsDetail, "pricedWork" | "startsPaidWork">, which: "accept" | "sendBack"): boolean {
+ if (detail.pricedWork === undefined) return detail.startsPaidWork[which];
+ return detail.pricedWork[which].items.some((item) => OPERATION_CLASSES[item.operationClass]?.spendClass !== "analysis");
 }
 
 /**
@@ -498,9 +508,11 @@ export async function studioCallStartsDetailed(rt: StudioRuntime, address: Studi
  const pricedWork = detail?.pricedWork === undefined ? undefined : {
   accept: { ...detail.pricedWork.accept, round }, sendBack: { ...detail.pricedWork.sendBack, round },
  };
- const identified = detail === null || pricedWork === undefined ? detail : { ...detail, pricedWork, whatDigest: {
+ const identified = detail === null || pricedWork === undefined ? detail : {
+  ...detail, pricedWork, whatDigest: {
   accept: whatDigestOf(address, fence.epoch, stageId, "accept", pricedWork.accept, plans.accept), sendBack: whatDigestOf(address, fence.epoch, stageId, "send_back", pricedWork.sendBack, plans.sendBack),
- } };
+  }
+ };
  if (!editorialNoSend) return identified;
  return {
   ...identified,
@@ -541,14 +553,20 @@ export async function studioEditorialHeldMakeStartsDetailed(rt: StudioRuntime, a
  const ceiling = operations.length > 0 ? await studioClassCeiling(rt, address, operations) : null;
  const spend = await readStudioProductionSpend(rt.db, address);
  const stage = loadStudioStageRegistry().byId[work.stageId];
- const shown = valid && ceiling?.kind === "priced" ? studioStartOf({ call: "accept", labels: [stage.label],
-  budgetMicros: spend.budgetMicros, spentMicros: spend.spentMicros, ceilings: [ceiling] }) : null;
+ const shown = valid && ceiling?.kind === "priced" ? studioStartOf({
+  call: "accept", labels: [stage.label],
+  budgetMicros: spend.budgetMicros, spentMicros: spend.spentMicros, ceilings: [ceiling]
+ }) : null;
  if (shown === null || typeof shown.ceilingMicros !== "number") {
-  return { starts: { accept: { line: "This make waits until a finite price is available. Check Spending limits and provider keys, then return to confirm it.", links: [{ text: "Spending limits", path: "/account/limits" }, { text: "Keys", path: "/account/providers" }] }, sendBack: null },
-   ceilings: { accept: null, sendBack: null }, startsPaidWork: { accept: true, sendBack: false }, quoteWorkId: work.workId, quoteExecutor: executor };
+  return {
+   starts: { accept: { line: "This make waits until a finite price is available. Check Spending limits and provider keys, then return to confirm it.", links: [{ text: "Spending limits", path: "/account/limits" }, { text: "Keys", path: "/account/providers" }] }, sendBack: null },
+   ceilings: { accept: null, sendBack: null }, startsPaidWork: { accept: true, sendBack: false }, quoteWorkId: work.workId, quoteExecutor: executor
+  };
  }
- return { quoteWorkId: work.workId, quoteExecutor: executor, starts: { accept: { line: shown.line.replace(/^Accepting starts /, "Making ").replace(STUDIO_PRICE_SCOPE, "This price caps this make and its agent reads."), links: shown.links }, sendBack: null },
-  ceilings: { accept: shown.ceilingMicros, sendBack: null }, startsPaidWork: { accept: true, sendBack: false } };
+ return {
+  quoteWorkId: work.workId, quoteExecutor: executor, starts: { accept: { line: shown.line.replace(/^Accepting starts /, "Making ").replace(STUDIO_PRICE_SCOPE, "This price caps this make and its agent reads."), links: shown.links }, sendBack: null },
+  ceilings: { accept: shown.ceilingMicros, sendBack: null }, startsPaidWork: { accept: true, sendBack: false }
+ };
 }
 
 
@@ -583,8 +601,10 @@ export async function studioEditorialCandidateStartsDetailed(rt: StudioRuntime, 
  if (!hosted && !startsPaid(accept)) {
   const work = stageId === "cut" || stageId === "sound-edit" ? "the continuity read" : "follow-on work";
   return {
-   starts: { accept: { line: `Accepting may start ${work} with your connected assistant. The studio charges nothing.`, links: [] },
-    sendBack: revise?.enabled ? { line: "Sending it back starts a new version with your connected assistant. The studio charges nothing.", links: [] } : null },
+   starts: {
+    accept: { line: `Accepting may start ${work} with your connected assistant. The studio charges nothing.`, links: [] },
+    sendBack: revise?.enabled ? { line: "Sending it back starts a new version with your connected assistant. The studio charges nothing.", links: [] } : null
+   },
    ceilings: { accept: 0, sendBack: revise?.enabled ? 0 : null }, startsPaidWork: { accept: false, sendBack: false },
   };
  }
@@ -593,12 +613,14 @@ export async function studioEditorialCandidateStartsDetailed(rt: StudioRuntime, 
  if (calculated === null) return null;
  const sendBackLine = calculated.starts.sendBack;
  const detail = {
-  ...calculated, starts: { ...calculated.starts, sendBack: calculated.ceilings.sendBack === "unbounded" ? {
+  ...calculated, starts: {
+   ...calculated.starts, sendBack: calculated.ceilings.sendBack === "unbounded" ? {
    line: spend.budgetMicros === null
     ? "Sending it back starts a new version. Set the Spending limits; the work also waits until a finite price can be confirmed."
     : "Sending it back starts a new version. The most it can cost is not known in advance. It waits until a finite price can be confirmed.",
    links: spend.budgetMicros === null ? [{ text: "Spending limits", path: "/account/limits" }] : [],
-  } : sendBackLine === null ? null : { ...sendBackLine, line: sendBackLine.line.replace(STUDIO_PRICE_SCOPE, "This price caps the hosted work this send back starts.") } },
+   } : sendBackLine === null ? null : { ...sendBackLine, line: sendBackLine.line.replace(STUDIO_PRICE_SCOPE, "This price caps the hosted work this send back starts.") }
+  },
  };
  if (detail.ceilings.accept === "unbounded") {
   if (spend.budgetMicros === null) {
@@ -611,9 +633,13 @@ export async function studioEditorialCandidateStartsDetailed(rt: StudioRuntime, 
   return { ...detail, starts: { ...detail.starts, accept: { line, links: [] } }, ceilings: { ...detail.ceilings, accept: maximum } };
  }
  const shown = detail.starts.accept;
- return shown === null ? detail : { ...detail, starts: { ...detail.starts, accept: {
+ return shown === null ? detail : {
+  ...detail, starts: {
+   ...detail.starts, accept: {
   ...shown, line: shown.line.replace(STUDIO_PRICE_SCOPE, "This price caps the hosted work this acceptance starts."),
- } } };
+   }
+  }
+ };
 }
 
 /**

@@ -21,7 +21,7 @@ import { StudioStageCallRefused } from "./stage-calls.ts";
 import { readStudioStageCallView, studioExactMoney, type StageId, type StudioPriceConfirmation, type StudioPriceConfirmations, type StudioStageViewOptions } from "./stage-view.ts";
 import type { StudioPricedItem } from "./ceiling-types.ts";
 import { STUDIO_GATE_RELEASE } from "./release-data.ts";
-import { studioCallStartsDetailed, studioReviewRoundKey, studioStageRoundKey, type StudioCallCeiling, type StudioStageStartsDetail } from "./starts.ts";
+import { studioCallStartsDetailed, studioReviewRoundKey, studioStageRoundKey, studioStartsMedia, type StudioCallCeiling, type StudioStageStartsDetail } from "./starts.ts";
 // The stage modules load this module through the stage view: they are loaded where a choice is priced.
 import type { StudioReads } from "./views.ts";
 
@@ -94,8 +94,10 @@ async function choiceWork(rt: StudioRuntime, address: StudioAddress, stageId: St
     operationClass: subject.context === "still" ? "shot-still" : "shot-video",
     subject: subject.shotId, quantity: subject.quantity, attempts: 2, state: "priced", maximumMicros: maximum,
   }];
-  const whatDigest = studioDigest({ productionId: address.productionId, confirmedBy: address.accountId, epoch: fence.epoch, stage: stageId, call: "choose", choice, round,
-    items: items.map(({ maximumMicros: _amount, ...item }) => item), uncapped: [], withheld: [] });
+  const whatDigest = studioDigest({
+    productionId: address.productionId, confirmedBy: address.accountId, epoch: fence.epoch, stage: stageId, call: "choose", choice, round,
+    items: items.map(({ maximumMicros: _amount, ...item }) => item), uncapped: [], withheld: []
+  });
   return { round, items, whatDigest };
 }
 
@@ -113,7 +115,7 @@ export async function studioDecisionPriceQuote(rt: StudioRuntime, address: Studi
   const detail = await studioCallStartsDetailed(rt, address, input.stageId);
   const which = input.call === "accept" ? "accept" : "sendBack";
   return {
-    startsPaid: detail?.startsPaidWork[which] ?? false,
+    startsPaid: detail === null ? false : studioStartsMedia(detail, which),
     whatDigest: detail?.whatDigest?.[which] ?? studioDigest(null),
     round: detail?.pricedWork?.[which].round ?? null,
     items: detail?.pricedWork?.[which].items ?? [],
@@ -215,8 +217,8 @@ export async function studioPriceConfirmations(rt: StudioRuntime, address: Studi
     if (found !== null) byChoice[item.id] = found;
   }
   return {
-    accept: await confirmation("accept", null, detail?.startsPaidWork.accept ?? false, detail?.ceilings.accept ?? null, acceptDigest, detail?.pricedWork?.accept.items ?? []),
-    sendBack: await confirmation("send_back", null, detail?.startsPaidWork.sendBack ?? false, detail?.ceilings.sendBack ?? null, sendBackDigest, detail?.pricedWork?.sendBack.items ?? []),
+    accept: await confirmation("accept", null, detail === null ? false : studioStartsMedia(detail, "accept"), detail?.ceilings.accept ?? null, acceptDigest, detail?.pricedWork?.accept.items ?? []),
+    sendBack: await confirmation("send_back", null, detail === null ? false : studioStartsMedia(detail, "sendBack"), detail?.ceilings.sendBack ?? null, sendBackDigest, detail?.pricedWork?.sendBack.items ?? []),
     ...(Object.keys(byChoice).length === 0 ? {} : { choices: byChoice }),
   };
 }

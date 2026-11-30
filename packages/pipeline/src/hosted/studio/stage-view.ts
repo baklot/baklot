@@ -1,4 +1,3 @@
-import { OPERATION_CLASSES } from "../../../../core/src/operation-classes.ts";
 import { studioStudyAwaitingPrice, studioStudyHeldPrice } from "./study-price.ts";
 import { studioAnimaticAwaitingPrice, studioAnimaticHeldPrice } from "./animatic-price.ts";
 import { studioPriceConfirmations } from "./decision-price.ts";
@@ -63,7 +62,7 @@ import {
 import { makerAvailability } from "./stage-executor.ts";
 import { effectiveStageDefinition, loadStudioStageRegistry, studioEvidenceStation, type StudioStageRegistry, type StudioStageScope } from "./stage-registry.ts";
 import { studioStageDocumentInputs, studioStageModuleFor } from "./stages/modules.ts";
-import { studioCallStartsDetailed, studioCandidateAcceptStartsDetailed, studioEditorialCandidateStartsDetailed, studioEditorialHeldMake, studioEditorialHeldMakeStartsDetailed, studioStartsDigest, type StudioStageStartsDetail } from "./starts.ts";
+import { studioCallStartsDetailed, studioCandidateAcceptStartsDetailed, studioEditorialCandidateStartsDetailed, studioEditorialHeldMake, studioEditorialHeldMakeStartsDetailed, studioStartsDigest, studioStartsMedia, type StudioStageStartsDetail } from "./starts.ts";
 import { EDITORIAL_PRICE_LINE, studioEditorialPriceAwaiting } from "./editorial/price.ts";
 import { studioPersistedTechnique } from "./made-technique.ts";
 import { readStudioStudyRouteHold } from "./study-request.ts";
@@ -1015,11 +1014,7 @@ async function startsOf(rt: StudioRuntime, address: StudioAddress, stage: StageP
   return stage.status.stamp === "waiting_human" ? studioCallStartsDetailed(rt, address, id) : null;
 }
 
-/** Whether a call starts media: work that needs a confirmed price. Analysis (agent text, model reads, gates) keeps PR #328's standing limits and needs none. */
-function startsMedia(detail: StudioStageStartsDetail, which: "accept" | "sendBack"): boolean {
-  if (detail.pricedWork === undefined) return detail.startsPaidWork[which];
-  return detail.pricedWork[which].items.some((item) => OPERATION_CLASSES[item.operationClass]?.spendClass !== "analysis");
-}
+const startsMedia = studioStartsMedia;
 
 function currentCallView(stage: StageProjection, made: StudioStageMade | null = null, pins: StudioStagePinsFence | null = null, detail: StudioStageStartsDetail | null = null): StudioStageCallView {
   if (stage.binding === null || stage.source === null) throw new StateValueIntegrityError("the selected stage has no binding");

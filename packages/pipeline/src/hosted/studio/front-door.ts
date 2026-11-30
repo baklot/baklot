@@ -105,7 +105,7 @@ export async function studioStageCall(rt: StudioRuntime, address: StudioAddress,
  if (view.viewDigest !== input.viewDigest) throw new StudioStageCallRefused("view_changed", "the stage changed while it was being read");
  const displayedCeiling = input.call === "accept" ? view.startsCeilings?.accept : view.startsCeilings?.sendBack;
  // A candidate accept starts its own hosted reads (startsOf). A paid one needs the price it shows confirmed, as a stage call does.
- const paidCandidateAccept = input.candidate !== undefined && input.call === "accept" && view.startsPaidWork?.accept === true;
+ const paidCandidateAccept = input.candidate !== undefined && input.call === "accept" && view.startsMediaWork?.accept === true;
  const confirmed = view.startsDigest !== undefined && input.startsDigest === view.startsDigest;
  if (paidCandidateAccept && (typeof displayedCeiling !== "number" || !confirmed))
   throw new StudioStageCallRefused("price_unconfirmed", "Confirm the price shown before making this call.");
@@ -128,7 +128,7 @@ export async function studioStageCall(rt: StudioRuntime, address: StudioAddress,
   assertStageCallReady(view);
   const ports = rt.agentReviewSource === undefined ? undefined : { reviewSource: rt.agentReviewSource };
   const ceiling = input.call === "accept" ? view.startsCeilings?.accept : view.startsCeilings?.sendBack;
-  const paidAccept = !editorial && input.call === "accept" && view.startsPaidWork?.accept === true;
+  const paidAccept = !editorial && input.call === "accept" && view.startsMediaWork?.accept === true;
   const preview = editorial && typeof ceiling === "number" ? await studioEditorialCandidateStartsDetailed(rt, address, input.stageId)
    : paidAccept ? await studioCandidateAcceptStartsDetailed(rt, address, input.stageId, agent.candidate?.role ?? null) : null;
   const which = input.call === "accept" ? "accept" : "sendBack";
