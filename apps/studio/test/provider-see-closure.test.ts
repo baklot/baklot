@@ -1,17 +1,14 @@
 import { describe, expect, test } from "bun:test";
-import { execFileSync } from "node:child_process";
 import { readdirSync } from "node:fs";
 import { resolve } from "node:path";
 import { DATA_PATH, INSTRUMENT_MODULES, REPO_ROOT, TECHNIQUES_DIR, implementationClosure, readRepo, techniqueImplementationDigests } from "../../../scripts/studio/gate-release.ts";
 
-/** Track the whole patch, not a hand-maintained subset. Include staged and unstaged tracked changes. */
-function changedPaths(): string[] {
-  const git = (...args: string[]) => execFileSync("git", args, { cwd: REPO_ROOT, encoding: "utf8" });
-  const base = git("merge-base", "HEAD", "origin/main").trim();
-  return git("diff", "--name-only", "-z", "--no-renames", base, "--").split("\0").filter(Boolean);
-}
-
-/** Use the same readers as the generator, including worker and shared inputs and technique implementations. */
+/**
+ * What the release gate hashes, read with the generator's own readers: every instrument's implementation closure (worker and
+ * shared inputs included) and the technique implementations. The permanent gate for a change that must move no pin is
+ * `bun scripts/studio/gate-release.ts --check`; this file only proves the membership test used for the one-off intersection
+ * in the PR body can see a file that is in a closure. It makes no git call, so it runs in a shallow checkout.
+ */
 function releaseInputs(): Set<string> {
   const files = new Set<string>([DATA_PATH]);
   for (const [id, module] of Object.entries(INSTRUMENT_MODULES)) {
@@ -25,18 +22,13 @@ function releaseInputs(): Set<string> {
   return files;
 }
 
-const inputs = releaseInputs();
-const pinnedChanges = (paths: readonly string[]) => paths.filter((file) => inputs.has(file));
-
-describe("provider capabilities PR 1 stays out of release inputs", () => {
-  test("no changed path is in an instrument or technique release closure", () => {
-    expect(pinnedChanges(changedPaths())).toEqual([]);
-  });
-
-  test("negative control: changed instrument, shared worker and technique inputs are rejected", () => {
+describe("the release closure membership check", () => {
+  test("it sees instrument, shared worker and technique inputs and ignores a file that is in none", () => {
+    const inputs = releaseInputs();
     const instrument = "packages/core/src/provider-selection.ts";
     const worker = "packages/bridge/inspection-worker/measure.ts";
     const technique = "packages/pipeline/src/hosted/studio/techniques/index.ts";
-    expect(pinnedChanges(["apps/studio/server/app.ts", instrument, worker, technique])).toEqual([instrument, worker, technique]);
+    const candidates = ["apps/studio/server/app.ts", instrument, worker, technique];
+    expect(candidates.filter((file) => inputs.has(file))).toEqual([instrument, worker, technique]);
   });
 });
