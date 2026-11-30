@@ -147,7 +147,7 @@ export async function confirmStudioAnimaticPrice(rt: StudioRuntime, address: Stu
       throw new StudioStageCallRefused("view_changed", "the animatic sources changed while their price was being read");
     }
     const markOpen = await prepareStudioOpenWork(tx, address, (rt.clock ?? Date.now)());
-    tx.set(budget.path, { ...budget.value, confirmedBy: input.person.accountId, confirmedAt: new Date((rt.clock ?? Date.now)()).toISOString(), stageId: "animatic", round: waiting.challengeId, authorizedEpoch: fence.epoch, whatDigest: price.digest });
+    tx.set(budget.path, { ...budget.value, confirmedBy: input.person.accountId, confirmedAt: new Date((rt.clock ?? Date.now)()).toISOString(), stageId: "animatic", round: waiting.challengeId, authorizedEpoch: fence.epoch, decisionKind: "make_again", subjects: [{ kind: "production" }], whatDigest: price.digest });
     tx.set(studioAnimaticPriceWakePath(address), wake);
     markOpen();
   });

@@ -64,7 +64,7 @@ export async function proveUnboundedStudy(stack: LaneStack, network: StudyNetwor
   let wireAttempts = 0;
   const wire = Bun.serve({ hostname: "127.0.0.1", port: 0, async fetch(request) {
     wireAttempts += 1;
-    if (request.method !== "POST" || new URL(request.url()).pathname !== "/image") return new Response(null, { status: 404 });
+    if (request.method !== "POST" || new URL(request.url).pathname !== "/image") return new Response(null, { status: 404 });
     received.push(await request.json() as StudioMediaRequest);
     const png = syntheticPng(320, 180);
     return new Response(new Uint8Array(png.byteLength).fill(0).map((_, index) => png[index]!), { headers: { "content-type": "image/png" } });

@@ -150,7 +150,10 @@ export async function confirmStudioStudyPrice(rt: StudioRuntime, address: Studio
     }
     const markOpen = await prepareStudioOpenWork(tx, address, (rt.clock ?? Date.now)());
     const { priceNeeded: _priceNeeded, ...currentRequest } = request;
-    tx.set(budget.path, { ...budget.value, confirmedBy: input.person.accountId, confirmedAt: new Date((rt.clock ?? Date.now)()).toISOString(), stageId: request.stageId, round: request.trigger, authorizedEpoch: fence.epoch, whatDigest: price.digest });
+    const subjects = request.stageId === "storyboard"
+      ? price.items.filter((item) => item.operationClass === "board-study" && item.subject?.startsWith("board-study/")).map((item) => ({ kind: "shot" as const, shotId: item.subject!.slice("board-study/".length) }))
+      : [{ kind: "production" as const }];
+    tx.set(budget.path, { ...budget.value, confirmedBy: input.person.accountId, confirmedAt: new Date((rt.clock ?? Date.now)()).toISOString(), stageId: request.stageId, round: request.trigger, authorizedEpoch: fence.epoch, decisionKind: "make_again", subjects, whatDigest: price.digest });
     tx.set(studioStudyRequestPath(address, request.stageId), { ...currentRequest, state: "active", priceWake: { epoch: fence.epoch, budgetId, jobs: price.jobs } });
     markOpen();
   });
