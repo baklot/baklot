@@ -1371,9 +1371,10 @@ reviewed(["after-act production"], "Production continuation invokes work whose s
 reviewed(["after-act editorial"], "Editorial continuation reaches the consent-fenced render publication.", renderGuards, jobReviews);
 
 const byteGuards: readonly Guard[] = [
-  { ...guard(`${PIPELINE}/review-media.ts`, "commitReviewOutputs", "assertStudioConsentFence"), insideCall: "transaction" },
+  { ...guard(`${PIPELINE}/review-media.ts`, "commitReviewOutputs", "withStudioConsentClearance"), insideCall: "transaction" },
+  { ...guard(`${PIPELINE}/review-media.ts`, "commitReviewOutputs", "writeStudioDecision"), insideCall: "withStudioConsentClearance" },
   guard(`${PIPELINE}/review-media.ts`, "finishCommittedReview", "assertStudioConsentFence"),
-  { ...guard(`${PIPELINE}/review-media.ts`, "finishCommittedReview", "consentGuard"), insideCall: "transaction" },
+  { ...guard(`${PIPELINE}/review-media.ts`, "finishCommittedReview", "withStudioConsentClearance"), insideCall: "transaction" },
   { ...guard(renderFile, "storeOutput", "consent"), insideCall: "artifactStore" },
   { ...guard(renderFile, "conclude", "consentGuard"), insideCall: "storeOutput" },
   guard(renderFile, "consentGuard", "assertStudioConsentFence"),
