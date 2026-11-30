@@ -285,21 +285,16 @@ async function runAudio(stack: LaneStack): Promise<readonly string[]> {
   const route = await readStudioArtifact(db, { ...address, artifactId: "routing/class/temp-score" });
   await writeStudioArtifact(db, {
     ...address, artifactId: "routing/class/temp-score", type: "routing", baseRevision: route?.pointer.revision ?? null,
-    content: {
-      schemaVersion: 1, scope: { kind: "class", operationClass: "temp-score" }, rules: {
+    content: { schemaVersion: 1, scope: { kind: "class", operationClass: "temp-score" }, rules: {
       permitted: [{ provider: "kie", model: "suno/v6" }], mode: "pinned", pin: { provider: "kie", model: "suno/v6" }, fallback: false, estimates: false,
-      }
-    }, author: { kind: "person", accountId: stack.accountId }, origin: "human_edit", summary: "Use the local KIE music wire for this proof.",
-    lineage: { from: "human_input" },
-  });
+    } }, author: { kind: "person", accountId: stack.accountId }, origin: "human_edit", summary: "Use the local KIE music wire for this proof.",
+  lineage: { from: "human_input" },});
   const modelRoute = await readStudioArtifact(db, { ...address, artifactId: "routing/class/model-review" });
   await writeStudioArtifact(db, {
     ...address, artifactId: "routing/class/model-review", type: "routing", baseRevision: modelRoute?.pointer.revision ?? null,
-    content: {
-      schemaVersion: 1, scope: { kind: "class", operationClass: "model-review" }, rules: {
+    content: { schemaVersion: 1, scope: { kind: "class", operationClass: "model-review" }, rules: {
       permitted: [{ provider: "gemini", model: "gemini-3.5-flash-lite" }], mode: "pinned", pin: { provider: "gemini", model: "gemini-3.5-flash-lite" }, fallback: false, estimates: false,
-      }
-    }, author: { kind: "person", accountId: stack.accountId }, origin: "human_edit", summary: "Use the local Gemini wire for this proof.", lineage: { from: "human_input" },
+    } }, author: { kind: "person", accountId: stack.accountId }, origin: "human_edit", summary: "Use the local Gemini wire for this proof.", lineage: { from: "human_input" },
   });
   const compiled = await recompileStudioPlan(db, address);
   requireThat(compiled.failures.length === 0, `audio plan failed to compile: ${JSON.stringify(compiled.failures)}`);
@@ -777,10 +772,8 @@ async function runAudio(stack: LaneStack): Promise<readonly string[]> {
       const mixConfirmed = await confirm("mix");
       const mixWork = await readWork(client, productionId, "mix", "make");
       const standard = STUDIO_LOUDNESS_STANDARDS.standards.find((item) => item.id === "apple-podcasts")!;
-        const mixDoc = {
-          schemaVersion: 2, standard: standard.id, program: { targetLufs: standard.targetLufs, toleranceLu: standard.toleranceLu, maxTruePeakDbfs: standard.maxTruePeakDbfs, maxLoudnessRangeLu: standard.maxLoudnessRangeLu },
-          rule: "linear", stems: { voice: { gainDb: 0 }, score: { gainDb: 0 }, bed: { gainDb: 0 }, effect: { gainDb: 0 } }
-        };
+      const mixDoc = { schemaVersion: 2, standard: standard.id, program: { targetLufs: standard.targetLufs, toleranceLu: standard.toleranceLu, maxTruePeakDbfs: standard.maxTruePeakDbfs, maxLoudnessRangeLu: standard.maxLoudnessRangeLu },
+        rule: "linear", stems: { voice: { gainDb: 0 }, score: { gainDb: 0 }, bed: { gainDb: 0 }, effect: { gainDb: 0 } } };
       requireThat((await submitDocuments(client, mixWork, [{ artifactId: "mix", value: mixDoc }])).result === "candidate", "the mix was refused");
       const titlesConfirmed = await confirm("titles-captions");
       const titleWork = await readWork(client, productionId, "titles-captions", "make");
