@@ -23,6 +23,7 @@ import { runStudioReviewMedia, studioPlayerMade, studioReviewMediaFor, studioVie
 import { readStageBinding, readStageCalls, readStageCallsHead, studioStageCallPath, studioStageCallsHeadPath, type StageId } from "../../src/hosted/studio/stage-calls.ts";
 import { loadStudioStageRegistry } from "../../src/hosted/studio/stage-registry.ts";
 import { readStudioStageCallView, readStudioStageView } from "../../src/hosted/studio/stage-view.ts";
+import { studioAudioCallConsentGuard } from "../../src/hosted/studio/audio/call-consent.ts";
 import { studioStageCall } from "../../src/hosted/studio/front-door.ts";
 import type { StudioRuntime } from "../../src/hosted/studio/contract.ts";
 import type { StateTransaction } from "../../src/hosted/production-state.ts";
@@ -261,3 +262,24 @@ test("audio Final checks plays the exact mixed program and holds it after consen
     expect(heldPlayer.player.line).toContain("consent is unavailable");
   } finally { await w.close(); }
 }, 120_000);
+
+test("every audio stage call reads the same in-transaction consent guard: the current takes stand in until a cut exists", async () => {
+  const w = await audioRecordingFixture();
+  try {
+    await w.grant();
+    await addStudioRecording(w.rt, w.address, w.input);
+    const guard = await studioAudioCallConsentGuard(w.rt, w.address, { artifacts: [] });
+    if (guard === null) throw new Error("an audio production with a take has a call consent guard");
+    await guard(w.db);
+    await w.withdraw();
+    await expect(guard(w.db)).rejects.toMatchObject({ code: "not_ready" });
+    await expect(studioAudioCallConsentGuard(w.rt, w.address, { artifacts: [] })).rejects.toMatchObject({ code: "not_ready" });
+  } finally { await w.close(); }
+});
+
+test("a picture production has no call consent guard", async () => {
+  const w = await audioRecordingFixture({ picture: true });
+  try {
+    expect(await studioAudioCallConsentGuard(w.rt, w.address, { artifacts: [] })).toBeNull();
+  } finally { await w.close(); }
+});
