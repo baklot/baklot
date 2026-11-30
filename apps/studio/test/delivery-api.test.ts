@@ -13,14 +13,14 @@ test("delivery requests carry the session CSRF token and exact bodies", async ()
     await api.deliveryTimeline("prod", 2);
     await api.deliveryLink("prod", { stageId: "destinations", viewDigest: "digest", file: "handoff" });
     await api.deliveryExport("prod", "digest");
-    await api.deliveryAgain("prod", "archive", "digest");
+    await api.deliveryAgain("prod", "archive", "digest", "work-id");
     expect(requests.map(({ init }) => new Headers(init.headers).get("x-csrf-token"))).toEqual(["token", "token", "token", "token"]);
     expect(requests.map(({ path }) => path.split("?")[0])).toEqual([
       "/api/studio/productions/prod/delivery/timeline/2", "/api/studio/productions/prod/delivery/links",
       "/api/studio/productions/prod/delivery/exports", "/api/studio/productions/prod/delivery/again",
     ]);
     expect(requests.slice(1).map(({ init }) => JSON.parse(String(init.body)))).toEqual([
-      { stageId: "destinations", viewDigest: "digest", file: "handoff" }, { viewDigest: "digest" }, { stageId: "archive", viewDigest: "digest" },
+      { stageId: "destinations", viewDigest: "digest", file: "handoff" }, { viewDigest: "digest" }, { stageId: "archive", viewDigest: "digest", workId: "work-id" },
     ]);
   } finally {
     useSession(null);

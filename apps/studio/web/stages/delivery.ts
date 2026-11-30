@@ -1,7 +1,9 @@
 import type { StudioDeliveryFile, StudioDeliveryView } from "../../../../packages/pipeline/src/hosted/studio/stage-view.ts";
-import { api, type StudioStageView } from "../api.ts";
+import { api, ApiError, type StudioStageView } from "../api.ts";
 import { h } from "../dom.ts";
 import { showDialog } from "../frame/dialogs.ts";
+import { stageRefusal } from "../refusals.ts";
+import type { StageScreenActions } from "../screens/stage.ts";
 import { genericBlock } from "../stage/blocks.ts";
 import { stagePath } from "../stage/head.ts";
 
@@ -14,6 +16,26 @@ export const shortDigest = (digest: string): string => digest.replace(/^sha256:/
 /** The view's delivery area and files; a member's view carries neither. */
 export function deliveryOf(view: StudioStageView): StudioDeliveryView | null {
   return "delivery" in view ? view.delivery : null;
+}
+
+/** The owner retries only the failed or stale work named by the stage view. */
+export function deliveryAgain(view: StudioStageView, actions: StageScreenActions, showLine: boolean): HTMLElement | null {
+  const delivery = deliveryOf(view);
+  if (view.viewer.kind !== "owner" || !delivery?.owner || delivery.again === null) return null;
+  const again = delivery.again;
+  const button = h("button", { type: "button", class: "lit", "data-action": "delivery-again" }, "Make again");
+  const alert = h("p", { class: "call-alert", role: "alert", hidden: true });
+  button.addEventListener("click", () => {
+    button.disabled = true;
+    alert.hidden = true;
+    void api.deliveryAgain(view.productionId, view.stage.id, view.viewDigest, again.workId).then(() => actions.reload()).catch((error: unknown) => {
+      if (error instanceof ApiError && error.code === "view_changed") return actions.reload(stageRefusal(error));
+      alert.textContent = stageRefusal(error);
+      alert.hidden = false;
+      button.disabled = false;
+    });
+  });
+  return h("div", { class: "delivery-again" }, showLine ? h("p", null, again.line) : null, h("div", { class: "toolbar" }, button), alert);
 }
 function filesOf(view: StudioStageView) {
   return "files" in view ? view.files : [];
@@ -107,6 +129,7 @@ export async function openTimelineFile(view: StudioStageView, name: string, revi
     name,
     true,
     h("p", null, "The timeline as editing software opens it: OpenTimelineIO."),
+    view.viewer.kind === "member" ? h("p", null, "Notes are left out of this copy.") : null,
     h("p", null, timelineSummary(name, value)),
     h("p", null, save),
     h("pre", { class: "otio-file" }, text),

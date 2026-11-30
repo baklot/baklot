@@ -517,6 +517,7 @@ reviewed(["route GET /api/studio/productions/:id/delivery/timeline/:revision"], 
   routeGuard(DELIVERY, "GET /api/studio/productions/:id/delivery/timeline/:revision", "readRange"),
   ...digestGuards,
 ]);
+reviewed(["route POST /api/studio/productions/:id/delivery/again"], "Make again on delivery work queues work; it answers only the work id and reads no material.");
 reviewed(["route GET /api/studio/productions/:id/consent", "route POST /api/studio/productions/:id/consent/options", "route POST /api/studio/productions/:id/consent", "route POST /api/studio/projects/:projectId/shared/rights/:key/withdraw/options", "route POST /api/studio/projects/:projectId/shared/rights/:key/withdraw"], "Consent and rights routes return grant or withdrawal decisions rather than recording contents.");
 reviewed(["route POST /api/studio/library/files", "route POST /api/studio/shared/make", "route POST /api/studio/shared/fee/:actionId/prepare", "route POST /api/studio/shared/fee/:actionId/record"], "Shared asset upload and generation routes return intake, authorization or operation status rather than production recording bytes.");
 reviewed(["route GET /.well-known/oauth-protected-resource", "route GET /.well-known/oauth-authorization-server", "route POST /oauth/register", "route GET /oauth/authorize", "route GET /oauth/consent/:requestId", "route POST /oauth/consent/:requestId", "route POST /oauth/token", "route POST /oauth/revoke", "route POST /account/agents/:grantId/revoke"], "OAuth routes return discovery, grant or token results, not production artifacts.");

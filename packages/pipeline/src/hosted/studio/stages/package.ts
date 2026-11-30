@@ -53,21 +53,36 @@ export const stage: StudioStageModule = {
  },
  async status(ctx) {
   // Delivery work imports the stage registry, so loading it eagerly creates a registry cycle.
-  const { readLatestStudioDeliveryWork } = await import("../delivery/work.ts");
-  const work = await readLatestStudioDeliveryWork(ctx.db, ctx.address, "package");
-  if (!work || !["queued", "running", "failed"].includes(work.state)) return null;
+  const { readLatestStudioDeliveryWork, readStudioDeliveryWorkView } = await import("../delivery/work.ts");
+  const [work, workView] = await Promise.all([
+   readLatestStudioDeliveryWork(ctx.db, ctx.address, "package"),
+   readStudioDeliveryWorkView(ctx.db, ctx.address, "package", { now: ctx.now, timeZone: ctx.timeZone }),
+  ]);
+  if (!work || !["queued", "running", "failed", "superseded"].includes(work.state)) return null;
+  if (workView.state === "stale") return { stamp: "held", word: "Held", line: workView.line, links: [], engine: null };
   if (work.state !== "failed") return { stamp: "pending", word: "In progress", line: "The handoff is being made.", links: [], engine: null };
   const failure = work.failure;
   const line = failure?.code === "handoff_invalid" ? "The timeline did not pass its check." : failure?.code === "handoff_too_large" ? "The handoff would be larger than 2 GB, which the studio cannot pack yet." : failure?.code === "gate_unavailable" ? "The package check could not run." : failure?.code === "store_failed" ? "The studio could not store a file." : failure?.detail ?? "The handoff could not be made.";
   return { stamp: "held", word: "Held", line: `The handoff could not be made: ${line}`, links: [], engine: null };
  },
  async details(ctx) {
-  const { readLatestStudioDeliveryWork } = await import("../delivery/work.ts");
-  const work = await readLatestStudioDeliveryWork(ctx.rt.db, ctx.address, "package");
+  // Delivery work imports the stage registry, so loading it eagerly creates a registry cycle.
+  const { readLatestStudioDeliveryWork, readStudioDeliveryWorkView, studioDeliveryWorkRetryable } = await import("../delivery/work.ts");
+  const now = (ctx.rt.clock ?? Date.now)();
+  const [work, workView] = await Promise.all([
+   readLatestStudioDeliveryWork(ctx.rt.db, ctx.address, "package"),
+   readStudioDeliveryWorkView(ctx.rt.db, ctx.address, "package", { now, timeZone: ctx.timeZone }),
+  ]);
+  let retryable = workView.again && work !== null && work.workId === workView.workId;
+  if (retryable && work?.state === "superseded") {
+   const { studioPackageStart } = await import("../delivery/package.ts");
+   retryable = studioDeliveryWorkRetryable(work, now, null, (await studioPackageStart(ctx.rt, ctx.address))?.inputDigest ?? null);
+  }
+  const delivery = retryable && workView.workId !== null ? { release: { line: "", current: false }, files: [], links: [], owner: true, timeline: null, again: { kind: "package" as const, line: workView.line, workId: workView.workId }, exportable: false, note: null } : null;
   const parsed = validateCurrentDeliveryManifest(ctx.primary?.content);
-  if (!parsed.valid || work?.outputs?.kind !== "package") return { tools: [], files: [], delivery: null };
+  if (!parsed.valid || work?.outputs?.kind !== "package") return { tools: [], files: [], delivery };
   const output = work.outputs;
   const files = studioDeliveryManifestFiles(ctx.primary?.content);
-  return { tools: [{ lead: "OTIO check", value: "The timeline opens and every clip's media is found.", tool: "Checked with the studio's timeline archive check", status: "passed", detail: { command: null, input: [`handoff of delivery-manifest revision ${output.manifest.revision}`], sha256: output.handoff.digest, values: { tracks: output.handoff.tracks, clips: output.handoff.clips, media: output.handoff.media }, ran: work.finishedAt, ranWhen: null, note: null, record: { instrument: "timeline-archive", check: null, planRevision: null, notRequiredFor: null } } }], files, delivery: null };
+  return { tools: [{ lead: "OTIO check", value: "The timeline opens and every clip's media is found.", tool: "Checked with the studio's timeline archive check", status: "passed", detail: { command: null, input: [`handoff of delivery-manifest revision ${output.manifest.revision}`], sha256: output.handoff.digest, values: { tracks: output.handoff.tracks, clips: output.handoff.clips, media: output.handoff.media }, ran: work.finishedAt, ranWhen: null, note: null, record: { instrument: "timeline-archive", check: null, planRevision: null, notRequiredFor: null } } }], files, delivery };
  },
 };

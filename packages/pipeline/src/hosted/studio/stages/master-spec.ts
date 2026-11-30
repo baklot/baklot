@@ -31,14 +31,25 @@ export const stage: StudioStageModule = {
     : [["Sound", `${{ m4a: "AAC in M4A", mp3: "MP3", wav: "WAV, 24-bit" }[spec.container]}, ${spec.sampleRate / 1000} kHz, ${spec.channels === 1 ? "mono" : "stereo"}`], ...loudness, ["Transcript", spec.transcript === "webvtt" ? "A WebVTT file" : "None"], ["Chapters", spec.chapters === "podcast-json" ? "A podcast chapters file" : "None"]];
    blocks.push({ type: "rows", rows });
   });
-  blocks.push({ type: "list", items: [(await readStudioMasterWork(ctx.rt.db, ctx.address, ctx.timeZone)).line] });
+  blocks.push({ type: "list", items: [(await readStudioMasterWork(ctx.rt.db, ctx.address, ctx.timeZone, (ctx.rt.clock ?? Date.now)())).line] });
   return { kind: "document", madeBy: ctx.madeBy, blocks };
  },
  async details(ctx) {
-  const { readLatestStudioDeliveryWork } = await import("../delivery/work.ts");
-  const work = await readLatestStudioDeliveryWork(ctx.rt.db, ctx.address, "masters");
+  // Delivery work imports the stage registry, so loading it eagerly creates a registry cycle.
+  const { readLatestStudioDeliveryWork, readStudioDeliveryWorkView, studioDeliveryWorkRetryable } = await import("../delivery/work.ts");
+  const now = (ctx.rt.clock ?? Date.now)();
+  const [work, workView] = await Promise.all([
+   readLatestStudioDeliveryWork(ctx.rt.db, ctx.address, "masters"),
+   readStudioDeliveryWorkView(ctx.rt.db, ctx.address, "masters", { now, timeZone: ctx.timeZone }),
+  ]);
+  let retryable = workView.again && work !== null && work.workId === workView.workId;
+  if (retryable && work?.state === "superseded") {
+   const { studioMastersStart } = await import("../delivery/masters.ts");
+   retryable = studioDeliveryWorkRetryable(work, now, null, (await studioMastersStart(ctx.rt, ctx.address))?.inputDigest ?? null);
+  }
+  const delivery = retryable && workView.workId !== null ? { release: { line: "", current: false }, files: [], links: [], owner: true, timeline: null, again: { kind: "masters" as const, line: workView.line, workId: workView.workId }, exportable: false, note: null } : null;
   const masters = work?.outputs?.kind === "masters" ? work.outputs.masters : [];
-  if (masters.length === 0) return { tools: [], files: [], delivery: null };
+  if (masters.length === 0) return { tools: [], files: [], delivery };
   const brief = validateBrief(ctx.binding.artifacts.get("brief")?.content);
   if (!brief.valid) throw new StateValueIntegrityError("the master has no valid brief");
   const details = await Promise.all(masters.map(async (item) => {
@@ -57,6 +68,6 @@ export const stage: StudioStageModule = {
     record: { instrument: "master-format", check: null, planRevision: null, notRequiredFor: null } },
   }));
   const files = details.flatMap(({ item, name }) => [{ name, bytes: item.master.bytes, sha256: item.master.digest }, ...item.files.map((file) => ({ name: file.name, bytes: file.bytes, sha256: file.digest }))]);
-  return { tools, files, delivery: null };
+  return { tools, files, delivery };
  },
 };

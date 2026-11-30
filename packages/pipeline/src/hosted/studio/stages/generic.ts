@@ -27,6 +27,7 @@ export interface StudioStageStatusContext {
   readonly definition: StudioStageDefinition;
   readonly production: StudioProductionView;
   readonly timeZone: string;
+  readonly now: number;
 }
 
 export interface StudioStageDetails {
