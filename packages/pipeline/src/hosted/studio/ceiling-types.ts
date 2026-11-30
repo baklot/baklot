@@ -1,6 +1,5 @@
 import type { OperationClass } from "../../../../core/src/operation-classes.ts";
-import type { StatusReasonCode } from "../../../../core/src/studio/common.ts";
-import type { StageId } from "./stage-view.ts";
+import type { CreativeStation as StageId, StatusReasonCode } from "../../../../core/src/studio/common.ts";
 
 /** In their own file because the starts line, which the front door imports, names them and must not import the spend engine. */
 export interface StudioCeilingItem {
