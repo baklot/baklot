@@ -4,7 +4,7 @@ import { hostedProductionPath } from "../../../packages/pipeline/src/hosted/prod
 import { STUDIO_AFTER_ACT_STEPS } from "../../../packages/pipeline/src/hosted/studio/after-act.ts";
 import type { StudioAct } from "../../../packages/pipeline/src/hosted/studio/act.ts";
 import type { StudioRuntime } from "../../../packages/pipeline/src/hosted/studio/contract.ts";
-import { advanceStudioDeliveryWork, readLatestStudioDeliveryWork, runStudioDeliveryWork, StudioDeliveryFailure } from "../../../packages/pipeline/src/hosted/studio/delivery/work.ts";
+import { advanceStudioDeliveryWork, readLatestStudioDeliveryWork, runStudioDeliveryWork, StudioDeliveryFailure, StudioDeliverySuperseded } from "../../../packages/pipeline/src/hosted/studio/delivery/work.ts";
 import { STUDIO_ADMISSION, STUDIO_STATE_FORMAT } from "../../../packages/pipeline/src/hosted/studio/kind.ts";
 import { STUDIO_RESUME_HOLD_FORMAT, studioResumeHoldPath, type StudioResumeHold } from "../../../packages/pipeline/src/hosted/studio/resume-hold.ts";
 import { localDeliveryJobs, type LocalDeliveryTestHooks } from "../server/delivery-jobs.ts";
@@ -92,6 +92,17 @@ test("a launch which did not claim already-running work emits no completion", as
     ownerFinish.resolve();
     expect((await first).state).toBe("finished");
   } finally { resume.resolve(); ownerFinish.resolve(); w.restore(); }
+});
+
+test("a claimed run superseded by changed inputs emits no completion", async () => {
+  const w = await world({ execute: { ...success, masters: async (): Promise<never> => { throw new StudioDeliverySuperseded(); } } });
+  try {
+    const [id] = await w.queue();
+    await w.done;
+    expect(w.errors).toEqual([]);
+    expect(await readLatestStudioDeliveryWork(w.db, address, "masters")).toMatchObject({ workId: id, state: "superseded", runner: expect.stringMatching(/^local-/) });
+    expect(w.acts).toEqual([]);
+  } finally { w.restore(); }
 });
 
 test.each(["finished", "failed"] as const)("only the claiming launch emits %s completion", async (state) => {
