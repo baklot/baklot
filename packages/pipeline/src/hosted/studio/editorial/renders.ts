@@ -279,8 +279,10 @@ export async function requestEditorialRender(
     switch (existing.state) {
       case "failed": {
         if (options.retryFailed !== true) return retarget(existing, false, false);
-        const retry = checkedRecord({ ...existing, state: "queued", attempt: 0, lease: null, outcome: null, failure: null,
-          subject, inputs: [...input.inputs], writes, timeline: input.timeline, workEpoch: fence.epoch, updatedAt: stamp });
+        const retry = checkedRecord({
+          ...existing, state: "queued", attempt: 0, lease: null, outcome: null, failure: null,
+          subject, inputs: [...input.inputs], writes, timeline: input.timeline, workEpoch: fence.epoch, updatedAt: stamp
+        });
         tx.set(path, retry);
         return retarget(retry, true, true);
       }
@@ -543,7 +545,7 @@ async function writeRevision(
     await writeStudioArtifact(rt.db, {
       accountId, productionId, artifactId, type: artifactId, baseRevision: current?.pointer.revision ?? null,
       content: null, digest: program.digest, author: { kind: "system", component: "studio.editorial" }, origin: "transform",
-      summary: REVISION_SUMMARY[artifactId], inputs: writes.inputs, inputDigest: writes.inputDigest,
+      summary: REVISION_SUMMARY[artifactId], inputs: writes.inputs, inputDigest: writes.inputDigest, lineage: writes.inputs.length > 0 ? { from: "sources", refs: writes.inputs } : { from: "no_recording_content" },
     }, {
       ...(rt.clock === undefined ? {} : { clock: rt.clock }),
       // The write is refused unless the production still holds the epoch this render was requested under.

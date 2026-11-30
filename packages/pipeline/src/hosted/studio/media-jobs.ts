@@ -961,7 +961,7 @@ async function finishResult(db: StateDatabase, address: StudioAddress, lease: Le
  if (resultRevision?.operationId !== operation.id) {
   const catalogRevision = (operation as ProviderOperation & { catalogRevision?: string }).catalogRevision;
   if (!catalogRevision) throw new StateConflict("media operation has no catalog revision");
-  resultRevision = await writeStudioArtifact(db, { ...address, artifactId: payload.result.artifactId, type: payload.result.type, baseRevision: current?.pointer.revision ?? null, content: null, digest: stored.digest, author: SYSTEM, origin: "generation", summary: payload.result.summary, operationId: operation.id, inputDigest: payload.artifactInputDigest ?? payload.inputDigest, inputs: payload.result.inputs, generator: { provider: operation.provider, model: operation.model, parametersDigest: studioDigest({ draft: payload.draft, operationClass: payload.operationClass }), promptDigest: studioDigest(payload.draft), catalogRevision } }, { clock: runtime.clock ?? Date.now, expectedEpoch: lease.workEpoch ?? null }, async (tx) => {
+  resultRevision = await writeStudioArtifact(db, { ...address, artifactId: payload.result.artifactId, type: payload.result.type, baseRevision: current?.pointer.revision ?? null, content: null, digest: stored.digest, author: SYSTEM, origin: "generation", summary: payload.result.summary, operationId: operation.id, inputDigest: payload.artifactInputDigest ?? payload.inputDigest, inputs: payload.result.inputs, lineage: payload.result.inputs.length > 0 ? { from: "sources", refs: payload.result.inputs } : { from: "no_recording_content" }, generator: { provider: operation.provider, model: operation.model, parametersDigest: studioDigest({ draft: payload.draft, operationClass: payload.operationClass }), promptDigest: studioDigest(payload.draft), catalogRevision } }, { clock: runtime.clock ?? Date.now, expectedEpoch: lease.workEpoch ?? null }, async (tx) => {
    const production = await tx.get<Production>(hostedProductionPath(address.accountId, address.productionId));
    const action = await tx.get<Action>(hostedActionPath(address.accountId, lease.actionId));
    const currentOperation = await tx.get<ProviderOperation>(hostedOperationPath(address.accountId, operation.id));
@@ -1360,19 +1360,21 @@ async function admitAssetAndDispatch(db: StateDatabase, address: StudioAddress, 
  };
  const remaining = fee?.approval ? Math.max(0, fee.approval.maximumMicros - history.usedMicros) : 0;
  if (fee === null || fee.approval === null || !sameAssetQuoteBinding(fee.quote, quote) || quote.maximumMicros > remaining) {
-  try { await db.transaction(async (tx) => {
-   const production = await tx.get<Production>(hostedProductionPath(address.accountId, address.productionId));
-   const action = await tx.get<Action>(hostedActionPath(address.accountId, lease.actionId));
-   if (production === null || production.revision !== revision) throw new StateConflict("media claim moved");
-   assertStudioLease(action, lease, address.productionId, (runtime.clock ?? Date.now)(), runtime.maxClockSkewMs);
-   const trusted = await authorityOf(db, address, runtime, prepared).quote(tx, { production, action, lease, preparedAuthority: prepared, logicalStepId: payload.logicalStepId, inputBindingDigest: prepared.requestDigest });
-   if (studioDigest(trusted) !== studioDigest(prepared.quote)) throw new StateConflict("asset quote changed");
-   const currentCap = await capIn(tx, address.accountId, payload.operationClass);
-   if (currentCap.kind !== "set" || currentCap.maxOperationMicroUsd !== quote.capMicros) throw new StateConflict("operation cap changed during quote");
-   const next = await prepareStudioAssetFeeQuoteInTransaction(tx, address.accountId, { requestId, quote, expectedRevision: fee?.revision ?? null, ...(membership === undefined ? {} : { membership }) });
-   next.commit();
-   if (action.result !== null) tx.set(hostedActionPath(address.accountId, lease.actionId), { ...action, result: null });
-  }); } catch (error) {
+  try {
+   await db.transaction(async (tx) => {
+    const production = await tx.get<Production>(hostedProductionPath(address.accountId, address.productionId));
+    const action = await tx.get<Action>(hostedActionPath(address.accountId, lease.actionId));
+    if (production === null || production.revision !== revision) throw new StateConflict("media claim moved");
+    assertStudioLease(action, lease, address.productionId, (runtime.clock ?? Date.now)(), runtime.maxClockSkewMs);
+    const trusted = await authorityOf(db, address, runtime, prepared).quote(tx, { production, action, lease, preparedAuthority: prepared, logicalStepId: payload.logicalStepId, inputBindingDigest: prepared.requestDigest });
+    if (studioDigest(trusted) !== studioDigest(prepared.quote)) throw new StateConflict("asset quote changed");
+    const currentCap = await capIn(tx, address.accountId, payload.operationClass);
+    if (currentCap.kind !== "set" || currentCap.maxOperationMicroUsd !== quote.capMicros) throw new StateConflict("operation cap changed during quote");
+    const next = await prepareStudioAssetFeeQuoteInTransaction(tx, address.accountId, { requestId, quote, expectedRevision: fee?.revision ?? null, ...(membership === undefined ? {} : { membership }) });
+    next.commit();
+    if (action.result !== null) tx.set(hostedActionPath(address.accountId, lease.actionId), { ...action, result: null });
+   });
+  } catch (error) {
    // The make's source licence was withdrawn while it was quoted: nothing was quoted for the owner to sign, so the make is held with the sentence.
    if (error instanceof StudioRightsHeld) return holdAsset(db, address, lease, revision, runtime, { outcome: "held", reason: error.reason, detail: error.detail });
    throw error;
@@ -1519,9 +1521,9 @@ export async function advanceStudioMediaJob(db: StateDatabase, address: StudioAd
   }
  };
  const heldLease = lease;
-const step = runtime.withClaimScope === undefined ? await work(heldLease) : await runtime.withClaimScope(heldLease, () => work(heldLease));
-if (step.kind === "finished") await proposeFinishedMake(db, address, actionId, payload, runtime);
-return step;
+ const step = runtime.withClaimScope === undefined ? await work(heldLease) : await runtime.withClaimScope(heldLease, () => work(heldLease));
+ if (step.kind === "finished") await proposeFinishedMake(db, address, actionId, payload, runtime);
+ return step;
 }
 
 /** Cancel only when the request is known not to have been sent. */
@@ -1572,7 +1574,7 @@ export async function readStudioMediaJob(db: StateDatabase, address: StudioAddre
  const feeStatus = fee === null ? null : fee.declined !== null ? "declined" : fee.approval === null ? "waiting_approval" : "approved";
  const state = outcome?.outcome === "held" ? "held"
   : (action!.status === "pending" || action!.status === "running") && feeStatus === "waiting_approval" ? "waiting_approval"
-  : action!.status === "pending" ? "queued" : action!.status === "running" ? "running" : action!.status === "failed" ? "failed" : "done";
+   : action!.status === "pending" ? "queued" : action!.status === "running" ? "running" : action!.status === "failed" ? "failed" : "done";
  return {
   actionId, state, outcome, operationId: operation?.id ?? null, quotedMicros: fee?.quote.maximumMicros ?? operation?.maximumMicros ?? null,
   ...(payload.assetGenerationRequestId === undefined ? {} : { fee: fee === null || feeStatus === null ? null : { revision: fee.revision, maximumMicros: fee.quote.maximumMicros, provider: fee.quote.provider, model: fee.quote.model, status: feeStatus } }),

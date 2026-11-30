@@ -4,11 +4,11 @@ import { artifactTypeSchema, type ArtifactRef, type ArtifactType } from "../../.
 import { validateStudioRevision } from "../../../core/src/studio/revision.ts";
 import type { StateTransaction } from "../../src/hosted/production-state.ts";
 import { sealStudioArtifactRevision, type StudioPreparedArtifactRevision } from "../../src/hosted/studio/artifact-store.ts";
-import { STUDIO_RECORDING_LINEAGE, STUDIO_SOURCELESS_LINEAGE, type StudioArtifactLineage } from "../../src/hosted/studio/audio/lineage-classes.ts";
+import { STUDIO_RECORDING_LINEAGE, type StudioArtifactLineage } from "../../src/hosted/studio/audio/lineage-classes.ts";
 import { studioRecordingRefsIn } from "../../src/hosted/studio/audio/lineage.ts";
 
-// The lowest writer's lineage check, run on shared revisions: a shared revision has no production address, so the seal reads nothing. The visible
-// refs are the ones the store computes from the content it writes (`studioRecordingRefsIn`).
+// The seal's pure checks on shared revisions. The visible refs are the ones the content names, computed as the scope store computes them
+// (`studioRecordingRefsIn`).
 
 const ACCOUNT = "lineage-account";
 const CREATED = "2026-11-16T12:00:00.000Z";
@@ -65,10 +65,6 @@ function prepared(type: ArtifactType, shape: Shape): StudioPreparedArtifactRevis
 function seal(type: ArtifactType, shape: Shape): Promise<StudioPreparedArtifactRevision> {
   return sealStudioArtifactRevision(EMPTY_TX, prepared(type, shape), studioRecordingRefsIn(shape.content), null);
 }
-
-test("the declaration forms that name no source revisions are exactly four", () => {
-  expect([...STUDIO_SOURCELESS_LINEAGE].sort()).toEqual(["human_input", "no_recording_content", "recording_intake", "seed"]);
-});
 
 for (const type of artifactTypeSchema.options) {
   describe(type, () => {

@@ -92,6 +92,15 @@ export function consumeStudioConsentClearance(clearance: StudioConsentClearance,
   clearances.delete(clearance);
 }
 
+/**
+ * The transaction-local writes of a decision. A block consumes its own clearance before its first write, so a second block in the same act
+ * cannot run on the first clearance, and a block that presents no clearance does not compile.
+ */
+export function writeStudioDecision(tx: StateTransaction, address: StudioAddress, clearance: StudioConsentClearance, writes: () => void): void {
+  consumeStudioConsentClearance(clearance, tx, address);
+  writes();
+}
+
 /** One wire request's clearance. Only issueStudioConsentWireClearance mints it, in the transaction that consumes the dispatch permit. */
 const wireClearanceBrand: unique symbol = Symbol("studio-consent-wire-clearance");
 export type StudioConsentWireClearance = { readonly [wireClearanceBrand]: true };
