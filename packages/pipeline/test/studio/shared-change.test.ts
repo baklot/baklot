@@ -134,7 +134,7 @@ class BeforeAccept implements StateDatabase {
 class BeforeArtifactCommit implements StateDatabase {
  private readonly pause = new Error("pause before artifact mutation");
  readonly arrived = Promise.withResolvers<void>();
- constructor(private readonly inner: MemoryStateDatabase, private readonly release: Promise<void>) {}
+ constructor(private readonly inner: MemoryStateDatabase, private readonly release: Promise<void>) { }
  get<T>(path: string): Promise<T | null> { return this.inner.get<T>(path); }
  listActions(account: string, productionId?: string) { return this.inner.listActions(account, productionId); }
  async transaction<T>(body: (tx: StateTransaction) => Promise<T>): Promise<T> {
@@ -595,11 +595,13 @@ test("one failing recompile among good entries: the good ones leave the journal,
  const { db, rt } = await starterSetup();
  const journal = recompileJournal(starterCanon);
  const proposal = (digit: string) => `prop_${digit.repeat(32)}`;
- await db.transaction(async (tx) => tx.create(journal, { format: "studio-shared-recompile-v1", entries: [
-  { proposalId: proposal("1"), productionIds: [ids[0]!] },
-  { proposalId: proposal("2"), productionIds: [ids[1]!] },
-  { proposalId: proposal("3"), productionIds: [ids[0]!] },
- ] }));
+ await db.transaction(async (tx) => tx.create(journal, {
+  format: "studio-shared-recompile-v1", entries: [
+   { proposalId: proposal("1"), productionIds: [ids[0]!] },
+   { proposalId: proposal("2"), productionIds: [ids[1]!] },
+   { proposalId: proposal("3"), productionIds: [ids[0]!] },
+  ]
+ }));
  const faulty = failingPlanWrites(db, ids[1]!);
  expect(await recoverStudioSharedRecompiles({ ...rt, db: faulty.db }, accountId, starterCanon)).toEqual({ waiting: 1 });
  expect(await db.get(journal)).toEqual({ format: "studio-shared-recompile-v1", entries: [{ proposalId: proposal("2"), productionIds: [ids[1]!], failures: 1, reason: `the plan of ${ids[1]} would not write` }] });
@@ -877,7 +879,7 @@ describe("sharing a whole document", () => {
   const shared = { ...look as Record<string, Json>, scope: "project" };
   const writes: StudioLayerWrite[] = [
    { lineage: { from: "no_recording_content" }, layer, artifactId: "direction-book", type: "direction-book", baseRevision: null, content: shared, author: person, origin: "change_request", proposalId: proposal.proposalId, summary: "Shared from episode-a." },
-   ...ids.map((productionId) => ({ layer: { kind: "production" as const, productionId }, artifactId: "direction-book", type: "direction-book" as const, baseRevision: 1, remove: true as const, author: person, proposalId: proposal.proposalId })),
+   ...ids.map((productionId) => ({ lineage: { from: "human_input" as const }, layer: { kind: "production" as const, productionId }, artifactId: "direction-book", type: "direction-book" as const, baseRevision: 1, remove: true as const, author: person, proposalId: proposal.proposalId })),
   ];
   await expect(writeStudioLayerArtifacts(db, accountId, writes, { clock, sharedAsset: lookAsset })).rejects.toMatchObject({ name: "StudioArtifactRefused", message: "the artifact conflicts with its layers", failures: [{ field: "artifact", reason: "A released production keeps its existing documents." }] });
   expect(await readStudioLayerArtifact(db, accountId, layer, "direction-book")).toBeNull();
@@ -987,7 +989,7 @@ describe("sharing a whole document", () => {
   const shared = { ...look as Record<string, Json>, scope: "project" };
   const writes: StudioLayerWrite[] = [
    { lineage: { from: "no_recording_content" }, layer, artifactId: "direction-book", type: "direction-book", baseRevision: null, content: shared, author: person, origin: "change_request", proposalId: proposal.proposalId, summary: "Shared from episode-a." },
-   ...ids.map((productionId) => ({ layer: { kind: "production" as const, productionId }, artifactId: "direction-book", type: "direction-book" as const, baseRevision: 1, remove: true as const, author: person, proposalId: proposal.proposalId })),
+   ...ids.map((productionId) => ({ lineage: { from: "human_input" as const }, layer: { kind: "production" as const, productionId }, artifactId: "direction-book", type: "direction-book" as const, baseRevision: 1, remove: true as const, author: person, proposalId: proposal.proposalId })),
   ];
   await expect(writeStudioLayerArtifacts(db, accountId, writes, { clock, sharedAsset: lookAsset })).rejects.toBeInstanceOf(StudioArtifactConflict);
   expect(await readStudioLayerArtifact(db, accountId, layer, "direction-book")).toBeNull();
@@ -1006,7 +1008,7 @@ describe("sharing a whole document", () => {
   const missingId = "prop_00000000000000000000000000000000";
   const unpairedId = "prop_00000000000000000000000000000001";
   const mismatchId = "prop_00000000000000000000000000000002";
-  const removal = (proposalId: string) => ({ layer: { kind: "production" as const, productionId: address.productionId }, artifactId: "direction-book", type: "direction-book" as const, baseRevision: 1, author: person, proposalId, remove: true as const });
+  const removal = (proposalId: string) => ({ lineage: { from: "human_input" as const }, layer: { kind: "production" as const, productionId: address.productionId }, artifactId: "direction-book", type: "direction-book" as const, baseRevision: 1, author: person, proposalId, remove: true as const });
   await expect(writeStudioArtifact(db, { lineage: { from: "human_input" }, ...address, artifactId: "direction-book", type: "direction-book", baseRevision: 1, content: null, digest: STUDIO_REMOVED_DIGEST, author: person, origin: "human_edit", summary: "Bad removal" }, { clock })).rejects.toBeInstanceOf(StudioArtifactRefused);
   await expect(writeStudioLayerArtifacts(db, accountId, [removal(missingId)], { clock, sharedAsset: lookAsset })).rejects.toMatchObject({ code: "not_found" });
   const different = { ...look as Record<string, Json>, scope: "project", look: "Different light." };
