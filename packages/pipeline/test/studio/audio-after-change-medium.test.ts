@@ -36,7 +36,7 @@ test("a candidate's recorded input digest equals the digest of the audio product
     expect(hypothetical.artifacts.has("production-plan")).toBe(before.artifacts.has("production-plan"));
 
     const writes = (["timeline", "sound-edit"] as const).map((artifactId) => ({
-      ...w.address, artifactId, type: artifactId, baseRevision: null,
+      lineage: { from: "sources" as const, refs: [file] }, ...w.address, artifactId, type: artifactId, baseRevision: null,
       content: (artifactId === "timeline" ? cut.timeline : cut.soundEdit) as unknown as Json,
       author: w.person, origin: "human_edit" as const, summary: `First ${artifactId}`,
     }));
