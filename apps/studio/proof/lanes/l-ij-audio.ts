@@ -268,6 +268,8 @@ async function screenshotStages(stack: LaneStack, productionId: string, lines: s
 
 async function runAudio(stack: LaneStack): Promise<readonly string[]> {
   const lines: string[] = [];
+  const append = lines.push.bind(lines);
+  lines.push = (...items) => { for (const item of items) console.log(`AUDIO_MILESTONE ${Date.now()} ${item}`); return append(...items); };
   const { page } = stack.session;
   await addVirtualPasskey(page);
   const productionId = await createPodcast(stack);

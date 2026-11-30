@@ -1562,6 +1562,8 @@ export async function runStudioReviewMedia(rt: StudioReviewJobRuntime, address: 
     return { record, state: running, claim, disposition: "claimed" as const };
   });
   options.onDisposition?.(claimed.disposition);
+  const trace = (phase: string) => { if (claimed.record.stageId === "cut" && claimed.record.version >= 2) console.log(`AUDIO_REVIEW ${Date.now()} ${id} v${claimed.record.version} ${phase}`); };
+  trace(`claim ${claimed.disposition}`);
   if (claimed.disposition === "committed") {
     try {
       const finished = await finishCommittedReview(rt, address, claimed.record, claimed.generation, claimed.committed, claimed.claim, true);
@@ -1594,6 +1596,7 @@ export async function runStudioReviewMedia(rt: StudioReviewJobRuntime, address: 
   let durable: ReviewCommit | null = null, reviewSource: StudioReviewSource | null = null;
   try {
     const source = await readSource(rt, address, claimed.record);
+    trace("source loaded");
     reviewSource = source;
     const joins = joinsOf(source);
     if (joins.length > REVIEW_MAX_WINDOWS) throw new MediaFailure("too_long", "Too many review windows");
@@ -1621,7 +1624,9 @@ export async function runStudioReviewMedia(rt: StudioReviewJobRuntime, address: 
       const media = parts ? { digest, mediaType: "audio/mp4", bytes: parts.reduce((sum, part) => sum + part.bytes, 0), durationSeconds: null } : await rt.media.store.stat(address, digest);
       if (media === null) throw new MediaFailure("source_missing", "Program media is missing");
       if (media.mediaType !== program.mediaType) throw new MediaFailure("invalid_source", "Program media type does not match its source");
+      trace("derive begin");
       const outcome = await deriveWithHeartbeat(rt, address, id, claim, { owner, program: media, ...(parts ? { parts } : {}), rate: source.rate, windows: program === active ? requestedWindows : [], guard });
+      trace("derive done");
       if (outcome.sourceDigest !== digest || outcome.copy.frames !== outcome.probe.frames || !Number.isFinite(outcome.probe.durationSeconds) || outcome.probe.durationSeconds <= 0 ||
         (source.rate !== null && source.rate !== outcome.probe.rate) || (source.frames !== null && source.frames !== outcome.probe.frames) ||
         (first !== null && (outcome.probe.rate !== first.probe.rate || outcome.probe.frames !== first.probe.frames || outcome.tool.version !== first.tool.version))) {
@@ -1652,9 +1657,11 @@ export async function runStudioReviewMedia(rt: StudioReviewJobRuntime, address: 
     if (first.strip !== null) await verifyFile(rt.media.store, address, first.strip, "image/jpeg");
     const activeMedia = await rt.media.store.stat(address, "parts" in active ? first.copy.digest : active.digest);
     if (!activeMedia) throw new MediaFailure("source_missing", "Program media is missing");
+    trace("sound begin");
     const soundEntries: StudioReviewSoundEntry[] = [
       await soundForTarget(rt, address, id, claim, attemptStarted, { kind: "program", key: active.key }, activeMedia, first.copy, first.sound),
     ];
+    trace("sound done");
     const entries: StudioReviewItem[] = [];
     let previousItems: StudioReviewItems | null = null, previousSound: StudioReviewSound | null = null;
     if (source.itemClips && claimed.record.version > 1) {
@@ -1743,14 +1750,18 @@ export async function runStudioReviewMedia(rt: StudioReviewJobRuntime, address: 
     const outputs = { rate: first.probe.rate, frames: first.probe.frames, timeline: { digest: timelineFile.digest, bytes: timelineFile.bytes }, proxies, windows: compactWindows, tool: first.tool, preview: first.preview, strip: first.strip, sound: { digest: soundFile.digest, bytes: soundFile.bytes } };
     const checked = reviewMediaOutputsSchema.safeParse(outputs);
     if (!checked.success) throw new MediaFailure("source_unreadable", "Review output facts are invalid");
+    trace("commit begin");
     durable = await commitReviewOutputs(rt, address, claimed.record, source, beforeTimeline.state, claim, checked.data, source.itemClips ? entries : null);
+    trace("commit done");
     if (durable === null) return lost(checkedState(await rt.db.get<unknown>(statePath(address, id))));
     const finished = await finishCommittedReview(rt, address, claimed.record, claim.generation, durable, claim, false, source);
+    trace(`promotion done ${typeof finished === "object" && finished !== null ? finished.state : finished}`);
     if (finished === "lost") return lost(checkedState(await rt.db.get<unknown>(statePath(address, id))));
     if (finished !== null) return finished;
     options.onDisposition?.("promotion_blocked");
     return checkedState(await rt.db.get<unknown>(statePath(address, id)));
   } catch (error) {
+    trace(`exception ${String(error)}`);
     if (error instanceof StudioConsentHeld || error instanceof StudioConsentFenceMoved) {
       const deferred = await deferReviewConsent(rt, address, id, claim);
       if (!deferred.held) return lost(deferred.state);
