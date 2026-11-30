@@ -517,14 +517,19 @@ async function runAudio(stack: LaneStack): Promise<readonly string[]> {
       const view = await stageJson<StudioStageView>(page, `${root}/stages/voice`);
       if (view.call.kind === "decide" && view.call.accept.enabled) { recordingReady = true; break; }
       if (i % 5 === 0) await nudgeStudioWork(work, address, { budgetMs: 60_000 });
-      // The page asks for the review copy of the current recordings when it opens: open it again now and then, as a person reloading would.
-      if (i > 0 && i % 300 === 0) {
-        await page.goto(`${stack.local.origin}/studio/${encodeURIComponent(productionId)}/voice`, { waitUntil: "load" });
-        await page.waitForSelector('main[data-screen="voice"][data-ready="true"]');
+            // A copy whose first attempt could not read the recordings (they were still being transcribed) is asked for again by the same route the page uses.
+      if (i > 0 && i % 40 === 0) {
+        const view = await stageJson<StudioStageView>(page, `${root}/stages/voice`);
+        if (view.made.kind === "player" && view.made.player.state !== "ready") await post(page, `${root}/stages/voice/review-media`, { viewDigest: view.viewDigest });
       }
       await Bun.sleep(100);
     }
-    requireThat(recordingReady, `Recording never became ready to accept within 420 seconds: ${JSON.stringify((await stageJson<StudioStageView>(page, `${root}/stages/voice`)).call)}`);
+    if (!recordingReady) {
+      const setNow = await readStudioArtifact(db, { ...address, artifactId: "recording-set" });
+      const copies = await Promise.all([1, 2, 3].map(async (v) => { const c = await studioReviewMediaFor(db, address, "voice", v); return `v${v}:${c === null ? "none" : c.state.state + (c.state.failure ? ":" + JSON.stringify(c.state.failure) : "")}`; }));
+      const view = await stageJson<StudioStageView>(page, `${root}/stages/voice`);
+      throw new Error(`Recording never became ready to accept within 420 seconds: set rev ${setNow?.revision.revision}; copies ${copies.join(" ")}; made=${JSON.stringify(view.made).slice(0, 900)}`);
+    }
     const recordingCall = await decide(page, root, "voice");
     requireThat(recordingCall.ok, `Recording could not be accepted: ${recordingCall.detail} status=${JSON.stringify((await stageJson<StudioStageView>(page, `${root}/stages/voice`)).status)}`);
     lines.push("Listening review accepted for the owner; Recording accepted over HTTP");
