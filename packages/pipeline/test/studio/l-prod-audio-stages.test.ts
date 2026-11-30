@@ -98,7 +98,8 @@ describe("P5: what a Send back starts is priced from the units it would remake",
     const world = await audioWorld();
     await noteAudioStage(world, "voice", { kind: "time", ms: 0, sourceCueId: "l1" }, "Slower.");
     expect(await starts(world, "voice", "accept")).toEqual([]);
-    expect(await starts(world, "voice", "send_back")).toEqual([{ stageId: "voice", operationClass: "final-voice", quantity: 1, attempts: 1 }]);
+    // Spend authority C-A: each priced item names the unit it starts.
+    expect(await starts(world, "voice", "send_back")).toEqual([{ stageId: "voice", operationClass: "final-voice", subject: "line/l1", quantity: 1, attempts: 1 }]);
   });
 
   test("a note pinned to nothing asks for every cue and every bed; no note starts nothing", async () => {
@@ -106,8 +107,9 @@ describe("P5: what a Send back starts is priced from the units it would remake",
     expect(await starts(world, "score", "send_back")).toEqual([]);
     await noteAudioStage(world, "score", null, "Brighter.");
     await noteAudioStage(world, "sound", null, "Softer.");
-    expect(await starts(world, "score", "send_back")).toEqual([{ stageId: "score", operationClass: "score", quantity: 1, attempts: 1 }]);
-    expect(await starts(world, "sound", "send_back")).toEqual([{ stageId: "sound", operationClass: "sound-effect", quantity: 1, attempts: 1 }]);
+    // Spend authority C-A: the priced items name the cue and scene they start.
+    expect(await starts(world, "score", "send_back")).toEqual([{ stageId: "score", operationClass: "score", subject: "cue/1", quantity: 1, attempts: 1 }]);
+    expect(await starts(world, "sound", "send_back")).toEqual([{ stageId: "sound", operationClass: "sound-effect", subject: "scene/s1", quantity: 1, attempts: 1 }]);
   });
 });
 

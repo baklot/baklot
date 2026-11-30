@@ -238,7 +238,8 @@ describe("P5: a lip sync is held unless a call's confirmed price and the speaker
     expect(await studioLipSyncCallItems(ctx, "takes", "send_back", unjoined.read)).toEqual([]);
     // A note about to be sent, pinned to SH02, which no call has recorded yet.
     await world_note(unjoined.world, "takes", "SH02");
-    expect(await studioLipSyncCallItems(ctx, "takes", "send_back", unjoined.read)).toEqual([{ stageId: "takes", operationClass: "lip-sync", quantity: 1, attempts: 1 }]);
+    // Spend authority C-A: each priced item names the shot it starts.
+    expect(await studioLipSyncCallItems(ctx, "takes", "send_back", unjoined.read)).toEqual([{ stageId: "takes", operationClass: "lip-sync", subject: "SH02", quantity: 1, attempts: 1 }]);
     // An Accept of Takes starts no lip sync; the Sources decision's own is priced through the front door (production-lipsync-routes.test.ts).
     expect(await studioLipSyncCallItems(ctx, "takes", "accept", unjoined.read)).toEqual([]);
   });
@@ -247,7 +248,8 @@ describe("P5: a lip sync is held unless a call's confirmed price and the speaker
     const synced = await readOf({ joined: true, named: "voice", checked: true });
     const ctx = { rt: synced.world.rt, address: ADDRESS, reads: { release: synced.world.release, agentGrants: [] } };
     await world_note(synced.world, "takes", "SH02");
-    expect(await studioLipSyncCallItems(ctx, "takes", "send_back", synced.read)).toEqual([{ stageId: "takes", operationClass: "lip-sync", quantity: 1, attempts: 1 }]);
+    // Spend authority C-A: the priced item names the shot it starts.
+    expect(await studioLipSyncCallItems(ctx, "takes", "send_back", synced.read)).toEqual([{ stageId: "takes", operationClass: "lip-sync", subject: "SH02", quantity: 1, attempts: 1 }]);
     expect(await studioLipSyncCallItems(ctx, "shot-review", "send_back", synced.read)).toEqual([]);
   });
 

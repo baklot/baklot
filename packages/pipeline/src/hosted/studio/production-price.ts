@@ -94,8 +94,6 @@ async function studioShotRetryActs(rt: StudioRuntime, address: StudioAddress, re
  */
 export async function studioShotStepBudget(rt: StudioRuntime, address: StudioAddress, read: StudioProductionRead, shotId: string, kind: "still" | "take"): Promise<string | null> {
   const acts = await studioShotStepActs(rt, address, read, shotId, kind);
-  const newest = acts.reduce<string | null>((latest, act) => latest === null || act.at > latest ? act.at : latest, null);
-  if (new Set(acts.filter((act) => act.at === newest).map((act) => act.budgetId)).size > 1) return null;
   return studioNewestFiniteBudget(rt.db, address, acts);
 }
 

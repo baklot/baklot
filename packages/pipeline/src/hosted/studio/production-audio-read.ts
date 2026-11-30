@@ -253,17 +253,25 @@ export function studioDecisionPriceActs(review: StudioReviewedDecisions | null, 
     .map((decision) => ({ budgetId: studioCallBudgetId("decision", decision.challengeId), at: decision.createdAt }));
 }
 
-/** The newest act, and its budget when that record confirms a finite ceiling. An older act's budget is never taken in its place. */
+/** The newest act's finite budget. Different budgets at the newest instant are ambiguous; an older act never supplies a fallback. */
 export async function studioNewestFiniteBudget(db: StudioReader, address: StudioAddress, acts: readonly StudioPriceAct[]): Promise<string | null> {
-  // Acts in one instant: the later one listed wins (an input stage listed after another is decided after it).
-  const newest = acts.map((act, index) => ({ act, index })).sort((x, y) => y.act.at.localeCompare(x.act.at) || y.index - x.index)[0]?.act;
-  return newest === undefined ? null : readStudioFiniteCallBudgetId(db, address, newest.budgetId);
+  let newest: StudioPriceAct | undefined;
+  let ambiguous = false;
+  for (const act of acts) {
+    if (newest === undefined || act.at > newest.at) {
+      newest = act;
+      ambiguous = false;
+    } else if (act.at === newest.at && act.budgetId !== newest.budgetId) {
+      ambiguous = true;
+    }
+  }
+  return newest === undefined || ambiguous ? null : readStudioFiniteCallBudgetId(db, address, newest.budgetId);
 }
 
 /**
  * The budget a paid make draws on: the Send back that asked for the unit, else the newest act that confirmed a price on one of the stage's
- * input stages (an Accept, or for a decision stage such as the screening, the passkey decision). Null when that act confirmed no finite
- * ceiling (no limit set, nothing priced, or a price that could not be bounded), which holds the make.
+ * input stages (an Accept, or for a decision stage such as the screening, the passkey decision). A missing finite ceiling or a tie between
+ * different budgets holds the make.
  */
 export async function studioAudioConfirmedBudget(db: StudioReader, address: StudioAddress, stage: StudioAudioStage, owedCallId: string | null, review: StudioReviewedDecisions | null = null): Promise<string | null> {
   if (owedCallId !== null) return readStudioFiniteCallBudgetId(db, address, studioCallBudgetId("stage_call", owedCallId));

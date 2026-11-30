@@ -101,7 +101,7 @@ export const STUDIO_LIPSYNC_NO_PRICE = "No price was confirmed for the lip sync 
 /**
  * The budget a lip sync draws on: the newest act that confirmed a price covering this shot. Two acts do: the passkey decision that approved
  * the shot's still on Sources (its budget is `decision:<challengeId>`), and a Send back on Takes or Shot review with a note pinned to the shot.
- * A later call that did not cover this shot is not it. Null when that act confirmed no finite ceiling, which holds the make.
+ * A later call that did not cover this shot is not it. The make holds if that act has no finite ceiling or different budgets tie for newest.
  */
 async function lipSyncBudgetOf(ctx: StudioLipSyncContext, shotId: string): Promise<string | null> {
   const acts: StudioPriceAct[] = [...studioDecisionPriceActs(ctx.read.view.review, "still", shotId)];
