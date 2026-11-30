@@ -5,6 +5,7 @@ import type { BrowserSession } from "./browser.ts";
 import { openBrowserSession } from "./browser.ts";
 import { startStudioLocalStack, type StudioLocalStack } from "../server/local-stack.ts";
 import { seedLocalStarterProduction } from "./local-starter.ts";
+import { requireLoopbackOnly } from "./loopback.ts";
 import { createProviderLaneFakes, type ProviderLaneFakes } from "./lanes/l-prov.ts";
 import { fakeSpeech, type FakeSpeech } from "../test/fake-speech.ts";
 
@@ -37,10 +38,11 @@ export function laneMessages(name: string, result: StudioLaneResult): string[] {
 // study-hold is not proven: its acceptance expects one storyboard study, but a direct request runs every study its plan names within one sweep. Opt-in: --lane study-hold selects it.
 const UNPROVEN_BY_DEFAULT: ReadonlySet<string> = new Set(["study-hold.ts"]);
 
-// The heavy lanes: proven, but so slow (l-edit renders a cut and walks every editorial stage, about 20 minutes on a CI runner) that they run in a job of their own
-// (pr.yml's verify-lane-edit, `--lane l-edit`) instead of serially behind the others. The default run skips them; `--lane <name>` runs one and `--all` runs every proven lane,
-// heavy ones included, in filename order, for a person at a desk. This is the one place the list is kept: pr.yml, ci-gate.ts and the tests read it from here.
-export const HEAVY_LANES: ReadonlySet<string> = new Set(["l-edit.ts"]);
+// The heavy lanes: proven, but so slow (l-edit renders a cut and walks every editorial stage, about 20 minutes on a CI runner; l-agents about 22) that each runs in a job of
+// its own (pr.yml's verify-lane-<name without the l- prefix>, `--lane <name>`) beside the others instead of serially behind them. The default run skips them; `--lane <name>`
+// runs one and `--all` runs every proven lane, heavy ones included, in filename order, for a person at a desk. This is the one place the list is kept: a test derives the jobs
+// pr.yml and scripts/ci-gate.ts must carry from it, and fails when they differ.
+export const HEAVY_LANES: ReadonlySet<string> = new Set(["l-agents.ts", "l-edit.ts"]);
 
 /** Select by discovered lane filename; no selector runs every proven, light lane in filename order. */
 export function selectLaneFiles(filenames: readonly string[], argv: readonly string[]): string[] {
@@ -127,8 +129,7 @@ async function main(): Promise<void> {
       const lane: Lane = await import(new URL(file, directory).href);
       if (typeof lane.name !== "string" || lane.name !== file.slice(0, -3) || typeof lane.run !== "function") throw new Error(`${file} does not export the matching lane name and run`);
       const result = await lane.run(stack);
-      const external = session.nonLoopbackRequests();
-      if (external.length !== 0 || local.vendor.refused() !== 0) throw new Error(`lane proof made non-loopback requests: ${external.join(", ")}`);
+      requireLoopbackOnly(stack);
       // A partial lane under CI is not proof: print it, then fail the run (the exit code is what the verify jobs trust).
       for (const line of laneMessages(lane.name, result)) console.log(line);
       requireCompleteInCi(lane.name, result, process.env);

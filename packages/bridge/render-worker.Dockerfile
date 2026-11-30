@@ -3,7 +3,8 @@ FROM oven/bun:1.4.4-slim@sha256:1846adf22496bd711036aae8be147e57bdebbaea2e5264e3
 RUN apt-get update && apt-get install -y --no-install-recommends \
     ca-certificates=20250419+deb13u1 curl=8.14.1-2+deb13u7 \
     python3=3.13.5-1 python3.13=3.13.5-2+deb13u5 && rm -rf /var/lib/apt/lists/*
-RUN curl -fL --retry 3 -o /tmp/blender.tar.xz https://mirror.blender.org/release/Blender5.2/blender-5.2.4-linux-x64.tar.xz \
+# --retry-all-errors: plain --retry does not retry a connection that is cut mid-download (curl 56, an SSL EOF from mirror.blender.org failed a studio-image build); the SHA-256 below still decides what is accepted.
+RUN curl -fL --retry 5 --retry-delay 5 --retry-all-errors -o /tmp/blender.tar.xz https://mirror.blender.org/release/Blender5.2/blender-5.2.4-linux-x64.tar.xz \
     && echo '2fd14c50987426897ba60237ee996edf2b4151f4b1a72a460ca20be58c1d2d86  /tmp/blender.tar.xz' | sha256sum -c - \
     && mkdir -p /opt/blender \
     && python3 -c 'import tarfile; t=tarfile.open("/tmp/blender.tar.xz", "r:xz"); members=t.getmembers(); root=members[0].name.split("/")[0]; t.extractall("/tmp/blender-extract", filter="data")' \
