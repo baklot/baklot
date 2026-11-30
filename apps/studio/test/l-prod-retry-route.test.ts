@@ -68,7 +68,7 @@ describe("Try again through the stage route", () => {
   const retryPath = (stage: string) => `/api/studio/productions/${ADDRESS.productionId}/stages/${stage}/retry`;
 
   /** The Try again the Sources page offers on each shot's card, read through the stage route. */
-  async function offered(): Promise<ReadonlyMap<string, { readonly stageId: string; readonly retryId: string } | null>> {
+  async function offered(): Promise<ReadonlyMap<string, { readonly stageId: string; readonly retryId: string; readonly price: { readonly kind: string; readonly line: string; readonly digest?: string } } | null>> {
     const reply = await call("GET", `/api/studio/productions/${ADDRESS.productionId}/stages/sources?tz=UTC`, { who: owner });
     expect(reply.status).toBe(200);
     const view = JSON.parse(reply.body) as StudioStageView;
@@ -114,7 +114,15 @@ describe("Try again through the stage route", () => {
   test("the owner's press records the retry, starts that shot's still and no other, and a second press finds the step made", async () => {
     const cards = await offered();
     const retryId = cards.get("SH03")!.retryId;
-    const reply = await call("POST", retryPath("sources"), { who: owner, json: { shotId: "SH03", retryId } });
+    const price = cards.get("SH03")!.price;
+    // The card prints the most the retry can cost, and the press must name the digest of that price (spec C5): without it, or with another, nothing starts.
+    expect(price.kind).toBe("priced");
+    expect(price.line).toMatch(/^Try again starts the still: at most \$\d/);
+    refused(await call("POST", retryPath("sources"), { who: owner, json: { shotId: "SH03", retryId } }), 409, "price_changed");
+    refused(await call("POST", retryPath("sources"), { who: owner, json: { shotId: "SH03", retryId, priceDigest: "sha256:stale" } }), 409, "price_changed");
+    expect(await held.world.db.get(studioActPaths.retry(ADDRESS, retryId))).toBeNull();
+    expect(await outstandingStudioActions(held.world.db, ADDRESS)).toEqual([]);
+    const reply = await call("POST", retryPath("sources"), { who: owner, json: { shotId: "SH03", retryId, priceDigest: price.digest } });
     expect({ status: reply.status, body: JSON.parse(reply.body) as unknown }).toEqual({ status: 200, body: { retryId } });
     expect(await held.world.db.get(studioActPaths.retry(ADDRESS, retryId))).toMatchObject({ format: "studio-retry-v1", id: retryId, stageId: "sources", shotId: "SH03", kind: "still", actor: { kind: "person", accountId: ACCOUNT } });
     const open = await outstandingStudioActions(held.world.db, ADDRESS);
@@ -131,10 +139,11 @@ describe("Try again through the stage route", () => {
   });
 
   test("a press while work a Resume left held blocks the production is answered 409 not_ready with the line that says what to do, and records nothing", async () => {
-    const retryId = (await offered()).get("SH04")!.retryId;
+    const card = (await offered()).get("SH04")!;
+    const retryId = card.retryId;
     const left = await leaveHeldCheck(held.world);
     await releaseHold(held.world);
-    const reply = await call("POST", retryPath("sources"), { who: owner, json: { shotId: "SH04", retryId } });
+    const reply = await call("POST", retryPath("sources"), { who: owner, json: { shotId: "SH04", retryId, priceDigest: card.price.digest } });
     const body = JSON.parse(reply.body) as { readonly error?: unknown; readonly line?: unknown };
     expect({ status: reply.status, error: body.error }).toEqual({ status: 409, error: "not_ready" });
     expect(typeof body.line === "string" ? body.line : "").toContain("Resume");
