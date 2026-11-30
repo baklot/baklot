@@ -147,9 +147,9 @@ test("an unrecordable runtime read fails closed", () => {
 
 test("a change in observed media availability invalidates the fence", async () => {
  const db = new MemoryStateDatabase();
- const source = { db, media: { store: { stat: async () => null } } } as unknown as StudioRuntime;
+ const source: { db: typeof db; media: { store: { stat: () => Promise<null> } } | undefined } = { db, media: { store: { stat: async () => null } } };
  const recorded = recordStudioReads(db, address);
- const runtime = recordStudioRuntime(source, recorded);
+ const runtime = recordStudioRuntime(source as unknown as StudioRuntime, recorded);
  expect(runtime.media).toBeDefined();
  const fence = recorded.fence();
  expect(await studioReadFenceHolds(db, fence, { mediaPresence: { present: true, defined: true } })).toBe(true);
@@ -160,7 +160,7 @@ test("a change in observed media availability invalidates the fence", async () =
 test("release readiness refuses action queries that cannot be fenced in a transaction", async () => {
  const db = await fixture();
  const recorded = recordStudioReads(db, address);
- const runtime = recordStudioRuntime({ db } as StudioRuntime, recorded);
+ const runtime = recordStudioRuntime({ db } as unknown as StudioRuntime, recorded);
  await expect(runtime.db.listActions(hostedAccountKey(address.accountId), address.productionId))
   .rejects.toMatchObject({ code: "not_ready", message: "The studio could not verify a release prerequisite." });
  expect(recorded.fence().unpinned).toBe(true);

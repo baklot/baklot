@@ -113,7 +113,7 @@ function fencedReleaseRuntime(rt: StudioRuntime, fence: StudioReadFence): Studio
   get: rt.db.get.bind(rt.db), listActions: rt.db.listActions.bind(rt.db),
   transaction: async (body) => {
    const media = rt.media;
-   if (!await studioReadFenceHolds(rt.db, fence, { database: rt.db, media: media?.store, mediaPresence: { present: "media" in rt, defined: media !== undefined }, phase: "external" })) throw new StudioStageCallRefused("view_changed", "The release prerequisites changed before the decision was recorded.");
+   if (!await studioReadFenceHolds(rt.db, fence, { database: rt.db, ...(media ? { media: media.store } : {}), mediaPresence: { present: "media" in rt, defined: media !== undefined }, phase: "external" })) throw new StudioStageCallRefused("view_changed", "The release prerequisites changed before the decision was recorded.");
    return rt.db.transaction(async (tx) => {
     if (!await studioReadFenceHolds(tx, fence, { phase: "database" })) throw new StudioStageCallRefused("view_changed", "The release prerequisites changed before the decision was recorded.");
     return body(tx);

@@ -538,6 +538,7 @@ test("package work stopped after its gate is reclaimed after its lease and reuse
     let now = clock();
     const runtime = { ...rt, clock: () => now };
     const [id] = await advanceStudioDeliveryWork(runtime, ADDRESS, { kind: "state", cause: "before-crash" });
+    if (!id) throw new Error("missing package work");
     await expect(runStudioDeliveryWork(runtime, ADDRESS, id!, { runner: "crashed", execute: {
       masters: async () => { throw new Error("unexpected masters"); },
       package: async (...args) => { await runStudioPackageWork(...args); throw new Error("crash after gate"); },
