@@ -606,7 +606,7 @@ test("package work stopped after its gate is reclaimed after its lease and reuse
     expect(resumed.state).toBe("finished");
     expect(resumed.outputs?.kind === "package" && resumed.outputs.gate).toEqual({ actionId: gates[0]!.id, result: "pass" });
     expect(handoff).not.toBeNull();
-    expect(resumed.outputs?.kind === "package" && resumed.outputs.handoff).toEqual(handoff);
+    expect(resumed.outputs?.kind === "package" && resumed.outputs.handoff).toEqual(handoff!);
     expect((await readStudioArtifact(world.db, { ...ADDRESS, artifactId: "delivery-manifest" }))?.revision).toEqual(manifest.revision);
     expect((await studioReviewMediaFor(world.db, ADDRESS, "package", manifest.revision.revision))?.record.id).toBe(media?.record.id);
     expect(await world.db.get<Action>(hostedActionPath(ADDRESS.accountId, gates[0]!.id))).toMatchObject({ id: gates[0]!.id, status: "succeeded" });

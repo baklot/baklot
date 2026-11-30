@@ -199,7 +199,7 @@ export async function runStudioPackageWork(rt: StudioRuntime, address: StudioAdd
       }
       const tracks = timeline.tracks.children;
       handoff = { digest: archive.digest, bytes: archive.bytes, contentDigest: content.digest, contentBytes: content.bytes, name: published.handoff.name,
-        tracks: tracks.length, clips: tracks.reduce((sum, track) => sum + (track.OTIO_SCHEMA === "Track.1" ? track.children.filter((child) => child.OTIO_SCHEMA === "Clip.2").length : 0), 0), media: verified.mediaCount };
+        tracks: tracks.length, clips: tracks.reduce((sum, track) => sum + (track.OTIO_SCHEMA === "Track.1" ? track.children.filter((child: { readonly OTIO_SCHEMA?: unknown }) => child.OTIO_SCHEMA === "Clip.2").length : 0), 0), media: verified.mediaCount };
     } else {
       const brief = validateBrief(input.state.artifacts.get("brief")?.content);
       const captions = validateCaptions(input.state.artifacts.get("captions")?.content);
