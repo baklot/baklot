@@ -503,10 +503,17 @@ test("a Sources decision records its printed ceiling and the take action inherit
   const recorded = await studioRecordStageDecision(rt, F3_ADDRESS, { person: owner, stageId: "sources", challengeId: prepared.challengeId, response: { challengeId: prepared.challengeId, credentialId: CREDENTIAL } }, { verifier });
   const budgetId = studioCallBudgetId("decision", prepared.challengeId);
   expect((await readStudioCallBudget(db, F3_ADDRESS, budgetId))?.ceilingMicros).toBe(amount);
-  const stepped = await advanceStudioProduction(rt, F3_ADDRESS, { kind: "decision", stageId: "sources", decisionIds: recorded.decisionIds }, DEPS);
+  const act = { kind: "decision" as const, stageId: "sources" as const, decisionIds: recorded.decisionIds };
+  const first = await advanceStudioProduction(rt, F3_ADDRESS, act, DEPS);
+  expect(first.enqueued).toHaveLength(1);
+  const free = await db.get<{ id: string; spendBudgetId?: string; payload: { artifact: string; mode: string } }>(hostedActionPath(F3_ACCOUNT, first.enqueued[0]!));
+  expect(free?.payload).toMatchObject({ artifact: "take", mode: "transform" });
+  expect(free?.spendBudgetId).toBeUndefined();
+  expect((await runAction(db, world.runtime, first.enqueued[0]!)).outcome.outcome).toBe("result");
+  const stepped = await driveStudioProduction(world, DEPS, act);
   const actions = await Promise.all(stepped.enqueued.map((id) => db.get<{ id: string; spendBudgetId?: string }>(hostedActionPath(F3_ACCOUNT, id))));
   const action = actions.find((item) => item?.spendBudgetId === budgetId);
-  if (!action) throw new Error("Sources decision did not enqueue a take under its price");
+  if (!action) throw new Error(`Sources decision did not enqueue a generated take under its price: ${JSON.stringify(stepped)}`);
   expect(await studioCallBudgetRoom(db, F3_ADDRESS, action.id)).toEqual({ budgetId, ceilingMicros: amount, remainingMicros: amount });
 });
 
