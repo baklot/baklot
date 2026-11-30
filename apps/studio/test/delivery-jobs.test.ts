@@ -8,6 +8,9 @@ import { advanceStudioDeliveryWork, readLatestStudioDeliveryWork, runStudioDeliv
 import { STUDIO_ADMISSION, STUDIO_STATE_FORMAT } from "../../../packages/pipeline/src/hosted/studio/kind.ts";
 import { STUDIO_RESUME_HOLD_FORMAT, studioResumeHoldPath, type StudioResumeHold } from "../../../packages/pipeline/src/hosted/studio/resume-hold.ts";
 import { localDeliveryJobs, type LocalDeliveryTestHooks } from "../server/delivery-jobs.ts";
+import { studioRuntimeOf } from "../server/app.ts";
+import { startStudioLocalStack } from "../server/local-stack.ts";
+import { testBundleDirectory } from "./bundle.ts";
 
 const address = { accountId: "account", productionId: "production" };
 const digest = `sha256:${"1".repeat(64)}`;
@@ -72,6 +75,44 @@ test("delayed launch after Pause and Resume emits no completion", async () => {
     expect(w.acts).toEqual([]);
   } finally { resume.resolve(); w.restore(); }
 });
+
+test("the local stack drops a launch delayed across Pause and Resume", async () => {
+  const db = new MemoryStateDatabase();
+  await db.transaction(async (tx) => tx.create(hostedProductionPath(address.accountId, address.productionId), {
+    id: address.productionId, revision: 1, status: "active", updatedAtMs: 0,
+    state: { hostedAdmission: STUDIO_ADMISSION, stateFormat: STUDIO_STATE_FORMAT, policyVersion: 1, engine: null },
+  }));
+  const entered = Promise.withResolvers<void>(), resume = Promise.withResolvers<void>(), ended = Promise.withResolvers<void>();
+  const errors: unknown[] = [], acts: StudioAct[] = [];
+  const stack = await startStudioLocalStack({
+    db, bundleDir: await testBundleDirectory(), clock: { now: () => now },
+    testOnlyDelivery: {
+      beforeClaim: async () => { entered.resolve(); await resume.promise; },
+      onRunError: (_target, error) => { errors.push(error); },
+      onRunEnd: () => ended.resolve(),
+    },
+  });
+  const spies = STUDIO_AFTER_ACT_STEPS.map((step) => spyOn(step, "run").mockImplementation(async (_rt, _address, act) => { acts.push(act); }));
+  let launched = false;
+  try {
+    const rt = studioRuntimeOf(stack.deps);
+    const [id] = await advanceStudioDeliveryWork(rt, address, { kind: "state", cause: "test" }, { starts });
+    launched = true;
+    await Promise.race([entered.promise, ended.promise.then(() => { throw new Error(`delivery launch ended before claim: ${String(errors[0])}`); })]);
+    await setHold(db, held);
+    await setHold(db, released);
+    resume.resolve();
+    await ended.promise;
+    expect(errors).toEqual([]);
+    expect(await readLatestStudioDeliveryWork(db, address, "masters")).toMatchObject({ workId: id, epoch: null, state: "superseded" });
+    expect(acts).toEqual([]);
+  } finally {
+    resume.resolve();
+    if (launched) await ended.promise;
+    spies.forEach((spy) => spy.mockRestore());
+    await stack.close();
+  }
+}, 30_000);
 
 test("a launch which did not claim already-running work emits no completion", async () => {
   const entered = Promise.withResolvers<void>(), resume = Promise.withResolvers<void>();
