@@ -15,7 +15,7 @@ import { readStudioPlacement } from "../projects.ts";
 import { prepareStudioRightsInTransaction, readStudioRightsByLayer, studioLiveRightsUses, studioRightsCover, studioRightsGrantCovers, studioRightsIndexPath } from "../rights-ledger.ts";
 import { assertStudioWorkActive, StudioWorkStopped } from "../resume-hold.ts";
 import { prepareStudioOpenWork } from "../open-work-index.ts";
-import { studioRecordingConsent } from "./consent.ts";
+import { studioRecordingConsent, type StudioRecordingConsent } from "./consent.ts";
 import { prepareStudioTranscription } from "./transcription-work.ts";
 import { recordingOf, studioAudioPlanOf, studioAudioSpeakersOf } from "./plan.ts";
 
@@ -53,8 +53,8 @@ function covers(records: readonly RightsRecord[], speakers: readonly { readonly 
  return speakers.map((speaker, index) => {
   if (speaker.role !== "known_person" || !speaker.personId) throw new StudioRecordingRefused("consent_missing", consentLine(speaker.name, records, speaker.personId ?? "", false));
   // A new take is covered by the grant that is active for it. An earlier take that cites a withdrawn grant stays held on its own, and must not close intake.
- const use = { kind: "consent" as const, subject: speaker.personId, at, scope: "cue" as const, scopeId: recordingId, terms };
- const result = cited === undefined ? studioRightsGrantCovers(records, use) : studioRightsCover(records, { ...use, cites: cited[index]! });
+  const use = { kind: "consent" as const, subject: speaker.personId, at, scope: "cue" as const, scopeId: recordingId, terms };
+  const result = cited === undefined ? studioRightsGrantCovers(records, use) : studioRightsCover(records, { ...use, cites: cited[index]! });
   if (!result.covered) throw new StudioRecordingRefused(result.reason === "rights_withdrawn" ? "consent_withdrawn" : "consent_missing", consentLine(speaker.name, records, speaker.personId, result.reason === "rights_withdrawn", cited?.[index]));
   return result.grant;
  });
@@ -82,6 +82,15 @@ async function previousSetRevision(db: StateDatabase, address: StudioAddress, fi
   if (checked.valid && checked.value.items.some((item) => item.file?.artifactId === file.artifactId && item.file.digest === file.digest)) return revision;
  }
  throw new StateConflict("recording is absent from its recording set history");
+}
+
+/** A take whose cited grant was withdrawn is never answered as the replacement; the person is told, in plain words, to record again. */
+function refuseHeldDuplicate(held: Extract<StudioRecordingConsent, { readonly covered: false }>): never {
+ const day = held.withdrawnAt === null ? null : new Date(held.withdrawnAt).toLocaleDateString("en-GB", { day: "numeric", month: "long", timeZone: "UTC" });
+ throw new StudioRecordingRefused(held.reason === "rights_withdrawn" ? "consent_withdrawn" : "consent_missing",
+  held.reason === "rights_withdrawn"
+   ? `This is the file whose consent was withdrawn${day === null ? "" : ` on ${day}`}. It stays held. Record it again and add the new file.`
+   : "This file has no consent on record. Add the consent in the shared library first.");
 }
 
 export async function addStudioRecording(rt: StudioRuntime, address: StudioAddress, input: StudioRecordingInput): Promise<StudioRecordingAdded> {
@@ -126,16 +135,17 @@ export async function addStudioRecording(rt: StudioRuntime, address: StudioAddre
    // The same bytes are the same recording: answering with that take is only right while the take still has consent. Each use cites exactly one grant
    // (L-IJ-spec.md:333), a withdrawn grant holds the uses that cite it, and media is held by its digest, so the same bytes under a fresh grant would be held
    // as well. A held take is never answered as the replacement; the person is told, in plain words, to record again.
-   const held = studioRecordingConsent(await consentRecords(rt.db, address), recording.id, { artifactId: duplicate.artifactId, revision: duplicate.revision, digest: duplicate.digest }, at, plan);
-   if (!held.covered) {
-    const day = held.withdrawnAt === null ? null : new Date(held.withdrawnAt).toLocaleDateString("en-GB", { day: "numeric", month: "long", timeZone: "UTC" });
-    throw new StudioRecordingRefused(held.reason === "rights_withdrawn" ? "consent_withdrawn" : "consent_missing",
-     held.reason === "rights_withdrawn"
-      ? `This is the file whose consent was withdrawn${day === null ? "" : ` on ${day}`}. It stays held. Record it again and add the new file.`
-      : "This file has no consent on record. Add the consent in the shared library first.");
-   }
+   const file: ArtifactRef = { artifactId: duplicate.artifactId, revision: duplicate.revision, digest: duplicate.digest };
+   const held = studioRecordingConsent(await consentRecords(rt.db, address), recording.id, file, at, plan);
+   if (!held.covered) refuseHeldDuplicate(held);
    const setRevision = await previousSetRevision(rt.db, address, duplicate, set.revision);
-   await rt.db.transaction(guard);
+   // The cited grant is read again in the transaction that answers with this take, so a withdrawal after the read above holds the answer.
+   await rt.db.transaction(async (tx) => {
+    await guard(tx);
+    const checkedAt = new Date((rt.clock ?? Date.now)()).toISOString();
+    const inside = studioRecordingConsent(await consentRecords(tx, address), recording.id, file, checkedAt, plan);
+    if (!inside.covered) refuseHeldDuplicate(inside);
+   });
    return { artifactId: duplicate.artifactId, revision: duplicate.revision, setRevision };
   }
   const ordinal = Math.max(0, ...recordings.map((item) => Number(item.artifactId.slice(`recording/${recording.id}/`.length)) || 0)) + 1;

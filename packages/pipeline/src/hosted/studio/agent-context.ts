@@ -41,7 +41,7 @@ import { studioStageModuleFor } from "./stages/modules.ts";
 export type StudioAgentContextPart = StudioModelPart;
 export type StudioAgentContextResult =
   | { readonly kind: "ready"; readonly context: StudioAgentContext; readonly parts: readonly StudioAgentContextPart[]; readonly evidence: readonly StudioReviewRenditionRef[]; readonly items: ReadonlyMap<string, StudioReviewItems>; readonly sourceFence: StudioStageSourceFence; readonly consent: StudioAgentConsentFence }
-  | { readonly kind: "held"; readonly reason: "context_too_large" | "binding_unavailable"; readonly detail: string; readonly media?: StudioAgentHoldMedia; readonly consentScope?: StudioAudioConsentScope; readonly context?: StudioAgentContext; readonly sourceFence?: StudioStageSourceFence };
+  | { readonly kind: "held"; readonly reason: "context_too_large" | "binding_unavailable"; readonly detail: string; readonly media?: StudioAgentHoldMedia; readonly consentScope?: StudioAudioConsentScope; readonly context?: StudioAgentContext; readonly sourceFence?: StudioStageSourceFence; readonly refusal?: StudioConsentHeld };
 export type StudioAgentConsentFence = { readonly snapshot: StudioAudioConsentSnapshot; readonly scope: StudioAudioConsentScope };
 
 type Item = StudioAgentContext["items"][number] & { readonly value: Json };
@@ -413,7 +413,7 @@ export async function assembleAgentContext(rt: StudioRuntime, address: StudioAdd
       continue;
     }
     const refs = [...visibleWorkBases.filter((ref) => ref.artifactId === base.artifactId),
-      ...(scope.medium === "audio" ? await studioContentLineage(rt.db, address, base.type, base.content) : [])];
+    ...(scope.medium === "audio" ? await studioContentLineage(rt.db, address, base.type, base.content) : [])];
     add("base", base.artifactId, { revision: base.revision, content: materialValue(base.content) }, { refs, digests: [], digest: base.digest });
   }
 
@@ -847,7 +847,8 @@ export async function assembleAgentContext(rt: StudioRuntime, address: StudioAdd
   try {
     await rt.db.transaction((tx) => assertStudioConsentFence(tx, address, new Date((rt.clock ?? Date.now)()).toISOString(), consentFence));
   } catch (error) {
-    if (error instanceof StudioConsentHeld) return { kind: "held", reason: "binding_unavailable", detail: STUDIO_RECORDING_WORK_HELD_DETAIL, consentScope, context, sourceFence: source.source };
+    // The typed refusal travels with the held result, so a replay rethrows it rather than reporting a moved binding.
+    if (error instanceof StudioConsentHeld) return { kind: "held", reason: "binding_unavailable", detail: STUDIO_RECORDING_WORK_HELD_DETAIL, consentScope, context, sourceFence: source.source, refusal: error };
     throw error;
   }
   return { kind: "ready", context, parts: [{ kind: "text", text }, ...mediaParts], evidence, items: reviewItems, sourceFence: source.source, consent };

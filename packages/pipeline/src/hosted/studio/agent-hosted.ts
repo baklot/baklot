@@ -9,7 +9,7 @@ import { StudioAdmissionHeld } from "./admission.ts";
 import { AGENT_WORK_ATTEMPT_LIMIT } from "./agent-answers.ts";
 import { studioHostedWorkCeiling } from "./agent-ceiling.ts";
 import { assembleAgentContext, STUDIO_AGENT_REVIEW_NOT_READY } from "./agent-context.ts";
-import { prepareStudioConsentFence, StudioConsentHeld, STUDIO_RECORDING_WORK_HELD_DETAIL } from "./audio/consent-fence.ts";
+import { prepareStudioConsentFence, StudioConsentHeld, STUDIO_RECORDING_RESULT_WITHHELD_DETAIL, STUDIO_RECORDING_WORK_HELD_DETAIL } from "./audio/consent-fence.ts";
 import { instructionsFor, type StudioAgentSubjectMaker } from "./agent-instructions.ts";
 import { agentRowMakers } from "./agent-makers.ts";
 import type { StudioAgentOutput, StudioAgentReviewSourcePort, StudioAgentWorkRecord, StudioHostedExecutor } from "./agent-ports.ts";
@@ -164,6 +164,8 @@ export function createHostedAgentExecutor(options: StudioHostedAgentExecutorOpti
     async run(rt, address, work, context) {
       // Set when an answer is ready: a withdrawal that commits before the candidate does holds the work, rather than failing the run.
       const completion: { hold?: (lease: AgentWorkLease) => Promise<void> } = {};
+      // Set once the model has answered: a hold from then on says the result is withheld, never that nothing was sent.
+      let answered = false;
       const output = await context.withWorkLease(async (lease): Promise<StudioAgentOutput | null> => {
         await assertStudioWorkActive(rt.db, address, lease.workEpoch ?? null);
         if (work.startedBy.person.kind !== "person") throw new StateConflict("agent work was not started by a person");
@@ -413,6 +415,7 @@ export function createHostedAgentExecutor(options: StudioHostedAgentExecutorOpti
             }),
           });
           if (outcome.kind === "answered") {
+            answered = true;
             await rt.db.transaction(async (tx) => { await assertAgentWorkFenceInTransaction(tx, rt, address, fence, lease, context.runner); await subjectMaker(tx, address, work); });
             const executor = { kind: "hosted" as const, provider: outcome.answer.provider, model: outcome.answer.model, clientId: null, promptDigest: `sha256:${outcome.operation.requestDigest}` };
             const result = { workId: work.workId, kind: instructions.answerSchemaName === "agent_read" ? "read" as const : instructions.answerSchemaName === "agent_generation" ? "generation_request" as const : "made" as const, ...outcome.value, answerDigest: outcome.answerDigest, executor } satisfies StudioAgentOutput;
@@ -420,7 +423,7 @@ export function createHostedAgentExecutor(options: StudioHostedAgentExecutorOpti
             else await close("completed");
             completion.hold = async (currentLease) => {
               await close("binding_unavailable");
-              await holdAgentWork(rt, address, { ...transition, lease: currentLease, reason: "binding_unavailable", detail: STUDIO_RECORDING_WORK_HELD_DETAIL });
+              await holdAgentWork(rt, address, { ...transition, lease: currentLease, reason: "binding_unavailable", detail: STUDIO_RECORDING_RESULT_WITHHELD_DETAIL });
             };
             return result;
           }
@@ -440,7 +443,7 @@ export function createHostedAgentExecutor(options: StudioHostedAgentExecutorOpti
         } catch (error) {
           if (error instanceof StudioWorkStopped) throw error;
           await assertStudioWorkActive(rt.db, address, lease.workEpoch ?? null);
-          if (error instanceof StudioConsentHeld) return hold("binding_unavailable", STUDIO_RECORDING_WORK_HELD_DETAIL);
+          if (error instanceof StudioConsentHeld) return hold("binding_unavailable", answered ? STUDIO_RECORDING_RESULT_WITHHELD_DETAIL : STUDIO_RECORDING_WORK_HELD_DETAIL);
           if (error instanceof HeldFollowOnChanged) {
             await close("held_follow_on_changed", true);
             await releaseAgentWorkClaim(rt, address, transition);

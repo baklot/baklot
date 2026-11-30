@@ -1,63 +1,69 @@
 import { expect, test } from "bun:test";
-import { recordingsRoutes } from "../../../../apps/studio/server/routes/recordings.ts";
-import { signIn, withServer } from "../../../../apps/studio/test/agent-support.ts";
-import { loopbackRequest, testDeps } from "../../../../apps/studio/test/support.ts";
 import type { StateDatabase, StateTransaction } from "../../src/hosted/production-state.ts";
 import { loadStudioArtifacts } from "../../src/hosted/studio/artifact-store.ts";
 import { addStudioRecording } from "../../src/hosted/studio/audio/recordings.ts";
 import { listStudioRights, recordStudioRights, studioRightsIndexPath } from "../../src/hosted/studio/rights-ledger.ts";
-import { AUDIO_BYTES, AUDIO_HEX, audioRecordingFixture } from "./fixtures/audio-recording.ts";
+import { audioRecordingFixture } from "./fixtures/audio-recording.ts";
 
-test("duplicate PUT rechecks the existing take's cited grant at the final transaction", async () => {
+const layer = { kind: "project" as const, projectId: "own" };
+const productionLayer = (productionId: string) => [{ kind: "production" as const, productionId }];
+
+/**
+ * A take recorded under the one grant of its guest, then a second active grant of the same guest that is selected first for any new
+ * intake. The take keeps citing the first grant, so a withdrawal of that grant holds the take while the intake check still passes.
+ */
+async function takeWithSecondGrant() {
  const w = await audioRecordingFixture();
+ const original = await w.grant();
+ const take = await addStudioRecording(w.rt, w.address, w.input);
+ await recordStudioRights(w.db, w.address.accountId, layer, { ...original, useId: "alternate-consent" });
+ const indexPath = studioRightsIndexPath(w.address.accountId, layer);
+ await w.db.transaction(async (tx) => {
+  const index = await tx.get<{ recordIds: string[] }>(indexPath);
+  if (!index) throw new Error("rights index missing");
+  tx.set(indexPath, { ...index, recordIds: [...index.recordIds].reverse() });
+ });
+ return { w, take };
+}
+
+test("a duplicate upload returns the existing take while its cited grant stands", async () => {
+ const { w, take } = await takeWithSecondGrant();
  try {
-  const original = await w.grant();
-  const take = await addStudioRecording(w.rt, w.address, w.input);
-  const layer = { kind: "project" as const, projectId: "own" };
-  await recordStudioRights(w.db, w.address.accountId, layer, { ...original, useId: "alternate-consent" });
-  // Make the independent grant the first eligible intake grant without changing the take's citation.
-  const indexPath = studioRightsIndexPath(w.address.accountId, layer);
-  await w.db.transaction(async tx => {
-   const index = await tx.get<{ recordIds: string[] }>(indexPath);
-   if (!index) throw new Error("rights index missing");
-   tx.set(indexPath, { ...index, recordIds: [...index.recordIds].reverse() });
-  });
-  const productionLayer = [{ kind: "production" as const, productionId: w.address.productionId }];
-  const usesBefore = await listStudioRights(w.db, w.address.accountId, productionLayer);
-  expect(usesBefore[0]?.cites).toBe(original.useId);
+  expect(take).toEqual({ artifactId: "recording/interview/1", revision: 1, setRevision: 1 });
+  expect(await addStudioRecording(w.rt, w.address, w.input)).toEqual(take);
+  expect((await listStudioRights(w.db, w.address.accountId, productionLayer(w.address.productionId))).map((use) => use.cites)).toEqual(["grant-person-a"]);
+ } finally { await w.close(); }
+});
+
+test("a withdrawal of the duplicate's cited grant after its read holds the answer, while another grant stays active", async () => {
+ const { w, take } = await takeWithSecondGrant();
+ try {
+  const usesBefore = await listStudioRights(w.db, w.address.accountId, productionLayer(w.address.productionId));
   const artifactsBefore = await loadStudioArtifacts(w.db, w.address, ["recording", "recording-set"]);
-  const deps = testDeps({ db: w.db, clock: { now: () => 1763294400000 } });
-  const owner = await signIn(deps, w.address.accountId);
-  let inject = false, fired = false;
-  const writes: string[] = [];
+  let armed = true, fired = false;
+  // Withdraw the cited grant in the first transaction that carries the duplicate's final check, after its read and before that check.
   const db: StateDatabase = {
+   get: w.db.get.bind(w.db),
+   listActions: w.db.listActions.bind(w.db),
    async transaction<T>(body: (tx: StateTransaction) => Promise<T>): Promise<T> {
-    if (!inject || fired || !body.toString().includes("studioArtifactFence")) return w.db.transaction(body);
+    const text = body.toString();
+    if (!armed || fired || !(text.includes("studioRecordingConsent") || text.includes("studioArtifactFence"))) return w.db.transaction(body);
     fired = true;
     await w.withdraw();
-    return w.db.transaction(tx => body({
-     get: tx.get.bind(tx),
-     create(path, value) { writes.push(path); tx.create(path, value); },
-     set(path, value) { writes.push(path); tx.set(path, value); },
-     delete(path) { writes.push(path); tx.delete(path); },
-    }));
+    return w.db.transaction(body);
    },
   };
-  await withServer(deps, [recordingsRoutes({ ...w.rt, db })], async port => {
-   const send = () => loopbackRequest(port, { method: "PUT", path: `/api/studio/productions/${w.address.productionId}/recordings/interview/files/sha256/${AUDIO_HEX}`, headers: { cookie: owner.cookie, origin: "http://localhost:4317", "x-csrf-token": owner.csrf, "content-type": "audio/wav" }, body: AUDIO_BYTES });
-   const standing = await send();
-   expect(standing.status).toBe(200);
-   expect(JSON.parse(standing.body)).toEqual(take);
-   inject = true;
-   const held = await send();
-   expect(fired).toBe(true);
-   expect(held.status).toBe(409);
-   expect(JSON.parse(held.body)).toEqual({ error: "consent_withdrawn", line: "This is the file whose consent was withdrawn on 16 November. It stays held. Record it again and add the new file." });
+  await expect(addStudioRecording({ ...w.rt, db }, w.address, w.input)).rejects.toMatchObject({
+   code: "consent_withdrawn",
+   line: "This is the file whose consent was withdrawn on 16 November. It stays held. Record it again and add the new file.",
   });
-  expect(writes).toEqual([]);
-  expect(await listStudioRights(w.db, w.address.accountId, productionLayer)).toEqual(usesBefore);
+  expect(fired).toBe(true);
+  armed = false;
   expect(await loadStudioArtifacts(w.db, w.address, ["recording", "recording-set"])).toEqual(artifactsBefore);
+  expect(await listStudioRights(w.db, w.address.accountId, productionLayer(w.address.productionId))).toEqual(usesBefore);
   const grants = await listStudioRights(w.db, w.address.accountId, [layer]);
-  expect(grants.find(record => record.useId === "alternate-consent")?.status).toBe("active");
+  expect(grants.find((grant) => grant.useId === "grant-person-a")?.status).toBe("withdrawn");
+  expect(grants.find((grant) => grant.useId === "alternate-consent")?.status).toBe("active");
+  expect(take.artifactId).toBe("recording/interview/1");
  } finally { await w.close(); }
 }, 120_000);

@@ -81,6 +81,7 @@ export async function prepareAgentCompletion(rt: StudioRuntime, address: StudioA
   if (instructions.digest !== work.instructionsDigest) throw new StateConflict("instructions moved");
   const fence = await prepareAgentWorkFence(rt, address, work.workId);
   const served = await assembleAgentContext(rt, address, work, input.ports, { expectedEpoch: input.lease.workEpoch ?? null, ...(input.runner === undefined ? {} : { runner: input.runner }) });
+  if (served.kind === "held" && served.refusal !== undefined) throw served.refusal;
   if (served.kind !== "ready" || canonicalStateJson(served.context) !== canonicalStateJson(work.context) || studioDigest(served.sourceFence) !== studioDigest(fence.source)) throw new StateConflict("binding_moved");
   return { work, fence: await fenceAgentReviewMedia(rt, address, fence, served.parts, served.evidence, served.items, served.consent), instructions, operations };
 }
