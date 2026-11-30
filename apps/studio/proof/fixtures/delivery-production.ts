@@ -1,3 +1,13 @@
+import { generateKeyPairSync, sign } from "node:crypto";
+import { costAttestationSigningBytes, type VerifiedCostAttestationStatement } from "../../../../packages/pipeline/src/hosted/cost-attestation.ts";
+import { readOperationLedger } from "../../../../packages/pipeline/src/hosted/operation-ledger.ts";
+import { hostedOperationPath, type ProviderOperation } from "../../../../packages/pipeline/src/hosted/operation-state.ts";
+import { settleStudioOperation } from "../../../../packages/pipeline/src/hosted/studio/settlement.ts";
+import { validateCaptions } from "../../../../packages/core/src/studio/documents/captions.ts";
+import { cutModelOfVersion } from "../../../../packages/pipeline/src/hosted/studio/editorial/cut-model.ts";
+import { finishedReviewSource } from "../../../../packages/pipeline/src/hosted/studio/editorial/review-sources-finishing.ts";
+import { requestStudioReviewMedia } from "../../../../packages/pipeline/src/hosted/studio/review-media.ts";
+import { studioRuntimeOf } from "../../server/app.ts";
 import { execFile } from "node:child_process";
 import { mkdtemp, readFile, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
@@ -25,8 +35,7 @@ import { seedCheckCalls } from "../../../../packages/pipeline/test/studio/fixtur
 import type { StudioLocalStack } from "../../server/local-stack.ts";
 
 const exec = promisify(execFile);
-export async function seedDeliveryCut(): Promise<Seeded> {
-  const db = new MemoryStateDatabase();
+export async function seedDeliveryCut(db: MemoryStateDatabase = new MemoryStateDatabase()): Promise<Seeded> {
   const documents = f3Documents({ generatedTakeFrames: 120, resolution: { width: 1280, height: 720 } }).map((doc) => {
     if (!doc.content || typeof doc.content !== "object" || Array.isArray(doc.content)) return doc;
     if (doc.artifactId === "constraints") {
@@ -105,6 +114,25 @@ export async function seedDeliveryCut(): Promise<Seeded> {
   const cues = [["l1", "The room opens in the morning light.", 0, 30], ["l2", "The light crosses the floor.", 30, 60], ["l3", "The room holds the last of the light.", 60, 90]] as const;
   await writeNamedDocument(world.db, "captions", { schemaVersion: 1, timingSource: "narration_cues",
     cues: cues.map(([cueId, text, fromFrame, toFrame]) => ({ cueId, text, fromFrame, toFrame })) });
+  // The provider calls above are wire fakes. Settle their zero-cost fixture invoices through the real accounting path.
+  const { publicKey, privateKey } = generateKeyPairSync("ed25519");
+  for (const entry of await readOperationLedger(db, ACCOUNT, ADDRESS.productionId)) {
+    const operation = await db.get<ProviderOperation>(hostedOperationPath(ACCOUNT, entry.operationId));
+    if (operation?.state !== "result_ready") continue;
+    if (!operation.dispatchNonce) throw new Error("fixture operation has no dispatch nonce");
+    const statement: VerifiedCostAttestationStatement = {
+      schema: 1, accountId: ACCOUNT, operationId: operation.id, dispatchNonce: operation.dispatchNonce,
+      providerJobId: operation.providerJobId, provider: operation.provider, model: operation.model,
+      credentialRevision: operation.credentialRevision, actualMicros: 0, invoiceReference: `local-fake-${operation.id}`,
+      invoiceDate: "2026-11-12", signerId: "delivery-fixture",
+    };
+    const outcome = await settleStudioOperation(db, ADDRESS, operation.id, {
+      store: worker.artifacts, readBytes: async (digest) => worker.artifacts.bytesOf(digest).bytes,
+      resolveCredential: async () => null, clock, trustedCostSignerKeys: { "delivery-fixture": publicKey },
+      attestations: [{ statement, signature: sign(null, costAttestationSigningBytes(statement), privateKey).toString("base64") }],
+    });
+    if (outcome.status !== "settled") throw new Error(`fixture settlement did not complete: ${JSON.stringify(outcome)}`);
+  }
   return world;
 }
 
@@ -191,4 +219,25 @@ export async function writeDeliveryFixturePrograms(world: Seeded, local: StudioL
   } finally {
     await rm(directory, { recursive: true, force: true });
   }
+}
+
+/** The fixture's real finished program supplies the Final checks review copy without rendering its synthetic source takes. */
+export async function requestDeliveryFixtureQcCopy(world: Seeded, local: StudioLocalStack): Promise<number> {
+  const media = local.deps.media;
+  if (!media) throw new Error("delivery fixture needs the local media store");
+  const [finished, edit, captions] = await Promise.all([
+    readStudioArtifact(world.db, { ...ADDRESS, artifactId: "finished-cut" }),
+    readStudioArtifact(world.db, { ...ADDRESS, artifactId: "edit-decision" }),
+    readStudioArtifact(world.db, { ...ADDRESS, artifactId: "captions" }),
+  ]);
+  if (!finished || !edit) throw new Error("delivery fixture has no finished cut or edit decision");
+  const model = await cutModelOfVersion(world.db, ADDRESS, edit.revision.revision);
+  const parsedCaptions = validateCaptions(captions?.content);
+  if (!model || !parsedCaptions.valid) throw new Error("delivery fixture has no cut model or captions");
+  const version = finished.revision.revision;
+  // This short fixture needs a playable program, not duplicate full-length transition windows.
+  const source = { ...finishedReviewSource(model, { productionId: ADDRESS.productionId, digest: finished.revision.digest }, "qc", version, parsedCaptions.value), joins: [] };
+  await withArtifactScope({ untilMs: Date.now() + 60_000 }, () =>
+    requestStudioReviewMedia({ ...studioRuntimeOf(local.deps), media }, ADDRESS, source, null));
+  return version;
 }

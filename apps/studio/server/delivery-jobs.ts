@@ -24,7 +24,13 @@ export function studioMasterToolOf(media: StudioMediaRuntime): StudioMasterTool 
  * record queued and answers false. The run starts outside any artifact scope: a package queued by the masters' finish is
  * started from inside the masters job's scope, which has ended by the time the package runs.
  */
-export function localDeliveryJobs(runtimeOf: () => StudioRuntime): StudioDeliveryJobs {
+export interface LocalDeliveryTestHooks {
+  readonly beforeClaim?: (target: Parameters<StudioDeliveryJobs["start"]>[0]) => Promise<void>;
+  readonly putFault?: (input: { readonly mediaType: string }) => Error | null;
+  readonly onRunError?: (target: Parameters<StudioDeliveryJobs["start"]>[0], error: unknown) => void;
+}
+
+export function localDeliveryJobs(runtimeOf: () => StudioRuntime, testOnly?: LocalDeliveryTestHooks): StudioDeliveryJobs {
   return {
     async start(target) {
       const runtime = runtimeOf();
@@ -33,9 +39,25 @@ export function localDeliveryJobs(runtimeOf: () => StudioRuntime): StudioDeliver
       const delivery = runtime.delivery;
       const run = async (): Promise<void> => {
         const owned = "jobs" in media && "tool" in media ? await localStudioMediaJob(media) : null;
-        const jobRuntime: StudioRuntime = owned === null ? runtime : { ...runtime, media: owned.media, delivery: { ...delivery, tool: studioMasterToolOf(owned.media) } };
+        const originalMedia = owned?.media ?? media;
+        const jobMedia = testOnly?.putFault === undefined ? originalMedia : {
+          ...originalMedia,
+          store: new Proxy(originalMedia.store, {
+            get(store, key) {
+              if (key === "put") return (...args: Parameters<typeof store.put>) => {
+                const fault = testOnly.putFault!({ mediaType: args[2] });
+                if (fault !== null) throw fault;
+                return store.put(...args);
+              };
+              const value = Reflect.get(store, key, store);
+              return typeof value === "function" ? value.bind(store) : value;
+            },
+          }),
+        };
+        const jobRuntime: StudioRuntime = { ...runtime, media: jobMedia, delivery: { ...delivery, tool: owned === null ? delivery.tool : studioMasterToolOf(originalMedia) } };
         const address = { accountId: target.accountId, productionId: target.productionId };
         try {
+          await testOnly?.beforeClaim?.(target);
           await withArtifactScope({ untilMs: Date.now() + DELIVERY_JOB_TIMEOUT_SECONDS * 1000 }, async () => {
             await runStudioDeliveryWork(jobRuntime, address, target.workId, { runner: `local-${randomUUID()}` });
           });
@@ -44,7 +66,10 @@ export function localDeliveryJobs(runtimeOf: () => StudioRuntime): StudioDeliver
         }
         await afterStudioAct(runtime, address, { kind: "work_finished", workId: target.workId });
       };
-      void outsideArtifactScope(run).catch((error: unknown) => { console.error("Delivery work failed", error); });
+      void outsideArtifactScope(run).catch((error: unknown) => {
+        testOnly?.onRunError?.(target, error);
+        console.error("Delivery work failed", error);
+      });
       return true;
     },
   };
