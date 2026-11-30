@@ -8,6 +8,11 @@ import { loadProviderCatalog, type ProviderCatalog } from "../../src/hosted/prov
 import { studioPriceIndexView, studioKindReferencePrices, studioReadRange } from "../../src/hosted/studio/price-index.ts";
 import { studioEstimateSelection } from "../../src/hosted/studio/provider-pages.ts";
 import type { StudioReferenceQuotePort } from "../../src/hosted/studio/reference-quote.ts";
+import { STUDIO_KINDS, type StudioKindId } from "../../../core/src/kinds-of-work.ts";
+import { KIE_SHOT_VIDEO_MODEL } from "../../../core/src/kie-request-shape.ts";
+import { studioRouteFor } from "../../../core/src/provider-endpoints.ts";
+import { studioReferenceQuotes } from "../../../../apps/studio/server/reference-quotes.ts";
+import { testDeps } from "../../../../apps/studio/test/support.ts";
 
 const source = { kind: "provider_document" as const, url: "https://example.test/rates", observedAt: "2026-11-15" };
 function fixture() {
@@ -174,4 +179,42 @@ test("setup has no reference for a provider missing a grouped class quote", asyn
    : { ...common, basis: "catalog_rate", maximumMicroUsd: 100, source: { label: source.url, url: source.url, observedAt: source.observedAt } };
  } };
  expect((await studioKindReferencePrices(catalog, port))("fal", "stills")).toBeNull();
+});
+
+const NOW = Date.UTC(2026, 10, 30);
+const ATLAS_RUN = "Atlas Cloud prices the exact request when it runs, so a run may pick it.";
+const REFERENCE_RUN = "This estimate is for the reference job. A run is priced for its own request.";
+const realQuotes = () => studioReferenceQuotes(testDeps({ clock: { now: () => NOW } }), "account");
+async function keyed(provider: string): Promise<MemoryStateDatabase> {
+ const db = new MemoryStateDatabase();
+ await db.transaction(async (tx) => { tx.set(`providerCredentials/${hostedCredentialDocumentId("account", provider)}`, { schema: 1, state: "active", revision: 1 }); });
+ return db;
+}
+
+test("with only a KIE key, the top Shots pick says its 4K amount is an admission ceiling", async () => {
+ const view = await studioPriceIndexView(await keyed("kie"), "account", "shots", "commercial", { catalog: loadProviderCatalog(), quotes: realQuotes(), now: NOW });
+ const kie = view.groups.flatMap((group) => group.offers).find((offer) => offer.provider === "kie" && offer.model === KIE_SHOT_VIDEO_MODEL)!;
+ expect(view.pick).toBe(`The estimate picks ${kie.name} on KIE at $1.8875, based on the provider's sourced rate. The sourced rate is for the 4k-no-audio tier. The studio sends a different tier, so this amount is an admission ceiling.`);
+ expect(kie.reference.note).toContain("The studio sends a different tier, so this amount is an admission ceiling.");
+});
+
+test("the run note names Atlas Cloud only for kinds whose class has an Atlas route", async () => {
+ const catalog = loadProviderCatalog();
+ const runNoteOf = async (kind: StudioKindId) => (await studioPriceIndexView(new MemoryStateDatabase(), "account", kind, "commercial", { catalog, quotes: realQuotes(), now: NOW })).runDifference;
+ expect(await runNoteOf("shots")).toBe(ATLAS_RUN);
+ expect(await runNoteOf("sound-effects")).toBe(REFERENCE_RUN);
+ for (const kind of STUDIO_KINDS) {
+  const served = kind.classes.some((cls) => studioRouteFor("atlasCloud", cls) !== null);
+  expect(await runNoteOf(kind.id)).toBe(served ? ATLAS_RUN : REFERENCE_RUN);
+ }
+});
+
+test("a Checks model with no bound reference is excluded even with its key saved", async () => {
+ const view = await studioPriceIndexView(await keyed("openai"), "account", "checks", "commercial", { catalog: loadProviderCatalog(), quotes: realQuotes(), now: NOW });
+ const offers = view.groups.flatMap((group) => group.offers);
+ const gpt = offers.find((offer) => offer.provider === "openai" && offer.model === "gpt-4o")!;
+ expect(gpt.reference.basis).toBe("none");
+ expect(gpt).toMatchObject({ standing: "excluded", standingLine: "Excluded: no bound price is confirmed." });
+ expect(offers.filter((offer) => offer.standing === "eligible").every((offer) => offer.reference.basis !== "none")).toBe(true);
+ expect(view.pick).toBe("Checks keep the model their controls were confirmed on.");
 });
