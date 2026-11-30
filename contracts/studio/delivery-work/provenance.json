@@ -5,6 +5,7 @@
 "valid-failed-masters.json":{"class":"synthetic","sources":[],"assumptions":[],"dropped":[]},
 "valid-epoch.json":{"class":"synthetic","sources":[],"assumptions":[],"dropped":[]},
 "valid-null-epoch.json":{"class":"synthetic","sources":[],"assumptions":[],"dropped":[]},
+"valid-resume.json":{"class":"synthetic","sources":[],"assumptions":[],"dropped":[]},
 "invalid-epoch.json":{"class":"synthetic","sources":[],"assumptions":[],"dropped":[],"rejects":{"layer":"schema","instancePath":"/epoch","keyword":"type"}},
 "invalid-kind.json":{"class":"synthetic","sources":[],"assumptions":[],"dropped":[],"rejects":{"layer":"schema","instancePath":"/kind","keyword":"enum"}},
 "invalid-output-kind.json":{"class":"synthetic","sources":[],"assumptions":[],"dropped":[],"rejects":{"layer":"mirror","field":"outputs"}},

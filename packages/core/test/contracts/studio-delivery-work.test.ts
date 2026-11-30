@@ -21,6 +21,12 @@ describe("delivery work invariants", () => {
   expect(deliveryWorkSchema.safeParse(legacy).success).toBe(true);
   expect(deliveryWorkSchema.safeParse({ ...valid, launchAccepted: "false" }).success).toBe(false);
  });
+ test("resume provenance is accepted while unknown provenance is rejected", () => {
+  const startedBy = valid.startedBy as Record<string, unknown>;
+  expect(deliveryWorkSchema.safeParse(readJson("contracts/studio/delivery-work/valid-resume.json")).success).toBe(true);
+  expect(deliveryWorkSchema.safeParse({ ...valid, startedBy: { ...startedBy, kind: "resume", id: "hold-1" } }).success).toBe(true);
+  expect(deliveryWorkSchema.safeParse({ ...valid, startedBy: { ...startedBy, kind: "unknown", id: "hold-1" } }).success).toBe(false);
+ });
  test("epoch is optional on older records and accepts a string or null", () => {
   expect(deliveryWorkSchema.safeParse(valid).success).toBe(true);
   expect(deliveryWorkSchema.safeParse({ ...valid, epoch: null }).success).toBe(true);

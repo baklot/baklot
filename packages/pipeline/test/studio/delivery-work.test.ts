@@ -5,14 +5,15 @@ import { STUDIO_ADMISSION, STUDIO_STATE_FORMAT } from "../../src/hosted/studio/k
 import type { StudioRuntime } from "../../src/hosted/studio/contract.ts";
 import type { StudioDeliveryLease } from "../../src/hosted/studio/delivery/work.ts";
 import type { MastersOutputs } from "../../../core/src/studio/delivery-work.ts";
-import { advanceStudioDeliveryWork as advanceWork, runStudioDeliveryWork as runWork, readLatestStudioDeliveryWork, readStudioMasterWork, StudioDeliveryClaimLost, StudioDeliverySuperseded } from "../../src/hosted/studio/delivery/work.ts";
+import { advanceStudioDeliveryWork as advanceWork, runStudioDeliveryWork as runWork, readLatestStudioDeliveryWork, readStudioMasterWork, StudioDeliveryClaimLost, StudioDeliveryFailure, StudioDeliverySuperseded } from "../../src/hosted/studio/delivery/work.ts";
 import { STUDIO_RESUME_HOLD_FORMAT, studioResumeHoldPath, type StudioResumeHold } from "../../src/hosted/studio/resume-hold.ts";
 
 const address = { accountId: "account", productionId: "production" };
 const digest = `sha256:${"1".repeat(64)}`;
 let start = true;
+let inputDigest = digest;
 let run: (lease: StudioDeliveryLease) => Promise<MastersOutputs> = async () => ({ kind: "masters", masters: [] });
-const starts = { masters: async () => start ? { inputDigest: digest } : null, package: async () => null };
+const starts = { masters: async () => start ? { inputDigest } : null, package: async () => null };
 const execute = {
   masters: async (_rt: StudioRuntime, _address: typeof address, _record: unknown, lease: StudioDeliveryLease) => run(lease),
   package: async (): Promise<never> => { throw new Error("unexpected package"); },
@@ -22,7 +23,7 @@ const advanceStudioDeliveryWork = (rt: StudioRuntime, target: typeof address, ac
 const runStudioDeliveryWork = (rt: StudioRuntime, target: typeof address, id: string, options: { readonly runner: string }) =>
   runWork(rt, target, id, { ...options, execute });
 
-async function setup(launch: boolean | null = false) {
+async function setup(launch: boolean | null = true) {
   const db = new MemoryStateDatabase();
   await db.transaction(async (tx) => tx.create(hostedProductionPath(address.accountId, address.productionId), {
     id: address.productionId, revision: 1, status: "active", updatedAtMs: 0,
@@ -31,7 +32,7 @@ async function setup(launch: boolean | null = false) {
   let now = Date.UTC(2026, 0, 1);
   const calls: string[] = [];
   const rt = { db, clock: () => now, delivery: launch === null ? undefined : { jobs: { start: async ({ workId }: { workId: string }) => { calls.push(workId); return launch; } }, signer: null, tool: null } } as unknown as StudioRuntime;
-  start = true; run = async () => ({ kind: "masters", masters: [] });
+  start = true; inputDigest = digest; run = async () => ({ kind: "masters", masters: [] });
   return { db, rt, calls, advance: (ms: number) => { now += ms; } };
 }
 const act = { kind: "state", cause: "test" } as const;
@@ -81,7 +82,7 @@ describe("delivery work", () => {
     expect(await advanceStudioDeliveryWork(rt, address, act)).toEqual([]);
     expect((await runStudioDeliveryWork(rt, address, fresh!, { runner: "fresh" })).state).toBe("finished");
   });
-  test("advance after resume does not restart an old queued record", async () => {
+  test("advance after resume supersedes an old queued record and queues the next attempt", async () => {
     const { rt, db, calls, advance } = await setup(true);
     const [old] = await advanceStudioDeliveryWork(rt, address, act);
     await setHold(db, held);
@@ -90,6 +91,8 @@ describe("delivery work", () => {
     const [fresh] = await advanceStudioDeliveryWork(rt, address, act);
     expect(fresh).toBeDefined();
     expect(fresh).not.toBe(old);
+    expect(await db.get(`${hostedProductionPath(address.accountId, address.productionId)}/deliveryWork/head/records/${old}`)).toMatchObject({ state: "superseded" });
+    expect(await readLatestStudioDeliveryWork(db, address, "masters")).toMatchObject({ state: "queued", attempt: 2, epoch: holdId });
     expect(calls).toEqual([old!, fresh!]);
     expect(await advanceStudioDeliveryWork(rt, address, act)).toEqual([]);
   });
@@ -105,17 +108,18 @@ describe("delivery work", () => {
     expect(record?.epoch).toBeNull();
     expect(record?.launchAccepted).toBeUndefined();
   });
-  test("launch outcome, not queue age, determines the queued status line", async () => {
-    for (const launch of [true, false, null] as const) {
-      const { rt, db, advance } = await setup(launch);
-      await advanceStudioDeliveryWork(rt, address, act);
-      advance(120_000);
-      const view = await readStudioMasterWork(db, address, "UTC");
-      expect(view.state).toBe("queued");
-      expect(view.line).toBe(launch === false || launch === null
-        ? "The studio could not start making the master. Make again starts it."
-        : "The master is being made.");
-    }
+  test("queued and running work becomes stale and offers Make again", async () => {
+    const { rt, db, advance } = await setup(true);
+    const [id] = await advanceStudioDeliveryWork(rt, address, act);
+    expect((await readStudioMasterWork(db, address, "UTC", rt.clock!())).state).toBe("queued");
+    advance(60_001);
+    expect(await readStudioMasterWork(db, address, "UTC", rt.clock!())).toMatchObject({
+      state: "stale", again: true, workId: id,
+      line: "The studio could not start making the master. Make again starts it.",
+    });
+    const unlaunched = await setup(false);
+    await advanceStudioDeliveryWork(unlaunched.rt, address, act);
+    expect((await readStudioMasterWork(unlaunched.db, address, "UTC", unlaunched.rt.clock!())).state).toBe("stale");
   });
   test("finished date is displayed in the reader's time zone", async () => {
     const { rt, db } = await setup(true);
@@ -130,6 +134,41 @@ describe("delivery work", () => {
     run = async () => { throw new StudioDeliverySuperseded(); };
     const result = await runStudioDeliveryWork(rt, address, id!, { runner: "runner" });
     expect(result.state).toBe("superseded"); expect(result.outputs).toBeNull();
+  });
+  test("superseded work on the same digest is queued again by the next act", async () => {
+    const { rt, db } = await setup();
+    const [first] = await advanceStudioDeliveryWork(rt, address, act);
+    run = async () => { throw new StudioDeliverySuperseded(); };
+    expect((await runStudioDeliveryWork(rt, address, first!, { runner: "runner" })).state).toBe("superseded");
+    const [second] = await advanceStudioDeliveryWork(rt, address, act);
+    expect(second).toBeDefined();
+    expect(second).not.toBe(first);
+    expect(await readLatestStudioDeliveryWork(db, address, "masters")).toMatchObject({ inputDigest: digest, state: "queued", attempt: 2 });
+
+    const other = await setup();
+    const [old] = await advanceStudioDeliveryWork(other.rt, address, act);
+    run = async () => { throw new StudioDeliverySuperseded(); };
+    await runStudioDeliveryWork(other.rt, address, old!, { runner: "runner" });
+    inputDigest = `sha256:${"2".repeat(64)}`;
+    const [newId] = await advanceStudioDeliveryWork(other.rt, address, act);
+    expect(newId).not.toBe(old);
+    expect(await readLatestStudioDeliveryWork(other.db, address, "masters")).toMatchObject({ inputDigest, state: "queued", attempt: 1 });
+  });
+  test("failed work stays failed across Pause and Resume until Make again", async () => {
+    const { rt, db } = await setup();
+    const [first] = await advanceStudioDeliveryWork(rt, address, act);
+    run = async () => { throw new StudioDeliveryFailure("store_failed", "write failed"); };
+    expect((await runStudioDeliveryWork(rt, address, first!, { runner: "runner" })).state).toBe("failed");
+    await setHold(db, held);
+    await setHold(db, released);
+    expect(await advanceStudioDeliveryWork(rt, address, act)).toEqual([]);
+    expect(await advanceStudioDeliveryWork(rt, address, { kind: "resume", holdId, person, entries: [{ kind: "masters", inputDigest: digest, prior: first! }] })).toEqual([]);
+    expect(await readLatestStudioDeliveryWork(db, address, "masters")).toMatchObject({ workId: first, state: "failed" });
+    const again = { kind: "again", stageId: "master-spec", person } as const;
+    const [second] = await advanceStudioDeliveryWork(rt, address, again);
+    expect(second).not.toBe(first);
+    expect(await readLatestStudioDeliveryWork(db, address, "masters")).toMatchObject({ workId: second, state: "queued", attempt: 2, epoch: holdId });
+    expect(await advanceStudioDeliveryWork(rt, address, again)).toEqual([second]);
   });
   test("expired claim cannot publish or settle", async () => {
     const { rt, db, advance } = await setup();

@@ -13,13 +13,19 @@ import { studioPackageStart, runStudioPackageWork } from "./package.ts";
 import { StudioDeliveryFailure } from "./failure.ts";
 export { StudioDeliveryFailure } from "./failure.ts";
 
+export interface StudioResumeDelivery {
+  readonly kind: "masters" | "package";
+  readonly inputDigest: string;
+  readonly prior: string | null;
+}
 export type StudioDeliveryAct =
   | { readonly kind: "stage_call"; readonly stageId: CreativeStation; readonly id: string; readonly person?: StudioPerson | null }
   | { readonly kind: "decision"; readonly stageId: CreativeStation; readonly ids: readonly string[]; readonly person?: StudioPerson | null }
   | { readonly kind: "version"; readonly artifactId: string; readonly revision: number; readonly person?: StudioPerson | null }
   | { readonly kind: "request"; readonly person?: StudioPerson | null; readonly exportOf: "archive" }
-  | { readonly kind: "again"; readonly person?: StudioPerson | null; readonly stageId: "master-spec" | "package" | "archive" }
-  | { readonly kind: "state"; readonly cause: string; readonly person?: StudioPerson | null };
+  | { readonly kind: "again"; readonly person: StudioPerson; readonly stageId: "master-spec" | "package" | "archive" }
+  | { readonly kind: "state"; readonly cause: string; readonly person?: StudioPerson | null }
+  | { readonly kind: "resume"; readonly holdId: string; readonly person: StudioPerson; readonly entries: readonly StudioResumeDelivery[] };
 export class StudioDeliverySuperseded extends Error { constructor() { super("delivery inputs moved"); this.name = "StudioDeliverySuperseded"; } }
 export class StudioDeliveryClaimLost extends Error { constructor() { super("delivery claim lost"); this.name = "StudioDeliveryClaimLost"; } }
 export interface StudioDeliveryLease {
@@ -27,9 +33,25 @@ export interface StudioDeliveryLease {
   renew(): Promise<void>;
   assertHeld(reader?: Pick<StateTransaction, "get">): Promise<void>;
 }
-export interface StudioMasterWorkView { readonly state: "not_started" | "queued" | "running" | "finished" | "failed"; readonly line: string }
+export interface StudioDeliveryWorkView {
+  readonly state: "not_started" | "queued" | "running" | "stale" | "finished" | "failed";
+  readonly line: string;
+  readonly again: boolean;
+  readonly workId: string | null;
+}
+export type StudioMasterWorkView = StudioDeliveryWorkView;
 const LEASE_MS = 15 * 60 * 1000;
 const RESTART_MS = 60 * 1000;
+export function studioDeliveryFencedDatabase(db: StateDatabase, lease: StudioDeliveryLease): StateDatabase {
+  return {
+    get: db.get.bind(db),
+    listActions: db.listActions.bind(db),
+    transaction: <T>(body: (tx: StateTransaction) => Promise<T>) => db.transaction(async (tx) => {
+      await lease.assertHeld(tx);
+      return body(tx);
+    }),
+  };
+}
 const headPath = (a: StudioAddress) => `${hostedProductionPath(a.accountId, a.productionId)}/deliveryWork/head`;
 const recordPath = (a: StudioAddress, id: string) => `${headPath(a)}/records/${id}`;
 type Reader = Pick<StateTransaction, "get">;
@@ -65,19 +87,37 @@ function failureLine(failure: NonNullable<DeliveryWork["failure"]>): string {
     case "source_unreadable": return "The finished program could not be read.";
     case "too_long": return "It is longer than the studio can master yet.";
     case "aspect_differs": return "Its shape differs from the deliverable's. Change the deliverable instead.";
+    case "store_failed": return "The studio could not store a file.";
+    case "gate_unavailable": return "The studio could not run the package check.";
     default: return failure.detail;
   }
 }
-export async function readStudioMasterWork(db: Reader, address: StudioAddress, timeZone: string): Promise<StudioMasterWorkView> {
-  const work = await readLatestStudioDeliveryWork(db, address, "masters");
-  if (!work || work.state === "superseded") return { state: "not_started", line: "The master is made once Color, Mix and Titles & captions are accepted after picture lock, and this stage is accepted." };
-  if (work.state === "failed") return { state: "failed", line: `The master could not be made. ${work.failure ? failureLine(work.failure) : "The studio's media tool did not answer."}` };
+export async function readStudioDeliveryWorkView(db: Reader, address: StudioAddress, kind: "masters" | "package", options: { readonly now: number; readonly timeZone: string }): Promise<StudioDeliveryWorkView> {
+  const work = await readLatestStudioDeliveryWork(db, address, kind);
+  const subject = kind === "masters" ? "master" : "handoff";
+  if (!work || work.state === "superseded") return {
+    state: "not_started", again: false, workId: work?.workId ?? null,
+    line: kind === "masters" ? "The master is made once Color, Mix and Titles & captions are accepted after picture lock, and this stage is accepted." : "The handoff has not been made yet.",
+  };
+  if (work.state === "failed") return {
+    state: "failed", again: true, workId: work.workId,
+    line: kind === "masters"
+      ? `The master could not be made. ${work.failure ? failureLine(work.failure) : "The studio's media tool did not answer."}`
+      : `The handoff could not be made: ${work.failure ? failureLine(work.failure) : "The studio's media tool did not answer."}`,
+  };
   if (work.state === "finished") {
-    const date = new Date(work.finishedAt ?? work.updatedAt).toLocaleDateString("en-GB", { day: "numeric", month: "long", timeZone });
+    const date = new Date(work.finishedAt ?? work.updatedAt).toLocaleDateString("en-GB", { day: "numeric", month: "long", timeZone: options.timeZone });
     const bytes = work.outputs?.kind === "masters" ? work.outputs.masters.reduce((sum, item) => sum + item.master.bytes, 0) : 0;
-    return { state: "finished", line: `The master was made on ${date}: ${bytes.toLocaleString("en-US")} bytes.` };
+    return { state: "finished", again: false, workId: work.workId, line: kind === "masters" ? `The master was made on ${date}: ${bytes.toLocaleString("en-US")} bytes.` : `The handoff was made on ${date}.` };
   }
-  return { state: work.state, line: work.state === "queued" && work.launchAccepted === false ? "The studio could not start making the master. Make again starts it." : "The master is being made." };
+  const stale = work.state === "queued"
+    ? work.launchAccepted === false || options.now - Date.parse(work.updatedAt) > RESTART_MS
+    : !work.lease || Date.parse(work.lease.until) <= options.now;
+  if (stale) return { state: "stale", again: true, workId: work.workId, line: `The studio could not start making the ${subject}. Make again starts it.` };
+  return { state: work.state, again: false, workId: work.workId, line: `The ${subject} is being made.` };
+}
+export async function readStudioMasterWork(db: Reader, address: StudioAddress, timeZone: string, now = Date.now()): Promise<StudioMasterWorkView> {
+  return readStudioDeliveryWorkView(db, address, "masters", { now, timeZone });
 }
 function actId(act: StudioDeliveryAct): string {
   switch (act.kind) {
@@ -87,6 +127,7 @@ function actId(act: StudioDeliveryAct): string {
     case "request": return act.exportOf;
     case "again": return act.stageId;
     case "state": return act.cause;
+    case "resume": return act.holdId;
   }
 }
 export async function advanceStudioDeliveryWork(rt: StudioRuntime, address: StudioAddress, act: StudioDeliveryAct, options: { readonly expectedEpoch?: string | null; readonly starts?: { readonly masters: typeof studioMastersStart; readonly package: typeof studioPackageStart } } = {}): Promise<readonly string[]> {
@@ -97,41 +138,44 @@ export async function advanceStudioDeliveryWork(rt: StudioRuntime, address: Stud
   const candidates = await Promise.all([(options.starts?.masters ?? studioMastersStart)(rt, address), (options.starts?.package ?? studioPackageStart)(rt, address)]);
   const queued: string[] = [];
   for (const [index, kind] of (["masters", "package"] as const).entries()) {
+    if (act.kind === "again" && act.stageId !== (kind === "masters" ? "master-spec" : "package")) continue;
     const candidate = candidates[index];
-    if (!candidate) continue;
+    if (!candidate || (act.kind === "resume" && !act.entries.some((entry) => entry.kind === kind && entry.inputDigest === candidate.inputDigest))) continue;
     const now = (rt.clock ?? Date.now)();
     const stamp = new Date(now).toISOString();
     const result = await rt.db.transaction(async (tx) => {
       await assertStudioWorkActive(tx, address, epoch);
       const head = await readHead(tx, address);
       const previous = head.latest[kind] ? await readRecord(tx, address, head.latest[kind]!) : null;
-      let attempt = 1;
-      if (previous?.inputDigest === candidate.inputDigest && previous.state === "finished") {
-        if (kind === "masters") return { id: previous.workId, start: false, queued: false };
-        attempt = previous.attempt + 1;
-      } else if (previous?.inputDigest === candidate.inputDigest && (previous.epoch ?? null) === epoch) {
-        if (previous.state === "queued" || previous.state === "running") {
-          const restart = previous.state === "queued" ? now - Date.parse(previous.updatedAt) > RESTART_MS : !previous.lease || Date.parse(previous.lease.until) <= now;
-          if (restart) {
-            const { launchAccepted: _launchAccepted, ...pending } = previous;
-            tx.set(recordPath(address, previous.workId), checked({ ...pending, updatedAt: stamp }));
-          }
-          return { id: previous.workId, start: restart, queued: false };
+      const same = previous?.inputDigest === candidate.inputDigest;
+      if (same && act.kind === "resume" && (previous.epoch ?? null) === act.holdId) return { id: previous.workId, start: false, queued: false, answer: false };
+      if (same && previous.state === "finished" && kind === "masters") return { id: previous.workId, start: false, queued: false, answer: false };
+      if (same && previous.state === "failed" && act.kind !== "again") return { id: previous.workId, start: false, queued: false, answer: false };
+      if (same && (previous.epoch ?? null) === epoch && (previous.state === "queued" || previous.state === "running")) {
+        const restart = previous.state === "queued"
+          ? previous.launchAccepted === false || now - Date.parse(previous.updatedAt) > RESTART_MS
+          : !previous.lease || Date.parse(previous.lease.until) <= now;
+        if (restart) {
+          const { launchAccepted: _launchAccepted, ...pending } = previous;
+          tx.set(recordPath(address, previous.workId), checked({ ...pending, updatedAt: stamp }));
         }
-        if (act.kind !== "again" || (kind === "masters" ? act.stageId !== "master-spec" : act.stageId !== "package")) return { id: previous.workId, start: false, queued: false };
-        attempt = previous.attempt + 1;
+        return { id: previous.workId, start: restart, queued: false, answer: act.kind === "again" };
       }
+      const attempt = same ? previous.attempt + 1 : 1;
       const id = deliveryWorkId(address.productionId, kind, candidate.inputDigest, attempt, epoch);
       const existing = await readRecord(tx, address, id);
-      if (existing) return { id, start: false, queued: false };
+      if (existing) return { id, start: false, queued: false, answer: act.kind === "again" };
       const value = checked({ schemaVersion: 1, format: "studio-delivery-work-v1", workId: id, productionId: address.productionId, kind,
         startedBy: { kind: act.kind === "state" ? "version" : act.kind, id: actId(act), at: stamp, person: act.person ?? null }, attempt,
         inputDigest: candidate.inputDigest, epoch, state: "queued", lease: null, runner: null, outputs: null, failure: null, queuedAt: stamp, updatedAt: stamp, finishedAt: null });
+      if (same && (previous.epoch ?? null) !== epoch && (previous.state === "queued" || previous.state === "running")) {
+        tx.set(recordPath(address, previous.workId), checked({ ...previous, state: "superseded" }));
+      }
       tx.create(recordPath(address, id), value);
       tx.set(headPath(address), deliveryWorkHeadSchema.parse({ ...head, workIds: [...head.workIds, id], latest: { ...head.latest, [kind]: id } }));
-      return { id, start: true, queued: true };
+      return { id, start: true, queued: true, answer: false };
     });
-    if (result.queued || result.start) queued.push(result.id);
+    if (result.queued || result.start || result.answer) queued.push(result.id);
     if (result.start) {
       const launchAccepted = rt.delivery ? await rt.delivery.jobs.start({ ...address, workId: result.id }) : false;
       await rt.db.transaction(async (tx) => {
