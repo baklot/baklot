@@ -208,16 +208,6 @@ interface Choice {
   readonly selection: Selection | null;
 }
 
-/** What a pin choice points at, as a key: the shot, track, range or point itself, never the choice's label, which a later frame can resolve to a different target. */
-function targetKey(selection: Selection | null): string {
-  if (selection === null) return "none";
-  if (selection.type === "point") return "point";
-  if (selection.type === "moment") return `moment:${selection.start}:${selection.end}`;
-  if (selection.type === "clip") return `clip:${selection.track}:${selection.item}`;
-  if (selection.type === "track") return `track:${selection.track}`;
-  return `join:${selection.index}`;
-}
-
 type CaptionPart = readonly [className: string, text: string];
 
 function clamp(value: number, low: number, high: number): number {
@@ -361,6 +351,8 @@ export function createPlayer(host: HTMLElement, options: PlayerOptions): Player 
   const pinOf = new WeakMap<Element, Pin>();
   const markerOf = new WeakMap<Element, PlayerMarker>();
   const choiceOf = new WeakMap<Element, Selection | null>();
+  /** What each pin choice resolved to when the form was built: the timeline version and the anchor (kind, in and out frames, track and item ids). */
+  const resolvedOf = new WeakMap<Element, string>();
 
   function entryOf(version: number): PlayerTimeline {
     const entry = byVersion.get(version);
@@ -1560,6 +1552,16 @@ export function createPlayer(host: HTMLElement, options: PlayerOptions): Player 
   }
 
   // ---- The note form ----------------------------------------------------------------------------------------------------
+  /**
+   * What a pin choice resolves to right now, as a key: the timeline version shown and the anchor it would pin (kind, in and out frames, track and item
+   * ids). A point is its frame, not a constant. Not pinned has no timeline, so it is the same in every version. A remembered choice is compared with
+   * this and never turned back into an anchor: what is sent is always what the rebuilt, selected choice resolves to at submit.
+   */
+  function resolvedKey(sel: Selection | null): string {
+    if (sel === null) return "none";
+    const a = anchorOf(sel);
+    return [shown, a.kind, a.start, a.start + a.duration, a.track ?? "", a.item ?? ""].join("|");
+  }
   function choices(): Choice[] {
     const r = rangeOf();
     const moment = selection.type === "moment" || selection.type === "join" ? selectionRange(selection) : { start: frame, end: frame + 1 };
@@ -1590,16 +1592,17 @@ export function createPlayer(host: HTMLElement, options: PlayerOptions): Player 
     if (intent !== null) stopPlayback(true);
     if (draft !== undefined && draft.anchor !== null) selectAnchor(draft.anchor);
     const want = draft !== undefined && draft.anchor === null ? "none" : selection.type === "clip" ? "shot" : selection.type === "track" ? "track" : "moment";
-    // A note typed, or a pin chosen, and then collapsed is reopened as it was left: the words stay, and so does the pin choice, as the TARGET it
-    // resolved to when it was made (the shot, track or range itself), never its label. Only Cancel resets it.
+    // A note typed, or a pin chosen, and then collapsed is reopened as it was left: the words stay, and so does the pin choice, as the anchor it
+    // resolved to when the form was built and the timeline version it was resolved in. Only Cancel resets it.
     const left = Array.from(choiceList.querySelectorAll<HTMLInputElement>('input[name="pin"]'));
     const leftChecked = left.find((radio) => radio.checked);
-    const kept = draft === undefined && leftChecked !== undefined && (textarea.value !== textarea.defaultValue || left.some((radio) => radio.checked !== radio.defaultChecked)) ? targetKey(choiceOf.get(leftChecked) ?? null) : null;
+    const kept = draft === undefined && leftChecked !== undefined && (textarea.value !== textarea.defaultValue || left.some((radio) => radio.checked !== radio.defaultChecked)) ? (resolvedOf.get(leftChecked) ?? null) : null;
     const radios: HTMLInputElement[] = [];
     replaceChildren(choiceList, choices().map((choice) => {
       const input = h("input", { type: "radio", name: "pin", value: choice.value });
       input.defaultChecked = choice.value === want;
       choiceOf.set(input, choice.selection);
+      resolvedOf.set(input, resolvedKey(choice.selection));
       radios.push(input);
       return h(
         "label",
@@ -1608,8 +1611,9 @@ export function createPlayer(host: HTMLElement, options: PlayerOptions): Player 
         h("span", { class: "pin-choice-text" }, h("span", { class: "pin-choice-name" }, choice.text), choice.detail !== "" ? [" ", h("span", { class: "pin-choice-detail" }, choice.detail)] : null),
       );
     }));
-    // The choice kept is the rebuilt one that points at the same target; when the frame has moved to another shot, nothing matches and the form opens as it always did.
-    const again = kept === null ? undefined : radios.find((radio) => targetKey(choiceOf.get(radio) ?? null) === kept);
+    // The choice kept is the rebuilt one that resolves to exactly the anchor, in exactly the timeline version, the person chose. Another version, moved
+    // bounds, another frame for a point or an item that is gone match nothing, and the form opens as it always did, on This moment.
+    const again = kept === null ? undefined : radios.find((radio) => resolvedOf.get(radio) === kept);
     if (again !== undefined) again.checked = true;
     // One stop in the Tab order for the choices, as the browser gives native radios and the invite page's roles keep: the
     // chosen one. The arrow keys move between them.
