@@ -179,8 +179,8 @@ export async function completeAgentCandidate(rt: StudioRuntime, address: StudioA
     context: work.context, answerDigest: input.output.answerDigest, preview: { goesOutOfDate }, operationIds: work.operationIds, state: "current", createdAt,
   });
   const headPath = agentCandidateHeadPath(address, work.stageId);
-  const token = await rt.db.transaction((raw) => withStudioConsentClearance(raw, address, createdAt, consentFence, async (clearance) => {
-    const staged = bufferedTransaction(raw); const tx = staged.tx;
+  const token = await rt.db.transaction((raw) => withStudioConsentClearance(raw, address, createdAt, consentFence, async (clearance, cleared) => {
+    const staged = bufferedTransaction(cleared); const tx = staged.tx;
     await assertAgentCompletion(tx, rt, address, input, prepared);
     for (const document of candidate.documents) await verifyPublishedJsonValue(tx, scope, document.content);
     const rawHead = await tx.get<unknown>(headPath);
@@ -199,7 +199,7 @@ export async function completeAgentCandidate(rt: StudioRuntime, address: StudioA
     tx.create(agentCandidatePath(address, candidateId), candidate);
     tx.set(headPath, { schemaVersion: 1, format: STUDIO_AGENT_CANDIDATE_HEAD_FORMAT, candidateId });
     journal.write();
-    writeStudioDecision(raw, address, clearance, () => staged.flush());
+    writeStudioDecision(cleared, address, clearance, staged.flush);
     return journalToken;
   }));
   try { await STUDIO_STAGE_MODULES[work.stageId].candidateRecorded?.(rt, address, { candidateId, expectedEpoch: input.lease.workEpoch ?? null }); }
@@ -515,8 +515,8 @@ export async function acceptStudioAgentCandidate(rt: StudioRuntime, address: Stu
   const consentFence = await candidateDecisionConsent(rt, address, prepared);
   let committed;
   try {
-    committed = await rt.db.transaction((raw) => withStudioConsentClearance(raw, address, new Date((rt.clock ?? Date.now)()).toISOString(), consentFence, async (clearance) => {
-      const staged = bufferedTransaction(raw); const tx = staged.tx;
+    committed = await rt.db.transaction((raw) => withStudioConsentClearance(raw, address, new Date((rt.clock ?? Date.now)()).toISOString(), consentFence, async (clearance, cleared) => {
+      const staged = bufferedTransaction(cleared); const tx = staged.tx;
       await assertCandidateFence(tx, address, state);
       await input.guard?.(tx);
       await assertRevisionNotesResolvedIn(tx, address, state.work);
@@ -535,7 +535,7 @@ export async function acceptStudioAgentCandidate(rt: StudioRuntime, address: Stu
         ...(budget === null ? [] : [{ path: budget.path, value: budget.value, create: true }]),
       ], journal.mutationDocuments());
       journal.write();
-      writeStudioDecision(raw, address, clearance, () => staged.flush());
+      writeStudioDecision(cleared, address, clearance, staged.flush);
       return { revisions: preparedRevisions.map((item) => item.record), token };
     }));
   } catch (error) {

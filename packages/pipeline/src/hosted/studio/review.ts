@@ -52,14 +52,13 @@ import {
  type StudioSubject,
 } from "./contract.ts";
 import { studioArtifactFence } from "./artifact-store.ts";
-import { issueInertStudioConsentClearance, withStudioConsentClearance, writeStudioDecision, type StudioConsentFence } from "./audio/consent-fence.ts";
+import { readStudioConsentIdentity, withInertStudioConsentClearance, withStudioConsentClearance, writeStudioDecision, type StudioConsentFence } from "./audio/consent-fence.ts";
 import { prepareStudioStudyRequest, studioStudyForRejection } from "./study-request.ts";
 import { assertActive, asJson, iso, nowOf, type StudioAddress, type StudioClockOptions, type StudioReader } from "./controller-core.ts";
 import { STUDIO_REVIEW_CHALLENGE_EPOCH_FORMAT, STUDIO_REVIEW_CHALLENGE_FORMAT, STUDIO_REVIEW_CONSUMED_FORMAT, STUDIO_REVIEW_HEAD_FORMAT, STUDIO_REVIEW_VERSION_STATE_FORMAT, isStudioState } from "./kind.ts";
 import { agentCandidateHeadPath, agentCandidatePath } from "./agent-records.ts";
 import { isStudioProductionArchived } from "./production-listing.ts";
 import { prepareStudioActJournal } from "./act-journal-store.ts";
-import { readStudioCommission } from "./commission-store.ts";
 import { assertStudioWorkActive } from "./resume-hold.ts";
 import { effectiveStageDefinition, loadStudioStageRegistry } from "./stage-registry.ts";
 import { readStudioReviewVersion, type StudioReviewHead, type StudioReviewVersionState } from "./review-records.ts";
@@ -632,7 +631,10 @@ export async function recordStudioDecision(db: StateDatabase, address: StudioAdd
   // The clock is read again here: a challenge that expired while the verifier ran writes nothing (L27).
   const at = nowOf(options);
   if (at >= Date.parse(challenge.expiresAt)) refuse("challenge_expired", "the challenge expired");
-  const production = await productionOf(tx, address);
+  const identity = await readStudioConsentIdentity(tx, address);
+  const production = identity.production;
+  if (production === null || !isStudioState(production.state)) throw new StateConflict("studio production not found");
+  if (await isStudioProductionArchived(tx, address)) refuse("not_found", "studio production not found");
   assertActive(production);
   const head = await readHead(tx, address);
   if (head === null) throw new StateConflict("the review head is missing");
@@ -705,7 +707,7 @@ export async function recordStudioDecision(db: StateDatabase, address: StudioAdd
    const reader: StudioReader = Object.freeze({ get: tx.get.bind(tx) });
    writes.push(...await options.prepareWrites(reader, decisions));
   }
-  const commission = await readStudioCommission(tx, address);
+  const commission = identity.commission;
   const scope = { medium: commission?.medium ?? "picture", form: commission?.form ?? null, story: commission?.story ?? null } as const;
   const registry = loadStudioStageRegistry();
   // The take round is decided on Shot review, whose stage record names the escalation as its decision.
@@ -741,10 +743,10 @@ export async function recordStudioDecision(db: StateDatabase, address: StudioAdd
   // audio production's recording lineage). Without one, the medium this transaction read mints the inert clearance: a picture production needs no
   // fence, and an audio production is refused.
   if (decisions.every((decision) => "decision" in decision && decision.decision === "reject")) applyWrites(tx);
-  else if (options.consent === undefined) writeStudioDecision(tx, address, issueInertStudioConsentClearance(tx, address, commission?.medium), () => applyWrites(tx));
+  else if (options.consent === undefined) await withInertStudioConsentClearance(tx, address, identity, async (clearance, cleared) => writeStudioDecision(cleared, address, clearance, applyWrites));
   else {
    const consent = options.consent;
-   await withStudioConsentClearance(tx, address, iso(at), consent, async (clearance) => writeStudioDecision(tx, address, clearance, () => applyWrites(tx)));
+   await withStudioConsentClearance(tx, address, iso(at), consent, async (clearance, cleared) => writeStudioDecision(cleared, address, clearance, applyWrites));
   }
   return decisions;
  });

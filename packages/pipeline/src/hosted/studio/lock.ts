@@ -177,7 +177,7 @@ export async function studioProduceLockCurrent(db: StateDatabase, address: Studi
  * Commits one lock or resolve transition: the fences are the view's revision and head, the artifact and review fence the view
  * was evaluated under, and no action may be outstanding.
  */
-async function commitLock(db: StateDatabase, address: StudioAddress, view: LockableView, fence: StudioCommitFence, run: StudioRunValue, kind: string, payload: Json, options: StudioGateLeaseOptions, guard?: (tx: StateTransaction) => Promise<void>, gate?: (tx: StateTransaction, write: () => void) => Promise<void>): Promise<StudioCommitted> {
+async function commitLock(db: StateDatabase, address: StudioAddress, view: LockableView, fence: StudioCommitFence, run: StudioRunValue, kind: string, payload: Json, options: StudioGateLeaseOptions, guard?: (tx: StateTransaction) => Promise<void>, gate?: (tx: StateTransaction, write: (writer: StateTransaction) => void) => Promise<void>): Promise<StudioCommitted> {
  const revision = view.production.revision;
  return commitStudioTransition(
   db,
@@ -352,8 +352,8 @@ export async function lockStudioProduce(db: StateDatabase, address: StudioAddres
    if (held?.call !== "accept") throw new StateConflict(`the ${input.stageId} acceptance was withdrawn after final checks were accepted`);
   }
  };
- const gate = async (tx: StateTransaction, write: () => void): Promise<void> => {
-  try { await withStudioConsentClearance(tx, address, iso(nowOf(options)), consentFence, async (clearance) => writeStudioDecision(tx, address, clearance, write)); }
+ const gate = async (raw: StateTransaction, write: (writer: StateTransaction) => void): Promise<void> => {
+  try { await withStudioConsentClearance(raw, address, iso(nowOf(options)), consentFence, async (clearance, tx) => writeStudioDecision(tx, address, clearance, write)); }
   catch (error) {
    if (error instanceof StudioConsentHeld) throw new StudioControllerRefused("produce is not locked: a recording has no consent on record", [`recording consent is ${error.reason}`]);
    throw error;
