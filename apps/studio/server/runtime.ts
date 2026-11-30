@@ -35,6 +35,7 @@ import type { StudioStudyRequest } from "../../../packages/pipeline/src/hosted/s
 import { resumeStudioStudyRequest } from "../../../packages/pipeline/src/hosted/studio/study-work.ts";
 import { resumeStudioAnimatic } from "../../../packages/pipeline/src/hosted/studio/animatic-continuation.ts";
 import { resumeStudioTranscriptions } from "../../../packages/pipeline/src/hosted/studio/audio/transcription-work.ts";
+import { resumeStudioDeliveryWork } from "../../../packages/pipeline/src/hosted/studio/delivery/resume.ts";
 import { STUDIO_GENERATE_ACTION_FORMAT, STUDIO_GENERATE_ACTION_KIND } from "../../../packages/pipeline/src/hosted/studio/kind.ts";
 import { publishStudioStartFrame } from "../../../packages/pipeline/src/hosted/studio/provider-asset.ts";
 import { STUDIO_GATE_RELEASE } from "../../../packages/pipeline/src/hosted/studio/release-data.ts";
@@ -860,6 +861,7 @@ export function studioWorkRuntime(deps: StudioServerDeps, studio: StudioRuntime,
   },
   afterWork: (address, actionId, expectedEpoch, scope) => afterStudioAct(studio, address, { kind: "action_finished", actionId }, expectedEpoch, scope),
   deliverJournalAct: (address, token, expectedEpoch) => deliverStudioJournalAct(studio, address, token, expectedEpoch),
+  resumeDelivery: (address, holdId) => resumeStudioDeliveryWork(studio, address, holdId),
   async resumeGates(address, gates, expectedEpoch, untilMs) {
    await resumeStudioInstrumentGates(db, address, gates, {
     isProven: studio.isProven, catalog: studio.catalog, measure: studio.measure, editJudge: studio.editJudge, clock, untilMs,
