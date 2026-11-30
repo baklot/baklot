@@ -48,14 +48,14 @@ test.each([
   const added = await addStudioRecording(w.rt, w.address, w.input);
   const recording = { artifactId: added.artifactId, revision: added.revision, digest: `sha256:${w.input.hex}` };
   const transcript = { schemaVersion: 1 as const, recordingId: "interview", recording, words: [{ text: "Private words", startMs: 0, endMs: 20 }], text: "Private words" };
-  const written = await writeStudioArtifact(w.db, { ...w.address, artifactId: "transcript/interview/1", type: "transcript", baseRevision: null, content: transcript, author: { kind: "system", component: "studio.transcribe" }, origin: "transform", summary: "Transcribed.", inputs: [recording], inputDigest: recording.digest }, { clock: AUDIO_CLOCK });
+  const written = await writeStudioArtifact(w.db, { lineage: { from: "sources", refs: [recording] }, ...w.address, artifactId: "transcript/interview/1", type: "transcript", baseRevision: null, content: transcript, author: { kind: "system", component: "studio.transcribe" }, origin: "transform", summary: "Transcribed.", inputs: [recording], inputDigest: recording.digest }, { clock: AUDIO_CLOCK });
   const script = await readStudioArtifact(w.db, { ...w.address, artifactId: "script" });
   if (script === null || script.content === null || typeof script.content !== "object" || Array.isArray(script.content) || !Array.isArray(script.content["scenes"])) throw new Error("script missing");
   const content = { ...script.content, scenes: script.content["scenes"].map((scene) => {
    if (scene === null || typeof scene !== "object" || Array.isArray(scene)) throw new Error("scene missing");
    return { ...scene, heading: "Private recording-derived heading" };
   }) };
-  const scriptRevision = await writeStudioArtifact(w.db, { ...w.address, artifactId: "script", type: "script", baseRevision: script.pointer.revision, content, author: w.person, origin: "human_edit", summary: SUMMARY, inputs: [{ artifactId: written.artifactId, revision: written.revision, digest: written.digest }], inputDigest: written.digest }, { clock: AUDIO_CLOCK });
+  const scriptRevision = await writeStudioArtifact(w.db, { lineage: { from: "human_input" }, ...w.address, artifactId: "script", type: "script", baseRevision: script.pointer.revision, content, author: w.person, origin: "human_edit", summary: SUMMARY, inputs: [{ artifactId: written.artifactId, revision: written.revision, digest: written.digest }], inputDigest: written.digest }, { clock: AUDIO_CLOCK });
   const options = { hasPasskey: false, timeZone: "UTC", reads: { release: STUDIO_GATE_RELEASE, agentGrants: [] } };
   const call = await readStudioStageCallView(w.rt, w.address, w.person, "shot-plan", options);
   await w.db.transaction(async (tx) => {

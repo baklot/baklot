@@ -200,7 +200,7 @@ test("the stage requests a copy on opening, reuses its job on reload, then serve
     });
     // Fixture writes need the same bounded artifact scope as a request.
     const file = await withArtifactScope({ untilMs: Date.now() + 60_000 }, () => store.put({ ...target, unitId: "fixture", operation: "animatic" }, fixture.versions[0].bytes, "video/mp4"));
-    await writeStudioArtifact(db, { ...target, artifactId: "animatic", type: "animatic", baseRevision: null, content: null, digest: file.digest, author: { kind: "person", accountId: session.accountId }, origin: "human_edit", summary: "Made." });
+    await writeStudioArtifact(db, { lineage: { from: "human_input" }, ...target, artifactId: "animatic", type: "animatic", baseRevision: null, content: null, digest: file.digest, author: { kind: "person", accountId: session.accountId }, origin: "human_edit", summary: "Made." });
     const base = `/api/studio/productions/${productionId}/stages/animatic`;
     const initial = await send(stack, "GET", base, session);
     expect(initial.status).toBe(200);

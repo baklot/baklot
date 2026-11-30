@@ -20,7 +20,7 @@ export async function reelWorld(count: number) {
   const address = seeded.address;
   const document = async (artifactId: string, type: ArtifactType, content: Json) => {
     const previous = await readStudioArtifact(db, { ...address, artifactId });
-    await writeStudioArtifact(db, {
+    await writeStudioArtifact(db, { lineage: { from: "human_input" },
       ...address, artifactId, type, baseRevision: previous?.revision.revision ?? null, content,
       author: { kind: "person", accountId: "f3-owner" }, origin: "human_edit", summary: `Fixture ${artifactId}`,
     }, { clock });
@@ -83,7 +83,7 @@ export async function reelWorld(count: number) {
     const current = await readStudioArtifact(db, { ...address, artifactId });
     await own(fileDigest, mediaType, 4096);
     files.set(fileDigest, { digest: fileDigest, bytes: 4096, mediaType, durationSeconds: 0.5 });
-    await writeStudioArtifact(db, {
+    await writeStudioArtifact(db, { lineage: { from: "no_recording_content" },
       ...address, artifactId, type: "voice-take", baseRevision: current?.revision.revision ?? null, content: null,
       digest: fileDigest, inputDigest: input.digest, inputs: [], author: { kind: "system", component: "fixture" },
       origin: "transform", summary: `Voice ${id}`,

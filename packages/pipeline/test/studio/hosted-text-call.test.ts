@@ -9,6 +9,7 @@ import { hostedActionPath, type Action, type Json, type Lease } from "../../src/
 import { AGENT_WORK_ATTEMPT_LIMIT } from "../../src/hosted/studio/agent-answers.ts";
 import { readStudioArtifact, writeStudioArtifact } from "../../src/hosted/studio/artifact-store.ts";
 import { studioDigest } from "../../src/hosted/studio/contract.ts";
+import { prepareStudioConsentFence } from "../../src/hosted/studio/audio/consent-fence.ts";
 import { studioProduction } from "../../src/hosted/studio/controller-core.ts";
 import { runHostedTextCall, type HostedTextValidation } from "../../src/hosted/studio/hosted-text-call.ts";
 import { STUDIO_AGENT_WORK_ACTION_KIND } from "../../src/hosted/studio/kind.ts";
@@ -72,7 +73,8 @@ async function harness(answers: readonly unknown[]) {
     assertActive: async () => { await assertStudioWorkActive(rt.db, ADDRESS, null); },
     recordOperations: operations,
     readOperation: (operationId) => rt.db.get<ProviderOperation>(hostedOperationPath(ADDRESS.accountId, operationId)),
-    callModel: (request, logicalStepId) => callStudioModel(rt.db, ADDRESS, { lease, expectedRevision }, request, port, {
+    callModel: async (request, logicalStepId) => callStudioModel(rt.db, ADDRESS, { lease, expectedRevision }, request, port, {
+      consent: await prepareStudioConsentFence({ db: rt.db }, ADDRESS, { refs: [], digests: [] }),
       logicalStepId, keys: async () => OPENAI_FAKE_API_KEY, readInput: async () => { throw new Error("unexpected media read"); }, commercial: true, clock, maxClockSkewMs: 1_000, ...(ceilingMicros === undefined ? {} : { ceilingMicros }),
     }),
   });

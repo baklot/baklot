@@ -4,6 +4,7 @@ import { promisify } from "node:util";
 import type { Page } from "playwright";
 import type { ArtifactDigest } from "../../../../packages/core/src/domain.ts";
 import type { ArtifactStore } from "../../../../packages/core/src/ports.ts";
+import { prepareStudioConsentFence } from "../../../../packages/pipeline/src/hosted/studio/audio/consent-fence.ts";
 import { withArtifactScope } from "../../../../packages/core/src/gcs-store.ts";
 import { defaultClassRoutingRecords } from "../../../../packages/core/src/default-class-routing.ts";
 import { OPERATION_CLASSES } from "../../../../packages/core/src/operation-classes.ts";
@@ -356,6 +357,7 @@ async function reviewFixture(stack: LaneStack): Promise<number> {
     schema: { type: "object", properties: { status: { const: "proposed" }, operations: { type: "array" }, expectedEffects: { type: "array" }, confidence: { type: "string" } }, required: ["status", "operations", "expectedEffects", "confidence"], additionalProperties: false }, maxOutputTokens: 256,
   }, studioModelPortOf(vendorFetch), {
     logicalStepId: "provider-proof/model-review",
+    consent: await prepareStudioConsentFence({ db }, address, { refs: [], digests: [] }),
     keys: async (accountId, provider, revision) => provider === "gemini" ? studioVault(stack.local.deps).retrieveForWorker({ accountId }, "gemini", revision) : null,
     async readInput(target, _claim, input) {
       const current = await readStudioArtifact(db, { ...target, artifactId });

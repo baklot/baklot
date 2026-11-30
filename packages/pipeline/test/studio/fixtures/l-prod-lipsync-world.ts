@@ -41,12 +41,12 @@ export async function speakingWorld(): Promise<SpeakingWorld> {
   const { db, release } = await seedWorld({ ownerAccountId: ACCOUNT });
   const cast = await readStudioArtifact(db, { ...ADDRESS, artifactId: "cast" });
   const members = (cast!.content as { members: Json[] }).members;
-  await writeStudioArtifact(db, {
+  await writeStudioArtifact(db, { lineage: { from: "human_input" },
     ...ADDRESS, artifactId: "cast", type: "cast", baseRevision: cast!.pointer.revision, author, origin: "human_edit", summary: "A speaking character.",
     content: { schemaVersion: 1, members: [...members, { role: "character", id: HERO, name: "Hero", visualIdentity: "A woman in a green coat.", voice: { provider: "elevenLabs", voiceId: "hero-voice-1", settings: { use_speaker_boost: true } } }] },
   }, { clock });
   const contract = await readStudioArtifact(db, { ...ADDRESS, artifactId: "shot-contract/SH02" });
-  await writeStudioArtifact(db, {
+  await writeStudioArtifact(db, { lineage: { from: "human_input" },
     ...ADDRESS, artifactId: "shot-contract/SH02", type: "shot-contract", baseRevision: contract!.pointer.revision, author, origin: "human_edit", summary: "SH02 speaks.",
     content: {
       ...(contract!.content as Record<string, Json>),

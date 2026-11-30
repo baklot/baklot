@@ -75,7 +75,7 @@ async function world(): Promise<World> {
   await ensureStudioIndexEntry(db, address.accountId, address.productionId, new Date(now).toISOString());
   await placeStudioProduction(db, address, person, { client: { projectId: "own" }, part: null }, null, { clock });
   for (const doc of f3Documents()) {
-    await writeStudioArtifact(db, { ...address, artifactId: doc.artifactId, type: doc.type, baseRevision: null, content: doc.content, author: person, origin: "human_edit", summary: "Test production" }, { clock });
+    await writeStudioArtifact(db, { lineage: { from: "human_input" }, ...address, artifactId: doc.artifactId, type: doc.type, baseRevision: null, content: doc.content, author: person, origin: "human_edit", summary: "Test production" }, { clock });
   }
   await db.transaction(async (tx) => {
     tx.create(studioChangeSendReadinessPath(address), { format: STUDIO_CHANGE_SEND_READINESS_FORMAT, sourceRevision: "a".repeat(40), verifiedAt: new Date(now).toISOString(), coverage: { changeSends: true, reviewMedia: true }, evidence: { kind: "post_cutover_create", writerDrain: "study-hold-fixture" } });
@@ -426,7 +426,7 @@ describe("study holds", () => {
     const contractId = "shot-contract/SH02";
     const current = await readStudioArtifact(w.db, { ...address, artifactId: contractId });
     const original = f3Documents().find((doc) => doc.artifactId === contractId)!;
-    await writeStudioArtifact(w.db, {
+    await writeStudioArtifact(w.db, { lineage: { from: "human_input" },
       ...address, artifactId: contractId, type: "shot-contract", baseRevision: current!.pointer.revision,
       content: { ...(original.content as Record<string, unknown>), prompt: "The room, the light moving across the floor, slower." },
       author: person, origin: "human_edit", summary: "Change shot 2 prompt",

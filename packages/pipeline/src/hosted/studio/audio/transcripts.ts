@@ -114,7 +114,7 @@ export async function transcribeStudioRecording(rt: StudioRuntime, address: Stud
   const input = studioArtifactInputDigest(await loadStudioBindingState(rt.db, address), transcriptId(file, recordingId));
   if (!input.ok) throw new StateConflict(`transcript inputs unavailable: ${input.reasons.join("; ")}`);
   try {
-   await writeStudioArtifact(rt.db, { ...address, artifactId: transcriptId(file, recordingId), type: "transcript", baseRevision: null, content: value, author: { kind: "system", component: "studio.transcribe" }, origin: "transform", summary: `Transcribed with ${result.outcome.tool.name} ${result.outcome.tool.version}`, inputs: [file], inputDigest: input.digest }, { ...(rt.clock === undefined ? {} : { clock: rt.clock }), expectedEpoch: epoch, guard: assertCurrent });
+   await writeStudioArtifact(rt.db, { ...address, artifactId: transcriptId(file, recordingId), type: "transcript", baseRevision: null, content: value, author: { kind: "system", component: "studio.transcribe" }, origin: "transform", summary: `Transcribed with ${result.outcome.tool.name} ${result.outcome.tool.version}`, lineage: { from: "sources", refs: [file] }, inputs: [file], inputDigest: input.digest }, { ...(rt.clock === undefined ? {} : { clock: rt.clock }), expectedEpoch: epoch, guard: assertCurrent });
   } catch (error) {
    if (!(error instanceof StudioArtifactConflict)) throw error;
    const visible = (await readStudioTranscripts(rt.db, address, rt.clock)).find((item) => item.recordingId === recordingId);

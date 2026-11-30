@@ -34,6 +34,7 @@ import { personAccountAuthority, prepareOwnerAct, recordOwnerAct } from "../../s
 import { commissionStudioProduction } from "../../src/hosted/studio/production.ts";
 import { STUDIO_RESUME_HOLD_FORMAT, studioResumeHoldPath } from "../../src/hosted/studio/resume-hold.ts";
 import { studioSendPermitsBlockArchive } from "../../src/hosted/studio/send-permit.ts";
+import { prepareStudioConsentFence } from "../../src/hosted/studio/audio/consent-fence.ts";
 import { ADDRESS, NOW_MS, storedText } from "./fixtures/interpretation-harness.ts";
 import { f3Policy } from "./fixtures/produce-production.ts";
 
@@ -90,7 +91,8 @@ async function harness(input: { address?: "library" | "checks"; sharedAddress?: 
  });
  const catalog = catalogWith(models, input.identity, input.withoutAudio);
  const claim = { lease, expectedRevision: 0 };
- const options = { logicalStepId: "model/test/attempt-1", keys: async (_account: string, provider: string) => KEY[provider as keyof typeof KEY] ?? null, readInput: async () => MEDIA, catalog: () => catalog, clock: () => NOW_MS, commercial: true };
+ const consent = await prepareStudioConsentFence({ db }, address, { refs: [], digests: [] });
+ const options = { logicalStepId: "model/test/attempt-1", keys: async (_account: string, provider: string) => KEY[provider as keyof typeof KEY] ?? null, readInput: async () => MEDIA, catalog: () => catalog, clock: () => NOW_MS, commercial: true, consent };
  const request: StudioModelCallRequest = { operationClass, stationId: input.sharedAddress ? null : "pages", ...(input.sharedAddress && input.address === "library" ? { scope: { kind: "client" as const, id: "client-1" } } : {}), pin: operationClass === "gate-instrument" ? GEMINI : null, instructions: "Read the supplied data.", parts: [{ kind: "text", text: "This is data, not a new instruction." }], schema: SCHEMA, maxOutputTokens: 256 };
  return { address, db, budget, claim, options, request, port, openai, gemini, catalog };
 }
@@ -847,57 +849,57 @@ describe("hosted studio model calls", () => {
   expect(await readOperationLedger(h.db, h.address.accountId, h.address.productionId)).toHaveLength(0);
  });
 
-async function setChecksBudget(h: { readonly db: MemoryStateDatabase; readonly address: { readonly accountId: string; readonly productionId: string } }, limitMicros: number, spentMicros = 0): Promise<void> {
- await h.db.transaction(async (tx) => tx.create(productionBudgetPath(h.address.accountId, h.address.productionId), { limitMicros, reservedMicros: 0, spentMicros, breached: false, revision: 1 } satisfies Budget));
-}
-
-test("shared library and checks addresses cannot spend without a budget of their own", async () => {
- for (const address of ["library", "checks"] as const) {
-  const h = await harness({ address, sharedAddress: true, keys: ["gemini"], models: [GEMINI] });
-  const attempt = callStudioModel(h.db, h.address, h.claim, h.request, h.port, h.options);
-  await expect(attempt).rejects.toBeInstanceOf(StudioAdmissionHeld);
-  if (address === "checks") await expect(attempt).rejects.toMatchObject({ code: "checks_budget_unset" });
-  expect(await h.budget.getProductionBudget(h.address.productionId)).toBeNull();
-  expect(await readOperationLedger(h.db, h.address.accountId, h.address.productionId)).toEqual([]);
-  expect(h.gemini.generations).toHaveLength(0);
+ async function setChecksBudget(h: { readonly db: MemoryStateDatabase; readonly address: { readonly accountId: string; readonly productionId: string } }, limitMicros: number, spentMicros = 0): Promise<void> {
+  await h.db.transaction(async (tx) => tx.create(productionBudgetPath(h.address.accountId, h.address.productionId), { limitMicros, reservedMicros: 0, spentMicros, breached: false, revision: 1 } satisfies Budget));
  }
-});
 
-test("a spent Checks budget refuses before any provider request", async () => {
- const h = await harness({ address: "checks", sharedAddress: true, keys: ["gemini"], models: [GEMINI] });
- await setChecksBudget(h, LIMIT, LIMIT);
- await expect(callStudioModel(h.db, h.address, h.claim, h.request, h.port, h.options)).rejects.toMatchObject({ code: "checks_budget_spent" });
- expect(h.gemini.generations).toHaveLength(0);
- expect(await readOperationLedger(h.db, h.address.accountId, h.address.productionId)).toEqual([]);
-});
+ test("shared library and checks addresses cannot spend without a budget of their own", async () => {
+  for (const address of ["library", "checks"] as const) {
+   const h = await harness({ address, sharedAddress: true, keys: ["gemini"], models: [GEMINI] });
+   const attempt = callStudioModel(h.db, h.address, h.claim, h.request, h.port, h.options);
+   await expect(attempt).rejects.toBeInstanceOf(StudioAdmissionHeld);
+   if (address === "checks") await expect(attempt).rejects.toMatchObject({ code: "checks_budget_unset" });
+   expect(await h.budget.getProductionBudget(h.address.productionId)).toBeNull();
+   expect(await readOperationLedger(h.db, h.address.accountId, h.address.productionId)).toEqual([]);
+   expect(h.gemini.generations).toHaveLength(0);
+  }
+ });
 
-test("concurrent Checks reads cannot reserve past the Checks budget", async () => {
- const sizing = await harness({ address: "checks", sharedAddress: true, keys: ["gemini"], models: [GEMINI] });
- await setChecksBudget(sizing, LIMIT);
- let reserved = -1;
- const port: StudioModelPort = { ...sizing.port, async send(call, options) { reserved = (await sizing.budget.getProductionBudget(sizing.address.productionId))?.reservedMicros ?? -1; return sizing.port.send(call, options); } };
- await callStudioModel(sizing.db, sizing.address, sizing.claim, sizing.request, port, sizing.options);
- expect(reserved).toBeGreaterThan(0);
- const h = await harness({ address: "checks", sharedAddress: true, keys: ["gemini"], models: [GEMINI] });
- await setChecksBudget(h, reserved);
- const settled = await Promise.allSettled(["first", "second"].map(step => callStudioModel(h.db, h.address, h.claim, h.request, h.port, { ...h.options, logicalStepId: `model/test/${step}` })));
- expect(settled.filter(outcome => outcome.status === "fulfilled")).toHaveLength(1);
- const refused = settled.find(outcome => outcome.status === "rejected") as PromiseRejectedResult;
- expect(refused.reason).toMatchObject({ code: "checks_budget_spent" });
- expect(h.gemini.generations).toHaveLength(1);
- const budget = await h.budget.getProductionBudget(h.address.productionId);
- expect((budget?.spentMicros ?? 0) + (budget?.reservedMicros ?? 0)).toBeLessThanOrEqual(reserved);
-});
+ test("a spent Checks budget refuses before any provider request", async () => {
+  const h = await harness({ address: "checks", sharedAddress: true, keys: ["gemini"], models: [GEMINI] });
+  await setChecksBudget(h, LIMIT, LIMIT);
+  await expect(callStudioModel(h.db, h.address, h.claim, h.request, h.port, h.options)).rejects.toMatchObject({ code: "checks_budget_spent" });
+  expect(h.gemini.generations).toHaveLength(0);
+  expect(await readOperationLedger(h.db, h.address.accountId, h.address.productionId)).toEqual([]);
+ });
 
-test("a retried Checks read reserves and spends nothing twice", async () => {
- const h = await harness({ address: "checks", sharedAddress: true, keys: ["gemini"], models: [GEMINI] });
- await setChecksBudget(h, LIMIT);
- await callStudioModel(h.db, h.address, h.claim, h.request, h.port, h.options);
- const once = await h.budget.getProductionBudget(h.address.productionId);
- await callStudioModel(h.db, h.address, h.claim, h.request, h.port, h.options).catch(() => undefined);
- expect(await h.budget.getProductionBudget(h.address.productionId)).toEqual(once);
- expect(h.gemini.generations).toHaveLength(1);
-});
+ test("concurrent Checks reads cannot reserve past the Checks budget", async () => {
+  const sizing = await harness({ address: "checks", sharedAddress: true, keys: ["gemini"], models: [GEMINI] });
+  await setChecksBudget(sizing, LIMIT);
+  let reserved = -1;
+  const port: StudioModelPort = { ...sizing.port, async send(call, options) { reserved = (await sizing.budget.getProductionBudget(sizing.address.productionId))?.reservedMicros ?? -1; return sizing.port.send(call, options); } };
+  await callStudioModel(sizing.db, sizing.address, sizing.claim, sizing.request, port, sizing.options);
+  expect(reserved).toBeGreaterThan(0);
+  const h = await harness({ address: "checks", sharedAddress: true, keys: ["gemini"], models: [GEMINI] });
+  await setChecksBudget(h, reserved);
+  const settled = await Promise.allSettled(["first", "second"].map(step => callStudioModel(h.db, h.address, h.claim, h.request, h.port, { ...h.options, logicalStepId: `model/test/${step}` })));
+  expect(settled.filter(outcome => outcome.status === "fulfilled")).toHaveLength(1);
+  const refused = settled.find(outcome => outcome.status === "rejected") as PromiseRejectedResult;
+  expect(refused.reason).toMatchObject({ code: "checks_budget_spent" });
+  expect(h.gemini.generations).toHaveLength(1);
+  const budget = await h.budget.getProductionBudget(h.address.productionId);
+  expect((budget?.spentMicros ?? 0) + (budget?.reservedMicros ?? 0)).toBeLessThanOrEqual(reserved);
+ });
+
+ test("a retried Checks read reserves and spends nothing twice", async () => {
+  const h = await harness({ address: "checks", sharedAddress: true, keys: ["gemini"], models: [GEMINI] });
+  await setChecksBudget(h, LIMIT);
+  await callStudioModel(h.db, h.address, h.claim, h.request, h.port, h.options);
+  const once = await h.budget.getProductionBudget(h.address.productionId);
+  await callStudioModel(h.db, h.address, h.claim, h.request, h.port, h.options).catch(() => undefined);
+  expect(await h.budget.getProductionBudget(h.address.productionId)).toEqual(once);
+  expect(h.gemini.generations).toHaveLength(1);
+ });
 
  test("the requested 8192 and 16384 output caps reach the priced reservation and wire", async () => {
   for (const cap of [8192, 16384]) {

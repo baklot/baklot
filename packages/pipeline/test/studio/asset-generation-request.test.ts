@@ -155,7 +155,7 @@ describe("durable asset generation requests", () => {
  test("the server fences the real cast pointer, content and create-versus-revise target", async () => {
   const db = await world();
   const cast: Json = { schemaVersion: 1, members: [{ role: "character", id: "host", name: "Host", visualIdentity: "A blue coat." }] };
-  await writeStudioLayerArtifacts(db, ACCOUNT, [{ layer: LAYER, artifactId: "cast", type: "cast", baseRevision: null, content: cast, author: OWNER, origin: "human_edit", summary: "Create cast" }], { clock: () => NOW });
+  await writeStudioLayerArtifacts(db, ACCOUNT, [{ lineage: { from: "human_input" }, layer: LAYER, artifactId: "cast", type: "cast", baseRevision: null, content: cast, author: OWNER, origin: "human_edit", summary: "Create cast" }], { clock: () => NOW });
   const base = await readStudioLayerArtifact(db, ACCOUNT, LAYER, "cast");
   if (!base) throw new Error("missing cast");
   const request = { ...input(), mode: "revise" as const, expectedBase: { revision: base.pointer.revision, digest: base.pointer.digest }, baseContent: base.content };
@@ -200,7 +200,7 @@ describe("durable asset generation requests", () => {
   const db = await world();
   const created = await issue(db, input());
   const cast: Json = { schemaVersion: 1, members: [{ role: "character", id: "other", name: "Other", visualIdentity: "A red coat." }] };
-  const write = { layer: LAYER, artifactId: "cast", type: "cast", baseRevision: null, content: cast, author: OWNER, origin: "human_edit", summary: "Create cast" } as const;
+  const write = { lineage: { from: "human_input" }, layer: LAYER, artifactId: "cast", type: "cast", baseRevision: null, content: cast, author: OWNER, origin: "human_edit", summary: "Create cast" } as const;
   await expect(writeStudioLayerArtifacts(db, ACCOUNT, [write], { clock: () => NOW })).rejects.toThrow("an asset generation is using this document");
   expect(await readStudioLayerArtifact(db, ACCOUNT, LAYER, "cast")).toBeNull();
   expect(await db.transaction((tx) => assertStudioAssetGenerationRequestCurrent(tx, ACCOUNT, created.request.requestId))).toEqual(created.request);
@@ -213,7 +213,7 @@ describe("durable asset generation requests", () => {
  test("issuing a request and writing the same document cannot both commit", async () => {
   const db = await world();
   const cast: Json = { schemaVersion: 1, members: [{ role: "character", id: "other", name: "Other", visualIdentity: "A red coat." }] };
-  const write = { layer: LAYER, artifactId: "cast", type: "cast", baseRevision: null, content: cast, author: OWNER, origin: "human_edit", summary: "Create cast" } as const;
+  const write = { lineage: { from: "human_input" }, layer: LAYER, artifactId: "cast", type: "cast", baseRevision: null, content: cast, author: OWNER, origin: "human_edit", summary: "Create cast" } as const;
   const [issued, written] = await Promise.allSettled([issue(db, input()), writeStudioLayerArtifacts(db, ACCOUNT, [write], { clock: () => NOW })]);
   expect([issued, written].filter((result) => result.status === "fulfilled")).toHaveLength(1);
   const slot = await db.get(studioAssetGenerationSlotPath(ACCOUNT, LAYER, "cast"));

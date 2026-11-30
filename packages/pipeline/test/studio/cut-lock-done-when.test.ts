@@ -104,7 +104,7 @@ async function writeMaster(db: StateDatabase, address: StudioAddress, inputDiges
   const current = await readStudioArtifact(db, { ...address, artifactId: MASTER_ID });
   await writeStudioArtifact(
     db,
-    { ...address, artifactId: MASTER_ID, type: "master", baseRevision: current?.revision.revision ?? null, content: null, digest, author: SYSTEM, origin: "transform", inputs: [], inputDigest, summary: "The 16:9 master from the cut" },
+    { lineage: { from: "no_recording_content" }, ...address, artifactId: MASTER_ID, type: "master", baseRevision: current?.revision.revision ?? null, content: null, digest, author: SYSTEM, origin: "transform", inputs: [], inputDigest, summary: "The 16:9 master from the cut" },
     { clock },
   );
 }

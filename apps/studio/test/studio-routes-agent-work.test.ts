@@ -648,7 +648,7 @@ describe("Make again (L-AGENTS 3.4 item 4, addenda 81 and 84)", () => {
     const address = { accountId: w.owner.accountId, productionId };
     const held = await heldWork(w, address, await readOfCurrentScript(w, address));
     const script = await readStudioArtifact(w.rt.db, { ...address, artifactId: "script" });
-    await writeStudioArtifact(w.rt.db, { ...address, artifactId: "script", type: "script", baseRevision: script!.pointer.revision, content: script!.content, author: { kind: "person", accountId: address.accountId }, origin: "human_edit", summary: "Replace the script" });
+    await writeStudioArtifact(w.rt.db, { lineage: { from: "human_input" }, ...address, artifactId: "script", type: "script", baseRevision: script!.pointer.revision, content: script!.content, author: { kind: "person", accountId: address.accountId }, origin: "human_edit", summary: "Replace the script" });
     const again = await send(w.stack, "POST", againPath(productionId, PAGES), { ...w.owner, json: { viewDigest: await viewDigestOf(w, w.owner, productionId) } });
     expect([again.status, jsonOf(again)]).toEqual([200, { workId: null, line: "The version this read was for is no longer current, so the read was closed." }]);
     expect((await readAgentWork(w.rt.db, address, held.workId))?.state).toBe("superseded");

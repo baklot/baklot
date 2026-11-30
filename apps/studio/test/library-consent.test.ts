@@ -87,18 +87,18 @@ async function addDerivedItems(w: AudioFixture, added: StudioRecordingAdded): Pr
  const recordingRef = { artifactId: added.artifactId, revision: added.revision, digest: recording.revision.digest };
  const scriptRef = { artifactId: "script", revision: script.revision.revision, digest: script.revision.digest };
  const derived = await w.store.put({ ...w.address, unitId: "audio", operation: "library-derived" }, DERIVED_BYTES, "audio/wav");
- await writeStudioArtifact(w.db, {
+ await writeStudioArtifact(w.db, { lineage: { from: "human_input" },
   ...w.address, artifactId: `scratch-narration/${STUDIO_STARTER.beatId}`, type: "scratch-narration", baseRevision: null,
   content: null, digest: derived.digest, author: w.person, origin: "human_edit", summary: DERIVED_CAPTION,
   inputs: [scriptRef, recordingRef],
  }, { clock: AUDIO_CLOCK });
  // This separate revision shares the recording digest without explicitly citing it.
- await writeStudioArtifact(w.db, {
+ await writeStudioArtifact(w.db, { lineage: { from: "human_input" },
   ...w.address, artifactId: "animatic", type: "animatic", baseRevision: null,
   content: null, digest: recording.revision.digest, author: w.person, origin: "human_edit", summary: COPY_CAPTION, inputs: [],
  }, { clock: AUDIO_CLOCK });
  const synthetic = await w.store.put({ ...w.address, unitId: "audio", operation: "library-independent" }, SYNTHETIC_BYTES, "audio/wav");
- await writeStudioArtifact(w.db, {
+ await writeStudioArtifact(w.db, { lineage: { from: "human_input" },
   ...w.address, artifactId: "temp-score", type: "temp-score", baseRevision: null,
   content: null, digest: synthetic.digest, author: w.person, origin: "human_edit", summary: SYNTHETIC_CAPTION, inputs: [],
  }, { clock: AUDIO_CLOCK });
@@ -207,7 +207,7 @@ test("owner Library holds an indexed legacy recording with no consent record", a
   const owner = await signIn(deps, w.address.accountId);
   const artifactId = `recording/${w.input.recordingId}/1`;
   const stored = await w.store.put({ ...w.address, unitId: "audio", operation: "legacy-library-recording" }, AUDIO_BYTES, "audio/wav");
-  await writeStudioArtifact(w.db, {
+  await writeStudioArtifact(w.db, { lineage: { from: "recording_intake" },
    ...w.address, artifactId, type: "recording", baseRevision: null, content: null, digest: stored.digest,
    author: w.person, origin: "human_edit", summary: "Legacy recording without consent", inputs: [],
   }, { clock: AUDIO_CLOCK });

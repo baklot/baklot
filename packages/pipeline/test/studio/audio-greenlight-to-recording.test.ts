@@ -113,7 +113,7 @@ describe("sound intent through recording with a worker-rendered seeded rough", (
         const state = await loadStudioBindingState(w.db, w.address, release);
         const binding = studioArtifactInputDigest(state, id);
         if (!binding.ok) throw new Error(binding.reasons.join("; "));
-        await writeStudioArtifact(w.db, {
+        await writeStudioArtifact(w.db, { lineage: { from: "sources", refs: [{ artifactId: "production-plan", revision: compiled.pointer.revision, digest: compiled.pointer.digest }] },
           ...w.address, artifactId: id, type, baseRevision: null, content: null, digest: media.digest,
           author: { kind: "system", component: "audio-proof-fixture" }, origin: "transform", summary: "Seeded local audio", inputs: [{ artifactId: "production-plan", revision: compiled.pointer.revision, digest: compiled.pointer.digest }], inputDigest: binding.digest
         }, { clock: AUDIO_CLOCK });
@@ -188,7 +188,7 @@ describe("sound intent through recording with a worker-rendered seeded rough", (
       const cut = studioAudioFirstCut([{ recordingId: "R01", order: 1, file, frames: 60 }], new Map(), 30);
       if (!cut) throw new Error("audio cut missing");
       for (const [artifactId, content] of [["timeline", cut.timeline], ["sound-edit", cut.soundEdit]] as const) {
-        await writeStudioArtifact(w.db, {
+        await writeStudioArtifact(w.db, { lineage: { from: "human_input" },
           ...w.address, artifactId, type: artifactId, baseRevision: null,
           content: content as unknown as Json, author: w.person, origin: "human_edit", summary: `Fixture ${artifactId}`
         }, { clock: AUDIO_CLOCK });
