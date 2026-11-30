@@ -52,6 +52,34 @@ export async function clearStudioOpenWork(db: StateDatabase, address: StudioAddr
   if (OPEN_STATES[operation.state]) return false;
  }
  return db.transaction(async (tx) => {
+  const release = await prepareStudioOpenWorkRelease(tx, address, { epoch: workFence.epoch, observedRevision: before.revision, terminal });
+  if (release === null) return false;
+  release();
+  return true;
+ });
+}
+
+/** What keeps a production in discovery, and how its entry is removed: the reads of `clearStudioOpenWork`, as one step of a caller's transaction. */
+export interface StudioOpenWorkReleaseOptions {
+ /** The work epoch the production must be active under, unless `requireActive` is false. */
+ readonly epoch: string | null;
+ /** Refuse when the entry moved since the caller read it. Absent: any entry is the one. */
+ readonly observedRevision?: number;
+ /** The caller found the production completed or cancelled: refuse when it is not. */
+ readonly terminal?: boolean;
+ /** Archive cancels the notices in the same transaction, so they no longer keep the entry. */
+ readonly ignoreNotices?: boolean;
+ /** False inside Archive's own transaction, which holds the fence itself. */
+ readonly requireActive?: boolean;
+}
+
+/**
+ * Reads, in the caller's transaction, everything that still keeps the production in discovery, and returns the write that removes
+ * its entry, or null when something does (or the entry is not there). Every read comes before the caller's first write.
+ */
+export async function prepareStudioOpenWorkRelease(tx: StateTransaction, address: StudioAddress, options: StudioOpenWorkReleaseOptions): Promise<(() => void) | null> {
+ const key = workKey(address);
+ const productionPath = hostedProductionPath(address.accountId, address.productionId);
   const [stored, currentProduction, obligations, journal, fence, hold, agentIndex, accountOpen, animaticWork, transcriptions, pendingNotices] = await Promise.all([
    tx.get<StudioOpenWorkIndex>(INDEX_PATH), tx.get<Production>(productionPath), readStudioAfterWork(tx, address),
    readStudioActJournal(tx, address), readStudioWorkFence(tx, address), readStudioResumeHold(tx, address),
@@ -61,22 +89,23 @@ export async function clearStudioOpenWork(db: StateDatabase, address: StudioAddr
   const rendererWait = currentProduction && !terminalProduction(currentProduction) ? await readStudioRendererWait(tx, address) : [];
   const index = checkedIndex(stored);
   const current = index.entries[key];
-  if (fence.state !== "active" || fence.epoch !== workFence.epoch || current === undefined || current.revision !== before.revision) return false;
-  if (!currentProduction || (terminal && currentProduction.status !== "completed" && currentProduction.status !== "cancelled")) return false;
-  if (obligations && Object.keys(obligations.obligations).length > 0) return false;
- if (journal && Object.keys(journal.entries).length > 0) return false;
+  if (options.requireActive !== false && (fence.state !== "active" || fence.epoch !== options.epoch)) return null;
+  if (current === undefined || (options.observedRevision !== undefined && current.revision !== options.observedRevision)) return null;
+  if (!currentProduction || (options.terminal === true && currentProduction.status !== "completed" && currentProduction.status !== "cancelled")) return null;
+  if (obligations && Object.keys(obligations.obligations).length > 0) return null;
+ if (journal && Object.keys(journal.entries).length > 0) return null;
  // A person owed the "review is open" mail keeps the production in discovery until the mail is sent, skipped or refused for good.
- if (pendingNotices) return false;
+ if (pendingNotices && options.ignoreNotices !== true) return null;
   // An animatic render in flight belongs to the sweep: the deployed job that renders it cannot tell the studio it has finished.
-  if (animaticWork !== null) return false;
-  if (!terminalProduction(currentProduction) && transcriptions !== null && Object.values(transcriptions.jobs).some((job) => job.state !== "done")) return false;
-  if (hold?.state === "released" && hold.wake === "pending") return false;
-  if (!terminalProduction(currentProduction) && rendererWait.length > 0) return false;
+  if (animaticWork !== null) return null;
+  if (!terminalProduction(currentProduction) && transcriptions !== null && Object.values(transcriptions.jobs).some((job) => job.state !== "done")) return null;
+  if (hold?.state === "released" && hold.wake === "pending") return null;
+  if (!terminalProduction(currentProduction) && rendererWait.length > 0) return null;
   const studyRequests = await readStudioStudyRequests(tx, address);
   // Discovery keeps a production with an active study request only until that request has been idle for the whole bound. A
   // parked request is read by the next Resume, and the next owner act or Resume writes the entry again.
   const parked = (current.idlePasses ?? 0) >= STUDIO_OPEN_WORK_IDLE_PASSES;
-  if (!terminalProduction(currentProduction) && !parked && studyRequests.some((item) => item.state === "active")) return false;
+  if (!terminalProduction(currentProduction) && !parked && studyRequests.some((item) => item.state === "active")) return null;
   // Queue pins and the account index are read in the same transaction as the clear.
   // A runner or a launch ticket does not own the work: it can disappear before claiming.
   const accountIds = accountOpen.items.filter((item) => item.productionId === address.productionId).map((item) => item.workId);
@@ -87,16 +116,16 @@ export async function clearStudioOpenWork(db: StateDatabase, address: StudioAddr
    const entry = agentIndex.open.find((item) => item.workId === workIds[i]);
    if (!record || !entry || record.stageId !== entry.stageId || record.kind !== entry.kind
     || record.executor !== entry.executor || record.state !== entry.state
-    || record.state === "queued" || record.state === "running" || accountIds.includes(workIds[i]!)) return false;
+    || record.state === "queued" || record.state === "running" || accountIds.includes(workIds[i]!)) return null;
   }
   const entries = { ...index.entries };
   delete entries[key];
-  if (Object.keys(entries).length === 0) tx.delete(INDEX_PATH);
-  else tx.set(INDEX_PATH, { format: "studio-open-work-v1", entries } satisfies StudioOpenWorkIndex);
-  tx.delete(memberPath(key, "entries"));
-  return true;
- });
-}
+  return () => {
+   if (Object.keys(entries).length === 0) tx.delete(INDEX_PATH);
+   else tx.set(INDEX_PATH, { format: "studio-open-work-v1", entries } satisfies StudioOpenWorkIndex);
+   tx.delete(memberPath(key, "entries"));
+  };
+ }
 
 export type StudioWorkStep = "sent" | "polled" | "finished" | "held" | "nothing";
 export type StudioRefreshChecksPort = (db: StateDatabase, address: StudioAddress) => Promise<void>;
@@ -119,8 +148,8 @@ export interface StudioWorkRuntime {
  stepGeneration(address: StudioAddress, actionId: string, untilMs: number, expectedEpoch?: string | null): Promise<StudioWorkStep>;
  afterWork(address: StudioAddress, actionId: string, expectedEpoch: string | null, scope?: StudioReplayScope): Promise<"delivered" | "stopped" | "held">;
  deliverJournalAct?(address: StudioAddress, token: StudioActToken, expectedEpoch: string | null): Promise<"delivered" | "stopped" | "held" | "waiting">;
- /** Sends the "review is open" mail still owed for the production, from its notice records. Absent in a process with no mail to send. */
- deliverReviewNotices?(address: StudioAddress, expectedEpoch: string | null): Promise<void>;
+ /** Sends the "review is open" mail still owed for the production, from its notice records, under the pass's epoch and before `untilMs`. Absent in a process with no mail to send: the notices stay owed. */
+ deliverReviewNotices?(address: StudioAddress, expectedEpoch: string | null, untilMs: number): Promise<void>;
  resumeGates?(address: StudioAddress, gates: readonly StudioResumeGate[], expectedEpoch: string | null, untilMs: number): Promise<void>;
  dispatchAgentWork?(address: StudioAddress, expectedEpoch: string | null): Promise<{ readonly ok: true } | { readonly ok: false; readonly error: unknown; readonly deferred?: true }>;
  retireAgentReads?(address: StudioAddress, expectedEpoch: string | null, after?: string): Promise<{ readonly retired: number; readonly nextCursor: string | null }>;
@@ -1026,10 +1055,11 @@ async function recoverJournal(rt: StudioWorkRuntime, address: StudioAddress, unt
 }
 
 /** Sends the "review is open" mail a crash or a refusal left unsent. The record names what is owed; nothing is scanned for it. */
-async function recoverReviewNotices(rt: StudioWorkRuntime, address: StudioAddress, epoch: string | null): Promise<void> {
+async function recoverReviewNotices(rt: StudioWorkRuntime, address: StudioAddress, untilMs: number, epoch: string | null): Promise<void> {
  if (!rt.deliverReviewNotices || !await hasPendingReviewNotices(rt.db, address)) return;
+ if (rt.clock() >= untilMs) return;
  await assertStudioWorkActive(rt.db, address, epoch);
- await rt.deliverReviewNotices(address, epoch);
+ await rt.deliverReviewNotices(address, epoch, untilMs);
 }
 
 const WAKE_LAUNCH_RETRY_MS = 60_000;
@@ -1215,9 +1245,11 @@ async function workProduction(rt: StudioWorkRuntime, address: StudioAddress, unt
  catch (error) { if (reportFailure(error)) return; }
  try {
   await recoverJournal(rt, address, untilMs, epoch);
-  await recoverReviewNotices(rt, address, epoch);
   await recoverAfterWork(rt, address, untilMs, epoch);
  } catch (error) { if (reportFailure(error)) return; }
+ // The owed review mail has its own step: a failure in the journal or after-work cannot defer it, nor can it defer them.
+ try { await recoverReviewNotices(rt, address, untilMs, epoch); }
+ catch (error) { if (reportFailure(error)) return; }
  try {
   await assertStudioWorkActive(rt.db, address, epoch);
   const production = await rt.db.get<Production>(hostedProductionPath(address.accountId, address.productionId));

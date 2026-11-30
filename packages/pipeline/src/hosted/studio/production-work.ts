@@ -44,7 +44,7 @@ import { readStudioRequestedUnits, readStudioTakeAsks, studioAudioReviseUnits, s
 import { makeStudioTransformTake, type StudioEscalationTransform } from "./production-transforms.ts";
 import { STUDIO_GATE_RELEASE } from "./release-data.ts";
 import { readStudioWorkFence, StudioWorkStopped } from "./resume-hold.ts";
-import { openStudioRound, roundCurrentOf, StudioRoundRefused } from "./rounds.ts";
+import { isStaleRoundRead, openStudioRound, roundReadOf, StudioRoundRefused } from "./rounds.ts";
 import { studioCurrentVersion, type StudioReviewState } from "./review.ts";
 import { loadStageBindingSource, readStageCalls, stageBindingFrom } from "./stage-calls.ts";
 import { effectiveStageDefinition, loadStudioStageRegistry } from "./stage-registry.ts";
@@ -526,11 +526,11 @@ async function stepRounds(ctx: Context, read: StudioProductionRead): Promise<boo
   if (!await inputsAccepted(ctx, read, "sources")) return false;
   const round = studioStillRoundStage(ready);
   try {
-    await openStudioRound(ctx.rt, ctx.address, round, { replaces: roundCurrentOf(read.view.review, round) });
+    await openStudioRound(ctx.rt, ctx.address, round, { from: roundReadOf(read.view.review) });
   } catch (error) {
     // The round moved or was decided since this read. The pass ends with nothing opened or held: the steps after this one would
     // act on the same stale read, and the next pass decides again from a fresh one.
-    if (error instanceof StudioRoundRefused && error.code === "view_changed") return "stale";
+    if (isStaleRoundRead(error)) return "stale";
     if (error instanceof StudioRoundRefused || error instanceof StudioControllerRefused) {
       hold(ctx, "sources", "not_started", error.message);
       return false;
@@ -572,9 +572,9 @@ async function stepTakeRound(ctx: Context, read: StudioProductionRead): Promise<
   if (!await inputsAccepted(ctx, read, "shot-review")) return false;
   const round = studioTakeRoundStage(ready);
   try {
-    await openStudioRound(ctx.rt, ctx.address, round, { replaces: roundCurrentOf(read.view.review, round) });
+    await openStudioRound(ctx.rt, ctx.address, round, { from: roundReadOf(read.view.review) });
   } catch (error) {
-    if (error instanceof StudioRoundRefused && error.code === "view_changed") return "stale";
+    if (isStaleRoundRead(error)) return "stale";
     if (error instanceof StudioRoundRefused || error instanceof StudioControllerRefused) {
       hold(ctx, "shot-review", "not_started", error.message);
       return false;

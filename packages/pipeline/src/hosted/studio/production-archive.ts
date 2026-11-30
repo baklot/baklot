@@ -1,3 +1,4 @@
+import { prepareCancelReviewNotices } from "./review-notice-record.ts";
 import { randomBytes, randomUUID } from "node:crypto";
 import { validateBrief } from "../../../../core/src/studio/documents/brief.ts";
 import { productionBudgetPath, type Budget } from "../budget-state.ts";
@@ -375,6 +376,11 @@ async function holdStudioProduction(rt: StudioRuntime, address: StudioAddress, p
       } catch (error) {
         if (!(error instanceof StateConflict) && !(error instanceof StateValueIntegrityError)) throw error;
       }
+      // Nobody is asked to review an archived production: its unsent "review is open" mail is cancelled here, and with it the
+      // reason those notices kept the production in the sweep's discovery. Other retained work still keeps the entry.
+      const noticesCancelled = await prepareCancelReviewNotices(tx, address, now);
+      const { prepareStudioOpenWorkRelease } = await import("./work-index.ts");
+      const discoveryRelease = noticesCancelled.any ? await prepareStudioOpenWorkRelease(tx, address, { epoch: fence.epoch, requireActive: false, ignoreNotices: true }) : null;
       const at = new Date(now).toISOString();
       const holdId = randomUUID();
       const hold: StudioResumeHold = {
@@ -385,11 +391,13 @@ async function holdStudioProduction(rt: StudioRuntime, address: StudioAddress, p
       next.set(address.productionId, { productionId: address.productionId, archivedAt: at, archivedBy: person, holdId });
       const document = archiveDocument(next);
       const event = { format: "studio-archive-act-v1", act: "archive", at, by: person, holdId, ...(followOn === undefined ? {} : { followOn }) } as const;
-      assertStateMutationBudget([document, event, hold, ...(changeSends.clear.length === 0 ? [] : [
+      assertStateMutationBudget([document, event, hold, ...noticesCancelled.documents, ...(changeSends.clear.length === 0 ? [] : [
         { format: STUDIO_CHANGE_SEND_INDEX_FORMAT, requestIds: [] }, ...changeSends.clear.map(() => idle),
       ])]);
       for (const requestId of changeSends.clear) tx.set(studioChangeSendPath(address.accountId, address.productionId, requestId), idle);
       if (changeSends.clear.length > 0) writeStudioChangeSendIndex(tx, address, []);
+      noticesCancelled.write();
+      discoveryRelease?.();
       tx.set(studioResumeHoldPath(address), hold);
       tx.set(studioArchivedPath(address.accountId), document);
       tx.create(eventPath, event);

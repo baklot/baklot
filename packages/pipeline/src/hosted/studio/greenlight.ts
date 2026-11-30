@@ -295,7 +295,8 @@ async function greenlightVersion(
  options: StudioClockOptions & { readonly expectedEpoch: string | null },
 ): Promise<StudioReviewVersion> {
  const fence = await studioArtifactFence(db, address);
- const stage = studioGreenlightStage((await readStudioCommission(db, address))?.medium ?? "picture");
+ const medium = (await readStudioCommission(db, address))?.medium ?? "picture";
+ const stage = studioGreenlightStage(medium);
  const documents = studioShownDocuments(stage, await loadStudioArtifacts(db, address));
  const current = studioCurrentVersion(await loadStudioReviewState(db, address), stage, { kind: "production" });
  if (current !== null && HUMAN_CURRENCY_KEYS.every((key) => current.version.binding[key] === input.binding[key])
@@ -313,7 +314,7 @@ async function greenlightVersion(
   guarded,
   address,
   stage,
-  { release: input.release, eligibleReviewersByRole: input.eligibleReviewersByRole, viewingDigests: [input.digest], workingDocumentsShown: documents },
+  { release: input.release, eligibleReviewersByRole: input.eligibleReviewersByRole, viewingDigests: [input.digest], workingDocumentsShown: documents, notice: greenlightNoteStage(medium) },
   { ...options, expectedEpoch: options.expectedEpoch },
  );
 }

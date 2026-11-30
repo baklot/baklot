@@ -861,9 +861,10 @@ export function studioWorkRuntime(deps: StudioServerDeps, studio: StudioRuntime,
   },
   afterWork: (address, actionId, expectedEpoch, scope) => afterStudioAct(studio, address, { kind: "action_finished", actionId }, expectedEpoch, scope),
   deliverJournalAct: (address, token, expectedEpoch) => deliverStudioJournalAct(studio, address, token, expectedEpoch),
-  async deliverReviewNotices(address) {
+  async deliverReviewNotices(address, expectedEpoch, untilMs) {
+   // A process with no mail credentials has no sender and leaves every notice owed for one that has.
    const send = reviewNoticeSenderOf(studio);
-   if (send !== null) await deliverReviewNotices(studio, address, send);
+   if (send !== null) await deliverReviewNotices(studio, address, send, { epoch: expectedEpoch, untilMs });
   },
   async resumeGates(address, gates, expectedEpoch, untilMs) {
    await resumeStudioInstrumentGates(db, address, gates, {

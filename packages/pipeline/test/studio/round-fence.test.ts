@@ -1,6 +1,7 @@
 import { expect, test } from "bun:test";
 import type { StateDatabase } from "../../src/hosted/production-state.ts";
 import { readStudioProductionView } from "../../src/hosted/studio/controller.ts";
+import { studioReviewHeadPath } from "../../src/hosted/studio/contract.ts";
 import { loadStudioReviewState } from "../../src/hosted/studio/review.ts";
 import { advanceStudioProduction } from "../../src/hosted/studio/production-work.ts";
 import { F3_SHOT_IDS } from "./fixtures/produce-production.ts";
@@ -85,4 +86,31 @@ test("a stale opener refuses when the round was decided in between, and the next
     for (const id of next.enqueued) made.push((await payloadOf(world.db, id)).shotId);
   }
   expect(made).toContain("SH03");
+});
+
+test("a competing opening that lands between the opener's two source reads ends the pass as stale, never as a failure", async () => {
+  const world = await readyToOpen();
+  const before = await versionCount(world);
+  const head = studioReviewHeadPath(ADDRESS.accountId, ADDRESS.productionId);
+  let armed = false;
+  let reads = 0;
+  const db: StateDatabase = {
+    get: async (path) => {
+      // Armed when the opener makes its first read. The loader then reads the production's review sequence before it projects the
+      // view and again after: the second of those is the one a competing opening is committed under.
+      if (!armed && (new Error().stack ?? "").includes("openStudioRound")) armed = true;
+      if (armed && path === head) {
+        reads += 1;
+        if (reads === 2) await advanceStudioProduction(world.rt, ADDRESS, WORK, DEPS);
+      }
+      return world.db.get(path);
+    },
+    listActions: (...args) => world.db.listActions(...args),
+    transaction: (body) => world.db.transaction(body),
+  };
+  const outcome = await advanceStudioProduction({ ...world.rt, db }, ADDRESS, WORK, DEPS).then((result) => result, (error: unknown) => error);
+  expect(reads).toBeGreaterThanOrEqual(2);
+  // The competing pass opened the one round; the stale pass opened nothing, held nothing and threw nothing.
+  expect(await versionCount(world)).toBe(before + 1);
+  expect(outcome).toEqual({ enqueued: [], opened: [], held: [] });
 });

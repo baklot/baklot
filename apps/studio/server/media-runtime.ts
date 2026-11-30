@@ -40,39 +40,60 @@ export function localStudioMediaJob(media: StudioMediaRuntime): Promise<LocalMed
   return create === undefined ? Promise.resolve(null) : create();
 }
 
+/** How a refusal from Resend reads: it answered with an error that will not go away as it stands, it asked to wait, or it left the outcome open. */
+function resendAnswer(refusal: ResendRefusal): "refused" | "retry" | "unknown" {
+  if (refusal.status === 429) return "retry";
+  if (refusal.resendName === "concurrent_idempotent_requests" || refusal.resendName === "unexpected_response" || refusal.status === 408 || refusal.status >= 500) return "unknown";
+  return "refused";
+}
+
 /**
- * One person's "a review is open" mail for one version, as `deliverReviewNotices` asks for it. The content is built here from the
- * version, so a retry says what the first try said. A refusal throws and is retried from the version's notice record; it is not
- * swallowed here. Resend's key is a second guard: a send it recognises as already accepted counts as sent.
+ * One person's "a review is open" mail for one version, as `deliverReviewNotices` asks for it, or null in a process with no mail
+ * credentials: such a process installs no sender, so it leaves every notice owed for one that has them. The content is built here
+ * from the version, so a retry says what the first try said. A refusal throws and is retried from the version's notice record; it is
+ * not swallowed here. Resend's key is a second guard: a send it recognises as already accepted counts as sent. `skipped` is only
+ * for a person who is owed no message: no account, or the owner's own address.
  */
-export function studioReviewNoticeSender(deps: StudioServerDeps): ReviewNoticeSender {
-  return async ({ address, stageId, accountId, key }) => {
-    if (deps.mail === undefined) return "skipped";
+export function studioReviewNoticeSender(deps: StudioServerDeps): ReviewNoticeSender | null {
+  const mail = deps.mail;
+  if (mail === undefined) return null;
+  return async ({ address, stageId, accountId, key, signal }) => {
     const [owner, title, account] = await Promise.all([
       deps.db.get<StudioAccountRecord>(accountPath(address.accountId)),
       readStudioTitle(deps.db, address),
       deps.db.get<StudioAccountRecord>(accountPath(accountId)),
     ]);
-    if (!owner || title === null) throw new ReviewNoticeRefused("no_owner_or_title");
+    if (!owner || title === null) throw new ReviewNoticeRefused("no_owner_or_title", "retry");
     if (!account || account.email === owner.email) return "skipped";
     const stageLabel = loadStudioStageRegistry().byId[stageId].label;
     const stageUrl = `${deps.config.publicOrigin}/studio/${encodeURIComponent(address.productionId)}/${encodeURIComponent(stageId)}`;
     try {
-      await createResendSender({ apiKey: deps.mail.apiKey, fetch: deps.vendorFetch })
-        .send({ from: deps.mail.from, to: account.email, idempotencyKey: key, ...reviewReadyMail({ ownerEmail: owner.email, title, stageLabel, stageUrl }) });
+      await createResendSender({ apiKey: mail.apiKey, fetch: deps.vendorFetch })
+        .send({ from: mail.from, to: account.email, idempotencyKey: key, signal, ...reviewReadyMail({ ownerEmail: owner.email, title, stageLabel, stageUrl }) });
     } catch (error) {
-      if (!(error instanceof ResendRefusal)) throw new ReviewNoticeRefused(error instanceof Error ? error.name : "unknown");
+      // No answer was had (a network failure, or the request ran past its permit): the mail may have been accepted.
+      if (!(error instanceof ResendRefusal)) throw new ReviewNoticeRefused(error instanceof Error ? error.name : "unknown", "unknown");
       // The key was used on a request with other content: the mail was accepted before, so nothing is owed.
       if (error.resendName === "invalid_idempotent_request") return "sent";
-      throw new ReviewNoticeRefused(error.resendName);
+      throw new ReviewNoticeRefused(error.resendName, resendAnswer(error));
     }
     return "sent";
   };
 }
 
-/** The media port's `notify`, kept because the port's type asks for it: it delivers the version's notices, the same way the opener and the sweep do. */
+/** The media port's `notify`, kept because the port's type asks for it: it delivers the version's notices the way the opener and the sweep do. With no mail it does nothing, and the notices stay owed. */
 function reviewNotify(deps: StudioServerDeps): StudioMediaRuntime["notify"] {
-  return async (event) => { await deliverReviewNotices({ db: deps.db, clock: () => deps.clock.now() }, event.address, studioReviewNoticeSender(deps), event.version.version); };
+  return async (event) => {
+    const send = studioReviewNoticeSender(deps);
+    if (send === null) return;
+    await deliverReviewNotices({ db: deps.db, clock: () => deps.clock.now(), maxClockSkewMs: STUDIO_MAX_CLOCK_SKEW_MS }, event.address, send, { only: event.version.version });
+  };
+}
+
+/** The port with the review-mail sender beside it, when this process has mail credentials. */
+function withMailNotices(deps: StudioServerDeps, media: StudioMediaRuntime): StudioMediaRuntime {
+  const send = studioReviewNoticeSender(deps);
+  return send === null ? media : withReviewNoticeSender(media, send);
 }
 
 export function deployedStudioMediaRuntime(deps: StudioServerDeps, settings: NonNullable<DeployedEnvironment["media"]>, input: { readonly project: string; readonly token?: () => Promise<string>; readonly driver?: GcsStorageDriver }): StudioMediaRuntime {
@@ -81,11 +102,11 @@ export function deployedStudioMediaRuntime(deps: StudioServerDeps, settings: Non
   const source = new GcsArtifactStore({ bucket: settings.bucket, storageDriver: driver, localCacheDir: cacheDir, prefix: STUDIO_MEDIA_PREFIX, immutableWrites: true, cache: STUDIO_ARTIFACT_CACHE });
   const client = new IsolatedMediaClient(source, { decoderServiceUrl: settings.inspectionUrl });
   const store = createStudioMediaStore({ db: deps.db, bucket: settings.bucket, driver, cacheDir, cache: STUDIO_ARTIFACT_CACHE, probe: isolatedStudioMediaProbe(client), clock: () => deps.clock.now(), maxClockSkewMs: STUDIO_MAX_CLOCK_SKEW_MS });
-  return withReviewNoticeSender<StudioMediaRuntime>({
+  return withMailNotices(deps, {
     store, tool: isolatedReviewMediaTool(client, store),
     measure: studioMeasurePortOf({ db: deps.db, media: store, worker: client, model: { port: studioModelPortOf(deps.vendorFetch), keys: keysOf(deps) }, offers: () => deps.catalog ?? [], clock: () => deps.clock.now(), maxClockSkewMs: STUDIO_MAX_CLOCK_SKEW_MS }),
     jobs: cloudRunMediaJobs({ project: input.project, region: settings.region, job: settings.job, ...(input.token === undefined ? {} : { token: input.token }), fetch: deps.vendorFetch }), notify: reviewNotify(deps),
-  }, studioReviewNoticeSender(deps));
+  });
 }
 
 /** `inspectionSpawn` lets a test run the decoder with other tools on its path; it is for local stacks and tests only. */
@@ -118,7 +139,7 @@ export function localStudioMediaRuntime(deps: StudioServerDeps, options: { reado
       throw error;
     }
   };
-  const media = withReviewNoticeSender<StudioMediaRuntime>({
+  const media = withMailNotices(deps, {
     store, tool,
     measure: studioMeasurePortOf({ db: deps.db, media: store, worker: client, model: { port: studioModelPortOf(deps.vendorFetch), keys: keysOf(deps) }, offers: () => deps.catalog ?? [], clock: () => deps.clock.now(), maxClockSkewMs: STUDIO_MAX_CLOCK_SKEW_MS }),
     jobs: {
@@ -129,7 +150,7 @@ export function localStudioMediaRuntime(deps: StudioServerDeps, options: { reado
       }
     },
     notify: reviewNotify(deps),
-  }, studioReviewNoticeSender(deps));
+  });
   LOCAL_MEDIA_JOB_FACTORIES.set(media, createJob);
   return media;
 }

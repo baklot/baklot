@@ -1,140 +1,61 @@
-import { createHash } from "node:crypto";
-import type { CreativeStation, Principal } from "../../../../core/src/studio/common.ts";
+import type { CreativeStation } from "../../../../core/src/studio/common.ts";
 import type { StudioReviewVersion } from "../../../../core/src/studio/review.ts";
-import { hostedProductionPath, StateConflict, type StateDatabase, type StateTransaction } from "../production-state.ts";
-import { assertStateMutationBudget } from "../state-values.ts";
-import { studioJournalBackoffMs } from "./journal-backoff.ts";
+import type { StudioPolicySnapshot } from "../../../../core/src/studio/policy.ts";
+import { StateConflict, type StateDatabase, type StateTransaction } from "../production-state.ts";
+import { studioSubjectKey } from "./contract.ts";
 import type { StudioAddress } from "./controller-core.ts";
-import { prepareStudioOpenWork } from "./open-work-index.ts";
-import { readStudioReviewVersion } from "./review-records.ts";
+import { studioJournalBackoffMs } from "./journal-backoff.ts";
+import { readStudioPolicy } from "./production.ts";
+import {
+  checkedReviewNotice, checkedReviewNoticePending, REVIEW_NOTICE_CLAIM_MS, REVIEW_NOTICE_KEY_WINDOW_MS, REVIEW_NOTICE_MAX_FAILURES, REVIEW_NOTICE_MAX_KEY_REVS, reviewNoticeClosed, reviewNoticeKey,
+  studioReviewNoticePath, studioReviewNoticePendingPath, type ReviewNoticeEntry, type ReviewNoticePending, type ReviewNoticeRecord,
+} from "./review-notice-record.ts";
+import { loadStudioReviewState, studioEligibility, type StudioReviewState } from "./review.ts";
+import { assertStudioWorkActive, readStudioWorkFence, StudioWorkStopped } from "./resume-hold.ts";
+import { armStudioSendPermit } from "./send-permit.ts";
+
+export * from "./review-notice-record.ts";
 
 /**
- * The "a review is open" mail, kept as a record that commits with the review version it announces. One entry per person the
- * version names, fixed at that commit. A sender claims an entry, sends, then marks it; a crash at any point leaves the entry
- * unmarked, and it is due again once its claim lapses. The record outlives the send, so what was mailed can be read back.
+ * Sends the "a review is open" mail from the record that committed with the version (`review-notice-record.ts`).
  *
- * The retry rides the sweep that already visits a production with open work: the version's commit marks the production open,
- * and the pending index below keeps it there until every entry is sent, skipped or refused for good. Nothing scans productions.
+ * What it guarantees, and no more:
+ * - Never two mails for one version and person inside 24 hours. The first request of a window is recorded on the entry, by the
+ *   claim, before it goes out; every retry inside 24 hours of that first request reuses the same Resend idempotency key, so
+ *   Resend answers with the first result and sends nothing.
+ * - Never zero while the review still waits on that person. An outcome still unknown once the window has closed is sent once more
+ *   under a new key (`:r2`, then `:r3`), and only when the version still has work for that person; each is counted. An outcome
+ *   still unknown after the third window is recorded as unresolved and stops.
+ * - After an outage longer than a key's life, a person can get a second mail for a review that is still open.
+ * It does not claim exactly-once delivery.
  */
 
-/** A refused send is tried again after the act journal's backoff, and stops after this many failures. */
-export const REVIEW_NOTICE_MAX_FAILURES = 6;
-/** How long a claimed entry belongs to its claimant. A claimant that dies leaves the entry due again after this. */
-export const REVIEW_NOTICE_CLAIM_MS = 120_000;
-const RESEND_KEY_LIMIT = 256;
+/** The time a permit lets one mail request run: the request is aborted at its end, below the claim's lease. */
+export const REVIEW_NOTICE_SEND_TTL_MS = 60_000;
 
-export interface ReviewNoticeEntry {
-  readonly accountId: string;
-  readonly sentAtMs: number | null;
-  readonly failures: number;
-  /** When the entry may next be claimed: the commit time, a claim's end, or the end of a backoff. */
-  readonly dueAtMs: number;
-  /** Closed without a message: this deployment sends no review mail, or the person has the owner's address. */
-  readonly skippedAtMs?: number;
-  /** Closed after the last allowed failure. */
-  readonly refusedAtMs?: number;
-}
-
-export interface ReviewNoticeRecord {
-  readonly format: "studio-review-notice-v1";
-  readonly productionId: string;
-  readonly version: number;
-  readonly stageId: CreativeStation;
-  readonly recipients: readonly ReviewNoticeEntry[];
-}
-
-interface ReviewNoticePending {
-  readonly format: "studio-review-notices-pending-v1";
-  readonly versions: readonly number[];
-}
-
-export function studioReviewNoticePath(address: StudioAddress, version: number): string {
-  return `${hostedProductionPath(address.accountId, address.productionId)}/studioWork/reviewNotice-${version}`;
-}
-
-function pendingPath(address: StudioAddress): string {
-  return `${hostedProductionPath(address.accountId, address.productionId)}/studioWork/reviewNotices`;
-}
-
-const closed = (entry: ReviewNoticeEntry): boolean => entry.sentAtMs !== null || entry.skippedAtMs !== undefined || entry.refusedAtMs !== undefined;
-
-function checkedRecord(value: ReviewNoticeRecord | null, address: StudioAddress, version: number): ReviewNoticeRecord | null {
-  if (value === null) return null;
-  if (value.format !== "studio-review-notice-v1" || value.productionId !== address.productionId || value.version !== version || !Array.isArray(value.recipients)) {
-    throw new StateConflict("invalid review notice");
-  }
-  return value;
-}
-
-function checkedPending(value: ReviewNoticePending | null): ReviewNoticePending {
-  if (value === null) return { format: "studio-review-notices-pending-v1", versions: [] };
-  if (value.format !== "studio-review-notices-pending-v1" || !Array.isArray(value.versions) || value.versions.some((item) => !Number.isSafeInteger(item) || item < 1)) {
-    throw new StateConflict("invalid review notice index");
-  }
-  return value;
-}
-
-/** Whether any version of the production still has an entry to send. The open-work clear reads it so the sweep keeps visiting. */
-export async function hasPendingReviewNotices(reader: Pick<StateTransaction, "get">, address: StudioAddress): Promise<boolean> {
-  return checkedPending(await reader.get<ReviewNoticePending>(pendingPath(address))).versions.length > 0;
-}
-
-/** The people a version names, other than the owner: each is mailed once. Sorted, so the record is the same wherever it is built. */
-export function reviewNoticeRecipients(address: StudioAddress, eligible: Readonly<Partial<Record<string, readonly Principal[]>>>): readonly string[] {
-  const ids = Object.values(eligible).flatMap((list) => (list ?? []).flatMap((person) => person.kind === "person" && person.accountId !== address.accountId ? [person.accountId] : []));
-  return [...new Set(ids)].sort();
-}
-
-/**
- * One mail per version and person: the key Resend sees, and the key a test finds the mail by. Resend takes up to 256 characters
- * and keeps a key for 24 hours; a longer name is replaced by its digest rather than refused.
- */
-export function reviewNoticeKey(address: StudioAddress, version: number, accountId: string): string {
-  const key = `${address.productionId}:v${version}:${accountId}`;
-  return key.length <= RESEND_KEY_LIMIT ? key : `sha256:${createHash("sha256").update(key).digest("hex")}`;
-}
-
-/**
- * Reads what the commit needs, before the version is written (a transaction reads before it writes). `create` then stages the
- * record, the pending index and the production's discovery entry beside the version. A version that names nobody writes nothing.
- */
-export async function prepareReviewNotices(tx: StateTransaction, address: StudioAddress, nowMs: number, recipients: readonly string[]): Promise<{ create(version: number, stageId: CreativeStation): void }> {
-  if (recipients.length === 0) return { create() { } };
-  const [pending, markOpen] = await Promise.all([tx.get<ReviewNoticePending>(pendingPath(address)), prepareStudioOpenWork(tx, address, nowMs)]);
-  const before = checkedPending(pending);
-  return {
-    create(version, stageId) {
-      const record: ReviewNoticeRecord = {
-        format: "studio-review-notice-v1", productionId: address.productionId, version, stageId,
-        recipients: recipients.map((accountId) => ({ accountId, sentAtMs: null, failures: 0, dueAtMs: nowMs })),
-      };
-      const next: ReviewNoticePending = { format: "studio-review-notices-pending-v1", versions: [...before.versions, version] };
-      assertStateMutationBudget([record, next, ...markOpen.documents]);
-      tx.create(studioReviewNoticePath(address, version), record);
-      if (pending === null) tx.create(pendingPath(address), next); else tx.set(pendingPath(address), next);
-      markOpen();
-    },
-  };
-}
-
-/** What a sender is asked to deliver: one version's mail to one person. `key` is the idempotency key. */
+/** What a sender is asked to deliver: one version's mail to one person. `key` is the idempotency key; `signal` ends the request. */
 export interface ReviewNoticeToSend {
   readonly address: StudioAddress;
   readonly stageId: CreativeStation;
   readonly version: StudioReviewVersion;
   readonly accountId: string;
   readonly key: string;
+  readonly signal: AbortSignal;
 }
 
-/** "sent": the mail was accepted. "skipped": there is nothing to send this person. A refusal throws. */
+/** "sent": the mail was accepted. "skipped": this person is owed no message. A refusal throws. */
 export type ReviewNoticeSender = (notice: ReviewNoticeToSend) => Promise<"sent" | "skipped">;
 
 const SENDER_FIELD = "reviewNoticeSender";
 
-/** A send that did not go. `reason` is a short name for the log (a vendor's error name), never an address or a key. */
+/**
+ * What the provider said when a send did not go: "refused" (a request that will not succeed as it stands: counts toward the
+ * cap), "retry" (nothing was sent and the provider asked to wait: no cap), or "unknown" (no answer was had: the mail may have been
+ * accepted). `reason` is a short name for the log (a vendor's error name), never an address or a key.
+ */
 export class ReviewNoticeRefused extends Error {
-  constructor(readonly reason: string) {
-    super(`review mail refused: ${reason}`);
+  constructor(readonly reason: string, readonly answer: "refused" | "retry" | "unknown" = "refused") {
+    super(`review mail ${answer === "unknown" ? "outcome unknown" : "refused"}: ${reason}`);
     this.name = "ReviewNoticeRefused";
   }
 }
@@ -142,12 +63,13 @@ export class ReviewNoticeRefused extends Error {
 /**
  * The runtime's media port with the per-recipient sender beside it. The port's own types are inputs to release pins, so the
  * sender rides on the object and is read back only by `reviewNoticeSenderOf`. A copy of the port made with a spread keeps it.
+ * A process with no mail credentials installs none.
  */
 export function withReviewNoticeSender<T extends object>(media: T, send: ReviewNoticeSender): T {
   return Object.defineProperty({ ...media }, SENDER_FIELD, { value: send, enumerable: true, writable: false, configurable: false });
 }
 
-/** The one place the sender is read off a runtime. Null when this process has no mail to send. */
+/** The one place the sender is read off a runtime. Null when this process has no mail to send: it leaves every notice owed. */
 export function reviewNoticeSenderOf(rt: { readonly media?: object | undefined }): ReviewNoticeSender | null {
   if (rt.media === undefined) return null;
   const send: unknown = Reflect.get(rt.media, SENDER_FIELD);
@@ -157,8 +79,20 @@ export function reviewNoticeSenderOf(rt: { readonly media?: object | undefined }
 export interface ReviewNoticeRuntime {
   readonly db: StateDatabase;
   readonly clock?: (() => number) | undefined;
+  readonly maxClockSkewMs: number;
+  /** How long one request may run, below the claim's lease. Default `REVIEW_NOTICE_SEND_TTL_MS`; a test shortens it. */
+  readonly sendTtlMs?: number;
   /** Where a line about a notice goes: the production and version, never an address or a key. */
   readonly log?: ((line: string) => void) | undefined;
+}
+
+export interface ReviewNoticeDelivery {
+  /** Deliver this version only. Absent: every pending version of the production. */
+  readonly only?: number;
+  /** The work epoch the caller began under. Absent: the epoch now in force. A send under another epoch is stopped. */
+  readonly epoch?: string | null;
+  /** No new request starts at or after this time. */
+  readonly untilMs?: number;
 }
 
 export interface ReviewNoticeOutcome {
@@ -166,100 +100,203 @@ export interface ReviewNoticeOutcome {
   readonly skipped: number;
   readonly failed: number;
   readonly refused: number;
+  readonly obsolete: number;
+  readonly unresolved: number;
 }
 
 const CLAIM_ATTEMPTS = 4;
 
-type Claim = { readonly stageId: CreativeStation; readonly dueAtMs: number };
+type Standing = "needed" | "replaced" | "decided" | "withdrawn";
 
-/** Takes one entry for the caller, or says nobody can: it is closed, not due, or another deliverer has it. */
-async function claimEntry(db: StateDatabase, address: StudioAddress, version: number, accountId: string, now: number): Promise<Claim | null> {
+/**
+ * Whether a version still has work for one person: it is current for a subject nobody has decided, the person has not decided
+ * it, and the live policy still names them. A person who decided, a round that was replaced or decided, and a person withdrawn
+ * are not asked.
+ */
+export function reviewNoticeStanding(state: StudioReviewState, policy: StudioPolicySnapshot, ownerAccountId: string, number: number, accountId: string): Standing {
+  const record = state.versions.find((item) => item.version.version === number);
+  if (record === undefined) return "replaced";
+  const version = record.version;
+  const subjects = version.round === undefined ? [version.subject] : version.round.items.map((item) => ({ kind: "shot" as const, shotId: item.shotId }));
+  const live = subjects.filter((subject) => state.head?.current[studioSubjectKey(version.stage, subject)] === number);
+  if (live.length === 0) return "replaced";
+  const decided = new Set(record.decisions.map((decision) => studioSubjectKey(version.stage, decision.subject)));
+  if (live.every((subject) => decided.has(studioSubjectKey(version.stage, subject)))) return "decided";
+  if (record.decisions.some((decision) => decision.actor.kind === "person" && decision.actor.accountId === accountId)) return "decided";
+  if (studioEligibility(policy, { kind: "person", accountId }, version.stage, ownerAccountId) === null) return "withdrawn";
+  return "needed";
+}
+
+interface Claim {
+  readonly stageId: CreativeStation;
+  readonly dueAtMs: number;
+  readonly rev: number;
+  /** The entry's `uncertain` before this claim, restored when no request went out. */
+  readonly priorUncertain: boolean;
+}
+
+type Claimed = { readonly claim: Claim } | { readonly closed: "unresolved" } | null;
+
+/** Writes one record and drops the version from the pending index with the entry that closes it. Reads of both come before this. */
+function stageRecord(tx: StateTransaction, address: StudioAddress, record: ReviewNoticeRecord, pending: ReturnType<typeof checkedReviewNoticePending>): void {
+  tx.set(studioReviewNoticePath(address, record.version), record);
+  if (!record.recipients.every(reviewNoticeClosed)) return;
+  const versions = pending.versions.filter((item) => item !== record.version);
+  if (versions.length === 0) tx.delete(studioReviewNoticePendingPath(address));
+  else tx.set(studioReviewNoticePendingPath(address), { format: "studio-review-notices-pending-v1", versions });
+}
+
+/**
+ * Takes one entry for the caller, or says nobody can: it is closed, not due, or another deliverer has it. The claim records the
+ * request before it goes out: the attempt count, the window's first request and the revision of its key. It is made under the
+ * work epoch, so a Pause or Archive that committed first stops it.
+ */
+async function claimEntry(db: StateDatabase, address: StudioAddress, version: number, accountId: string, now: number, epoch: string | null): Promise<Claimed> {
   for (let attempt = 0; ; attempt++) {
     try {
       return await db.transaction(async (tx) => {
-        const record = checkedRecord(await tx.get<ReviewNoticeRecord>(studioReviewNoticePath(address, version)), address, version);
+        await assertStudioWorkActive(tx, address, epoch);
+        const [stored, storedPending] = await Promise.all([tx.get<ReviewNoticeRecord>(studioReviewNoticePath(address, version)), tx.get<ReviewNoticePending>(studioReviewNoticePendingPath(address))]);
+        const record = checkedReviewNotice(stored, address, version);
         const entry = record?.recipients.find((item) => item.accountId === accountId);
-        if (record === null || entry === undefined || closed(entry) || entry.dueAtMs > now) return null;
+        if (record === null || entry === undefined || reviewNoticeClosed(entry) || entry.dueAtMs > now) return null;
+        const pending = checkedReviewNoticePending(storedPending);
+        const change = (next: ReviewNoticeEntry) => ({ ...record, recipients: record.recipients.map((item) => item === entry ? next : item) });
+        let window = entry.window ?? { startedAtMs: now, rev: 1 };
+        if (entry.window !== undefined && now - entry.window.startedAtMs >= REVIEW_NOTICE_KEY_WINDOW_MS) {
+          // The key's 24 hours are over. A request that may have been accepted is sent once more only under a new key.
+          if (entry.uncertain === true && window.rev >= REVIEW_NOTICE_MAX_KEY_REVS) {
+            stageRecord(tx, address, change({ ...entry, unresolvedAtMs: now }), pending);
+            return { closed: "unresolved" as const };
+          }
+          window = { startedAtMs: now, rev: entry.uncertain === true ? window.rev + 1 : window.rev };
+        }
         const dueAtMs = now + REVIEW_NOTICE_CLAIM_MS;
-        tx.set(studioReviewNoticePath(address, version), { ...record, recipients: record.recipients.map((item) => item === entry ? { ...entry, dueAtMs } : item) });
-        return { stageId: record.stageId, dueAtMs };
+        stageRecord(tx, address, change({ ...entry, window, attempts: (entry.attempts ?? 0) + 1, uncertain: true, dueAtMs }), pending);
+        return { claim: { stageId: record.stageId, dueAtMs, rev: window.rev, priorUncertain: entry.uncertain === true } };
       });
     } catch (error) {
-      if (!(error instanceof StateConflict) || attempt + 1 >= CLAIM_ATTEMPTS) throw error;
+      if (!(error instanceof StateConflict) || error instanceof StudioWorkStopped || attempt + 1 >= CLAIM_ATTEMPTS) throw error;
     }
   }
 }
 
 /**
- * Rewrites one entry if it is still the one the caller saw, and drops the version from the pending index with the entry that
- * closes it. `change` returns the entry to write, or null to leave it: the mark and the failure are both compare-and-set.
+ * Rewrites one entry if the caller's change accepts it, and drops the version from the pending index with the entry that closes
+ * it. `change` returns the entry to write, or null to leave it: every write is a compare-and-set on what the caller saw.
  */
 async function writeEntry(db: StateDatabase, address: StudioAddress, version: number, accountId: string, change: (entry: ReviewNoticeEntry) => ReviewNoticeEntry | null): Promise<ReviewNoticeEntry | null> {
   return db.transaction(async (tx) => {
-    const [stored, pending] = await Promise.all([tx.get<ReviewNoticeRecord>(studioReviewNoticePath(address, version)), tx.get<ReviewNoticePending>(pendingPath(address))]);
-    const record = checkedRecord(stored, address, version);
+    const [stored, storedPending] = await Promise.all([tx.get<ReviewNoticeRecord>(studioReviewNoticePath(address, version)), tx.get<ReviewNoticePending>(studioReviewNoticePendingPath(address))]);
+    const record = checkedReviewNotice(stored, address, version);
     const entry = record?.recipients.find((item) => item.accountId === accountId);
     if (record === null || entry === undefined) return null;
     const next = change(entry);
     if (next === null) return null;
-    const recipients = record.recipients.map((item) => item === entry ? next : item);
-    tx.set(studioReviewNoticePath(address, version), { ...record, recipients });
-    if (recipients.every(closed)) {
-      const versions = checkedPending(pending).versions.filter((item) => item !== version);
-      if (versions.length === 0) tx.delete(pendingPath(address)); else tx.set(pendingPath(address), { format: "studio-review-notices-pending-v1", versions });
-    }
+    stageRecord(tx, address, { ...record, recipients: record.recipients.map((item) => item === entry ? next : item) }, checkedReviewNoticePending(storedPending));
     return next;
   });
+}
+
+/** The claim is still the caller's: the entry is open and carries this claim's lease. Read-only, for the send permit's guard. */
+async function assertStillClaimed(tx: StateTransaction, address: StudioAddress, version: number, accountId: string, claim: Claim): Promise<void> {
+  const record = checkedReviewNotice(await tx.get<ReviewNoticeRecord>(studioReviewNoticePath(address, version)), address, version);
+  const entry = record?.recipients.find((item) => item.accountId === accountId);
+  if (entry === undefined || reviewNoticeClosed(entry) || entry.dueAtMs !== claim.dueAtMs) throw new StateConflict("review notice claim lost");
 }
 
 /**
  * Sends every entry that is unsent and due, for one version or for every pending version of the production. Safe to run from
  * two places at once: an entry is claimed before it is sent and marked by compare-and-set, so a second deliverer finds it taken
- * or closed. A refused send is counted and backed off, and the entry is closed as refused after `REVIEW_NOTICE_MAX_FAILURES`.
- * It does not throw for a refusal; it throws for state it cannot read or write.
+ * or closed. Before each request the version is checked to still have work for that person (else the entry closes as obsolete),
+ * and a send permit under the caller's work epoch authorizes the wire: a Pause or Archive that commits first stops it, and one
+ * that finds the permit live waits for it. No request starts after `untilMs`, and none runs past the permit's end.
+ * It does not throw for a refusal; it throws for state it cannot read or write, and for a stopped work epoch.
  */
-export async function deliverReviewNotices(rt: ReviewNoticeRuntime, address: StudioAddress, send: ReviewNoticeSender, only?: number): Promise<ReviewNoticeOutcome> {
+export async function deliverReviewNotices(rt: ReviewNoticeRuntime, address: StudioAddress, send: ReviewNoticeSender, options: ReviewNoticeDelivery = {}): Promise<ReviewNoticeOutcome> {
   const clock = rt.clock ?? Date.now;
   const log = rt.log ?? ((line: string) => console.log(line));
-  const tally = { sent: 0, skipped: 0, failed: 0, refused: 0 };
-  const versions = only !== undefined ? [only] : checkedPending(await rt.db.get<ReviewNoticePending>(pendingPath(address))).versions;
+  const tally = { sent: 0, skipped: 0, failed: 0, refused: 0, obsolete: 0, unresolved: 0 };
+  const epoch = options.epoch !== undefined ? options.epoch : (await readStudioWorkFence(rt.db, address)).epoch;
+  const versions = options.only !== undefined ? [options.only] : checkedReviewNoticePending(await rt.db.get<ReviewNoticePending>(studioReviewNoticePendingPath(address))).versions;
   for (const number of versions) {
-    const record = checkedRecord(await rt.db.get<ReviewNoticeRecord>(studioReviewNoticePath(address, number)), address, number);
+    const record = checkedReviewNotice(await rt.db.get<ReviewNoticeRecord>(studioReviewNoticePath(address, number)), address, number);
     if (record === null) continue;
-    let version: StudioReviewVersion | null = null;
     for (const { accountId } of record.recipients) {
-      const claim = await claimEntry(rt.db, address, number, accountId, clock());
-      if (claim === null) continue;
-      version ??= (await readStudioReviewVersion(rt.db, address, number))?.version ?? null;
-      if (version === null) throw new StateConflict("review notice names a version that is not there");
-      let outcome: "sent" | "skipped";
-      try {
-        outcome = await send({ address, stageId: claim.stageId, version, accountId, key: reviewNoticeKey(address, number, accountId) });
-      } catch (error) {
-        const now = clock();
-        const failed = await writeEntry(rt.db, address, number, accountId, (entry) => {
-          if (closed(entry) || entry.dueAtMs !== claim.dueAtMs) return null;
-          const failures = entry.failures + 1;
-          return failures >= REVIEW_NOTICE_MAX_FAILURES
-            ? { ...entry, failures, refusedAtMs: now }
-            : { ...entry, failures, dueAtMs: now + studioJournalBackoffMs(entry.failures) };
-        });
-        if (failed === null) continue;
-        const reason = error instanceof ReviewNoticeRefused ? error.reason : error instanceof Error ? error.name : "unknown";
-        if (failed.refusedAtMs !== undefined) {
-          tally.refused++;
-          log(JSON.stringify({ event: "review_notice_refused", productionId: address.productionId, version: number, failures: failed.failures, reason }));
-        } else {
-          tally.failed++;
-          log(JSON.stringify({ event: "review_notice_retry", productionId: address.productionId, version: number, failures: failed.failures, reason }));
+      if (options.untilMs !== undefined && clock() >= options.untilMs) return tally;
+      const entry = (await rt.db.get<ReviewNoticeRecord>(studioReviewNoticePath(address, number)))?.recipients.find((item) => item.accountId === accountId);
+      if (entry === undefined || reviewNoticeClosed(entry) || entry.dueAtMs > clock()) continue;
+      const standing = reviewNoticeStanding(await loadStudioReviewState(rt.db, address), await readStudioPolicy(rt.db, address), address.accountId, number, accountId);
+      if (standing !== "needed") {
+        const closedEntry = await writeEntry(rt.db, address, number, accountId, (current) => reviewNoticeClosed(current) ? null : { ...current, obsoleteAtMs: clock() });
+        if (closedEntry !== null) {
+          tally.obsolete++;
+          log(JSON.stringify({ event: "review_notice_obsolete", productionId: address.productionId, version: number, why: standing }));
         }
         continue;
       }
-      // The mail is out whoever holds the entry now, so the mark ignores the claim: the first mark wins and a later one finds it closed.
+      const claimed = await claimEntry(rt.db, address, number, accountId, clock(), epoch);
+      if (claimed === null) continue;
+      if ("closed" in claimed) {
+        tally.unresolved++;
+        log(JSON.stringify({ event: "review_notice_unresolved", productionId: address.productionId, version: number }));
+        continue;
+      }
+      const { claim } = claimed;
+      const version = (await loadStudioReviewState(rt.db, address)).versions.find((item) => item.version.version === number)?.version;
+      if (version === undefined) throw new StateConflict("review notice names a version that is not there");
+      const releaseClaim = () => writeEntry(rt.db, address, number, accountId, (current) => reviewNoticeClosed(current) || current.dueAtMs !== claim.dueAtMs ? null : { ...current, uncertain: claim.priorUncertain });
+      let permit: Awaited<ReturnType<typeof armStudioSendPermit>>;
+      try {
+        permit = await armStudioSendPermit({ db: rt.db, clock, maxClockSkewMs: rt.maxClockSkewMs }, address, {
+          kind: "mail", subject: { version: number, accountId, rev: claim.rev }, expectedEpoch: epoch, ttlMs: rt.sendTtlMs ?? REVIEW_NOTICE_SEND_TTL_MS,
+          guard: (tx) => assertStillClaimed(tx, address, number, accountId, claim),
+        });
+        await permit.authorize();
+      } catch (error) {
+        // No request went out: the entry is as it was before the claim, left to its lease.
+        await releaseClaim();
+        if (error instanceof StudioWorkStopped || !(error instanceof StateConflict)) throw error;
+        continue;
+      }
+      let outcome: "sent" | "skipped" | null = null;
+      let failure: unknown = null;
+      let signalled = false;
+      try {
+        const signal = permit.signal();
+        signalled = true;
+        outcome = await send({ address, stageId: claim.stageId, version, accountId, key: reviewNoticeKey(address, number, accountId, claim.rev), signal });
+      } catch (error) {
+        failure = error ?? new Error("unknown");
+      } finally {
+        if (signalled) await permit.complete().catch(() => undefined);
+      }
+      if (outcome !== null) {
+        // The mail is out whoever holds the entry now, so the mark ignores the claim: the first mark wins and a later one finds it closed.
+        const now = clock();
+        const marked = await writeEntry(rt.db, address, number, accountId, (current) => reviewNoticeClosed(current) ? null : outcome === "sent" ? { ...current, sentAtMs: now, uncertain: false } : { ...current, skippedAtMs: now, uncertain: false });
+        if (marked !== null) tally[outcome]++;
+        continue;
+      }
+      const answer = failure instanceof ReviewNoticeRefused ? failure.answer : "unknown";
       const now = clock();
-      const marked = await writeEntry(rt.db, address, number, accountId, (entry) => closed(entry) ? null : outcome === "sent" ? { ...entry, sentAtMs: now } : { ...entry, skippedAtMs: now });
-      if (marked !== null) tally[outcome]++;
+      const failed = await writeEntry(rt.db, address, number, accountId, (current) => {
+        if (reviewNoticeClosed(current) || current.dueAtMs !== claim.dueAtMs) return null;
+        const refusals = (current.refusals ?? 0) + (answer === "refused" ? 1 : 0);
+        const base = { ...current, failures: current.failures + 1, refusals, uncertain: answer === "unknown" };
+        return answer === "refused" && refusals >= REVIEW_NOTICE_MAX_FAILURES ? { ...base, refusedAtMs: now } : { ...base, dueAtMs: now + studioJournalBackoffMs(current.failures) };
+      });
+      if (failed === null) continue;
+      const reason = failure instanceof ReviewNoticeRefused ? failure.reason : failure instanceof Error ? failure.name : "unknown";
+      if (failed.refusedAtMs !== undefined) {
+        tally.refused++;
+        log(JSON.stringify({ event: "review_notice_refused", productionId: address.productionId, version: number, failures: failed.failures, reason }));
+      } else {
+        tally.failed++;
+        log(JSON.stringify({ event: "review_notice_retry", productionId: address.productionId, version: number, failures: failed.failures, reason, answer }));
+      }
     }
   }
   return tally;
 }
+

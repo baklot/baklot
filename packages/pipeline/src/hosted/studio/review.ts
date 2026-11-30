@@ -58,6 +58,7 @@ import { STUDIO_REVIEW_CHALLENGE_EPOCH_FORMAT, STUDIO_REVIEW_CHALLENGE_FORMAT, S
 import { agentCandidateHeadPath, agentCandidatePath } from "./agent-records.ts";
 import { isStudioProductionArchived } from "./production-listing.ts";
 import { prepareStudioActJournal } from "./act-journal-store.ts";
+import { prepareReviewNotices, reviewNoticeRecipients } from "./review-notice-record.ts";
 import { readStudioCommission } from "./commission-store.ts";
 import { assertStudioWorkActive } from "./resume-hold.ts";
 import { effectiveStageDefinition, loadStudioStageRegistry } from "./stage-registry.ts";
@@ -153,6 +154,11 @@ export interface OpenStudioReviewInput {
  readonly reviewSequence?: number | null;
  /** Rounds only: the current candidate artifact of each judged shot, by shot id: its still, or its take (S8 decision 3). */
  readonly candidates?: Readonly<Record<string, string>>;
+ /**
+  * The station the "a review is open" mail links to. Given, the version commits with its notice record, one entry per person the
+  * version names other than the owner (`review-notices.ts`). Every opening of a production's review names it.
+  */
+ readonly notice?: CreativeStation;
 }
 
 /** What a person decides. Exactly one of decision, vector or outcome is given. */
@@ -387,6 +393,8 @@ export async function openStudioReviewVersion(db: StateDatabase, address: Studio
    throw new StateConflict("the artifacts moved since the review's items and bindings were computed");
   }
   const policy = await policyAt(tx, address, production);
+  // Reads come before the first write: the notice's index reads sit with the others.
+  const notices = input.notice === undefined ? null : await prepareReviewNotices(tx, address, nowOf(options), reviewNoticeRecipients(address, input.eligibleReviewersByRole));
   const number = head.nextVersion;
   const candidate = {
    schemaVersion: 1,
@@ -421,6 +429,7 @@ export async function openStudioReviewVersion(db: StateDatabase, address: Studio
   tx.create(studioReviewVersionPath(address.accountId, address.productionId, number), checked.value);
   tx.create(studioReviewVersionStatePath(address.accountId, address.productionId, number), state);
   tx.set(studioReviewHeadPath(address.accountId, address.productionId), { ...head, sequence: head.sequence + 1, nextVersion: number + 1, current });
+  if (notices !== null && input.notice !== undefined) notices.create(number, input.notice);
   return checked.value;
  });
 }

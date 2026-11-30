@@ -23,10 +23,10 @@ import { localMediaJobs } from "../server/media-jobs.ts";
 import { writeStudioArtifact } from "../../../packages/pipeline/src/hosted/studio/artifact-store.ts";
 import { openStudioIntentReview } from "../../../packages/pipeline/src/hosted/studio/controller.ts";
 import { openStudioRound, type StudioRoundStage } from "../../../packages/pipeline/src/hosted/studio/rounds.ts";
-import { deliverReviewNotices, reviewNoticeKey, reviewNoticeSenderOf, ReviewNoticeRefused, studioReviewNoticePath, type ReviewNoticeRecord } from "../../../packages/pipeline/src/hosted/studio/review-notices.ts";
-import { studioReviewNoticeSender } from "../server/media-runtime.ts";
+import { deliverReviewNotices, hasPendingReviewNotices, reviewNoticeKey, reviewNoticeSenderOf, ReviewNoticeRefused, studioReviewNoticePath, studioReviewNoticePendingPath, type ReviewNoticeRecord } from "../../../packages/pipeline/src/hosted/studio/review-notices.ts";
+import { localStudioMediaRuntime, studioReviewNoticeSender } from "../server/media-runtime.ts";
 import type { StudioServerDeps } from "../server/deps.ts";
-import { nudgeStudioWork } from "../../../packages/pipeline/src/hosted/studio/work-index.ts";
+import { clearStudioOpenWork, nudgeStudioWork, readStudioOpenWork, sweepStudioWork } from "../../../packages/pipeline/src/hosted/studio/work-index.ts";
 import { studioRuntimeOf } from "../server/app.ts";
 import { studioWorkRuntime } from "../server/runtime.ts";
 import type { StudioStageView } from "../../../packages/pipeline/src/hosted/studio/stage-view.ts";
@@ -369,7 +369,13 @@ test("opening a review mails the invited approver and never the owner, once, wit
   } finally { await stack.close(); }
 });
 
-test("a crash between the version's commit and the send leaves the mail to the sweep, which sends exactly one", async () => {
+/** The runtime a deliverer uses, and the work-sweep runtime of the same process. */
+function deliveryOf(stack: StudioLocalStack) {
+  const rt = studioRuntimeOf(stack.deps);
+  return { rt, sweep: studioWorkRuntime(stack.deps, rt, { log: () => undefined }) };
+}
+
+test("a crash between the version's commit and the send leaves the mail to the scheduled sweep, which finds it by discovery and sends exactly one", async () => {
   const stack = await startChangeStack({ accounts: [LISTED], inspectionSpawn: speech.spawn });
   try {
     const session = await signIn(stack, LISTED);
@@ -377,22 +383,26 @@ test("a crash between the version's commit and the send leaves the mail to the s
     const before = stack.resend.messages().length;
     const requestsBefore = stack.resend.requests().length;
     const target = { accountId: session.accountId, productionId };
-    const rt = studioRuntimeOf(stack.deps);
+    const { rt, sweep } = deliveryOf(stack);
     // The process that opened the review died after the commit: the port it ran with carries no sender, so nothing is sent.
     await openStudioRound(diedAfterCommit(rt), target, boardRound);
     expect(stack.resend.messages().slice(before)).toEqual([]);
-    const sweep = studioWorkRuntime(stack.deps, rt, { log: () => undefined });
-    // Only the sweep delivers here: nothing else reaches the owed mail.
-    await nudgeStudioWork(sweep, target, { budgetMs: 10_000 });
-    await nudgeStudioWork(sweep, target, { budgetMs: 10_000 });
-    const sent = stack.resend.messages().slice(before);
-    expect(sent.map((mail) => mail.to)).toEqual(["approver@example.test"]);
+    // The owed mail keeps the production in the sweep's discovery: it cannot be cleared while an entry is unsent.
+    const discovered = async () => (await readStudioOpenWork(stack.deps.db)).some((entry) => entry.accountId === target.accountId && entry.productionId === productionId);
+    expect(await discovered()).toBe(true);
+    expect(await clearStudioOpenWork(stack.deps.db, target)).toBe(false);
+    // Only the scheduled sweep delivers here, finding the production by the index alone: nothing nudged it.
+    await sweepStudioWork(sweep, { budgetMs: 30_000 });
+    await sweepStudioWork(sweep, { budgetMs: 30_000 });
+    expect(stack.resend.messages().slice(before).map((mail) => mail.to)).toEqual(["approver@example.test"]);
     const [accountId] = await noticeRecipients(stack.deps.db, target, 1);
     expect(stack.resend.requests().slice(requestsBefore).map((request) => request.headers["idempotency-key"])).toEqual([`${productionId}:v1:${accountId}`]);
+    // Sent: nothing is owed, so the notice no longer keeps the production in discovery.
+    expect(await hasPendingReviewNotices(stack.deps.db, target)).toBe(false);
   } finally { await stack.close(); }
 });
 
-test("two sweeps and the inline deliverer racing on one owed mail send one request, with its key", async () => {
+test("a deliverer that holds the first request in flight keeps the sweep and the inline deliverer from sending a second", async () => {
   const stack = await startChangeStack({ accounts: [LISTED], inspectionSpawn: speech.spawn });
   try {
     const session = await signIn(stack, LISTED);
@@ -400,21 +410,83 @@ test("two sweeps and the inline deliverer racing on one owed mail send one reque
     const before = stack.resend.messages().length;
     const requestsBefore = stack.resend.requests().length;
     const target = { accountId: session.accountId, productionId };
-    const rt = studioRuntimeOf(stack.deps);
+    const { rt, sweep } = deliveryOf(stack);
     await openStudioRound(diedAfterCommit(rt), target, boardRound);
-    const sweep = studioWorkRuntime(stack.deps, rt, { log: () => undefined });
-    await Promise.all([
-      nudgeStudioWork(sweep, target, { budgetMs: 10_000 }),
-      nudgeStudioWork(sweep, target, { budgetMs: 10_000 }),
-      deliverReviewNotices(rt, target, reviewNoticeSenderOf(rt)!, 1),
-    ]);
+    // The first deliverer's request reaches the provider and waits there.
+    const reached = Promise.withResolvers<void>();
+    const gate = Promise.withResolvers<void>();
+    const gated: StudioServerDeps = { ...stack.deps, vendorFetch: async (input, init) => { reached.resolve(); await gate.promise; return stack.deps.vendorFetch(input, init); } };
+    const first = deliverReviewNotices(rt, target, studioReviewNoticeSender(gated)!, { only: 1 });
+    await reached.promise;
+    // The sweep and the inline deliverer now reach the same entry while that request is in flight: they find it taken.
+    await nudgeStudioWork(sweep, target, { budgetMs: 10_000 });
+    await deliverReviewNotices(rt, target, reviewNoticeSenderOf(rt)!, { only: 1 });
+    expect(stack.resend.requests().slice(requestsBefore)).toEqual([]);
+    gate.resolve();
+    await first;
     expect(stack.resend.messages().slice(before).map((mail) => mail.to)).toEqual(["approver@example.test"]);
     const [accountId] = await noticeRecipients(stack.deps.db, target, 1);
     expect(stack.resend.requests().slice(requestsBefore).map((request) => request.headers["idempotency-key"])).toEqual([`${productionId}:v1:${accountId}`]);
   } finally { await stack.close(); }
 });
 
-test("the review mail sender reads Resend's answers: an idempotent replay is sent, anything else refused is thrown without an address or a key", async () => {
+test("a request Resend accepted whose answer was lost is retried under the same key, and the provider's replay sends nothing", async () => {
+  const stack = await startChangeStack({ accounts: [LISTED], inspectionSpawn: speech.spawn });
+  try {
+    const session = await signIn(stack, LISTED);
+    const productionId = await inviteApprover(stack, session, "review-mail-lost-answer");
+    const before = stack.resend.messages().length;
+    const requestsBefore = stack.resend.requests().length;
+    const target = { accountId: session.accountId, productionId };
+    const { rt } = deliveryOf(stack);
+    await openStudioRound(diedAfterCommit(rt), target, boardRound);
+    // Resend accepts the mail and the connection drops before the answer arrives: the mark is never written.
+    const losing: StudioServerDeps = { ...stack.deps, vendorFetch: async (input, init) => { await stack.deps.vendorFetch(input, init); throw new TypeError("connection reset"); } };
+    await deliverReviewNotices({ ...rt, log: () => undefined }, target, studioReviewNoticeSender(losing)!, { only: 1 });
+    expect(stack.resend.messages().slice(before)).toHaveLength(1);
+    const lost = (await stack.deps.db.get<ReviewNoticeRecord>(studioReviewNoticePath(target, 1)))!.recipients[0]!;
+    expect(lost).toMatchObject({ sentAtMs: null, attempts: 1, uncertain: true });
+    // Its retry, inside the key's 24 hours, carries the same key: the provider answers with the first result.
+    const later = lost.dueAtMs + 1;
+    await deliverReviewNotices({ ...rt, clock: () => later }, target, reviewNoticeSenderOf(rt)!, { only: 1 });
+    expect(stack.resend.messages().slice(before)).toHaveLength(1);
+    const keys = stack.resend.requests().slice(requestsBefore).map((request) => request.headers["idempotency-key"]);
+    expect(keys).toHaveLength(2);
+    expect(new Set(keys).size).toBe(1);
+    expect((await stack.deps.db.get<ReviewNoticeRecord>(studioReviewNoticePath(target, 1)))!.recipients[0]).toMatchObject({ sentAtMs: later, attempts: 2, uncertain: false });
+  } finally { await stack.close(); }
+});
+
+test("a process with no mail credentials installs no sender, and the notices it leaves are sent by a process that has them", async () => {
+  const stack = await startChangeStack({ accounts: [LISTED], inspectionSpawn: speech.spawn });
+  try {
+    const session = await signIn(stack, LISTED);
+    const productionId = await inviteApprover(stack, session, "review-mail-mailless");
+    const before = stack.resend.messages().length;
+    const target = { accountId: session.accountId, productionId };
+    const { rt, sweep } = deliveryOf(stack);
+    const bare: StudioServerDeps = { ...stack.deps };
+    delete (bare as { mail?: unknown }).mail;
+    expect(studioReviewNoticeSender(bare)).toBeNull();
+    const port = localStudioMediaRuntime(bare);
+    try {
+      expect(reviewNoticeSenderOf({ media: port })).toBeNull();
+      // The port's compatibility `notify` does nothing there.
+      const version = await openStudioRound({ ...rt, media: port }, target, boardRound);
+      await port.notify({ address: target, stageId: "storyboard", version });
+    } finally { await port.store.dispose?.(); }
+    expect(stack.resend.messages().slice(before)).toEqual([]);
+    const owed = (await stack.deps.db.get<ReviewNoticeRecord>(studioReviewNoticePath(target, 1)))!.recipients[0]!;
+    expect(owed).toMatchObject({ sentAtMs: null, failures: 0 });
+    expect(owed.skippedAtMs).toBeUndefined();
+    expect(await stack.deps.db.get(studioReviewNoticePendingPath(target))).not.toBeNull();
+    // A process with mail then sends it.
+    await sweepStudioWork(sweep, { budgetMs: 30_000 });
+    expect(stack.resend.messages().slice(before).map((mail) => mail.to)).toEqual(["approver@example.test"]);
+  } finally { await stack.close(); }
+});
+
+test("the review mail sender reads Resend's answers: a replay is sent, and each refusal says whether the mail may have gone, without an address or a key", async () => {
   const stack = await startChangeStack({ accounts: [LISTED], inspectionSpawn: speech.spawn });
   try {
     const session = await signIn(stack, LISTED);
@@ -427,16 +499,23 @@ test("the review mail sender reads Resend's answers: an idempotent replay is sen
     const answering = (status: number, name: string): StudioServerDeps => ({
       ...stack.deps, vendorFetch: async () => Response.json({ name, message: name }, { status }),
     });
-    const ask = (deps: StudioServerDeps) => studioReviewNoticeSender(deps)({ address: target, stageId: "storyboard", version, accountId: accountId!, key });
+    const ask = (deps: StudioServerDeps) => studioReviewNoticeSender(deps)!({ address: target, stageId: "storyboard", version, accountId: accountId!, key, signal: AbortSignal.timeout(5_000) });
     // Resend already accepted this key on a request with other content: the mail went, so nothing is owed.
     expect(await ask(answering(409, "invalid_idempotent_request"))).toBe("sent");
-    for (const name of ["concurrent_idempotent_requests", "validation_error", "rate_limit_exceeded"]) {
-      const error = await ask(answering(name === "concurrent_idempotent_requests" ? 409 : 422, name)).then(() => null, (thrown: unknown) => thrown);
+    const cases: readonly (readonly [number, string, "refused" | "retry" | "unknown"])[] = [
+      [422, "validation_error", "refused"], [429, "rate_limit_exceeded", "retry"],
+      [409, "concurrent_idempotent_requests", "unknown"], [500, "internal_server_error", "unknown"],
+    ];
+    for (const [status, name, answer] of cases) {
+      const error = await ask(answering(status, name)).then(() => null, (thrown: unknown) => thrown);
       expect(error).toBeInstanceOf(ReviewNoticeRefused);
-      expect(String(error)).toContain(name);
+      expect(error).toMatchObject({ reason: name, answer });
       expect(String(error)).not.toContain("approver@example.test");
       expect(String(error)).not.toContain(key);
     }
+    // No answer at all (a dropped connection) leaves the outcome unknown.
+    const dropped: StudioServerDeps = { ...stack.deps, vendorFetch: async () => { throw new TypeError("connection reset"); } };
+    expect(await ask(dropped).then(() => null, (thrown: unknown) => thrown)).toMatchObject({ answer: "unknown" });
   } finally { await stack.close(); }
 });
 

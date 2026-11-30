@@ -5,7 +5,7 @@ import { studioDigest, type StudioRuntime } from "./contract.ts";
 import type { StudioAddress } from "./controller-core.ts";
 import { assertStudioWorkActive, readStudioWorkFence } from "./resume-hold.ts";
 
-export type StudioSendKind = "count" | "files" | "gcs" | "decoder";
+export type StudioSendKind = "count" | "files" | "gcs" | "decoder" | "mail";
 /**
  * Which index a permit is armed in. Board object writes have their own, so a run of failed or refused ones fills only
  * their own capacity and can never refuse a model call, an interpretation or a review media send (#291). Archive and Pause
@@ -48,7 +48,7 @@ export interface StudioSendPermitInput {
 const MAX_PERMITS = 32;
 const uuid = /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/;
 const digest = /^sha256:[0-9a-f]{64}$/;
-const kinds: readonly StudioSendKind[] = ["count", "files", "gcs", "decoder"];
+const kinds: readonly StudioSendKind[] = ["count", "files", "gcs", "decoder", "mail"];
 const CAPACITIES: readonly StudioSendCapacity[] = ["send", "board"];
 const FORMATS: Readonly<Record<StudioSendCapacity, StudioSendIndexFormat>> = { send: "studio-send-permits-v1", board: "studio-board-permits-v1" };
 /** The send index holds every permit but a board object write's, `gcs` records for review staging and promotion included. */
