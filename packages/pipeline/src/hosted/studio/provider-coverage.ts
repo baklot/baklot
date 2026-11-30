@@ -147,7 +147,7 @@ export async function studioCapabilityMatrix(db: StateDatabase, accountId: strin
    const worst = classes.reduce((a, b) => rank(a.state) <= rank(b.state) ? a : b);
    const different = classes.filter((item) => item.state !== worst.state || item.text !== worst.text);
    const requestDependent = classes.some((item) => item.requestDependent);
-   return { kind: kind.id, state: worst.state, text: worst.text, detail: different.length === 0 ? null : different.map((item) => `${item.label}: ${item.text}`).join(". "), requestDependent, requestNote: requestDependent ? "The model must be able to represent the request." : null, classes };
+   return { kind: kind.id, state: worst.state, text: worst.text, detail: different.length === 0 ? null : classes.map((item) => `${item.label}: ${item.text}${item.text.endsWith(".") ? "" : "."}`).join(" "), requestDependent, requestNote: requestDependent ? "The model must be able to represent the request." : null, classes };
   });
   return { provider, name: PROVIDER_RECORDS[provider]!.name, path: `/account/providers/${encodeURIComponent(provider)}`, cells };
  });

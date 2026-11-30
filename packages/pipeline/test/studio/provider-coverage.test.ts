@@ -102,5 +102,7 @@ test("mixed classes show the worst state and name the difference", async () => {
  const cell = matrix.rows.find((row) => row.provider === "fal")!.cells.find((item) => item.kind === "stills")!;
  expect(cell.state).toBe("not_capable");
  expect(cell.detail).toContain("Proof-of-concept sketches: Ready");
+ expect(cell.detail).toContain("Shot stills: Its models are not confirmed");
+ expect(cell.detail).not.toContain("..");
  expect(cell.classes.find((item) => item.operationClass === "shot-still")!.state).toBe("not_capable");
 });
