@@ -16,7 +16,7 @@ import { lockStudioProduce, resolveStudioUnits } from "../../src/hosted/studio/l
 import { stage as packageStage } from "../../src/hosted/studio/stages/package.ts";
 import type { StudioRuntime } from "../../src/hosted/studio/contract.ts";
 import type { StudioMeasurePort } from "../../src/hosted/studio/instruments/media/port.ts";
-import type { DeliveryWork } from "../../../core/src/studio/delivery-work.ts";
+import type { DeliveryWork, PackageOutputs } from "../../../core/src/studio/delivery-work.ts";
 import { StateConflict, hostedAccountKey, hostedActionPath, type Action, type StateDatabase, type StateTransaction } from "../../src/hosted/production-state.ts";
 import { validateReviewSource } from "../../../core/src/studio/review-media.ts";
 import { validateScript } from "../../../core/src/studio/documents/script.ts";
@@ -396,6 +396,7 @@ test("a crashed package resumes after its manifest without making a new revision
     await expect(runStudioDeliveryWork(runtime, ADDRESS, id!, { runner: "crashed" })).rejects.toThrow("crash after manifest");
     const before = await readStudioArtifact(world.db, { ...ADDRESS, artifactId: "delivery-manifest" });
     if (!before) throw new Error("missing manifest");
+    expect(before.revision.revision).toBe(1);
     const owner = person(ADDRESS.accountId);
     const view = await readStudioStageCallView(runtime, ADDRESS, owner, "continuity", {
       reads: { release: world.release, agentGrants: [] }, hasPasskey: false, timeZone: "UTC",
@@ -560,9 +561,10 @@ test("package work stopped after its gate is reclaimed after its lease and reuse
     const runtime = { ...rt, clock: () => now };
     const [id] = await advanceStudioDeliveryWork(runtime, ADDRESS, { kind: "state", cause: "before-crash" });
     if (!id) throw new Error("missing package work");
+    let handoff: PackageOutputs["handoff"] | null = null;
     await expect(runStudioDeliveryWork(runtime, ADDRESS, id!, { runner: "crashed", execute: {
       masters: async () => { throw new Error("unexpected masters"); },
-      package: async (...args) => { await runStudioPackageWork(...args); throw new Error("crash after gate"); },
+      package: async (...args) => { handoff = (await runStudioPackageWork(...args)).handoff; throw new Error("crash after gate"); },
     } })).rejects.toThrow("crash after gate");
     const manifest = await readStudioArtifact(world.db, { ...ADDRESS, artifactId: "delivery-manifest" });
     if (!manifest) throw new Error("missing manifest");
@@ -582,6 +584,8 @@ test("package work stopped after its gate is reclaimed after its lease and reuse
     const resumed = await runStudioDeliveryWork({ ...runtime, measure: measuring("pass") }, ADDRESS, id!, { runner: "resumed" });
     expect(resumed.state).toBe("finished");
     expect(resumed.outputs?.kind === "package" && resumed.outputs.gate).toEqual({ actionId: gates[0]!.id, result: "pass" });
+    expect(handoff).not.toBeNull();
+    expect(resumed.outputs?.kind === "package" && resumed.outputs.handoff).toEqual(handoff);
     expect((await readStudioArtifact(world.db, { ...ADDRESS, artifactId: "delivery-manifest" }))?.revision).toEqual(manifest.revision);
     expect((await studioReviewMediaFor(world.db, ADDRESS, "package", manifest.revision.revision))?.record.id).toBe(media?.record.id);
     expect(await world.db.get<Action>(hostedActionPath(ADDRESS.accountId, gates[0]!.id))).toMatchObject({ id: gates[0]!.id, status: "succeeded" });
