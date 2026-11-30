@@ -2,7 +2,7 @@ import type { ArtifactRef } from "../../../../../core/src/studio/common.ts";
 import { validateRecordingSet } from "../../../../../core/src/studio/documents/recording-set.ts";
 import { validateSoundEdit } from "../../../../../core/src/studio/documents/sound-edit.ts";
 import { studioFinalProgramArtifact, type StudioBindingState } from "../contract.ts";
-import { studioRecordingLineage } from "../editorial/audio-lineage.ts";
+import { studioRecordingLineage } from "./lineage.ts";
 
 /**
  * The exact recording revisions the locked cut is made from: those its sound edit places, and the program mix it made, whose

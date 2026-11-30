@@ -7,7 +7,7 @@ import type { StudioAddress } from "../controller-core.ts";
 import { StudioStageCallRefused, type StageId } from "../stage-calls.ts";
 import { captureStudioAudioConsent, studioAudioReviewConsent } from "./consent.ts";
 import { lockedCutRecordings } from "./cut-recordings.ts";
-import { studioRecordingLineage } from "../editorial/audio-lineage.ts";
+import { studioRecordingLineage } from "./lineage.ts";
 import { validateRecordingSet } from "../../../../../core/src/studio/documents/recording-set.ts";
 
 /** The stage view's own line for material whose recording consent is not on record. */

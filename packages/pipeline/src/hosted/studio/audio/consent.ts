@@ -5,6 +5,7 @@ import { validateStudioPointer, validateStudioRevision, type StudioPointer, type
 import type { RightsRecord } from "../../../../../core/src/studio/rights.ts";
 import { hostedProductionPath, type Production, type StateDatabase, type StateTransaction } from "../../production-state.ts";
 import { studioArtifactFence } from "../artifact-store.ts";
+import { STUDIO_RECORDING_DERIVED_TYPES } from "./lineage.ts";
 import { productionMedium, readStudioCommission } from "../commission-store.ts";
 import { studioArtifactIndexPath, studioArtifactPointerPath, studioArtifactRevisionPath, studioDigest, type StudioArtifactIndex, type StudioBindingState } from "../contract.ts";
 import { loadStudioBindingState } from "../controller.ts";
@@ -99,7 +100,11 @@ function studioRecordingUsesConsent(records: readonly RightsRecord[], recordingI
 
 type LinkedConsentPlan = { readonly productionId: string; readonly plan: ProductionPlanAudioV1 | null; readonly fence: string };
 export type StudioAudioConsentSnapshot = { readonly medium: "picture" } | {
- readonly medium: "audio"; readonly plan: ProductionPlanAudioV1 | null; readonly fence: string;
+ /**
+  * `fence` is the production's whole artifact fence, for a view that must match what it was read against. `consentFence` leaves out the types made from
+  * recordings, which cannot change the plan the snapshot holds: a transcript or a render written while a copy is made must not fail the copy.
+  */
+ readonly medium: "audio"; readonly plan: ProductionPlanAudioV1 | null; readonly fence: string; readonly consentFence: string;
  readonly linked: readonly LinkedConsentPlan[];
 };
 
@@ -110,12 +115,14 @@ export async function captureStudioAudioConsent(db: StateDatabase, address: Stud
  const pending = [address.productionId];
  const productions = new Set<string>();
  let primary: LinkedConsentPlan | null = null;
+ let primaryConsentFence = "";
  while (pending.length > 0 && productions.size < 64) {
   const productionId = pending.pop()!;
   if (productions.has(productionId)) continue;
   productions.add(productionId);
   const current = { accountId: address.accountId, productionId };
   const fence = await studioArtifactFence(db, current);
+  if (productionId === address.productionId) primaryConsentFence = await studioArtifactFence(db, current, STUDIO_RECORDING_DERIVED_TYPES);
   let state: StudioBindingState;
   try { state = await loadStudioBindingState(db, current); }
   catch (error) {
@@ -174,7 +181,7 @@ export async function captureStudioAudioConsent(db: StateDatabase, address: Stud
   }
  }
  if (primary === null) throw new Error("audio consent binding unavailable");
- return { medium: "audio", plan: primary.plan, fence: primary.fence, linked };
+ return { medium: "audio", plan: primary.plan, fence: primary.fence, consentFence: primaryConsentFence, linked };
 }
 
 export type StudioAudioConsentScope = { readonly refs: readonly ArtifactRef[]; readonly digests: readonly string[] };
@@ -348,7 +355,7 @@ export async function studioAudioConsentHold(reader: Pick<StateTransaction, "get
 export async function studioAudioReviewConsent(reader: Pick<StateTransaction, "get">, address: StudioAddress, at: string, snapshot: StudioAudioConsentSnapshot, scope: StudioAudioConsentScope): Promise<StudioRecordingConsent> {
  const commission = await readStudioCommission(reader, address);
  if (commission?.medium !== "audio") return { covered: true };
- if (snapshot.medium !== "audio" || await studioArtifactFence(reader, address) !== snapshot.fence) return MISSING;
+ if (snapshot.medium !== "audio" || await studioArtifactFence(reader, address, STUDIO_RECORDING_DERIVED_TYPES) !== snapshot.consentFence) return MISSING;
  const indexed = await indexedMediaRefs(reader, address, scope.digests);
  if (indexed === null) return MISSING;
  return studioAudioConsentHold(reader, address, at, snapshot.plan, { refs: [...scope.refs, ...indexed], digests: scope.digests }, snapshot.linked);

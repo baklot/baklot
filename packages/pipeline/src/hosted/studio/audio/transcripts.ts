@@ -1,4 +1,5 @@
 import { randomUUID } from "node:crypto";
+import { STUDIO_RECORDING_DERIVED_TYPES } from "./lineage.ts";
 import { TRANSCRIBE_TIMEOUT_MS } from "../../../../../bridge/src/sandbox-launch.ts";
 import type { ArtifactRef } from "../../../../../core/src/studio/common.ts";
 import { validateRecordingSet } from "../../../../../core/src/studio/documents/recording-set.ts";
@@ -50,7 +51,7 @@ export async function readStudioTranscripts(db: StateDatabase, address: StudioAd
   const current = await db.transaction(async (tx) => {
    const pointer = await tx.get<StudioPointer>(studioArtifactPointerPath(address.accountId, address.productionId, "recording-set"));
    if (!pointer || pointer.revision !== set.pointer.revision || pointer.digest !== set.pointer.digest) return null;
-   if (snapshot.medium === "audio" && await studioArtifactFence(tx, address) !== snapshot.fence) return null;
+   if (snapshot.medium === "audio" && await studioArtifactFence(tx, address, STUDIO_RECORDING_DERIVED_TYPES) !== snapshot.consentFence) return null;
    const at = new Date(clock()).toISOString();
    const result: StudioTranscriptRead[] = [];
    for (const [index, item] of parsed.value.items.entries()) {

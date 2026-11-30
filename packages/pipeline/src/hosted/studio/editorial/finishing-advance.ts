@@ -30,7 +30,7 @@ import { recordFinishingTechnique } from "../techniques/finishing-run.ts";
 import { writeStudioCaptions } from "./captions.ts";
 import { cutModelOfVersion, type StudioCutModel } from "./cut-model.ts";
 import { readMediaFacts } from "./facts.ts";
-import { studioRecordingLineage } from "./audio-lineage.ts";
+import { studioRecordingLineage } from "../audio/lineage.ts";
 import { canMakeFinal, colorReelModel, editorialStageScope, finishingInputStages, finishingLock, finishingStatusPath } from "./finishing-candidates.ts";
 import { editorialPlanFacts } from "./timing.ts";
 import { cutPlan, pausesPlan, reelPlan } from "./plans.ts";

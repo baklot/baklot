@@ -52,6 +52,7 @@ import { readStudioRightsRecord } from "./rights-ledger.ts";
 import { studioSharedFreezePath } from "./shared-freeze.ts";
 import type { StudioReviewHead, StudioReviewVersionState } from "./review-records.ts";
 import { isStudioLibrary, STUDIO_LIBRARY_PRODUCTION_ID } from "./library.ts";
+import { STUDIO_RECORDING_LINEAGE, studioContentLineage } from "./audio/lineage.ts";
 import { readStudioAudioPlanProvenance, studioAudioPlanProvenancePath, type StudioAudioPlanProvenance } from "./audio/plan-provenance.ts";
 
 export type StudioGenerator = NonNullable<StudioRevision["generator"]>;
@@ -409,7 +410,14 @@ export async function prepareStudioArtifactRevision(tx: StateTransaction, prepar
   if (write.operationId !== undefined) candidate.operationId = write.operationId;
   if (write.proposalId !== undefined) candidate.proposalId = write.proposalId;
   if (write.generator !== undefined) candidate.generator = write.generator;
-  if (write.inputs !== undefined) candidate.inputs = [...write.inputs];
+  // The recordings the content names, and the take each timeline passage plays, are recorded as the revision's inputs by the store, so the consent walk
+  // reaches the takes of every edit document whoever wrote it. A picture write names none and gains no key and no read.
+  const lineage = content !== null && STUDIO_RECORDING_LINEAGE[type]?.from === "content" ? await studioContentLineage(tx, { accountId, productionId }, type, content) : [];
+  if (write.inputs !== undefined || lineage.length > 0) {
+    const named = new Map<string, ArtifactRef>();
+    for (const ref of [...(write.inputs ?? []), ...lineage]) if (!named.has(`${ref.artifactId}@${ref.revision}`)) named.set(`${ref.artifactId}@${ref.revision}`, ref);
+    candidate.inputs = [...named.values()];
+  }
   if (write.inputDigest !== undefined) candidate.inputDigest = write.inputDigest;
   if (consumed !== undefined) candidate.consumedSharedAssets = [...consumed];
   const checked = validateStudioRevision(candidate);
@@ -583,9 +591,9 @@ export async function loadStudioArtifacts(db: StateDatabase, address: { readonly
  * Fences the production's artifact indexes and, when placed, the shared inputs and release approval it inherits.
  * A caller reads it beside its binding and again inside the transaction that commits work from that binding.
  */
-export async function studioArtifactFence(reader: Pick<StateTransaction, "get">, address: { readonly accountId: string; readonly productionId: string }): Promise<string> {
+export async function studioArtifactFence(reader: Pick<StateTransaction, "get">, address: { readonly accountId: string; readonly productionId: string }, skip?: ReadonlySet<ArtifactType>): Promise<string> {
   const entries: Record<string, StudioArtifactIndex["entries"]> = {};
-  const types = artifactTypeSchema.options;
+  const types = skip === undefined ? artifactTypeSchema.options : artifactTypeSchema.options.filter((type) => !skip.has(type));
   const indexes = await Promise.allSettled(types.map((type) =>
     Promise.resolve().then(() => reader.get<StudioArtifactIndex>(studioArtifactIndexPath(address.accountId, address.productionId, type))),
   ));

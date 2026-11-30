@@ -28,7 +28,7 @@ import { recordAcceptedEditorialCalls } from "./candidate-acceptance.ts";
 import { cutModelOf, cutModelOfVersion, type StudioCutModel } from "./cut-model.ts";
 import { readMediaFacts } from "./facts.ts";
 import { advanceFinalLock, advanceFinishing, completeFinishingRender } from "./finishing-advance.ts";
-import { studioRecordingLineage } from "./audio-lineage.ts";
+import { studioRecordingLineage } from "../audio/lineage.ts";
 import { advanceCutGates } from "./gates.ts";
 import { cutPlan, probePlan, type ProgramInputs } from "./plans.ts";
 import { requestEditorialRender } from "./renders.ts";
