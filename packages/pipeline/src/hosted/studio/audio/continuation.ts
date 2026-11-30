@@ -46,8 +46,8 @@ export async function studioListeningRoughDue(rt: StudioRuntime, address: Studio
 }
 
 /** Only the acceptance committed last can have priced the missing listening sources. */
-async function listeningBudget(
-  rt: StudioRuntime, address: StudioAddress, startedBy: StudioAgentWorkRecord["startedBy"],
+export async function listeningBudget(
+  rt: StudioRuntime, address: StudioAddress, startedBy: Pick<StudioAgentWorkRecord["startedBy"], "id">,
   accepted: StudioListeningRoughAuthorization["stages"], latest: StudioListeningAcceptance | null,
 ): Promise<string | undefined> {
   if (latest === null || latest.budgetId === null) return undefined;

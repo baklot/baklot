@@ -17,6 +17,7 @@ import type { StatusReasonCode } from "../../../../core/src/studio/common.ts";
 import { loadProviderCatalog } from "../provider-catalog.ts";
 import { capIn } from "./admission.ts";
 import { studioClassReadiness } from "./class-readiness.ts";
+import { productionMedium } from "./commission-store.ts";
 import type { StudioRuntime } from "./contract.ts";
 import { readStudioPolicy } from "./production.ts";
 import { isStudioState } from "./kind.ts";
@@ -355,6 +356,7 @@ export async function studioClassCeiling(rt: StudioRuntime, address: StudioAddre
   const record = await db.get<Production>(hostedProductionPath(address.accountId, address.productionId));
   if (record === null || record.id !== address.productionId || !isStudioState(record.state)) return { kind: "held", reason: "route_unavailable" };
   const policy = await readStudioPolicy(db, address);
+  const medium = await productionMedium(db, address);
   const commercial = policy.nonCommercial !== true;
   const headroom = (budget: Budget): bigint => {
    const value = BigInt(budget.limitMicros) - BigInt(budget.spentMicros);
@@ -399,7 +401,7 @@ export async function studioClassCeiling(rt: StudioRuntime, address: StudioAddre
     cap = BigInt(configured.maxOperationMicroUsd);
     classCaps.set(item.operationClass, cap);
    }
-   const stationId = owningStation(item.operationClass, item.stageId);
+   const stationId = owningStation(item.operationClass, item.stageId, medium);
    let station = stations.get(stationId);
    if (station === undefined) {
     station = { budget: validate(await db.get<Budget>(stationBudgetPath(address.accountId, address.productionId, stationId))), need: 0n };

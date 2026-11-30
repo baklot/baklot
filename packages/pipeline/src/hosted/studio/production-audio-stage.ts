@@ -27,7 +27,7 @@ import { readStudioProductionChecks, type StudioShotCheck } from "./production-c
 const TRACK: Readonly<Record<StudioAudioStage, { readonly id: string; readonly title: string }>> = {
   voice: { id: "A1", title: "The narration" }, score: { id: "A2", title: "The music" }, sound: { id: "A3", title: "The sound effects" },
 };
-export const STUDIO_AUDIO_UNPRICED = "What is still to be made here has no confirmed price, so nothing is sent. Send it back with a note and the most it can cost is shown before you confirm.";
+export const STUDIO_AUDIO_UNPRICED = "What is still to be made here has no confirmed price, so nothing is sent. When a price is available, the owner can confirm it with Make again here.";
 export const AUDIO_BEING_MADE = "The sound is being put together for you to hear.";
 
 /** `m:ss` of a program frame. */

@@ -220,9 +220,8 @@ export async function readStudioMediaStep(
 }
 
 /**
- * The first attempt of a unit that is not behind a step that has ended and has not been asked for again. A step that ended held or failed before
- * the person's newest Send back is passed over (the send back asked for it again); one that ended after it, or with no Send back, is the unit's
- * state. A step held with `submission_unknown` is never passed over: its reservation stands.
+ * The first attempt not answered by a later request. Failed or other retryable holds before a Send back are passed over.
+ * A price hold keeps its attempt for a newly confirmed request; an unknown submission keeps its reservation and cannot be retried.
  */
 export async function studioAudioFrontStep(
   db: StudioReader, address: StudioAddress, unit: StudioAudioUnit, owedAt: number | null,
@@ -231,13 +230,13 @@ export async function studioAudioFrontStep(
     const step = await readStudioMediaStep(db, address, { unit: unit.mediaUnit, operationClass: unit.operationClass, attempt });
     if (step.kind === "none" || step.kind === "in_flight") return { attempt, step };
     if (step.kind === "result") continue;
-    if (owedAt !== null && step.at < owedAt && (step.kind === "failed" || step.retryable)) continue;
+    if (owedAt !== null && step.at < owedAt && (step.kind === "failed" || (step.retryable && step.reason !== "spend_refused"))) continue;
     return { attempt, step };
   }
   return { attempt: unit.nextAttempt + 50, step: { kind: "failed", detail: "Every attempt of this step has been used.", at: 0 } };
 }
 
-export const STUDIO_AUDIO_NO_PRICE = "No price was confirmed for this make. Set a spending limit, then accept or send back again so the price is shown first.";
+export const STUDIO_AUDIO_NO_PRICE = "No price was confirmed for this make. Set a spending limit, then confirm the Make again price on this stage.";
 
 /** The decisions of a production's review, as budget resolution reads them. */
 export type StudioReviewedDecisions = StudioReviewState;

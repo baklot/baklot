@@ -88,6 +88,8 @@ export interface StudioMediaEnqueueOptions {
  readonly studioStudySource?: StudioStudySource;
  /** The confirmed price the job's operations count against. Absent, a study takes its call's, and a paid animatic source the standing greenlight's. */
  readonly spendBudgetId?: string;
+ /** Replan only a proven-unsent audio price hold under a new, transactionally checked request. */
+ readonly replanAudioPriceHold?: boolean;
  /** Runs inside the enqueue transaction after the media fence and before the action is written; a throw writes nothing. */
  readonly guard?: (tx: StateTransaction, actionId: string) => Promise<(() => void) | void>;
 }
@@ -513,16 +515,26 @@ export async function enqueueStudioMediaJob(db: StateDatabase, address: StudioAd
   : value.requiresGreenlight === true ? await animaticGreenlightBudgetId(db, address, options.release ?? null) : undefined);
  const existingJob = async (observed: Action): Promise<{ readonly actionId: string; readonly payload: StudioMediaActionPayload }> => {
   const original = payloadOf(observed, address);
-  if (original.logicalStepId !== logicalStepId || original.inputDigest !== inputDigest) throw new StateConflict("media logical step was already queued with different input");
+  const replan = options.replanAudioPriceHold === true && options.guard !== undefined && ["final-voice", "score", "sound-effect"].includes(value.operationClass);
+  if (options.replanAudioPriceHold === true && !replan) throw new StateConflict("audio replan requires its request guard");
+  const changed = original.inputDigest !== inputDigest;
+  if (original.logicalStepId !== logicalStepId || (changed && !replan)) throw new StateConflict("media logical step was already queued with different input");
   if (options.studioStudySource !== undefined && JSON.stringify(observed.studioStudySource) !== JSON.stringify(options.studioStudySource)) throw new StateConflict("media study source changed");
   const outcome = observed.result;
   if (observed.status !== "succeeded" || outcome === null || typeof outcome !== "object" || Array.isArray(outcome)
    || outcome.outcome !== "held" || outcome.reason !== "spend_refused" || spendBudgetId === undefined
-   || spendBudgetId === observed.spendBudgetId || !studioSpendNeedsConfirmedPrice(address, value.operationClass)) return { actionId, payload: original };
+   || spendBudgetId === observed.spendBudgetId || !studioSpendNeedsConfirmedPrice(address, value.operationClass)) {
+   if (changed) throw new StateConflict("media logical step was already queued with different input");
+   return { actionId, payload: original };
+  }
 
   // A study's source snapshot includes the production revision, which enqueue and finish themselves move. Everything else,
   // including the original source and the greenlight/listening requirements, remains part of the action being re-armed.
   const comparable = (payload: StudioMediaActionPayload): unknown => {
+   if (replan) {
+    const { draft: _draft, inputDigest: _inputDigest, ...unchanged } = payload;
+    return unchanged;
+   }
    if (payload.studyAuthorization === undefined) return payload;
    const { production: _production, ...source } = payload.studyAuthorization.source;
    return { ...payload, studyAuthorization: { ...payload.studyAuthorization, source } };
@@ -589,7 +601,7 @@ export async function enqueueStudioMediaJob(db: StateDatabase, address: StudioAd
    const writeRequest = options.guard === undefined ? undefined : await options.guard(tx, actionId);
    const now = clock();
    const markOpen = await prepareStudioOpenWork(tx, address, now);
-   const nextPayload = expectedOrdinal === payload.expectedOrdinal ? payload : { ...payload, expectedOrdinal };
+   const nextPayload = replan ? { ...requested, expectedOrdinal } : expectedOrdinal === payload.expectedOrdinal ? payload : { ...payload, expectedOrdinal };
    const { workEpoch: _workEpoch, ...withoutLease } = action!;
    const nextAction: Action = { ...withoutLease, status: "pending", owner: null, claimId: null, expiresAtMs: null, result: null, spendBudgetId, payload: asJson(nextPayload), updatedAtMs: now };
    const nextProduction: Production = { ...currentProduction, revision: currentProduction.revision + 1, updatedAtMs: now };

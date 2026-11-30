@@ -31,6 +31,8 @@ import { STUDIO_TITLE_FORMAT, studioTitlePath } from "../../src/hosted/studio/ti
 import { runtimeOver } from "./fixtures/change-harness.ts";
 import { withSimulatedHoldWriterCutover } from "./fixtures/hold-cutover-simulation.ts";
 import { DEPS, acceptStage, makeAll, ownedWorld, sourcesCards, stillsHeldWorld } from "./fixtures/l-prod-world.ts";
+import { acceptAudioInputs, audioWorld } from "./fixtures/l-prod-audio-world.ts";
+import { audioCatalog, setCaps } from "./fixtures/l-prod-audio-spend.ts";
 import { ACCOUNT, ADDRESS, APPROVER, clock, runGate } from "./fixtures/produce-flow.ts";
 import { f3Documents, f3Policy, f3Release } from "./fixtures/produce-production.ts";
 
@@ -54,7 +56,7 @@ function expectMemberHasNoAmounts(value: unknown, path = "view"): void {
   }
 }
 
-async function invite(db: StateDatabase): Promise<StudioAccess> {
+async function invite(db: StateDatabase, role: "approver" | "delegate" = "approver"): Promise<StudioAccess> {
   const email = "approver@example.test", invitationId = "inv_member_no_amounts";
   const production = await db.get<Production>(hostedProductionPath(ACCOUNT, ADDRESS.productionId));
   const version = (production?.state as Record<string, unknown> | undefined)?.["policyVersion"];
@@ -63,12 +65,12 @@ async function invite(db: StateDatabase): Promise<StudioAccess> {
   const original = await db.get<StudioPolicySnapshot>(path);
   if (original === null) throw new Error("policy missing");
   const policy = { ...original, memberships: original.memberships.filter((grant) => grant.principal.kind !== "person" || grant.principal.accountId !== APPROVER.accountId) };
-  const plan = planStudioInvitation({ address: ADDRESS, owner, ownerEmail: "owner@example.test", email, role: "approver", accountId: APPROVER.accountId, invitationId, policy, invitations: [], createdAt: new Date(clock()).toISOString() });
+  const plan = planStudioInvitation({ address: ADDRESS, owner, ownerEmail: "owner@example.test", email, role, accountId: APPROVER.accountId, invitationId, policy, invitations: [], createdAt: new Date(clock()).toISOString() });
   await db.transaction(async (tx) => {
     tx.set(path, { ...policy, memberships: plan.memberships });
     tx.set(studioInvitationPath(ADDRESS, invitationId), plan.invitation);
     tx.set(studioInvitationIndexPath(ADDRESS), { ids: [invitationId] });
-    tx.set(studioMemberIndexPath(APPROVER.accountId), { format: "studio-member-v1", productions: [{ ownerAccountId: ACCOUNT, productionId: ADDRESS.productionId, invitationId, role: "approver" }] });
+    tx.set(studioMemberIndexPath(APPROVER.accountId), { format: "studio-member-v1", productions: [{ ownerAccountId: ACCOUNT, productionId: ADDRESS.productionId, invitationId, role }] });
     tx.set(studioInviteeIndexPath(email), { format: "studio-invitee-v1", entries: [{ ownerAccountId: ACCOUNT, productionId: ADDRESS.productionId, invitationId }] });
     tx.set(`studioAccounts/${APPROVER.accountId}`, { format: "studio-account-v1", email });
   });
@@ -175,5 +177,25 @@ test("an invited approver sees an amount-free Storyboard when a study awaits Mak
   expect(ownerView.status.line).toMatch(/Make again starts.*at most \$/);
   const member = await readScopedStudioStageView(rt, access, "storyboard", opts, noGrants);
   expect(member.status.line).toBe("The owner can start this step again.");
+  expectMemberHasNoAmounts(member);
+}, 75_000);
+
+test("an invited delegate never receives a held narration Make again price", async () => {
+  const base = await audioWorld({ sound: true, decisionBudgets: false });
+  const world = { ...base, rt: { ...base.rt, catalog: audioCatalog().entries } };
+  await setCaps(world, { "final-voice": 5_000_000, score: 5_000_000, "sound-effect": 5_000_000 });
+  await acceptAudioInputs(world, { confirmed: false });
+  await world.db.transaction(async (tx) => {
+    const policy = await tx.get<StudioPolicySnapshot>(studioPolicyPath(ACCOUNT, ADDRESS.productionId, 1));
+    if (!policy) throw new Error("fixture policy missing");
+    tx.set(studioPolicyPath(ACCOUNT, ADDRESS.productionId, 1), { ...policy, memberships: policy.memberships.map((grant) => grant.scope === "account" && grant.role === "owner" ? { ...grant, principal: owner } : grant) });
+    tx.set(studioTitlePath(ACCOUNT, ADDRESS.productionId), { format: STUDIO_TITLE_FORMAT, title: "Held narration" });
+    tx.set(`studioAccounts/${ACCOUNT}`, { format: "studio-account-v1", email: "owner@example.test" });
+  });
+  const access = await invite(world.db, "delegate");
+  const opts = options(world.release);
+  const ownerView = await readStudioStageView(world.rt, ADDRESS, owner, "voice", opts);
+  expect(ownerView.status.line).toMatch(/Make again starts.*at most \$/);
+  const member = await readScopedStudioStageView(world.rt, access, "voice", opts, noGrants);
   expectMemberHasNoAmounts(member);
 }, 75_000);

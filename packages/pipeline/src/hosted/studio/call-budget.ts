@@ -42,7 +42,9 @@ export interface StudioCallBudget {
   readonly confirmedRound?: string | null;
   readonly stageId?: string;
   readonly authorizedEpoch?: string | null;
-  readonly decisionKind?: "accept" | "send_back" | "choose";
+  /** Identity of the confirmed work and held states, excluding all amounts. */
+  readonly whatDigest?: string;
+  readonly decisionKind?: "accept" | "send_back" | "choose" | "make_again" | "retry";
   readonly choice?: string | null;
   readonly subjects?: readonly ({ readonly kind: "production" } | { readonly kind: "shot"; readonly shotId: string })[];
 }

@@ -2260,6 +2260,42 @@ async function viewOnce(rt: StudioRuntime, address: StudioAddress, person: Studi
     status = { ...status, stamp: "held", word: "Held", line: heldPrice.line, links };
     call = { kind: "waiting", line: heldPrice.line, question: selected.definition.question, target: null, invite: null, links, retry: true, ...(heldPrice.digest === null ? {} : { priceDigest: heldPrice.digest }) };
   }
+  if (projection.scope.medium === "audio" && stageId === "screening" && selected.notApplicable === null) {
+    // The listening-price reader imports stage pricing, which imports this module.
+    const { studioListeningAwaitingPrice, studioListeningHeldPrice } = await import("./audio/listening-price.ts");
+    const waiting = await studioListeningAwaitingPrice(rt, address);
+    if (waiting !== null) {
+      const price = await studioListeningHeldPrice(rt, address, waiting);
+      const links = [...price.links];
+      status = { ...status, stamp: "held", word: "Held", line: price.line, links };
+      call = { kind: "waiting", line: price.line, question: selected.definition.question, target: null, invite: null, links,
+        ...(price.digest === null ? {} : { retry: true, priceDigest: price.digest }) };
+    }
+  }
+  if (projection.scope.medium !== "audio" && (stageId === "voice" || stageId === "score" || stageId === "sound") && selected.notApplicable === null) {
+    // The audio price reader uses stage pricing, which imports this module.
+    const { studioAudioAwaitingPrice, studioAudioHeldPrice } = await import("./audio/held-price.ts");
+    const waiting = await studioAudioAwaitingPrice(rt, address, stageId);
+    if (waiting !== null) {
+      const price = await studioAudioHeldPrice(rt, address, waiting);
+      const links = [...price.links];
+      status = { ...status, stamp: "held", word: "Held", line: price.line, links };
+      call = { kind: "waiting", line: price.line, question: selected.definition.question, target: null, invite: null, links,
+        ...(price.digest === null ? {} : { retry: true, priceDigest: price.digest }) };
+    }
+  }
+  if (projection.scope.medium !== "audio" && stageId === "takes" && selected.notApplicable === null) {
+    // Lip sync pricing uses the stage view through the pricing engine.
+    const { studioLipSyncAwaitingPrice, studioLipSyncHeldPrice } = await import("./audio/lipsync-price.ts");
+    const waiting = await studioLipSyncAwaitingPrice(rt, address);
+    if (waiting !== null) {
+      const price = await studioLipSyncHeldPrice(rt, address, waiting);
+      const links = [...price.links];
+      status = { ...status, stamp: "held", word: "Held", line: price.line, links };
+      call = { kind: "waiting", line: price.line, question: selected.definition.question, target: null, invite: null, links,
+        ...(price.digest === null ? {} : { retry: true, priceDigest: price.digest }) };
+    }
+  }
   const waitingEditorialPrice = selected.notApplicable === null ? await studioEditorialPriceAwaiting(rt, address, stageId) : null;
   if (waitingEditorialPrice !== null && startsDetail?.quoteWorkId === undefined) {
     const priced = typeof startsDetail?.ceilings.accept === "number";
