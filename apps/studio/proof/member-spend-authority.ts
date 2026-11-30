@@ -187,9 +187,12 @@ export async function proveMemberSpendAuthority(stack: LaneStack): Promise<reado
     const confirmed = await post(stack.session.page, `${api}/stages/sources/price`, { viewDigest: ownerView.viewDigest, startsDigest: ownerView.call.startsDigest, call: "accept" });
     requireThat(confirmed.status === 200 && typeof confirmed.body.ceilingMicros === "number", `Sources price confirmation failed: ${JSON.stringify(confirmed)}`);
     const sourcesCeiling = confirmed.body.ceilingMicros;
-    const accepted = await post(approverSession.page, `${api}/stages/sources/calls/prepare`, { viewDigest: memberView.viewDigest, call: "accept" });
+    // The owner's confirmation changes what the member's page says: the member prepares from the refreshed view, not the one read before it.
+    const refreshed = await stageJson<StudioStageView>(approverSession.page, `${api}/stages/sources`);
+    requireThat(refreshed.call.kind === "decide" && refreshed.call.note === "The owner has confirmed the price.", `the member's refreshed Sources view did not say the price was confirmed: ${JSON.stringify(refreshed.call)}`);
+    const accepted = await post(approverSession.page, `${api}/stages/sources/calls/prepare`, { viewDigest: refreshed.viewDigest, call: "accept" });
     await Bun.sleep(5);
-    const second = await post(approverSession.page, `${api}/stages/sources/calls/prepare`, { viewDigest: memberView.viewDigest, call: "accept" });
+    const second = await post(approverSession.page, `${api}/stages/sources/calls/prepare`, { viewDigest: refreshed.viewDigest, call: "accept" });
     requireThat(accepted.status === 200 && second.status === 200 && typeof accepted.body.challengeId === "string" && typeof accepted.body.webAuthnChallenge === "string" && typeof second.body.challengeId === "string" && typeof second.body.webAuthnChallenge === "string" && accepted.body.challengeId !== second.body.challengeId, `Sources did not prepare two challenges: ${JSON.stringify({ accepted, second })}`);
     const firstAssertion = await assertPasskey(approverSession.page, accepted.body.webAuthnChallenge);
     const recorded = await post(approverSession.page, `${api}/stages/sources/calls/record`, { challengeId: accepted.body.challengeId, response: firstAssertion });
@@ -211,5 +214,7 @@ export async function proveMemberSpendAuthority(stack: LaneStack): Promise<reado
     await local.close();
     await stack.session.context.clearCookies();
     await stack.session.context.addCookies(cookies);
+    // The shared page was signed in to this proof's own stack above: it must not be left on that stack's closed origin, where the next lane's first request would fail.
+    await stack.session.page.goto(`${stack.local.origin}/studio/${encodeURIComponent(stack.productionId)}/brief`, { waitUntil: "load" });
   }
 }

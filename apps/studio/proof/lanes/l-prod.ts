@@ -127,7 +127,7 @@ async function spendProof(stack: LaneStack): Promise<readonly string[]> {
     await page.fill("#code", code);
     await page.click('form[data-action="sign-in"] button[type="submit"]');
     await page.waitForURL(/\/account\/passkey(?:\?.*)?$/);
-    await addVirtualPasskey(page);
+    const credentialId = await addVirtualPasskey(page);
 
     const root = `/api/studio/productions/${encodeURIComponent(ADDRESS.productionId)}`;
     const shown = await stageJson<StudioStageView>(page, `${root}/stages/sources`);
@@ -140,7 +140,7 @@ async function spendProof(stack: LaneStack): Promise<readonly string[]> {
     });
     const challenge = prepared.body as { challengeId?: unknown; webAuthnChallenge?: unknown };
     requireThat(prepared.status === 200 && typeof challenge.challengeId === "string" && typeof challenge.webAuthnChallenge === "string", `Sources prepare failed: ${JSON.stringify(prepared)}`);
-    const assertion = await assertPasskey(page, challenge.webAuthnChallenge);
+    const assertion = await assertPasskey(page, challenge.webAuthnChallenge, "required", credentialId);
     const recorded = await post(page, `${root}/stages/sources/calls/record`, { challengeId: challenge.challengeId, response: assertion });
     requireThat(recorded.status === 200, `Sources record failed: ${JSON.stringify(recorded)}`);
     const decisionId = studioCallBudgetId("decision", challenge.challengeId);
