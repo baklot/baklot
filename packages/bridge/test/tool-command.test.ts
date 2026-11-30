@@ -626,46 +626,62 @@ describe("declared tool command boundary", () => {
   });
 });
 
-describe("the interpreter a declared python3 command starts", () => {
-  const unused = join(tmpdir(), "no-such-interpreter");
-  test("is python3 on the command's PATH unless a local stack names one, and only a local stack can", async () => {
-    const { studioToolExecutable } = await import("../src/tool-command.ts");
-    expect(studioToolExecutable("python3", {})).toBe("python3");
-    expect(studioToolExecutable("python3", { BACKLOT_LOCAL_PYTHON: "" })).toBe("python3");
-    expect(studioToolExecutable("python3", { BACKLOT_LOCAL_PYTHON: process.execPath })).toBe(process.execPath);
-    // The setting replaces python3 only: a declared ffmpeg, or any other name, never changes.
-    expect(studioToolExecutable("ffmpeg", { BACKLOT_LOCAL_PYTHON: process.execPath })).toBe("ffmpeg");
-    // Production ignores it.
-    expect(studioToolExecutable("python3", { BACKLOT_LOCAL_PYTHON: process.execPath, NODE_ENV: "production" })).toBe("python3");
-    // An unusable setting is refused, not ignored.
-    expect(() => studioToolExecutable("python3", { BACKLOT_LOCAL_PYTHON: "python3" })).toThrow("absolute path");
-    expect(() => studioToolExecutable("python3", { BACKLOT_LOCAL_PYTHON: unused })).toThrow("absolute path");
+describe("the interpreter binding of a proof worker", () => {
+  async function traceJob(directory: string) {
+    const png = Buffer.alloc(24);
+    Buffer.from([137, 80, 78, 71, 13, 10, 26, 10]).copy(png); png.write("IHDR", 12);
+    const path = join(directory, "image.png");
+    await writeFile(path, png);
+    const bound = { path, digest: sha(png), mediaType: "image/png" };
+    const job = { directory, resolveInput: async (name: string) => ["vector.png", "plate.png", "picture.png"].includes(name) ? bound : null };
+    const params = { vector: "vector.png", plate: "plate.png", picture: "picture.png", red: 230, green: 57, blue: 70, tolerance: 8 };
+    return { job, params };
+  }
+  /** A venv outside the command's fixed PATH whose cv2 is a stub that only carries a version. */
+  async function stubVenv(directory: string): Promise<string> {
+    expect(Bun.spawnSync(["python3", "-m", "venv", "--without-pip", join(directory, "venv")]).exitCode).toBe(0);
+    const python = join(directory, "venv", "bin", "python");
+    const site = Bun.spawnSync([python, "-c", "import sysconfig; print(sysconfig.get_paths()['purelib'])"]).stdout.toString().trim();
+    await writeFile(join(site, "cv2.py"), "__version__ = '9.9.9'\n");
+    return python;
+  }
+
+  test("the receipt of a bound run names the interpreter and versions that ran, apart from the declared argv and the registry's version", async () => {
+    const directory = await mkdtemp(join(tmpdir(), "studio-interpreter-"));
+    try {
+      const python = await stubVenv(directory);
+      const { job, params } = await traceJob(directory);
+      const receipt = await runToolCommand(registry, "opencv", "trace-overlap", params, job, { pythonInterpreter: python });
+      expect(receipt.argv.slice(0, 3)).toEqual(["python3", "-I", "-c"]);
+      expect(receipt.tool).toEqual({ id: "opencv", version: registry.byId.opencv!.version });
+      expect(receipt.runtime).toEqual({ interpreter: join(await realpath(directory), "venv", "bin", "python"), python: expect.stringMatching(/^3\.\d+\.\d+/), cv2: "9.9.9" });
+    } finally { await rm(directory, { recursive: true, force: true }); }
   });
 
-  test("runs the declared opencv/trace-overlap on the named interpreter, which is not on the command's PATH, and records python3", async () => {
+  test("a run without the binding is unchanged: the same receipt fields, no runtime", async () => {
     const directory = await mkdtemp(join(tmpdir(), "studio-interpreter-"));
-    const before = process.env.BACKLOT_LOCAL_PYTHON;
     try {
-      // A stand-in for the interpreter that holds the provisioned dependencies in the real stack: here it only says it was the one started.
-      const interpreter = join(directory, "venv-python");
-      await writeFile(interpreter, "#!/bin/sh\necho '{\"started\":\"the named interpreter\"}'\n", { mode: 0o755 });
-      const png = Buffer.alloc(24);
-      Buffer.from([137, 80, 78, 71, 13, 10, 26, 10]).copy(png); png.write("IHDR", 12);
-      const path = join(directory, "image.png");
-      await writeFile(path, png);
-      const bound = { path, digest: sha(png), mediaType: "image/png" };
-      const job = { directory, resolveInput: async (name: string) => ["vector.png", "plate.png", "picture.png"].includes(name) ? bound : null };
-      const params = { vector: "vector.png", plate: "plate.png", picture: "picture.png", red: 230, green: 57, blue: 70, tolerance: 8 };
-      process.env.BACKLOT_LOCAL_PYTHON = interpreter;
-      const named = await runToolCommand(registry, "opencv", "trace-overlap", params, job);
-      expect(JSON.parse(named.stdout.toString())).toEqual({ started: "the named interpreter" });
-      expect(named.argv.slice(0, 3)).toEqual(["python3", "-I", "-c"]);
-      delete process.env.BACKLOT_LOCAL_PYTHON;
-      const imageDefault = await runToolCommand(registry, "opencv", "trace-overlap", params, job);
-      expect(imageDefault.stdout.toString()).not.toContain("the named interpreter");
-    } finally {
-      if (before === undefined) delete process.env.BACKLOT_LOCAL_PYTHON; else process.env.BACKLOT_LOCAL_PYTHON = before;
-      await rm(directory, { recursive: true, force: true });
-    }
+      const { job, params } = await traceJob(directory);
+      const receipt = await runToolCommand(registry, "opencv", "trace-overlap", params, job);
+      expect(Object.keys(receipt).sort()).toEqual(["argv", "exitCode", "outputs", "stderr", "stdout", "tool"]);
+      const other = await workspace();
+      try {
+        const ffprobe = await runToolCommand(registry, "ffprobe", "streams", { input: "audio.wav" }, other, { pythonInterpreter: join(directory, "unused") });
+        expect(Object.keys(ffprobe).sort()).toEqual(["argv", "exitCode", "outputs", "stderr", "stdout", "tool"]);
+      } finally { await rm(other.directory, { recursive: true, force: true }); }
+    } finally { await rm(directory, { recursive: true, force: true }); }
+  });
+
+  test("an unusable binding is refused, and an interpreter that does not report its versions is refused", async () => {
+    const directory = await mkdtemp(join(tmpdir(), "studio-interpreter-"));
+    try {
+      const { job, params } = await traceJob(directory);
+      await expect(runToolCommand(registry, "opencv", "trace-overlap", params, job, { pythonInterpreter: "python3" })).rejects.toThrow("absolute path");
+      await expect(runToolCommand(registry, "opencv", "trace-overlap", params, job, { pythonInterpreter: join(directory, "missing") })).rejects.toThrow("absolute path");
+      // A shell script cannot stand in for the interpreter: it does not answer the version probe.
+      const impostor = join(directory, "impostor");
+      await writeFile(impostor, "#!/bin/sh\necho '{\"footprintPixels\":1}'\n", { mode: 0o755 });
+      await expect(runToolCommand(registry, "opencv", "trace-overlap", params, job, { pythonInterpreter: impostor })).rejects.toThrow("did not report its versions");
+    } finally { await rm(directory, { recursive: true, force: true }); }
   });
 });
