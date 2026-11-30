@@ -6,7 +6,8 @@ import type { StudioArtifactSnapshot } from "../contract.ts";
 /**
  * The joins of a production (L-IJ 3.1): the hand-over between each two neighbouring shots, as the editor's working intent or the
  * contract transition (a match or a generated bridge) says. A pair inside a passage has no join of its own: the passage says how its
- * segments meet. A working intent replaces a contract match or a held generated bridge on the same pair.
+ * segments meet. A match replaces a working intent on the same pair unless it can only play as a plain cut; an intent replaces a held
+ * generated bridge, and a match that can only play as a plain cut (L-IJ 4.3).
  */
 export type StudioJoin =
   | { readonly kind: "intent"; readonly from: string; readonly to: string; readonly document: StoredTransitionIntent }
@@ -51,17 +52,17 @@ export function studioJoinsOf(plan: ProductionPlanV3, artifacts: ReadonlyMap<str
     const intent = validateStoredTransitionIntent(artifacts.get(`transition-intent/${id}`)?.content);
     if (contract !== undefined) {
       const checked = validateStoredTransition(contract);
-      if (checked.valid && intent.valid && intent.value.id === id) {
+      const relation = checked.valid ? checked.value.audioRelation : "none";
+      const shotId = relation === "j_cut" ? to : relation === "l_cut" ? from : null;
+      // A contract match whose J-cut or L-cut has no line to carry it plays as a plain cut (L-IJ 4.3); it is not a repair.
+      const fallback = checked.valid && checked.value.method === "match" && shotId !== null && checked.value.audioOverlapFrames !== undefined
+        && !plan.narration.some((cue) => cue.placement.shotId === shotId)
+        ? { relation: relation as "j_cut" | "l_cut", shotId } : undefined;
+      // A working intent replaces a held generated bridge, and a match that can only play as a plain cut. A match that plays keeps its pair.
+      if (checked.valid && intent.valid && intent.value.id === id && (checked.value.method === "generated_bridge" || fallback !== undefined)) {
         joins.push({ kind: "intent", from, to, document: intent.value });
       } else {
-        if (checked.valid) {
-          const relation = checked.value.audioRelation;
-          const shotId = relation === "j_cut" ? to : relation === "l_cut" ? from : null;
-          const fallback = checked.value.method === "match" && shotId !== null
-            && !plan.narration.some((cue) => cue.placement.shotId === shotId)
-            ? { relation: relation as "j_cut" | "l_cut", shotId } : undefined;
-          joins.push({ kind: "contract", from, to, document: checked.value, ...(fallback === undefined ? {} : { fallback }) });
-        }
+        if (checked.valid) joins.push({ kind: "contract", from, to, document: checked.value, ...(fallback === undefined ? {} : { fallback }) });
         if (intent.valid) replaced.push(intent.value);
       }
     } else if (intent.valid) {

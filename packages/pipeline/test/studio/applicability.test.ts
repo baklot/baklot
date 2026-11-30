@@ -7,10 +7,14 @@ const intent = { schemaVersion: 1, id: "SH001~SH002", from: "SH001", to: "SH002"
 function state(shots: number, options: { medium?: "picture" | "audio"; intent?: object; transitions?: object[]; passages?: object[]; narration?: object[] } = {}): StudioBindingState {
   const artifacts = new Map();
   if (options.intent) artifacts.set("transition-intent/SH001~SH002", { artifactId: "transition-intent/SH001~SH002", type: "transition-intent", revision: 1, digest: "intent", content: options.intent, inputDigest: null });
-  return { medium: options.medium, artifacts, plan: { ok: true, plan: {
-    shots: Array.from({ length: shots }, (_, i) => ({ id: `SH00${i + 1}` })), passages: options.passages ?? [],
-    transitions: options.transitions ?? [], narration: options.narration ?? [],
-  } } } as unknown as StudioBindingState;
+  return {
+    medium: options.medium, artifacts, plan: {
+      ok: true, plan: {
+        shots: Array.from({ length: shots }, (_, i) => ({ id: `SH00${i + 1}` })), passages: options.passages ?? [],
+        transitions: options.transitions ?? [], narration: options.narration ?? [],
+      }
+    }
+  } as unknown as StudioBindingState;
 }
 
 describe("Transitions applicability", () => {
@@ -44,7 +48,13 @@ describe("Transitions applicability", () => {
     const match = { schemaVersion: 1, id: intent.id, from: intent.from, to: intent.to, intent: intent.intent, method: "match", frames: 6, correspondence: "graphic", audioRelation: "j_cut" };
     expect(studioJoinRepairs(state(2, { transitions: [match] }))).toEqual([]);
     const withLength = { ...match, audioOverlapFrames: 6 };
-    expect(studioJoinRepairs(state(2, { transitions: [withLength] })).map((item) => item.reason)).toEqual(["line_missing"]);
+    // A match with a valid J-cut and no line to carry it plays as a plain cut: no repair, nothing for a person to fix here.
+    expect(studioJoinRepairs(state(2, { transitions: [withLength] }))).toEqual([]);
+    // A working intent on the same join replaces the match, and the intent's own repairs apply.
+    const replaced = state(2, { transitions: [withLength], intent: { ...intent, audioRelation: "j_cut" } });
+    expect(studioJoinRepairs(replaced).map((item) => item.reason)).toEqual(["overlap_missing", "line_missing"]);
+    // With the line placed the match plays as written, and a working intent no longer replaces it.
+    expect(studioJoinRepairs(state(2, { transitions: [withLength], intent: { ...intent, audioRelation: "j_cut" }, narration: [{ placement: { shotId: "SH002" } }] }))).toEqual([]);
     expect(studioJoinRepairs(state(2, { transitions: [{ ...match, audioRelation: "none" }] }))).toEqual([]);
   });
 });
