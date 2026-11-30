@@ -1761,7 +1761,7 @@ export async function runStudioReviewMedia(rt: StudioReviewJobRuntime, address: 
     options.onDisposition?.("promotion_blocked");
     return checkedState(await rt.db.get<unknown>(statePath(address, id)));
   } catch (error) {
-    trace(`exception ${String(error)}`);
+    trace(`exception ${error instanceof Error ? error.stack : String(error)}`);
     if (error instanceof StudioConsentHeld || error instanceof StudioConsentFenceMoved) {
       const deferred = await deferReviewConsent(rt, address, id, claim);
       if (!deferred.held) return lost(deferred.state);
