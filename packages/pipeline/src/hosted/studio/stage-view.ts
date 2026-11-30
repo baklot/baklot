@@ -2205,9 +2205,9 @@ async function viewOnce(rt: StudioRuntime, address: StudioAddress, person: Studi
         }))),
       } : { ...shared, kind: "generation_request", generation: studioCandidateGeneration(candidate.generation!) };
       status = { ...status, stamp: "waiting_human", word: "Waiting for you", line: "A candidate is waiting for you.", links: [], engine: null };
-      // Editorial acceptance records the call whose disclosed starts follow the accepted candidate.
-      const editorial = ["cut", "sound-edit", "picture", "mix", "titles-captions"].includes(stageId);
-      call = await callOf(rt, address, person, projection, { ...selected, status, notes: candidateView.notes }, options, formatter, editorial ? starts : null);
+      // Editorial calls and passkey decisions can start work when the candidate is accepted.
+      const startsWithCandidate = selected.definition.decision !== null || ["cut", "sound-edit", "picture", "mix", "titles-captions"].includes(stageId);
+      call = await callOf(rt, address, person, projection, { ...selected, status, notes: candidateView.notes }, options, formatter, startsWithCandidate ? starts : null);
       if (madeResult.kind === "player" && madeResult.callReadiness?.ready === false && call.kind === "decide") {
         call = { ...call, accept: { ...call.accept, enabled: false, why: madeResult.callReadiness.line, whyLinks: [] }, sendBack: { ...call.sendBack, enabled: false } };
       }

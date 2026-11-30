@@ -350,7 +350,7 @@ async function listeningStarts(rt: StudioRuntime, address: StudioAddress, stageI
  try {
   const sources = studioListeningRoughSources(state);
   return {
-   items: sources.map((item) => ({ stageId: item.stationId, operationClass: item.operationClass, quantity: 1, attempts: 1 })),
+   items: sources.map((item) => ({ stageId: item.stationId, operationClass: item.operationClass, subject: item.artifactId, quantity: 1, attempts: 1 })),
    withheld: [],
   };
  } catch (error) {
