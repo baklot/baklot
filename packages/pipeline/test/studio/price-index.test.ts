@@ -50,7 +50,7 @@ test("estimate uses selectProvider over the reference amounts, with unverified h
  expect(view.pick).toContain("The studio holds this route: its result route is not verified yet.");
  expect(view.unmatchedCount).toBe(1);
  const offers = view.groups.flatMap((group) => group.offers);
- expect(offers.find((offer) => offer.provider === "kie")?.hold).toContain("Held.");
+ expect(offers.find((offer) => offer.provider === "kie")?.hold).toBe("The studio holds this route: its result route is not verified yet.");
  expect(offers.find((offer) => offer.provider === "kie")?.listed).toMatchObject({ rateMicros: 900, unit: "per_request" });
  expect(view.fallbackOrder).toEqual(["Atlas reference on Atlas Cloud"]);
  expect(offers.find((offer) => offer.provider === "oxen")?.standing).toBe("excluded");
@@ -62,7 +62,10 @@ test("estimate uses selectProvider over the reference amounts, with unverified h
  for (const offer of offers) { expect(offer.listed.line).toContain(source.url); expect(offer.listed.line).toContain(source.observedAt); expect(offer.reference.line).toContain(source.url); expect(offer.reference.line).toContain(source.observedAt); }
  const commercial = await studioPriceIndexView(await configured(), "account", "shots", "commercial", { catalog, quotes: port, holdOf, now: Date.UTC(2026, 10, 16) });
  expect(commercial.pick).toContain("Atlas reference");
- expect(commercial.groups.flatMap((group) => group.offers).find((offer) => offer.provider === "kie")?.standingLine).toContain("commercial terms");
+ const commercialKie = commercial.groups.flatMap((group) => group.offers).find((offer) => offer.provider === "kie")!;
+ expect(commercialKie.standingLine).toContain("commercial terms");
+ // Excluded, so the studio would not use its route for the estimate: the hold is not said beside the exclusion.
+ expect(commercialKie).toMatchObject({ standing: "excluded", hold: null });
 });
 
 test("setup reference prices leave unknown as null and keep the cheapest per kind", async () => {

@@ -37,6 +37,10 @@ export function pricesScreen(view: StudioPriceIndexView, hooks: PricesHooks): HT
   controls.addEventListener("submit", (event) => event.preventDefault());
   const picked = view.groups.some((group) => group.offers.some((offer) => offer.standing === "picked"));
   const unmatched = view.groups.find((group) => group.identity === null);
+  // The model the studio picks reads first, under the answer, then the ones it would fall back to, then the rest in the
+  // server's order: the pick is where the comparison is checked, so it is not left somewhere down a long page.
+  const rank = (group: PriceGroup) => (group.offers.some((offer) => offer.standing === "picked") ? 0 : group.offers.some((offer) => offer.standing === "fallback") ? 1 : 2);
+  const matched = view.groups.filter((group) => group.identity !== null).sort((a, b) => rank(a) - rank(b));
   return h(
     "div",
     { class: "account stack prices wide" },
@@ -58,7 +62,7 @@ export function pricesScreen(view: StudioPriceIndexView, hooks: PricesHooks): HT
         ? h("p", { class: "meta" }, view.labels.noFallbacks)
         : h("div", { class: "chain" }, h("h3", null, view.labels.fallbacks), h("ol", { class: "chain-list" }, view.fallbackOrder.map((line) => h("li", null, line)))),
     ),
-    view.groups.filter((group) => group.identity !== null).map((group, index) => h(
+    matched.map((group, index) => h(
       "section",
       { class: "price-group glass-pane", "aria-labelledby": `price-group-${index}`, "data-identity": group.identity },
       h("h2", { id: `price-group-${index}` }, group.label, " ", h("code", { class: "id" }, group.identity)),
@@ -101,7 +105,7 @@ function priceTable(offers: readonly StudioPriceIndexOffer[], view: StudioPriceI
         "div",
         null,
         offer.standing === "picked" ? h("span", { class: "picked-word" }, stateMark("ready"), offer.standingLine) : offer.standingLine,
-        offer.hold === null ? null : h("span", { class: "row-note" }, offer.hold),
+        offer.hold === null ? null : h("span", { class: "row-note hold-note" }, stateMark("held"), h("span", null, offer.hold)),
       )),
     ))),
   );

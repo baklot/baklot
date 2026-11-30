@@ -19,6 +19,10 @@ export interface StudioPriceIndexOffer {
  readonly reference: StudioReferenceQuote & { readonly line: string; readonly amount: string | null; readonly note: string; readonly cite: StudioPriceCite | null };
  readonly standing: "picked" | "fallback" | "eligible" | "excluded";
  readonly standingLine: string;
+ /**
+  * The hold on a route the studio would still use for the estimate (the cell's held sentence), or null. An excluded offer
+  * carries none: its exclusion is why the studio passes it over, and its run is not attempted, so nothing is sent to hold.
+  */
  readonly hold: string | null;
 }
 /** A source as a price cell cites it: the words to link (a web page's host, or the source's title), its address, and the day it was read. */
@@ -131,7 +135,7 @@ export async function studioPriceIndexView(db: StateDatabase, accountId: string,
    provider: entry.provider, providerName: PROVIDER_RECORDS[entry.provider]?.name ?? entry.provider, model: entry.model, name: entry.name, operationClass: cls,
    listed: { micros: listed, rateMicros: rate?.amountMicroUsd ?? null, unit: rate?.unit ?? null, outputRateMicros: rate?.outputAmountMicroUsd ?? null, line: listedLine, amount: listed === null ? null : studioMoney(listed), note: listedNote, cite: citeOf(listedSource), source: listedSource },
    reference: { ...quote, line: referenceLine, amount: quote.basis === "vendor_prices_each_request" || quote.maximumMicroUsd === null ? null : studioMoney(quote.maximumMicroUsd), note: referenceNote, cite: citeOf(quote.source) }, standing: status, standingLine,
-   hold: hold?.kind === "result_route_unverified" ? `The studio holds this route: ${hold.reason}. ${hold.sentence}` : null
+   hold: status !== "excluded" && hold?.kind === "result_route_unverified" ? `The studio holds this route: ${hold.reason}.` : null
   });
  }
  const pickedEntry = chosen === undefined ? undefined : catalog.entry(chosen.provider, chosen.model);
