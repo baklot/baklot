@@ -42,7 +42,7 @@ import { validateSynopsis } from "./synopsis.ts";
 import { validateTimeline } from "./timeline.ts";
 import { validateTitles } from "./titles.ts";
 import { validateTranscript } from "./transcript.ts";
-import { validateStoredTransition, validateTransition } from "./transition.ts";
+import { validateStoredTransition, validateTransition, type Transition } from "./transition.ts";
 import { validateStoredTransitionIntent, validateTransitionIntent } from "./transition-intent.ts";
 import { validateTreatment } from "./treatment.ts";
 import { validateVoiceDirection } from "./voice-direction.ts";
@@ -84,11 +84,26 @@ function validateProductionPlanForWrite(value: unknown): MirrorResult {
   value.transitions.forEach((item, index) => {
     if (item === null || typeof item !== "object" || Array.isArray(item)) return;
     const { audioRelation, audioOverlapFrames } = item as { audioRelation?: unknown; audioOverlapFrames?: unknown };
-    if (audioOverlapFrames !== undefined && audioRelation !== "j_cut" && audioRelation !== "l_cut") {
+    if (audioOverlapFrames !== undefined && !carriesAudioOverlap(audioRelation)) {
       failures.push({ field: `transitions[${index}].audioOverlapFrames`, reason: "allowed only for a J-cut and an L-cut" });
     }
   });
   return failures.length === 0 ? result : { valid: false, failures };
+}
+
+/** An audio overlap means something only for a J-cut and an L-cut (L-IJ 5.1). */
+export function carriesAudioOverlap(audioRelation: unknown): boolean {
+  return audioRelation === "j_cut" || audioRelation === "l_cut";
+}
+
+/**
+ * A stored contract transition as a plan carries it. An earlier release stored an overlap on a relation that has none; the plan leaves
+ * that overlap out. The source document keeps its bytes and its ref, so this projects a copy and never rewrites the source.
+ */
+export function planTransitionOf(transition: Transition): Transition {
+  if (transition.audioOverlapFrames === undefined || carriesAudioOverlap(transition.audioRelation)) return transition;
+  const { audioOverlapFrames: _overlap, ...planned } = transition;
+  return planned;
 }
 
 const VALIDATORS: Readonly<Partial<Record<ArtifactType, StudioDocumentValidator>>> = {

@@ -9,6 +9,7 @@ import { validateClaims, type Claims } from "../../../../core/src/studio/documen
 import { validateConstraints, type Constraints } from "../../../../core/src/studio/documents/constraints.ts";
 import { validateDeliverables, type Deliverables } from "../../../../core/src/studio/documents/deliverables.ts";
 import { validateDirectionBook, type DirectionBook } from "../../../../core/src/studio/documents/direction-book.ts";
+import { planTransitionOf } from "../../../../core/src/studio/documents/index.ts";
 import { validatePassage, type Passage } from "../../../../core/src/studio/documents/passage.ts";
 import { validateReferences, type References } from "../../../../core/src/studio/documents/references.ts";
 import { validateScript, type Script } from "../../../../core/src/studio/documents/script.ts";
@@ -596,7 +597,7 @@ function buildPlan(b: Bundle): { ok: true; plan: Json; shotOrder: readonly ShotC
       })
     : [];
 
-  const transitions = [...b.transitions].sort((x, y) => compareText(x.value.id, y.value.id)).map((transition) => clone(transition.value));
+  const transitions = [...b.transitions].sort((x, y) => compareText(x.value.id, y.value.id)).map((transition) => clone(planTransitionOf(transition.value)));
   const passages = [...b.passages].sort((x, y) => compareText(x.value.id, y.value.id)).map((passage) => clone(passage.value));
 
   const plan: Record<string, Json> = {

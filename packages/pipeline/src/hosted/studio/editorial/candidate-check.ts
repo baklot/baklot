@@ -1,5 +1,6 @@
 import { findSpeechConflicts, type SpeechSpan } from "../../../../../core/src/speech.ts";
 import type { StageNoteAnchor } from "../../../../../core/src/studio/stage-note.ts";
+import { planTransitionOf } from "../../../../../core/src/studio/documents/index.ts";
 import { validateSoundEdit } from "../../../../../core/src/studio/documents/sound-edit.ts";
 import { validateTimeline } from "../../../../../core/src/studio/documents/timeline.ts";
 import { validateScript } from "../../../../../core/src/studio/documents/script.ts";
@@ -9,7 +10,7 @@ import { readStudioArtifact } from "../artifact-store.ts";
 import { passageUnit, studioDigest, studioPassageResolve, type StudioBindingState, type StudioRuntime } from "../contract.ts";
 import { readStudioProductionView, unitViewOf } from "../controller.ts";
 import type { StudioAddress } from "../controller-core.ts";
-import { studioJoinsOf } from "../joins/joins.ts";
+import { studioJoinsOf, type StudioJoin } from "../joins/joins.ts";
 import { readStageBinding, readStageCalls, readStageCallsHead, readStageNotes, stageCallState } from "../stage-calls.ts";
 import { loadStudioStageRegistry } from "../stage-registry.ts";
 import { studioTransitionsRole } from "../joins/applicability.ts";
@@ -21,6 +22,20 @@ import { studioRenderableJoin, studioTransitionOverlap } from "../../../../../co
 import { acceptedEditorialMedia, mediaFrames } from "./timing.ts";
 
 const equal = (a: unknown, b: unknown): boolean => studioDigest(a) === studioDigest(b);
+
+/**
+ * The join a document makes in the plan, or undefined when it does not read. A working intent is the document as written. A contract
+ * transition is the document as the compiler projects it (L-IJ 5.1), so a legacy overlap on a straight relation is left out on both sides.
+ */
+function planJoin(join: StudioJoin, content: unknown): unknown {
+  if (join.kind === "intent") {
+    const checked = validateStoredTransitionIntent(content);
+    return checked.valid ? checked.value : undefined;
+  }
+  const checked = validateStoredTransition(content);
+  return checked.valid ? planTransitionOf(checked.value) : undefined;
+}
+
 const overlaps = (a: number, duration: number, b: number, length: number): boolean => a < b + length && b < a + duration;
 const keyOf = (item: StudioCutItem): string => `${item.track}\u0000${item.id}`;
 
@@ -117,12 +132,12 @@ export async function editorialJoinIntents(rt: StudioRuntime, address: StudioAdd
     const snapshot = state.artifacts.get(id);
     if (snapshot === undefined) throw new Error(`The accepted Transitions intent ${id} is unavailable.`);
     const found = await artifact(rt.db, { ...address, artifactId: id, revision: snapshot.revision });
-    const checked = found === null ? null : join.kind === "intent" ? validateStoredTransitionIntent(found.content) : validateStoredTransition(found.content);
+    const current = found === null ? undefined : planJoin(join, found.content);
     if (found === null || found.revision.revision !== snapshot.revision || found.revision.digest !== snapshot.digest
-      || studioDigest(found.content) !== snapshot.digest || !checked?.valid || !equal(checked.value, join.document)) {
+      || studioDigest(found.content) !== snapshot.digest || current === undefined || !equal(current, planJoin(join, join.document))) {
       throw new Error(`The accepted Transitions intent ${id} at revision ${snapshot.revision} is unavailable or changed.`);
     }
-    return { ref: { artifactId: id, revision: snapshot.revision, digest: snapshot.digest }, document: checked.value };
+    return { ref: { artifactId: id, revision: snapshot.revision, digest: snapshot.digest }, document: join.document };
   }));
 }
 
@@ -142,7 +157,8 @@ export async function editorialTransitionsAccepted(rt: StudioRuntime, address: S
   for (const join of studioJoinsOf(state.plan.plan, state.artifacts).joins) {
     const id = `${join.kind === "intent" ? "transition-intent" : "transition"}/${join.from}~${join.to}`;
     const snapshot = state.artifacts.get(id);
-    if (snapshot === undefined || snapshot.digest !== studioDigest(join.document)) return false;
+    const current = snapshot === undefined ? undefined : planJoin(join, snapshot.content);
+    if (current === undefined || !equal(current, planJoin(join, join.document))) return false;
   }
   const plan = state.artifacts.get("production-plan");
   const currentPlan = await readStudioArtifact(rt.db, { ...address, artifactId: "production-plan" });
