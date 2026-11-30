@@ -14,9 +14,18 @@ import type { Json } from "../../src/hosted/production-state.ts";
 import { STUDIO_GATE_ACTION_KIND } from "../../src/hosted/studio/kind.ts";
 import type { StudioMeasurePort, StudioMeasureRequest } from "../../src/hosted/studio/instruments/media/port.ts";
 import { owedStudioFreeChecks, refreshStudioChecks, type StudioAdvanceRuntime } from "../../src/hosted/studio/loop.ts";
-import { ADDRESS, claimAction, clock, FLOW_TAKE_FRAMES, generate, lockIntent, OPTIONS, OWNER, runtimeOf } from "./fixtures/produce-flow.ts";
+import { ADDRESS, claimAction, clock, FLOW_TAKE_FRAMES, generate, judgeStillGate, lockIntent, OPTIONS, OWNER, ownMedia, requireGenerated, reviewStills, runtimeOf, type Spend } from "./fixtures/produce-flow.ts";
 import { resumedHold } from "./fixtures/hold.ts";
-import { seedF3 } from "./fixtures/produce-production.ts";
+import { F3_SHOT_IDS, seedF3 } from "./fixtures/produce-production.ts";
+import { grantTestSpend, withSpendGrant } from "../../../core/src/spend-authority.ts";
+import { loadProviderCatalog } from "../../src/hosted/provider-catalog.ts";
+import { loadStudioBindingState } from "../../src/hosted/studio/controller.ts";
+import { studioArtifactInputDigest } from "../../src/hosted/studio/graph.ts";
+import { buildStudioDeployGeneration, STUDIO_DEPLOY_GENERATION_PATH, studioRolloutFenceOf } from "../../src/hosted/studio/hold-writer-cutover.ts";
+import { readStudioLiveHead } from "../../src/hosted/studio/live-feed.ts";
+import { readStageSourceFence } from "../../src/hosted/studio/stage-calls.ts";
+import { studioRefreshFencedDatabase, StudioRefreshSuperseded } from "../../src/hosted/studio/work-index.ts";
+import { StudioSendCutoff } from "../../src/hosted/studio/send-cutoff.ts";
 
 /**
  * `owedStudioFreeChecks` is the one predicate the refresh pass and its post-check share: it names exactly the free instrument checks one
@@ -190,43 +199,77 @@ async function obsolete(port: StudioMeasurePort, how: "pending" | "claimed") {
  const bound: unknown = enqueued.action.payload;
  expect(live).toBeDefined();
  expect(studioDigest(live)).not.toBe(studioDigest(isRecord(bound) ? bound["binding"] as Json : null));
- return { db, runtime: next, enqueued, moved };
+ return { db, runtime: next, enqueued, moved, release };
 }
 
+// ---- Round 3: the deploy generation fences the refresh, and an obsolete action is withdrawn ------------------------------------------------
+
+const REVISION = "0123456789abcdef0123456789abcdef01234567";
+/** `deploy(db, run)`: the revoke step of deploy run `run` records its generation, before it rolls anything. */
+const deploy = (db: MemoryStateDatabase, run: string): Promise<void> =>
+ db.transaction(async (tx) => tx.set(STUDIO_DEPLOY_GENERATION_PATH, buildStudioDeployGeneration({ deployRunId: run, attempt: "1", at: "2026-11-30T10:00:00.000Z" })));
+/** `as(db, run)`: the database the process that was started from deploy run `run` writes through. Every transaction it opens reads the generation first. */
+const as = (db: StateDatabase, run: string): StateDatabase =>
+ studioRefreshFencedDatabase(db, studioRolloutFenceOf({ db, identity: { database: "projects/p/databases/studio", sourceRevision: REVISION, rolloutId: `c${REVISION.slice(0, 12)}-${run}-1` } }));
+const documentsOf = (db: MemoryStateDatabase): string =>
+ JSON.stringify([...(db as unknown as { documents: Map<string, unknown> }).documents.entries()].sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0)));
+const bindingOf = (action: Action | null): string | null => {
+ const payload: unknown = action?.payload;
+ return isRecord(payload) ? studioDigest(payload["binding"] as Json) : null;
+};
+/** The still's free instrument binding of SH02 as release `release` reads it now. */
+const liveStillBinding = async (db: StateDatabase, release: StudioGateRelease): Promise<string> =>
+ studioDigest((await readStudioProductionView(db, ADDRESS, release)).evaluation?.units.find((unit) => unit.unit.id === "shot/SH02")?.instrumentBindings["still"]?.free);
+/** The free instrument evidence the run holds for SH02's still, by the binding it sits on. */
+const stillEvidenceOf = async (db: StateDatabase, release: StudioGateRelease) =>
+ ((await readStudioProductionView(db, ADDRESS, release)).run?.evidence ?? [])
+  .filter((item) => item.unitId === "shot/SH02" && item.gate === "still" && item.authority === "instrument" && item.cost === "free")
+  .map((item) => ({ binding: studioDigest(item.binding), result: item.result, instrumentAvailable: item.instrumentAvailable, evidenceId: item.evidenceId }));
+
 for (const how of ["pending", "claimed"] as const) {
- test(`a sweep that died with a free check ${how === "pending" ? "enqueued" : "claimed"} under release A leaves nothing blocking release B: B's sweep settles it with no owner act and decides each check once`, async () => {
+ test(`[R3-1] release B withdraws a free check release A left ${how === "pending" ? "enqueued" : "claimed"} and decides it once`, async () => {
   const spy = recordingMeasure();
-  const { db, runtime, enqueued } = await obsolete(spy.port, how);
+  const { db, runtime, enqueued, moved } = await obsolete(spy.port, how);
+  await deploy(db, "101");
   // A claimed action is left to lapse: the dead sweep never renews it.
   const later: StudioAdvanceRuntime = how === "claimed" ? { ...runtime, clock: () => clock() + 10 * 60_000 } : runtime;
-  const advance = await refreshStudioChecks(db, ADDRESS, later);
+  const advance = await refreshStudioChecks(as(db, "101"), ADDRESS, later);
   expect(advance.waiting).toEqual([]);
-  const settled = await actionOf(db, enqueued.action.id);
-  expect(settled?.status).toBe("succeeded");
-  expect(JSON.stringify(settled?.result)).toContain("binding_moved");
+  // A's action document is gone: withdrawn, never settled, so its binding can be enqueued again by a release that finds it live.
+  expect(await actionOf(db, enqueued.action.id)).toBeNull();
+  expect(allGateActions(db).some((action) => action.id === enqueued.action.id)).toBe(false);
+  // B decided the check on B's binding, once. A's binding holds no evidence.
+  const evidence = await stillEvidenceOf(db, moved);
+  expect(evidence.map((item) => item.binding)).not.toContain(bindingOf(enqueued.action));
+  expect(evidence).toHaveLength(1);
+  expect(evidence[0]).toMatchObject({ binding: await liveStillBinding(db, moved), result: "pass" });
+  // A real instrument run, not a retirement: the instrument was available and the action that carries it is the one B enqueued and finished.
+  expect(evidence[0]).toMatchObject({ instrumentAvailable: true });
+  const decidedBy = (await actionOf(db, evidence[0]!.evidenceId))?.result;
+  expect(JSON.stringify(decidedBy)).not.toContain("binding_moved");
   expect(await owedStudioFreeChecks(db, ADDRESS, later)).toEqual([]);
   expectEachInspectionOnce(spy);
   expect(await gateActionsOf(db)).toEqual([]);
-  expect(allGateActions(db).some((action) => action.id === enqueued.action.id)).toBe(true);
  }, 180_000);
 }
 
-test("an obsolete action under a live lease is left to its holder, and once the lease lapses the next sweep settles it", async () => {
+test("[R3-2] an obsolete action under a live lease is left to its holder, and once the lease lapses the next sweep withdraws it", async () => {
  const spy = recordingMeasure();
  const { db, runtime, enqueued } = await obsolete(spy.port, "claimed");
- const advance = await refreshStudioChecks(db, ADDRESS, runtime);
+ await deploy(db, "101");
+ const advance = await refreshStudioChecks(as(db, "101"), ADDRESS, runtime);
  expect(advance.actions).toEqual([]);
  expect((await actionOf(db, enqueued.action.id))).toMatchObject({ status: "running", owner: "runner" });
  expect((await owedStudioFreeChecks(db, ADDRESS, runtime)).every((item) => item.heldByLiveClaim)).toBe(true);
  expect(spy.calls).toEqual([]);
  const lapsed: StudioAdvanceRuntime = { ...runtime, clock: () => clock() + 10 * 60_000 };
- expect((await refreshStudioChecks(db, ADDRESS, lapsed)).waiting).toEqual([]);
- expect((await actionOf(db, enqueued.action.id))?.status).toBe("succeeded");
+ expect((await refreshStudioChecks(as(db, "101"), ADDRESS, lapsed)).waiting).toEqual([]);
+ expect(await actionOf(db, enqueued.action.id)).toBeNull();
  expect(await owedStudioFreeChecks(db, ADDRESS, lapsed)).toEqual([]);
  expectEachInspectionOnce(spy);
 }, 180_000);
 
-test("under a work epoch an obsolete action the owner's release does not name is not claimed: nothing is enqueued under an epoch, so the owner's Resume is what clears it", async () => {
+test("under a work epoch an obsolete action the owner's release does not name is not withdrawn: nothing is enqueued under an epoch, so the owner's Resume is what clears it", async () => {
  const spy = recordingMeasure();
  const { db, runtime, enqueued } = await obsolete(spy.port, "pending");
  const epoch = await resumedHold(db, ADDRESS);
@@ -238,34 +281,34 @@ test("under a work epoch an obsolete action the owner's release does not name is
  expect((await owedStudioFreeChecks(db, ADDRESS, epochal)).length).toBeGreaterThan(0);
 }, 180_000);
 
-test("the settling alone is invisible to a person: the stage, its reviews and the run are as they were, nothing is metered, and the next sweep decides the check under release B once", async () => {
+test("[R3-3] withdrawing an obsolete action changes nothing a person reads", async () => {
  const spy = recordingMeasure();
  const { db, runtime, enqueued, moved } = await obsolete(spy.port, "pending");
+ // Everything a person's page or a stage call reads of the production, and every record of work done, as bytes.
  const seen = async () => {
   const view = await readStudioProductionView(db, ADDRESS, moved);
-  const production = await db.get<Production>(hostedProductionPath(ADDRESS.accountId, ADDRESS.productionId));
-  return JSON.stringify({ status: production?.status, graph: view.evaluation?.graph, review: view.review, stations: view.run?.run.stations });
+  return JSON.stringify({
+   production: await db.get<Production>(hostedProductionPath(ADDRESS.accountId, ADDRESS.productionId)),
+   head: await readStudioHead(db, ADDRESS), run: view.run, review: view.review, graph: view.evaluation?.graph,
+   live: await readStudioLiveHead(db, ADDRESS), stageFence: await readStageSourceFence(db, ADDRESS),
+   ledger: await readOperationLedger(db, ADDRESS.accountId, ADDRESS.productionId),
+  });
  };
  const before = await seen();
- const ledger = (await readOperationLedger(db, ADDRESS.accountId, ADDRESS.productionId)).length;
- // The sweep stops the moment the obsolete action is settled, as if it died between that and the enqueue of the check it blocked.
+ // The pass stops the moment the document is gone, as if the sweep died between the withdrawal and the enqueue of the check it unblocked.
  let jumped = false;
- const watching = watched(db, async () => { if ((await actionOf(db, enqueued.action.id))?.status === "succeeded") jumped = true; });
+ const watching = watched(db, async () => { if ((await actionOf(db, enqueued.action.id)) === null) jumped = true; });
  const advance = await refreshStudioChecks(watching, ADDRESS, { ...runtime, clock: () => clock() + (jumped ? 2_000 : 0), untilMs: clock() + 1_000 });
+ expect(jumped).toBe(true);
  expect(advance.deferred).toBe(true);
- expect((await actionOf(db, enqueued.action.id))?.status).toBe("succeeded");
+ expect(await actionOf(db, enqueued.action.id)).toBeNull();
  expect(await seen()).toBe(before);
- expect((await readOperationLedger(db, ADDRESS.accountId, ADDRESS.productionId)).length).toBe(ledger);
- expect(await gateActionsOf(db)).toEqual([]);
- expect(allGateActions(db).every((action) => action.paid === false && (action.status === "succeeded" || action.status === "failed"))).toBe(true);
+ expect(allGateActions(db).some((action) => action.id === enqueued.action.id)).toBe(false);
  expect(spy.calls).toEqual([]);
- // The next sweep enqueues and decides the check under B, exactly once, and settles nothing twice.
+ // The next sweep enqueues the check under B and decides it once; the withdrawal left nothing it has to undo.
  expect((await refreshStudioChecks(db, ADDRESS, runtime)).waiting).toEqual([]);
  expect(await owedStudioFreeChecks(db, ADDRESS, runtime)).toEqual([]);
  expectEachInspectionOnce(spy);
- const again = spy.calls.length;
- await refreshStudioChecks(db, ADDRESS, runtime);
- expect(spy.calls.length).toBe(again);
 }, 180_000);
 
 // ---- The deadline reaches the claim and the last check before an instrument runs ------------------------------------------------------
@@ -317,10 +360,14 @@ test("a refresh does not adopt a plan recompiled after its check was enqueued", 
  expect(after?.planDigest).toBe(before.planDigest);
 }, 180_000);
 
-test("the action that blocks the others runs first even when it is later in the graph than the checks behind it, so no check behind it is attempted and refused", async () => {
+test("[R3-11] the action that blocks the others runs first even when it is later in the graph than the checks behind it, so no check behind it is attempted and refused", async () => {
  const { db, runtime, release } = await stale();
  const enqueued = await enqueueStudioGateAction(db, ADDRESS, { unit: { kind: "audio", id: "audio", params: {} }, gate: "technical", authority: "instrument", cost: "free" }, { ...OPTIONS, release });
  await claimAction(db, enqueued.action.id, enqueued.production.revision);
+ // The precondition that makes the sort live: the graph lists the still's check before the audio's, so a pass that took them in graph order would try the still first and be refused.
+ const owedOrder = (await owedStudioFreeChecks(db, ADDRESS, { ...runtime, clock: () => clock() + 10 * 60_000 })).map(idOf);
+ expect(owedOrder.indexOf("shot/SH02/still")).toBeGreaterThanOrEqual(0);
+ expect(owedOrder.indexOf("shot/SH02/still")).toBeLessThan(owedOrder.indexOf("audio/technical"));
  // The sweep ends as soon as one action has finished, so what it did first is all it did: the waits are not cleared by a second pass.
  let jumped = false;
  const lapsed = 10 * 60_000;
@@ -329,4 +376,252 @@ test("the action that blocks the others runs first even when it is later in the 
  expect(await finishedUnits(db, advance)).toEqual(["audio/technical"]);
  expect(advance.waiting).toEqual([]);
  expect(advance.deferred).toBe(true);
+}, 180_000);
+
+// ---- Round 3: a take that is queued under the same release is run, not withdrawn ---------------------------------------------------------
+
+test("[R3-4] a valid queued take is run, not withdrawn: the binding it was enqueued on is the one its release reads", async () => {
+ const spy = recordingMeasure();
+ const spend: Spend = (run) => withSpendGrant(grantTestSpend(), run);
+ const db = new MemoryStateDatabase();
+ const seeded = await seedF3(db, { clock, generatedTakeFrames: FLOW_TAKE_FRAMES, generatedMeasures: MEASURES });
+ const release = seeded.release;
+ await lockIntent(db, release);
+ const world = runtimeOf(release, spend);
+ for (const shotId of F3_SHOT_IDS) {
+  await requireGenerated(db, world, shotId, "shot-still");
+  await judgeStillGate(db, world, release, shotId);
+ }
+ await reviewStills(db, release, F3_SHOT_IDS, Object.fromEntries(F3_SHOT_IDS.map((shotId) => [shotId, "approve" as const])));
+ await requireGenerated(db, world, "SH02", "take");
+ const runtime: StudioAdvanceRuntime = { isProven: createIsProvenFromRegistry(loadControlsRegistry()), clock, leaseMs: 60_000, maxClockSkewMs: 1_000, release, measure: spy.port };
+ // SH02's still is approved, and the take's free technical check is queued under this very release: its binding reads the approved still, which a plain binding state cannot.
+ const queued = await enqueueStudioGateAction(db, ADDRESS, { unit: shotUnit("SH02"), gate: "technical", authority: "instrument", cost: "free" }, { ...OPTIONS, release });
+ const advance = await refreshStudioChecks(db, ADDRESS, runtime);
+ expect(advance.waiting).toEqual([]);
+ // The same action id finished with evidence: it was claimed and run, never deleted and enqueued again.
+ expect(await actionOf(db, queued.action.id)).toMatchObject({ id: queued.action.id, status: "succeeded" });
+ expect(await finishedUnits(db, advance)).toContain("shot/SH02/technical");
+ const evidence = (await readStudioProductionView(db, ADDRESS, release)).run?.evidence.filter((item) => item.evidenceId === queued.action.id) ?? [];
+ expect(evidence).toHaveLength(1);
+ expect(await owedStudioFreeChecks(db, ADDRESS, runtime)).toEqual([]);
+}, 240_000);
+
+// ---- Round 3: overlapping and superseded processes ---------------------------------------------------------------------------------------
+
+test("[R3-5] a superseded release writes nothing while the current release's check is in flight", async () => {
+ const spy = recordingMeasure();
+ const { db, runtime: runtimeB, release: releaseA } = await stale(spy.port);
+ const runtimeA: StudioAdvanceRuntime = { ...runtimeB, release: releaseA };
+ const moved = movedPins(releaseA, "shot", ["still"], "release-b");
+ const current: StudioAdvanceRuntime = { ...runtimeB, release: moved };
+ await deploy(db, "101");
+ let ran = false;
+ let superseded: unknown = null;
+ let untouched = false;
+ // When B's enqueue has committed, process A (started from the run before B's) tries to refresh the same production.
+ const watching = watched(db, async () => {
+  if (ran || (await gateActionsOf(db)).length === 0) return;
+  ran = true;
+  const before = documentsOf(db);
+  superseded = await refreshStudioChecks(as(db, "100"), ADDRESS, runtimeA).then(() => null, (error: unknown) => error);
+  untouched = documentsOf(db) === before;
+ });
+ await refreshStudioChecks(as(watching, "101"), ADDRESS, current);
+ expect(ran).toBe(true);
+ expect(superseded).toBeInstanceOf(StudioRefreshSuperseded);
+ expect(untouched).toBe(true);
+ // B decided its check once, and the evidence is on B's binding alone.
+ const evidence = await stillEvidenceOf(db, moved);
+ expect(evidence).toHaveLength(1);
+ expect(evidence[0]?.binding).toBe(await liveStillBinding(db, moved));
+ expect(await owedStudioFreeChecks(db, ADDRESS, current)).toEqual([]);
+ expectEachInspectionOnce(spy);
+}, 240_000);
+
+test("[R3-6] a deploy during A's pass stops A at its next write; B withdraws what A left and decides once", async () => {
+ const spy = recordingMeasure();
+ const { db, runtime: runtimeA, release: releaseA } = await stale(spy.port);
+ const moved = movedPins(releaseA, "shot", ["still"], "release-b");
+ const runtimeB: StudioAdvanceRuntime = { ...runtimeA, release: moved };
+ await deploy(db, "100");
+ let deployedB = false;
+ // A is current when its pass starts. B's deploy revokes and records its generation after A's enqueue commits.
+ const watching = watched(db, async () => {
+  if (!deployedB && (await gateActionsOf(db)).length > 0) { deployedB = true; await deploy(db, "101"); }
+ });
+ const stopped: unknown = await refreshStudioChecks(as(watching, "100"), ADDRESS, runtimeA).then(() => null, (error: unknown) => error);
+ expect(deployedB).toBe(true);
+ expect(stopped).toBeInstanceOf(StudioRefreshSuperseded);
+ // A's action is exactly as A left it: enqueued, never claimed, nothing run.
+ const left = await gateActionsOf(db);
+ expect(left.map((action) => action.status)).toEqual(["pending"]);
+ expect(spy.calls).toEqual([]);
+ await refreshStudioChecks(as(db, "101"), ADDRESS, runtimeB);
+ expect(await actionOf(db, left[0]!.id)).toBeNull();
+ expect(await owedStudioFreeChecks(db, ADDRESS, runtimeB)).toEqual([]);
+ const evidence = await stillEvidenceOf(db, moved);
+ expect(evidence).toHaveLength(1);
+ expect(evidence[0]?.binding).not.toBe(bindingOf(left[0]!));
+ expectEachInspectionOnce(spy);
+}, 240_000);
+
+test("[R3-7] after B, a rollback to A writes nothing, and a forward deploy with A's pins decides A's check", async () => {
+ const spy = recordingMeasure();
+ const { db, runtime: runtimeB, enqueued, release: releaseA } = await obsolete(spy.port, "pending");
+ const runtimeA: StudioAdvanceRuntime = { ...runtimeB, release: releaseA };
+ // A enqueued and died. B is deployed, withdraws A's action and decides the check on B's binding.
+ await deploy(db, "101");
+ await refreshStudioChecks(as(db, "101"), ADDRESS, runtimeB);
+ expect(await actionOf(db, enqueued.action.id)).toBeNull();
+ expect(await owedStudioFreeChecks(db, ADDRESS, runtimeB)).toEqual([]);
+ // An instant rollback serves A again, and runs no deploy step: the generation still names B, so A refreshes nothing.
+ const before = documentsOf(db);
+ const refused: unknown = await refreshStudioChecks(as(db, "100"), ADDRESS, runtimeA).then(() => null, (error: unknown) => error);
+ expect(refused).toBeInstanceOf(StudioRefreshSuperseded);
+ expect(documentsOf(db)).toBe(before);
+ // A deploy forward carries A's pins again. B only withdrew, so A's binding holds no evidence: the check is owed, and it is decided.
+ expect((await stillEvidenceOf(db, releaseA)).map((item) => item.binding)).not.toContain(await liveStillBinding(db, releaseA));
+ expect((await owedStudioFreeChecks(db, ADDRESS, runtimeA)).map(idOf)).toContain("shot/SH02/still");
+ await deploy(db, "102");
+ await refreshStudioChecks(as(db, "102"), ADDRESS, runtimeA);
+ const liveA = await liveStillBinding(db, releaseA);
+ const decided = (await stillEvidenceOf(db, releaseA)).filter((item) => item.binding === liveA);
+ expect(decided).toHaveLength(1);
+ expect(decided[0]).toMatchObject({ instrumentAvailable: true });
+ expect(JSON.stringify((await actionOf(db, decided[0]!.evidenceId))?.result)).not.toContain("binding_moved");
+ expect(decided[0]?.result).toBe("pass");
+ expect(await owedStudioFreeChecks(db, ADDRESS, runtimeA)).toEqual([]);
+ // The id is free again: the action that decided A's binding is the one A enqueued, enqueued afresh and finished.
+ expect(await actionOf(db, enqueued.action.id)).toMatchObject({ status: "succeeded" });
+}, 300_000);
+
+test("[R3-8] two current sweeps over one obsolete action withdraw it once and decide once", async () => {
+ const spy = recordingMeasure();
+ const { db, runtime, enqueued, moved } = await obsolete(spy.port, "pending");
+ await deploy(db, "101");
+ const results = await Promise.allSettled([refreshStudioChecks(as(db, "101"), ADDRESS, runtime), refreshStudioChecks(as(db, "101"), ADDRESS, runtime)]);
+ expect(results.map((result) => (result.status === "rejected" ? String(result.reason) : "fulfilled"))).toEqual(["fulfilled", "fulfilled"]);
+ expect(await actionOf(db, enqueued.action.id)).toBeNull();
+ expectEachInspectionOnce(spy);
+ expect(await owedStudioFreeChecks(db, ADDRESS, runtime)).toEqual([]);
+ expect(await stillEvidenceOf(db, moved)).toHaveLength(1);
+}, 240_000);
+
+test("[R3-9] a superseded finish is refused; the current release takes over after the lease", async () => {
+ const spy = recordingMeasure();
+ const { db, runtime: runtimeB, release: releaseA } = await stale(spy.port);
+ const releaseB = movedPins(releaseA, "shot", ["still"], "release-b");
+ const releaseC = movedPins(releaseA, "shot", ["still"], "release-c");
+ const runtimeC: StudioAdvanceRuntime = { ...runtimeB, release: releaseC };
+ await deploy(db, "101");
+ let deployedC = false;
+ // B claims its check, and C's deploy records its generation right after the claim commits: B's measurement still runs, but B can record nothing.
+ const watching = watched(db, async () => {
+  if (!deployedC && (await gateActionsOf(db)).some((action) => action.status === "running")) { deployedC = true; await deploy(db, "102"); }
+ });
+ const finished: unknown = await refreshStudioChecks(as(watching, "101"), ADDRESS, { ...runtimeB, release: releaseB }).then(() => null, (error: unknown) => error);
+ expect(deployedC).toBe(true);
+ expect(finished).toBeInstanceOf(StudioRefreshSuperseded);
+ // B stopped at its first transaction after C's deploy, which may be a read inside one: it need not have reached the instrument, and recorded nothing either way.
+ expect(await stillEvidenceOf(db, releaseB)).toEqual([]);
+ const abandoned = await gateActionsOf(db);
+ expect(abandoned.some((action) => action.status === "running")).toBe(true);
+ const callsBefore = spy.calls.length;
+ // While B's lease is live, C leaves its action alone and every owed check is held.
+ expect((await refreshStudioChecks(as(db, "102"), ADDRESS, runtimeC)).actions).toEqual([]);
+ expect((await gateActionsOf(db)).some((action) => action.status === "running")).toBe(true);
+ expect(spy.calls.length).toBe(callsBefore);
+ // Once it lapses, C withdraws it and decides the check on C's binding.
+ const lapsed: StudioAdvanceRuntime = { ...runtimeC, clock: () => clock() + 10 * 60_000 };
+ await refreshStudioChecks(as(db, "102"), ADDRESS, lapsed);
+ expect(await owedStudioFreeChecks(db, ADDRESS, lapsed)).toEqual([]);
+ const evidence = await stillEvidenceOf(db, releaseC);
+ expect(evidence).toHaveLength(1);
+ expect(evidence[0]?.binding).toBe(await liveStillBinding(db, releaseC));
+ expect((await stillEvidenceOf(db, releaseB)).map((item) => item.binding)).not.toContain(await liveStillBinding(db, releaseB));
+}, 300_000);
+
+test("[R3-9b] a binding that moves after the refresh claims it is released and withdrawn, not finished", async () => {
+ const spy = recordingMeasure();
+ const { db, runtime, release } = await stale(spy.port);
+ let wrote = false;
+ let claimedBinding: string | null = null;
+ // A new attempt of SH02's still is written after the claim commits: the binding the action was enqueued on is not the live one when it runs.
+ const watching = watched(db, async () => {
+  const running = (await gateActionsOf(db)).find((action) => action.status === "running");
+  if (wrote || running === undefined || !JSON.stringify(running.payload).includes('"gate":"still"')) return;
+  wrote = true;
+  claimedBinding = bindingOf(running);
+  const state = await loadStudioBindingState(db, ADDRESS, release);
+  const inputs = studioArtifactInputDigest(state, "shot-still/SH02/2");
+  if (!inputs.ok) throw new Error(`the new still has no input digest: ${inputs.reasons.join("; ")}`);
+  const digest = studioDigest({ test: "the second attempt of the SH02 still" });
+  await ownMedia(db, digest, "image/png");
+  await writeStudioArtifact(db, {
+   ...ADDRESS, artifactId: "shot-still/SH02/2", type: "shot-still", baseRevision: null, content: null, digest, summary: "The second attempt", inputDigest: inputs.digest,
+   author: { kind: "system", component: "studio.render" }, origin: "generation", operationId: `operation-${studioDigest({ test: "second" }).slice(7)}`,
+   generator: { provider: "fal", model: "flux", parametersDigest: studioDigest({ p: 2 }), promptDigest: studioDigest({ q: 2 }), catalogRevision: loadProviderCatalog().revision },
+  }, { clock });
+ });
+ const advance = await refreshStudioChecks(watching, ADDRESS, runtime);
+ expect(wrote).toBe(true);
+ expect(advance.waiting).toEqual([]);
+ // Nothing was recorded on the binding the action was enqueued on, the action is gone, and the live binding was decided.
+ const evidence = await stillEvidenceOf(db, release);
+ expect(evidence.map((item) => item.binding)).not.toContain(claimedBinding);
+ expect(evidence).toHaveLength(1);
+ expect(evidence[0]?.binding).toBe(await liveStillBinding(db, release));
+ expect(allGateActions(db).some((action) => bindingOf(action) === claimedBinding)).toBe(false);
+ expect(await owedStudioFreeChecks(db, ADDRESS, runtime)).toEqual([]);
+ expectEachInspectionOnce(spy);
+}, 240_000);
+
+// ---- Round 3: the deadline reaches the enqueue, and the send -----------------------------------------------------------------------------
+
+test("[R3-10] a deadline reached during the enqueue's reads enqueues nothing", async () => {
+ const spy = recordingMeasure();
+ const { db, runtime } = await stale(spy.port);
+ const productionPath = hostedProductionPath(ADDRESS.accountId, ADDRESS.productionId);
+ const before = await db.get<Production>(productionPath);
+ expect(await gateActionsOf(db)).toEqual([]);
+ const knownActions = allGateActions(db).length;
+ let jumped = false;
+ // No action is outstanding, so the enqueue is the pass's first transaction. The clock moves as it begins: the reads before it were in time, the write is not.
+ const beginning: StateDatabase = {
+  get: <T>(path: string) => db.get<T>(path),
+  listActions: (accountKey, productionId) => db.listActions(accountKey, productionId),
+  transaction: <T>(body: (tx: StateTransaction) => Promise<T>) => { jumped = true; return db.transaction(body); },
+ };
+ const advance = await refreshStudioChecks(beginning, ADDRESS, { ...runtime, clock: () => clock() + (jumped ? 2_000 : 0), untilMs: clock() + 1_000 });
+ expect(jumped).toBe(true);
+ expect(advance.deferred).toBe(true);
+ expect(advance.actions).toEqual([]);
+ expect(allGateActions(db)).toHaveLength(knownActions);
+ expect(await db.get<Production>(productionPath)).toEqual(before);
+ expect(spy.calls).toEqual([]);
+ // A sweep with time left enqueues and decides each check once.
+ await refreshStudioChecks(db, ADDRESS, runtime);
+ expect(await owedStudioFreeChecks(db, ADDRESS, runtime)).toEqual([]);
+ expectEachInspectionOnce(spy);
+}, 180_000);
+
+test("[R3-12] a check whose send is cut off is deferred, records nothing and releases its claim", async () => {
+ let jumped = false;
+ const cut: StudioMeasurePort = { async measure() { jumped = true; throw new StudioSendCutoff(); } };
+ const { db, runtime, release } = await stale(cut);
+ const before = documentsOf(db);
+ const advance = await refreshStudioChecks(db, ADDRESS, { ...runtime, clock: () => clock() + (jumped ? 2_000 : 0), untilMs: clock() + 1_000 });
+ expect(jumped).toBe(true);
+ expect(advance.deferred).toBe(true);
+ // The action was enqueued and claimed, then released: it is pending again under no owner, and no evidence or verdict was recorded.
+ const left = await gateActionsOf(db);
+ expect(left).toHaveLength(1);
+ expect(left[0]).toMatchObject({ status: "pending", owner: null, claimId: null });
+ expect(await stillEvidenceOf(db, release)).toEqual([]);
+ expect(advance.actions.filter((item) => item.step === "finished")).toEqual([]);
+ expect(documentsOf(db)).not.toBe(before);
+ // The next sweep takes the pending action over and decides it.
+ await refreshStudioChecks(db, ADDRESS, { ...runtime, measure: measure });
+ expect(await owedStudioFreeChecks(db, ADDRESS, runtime)).toEqual([]);
 }, 180_000);

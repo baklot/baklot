@@ -36,7 +36,7 @@ import {
  type StudioGateFinished,
  type StudioProductionView,
 } from "./controller.ts";
-import { fenceStudioWorkDatabase, outstandingStudioActions, readStudioHead, readStudioPlanPointer, studioCommitFence, studioProduction, studioSerializingActions, type StudioAddress, type StudioCommitFence } from "./controller-core.ts";
+import { fenceStudioWorkDatabase, outstandingStudioActions, readStudioHead, readStudioPlanPointer, sameStudioCommitFence, studioCommitFence, studioProduction, studioSerializingActions, type StudioAddress, type StudioCommitFence } from "./controller-core.ts";
 import {
  CUT_UNIT,
  INTENT_UNIT,
@@ -68,6 +68,7 @@ import { readStudioProduction } from "./production.ts";
 import { STUDIO_GATE_RELEASE } from "./release-data.ts";
 import { assertStudioWorkActive, readStudioReviewedRelease, studioReleaseScope, StudioWorkStopped, type StudioResumeGate } from "./resume-hold.ts";
 import type { StudioReplayScope } from "./after-act.ts";
+import { StudioSendCutoff, withStudioSendCutoff } from "./send-cutoff.ts";
 
 /** The most passes one `advanceStudio` call runs before it refuses (L52, step 7). */
 export const STUDIO_LOOP_MAX_PASSES = 16;
@@ -160,6 +161,8 @@ interface Loop {
  readonly untilMs?: number;
  /** Set when a claim or a check was left unstarted because `untilMs` was reached. */
  deferred?: true;
+ /** Counts the refresh claims released because the binding they were enqueued on moved before they ran: the next pass withdraws that action, so a pass that released one has not finished the call. */
+ moved?: number;
 }
 
 let defaultCatalog: readonly CatalogEntry[] | undefined;
@@ -501,6 +504,15 @@ function reasonsOf(error: unknown): string[] {
 }
 
 class StudioWakeDeferred extends Error { }
+/** A refresh claim whose binding moved between its scan and its run: released unfinished, so the next pass can withdraw the action and enqueue the live binding. */
+class StudioRefreshMoved extends StudioWakeDeferred { }
+
+/** The clock a refresh's writes read: at or after the deadline it throws, so a transaction that reads it aborts before it writes anything (the rule of the claim's own clock). */
+function refreshClock(loop: Loop): number {
+ const now = loop.rt.clock();
+ if (loop.untilMs !== undefined && now >= loop.untilMs) throw new StudioWakeDeferred();
+ return now;
+}
 
 /**
  * The lease a gate action is claimed for. A gate that runs a media instrument measures through the process's port, and the result
@@ -553,7 +565,12 @@ async function claimAndRun(loop: Loop, action: Action, gate: string, authority: 
  const claimId = `${STUDIO_LOOP_OWNER}:${action.id}:${action.epoch + 1}:${production.revision}${loop.refresh === true ? `:${globalThis.crypto.randomUUID()}` : ""}`;
  let lease: Lease | null;
  try { lease = await repository.claim(loop.address.productionId, action.id, production.revision, STUDIO_LOOP_OWNER, claimId, gateLeaseMs(loop.rt, unit, payload), loop.epoch); }
- catch (error) { if (error instanceof StudioWakeDeferred) { if (pastDeadline()) loop.deferred = true; return false; } throw error; }
+catch (error) {
+ if (error instanceof StudioWakeDeferred) { if (pastDeadline()) loop.deferred = true; return false; }
+ // Another sweep withdrew the action between this sweep's read and its claim: nothing is claimed, and the check is the other sweep's to enqueue.
+ if (loop.refresh === true && error instanceof StateConflict && error.message === "action not found") return false;
+ throw error;
+}
  if (lease === null) return false;
  try {
   const finished = await runGate(loop.db, loop.address, lease, production.revision, loop.rt, confirmed, loop.epoch, wake, loop.scope, loop.refresh === true ? { untilMs: loop.untilMs } : undefined);
@@ -567,7 +584,11 @@ async function claimAndRun(loop: Loop, action: Action, gate: string, authority: 
     await release.release(loop.address.productionId, current.revision, lease).catch(() => undefined);
    }
   }
-  if (error instanceof StudioWakeDeferred) { if (pastDeadline()) loop.deferred = true; return false; }
+ if (error instanceof StudioWakeDeferred) {
+  if (error instanceof StudioRefreshMoved) loop.moved = (loop.moved ?? 0) + 1;
+  if (pastDeadline()) loop.deferred = true;
+  return false;
+ }
   throw error;
  }
 }
@@ -620,12 +641,14 @@ async function enqueueGate(loop: Loop, gate: string, authority: "instrument" | "
    loop.db,
    loop.address,
    { unit, gate: gate as EngineGate, authority, ...(cost === undefined ? {} : { cost }) },
-   { release: loop.rt.release, clock: loop.rt.clock, maxClockSkewMs: loop.rt.maxClockSkewMs, expectedEpoch: loop.epoch, ...(holdId === null ? {} : { releaseHoldId: holdId }) },
+   { release: loop.rt.release, clock: loop.refresh === true ? () => refreshClock(loop) : loop.rt.clock, maxClockSkewMs: loop.rt.maxClockSkewMs, expectedEpoch: loop.epoch, ...(holdId === null ? {} : { releaseHoldId: holdId }) },
   );
   loop.actions.push({ actionId: enqueued.action.id, gate, authority, step: holdId === null ? "enqueued" : "held", result: null });
   return enqueued.action;
  } catch (error) {
   if (error instanceof StudioWorkStopped) throw error;
+  // The refresh's deadline was reached inside the enqueue, before it wrote anything: the check is left for the next sweep.
+  if (loop.refresh === true && error instanceof StudioWakeDeferred) { loop.deferred = true; return null; }
   if (error instanceof StudioControllerRefused || error instanceof StateConflict) {
    if ((loop.scope !== undefined || loop.holdNewGates) && error instanceof StateConflict && error.message === "an action is outstanding for this production") {
     const blocker = (await outstandingStudioActions(loop.db, loop.address))[0];
@@ -955,35 +978,54 @@ export async function owedStudioFreeChecks(db: StateDatabase, address: StudioAdd
  return owed;
 }
 
-/** Whether `gateAuthorized` allows the action, with an unreadable epoch release counted as no. A stopped work epoch still stops the pass. */
-async function authorizedQuietly(loop: Loop, action: Action): Promise<boolean> {
- try { return await gateAuthorized(loop.db, loop.address, action, loop.epoch, loop.scope); }
- catch (error) {
-  if (error instanceof StudioWorkStopped || !(error instanceof StateConflict)) throw error;
-  return false;
- }
+/** The free gate binding of one unit's gate as `runGate` rebuilds it for a free action. The withdrawal and the executor share it, so they cannot disagree on whether an action's binding is the live one. */
+function freeGateBindingOf(state: StudioBindingState, unit: StudioUnitRef, gate: string): StudioGateBindingResult {
+ const group = { cost: "free" as const, instruments: nodesOfCost(state, unit, gate, "free").map((node) => node.instrument) };
+ return studioGateBinding(state, unit, gate as EngineGate, "instrument", group);
 }
 
 /**
- * Settles the free instrument actions an earlier release left outstanding. The controller refuses every new gate while any gate action is
- * outstanding (enqueueStudioGateAction), and an action is enqueued on the binding the release that enqueued it computed, so a sweep that died
- * after enqueuing under one release would otherwise leave that action blocking every check the next release owes, with nothing to run it.
- * Each is claimed and run through `runGate` like any outstanding action: its binding is no longer live, so it finishes `env_blocked` with
- * `binding_moved` and dispatches no instrument. Left alone: an agent action, a judged or paid action, an action whose binding is still live
- * (it runs as the owed check), an action under a live lease, and an action the work epoch does not authorise (`gateAuthorized` in `claimAndRun`).
+ * Withdraws the free instrument actions an earlier release left enqueued on a binding that is no longer live, by deleting the action document: the
+ * enqueue undone, with nothing settled and no evidence written. The controller refuses every new gate while any gate action is outstanding, and an
+ * action is enqueued on the binding of the release that enqueued it, so a sweep that died after enqueueing under one release would otherwise leave
+ * that action blocking every check the next release owes. A settled action can never be retried (its id is derived from the binding, and a settled
+ * action stops the id being enqueued again), so the withdrawal leaves none: the id is free, and whichever release finds that binding live enqueues it.
+ *
+ * Only an action no one holds: a pending one, or a running one whose lease lapsed by this sweep's clock, which no work epoch, release hold or
+ * agent work refers to, on a production under no work epoch. The transaction reads it again, and leaves it when it moved, when its lease is live
+ * or when the production's artifacts or reviews moved since the binding was read. It is invisible to a person: an action document is outside the
+ * production document the live feed and the stage views read.
  */
-async function retireStaleFreeActions(loop: Loop): Promise<void> {
+async function withdrawObsoleteFreeActions(loop: Loop): Promise<void> {
+ if (loop.epoch !== null) return;
+ const fence = await studioCommitFence(loop.db, loop.address);
+ const view = await currentView(loop);
  for (const action of await outstandingGateActions(loop)) {
   const payload = payloadOf(action, loop.address.productionId);
-  if (payload === null || payload.authority !== "instrument" || payload.cost !== "free" || action.paid !== false || studioUnitOf(payload.unitId) === null) continue;
-  const now = loop.rt.clock();
-  if (action.status === "running" && !(action.expiresAtMs !== null && action.expiresAtMs <= now - loop.rt.maxClockSkewMs)) continue;
-  if ((await liveDigest(loop, payload)) === digestOf(payload.binding)) continue;
-  // Under a work epoch only an action the owner's release names may be claimed. One it does not name, or a release that cannot be read, is the owner's to resolve: it is skipped here.
-  if (loop.epoch !== null && !await authorizedQuietly(loop, action)) continue;
-  if (loop.untilMs !== undefined && now >= loop.untilMs) { loop.deferred = true; return; }
-  await claimAndRun(loop, action, payload.gate, "instrument", true);
-  if (loop.deferred === true) return;
+  if (payload === null || payload.authority !== "instrument" || payload.cost !== "free" || action.paid !== false) continue;
+  if ((action.authorizedEpoch ?? null) !== null || action.studioWorkId !== undefined || action.releaseHoldId !== undefined) continue;
+  const unit = studioUnitOf(payload.unitId);
+  if (unit === null) continue;
+  if (action.status === "running" && !(action.expiresAtMs !== null && action.expiresAtMs <= loop.rt.clock() - loop.rt.maxClockSkewMs)) continue;
+  const live = freeGateBindingOf(view.state, unit, payload.gate);
+  if (live.ok && digestOf(live.binding) === digestOf(payload.binding)) continue;
+  try {
+   await loop.db.transaction(async (tx) => {
+    await assertStudioWorkActive(tx, loop.address, null);
+    const path = hostedActionPath(loop.address.accountId, action.id);
+    const current = await tx.get<Action>(path);
+    if (current === null) return;
+    if (current.fingerprint !== action.fingerprint || current.status !== action.status || current.claimId !== action.claimId
+     || current.epoch !== action.epoch || current.expiresAtMs !== action.expiresAtMs) return;
+    const now = refreshClock(loop);
+    if (current.status === "running" && !(current.expiresAtMs !== null && current.expiresAtMs <= now - loop.rt.maxClockSkewMs)) return;
+    if (!sameStudioCommitFence(await studioCommitFence(tx, loop.address), fence)) return;
+    tx.delete(path);
+   });
+  } catch (error) {
+   if (error instanceof StudioWakeDeferred) { loop.deferred = true; return; }
+   throw error;
+  }
  }
 }
 
@@ -998,11 +1040,13 @@ export async function refreshStudioChecks(db: StateDatabase, address: StudioAddr
  const loop: Loop = { db, address, epoch: fenced.epoch, rt: resolve(runtime), actions: [], waiting: [], intentStarted: false, refresh: true, ...(runtime.untilMs === undefined ? {} : { untilMs: runtime.untilMs }), ...(runtime.scope === undefined ? {} : { scope: runtime.scope }) };
  // A check that runs can move the binding of a check that depends on it (a take reads its still's approval), so the pass repeats until it runs nothing.
  for (let pass = 0; pass < STUDIO_REFRESH_MAX_PASSES && loop.deferred !== true; pass++) {
-  await retireStaleFreeActions(loop);
+  // The deadline is checked before anything else of a pass: before the withdrawal, the scan and the clearing of the waits, so a wait an earlier attempt recorded survives it.
+  if (loop.untilMs !== undefined && loop.rt.clock() >= loop.untilMs) { loop.deferred = true; break; }
+  await withdrawObsoleteFreeActions(loop);
   if (loop.deferred === true) break;
   const view = await currentView(loop);
   if (view.evaluation === null) break;
-  // An action already enqueued for a stale binding runs first: while it is outstanding no other check can be enqueued.
+  // An action already enqueued for a live binding runs first: while it is outstanding no other check can be enqueued.
   const owedNow: { readonly unit: StudioUnitRef; readonly gate: string; readonly pending: Action | undefined }[] = [];
   for (const evaluated of view.evaluation.units) {
    for (const gate of freeInstrumentGatesOf(view.state, evaluated.unit)) {
@@ -1013,6 +1057,7 @@ export async function refreshStudioChecks(db: StateDatabase, address: StudioAddr
   if (owedNow.length === 0) break;
   owedNow.sort((a, b) => Number(a.pending === undefined) - Number(b.pending === undefined));
   loop.waiting = [];
+  const movedBefore = loop.moved ?? 0;
   const ranBefore = loop.actions.length;
   for (const { unit, gate } of owedNow) {
    const owedCheck = await owedFreeCheck(loop, unit, gate);
@@ -1030,7 +1075,7 @@ export async function refreshStudioChecks(db: StateDatabase, address: StudioAddr
    }
    if (loop.deferred === true) break;
   }
-  if (loop.actions.length === ranBefore) break;
+  if (loop.actions.length === ranBefore && (loop.moved ?? 0) === movedBefore) break;
  }
  await assertStudioWorkActive(db, address, loop.epoch);
  const pointer = await readStudioPlanPointer(db, address);
@@ -1186,10 +1231,14 @@ export function instrumentOutcome(state: StudioBindingState, unitInput: UnitKind
      reported.push({ instrument: node.instrument, check: "judge", medium, result: "held", reasons: ["judge_mismatch: the read does not match the confirmed judge"] });
     }
     return reported;
-   }).catch(() => [{
-    instrument: node.instrument, check: "run", medium, result: "held", reasons: [`instrument_error: ${node.instrument} threw`],
-    ...(standing.decides === false ? { decides: false as const } : {})
-   }]));
+   }).catch((error: unknown) => {
+    // A refresh whose deadline passed before this request was sent sent nothing: the whole check is deferred, never recorded as a held verdict.
+    if (error instanceof StudioSendCutoff) throw error;
+    return [{
+     instrument: node.instrument, check: "run", medium, result: "held" as const, reasons: [`instrument_error: ${node.instrument} threw`],
+     ...(standing.decides === false ? { decides: false as const } : {})
+    }];
+   }));
   }
  }
  const finish = (groups: StudioInstrumentCheck[][]): StudioGateOutcome => {
@@ -1232,23 +1281,25 @@ async function runGate(db: StateDatabase, address: StudioAddress, lease: Lease, 
  if (unit === null) throw new StudioControllerRefused("unknown unit", [`action ${lease.actionId} names no studio unit`]);
  const fence = await studioCommitFence(db, address);
  // The state the gate was enqueued on: the evaluated one. A take gate's `@approved` still and a cut gate's accepted takes exist only in the evaluation's qualified table, so a plain binding state could neither rebuild their binding nor give an instrument its subject.
- const state = (await readStudioProductionView(db, address, rt.release)).state;
- const selected = payload.authority === "instrument" && payload.cost !== undefined ? nodesOfCost(state, unit, payload.gate, payload.cost) : undefined;
- const group = selected === undefined ? undefined : { cost: payload.cost!, instruments: selected.map((node) => node.instrument) };
- const aggregate = payload.authority === "instrument" && payload.cost === undefined && nodesOfCost(state, unit, payload.gate, "judged").length === 0
-  ? studioGateBinding(state, unit, payload.gate) : null;
- const live = aggregate !== null && aggregate.ok && digestOf(aggregate.binding) === digestOf(payload.binding)
+const state = (await readStudioProductionView(db, address, rt.release)).state;
+const selected = payload.authority === "instrument" && payload.cost !== undefined ? nodesOfCost(state, unit, payload.gate, payload.cost) : undefined;
+const group = selected === undefined ? undefined : { cost: payload.cost!, instruments: selected.map((node) => node.instrument) };
+const aggregate = payload.authority === "instrument" && payload.cost === undefined && nodesOfCost(state, unit, payload.gate, "judged").length === 0
+ ? studioGateBinding(state, unit, payload.gate) : null;
+const live = payload.authority === "instrument" && payload.cost === "free" ? freeGateBindingOf(state, unit, payload.gate)
+ : aggregate !== null && aggregate.ok && digestOf(aggregate.binding) === digestOf(payload.binding)
   ? aggregate : studioGateBinding(state, unit, payload.gate, payload.authority, group);
- const moved = !live.ok || digestOf(live.binding) !== digestOf(payload.binding);
- const stopAt = wake?.untilMs ?? refresh?.untilMs;
- if (stopAt !== undefined) {
-  await assertStudioWorkActive(db, address, expectedEpoch);
-  if (rt.clock() >= stopAt) throw new StudioWakeDeferred();
- }
- let outcome: StudioGateOutcome;
- if (moved) {
-  // A refresh settles an action whose binding moved without deciding anything: the record sits on a binding nobody reads, and the run's displayed gate status stays as it was.
-  outcome = refresh === undefined ? bindingMoved(lease.actionId, live) : { ...bindingMoved(lease.actionId, live), decides: false };
+const moved = !live.ok || digestOf(live.binding) !== digestOf(payload.binding);
+// A refresh never settles an action whose binding moved: it releases the claim, and the next pass withdraws the action. Nothing is recorded on a binding nobody reads.
+if (moved && refresh !== undefined) throw new StudioRefreshMoved();
+const stopAt = wake?.untilMs ?? refresh?.untilMs;
+if (stopAt !== undefined) {
+ await assertStudioWorkActive(db, address, expectedEpoch);
+ if (rt.clock() >= stopAt) throw new StudioWakeDeferred();
+}
+let outcome: StudioGateOutcome;
+if (moved) {
+ outcome = bindingMoved(lease.actionId, live);
  } else if (payload.authority === "agent") {
   throw new StudioControllerRefused("the loop never runs an agent action", [`action ${lease.actionId} is a live agent action`]);
  } else {
@@ -1261,8 +1312,15 @@ async function runGate(db: StateDatabase, address: StudioAddress, lease: Lease, 
    if (rt.clock() >= stopAt) throw new StudioWakeDeferred();
   }
   const measuredState = evidence !== undefined ? { ...state, editorialEvidence: evidence } : state;
-  outcome = await instrumentOutcome(measuredState, unit, payload.gate, lease.actionId, rt.release, rt.deps,
-   { confirmed, scope: { address, claim: { lease, expectedRevision }, fence }, ...(selected === undefined ? {} : { nodes: selected }), ...(rt.measure === undefined ? {} : { measure: rt.measure }) });
+  const measureInstruments = () => Promise.resolve(instrumentOutcome(measuredState, unit, payload.gate, lease.actionId, rt.release, rt.deps,
+   { confirmed, scope: { address, claim: { lease, expectedRevision }, fence }, ...(selected === undefined ? {} : { nodes: selected }), ...(rt.measure === undefined ? {} : { measure: rt.measure }) }));
+  // A refresh sends no request once its deadline has passed. The cutoff is read where the port authorizes the send, and turns into a deferral: the claim is released and no verdict is recorded.
+  try {
+   outcome = refresh?.untilMs === undefined ? await measureInstruments() : await withStudioSendCutoff({ untilMs: refresh.untilMs, clock: rt.clock }, measureInstruments);
+  } catch (error) {
+   if (error instanceof StudioSendCutoff) throw new StudioWakeDeferred();
+   throw error;
+  }
  }
  return finishStudioGateAction(db, address, { lease, expectedRevision, outcome }, {
   clock: rt.clock, maxClockSkewMs: rt.maxClockSkewMs, fence, expectedEpoch,
