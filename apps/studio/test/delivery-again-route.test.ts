@@ -12,7 +12,7 @@ import { lockStudioProduce, resolveStudioUnits } from "../../../packages/pipelin
 import { STUDIO_ARCHIVED_FORMAT, studioArchivedPath } from "../../../packages/pipeline/src/hosted/studio/production-listing.ts";
 import { STUDIO_RESUME_HOLD_FORMAT, studioResumeHoldPath } from "../../../packages/pipeline/src/hosted/studio/resume-hold.ts";
 import { ACCOUNT, ADDRESS, OPTIONS, clock, person, runGate } from "../../../packages/pipeline/test/studio/fixtures/produce-flow.ts";
-import { acceptDeliveryFixtureStage, seedDeliveryCut, writeDeliveryFixturePrograms, writeDeliveryFixtureSpecifications } from "../proof/fixtures/delivery-production.ts";
+import { acceptDeliveryFixtureStage, reviseDeliveryMasterSpec, seedDeliveryCut, writeDeliveryFixturePrograms, writeDeliveryFixtureSpecifications } from "../proof/fixtures/delivery-production.ts";
 import { studioRuntimeOf } from "../server/app.ts";
 import { studioMasterToolOf } from "../server/delivery-jobs.ts";
 import { localStudioMediaRuntime } from "../server/media-runtime.ts";
@@ -85,7 +85,6 @@ test("Make again is owner-only, view-bound and idempotent on failed masters", as
       await world.db.transaction(async (tx) => tx.set(studioArchivedPath(ACCOUNT), { format: STUDIO_ARCHIVED_FORMAT, productions: [] }));
       expect(await answer(owner, { ...body, extra: true })).toEqual([400, "invalid_body"]);
       expect(await answer(owner, { ...body, stageId: "archive" })).toEqual([400, "invalid_body"]);
-      expect(await answer(owner, { ...body, viewDigest: "stale-view" })).toEqual([409, "view_changed"]);
       const path = `${hostedProductionPath(ADDRESS.accountId, ADDRESS.productionId)}/deliveryWork/head/records/${failedId}`;
       await world.db.transaction(async (tx) => tx.set(path, { ...failed, state: "finished", failure: null, outputs: { kind: "masters", masters: [] }, finishedAt: new Date(clock()).toISOString() }));
       expect(await answer(owner, body)).toEqual([409, "nothing_to_make_again"]);
@@ -93,9 +92,11 @@ test("Make again is owner-only, view-bound and idempotent on failed masters", as
       const staleMaster = await stage();
       expect(staleMaster.delivery.again.kind).toBe("masters");
       expect(JSON.stringify(staleMaster.made)).toContain("The studio could not start making the master. Make again starts it.");
-      const restarted = await send(owner, { ...body, viewDigest: staleMaster.viewDigest });
+      expect(staleMaster.viewDigest).toBe(view.viewDigest);
+      const restarted = await send(owner, body);
       expect(restarted.status).toBe(200);
       expect(JSON.parse(restarted.body)).toEqual({ workId: failedId });
+      expect((await world.db.get<DeliveryWorkHead>(`${hostedProductionPath(ADDRESS.accountId, ADDRESS.productionId)}/deliveryWork/head`))?.workIds).toEqual([failedId]);
       expect(JSON.stringify((await stage()).made)).toContain("The master is being made.");
       await world.db.transaction(async (tx) => tx.set(path, failed));
       const hold = { format: STUDIO_RESUME_HOLD_FORMAT, holdId: "03f16684-cb07-4897-82d8-0dbba29f369c", archivedAt: new Date(clock()).toISOString(), archivedBy: person(ACCOUNT), source: { kind: "pause_act", id: "pause" }, state: "held" };
@@ -149,6 +150,24 @@ test("Make again is owner-only, view-bound and idempotent on failed masters", as
       const failedHandoff = await handoff();
       expect(failedHandoff.status).toMatchObject({ stamp: "held", word: "Held", line: "The handoff could not be made: The studio could not store a file." });
       expect(failedHandoff.delivery.again.kind).toBe("package");
+      const nextFailure = await runStudioDeliveryWork(rt, ADDRESS, workId, { runner: "test", execute: {
+        masters: async () => { throw new StudioDeliveryFailure("store_failed", "private engine detail"); },
+        package: async () => { throw new Error("unexpected package"); },
+      } });
+      expect(nextFailure.state).toBe("failed");
+      const oldView = await stage();
+      expect(oldView.delivery.again.kind).toBe("masters");
+      await reviseDeliveryMasterSpec(world, "16x9", (content) => {
+        if (content === null || typeof content !== "object" || Array.isArray(content)) throw new Error("invalid master specification");
+        const loudness = content["loudness"];
+        if (loudness === null || typeof loudness !== "object" || Array.isArray(loudness)) throw new Error("invalid master loudness");
+        return { ...content, loudness: { ...loudness, targetLufs: -19 } };
+      });
+      await acceptDeliveryFixtureStage(world, "master-spec");
+      const revisedView = await stage();
+      expect(revisedView.viewDigest).not.toBe(oldView.viewDigest);
+      expect(revisedView.delivery.again.kind).toBe("masters");
+      expect(await answer(owner, { ...body, viewDigest: oldView.viewDigest })).toEqual([409, "view_changed"]);
     });
   } finally {
     await media.store.dispose?.();
