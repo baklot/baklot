@@ -419,7 +419,7 @@ type CandidateActInput = { readonly person: StudioPerson; readonly candidateId: 
 /** A candidate's document before its lineage, which is declared once the writer knows what the document was made from. */
 type CandidateWrite = Omit<StudioArtifactWrite, "lineage">;
 
-/** Bind a candidate's whole document set against one evaluated input snapshot. */
+/**Bind a candidate's whole document set against one evaluated input snapshot. */
 export function bindCandidateInputDigests(bindingState: StudioBindingState, writes: readonly CandidateWrite[]): CandidateWrite[] {
   const after = studioAfterChange(bindingState, writes.map((write) => ({
     artifactId: write.artifactId, type: write.type, revision: (write.baseRevision ?? 0) + 1,
@@ -486,9 +486,7 @@ async function assertRevisionNotesResolvedIn(reader: StudioReader, address: Stud
 async function candidateLineage(rt: StudioRuntime, address: StudioAddress, state: CandidateViewState, write: CandidateWrite): Promise<StudioArtifactLineage> {
   const refs: ArtifactRef[] = [...(write.inputs ?? []), ...state.sent.refs.filter((ref) => /^(recording|transcript)\//.test(ref.artifactId)), ...(await studioContentLineage(rt.db, address, write.type, write.content))];
   return refs.length > 0 ? { from: "sources", refs } : { from: "no_recording_content" };
-}
-
-async function prepareCandidateAcceptance(rt: StudioRuntime, address: StudioAddress, input: CandidateActInput) {
+}async function prepareCandidateAcceptance(rt: StudioRuntime, address: StudioAddress, input: CandidateActInput) {
   requirePerson(address, input.person);
   const state = await activeCandidateViewState(rt, address, input.candidateId, input.ports, input.expectedEpoch);
   await assertStudioWorkActive(rt.db, address, state.workEpoch);

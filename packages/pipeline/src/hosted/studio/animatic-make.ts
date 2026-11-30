@@ -134,8 +134,8 @@ export async function recordStudioAnimatic(rt: StudioAnimaticMakeRuntime, addres
     written = await writeStudioArtifact(rt.db, {
       ...address, artifactId: "animatic", type: "animatic", baseRevision: base, content: null, digest: build.timeline.digest,
       author: { kind: "system", component: "studio.animatic" }, origin: "transform", summary: "Animatic",
-      inputs: [...input.inputs], inputDigest, lineage: input.inputs.length > 0 ? { from: "sources", refs: input.inputs } : { from: "no_recording_content" },
-    }, {
+      inputs: [...input.inputs], inputDigest,
+    lineage: input.inputs.length > 0 ? { from: "sources", refs: input.inputs } : { from: "no_recording_content" },}, {
       ...(rt.clock === undefined ? {} : { clock: rt.clock }),
       expectedEpoch: epoch,
       guard: async (tx) => {

@@ -213,13 +213,10 @@ export async function rederiveStudioEditDecision(db: StateDatabase, address: Stu
    origin: "transform",
    summary: options.summary ?? "Derived the edit decision from the timeline and the sound edit",
    inputs: sourceRefs,
-   lineage: { from: "sources", refs: [...sourceRefs, ...recorded] },
-   inputDigest: inputs.digest,
+   lineage: { from: "sources", refs: [...sourceRefs, ...recorded] },inputDigest: inputs.digest,
   },
-  {
-   ...(options.clock ? { clock: options.clock } : {}), expectedEpoch: fence.epoch,
-   guard: (tx) => assertStudioConsentFence(tx, address, new Date((options.clock ?? Date.now)()).toISOString(), consent)
-  },
+  { ...(options.clock ? { clock: options.clock } : {}), expectedEpoch: fence.epoch,
+   guard: (tx) => assertStudioConsentFence(tx, address, new Date((options.clock ?? Date.now)()).toISOString(), consent) },
  );
  return { changed: true, pointer: { revision: written.revision, digest: written.digest } };
 }

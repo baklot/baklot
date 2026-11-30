@@ -21,7 +21,7 @@ export type StudioLoopResult =
   /** The worker's claim was taken over (its lease ended and another delivery claimed the request): it published nothing and records nothing. */
   | { readonly kind: "lost" };
 
-class StudioLoopClaimLost extends Error { }
+class StudioLoopClaimLost extends Error {}
 
 /** The guarantee an agent's request names when the shot has to loop. */
 export const STUDIO_LOOP_GUARANTEE = "loop-seamless";
@@ -129,8 +129,8 @@ export async function publishStudioLoop(rt: StudioRuntime, address: StudioAddres
   try {
     await writeStudioArtifact(rt.db, {
       ...address, artifactId, type: "take", baseRevision: null, content: null, digest: made.loop.digest, author: { kind: "system", component: "studio.production-loop" },
-      origin: "transform", summary: `${shotId}, made into a seamless loop`, inputs: [takeRef], inputDigest: bound.digest, lineage: { from: "sources", refs: [takeRef] },
-    }, { ...(rt.clock === undefined ? {} : { clock: rt.clock }), expectedEpoch: epoch }, async (tx) => {
+      origin: "transform", summary: `${shotId}, made into a seamless loop`, inputs: [takeRef], inputDigest: bound.digest,
+    lineage: { from: "sources", refs: [takeRef] },}, { ...(rt.clock === undefined ? {} : { clock: rt.clock }), expectedEpoch: epoch }, async (tx) => {
       // The publication is fenced by the claim, in the same transaction as the take: a worker whose claim was taken over writes no take.
       const stored = await tx.get<StudioLoopAnswer>(studioLoopAnswerPath(address, claim.key.candidateId, claim.key.shotId, claim.key.take.digest));
       if (stored === null || stored.outcome !== "claimed" || stored.owner !== claim.owner) throw new StudioLoopClaimLost("the claim on this loop is no longer this worker's");

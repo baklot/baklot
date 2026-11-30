@@ -80,16 +80,14 @@ function plannedListeningRoughLines(state: StudioBindingState) {
     if (lineIds.has(placeholderId)) throw new StudioListeningRoughRefused("invalid_sources", `The placeholder ${placeholderId} conflicts with a script line.`);
     const names = studioAudioSpeakersOf(plan, recording).map((speaker) => speaker.name).join(", ");
     const minutes = Math.max(1, Math.round(recording.targetSamples / plan.sampleRate / 60));
-    return {
-      recording, lines: [
-        ...studioAudioLinesOf(plan, recording.id).map((line) => {
-          const direction = voice.value.lines.find((entry) => entry.lineId === line.id);
-          if (!direction) throw new StudioListeningRoughRefused("invalid_sources", `Voice direction for ${line.id} is missing.`);
-          return { id: line.id, text: line.text, pauseSamples: directionPauseSamples(direction.pauses, plan.sampleRate), placeholder: false };
-        }),
-        { id: placeholderId, text: `Here ${names} speak, for about ${minutes} minutes.`, pauseSamples: Math.round(plan.sampleRate * 0.5), placeholder: true },
-      ]
-    };
+    return { recording, lines: [
+      ...studioAudioLinesOf(plan, recording.id).map((line) => {
+        const direction = voice.value.lines.find((entry) => entry.lineId === line.id);
+        if (!direction) throw new StudioListeningRoughRefused("invalid_sources", `Voice direction for ${line.id} is missing.`);
+        return { id: line.id, text: line.text, pauseSamples: directionPauseSamples(direction.pauses, plan.sampleRate), placeholder: false };
+      }),
+      { id: placeholderId, text: `Here ${names} speak, for about ${minutes} minutes.`, pauseSamples: Math.round(plan.sampleRate * 0.5), placeholder: true },
+    ] };
   });
 }
 function plannedListeningRoughRelations(state: StudioBindingState, plan: ProductionPlanAudioV1): ListeningRoughRequest["relations"][number][] {
@@ -335,8 +333,8 @@ export async function makeStudioListeningRough(
   }, outcome.timeline.digest);
   const written = await writeStudioArtifact(rt.db, {
     ...address, artifactId: "animatic", type: "animatic", baseRevision: existing?.revision ?? null, content: null, digest: outcome.timeline.digest,
-    author: { kind: "system", component: "studio-listening-rough" }, origin: "transform", summary: "Listening rough", inputs: refs, inputDigest: inputDigest.digest, lineage: { from: "sources", refs },
-  }, { ...(rt.clock ? { clock: rt.clock } : {}), expectedEpoch: epoch, guard: async (tx) => { await guard(tx); tx.create(studioAnimaticEvidencePath(address, version), evidence); } });
+    author: { kind: "system", component: "studio-listening-rough" }, origin: "transform", summary: "Listening rough", inputs: refs, inputDigest: inputDigest.digest,
+  lineage: { from: "sources", refs },}, { ...(rt.clock ? { clock: rt.clock } : {}), expectedEpoch: epoch, guard: async (tx) => { await guard(tx); tx.create(studioAnimaticEvidencePath(address, version), evidence); } });
   await requestStudioReviewMedia(rt as Parameters<typeof requestStudioReviewMedia>[0], address, reviewSource, null, undefined, epoch);
   return { kind: "recorded", revision: written.revision };
 }

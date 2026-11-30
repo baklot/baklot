@@ -63,7 +63,7 @@ function cutPlan(staged: readonly Staged[]): StudioProgramPlan {
 /** Waits for the in-process job to leave its queued and running states. */
 async function awaitSettled(read: () => Promise<StudioEditorialRender | null>): Promise<StudioEditorialRender> {
   const deadline = Date.now() + RENDER_TIMEOUT_MS;
-  for (; ;) {
+  for (;;) {
     const record = await read();
     requireThat(record !== null, "the render record is missing");
     if (record.state === "finished" || record.state === "failed") return record;

@@ -115,8 +115,7 @@ async function keepTake(ctx: StudioAudioStepContext, unit: StudioAudioUnit, scra
   }
   const current = await readStudioArtifact(rt.db, { ...address, artifactId: unit.nextArtifactId });
   try {
-    const sources = plan === undefined ? [ref(scratch)] : [ref(scratch), ref(plan)];
-    await writeStudioArtifact(rt.db, {
+    const sources = plan === undefined ? [ref(scratch)] : [ref(scratch), ref(plan)];await writeStudioArtifact(rt.db, {
       ...address, artifactId: unit.nextArtifactId, type: unit.stage === "voice" ? "voice-take" : "score-take", baseRevision: current?.pointer.revision ?? null,
       content: null, digest: scratch.digest, author: SYSTEM, origin: "transform", summary: unit.stage === "voice" ? STUDIO_KEPT_LINE : STUDIO_KEPT_CUE,
       inputs: sources, inputDigest: bound.digest, lineage: { from: "sources", refs: sources },
