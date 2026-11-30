@@ -36,7 +36,8 @@ describe("the player's note form keeps the target of a pin choice", () => {
       await browser.page.goto("http://127.0.0.1:4317/");
       const result = await browser.page.evaluate(async (timeline) => {
         // The player module is built and served to the headless browser, outside the test runner's module graph, so it cannot be a static import.
-        const { createPlayer } = await import("/player.mjs");
+        const moduleUrl = "/player.mjs";
+        const { createPlayer } = await import(moduleUrl);
         const host = document.getElementById("host") as HTMLElement;
         const player = createPlayer(host, { id: "pin", title: "The cut", current: 1, focus: "picture", range: null,
           timelines: [{ version: 1, label: "Version 1", model: timeline, media: {}, programme: null }],
