@@ -1,3 +1,4 @@
+import { AsyncLocalStorage } from "node:async_hooks";
 import { randomUUID } from "node:crypto";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -12,6 +13,12 @@ import { localStudioToolPort } from "../../../packages/pipeline/src/hosted/studi
 
 /** The deployed jobs a local stack can run in process, each through the entry function its deployed `main()` calls. */
 export type LocalJobProcess = "studio-work" | "studio-editorial" | "studio-delivery";
+
+/**
+ * The context of this module's load, which no artifact scope is part of: a job started through it is a top-level operation, as a deployed
+ * job is a process of its own. Taken at load, before any scope can be active.
+ */
+const TOP_LEVEL = AsyncLocalStorage.snapshot();
 
 const LOCAL_PROJECT = "local-studio";
 const LOCAL_MEDIA_BUCKET = "studio-local-media";
@@ -115,7 +122,8 @@ export function localWorkDispatcher(depsOf: () => StudioServerDeps, options: Loc
       if (permit.now() >= permit.deadlineMs) throw new Error("agent launch permit expired");
       const deps = depsOf();
       const flush: { live?: { flushLive(): Promise<void> } } = {};
-      const started = (async () => {
+      // A deployed launch is a new process with no artifact scope of the caller's; the caller's scope (a render's, a request's) may have closed by now.
+      const started = TOP_LEVEL(async () => {
         try {
           const env = localJobEnv({ deps }, "studio-work");
           // The arguments a deployed launch sends; the dispatcher test keeps them equal to what createCloudRunJobDispatcher sends for the same permit.
@@ -126,7 +134,7 @@ export function localWorkDispatcher(depsOf: () => StudioServerDeps, options: Loc
         } finally {
           await flush.live?.flushLive().catch((error: unknown) => { console.error("Local work job live feed flush failed", error); });
         }
-      })();
+      });
       const tracked = started.finally(() => { running.delete(tracked); });
       running.add(tracked);
     },

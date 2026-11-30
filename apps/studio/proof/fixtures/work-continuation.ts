@@ -190,7 +190,6 @@ function firstCut(seed: SeededEditorialProduction): { timeline: Timeline; sound:
  */
 export async function runWorkContinuation(options: WorkContinuationOptions = {}): Promise<WorkContinuationFacts> {
   const dir = await mkdtemp(join(tmpdir(), "work-continuation-"));
-  const outbound = watchOutbound();
   const editorialJob = new AsyncLocalStorage<string>();
   const logged = logCommittedWrites(new MemoryStateDatabase(), () => editorialJob.getStore() ?? null);
   served = [];
@@ -245,6 +244,8 @@ export async function runWorkContinuation(options: WorkContinuationOptions = {})
       },
     },
   });
+  // Installed once the stack is up and removed in the same finally that closes it: a start that fails leaves nothing replaced for the next test.
+  const outbound = watchOutbound();
   try {
     const owner = await signIn(local, OWNER_EMAIL);
     const reviewer = await signIn(local, REVIEWER_EMAIL);
@@ -356,8 +357,11 @@ export async function runWorkContinuation(options: WorkContinuationOptions = {})
       renderRouteRequests, served: [...served],
     };
   } finally {
-    outbound.restore();
-    await local.close();
-    await rm(dir, { recursive: true, force: true });
+    try {
+      await local.close();
+    } finally {
+      outbound.restore();
+      await rm(dir, { recursive: true, force: true });
+    }
   }
 }

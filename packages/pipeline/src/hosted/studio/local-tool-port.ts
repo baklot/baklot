@@ -5,6 +5,7 @@ import { runToolCommand } from "../../../../bridge/src/tool-command.ts";
 import { withArtifactScope } from "../../../../core/src/gcs-store.ts";
 import type { StudioRenderOutcome, StudioToolPort } from "./agent-ports.ts";
 import type { StudioMediaStore } from "./media-ports.ts";
+import { assertStudioWorkActive } from "./resume-hold.ts";
 import { loadStudioToolRegistry, studioRepeatedInput, studioRepeatedInputName } from "./tools.ts";
 
 const EXTENSIONS: Readonly<Record<string, string>> = {
@@ -22,7 +23,7 @@ const STORE_SLACK_MS = 60_000;
  */
 export function localStudioToolPort(store: StudioMediaStore): StudioToolPort {
   const registry = loadStudioToolRegistry();
-  const runJob = async (address: Parameters<StudioToolPort["run"]>[0], job: Parameters<StudioToolPort["run"]>[1], owner: Parameters<StudioToolPort["run"]>[2]): Promise<StudioRenderOutcome> => {
+  const runJob = async (address: Parameters<StudioToolPort["run"]>[0], job: Parameters<StudioToolPort["run"]>[1], owner: Parameters<StudioToolPort["run"]>[2], expectedEpoch: string | null): Promise<StudioRenderOutcome> => {
     const directory = mkdtempSync(join(tmpdir(), "studio-local-tool-"));
     const started = Date.now();
     const [tool, command] = job.command.split("/") as [string, string];
@@ -52,7 +53,8 @@ export function localStudioToolPort(store: StudioMediaStore): StudioToolPort {
       const outputs = [];
       for (const path of Object.values(result.outputs)) {
         const mediaType = TYPES[path.slice(path.lastIndexOf("."))] ?? "application/octet-stream";
-        const media = await store.put({ ...address, unitId: owner.unitId, operation: owner.operation }, readFileSync(path), mediaType);
+        // Each output grant is written only while the production stays active under the epoch the caller fenced with, as the deployed adapter's output store does.
+        const media = await store.put({ ...address, unitId: owner.unitId, operation: owner.operation }, readFileSync(path), mediaType, async (tx) => { await assertStudioWorkActive(tx, address, expectedEpoch); });
         outputs.push({ name: basename(path), digest: media.digest, bytes: media.bytes, mediaType: media.mediaType });
       }
       return { ...outcome, status: "ok", reason: null, outputs, values: {} };
@@ -60,5 +62,5 @@ export function localStudioToolPort(store: StudioMediaStore): StudioToolPort {
       rmSync(directory, { recursive: true, force: true });
     }
   };
-  return { run: (address, job, owner) => withArtifactScope({ untilMs: Date.now() + job.deadlineMs + STORE_SLACK_MS }, () => runJob(address, job, owner)) };
+  return { run: (address, job, owner, expectedEpoch) => withArtifactScope({ untilMs: Date.now() + job.deadlineMs + STORE_SLACK_MS }, () => runJob(address, job, owner, expectedEpoch)) };
 }

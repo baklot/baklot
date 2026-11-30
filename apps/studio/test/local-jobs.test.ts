@@ -1,4 +1,5 @@
 import { describe, expect, spyOn, test } from "bun:test";
+import { withArtifactScope } from "../../../packages/core/src/gcs-store.ts";
 import { createCloudRunJobDispatcher } from "../../../packages/bridge/src/cloud-run-job.ts";
 import type { StudioAgentLaunchPermit } from "../../../packages/pipeline/src/hosted/studio/agent-ports.ts";
 import { readDeployedJobConfig } from "../server/config.ts";
@@ -122,6 +123,28 @@ describe("the clients the local jobs run on", () => {
   test("a stack that has its own dispatcher hands the editorial job that one", () => {
     const deps = { ...workDeps(), workDispatcher: { async dispatch() { /* the stack's own */ } } };
     expect(localEditorialInjection(deps).launchers?.work).toBe(deps.workDispatcher);
+  });
+
+  test("a work job started after the caller's artifact scope has closed still runs its entry, in a scope of its own", async () => {
+    let ran = false;
+    const entry = spyOn(workMain, "startDeployedWork").mockImplementation(async () => {
+      // The real entry opens a scope first, and a scope may not be opened under one that has closed.
+      await withArtifactScope({ untilMs: Date.now() + 60_000 }, async () => { ran = true; });
+    });
+    try {
+      const dispatcher = localWorkDispatcher(workDeps);
+      // A render's follow-on: the dispatch is requested inside the render's scope, and its permit check finishes after that scope ends.
+      const late = Promise.withResolvers<void>();
+      await withArtifactScope({ untilMs: Date.now() + 60_000 }, async () => {
+        setTimeout(() => { dispatcher.dispatch(ADDRESS, permit(null)).then(late.resolve, late.reject); }, 25);
+      });
+      await late.promise;
+      await dispatcher.settled();
+      expect(entry).toHaveBeenCalledTimes(1);
+      expect(ran).toBe(true);
+    } finally {
+      entry.mockRestore();
+    }
   });
 
   test("the work job's render tool port is served in process, not by the worker client with a Google credential", async () => {
