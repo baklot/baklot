@@ -663,6 +663,7 @@ async function runAudio(stack: LaneStack): Promise<readonly string[]> {
       const sheet = cutWork.material.items.find((item) => item.id === "cut-sheet")?.value as { suggested?: { timeline: unknown; soundEdit: unknown } } | undefined;
       requireThat(sheet?.suggested, `the cut sheet has no suggested cut: ${JSON.stringify(cutWork.material.items.map((item) => item.id))}`);
       const submitted = await submitDocuments(client, cutWork, [{ artifactId: "timeline", value: sheet.suggested.timeline }, { artifactId: "sound-edit", value: sheet.suggested.soundEdit }]);
+        console.log(`AUDIO_CANDIDATE ${Date.now()} generation ${generation} result ${submitted.result}`);
       requireThat(submitted.result === "candidate", `the first cut was refused: ${JSON.stringify(submitted)}`);
       const candidate = await waitStage(page, root, "cut", (view) => view.candidate != null && view.call.kind === "decide" && view.call.accept.enabled);
       requireThat(candidate.made.kind === "player", `the first cut has no player: ${candidate.made.kind}`);
