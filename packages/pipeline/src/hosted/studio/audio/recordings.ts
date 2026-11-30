@@ -15,6 +15,7 @@ import { readStudioPlacement } from "../projects.ts";
 import { prepareStudioRightsInTransaction, readStudioRightsByLayer, studioLiveRightsUses, studioRightsCover, studioRightsGrantCovers, studioRightsIndexPath } from "../rights-ledger.ts";
 import { assertStudioWorkActive, StudioWorkStopped } from "../resume-hold.ts";
 import { prepareStudioOpenWork } from "../open-work-index.ts";
+import { studioRecordingConsent } from "./consent.ts";
 import { prepareStudioTranscription } from "./transcription-work.ts";
 import { recordingOf, studioAudioPlanOf, studioAudioSpeakersOf } from "./plan.ts";
 
@@ -122,6 +123,17 @@ export async function addStudioRecording(rt: StudioRuntime, address: StudioAddre
   const duplicate = recordings.find((item) => item.digest === digest);
   const set = artifacts.find((item) => item.artifactId === "recording-set");
   if (duplicate && set) {
+   // The same bytes are the same recording: answering with that take is only right while the take still has consent. Each use cites exactly one grant
+   // (L-IJ-spec.md:333), a withdrawn grant holds the uses that cite it, and media is held by its digest, so the same bytes under a fresh grant would be held
+   // as well. A held take is never answered as the replacement; the person is told, in plain words, to record again.
+   const held = studioRecordingConsent(await consentRecords(rt.db, address), recording.id, { artifactId: duplicate.artifactId, revision: duplicate.revision, digest: duplicate.digest }, at, plan);
+   if (!held.covered) {
+    const day = held.withdrawnAt === null ? null : new Date(held.withdrawnAt).toLocaleDateString("en-GB", { day: "numeric", month: "long", timeZone: "UTC" });
+    throw new StudioRecordingRefused(held.reason === "rights_withdrawn" ? "consent_withdrawn" : "consent_missing",
+     held.reason === "rights_withdrawn"
+      ? `This is the file whose consent was withdrawn${day === null ? "" : ` on ${day}`}. It stays held. Record it again and add the new file.`
+      : "This file has no consent on record. Add the consent in the shared library first.");
+   }
    const setRevision = await previousSetRevision(rt.db, address, duplicate, set.revision);
    await rt.db.transaction(guard);
    return { artifactId: duplicate.artifactId, revision: duplicate.revision, setRevision };
