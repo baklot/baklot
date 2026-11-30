@@ -26,7 +26,7 @@ import { readStudioAgentReviewSource } from "./agent-review-source.ts";
 import type { StudioAgentReviewSourcePort } from "./agent-ports.ts";
 import type { StudioStoredMedia } from "./media-ports.ts";
 import { captureStudioAudioConsent } from "./audio/consent.ts";
-import { assertStudioConsentFence } from "./audio/consent-fence.ts";
+import { assertStudioConsentFence, STUDIO_RECORDING_WORK_HELD_DETAIL } from "./audio/consent-fence.ts";
 import { studioGrantedMediaFrom } from "./media-store.ts";
 import { assembleAgentContext, effectiveSources, STUDIO_AGENT_REVIEW_NOT_READY, studioAgentGateNodes, studioAgentInputAccepted, studioAgentMediaOwner, studioAgentRequiredInputs, studioAgentStageScope, type StudioAgentConsentFence, type StudioAgentContextPart } from "./agent-context.ts";
 import { agentCandidateHeadPath, agentCandidatePath, agentWorkIndexPath, agentWorkOpenFits, agentWorkOpenPath, agentWorkPath, closeProductionAgentWork, effectiveAgentExecutor, pruneTerminalAgentWork, readAgentWork, readAgentWorkIndex, readAgentWorkOpen, readStageAgentReadHead, readStageAgentState, studioCandidateTargetDigest, type StudioStageAgentState } from "./agent-records.ts";
@@ -1103,7 +1103,9 @@ async function advanceAgentWorkOnce(rt: StudioRuntime, address: StudioAddress, a
           const check = studioStageModuleFor(stage.id, env.scope.medium).canMake;
           const state = await stateFor(stage.id);
           const alreadyWorking = act.kind === "make_ready" && (state.candidate?.state === "current"
-            || state.work.some((work) => work.kind === "make" && (work.state === "queued" || work.state === "running" || work.state === "held")));
+            || state.work.some((work) => work.kind === "make" && (work.state === "queued" || work.state === "running" || work.state === "held")
+              && !(env.scope.medium === "audio" && work.state === "held" && work.hold?.detail === STUDIO_RECORDING_WORK_HELD_DETAIL
+                && work.inputBindingDigest !== input.digest)));
           if (!alreadyWorking && (check ? (await check(rt, address)).ok : act.kind !== "make_ready")) {
             const prior = state.candidate?.state === "current" ? await readAgentWork(rt.db, address, state.candidate.workId) : null;
             if (!prior || prior.inputBindingDigest !== input.digest) proposals.push({ stageId: stage.id, role: task.make.role, kind: "make", startedBy: input.startedBy, bases: target.artifacts.filter((artifact) => targets.some((pattern) => matches(artifact.artifactId, pattern))), from: null, subject: null, noteIds: [], notesStageId: null, inputBindingDigest: input.digest, attempt: 1 });
@@ -2656,8 +2658,10 @@ export async function releaseAgentWorkClaim(rt: StudioRuntime, address: StudioAd
     if (!index.open.some((item) => item.workId === work.workId)) throw new StateValueIntegrityError("work is not indexed");
     const priceHeld = !await hasStudioEditorialMakeConfirmation(tx, address, work, choice.choice)
       || (choice.choice === "studio" && isStudioEditorialStage(work.stageId) && !await hasFiniteStudioWorkBudget(tx, address, work));
-    const next = checkedWork({ ...work, state: priceHeld ? "held" : "queued", executor: null, lease: null,
-      hold: priceHeld ? { reason: "spend_refused", detail: STUDIO_EDITORIAL_PRICE_LINE } : null, updatedAt: new Date(now).toISOString() });
+    const next = checkedWork({
+      ...work, state: priceHeld ? "held" : "queued", executor: null, lease: null,
+      hold: priceHeld ? { reason: "spend_refused", detail: STUDIO_EDITORIAL_PRICE_LINE } : null, updatedAt: new Date(now).toISOString()
+    });
     const nextIndex = studioAgentWorkIndexSchema.parse({ ...index, open: index.open.map((item) => item.workId === work.workId ? workEntry(next) : item) });
     const nextOpen = priceHeld ? studioAgentWorkOpenSchema.parse({ ...open, items: open.items.filter((item) => item.productionId !== address.productionId || item.workId !== work.workId) }) : null;
     const markOpen = priceHeld ? null : await prepareStudioOpenWork(tx, address, now);

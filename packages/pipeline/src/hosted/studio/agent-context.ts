@@ -326,12 +326,18 @@ export async function assembleAgentContext(rt: StudioRuntime, address: StudioAdd
   const scope = studioAgentStageScope(source, view.state, commission);
   let visibleBases = bases;
   let visibleWorkBases = work.bases;
-  if (scope.medium === "audio" && work.stageId === "cut" && work.kind === "make" && work.bases.length > 0) {
-    const refs = [...work.bases, ...(await Promise.all(bases.map((base) => studioContentLineage(rt.db, address, base.type, base.content)))).flat()];
-    if (!await studioConsentCovered(rt, address, { refs, digests: [] })) {
-      visibleBases = bases.filter((base) => base.artifactId !== "timeline" && base.artifactId !== "sound-edit");
-      visibleWorkBases = work.bases.filter((base) => base.artifactId !== "timeline" && base.artifactId !== "sound-edit");
+  if (scope.medium === "audio" && work.kind === "make" && bases.length > 0) {
+    const held = new Set((await Promise.all(bases.map(async (base) => {
+      const refs = [...work.bases.filter((ref) => ref.artifactId === base.artifactId),
+      ...await studioContentLineage(rt.db, address, base.type, base.content)];
+      return await studioConsentCovered(rt, address, { refs, digests: [] }) ? null : base.artifactId;
+    }))).filter((id): id is string => id !== null));
+    // A cut's two documents form one base; do not send half of a held cut.
+    if (work.stageId === "cut" && (held.has("timeline") || held.has("sound-edit"))) {
+      held.add("timeline"); held.add("sound-edit");
     }
+    visibleBases = bases.filter((base) => !held.has(base.artifactId));
+    visibleWorkBases = work.bases.filter((base) => !held.has(base.artifactId));
   }
   const definition = (id: CreativeStation) => effectiveStageDefinition(registry, id, scope).definition;
   const stage = definition(work.stageId);

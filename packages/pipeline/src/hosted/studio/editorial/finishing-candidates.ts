@@ -14,6 +14,7 @@ import { hostedProductionPath, type Json } from "../../production-state.ts";
 import { loadJsonValue } from "../../state-values.ts";
 import { readStageAgentState } from "../agent-records.ts";
 import type { StudioAudioConsentScope } from "../audio/consent.ts";
+import { studioConsentCovered } from "../audio/consent-fence.ts";
 import { studioRecordingLineage } from "../audio/lineage.ts";
 import { studioDigest, studioProductionScope, type StudioBindingState, type StudioRuntime } from "../contract.ts";
 import { productionMedium, readStudioCommission } from "../commission-store.ts";
@@ -107,9 +108,11 @@ export async function colorReelModel(rt: StudioRuntime, address: StudioAddress, 
   });
   if (items.some((item) => item === null)) return null;
   const clips = items.filter((item): item is NonNullable<typeof item> => item !== null);
-  const timeline = { schemaVersion: 1 as const, fps: plan.fps, items: clips, transitions: clips.slice(1).map((item, index) => ({
+  const timeline = {
+    schemaVersion: 1 as const, fps: plan.fps, items: clips, transitions: clips.slice(1).map((item, index) => ({
     from: clips[index]!.shotId, to: item.shotId, method: "cut" as const, frames: 0, audioRelation: "none" as const,
-  })) };
+    }))
+  };
   const sound = { schemaVersion: 2 as const, placements: {}, intentionalSilences: [], duckRampFrames: 1 };
   return cutModelOf(timeline, sound, facts, null);
 }
@@ -219,40 +222,63 @@ export async function finishingAgentContext(
     const direction = validateDirectionBook(view.state.artifacts.get("direction-book")?.content);
     const current = validatePictureTreatment(view.state.artifacts.get("picture-treatment")?.content);
     if (!direction.valid) return null;
-    return { kind: "grade-sheet", value: { look: direction.value.look, gradeIntent: direction.value.gradeIntent ?? null,
-      current: current.valid ? current.value.filter : null, notes } as Json, lineage: { refs: work.bases, digests: [] } };
+    return {
+      kind: "grade-sheet", value: {
+        look: direction.value.look, gradeIntent: direction.value.gradeIntent ?? null,
+        current: current.valid ? current.value.filter : null, notes
+      } as Json, lineage: { refs: work.bases, digests: [] }
+    };
   }
   if (!decision) return null;
   const editRef = { artifactId: decision.artifactId, revision: decision.revision, digest: decision.digest };
   const model = await cutModelOfVersion(rt.db, address, decision.revision);
   if (!model) return null;
+  const currentDocument = async (id: "mix" | "titles") => {
+    const artifact = view.state.artifacts.get(id);
+    if (!artifact) return null;
+    const ref = { artifactId: artifact.artifactId, revision: artifact.revision, digest: artifact.digest };
+    if (view.state.medium === "audio" && work.kind === "make" && !await studioConsentCovered(rt, address, { refs: [ref], digests: [] })) return null;
+    return { artifact, ref };
+  };
   if (work.stageId === "mix") {
     const cut = await editorialRenderFor(rt.db, address, "cut", decision.revision);
     const stems = Object.fromEntries(["voice", "score", "bed", "effect"].map((kind) => {
       const value = cut?.outcome?.measurements.find((entry) => entry.id === `stem-${kind}`)?.values.integratedLufs;
       return [kind, { integratedLufs: typeof value === "number" ? value : null }];
     }));
-    const current = validateMix(view.state.artifacts.get("mix")?.content);
-    return { kind: "mix-sheet", value: { standard: view.state.policy.programLoudness ?? null, stems, current: current.valid ? current.value : null, notes } as Json,
-      lineage: { refs: [editRef, ...studioRecordingLineage([...(cut?.inputs ?? []), ...(cut?.writes?.inputs ?? [])])], digests: [] } };
+    const document = await currentDocument("mix");
+    const current = validateMix(document?.artifact.content);
+    return {
+      kind: "mix-sheet", value: { standard: view.state.policy.programLoudness ?? null, stems, current: current.valid ? current.value : null, notes } as Json,
+      lineage: { refs: [editRef, ...studioRecordingLineage([...(cut?.inputs ?? []), ...(cut?.writes?.inputs ?? [])]), ...(current.valid && document ? [document.ref] : [])], digests: [] }
+    };
   }
   if (work.stageId === "titles-captions" && model.medium === "audio") {
-    const current = validateTitles(view.state.artifacts.get("titles")?.content);
+    const document = await currentDocument("titles");
+    const current = validateTitles(document?.artifact.content);
     const script = validateScript(view.state.artifacts.get("script")?.content);
     const planned = view.state.audioPlan?.ok ? view.state.audioPlan.plan.recordings : [];
     const headings = new Map(script.valid ? (script.value.scenes ?? []).map((scene) => [scene.id, scene.heading] as const) : []);
-    const recordings = model.items.filter((item) => item.track === "A1").map((item) => ({ recordingId: item.cueId ?? item.id, start: item.start, frames: item.duration,
-      heading: headings.get(planned.find((entry) => entry.id === item.cueId)?.segmentId ?? "") ?? null }));
-    return { kind: "chapter-sheet", value: { names: await finishingNames(rt, address), frames: model.frames, recordings, current: current.valid ? current.value : null, notes } as Json,
-      lineage: { refs: [editRef], digests: [] } };
+    const recordings = model.items.filter((item) => item.track === "A1").map((item) => ({
+      recordingId: item.cueId ?? item.id, start: item.start, frames: item.duration,
+      heading: headings.get(planned.find((entry) => entry.id === item.cueId)?.segmentId ?? "") ?? null
+    }));
+    return {
+      kind: "chapter-sheet", value: { names: await finishingNames(rt, address), frames: model.frames, recordings, current: current.valid ? current.value : null, notes } as Json,
+      lineage: { refs: [editRef, ...(current.valid && document ? [document.ref] : [])], digests: [] }
+    };
   }
   if (work.stageId === "titles-captions") {
     const current = validateTitles(view.state.artifacts.get("titles")?.content);
     const plan = view.state.plan.ok ? view.state.plan.plan : null;
-    const shots = model.items.filter((item) => item.track === "V1").map((item) => ({ shotId: item.id, start: item.start, frames: item.duration,
-      subject: plan?.shots.find((shot) => shot.id === item.id)?.subjectAction ?? null }));
-    return { kind: "title-sheet", value: { names: await finishingNames(rt, address), frames: model.frames, shots, current: current.valid ? current.value : null, notes } as Json,
-      lineage: { refs: [editRef], digests: [] } };
+    const shots = model.items.filter((item) => item.track === "V1").map((item) => ({
+      shotId: item.id, start: item.start, frames: item.duration,
+      subject: plan?.shots.find((shot) => shot.id === item.id)?.subjectAction ?? null
+    }));
+    return {
+      kind: "title-sheet", value: { names: await finishingNames(rt, address), frames: model.frames, shots, current: current.valid ? current.value : null, notes } as Json,
+      lineage: { refs: [editRef], digests: [] }
+    };
   }
   return null;
 }
@@ -365,8 +391,10 @@ export async function finishingMade(ctx: StudioStageContext): Promise<StudioStag
         takes.some((take) => take.artifactId === input.artifactId && take.revision === input.revision && take.digest === input.digest))) render = reel;
     }
     if (!render && await missingTakeSource(ctx.rt, ctx.address, ctx.binding)) {
-      return { ...player, blocks, player: { ...player.player, state: "failed", line: studioMeasurementFailureLine("source_missing"), records: [] },
-        render: { renderId: null, state: "failed" } };
+      return {
+        ...player, blocks, player: { ...player.player, state: "failed", line: studioMeasurementFailureLine("source_missing"), records: [] },
+        render: { renderId: null, state: "failed" }
+      };
     }
   }
   if (id === "picture") {
