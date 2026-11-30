@@ -2,7 +2,7 @@ import type { StudioProductionFrameView, StudioStageView } from "./api.ts";
 import { h } from "./dom.ts";
 import { browserLiveEnv, coalescedRefresh, presenceWords, startLive, type LiveEvent, type LiveState, type LiveViewer } from "./live.ts";
 import { keptKey, keptWordsWaiting, whenKeptWordsSettle } from "./player/kept-words.ts";
-import { inUse, unsentChoice, watchTouched, whenIdle } from "./live-guard.ts";
+import { inUse, unsentChoice, watchTouched, whenReleased } from "./live-guard.ts";
 
 /** What a stage page holds its live connection with. */
 export interface LivePage {
@@ -17,8 +17,8 @@ export interface LivePage {
   readonly baseline: string | null;
   readonly readFrame: () => Promise<StudioProductionFrameView>;
   readonly readView: () => Promise<StudioStageView>;
-  /** Draws the page again from fresh reads. It settles when the page has been drawn (or the draw was dropped), so a refresh can wait on it. */
-  readonly redraw: () => Promise<void>;
+  /** Draws the page again from fresh reads. It settles when the page has been drawn (or the draw was dropped), so a refresh can wait on it. `deferred` says the draw was not made because a person had begun something. */
+  readonly redraw: () => Promise<void | "deferred">;
 }
 
 /** What the page check asks of the page it holds, apart from the reads. */
@@ -33,6 +33,8 @@ export interface PageCheckUi {
   readonly busy?: () => boolean;
   /** Asks for one more look at the page when that stops being true. Asking again while one is queued does nothing. */
   readonly recheckWhenIdle?: () => void;
+  /** Says the page has changed and will update when the person is done, when a change is held back. A polite status; focus does not move. */
+  readonly deferred?: () => void;
   /** Says the stage has a new version, beside the words being typed. */
   readonly newVersion: (version: number | null) => void;
 }
@@ -43,10 +45,28 @@ export function pageCheckUi(rest: Omit<PageCheckUi, "typedWords" | "busy">): Pag
 }
 
 /**
+ * The redraw a live refresh makes. `draw` reads what it needs, which takes time, and then asks `mayDraw` at the moment it would replace
+ * the page: when a person has begun something since the refresh decided to draw (a choice, a field, a recording), `mayDraw` says no, `draw`
+ * leaves the page as it is, and this answers `deferred` so the refresh is held until they have finished.
+ */
+export async function liveRedraw(draw: (mayDraw: () => boolean) => Promise<void>): Promise<void | "deferred"> {
+  let held = false;
+  await draw(() => {
+    held = unsentChoice() !== null || inUse();
+    return !held;
+  });
+  return held ? "deferred" : undefined;
+}
+
+/**
  * One look at whether the page still shows what the server says: reads the frame (and the stage when the change named it), and draws the
- * page again only when something it shows changed and no words are being typed. It does not return until that redraw has settled: the
- * refresh that runs it counts it as still reading, so a second redraw never starts while the first is drawing, and one that arrived in the
- * meantime is read once after it.
+ * page again only when something it shows changed and nothing unsent or in use would be lost. It does not return until that redraw has
+ * settled: the refresh that runs it counts it as still reading, so a second redraw never starts while the first is drawing, and one that
+ * arrived in the meantime is read once after it.
+ *
+ * A change the page does not draw for that reason is not dropped: the page says so (`deferred`) and asks to be looked at again when what
+ * held it has gone (`recheckWhenIdle`), because the event that brought the change has been used up. The redraw checks again itself at the
+ * moment it replaces the page, since its own reads take time, and answers `deferred` when a person got there first.
  */
 export async function checkPage(page: LivePage, frameJson: string, ui: PageCheckUi, viewNamed: boolean): Promise<void> {
   if (page.signal.aborted) return;
@@ -57,6 +77,8 @@ export async function checkPage(page: LivePage, frameJson: string, ui: PageCheck
     if (!viewChanged && JSON.stringify(frame) === frameJson) return;
     if (ui.typedWords()) {
       if (viewChanged) ui.newVersion(view.version);
+      else ui.deferred?.();
+      ui.recheckWhenIdle?.();
       return;
     }
     if (ui.keptWordsWaiting()) {
@@ -67,10 +89,14 @@ export async function checkPage(page: LivePage, frameJson: string, ui: PageCheck
     }
     if (ui.busy?.() === true) {
       // A person is in a field or a recording is playing, and a redraw would cut either off. Look again when focus leaves the field or the recording stops.
+      ui.deferred?.();
       ui.recheckWhenIdle?.();
       return;
     }
-    await page.redraw();
+    if ((await page.redraw()) === "deferred") {
+      ui.deferred?.();
+      ui.recheckWhenIdle?.();
+    }
   } catch {
     // A read that failed says nothing about the page: the connection says so when it is lost.
   }
@@ -108,6 +134,8 @@ const BACK_MS = 4000;
 let letGo: (() => void) | null = null;
 
 const LOST = "The studio cannot be reached. What you see may be out of date. Anything you are typing is kept.";
+/** Said, politely and without moving focus, while a change is held back until the person has finished what they are doing. */
+const DEFERRED = "This page has changed. It will update when you finish here.";
 
 /**
  * The line a page says when the studio cannot be reached, and `Back online.` for a moment when it is again (L-K 4.2). It writes
@@ -162,19 +190,30 @@ export function holdLive(page: LivePage): void {
     if (shown !== null) shown.textContent = words;
     else (field.closest("form") ?? field).after(h("p", { class: "status-line live-new-version", role: "status" }, words));
   };
+  /** A polite line, for a change held back that has no new version to name: the page has changed and will update when the person is done. */
+  const deferred = (): void => {
+    const work = document.getElementById("work");
+    if (work === null || document.querySelector(".live-new-version") !== null) return;
+    work.prepend(h("p", { class: "status-line live-new-version", role: "status" }, DEFERRED));
+  };
   const env = browserLiveEnv(page.csrfToken);
   const check = (viewNamed: boolean): Promise<void> => checkPage(page, frameJson, pageCheckUi({
     keptWordsWaiting: () => keptWordsWaiting(keptKey(page.productionId, page.stageId)),
     recheckWhenSettled: () => recheck.queue(),
     recheckWhenIdle: () => idle.queue(),
+    deferred,
     newVersion,
   }), viewNamed);
   // One read at a time and at most one in 500 ms; a change that arrives while a read runs queues one more after it, so none is lost.
   const refresh = coalescedRefresh({ read: check, gapMs: REREAD_MS, after: env.after });
   // A change that arrived while a refused pin's words were waiting to be put back is looked at again once they are, or the wait ends.
   const recheck = oneRecheck((run) => whenKeptWordsSettle(keptKey(page.productionId, page.stageId), env.after, run), () => refresh.touch(true));
-  // A change that arrived while a person was in a field, or a recording was playing, is looked at again when focus leaves the field or the recording stops.
-  const idle = oneRecheck(whenIdle, () => refresh.touch(true));
+  // A change held back because a person had words, a choice or a field, or a recording was playing, is looked at again when none of them holds it
+  // any more: the event that brought it has been used up, and no other may come.
+  const idle = oneRecheck((run) => whenReleased(env.after, run), () => {
+    document.querySelector(".live-new-version")?.remove();
+    refresh.touch(true);
+  });
   const onChange = (event: LiveEvent): void => refresh.touch(event.stages === "all" || event.stages.includes(page.stageId));
 
   const live = startLive(page.productionId, {

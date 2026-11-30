@@ -39,7 +39,8 @@ export function guestConsent(productionId: string, csrfToken: string): HTMLEleme
         });
         const response = await signWithPasskey(step.webAuthnChallenge);
         await api.recordConsent(csrfToken, productionId, step.challengeId, response);
-        evidence.value = "";
+        // A recorded consent leaves nothing unsent: every field goes back to how the form was drawn, so a held live refresh can draw.
+        form.reset();
         message.textContent = "Consent recorded.";
       } catch (error) {
         message.textContent = error instanceof ApiError && error.code === "invalid_payload" ? "Check the guest, place, consent record and expiry, then try again." : passkeyRefusal(error);

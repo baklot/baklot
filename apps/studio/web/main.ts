@@ -1,7 +1,7 @@
 import { api, ApiError, archivedFrameOf, checksApi, useSession, type SessionView, type StudioArchivedFrame, type StudioCommissionCreateBody, type StudioProductionFrameView, type StudioResumePage } from "./api.ts";
 import { h, replaceChildren } from "./dom.ts";
 import { openAbout } from "./frame/dialogs.ts";
-import { bindPhasesToggle, frameShell as frameWithPause } from "./frame/rail.ts";
+import { bindPhasesToggle, frameShell as frameWithPause, railIsOpen, reopenRail } from "./frame/rail.ts";
 import type { StudioPauseHooks } from "./frame/pause.ts";
 import { proposalPath, requestPath, STUDIO_CLIENT_PATHS } from "./paths.ts";
 import { providersApi } from "./providers-api.ts";
@@ -10,8 +10,9 @@ import { historyScreen } from "./review/history.ts";
 import { inviteScreen } from "./review/invite.ts";
 import { notesCallsScreen, workspaceHead } from "./review/notes-calls.ts";
 import { MAKING_POLL, pollProgress, pollUntilChanged, type PollProgress } from "./poll.ts";
-import { holdLive } from "./live-page.ts";
 import { keepPlace } from "./focus-carry.ts";
+import { replaceMain } from "./main-region.ts";
+import { holdLive, liveRedraw } from "./live-page.ts";
 import { RenderOrder } from "./render-order.ts";
 import { browserLiveEnv, readLiveBaseline } from "./live.ts";
 import { Router, type RouteContext, type RouteHandler } from "./router.ts";
@@ -220,18 +221,18 @@ async function sent<T>(write: Promise<T>): Promise<T> {
 }
 
 /**
- * Draws a screen into the page. `main`'s `data-draws` counts the draws, so a reader of the page (the proof's Tab check) can tell that
- * a draw landed between two reads. A draw that keeps the scroll is a redraw in place, and focus inside `main` is carried to the
- * equivalent control of the new page (focus-carry.ts).
+ * Draws a screen into the page. `main`'s `data-draws` counts the draws (main-region.ts), so a reader of the page (the proof's
+ * measurement) can tell that a read was taken across two screens. A draw that keeps the scroll is a redraw in place: focus inside
+ * `main` returns to the same control, or to the region or heading when that control is gone, and the Phases drawer stays open if it
+ * was (focus-carry.ts).
  */
 function show(name: string, title: string, nodes: Node[], options: { keepScroll?: boolean } = {}): void {
   const draw = (): void => {
-    replaceChildren(main, ...nodes);
+    replaceMain(main, ...nodes);
     main.dataset.screen = name;
     main.dataset.ready = "true";
-    main.dataset.draws = String(Number(main.dataset.draws ?? "0") + 1);
   };
-  if (options.keepScroll === true) keepPlace(main, draw);
+  if (options.keepScroll === true) keepPlace(main, draw, railIsOpen() ? reopenRail : undefined);
   else draw();
   document.title = `${title} · Baklot`;
   if (options.keepScroll !== true) window.scrollTo(0, 0);
@@ -650,7 +651,7 @@ async function renderAsset(context: RouteContext, signedIn: SessionView, reloade
   if ("sessionChanged" in read || read.view.accountId !== signedIn.accountId) {
     // Retire the old controls and their draft before refreshing credentials.
     delete main.dataset.ready;
-    replaceChildren(main);
+    replaceMain(main);
     if (!mayRefresh) throw new ApiError(401, "unauthenticated", {});
     checked = false;
     return guarded(context, (route, current) => renderAsset(route, current, reloaded, "", false, carried));
@@ -723,7 +724,7 @@ const stageRenders = new RenderOrder();
  * A stage inside its production's frame: the top bar with the production, the rail, and the stage page in the work column.
  * A stage id the production does not have is the frame's not-found page, which lists every stage.
  */
-async function renderStage(context: RouteContext, signedIn: SessionView, notice = "", keepScroll = false): Promise<void> {
+async function renderStage(context: RouteContext, signedIn: SessionView, notice = "", keepScroll = false, mayDraw: () => boolean = () => true): Promise<void> {
   // A reload or a redraw that was waiting on a request when the person left the page arrives with the signal of a route that is gone: it does nothing,
   // and takes no turn from the route they are on.
   const turn = stageRenders.begin(context.signal);
@@ -745,6 +746,8 @@ async function renderStage(context: RouteContext, signedIn: SessionView, notice 
   // A page drawn again from a live change, and one drawn again for a refused pin, can both be reading at once. The one that began last is the one
   // the person is waiting on and the one the kept words are put back into: drawing the other over it, after it, would take them out again.
   if (!turn.current()) return;
+  // The reads above took time, and a person may have begun something since the live refresh decided to draw: this is the last moment before the page is replaced.
+  if (!mayDraw()) return;
   const stage = stageScreen(view, signedIn, {
     reload: (message) => renderStage(context, signedIn, message ?? "", true).catch((error: unknown) => failed(error, context.signal)),
     go: (path) => router.navigate(path),
@@ -755,7 +758,7 @@ async function renderStage(context: RouteContext, signedIn: SessionView, notice 
   holdLive({
     signal: context.signal, csrfToken: signedIn.csrfToken, productionId, stageId, view, frame, baseline,
     readFrame: () => api.productionFrame(productionId), readView: () => api.stage(productionId, stageId),
-    redraw: () => renderStage(context, signedIn, "", true).catch((error: unknown) => failed(error, context.signal)),
+    redraw: () => liveRedraw((mayDraw) => renderStage(context, signedIn, "", true, mayDraw).catch((error: unknown) => failed(error, context.signal))),
   });
 }
 

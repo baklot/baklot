@@ -52,7 +52,7 @@ export function rail(frame: StudioProductionFrameView, stageId: string | null, l
     h("summary", null, h("span", { class: "rail-number" }, phase.number), phase.name),
     phase.stages.map((stage) => h(
       "a",
-      { href: `/studio/${encodeURIComponent(frame.productionId)}/${encodeURIComponent(stage.id)}`, "aria-current": stage.id === stageId ? "page" : undefined },
+      { href: `/studio/${encodeURIComponent(frame.productionId)}/${encodeURIComponent(stage.id)}`, "data-focus-key": `rail-stage:${stage.id}`, "aria-current": stage.id === stageId ? "page" : undefined },
       h("span", { class: "stamp rail-stamp", "data-status": stage.stamp }, h("span", { class: "visually-hidden" }, stage.word)),
       h("span", { class: "rail-label" }, stage.label),
     )),
@@ -98,4 +98,15 @@ function setRailOpen(open: boolean, focusToggle: boolean): void {
   toggle?.setAttribute("aria-expanded", String(open));
   if (open) document.querySelector<HTMLElement>("#rail .close-rail")?.focus({ preventScroll: true });
   else if (focusToggle) toggle?.focus({ preventScroll: true });
+}
+
+/** Whether the Phases drawer is open now. */
+export function railIsOpen(): boolean {
+  return document.getElementById("rail")?.classList.contains("open") === true;
+}
+
+/** Opens the drawer again on a page drawn in place, without moving focus: the draw's own focus carry decides where focus goes. */
+export function reopenRail(): void {
+  document.getElementById("rail")?.classList.add("open");
+  document.querySelector(".phase-toggle")?.setAttribute("aria-expanded", "true");
 }

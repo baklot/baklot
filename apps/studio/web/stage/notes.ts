@@ -30,7 +30,7 @@ export function noteStamp(note: StudioStageNote): HTMLElement {
 
 export function noteCard(view: StudioStageView, note: StudioStageNote, actions: StageScreenActions): HTMLElement {
   const alert = h("p", { class: "call-alert", role: "alert", hidden: true });
-  const withdraw = note.mayWithdraw ? h("button", { type: "button", class: "quiet", "data-action": "note-withdraw", "data-note-id": note.id }, "Withdraw") : null;
+  const withdraw = note.mayWithdraw ? h("button", { type: "button", class: "quiet", "data-action": "note-withdraw", "data-note-id": note.id, "data-focus-key": `note-withdraw:${note.id}` }, "Withdraw") : null;
   if (withdraw !== null) {
     withdraw.addEventListener("click", async () => {
       withdraw.disabled = true;

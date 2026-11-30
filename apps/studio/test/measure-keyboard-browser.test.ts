@@ -7,8 +7,9 @@ import { measureStudioPage } from "../proof/measure.ts";
  * The Tab check of a browser measurement (proof/measure.ts), with the reads it took counted. Its negative controls: a control Tab
  * cannot reach fails on the one read it takes; a page that draws itself again under a read (a live page does when the server says
  * something changed, and counts the draw in `main`'s `data-draws`) is read again whole and passes when the draw carried focus; a
- * page that keeps drawing fails as unmeasured after the cap, which is four reads; and a page that drops focus when it draws fails
- * whatever the retry shows. A cap of three or five reads, a retry of a stable page, or a discarded focus loss fails one of them.
+ * page that keeps drawing fails as unmeasured after the cap, which is four reads; and a draw that did not carry focus fails whatever
+ * the retry shows, because the page says so at the draw itself (`data-focus-missed`) and the proof does not wait to see focus on the
+ * body. A cap of three or five reads, a retry of a stable page, or a discarded focus miss fails one of them.
  */
 
 const TIMEOUT_MS = 120_000;
@@ -46,25 +47,33 @@ async function keyboardRead(page: Page): Promise<{ failures: readonly string[]; 
 }
 
 /**
- * A page that draws all its buttons again, as new nodes, and counts the draw in `main`'s `data-draws`. `trigger` is the page script
- * that decides when: it calls `draw(carry)`, where `carry` puts focus back on the button at the same place.
+ * A page that draws all its buttons again, as new nodes, and counts the draw in `main`'s `data-draws`, writing what the draw did to
+ * focus as the client's focus carry does. `trigger` is the page script that decides when: it calls `draw(mode)`. `carry` puts focus back
+ * on the button at the same place and says `same`; `drop` leaves focus on the body and says `lost`; `wrong` puts it on the first button
+ * and says `region:unknown`, so focus is on a control and only the page's own word says it is not the same one.
  */
 const DRAWING = (trigger: string): string => `
 <main data-draws="0"></main>
 <script>
   const main = document.querySelector("main");
   let draws = 0;
+  let missed = 0;
   const build = () => main.replaceChildren(...["One", "Two", "Three", "Four", "Five"].map((name) => {
     const button = document.createElement("button");
     button.textContent = name;
     return button;
   }));
-  const draw = (carry) => {
+  const draw = (mode) => {
     const place = Array.from(main.children).indexOf(document.activeElement);
     draws += 1;
     build();
     main.setAttribute("data-draws", String(draws));
-    if (carry && place >= 0) main.children[place].focus();
+    let outcome = "none";
+    if (place >= 0 && mode === "carry") { main.children[place].focus(); outcome = "same"; }
+    if (place >= 0 && mode === "drop") outcome = "lost";
+    if (place >= 0 && mode === "wrong") { main.children[0].focus(); outcome = "region:unknown"; }
+    main.setAttribute("data-focus-carry", outcome);
+    if (outcome !== "none" && outcome !== "same") { missed += 1; main.setAttribute("data-focus-missed", missed + ":" + outcome); }
   };
   build();
   ${trigger}
@@ -101,22 +110,37 @@ describe("the Tab check of a browser measurement", () => {
     expect(await keyboardRead(page)).toEqual({ failures: ['Focus not visible on "Two"'], reads: 1 });
   }, TIMEOUT_MS);
 
-  test("a page that draws its controls again once under the read, carrying focus, is read a second time and passes", async () => {
-    const page = await open(DRAWING('let drawn = 0; document.addEventListener("keydown", (event) => { if (event.key === "Tab" && drawn === 0) { drawn += 1; draw(true); } }, true);'));
+  test("a page that draws its controls again once under the read, carrying focus from a control, is read a second time and passes", async () => {
+    // The draw lands on the keydown of the third Tab, when the second button holds focus, so there is focus to carry.
+    const page = await open(DRAWING('let tabs = 0; document.addEventListener("keydown", (event) => { if (event.key === "Tab" && ++tabs === 3) draw("carry"); }, true);'));
     expect(await keyboardRead(page)).toEqual({ failures: [], reads: 2 });
+    expect(await page.evaluate(() => document.querySelector("main")?.getAttribute("data-focus-carry"))).toBe("same");
   }, TIMEOUT_MS);
 
   test("a page that draws again on every Tab fails as not measured after exactly the cap", async () => {
-    const page = await open(DRAWING('document.addEventListener("keydown", (event) => { if (event.key === "Tab") draw(true); }, true);'));
+    const page = await open(DRAWING('document.addEventListener("keydown", (event) => { if (event.key === "Tab") draw("carry"); }, true);'));
     const { failures, reads } = await keyboardRead(page);
     expect(reads).toBe(CAP);
     expect(failures).toEqual([`The page was drawn again under ${CAP} reads in a row, so it was not measured`]);
   }, TIMEOUT_MS);
 
-  test("a page that drops keyboard focus when it draws again fails, though its read is taken again", async () => {
-    const page = await open(DRAWING('let drawn = 0; document.addEventListener("focusin", (event) => { if (event.target.textContent === "Three" && drawn === 0) { drawn += 1; queueMicrotask(() => draw(false)); } });'));
+  test("a draw that left focus on the body fails, though its read is taken again", async () => {
+    const page = await open(DRAWING('let tabs = 0; document.addEventListener("keydown", (event) => { if (event.key === "Tab" && ++tabs === 3) draw("drop"); }, true);'));
     const { failures, reads } = await keyboardRead(page);
     expect(reads).toBe(2);
-    expect(failures).toEqual(["Keyboard focus was lost when the page was drawn again: the next Tab went back to the top of the page"]);
+    expect(failures).toEqual(["Keyboard focus was not carried across a redraw: 1:lost"]);
+  }, TIMEOUT_MS);
+
+  test("a draw that moved focus to another control fails: the next sample holds focus, and only the page's own word says it is not the same control", async () => {
+    const page = await open(DRAWING('let tabs = 0; document.addEventListener("keydown", (event) => { if (event.key === "Tab" && ++tabs === 4) draw("wrong"); }, true);'));
+    const { failures } = await keyboardRead(page);
+    expect(failures).toEqual(["Keyboard focus was not carried across a redraw: 1:region:unknown"]);
+  }, TIMEOUT_MS);
+
+  test("a draw from the last control that dropped focus fails, though the next Tab leaves the page anyway", async () => {
+    // The draw lands as the fifth, last button takes focus; the read goes on to a Tab that leaves the page, which looks the same as a Tab after a loss.
+    const page = await open(DRAWING('let done = false; document.addEventListener("focusin", (event) => { if (event.target.textContent === "Five" && !done) { done = true; queueMicrotask(() => draw("drop")); } });'));
+    const { failures } = await keyboardRead(page);
+    expect(failures).toEqual(["Keyboard focus was not carried across a redraw: 1:lost"]);
   }, TIMEOUT_MS);
 });
