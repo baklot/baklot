@@ -48,6 +48,24 @@ test("every revision the store writes lists the takes its content names, and the
   } finally { await w.close(); }
 }, 60_000);
 
+for (const artifactId of ["timeline", "sound-edit"] as const) {
+  test(`${artifactId} writer refuses an unrelated declared source when content names a take`, async () => {
+    const w = await audioRecordingFixture();
+    try {
+      const { cut } = await cutOf(w);
+      const unrelated = await readStudioArtifact(w.db, { ...w.address, artifactId: "constraints" });
+      if (!unrelated) throw new Error("missing unrelated constraints revision");
+      const { revision, digest } = unrelated.revision;
+      await expect(writeStudioArtifact(w.db, {
+        ...w.address, artifactId, type: artifactId, baseRevision: null,
+        content: (artifactId === "timeline" ? cut.timeline : cut.soundEdit) as unknown as Json,
+        author: w.person, origin: "human_edit", summary: "The audio cut",
+        lineage: { from: "sources", refs: [{ artifactId: "constraints", revision, digest }] },
+      }, { clock: AUDIO_CLOCK })).rejects.toThrow("artifact lineage omits a content-visible source");
+    } finally { await w.close(); }
+  }, 60_000);
+}
+
 test("content lineage resolves a passage by its digest and a picture timeline names and reads nothing", async () => {
   const w = await audioRecordingFixture();
   try {

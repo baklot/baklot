@@ -161,7 +161,7 @@ export async function publishJsonValue(db: StateDatabase, scope: StateScope, kin
 }
 
 /** Transaction-time check is bounded to the immutable manifest, not its pages. */
-export async function verifyPublishedJsonValue(tx: StateTransaction, scope: StateScope, ref: JsonValueRef): Promise<void> {
+export async function verifyPublishedJsonValue(tx: Pick<StateTransaction, "get">, scope: StateScope, ref: JsonValueRef): Promise<void> {
  if (!validRef(ref)) throw new StateValueIntegrityError("invalid state value reference");
  const scopePath = stateScopePath(scope), manifest = await tx.get<Manifest>(manifestPath(scopePath, ref));
  if (!manifest || typeof manifest !== "object" || Array.isArray(manifest) || Object.keys(manifest).sort().join(",") !== "format,ref,scope" || manifest.format !== "json-pages-manifest-v1" || manifest.scope !== scopePath || !equal(manifest.ref, ref)) throw new StateValueIntegrityError("missing or conflicting state value manifest");
