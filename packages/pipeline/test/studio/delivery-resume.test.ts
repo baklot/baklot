@@ -1,4 +1,5 @@
-import { describe, expect, test } from "bun:test";
+import { describe, expect, spyOn, test } from "bun:test";
+import { randomUUID } from "node:crypto";
 import { TEST_READINESS } from "../../../../apps/studio/proof/archive-readiness-fixture.ts";
 import { acceptDeliveryFixtureStage, seedDeliveryCut, writeDeliveryFixtureSpecifications } from "../../../../apps/studio/proof/fixtures/delivery-production.ts";
 import { hostedProductionPath, type StateDatabase, type StateTransaction } from "../../src/hosted/production-state.ts";
@@ -8,12 +9,13 @@ import { studioChangeSendReadinessPath } from "../../src/hosted/studio/change-se
 import { studioDigest, type StudioRuntime } from "../../src/hosted/studio/contract.ts";
 import { readStudioProductionView } from "../../src/hosted/studio/controller.ts";
 import { studioMastersStart } from "../../src/hosted/studio/delivery/masters.ts";
-import { resumeStudioDeliveryWork } from "../../src/hosted/studio/delivery/resume.ts";
+import { readStudioDeliveryResume, resumeStudioDeliveryWork } from "../../src/hosted/studio/delivery/resume.ts";
 import { advanceStudioDeliveryWork, readLatestStudioDeliveryWork, runStudioDeliveryWork, StudioDeliveryFailure } from "../../src/hosted/studio/delivery/work.ts";
 import { studioArtifactInputDigest } from "../../src/hosted/studio/graph.ts";
 import { pauseStudioProduction } from "../../src/hosted/studio/production-archive.ts";
 import { readStudioResumeView, resumeStudioProduction } from "../../src/hosted/studio/production-resume.ts";
-import { readStudioResumeHold } from "../../src/hosted/studio/resume-hold.ts";
+import { STUDIO_RESUME_HOLD_FORMAT, readStudioResumeHold, studioResumeHoldPath } from "../../src/hosted/studio/resume-hold.ts";
+import { STUDIO_ADMISSION, STUDIO_STATE_FORMAT } from "../../src/hosted/studio/kind.ts";
 import { nudgeStudioWork, type StudioWorkRuntime } from "../../src/hosted/studio/work-index.ts";
 import { withSimulatedHoldWriterCutover } from "./fixtures/hold-cutover-simulation.ts";
 import { studioRuntime } from "./fixtures/l-prod-world.ts";
@@ -171,6 +173,64 @@ describe("delivery Resume hand-off", () => {
     expect(launches).toEqual([id]);
     expect(await readStudioResumeHold(db, ADDRESS)).toMatchObject({ state: "released", wake: "done" });
   }, 75_000);
+
+  test("a missing or mismatched record never starts work, and malformed records are refused", async () => {
+    const db = new MemoryStateDatabase(), holdId = randomUUID(), at = new Date(clock()).toISOString();
+    const previewDigest = studioDigest("reviewed");
+    const rt = runtimeWithFixedReadiness({ db, clock, leaseMs: 60_000, maxClockSkewMs: 1_000, isProven: () => false, interpreter: null });
+    const hold = { format: STUDIO_RESUME_HOLD_FORMAT, holdId, archivedAt: at, archivedBy: owner,
+      source: { kind: "legacy_archive_entry" }, state: "released", release: { at, by: owner, previewDigest }, wake: "pending" } as const;
+    await db.transaction(async (tx) => tx.set(studioResumeHoldPath(ADDRESS), hold));
+    expect(await resumeStudioDeliveryWork(rt, ADDRESS, holdId)).toBe("done");
+    const record = { format: "studio-delivery-resume-v1", holdId, previewDigest: studioDigest("another preview"),
+      entries: [{ kind: "masters", inputDigest: studioDigest("inputs"), prior: null }] } as const;
+    await db.transaction(async (tx) => tx.set(resumePath(holdId), record));
+    const log = spyOn(console, "error").mockImplementation(() => {});
+    try {
+      expect(await resumeStudioDeliveryWork(rt, ADDRESS, holdId)).toBe("done");
+      expect(log).toHaveBeenCalledWith(`studio delivery resume manifest mismatched: ${ADDRESS.productionId}`);
+    } finally { log.mockRestore(); }
+    expect(await db.get(headPath)).toBeNull();
+    for (const invalid of [
+      { ...record, entries: [] },
+      { ...record, entries: [record.entries[0], record.entries[0]] },
+      { ...record, entries: [{ ...record.entries[0], prior: "../other" }] },
+      { ...record, extra: true },
+    ]) {
+      await db.transaction(async (tx) => tx.set(resumePath(holdId), invalid));
+      await expect(readStudioDeliveryResume(db, ADDRESS, holdId)).rejects.toThrow("invalid delivery resume record");
+    }
+  });
+
+  test("a Pause racing the hand-off defers rather than crossing its epoch", async () => {
+    const db = new MemoryStateDatabase(), holdId = randomUUID(), at = new Date(clock()).toISOString();
+    const previewDigest = studioDigest("reviewed");
+    const held = { format: STUDIO_RESUME_HOLD_FORMAT, holdId: randomUUID(), archivedAt: at, archivedBy: owner,
+      source: { kind: "legacy_archive_entry" }, state: "held" } as const;
+    await db.transaction(async (tx) => {
+      tx.set(root, { id: ADDRESS.productionId, revision: 1, status: "active", updatedAtMs: clock(),
+        state: { hostedAdmission: STUDIO_ADMISSION, stateFormat: STUDIO_STATE_FORMAT, policyVersion: 1, engine: null } });
+      tx.set(studioResumeHoldPath(ADDRESS), { ...held, holdId, state: "released", release: { at, by: owner, previewDigest }, wake: "pending" });
+      tx.set(resumePath(holdId), { format: "studio-delivery-resume-v1", holdId, previewDigest,
+        entries: [{ kind: "masters", inputDigest: studioDigest("inputs"), prior: null }] });
+    });
+    let paused = false;
+    const racing: StateDatabase = {
+      async get<T>(path: string) {
+        if (path === root && !paused) {
+          paused = true;
+          await db.transaction(async (tx) => tx.set(studioResumeHoldPath(ADDRESS), held));
+        }
+        return db.get<T>(path);
+      },
+      transaction: (body) => db.transaction(body),
+      listActions: (account, production) => db.listActions(account, production),
+    };
+    const rt = runtimeWithFixedReadiness({ db: racing, clock, leaseMs: 60_000, maxClockSkewMs: 1_000, isProven: () => false, interpreter: null });
+    expect(await resumeStudioDeliveryWork(rt, ADDRESS, holdId)).toBe("deferred");
+    expect(paused).toBe(true);
+    expect(await db.get(headPath)).toBeNull();
+  });
 
   test("a delivery record that moves between preview and Resume refuses preview_changed", async () => {
     const { db, rt, oldId } = await queuedAndPaused();
