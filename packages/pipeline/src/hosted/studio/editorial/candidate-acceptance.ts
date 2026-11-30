@@ -99,8 +99,6 @@ export async function recordAcceptedEditorialCalls(rt: StudioRuntime, address: S
         tx.set(studioStageCallsHeadPath(address, stageId), nextHead);
         nextJournal.write();
       });
-      writeStudioDecision(tx, address, () => { tx.set(studioStageCallsHeadPath(address, stageId), nextHead); });
-      tx.set(studioStageCallsHeadPath(address, stageId), nextHead);
       return nextToken;
     })).catch(studioDecisionConsentError);
     if (token) await deliverStudioJournalAct(rt, address, token, expectedEpoch);

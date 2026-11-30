@@ -149,8 +149,8 @@ export type SharedProposalInput = {
  readonly asset: StudioAssetRef; readonly maker: SharedProposal["maker"]; readonly summary: string;
  readonly writes: readonly SharedWriteInput[]; readonly request: SharedProposal["request"];
  readonly answers?: readonly { readonly noteId: string; readonly body: string }[];
- /** Runs in the proposal's transaction after its reads and before its first write. A throw rolls the whole proposal back. */
- readonly within?: (tx: StateTransaction, proposalId: string) => Promise<void>;
+/** Runs in the proposal's transaction after its reads and before its first write. A throw rolls the whole proposal back. */
+readonly within?: (tx: StateTransaction, proposalId: string) => Promise<void>;
 };
 
 export type StudioSharedChangeFence = (tx: Pick<StateTransaction, "get">) => Promise<void>;
@@ -250,25 +250,24 @@ export interface StudioSharedPreview {
  readonly blockers: readonly StudioSharedBlocker[];
  readonly lines: readonly string[];
 }
-/** What a shared write declares it was made from: the revision it replaces, the production documents a share moved it from, and the recordings and transcripts its content names. A first document a person proposed is typed by that person. */
+/** What a shared write declares it was made from: the production documents a share copied it from (its inputs are exactly that copy), the revision a person's change replaces, and the recordings and transcripts its content names. A first document a person proposed is typed by that person. */
 function proposedLineage(proposal: SharedProposal, write: SharedProposal["writes"][number], content: Json | null): StudioArtifactLineage {
- const base: ArtifactRef[] = write.baseRevision === null || write.baseDigest === null ? [] : [{ artifactId: write.artifactId, revision: write.baseRevision, digest: write.baseDigest }];
- const moved: ArtifactRef[] = proposal.maker.kind === "system" && write.layer.kind !== "production"
+ const shareOfProduction = proposal.maker.kind === "system" && write.layer.kind !== "production";
+ const base: ArtifactRef[] = shareOfProduction || write.baseRevision === null || write.baseDigest === null ? [] : [{ artifactId: write.artifactId, revision: write.baseRevision, digest: write.baseDigest }];
+ const moved: ArtifactRef[] = shareOfProduction
   ? proposal.writes.flatMap((item): ArtifactRef[] => item.layer.kind === "production" && item.artifactId === write.artifactId && item.type === write.type && item.baseRevision !== null && item.baseDigest !== null ? [{ artifactId: item.artifactId, revision: item.baseRevision, digest: item.baseDigest }] : [])
   : [];
  const refs = [...base, ...moved, ...(content === null ? [] : studioRecordingRefsIn(content))];
  if (refs.length > 0) return { from: "sources", refs };
  return write.baseRevision === null && proposal.maker.kind === "person" && write.layer.kind !== "production" ? { from: "human_input" } : { from: "no_recording_content" };
-}
-
-async function writeValues(db: StateDatabase, accountId: string, proposal: SharedProposal, author: StudioPerson): Promise<StudioLayerWrite[]> {
+}async function writeValues(db: StateDatabase, accountId: string, proposal: SharedProposal, author: StudioPerson): Promise<StudioLayerWrite[]> {
  const result: StudioLayerWrite[] = [];
  for (const write of proposal.writes) {
   if ("remove" in write) {
-   result.push({ layer: write.layer, artifactId: write.artifactId, type: write.type, baseRevision: write.baseRevision, remove: true, author, proposalId: proposal.proposalId, lineage: proposedLineage(proposal, write, null) });
+   result.push({ layer: write.layer, artifactId: write.artifactId, type: write.type, baseRevision: write.baseRevision, remove: true, author, proposalId: proposal.proposalId , lineage: proposedLineage(proposal, write, null)});
   } else {
    const content = await loadJsonValueByDigest(db, scopeFor(accountId, write.layer), "studio-document", write.after);
-   result.push({ layer: write.layer, artifactId: write.artifactId, type: write.type, baseRevision: write.baseRevision, content, author, origin: "change_request", proposalId: proposal.proposalId, summary: proposal.summary, lineage: proposedLineage(proposal, write, content) });
+   result.push({ layer: write.layer, artifactId: write.artifactId, type: write.type, baseRevision: write.baseRevision, content, author, origin: "change_request", proposalId: proposal.proposalId, summary: proposal.summary , lineage: proposedLineage(proposal, write, content)});
   }
  }
  return result;
