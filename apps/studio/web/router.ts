@@ -55,6 +55,18 @@ export class Router {
     return this.generation;
   }
 
+  /**
+   * Starts a render of the current route that replaces the one on screen, as a page read again in place for a new query.
+   * The route's earlier renders, a pending one included, are stale: their signal aborts. The new render's signal aborts in
+   * turn when the next render starts or the route changes, so the newest render always wins.
+   */
+  supersede(): AbortSignal {
+    this.activeRoute?.abort();
+    this.activeRoute = new AbortController();
+    this.beginRender();
+    return this.activeRoute.signal;
+  }
+
   private async dispatch(): Promise<void> {
     this.activeRoute?.abort();
     this.activeRoute = new AbortController();
