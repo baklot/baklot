@@ -141,8 +141,8 @@ const identities = new WeakMap<StudioConsentIdentity, {
   readonly reader: Pick<StateTransaction, "get">;
   readonly accountId: string;
   readonly productionId: string;
-  readonly production: Production | null;
-  readonly commission: StudioCommission | null;
+  readonly commissionMedium: StudioCommission["medium"] | undefined;
+  readonly importedState: unknown;
 }>();
 
 /** Capture the same production and commission reads the decision needs, bound to their transaction. */
@@ -150,7 +150,8 @@ export async function readStudioConsentIdentity(reader: Pick<StateTransaction, "
   const production = await reader.get<Production>(hostedProductionPath(address.accountId, address.productionId));
   const commission = await readStudioCommission(reader, address);
   const identity: StudioConsentIdentity = Object.freeze({ [identityBrand]: true as const, production, commission });
-  identities.set(identity, { reader, accountId: address.accountId, productionId: address.productionId, production, commission });
+  const importedState = commission === null && production !== null && isImportedState(production.state) ? structuredClone(production.state) : null;
+  identities.set(identity, { reader, accountId: address.accountId, productionId: address.productionId, commissionMedium: commission?.medium, importedState });
   return identity;
 }
 
@@ -160,9 +161,9 @@ function issueInertStudioConsentClearance(reader: Pick<StateTransaction, "get">,
   if (!binding || binding.reader !== reader || binding.accountId !== address.accountId || binding.productionId !== address.productionId) {
     throw new StateConflict("recording consent clearance unavailable");
   }
-  let medium = binding.commission?.medium;
-  if (medium === undefined && binding.production !== null && isImportedState(binding.production.state)) {
-    const imported = validateImportedProductionState(binding.production.state);
+  let medium = binding.commissionMedium;
+  if (medium === undefined && binding.importedState !== null) {
+    const imported = validateImportedProductionState(binding.importedState);
     if (!imported.valid) throw new StateValueIntegrityError("the imported production state is invalid");
     medium = imported.value.medium;
   }

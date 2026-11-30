@@ -79,25 +79,25 @@ test("a decision writer is transaction-bound, spent once, and expires with its w
   await db.transaction((raw) => withStudioConsentClearance(raw, address, at, picture, async (clearance, tx) => {
     writeStudioDecision(tx, address, clearance, (writer) => {
       saved = writer;
-      writer.set("first", { value: true });
+      writer.set("records/first", { value: true });
     });
-    expect(() => saved!.set("late", {})).toThrow("recording consent clearance unavailable");
+    expect(() => saved!.set("records/late", {})).toThrow("recording consent clearance unavailable");
     expect(() => writeStudioDecision(tx, address, clearance, () => { })).toThrow("recording consent clearance unavailable");
   }));
-  expect(await db.get("first")).toEqual({ value: true });
-  expect(await db.get("late")).toBeNull();
-  expect(() => saved!.set("after", {})).toThrow("recording consent clearance unavailable");
+  expect(await db.get("records/first")).toEqual({ value: true });
+  expect(await db.get("records/late")).toBeNull();
+  expect(() => saved!.set("records/after", {})).toThrow("recording consent clearance unavailable");
 });
 
 test("a decision clearance cannot write through another transaction", async () => {
   const db = new MemoryStateDatabase();
-  const otherDb = new MemoryStateDatabase();
+  const otherRaw: StateTransaction = { async get<T>() { return null as T | null; }, create() { }, set() { }, delete() { } };
   const picture = await pictureFence();
   let wrote = false;
   await db.transaction((raw) => withStudioConsentClearance(raw, address, at, picture, async (clearance) => {
-    await otherDb.transaction((otherRaw) => withStudioConsentClearance(otherRaw, address, at, picture, async (_otherClearance, other) => {
+    await withStudioConsentClearance(otherRaw, address, at, picture, async (_otherClearance, other) => {
       expect(() => writeStudioDecision(other, address, clearance, () => { wrote = true; })).toThrow("recording consent clearance unavailable");
-    }));
+    });
   }));
   expect(wrote).toBe(false);
 });
