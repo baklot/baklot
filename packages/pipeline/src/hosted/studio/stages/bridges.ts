@@ -4,17 +4,18 @@ import type { StudioReviewSource } from "../../../../../core/src/studio/review-m
 import type { StateDatabase } from "../../production-state.ts";
 import { readStudioArtifact } from "../artifact-store.ts";
 import type { StudioAddress } from "../controller-core.ts";
-import type { StudioArtifactSnapshot } from "../contract.ts";
+import { studioPassageSegments, type StudioArtifactSnapshot } from "../contract.ts";
 import { studioArtifactCurrency } from "../graph.ts";
-import { readStudioProductionView } from "../controller.ts";
-import { studioJoinNeedsHuman } from "../joins/gate-actions.ts";
+import { readStudioProductionView, type StudioProductionView } from "../controller.ts";
+import { studioJoinNeedsHuman, studioJoinReviewMarkers } from "../joins/gate-actions.ts";
 import { STUDIO_BRIDGE_HELD_LINE } from "../joins/bridges.ts";
 import { studioJoinLine, studioJoinsOf, studioPassageLine, studioPlanJoinLabel, type StudioJoin } from "../joins/joins.ts";
+import { checkJoinCandidate, joinAgentContext } from "../joins/join-sheet.ts";
 import { UNKNOWN_MAKER } from "../production-stage-support.ts";
 import { studioPlayerMade, type StudioReviewRuntime } from "../review-media.ts";
 import { studioNothingMade, type StudioBlock } from "../stage-view.ts";
 import { stage as animaticStage } from "./animatic.ts";
-import { genericStage, type StudioStageModule } from "./generic.ts";
+import { genericStage, type StudioStageContext, type StudioStageModule } from "./generic.ts";
 
 /** The most joins a review source may declare (the source schema's own bound). Past it the source declares none and the player finds each cut itself. */
 const MAX_DECLARED_JOINS = 200;
@@ -81,6 +82,34 @@ export async function studioAnimaticJoinsInputs(db: StateDatabase, address: Stud
   return { plan, artifacts };
 }
 
+/** The reel must contain every accepted take the measured joins bind, not just be a playable earlier reel. */
+async function joinReviewReel(ctx: StudioStageContext, view: StudioProductionView) {
+  if (ctx.madeBy === null || !ctx.binding.plan.ok) return null;
+  const reel = ctx.binding.artifacts.get("reel/takes");
+  if (reel === undefined || !studioArtifactCurrency(ctx.binding, "reel/takes").current || !ctx.rt.media) return null;
+  const stored = await readStudioArtifact(ctx.rt.db, { ...ctx.address, artifactId: "reel/takes", revision: reel.revision });
+  if (stored === null || stored.revision.digest !== reel.digest || !stored.revision.inputs) return null;
+  const markers = new Set(studioJoinReviewMarkers(view).map((marker) => marker.id));
+  if (markers.size === 0) return null;
+  for (const { unit } of view.evaluation?.units ?? []) {
+    if (!markers.has(`join-review/${unit.id}`)) continue;
+    const shots = unit.kind === "passage" ? studioPassageSegments(view.state, unit.params["id"] ?? "")
+      : unit.kind === "bridge" ? [unit.params["from"], unit.params["to"]] : null;
+    if (shots === null || shots.some((shot) => shot === undefined)) return null;
+    for (const shot of shots) {
+      const accepted = view.state.qualified?.get("accepted")?.get(`shot/${shot}`);
+      if (!accepted || !("digest" in accepted) || !stored.revision.inputs.some((input) =>
+        input.artifactId === accepted.artifactId && input.digest === accepted.digest)) return null;
+    }
+    if (unit.kind === "bridge" && !stored.revision.inputs.some((input) =>
+      input.artifactId.startsWith(`bridge-take/${unit.params["from"]}~${unit.params["to"]}/`))) return null;
+  }
+  const made = await studioPlayerMade(ctx.rt as StudioReviewRuntime, ctx.address, {
+    stageId: "takes", madeBy: ctx.madeBy, title: "The takes", focus: "picture", versions: [reel.revision],
+  });
+  return made.player.state === "ready" ? made : null;
+}
+
 /**
  * Transitions (L-IJ 3.2). The page lists every join in plain words, plan order: how the picture hands over, the sound across it, any
  * neighbour with too little footage to spare, and why. A passage is listed under Passages. A generated bridge is listed as held, and a
@@ -91,6 +120,9 @@ export const stage: StudioStageModule = {
   ...genericStage,
   reviewSourceStateOnly: true,
   confirmsHostedPrice: true,
+  makesFromMediaFacts: true,
+  agentContext: joinAgentContext,
+  checkCandidate: checkJoinCandidate,
   async reviewSource(rt, address, version, stageId, stat) {
     if (stageId !== "bridges") return null;
     const source = await animaticStage.reviewSource!(rt, address, version, "animatic", stat);
@@ -98,6 +130,11 @@ export const stage: StudioStageModule = {
     const { plan, artifacts } = await studioAnimaticJoinsInputs(rt.db, address, version);
     const joins = studioAnimaticJoins(source, plan, artifacts);
     return { ...source, stageId: "bridges", title: "The animatic", joins };
+  },
+  async callReadiness(ctx) {
+    const view = await readStudioProductionView(ctx.rt.db, ctx.address, ctx.rt.release ?? null);
+    if (!studioJoinNeedsHuman(view) || await joinReviewReel(ctx, view)) return { ready: true };
+    return { ready: false, line: "The takes reel is not ready to play. Wait for the accepted takes before reviewing the join." };
   },
   async made(ctx) {
     if (ctx.madeBy === null || !ctx.binding.plan.ok) return studioNothingMade();
@@ -107,6 +144,10 @@ export const stage: StudioStageModule = {
     if (joins.length > 0) blocks.push({ type: "list", items: joins.map((join) => studioJoinLine(join, plan)) });
     if (replaced.length > 0) blocks.push({ type: "read", text: `A contract transition replaces the working join${replaced.length === 1 ? "" : "s"} ${replaced.map((item) => item.id).join(", ")}.` });
     if (plan.passages.length > 0) blocks.push({ type: "heading", text: "Passages" }, { type: "list", items: plan.passages.map((passage) => studioPassageLine(passage)) });
+    if (plan.passages.some((passage) => passage.segments.some((shot) => {
+      const accepted = ctx.binding.qualified?.get("accepted")?.get(`shot/${shot}`);
+      return accepted === undefined || !("digest" in accepted);
+    }))) blocks.push({ type: "read", text: "A passage waits for its accepted takes before its join can be reviewed." });
     if (plan.transitions.some((transition) => transition.method === "generated_bridge") || plan.passages.some((passage) => passage.construction === "bridged")) {
       blocks.push({ type: "read", text: STUDIO_BRIDGE_HELD_LINE });
     }
@@ -114,14 +155,9 @@ export const stage: StudioStageModule = {
       const view = await readStudioProductionView(ctx.rt.db, ctx.address, ctx.rt.release ?? null);
       if (studioJoinNeedsHuman(view)) {
         blocks.push({ type: "read", text: "The join needs your review." });
-        const reel = ctx.binding.artifacts.get("reel/takes");
-        if (reel !== undefined && studioArtifactCurrency(ctx.binding, "reel/takes").current && ctx.rt.media) {
-          const made = await studioPlayerMade(ctx.rt as StudioReviewRuntime, ctx.address, {
-            stageId: "takes", madeBy: ctx.madeBy, title: "The takes", focus: "picture", versions: [reel.revision],
-          });
-          if (made.player.state === "ready") return { ...made, blocks };
-        }
-        blocks.push({ type: "read", text: "The takes reel is not ready to play." });
+        const made = await joinReviewReel(ctx, view);
+        if (made !== null) return { ...made, blocks };
+        blocks.push({ type: "read", text: "The takes reel is not ready to play. Wait for the accepted takes before reviewing the join." });
         return { kind: "document", madeBy: ctx.madeBy, blocks };
       }
     }

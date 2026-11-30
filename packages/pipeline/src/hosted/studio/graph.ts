@@ -187,6 +187,14 @@ function resolutionJson(resolution: StudioResolution): Json {
  return { selector: resolution.selector, entries: resolution.entries.map((entry) => ({ id: entry.id, digest: entry.digest })) };
 }
 
+// These inputs were added to the cut lock after existing decisions were recorded. An empty optional join
+// must not invalidate those decisions; nonempty joins remain bound. Timeline already included both on main.
+const OPTIONAL_CUT_JOIN_SELECTORS: readonly string[] = ["transition-intent", "transition"];
+
+function keepCutInput(resolution: StudioResolution): boolean {
+ return resolution.entries.length !== 0 || !OPTIONAL_CUT_JOIN_SELECTORS.includes(resolution.selector);
+}
+
 function field(value: Json | null | undefined, key: string): Json | undefined {
  if (value === null || value === undefined || typeof value !== "object" || Array.isArray(value)) return undefined;
  return Object.hasOwn(value, key) ? value[key] : undefined;

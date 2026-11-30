@@ -88,19 +88,16 @@ function privateKey(key: string, reviewer: boolean): boolean {
   return /^(?:(?:provider)?credentials?|providerkeys?|apikeys?|apisecrets?|clientsecrets?|privatekeys?|encryptedkeys?|sealedkeys?|authorization|bearertokens?|accesstokens?|refreshtokens?|secrets?|passwords?|(?:account|production|stage)?budget(?:limit|amount)?(?:micros|cents)?|spent(?:micros|cents)?|reserved(?:micros|cents)?|leftmicros|revieweremail|revieweraddress|screeneremail|screeneraddress|email|rightsevidence|licenceevidence)$/.test(normalized)
     || (reviewer && /^(?:address|contact|contactaddress|mail)$/.test(normalized));
 }
-/** These projections never read a credential or rights ledger; omit sensitive fields in a selected document too. `scoped` is a read's view: it also omits a held bridge's request. */
-function materialValue(value: Json, reviewer = false, scoped = false): Json {
-  return scoped ? omitHeldBridgeRequests(unscopedMaterialValue(value, reviewer)) : unscopedMaterialValue(value, reviewer);
-}
-function unscopedMaterialValue(value: Json, reviewer: boolean): Json {
-  if (Array.isArray(value)) return value.map((child) => unscopedMaterialValue(child, reviewer));
+/** These projections never read a credential or rights ledger; omit sensitive fields in a selected document too. */
+function materialValue(value: Json, reviewer = false): Json {
+  if (Array.isArray(value)) return value.map((child) => materialValue(child, reviewer));
   if (value !== null && typeof value === "object") return Object.fromEntries(Object.entries(value)
     .filter(([key]) => !privateKey(key, reviewer))
-    .map(([key, child]) => [key, unscopedMaterialValue(child, reviewer || /^(?:reviewers?|screeners?)$/i.test(key))]));
+    .map(([key, child]) => [key, materialValue(child, reviewer || /^(?:reviewers?|screeners?)$/i.test(key))]));
   return value;
 }
 /** A document as a read of it sees it: the ordinary projection with no held bridge request in it. */
-export function studioReaderMaterial(value: Json): Json { return materialValue(value, false, true); }
+export function studioReaderMaterial(value: Json): Json { return omitHeldBridgeRequests(materialValue(value)); }
 function typeOfId(id: string): ArtifactType {
   const parsed = artifactTypeSchema.safeParse(id.split("/", 1)[0]);
   if (!parsed.success) fail(`unknown document type for ${id}`);
@@ -340,7 +337,10 @@ export async function assembleAgentContext(rt: StudioRuntime, address: StudioAdd
   const targets = task.make?.targets ?? stage.artifacts.patterns;
   const items: Item[] = [];
   const reviewConsent: { refs: ArtifactRef[]; digests: string[] } = { refs: [], digests: [] };
-  const add = (kind: string, id: string, value: Json, digest = studioDigest(value)) => { items.push({ kind, id, digest, value }); };
+  const add = (kind: string, id: string, value: Json, digest?: string) => {
+    const projected = omitHeldBridgeRequests(value);
+    items.push({ kind, id, digest: digest ?? studioDigest(projected), value: projected });
+  };
   const sourceDigests = new Map<string, string>();
   const addSource = (row: StudioEffectiveSource): void => {
     const label = row.layer.kind === "production" ? "production" : `project/${row.layer.projectId}`;
@@ -387,7 +387,7 @@ export async function assembleAgentContext(rt: StudioRuntime, address: StudioAdd
     pendingSchemas.push(...schemaReferences(schema));
     add("schema-reference", path, schema);
   }
-  for (const base of bases) add("base", base.artifactId, { revision: base.revision, content: materialValue(base.content, false, isRead) }, base.digest);
+  for (const base of bases) add("base", base.artifactId, { revision: base.revision, content: materialValue(base.content) }, base.digest);
 
   if (work.noteIds.length > 0) {
     if (work.notesStageId === null || new Set(work.noteIds).size !== work.noteIds.length) fail("invalid work notes");
@@ -438,7 +438,7 @@ export async function assembleAgentContext(rt: StudioRuntime, address: StudioAdd
       }
       if (!selected.some((item) => item.artifactId === artifact.artifactId)) {
         selected.push(artifact);
-        add("input", artifact.artifactId, { revision: artifact.revision, content: materialValue(artifact.content, false, isRead) }, artifact.digest);
+        add("input", artifact.artifactId, { revision: artifact.revision, content: materialValue(artifact.content) }, artifact.digest);
       }
     }
   }
@@ -478,9 +478,9 @@ export async function assembleAgentContext(rt: StudioRuntime, address: StudioAdd
         }
         if (!selected.some((item) => item.artifactId === artifact.artifactId)) {
           selected.push(artifact);
-          add("input", artifact.artifactId, { revision: artifact.revision, content: materialValue(artifact.content, false, isRead) }, artifact.digest);
+          add("input", artifact.artifactId, { revision: artifact.revision, content: materialValue(artifact.content) }, artifact.digest);
         }
-        if (!items.some((item) => item.kind === "subject")) add("subject", `${artifact.artifactId}@${artifact.revision}`, materialValue(artifact.content, false, isRead), artifact.digest);
+        if (!items.some((item) => item.kind === "subject")) add("subject", `${artifact.artifactId}@${artifact.revision}`, materialValue(artifact.content), artifact.digest);
       }
     }
   }
@@ -574,7 +574,7 @@ export async function assembleAgentContext(rt: StudioRuntime, address: StudioAdd
     const candidate = await candidateOf(rt, address, work, work.subject.candidateId, "current");
     for (const document of candidate.documents) {
       const content = await loadJsonValue(rt.db, studioProductionScope(address.accountId, address.productionId), document.content);
-      add("subject", `${document.artifactId}@${document.base === null ? 1 : document.base.revision + 1}`, materialValue(content, false, isRead), document.content.digest);
+      add("subject", `${document.artifactId}@${document.base === null ? 1 : document.base.revision + 1}`, materialValue(content), document.content.digest);
     }
   } else if (work.subject?.kind === "revision") {
     const subject = work.subject;
@@ -582,7 +582,7 @@ export async function assembleAgentContext(rt: StudioRuntime, address: StudioAdd
     if (subject.artifactId !== stage.artifacts.primary && !stage.artifacts.patterns.some((pattern) => matches(subject.artifactId, pattern)) && subjectInputStage === undefined) fail("read subject is not a stage artifact or accepted input");
     const found = source.snapshots.find((item) => item.artifactId === subject.artifactId && item.revision === subject.revision && item.digest === subject.digest);
     if (!found) fail("read subject is not current in this production");
-    if (found.content !== null) add("subject", `${subject.artifactId}@${subject.revision}`, materialValue(found.content, false, isRead), subject.digest);
+    if (found.content !== null) add("subject", `${subject.artifactId}@${subject.revision}`, materialValue(found.content), subject.digest);
   }
 
   const usedDocuments = new Map<string, StudioArtifactSnapshot>();

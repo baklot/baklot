@@ -2,7 +2,7 @@ import type { Json, StateDatabase } from "../../../src/hosted/production-state.t
 import type { StudioGateRelease } from "../../../../core/src/studio/gate-release.ts";
 import type { StudioAddress } from "../../../src/hosted/studio/controller-core.ts";
 import { upgradeStudioCutPolicy } from "../../../src/hosted/studio/production-policy.ts";
-import { openStudioTakeRound, readStudioWorkflow } from "../../../src/hosted/studio/controller.ts";
+import { openStudioTakeRound, readStudioProductionView, readStudioWorkflow } from "../../../src/hosted/studio/controller.ts";
 import { advanceStudio } from "../../../src/hosted/studio/loop.ts";
 import { MemoryStateDatabase } from "../../../src/hosted/memory-state.ts";
 import { extractStudioPassageStill } from "../../../src/hosted/studio/joins/passage-stills.ts";
@@ -20,6 +20,13 @@ import { f3Documents, seedF3 } from "./produce-production.ts";
 import { readStudioStageCallView } from "../../../src/hosted/studio/stage-view.ts";
 import { recordStageCall } from "../../../src/hosted/studio/stage-calls.ts";
 import { STUDIO_TITLE_FORMAT, studioTitlePath } from "../../../src/hosted/studio/title.ts";
+import { withArtifactScope } from "../../../../core/src/gcs-store.ts";
+import type { StudioRuntime } from "../../../src/hosted/studio/contract.ts";
+import { renderStudioReel, requestStudioReelReviewMedia } from "../../../src/hosted/studio/reels.ts";
+import { studioReviewMediaFor } from "../../../src/hosted/studio/review-media.ts";
+import { localStudioToolPort } from "./local-tool-port.ts";
+import { localStudioMediaRuntime } from "../../../../../apps/studio/server/media-runtime.ts";
+import { testDeps } from "../../../../../apps/studio/test/support.ts";
 
 /**
  * Fixture F3 with joins: a generated bridge between SH02 and SH03 (12 frames, and both shots carry 12 frames of handle) and a
@@ -33,8 +40,12 @@ export function joinsDocuments() {
   const mapped = f3Documents({ generatedTakeFrames: FLOW_TAKE_FRAMES }).map((doc) => {
     const content = doc.content;
     if (doc.type !== "shot-contract" || content === null || typeof content !== "object" || Array.isArray(content)) return doc;
-    return ["SH02", "SH03", "SH04"].includes(String(content["id"]))
-      ? { ...doc, content: { ...content, handleFrames: 12, measures: { medium: "photoreal", renderStyle: "natural light in a room", forbidText: true, clauses: [], tracks: [] } } as Json } : doc;
+    const first = content["id"] === "SH01";
+    return { ...doc, content: {
+      ...content, targetFrames: FLOW_TAKE_FRAMES, handleFrames: first ? 0 : 12,
+      ...(first ? { performance: { source: { kind: "generated" }, characters: { kind: "none" }, audio: { mode: "none" } }, requirements: { capabilities: [], startFrame: "required" } } : {}),
+      measures: { medium: "photoreal", renderStyle: "natural light in a room", forbidText: true, clauses: [], tracks: [] },
+    } as Json };
   });
   return [
     ...mapped,
@@ -62,15 +73,29 @@ export async function seedJoinsProduction(db: StateDatabase, ownerAccountId?: st
   return seeded.release;
 }
 
+export const JOIN_TAKE_FRAMES = FLOW_TAKE_FRAMES + 24;
+
+/** Hold the first and last real frames so the clip covers the planned take and its handles. */
+function paddedJoinClip(source: Uint8Array): Uint8Array {
+  const result = Bun.spawnSync([
+    "ffmpeg", "-nostdin", "-v", "error", "-f", "mp4", "-i", "pipe:0",
+    "-vf", "tpad=start_mode=clone:start=12:stop_mode=clone:stop=112", "-frames:v", String(JOIN_TAKE_FRAMES),
+    "-c:v", "libx264", "-preset", "ultrafast", "-crf", "12", "-pix_fmt", "yuv420p",
+    "-movflags", "frag_keyframe+empty_moov", "-f", "mp4", "pipe:1",
+  ], { stdin: source, stdout: "pipe", stderr: "pipe" });
+  if (result.exitCode !== 0) throw new Error(`ffmpeg could not pad the join clip: ${result.stderr.toString().slice(-400)}`);
+  return result.stdout;
+}
+
 /**
  * A world over a production already seeded and locked in `db` (a lane's, under its own account, or F3's): the driver runs the real
  * `extractStudioPassageStill` with the worker's own executor and real ffmpeg, and every take is a real clip, so a stitched passage's
  * still is cut from the last frame of a take and is not generated.
  */
 export function joinsWorldOver(db: StateDatabase, release: StudioGateRelease, address: StudioAddress): World {
-  const clip = passageClip();
-  // SH04 follows SH03 in the stitched passage: it starts on SH03's last frame, so the join between them has no visible cut.
-  const takes = new RecordingTakeTransport({ SH01: clip, SH02: clip, SH03: clip, SH04: passageFollowClip() });
+  const clip = paddedJoinClip(passageClip());
+  // SH04 follows SH03: the held boundary frames are the same picture.
+  const takes = new RecordingTakeTransport({ SH01: clip, SH02: clip, SH03: clip, SH04: paddedJoinClip(passageFollowClip()) });
   const runtime = runtimeOf(release, spend, new RoutedTransport(spend, variedStills(), takes), address.accountId);
   const render = localRenderTools(db, runtime.artifacts);
   return { db, release, address, rt: { ...studioRuntime(db, release), tools: render.tools, media: render.media, measure: decoderMeasurePort(runtime.artifacts) }, runtime };
@@ -117,6 +142,43 @@ export async function joinsUnitStatuses(w: World): Promise<Readonly<Record<strin
   return Object.fromEntries(view.graph!.stations.find((station) => station.id === "produce")!.units.map((unit) => [unit.id, unit.status]));
 }
 
+/** A local production media store with the same review worker used by the studio stack. */
+export function joinsReviewMedia(w: World): NonNullable<StudioRuntime["media"]> {
+  return localStudioMediaRuntime(testDeps({ db: w.db, clock: { now: clock } }));
+}
+
+/** Publish the driver's actual takes, render the production reel, and ask the real review worker for its copy. */
+export async function prepareJoinsReviewReel(w: World, media: NonNullable<StudioRuntime["media"]>, now?: () => number) {
+  const address = addressOf(w);
+  const state = (await readStudioProductionView(w.db, address, w.release)).state;
+  const rt: StudioRuntime = { ...w.rt, media, tools: localStudioToolPort(media.store), ...(now === undefined ? {} : { clock: now }) };
+  return withArtifactScope({ untilMs: Date.now() + 600_000 }, async () => {
+    for (const take of state.artifacts.values()) {
+      if (take.type !== "take" || take.content !== null) continue;
+      const file = w.runtime.artifacts.bytesOf(take.digest);
+      if (file.mediaType !== "video/mp4") throw new Error(`${take.artifactId} is ${file.mediaType}, not a playable take`);
+      const stored = await media.store.put({ ...address, unitId: take.artifactId, operation: "joins-review" }, file.bytes, file.mediaType);
+      if (stored.digest !== take.digest) throw new Error(`${take.artifactId} bytes changed`);
+    }
+    const reel = await renderStudioReel(rt, address, "takes", null);
+    await requestStudioReelReviewMedia(rt, address, "takes", null);
+    return { rt, version: reel.revision };
+  });
+}
+
+export async function waitForJoinsReviewReel(w: World, version: number): Promise<void> {
+  const deadline = Date.now() + 60_000;
+  let lastState = "missing";
+  while (Date.now() < deadline) {
+    const state = await studioReviewMediaFor(w.db, addressOf(w), "takes", version);
+    if (state?.state.state === "finished") return;
+    if (state?.state.state === "failed") throw new Error(`takes review copy failed: ${JSON.stringify(state.state.failure)}`);
+    lastState = JSON.stringify(state?.state ?? null);
+    await Bun.sleep(100);
+  }
+  throw new Error(`takes review copy never became ready: ${lastState}`);
+}
+
 async function newestRound(w: World): Promise<{ readonly stage: string; readonly version: number; readonly ids: readonly string[] } | null> {
   const read = await readStudioProductionRead(w.rt, addressOf(w), { release: w.release, agentGrants: [] });
   const newest = read.view.review.versions.at(-1);
@@ -135,8 +197,17 @@ async function acceptMeasuredJoins(w: World): Promise<void> {
   });
   const person = { kind: "person" as const, accountId: address.accountId };
   const options = { reads: { release: w.release, agentGrants: [] }, hasPasskey: true, timeZone: "UTC" };
-  const view = await readStudioStageCallView(w.rt, address, person, "bridges", options);
-  await recordStageCall(w.rt, address, { person, call: "accept", clientViewDigest: view.viewDigest, view });
+  const media = joinsReviewMedia(w);
+  try {
+    const { rt, version } = await prepareJoinsReviewReel(w, media);
+    await waitForJoinsReviewReel(w, version);
+    await withArtifactScope({ untilMs: Date.now() + 60_000 }, async () => {
+      const view = await readStudioStageCallView(rt, address, person, "bridges", options);
+      await recordStageCall(rt, address, { person, call: "accept", clientViewDigest: view.viewDigest, view });
+    });
+  } finally {
+    await media.store.dispose?.();
+  }
 }
 
 /**

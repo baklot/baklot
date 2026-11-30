@@ -5,8 +5,7 @@ import { readStudioArtifact } from "../../src/hosted/studio/artifact-store.ts";
 import { extractStudioPassageStill, STUDIO_PASSAGE_STILL_WAITS, type StudioPassageStillMade } from "../../src/hosted/studio/joins/passage-stills.ts";
 import type { StudioRuntime } from "../../src/hosted/studio/contract.ts";
 import { advanceStudioProduction } from "../../src/hosted/studio/production-work.ts";
-import { PASSAGE_CLIP } from "../../../bridge/test/fixtures/passage-clip.ts";
-import { BRIDGE_ID, driveJoinsToPassage, joinsWorld } from "./fixtures/joins-world.ts";
+import { BRIDGE_ID, JOIN_TAKE_FRAMES, driveJoinsToPassage, joinsWorld } from "./fixtures/joins-world.ts";
 import { ADDRESS } from "./fixtures/produce-flow.ts";
 import { studioArtifactPointerPath } from "../../src/hosted/studio/contract.ts";
 import { acceptStage, DEPS, makeAll, WORK, type World } from "./fixtures/l-prod-world.ts";
@@ -61,7 +60,7 @@ describe("cutting the still of a stitched segment from the previous accepted tak
     if (made.kind !== "made") throw new Error(`the still was ${made.kind}`);
     expect(made.artifactId).toBe("shot-still/SH04/1");
     expect(spy.jobs.map((job) => job.command)).toEqual(["ffprobe/review-count", "ffmpeg/passage-still", "ffprobe/streams"]);
-    expect(spy.jobs[1]!.params).toEqual({ input: "take.mp4", frame: `select=eq(n\\,${PASSAGE_CLIP.frames - 1})`, output: "passage-still.png" });
+    expect(spy.jobs[1]!.params).toEqual({ input: "take.mp4", frame: `select=eq(n\\,${JOIN_TAKE_FRAMES - 1})`, output: "passage-still.png" });
     expect(spy.jobs.every((job) => job.inputs.length === 1 && job.deadlineMs === 600000)).toBe(true);
     const stored = await readStudioArtifact(world.db, { ...ADDRESS, artifactId: made.artifactId });
     expect(stored?.revision).toMatchObject({ type: "shot-still", origin: "transform", author: { kind: "system", component: "studio.passage-still" }, digest: made.digest });
@@ -174,9 +173,9 @@ describe("cutting the still of a stitched segment from the previous accepted tak
     });
     const frameOf = (spy: Spy): unknown => spy.jobs.find((job) => job.command === "ffmpeg/passage-still")?.params.frame;
     // A container count that disagrees with the decoded frames never picks the frame.
-    const lying = probed((video) => ({ ...video, nb_frames: String(PASSAGE_CLIP.frames + 40) }));
+    const lying = probed((video) => ({ ...video, nb_frames: String(JOIN_TAKE_FRAMES + 40) }));
     await expect(extractStudioPassageStill(lying.rt, ADDRESS, "SH04")).resolves.toMatchObject({ kind: "made" });
-    expect(frameOf(lying)).toBe(`select=eq(n\\,${PASSAGE_CLIP.frames - 1})`);
+    expect(frameOf(lying)).toBe(`select=eq(n\\,${JOIN_TAKE_FRAMES - 1})`);
     // An MP4 whose container reports no nb_frames at all: the counted frames are all there is.
     const other = await buildHeldWorld();
     const bare = spied(other, async (job, real) => {
@@ -186,7 +185,7 @@ describe("cutting the still of a stitched segment from the previous accepted tak
       return { ...outcome, values: { ...outcome.values, streams } as StudioRenderOutcome["values"] };
     });
     await expect(extractStudioPassageStill(bare.rt, ADDRESS, "SH04")).resolves.toMatchObject({ kind: "made" });
-    expect(frameOf(bare)).toBe(`select=eq(n\\,${PASSAGE_CLIP.frames - 1})`);
+    expect(frameOf(bare)).toBe(`select=eq(n\\,${JOIN_TAKE_FRAMES - 1})`);
   });
 
   test("a take replaced after the probe gets no still: the worker's grant is refused in its own transaction, before anything is stored", async () => {

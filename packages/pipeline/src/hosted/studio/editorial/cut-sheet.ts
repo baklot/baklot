@@ -9,6 +9,7 @@ import { readStudioArtifact } from "../artifact-store.ts";
 import type { StudioRuntime } from "../contract.ts";
 import { readStudioProductionView } from "../controller.ts";
 import type { StudioAddress } from "../controller-core.ts";
+import { omitHeldBridgeRequests } from "../joins/reader-scope.ts";
 import { readStageNotes } from "../stage-calls.ts";
 import type { StudioLineLink } from "../stage-view.ts";
 import { cutModelOf } from "./cut-model.ts";
@@ -89,7 +90,7 @@ export async function editorialAgentContext(rt: StudioRuntime, address: StudioAd
       voice: { ...media.voice.get(cue.id)!, frames: mediaFrames(facts.get(media.voice.get(cue.id)!.digest), plan.fps) } })),
     music: media.music.map((item) => ({ ...item, frames: mediaFrames(facts.get(item.digest), plan.fps) })),
     sounds: media.sounds.map((item) => ({ ...item.ref, frames: mediaFrames(facts.get(item.ref.digest), plan.fps), shotId: item.shotId })),
-    joins: await editorialJoinIntents(rt, address, state, ports.artifact),
+    joins: omitHeldBridgeRequests(await editorialJoinIntents(rt, address, state, ports.artifact)),
     timing: { shots: timing.shots, lines: timing.lines.map(({ lineId, start }) => ({ lineId, start })) },
     base: model === null ? null : { version: decision?.revision ?? 0, items: model.items.map(({ track, id, label, start, duration, source }) => ({ track, id, label, start, duration, source })) },
     notes: notes.map(({ note }) => {

@@ -152,6 +152,14 @@ describe("accepted editorial joins", () => {
     expect((await checkEditorialCandidate(runtime, address, candidate(wrong), ports(current))).join(" ")).toContain("SH001 to SH002");
     const bridge = contractWorld({ schemaVersion: 1, id: fade.id, from: fade.from, to: fade.to, intent: "Join the shots.",
       method: "generated_bridge", frames: 12, audioRelation: "none", prompt: "Join the shots." });
+    const heldSheet = await editorialAgentContext(runtime, address, work, {
+      inputs: async () => ({ state: bridge.state, media, facts, timing: { ok: true, shots: [], lines: [], frames: 180 } }),
+      bases: async () => [], artifact: bridge.artifact, recordTiming: async () => {},
+    } as never);
+    if (!heldSheet?.value || typeof heldSheet.value !== "object" || Array.isArray(heldSheet.value)) throw new Error("expected cut sheet");
+    expect(heldSheet.value.joins).toEqual([{ ref: bridge.ref, document: {
+      schemaVersion: 1, id: fade.id, from: fade.from, to: fade.to, method: "generated_bridge", frames: 12, audioRelation: "none", status: "held",
+    } }]);
     expect((await checkEditorialCandidate(runtime, address, candidate(timeline), ports(bridge))).join(" ")).toContain("SH001 to SH002");
   });
 

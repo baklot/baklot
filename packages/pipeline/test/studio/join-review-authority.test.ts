@@ -7,13 +7,18 @@ import { STUDIO_DEPENDENCY_GRAPH, type StudioEvidenceNode } from "../../src/host
 import { readStudioProductionView } from "../../src/hosted/studio/controller.ts";
 import { advanceStudio } from "../../src/hosted/studio/loop.ts";
 import { fixtureCheckRun } from "./fixtures/check-run.ts";
-import { driveJoinsToPassage, joinsWorld } from "./fixtures/joins-world.ts";
+import { driveJoinsToPassage, joinsReviewMedia, joinsWorld, prepareJoinsReviewReel, waitForJoinsReviewReel } from "./fixtures/joins-world.ts";
 import { ADDRESS } from "./fixtures/produce-flow.ts";
 import { resolveStudioUnits } from "../../src/hosted/studio/lock.ts";
 import { readStudioStageCallView, readStudioStageView } from "../../src/hosted/studio/stage-view.ts";
-import { recordStageCall } from "../../src/hosted/studio/stage-calls.ts";
+import { readStageCalls, recordStageCall } from "../../src/hosted/studio/stage-calls.ts";
+import { studioStageCall } from "../../src/hosted/studio/front-door.ts";
 import { STUDIO_TITLE_FORMAT, studioTitlePath } from "../../src/hosted/studio/title.ts";
 import { readStudioArtifact, writeStudioArtifact } from "../../src/hosted/studio/artifact-store.ts";
+import { withArtifactScope } from "../../../core/src/gcs-store.ts";
+import { studioReviewMediaFor } from "../../src/hosted/studio/review-media.ts";
+import type { StudioMediaLaunch } from "../../src/hosted/studio/media-ports.ts";
+import { hostedProductionPath } from "../../src/hosted/production-state.ts";
 
 const nodes = STUDIO_DEPENDENCY_GRAPH.evidence as readonly StudioEvidenceNode[];
 const joinNode = (kind: "passage" | "bridge") => nodes.find((node) => node.instrument === "join-review-agent" && node.unitKind === kind)!;
@@ -88,11 +93,41 @@ test("unarmed passage holds the cut until a current Transitions call", async () 
   });
   const person = { kind: "person" as const, accountId: ADDRESS.accountId };
   const options = { reads: { release: world.release, agentGrants: [] }, hasPasskey: true, timeZone: "UTC" };
-  const shown = await readStudioStageView(rt, ADDRESS, person, "bridges", options);
-  expect(JSON.stringify(shown)).toContain("needs your review");
-  expect(JSON.stringify(shown)).toContain("reel is not ready");
-  const callView = await readStudioStageCallView(rt, ADDRESS, person, "bridges", options);
-  await recordStageCall(rt, ADDRESS, { person, call: "accept", clientViewDigest: callView.viewDigest, view: callView });
+  const media = joinsReviewMedia(world);
+  try {
+    const prepared = await prepareJoinsReviewReel(world, media);
+    const reel = await readStudioArtifact(world.db, { ...ADDRESS, artifactId: "reel/takes" });
+    for (const shot of ["SH03", "SH04"]) {
+      const accepted = view.state.qualified?.get("accepted")?.get(`shot/${shot}`);
+      if (!accepted || !("digest" in accepted)) throw new Error(`${shot} has no accepted take`);
+      expect(reel?.revision.inputs).toContainEqual(expect.objectContaining({ artifactId: accepted.artifactId, digest: accepted.digest }));
+    }
+    await waitForJoinsReviewReel(world, prepared.version);
+    await withArtifactScope({ untilMs: Date.now() + 60_000 }, async () => {
+      const shown = await readStudioStageView(prepared.rt, ADDRESS, person, "bridges", options);
+      expect(JSON.stringify(shown.made)).toContain("The join needs your review.");
+      expect(shown.made).toMatchObject({ kind: "player", player: { stageId: "takes", state: "ready" } });
+      expect(shown.call).toMatchObject({ kind: "decide", accept: { enabled: true } });
+      const callView = await readStudioStageCallView(prepared.rt, ADDRESS, person, "bridges", options);
+      const copy = await studioReviewMediaFor(world.db, ADDRESS, "takes", prepared.version);
+      if (copy === null) throw new Error("the ready review copy disappeared");
+      const statePath = `${hostedProductionPath(ADDRESS.accountId, ADDRESS.productionId)}/reviewMedia/${copy.record.id}/state/current`;
+      await world.db.transaction(async (tx) => { tx.set(statePath, { ...copy.state, state: "queued", outputs: null }); });
+      try {
+        await expect(recordStageCall(prepared.rt, ADDRESS, {
+          person, call: "accept", clientViewDigest: callView.viewDigest, view: callView,
+        })).rejects.toMatchObject({ code: "not_ready" });
+        expect(await readStageCalls(world.db, ADDRESS, "bridges")).toEqual([]);
+      } finally {
+        await world.db.transaction(async (tx) => { tx.set(statePath, copy.state); });
+      }
+      await expect(studioStageCall(prepared.rt, ADDRESS, {
+        person, stageId: "bridges", call: "accept", viewDigest: shown.viewDigest,
+      }, options)).resolves.toMatchObject({ callId: expect.any(String) });
+    });
+  } finally {
+    await media.store.dispose?.();
+  }
   view = await readStudioProductionView(world.db, ADDRESS, world.release);
   passage = view.evaluation!.graph.stations.flatMap((station) => station.units).find((unit) => unit.id === "passage/P1")!;
   expect(passage.gates.find((gate) => gate.id === "review")?.status).toBe("passed");
@@ -112,4 +147,61 @@ test("unarmed passage holds the cut until a current Transitions call", async () 
   passage = view.evaluation!.graph.stations.flatMap((station) => station.units).find((unit) => unit.id === "passage/P1")!;
   expect(passage.gates.find((gate) => gate.id === "review")?.status).not.toBe("passed");
   expect(view.evaluation!.units.find((unit) => unit.unit.id === "cut")?.waiting.cut_lock).toContain("passage/P1");
+});
+
+test("Transitions explains that an unmade passage waits for accepted takes", async () => {
+  const world = await joinsWorld();
+  await world.db.transaction(async (tx) => {
+    tx.set(`studioAccounts/${ADDRESS.accountId}`, { format: "studio-account-v1", email: "owner@example.test" });
+    tx.set(studioTitlePath(ADDRESS.accountId, ADDRESS.productionId), { format: STUDIO_TITLE_FORMAT, title: "Joins" });
+  });
+  const person = { kind: "person" as const, accountId: ADDRESS.accountId };
+  const options = { reads: { release: world.release, agentGrants: [] }, hasPasskey: true, timeZone: "UTC" };
+  const shown = await readStudioStageView(world.rt, ADDRESS, person, "bridges", options);
+  expect(JSON.stringify(shown.made)).toContain("A passage waits for its accepted takes before its join can be reviewed.");
+  expect(shown.call.kind === "decide" && shown.call.accept.enabled).toBe(false);
+  await expect(studioStageCall(world.rt, ADDRESS, {
+    person, stageId: "bridges", call: "accept", viewDigest: shown.viewDigest,
+  }, options)).rejects.toMatchObject({ code: "not_waiting" });
+  expect(await readStageCalls(world.db, ADDRESS, "bridges")).toEqual([]);
+});
+
+test("Transitions refuses an unarmed join review until the takes reel plays", async () => {
+  const world = await joinsWorld();
+  await driveJoinsToPassage(world, undefined, undefined, true);
+  await world.db.transaction(async (tx) => {
+    tx.set(`studioAccounts/${ADDRESS.accountId}`, { format: "studio-account-v1", email: "owner@example.test" });
+    tx.set(studioTitlePath(ADDRESS.accountId, ADDRESS.productionId), { format: STUDIO_TITLE_FORMAT, title: "Joins" });
+  });
+  const person = { kind: "person" as const, accountId: ADDRESS.accountId };
+  const options = { reads: { release: world.release, agentGrants: [] }, hasPasskey: true, timeZone: "UTC" };
+  const shown = await readStudioStageView(world.rt, ADDRESS, person, "bridges", options);
+  expect(JSON.stringify(shown.made)).toContain("The takes reel is not ready to play.");
+  expect(JSON.stringify(shown.made)).toContain("Wait for the accepted takes before reviewing the join.");
+  expect(shown.call.kind === "decide" && shown.call.accept.enabled).toBe(false);
+  await expect(studioStageCall(world.rt, ADDRESS, {
+    person, stageId: "bridges", call: "accept", viewDigest: shown.viewDigest,
+  }, options)).rejects.toMatchObject({ code: "not_ready" });
+  const { media: _media, ...noMedia } = world.rt;
+  const unavailable = await readStudioStageView(noMedia, ADDRESS, person, "bridges", options);
+  expect(unavailable.call.kind === "decide" && unavailable.call.accept.enabled).toBe(false);
+  await expect(studioStageCall(noMedia, ADDRESS, {
+    person, stageId: "bridges", call: "accept", viewDigest: unavailable.viewDigest,
+  }, options)).rejects.toMatchObject({ code: "not_ready" });
+  const media = joinsReviewMedia(world);
+  try {
+    const queuedMedia = { ...media, jobs: { async start(target: StudioMediaLaunch) { await target.authorize(); return true; } } };
+    const prepared = await prepareJoinsReviewReel(world, queuedMedia);
+    expect((await studioReviewMediaFor(world.db, ADDRESS, "takes", prepared.version))?.state.state).toBe("queued");
+    await withArtifactScope({ untilMs: Date.now() + 60_000 }, async () => {
+      const waiting = await readStudioStageView(prepared.rt, ADDRESS, person, "bridges", options);
+      expect(waiting.call.kind === "decide" && waiting.call.accept.enabled).toBe(false);
+      await expect(studioStageCall(prepared.rt, ADDRESS, {
+        person, stageId: "bridges", call: "accept", viewDigest: waiting.viewDigest,
+      }, options)).rejects.toMatchObject({ code: "not_ready" });
+    });
+  } finally {
+    await media.store.dispose?.();
+  }
+  expect(await readStageCalls(world.db, ADDRESS, "bridges")).toEqual([]);
 });
