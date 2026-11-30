@@ -13,26 +13,32 @@ import { categoryGlyph, kindGlyph, stateMark } from "../icons.ts";
 export function capabilitiesSection(matrix: StudioCapabilityMatrix, coverage: StudioCoverage, categories: readonly { readonly id: StudioCategoryId; readonly label: string }[], onUse: (use: StudioUse) => void): HTMLElement {
   const fixable = coverage.kinds.filter((kind) => kind.fixable);
   const cannot = coverage.kinds.filter((kind) => !kind.ready && !kind.fixable);
-  const prices = matrix.use === "commercial" ? "/account/prices" : `/account/prices?${new URLSearchParams({ use: matrix.use })}`;
+  // Prices and Set up are read for the use this section is read for.
+  const query = matrix.use === "commercial" ? "" : `?${new URLSearchParams({ use: matrix.use })}`;
   return h(
     "section",
     { class: "capabilities glass-pane", "aria-labelledby": "cap-title" },
     h(
       "div",
       { class: "cap-intro" },
-      h("div", { class: "cap-title-row" }, h("h2", { id: "cap-title" }, "What each provider can make"), useSwitch("matrix-use", matrix.use, onUse)),
+      // The question and its answer, beside the switch that changes the answer.
+      h(
+        "div",
+        { class: "cap-title-row" },
+        h("div", { class: "cap-heading" }, h("h2", { id: "cap-title" }, "What each provider can make"), h("p", { id: "cap-answer", class: "cov-head" }, coverage.headline)),
+        useSwitch("matrix-use", matrix.use, onUse),
+      ),
       h(
         "div",
         { id: "cap-summary", class: "cap-summary" },
-        h("p", { class: "cov-head" }, coverage.headline),
-        fixable.length === 0 ? null : h("div", { class: "cov-group" }, h("h3", null, "You can fix these in setup"), h("ul", { class: "cov-list" }, fixable.map(coverageLine))),
-        cannot.length === 0 ? null : h("div", { class: "cov-group" }, h("h3", null, "Not yet possible"), h("ul", { class: "cov-list" }, cannot.map(coverageLine))),
+        fixable.length === 0 ? null : h("div", { class: "cov-group" }, h("h3", null, "You can fix these in setup"), coverageList(fixable)),
+        cannot.length === 0 ? null : h("div", { class: "cov-group" }, h("h3", null, "Not yet possible"), coverageList(cannot)),
       ),
       h(
         "p",
         { class: "cap-actions" },
-        fixable.length > 0 ? h("a", { class: "button lit", href: "/account/setup" }, "Set up your studio") : h("a", { class: "button quiet", href: "/account/setup" }, "Review your setup"),
-        h("a", { class: "button quiet", href: prices }, "Compare prices"),
+        fixable.length > 0 ? h("a", { class: "button lit", href: `/account/setup${query}` }, "Set up your studio") : h("a", { class: "button quiet", href: `/account/setup${query}` }, "Review your setup"),
+        h("a", { class: "button quiet", href: `/account/prices${query}` }, "Compare prices"),
       ),
     ),
     h("div", { class: "cap-wrap" }, matrixTable(matrix, categories)),
@@ -61,16 +67,37 @@ export function useSwitch(id: string, use: StudioUse, onChange: (use: StudioUse)
   }));
 }
 
-/** The mark a kind shows in a coverage list: ready, the state that keeps it from ready, or the key mark while it waits on a cap. */
-export function coverageMark(kind: StudioCoverageKind): SVGSVGElement {
-  const state: StudioCapabilityState = kind.ready ? "ready" : kind.fixable && kind.state === "ready" ? "needs_key" : kind.state;
-  return stateMark(state);
-}
-
-/** One kind in the coverage summary: its glyph, its name, and the server's reason; a reason the server links goes to its page. */
-function coverageLine(kind: StudioCoverageKind): HTMLElement {
-  const linked = kind.path !== null && kind.linkText === kind.reason;
-  return h("li", { "data-kind": kind.id }, kindGlyph(kind.id), h("strong", null, `${kind.label}: `), linked ? h("a", { href: kind.path }, kind.reason) : kind.reason);
+/**
+ * The kinds of a coverage list, one entry for each reason the server gives: its mark, the kinds that share the reason, and
+ * the reason once, linked when the server links it. Kinds keep the server's order inside their entry, and entries keep the
+ * order of their first kind, so a reason the server gives five kinds is said once and not five times. The mark is ready,
+ * or the state that keeps the kind from ready; a kind whose provider is ready and waits only on its making cap shows the
+ * tick, as its key's step does once saved, since no key is missing for it.
+ */
+export function coverageList(kinds: readonly StudioCoverageKind[]): HTMLUListElement {
+  const entries = new Map<string, { readonly state: StudioCapabilityState; readonly kinds: StudioCoverageKind[] }>();
+  for (const kind of kinds) {
+    const state: StudioCapabilityState = kind.ready || kind.state === "ready" ? "ready" : kind.state;
+    const key = JSON.stringify([state, kind.reason, kind.path]);
+    const entry = entries.get(key);
+    if (entry === undefined) entries.set(key, { state, kinds: [kind] });
+    else entry.kinds.push(kind);
+  }
+  return h("ul", { class: "cov-list" }, [...entries.values()].map(({ state, kinds: shared }) => {
+    const first = shared[0]!;
+    const linked = first.path !== null && first.linkText === first.reason;
+    return h(
+      "li",
+      { class: "cov-entry", "data-kinds": shared.map((kind) => kind.id).join(" "), "data-state": state },
+      stateMark(state),
+      h(
+        "div",
+        { class: "cov-body" },
+        h("ul", { class: "cov-kinds" }, shared.map((kind) => h("li", { "data-kind": kind.id }, kindGlyph(kind.id), kind.label))),
+        h("p", { class: "cov-reason" }, linked ? h("a", { href: first.path }, first.reason) : first.reason),
+      ),
+    );
+  }));
 }
 
 /** The key's stamp in the row: the server's word on its status patch, or plain words for a provider that takes no key. */
@@ -100,7 +127,7 @@ function matrixTable(matrix: StudioCapabilityMatrix, categories: readonly { read
   const starts = new Set(matrix.columns.flatMap((column, index) => (index > 0 && matrix.columns[index - 1]!.category !== column.category ? [index] : [])));
   return h(
     "table",
-    { class: "cap-table", "aria-labelledby": "cap-title", "aria-describedby": "cap-summary" },
+    { class: "cap-table", "aria-labelledby": "cap-title", "aria-describedby": "cap-answer cap-summary" },
     h("colgroup", null, h("col", { class: "c-name" }), h("col", { class: "c-key" }), matrix.columns.map(() => h("col", { class: "c-kind" }))),
     h(
       "thead",

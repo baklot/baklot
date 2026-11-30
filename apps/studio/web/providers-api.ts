@@ -41,9 +41,11 @@ export const providersApi = {
   coverage: () => getJson<StudioCoverage>("/api/studio/account/coverage"),
   /** The price index for one kind of work and one use. A kind the server does not know is refused. */
   prices: (kind: string, use: StudioUse) => getJson<StudioPriceIndexView>(`/api/studio/account/prices?${new URLSearchParams({ kind, use })}`),
-  setup: () => getJson<StudioSetupView>("/api/studio/account/setup"),
-  /** Skips a provider in setup, or brings it back. The answer is setup read again. */
-  setupSkip: (csrfToken: string, provider: string, skipped: boolean) => postJson<StudioSetupView>("/api/studio/account/setup/skip", { provider, skipped }, csrfToken),
+  /** Setup for one use: what the studio can make and the steps that add the rest, for commercial work unless it names the other. */
+  setup: (use: StudioUse) => getJson<StudioSetupView>(use === "commercial" ? "/api/studio/account/setup" : `/api/studio/account/setup?${new URLSearchParams({ use })}`),
+  /** Skips a provider in setup, or brings it back. The answer is setup read again for the same use. */
+  setupSkip: (csrfToken: string, provider: string, skipped: boolean, use: StudioUse) =>
+    postJson<StudioSetupView>(use === "commercial" ? "/api/studio/account/setup/skip" : `/api/studio/account/setup/skip?${new URLSearchParams({ use })}`, { provider, skipped }, csrfToken),
   provider: (provider: string) => getJson<StudioProviderPageView>(`/api/studio/account/providers/${encodeURIComponent(provider)}?${zone()}`),
   model: (provider: string, model: string) =>
     getJson<StudioModelPageView>(`/api/studio/account/providers/${encodeURIComponent(provider)}/models/${encodeURIComponent(model)}?${zone()}`),

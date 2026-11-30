@@ -387,15 +387,22 @@ async function renderPrices(context: RouteContext, signedIn: SessionView, focus:
   if (focus !== null) document.querySelector<HTMLElement>(focus)?.focus();
 }
 
-/** Set up your studio. The page reads setup again in place after each act made on it. */
-async function renderSetup(context: RouteContext, signedIn: SessionView): Promise<void> {
+/**
+ * Set up your studio, for the use its `use` query names, as Providers links to it. The page reads setup again in place
+ * after each act made on it, for the same use; its use switch reads it again for the other.
+ */
+async function renderSetup(context: RouteContext, signedIn: SessionView, focus: string | null = null): Promise<void> {
   const styled = capabilitiesSheet();
-  const view = await accountView(signedIn, () => providersApi.setup());
+  const use = useOf(context.query);
+  const view = await accountView(signedIn, () => providersApi.setup(use));
   if (view === null || context.signal.aborted) return;
   const [{ setupScreen }] = await Promise.all([setupScreens(), styled]);
   if (context.signal.aborted) return;
   drawChrome({ place: "setup" });
-  show("setup", "Set up your studio", [setupScreen(view, signedIn)]);
+  show("setup", "Set up your studio", [setupScreen(view, signedIn, use, (next) => {
+    rereadWith(context, "/account/setup", new URLSearchParams(next === "commercial" ? {} : { use: next }), (again, nextFocus) => renderSetup(again, signedIn, nextFocus), `#setup-use-${next}`);
+  })], { keepScroll: focus !== null });
+  if (focus !== null) document.querySelector<HTMLElement>(focus)?.focus();
 }
 
 /**

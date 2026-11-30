@@ -1,12 +1,14 @@
 import type { StudioProviderPageView } from "../../../../packages/pipeline/src/hosted/studio/provider-pages.ts";
+import type { StudioCapabilityState } from "../../../../packages/pipeline/src/hosted/studio/provider-coverage.ts";
 import type { StudioSetupView } from "../../../../packages/pipeline/src/hosted/studio/provider-setup.ts";
+import type { StudioUse } from "../../../../packages/pipeline/src/hosted/studio/provider-use.ts";
 import { api, type SessionView } from "../api.ts";
 import { type Child, h, replaceChildren } from "../dom.ts";
 import { externalGlyph, kindGlyph, stateMark } from "../icons.ts";
 import { providersApi } from "../providers-api.ts";
 import { keyTestRefusal, passkeyRefusal } from "../refusals.ts";
 import { signWithPasskey } from "../webauthn.ts";
-import { coverageMark } from "./capabilities.ts";
+import { coverageList, useSwitch } from "./capabilities.ts";
 
 type SetupStep = StudioSetupView["steps"][number];
 
@@ -20,10 +22,11 @@ interface SavedKey {
  * Set up your studio (provider capabilities section 5): what the studio can make, then the fewest providers that add what
  * it cannot, the one that adds most first, then Spending limits, then Done. A step saves its provider's key with the
  * passkey, as the provider's own page does; a key just saved stays in its step so it can be tested; any step can be skipped
- * and brought back. The page reads setup again after each act, so the steps are the server's. It loads with its lazy chunk.
- * Every sentence is the server's; the client holds the head's words, the headings and the buttons' words.
+ * and brought back. The page is read for the use Providers was read for, and reads setup again for that use after each
+ * act, so the steps are the server's; its use switch reads it again for the other. It loads with its lazy chunk. Every
+ * sentence is the server's; the client holds the head's words, the headings and the buttons' words.
  */
-export function setupScreen(first: StudioSetupView, session: SessionView): HTMLElement {
+export function setupScreen(first: StudioSetupView, session: SessionView, use: StudioUse, onUse: (use: StudioUse) => void): HTMLElement {
   const root = h("div", { class: "account stack setup" });
   let view = first;
   let saved: SavedKey | null = null;
@@ -45,22 +48,22 @@ export function setupScreen(first: StudioSetupView, session: SessionView): HTMLE
         { class: "screen-head glass-rail stacked" },
         h("h1", { tabindex: "-1" }, "Set up your studio"),
         h("p", { class: "lead" }, "The fewest providers that add what this studio cannot make yet, the one that adds most first. Skip any step and come back to it."),
-        h("p", { class: "cov-headline" }, view.coverage.headline),
-        h("p", { class: "meta" }, view.headline),
+        // What the studio can make, beside the switch that changes it, as on Providers.
+        h(
+          "div",
+          { class: "cap-title-row" },
+          h("div", { class: "cap-heading" }, h("p", { class: "cov-headline" }, view.coverage.headline), h("p", { class: "meta" }, view.headline)),
+          useSwitch("setup-use", use, onUse),
+        ),
       ),
       h(
         "section",
         { class: "setup-coverage glass-pane", "aria-labelledby": "cov-title" },
         h("h2", { id: "cov-title" }, "What this studio can make"),
-        h("ul", { class: "coverage" }, view.coverage.kinds.map((kind) => h(
-          "li",
-          { class: "cov", "data-kind": kind.id },
-          coverageMark(kind),
-          h("span", { class: "cov-cap" }, kindGlyph(kind.id), kind.label),
-          h("span", { class: "cov-word" }, kind.reason),
-        ))),
+        // What it can make comes first, then what setup can add, then what it cannot make yet: each reason once.
+        coverageList([...view.coverage.kinds.filter((kind) => kind.ready), ...view.coverage.kinds.filter((kind) => !kind.ready && kind.fixable), ...view.coverage.kinds.filter((kind) => !kind.ready && !kind.fixable)]),
       ),
-      view.skippedLine === null ? null : h("p", { class: "glass-pane skipped-line" }, h("span", null, view.skippedLine), bringBack()),
+      skippedPane(),
       current < steps.length ? null : statusLine(),
       h(
         "ol",
@@ -94,8 +97,10 @@ export function setupScreen(first: StudioSetupView, session: SessionView): HTMLE
       "li",
       { class: `setup-step glass-pane${isCurrent ? " is-current" : ""}`, "aria-current": isCurrent ? "step" : undefined, "data-provider": step.provider },
       head(index, total, step.name),
-      h("p", null, h("strong", null, "Adds: "), step.adds),
-      h("ul", { class: "add-chips" }, step.covers.map((cover) => h("li", { class: `s-${cover.state}`, "data-kind": cover.id, title: cover.reference }, stateMark(cover.state), kindGlyph(cover.id), cover.label))),
+      // GAP (server, review finding 13): a step's cover carries its state but no words for it, so these chips cannot say
+      // their state to a screen reader yet. The server's setup view needs `covers[].text`, the provider's own cell words
+      // for that kind (the matrix cell's `short` for the cover's state); `said` then prints it beside the mark.
+      addsRow(step, (cover) => ({ state: cover.state, said: null })),
       isCurrent ? currentProviderStep(step) : open(index),
     );
   }
@@ -120,7 +125,7 @@ export function setupScreen(first: StudioSetupView, session: SessionView): HTMLE
   function currentProviderStep(step: SetupStep): Child[] {
     const [form, hint] = keyForm(step, true);
     const skip = h("button", { type: "button", "data-action": "skip", "data-provider": step.provider, "aria-describedby": `step-skip-${step.provider}` }, "Skip for now");
-    skip.addEventListener("click", () => void act(() => providersApi.setupSkip(session.csrfToken, step.provider, true)));
+    skip.addEventListener("click", () => void act(() => providersApi.setupSkip(session.csrfToken, step.provider, true, use)));
     const signUp = step.signUp;
     // The keys page sits on the sign-up line, as the provider's two ways in: an account to make, and the page its keys are on.
     const keys = step.keysPage === null ? null : h("a", { class: "keys-link", href: step.keysPage.href, target: "_blank", rel: "noopener" }, step.keysPage.text);
@@ -161,18 +166,23 @@ export function setupScreen(first: StudioSetupView, session: SessionView): HTMLE
       "li",
       { class: `setup-step glass-pane is-done${isCurrent ? " is-current" : ""}`, "aria-current": isCurrent ? "step" : undefined, "data-provider": step.provider },
       head(0, total, step.name),
-      h("p", null, h("strong", null, "Adds: "), step.adds),
-      h("ul", { class: "add-chips" }, step.covers.map((cover) => {
-        const state = kinds.get(cover.id)?.state ?? cover.state;
-        return h("li", { class: `s-${state}`, "data-kind": cover.id, title: cover.reference }, stateMark(state), kindGlyph(cover.id), cover.label);
-      })),
+      // Marked as the studio now reads each kind, with the server's reason for that reading as the words a reader hears.
+      addsRow(step, (cover) => {
+        const kind = kinds.get(cover.id);
+        return kind === undefined ? { state: cover.state, said: null } : { state: kind.ready || kind.state === "ready" ? "ready" : kind.state, said: kind.reason };
+      }),
       h("p", { class: "key-state" }, done.key.stampStatus === null || done.key.stamp === null ? null : h("span", { class: "stamp", "data-status": done.key.stampStatus }, done.key.stamp)),
       h("p", { class: "meta" }, done.key.line),
       isCurrent ? [...keyForm(step, false), statusLine(), h("div", { class: "step-actions" }, test, next)] : null,
     );
   }
 
+  /**
+   * Spending limits: the server's line, then each making cap that still keeps work from starting, by the job it caps, and
+   * the server's link to set them. With none missing, the link opens Spending limits.
+   */
   function limitsStep(index: number, total: number, isCurrent: boolean): HTMLElement {
+    const limits = view.limits;
     const next = h("button", { type: "button", class: "lit", "data-action": "next" }, "Next");
     next.addEventListener("click", () => {
       current = index + 1;
@@ -183,8 +193,9 @@ export function setupScreen(first: StudioSetupView, session: SessionView): HTMLE
       { class: `setup-step glass-pane${isCurrent ? " is-current" : ""}`, "aria-current": isCurrent ? "step" : undefined, "data-step": "limits" },
       head(index, total, "Spending limits"),
       h("p", null, view.limitsLine),
+      limits === null ? null : h("ul", { class: "cap-classes" }, limits.classes.map((item) => h("li", { "data-class": item.operationClass }, item.label))),
       isCurrent
-        ? h("div", { class: "step-actions" }, h("a", { class: view.limits === null ? "button" : "button lit", href: "/account/limits" }, "Open Spending limits"), next)
+        ? h("div", { class: "step-actions" }, limits === null ? h("a", { class: "button", href: "/account/limits" }, "Open Spending limits") : h("a", { class: "button lit", href: limits.path }, limits.text), next)
         : open(index),
     );
   }
@@ -196,8 +207,27 @@ export function setupScreen(first: StudioSetupView, session: SessionView): HTMLE
       h("p", { class: "step-count meta" }, `Step ${total} of ${total}`),
       h("h2", { id: "done-title", tabindex: "-1" }, "Done"),
       isCurrent
-        ? [h("p", null, view.coverage.headline), h("p", { class: "cap-actions" }, h("a", { class: "button lit", href: "/studio" }, "Go to your productions"), h("a", { class: "button quiet", href: "/account/providers" }, "See every provider"))]
+        ? [h("p", null, view.coverage.headline), h("p", { class: "cap-actions" }, h("a", { class: "button lit", href: "/studio" }, "Go to your productions"), h("a", { class: "button quiet", href: use === "commercial" ? "/account/providers" : `/account/providers?${new URLSearchParams({ use })}` }, "See every provider"))]
         : null,
+    );
+  }
+
+  /**
+   * The providers the owner skipped, with Bring them back, and each kind of work no step can add while they stay skipped,
+   * with the server's reason, so the steps below are not read as covering it.
+   */
+  function skippedPane(): HTMLElement | null {
+    if (view.skippedLine === null && view.uncovered.length === 0) return null;
+    const kinds = new Map(view.coverage.kinds.map((kind) => [kind.id, kind]));
+    const uncovered = view.uncovered.flatMap((item) => {
+      const kind = kinds.get(item.id);
+      return kind === undefined ? [] : [{ ...kind, reason: item.reason, path: null, linkText: null }];
+    });
+    return h(
+      "div",
+      { class: "glass-pane skipped" },
+      view.skippedLine === null ? null : h("p", { class: "skipped-line" }, h("span", null, view.skippedLine), bringBack()),
+      uncovered.length === 0 ? null : coverageList(uncovered),
     );
   }
 
@@ -206,7 +236,7 @@ export function setupScreen(first: StudioSetupView, session: SessionView): HTMLE
     const button = h("button", { type: "button", class: "quiet", "data-action": "resume" }, "Bring them back");
     button.addEventListener("click", () => void act(async () => {
       let next = view;
-      for (const skipped of view.skipped) next = await providersApi.setupSkip(session.csrfToken, skipped.provider, false);
+      for (const skipped of view.skipped) next = await providersApi.setupSkip(session.csrfToken, skipped.provider, false, use);
       return next;
     }));
     return button;
@@ -238,7 +268,7 @@ export function setupScreen(first: StudioSetupView, session: SessionView): HTMLE
       const prepared = await api.keySaveOptions(session.csrfToken, step.provider, keyDigest);
       const response = await signWithPasskey(prepared.webAuthnChallenge);
       await api.keySave(session.csrfToken, step.provider, key, prepared.stepId, response);
-      const [next, page] = await Promise.all([providersApi.setup(), providersApi.provider(step.provider)]);
+      const [next, page] = await Promise.all([providersApi.setup(use), providersApi.provider(step.provider)]);
       view = next;
       saved = { step, key: page.key };
       current = 0;
@@ -256,7 +286,7 @@ export function setupScreen(first: StudioSetupView, session: SessionView): HTMLE
     button.disabled = true;
     try {
       await providersApi.keyTest(session.csrfToken, step.provider);
-      const [next, page] = await Promise.all([providersApi.setup(), providersApi.provider(step.provider)]);
+      const [next, page] = await Promise.all([providersApi.setup(use), providersApi.provider(step.provider)]);
       view = next;
       saved = { step, key: page.key };
       status = "";
@@ -269,6 +299,31 @@ export function setupScreen(first: StudioSetupView, session: SessionView): HTMLE
 
   draw(null);
   return root;
+}
+
+/**
+ * What a step adds: the word, then a chip for each kind of work with its mark, its name and, for a screen reader, the
+ * server's words for the mark when the view gives them, as the matrix pairs each mark with its words. The chips are the
+ * list a reader hears, so the server's sentence naming the same kinds is not read a second time.
+ */
+function addsRow(step: SetupStep, chipOf: (cover: SetupStep["covers"][number]) => { readonly state: StudioCapabilityState; readonly said: string | null }): HTMLElement {
+  const label = `adds-${step.provider}`;
+  return h(
+    "div",
+    { class: "adds" },
+    h("p", { id: label }, h("strong", null, "Adds:")),
+    h("ul", { class: "add-chips", "aria-labelledby": label }, step.covers.map((cover) => {
+      const { state, said } = chipOf(cover);
+      return h(
+        "li",
+        { class: `s-${state}`, "data-kind": cover.id, "data-state": state, title: cover.reference },
+        stateMark(state),
+        kindGlyph(cover.id),
+        cover.label,
+        said === null ? null : h("span", { class: "visually-hidden" }, `: ${said}`),
+      );
+    })),
+  );
 }
 
 /** The lowercase hex sha256 of the key's UTF-8 bytes. The server binds the save step to this digest (L81). */

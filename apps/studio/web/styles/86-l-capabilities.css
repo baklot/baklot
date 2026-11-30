@@ -19,6 +19,8 @@
 .cell-mark[data-state="needs_key"] .patch { fill: var(--waiting); }
 .cell-mark[data-state="out_of_credit"] .patch { fill: var(--stale); }
 .cell-mark[data-state="non_commercial_only"] { color: var(--ink); }
+/* "Does not offer this" fills most of the table, so its short line steps back for the states that say something. */
+.cell-mark[data-state="not_offered"] { color: rgb(238 234 227 / 0.5); }
 .legend-box[open] .chev, .listed-box[open] .chev, .more-unmatched[open] > summary .chev { transform: rotate(90deg); }
 
 /* ---- Commercial or not: one segment, each half a radio that is its own target and edge ------------------------------ */
@@ -33,19 +35,30 @@
 .seg input:checked + span { color: var(--ink-on-lit); background: var(--xenon); }
 .seg input:focus-visible { outline: 2px solid var(--focus); outline-offset: 3px; }
 
+/* ---- The answer each page gives first ----------------------------------------------------------------------------- */
+/* How many kinds of work the studio can make, and the pick on Prices: the largest line in its pane, set in the h2 size.
+   The pane's own heading above it names the question in the lead size, so the eye lands on the answer. */
+.cov-head, .answer-line, .setup .cov-headline { font-size: var(--size-h2); font-weight: 700; line-height: 1.3; letter-spacing: -0.01em; color: var(--ink); text-wrap: pretty; }
+#cap-title, .price-answer h2 { font-size: var(--size-lead); font-weight: 650; letter-spacing: 0; color: var(--ink-2); }
+
 /* ---- What each provider can make --------------------------------------------------------------------------------- */
 .capabilities { padding: 20px 24px 18px; }
 .cap-intro { display: grid; gap: 8px; }
-.cap-title-row { display: flex; flex-wrap: wrap; align-items: flex-end; justify-content: space-between; gap: 12px 24px; }
-.cov-head { font-size: var(--size-lead); font-weight: 650; color: var(--ink); }
-.cov-group { margin-top: 10px; }
-.cov-group h3 { font-size: var(--size-body); font-weight: 700; color: var(--ink-2); }
-.cov-list { list-style: none; margin: 4px 0 0; padding: 0; display: grid; gap: 4px; }
-.cov-list li { display: block; line-height: 1.45; padding-left: 24px; text-indent: -24px; overflow-wrap: anywhere; }
-.cov-list li .ico { vertical-align: -3px; margin-right: 8px; }
-.cov-list li strong { margin-right: 4px; }
-.cov-list a { display: inline-flex; align-items: center; min-height: 44px; margin: -12px 0; text-indent: 0; }
-.cap-actions { display: flex; flex-wrap: wrap; gap: 10px 12px; margin-top: 8px; }
+.cap-title-row { display: flex; flex-wrap: wrap; align-items: flex-end; justify-content: space-between; gap: 14px 24px; }
+.cap-heading { display: grid; gap: 4px; min-width: 0; }
+/* The two lists sit side by side when there is room for both: what setup can fix, and what the studio cannot make yet. */
+.cap-summary { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 440px), 1fr)); align-items: start; gap: 0 40px; }
+.cov-group { margin-top: 14px; }
+.cov-group h3 { margin-bottom: 4px; font-size: var(--size-body); font-weight: 700; color: var(--ink-2); }
+/* A coverage entry: its mark, the kinds that share one reason, then the reason once. */
+.cov-list { list-style: none; margin: 0; padding: 0; }
+.cov-entry { display: grid; grid-template-columns: 16px minmax(0, 1fr); column-gap: 12px; align-items: start; padding: 10px 0 11px; border-top: 1px solid var(--hair); }
+.cov-entry > .cell-mark { margin-top: 3px; }
+.cov-kinds { list-style: none; margin: 0; padding: 0; display: flex; flex-wrap: wrap; gap: 2px 18px; font-weight: 650; line-height: 1.45; color: var(--ink); }
+.cov-kinds li { display: inline-flex; align-items: center; gap: 7px; }
+.cov-reason { margin-top: 3px; font-size: var(--size-meta); line-height: 1.45; color: var(--ink-2); overflow-wrap: anywhere; }
+.cov-reason a { display: inline-flex; align-items: center; min-height: 44px; margin: -12px 0; }
+.cap-actions { display: flex; flex-wrap: wrap; gap: 10px 12px; margin-top: 12px; }
 
 /* The table: providers down, kinds of work across under their categories. */
 .cap-wrap { margin-top: 18px; }
@@ -66,11 +79,13 @@
 .cap-table tbody tr { border-bottom: 1px solid var(--hair); }
 .cap-table tbody tr:last-child { border-bottom: 0; }
 .cap-table tbody :is(th, td) { padding: 6px 4px; vertical-align: middle; }
-.cap-table tbody th.col-name { padding-left: 0; font-size: 15px; font-weight: 700; }
+/* A row's name sits on the Provider heading's edge; a header cell in the body would otherwise centre it. */
+.cap-table tbody th.col-name { padding-left: 0; text-align: left; font-size: 15px; font-weight: 700; }
 .cap-table tbody th.col-name a { display: inline-flex; align-items: center; min-height: 44px; min-width: 44px; }
 .cap-table tbody tr.is-listed th.col-name a { font-weight: 600; color: var(--ink-2); }
-.cap-table .col-key .stamp { font-size: var(--size-small); white-space: normal; align-items: flex-start; }
-.cap-table .col-key .stamp::before { margin-top: 1px; }
+/* The stamp is a block in its cell, so the cell centres it on the row as it centres the name and the marks. */
+.cap-table td.col-key { padding-left: 0; }
+.cap-table .col-key .stamp { display: flex; width: fit-content; font-size: var(--size-small); white-space: normal; }
 .cap-table .no-key-word { font-size: var(--size-small); margin: 0; }
 .cap-table td.cell { position: relative; padding-left: 2px; padding-right: 2px; text-align: center; }
 .cap-table tbody tr:hover, .cap-table tbody tr:focus-within { background: rgb(255 255 255 / 0.035); }
@@ -88,13 +103,13 @@
 .cap-card h3 a { display: inline-flex; align-items: center; min-height: 44px; min-width: 44px; }
 .cap-card .stamp { font-size: var(--size-small); }
 .card-caps { list-style: none; margin: 8px 0 0; padding: 0; display: grid; gap: 2px; }
-/* A row is the mark, then the kind and its state on one line; when both do not fit, the state moves under the kind as a
-   whole, so a kind's name never wraps beside its state. */
-.card-caps li { display: grid; grid-template-columns: 16px minmax(0, 1fr); align-items: start; column-gap: 10px; min-height: 36px; padding: 6px 0; }
+/* A row is the mark, then the kind, with its state on the line under the kind's name: every row reads the same way, and a
+   state never shares a line with a name it could run into. */
+.card-caps li { display: grid; grid-template-columns: 16px minmax(0, 1fr); align-items: start; column-gap: 10px; padding: 7px 0; }
 .card-caps li > .cell-mark { margin-top: 3px; }
-.card-line { display: flex; flex-wrap: wrap; align-items: baseline; justify-content: space-between; gap: 2px 12px; min-width: 0; }
-.card-cap { display: inline-flex; align-items: center; gap: 8px; font-weight: 600; white-space: nowrap; }
-.card-state { flex: 0 1 auto; min-width: 0; margin-left: auto; font-size: var(--size-small); line-height: 1.4; color: var(--ink-2); text-align: right; }
+.card-line { display: grid; gap: 1px; min-width: 0; }
+.card-cap { display: inline-flex; align-items: center; gap: 8px; font-weight: 600; line-height: 1.45; }
+.card-state { padding-left: 24px; font-size: var(--size-small); line-height: 1.4; color: var(--ink-2); overflow-wrap: anywhere; }
 .card-none { margin-top: 6px; font-size: var(--size-small); }
 
 /* What the marks mean. */
@@ -114,10 +129,11 @@
 .ref-label { font-weight: 650; }
 .ref-value::first-letter { text-transform: uppercase; }
 .price-answer { padding: 18px 24px; }
-.price-answer h2 { margin-bottom: 8px; }
+.price-answer h2 { margin-bottom: 6px; }
 .price-answer > p + p, .price-answer > .chain { margin-top: 8px; }
-.answer-line { display: flex; align-items: baseline; gap: 10px; font-size: var(--size-lead); font-weight: 650; line-height: 1.45; }
-.answer-line .cell-mark { align-self: center; }
+/* The pick's mark sits on its first line, however many lines the sentence takes. */
+.answer-line { display: flex; align-items: flex-start; gap: 12px; }
+.answer-line .cell-mark { margin-top: calc((1.3em - 16px) / 2); }
 .chain h3 { font-size: var(--size-body); font-weight: 700; color: var(--ink-2); }
 .chain-list { margin: 6px 0 0; padding-left: 22px; display: grid; gap: 2px; }
 .price-group { padding: 20px 24px 18px; }
@@ -129,27 +145,32 @@
 .price-table th:nth-child(4) { width: 22%; }
 .price-table :is(td, th) { overflow-wrap: anywhere; }
 .price-table th a { display: inline-flex; align-items: flex-start; min-height: 44px; min-width: 44px; }
-/* A source and its day are one link: the line is the target, as wide as its words and 44 px tall. */
-.price-table a.cite { display: flex; align-items: flex-start; width: fit-content; max-width: 100%; min-width: 44px; min-height: 44px; }
+/* A source and its day are one link: the line is the target, as wide as its words and 44 px tall. Its padding makes the
+   height and its negative margins give the padding back, so the words sit where they would and the cell keeps its rhythm. */
+.price-table a.cite { display: flex; align-items: flex-start; box-sizing: border-box; width: fit-content; max-width: 100%; min-width: 44px; min-height: 44px; padding-block: 11px; margin: -9px 0 -11px; }
 .price-table .num { display: block; font-variant-numeric: tabular-nums; font-weight: 650; }
 .price-table .row-note { display: block; margin-top: 2px; font-size: var(--size-meta); font-weight: 450; color: var(--ink-2); }
 .price-table tr.is-pick :is(th, td) { background: rgb(127 203 132 / 0.07); }
 .price-table tr.is-pick th:first-child { box-shadow: inset 3px 0 0 var(--passed); }
 .picked-word { display: inline-flex; gap: 8px; font-weight: 700; color: var(--ink); }
 .picked-word .cell-mark { margin-top: 3px; }
+/* Where each offer stands: the ones the studio would use read first; an exclusion steps back, a hold sits under its mark. */
+.price-table tr:is([data-standing="fallback"], [data-standing="eligible"]) td:last-child { font-weight: 650; }
+.price-table tr[data-standing="excluded"] td:last-child { color: var(--ink-2); }
+.price-table .hold-note { display: flex; align-items: flex-start; gap: 8px; margin-top: 6px; }
+.price-table .hold-note .cell-mark { margin-top: 2px; }
 .more-unmatched { margin-top: 6px; }
 .more-unmatched > summary { padding: 6px 0; }
 
 /* ---- Set up your studio ------------------------------------------------------------------------------------------ */
-.setup .cov-headline { margin-top: 8px; }
-.setup .screen-head > .meta { margin-top: 4px; }
+.setup .screen-head > .cap-title-row { margin-top: 14px; }
+.setup .cap-heading > .meta { margin: 0; }
 .setup-coverage { padding: 18px 24px; }
-.coverage { list-style: none; margin: 10px 0 0; padding: 0; display: grid; grid-template-columns: repeat(auto-fit, minmax(250px, 1fr)); gap: 2px 24px; }
-.coverage li { display: grid; grid-template-columns: 16px minmax(0, 1fr); grid-template-areas: "mark cap" ". word"; align-items: center; align-content: start; column-gap: 10px; padding: 8px 0; border-bottom: 1px solid var(--hair); }
-.coverage .cell-mark { grid-area: mark; }
-.cov-cap { grid-area: cap; display: inline-flex; align-items: center; gap: 8px; font-weight: 650; }
-.cov-word { grid-area: word; font-size: var(--size-small); color: var(--ink-2); overflow-wrap: anywhere; }
-.skipped-line { display: flex; flex-wrap: wrap; align-items: center; gap: 8px 12px; padding: 12px 24px; }
+.setup-coverage .cov-list { margin-top: 10px; }
+/* The skipped providers with Bring them back, then the kinds no step can add while they stay skipped. */
+.skipped { padding: 12px 24px; }
+.skipped-line { display: flex; flex-wrap: wrap; align-items: center; gap: 8px 12px; }
+.skipped .cov-list { margin-top: 8px; }
 .setup > .status-line { padding: 0 4px; }
 .setup-steps { list-style: none; margin: 0; padding: 0; display: grid; gap: 16px; }
 .setup-step { padding: 18px 24px 20px; }
@@ -159,8 +180,15 @@
 .setup-step h2 { font-size: var(--size-h2); }
 .step-count { margin: 0; }
 .step-actions { display: flex; flex-wrap: wrap; gap: 12px; }
-.add-chips { list-style: none; margin: 4px 0 0; padding: 0; display: flex; flex-wrap: wrap; gap: 8px; }
-.add-chips li { display: inline-flex; align-items: center; gap: 6px; min-height: 32px; padding: 4px 10px 4px 8px; border-radius: var(--r-patch); background: rgb(0 0 0 / 0.28); box-shadow: inset 0 0 0 1px var(--hair); font-size: var(--size-small); font-weight: 600; }
+/* What a step adds: the word, then its chips wrapping beside it. */
+.adds { display: grid; grid-template-columns: auto minmax(0, 1fr); align-items: baseline; column-gap: 10px; }
+.add-chips, .cap-classes { list-style: none; margin: 0; padding: 0; display: flex; flex-wrap: wrap; gap: 8px; }
+.add-chips li, .cap-classes li { display: inline-flex; align-items: center; gap: 6px; min-height: 32px; padding: 4px 10px 4px 8px; border-radius: var(--r-patch); background: rgb(0 0 0 / 0.28); box-shadow: inset 0 0 0 1px var(--hair); font-size: var(--size-small); font-weight: 600; }
+.cap-classes li { padding-left: 10px; }
+/* Until it is the open step, Done is the end of the list, not a pane waiting to be filled: its count and name on one line. */
+.setup-step[data-step="done"]:not(.is-current) { display: flex; flex-wrap: wrap; align-items: baseline; gap: 4px 14px; padding-top: 14px; padding-bottom: 14px; }
+.setup-step[data-step="done"]:not(.is-current) > * + * { margin-top: 0; }
+.setup-step[data-step="done"]:not(.is-current) h2 { font-size: var(--size-h3); }
 .setup-step .sign-up { display: flex; flex-wrap: wrap; align-items: center; gap: 8px 12px; }
 .setup-step .disclosure { max-width: 46ch; font-size: var(--size-meta); line-height: 1.5; color: var(--ink-2); }
 .setup-step .keys-link { display: inline-flex; align-items: center; min-height: 44px; }
@@ -183,18 +211,19 @@
 @media (max-width: 760px) {
   .capabilities, .price-controls, .price-answer, .price-group, .setup-coverage, .setup-step { padding-left: 18px; padding-right: 18px; }
   .price-controls { grid-template-columns: minmax(0, 1fr); }
-  .answer-line { font-size: var(--size-body); }
-  .cov-head { font-size: var(--size-body); }
+  .cov-head, .answer-line, .setup .cov-headline { font-size: var(--size-h3); }
+  #cap-title, .price-answer h2 { font-size: var(--size-body); }
 }
-/* A phone reads each offer as its own block: the column's name beside each fact. */
+/* A phone reads each offer as its own block: each fact under the column's name, so neither has to wrap beside the other. */
 @media (max-width: 640px) {
+  .price-group h2 .id { display: block; margin-top: 2px; }
   .price-table thead { position: absolute; width: 1px; height: 1px; overflow: hidden; clip: rect(0 0 0 0); white-space: nowrap; }
   .price-table, .price-table tbody, .price-table tr, .price-table th, .price-table td { display: block; }
-  .price-table tr { padding: 10px 0; border-bottom: 1px solid var(--hair); }
+  .price-table tr { padding: 8px 0 12px; border-bottom: 1px solid var(--hair); }
   .price-table tbody tr:last-child { border-bottom: 0; }
   .price-table :is(th, td) { padding: 4px 12px; border-bottom: 0; }
   .price-table tr > :nth-child(n) { width: auto; }
-  .price-table td[data-label] { display: grid; grid-template-columns: 7rem minmax(0, 1fr); gap: 12px; }
+  .price-table td[data-label] { display: grid; grid-template-columns: minmax(0, 1fr); gap: 1px; padding-top: 6px; }
   .price-table td[data-label]::before { content: attr(data-label); font-size: var(--size-small); font-weight: 650; color: var(--ink-2); }
   .price-table tr.is-pick th:first-child { box-shadow: none; }
   .price-table tr.is-pick { box-shadow: inset 3px 0 0 var(--passed); }

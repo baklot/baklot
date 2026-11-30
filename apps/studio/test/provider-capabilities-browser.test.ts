@@ -191,9 +191,27 @@ describe("the provider capability pages on the local stack", () => {
     const commercial = await view<ProvidersPage>("/api/studio/account/providers");
     expect(await matrixFirst()).toBe(true);
     expect(await page.textContent("main .cov-head")).toBe(commercial.coverage.headline);
-    // The page groups the kinds setup can fix before the kinds the studio cannot make yet, each group in the server's order.
+    // The page groups the kinds setup can fix before the kinds the studio cannot make yet, each group in the server's order,
+    // and says each of the server's reasons once, beside every kind it gives that reason for.
     const missing = commercial.coverage.kinds.filter((kind) => !kind.ready);
-    expect(await page.locator("main .cov-list li").allTextContents()).toEqual([...missing.filter((kind) => kind.fixable), ...missing.filter((kind) => !kind.fixable)].map((kind) => `${kind.label}: ${kind.reason}`));
+    const groups = await page.$$eval("main .cap-summary .cov-group", (items) => items.map((group) => Array.from(group.querySelectorAll(".cov-entry"), (entry) => ({
+      kinds: (entry.getAttribute("data-kinds") ?? "").split(" "),
+      labels: Array.from(entry.querySelectorAll(".cov-kinds li"), (kind) => kind.textContent ?? ""),
+      reason: entry.querySelector(".cov-reason")?.textContent ?? "",
+    }))));
+    // Each group holds its kinds once; an entry keeps the server's order of its kinds, and entries the order of their first.
+    const place = (id: string) => missing.findIndex((kind) => kind.id === id);
+    const inOrder = (ids: readonly string[]) => [...ids].sort((a, b) => place(a) - place(b));
+    expect(groups.map((entries) => inOrder(entries.flatMap((entry) => entry.kinds)))).toEqual([missing.filter((kind) => kind.fixable), missing.filter((kind) => !kind.fixable)].filter((kinds) => kinds.length > 0).map((kinds) => kinds.map((kind) => kind.id)));
+    for (const entries of groups) {
+      expect(new Set(entries.map((entry) => entry.reason)).size).toBe(entries.length);
+      expect(entries.map((entry) => place(entry.kinds[0]!))).toEqual(inOrder(entries.map((entry) => entry.kinds[0]!)).map(place));
+      for (const entry of entries) {
+        expect(entry.kinds).toEqual(inOrder(entry.kinds));
+        const kinds = entry.kinds.map((id) => missing.find((kind) => kind.id === id)!);
+        expect({ labels: entry.labels, reasons: [...new Set(kinds.map((kind) => kind.reason))] }).toEqual({ labels: kinds.map((kind) => kind.label), reasons: [entry.reason] });
+      }
+    }
     expect(await page.locator("main .cap-table tbody tr").count()).toBe(commercial.matrix.rows.length);
     expect(await page.locator("main .cap-table thead .cap-head").allTextContents()).toEqual(commercial.matrix.columns.map((column) => column.label));
     const said = await page.locator("main .cap-table td.cell .visually-hidden").allTextContents();
@@ -251,6 +269,17 @@ describe("the provider capability pages on the local stack", () => {
     expect(sounds(commercial.matrix)).toBe("non_commercial_only");
     expect(await page.getAttribute('main .cap-table tr[data-cap-provider="elevenLabs"] td[data-kind="sound-effects"]', "data-state")).toBe(sounds(nonCommercial.matrix));
     expect(await page.getAttribute('main section.category a[data-action="compare-prices"]', "href")).toBe(`/account/prices?kind=${firstKind}&use=non_commercial`);
+    // Set up, from the section's link, is read for the same use: its switch says so, and its steps are that use's steps,
+    // which for non-commercial work add sound effects to ElevenLabs's step.
+    expect(await page.getAttribute('main .cap-actions a[href^="/account/setup"]', "href")).toBe("/account/setup?use=non_commercial");
+    await page.click('main .cap-actions a[href^="/account/setup"]');
+    await ready("setup");
+    const nonCommercialSetup = await view<StudioSetupView>("/api/studio/account/setup?use=non_commercial");
+    expect(nonCommercialSetup.steps.flatMap((step) => step.covers.map((cover) => cover.id))).toContain("sound-effects");
+    expect(await page.evaluate(() => (document.querySelector("#setup-use-non_commercial") as HTMLInputElement | null)?.checked)).toBe(true);
+    expect(await page.locator("main .setup-step .add-chips li").evaluateAll((chips) => chips.map((chip) => chip.getAttribute("data-kind")))).toEqual(nonCommercialSetup.steps.flatMap((step) => step.covers.map((cover) => cover.id)));
+    await page.goBack();
+    await ready("providers");
     await shoot("providers-nc-fresh", async () => {
       await page.goto(`${stack.origin}/account/providers?use=non_commercial`, { waitUntil: "load" });
       await ready("providers");
@@ -304,6 +333,9 @@ describe("the provider capability pages on the local stack", () => {
     expect((await saved).status()).toBe(200);
     await page.waitForSelector('main .setup-step.is-done[data-provider="gemini"] .stamp');
     expect(await page.textContent("#setup-status")).toBe("Gemini key saved.");
+    // Each kind the saved step adds says how the studio now reads it, in words a screen reader reads beside the mark.
+    const savedSetup = await view<StudioSetupView>("/api/studio/account/setup");
+    expect(await page.locator("main .setup-step.is-done .add-chips li").allTextContents()).toEqual(first.covers.map((cover) => `${cover.label}: ${savedSetup.coverage.kinds.find((kind) => kind.id === cover.id)!.reason}`));
     expect(await page.locator('main .setup-step.is-done [data-action="test-key"]').count()).toBe(1);
     await shootHere("setup-saved-fresh");
     // The saved step lives in the page; a new read shows the steps the server lists now.
@@ -314,11 +346,17 @@ describe("the provider capability pages on the local stack", () => {
     const after = await view<StudioSetupView>("/api/studio/account/setup");
     const next = after.steps[0]!;
     expect(after.steps.map((step) => step.provider)).not.toContain("gemini");
+    // The limits step names each making cap the server says is still missing.
+    expect(await page.locator('main .setup-step[data-step="limits"] .cap-classes li').allTextContents()).toEqual((after.limits?.classes ?? []).map((item) => item.label));
     await page.click(`main .setup-step.is-current [data-action="skip"][data-provider="${next.provider}"]`);
     const skipped = await view<StudioSetupView>("/api/studio/account/setup");
     await page.waitForFunction((line) => document.querySelector("main .skipped-line span")?.textContent === line, skipped.skippedLine);
     expect(skipped.steps.map((step) => step.provider)).not.toContain(next.provider);
     expect(await page.locator(`main .setup-step[data-provider="${next.provider}"]`).count()).toBe(0);
+    // A kind only the skipped provider could add is named with the server's reason, beside the steps that remain.
+    const uncovered = await page.locator("main .skipped .cov-entry").evaluateAll((entries) => entries.map((entry) => ({ kinds: (entry.getAttribute("data-kinds") ?? "").split(" "), reason: entry.querySelector(".cov-reason")?.textContent ?? null })));
+    expect(uncovered.flatMap((entry) => entry.kinds)).toEqual(skipped.uncovered.map((item) => item.id));
+    for (const entry of uncovered) expect(entry.reason).toBe(skipped.uncovered.find((item) => item.id === entry.kinds[0])!.reason);
     await page.click('main .skipped-line [data-action="resume"]');
     await page.waitForSelector("main .skipped-line", { state: "detached" });
     expect(await page.locator(`main .setup-step[data-provider="${next.provider}"]`).count()).toBe(1);
