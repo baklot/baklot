@@ -315,7 +315,7 @@ for (const stage of ["cut", "sound-edit"] as const) {
       const db: StateDatabase = {
         get: w.db.get.bind(w.db), listActions: w.db.listActions.bind(w.db),
         transaction: async <T>(body: (tx: StateTransaction) => Promise<T>) => {
-          if (armed && body.toString().includes("assertCandidateFence") && body.toString().includes("assertStudioConsentFence")) {
+          if (armed && body.toString().includes("assertCandidateFence") && body.toString().includes("withStudioConsentClearance")) {
             armed = false; await w.withdraw();
           }
           return w.db.transaction(body);
