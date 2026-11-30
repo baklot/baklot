@@ -946,7 +946,7 @@ const roundGuards = [
   guard(roundsFile, "assertRoundSnapshot", "assertStudioConsentFence"),
 ];
 decisionReview(`${PIPELINE}/stage-calls.ts`, "recordCall", "Accepted stage calls check the decision subject inside their committing transaction.", [
-  { ...guard(`${PIPELINE}/stage-calls.ts`, "recordCall", "assertStudioConsentFence"), insideCall: "transaction" },
+  { ...guard(`${PIPELINE}/stage-calls.ts`, "recordCall", "withStudioConsentClearance"), insideCall: "transaction" },
 ]);
 decisionReview(`${PIPELINE}/editorial/candidate-acceptance.ts`, "recordAcceptedEditorialCalls", "The editorial driver fences accepted revisions before writing the resulting stage call.", [
   { ...guard(`${PIPELINE}/editorial/candidate-acceptance.ts`, "recordAcceptedEditorialCalls", "withStudioConsentClearance"), insideCall: "transaction" },
@@ -957,7 +957,8 @@ decisionReview(candidatesFile, "completeAgentCandidate", "Candidate completion c
   guard(candidatesFile, "assertAgentCompletion", "assertAgentWorkFenceInTransaction"), ...agentGuards,
 ]);
 decisionReview(candidatesFile, "acceptStudioAgentCandidate", "Candidate promotion checks the promoted subject before it writes any acceptance.", [
-  { ...guard(candidatesFile, "acceptStudioAgentCandidate", "assertStudioConsentFence"), insideCall: "transaction" },
+  { ...guard(candidatesFile, "acceptStudioAgentCandidate", "withStudioConsentClearance"), insideCall: "transaction" },
+  { ...guard(candidatesFile, "acceptStudioAgentCandidate", "writeStudioDecision"), insideCall: "withStudioConsentClearance" },
 ]);
 decisionReview(candidatesFile, "prepareStudioAgentCandidateAccept", "Passkey promotion checks the candidate subject in the decision's write preparation.", [
   guard(candidatesFile, "prepareStudioAgentCandidateAccept", "assertStudioConsentFence"),
