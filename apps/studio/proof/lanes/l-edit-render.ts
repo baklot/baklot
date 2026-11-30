@@ -63,7 +63,7 @@ function cutPlan(staged: readonly Staged[]): StudioProgramPlan {
 /** Waits for the in-process job to leave its queued and running states. */
 async function awaitSettled(read: () => Promise<StudioEditorialRender | null>): Promise<StudioEditorialRender> {
   const deadline = Date.now() + RENDER_TIMEOUT_MS;
-  for (;;) {
+  for (; ;) {
     const record = await read();
     requireThat(record !== null, "the render record is missing");
     if (record.state === "finished" || record.state === "failed") return record;
@@ -90,7 +90,7 @@ export async function run(stack: LaneStack): Promise<readonly string[]> {
       const current = await readStudioArtifact(local.deps.db, { ...address, artifactId: take.artifactId });
       const written = await writeStudioArtifact(local.deps.db, {
         ...address, artifactId: take.artifactId, type: "take", baseRevision: current?.pointer.revision ?? null, content: null,
-        digest: stored.digest, author: { kind: "person", accountId }, origin: "human_edit", summary: take.artifactId,
+        digest: stored.digest, author: { kind: "person", accountId }, origin: "human_edit", summary: take.artifactId, lineage: { from: "human_input" },
       }, { clock: () => local.deps.clock.now() });
       staged.push({ artifactId: take.artifactId, revision: written.revision, digest: stored.digest, bytes: stored.bytes });
     }

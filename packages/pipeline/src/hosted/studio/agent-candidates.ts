@@ -484,8 +484,7 @@ async function assertRevisionNotesResolvedIn(reader: StudioReader, address: Stud
 
 /** What a candidate's document declares it was made from: the recordings and transcripts its agent was sent, the recordings and transcripts its content or inputs name, and its inputs. A document with none declares that it holds no recording content. */
 async function candidateLineage(rt: StudioRuntime, address: StudioAddress, state: CandidateViewState, write: CandidateWrite): Promise<StudioArtifactLineage> {
-  const recorded = (ref: ArtifactRef) => /^(recording|transcript)\//.test(ref.artifactId);
-  const refs: ArtifactRef[] = [...(write.inputs ?? []), ...state.sent.refs.filter(recorded), ...(await studioContentLineage(rt.db, address, write.type, write.content))];
+  const refs: ArtifactRef[] = [...(write.inputs ?? []), ...state.sent.refs.filter((ref) => /^(recording|transcript)\//.test(ref.artifactId)), ...(await studioContentLineage(rt.db, address, write.type, write.content))];
   return refs.length > 0 ? { from: "sources", refs } : { from: "no_recording_content" };
 }
 

@@ -183,7 +183,7 @@ export async function run(_stack: LaneStack): Promise<readonly string[]> {
       requireThat(inputs.ok, `${artifactId} has no input digest: ${inputs.ok ? "" : inputs.reasons.join("; ")}`);
       await writeStudioArtifact(db, {
         ...ADDRESS, artifactId, type, baseRevision: null, content: null, digest, summary: `${artifactId} for the l-g lane`, inputDigest: inputs.digest,
-        author: { kind: "system", component: "studio.render" }, origin: "generation",
+        author: { kind: "system", component: "studio.render" }, origin: "generation", lineage: { from: "no_recording_content" },
         operationId: `operation-${studioDigest({ lane: name, artifactId }).slice(7)}`,
         generator: { provider: "fal", model: "fal-ai/flux/dev", parametersDigest: studioDigest({ lane: name, parameters: artifactId }), promptDigest: studioDigest({ lane: name, prompt: artifactId }), catalogRevision: loadProviderCatalog().revision },
       }, { clock });
@@ -243,7 +243,7 @@ export async function run(_stack: LaneStack): Promise<readonly string[]> {
     const route: ClassRoutingRecord = { schemaVersion: 1, scope: { kind: "class", operationClass: "gate-instrument" }, rules: { permitted: [JUDGE_MODEL], mode: "cheapest_eligible", fallback: false, estimates: false } };
     await writeStudioArtifact(db, {
       ...ADDRESS, artifactId: routingArtifactId(route.scope), type: "routing", baseRevision: null, content: route as unknown as Json,
-      author: { kind: "person", accountId: F3_OWNER_ID }, origin: "human_edit", summary: "gate-instrument routing for the l-g lane's fixture judge",
+      author: { kind: "person", accountId: F3_OWNER_ID }, origin: "human_edit", summary: "gate-instrument routing for the l-g lane's fixture judge", lineage: { from: "human_input" },
     }, { clock });
     const armed = armedWithFakeJudge(STUDIO_GATE_RELEASE);
     await db.transaction(async (tx) => { tx.set(armed.path, armed.call); for (const item of armed.writes) tx.set(item.path, item.value); });
