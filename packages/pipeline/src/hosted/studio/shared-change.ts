@@ -254,9 +254,8 @@ export interface StudioSharedPreview {
 function proposedLineage(proposal: SharedProposal, write: SharedProposal["writes"][number], content: Json | null): StudioArtifactLineage {
  const shareOfProduction = proposal.maker.kind === "system" && write.layer.kind !== "production";
  const base: ArtifactRef[] = shareOfProduction || write.baseRevision === null || write.baseDigest === null ? [] : [{ artifactId: write.artifactId, revision: write.baseRevision, digest: write.baseDigest }];
- const moved: ArtifactRef[] = shareOfProduction
-  ? proposal.writes.flatMap((item): ArtifactRef[] => item.layer.kind === "production" && item.artifactId === write.artifactId && item.type === write.type && item.baseRevision !== null && item.baseDigest !== null ? [{ artifactId: item.artifactId, revision: item.baseRevision, digest: item.baseDigest }] : [])
-  : [];
+ const copySource = shareOfProduction ? proposal.writes.find((item) => item.layer.kind === "production") : undefined;
+ const moved: ArtifactRef[] = copySource !== undefined && copySource.baseRevision !== null && copySource.baseDigest !== null ? [{ artifactId: copySource.artifactId, revision: copySource.baseRevision, digest: copySource.baseDigest }] : [];
  const refs = [...base, ...moved, ...(content === null ? [] : studioRecordingRefsIn(content))];
  if (refs.length > 0) return { from: "sources", refs };
  return write.baseRevision === null && proposal.maker.kind === "person" && write.layer.kind !== "production" ? { from: "human_input" } : { from: "no_recording_content" };

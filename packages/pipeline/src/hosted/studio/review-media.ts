@@ -17,7 +17,7 @@ import type { StudioPerson, StudioRuntime } from "./contract.ts";
 import type { StudioAddress } from "./controller-core.ts";
 import { prepareStudioActJournal } from "./act-journal-store.ts";
 import { captureStudioAudioConsent, studioAudioReviewConsent, studioAudioReviewSourceScope, type StudioAudioConsentScope, type StudioAudioConsentSnapshot } from "./audio/consent.ts";
-import { assertStudioConsentFence, prepareStudioConsentFence, StudioConsentFenceMoved, StudioConsentHeld, type StudioConsentFence } from "./audio/consent-fence.ts";
+import { assertStudioConsentFence, prepareStudioConsentFence, StudioConsentFenceMoved, StudioConsentHeld, withStudioConsentClearance, writeStudioDecision, type StudioConsentFence } from "./audio/consent-fence.ts";
 import { readStudioCommission } from "./commission-store.ts";
 import { assertStudioWorkActive, readStudioWorkFence } from "./resume-hold.ts";
 import { armStudioSendPermit } from "./send-permit.ts";
@@ -1357,19 +1357,18 @@ async function commitReviewOutputs(rt: StudioReviewJobRuntime, address: StudioAd
     const committed: PagedReviewCommit = { format: "studio-review-commit-v2", outputs: outputRef, files };
     await renewal;
     assertActive();
-    return await rt.db.transaction(async (tx) => {
+    return await rt.db.transaction((tx) => withStudioConsentClearance(tx, address, new Date(clock(rt)).toISOString(), consent, async (clearance) => {
       const { held: stillHeld } = await readClaim(tx, rt, address, record.id, claim);
       const raw = await tx.get<unknown>(claimPath(address, record.id));
       const current = checkedClaim(raw);
       if (!stillHeld || !held || !current || current.generation !== claim.generation || current.committed !== undefined ||
         current.reclaimed?.generation === claim.generation) return null;
-      await assertStudioConsentFence(tx, address, new Date(clock(rt)).toISOString(), consent);
       await verifyPublishedJsonValue(tx, scope, files);
       await verifyPublishedJsonValue(tx, scope, outputRef);
       if (outputs.items) await verifyPublishedJsonValue(tx, scope, outputs.items);
-      tx.set(claimPath(address, record.id), { ...(raw as Record<string, unknown>), committed });
+      writeStudioDecision(tx, address, clearance, () => tx.set(claimPath(address, record.id), { ...(raw as Record<string, unknown>), committed }));
       return committed;
-    });
+    }));
   } finally {
     clearInterval(timer);
     await renewal;
@@ -1428,7 +1427,7 @@ async function finishCommittedReview(rt: StudioReviewJobRuntime, address: Studio
       }
       continue;
     }
-    const stillHeld = await rt.db.transaction(async (tx) => {
+    const stillHeld = await rt.db.transaction((tx) => withStudioConsentClearance(tx, address, new Date(clock(rt)).toISOString(), consent, async (clearance) => {
       const [rawClaim, rawProof, rawState, currentFence] = await Promise.all([
         tx.get<unknown>(claimPath(address, record.id)), tx.get<unknown>(path),
         tx.get<unknown>(statePath(address, record.id)), readStudioWorkFence(tx, address),
@@ -1437,7 +1436,6 @@ async function finishCommittedReview(rt: StudioReviewJobRuntime, address: Studio
       if (currentFence.state !== "active" || currentFence.epoch !== holder.epoch ||
         state.state !== "running" || state.runner !== holder.runner || state.attempt !== holder.attempt) return false;
       if (!current || current.generation !== generation || !current.committed || canonicalStateJson(current.committed) !== canonicalStateJson(committed)) throw new StateConflict("review commit moved");
-      await consentGuard(tx);
       if (loaded.prepared && paged) await verifyPreparedJsonValues(tx, reviewScope(address), loaded.prepared, { outputs: committed.outputs, files: committed.files, ...(loaded.outputs.items ? { items: loaded.outputs.items } : {}) });
       const prior = existing?.digests[file.digest];
       if (prior) {
@@ -1447,9 +1445,11 @@ async function finishCommittedReview(rt: StudioReviewJobRuntime, address: Studio
       const digests = { ...existing?.digests, [file.digest]: made };
       const next = paged ? { format: "studio-review-promotion-v2", recordId: record.id, generation, files: committed.files.digest, chunk, digests }
         : { format: "studio-review-promotion-v1", recordId: record.id, generation, digests };
-      if (existing === null) tx.create(path, next); else tx.set(path, next);
+      writeStudioDecision(tx, address, clearance, () => {
+        if (existing === null) tx.create(path, next); else tx.set(path, next);
+      });
       return true;
-    });
+    }));
     if (!stillHeld) return "lost";
   }
   const proofSnapshots = await Promise.all(Array.from({ length: chunkCount }, (_, index) => rt.db.get<unknown>(pathFor(index))));
@@ -2162,11 +2162,13 @@ export async function reclaimStudioReviewStaging(rt: StudioReviewReclaimRuntime,
 export async function studioPlayerMade(rt: StudioReviewRuntime, address: StudioAddress, input: StudioPlayerMadeInput): Promise<{ readonly kind: "player"; readonly madeBy: StudioMadeBy; readonly player: StudioPlayerSource; readonly blocks: readonly [] }> {
   if (input.versions.length < 1 || input.versions.length > 5 || new Set(input.versions).size !== input.versions.length) throw new StudioReviewMediaRefused("invalid_source", "A player needs one to five distinct versions");
   const consentSnapshot = await captureStudioAudioConsent(rt.db, address);
-  const held = () => ({ kind: "player" as const, madeBy: input.madeBy, player: {
-    stageId: input.stageId, title: input.title, focus: input.focus, emphasize: input.emphasize ?? [], shotDetails: input.shotDetails ?? false,
-    range: input.range ?? null, current: input.versions[input.versions.length - 1]!, timelines: [], pins: [], state: "failed" as const,
-    line: "The recording cannot be played because consent is unavailable.", records: [],
-  }, blocks: [] as [] });
+  const held = () => ({
+    kind: "player" as const, madeBy: input.madeBy, player: {
+      stageId: input.stageId, title: input.title, focus: input.focus, emphasize: input.emphasize ?? [], shotDetails: input.shotDetails ?? false,
+      range: input.range ?? null, current: input.versions[input.versions.length - 1]!, timelines: [], pins: [], state: "failed" as const,
+      line: "The recording cannot be played because consent is unavailable.", records: [],
+    }, blocks: [] as []
+  });
   const reads = await Promise.all(input.versions.map((version) => studioReviewMediaFor(rt.db, address, input.stageId, version)));
   const scopes = await Promise.all(reads.map(async (read) => {
     if (read === null || consentSnapshot.medium !== "audio") return null;
