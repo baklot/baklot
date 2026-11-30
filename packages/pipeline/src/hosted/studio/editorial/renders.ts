@@ -149,7 +149,9 @@ type ConsentGuard = (reader: Pick<StateTransaction, "get">) => Promise<void>;
 
 /** Capture the render's source lineage for the transaction that publishes or settles it. */
 async function consentGuard(rt: StudioEditorialRenderRuntime, address: StudioAddress, record: StudioEditorialRender, plan: StudioProgramPlan | null, now: () => number): Promise<ConsentGuard> {
-  const scope = { refs: record.inputs, digests: plan?.inputs.map((input) => input.digest) ?? [] };
+  // A render lists the takes it reads beside its documents. A candidate render names documents that are not revisions yet, so only the takes are walked: the
+  // documents' own lineage is the same takes.
+  const scope = { refs: record.inputs.filter((input) => input.artifactId.startsWith("recording/") || input.artifactId.startsWith("transcript/")), digests: plan?.inputs.map((input) => input.digest) ?? [] };
   const fence = await prepareStudioConsentFence(rt, address, scope);
   return async (reader) => {
     try { await assertStudioConsentFence(reader, address, iso(now()), fence); }

@@ -399,7 +399,13 @@ export async function assembleAgentContext(rt: StudioRuntime, address: StudioAdd
     pendingSchemas.push(...schemaReferences(schema));
     add("schema-reference", path, schema, emptyLineage);
   }
-  for (const base of visibleBases) {
+  for (const base of bases) {
+    if (!visibleBases.includes(base)) {
+      const pointer = work.bases.find((ref) => ref.artifactId === base.artifactId);
+      if (!pointer) fail(`withheld base ${base.artifactId} has no revision`);
+      add("base", base.artifactId, { artifactId: pointer.artifactId, revision: pointer.revision, digest: pointer.digest, withheld: true }, digestLineage(base.digest));
+      continue;
+    }
     const refs = [...visibleWorkBases.filter((ref) => ref.artifactId === base.artifactId),
       ...(scope.medium === "audio" ? await studioContentLineage(rt.db, address, base.type, base.content) : [])];
     add("base", base.artifactId, { revision: base.revision, content: materialValue(base.content) }, { refs, digests: [], digest: base.digest });
@@ -425,7 +431,10 @@ export async function assembleAgentContext(rt: StudioRuntime, address: StudioAdd
     const input = definition(inputId);
     const binding = await stageBindingFrom(rt.db, address, source, input, scope);
     if (!studioAgentInputAccepted(input, binding, await readStageCalls(rt.db, address, inputId), view)) {
-      if (required.has(inputId)) fail(`required input stage ${inputId} is not accepted`);
+      if (required.has(inputId)) {
+        if (scope.medium === "audio") return { kind: "held", reason: "binding_unavailable", detail: STUDIO_AGENT_REVIEW_NOT_READY };
+        fail(`required input stage ${inputId} is not accepted`);
+      }
       continue;
     }
     if (input.artifacts.primary !== null) {

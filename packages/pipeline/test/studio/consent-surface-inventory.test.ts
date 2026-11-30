@@ -807,3 +807,756 @@ describe("recording consent surface inventory", () => {
     expect(inventoryProblems(routesOf("route.ts", fixed).map((route) => route.key), review, () => fixed)).toEqual([]);
   });
 });
+
+// These inventories are deliberately separate from the existing route and stage reviews. A review in one family
+// cannot accidentally authorize a newly added surface in another.
+const PIPELINE = "packages/pipeline/src/hosted/studio";
+const SERVER = "apps/studio/server";
+const FENCE = `${PIPELINE}/audio/consent-fence.ts`;
+type Catalog = readonly { readonly file: string; readonly sf: ts.SourceFile }[];
+
+function studioSources(read: Source): Catalog {
+  const files: string[] = [];
+  const walk = (directory: string): void => {
+    for (const entry of readdirSync(join(ROOT, directory), { withFileTypes: true })) {
+      const path = posix.join(directory, entry.name);
+      if (entry.isDirectory()) walk(path);
+      else if (entry.name.endsWith(".ts") && !entry.name.endsWith(".test.ts") && !entry.name.endsWith(".d.ts")) files.push(path);
+    }
+  };
+  walk(PIPELINE);
+  walk(SERVER);
+  return files.sort().map((file) => ({ file, sf: parse(file, read(file)) }));
+}
+
+function enclosingFunction(node: ts.Node): string {
+  for (let parent = node.parent; parent; parent = parent.parent) {
+    if ((ts.isFunctionDeclaration(parent) || ts.isMethodDeclaration(parent)) && parent.name) return nodeName(parent.name) ?? parent.name.getText();
+  }
+  return "<module>";
+}
+
+function codeCalls(catalog: Catalog, names: readonly string[]): { readonly file: string; readonly sf: ts.SourceFile; readonly node: ts.CallExpression; readonly fn: string; readonly name: string }[] {
+  const found: { file: string; sf: ts.SourceFile; node: ts.CallExpression; fn: string; name: string }[] = [];
+  for (const { file, sf } of catalog) {
+    const aliases = new Map<string, string>();
+    for (const statement of sf.statements) {
+      if (!ts.isImportDeclaration(statement) || statement.importClause?.isTypeOnly) continue;
+      const bindings = statement.importClause?.namedBindings;
+      if (!bindings || !ts.isNamedImports(bindings)) continue;
+      for (const item of bindings.elements) if (!item.isTypeOnly) aliases.set(item.name.text, item.propertyName?.text ?? item.name.text);
+    }
+    visit(sf, (node) => {
+      if (!ts.isCallExpression(node) || !ts.isIdentifier(node.expression)) return;
+      const name = aliases.get(node.expression.text) ?? node.expression.text;
+      if (names.includes(name)) found.push({ file, sf, node, fn: enclosingFunction(node), name });
+    });
+  }
+  return found;
+}
+
+function uniqueKeys(keys: readonly string[]): string[] {
+  return [...new Set(keys)].sort();
+}
+
+// All graph edges matter for artifact derivation, not just the "binds" edges used for decision inputs.
+function recordingTypes(types: Readonly<Record<string, Pick<StudioArtifactTypeNode, "inputs">>>): string[] {
+  const reachable = new Set(["recording", "transcript"]);
+  let changed = true;
+  while (changed) {
+    changed = false;
+    for (const [type, node] of Object.entries(types)) {
+      if (!reachable.has(type) && node.inputs.some((input) =>
+        (input.requiredForMedium === undefined || input.requiredForMedium.includes("audio"))
+        && reachable.has(parseStudioSelector(input.selector).type))) {
+        reachable.add(type);
+        changed = true;
+      }
+    }
+  }
+  reachable.delete("recording");
+  return [...reachable].sort();
+}
+
+async function lineageProblems(types: readonly string[], entries: Readonly<Record<string, StudioLineageSource | undefined>>, read: Source): Promise<string[]> {
+  const classified: Record<string, Review> = {};
+  for (const [type, entry] of Object.entries(entries)) {
+    if (!entry) continue;
+    classified[`type ${type}`] = { why: entry.from === "none" ? entry.why : `Recording lineage is supplied by the ${entry.from} classification.` };
+  }
+  const problems = inventoryProblems(types.map((type) => `type ${type}`), classified, read);
+  const take = { artifactId: "recording/R01/1", revision: 1, digest: `sha256:${"a".repeat(64)}` };
+  const fixtures: Readonly<Record<string, unknown>> = {
+    "recording-set": { schemaVersion: 1, items: [{ recordingId: "R01", file: take }] },
+    transcript: { schemaVersion: 1, recordingId: "R01", recording: take, words: [], text: "" },
+    timeline: { schemaVersion: 1, fps: 24, items: [{ kind: "passage", passageId: "R01", digest: take.digest, durationInFrames: 24 }], transitions: [] },
+    "sound-edit": { schemaVersion: 2, placements: { first: { kind: "voice", artifact: take, anchor: { shotId: "R01", offsetFrames: 0 }, sourceInFrame: 0, durationInFrames: 24, volume: 1, duckTo: 0.5, fadeInFrames: 0, fadeOutFrames: 0 } }, intentionalSilences: [], duckRampFrames: 1 },
+  };
+  const reader = { async get<T>(): Promise<T | null> { return { entries: { [take.artifactId]: take } } as T; } };
+  for (const [type, entry] of Object.entries(entries)) {
+    if (!entry) continue;
+    if (entry.from === "content") {
+      if (!Object.hasOwn(fixtures, type)) {
+        problems.push(`type ${type}: no content fixture naming a take`);
+        continue;
+      }
+      const refs = await studioContentLineage(reader, { accountId: "account", productionId: "production" }, type as ArtifactType, fixtures[type]);
+      if (!refs.some((ref) => ref.artifactId === take.artifactId && ref.revision === take.revision && ref.digest === take.digest)) {
+        problems.push(`type ${type}: content lineage omitted its take`);
+      }
+    } else if (entry.from === "producer") {
+      if (entry.producers.length === 0) problems.push(`type ${type}: producer list is empty`);
+      for (const producer of entry.producers) {
+        const [file, fn, extra] = producer.split("#");
+        try {
+          if (!file || !fn || extra !== undefined) throw new Error("expected file#function");
+          const sf = parse(file, read(file));
+          const body = namedScope(sf, fn);
+          let hasInputs = false;
+          visit(body, (node) => {
+            if (ts.isPropertyAssignment(node) && nodeName(node.name) === "inputs") {
+              const value = unwrap(node.initializer);
+              if (!ts.isArrayLiteralExpression(value) || value.elements.length > 0) hasInputs = true;
+            }
+          });
+          if (!hasInputs) problems.push(`type ${type}: producer ${producer} does not set nonempty inputs`);
+        } catch (error) {
+          problems.push(`type ${type}: producer ${producer}: ${error instanceof Error ? error.message : String(error)}`);
+        }
+      }
+    }
+  }
+  return problems.sort();
+}
+
+interface PathReview extends Review { readonly kind: "decision" | "record" }
+const pathReviews: Record<string, PathReview> = {};
+function paths(kind: PathReview["kind"], names: string, why: string): void {
+  for (const name of names.split(" ")) {
+    if (pathReviews[`path ${name}`]) throw new Error(`duplicate path review ${name}`);
+    pathReviews[`path ${name}`] = { kind, why };
+  }
+}
+paths("decision", "studioStageCallPath studioStageCallsHeadPath agentCandidatePath studioReviewDecisionPath studioReviewChallengePath studioReviewConsumedPath studioProposalDecisionPath",
+  "This path holds a candidate or a human decision, so its writers need individual consent review.");
+paths("record", "accountPath agentCandidateHeadPath agentExecutorPath agentReadHeadPath agentReadPath agentWorkIndexPath agentWorkOpenPath agentWorkPath assertEarlierEngineObjectPath codePath editorialRenderIndexPath editorialRenderPath finishingStatusPath identityPath importReportPath importedIndexPath importedRecordPath importedStageHeadPath isEditablePath legacyStudioScopesPath ownerActChallengePath ownerActConsumedPath ownerActPath passkeyCredentialPath passkeySummaryPath providerCredentialPath providerKeySavedPath providerKeyTestPath providerProbePath sessionPath studioActJournalPath studioAnimaticEvidencePath studioAnimaticWorkPath studioArchivedPath studioArtifactIndexPath studioArtifactPointerPath studioArtifactRevisionPath studioAssetFeePath studioAssetGenerationRequestPath studioAssetGenerationSlotPath studioAssetMakePath studioAssetPath studioAudioPlanProvenancePath studioBoardIndexPath studioBoardPermitsPath studioCallBudgetPath studioChangeAnswerPath studioChangeSendIndexPath studioChangeSendPath studioChangeSendReadinessPath studioCheckLatestReadPath studioCommissionPath studioEditorialMakeConfirmationPath studioEscalationAppliedPath studioEscalationClaimPath studioEscalationConsentPath studioHeadPath studioIndexPath studioInvitationIndexPath studioInvitationPath studioInvitationWithdrawalPath studioInviteeIndexPath studioLayerArtifactIndexPath studioLayerArtifactPointerPath studioLayerArtifactRevisionPath studioLibraryFilePath studioLibraryRightsPath studioListeningAcceptancePath studioLiveHeadPath studioLoopAnswerPath studioMediaFactsPath studioMemberIndexPath studioModelUsageEvidencePath studioOpenWorkMemberPath studioPolicyPath studioPresencePath studioPriceFencePath studioProjectsPath studioProofKeyPath studioProposalPath studioProviderFailurePath studioQuoteEvidencePath studioRendererWaitPath studioResumeActPath studioResumeBalancePath studioResumeHoldPath studioReviewHeadPath studioReviewRefusalHeadPath studioReviewRefusalPath studioReviewSourceFencePath studioReviewSourcePath studioReviewVersionPath studioReviewVersionStatePath studioReviewWorkIndexPath studioReviewWorkStatePath studioRightsHistoryPath studioRightsIndexPath studioRightsPath studioSendPermitsPath studioSharedAssetIndexPath studioSharedFreezePath studioStageNoteAnswerPath studioStageNotePath studioStageNoteWithdrawalPath studioStageNotesHeadPath studioStudyRequestPath studioTechniqueRunPath studioTitlePath studioTranscriptionJobsPath tokenPath",
+  "This path names a record or index rather than the decision accepting a recorded production.");
+
+function exportedPathBuilders(catalog: Catalog): string[] {
+  const found: string[] = [];
+  for (const { sf } of catalog) visit(sf, (node) => {
+    if (ts.isFunctionDeclaration(node) && node.name?.text.endsWith("Path")
+      && node.modifiers?.some((modifier) => modifier.kind === ts.SyntaxKind.ExportKeyword)) found.push(`path ${node.name.text}`);
+  });
+  return found.sort();
+}
+
+const pathImportAliases = new WeakMap<ts.SourceFile, Map<string, string>>();
+function pathUses(expression: ts.Expression, names: ReadonlySet<string>, sf: ts.SourceFile): boolean {
+  let aliases = pathImportAliases.get(sf);
+  if (!aliases) {
+    aliases = new Map();
+    for (const statement of sf.statements) {
+      if (!ts.isImportDeclaration(statement) || statement.importClause?.isTypeOnly) continue;
+      const bindings = statement.importClause?.namedBindings;
+      if (!bindings || !ts.isNamedImports(bindings)) continue;
+      for (const item of bindings.elements) if (!item.isTypeOnly) aliases.set(item.name.text, item.propertyName?.text ?? item.name.text);
+    }
+    pathImportAliases.set(sf, aliases);
+  }
+  let found = false;
+  const scan = (root: ts.Node): void => visit(root, (node) => {
+    if (ts.isCallExpression(node) && ts.isIdentifier(node.expression) && names.has(aliases!.get(node.expression.text) ?? node.expression.text)) found = true;
+  });
+  scan(expression);
+  if (!found && ts.isIdentifier(expression)) {
+    // Challenge and consumed paths are commonly assigned before the transaction.
+    const name = expression.text;
+    let scope: ts.Node = expression;
+    while (scope.parent && !ts.isFunctionDeclaration(scope) && !ts.isMethodDeclaration(scope)) scope = scope.parent;
+    const declarations: ts.VariableDeclaration[] = [];
+    visit(scope, (node) => {
+      if (ts.isVariableDeclaration(node) && ts.isIdentifier(node.name) && node.name.text === name && node.initializer) declarations.push(node);
+    });
+    if (declarations.length === 1) scan(declarations[0]!.initializer!);
+  }
+  return found;
+}
+
+function decisionWriters(catalog: Catalog, classifications: Readonly<Record<string, PathReview>>): string[] {
+  const names = new Set(Object.entries(classifications).filter(([, review]) => review.kind === "decision").map(([key]) => key.slice(5)));
+  const found: string[] = [];
+  for (const { file, sf } of catalog) visit(sf, (node) => {
+    let writer = false;
+    if (ts.isCallExpression(node)) {
+      if (ts.isIdentifier(node.expression) && node.expression.text === "commitStudioTransition") writer = true;
+      else if (ts.isPropertyAccessExpression(node.expression) && ["create", "set"].includes(node.expression.name.text) && node.arguments[0]) {
+        writer = pathUses(node.arguments[0], names, sf);
+      }
+    } else if (ts.isObjectLiteralExpression(node)) {
+      const path = propertyValue(node, "path");
+      writer = path !== null && property(node, "value") !== undefined && pathUses(path, names, sf);
+    }
+    if (writer) found.push(`decision ${file}#${enclosingFunction(node)}`);
+  });
+  return uniqueKeys(found);
+}
+
+const decisionReviews: Record<string, Review> = {};
+const decisionReview = (file: string, fn: string, why: string, guards?: readonly Guard[]): void =>
+  reviewed([`decision ${file}#${fn}`], why, guards, decisionReviews);
+const candidatesFile = `${PIPELINE}/agent-candidates.ts`;
+const roundsFile = `${PIPELINE}/rounds.ts`;
+const reviewFile = `${PIPELINE}/review.ts`;
+const lockFile = `${PIPELINE}/lock.ts`;
+const roundGuards = [
+  guard(roundsFile, "prepareStudioRoundCall", "assertRoundSnapshot"),
+  guard(roundsFile, "recordStudioRoundCall", "assertRoundSnapshot"),
+  guard(roundsFile, "assertRoundSnapshot", "assertStudioConsentFence"),
+];
+decisionReview(`${PIPELINE}/stage-calls.ts`, "recordCall", "Accepted stage calls check the decision subject inside their committing transaction.", [
+  { ...guard(`${PIPELINE}/stage-calls.ts`, "recordCall", "assertStudioConsentFence"), insideCall: "transaction" },
+]);
+decisionReview(`${PIPELINE}/editorial/candidate-acceptance.ts`, "recordAcceptedEditorialCalls", "The editorial driver fences accepted revisions before writing the resulting stage call.", [
+  { ...guard(`${PIPELINE}/editorial/candidate-acceptance.ts`, "recordAcceptedEditorialCalls", "assertStudioConsentFence"), insideCall: "transaction" },
+]);
+decisionReview(candidatesFile, "completeAgentCandidate", "Candidate completion is a result of the sent material and rechecks the work fence.", [
+  { ...guard(candidatesFile, "completeAgentCandidate", "assertAgentCompletion"), insideCall: "transaction" },
+  guard(candidatesFile, "assertAgentCompletion", "assertAgentWorkFenceInTransaction"), ...agentGuards,
+]);
+decisionReview(candidatesFile, "acceptStudioAgentCandidate", "Candidate promotion checks the promoted subject before it writes any acceptance.", [
+  { ...guard(candidatesFile, "acceptStudioAgentCandidate", "assertStudioConsentFence"), insideCall: "transaction" },
+]);
+decisionReview(candidatesFile, "prepareStudioAgentCandidateAccept", "Passkey promotion checks the candidate subject in the decision's write preparation.", [
+  guard(candidatesFile, "prepareStudioAgentCandidateAccept", "assertStudioConsentFence"),
+]);
+decisionReview(candidatesFile, "prepareStudioAgentCandidateSendBack", "A passkey rejection sends a candidate back without accepting any recorded material.");
+decisionReview(candidatesFile, "sendBackStudioAgentCandidate", "A send-back records notes and starts revision without accepting recorded material.");
+decisionReview(`${PIPELINE}/agent-work.ts`, "advanceAgentWorkOnce", "The work advance checks a challenge's existence and does not accept recorded material.");
+decisionReview(`${PIPELINE}/agent-work.ts`, "acceptedEditorialReadOrigin", "The candidate path is a key in a local provenance map, not a database write.");
+decisionReview(reviewFile, "prepareStudioDecision", "Round challenges are prepared through a transaction guarded by the round consent snapshot.", roundGuards);
+decisionReview(reviewFile, "recordStudioDecision", "Passkey decision and consumption writes use the round's transaction wrapper and candidate preparation.", [
+  guard(reviewFile, "recordStudioDecision", "options.prepareWrites"), ...roundGuards,
+  guard(candidatesFile, "prepareStudioAgentCandidateAccept", "assertStudioConsentFence"),
+]);
+decisionReview(`${PIPELINE}/change.ts`, "acceptStudioProposal", "In audio a proposal changes the script, not a recording-derived artifact.");
+decisionReview(`${PIPELINE}/change.ts`, "rejectStudioProposal", "Rejecting a change proposal accepts no recording-derived material.");
+decisionReview(`${PIPELINE}/generation.ts`, "finish", "Generation finishes picture or synthetic provider work, and provider inputs prohibit recording lineage.", providerGuards);
+decisionReview(lockFile, "commitLock", "Intent lock and unit resolve do not accept recordings; produce supplies its consent guard to this transition.", [
+  guard(lockFile, "commitLock", "commitStudioTransition"),
+  guard(lockFile, "lockStudioProduce", "recordingConsentFence"),
+  guard(lockFile, "lockStudioProduce", "consentFence"),
+  guard(lockFile, "lockStudioProduce", "commitLock"),
+  guard(lockFile, "recordingConsentFence", "assertStudioConsentFence"),
+]);
+
+function lockGuardProblems(read: Source): string[] {
+  const sf = parse(lockFile, read(lockFile));
+  const scope = namedScope(sf, "lockStudioProduce");
+  const commits = calls(scope, "commitLock");
+  const arg = commits[0]?.arguments[8];
+  if (commits.length !== 1 || !arg || !ts.isIdentifier(arg) || arg.text !== "guard") {
+    return [`decision ${lockFile}#commitLock: produce must pass guard to commitLock`];
+  }
+  return [];
+}
+
+interface CallSite { readonly key: string; readonly file: string; readonly sf: ts.SourceFile; readonly node: ts.CallExpression; readonly fn: string; readonly name: string }
+function sendSites(catalog: Catalog): CallSite[] {
+  const counts = new Map<string, number>();
+  return codeCalls(catalog, ["callStudioModel", "armStudioSendPermit"]).map((site) => {
+    const base = `send ${site.file}#${site.fn} ${site.name}`;
+    const ordinal = (counts.get(base) ?? 0) + 1;
+    counts.set(base, ordinal);
+    return { ...site, key: ordinal === 1 ? base : `${base}#${ordinal}` };
+  });
+}
+
+function sendGuardProblems(sites: readonly CallSite[]): string[] {
+  const problems: string[] = [];
+  for (const site of sites) {
+    const argument = site.node.arguments[site.name === "callStudioModel" ? 5 : 2];
+    const options = argument && unwrap(argument);
+    const required = site.name === "callStudioModel" ? "callerGuard" : "guard";
+    const value = options && ts.isObjectLiteralExpression(options) ? propertyValue(options, required) : null;
+    if (!value || value.kind === ts.SyntaxKind.NullKeyword || (ts.isIdentifier(value) && value.text === "undefined")) {
+      problems.push(`${site.key}: missing ${required}`);
+    } else if (site.name === "callStudioModel" && site.file === HOSTED) {
+      if (calls(value, "assertAgentWorkFenceInTransaction").length === 0) problems.push(`${site.key}: callerGuard must call assertAgentWorkFenceInTransaction`);
+    } else if (site.name === "callStudioModel" && site.file === `${SERVER}/measure-port.ts`) {
+      if (!ts.isIdentifier(value) || value.text !== "verify" || calls(variable(site.sf, "verify"), "assertConsent").length === 0) {
+        problems.push(`${site.key}: callerGuard must check the subject file consent`);
+      }
+    }
+  }
+  return problems.sort();
+}
+
+const sendReviews: Record<string, Review> = {};
+function sendReview(file: string, fn: string, name: string, why: string, guards?: readonly Guard[]): void {
+  reviewed([`send ${file}#${fn} ${name}`], why, guards, sendReviews);
+}
+sendReview(HOSTED, "run", "callStudioModel", "Hosted work passes its transaction-local recording fence to every model call.", agentGuards);
+sendReview(`${SERVER}/measure-port.ts`, "judged", "callStudioModel", "Judged reads pass a guard that checks consent for the subject's files.", [
+  guard(`${SERVER}/measure-port.ts`, "judged", "assertConsent"),
+  guard(`${SERVER}/measure-port.ts`, "studioMeasurePortOf", "studioAudioReviewConsent"),
+]);
+sendReview(`${PIPELINE}/control-runs.ts`, "runStudioCheckRead", "callStudioModel", "Control runs send only the instrument's control examples, not production recordings.");
+sendReview(`${PIPELINE}/model-call.ts`, "runStudioModelCall", "armStudioSendPermit", "Free provider sends carry the caller guard through the model permit.", [
+  guard(`${PIPELINE}/model-call.ts`, "runStudioModelCall", "options.callerGuard"),
+]);
+sendReview(`${PIPELINE}/review-media.ts`, "reviewDecoderSend", "armStudioSendPermit", "Review decoder permits recheck source consent and the current claim.", [
+  guard(`${PIPELINE}/review-media.ts`, "reviewDecoderSend", "assertAudioReviewConsent"),
+]);
+sendReview(`${PIPELINE}/interpretation.ts`, "countOf", "armStudioSendPermit", "The count permit uses the interpreter's current production and work guard.");
+sendReview(`${PIPELINE}/audio/transcripts.ts`, "transcribeStudioRecording", "armStudioSendPermit", "Transcription passes the source take consent check to its decoder permit.", [
+  guard(TRANSCRIPTS, "transcribeStudioRecording", "studioAudioReviewConsent"),
+]);
+sendReview(`${PIPELINE}/audio/listening-rough.ts`, "makeStudioListeningRough", "armStudioSendPermit", "The listening rough uses its consent and authoring guard before decoder dispatch.", [
+  guard(`${PIPELINE}/audio/listening-rough.ts`, "makeStudioListeningRough", "studioAudioReviewConsent"),
+]);
+sendReview(MEDIA_STORE, "createStudioMediaStore", "armStudioSendPermit", "The GCS permit receives the guard supplied by its owning publication.");
+sendReview(MEDIA_STORE, "put", "armStudioSendPermit", "The staging decoder permit receives the guard supplied by its owning publication.");
+
+function derivedSites(catalog: Catalog, types: readonly string[]): CallSite[] {
+  const derived = new Set(types), counts = new Map<string, number>();
+  const sites: CallSite[] = [];
+  for (const site of codeCalls(catalog, ["writeStudioArtifact", "prepareStudioArtifactWrite", "writeRevision"])) {
+    if (site.name === "writeRevision" && site.file !== `${PIPELINE}/editorial/renders.ts`) continue;
+    let type = "*";
+    if (site.name !== "writeRevision") {
+      const write = site.node.arguments[1];
+      if (write && ts.isObjectLiteralExpression(unwrap(write))) {
+        const value = propertyValue(unwrap(write) as ts.ObjectLiteralExpression, "type");
+        if (value && ts.isStringLiteral(unwrap(value))) type = (unwrap(value) as ts.StringLiteral).text;
+      }
+    }
+    if (type !== "*" && !derived.has(type)) continue;
+    const base = `derive ${site.file}#${site.fn} ${site.name} ${type}`;
+    const ordinal = (counts.get(base) ?? 0) + 1;
+    counts.set(base, ordinal);
+    sites.push({ ...site, key: ordinal === 1 ? base : `${base}#${ordinal}` });
+  }
+  return sites;
+}
+
+const derivedReviews: Record<string, Review> = {};
+function deriveReview(file: string, fn: string, name: string, type: string, why: string, guards?: readonly Guard[]): void {
+  reviewed([`derive ${file}#${fn} ${name} ${type}`], why, guards, derivedReviews);
+}
+const renderFile = `${PIPELINE}/editorial/renders.ts`;
+const renderGuards = [
+  guard(renderFile, "consentGuard", "assertStudioConsentFence"),
+  guard(renderFile, "writeRevision", "consent"),
+  { ...guard(renderFile, "conclude", "consentGuard"), insideCall: "writeRevision" },
+  { ...guard(renderFile, "runStudioEditorialRender", "consentGuard"), insideCall: "writeRevision" },
+];
+deriveReview(renderFile, "writeRevision", "writeStudioArtifact", "*", "Render revision publication invokes the render's source consent guard.", renderGuards);
+deriveReview(renderFile, "conclude", "writeRevision", "*", "Completed render output reaches the revision through the source consent guard.", renderGuards);
+deriveReview(renderFile, "runStudioEditorialRender", "writeRevision", "*", "Reused render output reaches the revision through the source consent guard.", renderGuards);
+deriveReview(TRANSCRIPTS, "transcribeStudioRecording", "writeStudioArtifact", "transcript", "The transcript write rechecks the exact take's existing consent guard.", [
+  guard(TRANSCRIPTS, "transcribeStudioRecording", "studioAudioReviewConsent"),
+]);
+deriveReview(`${PIPELINE}/editorial/captions.ts`, "writeStudioCaptions", "writeStudioArtifact", "captions", "Captions recheck transcript consent in the same guarded artifact write.", [
+  guard(`${PIPELINE}/editorial/captions.ts`, "writeStudioCaptions", "studioAudioReviewConsent"),
+  { ...guard(`${PIPELINE}/editorial/captions.ts`, "writeStudioCaptions", "consent"), insideCall: "writeStudioArtifact" },
+]);
+deriveReview(`${PIPELINE}/edit-decision.ts`, "rederiveStudioEditDecision", "writeStudioArtifact", "*", "The edit decision publishes only with a fence on the edit documents it derives from.", [
+  { ...guard(`${PIPELINE}/edit-decision.ts`, "rederiveStudioEditDecision", "assertStudioConsentFence"), insideCall: "writeStudioArtifact" },
+]);
+deriveReview(candidatesFile, "prepareCandidateAcceptance", "prepareStudioArtifactWrite", "*", "Prepared candidate documents are published only by the two fenced candidate acceptance writers.", [
+  guard(candidatesFile, "acceptStudioAgentCandidate", "prepareCandidateAcceptance"),
+  guard(candidatesFile, "acceptStudioAgentCandidate", "assertStudioConsentFence"),
+  guard(candidatesFile, "prepareStudioAgentCandidateAccept", "assertStudioConsentFence"),
+]);
+deriveReview(`${PIPELINE}/audio/recordings.ts`, "addStudioRecording", "prepareStudioArtifactWrite", "recording-set", "The upload transaction checks each speaker's grant and records uses before publishing its new recording set.", [
+  { ...guard(`${PIPELINE}/audio/recordings.ts`, "addStudioRecording", "guard"), insideCall: "transaction" },
+  guard(`${PIPELINE}/audio/recordings.ts`, "addStudioRecording", "covers"),
+]);
+deriveReview(`${PIPELINE}/artifact-store.ts`, "writeStudioArtifact", "prepareStudioArtifactWrite", "*", "This shared preparation delegates consent to the publishing caller's transaction guard.");
+deriveReview(`${PIPELINE}/change.ts`, "acceptStudioProposal", "prepareStudioArtifactWrite", "*", "Audio proposals change the script; they do not publish derived recording material.");
+deriveReview(`${PIPELINE}/scope-store.ts`, "migrateStudioProductionScopes", "prepareStudioArtifactWrite", "*", "Scope migration copies existing revisions without creating new recording-derived content.");
+deriveReview(`${PIPELINE}/scope-store.ts`, "writeStudioLayerArtifacts", "prepareStudioArtifactWrite", "*", "Layer writes receive their transaction guard from the caller and preserve copied source lineage.");
+deriveReview(`${PIPELINE}/controller.ts`, "recompileStudioPlan", "writeStudioArtifact", "*", "The compiled production plan is made from planning documents before any recording.");
+deriveReview(`${PIPELINE}/generation.ts`, "writeRevision", "writeStudioArtifact", "*", "Provider generation cannot receive recording or transcript lineage.", providerGuards);
+deriveReview(`${PIPELINE}/media-jobs.ts`, "finishResult", "writeStudioArtifact", "*", "Provider media results cannot derive from recording or transcript inputs.", providerGuards);
+deriveReview(`${PIPELINE}/production-audio-work.ts`, "keepTake", "writeStudioArtifact", "*", "Voice and score takes here are generated production audio, not guest recording takes.");
+deriveReview(`${PIPELINE}/reels.ts`, "renderStudioReel", "writeStudioArtifact", "*", "Reel publication makes picture take reels rather than a sound-only guest program.");
+deriveReview(`${PIPELINE}/starter.ts`, "seedDocument", "writeStudioArtifact", "*", "New-production starter documents are seeded before any recording exists.");
+
+const primitiveNames = ["studioAudioReviewConsent", "studioAudioConsentHold", "studioAudioDigestConsent", "studioCopiedConsent"] as const;
+function primitiveCallers(catalog: Catalog): string[] {
+  return uniqueKeys(codeCalls(catalog, primitiveNames).map(({ file, fn, name }) => `primitive ${file}#${fn} ${name}`));
+}
+
+const primitiveReviews: Record<string, Review> = {};
+function primitiveReview(file: string, fn: string, name: string, why: string, scoped: Guard = guard(file, fn, name)): void {
+  reviewed([`primitive ${file}#${fn} ${name}`], why, [scoped], primitiveReviews);
+}
+primitiveReview(FENCE, "assertStudioConsentFence", "studioAudioReviewConsent", "The transaction fence delegates the ledger decision to the canonical consent walk.");
+primitiveReview(CONSENT, "studioAudioReviewConsent", "studioAudioConsentHold", "The canonical consent decision walks the recorded artifact lineage.");
+primitiveReview(CONSENT, "studioAudioDigestConsent", "studioAudioReviewConsent", "Digest-backed media resolves its revisions and checks their consent.");
+primitiveReview(CONSENT, "studioCopiedConsent", "studioAudioReviewConsent", "A shared copy checks the consent of its original production source.");
+primitiveReview(`${PIPELINE}/views.ts`, "assertStudioProposalConsent", "studioAudioReviewConsent", "Proposal material checks its source revision before it is shown.");
+primitiveReview(`${PIPELINE}/editorial/captions.ts`, "writeStudioCaptions", "studioAudioReviewConsent", "Caption publication checks its source transcript consent in the write guard.");
+primitiveReview(`${PIPELINE}/review-media.ts`, "studioPlayerMade", "studioAudioReviewConsent", "The player checks the review source before showing each version.");
+primitiveReview(`${PIPELINE}/audio/stages/voice.ts`, "reviewSource", "studioAudioReviewConsent", "The recording stage checks the source takes before returning a review source.");
+primitiveReview(TRANSCRIPTS, "readStudioTranscripts", "studioAudioReviewConsent", "Transcript reads check the consent of each source recording.");
+primitiveReview(TRANSCRIPTS, "transcribeStudioRecording", "studioAudioReviewConsent", "Transcription checks its take before sending and publishing.");
+primitiveReview(`${PIPELINE}/audio/listening-rough.ts`, "makeStudioListeningRough", "studioAudioReviewConsent", "Listening rough authoring and decoder inputs retain their consent checks.");
+primitiveReview(`${PIPELINE}/production-library.ts`, "readStudioProductionLibraryMedia", "studioAudioReviewConsent", "Library playback checks the requested media revision's consent.");
+primitiveReview(`${PIPELINE}/production-library.ts`, "readStudioProductionLibrary", "studioAudioReviewConsent", "Library rows check the consent of their referenced media.");
+primitiveReview(`${PIPELINE}/stage-view.ts`, "prepareStudioStageDocumentHold", "studioAudioReviewConsent", "Stage projection checks bound and candidate material independently.");
+primitiveReview(`${PIPELINE}/stage-view.ts`, "prepareStudioStageDocumentHold", "studioCopiedConsent", "Stage projection also checks consent of shared copied material.");
+primitiveReview(`${PIPELINE}/media-jobs.ts`, "prepareMedia", "studioAudioReviewConsent", "Provider admission checks input consent before provider dispatch.");
+primitiveReview(`${PIPELINE}/media-jobs.ts`, "authorityOf", "studioAudioReviewConsent", "Provider dispatch checks input consent again in its guard.");
+primitiveReview(`${SERVER}/measure-port.ts`, "studioMeasurePortOf", "studioAudioReviewConsent", "The measure port checks consent of the subject files before worker dispatch.");
+primitiveReview(`${SERVER}/routes/shared.ts`, "studioSharedRoutes", "studioAudioReviewConsent", "Shared and library routes recheck the requested source in response snapshots.");
+primitiveReview(`${SERVER}/routes/stages.ts`, "stageRoutes", "studioAudioReviewConsent", "The stage response checks the source of any recording material.");
+primitiveReview(`${SERVER}/routes/review.ts`, "studioReviewRoutes", "studioAudioReviewConsent", "Review copy creation and status recheck their source consent.");
+primitiveReview(`${SERVER}/routes/media.ts`, "studioMediaRoutes", "studioAudioReviewConsent", "Media responses recheck their source consent before sending bytes.");
+primitiveReview(MEDIA_STORE, "artifactStore", "studioAudioDigestConsent", "Artifact-store reads check each digest against recording consent.", digestGuards[2]!);
+primitiveReview(MEDIA_STORE, "createStudioMediaStore", "studioAudioDigestConsent", "Media-range reads check each digest against recording consent.");
+primitiveReview(`${PIPELINE}/shared-views.ts`, "assertStudioSharedConsent", "studioCopiedConsent", "The final shared view checks each copied source's consent.");
+primitiveReview(`${PIPELINE}/shared-views.ts`, "assetsAt", "studioCopiedConsent", "Shared asset listing checks consent of copied source revisions.");
+primitiveReview(`${PIPELINE}/shared-views.ts`, "assetDocuments", "studioCopiedConsent", "Shared asset documents check consent of copied source revisions.");
+
+const stageHookNames = ["made", "decision", "reviewSource", "agentContext", "checkCandidate", "candidateRecorded", "canMake", "measurements", "callReadiness", "starts", "waitingLine", "makerAvailability"] as const;
+interface HookSurface { readonly key: string; readonly file: string; readonly medium: string; readonly stage: string; readonly hook: string; readonly value: unknown }
+function registeredHooks(read: Source): HookSurface[] {
+  const registries: Readonly<Record<string, Readonly<Record<string, unknown>>>> = {
+    picture: STUDIO_STAGE_MODULES,
+    audio: STUDIO_AUDIO_STAGE_MODULES,
+  };
+  const result: HookSurface[] = [];
+  for (const entry of allRegisteredStages(read)) {
+    const match = /^stage (\S+) (\S+)@(.+)$/.exec(entry);
+    if (!match) throw new Error(`invalid stage registration ${entry}`);
+    const medium = match[1]!, stage = match[2]!, file = match[3]!;
+    const module = registries[medium]?.[stage];
+    if (!module || typeof module !== "object") throw new Error(`${entry}: registered module is missing`);
+    for (const hook of stageHookNames) {
+      if (Object.hasOwn(module, hook)) result.push({ key: `hook ${medium} ${stage} ${hook}`, file, medium, stage, hook, value: (module as Record<string, unknown>)[hook] });
+    }
+  }
+  return result;
+}
+
+const hookReviews: Record<string, Review> = {};
+function hookReview(medium: string, hook: string, stages: string, why: string, guards?: readonly Guard[]): void {
+  reviewed(stages.split(" ").map((stage) => `hook ${medium} ${stage} ${hook}`), why, guards, hookReviews);
+}
+hookReview("picture", "made", "animatic archive audience beat-map bridges brief claims constitution constraints continuity cut cut-review deliverable-intent destinations dialogue-voice direction-book directions episode-arc master-spec mix package pages people picture premise proof-of-concept qc references release score screening script-review series-memory shot-plan shot-review sound sound-edit sources storyboard synopsis takes titles-captions treatment voice", "Stage projections apply the bound-document recording hold before returning made content.", stageGuards);
+hookReview("audio", "made", "shot-plan bridges screening voice sources pages", "Audio stage projections apply the bound-document recording hold before returning made content.", stageGuards);
+hookReview("picture", "reviewSource", "animatic archive bridges continuity cut cut-review destinations master-spec mix package picture qc release score script-review shot-review sound sound-edit sources takes titles-captions voice", "Review source playback is checked again before media bytes are returned.", digestGuards);
+hookReview("audio", "reviewSource", "bridges screening voice", "Audio review sources are subject to the response and digest consent checks.", digestGuards);
+hookReview("picture", "decision", "cut-review screening shot-review sources", "Round decisions recheck consent in their passkey transaction.", roundGuards);
+hookReview("audio", "decision", "screening", "The listening review round rechecks consent in its passkey transaction.", roundGuards);
+hookReview("picture", "decision", "storyboard", "Greenlight approves the plan and board before a guest recording exists.");
+hookReview("audio", "decision", "shot-plan", "The recording-plan greenlight occurs before a guest recording exists.");
+hookReview("picture", "agentContext", "cut mix picture sound-edit titles-captions", "Each stage's computed agent material carries its own recording lineage.", agentGuards);
+hookReview("picture", "checkCandidate", "cut mix picture sound-edit titles-captions", "Candidate validation is followed by a consent-fenced candidate completion.", agentGuards);
+hookReview("picture", "candidateRecorded", "cut mix picture sound-edit titles-captions", "Candidate continuation reaches a separately consent-fenced render.", renderGuards);
+hookReview("picture", "canMake", "cut mix picture qc titles-captions", "Make readiness offers work but does not send or accept recording material.");
+hookReview("picture", "measurements", "continuity cut cut-review mix picture qc sound-edit titles-captions", "Measurements reach separately guarded media and model work ports.", digestGuards);
+hookReview("picture", "starts", "score shot-review sound sources takes voice", "Starts hooks enqueue work whose sends and publications are separately inventoried.");
+hookReview("picture", "callReadiness", "titles-captions", "Call readiness does not itself accept or publish recorded material.");
+hookReview("picture", "makerAvailability", "shot-plan", "Maker availability reports a status rather than recording material.");
+hookReview("audio", "waitingLine", "screening", "The waiting line reports readiness without sending or accepting recordings.");
+
+function returnedLineageProblems(scope: ts.Node, sf: ts.SourceFile, label: string, seen = new Set<string>()): string[] {
+  const problems: string[] = [];
+  let returns = 0;
+  const check = (expression: ts.Expression): void => {
+    returns++;
+    const value = unwrap(expression);
+    if (value.kind === ts.SyntaxKind.NullKeyword) return;
+    if (ts.isObjectLiteralExpression(value)) {
+      if (!property(value, "lineage")) problems.push(`${label}: agentContext return has no lineage`);
+      return;
+    }
+    if (ts.isCallExpression(value) && ts.isIdentifier(value.expression) && !seen.has(value.expression.text)) {
+      const name = value.expression.text;
+      try {
+        const nested = namedScope(sf, name);
+        seen.add(name);
+        problems.push(...returnedLineageProblems(nested, sf, label, seen));
+      } catch {
+        problems.push(`${label}: cannot inspect returned agentContext helper ${name}`);
+      }
+      return;
+    }
+    problems.push(`${label}: agentContext has an unreviewed return`);
+  };
+  const inspect = (node: ts.Node): void => {
+    if (node !== scope && ts.isFunctionLike(node)) return;
+    if (ts.isReturnStatement(node) && node.expression) { check(node.expression); return; }
+    ts.forEachChild(node, inspect);
+  };
+  if (ts.isArrowFunction(scope) && !ts.isBlock(scope.body)) check(scope.body);
+  else inspect(scope);
+  if (returns === 0) problems.push(`${label}: agentContext has no inspectable return`);
+  return problems;
+}
+
+function hookProblems(hooks: readonly HookSurface[], read: Source): string[] {
+  const problems: string[] = [];
+  for (const hook of hooks) {
+    if (hook.hook === "decision") {
+      const handler = hook.value as { prepare?: unknown; record?: unknown } | null;
+      const greenlight = hook.key === "hook picture storyboard decision" || hook.key === "hook audio shot-plan decision";
+      for (const [method, call] of [["prepare", greenlight ? "prepareStudioGreenlight" : "prepareStudioRoundCall"], ["record", greenlight ? "recordStudioGreenlight" : "recordStudioRoundCall"]] as const) {
+        const fn = handler?.[method];
+        const sf = parse("hook.ts", `const handler = { ${typeof fn === "function" ? fn.toString() : ""} };`);
+        if (typeof fn !== "function" || calls(sf, call).length === 0) problems.push(`${hook.key}: ${method} must call ${call}`);
+      }
+    }
+    if (hook.hook === "agentContext") {
+      try {
+        const stageFile = parse(hook.file, read(hook.file));
+        const stage = unwrap(variable(stageFile, "stage").initializer!);
+        if (!ts.isObjectLiteralExpression(stage)) throw new Error("stage registration is not a literal");
+        const member = property(stage, "agentContext");
+        if (!member) throw new Error("agentContext registration is missing");
+        let sf = stageFile, implementation: ts.Node = member;
+        if (ts.isPropertyAssignment(member)) {
+          const initializer = unwrap(member.initializer);
+          if (ts.isIdentifier(initializer)) {
+            const name = initializer.text;
+            const file = imports(stageFile).get(name);
+            if (file) sf = parse(file, read(file));
+            implementation = namedScope(sf, name);
+          } else if (ts.isArrowFunction(initializer) || ts.isFunctionExpression(initializer)) implementation = initializer;
+          else throw new Error("agentContext registration is not an inspectable function");
+        }
+        problems.push(...returnedLineageProblems(implementation, sf, hook.key));
+      } catch (error) {
+        problems.push(`${hook.key}: ${error instanceof Error ? error.message : String(error)}`);
+      }
+    }
+  }
+  return problems.sort();
+}
+
+function audioAgentTasks(): string[] {
+  const result: string[] = [];
+  for (const [stage, definition] of Object.entries(loadStudioAgentTasks())) {
+    const task = studioAgentTaskForMedium(definition, "audio");
+    if (task.make?.enabled) result.push(`task ${stage} make`);
+    if (task.revise?.enabled) result.push(`task ${stage} revise`);
+    if (task.reads.some((read) => read.enabled)) result.push(`task ${stage} read`);
+  }
+  return result.sort();
+}
+
+const taskReviews: Record<string, Review> = {};
+function taskReview(kind: string, stages: string): void {
+  reviewed(stages.split(" ").map((stage) => `task ${stage} ${kind}`),
+    "This audio task is assembled from items whose recording lineage is included in the send fence.",
+    [guard(`${PIPELINE}/agent-context.ts`, "assembleAgentContext", "prepareStudioConsentFence"),
+      guard(`${PIPELINE}/agent-context.ts`, "assembleAgentContext", "studioRecordingRefsIn"), ...agentGuards], taskReviews);
+}
+taskReview("make", "audience beat-map bridges brief claims constitution constraints cut deliverable-intent dialogue-voice direction-book directions episode-arc mix pages people picture premise references script-review series-memory shot-plan synopsis titles-captions treatment");
+taskReview("read", "audience beat-map brief claims constitution constraints continuity cut cut-review dialogue-voice direction-book directions episode-arc mix pages people picture premise proof-of-concept references score screening series-memory shot-plan sound sound-edit storyboard synopsis titles-captions treatment voice");
+taskReview("revise", "audience beat-map bridges brief claims constitution constraints continuity cut cut-review deliverable-intent dialogue-voice direction-book directions episode-arc mix pages people picture premise references score series-memory shot-plan sound sound-edit synopsis titles-captions treatment voice");
+
+function addProblems(scope: ts.Node): string[] {
+  return calls(scope, "add").filter((call) => ts.isIdentifier(call.expression) && call.arguments.length !== 4)
+    .map(() => "agent add: each material item must supply four arguments");
+}
+
+function agentScopeProblems(text: string): string[] {
+  const file = `${PIPELINE}/agent-context.ts`, sf = parse(file, text);
+  const scope = namedScope(sf, "assembleAgentContext");
+  const problems = addProblems(scope);
+  const add = unwrap(variable(sf, "add").initializer!);
+  const pushes = calls(scope, "itemLineages.push");
+  if (!ts.isArrowFunction(add) || add.parameters.length !== 4 || add.parameters[3]?.questionToken || add.parameters[3]?.initializer
+    || pushes.length !== 1 || calls(add, "itemLineages.push")[0] !== pushes[0]
+    || pushes[0]?.arguments.length !== 1 || pushes[0]?.arguments[0]?.getText(sf) !== add.parameters[3]?.name.getText(sf)) {
+    problems.push("agent add: required lineage must be collected");
+  }
+  const candidates = unwrap(variable(sf, "candidates").initializer!);
+  const compact = (node: ts.Node) => node.getText(sf).replace(/\s+/g, "");
+  const expected = [
+    "itemLineages.flatMap((lineage)=>lineage.refs)",
+    "[...usedDocuments.values()].map((artifact)=>({artifactId:artifact.artifactId,revision:artifact.revision,digest:artifact.digest}))",
+    "inputMedia.map((entry)=>entry.ref)", "gateMedia.map((entry)=>entry.ref)",
+    "reviewConsent.refs", "studioRecordingRefsIn(JSON.parse(text))",
+  ];
+  const actual = ts.isArrayLiteralExpression(candidates)
+    ? candidates.elements.map((entry) => ts.isSpreadElement(entry) ? compact(entry.expression) : compact(entry)) : [];
+  if (JSON.stringify(actual) !== JSON.stringify(expected)) problems.push("agent scope: refs must come only from the reviewed item, document, media, review and text lineage");
+  const stores = calls(scope, "refs.set");
+  if (calls(scope, "candidates.map").length !== 1 || stores.length !== 1
+    || !stores[0]?.arguments[1] || compact(stores[0]!.arguments[1]!) !== "{artifactId:ref.artifactId,revision:ref.revision,digest:ref.digest}") {
+    problems.push("agent scope: resolved candidate refs must be retained unchanged");
+  }
+  const consent = unwrap(variable(sf, "consentScope").initializer!);
+  const refs = ts.isObjectLiteralExpression(consent) ? propertyValue(consent, "refs") : null;
+  const digests = ts.isObjectLiteralExpression(consent) ? propertyValue(consent, "digests") : null;
+  if (!refs || compact(refs) !== "[...refs.values()]" || !digests
+    || compact(digests) !== "[...newSet([...itemLineages.flatMap((lineage)=>lineage.digests),...reviewConsent.digests])]") {
+    problems.push("agent scope: final refs and digests must use the reviewed lineage union");
+  }
+  if (calls(scope, "studioAudioReviewSourceScope").length === 0) problems.push("agent scope: review media must contribute its source scope");
+  return problems.sort();
+}
+
+function mediaJobKinds(read: Source): string[] {
+  const file = `${PIPELINE}/media-jobs.ts`, sf = parse(file, read(file));
+  const initializer = unwrap(variable(sf, "draftSchema").initializer!);
+  if (!ts.isCallExpression(initializer) || !initializer.arguments[1] || !ts.isArrayLiteralExpression(initializer.arguments[1])) {
+    throw new Error("media job draftSchema is not a literal discriminated union");
+  }
+  return initializer.arguments[1].elements.map((element) => {
+    const kinds: string[] = [];
+    visit(element, (node) => {
+      if (!ts.isPropertyAssignment(node) || nodeName(node.name) !== "kind") return;
+      const value = unwrap(node.initializer);
+      if (!ts.isCallExpression(value) || !ts.isPropertyAccessExpression(value.expression) || value.expression.name.text !== "literal"
+        || value.arguments.length !== 1 || !ts.isStringLiteral(value.arguments[0]!)) throw new Error("media job kind is not a literal");
+      kinds.push(value.arguments[0]!.text);
+    });
+    if (kinds.length !== 1) throw new Error("media job draft must have one literal kind");
+    return `media-job ${kinds[0]}`;
+  });
+}
+
+function jobSurfaces(read: Source, renderKinds: readonly string[] = studioEditorialRenderSchema.innerType().shape.kind.options): string[] {
+  const render = renderKinds.map((kind) => `render ${kind}`);
+  const after = STUDIO_AFTER_ACT_STEPS.map((step) => `after-act ${step.name}`);
+  return [...render, ...mediaJobKinds(read), ...after, ...registeredWork(read)].sort();
+}
+
+const jobReviews: Record<string, Review> = Object.fromEntries(Object.entries(reviews).filter(([key]) => key.startsWith("work ")));
+reviewed("probe pauses cut reel graded mix titled finished".split(" ").map((kind) => `render ${kind}`),
+  "Render publication and settlement recheck the source lineage before storing their result.", renderGuards, jobReviews);
+reviewed("image image_edit video_edit mesh speech sound_effect lip_sync music".split(" ").map((kind) => `media-job ${kind}`),
+  "Provider media inputs with recording lineage are refused before dispatch.", providerGuards, jobReviews);
+reviewed(["after-act intent"], "Intent advances planning and its greenlight before recordings are accepted.", undefined, jobReviews);
+reviewed(["after-act study"], "Study continuation works on planning and picture studies rather than guest takes.", undefined, jobReviews);
+reviewed(["after-act agent"], "Agent continuation uses the assembled material and transaction-local work fence.", agentGuards, jobReviews);
+reviewed(["after-act production"], "Production continuation invokes work whose sends and publications are inventoried separately.", undefined, jobReviews);
+reviewed(["after-act editorial"], "Editorial continuation reaches the consent-fenced render publication.", renderGuards, jobReviews);
+
+const byteGuards: readonly Guard[] = [
+  { ...guard(`${PIPELINE}/review-media.ts`, "commitReviewOutputs", "assertStudioConsentFence"), insideCall: "transaction" },
+  guard(`${PIPELINE}/review-media.ts`, "finishCommittedReview", "assertStudioConsentFence"),
+  { ...guard(`${PIPELINE}/review-media.ts`, "finishCommittedReview", "consentGuard"), insideCall: "transaction" },
+  { ...guard(renderFile, "storeOutput", "consent"), insideCall: "artifactStore" },
+  { ...guard(renderFile, "conclude", "consentGuard"), insideCall: "storeOutput" },
+  guard(renderFile, "consentGuard", "assertStudioConsentFence"),
+];
+
+describe("recording consent boundary inventories", () => {
+  const catalog = studioSources(source);
+  const types = recordingTypes(STUDIO_DEPENDENCY_GRAPH.artifactTypes);
+  const builders = exportedPathBuilders(catalog);
+  const decisions = decisionWriters(catalog, pathReviews);
+  const hooks = registeredHooks(source);
+  const tasks = audioAgentTasks();
+  const sends = sendSites(catalog);
+  const derived = derivedSites(catalog, types);
+  const jobs = jobSurfaces(source);
+  const primitives = primitiveCallers(catalog);
+
+  test("T: every recording-derived type has an effective lineage classification", async () => {
+    expect(types).toEqual(["captions", "cut-proxy", "delivery-manifest", "edit-decision", "finished-cut", "master", "mix", "program-mix", "recording-set", "sound-edit", "timeline", "titles", "transcript"]);
+    expect(await lineageProblems(types, STUDIO_RECORDING_LINEAGE, source)).toEqual([]);
+  });
+
+  test("D: path builders and decision writers have current consent reviews", () => {
+    expect(inventoryProblems(builders, pathReviews, source)).toEqual([]);
+    expect(inventoryProblems(decisions, decisionReviews, source)).toEqual([]);
+    expect(lockGuardProblems(source)).toEqual([]);
+  });
+
+  test("R: registered hooks are reviewed and their decision and agent hooks keep lineage", () => {
+    expect(inventoryProblems(hooks.map((hook) => hook.key), hookReviews, source)).toEqual([]);
+    expect(hookProblems(hooks, source)).toEqual([]);
+  });
+
+  test("A: every enabled audio agent task uses the lineage-only assembler", () => {
+    expect(inventoryProblems(tasks, taskReviews, source)).toEqual([]);
+    expect(agentScopeProblems(source(`${PIPELINE}/agent-context.ts`))).toEqual([]);
+  });
+
+  test("S: every model and permit send has a current guard review", () => {
+    expect(inventoryProblems(sends.map((site) => site.key), sendReviews, source)).toEqual([]);
+    expect(sendGuardProblems(sends)).toEqual([]);
+    expect(providerGuards.flatMap((item) => guardProblems(source, "provider", item))).toEqual([]);
+  });
+
+  test("X: every derived write and byte publication has a current guard review", () => {
+    expect(inventoryProblems(derived.map((site) => site.key), derivedReviews, source)).toEqual([]);
+    expect(byteGuards.flatMap((item) => guardProblems(source, "derived bytes", item))).toEqual([]);
+  });
+
+  test("J: render kinds, media drafts, after-act steps and work ports are reviewed", () => {
+    expect(inventoryProblems(jobs, jobReviews, source)).toEqual([]);
+  });
+
+  test("P: direct callers of the consent primitives have a current review", () => {
+    expect(inventoryProblems(primitives, primitiveReviews, source)).toEqual([]);
+  });
+
+  test("each family rejects an added, unguarded or unclassified surface", async () => {
+    const graph = { ...STUDIO_DEPENDENCY_GRAPH.artifactTypes, "new-audio": { inputs: [{ selector: "transcript", edge: "derives" }] } };
+    expect(await lineageProblems(recordingTypes(graph), STUDIO_RECORDING_LINEAGE, source))
+      .toContain("type new-audio: not reviewed for recording consent");
+
+    const builderFile = `${PIPELINE}/stage-calls.ts`;
+    const builderText = `${source(builderFile)}\nexport function addedPath() { return "new"; }`;
+    const builderCatalog = catalog.map((entry) => entry.file === builderFile ? { file: builderFile, sf: parse(builderFile, builderText) } : entry);
+    expect(inventoryProblems(exportedPathBuilders(builderCatalog), pathReviews, source))
+      .toContain("path addedPath: not reviewed for recording consent");
+    const decisionText = `function rogue(tx) { tx.create(studioStageCallPath(), {}); }`;
+    const decisionCatalog = [{ file: "new-decision.ts", sf: parse("new-decision.ts", decisionText) }];
+    expect(inventoryProblems(decisionWriters(decisionCatalog, pathReviews), {}, () => decisionText))
+      .toEqual(["decision new-decision.ts#rogue: not reviewed for recording consent"]);
+
+    const badHook = `export const stage = { async agentContext() { return { kind: "words", value: {} }; } };`;
+    expect(hookProblems([{ key: "hook audio new agentContext", file: "new-hook.ts", medium: "audio", stage: "new", hook: "agentContext", value: null }], () => badHook))
+      .toEqual(["hook audio new agentContext: agentContext return has no lineage"]);
+    const badArrowHook = `export const stage = { agentContext: async () => ({ kind: "words", value: {} }) };`;
+    expect(hookProblems([{ key: "hook audio new agentContext", file: "new-hook.ts", medium: "audio", stage: "new", hook: "agentContext", value: null }], () => badArrowHook))
+      .toEqual(["hook audio new agentContext: agentContext return has no lineage"]);
+    const addFile = parse("new-add.ts", `function assemble() { add("kind", "id", {}); }`);
+    expect(addProblems(namedScope(addFile, "assemble"))).toEqual(["agent add: each material item must supply four arguments"]);
+
+    const sendText = `function rogue() { callStudioModel(db, address, claim, request, port, {}); }`;
+    const badSend = sendSites([{ file: "new-send.ts", sf: parse("new-send.ts", sendText) }]);
+    expect(sendGuardProblems(badSend)).toEqual(["send new-send.ts#rogue callStudioModel: missing callerGuard"]);
+
+    const writeText = `function rogue() { writeStudioArtifact(db, { type: "captions" }, {}); }`;
+    const badWrite = derivedSites([{ file: "new-write.ts", sf: parse("new-write.ts", writeText) }], types);
+    expect(inventoryProblems(badWrite.map((site) => site.key), {}, () => writeText))
+      .toEqual(["derive new-write.ts#rogue writeStudioArtifact captions: not reviewed for recording consent"]);
+    const renderKinds = [...studioEditorialRenderSchema.innerType().shape.kind.options, "unreviewed"];
+    expect(inventoryProblems(jobSurfaces(source, renderKinds), jobReviews, source))
+      .toContain("render unreviewed: not reviewed for recording consent");
+
+    const primitiveText = `import { studioAudioReviewConsent as check } from "./consent.ts"; function rogue() { check(); }`;
+    const badPrimitive = primitiveCallers([{ file: "new-caller.ts", sf: parse("new-caller.ts", primitiveText) }]);
+    expect(inventoryProblems(badPrimitive, {}, () => primitiveText))
+      .toEqual(["primitive new-caller.ts#rogue studioAudioReviewConsent: not reviewed for recording consent"]);
+  });
+
+  test("deleting one review in every family fails its real inventory", async () => {
+    const missing = { ...STUDIO_RECORDING_LINEAGE };
+    delete missing.captions;
+    expect(await lineageProblems(types, missing, source)).toContain("type captions: not reviewed for recording consent");
+    const families: readonly [readonly string[], Readonly<Record<string, Review>>][] = [
+      [builders, pathReviews], [decisions, decisionReviews], [hooks.map((hook) => hook.key), hookReviews], [tasks, taskReviews],
+      [sends.map((site) => site.key), sendReviews], [derived.map((site) => site.key), derivedReviews],
+      [jobs, jobReviews], [primitives, primitiveReviews],
+    ];
+    for (const [actual, reviewedEntries] of families) {
+      const removed = actual[0]!;
+      const mutated = { ...reviewedEntries };
+      delete mutated[removed];
+      expect(inventoryProblems(actual, mutated, source)).toContain(`${removed}: not reviewed for recording consent`);
+    }
+  });
+});
