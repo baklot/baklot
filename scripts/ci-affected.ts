@@ -70,6 +70,9 @@ export const STUDIO_IMAGE_INPUTS: readonly RegExp[] = [
 /** A change to any of these gives the full run. What no import or path literal can show, or what every test depends on. */
 export const FULL_RUN_PATTERNS: ReadonlyArray<readonly [RegExp, string]> = [
   [/^\.github\/(workflows\/(pr|ci-gate|studio-deploy|worker-image)\.yml|CODEOWNERS)$/, "the CI definition"],
+  // An explicit request for the whole suite on a pull request: both the planner and the trusted gate decide with this list. The file is free text and is not part of the
+  // verification harness (scripts/ci-proven.ts), so asking for a full run does not by itself deny the deploy receipt.
+  [/^ci\/full-run-request$/, "a full run was asked for (ci/full-run-request)"],
   // A local action (every file of it) and the scripts and data the verify jobs run are read by no test and no import, so only a full run proves them.
   [/^\.github\/actions\//, "a local action the CI jobs use"],
   [/^scripts\/ci\//, "a script or data file the verify jobs run"],
