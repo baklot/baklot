@@ -29,6 +29,8 @@ import { hostedProductionPath } from "../../src/hosted/production-state.ts";
 import { StudioMediaRefused } from "../../src/hosted/studio/media-store.ts";
 import { StudioReviewWorkFullError } from "../../src/hosted/studio/review-media-index.ts";
 import { STUDIO_RESUME_HOLD_FORMAT, studioResumeHoldPath, type StudioResumeHold } from "../../src/hosted/studio/resume-hold.ts";
+import { pinStageNote, readStageNotes } from "../../src/hosted/studio/stage-calls.ts";
+import { readStudioStageCallView } from "../../src/hosted/studio/stage-view.ts";
 
 const lease: StudioDeliveryLease = { epoch: null, renew: async () => {}, assertHeld: async () => {} };
 const scoped = (run: () => Promise<void>) => withArtifactScope({ untilMs: Date.now() + 300_000 }, run);
@@ -386,14 +388,25 @@ test("a crashed package resumes after its manifest without making a new revision
     const [id] = await advanceStudioDeliveryWork(runtime, ADDRESS, { kind: "state", cause: "interrupted-package" });
     await expect(runStudioDeliveryWork(runtime, ADDRESS, id!, { runner: "crashed" })).rejects.toThrow("crash after manifest");
     const before = await readStudioArtifact(world.db, { ...ADDRESS, artifactId: "delivery-manifest" });
-    expect(before).not.toBeNull();
+    if (!before) throw new Error("missing manifest");
+    const owner = person(ADDRESS.accountId);
+    const view = await readStudioStageCallView(runtime, ADDRESS, owner, "continuity", {
+      reads: { release: world.release, agentGrants: [] }, hasPasskey: false, timeZone: "UTC",
+    });
+    const note = await pinStageNote(runtime, ADDRESS, {
+      person: owner, clientViewDigest: view.viewDigest, view, body: "Continuity note added after publishing.", expectedEpoch: null,
+    });
+    expect((await readStageNotes(world.db, ADDRESS, "continuity")).some((item) => item.note.id === note.noteId)).toBe(true);
     now += 3_600_000;
     expect(await advanceStudioDeliveryWork(runtime, ADDRESS, { kind: "state", cause: "resume-package" })).toContain(id!);
     const resumed = await runStudioDeliveryWork(runtime, ADDRESS, id!, { runner: "resumed" });
     expect(resumed.state).toBe("finished");
     expect(resumed.outputs?.kind === "package" && resumed.outputs.gate?.result).toBe("pass");
     const after = await readStudioArtifact(world.db, { ...ADDRESS, artifactId: "delivery-manifest" });
-    expect(after?.revision).toEqual(before?.revision);
+    expect(after?.revision).toEqual(before.revision);
+    const media = await studioReviewMediaFor(world.db, ADDRESS, "package", before.revision.revision);
+    expect(media).not.toBeNull();
+    expect((await world.db.listActions(hostedAccountKey(ADDRESS.accountId), ADDRESS.productionId)).filter(isPackageGate)).toHaveLength(1);
   });
 }, 300_000);
 

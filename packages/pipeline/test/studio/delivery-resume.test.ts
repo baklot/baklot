@@ -122,6 +122,22 @@ describe("delivery Resume hand-off", () => {
     expect(launches).toEqual([oldId, next!.workId]);
   }, 75_000);
 
+  test("the pending wake dispatches the same queued record after a crash before launch", async () => {
+    const { db, rt, oldId, launches } = await queuedAndPaused();
+    const view = await readStudioResumeView(rt, ADDRESS, owner, allow);
+    await resumeStudioProduction(rt, ADDRESS, owner, view, allow);
+    const crashed = { ...rt, delivery: { ...rt.delivery!, jobs: { start: async () => { throw new Error("crash before launch"); } } } } as StudioRuntime;
+    await expect(resumeStudioDeliveryWork(crashed, ADDRESS, view.holdId)).rejects.toThrow("crash before launch");
+    const queued = await readLatestStudioDeliveryWork(db, ADDRESS, "masters");
+    expect(queued).toMatchObject({ state: "queued", epoch: view.holdId, attempt: 2 });
+    expect(queued?.launchAccepted).toBeUndefined();
+    expect(await readStudioResumeHold(db, ADDRESS)).toMatchObject({ state: "released", wake: "pending" });
+    await nudgeStudioWork(wakeRuntime(rt), ADDRESS, { budgetMs: 10_000 });
+    expect(await readLatestStudioDeliveryWork(db, ADDRESS, "masters")).toMatchObject({ workId: queued!.workId, launchAccepted: true });
+    expect(launches).toEqual([oldId, queued!.workId]);
+    expect(await readStudioResumeHold(db, ADDRESS)).toMatchObject({ state: "released", wake: "done" });
+  }, 75_000);
+
   test("nothing due produces no delivery row or record and the wake completes", async () => {
     const db = new MemoryStateDatabase();
     await seedStudioStarter(db, ADDRESS, owner, { clock });
