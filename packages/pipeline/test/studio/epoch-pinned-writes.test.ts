@@ -211,6 +211,7 @@ describe("epoch-pinned writes", () => {
     const base = constraints.pointer.revision;
     const write: StudioArtifactWrite = {
       ...address, artifactId: "constraints", type: "constraints", baseRevision: base,
+      lineage: { from: "human_input" },
       content: constraints.content, author: owner, origin: "human_edit", summary: "Limits",
     };
     await expect(writeStudioArtifact(db, write, { clock, expectedEpoch: callerEpoch })).rejects.toMatchObject({ name: "StudioWorkStopped" });

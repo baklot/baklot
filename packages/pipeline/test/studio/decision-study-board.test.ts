@@ -108,7 +108,7 @@ async function world(setup: { readonly textOnly?: boolean } = {}): Promise<World
   await placeStudioProduction(db, address, person, { client: { projectId: "own" }, part: null }, null, { clock });
   for (const doc of f3Documents()) {
     const document = setup.textOnly === true ? withTextOnly(doc) : doc;
-    await writeStudioArtifact(db, { ...address, artifactId: document.artifactId, type: document.type, baseRevision: null, content: document.content, author: person, origin: "human_edit", summary: "Test production" }, { clock });
+    await writeStudioArtifact(db, { ...address, artifactId: document.artifactId, type: document.type, baseRevision: null, content: document.content, author: person, origin: "human_edit", summary: "Test production", lineage: { from: "seed" } }, { clock });
   }
   await db.transaction(async (tx) => {
     tx.create(studioChangeSendReadinessPath(address), { format: STUDIO_CHANGE_SEND_READINESS_FORMAT, sourceRevision: "a".repeat(40), verifiedAt: new Date(now).toISOString(), coverage: { changeSends: true, reviewMedia: true }, evidence: { kind: "post_cutover_create", writerDrain: "decision-study-board-fixture" } });
@@ -386,8 +386,8 @@ describe("decision-started storyboard study: when the board index appears", () =
     const w = await world();
     const epoch = await heldAndResumed(w);
     await setAgentExecutor(w.rt, address, { person, executor: "studio", expectedRevision: 0 });
-    await writeStudioArtifact(w.db, { ...address, artifactId: "premise", type: "premise", baseRevision: null, content: { schemaVersion: 1, statement: "A room changes as the day passes." }, author: person, origin: "human_edit", summary: "Premise" });
-    await writeStudioArtifact(w.db, { ...address, artifactId: "directions", type: "directions", baseRevision: null, content: { schemaVersion: 1, chosen: "warm", alternatives: { warm: { text: "Warm light across a quiet room." }, cold: { text: "Blue light." } } }, author: person, origin: "human_edit", summary: "Directions" });
+    await writeStudioArtifact(w.db, { ...address, artifactId: "premise", type: "premise", baseRevision: null, content: { schemaVersion: 1, statement: "A room changes as the day passes." }, author: person, origin: "human_edit", summary: "Premise", lineage: { from: "human_input" } });
+    await writeStudioArtifact(w.db, { ...address, artifactId: "directions", type: "directions", baseRevision: null, content: { schemaVersion: 1, chosen: "warm", alternatives: { warm: { text: "Warm light across a quiet room." }, cold: { text: "Blue light." } } }, author: person, origin: "human_edit", summary: "Directions", lineage: { from: "human_input" } });
     const shotPlan = await readStudioStageCallView(w.rt, address, person, "shot-plan", options);
     await studioStageCall(w.rt, address, { person, stageId: "shot-plan", call: "accept", viewDigest: shotPlan.viewDigest }, options);
     const directions = await readStudioStageCallView(w.rt, address, person, "directions", options);
@@ -456,8 +456,8 @@ describe("decision-started storyboard study: when the board index appears", () =
     const w = await world();
     const epoch = await heldAndResumed(w);
     await setAgentExecutor(w.rt, address, { person, executor: "studio", expectedRevision: 0 });
-    await writeStudioArtifact(w.db, { ...address, artifactId: "premise", type: "premise", baseRevision: null, content: { schemaVersion: 1, statement: "A room changes as the day passes." }, author: person, origin: "human_edit", summary: "Premise" });
-    await writeStudioArtifact(w.db, { ...address, artifactId: "directions", type: "directions", baseRevision: null, content: { schemaVersion: 1, chosen: "warm", alternatives: { warm: { text: "Warm light across a quiet room." }, cold: { text: "Blue light." } } }, author: person, origin: "human_edit", summary: "Directions" });
+    await writeStudioArtifact(w.db, { ...address, artifactId: "premise", type: "premise", baseRevision: null, content: { schemaVersion: 1, statement: "A room changes as the day passes." }, author: person, origin: "human_edit", summary: "Premise", lineage: { from: "human_input" } });
+    await writeStudioArtifact(w.db, { ...address, artifactId: "directions", type: "directions", baseRevision: null, content: { schemaVersion: 1, chosen: "warm", alternatives: { warm: { text: "Warm light across a quiet room." }, cold: { text: "Blue light." } } }, author: person, origin: "human_edit", summary: "Directions", lineage: { from: "human_input" } });
     const directions = await readStudioStageCallView(w.rt, address, person, "directions", options);
     const callId = callIdOf(await studioStageCall(w.rt, address, { person, stageId: "directions", call: "accept", viewDigest: directions.viewDigest }, options));
     const index = await readAgentWorkIndex(w.db, address);

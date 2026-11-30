@@ -41,7 +41,7 @@ test("a candidate's recorded input digest equals the digest of the audio product
       author: w.person, origin: "human_edit" as const, summary: `First ${artifactId}`,
     }));
     const bound = bindCandidateInputDigests(before, writes);
-    for (const write of bound) await writeStudioArtifact(w.db, write, { clock: AUDIO_CLOCK });
+    for (const write of bound) await writeStudioArtifact(w.db, { ...write, lineage: { from: "sources", refs: [file] } }, { clock: AUDIO_CLOCK });
 
     const after = noShots(await loadStudioBindingState(w.db, w.address));
     for (const artifactId of ["timeline", "sound-edit"] as const) {
