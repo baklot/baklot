@@ -756,11 +756,22 @@ async function projectOnce(rt: StudioRuntime, address: StudioAddress, person: St
     let baseStatus = studioStageStatusOf(definition, notApplicable, engine, current, readinessBinding, version, production, person, options.reads.agentGrants, options.timeZone, [], [], scope.medium);
     if (module.status !== undefined && notApplicable === null && (definition.id === "release" || definition.id === "package" || !["failed", "held", "stale", "running", "waiting_provider", "waiting_agent", "cancelled"].includes(engine?.status ?? ""))) {
       const moduleStatus = await module.status({ db, address, definition, production, timeZone: options.timeZone, now: (rt.clock ?? Date.now)() });
-      // Release and Handoff report their own work: a released production reads Accepted whatever the package engine says, and Handoff work that is queued, stale or failed reads as that work, not as an old binding.
-      const released = definition.id === "release" && moduleStatus !== null;
-      const own = released || (definition.id === "package" && moduleStatus !== null);
-      const accepted = released && moduleStatus?.stamp === "passed" && current !== null && ("call" in current ? current.call === "accept" : current.outcome === "accepted");
-      baseStatus = studioStageStatusOf(definition, notApplicable, own ? null : engine, current, readinessBinding, version, production, person, options.reads.agentGrants, options.timeZone, [], [], scope.medium, accepted ? null : moduleStatus);
+      // Release's current call wins over an older voided freeze; Handoff reports its own work.
+      const releaseStatus = definition.id === "release" && moduleStatus !== null;
+      const own = releaseStatus || (definition.id === "package" && moduleStatus !== null);
+      let pendingRelease = false;
+      if (releaseStatus && moduleStatus?.stamp === "stale" && current === null) {
+        const subject = { kind: "production" as const };
+        const currentVersion = production.review.head?.current[studioSubjectKey("package", subject)];
+        const review = production.review.versions.find((item) => item.version.version === currentVersion
+          && item.version.stage === "package" && item.version.subject.kind === "production");
+        if (review !== undefined) {
+          const live = studioDecisionBinding(production.state, "package", subject);
+          pendingRelease = live.ok && HUMAN_CURRENCY_KEYS.every((key) => live.binding[key] === review.version.binding[key]);
+        }
+      }
+      const currentRelease = releaseStatus && (current !== null || pendingRelease);
+      baseStatus = studioStageStatusOf(definition, notApplicable, own ? null : engine, current, readinessBinding, version, production, person, options.reads.agentGrants, options.timeZone, [], [], scope.medium, currentRelease ? null : moduleStatus);
     }
     const status = studioSoundScreeningStatus(baseStatus, scope.medium, definition.id, version);
     let deliveryWork: StageProjection["deliveryWork"] = null;

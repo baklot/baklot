@@ -564,7 +564,7 @@ describe("release authority against a ready production", () => {
    { scenario: "failing check", word: "Accepted" },
    { scenario: "changed pin", word: "Accepted" },
    { scenario: "master specification", word: "Out of date" },
-   { scenario: "send back", word: "Out of date" },
+   { scenario: "send back", word: "Sent back" },
   ]);
  }, 240_000);
 
