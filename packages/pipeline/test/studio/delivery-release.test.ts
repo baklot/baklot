@@ -9,6 +9,7 @@ import type { PreparedStudioDecision } from "../../src/hosted/studio/review.ts";
 import { advanceFinalLock } from "../../src/hosted/studio/editorial/finishing-advance.ts";
 import { advanceStudioDeliveryWork, readLatestStudioDeliveryWork } from "../../src/hosted/studio/delivery/work.ts";
 import { studioPrepareStageDecision, studioRecordStageDecision, studioStageView, studioPinStageNote } from "../../src/hosted/studio/front-door.ts";
+import { readStudioProductionFrame, readStudioStageCallView, readStudioStageView } from "../../src/hosted/studio/stage-view.ts";
 import { loadStudioLayers } from "../../src/hosted/studio/effective.ts";
 import { readStudioLayerArtifact, sharedLayerTypes, studioLayerArtifactIndexPath, writeStudioLayerArtifacts } from "../../src/hosted/studio/scope-store.ts";
 import { MemoryStateDatabase } from "../../src/hosted/memory-state.ts";
@@ -588,7 +589,7 @@ describe("release authority against a ready production", () => {
    { scenario: "failing check", word: "Accepted" },
    { scenario: "changed pin", word: "Accepted" },
    { scenario: "master specification", word: "Out of date" },
-   { scenario: "send back", word: "Out of date" },
+   { scenario: "send back", word: "Sent back" },
   ]);
  }, 240_000);
 
@@ -860,8 +861,72 @@ describe("release authority against a ready production", () => {
    if (i === 899) throw new Error("rebuilt review copy did not finish");
    await Bun.sleep(200);
   }
+  const status = async (rt: StudioRuntime) => {
+   const page = await readStudioStageView(rt, ADDRESS, owner, "release", options());
+   const frame = await readStudioProductionFrame(rt, ADDRESS, owner, options());
+   const stamp = frame.phases.flatMap((phase) => phase.stages).find((stage) => stage.id === "release");
+   if (!stamp) throw new Error("frame has no Release stage");
+   return { page, frame: { stamp: stamp.stamp, word: stamp.word } };
+  };
+  const fork = () => {
+   const clone = new MemoryStateDatabase();
+   // The fixture snapshots the in-memory database just as fresh() does.
+   const memory = clone as unknown as { documents: Map<string, unknown> };
+   memory.documents = structuredClone(documents(db));
+   const { delivery: _delivery, editorial: _editorial, ...base } = runtime;
+   return { ...base, db: clone };
+  };
+  const before = await status(runtime);
+  expect({ page: before.page.status.word, frame: before.frame }).toEqual({
+   page: "Out of date", frame: { stamp: "stale", word: "Out of date" },
+  });
+  expect(await db.get(studioSharedFreezePath(ADDRESS))).not.toBeNull();
+
+  const sentRt = fork();
+  const message = "Change the new handoff before release.";
+  // Seed the note so the regression can reach the rejection even when the stale status blocks the note control.
+  const callView = await readStudioStageCallView(sentRt, ADDRESS, owner, "release", options());
+  const noteId = "note_new_release";
+  await sentRt.db.transaction(async (tx) => {
+   tx.set(studioStageNotePath(ADDRESS, "release", noteId), {
+    schemaVersion: 1, id: noteId, productionId: ADDRESS.productionId, stageId: "release",
+    madeOn: { version: callView.version, bindingDigest: callView.binding.digest }, anchor: null,
+    author: owner, body: message, createdAt: new Date(Date.now() - 60_000).toISOString(),
+   });
+   tx.set(studioStageNotesHeadPath(ADDRESS, "release"), {
+    format: STUDIO_STAGE_NOTE_HEAD_FORMAT, productionId: ADDRESS.productionId, stageId: "release",
+    notes: [{ id: noteId, answer: false, withdrawal: false }],
+   });
+  });
+  await record(sentRt, await prepare(sentRt, "send_back"));
+  const sent = await status(sentRt);
+  expect({ page: { stamp: sent.page.status.stamp, word: sent.page.status.word }, frame: sent.frame }).toEqual({
+   page: { stamp: "held", word: "Sent back" }, frame: { stamp: "held", word: "Sent back" },
+  });
+  expect(sent.page.call).toMatchObject({ kind: "made", outcome: "sent_back" });
+  expect(sent.page.notes).toEqual(expect.arrayContaining([expect.objectContaining({ body: message, state: "sent" })]));
+  const calls = await decisions(sentRt.db);
+  expect(calls.map((call) => call.decision)).toEqual(["approve", "reject"]);
+  expect(calls[1]!.version).not.toBe(calls[0]!.version);
+  expect(calls[1]!.reason).toBe(message);
+  expect(await readStudioRelease(sentRt.db, ADDRESS)).toBeNull();
+
+  const pendingRt = fork();
+  await prepare(pendingRt);
+  const pending = await status(pendingRt);
+  expect({ page: { stamp: pending.page.status.stamp, word: pending.page.status.word }, frame: pending.frame }).toEqual({
+   page: { stamp: "waiting_human", word: "Waiting for you" }, frame: { stamp: "waiting_human", word: "Waiting for you" },
+  });
+  await studioPinStageNote(pendingRt, ADDRESS, {
+   person: owner, stageId: "release", viewDigest: pending.page.viewDigest, body: "A note on the open version.", expectedEpoch: null,
+  }, options());
+
   await record(runtime, await prepare(runtime));
   expect(await readStudioRelease(db, ADDRESS)).not.toBeNull();
   expect(await readCurrentStudioSharedFreeze(db, ADDRESS)).not.toBeNull();
+  const accepted = await status(runtime);
+  expect({ page: { stamp: accepted.page.status.stamp, word: accepted.page.status.word }, frame: accepted.frame }).toEqual({
+   page: { stamp: "passed", word: "Accepted" }, frame: { stamp: "passed", word: "Accepted" },
+  });
  }, 240_000);
 });
