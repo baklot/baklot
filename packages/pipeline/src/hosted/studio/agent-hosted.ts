@@ -7,6 +7,7 @@ import { emptyActionOperationIndex, hostedActionOperationIndexPath, hostedOperat
 import { hostedActionPath, ProductionRepository, StateConflict, type Action, type Lease, type StateDatabase, type StateTransaction } from "../production-state.ts";
 import { StudioAdmissionHeld } from "./admission.ts";
 import { AGENT_WORK_ATTEMPT_LIMIT } from "./agent-answers.ts";
+import { studioHostedWorkCeiling } from "./agent-ceiling.ts";
 import { assembleAgentContext, STUDIO_AGENT_REVIEW_NOT_READY } from "./agent-context.ts";
 import { StudioConsentHeld, STUDIO_RECORDING_WORK_HELD_DETAIL } from "./audio/consent-fence.ts";
 import { instructionsFor, type StudioAgentSubjectMaker } from "./agent-instructions.ts";
@@ -18,8 +19,9 @@ import { validateAgentGeneration, validateAgentMade, validateAgentRead } from ".
 import { productionMedium } from "./commission-store.ts";
 import { studioArtifactPointerPath, studioDigest, type StudioGateActionPayload, type StudioRuntime } from "./contract.ts";
 import { asJson, assertStudioLease, outstandingStudioActions, studioProduction, type StudioAddress } from "./controller-core.ts";
+import { runHostedTextCall, submitted } from "./hosted-text-call.ts";
 import { STUDIO_AGENT_WORK_ACTION_FORMAT, STUDIO_AGENT_WORK_ACTION_KIND, STUDIO_GATE_ACTION_FORMAT, STUDIO_GATE_ACTION_KIND } from "./kind.ts";
-import { callStudioModel, StudioModelCallRefused, type StudioModelCallOptions, type StudioModelCallRequest, type StudioModelCallResult, type StudioModelPort } from "./model-call.ts";
+import { callStudioModel, type StudioModelCallOptions, type StudioModelPort } from "./model-call.ts";
 import { readStudioPolicy } from "./production.ts";
 import { assertStudioWorkActive, readStudioReviewedRelease, studioReleaseScope, StudioWorkStopped, type StudioReviewedResumeAct } from "./resume-hold.ts";
 import { loadStudioReviewItems, studioReviewMediaFor } from "./review-media.ts";
@@ -43,6 +45,11 @@ interface AgentActionPayload {
 }
 
 type Transition = { readonly workId: string; readonly lease: AgentWorkLease; readonly runner: AgentRunnerLease };
+/** The checked fields of one answer, whichever answer schema it was checked against. */
+type CheckedAnswer =
+  | { readonly read: NonNullable<StudioAgentOutput["read"]>; readonly answers: StudioAgentOutput["answers"] }
+  | { readonly generation: NonNullable<StudioAgentOutput["generation"]>; readonly answers: StudioAgentOutput["answers"] }
+  | { readonly made: NonNullable<StudioAgentOutput["made"]>; readonly answers: StudioAgentOutput["answers"] };
 class AgentMediaUnavailable extends Error { }
 /** Only a never-claimed, unlinked instrument omitted from this release is inert. */
 function unreviewedHeldInstrument(action: Action, address: StudioAddress, epoch: string, release: StudioReviewedResumeAct): boolean {
@@ -151,11 +158,6 @@ async function operationsOf(rt: StudioRuntime, address: StudioAddress, actionId:
   return operations;
 }
 
-function submitted(operation: ProviderOperation): boolean {
-  return operation.state !== "not_submitted" && operation.state !== "reserved"
-    && !(operation.state === "dispatching" && operation.dispatchConsumed === false);
-}
-
 /** P8 owns model selection, quotation, admission, dispatch and settlement. */
 export function createHostedAgentExecutor(options: StudioHostedAgentExecutorOptions): StudioHostedExecutor {
   return {
@@ -163,6 +165,9 @@ export function createHostedAgentExecutor(options: StudioHostedAgentExecutorOpti
       const output = await context.withWorkLease(async (lease): Promise<StudioAgentOutput | null> => {
         await assertStudioWorkActive(rt.db, address, lease.workEpoch ?? null);
         if (work.startedBy.person.kind !== "person") throw new StateConflict("agent work was not started by a person");
+        // The most this work may cost, set when the studio claims it and held across both attempts. It is the studio's own bound, not the account's
+        // executor choice at the time of the call: the owner can switch to the assistant after the claim, and the claimed work still sends.
+        const approved = await studioHostedWorkCeiling(rt, address, { stageId: work.stageId, kind: work.kind });
         const transition: Transition = { workId: work.workId, lease, runner: context.runner };
         const gate = work.kind === "read" && work.subject?.kind === "gate";
         const gateId = gate && work.subject?.kind === "gate" ? work.subject.actionId : null;
@@ -172,6 +177,10 @@ export function createHostedAgentExecutor(options: StudioHostedAgentExecutorOpti
         let actionLease: Lease | null = null;
         let actionClosed = false;
         let createdAction = false;
+        const activeLease = (): Lease => {
+          if (actionLease === null) throw new StateConflict("agent action claim was lost");
+          return actionLease;
+        };
         let ignoredHeld: { readonly epoch: string; readonly releaseDigest: string; readonly actions: readonly Action[] } | null = null;
         const assertIgnoredHeld = async (tx: StateTransaction): Promise<void> => {
           if (ignoredHeld === null) return;
@@ -363,7 +372,6 @@ export function createHostedAgentExecutor(options: StudioHostedAgentExecutorOpti
           const policy = await readStudioPolicy(rt.db, address);
           await assertStudioWorkActive(rt.db, address, lease.workEpoch ?? null);
           const pin = gate && options.gateReadPin ? await options.gateReadPin(rt, address, action.payload as unknown as StudioGateActionPayload) : null;
-          const baseRequest: StudioModelCallRequest = { operationClass, stationId: work.stageId, pin, instructions: instructions.text, parts: assembled.parts, schema: asJson(instructions.answerSchema), maxOutputTokens: instructions.maxOutputTokens };
           const readInput: StudioModelCallOptions["readInput"] = async (...args) => {
             try {
               await rt.db.transaction(async (tx) => { await assertIgnoredHeld(tx); await assertAgentWorkFenceInTransaction(tx, rt, address, fence, lease, context.runner); });
@@ -375,71 +383,53 @@ export function createHostedAgentExecutor(options: StudioHostedAgentExecutorOpti
               throw new AgentMediaUnavailable(STUDIO_AGENT_REVIEW_NOT_READY);
             }
           };
-          let steering: string | null = null;
-          let paidAttempts = 0;
-          while (paidAttempts < AGENT_WORK_ATTEMPT_LIMIT) {
-            const attempt = paidAttempts + 1;
-            if (gate) actionLease = await repository.renew(address.productionId, production.revision, actionLease, AGENT_STUDIO_LEASE_MS);
-            const request = steering === null ? baseRequest : { ...baseRequest, parts: [...baseRequest.parts, { kind: "text" as const, text: JSON.stringify({ validationFailure: steering }) }] };
-            let answer: StudioModelCallResult | null = null;
-            let answerDigest: string | null = null;
-            let failure: string | null = null;
-            await assertStudioWorkActive(rt.db, address, lease.workEpoch ?? null);
-            try {
-              answer = await callStudioModel(rt.db, address, { lease: actionLease, expectedRevision: production.revision }, request, options.port, {
-                logicalStepId: stepOf(work, attempt), keys: options.keys, readInput, ...(options.catalog ? { catalog: options.catalog } : {}),
-                commercial: policy.nonCommercial !== true, ...(rt.clock ? { clock: rt.clock } : {}), maxClockSkewMs: rt.maxClockSkewMs,
-                callerGuard: async (tx) => { await assertIgnoredHeld(tx); await assertAgentWorkFenceInTransaction(tx, rt, address, fence, lease, context.runner); await subjectMaker(tx, address, work); },
-              });
-              answerDigest = studioDigest(answer.answer);
-            } catch (error) {
-              if (error instanceof StudioWorkStopped) throw error;
-              await assertStudioWorkActive(rt.db, address, lease.workEpoch ?? null);
-              const observed = await operationsOf(rt, address, actionId, work);
-              for (const operation of observed) await recordAgentWorkOperation(rt, address, { ...transition, instructionsDigest: instructions.digest, contextDigest: assembled.context.digest, operationId: operation.id });
-              if (error instanceof StudioModelCallRefused) {
-                if (!observed.some((operation) => operation.id === error.operationId)) throw new StateConflict("the refused model operation is not in the action");
-                if (error.code !== "invalid_answer") return hold("submission_unknown", error.message);
-                const operation = await rt.db.get<ProviderOperation>(hostedOperationPath(address.accountId, error.operationId));
-                if (!operation || operation.state !== "settled") return hold("submission_unknown", "The earlier result has not settled.");
-                failure = error.failure?.kind === "parse" ? "The answer was not valid JSON."
-                  : error.failure?.kind === "schema" ? `Schema ${error.failure.schemaPath} failed ${error.failure.keyword}.` : error.message;
-              } else if (error instanceof StudioConsentHeld) return hold("binding_unavailable", STUDIO_RECORDING_WORK_HELD_DETAIL);
-              else if (error instanceof StudioAdmissionHeld) return hold(error.reason, error.detail);
-              else if (error instanceof StateConflict && error.message === "the review rendition is no longer current") {
-                if (observed.length === 0 && work.operationIds.length === 0 && await replacementReviewReady(rt, address, fence, transition)) return moved(!gate);
-                return hold("binding_unavailable", STUDIO_AGENT_REVIEW_NOT_READY);
-              } else if (error instanceof AgentMediaUnavailable || (error instanceof StateConflict && error.message === "the model input is missing or does not match its digest")) {
-                return hold("binding_unavailable", STUDIO_AGENT_REVIEW_NOT_READY);
-              } else throw error;
-            }
-            const members = await operationsOf(rt, address, actionId, work);
-            for (const operation of members) await recordAgentWorkOperation(rt, address, { ...transition, instructionsDigest: instructions.digest, contextDigest: assembled.context.digest, operationId: operation.id });
-            const paid = members.filter(submitted);
-            const paidSteps = new Set(paid.map((operation) => operation.logicalStepId));
-            if (paid.length !== attempt || paidSteps.size !== paid.length || !paidSteps.has(stepOf(work, attempt))) throw new StateConflict("agent paid attempt membership changed");
-            paidAttempts = paid.length;
-            if (answer !== null) {
-              if (answerDigest === null) throw new StateConflict("the agent answer digest is missing");
-              const operation = members.find((item) => item.id === answer!.operationId);
-              if (!operation || operation.state !== "settled" || operation.logicalStepId !== stepOf(work, attempt)) throw new StateConflict("the agent result is not settled");
-              const checked = instructions.answerSchemaName === "agent_read" ? validateAgentRead(work, answer.answer, assembled.context, medium)
-                : instructions.answerSchemaName === "agent_generation" ? validateAgentGeneration(work, answer.answer, assembled.context, medium)
-                  : await validateAgentMade(rt, address, work, answer.answer, assembled.context);
-              if (checked.valid) {
-                await rt.db.transaction(async (tx) => { await assertAgentWorkFenceInTransaction(tx, rt, address, fence, lease, context.runner); await subjectMaker(tx, address, work); });
-                const executor = { kind: "hosted" as const, provider: answer.provider, model: answer.model, clientId: null, promptDigest: `sha256:${operation.requestDigest}` };
-                const result = { workId: work.workId, kind: instructions.answerSchemaName === "agent_read" ? "read" as const : instructions.answerSchemaName === "agent_generation" ? "generation_request" as const : "made" as const, ...checked.value, answerDigest, executor } satisfies StudioAgentOutput;
-                if (gate) actionLease = await repository.renew(address.productionId, production.revision, actionLease, AGENT_STUDIO_LEASE_MS);
-                else await close("completed");
-                return result;
-              }
-              failure = checked.failures.map((item) => `${item.field}: ${item.reason}`).join("; ");
-            }
-            if (paidAttempts === AGENT_WORK_ATTEMPT_LIMIT) return hold("work_unusable", failure ?? "The answer could not be read.", { unusable: true });
-            steering = failure ?? "The answer did not match the requested schema.";
+          // A ceiling that could not be set is a refusal before any paid attempt, never a call with no bound.
+          if (approved.kind === "held") return hold(approved.reason, `no spending ceiling could be set for this work (${approved.reason}), so nothing was sent`);
+          const outcome = await runHostedTextCall<CheckedAnswer>({
+            operationClass,
+            stationId: work.stageId,
+            stepOf: (attempt) => stepOf(work, attempt),
+            baseRequest: { pin, instructions: instructions.text, parts: assembled.parts, schema: asJson(instructions.answerSchema), maxOutputTokens: instructions.maxOutputTokens },
+            validate: async (answer) => instructions.answerSchemaName === "agent_read" ? validateAgentRead(work, answer, assembled.context, medium)
+              : instructions.answerSchemaName === "agent_generation" ? validateAgentGeneration(work, answer, assembled.context, medium)
+                : await validateAgentMade(rt, address, work, answer, assembled.context),
+            renewLease: async () => {
+              if (gate) actionLease = await repository.renew(address.productionId, production.revision, activeLease(), AGENT_STUDIO_LEASE_MS);
+            },
+            assertActive: async () => { await assertStudioWorkActive(rt.db, address, lease.workEpoch ?? null); },
+            recordOperations: async () => {
+              const members = await operationsOf(rt, address, actionId, work);
+              for (const operation of members) await recordAgentWorkOperation(rt, address, { ...transition, instructionsDigest: instructions.digest, contextDigest: assembled.context.digest, operationId: operation.id });
+              return members;
+            },
+            readOperation: (operationId) => rt.db.get<ProviderOperation>(hostedOperationPath(address.accountId, operationId)),
+            callModel: (request, logicalStepId) => callStudioModel(rt.db, address, { lease: activeLease(), expectedRevision: production.revision }, request, options.port, {
+              logicalStepId, keys: options.keys, readInput, ...(options.catalog ? { catalog: options.catalog } : {}), ...(approved.kind === "priced" ? { ceilingMicros: approved.maximumMicros } : {}),
+              commercial: policy.nonCommercial !== true, ...(rt.clock ? { clock: rt.clock } : {}), maxClockSkewMs: rt.maxClockSkewMs,
+              callerGuard: async (tx) => { await assertIgnoredHeld(tx); await assertAgentWorkFenceInTransaction(tx, rt, address, fence, lease, context.runner); await subjectMaker(tx, address, work); },
+            }),
+          });
+          if (outcome.kind === "answered") {
+            await rt.db.transaction(async (tx) => { await assertAgentWorkFenceInTransaction(tx, rt, address, fence, lease, context.runner); await subjectMaker(tx, address, work); });
+            const executor = { kind: "hosted" as const, provider: outcome.answer.provider, model: outcome.answer.model, clientId: null, promptDigest: `sha256:${outcome.operation.requestDigest}` };
+            const result = { workId: work.workId, kind: instructions.answerSchemaName === "agent_read" ? "read" as const : instructions.answerSchemaName === "agent_generation" ? "generation_request" as const : "made" as const, ...outcome.value, answerDigest: outcome.answerDigest, executor } satisfies StudioAgentOutput;
+            if (gate) actionLease = await repository.renew(address.productionId, production.revision, activeLease(), AGENT_STUDIO_LEASE_MS);
+            else await close("completed");
+            return result;
           }
-          throw new StateConflict("agent attempt limit is invalid");
+          if (outcome.kind === "failed") return hold("work_unusable", outcome.failure ?? "The answer could not be read.", { unusable: true });
+          if (outcome.kind === "refused") {
+            if (outcome.error instanceof StudioAdmissionHeld) return hold(outcome.error.reason, outcome.error.detail);
+            // An invalid answer is refused here only when its operation has not settled.
+            return hold("submission_unknown", outcome.error.code === "invalid_answer" ? "The earlier result has not settled." : outcome.error.message);
+          }
+          const { error, operations } = outcome;
+          if (error instanceof StateConflict && error.message === "the review rendition is no longer current") {
+            if (operations.length === 0 && work.operationIds.length === 0 && await replacementReviewReady(rt, address, fence, transition)) return moved(!gate);
+            return hold("binding_unavailable", STUDIO_AGENT_REVIEW_NOT_READY);
+          }
+          if (error instanceof AgentMediaUnavailable || (error instanceof StateConflict && error.message === "the model input is missing or does not match its digest")) return hold("binding_unavailable", STUDIO_AGENT_REVIEW_NOT_READY);
+          throw error;
         } catch (error) {
           if (error instanceof StudioWorkStopped) throw error;
           await assertStudioWorkActive(rt.db, address, lease.workEpoch ?? null);

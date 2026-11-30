@@ -718,13 +718,16 @@ describe("Checks on the local stack", () => {
     await page.click(`a[href="${row?.href ?? ""}"]`);
     await page.waitForSelector('main[data-screen="check-set"][data-ready="true"]', { timeout: 20_000 });
     // Every read of the set the page makes from here on, in order, by the word it carried: the page's own reload and polls.
-    const words: string[] = [];
+    const reads: Promise<string | null>[] = [];
     page.on("response", (response) => {
       if (response.request().method() !== "GET" || new URL(response.url()).pathname !== "/api/studio/checks/still-decode-dimensions/image") return;
-      void response.json().then((body: { word?: string }) => words.push(body.word ?? ""), () => undefined);
+      reads.push(response.json().then((body: { word?: string }) => body.word ?? "", () => null));
     });
     await page.click('[data-action="check-run"]');
     await page.waitForFunction(() => document.querySelector('[data-action="check-accept"]:not(:disabled)') !== null, undefined, { timeout: 300_000 });
+    // The page can draw the finished run before this side has decoded the body of the read that carried it, so the reads made so far
+    // are settled, in the order the page made them, before their order is judged. A read whose body could not be decoded is left out.
+    const words = (await Promise.all(reads)).filter((word): word is string => word !== null);
     console.log(`set reads after Run: ${words.join(" -> ")}`);
     // While the run was in progress the page said so, and it read the set again by itself until the run had finished.
     if (words[0] === "In progress") expect(words.slice(1).some((word) => word !== "In progress")).toBe(true);
