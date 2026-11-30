@@ -115,7 +115,7 @@ async function world(operationClass: OperationClass, providers: readonly string[
  await commissionStudioProduction(db, { ...ADDRESS, budgetLimitMicros: 100_000, policy: f3Policy(), ...(options.routing === false ? {} : { classRouting: routing }) }, { clock: () => NOW });
  if (operationClass === "board-study") {
   await placeStudioProduction(db, ADDRESS, { kind: "person", accountId: ACCOUNT }, { client: { projectId: "own" }, part: null }, null, { clock: () => NOW });
-  for (const doc of f3Documents()) await writeStudioArtifact(db, { ...ADDRESS, artifactId: doc.artifactId, type: doc.type, baseRevision: null, content: doc.content, author: { kind: "person", accountId: ACCOUNT }, origin: "human_edit", summary: "Board fixture" }, { clock: () => NOW });
+  for (const doc of f3Documents()) await writeStudioArtifact(db, { lineage: { from: "human_input" }, ...ADDRESS, artifactId: doc.artifactId, type: doc.type, baseRevision: null, content: doc.content, author: { kind: "person", accountId: ACCOUNT }, origin: "human_edit", summary: "Board fixture" }, { clock: () => NOW });
  }
  const budget = new BudgetRepository(db, ACCOUNT);
  if (options.library) await ensureStudioLibrary(db, ACCOUNT);
@@ -167,7 +167,7 @@ async function inputMedia(w: Harness, kind: "image" | "video" | "audio", address
  const artifactId = `${type}/input/1`;
  const owned = createOwnedArtifactStore({ accountId: ACCOUNT, source: { productionId: address.productionId, unitId: `input-${kind}`, operation: "fixture" }, state: w.db, store: w.store });
  const stored = await owned.put(`input:${kind}:${address.productionId}`, mediaType);
- await writeStudioArtifact(w.db, { ...address, artifactId, type, baseRevision: null, content: null, digest: stored.digest, author: { kind: "system", component: "test" }, origin: "transform", summary: `input ${kind}`, inputs: [], inputDigest: studioDigest({ kind }) }, { clock: () => NOW });
+ await writeStudioArtifact(w.db, { lineage: { from: "no_recording_content" }, ...address, artifactId, type, baseRevision: null, content: null, digest: stored.digest, author: { kind: "system", component: "test" }, origin: "transform", summary: `input ${kind}`, inputs: [], inputDigest: studioDigest({ kind }) }, { clock: () => NOW });
  return { artifactId, revision: 1, digest: stored.digest, mediaType, durationSeconds: kind === "image" ? null : 999 };
 }
 
@@ -311,7 +311,7 @@ async function decideBoard(db: StateDatabase, version: number, decision: { reado
 async function greenlitSources(providers: readonly string[] = ["kie"]): Promise<Harness & { readonly board: number }> {
  const w = await world("temp-score", providers);
  await placeStudioProduction(w.db, ADDRESS, { kind: "person", accountId: ACCOUNT }, { client: { projectId: "own" }, part: null }, null, { clock: () => NOW });
- for (const doc of f3Documents()) await writeStudioArtifact(w.db, { ...ADDRESS, artifactId: doc.artifactId, type: doc.type, baseRevision: null, content: doc.content, author: { kind: "person", accountId: ACCOUNT }, origin: "human_edit", summary: "Animatic source fixture" }, { clock: () => NOW });
+ for (const doc of f3Documents()) await writeStudioArtifact(w.db, { lineage: { from: "human_input" }, ...ADDRESS, artifactId: doc.artifactId, type: doc.type, baseRevision: null, content: doc.content, author: { kind: "person", accountId: ACCOUNT }, origin: "human_edit", summary: "Animatic source fixture" }, { clock: () => NOW });
  const bound = studioGateBinding(await loadStudioBindingState(w.db, ADDRESS, f3Release()), INTENT_UNIT, "greenlight");
  if (!bound.ok) throw new Error(`the greenlight is not bound: ${bound.reasons.join("; ")}`);
  const production = await studioProduction(w.db, ADDRESS);
@@ -411,7 +411,7 @@ async function publisherWorld() {
 async function replacePublisherInput(w: Harness, input: StudioInputRef): Promise<void> {
  const owned = createOwnedArtifactStore({ accountId: ACCOUNT, source: { productionId: ADDRESS.productionId, unitId: "replacement", operation: "fixture" }, state: w.db, store: w.store });
  const replacement = await owned.put("new input revision", input.mediaType);
- await writeStudioArtifact(w.db, { ...ADDRESS, artifactId: input.artifactId, type: "shot-still", baseRevision: input.revision, content: null, digest: replacement.digest, author: { kind: "system", component: "test" }, origin: "transform", summary: "Updated input", inputs: [], inputDigest: studioDigest({ replacement: true }) }, { clock: () => NOW });
+ await writeStudioArtifact(w.db, { lineage: { from: "no_recording_content" }, ...ADDRESS, artifactId: input.artifactId, type: "shot-still", baseRevision: input.revision, content: null, digest: replacement.digest, author: { kind: "system", component: "test" }, origin: "transform", summary: "Updated input", inputs: [], inputDigest: studioDigest({ replacement: true }) }, { clock: () => NOW });
 }
 
 const classes: readonly OperationClass[] = ["poc-study", "board-study", "still-edit", "shot-edit", "model-3d", "scratch-narration", "final-voice", "sound-effect", "lip-sync", "temp-score", "score"];
@@ -723,7 +723,7 @@ describe("studio media jobs", () => {
    const artifactId = library ? "client/client-1/source/base" : "source/base";
    const owned = createOwnedArtifactStore({ accountId: ACCOUNT, source: { productionId: address.productionId, unitId: "source-base", operation: "fixture" }, state: w.db, store: w.store });
    const stored = await owned.put("library source image", "image/png");
-   await writeStudioArtifact(w.db, { ...address, artifactId, type: "source", baseRevision: null, content: null, digest: stored.digest, author: { kind: "system", component: "test" }, origin: "transform", summary: "Source image", inputs: [], inputDigest: studioDigest({ source: true }) }, { clock: () => NOW });
+   await writeStudioArtifact(w.db, { lineage: { from: "no_recording_content" }, ...address, artifactId, type: "source", baseRevision: null, content: null, digest: stored.digest, author: { kind: "system", component: "test" }, origin: "transform", summary: "Source image", inputs: [], inputDigest: studioDigest({ source: true }) }, { clock: () => NOW });
    const base: StudioInputRef = { artifactId, revision: 1, digest: stored.digest, mediaType: "image/png", durationSeconds: null };
    const job: StudioMediaJobInput = { ...input, draft: { ...input.draft, base }, technique: "stage-real-product" };
    if (library) {
@@ -860,7 +860,7 @@ describe("studio media jobs", () => {
   const w = await world("shot-still", ["fal"]);
   const owned = createOwnedArtifactStore({ accountId: ACCOUNT, source: { productionId: ADDRESS.productionId, unitId: "source-control", operation: "fixture" }, state: db, store: w.store });
   const control = await owned.put("a real source", "image/png");
-  await writeStudioArtifact(db, { ...ADDRESS, artifactId: "source/control", type: "source", baseRevision: null, content: null, digest: control.digest, author: { kind: "system", component: "test" }, origin: "transform", summary: "A source", inputs: [], inputDigest: studioDigest({ source: true }) }, { clock: () => NOW });
+  await writeStudioArtifact(db, { lineage: { from: "no_recording_content" }, ...ADDRESS, artifactId: "source/control", type: "source", baseRevision: null, content: null, digest: control.digest, author: { kind: "system", component: "test" }, origin: "transform", summary: "A source", inputs: [], inputDigest: studioDigest({ source: true }) }, { clock: () => NOW });
   await installProduceForTechniqueTest(db);
   const { runtime, fake } = falImageRuntime(w);
   const sources = loadStudioStageRegistry().byId.sources;
@@ -913,7 +913,7 @@ describe("studio media jobs", () => {
   const input = await inputFor(w, "lip-sync");
   if (input.draft.kind !== "lip_sync") throw new Error("wrong fixture");
   const audio = { ...input.draft.audio, artifactId: "voice/provider-proof-voice/1" };
-  await writeStudioArtifact(w.db, {
+  await writeStudioArtifact(w.db, { lineage: { from: "no_recording_content" },
    ...ADDRESS, artifactId: audio.artifactId, type: "voice-take", baseRevision: null, content: null, digest: audio.digest,
    author: { kind: "system", component: "provider-proof" }, origin: "transform", summary: "Local voice input",
    inputs: [], inputDigest: studioDigest({ input: audio.artifactId }),
@@ -950,7 +950,7 @@ describe("studio media jobs", () => {
    const artifactId = `shot-contract/${shotId}`;
    const shot = await readStudioArtifact(w.db, { ...ADDRESS, artifactId });
    if (!shot || !shot.content || Array.isArray(shot.content) || typeof shot.content !== "object") throw new Error("shot missing");
-   await writeStudioArtifact(w.db, { ...ADDRESS, artifactId, type: "shot-contract", baseRevision: shot.pointer.revision, content: { ...shot.content, prohibitions: [{ kind: "generated_imagery", detail: "No generated imagery." }] }, author: { kind: "person", accountId: ACCOUNT }, origin: "human_edit", summary: "Prohibit generated imagery" }, { clock: () => NOW });
+   await writeStudioArtifact(w.db, { lineage: { from: "human_input" }, ...ADDRESS, artifactId, type: "shot-contract", baseRevision: shot.pointer.revision, content: { ...shot.content, prohibitions: [{ kind: "generated_imagery", detail: "No generated imagery." }] }, author: { kind: "person", accountId: ACCOUNT }, origin: "human_edit", summary: "Prohibit generated imagery" }, { clock: () => NOW });
    const base = await inputFor(w, "board-study");
    await expect(enqueueStudioMediaJob(w.db, ADDRESS, { ...base, result: { ...base.result, artifactId: `board-study/${shotId}` } })).rejects.toThrow("prohibits generated imagery");
    expect(w.sent).toEqual([]);
@@ -963,7 +963,7 @@ describe("studio media jobs", () => {
   const queued = await enqueueStudioMediaJob(w.db, ADDRESS, await inputFor(w, "board-study"), { clock: () => NOW });
   const shot = await readStudioArtifact(w.db, { ...ADDRESS, artifactId: "shot-contract/SH02" });
   if (!shot || !shot.content || Array.isArray(shot.content) || typeof shot.content !== "object") throw new Error("shot missing");
-  await writeStudioArtifact(w.db, { ...ADDRESS, artifactId: "shot-contract/SH02", type: "shot-contract", baseRevision: shot.pointer.revision, content: { ...shot.content, prohibitions: [{ kind: "generated_imagery", detail: "No generated imagery." }] }, author: { kind: "person", accountId: ACCOUNT }, origin: "human_edit", summary: "Prohibit generated imagery" }, { clock: () => NOW });
+  await writeStudioArtifact(w.db, { lineage: { from: "human_input" }, ...ADDRESS, artifactId: "shot-contract/SH02", type: "shot-contract", baseRevision: shot.pointer.revision, content: { ...shot.content, prohibitions: [{ kind: "generated_imagery", detail: "No generated imagery." }] }, author: { kind: "person", accountId: ACCOUNT }, origin: "human_edit", summary: "Prohibit generated imagery" }, { clock: () => NOW });
   expect((await advanceStudioMediaJob(w.db, ADDRESS, queued.actionId, w.runtime)).kind).toBe("held");
   expect((await readStudioMediaJob(w.db, ADDRESS, queued.actionId)).outcome).toMatchObject({ outcome: "held", reason: "prohibition" });
   expect(w.sent).toEqual([]);
@@ -1398,7 +1398,7 @@ describe("studio media jobs", () => {
 
  test("a library rejects a document without writing its content", async () => {
   const w = await world("temp-score", ["kie"], { library: true });
-  await expect(writeStudioArtifact(w.db, { ...LIBRARY, artifactId: "brief", type: "brief", baseRevision: null, content: { schemaVersion: 1 }, author: { kind: "system", component: "test" }, origin: "transform", summary: "not allowed", inputs: [], inputDigest: studioDigest({}) })).rejects.toThrow(/documents cannot be written/);
+  await expect(writeStudioArtifact(w.db, { lineage: { from: "no_recording_content" }, ...LIBRARY, artifactId: "brief", type: "brief", baseRevision: null, content: { schemaVersion: 1 }, author: { kind: "system", component: "test" }, origin: "transform", summary: "not allowed", inputs: [], inputDigest: studioDigest({}) })).rejects.toThrow(/documents cannot be written/);
   expect(await readStudioArtifact(w.db, { ...LIBRARY, artifactId: "brief" })).toBeNull();
  });
 
@@ -1414,7 +1414,7 @@ describe("studio media jobs", () => {
  test("the production's generated-imagery prohibition holds an image job", async () => {
   const w = await world("poc-study", ["fal"]);
   const content: Json = { schemaVersion: 1, timebase: { kind: "picture", aspect: "16:9", resolution: { width: 320, height: 180 }, fps: 24, envelope: { minFrames: 24, maxFrames: 240 } }, prohibitions: [{ kind: "generated_imagery", detail: "No generated images." }], rightsRequirements: [] };
-  await writeStudioArtifact(w.db, { ...ADDRESS, artifactId: "constraints", type: "constraints", baseRevision: null, content, author: { kind: "system", component: "test" }, origin: "transform", summary: "Production constraints", inputs: [], inputDigest: studioDigest({}) });
+  await writeStudioArtifact(w.db, { lineage: { from: "no_recording_content" }, ...ADDRESS, artifactId: "constraints", type: "constraints", baseRevision: null, content, author: { kind: "system", component: "test" }, origin: "transform", summary: "Production constraints", inputs: [], inputDigest: studioDigest({}) });
   const queued = await enqueueStudioMediaJob(w.db, ADDRESS, await inputFor(w, "poc-study"));
   await advanceStudioMediaJob(w.db, ADDRESS, queued.actionId, w.runtime);
   expect((await readStudioMediaJob(w.db, ADDRESS, queued.actionId)).outcome).toMatchObject({ outcome: "held", reason: "prohibition" });
@@ -1514,7 +1514,7 @@ describe("studio media jobs", () => {
   const queued = await enqueueStudioMediaJob(w.db, ADDRESS, input);
   const owned = createOwnedArtifactStore({ accountId: ACCOUNT, source: { productionId: ADDRESS.productionId, unitId: "other", operation: "fixture" }, state: w.db, store: w.store });
   const stored = await owned.put("other result", "image/png");
-  await writeStudioArtifact(w.db, { ...ADDRESS, artifactId: input.result.artifactId, type: "board-study", baseRevision: null, content: null, digest: stored.digest, author: { kind: "system", component: "test" }, origin: "transform", summary: "Other result", inputs: [], inputDigest: studioDigest({}) });
+  await writeStudioArtifact(w.db, { lineage: { from: "no_recording_content" }, ...ADDRESS, artifactId: input.result.artifactId, type: "board-study", baseRevision: null, content: null, digest: stored.digest, author: { kind: "system", component: "test" }, origin: "transform", summary: "Other result", inputs: [], inputDigest: studioDigest({}) });
   await advanceStudioMediaJob(w.db, ADDRESS, queued.actionId, w.runtime);
   expect((await readStudioMediaJob(w.db, ADDRESS, queued.actionId)).outcome).toMatchObject({ outcome: "held", reason: "prohibition" });
   expect(await readOperationLedger(w.db, ACCOUNT, ADDRESS.productionId)).toEqual([]);
@@ -2159,7 +2159,7 @@ describe("studio media jobs", () => {
   const bytes = new Uint8Array(2 * 1024 * 1024).fill(0x5a);
   const owned = createOwnedArtifactStore({ accountId: ACCOUNT, source: { productionId: ADDRESS.productionId, unitId: "large-input", operation: "fixture" }, state: w.db, store: w.store });
   const stored = await owned.put(bytes, "image/png");
-  await writeStudioArtifact(w.db, { ...ADDRESS, artifactId: job.draft.base.artifactId, type: "shot-still", baseRevision: 1, content: null, digest: stored.digest, author: { kind: "system", component: "test" }, origin: "transform", summary: "Large input", inputs: [], inputDigest: studioDigest({ large: true }) }, { clock: () => NOW });
+  await writeStudioArtifact(w.db, { lineage: { from: "no_recording_content" }, ...ADDRESS, artifactId: job.draft.base.artifactId, type: "shot-still", baseRevision: 1, content: null, digest: stored.digest, author: { kind: "system", component: "test" }, origin: "transform", summary: "Large input", inputs: [], inputDigest: studioDigest({ large: true }) }, { clock: () => NOW });
   const input = { ...job.draft.base, revision: 2, digest: stored.digest };
   const queued = await enqueueStudioMediaJob(w.db, ADDRESS, { ...job, draft: { ...job.draft, base: input } });
   const production = await w.db.get<Production>(hostedProductionPath(ACCOUNT, ADDRESS.productionId));
@@ -2187,7 +2187,7 @@ describe("studio media jobs", () => {
   const bytes = new Uint8Array(2 * 1024 * 1024).fill(0x33);
   const owned = createOwnedArtifactStore({ accountId: ACCOUNT, source: { productionId: ADDRESS.productionId, unitId: "remote-input", operation: "fixture" }, state: w.db, store: w.store });
   const stored = await owned.put(bytes, "image/png");
-  await writeStudioArtifact(w.db, { ...ADDRESS, artifactId: job.draft.base.artifactId, type: "shot-still", baseRevision: 1, content: null, digest: stored.digest, author: { kind: "system", component: "test" }, origin: "transform", summary: "Remote input", inputs: [], inputDigest: studioDigest({ remote: true }) }, { clock: () => NOW });
+  await writeStudioArtifact(w.db, { lineage: { from: "no_recording_content" }, ...ADDRESS, artifactId: job.draft.base.artifactId, type: "shot-still", baseRevision: 1, content: null, digest: stored.digest, author: { kind: "system", component: "test" }, origin: "transform", summary: "Remote input", inputs: [], inputDigest: studioDigest({ remote: true }) }, { clock: () => NOW });
   const input = { ...job.draft.base, revision: 2, digest: stored.digest };
   const queued = await enqueueStudioMediaJob(w.db, ADDRESS, { ...job, draft: { ...job.draft, base: input } });
   const production = await w.db.get<Production>(hostedProductionPath(ACCOUNT, ADDRESS.productionId));
@@ -2388,7 +2388,7 @@ describe("studio media jobs", () => {
   for (const [operationClass, provider, artifactId] of [["temp-score", "kie", "temp-score"], ["scratch-narration", "atlasCloud", "scratch-narration/l1"]] as const) {
    const w = await world(operationClass, [provider]);
    await placeStudioProduction(w.db, ADDRESS, { kind: "person", accountId: ACCOUNT }, { client: { projectId: "own" }, part: null }, null, { clock: () => NOW });
-   for (const doc of f3Documents()) await writeStudioArtifact(w.db, { ...ADDRESS, artifactId: doc.artifactId, type: doc.type, baseRevision: null, content: doc.content, author: { kind: "person", accountId: ACCOUNT }, origin: "human_edit", summary: "Animatic source fixture" }, { clock: () => NOW });
+   for (const doc of f3Documents()) await writeStudioArtifact(w.db, { lineage: { from: "human_input" }, ...ADDRESS, artifactId: doc.artifactId, type: doc.type, baseRevision: null, content: doc.content, author: { kind: "person", accountId: ACCOUNT }, origin: "human_edit", summary: "Animatic source fixture" }, { clock: () => NOW });
    const graph = studioArtifactInputDigest(await loadStudioBindingState(w.db, ADDRESS), artifactId);
    if (!graph.ok) throw new Error(`the graph has no input digest for ${artifactId}: ${graph.reasons.join("; ")}`);
    const base = await inputFor(w, operationClass);
@@ -2450,7 +2450,7 @@ describe("studio media jobs", () => {
   const queued = await enqueueStudioMediaJob(w.db, ADDRESS, await scoreSource(w), { clock: () => NOW });
   const owned = createOwnedArtifactStore({ accountId: ACCOUNT, source: { productionId: ADDRESS.productionId, unitId: "board-fixture", operation: "replacement" }, state: w.db, store: w.store });
   const stored = await owned.put("a board the approval never covered", "image/png");
-  await writeStudioArtifact(w.db, { ...ADDRESS, artifactId: "board", type: "board", baseRevision: null, content: null, digest: stored.digest, author: { kind: "system", component: "test" }, origin: "transform", summary: "Another board", inputs: [], inputDigest: studioDigest({ board: true }) }, { clock: () => NOW });
+  await writeStudioArtifact(w.db, { lineage: { from: "no_recording_content" }, ...ADDRESS, artifactId: "board", type: "board", baseRevision: null, content: null, digest: stored.digest, author: { kind: "system", component: "test" }, origin: "transform", summary: "Another board", inputs: [], inputDigest: studioDigest({ board: true }) }, { clock: () => NOW });
   expect((await advanceStudioMediaJob(w.db, ADDRESS, queued.actionId, w.runtime)).kind).toBe("held");
   expect((await readStudioMediaJob(w.db, ADDRESS, queued.actionId)).outcome).toMatchObject({ outcome: "held", reason: "prohibition", detail: STUDIO_GREENLIGHT_HELD_DETAIL });
   expect(w.sent).toEqual([]);

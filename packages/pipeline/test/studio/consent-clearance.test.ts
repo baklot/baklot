@@ -4,9 +4,10 @@ import { join, posix } from "node:path";
 import { fileURLToPath } from "node:url";
 import { MemoryStateDatabase } from "../../src/hosted/memory-state.ts";
 import {
-  consumeStudioConsentClearance, consumeStudioConsentWireGrant, issueStudioConsentWireClearance, prepareStudioConsentFence,
+  consumeStudioConsentClearance, consumeStudioConsentWireGrant, issueStudioConsentWireClearance, prepareStudioConsentFence, writeStudioDecision,
   revokeStudioConsentWireClearance, withStudioConsentClearance, type StudioConsentClearance, type StudioConsentWireClearance,
 } from "../../src/hosted/studio/audio/consent-fence.ts";
+import type { StateTransaction } from "../../src/hosted/production-state.ts";
 
 const address = { accountId: "account", productionId: "production" };
 const at = "2026-01-01T00:00:00.000Z";
@@ -69,6 +70,28 @@ test("a wire grant is spent once, bound to its operation, and dies with a transa
   const orphan = { clearance: rolledBack.clearance!, address, operationId: "op-3", nonce: "nonce-3", transportDigest: "digest-3" };
   revokeStudioConsentWireClearance(orphan.clearance);
   expect(() => consumeStudioConsentWireGrant(orphan)).toThrow("recording consent wire clearance unavailable");
+});
+
+test("a decision write runs only inside its own transaction, with a clearance that is spent once", async () => {
+  const db = new MemoryStateDatabase();
+  const picture = await pictureFence();
+  const writes: string[] = [];
+  await db.transaction((tx) => withStudioConsentClearance(tx, address, at, picture, async (clearance) => {
+    writeStudioDecision(tx, address, clearance, () => { writes.push("first"); });
+    expect(() => writeStudioDecision(tx, address, clearance, () => { writes.push("second"); })).toThrow("recording consent clearance unavailable");
+  }));
+  expect(writes).toEqual(["first"]);
+});
+
+test("a decision clearance cannot write through another transaction", async () => {
+  const db = new MemoryStateDatabase();
+  const picture = await pictureFence();
+  const other = { async get<T>(_path: string): Promise<T | null> { return null; } } as unknown as StateTransaction;
+  let wrote = false;
+  await db.transaction((tx) => withStudioConsentClearance(tx, address, at, picture, async (clearance) => {
+    expect(() => writeStudioDecision(other, address, clearance, () => { wrote = true; })).toThrow("recording consent clearance unavailable");
+  }));
+  expect(wrote).toBe(false);
 });
 
 // Source boundary: the brand and the raw transports are reachable only through their named modules.

@@ -132,7 +132,7 @@ describe("shared effective documents", () => {
     await seedLegacyStarter(db, address, clock);
     const original = await readStudioArtifact(db, { ...address, artifactId: "canon" });
     if (original?.content === null || original === null) throw new Error("missing starter canon");
-    const duplicate = await prepareStudioArtifactWrite(db, { ...address, artifactId: "canon/local", type: "canon", baseRevision: null, content: original.content, author: person, origin: "human_edit", summary: "Legacy canon" });
+    const duplicate = await prepareStudioArtifactWrite(db, { lineage: { from: "human_input" }, ...address, artifactId: "canon/local", type: "canon", baseRevision: null, content: original.content, author: person, origin: "human_edit", summary: "Legacy canon" });
     await db.transaction(async (tx) => { const revision = await prepareStudioArtifactRevision(tx, duplicate, at); writePreparedStudioArtifactRevisions(tx, [revision]); });
     await placed(db);
     await expect(readStudioEffectiveDocument(db, address, "canon")).rejects.toBeInstanceOf(StateValueIntegrityError);
@@ -143,7 +143,7 @@ describe("shared effective documents", () => {
     await seedLegacyStarter(db, address, clock);
     const original = await readStudioArtifact(db, { ...address, artifactId: "canon" });
     if (original?.content === null || original === null || typeof original.content !== "object" || Array.isArray(original.content) || !Array.isArray(original.content.entries)) throw new Error("missing starter canon");
-    const local = await prepareStudioArtifactWrite(db, { ...address, artifactId: "canon/local", type: "canon", baseRevision: null, content: canon("production", [entry("style:local")]), author: person, origin: "human_edit", summary: "Legacy canon" });
+    const local = await prepareStudioArtifactWrite(db, { lineage: { from: "human_input" }, ...address, artifactId: "canon/local", type: "canon", baseRevision: null, content: canon("production", [entry("style:local")]), author: person, origin: "human_edit", summary: "Legacy canon" });
     await db.transaction(async (tx) => { const revision = await prepareStudioArtifactRevision(tx, local, at); writePreparedStudioArtifactRevisions(tx, [revision]); });
     const layer = await placed(db);
     await putLayer(db, layer, "canon", "canon", canon("series", [entry("style:shared")]));

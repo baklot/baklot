@@ -148,7 +148,7 @@ describe("interpretation quote and ceiling", () => {
    ...scriptedInterpreter(() => ({ kind: "held", reason: "quote_unavailable", detail: "not sent" })),
    quote: async () => {
     const content = JSON.parse(JSON.stringify(STARTER_SCRIPT).replace("Energy storage", "Battery storage")) as Json;
-    await writeStudioArtifact(db, {
+    await writeStudioArtifact(db, { lineage: { from: "human_input" },
      ...address, artifactId: "script", type: "script", baseRevision: 1, content,
      author: OWNER, origin: "change_request", proposalId: "prop_fixture", summary: "A revised script"
     });
@@ -189,7 +189,7 @@ describe("interpretation quote and ceiling", () => {
     ...scriptedInterpreter(async () => {
      if (move) {
       const content = JSON.parse(JSON.stringify(STARTER_SCRIPT).replace("Energy storage", "Battery storage")) as Json;
-      await writeStudioArtifact(db, {
+      await writeStudioArtifact(db, { lineage: { from: "human_input" },
        ...address, artifactId: "script", type: "script", baseRevision: 1, content,
        author: OWNER, origin: "human_edit", summary: "The target changed during interpretation."
       });
@@ -275,7 +275,7 @@ describe("interpretation quote and ceiling", () => {
    interpret: async (...args: Parameters<typeof upstream.interpret>) => {
     await upstream.interpret(...args);
     const content = JSON.parse(JSON.stringify(STARTER_SCRIPT).replace("Energy storage", "Battery storage")) as Json;
-    await writeStudioArtifact(db, { ...address, artifactId: "script", type: "script", baseRevision: 1, content, author: owner, origin: "change_request", proposalId: "prop_fixture", summary: "Moved after the paid answer" });
+    await writeStudioArtifact(db, { lineage: { from: "human_input" }, ...address, artifactId: "script", type: "script", baseRevision: 1, content, author: owner, origin: "change_request", proposalId: "prop_fixture", summary: "Moved after the paid answer" });
     throw new StudioQuotedTargetMoved();
    },
   };
@@ -1258,7 +1258,7 @@ describe("paid change recovery fences", () => {
   if (operation === undefined) throw new Error("operation missing");
   await db.transaction(async (tx) => { tx.delete(savedAnswerPath(address, operation.id)); });
   const content = JSON.parse(JSON.stringify(STARTER_SCRIPT).replace("Energy storage", "Moved after loss")) as Json;
-  await writeStudioArtifact(db, {
+  await writeStudioArtifact(db, { lineage: { from: "human_input" },
    ...address, artifactId: "script", type: "script", baseRevision: 1, content,
    author: owner, origin: "human_edit", summary: "The target changed after the old response was lost."
   });
@@ -1468,7 +1468,7 @@ describe("paid change recovery fences", () => {
   const fault = crashAfter(db, "finished", marker);
   await expect(sendStudioChange(runtimeOver(fault.db, interpreterFor(fault.db, fakes), clock), address, { person: owner, requestId })).rejects.toThrow();
   const content = JSON.parse(JSON.stringify(STARTER_SCRIPT).replace("Energy storage", "Moved target")) as Json;
-  await writeStudioArtifact(db, {
+  await writeStudioArtifact(db, { lineage: { from: "human_input" },
    ...address, artifactId: "script", type: "script", baseRevision: 1, content,
    author: owner, origin: "human_edit", summary: "The target changed."
   });
@@ -1504,7 +1504,7 @@ describe("paid change recovery fences", () => {
   try {
    await Promise.race([received.promise, original.then(() => { throw new Error("send ended before the response pause"); })]);
    const content = JSON.parse(JSON.stringify(STARTER_SCRIPT).replace("Energy storage", "Moved during send")) as Json;
-   await writeStudioArtifact(db, {
+   await writeStudioArtifact(db, { lineage: { from: "human_input" },
     ...address, artifactId: "script", type: "script", baseRevision: 1, content,
     author: owner, origin: "human_edit", summary: "The target changed during the provider call."
    });

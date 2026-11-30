@@ -85,7 +85,7 @@ describe("editorial candidate review versions", () => {
       const { timeline, sound } = editorialFixture();
       if (current) {
         for (const [artifactId, content] of [["timeline", timeline], ["sound-edit", sound]] as const) {
-          await writeStudioArtifact(db, { ...TEST_ADDRESS, artifactId, type: artifactId, baseRevision: null, content: content as unknown as Json, author: OWNER, origin: "human_edit", summary: "Current cut" }, { clock });
+          await writeStudioArtifact(db, { lineage: { from: "human_input" }, ...TEST_ADDRESS, artifactId, type: artifactId, baseRevision: null, content: content as unknown as Json, author: OWNER, origin: "human_edit", summary: "Current cut" }, { clock });
         }
         await rederiveStudioEditDecision(db, TEST_ADDRESS, { clock });
       }

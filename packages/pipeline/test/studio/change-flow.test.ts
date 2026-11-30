@@ -72,7 +72,7 @@ describe("an unresolved send is refused by name, never resent, and writes nothin
 
 test("accepting an alternate script id uses its type's stage and replay does not duplicate its continuation", async () => {
  const db = await startedProduction();
- await writeStudioArtifact(db, { ...ADDRESS, artifactId: "script-alt", type: "script", baseRevision: null, content: STARTER_SCRIPT, author: OWNER, origin: "human_edit", summary: "Alternate script" }, { clock });
+ await writeStudioArtifact(db, { lineage: { from: "human_input" }, ...ADDRESS, artifactId: "script-alt", type: "script", baseRevision: null, content: STARTER_SCRIPT, author: OWNER, origin: "human_edit", summary: "Alternate script" }, { clock });
  const rt = runtimeOver(db, scriptedInterpreter(() => literalReplace(TEXT, STARTER_SCRIPT)));
  const request = await requestStudioChange(rt, ADDRESS, { ...REQUEST, artifactId: "script-alt" });
  if (request.kind !== "proposal") throw new Error("expected a proposal");
@@ -119,7 +119,7 @@ test("accepting an alternate script id uses its type's stage and replay does not
 
 test("a failed accepted-change continuation keeps its recorded stage when the historical base cannot be read", async () => {
  const db = await startedProduction();
- await writeStudioArtifact(db, { ...ADDRESS, artifactId: "script-alt", type: "script", baseRevision: null, content: STARTER_SCRIPT, author: OWNER, origin: "human_edit", summary: "Alternate script" }, { clock });
+ await writeStudioArtifact(db, { lineage: { from: "human_input" }, ...ADDRESS, artifactId: "script-alt", type: "script", baseRevision: null, content: STARTER_SCRIPT, author: OWNER, origin: "human_edit", summary: "Alternate script" }, { clock });
  const rt = runtimeOver(db, scriptedInterpreter(() => literalReplace(TEXT, STARTER_SCRIPT)));
  const request = await requestStudioChange(rt, ADDRESS, { ...REQUEST, artifactId: "script-alt" });
  if (request.kind !== "proposal") throw new Error("expected a proposal");

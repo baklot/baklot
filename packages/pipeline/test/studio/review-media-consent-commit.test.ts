@@ -36,7 +36,7 @@ async function fixture() {
     };
     const runtime = (store: StudioMediaStore = w.store, clock: () => number = AUDIO_CLOCK): StudioReviewRuntime =>
       ({ ...w.rt, clock, media: { ...w.media, store, tool, jobs: { async start() { return true; } } } });
-    const transcript = () => writeStudioArtifact(w.db, {
+    const transcript = () => writeStudioArtifact(w.db, { lineage: { from: "sources", refs: [file] },
       ...w.address, artifactId: `transcript/${AUDIO_ID}/1`, type: "transcript", baseRevision: null,
       content: { schemaVersion: 1, recordingId: AUDIO_ID, recording: file, words: [{ text: "Hello", startMs: 0, endMs: 300 }], text: "Hello" },
       author: { kind: "system", component: "studio.transcribe" }, origin: "transform", summary: "Transcribed", inputs: [file], inputDigest: file.digest,

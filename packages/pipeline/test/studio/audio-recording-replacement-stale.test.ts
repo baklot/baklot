@@ -45,7 +45,7 @@ test("replacing an audio take makes the authored cut stale and moves its cut-loc
     const state = async () => acceptedNoShots(await loadStudioBindingState(w.db, w.address, release.release));
     for (const [artifactId, content] of [["timeline", cut.timeline], ["sound-edit", cut.soundEdit]] as const) {
       const before = await state();
-      await writeStudioArtifact(w.db, {
+      await writeStudioArtifact(w.db, { lineage: { from: "human_input" },
         ...w.address, artifactId, type: artifactId, baseRevision: null,
         content: content as unknown as Json, inputDigest: inputDigest(before, artifactId),
         author: w.person, origin: "human_edit", summary: `First ${artifactId}`
@@ -109,7 +109,7 @@ test("replacing an audio take makes the authored cut stale and moves its cut-loc
     expect(locked.qualified.get("locked")?.get("cut")).toEqual({ artifactId: "edit-decision", digest: edit.digest });
     const bound = { ...before, qualified: locked.qualified };
     const program = await w.store.put({ ...w.address, unitId: "audio", operation: "graph-fixture" }, Buffer.from("mixed program"), "audio/wav");
-    await writeStudioArtifact(w.db, {
+    await writeStudioArtifact(w.db, { lineage: { from: "sources", refs: [{ artifactId: "edit-decision", revision: edit.revision, digest: edit.digest }, file] },
       ...w.address, artifactId: "program-mix", type: "program-mix", baseRevision: null,
       content: null, digest: program.digest, author: { kind: "system", component: "test" }, origin: "transform",
       inputs: [{ artifactId: "edit-decision", revision: edit.revision, digest: edit.digest }, file],
@@ -117,13 +117,13 @@ test("replacing an audio take makes the authored cut stale and moves its cut-loc
     }, { clock: AUDIO_CLOCK });
     expect(studioArtifactCurrency({ ...await state(), qualified: locked.qualified }, "program-mix").current).toBe(true);
     const captionState = { ...await state(), qualified: locked.qualified };
-    await writeStudioArtifact(w.db, {
+    await writeStudioArtifact(w.db, { lineage: { from: "human_input" },
       ...w.address, artifactId: "captions", type: "captions", baseRevision: null,
       content: { schemaVersion: 1, timingSource: "narration_cues", cues: [{ cueId: "first", text: "Original words", fromFrame: 0, toFrame: 30 }] },
       author: w.person, origin: "human_edit", inputDigest: inputDigest(captionState, "captions"), summary: "Captions"
     }, { clock: AUDIO_CLOCK });
     expect(studioArtifactCurrency({ ...await state(), qualified: locked.qualified }, "captions").current).toBe(true);
-    await writeStudioArtifact(w.db, {
+    await writeStudioArtifact(w.db, { lineage: { from: "sources", refs: [file] },
       ...w.address, artifactId: `transcript/${AUDIO_ID}/1`, type: "transcript", baseRevision: null,
       content: { schemaVersion: 1, recordingId: AUDIO_ID, recording: file, words: [{ text: "Corrected", startMs: 0, endMs: 300 }], text: "Corrected" },
       author: { kind: "system", component: "test" }, origin: "transform", inputs: [file], inputDigest: studioDigest(file), summary: "Transcript"
@@ -158,7 +158,7 @@ test("a picture timeline does not derive from a recording set", async () => {
     const timelineInput = STUDIO_DEPENDENCY_GRAPH.artifactTypes.timeline.inputs.find((input) => input.selector === "recording-set");
     expect(timelineInput).toMatchObject({ edge: "derives", requiredForMedium: ["audio"] });
     const before = inputDigest(state, "timeline");
-    await writeStudioArtifact(w.db, {
+    await writeStudioArtifact(w.db, { lineage: { from: "human_input" },
       ...w.address, artifactId: "recording-set", type: "recording-set", baseRevision: null,
       content: { schemaVersion: 1, items: [{ recordingId: AUDIO_ID, file: null }] }, author: w.person, origin: "human_edit", summary: "An unrelated recording set"
     }, { clock: AUDIO_CLOCK });

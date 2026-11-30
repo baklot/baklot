@@ -62,7 +62,7 @@ async function scenario() {
   await ensureStudioTitle(w.db, w.address, "A recorded conversation");
   const brief = await readStudioArtifact(w.db, { ...w.address, artifactId: "brief" });
   if (!brief || !brief.content || typeof brief.content !== "object" || Array.isArray(brief.content)) throw new Error("missing brief");
-  await writeStudioArtifact(w.db, { ...w.address, artifactId: "brief", type: "brief", baseRevision: brief.revision.revision,
+  await writeStudioArtifact(w.db, { lineage: { from: "human_input" }, ...w.address, artifactId: "brief", type: "brief", baseRevision: brief.revision.revision,
     content: { ...brief.content, form: "podcast", story: "factual essay", container: "episode" },
     author: w.person, origin: "human_edit", summary: "Sound-only brief" }, { clock: AUDIO_CLOCK });
   const head = await readStudioHead(w.db, w.address);
@@ -80,7 +80,7 @@ async function scenario() {
   const cut = studioAudioFirstCut([{ recordingId: AUDIO_ID, order: 1, file: oldTake, frames: 60 }], new Map(), 30);
   if (!cut) throw new Error("missing audio cut");
   for (const [id, content] of [["timeline", cut.timeline], ["sound-edit", cut.soundEdit]] as const) {
-    await writeStudioArtifact(w.db, { ...w.address, artifactId: id, type: id, baseRevision: null, content: content as unknown as Json, author: w.person, origin: "human_edit", summary: "Old cut" }, { clock: AUDIO_CLOCK });
+    await writeStudioArtifact(w.db, { lineage: { from: "human_input" }, ...w.address, artifactId: id, type: id, baseRevision: null, content: content as unknown as Json, author: w.person, origin: "human_edit", summary: "Old cut" }, { clock: AUDIO_CLOCK });
   }
   await rederiveStudioEditDecision(w.db, w.address, { clock: AUDIO_CLOCK });
   const edit = await readStudioArtifact(w.db, { ...w.address, artifactId: "edit-decision" });
@@ -298,7 +298,7 @@ test("Mix shows a candidate bound to the replacement edit, but not one bound to 
     const mixContent = { schemaVersion: 2, standard: "ebu-r128", rule: "normalize",
       program: { targetLufs: -23, toleranceLu: 0.2, maxLoudnessRangeLu: null, maxTruePeakDbfs: -1 },
       stems: { voice: { gainDb: 0 }, score: { gainDb: 0 }, bed: { gainDb: 0 }, effect: { gainDb: 0 } } };
-    const mix = await writeStudioArtifact(w.db, { ...w.address, artifactId: "mix", type: "mix", baseRevision: null,
+    const mix = await writeStudioArtifact(w.db, { lineage: { from: "sources", refs: [w.editRef] }, ...w.address, artifactId: "mix", type: "mix", baseRevision: null,
       content: mixContent, author: w.person, origin: "human_edit", summary: "Old mix", inputs: [w.editRef] }, { clock: AUDIO_CLOCK });
     const mixRef: ArtifactRef = { artifactId: "mix", revision: mix.revision, digest: mix.digest };
     const record = studioAgentCandidateSchema.parse({ ...candidateFixture, productionId: w.address.productionId, stageId: "mix", role: "editor" });
@@ -312,7 +312,7 @@ test("Mix shows a candidate bound to the replacement edit, but not one bound to 
     const next = studioAudioFirstCut([{ recordingId: AUDIO_ID, order: 1, file: nextTake, frames: 60 }], new Map(), 30);
     if (!next) throw new Error("missing replacement cut");
     for (const [id, content] of [["timeline", next.timeline], ["sound-edit", next.soundEdit]] as const) {
-      await writeStudioArtifact(w.db, { ...w.address, artifactId: id, type: id, baseRevision: 1, content: content as unknown as Json,
+      await writeStudioArtifact(w.db, { lineage: { from: "human_input" }, ...w.address, artifactId: id, type: id, baseRevision: 1, content: content as unknown as Json,
         author: w.person, origin: "human_edit", summary: "Replacement cut" }, { clock: AUDIO_CLOCK });
     }
     await rederiveStudioEditDecision(w.db, w.address, { clock: AUDIO_CLOCK });
