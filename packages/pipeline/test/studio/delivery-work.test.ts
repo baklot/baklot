@@ -171,6 +171,7 @@ describe("delivery work", () => {
     expect(await readLatestStudioDeliveryWork(db, address, "masters")).toMatchObject({ workId: first, state: "failed" });
     const again = { kind: "again", stageId: "master-spec", person } as const;
     const [second] = await advanceStudioDeliveryWork(rt, address, again);
+    if (!second) throw new Error("missing retry work");
     expect(second).not.toBe(first);
     expect(await readLatestStudioDeliveryWork(db, address, "masters")).toMatchObject({ workId: second, state: "queued", attempt: 2, epoch: holdId });
     expect(await advanceStudioDeliveryWork(rt, address, again)).toEqual([second]);
