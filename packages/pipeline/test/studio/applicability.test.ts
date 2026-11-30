@@ -50,10 +50,10 @@ describe("Transitions applicability", () => {
     const withLength = { ...match, audioOverlapFrames: 6 };
     // A match with a valid J-cut and no line to carry it plays as a plain cut: no repair, nothing for a person to fix here.
     expect(studioJoinRepairs(state(2, { transitions: [withLength] }))).toEqual([]);
-    // A working intent on the same join replaces the match, and the intent's own repairs apply.
-    const replaced = state(2, { transitions: [withLength], intent: { ...intent, audioRelation: "j_cut" } });
-    expect(studioJoinRepairs(replaced).map((item) => item.reason)).toEqual(["overlap_missing", "line_missing"]);
-    // With the line placed the match plays as written, and a working intent no longer replaces it.
+    // A same-pair working intent (a lengthless J-cut that would need repair) never replaces the match: no hold, the match plays its picture as a plain cut.
+    const competing = state(2, { transitions: [withLength], intent: { ...intent, audioRelation: "j_cut" } });
+    expect(studioJoinRepairs(competing)).toEqual([]);
+    // With the line placed the match plays as written, also with the intent stored.
     expect(studioJoinRepairs(state(2, { transitions: [withLength], intent: { ...intent, audioRelation: "j_cut" }, narration: [{ placement: { shotId: "SH002" } }] }))).toEqual([]);
     expect(studioJoinRepairs(state(2, { transitions: [{ ...match, audioRelation: "none" }] }))).toEqual([]);
   });

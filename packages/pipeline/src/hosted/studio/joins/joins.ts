@@ -6,8 +6,8 @@ import type { StudioArtifactSnapshot } from "../contract.ts";
 /**
  * The joins of a production (L-IJ 3.1): the hand-over between each two neighbouring shots, as the editor's working intent or the
  * contract transition (a match or a generated bridge) says. A pair inside a passage has no join of its own: the passage says how its
- * segments meet. A match replaces a working intent on the same pair unless it can only play as a plain cut; an intent replaces a held
- * generated bridge, and a match that can only play as a plain cut (L-IJ 4.3).
+ * segments meet. A match replaces a working intent on the same pair, whatever its sound does (L-IJ 4.3); an intent replaces only a held
+ * generated bridge.
  */
 export type StudioJoin =
   | { readonly kind: "intent"; readonly from: string; readonly to: string; readonly document: StoredTransitionIntent }
@@ -58,8 +58,8 @@ export function studioJoinsOf(plan: ProductionPlanV3, artifacts: ReadonlyMap<str
       const fallback = checked.valid && checked.value.method === "match" && shotId !== null && checked.value.audioOverlapFrames !== undefined
         && !plan.narration.some((cue) => cue.placement.shotId === shotId)
         ? { relation: relation as "j_cut" | "l_cut", shotId } : undefined;
-      // A working intent replaces a held generated bridge, and a match that can only play as a plain cut. A match that plays keeps its pair.
-      if (checked.valid && intent.valid && intent.value.id === id && (checked.value.method === "generated_bridge" || fallback !== undefined)) {
+      // A match keeps its approved picture, even when its sound falls back to a plain cut: a stored same-pair intent never replaces it. An intent replaces only a held generated bridge.
+      if (checked.valid && intent.valid && intent.value.id === id && checked.value.method === "generated_bridge") {
         joins.push({ kind: "intent", from, to, document: intent.value });
       } else {
         if (checked.valid) joins.push({ kind: "contract", from, to, document: checked.value, ...(fallback === undefined ? {} : { fallback }) });
