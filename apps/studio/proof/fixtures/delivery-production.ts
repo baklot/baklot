@@ -196,8 +196,11 @@ export async function writeDeliveryFixturePrograms(world: Seeded, local: StudioL
   const directory = await mkdtemp(join(tmpdir(), "delivery-fixture-"));
   try {
     const picture = join(directory, "finished.mp4"), sound = join(directory, "mix.wav");
-    await exec("ffmpeg", ["-nostdin", "-v", "error", "-y", "-f", "lavfi", "-i", `testsrc=size=1280x720:rate=${fps}`, "-f", "lavfi", "-i", "sine=frequency=440:sample_rate=48000", "-frames:v", String(frames), "-c:v", "libx264", "-preset", "ultrafast", "-pix_fmt", "yuv420p", "-c:a", "aac", "-ac", "2", "-shortest", picture]);
-    await exec("ffmpeg", ["-nostdin", "-v", "error", "-y", "-i", picture, "-vn", "-c:a", "pcm_s16le", sound]);
+    // The sound is an exact sample budget: 134,400 samples (2.8 s at 48 kHz), 0.2 s short of the picture's 3 s and clear of the 3.0 to 3.4 s band in
+    // which a loudness range of a steady tone is unreliable (its AAC length differs by a few milliseconds between ffmpeg builds). The picture is
+    // bounded by its frame count and the mix is written first, so no muxer or -shortest decides either extent.
+    await exec("ffmpeg", ["-nostdin", "-v", "error", "-y", "-f", "lavfi", "-i", "sine=frequency=440:sample_rate=48000", "-af", "atrim=end_sample=134400", "-c:a", "pcm_s16le", sound]);
+    await exec("ffmpeg", ["-nostdin", "-v", "error", "-y", "-f", "lavfi", "-i", `testsrc=size=1280x720:rate=${fps}`, "-i", sound, "-frames:v", String(frames), "-c:v", "libx264", "-preset", "ultrafast", "-pix_fmt", "yuv420p", "-c:a", "aac", "-ac", "2", picture]);
     for (const [artifactId, file, mime, sources] of [
       ["program-mix", sound, "audio/wav", ["edit-decision", "mix"]],
       ["finished-cut", picture, "video/mp4", ["edit-decision", "picture-treatment", "titles", "program-mix"]],

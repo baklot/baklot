@@ -42,3 +42,19 @@ it("measures the same range for a steady tone whether the program is just under,
   }
  } finally { await rm(dir, { recursive: true, force: true }); }
 }, 120000);
+
+it("still refuses a program whose loudness range is truly too wide, and passes it under a limit that allows it", async () => {
+ const dir = await mkdtemp(join(tmpdir(), "loudness-wide-"));
+ try {
+  const source = join(dir, "wide.m4a");
+  // Eight seconds at -6 dB, then eight at -21 dB: a 15 LU step that the measurement must report on any build.
+  const made = spawnSync("ffmpeg", ["-v", "error", "-y", "-f", "lavfi", "-i", "sine=duration=8:frequency=440:sample_rate=48000", "-f", "lavfi", "-i", "sine=duration=8:frequency=440:sample_rate=48000", "-filter_complex", "[0]volume=-6dB[a];[1]volume=-21dB[b];[a][b]concat=n=2:v=0:a=1", "-c:a", "aac", source]);
+  if (made.status !== 0) throw new Error(made.stderr.toString());
+  const digest = `sha256:${createHash("sha256").update(await readFile(source)).digest("hex")}`;
+  const request = (maxLoudnessRangeLu: number): MasterRequest => ({ sourceDigest: digest, master: { kind: "sound", container: "m4a", codec: "aac", width: null, height: null, fps: null, sampleRate: 48000, channels: 2, programFrames: 90, loudness: { targetLufs: -27.8, toleranceLu: 3, maxLoudnessRangeLu, maxTruePeakDbfs: 0 } } });
+  await expect(runMaster(source, request(6))).rejects.toMatchObject({ code: "loudness_range" });
+  const measured = await runMaster(source, request(20));
+  expect(measured.probe.loudnessRangeLu).toBeGreaterThan(13);
+  expect(measured.probe.loudnessRangeLu).toBeLessThan(17);
+ } finally { await rm(dir, { recursive: true, force: true }); }
+}, 120000);
