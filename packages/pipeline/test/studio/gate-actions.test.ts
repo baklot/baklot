@@ -3,7 +3,6 @@ import type { StudioGateRelease } from "../../../core/src/studio/gate-release.ts
 import type { StateDatabase } from "../../src/hosted/production-state.ts";
 import { bridgeUnit, passageUnit, shotUnit } from "../../src/hosted/studio/contract.ts";
 import { readStudioStageView } from "../../src/hosted/studio/stage-view.ts";
-import { STUDIO_TITLE_FORMAT, studioTitlePath } from "../../src/hosted/studio/title.ts";
 import type { World } from "./fixtures/l-prod-world.ts";
 import { loadStudioBindingState, readStudioProductionView } from "../../src/hosted/studio/controller.ts";
 import { enqueueStudioJoinGateActions, studioJoinGates, studioJoinUnits, type StudioJoinGateSteps } from "../../src/hosted/studio/joins/gate-actions.ts";
@@ -121,10 +120,6 @@ describe("the loop enqueues and runs the gate of a passage whose takes are accep
 describe("Transitions shows a row for every measuring gate of a passage and a bridge, and the review follows a deciding pass", () => {
   const personOf = { kind: "person" as const, accountId: ADDRESS.accountId };
   const toolRows = async (world: World) => {
-    await world.db.transaction(async (tx) => {
-      tx.create(`studioAccounts/${ADDRESS.accountId}`, { format: "studio-account-v1", email: "owner@example.test" });
-      tx.set(studioTitlePath(ADDRESS.accountId, ADDRESS.productionId), { format: STUDIO_TITLE_FORMAT, title: "Joins" });
-    });
     const view = await readStudioStageView(world.rt, ADDRESS, personOf, "bridges", { reads: { release: world.release, agentGrants: [] }, hasPasskey: true, timeZone: "UTC" });
     return view.tools.map((tool) => ({ instrument: tool.detail.record.instrument, check: tool.detail.record.check, status: tool.status, value: tool.value, command: tool.detail.command }));
   };
