@@ -65,29 +65,39 @@ export async function assertStudioConsentFence(reader: Pick<StateTransaction, "g
 const clearanceBrand: unique symbol = Symbol("studio-consent-clearance");
 /** A single act, issued only while the transaction's consent check is in scope. */
 export type StudioConsentClearance = { readonly [clearanceBrand]: true };
+const clearedTransactionBrand: unique symbol = Symbol("studio-cleared-transaction");
+/** The transaction exposed to a fenced act can read, but only its cleared writer can mutate. */
+export type StudioClearedTransaction = Pick<StateTransaction, "get"> & { readonly [clearedTransactionBrand]: true };
 const clearances = new WeakMap<StudioConsentClearance, {
   readonly reader: Pick<StateTransaction, "get">;
   readonly accountId: string;
   readonly productionId: string;
 }>();
+const clearedReaders = new WeakMap<StudioClearedTransaction, Pick<StateTransaction, "get">>();
 const activeClearances = new WeakSet<StudioConsentClearance>();
 
-/**
- * Check before the transaction's first write. The clearance expires as soon as the callback finishes,
- * even when it throws, and a capability may consume it only once for this transaction and production.
- */
+async function runClearedAct<T>(
+  reader: Pick<StateTransaction, "get">, address: StudioAddress, clearance: StudioConsentClearance,
+  act: (clearance: StudioConsentClearance, tx: StudioClearedTransaction) => Promise<T>,
+): Promise<T> {
+  const tx: StudioClearedTransaction = Object.freeze({ get: reader.get.bind(reader), [clearedTransactionBrand]: true as const });
+  clearedReaders.set(tx, reader);
+  clearances.set(clearance, { reader, accountId: address.accountId, productionId: address.productionId });
+  activeClearances.add(clearance);
+  try { return await act(clearance, tx); }
+  finally { clearedReaders.delete(tx); clearances.delete(clearance); activeClearances.delete(clearance); }
+}
+
+/** Check before the first write; neither the raw transaction nor an unguarded writer enters the act. */
 export async function withStudioConsentClearance<T>(
   reader: Pick<StateTransaction, "get">, address: StudioAddress, at: string, fence: StudioConsentFence,
-  act: (clearance: StudioConsentClearance) => Promise<T>,
+  act: (clearance: StudioConsentClearance, tx: StudioClearedTransaction) => Promise<T>,
 ): Promise<T> {
   const prepared = preparedFences.get(fence);
   if (!prepared || prepared.accountId !== address.accountId || prepared.productionId !== address.productionId) throw new StateConflict("recording consent fence unavailable");
   await assertStudioConsentFence(reader, address, at, fence);
   const clearance: StudioConsentClearance = { [clearanceBrand]: true };
-  clearances.set(clearance, { reader, accountId: address.accountId, productionId: address.productionId });
-  activeClearances.add(clearance);
-  try { return await act(clearance); }
-  finally { clearances.delete(clearance); activeClearances.delete(clearance); }
+  return runClearedAct(reader, address, clearance, act);
 }
 
 /** Called by the raw capability immediately before its one transaction-local act. */
@@ -99,54 +109,99 @@ export function consumeStudioConsentClearance(clearance: StudioConsentClearance,
   clearances.delete(clearance);
 }
 
-/**
- * The transaction-local writes of a decision. A block consumes its own clearance before its first write, so a second block in the same act
- * cannot run on the first clearance, and a block that presents no clearance does not compile.
- */
-export function writeStudioDecision(tx: StateTransaction, address: StudioAddress, clearance: StudioConsentClearance, writes: () => void): void {
-  consumeStudioConsentClearance(clearance, tx, address);
-  writes();
+function rawWriter(tx: StudioClearedTransaction): StateTransaction {
+  const reader = clearedReaders.get(tx);
+  if (!reader || !("create" in reader) || typeof reader.create !== "function" || !("set" in reader) || typeof reader.set !== "function"
+    || !("delete" in reader) || typeof reader.delete !== "function") throw new StateConflict("recording consent clearance unavailable");
+  return reader as StateTransaction;
 }
 
-/**
- * The clearance of an act that holds no recording material: a picture production's decision, or a decision that accepts none. It is minted inside
- * the transaction from the medium that transaction read (a missing commission is a picture), so it costs no read. It refuses an audio production,
- * which needs its recording fence. Like every clearance it is bound to this transaction and production, and writeStudioDecision spends it once.
- */
-export function issueInertStudioConsentClearance(reader: Pick<StateTransaction, "get">, address: StudioAddress, medium: "picture" | "audio" | undefined): StudioConsentClearance {
+/** The writer exists only for this one synchronous decision, and refuses use after its callback returns. */
+export function writeStudioDecision(tx: StudioClearedTransaction, address: StudioAddress, clearance: StudioConsentClearance, writes: (writer: StateTransaction) => void): void {
+  const raw = rawWriter(tx);
+  consumeStudioConsentClearance(clearance, raw, address);
+  let open = true;
+  const assertOpen = () => { if (!open || !activeClearances.has(clearance)) throw new StateConflict("recording consent clearance unavailable"); };
+  const writer: StateTransaction = {
+    get: tx.get.bind(tx),
+    create: (path, value) => { assertOpen(); raw.create(path, value); },
+    set: (path, value) => { assertOpen(); raw.set(path, value); },
+    delete: (path) => { assertOpen(); raw.delete(path); },
+  };
+  try { writes(writer); } finally { open = false; }
+}
+
+const identityBrand: unique symbol = Symbol("studio-consent-identity");
+export type StudioConsentIdentity = {
+  readonly [identityBrand]: true;
+  readonly production: Production | null;
+  readonly commission: StudioCommission | null;
+};
+const identities = new WeakMap<StudioConsentIdentity, {
+  readonly reader: Pick<StateTransaction, "get">;
+  readonly accountId: string;
+  readonly productionId: string;
+  readonly production: Production | null;
+  readonly commission: StudioCommission | null;
+}>();
+
+/** Capture the same production and commission reads the decision needs, bound to their transaction. */
+export async function readStudioConsentIdentity(reader: Pick<StateTransaction, "get">, address: StudioAddress): Promise<StudioConsentIdentity> {
+  const production = await reader.get<Production>(hostedProductionPath(address.accountId, address.productionId));
+  const commission = await readStudioCommission(reader, address);
+  const identity: StudioConsentIdentity = Object.freeze({ [identityBrand]: true as const, production, commission });
+  identities.set(identity, { reader, accountId: address.accountId, productionId: address.productionId, production, commission });
+  return identity;
+}
+
+/** Only a transaction-bound identity can mint an inert clearance; imported audio is never treated as picture. */
+function issueInertStudioConsentClearance(reader: Pick<StateTransaction, "get">, address: StudioAddress, identity: StudioConsentIdentity): StudioConsentClearance {
+  const binding = identities.get(identity);
+  if (!binding || binding.reader !== reader || binding.accountId !== address.accountId || binding.productionId !== address.productionId) {
+    throw new StateConflict("recording consent clearance unavailable");
+  }
+  let medium = binding.commission?.medium;
+  if (medium === undefined && binding.production !== null && isImportedState(binding.production.state)) {
+    const imported = validateImportedProductionState(binding.production.state);
+    if (!imported.valid) throw new StateValueIntegrityError("the imported production state is invalid");
+    medium = imported.value.medium;
+  }
   if (medium === "audio") throw new StateConflict("an audio production's decision needs its recording consent fence");
-  const clearance: StudioConsentClearance = { [clearanceBrand]: true };
-  clearances.set(clearance, { reader, accountId: address.accountId, productionId: address.productionId });
-  return clearance;
+  return { [clearanceBrand]: true };
 }
 
-/** A transaction's writes belong to one cleared act. The first write spends its clearance; subsequent writes are part of that same act. */
-export function studioConsentWriteTransaction(tx: StateTransaction, address: StudioAddress, clearance: StudioConsentClearance): StateTransaction {
+export async function withInertStudioConsentClearance<T>(
+  reader: Pick<StateTransaction, "get">, address: StudioAddress, identity: StudioConsentIdentity,
+  act: (clearance: StudioConsentClearance, tx: StudioClearedTransaction) => Promise<T>,
+): Promise<T> {
+  return runClearedAct(reader, address, issueInertStudioConsentClearance(reader, address, identity), act);
+}
+
+/** The compatibility adapter for existing StateDatabase consumers never exposes the underlying transaction. */
+function studioConsentWriteTransaction(tx: StudioClearedTransaction, address: StudioAddress, clearance: StudioConsentClearance): StateTransaction {
+  const raw = rawWriter(tx);
   let started = false;
   const begin = () => {
     if (!activeClearances.has(clearance)) throw new StateConflict("recording consent clearance unavailable");
     if (!started) {
-      consumeStudioConsentClearance(clearance, tx, address);
+      consumeStudioConsentClearance(clearance, raw, address);
       started = true;
     }
   };
   return {
     get: tx.get.bind(tx),
-    create: (path, value) => { begin(); tx.create(path, value); },
-    set: (path, value) => { begin(); tx.set(path, value); },
-    delete: (path) => { begin(); tx.delete(path); },
+    create: (path, value) => { begin(); raw.create(path, value); },
+    set: (path, value) => { begin(); raw.set(path, value); },
+    delete: (path) => { begin(); raw.delete(path); },
   };
 }
 
-/**
- * A database whose every transaction is one act under a clearance minted inside it: the fence is checked before the transaction's first write, and
- * the first write spends the clearance, so a transaction with no write needs none. A picture production passes an inert fence.
- */
+/** Each transaction of an existing database consumer is one fenced, guarded act. */
 export function studioConsentGatedDatabase(db: StateDatabase, address: StudioAddress, fence: StudioConsentFence, at: () => string): StateDatabase {
   return {
     get: db.get.bind(db),
     listActions: db.listActions.bind(db),
-    transaction: <T>(body: (tx: StateTransaction) => Promise<T>) => db.transaction((tx) => withStudioConsentClearance(tx, address, at(), fence, (clearance) => body(studioConsentWriteTransaction(tx, address, clearance)))),
+    transaction: <T>(body: (tx: StateTransaction) => Promise<T>) => db.transaction((raw) => withStudioConsentClearance(raw, address, at(), fence, (clearance, tx) => body(studioConsentWriteTransaction(tx, address, clearance)))),
   };
 }
 

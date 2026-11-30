@@ -1,5 +1,5 @@
 import { createHash } from "node:crypto";
-import { hostedAccountKey, hostedProductionPath, type Json, type StateDatabase, type StateTransaction } from "./production-state.ts";
+import { hostedAccountKey, hostedProductionPath, StateConflict, type Json, type StateDatabase, type StateTransaction } from "./production-state.ts";
 import { encodeFirestoreDocument } from "./firestore-codec.ts";
 import { assertOutsideStateTransaction } from "./state-transaction-guard.ts";
 
@@ -32,6 +32,34 @@ export function assertStateMutationBudget(documents: readonly unknown[]): void {
   total += Buffer.byteLength(JSON.stringify(encoded), "utf8") + encodedNodeOverhead(encoded) + 4096;
   if (total > STATE_MUTATION_MAX_BYTES) throw new StateValueIntegrityError("state mutation exceeds 4 MiB budget");
  }
+}
+
+/** Buffer a transaction's writes until the caller supplies the transaction that may commit them. */
+export function bufferedTransaction(reader: Pick<StateTransaction, "get">) {
+ const writes = new Map<string, { kind: "create" | "set" | "delete"; value?: unknown }>();
+ const buffered: StateTransaction = {
+  get: async <T>(path: string): Promise<T | null> => {
+   const pending = writes.get(path);
+   return pending ? (pending.kind === "delete" ? null : pending.value as T) : reader.get<T>(path);
+  },
+  create: (path, value) => {
+   if (writes.has(path)) throw new StateConflict("duplicate transaction create");
+   writes.set(path, { kind: "create", value });
+  },
+  set: (path, value) => { const old = writes.get(path); writes.set(path, { kind: old?.kind === "create" ? "create" : "set", value }); },
+  delete: (path) => { writes.set(path, { kind: "delete" }); },
+ };
+ return {
+  tx: buffered,
+  flush: (target: StateTransaction) => {
+   assertStateMutationBudget([...writes.values()].filter((item) => item.kind !== "delete").map((item) => item.value));
+   for (const [path, item] of writes) {
+    if (item.kind === "create") target.create(path, item.value);
+    else if (item.kind === "set") target.set(path, item.value);
+    else target.delete(path);
+   }
+  },
+ };
 }
 
 /** Scope paths are derived from trusted authenticated identities, never a client path. */

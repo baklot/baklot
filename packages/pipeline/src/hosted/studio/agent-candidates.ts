@@ -8,7 +8,7 @@ import { artifactTypeSchema, digestSchema, type ArtifactRef, type CreativeStatio
 import { validateStageCall } from "../../../../core/src/studio/stage-call.ts";
 import { hostedOperationPath, type ProviderOperation } from "../operation-state.ts";
 import { StateConflict, type Json, type StateDatabase, type StateTransaction } from "../production-state.ts";
-import { assertStateMutationBudget, canonicalStateJson, loadJsonValue, publishJsonValue, verifyPublishedJsonValue } from "../state-values.ts";
+import { assertStateMutationBudget, bufferedTransaction, canonicalStateJson, loadJsonValue, publishJsonValue, verifyPublishedJsonValue } from "../state-values.ts";
 import { assembleAgentContext, effectiveSources, loadAgentBaseDocuments, type StudioAgentContextResult } from "./agent-context.ts";
 import { instructionsFor, type StudioAgentInstructions } from "./agent-instructions.ts";
 import type { StudioAgentOutput } from "./agent-ports.ts";
@@ -91,34 +91,6 @@ export async function assertAgentCompletion(tx: StateTransaction, rt: StudioRunt
   if (canonicalStateJson(current) !== canonicalStateJson(prepared.work)) throw new StateConflict("work changed after its result was prepared");
   const operations = await Promise.all(prepared.work.operationIds.map((id) => tx.get<ProviderOperation>(hostedOperationPath(address.accountId, id))));
   if (canonicalStateJson(operations) !== canonicalStateJson(prepared.operations)) throw new StateConflict("work operations changed after preparation");
-}
-
-/** A transaction-local adapter lets the existing note writer participate without starting a second transaction. */
-export function bufferedTransaction(tx: StateTransaction) {
-  const writes = new Map<string, { kind: "create" | "set" | "delete"; value?: unknown }>();
-  const buffered: StateTransaction = {
-    get: async <T>(path: string): Promise<T | null> => {
-      const pending = writes.get(path);
-      return pending ? (pending.kind === "delete" ? null : pending.value as T) : tx.get<T>(path);
-    },
-    create: (path, value) => {
-      if (writes.has(path)) throw new StateConflict("duplicate transaction create");
-      writes.set(path, { kind: "create", value });
-    },
-    set: (path, value) => { const old = writes.get(path); writes.set(path, { kind: old?.kind === "create" ? "create" : "set", value }); },
-    delete: (path) => { writes.set(path, { kind: "delete" }); },
-  };
-  return {
-    tx: buffered,
-    flush: () => {
-      assertStateMutationBudget([...writes.values()].filter((item) => item.kind !== "delete").map((item) => item.value));
-      for (const [path, item] of writes) {
-        if (item.kind === "create") tx.create(path, item.value);
-        else if (item.kind === "set") tx.set(path, item.value);
-        else tx.delete(path);
-      }
-    },
-  };
 }
 
 /** Fence every publication transaction, including immutable pages staged before the result commit. */
