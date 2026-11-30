@@ -405,7 +405,7 @@ test("a crashed package resumes after its manifest without making a new revision
     });
     expect((await readStageNotes(world.db, ADDRESS, "continuity")).some((item) => item.note.id === note.noteId)).toBe(true);
     now += 3_600_000;
-    expect(await advanceStudioDeliveryWork(runtime, ADDRESS, { kind: "state", cause: "resume-package" })).toContain(id!);
+    expect(await advanceStudioDeliveryWork(runtime, ADDRESS, { kind: "again", stageId: "package", person: owner }, { expectedEpoch: null, expectedWorkId: id! })).toContain(id!);
     const resumed = await runStudioDeliveryWork(runtime, ADDRESS, id!, { runner: "resumed" });
     expect(resumed.state).toBe("finished");
     expect(resumed.outputs?.kind === "package" && resumed.outputs.gate?.result).toBe("pass");
@@ -570,6 +570,13 @@ test("package work stopped after its gate is reclaimed after its lease and reuse
     const gates = (await world.db.listActions(hostedAccountKey(ADDRESS.accountId), ADDRESS.productionId)).filter(isPackageGate);
     expect(media).not.toBeNull();
     expect(gates).toHaveLength(1);
+    const owner = person(ADDRESS.accountId);
+    const view = await readStudioStageCallView(runtime, ADDRESS, owner, "continuity", {
+      reads: { release: world.release, agentGrants: [] }, hasPasskey: false, timeZone: "UTC",
+    });
+    await pinStageNote(runtime, ADDRESS, {
+      person: owner, clientViewDigest: view.viewDigest, view, body: "Another Continuity note after the gate.", expectedEpoch: null,
+    });
     now += 16 * 60_000;
     expect(await advanceStudioDeliveryWork(runtime, ADDRESS, { kind: "state", cause: "recover" })).toEqual([id]);
     const resumed = await runStudioDeliveryWork({ ...runtime, measure: measuring("pass") }, ADDRESS, id!, { runner: "resumed" });
