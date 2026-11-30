@@ -342,7 +342,7 @@ describe("release authority against a ready production", () => {
   expect(prepared.challengeId).toBeString();
   expect(notifications).toBe(0);
   expect(local.resend.requests()).toHaveLength(mailBefore);
-  expect(writes.some(({ path }) => path.includes("/reviews/"))).toBe(true);
+  expect(writes.some(({ path }) => path.includes("/reviewVersions/"))).toBe(true);
   expect(writes.filter(({ path }) => /\/[^/]*(?:budget|reservation|operation|accounting)[^/]*(?:\/|$)/i.test(path))).toEqual([]);
   expect(writes.filter(({ path, value }) => path.includes("/actions/") && value !== null && typeof value === "object" && "paid" in value && value.paid === true)).toEqual([]);
   await openStudioRound(observed, ADDRESS, RELEASE_ROUND);
