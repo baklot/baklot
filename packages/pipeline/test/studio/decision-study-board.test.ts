@@ -340,10 +340,11 @@ describe("decision-started storyboard study: when the board index appears", () =
     const w = await world();
     const epoch = await heldAndResumed(w);
     const shotPlan = await readStudioStageCallView(w.rt, address, person, "shot-plan", options);
+    if (shotPlan.startsDigest === undefined) throw new Error("the shot plan did not show its study price");
     const recorded = recording(w.db);
     const uploadsBefore = w.uploads.length;
     const rt: StudioRuntime = { ...w.rt, db: recorded.db };
-    const callId = callIdOf(await studioStageCall(rt, address, { person, stageId: "shot-plan", call: "accept", viewDigest: shotPlan.viewDigest }, options));
+    const callId = callIdOf(await studioStageCall(rt, address, { person, stageId: "shot-plan", call: "accept", viewDigest: shotPlan.viewDigest, startsDigest: shotPlan.startsDigest }, options));
 
     const request = await readStudioStudyRequest(w.db, address, "storyboard");
     expect(request).toMatchObject({ trigger: `call:${callId}`, callStageId: "shot-plan", state: "active", authorizedEpoch: epoch });
@@ -368,7 +369,14 @@ describe("decision-started storyboard study: when the board index appears", () =
     const callId = callIdOf(await studioStageCall(w.rt, address, { person, stageId: "shot-plan", call: "accept", viewDigest: shotPlan.viewDigest, ...(shotPlan.startsDigest === undefined ? {} : { startsDigest: shotPlan.startsDigest }) }, options));
     // The call recorded the amount it showed, as the budget of the work it starts.
     const budgetId = studioCallBudgetId("stage_call", callId);
-    expect(await readStudioCallBudget(w.db, address, budgetId)).toEqual({ format: STUDIO_CALL_BUDGET_FORMAT, budgetId, ceilingMicros: shown, committedMicros: 0 });
+    expect(await readStudioCallBudget(w.db, address, budgetId)).toEqual({
+      format: STUDIO_CALL_BUDGET_FORMAT, budgetId, ceilingMicros: shown, committedMicros: 0,
+      allowance: [{ operationClass: "board-study", operations: 4, used: 0 }],
+      items: ["SH01", "SH02", "SH03", "SH04"].map((shotId) => ({
+        stageId: "storyboard", operationClass: "board-study", subject: `board-study/${shotId}`,
+        quantity: 1, attempts: 1, state: "priced", maximumMicros: 1000,
+      })),
+    });
     // The study it queues names that budget.
     await advanceStudioStudyPass(w.rt, address, epoch);
     const actions = (await w.db.listActions(hostedAccountKey(address.accountId), address.productionId)).filter((action) => action.kind === STUDIO_MEDIA_ACTION_KIND);
@@ -388,9 +396,9 @@ describe("decision-started storyboard study: when the board index appears", () =
     await writeStudioArtifact(w.db, { ...address, artifactId: "premise", type: "premise", baseRevision: null, content: { schemaVersion: 1, statement: "A room changes as the day passes." }, author: person, origin: "human_edit", summary: "Premise" });
     await writeStudioArtifact(w.db, { ...address, artifactId: "directions", type: "directions", baseRevision: null, content: { schemaVersion: 1, chosen: "warm", alternatives: { warm: { text: "Warm light across a quiet room." }, cold: { text: "Blue light." } } }, author: person, origin: "human_edit", summary: "Directions" });
     const shotPlan = await readStudioStageCallView(w.rt, address, person, "shot-plan", options);
-    await studioStageCall(w.rt, address, { person, stageId: "shot-plan", call: "accept", viewDigest: shotPlan.viewDigest }, options);
+    await studioStageCall(w.rt, address, { person, stageId: "shot-plan", call: "accept", viewDigest: shotPlan.viewDigest, ...(shotPlan.startsDigest === undefined ? {} : { startsDigest: shotPlan.startsDigest }) }, options);
     const directions = await readStudioStageCallView(w.rt, address, person, "directions", options);
-    const callId = callIdOf(await studioStageCall(w.rt, address, { person, stageId: "directions", call: "accept", viewDigest: directions.viewDigest }, options));
+    const callId = callIdOf(await studioStageCall(w.rt, address, { person, stageId: "directions", call: "accept", viewDigest: directions.viewDigest, ...(directions.startsDigest === undefined ? {} : { startsDigest: directions.startsDigest }) }, options));
     const rooted = studioCallBudgetId("stage_call", callId);
     const other = studioCallBudgetId("stage_call", "call_that_made_the_study");
     const otherBudget = newStudioCallBudget(address, other, 100_000);
@@ -452,6 +460,8 @@ describe("decision-started storyboard study: when the board index appears", () =
     expect(await readStudioCallBudget(w.db, address, studioCallBudgetId("stage_call", callId))).toBeNull();
     // The held row says what to do, and doing it works: Make again prices the study at what it would be confirmed at now.
     const row = await readStudioStageView(w.rt, address, person, "storyboard", options);
+    // A free follow-on held outside the applied release must not hide this active production's reprice.
+    expect((await planStudioStudies(w.rt, address, "storyboard", { preview: true })).kind).toBe("jobs");
     expect(row.status).toMatchObject({ stamp: "held", line: "Make again starts the studies: at most $0.004 on your keys." });
     expect(row.call).toMatchObject({ kind: "waiting", line: row.status.line, retry: true });
     if (row.call.kind !== "waiting" || typeof row.call.priceDigest !== "string") throw new Error("held study has no price digest");
@@ -496,7 +506,8 @@ describe("decision-started storyboard study: when the board index appears", () =
     const w = await world();
     const epoch = await heldAndResumed(w);
     const shotPlan = await readStudioStageCallView(w.rt, address, person, "shot-plan", options);
-    const callId = callIdOf(await studioStageCall(w.rt, address, { person, stageId: "shot-plan", call: "accept", viewDigest: shotPlan.viewDigest }, options));
+    if (shotPlan.startsDigest === undefined) throw new Error("the shot plan did not show its study price");
+    const callId = callIdOf(await studioStageCall(w.rt, address, { person, stageId: "shot-plan", call: "accept", viewDigest: shotPlan.viewDigest, startsDigest: shotPlan.startsDigest }, options));
     const budgetId = studioCallBudgetId("stage_call", callId);
     const budget = await readStudioCallBudget(w.db, address, budgetId);
     if (budget === null || budget.ceilingMicros === null) throw new Error("the call recorded no bounded budget");

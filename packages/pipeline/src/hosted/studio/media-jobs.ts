@@ -449,8 +449,8 @@ async function planStudioMediaJob(db: StateDatabase, address: StudioAddress, val
  */
 export async function blockingStudioActions(db: StateDatabase, address: StudioAddress, outstanding: readonly Action[], expectedWorkEpoch: string | null | undefined, preview = false): Promise<readonly Action[]> {
  if (!outstanding.some((action) => action.releaseHoldId !== undefined)) return outstanding;
- if (preview) return outstanding.filter((action) => !isHeldFollowOn(action) || namedByPreview(action));
  const fence = await readStudioWorkFence(db, address);
+ if (preview && fence.state !== "active") return outstanding.filter((action) => !isHeldFollowOn(action) || namedByPreview(action));
  if (fence.state !== "active" || fence.epoch === null || (expectedWorkEpoch !== undefined && expectedWorkEpoch !== fence.epoch)) return outstanding;
  const release = await readStudioReviewedRelease(db, address, fence.epoch);
  return outstanding.filter((action) => !isHeldFollowOn(action) || (release?.instrumentGates.some((gate) => gate.actionId === action.id) ?? false));
