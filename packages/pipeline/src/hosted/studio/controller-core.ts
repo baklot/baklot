@@ -182,6 +182,8 @@ export interface StudioCommit {
  readonly fence?: StudioCommitFence;
  /** Runs inside the commit transaction after the fences and before any write. A throw refuses the commit, writing nothing (S7 decision 2). */
  readonly guard?: (tx: StateTransaction) => Promise<void>;
+ /** Runs the commit's writes through `write` after the guard. A caller that needs a recording clearance for them runs `write` under it. */
+ readonly gate?: (tx: StateTransaction, write: () => void) => Promise<void>;
 }
 
 export interface StudioCommitted {
@@ -284,12 +286,16 @@ export async function commitStudioTransition(db: StateDatabase, address: StudioA
   if (prepared.replayed) throw new StateConflict("transition already committed");
 
   const nextProduction: Production = { ...production, revision, updatedAtMs: at };
-  tx.set(productionPath, nextProduction);
-  if (action !== undefined && current !== null) {
-   const done: Action = { ...current, status: action.status ?? "succeeded", result: action.result, owner: null, claimId: null, expiresAtMs: null, updatedAtMs: at };
-   tx.set(hostedActionPath(address.accountId, current.id), done);
-  }
-  prepared.commit({ productionRevision: revision, runRef: asJson(runRef) });
+  const write = (): void => {
+   tx.set(productionPath, nextProduction);
+   if (action !== undefined && current !== null) {
+    const done: Action = { ...current, status: action.status ?? "succeeded", result: action.result, owner: null, claimId: null, expiresAtMs: null, updatedAtMs: at };
+    tx.set(hostedActionPath(address.accountId, current.id), done);
+   }
+   prepared.commit({ productionRevision: revision, runRef: asJson(runRef) });
+  };
+  if (commit.gate === undefined) write();
+  else await commit.gate(tx, write);
   return { production: nextProduction, head: { ...head, ...prepared.nextHead, productionRevision: revision, runRef } };
  });
 }

@@ -10,7 +10,7 @@ import type { StudioValidationResult } from "../../../../core/src/studio/validat
 import { type Json, type StateDatabase } from "../production-state.ts";
 import { canonicalStateJson } from "../state-values.ts";
 import { writeStudioArtifact } from "./artifact-store.ts";
-import { assertStudioConsentFence, prepareStudioConsentFence } from "./audio/consent-fence.ts";
+import { assertStudioConsentFence, prepareStudioConsentFence, studioConsentGatedDatabase } from "./audio/consent-fence.ts";
 import { studioContentLineage } from "./audio/lineage.ts";
 import { studioDigest } from "./contract.ts";
 import { loadStudioBindingState, StudioControllerRefused, type StudioAddress, type StudioClockOptions } from "./controller.ts";
@@ -200,7 +200,7 @@ export async function rederiveStudioEditDecision(db: StateDatabase, address: Stu
  if (!inputs.ok) throw new StudioControllerRefused(`${EDIT_DECISION_ARTIFACT} has no current input digest`, inputs.reasons);
  const recorded = await studioContentLineage(db, address, EDIT_DECISION_ARTIFACT, derived);
  const written = await writeStudioArtifact(
-  db,
+  studioConsentGatedDatabase(db, address, consent, () => new Date((options.clock ?? Date.now)()).toISOString()),
   {
    accountId: address.accountId,
    productionId: address.productionId,
@@ -213,10 +213,12 @@ export async function rederiveStudioEditDecision(db: StateDatabase, address: Stu
    origin: "transform",
    summary: options.summary ?? "Derived the edit decision from the timeline and the sound edit",
    inputs: sourceRefs,
-   lineage: { from: "sources", refs: [...sourceRefs, ...recorded] },inputDigest: inputs.digest,
+   lineage: { from: "sources", refs: [...sourceRefs, ...recorded] }, inputDigest: inputs.digest,
   },
-  { ...(options.clock ? { clock: options.clock } : {}), expectedEpoch: fence.epoch,
-   guard: (tx) => assertStudioConsentFence(tx, address, new Date((options.clock ?? Date.now)()).toISOString(), consent) },
+  {
+   ...(options.clock ? { clock: options.clock } : {}), expectedEpoch: fence.epoch,
+   guard: (tx) => assertStudioConsentFence(tx, address, new Date((options.clock ?? Date.now)()).toISOString(), consent)
+  },
  );
  return { changed: true, pointer: { revision: written.revision, digest: written.digest } };
 }

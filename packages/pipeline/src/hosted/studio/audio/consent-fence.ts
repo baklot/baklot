@@ -121,6 +121,18 @@ export function studioConsentWriteTransaction(tx: StateTransaction, address: Stu
   };
 }
 
+/**
+ * A database whose every transaction is one act under a clearance minted inside it: the fence is checked before the transaction's first write, and
+ * the first write spends the clearance, so a transaction with no write needs none. A picture production passes an inert fence.
+ */
+export function studioConsentGatedDatabase(db: StateDatabase, address: StudioAddress, fence: StudioConsentFence, at: () => string): StateDatabase {
+  return {
+    get: db.get.bind(db),
+    listActions: db.listActions.bind(db),
+    transaction: <T>(body: (tx: StateTransaction) => Promise<T>) => db.transaction((tx) => withStudioConsentClearance(tx, address, at(), fence, (clearance) => body(studioConsentWriteTransaction(tx, address, clearance)))),
+  };
+}
+
 /** One wire request's clearance. Only issueStudioConsentWireClearance mints it, in the transaction that consumes the dispatch permit. */
 const wireClearanceBrand: unique symbol = Symbol("studio-consent-wire-clearance");
 export type StudioConsentWireClearance = { readonly [wireClearanceBrand]: true };

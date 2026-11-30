@@ -10,7 +10,7 @@ import { hostedProductionPath, StateConflict, type StateDatabase, type StateTran
 import { withArtifactScope } from "../../../../../core/src/gcs-store.ts";
 import { canonicalStateJson, StateValueIntegrityError } from "../../state-values.ts";
 import { readStudioArtifact, writeStudioArtifact } from "../artifact-store.ts";
-import { assertStudioConsentFence, prepareStudioConsentFence, StudioConsentHeld } from "../audio/consent-fence.ts";
+import { assertStudioConsentFence, prepareStudioConsentFence, StudioConsentHeld, studioConsentGatedDatabase, type StudioConsentFence } from "../audio/consent-fence.ts";
 import { studioArtifactPointerPath, studioDigest, type StudioEditorialRuntime, type StudioRuntime } from "../contract.ts";
 import type { StudioAddress } from "../controller-core.ts";
 import type { StudioMediaStore, StudioStoredMedia } from "../media-ports.ts";
@@ -110,6 +110,12 @@ class EditorialConsentHeld extends StateConflict {
   }
 }
 
+/** Maps a held transaction to the render's own hold, so callers that already hold on EditorialConsentHeld keep working. */
+function editorialConsentHeld(error: unknown): never {
+  if (error instanceof StudioConsentHeld) throw new EditorialConsentHeld(error.reason);
+  throw error;
+}
+
 /**
  * A render that fails after a recording's consent was withdrawn failed because of it: the worker cannot read the recording any
  * more, or the store refused it. That is a hold, never a retry and never a terminal failure of the render.
@@ -147,12 +153,17 @@ function iso(ms: number): string {
 /** Runs inside the transaction that publishes: refuses it while a recording the render reads has no consent on record. */
 type ConsentGuard = (reader: Pick<StateTransaction, "get">) => Promise<void>;
 
-/** Capture the render's source lineage for the transaction that publishes or settles it. */
-async function consentGuard(rt: StudioEditorialRenderRuntime, address: StudioAddress, record: StudioEditorialRender, plan: StudioProgramPlan | null, now: () => number): Promise<ConsentGuard> {
+/** The fence of the takes and transcripts a render reads, captured for the transaction that publishes or settles it. */
+async function renderFence(rt: StudioEditorialRenderRuntime, address: StudioAddress, record: StudioEditorialRender, plan: StudioProgramPlan | null): Promise<StudioConsentFence> {
   // A render lists the takes it reads beside its documents. A candidate render names documents that are not revisions yet, so only the takes are walked: the
   // documents' own lineage is the same takes.
   const scope = { refs: record.inputs.filter((input) => input.artifactId.startsWith("recording/") || input.artifactId.startsWith("transcript/")), digests: plan?.inputs.map((input) => input.digest) ?? [] };
-  const fence = await prepareStudioConsentFence(rt, address, scope);
+  return prepareStudioConsentFence(rt, address, scope);
+}
+
+/** Captures the render's source fence for the transaction that publishes it: the guard refuses while a recording it reads has no consent. */
+async function consentGuard(rt: StudioEditorialRenderRuntime, address: StudioAddress, record: StudioEditorialRender, plan: StudioProgramPlan | null, now: () => number): Promise<ConsentGuard> {
+  const fence = await renderFence(rt, address, record, plan);
   return async (reader) => {
     try { await assertStudioConsentFence(reader, address, iso(now()), fence); }
     catch (error) {
@@ -279,8 +290,10 @@ export async function requestEditorialRender(
     switch (existing.state) {
       case "failed": {
         if (options.retryFailed !== true) return retarget(existing, false, false);
-        const retry = checkedRecord({ ...existing, state: "queued", attempt: 0, lease: null, outcome: null, failure: null,
-          subject, inputs: [...input.inputs], writes, timeline: input.timeline, workEpoch: fence.epoch, updatedAt: stamp });
+        const retry = checkedRecord({
+          ...existing, state: "queued", attempt: 0, lease: null, outcome: null, failure: null,
+          subject, inputs: [...input.inputs], writes, timeline: input.timeline, workEpoch: fence.epoch, updatedAt: stamp
+        });
         tx.set(path, retry);
         return retarget(retry, true, true);
       }
@@ -421,8 +434,8 @@ interface Settlement {
   readonly state: "finished" | "failed";
   readonly outcome: StudioProgramOutcome | null;
   readonly failure: StudioEditorialRender["failure"];
-  /** Checked in the settling transaction: a finished render whose recordings lost their consent is held, not recorded as finished. */
-  readonly consent?: ConsentGuard;
+  /** The fence the settling transaction runs under its clearance: a finished render whose recordings lost their consent is held, not recorded as finished. */
+  readonly fence: StudioConsentFence;
   /** The probes and silences of a probe or pause render, written in the same transaction. */
   readonly facts?: { readonly probes: readonly StudioProbedMedia[]; readonly silences: StudioSilenceReport; readonly tool: StudioProgramOutcome["tool"] };
 }
@@ -430,9 +443,8 @@ interface Settlement {
 /** Writes the terminal record and closes the index entry in one transaction, if this execution still holds the claim. */
 async function settleClaim(rt: StudioEditorialRenderRuntime, address: StudioAddress, renderId: string, claim: Claim, now: () => number, settlement: Settlement): Promise<StudioEditorialRender> {
   const stamp = iso(now());
-  return rt.db.transaction(async (tx) => {
+  return studioConsentGatedDatabase(rt.db, address, settlement.fence, () => stamp).transaction(async (tx) => {
     const record = await readAuthorizedClaim(tx, address, renderId, claim);
-    await settlement.consent?.(tx);
     const index = await readIndex(tx, address);
     if (settlement.facts !== undefined) {
       await putMediaFacts(tx, address, settlement.facts.probes, settlement.facts.silences, renderId, { probedAt: stamp, tool: settlement.facts.tool });
@@ -446,7 +458,7 @@ async function settleClaim(rt: StudioEditorialRenderRuntime, address: StudioAddr
       ? { ...closed, byPlan: { ...closed.byPlan, [record.planDigest]: renderId } } : closed;
     tx.set(editorialRenderIndexPath(address), checkedIndex(next));
     return settled;
-  });
+  }).catch(editorialConsentHeld);
 }
 
 /** The plan the record names, read from the store and checked against its digest and its record's kind. */
@@ -531,7 +543,7 @@ async function writeRevision(
   record: StudioEditorialRender,
   claim: Claim,
   program: StudioStoredMedia,
-  consent: ConsentGuard,
+  fence: StudioConsentFence,
 ): Promise<boolean> {
   const writes = record.writes;
   if (writes === null) return false;
@@ -540,17 +552,17 @@ async function writeRevision(
   const current = await readStudioArtifact(rt.db, { accountId, productionId, artifactId });
   const refs: readonly ArtifactRef[] = [...record.inputs, ...writes.inputs];
   try {
-    await writeStudioArtifact(rt.db, {
+    await writeStudioArtifact(studioConsentGatedDatabase(rt.db, address, fence, () => iso((rt.clock ?? Date.now)())), {
       accountId, productionId, artifactId, type: artifactId, baseRevision: current?.pointer.revision ?? null,
       content: null, digest: program.digest, author: { kind: "system", component: "studio.editorial" }, origin: "transform",
       summary: REVISION_SUMMARY[artifactId], inputs: writes.inputs, inputDigest: writes.inputDigest,
-    lineage: writes.inputs.length > 0 ? { from: "sources", refs: writes.inputs } : { from: "no_recording_content" },}, {
+      lineage: writes.inputs.length > 0 ? { from: "sources", refs: writes.inputs } : { from: "no_recording_content" },
+    }, {
       ...(rt.clock === undefined ? {} : { clock: rt.clock }),
       // The write is refused unless the production still holds the epoch this render was requested under.
       expectedEpoch: record.workEpoch,
       guard: async (tx) => {
         await readClaimed(tx, address, record.renderId, claim);
-        await consent(tx);
         for (const ref of refs) {
           const pointer = await tx.get<StudioPointer>(studioArtifactPointerPath(accountId, productionId, ref.artifactId));
           if (pointer === null || pointer.revision !== ref.revision || pointer.digest !== ref.digest) throw new EditorialInputsMoved(ref.artifactId);
@@ -559,6 +571,7 @@ async function writeRevision(
     });
     return true;
   } catch (error) {
+    if (error instanceof StudioConsentHeld) throw new EditorialConsentHeld(error.reason);
     if (error instanceof EditorialClaimLost || error instanceof EditorialConsentHeld) throw error;
     const after = await readStudioArtifact(rt.db, { accountId, productionId, artifactId });
     const moved = (current?.pointer.revision ?? null) !== (after?.pointer.revision ?? null) || (current?.pointer.digest ?? null) !== (after?.pointer.digest ?? null);
@@ -589,7 +602,7 @@ async function conclude(
     // and the attempt is given back, rather than closing the render as a failure it did not have.
     const failed = await settleClaim(rt, address, record.renderId, claim, now, {
       state: "failed", outcome: recordable(outcome), failure: { code: outcome.reason ?? "render_failed", detail: outcome.detail.slice(0, 500) },
-      consent: await consentGuard(rt, address, record, plan, now),
+      fence: await renderFence(rt, address, record, plan),
     });
     return failedRun(failed);
   }
@@ -600,13 +613,13 @@ async function conclude(
   if (record.writes !== null) {
     const program = stored.get("program");
     if (program === undefined) throw new EditorialFailure("render_failed", "the render produced no program output");
-    await writeRevision(rt, address, record, claim, program, await consentGuard(rt, address, record, plan, now));
+    await writeRevision(rt, address, record, claim, program, await renderFence(rt, address, record, plan));
   }
   const facts = FACT_KINDS[record.kind] === true
     ? { probes: outcome.probes.map((probe) => ({ ...probe, mediaType: mediaTypeOf(plan, probe.digest) })), silences: outcome.silences, tool: outcome.tool }
     : undefined;
   const finished = await settleClaim(rt, address, record.renderId, claim, now, {
-    state: "finished", outcome, failure: null, consent: await consentGuard(rt, address, record, plan, now), ...(facts === undefined ? {} : { facts }),
+    state: "finished", outcome, failure: null, fence: await renderFence(rt, address, record, plan), ...(facts === undefined ? {} : { facts }),
   });
   return { disposition: "finished", record: finished };
 }
@@ -644,7 +657,7 @@ async function recover(
       try {
         const failed = await settleClaim(rt, address, record.renderId, claim, now, {
           state: "failed", outcome: recordable(outcome), failure: { code: error.code, detail: error.message.slice(0, 500) },
-          consent: await consentGuard(rt, address, record, plan, now),
+          fence: await renderFence(rt, address, record, plan),
         });
         return failedRun(failed);
       } catch (stopped) {

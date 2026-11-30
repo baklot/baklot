@@ -977,10 +977,11 @@ decisionReview(reviewFile, "recordStudioDecision", "Accepting decisions write on
 decisionReview(`${PIPELINE}/change.ts`, "acceptStudioProposal", "In audio a proposal changes the script, not a recording-derived artifact.");
 decisionReview(`${PIPELINE}/change.ts`, "rejectStudioProposal", "Rejecting a change proposal accepts no recording-derived material.");
 decisionReview(`${PIPELINE}/generation.ts`, "finish", "Generation finishes picture or synthetic provider work, and provider inputs prohibit recording lineage.", providerGuards);
-decisionReview(lockFile, "commitLock", "Intent lock and unit resolve do not accept recordings; produce supplies its consent guard to this transition.", [
+decisionReview(lockFile, "commitLock", "Intent lock and unit resolve accept no recordings and write unfenced; produce commits its writes under the clearance its recording fence mints in the commit transaction.", [
   guard(lockFile, "commitLock", "commitStudioTransition"),
   guard(lockFile, "lockStudioProduce", "recordingConsentFence"),
-  guard(lockFile, "lockStudioProduce", "consentFence"),
+  guard(lockFile, "lockStudioProduce", "withStudioConsentClearance"),
+  guard(lockFile, "lockStudioProduce", "writeStudioDecision"),
   guard(lockFile, "lockStudioProduce", "commitLock"),
   guard(lockFile, "recordingConsentFence", "assertStudioConsentFence"),
 ]);
