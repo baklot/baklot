@@ -19,6 +19,7 @@ import { loadStudioAgentTasks } from "../../src/hosted/studio/agent-instructions
 import { STUDIO_STAGE_MODULES } from "../../src/hosted/studio/stages/index.ts";
 import { STUDIO_AUDIO_STAGE_MODULES } from "../../src/hosted/studio/audio/stages/index.ts";
 import { STUDIO_AFTER_ACT_STEPS } from "../../src/hosted/studio/after-act.ts";
+import { STUDIO_COMMISSION_FORMAT } from "../../src/hosted/studio/kind.ts";
 
 /**
  * This is a review tripwire, not a proof that a consent decision dominates every response. It inventories the actual
@@ -892,7 +893,8 @@ async function lineageProblems(types: readonly string[], entries: Readonly<Recor
     timeline: { schemaVersion: 1, fps: 24, items: [{ kind: "passage", passageId: "R01", digest: take.digest, durationInFrames: 24 }], transitions: [] },
     "sound-edit": { schemaVersion: 2, placements: { first: { kind: "voice", artifact: take, anchor: { shotId: "R01", offsetFrames: 0 }, sourceInFrame: 0, durationInFrames: 24, volume: 1, duckTo: 0.5, fadeInFrames: 0, fadeOutFrames: 0 } }, intentionalSilences: [], duckRampFrames: 1 },
   };
-  const reader = { async get<T>(): Promise<T | null> { return { entries: { [take.artifactId]: take } } as T; } };
+  const commission = { format: STUDIO_COMMISSION_FORMAT, commission: { schemaVersion: 1, productionId: "production", title: "A recorded conversation", form: "podcast", medium: "audio", story: "factual essay", container: "episode", ask: "Record a conversation.", createdAt: "2026-01-01T00:00:00.000Z", createdBy: { kind: "person", accountId: "account" } } };
+  const reader = { async get<T>(path: string): Promise<T | null> { return (path.endsWith("/commission/current") ? commission : { entries: { [take.artifactId]: take } }) as T; } };
   for (const [type, entry] of Object.entries(entries)) {
     if (!entry) continue;
     if (entry.from === "content") {
@@ -1064,7 +1066,7 @@ function lockGuardProblems(read: Source): string[] {
 interface CallSite { readonly key: string; readonly file: string; readonly sf: ts.SourceFile; readonly node: ts.CallExpression; readonly fn: string; readonly name: string }
 function sendSites(catalog: Catalog): CallSite[] {
   const counts = new Map<string, number>();
-  return codeCalls(catalog, ["callStudioModel", "armStudioSendPermit"]).map((site) => {
+  return codeCalls(catalog, ["callStudioModel", "runHostedTextCall", "armStudioSendPermit"]).map((site) => {
     const base = `send ${site.file}#${site.fn} ${site.name}`;
     const ordinal = (counts.get(base) ?? 0) + 1;
     counts.set(base, ordinal);
@@ -1075,6 +1077,15 @@ function sendSites(catalog: Catalog): CallSite[] {
 function sendGuardProblems(sites: readonly CallSite[]): string[] {
   const problems: string[] = [];
   for (const site of sites) {
+    if (site.name === "runHostedTextCall") {
+      const argument = site.node.arguments[0];
+      const options = argument && unwrap(argument);
+      const model = options && ts.isObjectLiteralExpression(options) ? propertyValue(options, "callModel") : null;
+      if (!model || calls(model, "callStudioModel").length !== 1) {
+        problems.push(`${site.key}: callModel must call the reviewed callStudioModel`);
+      }
+      continue;
+    }
     const argument = site.node.arguments[site.name === "callStudioModel" ? 5 : 2];
     const options = argument && unwrap(argument);
     const required = site.name === "callStudioModel" ? "callerGuard" : "guard";
@@ -1097,6 +1108,10 @@ function sendReview(file: string, fn: string, name: string, why: string, guards?
   reviewed([`send ${file}#${fn} ${name}`], why, guards, sendReviews);
 }
 sendReview(HOSTED, "run", "callStudioModel", "Hosted work passes its transaction-local recording fence to every model call.", agentGuards);
+sendReview(HOSTED, "run", "runHostedTextCall", "Authoring and model-review attempts both use the same guarded model callback, including retries.", [
+  guard(HOSTED, "createHostedAgentExecutor", "runHostedTextCall", "run"),
+  guard(HOSTED, "createHostedAgentExecutor", "assertAgentWorkFenceInTransaction", "run"), ...agentGuards,
+]);
 sendReview(`${SERVER}/measure-port.ts`, "judged", "callStudioModel", "Judged reads pass a guard that checks consent for the subject's files.", [
   guard(`${SERVER}/measure-port.ts`, "judged", "assertConsent"),
   guard(`${SERVER}/measure-port.ts`, "studioMeasurePortOf", "studioAudioReviewConsent"),
@@ -1338,27 +1353,30 @@ function hookProblems(hooks: readonly HookSurface[], read: Source): string[] {
   return problems.sort();
 }
 
-function audioAgentTasks(): string[] {
+function audioAgentTasks(definitions = loadStudioAgentTasks()): string[] {
   const result: string[] = [];
-  for (const [stage, definition] of Object.entries(loadStudioAgentTasks())) {
+  for (const [stage, definition] of Object.entries(definitions)) {
     const task = studioAgentTaskForMedium(definition, "audio");
-    if (task.make?.enabled) result.push(`task ${stage} make`);
-    if (task.revise?.enabled) result.push(`task ${stage} revise`);
-    if (task.reads.some((read) => read.enabled)) result.push(`task ${stage} read`);
+    if (task.make?.enabled) result.push(`task ${stage} make ${task.make.role}`);
+    if (task.revise?.enabled) result.push(`task ${stage} revise ${task.revise.role}`);
+    for (const read of task.reads) if (read.enabled) result.push(`task ${stage} read ${read.role}`);
   }
   return result.sort();
 }
 
 const taskReviews: Record<string, Review> = {};
-function taskReview(kind: string, stages: string): void {
-  reviewed(stages.split(" ").map((stage) => `task ${stage} ${kind}`),
-    "This audio task is assembled from items whose recording lineage is included in the send fence.",
+function taskReview(kind: string, registrations: string): void {
+  reviewed(registrations.split(/\s+/).map((entry) => {
+    const [stage, role] = entry.split(":");
+    if (!stage || !role) throw new Error(`invalid task review ${entry}`);
+    return `task ${stage} ${kind} ${role}`;
+  }), "This audio task is assembled from items whose recording lineage is included in the send fence.",
     [guard(`${PIPELINE}/agent-context.ts`, "assembleAgentContext", "prepareStudioConsentFence"),
-      guard(`${PIPELINE}/agent-context.ts`, "assembleAgentContext", "studioRecordingRefsIn"), ...agentGuards], taskReviews);
+    guard(`${PIPELINE}/agent-context.ts`, "assembleAgentContext", "studioRecordingRefsIn"), ...agentGuards], taskReviews);
 }
-taskReview("make", "audience beat-map bridges brief claims constitution constraints cut deliverable-intent dialogue-voice direction-book directions episode-arc mix pages people picture premise references script-review series-memory shot-plan synopsis titles-captions treatment");
-taskReview("read", "audience beat-map brief claims constitution constraints continuity cut cut-review dialogue-voice direction-book directions episode-arc mix pages people picture premise proof-of-concept references score screening series-memory shot-plan sound sound-edit storyboard synopsis titles-captions treatment voice");
-taskReview("revise", "audience beat-map bridges brief claims constitution constraints continuity cut cut-review deliverable-intent dialogue-voice direction-book directions episode-arc mix pages people picture premise references score series-memory shot-plan sound sound-edit synopsis titles-captions treatment voice");
+taskReview("make", "audience:producer beat-map:story-editor bridges:editor brief:producer claims:fact-checker constitution:continuity constraints:producer cut:editor deliverable-intent:producer dialogue-voice:voice-director direction-book:art-director directions:art-director episode-arc:story-editor mix:mix pages:story-editor people:casting picture:colorist premise:story-editor references:fact-checker script-review:story-editor series-memory:continuity shot-plan:producer synopsis:story-editor titles-captions:caption treatment:story-editor");
+taskReview("read", "audience:story-editor beat-map:story-editor brief:producer claims:fact-checker constitution:continuity constraints:fact-checker continuity:continuity cut:continuity cut-review:continuity dialogue-voice:voice-director direction-book:art-director directions:art-director episode-arc:story-editor mix:sound-reviewer pages:story-editor people:casting picture:art-director premise:story-editor proof-of-concept:art-director references:fact-checker score:music screening:audience series-memory:continuity shot-plan:producer sound:sound-reviewer sound-edit:mix storyboard:art-director synopsis:story-editor titles-captions:voice-director treatment:story-editor voice:voice-director");
+taskReview("revise", "audience:producer beat-map:story-editor bridges:editor brief:producer claims:fact-checker constitution:continuity constraints:producer continuity:editor cut:editor cut-review:editor deliverable-intent:producer dialogue-voice:voice-director direction-book:art-director directions:art-director episode-arc:story-editor mix:mix pages:story-editor people:casting picture:colorist premise:story-editor references:fact-checker score:music series-memory:continuity shot-plan:producer sound:sound-reviewer sound-edit:sound-reviewer synopsis:story-editor titles-captions:caption treatment:story-editor voice:voice-director");
 
 function addProblems(scope: ts.Node): string[] {
   return calls(scope, "add").filter((call) => ts.isIdentifier(call.expression) && call.arguments.length !== 4)
@@ -1499,6 +1517,14 @@ describe("recording consent boundary inventories", () => {
 
   test("P: direct callers of the consent primitives have a current review", () => {
     expect(inventoryProblems(primitives, primitiveReviews, source)).toEqual([]);
+  });
+
+  test("hosted text callers and individual audio reader registrations cannot evade review", () => {
+    expect(tasks).toContain("task cut read continuity");
+    const text = `import { runHostedTextCall as invoke } from "./hosted-text-call.ts"; function rogue() { invoke({ callModel: () => send() }); }`;
+    const added = sendSites([{ file: "new-hosted.ts", sf: parse("new-hosted.ts", text) }]);
+    expect(inventoryProblems(added.map((site) => site.key), {}, () => text))
+      .toEqual(["send new-hosted.ts#rogue runHostedTextCall: not reviewed for recording consent"]);
   });
 
   test("each family rejects an added, unguarded or unclassified surface", async () => {
