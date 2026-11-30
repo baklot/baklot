@@ -233,6 +233,9 @@ export function rememberOpener(): Opener | null {
  */
 export function returnToOpener(opener: Opener | null): void {
   if (opener === null || opener.element.isConnected) return;
+  // A page drawn after the dialog closed has already put focus where it wants it (the archive home takes its heading): that is not lost, so it is not taken.
+  const held = document.activeElement;
+  if (held instanceof HTMLElement && held !== document.body && !held.closest("dialog")) return;
   const identity = opener.identity;
   const match = identity.kind === "key" || identity.kind === "link" ? matching(document.body, identity) : "unknown";
   if (match !== "gone" && match !== "unknown" && usable(match) && focusOn(match)) return;
