@@ -36,7 +36,7 @@ import { readStudioDecisionPrice, studioDecisionPriceHolds, studioDecisionPriceP
 import { studioEscalationConsentMaximum, studioEscalationConsentPath, type StudioEscalationConsent } from "./escalation.ts";
 import { readAgentExecutor } from "./agent-executor.ts";
 import { assertStudioPriceFence, readStudioPreparedPrice, studioDecisionPriceUnconfirmed, studioPreparedPriceWrite, studioPriceFence, type StudioPreparedConsumes } from "./price-fence.ts";
-import { studioCallStartsDetailed, studioEditorialCandidateStartsDetailed, studioReviewRoundKey } from "./starts.ts";
+import { studioCallStartsDetailed, studioCandidateAcceptStartsDetailed, studioEditorialCandidateStartsDetailed, studioReviewRoundKey } from "./starts.ts";
 import type { StudioPricedItem } from "./ceiling-types.ts";
 import { readStudioReviewChallenge, type PreparedStudioDecision, type StudioCandidateDecisionBinding, type StudioDecisionExtraWrite, type StudioDecisionWritePreparation } from "./review.ts";
 import { recordStaleDecisionRefusal } from "./review-refusals.ts";
@@ -104,9 +104,12 @@ export async function studioStageCall(rt: StudioRuntime, address: StudioAddress,
  if (input.startsDigest !== undefined && input.startsDigest !== (view.startsDigest ?? null)) throw new StudioStageCallRefused("price_changed", "the price this call showed has changed");
  if (view.viewDigest !== input.viewDigest) throw new StudioStageCallRefused("view_changed", "the stage changed while it was being read");
  const displayedCeiling = input.call === "accept" ? view.startsCeilings?.accept : view.startsCeilings?.sendBack;
- // A noneditorial candidate accept only writes the revision; the separate stage call prices its follow-on work.
- const acceptsFreeCandidate = input.candidate !== undefined && input.call === "accept" && !isStudioEditorialStage(input.stageId);
- if (!acceptsFreeCandidate && typeof displayedCeiling === "number" && (view.startsDigest === undefined || input.startsDigest !== view.startsDigest))
+ // A candidate accept starts its own hosted reads (startsOf). A paid one needs the price it shows confirmed, as a stage call does.
+ const paidCandidateAccept = input.candidate !== undefined && input.call === "accept" && view.startsPaidWork?.accept === true;
+ const confirmed = view.startsDigest !== undefined && input.startsDigest === view.startsDigest;
+ if (paidCandidateAccept && (typeof displayedCeiling !== "number" || !confirmed))
+  throw new StudioStageCallRefused("price_unconfirmed", "Confirm the price shown before making this call.");
+ if (typeof displayedCeiling === "number" && !confirmed)
   throw new StudioStageCallRefused("price_unconfirmed", "Confirm the price shown before making this call.");
  const agent = await readStageAgentState(rt.db, address, input.stageId);
  if (input.call === "send_back" && isStudioEditorialStage(input.stageId)
@@ -125,11 +128,13 @@ export async function studioStageCall(rt: StudioRuntime, address: StudioAddress,
   assertStageCallReady(view);
   const ports = rt.agentReviewSource === undefined ? undefined : { reviewSource: rt.agentReviewSource };
   const ceiling = input.call === "accept" ? view.startsCeilings?.accept : view.startsCeilings?.sendBack;
-  const preview = editorial && typeof ceiling === "number" ? await studioEditorialCandidateStartsDetailed(rt, address, input.stageId) : null;
+  const paidAccept = !editorial && input.call === "accept" && view.startsPaidWork?.accept === true;
+  const preview = editorial && typeof ceiling === "number" ? await studioEditorialCandidateStartsDetailed(rt, address, input.stageId)
+   : paidAccept ? await studioCandidateAcceptStartsDetailed(rt, address, input.stageId, agent.candidate?.role ?? null) : null;
   const which = input.call === "accept" ? "accept" : "sendBack";
   if (preview !== null && preview.ceilings[which] !== ceiling) throw new StudioStageCallRefused("price_changed", "the price this call showed has changed");
   const candidate = { person: input.person, ...input.candidate, expectedEpoch,
-   ...(editorial ? { ceilingMicros: typeof ceiling === "number" ? ceiling : null, pricedItems: preview?.pricedWork?.[which].items ?? [] } : {}),
+  ...(editorial || paidAccept ? { ceilingMicros: typeof ceiling === "number" ? ceiling : null, pricedItems: preview?.pricedWork?.[which].items ?? [] } : {}),
    guard: async (reader: StudioReader) => { await assertStageCallReviewMediaCurrent(reader, address, view); if (editorial) await assertStudioPriceFence(reader, address, priceFence); },
    ...(ports === undefined ? {} : { ports }) };
   if (input.call === "send_back") {

@@ -167,6 +167,20 @@ describe("the live feed around a database", () => {
     ]);
   });
 
+  test("animatic price wake is registered and reaches only the owner", async () => {
+    const db = new MemoryStateDatabase();
+    const live = withStudioLiveFeed(db, { clock });
+    expect(STUDIO_LIVE_FAMILIES.animaticPrices).toMatchObject({ scope: "owner", kind: "work" });
+    await live.transaction(async (tx) => {
+      tx.set(`${production}/animaticPrices/current`, { ceilingMicros: 4000, allocations: [{ budgetId: "private" }] });
+    });
+    await live.flushLive();
+    const head = await readStudioLiveHead(db, address);
+    expect(studioLiveRead(head, 0, seeing("animatic")).events).toEqual([]);
+    expect(studioLiveRead(head, 0, new Set(loadStudioStageRegistry().inPhaseOrder.map((stage) => stage.id))).events).toEqual([]);
+    expect(studioLiveRead(head, 0, "all").events).toEqual([{ seq: 1, at: AT, stages: "all", kinds: ["work"] }]);
+  });
+
   test("C-D: decision-price creates, replacements and deletions invalidate only the named stage without record data", async () => {
     const db = new MemoryStateDatabase();
     const live = withStudioLiveFeed(db, { clock });

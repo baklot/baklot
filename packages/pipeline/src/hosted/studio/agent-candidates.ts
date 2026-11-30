@@ -484,9 +484,9 @@ export async function acceptStudioAgentCandidate(rt: StudioRuntime, address: Stu
       if (first === undefined) throw new StateConflict("candidate acceptance returned no revisions");
       const journal = await prepareStudioActJournal(tx, address, (rt.clock ?? Date.now)(), state.workEpoch);
       const token = journal.append({ kind: "version", stageId: state.candidate.stageId, artifactId: first.artifactId, revision: first.revision });
-      const editorial = ["cut", "sound-edit", "picture", "mix", "titles-captions"].includes(state.candidate.stageId);
       const callId = `call_${studioDigest({ stageId: state.candidate.stageId, candidateId: state.candidate.candidateId }).slice(7, 39)}`;
-      const budget = editorial && typeof input.ceilingMicros === "number" ? newStudioCallBudget(address, studioCallBudgetId("stage_call", callId), input.ceilingMicros, input.pricedItems ?? []) : null;
+      // A confirmed price is the budget the accept's hosted reads run under. A free accept has none, editorial or not.
+      const budget = typeof input.ceilingMicros === "number" ? newStudioCallBudget(address, studioCallBudgetId("stage_call", callId), input.ceilingMicros, input.pricedItems ?? []) : null;
       if (budget && await tx.get(budget.path) !== null) throw new StateConflict("candidate call budget already exists");
       writePreparedStudioArtifactRevisions(tx, preparedRevisions, [
         { path: agentCandidatePath(address, state.candidate.candidateId), value: { ...state.candidate, state: "accepted" }, create: false },
