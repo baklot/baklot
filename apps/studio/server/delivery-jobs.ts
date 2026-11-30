@@ -1,5 +1,6 @@
 import { randomUUID } from "node:crypto";
 import { outsideArtifactScope, withArtifactScope } from "../../../packages/core/src/gcs-store.ts";
+import type { DeliveryWork } from "../../../packages/core/src/studio/delivery-work.ts";
 import { afterStudioAct } from "../../../packages/pipeline/src/hosted/studio/after-act.ts";
 import type { StudioRuntime } from "../../../packages/pipeline/src/hosted/studio/contract.ts";
 import { runStudioDeliveryWork } from "../../../packages/pipeline/src/hosted/studio/delivery/work.ts";
@@ -28,6 +29,9 @@ export interface LocalDeliveryTestHooks {
   readonly beforeClaim?: (target: Parameters<StudioDeliveryJobs["start"]>[0]) => Promise<void>;
   readonly putFault?: (input: { readonly mediaType: string }) => Error | null;
   readonly onRunError?: (target: Parameters<StudioDeliveryJobs["start"]>[0], error: unknown) => void;
+  readonly execute?: Parameters<typeof runStudioDeliveryWork>[3]["execute"];
+  readonly afterRun?: (target: Parameters<StudioDeliveryJobs["start"]>[0]) => Promise<void>;
+  readonly onRunEnd?: (target: Parameters<StudioDeliveryJobs["start"]>[0]) => void;
 }
 
 export function localDeliveryJobs(runtimeOf: () => StudioRuntime, testOnly?: LocalDeliveryTestHooks): StudioDeliveryJobs {
@@ -56,20 +60,24 @@ export function localDeliveryJobs(runtimeOf: () => StudioRuntime, testOnly?: Loc
         };
         const jobRuntime: StudioRuntime = { ...runtime, media: jobMedia, delivery: { ...delivery, tool: owned === null ? delivery.tool : studioMasterToolOf(originalMedia) } };
         const address = { accountId: target.accountId, productionId: target.productionId };
+        const runner = `local-${randomUUID()}`;
+        let record: DeliveryWork;
         try {
           await testOnly?.beforeClaim?.(target);
-          await withArtifactScope({ untilMs: Date.now() + DELIVERY_JOB_TIMEOUT_SECONDS * 1000 }, async () => {
-            await runStudioDeliveryWork(jobRuntime, address, target.workId, { runner: `local-${randomUUID()}` });
-          });
+          record = await withArtifactScope({ untilMs: Date.now() + DELIVERY_JOB_TIMEOUT_SECONDS * 1000 }, async () =>
+            runStudioDeliveryWork(jobRuntime, address, target.workId, { runner, ...(testOnly?.execute === undefined ? {} : { execute: testOnly.execute }) }));
         } finally {
           await owned?.dispose();
         }
-        await afterStudioAct(runtime, address, { kind: "work_finished", workId: target.workId });
+        await testOnly?.afterRun?.(target);
+        if (record.runner === runner && (record.state === "finished" || record.state === "failed")) {
+          await afterStudioAct(runtime, address, { kind: "work_finished", workId: target.workId }, record.epoch ?? null);
+        }
       };
       void outsideArtifactScope(run).catch((error: unknown) => {
         testOnly?.onRunError?.(target, error);
         console.error("Delivery work failed", error);
-      });
+      }).finally(() => testOnly?.onRunEnd?.(target));
       return true;
     },
   };
