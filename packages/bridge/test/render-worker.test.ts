@@ -18,6 +18,7 @@ import { createRenderServer, isRenderHttp2Stream } from "../render-worker/server
 import { writeRenderOutcome } from "../render-worker/framing.ts";
 import { SANDBOX_LAUNCHER, assertConfined } from "../src/sandbox-launch.ts";
 import { RenderWorkerClient } from "../src/render-client.ts";
+import { postHttp2, runRenderCanary } from "../render-worker/render-canary.ts";
 import { buildToolCommand, runToolCommand } from "../src/tool-command.ts";
 
 const digest = (bytes: Uint8Array) => `sha256:${createHash("sha256").update(bytes).digest("hex")}` as ArtifactDigest;
@@ -244,6 +245,58 @@ describe("render worker boundary", () => {
       await expect(client.render(dimensionJob)).rejects.toThrow("render command does not match the request");
       argv = [...base, "-format_whitelist", "png_pipe", "-codec_whitelist", "png", "-f", "png_pipe", "-report", "/abs/source.png"];
       await expect(client.render(dimensionJob)).rejects.toThrow("render command does not match the request");
+    } finally { await close(server); await rm(directory, { recursive: true, force: true }); }
+  });
+  const dimensions = (image: Buffer) => job(image, { jobId: "dimensions_trailer", command: "ffprobe/shared-picture-dimensions", params: { input: "source.png" }, inputs: [{ name: "source.png", digest: digest(image), bytes: image.length, mediaType: "image/png" }] });
+  const dimensionArgv = ["ffprobe", "-v", "error", "-protocol_whitelist", "file,pipe", "-select_streams", "v:0", "-show_entries", "stream=width,height", "-of", "csv=s=x:p=0", "-format_whitelist", "png_pipe", "-codec_whitelist", "png", "-f", "png_pipe", "/abs/source.png"];
+  it("receives the clean trailer from a front end that forwards it only to a request that sent `te: trailers`", async () => {
+    // Cloud Run's front end drops a response trailer unless the request says it accepts them, as a gRPC client always does.
+    const directory = await mkdtemp(join(tmpdir(), "render-trailer-client-"));
+    const server = createServer();
+    const image = png();
+    server.on("stream", (stream, headers) => {
+      if (!isRenderHttp2Stream(stream)) throw new Error("not a server stream");
+      stream.on("error", () => { });
+      const header = String(headers["x-backlot-render"]);
+      const forwarded = headers.te === "trailers";
+      stream.resume();
+      stream.once("end", () => {
+        stream.respond({ ":status": 200, "content-type": "application/octet-stream", "x-backlot-render-request-digest": `sha256:${createHash("sha256").update(header).digest("hex")}` }, { waitForTrailers: true });
+        writeRenderOutcome({ schemaVersion: 1, jobId: "dimensions_trailer", status: "ok", reason: null, outputs: [], values: {}, tool: { id: "ffprobe", version: registry.byId.ffprobe!.version }, argv: dimensionArgv, wallMs: 1 }, stream);
+        stream.once("wantTrailers", () => stream.sendTrailers(forwarded ? { "x-backlot-status": "ok" } : {}));
+        stream.end();
+      });
+    });
+    try {
+      const port = await listen(server), store = new Store(directory);
+      await store.put(image, "image/png");
+      const client = new RenderWorkerClient(store, { serviceUrl: `http://127.0.0.1:${port}`, getAuthToken: async () => "loopback" });
+      expect((await client.render(dimensions(image))).status).toBe("ok");
+    } finally { await close(server); await rm(directory, { recursive: true, force: true }); }
+  });
+  it("sends the render worker the same request from the client and from the canary", async () => {
+    const directory = await mkdtemp(join(tmpdir(), "render-parity-client-"));
+    const server = createServer();
+    const image = png();
+    const seen: Record<string, unknown>[] = [];
+    server.on("stream", (stream, headers) => {
+      if (!isRenderHttp2Stream(stream)) throw new Error("not a server stream");
+      stream.on("error", () => { });
+      seen.push({ ...headers });
+      stream.resume();
+      stream.once("end", () => { stream.respond({ ":status": 500 }); stream.end("Render failed"); });
+    });
+    try {
+      const port = await listen(server), store = new Store(directory);
+      await store.put(image, "image/png");
+      const origin = `http://127.0.0.1:${port}`;
+      await new RenderWorkerClient(store, { serviceUrl: origin, getAuthToken: async () => "loopback" }).render(dimensions(image)).catch(() => { });
+      await runRenderCanary({ serviceUrl: origin, idToken: "loopback", input: new Uint8Array(await readFile(new URL("../render-worker/fixtures/canary.mp4", import.meta.url))), post: postHttp2 });
+      expect(seen).toHaveLength(2);
+      // Every header but the job itself: names and values, so a header added to one sender and not the other fails here.
+      const shape = (headers: Record<string, unknown>) => Object.entries(headers).filter(([name]) => name !== "x-backlot-render").sort(([a], [b]) => a.localeCompare(b));
+      expect(shape(seen[0]!)).toEqual(shape(seen[1]!));
+      expect(seen[0]!.te).toBe("trailers");
     } finally { await close(server); await rm(directory, { recursive: true, force: true }); }
   });
   it("uses closed, declared version commands for the image check", async () => {

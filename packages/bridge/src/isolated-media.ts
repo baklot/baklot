@@ -14,6 +14,7 @@ import {
  writeFramedMediaStream,
  type ConstituentFile,
 } from "./media-framing.ts";
+import { ACCEPT_TRAILERS_HEADER } from "./http2-trailers.ts";
 import { ASSEMBLY_METADATA_LIMIT, DECODER_TIMEOUT_MS, REVIEW_MEDIA_TIMEOUT_MS, TRANSCRIBE_TIMEOUT_MS } from "./sandbox-launch.ts";
 import { ReviewMediaError, type ReviewMediaFailureCode, type ReviewMediaOutcome, type ReviewMediaRequest } from "./inspection/review-media.ts";
 import { runIsolatedListeningRough } from "./listening-client.ts";
@@ -1375,6 +1376,7 @@ export class IsolatedMediaClient implements IsolatedMediaPort, IsolatedMeasurePo
      authorization: `Bearer ${token}`,
      "content-type": "application/octet-stream",
      "x-backlot-assembly": metaHeader,
+     ...ACCEPT_TRAILERS_HEADER,
     });
     let statusCode = 0;
     stream.on("response", (headers) => {

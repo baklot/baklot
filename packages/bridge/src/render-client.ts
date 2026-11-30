@@ -9,7 +9,7 @@ import type { ArtifactStore } from "../../core/src/ports.ts";
 import { validateStudioRenderOutcome, type StudioRenderJob, type StudioRenderOutcome } from "../../core/src/studio/render-job.ts";
 import { loadStudioToolRegistry, studioRepeatedInput, studioRepeatedInputName, studioToolArgvTemplate, studioToolInputCoder, studioToolOutputSuffix } from "../../pipeline/src/hosted/studio/tools.ts";
 import { MEASURED_REFUSALS, renderOutputMediaType, validateRenderRequest } from "../render-worker/execute.ts";
-import { finishRenderFrames, readRenderFrame, readRenderOutcome, RENDER_DIGEST_HEADER, RENDER_FILE_COUNT, RENDER_FILE_LIMIT, RENDER_JOB_HEADER, RENDER_METADATA_LIMIT, RENDER_TOTAL_LIMIT } from "../render-worker/framing.ts";
+import { finishRenderFrames, readRenderFrame, readRenderOutcome, RENDER_DIGEST_HEADER, RENDER_FILE_COUNT, RENDER_FILE_LIMIT, RENDER_METADATA_LIMIT, RENDER_TOTAL_LIMIT, renderRequestHeaders } from "../render-worker/framing.ts";
 import { FramedMediaStreamParser, writeFramedMediaStream, type ConstituentFile } from "./media-framing.ts";
 
 export interface RenderWorkerClientOptions {
@@ -75,7 +75,7 @@ export class RenderWorkerClient {
       const session = this.dial(this.origin);
       openSession = session;
       session.on("error", fail);
-      const stream = session.request({ ":method": "POST", ":path": "/render", authorization: `Bearer ${token}`, "content-type": "application/octet-stream", [RENDER_JOB_HEADER]: header });
+      const stream = session.request(renderRequestHeaders(token, header));
       openStream = stream;
       let receivedHeaders = false;
       let trailer = false;
