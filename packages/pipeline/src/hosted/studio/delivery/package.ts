@@ -186,97 +186,97 @@ export async function runStudioPackageWork(rt: StudioRuntime, address: StudioAdd
       handoff = { digest: archive.digest, bytes: archive.bytes, contentDigest: content.digest, contentBytes: content.bytes, name: published.handoff.name,
         tracks: tracks.length, clips: tracks.reduce((sum, track) => sum + (track.OTIO_SCHEMA === "Track.1" ? track.children.filter((child) => child.OTIO_SCHEMA === "Clip.2").length : 0), 0), media: verified.mediaCount };
     } else {
-  const brief = validateBrief(input.state.artifacts.get("brief")?.content);
-  const captions = validateCaptions(input.state.artifacts.get("captions")?.content);
-  const model = await cutModelOfVersion(rt.db, address, input.decision.revision);
-  if (!brief.valid || !captions.valid || !model) throw new StudioDeliveryFailure("handoff_invalid", "the locked cut documents are unavailable");
-  const chosen = [...input.outputs].sort((a, b) => Number(a.facts.videoCodec === null) - Number(b.facts.videoCodec === null) || (a.deliverableId < b.deliverableId ? -1 : a.deliverableId > b.deliverableId ? 1 : 0))[0]!;
-  const masterMedia = await rt.media.store.stat(address, chosen.master.digest);
-  if (!masterMedia || masterMedia.bytes !== chosen.master.bytes) throw new StudioDeliveryFailure("store_failed", "the master is unavailable");
-  const source = await store.get(chosen.master.digest as ArtifactDigest);
-  if (!source) throw new StudioDeliveryFailure("store_failed", "the master could not be read");
-  const noteLists = await Promise.all(stages.map(async (stage) => noteStates(await readStageNotes(rt.db, address, stage), await readStageNoteSends(rt.db, address, stage))));
-  const picture = chosen.facts.videoCodec !== null;
-  const rate = picture ? chosen.facts.fps : chosen.facts.sampleRate;
-  const duration = picture ? chosen.facts.frames : chosen.facts.sampleCount;
-  if (!rate || !duration) throw new StudioDeliveryFailure("handoff_invalid", "the master has no duration or rate");
-  const items = model.items.filter((item) => item.track === "V1" && item.source !== null);
-  const chapters: { id: string; text: string; start: number; duration: number }[] = [];
-  const chapterFile = !picture ? chosen.files.find((file) => file.kind === "chapters") : undefined;
-  if (chapterFile) {
-    const stored = await store.get(chapterFile.digest as ArtifactDigest);
-    if (!stored) throw new StudioDeliveryFailure("store_failed", "the chapters file is unavailable");
-    let raw: unknown;
-    try { raw = JSON.parse(await readFile(stored.path, "utf8")); }
-    catch { throw new StudioDeliveryFailure("handoff_invalid", "the chapters file is invalid"); }
-    if (!raw || typeof raw !== "object" || !("chapters" in raw) || !Array.isArray(raw.chapters)) throw new StudioDeliveryFailure("handoff_invalid", "the chapters file is invalid");
-    const entries = raw.chapters;
-    for (const [index, entry] of entries.entries()) {
-      if (!entry || typeof entry !== "object" || typeof entry.startTime !== "number" || !Number.isFinite(entry.startTime) || entry.startTime < 0 || typeof entry.title !== "string") {
-        throw new StudioDeliveryFailure("handoff_invalid", "a chapter is invalid");
+      const brief = validateBrief(input.state.artifacts.get("brief")?.content);
+      const captions = validateCaptions(input.state.artifacts.get("captions")?.content);
+      const model = await cutModelOfVersion(rt.db, address, input.decision.revision);
+      if (!brief.valid || !captions.valid || !model) throw new StudioDeliveryFailure("handoff_invalid", "the locked cut documents are unavailable");
+      const chosen = [...input.outputs].sort((a, b) => Number(a.facts.videoCodec === null) - Number(b.facts.videoCodec === null) || (a.deliverableId < b.deliverableId ? -1 : a.deliverableId > b.deliverableId ? 1 : 0))[0]!;
+      const masterMedia = await rt.media.store.stat(address, chosen.master.digest);
+      if (!masterMedia || masterMedia.bytes !== chosen.master.bytes) throw new StudioDeliveryFailure("store_failed", "the master is unavailable");
+      const source = await store.get(chosen.master.digest as ArtifactDigest);
+      if (!source) throw new StudioDeliveryFailure("store_failed", "the master could not be read");
+      const noteLists = await Promise.all(stages.map(async (stage) => noteStates(await readStageNotes(rt.db, address, stage), await readStageNoteSends(rt.db, address, stage))));
+      const picture = chosen.facts.videoCodec !== null;
+      const rate = picture ? chosen.facts.fps : chosen.facts.sampleRate;
+      const duration = picture ? chosen.facts.frames : chosen.facts.sampleCount;
+      if (!rate || !duration) throw new StudioDeliveryFailure("handoff_invalid", "the master has no duration or rate");
+      const items = model.items.filter((item) => item.track === "V1" && item.source !== null);
+      const chapters: { id: string; text: string; start: number; duration: number }[] = [];
+      const chapterFile = !picture ? chosen.files.find((file) => file.kind === "chapters") : undefined;
+      if (chapterFile) {
+        const stored = await store.get(chapterFile.digest as ArtifactDigest);
+        if (!stored) throw new StudioDeliveryFailure("store_failed", "the chapters file is unavailable");
+        let raw: unknown;
+        try { raw = JSON.parse(await readFile(stored.path, "utf8")); }
+        catch { throw new StudioDeliveryFailure("handoff_invalid", "the chapters file is invalid"); }
+        if (!raw || typeof raw !== "object" || !("chapters" in raw) || !Array.isArray(raw.chapters)) throw new StudioDeliveryFailure("handoff_invalid", "the chapters file is invalid");
+        const entries = raw.chapters;
+        for (const [index, entry] of entries.entries()) {
+          if (!entry || typeof entry !== "object" || typeof entry.startTime !== "number" || !Number.isFinite(entry.startTime) || entry.startTime < 0 || typeof entry.title !== "string") {
+            throw new StudioDeliveryFailure("handoff_invalid", "a chapter is invalid");
+          }
+          const start = Math.round(entry.startTime * rate);
+          const next = entries[index + 1];
+          const end = next && typeof next.startTime === "number" ? Math.round(next.startTime * rate) : duration;
+          if (end <= start || end > duration) throw new StudioDeliveryFailure("handoff_invalid", "chapter timing is invalid");
+          chapters.push({ id: `chapter-${index + 1}`, text: entry.title, start, duration: end - start });
+        }
       }
-      const start = Math.round(entry.startTime * rate);
-      const next = entries[index + 1];
-      const end = next && typeof next.startTime === "number" ? Math.round(next.startTime * rate) : duration;
-      if (end <= start || end > duration) throw new StudioDeliveryFailure("handoff_invalid", "chapter timing is invalid");
-      chapters.push({ id: `chapter-${index + 1}`, text: entry.title, start, duration: end - start });
-    }
-  }
-  const cues = picture ? captions.value.cues : captions.value.cues.map((cue) => ({
-    ...cue,
-    fromFrame: Math.round(cue.fromFrame * rate / model.fps), toFrame: Math.round(cue.toFrame * rate / model.fps)
-  }));
-  if (cues.some((cue) => cue.fromFrame < 0 || cue.toFrame <= cue.fromFrame || cue.toFrame > duration)) throw new StudioDeliveryFailure("handoff_invalid", "a caption cue falls outside the program");
-  const timeline = buildStudioHandoffTimeline({
-    title: brief.value.title, production: address.productionId,
-    editDecision: { revision: input.decision.revision, digest: input.decision.digest }, master: { ...chosen.master, deliverableId: chosen.deliverableId, mediaType: masterMedia.mediaType },
-    kind: picture ? "picture" : "sound", rate, duration,
-    items: items.map((item, index) => ({ start: item.start, duration: (items[index + 1]?.start ?? model.frames) - item.start, source: item.source! })),
-    captions: cues, chapters, notes: noteLists.flat()
-  });
-  const text = serializeOtio(timeline), contentDigest = `sha256:${createHash("sha256").update(text).digest("hex")}`;
-  const name = studioHandoffFilename(brief.value.title, (current?.revision.revision ?? 0) + 1);
-  dir = await mkdtemp(join(tmpdir(), "studio-handoff-"));
-  const path = join(dir, name);
-    try { await createProgramTimelineArchive({ timeline: text, timelineDigest: contentDigest, media: [{ digest: source.digest, path: source.path }], output: path }); }
-    catch (error) { throw new StudioDeliveryFailure("handoff_invalid", error instanceof Error ? error.message : String(error)); }
-    const size = (await stat(path)).size;
-    if (size > 2 * 1024 * 1024 * 1024) throw new StudioDeliveryFailure("handoff_too_large", "the handoff exceeds 2 GiB");
-    const verified = await (ports.verifyArchive ?? verifyTimelineArchive)(path);
-    if (!verified.valid || verified.mediaCount !== 1) throw new StudioDeliveryFailure("handoff_invalid", verified.errors.join("; ") || "the archive must contain one media file");
-    await lease.assertHeld();
-    let archive: StoredArtifact;
-    let content: StoredArtifact;
-    try {
-      archive = await store.put(path, "application/zip");
-      content = await store.put(new TextEncoder().encode(text), "application/json");
-    } catch (error) {
-      if (error instanceof StudioDeliveryClaimLost || error instanceof StudioDeliverySuperseded || error instanceof StudioWorkStopped) throw error;
-      await guard(rt.db);
-      throw new StudioDeliveryFailure("store_failed", "the handoff file could not be stored");
-    }
-    const outputs: Record<string, unknown> = {};
-    for (const item of input.outputs) {
-      const media = await rt.media.store.stat(address, item.master.digest);
-      if (!media || media.bytes !== item.master.bytes) throw new StudioDeliveryFailure("store_failed", `master ${item.deliverableId} is unavailable`);
-      for (const sidecar of item.files) {
-        const stored = await rt.media.store.stat(address, sidecar.digest);
-        if (!stored || stored.bytes !== sidecar.bytes || stored.mediaType !== sidecar.mediaType) throw new StudioDeliveryFailure("store_failed", `${sidecar.kind} for ${item.deliverableId} is unavailable`);
+      const cues = picture ? captions.value.cues : captions.value.cues.map((cue) => ({
+        ...cue,
+        fromFrame: Math.round(cue.fromFrame * rate / model.fps), toFrame: Math.round(cue.toFrame * rate / model.fps)
+      }));
+      if (cues.some((cue) => cue.fromFrame < 0 || cue.toFrame <= cue.fromFrame || cue.toFrame > duration)) throw new StudioDeliveryFailure("handoff_invalid", "a caption cue falls outside the program");
+      const timeline = buildStudioHandoffTimeline({
+        title: brief.value.title, production: address.productionId,
+        editDecision: { revision: input.decision.revision, digest: input.decision.digest }, master: { ...chosen.master, deliverableId: chosen.deliverableId, mediaType: masterMedia.mediaType },
+        kind: picture ? "picture" : "sound", rate, duration,
+        items: items.map((item, index) => ({ start: item.start, duration: (items[index + 1]?.start ?? model.frames) - item.start, source: item.source! })),
+        captions: cues, chapters, notes: noteLists.flat()
+      });
+      const text = serializeOtio(timeline), contentDigest = `sha256:${createHash("sha256").update(text).digest("hex")}`;
+      const name = studioHandoffFilename(brief.value.title, (current?.revision.revision ?? 0) + 1);
+      dir = await mkdtemp(join(tmpdir(), "studio-handoff-"));
+      const path = join(dir, name);
+      try { await createProgramTimelineArchive({ timeline: text, timelineDigest: contentDigest, media: [{ digest: source.digest, path: source.path }], output: path }); }
+      catch (error) { throw new StudioDeliveryFailure("handoff_invalid", error instanceof Error ? error.message : String(error)); }
+      const size = (await stat(path)).size;
+      if (size > 2 * 1024 * 1024 * 1024) throw new StudioDeliveryFailure("handoff_too_large", "the handoff exceeds 2 GiB");
+      const verified = await (ports.verifyArchive ?? verifyTimelineArchive)(path);
+      if (!verified.valid || verified.mediaCount !== 1) throw new StudioDeliveryFailure("handoff_invalid", verified.errors.join("; ") || "the archive must contain one media file");
+      await lease.assertHeld();
+      let archive: StoredArtifact;
+      let content: StoredArtifact;
+      try {
+        archive = await store.put(path, "application/zip");
+        content = await store.put(new TextEncoder().encode(text), "application/json");
+      } catch (error) {
+        if (error instanceof StudioDeliveryClaimLost || error instanceof StudioDeliverySuperseded || error instanceof StudioWorkStopped) throw error;
+        await guard(rt.db);
+        throw new StudioDeliveryFailure("store_failed", "the handoff file could not be stored");
       }
-      const f = item.facts;
-      const file = (kind: "captions" | "transcript" | "chapters") => { const x = item.files.find((entry) => entry.kind === kind); return x ? { digest: x.digest, byteCount: x.bytes, mediaType: x.mediaType, name: x.name } : null; };
-      const common = {
-        deliverableId: item.deliverableId, master: { artifactId: item.master.artifactId, digest: item.master.digest, byteCount: media.bytes }, specification: item.specification,
-        measuredLoudness: { integratedLufs: f.integratedLufs, loudnessRangeLu: f.loudnessRangeLu, truePeakDbfs: f.truePeakDbfs }
-      };
-      outputs[item.deliverableId] = f.videoCodec !== null ? { ...common, kind: "picture", raster: { width: f.width, height: f.height }, fps: f.fps, frameCount: f.frames, captions: file("captions") }
-        : { ...common, kind: "sound", sampleRate: f.sampleRate, channels: f.channels, sampleCount: f.sampleCount, transcript: file("transcript"), chapters: file("chapters") };
-    }
-    const manifest = { schemaVersion: 1, editDecision: { revision: input.decision.revision, digest: input.decision.digest }, handoff: { digest: archive.digest, byteCount: archive.bytes, contentDigest: content.digest, name, deliverableId: chosen.deliverableId }, outputs };
-    const parsed = validateCurrentDeliveryManifest(manifest);
-    if (!parsed.valid) throw new StudioDeliveryFailure("handoff_invalid", "the delivery manifest is invalid");
-    revision = await writeStudioArtifact(rt.db, { ...address, artifactId: "delivery-manifest", type: "delivery-manifest", baseRevision: current?.revision.revision ?? null, content: manifest as Json, author: { kind: "system", component: "master" }, origin: "transform", inputs: refs.map(({ artifactId, revision, digest }) => ({ artifactId, revision, digest })), inputDigest: assertStudioArtifactDerivable(input.state, "delivery-manifest"), summary: `Packed ${input.outputs.length} ${input.outputs.length === 1 ? "master" : "masters"} and the handoff.` }, { ...(rt.clock ? { clock: rt.clock } : {}), expectedEpoch: lease.epoch, guard });
-    handoff = { digest: archive.digest, bytes: archive.bytes, contentDigest: content.digest, contentBytes: content.bytes, name, tracks: timeline.tracks.children.length, clips: (picture ? items.length : 0) + 1, media: verified.mediaCount };
+      const outputs: Record<string, unknown> = {};
+      for (const item of input.outputs) {
+        const media = await rt.media.store.stat(address, item.master.digest);
+        if (!media || media.bytes !== item.master.bytes) throw new StudioDeliveryFailure("store_failed", `master ${item.deliverableId} is unavailable`);
+        for (const sidecar of item.files) {
+          const stored = await rt.media.store.stat(address, sidecar.digest);
+          if (!stored || stored.bytes !== sidecar.bytes || stored.mediaType !== sidecar.mediaType) throw new StudioDeliveryFailure("store_failed", `${sidecar.kind} for ${item.deliverableId} is unavailable`);
+        }
+        const f = item.facts;
+        const file = (kind: "captions" | "transcript" | "chapters") => { const x = item.files.find((entry) => entry.kind === kind); return x ? { digest: x.digest, byteCount: x.bytes, mediaType: x.mediaType, name: x.name } : null; };
+        const common = {
+          deliverableId: item.deliverableId, master: { artifactId: item.master.artifactId, digest: item.master.digest, byteCount: media.bytes }, specification: item.specification,
+          measuredLoudness: { integratedLufs: f.integratedLufs, loudnessRangeLu: f.loudnessRangeLu, truePeakDbfs: f.truePeakDbfs }
+        };
+        outputs[item.deliverableId] = f.videoCodec !== null ? { ...common, kind: "picture", raster: { width: f.width, height: f.height }, fps: f.fps, frameCount: f.frames, captions: file("captions") }
+          : { ...common, kind: "sound", sampleRate: f.sampleRate, channels: f.channels, sampleCount: f.sampleCount, transcript: file("transcript"), chapters: file("chapters") };
+      }
+      const manifest = { schemaVersion: 1, editDecision: { revision: input.decision.revision, digest: input.decision.digest }, handoff: { digest: archive.digest, byteCount: archive.bytes, contentDigest: content.digest, name, deliverableId: chosen.deliverableId }, outputs };
+      const parsed = validateCurrentDeliveryManifest(manifest);
+      if (!parsed.valid) throw new StudioDeliveryFailure("handoff_invalid", "the delivery manifest is invalid");
+      revision = await writeStudioArtifact(rt.db, { ...address, artifactId: "delivery-manifest", type: "delivery-manifest", baseRevision: current?.revision.revision ?? null, content: manifest as Json, author: { kind: "system", component: "master" }, origin: "transform", inputs: refs.map(({ artifactId, revision, digest }) => ({ artifactId, revision, digest })), inputDigest: assertStudioArtifactDerivable(input.state, "delivery-manifest"), summary: `Packed ${input.outputs.length} ${input.outputs.length === 1 ? "master" : "masters"} and the handoff.` }, { ...(rt.clock ? { clock: rt.clock } : {}), expectedEpoch: lease.epoch, guard });
+      handoff = { digest: archive.digest, bytes: archive.bytes, contentDigest: content.digest, contentBytes: content.bytes, name, tracks: timeline.tracks.children.length, clips: (picture ? items.length : 0) + 1, media: verified.mediaCount };
     }
     await lease.assertHeld();
     // Stage registration reaches delivery work, so defer this dependency until the manifest exists.
