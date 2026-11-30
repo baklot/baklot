@@ -34,6 +34,7 @@ import type { StudioStudyContinuation } from "./study-work.ts";
 import { STUDIO_ACT_JOURNAL_OWNER_RESERVE } from "./act-journal-store.ts";
 import { STUDIO_AFTER_WORK_LIMIT } from "./work-index.ts";
 import { STUDIO_RESUME_DEFERRAL_FAILURE_LIMIT, STUDIO_RESUME_STUDY_LIMIT, type StudioResumeDeferral, type StudioResumeStudy } from "./resume-hold.ts";
+import { prepareStudioDeliveryContinuation, studioDeliveryResumePath, type StudioDeliveryContinuation, type StudioDeliveryResumeRecord } from "./delivery/resume.ts";
 
 export class StudioResumeRefused extends Error {
   readonly links: readonly { readonly text: string; readonly path: string }[];
@@ -122,6 +123,7 @@ interface ResumeSnapshot {
   readonly intent: StudioResumeIntent;
   readonly approvalReads: readonly StudioResumeApprovalRead[];
   readonly studies: readonly StudioResumeStudy[];
+  readonly delivery: StudioDeliveryContinuation["entries"];
   readonly executor: AgentExecutorChoice;
   readonly agentIndex: StudioAgentWorkIndex;
   readonly accountOpen: StudioAgentWorkOpen;
@@ -140,6 +142,7 @@ interface PreparedResumeSnapshot {
   readonly afterWorkDigest: string;
   readonly studyEffects: readonly { readonly request: StudioStudyRequest; readonly projection: StudioStudyContinuation | null; readonly order: readonly { readonly logicalStepId: string; readonly inputDigest: string }[] | null }[];
   readonly studyRequestsDigest: string;
+  readonly delivery: StudioDeliveryContinuation;
 }
 
 /** Outside listing detects newly enqueued actions through the production-revision fence. */
@@ -203,9 +206,10 @@ async function prepareSnapshot(rt: StudioRuntime, address: StudioAddress): Promi
       studyEffects.push({ request, projection, order });
     }
   }
+  const delivery = await prepareStudioDeliveryContinuation(rt, address);
   return {
     production, actions, journalDigest: studioDigest(journal), agentEffects, gateProjection, waitDigest: studioDigest(waits), rendererEffects,
-    intentProjection, afterWorkDigest: studioDigest(afterWork), studyEffects, studyRequestsDigest: studioDigest(studyRequests)
+    intentProjection, afterWorkDigest: studioDigest(afterWork), studyEffects, studyRequestsDigest: studioDigest(studyRequests), delivery
   };
 }
 
@@ -232,6 +236,7 @@ async function snapshotInTransaction(tx: StateTransaction, rt: StudioRuntime, ad
   for (const item of prepared.rendererEffects) if (!await item.projection.revalidate(tx)) throw new StateConflict("resume snapshot moved");
   if (studioDigest(afterWork) !== prepared.afterWorkDigest) throw new StateConflict("resume snapshot moved");
   if (!await prepared.intentProjection.revalidate(tx)) throw new StateConflict("resume snapshot moved");
+  if (!await prepared.delivery.revalidate(tx)) throw new StateConflict("resume snapshot moved");
   if (!validBudget(budget)) throw refusal(address, "budget_unavailable");
   if (rawTitle === null) throw refusal(address, "unresolved_work");
   let title: string;
@@ -545,6 +550,7 @@ async function snapshotInTransaction(tx: StateTransaction, rt: StudioRuntime, ad
   }
   instrumentGates.sort((a, b) => a.actionId < b.actionId ? -1 : a.actionId > b.actionId ? 1 : 0);
   if (instrumentGates.length > 32) unresolved = true;
+  rows.push(...prepared.delivery.rows.map(({ stageId, item }) => ({ stageId, item, operationClass: null })));
   rows.sort((a, b) => a.item.kind.localeCompare(b.item.kind) || a.item.label.localeCompare(b.item.label) || a.item.id.localeCompare(b.item.id));
   const releasableMetered = rows.filter((row) => row.item.availability !== "blocked" && row.item.cost === "priced_at_start");
   let unavailable = budget.breached || budget.spentMicros + budget.reservedMicros > budget.limitMicros || (releasableMetered.length > 0 && room(budget) <= 0);
@@ -612,7 +618,7 @@ async function snapshotInTransaction(tx: StateTransaction, rt: StudioRuntime, ad
   const previewDigest = studioDigest(JSON.parse(JSON.stringify({
     format: "studio-resume-preview-v1", holdId: hold.holdId, production, title, executor, settings, budget, stageBudgets,
     agentIndex, accountOpen, agentRecords, waits, waitActions, journal, afterWork, obligationActions, actions, ledger, operations, reservations, priorReleaseBalances, head, plan, items, instrumentGates, approvedJournal, approvedAfterWork, agentWork, rendererWaits, intent, approvalReads, measureInstalled: rt.measure !== undefined, reason,
-    studies,
+    studies, delivery: prepared.delivery.entries, deliveryEvidence: prepared.delivery.evidenceDigest,
     ...(deferral === null ? {} : { deferral }),
     agentEffects: prepared.agentEffects.map(({ key, projection }) => ({ key, gateOrigin: projection.gateOrigin, effects: projection.effects, evidence: projection.evidence })),
     gateEffects: prepared.gateProjection === null ? null : { gateOrigin: prepared.gateProjection.gateOrigin, effects: prepared.gateProjection.effects, evidence: prepared.gateProjection.evidence },
@@ -621,7 +627,7 @@ async function snapshotInTransaction(tx: StateTransaction, rt: StudioRuntime, ad
   })));
   return {
     hold, instrumentGates, journal: approvedJournal, afterWork: approvedAfterWork, agentWork, rendererWaits, intent, approvalReads, executor, agentIndex, accountOpen, agentRecords,
-    studies,
+    studies, delivery: prepared.delivery.entries,
     hasMeteredWork: releasableMetered.length > 0 || continuationScopes.length > 0,
     view: {
       productionId: address.productionId, title, holdId: hold.holdId, previewDigest, items, budget: budgetView,
@@ -733,10 +739,12 @@ export async function resumeStudioProduction(rt: StudioRuntime, address: StudioA
         tx.create(eventPath, deferredAct);
         return { productionId: address.productionId, holdId: hold.holdId, changed: true, deferred: true };
       }
-      const [existingEvent, existingBalance] = await Promise.all([
+      const deliveryPath = studioDeliveryResumePath(address, hold.holdId);
+      const [existingEvent, existingBalance, existingDelivery] = await Promise.all([
         tx.get(eventPath), current.hasMeteredWork ? tx.get(balancePath) : Promise.resolve(null),
+        current.delivery.length > 0 ? tx.get(deliveryPath) : Promise.resolve(null),
       ]);
-      if (existingEvent !== null || existingBalance !== null) throw refusal(address, "unresolved_work");
+      if (existingEvent !== null || existingBalance !== null || existingDelivery !== null) throw refusal(address, "unresolved_work");
       const wake = current.view.items.length > 0 ? "pending" : "done";
       const markOpen = wake === "pending" ? await prepareStudioOpenWork(tx, address, now) : null;
       const at = new Date(now).toISOString();
@@ -747,6 +755,9 @@ export async function resumeStudioProduction(rt: StudioRuntime, address: StudioA
         journal: current.journal, afterWork: current.afterWork, rendererWaits: current.rendererWaits, agentWork: current.agentWork, intent: current.intent, approvalReads: current.approvalReads,
         ...(current.studies.length === 0 ? {} : { studies: current.studies }),
       } as const;
+      const delivery: StudioDeliveryResumeRecord | null = current.delivery.length === 0 ? null : {
+        format: "studio-delivery-resume-v1", holdId: hold.holdId, previewDigest: input.previewDigest, entries: current.delivery,
+      };
       const balance: StudioResumeBalance | null = current.hasMeteredWork ? {
         format: "studio-resume-balance-v1", holdId: hold.holdId, approvedHeadroomMicros: current.view.budget.remainingMicros,
         spentMicros: 0, reservedMicros: 0,
@@ -759,9 +770,10 @@ export async function resumeStudioProduction(rt: StudioRuntime, address: StudioA
         nowMs: now, maxClockSkewMs: rt.maxClockSkewMs, confirmedHeadroomMicros: current.view.budget.remainingMicros,
       });
       const studyWrites = await stampNamedStudyRequests(tx, address, current.studies, hold.holdId);
-      assertStateMutationBudget([released, event, ...(balance === null ? [] : [balance]), ...(markOpen?.documents ?? []), ...approvals.documents, ...studyWrites.map((write) => write.value)]);
+      assertStateMutationBudget([released, event, ...(delivery === null ? [] : [delivery]), ...(balance === null ? [] : [balance]), ...(markOpen?.documents ?? []), ...approvals.documents, ...studyWrites.map((write) => write.value)]);
       tx.set(studioResumeHoldPath(address), released);
       tx.create(eventPath, event);
+      if (delivery !== null) tx.create(deliveryPath, delivery);
       if (balance !== null) tx.create(balancePath, balance);
       for (const write of studyWrites) tx.set(write.path, write.value);
       markOpen?.();
