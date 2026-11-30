@@ -188,14 +188,18 @@ export async function run(stack: LaneStack): Promise<readonly string[]> {
     // An import is read-only: neither HTTP method may prepare a release or add review records.
     const imported = await writeImportedProduction(world.db, {
       owner: actor, title: "Imported delivery proof", media: null,
-      records: [{ name: "Brief", kind: "document", source: "proof/brief.json", recordedAt: "2026-10-02T09:00:00.000Z",
+      records: [{
+        name: "Brief", kind: "document", source: "proof/brief.json", recordedAt: "2026-10-02T09:00:00.000Z",
         mediaType: "application/json", bytes: null, sha256: "c".repeat(64), size: 20, content: { text: "Imported brief." },
-        durationSeconds: null, summary: "The imported brief.", views: [{ stageId: "brief", blocks: [] }], acceptance: null, checks: [], costMicros: null }],
+        durationSeconds: null, summary: "The imported brief.", views: [{ stageId: "brief", blocks: [] }], acceptance: null, checks: [], costMicros: null
+      }],
       state: {
         hostedAdmission: "imported-v1", stateFormat: "imported-state-v1",
-        import: { source: { kind: "repository", path: "proof/delivery-import", revision: "a".repeat(40) },
+        import: {
+          source: { kind: "repository", path: "proof/delivery-import", revision: "a".repeat(40) },
           sourceDigest: `sha256:${"b".repeat(64)}`, importedAt: "2026-11-14T10:00:00.000Z",
-          importedBy: { kind: "system", component: "import" }, importId: "imp-delivery-proof", costMicros: 0, costs: [] },
+          importedBy: { kind: "system", component: "import" }, importId: "imp-delivery-proof", costMicros: 0, costs: []
+        },
         form: "film", story: "scripted fiction", medium: "picture", recordedAs: "Imported delivery proof",
       },
     }, { clock: () => Date.now(), dryRun: false });
@@ -381,9 +385,11 @@ export async function run(stack: LaneStack): Promise<readonly string[]> {
     lines.push(`stale view refused: HTTP ${stale.status} view_changed`);
 
     // Positive release: a recorded voice grant covers the narrator's use, then the passkey decision.
-    const grant: RightsRecord = { schemaVersion: 1, useId: "delivery-voice-grant", kind: "voice", subject: "narrator", scope: "cue", scopeId: "l1",
+    const grant: RightsRecord = {
+      schemaVersion: 1, useId: "delivery-voice-grant", kind: "voice", subject: "narrator", scope: "cue", scopeId: "l1",
       evidenceDigest: `sha256:${"a".repeat(64)}`, terms: { commercialUse: "allowed" }, recordedBy: actor, recordedAt: new Date(Date.now() - 1000).toISOString(),
-      status: "active", withdrawnAt: null, withdrawnBy: null, cites: null };
+      status: "active", withdrawnAt: null, withdrawnBy: null, cites: null
+    };
     await recordStudioRights(world.db, ACCOUNT, layer, grant);
     const uncovered = await ensureStudioSpeakerVoiceUse(world.db, ADDRESS, { speakerId: "narrator", commercial: false, lineId: "l1" }, new Date().toISOString());
     requireThat(uncovered === null, `fixture voice grant did not cover its use: ${JSON.stringify(uncovered)}`);
@@ -399,8 +405,12 @@ export async function run(stack: LaneStack): Promise<readonly string[]> {
 
     const inspection = world.release.instruments["package-inspection"];
     requireThat(inspection !== undefined, "package-inspection release entry is missing");
-    const movedRelease = { ...world.release, instruments: { ...world.release.instruments,
-      "package-inspection": { ...inspection, implementationDigest: studioDigest("l-deliv changed package inspection") } } };
+    const movedRelease = {
+      ...world.release, instruments: {
+        ...world.release.instruments,
+        "package-inspection": { ...inspection, implementationDigest: studioDigest("l-deliv changed package inspection") }
+      }
+    };
     const restoreMovedRelease = local.setRelease(movedRelease);
     try {
       const movedView = await readStudioProductionView(db, ADDRESS, movedRelease);
@@ -520,7 +530,7 @@ export async function run(stack: LaneStack): Promise<readonly string[]> {
       && "stageId" in write.value && write.value.stageId === "package" && "version" in write.value && write.value.version === manifest.revision.revision);
     // A finished gate action leaves the outstanding list, so the creation log is the record of how many gates were made.
     const gateCreates = db.writesSince(crashMark).filter((write) => write.kind === "create" && write.value !== null && typeof write.value === "object" && !Array.isArray(write.value)
-      && "payload" in write.value && write.value.payload !== null && typeof write.value.payload === "object" && !Array.isArray(write.value.payload) && write.value.payload.gate === "package");
+      && "payload" in write.value && write.value.payload !== null && typeof write.value.payload === "object" && !Array.isArray(write.value.payload) && "gate" in write.value.payload && write.value.payload.gate === "package");
     requireThat(copyCreates.length === 1, `the reclaimed package created ${copyCreates.length} review copy records for manifest revision ${manifest.revision.revision}: ${JSON.stringify(copyCreates.map((write) => write.path))}`);
     requireThat(gateCreates.length === 1 && (await db.get<Action>(hostedActionPath(ACCOUNT, gateId)))?.status === "succeeded", `the reclaimed package created another gate or left the gate unfinished: ${JSON.stringify(gateCreates.map((write) => write.path))}`);
     requireThat((await studioReviewMediaFor(db, ADDRESS, "package", manifest.revision.revision))?.record.id === copy.record.id, "the reclaimed package changed the review copy record");

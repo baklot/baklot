@@ -557,6 +557,7 @@ reviewed(["work resumeTranscriptions"], "Transcription checks recording consent 
   guard(TRANSCRIPTS, "transcribeStudioRecording", "studioAudioReviewConsent"), ...digestGuards,
 ]);
 reviewed(["work reclaimStaging", "work refreshChecks"], "Staging reclamation and control refresh return maintenance counts or completion, not production recording contents.");
+reviewed(["work resumeDelivery"], "Resuming delivery work queues the reviewed masters or handoff under the hold epoch and returns only done or deferred; it reads no recording contents.");
 reviewed(["work hostedAgent"], "The hosted executor assembles context and sends it under the same consent-aware work fence used for connected reads.", [
   guard("apps/studio/server/work-main.ts", "executeClaim", "rt.agentExecutor.run"),
   guard(HOSTED, "createHostedAgentExecutor", "assembleAgentContext"),
