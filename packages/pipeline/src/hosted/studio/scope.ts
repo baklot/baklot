@@ -262,14 +262,16 @@ function memberStatus(input: StudioMemberProjectionInput, visible: ReadonlySet<S
   const call = input.stage.call;
   const productionPath = `/studio/${encodeURIComponent(input.access.address.productionId)}`;
   const allowedPaths = new Set([productionPath, ...[...visible].map((id) => `${productionPath}/${encodeURIComponent(id)}`)]);
-  const links = status.links.filter((link) => allowedPaths.has(link.path)).map((link) => ({ text: link.text, path: link.path }));
+  const links = status.links.filter((link) => allowedPaths.has(link.path) && memberWorkLine(link.text) === link.text).map((link) => ({ text: link.text, path: link.path }));
   const removedLink = links.length !== status.links.length;
   let line = status.word === "Accepted"
     ? call.kind === "made" && call.outcome === "accepted"
       ? `Accepted by ${personName(input.callActor, input)}, ${studioDayMonth(call.at, input.timeZone)}`
       : "Accepted."
     : status.line;
-  if (memberWorkLine(status.line) !== status.line) {
+  if (call.kind === "waiting" && status.line === call.line && (call.priceDigest !== undefined || call.confirmMake === true)) {
+    line = "The owner can start this step again.";
+  } else if (memberWorkLine(status.line) !== status.line) {
     line = memberWorkLine(status.line);
   } else if (status.engine?.status === "waiting_agent") {
     line = removedLink || status.line === "Connect an assistant to read it."
