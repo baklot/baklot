@@ -4,6 +4,7 @@ import { deliveryWorkId, type DeliveryWorkHead } from "../../../packages/core/sr
 import { hostedProductionPath } from "../../../packages/pipeline/src/hosted/production-state.ts";
 import { readStudioArtifact } from "../../../packages/pipeline/src/hosted/studio/artifact-store.ts";
 import { CUT_UNIT, studioDigest } from "../../../packages/pipeline/src/hosted/studio/contract.ts";
+import { studioMastersStart } from "../../../packages/pipeline/src/hosted/studio/delivery/masters.ts";
 import { advanceStudioDeliveryWork, readLatestStudioDeliveryWork, runStudioDeliveryWork, StudioDeliveryFailure } from "../../../packages/pipeline/src/hosted/studio/delivery/work.ts";
 import { advanceFinalLock } from "../../../packages/pipeline/src/hosted/studio/editorial/finishing-advance.ts";
 import { writeImportedProduction, type ImportedProductionInput } from "../../../packages/pipeline/src/hosted/studio/imported.ts";
@@ -60,15 +61,16 @@ test("Make again is owner-only, view-bound and idempotent on failed masters", as
         return loopbackRequest(port, { method: "POST", path: `/api/studio/productions/${id}/delivery/again`, body: bytes,
           headers: { origin: ORIGIN, cookie: session.cookie, "x-csrf-token": session.csrf, "content-type": "application/json", ...extra } });
       };
-      const stage = async () => {
-        const response = await loopbackRequest(port, { method: "GET", path: `${base}/stages/master-spec?tz=UTC`, headers: { cookie: owner.cookie } });
+      const stage = async (stageId = "master-spec") => {
+        const response = await loopbackRequest(port, { method: "GET", path: `${base}/stages/${stageId}?tz=UTC`, headers: { cookie: owner.cookie } });
         expect(response.status).toBe(200);
         return JSON.parse(response.body);
       };
       const view = await stage();
-      expect(view.delivery.again.kind).toBe("masters");
+      const briefDigest = (await stage("brief")).viewDigest;
+      expect(view.delivery.again).toMatchObject({ kind: "masters", workId: failedId });
       expect(JSON.stringify(view.made)).toContain("The master could not be made. The studio could not store a file.");
-      const body = { stageId: "master-spec", viewDigest: view.viewDigest, tz: "UTC" };
+      const body = { stageId: "master-spec", viewDigest: view.viewDigest, workId: failedId, tz: "UTC" };
       const answer = async (session: SignedIn, data: unknown, id?: string, extra?: Record<string, string>) => {
         const reply = await send(session, data, id, extra);
         return [reply.status, JSON.parse(reply.body).error] as const;
@@ -86,18 +88,31 @@ test("Make again is owner-only, view-bound and idempotent on failed masters", as
       expect(await answer(owner, { ...body, extra: true })).toEqual([400, "invalid_body"]);
       expect(await answer(owner, { ...body, stageId: "archive" })).toEqual([400, "invalid_body"]);
       const path = `${hostedProductionPath(ADDRESS.accountId, ADDRESS.productionId)}/deliveryWork/head/records/${failedId}`;
-      await world.db.transaction(async (tx) => tx.set(path, { ...failed, state: "finished", failure: null, outputs: { kind: "masters", masters: [] }, finishedAt: new Date(clock()).toISOString() }));
-      expect(await answer(owner, body)).toEqual([409, "nothing_to_make_again"]);
       await world.db.transaction(async (tx) => tx.set(path, { ...failed, state: "queued", failure: null, outputs: null, finishedAt: null, lease: null, runner: null, launchAccepted: false }));
       const staleMaster = await stage();
-      expect(staleMaster.delivery.again.kind).toBe("masters");
+      expect(staleMaster.delivery.again).toMatchObject({ kind: "masters", workId: failedId });
       expect(JSON.stringify(staleMaster.made)).toContain("The studio could not start making the master. Make again starts it.");
-      expect(staleMaster.viewDigest).toBe(view.viewDigest);
-      const restarted = await send(owner, body);
+      expect(staleMaster.viewDigest).not.toBe(view.viewDigest);
+      expect((await stage("brief")).viewDigest).toBe(briefDigest);
+      expect(await answer(owner, body)).toEqual([409, "view_changed"]);
+      await world.db.transaction(async (tx) => tx.set(path, { ...failed, state: "queued", failure: null, outputs: null, finishedAt: null, lease: null, runner: null, launchAccepted: true }));
+      const alreadyLive = await stage();
+      expect(alreadyLive.viewDigest).not.toBe(staleMaster.viewDigest);
+      expect(await answer(owner, { ...body, viewDigest: alreadyLive.viewDigest })).toEqual([409, "view_changed"]);
+      await world.db.transaction(async (tx) => tx.set(path, { ...failed, state: "queued", failure: null, outputs: null, finishedAt: null, lease: null, runner: null, launchAccepted: false }));
+      const restarted = await send(owner, { ...body, viewDigest: staleMaster.viewDigest });
       expect(restarted.status).toBe(200);
       expect(JSON.parse(restarted.body)).toEqual({ workId: failedId });
       expect((await world.db.get<DeliveryWorkHead>(`${hostedProductionPath(ADDRESS.accountId, ADDRESS.productionId)}/deliveryWork/head`))?.workIds).toEqual([failedId]);
-      expect(JSON.stringify((await stage()).made)).toContain("The master is being made.");
+      const running = await stage();
+      expect(running.viewDigest).not.toBe(staleMaster.viewDigest);
+      expect(JSON.stringify(running.made)).toContain("The master is being made.");
+      await world.db.transaction(async (tx) => tx.set(path, { ...failed, state: "finished", failure: null, outputs: { kind: "masters", masters: [] }, finishedAt: new Date(clock()).toISOString() }));
+      const finished = await stage();
+      expect(finished.viewDigest).not.toBe(view.viewDigest);
+      expect(finished.viewDigest).not.toBe(running.viewDigest);
+      expect(await answer(owner, { ...body, viewDigest: finished.viewDigest })).toEqual([409, "view_changed"]);
+      expect((await stage("brief")).viewDigest).toBe(briefDigest);
       await world.db.transaction(async (tx) => tx.set(path, failed));
       const hold = { format: STUDIO_RESUME_HOLD_FORMAT, holdId: "03f16684-cb07-4897-82d8-0dbba29f369c", archivedAt: new Date(clock()).toISOString(), archivedBy: person(ACCOUNT), source: { kind: "pause_act", id: "pause" }, state: "held" };
       await world.db.transaction(async (tx) => tx.set(studioResumeHoldPath(ADDRESS), hold));
@@ -105,21 +120,43 @@ test("Make again is owner-only, view-bound and idempotent on failed masters", as
       expect(paused.status).toBe(409);
       expect(JSON.parse(paused.body)).toMatchObject({ error: "production_paused", links: [{ text: "Review waiting work", path: `/studio/${ADDRESS.productionId}/resume` }] });
       await world.db.transaction(async (tx) => tx.set(studioResumeHoldPath(ADDRESS), { ...hold, state: "released", release: { previewDigest: studioDigest("reviewed"), at: new Date(clock()).toISOString(), by: person(ACCOUNT) }, wake: "done" }));
+      await world.db.transaction(async (tx) => tx.set(path, { ...failed, state: "running", failure: null, finishedAt: null, runner: "old-runner", lease: { owner: "studio-delivery", claimId: "old-claim", until: new Date(clock() + 60_000).toISOString() } }));
+      const olderEpoch = await stage();
+      expect(olderEpoch.delivery.again).toMatchObject({ kind: "masters", workId: failedId });
+      expect(JSON.stringify(olderEpoch.made)).toContain("The studio could not start making the master. Make again starts it.");
+      const epochRetry = await send(owner, { ...body, viewDigest: olderEpoch.viewDigest });
+      expect(epochRetry.status).toBe(200);
+      const epochWorkId = JSON.parse(epochRetry.body).workId;
+      expect(epochWorkId).not.toBe(failedId);
+      expect((await world.db.get<{ state: string }>(path))?.state).toBe("superseded");
+      const epochFailure = await runStudioDeliveryWork(rt, ADDRESS, epochWorkId, { runner: "test", execute: {
+        masters: async () => { throw new StudioDeliveryFailure("store_failed", "private engine detail"); },
+        package: async () => { throw new Error("unexpected package"); },
+      } });
+      expect(epochFailure.state).toBe("failed");
       const before = await stage();
-      const retry = await send(owner, { ...body, viewDigest: before.viewDigest });
+      const retryBody = { ...body, workId: epochWorkId, viewDigest: before.viewDigest };
+      const retry = await send(owner, retryBody);
       expect(retry.status).toBe(200);
       const workId = JSON.parse(retry.body).workId;
       expect(JSON.parse(retry.body)).toEqual({ workId });
       expect(workId).toMatch(/^dw_[0-9a-f]{64}$/);
-      expect(workId).not.toBe(failedId);
+      expect(workId).not.toBe(epochWorkId);
       const latest = await readLatestStudioDeliveryWork(world.db, ADDRESS, "masters");
-      expect(latest).toMatchObject({ workId, state: "queued", attempt: 2, epoch: hold.holdId, startedBy: { kind: "again", person: person(ACCOUNT) } });
+      expect(latest).toMatchObject({ workId, state: "queued", attempt: 3, epoch: hold.holdId, startedBy: { kind: "again", person: person(ACCOUNT) } });
       const head = await world.db.get<{ workIds: string[] }>(`${hostedProductionPath(ADDRESS.accountId, ADDRESS.productionId)}/deliveryWork/head`);
-      expect(head?.workIds).toEqual([failedId, workId]);
-      expect(launches).toEqual([failedId, failedId, workId]);
-      const repeated = await send(owner, { ...body, viewDigest: before.viewDigest });
-      expect(repeated.status).toBe(409);
-      expect((await world.db.get<{ workIds: string[] }>(`${hostedProductionPath(ADDRESS.accountId, ADDRESS.productionId)}/deliveryWork/head`))?.workIds).toEqual([failedId, workId]);
+      expect(head?.workIds).toEqual([failedId, epochWorkId, workId]);
+      expect(launches).toEqual([failedId, failedId, epochWorkId, workId]);
+      expect(await answer(owner, retryBody)).toEqual([409, "view_changed"]);
+      if (latest === null) throw new Error("missing retried masters");
+      const latestPath = `${hostedProductionPath(ADDRESS.accountId, ADDRESS.productionId)}/deliveryWork/head/records/${workId}`;
+      await world.db.transaction(async (tx) => tx.set(latestPath, { ...latest, state: "failed", failure: failed.failure, finishedAt: new Date(clock()).toISOString() }));
+      const newerFailed = await stage();
+      expect(newerFailed.delivery.again.workId).toBe(workId);
+      expect(newerFailed.viewDigest).not.toBe(before.viewDigest);
+      expect(await answer(owner, { ...body, viewDigest: newerFailed.viewDigest })).toEqual([409, "view_changed"]);
+      expect((await world.db.get<{ workIds: string[] }>(`${hostedProductionPath(ADDRESS.accountId, ADDRESS.productionId)}/deliveryWork/head`))?.workIds).toEqual([failedId, epochWorkId, workId]);
+      await world.db.transaction(async (tx) => tx.set(latestPath, latest));
       expect(await readStudioArtifact(world.db, { ...ADDRESS, artifactId: "master/16x9" })).toBeNull();
       expect(JSON.stringify((await stage()).made)).toContain("The master is being made.");
       const headPath = `${hostedProductionPath(ADDRESS.accountId, ADDRESS.productionId)}/deliveryWork/head`;
@@ -150,7 +187,15 @@ test("Make again is owner-only, view-bound and idempotent on failed masters", as
       const failedHandoff = await handoff();
       expect(failedHandoff.status).toMatchObject({ stamp: "held", word: "Held", line: "The handoff could not be made: The studio could not store a file." });
       expect(failedHandoff.delivery.again.kind).toBe("package");
-      const nextFailure = await runStudioDeliveryWork(rt, ADDRESS, workId, { runner: "test", execute: {
+      await world.db.transaction(async (tx) => tx.set(latestPath, { ...latest, state: "superseded" }));
+      const supersededView = await stage();
+      expect(supersededView.delivery.again).toMatchObject({ kind: "masters", workId });
+      const supersededRetry = await send(owner, { ...body, workId, viewDigest: supersededView.viewDigest });
+      expect(supersededRetry.status).toBe(200);
+      const supersededWorkId = JSON.parse(supersededRetry.body).workId;
+      expect(supersededWorkId).not.toBe(workId);
+      expect(await readLatestStudioDeliveryWork(world.db, ADDRESS, "masters")).toMatchObject({ workId: supersededWorkId, state: "queued", attempt: 4 });
+      const nextFailure = await runStudioDeliveryWork(rt, ADDRESS, supersededWorkId, { runner: "test", execute: {
         masters: async () => { throw new StudioDeliveryFailure("store_failed", "private engine detail"); },
         package: async () => { throw new Error("unexpected package"); },
       } });
@@ -167,7 +212,9 @@ test("Make again is owner-only, view-bound and idempotent on failed masters", as
       const revisedView = await stage();
       expect(revisedView.viewDigest).not.toBe(oldView.viewDigest);
       expect(revisedView.delivery.again.kind).toBe("masters");
-      expect(await answer(owner, { ...body, viewDigest: oldView.viewDigest })).toEqual([409, "view_changed"]);
+      expect(await answer(owner, { ...body, workId: supersededWorkId, viewDigest: oldView.viewDigest })).toEqual([409, "view_changed"]);
+      await world.db.transaction(async (tx) => tx.set(`${headPath}/records/${supersededWorkId}`, { ...nextFailure, state: "superseded", failure: null, finishedAt: null }));
+      expect((await stage()).delivery).toBeNull();
     });
   } finally {
     await media.store.dispose?.();
@@ -207,8 +254,8 @@ test("Make again queues a failed handoff through the real route", async () => {
         const stage = await loopbackRequest(port, { method: "GET", path: `${base}/stages/package?tz=UTC`, headers: { cookie: owner.cookie } });
         expect(stage.status).toBe(200);
         const view = JSON.parse(stage.body);
-        expect(view.delivery.again.kind).toBe("package");
-        const body = Buffer.from(JSON.stringify({ stageId: "package", viewDigest: view.viewDigest, tz: "UTC" }));
+        expect(view.delivery.again).toMatchObject({ kind: "package", workId: packageId });
+        const body = Buffer.from(JSON.stringify({ stageId: "package", viewDigest: view.viewDigest, workId: packageId, tz: "UTC" }));
         const reply = await loopbackRequest(port, { method: "POST", path: `${base}/delivery/again`, body,
           headers: { origin: ORIGIN, cookie: owner.cookie, "x-csrf-token": owner.csrf, "content-type": "application/json" } });
         expect(reply.status).toBe(200);
@@ -220,4 +267,57 @@ test("Make again queues a failed handoff through the real route", async () => {
       await media.store.dispose?.();
     }
   });
+}, 75_000);
+
+test("a newer failed record between the retry view and queue refuses view_changed", async () => {
+  const world = await seedDeliveryCut();
+  const deps = testDeps({ db: world.db, clock: { now: clock } });
+  const media = localStudioMediaRuntime(deps);
+  const launches: string[] = [];
+  try {
+    for (const stage of ["picture", "mix", "titles-captions"] as const) await acceptDeliveryFixtureStage(world, stage);
+    await writeDeliveryFixturePrograms(world, { deps: { media } } as never);
+    await writeDeliveryFixtureSpecifications(world);
+    await acceptDeliveryFixtureStage(world, "master-spec");
+    const rt = { ...studioRuntimeOf(deps), release: world.release, media,
+      delivery: { tool: null, signer: null, jobs: { start: async (input: { workId: string }) => { launches.push(input.workId); return true; } } } };
+    const [oldId] = await advanceStudioDeliveryWork(rt, ADDRESS, { kind: "state", cause: "fixture" });
+    if (!oldId) throw new Error("fixture did not queue masters");
+    const failed = await runStudioDeliveryWork(rt, ADDRESS, oldId, { runner: "test", execute: {
+      masters: async () => { throw new StudioDeliveryFailure("store_failed", "private engine detail"); },
+      package: async () => { throw new Error("unexpected package"); },
+    } });
+    const owner = await signIn(deps, ACCOUNT);
+    await withServer(deps, [stageRoutes(rt)], async (port) => {
+      const response = await loopbackRequest(port, { method: "GET", path: `/api/studio/productions/${ADDRESS.productionId}/stages/master-spec?tz=UTC`, headers: { cookie: owner.cookie } });
+      expect(response.status).toBe(200);
+      expect(JSON.parse(response.body).delivery.again.workId).toBe(oldId);
+      const headPath = `${hostedProductionPath(ADDRESS.accountId, ADDRESS.productionId)}/deliveryWork/head`;
+      let newerId = "";
+      const attempt = advanceStudioDeliveryWork(rt, ADDRESS, { kind: "again", person: person(ACCOUNT), stageId: "master-spec" }, {
+        expectedEpoch: null, expectedWorkId: oldId,
+        starts: {
+          masters: async () => {
+            const candidate = await studioMastersStart(rt, ADDRESS);
+            if (candidate === null) throw new Error("fixture has no masters candidate");
+            newerId = deliveryWorkId(ADDRESS.productionId, "masters", candidate.inputDigest, failed.attempt + 1, null);
+            await world.db.transaction(async (tx) => {
+              const head = await tx.get<DeliveryWorkHead>(headPath);
+              if (!head) throw new Error("missing delivery head");
+              tx.create(`${headPath}/records/${newerId}`, { ...failed, workId: newerId, attempt: failed.attempt + 1 });
+              tx.set(headPath, { ...head, workIds: [...head.workIds, newerId], latest: { ...head.latest, masters: newerId } });
+            });
+            return candidate;
+          },
+          package: async () => null,
+        },
+      });
+      await expect(attempt).rejects.toThrow("view_changed");
+      expect((await world.db.get<DeliveryWorkHead>(headPath))?.workIds).toEqual([oldId, newerId]);
+      expect(await readLatestStudioDeliveryWork(world.db, ADDRESS, "masters")).toMatchObject({ workId: newerId, state: "failed", attempt: failed.attempt + 1 });
+      expect(launches).toEqual([oldId]);
+    });
+  } finally {
+    await media.store.dispose?.();
+  }
 }, 75_000);

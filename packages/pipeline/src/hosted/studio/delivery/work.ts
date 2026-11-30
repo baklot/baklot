@@ -1,13 +1,13 @@
 import { randomUUID } from "node:crypto";
 import { deliveryWorkHeadSchema, deliveryWorkId, validateDeliveryWork, type DeliveryWork, type DeliveryWorkHead } from "../../../../../core/src/studio/delivery-work.ts";
 import type { CreativeStation } from "../../../../../core/src/studio/common.ts";
-import { hostedProductionPath, type Production, type StateDatabase, type StateTransaction } from "../../production-state.ts";
+import { hostedProductionPath, StateConflict, type Production, type StateDatabase, type StateTransaction } from "../../production-state.ts";
 import { StateValueIntegrityError } from "../../state-values.ts";
 import type { StudioPerson, StudioRuntime } from "../contract.ts";
 import type { StudioAddress } from "../controller-core.ts";
 import { isStudioState } from "../kind.ts";
 import { isImportedState } from "../imported-kind.ts";
-import { assertStudioWorkActive, StudioWorkStopped } from "../resume-hold.ts";
+import { assertStudioWorkActive, readStudioWorkFence, StudioWorkStopped } from "../resume-hold.ts";
 import { studioMastersStart, runStudioMastersWork } from "./masters.ts";
 import { studioPackageStart, runStudioPackageWork } from "./package.ts";
 import { StudioDeliveryFailure } from "./failure.ts";
@@ -79,6 +79,16 @@ export async function readLatestStudioDeliveryWork(db: Reader, address: StudioAd
   const id = (await readHead(db, address)).latest[kind];
   return id === null ? null : readRecord(db, address, id);
 }
+/** The view and the queue transaction use the same definition of retryable work. */
+export function studioDeliveryWorkRetryable(work: DeliveryWork | null, now: number, epoch: string | null, candidateDigest?: string | null): boolean {
+  if (work === null || work.state === "finished") return false;
+  if (work.state === "failed") return true;
+  if (work.state === "superseded") return candidateDigest === undefined || candidateDigest === work.inputDigest;
+  if ((work.epoch ?? null) !== epoch) return true;
+  return work.state === "queued"
+    ? work.launchAccepted === false || now - Date.parse(work.updatedAt) > RESTART_MS
+    : work.lease === null || Date.parse(work.lease.until) <= now;
+}
 function failureLine(failure: NonNullable<DeliveryWork["failure"]>): string {
   switch (failure.code) {
     case "program_missing": return "The finished program is not made yet.";
@@ -95,8 +105,8 @@ function failureLine(failure: NonNullable<DeliveryWork["failure"]>): string {
 export async function readStudioDeliveryWorkView(db: Reader, address: StudioAddress, kind: "masters" | "package", options: { readonly now: number; readonly timeZone: string }): Promise<StudioDeliveryWorkView> {
   const work = await readLatestStudioDeliveryWork(db, address, kind);
   const subject = kind === "masters" ? "master" : "handoff";
-  if (!work || work.state === "superseded") return {
-    state: "not_started", again: false, workId: work?.workId ?? null,
+  if (!work) return {
+    state: "not_started", again: false, workId: null,
     line: kind === "masters" ? "The master is made once Color, Mix and Titles & captions are accepted after picture lock, and this stage is accepted." : "The handoff has not been made yet.",
   };
   if (work.state === "failed") return {
@@ -110,10 +120,9 @@ export async function readStudioDeliveryWorkView(db: Reader, address: StudioAddr
     const bytes = work.outputs?.kind === "masters" ? work.outputs.masters.reduce((sum, item) => sum + item.master.bytes, 0) : 0;
     return { state: "finished", again: false, workId: work.workId, line: kind === "masters" ? `The master was made on ${date}: ${bytes.toLocaleString("en-US")} bytes.` : `The handoff was made on ${date}.` };
   }
-  const stale = work.state === "queued"
-    ? work.launchAccepted === false || options.now - Date.parse(work.updatedAt) > RESTART_MS
-    : !work.lease || Date.parse(work.lease.until) <= options.now;
-  if (stale) return { state: "stale", again: true, workId: work.workId, line: `The studio could not start making the ${subject}. Make again starts it.` };
+  const epoch = work.state === "superseded" ? null : (await readStudioWorkFence(db, address)).epoch;
+  if (studioDeliveryWorkRetryable(work, options.now, epoch)) return { state: "stale", again: true, workId: work.workId, line: `The studio could not start making the ${subject}. Make again starts it.` };
+  if (work.state === "superseded") throw new StateValueIntegrityError("superseded delivery work was not retryable");
   return { state: work.state, again: false, workId: work.workId, line: `The ${subject} is being made.` };
 }
 export async function readStudioMasterWork(db: Reader, address: StudioAddress, timeZone: string, now = Date.now()): Promise<StudioMasterWorkView> {
@@ -130,7 +139,7 @@ function actId(act: StudioDeliveryAct): string {
     case "resume": return act.holdId;
   }
 }
-export async function advanceStudioDeliveryWork(rt: StudioRuntime, address: StudioAddress, act: StudioDeliveryAct, options: { readonly expectedEpoch?: string | null; readonly starts?: { readonly masters: typeof studioMastersStart; readonly package: typeof studioPackageStart } } = {}): Promise<readonly string[]> {
+export async function advanceStudioDeliveryWork(rt: StudioRuntime, address: StudioAddress, act: StudioDeliveryAct, options: { readonly expectedEpoch?: string | null; readonly expectedWorkId?: string; readonly starts?: { readonly masters: typeof studioMastersStart; readonly package: typeof studioPackageStart } } = {}): Promise<readonly string[]> {
   if (act.kind === "request" || (act.kind === "again" && act.stageId === "archive")) throw new Error("delivery export is not built here");
   const production = await rt.db.get<Production>(hostedProductionPath(address.accountId, address.productionId));
   if (!production || isImportedState(production.state) || !isStudioState(production.state)) return [];
@@ -152,6 +161,7 @@ export async function advanceStudioDeliveryWork(rt: StudioRuntime, address: Stud
       await assertStudioWorkActive(tx, address, epoch);
       const head = await readHead(tx, address);
       const previous = head.latest[kind] ? await readRecord(tx, address, head.latest[kind]!) : null;
+      if (options.expectedWorkId !== undefined && (previous?.workId !== options.expectedWorkId || !studioDeliveryWorkRetryable(previous, now, epoch, candidate.inputDigest))) throw new StateConflict("view_changed");
       const same = previous?.inputDigest === candidate.inputDigest;
       if (same && act.kind === "resume" && (previous.epoch ?? null) === act.holdId) return { id: previous.workId, start: false, queued: false, answer: false };
       if (same && previous.state === "finished" && kind === "masters") return { id: previous.workId, start: false, queued: false, answer: false };

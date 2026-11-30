@@ -36,12 +36,18 @@ export const stage: StudioStageModule = {
  },
  async details(ctx) {
   // Delivery work imports the stage registry, so loading it eagerly creates a registry cycle.
-  const { readLatestStudioDeliveryWork, readStudioDeliveryWorkView } = await import("../delivery/work.ts");
+  const { readLatestStudioDeliveryWork, readStudioDeliveryWorkView, studioDeliveryWorkRetryable } = await import("../delivery/work.ts");
+  const now = (ctx.rt.clock ?? Date.now)();
   const [work, workView] = await Promise.all([
    readLatestStudioDeliveryWork(ctx.rt.db, ctx.address, "masters"),
-   readStudioDeliveryWorkView(ctx.rt.db, ctx.address, "masters", { now: (ctx.rt.clock ?? Date.now)(), timeZone: ctx.timeZone }),
+   readStudioDeliveryWorkView(ctx.rt.db, ctx.address, "masters", { now, timeZone: ctx.timeZone }),
   ]);
-  const delivery = workView.again ? { release: { line: "", current: false }, files: [], links: [], owner: true, timeline: null, again: { kind: "masters" as const, line: workView.line }, exportable: false, note: null } : null;
+  let retryable = workView.again && work !== null && work.workId === workView.workId;
+  if (retryable && work?.state === "superseded") {
+   const { studioMastersStart } = await import("../delivery/masters.ts");
+   retryable = studioDeliveryWorkRetryable(work, now, null, (await studioMastersStart(ctx.rt, ctx.address))?.inputDigest ?? null);
+  }
+  const delivery = retryable && workView.workId !== null ? { release: { line: "", current: false }, files: [], links: [], owner: true, timeline: null, again: { kind: "masters" as const, line: workView.line, workId: workView.workId }, exportable: false, note: null } : null;
   const masters = work?.outputs?.kind === "masters" ? work.outputs.masters : [];
   if (masters.length === 0) return { tools: [], files: [], delivery };
   const brief = validateBrief(ctx.binding.artifacts.get("brief")?.content);

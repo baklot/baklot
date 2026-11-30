@@ -58,7 +58,7 @@ export const stage: StudioStageModule = {
    readLatestStudioDeliveryWork(ctx.db, ctx.address, "package"),
    readStudioDeliveryWorkView(ctx.db, ctx.address, "package", { now: ctx.now, timeZone: ctx.timeZone }),
   ]);
-  if (!work || !["queued", "running", "failed"].includes(work.state)) return null;
+  if (!work || !["queued", "running", "failed", "superseded"].includes(work.state)) return null;
   if (workView.state === "stale") return { stamp: "held", word: "Held", line: workView.line, links: [], engine: null };
   if (work.state !== "failed") return { stamp: "pending", word: "In progress", line: "The handoff is being made.", links: [], engine: null };
   const failure = work.failure;
@@ -67,12 +67,18 @@ export const stage: StudioStageModule = {
  },
  async details(ctx) {
   // Delivery work imports the stage registry, so loading it eagerly creates a registry cycle.
-  const { readLatestStudioDeliveryWork, readStudioDeliveryWorkView } = await import("../delivery/work.ts");
+  const { readLatestStudioDeliveryWork, readStudioDeliveryWorkView, studioDeliveryWorkRetryable } = await import("../delivery/work.ts");
+  const now = (ctx.rt.clock ?? Date.now)();
   const [work, workView] = await Promise.all([
    readLatestStudioDeliveryWork(ctx.rt.db, ctx.address, "package"),
-   readStudioDeliveryWorkView(ctx.rt.db, ctx.address, "package", { now: (ctx.rt.clock ?? Date.now)(), timeZone: ctx.timeZone }),
+   readStudioDeliveryWorkView(ctx.rt.db, ctx.address, "package", { now, timeZone: ctx.timeZone }),
   ]);
-  const delivery = workView.again ? { release: { line: "", current: false }, files: [], links: [], owner: true, timeline: null, again: { kind: "package" as const, line: workView.line }, exportable: false, note: null } : null;
+  let retryable = workView.again && work !== null && work.workId === workView.workId;
+  if (retryable && work?.state === "superseded") {
+   const { studioPackageStart } = await import("../delivery/package.ts");
+   retryable = studioDeliveryWorkRetryable(work, now, null, (await studioPackageStart(ctx.rt, ctx.address))?.inputDigest ?? null);
+  }
+  const delivery = retryable && workView.workId !== null ? { release: { line: "", current: false }, files: [], links: [], owner: true, timeline: null, again: { kind: "package" as const, line: workView.line, workId: workView.workId }, exportable: false, note: null } : null;
   const parsed = validateCurrentDeliveryManifest(ctx.primary?.content);
   if (!parsed.valid || work?.outputs?.kind !== "package") return { tools: [], files: [], delivery };
   const output = work.outputs;

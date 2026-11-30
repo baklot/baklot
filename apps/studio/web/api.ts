@@ -213,8 +213,8 @@ export const api = {
     postJson<{ readonly linkId: string; readonly url: string; readonly expiresAt: string; readonly line: string }>(withZone(`${productionPath(productionId)}/delivery/links`), input, sessionToken),
   deliveryExport: (productionId: string, viewDigest: string) =>
     postJson<{ readonly workId: string }>(withZone(`${productionPath(productionId)}/delivery/exports`), { viewDigest }, sessionToken),
-  deliveryAgain: (productionId: string, stageId: string, viewDigest: string) =>
-    postJson<{ readonly workId: string }>(withZone(`${productionPath(productionId)}/delivery/again`), { stageId, viewDigest }, sessionToken),
+  deliveryAgain: (productionId: string, stageId: string, viewDigest: string, workId: string) =>
+    postJson<{ readonly workId: string }>(withZone(`${productionPath(productionId)}/delivery/again`), { stageId, viewDigest, workId }, sessionToken),
   pinStageNote: (productionId: string, stageId: string, input: { viewDigest: string; body: string; anchor?: StudioNoteAnchor }) =>
     postJson<{ noteId: string }>(`${stagePath(productionId, stageId)}/notes`, { ...input, tz: timeZone() }, sessionToken),
   pinCandidateNote: (productionId: string, stageId: string, input: { candidateId: string; viewDigest: string; body: string }) =>

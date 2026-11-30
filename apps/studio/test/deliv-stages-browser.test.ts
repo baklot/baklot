@@ -21,6 +21,7 @@ const SHOTS = process.env["STUDIO_DELIV_SHOTS"] ?? null;
 /** The viewports these four stages are looked at in (W1d). */
 const VIEWPORTS = [{ width: 1440, height: 900 }, { width: 1024, height: 768 }, { width: 768, height: 1024 }, { width: 390, height: 844 }, { width: 360, height: 740 }] as const;
 const DIGEST = `sha256:${"3f9a0c1d2e4b".padEnd(64, "7")}`;
+const WORK_ID = `dw_${"a".repeat(64)}`;
 const SPEND = { spentMicros: 0, reservedMicros: 0, budgetMicros: null, leftMicros: null, line: "No spending limit set. Nothing can be spent until you set one." } as const;
 const SYSTEM = (label: string) => ({ maker: { kind: "system" as const, label }, at: "2026-11-20T10:00:00.000Z" });
 const TIMELINE_NAME = "the-harbor-v3.otio";
@@ -138,7 +139,7 @@ function stub(): StudioRouteModule {
       const view = stageView(id as DelivStage, state.released);
       const retry = state.failed && (id === "master-spec" || id === "package") ? {
         release: { line: "", current: false }, files: [], links: [], owner: true, timeline: null,
-        again: { kind: id === "master-spec" ? "masters" : "package", line: id === "master-spec" ? "The master could not be made. The studio could not store a file." : "The handoff could not be made." },
+        again: { kind: id === "master-spec" ? "masters" : "package", line: id === "master-spec" ? "The master could not be made. The studio could not store a file." : "The handoff could not be made.", workId: WORK_ID },
         exportable: false, note: null,
       } : null;
       ctx.json(200, { ...view, viewer: state.member ? { kind: "member", role: "approver" } : view.viewer,
@@ -281,14 +282,14 @@ describe("the delivery stages' client modules", () => {
     expect(await button.textContent()).toBe("Make again");
     state.againError = "view_changed";
     await button.click();
-    await page.waitForSelector("[role='alert']:not([hidden])");
+    await page.waitForSelector(".frame-notice[role='status']");
     expect(await mainText(page)).toContain("This stage changed while you were reading it.");
     state.againError = "";
     await button.click();
     await page.waitForFunction(() => document.querySelector("button[data-action='delivery-again']") === null);
     expect(state.againRequests).toEqual([
-      { stageId: "master-spec", viewDigest: "sha256:view" },
-      { stageId: "master-spec", viewDigest: "sha256:view" },
+      { stageId: "master-spec", viewDigest: "sha256:view", workId: WORK_ID },
+      { stageId: "master-spec", viewDigest: "sha256:view", workId: WORK_ID },
     ]);
     state.failed = true;
     await open(page, "package");
@@ -300,7 +301,7 @@ describe("the delivery stages' client modules", () => {
     state.againError = "";
     await page.click("button[data-action='delivery-again']");
     await page.waitForFunction(() => document.querySelector("button[data-action='delivery-again']") === null);
-    expect(state.againRequests.at(-1)).toEqual({ stageId: "package", viewDigest: "sha256:view" });
+    expect(state.againRequests.at(-1)).toEqual({ stageId: "package", viewDigest: "sha256:view", workId: WORK_ID });
     state.failed = true;
     state.member = true;
     await open(page, "master-spec");

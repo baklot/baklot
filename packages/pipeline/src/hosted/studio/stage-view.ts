@@ -218,7 +218,7 @@ export interface StudioDeliveryView {
   readonly links: readonly string[];
   readonly owner: boolean;
   readonly timeline: { readonly name: string; readonly path: string } | null;
-  readonly again: { readonly kind: "masters" | "package" | "export"; readonly line: string } | null;
+  readonly again: { readonly kind: "masters" | "package" | "export"; readonly line: string; readonly workId: string } | null;
   readonly exportable: boolean;
   readonly note: string | null;
 }
@@ -504,6 +504,7 @@ interface StageProjection {
   readonly engine: EngineStatus | null;
   readonly version: number | null;
   readonly status: StudioStageStatus;
+  readonly deliveryWork: { readonly state: string; readonly workId: string | null } | null;
 }
 interface StudioProjection {
   readonly registry: StudioStageRegistry;
@@ -758,9 +759,16 @@ async function projectOnce(rt: StudioRuntime, address: StudioAddress, person: St
       baseStatus = studioStageStatusOf(definition, notApplicable, engine, current, readinessBinding, version, production, person, options.reads.agentGrants, options.timeZone, [], [], scope.medium, moduleStatus);
     }
     const status = studioSoundScreeningStatus(baseStatus, scope.medium, definition.id, version);
+    let deliveryWork: StageProjection["deliveryWork"] = null;
+    if (selected === definition.id && (definition.id === "master-spec" || definition.id === "package")) {
+      // Delivery work imports the stage registry, so loading it eagerly creates a registry cycle.
+      const { readStudioDeliveryWorkView } = await import("./delivery/work.ts");
+      const work = await readStudioDeliveryWorkView(db, address, definition.id === "master-spec" ? "masters" : "package", { now: (rt.clock ?? Date.now)(), timeZone: options.timeZone });
+      deliveryWork = { state: work.state, workId: work.workId };
+    }
     return {
       definition, notApplicable, binding, artifacts, source: source.source, callsHead, watchCallsHead, calls,
-      notesHead: selected === definition.id ? notesHead : null, notes, decisionStage, decisionView, current, engine, version, status
+      notesHead: selected === definition.id ? notesHead : null, notes, decisionStage, decisionView, current, engine, version, status, deliveryWork
     };
   }));
   return { registry, source, production, placement, spend, title, brief, scope, stages: new Map(projections.map((item) => [item.definition.id, item])) };
@@ -1011,14 +1019,15 @@ function currentCallView(stage: StageProjection, made: StudioStageMade | null = 
   const reviewMedia = playerReviewMediaFence(made);
   const starts = detail === null ? null : detail.starts;
   const startsDigest = starts === null ? null : detail?.quoteWorkId === undefined ? studioDigest(starts) : studioDigest({ starts, workId: detail.quoteWorkId, executor: detail.quoteExecutor });
+  const callDigest = stageViewDigest({
+    binding: stage.binding, status: stage.status, notes: stage.notes, current: stage.current,
+    decisionViewDigest: stage.decisionView?.viewDigest ?? null, player: playerDigest(made, pins), starts: startsDigest
+  });
   return {
     stageId: stage.definition.id, decisionStage: stage.decisionStage,
     waiting: stage.status.stamp === "waiting_human", version: stage.version, binding: stage.binding,
     ...(stage.definition.id === "sound-edit" && stage.status.stamp === "passed" && !stage.decisionStage && stage.current !== null && "call" in stage.current && stage.current.call === "accept" ? { reopenable: true } : {}),
-    viewDigest: stageViewDigest({
-      binding: stage.binding, status: stage.status, notes: stage.notes, current: stage.current,
-      decisionViewDigest: stage.decisionView?.viewDigest ?? null, player: playerDigest(made, pins), starts: startsDigest
-    }),
+    viewDigest: stage.deliveryWork === null ? callDigest : studioDigest({ callDigest, deliveryWork: stage.deliveryWork }),
     ...(startsDigest === null ? {} : { startsDigest }),
     ...(detail === null ? {} : { startsCeilings: detail.ceilings, startsPaidWork: detail.startsPaidWork }),
     decisionViewDigest: stage.decisionView?.viewDigest ?? null,

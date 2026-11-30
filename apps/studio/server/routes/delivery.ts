@@ -1,5 +1,6 @@
 import { deserializeOtio } from "../../../../packages/assembly/src/otio/convert.ts";
 import { validateCurrentDeliveryManifest } from "../../../../packages/core/src/studio/documents/delivery-manifest.ts";
+import { StateConflict } from "../../../../packages/pipeline/src/hosted/production-state.ts";
 import { studioAccessOf, StudioAccessRefused, type StudioAccess } from "../../../../packages/pipeline/src/hosted/studio/access.ts";
 import { readStudioArtifact } from "../../../../packages/pipeline/src/hosted/studio/artifact-store.ts";
 import type { StudioRuntime } from "../../../../packages/pipeline/src/hosted/studio/contract.ts";
@@ -52,9 +53,10 @@ export function studioDeliveryRoutes(rt: StudioRuntime): StudioRouteModule {
           const value = ctx.readJson();
           if (typeof value !== "object" || value === null || Array.isArray(value)) throw new HttpError(400, "invalid_body");
           const body = value as Record<string, unknown>;
-          if (Object.keys(body).some((key) => !["stageId", "viewDigest", "tz"].includes(key))
+          if (Object.keys(body).some((key) => !["stageId", "viewDigest", "workId", "tz"].includes(key))
             || (body["stageId"] !== "master-spec" && body["stageId"] !== "package")
             || typeof body["viewDigest"] !== "string" || body["viewDigest"].length === 0 || body["viewDigest"].length > 2000
+            || typeof body["workId"] !== "string" || !/^dw_[0-9a-f]{64}$/.test(body["workId"])
             || (body["tz"] !== undefined && typeof body["tz"] !== "string")) throw new HttpError(400, "invalid_body");
           const requestedZone = body["tz"] ?? ctx.url.searchParams.get("tz") ?? "";
           const timeZone = typeof requestedZone === "string" && /^[A-Za-z0-9_+\-/]{1,64}$/.test(requestedZone) ? requestedZone : "";
@@ -63,14 +65,13 @@ export function studioDeliveryRoutes(rt: StudioRuntime): StudioRouteModule {
           const person = { kind: "person" as const, accountId: session.accountId };
           const stageId = body["stageId"];
           const view = await readStudioStageView(rt, address, person, stageId, options);
-          if (view.viewDigest !== body["viewDigest"]) throw new HttpError(409, "view_changed");
-          if (view.delivery?.again == null) throw new HttpError(409, "nothing_to_make_again");
-          const [workId] = await advanceStudioDeliveryWork(rt, address, { kind: "again", person, stageId }, { expectedEpoch: fence.epoch });
-          if (workId === undefined) throw new HttpError(409, "nothing_to_make_again");
+          if (view.viewDigest !== body["viewDigest"] || view.delivery?.again?.workId !== body["workId"]) throw new HttpError(409, "view_changed");
+          const [workId] = await advanceStudioDeliveryWork(rt, address, { kind: "again", person, stageId }, { expectedEpoch: fence.epoch, expectedWorkId: body["workId"] });
+          if (workId === undefined) throw new HttpError(409, "view_changed");
           ctx.json(200, { workId });
         } catch (error) {
           if (error instanceof StudioViewRefused && (error.code === "not_found" || error.code === "not_studio")) throw new HttpError(404, "not_found");
-          if (error instanceof StudioStageCallRefused && error.code === "view_changed") throw new HttpError(409, "view_changed");
+          if ((error instanceof StudioStageCallRefused && error.code === "view_changed") || (error instanceof StateConflict && error.message === "view_changed")) throw new HttpError(409, "view_changed");
           throw error;
         }
       },
