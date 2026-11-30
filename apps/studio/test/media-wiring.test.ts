@@ -14,18 +14,26 @@ import { hostedProductionPath, type Production } from "../../../packages/pipelin
 import { createStudioMediaStore } from "../../../packages/pipeline/src/hosted/studio/media-store.ts";
 import { readStudioActJournal } from "../../../packages/pipeline/src/hosted/studio/act-journal-store.ts";
 import type { StudioMediaLaunch } from "../../../packages/pipeline/src/hosted/studio/media-ports.ts";
+import type { StateDatabase } from "../../../packages/pipeline/src/hosted/production-state.ts";
+import type { StudioRuntime } from "../../../packages/pipeline/src/hosted/studio/contract.ts";
 import { requestStudioReviewMedia, runStudioReviewMedia, type StudioReviewRuntime, type StudioReviewMediaState } from "../../../packages/pipeline/src/hosted/studio/review-media.ts";
 import { fixedAgentReadiness } from "../../../packages/pipeline/test/studio/fixtures/readiness-port.ts";
 import { executeStudioMediaJob } from "../server/media-job.ts";
 import { localMediaJobs } from "../server/media-jobs.ts";
 import { writeStudioArtifact } from "../../../packages/pipeline/src/hosted/studio/artifact-store.ts";
 import { openStudioIntentReview } from "../../../packages/pipeline/src/hosted/studio/controller.ts";
-import { openStudioRound } from "../../../packages/pipeline/src/hosted/studio/rounds.ts";
+import { openStudioRound, type StudioRoundStage } from "../../../packages/pipeline/src/hosted/studio/rounds.ts";
+import { deliverReviewNotices, reviewNoticeKey, reviewNoticeSenderOf, ReviewNoticeRefused, studioReviewNoticePath, type ReviewNoticeRecord } from "../../../packages/pipeline/src/hosted/studio/review-notices.ts";
+import { studioReviewNoticeSender } from "../server/media-runtime.ts";
+import type { StudioServerDeps } from "../server/deps.ts";
+import { nudgeStudioWork } from "../../../packages/pipeline/src/hosted/studio/work-index.ts";
 import { studioRuntimeOf } from "../server/app.ts";
+import { studioWorkRuntime } from "../server/runtime.ts";
 import type { StudioStageView } from "../../../packages/pipeline/src/hosted/studio/stage-view.ts";
 import { makeReviewFixture } from "../proof/fixtures/review-media.ts";
 import { openBrowserSession } from "../proof/browser.ts";
-import { LISTED, createProduction, send, signIn, startChangeStack } from "./integration-change-support.ts";
+import { LISTED, createProduction, send, signIn, startChangeStack, type Session } from "./integration-change-support.ts";
+import type { StudioLocalStack } from "../server/local-stack.ts";
 import { fakeSpeech } from "./fake-speech.ts";
 import { readDeployedConfig } from "../server/config.ts";
 import { startDeployedStudio } from "../server/main.ts";
@@ -311,25 +319,106 @@ test("the local launcher installs the durable continuation before it exits", asy
   expect(await w.db.get(`${w.root}/signal/media-ready`)).toBeNull();
 });
 
-test("opening a review mails the invited approver and never the owner", async () => {
+/** The runtime of a process that opened the review and died before it sent: its media port carries no review-mail sender. */
+function diedAfterCommit(rt: StudioRuntime): StudioRuntime {
+  if (rt.media === undefined) throw new Error("the studio runtime has no media port");
+  const { store, tool, jobs, notify, measure } = rt.media;
+  return { ...rt, media: measure === undefined ? { store, tool, jobs, notify } : { store, tool, jobs, notify, measure } };
+}
+
+/** The principal a mail went to, read from the version's notice record, so a test names no address. */
+async function noticeRecipients(db: StateDatabase, target: { readonly accountId: string; readonly productionId: string }, version: number): Promise<readonly string[]> {
+  const record = await db.get<ReviewNoticeRecord>(studioReviewNoticePath(target, version));
+  return (record?.recipients ?? []).map((entry) => entry.accountId);
+}
+
+async function inviteApprover(stack: StudioLocalStack, session: Session, name: string): Promise<string> {
+  const productionId = await createProduction(stack, session, name);
+  const invited = await send(stack, "POST", `/api/studio/productions/${productionId}/invitations`, {
+    ...session, json: { email: "approver@example.test", role: "approver" },
+  });
+  expect(invited.status).toBe(200);
+  return productionId;
+}
+
+const boardRound = {
+  stageId: "storyboard", humanStage: "board", subject: { kind: "production" }, opensAtCall: false,
+  open: (db, address, input, options) => openStudioIntentReview(db, address, "board", input, options),
+} satisfies StudioRoundStage;
+
+test("opening a review mails the invited approver and never the owner, once, with its idempotency key", async () => {
   const stack = await startChangeStack({ accounts: [LISTED], inspectionSpawn: speech.spawn });
   try {
     const session = await signIn(stack, LISTED);
-    const productionId = await createProduction(stack, session, "review-mail");
-    const invited = await send(stack, "POST", `/api/studio/productions/${productionId}/invitations`, {
-      ...session, json: { email: "approver@example.test", role: "approver" },
-    });
-    expect(invited.status).toBe(200);
+    const productionId = await inviteApprover(stack, session, "review-mail");
     const before = stack.resend.messages().length;
+    const requestsBefore = stack.resend.requests().length;
+    const target = { accountId: session.accountId, productionId };
     const rt = studioRuntimeOf(stack.deps);
-    await openStudioRound(rt, { accountId: session.accountId, productionId }, {
-      stageId: "storyboard", humanStage: "board", subject: { kind: "production" }, opensAtCall: false,
-      open: (db, address, input, options) => openStudioIntentReview(db, address, "board", input, options),
-    });
+    await openStudioRound(rt, target, boardRound);
     const sent = stack.resend.messages().slice(before);
     expect(sent.map((mail) => mail.to)).toEqual(["approver@example.test"]);
     expect(sent[0]?.subject).toBe("Storyboard of Summer card is ready for your call");
     expect(sent[0]?.text).toContain(`/studio/${productionId}/storyboard`);
+    const [accountId] = await noticeRecipients(stack.deps.db, target, 1);
+    const requests = stack.resend.requests().slice(requestsBefore);
+    expect(requests.map((request) => request.headers["idempotency-key"])).toEqual([`${productionId}:v1:${accountId}`]);
+    // Delivered again by the retry path: nothing more goes out.
+    await nudgeStudioWork(studioWorkRuntime(stack.deps, rt, { log: () => undefined }), target, { budgetMs: 10_000 });
+    expect(stack.resend.messages().slice(before)).toHaveLength(1);
+  } finally { await stack.close(); }
+});
+
+test("a crash between the version's commit and the send leaves the mail to the sweep, which sends exactly one", async () => {
+  const stack = await startChangeStack({ accounts: [LISTED], inspectionSpawn: speech.spawn });
+  try {
+    const session = await signIn(stack, LISTED);
+    const productionId = await inviteApprover(stack, session, "review-mail-crash");
+    const before = stack.resend.messages().length;
+    const requestsBefore = stack.resend.requests().length;
+    const target = { accountId: session.accountId, productionId };
+    const rt = studioRuntimeOf(stack.deps);
+    // The process that opened the review died after the commit: the port it ran with carries no sender, so nothing is sent.
+    await openStudioRound(diedAfterCommit(rt), target, boardRound);
+    expect(stack.resend.messages().slice(before)).toEqual([]);
+    const sweep = studioWorkRuntime(stack.deps, rt, { log: () => undefined });
+    // Two sweeps and the inline deliverer reach the owed mail together: one request goes out.
+    await Promise.all([
+      nudgeStudioWork(sweep, target, { budgetMs: 10_000 }),
+      nudgeStudioWork(sweep, target, { budgetMs: 10_000 }),
+      deliverReviewNotices(rt, target, reviewNoticeSenderOf(rt)!, 1),
+    ]);
+    await nudgeStudioWork(sweep, target, { budgetMs: 10_000 });
+    const sent = stack.resend.messages().slice(before);
+    expect(sent.map((mail) => mail.to)).toEqual(["approver@example.test"]);
+    const [accountId] = await noticeRecipients(stack.deps.db, target, 1);
+    expect(stack.resend.requests().slice(requestsBefore).map((request) => request.headers["idempotency-key"])).toEqual([`${productionId}:v1:${accountId}`]);
+  } finally { await stack.close(); }
+});
+
+test("the review mail sender reads Resend's answers: an idempotent replay is sent, anything else refused is thrown without an address or a key", async () => {
+  const stack = await startChangeStack({ accounts: [LISTED], inspectionSpawn: speech.spawn });
+  try {
+    const session = await signIn(stack, LISTED);
+    const productionId = await inviteApprover(stack, session, "review-mail-refusals");
+    const target = { accountId: session.accountId, productionId };
+    const rt = studioRuntimeOf(stack.deps);
+    const version = await openStudioRound(diedAfterCommit(rt), target, boardRound);
+    const [accountId] = await noticeRecipients(stack.deps.db, target, version.version);
+    const key = reviewNoticeKey(target, version.version, accountId!);
+    const answering = (status: number, name: string): StudioServerDeps => ({
+      ...stack.deps, vendorFetch: async () => Response.json({ name, message: name }, { status }),
+    });
+    const ask = (deps: StudioServerDeps) => studioReviewNoticeSender(deps)({ address: target, stageId: "storyboard", version, accountId: accountId!, key });
+    // Resend already accepted this key on a request with other content: the mail went, so nothing is owed.
+    expect(await ask(answering(409, "invalid_idempotent_request"))).toBe("sent");
+    for (const name of ["concurrent_idempotent_requests", "validation_error", "rate_limit_exceeded"]) {
+      const error = await ask(answering(name === "concurrent_idempotent_requests" ? 409 : 422, name)).then(() => null, (thrown: unknown) => thrown);
+      expect(error).toBeInstanceOf(ReviewNoticeRefused);
+      expect(String(error)).toContain(name);
+      expect(String(error)).not.toContain("approver@example.test");
+      expect(String(error)).not.toContain(key);
+    }
   } finally { await stack.close(); }
 });
 

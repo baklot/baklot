@@ -1,0 +1,88 @@
+import { expect, test } from "bun:test";
+import type { StateDatabase } from "../../src/hosted/production-state.ts";
+import { readStudioProductionView } from "../../src/hosted/studio/controller.ts";
+import { loadStudioReviewState } from "../../src/hosted/studio/review.ts";
+import { advanceStudioProduction } from "../../src/hosted/studio/production-work.ts";
+import { F3_SHOT_IDS } from "./fixtures/produce-production.ts";
+import { ADDRESS, APPROVER, decide, latestVersion } from "./fixtures/produce-flow.ts";
+import { DEPS, WORK, acceptStage, acceptedWorld, makeNext, payloadOf, stillRounds, type World } from "./fixtures/l-prod-world.ts";
+
+/**
+ * Two callers decide from one readiness read. The first opens the round; the second reaches the opener with a list that is now
+ * stale. `holdAtOpener` stops a runtime at the first read the opener makes (the work fence), which comes after the step has read
+ * the production and decided, and before the opener loads the fences it commits against.
+ */
+function holdAtOpener(world: World) {
+  const reached = Promise.withResolvers<void>();
+  const release = Promise.withResolvers<void>();
+  let armed = true;
+  const db: StateDatabase = {
+    get: async (path) => {
+      if (armed && (new Error().stack ?? "").includes("openStudioRound")) {
+        armed = false;
+        reached.resolve();
+        await release.promise;
+      }
+      return world.db.get(path);
+    },
+    listActions: (...args) => world.db.listActions(...args),
+    transaction: (body) => world.db.transaction(body),
+  };
+  return { rt: { ...world.rt, db }, reached: reached.promise, proceed: () => release.resolve() };
+}
+
+/** Every still made, the checks run, and the next call the one that opens the round. */
+async function readyToOpen(): Promise<World> {
+  const world = await acceptedWorld();
+  await acceptStage(world.db, "references");
+  for (let turn = 0; turn < F3_SHOT_IDS.length; turn += 1) await makeNext(world);
+  const first = await advanceStudioProduction(world.rt, ADDRESS, WORK, DEPS);
+  expect(first.opened).toEqual(["gate:shot/SH04/still"]);
+  return world;
+}
+
+const versionCount = async (world: World): Promise<number> => (await loadStudioReviewState(world.db, ADDRESS)).versions.length;
+
+test("a stale opener opens no second version, records no hold, and the next pass decides from a fresh read", async () => {
+  const world = await readyToOpen();
+  const before = await versionCount(world);
+  const stale = holdAtOpener(world);
+  const late = advanceStudioProduction(stale.rt, ADDRESS, WORK, DEPS);
+  await stale.reached;
+  const first = await advanceStudioProduction(world.rt, ADDRESS, WORK, DEPS);
+  expect(first.opened).toContain(`still:${F3_SHOT_IDS.join(",")}`);
+  stale.proceed();
+  const outcome = await late.then((result) => result, (error: unknown) => error);
+  // One version for the one readiness read that was current, however the stale pass ended.
+  expect(await versionCount(world)).toBe(before + 1);
+  expect(stillRounds(await readStudioProductionView(world.db, ADDRESS, world.release))).toHaveLength(1);
+  // The stale pass did nothing: nothing opened, nothing held. It is decided again from a fresh read on the next pass.
+  expect(outcome).toEqual({ enqueued: [], opened: [], held: [] });
+  const next = await advanceStudioProduction(world.rt, ADDRESS, WORK, DEPS);
+  expect(next.opened.some((item) => item.startsWith("still:"))).toBe(false);
+  expect(await versionCount(world)).toBe(before + 1);
+});
+
+test("a stale opener refuses when the round was decided in between, and the next pass remakes the sent-back shot", async () => {
+  const world = await readyToOpen();
+  const before = await versionCount(world);
+  const stale = holdAtOpener(world);
+  const late = advanceStudioProduction(stale.rt, ADDRESS, WORK, DEPS);
+  await stale.reached;
+  await advanceStudioProduction(world.rt, ADDRESS, WORK, DEPS);
+  await decide(world.db, world.release, APPROVER, await latestVersion(world.db), {
+    vector: F3_SHOT_IDS.map((shotId) => shotId === "SH03" ? { shotId, decision: "reject" as const, reason: "The light is wrong." } : { shotId, decision: "approve" as const }),
+  });
+  stale.proceed();
+  const outcome = await late.then((result) => result, (error: unknown) => error);
+  // The decided round is not replaced by a round of every shot.
+  expect(await versionCount(world)).toBe(before + 1);
+  expect(stillRounds(await readStudioProductionView(world.db, ADDRESS, world.release))).toHaveLength(1);
+  expect(outcome).toEqual({ enqueued: [], opened: [], held: [] });
+  const made: string[] = [];
+  for (let turn = 0; turn < 4; turn += 1) {
+    const next = await advanceStudioProduction(world.rt, ADDRESS, WORK, DEPS);
+    for (const id of next.enqueued) made.push((await payloadOf(world.db, id)).shotId);
+  }
+  expect(made).toContain("SH03");
+});

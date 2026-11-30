@@ -93,6 +93,15 @@ describe("studio mail", () => {
     expect(error.message).toContain("validation_error");
   });
 
+  test("the Resend sender puts a message's idempotency key in the Idempotency-Key header, and no header when it names none", async () => {
+    const resend = createCapturedResend();
+    const sender = createResendSender({ apiKey: "re_test_key", fetch: createVendorFetchGuard([resend.mount]).fetch });
+    const mail = signInMail("73016482");
+    await sender.send({ from: MAIL_FROM, to: LISTED, ...mail, idempotencyKey: "production-1:v2:acct_reviewer" });
+    await sender.send({ from: MAIL_FROM, to: LISTED, ...mail });
+    expect(resend.requests().map((request) => request.headers["idempotency-key"])).toEqual(["production-1:v2:acct_reviewer", undefined]);
+  });
+
   test("the captured Resend refuses a request without a User-Agent, as Resend does", async () => {
     const resend = createCapturedResend();
     const res = await resend.mount.fetch(RESEND_ENDPOINT, {

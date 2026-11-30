@@ -385,7 +385,12 @@ function openedVersionNumber(value: unknown, address: StudioAddress, round: Stud
  * The "review is open" mail commits with the version, one entry per person it names (`review-notices.ts`). It is sent after the
  * commit, and a send that fails or never happens is retried from the record, so the open itself never waits on mail.
  */
-export async function openStudioRound(rt: StudioRuntime, address: StudioAddress, round: StudioRoundStage, options: { readonly expectedEpoch?: string | null; readonly replaces?: StudioRoundCurrent } = {}): Promise<StudioReviewVersion> {
+export async function openStudioRound(rt: StudioRuntime, address: StudioAddress, round: StudioRoundStage, options: {
+  readonly expectedEpoch?: string | null;
+  readonly replaces?: StudioRoundCurrent;
+  /** The runtime the mail is sent through, when `rt.db` is a fence that holds for the opening only. */
+  readonly deliveryRuntime?: StudioRuntime;
+} = {}): Promise<StudioReviewVersion> {
   // The caller's epoch, or the one now in force when it names none; the opening is bound to it either way.
   const epoch = options.expectedEpoch !== undefined ? options.expectedEpoch : (await readStudioWorkFence(rt.db, address)).epoch;
   if (rt.media === undefined) throw new StudioRoundRefused("not_ready", "The review service is not available.");
@@ -408,6 +413,7 @@ export async function openStudioRound(rt: StudioRuntime, address: StudioAddress,
       // The notice reads come before the version's writes; its record is written in the same commit as the version.
       const notices = await prepareReviewNotices(tx, address, now(), recipients);
       const result = await body(tx);
+      // The opener may run reads of its own in a transaction first; only the one that returns the version creates the record.
       const opened = openedVersionNumber(result, address, round);
       if (opened !== null) notices.create(opened, round.stageId);
       return result;
@@ -420,10 +426,11 @@ export async function openStudioRound(rt: StudioRuntime, address: StudioAddress,
   if (version.stage !== round.humanStage || canonicalStateJson(version.subject) !== canonicalStateJson(round.subject)) {
     throw new StudioRoundRefused("invalid_payload", "The opener returned a different review.");
   }
-  const send = reviewNoticeSenderOf(rt);
+  const delivery = options.deliveryRuntime ?? rt;
+  const send = reviewNoticeSenderOf(delivery);
   if (send !== null && recipients.length > 0) {
-    try { await deliverReviewNotices(rt, address, send, version.version); }
-    catch { console.log(JSON.stringify({ event: "review_notice_deferred", productionId: address.productionId, version: version.version })); }
+    try { await deliverReviewNotices(delivery, address, send, version.version); }
+    catch (error) { console.log(JSON.stringify({ event: "review_notice_deferred", productionId: address.productionId, version: version.version, reason: error instanceof Error ? error.name : "unknown" })); }
   }
   return version;
 }
@@ -494,7 +501,7 @@ export async function prepareStudioRoundCall(rt: StudioRuntime, address: StudioA
         return body(tx);
       }),
     };
-    await openStudioRound({ ...rt, db: guardedOpening }, address, round);
+    await openStudioRound({ ...rt, db: guardedOpening }, address, round, { deliveryRuntime: rt });
     snapshot = await roundSnapshot(rt, address, input.person, round, reads);
     if (snapshot.fence !== fence) throw new StudioRoundRefused("view_changed", "The review changed while it opened.");
     if (!snapshot.view.ready || snapshot.view.version === null) throw new StudioRoundRefused("not_ready", snapshot.view.why ?? "The review is not ready.");
