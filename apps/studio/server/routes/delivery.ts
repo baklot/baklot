@@ -1,9 +1,10 @@
 import { deserializeOtio } from "../../../../packages/assembly/src/otio/convert.ts";
 import { validateCurrentDeliveryManifest } from "../../../../packages/core/src/studio/documents/delivery-manifest.ts";
+import { validateStudioPointer } from "../../../../packages/core/src/studio/revision.ts";
 import { StateConflict } from "../../../../packages/pipeline/src/hosted/production-state.ts";
-import { studioAccessOf, StudioAccessRefused, type StudioAccess } from "../../../../packages/pipeline/src/hosted/studio/access.ts";
+import { assertStudioAccessCurrent, studioAccessOf, StudioAccessRefused, type StudioAccess } from "../../../../packages/pipeline/src/hosted/studio/access.ts";
 import { readStudioArtifact } from "../../../../packages/pipeline/src/hosted/studio/artifact-store.ts";
-import type { StudioRuntime } from "../../../../packages/pipeline/src/hosted/studio/contract.ts";
+import { studioArtifactPointerPath, type StudioRuntime } from "../../../../packages/pipeline/src/hosted/studio/contract.ts";
 import { studioMemberHandoffTimeline } from "../../../../packages/pipeline/src/hosted/studio/delivery/handoff.ts";
 import { advanceStudioDeliveryWork } from "../../../../packages/pipeline/src/hosted/studio/delivery/work.ts";
 import { STUDIO_GATE_RELEASE } from "../../../../packages/pipeline/src/hosted/studio/release-data.ts";
@@ -104,6 +105,17 @@ export function studioDeliveryRoutes(rt: StudioRuntime): StudioRouteModule {
             response = JSON.stringify(studioMemberHandoffTimeline(deserializeOtio(new TextDecoder("utf-8", { fatal: true }).decode(bytes))));
           } catch {
             throw new HttpError(404, "not_found");
+          }
+          try {
+            await rt.db.transaction(async (tx) => {
+              await assertStudioAccessCurrent(tx, access);
+              const pointer = validateStudioPointer(await tx.get(studioArtifactPointerPath(access.address.accountId, access.address.productionId, "delivery-manifest")));
+              if (!pointer.valid || pointer.value.artifactId !== "delivery-manifest" || pointer.value.type !== "delivery-manifest"
+                || pointer.value.revision !== Number(revision) || pointer.value.digest !== manifest!.pointer.digest) throw new HttpError(404, "not_found");
+            });
+          } catch (error) {
+            if (error instanceof StudioAccessRefused) throw new HttpError(404, "not_found");
+            throw error;
           }
         }
         ctx.send(200, { "content-type": "application/json", "cache-control": "private, no-store" }, response);

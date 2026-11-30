@@ -14,6 +14,10 @@ const digest = `sha256:${"1".repeat(64)}`;
 const holdId = "03f16684-cb07-4897-82d8-0dbba29f369c";
 const owner = { kind: "person" as const, accountId: address.accountId };
 const now = Date.UTC(2026, 0, 1);
+const held: StudioResumeHold = {
+  format: STUDIO_RESUME_HOLD_FORMAT, holdId, archivedAt: new Date(now).toISOString(), archivedBy: owner,
+  source: { kind: "pause_act", id: "pause" }, state: "held",
+};
 const released: StudioResumeHold = {
   format: STUDIO_RESUME_HOLD_FORMAT, holdId, archivedAt: new Date(now).toISOString(), archivedBy: owner,
   source: { kind: "pause_act", id: "pause" }, state: "released",
@@ -59,7 +63,7 @@ test("delayed launch after Pause and Resume emits no completion", async () => {
   try {
     const [id] = await w.queue();
     await entered.promise;
-    await setHold(w.db, { ...released, state: "held" });
+    await setHold(w.db, held);
     await setHold(w.db, released);
     resume.resolve();
     await w.done;
@@ -122,7 +126,7 @@ test.each(["finished", "failed"] as const)("an already %s record cannot emit com
 test("a Pause and Resume after settlement fences the completion to its original epoch", async () => {
   let db: MemoryStateDatabase;
   const w = await world({ afterRun: async () => {
-    await setHold(db, { ...released, state: "held" });
+    await setHold(db, held);
     await setHold(db, released);
   } });
   db = w.db;

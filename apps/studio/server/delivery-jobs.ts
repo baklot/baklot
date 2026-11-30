@@ -1,5 +1,6 @@
 import { randomUUID } from "node:crypto";
 import { outsideArtifactScope, withArtifactScope } from "../../../packages/core/src/gcs-store.ts";
+import type { DeliveryWork } from "../../../packages/core/src/studio/delivery-work.ts";
 import { afterStudioAct } from "../../../packages/pipeline/src/hosted/studio/after-act.ts";
 import type { StudioRuntime } from "../../../packages/pipeline/src/hosted/studio/contract.ts";
 import { runStudioDeliveryWork } from "../../../packages/pipeline/src/hosted/studio/delivery/work.ts";
@@ -59,16 +60,19 @@ export function localDeliveryJobs(runtimeOf: () => StudioRuntime, testOnly?: Loc
         };
         const jobRuntime: StudioRuntime = { ...runtime, media: jobMedia, delivery: { ...delivery, tool: owned === null ? delivery.tool : studioMasterToolOf(originalMedia) } };
         const address = { accountId: target.accountId, productionId: target.productionId };
+        const runner = `local-${randomUUID()}`;
+        let record: DeliveryWork;
         try {
           await testOnly?.beforeClaim?.(target);
-          await withArtifactScope({ untilMs: Date.now() + DELIVERY_JOB_TIMEOUT_SECONDS * 1000 }, async () => {
-            await runStudioDeliveryWork(jobRuntime, address, target.workId, { runner: `local-${randomUUID()}`, ...(testOnly?.execute === undefined ? {} : { execute: testOnly.execute }) });
-          });
+          record = await withArtifactScope({ untilMs: Date.now() + DELIVERY_JOB_TIMEOUT_SECONDS * 1000 }, async () =>
+            runStudioDeliveryWork(jobRuntime, address, target.workId, { runner, ...(testOnly?.execute === undefined ? {} : { execute: testOnly.execute }) }));
         } finally {
           await owned?.dispose();
         }
         await testOnly?.afterRun?.(target);
-        await afterStudioAct(runtime, address, { kind: "work_finished", workId: target.workId });
+        if (record.runner === runner && (record.state === "finished" || record.state === "failed")) {
+          await afterStudioAct(runtime, address, { kind: "work_finished", workId: target.workId }, record.epoch ?? null);
+        }
       };
       void outsideArtifactScope(run).catch((error: unknown) => {
         testOnly?.onRunError?.(target, error);
