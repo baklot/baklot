@@ -138,6 +138,23 @@ describe("delivery Resume hand-off", () => {
     expect(await readStudioResumeHold(db, ADDRESS)).toMatchObject({ state: "released", wake: "done" });
   }, 75_000);
 
+  test("work due but never queued is named and remains queued when the delivery port is absent", async () => {
+    const { db, rt, candidate, launches } = await readyMasters();
+    const { delivery: _delivery, ...withoutDelivery } = rt;
+    await pauseStudioProduction(withoutDelivery, ADDRESS, owner, allow);
+    const view = await readStudioResumeView(withoutDelivery, ADDRESS, owner, allow);
+    await resumeStudioProduction(withoutDelivery, ADDRESS, owner, view, allow);
+    expect(await db.get(resumePath(view.holdId))).toMatchObject({
+      entries: [{ kind: "masters", inputDigest: candidate.inputDigest, prior: null }],
+    });
+    await nudgeStudioWork(wakeRuntime(withoutDelivery), ADDRESS, { budgetMs: 10_000 });
+    expect(await readLatestStudioDeliveryWork(db, ADDRESS, "masters")).toMatchObject({
+      state: "queued", epoch: view.holdId, launchAccepted: false, startedBy: { kind: "resume", person: owner },
+    });
+    expect(launches).toEqual([]);
+    expect(await readStudioResumeHold(db, ADDRESS)).toMatchObject({ state: "released", wake: "done" });
+  }, 75_000);
+
   test("a deferred wake replays without queuing the reviewed work twice", async () => {
     const { db, rt, oldId, launches } = await queuedAndPaused();
     const view = await readStudioResumeView(rt, ADDRESS, owner, allow);
