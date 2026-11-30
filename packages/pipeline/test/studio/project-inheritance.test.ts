@@ -26,7 +26,7 @@ const projectLayer = (projectId: string) => ({ kind: "project" as const, project
 const bible = (seriesId: string): Json => ({ schemaVersion: 1, scope: "series", seriesId, elements: [] });
 const episode = (seriesId: string, episodeNumber: number): Json => ({ schemaVersion: 1, scope: "episode", seriesId, episodeNumber, inheritance: episodeNumber === 1 ? { kind: "genesis" } : { kind: "locked", digest: `sha256:${"a".repeat(64)}` }, adds: ["el:work"], description: "An episode." });
 const cast = (id: string, name: string): Json => ({ schemaVersion: 1, members: [{ role: "character", id, name, visualIdentity: "A worker in a jacket." }] });
-const shared = (projectId: string, artifactId: string, type: "cast" | "series-state", content: Json): StudioLayerWrite => ({ layer: projectLayer(projectId), artifactId, type, baseRevision: null, content, author: actor, origin: "human_edit", summary: "Fixture" });
+const shared = (projectId: string, artifactId: string, type: "cast" | "series-state", content: Json): StudioLayerWrite => ({ lineage: { from: "human_input" }, layer: projectLayer(projectId), artifactId, type, baseRevision: null, content, author: actor, origin: "human_edit", summary: "Fixture" });
 
 async function fixture() {
  const db = new MemoryStateDatabase();
