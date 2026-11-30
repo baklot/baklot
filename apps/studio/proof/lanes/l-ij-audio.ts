@@ -2,6 +2,7 @@ import type { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { mkdir } from "node:fs/promises";
 import { STUDIO_LOUDNESS_STANDARDS } from "../../../../packages/core/src/studio/loudness-standards.ts";
 import { advanceEditorial } from "../../../../packages/pipeline/src/hosted/studio/editorial/advance.ts";
+import { editorialRenderFor } from "../../../../packages/pipeline/src/hosted/studio/editorial/renders.ts";
 import { loopbackFetch } from "../../test/agent-support.ts";
 import { connectProofAgent, listProductionWork, openProofMcp } from "../agent.ts";
 import { consentInBrowser } from "../consent.ts";
@@ -24,7 +25,7 @@ import { StudioProductionWaiting } from "../../../../packages/pipeline/src/hoste
 import { readStudioListeningAcceptance } from "../../../../packages/pipeline/src/hosted/studio/audio/acceptance-order.ts";
 import { readStudioCallBudget, studioActionBudgetId } from "../../../../packages/pipeline/src/hosted/studio/call-budget.ts";
 import { studioReviewMediaFor } from "../../../../packages/pipeline/src/hosted/studio/review-media.ts";
-import { readAgentWork, readAgentWorkIndex } from "../../../../packages/pipeline/src/hosted/studio/agent-records.ts";
+import { readAgentWork, readAgentWorkIndex, readStageAgentState } from "../../../../packages/pipeline/src/hosted/studio/agent-records.ts";
 import { readAgentExecutor, setAgentExecutor } from "../../../../packages/pipeline/src/hosted/studio/agent-executor.ts";
 import { createHostedAgentExecutor } from "../../../../packages/pipeline/src/hosted/studio/agent-hosted.ts";
 import { loadStudioAgentTasks } from "../../../../packages/pipeline/src/hosted/studio/agent-instructions.ts";
@@ -113,7 +114,8 @@ async function waitStage(page: Page, root: string, stageId: string, condition: (
     if (condition(view)) return view;
     await Bun.sleep(300);
   }
-  throw new Error(`${stageId} did not become ready: ${JSON.stringify({ status: view?.status, call: view?.call, candidate: view?.candidate })}; ${diagnoseStore === null ? "" : await diagnoseStore()}`);
+  const made = view?.made.kind === "player" ? { state: view.made.player.state, line: view.made.player.line, current: view.made.player.current, render: view.made.render } : view?.made.kind;
+  throw new Error(`${stageId} did not become ready: ${diagnoseStore === null ? "" : await diagnoseStore()}; ${JSON.stringify({ made, status: view?.status, call: view?.call, candidate: view?.candidate?.candidateId })}`);
 }
 
 function requireThat(value: unknown, message: string): asserts value {
@@ -274,7 +276,11 @@ async function runAudio(stack: LaneStack): Promise<readonly string[]> {
   const root = `/api/studio/productions/${encodeURIComponent(productionId)}`;
   diagnoseStore = async () => {
     const state = (await readStudioProductionView(db, address, STUDIO_GATE_RELEASE)).state;
-    return ["recording-set", "timeline", "sound-edit", "edit-decision", "cut-proxy", "captions", "program-mix"].map((id) => {
+    const candidate = (await readStageAgentState(db, address, "cut")).candidate;
+    const render = candidate ? await editorialRenderFor(db, address, "cut", candidate.candidateId) : null;
+    const copy = await studioReviewMediaFor(db, address, "cut", (state.artifacts.get("edit-decision")?.revision ?? 0) + 1);
+    const diagnostic = JSON.stringify({ render: render && { state: render.state, failure: render.failure, inputs: render.inputs }, copy: copy && { state: copy.state.state, failure: copy.state.failure } });
+    return diagnostic + " " + ["recording-set", "timeline", "sound-edit", "edit-decision", "cut-proxy", "captions", "program-mix"].map((id) => {
       const held = state.artifacts.get(id);
       const currency = studioArtifactCurrency(graphStateOf(state), id);
       return `${id}@${held?.revision ?? "-"} current=${currency.current}${currency.reasons.length ? ` (${currency.reasons.join("; ").slice(0, 200)})` : ""}`;
@@ -285,16 +291,21 @@ async function runAudio(stack: LaneStack): Promise<readonly string[]> {
   const route = await readStudioArtifact(db, { ...address, artifactId: "routing/class/temp-score" });
   await writeStudioArtifact(db, {
     ...address, artifactId: "routing/class/temp-score", type: "routing", baseRevision: route?.pointer.revision ?? null,
-    content: { schemaVersion: 1, scope: { kind: "class", operationClass: "temp-score" }, rules: {
+    content: {
+      schemaVersion: 1, scope: { kind: "class", operationClass: "temp-score" }, rules: {
       permitted: [{ provider: "kie", model: "suno/v6" }], mode: "pinned", pin: { provider: "kie", model: "suno/v6" }, fallback: false, estimates: false,
-    } }, author: { kind: "person", accountId: stack.accountId }, origin: "human_edit", summary: "Use the local KIE music wire for this proof.",
-  lineage: { from: "human_input" },});
+      }
+    }, author: { kind: "person", accountId: stack.accountId }, origin: "human_edit", summary: "Use the local KIE music wire for this proof.",
+    lineage: { from: "human_input" },
+  });
   const modelRoute = await readStudioArtifact(db, { ...address, artifactId: "routing/class/model-review" });
   await writeStudioArtifact(db, {
     ...address, artifactId: "routing/class/model-review", type: "routing", baseRevision: modelRoute?.pointer.revision ?? null,
-    content: { schemaVersion: 1, scope: { kind: "class", operationClass: "model-review" }, rules: {
+    content: {
+      schemaVersion: 1, scope: { kind: "class", operationClass: "model-review" }, rules: {
       permitted: [{ provider: "gemini", model: "gemini-3.5-flash-lite" }], mode: "pinned", pin: { provider: "gemini", model: "gemini-3.5-flash-lite" }, fallback: false, estimates: false,
-    } }, author: { kind: "person", accountId: stack.accountId }, origin: "human_edit", summary: "Use the local Gemini wire for this proof.", lineage: { from: "human_input" },
+      }
+    }, author: { kind: "person", accountId: stack.accountId }, origin: "human_edit", summary: "Use the local Gemini wire for this proof.", lineage: { from: "human_input" },
   });
   const compiled = await recompileStudioPlan(db, address);
   requireThat(compiled.failures.length === 0, `audio plan failed to compile: ${JSON.stringify(compiled.failures)}`);
@@ -772,8 +783,10 @@ async function runAudio(stack: LaneStack): Promise<readonly string[]> {
       const mixConfirmed = await confirm("mix");
       const mixWork = await readWork(client, productionId, "mix", "make");
       const standard = STUDIO_LOUDNESS_STANDARDS.standards.find((item) => item.id === "apple-podcasts")!;
-      const mixDoc = { schemaVersion: 2, standard: standard.id, program: { targetLufs: standard.targetLufs, toleranceLu: standard.toleranceLu, maxTruePeakDbfs: standard.maxTruePeakDbfs, maxLoudnessRangeLu: standard.maxLoudnessRangeLu },
-        rule: "linear", stems: { voice: { gainDb: 0 }, score: { gainDb: 0 }, bed: { gainDb: 0 }, effect: { gainDb: 0 } } };
+        const mixDoc = {
+          schemaVersion: 2, standard: standard.id, program: { targetLufs: standard.targetLufs, toleranceLu: standard.toleranceLu, maxTruePeakDbfs: standard.maxTruePeakDbfs, maxLoudnessRangeLu: standard.maxLoudnessRangeLu },
+          rule: "linear", stems: { voice: { gainDb: 0 }, score: { gainDb: 0 }, bed: { gainDb: 0 }, effect: { gainDb: 0 } }
+        };
       requireThat((await submitDocuments(client, mixWork, [{ artifactId: "mix", value: mixDoc }])).result === "candidate", "the mix was refused");
       const titlesConfirmed = await confirm("titles-captions");
       const titleWork = await readWork(client, productionId, "titles-captions", "make");
