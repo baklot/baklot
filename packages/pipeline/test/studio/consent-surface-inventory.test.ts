@@ -836,32 +836,8 @@ function uniqueKeys(keys: readonly string[]): string[] {
   return [...new Set(keys)].sort();
 }
 
-// All graph edges matter for artifact derivation, not just the "binds" edges used for decision inputs.
-function recordingTypes(types: Readonly<Record<string, Pick<StudioArtifactTypeNode, "inputs">>>): string[] {
-  const reachable = new Set(["recording", "transcript"]);
-  let changed = true;
-  while (changed) {
-    changed = false;
-    for (const [type, node] of Object.entries(types)) {
-      if (!reachable.has(type) && node.inputs.some((input) =>
-        (input.requiredForMedium === undefined || input.requiredForMedium.includes("audio"))
-        && reachable.has(parseStudioSelector(input.selector).type))) {
-        reachable.add(type);
-        changed = true;
-      }
-    }
-  }
-  reachable.delete("recording");
-  return [...reachable].sort();
-}
-
-async function lineageProblems(types: readonly string[], entries: Readonly<Record<string, StudioLineageSource | undefined>>, read: Source): Promise<string[]> {
-  const classified: Record<string, Review> = {};
-  for (const [type, entry] of Object.entries(entries)) {
-    if (!entry) continue;
-    classified[`type ${type}`] = { why: entry.from === "none" ? entry.why : `Recording lineage is supplied by the ${entry.from} classification.` };
-  }
-  const problems = inventoryProblems(types.map((type) => `type ${type}`), classified, read);
+/** Each type classified by its content has a fixture that names a take, and the store's content walk reads that take back from it. */
+async function contentProblems(record: Readonly<Record<string, StudioLineageSource>>): Promise<string[]> {
   const take = { artifactId: "recording/R01/1", revision: 1, digest: `sha256:${"a".repeat(64)}` };
   const fixtures: Readonly<Record<string, unknown>> = {
     "recording-set": { schemaVersion: 1, items: [{ recordingId: "R01", file: take }] },
@@ -871,37 +847,16 @@ async function lineageProblems(types: readonly string[], entries: Readonly<Recor
   };
   const commission = { format: STUDIO_COMMISSION_FORMAT, commission: { schemaVersion: 1, productionId: "production", title: "A recorded conversation", form: "podcast", medium: "audio", story: "factual essay", container: "episode", ask: "Record a conversation.", createdAt: "2026-01-01T00:00:00.000Z", createdBy: { kind: "person", accountId: "account" } } };
   const reader = { async get<T>(path: string): Promise<T | null> { return (path.endsWith("/commission/current") ? commission : { entries: { [take.artifactId]: take } }) as T; } };
-  for (const [type, entry] of Object.entries(entries)) {
-    if (!entry) continue;
-    if (entry.from === "content") {
-      if (!Object.hasOwn(fixtures, type)) {
-        problems.push(`type ${type}: no content fixture naming a take`);
-        continue;
-      }
-      const refs = await studioContentLineage(reader, { accountId: "account", productionId: "production" }, type as ArtifactType, fixtures[type]);
-      if (!refs.some((ref) => ref.artifactId === take.artifactId && ref.revision === take.revision && ref.digest === take.digest)) {
-        problems.push(`type ${type}: content lineage omitted its take`);
-      }
-    } else if (entry.from === "producer") {
-      if (entry.producers.length === 0) problems.push(`type ${type}: producer list is empty`);
-      for (const producer of entry.producers) {
-        const [file, fn, extra] = producer.split("#");
-        try {
-          if (!file || !fn || extra !== undefined) throw new Error("expected file#function");
-          const sf = parse(file, read(file));
-          const body = namedScope(sf, fn);
-          let hasInputs = false;
-          visit(body, (node) => {
-            if (ts.isPropertyAssignment(node) && nodeName(node.name) === "inputs") {
-              const value = unwrap(node.initializer);
-              if (!ts.isArrayLiteralExpression(value) || value.elements.length > 0) hasInputs = true;
-            }
-          });
-          if (!hasInputs) problems.push(`type ${type}: producer ${producer} does not set nonempty inputs`);
-        } catch (error) {
-          problems.push(`type ${type}: producer ${producer}: ${error instanceof Error ? error.message : String(error)}`);
-        }
-      }
+  const problems: string[] = [];
+  for (const [type, entry] of Object.entries(record)) {
+    if (entry.from !== "content") continue;
+    if (!Object.hasOwn(fixtures, type)) {
+      problems.push(`type ${type}: no content fixture naming a take`);
+      continue;
+    }
+    const refs = await studioContentLineage(reader, { accountId: "account", productionId: "production" }, type as ArtifactType, fixtures[type]);
+    if (!refs.some((ref) => ref.artifactId === take.artifactId && ref.revision === take.revision && ref.digest === take.digest)) {
+      problems.push(`type ${type}: content lineage omitted its take`);
     }
   }
   return problems.sort();
@@ -1109,32 +1064,6 @@ sendReview(`${PIPELINE}/audio/listening-rough.ts`, "makeStudioListeningRough", "
 sendReview(MEDIA_STORE, "createStudioMediaStore", "armStudioSendPermit", "The GCS permit receives the guard supplied by its owning publication.");
 sendReview(MEDIA_STORE, "put", "armStudioSendPermit", "The staging decoder permit receives the guard supplied by its owning publication.");
 
-function derivedSites(catalog: Catalog, types: readonly string[]): CallSite[] {
-  const derived = new Set(types), counts = new Map<string, number>();
-  const sites: CallSite[] = [];
-  for (const site of codeCalls(catalog, ["writeStudioArtifact", "prepareStudioArtifactWrite", "writeRevision"])) {
-    if (site.name === "writeRevision" && site.file !== `${PIPELINE}/editorial/renders.ts`) continue;
-    let type = "*";
-    if (site.name !== "writeRevision") {
-      const write = site.node.arguments[1];
-      if (write && ts.isObjectLiteralExpression(unwrap(write))) {
-        const value = propertyValue(unwrap(write) as ts.ObjectLiteralExpression, "type");
-        if (value && ts.isStringLiteral(unwrap(value))) type = (unwrap(value) as ts.StringLiteral).text;
-      }
-    }
-    if (type !== "*" && !derived.has(type)) continue;
-    const base = `derive ${site.file}#${site.fn} ${site.name} ${type}`;
-    const ordinal = (counts.get(base) ?? 0) + 1;
-    counts.set(base, ordinal);
-    sites.push({ ...site, key: ordinal === 1 ? base : `${base}#${ordinal}` });
-  }
-  return sites;
-}
-
-const derivedReviews: Record<string, Review> = {};
-function deriveReview(file: string, fn: string, name: string, type: string, why: string, guards?: readonly Guard[]): void {
-  reviewed([`derive ${file}#${fn} ${name} ${type}`], why, guards, derivedReviews);
-}
 const renderFile = `${PIPELINE}/editorial/renders.ts`;
 const renderGuards = [
   guard(renderFile, "consentGuard", "assertStudioConsentFence"),
@@ -1142,38 +1071,6 @@ const renderGuards = [
   { ...guard(renderFile, "conclude", "consentGuard"), insideCall: "writeRevision" },
   { ...guard(renderFile, "runStudioEditorialRender", "consentGuard"), insideCall: "writeRevision" },
 ];
-deriveReview(renderFile, "writeRevision", "writeStudioArtifact", "*", "Render revision publication invokes the render's source consent guard.", renderGuards);
-deriveReview(renderFile, "conclude", "writeRevision", "*", "Completed render output reaches the revision through the source consent guard.", renderGuards);
-deriveReview(renderFile, "runStudioEditorialRender", "writeRevision", "*", "Reused render output reaches the revision through the source consent guard.", renderGuards);
-deriveReview(TRANSCRIPTS, "transcribeStudioRecording", "writeStudioArtifact", "transcript", "The transcript write rechecks the exact take's existing consent guard.", [
-  guard(TRANSCRIPTS, "transcribeStudioRecording", "studioAudioReviewConsent"),
-]);
-deriveReview(`${PIPELINE}/editorial/captions.ts`, "writeStudioCaptions", "writeStudioArtifact", "captions", "Captions recheck transcript consent in the same guarded artifact write.", [
-  guard(`${PIPELINE}/editorial/captions.ts`, "writeStudioCaptions", "studioAudioReviewConsent"),
-  { ...guard(`${PIPELINE}/editorial/captions.ts`, "writeStudioCaptions", "consent"), insideCall: "writeStudioArtifact" },
-]);
-deriveReview(`${PIPELINE}/edit-decision.ts`, "rederiveStudioEditDecision", "writeStudioArtifact", "*", "The edit decision publishes only with a fence on the edit documents it derives from.", [
-  { ...guard(`${PIPELINE}/edit-decision.ts`, "rederiveStudioEditDecision", "assertStudioConsentFence"), insideCall: "writeStudioArtifact" },
-]);
-deriveReview(candidatesFile, "prepareCandidateAcceptance", "prepareStudioArtifactWrite", "*", "Prepared candidate documents are published only by the two fenced candidate acceptance writers.", [
-  guard(candidatesFile, "acceptStudioAgentCandidate", "prepareCandidateAcceptance"),
-  guard(candidatesFile, "acceptStudioAgentCandidate", "assertStudioConsentFence"),
-  guard(candidatesFile, "prepareStudioAgentCandidateAccept", "assertStudioConsentFence"),
-]);
-deriveReview(`${PIPELINE}/audio/recordings.ts`, "addStudioRecording", "prepareStudioArtifactWrite", "recording-set", "The upload transaction checks each speaker's grant and records uses before publishing its new recording set.", [
-  { ...guard(`${PIPELINE}/audio/recordings.ts`, "addStudioRecording", "guard"), insideCall: "transaction" },
-  guard(`${PIPELINE}/audio/recordings.ts`, "addStudioRecording", "covers"),
-]);
-deriveReview(`${PIPELINE}/artifact-store.ts`, "writeStudioArtifact", "prepareStudioArtifactWrite", "*", "This shared preparation delegates consent to the publishing caller's transaction guard.");
-deriveReview(`${PIPELINE}/change.ts`, "acceptStudioProposal", "prepareStudioArtifactWrite", "*", "Audio proposals change the script; they do not publish derived recording material.");
-deriveReview(`${PIPELINE}/scope-store.ts`, "migrateStudioProductionScopes", "prepareStudioArtifactWrite", "*", "Scope migration copies existing revisions without creating new recording-derived content.");
-deriveReview(`${PIPELINE}/scope-store.ts`, "writeStudioLayerArtifacts", "prepareStudioArtifactWrite", "*", "Layer writes receive their transaction guard from the caller and preserve copied source lineage.");
-deriveReview(`${PIPELINE}/controller.ts`, "recompileStudioPlan", "writeStudioArtifact", "*", "The compiled production plan is made from planning documents before any recording.");
-deriveReview(`${PIPELINE}/generation.ts`, "writeRevision", "writeStudioArtifact", "*", "Provider generation cannot receive recording or transcript lineage.", providerGuards);
-deriveReview(`${PIPELINE}/media-jobs.ts`, "finishResult", "writeStudioArtifact", "*", "Provider media results cannot derive from recording or transcript inputs.", providerGuards);
-deriveReview(`${PIPELINE}/production-audio-work.ts`, "keepTake", "writeStudioArtifact", "*", "Voice and score takes here are generated production audio, not guest recording takes.");
-deriveReview(`${PIPELINE}/reels.ts`, "renderStudioReel", "writeStudioArtifact", "*", "Reel publication makes picture take reels rather than a sound-only guest program.");
-deriveReview(`${PIPELINE}/starter.ts`, "seedDocument", "writeStudioArtifact", "*", "New-production starter documents are seeded before any recording exists.");
 
 const primitiveNames = ["studioAudioReviewConsent", "studioAudioConsentHold", "studioAudioDigestConsent", "studioCopiedConsent"] as const;
 function primitiveCallers(catalog: Catalog): string[] {
@@ -1482,19 +1379,19 @@ const byteGuards: readonly Guard[] = [
 
 describe("recording consent boundary inventories", () => {
   const catalog = studioSources(source);
-  const types = recordingTypes(STUDIO_DEPENDENCY_GRAPH.artifactTypes);
   const builders = exportedPathBuilders(catalog);
   const decisions = decisionWriters(catalog, pathReviews);
   const hooks = registeredHooks(source);
   const tasks = agentTaskArms();
   const sends = sendSites(catalog);
-  const derived = derivedSites(catalog, types);
   const jobs = jobSurfaces(source);
   const primitives = primitiveCallers(catalog);
 
-  test("T: every recording-derived type has an effective lineage classification", async () => {
-    expect(types).toEqual(["captions", "cut-proxy", "delivery-manifest", "edit-decision", "finished-cut", "master", "mix", "program-mix", "recording-set", "sound-edit", "timeline", "titles", "transcript"]);
-    expect(await lineageProblems(types, STUDIO_RECORDING_LINEAGE, source)).toEqual([]);
+  test("T: the exhaustive lineage record classifies every artifact type, and content types name their takes", async () => {
+    expect(artifactTypeSchema.options.filter((type) => !Object.hasOwn(STUDIO_RECORDING_LINEAGE, type))).toEqual([]);
+    expect(Object.keys(STUDIO_RECORDING_LINEAGE).sort()).toEqual([...artifactTypeSchema.options].sort());
+    expect(STUDIO_RECORDING_LINEAGE.recording).toEqual({ from: "recording" });
+    expect(await contentProblems(STUDIO_RECORDING_LINEAGE)).toEqual([]);
   });
 
   test("D: path builders and decision writers have current consent reviews", () => {
@@ -1519,9 +1416,13 @@ describe("recording consent boundary inventories", () => {
     if (!audio || !audio.reads[0]) throw new Error("cut audio reader is missing");
     const changed = {
       ...definitions,
-      cut: { ...definitions.cut, media: { audio: {
-        ...audio, reads: [...audio.reads, { ...audio.reads[0], role: "mix" as const, medium: "text" as const, subjects: "items" as const }],
-      } } },
+      cut: {
+        ...definitions.cut, media: {
+          audio: {
+            ...audio, reads: [...audio.reads, { ...audio.reads[0], role: "mix" as const, medium: "text" as const, subjects: "items" as const }],
+          }
+        }
+      },
     };
     expect(inventoryProblems(agentTaskArms(changed), taskReviews, source))
       .toContain("task audio/cut/read/mix/text/items: not reviewed for recording consent");
@@ -1533,8 +1434,7 @@ describe("recording consent boundary inventories", () => {
     expect(providerGuards.flatMap((item) => guardProblems(source, "provider", item))).toEqual([]);
   });
 
-  test("X: every derived write and byte publication has a current guard review", () => {
-    expect(inventoryProblems(derived.map((site) => site.key), derivedReviews, source)).toEqual([]);
+  test("X: every byte publication keeps its consent guard; derived writes are sealed by the store's lineage check", () => {
     expect(byteGuards.flatMap((item) => guardProblems(source, "derived bytes", item))).toEqual([]);
   });
 
@@ -1555,9 +1455,8 @@ describe("recording consent boundary inventories", () => {
   });
 
   test("each family rejects an added, unguarded or unclassified surface", async () => {
-    const graph = { ...STUDIO_DEPENDENCY_GRAPH.artifactTypes, "new-audio": { inputs: [{ selector: "transcript", edge: "derives" }] } };
-    expect(await lineageProblems(recordingTypes(graph), STUDIO_RECORDING_LINEAGE, source))
-      .toContain("type new-audio: not reviewed for recording consent");
+    expect([...artifactTypeSchema.options, "new-audio"].filter((type) => !Object.hasOwn(STUDIO_RECORDING_LINEAGE, type)))
+      .toEqual(["new-audio"]);
 
     const builderFile = `${PIPELINE}/stage-calls.ts`;
     const builderText = `${source(builderFile)}\nexport function addedPath() { return "new"; }`;
@@ -1582,10 +1481,6 @@ describe("recording consent boundary inventories", () => {
     const badSend = sendSites([{ file: "new-send.ts", sf: parse("new-send.ts", sendText) }]);
     expect(sendGuardProblems(badSend)).toEqual(["send new-send.ts#rogue callStudioModel: missing callerGuard"]);
 
-    const writeText = `function rogue() { writeStudioArtifact(db, { type: "captions" }, {}); }`;
-    const badWrite = derivedSites([{ file: "new-write.ts", sf: parse("new-write.ts", writeText) }], types);
-    expect(inventoryProblems(badWrite.map((site) => site.key), {}, () => writeText))
-      .toEqual(["derive new-write.ts#rogue writeStudioArtifact captions: not reviewed for recording consent"]);
     const renderKinds = [...studioEditorialRenderSchema.innerType().shape.kind.options, "unreviewed"];
     expect(inventoryProblems(jobSurfaces(source, renderKinds), jobReviews, source))
       .toContain("render unreviewed: not reviewed for recording consent");
@@ -1597,12 +1492,9 @@ describe("recording consent boundary inventories", () => {
   });
 
   test("deleting one review in every family fails its real inventory", async () => {
-    const missing = { ...STUDIO_RECORDING_LINEAGE };
-    delete missing.captions;
-    expect(await lineageProblems(types, missing, source)).toContain("type captions: not reviewed for recording consent");
     const families: readonly [readonly string[], Readonly<Record<string, Review>>][] = [
       [builders, pathReviews], [decisions, decisionReviews], [hooks.map((hook) => hook.key), hookReviews], [tasks, taskReviews],
-      [sends.map((site) => site.key), sendReviews], [derived.map((site) => site.key), derivedReviews],
+      [sends.map((site) => site.key), sendReviews],
       [jobs, jobReviews], [primitives, primitiveReviews],
     ];
     for (const [actual, reviewedEntries] of families) {

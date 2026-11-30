@@ -87,7 +87,7 @@ async function addDerivedItems(w: AudioFixture, added: StudioRecordingAdded): Pr
  const recordingRef = { artifactId: added.artifactId, revision: added.revision, digest: recording.revision.digest };
  const scriptRef = { artifactId: "script", revision: script.revision.revision, digest: script.revision.digest };
  const derived = await w.store.put({ ...w.address, unitId: "audio", operation: "library-derived" }, DERIVED_BYTES, "audio/wav");
- await writeStudioArtifact(w.db, { lineage: { from: "human_input" },
+ await writeStudioArtifact(w.db, { lineage: { from: "sources", refs: [scriptRef, recordingRef] },
   ...w.address, artifactId: `scratch-narration/${STUDIO_STARTER.beatId}`, type: "scratch-narration", baseRevision: null,
   content: null, digest: derived.digest, author: w.person, origin: "human_edit", summary: DERIVED_CAPTION,
   inputs: [scriptRef, recordingRef],
