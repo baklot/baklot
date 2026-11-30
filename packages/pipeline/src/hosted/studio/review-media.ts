@@ -17,6 +17,8 @@ import type { StudioPerson, StudioRuntime } from "./contract.ts";
 import type { StudioAddress } from "./controller-core.ts";
 import { prepareStudioActJournal } from "./act-journal-store.ts";
 import { captureStudioAudioConsent, studioAudioReviewConsent, studioAudioReviewSourceScope, type StudioAudioConsentScope, type StudioAudioConsentSnapshot } from "./audio/consent.ts";
+import { assertStudioConsentFence, prepareStudioConsentFence, StudioConsentFenceMoved, StudioConsentHeld, type StudioConsentFence } from "./audio/consent-fence.ts";
+import { readStudioCommission } from "./commission-store.ts";
 import { assertStudioWorkActive, readStudioWorkFence } from "./resume-hold.ts";
 import { armStudioSendPermit } from "./send-permit.ts";
 import { parseStudioReviewSourceStagingName, parseStudioReviewStagingName, readStudioReviewSourceRecord, StudioMediaRefused, studioGrantedMediaFrom, studioMediaRef, studioReviewSourceFencePath, studioReviewSourcePath, studioReviewSourceStagingObjectName } from "./media-store.ts";
@@ -85,8 +87,8 @@ export class StudioReviewMediaRefused extends Error {
 }
 
 async function assertAudioReviewConsent(tx: Pick<StateTransaction, "get">, address: StudioAddress, at: number, snapshot: StudioAudioConsentSnapshot, scope: StudioAudioConsentScope): Promise<void> {
-  const consent = await studioAudioReviewConsent(tx, address, new Date(at).toISOString(), snapshot, scope);
-  if (!consent.covered) throw new StudioReviewMediaRefused("invalid_source", "Recording consent is unavailable");
+  const fence: StudioConsentFence = snapshot.medium === "audio" ? { medium: "audio", snapshot, lineage: scope } : { medium: "picture" };
+  await assertStudioConsentFence(tx, address, new Date(at).toISOString(), fence);
 }
 
 const LEASE_MS = 10 * 60 * 1000;
@@ -392,6 +394,11 @@ async function readSource(rt: StudioReviewJobRuntime | StudioMediaStore, address
     throw new MediaFailure("invalid_source", "Review source does not match its record");
   }
   return checked.value;
+}
+
+async function prepareReviewConsent(rt: StudioReviewJobRuntime, address: StudioAddress, record: ReviewMediaRecord, source?: StudioReviewSource): Promise<StudioConsentFence> {
+  if ((await readStudioCommission(rt.db, address))?.medium !== "audio") return { medium: "picture" };
+  return prepareStudioConsentFence(rt, address, studioAudioReviewSourceScope(source ?? await readSource(rt, address, record)));
 }
 
 export { readSource as readStudioReviewSource };
@@ -1007,8 +1014,9 @@ export async function requestStudioReviewMedia(rt: StudioReviewRuntime, address:
     if (slot.digest !== digest || slot.bytes !== content.byteLength || slot.mediaType !== "application/json") throw new StateConflict("review source storage mismatch");
     await staging.commitSource(owner, slot, sourceGuard);
   } catch (error) {
-    // Missing bounded transport or permit capacity leaves the indexed attempt retryable.
-    if ((error instanceof StudioMediaRefused && error.code === "storage_unavailable") ||
+    // A consent hold or temporary transport refusal leaves the indexed attempt retryable.
+    if (error instanceof StudioConsentHeld || error instanceof StudioConsentFenceMoved ||
+      (error instanceof StudioMediaRefused && error.code === "storage_unavailable") ||
       (error instanceof StateConflict && error.message === "send permits full")) throw error;
     // An older upload must never fail a replacement attempt or an already claimed worker.
     await rt.db.transaction(async (tx) => {
@@ -1097,11 +1105,27 @@ async function readClaim(tx: StateTransaction, rt: StudioReviewJobRuntime, addre
     document.committed === undefined && document.reclaimed?.generation !== claim.generation;
   return { state, now, held };
 }
-async function updateClaim(rt: StudioReviewJobRuntime, address: StudioAddress, id: string, claim: Claim, change: "renew" | { readonly failure: ReviewMediaFailure }): Promise<{ readonly held: boolean; readonly state: StudioReviewMediaState }> {
+async function deferReviewConsent(rt: StudioReviewJobRuntime, address: StudioAddress, id: string, claim: Claim): Promise<{ readonly held: boolean; readonly state: StudioReviewMediaState }> {
+  return rt.db.transaction(async (tx) => {
+    const [rawState, rawClaim, fence] = await Promise.all([
+      tx.get<unknown>(statePath(address, id)), tx.get<unknown>(claimPath(address, id)), readStudioWorkFence(tx, address),
+    ]);
+    const state = checkedState(rawState), document = checkedClaim(rawClaim), now = clock(rt);
+    const held = fence.state === "active" && fence.epoch === claim.epoch && state.state === "running" &&
+      state.runner === claim.runner && state.attempt === claim.attempt && state.leaseUntil !== null && Date.parse(state.leaseUntil) > now &&
+      document?.generation === claim.generation && document.reclaimed?.generation !== claim.generation;
+    if (!held) return { held: false, state };
+    const queued: StudioReviewMediaState = { ...state, state: "queued", attempt: Math.max(0, claim.attempt - 1), runner: null, leaseUntil: null, updatedAt: new Date(now).toISOString(), outputs: null, failure: null };
+    tx.set(statePath(address, id), queued);
+    return { held: true, state: queued };
+  });
+}
+async function updateClaim(rt: StudioReviewJobRuntime, address: StudioAddress, id: string, claim: Claim, change: "renew" | { readonly failure: ReviewMediaFailure; readonly consent?: StudioConsentFence }): Promise<{ readonly held: boolean; readonly state: StudioReviewMediaState }> {
   return rt.db.transaction(async (tx) => {
     const path = statePath(address, id);
     const { state, now, held } = await readClaim(tx, rt, address, id, claim);
     if (!held) return { held: false, state };
+    if (change !== "renew" && change.consent) await assertStudioConsentFence(tx, address, new Date(now).toISOString(), change.consent);
     const work = change === "renew" ? null : await readStudioReviewWorkIndex(tx, address);
     const nextWork = work === null ? null : syncStudioReviewWork(work, id, false);
     const updated: StudioReviewMediaState = change === "renew"
@@ -1215,6 +1239,7 @@ async function soundForTarget(
         if (result.outcome.sourceDigest !== source.digest) throw new TranscribeError("worker_unavailable", "Transcription source mismatch");
         return { ...base, speech: { state: "measured", tool: result.outcome.tool, transcript: { digest: result.outcome.transcript.digest, bytes: result.outcome.transcript.bytes }, decodedMs: result.outcome.durationMs, text: result.transcription.text, words: [...result.transcription.words] } };
       } catch (error) {
+        if (error instanceof StudioConsentHeld || error instanceof StudioConsentFenceMoved) throw error;
         if (controller.signal.aborted) throw new MediaFailure("worker_unavailable", "Review lease was lost");
         if (!(await rt.db.transaction((tx) => readClaim(tx, rt, address, id, claim))).held) {
           controller.abort();
@@ -1279,10 +1304,11 @@ async function reviewCommitFiles(store: StudioMediaStore, address: StudioAddress
   return files;
 }
 
-async function commitReviewOutputs(rt: StudioReviewJobRuntime, address: StudioAddress, record: ReviewMediaRecord, state: StudioReviewMediaState, claim: Claim, outputs: ReviewMediaOutputs, entries: readonly StudioReviewItem[] | null): Promise<ReviewCommit | null> {
+async function commitReviewOutputs(rt: StudioReviewJobRuntime, address: StudioAddress, record: ReviewMediaRecord, source: StudioReviewSource, state: StudioReviewMediaState, claim: Claim, outputs: ReviewMediaOutputs, entries: readonly StudioReviewItem[] | null): Promise<ReviewCommit | null> {
   const staging = rt.media.store.staging;
   if (!staging) throw new MediaFailure("worker_unavailable", "Review staging is unavailable");
   const owner = ownerOf(address, record.stageId, record.id, claim.generation, claim.epoch), scope = reviewScope(address);
+  const consent = await prepareStudioConsentFence(rt, address, studioAudioReviewSourceScope(source));
   let held = true, renewal: Promise<void> = Promise.resolve();
   const timer = setInterval(() => {
     renewal = renewal.then(async () => { if (held) held = (await updateClaim(rt, address, record.id, claim, "renew")).held; }).catch(() => { held = false; });
@@ -1337,6 +1363,7 @@ async function commitReviewOutputs(rt: StudioReviewJobRuntime, address: StudioAd
       const current = checkedClaim(raw);
       if (!stillHeld || !held || !current || current.generation !== claim.generation || current.committed !== undefined ||
         current.reclaimed?.generation === claim.generation) return null;
+      await assertStudioConsentFence(tx, address, new Date(clock(rt)).toISOString(), consent);
       await verifyPublishedJsonValue(tx, scope, files);
       await verifyPublishedJsonValue(tx, scope, outputRef);
       if (outputs.items) await verifyPublishedJsonValue(tx, scope, outputs.items);
@@ -1362,11 +1389,14 @@ function checkedChunk(value: unknown, id: string, generation: number, files: str
   return checkedPromotion({ format: "studio-review-promotion-v1", recordId: id, generation, digests: raw.digests }, id, generation);
 }
 
-async function finishCommittedReview(rt: StudioReviewJobRuntime, address: StudioAddress, record: ReviewMediaRecord, generation: number, committed: ReviewCommit, holder: Pick<Claim, "runner" | "attempt" | "epoch">, recovery: boolean): Promise<StudioReviewMediaState | "lost" | null> {
+async function finishCommittedReview(rt: StudioReviewJobRuntime, address: StudioAddress, record: ReviewMediaRecord, generation: number, committed: ReviewCommit, holder: Pick<Claim, "runner" | "attempt" | "epoch">, recovery: boolean, source?: StudioReviewSource): Promise<StudioReviewMediaState | "lost" | null> {
   const staging = rt.media.store.staging;
   if (!staging) return null;
   const fence = await readStudioWorkFence(rt.db, address);
   if (fence.state !== "active" || fence.epoch !== holder.epoch) return "lost";
+  const consent = await prepareReviewConsent(rt, address, record, source);
+  const consentGuard = (tx: StateTransaction) => assertStudioConsentFence(tx, address, new Date(clock(rt)).toISOString(), consent);
+  if (consent.medium === "audio") await rt.db.transaction(consentGuard);
   const owner = ownerOf(address, record.stageId, record.id, generation, holder.epoch), loaded = await prepareReviewCommit(rt.db, address, committed);
   const paged = "format" in committed;
   const chunkCount = paged ? Math.ceil(loaded.files.length / 256) : 1;
@@ -1386,7 +1416,7 @@ async function finishCommittedReview(rt: StudioReviewJobRuntime, address: Studio
       continue;
     }
     const source = paged && file.digest === record.sourceDigest ? { ...file, slot: "source" as const } : file;
-    const made = await staging.promote(owner, file.digest, source, recovery, loaded.prepared);
+    const made = await staging.promote(owner, file.digest, source, recovery, loaded.prepared, consent.medium === "audio" ? consentGuard : undefined);
     if (!made) {
       proof = parseProof(await rt.db.get<unknown>(path), chunk)?.digests[file.digest];
       if (!proofMatches(file, proof, await staging.storedMetadata(file.digest))) {
@@ -1407,6 +1437,7 @@ async function finishCommittedReview(rt: StudioReviewJobRuntime, address: Studio
       if (currentFence.state !== "active" || currentFence.epoch !== holder.epoch ||
         state.state !== "running" || state.runner !== holder.runner || state.attempt !== holder.attempt) return false;
       if (!current || current.generation !== generation || !current.committed || canonicalStateJson(current.committed) !== canonicalStateJson(committed)) throw new StateConflict("review commit moved");
+      await consentGuard(tx);
       if (loaded.prepared && paged) await verifyPreparedJsonValues(tx, reviewScope(address), loaded.prepared, { outputs: committed.outputs, files: committed.files, ...(loaded.outputs.items ? { items: loaded.outputs.items } : {}) });
       const prior = existing?.digests[file.digest];
       if (prior) {
@@ -1442,6 +1473,7 @@ async function finishCommittedReview(rt: StudioReviewJobRuntime, address: Studio
     if (fence.state !== "active" || fence.epoch !== holder.epoch) return "lost";
     if (canonicalStateJson(checkedRecord(rawRecord, address, record.id)) !== canonicalStateJson(record) ||
       !current || current.generation !== generation || !current.committed || canonicalStateJson(current.committed) !== canonicalStateJson(committed)) return null;
+    await consentGuard(tx);
     if (loaded.prepared && paged) await verifyPreparedJsonValues(tx, reviewScope(address), loaded.prepared, { outputs: committed.outputs, files: committed.files, ...(loaded.outputs.items ? { items: loaded.outputs.items } : {}) });
     if (rawProofs.some((proof, index) => canonicalStateJson(proof) !== canonicalStateJson(proofSnapshots[index]))) return null;
     for (const [index, file] of loaded.files.entries()) {
@@ -1536,7 +1568,14 @@ export async function runStudioReviewMedia(rt: StudioReviewJobRuntime, address: 
         return checkedState(await rt.db.get<unknown>(statePath(address, id)));
       }
       if (finished !== null) return finished;
-    } catch { /* The durable commit remains available for another recovery. */ }
+    } catch (error) {
+      if (error instanceof StudioConsentHeld || error instanceof StudioConsentFenceMoved) {
+        const deferred = await deferReviewConsent(rt, address, id, claimed.claim);
+        options.onDisposition?.(deferred.held ? "busy" : "lost");
+        return deferred.state;
+      }
+      /* The durable commit remains available for another recovery. */
+    }
     options.onDisposition?.("promotion_blocked");
     return checkedState(await rt.db.get<unknown>(statePath(address, id)));
   }
@@ -1550,9 +1589,10 @@ export async function runStudioReviewMedia(rt: StudioReviewJobRuntime, address: 
     options.onDisposition?.("lost");
     return state;
   };
-  let durable: ReviewCommit | null = null;
+  let durable: ReviewCommit | null = null, reviewSource: StudioReviewSource | null = null;
   try {
     const source = await readSource(rt, address, claimed.record);
+    reviewSource = source;
     const joins = joinsOf(source);
     if (joins.length > REVIEW_MAX_WINDOWS) throw new MediaFailure("too_long", "Too many review windows");
     const declaredFrames = source.frames;
@@ -1701,14 +1741,20 @@ export async function runStudioReviewMedia(rt: StudioReviewJobRuntime, address: 
     const outputs = { rate: first.probe.rate, frames: first.probe.frames, timeline: { digest: timelineFile.digest, bytes: timelineFile.bytes }, proxies, windows: compactWindows, tool: first.tool, preview: first.preview, strip: first.strip, sound: { digest: soundFile.digest, bytes: soundFile.bytes } };
     const checked = reviewMediaOutputsSchema.safeParse(outputs);
     if (!checked.success) throw new MediaFailure("source_unreadable", "Review output facts are invalid");
-    durable = await commitReviewOutputs(rt, address, claimed.record, beforeTimeline.state, claim, checked.data, source.itemClips ? entries : null);
+    durable = await commitReviewOutputs(rt, address, claimed.record, source, beforeTimeline.state, claim, checked.data, source.itemClips ? entries : null);
     if (durable === null) return lost(checkedState(await rt.db.get<unknown>(statePath(address, id))));
-    const finished = await finishCommittedReview(rt, address, claimed.record, claim.generation, durable, claim, false);
+    const finished = await finishCommittedReview(rt, address, claimed.record, claim.generation, durable, claim, false, source);
     if (finished === "lost") return lost(checkedState(await rt.db.get<unknown>(statePath(address, id))));
     if (finished !== null) return finished;
     options.onDisposition?.("promotion_blocked");
     return checkedState(await rt.db.get<unknown>(statePath(address, id)));
   } catch (error) {
+    if (error instanceof StudioConsentHeld || error instanceof StudioConsentFenceMoved) {
+      const deferred = await deferReviewConsent(rt, address, id, claim);
+      if (!deferred.held) return lost(deferred.state);
+      options.onDisposition?.("busy");
+      return deferred.state;
+    }
     if (durable !== null) {
       options.onDisposition?.("promotion_blocked");
       return checkedState(await rt.db.get<unknown>(statePath(address, id)));
@@ -1729,8 +1775,17 @@ export async function runStudioReviewMedia(rt: StudioReviewJobRuntime, address: 
       options.onDisposition?.("busy");
       return deferred.state;
     }
-    const failed = await updateClaim(rt, address, id, claim, { failure: failureOf(error) });
-    return failed.held ? failed.state : lost(failed.state);
+    try {
+      const consent = reviewSource === null ? undefined : await prepareReviewConsent(rt, address, claimed.record, reviewSource);
+      const failed = await updateClaim(rt, address, id, claim, { failure: failureOf(error), ...(consent ? { consent } : {}) });
+      return failed.held ? failed.state : lost(failed.state);
+    } catch (refusal) {
+      if (!(refusal instanceof StudioConsentHeld) && !(refusal instanceof StudioConsentFenceMoved)) throw refusal;
+      const deferred = await deferReviewConsent(rt, address, id, claim);
+      if (!deferred.held) return lost(deferred.state);
+      options.onDisposition?.("busy");
+      return deferred.state;
+    }
   }
 }
 

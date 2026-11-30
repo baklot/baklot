@@ -8,6 +8,7 @@ import { hostedActionPath, ProductionRepository, StateConflict, type Action, typ
 import { StudioAdmissionHeld } from "./admission.ts";
 import { AGENT_WORK_ATTEMPT_LIMIT } from "./agent-answers.ts";
 import { assembleAgentContext, STUDIO_AGENT_REVIEW_NOT_READY } from "./agent-context.ts";
+import { StudioConsentHeld, STUDIO_RECORDING_WORK_HELD_DETAIL } from "./audio/consent-fence.ts";
 import { instructionsFor, type StudioAgentSubjectMaker } from "./agent-instructions.ts";
 import { agentRowMakers } from "./agent-makers.ts";
 import type { StudioAgentOutput, StudioAgentReviewSourcePort, StudioAgentWorkRecord, StudioHostedExecutor } from "./agent-ports.ts";
@@ -369,7 +370,7 @@ export function createHostedAgentExecutor(options: StudioHostedAgentExecutorOpti
               return await options.readInput(...args);
             }
             catch (error) {
-              if (error instanceof StudioWorkStopped || error instanceof HeldFollowOnChanged) throw error;
+              if (error instanceof StudioWorkStopped || error instanceof HeldFollowOnChanged || error instanceof StudioConsentHeld) throw error;
               if (error instanceof StateConflict && (error.message.includes("lease") || error.message.includes("revision") || error.message === "binding_moved")) throw error;
               throw new AgentMediaUnavailable(STUDIO_AGENT_REVIEW_NOT_READY);
             }
@@ -403,7 +404,8 @@ export function createHostedAgentExecutor(options: StudioHostedAgentExecutorOpti
                 if (!operation || operation.state !== "settled") return hold("submission_unknown", "The earlier result has not settled.");
                 failure = error.failure?.kind === "parse" ? "The answer was not valid JSON."
                   : error.failure?.kind === "schema" ? `Schema ${error.failure.schemaPath} failed ${error.failure.keyword}.` : error.message;
-              } else if (error instanceof StudioAdmissionHeld) return hold(error.reason, error.detail);
+              } else if (error instanceof StudioConsentHeld) return hold("binding_unavailable", STUDIO_RECORDING_WORK_HELD_DETAIL);
+              else if (error instanceof StudioAdmissionHeld) return hold(error.reason, error.detail);
               else if (error instanceof StateConflict && error.message === "the review rendition is no longer current") {
                 if (observed.length === 0 && work.operationIds.length === 0 && await replacementReviewReady(rt, address, fence, transition)) return moved(!gate);
                 return hold("binding_unavailable", STUDIO_AGENT_REVIEW_NOT_READY);
@@ -441,6 +443,7 @@ export function createHostedAgentExecutor(options: StudioHostedAgentExecutorOpti
         } catch (error) {
           if (error instanceof StudioWorkStopped) throw error;
           await assertStudioWorkActive(rt.db, address, lease.workEpoch ?? null);
+          if (error instanceof StudioConsentHeld) return hold("binding_unavailable", STUDIO_RECORDING_WORK_HELD_DETAIL);
           if (error instanceof HeldFollowOnChanged) {
             await close("held_follow_on_changed", true);
             await releaseAgentWorkClaim(rt, address, transition);

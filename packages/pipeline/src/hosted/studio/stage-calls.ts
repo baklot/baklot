@@ -16,6 +16,7 @@ import { assertStudioAccessCurrent, type StudioAccess } from "./access.ts";
 import { readStudioArtifact, studioArtifactFence, StudioArtifactRefused } from "./artifact-store.ts";
 import { productionMedium, readStudioCommission } from "./commission-store.ts";
 import { prepareStudioListeningAcceptance } from "./audio/acceptance-order.ts";
+import { assertStudioConsentFence, prepareStudioDecisionConsent, STUDIO_RECORDING_HELD_LINE, StudioConsentFenceMoved, StudioConsentHeld, type StudioDecisionSubject } from "./audio/consent-fence.ts";
 import { studioDigest, type StudioArtifactSnapshot, type StudioAssertionVerifier, type StudioPerson, type StudioRuntime } from "./contract.ts";
 import { iso, nowOf, readStudioHead, type StudioAddress, type StudioReader } from "./controller-core.ts";
 import { readStudioProductionView, type StudioProductionView } from "./controller.ts";
@@ -30,7 +31,7 @@ import { readStudioPlacement } from "./projects.ts";
 import { isStudioProductionArchived } from "./production-listing.ts";
 import { prepareStudioActJournal, type StudioActToken } from "./act-journal-store.ts";
 import { assertStudioWorkActive, StudioWorkStopped } from "./resume-hold.ts";
-import { studioReviewMediaFrom, studioViewingDigests } from "./review-media.ts";
+import { readStudioReviewSource, studioReviewMediaFrom, studioViewingDigests } from "./review-media.ts";
 import { HUMAN_CURRENCY_KEYS, loadStudioReviewState, readStudioReviewChallenge, studioReviewSequence, type PreparedStudioDecision, type StudioDecisionWritePreparation } from "./review.ts";
 import { studioLayerArtifactIndexPath } from "./scope-store.ts";
 import { effectiveStageDefinition, loadStudioStageRegistry, studioEvidenceStation, type StudioStageScope } from "./stage-registry.ts";
@@ -142,6 +143,38 @@ export interface StudioStageCallView {
  readonly fence: StudioStageCallFence;
  /** True for a stage of an imported production (imported.ts): a plain call, never a decision, and it starts nothing. */
  readonly imported?: true;
+}
+
+/** Translate the shared fence's two outcomes at the decision boundary. */
+export function studioDecisionConsentError(error: unknown): never {
+ if (error instanceof StudioConsentHeld) throw new StudioStageCallRefused("not_ready", STUDIO_RECORDING_HELD_LINE, STUDIO_RECORDING_HELD_LINE);
+ if (error instanceof StudioConsentFenceMoved) throw new StudioStageCallRefused("view_changed", "The stage changed while it was being read.");
+ throw error;
+}
+
+/** Read the exact source of a copy, rather than reconstructing it from the current stage binding. */
+export async function studioDecisionReviewSource(rt: StudioRuntime, address: StudioAddress, stageId: StageId, version: number, expectedId?: string): Promise<StudioDecisionSubject["reviewSource"]> {
+ const copy = await studioReviewMediaFrom(rt.db, address, stageId, version);
+ if (!copy) {
+  if (expectedId !== undefined) throw new StudioStageCallRefused("view_changed", "The review copy changed while it was being read.");
+  return null;
+ }
+ if (expectedId !== undefined && copy.record.id !== expectedId) throw new StudioStageCallRefused("view_changed", "The review copy changed while it was being read.");
+ if (!rt.media) throw new StudioStageCallRefused("not_ready", "The review copy is unavailable.");
+ return readStudioReviewSource({ db: rt.db, media: rt.media }, address, copy.record);
+}
+
+/** The bound primary and the source of the current review copy, never the stage's historical takes. */
+export async function studioStageDecisionSubject(rt: StudioRuntime, address: StudioAddress, view: Pick<StudioStageCallView, "stageId" | "binding" | "reviewMedia">): Promise<StudioDecisionSubject> {
+ const commission = await readStudioCommission(rt.db, address);
+ if (commission?.medium !== "audio") return { refs: [] };
+ const definition = effectiveStageDefinition(loadStudioStageRegistry(), view.stageId, { medium: "audio", form: commission.form, story: commission.story }).definition;
+ const primary = view.binding.artifacts.find((ref) => ref.artifactId === definition.artifacts.primary);
+ const media = view.reviewMedia;
+ const current = media?.copies.find((copy) => copy.version === media.current);
+ if (media && !current) throw new StudioStageCallRefused("view_changed", "The review copy changed while it was being read.");
+ const reviewSource = media && current ? await studioDecisionReviewSource(rt, address, media.stageId, media.current, current.recordId) : null;
+ return { refs: primary ? [primary] : [], reviewSource };
 }
 export interface StudioStageBindingRead { readonly binding: StudioStageBinding; readonly source: StudioStageSourceFence }
 
@@ -590,8 +623,13 @@ async function recordCall(rt: StudioRuntime, address: StudioAddress, input: Stag
  await checkView(rt.db, address, input.person, input.clientViewDigest, input.view);
  if (input.view.decisionStage) refuse("passkey_required", "this stage needs a passkey decision");
  if (await isStudioProductionArchived(rt.db, address)) refuse("not_found", "studio production not found");
+ const consentFence = input.call === "accept" ? await prepareStudioDecisionConsent(rt, address, await studioStageDecisionSubject(rt, address, input.view)) : null;
  const callId = nextId("call"); const now = nowOf(rt); const createdAt = iso(now);
  return rt.db.transaction(async function recordStageCallMutation(tx) {
+  if (consentFence) {
+   try { await assertStudioConsentFence(tx, address, createdAt, consentFence); }
+   catch (error) { studioDecisionConsentError(error); }
+  }
   if (await isStudioProductionArchived(tx, address)) refuse("not_found", "studio production not found");
   await assertStudioWorkActive(tx, address, workFence.epoch);
   if (input.guard !== undefined) await input.guard(tx);

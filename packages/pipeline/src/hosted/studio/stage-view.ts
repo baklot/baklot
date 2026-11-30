@@ -27,7 +27,7 @@ import type { StudioAgentWorkRecord } from "./agent-ports.ts";
 import { agentReadPath, readAgentWork, readStageAgentReadHead, readStageAgentState } from "./agent-records.ts";
 import { agentWorkAvailability } from "./agent-availability.ts";
 import { loadStudioAgentTasks } from "./agent-instructions.ts";
-import { readStudioAgentCandidateView } from "./agent-candidates.ts";
+import { readStudioAgentCandidateView, studioCandidateLineage } from "./agent-candidates.ts";
 import { readStudioArtifact, type StudioArtifactRead } from "./artifact-store.ts";
 import { captureStudioAudioConsent, captureStudioCopiedConsent, studioAudioReviewConsent, studioCopiedConsent, type StudioCopiedConsent } from "./audio/consent.ts";
 import { studioAnchorPointsAt, studioAnchorWords, textAt } from "./anchors.ts";
@@ -67,7 +67,7 @@ import { readStudioStudyRouteHold } from "./study-request.ts";
 import { loadStudioTechniqueRegistry } from "./techniques.ts";
 import { readStudioTitle, STUDIO_COPY, STUDIO_NO_KEY_TEXT, StudioViewRefused, type StudioReads } from "./views.ts";
 import { readStudioArchived, readStudioListedProductions } from "./production-listing.ts";
-import { readStudioWorkFence, type StudioWorkFence } from "./resume-hold.ts";
+import { readStudioWorkFence, StudioWorkStopped, type StudioWorkFence } from "./resume-hold.ts";
 
 export type StageId = CreativeStation;
 export type StageStamp = "passed" | "held" | "failed" | "stale" | "waiting_human" | "pending";
@@ -1845,10 +1845,7 @@ function inheritedOf(projection: StudioProjection, stage: StageProjection): Stud
 
 const STAGE_CONSENT_HOLD = "Words withheld because consent is not on record.";
 
-/**
- * Hold the complete projection when one of its document inputs is held. A block can combine
- * several documents, so suppress its accompanying notes, candidate, reads and details as well.
- */
+/** Hold uncovered material while keeping an independently covered audio candidate and the owner's recovery controls available. */
 export async function prepareStudioStageDocumentHold<T extends Pick<StudioStageView,
   "stage" | "status" | "version" | "call" | "made" | "madeWhen" | "notes" | "tools" | "agents" | "detailsNote" |
   "versions" | "files" | "inherited" | "share" | "change" | "viewDigest"> & { readonly candidate?: StudioCandidatePreview | null }>(
@@ -2000,6 +1997,92 @@ export async function prepareStudioStageDocumentHold<T extends Pick<StudioStageV
     for (const copy of copies) if (!(await studioCopiedConsent(reader, copy, at)).covered) return false;
     return true;
   };
+  if (snapshot.medium === "audio") {
+    // The fence imports the stage registry, which is still initializing when stage modules first load.
+    const { STUDIO_RECORDING_HELD_LINE, studioRecordingHeldVersionLine } = await import("./audio/consent-fence.ts");
+    let candidateScope: { readonly refs: readonly ArtifactRef[]; readonly digests: readonly string[]; readonly held?: true } | null = null;
+    if (view.candidate?.kind === "made") {
+      try {
+        candidateScope = await studioCandidateLineage(rt, address, view.candidate.candidateId);
+      } catch (error) {
+        if (error instanceof StudioWorkStopped) throw error;
+        if (!(error instanceof StateConflict) && !(error instanceof StudioStageCallRefused
+          && (error.code === "view_changed" || error.code === "not_ready"))) throw error;
+        candidateScope = { refs: [], digests: [], held: true };
+      }
+    }
+    const candidateSnapshot = candidateScope === null ? null : await captureStudioAudioConsent(rt.db, address, candidateScope);
+    if (candidateSnapshot !== null && (candidateSnapshot.medium !== "audio" || candidateSnapshot.fence !== expectedFence)) {
+      throw new StudioStageCallRefused("view_changed", "the stage changed while it was being read");
+    }
+    const candidateCovered = async (reader: Pick<StateDatabase, "get">, at: string): Promise<boolean> =>
+      candidateScope !== null && candidateScope.held !== true && candidateSnapshot !== null
+        && (await studioAudioReviewConsent(reader, address, at, candidateSnapshot, candidateScope)).covered;
+    const result = await rt.db.transaction(async (tx) => {
+      const at = new Date((rt.clock ?? Date.now)()).toISOString();
+      const bound = await check(tx);
+      const candidate = await candidateCovered(tx, at);
+      const visible = bound ? candidateScope === null || candidate : candidate;
+      return { bound, candidate, visible, history: visible ? await Promise.all(history.map((item) => historyCovered(tx, item, at))) : [] };
+    });
+    const assertCurrent = async (reader: Pick<StateDatabase, "get">): Promise<void> => {
+      if (!result.visible) return;
+      const at = new Date((rt.clock ?? Date.now)()).toISOString();
+      if ((result.bound && !(await check(reader))) || (result.candidate && !(await candidateCovered(reader, at)))) {
+        throw new StudioStageCallRefused("view_changed", "the stage changed while it was being read");
+      }
+      for (const [index, allowed] of result.history.entries()) {
+        if (allowed && !(await historyCovered(reader, history[index]!, at))) {
+          throw new StudioStageCallRefused("view_changed", "the stage changed while it was being read");
+        }
+      }
+    };
+    if (result.bound && result.visible) {
+      return { view: { ...view, versions: view.versions.filter((_, index) => result.history[index]) }, assertCurrent };
+    }
+    if (result.candidate) {
+      const heldVersions = new Set(view.versions.filter((_, index) => !result.history[index]).map((item) => item.version));
+      if (heldVersions.size === 0 && view.version !== null) heldVersions.add(view.version);
+      const lines = [...heldVersions].map(studioRecordingHeldVersionLine);
+      const made = view.made.kind === "player" ? {
+        ...view.made,
+        player: {
+          ...view.made.player,
+          timelines: view.made.player.timelines.filter((item) => !heldVersions.has(item.version)),
+          pins: view.made.player.pins.filter((note) => note.madeOn === null || !heldVersions.has(note.madeOn)),
+        },
+      } : view.made;
+      return {
+        view: {
+          ...view, made, status: { ...view.status, line: [view.status.line, ...lines].filter(Boolean).join(" ") },
+          notes: view.notes.filter((note) => note.madeOn === null && note.anchor === null),
+          tools: [], agents: [], files: [], inherited: [], change: null,
+          versions: view.versions.filter((_, index) => result.history[index]),
+        },
+        assertCurrent,
+      };
+    }
+    const uploads = view.stage.id === "voice" && "viewer" in view && view.viewer !== null
+      && typeof view.viewer === "object" && "kind" in view.viewer && view.viewer.kind === "owner"
+      && (view.made.kind === "document" || view.made.kind === "table" || view.made.kind === "checks" || view.made.kind === "player")
+      ? view.made.blocks.filter((block) => block.type === "uploads") : [];
+    const recovery = view.call.kind === "waiting" ? {
+      ...(view.call.confirmMake === undefined ? {} : { confirmMake: view.call.confirmMake }),
+      ...(view.call.retry === undefined ? {} : { retry: view.call.retry }),
+      ...(view.call.renderRetry === undefined ? {} : { renderRetry: view.call.renderRetry }),
+    } : {};
+    return {
+      view: {
+        ...view, version: null,
+        status: { stamp: "held", word: "Held", line: STUDIO_RECORDING_HELD_LINE, links: [], engine: null },
+        call: { kind: "waiting", line: STUDIO_RECORDING_HELD_LINE, question: null, target: null, invite: null, links: [], ...recovery },
+        made: { kind: "document", madeBy: null, blocks: [{ type: "read", text: STUDIO_RECORDING_HELD_LINE }, ...uploads] },
+        madeWhen: null, notes: [], tools: [], agents: [], detailsNote: [], versions: [], files: [], inherited: [], share: null, change: null,
+        ...(view.candidate === undefined ? {} : { candidate: null }),
+      } as T,
+      assertCurrent,
+    };
+  }
   const result = await rt.db.transaction(async (tx) => {
     const covered = await check(tx);
     const at = new Date((rt.clock ?? Date.now)()).toISOString();

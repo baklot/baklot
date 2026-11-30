@@ -25,7 +25,8 @@ import { agentWorkAuthority } from "./agent-work-authority.ts";
 import { readStudioAgentReviewSource } from "./agent-review-source.ts";
 import type { StudioAgentReviewSourcePort } from "./agent-ports.ts";
 import type { StudioStoredMedia } from "./media-ports.ts";
-import { captureStudioAudioConsent, studioAudioReviewConsent } from "./audio/consent.ts";
+import { captureStudioAudioConsent } from "./audio/consent.ts";
+import { assertStudioConsentFence } from "./audio/consent-fence.ts";
 import { studioGrantedMediaFrom } from "./media-store.ts";
 import { assembleAgentContext, effectiveSources, STUDIO_AGENT_REVIEW_NOT_READY, studioAgentGateNodes, studioAgentInputAccepted, studioAgentMediaOwner, studioAgentRequiredInputs, studioAgentStageScope, type StudioAgentConsentFence, type StudioAgentContextPart } from "./agent-context.ts";
 import { agentCandidateHeadPath, agentCandidatePath, agentWorkIndexPath, agentWorkOpenFits, agentWorkOpenPath, agentWorkPath, closeProductionAgentWork, effectiveAgentExecutor, pruneTerminalAgentWork, readAgentWork, readAgentWorkIndex, readAgentWorkOpen, readStageAgentReadHead, readStageAgentState, studioCandidateTargetDigest, type StudioStageAgentState } from "./agent-records.ts";
@@ -375,7 +376,8 @@ export async function fenceAgentReviewMedia(rt: StudioRuntime, address: StudioAd
 export async function assertAgentWorkFenceInTransaction(tx: StateTransaction, rt: StudioRuntime, address: StudioAddress, fence: StudioAgentInputFence, lease: AgentWorkLease, runner?: AgentRunnerLease): Promise<void> {
   await assertStudioWorkActive(tx, address, lease.workEpoch ?? null);
   if (runner !== undefined && (runner.workEpoch ?? null) !== (lease.workEpoch ?? null)) throw new StateConflict("stale or expired runner lease");
-  if (fence.consent !== undefined && !(await studioAudioReviewConsent(tx, address, new Date(nowOf(rt)).toISOString(), fence.consent.snapshot, fence.consent.scope)).covered) throw new StateConflict("binding_moved");
+  if (fence.consent !== undefined) await assertStudioConsentFence(tx, address, new Date(nowOf(rt)).toISOString(), fence.consent.snapshot.medium === "audio"
+    ? { medium: "audio", snapshot: fence.consent.snapshot, lineage: fence.consent.scope } : { medium: "picture" });
   if (fence.productionId !== address.productionId) throw new StateConflict("binding_moved");
   const [work, index, source, heads, notes, commission, candidateHead, candidateRecord, provenance, reviewMedia] = await Promise.all([
     readAgentWork(tx, address, fence.workId), readAgentWorkIndex(tx, address),

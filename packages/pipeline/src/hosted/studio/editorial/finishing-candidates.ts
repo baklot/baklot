@@ -13,6 +13,8 @@ import type { StudioPolicySnapshot } from "../../../../../core/src/studio/policy
 import { hostedProductionPath, type Json } from "../../production-state.ts";
 import { loadJsonValue } from "../../state-values.ts";
 import { readStageAgentState } from "../agent-records.ts";
+import type { StudioAudioConsentScope } from "../audio/consent.ts";
+import { studioRecordingLineage } from "../audio/lineage.ts";
 import { studioDigest, studioProductionScope, type StudioBindingState, type StudioRuntime } from "../contract.ts";
 import { productionMedium, readStudioCommission } from "../commission-store.ts";
 import type { StudioAddress } from "../controller-core.ts";
@@ -209,7 +211,7 @@ export async function finishingNames(rt: StudioRuntime, address: StudioAddress):
 /** Extra instructions are grounded in the current documents and the measured render. */
 export async function finishingAgentContext(
   rt: StudioRuntime, address: StudioAddress, work: StudioAgentWorkRecord,
-): Promise<{ readonly kind: string; readonly value: Json } | null> {
+): Promise<{ readonly kind: string; readonly value: Json; readonly lineage: StudioAudioConsentScope } | null> {
   const { view, decision } = await finishingLock(rt, address);
   const notes = work.notesStageId === null ? [] : (await readStageNotes(rt.db, address, work.notesStageId))
     .filter((record) => work.noteIds.includes(record.note.id)).map(({ note }) => ({ noteId: note.id, body: note.body, anchor: note.anchor }));
@@ -218,9 +220,10 @@ export async function finishingAgentContext(
     const current = validatePictureTreatment(view.state.artifacts.get("picture-treatment")?.content);
     if (!direction.valid) return null;
     return { kind: "grade-sheet", value: { look: direction.value.look, gradeIntent: direction.value.gradeIntent ?? null,
-      current: current.valid ? current.value.filter : null, notes } as Json };
+      current: current.valid ? current.value.filter : null, notes } as Json, lineage: { refs: work.bases, digests: [] } };
   }
   if (!decision) return null;
+  const editRef = { artifactId: decision.artifactId, revision: decision.revision, digest: decision.digest };
   const model = await cutModelOfVersion(rt.db, address, decision.revision);
   if (!model) return null;
   if (work.stageId === "mix") {
@@ -230,7 +233,8 @@ export async function finishingAgentContext(
       return [kind, { integratedLufs: typeof value === "number" ? value : null }];
     }));
     const current = validateMix(view.state.artifacts.get("mix")?.content);
-    return { kind: "mix-sheet", value: { standard: view.state.policy.programLoudness ?? null, stems, current: current.valid ? current.value : null, notes } as Json };
+    return { kind: "mix-sheet", value: { standard: view.state.policy.programLoudness ?? null, stems, current: current.valid ? current.value : null, notes } as Json,
+      lineage: { refs: [editRef, ...studioRecordingLineage([...(cut?.inputs ?? []), ...(cut?.writes?.inputs ?? [])])], digests: [] } };
   }
   if (work.stageId === "titles-captions" && model.medium === "audio") {
     const current = validateTitles(view.state.artifacts.get("titles")?.content);
@@ -239,14 +243,16 @@ export async function finishingAgentContext(
     const headings = new Map(script.valid ? (script.value.scenes ?? []).map((scene) => [scene.id, scene.heading] as const) : []);
     const recordings = model.items.filter((item) => item.track === "A1").map((item) => ({ recordingId: item.cueId ?? item.id, start: item.start, frames: item.duration,
       heading: headings.get(planned.find((entry) => entry.id === item.cueId)?.segmentId ?? "") ?? null }));
-    return { kind: "chapter-sheet", value: { names: await finishingNames(rt, address), frames: model.frames, recordings, current: current.valid ? current.value : null, notes } as Json };
+    return { kind: "chapter-sheet", value: { names: await finishingNames(rt, address), frames: model.frames, recordings, current: current.valid ? current.value : null, notes } as Json,
+      lineage: { refs: [editRef], digests: [] } };
   }
   if (work.stageId === "titles-captions") {
     const current = validateTitles(view.state.artifacts.get("titles")?.content);
     const plan = view.state.plan.ok ? view.state.plan.plan : null;
     const shots = model.items.filter((item) => item.track === "V1").map((item) => ({ shotId: item.id, start: item.start, frames: item.duration,
       subject: plan?.shots.find((shot) => shot.id === item.id)?.subjectAction ?? null }));
-    return { kind: "title-sheet", value: { names: await finishingNames(rt, address), frames: model.frames, shots, current: current.valid ? current.value : null, notes } as Json };
+    return { kind: "title-sheet", value: { names: await finishingNames(rt, address), frames: model.frames, shots, current: current.valid ? current.value : null, notes } as Json,
+      lineage: { refs: [editRef], digests: [] } };
   }
   return null;
 }

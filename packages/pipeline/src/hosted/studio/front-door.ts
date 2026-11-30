@@ -14,7 +14,6 @@ import { readStudioArtifact } from "./artifact-store.ts";
 import { prepareStudioListeningAcceptance } from "./audio/acceptance-order.ts";
 import { productionMedium } from "./commission-store.ts";
 import { createStudioCommission, type CreateStudioCommissionInput } from "./commission.ts";
-import { studioAudioCallConsentGuard } from "./audio/call-consent.ts";
 import { deliverStudioJournalAct } from "./act-journal.ts";
 import { readStudioActJournal, type StudioActToken } from "./act-journal-store.ts";
 import { assertStudioWorkActive } from "./resume-hold.ts";
@@ -108,8 +107,6 @@ export async function studioStageCall(rt: StudioRuntime, address: StudioAddress,
   if (view.startsPaidWork?.sendBack !== false && (typeof ceiling !== "number" || !Number.isSafeInteger(ceiling) || ceiling < 0 || view.startsDigest === undefined || input.startsDigest !== view.startsDigest))
    throw new StudioStageCallRefused("price_unconfirmed", STUDIO_EDITORIAL_PRICE_LINE, STUDIO_EDITORIAL_PRICE_LINE);
  }
- // An acceptance of recording-derived material is recorded only while its recordings still have consent, checked again where it commits.
- const callConsent = input.call === "accept" ? await studioAudioCallConsentGuard(rt, address, input.stageId, view.binding) : null;
  if (input.candidate === undefined && agent.candidate?.state === "current") throw new StudioStageCallRefused("not_eligible", "the current candidate must be named");
  if (input.candidate !== undefined) {
   if (view.decisionStage) throw new StudioStageCallRefused("passkey_required", "this stage needs a passkey decision");
@@ -122,7 +119,7 @@ export async function studioStageCall(rt: StudioRuntime, address: StudioAddress,
   const ceiling = input.call === "accept" ? view.startsCeilings?.accept : view.startsCeilings?.sendBack;
   const candidate = { person: input.person, ...input.candidate, expectedEpoch,
    ...(editorial ? { ceilingMicros: typeof ceiling === "number" ? ceiling : null } : {}),
-   guard: async (reader: StudioReader) => { await assertStageCallReviewMediaCurrent(reader, address, view); await callConsent?.(reader); if (editorial) await assertStudioPriceFence(reader, address, priceFence); },
+   guard: async (reader: StudioReader) => { await assertStageCallReviewMediaCurrent(reader, address, view); if (editorial) await assertStudioPriceFence(reader, address, priceFence); },
    ...(ports === undefined ? {} : { ports }) };
   if (input.call === "send_back") {
    const sent = await sendBackStudioAgentCandidate(rt, address, candidate);
@@ -139,7 +136,6 @@ export async function studioStageCall(rt: StudioRuntime, address: StudioAddress,
   // The amount the page showed is the price the call is confirmed at: the work it starts counts against it.
   ceilingMicros: (input.call === "accept" ? view.startsCeilings?.accept : view.startsCeilings?.sendBack) ?? null,
   guard: async (tx: StateTransaction) => {
-   await callConsent?.(tx);
    await assertStudioPriceFence(tx, address, priceFence);
    const current = await readStageAgentState(tx, address, input.stageId);
    if (current.candidate?.state === "current") throw new StudioStageCallRefused("view_changed", "a candidate is waiting for a call");

@@ -3,6 +3,7 @@ import { StudioAccessRefused } from "../access.ts";
 import type { StageCall } from "../../../../../core/src/studio/stage-call.ts";
 import type { StateDatabase } from "../../production-state.ts";
 import { readStudioArtifact } from "../artifact-store.ts";
+import { STUDIO_RECORDING_HELD_LINE } from "../audio/consent-fence.ts";
 import { studioDigest, studioReviewConsumedPath } from "../contract.ts";
 import { openStudioCutReview } from "../controller.ts";
 import { nowOf } from "../controller-core.ts";
@@ -104,7 +105,10 @@ export const decision: StudioStageDecisionHandler = {
   },
   async prepare(rt, address, input) {
     const readiness = await cutLockReadiness(rt, address, input.person, { release: rt.release ?? STUDIO_GATE_RELEASE, agentGrants: [] });
-    if (!readiness.ready) throw new StudioStageCallRefused("not_ready", readiness.why ?? "The cut is not ready.");
+    if (!readiness.ready && !(input.call === "send_back" && readiness.why === STUDIO_RECORDING_HELD_LINE)) {
+      const line = readiness.why ?? "The cut is not ready.";
+      throw new StudioStageCallRefused("not_ready", line, line);
+    }
     const fence = await readCutLockCalls(rt, address);
     return prepareStudioRoundCall(fencedCutRuntime(rt, address, fence), address, cutRound(fence), { person: input.person, viewDigest: input.viewDigest, call: input.call, reason: input.reason });
   },
@@ -119,7 +123,13 @@ export const decision: StudioStageDecisionHandler = {
   },
   async record(rt, address, input, options) {
     const readiness = await cutLockReadiness(rt, address, input.person, { release: rt.release ?? STUDIO_GATE_RELEASE, agentGrants: [] });
-    if (!readiness.ready) throw new StudioStageCallRefused("not_ready", readiness.why ?? "The cut is not ready.");
+    if (!readiness.ready) {
+      const challenge = readiness.why === STUDIO_RECORDING_HELD_LINE ? await readStudioReviewChallenge(rt.db, address, input.challengeId) : null;
+      if (challenge?.challenge.decision !== "reject") {
+        const line = readiness.why ?? "The cut is not ready.";
+        throw new StudioStageCallRefused("not_ready", line, line);
+      }
+    }
     const fence = await readCutLockCalls(rt, address);
     const prepareWrites: StudioDecisionWritePreparation = Object.assign(async (reader: Parameters<StudioDecisionWritePreparation>[0], decisions: Parameters<StudioDecisionWritePreparation>[1]) => {
       const [cut, sound] = await Promise.all([readStageAgentState(reader, address, "cut"), readStageAgentState(reader, address, "sound-edit")]);

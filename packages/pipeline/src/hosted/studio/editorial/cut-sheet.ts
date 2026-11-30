@@ -8,6 +8,9 @@ import { loadAgentBaseDocuments } from "../agent-context.ts";
 import { readStudioArtifact } from "../artifact-store.ts";
 import type { StudioBindingState, StudioRuntime } from "../contract.ts";
 import type { StudioEditorialMediaFacts } from "../../../../../core/src/studio/editorial-render.ts";
+import type { StudioAudioConsentScope } from "../audio/consent.ts";
+import { studioConsentCovered } from "../audio/consent-fence.ts";
+import { studioContentLineage } from "../audio/lineage.ts";
 import { readStudioTranscripts } from "../audio/transcripts.ts";
 import { readStudioProductionView } from "../controller.ts";
 import type { StudioAddress } from "../controller-core.ts";
@@ -62,7 +65,7 @@ export async function canMakeEditorial(rt: StudioRuntime, address: StudioAddress
 }
 
 /** Material shown to the editor and sound reviewer, including the base passage each note names. */
-export async function editorialAgentContext(rt: StudioRuntime, address: StudioAddress, work: StudioAgentWorkRecord): Promise<{ readonly kind: string; readonly value: Json } | null> {
+export async function editorialAgentContext(rt: StudioRuntime, address: StudioAddress, work: StudioAgentWorkRecord): Promise<{ readonly kind: string; readonly value: Json; readonly lineage: StudioAudioConsentScope } | null> {
   const { state, media, facts, timing } = await cutInputs(rt, address);
   if (state.medium === "audio") return audioCutSheet(rt, address, work, state, facts);
   if (!state.plan.ok || !timing.ok) return null;
@@ -100,11 +103,12 @@ export async function editorialAgentContext(rt: StudioRuntime, address: StudioAd
     }),
     rules: { lineOnShot: true, answers: "Answer only a note whose pin you changed." },
   };
-  return { kind: "cut-sheet", value: JSON.parse(JSON.stringify(payload)) as Json };
+  return { kind: "cut-sheet", value: JSON.parse(JSON.stringify(payload)) as Json,
+    lineage: { refs: [...work.bases, ...media.takes.values(), ...media.voice.values(), ...media.music, ...media.sounds.map((item) => item.ref)], digests: [] } };
 }
 
 /** What the editor is given for a sound-only cut: each recording with its length and words, each hand-over, and the cut they call for. */
-async function audioCutSheet(rt: StudioRuntime, address: StudioAddress, work: StudioAgentWorkRecord, state: StudioBindingState, facts: ReadonlyMap<string, StudioEditorialMediaFacts>): Promise<{ readonly kind: string; readonly value: Json } | null> {
+async function audioCutSheet(rt: StudioRuntime, address: StudioAddress, work: StudioAgentWorkRecord, state: StudioBindingState, facts: ReadonlyMap<string, StudioEditorialMediaFacts>): Promise<{ readonly kind: string; readonly value: Json; readonly lineage: StudioAudioConsentScope } | null> {
   const geometry = editorialPlanFacts(state);
   if (geometry === null || !state.audioPlan?.ok) return null;
   const audioPlan = state.audioPlan.plan;
@@ -117,9 +121,24 @@ async function audioCutSheet(rt: StudioRuntime, address: StudioAddress, work: St
   const [currentTimeline, currentSound] = await Promise.all([
     readStudioArtifact(rt.db, { ...address, artifactId: "timeline" }), readStudioArtifact(rt.db, { ...address, artifactId: "sound-edit" }),
   ]);
-  const timeline = validateTimeline(bases.find((item) => item.artifactId === "timeline")?.content ?? currentTimeline?.content);
-  const sound = validateSoundEdit(bases.find((item) => item.artifactId === "sound-edit")?.content ?? currentSound?.content);
-  const model = timeline.valid && sound.valid ? cutModelOf(timeline.value, sound.value, facts, null, null, "audio") : null;
+  const baseTimeline = bases.find((item) => item.artifactId === "timeline");
+  const baseSound = bases.find((item) => item.artifactId === "sound-edit");
+  const timelineContent = baseTimeline?.content ?? currentTimeline?.content;
+  const soundContent = baseSound?.content ?? currentSound?.content;
+  const timeline = validateTimeline(timelineContent);
+  const sound = validateSoundEdit(soundContent);
+  const currentRefs = [
+    ...(baseTimeline || !currentTimeline ? [] : [{ artifactId: "timeline", revision: currentTimeline.revision.revision, digest: currentTimeline.revision.digest }]),
+    ...(baseSound || !currentSound ? [] : [{ artifactId: "sound-edit", revision: currentSound.revision.revision, digest: currentSound.revision.digest }]),
+  ];
+  const baseLineage: StudioAudioConsentScope = { refs: [
+    ...work.bases.filter((ref) => ref.artifactId === "timeline" || ref.artifactId === "sound-edit"),
+    ...currentRefs,
+    ...await studioContentLineage(rt.db, address, "timeline", timelineContent),
+    ...await studioContentLineage(rt.db, address, "sound-edit", soundContent),
+  ], digests: [] };
+  const candidateModel = timeline.valid && sound.valid ? cutModelOf(timeline.value, sound.value, facts, null, null, "audio") : null;
+  const model = candidateModel !== null && work.kind === "make" && !await studioConsentCovered(rt, address, baseLineage) ? null : candidateModel;
   const decision = state.artifacts.get("edit-decision");
   const notes = work.notesStageId === null ? [] : (await readStageNotes(rt.db, address, work.notesStageId)).filter((entry) => work.noteIds.includes(entry.note.id));
   const payload = {
@@ -140,5 +159,6 @@ async function audioCutSheet(rt: StudioRuntime, address: StudioAddress, work: St
     }),
     rules: { recordingsWhole: "Every recording is in the cut once, in plan order, as a passage; its voice is placed at that passage.", overlap: "Voices overlap only across a J-cut or L-cut, for the overlap the hand-over states.", answers: "Answer only a note whose pin you changed." },
   };
-  return { kind: "cut-sheet", value: JSON.parse(JSON.stringify(payload)) as Json };
+  return { kind: "cut-sheet", value: JSON.parse(JSON.stringify(payload)) as Json,
+    lineage: { refs: [...recordings.map((item) => item.file), ...(model === null ? [] : baseLineage.refs)], digests: [] } };
 }

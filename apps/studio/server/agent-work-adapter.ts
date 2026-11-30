@@ -5,6 +5,7 @@ import { hostedActionPath, ProductionRepository, StateConflict, type Action, typ
 import { canonicalStateJson, StateValueIntegrityError } from "../../../packages/pipeline/src/hosted/state-values.ts";
 import type { StudioAgentTaskLookup } from "../../../packages/pipeline/src/hosted/studio/agent-availability.ts";
 import { assembleAgentContext, STUDIO_AGENT_REVIEW_NOT_READY, studioAgentStageScope } from "../../../packages/pipeline/src/hosted/studio/agent-context.ts";
+import { StudioConsentHeld, STUDIO_RECORDING_WORK_HELD_DETAIL } from "../../../packages/pipeline/src/hosted/studio/audio/consent-fence.ts";
 import { listAgentWorkForExecutor } from "../../../packages/pipeline/src/hosted/studio/agent-executor.ts";
 import { instructionsFor } from "../../../packages/pipeline/src/hosted/studio/agent-instructions.ts";
 import type { StudioAgentOutput, StudioAgentReviewSourcePort } from "../../../packages/pipeline/src/hosted/studio/agent-ports.ts";
@@ -239,6 +240,11 @@ export function createStudioAgentWorkAdapter(options: {
       resolved = true;
       return { workId: claimed.workId, challengeId, kind: claimed.kind, stage: { id: stageItem.id, label: stageValue.label, purpose: stageValue.purpose, question: stageValue.question }, role: { id: claimed.role, ...STUDIO_AGENT_ROLES[claimed.role] }, rules: instructions.rules, charter: instructions.charter, task: instructions.task, answerSchema: instructions.answerSchema, material, notes, media };
     } catch (error) {
+      if (error instanceof StudioConsentHeld) {
+        await holdAgentWork(rt, address, { workId: claimed.workId, lease, reason: "binding_unavailable", detail: STUDIO_RECORDING_WORK_HELD_DETAIL });
+        resolved = true;
+        throw new StudioAgentWorkRefused("review_not_ready");
+      }
       if (!resolved) await releaseWork(address, claimed.workId, lease);
       return refusal(error);
     }
@@ -265,6 +271,10 @@ export function createStudioAgentWorkAdapter(options: {
     try {
       let fence = await prepareAgentWorkFence(rt, address, work.workId);
       const assembled = await assembleAgentContext(rt, address, work, { reviewSource }, { expectedEpoch: lease.workEpoch ?? null });
+      if (assembled.kind === "held" && assembled.detail === STUDIO_RECORDING_WORK_HELD_DETAIL) {
+        await holdAgentWork(rt, address, { workId: work.workId, lease, reason: "binding_unavailable", detail: STUDIO_RECORDING_WORK_HELD_DETAIL });
+        throw new StudioAgentWorkRefused("review_not_ready");
+      }
       if (assembled.kind !== "ready" || work.context === null || canonicalStateJson(assembled.context) !== canonicalStateJson(work.context) || studioDigest(assembled.sourceFence) !== studioDigest(fence.source)) throw new StateConflict("binding_moved");
       fence = await fenceAgentReviewMedia(rt, address, fence, assembled.parts, assembled.evidence, assembled.items, assembled.consent);
       const checked = instructions.answerSchemaName === "agent_read" ? validateAgentRead(work, answer, work.context, medium)
@@ -290,6 +300,10 @@ export function createStudioAgentWorkAdapter(options: {
       await completeStudioAgentOutput(rt, address, work, output, { work: lease }, { reviewSource });
     } catch (error) {
       if (gate !== null) await releaseGate(address, gate.repository, gate.lease);
+      if (error instanceof StudioConsentHeld) {
+        await holdAgentWork(rt, address, { workId: work.workId, lease, reason: "binding_unavailable", detail: STUDIO_RECORDING_WORK_HELD_DETAIL });
+        throw new StudioAgentWorkRefused("review_not_ready");
+      }
       return refusal(error);
     }
     if (input.tool === "work") return { workId: work.workId, result: "candidate" };

@@ -77,7 +77,7 @@ describe("deferred editorial maker price", () => {
       const model = loadProviderCatalog().entry("gemini", "gemini-3.5-flash-lite");
       if (!model) throw new Error("the fake model is missing from the catalog");
       const rt = { ...studioRuntimeOf({ ...deps, media }), release: seed.release, catalog: [model] };
-      modules.cut = { ...original, canMake: async () => ({ ok: true }), agentContext: async () => ({ kind: "cut-sheet", value: {} }), checkCandidate: async () => [] };
+      modules.cut = { ...original, canMake: async () => ({ ok: true }), agentContext: async () => ({ kind: "cut-sheet", value: {}, lineage: { refs: [], digests: [] } }), checkCandidate: async () => [] };
       if (scenario !== "price hold after a claim") await setAgentExecutor(rt, seed, { person, executor: "studio", expectedRevision: 0 });
       await db.transaction(async (tx) => {
         const path = productionBudgetPath(ACCOUNT, seed.productionId);

@@ -67,7 +67,7 @@ export async function studioConsentCovered(rt: { readonly db: StateDatabase; rea
 export interface StudioDecisionSubject {
   readonly refs: readonly ArtifactRef[];
   readonly documents?: readonly { readonly type: ArtifactType; readonly content: Json; readonly inputs?: readonly ArtifactRef[] }[];
-  readonly reviewSource?: StudioReviewSource | null;
+  readonly reviewSource?: StudioReviewSource | null | undefined;
   readonly sent?: StudioAudioConsentScope;
 }
 

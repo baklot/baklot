@@ -10,7 +10,7 @@ import { hostedProductionPath, StateConflict, type StateDatabase, type StateTran
 import { withArtifactScope } from "../../../../../core/src/gcs-store.ts";
 import { canonicalStateJson, StateValueIntegrityError } from "../../state-values.ts";
 import { readStudioArtifact, writeStudioArtifact } from "../artifact-store.ts";
-import { captureStudioAudioConsent, studioAudioReviewConsent } from "../audio/consent.ts";
+import { assertStudioConsentFence, prepareStudioConsentFence, StudioConsentHeld } from "../audio/consent-fence.ts";
 import { studioArtifactPointerPath, studioDigest, type StudioEditorialRuntime, type StudioRuntime } from "../contract.ts";
 import type { StudioAddress } from "../controller-core.ts";
 import type { StudioMediaStore, StudioStoredMedia } from "../media-ports.ts";
@@ -147,18 +147,16 @@ function iso(ms: number): string {
 /** Runs inside the transaction that publishes: refuses it while a recording the render reads has no consent on record. */
 type ConsentGuard = (reader: Pick<StateTransaction, "get">) => Promise<void>;
 
-/**
- * The consent of the recordings a render reads, captured now. A withdrawal changes the rights ledger and no artifact pointer, so no
- * claim or input check sees it: the returned guard reads the ledger again where the result is published, and is captured as late
- * as the step allows so that only a withdrawal, not an unrelated write to the production, holds the render. Only the recordings
- * carry consent; the documents a render also names are not lineage the consent walk reads.
- */
-async function consentGuard(rt: StudioEditorialRenderRuntime, address: StudioAddress, record: StudioEditorialRender, plan: StudioProgramPlan, now: () => number): Promise<ConsentGuard> {
-  const scope = { refs: record.inputs.filter((input) => input.artifactId.startsWith("recording/")), digests: plan.inputs.map((input) => input.digest) };
-  const snapshot = await captureStudioAudioConsent(rt.db, address, scope);
+/** Capture the render's source lineage for the transaction that publishes or settles it. */
+async function consentGuard(rt: StudioEditorialRenderRuntime, address: StudioAddress, record: StudioEditorialRender, plan: StudioProgramPlan | null, now: () => number): Promise<ConsentGuard> {
+  const scope = { refs: record.inputs, digests: plan?.inputs.map((input) => input.digest) ?? [] };
+  const fence = await prepareStudioConsentFence(rt, address, scope);
   return async (reader) => {
-    const covered = await studioAudioReviewConsent(reader, address, iso(now()), snapshot, scope);
-    if (!covered.covered) throw new EditorialConsentHeld(covered.reason);
+    try { await assertStudioConsentFence(reader, address, iso(now()), fence); }
+    catch (error) {
+      if (error instanceof StudioConsentHeld) throw new EditorialConsentHeld(error.reason);
+      throw error;
+    }
   };
 }
 
@@ -634,6 +632,7 @@ async function recover(
   address: StudioAddress,
   record: StudioEditorialRender,
   claim: Claim,
+  plan: StudioProgramPlan | null,
   now: () => number,
   error: unknown,
   outcome: StudioProgramOutcome | null,
@@ -643,11 +642,11 @@ async function recover(
       try {
         const failed = await settleClaim(rt, address, record.renderId, claim, now, {
           state: "failed", outcome: recordable(outcome), failure: { code: error.code, detail: error.message.slice(0, 500) },
+          consent: await consentGuard(rt, address, record, plan, now),
         });
         return failedRun(failed);
       } catch (stopped) {
-        // The production was stopped before the failure could be recorded. The run has no authority left to settle the record.
-        if (!(stopped instanceof StudioWorkStopped)) throw stopped;
+        if (!(stopped instanceof StudioWorkStopped) && !(stopped instanceof EditorialConsentHeld)) throw stopped;
         return await holdClaim(rt, address, record, claim, now, stopped);
       }
     }
@@ -747,7 +746,7 @@ export async function runStudioEditorialRender(
     }
   } catch (error) {
     if (error instanceof EditorialClaimLost) return { disposition: "lost", record: null };
-    return await recover(rt, address, record, claim, now, await heldForConsent(rt, address, record, rendering, now, error), work?.outcome ?? null);
+    return await recover(rt, address, record, claim, rendering, now, await heldForConsent(rt, address, record, rendering, now, error), work?.outcome ?? null);
   } finally {
     if (work !== null) await work.release().catch((error: unknown) => { console.error("Editorial render output release failed", error); });
   }

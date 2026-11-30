@@ -87,6 +87,14 @@ export async function editorialMade(ctx: StudioStageContext): Promise<StudioStag
     ? await editorialRenderFor(ctx.rt.db, ctx.address, own, agent.candidate.candidateId)
     : await editorialRenderFor(ctx.rt.db, ctx.address, "cut", version);
   if ((ctx.definition.id === "sound-edit" || ctx.definition.id === "cut-review") && version > 1 && model && render?.state === "finished") {
+    if (ctx.binding.medium === "audio") {
+      // The consent fence depends on the stage registry; loading it here avoids a registry initialization cycle.
+      const { studioConsentCovered } = await import("../audio/consent-fence.ts");
+      const previous = await readStudioArtifact(ctx.rt.db, { ...ctx.address, artifactId: "edit-decision", revision: version - 1 });
+      if (previous === null || !(await studioConsentCovered(ctx.rt, ctx.address, {
+        refs: [{ artifactId: "edit-decision", revision: previous.revision.revision, digest: previous.revision.digest }], digests: [],
+      }))) return withEditorialRender({ ...player, blocks }, render);
+    }
     const currentRender = render;
     const previous = await cutModelOfVersion(ctx.rt.db, ctx.address, version - 1);
     const prior = await editorialRenderFor(ctx.rt.db, ctx.address, "cut", version - 1);

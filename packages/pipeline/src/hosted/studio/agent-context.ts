@@ -18,7 +18,9 @@ import type { StudioAgentWorkPorts } from "./agent-work.ts";
 import type { StudioStageDefinition } from "../../../../core/src/studio/stage.ts";
 import type { StageCall } from "../../../../core/src/studio/stage-call.ts";
 import type { StudioProductionView } from "./controller.ts";
-import { captureStudioAudioConsent, studioAudioReviewConsent, studioAudioReviewSourceScope, type StudioAudioConsentScope, type StudioAudioConsentSnapshot } from "./audio/consent.ts";
+import { studioAudioReviewSourceScope, type StudioAudioConsentScope, type StudioAudioConsentSnapshot } from "./audio/consent.ts";
+import { assertStudioConsentFence, prepareStudioConsentFence, studioConsentCovered, StudioConsentHeld, STUDIO_RECORDING_WORK_HELD_DETAIL } from "./audio/consent-fence.ts";
+import { studioContentLineage, studioRecordingRefsIn } from "./audio/lineage.ts";
 import { assertStudioWorkActive } from "./resume-hold.ts";
 import { readStudioCommission } from "./commission-store.ts";
 import { shotUnit, studioArtifactRevisionPath, studioDigest, studioProductionScope, studioSubjectKey, studioUnitOf, type StudioArtifactSnapshot, type StudioBindingState, type StudioEffectiveSource, type StudioGateActionPayload, type StudioRuntime } from "./contract.ts";
@@ -39,7 +41,7 @@ import { studioStageModuleFor } from "./stages/modules.ts";
 export type StudioAgentContextPart = StudioModelPart;
 export type StudioAgentContextResult =
   | { readonly kind: "ready"; readonly context: StudioAgentContext; readonly parts: readonly StudioAgentContextPart[]; readonly evidence: readonly StudioReviewRenditionRef[]; readonly items: ReadonlyMap<string, StudioReviewItems>; readonly sourceFence: StudioStageSourceFence; readonly consent: StudioAgentConsentFence }
-  | { readonly kind: "held"; readonly reason: "context_too_large" | "binding_unavailable"; readonly detail: string; readonly media?: StudioAgentHoldMedia };
+  | { readonly kind: "held"; readonly reason: "context_too_large" | "binding_unavailable"; readonly detail: string; readonly media?: StudioAgentHoldMedia; readonly consentScope?: StudioAudioConsentScope; readonly context?: StudioAgentContext; readonly sourceFence?: StudioStageSourceFence };
 export type StudioAgentConsentFence = { readonly snapshot: StudioAudioConsentSnapshot; readonly scope: StudioAudioConsentScope };
 
 type Item = StudioAgentContext["items"][number] & { readonly value: Json };
@@ -322,6 +324,15 @@ export async function assembleAgentContext(rt: StudioRuntime, address: StudioAdd
   const registry = loadStudioStageRegistry();
   const constraints = source.snapshots.find((item) => item.artifactId === "constraints");
   const scope = studioAgentStageScope(source, view.state, commission);
+  let visibleBases = bases;
+  let visibleWorkBases = work.bases;
+  if (scope.medium === "audio" && work.stageId === "cut" && work.kind === "make" && work.bases.length > 0) {
+    const refs = [...work.bases, ...(await Promise.all(bases.map((base) => studioContentLineage(rt.db, address, base.type, base.content)))).flat()];
+    if (!await studioConsentCovered(rt, address, { refs, digests: [] })) {
+      visibleBases = bases.filter((base) => base.artifactId !== "timeline" && base.artifactId !== "sound-edit");
+      visibleWorkBases = work.bases.filter((base) => base.artifactId !== "timeline" && base.artifactId !== "sound-edit");
+    }
+  }
   const definition = (id: CreativeStation) => effectiveStageDefinition(registry, id, scope).definition;
   const stage = definition(work.stageId);
   const tasks = loadStudioAgentTasks();
@@ -334,7 +345,14 @@ export async function assembleAgentContext(rt: StudioRuntime, address: StudioAdd
   const targets = task.make?.targets ?? stage.artifacts.patterns;
   const items: Item[] = [];
   const reviewConsent: { refs: ArtifactRef[]; digests: string[] } = { refs: [], digests: [] };
-  const add = (kind: string, id: string, value: Json, digest = studioDigest(value)) => { items.push({ kind, id, digest, value }); };
+  const itemLineages: StudioAudioConsentScope[] = [];
+  const emptyLineage: StudioAudioConsentScope = { refs: [], digests: [] };
+  const digestLineage = (digest: string) => ({ ...emptyLineage, digest });
+  const revisionLineage = ({ artifactId, revision, digest }: ArtifactRef) => ({ refs: [{ artifactId, revision, digest }], digests: [], digest });
+  const add = (kind: string, id: string, value: Json, lineage: StudioAudioConsentScope & { readonly digest?: string }) => {
+    itemLineages.push(lineage);
+    items.push({ kind, id, digest: lineage.digest ?? studioDigest(value), value });
+  };
   const sourceDigests = new Map<string, string>();
   const addSource = (row: StudioEffectiveSource): void => {
     const label = row.layer.kind === "production" ? "production" : `project/${row.layer.projectId}`;
@@ -343,10 +361,10 @@ export async function assembleAgentContext(rt: StudioRuntime, address: StudioAdd
     if (previous !== undefined && previous !== row.digest) fail(`source ${id} has conflicting digests`);
     if (previous === undefined) {
       sourceDigests.set(id, row.digest);
-      add("source", id, { keys: row.keys === "whole" ? "whole" : [...row.keys] }, row.digest);
+      add("source", id, { keys: row.keys === "whole" ? "whole" : [...row.keys] }, digestLineage(row.digest));
     }
   };
-  add("stage", stage.id, { label: stage.label, purpose: stage.purpose, question: stage.question, targets: [...targets] });
+  add("stage", stage.id, { label: stage.label, purpose: stage.purpose, question: stage.question, targets: [...targets] }, emptyLineage);
 
   if (constraints?.content !== null && constraints?.content !== undefined) {
     const binding = await stageBindingFrom(rt.db, address, source, definition("constraints"), scope);
@@ -354,7 +372,7 @@ export async function assembleAgentContext(rt: StudioRuntime, address: StudioAdd
     if (call?.call === "accept") {
       const value = constraints.content;
       if (typeof value !== "object" || Array.isArray(value) || !Array.isArray(value.prohibitions)) fail("invalid constraints prohibitions");
-      add("prohibitions", constraints.artifactId, value.prohibitions);
+      add("prohibitions", constraints.artifactId, value.prohibitions, { refs: [constraints], digests: [] });
     }
   }
   const types = new Set<ArtifactType>();
@@ -371,7 +389,7 @@ export async function assembleAgentContext(rt: StudioRuntime, address: StudioAdd
     const schema = schemaOf(path);
     schemaFiles.add(path);
     pendingSchemas.push(...schemaReferences(schema));
-    add("schema", type, { schema, editablePaths: work.kind === "revise" && stage.change?.artifactType === type ? [...stage.change.editablePaths] : [] });
+    add("schema", type, { schema, editablePaths: work.kind === "revise" && stage.change?.artifactType === type ? [...stage.change.editablePaths] : [] }, emptyLineage);
   }
   for (let index = 0; index < pendingSchemas.length; index++) {
     const path = pendingSchemas[index]!;
@@ -379,9 +397,13 @@ export async function assembleAgentContext(rt: StudioRuntime, address: StudioAdd
     schemaFiles.add(path);
     const schema = schemaOf(path);
     pendingSchemas.push(...schemaReferences(schema));
-    add("schema-reference", path, schema);
+    add("schema-reference", path, schema, emptyLineage);
   }
-  for (const base of bases) add("base", base.artifactId, { revision: base.revision, content: materialValue(base.content) }, base.digest);
+  for (const base of visibleBases) {
+    const refs = [...visibleWorkBases.filter((ref) => ref.artifactId === base.artifactId),
+      ...(scope.medium === "audio" ? await studioContentLineage(rt.db, address, base.type, base.content) : [])];
+    add("base", base.artifactId, { revision: base.revision, content: materialValue(base.content) }, { refs, digests: [], digest: base.digest });
+  }
 
   if (work.noteIds.length > 0) {
     if (work.notesStageId === null || new Set(work.noteIds).size !== work.noteIds.length) fail("invalid work notes");
@@ -389,7 +411,7 @@ export async function assembleAgentContext(rt: StudioRuntime, address: StudioAdd
     for (const id of work.noteIds) {
       const record = records.find((item) => item.note.id === id);
       if (!record || record.withdrawal !== null || record.answer !== null) fail(`work note ${id} is unavailable`);
-      add("note", id, { noteId: id, body: record.note.body, anchor: record.note.anchor as Json, author: "you" });
+      add("note", id, { noteId: id, body: record.note.body, anchor: record.note.anchor as Json, author: "you" }, emptyLineage);
     }
   }
 
@@ -417,14 +439,14 @@ export async function assembleAgentContext(rt: StudioRuntime, address: StudioAdd
       if (artifact.content === null) {
         if (!binding.artifacts.some((item) => item.artifactId === artifact.artifactId && item.revision === artifact.revision && item.digest === artifact.digest)) return { kind: "held", reason: "binding_unavailable", detail: STUDIO_AGENT_REVIEW_NOT_READY };
         if (isRead && mediaKind !== undefined && mediaKind !== "text" && studioStageModuleFor(work.stageId, scope.medium).reviewSourceDeferred === true) {
-          add("input", artifact.artifactId, { revision: artifact.revision, content: null }, artifact.digest);
+          add("input", artifact.artifactId, { revision: artifact.revision, content: null }, revisionLineage(artifact));
           continue;
         }
         if (!isRead) {
           const module = studioStageModuleFor(work.stageId, scope.medium);
           if (module.makesFromMediaFacts !== true || module.agentContext === undefined) return { kind: "held", reason: "binding_unavailable", detail: STUDIO_AGENT_REVIEW_NOT_READY };
           needsMediaFacts = true;
-          add("input", artifact.artifactId, { revision: artifact.revision, content: null }, artifact.digest);
+          add("input", artifact.artifactId, { revision: artifact.revision, content: null }, revisionLineage(artifact));
           continue;
         }
         inputMedia.push({ stageId: inputId, ref: { artifactId: artifact.artifactId, revision: artifact.revision, digest: artifact.digest } });
@@ -432,7 +454,7 @@ export async function assembleAgentContext(rt: StudioRuntime, address: StudioAdd
       }
       if (!selected.some((item) => item.artifactId === artifact.artifactId)) {
         selected.push(artifact);
-        add("input", artifact.artifactId, { revision: artifact.revision, content: materialValue(artifact.content) }, artifact.digest);
+        add("input", artifact.artifactId, { revision: artifact.revision, content: materialValue(artifact.content) }, revisionLineage(artifact));
       }
     }
   }
@@ -471,9 +493,9 @@ export async function assembleAgentContext(rt: StudioRuntime, address: StudioAdd
         }
         if (!selected.some((item) => item.artifactId === artifact.artifactId)) {
           selected.push(artifact);
-          add("input", artifact.artifactId, { revision: artifact.revision, content: materialValue(artifact.content) }, artifact.digest);
+          add("input", artifact.artifactId, { revision: artifact.revision, content: materialValue(artifact.content) }, revisionLineage(artifact));
         }
-        if (!items.some((item) => item.kind === "subject")) add("subject", `${artifact.artifactId}@${artifact.revision}`, materialValue(artifact.content), artifact.digest);
+        if (!items.some((item) => item.kind === "subject")) add("subject", `${artifact.artifactId}@${artifact.revision}`, materialValue(artifact.content), revisionLineage(artifact));
       }
     }
   }
@@ -501,7 +523,9 @@ export async function assembleAgentContext(rt: StudioRuntime, address: StudioAdd
         const artifact = series.artifacts.get(entry.id);
         if (!artifact || artifact.digest !== entry.digest || artifact.content === null || studioDigest(artifact.content) !== artifact.digest) fail(`series source ${entry.id} is unavailable`);
         const id = `project/${series.seriesId}:${artifact.artifactId}@${artifact.revision}`;
-        if (!items.some((item) => item.kind === "input" && item.id === id)) add("input", id, materialValue(artifact.content), artifact.digest);
+        if (!items.some((item) => item.kind === "input" && item.id === id)) add("input", id, materialValue(artifact.content), {
+          refs: scope.medium === "audio" ? await studioContentLineage(rt.db, address, artifact.type, artifact.content) : [], digests: [], digest: artifact.digest,
+        });
         addSource({ layer: { kind: "project", projectId: series.seriesId }, artifactId: artifact.artifactId, revision: artifact.revision, digest: artifact.digest, keys: "whole" });
       }
     }
@@ -525,7 +549,7 @@ export async function assembleAgentContext(rt: StudioRuntime, address: StudioAdd
     const audio = STUDIO_AUDIO_STAGES.find((stage) => stage === work.stageId);
     const listed = audio === undefined ? null : studioAudioUnitsOf(view.state, audio);
     if (listed !== null && listed.kind === "ready") for (const unit of listed.units) units.set(unit.key, studioDigest({ key: unit.key, take: unit.take?.digest ?? null }));
-    for (const [id, digest] of units) add("unit", id, { id }, digest);
+    for (const [id, digest] of units) add("unit", id, { id }, digestLineage(digest));
   }
 
   const referenced = new Map<string, string | null>();
@@ -554,12 +578,12 @@ export async function assembleAgentContext(rt: StudioRuntime, address: StudioAdd
       if (entry === undefined) fail(`referenced canon ${key} is unavailable`);
       const digest = studioDigest(entry);
       if (expected !== null && digest !== expected) fail(`referenced canon ${key} has changed`);
-      add("canon", key, materialValue(entry), digest);
+      add("canon", key, materialValue(entry), { refs: canon ? [canon] : [], digests: [], digest });
     }
   }
   if (work.stageId === "brief" && work.kind === "make") {
     if (commission === null) fail("production commission is unavailable");
-    add("production", work.productionId, { title: commission.title, form: commission.form, medium: commission.medium, story: commission.story, container: commission.container, ask: commission.ask });
+    add("production", work.productionId, { title: commission.title, form: commission.form, medium: commission.medium, story: commission.story, container: commission.container, ask: commission.ask }, emptyLineage);
   }
 
   let subjectInputStage: CreativeStation | undefined;
@@ -567,7 +591,15 @@ export async function assembleAgentContext(rt: StudioRuntime, address: StudioAdd
     const candidate = await candidateOf(rt, address, work, work.subject.candidateId, "current");
     for (const document of candidate.documents) {
       const content = await loadJsonValue(rt.db, studioProductionScope(address.accountId, address.productionId), document.content);
-      add("subject", `${document.artifactId}@${document.base === null ? 1 : document.base.revision + 1}`, materialValue(content), document.content.digest);
+      const refs = scope.medium === "audio" ? await studioContentLineage(rt.db, address, typeOfId(document.artifactId), content) : [];
+      if (scope.medium === "audio" && (document.artifactId === "mix" || document.artifactId === "titles")) {
+        const locked = resolveStudioSelector(view.state, "edit-decision@locked", {});
+        const entry = "unavailable" in locked ? undefined : locked.entries[0];
+        const edit = entry === undefined ? undefined : studioEntrySnapshot(view.state, entry);
+        if (!edit) fail("the candidate's locked edit is unavailable");
+        refs.push({ artifactId: edit.artifactId, revision: edit.revision, digest: edit.digest });
+      }
+      add("subject", `${document.artifactId}@${document.base === null ? 1 : document.base.revision + 1}`, materialValue(content), { refs, digests: [], digest: document.content.digest });
     }
   } else if (work.subject?.kind === "revision") {
     const subject = work.subject;
@@ -575,11 +607,11 @@ export async function assembleAgentContext(rt: StudioRuntime, address: StudioAdd
     if (subject.artifactId !== stage.artifacts.primary && !stage.artifacts.patterns.some((pattern) => matches(subject.artifactId, pattern)) && subjectInputStage === undefined) fail("read subject is not a stage artifact or accepted input");
     const found = source.snapshots.find((item) => item.artifactId === subject.artifactId && item.revision === subject.revision && item.digest === subject.digest);
     if (!found) fail("read subject is not current in this production");
-    if (found.content !== null) add("subject", `${subject.artifactId}@${subject.revision}`, materialValue(found.content), subject.digest);
+    if (found.content !== null) add("subject", `${subject.artifactId}@${subject.revision}`, materialValue(found.content), revisionLineage(subject));
   }
 
   const usedDocuments = new Map<string, StudioArtifactSnapshot>();
-  for (const ref of work.bases) {
+  for (const ref of visibleWorkBases) {
     const artifact = source.snapshots.find((item) => item.artifactId === ref.artifactId && item.revision === ref.revision && item.digest === ref.digest);
     if (artifact?.content !== null && artifact?.content !== undefined) usedDocuments.set(artifact.artifactId, artifact);
   }
@@ -656,7 +688,7 @@ export async function assembleAgentContext(rt: StudioRuntime, address: StudioAdd
         const stored = await stat(address, ref.digest);
         if (!stored || stored.digest !== ref.digest || !Object.hasOwn(IMAGE_TYPES, stored.mediaType) || stored.durationSeconds !== null || !Number.isSafeInteger(stored.bytes) || stored.bytes <= 0) return { kind: "held", reason: "binding_unavailable", detail: STUDIO_AGENT_REVIEW_NOT_READY };
         if (stored.bytes > MAX_IMAGE || ++images > 8) return { kind: "held", reason: "context_too_large", detail: "The required images exceed the review limit." };
-        add("media", identity, { kind: "image", mediaType: stored.mediaType, durationSeconds: null }, ref.digest);
+        add("media", identity, { kind: "image", mediaType: stored.mediaType, durationSeconds: null }, revisionLineage(ref));
         mediaParts.push({ kind: "image", input: { artifactId: ref.artifactId, revision: ref.revision, digest: ref.digest, mediaType: stored.mediaType, durationSeconds: null } });
         continue;
       }
@@ -694,7 +726,7 @@ export async function assembleAgentContext(rt: StudioRuntime, address: StudioAdd
           const stored = await stat(address, copy.digest);
           if (!stored || stored.digest !== copy.digest || stored.bytes !== copy.bytes || stored.mediaType !== copy.mediaType) return held(STUDIO_AGENT_REVIEW_NOT_READY, review.version);
           const rendition: StudioReviewRenditionRef = { reviewMediaId: record.record.id, stageId: need.stageId, version: review.version, rendition: copySelection, ...copy };
-          add("media-audio", identity, { kind: "audio", mediaType: copy.mediaType, reviewMediaId: record.record.id, version: review.version, rendition: copySelection as unknown as Json }, copy.digest);
+          add("media-audio", identity, { kind: "audio", mediaType: copy.mediaType, reviewMediaId: record.record.id, version: review.version, rendition: copySelection as unknown as Json }, { refs: subjectRef ? [subjectRef] : [], digests: [], digest: copy.digest });
           mediaParts.push({ kind: "audio", rendition });
         } else {
           if (!store) return held(STUDIO_AGENT_SPEECH_UNAVAILABLE, review.version);
@@ -715,7 +747,7 @@ export async function assembleAgentContext(rt: StudioRuntime, address: StudioAdd
           }
           const speechRef: StudioReviewRenditionRef = { reviewMediaId: record.record.id, stageId: need.stageId, version: review.version, rendition: { role: "speech" }, digest: outputs.sound.digest, bytes: outputs.sound.bytes, mediaType: "application/json" };
           evidence.push(speechRef);
-          add(soundKind, identity, { reviewMediaId: record.record.id, stageId: need.stageId, version: review.version, rendition: { role: "speech" }, sound: outputs.sound, target: soundEntry.target, source: soundEntry.source, audio: soundEntry.audio, ...(soundEntry.audio ? { lengthMs: soundEntry.durationUs / 1000, loudness: soundEntry.loudness } : {}), words: { columns: ["startMs", "endMs", "text", "voiced"], rows: words.map((word) => [word.startMs, word.endMs, word.text, word.voiced]) } });
+          add(soundKind, identity, { reviewMediaId: record.record.id, stageId: need.stageId, version: review.version, rendition: { role: "speech" }, sound: outputs.sound, target: soundEntry.target, source: soundEntry.source, audio: soundEntry.audio, ...(soundEntry.audio ? { lengthMs: soundEntry.durationUs / 1000, loudness: soundEntry.loudness } : {}), words: { columns: ["startMs", "endMs", "text", "voiced"], rows: words.map((word) => [word.startMs, word.endMs, word.text, word.voiced]) } }, { refs: subjectRef ? [subjectRef] : [], digests: [] });
           if (kind === "video") {
             const strip = item ? item.strip : outputs.strip;
             const stripSelection = item ? { role: "item-strip" as const, track: item.track, id: item.id, index: loadedItems!.ref.digest } : { role: "strip" as const };
@@ -724,7 +756,7 @@ export async function assembleAgentContext(rt: StudioRuntime, address: StudioAdd
             if (!stored || stored.digest !== strip.digest || stored.bytes !== strip.bytes || stored.mediaType !== strip.mediaType) return held(STUDIO_AGENT_REVIEW_NOT_READY, review.version);
             if (strip.bytes > MAX_IMAGE || ++images > 8) return { kind: "held", reason: "context_too_large", detail: "The required images exceed the review limit." };
             const rendition: StudioReviewRenditionRef = { reviewMediaId: record.record.id, stageId: need.stageId, version: review.version, rendition: stripSelection, digest: strip.digest, bytes: strip.bytes, mediaType: strip.mediaType };
-            add(`strip-${strip.frames.length}`, identity, { kind: "image", mediaType: strip.mediaType, reviewMediaId: record.record.id, version: review.version, rendition: stripSelection as unknown as Json, sampled: { rate: item?.rate ?? outputs.rate, frames: strip.frames } }, strip.digest);
+            add(`strip-${strip.frames.length}`, identity, { kind: "image", mediaType: strip.mediaType, reviewMediaId: record.record.id, version: review.version, rendition: stripSelection as unknown as Json, sampled: { rate: item?.rate ?? outputs.rate, frames: strip.frames } }, { refs: subjectRef ? [subjectRef] : [], digests: [], digest: strip.digest });
             mediaParts.push({ kind: "image", rendition });
           }
         }
@@ -754,7 +786,7 @@ export async function assembleAgentContext(rt: StudioRuntime, address: StudioAdd
       if (kind === "audio") audioBytes += file.bytes;
       if (videoBytes > MAX_VIDEO || audioBytes > MAX_AUDIO) return { kind: "held", reason: "context_too_large", detail: "The required review media exceeds the limit." };
       const rendition: StudioReviewRenditionRef = { reviewMediaId: record.record.id, stageId: need.stageId, version: review.version, rendition: selection, digest: file.digest, mediaType: file.mediaType, bytes: file.bytes };
-      add("media", identity, { kind, mediaType: file.mediaType, reviewMediaId: record.record.id, version: review.version, rendition: selection as unknown as Json }, file.digest);
+      add("media", identity, { kind, mediaType: file.mediaType, reviewMediaId: record.record.id, version: review.version, rendition: selection as unknown as Json }, { refs: subjectRef ? [subjectRef] : [], digests: [], digest: file.digest });
       mediaParts.push({ kind, rendition });
       records.push({ stageId: need.stageId, version: review.version, digest: studioDigest(record) });
     }
@@ -768,7 +800,7 @@ export async function assembleAgentContext(rt: StudioRuntime, address: StudioAdd
   await guardMedia();
   const extra = await studioStageModuleFor(work.stageId, scope.medium).agentContext?.(rt, address, work);
   if (needsMediaFacts && (extra === null || extra === undefined)) return { kind: "held", reason: "binding_unavailable", detail: STUDIO_AGENT_REVIEW_NOT_READY };
-  if (extra !== null && extra !== undefined) add("input", extra.kind, materialValue(extra.value));
+  if (extra !== null && extra !== undefined) add("input", extra.kind, materialValue(extra.value), extra.lineage);
   if (isRead && !items.some((item) => isStudioAgentReadMaterialKind(item.kind))) fail("read subject material is unavailable");
   const manifest = items.map(({ kind, id, digest }) => ({ kind, id, digest }));
   const context = { items: manifest, digest: studioDigest(manifest) };
@@ -776,24 +808,33 @@ export async function assembleAgentContext(rt: StudioRuntime, address: StudioAdd
   const bytes = Buffer.byteLength(text, "utf8");
   if (bytes > MAX_TEXT) return { kind: "held", reason: "context_too_large", detail: `The required context is ${bytes} bytes; the limit is ${MAX_TEXT}.` };
   const currentFence = await readStageSourceFence(rt.db, address, source.source.series?.id ?? null);
-  const consentSnapshot = await captureStudioAudioConsent(rt.db, address);
   const candidates: ArtifactRef[] = [
-    ...work.bases,
+    ...itemLineages.flatMap((lineage) => lineage.refs),
     ...[...usedDocuments.values()].map((artifact) => ({ artifactId: artifact.artifactId, revision: artifact.revision, digest: artifact.digest })),
     ...inputMedia.map((entry) => entry.ref), ...gateMedia.map((entry) => entry.ref),
+    ...reviewConsent.refs, ...studioRecordingRefsIn(JSON.parse(text)),
   ];
-  const refs = await Promise.all(candidates.map(async (ref) => {
+  // Effective layered documents can be virtual; their production revision, when present, is the immutable lineage root.
+  const effective = new Set(source.snapshots.map((artifact) => `${artifact.artifactId}@${artifact.revision}`));
+  const resolved = await Promise.all(candidates.map(async (ref) => {
+    if (!effective.has(`${ref.artifactId}@${ref.revision}`) || ref.artifactId.startsWith("recording/") || ref.artifactId.startsWith("transcript/")) return ref;
     const record = await rt.db.get<{ readonly digest: string }>(studioArtifactRevisionPath(address.accountId, address.productionId, ref.artifactId, ref.revision));
-    return record !== null ? { ...ref, digest: record.digest }
-      : ref.artifactId.startsWith("recording/") || ref.artifactId.startsWith("transcript/") ? ref : null;
+    return record === null ? null : { artifactId: ref.artifactId, revision: ref.revision, digest: record.digest };
   }));
-  const consent: StudioAgentConsentFence = { snapshot: consentSnapshot, scope: {
-    refs: [...refs.filter((ref): ref is ArtifactRef => ref !== null), ...reviewConsent.refs], digests: reviewConsent.digests,
-  } };
-  if (!(await rt.db.transaction((tx) => studioAudioReviewConsent(tx, address, new Date((rt.clock ?? Date.now)()).toISOString(), consent.snapshot, consent.scope))).covered) {
-    return { kind: "held", reason: "binding_unavailable", detail: STUDIO_AGENT_REVIEW_NOT_READY };
-  }
+  const refs = new Map<string, ArtifactRef>();
+  for (const ref of resolved) if (ref !== null) refs.set(`${ref.artifactId}@${ref.revision}:${ref.digest}`, { artifactId: ref.artifactId, revision: ref.revision, digest: ref.digest });
+  const consentScope: StudioAudioConsentScope = {
+    refs: [...refs.values()], digests: [...new Set([...itemLineages.flatMap((lineage) => lineage.digests), ...reviewConsent.digests])],
+  };
+  const consentFence = await prepareStudioConsentFence(rt, address, consentScope);
+  const consent: StudioAgentConsentFence = { snapshot: consentFence.medium === "audio" ? consentFence.snapshot : consentFence, scope: consentScope };
   if (studioDigest(currentFence) !== studioDigest(source.source)) throw new StateConflict("binding_moved");
+  try {
+    await rt.db.transaction((tx) => assertStudioConsentFence(tx, address, new Date((rt.clock ?? Date.now)()).toISOString(), consentFence));
+  } catch (error) {
+    if (error instanceof StudioConsentHeld) return { kind: "held", reason: "binding_unavailable", detail: STUDIO_RECORDING_WORK_HELD_DETAIL, consentScope, context, sourceFence: source.source };
+    throw error;
+  }
   return { kind: "ready", context, parts: [{ kind: "text", text }, ...mediaParts], evidence, items: reviewItems, sourceFence: source.source, consent };
 }
 

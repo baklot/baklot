@@ -1,14 +1,24 @@
 import { describe, expect, test } from "bun:test";
-import { readFileSync } from "node:fs";
+import { readFileSync, readdirSync } from "node:fs";
 import { dirname, join, posix } from "node:path";
 import { fileURLToPath } from "node:url";
 import ts from "typescript";
 import { importedProductionStateSchema, importedRecordSchema } from "../../../core/src/studio/imported-production.ts";
 import { studioLiveChangesSchema, studioLiveEventSchema, studioLiveWireEventSchema } from "../../../core/src/studio/live.ts";
+import { studioEditorialRenderSchema } from "../../../core/src/studio/editorial-render.ts";
+import { studioAgentTaskForMedium } from "../../../core/src/studio/agent-task.ts";
+import type { ArtifactType } from "../../../core/src/studio/common.ts";
 import { z } from "zod";
 import { STUDIO_AUDIO_STAGE_DOCUMENT_INPUTS, STUDIO_STAGE_DOCUMENT_INPUTS } from "../../src/hosted/studio/stages/modules.ts";
 import { STUDIO_AUDIO_COMPILED_CONTRACT_TYPES } from "../../src/hosted/studio/contract.ts";
 import { effectiveStageDefinition, loadStudioStageRegistry } from "../../src/hosted/studio/stage-registry.ts";
+import { STUDIO_DEPENDENCY_GRAPH, type StudioArtifactTypeNode } from "../../src/hosted/studio/dependency-graph.ts";
+import { parseStudioSelector } from "../../src/hosted/studio/graph.ts";
+import { studioContentLineage, STUDIO_RECORDING_LINEAGE, type StudioLineageSource } from "../../src/hosted/studio/audio/lineage.ts";
+import { loadStudioAgentTasks } from "../../src/hosted/studio/agent-instructions.ts";
+import { STUDIO_STAGE_MODULES } from "../../src/hosted/studio/stages/index.ts";
+import { STUDIO_AUDIO_STAGE_MODULES } from "../../src/hosted/studio/audio/stages/index.ts";
+import { STUDIO_AFTER_ACT_STEPS } from "../../src/hosted/studio/after-act.ts";
 
 /**
  * This is a review tripwire, not a proof that a consent decision dominates every response. It inventories the actual
@@ -390,7 +400,7 @@ const digestGuards: readonly Guard[] = [
   { file: MEDIA_STORE, scope: { fn: "createStudioMediaStore", member: "artifactStore", nestedMember: "get" }, call: "studioAudioDigestConsent" },
 ];
 const agentGuards: readonly Guard[] = [
-  guard(AGENT_WORK, "assertAgentWorkFenceInTransaction", "studioAudioReviewConsent"),
+  guard(AGENT_WORK, "assertAgentWorkFenceInTransaction", "assertStudioConsentFence"),
   { ...guard(AGENT_WORK, "recordAgentWorkSend", "assertAgentWorkFenceInTransaction"), insideCall: "transaction" },
   ...digestGuards,
 ];
@@ -402,10 +412,10 @@ const providerGuards: readonly Guard[] = [
 ];
 
 const reviews: Record<string, Review> = {};
-function reviewed(keys: readonly string[], why: string, guards?: readonly Guard[]): void {
+function reviewed(keys: readonly string[], why: string, guards?: readonly Guard[], target: Record<string, Review> = reviews): void {
   for (const key of keys) {
-    if (Object.hasOwn(reviews, key)) throw new Error(`duplicate consent review: ${key}`);
-    reviews[key] = { why, ...(guards ? { guards } : {}) };
+    if (Object.hasOwn(target, key)) throw new Error(`duplicate consent review: ${key}`);
+    target[key] = { why, ...(guards ? { guards } : {}) };
   }
 }
 

@@ -52,9 +52,9 @@ test("content lineage resolves a passage by its digest and a picture timeline na
   try {
     const { recording, cut } = await cutOf(w);
     expect(await studioContentLineage(w.db, w.address, "timeline", cut.timeline)).toEqual([recording]);
-    // A passage whose digest no take has resolves to nothing: the lineage never invents a take.
+    // A passage whose digest no take has is refused: the lineage never invents a take and never records a timeline without one.
     const other = { ...cut.timeline, items: cut.timeline.items.map((item) => item.kind === "passage" ? { ...item, digest: `sha256:${"1".repeat(64)}` } : item) };
-    expect(await studioContentLineage(w.db, w.address, "timeline", other)).toEqual([]);
+    await expect(studioContentLineage(w.db, w.address, "timeline", other)).rejects.toThrow("a passage names no recorded take");
     const picture = { schemaVersion: 1, fps: 30, items: [{ kind: "composite", shotId: "S1", digest: `sha256:${"2".repeat(64)}`, durationInFrames: 30 }], transitions: [] };
     let reads = 0;
     const counting = { get: <T>(path: string) => { reads++; return w.db.get<T>(path); } };

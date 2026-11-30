@@ -23,7 +23,8 @@ import { runStudioReviewMedia, studioPlayerMade, studioReviewMediaFor, studioVie
 import { readStageBinding, readStageCalls, readStageCallsHead, studioStageCallPath, studioStageCallsHeadPath, type StageId } from "../../src/hosted/studio/stage-calls.ts";
 import { loadStudioStageRegistry } from "../../src/hosted/studio/stage-registry.ts";
 import { readStudioStageCallView, readStudioStageView } from "../../src/hosted/studio/stage-view.ts";
-import { studioAudioCallConsentGuard } from "../../src/hosted/studio/audio/call-consent.ts";
+import { assertStudioConsentFence, prepareStudioDecisionConsent, STUDIO_RECORDING_HELD_LINE, StudioConsentHeld } from "../../src/hosted/studio/audio/consent-fence.ts";
+import { studioStageDecisionSubject } from "../../src/hosted/studio/stage-calls.ts";
 import { studioStageCall } from "../../src/hosted/studio/front-door.ts";
 import type { StudioRuntime } from "../../src/hosted/studio/contract.ts";
 import type { StateTransaction } from "../../src/hosted/production-state.ts";
@@ -237,14 +238,13 @@ test("audio Final checks plays the exact mixed program and holds it after consen
     expect(Object.values(view.made.player.timelines[0]!.media).map((media) => media.digest)).toEqual([finished.outputs!.proxies[0]!.digest]);
     // The player was read, then consent is withdrawn before the call commits: the acceptance is refused inside its own transaction.
     const shown = await readStudioStageCallView(rt, w.address, w.person, "qc", options);
-    // Every stage that accepts recording-derived material reads the same guard over the artifacts its own call binds.
-    const accepting = ["voice", "mix", "titles-captions", "qc"] as const;
-    const guards = await Promise.all(accepting.map(async (stageId) => {
+    // The Recording set and final program each carry their own take lineage.
+    const fences = await Promise.all((["voice", "qc"] as const).map(async (stageId) => {
       const { binding } = await readStageBinding(w.db, w.address, loadStudioStageRegistry().byId[stageId]);
-      const guard = await studioAudioCallConsentGuard(rt, w.address, stageId, binding);
-      if (guard === null) throw new Error(`${stageId} has no call consent guard: ${JSON.stringify(binding.artifacts.map((a) => a.artifactId))}`);
-      await guard(w.db);
-      return [stageId, guard] as const;
+      const subject = await studioStageDecisionSubject(rt, w.address, { stageId, binding });
+      const fence = await prepareStudioDecisionConsent(rt, w.address, subject);
+      await assertStudioConsentFence(w.db, w.address, new Date(AUDIO_CLOCK()).toISOString(), fence);
+      return fence;
     }));
     let armed = true;
     const racing: StudioRuntime = { ...rt, db: {
@@ -257,13 +257,13 @@ test("audio Final checks plays the exact mixed program and holds it after consen
       },
     } };
     await expect(studioStageCall(racing, w.address, { person: w.person, stageId: "qc", call: "accept", viewDigest: shown.viewDigest }, options))
-      .rejects.toMatchObject({ code: "not_ready" });
+      .rejects.toMatchObject({ code: "not_ready", line: STUDIO_RECORDING_HELD_LINE });
     expect(armed).toBe(false);
-    for (const [stageId, guard] of guards) await expect(guard(w.db), stageId).rejects.toMatchObject({ code: "not_ready" });
+    for (const fence of fences) await expect(assertStudioConsentFence(w.db, w.address, new Date(AUDIO_CLOCK()).toISOString(), fence)).rejects.toBeInstanceOf(StudioConsentHeld);
     expect(await readStageCalls(w.db, w.address, "qc")).toEqual([]);
     const held = await readStudioStageView(rt, w.address, w.person, "qc", options);
-    expect(held.status).toMatchObject({ stamp: "held", line: "Words withheld because consent is not on record." });
-    expect(held.made).toMatchObject({ kind: "document", blocks: [{ type: "read", text: "Words withheld because consent is not on record." }] });
+    expect(held.status).toMatchObject({ stamp: "held", line: STUDIO_RECORDING_HELD_LINE });
+    expect(held.made).toMatchObject({ kind: "document", blocks: [{ type: "read", text: STUDIO_RECORDING_HELD_LINE }] });
     expect(studioViewMediaDigests(held).size).toBe(0);
     const heldPlayer = await studioPlayerMade(rt, w.address, {
       stageId: "qc", title: "The final program", focus: "review", versions: [program.revision], madeBy: view.made.madeBy,
@@ -273,26 +273,25 @@ test("audio Final checks plays the exact mixed program and holds it after consen
   } finally { await w.close(); }
 }, 120_000);
 
-test("every audio stage call reads the same in-transaction consent guard: the Recording call names the takes in its recording set", async () => {
+test("the Recording decision follows the current recording set", async () => {
   const w = await audioRecordingFixture();
   try {
     await w.grant();
     await addStudioRecording(w.rt, w.address, w.input);
-    // This fixture is for stage-call reads; its shortened engine run is not evaluable.
     await w.db.transaction(async (tx) => tx.delete(studioHeadPath(w.address.accountId, w.address.productionId)));
     const { binding } = await readStageBinding(w.db, w.address, loadStudioStageRegistry().byId.voice);
-    const guard = await studioAudioCallConsentGuard(w.rt, w.address, "voice", binding);
-    if (guard === null) throw new Error("an audio production with a take has a call consent guard");
-    await guard(w.db);
+    const subject = await studioStageDecisionSubject(w.rt, w.address, { stageId: "voice", binding });
+    const fence = await prepareStudioDecisionConsent(w.rt, w.address, subject);
+    await assertStudioConsentFence(w.db, w.address, new Date(AUDIO_CLOCK()).toISOString(), fence);
     await w.withdraw();
-    await expect(guard(w.db)).rejects.toMatchObject({ code: "not_ready" });
-    await expect(studioAudioCallConsentGuard(w.rt, w.address, "voice", binding)).rejects.toMatchObject({ code: "not_ready" });
+    await expect(assertStudioConsentFence(w.db, w.address, new Date(AUDIO_CLOCK()).toISOString(), fence)).rejects.toBeInstanceOf(StudioConsentHeld);
   } finally { await w.close(); }
 });
 
-test("a picture production has no call consent guard", async () => {
+test("a picture decision fence performs no transaction reads", async () => {
   const w = await audioRecordingFixture({ picture: true });
   try {
-    expect(await studioAudioCallConsentGuard(w.rt, w.address, "voice", { artifacts: [] })).toBeNull();
+    const fence = await prepareStudioDecisionConsent(w.rt, w.address, { refs: [] });
+    await assertStudioConsentFence({ get: async () => { throw new Error("picture fence read state"); } }, w.address, new Date(AUDIO_CLOCK()).toISOString(), fence);
   } finally { await w.close(); }
 });

@@ -1,5 +1,6 @@
 import type { ArtifactRef, ArtifactType } from "../../../../../core/src/studio/common.ts";
 import type { StateTransaction } from "../../production-state.ts";
+import { StateValueIntegrityError } from "../../state-values.ts";
 import { studioArtifactIndexPath, type StudioArtifactIndex } from "../contract.ts";
 
 /**
@@ -64,11 +65,18 @@ export async function studioContentLineage(reader: Pick<StateTransaction, "get">
     const passages = timelinePassages(content);
     if (passages.length > 0) {
       const index = await reader.get<StudioArtifactIndex>(studioArtifactIndexPath(address.accountId, address.productionId, "recording"));
+      const resolved = new Set<number>();
       for (const [artifactId, entry] of Object.entries(index?.entries ?? {})) {
         if (!artifactId.startsWith("recording/") || entry === null || typeof entry !== "object") continue;
         const id = artifactId.split("/")[1];
-        if (passages.some((passage) => passage.passageId === id && passage.digest === entry.digest)) refs.push({ artifactId, revision: entry.revision, digest: entry.digest });
+        passages.forEach((passage, position) => {
+          if (passage.passageId !== id || passage.digest !== entry.digest) return;
+          resolved.add(position);
+          refs.push({ artifactId, revision: entry.revision, digest: entry.digest });
+        });
       }
+      // A passage that plays no recorded take cannot be held when that take's grant is withdrawn: the write is refused, never recorded without its lineage.
+      if (resolved.size !== passages.length) throw new StateValueIntegrityError("a passage names no recorded take");
     }
   }
   const unique = new Map<string, ArtifactRef>();

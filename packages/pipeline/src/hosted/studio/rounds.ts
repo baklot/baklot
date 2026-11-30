@@ -14,6 +14,8 @@ import { STUDIO_GATE_RELEASE } from "./release-data.ts";
 import { studioReviewMediaFor, studioViewingDigests, type StudioReviewMediaRead } from "./review-media.ts";
 import { HUMAN_CURRENCY_KEYS, loadStudioReviewState, prepareStudioDecision, readStudioReviewChallenge, recordStudioDecision, reviewTargetsOf, StudioDecisionRefused, studioCurrentVersion, studioEligibility, type PreparedStudioDecision, type StudioDecisionWritePreparation, type StudioReviewState, type StudioReviewVersionRecord, type StudioVectorItem } from "./review.ts";
 import { assertStageNotesCanAccept, loadStageBindingSource, noteStates, readStageCalls, readStageCallsHead, readStageNoteSends, readStageNotes, readStageNotesHead, readStageSourceFence, StudioStageCallRefused, type StageId, type StudioDecisionCall, type StudioNoteState, type StudioStageCallsHead, type StudioStageNotesHead, type StudioStageSourceFence } from "./stage-calls.ts";
+import { studioDecisionConsentError, studioDecisionReviewSource } from "./stage-calls.ts";
+import { assertStudioConsentFence, prepareStudioDecisionConsent, type StudioConsentFence } from "./audio/consent-fence.ts";
 import { STUDIO_DEPENDENCY_GRAPH } from "./dependency-graph.ts";
 import { loadStudioStageRegistry } from "./stage-registry.ts";
 import { studioVisibleStages } from "./scope.ts";
@@ -264,6 +266,7 @@ interface RoundSnapshot {
   readonly stageId: StageId;
   readonly media: RoundMediaSnapshot;
   readonly standing: StudioRoundStanding;
+  readonly consent: StudioConsentFence;
 }
 
 async function assertRoundFence(tx: StateTransaction, address: StudioAddress, source: StudioStageSourceFence, media: RoundMediaSnapshot): Promise<void> {
@@ -275,7 +278,11 @@ async function assertRoundFence(tx: StateTransaction, address: StudioAddress, so
   }
 }
 
-async function assertRoundSnapshot(tx: StateTransaction, address: StudioAddress, snapshot: RoundSnapshot): Promise<void> {
+async function assertRoundSnapshot(tx: StateTransaction, address: StudioAddress, snapshot: RoundSnapshot, approve = false, clock: () => number = Date.now): Promise<void> {
+  if (approve) {
+    try { await assertStudioConsentFence(tx, address, new Date(clock()).toISOString(), snapshot.consent); }
+    catch (error) { studioDecisionConsentError(error); }
+  }
   await assertStudioAccessCurrent(tx, snapshot.access);
   await assertRoundFence(tx, address, snapshot.source, snapshot.media);
   const [notes, calls] = await Promise.all([readStageNotesHead(tx, address, snapshot.stageId), readStageCallsHead(tx, address, snapshot.stageId)]);
@@ -338,7 +345,13 @@ async function roundSnapshot(rt: StudioRuntime, address: StudioAddress, person: 
     shownDocuments: !versionCurrent && round.opensAtCall ? studioShownDocuments(round.humanStage, [...production.state.artifacts.values()]) : version?.workingDocumentsShown ?? [],
     currentItems: items, viewingDigests: version?.viewingDigests ?? [], mediaDigests, media,
     openNoteIds, current: currentCall, ownDecision, decided, ...(round.binds === undefined ? {} : { binds: round.binds }) });
-  const snapshot: RoundSnapshot = { access, eligible, notes, items, source: loaded.source, noteHead, callHead, stageId: round.stageId, media,
+  const target = studioRoundMediaTarget(round, production.state.medium ?? "picture");
+  const artifact = target === null ? undefined : production.state.artifacts.get(target.artifactId);
+  const refs = artifact ? [{ artifactId: artifact.artifactId, revision: artifact.revision, digest: artifact.digest }] : [];
+  const reviewSource = production.state.medium === "audio" && media.target && media.read
+    ? await studioDecisionReviewSource(rt, address, media.target.stageId, media.target.version, media.read.record.id) : null;
+  const consent = await prepareStudioDecisionConsent(rt, address, { refs, reviewSource });
+  const snapshot: RoundSnapshot = { access, eligible, notes, items, source: loaded.source, noteHead, callHead, stageId: round.stageId, media, consent,
     standing: { live, frozen: record === null ? null : rosterOf(record.version.eligibleReviewersByRole), current: roundCurrentOf(review, round), versionCurrent },
     fence: studioDigest({ artifacts: loaded.source.artifacts, noteHead, callHead, policyVersion: production.state.policy.version, media }),
     view: { ready: why === null, why, viewDigest: digest, current: currentCall, version: versionCurrent ? version : null, decided, invite } };
@@ -470,7 +483,7 @@ export async function prepareStudioRoundCall(rt: StudioRuntime, address: StudioA
     const guardedOpening: StateDatabase = {
       get: rt.db.get.bind(rt.db), listActions: rt.db.listActions.bind(rt.db),
       transaction: (body) => rt.db.transaction(async (tx) => {
-        await assertRoundSnapshot(tx, address, snapshot);
+        await assertRoundSnapshot(tx, address, snapshot, input.call === "accept", rt.clock);
         return body(tx);
       }),
     };
@@ -484,7 +497,7 @@ export async function prepareStudioRoundCall(rt: StudioRuntime, address: StudioA
   const guarded: StateDatabase = {
     get: rt.db.get.bind(rt.db), listActions: rt.db.listActions.bind(rt.db),
     transaction: (body) => rt.db.transaction(async (tx) => {
-      await assertRoundSnapshot(tx, address, snapshot);
+      await assertRoundSnapshot(tx, address, snapshot, input.call === "accept", rt.clock);
       decisionParts(snapshot, input.call, input.outcome);
       return body(tx);
     }),
@@ -519,10 +532,10 @@ export async function recordStudioRoundCall(rt: StudioRuntime, address: StudioAd
   const guarded: StateDatabase = {
     get: rt.db.get.bind(rt.db), listActions: rt.db.listActions.bind(rt.db),
     transaction: (body) => rt.db.transaction(async (tx) => {
+      await assertRoundSnapshot(tx, address, snapshot, call === "accept", rt.clock);
       if (await tx.get(studioReviewConsumedPath(address.accountId, address.productionId, input.challengeId)) !== null) {
         throw new StudioDecisionRefused("challenge_consumed", "the challenge was already consumed");
       }
-      await assertRoundSnapshot(tx, address, snapshot);
       return body(tx);
     }),
   };

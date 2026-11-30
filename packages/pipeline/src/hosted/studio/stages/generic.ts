@@ -8,6 +8,7 @@ import { readStudioArtifact } from "../artifact-store.ts";
 import { loadStudioStageRegistry } from "../stage-registry.ts";
 import type { Json } from "../../production-state.ts";
 import type { StudioAgentWorkRecord } from "../agent-ports.ts";
+import type { StudioAudioConsentScope } from "../audio/consent.ts";
 import type { StudioArtifactRead } from "../artifact-store.ts";
 import type { StudioBindingState, StudioPerson, StudioRuntime } from "../contract.ts";
 import type { StudioAddress } from "../controller-core.ts";
@@ -56,7 +57,7 @@ export interface StudioStageModule {
   readonly starts?: (ctx: StudioStageContext, call: "accept" | "send_back" | "choose", choice: string | null) => Promise<readonly StudioStartsItem[]>;
   /** This maker consumes its accepted media as references plus its own measured-facts context, never as a claimed read. */
   readonly makesFromMediaFacts?: true;
-  readonly agentContext?: (rt: StudioRuntime, address: StudioAddress, work: StudioAgentWorkRecord) => Promise<{ readonly kind: string; readonly value: Json } | null>;
+  readonly agentContext?: (rt: StudioRuntime, address: StudioAddress, work: StudioAgentWorkRecord) => Promise<{ readonly kind: string; readonly value: Json; readonly lineage: StudioAudioConsentScope } | null>;
   readonly checkCandidate?: (rt: StudioRuntime, address: StudioAddress, input: {
     readonly work: StudioAgentWorkRecord;
     readonly base: readonly { readonly artifactId: string; readonly revision: number; readonly digest: string; readonly content: Json }[];

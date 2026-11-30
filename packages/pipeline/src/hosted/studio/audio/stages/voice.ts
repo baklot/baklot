@@ -108,12 +108,36 @@ export const stage: StudioStageModule = {
       const words = hold !== null && !hold.covered ? "Words withheld." : transcript ? "Written down"
         : currentJob?.state === "held" && currentJob.reason === "speech_unavailable" ? "The speech tool is unavailable. The words cannot be written down yet."
           : currentJob?.state === "held" ? "The words could not be written down." : "Writing down the words.";
+      let withdrawnSpeaker: string | null = null;
+      if (hold !== null && !hold.covered && hold.reason === "rights_withdrawn" && hold.withdrawnAt !== null) {
+        for (const speaker of speakers) {
+          if (speaker.role !== "known_person") continue;
+          let use = rights.find((entry) => entry.kind === "consent" && entry.subject === speaker.personId
+            && entry.useId === `consent-${recording.id}-${ordinal}-${speaker.id}` && entry.scope === "cue" && entry.scopeId === recording.id);
+          const seen = new Set<string>();
+          while (use !== undefined && !seen.has(use.useId)) {
+            seen.add(use.useId);
+            const replacements = rights.filter((entry) => entry.replaces === use!.useId);
+            if (replacements.length === 0) break;
+            use = replacements.length === 1 ? replacements[0] : undefined;
+          }
+          const grant = use === undefined ? undefined : rights.find((entry) => entry.useId === use!.cites
+            && entry.kind === "consent" && entry.subject === speaker.personId && entry.cites === null);
+          if (grant?.status === "withdrawn" && grant.withdrawnAt === hold.withdrawnAt) {
+            withdrawnSpeaker = speaker.name;
+            break;
+          }
+        }
+      }
+      const uploadLine = hold !== null && !hold.covered && hold.reason === "rights_withdrawn" && hold.withdrawnAt !== null
+        ? `${ctx.person.accountId === ctx.address.accountId && withdrawnSpeaker !== null ? `${withdrawnSpeaker}'s` : "A guest's"} consent was withdrawn on ${dayMonthOf(hold.withdrawnAt)}. Add their consent again, then add the new recording here.`
+        : artifact === null ? "Waiting for the file." : `Version ${ordinal}, added ${dayMonthOf(artifact.revision.createdAt)}.`;
       return {
         held: hold !== null && !hold.covered,
         row: [recording.id, speakers.map((speaker) => speaker.name).join(", "), file === null ? "Not recorded" : media?.durationSeconds == null ? "Not measured" : timeOf(media.durationSeconds), consent, words],
         upload: {
           id: recording.id, label: `${recording.id}: ${speakers.map((speaker) => speaker.name).join(", ")}`,
-          line: artifact === null ? "Waiting for the file." : `Version ${ordinal}, added ${dayMonthOf(artifact.revision.createdAt)}.`,
+          line: uploadLine,
           action: ctx.person.accountId === ctx.address.accountId ? file === null ? "add" as const : "replace" as const : null,
           path: `/api/studio/productions/${encodeURIComponent(ctx.address.productionId)}/recordings/${encodeURIComponent(recording.id)}/files/sha256/`,
           accept: STUDIO_RECORDING_MEDIA_TYPES,

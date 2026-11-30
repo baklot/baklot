@@ -535,9 +535,106 @@ async function runAudio(stack: LaneStack): Promise<readonly string[]> {
     lines.push("Listening review accepted for the owner; Recording accepted over HTTP");
     const agent = await connectProofAgent({ origin: stack.local.origin, consent: consentInBrowser(page), fetch: loopbackFetch(stack.local.port) });
     const client = await openProofMcp(agent);
-    const produceThroughLock = async (round: 1 | 2, tones: Record<string, number>): Promise<void> => {
+    type LibraryRow = { artifactId: string; held: string | null; media: { url: string } | null };
+    const rows = async () => {
+      const library = await page.evaluate(async (target) => {
+        const response = await fetch(target, { credentials: "same-origin" });
+        return { status: response.status, body: await response.json() as { items?: LibraryRow[] } };
+      }, `${root}/library`);
+      requireThat(library.status === 200 && library.body.items, `library read refused: ${library.status}`);
+      return library.body.items;
+    };
+    // The Recording page is held after a withdrawal and offers no file input; the same upload route takes a replacement over HTTP.
+    const putOver = (recordingId: string, file: { readonly bytes: Uint8Array; readonly hex: string }) => page.evaluate(async ({ target, data }) => {
+      const session = await (await fetch("/auth/session")).json() as { csrfToken: string };
+      const bytes = Uint8Array.from(atob(data), (c) => c.charCodeAt(0));
+      const response = await fetch(target, { method: "PUT", credentials: "same-origin", headers: { "content-type": "audio/wav", "x-csrf-token": session.csrfToken }, body: bytes });
+      return { status: response.status, body: await response.json() as { error?: string; line?: string } };
+    }, { target: `${root}/recordings/${recordingId}/files/sha256/${file.hex}`, data: Buffer.from(file.bytes).toString("base64") });
+    let currentGrant = grantId;
+    let generation = 1;
+    const withdrawCurrent = async (): Promise<void> => {
+      const withdraw = `/api/studio/projects/${encodeURIComponent(place.projectId)}/shared/rights/${encodeURIComponent(currentGrant)}/withdraw`;
+      const preparedWithdrawal = await post(page, `${withdraw}/options`, {});
+      const step = preparedWithdrawal.body as { challengeId?: unknown; webAuthnChallenge?: unknown };
+      requireThat(preparedWithdrawal.status === 200 && typeof step.challengeId === "string" && typeof step.webAuthnChallenge === "string", `consent withdrawal could not prepare: ${JSON.stringify(preparedWithdrawal)}`);
+      const withdrawn = await post(page, withdraw, { challengeId: step.challengeId, response: await assertPasskey(page, step.webAuthnChallenge) });
+      requireThat(withdrawn.status === 200, `consent withdrawal refused: ${JSON.stringify(withdrawn)}`);
+    };
+    /** Fresh consent, a replacement for each recording citing it, and the Recording call accepted again. The earlier takes stay held. Returns the new tones. */
+    const replaceTakes = async (): Promise<Record<string, number>> => {
+      generation++;
+      const stale = await putOver("R01", await proofWav(6, 200 + generation));
+      requireThat(stale.status === 409 && stale.body.error === "consent_withdrawn", `a take with only the withdrawn consent on record was not refused as withdrawn: ${JSON.stringify(stale)}`);
+      const freshPrepared = await post(page, `${root}/consent/options`, { kind: "consent", projectId: place.projectId, subject: GUEST_ID, evidence: `Ana Ruiz gave fresh recorded consent, number ${generation}.`, commercialUse: "allowed" });
+      const freshStep = freshPrepared.body as { challengeId?: unknown; webAuthnChallenge?: unknown };
+      requireThat(freshPrepared.status === 200 && typeof freshStep.challengeId === "string" && typeof freshStep.webAuthnChallenge === "string", `fresh consent options refused: ${JSON.stringify(freshPrepared)}`);
+      const freshConsent = await post(page, `${root}/consent`, { challengeId: freshStep.challengeId, response: await assertPasskey(page, freshStep.webAuthnChallenge) });
+      const freshGrantId = (freshConsent.body as { grant?: { useId?: unknown } }).grant?.useId;
+      requireThat(freshConsent.status === 200 && typeof freshGrantId === "string" && freshGrantId !== currentGrant, `fresh consent refused: ${JSON.stringify(freshConsent)}`);
+      const tones = { R01: 300 + generation * 25, R02: 600 + generation * 25 };
+      const wavs = { R01: await proofWav(6, tones.R01), R02: await proofWav(6, tones.R02) };
+      for (const id of ["R01", "R02"] as const) {
+        const taken = await putOver(id, wavs[id]);
+        requireThat(taken.status === 200, `replacement ${id} citing the fresh grant was refused: ${JSON.stringify(taken)}`);
+      }
+      const uses = await ledgerRights(db, address);
+      requireThat(["R01", "R02"].every((id) => uses.some((use) => use.kind === "consent" && use.scopeId === id && use.cites === freshGrantId)), "the replacement takes do not cite the fresh grant");
+      const afterReplacement = await rows();
+      for (let earlier = 1; earlier < generation; earlier++) {
+        for (const id of [`recording/R01/${earlier}`, `recording/R02/${earlier}`]) {
+          requireThat(afterReplacement.find((item) => item.artifactId === id)?.held === "rights_withdrawn", `${id} is not still held after the fresh grant`);
+        }
+      }
+      for (const id of [`recording/R01/${generation}`, `recording/R02/${generation}`]) {
+        const row = afterReplacement.find((item) => item.artifactId === id);
+        requireThat(row !== undefined && row.held === null && row.media !== null, `${id} is not served after it cited the fresh grant: ${JSON.stringify(row)}`);
+      }
+      lines.push(`fresh consent recorded over HTTP (passkey); replacement takes R01 and R02 (version ${generation}) cite it and are served; every earlier take stays held`);
+      let spoken = await readStudioTranscripts(db, address);
+      const written = () => (["R01", "R02"] as const).every((id) => spoken.some((item) => item.recordingId === id && "text" in item && item.recording.digest === `sha256:${wavs[id].hex}`));
+      for (let i = 0; i < 100 && !written(); i++) {
+        await nudgeStudioWork(work, address, { budgetMs: 60_000 });
+        await Bun.sleep(100);
+        spoken = await readStudioTranscripts(db, address);
+      }
+      requireThat(written(), "the replacement takes have no transcripts");
+      let technicalAgain: string | undefined;
+      for (let i = 0; i < 200 && technicalAgain !== "passed"; i++) {
+        await nudgeStudioWork(work, address, { budgetMs: 60_000 });
+        const produced = await readStudioProductionView(db, address, STUDIO_GATE_RELEASE);
+        technicalAgain = produced.evaluation?.graph.stations.flatMap((station) => station.units).find((unit) => unit.id === "audio")?.gates.find((gate) => gate.id === "technical")?.status;
+        if (technicalAgain !== "passed") await Bun.sleep(250);
+      }
+      requireThat(technicalAgain === "passed", `the audio unit's technical gate did not pass on the replacement takes: ${technicalAgain}`);
+      // The Recording page asks for the review copy of the current set when it opens, as it did for the first takes.
+      await page.goto(`${stack.local.origin}/studio/${encodeURIComponent(productionId)}/voice`, { waitUntil: "load" });
+      await page.waitForSelector('main[data-screen="voice"][data-ready="true"]');
+      let voiceReady = false;
+      for (let i = 0; i < 360 && !voiceReady; i++) {
+        const view = await stageJson<StudioStageView>(page, `${root}/stages/voice`);
+        voiceReady = view.call.kind === "decide" && view.call.accept.enabled;
+        if (!voiceReady) {
+          if (i % 40 === 39) {
+            if (view.made.kind === "player" && view.made.player.state !== "ready") await post(page, `${root}/stages/voice/review-media`, { viewDigest: view.viewDigest });
+          }
+          if (i % 5 === 0) await nudgeStudioWork(work, address, { budgetMs: 60_000 });
+          await Bun.sleep(500);
+        }
+      }
+      requireThat(voiceReady, `Recording did not open for the replacement takes: ${JSON.stringify((await stageJson<StudioStageView>(page, `${root}/stages/voice`)).call).slice(0, 400)}`);
+      const replacedCall = await decide(page, root, "voice");
+      requireThat(replacedCall.ok, `Recording could not be accepted for the replacement takes: ${replacedCall.detail}`);
+      const staleCut = await stageJson<StudioStageView>(page, `${root}/stages/cut`);
+      requireThat(staleCut.status.stamp !== "passed", `the old First cut still reads Accepted after its takes were replaced: ${JSON.stringify(staleCut.status)}`);
+      currentGrant = freshGrantId;
+      return tones;
+    };
+    let loudnessChosen = false;
+    /** One pass from First cut to the produce lock. With a leg, the consent is withdrawn at that point instead and the pass stops there. */
+    const produceThroughLock = async (leg: "cut" | "lock" | null, tones: Record<string, number>): Promise<"locked" | "interrupted"> => {
       // The edit, the mix, the chapters and the lock, from the recordings now in the set. Run again after a take is replaced.
-      const note = (line: string) => lines.push(round === 1 ? line : `replacement round: ${line}`);
+      const note = (line: string) => lines.push(generation === 1 ? line : `replacement round ${generation}: ${line}`);
       await page.goto(`${stack.local.origin}/studio/${encodeURIComponent(productionId)}/cut`, { waitUntil: "load" });
       await page.waitForSelector('main[data-screen="cut"][data-ready="true"]');
       await withArtifactScope({ untilMs: Date.now() + 120_000 }, () => advanceEditorial(rt, address));
@@ -549,6 +646,22 @@ async function runAudio(stack: LaneStack): Promise<readonly string[]> {
       const candidate = await waitStage(page, root, "cut", (view) => view.candidate != null && view.call.kind === "decide" && view.call.accept.enabled);
       requireThat(candidate.made.kind === "player", `the first cut has no player: ${candidate.made.kind}`);
       note("First cut: the editor's suggested sound-only cut accepted as a candidate, rendered to a WAV program with a review copy");
+      if (leg === "cut") {
+        // Leg 1: the consent is withdrawn after the cut is made and before it is accepted. The acceptance is refused and nothing is recorded.
+        const editBefore = (await readStudioArtifact(db, { ...address, artifactId: "edit-decision" }))?.revision.revision ?? null;
+        await withdrawCurrent();
+        const view = await stageJson<StudioStageView>(page, `${root}/stages/cut`);
+        const named = view.candidate == null ? {} : { candidate: { candidateId: view.candidate.candidateId, viewDigest: view.candidate.viewDigest } };
+        const attempt = view.call.kind === "decide" && view.call.accept.enabled
+          ? await post(page, `${root}/stages/cut/calls`, { viewDigest: view.viewDigest, ...(view.call.startsDigest === undefined ? {} : { startsDigest: view.call.startsDigest }), call: "accept", ...named }) : null;
+        requireThat(attempt === null || attempt.status === 409, `accepting the cut after the withdrawal was not refused: ${JSON.stringify(attempt)}`);
+        const heldCut = await stageJson<StudioStageView>(page, `${root}/stages/cut`);
+        requireThat(heldCut.status.stamp !== "passed", `the cut reads Accepted after the withdrawal: ${JSON.stringify(heldCut.status)}`);
+        const editAfter = (await readStudioArtifact(db, { ...address, artifactId: "edit-decision" }))?.revision.revision ?? null;
+        requireThat(editAfter === editBefore, `an edit decision was written by the refused acceptance: ${editBefore} -> ${editAfter}`);
+        lines.push("leg 1: accepting the audio cut after the withdrawal was refused; nothing was recorded");
+        return "interrupted";
+      }
       const accepted = await decide(page, root, "cut");
       requireThat(accepted.ok, `First cut could not be accepted over HTTP: ${accepted.detail}`);
       const clickCall = async (id: string, passkey: boolean) => {
@@ -584,6 +697,21 @@ async function runAudio(stack: LaneStack): Promise<readonly string[]> {
         if (i % 4 === 0) await withArtifactScope({ untilMs: Date.now() + 120_000 }, () => advanceEditorial(rt, address));
         await Bun.sleep(250);
       }
+      if (leg === "lock") {
+        // Leg 3: the passkey challenge is prepared, the consent is withdrawn, and the signed decision is refused: the Edit lock is not recorded.
+        const view = await stageJson<StudioStageView>(page, `${root}/stages/cut-review`);
+        requireThat(view.call.kind === "decide" && view.call.accept.enabled && view.call.accept.passkey, `the Edit lock is not ready: ${JSON.stringify(view.call).slice(0, 300)}`);
+        const prepared = await post(page, `${root}/stages/cut-review/calls/prepare`, { viewDigest: view.viewDigest, ...(view.call.startsDigest === undefined ? {} : { startsDigest: view.call.startsDigest }), call: "accept" });
+        const challenge = prepared.body as { challengeId?: unknown; webAuthnChallenge?: unknown };
+        requireThat(prepared.status === 200 && typeof challenge.challengeId === "string" && typeof challenge.webAuthnChallenge === "string", `the Edit lock could not prepare: ${JSON.stringify(prepared)}`);
+        await withdrawCurrent();
+        const recorded = await post(page, `${root}/stages/cut-review/calls/record`, { challengeId: challenge.challengeId, response: await assertPasskey(page, challenge.webAuthnChallenge) });
+        requireThat(recorded.status === 409, `the Edit lock was not refused after the withdrawal: ${JSON.stringify(recorded)}`);
+        const heldLock = await stageJson<StudioStageView>(page, `${root}/stages/cut-review`);
+        requireThat(heldLock.status.stamp !== "passed", `the Edit lock reads accepted after the withdrawal: ${JSON.stringify(heldLock.status)}`);
+        lines.push("leg 3: the passkey Edit lock was refused after the withdrawal; nothing was recorded");
+        return "interrupted";
+      }
       await clickCall("cut-review", true);
       note("edit locked: Cut review accepted with a passkey");
       {
@@ -603,7 +731,8 @@ async function runAudio(stack: LaneStack): Promise<readonly string[]> {
       }
       await page.goto(`${stack.local.origin}/studio/${encodeURIComponent(productionId)}/mix`, { waitUntil: "load" });
       await page.waitForSelector('main[data-screen="mix"][data-ready="true"]');
-      if (round === 1) {
+      if (!loudnessChosen) {
+        loudnessChosen = true;
         await page.locator('fieldset input[type="radio"][value="apple-podcasts"]').check();
         const chosen = page.waitForResponse((item) => new URL(item.url()).pathname === `${root}/loudness` && item.request().method() === "POST", { timeout: 60_000 });
         await page.getByRole("button", { name: "Use this standard" }).click();
@@ -662,33 +791,23 @@ async function runAudio(stack: LaneStack): Promise<readonly string[]> {
       note(`program mix made over HTTP: program-mix revision ${programMix.revision.revision} (${programMix.revision.digest.slice(0, 19)}); Mix, Chapters & transcript and Final checks accepted`);
       requireThat(locked, "produce did not lock after Final checks was accepted");
       note("final lock: Final checks accepted, the assembly gate (loudness, audio cohesion, caption timing) passed on the program mix, and produce locked");
+      return "locked";
     };
-    await produceThroughLock(1, { R01: 440, R02: 523 });
+    requireThat(await produceThroughLock("cut", { R01: 440, R02: 523 }) === "interrupted", "leg 1 did not run");
+    let tones = await replaceTakes();
+    requireThat(await produceThroughLock("lock", tones) === "interrupted", "leg 3 did not run");
+    tones = await replaceTakes();
+    requireThat(await produceThroughLock(null, tones) === "locked", "the production did not lock");
     {
-      // The owner withdraws Ana Ruiz's consent in the shared library, over HTTP with a passkey, and every surface that carries R01 is held.
-      type LibraryRow = { artifactId: string; held: string | null; media: { url: string } | null };
-      const readLibrary = () => page.evaluate(async (target) => {
-        const response = await fetch(target, { credentials: "same-origin" });
-        return { status: response.status, body: await response.json() as { items?: LibraryRow[] } };
-      }, `${root}/library`);
-      const rows = async () => {
-        const library = await readLibrary();
-        requireThat(library.status === 200 && library.body.items, `library read refused: ${library.status}`);
-        return library.body.items;
-      };
+      // The owner withdraws Ana Ruiz's consent in the shared library, over HTTP with a passkey, and every surface that carries her takes is held.
       const program = (await rows()).find((item) => item.artifactId === "program-mix");
       requireThat(program !== undefined && program.held === null && program.media !== null, `program-mix is not served before the withdrawal: ${JSON.stringify(program)}`);
       const served = await page.evaluate(async (target) => (await fetch(target, { credentials: "same-origin" })).status, program.media!.url);
       requireThat(served === 200, `the program mix did not play before the withdrawal: ${served}`);
-      const withdraw = `/api/studio/projects/${encodeURIComponent(place.projectId)}/shared/rights/${encodeURIComponent(grantId)}/withdraw`;
-      const preparedWithdrawal = await post(page, `${withdraw}/options`, {});
-      const step = preparedWithdrawal.body as { challengeId?: unknown; webAuthnChallenge?: unknown };
-      requireThat(preparedWithdrawal.status === 200 && typeof step.challengeId === "string" && typeof step.webAuthnChallenge === "string", `consent withdrawal could not prepare: ${JSON.stringify(preparedWithdrawal)}`);
-      const withdrawn = await post(page, withdraw, { challengeId: step.challengeId, response: await assertPasskey(page, step.webAuthnChallenge) });
-      requireThat(withdrawn.status === 200, `consent withdrawal refused: ${JSON.stringify(withdrawn)}`);
+      await withdrawCurrent();
       const after = await rows();
       const heldProgram = after.find((item) => item.artifactId === "program-mix");
-      const heldTake = after.find((item) => item.artifactId === "recording/R01/1");
+      const heldTake = after.find((item) => item.artifactId === `recording/R01/${generation}`);
       requireThat(heldProgram?.held === "rights_withdrawn" && heldProgram.media === null, `program-mix is not held after the withdrawal: ${JSON.stringify(heldProgram)}`);
       requireThat(heldTake?.held === "rights_withdrawn" && heldTake.media === null, `recording R01 is not held after the withdrawal: ${JSON.stringify(heldTake)}`);
       const stillServed = await page.evaluate(async (target) => (await fetch(target, { credentials: "same-origin" })).status, program.media!.url);
@@ -697,85 +816,19 @@ async function runAudio(stack: LaneStack): Promise<readonly string[]> {
       requireThat(heldFinal.status.stamp === "held" && heldFinal.made.kind !== "player", `Final checks is not held after the withdrawal: ${heldFinal.status.stamp} ${heldFinal.made.kind}`);
       lines.push("consent withdrawn over HTTP (passkey): program-mix and recording R01 are held in the Library, their media returns 404, and Final checks no longer plays the program");
 
-      // Ana Ruiz gives fresh consent and the replacement takes go in. A withdrawn grant releases nothing: the old takes and the old program stay held,
-      // while a take that cites the fresh grant is taken in, edited, mixed and locked.
-      // The Recording page is held after the withdrawal and offers no file input; the same upload route takes the replacement over HTTP.
-      const putOver = (recordingId: string, file: { readonly bytes: Uint8Array; readonly hex: string }) => page.evaluate(async ({ target, data }) => {
-        const session = await (await fetch("/auth/session")).json() as { csrfToken: string };
-        const bytes = Uint8Array.from(atob(data), (c) => c.charCodeAt(0));
-        const response = await fetch(target, { method: "PUT", credentials: "same-origin", headers: { "content-type": "audio/wav", "x-csrf-token": session.csrfToken }, body: bytes });
-        return { status: response.status, body: await response.json() as { error?: string; line?: string } };
-      }, { target: `${root}/recordings/${recordingId}/files/sha256/${file.hex}`, data: Buffer.from(file.bytes).toString("base64") });
-      const stale = await putOver("R01", await proofWav(6, 330));
-      requireThat(stale.status === 409 && stale.body.error === "consent_withdrawn", `a take with only the withdrawn consent on record was not refused as withdrawn: ${JSON.stringify(stale)}`);
-      const freshPrepared = await post(page, `${root}/consent/options`, { kind: "consent", projectId: place.projectId, subject: GUEST_ID, evidence: "Ana Ruiz gave fresh recorded consent after withdrawing the first.", commercialUse: "allowed" });
-      const freshStep = freshPrepared.body as { challengeId?: unknown; webAuthnChallenge?: unknown };
-      requireThat(freshPrepared.status === 200 && typeof freshStep.challengeId === "string" && typeof freshStep.webAuthnChallenge === "string", `fresh consent options refused: ${JSON.stringify(freshPrepared)}`);
-      const freshConsent = await post(page, `${root}/consent`, { challengeId: freshStep.challengeId, response: await assertPasskey(page, freshStep.webAuthnChallenge) });
-      const freshGrantId = (freshConsent.body as { grant?: { useId?: unknown } }).grant?.useId;
-      requireThat(freshConsent.status === 200 && typeof freshGrantId === "string" && freshGrantId !== grantId, `fresh consent refused: ${JSON.stringify(freshConsent)}`);
-      const wavs = { R01: await proofWav(6, 330), R02: await proofWav(6, 600) };
-      for (const id of ["R01", "R02"] as const) {
-        const taken = await putOver(id, wavs[id]);
-        requireThat(taken.status === 200, `replacement ${id} citing the fresh grant was refused: ${JSON.stringify(taken)}`);
-      }
-      const replaced = await ledgerRights(db, address);
-      requireThat(["R01", "R02"].every((id) => replaced.some((use) => use.kind === "consent" && use.scopeId === id && use.cites === freshGrantId))
-        && ["R01", "R02"].every((id) => replaced.some((use) => use.kind === "consent" && use.scopeId === id && use.cites === grantId)), "the replacement takes do not cite the fresh grant while the first takes still cite the withdrawn one");
-      const afterReplacement = await rows();
-      for (const id of ["recording/R01/1", "recording/R02/1", "program-mix"]) {
-        requireThat(afterReplacement.find((item) => item.artifactId === id)?.held === "rights_withdrawn", `${id} is not still held after the fresh grant`);
-      }
-      for (const id of ["recording/R01/2", "recording/R02/2"]) {
-        const row = afterReplacement.find((item) => item.artifactId === id);
-        requireThat(row !== undefined && row.held === null && row.media !== null, `${id} is not served after it cited the fresh grant: ${JSON.stringify(row)}`);
-      }
-      lines.push("fresh consent recorded over HTTP (passkey); replacement takes R01 and R02 cite it and are served; the first takes and the first program stay held");
-      let spoken = await readStudioTranscripts(db, address);
-      for (let i = 0; i < 100 && !(["R01", "R02"] as const).every((id) => spoken.some((item) => item.recordingId === id && "text" in item && item.recording.digest === `sha256:${wavs[id].hex}`)); i++) {
-        await nudgeStudioWork(work, address, { budgetMs: 60_000 });
-        await Bun.sleep(100);
-        spoken = await readStudioTranscripts(db, address);
-      }
-      requireThat((["R01", "R02"] as const).every((id) => spoken.some((item) => item.recordingId === id && "text" in item && item.recording.digest === `sha256:${wavs[id].hex}`)), "the replacement takes have no transcripts");
-      // The audio unit's gates are made again for the new takes, as they were for the first ones; the listening copy follows from them.
-      let technicalAgain: string | undefined;
-      for (let i = 0; i < 200 && technicalAgain !== "passed"; i++) {
-        await nudgeStudioWork(work, address, { budgetMs: 60_000 });
-        const produced = await readStudioProductionView(db, address, STUDIO_GATE_RELEASE);
-        technicalAgain = produced.evaluation?.graph.stations.flatMap((station) => station.units).find((unit) => unit.id === "audio")?.gates.find((gate) => gate.id === "technical")?.status;
-        if (technicalAgain !== "passed") await Bun.sleep(250);
-      }
-      requireThat(technicalAgain === "passed", `the audio unit's technical gate did not pass on the replacement takes: ${technicalAgain}`);
-      lines.push("audio unit: both replacement takes measured by the audio technical gate, which passed");
-      // The Recording page asks for the review copy of the current set when it opens, as it did for the first takes.
-      await page.goto(`${stack.local.origin}/studio/${encodeURIComponent(productionId)}/voice`, { waitUntil: "load" });
-      await page.waitForSelector('main[data-screen="voice"][data-ready="true"]');
-      let voiceReady = false;
-      for (let i = 0; i < 360 && !voiceReady; i++) {
-        const view = await stageJson<StudioStageView>(page, `${root}/stages/voice`);
-        voiceReady = view.call.kind === "decide" && view.call.accept.enabled;
-        if (!voiceReady) { if (i % 5 === 0) await nudgeStudioWork(work, address, { budgetMs: 60_000 }); await Bun.sleep(500); }
-      }
-      if (!voiceReady) {
-        const setNow = await readStudioArtifact(db, { ...address, artifactId: "recording-set" });
-        const copies = await Promise.all([1, 2, 3, 4, 5, 6].map(async (v) => { const c = await studioReviewMediaFor(db, address, "voice", v); return `v${v}:${c === null ? "none" : c.state.state + (c.state.failure ? ":" + JSON.stringify(c.state.failure) : "")}`; }));
-        const index = await readAgentWorkIndex(db, address);
-        const view = await stageJson<StudioStageView>(page, `${root}/stages/voice`);
-        throw new Error(`Recording did not open for the replacement takes: set rev ${setNow?.revision.revision}; copies ${copies.join(" ")}; open work ${JSON.stringify(index.open.slice(0, 8))}; made=${JSON.stringify(view.made).slice(0, 1500)}; call=${JSON.stringify(view.call).slice(0, 400)}`);
-      }
-      const replacedCall = await decide(page, root, "voice");
-      requireThat(replacedCall.ok, `Recording could not be accepted for the replacement takes: ${replacedCall.detail}`);
-      const staleCut = await stageJson<StudioStageView>(page, `${root}/stages/cut`);
-      requireThat(staleCut.status.stamp !== "passed", `the old First cut still reads Accepted after its takes were replaced: ${JSON.stringify(staleCut.status)}`);
-      await produceThroughLock(2, { R01: 330, R02: 600 });
+      // Fresh consent and replacement takes: the production goes on to a new produce lock, and the older takes stay held and out of the new program.
+      const heldGeneration = generation;
+      tones = await replaceTakes();
+      requireThat(await produceThroughLock(null, tones) === "locked", "the production did not lock after the replacement");
       const finalState = await rows();
       const newProgram = finalState.find((item) => item.artifactId === "program-mix");
       requireThat(newProgram !== undefined && newProgram.held === null && newProgram.media !== null, `the new program mix is not served: ${JSON.stringify(newProgram)}`);
       const mixed = await readStudioArtifact(db, { ...address, artifactId: "program-mix" });
       const inputIds = (mixed?.revision.inputs ?? []).map((input) => input.artifactId);
-      requireThat(inputIds.includes("recording/R01/2") && inputIds.includes("recording/R02/2") && !inputIds.includes("recording/R01/1") && !inputIds.includes("recording/R02/1"),
-        `the new program is not made from the replacement takes alone: ${inputIds.join(", ")}`);
+      requireThat(inputIds.includes(`recording/R01/${generation}`) && inputIds.includes(`recording/R02/${generation}`)
+        && inputIds.every((id) => !/^recording\/R0[12]\/\d+$/.test(id) || id.endsWith(`/${generation}`)),
+      `the new program is not made from the replacement takes alone: ${inputIds.join(", ")}`);
+      requireThat(heldGeneration < generation && finalState.find((item) => item.artifactId === `recording/R01/${heldGeneration}`)?.held === "rights_withdrawn", "the withdrawn takes are not still held");
       lines.push("the new program mix is made from the replacement takes alone; the withdrawn takes are absent from it and still held");
     }
   }

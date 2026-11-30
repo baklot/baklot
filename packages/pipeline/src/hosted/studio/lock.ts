@@ -53,8 +53,7 @@ import {
  type StudioCommitted,
 } from "./controller-core.ts";
 import { readStageCalls, readStageCallsHead, readStageSourceFence, stageCallState, type StageId, type StudioStageBindingRead, type StudioStageCallsHead } from "./stage-calls.ts";
-import { captureStudioAudioConsent, studioAudioReviewConsent } from "./audio/consent.ts";
-import { lockedCutRecordings } from "./audio/cut-recordings.ts";
+import { assertStudioConsentFence, prepareStudioDecisionConsent, StudioConsentHeld } from "./audio/consent-fence.ts";
 
 /** A transition's result: the committed production and head, and the unit ids the transition resolved or reconciled. */
 export type StudioLockResult = StudioCommitted & { readonly units: readonly string[] };
@@ -279,12 +278,17 @@ export async function resolveStudioUnits(db: StateDatabase, address: StudioAddre
  */
 async function recordingConsentFence(db: StateDatabase, address: StudioAddress, view: LockableView, options: StudioGateLeaseOptions): Promise<((reader: Pick<StateTransaction, "get">) => Promise<void>) | null> {
  if (view.state.medium !== "audio") return null;
- const refs = lockedCutRecordings(view.state);
- const scope = { refs, digests: refs.map((ref) => ref.digest) };
- const snapshot = await captureStudioAudioConsent(db, address, scope);
+ const refs = ["edit-decision", studioFinalProgramArtifact(view.state.medium)].flatMap((id) => {
+  const artifact = view.state.artifacts.get(id);
+  return artifact ? [{ artifactId: artifact.artifactId, revision: artifact.revision, digest: artifact.digest }] : [];
+ });
+ const fence = await prepareStudioDecisionConsent({ db }, address, { refs });
  const check = async (reader: Pick<StateTransaction, "get">): Promise<void> => {
-  const held = await studioAudioReviewConsent(reader, address, iso(nowOf(options)), snapshot, scope);
-  if (!held.covered) throw new StudioControllerRefused("produce is not locked: a recording has no consent on record", [`recording consent is ${held.reason}`]);
+  try { await assertStudioConsentFence(reader, address, iso(nowOf(options)), fence); }
+  catch (error) {
+   if (error instanceof StudioConsentHeld) throw new StudioControllerRefused("produce is not locked: a recording has no consent on record", [`recording consent is ${error.reason}`]);
+   throw error;
+  }
  };
  await check(db);
  return check;

@@ -5,6 +5,8 @@ import { readAgentWork, readStageAgentState } from "../agent-records.ts";
 import { deliverStudioJournalAct } from "../act-journal.ts";
 import { prepareStudioActJournal, readStudioActJournal } from "../act-journal-store.ts";
 import { readStudioArtifact } from "../artifact-store.ts";
+import { assertStudioConsentFence, prepareStudioDecisionConsent } from "../audio/consent-fence.ts";
+import { studioDecisionConsentError } from "../stage-calls.ts";
 import { readStudioCallBudget, studioCallBudgetId } from "../call-budget.ts";
 import { studioDigest, type StudioRuntime } from "../contract.ts";
 import type { StudioAddress } from "../controller-core.ts";
@@ -56,7 +58,12 @@ export async function recordAcceptedEditorialCalls(rt: StudioRuntime, address: S
     const call = validateStageCall({ schemaVersion: 1, id: callId, productionId: address.productionId, stageId, call: "accept",
       binding: binding.binding, version: decision?.revision.revision ?? docs[0]!.revision.revision, noteIds: [], actor: author, createdAt: docs[0]!.revision.createdAt });
     if (!call.valid) throw new StateConflict("the accepted candidate cannot form a stage call");
+    const refs = [...docs.map((doc) => doc!.revision), ...(decision ? [decision.revision] : [])]
+      .map(({ artifactId, revision, digest }) => ({ artifactId, revision, digest }));
+    const consentFence = await prepareStudioDecisionConsent(rt, address, { refs });
     const token = await rt.db.transaction(async (tx) => {
+      try { await assertStudioConsentFence(tx, address, new Date((rt.clock ?? Date.now)()).toISOString(), consentFence); }
+      catch (error) { studioDecisionConsentError(error); }
       await assertStudioWorkActive(tx, address, expectedEpoch);
       const currentJournal = await readStudioActJournal(tx, address);
       if (currentJournal?.entries[entry.key]?.tokenId !== entry.tokenId) return null;
