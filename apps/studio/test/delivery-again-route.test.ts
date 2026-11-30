@@ -324,6 +324,66 @@ test("a newer failed record between the retry view and queue refuses view_change
   }
 }, 75_000);
 
+test("Make again refuses a replacement specification accepted after the view check", async () => {
+  const world = await seedDeliveryCut();
+  const deps = testDeps({ db: world.db, clock: { now: clock } });
+  const media = localStudioMediaRuntime(deps);
+  const launches: string[] = [];
+  let armed = false, changed = false;
+  const productionPath = hostedProductionPath(ADDRESS.accountId, ADDRESS.productionId);
+  const db = {
+    get: async <T>(path: string): Promise<T | null> => {
+      if (armed && path === productionPath && new Error().stack?.includes("advanceStudioDeliveryWork")) {
+        armed = false;
+        await reviseDeliveryMasterSpec(world, "16x9", (content) => {
+          if (content === null || typeof content !== "object" || Array.isArray(content)) throw new Error("invalid specification");
+          const loudness = content["loudness"];
+          if (loudness === null || typeof loudness !== "object" || Array.isArray(loudness)) throw new Error("invalid loudness");
+          return { ...content, loudness: { ...loudness, targetLufs: -19 } };
+        });
+        await acceptDeliveryFixtureStage(world, "master-spec");
+        changed = true;
+      }
+      return world.db.get<T>(path);
+    },
+    transaction: world.db.transaction.bind(world.db),
+    listActions: world.db.listActions.bind(world.db),
+  };
+  try {
+    for (const stage of ["picture", "mix", "titles-captions"] as const) await acceptDeliveryFixtureStage(world, stage);
+    await writeDeliveryFixturePrograms(world, { deps: { media } } as never);
+    await writeDeliveryFixtureSpecifications(world);
+    await acceptDeliveryFixtureStage(world, "master-spec");
+    const rt = { ...studioRuntimeOf(deps), db, release: world.release, media,
+      delivery: { tool: null, signer: null, jobs: { start: async ({ workId }: { workId: string }) => { launches.push(workId); return true; } } } };
+    const [id] = await advanceStudioDeliveryWork(rt, ADDRESS, { kind: "state", cause: "fixture" });
+    if (!id) throw new Error("fixture did not queue masters");
+    const failed = await runStudioDeliveryWork(rt, ADDRESS, id, { runner: "test", execute: {
+      masters: async () => { throw new StudioDeliveryFailure("store_failed", "failed master"); },
+      package: async () => { throw new Error("unexpected package"); },
+    } });
+    expect(failed.state).toBe("failed");
+    const owner = await signIn(deps, ACCOUNT);
+    await withServer(deps, [studioDeliveryRoutes(rt), stageRoutes(rt)], async (port) => {
+      const base = `/api/studio/productions/${ADDRESS.productionId}`;
+      const stage = await loopbackRequest(port, { method: "GET", path: `${base}/stages/master-spec?tz=UTC`, headers: { cookie: owner.cookie } });
+      expect(stage.status).toBe(200);
+      const view = JSON.parse(stage.body);
+      expect(view.delivery.again.workId).toBe(id);
+      armed = true;
+      const body = Buffer.from(JSON.stringify({ stageId: "master-spec", viewDigest: view.viewDigest, workId: id, tz: "UTC" }));
+      const response = await loopbackRequest(port, { method: "POST", path: `${base}/delivery/again`, body,
+        headers: { origin: ORIGIN, cookie: owner.cookie, "x-csrf-token": owner.csrf, "content-type": "application/json" } });
+      expect(changed).toBe(true);
+      expect([response.status, JSON.parse(response.body).error]).toEqual([409, "view_changed"]);
+      expect(await readLatestStudioDeliveryWork(world.db, ADDRESS, "masters")).toMatchObject({ workId: id, inputDigest: failed.inputDigest, state: "failed" });
+      expect(launches).toEqual([id]);
+    });
+  } finally {
+    await media.store.dispose?.();
+  }
+}, 75_000);
+
 async function retryableWorkFixture() {
   const db = new MemoryStateDatabase();
   const address = { accountId: "retry-account", productionId: "retry-production" };
