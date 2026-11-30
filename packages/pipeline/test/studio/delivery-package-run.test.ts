@@ -373,6 +373,13 @@ test("a replayed package act queues one record", async () => {
 test("a crashed package resumes after its manifest without making a new revision", async () => {
   await scoped(async () => {
     const { world, rt } = await packageWorld();
+    const created: { path: string; value: unknown }[] = [];
+    const transaction = world.db.transaction.bind(world.db);
+    world.db.transaction = <T>(body: (tx: StateTransaction) => Promise<T>) => {
+      const pending: typeof created = [];
+      return transaction((tx) => body({ ...tx, create: (path, value) => { pending.push({ path, value }); tx.create(path, value); } }))
+        .then((value) => { created.push(...pending); return value; });
+    };
     let now = clock();
     const store = rt.media!.store;
     let crash = true;
@@ -406,7 +413,8 @@ test("a crashed package resumes after its manifest without making a new revision
     expect(after?.revision).toEqual(before.revision);
     const media = await studioReviewMediaFor(world.db, ADDRESS, "package", before.revision.revision);
     expect(media).not.toBeNull();
-    expect((await world.db.listActions(hostedAccountKey(ADDRESS.accountId), ADDRESS.productionId)).filter(isPackageGate)).toHaveLength(1);
+    expect(created.filter(({ path }) => /\/reviewMedia\/rm_[a-f0-9]+$/.test(path))).toHaveLength(1);
+    expect(created.filter(({ path, value }) => path.includes("/actions/") && isPackageGate(value as Action))).toHaveLength(1);
   });
 }, 300_000);
 

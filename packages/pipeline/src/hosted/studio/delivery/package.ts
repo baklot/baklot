@@ -10,11 +10,11 @@ import { validateDeliverables } from "../../../../../core/src/studio/documents/d
 import { validateCurrentDeliveryManifest } from "../../../../../core/src/studio/documents/delivery-manifest.ts";
 import { validateCaptions } from "../../../../../core/src/studio/documents/captions.ts";
 import { validateBrief } from "../../../../../core/src/studio/documents/brief.ts";
-import { serializeOtio } from "../../../../../assembly/src/otio/convert.ts";
+import { deserializeOtio, serializeOtio } from "../../../../../assembly/src/otio/convert.ts";
 import { verifyTimelineArchive } from "../../../../../assembly/src/otio/archive.ts";
 import { createProgramTimelineArchive } from "../../../../../assembly/src/program/archive.ts";
 import { hostedActionPath, hostedProductionPath, ProductionRepository, StateConflict, type Action, type Json, type Production, type StateTransaction } from "../../production-state.ts";
-import { readStudioArtifact, writeStudioArtifact } from "../artifact-store.ts";
+import { readStudioArtifact, writeStudioArtifact, type StudioArtifactRead } from "../artifact-store.ts";
 import { loadHistory } from "../../state-history.ts";
 import { DELIVER_UNIT, studioArtifactPointerPath, studioDigest, studioProductionScope, type StudioArtifactSnapshot, type StudioBindingState, type StudioRuntime } from "../contract.ts";
 import { assertStudioArtifactDerivable, enqueueStudioGateAction, readStudioProductionView, StudioControllerRefused } from "../controller.ts";
@@ -42,11 +42,6 @@ import { readLatestStudioDeliveryWork, studioDeliveryFencedDatabase, StudioDeliv
 
 const ref = (a: StudioArtifactSnapshot): ArtifactRef => ({ artifactId: a.artifactId, revision: a.revision, digest: a.digest });
 const stages = ["cut", "continuity", "sound-edit", "cut-review", "picture", "mix", "titles-captions", "qc"] as const satisfies readonly CreativeStation[];
-/** The manifest without the name its handoff carries. */
-function withoutHandoffName(manifest: { readonly handoff: { readonly name: string } }): string {
-  const { name: _name, ...handoff } = manifest.handoff;
-  return studioDigest({ ...manifest, handoff });
-}
 /** The package gate's action id, derived as controller.ts derives it for this binding. Null when the gate is not admitted on this state. */
 function packageGateActionId(rt: StudioRuntime, address: StudioAddress, state: StudioBindingState): string | null {
   const release = rt.release ?? STUDIO_GATE_RELEASE;
@@ -90,6 +85,32 @@ async function packageInputs(rt: StudioRuntime, address: StudioAddress) {
   return { state, view, decision, outputs, digest };
 }
 
+/** A published manifest is reusable only for the exact inputs of this package. */
+function matchingManifest(input: { readonly state: StudioBindingState; readonly decision: StudioArtifactSnapshot; readonly outputs: MastersOutputs["masters"] }, current: StudioArtifactRead | null) {
+  if (!current) return null;
+  const snapshot = input.state.artifacts.get("delivery-manifest");
+  const parsed = validateCurrentDeliveryManifest(current.content);
+  if (!parsed.valid || !snapshot || snapshot.revision !== current.revision.revision || snapshot.digest !== current.revision.digest ||
+    !studioArtifactCurrency(graphStateOf(input.state), "delivery-manifest").current ||
+    parsed.value.editDecision.revision !== input.decision.revision || parsed.value.editDecision.digest !== input.decision.digest) return null;
+  const refs = [ref(input.decision), ...input.outputs.flatMap((item) => [item.master, item.specification])];
+  const recorded = current.revision.inputs ?? [];
+  if (recorded.length !== refs.length || refs.some((item) => !recorded.some((entry) =>
+    entry.artifactId === item.artifactId && entry.revision === item.revision && entry.digest === item.digest))) return null;
+  if (Object.keys(parsed.value.outputs).length !== input.outputs.length || !input.outputs.every((item) => {
+    const output = parsed.value.outputs[item.deliverableId];
+    if (!output || output.master.artifactId !== item.master.artifactId || output.master.digest !== item.master.digest ||
+      output.specification.artifactId !== item.specification.artifactId || output.specification.revision !== item.specification.revision ||
+      output.specification.digest !== item.specification.digest) return false;
+    const files = output.kind === "picture"
+      ? [{ kind: "captions", file: output.captions }]
+      : [{ kind: "transcript", file: output.transcript }, { kind: "chapters", file: output.chapters }];
+    return files.filter((entry) => entry.file !== null).length === item.files.length &&
+      item.files.every((file) => files.some((entry) => entry.kind === file.kind && entry.file?.digest === file.digest));
+  })) return null;
+  return parsed.value;
+}
+
 type PackageLockPorts = { readonly readLockView?: typeof readStudioProductionView };
 
 export async function studioPackageStart(rt: StudioRuntime, address: StudioAddress, ports: PackageLockPorts = {}): Promise<{ inputDigest: string } | null> {
@@ -97,18 +118,9 @@ export async function studioPackageStart(rt: StudioRuntime, address: StudioAddre
   if (!inputs) return null;
   const lockView = await (ports.readLockView ?? readStudioProductionView)(rt.db, address, rt.release ?? STUDIO_GATE_RELEASE);
   if (!await studioProduceLockCurrent(rt.db, address, lockView)) return null;
-  const current = validateCurrentDeliveryManifest(inputs.state.artifacts.get("delivery-manifest")?.content);
-  if (current.valid && studioArtifactCurrency(graphStateOf(inputs.state), "delivery-manifest").current &&
-    current.value.editDecision.revision === inputs.decision.revision && current.value.editDecision.digest === inputs.decision.digest &&
-    Object.keys(current.value.outputs).length === inputs.outputs.length && inputs.outputs.every((item) => {
-      const output = current.value.outputs[item.deliverableId];
-      if (!output || output.master.digest !== item.master.digest || output.specification.digest !== item.specification.digest || output.specification.revision !== item.specification.revision) return false;
-      const files = output.kind === "picture" ? [output.captions] : [output.transcript, output.chapters];
-      return files.filter((file) => file !== null).length === item.files.length &&
-        item.files.every((file) => files.some((entry) => entry?.digest === file.digest));
-    })) {
-    const manifest = inputs.state.artifacts.get("delivery-manifest")!;
-    const media = await studioReviewMediaFor(rt.db, address, "package", manifest.revision);
+  const manifest = inputs.state.artifacts.has("delivery-manifest") ? await readStudioArtifact(rt.db, { ...address, artifactId: "delivery-manifest" }) : null;
+  if (manifest && matchingManifest(inputs, manifest)) {
+    const media = await studioReviewMediaFor(rt.db, address, "package", manifest.revision.revision);
     const gateId = packageGateActionId(rt, address, inputs.state);
     const action = gateId === null ? null : await rt.db.get<Action>(hostedActionPath(address.accountId, gateId));
     const previous = await readLatestStudioDeliveryWork(rt.db, address, "package");
@@ -131,14 +143,9 @@ export async function runStudioPackageWork(rt: StudioRuntime, address: StudioAdd
   const locked = [...history].reverse().find((entry) => entry.kind === "studio.lock" && entry.payload !== null && typeof entry.payload === "object" && !Array.isArray(entry.payload) && entry.payload.station === "produce");
   const lockRevision = locked?.productionRevisionAfter ?? null;
   if (!rt.media) throw new StudioDeliveryFailure("store_failed", "the media store is unavailable");
-  const brief = validateBrief(input.state.artifacts.get("brief")?.content);
-  const captions = validateCaptions(input.state.artifacts.get("captions")?.content);
-  const model = await cutModelOfVersion(rt.db, address, input.decision.revision);
-  if (!brief.valid || !captions.valid || !model) throw new StudioDeliveryFailure("handoff_invalid", "the locked cut documents are unavailable");
-  const chosen = [...input.outputs].sort((a, b) => Number(a.facts.videoCodec === null) - Number(b.facts.videoCodec === null) || (a.deliverableId < b.deliverableId ? -1 : a.deliverableId > b.deliverableId ? 1 : 0))[0]!;
-  const masterMedia = await rt.media.store.stat(address, chosen.master.digest);
-  if (!masterMedia || masterMedia.bytes !== chosen.master.bytes) throw new StudioDeliveryFailure("store_failed", "the master is unavailable");
   const refs = [ref(input.decision), ...input.outputs.flatMap((item) => [item.master, item.specification])];
+  const current = await readStudioArtifact(rt.db, { ...address, artifactId: "delivery-manifest" });
+  const published = matchingManifest(input, current);
   const guard = async (tx: Parameters<StudioDeliveryLease["assertHeld"]>[0]) => {
     await lease.assertHeld(tx);
     const production = await tx!.get<Production>(hostedProductionPath(address.accountId, address.productionId));
@@ -147,9 +154,45 @@ export async function runStudioPackageWork(rt: StudioRuntime, address: StudioAdd
       const pointer = await tx!.get<{ revision: number; digest: string }>(studioArtifactPointerPath(address.accountId, address.productionId, item.artifactId));
       if (!pointer || pointer.revision !== item.revision || pointer.digest !== item.digest) throw new StudioDeliverySuperseded();
     }
+    if (published && current) {
+      const pointer = await tx!.get<{ revision: number; digest: string }>(studioArtifactPointerPath(address.accountId, address.productionId, "delivery-manifest"));
+      if (!pointer || pointer.revision !== current.revision.revision || pointer.digest !== current.revision.digest) throw new StudioDeliverySuperseded();
+    }
   };
   const owner = { ...address, unitId: "deliver", operation: record.workId };
   const store = rt.media.store.artifactStore(owner, guard, { files: "publish" });
+  let revision = current?.revision;
+  let handoff: PackageOutputs["handoff"];
+  let dir: string | null = null;
+  try {
+    if (published && current) {
+      const [archive, content] = await Promise.all([
+        store.get(published.handoff.digest as ArtifactDigest), store.get(published.handoff.contentDigest as ArtifactDigest),
+      ]);
+      if (!archive || archive.bytes !== published.handoff.byteCount || !content) throw new StudioDeliveryFailure("store_failed", "the published handoff is unavailable");
+      const verified = await (ports.verifyArchive ?? verifyTimelineArchive)(archive.path);
+      if (!verified.valid || verified.archiveDigest !== published.handoff.digest || verified.contentDigest !== published.handoff.contentDigest || verified.mediaCount !== 1) {
+        throw new StudioDeliveryFailure("handoff_invalid", verified.errors.join("; ") || "the published handoff is invalid");
+      }
+      const text = await readFile(content.path, "utf8");
+      if (`sha256:${createHash("sha256").update(text).digest("hex")}` !== published.handoff.contentDigest) throw new StudioDeliveryFailure("handoff_invalid", "the published timeline digest differs");
+      let timeline;
+      try { timeline = deserializeOtio(text); }
+      catch { throw new StudioDeliveryFailure("handoff_invalid", "the published timeline is invalid"); }
+      if (!timeline.tracks || !Array.isArray(timeline.tracks.children) || timeline.tracks.children.some((track) => track.OTIO_SCHEMA !== "Track.1" || !Array.isArray(track.children))) {
+        throw new StudioDeliveryFailure("handoff_invalid", "the published timeline tracks are invalid");
+      }
+      const tracks = timeline.tracks.children;
+      handoff = { digest: archive.digest, bytes: archive.bytes, contentDigest: content.digest, contentBytes: content.bytes, name: published.handoff.name,
+        tracks: tracks.length, clips: tracks.reduce((sum, track) => sum + (track.OTIO_SCHEMA === "Track.1" ? track.children.filter((child) => child.OTIO_SCHEMA === "Clip.2").length : 0), 0), media: verified.mediaCount };
+    } else {
+  const brief = validateBrief(input.state.artifacts.get("brief")?.content);
+  const captions = validateCaptions(input.state.artifacts.get("captions")?.content);
+  const model = await cutModelOfVersion(rt.db, address, input.decision.revision);
+  if (!brief.valid || !captions.valid || !model) throw new StudioDeliveryFailure("handoff_invalid", "the locked cut documents are unavailable");
+  const chosen = [...input.outputs].sort((a, b) => Number(a.facts.videoCodec === null) - Number(b.facts.videoCodec === null) || (a.deliverableId < b.deliverableId ? -1 : a.deliverableId > b.deliverableId ? 1 : 0))[0]!;
+  const masterMedia = await rt.media.store.stat(address, chosen.master.digest);
+  if (!masterMedia || masterMedia.bytes !== chosen.master.bytes) throw new StudioDeliveryFailure("store_failed", "the master is unavailable");
   const source = await store.get(chosen.master.digest as ArtifactDigest);
   if (!source) throw new StudioDeliveryFailure("store_failed", "the master could not be read");
   const noteLists = await Promise.all(stages.map(async (stage) => noteStates(await readStageNotes(rt.db, address, stage), await readStageNoteSends(rt.db, address, stage))));
@@ -192,11 +235,9 @@ export async function runStudioPackageWork(rt: StudioRuntime, address: StudioAdd
     captions: cues, chapters, notes: noteLists.flat()
   });
   const text = serializeOtio(timeline), contentDigest = `sha256:${createHash("sha256").update(text).digest("hex")}`;
-  const current = await readStudioArtifact(rt.db, { ...address, artifactId: "delivery-manifest" });
   const name = studioHandoffFilename(brief.value.title, (current?.revision.revision ?? 0) + 1);
-  const dir = await mkdtemp(join(tmpdir(), "studio-handoff-"));
-  try {
-    const path = join(dir, name);
+  dir = await mkdtemp(join(tmpdir(), "studio-handoff-"));
+  const path = join(dir, name);
     try { await createProgramTimelineArchive({ timeline: text, timelineDigest: contentDigest, media: [{ digest: source.digest, path: source.path }], output: path }); }
     catch (error) { throw new StudioDeliveryFailure("handoff_invalid", error instanceof Error ? error.message : String(error)); }
     const size = (await stat(path)).size;
@@ -234,11 +275,9 @@ export async function runStudioPackageWork(rt: StudioRuntime, address: StudioAdd
     const manifest = { schemaVersion: 1, editDecision: { revision: input.decision.revision, digest: input.decision.digest }, handoff: { digest: archive.digest, byteCount: archive.bytes, contentDigest: content.digest, name, deliverableId: chosen.deliverableId }, outputs };
     const parsed = validateCurrentDeliveryManifest(manifest);
     if (!parsed.valid) throw new StudioDeliveryFailure("handoff_invalid", "the delivery manifest is invalid");
-    // A rerun over unchanged inputs names the same package: the handoff name carries the next revision, so the name is left out of the comparison.
-    const stored = current === null ? null : validateCurrentDeliveryManifest(current.content);
-    const unchanged = stored?.valid === true && studioDigest(withoutHandoffName(stored.value)) === studioDigest(withoutHandoffName(parsed.value));
-    let revision = current?.revision;
-    if (!unchanged && (!revision || revision.digest !== studioDigest(manifest))) revision = await writeStudioArtifact(rt.db, { ...address, artifactId: "delivery-manifest", type: "delivery-manifest", baseRevision: current?.revision.revision ?? null, content: manifest as Json, author: { kind: "system", component: "master" }, origin: "transform", inputs: refs.map(({ artifactId, revision, digest }) => ({ artifactId, revision, digest })), inputDigest: assertStudioArtifactDerivable(input.state, "delivery-manifest"), summary: `Packed ${input.outputs.length} ${input.outputs.length === 1 ? "master" : "masters"} and the handoff.` }, { ...(rt.clock ? { clock: rt.clock } : {}), expectedEpoch: lease.epoch, guard });
+    revision = await writeStudioArtifact(rt.db, { ...address, artifactId: "delivery-manifest", type: "delivery-manifest", baseRevision: current?.revision.revision ?? null, content: manifest as Json, author: { kind: "system", component: "master" }, origin: "transform", inputs: refs.map(({ artifactId, revision, digest }) => ({ artifactId, revision, digest })), inputDigest: assertStudioArtifactDerivable(input.state, "delivery-manifest"), summary: `Packed ${input.outputs.length} ${input.outputs.length === 1 ? "master" : "masters"} and the handoff.` }, { ...(rt.clock ? { clock: rt.clock } : {}), expectedEpoch: lease.epoch, guard });
+    handoff = { digest: archive.digest, bytes: archive.bytes, contentDigest: content.digest, contentBytes: content.bytes, name, tracks: timeline.tracks.children.length, clips: (picture ? items.length : 0) + 1, media: verified.mediaCount };
+    }
     await lease.assertHeld();
     // Stage registration reaches delivery work, so defer this dependency until the manifest exists.
     const { stage } = await import("../stages/package.ts");
@@ -308,6 +347,6 @@ export async function runStudioPackageWork(rt: StudioRuntime, address: StudioAdd
         }
       }
     }
-    return { kind: "package", produceLock: lockRevision === null ? null : { revision: lockRevision }, manifest: { revision: revision!.revision, digest: revision!.digest }, handoff: { digest: archive.digest, bytes: archive.bytes, contentDigest: content.digest, contentBytes: content.bytes, name, tracks: timeline.tracks.children.length, clips: (picture ? items.length : 0) + 1, media: verified.mediaCount }, gate };
-  } finally { await rm(dir, { recursive: true, force: true }); }
+    return { kind: "package", produceLock: lockRevision === null ? null : { revision: lockRevision }, manifest: { revision: revision!.revision, digest: revision!.digest }, handoff, gate };
+  } finally { if (dir !== null) await rm(dir, { recursive: true, force: true }); }
 }
