@@ -13,7 +13,7 @@ import { resolveStudioSelector, studioDecisionBinding, studioGateBinding } from 
 import { STUDIO_GATE_RELEASE } from "./release-data.ts";
 import { studioReviewMediaFor, studioViewingDigests, type StudioReviewMediaRead } from "./review-media.ts";
 import { HUMAN_CURRENCY_KEYS, loadStudioReviewState, prepareStudioDecision, readStudioReviewChallenge, recordStudioDecision, reviewTargetsOf, StudioDecisionRefused, studioCurrentVersion, studioEligibility, studioReviewSequence, type PreparedStudioDecision, type StudioDecisionWritePreparation, type StudioReviewState, type StudioReviewVersionRecord, type StudioVectorItem } from "./review.ts";
-import { deliverReviewNotices, reviewNoticeSenderOf } from "./review-notices.ts";
+import { deliverReviewNotices, reviewNoticeSenderOf, withReviewNoticeRecord } from "./review-notices.ts";
 import { assertStageNotesCanAccept, loadStageBindingSource, noteStates, readStageCalls, readStageCallsHead, readStageNoteSends, readStageNotes, readStageNotesHead, readStageSourceFence, StudioStageCallRefused, type StageId, type StudioDecisionCall, type StudioNoteState, type StudioStageCallsHead, type StudioStageNotesHead, type StudioStageSourceFence } from "./stage-calls.ts";
 import { STUDIO_DEPENDENCY_GRAPH } from "./dependency-graph.ts";
 import { loadStudioStageRegistry } from "./stage-registry.ts";
@@ -425,9 +425,11 @@ export async function openStudioRound(rt: StudioRuntime, address: StudioAddress,
   const source = { policy: production.state.policy, viewingDigests,
     documents: studioShownDocuments(round.humanStage, [...production.state.artifacts.values()]) };
   const eligibleReviewersByRole = reviewersOf(round, source.policy, production.review, address.accountId);
+  // The version commits with its notice record, one entry per person it names other than the owner.
+  const noticed = withReviewNoticeRecord(rt.db, address, { stage: round.humanStage, notice: round.stageId, eligible: eligibleReviewersByRole, now: rt.clock ?? Date.now });
   const guarded: StateDatabase = {
-    get: rt.db.get.bind(rt.db), listActions: rt.db.listActions.bind(rt.db),
-    transaction: (body) => rt.db.transaction(async (tx) => {
+    get: noticed.get.bind(noticed), listActions: noticed.listActions.bind(noticed),
+    transaction: (body) => noticed.transaction(async (tx) => {
       await assertRoundFence(tx, address, loaded.source, mediaRead);
       if (options.replaces !== undefined) await assertRoundReplaces(tx, address, round, options.replaces);
       if (options.from !== undefined) await assertRoundRead(tx, address, options.from);
@@ -435,7 +437,7 @@ export async function openStudioRound(rt: StudioRuntime, address: StudioAddress,
     }),
   };
   const version = await round.open(guarded, address, {
-    release, eligibleReviewersByRole, notice: round.stageId,
+    release, eligibleReviewersByRole,
     viewingDigests: source.viewingDigests, workingDocumentsShown: source.documents,
   }, { ...(rt.clock === undefined ? {} : { clock: rt.clock }), expectedEpoch: epoch });
   if (version.stage !== round.humanStage || canonicalStateJson(version.subject) !== canonicalStateJson(round.subject)) {

@@ -166,12 +166,17 @@ describe("the sweep's step for owed review mail", () => {
 });
 
 describe("every opening of a production's review carries its notice", () => {
-  test("each opener in the controller forwards the notice station, so none opens a version without a record", () => {
-    const source = readFileSync(new URL("../../src/hosted/studio/controller.ts", import.meta.url), "utf8");
-    const calls = source.split("\n").filter((line) => line.includes("openStudioReviewVersion(db, address,"));
-    // Stills, takes, cut, intent (board, plan, screening) and escalation.
-    expect(calls).toHaveLength(5);
-    for (const line of calls) expect(line).toContain("...openingOf(input");
-    expect(source).toContain("...(input.notice === undefined ? {} : { notice: input.notice })");
+  const read = (relative: string) => readFileSync(new URL(`../../src/hosted/studio/${relative}`, import.meta.url), "utf8");
+  const OPENERS = /openStudio(StillRound|TakeRound|CutReview|IntentReview|Escalation)\b/;
+
+  test("a production's review is opened only through a round, which commits the notice, or through the greenlight, which does the same", () => {
+    // Rounds name an opener; `openStudioRound` runs it under the notice record. Nothing else outside the controller opens a version.
+    const callers = ["greenlight.ts", "production-rounds.ts", "screening.ts", "stages/cut-review.ts"];
+    expect(read("rounds.ts")).toContain("withReviewNoticeRecord(rt.db, address,");
+    expect(read("greenlight.ts")).toContain("withReviewNoticeRecord(db, address,");
+    for (const file of callers) expect(read(file)).toMatch(OPENERS);
+    // No other source file opens one: a new opener must be added here, under the notice record, or be a round.
+    const others = ["rounds.ts", "production-work.ts", "animatic-make.ts", "audio/continuation.ts", "stages/storyboard.ts", "front-door.ts"];
+    for (const file of others) expect(read(file)).not.toMatch(OPENERS);
   });
 });

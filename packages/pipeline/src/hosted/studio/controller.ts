@@ -14,7 +14,7 @@
  *
  * Nothing here writes outbox-v2 state (`controllerConfig`, `mcp_readouts`, `stateFormat: "immutable-pages-v1"`).
  */
-import type { ArtifactRef, CreativeStation, EngineGate, EngineStation, HumanStage, UnitKind } from "../../../../core/src/studio/common.ts";
+import type { ArtifactRef, EngineGate, EngineStation, HumanStage, UnitKind } from "../../../../core/src/studio/common.ts";
 import type { StudioPolicySnapshot } from "../../../../core/src/studio/policy.ts";
 import type { StudioGateRelease } from "../../../../core/src/studio/gate-release.ts";
 import type { ProductionPlanV3 } from "../../../../core/src/production-plan-v3.ts";
@@ -221,8 +221,6 @@ export interface StudioOpeningInput {
  readonly eligibleReviewersByRole: StudioReviewVersion["eligibleReviewersByRole"];
  readonly viewingDigests: readonly string[];
  readonly workingDocumentsShown: readonly ArtifactRef[];
- /** The station the "a review is open" mail links to: the version commits with its notice record (`review.ts`). Every production opening names it. */
- readonly notice?: CreativeStation;
 }
 
 /** A still round judges the current still of each shot named. */
@@ -1017,7 +1015,6 @@ function openingOf(input: StudioOpeningInput, production: Production) {
   viewingDigests: [...input.viewingDigests],
   workingDocumentsShown: [...input.workingDocumentsShown],
   openedAtProductionRevision: production.revision,
-  ...(input.notice === undefined ? {} : { notice: input.notice }),
  };
 }
 

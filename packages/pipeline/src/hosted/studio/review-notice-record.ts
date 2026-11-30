@@ -1,6 +1,6 @@
 import { createHash } from "node:crypto";
 import type { CreativeStation, Principal } from "../../../../core/src/studio/common.ts";
-import { hostedProductionPath, StateConflict, type StateTransaction } from "../production-state.ts";
+import { hostedProductionPath, StateConflict, type StateDatabase, type StateTransaction } from "../production-state.ts";
 import { assertStateMutationBudget } from "../state-values.ts";
 import type { StudioAddress } from "./controller-core.ts";
 import { prepareStudioOpenWork } from "./open-work-index.ts";
@@ -127,6 +127,33 @@ export async function prepareReviewNotices(tx: StateTransaction, address: Studio
       if (pending === null) tx.create(studioReviewNoticePendingPath(address), next); else tx.set(studioReviewNoticePendingPath(address), next);
       markOpen();
     },
+  };
+}
+
+/** The number of the version a transaction body returned for this stage and production, or null when the body returned something else. */
+function openedVersionNumber(value: unknown, address: StudioAddress, stage: string): number | null {
+  if (value === null || typeof value !== "object" || !("version" in value) || typeof value.version !== "number" || !Number.isSafeInteger(value.version) || value.version < 1) return null;
+  return "stage" in value && value.stage === stage && "productionId" in value && value.productionId === address.productionId ? value.version : null;
+}
+
+/**
+ * The database an opener of a production's review runs against, so the version commits with its notice record: the reads the
+ * record needs come before the opener's writes, and the record, the pending index and the discovery entry are written in the same
+ * transaction as the version, whatever the opener does first. The opener may run transactions of its own that only read; only the
+ * one that returns the version for `stage` writes the record. Every opening of a production's review (`openStudioRound`, and the
+ * greenlight's board and plan) runs under this, so none commits without it. `notice` is the station the mail links to.
+ */
+export function withReviewNoticeRecord(db: StateDatabase, address: StudioAddress, options: { readonly stage: string; readonly notice: CreativeStation; readonly eligible: Readonly<Partial<Record<string, readonly Principal[]>>>; readonly now: () => number }): StateDatabase {
+  const recipients = reviewNoticeRecipients(address, options.eligible);
+  return {
+    get: db.get.bind(db), listActions: db.listActions.bind(db),
+    transaction: (body) => db.transaction(async (tx) => {
+      const notices = await prepareReviewNotices(tx, address, options.now(), recipients);
+      const result = await body(tx);
+      const number = openedVersionNumber(result, address, options.stage);
+      if (number !== null) notices.create(number, options.notice);
+      return result;
+    }),
   };
 }
 
