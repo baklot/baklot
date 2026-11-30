@@ -13,6 +13,7 @@ import { studioAccountSpend, type StudioAccountSpend } from "./spend.ts";
 import { AFFILIATE_LINKS, type AffiliateLink } from "../../../../core/src/affiliate-links.ts";
 import { probeDestinationOf } from "../../../../core/src/provider-probes.ts";
 import { STUDIO_KEY_PROVIDERS } from "../../../../core/src/provider-endpoints.ts";
+import { KIE_SHOT_VIDEO_MODEL } from "../../../../core/src/kie-request-shape.ts";
 
 export type { StudioClassReadiness } from "./class-readiness.ts";
 export { studioClassReadiness } from "./class-readiness.ts";
@@ -52,6 +53,18 @@ export function studioQuoteBasis(quote: StudioReferenceQuote | undefined): strin
   case "vendor_prices_each_request": return "the listed price";
   default: return "listed prices";
  }
+}
+
+/** The catalog tier of a sourced rate the studio does not send. Only KIE's one shot model is proven to send another: its transport sends std or pro, never its 4K tier. */
+export function studioUnsentTier(entry: CatalogEntry, cls: OperationClass): string | null {
+ const tier = "value" in entry.quoteRate ? entry.quoteRate.value.tier : null;
+ return tier !== null && entry.provider === "kie" && entry.model === KIE_SHOT_VIDEO_MODEL && cls === "shot-video" && /^4k(?:-|$)/i.test(tier) ? tier : null;
+}
+/** The words that make a bound amount an admission ceiling. Empty when the amount is unbound or the offer's rate is sent as priced. Every view that shows a bound amount uses it. */
+export function studioCeilingCaveat(entry: CatalogEntry, cls: OperationClass, quote: StudioReferenceQuote | undefined): string {
+ const tier = studioUnsentTier(entry, cls);
+ if (tier === null || quote === undefined || quote.maximumMicroUsd === null) return "";
+ return ` The sourced rate is for the ${tier} tier. The studio sends a different tier, so this amount is an admission ceiling.`;
 }
 
 function selectionQuoteFor(quotes: readonly StudioReferenceQuote[] | undefined, provider: string, model: string, cls: OperationClass): StudioReferenceQuote | undefined {
@@ -520,7 +533,7 @@ export async function studioProvidersView(db: StateDatabase, accountId: string, 
    const quote = selectionQuoteFor(options.referenceQuotes, entry.provider, entry.model, item.operationClass);
    const amount = options.referenceQuotes === undefined ? studioListedJobPrice(entry, item.operationClass).micros : quote === undefined ? null : studioEstimateAmount(entry, item.operationClass, quote);
    const hold = options.holdOf?.(entry.provider, item.operationClass);
-   return `For ${lower}, the studio picks ${entry.name} on ${providerName(entry.provider)}: ${amount === null ? "price unknown" : studioMoney(amount)} for ${selected.referenceWords}, based on ${studioQuoteBasis(quote)}.${hold?.kind === "result_route_unverified" ? ` The studio holds this route: ${hold.reason}.` : ""}`;
+   return `For ${lower}, the studio picks ${entry.name} on ${providerName(entry.provider)}: ${amount === null ? "price unknown" : studioMoney(amount)} for ${selected.referenceWords}, based on ${studioQuoteBasis(quote)}.${studioCeilingCaveat(entry, item.operationClass, quote)}${hold?.kind === "result_route_unverified" ? ` The studio holds this route: ${hold.reason}.` : ""}`;
   }
   const eligible = item.eligibility.status === "refused" ? [] : item.eligibility.considered.filter((candidate) => candidate.excluded === undefined);
   return eligible.length === 0 ? `For ${lower}, nothing the studio can use is set up yet.` : `For ${lower}, the studio asks for a quote when the work runs: its listed prices cannot be compared.`;

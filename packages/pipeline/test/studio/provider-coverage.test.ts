@@ -262,3 +262,34 @@ test("every real routed provider and class without a reference quote stays out o
   }
  }
 });
+
+test("speech bills at least one character, so a cap below that cannot make the kind ready", async () => {
+ const db = new MemoryStateDatabase();
+ await saveKey(db, "elevenLabs");
+ const setCaps = (amount: number) => db.transaction(async (tx) => {
+  tx.set(operationClassSettingsPath(account), { schemaVersion: 1, revision: 1, classes: { "scratch-narration": { maxOperationMicroUsd: amount }, "final-voice": { maxOperationMicroUsd: amount } } });
+ });
+ await setCaps(1);
+ const low = await studioCoverage(db, account, options);
+ expect(low.kinds.find((kind) => kind.id === "speech")).toMatchObject({
+  ready: false, fixable: true, path: "/account/limits", reason: "The making cap for Scratch narration for the animatic must be at least $0.00004.",
+ });
+ expect(low.ready).toBe(0);
+ await setCaps(40);
+ expect((await studioCoverage(db, account, options)).kinds.find((kind) => kind.id === "speech")!.ready).toBe(true);
+});
+
+test("the speech floor is the rate for one character, rounded up as the runtime rounds it", async () => {
+ const db = new MemoryStateDatabase();
+ await saveKey(db, "elevenLabs");
+ const base = loadProviderCatalog().forClass("scratch-narration").find((entry) => entry.provider === "elevenLabs")!;
+ const entry: CatalogEntry = { ...base, quoteRate: { value: { amountMicroUsd: 1_234_567, unit: "per_1k_characters", tier: "fixture" }, source }, licence: { commercialUse: { value: "allowed", source } }, deprecation: { value: { status: "active" }, source } };
+ const local = { ...options, catalog: catalogOf([entry]), holdOf: () => null, standingOf: {} };
+ const setCaps = (amount: number) => db.transaction(async (tx) => {
+  tx.set(operationClassSettingsPath(account), { schemaVersion: 1, revision: 1, classes: { "scratch-narration": { maxOperationMicroUsd: amount }, "final-voice": { maxOperationMicroUsd: amount } } });
+ });
+ await setCaps(1_234);
+ expect((await studioCoverage(db, account, local)).kinds.find((kind) => kind.id === "speech")).toMatchObject({ ready: false, reason: "The making cap for Scratch narration for the animatic must be at least $0.001235." });
+ await setCaps(1_235);
+ expect((await studioCoverage(db, account, local)).kinds.find((kind) => kind.id === "speech")!.ready).toBe(true);
+});

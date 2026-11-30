@@ -12,7 +12,7 @@ import { studioReferenceQuotesFor } from "./provider-pages.ts";
 import type { StudioReferenceQuote, StudioReferenceQuotePort } from "./reference-quote.ts";
 import type { StudioProviderStandingNote, StudioRouteHold } from "./route-hold.ts";
 import { studioRequestShape } from "./request-shape.ts";
-import { studioMoney } from "./stage-view.ts";
+import { studioExactMoney } from "./stage-view.ts";
 import type { StudioUse } from "./provider-use.ts";
 
 /** Ordered from the least to the most usable. Credit is reserved for PR-2 and is unreachable in this view. */
@@ -177,13 +177,22 @@ function classCell(operationClass: OperationClass, state: StudioCapabilityState,
  return { operationClass, label: OPERATION_CLASSES[operationClass].job, state, text, short, requestDependent, minimumMicroUsd, quoteAtRun };
 }
 
-/** A reference job is a universal minimum only for fixed-price requests or a fixed tariff. */
+/** Units times the rate, divided by the divisor and rounded up as quoteFromRate rounds it. Null when the rate is not a safe positive integer. */
+function billedMicros(amountMicroUsd: number, units: number, divisor: number): number | null {
+ if (!Number.isSafeInteger(amountMicroUsd) || amountMicroUsd <= 0) return null;
+ const rounded = (BigInt(amountMicroUsd) * BigInt(units) + BigInt(divisor) - 1n) / BigInt(divisor);
+ return rounded > BigInt(Number.MAX_SAFE_INTEGER) ? null : Number(rounded);
+}
+
+/** A reference job is a universal minimum only for fixed-price requests, a fixed tariff, or a per-character rate. Speech bills at least one character, since media-jobs requires nonempty text. */
 function minimumBound(entry: CatalogEntry, quote: StudioReferenceQuote): number | null {
  if (quote.basis === "tariff") return quote.maximumMicroUsd;
  if (quote.basis !== "catalog_rate" || !("value" in entry.quoteRate)) return null;
  if (entry.meshWhiteRate !== undefined || entry.meshTexturedMultiplier !== undefined) return null;
- switch (entry.quoteRate.value.unit) {
+ const rate = entry.quoteRate.value;
+ switch (rate.unit) {
   case "per_request": case "per_output": case "per_image": case "per_model": return quote.maximumMicroUsd;
+  case "per_1k_characters": return billedMicros(rate.amountMicroUsd, 1, 1_000);
   default: return null;
  }
 }
@@ -311,7 +320,7 @@ export async function studioCoverage(db: StateDatabase, accountId: string, optio
     if (cap.kind === "set" && cap.maxOperationMicroUsd < minimum) insufficientCaps.push({ operationClass: cls, label: OPERATION_CLASSES[cls].job, minimumMicroUsd: minimum });
    }
    const first = insufficientCaps[0];
-   if (first !== undefined) return { id: kind.id, label: kind.label, state: best.state, ready: false, fixable: true, reason: `The making cap for ${first.label} must be at least ${studioMoney(first.minimumMicroUsd)}.`, path: "/account/limits", linkText: "Set the making cap", missingCaps, insufficientCaps };
+   if (first !== undefined) return { id: kind.id, label: kind.label, state: best.state, ready: false, fixable: true, reason: `The making cap for ${first.label} must be at least ${studioExactMoney(first.minimumMicroUsd)}.`, path: "/account/limits", linkText: "Set the making cap", missingCaps, insufficientCaps };
    if (missingCaps.length > 0) return { id: kind.id, label: kind.label, state: best.state, ready: false, fixable: true, reason: "Set the making cap", path: "/account/limits", linkText: "Set the making cap", missingCaps, insufficientCaps };
    return { id: kind.id, label: kind.label, state: best.state, ready: true, fixable: false, reason: quoteAtRun ? "Ready. The making cap is checked when the run is quoted." : "Ready", path: null, linkText: null, missingCaps, insufficientCaps };
   }

@@ -1,6 +1,5 @@
 import { studioKind, STUDIO_KINDS, type StudioKindId } from "../../../../core/src/kinds-of-work.ts";
 import type { CatalogEntry, FactSource } from "../../../../core/src/provider-catalog-entry.ts";
-import { KIE_SHOT_VIDEO_MODEL } from "../../../../core/src/kie-request-shape.ts";
 import { studioRouteFor } from "../../../../core/src/provider-endpoints.ts";
 import { OPERATION_CLASSES, type OperationClass } from "../../../../core/src/operation-classes.ts";
 import { PROVIDER_CATEGORIES, PROVIDER_RECORDS } from "../../../../core/src/provider-records.ts";
@@ -8,7 +7,7 @@ import { loadProviderCatalog, type ProviderCatalog } from "../provider-catalog.t
 import type { StateDatabase } from "../production-state.ts";
 import { selectionCredentials, studioCredentialStandings } from "./credential-standing.ts";
 import { studioListedJobPrice } from "./listed-price.ts";
-import { studioEstimateAmount, studioEstimateSelection, studioQuoteBasis, studioReferenceQuotesFor, type StudioHoldLookup } from "./provider-pages.ts";
+import { studioCeilingCaveat, studioEstimateAmount, studioEstimateSelection, studioQuoteBasis, studioReferenceQuotesFor, type StudioHoldLookup } from "./provider-pages.ts";
 import type { StudioReferenceQuote, StudioReferenceQuotePort, StudioReferenceSource } from "./reference-quote.ts";
 import { studioMoney } from "./stage-view.ts";
 import type { StudioUse } from "./provider-use.ts";
@@ -121,9 +120,7 @@ export async function studioPriceIndexView(db: StateDatabase, accountId: string,
   const listedLine = `${rateWords === null ? listedNote : `Listed price: ${rateWords}.${listed === null ? " Reference price cannot be compared." : ` Reference price: ${studioMoney(listed)}.`}`} ${sourceLine(listedSource)}`;
   const tier = "value" in entry.quoteRate ? entry.quoteRate.value.tier : null;
   const tierLine = tier === null ? "" : ` The sourced rate is for the ${tier} tier.`;
-  // This transport sends std or pro for the only KIE shot model, never its catalog's 4K tier.
-  const differentTier = entry.provider === "kie" && entry.model === KIE_SHOT_VIDEO_MODEL && cls === "shot-video" && tier !== null && /^4k(?:-|$)/i.test(tier);
-  const referenceNote = `${quote.basis === "vendor_prices_each_request" ? "The vendor prices each request." : quote.maximumMicroUsd === null ? "None." : `Based on ${studioQuoteBasis(quote)}.`}${tierLine}${differentTier && quote.maximumMicroUsd !== null ? " The studio sends a different tier, so this amount is an admission ceiling." : ""}`;
+  const referenceNote = `${quote.basis === "vendor_prices_each_request" ? "The vendor prices each request." : quote.maximumMicroUsd === null ? "None." : `Based on ${studioQuoteBasis(quote)}.`}${studioCeilingCaveat(entry, cls, quote) || tierLine}`;
   const referenceHead = quote.basis === "vendor_prices_each_request" ? "" : quote.maximumMicroUsd === null ? "Reference price unknown." : unstated ? "A bound reference price is available." : `Bound reference price: ${studioMoney(quote.maximumMicroUsd)}.`;
   const referenceLine = [referenceHead, referenceNote, sourceLine(quote.source)].filter(Boolean).join(" ");
   const evaluation = result?.status === "refused" ? undefined : result?.considered.find((item) => item.provider === entry.provider && item.model === entry.model);
@@ -132,8 +129,10 @@ export async function studioPriceIndexView(db: StateDatabase, accountId: string,
   const isFallback = selected?.fallbacks.some((item) => item.provider === entry.provider && item.model === entry.model) ?? false;
   const hold = options.holdOf?.(entry.provider, cls) ?? null;
   const excluded = evaluation?.excluded ?? eligibility?.excluded;
-  const status: StudioPriceIndexOffer["standing"] = isPick ? "picked" : isFallback ? "fallback" : excluded ? "excluded" : "eligible";
-  const standingLine = status === "picked" ? "Picked for the reference job." : status === "fallback" ? "Fallback for the reference job." : status === "eligible" ? "Eligible for the reference job." : hold?.kind === "deferred" || hold?.kind === "mesh_delivery" ? `Excluded: the studio holds this route: ${hold.reason}.` : exclusionLine(excluded?.code);
+  // A reference with no bound price cannot be compared, so the offer is excluded even where its class is not ranked (Checks).
+  const unbound = quote.basis === "none";
+  const status: StudioPriceIndexOffer["standing"] = isPick ? "picked" : isFallback ? "fallback" : excluded || unbound ? "excluded" : "eligible";
+  const standingLine = status === "picked" ? "Picked for the reference job." : status === "fallback" ? "Fallback for the reference job." : status === "eligible" ? "Eligible for the reference job." : hold?.kind === "deferred" || hold?.kind === "mesh_delivery" ? `Excluded: the studio holds this route: ${hold.reason}.` : excluded ? exclusionLine(excluded.code) : "Excluded: no bound price is confirmed.";
   const identity = "value" in entry.identity ? entry.identity.value : null;
   if (identity === null) unmatchedCount++;
   const key = identity === null ? "unmatched" : `identity:${identity.id}`;
@@ -150,13 +149,14 @@ export async function studioPriceIndexView(db: StateDatabase, accountId: string,
  const pickedQuote = chosen === undefined ? undefined : quotes.find((quote) => quote.provider === chosen.provider && quote.model === chosen.model && quote.operationClass === cls);
  const amount = pickedEntry === undefined || pickedQuote === undefined ? null : studioEstimateAmount(pickedEntry, cls, pickedQuote);
  const pickedHold = chosen === undefined ? null : options.holdOf?.(chosen.provider, cls) ?? null;
- const pick = pickedEntry === undefined ? (OPERATION_CLASSES[cls].routedByPrice ? "No estimate pick is available for this work." : "Checks keep the model their controls were confirmed on.") : `The estimate picks ${pickedEntry.name} on ${PROVIDER_RECORDS[pickedEntry.provider]?.name ?? pickedEntry.provider} at ${amount === null ? "an unknown price" : studioMoney(amount)}, based on ${studioQuoteBasis(pickedQuote)}.${pickedHold?.kind === "result_route_unverified" ? ` The studio holds this route: ${pickedHold.reason}.` : ""}`;
+ const atlasPicks = kind.classes.some((item) => studioRouteFor("atlasCloud", item) !== null);
+ const pick = pickedEntry === undefined ? (OPERATION_CLASSES[cls].routedByPrice ? "No estimate pick is available for this work." : "Checks keep the model their controls were confirmed on.") : `The estimate picks ${pickedEntry.name} on ${PROVIDER_RECORDS[pickedEntry.provider]?.name ?? pickedEntry.provider} at ${amount === null ? "an unknown price" : studioMoney(amount)}, based on ${studioQuoteBasis(pickedQuote)}.${studioCeilingCaveat(pickedEntry, cls, pickedQuote)}${pickedHold?.kind === "result_route_unverified" ? ` The studio holds this route: ${pickedHold.reason}.` : ""}`;
  return {
   kind: kind.id, kindLabel: kind.label, use, title: "Prices", referenceJob: PROVIDER_CATEGORIES.find((category) => category.id === kind.category)!.referenceWords,
   referenceClass: cls, referenceClassLine: `This estimate uses ${OPERATION_CLASSES[cls].job.toLowerCase()} as its reference for this kind of work.`,
   labels: { work: "Kind of work", use: "Use", listed: "Listed price", reference: "A run is bound to", standing: "The studio", fallbacks: "Fallback order", noFallbacks: "No fallback is available for this estimate.", revision: "Catalog revision" },
   kinds: STUDIO_KINDS.map(({ id, label, category }) => ({ id, label, group: PROVIDER_CATEGORIES.find((item) => item.id === category)!.label })), uses: [{ id: "commercial", label: "Commercial" }, { id: "non_commercial", label: "Noncommercial" }],
-  pick, runDifference: "Atlas Cloud prices the exact request when it runs, so a run may pick it.", fallbackOrder: selected?.fallbacks.map((item) => `${catalog.entry(item.provider, item.model)?.name ?? item.model} on ${PROVIDER_RECORDS[item.provider]?.name ?? item.provider}`) ?? [],
+  pick, runDifference: atlasPicks ? "Atlas Cloud prices the exact request when it runs, so a run may pick it." : "This estimate is for the reference job. A run is priced for its own request.", fallbackOrder: selected?.fallbacks.map((item) => `${catalog.entry(item.provider, item.model)?.name ?? item.model} on ${PROVIDER_RECORDS[item.provider]?.name ?? item.provider}`) ?? [],
   catalogRevision: catalog.revision, catalogLine: catalogLine(catalog.revision, studioReadRange(readDays)),
   unmatchedCount, unmatchedLine: `${unmatchedCount} ${unmatchedCount === 1 ? "offer is" : "offers are"} not matched across providers.`, groups: [...groups.values()]
  };
