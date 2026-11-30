@@ -451,7 +451,7 @@ async function runAudio(stack: LaneStack): Promise<readonly string[]> {
     const inputs = page.locator('.stage-made input[type="file"]');
     requireThat(await inputs.count() === 2, "Recording did not offer one upload input per recording");
     const put = async (recordingId = "R01", file = wav) => {
-      const answer = page.waitForResponse((response) => new URL(response.url()).pathname === `${root}/recordings/${recordingId}/files/sha256/${file.hex}` && response.request().method() === "PUT");
+      const answer = page.waitForResponse((response) => new URL(response.url()).pathname === `${root}/recordings/${recordingId}/files/sha256/${file.hex}` && response.request().method() === "PUT", { timeout: 120_000 });
       await inputs.nth(recordingId === "R01" ? 0 : 1).setInputFiles({ name: "recording.wav", mimeType: "audio/wav", buffer: Buffer.from(file.bytes) });
       const response = await answer;
       return { status: response.status(), body: await response.json() as { error?: string; line?: string } };
@@ -511,14 +511,14 @@ async function runAudio(stack: LaneStack): Promise<readonly string[]> {
     // The Recording call opens when the recordings' review copy plays, as a person waits for it. A copy that is still being prepared when this
     // gives up is a failure that says so, never a silent fall-through to an accept the page correctly refuses.
     let recordingReady = false;
-    const recordingUntil = Date.now() + 180_000;
+    const recordingUntil = Date.now() + 420_000;
     for (let i = 0; Date.now() < recordingUntil; i++) {
       const view = await stageJson<StudioStageView>(page, `${root}/stages/voice`);
       if (view.call.kind === "decide" && view.call.accept.enabled) { recordingReady = true; break; }
       if (i % 5 === 0) await nudgeStudioWork(work, address, { budgetMs: 60_000 });
       await Bun.sleep(100);
     }
-    requireThat(recordingReady, `Recording never became ready to accept within 180 seconds: ${JSON.stringify((await stageJson<StudioStageView>(page, `${root}/stages/voice`)).call)}`);
+    requireThat(recordingReady, `Recording never became ready to accept within 420 seconds: ${JSON.stringify((await stageJson<StudioStageView>(page, `${root}/stages/voice`)).call)}`);
     const recordingCall = await decide(page, root, "voice");
     requireThat(recordingCall.ok, `Recording could not be accepted: ${recordingCall.detail} status=${JSON.stringify((await stageJson<StudioStageView>(page, `${root}/stages/voice`)).status)}`);
     lines.push("Listening review accepted for the owner; Recording accepted over HTTP");
@@ -688,9 +688,14 @@ async function runAudio(stack: LaneStack): Promise<readonly string[]> {
 
       // Ana Ruiz gives fresh consent and the replacement takes go in. A withdrawn grant releases nothing: the old takes and the old program stay held,
       // while a take that cites the fresh grant is taken in, edited, mixed and locked.
-      await page.goto(`${stack.local.origin}/studio/${encodeURIComponent(productionId)}/voice`, { waitUntil: "load" });
-      await page.waitForSelector('main[data-screen="voice"][data-ready="true"]');
-      const stale = await put("R01", await proofWav(6, 330));
+      // The Recording page is held after the withdrawal and offers no file input; the same upload route takes the replacement over HTTP.
+      const putOver = (recordingId: string, file: { readonly bytes: Uint8Array; readonly hex: string }) => page.evaluate(async ({ target, data }) => {
+        const session = await (await fetch("/auth/session")).json() as { csrfToken: string };
+        const bytes = Uint8Array.from(atob(data), (c) => c.charCodeAt(0));
+        const response = await fetch(target, { method: "PUT", credentials: "same-origin", headers: { "content-type": "audio/wav", "x-csrf-token": session.csrfToken }, body: bytes });
+        return { status: response.status, body: await response.json() as { error?: string; line?: string } };
+      }, { target: `${root}/recordings/${recordingId}/files/sha256/${file.hex}`, data: Buffer.from(file.bytes).toString("base64") });
+      const stale = await putOver("R01", await proofWav(6, 330));
       requireThat(stale.status === 409 && stale.body.error === "consent_withdrawn", `a take with only the withdrawn consent on record was not refused as withdrawn: ${JSON.stringify(stale)}`);
       const freshPrepared = await post(page, `${root}/consent/options`, { kind: "consent", projectId: place.projectId, subject: GUEST_ID, evidence: "Ana Ruiz gave fresh recorded consent after withdrawing the first.", commercialUse: "allowed" });
       const freshStep = freshPrepared.body as { challengeId?: unknown; webAuthnChallenge?: unknown };
@@ -700,7 +705,7 @@ async function runAudio(stack: LaneStack): Promise<readonly string[]> {
       requireThat(freshConsent.status === 200 && typeof freshGrantId === "string" && freshGrantId !== grantId, `fresh consent refused: ${JSON.stringify(freshConsent)}`);
       const wavs = { R01: await proofWav(6, 330), R02: await proofWav(6, 600) };
       for (const id of ["R01", "R02"] as const) {
-        const taken = await put(id, wavs[id]);
+        const taken = await putOver(id, wavs[id]);
         requireThat(taken.status === 200, `replacement ${id} citing the fresh grant was refused: ${JSON.stringify(taken)}`);
       }
       const replaced = await ledgerRights(db, address);

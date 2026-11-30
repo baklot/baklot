@@ -128,7 +128,12 @@ export const stage: StudioStageModule = {
       return { kind: "document", madeBy: ctx.madeBy, blocks };
     }
     const count = Math.min(set.revision, 5);
-    const versions = Array.from({ length: count }, (_, i) => set.revision - count + i + 1);
+    // A set that named a take whose consent was withdrawn is held: it has no review copy and never will. Only the sets that can play are offered,
+    // so replacing a withdrawn take does not leave the Recording call waiting on a copy that cannot be made.
+    const listed = Array.from({ length: count }, (_, i) => set.revision - count + i + 1);
+    const playable = await Promise.all(listed.map(async (version) => await stage.reviewSource?.(ctx.rt, ctx.address, version, "voice") !== null));
+    const versions = listed.filter((_, index) => playable[index]);
+    if (versions.length === 0) return { kind: "document", madeBy: ctx.madeBy, blocks };
     const made = await studioPlayerMade(ctx.rt as StudioReviewRuntime, ctx.address, {
       stageId: "voice", madeBy: ctx.madeBy ?? UNKNOWN_MAKER, title: "The recordings", focus: "sound", versions,
     });
