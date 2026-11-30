@@ -591,7 +591,11 @@ function stageEngine(stage: StudioStageDefinition, production: StudioProductionV
     if (view === undefined) continue;
     for (const gate of view.gates) {
       const belongs = studioEvidenceNodes(production.state, scope?.medium).some((node) => node.gate === gate.id
-        && node.unitKind === unit.unit.kind && matches(unit.unit.id, node.unit) && selectedNode(stage, node, scope));
+        && node.unitKind === unit.unit.kind && matches(unit.unit.id, node.unit) && selectedNode(stage, node, scope)
+        && (stage.id !== "bridges" || node.authority !== "instrument" || studioAuthorityDecides({
+          nodes: [node], release: production.state.release, confirmed: production.checkCalls, catalog: production.checkCatalog,
+          mediaOf: (item) => studioSubjectMedia({ state: production.state, unit: unit.unit, node: item }),
+        })));
       const decision = stage.decision !== null && stage.decision.gate === gate.id
         && STUDIO_DEPENDENCY_GRAPH.decisions.some((node) => node.stage === stage.decision?.humanStage
           && node.gate === gate.id && (node.subject === "production" ? unit.unit.kind === "intent" || unit.unit.kind === "cut" || unit.unit.kind === "deliver" : unit.unit.kind === "shot"));

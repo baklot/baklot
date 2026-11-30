@@ -115,34 +115,27 @@ async function decisionSummary(rt: StudioRuntime, address: StudioAddress, state:
 
 /** Queue work on the live epoch. A second pass reuses the same render identities and does not restart young jobs. */
 export async function advanceEditorial(rt: StudioRuntime, address: StudioAddress, options: EditorialAdvanceOptions = {}): Promise<{ readonly renderIds: string[]; readonly started: boolean }> {
-  const trace = (point: string) => { if (process.env["STUDIO_PASSAGES_TRACE"] === "1") console.error(`PASSAGES: advanceEditorial ${address.productionId} ${point}`); };
-  trace("enter");
   if (!rt.editorial || !rt.media) {
     await advanceFinalLock(rt, address, options.expectedEpoch === undefined ? {} : { expectedEpoch: options.expectedEpoch });
     return { renderIds: [], started: false };
   }
   const epoch = (await assertStudioWorkActive(rt.db, address, options.expectedEpoch)).epoch;
   await upgradeStudioCutPolicy(rt.db, address, epoch, rt.clock);
-  trace("policy");
   const requestRt = { ...rt, media: rt.media, editorial: rt.editorial };
   const renders: Requested[] = [];
   let view = await readStudioProductionView(rt.db, address, rt.release ?? STUDIO_GATE_RELEASE);
-  trace("view");
   let state = view.state;
   if (!state.plan.ok) return { renderIds: [], started: false };
   const inputRefs = currentMedia(state);
   const facts = await readMediaFacts(rt.db, address, inputRefs.map((item) => item.digest));
-  trace("facts");
   const missing = inputRefs.filter((item) => !facts.has(item.digest));
   const wantsInputProbe = options.stageId === undefined || ["cut", "continuity", "sound-edit", "cut-review"].includes(options.stageId);
   const fullInputsReady = firstCutMediaComplete(state);
   if (missing.length > 0 && fullInputsReady && wantsInputProbe) {
     const inputs = await sourceInputs(rt, address, missing);
     if (inputs) {
-      const result = await requestEditorialRender(requestRt, address, {
-        kind: "probe", subject: { stageId: "takes", version: state.artifacts.get("edit-decision")?.revision ?? 1, candidateId: null },
-        plan: probePlan({ fps: state.plan.plan.fps, inputs }), inputs: missing, writes: null, timeline: null
-      },
+      const result = await requestEditorialRender(requestRt, address, { kind: "probe", subject: { stageId: "takes", version: state.artifacts.get("edit-decision")?.revision ?? 1, candidateId: null },
+        plan: probePlan({ fps: state.plan.plan.fps, inputs }), inputs: missing, writes: null, timeline: null },
         { expectedEpoch: epoch, retryFailed: options.retryFailed === true });
       if (result.state !== "finished" || result.started) renders.push({ stageId: "cut", renderId: result.renderId, started: result.started });
     }
@@ -154,16 +147,13 @@ export async function advanceEditorial(rt: StudioRuntime, address: StudioAddress
     if (takes.length) {
       const inputs = await sourceInputs(rt, address, takes);
       if (inputs) {
-        const result = await requestEditorialRender(requestRt, address, {
-          kind: "probe", subject: { stageId: "picture", version: null, candidateId: "take-probe" },
-          plan: probePlan({ fps: state.plan.plan.fps, inputs }), inputs: takes, writes: null, timeline: null
-        },
+        const result = await requestEditorialRender(requestRt, address, { kind: "probe", subject: { stageId: "picture", version: null, candidateId: "take-probe" },
+          plan: probePlan({ fps: state.plan.plan.fps, inputs }), inputs: takes, writes: null, timeline: null },
           { expectedEpoch: epoch, retryFailed: options.retryFailed === true });
         if (result.state !== "finished" || result.started) renders.push({ stageId: "picture", renderId: result.renderId, started: result.started });
       }
     }
   }
-  trace("probe");
   const timeline = state.artifacts.get("timeline"), sound = state.artifacts.get("sound-edit");
   if (timeline && sound && studioArtifactCurrency(graphStateOf(state), "timeline").current && studioArtifactCurrency(graphStateOf(state), "sound-edit").current) {
     await rederiveStudioEditDecision(rt.db, address, { expectedEpoch: epoch, release: rt.release ?? STUDIO_GATE_RELEASE, ...(rt.clock ? { clock: rt.clock } : {}), summary: await decisionSummary(rt, address, state) });
@@ -171,7 +161,6 @@ export async function advanceEditorial(rt: StudioRuntime, address: StudioAddress
     state = view.state;
     await recordAcceptedEditorialCalls(rt, address, epoch);
   }
-  trace("edit-decision");
   if (!state.plan.ok) return { renderIds: [], started: false };
   const decision = state.artifacts.get("edit-decision");
   const plan = state.plan.plan;
@@ -206,10 +195,8 @@ export async function advanceEditorial(rt: StudioRuntime, address: StudioAddress
       const saved = await withArtifactScope({ untilMs: Date.now() + rt.leaseMs }, () => rt.media!.store.put(owner, timelineData, "application/json", async (tx) => { await assertStudioWorkActive(tx, address, epoch); }, undefined, epoch));
       if (saved.digest !== timelineDigest) throw new StateConflict("the timeline changed while it was stored");
     }
-    const result = await requestEditorialRender(requestRt, address, {
-      kind: "cut", subject: { stageId, ...subject }, plan: program,
-      inputs: [...documentRefs, ...sources], writes, timeline: { digest: timelineDigest }
-    }, { expectedEpoch: epoch, retryFailed: options.retryFailed === true });
+    const result = await requestEditorialRender(requestRt, address, { kind: "cut", subject: { stageId, ...subject }, plan: program,
+      inputs: [...documentRefs, ...sources], writes, timeline: { digest: timelineDigest } }, { expectedEpoch: epoch, retryFailed: options.retryFailed === true });
     if (result.state !== "finished" || result.started) renders.push({ stageId, renderId: result.renderId, started: result.started });
   }
   const wantsCut = options.stageId === undefined || ["cut", "continuity", "sound-edit", "cut-review", "picture"].includes(options.stageId);
@@ -225,16 +212,12 @@ export async function advanceEditorial(rt: StudioRuntime, address: StudioAddress
     if (model) await request(model, stageId, { version: null, candidateId: candidate.candidateId },
       candidate.documents.map((doc) => ({ artifactId: doc.artifactId, revision: (doc.base?.revision ?? 0) + 1, digest: doc.content.digest })));
   }
-  trace("candidates");
   if (wantsCut && options.stageId !== "picture" && decision && studioArtifactCurrency(graphStateOf(state), "cut-proxy").current) {
     await advanceCutGates(rt, address, { expectedEpoch: epoch });
   }
-  trace("cut-gates");
   if (decision) renders.push(...await advanceSoundNoteMeasurements(rt, address, decision.revision, epoch, options.stageId, options.retryFailed === true));
-  trace("sound-notes");
   const finishing = await advanceFinishing(rt, address, { expectedEpoch: epoch, ...(options.stageId === undefined ? {} : { stageId: options.stageId }), retryFailed: options.retryFailed === true });
   renders.push(...finishing.renders);
-  trace("finishing");
   const visible = options.stageId === undefined ? renders : renders.filter((item) => item.stageId === options.stageId || (item.stageId === "cut" && ["continuity", "sound-edit", "cut-review", "picture"].includes(options.stageId!)));
   return { renderIds: [...new Set(visible.map((item) => item.renderId))], started: visible.some((item) => item.started) };
 }

@@ -33,6 +33,8 @@ import { readStudioStageCallView, readStudioStageView } from "../../src/hosted/s
 import { STUDIO_TITLE_FORMAT, studioTitlePath } from "../../src/hosted/studio/title.ts";
 import { ADDRESS, OWNER, clock, runtimeOver } from "./fixtures/change-harness.ts";
 import { seedJoinsProduction } from "./fixtures/joins-world.ts";
+import { f3Documents, seedF3 } from "./fixtures/produce-production.ts";
+import { lockIntent } from "./fixtures/produce-flow.ts";
 
 const id = "SH01~SH02", artifactId = `transition-intent/${id}`;
 const legacy = { schemaVersion: 1, id, from: "SH01", to: "SH02", intent: "Let the next line start before the cut.", method: "cut", frames: 0, audioRelation: "j_cut" } as const;
@@ -40,10 +42,12 @@ const legacy = { schemaVersion: 1, id, from: "SH01", to: "SH02", intent: "Let th
 test("a legacy J-cut can be sent back, revised by the connected editor, and accepted again", async () => {
   const db = new MemoryStateDatabase();
   const release = await seedJoinsProduction(db, ADDRESS.accountId, ADDRESS, "human");
-  const store = createStudioMediaStore({ db, bucket: "transitions-revision-test", driver: new MemoryGcsStorageDriver(), cacheDir: tmpdir(), probe: async (_source, _type, boundary) => {
+  const store = createStudioMediaStore({
+    db, bucket: "transitions-revision-test", driver: new MemoryGcsStorageDriver(), cacheDir: tmpdir(), probe: async (_source, _type, boundary) => {
     if (boundary) { await boundary.authorize(); boundary.signal().throwIfAborted(); await boundary.complete?.(); }
     return { durationSeconds: 6 };
-  } });
+    }
+  });
   const tool: StudioReviewMediaTool = {
     async derive(input) {
       await input.send.authorize();
@@ -57,10 +61,12 @@ test("a legacy J-cut can be sent back, revised by the connected editor, and acce
         const file = await store.put(input.owner, Buffer.from(`review-window-${index}`), "video/mp4", input.guard, input.send);
         windows.push({ digest: file.digest, bytes: file.bytes, start: item.start, duration: Math.min(item.duration, 180 - item.start) });
       }
-      return { kind: "review-media", sourceDigest: input.program.digest, probe: { frames: 180, rate: 30, width: 320, height: 180, audio: false, durationSeconds: 6 },
+      return {
+        kind: "review-media", sourceDigest: input.program.digest, probe: { frames: 180, rate: 30, width: 320, height: 180, audio: false, durationSeconds: 6 },
         sound: null, copy: { digest: copy.digest, bytes: copy.bytes, mediaType: "video/mp4", frames: 180, keyframeInterval: 15, bFrames: 0, moovFirst: true },
         windows, preview: { digest: preview.digest, bytes: preview.bytes, mediaType: "image/jpeg", width: 320, height: 180 },
-        strip: { digest: strip.digest, bytes: strip.bytes, mediaType: "image/jpeg", width: 320, height: 180, frames: [0, 60, 120] }, tool: { name: "ffmpeg", version: "fixture" } };
+        strip: { digest: strip.digest, bytes: strip.bytes, mediaType: "image/jpeg", width: 320, height: 180, frames: [0, 60, 120] }, tool: { name: "ffmpeg", version: "fixture" }
+      };
     },
     async transcribe() { throw new Error("No audio to transcribe"); },
   };
@@ -73,8 +79,10 @@ test("a legacy J-cut can be sent back, revised by the connected editor, and acce
     const { narration, ...withoutNarration } = firstContent;
     if (narration === undefined) throw new Error("fixture narration missing");
     for (const [shot, content] of [[first, withoutNarration], [second, { ...secondContent, narration }]] as const) {
-      await writeStudioArtifact(db, { ...ADDRESS, artifactId: shot.revision.artifactId, type: "shot-contract", baseRevision: shot.revision.revision,
-        content, author: OWNER, origin: "human_edit", summary: "Place narration on the incoming shot" }, { clock });
+      await writeStudioArtifact(db, {
+        ...ADDRESS, artifactId: shot.revision.artifactId, type: "shot-contract", baseRevision: shot.revision.revision,
+        content, author: OWNER, origin: "human_edit", summary: "Place narration on the incoming shot"
+      }, { clock });
     }
     await recompileStudioPlan(db, ADDRESS, { clock });
     for (const shot of ["SH01", "SH02", "SH03", "SH04"]) {
@@ -82,8 +90,10 @@ test("a legacy J-cut can be sent back, revised by the connected editor, and acce
       const input = studioArtifactInputDigest(await loadStudioBindingState(db, ADDRESS, release), artifact);
       if (!prior || !input.ok) throw new Error(`missing board input ${artifact}`);
       const image = await store.put({ ...ADDRESS, unitId: shot, operation: "join-test" }, syntheticPng(320, 180, "gradient"), "image/png");
-      await writeStudioArtifact(db, { ...ADDRESS, artifactId: artifact, type: "board-study", baseRevision: prior.revision.revision, content: null,
-        digest: image.digest, inputDigest: input.digest, inputs: [], author: { kind: "system", component: "join-test" }, origin: "transform", summary: "Study" }, { clock });
+      await writeStudioArtifact(db, {
+        ...ADDRESS, artifactId: artifact, type: "board-study", baseRevision: prior.revision.revision, content: null,
+        digest: image.digest, inputDigest: input.digest, inputs: [], author: { kind: "system", component: "join-test" }, origin: "transform", summary: "Study"
+      }, { clock });
     }
     if (!await deriveStudioBoard(rt, ADDRESS, null)) throw new Error("board not derived");
     const subject = { kind: "production" } as const;
@@ -100,8 +110,10 @@ test("a legacy J-cut can be sent back, revised by the connected editor, and acce
     });
     const oldAnimatic = (await readStudioArtifact(db, { ...ADDRESS, artifactId: "animatic" }))!;
     const program = await store.put({ ...ADDRESS, unitId: "animatic", operation: "join-test" }, Buffer.from("animatic program"), "video/mp4");
-    const animatic = await writeStudioArtifact(db, { ...ADDRESS, artifactId: "animatic", type: "animatic", baseRevision: oldAnimatic.revision.revision,
-      content: null, digest: program.digest, author: OWNER, origin: "human_edit", summary: "Animatic" }, { clock });
+    const animatic = await writeStudioArtifact(db, {
+      ...ADDRESS, artifactId: "animatic", type: "animatic", baseRevision: oldAnimatic.revision.revision,
+      content: null, digest: program.digest, author: OWNER, origin: "human_edit", summary: "Animatic"
+    }, { clock });
     const source = await studioStageModuleFor("bridges", "picture").reviewSource!(rt, ADDRESS, animatic.revision, "bridges", (address, digest) => store.stat(address, digest));
     if (source === null) throw new Error("animatic review source unavailable");
     const requested = await requestStudioReviewMedia(rt, ADDRESS, source, null);
@@ -141,13 +153,19 @@ test("a legacy J-cut can be sent back, revised by the connected editor, and acce
     const made: NonNullable<StudioAgentOutput["made"]> = { documents: [{ artifactId, operations: [{ op: "set", path: "", before: legacy, value: repaired }] }], expectedEffects: ["The J-cut leads by six frames."] };
     const answers = [{ noteId: note.noteId, body: "The J-cut now leads by six frames." }];
     const answerDigest = studioDigest({ ...made, documents: made.documents.map((document) => ({ ...document, operations: document.operations.map((operation) => ({ ...operation, from: operation.from ?? null })) })), answers });
-    const candidate = await completeAgentCandidate(rt, ADDRESS, { lease: claimed.lease, output: { workId: claimed.workId, kind: "made", made, answers, answerDigest,
-      executor: { kind: "connected", provider: null, model: null, clientId: "editor", promptDigest: agentWorkChallenge(sent)! } } });
+    const candidate = await completeAgentCandidate(rt, ADDRESS, {
+      lease: claimed.lease, output: {
+        workId: claimed.workId, kind: "made", made, answers, answerDigest,
+        executor: { kind: "connected", provider: null, model: null, clientId: "editor", promptDigest: agentWorkChallenge(sent)! }
+      }
+    });
     page = await readStudioStageView(rt, ADDRESS, OWNER, "bridges", options);
     if (!page.candidate || page.candidate.candidateId !== candidate.candidateId) throw new Error("revision candidate not shown");
     view = await readStudioStageCallView(rt, ADDRESS, OWNER, "bridges", options);
-    await studioStageCall(rt, ADDRESS, { person: OWNER, stageId: "bridges", call: "accept", viewDigest: view.viewDigest,
-      ...(view.startsDigest === undefined ? {} : { startsDigest: view.startsDigest }), candidate: { candidateId: candidate.candidateId, viewDigest: page.candidate.viewDigest } }, options);
+    await studioStageCall(rt, ADDRESS, {
+      person: OWNER, stageId: "bridges", call: "accept", viewDigest: view.viewDigest,
+      ...(view.startsDigest === undefined ? {} : { startsDigest: view.startsDigest }), candidate: { candidateId: candidate.candidateId, viewDigest: page.candidate.viewDigest }
+    }, options);
     expect((await readStudioArtifact(db, { ...ADDRESS, artifactId }))?.content).toEqual(repaired);
     expect(studioJoinRepairs(await loadStudioBindingState(db, ADDRESS, release))).toEqual([]);
     view = await readStudioStageCallView(rt, ADDRESS, OWNER, "bridges", options);
@@ -161,4 +179,29 @@ test("a legacy J-cut can be sent back, revised by the connected editor, and acce
   } finally {
     await store.dispose?.();
   }
+});
+
+test("an unarmed animatic check cannot strand a revised ordinary transition", async () => {
+  const db = new MemoryStateDatabase();
+  const seeded = await seedF3(db, {
+    clock, ownerAccountId: ADDRESS.accountId, editorialPolicy: true, custom: {
+      address: ADDRESS, documents: f3Documents(), shotIds: ["SH01", "SH02", "SH03", "SH04"], cueIds: ["l1"], mediaDigest: async () => null,
+    }
+  });
+  await lockIntent(db, seeded.release, OWNER, ADDRESS);
+  await db.transaction(async (tx) => tx.set(studioTitlePath(ADDRESS.accountId, ADDRESS.productionId), { format: STUDIO_TITLE_FORMAT, title: "Transition status" }));
+  const join = { ...legacy, audioRelation: "none" as const };
+  await writeStudioArtifact(db, {
+    ...ADDRESS, artifactId, type: "transition-intent", baseRevision: null, content: join,
+    author: OWNER, origin: "human_edit", summary: "Working join"
+  }, { clock });
+  const rt = { ...runtimeOver(db, null), release: seeded.release };
+  const options = { reads: { release: seeded.release, agentGrants: [] }, hasPasskey: true, timeZone: "UTC" };
+  const view = await readStudioStageView(rt, ADDRESS, OWNER, "bridges", options);
+  expect(view.status.word).toBe("Waiting for you");
+  expect(view.call.kind === "decide" && view.call.accept.enabled).toBe(true);
+  const animatic = await readStudioStageView(rt, ADDRESS, OWNER, "animatic", options);
+  expect(animatic.status.word).toBe("Out of date");
+  await studioStageCall(rt, ADDRESS, { person: OWNER, stageId: "bridges", call: "accept", viewDigest: view.viewDigest }, options);
+  expect((await readStageCalls(db, ADDRESS, "bridges")).at(-1)?.call).toBe("accept");
 });
