@@ -78,6 +78,8 @@ describe("which stages a write touches", () => {
     expect(studioLiveTouchOf(`${production}/reviewChallenges/${b64("challenge-one")}/consumed/current`)).toBeNull();
     expect(studioLiveTouchOf(`${production}/invitations/inv_one`)).toEqual({ production: address, stages: "owner", kind: "team" });
     expect(studioLiveTouchOf(`${production}/changeRequests/${b64("one")}`)).toEqual({ production: address, stages: "owner", kind: "work" });
+    expect(STUDIO_LIVE_FAMILIES.animaticPrices).toMatchObject({ scope: "owner", kind: "work" });
+    expect(studioLiveTouchOf(`${production}/animaticPrices/current`)).toEqual({ production: address, stages: "owner", kind: "work" });
     expect(studioLiveTouchOf(`${production}/controller/current`)).toEqual({ production: address, stages: "all", kind: "work" });
     // Fail closed: a family nobody listed, or a path that names none, tells the owner alone.
     expect(studioLiveTouchOf(`${production}/a-new-family/one`)).toEqual({ production: address, stages: "owner", kind: "work" });
