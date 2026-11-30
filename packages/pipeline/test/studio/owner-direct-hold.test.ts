@@ -340,8 +340,9 @@ describe("owner direct study enqueue under a hold", () => {
     const w = await world();
     const epoch = await heldAndResumed(w);
     const shotPlan = await readStudioStageCallView(w.rt, address, person, "shot-plan", options);
+    if (shotPlan.startsDigest === undefined) throw new Error("the shot plan did not show its study price");
     const recorded = recording(w.db);
-    const { callId } = await studioStageCall({ ...w.rt, db: recorded.db } as StudioRuntime, address, { person, stageId: "shot-plan", call: "accept", viewDigest: shotPlan.viewDigest }, options) as { callId: string };
+    const { callId } = await studioStageCall({ ...w.rt, db: recorded.db } as StudioRuntime, address, { person, stageId: "shot-plan", call: "accept", viewDigest: shotPlan.viewDigest, startsDigest: shotPlan.startsDigest }, options) as { callId: string };
 
     // (a) The storyboard request is written by the accept's own commit, stamped with the hold id, and not released.
     const requestPath = studioStudyRequestPath(address, "storyboard");
