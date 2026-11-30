@@ -65,6 +65,7 @@ const clearances = new WeakMap<StudioConsentClearance, {
   readonly accountId: string;
   readonly productionId: string;
 }>();
+const activeClearances = new WeakSet<StudioConsentClearance>();
 
 /**
  * Check before the transaction's first write. The clearance expires as soon as the callback finishes,
@@ -79,8 +80,9 @@ export async function withStudioConsentClearance<T>(
   await assertStudioConsentFence(reader, address, at, fence);
   const clearance: StudioConsentClearance = { [clearanceBrand]: true };
   clearances.set(clearance, { reader, accountId: address.accountId, productionId: address.productionId });
+  activeClearances.add(clearance);
   try { return await act(clearance); }
-  finally { clearances.delete(clearance); }
+  finally { clearances.delete(clearance); activeClearances.delete(clearance); }
 }
 
 /** Called by the raw capability immediately before its one transaction-local act. */
@@ -99,6 +101,24 @@ export function consumeStudioConsentClearance(clearance: StudioConsentClearance,
 export function writeStudioDecision(tx: StateTransaction, address: StudioAddress, clearance: StudioConsentClearance, writes: () => void): void {
   consumeStudioConsentClearance(clearance, tx, address);
   writes();
+}
+
+/** A transaction's writes belong to one cleared act. The first write spends its clearance; subsequent writes are part of that same act. */
+export function studioConsentWriteTransaction(tx: StateTransaction, address: StudioAddress, clearance: StudioConsentClearance): StateTransaction {
+  let started = false;
+  const begin = () => {
+    if (!activeClearances.has(clearance)) throw new StateConflict("recording consent clearance unavailable");
+    if (!started) {
+      consumeStudioConsentClearance(clearance, tx, address);
+      started = true;
+    }
+  };
+  return {
+    get: tx.get.bind(tx),
+    create: (path, value) => { begin(); tx.create(path, value); },
+    set: (path, value) => { begin(); tx.set(path, value); },
+    delete: (path) => { begin(); tx.delete(path); },
+  };
 }
 
 /** One wire request's clearance. Only issueStudioConsentWireClearance mints it, in the transaction that consumes the dispatch permit. */

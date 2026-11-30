@@ -259,14 +259,16 @@ function proposedLineage(proposal: SharedProposal, write: SharedProposal["writes
  const refs = [...base, ...moved, ...(content === null ? [] : studioRecordingRefsIn(content))];
  if (refs.length > 0) return { from: "sources", refs };
  return write.baseRevision === null && proposal.maker.kind === "person" && write.layer.kind !== "production" ? { from: "human_input" } : { from: "no_recording_content" };
-}async function writeValues(db: StateDatabase, accountId: string, proposal: SharedProposal, author: StudioPerson): Promise<StudioLayerWrite[]> {
+}
+
+async function writeValues(db: StateDatabase, accountId: string, proposal: SharedProposal, author: StudioPerson): Promise<StudioLayerWrite[]> {
  const result: StudioLayerWrite[] = [];
  for (const write of proposal.writes) {
   if ("remove" in write) {
-   result.push({ layer: write.layer, artifactId: write.artifactId, type: write.type, baseRevision: write.baseRevision, remove: true, author, proposalId: proposal.proposalId , lineage: proposedLineage(proposal, write, null)});
+   result.push({ layer: write.layer, artifactId: write.artifactId, type: write.type, baseRevision: write.baseRevision, remove: true, author, proposalId: proposal.proposalId, lineage: proposedLineage(proposal, write, null) });
   } else {
    const content = await loadJsonValueByDigest(db, scopeFor(accountId, write.layer), "studio-document", write.after);
-   result.push({ layer: write.layer, artifactId: write.artifactId, type: write.type, baseRevision: write.baseRevision, content, author, origin: "change_request", proposalId: proposal.proposalId, summary: proposal.summary , lineage: proposedLineage(proposal, write, content)});
+   result.push({ layer: write.layer, artifactId: write.artifactId, type: write.type, baseRevision: write.baseRevision, content, author, origin: "change_request", proposalId: proposal.proposalId, summary: proposal.summary, lineage: proposedLineage(proposal, write, content)});
   }
  }
  return result;
