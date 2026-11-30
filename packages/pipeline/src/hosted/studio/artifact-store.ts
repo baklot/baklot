@@ -559,7 +559,7 @@ export async function writeStudioArtifact(db: StateDatabase, write: StudioArtifa
   const prepared = await prepareStudioArtifactWrite(guarded, write, consumedSharedAssets);
   const fences = await prepareStudioLayerRefusals(guarded, write.accountId, write.content === null ? [] : [{
     layer: { kind: "production", productionId: write.productionId }, artifactId: write.artifactId, type: write.type,
-    baseRevision: write.baseRevision, content: write.content, author: write.author, origin: write.origin, summary: write.summary,
+    baseRevision: write.baseRevision, content: write.content, author: write.author, origin: write.origin, summary: write.summary, lineage: write.lineage,
   }]);
   const createdAt = new Date((options.clock ?? Date.now)()).toISOString();
   return guarded.transaction(async (tx) => {

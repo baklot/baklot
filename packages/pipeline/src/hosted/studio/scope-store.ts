@@ -580,11 +580,11 @@ export async function migrateStudioProductionScopes(db: StateDatabase, address: 
     const inputDigest = studioDigest(inputs as unknown as Json);
     if (destination === null) {
       const content: Json = { ...ownCanon.content, scope: "project" };
-      writes.push({ layer, artifactId: "canon", type: "canon", baseRevision: null, content, author, origin: "transform", summary: "Moved legacy canon into its series", inputs, inputDigest });
+      writes.push({ layer, artifactId: "canon", type: "canon", baseRevision: null, content, author, origin: "transform", summary: "Moved legacy canon into its series", inputs, inputDigest, lineage: { from: "sources", refs: inputs } });
       seriesCanonEntries = sourceEntries.length;
     }
     const content: Json = { ...ownCanon.content, scope: "production", entries: residual };
-    writes.push({ layer: { kind: "production", productionId }, artifactId: "canon", type: "canon", baseRevision: ownCanon.pointer.revision, content, author, origin: "transform", summary: "Moved inherited canon into its series", inputs, inputDigest });
+    writes.push({ layer: { kind: "production", productionId }, artifactId: "canon", type: "canon", baseRevision: ownCanon.pointer.revision, content, author, origin: "transform", summary: "Moved inherited canon into its series", inputs, inputDigest, lineage: { from: "sources", refs: inputs } });
     productionCanon = { revision: ownCanon.pointer.revision + 1, entries: residual.length };
   }
   for (const write of writes) {
