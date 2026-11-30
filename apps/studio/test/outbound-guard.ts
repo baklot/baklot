@@ -30,7 +30,12 @@ function hostOf(args: readonly unknown[]): string | null {
  * Watches what a run reaches outside the process while it is in force: any read of a Google credential and any call of the render
  * worker client is counted and refused, and every socket asked to connect to an address that is not loopback is recorded.
  */
+/** The wrappers replace process-wide methods, so one owner holds them at a time: a second watcher would save the first one's wrappers as the originals. */
+let watching = false;
+
 export function watchOutbound(): OutboundWatch {
+  if (watching) throw new Error("an outbound watcher is already installed in this process: one run at a time owns the trapped methods");
+  watching = true;
   let google = 0;
   let renders = 0;
   const remote: string[] = [];
@@ -52,5 +57,8 @@ export function watchOutbound(): OutboundWatch {
     return (connect as (...a: unknown[]) => net.Socket).apply(this, args);
   } as typeof connect;
   restores.push(() => { net.Socket.prototype.connect = connect; });
-  return { googleReads: () => google, renderClientCalls: () => renders, remoteConnects: () => [...remote], restore: () => { for (const restore of restores.splice(0).reverse()) restore(); } };
+  return {
+    googleReads: () => google, renderClientCalls: () => renders, remoteConnects: () => [...remote],
+    restore: () => { for (const restore of restores.splice(0).reverse()) restore(); watching = false; },
+  };
 }

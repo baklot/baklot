@@ -4,7 +4,7 @@ import { withArtifactScope } from "../../../packages/core/src/gcs-store.ts";
 import type { StudioEditorialRuntime } from "../../../packages/pipeline/src/hosted/studio/contract.ts";
 import type { VendorFetch, StudioServerDeps } from "./deps.ts";
 import { EDITORIAL_JOB_MAX_RETRIES, runStudioEditorialJob } from "./editorial-job.ts";
-import { localEditorialInjection, localJobEnv } from "./local-jobs.ts";
+import { localEditorialInjection, localJobEnv, localJobsOpen, trackLocalJob } from "./local-jobs.ts";
 import { programWorkerFromAssemblyUrl } from "./program-tool.ts";
 
 /** A render runs at most this long: the editorial job's task timeout (L-EDIT 5.6). */
@@ -55,9 +55,11 @@ export function cloudRunEditorialJobs(input: {
 export function localEditorialJobs(depsOf: () => StudioServerDeps, afterFinished?: (target: { readonly accountId: string; readonly productionId: string; readonly renderId: string }) => Promise<void>): StudioEditorialRuntime["jobs"] {
   return {
     async start(target) {
+      // A stack that is closing takes no new render: what is running is waited for, and nothing starts behind it.
+      if (!localJobsOpen(depsOf())) return false;
       // One scope holds every run and the wake: a deployed run is a new process with no scope, while here each run would otherwise
       // inherit the scope of the request that started it, which has closed by the time a second run starts.
-      void withArtifactScope({ untilMs: Date.now() + EDITORIAL_JOB_TIMEOUT_SECONDS * 1000 * (1 + EDITORIAL_JOB_MAX_RETRIES) }, async () => {
+      trackLocalJob(depsOf(), withArtifactScope({ untilMs: Date.now() + EDITORIAL_JOB_TIMEOUT_SECONDS * 1000 * (1 + EDITORIAL_JOB_MAX_RETRIES) }, async () => {
         for (let attempt = 0; attempt <= EDITORIAL_JOB_MAX_RETRIES; attempt++) {
           const deps = depsOf();
           const code = await runStudioEditorialJob(
@@ -70,7 +72,7 @@ export function localEditorialJobs(depsOf: () => StudioServerDeps, afterFinished
             return;
           }
         }
-      }).catch((error: unknown) => { console.error("Editorial render failed", error); });
+      }).catch((error: unknown) => { console.error("Editorial render failed", error); }));
       return true;
     },
   };

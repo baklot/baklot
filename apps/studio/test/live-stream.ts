@@ -11,7 +11,9 @@ export interface LiveStream {
   readonly headers: IncomingHttpHeaders;
   readonly frames: LiveFrame[];
   close(): void;
-  /** Resolves with the frames once `count` of them match; fails at the deadline with what arrived. */
+  /** What arrived so far, as `[event, kinds, stages]` per frame. */
+  dump(): string;
+  /** Resolves with the frames once `count` of them match; fails when the stream ends, or at the deadline, with what arrived. */
   waitForCount(match: (frame: LiveFrame) => boolean, count: number, timeoutMs?: number): Promise<readonly LiveFrame[]>;
 }
 
@@ -28,11 +30,14 @@ function frameOf(block: string): LiveFrame | null {
 }
 
 /** A person's server-sent live stream read as the browser reads it. The deterministic suite replaces fetch, so this speaks node:http. */
-export async function openLiveStream(port: number, path: string, cookie: string): Promise<LiveStream> {
+export async function openLiveStream(port: number, path: string, cookie: string, handshakeMs = 10_000): Promise<LiveStream> {
   const frames: LiveFrame[] = [];
   const head = Promise.withResolvers<{ status: number; headers: IncomingHttpHeaders }>();
+  head.promise.catch(() => undefined);
   const waiters = new Set<() => void>();
   let buffer = "";
+  let ended: string | null = null;
+  const wakeAll = () => { for (const wake of [...waiters]) wake(); };
   const req = request({ host: "127.0.0.1", port, path, method: "GET", agent: false, headers: { cookie, accept: "text/event-stream" } }, (res) => {
     head.resolve({ status: res.statusCode ?? 0, headers: res.headers });
     res.setEncoding("utf8");
@@ -42,25 +47,39 @@ export async function openLiveStream(port: number, path: string, cookie: string)
         const frame = frameOf(buffer.slice(0, at));
         buffer = buffer.slice(at + 2);
         if (frame !== null) frames.push(frame);
-        for (const wake of [...waiters]) wake();
+        wakeAll();
       }
     });
-    res.on("error", () => undefined);
+    res.on("error", (error) => { ended = `stream error: ${error.message}`; wakeAll(); });
+    res.on("close", () => { ended ??= "the server closed the stream"; wakeAll(); });
   });
-  req.on("error", () => undefined);
+  // A handshake that errors, is closed before it answers, or does not answer in time is a failure of the test, not a wait.
+  req.on("error", (error) => { head.reject(error); ended ??= `request error: ${error.message}`; wakeAll(); });
+  req.on("close", () => { head.reject(new Error("the stream closed before it answered")); });
+  const deadline = setTimeout(() => { head.reject(new Error(`the stream did not answer within ${handshakeMs} ms`)); req.destroy(); }, handshakeMs);
   req.end();
-  const { status, headers } = await head.promise;
+  let answered: { status: number; headers: IncomingHttpHeaders };
+  try {
+    answered = await head.promise;
+  } catch (error) {
+    req.destroy();
+    throw error;
+  } finally {
+    clearTimeout(deadline);
+  }
+  const dump = (): string => JSON.stringify(frames.map((frame) => [frame.event, frame.data["kinds"], frame.data["stages"]]));
   return {
-    status, headers, frames, close: () => req.destroy(),
+    status: answered.status, headers: answered.headers, frames, close: () => req.destroy(), dump,
     async waitForCount(match, count, timeoutMs = 15_000) {
-      const deadline = Date.now() + timeoutMs;
+      const until = Date.now() + timeoutMs;
       for (;;) {
         const found = frames.filter(match);
         if (found.length >= count) return found;
-        if (Date.now() >= deadline) throw new Error(`${found.length} of ${count} matching frames in ${JSON.stringify(frames.map((frame) => [frame.event, frame.data["kinds"], frame.data["stages"]]))}`);
+        if (ended !== null) throw new Error(`${ended}: ${found.length} of ${count} matching frames in ${dump()}`);
+        if (Date.now() >= until) throw new Error(`${found.length} of ${count} matching frames in ${dump()}`);
         const wake = Promise.withResolvers<void>();
         waiters.add(wake.resolve);
-        const timer = setTimeout(wake.resolve, Math.max(1, deadline - Date.now()));
+        const timer = setTimeout(wake.resolve, Math.max(1, until - Date.now()));
         await wake.promise;
         clearTimeout(timer);
         waiters.delete(wake.resolve);

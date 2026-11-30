@@ -2,6 +2,7 @@ import { AsyncLocalStorage } from "node:async_hooks";
 import { randomUUID } from "node:crypto";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { holdArtifactScope } from "../../../packages/core/src/gcs-store.ts";
 import { localInspectionRunner } from "../../../packages/bridge/src/local-inspection.ts";
 import { withStudioLiveFeed } from "../../../packages/pipeline/src/hosted/studio/live-feed.ts";
 import type { StudioWorkDispatcher } from "../../../packages/pipeline/src/hosted/studio/agent-ports.ts";
@@ -14,9 +15,15 @@ import { localStudioToolPort } from "../../../packages/pipeline/src/hosted/studi
 /** The deployed jobs a local stack can run in process, each through the entry function its deployed `main()` calls. */
 export type LocalJobProcess = "studio-work" | "studio-editorial" | "studio-delivery";
 
+/** Whether an artifact scope is active in this context: holding one refuses when there is none. */
+function insideArtifactScope(): boolean {
+  try { holdArtifactScope(Promise.resolve()); return true; } catch { return false; }
+}
+if (insideArtifactScope()) throw new Error("local-jobs.ts was first loaded inside an artifact scope, which a job started from it would carry for the life of the process");
 /**
  * The context of this module's load, which no artifact scope is part of: a job started through it is a top-level operation, as a deployed
- * job is a process of its own. Taken at load, before any scope can be active.
+ * job is a process of its own. Every import of this module is static, so it is first loaded at the top of a process; the check above
+ * refuses a load that happens inside a scope instead of carrying that scope for the life of the process.
  */
 const TOP_LEVEL = AsyncLocalStorage.snapshot();
 
@@ -61,7 +68,7 @@ export function localEditorialInjection(deps: StudioServerDeps): EditorialJobInj
     inspection: { localRunner: localInspectionRunner(storage.inspectionRunner) },
     worker: deps.editorial.worker,
     // A stack with no dispatcher of its own still binds the work port the environment names: it starts the work job in process.
-    launchers: { media: deps.media!.jobs, editorial: deps.editorial.jobs, work: deps.workDispatcher ?? localWorkDispatcher(() => deps) },
+    launchers: { media: deps.media!.jobs, editorial: deps.editorial.jobs, work: deps.workDispatcher ?? fallbackDispatcherOf(deps) },
     fetch: deps.vendorFetch,
     clock: deps.clock,
   };
@@ -108,6 +115,10 @@ export interface LocalWorkOptions {
 export interface LocalWorkDispatcher extends StudioWorkDispatcher {
   /** Resolves once every job this dispatcher started has ended. A test reads the store after it. */
   settled(): Promise<void>;
+  /** Refuses every launch from now on, then waits for what is running, successors the running jobs request included (they are refused). */
+  close(): Promise<void>;
+  /** How many jobs this dispatcher has started. */
+  started(): number;
 }
 
 /**
@@ -116,31 +127,96 @@ export interface LocalWorkDispatcher extends StudioWorkDispatcher {
  */
 export function localWorkDispatcher(depsOf: () => StudioServerDeps, options: LocalWorkOptions = {}): LocalWorkDispatcher {
   const running = new Set<Promise<void>>();
+  let closing = false;
+  let launched = 0;
   const dispatcher: LocalWorkDispatcher = {
     async dispatch(address, permit) {
-      await permit.authorize();
-      if (permit.now() >= permit.deadlineMs) throw new Error("agent launch permit expired");
       const deps = depsOf();
-      const flush: { live?: { flushLive(): Promise<void> } } = {};
-      // A deployed launch is a new process with no artifact scope of the caller's; the caller's scope (a render's, a request's) may have closed by now.
-      const started = TOP_LEVEL(async () => {
-        try {
-          const env = localJobEnv({ deps }, "studio-work");
-          // The arguments a deployed launch sends; the dispatcher test keeps them equal to what createCloudRunJobDispatcher sends for the same permit.
-          const args = ["--account", address.accountId, "--production", address.productionId, "--attempt", permit.attemptId, "--epoch", permit.epoch ?? "none"];
-          await startDeployedWork(options.env === undefined ? env : options.env(env), args, { ...localWorkInjection(deps, dispatcher, flush), ...(options.bind === undefined ? {} : { bind: options.bind }) });
-        } catch (error) {
-          console.error("Local work job failed", error);
-        } finally {
-          await flush.live?.flushLive().catch((error: unknown) => { console.error("Local work job live feed flush failed", error); });
-        }
-      });
-      const tracked = started.finally(() => { running.delete(tracked); });
-      running.add(tracked);
+      const registry = registryOf(deps);
+      if (closing || registry.closing) throw new Error("the local stack is closing");
+      // Admitted: the launch is pending in the stack's one tracker before its first await, so a close that begins while its permit is being checked waits for it.
+      const admitted = Promise.withResolvers<void>();
+      running.add(admitted.promise);
+      registry.running.add(admitted.promise);
+      const release = () => { running.delete(admitted.promise); registry.running.delete(admitted.promise); admitted.resolve(); };
+      try {
+        await permit.authorize();
+        if (permit.now() >= permit.deadlineMs) throw new Error("agent launch permit expired");
+        const flush: { live?: { flushLive(): Promise<void> } } = {};
+        // A deployed launch is a new process with no artifact scope of the caller's; the caller's scope (a render's, a request's) may have closed by now.
+        const started = TOP_LEVEL(async () => {
+          try {
+            const env = localJobEnv({ deps }, "studio-work");
+            // The arguments a deployed launch sends; the dispatcher test keeps them equal to what createCloudRunJobDispatcher sends for the same permit.
+            const args = ["--account", address.accountId, "--production", address.productionId, "--attempt", permit.attemptId, "--epoch", permit.epoch ?? "none"];
+            await startDeployedWork(options.env === undefined ? env : options.env(env), args, { ...localWorkInjection(deps, dispatcher, flush), ...(options.bind === undefined ? {} : { bind: options.bind }) });
+          } catch (error) {
+            console.error("Local work job failed", error);
+          } finally {
+            await flush.live?.flushLive().catch((error: unknown) => { console.error("Local work job live feed flush failed", error); });
+          }
+        });
+        launched++;
+        void started.finally(release);
+      } catch (error) {
+        release();
+        throw error;
+      }
     },
     async settled() {
       while (running.size > 0) await Promise.all([...running]);
     },
+    async close() {
+      closing = true;
+      await dispatcher.settled();
+    },
+    started: () => launched,
   };
   return dispatcher;
+}
+
+interface LocalJobRegistry {
+  closing: boolean;
+  readonly running: Set<Promise<void>>;
+  fallback?: LocalWorkDispatcher;
+}
+const REGISTRIES = new WeakMap<StudioServerDeps, LocalJobRegistry>();
+
+function registryOf(deps: StudioServerDeps): LocalJobRegistry {
+  let registry = REGISTRIES.get(deps);
+  if (registry === undefined) {
+    registry = { closing: false, running: new Set() };
+    REGISTRIES.set(deps, registry);
+  }
+  return registry;
+}
+
+/** The work dispatcher an editorial job gets on a stack that has none of its own: one per stack, so closing the stack can reach it. */
+function fallbackDispatcherOf(deps: StudioServerDeps): LocalWorkDispatcher {
+  const registry = registryOf(deps);
+  registry.fallback ??= localWorkDispatcher(() => deps);
+  return registry.fallback;
+}
+
+/** Whether the stack still takes jobs. A local editorial render starts only while it does. */
+export function localJobsOpen(deps: StudioServerDeps): boolean {
+  return !registryOf(deps).closing;
+}
+
+/** Keeps a job the stack started in the background in the set that closing waits for. */
+export function trackLocalJob(deps: StudioServerDeps, job: Promise<void>): void {
+  const registry = registryOf(deps);
+  const tracked = job.finally(() => { registry.running.delete(tracked); });
+  registry.running.add(tracked);
+}
+
+/**
+ * Closes the stack's local jobs in this order: no new launch is taken (editorial renders and the fallback work dispatcher refuse), then
+ * what is running is awaited, and only then may the caller dispose the stores those jobs use.
+ */
+export async function closeLocalJobs(deps: StudioServerDeps): Promise<void> {
+  const registry = registryOf(deps);
+  registry.closing = true;
+  // Admission is sealed: what is in the set was admitted before, and nothing new joins it (a job running now that asks for another is refused).
+  while (registry.running.size > 0) await Promise.all([...registry.running]);
 }

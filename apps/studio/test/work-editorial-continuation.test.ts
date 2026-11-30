@@ -4,6 +4,7 @@ import { GoogleAuth } from "google-auth-library";
 import { RenderWorkerClient } from "../../../packages/bridge/src/render-client.ts";
 import { runWorkContinuation } from "../proof/fixtures/work-continuation.ts";
 import { testBundleDirectory } from "./bundle.ts";
+import { watchOutbound } from "./outbound-guard.ts";
 
 /**
  * A First cut recorded by hosted agent work in the deployed work job's entry starts its own render in the deployed editorial job's entry,
@@ -43,6 +44,22 @@ describe("hosted agent work records an editorial candidate", () => {
     expect(GoogleAuth.prototype.getIdTokenClient).toBe(credential);
     expect(net.Socket.prototype.connect).toBe(connect);
   });
+
+  test("a second continuation run while one holds the outbound traps is refused, and the trapped methods are the originals once both calls end", async () => {
+    const render = RenderWorkerClient.prototype.render;
+    const credential = GoogleAuth.prototype.getIdTokenClient;
+    const connect = net.Socket.prototype.connect;
+    const first = watchOutbound();
+    try {
+      await expect(runWorkContinuation({ bundleDir: await testBundleDirectory() })).rejects.toThrow("already installed");
+      expect(RenderWorkerClient.prototype.render).not.toBe(render);
+    } finally {
+      first.restore();
+    }
+    expect(RenderWorkerClient.prototype.render).toBe(render);
+    expect(GoogleAuth.prototype.getIdTokenClient).toBe(credential);
+    expect(net.Socket.prototype.connect).toBe(connect);
+  }, 60_000);
   test("negative control: without STUDIO_EDITORIAL_JOB in the work job's environment the candidate is recorded and no render starts", async () => {
     const facts = await runWorkContinuation({ bundleDir: await testBundleDirectory(), editorialGroup: false });
     expect(facts.workState).toBe("done");

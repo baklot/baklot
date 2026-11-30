@@ -32,7 +32,7 @@ import { makeEditorialFixture } from "./editorial.ts";
 import { seedEditorialProduction, type SeededEditorialProduction } from "./editorial-seed.ts";
 import { MemoryStateDatabase } from "../../../../packages/pipeline/src/hosted/memory-state.ts";
 import type { StudioRouteModule } from "../../server/http.ts";
-import { watchOutbound } from "../../test/outbound-guard.ts";
+import { watchOutbound, type OutboundWatch } from "../../test/outbound-guard.ts";
 import { logCommittedWrites, missingLiveEntries, writesNamed } from "../../test/write-log.ts";
 
 /** What the editorial job's transactions are logged under, so its feed entries are counted apart from any other job's. */
@@ -245,8 +245,10 @@ export async function runWorkContinuation(options: WorkContinuationOptions = {})
     },
   });
   // Installed once the stack is up and removed in the same finally that closes it: a start that fails leaves nothing replaced for the next test.
-  const outbound = watchOutbound();
+  let outbound: OutboundWatch | undefined;
   try {
+    // A run refused the traps (another run owns them) has none to give back, and still closes its stack below.
+    const watch = outbound = watchOutbound();
     const owner = await signIn(local, OWNER_EMAIL);
     const reviewer = await signIn(local, REVIEWER_EMAIL);
     const fixture = await makeEditorialFixture(dir);
@@ -353,14 +355,14 @@ export async function runWorkContinuation(options: WorkContinuationOptions = {})
     return {
       candidateId, workState: done.state, render, launches: launched.filter((id) => id === render?.renderId).length, mailed, confirmStatus: confirmed.status,
       terminalWrites, missingFeed, staleReelRevision, reelMade, reelRevision: finalReel?.revision.revision ?? null,
-      googleReads: outbound.googleReads(), renderClientCalls: outbound.renderClientCalls(), remoteConnects: outbound.remoteConnects(),
+      googleReads: watch.googleReads(), renderClientCalls: watch.renderClientCalls(), remoteConnects: watch.remoteConnects(),
       renderRouteRequests, served: [...served],
     };
   } finally {
     try {
       await local.close();
     } finally {
-      outbound.restore();
+      outbound?.restore();
       await rm(dir, { recursive: true, force: true });
     }
   }

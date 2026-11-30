@@ -5,6 +5,8 @@ import type { StudioAgentLaunchPermit } from "../../../packages/pipeline/src/hos
 import { readDeployedJobConfig } from "../server/config.ts";
 import { readEditorialContinuationSettings, readStudioEditorialAssemblyUrl } from "../server/editorial-job.ts";
 import { localEditorialInjection, localJobEnv, localWorkDispatcher, type LocalWorkDispatcher } from "../server/local-jobs.ts";
+import { startStudioLocalStack } from "../server/local-stack.ts";
+import { testBundleDirectory } from "./bundle.ts";
 import { readStudioMediaJobEnvironment } from "../server/media-job.ts";
 import * as workMain from "../server/work-main.ts";
 import { studioWorkJobPorts } from "../server/work-main.ts";
@@ -146,6 +148,62 @@ describe("the clients the local jobs run on", () => {
       entry.mockRestore();
     }
   });
+
+  test("closing the stack takes no new launch, waits for a job held open, and disposes the stores only after it", async () => {
+    const barrier = Promise.withResolvers<void>();
+    const entered = Promise.withResolvers<void>();
+    const entry = spyOn(workMain, "startDeployedWork").mockImplementation(async () => { entered.resolve(); await barrier.promise; });
+    const local = await startStudioLocalStack({ bundleDir: await testBundleDirectory(), inProcessWork: true });
+    try {
+      const order: string[] = [];
+      const dispose = spyOn(local.deps.checks!.store, "dispose").mockImplementation(async () => { order.push("dispose"); });
+      await local.work!.dispatch(ADDRESS, permit(null));
+      await entered.promise;
+      const closing = local.close().then(() => { order.push("closed"); });
+      for (let turn = 0; turn < 20; turn++) await new Promise((resolve) => setImmediate(resolve));
+      // The job is held open, so close is still waiting and nothing has been disposed.
+      expect(order).toEqual([]);
+      expect(dispose).not.toHaveBeenCalled();
+      // A launch asked for while closing is refused, by the stack's dispatcher and by the editorial port.
+      await expect(local.work!.dispatch(ADDRESS, permit(null))).rejects.toThrow("closing");
+      expect(await local.deps.editorial!.jobs.start({ accountId: ADDRESS.accountId, productionId: ADDRESS.productionId, renderId: `render_${"a".repeat(32)}` })).toBe(false);
+      expect(entry).toHaveBeenCalledTimes(1);
+      barrier.resolve();
+      await closing;
+      expect(order).toEqual(["dispose", "closed"]);
+    } finally {
+      barrier.resolve();
+      entry.mockRestore();
+    }
+  }, 60_000);
+
+  test("a launch held at its permit check when the stack closes is waited for, starts its job before close ends, and no launch after the seal starts one", async () => {
+    const authorize = Promise.withResolvers<void>();
+    const entered = Promise.withResolvers<void>();
+    const entry = spyOn(workMain, "startDeployedWork").mockImplementation(async () => { entered.resolve(); });
+    const local = await startStudioLocalStack({ bundleDir: await testBundleDirectory(), inProcessWork: true });
+    try {
+      const order: string[] = [];
+      const held = local.work!.dispatch(ADDRESS, permit(null, { authorize: async () => { order.push("authorizing"); await authorize.promise; } }));
+      // Admitted before its first await: the launch is in the tracker while its permit is still being checked.
+      await new Promise((resolve) => setImmediate(resolve));
+      const closing = local.close().then(() => { order.push("closed"); });
+      for (let turn = 0; turn < 20; turn++) await new Promise((resolve) => setImmediate(resolve));
+      expect(order).toEqual(["authorizing"]);
+      // After the seal: a launch is refused, and a render's continuation (an editorial start) takes no job.
+      await expect(local.work!.dispatch(ADDRESS, permit(null))).rejects.toThrow("closing");
+      expect(await local.deps.editorial!.jobs.start({ accountId: ADDRESS.accountId, productionId: ADDRESS.productionId, renderId: `render_${"b".repeat(32)}` })).toBe(false);
+      authorize.resolve();
+      await held;
+      await closing;
+      // The admitted launch ran its entry once, before close finished; nothing started after the seal.
+      expect(entry).toHaveBeenCalledTimes(1);
+      expect(order).toEqual(["authorizing", "closed"]);
+    } finally {
+      authorize.resolve();
+      entry.mockRestore();
+    }
+  }, 60_000);
 
   test("the work job's render tool port is served in process, not by the worker client with a Google credential", async () => {
     const entry = spyOn(workMain, "startDeployedWork").mockResolvedValue(undefined);
