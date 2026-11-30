@@ -86,9 +86,15 @@ export async function measureStudioPage(page: Page, options: MeasureOptions = {}
   const expected = await screenOf(page);
   const readyWaitMs = options.readyWaitMs ?? READY_WAIT_MS;
   for (let read = 1; ; read += 1) {
+    // Readiness first, then settle: a settle of a screen that is being replaced settles the empty region, and the replacement would be measured
+    // before its own fonts, images and animations were done. What is settled is the render that is measured, and it is still the expected,
+    // ready screen once it has settled.
+    const notReady = (): MeasureResult => ({ screen: expected ?? "", viewport: "", failures: [`The ${expected ?? ""} screen was not ready within ${readyWaitMs} ms, so it was not measured`], minima: {}, counts: {}, geometry: {}, reads: read });
+    if (expected !== null && !(await ready(page, expected, readyWaitMs))) return notReady();
     await settleStudioPage(page);
-    if (expected !== null && !(await ready(page, expected, readyWaitMs))) {
-      return { screen: expected, viewport: "", failures: [`The ${expected} screen was not ready within ${readyWaitMs} ms, so it was not measured`], minima: {}, counts: {}, geometry: {}, reads: read };
+    if (expected !== null && !(await ready(page, expected, 0))) {
+      if (read < MEASURE_READS) continue;
+      return notReady();
     }
     const before = await drawsOf(page);
     const measured = (await page.evaluate(measureInPage, options)) as PageMeasurement;

@@ -1,75 +1,57 @@
 /**
  * What a live refresh must not draw over. A page that follows the production draws itself again when it changes (live-page.ts), and a
- * redraw replaces every control: words a person has typed, a choice they have made and not sent, a field they are in the middle of, or a
- * recording they are watching would all be lost. These read the page for each of them, as it is now: a control stops counting the moment
- * it is back to what the page drew, so a sent or cleared form lets the refresh through.
+ * redraw replaces every control, so what a person has not sent would be lost. The rule is fixed, and the tests are named for it:
+ *
+ * - Unsent: a `textarea`, `select` or `input` (every type except range, button, submit, reset, image, hidden and file) that is connected,
+ *   not disabled, inside `main` or an open dialog, and whose current value differs from the value it was rendered with (`value` against
+ *   `defaultValue`, `checked` against `defaultChecked`, `selected` against `defaultSelected`). Visibility does not matter: a collapsed editor
+ *   still holds its draft. Nothing else counts. A menu with no entry marked selected is rendered with its first entry.
+ * - In use: a field that has focus and can take typing holds the page while it has focus, even when empty, and so does media that is playing.
+ *
+ * Cancel on an editor sets its fields back to their rendered values, which is what stops it holding.
  */
 
-/** Controls a person has changed on this page. A redraw replaces them, so the set empties with the page it belongs to. */
-const touched = new WeakSet<Element>();
-
-/** A field a person types or chooses in, where focus alone means they are mid-way through. */
-const ENTRY = "textarea, select, input:not([type=button], [type=submit], [type=reset], [type=checkbox], [type=radio], [type=range], [type=file], [type=hidden], [type=image])";
+/** A field a person types or chooses in. */
+const EDITABLE = "textarea, select, input:not([type=range], [type=button], [type=submit], [type=reset], [type=image], [type=hidden], [type=file])";
+/** A field that takes typing, where focus alone means the person is mid-way through. */
+const TYPING = "textarea, select, input:not([type=range], [type=button], [type=submit], [type=reset], [type=image], [type=hidden], [type=file], [type=checkbox], [type=radio])";
 /** How often a deferred refresh looks again whether what held it has gone, for what no event announces (a form cleared by the page itself). */
 const RELEASE_POLL_MS = 1000;
 /** What can end a hold: the person edits, sends, leaves a field, or a recording stops. */
 const RELEASE_EVENTS = ["input", "change", "submit", "focusout", "pause", "ended"] as const;
 
-/** Starts noting which controls a person changes. Call the result to stop. */
-export function watchTouched(): () => void {
-  const note = (event: Event): void => {
-    if (event.target instanceof Element) touched.add(event.target);
-  };
-  document.addEventListener("input", note, true);
-  document.addEventListener("change", note, true);
-  return () => {
-    document.removeEventListener("input", note, true);
-    document.removeEventListener("change", note, true);
-  };
+/** The places a person's work lives on a page: the main region, and the dialog when one is open. */
+function places(): Element[] {
+  return [document.getElementById("main"), document.querySelector("dialog[open]")].filter((place): place is Element => place !== null);
 }
 
-/** The menu's entry as the page drew it: the one marked selected, else the first. */
-function drawnIndex(select: HTMLSelectElement): number {
-  return Math.max(0, Array.from(select.options).findIndex((option) => option.defaultSelected));
+/** Whether a field is not what the page rendered it as. */
+function differs(field: HTMLElement): boolean {
+  if (field instanceof HTMLSelectElement) {
+    const marked = Array.from(field.options).some((option) => option.defaultSelected);
+    return Array.from(field.options).some((option, index) => option.selected !== (marked ? option.defaultSelected : index === 0 && !field.multiple));
+  }
+  if (field instanceof HTMLInputElement && (field.type === "radio" || field.type === "checkbox")) return field.checked !== field.defaultChecked;
+  const text = field as HTMLInputElement | HTMLTextAreaElement;
+  return text.value !== text.defaultValue;
 }
 
-/** Whether a person can see and use the field now: on the page, enabled, and not inside a hidden or inert part of it. */
-function inReach(field: HTMLElement): boolean {
-  return field.isConnected && !(field as HTMLInputElement).disabled && field.closest("[hidden], [inert]") === null && field.getClientRects().length > 0;
-}
-
-/**
- * The control that holds something a person has not sent, or null. A text area with words in it counts, drawn or kept (a composer's
- * kept draft is one), while it can be seen and used: an editor that was closed, or a field that is disabled, holds nothing, because the
- * person cannot send it and Cancel is what drops it. A text field with words, a menu away from the entry it was drawn with, and a radio or
- * checkbox away from how it was drawn count once the person has changed that control: a value the client itself set when it drew the page
- * is not theirs, and a page that treated it as theirs would never draw again.
- */
+/** The field that holds something a person has not sent, or null. */
 export function unsentChoice(): HTMLElement | null {
-  const page = document.querySelector('[data-screen="stage"]');
-  if (page === null) return null;
-  for (const field of Array.from(page.querySelectorAll<HTMLElement>("textarea, input, select")).filter(inReach)) {
-    if (field instanceof HTMLTextAreaElement) {
-      if (field.value.trim() !== "") return field;
-    } else if (touched.has(field)) {
-      if (field instanceof HTMLSelectElement && field.selectedIndex !== drawnIndex(field)) return field;
-      if (field instanceof HTMLInputElement) {
-        if (field.type === "radio" || field.type === "checkbox") {
-          if (field.checked !== field.defaultChecked) return field;
-        } else if (field.value !== "") return field;
-      }
+  for (const place of places()) {
+    for (const field of Array.from(place.querySelectorAll<HTMLElement>(EDITABLE))) {
+      if (field.isConnected && !(field as HTMLInputElement).disabled && differs(field)) return field;
     }
   }
   return null;
 }
 
-/** Whether a person is in the middle of something a redraw would cut off: focus in a field, or a recording playing. */
+/** Whether a person is in the middle of something a redraw would cut off: focus in a field that takes typing, or a recording playing. */
 export function inUse(): boolean {
-  const main = document.getElementById("main");
-  if (main === null) return false;
   const active = document.activeElement;
-  if (active instanceof HTMLElement && main.contains(active) && active.matches(ENTRY)) return true;
-  return Array.from(main.querySelectorAll<HTMLMediaElement>("video, audio")).some((media) => !media.paused && !media.ended);
+  if (active instanceof HTMLElement && active.matches(TYPING) && !(active as HTMLInputElement).disabled && !(active as HTMLInputElement).readOnly
+    && places().some((place) => place.contains(active))) return true;
+  return places().some((place) => Array.from(place.querySelectorAll<HTMLMediaElement>("video, audio")).some((media) => !media.paused && !media.ended));
 }
 
 /** Whether a redraw has to wait: something unsent, or a person in the middle of something. */

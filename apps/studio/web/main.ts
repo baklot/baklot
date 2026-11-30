@@ -12,7 +12,7 @@ import { notesCallsScreen, workspaceHead } from "./review/notes-calls.ts";
 import { MAKING_POLL, pollProgress, pollUntilChanged, type PollProgress } from "./poll.ts";
 import { keepPlace } from "./focus-carry.ts";
 import { replaceMain } from "./main-region.ts";
-import { holdLive, liveRedraw } from "./live-page.ts";
+import { holdLive, liveNotice, liveRedraw } from "./live-page.ts";
 import { RenderOrder } from "./render-order.ts";
 import { browserLiveEnv, readLiveBaseline } from "./live.ts";
 import { Router, type RouteContext, type RouteHandler } from "./router.ts";
@@ -197,13 +197,26 @@ async function failed(error: unknown, signal?: AbortSignal): Promise<void> {
     router.navigate("/signin", { replace: true });
     return;
   }
-  // An invited member who opens an owner's page (an agent connection, a proposal) is told it is the owner's. The account's
-  // provider and limits pages answer a member 404 instead, and accountView says the same words for them.
-  if (error instanceof ApiError && error.status === 403 && error.code === "not_an_owner") return showMessage(NOT_AN_OWNER);
-  if (error instanceof ApiError && error.status === 403) return showMessage("You do not have access to this production.");
-  if (error instanceof ApiError && error.status === 404) return showMessage("This production is not in your studio.");
-  if (error instanceof ApiError && error.status >= 400 && error.status < 500 && error.status !== 408 && error.status !== 429) return showMessage("The studio refused this request.");
+  const words = refusedWords(error);
+  if (words !== null) return showMessage(words);
   showMessage("The studio could not be reached. Reload to try again.");
+}
+
+/** What a signed-out page says on its status line when it cannot be replaced over what a person has written. */
+const SIGNED_OUT = "You were signed out.";
+
+/**
+ * What the studio's own refusal says, or null when the answer is not one (a 401 is the sign-in page's, and a network error or a 5xx is not a
+ * refusal). An invited member who opens an owner's page (an agent connection, a proposal) is told it is the owner's. The account's provider and
+ * limits pages answer a member 404 instead, and accountView says the same words for them.
+ */
+function refusedWords(error: unknown): string | null {
+  if (!(error instanceof ApiError)) return null;
+  if (error.status === 403 && error.code === "not_an_owner") return NOT_AN_OWNER;
+  if (error.status === 403) return "You do not have access to this production.";
+  if (error.status === 404) return "This production is not in your studio.";
+  if (error.status >= 400 && error.status < 500 && error.status !== 401 && error.status !== 408 && error.status !== 429) return "The studio refused this request.";
+  return null;
 }
 
 /**
@@ -345,7 +358,7 @@ async function renderProviders(context: RouteContext, signedIn: SessionView): Pr
 async function renderProvider(context: RouteContext, signedIn: SessionView, notice: KeyNotice = null, reloaded = false): Promise<void> {
   const view = await accountView(signedIn, () => providersApi.provider(context.params.provider ?? ""));
   if (view === null || context.signal.aborted) return;
-  drawChrome({ place: "providers" });
+  drawChrome({ place: "providers", inPlace: reloaded });
   const reload = (next: KeyNotice) => renderProvider(context, signedIn, next, true).catch((error: unknown) => failed(error, context.signal));
   show("provider", view.name, [providerScreen(view, signedIn, reload, notice)], { keepScroll: reloaded });
   const category = context.query.get("category");
@@ -363,7 +376,7 @@ async function renderModel(context: RouteContext, signedIn: SessionView): Promis
 async function renderLimits(context: RouteContext, signedIn: SessionView, notice = "", reloaded = false): Promise<void> {
   const view = await accountView(signedIn, () => providersApi.limits(context.query.get("productionId")));
   if (view === null || context.signal.aborted) return;
-  drawChrome({ place: "limits" });
+  drawChrome({ place: "limits", inPlace: reloaded });
   show("limits", "Spending limits", [limitsScreen(view, signedIn, {
     reload: (next) => renderLimits(context, signedIn, next, true).catch((error: unknown) => failed(error, context.signal)),
     choose: (productionId) => router.navigate(`/account/limits?${new URLSearchParams({ productionId })}`),
@@ -395,7 +408,7 @@ async function renderChecks(context: RouteContext, signedIn: SessionView, notice
   if (view === null || context.signal.aborted) return;
   const [{ checksScreen }] = await Promise.all([checksScreens(), styled]);
   if (context.signal.aborted) return;
-  drawChrome({ place: "checks" });
+  drawChrome({ place: "checks", inPlace: notice !== null });
   show("checks", "Checks", [checksScreen(view, {
     putFile: (sha256, mediaType, bytes) => checksApi.putFile(signedIn.csrfToken, sha256, mediaType, bytes),
     setBudget: async (checksBudgetMicros) => {
@@ -424,7 +437,7 @@ async function renderCheckSet(context: RouteContext, signedIn: SessionView, noti
   if (view === null || context.signal.aborted) return;
   const [{ checkSetScreen }] = await Promise.all([checkSetScreens(), styled]);
   if (context.signal.aborted) return;
-  drawChrome({ place: "checks" });
+  drawChrome({ place: "checks", inPlace: notice !== null || focus !== null || carried !== null });
   const again = (next: string | null, nextFocus: CheckSetFocus, progress: PollProgress | null = null): Promise<void> =>
     renderCheckSet(context, signedIn, next, nextFocus, progress).catch((error: unknown) => failed(error, context.signal));
   show("check-set", `${view.name} · Checks`, [checkSetScreen(view, signedIn, { reload: (next, nextFocus) => again(next, nextFocus) }, notice, focus)], {
@@ -660,7 +673,7 @@ async function renderAsset(context: RouteContext, signedIn: SessionView, reloade
   const screens = await sharedScreens(context, started);
   if (screens === null || session !== signedIn) return;
   const asset = view.asset;
-  drawChrome({ place: null });
+  drawChrome({ place: null, inPlace: reloaded });
   const actions: AssetScreenActions = {
     call: async (viewDigest, call) => {
       const shown = view.call;
@@ -738,7 +751,7 @@ async function renderStage(context: RouteContext, signedIn: SessionView, notice 
   const baseline = await readLiveBaseline(productionId, browserLiveEnv(signedIn.csrfToken));
   const frame = await api.productionFrame(productionId);
   const known = frame.phases.some((phase) => phase.stages.some((stage) => stage.id === stageId));
-  if (!known) return turn.current() ? showStageNotFound(frame) : undefined;
+  if (!known) return turn.current() && mayDraw() ? showStageNotFound(frame) : undefined;
   const view = await api.stage(productionId, stageId);
   // A stage with its own lazy sheet has it in before it is drawn, so it never shows unstyled; a sheet that failed draws plain.
   await STUDIO_CLIENT_STAGE_MODULES[view.stage.id].styles?.().catch(() => undefined);
@@ -758,7 +771,12 @@ async function renderStage(context: RouteContext, signedIn: SessionView, notice 
   holdLive({
     signal: context.signal, csrfToken: signedIn.csrfToken, productionId, stageId, view, frame, baseline,
     readFrame: () => api.productionFrame(productionId), readView: () => api.stage(productionId, stageId),
-    redraw: () => liveRedraw((mayDraw) => renderStage(context, signedIn, "", true, mayDraw).catch((error: unknown) => failed(error, context.signal))),
+    // A read that fails for a reason to wait out replaces nothing (the refresh reads again at the poll cadence); the studio's own refusal may
+    // replace the screen, and never over what the person has not sent: then the page says what happened on its status line.
+    redraw: () => liveRedraw(
+      (mayDraw) => renderStage(context, signedIn, "", true, mayDraw),
+      (error, held) => (held ? Promise.resolve(liveNotice(`${refusedWords(error) ?? SIGNED_OUT} What you have written here is kept.`, true)) : failed(error, context.signal)),
+    ),
   });
 }
 
@@ -960,7 +978,7 @@ async function renderSpend(context: RouteContext, signedIn: SessionView, notice 
   if (context.signal.aborted) return;
   if (view === null) return showStageNotFound(frame);
   const reload = (next: string) => renderSpend(context, signedIn, next, true).catch((error: unknown) => failed(error, context.signal));
-  drawChrome({ place: null, frame });
+  drawChrome({ place: null, frame, inPlace: reloaded });
   show("models-spend", `Keys & spend · ${frame.title}`, [frameShell(frame, null, spendScreen(frame, view, signedIn, reload, notice))], { keepScroll: reloaded });
 }
 
@@ -1043,7 +1061,7 @@ async function renderTeam(context: RouteContext, signedIn: SessionView, notice =
   if (context.signal.aborted || epoch !== workspaceEpoch) return;
   if (view === null) return showStageNotFound(frame);
   const again = (said: string): void => redrawWorkspace(context, epoch, () => renderTeam(context, signedIn, said, true, epoch));
-  drawChrome({ place: null, frame });
+  drawChrome({ place: null, frame, inPlace: keepScroll });
   show("team", `Team · ${frame.title}`, [frameShell(frame, null, teamScreen(frame, view, notice, {
     remove: async (invitationId) => { await sent(workspaceApi.removePerson(signedIn.csrfToken, productionId, invitationId)); },
     reload: again,
@@ -1067,7 +1085,7 @@ async function renderSettings(context: RouteContext, signedIn: SessionView, keep
   await styled;
   if (context.signal.aborted || epoch !== workspaceEpoch) return;
   if (view === null) return showStageNotFound(frame);
-  drawChrome({ place: null, frame });
+  drawChrome({ place: null, frame, inPlace: keepScroll });
   show("settings", `Production settings · ${frame.title}`, [frameShell(frame, null, settingsScreen(frame, view))], { keepScroll });
   holdWorkspaceLive({
     refused: (error) => refuseWorkspace(context, error),
@@ -1090,7 +1108,7 @@ async function renderCheckpoint(context: RouteContext, signedIn: SessionView, ke
   await styled;
   if (context.signal.aborted || epoch !== workspaceEpoch) return;
   if (view === null) return showStageNotFound(frame);
-  drawChrome({ place: null, frame });
+  drawChrome({ place: null, frame, inPlace: keepScroll });
   show("checkpoint", `${view.heading} · ${frame.title}`, [frameShell(frame, null, checkpointScreen(frame, view))], { keepScroll });
   holdWorkspaceLive({
     refused: (error) => refuseWorkspace(context, error),

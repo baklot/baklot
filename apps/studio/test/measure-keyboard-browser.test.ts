@@ -186,4 +186,21 @@ describe("a screen being replaced is not read (finding 6)", () => {
     const measured = await measureStudioPage(page, { keyboard: true, readyWaitMs: 500 });
     expect(measured.failures).toEqual(["The asset screen was not ready within 500 ms, so it was not measured"]);
   }, TIMEOUT_MS);
+
+  test("the replacement is settled after it is ready, so nothing of it is still animating when its Tab order is read", async () => {
+    // The replacement has an animation that runs for 800 ms. The page records, at each Tab it is sent, how many animations are still running.
+    const page = await open(`<style>@keyframes slide { from { margin-left: 0 } to { margin-left: 4px } }</style>${CLEARED(`setTimeout(() => {
+      main.innerHTML = '<button style="animation: slide 800ms">One</button><button>Two</button>';
+      main.setAttribute("data-ready", "true");
+      count();
+    }, 100);`)}<script>
+      window.running = [];
+      document.addEventListener("keydown", (event) => { if (event.key === "Tab") window.running.push(document.getAnimations().filter((animation) => animation.playState === "running").length); }, true);
+    </script>`);
+    const measured = await measureStudioPage(page, { keyboard: true });
+    expect(measured.reads).toBe(2);
+    const running = await page.evaluate(() => (window as unknown as { running: number[] }).running);
+    // The first Tab is the one that clears the screen; every Tab of the read that follows finds the replacement settled.
+    expect(running.slice(1).every((count) => count === 0)).toBe(true);
+  }, TIMEOUT_MS);
 });

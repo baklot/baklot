@@ -59,8 +59,8 @@ export function noteAnswer(view: StudioStageView, note: StudioStageNote, actions
     if (open) field.focus();
   });
   cancel.addEventListener("click", () => {
-    // Cancel means the answer is dropped: the draft is discarded, so a closed editor never holds a live refresh and a later Answer starts empty.
-    field.value = "";
+    // Cancel means the answer is dropped: the field is set back to what it was rendered with, so it stops holding a live refresh and a later Answer starts empty.
+    field.value = field.defaultValue;
     drafts.delete(key);
     show(false);
     button.focus();

@@ -1,8 +1,8 @@
-import type { StudioProductionFrameView, StudioStageView } from "./api.ts";
+import { ApiError, type StudioProductionFrameView, type StudioStageView } from "./api.ts";
 import { h } from "./dom.ts";
 import { browserLiveEnv, coalescedRefresh, LIVE_POLL_MS, presenceWords, startLive, type LiveEvent, type LiveState, type LiveViewer } from "./live.ts";
 import { keptKey, keptWordsWaiting, whenKeptWordsSettle } from "./player/kept-words.ts";
-import { inUse, unsentChoice, watchTouched, whenReleased } from "./live-guard.ts";
+import { inUse, unsentChoice, whenReleased } from "./live-guard.ts";
 
 /** What a stage page holds its live connection with. */
 export interface LivePage {
@@ -17,8 +17,8 @@ export interface LivePage {
   readonly baseline: string | null;
   readonly readFrame: () => Promise<StudioProductionFrameView>;
   readonly readView: () => Promise<StudioStageView>;
-  /** Draws the page again from fresh reads. It settles when the page has been drawn (or the draw was dropped), so a refresh can wait on it. `deferred` says the draw was not made because a person had begun something. */
-  readonly redraw: () => Promise<void | "deferred">;
+  /** Draws the page again from fresh reads. It settles when the page has been drawn (or the draw was dropped), so a refresh can wait on it. `deferred` says the draw was not made because a person had begun something, and `failed` that a read failed for a reason to wait out. */
+  readonly redraw: () => Promise<void | "deferred" | "failed">;
 }
 
 /** What the page check asks of the page it holds, apart from the reads. */
@@ -45,16 +45,34 @@ export function pageCheckUi(rest: Omit<PageCheckUi, "typedWords" | "busy">): Pag
 }
 
 /**
+ * Whether a failed read is one the page waits out: the network, a 5xx, a request that timed out or was turned away for rate. Anything else is
+ * the studio's answer (signed out, no access, not found, refused) and is terminal.
+ */
+export function transient(error: unknown): boolean {
+  return !(error instanceof ApiError) || error.status >= 500 || error.status === 408 || error.status === 429;
+}
+
+/**
  * The redraw a live refresh makes. `draw` reads what it needs, which takes time, and then asks `mayDraw` at the moment it would replace
  * the page: when a person has begun something since the refresh decided to draw (a choice, a field, a recording), `mayDraw` says no, `draw`
  * leaves the page as it is, and this answers `deferred` so the refresh is held until they have finished.
+ *
+ * A read that fails for a transient reason replaces nothing: this answers `failed`, the page keeps its state, and the refresh reads again at the
+ * poll cadence. Only a terminal answer (`terminal`) may replace the screen, and never over what a person has not sent: then `terminal` is told it
+ * is `held` and says what happened on the page's status line instead.
  */
-export async function liveRedraw(draw: (mayDraw: () => boolean) => Promise<void>): Promise<void | "deferred"> {
+export async function liveRedraw(draw: (mayDraw: () => boolean) => Promise<void>, terminal: (error: unknown, held: boolean) => Promise<void>): Promise<void | "deferred" | "failed"> {
   let held = false;
-  await draw(() => {
+  try {
+    await draw(() => {
+      held = unsentChoice() !== null || inUse();
+      return !held;
+    });
+  } catch (error) {
+    if (transient(error)) return "failed";
     held = unsentChoice() !== null || inUse();
-    return !held;
-  });
+    await terminal(error, held);
+  }
   return held ? "deferred" : undefined;
 }
 
@@ -96,7 +114,9 @@ export async function checkPage(page: LivePage, frameJson: string, ui: PageCheck
       ui.recheckWhenIdle?.();
       return "held";
     }
-    if ((await page.redraw()) === "deferred") {
+    const redrawn = await page.redraw();
+    if (redrawn === "failed") return "failed";
+    if (redrawn === "deferred") {
       ui.deferred?.();
       ui.recheckWhenIdle?.();
       return "held";
@@ -109,13 +129,12 @@ export async function checkPage(page: LivePage, frameJson: string, ui: PageCheck
 }
 
 /**
- * What a refresh does with the outcome of a check. The page's notice that a change is waiting stays until a read has settled it: a read that
- * failed leaves the notice up and is read again (`retry`), because the event that asked for it is used up and an otherwise healthy stream may
- * deliver nothing else.
+ * What a refresh does with the outcome of a check. A read that failed is read again (`retry`), because the event that asked for it is used up
+ * and an otherwise healthy stream may deliver nothing else. The page's notice that a change is waiting is never removed here: only a redraw of
+ * this stage, which replaces the page, removes it, so a frame-only read, a read for another stage, or a failed read leaves it up.
  */
-export function settleNotice(outcome: "settled" | "held" | "failed", retry: () => void): void {
+export function afterCheck(outcome: "settled" | "held" | "failed", retry: () => void): void {
   if (outcome === "failed") retry();
-  else if (outcome === "settled") document.querySelector(".live-new-version")?.remove();
 }
 
 /**
@@ -152,6 +171,26 @@ let letGo: (() => void) | null = null;
 const LOST = "The studio cannot be reached. What you see may be out of date. Anything you are typing is kept.";
 /** Said, politely and without moving focus, while a change is held back until the person has finished what they are doing. */
 const DEFERRED = "This page has changed. It will update when you finish here.";
+/** Said when the change is held back by a draft: what shows the update. */
+const DRAFT_HELD = "This page has changed. Send or cancel what you have written here to show the update.";
+
+/**
+ * The page's one polite status line for a change that is held back (`.live-new-version`, in the work area). It says what is waiting and what
+ * will show it, and it stays until a redraw of this stage replaces the page: nothing else removes it. A line that says what the studio
+ * refused (`refused`) is not overwritten by the plain "has changed" words.
+ */
+export function liveNotice(words: string, refused = false): void {
+  const work = document.getElementById("work");
+  if (work === null) return;
+  const shown = document.querySelector<HTMLElement>(".live-new-version");
+  if (shown !== null) {
+    if (shown.dataset["refused"] === "true" && !refused) return;
+    shown.textContent = words;
+    if (refused) shown.dataset["refused"] = "true";
+  } else {
+    work.prepend(h("p", { class: "status-line live-new-version", role: "status", "data-refused": refused ? "true" : null }, words));
+  }
+}
 
 /**
  * The line a page says when the studio cannot be reached, and `Back online.` for a moment when it is again (L-K 4.2). It writes
@@ -201,17 +240,13 @@ export function holdLive(page: LivePage): void {
     const field = unsentChoice();
     if (field === null || version === null) return;
     const kept = field instanceof HTMLTextAreaElement || (field instanceof HTMLInputElement && field.type !== "radio" && field.type !== "checkbox") ? "text" : "choice";
-    const words = `This stage has a new version. Your ${kept} is kept: check it against version ${version} before you send it.`;
+    const words = `This stage has a new version. Your ${kept} is kept: check it against version ${version} before you send it. Sending or cancelling it shows the update.`;
     const shown = document.querySelector(".live-new-version");
     if (shown !== null) shown.textContent = words;
     else (field.closest("form") ?? field).after(h("p", { class: "status-line live-new-version", role: "status" }, words));
   };
-  /** A polite line, for a change held back that has no new version to name: the page has changed and will update when the person is done. */
-  const deferred = (): void => {
-    const work = document.getElementById("work");
-    if (work === null || document.querySelector(".live-new-version") !== null) return;
-    work.prepend(h("p", { class: "status-line live-new-version", role: "status" }, DEFERRED));
-  };
+  /** The polite line for a change held back: the page has changed, and what will show it (sending or cancelling a draft, or finishing in a field). */
+  const deferred = (): void => liveNotice(unsentChoice() !== null ? DRAFT_HELD : DEFERRED);
   const env = browserLiveEnv(page.csrfToken);
   const check = async (viewNamed: boolean): Promise<void> => {
     const outcome = await checkPage(page, frameJson, pageCheckUi({
@@ -221,7 +256,7 @@ export function holdLive(page: LivePage): void {
       deferred,
       newVersion,
     }), viewNamed);
-    settleNotice(outcome, retry.queue);
+    afterCheck(outcome, retry.queue);
   };
   // One read at a time and at most one in 500 ms; a change that arrives while a read runs queues one more after it, so none is lost.
   const refresh = coalescedRefresh({ read: check, gapMs: REREAD_MS, after: env.after });
@@ -240,7 +275,6 @@ export function holdLive(page: LivePage): void {
     onReset: () => refresh.touch(true),
   }, browserLiveEnv(page.csrfToken), { after: page.baseline });
   live.setStage(page.stageId);
-  const stopTouched = watchTouched();
   const stop = (): void => {
     live.stop();
     refresh.stop();
@@ -248,7 +282,6 @@ export function holdLive(page: LivePage): void {
     recheck.cancel();
     idle.cancel();
     retry.cancel();
-    stopTouched();
     if (letGo === stop) letGo = null;
   };
   letGo = stop;
