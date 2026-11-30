@@ -140,8 +140,13 @@ export async function runStudioMastersWork(rt: StudioRuntime, address: StudioAdd
     }
     const files: MastersOutputs["masters"][number]["files"] = [];
     const put = async (kind: "captions" | "transcript" | "chapters", value: string, mediaType: string) => {
-      const file = await rt.media!.store.put(owner, new TextEncoder().encode(value), mediaType, guard);
-      files.push({ kind, digest: file.digest, bytes: file.bytes, mediaType, name: studioSidecarFilename(brief.value.title, id, kind) });
+      try {
+        const file = await rt.media!.store.put(owner, new TextEncoder().encode(value), mediaType, guard);
+        files.push({ kind, digest: file.digest, bytes: file.bytes, mediaType, name: studioSidecarFilename(brief.value.title, id, kind) });
+      } catch (error) {
+        if (error instanceof StudioDeliveryClaimLost || error instanceof StudioDeliverySuperseded || error instanceof StudioWorkStopped) throw error;
+        throw new StudioDeliveryFailure("store_failed", `the ${kind} file could not be stored`, id);
+      }
     };
     if (spec.kind === "picture" && spec.captionFormat === "webvtt") await put("captions", studioWebVtt(captionDoc.value.cues, rate), "text/vtt");
     if (spec.kind === "sound" && spec.transcript === "webvtt") await put("transcript", studioWebVtt(captionDoc.value.cues, rate), "text/vtt");

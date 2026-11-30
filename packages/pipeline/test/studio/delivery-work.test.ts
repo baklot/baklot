@@ -120,6 +120,11 @@ describe("delivery work", () => {
     const unlaunched = await setup(false);
     await advanceStudioDeliveryWork(unlaunched.rt, address, act);
     expect((await readStudioMasterWork(unlaunched.db, address, "UTC", unlaunched.rt.clock!())).state).toBe("stale");
+    const running = await setup(true);
+    const [runningId] = await advanceStudioDeliveryWork(running.rt, address, act);
+    run = async (lease) => { running.advance(15 * 60_000 + 1); await lease.assertHeld(); return { kind: "masters", masters: [] }; };
+    await expect(runStudioDeliveryWork(running.rt, address, runningId!, { runner: "expired" })).rejects.toBeInstanceOf(StudioDeliveryClaimLost);
+    expect(await readStudioMasterWork(running.db, address, "UTC", running.rt.clock!())).toMatchObject({ state: "stale", again: true, workId: runningId });
   });
   test("finished date is displayed in the reader's time zone", async () => {
     const { rt, db } = await setup(true);
@@ -169,6 +174,20 @@ describe("delivery work", () => {
     expect(second).not.toBe(first);
     expect(await readLatestStudioDeliveryWork(db, address, "masters")).toMatchObject({ workId: second, state: "queued", attempt: 2, epoch: holdId });
     expect(await advanceStudioDeliveryWork(rt, address, again)).toEqual([second]);
+  });
+  test("resume advances only named matching work once under the hold epoch", async () => {
+    const { rt, db, calls, advance } = await setup();
+    const [first] = await advanceStudioDeliveryWork(rt, address, act);
+    await setHold(db, released);
+    const mismatch = { kind: "resume", holdId, person, entries: [{ kind: "masters", inputDigest: `sha256:${"2".repeat(64)}`, prior: first! }] } as const;
+    expect(await advanceStudioDeliveryWork(rt, address, mismatch)).toEqual([]);
+    const resume = { kind: "resume", holdId, person, entries: [{ kind: "masters", inputDigest: digest, prior: first! }] } as const;
+    const [next] = await advanceStudioDeliveryWork(rt, address, resume);
+    expect(next).not.toBe(first);
+    expect(await readLatestStudioDeliveryWork(db, address, "masters")).toMatchObject({ state: "queued", epoch: holdId, attempt: 2, startedBy: { kind: "resume", id: holdId, person } });
+    advance(60_001);
+    expect(await advanceStudioDeliveryWork(rt, address, resume)).toEqual([]);
+    expect(calls).toEqual([first!, next!]);
   });
   test("expired claim cannot publish or settle", async () => {
     const { rt, db, advance } = await setup();

@@ -6,10 +6,10 @@ import { studioMasterToolOf } from "../../../../apps/studio/server/delivery-jobs
 import type { StudioServerDeps } from "../../../../apps/studio/server/deps.ts";
 import type { StudioLocalStack } from "../../../../apps/studio/server/local-stack.ts";
 import { acceptDeliveryFixtureStage, seedDeliveryCut, writeDeliveryFixturePrograms, writeDeliveryFixtureSpecifications } from "../../../../apps/studio/proof/fixtures/delivery-production.ts";
-import { ADDRESS, OPTIONS, clock, runGate, writeNamedDocument, type Seeded } from "./fixtures/produce-flow.ts";
+import { ADDRESS, OPTIONS, clock, person, runGate, writeNamedDocument, type Seeded } from "./fixtures/produce-flow.ts";
 import { studioRuntime } from "./fixtures/l-prod-world.ts";
 import { CUT_UNIT, DELIVER_UNIT, studioArtifactIndexPath } from "../../src/hosted/studio/contract.ts";
-import { advanceStudioDeliveryWork, readLatestStudioDeliveryWork, runStudioDeliveryWork, StudioDeliveryFailure, StudioDeliverySuperseded, type StudioDeliveryLease } from "../../src/hosted/studio/delivery/work.ts";
+import { advanceStudioDeliveryWork, readLatestStudioDeliveryWork, runStudioDeliveryWork, StudioDeliveryClaimLost, StudioDeliveryFailure, StudioDeliverySuperseded, type StudioDeliveryLease } from "../../src/hosted/studio/delivery/work.ts";
 import { runStudioPackageWork, studioPackageStart } from "../../src/hosted/studio/delivery/package.ts";
 import { advanceFinalLock } from "../../src/hosted/studio/editorial/finishing-advance.ts";
 import { lockStudioProduce, resolveStudioUnits } from "../../src/hosted/studio/lock.ts";
@@ -17,7 +17,7 @@ import { stage as packageStage } from "../../src/hosted/studio/stages/package.ts
 import type { StudioRuntime } from "../../src/hosted/studio/contract.ts";
 import type { StudioMeasurePort } from "../../src/hosted/studio/instruments/media/port.ts";
 import type { DeliveryWork } from "../../../core/src/studio/delivery-work.ts";
-import { StateConflict } from "../../src/hosted/production-state.ts";
+import { StateConflict, hostedAccountKey, hostedActionPath, type Action, type StateDatabase, type StateTransaction } from "../../src/hosted/production-state.ts";
 import { validateReviewSource } from "../../../core/src/studio/review-media.ts";
 import { validateScript } from "../../../core/src/studio/documents/script.ts";
 import { readStudioArtifact, writeStudioArtifact } from "../../src/hosted/studio/artifact-store.ts";
@@ -26,15 +26,18 @@ import { studioPackageCheckPassed } from "../../src/hosted/studio/delivery/packa
 import type { Json } from "../../src/hosted/production-state.ts";
 import { studioReviewMediaFor } from "../../src/hosted/studio/review-media.ts";
 import { hostedProductionPath } from "../../src/hosted/production-state.ts";
+import { StudioReviewWorkFullError } from "../../src/hosted/studio/review-media-index.ts";
+import { STUDIO_RESUME_HOLD_FORMAT, studioResumeHoldPath, type StudioResumeHold } from "../../src/hosted/studio/resume-hold.ts";
 
 const lease: StudioDeliveryLease = { epoch: null, renew: async () => {}, assertHeld: async () => {} };
 const scoped = (run: () => Promise<void>) => withArtifactScope({ untilMs: Date.now() + 300_000 }, run);
+const isPackageGate = (action: Action): boolean => action.payload !== null && typeof action.payload === "object" && !Array.isArray(action.payload) && action.payload.gate === "package";
 
 /**
  * The seeded cut with picture, sound and Final checks accepted, and its masters made and locked. Captions run to `captionEnd`:
  * 89 fits the 90-frame cut.
  */
-async function packageWorld(captionEnd = 89): Promise<{ world: Seeded; rt: StudioRuntime }> {
+async function packageWorld(captionEnd = 89, observe?: (world: Seeded) => void): Promise<{ world: Seeded; rt: StudioRuntime }> {
   const world = await seedDeliveryCut();
   const sourceScript = validateScript((await readStudioArtifact(world.db, { ...ADDRESS, artifactId: "script" }))?.content);
   if (!sourceScript.valid) throw new Error("invalid script fixture");
@@ -50,6 +53,7 @@ async function packageWorld(captionEnd = 89): Promise<{ world: Seeded; rt: Studi
   await advanceFinalLock(rt, ADDRESS);
   await writeDeliveryFixtureSpecifications(world);
   await acceptDeliveryFixtureStage(world, "master-spec");
+  observe?.(world);
   const [mastersId] = await advanceStudioDeliveryWork(rt, ADDRESS, { kind: "state", cause: "masters" });
   const masters = await runStudioDeliveryWork(rt, ADDRESS, mastersId!, { runner: "test" });
   expect(masters.state, JSON.stringify(masters.failure)).toBe("finished");
@@ -83,6 +87,7 @@ test("a locked cut packs a handoff, its review source validates, and the gate ha
     const { world, rt } = await packageWorld();
     const pack = await packageRun(rt);
     expect(pack.state, JSON.stringify(pack.failure)).toBe("finished");
+    expect(await advanceStudioDeliveryWork(rt, ADDRESS, { kind: "state", cause: "already-finished" })).toEqual([]);
     expect(await studioPackageStart(rt, ADDRESS)).toBeNull();
     if (pack.outputs?.kind !== "package") throw new Error("missing package outputs");
     expect(pack.outputs.gate).toBeNull();
@@ -175,6 +180,80 @@ test("an archive that fails verification writes no manifest and fails handoff_in
     await expect(attempt).rejects.toBeInstanceOf(StudioDeliveryFailure);
     await expect(attempt).rejects.toMatchObject({ code: "handoff_invalid" });
     expect(await readStudioArtifact(world.db, { ...ADDRESS, artifactId: "delivery-manifest" })).toBeNull();
+  });
+}, 300_000);
+
+test("archive and content store errors fail the package while a lost delivery claim propagates", async () => {
+  await scoped(async () => {
+    const { rt } = await packageWorld();
+    let fault = "application/zip", lost = false;
+    const media = rt.media!;
+    const store = new Proxy(media.store, { get(target, key) {
+      if (key === "artifactStore") return (...args: Parameters<typeof target.artifactStore>) => {
+        const sink = target.artifactStore(...args);
+        return new Proxy(sink, { get(artifact, member) {
+          if (member === "put") return async (source: Uint8Array | string, mediaType: string) => {
+            if (mediaType === fault) throw lost ? new StudioDeliveryClaimLost() : new Error("storage down");
+            return artifact.put(source, mediaType);
+          };
+          const value = Reflect.get(artifact, member, artifact);
+          return typeof value === "function" ? value.bind(artifact) : value;
+        } });
+      };
+      const value = Reflect.get(target, key, target);
+      return typeof value === "function" ? value.bind(target) : value;
+    } });
+    const faulty = { ...rt, media: { ...media, store } };
+    const first = await packageRun(faulty);
+    expect(first).toMatchObject({ state: "failed", failure: { code: "store_failed" } });
+    fault = "application/json";
+    const [second] = await advanceStudioDeliveryWork(faulty, ADDRESS, { kind: "again", stageId: "package", person: person(ADDRESS.accountId) });
+    const failed = await runStudioDeliveryWork(faulty, ADDRESS, second!, { runner: "content-fault" });
+    expect(failed).toMatchObject({ state: "failed", failure: { code: "store_failed" } });
+    fault = "application/zip";
+    lost = true;
+    const [third] = await advanceStudioDeliveryWork(faulty, ADDRESS, { kind: "again", stageId: "package", person: person(ADDRESS.accountId) });
+    await expect(runStudioDeliveryWork(faulty, ADDRESS, third!, { runner: "claim-lost" })).rejects.toBeInstanceOf(StudioDeliveryClaimLost);
+  });
+}, 300_000);
+
+test("a full review queue fails the package instead of leaving it running", async () => {
+  await scoped(async () => {
+    const { world, rt } = await packageWorld();
+    const db: StateDatabase = {
+      get: world.db.get.bind(world.db), listActions: world.db.listActions.bind(world.db),
+      transaction: <T>(body: (tx: StateTransaction) => Promise<T>) => world.db.transaction((tx) => body({
+        ...tx,
+        create: (path, value) => {
+          if (/\/reviewMedia\/rm_[a-f0-9]+$/.test(path)) throw new StudioReviewWorkFullError();
+          tx.create(path, value);
+        },
+      })),
+    };
+    const pack = await packageRun({ ...rt, db });
+    expect(pack).toMatchObject({ state: "failed", failure: { code: "store_failed", detail: "the handoff review copy could not be made" } });
+  });
+}, 300_000);
+
+test("another outstanding action leaves a finished package eligible for a later gate", async () => {
+  await scoped(async () => {
+    const { world, rt } = await packageWorld();
+    let refuse = true;
+    const db: StateDatabase = {
+      get: world.db.get.bind(world.db), listActions: world.db.listActions.bind(world.db),
+      transaction: <T>(body: (tx: StateTransaction) => Promise<T>) => world.db.transaction((tx) => body({
+        ...tx,
+        create: (path, value) => {
+          if (refuse && path.includes("/actions/")) { refuse = false; throw new StateConflict("an action is outstanding"); }
+          tx.create(path, value);
+        },
+      })),
+    };
+    const packed = await packageRun({ ...rt, db });
+    expect(packed).toMatchObject({ state: "finished", outputs: { gate: null } });
+    const [retry] = await advanceStudioDeliveryWork(rt, ADDRESS, { kind: "state", cause: "gate-due" });
+    expect(retry).toBeDefined();
+    expect(retry).not.toBe(packed.workId);
   });
 }, 300_000);
 
@@ -272,6 +351,103 @@ test("a package resumes when review media exists but the gate was not enqueued",
     expect(resumed.state).toBe("finished");
     expect(resumed.outputs?.kind === "package" && resumed.outputs.gate?.result).toBe("pass");
     expect((await readStudioArtifact(world.db, { ...ADDRESS, artifactId: "delivery-manifest" }))?.revision).toEqual(manifest.revision);
+  });
+}, 300_000);
+
+test("a Pause and Resume between the review copy and the gate admits no gate under the new epoch", async () => {
+  await scoped(async () => {
+    const control = await packageWorld();
+    const completed = await packageRun(control.rt);
+    expect(completed.state).toBe("finished");
+    const controlGates = (await control.world.db.listActions(hostedAccountKey(ADDRESS.accountId), ADDRESS.productionId)).filter(isPackageGate);
+    expect(controlGates).toHaveLength(1);
+    expect(controlGates[0]?.authorizedEpoch ?? null).toBe(completed.epoch ?? null);
+
+    const { world, rt } = await packageWorld();
+    const [id] = await advanceStudioDeliveryWork(rt, ADDRESS, { kind: "state", cause: "before-pause" });
+    let reviewCommitted = false, moved = false;
+    const holdId = "03f16684-cb07-4897-82d8-0dbba29f369c";
+    const owner = { kind: "person" as const, accountId: ADDRESS.accountId };
+    const hold: StudioResumeHold = {
+      format: STUDIO_RESUME_HOLD_FORMAT, holdId, archivedAt: new Date(clock()).toISOString(), archivedBy: owner,
+      source: { kind: "pause_act", id: "pause" }, state: "released",
+      release: { previewDigest: `sha256:${"1".repeat(64)}`, at: new Date(clock()).toISOString(), by: owner }, wake: "done",
+    };
+    const db: StateDatabase = {
+      get: async <T>(path: string): Promise<T | null> => {
+        if (reviewCommitted && !moved && path.includes("/actions/")) {
+          moved = true;
+          await world.db.transaction(async (tx) => tx.set(studioResumeHoldPath(ADDRESS), hold));
+        }
+        return world.db.get<T>(path);
+      },
+      listActions: world.db.listActions.bind(world.db),
+      transaction: <T>(body: (tx: StateTransaction) => Promise<T>) => world.db.transaction((tx) => body({
+        ...tx,
+        create: (path, value) => {
+          if (/\/reviewMedia\/rm_[a-f0-9]+$/.test(path)) reviewCommitted = true;
+          tx.create(path, value);
+        },
+      })),
+    };
+    await expect(runStudioDeliveryWork({ ...rt, db }, ADDRESS, id!, { runner: "stale" })).rejects.toThrow("work_epoch_changed");
+    expect(moved).toBe(true);
+    const gates = (await world.db.listActions(hostedAccountKey(ADDRESS.accountId), ADDRESS.productionId)).filter(isPackageGate);
+    expect(gates).toHaveLength(0);
+    expect(await readLatestStudioDeliveryWork(world.db, ADDRESS, "package")).toMatchObject({ workId: id, state: "running", epoch: null });
+  });
+}, 300_000);
+
+test("package work stopped after its gate is reclaimed after its lease and reuses the manifest, copy and gate", async () => {
+  await scoped(async () => {
+    const { world, rt } = await packageWorld();
+    let now = clock();
+    const runtime = { ...rt, clock: () => now };
+    const [id] = await advanceStudioDeliveryWork(runtime, ADDRESS, { kind: "state", cause: "before-crash" });
+    await expect(runStudioDeliveryWork(runtime, ADDRESS, id!, { runner: "crashed", execute: {
+      masters: async () => { throw new Error("unexpected masters"); },
+      package: async (...args) => { await runStudioPackageWork(...args); throw new Error("crash after gate"); },
+    } })).rejects.toThrow("crash after gate");
+    const manifest = await readStudioArtifact(world.db, { ...ADDRESS, artifactId: "delivery-manifest" });
+    if (!manifest) throw new Error("missing manifest");
+    const media = await studioReviewMediaFor(world.db, ADDRESS, "package", manifest.revision.revision);
+    const gates = (await world.db.listActions(hostedAccountKey(ADDRESS.accountId), ADDRESS.productionId)).filter(isPackageGate);
+    expect(media).not.toBeNull();
+    expect(gates).toHaveLength(1);
+    now += 16 * 60_000;
+    expect(await advanceStudioDeliveryWork(runtime, ADDRESS, { kind: "state", cause: "recover" })).toEqual([id]);
+    const resumed = await runStudioDeliveryWork({ ...runtime, measure: measuring("pass") }, ADDRESS, id!, { runner: "resumed" });
+    expect(resumed.state).toBe("finished");
+    expect(resumed.outputs?.kind === "package" && resumed.outputs.gate).toEqual({ actionId: gates[0]!.id, result: "pass" });
+    expect((await readStudioArtifact(world.db, { ...ADDRESS, artifactId: "delivery-manifest" }))?.revision).toEqual(manifest.revision);
+    expect((await studioReviewMediaFor(world.db, ADDRESS, "package", manifest.revision.revision))?.record.id).toBe(media?.record.id);
+    expect(await world.db.get<Action>(hostedActionPath(ADDRESS.accountId, gates[0]!.id))).toMatchObject({ id: gates[0]!.id, status: "succeeded" });
+    expect(await advanceStudioDeliveryWork(runtime, ADDRESS, { kind: "state", cause: "already-finished" })).toEqual([]);
+  });
+}, 300_000);
+
+test("masters and package write no budget, reservation, operation or accounting document and enqueue no paid action", async () => {
+  await scoped(async () => {
+    const writes: { path: string; value: unknown }[] = [];
+    const { rt } = await packageWorld(89, (world) => {
+      const transaction = world.db.transaction.bind(world.db);
+      world.db.transaction = <T>(body: (tx: StateTransaction) => Promise<T>) => {
+        const pending: typeof writes = [];
+        return transaction((tx) => body({
+          ...tx,
+          create: (path, value) => { pending.push({ path, value }); tx.create(path, value); },
+          set: (path, value) => { pending.push({ path, value }); tx.set(path, value); },
+          delete: (path) => { pending.push({ path, value: null }); tx.delete(path); },
+        })).then((value) => { writes.push(...pending); return value; });
+      };
+    });
+    const packed = await packageRun(rt);
+    expect(packed.state).toBe("finished");
+    expect(writes.some(({ path }) => path.includes("/artifacts/"))).toBe(true);
+    expect(writes.filter(({ path }) => /\/[^/]*(?:budget|reservation|operation|accounting)[^/]*(?:\/|$)/i.test(path))).toEqual([]);
+    const actions = writes.filter(({ path }) => path.includes("/actions/"));
+    expect(actions.length).toBeGreaterThan(0);
+    expect(actions.filter(({ value }) => value !== null && typeof value === "object" && "paid" in value && value.paid === true)).toEqual([]);
   });
 }, 300_000);
 

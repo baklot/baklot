@@ -3,6 +3,7 @@ import { mkdtemp, readFile, rm, stat } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { ArtifactDigest } from "../../../../../core/src/domain.ts";
+import type { StoredArtifact } from "../../../../../core/src/ports.ts";
 import type { ArtifactRef, CreativeStation } from "../../../../../core/src/studio/common.ts";
 import type { DeliveryWork, MastersOutputs, PackageOutputs } from "../../../../../core/src/studio/delivery-work.ts";
 import { validateDeliverables } from "../../../../../core/src/studio/documents/deliverables.ts";
@@ -16,7 +17,7 @@ import { hostedActionPath, hostedProductionPath, ProductionRepository, StateConf
 import { readStudioArtifact, writeStudioArtifact } from "../artifact-store.ts";
 import { loadHistory } from "../../state-history.ts";
 import { DELIVER_UNIT, studioArtifactPointerPath, studioDigest, studioProductionScope, type StudioArtifactSnapshot, type StudioBindingState, type StudioRuntime } from "../contract.ts";
-import { assertStudioArtifactDerivable, enqueueStudioGateAction, readStudioProductionView, type StudioGateEnqueued } from "../controller.ts";
+import { assertStudioArtifactDerivable, enqueueStudioGateAction, readStudioProductionView, StudioControllerRefused } from "../controller.ts";
 import type { StudioAddress } from "../controller-core.ts";
 import { graphStateOf } from "../evaluation.ts";
 import { studioArtifactCurrency, studioEvidenceNodes, studioGateBinding } from "../graph.ts";
@@ -27,13 +28,15 @@ import { studioProduceLockCurrent } from "../lock.ts";
 import { runStudioGate } from "../loop.ts";
 import { STUDIO_GATE_RELEASE } from "../release-data.ts";
 import { requestStudioReviewMedia, studioReviewMediaFor } from "../review-media.ts";
+import { StudioReviewWorkFullError } from "../review-media-index.ts";
+import { StudioWorkStopped } from "../resume-hold.ts";
 import { readStageBinding, readStageCalls, readStageNotes, readStageNoteSends, noteStates, stageCallState } from "../stage-calls.ts";
 import { loadStudioStageRegistry } from "../stage-registry.ts";
 import { finishingLock } from "../editorial/finishing-candidates.ts";
 import { cutModelOfVersion } from "../editorial/cut-model.ts";
 import { buildStudioHandoffTimeline } from "./handoff.ts";
 import { studioHandoffFilename } from "./sidecars.ts";
-import { readLatestStudioDeliveryWork, StudioDeliveryFailure, StudioDeliverySuperseded, type StudioDeliveryLease } from "./work.ts";
+import { readLatestStudioDeliveryWork, studioDeliveryFencedDatabase, StudioDeliveryClaimLost, StudioDeliveryFailure, StudioDeliverySuperseded, type StudioDeliveryLease } from "./work.ts";
 
 const ref = (a: StudioArtifactSnapshot): ArtifactRef => ({ artifactId: a.artifactId, revision: a.revision, digest: a.digest });
 const stages = ["cut", "continuity", "sound-edit", "cut-review", "picture", "mix", "titles-captions", "qc"] as const satisfies readonly CreativeStation[];
@@ -106,7 +109,8 @@ export async function studioPackageStart(rt: StudioRuntime, address: StudioAddre
     const media = await studioReviewMediaFor(rt.db, address, "package", manifest.revision);
     const gateId = packageGateActionId(rt, address, inputs.state);
     const action = gateId === null ? null : await rt.db.get<Action>(hostedActionPath(address.accountId, gateId));
-    if (media !== null && media.state.state !== "failed" &&
+    const previous = await readLatestStudioDeliveryWork(rt.db, address, "package");
+    if (previous?.state === "finished" && previous.inputDigest === inputs.digest && media !== null && media.state.state !== "failed" &&
       action !== null && (action.status === "succeeded" || action.status === "pending" || action.status === "running")) return null;
   }
   return { inputDigest: inputs.digest };
@@ -198,8 +202,15 @@ export async function runStudioPackageWork(rt: StudioRuntime, address: StudioAdd
     const verified = await (ports.verifyArchive ?? verifyTimelineArchive)(path);
     if (!verified.valid || verified.mediaCount !== 1) throw new StudioDeliveryFailure("handoff_invalid", verified.errors.join("; ") || "the archive must contain one media file");
     await lease.assertHeld();
-    const archive = await store.put(path, "application/zip");
-    const content = await store.put(new TextEncoder().encode(text), "application/json");
+    let archive: StoredArtifact;
+    let content: StoredArtifact;
+    try {
+      archive = await store.put(path, "application/zip");
+      content = await store.put(new TextEncoder().encode(text), "application/json");
+    } catch (error) {
+      if (error instanceof StudioDeliveryClaimLost || error instanceof StudioDeliverySuperseded || error instanceof StudioWorkStopped) throw error;
+      throw new StudioDeliveryFailure("store_failed", "the handoff file could not be stored");
+    }
     const outputs: Record<string, unknown> = {};
     for (const item of input.outputs) {
       const media = await rt.media.store.stat(address, item.master.digest);
@@ -230,30 +241,44 @@ export async function runStudioPackageWork(rt: StudioRuntime, address: StudioAdd
     const { stage } = await import("../stages/package.ts");
     const reviewSource = await stage.reviewSource?.(rt, address, revision!.revision, "package");
     if (!reviewSource) throw new StudioDeliveryFailure("store_failed", "the package review source is unavailable");
-    await requestStudioReviewMedia({ ...rt, media: rt.media }, address, reviewSource, null, async (tx) => guard(tx));
-    const options = { release: rt.release ?? STUDIO_GATE_RELEASE, ...(rt.clock ? { clock: rt.clock } : {}), maxClockSkewMs: rt.maxClockSkewMs };
-    // Idempotent: a rerun reuses the package gate action its binding already has, so a settled action is never enqueued again.
-    const gateId = packageGateActionId(rt, address, (await readStudioProductionView(rt.db, address, rt.release ?? STUDIO_GATE_RELEASE)).state);
-    const prior = gateId === null ? null : await rt.db.get<Action>(hostedActionPath(address.accountId, gateId));
-    let gate: PackageOutputs["gate"] = prior === null ? null : settledGate(prior);
-    if (prior === null) {
-      let enqueued: StudioGateEnqueued | null = null;
+    try {
+      const review = await requestStudioReviewMedia({ ...rt, media: rt.media }, address, reviewSource, null, async (tx) => guard(tx), lease.epoch);
+      if (review.state.state === "failed" && !review.started) throw new StudioDeliveryFailure("store_failed", "the handoff review copy could not be made");
+    } catch (error) {
+      if (error instanceof StudioReviewWorkFullError) throw new StudioDeliveryFailure("store_failed", "the handoff review copy could not be made");
+      throw error;
+    }
+    const options = { release: rt.release ?? STUDIO_GATE_RELEASE, ...(rt.clock ? { clock: rt.clock } : {}), maxClockSkewMs: rt.maxClockSkewMs, expectedEpoch: lease.epoch };
+    const fenced = studioDeliveryFencedDatabase(rt.db, lease);
+    const gateId = packageGateActionId(rt, address, (await readStudioProductionView(fenced, address, options.release)).state);
+    let action = gateId === null ? null : await fenced.get<Action>(hostedActionPath(address.accountId, gateId));
+    if (action === null) {
       try {
-        enqueued = await enqueueStudioGateAction(rt.db, address, { unit: DELIVER_UNIT, gate: "package", authority: "instrument" }, options);
+        action = (await enqueueStudioGateAction(fenced, address, { unit: DELIVER_UNIT, gate: "package", authority: "instrument" }, options)).action;
       } catch (error) {
-        // A racing run enqueued the same binding first: reuse its action. Any other refusal is the caller's.
-        const raced = error instanceof StateConflict && gateId !== null ? await rt.db.get<Action>(hostedActionPath(address.accountId, gateId)) : null;
-        if (raced === null) throw error;
-        gate = settledGate(raced);
-      }
-      if (enqueued !== null && rt.measure) {
-        const repository = new ProductionRepository(rt.db, address.accountId, { maxClockSkewMs: rt.maxClockSkewMs, ...(rt.clock ? { clock: rt.clock } : {}) });
-        const claim = await repository.claim(address.productionId, enqueued.action.id, enqueued.production.revision, "studio-delivery", randomUUID(), rt.leaseMs);
-        if (claim) {
-          const done = await runStudioGate(rt.db, address, claim, enqueued.production.revision, { isProven: rt.isProven, catalog: rt.catalog, measure: rt.measure, editJudge: rt.editJudge, release: options.release, clock: rt.clock, leaseMs: rt.leaseMs, maxClockSkewMs: rt.maxClockSkewMs });
-          const result = done.evidence.result;
-          gate = { actionId: done.action.id, result: result === "pass" ? "pass" : result === "fail" ? "fail" : "held" };
+        if (error instanceof StudioDeliveryClaimLost || error instanceof StudioDeliverySuperseded || error instanceof StudioWorkStopped) throw error;
+        if (error instanceof StudioControllerRefused) {
+          const detail = Buffer.from(error.reasons.join("; ") || error.message);
+          let length = Math.min(detail.length, 500);
+          while (length > 0 && length < detail.length && (detail[length]! & 0xc0) === 0x80) length--;
+          throw new StudioDeliveryFailure("gate_unavailable", detail.subarray(0, length).toString("utf8"));
         }
+        if (!(error instanceof StateConflict)) throw error;
+        action = gateId === null ? null : await fenced.get<Action>(hostedActionPath(address.accountId, gateId));
+      }
+    }
+    if (action?.status === "failed") throw new StudioDeliveryFailure("gate_unavailable", "the package check failed to run");
+    let gate: PackageOutputs["gate"] = action === null ? null : settledGate(action);
+    const now = (rt.clock ?? Date.now)();
+    if (action && rt.measure && (action.status === "pending" || (action.status === "running" && (action.expiresAtMs === null || action.expiresAtMs <= now - rt.maxClockSkewMs)))) {
+      const production = await fenced.get<Production>(hostedProductionPath(address.accountId, address.productionId));
+      if (!production) throw new StateConflict("production not found");
+      const repository = new ProductionRepository(fenced, address.accountId, { maxClockSkewMs: rt.maxClockSkewMs, ...(rt.clock ? { clock: rt.clock } : {}) });
+      const claim = await repository.claim(address.productionId, action.id, production.revision, "studio-delivery", randomUUID(), rt.leaseMs, lease.epoch);
+      if (claim) {
+        const done = await runStudioGate(fenced, address, claim, production.revision, { isProven: rt.isProven, catalog: rt.catalog, measure: rt.measure, editJudge: rt.editJudge, release: options.release, clock: rt.clock, leaseMs: rt.leaseMs, maxClockSkewMs: rt.maxClockSkewMs, expectedEpoch: lease.epoch });
+        const result = done.evidence.result;
+        gate = { actionId: done.action.id, result: result === "pass" ? "pass" : result === "fail" ? "fail" : "held" };
       }
     }
     return { kind: "package", produceLock: lockRevision === null ? null : { revision: lockRevision }, manifest: { revision: revision!.revision, digest: revision!.digest }, handoff: { digest: archive.digest, bytes: archive.bytes, contentDigest: content.digest, contentBytes: content.bytes, name, tracks: timeline.tracks.children.length, clips: (picture ? items.length : 0) + 1, media: verified.mediaCount }, gate };
