@@ -403,6 +403,11 @@ function noteTouch(touched: Map<string, Touched>, path: string, value?: unknown)
   if (touch.stages === "all") kind.all = true;
   else if (touch.stages === "owner") kind.owner = true;
   else for (const stage of touch.stages) kind.stages.add(stage);
+  // The record remains owner-only. Its stage alone invalidates the member's amount-free confirmation note.
+  // Parse the path rather than the value so replacement and deletion invalidate the same stage.
+  const relative = PRODUCTION_PATH.exec(path)?.[3];
+  const price = relative === undefined ? null : /^decisionPrices\/(.+)-(?:accept|send_back|choose)$/.exec(relative);
+  if (price !== null && isStage(price[1]!)) kind.stages.add(price[1]!);
 }
 
 function recording(tx: StateTransaction, touched: Map<string, Touched>): StateTransaction {

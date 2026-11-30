@@ -69,7 +69,7 @@ function stillCard(view: StudioStageView, card: StillCard, actions: StageScreenA
     ),
     shotContract(card.contract),
     shotState(view, card.stamp, card.word, card.line),
-    card.retry === null ? null : retryRegion(view, card, card.retry, actions),
+    view.viewer.kind !== "owner" || card.retry == null ? null : retryRegion(view, card, card.retry, actions),
     h("p", { class: "meta" }, `${card.tries}. ${card.source}`),
     card.earlier.length === 0 ? null : h(
       "details",

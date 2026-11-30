@@ -361,8 +361,8 @@ export interface StudioStillCard {
   readonly contract: readonly (readonly [string, string])[];
   readonly source: string; readonly stamp: StageStamp; readonly word: string; readonly line: string; readonly tries: string;
   readonly earlier: readonly { readonly still: StudioMediaRef; readonly reason: string; readonly date: string }[];
-  /** A step of this shot that ended held, which only the person's Try again starts again: the stage the call is made on, and the hold it names. */
-  readonly retry: { readonly stageId: "sources" | "takes"; readonly retryId: string; readonly price: StudioRetryPriceView } | null;
+  /** Owner only: a held step and the price its Try again confirms. Omitted from member cards. */
+  readonly retry?: { readonly stageId: "sources" | "takes"; readonly retryId: string; readonly price: StudioRetryPriceView } | null;
 }
 export interface StudioShotDetail {
   readonly shotId: string; readonly still: StudioMediaRef | null;

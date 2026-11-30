@@ -251,6 +251,12 @@ function personName(principal: Principal | null, input: StudioMemberProjectionIn
   return principal?.kind === "system" ? "Studio" : "Another reviewer";
 }
 
+/** Owner-generated work and hold lines can contain the amount of a priced act. */
+function memberWorkLine(line: string): string {
+  return /\$\s*\d|\b(?:at most|up to)\b.*\b(?:price|cost|spend|spent|charged?|budget|usd|dollars?|cents?)\b/i.test(line)
+    ? "The owner can start this step again." : line;
+}
+
 function memberStatus(input: StudioMemberProjectionInput, visible: ReadonlySet<StageId>): StudioStageView["status"] {
   const status = input.stage.status;
   const call = input.stage.call;
@@ -263,16 +269,19 @@ function memberStatus(input: StudioMemberProjectionInput, visible: ReadonlySet<S
       ? `Accepted by ${personName(input.callActor, input)}, ${studioDayMonth(call.at, input.timeZone)}`
       : "Accepted."
     : status.line;
-  if (status.engine?.status === "waiting_agent") {
+  if (memberWorkLine(status.line) !== status.line) {
+    line = memberWorkLine(status.line);
+  } else if (status.engine?.status === "waiting_agent") {
     line = removedLink || status.line === "Connect an assistant to read it."
       ? "Waiting for the owner to connect an assistant." : "Waiting for an agent to read it.";
   } else if (removedLink && status.word !== "Accepted") {
     line = "";
   }
   return {
-    stamp: status.stamp, word: status.word, line, links,
+    stamp: status.stamp, word: status.word, line, links: line === status.line ? links : [],
     engine: status.engine === null ? null : {
-      status: status.engine.status, reason: status.engine.reason, missing: status.engine.missing,
+      status: status.engine.status, reason: status.engine.reason,
+      missing: status.engine.missing === null ? null : memberWorkLine(status.engine.missing),
     },
   };
 }
@@ -517,18 +526,98 @@ function memberPlayer(made: Extract<StudioStageMade, { kind: "player" }>, input:
   return { kind: "player", madeBy: { maker: { kind: "unknown", label: "Maker not recorded" }, at: null }, player: rebuilt, blocks: [] };
 }
 
+function memberMedia(ref: StudioMediaRef | null): StudioMediaRef | null {
+  return ref === null ? null : { artifactId: ref.artifactId, revision: ref.revision, digest: ref.digest, url: ref.url, kind: ref.kind };
+}
+
+function memberBoard(board: Extract<StudioStageMade, { kind: "board" }>["board"]): Extract<StudioStageMade, { kind: "board" }>["board"] {
+  return { cards: board.cards.map((card) => ({
+    shotId: card.shotId, label: card.label, frames: card.frames, textOnly: card.textOnly, exclusion: card.exclusion,
+    clauses: [...card.clauses], line: memberWorkLine(card.line), sketch: memberMedia(card.sketch),
+  })) };
+}
+
+/** Only named fields cross this boundary. A new owner field cannot become visible by being added to a block. */
+function memberBlock(block: StudioBlock): StudioBlock {
+  switch (block.type) {
+    case "rows": return { type: "rows", rows: block.rows.map(([label, value]) => [label, memberWorkLine(value)]) };
+    case "read": {
+      const text = memberWorkLine(block.text);
+      return { type: "read", text, ...(block.links === undefined ? {} : { links: text === block.text ? block.links.map(({ text, path }) => ({ text, path })) : [] }) };
+    }
+    case "heading": return { type: "heading", text: block.text };
+    case "list": return { type: "list", items: block.items.map(memberWorkLine) };
+    case "quote": return { type: "quote", text: block.text };
+    case "points": return { type: "points", items: block.items.map(([label, value]) => [label, memberWorkLine(value)]) };
+    case "uploads": return { type: "uploads", items: block.items.map(({ id, label, line, action, path, accept }) => ({
+      id, label, line: memberWorkLine(line), action, path, accept: [...accept],
+    })) };
+    case "table": return { type: "table", head: [...block.head], rows: block.rows.map((row) => row.map(memberWorkLine)) };
+    case "page": return {
+      type: "page", artifactId: block.artifactId, revision: block.revision, note: block.note,
+      scenes: block.scenes.map((scene) => ({
+        id: scene.id, heading: scene.heading, purpose: scene.purpose,
+        lines: scene.lines.map((line) => ({
+          id: line.id, beatId: line.beatId, text: line.text, path: line.path,
+          hold: line.hold === null ? null : { frames: line.hold.frames, intent: line.hold.intent, line: memberWorkLine(line.hold.line) },
+        })),
+      })),
+    };
+    case "shots": return { type: "shots", rows: block.rows.map(({ shot, scene, line, seconds, shows }) => ({ shot, scene, line, seconds, shows })) };
+    case "beats": return { type: "beats", beats: block.beats.map(({ id, order, purpose, line }) => ({ id, order, purpose, line })) };
+    case "sketch": return {
+      type: "sketch", shotId: block.shotId,
+      media: { artifactId: block.media.artifactId, revision: block.media.revision, digest: block.media.digest, url: block.media.url, kind: block.media.kind },
+      caption: memberWorkLine(block.caption),
+    };
+    case "source": return { type: "source", entries: block.entries.map(({ id, claim, supportingPassage, useLimit, published, note }) => ({ id, claim, supportingPassage, useLimit, published, note })) };
+    case "mark": return { type: "mark", media: memberMedia(block.media), background: block.background, caption: memberWorkLine(block.caption) };
+    case "swatches": return { type: "swatches", items: block.items.map(({ name, hex, use }) => ({ name, hex, use })) };
+    case "stills": return {
+      type: "stills", round: block.round === null ? null : { version: block.round.version, line: memberWorkLine(block.round.line) },
+      line: memberWorkLine(block.line), cards: block.cards.map((card) => ({
+        shotId: card.shotId, says: card.says, still: memberMedia(card.still), sketch: memberMedia(card.sketch),
+        contract: card.contract.map(([label, value]) => [label, value]), source: card.source, stamp: card.stamp,
+        word: card.word, line: memberWorkLine(card.line), tries: card.tries,
+        earlier: card.earlier.map((item) => ({
+          still: { artifactId: item.still.artifactId, revision: item.still.revision, digest: item.still.digest, url: item.still.url, kind: item.still.kind },
+          reason: item.reason, date: item.date,
+        })),
+      })),
+    };
+    case "shot-details": return { type: "shot-details", shots: block.shots.map((shot) => ({
+      shotId: shot.shotId, still: memberMedia(shot.still), contract: shot.contract.map(([label, value]) => [label, value]),
+      checks: shot.checks.map(memberWorkLine), read: shot.read === null ? null : memberWorkLine(shot.read),
+      stamp: shot.stamp, word: shot.word, line: memberWorkLine(shot.line), tries: shot.tries,
+    })) };
+    case "archive": return { type: "archive", rows: block.rows.map(({ what, version, date, digest, record }) => ({ what, version, date, digest, record })) };
+    case "release": return { type: "release", gates: block.gates.map(({ id, label, stamp, word }) => ({ id, label, stamp, word })) };
+    case "board": return { type: "board", board: memberBoard(block.board) };
+    case "records": return { type: "records", records: block.records.map((record) => ({
+      recordId: record.recordId, name: record.name, kind: record.kind, summary: memberWorkLine(record.summary),
+      recordedAt: record.recordedAt, held: record.held, media: memberMedia(record.media),
+      playbackHold: record.playbackHold === null ? null : memberWorkLine(record.playbackHold),
+      durationSeconds: record.durationSeconds, textUrl: record.textUrl,
+    })) };
+  }
+}
+
 function memberMadeBy(madeBy: StudioMadeBy, input: StudioMemberProjectionInput): StudioMadeBy {
-  if (madeBy.at === null) return madeBy;
-  const maker = madeBy.maker.kind === "person"
+  if (madeBy.at === null) return { maker: { kind: "unknown", label: "Maker not recorded" }, at: null };
+  const source = madeBy.maker;
+  const maker = source.kind === "person"
     ? { kind: "person" as const, name: personName(input.madeAuthor, input) }
-    : madeBy.maker.kind === "agent"
-      ? { ...madeBy.maker, label: memberAgentLabel(madeBy.maker.label), client: null }
-      : madeBy.maker.kind === "generation" ? { ...madeBy.maker, link: false } : madeBy.maker;
+    : source.kind === "agent"
+      ? { kind: "agent" as const, role: source.role, label: memberAgentLabel(source.label), executor: source.executor, model: source.model, client: null }
+      : source.kind === "generation"
+        ? { kind: "generation" as const, provider: source.provider, model: source.model, technique: source.technique === null ? null : { id: source.technique.id, name: source.technique.name }, providerName: source.providerName, modelName: source.modelName, link: false }
+        : source.kind === "tool" ? { kind: "tool" as const, tool: source.tool, label: source.label, version: source.version }
+          : { kind: "system" as const, label: source.label, ...(source.line === undefined ? {} : { line: memberWorkLine(source.line) }) };
   return { maker, at: madeBy.at };
 }
 
 function memberMade(made: StudioStageMade, input: StudioMemberProjectionInput, visible: ReadonlySet<StageId>): StudioStageMade {
-  if (made.kind === "nothing" || made.kind === "not_applicable") return made;
+  if (made.kind === "nothing" || made.kind === "not_applicable") return { kind: made.kind, text: made.text };
   switch (made.kind) {
     case "document":
     case "table":
@@ -536,18 +625,16 @@ function memberMade(made: StudioStageMade, input: StudioMemberProjectionInput, v
       const current = input.stage.versions.find((version) => version.version === input.stage.version);
       const note = current === undefined ? "Script." : current.origin === "change_request"
         ? "Changed as requested." : current.proposalId !== null ? "Updated." : null;
-      const blocks = input.stage.stage.id === "pages"
-        ? made.blocks.map((block) => {
-          if (block.type !== "page") return block;
-          if (block.artifactId === null || block.revision === null) return { ...block, note: "" };
-          return note === null ? block : { ...block, note };
-        })
-        : made.blocks;
+      const blocks = made.blocks.map(memberBlock).map((block) => {
+        if (input.stage.stage.id !== "pages" || block.type !== "page") return block;
+        if (block.artifactId === null || block.revision === null) return { ...block, note: "" };
+        return note === null ? block : { ...block, note };
+      });
       return made.kind === "document"
         ? { kind: "document", madeBy: made.madeBy === null ? null : memberMadeBy(made.madeBy, input), blocks }
         : { kind: made.kind, madeBy: memberMadeBy(made.madeBy, input), blocks };
     }
-    case "board": return { kind: "board", madeBy: memberMadeBy(made.madeBy, input), board: made.board };
+    case "board": return { kind: "board", madeBy: memberMadeBy(made.madeBy, input), board: memberBoard(made.board) };
     case "player": return memberPlayer(made, input, visible);
   }
 }
