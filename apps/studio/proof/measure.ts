@@ -30,6 +30,8 @@ export interface MeasureOptions {
   readonly artifact?: boolean;
   /** Tab through every control: each must be reached, and show a visible focus outline. */
   readonly keyboard?: boolean;
+  /** How long to wait for a screen being replaced to be ready again; default 30 s. A screen that is not ready by then is not measured, and fails. */
+  readonly readyWaitMs?: number;
 }
 
 export interface MeasureResult {
@@ -56,6 +58,8 @@ interface PageMeasurement {
 
 /** How many reads of one screen a page may spoil by drawing itself again before the measurement gives up on it. */
 const MEASURE_READS = 4;
+/** How long a screen that is being replaced may take to be ready again before the measurement gives up on it, in milliseconds. */
+const READY_WAIT_MS = 30_000;
 
 /** The words of a page that never held still long enough to be read. */
 const DRAWN_AGAIN = `The page was drawn again under ${MEASURE_READS} reads in a row, so it was not measured`;
@@ -76,19 +80,43 @@ const DRAWN_AGAIN = `The page was drawn again under ${MEASURE_READS} reads in a 
  */
 export async function measureStudioPage(page: Page, options: MeasureOptions = {}): Promise<MeasureResult> {
   const missedAtStart = await missedOf(page);
+  // The screen this measurement is of. A page that names its screens (`data-screen`) and says when one is ready (`data-ready`) is read only
+  // while it is that screen and ready: a screen that is being replaced (the asset page clears the region while it refreshes credentials) is
+  // not a screen to read, and a pass on its empty region says nothing.
+  const expected = await screenOf(page);
+  const readyWaitMs = options.readyWaitMs ?? READY_WAIT_MS;
   for (let read = 1; ; read += 1) {
     await settleStudioPage(page);
+    if (expected !== null && !(await ready(page, expected, readyWaitMs))) {
+      return { screen: expected, viewport: "", failures: [`The ${expected} screen was not ready within ${readyWaitMs} ms, so it was not measured`], minima: {}, counts: {}, geometry: {}, reads: read };
+    }
     const before = await drawsOf(page);
     const measured = (await page.evaluate(measureInPage, options)) as PageMeasurement;
     const failures = [...measured.failures];
     if (options.keyboard === true) failures.push(...(await tabThroughControls(page)));
-    const redrawn = before !== (await drawsOf(page));
+    const redrawn = before !== (await drawsOf(page)) || (expected !== null && !(await ready(page, expected, 0)));
     if (redrawn && read < MEASURE_READS) continue;
     if (redrawn) failures.splice(0, failures.length, DRAWN_AGAIN);
     const missed = await missedOf(page);
     if (missed !== missedAtStart) failures.push(`Keyboard focus was not carried across a redraw: ${missed ?? "no outcome"}`);
     return { screen: measured.screen, viewport: measured.viewport, failures, minima: measured.minima, counts: measured.counts, geometry: measured.geometry, reads: read };
   }
+}
+
+/** The name the main region gives its screen, or null for a page that does not name its screens. */
+function screenOf(page: Page): Promise<string | null> {
+  return page.evaluate(() => document.querySelector("main")?.getAttribute("data-screen") ?? null);
+}
+
+/** Whether the main region is the expected screen and says it is ready, waiting up to `waitMs` for it to. */
+async function ready(page: Page, expected: string, waitMs: number): Promise<boolean> {
+  const now = (screen: string): boolean => {
+    const main = document.querySelector("main");
+    return main !== null && main.getAttribute("data-screen") === screen && main.getAttribute("data-ready") === "true";
+  };
+  if (await page.evaluate(now, expected)) return true;
+  if (waitMs <= 0) return false;
+  return page.waitForFunction(now, expected, { timeout: waitMs }).then(() => true, () => false);
 }
 
 /** How many times the page has drawn itself, as its main region counts them, or null for a page that does not count. */

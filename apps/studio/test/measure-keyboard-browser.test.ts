@@ -144,3 +144,46 @@ describe("the Tab check of a browser measurement", () => {
     expect(failures).toEqual(["Keyboard focus was not carried across a redraw: 1:lost"]);
   }, TIMEOUT_MS);
 });
+
+describe("a screen being replaced is not read (finding 6)", () => {
+  /** A screen that is cleared on the first Tab, as the asset page clears its region while it refreshes credentials: counted, unready, empty. */
+  const CLEARED = (restore: string): string => `
+<main data-screen="asset" data-ready="true" data-draws="0"><button>One</button><button>Two</button></main>
+<script>
+  const main = document.querySelector("main");
+  let draws = 0;
+  let tabs = 0;
+  const count = () => { draws += 1; main.setAttribute("data-draws", String(draws)); };
+  document.addEventListener("keydown", (event) => {
+    if (event.key !== "Tab" || ++tabs !== 1) return;
+    main.removeAttribute("data-ready");
+    main.replaceChildren();
+    count();
+    ${restore}
+  }, true);
+</script>`;
+
+  test("a retry waits for the screen to be ready again, and then reads it as it is: a control Tab cannot reach still fails", async () => {
+    const page = await open(CLEARED(`setTimeout(() => {
+      main.innerHTML = '<button id="trap">Trap</button><button>Other</button>';
+      document.getElementById("trap").addEventListener("keydown", (event) => { if (event.key === "Tab") event.preventDefault(); });
+      main.setAttribute("data-ready", "true");
+      count();
+    }, 300);`));
+    const measured = await measureStudioPage(page, { keyboard: true });
+    expect(measured.reads).toBe(2);
+    expect(measured.failures.filter((failure) => /Tab/.test(failure))).toEqual(["Control 1 not reached by Tab"]);
+  }, TIMEOUT_MS);
+
+  test("a screen that is never ready again is not measured, and says so after a bounded wait", async () => {
+    const page = await open(CLEARED(""));
+    const measured = await measureStudioPage(page, { keyboard: true, readyWaitMs: 400 });
+    expect(measured.failures).toEqual(["The asset screen was not ready within 400 ms, so it was not measured"]);
+  }, TIMEOUT_MS);
+
+  test("a screen replaced by another screen is not the screen that was asked for", async () => {
+    const page = await open(CLEARED(`setTimeout(() => { main.setAttribute("data-screen", "message"); main.innerHTML = '<button>Sign in</button>'; main.setAttribute("data-ready", "true"); count(); }, 100);`));
+    const measured = await measureStudioPage(page, { keyboard: true, readyWaitMs: 500 });
+    expect(measured.failures).toEqual(["The asset screen was not ready within 500 ms, so it was not measured"]);
+  }, TIMEOUT_MS);
+});

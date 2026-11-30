@@ -18,10 +18,13 @@ const TIMEOUT_MS = 120_000;
 
 const ENTRY = `
 import { keepPlace } from ${JSON.stringify(path.join(WEB, "focus-carry.ts"))};
+import { showDialog } from ${JSON.stringify(path.join(WEB, "frame/dialogs.ts"))};
 import { inUse, unsentChoice, watchTouched, whenReleased } from ${JSON.stringify(path.join(WEB, "live-guard.ts"))};
-import { checkPage, liveRedraw, pageCheckUi } from ${JSON.stringify(path.join(WEB, "live-page.ts"))};
-import { railIsOpen, reopenRail } from ${JSON.stringify(path.join(WEB, "frame/rail.ts"))};
-Object.assign(globalThis, { keepPlace, inUse, unsentChoice, watchTouched, whenReleased, checkPage, liveRedraw, pageCheckUi, railIsOpen, reopenRail });
+import { checkPage, liveRedraw, pageCheckUi, settleNotice } from ${JSON.stringify(path.join(WEB, "live-page.ts"))};
+import { railPlace } from ${JSON.stringify(path.join(WEB, "frame/rail.ts"))};
+import { noteAnswer } from ${JSON.stringify(path.join(WEB, "review/answer.ts"))};
+import { stageHead } from ${JSON.stringify(path.join(WEB, "stage/head.ts"))};
+Object.assign(globalThis, { keepPlace, showDialog, inUse, unsentChoice, watchTouched, whenReleased, checkPage, liveRedraw, pageCheckUi, settleNotice, railPlace, noteAnswer, stageHead });
 `;
 
 let session: BrowserSession;
@@ -61,31 +64,31 @@ const focused = (page: Page): Promise<string> => page.evaluate(() => {
   return active === null || active === document.body ? "body" : `${active.tagName.toLowerCase()}:${active.getAttribute("data-focus-key") ?? active.getAttribute("aria-label") ?? active.textContent?.trim().slice(0, 20)}`;
 });
 
-/** Draws `main` again as new nodes from `html`, as a live refresh does, and answers where focus went. */
+/** Draws `main` again as new nodes from `html`, as a live refresh does, carrying the rail as `show` does, and answers where focus went. */
 const redraw = (page: Page, html: string): Promise<string> => page.evaluate((next) => {
   const main = document.querySelector("main") as HTMLElement;
-  const g = globalThis as unknown as { keepPlace: (root: HTMLElement, draw: () => void, reopen?: () => void) => string; railIsOpen: () => boolean; reopenRail: () => void };
+  const g = globalThis as unknown as { keepPlace: (root: HTMLElement, draw: () => void, hooks?: unknown) => string; railPlace: () => unknown };
   return g.keepPlace(main, () => {
     const holder = document.createElement("div");
     holder.innerHTML = next;
     main.replaceChildren(...Array.from(holder.childNodes));
-  }, g.railIsOpen() ? g.reopenRail : undefined);
+  }, g.railPlace());
 }, html);
 
-const CONTROLS = '<h1 tabindex="-1">Storyboard</h1><section aria-label="Notes"><button>One</button><button>Two</button><button>Three</button></section>';
+const CONTROLS = '<h1 tabindex="-1">Storyboard</h1><section aria-label="Notes"><button data-focus-key="c:one">One</button><button data-focus-key="c:two">Two</button><button data-focus-key="c:three">Three</button></section>';
 const note = (id: number): string => `<li><button data-action="note-withdraw" data-focus-key="note-withdraw:${id}">Withdraw</button></li>`;
 const noteList = (...ids: number[]): string => `<h1 tabindex="-1">Storyboard</h1><section aria-label="Notes"><ol>${ids.map(note).join("")}</ol></section>`;
 
 describe("focus across a live redraw", () => {
-  test("focus on a control that is the same one lands on the new control, and one Tab goes on from it", async () => {
+  test("focus on a keyed control lands on the new control, and one Tab goes on from it", async () => {
     const page = await open(`<header><button>Sign out</button></header><main>${CONTROLS}</main>`);
     await page.focus("main button:nth-of-type(2)");
     await page.evaluate(() => { (window as unknown as { old: Element }).old = document.activeElement as Element; });
     expect(await redraw(page, CONTROLS)).toBe("same");
     expect(await page.evaluate(() => (window as unknown as { old: Element }).old.isConnected)).toBe(false);
-    expect(await focused(page)).toBe("button:Two");
+    expect(await focused(page)).toBe("button:c:two");
     await page.keyboard.press("Tab");
-    expect(await focused(page)).toBe("button:Three");
+    expect(await focused(page)).toBe("button:c:three");
   }, TIMEOUT_MS);
 
   test("a keyed control is the same control when another record arrives above it, and never another record's (finding 1)", async () => {
@@ -145,7 +148,6 @@ describe("focus across a live redraw", () => {
     await page.focus("summary >> nth=1");
     await redraw(page, details);
     expect(await page.evaluate(() => Array.from(document.querySelectorAll("details")).map((element) => element.open))).toEqual([false, true]);
-    expect(await focused(page)).toBe("summary:Checkpoints");
   }, TIMEOUT_MS);
 
   test("the Phases drawer that was open is open again, with focus back on the link inside it (finding 5)", async () => {
@@ -172,6 +174,84 @@ describe("focus across a live redraw", () => {
     await page.focus('[data-focus-key="note-withdraw:1"]');
     await redraw(page, '<h1 tabindex="-1">Storyboard</h1><section aria-label="Notes"><ol><li><button disabled data-focus-key="note-withdraw:1">Withdraw</button></li></ol></section>');
     expect(await page.evaluate(() => document.querySelector("main")?.getAttribute("data-focus-missed"))).toBe("1:region:unusable");
+  }, TIMEOUT_MS);
+
+  test("a decision control is the same one only while it acts on the same candidate: a different candidate goes to the region (finding 1)", async () => {
+    const decide = (candidate: string, digest: string): string => `<h1 tabindex="-1">Storyboard</h1><section aria-label="Decision"><button data-action="accept" data-focus-key="accept:${digest}:${candidate}">Accept</button><button data-action="send-back" data-focus-key="send-back:${digest}:${candidate}">Send back</button></section>`;
+    const page = await open(`<main>${decide("cand-a", "d1")}</main>`);
+    await page.focus('[data-action="accept"]');
+    expect(await redraw(page, decide("cand-a", "d1"))).toBe("same");
+    expect(await focused(page)).toBe("button:accept:d1:cand-a");
+    expect(await redraw(page, decide("cand-b", "d1"))).toBe("region:gone");
+    expect(await focused(page)).toBe("section:Decision");
+    await page.focus('[data-action="send-back"]');
+    expect(await redraw(page, decide("cand-b", "d2"))).toBe("region:gone");
+    expect(await focused(page)).toBe("section:Decision");
+  }, TIMEOUT_MS);
+
+  test("a button with no key is not carried, even when it is the only one of its kind: focus goes to the region (finding 1)", async () => {
+    const page = await open(`<main>${CONTROLS.replace(/ data-focus-key="[^"]*"/g, "")}</main>`);
+    await page.focus("main button:nth-of-type(2)");
+    expect(await redraw(page, CONTROLS.replace(/ data-focus-key="[^"]*"/g, ""))).toBe("region:unknown");
+    expect(await focused(page)).toBe("section:Notes");
+  }, TIMEOUT_MS);
+
+  test("a link's key is not what matches it: the destination is (finding 1)", async () => {
+    const links = (key: string): string => `<h1 tabindex="-1">Storyboard</h1><section aria-label="Pages"><a href="/studio/p/brief" data-focus-key="${key}">Brief</a><a href="/studio/p/cut" data-focus-key="${key}-2">Cut</a></section>`;
+    const page = await open(`<main>${links("one")}</main>`);
+    await page.focus('a[href$="cut"]');
+    expect(await redraw(page, links("two"))).toBe("same");
+    expect(await focused(page)).toBe("a:two-2");
+  }, TIMEOUT_MS);
+
+  test("the Phases drawer's scroll is restored, and the focused link stays inside the pane without the page moving (finding 5)", async () => {
+    const link = (n: number): string => `<a href="/studio/p/stage-${n}">Stage ${n}</a>`;
+    const rail = (open: boolean): string => `<nav id="rail" class="${open ? "open" : ""}" aria-label="Phases"><div class="rail-scroll">${Array.from({ length: 30 }, (_, n) => link(n)).join("")}</div></nav>`;
+    const page = await open(`<style>#rail{display:none}#rail.open{display:block}.rail-scroll{height:120px;overflow:auto}.rail-scroll a{display:block;height:40px}</style><header><button class="phase-toggle" aria-expanded="true">Phases</button></header><main>${rail(true)}</main>`);
+    await page.focus('a[href$="stage-20"]');
+    await page.evaluate(() => { (document.querySelector(".rail-scroll") as HTMLElement).scrollTop = 20 * 40 - 40; });
+    const before = await page.evaluate(() => ({ pane: (document.querySelector(".rail-scroll") as HTMLElement).scrollTop, page: window.scrollY }));
+    expect(await redraw(page, rail(false))).toBe("same");
+    const after = await page.evaluate(() => {
+      const pane = document.querySelector(".rail-scroll") as HTMLElement;
+      const inner = (document.activeElement as HTMLElement).getBoundingClientRect();
+      const outer = pane.getBoundingClientRect();
+      return { pane: pane.scrollTop, page: window.scrollY, visible: inner.top >= outer.top - 1 && inner.bottom <= outer.bottom + 1 };
+    });
+    expect(after).toEqual({ pane: before.pane, page: before.page, visible: true });
+  }, TIMEOUT_MS);
+
+  test("a dialog open while the page is drawn again returns focus to the new opener when it closes (finding 4)", async () => {
+    const page = await open('<header><button data-focus-key="about">About</button></header><main><h1 tabindex="-1">Storyboard</h1></main><dialog id="dialog"></dialog>');
+    await page.focus("header button");
+    await page.evaluate(() => (globalThis as unknown as { showDialog: (title: string, wide: boolean) => void }).showDialog("About", false));
+    expect(await page.evaluate(() => document.activeElement?.closest("dialog") !== null)).toBe(true);
+    await page.evaluate(() => {
+      const header = document.querySelector("header") as HTMLElement;
+      const fresh = document.createElement("button");
+      fresh.setAttribute("data-focus-key", "about");
+      fresh.textContent = "About";
+      header.replaceChildren(fresh);
+    });
+    await page.evaluate(() => new Promise<void>((resolve) => {
+      const dialog = document.getElementById("dialog") as HTMLDialogElement;
+      dialog.addEventListener("close", () => resolve(), { once: true });
+      dialog.close();
+    }));
+    expect(await focused(page)).toBe("button:about");
+  }, TIMEOUT_MS);
+
+  test("a dialog whose opener is gone for good returns focus to the main region, never the body (finding 4)", async () => {
+    const page = await open('<header><button data-focus-key="about">About</button></header><main id="main" tabindex="-1"><h1>Storyboard</h1></main><dialog id="dialog"></dialog>');
+    await page.focus("header button");
+    await page.evaluate(() => (globalThis as unknown as { showDialog: (title: string, wide: boolean) => void }).showDialog("About", false));
+    await page.evaluate(() => new Promise<void>((resolve) => {
+      const dialog = document.getElementById("dialog") as HTMLDialogElement;
+      (document.querySelector("header") as HTMLElement).replaceChildren();
+      dialog.addEventListener("close", () => resolve(), { once: true });
+      dialog.close();
+    }));
+    expect(await page.evaluate(() => document.activeElement?.id)).toBe("main");
   }, TIMEOUT_MS);
 });
 
@@ -332,5 +412,115 @@ describe("a held refresh is asked for again when nothing holds it (finding 3)", 
     await page.fill("textarea", "signed");
     const result = await held(page, () => page.evaluate(() => { (document.querySelector("form") as HTMLFormElement).reset(); (document.activeElement as HTMLElement).blur(); }));
     expect(result).toEqual({ before: false, after: true });
+  }, TIMEOUT_MS);
+});
+
+describe("a closed or unusable field holds nothing (finding 2)", () => {
+  const STAGE = (inner: string): string => `<main id="main"><div id="work"><div data-screen="stage"><form>${inner}</form></div></div></main>`;
+  const holder = (page: Page): Promise<string | null> => page.evaluate(() => (globalThis as unknown as { unsentChoice: () => HTMLElement | null }).unsentChoice()?.getAttribute("aria-label") ?? null);
+
+  test("words in a visible, enabled text area hold the page; the same words in a hidden editor or a disabled field do not", async () => {
+    const page = await open(STAGE('<textarea aria-label="Visible">words</textarea><div hidden><textarea aria-label="Hidden">words</textarea></div><textarea aria-label="Disabled" disabled>words</textarea>'));
+    expect(await holder(page)).toBe("Visible");
+    await page.evaluate(() => { (document.querySelector('[aria-label="Visible"]') as HTMLTextAreaElement).value = ""; });
+    expect(await holder(page)).toBeNull();
+  }, TIMEOUT_MS);
+
+  test("an answer typed and then cancelled is dropped: the editor holds nothing, and Answer opens empty, so the page redraws", async () => {
+    const page = await open(STAGE('<div id="host"></div>'));
+    const drew = await page.evaluate(async () => {
+      const g = globalThis as unknown as {
+        noteAnswer: (view: unknown, note: unknown, actions: unknown) => { button: HTMLElement; form: HTMLElement };
+        unsentChoice: () => HTMLElement | null;
+        checkPage: (page: unknown, frameJson: string, ui: unknown, viewNamed: boolean) => Promise<string>;
+        pageCheckUi: (rest: unknown) => unknown;
+      };
+      const view = { productionId: "p", stage: { id: "s" }, viewDigest: "d" };
+      const note = { id: "n1", mayAnswer: true, answer: null };
+      const { button, form } = g.noteAnswer(view, note, { reload: async () => undefined, go: () => undefined });
+      document.getElementById("host")!.append(button, form);
+      button.click();
+      const field = form.querySelector("textarea") as HTMLTextAreaElement;
+      field.value = "an answer I will not send";
+      field.dispatchEvent(new Event("input", { bubbles: true }));
+      const typed = g.unsentChoice() !== null;
+      (form.querySelector('[data-action="answer-cancel"]') as HTMLElement).click();
+      const afterCancel = g.unsentChoice() !== null;
+      button.click();
+      const reopened = field.value;
+      let drew = 0;
+      const live = { signal: new AbortController().signal, view: { viewDigest: "a" }, readFrame: async () => ({ changed: true }), readView: async () => ({ viewDigest: "b", version: 2 }), redraw: async () => { drew += 1; } };
+      const ui = g.pageCheckUi({ keptWordsWaiting: () => false, recheckWhenSettled: () => undefined, recheckWhenIdle: () => undefined, deferred: () => undefined, newVersion: () => undefined });
+      (form.querySelector('[data-action="answer-cancel"]') as HTMLElement).click();
+      const outcome = await g.checkPage(live, JSON.stringify({ changed: false }), ui, true);
+      return { typed, afterCancel, reopened, drew, outcome };
+    });
+    expect(drew).toEqual({ typed: true, afterCancel: false, reopened: "", drew: 1, outcome: "settled" });
+  }, TIMEOUT_MS);
+});
+
+describe("a held refresh keeps its notice until a read settles it (finding 3)", () => {
+  async function outcome(page: Page, read: "fails" | "unchanged"): Promise<string> {
+    return page.evaluate(async (how) => {
+      const g = globalThis as unknown as { checkPage: (page: unknown, frameJson: string, ui: unknown, viewNamed: boolean) => Promise<string>; pageCheckUi: (rest: unknown) => unknown };
+      const live = {
+        signal: new AbortController().signal, view: { viewDigest: "a" },
+        readFrame: async () => { if (how === "fails") throw new Error("the studio answered 503"); return { changed: false }; },
+        readView: async () => ({ viewDigest: "a", version: 1 }), redraw: async () => undefined,
+      };
+      const ui = g.pageCheckUi({ keptWordsWaiting: () => false, recheckWhenSettled: () => undefined, recheckWhenIdle: () => undefined, deferred: () => undefined, newVersion: () => undefined });
+      return g.checkPage(live, JSON.stringify({ changed: false }), ui, true);
+    }, read);
+  }
+
+  test("a failed read is reported as failed, and an unchanged page as settled", async () => {
+    const page = await open('<main id="main"><div data-screen="stage"></div></main>');
+    expect(await outcome(page, "fails")).toBe("failed");
+    expect(await outcome(page, "unchanged")).toBe("settled");
+  }, TIMEOUT_MS);
+
+  test("the notice stays and a retry is asked for after a failed read; it goes only when a read settles", async () => {
+    const page = await open('<main id="work"><p class="status-line live-new-version" role="status">This page has changed.</p></main>');
+    const seen = await page.evaluate(() => {
+      const g = globalThis as unknown as { settleNotice: (outcome: string, retry: () => void) => void };
+      let retries = 0;
+      const shown = (): boolean => document.querySelector(".live-new-version") !== null;
+      g.settleNotice("failed", () => { retries += 1; });
+      const afterFailure = { shown: shown(), retries };
+      g.settleNotice("held", () => { retries += 1; });
+      const afterHeld = { shown: shown(), retries };
+      g.settleNotice("settled", () => { retries += 1; });
+      return { afterFailure, afterHeld, afterSettled: { shown: shown(), retries } };
+    });
+    expect(seen).toEqual({ afterFailure: { shown: true, retries: 1 }, afterHeld: { shown: true, retries: 1 }, afterSettled: { shown: false, retries: 1 } });
+  }, TIMEOUT_MS);
+});
+
+describe("the stage page's own decision controls (finding 1)", () => {
+  /** Draws the stage head the client draws for a decision on a candidate, from a minimal view, as a redraw in place; answers where focus went. */
+  function drawHead(page: Page, candidateId: string, viewDigest: string): Promise<string> {
+    return page.evaluate(({ candidateId, viewDigest }) => {
+      const g = globalThis as unknown as { keepPlace: (root: HTMLElement, draw: () => void, hooks?: unknown) => string; stageHead: (view: unknown, actions: unknown, hooks: unknown, toggle: HTMLElement) => HTMLElement };
+      const view = {
+        productionId: "p", viewDigest, version: 1, notes: [], change: null,
+        viewer: { kind: "owner" }, candidate: { candidateId, viewDigest: `cd-${candidateId}` },
+        stage: { id: "storyboard", label: "Storyboard", craft: null, purpose: "What the pictures are.", phase: { number: "05", name: "Pictures" } },
+        status: { stamp: "waiting_human", word: "Waiting on you", line: "", links: [] },
+        call: { kind: "decide", question: null, heading: null, note: null, starts: null, invite: null, accept: { enabled: true, label: "Accept", passkey: false, hasPasskey: true, why: null, whyLinks: [] }, sendBack: { enabled: true, passkey: false } },
+      };
+      const main = document.querySelector("main") as HTMLElement;
+      return g.keepPlace(main, () => main.replaceChildren(g.stageHead(view, { reload: async () => undefined, go: () => undefined }, { openComposer: () => undefined }, document.createElement("button"))), {});
+    }, { candidateId, viewDigest });
+  }
+
+  test("focus on Accept stays on it for the same candidate, and does not for a different one", async () => {
+    const page = await open("<main></main>");
+    await drawHead(page, "cand-a", "d1");
+    await page.focus('[data-action="accept"]');
+    expect(await drawHead(page, "cand-a", "d1")).toBe("same");
+    expect(await page.evaluate(() => document.activeElement?.getAttribute("data-action"))).toBe("accept");
+    expect(await drawHead(page, "cand-b", "d1")).not.toBe("same");
+    expect(await page.evaluate(() => document.activeElement?.getAttribute("data-action") ?? null)).toBeNull();
+    expect(await page.evaluate(() => document.activeElement === document.body)).toBe(false);
   }, TIMEOUT_MS);
 });

@@ -1,10 +1,16 @@
 /**
  * A page drawn again in place (a live refresh, a reload after a call) replaces every node under its region, and keyboard focus goes
  * with the node it was on. `keepPlace` runs the draw and puts focus back, under one rule: focus returns only to a control that is
- * provably the same one. A control is the same by a key that carries its identity (`data-focus-key`, or the id the screen renders), or,
- * when it has no key, by what it is when nothing else in the region is the same (a link by its destination; anything else by tag,
- * action and name). A control that is not unique, before the draw or after it, is not guessed at: focus goes to the region that held
- * it, then the page heading. Position is never a match, so a person's Enter on a control never lands on another record's.
+ * provably the same one, and a control that acts on something is the same only while it acts on the same thing.
+ *
+ * - A button or form control is the same only by an explicit `data-focus-key`. The key names what the control acts on, not only where it
+ *   sits: a control that submits a candidate or a view digest carries it in the key, and a per-record control carries the record id. When
+ *   what it acts on changes the key changes, so focus never rests on a control that now acts on something the person has not seen.
+ *   A control without a key is not carried: focus goes to the region.
+ * - A link is the same by its destination (`href`), whatever words it carries. Nothing else about a link is matched.
+ * - A key or a destination that is not unique before or after the draw is not guessed at either.
+ *
+ * What cannot be carried goes to the region that held the control, then the page heading. Position is never a match.
  *
  * What happened is written on the region, where the proof reads it: `data-focus-carry` is the outcome of the last draw, and
  * `data-focus-missed` is `count:outcome` of the draws whose outcome is not one a draw may have (see `carried`).
@@ -30,7 +36,7 @@ export function carried(outcome: CarryOutcome): boolean {
 /** How the focused control is told from the others on the page. */
 type Identity =
   | { readonly kind: "key"; readonly key: string; readonly tag: string }
-  | { readonly kind: "route"; readonly route: string; readonly tag: string }
+  | { readonly kind: "link"; readonly href: string }
   | { readonly kind: "unknown" };
 
 /** One ancestor of the focused control, kept for when the control itself is not there. */
@@ -46,7 +52,8 @@ interface Held {
   readonly ancestors: readonly Ancestor[];
 }
 
-function keyOf(element: Element): string | null {
+/** A region's own key: its `data-focus-key`, else the id the screen gives it. Regions are not controls, so an id names one. */
+function regionKey(element: Element): string | null {
   const key = element.getAttribute("data-focus-key") ?? element.getAttribute("id");
   return key === null || key === "" ? null : key;
 }
@@ -64,42 +71,36 @@ function nameOf(element: Element): string {
     const words = labelledBy.split(/\s+/).map((id) => textOf(element.ownerDocument.getElementById(id) ?? element.ownerDocument.createElement("i"))).join(" ").trim();
     if (words !== "") return words;
   }
-  if (element instanceof HTMLInputElement || element instanceof HTMLTextAreaElement || element instanceof HTMLSelectElement) {
-    const labelText = Array.from(element.labels ?? []).map(textOf).join(" ").trim();
-    if (labelText !== "") return labelText;
-    if (element instanceof HTMLInputElement && (element.type === "button" || element.type === "submit")) return element.value;
-    return element.getAttribute("name") ?? "";
-  }
   return textOf(element);
 }
 
-/** What a control without a key is: a link is its destination, whatever words it carries; anything else is its tag, action, type and name. */
-function routeOf(element: Element): string {
-  const href = element.getAttribute("href");
-  if (element.tagName === "A" && href !== null) return `A|${href}`;
-  return [element.tagName, element.getAttribute("role") ?? "", element.getAttribute("data-action") ?? "", element.getAttribute("type") ?? "", nameOf(element)].join("|");
+function isLink(element: Element): boolean {
+  return element.tagName === "A" && element.hasAttribute("href");
 }
 
 function withKey(root: Element, key: string): HTMLElement[] {
-  return Array.from(root.querySelectorAll<HTMLElement>(`[data-focus-key="${CSS.escape(key)}"], [id="${CSS.escape(key)}"]`));
+  return Array.from(root.querySelectorAll<HTMLElement>(`[data-focus-key="${CSS.escape(key)}"]`));
 }
 
-function withRoute(root: Element, tag: string, route: string): HTMLElement[] {
-  return Array.from(root.querySelectorAll<HTMLElement>(tag)).filter((candidate) => routeOf(candidate) === route);
+function withHref(root: Element, href: string): HTMLElement[] {
+  return Array.from(root.querySelectorAll<HTMLElement>("a[href]")).filter((link) => link.getAttribute("href") === href);
 }
 
-/** Who the focused control is, if the page can say: a key no other element has, else a route no other control has. */
+/** Who the focused control is, if the page can say: a link's destination no other link has, or a key no other element has. */
 function identityOf(root: Element, active: HTMLElement): Identity {
-  const key = keyOf(active);
-  if (key !== null) return withKey(root, key).length === 1 ? { kind: "key", key, tag: active.tagName } : { kind: "unknown" };
-  const route = routeOf(active);
-  return withRoute(root, active.tagName, route).length === 1 ? { kind: "route", route, tag: active.tagName } : { kind: "unknown" };
+  if (isLink(active)) {
+    const href = active.getAttribute("href") ?? "";
+    return withHref(root, href).length === 1 ? { kind: "link", href } : { kind: "unknown" };
+  }
+  const key = active.getAttribute("data-focus-key");
+  if (key === null || key === "") return { kind: "unknown" };
+  return withKey(root, key).length === 1 ? { kind: "key", key, tag: active.tagName } : { kind: "unknown" };
 }
 
 function hold(root: Element, active: HTMLElement): Held {
   const ancestors: Ancestor[] = [];
   for (let parent = active.parentElement; parent !== null && parent !== root; parent = parent.parentElement) {
-    const key = keyOf(parent);
+    const key = regionKey(parent);
     const name = nameOf(parent);
     if (key !== null || (LANDMARK[parent.tagName] === true && name !== "")) ancestors.push({ key, tag: parent.tagName, name });
   }
@@ -125,17 +126,21 @@ function only(matches: readonly HTMLElement[]): HTMLElement | "gone" | "unknown"
 /** The one region that held the control, found by key or by tag and name, when the new page has exactly one such. */
 function region(root: Element, ancestor: Ancestor): HTMLElement | null {
   const found = ancestor.key !== null
-    ? withKey(root, ancestor.key).filter((candidate) => candidate.tagName === ancestor.tag)
+    ? Array.from(root.querySelectorAll<HTMLElement>(`[data-focus-key="${CSS.escape(ancestor.key)}"], [id="${CSS.escape(ancestor.key)}"]`)).filter((candidate) => candidate.tagName === ancestor.tag)
     : Array.from(root.querySelectorAll<HTMLElement>(ancestor.tag)).filter((candidate) => nameOf(candidate) === ancestor.name);
   return found.length === 1 ? found[0]! : null;
+}
+
+/** The control a held identity names in `root`, or why there is not exactly one. */
+function matching(root: Element, identity: Exclude<Identity, { kind: "unknown" }>): HTMLElement | "gone" | "unknown" {
+  return only(identity.kind === "link" ? withHref(root, identity.href) : withKey(root, identity.key).filter((candidate) => candidate.tagName === identity.tag));
 }
 
 function restoreFocus(root: HTMLElement, held: Held): CarryOutcome {
   let why: "gone" | "unknown" | "unusable" = "unknown";
   const identity = held.identity;
   if (identity.kind !== "unknown") {
-    const match = only(identity.kind === "key" ? withKey(root, identity.key).filter((candidate) => candidate.tagName === identity.tag)
-      : withRoute(root, identity.tag, identity.route));
+    const match = matching(root, identity);
     if (match === "gone" || match === "unknown") why = match;
     else if (usable(match) && focusOn(match)) return "same";
     else why = "unusable";
@@ -147,16 +152,6 @@ function restoreFocus(root: HTMLElement, held: Held): CarryOutcome {
   const heading = root.querySelector<HTMLElement>("h1");
   if (heading !== null && focusOn(heading)) return `heading:${why}`;
   return focusOn(root) ? `region:${why}` : "lost";
-}
-
-/**
- * The controls under `root` a draw could not carry focus to, because nothing tells them from another control (no key of their own, and
- * the same tag, action and name as a neighbour). A screen that repeats a control per record has to key it (`data-focus-key`).
- */
-export function unprovable(root: Element): string[] {
-  return Array.from(root.querySelectorAll<HTMLElement>(FOCUSABLE)).filter((element) => element.tabIndex >= 0 && !(element as HTMLButtonElement).disabled && element.getClientRects().length > 0)
-    .filter((element) => identityOf(root, element).kind === "unknown")
-    .map((element) => routeOf(element));
 }
 
 function detailsNamed(root: Element, name: string): HTMLDetailsElement | null {
@@ -177,12 +172,19 @@ function record(root: HTMLElement, outcome: CarryOutcome): void {
   root.setAttribute("data-focus-missed", `${missed}:${outcome}`);
 }
 
+/** What a draw may do for state that lives outside the region it replaces (the Phases drawer). */
+export interface PlaceHooks {
+  /** Runs after the draw and before focus is restored. */
+  readonly reopen?: () => void;
+  /** Runs with the control focus was restored to, so a pane that scrolls inside the page can keep it in view. */
+  readonly focused?: (element: HTMLElement) => void;
+}
+
 /**
  * Draws `root` again with `draw`, which replaces what is under it, and carries over where keyboard focus was and what the person had
- * open. `reopen` runs after the draw and before focus is restored, for state that lives outside `root` (the Phases drawer). When
- * focus was not inside `root`, nothing is carried and nothing moves.
+ * open. When focus was not inside `root`, nothing is carried and nothing moves.
  */
-export function keepPlace(root: HTMLElement, draw: () => void, reopen?: () => void): CarryOutcome {
+export function keepPlace(root: HTMLElement, draw: () => void, hooks: PlaceHooks = {}): CarryOutcome {
   const active = document.activeElement;
   const held = active instanceof HTMLElement && active !== root && root.contains(active) ? hold(root, active) : null;
   const open = Array.from(root.querySelectorAll("details[open]")).flatMap((details) => {
@@ -191,7 +193,7 @@ export function keepPlace(root: HTMLElement, draw: () => void, reopen?: () => vo
   });
   const panelOpen = root.querySelector(`${DETAILS_TOGGLE}[aria-expanded="true"]`) !== null;
   draw();
-  reopen?.();
+  hooks.reopen?.();
   for (const name of open) {
     const details = detailsNamed(root, name);
     if (details !== null) details.open = true;
@@ -201,6 +203,34 @@ export function keepPlace(root: HTMLElement, draw: () => void, reopen?: () => vo
     if (toggle !== null && toggle.getAttribute("aria-expanded") !== "true") toggle.click();
   }
   const outcome: CarryOutcome = held === null ? "none" : restoreFocus(root, held);
+  if (outcome !== "none" && document.activeElement instanceof HTMLElement && root.contains(document.activeElement)) hooks.focused?.(document.activeElement);
   record(root, outcome);
   return outcome;
+}
+
+/** The control a shell dialog was opened from, named the way a draw names a control, so it can be found again on a page drawn since. */
+export interface Opener {
+  readonly element: HTMLElement;
+  readonly identity: Identity;
+}
+
+/** Remembers what holds focus now, as the dialog's opener. Call it before the dialog takes focus. */
+export function rememberOpener(): Opener | null {
+  const active = document.activeElement;
+  if (!(active instanceof HTMLElement) || active === document.body) return null;
+  return { element: active, identity: identityOf(document.body, active) };
+}
+
+/**
+ * Where focus goes when the dialog closes. The browser returns it to the opener when the opener is still on the page. A page drawn
+ * while the dialog was open replaced it, so the browser cannot: the same control (by the same rule as a draw) takes focus, and when
+ * there is not one, the main region.
+ */
+export function returnToOpener(opener: Opener | null): void {
+  if (opener === null || opener.element.isConnected) return;
+  const identity = opener.identity;
+  const match = identity.kind === "unknown" ? "unknown" : matching(document.body, identity);
+  if (match !== "gone" && match !== "unknown" && usable(match) && focusOn(match)) return;
+  const main = document.getElementById("main");
+  if (main !== null) focusOn(main);
 }

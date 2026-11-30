@@ -80,7 +80,7 @@ function callRegion(view: StudioStageView, actions: StageScreenActions, hooks: C
     case "made": {
       const next = call.next === null ? lit({ path: stagePath(view.productionId, "release") }, "Go to Release") : lit({ path: stagePath(view.productionId, call.next.id) }, `Next: ${call.next.label}`);
       const sendBack = view.viewer.kind === "owner" && call.sendBack !== undefined
-        ? h("button", { type: "button", "data-action": "send-back", disabled: !call.sendBack.enabled }, "Send back") : null;
+        ? h("button", { type: "button", "data-action": "send-back", "data-focus-key": `send-back:${view.viewDigest}:${call.startsDigest ?? "-"}`, disabled: !call.sendBack.enabled }, "Send back") : null;
       const alert = sendBack === null ? null : h("p", { class: "call-alert", role: "alert", hidden: true });
       sendBack?.addEventListener("click", () => {
         if (!view.notes.some((note) => note.state === "open")) {
@@ -156,19 +156,23 @@ type DecideCall = Extract<StudioStageView["call"], { readonly kind: "decide" }>;
 /** Decision calls go through prepare and the passkey before they are recorded. */
 function decideRegion(view: StudioStageView, call: DecideCall, actions: StageScreenActions, hooks: CallHooks): HTMLElement {
   const alert = h("p", { class: "call-alert", role: "alert", hidden: true });
+  // A decision control acts on the candidate and the view digest this page was drawn with, and its key says so: when either changes, the
+  // control is not the same one, and focus does not rest on a decision about something the person has not seen.
+  const preview = view.viewer.kind === "owner" && "candidate" in view ? view.candidate ?? null : null;
+  const target = [view.viewDigest, call.startsDigest ?? "-", preview === null ? "-" : `${preview.candidateId}:${preview.viewDigest}`].join(":");
   const accept = h(
     "button",
-    { type: "button", class: "lit", "data-primary": true, "data-action": "accept", "data-change-control": view.change === null, disabled: !call.accept.enabled },
+    { type: "button", class: "lit", "data-primary": true, "data-action": "accept", "data-focus-key": `accept:${target}`, "data-change-control": view.change === null, disabled: !call.accept.enabled },
     call.accept.label,
   );
-  const sendBack = h("button", { type: "button", "data-action": "send-back", disabled: !call.sendBack.enabled }, "Send back");
+  const sendBack = h("button", { type: "button", "data-action": "send-back", "data-focus-key": `send-back:${target}`, disabled: !call.sendBack.enabled }, "Send back");
   const needsPasskey = (call.choices != null || call.accept.passkey) && !call.accept.hasPasskey;
   const addPasskey = needsPasskey ? h("a", { class: "button", href: `/account/passkey?next=${encodeURIComponent(stagePath(view.productionId, view.stage.id))}` }, "Add a passkey") : null;
   if (needsPasskey) accept.disabled = true;
   const choices = (call.choices ?? []).map((choice) => ({
     choice,
     button: h("button", {
-      type: "button", "data-choice": choice.id, "data-primary": choice.enabled,
+      type: "button", "data-choice": choice.id, "data-focus-key": `choose:${choice.id}:${target}`, "data-primary": choice.enabled,
       disabled: !choice.enabled || !call.accept.enabled || !call.accept.passkey || !call.accept.hasPasskey,
     }, choice.label),
   }));
@@ -178,7 +182,6 @@ function decideRegion(view: StudioStageView, call: DecideCall, actions: StageScr
     alert.hidden = false;
   };
   type Action = { readonly call: "accept" | "send_back"; readonly passkey: boolean } | { readonly call: "choose"; readonly choice: string; readonly passkey: true };
-  const preview = view.viewer.kind === "owner" && "candidate" in view ? view.candidate ?? null : null;
   const candidate = preview === null ? undefined : { candidateId: preview.candidateId, viewDigest: preview.viewDigest };
   // The price the page showed travels with the call, so a price that changed since is refused as such.
   const shown = view.call.kind === "decide" && view.call.startsDigest !== undefined ? { startsDigest: view.call.startsDigest } : {};

@@ -34,7 +34,7 @@ export function noteAnswer(view: StudioStageView, note: StudioStageNote, actions
   const button = h("button", { type: "button", class: "quiet", "data-action": "note-answer", "data-note-id": note.id, "data-focus-key": `note-answer:${note.id}`, "aria-expanded": "false", "aria-controls": formId }, ANSWER);
   const field = h("textarea", { id: fieldId, name: "answer", "data-answer-field": true, "aria-describedby": hintId, maxlength: 2000 });
   const alert = h("p", { class: "call-alert", role: "alert", hidden: true });
-  const send = h("button", { type: "button", "data-action": "answer-send", "data-note-id": note.id, "data-focus-key": `answer-send:${note.id}` }, SEND_ANSWER);
+  const send = h("button", { type: "button", "data-action": "answer-send", "data-note-id": note.id, "data-focus-key": `answer-send:${note.id}:${view.viewDigest}` }, SEND_ANSWER);
   const cancel = h("button", { type: "button", class: "quiet", "data-action": "answer-cancel", "data-focus-key": `answer-cancel:${note.id}` }, CANCEL);
   const form = h(
     "div",
@@ -59,6 +59,9 @@ export function noteAnswer(view: StudioStageView, note: StudioStageNote, actions
     if (open) field.focus();
   });
   cancel.addEventListener("click", () => {
+    // Cancel means the answer is dropped: the draft is discarded, so a closed editor never holds a live refresh and a later Answer starts empty.
+    field.value = "";
+    drafts.delete(key);
     show(false);
     button.focus();
   });

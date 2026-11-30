@@ -34,16 +34,22 @@ function drawnIndex(select: HTMLSelectElement): number {
   return Math.max(0, Array.from(select.options).findIndex((option) => option.defaultSelected));
 }
 
+/** Whether a person can see and use the field now: on the page, enabled, and not inside a hidden or inert part of it. */
+function inReach(field: HTMLElement): boolean {
+  return field.isConnected && !(field as HTMLInputElement).disabled && field.closest("[hidden], [inert]") === null && field.getClientRects().length > 0;
+}
+
 /**
- * The control that holds something a person has not sent, or null. A text area with words in it always counts, drawn or kept (a
- * composer's kept draft is one). A text field with words, a menu away from the entry it was drawn with, and a radio or checkbox away from
- * how it was drawn count once the person has changed that control: a value the client itself set when it drew the page is not theirs, and a
- * page that treated it as theirs would never draw again.
+ * The control that holds something a person has not sent, or null. A text area with words in it counts, drawn or kept (a composer's
+ * kept draft is one), while it can be seen and used: an editor that was closed, or a field that is disabled, holds nothing, because the
+ * person cannot send it and Cancel is what drops it. A text field with words, a menu away from the entry it was drawn with, and a radio or
+ * checkbox away from how it was drawn count once the person has changed that control: a value the client itself set when it drew the page
+ * is not theirs, and a page that treated it as theirs would never draw again.
  */
 export function unsentChoice(): HTMLElement | null {
   const page = document.querySelector('[data-screen="stage"]');
   if (page === null) return null;
-  for (const field of Array.from(page.querySelectorAll<HTMLElement>("textarea, input, select"))) {
+  for (const field of Array.from(page.querySelectorAll<HTMLElement>("textarea, input, select")).filter(inReach)) {
     if (field instanceof HTMLTextAreaElement) {
       if (field.value.trim() !== "") return field;
     } else if (touched.has(field)) {

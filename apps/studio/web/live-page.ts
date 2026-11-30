@@ -1,6 +1,6 @@
 import type { StudioProductionFrameView, StudioStageView } from "./api.ts";
 import { h } from "./dom.ts";
-import { browserLiveEnv, coalescedRefresh, presenceWords, startLive, type LiveEvent, type LiveState, type LiveViewer } from "./live.ts";
+import { browserLiveEnv, coalescedRefresh, LIVE_POLL_MS, presenceWords, startLive, type LiveEvent, type LiveState, type LiveViewer } from "./live.ts";
 import { keptKey, keptWordsWaiting, whenKeptWordsSettle } from "./player/kept-words.ts";
 import { inUse, unsentChoice, watchTouched, whenReleased } from "./live-guard.ts";
 
@@ -67,39 +67,55 @@ export async function liveRedraw(draw: (mayDraw: () => boolean) => Promise<void>
  * A change the page does not draw for that reason is not dropped: the page says so (`deferred`) and asks to be looked at again when what
  * held it has gone (`recheckWhenIdle`), because the event that brought the change has been used up. The redraw checks again itself at the
  * moment it replaces the page, since its own reads take time, and answers `deferred` when a person got there first.
+ *
+ * What it answers: `settled` when the page is as current as the server (nothing changed, or it was drawn again), `held` when a change is
+ * waiting on the person, and `failed` when a read failed, so that the caller keeps the page's notice and reads again.
  */
-export async function checkPage(page: LivePage, frameJson: string, ui: PageCheckUi, viewNamed: boolean): Promise<void> {
-  if (page.signal.aborted) return;
+export async function checkPage(page: LivePage, frameJson: string, ui: PageCheckUi, viewNamed: boolean): Promise<"settled" | "held" | "failed"> {
+  if (page.signal.aborted) return "settled";
   try {
     const [frame, view] = await Promise.all([page.readFrame(), viewNamed ? page.readView() : Promise.resolve(null)]);
-    if (page.signal.aborted) return;
+    if (page.signal.aborted) return "settled";
     const viewChanged = view !== null && view.viewDigest !== page.view.viewDigest;
-    if (!viewChanged && JSON.stringify(frame) === frameJson) return;
+    if (!viewChanged && JSON.stringify(frame) === frameJson) return "settled";
     if (ui.typedWords()) {
       if (viewChanged) ui.newVersion(view.version);
       else ui.deferred?.();
       ui.recheckWhenIdle?.();
-      return;
+      return "held";
     }
     if (ui.keptWordsWaiting()) {
       // Nothing shows the words yet, and a redraw would take them out. Look again when they are put back or the wait for them ends: no other
       // change may arrive to prompt it, and the page would be left showing a stage that has moved on.
       ui.recheckWhenSettled();
-      return;
+      return "held";
     }
     if (ui.busy?.() === true) {
       // A person is in a field or a recording is playing, and a redraw would cut either off. Look again when focus leaves the field or the recording stops.
       ui.deferred?.();
       ui.recheckWhenIdle?.();
-      return;
+      return "held";
     }
     if ((await page.redraw()) === "deferred") {
       ui.deferred?.();
       ui.recheckWhenIdle?.();
+      return "held";
     }
+    return "settled";
   } catch {
-    // A read that failed says nothing about the page: the connection says so when it is lost.
+    // A read that failed says nothing about the page, but the event that asked for it is used up: the caller reads again.
+    return "failed";
   }
+}
+
+/**
+ * What a refresh does with the outcome of a check. The page's notice that a change is waiting stays until a read has settled it: a read that
+ * failed leaves the notice up and is read again (`retry`), because the event that asked for it is used up and an otherwise healthy stream may
+ * deliver nothing else.
+ */
+export function settleNotice(outcome: "settled" | "held" | "failed", retry: () => void): void {
+  if (outcome === "failed") retry();
+  else if (outcome === "settled") document.querySelector(".live-new-version")?.remove();
 }
 
 /**
@@ -197,23 +213,26 @@ export function holdLive(page: LivePage): void {
     work.prepend(h("p", { class: "status-line live-new-version", role: "status" }, DEFERRED));
   };
   const env = browserLiveEnv(page.csrfToken);
-  const check = (viewNamed: boolean): Promise<void> => checkPage(page, frameJson, pageCheckUi({
-    keptWordsWaiting: () => keptWordsWaiting(keptKey(page.productionId, page.stageId)),
-    recheckWhenSettled: () => recheck.queue(),
-    recheckWhenIdle: () => idle.queue(),
-    deferred,
-    newVersion,
-  }), viewNamed);
+  const check = async (viewNamed: boolean): Promise<void> => {
+    const outcome = await checkPage(page, frameJson, pageCheckUi({
+      keptWordsWaiting: () => keptWordsWaiting(keptKey(page.productionId, page.stageId)),
+      recheckWhenSettled: () => recheck.queue(),
+      recheckWhenIdle: () => idle.queue(),
+      deferred,
+      newVersion,
+    }), viewNamed);
+    settleNotice(outcome, retry.queue);
+  };
   // One read at a time and at most one in 500 ms; a change that arrives while a read runs queues one more after it, so none is lost.
   const refresh = coalescedRefresh({ read: check, gapMs: REREAD_MS, after: env.after });
   // A change that arrived while a refused pin's words were waiting to be put back is looked at again once they are, or the wait ends.
   const recheck = oneRecheck((run) => whenKeptWordsSettle(keptKey(page.productionId, page.stageId), env.after, run), () => refresh.touch(true));
   // A change held back because a person had words, a choice or a field, or a recording was playing, is looked at again when none of them holds it
-  // any more: the event that brought it has been used up, and no other may come.
-  const idle = oneRecheck((run) => whenReleased(env.after, run), () => {
-    document.querySelector(".live-new-version")?.remove();
-    refresh.touch(true);
-  });
+  // any more: the event that brought it has been used up, and no other may come. The page's notice stays until a read settles it.
+  const idle = oneRecheck((run) => whenReleased(env.after, run), () => refresh.touch(true));
+  // A read that failed is read again at the live feed's own poll cadence, and the notice stays: the event that asked for it is used up, and an
+  // otherwise healthy stream may deliver nothing else.
+  const retry = oneRecheck((run) => env.after(LIVE_POLL_MS, run), () => refresh.touch(true));
   const onChange = (event: LiveEvent): void => refresh.touch(event.stages === "all" || event.stages.includes(page.stageId));
 
   const live = startLive(page.productionId, {
@@ -228,6 +247,7 @@ export function holdLive(page: LivePage): void {
     lines.stop();
     recheck.cancel();
     idle.cancel();
+    retry.cancel();
     stopTouched();
     if (letGo === stop) letGo = null;
   };

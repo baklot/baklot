@@ -1,7 +1,7 @@
 import { api, ApiError, archivedFrameOf, checksApi, useSession, type SessionView, type StudioArchivedFrame, type StudioCommissionCreateBody, type StudioProductionFrameView, type StudioResumePage } from "./api.ts";
 import { h, replaceChildren } from "./dom.ts";
 import { openAbout } from "./frame/dialogs.ts";
-import { bindPhasesToggle, frameShell as frameWithPause, railIsOpen, reopenRail } from "./frame/rail.ts";
+import { bindPhasesToggle, frameShell as frameWithPause, railPlace } from "./frame/rail.ts";
 import type { StudioPauseHooks } from "./frame/pause.ts";
 import { proposalPath, requestPath, STUDIO_CLIENT_PATHS } from "./paths.ts";
 import { providersApi } from "./providers-api.ts";
@@ -232,7 +232,7 @@ function show(name: string, title: string, nodes: Node[], options: { keepScroll?
     main.dataset.screen = name;
     main.dataset.ready = "true";
   };
-  if (options.keepScroll === true) keepPlace(main, draw, railIsOpen() ? reopenRail : undefined);
+  if (options.keepScroll === true) keepPlace(main, draw, railPlace());
   else draw();
   document.title = `${title} · Baklot`;
   if (options.keepScroll !== true) window.scrollTo(0, 0);

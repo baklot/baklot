@@ -1,3 +1,4 @@
+import type { PlaceHooks } from "../focus-carry.ts";
 import type { StudioProductionFrameView } from "../api.ts";
 import { h } from "../dom.ts";
 import { STUDIO_AUX_LINKS, type StudioAuxLink } from "./aux.ts";
@@ -42,9 +43,9 @@ export function pausedLine(frame: StudioProductionFrameView): HTMLElement {
  * for the phase of the stage shown. Each stage link carries its status mark; the word is for assistive technology.
  */
 export function rail(frame: StudioProductionFrameView, stageId: string | null, links: readonly StudioAuxLink[] = STUDIO_AUX_LINKS): HTMLElement {
-  const close = h("button", { type: "button", class: "quiet close-rail" }, "Close phases");
+  const close = h("button", { type: "button", class: "quiet close-rail", "data-focus-key": "close-rail" }, "Close phases");
   close.addEventListener("click", () => setRailOpen(false, true));
-  const all = h("button", { type: "button", class: "all-stages" }, "All stages");
+  const all = h("button", { type: "button", class: "all-stages", "data-focus-key": "all-stages" }, "All stages");
   all.addEventListener("click", () => openAllStages(frame));
   const phases = frame.phases.map((phase) => h(
     "details",
@@ -52,7 +53,7 @@ export function rail(frame: StudioProductionFrameView, stageId: string | null, l
     h("summary", null, h("span", { class: "rail-number" }, phase.number), phase.name),
     phase.stages.map((stage) => h(
       "a",
-      { href: `/studio/${encodeURIComponent(frame.productionId)}/${encodeURIComponent(stage.id)}`, "data-focus-key": `rail-stage:${stage.id}`, "aria-current": stage.id === stageId ? "page" : undefined },
+      { href: `/studio/${encodeURIComponent(frame.productionId)}/${encodeURIComponent(stage.id)}`, "aria-current": stage.id === stageId ? "page" : undefined },
       h("span", { class: "stamp rail-stamp", "data-status": stage.stamp }, h("span", { class: "visually-hidden" }, stage.word)),
       h("span", { class: "rail-label" }, stage.label),
     )),
@@ -100,13 +101,32 @@ function setRailOpen(open: boolean, focusToggle: boolean): void {
   else if (focusToggle) toggle?.focus({ preventScroll: true });
 }
 
-/** Whether the Phases drawer is open now. */
-export function railIsOpen(): boolean {
-  return document.getElementById("rail")?.classList.contains("open") === true;
-}
-
-/** Opens the drawer again on a page drawn in place, without moving focus: the draw's own focus carry decides where focus goes. */
-export function reopenRail(): void {
-  document.getElementById("rail")?.classList.add("open");
-  document.querySelector(".phase-toggle")?.setAttribute("aria-expanded", "true");
+/**
+ * What a page drawn in place has to carry for the rail, taken before the draw: whether the Phases drawer is open and how far its pane
+ * is scrolled. After the draw the drawer is opened again and the pane scrolled back, and the control focus returns to is kept inside the
+ * pane's view by moving the pane, never the page.
+ */
+export function railPlace(): PlaceHooks {
+  const rail = document.getElementById("rail");
+  const open = rail?.classList.contains("open") === true;
+  const scrolled = rail?.querySelector(".rail-scroll")?.scrollTop ?? 0;
+  return {
+    reopen: () => {
+      const next = document.getElementById("rail");
+      if (open) {
+        next?.classList.add("open");
+        document.querySelector(".phase-toggle")?.setAttribute("aria-expanded", "true");
+      }
+      const pane = next?.querySelector(".rail-scroll");
+      if (pane instanceof HTMLElement) pane.scrollTop = scrolled;
+    },
+    focused: (element) => {
+      const pane = element.closest(".rail-scroll");
+      if (!(pane instanceof HTMLElement)) return;
+      const inner = element.getBoundingClientRect();
+      const outer = pane.getBoundingClientRect();
+      if (inner.top < outer.top) pane.scrollTop -= outer.top - inner.top;
+      else if (inner.bottom > outer.bottom) pane.scrollTop += inner.bottom - outer.bottom;
+    },
+  };
 }
