@@ -1,8 +1,13 @@
 import type { ArtifactRef, ArtifactType } from "../../../../../core/src/studio/common.ts";
+import type { StudioCommission } from "../../../../../core/src/studio/commission.ts";
+import { validateImportedProductionState } from "../../../../../core/src/studio/imported-production.ts";
 import type { StudioReviewSource } from "../../../../../core/src/studio/review-media.ts";
-import { StateConflict, type Json, type StateDatabase, type StateTransaction } from "../../production-state.ts";
+import { hostedProductionPath, StateConflict, type Json, type Production, type StateDatabase, type StateTransaction } from "../../production-state.ts";
+import { StateValueIntegrityError } from "../../state-values.ts";
 import { studioArtifactFence } from "../artifact-store.ts";
+import { readStudioCommission } from "../commission-store.ts";
 import type { StudioAddress } from "../controller-core.ts";
+import { isImportedState } from "../imported-kind.ts";
 import { captureStudioAudioConsent, studioAudioReviewConsent, studioAudioReviewSourceScope, type StudioAudioConsentScope, type StudioAudioConsentSnapshot } from "./consent.ts";
 import { STUDIO_RECORDING_DERIVED_TYPES, studioContentLineage } from "./lineage.ts";
 
@@ -192,9 +197,9 @@ export function consumeStudioConsentWireGrant(grant: StudioConsentWireGrant): vo
   wireClearances.delete(grant.clearance);
 }
 
-/** Drops a clearance that no send will consume: its transaction failed, or the send never reached the wire. */
-export function revokeStudioConsentWireClearance(clearance: StudioConsentWireClearance): void {
-  wireClearances.delete(clearance);
+/** Drops a clearance that no send will consume. True means its wire request has not consumed it. */
+export function revokeStudioConsentWireClearance(clearance: StudioConsentWireClearance): boolean {
+  return wireClearances.delete(clearance);
 }
 
 /** An advisory read in its own transaction, for a choice that must not wait for the commit. The commit still runs the fence. */

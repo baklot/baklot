@@ -1,4 +1,6 @@
 import type { FetchImpl } from "../../../packages/core/src/spend-authority.ts";
+import { operationTransportDigest } from "../../../packages/pipeline/src/hosted/operation-state.ts";
+import { StateConflict } from "../../../packages/pipeline/src/hosted/production-state.ts";
 import type { StudioPreparedTransport } from "../../../packages/pipeline/src/hosted/studio/contract.ts";
 import type { StudioModelPort } from "../../../packages/pipeline/src/hosted/studio/model-call.ts";
 import { consumeStudioConsentWireGrant } from "../../../packages/pipeline/src/hosted/studio/audio/consent-fence.ts";
@@ -37,9 +39,16 @@ export function studioModelPortOf(vendorFetch: FetchImpl): StudioModelPort {
    return result.ok ? { ok: true, inputTokens: result.evidence.inputTokens, evidenceDigest: result.evidence.evidenceDigest } : { ok: false, status: result.status };
   },
   async send(call, options) {
-   // The one wire request this grant permits: spent here, before any byte leaves, and only if the dispatch transaction minted it for this operation.
-   consumeStudioConsentWireGrant(options.consent);
-   const result = await sendTextRequest(preparedOf(call), { apiKey: options.apiKey, fetchImpl: vendorFetch });
+   const prepared = preparedOf(call);
+   const grant = { ...options.consent, address: { ...options.consent.address } };
+   if (operationTransportDigest(call.transport) !== grant.transportDigest) throw new StateConflict("recording consent wire clearance unavailable");
+   const result = await sendTextRequest(prepared, {
+    apiKey: options.apiKey,
+    fetchImpl: (input, init) => {
+     consumeStudioConsentWireGrant(grant);
+     return vendorFetch(input, init);
+    },
+   });
    return result.ok ? { ok: true, ...result.response } : { ok: false, status: result.status };
   },
   upload(bytes, mediaType, options) {

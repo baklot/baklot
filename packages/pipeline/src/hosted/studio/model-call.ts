@@ -667,8 +667,8 @@ async function runStudioModelCall(db: StateDatabase, address: StudioAddress, cla
    if (outcome.ok && !unsafeResponse && (outcome.model !== prepared.chosen.model || (prepared.chosen.provider === "gemini" && (() => { try { const root: unknown = JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(outcome.receipt)); return isRecord(root) && typeof root["modelVersion"] === "string" && root["modelVersion"] !== prepared.chosen.model; } catch { return true; } })()))) throw new Error("provider model mismatch");
   } catch (error) {
    if (error instanceof StudioWorkStopped) throw error;
-   // Only the exact error our own pre-wire check raised proves the consumed permit never reached the wire, so its reservation is released as not submitted.
-   if (consentHeld.error !== null && error === consentHeld.error) {
+   // Both our own refusal and an unspent wire clearance are required to prove no request reached the transport.
+   if (consentHeld.error !== null && error === consentHeld.error && revokeStudioConsentWireClearance(grant.clearance)) {
     try { await releaseOwnReservation(permit.nonce, { refusedBeforeWire: permit }); } catch { reportCleanup("studio_model_reservation_release_failed", 1, operation.id); }
     throw error;
    }
