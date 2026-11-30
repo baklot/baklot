@@ -1,10 +1,10 @@
 import { OPERATION_CLASSES } from "../../../../core/src/operation-classes.ts";
-import type { CreativeStation, StatusReasonCode } from "../../../../core/src/studio/common.ts";
-import { studioDigest, type StudioRuntime } from "./contract.ts";
+import type { CreativeStation, HumanStage, StatusReasonCode } from "../../../../core/src/studio/common.ts";
+import { studioDigest, studioReviewHeadPath, type StudioRuntime } from "./contract.ts";
 import { readAgentExecutor, reholdUnconfirmedEditorialWork, type AgentExecutorChoice } from "./agent-executor.ts";
 import { productionMedium } from "./commission-store.ts";
-import { nowOf, type StudioAddress } from "./controller-core.ts";
-import type { StudioCeilingItem, StudioCostCeiling } from "./ceiling-types.ts";
+import { nowOf, type StudioAddress, type StudioReader } from "./controller-core.ts";
+import type { StudioCeilingItem, StudioCostCeiling, StudioPricedItem } from "./ceiling-types.ts";
 import { readStudioProductionSpend, STAGE_REASON_LINES, studioExactMoney, type StudioLineLink, type StudioStageStarts } from "./stage-view.ts";
 import type { StudioAgentTaskLookup } from "./agent-availability.ts";
 import { effectiveStageDefinition, loadStudioStageRegistry } from "./stage-registry.ts";
@@ -140,6 +140,8 @@ export async function studioStageStarts(rt: StudioRuntime, address: StudioAddres
 }
 
 /** The starts lines, and beside them the amount each prints, which a call records as its confirmed price. */
+export interface StudioCallWork { readonly round: string | null; readonly items: readonly StudioPricedItem[] }
+
 export interface StudioStageStartsDetail {
  readonly starts: StudioStageStarts;
  readonly ceilings: { readonly accept: StudioCallCeiling; readonly sendBack: StudioCallCeiling };
@@ -153,8 +155,15 @@ export interface StudioStageStartsDetail {
   * moving does not change it. A price an owner confirms for a member's decision is bound to it.
   */
  readonly whatDigest?: { readonly accept: string; readonly sendBack: string };
+ readonly pricedWork?: { readonly accept: StudioCallWork; readonly sendBack: StudioCallWork };
  readonly quoteWorkId?: string;
  readonly quoteExecutor?: AgentExecutorChoice;
+}
+
+/** Bind the displayed line and its item identities; a held make keeps its existing work-specific digest. */
+export function studioStartsDigest(detail: StudioStageStartsDetail): string {
+ if (detail.quoteWorkId !== undefined) return studioDigest({ starts: detail.starts, workId: detail.quoteWorkId, executor: detail.quoteExecutor });
+ return detail.whatDigest === undefined ? studioDigest(detail.starts) : studioDigest({ starts: detail.starts, what: detail.whatDigest });
 }
 
 export async function studioStageStartsDetailed(rt: StudioRuntime, address: StudioAddress, plans: StudioCallStartPlans, budget: { readonly budgetMicros: number | null; readonly spentMicros: number }): Promise<StudioStageStartsDetail | null> {
@@ -188,10 +197,14 @@ export async function studioStageStartsDetailed(rt: StudioRuntime, address: Stud
   const audioSources = medium === "audio" && work.operations.some((item) => item.operationClass === "scratch-narration" || item.operationClass === "temp-score");
   return studioStartOf({ call, labels, budgetMicros: budget.budgetMicros, spentMicros: budget.spentMicros, ceilings, withheld: work.withheld, uncapped: work.uncapped.length > 0, ...(audioSources ? { priceScope: STUDIO_AUDIO_PRICE_SCOPE } : {}) });
  };
- const [accept, sendBack] = await Promise.all([line("accept", plans.accept), line("send_back", plans.sendBack)]);
+ const [accept, sendBack, acceptItems, sendBackItems] = await Promise.all([
+  line("accept", plans.accept), line("send_back", plans.sendBack),
+  studioPricedItems(rt, address, plans.accept.operations), studioPricedItems(rt, address, plans.sendBack.operations),
+ ]);
  if (accept === null && sendBack === null) return null;
  const plain = (start: StartOf | null): StartLine | null => start === null ? null : { line: start.line, links: start.links };
- return { starts: { accept: plain(accept), sendBack: plain(sendBack) }, ceilings: { accept: accept?.ceilingMicros ?? null, sendBack: sendBack?.ceilingMicros ?? null }, startsPaidWork: { accept: startsPaid(plans.accept), sendBack: startsPaid(plans.sendBack) }, whatDigest: { accept: whatDigestOf(plans.accept), sendBack: whatDigestOf(plans.sendBack) } };
+ const pricedWork = { accept: { round: null, items: acceptItems }, sendBack: { round: null, items: sendBackItems } };
+ return { starts: { accept: plain(accept), sendBack: plain(sendBack) }, ceilings: { accept: accept?.ceilingMicros ?? null, sendBack: sendBack?.ceilingMicros ?? null }, startsPaidWork: { accept: startsPaid(plans.accept), sendBack: startsPaid(plans.sendBack) }, pricedWork, whatDigest: { accept: whatDigestOf(null, "accept", pricedWork.accept, plans.accept), sendBack: whatDigestOf(null, "send_back", pricedWork.sendBack, plans.sendBack) } };
 }
 
 const NO_WORK: StudioCallStartWork = { stages: [], operations: [], agentCeilings: [], uncapped: [], withheld: [] };
@@ -223,9 +236,34 @@ export async function studioItemsCeilingMicros(rt: StudioRuntime, address: Studi
  return typeof ceiling === "number" ? ceiling : null;
 }
 
-/** What a call starts, with no amount in it: the stages, the operations by stage, class, quantity and tries, the uncapped reviews and the withheld words. */
-function whatDigestOf(work: StudioCallStartWork): string {
- return studioDigest({ stages: work.stages, operations: work.operations, uncapped: work.uncapped, withheld: work.withheld });
+/** Class readiness is retained for every item, including held work excluded from the printed amount. */
+export async function studioPricedItems(rt: StudioRuntime, address: StudioAddress, items: readonly StudioCeilingItem[]): Promise<readonly StudioPricedItem[]> {
+ if (items.length === 0) return [];
+ // Static import cycles through admission and the stage view back into this module.
+ const { studioClassCeiling } = await import("./spend.ts");
+ return Promise.all(items.map(async (item) => {
+  const ceiling = await studioClassCeiling(rt, address, [item]);
+  return { ...item, subject: item.subject ?? null, state: ceiling.kind, maximumMicros: ceiling.kind === "priced" ? ceiling.maximumMicros : null };
+ }));
+}
+
+/** The current review version and subjects, independent of work epochs and price amounts. */
+export async function studioReviewRoundKey(reader: StudioReader, address: StudioAddress, humanStage: HumanStage): Promise<string | null> {
+ const head = await reader.get<{ readonly current: Readonly<Record<string, number>> } | null>(studioReviewHeadPath(address.accountId, address.productionId));
+ const entries = Object.entries(head?.current ?? {}).filter(([key]) => key.startsWith(`${humanStage}|`)).sort(([a], [b]) => a.localeCompare(b));
+ return entries.length === 0 ? null : studioDigest(entries);
+}
+
+export async function studioStageRoundKey(reader: StudioReader, address: StudioAddress, stageId: CreativeStation): Promise<string | null> {
+ const medium = await productionMedium(reader, address);
+ const stage = effectiveStageDefinition(loadStudioStageRegistry(), stageId, { medium, form: null, story: null }).definition;
+ const humanStage = stageId === "shot-review" ? "take" : stage.decision?.humanStage;
+ return humanStage === undefined ? null : studioReviewRoundKey(reader, address, humanStage);
+}
+
+function whatDigestOf(stageId: CreativeStation | null, call: Call, priced: StudioCallWork, work: StudioCallStartWork): string {
+ const items = priced.items.map(({ maximumMicros: _amount, ...item }) => item);
+ return studioDigest({ stage: stageId, call, choice: null, round: priced.round, stages: work.stages, items, uncapped: work.uncapped, withheld: work.withheld });
 }
 /** The id the preview gives the call the owner has not yet made. */
 const PREVIEW_CALL_ID = "call_preview";
@@ -244,15 +282,6 @@ function studyOfCall(stageId: CreativeStation, call: Call): { readonly stage: St
  return null;
 }
 
-function grouped(items: readonly StudioCeilingItem[]): StudioCeilingItem[] {
- const groups = new Map<string, StudioCeilingItem>();
- for (const item of items) {
-  const key = `${item.stageId}\u0000${item.operationClass}\u0000${item.attempts}`;
-  const group = groups.get(key);
-  groups.set(key, group === undefined ? item : { ...group, quantity: group.quantity + item.quantity });
- }
- return [...groups.values()];
-}
 
 /**
  * The reads a piece of finished work is read by: each enabled read of the stage that is not a gate read and is not made by
@@ -380,7 +409,7 @@ export async function enumerateStudioCallStarts(rt: StudioRuntime, address: Stud
    if (plan.kind === "jobs") {
     for (const job of plan.jobs) {
      if (job.input.stationId === null) throw new Error("a study job names no station");
-     items.push({ stageId: job.input.stationId, operationClass: job.input.operationClass, quantity: 1, attempts: 1 });
+     items.push({ stageId: job.input.stationId, operationClass: job.input.operationClass, subject: job.input.result.artifactId, quantity: 1, attempts: 1 });
     }
     if (hosted) readsAfter(target.stage, plan.jobs.length, null);
    }
@@ -441,7 +470,7 @@ export async function enumerateStudioCallStarts(rt: StudioRuntime, address: Stud
    if (sources.kind === "jobs") {
     for (const job of sources.jobs) {
      if (job.input.stationId === null) throw new Error("a source job names no station");
-     items.push({ stageId: job.input.stationId, operationClass: job.input.operationClass, quantity: 1, attempts: 1 });
+     items.push({ stageId: job.input.stationId, operationClass: job.input.operationClass, subject: job.input.result.artifactId, quantity: 1, attempts: 1 });
     }
    }
   }
@@ -449,7 +478,7 @@ export async function enumerateStudioCallStarts(rt: StudioRuntime, address: Stud
  const audio = await listeningStarts(rt, address, stageId, call);
  items.push(...audio.items);
  if (audio.withheld.length > 0) { stages.push("screening"); withheld.push(...audio.withheld); }
- return { stages, items: grouped(items), uncapped: grouped(uncapped), withheld };
+ return { stages, items, uncapped, withheld };
 }
 
 async function workOf(rt: StudioRuntime, address: StudioAddress, stageId: CreativeStation, call: Call, taskFor: StudioAgentTaskLookup | undefined): Promise<StudioCallStartWork> {
@@ -476,11 +505,19 @@ export async function studioCallStartsDetailed(rt: StudioRuntime, address: Studi
  if (none(plans.accept) && none(plans.sendBack) && !editorialNoSend) return null;
  const spend = await readStudioProductionSpend(rt.db, address);
  const detail = await studioStageStartsDetailed(rt, address, plans, { budgetMicros: spend.budgetMicros, spentMicros: spend.spentMicros });
- if (!editorialNoSend) return detail;
+ const round = await studioStageRoundKey(rt.db, address, stageId);
+ const pricedWork = detail?.pricedWork === undefined ? undefined : {
+  accept: { ...detail.pricedWork.accept, round }, sendBack: { ...detail.pricedWork.sendBack, round },
+ };
+ const identified = detail === null || pricedWork === undefined ? detail : { ...detail, pricedWork, whatDigest: {
+  accept: whatDigestOf(stageId, "accept", pricedWork.accept, plans.accept), sendBack: whatDigestOf(stageId, "send_back", pricedWork.sendBack, plans.sendBack),
+ } };
+ if (!editorialNoSend) return identified;
  return {
-  starts: { accept: detail?.starts.accept ?? null, sendBack: { line: "Sending it back starts no hosted work.", links: [] } },
-  ceilings: { accept: detail?.ceilings.accept ?? null, sendBack: 0 },
-  startsPaidWork: { accept: detail?.startsPaidWork.accept ?? false, sendBack: false },
+  ...identified,
+  starts: { accept: identified?.starts.accept ?? null, sendBack: { line: "Sending it back starts no hosted work.", links: [] } },
+  ceilings: { accept: identified?.ceilings.accept ?? null, sendBack: 0 },
+  startsPaidWork: { accept: identified?.startsPaidWork.accept ?? false, sendBack: false },
  };
 }
 /** The current unpriced maker, including makes deferred until media facts or a later policy choice. */

@@ -22,6 +22,7 @@ import {
 } from "./escalation.ts";
 import { candidateAwaitsReview, readStudioProductionRead, type StudioProductionRead, type StudioProductionShotRead } from "./production-read.ts";
 import { studioEscalationRoundStage, studioStillRoundStage, studioTakeRoundStage } from "./production-rounds.ts";
+import { studioShotVideoSeconds } from "./production-starts.ts";
 import { STUDIO_GATE_RELEASE } from "./release-data.ts";
 import { prepareStudioRoundCall, recordStudioRoundCall, studioRoundView, type StudioRoundStage } from "./rounds.ts";
 import { StudioStageCallRefused, type StudioStageDecisionHandler } from "./stage-calls.ts";
@@ -73,6 +74,15 @@ async function modeOf(rt: StudioRuntime, address: StudioAddress, reads: StudioRe
   }
   if (read.view.review.versions.some((record) => record.version.stage === "take" && openTakeItems(read.view.review, record) > 0)) return { mode: { kind: "take" }, read };
   return { mode: null, read };
+}
+
+/** The exact subject and operation class the current escalation choice concerns. */
+export async function studioEscalationPriceSubject(rt: StudioRuntime, address: StudioAddress, reads: StudioReads): Promise<{ readonly shotId: string; readonly context: "still" | "take"; readonly quantity: number } | null> {
+  const { mode, read } = await modeOf(rt, address, reads);
+  if (mode?.kind !== "escalation") return null;
+  const shot = read.shots.find((item) => item.shot.id === mode.shotId)?.shot;
+  if (shot === undefined) return null;
+  return { shotId: mode.shotId, context: mode.context, quantity: mode.context === "take" ? studioShotVideoSeconds(shot) : 1 };
 }
 
 function headingOf(read: StudioProductionRead, shotId: string, context: "still" | "take"): string {

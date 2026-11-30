@@ -1,4 +1,4 @@
-import type { StudioCeilingItem } from "./ceiling-types.ts";
+import type { StudioCeilingItem, StudioPricedItem } from "./ceiling-types.ts";
 import { animaticGreenlightChallengeId } from "./animatic-greenlight.ts";
 import { newStudioCallBudget, readStudioFiniteCallBudgetId, studioAnimaticBudgetId, studioCallBudgetId } from "./call-budget.ts";
 import { studioDigest, type StudioPerson, type StudioRuntime } from "./contract.ts";
@@ -26,7 +26,7 @@ export interface StudioAnimaticAwaitingPrice {
   /** The budget the owner's Make again writes. */
   readonly budgetId: string;
   /** The sources the greenlight would buy, as the planner names them. */
-  readonly jobs: readonly { readonly logicalStepId: string; readonly inputDigest: string; readonly stationId: StudioCeilingItem["stageId"]; readonly operationClass: StudioCeilingItem["operationClass"] }[];
+  readonly jobs: readonly { readonly logicalStepId: string; readonly inputDigest: string; readonly subject?: string; readonly stationId: StudioCeilingItem["stageId"]; readonly operationClass: StudioCeilingItem["operationClass"] }[];
 }
 
 /**
@@ -50,7 +50,7 @@ export async function studioAnimaticAwaitingPrice(rt: StudioRuntime, address: St
     challengeId, budgetId,
     jobs: plan.jobs.map((job) => {
       if (job.input.stationId === null) throw new Error("a source job names no station");
-      return { logicalStepId: job.logicalStepId, inputDigest: job.inputDigest, stationId: job.input.stationId, operationClass: job.input.operationClass };
+      return { logicalStepId: job.logicalStepId, inputDigest: job.inputDigest, subject: job.input.result.artifactId, stationId: job.input.stationId, operationClass: job.input.operationClass };
     }),
   };
 }
@@ -61,22 +61,24 @@ export interface StudioAnimaticHeldPrice {
   readonly line: string;
   readonly links: readonly StudioLineLink[];
   readonly digest: string | null;
+  readonly items: readonly StudioPricedItem[];
 }
 
 const NO_WORK: StudioCallStartWork = { stages: [], operations: [], agentCeilings: [], uncapped: [], withheld: [] };
 
 /** The price the sources would be bought at now: each at one try, through the class cap admission enforces, clipped to the production's headroom. */
 export async function studioAnimaticHeldPrice(rt: StudioRuntime, address: StudioAddress, waiting: StudioAnimaticAwaitingPrice): Promise<StudioAnimaticHeldPrice> {
-  const spend = await readStudioProductionSpend(rt.db, address);
-  const operations = waiting.jobs.map((job): StudioCeilingItem => ({ stageId: job.stationId, operationClass: job.operationClass, quantity: 1, attempts: 1 }));
+  const [spend, priceFence] = await Promise.all([readStudioProductionSpend(rt.db, address), studioPriceFence(rt.db, address)]);
+  const operations = waiting.jobs.map((job): StudioCeilingItem => ({ stageId: job.stationId, operationClass: job.operationClass, subject: job.subject ?? job.logicalStepId, quantity: 1, attempts: 1 }));
   const detail = await studioStageStartsDetailed(rt, address, { accept: { ...NO_WORK, operations }, sendBack: NO_WORK }, { budgetMicros: spend.budgetMicros, spentMicros: spend.spentMicros });
   const ceiling = detail?.ceilings.accept ?? null;
-  if (typeof ceiling !== "number") return { ceilingMicros: null, line: STUDIO_ANIMATIC_PRICE_LINE, links: [{ text: "Spending limits", path: "/account/limits" }], digest: null };
+  if (typeof ceiling !== "number") return { ceilingMicros: null, line: STUDIO_ANIMATIC_PRICE_LINE, links: [{ text: "Spending limits", path: "/account/limits" }], digest: null, items: [] };
   return {
     ceilingMicros: ceiling,
     line: `Make again starts the animatic's sources: at most ${studioExactMoney(ceiling)} on your keys.`,
     links: [],
-    digest: studioDigest({ challengeId: waiting.challengeId, ceilingMicros: ceiling, jobs: waiting.jobs.map((job) => [job.logicalStepId, job.inputDigest]) }),
+    items: detail?.pricedWork?.accept.items ?? [],
+    digest: studioDigest({ stageId: "animatic", call: "make_again", challengeId: waiting.challengeId, fence: priceFence, jobs: waiting.jobs.map((job) => [job.logicalStepId, job.inputDigest]), what: detail?.whatDigest?.accept ?? null }),
   };
 }
 
@@ -95,7 +97,7 @@ export async function confirmStudioAnimaticPrice(rt: StudioRuntime, address: Stu
   const price = await studioAnimaticHeldPrice(rt, address, waiting);
   if (price.ceilingMicros === null || price.digest === null) throw new StudioStageCallRefused("not_eligible", "The animatic's sources cannot be priced yet. Set the spending limit and the caps first.");
   if (input.priceDigest !== price.digest) throw new StudioStageCallRefused("price_changed", "the price changed since this page showed it");
-  const budget = newStudioCallBudget(address, waiting.budgetId, price.ceilingMicros);
+  const budget = newStudioCallBudget(address, waiting.budgetId, price.ceilingMicros, price.items);
   await rt.db.transaction(async (tx) => {
     await assertStudioWorkActive(tx, address, fence.epoch);
     await assertStudioPriceFence(tx, address, priceFence);

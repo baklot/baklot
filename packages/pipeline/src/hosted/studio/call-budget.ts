@@ -9,6 +9,7 @@ import type { StudioAddress, StudioReader } from "./controller-core.ts";
 import type { StudioPerson } from "./contract.ts";
 import { STUDIO_LIBRARY_PRODUCTION_ID } from "./library.ts";
 import { OPERATION_CLASSES, type OperationClass } from "../../../../core/src/operation-classes.ts";
+import type { StudioAllowanceEntry, StudioPricedItem } from "./ceiling-types.ts";
 
 /**
  * The price a person confirmed for a stage call or a decision, carried into the work it starts.
@@ -31,6 +32,9 @@ export interface StudioCallBudget {
   readonly ceilingMicros: number | null;
   /** The sum of the maximums of every operation admitted under the budget, whatever each went on to cost. */
   readonly committedMicros: number;
+  /** Missing on legacy budgets; present budgets only authorize the itemised media classes and counts. */
+  readonly allowance?: readonly StudioAllowanceEntry[];
+  readonly items?: readonly StudioPricedItem[];
 }
 
 export type StudioCallBudgetKind = "stage_call" | "decision" | "retry" | "study" | "animatic";
@@ -83,7 +87,11 @@ function valid(value: unknown, budgetId: string): value is StudioCallBudget {
   const budget = value as Partial<StudioCallBudget> | null;
   return budget !== null && typeof budget === "object" && budget.format === STUDIO_CALL_BUDGET_FORMAT && budget.budgetId === budgetId
     && (budget.ceilingMicros === null || (Number.isSafeInteger(budget.ceilingMicros) && (budget.ceilingMicros as number) >= 0))
-    && Number.isSafeInteger(budget.committedMicros) && (budget.committedMicros as number) >= 0;
+    && Number.isSafeInteger(budget.committedMicros) && (budget.committedMicros as number) >= 0
+    && (budget.allowance === undefined || (Array.isArray(budget.allowance)
+      && budget.allowance.every((entry) => entry !== null && typeof entry === "object" && Object.hasOwn(OPERATION_CLASSES, entry.operationClass)
+        && Number.isSafeInteger(entry.operations) && entry.operations >= 0 && Number.isSafeInteger(entry.used) && entry.used >= 0 && entry.used <= entry.operations)
+      && new Set(budget.allowance.map((entry) => entry.operationClass)).size === budget.allowance.length));
 }
 
 export async function readStudioCallBudget(reader: StudioReader, address: StudioAddress, budgetId: string): Promise<StudioCallBudget | null> {
@@ -94,9 +102,27 @@ export async function readStudioCallBudget(reader: StudioReader, address: Studio
 }
 
 /** The record a call or decision writes, in its own transaction, for the amount the person was shown. */
-export function newStudioCallBudget(address: StudioAddress, budgetId: string, ceilingMicros: number): { readonly path: string; readonly value: StudioCallBudget } {
+export function studioAllowance(items: readonly StudioPricedItem[]): readonly StudioAllowanceEntry[] {
+  const counts = new Map<OperationClass, number>();
+  for (const item of items) {
+    if (item.state !== "priced") continue;
+    const operations = (counts.get(item.operationClass) ?? 0) + item.attempts;
+    if (!Number.isSafeInteger(operations) || operations < 1) throw new StateConflict("invalid call budget allowance");
+    counts.set(item.operationClass, operations);
+  }
+  return [...counts].map(([operationClass, operations]) => ({ operationClass, operations, used: 0 }));
+}
+
+export function newStudioCallBudget(address: StudioAddress, budgetId: string, ceilingMicros: number, items?: readonly StudioPricedItem[]): { readonly path: string; readonly value: StudioCallBudget } {
   if (!Number.isSafeInteger(ceilingMicros) || ceilingMicros < 0) throw new StateConflict("invalid call budget ceiling");
-  return { path: studioCallBudgetPath(address, budgetId), value: { format: STUDIO_CALL_BUDGET_FORMAT, budgetId, ceilingMicros, committedMicros: 0 } };
+  return { path: studioCallBudgetPath(address, budgetId), value: { format: STUDIO_CALL_BUDGET_FORMAT, budgetId, ceilingMicros, committedMicros: 0, ...(items === undefined ? {} : { items, allowance: studioAllowance(items) }) } };
+}
+
+/** Legacy budgets and analysis remain unrestricted; a restricted budget cannot buy absent or exhausted media. */
+export function studioBudgetAllows(budget: StudioCallBudget, address: StudioAddress, operationClass: OperationClass | undefined): boolean {
+  if (budget.allowance === undefined || !studioSpendNeedsConfirmedPrice(address, operationClass)) return true;
+  const entry = budget.allowance.find((item) => item.operationClass === operationClass);
+  return entry !== undefined && entry.used < entry.operations;
 }
 
 /**
@@ -228,13 +254,13 @@ export async function studioOperationBudgetId(reader: StudioReader, address: Stu
 }
 
 /** The room left under the budget an action draws on, or null when it draws on none (or the record was never written). */
-export async function studioCallBudgetRoom(reader: StudioReader, address: StudioAddress, actionId: string): Promise<{ readonly budgetId: string; readonly ceilingMicros: number; readonly remainingMicros: number } | null> {
+export async function studioCallBudgetRoom(reader: StudioReader, address: StudioAddress, actionId: string, operationClass?: OperationClass): Promise<{ readonly budgetId: string; readonly ceilingMicros: number; readonly remainingMicros: number; readonly allowed?: boolean } | null> {
   const action = await reader.get<Action>(hostedActionPath(address.accountId, actionId));
   if (action === null) return null;
   const budgetId = await studioActionBudgetId(reader, address, action);
   if (budgetId === null) return null;
   const budget = await readStudioCallBudget(reader, address, budgetId);
-  return budget === null || budget.ceilingMicros === null ? null : { budgetId, ceilingMicros: budget.ceilingMicros, remainingMicros: Math.max(0, budget.ceilingMicros - budget.committedMicros) };
+  return budget === null || budget.ceilingMicros === null ? null : { budgetId, ceilingMicros: budget.ceilingMicros, remainingMicros: Math.max(0, budget.ceilingMicros - budget.committedMicros), ...(operationClass === undefined ? {} : { allowed: studioBudgetAllows(budget, address, operationClass) }) };
 }
 
 /**
@@ -255,8 +281,11 @@ export async function prepareStudioCallBudgetCharge(tx: StudioReader & { set(pat
     return () => {};
   }
   const remaining = budget.ceilingMicros - budget.committedMicros;
-  if (micros > remaining) throw new StudioCallBudgetExceeded(budget.ceilingMicros, Math.max(0, remaining), micros);
-  return () => { tx.set(studioCallBudgetPath(address, budget.budgetId), { ...budget, committedMicros: budget.committedMicros + micros }); };
+  if (micros > remaining || !studioBudgetAllows(budget, address, operationClass)) throw new StudioCallBudgetExceeded(budget.ceilingMicros, Math.max(0, remaining), micros);
+  const allowance = budget.allowance === undefined || !studioSpendNeedsConfirmedPrice(address, operationClass)
+    ? budget.allowance
+    : budget.allowance.map((entry) => entry.operationClass === operationClass ? { ...entry, used: entry.used + 1 } : entry);
+  return () => { tx.set(studioCallBudgetPath(address, budget.budgetId), { ...budget, committedMicros: budget.committedMicros + micros, ...(allowance === undefined ? {} : { allowance }) }); };
 }
 
 /**

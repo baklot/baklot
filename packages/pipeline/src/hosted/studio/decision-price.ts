@@ -10,6 +10,7 @@
  * what the owner saw. Confirming is a signed-in act of the owner without a passkey, as the editorial confirmation of #335 is.
  */
 import type { CreativeStation } from "../../../../core/src/studio/common.ts";
+import { OPERATION_CLASSES } from "../../../../core/src/operation-classes.ts";
 import { productionMedium } from "./commission-store.ts";
 import { hostedProductionPath } from "../production-state.ts";
 import { assertStudioWorkActive, readStudioWorkFence } from "./resume-hold.ts";
@@ -18,7 +19,9 @@ import type { StudioAddress, StudioReader } from "./controller-core.ts";
 import { assertStudioPriceFence, studioPriceFence } from "./price-fence.ts";
 import { StudioStageCallRefused } from "./stage-calls.ts";
 import { readStudioStageCallView, studioExactMoney, type StageId, type StudioPriceConfirmation, type StudioPriceConfirmations, type StudioStageViewOptions } from "./stage-view.ts";
-import { studioCallStartsDetailed, type StudioCallCeiling, type StudioStageStartsDetail } from "./starts.ts";
+import type { StudioPricedItem } from "./ceiling-types.ts";
+import { STUDIO_GATE_RELEASE } from "./release-data.ts";
+import { studioCallStartsDetailed, studioReviewRoundKey, studioStageRoundKey, type StudioCallCeiling, type StudioStageStartsDetail } from "./starts.ts";
 // The stage modules load this module through the stage view: they are loaded where a choice is priced.
 import type { StudioReads } from "./views.ts";
 
@@ -32,6 +35,8 @@ export interface StudioDecisionPrice {
   readonly choice: string | null;
   /** What the call starts, with no amount in it (`whatDigest` of `starts.ts`), or the escalation choice's digest. */
   readonly whatDigest: string;
+  readonly round: string | null;
+  readonly items: readonly StudioPricedItem[];
   /** Finite: what the owner's page printed. Becomes the ceiling of the decision's budget. */
   readonly ceilingMicros: number;
   /** The price fence (`price-fence.ts`) the confirmation stood on. */
@@ -50,6 +55,7 @@ function validPrice(value: unknown, address: StudioAddress, stageId: string, cal
   const price = value as Partial<StudioDecisionPrice> | null;
   return price !== null && typeof price === "object" && price.format === STUDIO_DECISION_PRICE_FORMAT && price.stageId === stageId && price.call === call
     && (price.choice === null || typeof price.choice === "string") && typeof price.whatDigest === "string"
+    && (price.round === null || typeof price.round === "string") && Array.isArray(price.items)
     && Number.isSafeInteger(price.ceilingMicros) && (price.ceilingMicros as number) >= 0 && typeof price.fence === "string"
     && (price.authorizedEpoch === null || typeof price.authorizedEpoch === "string")
     && price.person?.kind === "person" && price.person.accountId === address.accountId && typeof price.at === "string";
@@ -65,6 +71,8 @@ export async function readStudioDecisionPrice(reader: StudioReader, address: Stu
 export interface StudioDecisionPriceQuote {
   readonly startsPaid: boolean;
   readonly whatDigest: string;
+  readonly round: string | null;
+  readonly items: readonly StudioPricedItem[];
   readonly ceiling: StudioCallCeiling;
   readonly choice: string | null;
   /** The line the owner's page printed for the call, when it printed one. */
@@ -77,6 +85,20 @@ function pricedChoices(value: unknown): readonly PricedChoice[] {
   return Array.isArray(value) ? value.filter((item): item is PricedChoice => typeof item === "object" && item !== null && typeof (item as PricedChoice).id === "string") : [];
 }
 
+async function choiceWork(rt: StudioRuntime, address: StudioAddress, stageId: StageId, choice: string | null, maximum: number | null, reads: StudioReads): Promise<{ readonly round: string | null; readonly items: readonly StudioPricedItem[]; readonly whatDigest: string }> {
+  // The handler imports the stage view, which imports this module, so it cannot be loaded statically here.
+  const { studioEscalationPriceSubject } = await import("./production-handlers.ts");
+  const [subject, round] = await Promise.all([studioEscalationPriceSubject(rt, address, reads), studioReviewRoundKey(rt.db, address, "escalation")]);
+  const items: readonly StudioPricedItem[] = subject === null || maximum === null ? [] : [{
+    stageId: subject.context === "still" ? "sources" : "takes",
+    operationClass: subject.context === "still" ? "shot-still" : "shot-video",
+    subject: subject.shotId, quantity: subject.quantity, attempts: 2, state: "priced", maximumMicros: maximum,
+  }];
+  const whatDigest = studioDigest({ stage: stageId, call: "choose", choice, round,
+    items: items.map(({ maximumMicros: _amount, ...item }) => item), uncapped: [], withheld: [] });
+  return { round, items, whatDigest };
+}
+
 export async function studioDecisionPriceQuote(rt: StudioRuntime, address: StudioAddress, input: { readonly stageId: StageId; readonly call: StudioDecisionCall; readonly choice: string | null; readonly reads: StudioReads }): Promise<StudioDecisionPriceQuote> {
   if (input.call === "choose") {
     // The price of a choice is the signed maximum of that option: the ceiling its passkey consents to, never the stage's send back.
@@ -85,13 +107,16 @@ export async function studioDecisionPriceQuote(rt: StudioRuntime, address: Studi
     const shown = handler === undefined ? null : await handler.view(rt, address, { kind: "person", accountId: address.accountId }, input.reads);
     const found = pricedChoices(shown?.choices).find((item) => item.id === input.choice && item.enabled);
     const maximum = typeof found?.maximumMicros === "number" ? found.maximumMicros : null;
-    return { startsPaid: maximum !== null, whatDigest: studioDigest({ choice: input.choice, maximumMicros: maximum }), ceiling: maximum, choice: input.choice, line: null };
+    const work = await choiceWork(rt, address, input.stageId, input.choice, maximum, input.reads);
+    return { startsPaid: maximum !== null, ...work, ceiling: work.items.length === 0 ? null : maximum, choice: input.choice, line: null };
   }
   const detail = await studioCallStartsDetailed(rt, address, input.stageId);
   const which = input.call === "accept" ? "accept" : "sendBack";
   return {
     startsPaid: detail?.startsPaidWork[which] ?? false,
     whatDigest: detail?.whatDigest?.[which] ?? studioDigest(null),
+    round: detail?.pricedWork?.[which].round ?? null,
+    items: detail?.pricedWork?.[which].items ?? [],
     ceiling: detail?.ceilings[which] ?? null,
     choice: null,
     line: detail?.starts[which]?.line ?? null,
@@ -144,6 +169,7 @@ export async function confirmStudioDecisionPrice(rt: StudioRuntime, address: Stu
   if (input.call !== "choose" && quote.ceiling !== shown) throw new StudioStageCallRefused("price_changed", "the price this call showed has changed");
   const record: StudioDecisionPrice = {
     format: STUDIO_DECISION_PRICE_FORMAT, stageId: input.stageId, call: input.call, choice: input.choice, whatDigest: quote.whatDigest,
+    round: quote.round, items: quote.items,
     ceilingMicros: quote.ceiling, fence: priceFence, authorizedEpoch: fence.epoch, person: { kind: "person", accountId: address.accountId },
     at: new Date((rt.clock ?? Date.now)()).toISOString(),
   };
@@ -151,6 +177,8 @@ export async function confirmStudioDecisionPrice(rt: StudioRuntime, address: Stu
   await rt.db.transaction(async (tx) => {
     await assertStudioWorkActive(tx, address, fence.epoch);
     await assertStudioPriceFence(tx, address, priceFence);
+    const round = input.call === "choose" ? await studioReviewRoundKey(tx, address, "escalation") : await studioStageRoundKey(tx, address, input.stageId);
+    if (round !== quote.round) throw new StudioStageCallRefused("view_changed", "the review round changed while the price was being read");
     tx.set(path, record);
   });
   return { ceilingMicros: quote.ceiling };
@@ -163,26 +191,32 @@ export const STUDIO_DECISION_PRICE_NEEDED = "An approver or a screener can decid
  * paid work or has no finite price, `needed` (with the Confirm button) until the owner confirms it, `confirmed` once this very work, under
  * the settings and epoch now, has been. A choice with a signed maximum is the same for its own call.
  */
-export async function studioPriceConfirmations(rt: StudioRuntime, address: StudioAddress, stageId: StageId, detail: StudioStageStartsDetail | null, choices: unknown): Promise<StudioPriceConfirmations> {
+export async function studioPriceConfirmations(rt: StudioRuntime, address: StudioAddress, stageId: StageId, detail: StudioStageStartsDetail | null, choices: unknown, reads: StudioReads = { release: rt.release ?? STUDIO_GATE_RELEASE, agentGrants: [] }): Promise<StudioPriceConfirmations> {
   const [fence, work] = await Promise.all([studioPriceFence(rt.db, address), readStudioWorkFence(rt.db, address)]);
-  const confirmation = async (call: StudioDecisionCall, choice: string | null, startsPaid: boolean, ceiling: StudioCallCeiling, whatDigest: string): Promise<StudioPriceConfirmation | null> => {
+  const confirmation = async (call: StudioDecisionCall, choice: string | null, startsPaid: boolean, ceiling: StudioCallCeiling, whatDigest: string, items: readonly StudioPricedItem[]): Promise<StudioPriceConfirmation | null> => {
     if (!startsPaid || typeof ceiling !== "number") return null;
     const record = await readStudioDecisionPrice(rt.db, address, stageId, call);
-    return studioDecisionPriceHolds(record, { stageId, call, choice, whatDigest, fence, epoch: work.epoch })
-      ? { state: "confirmed", line: `You confirmed at most ${studioExactMoney(record.ceilingMicros)} for this call.` }
-      : { state: "needed", line: STUDIO_DECISION_PRICE_NEEDED };
+    const confirmed = studioDecisionPriceHolds(record, { stageId, call, choice, whatDigest, fence, epoch: work.epoch });
+    const rows = (confirmed ? record.items : items).map((item) => ({
+      label: OPERATION_CLASSES[item.operationClass].job, subject: item.subject, quantity: item.quantity, attempts: item.attempts,
+      state: item.state, maximum: item.maximumMicros === null ? null : studioExactMoney(item.maximumMicros),
+    }));
+    return confirmed
+      ? { state: "confirmed", line: `You confirmed at most ${studioExactMoney(record.ceilingMicros)} for this call.`, work: rows }
+      : { state: "needed", line: STUDIO_DECISION_PRICE_NEEDED, work: rows };
   };
   const acceptDigest = detail?.whatDigest?.accept ?? studioDigest(null);
   const sendBackDigest = detail?.whatDigest?.sendBack ?? studioDigest(null);
   const byChoice: Record<string, StudioPriceConfirmation> = {};
   for (const item of pricedChoices(choices)) {
     if (!item.enabled || typeof item.maximumMicros !== "number") continue;
-    const found = await confirmation("choose", item.id, true, item.maximumMicros, studioDigest({ choice: item.id, maximumMicros: item.maximumMicros }));
+    const choice = await choiceWork(rt, address, stageId, item.id, item.maximumMicros, reads);
+    const found = await confirmation("choose", item.id, true, item.maximumMicros, choice.whatDigest, choice.items);
     if (found !== null) byChoice[item.id] = found;
   }
   return {
-    accept: await confirmation("accept", null, detail?.startsPaidWork.accept ?? false, detail?.ceilings.accept ?? null, acceptDigest),
-    sendBack: await confirmation("send_back", null, detail?.startsPaidWork.sendBack ?? false, detail?.ceilings.sendBack ?? null, sendBackDigest),
+    accept: await confirmation("accept", null, detail?.startsPaidWork.accept ?? false, detail?.ceilings.accept ?? null, acceptDigest, detail?.pricedWork?.accept.items ?? []),
+    sendBack: await confirmation("send_back", null, detail?.startsPaidWork.sendBack ?? false, detail?.ceilings.sendBack ?? null, sendBackDigest, detail?.pricedWork?.sendBack.items ?? []),
     ...(Object.keys(byChoice).length === 0 ? {} : { choices: byChoice }),
   };
 }

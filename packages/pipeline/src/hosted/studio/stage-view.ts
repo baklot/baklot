@@ -62,7 +62,7 @@ import {
 import { makerAvailability } from "./stage-executor.ts";
 import { effectiveStageDefinition, loadStudioStageRegistry, studioEvidenceStation, type StudioStageRegistry, type StudioStageScope } from "./stage-registry.ts";
 import { studioStageDocumentInputs, studioStageModuleFor } from "./stages/modules.ts";
-import { studioCallStartsDetailed, studioEditorialCandidateStartsDetailed, studioEditorialHeldMake, studioEditorialHeldMakeStartsDetailed, type StudioStageStartsDetail } from "./starts.ts";
+import { studioCallStartsDetailed, studioEditorialCandidateStartsDetailed, studioEditorialHeldMake, studioEditorialHeldMakeStartsDetailed, studioStartsDigest, type StudioStageStartsDetail } from "./starts.ts";
 import { EDITORIAL_PRICE_LINE, studioEditorialPriceAwaiting } from "./editorial/price.ts";
 import { studioPersistedTechnique } from "./made-technique.ts";
 import { readStudioStudyRouteHold } from "./study-request.ts";
@@ -231,7 +231,12 @@ export interface StudioStageStarts {
   readonly sendBack: { readonly line: string; readonly links: readonly StudioLineLink[] } | null;
 }
 /** One call's price confirmation: `needed` shows the owner the price and a Confirm button; `confirmed` says what was confirmed. */
-export interface StudioPriceConfirmation { readonly state: "needed" | "confirmed"; readonly line: string }
+export interface StudioPriceConfirmation {
+  readonly state: "needed" | "confirmed";
+  readonly line: string;
+  /** Owner only: the individual operations the confirmation covers or leaves held. */
+  readonly work?: readonly { readonly label: string; readonly subject: string | null; readonly quantity: number; readonly attempts: number; readonly state: "priced" | "held" | "connected"; readonly maximum: string | null }[];
+}
 export interface StudioPriceConfirmations {
   readonly accept: StudioPriceConfirmation | null;
   readonly sendBack: StudioPriceConfirmation | null;
@@ -1008,8 +1013,7 @@ async function startsOf(rt: StudioRuntime, address: StudioAddress, stage: StageP
 function currentCallView(stage: StageProjection, made: StudioStageMade | null = null, pins: StudioStagePinsFence | null = null, detail: StudioStageStartsDetail | null = null): StudioStageCallView {
   if (stage.binding === null || stage.source === null) throw new StateValueIntegrityError("the selected stage has no binding");
   const reviewMedia = playerReviewMediaFence(made);
-  const starts = detail === null ? null : detail.starts;
-  const startsDigest = starts === null ? null : detail?.quoteWorkId === undefined ? studioDigest(starts) : studioDigest({ starts, workId: detail.quoteWorkId, executor: detail.quoteExecutor });
+  const startsDigest = detail === null ? null : studioStartsDigest(detail);
   return {
     stageId: stage.definition.id, decisionStage: stage.decisionStage,
     waiting: stage.status.stamp === "waiting_human", version: stage.version, binding: stage.binding,
@@ -2269,8 +2273,9 @@ async function viewOnce(rt: StudioRuntime, address: StudioAddress, person: Studi
     status = { ...status, stamp: "held", word: "Held", line: "The storyboard study waits for a verified image route.", links: [] };
   }
   // The owner confirms the price of what a member's decision starts, first: each paid call says whether this owner has confirmed it.
-  if (call.kind === "decide") call = { ...call, priceConfirmation: await studioPriceConfirmations(rt, address, stageId, startsDetail, call.choices) };
+  if (call.kind === "decide") call = { ...call, priceConfirmation: await studioPriceConfirmations(rt, address, stageId, startsDetail, call.choices, options.reads) };
   const callView = currentCallView(selected, madeResult, sourceFence, startsDetail);
+  if ((call.kind === "decide" || call.kind === "made") && callView.startsDigest !== undefined && call.starts != null) call = { ...call, startsDigest: callView.startsDigest };
   const cost = stageCosts(ledger, stageId);
   const listedSpent = cost.reduce((sum, row) => sum + (row.exact.spentMicros ?? 0), 0);
   const costNote = spend.spentMicros > listedSpent ? "Earlier work on this stage is counted in the total and is not listed here yet." : null;

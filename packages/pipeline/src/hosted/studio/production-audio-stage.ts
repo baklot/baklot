@@ -150,7 +150,7 @@ export async function studioAudioStartItems(ctx: AudioCallContext, stage: Studio
   const listed = studioAudioUnitsOf(state, stage);
   if (listed.kind !== "ready" || !state.plan.ok) return [];
   const noted = await studioAudioNotedUnits(ctx, stage, listed.units, state.plan.plan);
-  return noted.map((): StudioStartsItem => ({ stageId: stage, operationClass: CLASS_OF[stage], quantity: 1, attempts: 1 }));
+  return noted.map((unit): StudioStartsItem => ({ stageId: stage, operationClass: CLASS_OF[stage], subject: unit.key, quantity: 1, attempts: 1 }));
 }
 
 /**
@@ -177,7 +177,7 @@ export async function studioLipSyncCallItems(ctx: AudioCallContext, stageId: "so
     // The take a noted shot is sent back for is replaced by a new one, which has no voice joined whatever the old one had.
     shots = [...pending.keys()];
   }
-  return speaking.filter((id) => shots.includes(id)).map((): StudioStartsItem => ({ stageId: "takes", operationClass: "lip-sync", quantity: 1, attempts: 1 }));
+  return speaking.filter((id) => shots.includes(id)).map((id): StudioStartsItem => ({ stageId: "takes", operationClass: "lip-sync", subject: id, quantity: 1, attempts: 1 }));
 }
 
 /**
@@ -203,7 +203,7 @@ export async function studioAudioCallItems(ctx: AudioCallContext, stageId: strin
     const listed = studioAudioUnitsOf(state, stage);
     if (listed.kind !== "ready") continue;
     for (const unit of listed.units) {
-      if (!unit.current && studioAudioScratchOf(state, unit, listed.units) === null) items.push({ stageId: stage, operationClass: CLASS_OF[stage], quantity: 1, attempts: 1 });
+      if (!unit.current && studioAudioScratchOf(state, unit, listed.units) === null) items.push({ stageId: stage, operationClass: CLASS_OF[stage], subject: unit.key, quantity: 1, attempts: 1 });
     }
   }
   return items;

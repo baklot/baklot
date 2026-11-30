@@ -22,7 +22,9 @@ import type { StudioProductionRead } from "./production-read.ts";
 import { studioShotVideoSeconds } from "./production-starts.ts";
 import { studioNotedShotsOfCall, type StudioReviseStage } from "./production-revise.ts";
 import { readStageCalls } from "./stage-calls.ts";
-import { studioItemsCeilingMicros } from "./starts.ts";
+import { studioItemsCeilingMicros, studioPricedItems } from "./starts.ts";
+import { studioPriceFence } from "./price-fence.ts";
+import type { StudioPricedItem } from "./ceiling-types.ts";
 import { studioExactMoney } from "./stage-view.ts";
 
 /** One act that covers a step and the budget its record is under: `decision:<challengeId>`, `stage_call:<callId>` or `retry:<retryId>`. */
@@ -99,7 +101,7 @@ export async function studioShotStepBudget(rt: StudioRuntime, address: StudioAdd
 
 /** What a held step's card shows beside Try again: the most the retry can cost, and the digest the press names, or why no price can be shown. */
 export type StudioRetryPrice =
-  | { readonly kind: "priced"; readonly line: string; readonly ceilingMicros: number; readonly digest: string }
+  | { readonly kind: "priced"; readonly line: string; readonly ceilingMicros: number; readonly digest: string; readonly fence: string; readonly items: readonly StudioPricedItem[] }
   | { readonly kind: "held"; readonly line: string };
 
 export const STUDIO_RETRY_HELD_LINE = "No price can be shown for this step yet. Set the spending limit and the cap for its class, then reload.";
@@ -111,8 +113,8 @@ export function studioRetryItems(read: StudioProductionRead, shotId: string, kin
   if (item === undefined || context === undefined) return [];
   const left = Math.max(1, context.budget - context.used);
   return kind === "still"
-    ? [{ stageId: "sources" as const, operationClass: "shot-still" as const, quantity: 1, attempts: left }]
-    : [{ stageId: "takes" as const, operationClass: "shot-video" as const, quantity: studioShotVideoSeconds(item.shot), attempts: left }];
+    ? [{ stageId: "sources" as const, operationClass: "shot-still" as const, subject: shotId, quantity: 1, attempts: left }]
+    : [{ stageId: "takes" as const, operationClass: "shot-video" as const, subject: shotId, quantity: studioShotVideoSeconds(item.shot), attempts: left }];
 }
 
 /** The price of a Try again on a held step, bound to the retry the card names: the owner's press records exactly this amount. */
@@ -120,10 +122,12 @@ export async function studioRetryHeldPrice(rt: StudioRuntime, address: StudioAdd
   const items = studioRetryItems(read, shotId, kind);
   const ceilingMicros = items.length === 0 ? null : await studioItemsCeilingMicros(rt, address, items);
   if (ceilingMicros === null) return { kind: "held", line: STUDIO_RETRY_HELD_LINE };
+  const [pricedItems, fence] = await Promise.all([studioPricedItems(rt, address, items), studioPriceFence(rt.db, address)]);
   return {
     kind: "priced",
     line: `Try again starts the ${kind}: at most ${studioExactMoney(ceilingMicros)} on your keys.`,
     ceilingMicros,
-    digest: studioDigest({ retryId, ceilingMicros, items }),
+    fence, items: pricedItems,
+    digest: studioDigest({ stage: kind === "still" ? "sources" : "takes", call: "retry", retryId, fence, items: pricedItems.map(({ maximumMicros: _amount, ...item }) => item) }),
   };
 }

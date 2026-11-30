@@ -224,16 +224,21 @@ function decideRegion(view: StudioStageView, call: DecideCall, actions: StageScr
       h("div", null, button, h("p", null, choice.line), choice.why === null ? null : h("p", null, choice.why),
         choice.link === null ? null : h("a", { href: choice.link.href }, choice.link.label))), addPasskey);
   // The owner confirms the price of what an approver's or a screener's decision starts, first: the server says what each call needs and what was confirmed.
-  const confirmation = (name: string, item: { readonly state: "needed" | "confirmed"; readonly line: string } | null | undefined, input: { readonly call: "accept" | "send_back" | "choose"; readonly choice?: string }): HTMLElement | null => {
+  const confirmation = (name: string, item: { readonly state: "needed" | "confirmed"; readonly line: string; readonly work?: readonly { readonly label: string; readonly subject: string | null; readonly quantity: number; readonly attempts: number; readonly state: "priced" | "held" | "connected"; readonly maximum: string | null }[] } | null | undefined, input: { readonly call: "accept" | "send_back" | "choose"; readonly choice?: string }): HTMLElement | null => {
     if (item === null || item === undefined || view.viewer.kind !== "owner") return null;
-    if (item.state === "confirmed") return h("p", { class: "call-then", "data-price": "confirmed", "data-call": name }, item.line);
+    const work = item.work?.length ? h("details", { "data-price-work": name },
+      h("summary", null, "What this price covers"),
+      h("ul", null, item.work.map((row) => h("li", null,
+        `${row.label}${row.subject === null ? "" : ` (${row.subject})`}: ${row.quantity} ${row.quantity === 1 ? "unit" : "units"}, ${row.attempts} ${row.attempts === 1 ? "try" : "tries"}. `,
+        row.state === "held" ? "Held, not included." : row.state === "connected" ? "Connected assistant, no studio charge." : `At most ${row.maximum}.`)))) : null;
+    if (item.state === "confirmed") return h("div", null, h("p", { class: "call-then", "data-price": "confirmed", "data-call": name }, item.line), work);
     const button = h("button", { type: "button", "data-action": "confirm-price", "data-call": name }, "Confirm this price");
     button.addEventListener("click", () => {
       button.disabled = true;
       void api.confirmDecisionPrice(view.productionId, view.stage.id, { viewDigest: view.viewDigest, startsDigest: call.startsDigest ?? "", ...input })
         .then(() => actions.reload()).catch((error: unknown) => { show(stageRefusal(error)); button.disabled = false; });
     });
-    return h("div", { class: "toolbar" }, button, h("p", { class: "call-then", "data-price": "needed", "data-call": name }, item.line));
+    return h("div", null, h("div", { class: "toolbar" }, button, h("p", { class: "call-then", "data-price": "needed", "data-call": name }, item.line)), work);
   };
   const prices = [
     confirmation("accept", call.priceConfirmation?.accept, { call: "accept" }),

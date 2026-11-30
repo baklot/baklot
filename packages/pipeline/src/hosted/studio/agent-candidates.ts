@@ -20,6 +20,7 @@ import { prepareStudioArtifactRevision, prepareStudioArtifactWrite, StudioArtifa
 import { applyOperations, studioAfterChange, studioStaleOf } from "./change.ts";
 import { productionMedium, readStudioCommission } from "./commission-store.ts";
 import { isStudioEditorialStage, newStudioCallBudget, STUDIO_EDITORIAL_PRICE_LINE, studioCallBudgetId } from "./call-budget.ts";
+import type { StudioPricedItem } from "./ceiling-types.ts";
 import { readAgentExecutor } from "./agent-executor.ts";
 import { studioDigest, studioProductionScope, type StudioBindingState, type StudioPerson, type StudioRuntime } from "./contract.ts";
 import { loadStudioBindingState } from "./controller.ts";
@@ -388,7 +389,7 @@ export async function prepareStudioCandidateNoteTarget(rt: StudioRuntime, addres
   };
 }
 
-type CandidateActInput = { readonly person: StudioPerson; readonly candidateId: string; readonly viewDigest: string; readonly ports?: StudioAgentWorkPorts; readonly expectedEpoch?: string | null; readonly ceilingMicros?: number | null; readonly guard?: (reader: StudioReader) => Promise<void> };
+type CandidateActInput = { readonly person: StudioPerson; readonly candidateId: string; readonly viewDigest: string; readonly ports?: StudioAgentWorkPorts; readonly expectedEpoch?: string | null; readonly ceilingMicros?: number | null; readonly pricedItems?: readonly StudioPricedItem[]; readonly guard?: (reader: StudioReader) => Promise<void> };
 
 /** Bind a candidate's whole document set against one evaluated input snapshot. */
 export function bindCandidateInputDigests(bindingState: StudioBindingState, writes: readonly StudioArtifactWrite[]): StudioArtifactWrite[] {
@@ -483,7 +484,7 @@ export async function acceptStudioAgentCandidate(rt: StudioRuntime, address: Stu
       const token = journal.append({ kind: "version", stageId: state.candidate.stageId, artifactId: first.artifactId, revision: first.revision });
       const editorial = ["cut", "sound-edit", "picture", "mix", "titles-captions"].includes(state.candidate.stageId);
       const callId = `call_${studioDigest({ stageId: state.candidate.stageId, candidateId: state.candidate.candidateId }).slice(7, 39)}`;
-      const budget = editorial && typeof input.ceilingMicros === "number" ? newStudioCallBudget(address, studioCallBudgetId("stage_call", callId), input.ceilingMicros) : null;
+      const budget = editorial && typeof input.ceilingMicros === "number" ? newStudioCallBudget(address, studioCallBudgetId("stage_call", callId), input.ceilingMicros, input.pricedItems ?? []) : null;
       if (budget && await tx.get(budget.path) !== null) throw new StateConflict("candidate call budget already exists");
       writePreparedStudioArtifactRevisions(tx, preparedRevisions, [
         { path: agentCandidatePath(address, state.candidate.candidateId), value: { ...state.candidate, state: "accepted" }, create: false },
@@ -602,7 +603,7 @@ export async function sendBackStudioAgentCandidate(rt: StudioRuntime, address: S
     if (editorial && (await readAgentExecutor(tx, address.accountId)).choice === "studio" && typeof input.ceilingMicros !== "number")
       throw new StudioStageCallRefused("price_unconfirmed", STUDIO_EDITORIAL_PRICE_LINE, STUDIO_EDITORIAL_PRICE_LINE);
     const budget = editorial && typeof input.ceilingMicros === "number"
-      ? newStudioCallBudget(address, studioCallBudgetId("stage_call", callId), input.ceilingMicros) : null;
+      ? newStudioCallBudget(address, studioCallBudgetId("stage_call", callId), input.ceilingMicros, input.pricedItems ?? []) : null;
     const journal = await prepareStudioActJournal(tx, address, (rt.clock ?? Date.now)(), state.workEpoch);
     const journalToken = journal.append({ kind: "stage_call", stageId: state.candidate.stageId, callId });
     const next = { ...state.candidate, state: "sent_back" as const };

@@ -21,6 +21,7 @@ import { deliverStudioJournalAct } from "./act-journal.ts";
 import { prepareStudioActJournal, type StudioActToken } from "./act-journal-store.ts";
 import { newStudioCallBudget, studioCallBudgetId } from "./call-budget.ts";
 import { studioRetryHeldPrice } from "./production-price.ts";
+import { assertStudioPriceFence } from "./price-fence.ts";
 import { studioDigest, type StudioPerson, type StudioRuntime } from "./contract.ts";
 import { readStudioHead, type StudioAddress } from "./controller-core.ts";
 import {
@@ -84,6 +85,7 @@ export async function studioRetryHeldStep(rt: StudioRuntime, address: StudioAddr
   const token = await rt.db.transaction(async function retryHeldStepMutation(tx): Promise<StudioActToken> {
     if (await isStudioProductionArchived(tx, address)) throw new StudioStageCallRefused("not_found", NOT_FOUND);
     await assertStudioWorkActive(tx, address, workFence.epoch);
+    await assertStudioPriceFence(tx, address, price.fence);
     const path = studioActPaths.retry(address, retryId);
     const [production, head, existing] = await Promise.all([tx.get<Production>(hostedProductionPath(address.accountId, address.productionId)), readStudioHead(tx, address), tx.get<unknown>(path)]);
     if (production === null || production.status === "completed" || production.status === "cancelled") throw new StudioStageCallRefused("not_open", "The production is finished.");
@@ -95,7 +97,7 @@ export async function studioRetryHeldStep(rt: StudioRuntime, address: StudioAddr
       format: STUDIO_RETRY_FORMAT, id: retryId, productionId: address.productionId, stageId, shotId: input.shotId, kind,
       heldAt: held.attempt.at, tries: held.tries, inputDigest, actor: { kind: "person", accountId: input.person.accountId }, createdAt: new Date(now).toISOString(),
     };
-    const budget = record === null ? null : newStudioCallBudget(address, studioCallBudgetId("retry", retryId), price.ceilingMicros);
+    const budget = record === null ? null : newStudioCallBudget(address, studioCallBudgetId("retry", retryId), price.ceilingMicros, price.items);
     assertStateMutationBudget([...(record === null ? [] : [record]), ...(budget === null ? [] : [budget.value]), ...journal.mutationDocuments()]);
     if (record !== null) tx.create(path, record);
     if (budget !== null) tx.create(budget.path, budget.value);

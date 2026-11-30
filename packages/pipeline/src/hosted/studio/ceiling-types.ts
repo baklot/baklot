@@ -8,6 +8,21 @@ export interface StudioCeilingItem {
  readonly operationClass: OperationClass;
  readonly quantity: number;
  readonly attempts: number;
+ readonly subject?: string;
+}
+export interface StudioPricedItem {
+ readonly stageId: StageId;
+ readonly operationClass: OperationClass;
+ readonly subject: string | null;
+ readonly quantity: number;
+ readonly attempts: number;
+ readonly state: "priced" | "held" | "connected";
+ readonly maximumMicros: number | null;
+}
+export interface StudioAllowanceEntry {
+ readonly operationClass: OperationClass;
+ readonly operations: number;
+ readonly used: number;
 }
 export type StudioCostCeiling =
  | { readonly kind: "priced"; readonly maximumMicros: number; readonly withinLimits: boolean }

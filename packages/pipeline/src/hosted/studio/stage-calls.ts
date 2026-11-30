@@ -1,6 +1,7 @@
 import { randomBytes } from "node:crypto";
 import { newStudioCallBudget, studioCallBudgetId } from "./call-budget.ts";
 import type { StudioCallCeiling } from "./starts.ts";
+import type { StudioPricedItem } from "./ceiling-types.ts";
 import { creativeStationSchema, principalSchema, type ArtifactRef, type CreativeStation, type Principal } from "../../../../core/src/studio/common.ts";
 import type { StudioGateRelease } from "../../../../core/src/studio/gate-release.ts";
 import { validateSeriesState } from "../../../../core/src/studio/documents/series-state.ts";
@@ -556,6 +557,7 @@ export interface StageCallInput {
  readonly expectedEpoch?: string | null; readonly guard?: (tx: StateTransaction) => Promise<void>;
  /** The amount the person was shown the call can cost, which the work it starts then counts against. Null: no number was shown (it could not be bounded, or nothing spends). */
  readonly ceilingMicros?: StudioCallCeiling;
+ readonly pricedItems?: readonly StudioPricedItem[];
 }
 
 /**
@@ -610,7 +612,7 @@ async function recordCall(rt: StudioRuntime, address: StudioAddress, input: Stag
   const study = imported ? null : studioStudyForCall({ stageId: input.view.stageId, call: input.call, callId });
   const studyWrite = study === null ? null : await prepareStudioStudyRequest(tx, address, { ...study, authorizedEpoch: workFence.epoch });
   // A call whose most is not known (`"unbounded"`) records no price: nothing a null ceiling could write would limit what it starts.
-  const budget = typeof input.ceilingMicros === "number" ? newStudioCallBudget(address, studioCallBudgetId("stage_call", callId), input.ceilingMicros) : null;
+  const budget = typeof input.ceilingMicros === "number" ? newStudioCallBudget(address, studioCallBudgetId("stage_call", callId), input.ceilingMicros, input.pricedItems ?? []) : null;
   const listening = !imported && input.call === "accept" && (input.view.stageId === "pages" || input.view.stageId === "bridges")
    ? await prepareStudioListeningAcceptance(tx, address, { kind: "stage_call", stageId: input.view.stageId, id: callId, budgetId: budget?.value.budgetId ?? null }) : null;
   assertStateMutationBudget([head, checked.value, ...(journal?.mutationDocuments() ?? []), ...(studyWrite?.documents ?? []), ...(budget === null ? [] : [budget.value]), ...(listening === null ? [] : [listening.value])]);

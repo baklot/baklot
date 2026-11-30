@@ -78,7 +78,8 @@ test("Sources prices two takes at their own seconds and two tries; a passed take
  if (!composite) throw new Error("F3 composite missing");
  const shots = [...generated, composite].map((item, index) => ({ shot: item.shot, hasPassedTake: index === 1, stillAttemptsRemaining: 6, note: null }));
  const items = studioSourcesStartItems({ call: "accept", shots });
- expect(items).toEqual([0, 2].map((index) => ({ stageId: "takes", operationClass: "shot-video", quantity: Math.ceil(generated[index]!.shot.requirements.durationSeconds), attempts: 2 })));
+ // C-A: price items retain the shot each operation is for.
+ expect(items).toEqual([0, 2].map((index) => ({ stageId: "takes", operationClass: "shot-video", subject: generated[index]!.shot.id, quantity: Math.ceil(generated[index]!.shot.requirements.durationSeconds), attempts: 2 })));
  expect(studioSourcesStartItems({ call: "accept", shots: shots.map((item) => ({ ...item, hasPassedTake: true })) })).toEqual([]);
 });
 
@@ -88,8 +89,8 @@ test("Sources enumeration includes the module's take items and clips their print
  const read = await readShots(w);
  const enumeration = await enumerateStudioCallStarts(w.rt, w.address, "sources", "accept");
  const videos = enumeration.items.filter((item) => item.operationClass === "shot-video");
- const seconds = read.shots.filter((item) => item.shot.stillSource === "generated").reduce((sum, item) => sum + Math.ceil(item.shot.requirements.durationSeconds), 0);
- expect(videos).toEqual([{ stageId: "takes", operationClass: "shot-video", quantity: seconds, attempts: 2 }]);
+ // C-B: equal classes are not grouped away, because each subject is part of the digest.
+ expect(videos).toEqual(read.shots.filter((item) => item.shot.stillSource === "generated").map(({ shot }) => ({ stageId: "takes", operationClass: "shot-video", subject: shot.id, quantity: Math.ceil(shot.requirements.durationSeconds), attempts: 2 })));
  noMediaOutsidePrice(enumeration);
  const path = productionBudgetPath(w.address.accountId, w.address.productionId);
  const budget = await w.db.get<Budget>(path);
@@ -115,7 +116,8 @@ test("Screening approval includes the first generated stills at the remaining at
  const stills = planned.items.filter((item) => item.operationClass === "shot-still");
  expect(read.shots.filter((item) => item.shot.stillSource === "generated")).toHaveLength(3);
  expect(read.shots.filter((item) => item.shot.stillSource === "composite")).toHaveLength(1);
- expect(stills).toEqual([{ stageId: "sources", operationClass: "shot-still", quantity: 3, attempts: read.view.state.policy.stillAttemptBudget }]);
+ // C-A: each first still is an individual priced subject.
+ expect(stills).toEqual(read.shots.filter((item) => item.shot.stillSource === "generated").map(({ shot }) => ({ stageId: "sources", operationClass: "shot-still", subject: shot.id, quantity: 1, attempts: read.view.state.policy.stillAttemptBudget })));
  noMediaOutsidePrice(planned);
 });
 
@@ -129,10 +131,10 @@ test("Takes and Shot review send back one take per noted shot, once", async () =
  const expected = studioTakesSendBackStartItems({ shots: read.shots.map(({ shot }) => ({ shot, noted: shot.id === "SH02" || shot.id === "SH04" })) });
  expect(expected).toHaveLength(2);
  expect(expected.every((item) => item.attempts === 1)).toBe(true);
- const total = expected.reduce((sum, item) => sum + item.quantity, 0);
  for (const stage of ["takes", "shot-review"] as const) {
   const found = await enumerateStudioCallStarts(w.rt, w.address, stage, "send_back");
-  expect(found.items.filter((item) => item.operationClass === "shot-video")).toEqual([{ stageId: "takes", operationClass: "shot-video", quantity: total, attempts: 1 }]);
+  // C-A: each noted shot remains an individual operation.
+  expect(found.items.filter((item) => item.operationClass === "shot-video")).toEqual(expected);
   noMediaOutsidePrice(found);
  }
 });
@@ -175,7 +177,8 @@ test("Sources counts one lip sync for one speaking shot, only when speech checki
  const closed = await enumerateStudioCallStarts(w.rt, w.address, "sources", "accept");
  expect(closed.items.filter((item) => item.operationClass === "lip-sync")).toEqual([]);
  const open = await enumerateStudioCallStarts({ ...w.rt, lipSyncSpeechVerified: true }, w.address, "sources", "accept");
- expect(open.items.filter((item) => item.operationClass === "lip-sync")).toEqual([{ stageId: "takes", operationClass: "lip-sync", quantity: 1, attempts: 1 }]);
- expect(open.items.filter((item) => item.operationClass === "shot-video")).toHaveLength(1);
+ // C-A: lip sync names the speaking shot and takes remain separate.
+ expect(open.items.filter((item) => item.operationClass === "lip-sync")).toEqual([{ stageId: "takes", operationClass: "lip-sync", subject: "SH02", quantity: 1, attempts: 1 }]);
+ expect(open.items.filter((item) => item.operationClass === "shot-video")).toHaveLength(F3_GENERATED_SHOT_IDS.length);
  noMediaOutsidePrice(open);
 });

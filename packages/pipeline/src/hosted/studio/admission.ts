@@ -582,8 +582,8 @@ export async function admitStudioRequest<Request, Payload>(input: StudioAdmitInp
  const remaining = input.readmissionBound === undefined ? null : await studioReadmissionRemaining(db, input.address, actionId, input.readmissionBound);
  if (remaining === 0) throw new StudioAdmissionHeld("spend_refused", "the original request ceiling has no room remaining");
  // The price the person confirmed for the call that started this work: what is left of it caps the request, and none left holds it.
- const callRoom = await studioCallBudgetRoom(db, input.address, actionId);
- if (studioSpendNeedsConfirmedPrice(input.address, operationClass) && callRoom === null) throw new StudioAdmissionHeld("spend_refused", STUDIO_CONFIRMED_PRICE_REQUIRED);
+ const callRoom = await studioCallBudgetRoom(db, input.address, actionId, operationClass);
+ if (studioSpendNeedsConfirmedPrice(input.address, operationClass) && (callRoom === null || !callRoom.allowed)) throw new StudioAdmissionHeld("spend_refused", STUDIO_CONFIRMED_PRICE_REQUIRED);
  if (callRoom !== null && callRoom.remainingMicros === 0) throw new StudioAdmissionHeld("spend_refused", new StudioCallBudgetExceeded(callRoom.ceilingMicros, 0, null).message);
  const signed = input.signedRemaining ?? null;
  if (signed === 0) throw new StudioAdmissionHeld("spend_refused", "the ceiling you allowed for this shot's new tries has no room remaining");

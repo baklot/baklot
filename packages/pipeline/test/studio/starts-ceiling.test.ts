@@ -101,7 +101,8 @@ test("accepting the shot list prints the most its storyboard studies can cost: a
   const needed = await shotsNeedingStudies(world);
   expect(needed.length).toBeGreaterThan(1);
   const plans = await studioCallStartPlans(rt, address, "shot-plan");
-  expect(plans.accept.operations).toEqual([{ stageId: "storyboard", operationClass: "board-study", quantity: needed.length, attempts: 1 }]);
+  // C-A: one identified item per study, rather than one grouped count.
+  expect(plans.accept.operations).toEqual(needed.map((id) => ({ stageId: "storyboard", operationClass: "board-study", subject: `board-study/${id}`, quantity: 1, attempts: 1 })));
   expect(plans.sendBack.operations).toEqual([]);
   // Admission's bound for that work: each study at most the class cap, all of it at most the production's headroom.
   const ceiling = await studioClassCeiling(rt, address, plans.accept.operations);
@@ -133,7 +134,8 @@ test("a shot whose study is current is not priced: accepting starts no study for
   const after = await shotsNeedingStudies(world);
   expect(after).toEqual(before.filter((id) => id !== "SH01"));
   const plans = await studioCallStartPlans(rt, address, "shot-plan");
-  expect(plans.accept.operations).toEqual([{ stageId: "storyboard", operationClass: "board-study", quantity: after.length, attempts: 1 }]);
+  // C-A: the remaining study items retain their subjects.
+  expect(plans.accept.operations).toEqual(after.map((id) => ({ stageId: "storyboard", operationClass: "board-study", subject: `board-study/${id}`, quantity: 1, attempts: 1 })));
 });
 
 test("accepting the chosen direction prints the most its proof-of-concept study can cost: admission's ceiling for that other kind of study", async () => {
@@ -141,7 +143,8 @@ test("accepting the chosen direction prints the most its proof-of-concept study 
   const { db, rt, address } = world;
   await chooseDirection(world);
   const plans = await studioCallStartPlans(rt, address, "directions");
-  expect(plans.accept.operations).toEqual([{ stageId: "proof-of-concept", operationClass: "poc-study", quantity: 1, attempts: 1 }]);
+  // C-A: the proof-of-concept item names the study.
+  expect(plans.accept.operations).toEqual([{ stageId: "proof-of-concept", operationClass: "poc-study", subject: "poc-study/1", quantity: 1, attempts: 1 }]);
   expect(plans.sendBack.operations).toEqual([]);
   const ceiling = await studioClassCeiling(rt, address, plans.accept.operations);
   if (ceiling.kind !== "priced") throw new Error(`expected a priced ceiling, got ${JSON.stringify(ceiling)}`);
@@ -168,7 +171,8 @@ test("the storyboard's Send back is priced: its rejection starts a study request
   const needed = await shotsNeedingStudies(world);
   const plans = await studioCallStartPlans(rt, address, "storyboard");
   expect(plans.accept.operations).toEqual([]);
-  expect(plans.sendBack.operations).toEqual([{ stageId: "storyboard", operationClass: "board-study", quantity: needed.length, attempts: 1 }]);
+  // C-A: each replacement study has its own subject.
+  expect(plans.sendBack.operations).toEqual(needed.map((id) => ({ stageId: "storyboard", operationClass: "board-study", subject: `board-study/${id}`, quantity: 1, attempts: 1 })));
   const ceiling = await studioClassCeiling(rt, address, plans.sendBack.operations);
   if (ceiling.kind !== "priced") throw new Error(`expected a priced ceiling, got ${JSON.stringify(ceiling)}`);
   const starts = await studioCallStarts(rt, address, "storyboard");
@@ -209,7 +213,8 @@ test("a shot whose generated imagery is prohibited is not priced: the price is f
   await writeStudioArtifact(db, { ...address, artifactId: "shot-contract/SH03", type: "shot-contract", baseRevision: shot.revision.revision, content: { ...shot.content, prohibitions: [{ kind: "generated_imagery", detail: "No generated imagery." }] }, author: person(world), origin: "human_edit", summary: "Prohibit imagery" });
   const plans = await studioCallStartPlans(rt, address, "shot-plan");
   expect(all).toContain("SH03");
-  expect(plans.accept.operations).toEqual([{ stageId: "storyboard", operationClass: "board-study", quantity: all.length - 1, attempts: 1 }]);
+  // C-A: the prohibited subject is absent from the individual study items.
+  expect(plans.accept.operations).toEqual(all.filter((id) => id !== "SH03").map((id) => ({ stageId: "storyboard", operationClass: "board-study", subject: `board-study/${id}`, quantity: 1, attempts: 1 })));
   const ceiling = await studioClassCeiling(rt, address, plans.accept.operations);
   if (ceiling.kind !== "priced") throw new Error(`expected a priced ceiling, got ${JSON.stringify(ceiling)}`);
   expect(ceiling.maximumMicros).toBe(STUDY_CAP * (all.length - 1));
@@ -303,15 +308,16 @@ test("a call that starts studies is priced for the reads of those studies, which
   const needed = await shotsNeedingStudies(world);
   // Accepting the shot list: one read of each new storyboard study, at every attempt a read is allowed.
   const board = await studioCallStartPlans(world.rt, world.address, "shot-plan");
+  // C-A: each study is itemised; the read forecast retains its independent count.
   expect(board.accept.operations).toEqual(expect.arrayContaining([
-    { stageId: "storyboard", operationClass: "board-study", quantity: needed.length, attempts: 1 },
+    ...needed.map((id) => ({ stageId: "storyboard", operationClass: "board-study", subject: `board-study/${id}`, quantity: 1, attempts: 1 })),
     { stageId: "storyboard", operationClass: "model-review", quantity: needed.length, attempts: AGENT_WORK_ATTEMPT_LIMIT },
   ]));
   // Accepting the directions: the one proof-of-concept study and its read.
   await chooseDirection(world);
   const concept = await studioCallStartPlans(world.rt, world.address, "directions");
   expect(concept.accept.operations).toEqual(expect.arrayContaining([
-    { stageId: "proof-of-concept", operationClass: "poc-study", quantity: 1, attempts: 1 },
+    { stageId: "proof-of-concept", operationClass: "poc-study", subject: "poc-study/1", quantity: 1, attempts: 1 },
     { stageId: "proof-of-concept", operationClass: "model-review", quantity: 1, attempts: AGENT_WORK_ATTEMPT_LIMIT },
   ]));
   // With a connected assistant as executor no read spends.
@@ -327,8 +333,8 @@ test("the storyboard's greenlight is priced for the scratch narration and tempor
   // F3's script has one line with a start frame, and no scratch audio: one narration and the score.
   const accepted = await studioCallStartPlans(world.rt, world.address, "storyboard");
   expect(accepted.accept.operations).toEqual(expect.arrayContaining([
-    { stageId: "animatic", operationClass: "scratch-narration", quantity: 1, attempts: 1 },
-    { stageId: "animatic", operationClass: "temp-score", quantity: 1, attempts: 1 },
+    expect.objectContaining({ stageId: "animatic", operationClass: "scratch-narration", subject: expect.stringMatching(/^scratch-narration\//), quantity: 1, attempts: 1 }),
+    { stageId: "animatic", operationClass: "temp-score", subject: "temp-score", quantity: 1, attempts: 1 },
   ]));
   // The rejection stands the greenlight down: it buys no audio. Another stage's call starts none while no greenlight stands.
   expect(accepted.sendBack.operations.some((item) => item.stageId === "animatic")).toBe(false);
@@ -461,7 +467,8 @@ test("a Takes send-back records the printed amount for the room admission reads"
   const amount = detail?.ceilings.sendBack;
   if (typeof amount !== "number") throw new Error("Takes send-back has no finite price");
   expect(detail?.starts.sendBack?.line).toContain(`at most ${studioExactMoney(amount)}`);
-  const { callId } = await recordStageCall(rt, address, { person: person(world), call: "send_back", view, clientViewDigest: view.viewDigest, ceilingMicros: amount });
+  // C-C: a call records the itemised work the owner priced.
+  const { callId } = await recordStageCall(rt, address, { person: person(world), call: "send_back", view, clientViewDigest: view.viewDigest, ceilingMicros: amount, pricedItems: detail?.pricedWork?.sendBack.items ?? [] });
   const budgetId = studioCallBudgetId("stage_call", callId);
   expect((await readStudioCallBudget(db, address, budgetId))?.ceilingMicros).toBe(amount);
   await db.transaction(async (tx) => tx.create(hostedActionPath(address.accountId, "take-started-by-call"), { spendBudgetId: budgetId }));

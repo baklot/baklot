@@ -6,6 +6,7 @@ import { assertStudioPriceFence, studioPriceFence } from "./price-fence.ts";
 import { studioExactMoney, type StudioLineLink } from "./stage-view.ts";
 import { StudioStageCallRefused } from "./stage-calls.ts";
 import { studioCallStartsDetailed } from "./starts.ts";
+import type { StudioPricedItem } from "./ceiling-types.ts";
 import { readStudioStudyRequest, type StudioStudyRequest, type StudioStudyStage } from "./study-request.ts";
 
 /**
@@ -50,20 +51,22 @@ export interface StudioStudyHeldPrice {
   readonly links: readonly StudioLineLink[];
   /** The digest the press names. Null with no price. */
   readonly digest: string | null;
+  readonly items: readonly StudioPricedItem[];
 }
 
 /** The price a held study would be confirmed at now: its call's accept, or for the storyboard's rejection its send back. */
 export async function studioStudyHeldPrice(rt: StudioRuntime, address: StudioAddress, request: StudioStudyRequest): Promise<StudioStudyHeldPrice> {
   const callStage = request.callStageId;
-  const detail = await studioCallStartsDetailed(rt, address, callStage ?? "storyboard");
+  const [detail, priceFence] = await Promise.all([studioCallStartsDetailed(rt, address, callStage ?? "storyboard"), studioPriceFence(rt.db, address)]);
   const which = callStage === undefined ? "sendBack" : "accept";
   const ceiling = detail?.ceilings[which] ?? null;
-  if (typeof ceiling !== "number") return { ceilingMicros: null, line: STUDIO_STUDY_PRICE_LINE, links: [{ text: "Spending limits", path: "/account/limits" }], digest: null };
+  if (typeof ceiling !== "number") return { ceilingMicros: null, line: STUDIO_STUDY_PRICE_LINE, links: [{ text: "Spending limits", path: "/account/limits" }], digest: null, items: [] };
   return {
     ceilingMicros: ceiling,
     line: `Make again starts the studies: at most ${studioExactMoney(ceiling)} on your keys.`,
     links: [],
-    digest: studioDigest({ stageId: request.stageId, trigger: request.trigger, ceilingMicros: ceiling, what: detail?.whatDigest?.[which] ?? null }),
+    items: detail?.pricedWork?.[which].items ?? [],
+    digest: studioDigest({ stageId: request.stageId, call: "study", trigger: request.trigger, fence: priceFence, what: detail?.whatDigest?.[which] ?? null }),
   };
 }
 
@@ -82,7 +85,7 @@ export async function confirmStudioStudyPrice(rt: StudioRuntime, address: Studio
     throw new StudioStageCallRefused("not_eligible", "The study cannot be priced yet. Set the spending limit and the study's cap first.");
   }
   if (input.priceDigest !== price.digest) throw new StudioStageCallRefused("price_changed", "the price changed since this page showed it");
-  const budget = newStudioCallBudget(address, waiting.budgetId, price.ceilingMicros);
+  const budget = newStudioCallBudget(address, waiting.budgetId, price.ceilingMicros, price.items);
   await rt.db.transaction(async (tx) => {
     await assertStudioWorkActive(tx, address, fence.epoch);
     await assertStudioPriceFence(tx, address, priceFence);

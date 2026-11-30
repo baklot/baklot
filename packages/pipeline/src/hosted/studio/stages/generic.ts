@@ -37,6 +37,7 @@ export interface StudioStartsItem {
   readonly operationClass: OperationClass;
   readonly quantity: number;
   readonly attempts: number;
+  readonly subject?: string;
 }
 
 /** What a stage hook reads to name the work a call starts: the runtime, the production and the release the pages are read under. */

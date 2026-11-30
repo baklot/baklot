@@ -19,7 +19,8 @@ describe("Sources call starts", () => {
    { shot: shot("SH01"), hasPassedTake: false, stillAttemptsRemaining: 4, note: null },
    { shot: shot("SH02"), hasPassedTake: true, stillAttemptsRemaining: 4, note: null },
    { shot: shot("SH03", "composite"), hasPassedTake: false, stillAttemptsRemaining: 4, note: null },
-  ] })).toEqual([{ stageId: "takes", operationClass: "shot-video", quantity: 5, attempts: 2 }]);
+  // C-A: each price item identifies its shot.
+  ] })).toEqual([{ stageId: "takes", operationClass: "shot-video", subject: "SH01", quantity: 5, attempts: 2 }]);
  });
  test("send back prices a region edit, a new still and takes for the accepted remainder", () => {
   expect(studioSourcesStartItems({ call: "send_back", shots: [
@@ -27,10 +28,11 @@ describe("Sources call starts", () => {
    { shot: shot("SH02"), hasPassedTake: false, stillAttemptsRemaining: 2, note: "still" },
    { shot: shot("SH03"), hasPassedTake: false, stillAttemptsRemaining: 4, note: null },
   ] })).toEqual([
-   { stageId: "sources", operationClass: "still-edit", quantity: 1, attempts: 1 },
-   { stageId: "sources", operationClass: "shot-still", quantity: 1, attempts: 4 },
-   { stageId: "sources", operationClass: "shot-still", quantity: 1, attempts: 2 },
-   { stageId: "takes", operationClass: "shot-video", quantity: 5, attempts: 2 },
+   // C-A: region, still and take items retain their individual subjects.
+   { stageId: "sources", operationClass: "still-edit", subject: "SH01", quantity: 1, attempts: 1 },
+   { stageId: "sources", operationClass: "shot-still", subject: "SH01", quantity: 1, attempts: 4 },
+   { stageId: "sources", operationClass: "shot-still", subject: "SH02", quantity: 1, attempts: 2 },
+   { stageId: "takes", operationClass: "shot-video", subject: "SH03", quantity: 5, attempts: 2 },
   ]);
  });
  test("cannot price an acceptance which would approve an open note", () => {
@@ -41,7 +43,8 @@ describe("Sources call starts", () => {
 describe("every shot-video forecast bills the duration admission bills, handles included", () => {
  // 120 frames at 24 a second is 5 seconds. Five frames of handle at each end make it 130 frames, 5.4 seconds, and the quote bills 6.
  const handled = shot("SH01", "generated", 5);
- const video = { stageId: "takes", operationClass: "shot-video" } as const;
+ // C-A: the duration belongs to this shot, not an anonymous aggregate.
+ const video = { stageId: "takes", operationClass: "shot-video", subject: "SH01" } as const;
  test("the duration is the plan's requirement, rounded up", () => {
   expect(studioShotVideoSeconds(shot("SH01"))).toBe(5);
   expect(studioShotVideoSeconds(handled)).toBe(6);
@@ -54,11 +57,11 @@ describe("every shot-video forecast bills the duration admission bills, handles 
   expect(studioTakesSendBackStartItems({ shots: [{ shot: handled, noted: true }] })).toEqual([{ ...video, quantity: 6, attempts: 1 }]);
   expect(studioEscalationStartItems({ shot: handled, context: "take", model: true })).toEqual([{ ...video, quantity: 6, attempts: 2 }]);
   expect(studioTakesAcceptStartItems({ agentReviews: true, shots: [{ shot: handled, hasTake: true }] }))
-   .toEqual([{ stageId: "shot-review", operationClass: "model-review", quantity: 6, attempts: 1 }]);
+   .toEqual([{ stageId: "shot-review", operationClass: "model-review", subject: "SH01", quantity: 6, attempts: 1 }]);
  });
  test("a person's round and every no-cost escalation choice price nothing", () => {
   expect(studioTakesAcceptStartItems({ agentReviews: false, shots: [{ shot: handled, hasTake: true }] })).toEqual([]);
   expect(studioEscalationStartItems({ shot: handled, context: "take", model: false })).toEqual([]);
-  expect(studioEscalationStartItems({ shot: handled, context: "still", model: true })).toEqual([{ stageId: "sources", operationClass: "shot-still", quantity: 1, attempts: 2 }]);
+  expect(studioEscalationStartItems({ shot: handled, context: "still", model: true })).toEqual([{ stageId: "sources", operationClass: "shot-still", subject: "SH01", quantity: 1, attempts: 2 }]);
  });
 });

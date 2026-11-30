@@ -78,7 +78,8 @@ test("a decision is unconfirmed when its price could not be bounded", () => {
 test("a prepared member decision retains the owner confirmation it must consume", async () => {
   const db = await world();
   const fence = await studioPriceFence(db, address);
-  const price = { fence, ceilingMicros: 120_000, consumes: { kind: "owner_price", stageId: "sources", call: "accept", whatDigest: "start-digest" } } as const;
+  // C-B: the consumed owner confirmation names its review-round identity.
+  const price = { fence, ceilingMicros: 120_000, consumes: { kind: "owner_price", stageId: "sources", call: "accept", whatDigest: "start-digest", round: "round-digest" } } as const;
   const write = studioPreparedPriceWrite(address, "member-challenge", price);
   await db.transaction(async (tx) => { tx.set(write.path, write.value); });
   expect(await readStudioPreparedPrice(db, address, "member-challenge")).toEqual(price);
