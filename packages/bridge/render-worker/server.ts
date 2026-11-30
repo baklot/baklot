@@ -6,7 +6,7 @@ import { loadStudioToolRegistry } from "../../pipeline/src/hosted/studio/tools.t
 import { confinedSandboxSession } from "../src/sandbox-launch.ts";
 import { launcherSucceeded, SandboxRun } from "../src/sandbox-session.ts";
 import { validateRenderRequest } from "./execute.ts";
-import { RENDER_METADATA_LIMIT } from "./framing.ts";
+import { RENDER_DIGEST_HEADER, RENDER_JOB_HEADER, RENDER_METADATA_LIMIT } from "./framing.ts";
 
 type SpawnChild = typeof spawn;
 export interface RenderServerOptions {
@@ -21,7 +21,7 @@ export function isRenderHttp2Stream(stream: Http2Stream): stream is ServerHttp2S
 
 async function handleRender(stream: ServerHttp2Stream, headers: IncomingHttpHeaders, options: RenderServerOptions): Promise<void> {
   if (headers[":method"] !== "POST" || headers[":path"] !== "/render") { stream.respond({ ":status": 404 }); stream.end(); return; }
-  const header = headers["x-backlot-render"];
+  const header = headers[RENDER_JOB_HEADER];
   let deadlineMs: number;
   if (typeof header !== "string" || header.length < 1 || header.length > RENDER_METADATA_LIMIT || !/^[A-Za-z0-9_-]+$/.test(header)) { stream.respond({ ":status": 400 }); stream.end("Invalid render job"); return; }
   try {
@@ -80,7 +80,7 @@ async function handleRender(stream: ServerHttp2Stream, headers: IncomingHttpHead
       return;
     }
     if (stream.closed || stream.destroyed) return;
-    stream.respond({ ":status": 200, "content-type": "application/octet-stream", "cache-control": "no-store", "x-backlot-render-request-digest": requestDigest }, { waitForTrailers: true });
+    stream.respond({ ":status": 200, "content-type": "application/octet-stream", "cache-control": "no-store", [RENDER_DIGEST_HEADER]: requestDigest }, { waitForTrailers: true });
     child.stdout.pipe(stream, { end: false });
     const [, closed] = await Promise.all([finished(child.stdout), exit.promise]);
     if (timedOut) return;

@@ -525,9 +525,15 @@ export function decide(repo: Repo, changed: readonly string[], options: DecideOp
   // files would take longer than one shard of the full run, the scoped run is the slower one: the tests run in full instead.
   const estimate = estimateTests(repo, allTests, tests);
   const shardMs = estimate.totalMs / TEST_SHARDS;
-  const widen = estimate.selectedMs > shardMs;
-  const untimed = estimate.untimedSelected === 0 ? "" : `; ${estimate.untimedSelected} of them have no timing and are counted at the ${Math.round(estimate.meanMs / 1000)} s average`;
-  const rule = `${reason}, estimated ${minutes(estimate.selectedMs)}, ${widen ? "more than" : "within"} one shard (${minutes(shardMs)}): running ${widen ? `the full ${SHARD_WORDS[TEST_SHARDS] ?? TEST_SHARDS}-shard suite` : "only the selected files"}${untimed}`;
+  // A timing weight that is zero or not a finite number (a timings file of zeros, durations that sum past the largest number) cannot say what a
+  // shard costs, and a comparison against it would keep even the whole suite on one runner. The files are then counted: one shard is a third of them.
+  const weighed = [estimate.totalMs, estimate.selectedMs, estimate.meanMs].every((ms) => Number.isFinite(ms) && ms > 0);
+  const widen = weighed ? estimate.selectedMs > shardMs : tests.length * TEST_SHARDS > allTests.length;
+  const untimed = !weighed || estimate.untimedSelected === 0 ? "" : `; ${estimate.untimedSelected} of them have no timing and are counted at the ${Math.round(estimate.meanMs / 1000)} s average`;
+  const verdict = widen ? `running the full ${SHARD_WORDS[TEST_SHARDS] ?? TEST_SHARDS}-shard suite` : "running only the selected files";
+  const rule = weighed
+    ? `${reason}, estimated ${minutes(estimate.selectedMs)}, ${widen ? "more than" : "within"} one shard (${minutes(shardMs)}): ${verdict}${untimed}`
+    : `${reason}, the timings give no usable duration, so counting files: ${widen ? "more than" : "no more than"} one third of the test files: ${verdict}`;
   if (widen) return { mode: "all", reason: rule, changed, tests: allTests, steps, mac, skipped, widened: true };
   return { mode: "selected", reason: rule, changed, tests, steps, mac, skipped };
 }

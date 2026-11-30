@@ -23,7 +23,7 @@ import { isStudioEditorialStage, newStudioCallBudget, STUDIO_EDITORIAL_PRICE_LIN
 import { readAgentExecutor } from "./agent-executor.ts";
 import { studioDigest, studioProductionScope, type StudioBindingState, type StudioPerson, type StudioRuntime } from "./contract.ts";
 import { loadStudioBindingState } from "./controller.ts";
-import { resolveStudioSelector, studioArtifactInputDigest } from "./graph.ts";
+import { resolveStudioSelector, studioRecordedInputDigest } from "./graph.ts";
 import { STUDIO_STAGE_CALL_HEAD_FORMAT } from "./kind.ts";
 import { assertStudioWorkActive, readStudioWorkFence, StudioWorkStopped } from "./resume-hold.ts";
 import { deliverStudioJournalAct } from "./act-journal.ts";
@@ -397,17 +397,19 @@ export function bindCandidateInputDigests(bindingState: StudioBindingState, writ
     digest: studioDigest(write.content), content: write.content, inputDigest: null,
   })));
   return writes.map((write) => {
-    const inputBinding = studioArtifactInputDigest(after, write.artifactId);
+    const inputBinding = studioRecordedInputDigest(after, write.artifactId);
     if (!inputBinding.ok) throw new StudioStageCallRefused("not_ready", `the candidate's graph inputs are unavailable: ${inputBinding.reasons.join("; ")}`,
       "The inputs for this candidate are not ready.");
+    // A type with no graph inputs records no digest, as a revision the owner writes does; otherwise the stage would read Out of date.
+    const digest = inputBinding.digest === null ? {} : { inputDigest: inputBinding.digest };
     if (write.artifactId === "mix" || write.artifactId === "titles") {
       const locked = resolveStudioSelector(after, "edit-decision@locked", {});
       const entry = "unavailable" in locked ? undefined : locked.entries[0];
       const edit = entry === undefined ? undefined : after.artifacts.get(entry.id);
       if (edit === undefined || entry?.digest !== edit.digest) throw new StudioStageCallRefused("not_ready", "the locked edit revision is unavailable");
-      return { ...write, inputDigest: inputBinding.digest, inputs: [{ artifactId: edit.artifactId, revision: edit.revision, digest: edit.digest }] };
+      return { ...write, ...digest, inputs: [{ artifactId: edit.artifactId, revision: edit.revision, digest: edit.digest }] };
     }
-    return { ...write, inputDigest: inputBinding.digest };
+    return { ...write, ...digest };
   });
 }
 

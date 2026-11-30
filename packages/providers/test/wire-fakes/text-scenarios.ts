@@ -38,7 +38,7 @@ export interface ScenarioAnswer {
 }
 
 /** Answers the user message a fake received. `null` means the fake found no user message in the request. */
-export type TextAnswer = (userMessage: string | null) => ScenarioAnswer;
+export type TextAnswer = (userMessage: string | null) => unknown;
 
 const LITERAL_REPLACE = /^Replace "([^"]+)" with "([^"]*)"(?: on a script line)?\.?$/;
 

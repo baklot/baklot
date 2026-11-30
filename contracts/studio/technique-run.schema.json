@@ -136,6 +136,30 @@
               "type": "string",
               "minLength": 1
             }
+          },
+          "reportedRuntime": {
+            "type": "object",
+            "description": "What the OpenCV step ran on, as the interpreter itself reported it. Diagnostic only: reported by the interpreter, not verified.",
+            "additionalProperties": false,
+            "required": [
+              "interpreter",
+              "python",
+              "cv2"
+            ],
+            "properties": {
+              "interpreter": {
+                "type": "string",
+                "minLength": 1
+              },
+              "python": {
+                "type": "string",
+                "minLength": 1
+              },
+              "cv2": {
+                "type": "string",
+                "minLength": 1
+              }
+            }
           }
         }
       }

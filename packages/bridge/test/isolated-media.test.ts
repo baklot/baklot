@@ -1,11 +1,12 @@
 import { describe, expect, it } from "bun:test";
 import { createHash } from "node:crypto";
 import { deflateSync } from "node:zlib";
+import { createReadStream } from "node:fs";
 import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { Readable } from "node:stream";
-import { frameTimelineInspection, IsolatedMediaClient } from "../src/isolated-media.ts";
+import { discardSource, frameTimelineInspection, IsolatedMediaClient } from "../src/isolated-media.ts";
 import type { ArtifactDigest, ShotId } from "../../core/src/domain.ts";
 import type { ArtifactStore, AssemblyRequest, StoredArtifact, TechnicalExpectation } from "../../core/src/ports.ts";
 import { hostedContentDigest } from "../../pipeline/src/hosted/intent.ts";
@@ -270,6 +271,48 @@ describe("IsolatedMediaClient", () => {
    const unconfigured = new IsolatedMediaClient(store);
    await expect(unconfigured.inspectPackage(request)).rejects.toThrow("Isolated decoder service URL is not configured");
   } finally { await rm(dir, { recursive: true, force: true }); }
+ });
+
+ it("a discarded source stream whose file cannot be opened reports no uncaught error", async () => {
+  // A destroyed stream reports a failed open as an 'error' event, and with no listener that is an uncaught exception in whatever test
+  // or request is running at the time. The file here never exists, so the open fails every time and the failure does not depend on timing.
+  const dir = await mkdtemp(join(tmpdir(), "package-discard-"));
+  const uncaught: unknown[] = [];
+  const record = (error: unknown): void => { uncaught.push(error); };
+  process.on("uncaughtException", record);
+  try {
+   const source = createReadStream(join(dir, "missing"));
+   const closed = Promise.withResolvers<void>();
+   source.once("close", () => closed.resolve());
+   discardSource(source);
+   await closed.promise;
+  } finally {
+   process.off("uncaughtException", record);
+   await rm(dir, { recursive: true, force: true });
+  }
+  expect(uncaught).toEqual([]);
+ });
+
+ it("every early exit of the decoder call discards the source it was given, with a listener for a failed open", async () => {
+  interface DecoderCalls { callDecoderStream(operation: string, metadata: object, source: Readable, length: number, timeoutMs?: number, boundary?: unknown): Promise<unknown> }
+  const store = new MemoryTestStore(tmpdir());
+  const decoder = { decoderServiceUrl: "http://127.0.0.1:1" };
+  const refusing = { authorize: async () => { throw new Error("send refused"); }, signal: () => undefined };
+  const exits: ReadonlyArray<{ readonly name: string; readonly client: IsolatedMediaClient; readonly metadata?: object; readonly boundary?: unknown; readonly refusal: string }> = [
+   { name: "decoder not configured", client: new IsolatedMediaClient(store), refusal: "not configured" },
+   { name: "token provider failed", client: new IsolatedMediaClient(store, { ...decoder, getAuthToken: async () => { throw new Error("no credentials"); } }), refusal: "no credentials" },
+   { name: "token unusable", client: new IsolatedMediaClient(store, { ...decoder, getAuthToken: async () => "two\nlines" }), refusal: "token issuance failed" },
+   { name: "metadata too large", client: new IsolatedMediaClient(store, { ...decoder, getAuthToken: async () => "token" }), metadata: { padding: "x".repeat(5000) }, refusal: "metadata exceeds maximum size" },
+   { name: "send refused at the boundary", client: new IsolatedMediaClient(store, { ...decoder, getAuthToken: async () => "token" }), boundary: refusing, refusal: "send refused" },
+  ];
+  for (const exit of exits) {
+   const source = new Readable({ read() { } });
+   // callDecoderStream is private: it is driven directly so the source it is given can be inspected afterwards.
+   const calls: DecoderCalls = exit.client as unknown as DecoderCalls;
+   await expect(calls.callDecoderStream("probe_media", exit.metadata ?? {}, source, 1, undefined, exit.boundary)).rejects.toThrow(exit.refusal);
+   expect([exit.name, source.destroyed]).toEqual([exit.name, true]);
+   expect([exit.name, source.listenerCount("error") > 0]).toEqual([exit.name, true]);
+  }
  });
 
  it("refuses in-process Remotion assembly when unconfigured", async () => {
