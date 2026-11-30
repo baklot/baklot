@@ -11,7 +11,7 @@ import {
 import { validateWithZod, type StudioValidationResult } from "../validation.ts";
 
 /** The sha256 of contracts/studio/documents/transition.schema.json. The mirror agreement test checks this pin. */
-export const TRANSITION_SCHEMA_SHA256 = "98ea59b658fed77ed3ccae6aae8a9e36b803ecfcc6da1199925964fc56ad1a9b";
+export const TRANSITION_SCHEMA_SHA256 = "23a7f293aa83a3bdcb35ad20fd9c0432ac6d34a423b14b38fb560e43299ed7ed";
 
 const transitionShape = z
   .object({

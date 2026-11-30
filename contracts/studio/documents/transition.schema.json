@@ -130,6 +130,7 @@
       "then": {
         "type": "object",
         "additionalProperties": true,
+        "description": "a J-cut or L-cut requires audioOverlapFrames (L-IJ 5.1); the other properties are checked by the document's own schema",
         "required": ["audioOverlapFrames"],
         "properties": { "audioOverlapFrames": {} }
       },
@@ -137,6 +138,7 @@
         "not": {
           "type": "object",
           "additionalProperties": true,
+          "description": "a non-J/L transition must not carry audioOverlapFrames (L-IJ 5.1); the other properties are checked by the document's own schema",
           "required": ["audioOverlapFrames"],
           "properties": { "audioOverlapFrames": {} }
         }
