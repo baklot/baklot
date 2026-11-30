@@ -105,8 +105,9 @@ function matchingManifest(input: { readonly state: StudioBindingState; readonly 
     const files = output.kind === "picture"
       ? [{ kind: "captions", file: output.captions }]
       : [{ kind: "transcript", file: output.transcript }, { kind: "chapters", file: output.chapters }];
-    return files.filter((entry) => entry.file !== null).length === item.files.length &&
-      item.files.every((file) => files.some((entry) => entry.kind === file.kind && entry.file?.digest === file.digest));
+    const present = files.filter((entry) => entry.file !== null);
+    return present.length === item.files.length && item.files.every((file, index) =>
+      present[index]?.kind === file.kind && present[index]?.file?.digest === file.digest);
   })) return null;
   return parsed.value;
 }
