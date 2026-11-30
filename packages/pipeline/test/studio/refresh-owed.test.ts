@@ -3,8 +3,8 @@ import { createIsProvenFromRegistry, loadControlsRegistry } from "../../../core/
 import { isRecord } from "../../../bridge/src/validation.ts";
 import { MemoryStateDatabase } from "../../src/hosted/memory-state.ts";
 import { hostedActionPath, type Action } from "../../src/hosted/production-state.ts";
-import { shotUnit } from "../../src/hosted/studio/contract.ts";
-import { enqueueStudioGateAction } from "../../src/hosted/studio/controller.ts";
+import { CUT_UNIT, shotUnit } from "../../src/hosted/studio/contract.ts";
+import { enqueueStudioGateAction, StudioControllerRefused } from "../../src/hosted/studio/controller.ts";
 import type { StudioMeasurePort, StudioMeasureRequest } from "../../src/hosted/studio/instruments/media/port.ts";
 import { owedStudioFreeChecks, refreshStudioChecks, type StudioAdvanceRuntime } from "../../src/hosted/studio/loop.ts";
 import { ADDRESS, claimAction, clock, FLOW_TAKE_FRAMES, generate, lockIntent, OPTIONS, runtimeOf } from "./fixtures/produce-flow.ts";
@@ -79,4 +79,21 @@ test("a check whose action another worker holds under a live lease is owed but h
  const advance = await refreshStudioChecks(db, ADDRESS, runtime);
  expect(advance.actions.filter((item) => item.actionId === enqueued.action.id)).toEqual([]);
  expect((await owedStudioFreeChecks(db, ADDRESS, runtime)).find((item) => idOf(item) === "shot/SH02/still")?.heldByLiveClaim).toBe(true);
+}, 120_000);
+
+test("a gate that may not run yet is not owed, in step with the controller's own refusal of it", async () => {
+ const { db, runtime, release } = await stale();
+ const owed = (await owedStudioFreeChecks(db, ADDRESS, runtime)).map(idOf);
+ const enqueue = (unit: typeof CUT_UNIT, gate: string) =>
+  enqueueStudioGateAction(db, ADDRESS, { unit, gate: gate as "still", authority: "instrument", cost: "free" }, { ...OPTIONS, release });
+ // A shot with no still, a cut with no edit decision and an assembly before the cut lock passed: the controller refuses each, and none is owed.
+ for (const [unit, gate, reason] of [[shotUnit("SH01"), "still", "no still of SH01"], [CUT_UNIT, "cut_lock", "the edit decision is not current"], [CUT_UNIT, "assembly", "assembly waits for cut_lock to pass"]] as const) {
+  expect(owed).not.toContain(`${unit.id}/${gate}`);
+  const refused: unknown = await enqueue(unit, gate).then(() => null, (error: unknown) => error);
+  expect(refused).toBeInstanceOf(StudioControllerRefused);
+  if (refused instanceof StudioControllerRefused) expect(refused.reasons.join(" | ")).toContain(reason);
+ }
+ // The shot whose still exists is owed, and the controller admits it.
+ expect(owed).toContain("shot/SH02/still");
+ await expect(enqueue(shotUnit("SH02"), "still")).resolves.toBeDefined();
 }, 120_000);
