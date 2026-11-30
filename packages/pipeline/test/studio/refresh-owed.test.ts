@@ -181,6 +181,25 @@ function watched(db: MemoryStateDatabase, after: () => Promise<void>): StateData
  };
 }
 
+/** A database that records every path a transaction deletes: how a test tells an action that was run where it stood from one that was withdrawn and enqueued again under the same id. */
+function tracing(db: StateDatabase): { readonly db: StateDatabase; readonly deleted: string[] } {
+ const deleted: string[] = [];
+ return {
+  deleted,
+  db: {
+   get: <T>(path: string) => db.get<T>(path),
+   listActions: (accountKey, productionId) => db.listActions(accountKey, productionId),
+   transaction: <T>(body: (tx: StateTransaction) => Promise<T>) => db.transaction((tx) => body(new Proxy(tx, {
+    get: (target, property) => {
+     if (property === "delete") return (path: string) => { deleted.push(path); return target.delete(path); };
+     const member: unknown = Reflect.get(target, property);
+     return typeof member === "function" ? member.bind(target) : member;
+    },
+   }))),
+  },
+ };
+}
+
 /** No inspection ran twice, and some ran. */
 function expectEachInspectionOnce(spy: { readonly calls: readonly string[] }): void {
  expect(spy.calls.length).toBeGreaterThan(0);
@@ -397,9 +416,11 @@ test("[R3-4] a valid queued take is run, not withdrawn: the binding it was enque
  const runtime: StudioAdvanceRuntime = { isProven: createIsProvenFromRegistry(loadControlsRegistry()), clock, leaseMs: 60_000, maxClockSkewMs: 1_000, release, measure: spy.port };
  // SH02's still is approved, and the take's free technical check is queued under this very release: its binding reads the approved still, which a plain binding state cannot.
  const queued = await enqueueStudioGateAction(db, ADDRESS, { unit: shotUnit("SH02"), gate: "technical", authority: "instrument", cost: "free" }, { ...OPTIONS, release });
- const advance = await refreshStudioChecks(db, ADDRESS, runtime);
+ const traced = tracing(db);
+ const advance = await refreshStudioChecks(traced.db, ADDRESS, runtime);
  expect(advance.waiting).toEqual([]);
- // The same action id finished with evidence: it was claimed and run, never deleted and enqueued again.
+ // The same action id finished with evidence: it was claimed and run where it stood. A withdrawal that deleted it and enqueued the id again would end in the same document, so the deletes are what the test reads.
+ expect(traced.deleted).toEqual([]);
  expect(await actionOf(db, queued.action.id)).toMatchObject({ id: queued.action.id, status: "succeeded" });
  expect(await finishedUnits(db, advance)).toContain("shot/SH02/technical");
  const evidence = (await readStudioProductionView(db, ADDRESS, release)).run?.evidence.filter((item) => item.evidenceId === queued.action.id) ?? [];
@@ -588,11 +609,17 @@ test("[R3-10] a deadline reached during the enqueue's reads enqueues nothing", a
  expect(await gateActionsOf(db)).toEqual([]);
  const knownActions = allGateActions(db).length;
  let jumped = false;
- // No action is outstanding, so the enqueue is the pass's first transaction. The clock moves as it begins: the reads before it were in time, the write is not.
+ // No action is outstanding, so the enqueue is the first transaction that reads an action document. The clock moves as it does: the reads before it were in time, the clock the enqueue writes by is not.
  const beginning: StateDatabase = {
   get: <T>(path: string) => db.get<T>(path),
   listActions: (accountKey, productionId) => db.listActions(accountKey, productionId),
-  transaction: <T>(body: (tx: StateTransaction) => Promise<T>) => { jumped = true; return db.transaction(body); },
+  transaction: <T>(body: (tx: StateTransaction) => Promise<T>) => db.transaction((tx) => body(new Proxy(tx, {
+   get: (target, property) => {
+    if (property === "get") return (path: string) => { if (path.includes("/actions/")) jumped = true; return target.get(path); };
+    const member: unknown = Reflect.get(target, property);
+    return typeof member === "function" ? member.bind(target) : member;
+   },
+  }))),
  };
  const advance = await refreshStudioChecks(beginning, ADDRESS, { ...runtime, clock: () => clock() + (jumped ? 2_000 : 0), untilMs: clock() + 1_000 });
  expect(jumped).toBe(true);
