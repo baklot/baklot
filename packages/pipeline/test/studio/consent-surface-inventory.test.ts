@@ -1022,7 +1022,7 @@ decisionReview(`${PIPELINE}/stage-calls.ts`, "recordCall", "Accepted stage calls
 decisionReview(`${PIPELINE}/editorial/candidate-acceptance.ts`, "recordAcceptedEditorialCalls", "The editorial driver fences accepted revisions before writing the resulting stage call.", [
   { ...guard(`${PIPELINE}/editorial/candidate-acceptance.ts`, "recordAcceptedEditorialCalls", "assertStudioConsentFence"), insideCall: "transaction" },
 ]);
-decisionReview(candidatesFile, "completeAgentCandidate", "Candidate completion is a result of the sent material and rechecks the work fence.", [
+decisionReview(candidatesFile, "completeAgentCandidate", "Candidate completion checks the sent material's consent and the work fence inside the transaction that writes the candidate. Its document pages are staged before that transaction, but no record names them until the fenced commit, so an uncommitted page is an orphan that nothing serves.", [
   { ...guard(candidatesFile, "completeAgentCandidate", "assertAgentCompletion"), insideCall: "transaction" },
   guard(candidatesFile, "assertAgentCompletion", "assertAgentWorkFenceInTransaction"), ...agentGuards,
 ]);
