@@ -20,7 +20,7 @@ import { prepareStudioArtifactRevision, prepareStudioArtifactWrite, StudioArtifa
 import { studioContentLineage } from "./audio/lineage.ts";
 import type { StudioArtifactLineage } from "./audio/lineage-classes.ts";
 import { studioAudioReviewSourceScope, type StudioAudioConsentScope } from "./audio/consent.ts";
-import { assertStudioConsentFence, prepareStudioDecisionConsent, STUDIO_RECORDING_HELD_LINE, STUDIO_RECORDING_WORK_HELD_DETAIL, type StudioDecisionSubject } from "./audio/consent-fence.ts";
+import { assertStudioConsentFence, prepareStudioConsentFence, prepareStudioDecisionConsent, STUDIO_RECORDING_HELD_LINE, STUDIO_RECORDING_WORK_HELD_DETAIL, withStudioConsentClearance, writeStudioDecision, type StudioDecisionSubject } from "./audio/consent-fence.ts";
 import { applyOperations, studioAfterChange, studioStaleOf } from "./change.ts";
 import { productionMedium, readStudioCommission } from "./commission-store.ts";
 import { isStudioEditorialStage, newStudioCallBudget, STUDIO_EDITORIAL_PRICE_LINE, studioCallBudgetId } from "./call-budget.ts";
@@ -171,6 +171,7 @@ export async function completeAgentCandidate(rt: StudioRuntime, address: StudioA
     ? await validateAgentMade(rt, address, work, wireMade(input.output), work.context!)
     : validateAgentGeneration(work, { ...input.output.generation, answers: input.output.answers }, work.context!, await productionMedium(rt.db, address));
   if (!checked.valid) throw new StateConflict(`invalid agent output: ${checked.failures.map((failure) => `${failure.field}: ${failure.reason}`).join("; ")}`);
+  const consentFence = await prepareStudioConsentFence(rt, address, prepared.fence.consent?.scope ?? { refs: [], digests: [] });
   const candidateId = `cand_${randomBytes(16).toString("hex")}`;
   const scope = studioProductionScope(address.accountId, address.productionId);
   const resultDb = fencedAgentResultDatabase(rt.db, address, input.lease.workEpoch ?? null);
@@ -206,7 +207,7 @@ export async function completeAgentCandidate(rt: StudioRuntime, address: StudioA
     context: work.context, answerDigest: input.output.answerDigest, preview: { goesOutOfDate }, operationIds: work.operationIds, state: "current", createdAt,
   });
   const headPath = agentCandidateHeadPath(address, work.stageId);
-  const token = await rt.db.transaction(async (raw) => {
+  const token = await rt.db.transaction((raw) => withStudioConsentClearance(raw, address, createdAt, consentFence, async (clearance) => {
     const staged = bufferedTransaction(raw); const tx = staged.tx;
     await assertAgentCompletion(tx, rt, address, input, prepared);
     for (const document of candidate.documents) await verifyPublishedJsonValue(tx, scope, document.content);
@@ -226,9 +227,9 @@ export async function completeAgentCandidate(rt: StudioRuntime, address: StudioA
     tx.create(agentCandidatePath(address, candidateId), candidate);
     tx.set(headPath, { schemaVersion: 1, format: STUDIO_AGENT_CANDIDATE_HEAD_FORMAT, candidateId });
     journal.write();
-    staged.flush();
+    writeStudioDecision(raw, address, clearance, () => staged.flush());
     return journalToken;
-  });
+  }));
   try { await STUDIO_STAGE_MODULES[work.stageId].candidateRecorded?.(rt, address, { candidateId, expectedEpoch: input.lease.workEpoch ?? null }); }
   catch (error) { console.error("Candidate render continuation failed", error instanceof Error ? error.name : typeof error); }
   try { await deliverStudioJournalAct(rt, address, token, input.lease.workEpoch ?? null); }
@@ -486,7 +487,7 @@ async function assertRevisionNotesResolvedIn(reader: StudioReader, address: Stud
 async function candidateLineage(rt: StudioRuntime, address: StudioAddress, state: CandidateViewState, write: CandidateWrite): Promise<StudioArtifactLineage> {
   const refs: ArtifactRef[] = [...(write.inputs ?? []), ...state.sent.refs.filter((ref) => /^(recording|transcript)\//.test(ref.artifactId)), ...(await studioContentLineage(rt.db, address, write.type, write.content))];
   return refs.length > 0 ? { from: "sources", refs } : { from: "no_recording_content" };
-}async function prepareCandidateAcceptance(rt: StudioRuntime, address: StudioAddress, input: CandidateActInput) {
+} async function prepareCandidateAcceptance(rt: StudioRuntime, address: StudioAddress, input: CandidateActInput) {
   requirePerson(address, input.person);
   const state = await activeCandidateViewState(rt, address, input.candidateId, input.ports, input.expectedEpoch);
   await assertStudioWorkActive(rt.db, address, state.workEpoch);
@@ -542,9 +543,7 @@ export async function acceptStudioAgentCandidate(rt: StudioRuntime, address: Stu
   const consentFence = await candidateDecisionConsent(rt, address, prepared);
   let committed;
   try {
-    committed = await rt.db.transaction(async (raw) => {
-      try { await assertStudioConsentFence(raw, address, new Date((rt.clock ?? Date.now)()).toISOString(), consentFence); }
-      catch (error) { studioDecisionConsentError(error); }
+    committed = await rt.db.transaction((raw) => withStudioConsentClearance(raw, address, new Date((rt.clock ?? Date.now)()).toISOString(), consentFence, async (clearance) => {
       const staged = bufferedTransaction(raw); const tx = staged.tx;
       await assertCandidateFence(tx, address, state);
       await input.guard?.(tx);
@@ -564,12 +563,12 @@ export async function acceptStudioAgentCandidate(rt: StudioRuntime, address: Stu
         ...(budget === null ? [] : [{ path: budget.path, value: budget.value, create: true }]),
       ], journal.mutationDocuments());
       journal.write();
-      staged.flush();
+      writeStudioDecision(raw, address, clearance, () => staged.flush());
       return { revisions: preparedRevisions.map((item) => item.record), token };
-    });
+    }));
   } catch (error) {
     if (error instanceof StudioArtifactConflict) throw new StudioStageCallRefused("view_changed", "the candidate base moved");
-    throw error;
+    studioDecisionConsentError(error);
   }
   return { revisions: committed.revisions.map(({ artifactId, revision, digest }) => ({ artifactId, revision, digest })), token: committed.token, epoch: state.workEpoch };
 }

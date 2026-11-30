@@ -626,38 +626,45 @@ async function recordCall(rt: StudioRuntime, address: StudioAddress, input: Stag
  const consentFence = input.call === "accept" ? await prepareStudioDecisionConsent(rt, address, await studioStageDecisionSubject(rt, address, input.view)) : null;
  const callId = nextId("call"); const now = nowOf(rt); const createdAt = iso(now);
  return rt.db.transaction(async function recordStageCallMutation(tx) {
-  if (consentFence) {
-   try { await assertStudioConsentFence(tx, address, createdAt, consentFence); }
-   catch (error) { studioDecisionConsentError(error); }
-  }
-  if (await isStudioProductionArchived(tx, address)) refuse("not_found", "studio production not found");
-  await assertStudioWorkActive(tx, address, workFence.epoch);
-  if (input.guard !== undefined) await input.guard(tx);
-  const current = await stageContext(tx, address, input.view);
-  checkWaiting(input.view, current.calls, input.call);
-  await assertStageCallReviewMediaCurrent(tx, address, input.view);
-  if (input.call === "accept") assertStageNotesCanAccept(current.notes);
-  const noteIds = input.call === "send_back" ? assertStageNotesCanSendBack(current.notes, input.view.binding.digest) : [];
-  const candidate = { schemaVersion: 1, id: callId, productionId: address.productionId, stageId: input.view.stageId, call: input.call, binding: input.view.binding, version: input.view.version, noteIds, actor: input.person, createdAt };
-  const checked = validateStageCall(candidate);
-  if (!checked.valid) throw new StateValueIntegrityError(`invalid stage call: ${JSON.stringify(checked.failures)}`);
-  const head: StudioStageCallsHead = { format: STUDIO_STAGE_CALL_HEAD_FORMAT, productionId: address.productionId, stageId: input.view.stageId, callIds: [...(current.callsHead?.callIds ?? []), callId] };
-  const imported = input.view.imported === true;
-  const journal = imported ? null : await prepareStudioActJournal(tx, address, now, workFence.epoch);
-  const continuation = journal === null ? null : journal.append({ kind: "stage_call", stageId: input.view.stageId, callId });
-  const study = imported ? null : studioStudyForCall({ stageId: input.view.stageId, call: input.call, callId });
-  const studyWrite = study === null ? null : await prepareStudioStudyRequest(tx, address, { ...study, authorizedEpoch: workFence.epoch });
-  const budget = input.ceilingMicros === undefined || input.ceilingMicros === null ? null : newStudioCallBudget(address, studioCallBudgetId("stage_call", callId), input.ceilingMicros === "unbounded" ? null : input.ceilingMicros);
-  const listening = !imported && input.call === "accept" && (input.view.stageId === "pages" || input.view.stageId === "bridges")
-   ? await prepareStudioListeningAcceptance(tx, address, { kind: "stage_call", stageId: input.view.stageId, id: callId, budgetId: budget?.value.budgetId ?? null }) : null;
-  assertStateMutationBudget([head, checked.value, ...(journal?.mutationDocuments() ?? []), ...(studyWrite?.documents ?? []), ...(budget === null ? [] : [budget.value]), ...(listening === null ? [] : [listening.value])]);
-  tx.create(studioStageCallPath(address, input.view.stageId, callId), checked.value);
-  if (budget !== null) tx.create(budget.path, budget.value);
-  if (listening !== null) tx.set(listening.path, listening.value);
-  tx.set(studioStageCallsHeadPath(address, input.view.stageId), head);
-  journal?.write();
-  studyWrite?.write(tx);
-  return { callId, continuation, epoch: workFence.epoch };
+  const record = async (clearance: StudioConsentClearance | null) => {
+   if (await isStudioProductionArchived(tx, address)) refuse("not_found", "studio production not found");
+   await assertStudioWorkActive(tx, address, workFence.epoch);
+   if (input.guard !== undefined) await input.guard(tx);
+   const current = await stageContext(tx, address, input.view);
+   checkWaiting(input.view, current.calls, input.call);
+   await assertStageCallReviewMediaCurrent(tx, address, input.view);
+   if (input.call === "accept") assertStageNotesCanAccept(current.notes);
+   const noteIds = input.call === "send_back" ? assertStageNotesCanSendBack(current.notes, input.view.binding.digest) : [];
+   const candidate = { schemaVersion: 1, id: callId, productionId: address.productionId, stageId: input.view.stageId, call: input.call, binding: input.view.binding, version: input.view.version, noteIds, actor: input.person, createdAt };
+   const checked = validateStageCall(candidate);
+   if (!checked.valid) throw new StateValueIntegrityError(`invalid stage call: ${JSON.stringify(checked.failures)}`);
+   const head: StudioStageCallsHead = { format: STUDIO_STAGE_CALL_HEAD_FORMAT, productionId: address.productionId, stageId: input.view.stageId, callIds: [...(current.callsHead?.callIds ?? []), callId] };
+   const imported = input.view.imported === true;
+   const journal = imported ? null : await prepareStudioActJournal(tx, address, now, workFence.epoch);
+   const continuation = journal === null ? null : journal.append({ kind: "stage_call", stageId: input.view.stageId, callId });
+   const study = imported ? null : studioStudyForCall({ stageId: input.view.stageId, call: input.call, callId });
+   const studyWrite = study === null ? null : await prepareStudioStudyRequest(tx, address, { ...study, authorizedEpoch: workFence.epoch });
+   const budget = input.ceilingMicros === undefined || input.ceilingMicros === null ? null : newStudioCallBudget(address, studioCallBudgetId("stage_call", callId), input.ceilingMicros === "unbounded" ? null : input.ceilingMicros);
+   const listening = !imported && input.call === "accept" && (input.view.stageId === "pages" || input.view.stageId === "bridges")
+    ? await prepareStudioListeningAcceptance(tx, address, { kind: "stage_call", stageId: input.view.stageId, id: callId, budgetId: budget?.value.budgetId ?? null }) : null;
+   assertStateMutationBudget([head, checked.value, ...(journal?.mutationDocuments() ?? []), ...(studyWrite?.documents ?? []), ...(budget === null ? [] : [budget.value]), ...(listening === null ? [] : [listening.value])]);
+   const writes = () => {
+    tx.create(studioStageCallPath(address, input.view.stageId, callId), checked.value);
+    if (budget !== null) tx.create(budget.path, budget.value);
+    if (listening !== null) tx.set(listening.path, listening.value);
+    tx.set(studioStageCallsHeadPath(address, input.view.stageId), head);
+    journal?.write();
+    studyWrite?.write(tx);
+   };
+   if (input.call === "accept") {
+    if (clearance === null) throw new StateValueIntegrityError("acceptance requires recording consent clearance");
+    writeStudioDecision(tx, address, clearance, writes);
+   } else writes();
+   return { callId, continuation, epoch: workFence.epoch };
+  };
+  if (consentFence === null) return record(null);
+  try { return await withStudioConsentClearance(tx, address, createdAt, consentFence, record); }
+  catch (error) { studioDecisionConsentError(error); }
  });
 }
 export async function pinStageNote(rt: StudioRuntime, address: StudioAddress, input: {
