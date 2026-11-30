@@ -7,6 +7,7 @@ import { studioDigest, type StudioBindingState } from "../contract.ts";
 import { checkJoinSoundTiming, JOIN_TIMING_TOLERANCE_FRAMES } from "../instruments/join-sound-timing.ts";
 import { studioJoinRepairs } from "../joins/applicability.ts";
 import { studioJoinLines, studioJoinsOf, studioLegacyContractWithoutOverlap, type StudioJoin } from "../joins/joins.ts";
+import { clipCutSound } from "./cut-model.ts";
 
 export interface StudioCutJoin {
   readonly id: string;
@@ -95,6 +96,14 @@ export function studioCutJoinFindings(input: {
     if (placement === null || placement.anchor.shotId !== anchor.shotId || placement.anchor.offsetFrames !== anchor.offsetFrames) findings.add("line_off_shot");
   }
   const itemSegments = timeline.items.map((item) => item.kind === "passage" ? segmentsOf.get(item.passageId) ?? [] : [item.shotId]);
+  const last = timeline.items.at(-1);
+  const lastStart = last === undefined ? undefined : starts.get(last.kind === "passage" ? last.passageId : last.shotId);
+  const frames = last === undefined || lastStart === undefined ? 0 : lastStart + (last.kind === "take" ? last.outFrame - last.inFrame : last.durationInFrames);
+  const clipped = (placement: SoundEdit["placements"][string] | null) => {
+    if (placement === null) return null;
+    const start = starts.get(placement.anchor.shotId);
+    return start === undefined ? null : clipCutSound(start + placement.anchor.offsetFrames, placement.durationInFrames, frames);
+  };
   for (const join of joins) {
     if (join.state === "held") { findings.add(`join_held:${join.id}`); continue; }
     if (join.state === "repair" || join.picture === null) { findings.add(`join_needs_repair:${join.id}`); continue; }
@@ -108,21 +117,23 @@ export function studioCutJoinFindings(input: {
     const at = starts.get(item.kind === "passage" ? item.passageId : item.shotId);
     const lines = studioJoinLines(plan, join.from, join.to);
     const before = voice(lines.before?.id), after = voice(lines.after?.id);
-    const beforeStart = before === null ? undefined : starts.get(before.anchor.shotId);
-    const afterStart = after === null ? undefined : starts.get(after.anchor.shotId);
-    if (at === undefined || join.audioRelation === "j_cut" && (after === null || afterStart === undefined)
-      || join.audioRelation === "l_cut" && (before === null || beforeStart === undefined)) {
+    const beforeSpan = clipped(before), afterSpan = clipped(after);
+    if (at === undefined || join.audioRelation === "j_cut" && afterSpan === null
+      || join.audioRelation === "l_cut" && beforeSpan === null) {
       findings.add(`join_sound_unplaced:${join.id}`); continue;
     }
     const bed = placements.flatMap((placement) => {
-      const start = starts.get(placement.anchor.shotId);
-      return (placement.kind === "score" || placement.kind === "bed") && start !== undefined
-        ? [{ start: start + placement.anchor.offsetFrames, end: start + placement.anchor.offsetFrames + placement.durationInFrames }] : [];
+      const span = placement.kind === "score" || placement.kind === "bed" ? clipped(placement) : null;
+      return span === null ? [] : [{ start: span.start, end: span.start + span.duration }];
     });
-    const result = checkJoinSoundTiming({ unit: "frames", rate: timeline.fps, tolerance: JOIN_TIMING_TOLERANCE_FRAMES, bed,
-      joins: [{ from: join.from, to: join.to, at, relation: join.audioRelation, overlap: join.overlapFrames ?? 0,
-        before: before === null || beforeStart === undefined ? null : { lineId: lines.before!.id, end: beforeStart + before.anchor.offsetFrames + before.durationInFrames },
-        after: after === null || afterStart === undefined ? null : { lineId: lines.after!.id, start: afterStart + after.anchor.offsetFrames } }] });
+    const result = checkJoinSoundTiming({
+      unit: "frames", rate: timeline.fps, tolerance: JOIN_TIMING_TOLERANCE_FRAMES, bed,
+      joins: [{
+        from: join.from, to: join.to, at, relation: join.audioRelation, overlap: join.overlapFrames ?? 0,
+        before: beforeSpan === null ? null : { lineId: lines.before!.id, end: beforeSpan.start + beforeSpan.duration },
+        after: afterSpan === null ? null : { lineId: lines.after!.id, start: afterSpan.start }
+      }]
+    });
     if (result.result === "held") findings.add(`join_sound_unplaced:${join.id}`);
     if (result.result === "fail") for (const reason of result.checks.flatMap((check) => check.reasons)) {
       const code = /^gate_failed: timing: ([^:]+):/.exec(reason)?.[1];

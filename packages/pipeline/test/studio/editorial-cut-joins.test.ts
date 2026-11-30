@@ -1,6 +1,7 @@
 import { describe, expect, test } from "bun:test";
 import { checkEditValidity } from "../../../assembly/src/edit-validity.ts";
 import { checkEditorialCandidate } from "../../src/hosted/studio/editorial/candidate-check.ts";
+import { cutModelOf } from "../../src/hosted/studio/editorial/cut-model.ts";
 import { canMakeEditorial, editorialAgentContext } from "../../src/hosted/studio/editorial/cut-sheet.ts";
 import { CUT_UNIT, studioDigest, studioPassageResolve, type StudioBindingState } from "../../src/hosted/studio/contract.ts";
 import { studioArtifactCurrency, studioArtifactInputDigest, studioDecisionBinding, studioGateBinding } from "../../src/hosted/studio/graph.ts";
@@ -100,6 +101,86 @@ describe("accepted editorial joins", () => {
     const straight = world({ schemaVersion: 1, id: intent.id, from: intent.from, to: intent.to, intent: "Cut.",
       method: "cut", frames: 0, audioRelation: "none" });
     expect(await checkEditorialCandidate(runtime, address, candidate(timeline), ports(straight))).toEqual([]);
+  });
+
+  test("a J-cut is measured from the clipped program start", async () => {
+    const intent = {
+      schemaVersion: 1, id: fade.id, from: fade.from, to: fade.to, intent: "Carry the voice.",
+      method: "cut", frames: 0, audioRelation: "j_cut", audioOverlapFrames: 8
+    };
+    const w = world(intent);
+    const picture = structuredClone(timeline);
+    if (picture.items[0]?.kind !== "take") throw new Error("take fixture");
+    picture.items[0].outFrame = 4;
+    picture.transitions[0] = { from: fade.from, to: fade.to, method: "cut", frames: 0, audioRelation: "j_cut" };
+    const audio = structuredClone(sound);
+    audio.placements.L2!.anchor.offsetFrames = -8;
+    const rendered = cutModelOf(picture, audio, new Map(), null).items.find((item) => item.id === "L2");
+    expect(rendered).toMatchObject({ start: 0, duration: 26, source: { inFrame: 4, outFrame: 30 } });
+    expect(await checkEditorialCandidate(runtime, address, candidate(picture, audio), ports(w)))
+      .toContain("join_sound:SH001~SH002:j_cut_missing");
+
+    audio.placements.L2!.durationInFrames = 4;
+    expect(cutModelOf(picture, audio, new Map(), null).items.find((item) => item.id === "L2")).toBeUndefined();
+    expect(await checkEditorialCandidate(runtime, address, candidate(picture, audio), ports(w)))
+      .toContain("join_sound_unplaced:SH001~SH002");
+  });
+
+  test("an L-cut carries the last of two outgoing lines beyond the cut", async () => {
+    const intent = {
+      schemaVersion: 1, id: fade.id, from: fade.from, to: fade.to, intent: "Carry the voice.",
+      method: "cut", frames: 0, audioRelation: "l_cut", audioOverlapFrames: 6
+    };
+    const w = world(intent);
+    const picture = structuredClone(timeline);
+    picture.transitions[0] = { from: fade.from, to: fade.to, method: "cut", frames: 0, audioRelation: "l_cut" };
+    const audio = structuredClone(sound);
+    audio.placements.L2!.anchor.offsetFrames = 6;
+    audio.placements.L1 = {
+      ...audio.placements.L2!, artifact: { artifactId: "voice-take/L1/1", revision: 1, digest: studioDigest("L1") },
+      anchor: { shotId: "SH001", offsetFrames: 10 }, durationInFrames: 10
+    };
+    audio.placements.L3 = {
+      ...audio.placements.L2!, artifact: { artifactId: "voice-take/L3/1", revision: 1, digest: studioDigest("L3") },
+      anchor: { shotId: "SH001", offsetFrames: 45 }, durationInFrames: 21
+    };
+    const outgoingPlan = {
+      ...plan, narration: [
+        { id: "L3", text: "Last outgoing", placement: { shotId: "SH001", offsetFrames: 45 } },
+        { id: "L1", text: "First outgoing", placement: { shotId: "SH001", offsetFrames: 10 } },
+        ...plan.narration,
+      ]
+    };
+    const state = { ...w.state, plan: { ok: true, plan: outgoingPlan } };
+    const moreVoice = new Map([...voice, ["L1", audio.placements.L1.artifact], ["L3", audio.placements.L3.artifact]]);
+    const moreFacts = new Map<string, { frames: number; rate: number; durationSeconds: number }>(facts);
+    moreFacts.set(audio.placements.L1.artifact.digest, { frames: 10, rate: 30, durationSeconds: 1 });
+    moreFacts.set(audio.placements.L3.artifact.digest, { frames: 21, rate: 30, durationSeconds: 1 });
+    const candidatePorts = {
+      production: async () => ({ state }), media: () => ({ ...media, voice: moreVoice }),
+      facts: async () => moreFacts, artifact: w.artifact, notes: async () => [], transitions: async () => true
+    } as never;
+    expect(await checkEditorialCandidate(runtime, address, candidate(picture, audio), candidatePorts)).toEqual([]);
+    const labelOnly = structuredClone(audio);
+    labelOnly.placements.L3!.durationInFrames = 15;
+    const findings = await checkEditorialCandidate(runtime, address, candidate(picture, labelOnly), candidatePorts);
+    expect(findings).not.toContain("line_off_shot");
+    expect(findings).toContain("join_sound:SH001~SH002:l_cut_missing");
+
+    const shortened = structuredClone(picture);
+    shortened.items.pop();
+    shortened.transitions.pop();
+    if (shortened.items[1]?.kind !== "take") throw new Error("take fixture");
+    shortened.items[1].outFrame = 1;
+    const shortState = { ...w.state, plan: { ok: true, plan: { ...outgoingPlan, shots: outgoingPlan.shots.slice(0, 2) } } };
+    const shortPorts = {
+      production: async () => ({ state: shortState }), media: () => ({ ...media, voice: moreVoice }),
+      facts: async () => moreFacts, artifact: w.artifact, notes: async () => [], transitions: async () => true
+    } as never;
+    expect(cutModelOf(shortened, audio, new Map(), null).items.find((item) => item.id === "L3"))
+      .toMatchObject({ start: 45, duration: 16 });
+    expect(await checkEditorialCandidate(runtime, address, candidate(shortened, audio), shortPorts))
+      .toContain("join_sound:SH001~SH002:l_cut_missing");
   });
 
   test("an extended outgoing trim does not create talk-over in an honest J-cut", async () => {

@@ -57,6 +57,14 @@ export interface StudioCutModel {
   readonly soundEdit: SoundEdit;
 }
 
+/** Clip a sound span to the program, retaining its source trim. */
+export function clipCutSound(rawStart: number, durationInFrames: number, frames: number): { start: number; duration: number; trim: number } | null {
+  const start = Math.max(0, rawStart);
+  const trim = start - rawStart;
+  const duration = Math.min(durationInFrames - trim, frames - start);
+  return duration <= 0 ? null : { start, duration, trim };
+}
+
 /** Build picture and sound spans from the same timeline semantics used by edit-decision. */
 export function cutModelOf(
   timeline: Timeline,
@@ -95,11 +103,9 @@ export function cutModelOf(
   for (const [id, placement] of Object.entries(soundEdit.placements)) {
     const shotStart = starts.get(placement.anchor.shotId) ?? insidePassage.get(placement.anchor.shotId);
     if (shotStart === undefined) throw new Error(`placement ${id} anchors to an absent shot`);
-    const rawStart = shotStart + placement.anchor.offsetFrames;
-    const start = Math.max(0, rawStart);
-    const trim = start - rawStart;
-    const duration = Math.min(placement.durationInFrames - trim, frames - start);
-    if (duration <= 0) continue;
+    const span = clipCutSound(shotStart + placement.anchor.offsetFrames, placement.durationInFrames, frames);
+    if (span === null) continue;
+    const { start, duration, trim } = span;
     const cueId = placement.kind === "voice" ? placement.artifact.artifactId.split("/")[1] ?? id : null;
     const line = cueId === null ? undefined : lines.get(cueId);
     let label: string;
