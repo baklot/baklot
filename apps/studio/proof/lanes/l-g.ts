@@ -30,6 +30,7 @@ import type { StudioMediaSubject } from "../../../../packages/pipeline/src/hoste
 import { owedStudioFreeChecks, runStudioGate, type StudioAdvanceRuntime } from "../../../../packages/pipeline/src/hosted/studio/loop.ts";
 import type { StudioMediaRuntime } from "../../../../packages/pipeline/src/hosted/studio/media-ports.ts";
 import { STUDIO_GATE_RELEASE } from "../../../../packages/pipeline/src/hosted/studio/release-data.ts";
+import { STUDIO_PRODUCTION_INDEX_FORMAT, studioIndexPath } from "../../../../packages/pipeline/src/hosted/studio/production-index.ts";
 import { studioResumeHoldPath } from "../../../../packages/pipeline/src/hosted/studio/resume-hold.ts";
 import { claimAction, clock, ADDRESS, LEASE_MS, OPTIONS, SKEW_MS, lockIntent, reviewStills, shotGateStatuses } from "../../../../packages/pipeline/test/studio/fixtures/produce-flow.ts";
 import { fixtureCheckRun } from "../../../../packages/pipeline/test/studio/fixtures/check-run.ts";
@@ -208,9 +209,11 @@ export async function run(_stack: LaneStack): Promise<readonly string[]> {
       }, { clock });
     };
 
-    // The scheduler's sweep reaches this production through the account directory, as it reaches an account on the deployed store: an identity names the account.
+    // The scheduler's sweep reaches this production through the account directory and the account's production index, as it reaches one on the deployed store.
     await db.transaction(async (tx) => {
-      tx.create(identityPath(SWEEP_OWNER), { format: "studio-identity-v1", accountId: F3_ACCOUNT_ID, email: SWEEP_OWNER, createdAt: clock() });
+      const index = await tx.get<unknown>(studioIndexPath(ADDRESS.accountId));
+      tx.create(identityPath(SWEEP_OWNER), { format: "studio-identity-v1", accountId: ADDRESS.accountId, email: SWEEP_OWNER, createdAt: clock() });
+      if (index === null) tx.create(studioIndexPath(ADDRESS.accountId), { format: STUDIO_PRODUCTION_INDEX_FORMAT, productions: [{ productionId: ADDRESS.productionId, createdAt: new Date(clock()).toISOString() }] });
     });
     // Each sweep stack is one process of the studio over this store and this media bucket, with its own release: it serves the same mounted route the deployed app serves.
     const sweepClock = { now: clock() };

@@ -75,6 +75,9 @@ export const STUDIO_LOOP_MAX_PASSES = 16;
 /** The owner the loop claims an action under. A claim id names one attempt (production-state.ts claim). */
 export const STUDIO_LOOP_OWNER = "studio-loop";
 
+/** The most passes one `refreshStudioChecks` call repeats while checks it ran make others owed. */
+export const STUDIO_REFRESH_MAX_PASSES = 4;
+
 const BRIEF_ARTIFACT = "brief";
 const INTENT_STATION = "intent";
 /** The graph's evidence nodes. The graph is a generated constant, so the element type is stated once here. */
@@ -947,29 +950,39 @@ export async function refreshStudioChecks(db: StateDatabase, address: StudioAddr
  db = fenced.db;
  await requireStudio(db, address);
  const loop: Loop = { db, address, epoch: fenced.epoch, rt: resolve(runtime), actions: [], waiting: [], intentStarted: false, ...(runtime.scope === undefined ? {} : { scope: runtime.scope }) };
- const initial = await currentView(loop);
  let deferred = false;
- if (initial.evaluation !== null) {
-  scan: for (const evaluated of initial.evaluation.units) {
-   const unit = evaluated.unit;
-   for (const gate of freeInstrumentGatesOf(initial.state, unit)) {
-    const owedCheck = await owedFreeCheck(loop, unit, gate);
-    if (owedCheck === null) continue;
-    if (runtime.untilMs !== undefined && loop.rt.clock() >= runtime.untilMs) {
-     deferred = true;
-     break scan;
-    }
-    const pending = owedCheck.pending;
-    if (pending !== undefined) {
-     await claimAndRun(loop, pending, gate, "instrument", true);
-    } else {
-     if (loop.epoch === null) {
-      const action = await enqueueGate(loop, gate, "instrument", unit, "free");
-      if (action !== null) await claimAndRun(loop, action, gate, "instrument", true);
-     }
-    }
+ // A check that runs can move the binding of a check that depends on it (a take reads its still's approval), so the pass repeats until it runs nothing.
+ for (let pass = 0; pass < STUDIO_REFRESH_MAX_PASSES && !deferred; pass++) {
+  const view = await currentView(loop);
+  if (view.evaluation === null) break;
+  // An action already enqueued for a stale binding runs first: while it is outstanding no other check can be enqueued.
+  const owedNow: { readonly unit: StudioUnitRef; readonly gate: string; readonly pending: Action | undefined }[] = [];
+  for (const evaluated of view.evaluation.units) {
+   for (const gate of freeInstrumentGatesOf(view.state, evaluated.unit)) {
+    const owedCheck = await owedFreeCheck(loop, evaluated.unit, gate);
+    if (owedCheck !== null) owedNow.push({ unit: evaluated.unit, gate, pending: owedCheck.pending });
    }
   }
+  if (owedNow.length === 0) break;
+  owedNow.sort((a, b) => Number(a.pending === undefined) - Number(b.pending === undefined));
+  loop.waiting = [];
+  const ranBefore = loop.actions.length;
+  for (const { unit, gate } of owedNow) {
+   const owedCheck = await owedFreeCheck(loop, unit, gate);
+   if (owedCheck === null) continue;
+   if (runtime.untilMs !== undefined && loop.rt.clock() >= runtime.untilMs) {
+    deferred = true;
+    break;
+   }
+   const pending = owedCheck.pending;
+   if (pending !== undefined) {
+    await claimAndRun(loop, pending, gate, "instrument", true);
+   } else if (loop.epoch === null) {
+    const action = await enqueueGate(loop, gate, "instrument", unit, "free");
+    if (action !== null) await claimAndRun(loop, action, gate, "instrument", true);
+   }
+  }
+  if (loop.actions.length === ranBefore) break;
  }
  await assertStudioWorkActive(db, address, loop.epoch);
  const pointer = await readStudioPlanPointer(db, address);
