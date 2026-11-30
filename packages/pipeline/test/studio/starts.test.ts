@@ -1,7 +1,9 @@
 import { describe, expect, test } from "bun:test";
 import { MemoryStateDatabase } from "../../src/hosted/memory-state.ts";
+import { hostedCredentialDocumentId } from "../../src/hosted/credential-identity.ts";
+import { operationClassSettingsPath } from "../../src/hosted/operation-class-settings.ts";
 import type { StudioRuntime } from "../../src/hosted/studio/contract.ts";
-import { STUDIO_NO_CAP, STUDIO_UNCAPPED_ONLY_ACCEPT, STUDIO_UNCAPPED_ONLY_SEND_BACK, STUDIO_UNCAPPED_REVIEWS, STUDIO_PRICE_COVERS, STUDIO_PRICE_EXCLUDES, STUDIO_PRICE_SCOPE, studioStageStarts, studioStartLine } from "../../src/hosted/studio/starts.ts";
+import { STUDIO_NO_CAP, STUDIO_UNCAPPED_ONLY_ACCEPT, STUDIO_UNCAPPED_ONLY_SEND_BACK, STUDIO_UNCAPPED_REVIEWS, STUDIO_PRICE_COVERS, STUDIO_PRICE_EXCLUDES, STUDIO_PRICE_SCOPE, studioStageStarts, studioStageStartsDetailed, studioStartLine } from "../../src/hosted/studio/starts.ts";
 import { seedF3 } from "./fixtures/produce-production.ts";
 
 const input = { call: "accept" as const, labels: ["Takes"], budgetMicros: 20_000_000, spentMicros: 0 };
@@ -58,6 +60,29 @@ describe("call start ceilings", () => {
   }, { budgetMicros: 20_000_000, spentMicros: 0 });
   expect(mixed?.accept?.line).toContain("at most $16.00 on the production owner's keys");
   expect(mixed?.accept?.line).toContain("Some work cannot start yet");
+ });
+ test("keeps main's analysis ceiling while adding the media item to the same owner price", async () => {
+  const db = new MemoryStateDatabase();
+  const clock = () => Date.UTC(2026, 10, 12);
+  const { address } = await seedF3(db, { clock });
+  await db.transaction(async (tx) => {
+   tx.set(operationClassSettingsPath(address.accountId), { schemaVersion: 1, revision: 2, classes: {
+    "agent-authoring": { maxOperationMicroUsd: 100_000 }, "shot-video": { maxOperationMicroUsd: 8_000_000 },
+   } });
+   for (const provider of ["gemini", "openai"]) tx.set(`providerCredentials/${hostedCredentialDocumentId(address.accountId, provider)}`, { schema: 1, state: "active", revision: 1 });
+  });
+  const rt = { db, clock } as unknown as StudioRuntime;
+  const analysis = { stageId: "pages", operationClass: "agent-authoring", quantity: 1, attempts: 2 } as const;
+  const media = { stageId: "takes", operationClass: "shot-video", subject: "SH02", quantity: 1, attempts: 1 } as const;
+  const none = { stages: [], agentCeilings: [], uncapped: [], withheld: [] } as const;
+  const budget = { budgetMicros: 20_000_000, spentMicros: 0 };
+  const analysisOnly = await studioStageStartsDetailed(rt, address, { accept: { ...none, operations: [analysis] }, sendBack: { ...none, operations: [] } }, budget);
+  expect(analysisOnly?.ceilings.accept).toBe(200_000);
+  expect(analysisOnly?.starts.accept?.line).toContain("at most $0.20 on the production owner's keys");
+  const mixed = await studioStageStartsDetailed(rt, address, { accept: { ...none, operations: [analysis, media] }, sendBack: { ...none, operations: [] } }, budget);
+  expect(mixed?.ceilings.accept).toBe(8_200_000);
+  expect(mixed?.starts.accept?.line).toContain("at most $8.20 on the production owner's keys");
+  expect(mixed?.pricedWork?.accept.items).toContainEqual({ ...media, state: "priced", maximumMicros: 8_000_000 });
  });
 });
 
