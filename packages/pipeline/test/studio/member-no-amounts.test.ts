@@ -35,6 +35,12 @@ import { acceptAudioInputs, audioWorld } from "./fixtures/l-prod-audio-world.ts"
 import { audioCatalog, setCaps } from "./fixtures/l-prod-audio-spend.ts";
 import { ACCOUNT, ADDRESS, APPROVER, clock, runGate } from "./fixtures/produce-flow.ts";
 import { f3Documents, f3Policy, f3Release } from "./fixtures/produce-production.ts";
+import { readStudioCallBudget, studioCallBudgetPath } from "../../src/hosted/studio/call-budget.ts";
+import { readStudioLipSyncNeeds } from "../../src/hosted/studio/production-lipsync.ts";
+import { readStudioProductionRead } from "../../src/hosted/studio/production-read.ts";
+import { advanceStudioProduction } from "../../src/hosted/studio/production-work.ts";
+import { recordStudioRights } from "../../src/hosted/studio/rights-ledger.ts";
+import { HERO, SPOKEN_LINE, recordHeroVoice, sourcesDecision, speakingWorld, speechVerified } from "./fixtures/l-prod-lipsync-world.ts";
 
 const owner = { kind: "person" as const, accountId: ACCOUNT };
 const noGrants = async () => [];
@@ -180,7 +186,7 @@ test("an invited approver sees an amount-free Storyboard when a study awaits Mak
   expectMemberHasNoAmounts(member);
 }, 75_000);
 
-test("an invited delegate never receives a held narration Make again price", async () => {
+for (const stage of ["voice", "score", "sound"] as const) test(`an invited delegate never receives a held ${stage} Make again price`, async () => {
   const base = await audioWorld({ sound: true, decisionBudgets: false });
   const world = { ...base, rt: { ...base.rt, catalog: audioCatalog().entries } };
   await setCaps(world, { "final-voice": 5_000_000, score: 5_000_000, "sound-effect": 5_000_000 });
@@ -194,8 +200,42 @@ test("an invited delegate never receives a held narration Make again price", asy
   });
   const access = await invite(world.db, "delegate");
   const opts = options(world.release);
-  const ownerView = await readStudioStageView(world.rt, ADDRESS, owner, "voice", opts);
+  const ownerView = await readStudioStageView(world.rt, ADDRESS, owner, stage, opts);
   expect(ownerView.status.line).toMatch(/Make again starts.*at most \$/);
-  const member = await readScopedStudioStageView(world.rt, access, "voice", opts, noGrants);
+  const member = await readScopedStudioStageView(world.rt, access, stage, opts, noGrants);
+  expectMemberHasNoAmounts(member);
+}, 75_000);
+
+test("an invited delegate never receives the held lip sync price on Takes", async () => {
+  const world = speechVerified(await speakingWorld());
+  const { challengeId } = await sourcesDecision(world, "accept");
+  await makeAll(world, DEPS);
+  await recordHeroVoice(world);
+  await recordStudioRights(world.db, ACCOUNT, { kind: "production", productionId: ADDRESS.productionId }, {
+    schemaVersion: 1, useId: "hero-voice-grant", kind: "voice", subject: HERO, scope: "production",
+    evidenceDigest: `sha256:${"e".repeat(64)}`, terms: { commercialUse: "allowed" },
+    recordedBy: owner, recordedAt: new Date(clock() - 1000).toISOString(), status: "active", withdrawnAt: null, withdrawnBy: null, cites: null,
+  });
+  const budget = await readStudioCallBudget(world.db, ADDRESS, `decision:${challengeId}`);
+  if (!budget) throw new Error("the Sources budget is missing");
+  await world.db.transaction(async (tx) => tx.set(studioCallBudgetPath(ADDRESS, `decision:${challengeId}`), { ...budget, allowance: [] }));
+  let read = await readStudioProductionRead(world.rt, ADDRESS, { release: world.release, agentGrants: [] });
+  let needs = await readStudioLipSyncNeeds(world.rt, ADDRESS, read);
+  for (let turn = 0; turn < 6 && needs.get("SH02")?.kind !== "due"; turn++) {
+    await advanceStudioProduction(world.rt, ADDRESS, { kind: "work_finished" }, DEPS);
+    read = await readStudioProductionRead(world.rt, ADDRESS, { release: world.release, agentGrants: [] });
+    needs = await readStudioLipSyncNeeds(world.rt, ADDRESS, read);
+  }
+  if (needs.get("SH02")?.kind !== "due") throw new Error("lip sync is not due");
+  const take = read.view.state.artifacts.get("take/SH02/1")!;
+  const voice = read.view.state.artifacts.get(`voice-take/${SPOKEN_LINE}/1`)!;
+  const rt = { ...world.rt, media: { store: { async stat(_address: unknown, digest: string) {
+    return { digest, bytes: 4096, mediaType: digest === take.digest ? "video/mp4" : "audio/wav", durationSeconds: 5 };
+  } } } as never };
+  expect(voice).toBeDefined();
+  const ownerView = await readStudioStageView(rt, ADDRESS, owner, "takes", world.options);
+  expect(ownerView.status.line).toMatch(/Make again starts.*lip-sync.*at most \$/);
+  const access = await invite(world.db, "delegate");
+  const member = await readScopedStudioStageView(rt, access, "takes", world.options, noGrants);
   expectMemberHasNoAmounts(member);
 }, 75_000);

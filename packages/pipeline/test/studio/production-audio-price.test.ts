@@ -22,7 +22,7 @@ import { readStudioActJournal, studioActJournalPath } from "../../src/hosted/stu
 import { nudgeStudioWork, type StudioWorkRuntime } from "../../src/hosted/studio/work-index.ts";
 import { ACCOUNT, ADDRESS, clock, person } from "./fixtures/produce-flow.ts";
 import type { World } from "./fixtures/l-prod-world.ts";
-import { acceptAudioInputs, audioWorld, finishMediaAction, mediaPayloadOf, noteAudioStage, pressSendBack } from "./fixtures/l-prod-audio-world.ts";
+import { acceptAudioInputs, audioWorld, finishMediaAction, mediaPayloadOf, noteAudioStage, pressSendBack, sendBackAudioStage } from "./fixtures/l-prod-audio-world.ts";
 import { audioCatalog, mediaRuntime, setCaps, step } from "./fixtures/l-prod-audio-spend.ts";
 
 const CAP = 5_000_000;
@@ -221,6 +221,63 @@ describe("audio stages recover a make held without a price", () => {
     expect(actions).toHaveLength(1);
     const payload = await mediaPayloadOf(world, actions[0]!.id);
     expect(payload.draft).toMatchObject({ kind: "sound_effect", description: expect.stringContaining("Changed direction.") });
+  });
+  test("a newer Send back replans a proven-unsent held sound attempt with its current agent steering", async () => {
+    const base = await audioWorld({ sound: true });
+    const world: World = { ...base, rt: { ...base.rt, catalog: audioCatalog().entries } };
+    await setCaps(world, { "final-voice": CAP, score: CAP, "sound-effect": CAP });
+    await acceptAudioInputs(world);
+    for (let turn = 0; turn < 10; turn++) {
+      const id = (await step(world)).enqueued[0];
+      if (!id) break;
+      await finishMediaAction(world, id);
+    }
+    await sendBackAudioStage(world, "sound", [null], "Original direction.");
+    const heldId = (await step(world)).enqueued[0];
+    if (!heldId) throw new Error("the first sound request did not queue");
+    const original = await mediaPayloadOf(world, heldId);
+    expect(original.draft).toMatchObject({ kind: "sound_effect", description: expect.stringContaining("Original direction.") });
+    const heldAction = await world.db.get<Action>(hostedActionPath(ACCOUNT, heldId));
+    if (!heldAction?.spendBudgetId) throw new Error("the original call budget is missing");
+    const budget = newStudioCallBudget(ADDRESS, heldAction.spendBudgetId, 0);
+    await world.db.transaction(async (tx) => {
+      const current = await tx.get<Record<string, unknown>>(budget.path);
+      if (!current) throw new Error("the original call budget disappeared");
+      tx.set(budget.path, { ...current, allowance: [] });
+      tx.set(`${hostedProductionPath(ACCOUNT, ADDRESS.productionId)}/title/current`, { format: "studio-title-v1", title: "Held audio" });
+    });
+    const runtime = mediaRuntime(world);
+    const sent: unknown[] = [];
+    const transport = { ...runtime.transport, async send(prepared: Parameters<typeof runtime.transport.send>[0]) {
+      sent.push(prepared.handle);
+      return runtime.transport.send(prepared);
+    } };
+    expect((await advanceStudioMediaJob(world.db, ADDRESS, heldId, { ...runtime, transport })).kind).toBe("held");
+    expect(sent).toEqual([]);
+    await sendBackAudioStage(world, "sound", [null], "New note.", { confirmed: false });
+    const candidate = studioAgentCandidateSchema.parse({
+      ...generationFixture, productionId: ADDRESS.productionId, stageId: "sound",
+      generation: { unit: "audio", steeringNote: "Current direction.", requirements: [] },
+      createdAt: new Date(clock() + 120_000).toISOString(),
+    });
+    await world.db.transaction(async (tx) => {
+      tx.set(agentCandidatePath(ADDRESS, candidate.candidateId), candidate);
+      tx.set(agentCandidateHeadPath(ADDRESS, "sound"), { schemaVersion: 1, format: "studio-agent-candidate-head-v1", candidateId: candidate.candidateId });
+    });
+    const options = { reads: { release: world.release, agentGrants: [] }, hasPasskey: false, timeZone: "UTC", includeCandidate: false };
+    const owner = person(ACCOUNT);
+    const page = await readStudioStageView(world.rt, ADDRESS, owner, "sound", options);
+    if (page.call.kind !== "waiting" || !page.call.priceDigest) throw new Error("the new sound request has no priced Make again");
+    await queueMakeAgain(world.rt, ADDRESS, { person: owner, stageId: "sound", viewDigest: page.viewDigest, options, priceDigest: page.call.priceDigest }, null);
+    const rearmed = await world.db.get<Action>(hostedActionPath(ACCOUNT, heldId));
+    const current = await mediaPayloadOf(world, heldId);
+    expect(rearmed).toMatchObject({ status: "pending", spendBudgetId: expect.stringMatching(/^retry:/) });
+    expect(current.attempt).toBe(original.attempt);
+    expect(current.inputDigest).not.toBe(original.inputDigest);
+    expect(current.draft).toMatchObject({ kind: "sound_effect", description: expect.stringContaining("Current direction.") });
+    expect((await advanceStudioMediaJob(world.db, ADDRESS, heldId, { ...runtime, transport })).kind).not.toBe("held");
+    expect(sent).toHaveLength(1);
+    expect(sent[0]).toMatchObject({ kind: "sound_effect", description: expect.stringContaining("Current direction.") });
   });
 });
 
