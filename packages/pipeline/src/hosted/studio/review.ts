@@ -52,7 +52,7 @@ import {
  type StudioSubject,
 } from "./contract.ts";
 import { studioArtifactFence } from "./artifact-store.ts";
-import { withStudioConsentClearance, writeStudioDecision, type StudioConsentFence } from "./audio/consent-fence.ts";
+import { issueInertStudioConsentClearance, withStudioConsentClearance, writeStudioDecision, type StudioConsentFence } from "./audio/consent-fence.ts";
 import { prepareStudioStudyRequest, studioStudyForRejection } from "./study-request.ts";
 import { assertActive, asJson, iso, nowOf, type StudioAddress, type StudioClockOptions, type StudioReader } from "./controller-core.ts";
 import { STUDIO_REVIEW_CHALLENGE_EPOCH_FORMAT, STUDIO_REVIEW_CHALLENGE_FORMAT, STUDIO_REVIEW_CONSUMED_FORMAT, STUDIO_REVIEW_HEAD_FORMAT, STUDIO_REVIEW_VERSION_STATE_FORMAT, isStudioState } from "./kind.ts";
@@ -737,11 +737,13 @@ export async function recordStudioDecision(db: StateDatabase, address: StudioAdd
    }
    studyWrite?.write(target);
   };
-  // A send-back accepts nothing, so it writes without a fence. An accepting decision writes only under the clearance its fence mints.
+  // A send-back accepts nothing and writes unfenced. An accepting decision writes under the clearance of the consent fence its caller supplies (an
+  // audio production's recording lineage). Without one, the medium this transaction read mints the inert clearance: a picture production needs no
+  // fence, and an audio production is refused.
   if (decisions.every((decision) => "decision" in decision && decision.decision === "reject")) applyWrites(tx);
+  else if (options.consent === undefined) writeStudioDecision(tx, address, issueInertStudioConsentClearance(tx, address, commission?.medium), () => applyWrites(tx));
   else {
    const consent = options.consent;
-   if (consent === undefined) throw new StateValueIntegrityError("an accepting decision needs the consent fence of the recording material it accepts");
    await withStudioConsentClearance(tx, address, iso(at), consent, async (clearance) => writeStudioDecision(tx, address, clearance, () => applyWrites(tx)));
   }
   return decisions;

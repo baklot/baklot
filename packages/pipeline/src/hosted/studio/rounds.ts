@@ -15,7 +15,7 @@ import { studioReviewMediaFor, studioViewingDigests, type StudioReviewMediaRead 
 import { HUMAN_CURRENCY_KEYS, loadStudioReviewState, prepareStudioDecision, readStudioReviewChallenge, recordStudioDecision, reviewTargetsOf, StudioDecisionRefused, studioCurrentVersion, studioEligibility, type PreparedStudioDecision, type StudioDecisionWritePreparation, type StudioReviewState, type StudioReviewVersionRecord, type StudioVectorItem } from "./review.ts";
 import { assertStageNotesCanAccept, loadStageBindingSource, noteStates, readStageCalls, readStageCallsHead, readStageNoteSends, readStageNotes, readStageNotesHead, readStageSourceFence, StudioStageCallRefused, type StageId, type StudioDecisionCall, type StudioNoteState, type StudioStageCallsHead, type StudioStageNotesHead, type StudioStageSourceFence } from "./stage-calls.ts";
 import { studioDecisionConsentError, studioDecisionReviewSource } from "./stage-calls.ts";
-import { assertStudioConsentFence, prepareStudioConsentFence, prepareStudioDecisionConsent, type StudioConsentFence } from "./audio/consent-fence.ts";
+import { assertStudioConsentFence, prepareStudioDecisionConsent, type StudioConsentFence } from "./audio/consent-fence.ts";
 import { STUDIO_DEPENDENCY_GRAPH } from "./dependency-graph.ts";
 import { loadStudioStageRegistry } from "./stage-registry.ts";
 import { studioVisibleStages } from "./scope.ts";
@@ -357,7 +357,7 @@ async function roundSnapshot(rt: StudioRuntime, address: StudioAddress, person: 
   const reviewSource = production.state.medium === "audio" && media.target && media.read
     ? await studioDecisionReviewSource(rt, address, media.target.stageId, media.target.version, media.read.record.id) : null;
   const consent: StudioConsentFence = production.state.medium === "audio"
-    ? await prepareStudioDecisionConsent(rt, address, { refs, reviewSource }) : await prepareStudioConsentFence(rt, address, { refs: [], digests: [] });
+    ? await prepareStudioDecisionConsent(rt, address, { refs, reviewSource }) : { medium: "picture" };
   const snapshot: RoundSnapshot = {
     access, eligible, notes, items, source: loaded.source, noteHead, callHead, stageId: round.stageId, media, consent,
     standing: { live, frozen: record === null ? null : rosterOf(record.version.eligibleReviewersByRole), current: roundCurrentOf(review, round), versionCurrent },
@@ -555,7 +555,7 @@ export async function recordStudioRoundCall(rt: StudioRuntime, address: StudioAd
   const decisions = await recordStudioDecision(guarded, address, { challengeId: input.challengeId, actor: input.person, response: input.response }, {
     verifier: options.verifier, live, ...(rt.clock === undefined ? {} : { clock: rt.clock }),
     ...(options.prepareWrites === undefined ? {} : { prepareWrites: options.prepareWrites }),
-    consent: snapshot.consent,
+    ...(snapshot.consent.medium === "audio" ? { consent: snapshot.consent } : {}),
   });
   return { decisionIds: decisions.map((decision) => decision.id) };
 }

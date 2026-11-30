@@ -103,6 +103,18 @@ export function writeStudioDecision(tx: StateTransaction, address: StudioAddress
   writes();
 }
 
+/**
+ * The clearance of an act that holds no recording material: a picture production's decision, or a decision that accepts none. It is minted inside
+ * the transaction from the medium that transaction read (a missing commission is a picture), so it costs no read. It refuses an audio production,
+ * which needs its recording fence. Like every clearance it is bound to this transaction and production, and writeStudioDecision spends it once.
+ */
+export function issueInertStudioConsentClearance(reader: Pick<StateTransaction, "get">, address: StudioAddress, medium: "picture" | "audio" | undefined): StudioConsentClearance {
+  if (medium === "audio") throw new StateConflict("an audio production's decision needs its recording consent fence");
+  const clearance: StudioConsentClearance = { [clearanceBrand]: true };
+  clearances.set(clearance, { reader, accountId: address.accountId, productionId: address.productionId });
+  return clearance;
+}
+
 /** A transaction's writes belong to one cleared act. The first write spends its clearance; subsequent writes are part of that same act. */
 export function studioConsentWriteTransaction(tx: StateTransaction, address: StudioAddress, clearance: StudioConsentClearance): StateTransaction {
   let started = false;
