@@ -32,13 +32,18 @@ export type StudioConsentFence =
   | { readonly medium: "picture" }
   | { readonly medium: "audio"; readonly snapshot: Extract<StudioAudioConsentSnapshot, { readonly medium: "audio" }>; readonly lineage: StudioAudioConsentScope };
 
+/** Fences this module prepared, so a clearance is never minted from a fence built by hand. */
+const preparedFences = new WeakMap<StudioConsentFence, { readonly accountId: string; readonly productionId: string }>();
+
 /**
  * Runs outside any transaction. A picture production gets an inert fence that reads nothing inside any transaction; an audio production captures
  * the consent snapshot over the lineage of the material the act touches.
  */
 export async function prepareStudioConsentFence(rt: { readonly db: StateDatabase }, address: StudioAddress, lineage: StudioAudioConsentScope): Promise<StudioConsentFence> {
   const snapshot = await captureStudioAudioConsent(rt.db, address, lineage);
-  return snapshot.medium === "audio" ? { medium: "audio", snapshot, lineage } : { medium: "picture" };
+  const fence: StudioConsentFence = snapshot.medium === "audio" ? { medium: "audio", snapshot, lineage } : { medium: "picture" };
+  preparedFences.set(fence, { accountId: address.accountId, productionId: address.productionId });
+  return fence;
 }
 
 /**
@@ -69,6 +74,8 @@ export async function withStudioConsentClearance<T>(
   reader: Pick<StateTransaction, "get">, address: StudioAddress, at: string, fence: StudioConsentFence,
   act: (clearance: StudioConsentClearance) => Promise<T>,
 ): Promise<T> {
+  const prepared = preparedFences.get(fence);
+  if (!prepared || prepared.accountId !== address.accountId || prepared.productionId !== address.productionId) throw new StateConflict("recording consent fence unavailable");
   await assertStudioConsentFence(reader, address, at, fence);
   const clearance: StudioConsentClearance = { [clearanceBrand]: true };
   clearances.set(clearance, { reader, accountId: address.accountId, productionId: address.productionId });
@@ -83,6 +90,58 @@ export function consumeStudioConsentClearance(clearance: StudioConsentClearance,
     throw new StateConflict("recording consent clearance unavailable");
   }
   clearances.delete(clearance);
+}
+
+/** One wire request's clearance. Only issueStudioConsentWireClearance mints it, in the transaction that consumes the dispatch permit. */
+const wireClearanceBrand: unique symbol = Symbol("studio-consent-wire-clearance");
+export type StudioConsentWireClearance = { readonly [wireClearanceBrand]: true };
+interface StudioConsentWireBinding {
+  readonly accountId: string;
+  readonly productionId: string;
+  readonly operationId: string;
+  readonly nonce: string;
+  readonly transportDigest: string;
+}
+const wireClearances = new WeakMap<StudioConsentWireClearance, StudioConsentWireBinding>();
+
+/**
+ * Mints the wire clearance inside the transaction that consumes the dispatch permit, after the consent fence has been asserted in it. The
+ * clearance is valid only if that transaction commits; the caller revokes it when the transaction fails.
+ */
+export async function issueStudioConsentWireClearance(
+  tx: StateTransaction, address: StudioAddress, at: string, fence: StudioConsentFence,
+  binding: { readonly operationId: string; readonly nonce: string; readonly transportDigest: string },
+): Promise<StudioConsentWireClearance> {
+  return withStudioConsentClearance(tx, address, at, fence, async (clearance) => {
+    consumeStudioConsentClearance(clearance, tx, address);
+    const wire: StudioConsentWireClearance = { [wireClearanceBrand]: true };
+    wireClearances.set(wire, { accountId: address.accountId, productionId: address.productionId, ...binding });
+    return wire;
+  });
+}
+
+/** What a raw send is given: its clearance and the exact operation the clearance was minted for. */
+export interface StudioConsentWireGrant {
+  readonly clearance: StudioConsentWireClearance;
+  readonly address: StudioAddress;
+  readonly operationId: string;
+  readonly nonce: string;
+  readonly transportDigest: string;
+}
+
+/** A raw send consumes its grant once. A spent, revoked or foreign clearance throws before any wire effect. */
+export function consumeStudioConsentWireGrant(grant: StudioConsentWireGrant): void {
+  const binding = wireClearances.get(grant.clearance);
+  if (!binding || binding.accountId !== grant.address.accountId || binding.productionId !== grant.address.productionId
+    || binding.operationId !== grant.operationId || binding.nonce !== grant.nonce || binding.transportDigest !== grant.transportDigest) {
+    throw new StateConflict("recording consent wire clearance unavailable");
+  }
+  wireClearances.delete(grant.clearance);
+}
+
+/** Drops a clearance that no send will consume: its transaction failed, or the send never reached the wire. */
+export function revokeStudioConsentWireClearance(clearance: StudioConsentWireClearance): void {
+  wireClearances.delete(clearance);
 }
 
 /** An advisory read in its own transaction, for a choice that must not wait for the commit. The commit still runs the fence. */

@@ -46,7 +46,7 @@ async function world() {
   const cut = studioAudioFirstCut([{ recordingId: AUDIO_ID, order: 1, file: take, frames: 60 }], new Map(), 30);
   if (!cut) throw new Error("missing cut");
   for (const [artifactId, content] of [["timeline", cut.timeline], ["sound-edit", cut.soundEdit]] as const) {
-    await writeStudioArtifact(w.db, { ...w.address, artifactId, type: artifactId, baseRevision: null,
+    await writeStudioArtifact(w.db, { lineage: { from: "human_input" }, ...w.address, artifactId, type: artifactId, baseRevision: null,
       content: content as unknown as Json, author: w.person, origin: "human_edit", summary: "Audio cut" }, { clock: AUDIO_CLOCK });
   }
   await rederiveStudioEditDecision(w.db, w.address, { clock: AUDIO_CLOCK });
@@ -54,11 +54,11 @@ async function world() {
   if (!edit) throw new Error("missing edit");
   const editRef = { artifactId: "edit-decision", revision: edit.revision.revision, digest: edit.revision.digest };
   for (const artifactId of ["mix", "titles"] as const) {
-    await writeStudioArtifact(w.db, { ...w.address, artifactId, type: artifactId, baseRevision: null,
+    await writeStudioArtifact(w.db, { lineage: { from: "human_input" }, ...w.address, artifactId, type: artifactId, baseRevision: null,
       content: committedFixture(artifactId), author: w.person, origin: "human_edit", summary: artifactId, inputs: [editRef] }, { clock: AUDIO_CLOCK });
   }
   const media = await w.store.put({ ...w.address, unitId: "mix", operation: "decision-program" }, Buffer.from("audio decision program"), "audio/wav");
-  await writeStudioArtifact(w.db, { ...w.address, artifactId: "program-mix", type: "program-mix", baseRevision: null,
+  await writeStudioArtifact(w.db, { lineage: { from: "sources", refs: [editRef] }, ...w.address, artifactId: "program-mix", type: "program-mix", baseRevision: null,
     content: null, digest: media.digest, author: { kind: "system", component: "test" },
     origin: "transform", summary: "Final program", inputs: [editRef], inputDigest: editRef.digest }, { clock: AUDIO_CLOCK });
   const savedHead = await readStudioHead(w.db, w.address);
@@ -124,7 +124,7 @@ test("an unrelated artifact revision during acceptance is view_changed, not a co
     const before = await readStudioArtifact(w.db, { ...w.address, artifactId: "constraints" });
     if (!before) throw new Error("missing constraints");
     const race = beforeCall(w.rt, async () => {
-      await writeStudioArtifact(w.db, { ...w.address, artifactId: "constraints", type: "constraints", baseRevision: before.revision.revision,
+      await writeStudioArtifact(w.db, { lineage: { from: "human_input" }, ...w.address, artifactId: "constraints", type: "constraints", baseRevision: before.revision.revision,
         content: before.content, author: w.person, origin: "human_edit", summary: "Changed unrelated revision" }, { clock: AUDIO_CLOCK });
     });
     await expect(recordStageCall(race.rt, w.address, { person: w.person, call: "accept", clientViewDigest: view.viewDigest, view })).rejects.toMatchObject({ code: "view_changed" });
@@ -169,7 +169,7 @@ test("the editorial driver cannot record a call when consent is withdrawn at com
       const content = value as unknown as Json;
       const ref = await publishJsonValue(w.db, studioProductionScope(w.address.accountId, w.address.productionId), "studio-document", content);
       docs.push({ artifactId, base: { revision: previous.revision.revision, digest: previous.revision.digest }, content: ref });
-      await writeStudioArtifact(w.db, { ...w.address, artifactId, type: artifactId, baseRevision: previous.revision.revision,
+      await writeStudioArtifact(w.db, { lineage: { from: "no_recording_content" }, ...w.address, artifactId, type: artifactId, baseRevision: previous.revision.revision,
         content, author: w.person, origin: "agent_proposal", proposalId: candidateId, summary: "Accepted audio cut" }, { clock: AUDIO_CLOCK });
     }
     await rederiveStudioEditDecision(w.db, w.address, { clock: AUDIO_CLOCK });
@@ -218,7 +218,7 @@ for (const stage of ["cut", "sound-edit"] as const) {
       await ensureStudioTitle(w.db, w.address, "A recorded conversation");
       const brief = await readStudioArtifact(w.db, { ...w.address, artifactId: "brief" });
       if (!brief?.content || typeof brief.content !== "object" || Array.isArray(brief.content)) throw new Error("missing brief");
-      await writeStudioArtifact(w.db, { ...w.address, artifactId: "brief", type: "brief", baseRevision: brief.revision.revision,
+      await writeStudioArtifact(w.db, { lineage: { from: "human_input" }, ...w.address, artifactId: "brief", type: "brief", baseRevision: brief.revision.revision,
         content: { ...brief.content, form: "podcast", story: "factual essay", container: "episode" }, author: w.person,
         origin: "human_edit", summary: "Sound-only brief" }, { clock: AUDIO_CLOCK });
       const at = new Date(AUDIO_CLOCK()).toISOString();

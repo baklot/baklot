@@ -334,56 +334,51 @@ export interface StudioPreparedArtifactRevision {
   readonly previousIndex: StudioArtifactIndex | null;
 }
 
-// The publication boundary accepts only the exact revision checked in its own transaction.
-const lineageEvidence = new WeakMap<StudioPreparedArtifactRevision, { readonly tx: StateTransaction; readonly digest: string }>();
+// The lowest writer accepts a revision only when this check sealed it in the transaction that writes it.
+const lineageEvidence = new WeakMap<StudioPreparedArtifactRevision, StateTransaction>();
+
+/** A recording or a transcript: a ref the consent walk reads through `inputs`, so a revision that names one must declare it. */
+const RECORDED_ARTIFACT = /^(recording|transcript)\//;
 
 /**
- * Validate the producer's declaration and the content-visible recording sources before publication. A shared revision
- * has no production address; its source references are still checked and its caller must explicitly state its lineage.
+ * The lowest writer's lineage check (ruling A). Every revision passes here in the transaction that writes it, after its reads and before any write.
+ * `visible` is what the content names: its recording and transcript refs, and for a timeline the takes its passages play. A revision that names such
+ * a ref, or records one as an input, declares its sources and includes each of them. Any other revision states why it has none (`no_recording_content`,
+ * `human_input`, `seed`), so a generated scratch clip or a transform that reads no take needs no source refs. A shared revision has no production
+ * address, so its layer path is checked instead. Bare digests are not refs and are not checked here.
  */
-export async function sealStudioArtifactRevision(tx: StateTransaction, item: StudioPreparedArtifactRevision,
-  content: Json | null, address: { readonly accountId: string; readonly productionId: string } | null): Promise<StudioPreparedArtifactRevision> {
+export async function sealStudioArtifactRevision(tx: StateTransaction, item: StudioPreparedArtifactRevision, visible: readonly ArtifactRef[],
+  address: { readonly accountId: string; readonly productionId: string } | null): Promise<StudioPreparedArtifactRevision> {
   const { record, lineage } = item;
-  const classification = STUDIO_RECORDING_LINEAGE[record.type];
-  if (!classification || !lineage || typeof lineage !== "object") refuse("artifact lineage declaration is required");
-  if (content !== null && studioDigest(content) !== record.digest) refuse("artifact lineage content does not match the revision");
+  const id = record.artifactId;
+  const classification = Object.hasOwn(STUDIO_RECORDING_LINEAGE, record.type) ? STUDIO_RECORDING_LINEAGE[record.type] : undefined;
+  if (classification === undefined || typeof lineage !== "object" || lineage === null) refuse(`${id}: artifact lineage declaration is required`);
   if (address !== null) {
-    if (item.pointerPath !== studioArtifactPointerPath(address.accountId, address.productionId, record.artifactId)
-      || item.revisionPath !== studioArtifactRevisionPath(address.accountId, address.productionId, record.artifactId, record.revision)
-      || item.indexPath !== studioArtifactIndexPath(address.accountId, address.productionId, record.type)) refuse("artifact lineage belongs to another production");
-  } else if (!item.pointerPath.includes("/studioArtifacts/")) refuse("shared lineage belongs to a shared revision");
-  const medium = address === null ? "shared" : await productionMedium(tx, address);
-  const visible = medium === "audio" && address !== null
-    ? await studioVisibleTakeLineage(tx, address, record.type, content === null ? { digest: record.digest } : content)
-    : content === null ? [] : studioRecordingRefsIn(content);
+    if (item.pointerPath !== studioArtifactPointerPath(address.accountId, address.productionId, id)
+      || item.revisionPath !== studioArtifactRevisionPath(address.accountId, address.productionId, id, record.revision)
+      || item.indexPath !== studioArtifactIndexPath(address.accountId, address.productionId, record.type)) refuse(`${id}: artifact lineage belongs to another production`);
+  } else if (!item.pointerPath.includes("/studioArtifacts/")) refuse(`${id}: shared lineage belongs to a shared revision`);
+  // Every recording or transcript the content names, and every one the revision records as an input: the consent walk reads these.
+  const named = [...visible, ...(record.inputs ?? []).filter((ref) => RECORDED_ARTIFACT.test(ref.artifactId))];
   if (lineage.from === "sources") {
-    if (!Array.isArray(lineage.refs) || lineage.refs.length === 0 || lineage.refs.some((ref) => !artifactRefSchema.safeParse(ref).success)) {
-      refuse("artifact lineage needs its source revisions");
-    }
-    for (const ref of [...lineage.refs, ...visible]) {
-      if (!record.inputs?.some((input) => input.artifactId === ref.artifactId && input.revision === ref.revision && input.digest === ref.digest)
-        || !lineage.refs.some((input) => input.artifactId === ref.artifactId && input.revision === ref.revision && input.digest === ref.digest)) {
-        refuse("artifact lineage omits a content-visible source");
+    if (lineage.refs.length === 0 || !lineage.refs.every((ref) => artifactRefSchema.safeParse(ref).success)) refuse(`${id}: artifact lineage needs its source revisions`);
+    for (const ref of named) {
+      if (!lineage.refs.some((source) => source.artifactId === ref.artifactId && source.revision === ref.revision && source.digest === ref.digest)) {
+        refuse(`${id}: artifact lineage omits a content-visible source`);
       }
     }
   } else {
-    if (!["human_input", "seed", "no_recording_content", "recording_intake"].includes(lineage.from)) refuse("invalid artifact lineage declaration");
-    if (visible.length > 0) refuse("artifact lineage omits a content-visible source");
-    if (lineage.from === "human_input" && record.origin !== "human_edit") refuse("human input lineage requires a human edit");
-    if (medium !== "picture" && record.origin !== "human_edit") refuse("a derived artifact needs its source revisions");
+    if (!STUDIO_SOURCELESS_LINEAGE.includes(lineage.from)) refuse(`${id}: invalid artifact lineage declaration`);
+    if (named.length > 0) refuse(`${id}: artifact lineage omits a content-visible source`);
+    // A shared change request that replaces a base names that base as its source, so a sourceless declaration on a later revision is refused.
+    if (address === null && record.origin === "change_request" && record.parentRevision !== null) refuse(`${id}: a shared change request names the revision it changes`);
   }
   if (classification.from === "recording") {
-    if (lineage.from !== "recording_intake" || address === null || medium !== "audio") refuse("a recording needs its consent uses");
-    const match = /^recording\/([A-Za-z0-9][A-Za-z0-9._-]*)\/([1-9][0-9]*)$/.exec(record.artifactId);
-    if (!match || record.revision !== 1) refuse("a recording needs its consent uses");
-    const records = await ledgerRights(tx, address);
-    const prefix = `consent-${match[1]}-${match[2]}-`;
-    const uses = records.filter((use) => use.useId.startsWith(prefix) && use.useId.length > prefix.length
-      && use.kind === "consent" && use.cites !== null && use.scope === "cue" && use.scopeId === match[1]);
-    if (uses.length === 0 || uses.some((use) => !studioRightsCover(records, { kind: "consent", subject: use.subject, at: record.createdAt,
-      cites: use.cites, terms: use.terms, scope: "cue", scopeId: match[1] }).covered)) refuse("a recording needs its consent uses");
-  } else if (lineage.from === "recording_intake") refuse("recording intake lineage belongs only to a recording");
-  lineageEvidence.set(item, { tx, digest: studioDigest(item) });
+    if (lineage.from !== "recording_intake" || address === null || record.revision !== 1 || await productionMedium(tx, address) !== "audio") {
+      refuse(`${id}: a recording is written only as an audio intake`);
+    }
+  } else if (lineage.from === "recording_intake") refuse(`${id}: recording intake lineage belongs only to a recording`);
+  lineageEvidence.set(item, tx);
   return item;
 }
 
@@ -500,8 +495,7 @@ export function writePreparedStudioArtifactRevisions(tx: StateTransaction, revis
   const indexes = new Map<string, { previous: StudioArtifactIndex | null; next: StudioArtifactIndex }>();
   const paths = new Set<string>();
   for (const item of revisions) {
-    const evidence = lineageEvidence.get(item);
-    if (!evidence || evidence.tx !== tx || evidence.digest !== studioDigest(item)) throw new StateValueIntegrityError("artifact lineage was not verified in this transaction");
+    if (lineageEvidence.get(item) !== tx) throw new StateValueIntegrityError("artifact lineage was not verified in this transaction");
     if (paths.has(item.pointerPath) || paths.has(item.revisionPath)) throw new StateValueIntegrityError("duplicate artifact write");
     paths.add(item.pointerPath);
     paths.add(item.revisionPath);

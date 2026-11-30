@@ -57,7 +57,7 @@ test("an unrelated plan write reads as a moved binding and not as held consent, 
   try {
     const fence = await prepareStudioConsentFence(w.rt, w.address, lineage);
     // Captions are made from transcripts: writing them while a copy is being made must not fail the copy.
-    await writeStudioArtifact(w.db, {
+    await writeStudioArtifact(w.db, { lineage: { from: "human_input" },
       ...w.address, artifactId: "captions", type: "captions", baseRevision: null, author: w.person, origin: "human_edit", summary: "Captions",
       content: { schemaVersion: 1, timingSource: "narration_cues", cues: [{ cueId: "c1", text: "Hello", fromFrame: 0, toFrame: 30 }] },
     }, { clock: AUDIO_CLOCK });

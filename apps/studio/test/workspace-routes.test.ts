@@ -221,7 +221,7 @@ test("workspace pages return metadata, not recording-derived documents or extern
     const recording = { artifactId: added.artifactId, revision: added.revision, digest: `sha256:${w.input.hex}` };
     const secret = "Private transcript and recording-derived heading";
     const transcript = { schemaVersion: 1 as const, recordingId: "interview", recording, words: [{ text: secret, startMs: 0, endMs: 20 }], text: secret };
-    const written = await writeStudioArtifact(w.db, {
+    const written = await writeStudioArtifact(w.db, { lineage: { from: "sources", refs: [recording] },
       ...w.address, artifactId: "transcript/interview/1", type: "transcript", baseRevision: null, content: transcript,
       author: { kind: "system", component: "studio.transcribe" }, origin: "transform", summary: secret,
       inputs: [recording], inputDigest: recording.digest,
@@ -232,7 +232,7 @@ test("workspace pages return metadata, not recording-derived documents or extern
       if (!scene || typeof scene !== "object" || Array.isArray(scene)) throw new Error("scene missing");
       return { ...scene, heading: secret };
     }) };
-    await writeStudioArtifact(w.db, {
+    await writeStudioArtifact(w.db, { lineage: { from: "human_input" },
       ...w.address, artifactId: "script", type: "script", baseRevision: script.pointer.revision, content,
       author: w.person, origin: "human_edit", summary: secret,
       inputs: [{ artifactId: written.artifactId, revision: written.revision, digest: written.digest }], inputDigest: written.digest,

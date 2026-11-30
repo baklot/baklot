@@ -53,7 +53,7 @@ export async function inheritedRecordingRough(w: AudioFixture & { readonly store
  const timeline = "{\"fixture\":\"listening rough\"}";
  const media = await w.store.put({ ...w.address, unitId: "intent", operation: "nested-plan-rough" }, Buffer.from(timeline), "audio/mp4");
  const rough = { artifactId: "animatic", revision: 1, digest: media.digest };
- await writeStudioArtifact(w.db, {
+ await writeStudioArtifact(w.db, { lineage: { from: "sources", refs: [plan] },
   ...w.address, artifactId: rough.artifactId, type: "animatic", baseRevision: null, content: null,
   digest: rough.digest, author: w.person, origin: "human_edit", summary: "Listening rough from inherited cast", inputs: [plan],
  }, { clock: AUDIO_CLOCK });

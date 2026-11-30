@@ -224,7 +224,7 @@ async function replanWorld(): Promise<{ db: MemoryStateDatabase; gate: Action; t
   const script = (await loadStudioArtifacts(db, ADDRESS)).find((artifact) => artifact.artifactId === "script")!;
   const content = script.content as Record<string, Json>;
   const lines = content["lines"] as { id: string; beatId: string; text: string }[];
-  await writeStudioArtifact(db, {
+  await writeStudioArtifact(db, { lineage: { from: "human_input" },
     accountId: ACCOUNT, productionId: PRODUCTION, artifactId: "script", type: "script", baseRevision: script.revision,
     content: { ...content, lines: [{ ...lines[0]!, text: `${lines[0]!.text} A line the plan moves on.` }, ...lines.slice(1)] },
     author: PERSON, origin: "human_edit", summary: "Move the plan on",

@@ -309,7 +309,7 @@ describe("a Try again names the inputs it would run under, and is never answered
   /** A replan that moves SH03's inputs and its new intent, approved: the contract is edited, the plan recompiled and applied, and the intent passes and locks again. */
   async function replanSH03(world: Awaited<ReturnType<typeof stillsHeldWorld>>["world"]): Promise<void> {
     const contract = (await loadStudioBindingState(world.db, ADDRESS, world.release)).artifacts.get("shot-contract/SH03")!;
-    await writeStudioArtifact(world.db, {
+    await writeStudioArtifact(world.db, { lineage: { from: "human_input" },
       ...ADDRESS, artifactId: "shot-contract/SH03", type: "shot-contract", baseRevision: contract.revision,
       content: { ...(contract.content as Record<string, Json>), prompt: "A replanned prompt." }, author: OWNER, origin: "human_edit", summary: "Replan SH03",
     }, { clock });

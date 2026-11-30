@@ -528,7 +528,7 @@ describe("studio media route", () => {
         }));
         const ref = studioMediaRef({ productionId: audio.address.productionId, stageId: "brief", artifactId: added.artifactId, revision: added.revision, digest: file.revision.digest, kind: "audio" });
         w.show("brief", [ref], audio.address.productionId);
-        await writeStudioArtifact(w.db, { ...audio.address, artifactId: "recording-plan", type: "recording-plan", baseRevision: plan.pointer.revision,
+        await writeStudioArtifact(w.db, { lineage: { from: "human_input" }, ...audio.address, artifactId: "recording-plan", type: "recording-plan", baseRevision: plan.pointer.revision,
           content: { schemaVersion: 1, recordings: [{ id: "interview", order: 1, segmentId: STUDIO_STARTER.sceneId, where: "Studio", speakerIds: ["guest-a"], lineIds: [STUDIO_STARTER.beatId], targetSeconds: 30 }] },
           author: audio.person, origin: "human_edit", summary: "Removed a speaker from the plan." }, { clock: () => AUDIO_NOW });
         expect((await readStudioArtifact(w.db, { ...audio.address, artifactId: "recording-set" }))?.pointer).toEqual(set.pointer);
@@ -611,18 +611,18 @@ describe("studio media route", () => {
         const add = async (n: number, grantId: string, expires?: string) => {
           const stored = await audio.store.put({ ...audio.address, unitId: "audio", operation: `take-${n}` }, Buffer.from(`recording take ${n}`), "audio/wav");
           const ref = { artifactId: `recording/interview/${n}`, revision: 1, digest: stored.digest };
-          await writeStudioArtifact(w.db, { ...audio.address, ...ref, type: "recording", baseRevision: null, content: null, author: audio.person, origin: "human_edit", summary: "A recording.", inputs: [] }, { clock: () => AUDIO_NOW });
+          await writeStudioArtifact(w.db, { lineage: { from: "recording_intake" }, ...audio.address, ...ref, type: "recording", baseRevision: null, content: null, author: audio.person, origin: "human_edit", summary: "A recording.", inputs: [] }, { clock: () => AUDIO_NOW });
           await recordStudioRights(w.db, audio.address.accountId, { kind: "production", productionId: audio.address.productionId }, {
             ...grant, useId: `consent-interview-${n}-guest-a`, scope: "cue", scopeId: "interview", cites: grantId,
             terms: { ...grant.terms, ...(expires ? { expires } : {}) },
           });
           const set = await readStudioArtifact(w.db, { ...audio.address, artifactId: "recording-set" });
-          await writeStudioArtifact(w.db, { ...audio.address, artifactId: "recording-set", type: "recording-set", baseRevision: set?.pointer.revision ?? null,
+          await writeStudioArtifact(w.db, { lineage: { from: "sources", refs: [ref] }, ...audio.address, artifactId: "recording-set", type: "recording-set", baseRevision: set?.pointer.revision ?? null,
             content: { schemaVersion: 1, items: [{ recordingId: "interview", file: ref }] }, author: audio.person, origin: "human_edit", summary: n === 1 ? "Private words from the old take." : "Recording set.", inputs: [ref] }, { clock: () => AUDIO_NOW });
           return ref;
         };
         const old = await add(1, oldGrant.useId, "2026-11-17");
-        await writeStudioArtifact(w.db, {
+        await writeStudioArtifact(w.db, { lineage: { from: "sources", refs: [old] },
           ...audio.address, artifactId: "transcript/interview/1", type: "transcript", baseRevision: null,
           content: { schemaVersion: 1, recordingId: "interview", recording: old, words: [{ text: "Old private words", startMs: 0, endMs: 20 }], text: "Old private words" },
           author: { kind: "system", component: "studio.transcribe" }, origin: "transform", summary: "Transcribed.", inputs: [old], inputDigest: old.digest,
@@ -630,10 +630,10 @@ describe("studio media route", () => {
         await add(2, grant.useId);
         const rt: StudioReviewRuntime = { ...audio.rt, clock: () => AUDIO_NOW + 2 * 86_400_000, media: audio.media };
         const oldRough = await audio.store.put({ ...audio.address, unitId: "intent", operation: "older-rough" }, Buffer.from("old rough with a recording"), "audio/mp4");
-        await writeStudioArtifact(w.db, { ...audio.address, artifactId: "animatic", type: "animatic", baseRevision: null, content: null, digest: oldRough.digest,
+        await writeStudioArtifact(w.db, { lineage: { from: "sources", refs: [old] }, ...audio.address, artifactId: "animatic", type: "animatic", baseRevision: null, content: null, digest: oldRough.digest,
           author: audio.person, origin: "human_edit", summary: "Older rough.", inputs: [old] }, { clock: () => AUDIO_NOW });
         const rough = await audio.store.put({ ...audio.address, unitId: "intent", operation: "synthetic-rough" }, Buffer.from("synthetic listening review"), "audio/mp4");
-        await writeStudioArtifact(w.db, { ...audio.address, artifactId: "animatic", type: "animatic", baseRevision: 1, content: null, digest: rough.digest,
+        await writeStudioArtifact(w.db, { lineage: { from: "human_input" }, ...audio.address, artifactId: "animatic", type: "animatic", baseRevision: 1, content: null, digest: rough.digest,
           author: audio.person, origin: "human_edit", summary: "Synthetic rough.", inputs: [] }, { clock: () => AUDIO_NOW });
         const roughSource: StudioReviewSource = {
           schemaVersion: 1, productionId: audio.address.productionId, stageId: "screening", version: 2, label: "Version 2", title: "The listening rough", rate: 25, frames: 50,

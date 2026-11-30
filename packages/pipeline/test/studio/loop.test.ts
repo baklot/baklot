@@ -126,7 +126,7 @@ async function reviseScript(db: StateDatabase, note: string): Promise<void> {
   const content = script.content as Record<string, Json>;
   const lines = content.lines as { id: string; beatId: string; text: string }[];
   const edited = { ...content, lines: [{ ...lines[0]!, text: `${lines[0]!.text} ${note}` }, ...lines.slice(1)] };
-  await writeStudioArtifact(db, { accountId: ACCOUNT, productionId: PRODUCTION, artifactId: "script", type: "script", baseRevision: script.revision, content: edited, author: PERSON, origin: "human_edit", summary: note }, { clock });
+  await writeStudioArtifact(db, { lineage: { from: "human_input" }, accountId: ACCOUNT, productionId: PRODUCTION, artifactId: "script", type: "script", baseRevision: script.revision, content: edited, author: PERSON, origin: "human_edit", summary: note }, { clock });
 }
 
 /** The series bible with one description changed: the same bible, a different revision. */
@@ -337,7 +337,7 @@ describe("advanceStudio's scope", () => {
         tx.create(hostedArtifactPath(ACCOUNT, digest), { digest, mediaType: "video/mp4", bytes: 10, verifiedAtMs: now });
         tx.create(hostedArtifactProductionGrantPath(ACCOUNT, digest, PRODUCTION), { digest, productionId: PRODUCTION });
       });
-      await writeStudioArtifact(db, {
+      await writeStudioArtifact(db, { lineage: { from: "no_recording_content" },
         ...ADDRESS, artifactId: "animatic", type: "animatic", baseRevision: null, content: null,
         digest, author: { kind: "system", component: "studio.compose" }, origin: "transform",
         inputs: [], inputDigest: current ? inputs.digest : studioDigest("outdated inputs"), summary: "Animatic fixture"
@@ -886,7 +886,7 @@ describe("reviewed free intent bindings", () => {
       tx.create(hostedArtifactPath(ACCOUNT, stillDigest), { digest: stillDigest, mediaType: "image/png", bytes: 10, verifiedAtMs: now });
       tx.create(hostedArtifactProductionGrantPath(ACCOUNT, stillDigest, PRODUCTION), { digest: stillDigest, productionId: PRODUCTION });
     });
-    await writeStudioArtifact(db, {
+    await writeStudioArtifact(db, { lineage: { from: "no_recording_content" },
       ...ADDRESS, artifactId: "shot-still/independent/1", type: "shot-still", baseRevision: null, content: null,
       digest: stillDigest, author: { kind: "system", component: "test" }, origin: "transform",
       inputs: [], inputDigest: studioDigest("unrelated still input"), summary: "Independent still",

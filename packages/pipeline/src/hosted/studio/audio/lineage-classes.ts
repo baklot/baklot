@@ -1,20 +1,20 @@
 import type { ArtifactRef, ArtifactType } from "../../../../../core/src/studio/common.ts";
 
 /**
- * A classification is based on what a revision can contain, not the dependency graph. Free text can contain transcript
- * words and opaque media can contain a recording even when no declared graph edge leads to either one. Those types need
- * their producer's declaration. Recording sets and transcripts name their recording sources in the content itself.
+ * What a revision of a type can hold, decided from its content and never from the dependency graph. A type whose content names a recording or a
+ * transcript by ref gets those refs from the store (`content`). `recording` is the raw intake of a take. Every other type can hold transcript words,
+ * takes or media that no graph edge names, so its writer states its lineage (`producer`).
  */
 export type StudioLineageSource =
-  | { readonly from: "producer" }
   | { readonly from: "content" }
+  | { readonly from: "producer" }
   | { readonly from: "recording" };
 
-const producer = { from: "producer" } as const;
 const content = { from: "content" } as const;
+const producer = { from: "producer" } as const;
 const recording = { from: "recording" } as const;
 
-/** A new artifact type must be reviewed here before it can compile. */
+/** A new artifact type must be classified here before it compiles: the Record is exhaustive over `ArtifactType`. */
 export const STUDIO_RECORDING_LINEAGE: Readonly<Record<ArtifactType, StudioLineageSource>> = {
   brief: producer,
   audience: producer,
@@ -67,8 +67,8 @@ export const STUDIO_RECORDING_LINEAGE: Readonly<Record<ArtifactType, StudioLinea
   "program-mix": producer,
   "finished-cut": producer,
   master: producer,
-  timeline: producer,
-  "sound-edit": producer,
+  timeline: content,
+  "sound-edit": content,
   "edit-decision": producer,
   "picture-treatment": producer,
   mix: producer,
@@ -82,7 +82,13 @@ export const STUDIO_RECORDING_LINEAGE: Readonly<Record<ArtifactType, StudioLinea
   ident: producer,
 };
 
-/** The source assertion a revision's producer makes; it is required even when there is no recording content. */
+/**
+ * The lineage a writer declares for a revision. `sources` names the revisions it was made from; every other form states why it has none. The store
+ * refuses a declaration that omits a recording or transcript ref the content or the recorded inputs name, and refuses an omitted declaration outright.
+ */
 export type StudioArtifactLineage =
   | { readonly from: "sources"; readonly refs: readonly ArtifactRef[] }
   | { readonly from: "human_input" | "seed" | "no_recording_content" | "recording_intake" };
+
+/** The declarations that name no source revisions. `recording_intake` is accepted only for a take. */
+export const STUDIO_SOURCELESS_LINEAGE: readonly StudioArtifactLineage["from"][] = ["human_input", "seed", "no_recording_content", "recording_intake"];

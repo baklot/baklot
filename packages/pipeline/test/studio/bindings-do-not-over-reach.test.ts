@@ -98,14 +98,14 @@ async function writeF1Documents(store: StateDatabase): Promise<void> {
   for (const doc of f1Documents()) {
     await writeStudioArtifact(
       store,
-      { accountId: ACCOUNT, productionId: PRODUCTION, artifactId: doc.artifactId, type: doc.type, baseRevision: null, content: doc.content, author: PERSON, origin: "human_edit", summary: `F1 ${doc.artifactId}` },
+      { lineage: { from: "human_input" }, accountId: ACCOUNT, productionId: PRODUCTION, artifactId: doc.artifactId, type: doc.type, baseRevision: null, content: doc.content, author: PERSON, origin: "human_edit", summary: `F1 ${doc.artifactId}` },
       { clock },
     );
   }
   const series = f1Artifacts().find((artifact) => artifact.type === "series-state");
   await writeStudioArtifact(
     store,
-    { accountId: ACCOUNT, productionId: PRODUCTION, artifactId: "series-state", type: "series-state", baseRevision: null, content: series!.content, author: PERSON, origin: "human_edit", summary: "F1 series state" },
+    { lineage: { from: "human_input" }, accountId: ACCOUNT, productionId: PRODUCTION, artifactId: "series-state", type: "series-state", baseRevision: null, content: series!.content, author: PERSON, origin: "human_edit", summary: "F1 series state" },
     { clock },
   );
 }
@@ -211,7 +211,7 @@ describe("Phase C2 done-when: bindings do not over-reach (F1, release R1)", () =
       await grantMedia(digest);
       await writeStudioArtifact(
         db,
-        {
+        { lineage: { from: "no_recording_content" },
           accountId: ACCOUNT,
           productionId: PRODUCTION,
           artifactId,
@@ -234,7 +234,7 @@ describe("Phase C2 done-when: bindings do not over-reach (F1, release R1)", () =
     await grantMedia(boardDigest);
     await writeStudioArtifact(
       db,
-      {
+      { lineage: { from: "sources", refs: await refsOf(SHOTS.map((shot) => `board-study/${shot}`)) },
         accountId: ACCOUNT,
         productionId: PRODUCTION,
         artifactId: "board",
@@ -255,7 +255,7 @@ describe("Phase C2 done-when: bindings do not over-reach (F1, release R1)", () =
     await grantMedia(animaticDigest);
     await writeStudioArtifact(
       db,
-      {
+      { lineage: { from: "sources", refs: await refsOf(["production-plan", "voice-direction"]) },
         accountId: ACCOUNT,
         productionId: PRODUCTION,
         artifactId: "animatic",

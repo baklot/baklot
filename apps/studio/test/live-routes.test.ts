@@ -925,7 +925,7 @@ test("live polls and streams send only change metadata after recording consent i
     const recording = { artifactId: added.artifactId, revision: added.revision, digest: `sha256:${w.input.hex}` };
     const secret = "Recording-derived transcript words, not a live event";
     const transcript = { schemaVersion: 1 as const, recordingId: "interview", recording, words: [{ text: secret, startMs: 0, endMs: 20 }], text: secret };
-    const first = await writeStudioArtifact(live, {
+    const first = await writeStudioArtifact(live, { lineage: { from: "sources", refs: [recording] },
       ...w.address, artifactId: "transcript/interview/1", type: "transcript", baseRevision: null, content: transcript,
       author: { kind: "system", component: "studio.transcribe" }, origin: "transform", summary: secret,
       inputs: [recording], inputDigest: recording.digest,
@@ -945,7 +945,7 @@ test("live polls and streams send only change metadata after recording consent i
         const ready = await stream.waitFor((frame) => frame.event === "ready");
         expect(Object.keys(ready.data)).toEqual(["seq"]);
         await w.withdraw();
-        await writeStudioArtifact(live, {
+        await writeStudioArtifact(live, { lineage: { from: "sources", refs: [recording] },
           ...w.address, artifactId: "transcript/interview/1", type: "transcript", baseRevision: first.revision, content: transcript,
           author: { kind: "system", component: "studio.transcribe" }, origin: "transform", summary: secret,
           inputs: [recording], inputDigest: recording.digest,
