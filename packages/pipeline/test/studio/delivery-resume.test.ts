@@ -9,7 +9,7 @@ import { studioDigest, type StudioRuntime } from "../../src/hosted/studio/contra
 import { readStudioProductionView } from "../../src/hosted/studio/controller.ts";
 import { studioMastersStart } from "../../src/hosted/studio/delivery/masters.ts";
 import { resumeStudioDeliveryWork } from "../../src/hosted/studio/delivery/resume.ts";
-import { advanceStudioDeliveryWork, readLatestStudioDeliveryWork } from "../../src/hosted/studio/delivery/work.ts";
+import { advanceStudioDeliveryWork, readLatestStudioDeliveryWork, runStudioDeliveryWork, StudioDeliveryFailure } from "../../src/hosted/studio/delivery/work.ts";
 import { studioArtifactInputDigest } from "../../src/hosted/studio/graph.ts";
 import { pauseStudioProduction } from "../../src/hosted/studio/production-archive.ts";
 import { readStudioResumeView, resumeStudioProduction } from "../../src/hosted/studio/production-resume.ts";
@@ -18,6 +18,10 @@ import { nudgeStudioWork, type StudioWorkRuntime } from "../../src/hosted/studio
 import { withSimulatedHoldWriterCutover } from "./fixtures/hold-cutover-simulation.ts";
 import { studioRuntime } from "./fixtures/l-prod-world.ts";
 import { ACCOUNT, ADDRESS, clock, ownMedia, person } from "./fixtures/produce-flow.ts";
+import { MemoryStateDatabase } from "../../src/hosted/memory-state.ts";
+import { ensureStudioIndexEntry, ensureStudioTitle } from "../../src/hosted/studio/commission.ts";
+import { seedStudioStarter } from "../../src/hosted/studio/starter.ts";
+import { runtimeWithFixedReadiness } from "./fixtures/readiness-port.ts";
 
 const owner = person(ACCOUNT);
 const allow = async () => true;
@@ -114,6 +118,60 @@ describe("delivery Resume hand-off", () => {
     expect(launches).toEqual([oldId, next!.workId]);
   }, 75_000);
 
+  test("nothing due produces no delivery row or record and the wake completes", async () => {
+    const db = new MemoryStateDatabase();
+    await seedStudioStarter(db, ADDRESS, owner, { clock });
+    await ensureStudioTitle(db, ADDRESS, "A local production");
+    await ensureStudioIndexEntry(db, ACCOUNT, ADDRESS.productionId, new Date(clock()).toISOString());
+    await db.transaction(async (tx) => tx.set(studioChangeSendReadinessPath(ADDRESS), TEST_READINESS));
+    const rt = withSimulatedHoldWriterCutover(runtimeWithFixedReadiness({ db, clock, leaseMs: 60_000, maxClockSkewMs: 1_000, isProven: () => false, interpreter: null }));
+    await pauseStudioProduction(rt, ADDRESS, owner, allow);
+    const view = await readStudioResumeView(rt, ADDRESS, owner, allow);
+    expect(view.items.filter((item) => item.id.startsWith("delivery:"))).toEqual([]);
+    await resumeStudioProduction(rt, ADDRESS, owner, view, allow);
+    expect(await db.get(resumePath(view.holdId))).toBeNull();
+    await nudgeStudioWork(wakeRuntime(rt), ADDRESS, { budgetMs: 10_000 });
+    expect(await readStudioResumeHold(db, ADDRESS)).toMatchObject({ state: "released", wake: "done" });
+  }, 75_000);
+
+  test("a deferred wake replays without queuing the reviewed work twice", async () => {
+    const { db, rt, oldId, launches } = await queuedAndPaused();
+    const view = await readStudioResumeView(rt, ADDRESS, owner, allow);
+    await resumeStudioProduction(rt, ADDRESS, owner, view, allow);
+    const first = { ...wakeRuntime(rt), resumeDelivery: async () => {
+      expect(await resumeStudioDeliveryWork(rt, ADDRESS, view.holdId)).toBe("done");
+      return "deferred" as const;
+    } };
+    await nudgeStudioWork(first, ADDRESS, { budgetMs: 10_000 });
+    const work = await readLatestStudioDeliveryWork(db, ADDRESS, "masters");
+    expect(work).toMatchObject({ state: "queued", epoch: view.holdId });
+    expect(await readStudioResumeHold(db, ADDRESS)).toMatchObject({ state: "released", wake: "pending" });
+    const head = await db.get(headPath);
+    await nudgeStudioWork(wakeRuntime(rt), ADDRESS, { budgetMs: 10_000 });
+    expect(await db.get(headPath)).toEqual(head);
+    expect(launches).toEqual([oldId, work!.workId]);
+    expect(await readStudioResumeHold(db, ADDRESS)).toMatchObject({ state: "released", wake: "done" });
+  }, 75_000);
+
+  test("failed work is listed as blocked and Resume does not retry it", async () => {
+    const { db, rt, candidate, launches } = await readyMasters();
+    const [id] = await advanceStudioDeliveryWork(rt, ADDRESS, { kind: "state", cause: "before-failure", person: owner });
+    if (!id) throw new Error("fixture did not queue masters");
+    await runStudioDeliveryWork(rt, ADDRESS, id, { runner: "test", execute: {
+      async masters() { throw new StudioDeliveryFailure("store_failed", "fixture failure"); },
+      async package() { throw new Error("unexpected package"); },
+    } });
+    await pauseStudioProduction(rt, ADDRESS, owner, allow);
+    const view = await readStudioResumeView(rt, ADDRESS, owner, allow);
+    expect(view.items).toContainEqual({ id: "delivery:masters", kind: "continuation", label: "Master format: make the masters", availability: "blocked", cost: "no_studio_charge" });
+    await resumeStudioProduction(rt, ADDRESS, owner, view, allow);
+    expect(await db.get(resumePath(view.holdId))).toBeNull();
+    await nudgeStudioWork(wakeRuntime(rt), ADDRESS, { budgetMs: 10_000 });
+    expect(await readLatestStudioDeliveryWork(db, ADDRESS, "masters")).toMatchObject({ workId: id, state: "failed", inputDigest: candidate.inputDigest });
+    expect(launches).toEqual([id]);
+    expect(await readStudioResumeHold(db, ADDRESS)).toMatchObject({ state: "released", wake: "done" });
+  }, 75_000);
+
   test("a delivery record that moves between preview and Resume refuses preview_changed", async () => {
     const { db, rt, oldId } = await queuedAndPaused();
     const view = await readStudioResumeView(rt, ADDRESS, owner, allow);
@@ -139,6 +197,10 @@ describe("delivery Resume hand-off", () => {
     expect(injected).toBe(true);
     expect(await readStudioResumeHold(db, ADDRESS)).toMatchObject({ state: "held" });
     expect(await db.get(resumePath(view.holdId))).toBeNull();
+    await db.transaction(async (tx) => tx.set(recordPath(oldId), { ...old, updatedAt: new Date(clock() + 1).toISOString() }));
+    await expect(resumeStudioProduction(rt, ADDRESS, owner, view, allow)).rejects.toMatchObject({ code: "preview_changed" });
+    expect(await readStudioResumeHold(db, ADDRESS)).toMatchObject({ state: "held" });
+    await db.transaction(async (tx) => tx.set(recordPath(oldId), old));
     expect(await resumeStudioProduction(rt, ADDRESS, owner, view, allow)).toMatchObject({ changed: true });
   }, 75_000);
 });
