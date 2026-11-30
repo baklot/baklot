@@ -1,11 +1,11 @@
 import type { EngineGate } from "../../../../../core/src/studio/common.ts";
-import { STUDIO_UNIT_GATES, studioDigest, studioProduceRefs, type StudioBindingState, type StudioUnitRef } from "../contract.ts";
+import { STUDIO_UNIT_GATES, studioDigest, studioPassageResolve, studioProduceRefs, type StudioBindingState, type StudioUnitRef } from "../contract.ts";
 import { validateStageCall, type StageCall } from "../../../../../core/src/studio/stage-call.ts";
 import type { WorkflowEvidence, WorkflowHumanReview } from "../../workflow-graph.ts";
 import type { StudioProductionView } from "../controller.ts";
 import type { StudioHumanAuthority } from "../review.ts";
 import { studioAuthorityDecides, studioSubjectMedia } from "../control-standing.ts";
-import { studioArtifactCurrency, studioEvidenceNodes } from "../graph.ts";
+import { studioEvidenceNodes } from "../graph.ts";
 import { hostedProductionPath, StateConflict, type StateDatabase } from "../../production-state.ts";
 import { StateValueIntegrityError } from "../../state-values.ts";
 import { STUDIO_STAGE_CALL_HEAD_FORMAT } from "../kind.ts";
@@ -60,15 +60,15 @@ export function studioJoinNeedsHuman(view: StudioProductionView): boolean {
     const { measure, review } = studioJoinGates(unit);
     if (result?.gates.find((gate) => gate.id === measure)?.status !== "passed" || result.gates.find((gate) => gate.id === review)?.status === "passed") return false;
     const matching = nodes.filter((node) => node.unitKind === unit.kind && node.gate === review && node.authority === "agent");
-    return matching.length === 0 || !studioAuthorityDecides({ nodes: matching, release: view.state.release, confirmed: view.checkCalls,
-      catalog: view.checkCatalog, mediaOf: (node) => studioSubjectMedia({ state: view.state, unit, node }) });
+    return matching.length === 0 || !studioAuthorityDecides({
+      nodes: matching, release: view.state.release, confirmed: view.checkCalls,
+      catalog: view.checkCatalog, mediaOf: (node) => studioSubjectMedia({ state: view.state, unit, node })
+    });
   });
 }
 
-/** Bind the current measured join and the reel shown for its human review into the stage call. */
+/** Bind the current measured join and its resolved takes into the stage call. */
 export function studioJoinReviewMarkers(view: StudioProductionView): readonly { readonly id: string; readonly inputDigest: string }[] {
-  const reel = view.state.artifacts.get("reel/takes");
-  if (reel === undefined || !studioArtifactCurrency(view.state, "reel/takes").current) return [];
   const nodes = studioEvidenceNodes(view.state);
   return (view.evaluation?.units ?? []).flatMap(({ unit, bindings }) => {
     if (unit.kind !== "passage" && unit.kind !== "bridge") return [];
@@ -76,10 +76,15 @@ export function studioJoinReviewMarkers(view: StudioProductionView): readonly { 
     const result = view.evaluation!.graph.stations.flatMap((station) => station.units).find((item) => item.id === unit.id);
     const matching = nodes.filter((node) => node.unitKind === unit.kind && node.gate === review && node.authority === "agent");
     if (result?.gates.find((gate) => gate.id === measure)?.status !== "passed" || bindings[measure] === undefined
-      || bindings.review === undefined || (matching.length > 0 && studioAuthorityDecides({ nodes: matching, release: view.state.release,
-        confirmed: view.checkCalls, catalog: view.checkCatalog, mediaOf: (node) => studioSubjectMedia({ state: view.state, unit, node }) }))) return [];
-    return [{ id: `join-review/${unit.id}`, inputDigest: studioDigest({ measure: bindings[measure], review: bindings.review,
-      reel: { revision: reel.revision, digest: reel.digest } }) }];
+      || bindings.review === undefined || (matching.length > 0 && studioAuthorityDecides({
+        nodes: matching, release: view.state.release,
+        confirmed: view.checkCalls, catalog: view.checkCatalog, mediaOf: (node) => studioSubjectMedia({ state: view.state, unit, node })
+      }))) return [];
+    const resolved = unit.kind === "passage" ? studioPassageResolve(view.state, unit.params["id"] ?? "")?.digest : null;
+    if (unit.kind === "passage" && resolved === undefined) return [];
+    return [{
+      id: `join-review/${unit.id}`, inputDigest: studioDigest({ measure: bindings[measure], review: bindings.review, resolved })
+    }];
   });
 }
 
@@ -104,14 +109,20 @@ export function studioJoinHumanAuthority(view: StudioProductionView, call: Stage
       && item.result === "pass" && item.instrumentAvailable && item.decides !== false
       && call.binding.evidence.some((entry) => entry.id.startsWith(`${item.evidenceId}/${instrument}/`) && entry.inputDigest === item.binding.inputDigest));
     if (!measured) continue;
-    const humanBinding = { stageId: "take", artifactDigest: binding.artifactDigest, inputDigest: binding.inputDigest,
+    const humanBinding = {
+      stageId: "take", artifactDigest: binding.artifactDigest, inputDigest: binding.inputDigest,
       rubricDigest: binding.rubricDigest, configDigest: binding.configDigest, eligibleReviewers: [call.actor.accountId],
-      ownerId: view.human.humanAuthority.production.ownerId, policyVersion };
-    const common = { station: "produce" as const, unitId: unit.unit.id, gate: "review", productionId: view.production.id,
-      productionRevision: view.production.revision, reviewVersion: call.id };
+      ownerId: view.human.humanAuthority.production.ownerId, policyVersion
+    };
+    const common = {
+      station: "produce" as const, unitId: unit.unit.id, gate: "review", productionId: view.production.id,
+      productionRevision: view.production.revision, reviewVersion: call.id
+    };
     reviews.push({ ...common, binding: humanBinding, currentReviewVersion: call.id });
-    evidence.push({ ...common, binding, evidenceId: call.id, instrumentAvailable: true, result: "pass", authority: "human",
-      reviewerId: call.actor.accountId, policyVersion, recordedAt: call.createdAt });
+    evidence.push({
+      ...common, binding, evidenceId: call.id, instrumentAvailable: true, result: "pass", authority: "human",
+      reviewerId: call.actor.accountId, policyVersion, recordedAt: call.createdAt
+    });
   }
   return { humanAuthority: { ...view.human.humanAuthority, reviews }, evidence };
 }

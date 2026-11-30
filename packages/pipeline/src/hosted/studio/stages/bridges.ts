@@ -99,15 +99,6 @@ export const stage: StudioStageModule = {
     const joins = studioAnimaticJoins(source, plan, artifacts);
     return { ...source, stageId: "bridges", title: "The animatic", joins };
   },
-  async callReadiness(ctx) {
-    if (!ctx.binding.plan.ok || (ctx.binding.plan.plan.passages.length === 0
-      && !ctx.binding.plan.plan.transitions.some((transition) => transition.method === "generated_bridge"))) return { ready: true };
-    const view = await readStudioProductionView(ctx.rt.db, ctx.address, ctx.rt.release ?? null);
-    if (!studioJoinNeedsHuman(view)) return { ready: true };
-    const reel = ctx.binding.artifacts.get("reel/takes");
-    return reel !== undefined && studioArtifactCurrency(ctx.binding, "reel/takes").current && !!ctx.rt.media
-      ? { ready: true } : { ready: false, line: "The current takes must be ready to play before you review the joins." };
-  },
   async made(ctx) {
     if (ctx.madeBy === null || !ctx.binding.plan.ok) return studioNothingMade();
     const plan = ctx.binding.plan.plan;
@@ -122,13 +113,16 @@ export const stage: StudioStageModule = {
     if (plan.passages.length > 0 || plan.transitions.some((transition) => transition.method === "generated_bridge")) {
       const view = await readStudioProductionView(ctx.rt.db, ctx.address, ctx.rt.release ?? null);
       if (studioJoinNeedsHuman(view)) {
-        blocks.push({ type: "read", text: "The join needs your review. Watch the current takes before accepting." });
+        blocks.push({ type: "read", text: "The join needs your review." });
         const reel = ctx.binding.artifacts.get("reel/takes");
-        if (reel === undefined || !studioArtifactCurrency(ctx.binding, "reel/takes").current || !ctx.rt.media) return { kind: "document", madeBy: ctx.madeBy, blocks };
-        const made = await studioPlayerMade(ctx.rt as StudioReviewRuntime, ctx.address, {
-          stageId: "takes", madeBy: ctx.madeBy, title: "The takes", focus: "picture", versions: [reel.revision],
-        });
-        return { ...made, blocks };
+        if (reel !== undefined && studioArtifactCurrency(ctx.binding, "reel/takes").current && ctx.rt.media) {
+          const made = await studioPlayerMade(ctx.rt as StudioReviewRuntime, ctx.address, {
+            stageId: "takes", madeBy: ctx.madeBy, title: "The takes", focus: "picture", versions: [reel.revision],
+          });
+          if (made.player.state === "ready") return { ...made, blocks };
+        }
+        blocks.push({ type: "read", text: "The takes reel is not ready to play." });
+        return { kind: "document", madeBy: ctx.madeBy, blocks };
       }
     }
     const animatic = ctx.binding.artifacts.get("animatic");

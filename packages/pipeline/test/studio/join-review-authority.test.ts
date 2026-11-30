@@ -14,10 +14,6 @@ import { readStudioStageCallView, readStudioStageView } from "../../src/hosted/s
 import { recordStageCall } from "../../src/hosted/studio/stage-calls.ts";
 import { STUDIO_TITLE_FORMAT, studioTitlePath } from "../../src/hosted/studio/title.ts";
 import { readStudioArtifact, writeStudioArtifact } from "../../src/hosted/studio/artifact-store.ts";
-import { studioArtifactInputDigest } from "../../src/hosted/studio/graph.ts";
-import { studioReviewMediaId } from "../../../core/src/studio/review-media.ts";
-import { hostedProductionPath } from "../../src/hosted/production-state.ts";
-import type { World } from "./fixtures/l-prod-world.ts";
 
 const nodes = STUDIO_DEPENDENCY_GRAPH.evidence as readonly StudioEvidenceNode[];
 const joinNode = (kind: "passage" | "bridge") => nodes.find((node) => node.instrument === "join-review-agent" && node.unitKind === kind)!;
@@ -42,46 +38,6 @@ function armedRelease(base: StudioGateRelease) {
   return { release, call, path: studioCheckCallPath(instrument, medium, callId), writes: run.withCall(callId) };
 }
 
-async function prepareReviewReel(world: World) {
-  const { state } = await readStudioProductionView(world.db, ADDRESS, world.release);
-  const take = state.artifacts.get("take/SH03/1");
-  const digest = studioArtifactInputDigest(state, "reel/takes");
-  if (take === undefined || !digest.ok) throw new Error("the fixture needs a take and reel binding");
-  const reel = await writeStudioArtifact(world.db, {
-    ...ADDRESS, artifactId: "reel/takes", type: "takes-reel", baseRevision: null,
-    content: null, digest: take.digest, inputs: [{ artifactId: take.artifactId, revision: take.revision, digest: take.digest }],
-    inputDigest: digest.digest, author: { kind: "system", component: "fixture" }, origin: "transform", summary: "Take reel"
-  },
-    { clock: world.rt.clock! });
-  const source = {
-    schemaVersion: 1, productionId: ADDRESS.productionId, stageId: "takes", version: reel.revision,
-    label: "Version 1", title: "The takes", rate: 24, frames: 24,
-    programs: [{ key: "DEFAULT_MEDIA", digest: take.digest, mediaType: "video/mp4" }],
-    tracks: [{ id: "V1", kind: "Video", label: "Picture", items: [{ id: "SH03", label: "SH03", description: null, start: 0, duration: 24, source: null }] }],
-    markers: [], joins: null
-  };
-  const sourceFile = await world.runtime.artifacts.put(JSON.stringify(source), "application/json");
-  const media = world.runtime.artifacts.bytesOf(take.digest);
-  const id = studioReviewMediaId("review-h264-v1", sourceFile.digest), root = hostedProductionPath(ADDRESS.accountId, ADDRESS.productionId);
-  const at = new Date(world.rt.clock!()).toISOString();
-  await world.db.transaction(async (tx) => {
-    tx.set(`${root}/reviewMedia/${id}`, { schemaVersion: 1, id, productionId: ADDRESS.productionId, stageId: "takes", version: reel.revision, sourceDigest: sourceFile.digest, profile: "review-h264-v1", requestedAt: at, requestedBy: null });
-    tx.set(`${root}/reviewMedia/${id}/state/current`, {
-      schemaVersion: 1, state: "finished", attempt: 1, runner: null, leaseUntil: null, updatedAt: at, failure: null,
-      outputs: { rate: 24, frames: 24, timeline: { digest: take.digest, bytes: media.bytes.length }, proxies: [{ key: "DEFAULT_MEDIA", digest: take.digest, bytes: media.bytes.length, mediaType: "video/mp4", frames: 24, width: 320, height: 180, audio: false, keyframeInterval: 12, bFrames: 0, moovFirst: true }], windows: [], tool: { name: "ffmpeg", version: "fixture" }, preview: null, strip: null }
-    });
-    tx.set(`${root}/reviewMediaIndex/takes/versions/${String(reel.revision).padStart(20, "0")}`, { schemaVersion: 1, id });
-  });
-  const mediaRuntime = world.rt.media!;
-  return {
-    ...world.rt, media: {
-      ...mediaRuntime, store: {
-        ...mediaRuntime.store,
-        readRange: async (_address: unknown, hash: string, range: { start: number; end: number }) => world.runtime.artifacts.bytesOf(hash).bytes.slice(range.start, range.end + 1),
-      }
-    }
-  };
-}
 
 test("join review resolves passage and bridge media from every neighboring shot", async () => {
   const world = await joinsWorld();
@@ -125,7 +81,7 @@ test("unarmed passage holds the cut until a current Transitions call", async () 
   expect(passage.status).not.toBe("passed");
   expect(view.evaluation!.units.find((unit) => unit.unit.id === "cut")?.waiting.cut_lock).toContain("passage/P1");
   expect((await resolveStudioUnits(world.db, ADDRESS, { ...world.rt, release: world.release })).units).not.toContain("passage/P1");
-  const rt = await prepareReviewReel(world);
+  const rt = world.rt;
   await world.db.transaction(async (tx) => {
     tx.set(`studioAccounts/${ADDRESS.accountId}`, { format: "studio-account-v1", email: "owner@example.test" });
     tx.set(studioTitlePath(ADDRESS.accountId, ADDRESS.productionId), { format: STUDIO_TITLE_FORMAT, title: "Joins" });
@@ -134,7 +90,7 @@ test("unarmed passage holds the cut until a current Transitions call", async () 
   const options = { reads: { release: world.release, agentGrants: [] }, hasPasskey: true, timeZone: "UTC" };
   const shown = await readStudioStageView(rt, ADDRESS, person, "bridges", options);
   expect(JSON.stringify(shown)).toContain("needs your review");
-  expect(shown.made.kind).toBe("player");
+  expect(JSON.stringify(shown)).toContain("reel is not ready");
   const callView = await readStudioStageCallView(rt, ADDRESS, person, "bridges", options);
   await recordStageCall(rt, ADDRESS, { person, call: "accept", clientViewDigest: callView.viewDigest, view: callView });
   view = await readStudioProductionView(world.db, ADDRESS, world.release);
@@ -146,4 +102,14 @@ test("unarmed passage holds the cut until a current Transitions call", async () 
   expect((await resolveStudioUnits(world.db, ADDRESS, { ...world.rt, release: world.release })).units).toContain("passage/P1");
   view = await readStudioProductionView(world.db, ADDRESS, world.release);
   expect(view.evaluation!.units.find((unit) => unit.unit.id === "cut")?.waiting.cut_lock ?? "").not.toContain("passage/P1");
+  const document = await readStudioArtifact(world.db, { ...ADDRESS, artifactId: "passage/P1" });
+  if (document === null || document.content === null) throw new Error("missing fixture passage");
+  await writeStudioArtifact(world.db, {
+    ...ADDRESS, artifactId: "passage/P1", type: "passage", baseRevision: document.revision.revision,
+    content: document.content, author: { kind: "person", accountId: ADDRESS.accountId }, origin: "authored", summary: "A new passage revision"
+  }, { clock: world.rt.clock! });
+  view = await readStudioProductionView(world.db, ADDRESS, world.release);
+  passage = view.evaluation!.graph.stations.flatMap((station) => station.units).find((unit) => unit.id === "passage/P1")!;
+  expect(passage.gates.find((gate) => gate.id === "review")?.status).not.toBe("passed");
+  expect(view.evaluation!.units.find((unit) => unit.unit.id === "cut")?.waiting.cut_lock).toContain("passage/P1");
 });

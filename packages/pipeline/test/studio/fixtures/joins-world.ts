@@ -17,6 +17,9 @@ import { spend } from "./l-prod-spend-setup.ts";
 import { DEPS, acceptStage, addressOf, driveStudioProduction, makeAll, studioRuntime, variedStills, type World } from "./l-prod-world.ts";
 import type { StudioProductionDeps } from "../../../src/hosted/studio/production-work.ts";
 import { f3Documents, seedF3 } from "./produce-production.ts";
+import { readStudioStageCallView } from "../../../src/hosted/studio/stage-view.ts";
+import { recordStageCall } from "../../../src/hosted/studio/stage-calls.ts";
+import { STUDIO_TITLE_FORMAT, studioTitlePath } from "../../../src/hosted/studio/title.ts";
 
 /**
  * Fixture F3 with joins: a generated bridge between SH02 and SH03 (12 frames, and both shots carry 12 frames of handle) and a
@@ -68,13 +71,7 @@ export function joinsWorldOver(db: StateDatabase, release: StudioGateRelease, ad
   const clip = passageClip();
   // SH04 follows SH03 in the stitched passage: it starts on SH03's last frame, so the join between them has no visible cut.
   const takes = new RecordingTakeTransport({ SH01: clip, SH02: clip, SH03: clip, SH04: passageFollowClip() });
-  const base = runtimeOf(release, spend, new RoutedTransport(spend, variedStills(), takes), address.accountId);
-  const runtime = {
-    ...base, renderer: {
-      ...base.renderer, render: async (input: Parameters<NonNullable<typeof base.renderer>["render"]>[0]) =>
-        input.artifact === "take" ? { bytes: clip, mediaType: "video/mp4", ...(input.startFrame === null ? {} : { usedStartFrame: input.startFrame }) } : base.renderer!.render(input)
-    }
-  };
+  const runtime = runtimeOf(release, spend, new RoutedTransport(spend, variedStills(), takes), address.accountId);
   const render = localRenderTools(db, runtime.artifacts);
   return { db, release, address, rt: { ...studioRuntime(db, release), tools: render.tools, media: render.media, measure: decoderMeasurePort(runtime.artifacts) }, runtime };
 }
@@ -127,6 +124,20 @@ async function newestRound(w: World): Promise<{ readonly stage: string; readonly
   return { stage: newest.version.stage, version: newest.version.version, ids: newest.version.round.items.map((item: { readonly shotId: string }) => item.shotId) };
 }
 
+async function acceptMeasuredJoins(w: World): Promise<void> {
+  const address = addressOf(w);
+  await w.db.transaction(async (tx) => {
+    const account = `studioAccounts/${address.accountId}`;
+    if (await tx.get(account) === null) tx.create(account, { format: "studio-account-v1", email: "owner@example.test" });
+    const title = studioTitlePath(address.accountId, address.productionId);
+    if (await tx.get(title) === null) tx.create(title, { format: STUDIO_TITLE_FORMAT, title: "Joins" });
+  });
+  const person = { kind: "person" as const, accountId: address.accountId };
+  const options = { reads: { release: w.release, agentGrants: [] }, hasPasskey: true, timeZone: "UTC" };
+  const view = await readStudioStageCallView(w.rt, address, person, "bridges", options);
+  await recordStageCall(w.rt, address, { person, call: "accept", clientViewDigest: view.viewDigest, view });
+}
+
 /**
  * Runs the real driver, and a person's calls at the engine, until the stitched passage P1 is passed (or the turns run out): the stills
  * of the shots that can be made, their round, the takes, their round, then SH04's still cut from SH03's accepted take, its round and its
@@ -173,10 +184,12 @@ export async function driveJoinsToPassage(w: World, owner = OWNER, passageStill?
     // The passage's measuring gate is measured by the loop (joins/gate-actions.ts); the driver then resolves the unit it has passed.
     await advanceStudio(w.db, address, w.rt);
     await driveStudioProduction(w, deps);
-    if (stopAtTechnicalPass) {
-      const view = await readStudioWorkflow(w.db, address, { release: w.release });
-      const passage = view.graph?.stations.flatMap((station) => station.units).find((unit) => unit.id === "passage/P1");
-      if (passage?.gates.find((gate) => gate.id === "technical")?.status === "passed") break;
+    const view = await readStudioWorkflow(w.db, address, { release: w.release });
+    const passage = view.graph?.stations.flatMap((station) => station.units).find((unit) => unit.id === "passage/P1");
+    if (passage?.gates.find((gate) => gate.id === "technical")?.status === "passed" && passage.gates.find((gate) => gate.id === "review")?.status !== "passed") {
+      if (stopAtTechnicalPass) break;
+      await acceptMeasuredJoins(w);
+      await driveStudioProduction(w, deps);
     }
     if ((await joinsUnitStatuses(w))["passage/P1"] === "passed") break;
   }

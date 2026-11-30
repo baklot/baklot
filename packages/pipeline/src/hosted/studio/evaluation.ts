@@ -150,7 +150,7 @@ export function studioUnitPolicies(policy: StudioPolicySnapshot): GatePolicy[] {
    gate: record.gate,
    station: record.station,
    unitKind: record.unitKind,
-   authorities: joinReview ? record.authorities.filter((authority) => authority !== "human") : [...record.authorities],
+   authorities: joinReview && !record.authorities.includes("human") ? [...record.authorities, "human"] : [...record.authorities],
    ...(joinReview && !record.authorities.includes("human") ? { minimumHumanApprovals: 1, humanStageId: "take" }
     : {
      ...(record.minimumHumanApprovals !== undefined ? { minimumHumanApprovals: record.minimumHumanApprovals } : {}),
