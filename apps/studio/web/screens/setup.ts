@@ -99,7 +99,7 @@ export function setupScreen(first: StudioSetupView, session: SessionView, use: S
       head(index, total, step.name),
       // GAP (server, review finding 13): a step's cover carries its state but no words for it, so these chips cannot say
       // their state to a screen reader yet. The server's setup view needs `covers[].text`, the provider's own cell words
-      // for that kind (the matrix cell's `short`, as "Needs your key"); `said` then prints it beside the mark.
+      // for that kind (the matrix cell's `short` for the cover's state); `said` then prints it beside the mark.
       addsRow(step, (cover) => ({ state: cover.state, said: null })),
       isCurrent ? currentProviderStep(step) : open(index),
     );
