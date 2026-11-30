@@ -13,9 +13,9 @@ import { validateRecordingSet } from "../../../../../core/src/studio/documents/r
 /** The stage view's own line for material whose recording consent is not on record. */
 const CALL_CONSENT_HOLD = "The recording cannot be played because consent is unavailable.";
 
-/** The bound artifacts that are made from recordings and name them in their lineage: the program, its proxy, and the captions made from transcripts. */
+/** The bound artifacts that are made from recordings and name them in their lineage: the program, its proxy, and the captions. The Recording call binds every take that was ever added, withdrawn ones included, so raw takes and transcripts are named only through the recording set the call is about. */
 function recordingDerived(artifact: ArtifactRef): boolean {
- return artifact.artifactId === "program-mix" || artifact.artifactId === "cut-proxy" || artifact.artifactId === "captions" || artifact.artifactId.startsWith("transcript/");
+ return artifact.artifactId === "program-mix" || artifact.artifactId === "cut-proxy" || artifact.artifactId === "captions";
 }
 
 /**
@@ -33,7 +33,9 @@ function recordingsOfBinding(state: StudioBindingState, stageId: StageId, bound:
   const checked = set === null ? null : validateRecordingSet(set.content);
   return studioRecordingLineage(checked?.valid ? checked.value.items.flatMap((item) => item.file === null ? [] : [item.file]) : []);
  }
- if (stageId === "mix" || stageId === "titles-captions" || stageId === "qc") return lockedCutRecordings(state);
+ // Mix makes the program: the program on record is the one it replaces, so only the cut's own placements count for it.
+ if (stageId === "mix") return lockedCutRecordings(state).filter((ref) => ref.artifactId !== "program-mix");
+ if (stageId === "titles-captions" || stageId === "qc") return lockedCutRecordings(state);
  return [];
 }
 
