@@ -138,7 +138,7 @@ export const releaseDecision: StudioStageDecisionHandler = {
   const round = await studioRoundView(rt, address, input.person, RELEASE_ROUND, reads);
   if (studioDigest({ round: round.viewDigest, stamps: readiness.stamps }) !== input.viewDigest) throw new StudioStageCallRefused("view_changed", "the release changed while the decision was prepared");
   if (!round.ready) throw new StudioStageCallRefused("not_ready", round.why ?? "Release is not ready.", round.why ?? undefined);
-  return prepareStudioRoundCall(rt, address, RELEASE_ROUND, { person: input.person, viewDigest: round.viewDigest, call: input.call, reason: input.reason });
+  return prepareStudioRoundCall(rt, address, RELEASE_ROUND, { person: input.person, viewDigest: round.viewDigest, call: input.call, reason: input.reason, notifyOnOpen: false });
  },
  async prepared(rt, address, challengeId) {
   const challenge = await readStudioReviewChallenge(rt.db, address, challengeId);

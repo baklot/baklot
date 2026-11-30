@@ -55,6 +55,12 @@ import { hostedActionId } from "../../src/hosted/controller.ts";
 import { STUDIO_STAGE_NOTE_HEAD_FORMAT } from "../../src/hosted/studio/kind.ts";
 import type { StageCall } from "../../../core/src/studio/stage-call.ts";
 import { STUDIO_STAGE_CALL_HEAD_FORMAT } from "../../src/hosted/studio/kind.ts";
+import { openStudioPackageReview } from "../../src/hosted/studio/controller.ts";
+import { openStudioRound } from "../../src/hosted/studio/rounds.ts";
+import { RELEASE_ROUND } from "../../src/hosted/studio/delivery/release.ts";
+import { studioCheckCallHeadPath, studioCheckCallPath, studioCheckRunPath } from "../../src/hosted/studio/control-sets.ts";
+import { notifyStudioReviewOpened } from "../../../../apps/studio/server/media-runtime.ts";
+import { opening } from "./fixtures/produce-flow.ts";
 
 test("release module can be imported before the stage registry", () => {
  const module = new URL("../../src/hosted/studio/delivery/release.ts", import.meta.url).pathname;
@@ -238,6 +244,112 @@ describe("release authority against a ready production", () => {
  afterAll(async () => {
   if (local) { await local.close(); await local.deps.media?.store.dispose?.(); }
  });
+
+ test("release opener refuses a control rerun after readiness", async () => {
+  const { db, rt } = fresh();
+  expect((await studioReleaseReadiness(rt, ADDRESS, owner, options().reads)).ready).toBe(true);
+  const inspection = release.instruments["package-inspection"]!;
+  const armed = inspection.armed?.document;
+  const manifest = inspection.controls.document;
+  if (!armed || !manifest) throw new Error("fixture has no armed package inspection");
+  const path = studioCheckRunHeadPath("package-inspection", "document", manifest, armed.judge);
+  const before = (await loadStudioReviewState(db, ADDRESS)).versions.length;
+  await db.transaction(async (tx) => {
+   const head = await tx.get<Record<string, unknown>>(path);
+   if (!head) throw new Error("missing inspection run head");
+   tx.set(path, { ...head, runId: "replacement-control-run" });
+  });
+  await expect(openStudioPackageReview(db, ADDRESS, opening(release, owner))).rejects.toMatchObject({
+   name: "StudioControllerRefused", message: "the release waits for the package check",
+  });
+  expect((await loadStudioReviewState(db, ADDRESS)).versions).toHaveLength(before);
+ }, 240_000);
+
+ test("release opener reads the confirmation inside the opening transaction", async () => {
+  const inspection = release.instruments["package-inspection"]!;
+  const armed = inspection.armed?.document;
+  const manifest = inspection.controls.document;
+  if (!armed || !manifest) throw new Error("fixture has no armed package inspection");
+  const callPath = studioCheckCallPath("package-inspection", "document", armed.confirmation.callId);
+  const callHeadPath = studioCheckCallHeadPath("package-inspection", "document", manifest, armed.judge);
+  const runHeadPath = studioCheckRunHeadPath("package-inspection", "document", manifest, armed.judge);
+  for (const rerun of [false, true]) {
+   const { db, rt } = fresh();
+   expect((await studioReleaseReadiness(rt, ADDRESS, owner, options().reads)).ready).toBe(true);
+   const call = await db.get<{ runId: string }>(callPath);
+   if (!call) throw new Error("missing inspection confirmation");
+   const runPath = studioCheckRunPath("package-inspection", "document", call.runId);
+   const before = (await loadStudioReviewState(db, ADDRESS)).versions.length;
+   const reads = new Set<string>();
+   let moved = false;
+   const wrapped: StateDatabase = {
+    get: db.get.bind(db), listActions: db.listActions.bind(db),
+    async transaction(body) {
+     const openingVersion = new Error().stack?.includes("openStudioReviewVersion") === true;
+     if (openingVersion && rerun && !moved) {
+      await db.transaction(async (tx) => {
+       const head = await tx.get<Record<string, unknown>>(runHeadPath);
+       if (!head) throw new Error("missing inspection run head");
+       tx.set(runHeadPath, { ...head, runId: "replacement-control-run" });
+      });
+      moved = true;
+     }
+     return db.transaction((tx) => body({ ...tx, async get<T>(path: string): Promise<T | null> {
+      if (openingVersion) reads.add(path);
+      return tx.get<T>(path);
+     } }));
+    },
+   };
+   const opened = openStudioPackageReview(wrapped, ADDRESS, opening(release, owner));
+   if (rerun) {
+    await expect(opened).rejects.toMatchObject({ name: "StudioControllerRefused" });
+    expect(moved).toBe(true);
+    expect((await loadStudioReviewState(db, ADDRESS)).versions).toHaveLength(before);
+   } else {
+    expect((await opened).stage).toBe("package");
+    for (const path of [callPath, callHeadPath, runHeadPath, runPath]) expect(reads.has(path)).toBe(true);
+   }
+  }
+ }, 240_000);
+
+ test("preparing release sends nothing, while an ordinary opening notifies the reviewer", async () => {
+  const { db, rt } = fresh();
+  const accountId = "acct_release_notification";
+  const email = "release-notification@baklot.test";
+  await db.transaction(async (tx) => writeIdentity(tx, email, accountId, Date.now(), 1));
+  await inviteToStudioProduction(rt, ADDRESS, { owner, email, role: "approver", mintAccount: async () => accountId });
+  if (!rt.media) throw new Error("fixture has no review media");
+  const writes: { path: string; value: unknown }[] = [];
+  const watched: StateDatabase = {
+   get: db.get.bind(db), listActions: db.listActions.bind(db),
+   transaction: (body) => {
+    const pending: typeof writes = [];
+    return db.transaction((tx) => body({
+     ...tx,
+     create: (path, value) => { pending.push({ path, value }); tx.create(path, value); },
+     set: (path, value) => { pending.push({ path, value }); tx.set(path, value); },
+     delete: (path) => { pending.push({ path, value: null }); tx.delete(path); },
+    })).then((result) => { writes.push(...pending); return result; });
+   },
+  };
+  let notifications = 0;
+  const observed: StudioRuntime = { ...rt, db: watched, media: { ...rt.media, async notify(event) {
+   notifications++;
+   await notifyStudioReviewOpened({ ...local.deps, db }, event);
+  } } };
+  const mailBefore = local.resend.requests().length;
+  const prepared = await prepare(observed);
+  expect(prepared.challengeId).toBeString();
+  expect(notifications).toBe(0);
+  expect(local.resend.requests()).toHaveLength(mailBefore);
+  expect(writes.some(({ path }) => path.includes("/reviewVersions/"))).toBe(true);
+  expect(writes.filter(({ path }) => /\/[^/]*(?:budget|reservation|operation|accounting)[^/]*(?:\/|$)/i.test(path))).toEqual([]);
+  expect(writes.filter(({ path, value }) => path.includes("/actions/") && value !== null && typeof value === "object" && "paid" in value && value.paid === true)).toEqual([]);
+  await openStudioRound(observed, ADDRESS, RELEASE_ROUND);
+  expect(notifications).toBe(1);
+  expect(local.resend.requests()).toHaveLength(mailBefore + 1);
+  expect(local.resend.messages().at(-1)?.to).toBe(email);
+ }, 240_000);
 
  test("an owed shot escalation makes the package ineligible for release", async () => {
   const { db, rt } = fresh();

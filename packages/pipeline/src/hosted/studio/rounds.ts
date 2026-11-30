@@ -376,7 +376,7 @@ async function assertRoundReplaces(tx: StateTransaction, address: StudioAddress,
  * Opening is fenced to the artifacts, policy, review head and review copy it showed. `expectedEpoch` is the work epoch the
  * caller began under: an opening for a production that was paused or resumed since is refused, never adopted.
  */
-export async function openStudioRound(rt: StudioRuntime, address: StudioAddress, round: StudioRoundStage, options: { readonly expectedEpoch?: string | null; readonly replaces?: StudioRoundCurrent } = {}): Promise<StudioReviewVersion> {
+export async function openStudioRound(rt: StudioRuntime, address: StudioAddress, round: StudioRoundStage, options: { readonly expectedEpoch?: string | null; readonly replaces?: StudioRoundCurrent; readonly notify?: boolean } = {}): Promise<StudioReviewVersion> {
   // The caller's epoch, or the one now in force when it names none; the opening is bound to it either way.
   const epoch = options.expectedEpoch !== undefined ? options.expectedEpoch : (await readStudioWorkFence(rt.db, address)).epoch;
   const media: unknown = Reflect.get(rt, "media");
@@ -406,7 +406,7 @@ export async function openStudioRound(rt: StudioRuntime, address: StudioAddress,
   if (version.stage !== round.humanStage || canonicalStateJson(version.subject) !== canonicalStateJson(round.subject)) {
     throw new StudioRoundRefused("invalid_payload", "The opener returned a different review.");
   }
-  await media.notify({ address, stageId: round.stageId, version });
+  if (options.notify !== false) await media.notify({ address, stageId: round.stageId, version });
   return version;
 }
 
@@ -456,7 +456,7 @@ function decisionParts(snapshot: RoundSnapshot, call: "accept" | "send_back", ro
 }
 
 export async function prepareStudioRoundCall(rt: StudioRuntime, address: StudioAddress, round: StudioRoundStage, input: {
-  readonly person: StudioPerson; readonly viewDigest: string; readonly call: "accept" | "send_back"; readonly reason: string | null; readonly outcome?: StudioReviewOutcome; readonly expectedEpoch?: string | null;
+  readonly person: StudioPerson; readonly viewDigest: string; readonly call: "accept" | "send_back"; readonly reason: string | null; readonly outcome?: StudioReviewOutcome; readonly expectedEpoch?: string | null; readonly notifyOnOpen?: boolean;
 }): Promise<PreparedStudioDecision> {
   const reads: StudioReads = { release: rt.release ?? STUDIO_GATE_RELEASE, agentGrants: [] };
   const workEpoch = input.expectedEpoch !== undefined ? input.expectedEpoch : (await readStudioWorkFence(rt.db, address)).epoch;
@@ -476,7 +476,7 @@ export async function prepareStudioRoundCall(rt: StudioRuntime, address: StudioA
         return body(tx);
       }),
     };
-    await openStudioRound({ ...rt, db: guardedOpening }, address, round);
+    await openStudioRound({ ...rt, db: guardedOpening }, address, round, { notify: input.notifyOnOpen !== false });
     snapshot = await roundSnapshot(rt, address, input.person, round, reads);
     if (snapshot.fence !== fence) throw new StudioRoundRefused("view_changed", "The review changed while it opened.");
     if (!snapshot.view.ready || snapshot.view.version === null) throw new StudioRoundRefused("not_ready", snapshot.view.why ?? "The review is not ready.");
