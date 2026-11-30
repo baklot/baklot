@@ -790,7 +790,7 @@ const SERVER = "apps/studio/server";
 const FENCE = `${PIPELINE}/audio/consent-fence.ts`;
 type Catalog = readonly { readonly file: string; readonly sf: ts.SourceFile }[];
 
-function studioSources(read: Source): Catalog {
+function studioSources(read: Source, directories: readonly string[] = [PIPELINE, SERVER]): Catalog {
   const files: string[] = [];
   const walk = (directory: string): void => {
     for (const entry of readdirSync(join(ROOT, directory), { withFileTypes: true })) {
@@ -799,8 +799,7 @@ function studioSources(read: Source): Catalog {
       else if (entry.name.endsWith(".ts") && !entry.name.endsWith(".test.ts") && !entry.name.endsWith(".d.ts")) files.push(path);
     }
   };
-  walk(PIPELINE);
-  walk(SERVER);
+  for (const directory of directories) walk(directory);
   return files.sort().map((file) => ({ file, sf: parse(file, read(file)) }));
 }
 
@@ -828,6 +827,47 @@ function codeCalls(catalog: Catalog, names: readonly string[]): { readonly file:
     });
   }
   return found;
+}
+
+/** The raw transaction, including aliases, must not enter a clearance callback at all. */
+function rawConsentCallbackProblems(catalog: Catalog): string[] {
+  const problems: string[] = [];
+  const names = ["withStudioConsentClearance", "withInertStudioConsentClearance"];
+  for (const site of codeCalls(catalog.filter(({ file }) => file !== FENCE), names)) {
+    const raw = site.node.arguments[0];
+    const callback = site.node.arguments[site.name === "withInertStudioConsentClearance" ? 3 : 4];
+    if (!raw || !ts.isIdentifier(raw) || !callback || !(ts.isArrowFunction(callback) || ts.isFunctionExpression(callback))) {
+      problems.push(`${site.file}#${site.fn}: clearance needs a named raw transaction and inline callback`);
+      continue;
+    }
+    let scope: ts.Node = site.node.parent;
+    while (scope.parent && !(ts.isArrowFunction(scope) || ts.isFunctionExpression(scope) || ts.isFunctionDeclaration(scope) || ts.isMethodDeclaration(scope))) scope = scope.parent;
+    const aliases = new Set([raw.text]);
+    let changed = true;
+    while (changed) {
+      changed = false;
+      visit(scope, (node) => {
+        if (ts.isVariableDeclaration(node) && ts.isIdentifier(node.name) && node.initializer && ts.isIdentifier(unwrap(node.initializer))
+          && aliases.has((unwrap(node.initializer) as ts.Identifier).text) && !aliases.has(node.name.text)) {
+          aliases.add(node.name.text);
+          changed = true;
+        }
+        if (ts.isBinaryExpression(node) && node.operatorToken.kind === ts.SyntaxKind.EqualsToken && ts.isIdentifier(node.left)
+          && ts.isIdentifier(node.right) && aliases.has(node.right.text) && !aliases.has(node.left.text)) {
+          aliases.add(node.left.text);
+          changed = true;
+        }
+      });
+    }
+    visit(callback.body, (node) => {
+      if (!ts.isIdentifier(node) || !aliases.has(node.text)) return;
+      if (ts.isPropertyAccessExpression(node.parent) && node.parent.name === node) return;
+      if (ts.isPropertyAssignment(node.parent) && node.parent.name === node) return;
+      const line = site.sf.getLineAndCharacterOfPosition(node.getStart(site.sf)).line + 1;
+      problems.push(`${site.file}:${line}: raw transaction ${node.text} enters a clearance callback`);
+    });
+  }
+  return [...new Set(problems)].sort();
 }
 
 function uniqueKeys(keys: readonly string[]): string[] {

@@ -218,3 +218,26 @@ test("a recording-plan candidate remains held if its source recording is withdra
     })).toBe(false);
   } finally { await w.close(); }
 }, 120_000);
+
+test("a recording-derived plan's ordinary greenlight refuses a withdrawal before its passkey commit", async () => {
+  const w = await candidateWorld();
+  try {
+    await w.db.transaction(async (tx) => {
+      tx.set(agentCandidatePath(w.address, w.candidate.candidateId), { ...w.candidate, state: "superseded" });
+      tx.set(agentCandidateHeadPath(w.address, "shot-plan"), { schemaVersion: 1, format: "studio-agent-candidate-head-v1", candidateId: null });
+    });
+    const options = { hasPasskey: true, timeZone: "UTC", reads: { release, agentGrants: [] } };
+    const shown = await readStudioStageView(w.rt, w.address, w.person, "shot-plan", options);
+    const prepared = await studioPrepareStageDecision(w.rt, w.address, {
+      person: w.person, stageId: "shot-plan", call: "accept", viewDigest: shown.viewDigest,
+    }, options);
+    const race = interposeWithdrawal(w);
+    await expect(studioRecordStageDecision({ ...w.rt, db: race.db }, w.address, {
+      person: w.person, stageId: "shot-plan", challengeId: prepared.challengeId, response: passkeyResponse(prepared),
+    }, { verifier: race.verifier })).rejects.toThrow();
+    expect(race.didWithdraw()).toBe(true);
+    expect(race.writes).toEqual([]);
+    expect(snapshot(w)).toBe(race.before());
+    expect(await w.db.get(studioReviewConsumedPath(w.address.accountId, w.address.productionId, prepared.challengeId))).toBeNull();
+  } finally { await w.close(); }
+}, 120_000);

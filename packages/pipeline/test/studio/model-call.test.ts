@@ -8,7 +8,7 @@ import type { CatalogEntry } from "../../../core/src/provider-catalog-entry.ts";
 import { MemoryGcsStorageDriver } from "../../../core/src/gcs-driver.ts";
 import type { ReviewMediaRecord, ReviewMediaState } from "../../../core/src/studio/review-media.ts";
 import type { ModelRef } from "../../../core/src/provider-vocabulary.ts";
-import type { FetchImpl } from "../../../core/src/spend-authority.ts";
+import { withHostedExecution, withHostedSpendAuthority, type FetchImpl } from "../../../core/src/spend-authority.ts";
 import { bindLoopbackFetch } from "../../../core/test/loopback-fetch.ts";
 import { createGeminiWireFake, GEMINI_FAKE_API_KEY } from "../../../providers/test/wire-fakes/gemini.ts";
 import { createOpenAIWireFake, OPENAI_FAKE_API_KEY } from "../../../providers/test/wire-fakes/openai.ts";
@@ -34,7 +34,7 @@ import { personAccountAuthority, prepareOwnerAct, recordOwnerAct } from "../../s
 import { commissionStudioProduction } from "../../src/hosted/studio/production.ts";
 import { STUDIO_RESUME_HOLD_FORMAT, studioResumeHoldPath } from "../../src/hosted/studio/resume-hold.ts";
 import { studioSendPermitsBlockArchive } from "../../src/hosted/studio/send-permit.ts";
-import { prepareStudioConsentFence } from "../../src/hosted/studio/audio/consent-fence.ts";
+import { prepareStudioConsentFence, StudioConsentHeld } from "../../src/hosted/studio/audio/consent-fence.ts";
 import { ADDRESS, NOW_MS, storedText } from "./fixtures/interpretation-harness.ts";
 import { f3Policy } from "./fixtures/produce-production.ts";
 
@@ -303,6 +303,98 @@ describe("hosted studio model calls", () => {
   await expect(callStudioModel(h.db, h.address, h.claim, h.request, port, h.options)).rejects.toMatchObject({ code: "submission_unknown" });
   expect(refusal).toBe("recording consent wire clearance unavailable");
   expect(h.gemini.generations).toHaveLength(0);
+ });
+
+ type WireGrant = Parameters<StudioModelPort["send"]>[1]["consent"];
+ const badBindings: readonly [string, (grant: WireGrant) => WireGrant][] = [
+  ["account", (grant) => ({ ...grant, address: { ...grant.address, accountId: "foreign-account" } })],
+  ["production", (grant) => ({ ...grant, address: { ...grant.address, productionId: "foreign-production" } })],
+  ["operation", (grant) => ({ ...grant, operationId: "foreign-operation" })],
+  ["nonce", (grant) => ({ ...grant, nonce: "foreign-nonce" })],
+  ["transport digest", (grant) => ({ ...grant, transportDigest: "foreign-transport" })],
+ ];
+ for (const [field, alter] of badBindings) test(`the wire grant rejects a different ${field}`, async () => {
+  const h = await harness({ keys: ["gemini"], models: [GEMINI] });
+  let refusal = "";
+  const port: StudioModelPort = {
+   ...h.port,
+   async send(call, options) {
+    try { return await h.port.send(call, { ...options, consent: alter(options.consent) }); }
+    catch (error) { refusal = error instanceof Error ? error.message : String(error); throw error; }
+   },
+  };
+  await expect(callStudioModel(h.db, h.address, h.claim, h.request, port, h.options)).rejects.toMatchObject({ code: "submission_unknown" });
+  expect(refusal).toBe("recording consent wire clearance unavailable");
+  expect(h.gemini.generations).toHaveLength(0);
+ });
+
+ for (const delivered of [false, true]) test(`a wire grant cannot be reused after ${delivered ? "a completed send" : "a failure before send"}`, async () => {
+  const h = await harness({ keys: ["gemini"], models: [GEMINI] });
+  const saved: { value?: { call: Parameters<StudioModelPort["send"]>[0]; options: Parameters<StudioModelPort["send"]>[1] } } = {};
+  const port: StudioModelPort = {
+   ...h.port,
+   async send(call, options) {
+    saved.value = { call, options };
+    if (!delivered) throw new Error("transport never started");
+    return h.port.send(call, options);
+   },
+  };
+  if (delivered) await callStudioModel(h.db, h.address, h.claim, h.request, port, h.options);
+  else await expect(callStudioModel(h.db, h.address, h.claim, h.request, port, h.options)).rejects.toMatchObject({ code: "submission_unknown" });
+  if (!saved.value) throw new Error("wire grant was not received");
+  const { call, options } = saved.value;
+  await expect(withHostedExecution(() => withHostedSpendAuthority(async () => { }, () => h.port.send(call, options))))
+   .rejects.toThrow("recording consent wire clearance unavailable");
+  expect(h.gemini.generations).toHaveLength(delivered ? 1 : 0);
+ });
+
+ test("a rolled-back wire-mint transaction releases its reservation and a retry gets a new operation", async () => {
+  const h = await harness({ keys: ["gemini"], models: [GEMINI] });
+  let rolledBack = false;
+  const db: StateDatabase = {
+   get: h.db.get.bind(h.db), listActions: h.db.listActions.bind(h.db),
+   async transaction<T>(body: (tx: StateTransaction) => Promise<T>): Promise<T> {
+    return h.db.transaction(async (tx) => {
+     let consuming = false;
+     const result = await body({
+      get: tx.get.bind(tx), create: tx.create.bind(tx), delete: tx.delete.bind(tx),
+      set(path, value) {
+       if (typeof value === "object" && value !== null && "state" in value && value.state === "dispatching"
+        && "dispatchConsumed" in value && value.dispatchConsumed === true) consuming = true;
+       tx.set(path, value);
+      },
+     });
+     if (consuming && !rolledBack) { rolledBack = true; throw new Error("dispatch transaction rolled back"); }
+     return result;
+    });
+   },
+  };
+  await expect(callStudioModel(db, h.address, h.claim, h.request, h.port, h.options)).rejects.toThrow("dispatch transaction rolled back");
+  expect(rolledBack).toBe(true);
+  const first = await firstOperation(h);
+  expect(first.state).toBe("not_submitted");
+  expect((await h.db.get<Budget>(productionBudgetPath(h.address.accountId, h.address.productionId)))?.reservedMicros).toBe(0);
+  expect(h.gemini.generations).toHaveLength(0);
+  const retry = await callStudioModel(h.db, h.address, h.claim, h.request, h.port, h.options);
+  const next = await h.db.get<ProviderOperation>(hostedOperationPath(h.address.accountId, retry.operationId));
+  expect(retry.operationId).not.toBe(first.id);
+  expect(next?.dispatchNonce).not.toBe(first.dispatchNonce);
+  expect(next?.state).toBe("settled");
+  expect(h.gemini.generations).toHaveLength(1);
+ });
+
+ test("a consent-shaped error after the wire stays submission unknown", async () => {
+  const h = await harness({ keys: ["gemini"], models: [GEMINI] });
+  const port: StudioModelPort = {
+   ...h.port,
+   async send(call, options) {
+    await h.port.send(call, options);
+    throw new StudioConsentHeld("rights_withdrawn", new Date(NOW_MS).toISOString());
+   },
+  };
+  await expect(callStudioModel(h.db, h.address, h.claim, h.request, port, h.options)).rejects.toMatchObject({ code: "submission_unknown" });
+  expect(h.gemini.generations).toHaveLength(1);
+  expect((await firstOperation(h)).state).toBe("unknown");
  });
 
  test("a hold after nonce consumption stops the actual send and leaves the admitted operation untouched", async () => {

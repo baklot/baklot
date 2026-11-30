@@ -620,7 +620,8 @@ export async function recordStudioDecision(db: StateDatabase, address: StudioAdd
  }
  if (typeof credentialId !== "string" || credentialId.trim() === "") refuse("invalid_assertion", "the verifier named no credential");
 
- return db.transaction(async (tx) => {
+ return db.transaction(async (rawTx) => {
+  const tx = rawTx;
   if ((await tx.get(consumedPath)) !== null) refuse("challenge_consumed", "the challenge was already consumed");
   const challenge = await tx.get<StudioReviewChallengeRecord>(challengePath);
   if (challenge === null) refuse("not_found", "no challenge of this actor has that id");
