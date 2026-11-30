@@ -27,12 +27,12 @@ const TIMEOUT_MS = 120_000;
 const ENTRY = `
 import { ApiError } from ${JSON.stringify(path.join(WEB, "api.ts"))};
 import { holds, inUse, unsentChoice, whenReleased } from ${JSON.stringify(path.join(WEB, "live-guard.ts"))};
-import { afterCheck, checkPage, deferredNotice, liveNotice, liveRedraw, newVersionNotice, pageCheckUi, transient } from ${JSON.stringify(path.join(WEB, "live-page.ts"))};
+import { afterCheck, checkPage, deferredNotice, liveNotice, liveRedraw, newVersionNotice, pageCheckUi, terminalAnswer, transient } from ${JSON.stringify(path.join(WEB, "live-page.ts"))};
 import { noteAnswer } from ${JSON.stringify(path.join(WEB, "review/answer.ts"))};
 import { keepPlace } from ${JSON.stringify(path.join(WEB, "focus-carry.ts"))};
 import { stageNotes } from ${JSON.stringify(path.join(WEB, "stage/notes.ts"))};
 import { renderedWith } from ${JSON.stringify(path.join(WEB, "dom.ts"))};
-Object.assign(globalThis, { ApiError, holds, inUse, unsentChoice, whenReleased, afterCheck, checkPage, deferredNotice, liveNotice, liveRedraw, newVersionNotice, pageCheckUi, transient, noteAnswer, keepPlace, stageNotes, renderedWith });
+Object.assign(globalThis, { ApiError, holds, inUse, unsentChoice, whenReleased, afterCheck, checkPage, deferredNotice, liveNotice, liveRedraw, newVersionNotice, pageCheckUi, terminalAnswer, transient, noteAnswer, keepPlace, stageNotes, renderedWith });
 `;
 
 let session: BrowserSession;
@@ -78,7 +78,8 @@ interface Globals {
   liveNotice: (words: string, refused?: boolean) => void;
   deferredNotice: () => void;
   newVersionNotice: (version: number | null) => void;
-  liveRedraw: (draw: (mayDraw: () => boolean) => Promise<void>, terminal: (error: unknown, held: boolean, mayReplace: () => boolean) => Promise<void>) => Promise<unknown>;
+  liveRedraw: (draw: (mayDraw: () => boolean) => Promise<void>, terminal: (error: unknown, held: boolean, mayReplace: () => boolean) => Promise<void>, route?: AbortSignal) => Promise<unknown>;
+  terminalAnswer: (route: AbortSignal, said: (error: unknown) => string, replace: (error: unknown, guard: { may: () => boolean; held: () => void }) => Promise<void>) => (error: unknown, held: boolean, mayReplace: () => boolean) => Promise<void>;
   pageCheckUi: (rest: unknown) => unknown;
   transient: (error: unknown) => boolean;
   noteAnswer: (view: unknown, note: unknown, actions: unknown) => { button: HTMLElement; form: HTMLElement };
@@ -440,6 +441,53 @@ describe("P5: a redraw commits only if nothing holds, and only a terminal outcom
       return { answer, replaced, kept: (document.querySelector("textarea") as HTMLTextAreaElement).value, line: document.querySelector("#work > .live-new-version")?.textContent ?? null };
     });
     expect(result).toEqual({ answer: "deferred", replaced: [], kept: "words typed while the screen loaded", line: "This production was archived. What you have written here is kept." });
+  }, TIMEOUT_MS);
+
+  test("an answer for a route the person has left does nothing: A's 409 archived lands while B's page holds a draft, and B's work area, draft and address are untouched", async () => {
+    const page = await open(STAGE('<textarea aria-label="Note A"></textarea>'));
+    const result = await page.evaluate(async () => {
+      const g = globalThis as unknown as Globals;
+      const routeA = new AbortController();
+      let release: () => void = () => undefined;
+      const answered = new Promise<void>((resolve) => { release = resolve; });
+      const calls: string[] = [];
+      const href = location.href;
+      const redraw = g.liveRedraw(
+        async () => { await answered; throw new g.ApiError(409, "archived", {}); },
+        g.terminalAnswer(routeA.signal, () => "This production was archived.", async () => { calls.push("replaced"); }),
+        routeA.signal,
+      );
+      // The person opens production B and begins a draft while A's read is still out.
+      routeA.abort();
+      const work = document.getElementById("work") as HTMLElement;
+      work.innerHTML = '<div data-screen="stage"><textarea aria-label="Note B"></textarea></div>';
+      const draft = work.querySelector("textarea") as HTMLTextAreaElement;
+      draft.value = "B's draft";
+      const before = work.innerHTML;
+      release();
+      const outcome = await redraw;
+      return { outcome: outcome ?? "nothing", calls, workSame: work.innerHTML === before, draft: draft.value, line: document.querySelector(".live-new-version") !== null, addressSame: location.href === href };
+    });
+    expect(result).toEqual({ outcome: "nothing", calls: [], workSame: true, draft: "B's draft", line: false, addressSame: true });
+  }, TIMEOUT_MS);
+
+  test("a check whose redraw returns after its route was left says nothing on the page the person is on now", async () => {
+    const page = await open(STAGE('<textarea aria-label="Note B"></textarea>'));
+    const result = await page.evaluate(async () => {
+      const g = globalThis as unknown as Globals;
+      const routeA = new AbortController();
+      const seen = { deferred: 0, idle: 0 };
+      const live = {
+        signal: routeA.signal, view: { viewDigest: "a" },
+        readFrame: async () => ({ changed: true }), readView: async () => ({ viewDigest: "a", version: 2 }),
+        // A's redraw is out, the person leaves for B, and A's redraw then answers that it was held.
+        redraw: async () => { routeA.abort(); (document.querySelector("textarea") as HTMLTextAreaElement).value = "B's draft"; return "deferred"; },
+      };
+      const ui = g.pageCheckUi({ keptWordsWaiting: () => false, recheckWhenSettled: () => undefined, recheckWhenIdle: () => { seen.idle += 1; }, deferred: () => { seen.deferred += 1; g.deferredNotice(); }, newVersion: () => undefined });
+      const outcome = await g.checkPage(live, JSON.stringify({ changed: false }), ui, true);
+      return { outcome, ...seen, line: document.querySelector(".live-new-version") !== null };
+    });
+    expect(result).toEqual({ outcome: "settled", deferred: 0, idle: 0, line: false });
   }, TIMEOUT_MS);
 });
 

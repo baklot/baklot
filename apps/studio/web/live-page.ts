@@ -61,21 +61,52 @@ export function transient(error: unknown): boolean {
  * poll cadence. Only a terminal answer (`terminal`) may replace the screen, and never over what a person has not sent: then `terminal` is told it
  * is `held` and says what happened on the page's status line instead.
  */
-export async function liveRedraw(draw: (mayDraw: () => boolean) => Promise<void>, terminal: (error: unknown, held: boolean, mayReplace: () => boolean) => Promise<void>): Promise<void | "deferred" | "failed"> {
+export async function liveRedraw(draw: (mayDraw: () => boolean) => Promise<void>, terminal: (error: unknown, held: boolean, mayReplace: () => boolean) => Promise<void>, route?: AbortSignal): Promise<void | "deferred" | "failed"> {
+  // An answer for a route the person has left does nothing at all: not a retry, not a notice, not a screen. This is checked before the page's holds
+  // are read (they belong to the page the person is on now, which is not the one that asked) and again after the wait, because an answer can land
+  // between the route being left and the read being aborted.
+  const left = (): boolean => route?.aborted === true;
+  if (left()) return undefined;
   let held = false;
   const mayReplace = (): boolean => {
+    if (left()) return false;
     held = unsentChoice() !== null || inUse();
     return !held;
   };
   try {
     await draw(mayReplace);
   } catch (error) {
+    if (left()) return undefined;
     if (transient(error)) return "failed";
     mayReplace();
     // A terminal screen that is loaded after a wait asks `mayReplace` again when it would replace the page: what it finds is what is answered.
     await terminal(error, held, mayReplace);
   }
+  if (left()) return undefined;
   return held ? "deferred" : undefined;
+}
+
+/** What a screen that replaces the page after a wait (a lazily loaded module) asks at the moment it would replace it: `may` says whether the route is still the one that asked and nothing unsent or in use would be lost, and `held` is told when it said no. */
+export interface ReplaceGuard {
+  readonly may: () => boolean;
+  readonly held: () => void;
+}
+
+/**
+ * What a live redraw does with the studio's own refusal (a terminal answer). It does nothing at all for a route that has been left (`route`
+ * aborted): the page on screen is another one, and its words, its status line and its screen are not this answer's to touch. Otherwise, over
+ * unsent words (`held`) the page says what happened (`said`) and keeps them; with nothing held, `replace` may show the screen, and gets the
+ * guard to ask again before it does if it has to wait for the screen.
+ */
+export function terminalAnswer(route: AbortSignal, said: (error: unknown) => string, replace: (error: unknown, guard: ReplaceGuard) => Promise<void>): (error: unknown, held: boolean, mayReplace: () => boolean) => Promise<void> {
+  return async (error, held, mayReplace) => {
+    if (route.aborted) return;
+    const kept = (): void => {
+      if (!route.aborted) liveNotice(`${said(error)} What you have written here is kept.`, true);
+    };
+    if (held) return kept();
+    await replace(error, { may: mayReplace, held: kept });
+  };
 }
 
 /**
@@ -117,6 +148,8 @@ export async function checkPage(page: LivePage, frameJson: string, ui: PageCheck
       return "held";
     }
     const redrawn = await page.redraw();
+    // The redraw waited on reads: if the route that asked has been left meanwhile, nothing it found is said on the page the person is on now.
+    if (page.signal.aborted) return "settled";
     if (redrawn === "failed") return "failed";
     if (redrawn === "deferred") {
       ui.deferred?.();

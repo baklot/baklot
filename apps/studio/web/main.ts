@@ -12,7 +12,7 @@ import { notesCallsScreen, workspaceHead } from "./review/notes-calls.ts";
 import { MAKING_POLL, pollProgress, pollUntilChanged, type PollProgress } from "./poll.ts";
 import { keepPlace } from "./focus-carry.ts";
 import { replaceMain } from "./main-region.ts";
-import { holdLive, liveNotice, liveRedraw } from "./live-page.ts";
+import { holdLive, liveRedraw, terminalAnswer, type ReplaceGuard } from "./live-page.ts";
 import { RenderOrder } from "./render-order.ts";
 import { browserLiveEnv, readLiveBaseline } from "./live.ts";
 import { Router, type RouteContext, type RouteHandler } from "./router.ts";
@@ -179,12 +179,6 @@ async function guarded(context: RouteContext, render: (context: RouteContext, si
 function pathWithQuery(context: RouteContext): string {
   const query = context.query.toString();
   return query === "" ? context.path : `${context.path}?${query}`;
-}
-
-/** What a screen that replaces the page after a wait (a lazily loaded module) asks at the moment it would replace it: `may` says whether nothing unsent or in use would be lost, and `held` is told when it said no. */
-interface ReplaceGuard {
-  readonly may: () => boolean;
-  readonly held: () => void;
 }
 
 async function failed(error: unknown, signal?: AbortSignal, guard?: ReplaceGuard): Promise<void> {
@@ -757,10 +751,10 @@ async function renderStage(context: RouteContext, signedIn: SessionView, notice 
   // Where the page stands in the production's log, read before the frame and the stage: the connection opens after it, so a change
   // made between those reads and the stream opening reaches the page instead of being absorbed into the stream's first position.
   const baseline = await readLiveBaseline(productionId, browserLiveEnv(signedIn.csrfToken));
-  const frame = await api.productionFrame(productionId);
+  const frame = await api.productionFrame(productionId, context.signal);
   const known = frame.phases.some((phase) => phase.stages.some((stage) => stage.id === stageId));
   if (!known) return turn.current() && mayDraw() ? showStageNotFound(frame) : undefined;
-  const view = await api.stage(productionId, stageId);
+  const view = await api.stage(productionId, stageId, context.signal);
   // A stage with its own lazy sheet has it in before it is drawn, so it never shows unstyled; a sheet that failed draws plain.
   await STUDIO_CLIENT_STAGE_MODULES[view.stage.id].styles?.().catch(() => undefined);
   if (view.stage.id === "storyboard") await (boardSheet ?? loadBoardStyles().catch(() => undefined));
@@ -778,16 +772,18 @@ async function renderStage(context: RouteContext, signedIn: SessionView, notice 
   show(stageId, `${view.stage.label} · ${frame.title}`, [frameShell(frame, stageId, content)], { keepScroll });
   holdLive({
     signal: context.signal, csrfToken: signedIn.csrfToken, productionId, stageId, view, frame, baseline,
-    readFrame: () => api.productionFrame(productionId), readView: () => api.stage(productionId, stageId),
+    readFrame: () => api.productionFrame(productionId, context.signal), readView: () => api.stage(productionId, stageId, context.signal),
     // A read that fails for a reason to wait out replaces nothing (the refresh reads again at the poll cadence); the studio's own refusal may
-    // replace the screen, and never over what the person has not sent: then the page says what happened on its status line.
+    // replace the screen, and never over what the person has not sent: then the page says what happened on its status line. An answer for a route
+    // the person has left does nothing at all (`liveRedraw` and `terminalAnswer` check the route's signal before they read the page's holds).
     redraw: () => liveRedraw(
       (mayDraw) => renderStage(context, signedIn, "", true, mayDraw),
-      (error, held, mayReplace) => {
-        const kept = (): void => liveNotice(`${archivedFrameOf(error) !== null ? "This production was archived." : (refusedWords(error) ?? SIGNED_OUT)} What you have written here is kept.`, true);
-        if (held) return Promise.resolve(kept());
-        return failed(error, context.signal, { may: mayReplace, held: kept });
-      },
+      terminalAnswer(
+        context.signal,
+        (error) => (archivedFrameOf(error) !== null ? "This production was archived." : (refusedWords(error) ?? SIGNED_OUT)),
+        (error, guard) => failed(error, context.signal, guard),
+      ),
+      context.signal,
     ),
   });
 }
