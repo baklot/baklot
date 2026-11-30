@@ -290,6 +290,16 @@ describe("the person's price follows still and take work", () => {
     expect((await runAction(world.db, world.runtime, next.id)).outcome).toMatchObject({ outcome: "held", reason: "spend_refused" });
     expect(world.runtime.routed.takes.sent).toHaveLength(count);
     expect((await readStudioCallBudget(world.db, ADDRESS, budgetId))?.committedMicros).toBe(shown - 199_999);
+    expect((await readOf(world)).shots.find(({ shot }) => shot.id === "SH03")!.attempts!.take.used).toBe(0);
+    const retry = (await sourcesCards(world)).get("SH03")!.retry!;
+    if (retry.price.kind !== "priced") throw new Error("the held take has no retry price");
+    const rt = { ...served(world, deps), clock: () => clock() + 10 };
+    await studioRetryHeldStep(rt, ADDRESS, { person: world.owner, stageId: "takes", shotId: "SH03", retryId: retry.retryId, priceDigest: retry.price.digest });
+    const [action] = await outstandingStudioActions(world.db, ADDRESS);
+    expect(action?.spendBudgetId).toBe(studioCallBudgetId("retry", retry.retryId));
+    expect(await payloadOf(world.db, action!.id)).toMatchObject({ shotId: "SH03", operationClass: "shot-video" });
+    expect((await runAction(world.db, world.runtime, action!.id)).outcome.outcome).toBe("result");
+    expect(world.runtime.routed.takes.sent).toHaveLength(count + 1);
   });
 
   test("a screening decision funds the generated first still; a newer unpriced references acceptance does not borrow it", async () => {
