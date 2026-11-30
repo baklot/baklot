@@ -218,7 +218,7 @@ test("a class absent from a finite allowance holds without spending a try and th
   await confirmAndRunHeldTake(world);
 });
 
-test("a reservation losing its allowance after admission records a held take the owner can reprice", async () => {
+test.each(["allowance", "budget"] as const)("a reservation losing its %s after admission records a held take the owner can reprice", async (lost) => {
   const world = await stillRoundWorld();
   const { budgetId } = await approveSources(world);
   expect((await runAction(world.db, world.runtime, (await nextAction(world)).id)).outcome.outcome).toBe("result");
@@ -229,8 +229,9 @@ test("a reservation losing its allowance after admission records a held take the
     const quote = await world.runtime.quotes.quote(input);
     if (!changed) {
       changed = true;
+      const path = studioCallBudgetPath(ADDRESS, budgetId);
       const budget = (await readStudioCallBudget(world.db, ADDRESS, budgetId))!;
-      await world.db.transaction(async (tx) => tx.set(studioCallBudgetPath(ADDRESS, budgetId), { ...budget, allowance: [] }));
+      await world.db.transaction(async (tx) => { if (lost === "budget") tx.delete(path); else tx.set(path, { ...budget, allowance: [] }); });
     }
     return quote;
   } } };
