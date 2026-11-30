@@ -397,7 +397,8 @@ async function readSource(rt: StudioReviewJobRuntime | StudioMediaStore, address
 }
 
 async function prepareReviewConsent(rt: StudioReviewJobRuntime, address: StudioAddress, record: ReviewMediaRecord, source?: StudioReviewSource): Promise<StudioConsentFence> {
-  if ((await readStudioCommission(rt.db, address))?.medium !== "audio") return { medium: "picture" };
+  const empty = await prepareStudioConsentFence(rt, address, { refs: [], digests: [] });
+  if (empty.medium === "picture") return empty;
   return prepareStudioConsentFence(rt, address, studioAudioReviewSourceScope(source ?? await readSource(rt, address, record)));
 }
 
@@ -1463,7 +1464,7 @@ async function finishCommittedReview(rt: StudioReviewJobRuntime, address: Studio
     // Staged files already have a generation-bound, metadata-checked promotion proof.
     if (!promoted.has(file.digest) && !(await staging.stored(file))) return null;
   }
-  return rt.db.transaction<StudioReviewMediaState | "lost" | null>(async (tx) => {
+  return rt.db.transaction<StudioReviewMediaState | "lost" | null>((tx) => withStudioConsentClearance(tx, address, new Date(clock(rt)).toISOString(), consent, async (clearance) => {
     const [rawRecord, rawClaim, rawState, work, fence, ...rawProofs] = await Promise.all([
       tx.get<unknown>(recordPath(address, record.id)), tx.get<unknown>(claimPath(address, record.id)),
       tx.get<unknown>(statePath(address, record.id)), readStudioReviewWorkIndex(tx, address), readStudioWorkFence(tx, address),
@@ -1473,7 +1474,6 @@ async function finishCommittedReview(rt: StudioReviewJobRuntime, address: Studio
     if (fence.state !== "active" || fence.epoch !== holder.epoch) return "lost";
     if (canonicalStateJson(checkedRecord(rawRecord, address, record.id)) !== canonicalStateJson(record) ||
       !current || current.generation !== generation || !current.committed || canonicalStateJson(current.committed) !== canonicalStateJson(committed)) return null;
-    await consentGuard(tx);
     if (loaded.prepared && paged) await verifyPreparedJsonValues(tx, reviewScope(address), loaded.prepared, { outputs: committed.outputs, files: committed.files, ...(loaded.outputs.items ? { items: loaded.outputs.items } : {}) });
     if (rawProofs.some((proof, index) => canonicalStateJson(proof) !== canonicalStateJson(proofSnapshots[index]))) return null;
     for (const [index, file] of loaded.files.entries()) {
@@ -1492,11 +1492,13 @@ async function finishCommittedReview(rt: StudioReviewJobRuntime, address: Studio
     const nextWork = syncStudioReviewWork(work, record.id, false);
     const next: StudioReviewMediaState = { ...currentState, state: "finished", leaseUntil: null, updatedAt: new Date(now).toISOString(), outputs: loaded.outputs, failure: null };
     assertStateMutationBudget([next, ...(nextWork === null ? [] : [{ format: STUDIO_REVIEW_WORK_FORMAT, ids: nextWork }]), ...journal.mutationDocuments()]);
-    tx.set(statePath(address, record.id), next);
-    if (nextWork !== null) writeStudioReviewWorkIndex(tx, address, nextWork);
-    journal.write();
+    writeStudioDecision(tx, address, clearance, () => {
+      tx.set(statePath(address, record.id), next);
+      if (nextWork !== null) writeStudioReviewWorkIndex(tx, address, nextWork);
+      journal.write();
+    });
     return next;
-  });
+  }));
 }
 
 export async function runStudioReviewMedia(rt: StudioReviewJobRuntime, address: StudioAddress, id: string, options: StudioReviewJobOptions): Promise<StudioReviewMediaState> {
