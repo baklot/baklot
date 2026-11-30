@@ -23,6 +23,7 @@ import { advanceStudioProduction } from "../../src/hosted/studio/production-work
 import { STUDIO_MEDIA_PREFIX } from "../../src/hosted/studio/media-store.ts";
 import { ledgerRights } from "../../src/hosted/studio/production-rights.ts";
 import { prepareStudioDecision, recordStudioDecision } from "../../src/hosted/studio/review.ts";
+import { prepareStudioConsentFence } from "../../src/hosted/studio/audio/consent-fence.ts";
 import { readStageBinding, studioStageCallPath, studioStageCallsHeadPath } from "../../src/hosted/studio/stage-calls.ts";
 import { readStudioStageView } from "../../src/hosted/studio/stage-view.ts";
 import { STUDIO_TITLE_FORMAT, studioTitlePath } from "../../src/hosted/studio/title.ts";
@@ -75,7 +76,9 @@ async function approve(db: StudioRuntime["db"], address: StudioAddress, stage: "
   }, leaseOptions);
   const prepared = await prepareStudioDecision(db, address, { actor, version: version.version, decision: { value: "approve" } }, { clock: AUDIO_CLOCK });
   const live = await readStudioLiveReviewBindings(db, address, release, prepared.challengeId);
-  const decisions = await recordStudioDecision(db, address, { challengeId: prepared.challengeId, actor, response: passkeyResponse(prepared) }, { verifier: testPasskeyVerifier, clock: AUDIO_CLOCK, live });
+  // The plan and screening approvals accept no recording lineage, so the audio fence covers none: the production greenlight and round paths pass the same.
+  const consent = await prepareStudioConsentFence({ db }, address, { refs: [], digests: [] });
+  const decisions = await recordStudioDecision(db, address, { challengeId: prepared.challengeId, actor, response: passkeyResponse(prepared) }, { verifier: testPasskeyVerifier, clock: AUDIO_CLOCK, live, consent });
   return decisions[0]!;
 }
 
