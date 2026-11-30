@@ -224,8 +224,15 @@ export async function deliverReviewNotices(rt: ReviewNoticeRuntime, address: Stu
     if (record === null) continue;
     for (const { accountId } of record.recipients) {
       if (options.untilMs !== undefined && clock() >= options.untilMs) return tally;
-      const entry = (await rt.db.get<ReviewNoticeRecord>(studioReviewNoticePath(address, number)))?.recipients.find((item) => item.accountId === accountId);
-      if (entry === undefined || reviewNoticeClosed(entry) || entry.dueAtMs > clock()) continue;
+      // The claim is the only gate: it is atomic, so two deliverers cannot both hold an entry, and it says nothing is owed for an
+      // entry that is closed or not yet due. The version's standing is read after it, for the entry the caller now holds.
+      const claimed = await claimEntry(rt.db, address, number, accountId, clock(), epoch);
+      if (claimed === null) continue;
+      if ("closed" in claimed) {
+        tally.unresolved++;
+        log(JSON.stringify({ event: "review_notice_unresolved", productionId: address.productionId, version: number }));
+        continue;
+      }
       const standing = reviewNoticeStanding(await loadStudioReviewState(rt.db, address), await readStudioPolicy(rt.db, address), address.accountId, number, accountId);
       if (standing !== "needed") {
         const closedEntry = await writeEntry(rt.db, address, number, accountId, (current) => reviewNoticeClosed(current) ? null : { ...current, obsoleteAtMs: clock() });
@@ -233,13 +240,6 @@ export async function deliverReviewNotices(rt: ReviewNoticeRuntime, address: Stu
           tally.obsolete++;
           log(JSON.stringify({ event: "review_notice_obsolete", productionId: address.productionId, version: number, why: standing }));
         }
-        continue;
-      }
-      const claimed = await claimEntry(rt.db, address, number, accountId, clock(), epoch);
-      if (claimed === null) continue;
-      if ("closed" in claimed) {
-        tally.unresolved++;
-        log(JSON.stringify({ event: "review_notice_unresolved", productionId: address.productionId, version: number }));
         continue;
       }
       const { claim } = claimed;
