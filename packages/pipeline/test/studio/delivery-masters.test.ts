@@ -4,7 +4,7 @@ import { studioDeliverySlug, studioExportFilename, studioHandoffFilename, studio
 import { StudioDeliveryFailure } from "../../src/hosted/studio/delivery/failure.ts";
 import type { Script } from "../../../core/src/studio/documents/script.ts";
 import type { PictureMasterSpec } from "../../../core/src/studio/documents/master-spec.ts";
-import type { MasterOutcome } from "../../../bridge/src/inspection/master-contract.ts";
+import { MASTER_MP3_SAMPLE_ALLOWANCE, masterSoundLengthDifference, type MasterOutcome } from "../../../bridge/src/inspection/master-contract.ts";
 import type { ArtifactDigest } from "../../../core/src/domain.ts";
 import type { DeliveryFailureCode } from "../../../core/src/studio/delivery-work.ts";
 import { assertStudioMasterOutcome } from "../../src/hosted/studio/delivery/master-check.ts";
@@ -69,6 +69,18 @@ describe("master output guards", () => {
   test("rejects source true peak after gain", () => { rejected({ ...outcome, loudness: { ...outcome.loudness, truePeakDbfs: -2 } }, "true_peak"); });
   test("rejects wrong output loudness", () => { rejected({ ...outcome, output: { ...outcome.output, loudness: { ...outcome.output.loudness, integratedLufs: -20 } } }, "loudness"); });
   test("rejects a frame count change", () => { rejected({ ...outcome, output: { ...outcome.output, facts: { ...output, frames: 99 } } }, "frames_differ"); });
+  test("rejects a master whose playable sound is shorter than the program's", () => { rejected({ ...outcome, output: { ...outcome.output, facts: { ...output, sampleCount: 100000 } } }, "frames_differ"); });
+  test("rejects a master or a program whose playable sound was not measured", () => {
+    rejected({ ...outcome, output: { ...outcome.output, facts: { ...output, sampleCount: null } } }, "source_unreadable");
+    rejected({ ...outcome, probe: { ...source, sampleCount: null } }, "source_unreadable");
+  });
+  test("lets only an MP3 differ by a frame, and a rate conversion by the sample it rounds", () => {
+    const pair = (container: string, rate: number, count: number) => masterSoundLengthDifference({ sampleCount: 144000, sampleRate: 48000 }, { sampleCount: count, sampleRate: rate, container });
+    expect(pair("mp3", 44100, 132300)).toEqual({ expected: 132300, actual: 132300, allowed: MASTER_MP3_SAMPLE_ALLOWANCE });
+    expect(pair("wav", 48000, 144000)).toEqual({ expected: 144000, actual: 144000, allowed: 0 });
+    expect(pair("m4a", 44100, 132300)?.allowed).toBe(1);
+    expect(masterSoundLengthDifference({ sampleCount: null, sampleRate: 48000 }, { sampleCount: 1, sampleRate: 48000, container: "wav" })).toBeNull();
+  });
   test("rejects a different output format", () => { rejected({ ...outcome, output: { ...outcome.output, facts: { ...output, container: "wav" } } }, "format_differs"); });
   test("rejects a gain the worker did not compute from the measured loudness", () => { rejected({ ...outcome, gainDb: 1 }, "loudness"); });
 });

@@ -1,5 +1,5 @@
 import type { MasterSpec } from "../../../../../core/src/studio/documents/master-spec.ts";
-import type { MasterOutcome } from "../../../../../bridge/src/inspection/master-contract.ts";
+import { masterSoundLengthDifference, type MasterOutcome } from "../../../../../bridge/src/inspection/master-contract.ts";
 import { StudioDeliveryFailure } from "./failure.ts";
 
 /** Checks the source and measured output independently of the worker's own checks. */
@@ -17,6 +17,9 @@ export function assertStudioMasterOutcome(spec: MasterSpec, outcome: MasterOutco
   if (loudness.maxLoudnessRangeLu !== null && outcome.loudness.loudnessRangeLu > loudness.maxLoudnessRangeLu) throw new StudioDeliveryFailure("loudness_range", `Its loudness range is ${outcome.loudness.loudnessRangeLu} LU; the format allows ${loudness.maxLoudnessRangeLu}.`, id);
   if (outcome.gainDb !== gain) throw new StudioDeliveryFailure("loudness", `It plays at ${outcome.output.loudness.integratedLufs} LUFS; the format asks for ${loudness.targetLufs}, plus or minus ${loudness.toleranceLu}.`, id);
   if (spec.kind === "picture" && output.frames !== programFrames) throw new StudioDeliveryFailure("frames_differ", `It runs ${output.frames} frames; the cut runs ${programFrames}.`, id);
+  const length = masterSoundLengthDifference(source, output);
+  if (length === null) throw new StudioDeliveryFailure("source_unreadable", "The playable length of the sound could not be measured.", id);
+  if (Math.abs(length.actual - length.expected) > length.allowed) throw new StudioDeliveryFailure("frames_differ", `Its sound plays ${(length.actual / output.sampleRate).toFixed(2)} seconds; the finished program plays ${(length.expected / output.sampleRate).toFixed(2)}.`, id);
   const formatWrong = output.container !== spec.container || output.audioCodec !== (spec.kind === "picture" ? "aac" : spec.codec)
     || output.sampleRate !== (spec.kind === "picture" ? spec.audio.sampleRate : spec.sampleRate)
     || output.channels !== (spec.kind === "picture" ? spec.audio.channels : spec.channels)

@@ -5,11 +5,11 @@ import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { runMaster } from "../src/inspection/master.ts";
-import type { MasterRequest } from "../src/inspection/master-contract.ts";
+import { MASTER_MP3_SAMPLE_ALLOWANCE, type MasterRequest } from "../src/inspection/master-contract.ts";
 import { FileSystemArtifactStore } from "../../core/src/store.ts";
 import { IsolatedMediaClient } from "../src/isolated-media.ts";
 import { localInspectionRunner } from "../src/local-inspection.ts";
-import { buildToolCommand } from "../src/tool-command.ts";
+import { buildToolCommand, runToolCommand } from "../src/tool-command.ts";
 import { loadStudioToolRegistry, validateStudioCommandSafety } from "../../pipeline/src/hosted/studio/tools.ts";
 
 it("pins each master command and rejects modified declarations", () => {
@@ -107,7 +107,9 @@ it("masters a lavfi picture and rejects enlargement", async () => {
    const encoded = await client.master({ ...req, sourceDigest: mixInput.digest, master: { ...req.master, kind: "sound", container, codec, width: null, height: null, fps: null, sampleRate: 44100, channels: 1 } }, store);
    expect(encoded.output.facts.audioCodec).toBe(codec);
    expect(encoded.output.facts.sampleCount).not.toBeNull();
-   if (container === "mp3") expect(Math.abs(encoded.output.facts.sampleCount! - sound.output.facts.sampleCount!)).toBeLessThanOrEqual(1152);
+   // The source's playable samples are decoded (a 3 s, 48 kHz program), and the master's are checked against them in the worker.
+   expect(encoded.probe.sampleCount).toBe(144000);
+   if (container === "mp3") expect(Math.abs(encoded.output.facts.sampleCount! - 132300)).toBeLessThanOrEqual(MASTER_MP3_SAMPLE_ALLOWANCE);
    else expect(encoded.output.facts.sampleCount).toBe(132300);
   }
   const silentPicture = join(dir, "silent.mp4");
@@ -115,5 +117,33 @@ it("masters a lavfi picture and rejects enlargement", async () => {
   if (makeSilent.status !== 0) throw new Error(makeSilent.stderr.toString());
   const silent = await store.put(silentPicture, "video/mp4");
   await expect(client.master({ ...req, sourceDigest: silent.digest }, store)).rejects.toMatchObject({ code: "source_unreadable" });
+ } finally { await rm(dir, { recursive: true, force: true }); }
+}, 120000);
+
+it("refuses an MP3 master whose playable sound is cut short, though its stream metadata still claims the full length", async () => {
+ const dir = await mkdtemp(join(tmpdir(), "master-mp3-cut-"));
+ try {
+  const source = join(dir, "mix.m4a");
+  const makeMix = spawnSync("ffmpeg", ["-v", "error", "-y", "-f", "lavfi", "-i", "sine=frequency=440:sample_rate=48000:duration=3", "-c:a", "aac", "-ac", "1", source]);
+  if (makeMix.status !== 0) throw new Error(makeMix.stderr.toString());
+  const req: MasterRequest = { sourceDigest: `sha256:${createHash("sha256").update(await readFile(source)).digest("hex")}`, master: { kind: "sound", container: "mp3", codec: "mp3", width: null, height: null, fps: null, sampleRate: 44100, channels: 1, programFrames: 90, loudness: { targetLufs: -22.5, toleranceLu: 50, maxLoudnessRangeLu: null, maxTruePeakDbfs: 0 } } };
+  const kept = await runMaster(source, req);
+  expect(Math.abs(kept.output.facts.sampleCount! - 132300)).toBeLessThanOrEqual(MASTER_MP3_SAMPLE_ALLOWANCE);
+  // The master tool never overwrites: each run starts from a directory without the first run's output.
+  await rm(join(dir, "master-output.mp3"));
+  let claimed = "";
+  const truncating: typeof runToolCommand = async (registry, tool, id, params, workspace) => {
+   const result = await runToolCommand(registry, tool, id, params, workspace);
+   if (id === "master-sound-mp3") {
+    const file = join(workspace.directory, String(params.output));
+    const bytes = await readFile(file);
+    await writeFile(file, bytes.subarray(0, Math.floor(bytes.length / 2)));
+    claimed = spawnSync("ffprobe", ["-v", "error", "-select_streams", "a:0", "-show_entries", "stream=duration", "-of", "csv=p=0", file]).stdout.toString().trim();
+   }
+   return result;
+  };
+  await expect(runMaster(source, req, truncating)).rejects.toMatchObject({ code: "frames_differ" });
+  // The stream's own duration still says 3 seconds: it is the decoded sound that catches the cut.
+  expect(Number(claimed)).toBeGreaterThan(2.9);
  } finally { await rm(dir, { recursive: true, force: true }); }
 }, 120000);

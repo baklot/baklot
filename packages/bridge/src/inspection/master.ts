@@ -6,7 +6,7 @@ import { loadStudioToolRegistry } from "../../../pipeline/src/hosted/studio/tool
 import { runToolCommand, type StudioCommandInput } from "../tool-command.ts";
 import type { ArtifactDigest } from "../../../core/src/domain.ts";
 
-import type { MasterFacts, MasterFailureCode, MasterLoudness, MasterOutcome, MasterRequest } from "./master-contract.ts";
+import { masterSoundLengthDifference, type MasterFacts, type MasterFailureCode, type MasterLoudness, type MasterOutcome, type MasterRequest } from "./master-contract.ts";
 export class MasterError extends Error {
  readonly detail?: string;
  constructor(readonly code: MasterFailureCode, message: string, detail?: string) {
@@ -36,7 +36,7 @@ export async function runMaster(path: string, request: MasterRequest, runCommand
  try { await inputFile.read(header, 0, header.length, 0); } finally { await inputFile.close(); }
  const mediaType = header.toString("ascii", 0, 4) === "RIFF" && header.toString("ascii", 8, 12) === "WAVE" ? "audio/wav" :
   header.toString("ascii", 0, 3) === "ID3" || (header[0] === 0xff && (header[1]! & 0xe0) === 0xe0) ? "audio/mpeg" :
-  m.kind === "picture" ? "video/mp4" : "audio/mp4";
+   m.kind === "picture" ? "video/mp4" : "audio/mp4";
  const inputs = new Map<string, StudioCommandInput>([[basename(path), { path, digest: request.sourceDigest, mediaType }]]);
  const workspace = { directory: dirname(path), resolveInput: async (name: string) => inputs.get(name) ?? null, deadlineMs: 1800000 };
  const registry = loadStudioToolRegistry();
@@ -54,7 +54,7 @@ export async function runMaster(path: string, request: MasterRequest, runCommand
  const measure = async (file: string): Promise<{ facts: MasterFacts; loudness: MasterLoudness; probeCommand: string; loudnessCommand: string }> => {
   const probe = await run("ffprobe", "master-facts", { input: basename(file) });
   const loud = await run("ffmpeg", "loudness", { input: basename(file) });
-  type Stream = { codec_type?: string; codec_name?: string; avg_frame_rate?: string; nb_read_frames?: string; width?: number; height?: number; sample_rate?: string; channels?: number; duration_ts?: number; time_base?: string };
+  type Stream = { codec_type?: string; codec_name?: string; avg_frame_rate?: string; nb_read_frames?: string; width?: number; height?: number; sample_rate?: string; channels?: number };
   let parsed: unknown;
   try { parsed = JSON.parse(probe.stdout.toString("utf8")); } catch { throw new MasterError("source_unreadable", "Invalid probe output"); }
   if (!parsed || typeof parsed !== "object" || !("streams" in parsed) || !Array.isArray(parsed.streams) || !parsed.streams.every(stream => stream && typeof stream === "object")) throw new MasterError("source_unreadable", "Invalid probe streams");
@@ -70,14 +70,13 @@ export async function runMaster(path: string, request: MasterRequest, runCommand
   const frames = video ? Number(video.nb_read_frames) : null;
   if (video && (!Number.isSafeInteger(frames) || !frames || !den || !num)) throw new MasterError("source_unreadable", "Picture facts unavailable");
   if (frames !== null && frames > 216000) throw new MasterError("too_long", "Program exceeds frame limit");
-  const [timeNum, timeDen] = String(audio.time_base ?? "").split("/").map(Number);
-  const ticks = Number(audio.duration_ts);
-  const sampleCount = Number.isFinite(ticks) && ticks >= 0 && timeNum! > 0 && timeDen! > 0
-   ? Math.round(ticks * timeNum! / timeDen! * Number(audio.sample_rate)) : null;
+  // The sound that plays: the samples the decoder produced, counted in the loudness pass. A stream's own duration counts an MP3's encoder delay and padding.
+  const counted = /Number of samples:\s*(\d+)/.exec(loud.stderr.toString("utf8"))?.[1];
+  const sampleCount = counted === undefined ? null : Number(counted);
   const format = String(data.format?.format_name ?? "");
   const container = format.includes("mp4") || format.includes("mov") ? (video ? "mp4" : "m4a") : format.split(",")[0];
   if (!container) throw new MasterError("source_unreadable", "Program container is unavailable");
-  return { facts: { container, videoCodec: video?.codec_name ?? null, audioCodec: audio.codec_name, width: video?.width ?? null, height: video?.height ?? null, fps: video ? num! / den! : null, frames, sampleRate: Number(audio.sample_rate), channels: Number(audio.channels), sampleCount: Number.isSafeInteger(sampleCount) ? sampleCount : null, ...loudness }, loudness, probeCommand: probe.argv.join(" "), loudnessCommand: loud.argv.join(" ") };
+  return { facts: { container, videoCodec: video?.codec_name ?? null, audioCodec: audio.codec_name, width: video?.width ?? null, height: video?.height ?? null, fps: video ? num! / den! : null, frames, sampleRate: Number(audio.sample_rate), channels: Number(audio.channels), sampleCount: sampleCount !== null && Number.isSafeInteger(sampleCount) && sampleCount > 0 ? sampleCount : null, ...loudness }, loudness, probeCommand: probe.argv.join(" "), loudnessCommand: loud.argv.join(" ") };
  };
  const words = (value: number) => new Intl.NumberFormat("en-US", { maximumFractionDigits: 1 }).format(value);
  const source = await measure(path);
@@ -108,6 +107,9 @@ export async function runMaster(path: string, request: MasterRequest, runCommand
  inputs.set(basename(output), { path: output, digest, mediaType: outputMediaType });
  const measured = await measure(output);
  if (m.kind === "picture" && measured.facts.frames !== m.programFrames) throw new MasterError("frames_differ", `It runs ${words(measured.facts.frames ?? 0)} frames; the cut runs ${words(m.programFrames)}.`);
+ const length = masterSoundLengthDifference(source.facts, measured.facts);
+ if (length === null) throw new MasterError("source_unreadable", "The playable length of the sound could not be measured.");
+ if (Math.abs(length.actual - length.expected) > length.allowed) throw new MasterError("frames_differ", `Its sound plays ${(length.actual / measured.facts.sampleRate).toFixed(2)} seconds; the finished program plays ${(length.expected / measured.facts.sampleRate).toFixed(2)}.`);
  if (measured.facts.container !== m.container || measured.facts.audioCodec !== (m.kind === "picture" ? "aac" : m.codec) || measured.facts.sampleRate !== m.sampleRate || measured.facts.channels !== m.channels || (m.kind === "picture" && (measured.facts.videoCodec !== "h264" || measured.facts.width !== m.width || measured.facts.height !== m.height || measured.facts.fps !== m.fps))) throw new MasterError("format_differs", `It came out as ${measured.facts.container.toUpperCase()}, not ${m.container.toUpperCase()}.`);
  if (Math.abs(measured.loudness.integratedLufs - m.loudness.targetLufs) > m.loudness.toleranceLu) throw new MasterError("loudness", `It plays at ${words(measured.loudness.integratedLufs)} LUFS; the format asks for ${words(m.loudness.targetLufs)}, plus or minus ${words(m.loudness.toleranceLu)}.`);
  if (measured.loudness.truePeakDbfs > m.loudness.maxTruePeakDbfs) throw new MasterError("true_peak", `Its loudest peak is ${words(measured.loudness.truePeakDbfs)} dB; the format allows ${words(m.loudness.maxTruePeakDbfs)} dB.`);

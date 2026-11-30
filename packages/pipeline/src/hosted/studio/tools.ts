@@ -211,7 +211,7 @@ const MASTER_COMMANDS: Readonly<Record<string, string>> = {
   "ffmpeg/master-sound-aac": "062fa3a0f5cb314e7fd34e0a5e97878cfabc910065de31bcd2b238c4a4d054fd",
   "ffmpeg/master-sound-mp3": "832c3f1aad41847af49fd3a32454bf60a145e78995d74712a27b4f61b664867e",
   "ffmpeg/master-sound-wav": "215cad3a0b72485013c990322a31a8ccce17dc6fa9f93eda735835ebb49f367d",
-  "ffmpeg/loudness": "7399ceaccc68e13c5ea58d3b70f687f7ef96f5d5d1a01252134f49c9143236bf",
+  "ffmpeg/loudness": "79ac89a29fff4cb09efa6e872d21fe8928eaebd41ba543ecf0180143bc64fd62",
   "ffprobe/master-facts": "ae13550870e6782630c040d55554d456d1c6cd55eaf8595d29127e2ce30359de",
 };
 /** Reject declarations whose dynamic positions have no reviewed tool grammar. */

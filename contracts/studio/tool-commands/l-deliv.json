@@ -483,7 +483,7 @@
         "-map",
         "0:a:0",
         "-filter_complex",
-        "[0:a:0]ebur128=peak=true",
+        "[0:a:0]ebur128=peak=true,astats=measure_perchannel=none:measure_overall=Number_of_samples",
         "-f",
         "null",
         "-"
