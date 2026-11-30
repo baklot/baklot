@@ -1,0 +1,129 @@
+import { studioKind, STUDIO_KINDS, type StudioKindId } from "../../../../core/src/kinds-of-work.ts";
+import type { CatalogEntry, FactSource } from "../../../../core/src/provider-catalog-entry.ts";
+import { OPERATION_CLASSES, type OperationClass } from "../../../../core/src/operation-classes.ts";
+import { PROVIDER_CATEGORIES, PROVIDER_RECORDS } from "../../../../core/src/provider-records.ts";
+import { loadProviderCatalog, type ProviderCatalog } from "../provider-catalog.ts";
+import type { StateDatabase } from "../production-state.ts";
+import { selectionCredentials, studioCredentialStandings } from "./credential-standing.ts";
+import { studioListedJobPrice } from "./listed-price.ts";
+import { studioEstimateAmount, studioEstimateSelection, studioQuoteBasis, studioReferenceQuotesFor, type StudioHoldLookup } from "./provider-pages.ts";
+import type { StudioReferenceQuote, StudioReferenceQuotePort, StudioReferenceSource } from "./reference-quote.ts";
+import { studioMoney } from "./stage-view.ts";
+import type { StudioUse } from "./provider-use.ts";
+
+export interface StudioPriceIndexOffer {
+ readonly provider: string; readonly providerName: string; readonly model: string; readonly name: string; readonly operationClass: OperationClass;
+ readonly listed: { readonly micros: number | null; readonly rateMicros: number | null; readonly unit: string | null; readonly outputRateMicros: number | null; readonly line: string; readonly source: StudioReferenceSource | null };
+ readonly reference: StudioReferenceQuote & { readonly line: string };
+ readonly standing: "picked" | "fallback" | "eligible" | "excluded";
+ readonly standingLine: string;
+ readonly hold: string | null;
+}
+export interface StudioPriceIndexView {
+ readonly kind: StudioKindId; readonly kindLabel: string; readonly use: StudioUse;
+ readonly title: string; readonly referenceJob: string; readonly pick: string; readonly runDifference: string;
+ readonly referenceClass: OperationClass; readonly referenceClassLine: string;
+ readonly labels: { readonly work: string; readonly use: string; readonly listed: string; readonly reference: string; readonly standing: string; readonly fallbacks: string; readonly noFallbacks: string; readonly revision: string };
+ readonly kinds: readonly { readonly id: StudioKindId; readonly label: string }[];
+ readonly uses: readonly { readonly id: StudioUse; readonly label: string }[];
+ readonly fallbackOrder: readonly string[]; readonly catalogRevision: string;
+ readonly unmatchedCount: number; readonly unmatchedLine: string;
+ readonly groups: readonly { readonly identity: string | null; readonly label: string; readonly offers: readonly StudioPriceIndexOffer[] }[];
+}
+export interface StudioPriceIndexOptions {
+ readonly quotes: StudioReferenceQuotePort; readonly holdOf?: StudioHoldLookup; readonly catalog?: ProviderCatalog; readonly now?: number;
+}
+
+function sourceOf(source: FactSource): StudioReferenceSource {
+ return { label: source.title ?? source.url ?? source.kind, url: source.url ?? null, observedAt: source.observedAt };
+}
+function sourceLine(source: StudioReferenceSource | null): string {
+ return source === null ? "Source and date not known." : `Source: ${source.label}. ${source.dateKind === "valid_from" ? "Valid from" : "Date"}: ${source.observedAt}.`;
+}
+function exclusionLine(code: string | undefined): string {
+ switch (code) {
+  case "licence_unknown": return "Excluded: commercial terms are not confirmed.";
+  case "licence_prohibited": return "Excluded: commercial use is prohibited.";
+  case "credential_missing": case "credential_revoked": return "Excluded: the provider key is not saved.";
+  case "credential_failing": return "Excluded: the provider refused the key.";
+  case "capability_missing": return "Excluded: the model cannot do this work.";
+  case "capability_unknown": return "Excluded: the model's ability to do this work is not confirmed.";
+  case "removal_date_passed": return "Excluded: the model is retired.";
+  case "no_quote": case "invalid_quote": return "Excluded: no comparable reference price is known.";
+  case "not_permitted": return "Excluded: the studio cannot use this route.";
+  default: return "Excluded: the studio cannot use this offer.";
+ }
+}
+
+export async function studioPriceIndexView(db: StateDatabase, accountId: string, kindId: StudioKindId, use: StudioUse, options: StudioPriceIndexOptions): Promise<StudioPriceIndexView> {
+ const kind = studioKind(kindId);
+ if (kind === null) throw new Error("unknown studio kind");
+ const catalog = options.catalog ?? loadProviderCatalog();
+ const cls = kind.classes[0]!;
+ const entries = catalog.forClass(cls);
+ const quotes = await studioReferenceQuotesFor(catalog, [cls], options.quotes);
+ const credentials = selectionCredentials(await studioCredentialStandings(db, accountId, entries.map((entry) => entry.provider)));
+ const standing = studioEstimateSelection(catalog, credentials, [cls], use === "commercial", new Date(options.now ?? Date.now()).toISOString().slice(0, 10), { draft: "any", referenceQuotes: quotes, ...(options.holdOf === undefined ? {} : { holdOf: options.holdOf }) })[0]!;
+ const result = standing.selection;
+ const selected = result?.status === "selected" ? result : null;
+ const chosen = selected?.chosen;
+ const groups = new Map<string, { identity: string | null; label: string; offers: StudioPriceIndexOffer[] }>();
+ let unmatchedCount = 0;
+ for (const entry of entries) {
+  const quote = quotes.find((item) => item.provider === entry.provider && item.model === entry.model && item.operationClass === cls)!;
+  const listed = studioListedJobPrice(entry, cls).micros;
+  const listedSource = "value" in entry.listPrice ? sourceOf(entry.listPrice.source) : null;
+  const units: Record<string, string> = { per_second_output: "per second", per_minute_output: "per minute", per_image: "per image", per_megapixel: "per megapixel", per_request: "per request", per_output: "per output", per_model: "per model", per_1k_characters: "per 1,000 characters", per_million_input_tokens: "per million input tokens", per_million_output_tokens: "per million output tokens", unstated: "with unit not stated" };
+  const rate = "value" in entry.listPrice ? entry.listPrice.value : null;
+  const listedLine = rate === null ? `Listed price unknown. ${sourceLine(listedSource)}` : `Listed price: ${studioMoney(rate.amountMicroUsd)} ${units[rate.unit]}${rate.outputAmountMicroUsd === undefined ? "" : ` and ${studioMoney(rate.outputAmountMicroUsd)} per million output tokens`}.${listed === null ? " Reference price cannot be compared." : ` Reference price: ${studioMoney(listed)}.`} ${sourceLine(listedSource)}`;
+  const referenceLine = quote.basis === "vendor_prices_each_request" ? `The vendor prices each request. ${sourceLine(quote.source)}` : quote.maximumMicroUsd === null ? `Reference price unknown. ${sourceLine(quote.source)}` : `Bound reference price: ${studioMoney(quote.maximumMicroUsd)}, based on ${studioQuoteBasis(quote)}. ${sourceLine(quote.source)}`;
+  const evaluation = result?.status === "refused" ? undefined : result?.considered.find((item) => item.provider === entry.provider && item.model === entry.model);
+  const eligibility = standing.eligibility.status === "refused" ? undefined : standing.eligibility.considered.find((item) => item.provider === entry.provider && item.model === entry.model);
+  const isPick = chosen?.provider === entry.provider && chosen.model === entry.model;
+  const isFallback = selected?.fallbacks.some((item) => item.provider === entry.provider && item.model === entry.model) ?? false;
+  const hold = options.holdOf?.(entry.provider, cls) ?? null;
+  const excluded = evaluation?.excluded ?? eligibility?.excluded;
+  const status: StudioPriceIndexOffer["standing"] = isPick ? "picked" : isFallback ? "fallback" : excluded ? "excluded" : "eligible";
+  const standingLine = status === "picked" ? "Picked for the reference job." : status === "fallback" ? "Fallback for the reference job." : status === "eligible" ? "Eligible for the reference job." : hold?.kind === "deferred" || hold?.kind === "mesh_delivery" ? `Excluded: the studio holds this route: ${hold.reason}.` : exclusionLine(excluded?.code);
+  const identity = "value" in entry.identity ? entry.identity.value : null;
+  if (identity === null) unmatchedCount++;
+  const key = identity === null ? "unmatched" : `identity:${identity.id}`;
+  let group = groups.get(key);
+  if (group === undefined) { group = { identity: identity?.id ?? null, label: identity?.name ?? "Not matched across providers", offers: [] }; groups.set(key, group); }
+  group.offers.push({
+   provider: entry.provider, providerName: PROVIDER_RECORDS[entry.provider]?.name ?? entry.provider, model: entry.model, name: entry.name, operationClass: cls,
+   listed: { micros: listed, rateMicros: rate?.amountMicroUsd ?? null, unit: rate?.unit ?? null, outputRateMicros: rate?.outputAmountMicroUsd ?? null, line: listedLine, source: listedSource }, reference: { ...quote, line: referenceLine }, standing: status, standingLine,
+   hold: hold?.kind === "result_route_unverified" ? `The studio holds this route: ${hold.reason}. ${hold.sentence}` : null
+  });
+ }
+ const pickedEntry = chosen === undefined ? undefined : catalog.entry(chosen.provider, chosen.model);
+ const pickedQuote = chosen === undefined ? undefined : quotes.find((quote) => quote.provider === chosen.provider && quote.model === chosen.model && quote.operationClass === cls);
+ const amount = pickedEntry === undefined || pickedQuote === undefined ? null : studioEstimateAmount(pickedEntry, cls, pickedQuote);
+ const pickedHold = chosen === undefined ? null : options.holdOf?.(chosen.provider, cls) ?? null;
+ const pick = pickedEntry === undefined ? (OPERATION_CLASSES[cls].routedByPrice ? "No estimate pick is available for this work." : "Checks keep the model their controls were confirmed on.") : `The estimate picks ${pickedEntry.name} on ${PROVIDER_RECORDS[pickedEntry.provider]?.name ?? pickedEntry.provider} at ${amount === null ? "an unknown price" : studioMoney(amount)}, based on ${studioQuoteBasis(pickedQuote)}.${pickedHold?.kind === "result_route_unverified" ? ` The studio holds this route: ${pickedHold.reason}.` : ""}`;
+ return {
+  kind: kind.id, kindLabel: kind.label, use, title: "Prices", referenceJob: PROVIDER_CATEGORIES.find((category) => category.id === kind.category)!.referenceWords,
+  referenceClass: cls, referenceClassLine: `This estimate uses ${OPERATION_CLASSES[cls].job.toLowerCase()} as its reference for this kind of work.`,
+  labels: { work: "Kind of work", use: "Use", listed: "Listed price", reference: "Reference price", standing: "Standing", fallbacks: "Fallback order", noFallbacks: "No fallback is available for this estimate.", revision: "Catalog revision" },
+  kinds: STUDIO_KINDS.map(({ id, label }) => ({ id, label })), uses: [{ id: "commercial", label: "Commercial" }, { id: "non_commercial", label: "Noncommercial" }],
+  pick, runDifference: "Atlas Cloud prices the exact request when it runs, so a run may pick it.", fallbackOrder: selected?.fallbacks.map((item) => `${catalog.entry(item.provider, item.model)?.name ?? item.model} on ${PROVIDER_RECORDS[item.provider]?.name ?? item.provider}`) ?? [],
+  catalogRevision: catalog.revision, unmatchedCount, unmatchedLine: `${unmatchedCount} ${unmatchedCount === 1 ? "offer is" : "offers are"} not matched across providers.`, groups: [...groups.values()]
+ };
+}
+
+/** The cheapest known reference per provider and kind for setup's tie-break. */
+export async function studioKindReferencePrices(catalog: ProviderCatalog, port: StudioReferenceQuotePort): Promise<(provider: string, kind: StudioKindId) => number | null> {
+ const values = new Map<string, number>();
+ for (const kind of STUDIO_KINDS) {
+  const cls = kind.classes[0]!;
+  const quotes = await studioReferenceQuotesFor(catalog, [cls], port);
+  for (const quote of quotes) {
+   const entry = catalog.entry(quote.provider, quote.model);
+   const amount = entry === undefined ? null : studioEstimateAmount(entry, cls, quote);
+   if (amount === null || !Number.isSafeInteger(amount) || amount < 0) continue;
+   const key = JSON.stringify([quote.provider, kind.id]);
+   values.set(key, Math.min(values.get(key) ?? amount, amount));
+  }
+ }
+ return (provider, kind) => values.get(JSON.stringify([provider, kind])) ?? null;
+}

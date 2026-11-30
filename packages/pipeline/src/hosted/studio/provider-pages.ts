@@ -19,6 +19,44 @@ export { studioClassReadiness } from "./class-readiness.ts";
 import { studioRequestShape } from "./request-shape.ts";
 import type { StudioGenerationRequest, StudioMediaRequestDraft } from "./contract.ts";
 import { studioListedJobPrice } from "./listed-price.ts";
+import { selectionCredentials, studioCredentialStandings } from "./credential-standing.ts";
+import type { StudioReferenceQuote, StudioReferenceQuotePort } from "./reference-quote.ts";
+import type { StudioRouteHold } from "./route-hold.ts";
+import type { StudioUse } from "./provider-use.ts";
+
+export type StudioHoldLookup = (provider: string, operationClass: OperationClass) => StudioRouteHold | null;
+
+/** Read each relevant reference once per view. */
+export async function studioReferenceQuotesFor(catalog: ProviderCatalog, classes: readonly OperationClass[], port: StudioReferenceQuotePort): Promise<readonly StudioReferenceQuote[]> {
+ return Promise.all(classes.flatMap((cls) => catalog.forClass(cls).map(async (entry) => {
+  const quote = await port.quote(entry, cls);
+  if (quote.provider !== entry.provider || quote.model !== entry.model || quote.operationClass !== cls) throw new Error("reference quote does not match its offer");
+  if (entry.provider === "atlasCloud" && (quote.basis !== "vendor_prices_each_request" || quote.maximumMicroUsd !== null)) throw new Error("Atlas Cloud reference quote cannot be bound");
+  if ((quote.basis === "none" || quote.basis === "vendor_prices_each_request") && quote.maximumMicroUsd !== null) throw new Error("unbound reference quote carries a maximum");
+  if (quote.basis !== "none" && quote.basis !== "vendor_prices_each_request" && (quote.source === null || !Number.isSafeInteger(quote.maximumMicroUsd) || quote.maximumMicroUsd === null || quote.maximumMicroUsd < 1)) throw new Error("bound reference quote lacks a source or a positive maximum");
+  return quote;
+ })));
+}
+
+export function studioEstimateAmount(entry: CatalogEntry, cls: OperationClass, quote: StudioReferenceQuote): number | null {
+ if (quote.basis === "vendor_prices_each_request") return studioListedJobPrice(entry, cls).micros;
+ if (quote.basis === "none") return null;
+ return quote.maximumMicroUsd;
+}
+
+export function studioQuoteBasis(quote: StudioReferenceQuote | undefined): string {
+ switch (quote?.basis) {
+  case "catalog_rate": return "the provider's sourced rate";
+  case "token_rate": return "the provider's sourced token rates";
+  case "tariff": return "the installed tariff";
+  case "vendor_prices_each_request": return "the listed price";
+  default: return "listed prices";
+ }
+}
+
+function selectionQuoteFor(quotes: readonly StudioReferenceQuote[] | undefined, provider: string, model: string, cls: OperationClass): StudioReferenceQuote | undefined {
+ return quotes?.find((quote) => quote.provider === provider && quote.model === model && quote.operationClass === cls);
+}
 
 
 export interface StudioClassStanding {
@@ -27,26 +65,27 @@ export interface StudioClassStanding {
  readonly selection: ProviderSelection | null;
 }
 
-/** Use the admission selector for both eligibility and ordering; do not rank unknown prices. */
-export function studioProviderStanding(
+/** Use the admission selector for eligibility and reference-price ordering. */
+export function studioEstimateSelection(
  catalog: ProviderCatalog,
  credentials: readonly CredentialState[],
  classes: readonly OperationClass[],
  commercial: boolean,
  nowDate: string,
- options: { readonly pin?: { readonly identity: string } | { readonly provider: string; readonly model: string }; readonly draft?: StudioMediaRequestDraft | StudioGenerationRequest | "any" | null } = {},
+ options: { readonly pin?: { readonly identity: string } | { readonly provider: string; readonly model: string }; readonly draft?: StudioMediaRequestDraft | StudioGenerationRequest | "any" | null; readonly referenceQuotes?: readonly StudioReferenceQuote[]; readonly holdOf?: StudioHoldLookup } = {},
 ): readonly StudioClassStanding[] {
  return classes.map((operationClass) => {
   const entries = catalog.forClass(operationClass);
   const candidates = entries.map(({ provider, model }) => ({ provider, model }));
   const permitted = entries.filter((entry) => {
-   if (studioRouteFor(entry.provider, operationClass) === null || studioClassHold(operationClass) !== null) return false;
+   const hold = options.holdOf?.(entry.provider, operationClass);
+   if (studioRouteFor(entry.provider, operationClass) === null || studioClassHold(operationClass) !== null || hold?.kind === "mesh_delivery" || hold?.kind === "deferred") return false;
    const shape = studioRequestShape(entry, options.draft === "any" ? undefined : options.draft);
    return shape.usable || (options.draft === "any" && shape.reason === "depends_on_request");
   }).map(({ provider, model }) => ({ provider, model }));
   const base: SelectionInput = {
    accountId: "listed-prices", candidates,
-   rule: { mode: options.pin === undefined ? "cheapest_eligible" : "pinned", permitted, fallback: false, estimates: false, ...(options.pin === undefined ? {} : { pin: options.pin }) },
+   rule: { mode: options.pin === undefined ? "cheapest_eligible" : "pinned", permitted, fallback: options.referenceQuotes !== undefined, estimates: false, ...(options.pin === undefined ? {} : { pin: options.pin }) },
    requirements: { generatorProhibited: false, capabilities: OPERATION_CLASSES[operationClass].requiredCapabilities, limits: {}, commercialUse: commercial },
    catalog: { kind: "consulted", revision: catalog.revision, entries, nowDate }, credentials,
    quotes: candidates.map((candidate, index) => ({ ...candidate, ref: `eligibility-${index}`, accountId: "listed-prices", maximumMicroUsd: 1, source: "provider_facts", current: true })),
@@ -55,13 +94,18 @@ export function studioProviderStanding(
   const eligibility = selectProvider(base);
   if (eligibility.status === "refused") return { operationClass, eligibility, selection: null };
   const eligible = eligibility.considered.filter((item) => item.excluded === undefined);
-  const offers = eligible.map((item) => ({ item, price: studioListedJobPrice(entries.find((entry) => entry.provider === item.provider && entry.model === item.model)!, operationClass) }));
-  if ((!OPERATION_CLASSES[operationClass].routedByPrice && options.pin === undefined) || offers.length === 0 ||
-   offers.some(({ price }) => !price.comparable || price.micros === null || price.micros >= Number.MAX_SAFE_INTEGER)) return { operationClass, eligibility, selection: null };
-  const quotes: SelectionInput["quotes"] = offers.map(({ item, price }, index) => ({
-   provider: item.provider, model: item.model, ref: `listed-${index}`, accountId: "listed-prices",
-   maximumMicroUsd: price.micros! + 1, source: "provider_facts", current: true,
-  }));
+  if (!OPERATION_CLASSES[operationClass].routedByPrice && options.pin === undefined) return { operationClass, eligibility, selection: null };
+  if (options.referenceQuotes === undefined) {
+   const offers = eligible.map((item) => ({ item, price: studioListedJobPrice(entries.find((entry) => entry.provider === item.provider && entry.model === item.model)!, operationClass) }));
+   if (offers.length === 0 || offers.some(({ price }) => !price.comparable || price.micros === null || price.micros >= Number.MAX_SAFE_INTEGER)) return { operationClass, eligibility, selection: null };
+   const quotes: SelectionInput["quotes"] = offers.map(({ item, price }, index) => ({ provider: item.provider, model: item.model, ref: `listed-${index}`, accountId: "listed-prices", maximumMicroUsd: price.micros! + 1, source: "provider_facts", current: true }));
+   return { operationClass, eligibility, selection: selectProvider({ ...base, quotes }) };
+  }
+  const quotes: SelectionInput["quotes"] = entries.flatMap((entry, index) => {
+   const quote = selectionQuoteFor(options.referenceQuotes, entry.provider, entry.model, operationClass);
+   const amount = quote === undefined ? null : studioEstimateAmount(entry, operationClass, quote);
+   return amount === null || !Number.isSafeInteger(amount) || amount < 0 ? [] : [{ provider: entry.provider, model: entry.model, ref: `reference-${index}`, accountId: "listed-prices", maximumMicroUsd: Math.max(1, amount), source: "provider_facts" as const, current: true }];
+  });
   return { operationClass, eligibility, selection: selectProvider({ ...base, quotes }) };
  });
 }
@@ -121,6 +165,9 @@ export interface StudioProviderPageOptions {
  readonly operationClass?: OperationClass; readonly draft?: StudioMediaRequestDraft | StudioGenerationRequest | "any" | null;
  readonly pin?: { readonly identity: string } | { readonly provider: string; readonly model: string };
  readonly affiliates?: Readonly<Record<string, AffiliateLink | null>>;
+ readonly use?: StudioUse; readonly quotes?: StudioReferenceQuotePort; readonly holdOf?: StudioHoldLookup;
+ /** Reference facts shared across the rows of one view. */
+ readonly referenceQuotes?: readonly StudioReferenceQuote[];
 }
 
 export interface StudioModelPageView {
@@ -202,14 +249,7 @@ export function studioModelLimits(entry: CatalogEntry, category: StudioCategoryI
 }
 
 async function credentialsFor(db: StateDatabase, accountId: string, providers: readonly string[]): Promise<CredentialState[]> {
- return Promise.all([...new Set(providers)].map(async (provider): Promise<CredentialState> => {
-  const stored = await db.get<{ schema: number; revision: number; state: string }>(`providerCredentials/${hostedCredentialDocumentId(accountId, provider)}`);
-  if (stored === null || stored.schema !== 1 || !Number.isSafeInteger(stored.revision) || stored.revision < 1) return { provider, state: "missing" };
-  if (stored.state === "revoked") return { provider, state: "revoked" };
-  if (stored.state !== "active") return { provider, state: "missing" };
-  const probe = await readProviderProbe(db, accountId, provider);
-  return { provider, state: probeCredentialState(probe, stored.revision) === "failing" ? "failing" : "active" };
- }));
+ return selectionCredentials(await studioCredentialStandings(db, accountId, providers));
 }
 
 const CAPABILITY_WORDS: Readonly<Record<ModelCapability, string>> = {
@@ -276,7 +316,7 @@ function sourceDetails(entries: readonly CatalogEntry[], timeZone: string): { so
  }
  return { sources: [...lines], sourceLinks: [...links.values()] };
 }
-function jobStanding(entry: CatalogEntry, standing: StudioClassStanding, catalog: ProviderCatalog): StudioJobStanding {
+function jobStanding(entry: CatalogEntry, standing: StudioClassStanding, catalog: ProviderCatalog, options: StudioProviderPageOptions = {}): StudioJobStanding {
  const cls = standing.operationClass;
  const job = OPERATION_CLASSES[cls].job;
  const considered = standing.eligibility.status === "refused" ? undefined : standing.eligibility.considered.find((item) => item.provider === entry.provider && item.model === entry.model);
@@ -293,6 +333,7 @@ function jobStanding(entry: CatalogEntry, standing: StudioClassStanding, catalog
   const phrase = missing === undefined ? "do this work" : CAPABILITY_WORDS[missing];
   line = exclusion.code === "capability_missing" ? `Not picked: it cannot ${phrase}.` : `Not picked: it is not confirmed that it can ${phrase}.`;
  } else if (exclusion !== undefined) line = "Not picked: the studio cannot use it yet.";
+ else if (options.referenceQuotes !== undefined && standing.selection?.status !== "refused" && standing.selection?.considered.find((candidate) => candidate.provider === entry.provider && candidate.model === entry.model)?.excluded?.code === "no_quote") line = "Not picked: no comparable reference price is known.";
  else if (cls === "gate-instrument" && standing.selection === null) line = "Checks that hold a decision keep the model their controls were confirmed on. The studio does not swap it for a cheaper one.";
  else if (standing.selection?.status !== "selected") line = studioListedJobPrice(entry, cls).comparable
   ? "The studio picks from the prices quoted when the work runs." : "Its listed price cannot be compared.";
@@ -300,13 +341,20 @@ function jobStanding(entry: CatalogEntry, standing: StudioClassStanding, catalog
   const chosen = standing.selection.chosen;
   const chosenName = catalog.entry(chosen.provider, chosen.model)?.name ?? chosen.model;
   const chosenRow = standing.selection.considered.find((item) => item.provider === chosen.provider && item.model === chosen.model);
-  if (chosen.provider === entry.provider && chosen.model === entry.model) { stamp = "passed"; line = `Picked first for ${job}: the lowest listed price among the models that can do it.`; }
+  if (chosen.provider === entry.provider && chosen.model === entry.model) {
+   const quote = selectionQuoteFor(options.referenceQuotes, entry.provider, entry.model, cls);
+   const hold = options.holdOf?.(entry.provider, cls);
+   stamp = hold?.kind === "result_route_unverified" ? "held" : "passed";
+   line = options.referenceQuotes === undefined ? `Picked first for ${job}: the lowest listed price among the models that can do it.` : `Picked first for ${job} using ${studioQuoteBasis(quote)}.${hold?.kind === "result_route_unverified" ? ` The studio holds this route: ${hold.reason}.` : ""}`;
+  }
   else {
    const other = standing.selection.considered.find((item) => item.provider === entry.provider && item.model === entry.model);
    const tied = other?.quote?.maximumMicroUsd === chosen.quote.maximumMicroUsd;
-   line = tied && chosenRow?.tieBrokenBy ? `Not picked: ${chosenName} on ${providerName(chosen.provider)} lists the same and can also ${CAPABILITY_WORDS[chosenRow.tieBrokenBy]}.`
-    : tied ? `Not picked: ${chosenName} on ${providerName(chosen.provider)} lists the same and comes first.`
-     : `Not picked: ${chosenName} on ${providerName(chosen.provider)} lists less.`;
+   const quote = selectionQuoteFor(options.referenceQuotes, chosen.provider, chosen.model, cls);
+   line = options.referenceQuotes !== undefined ? `Not picked: ${chosenName} on ${providerName(chosen.provider)} comes first using ${studioQuoteBasis(quote)}.`
+    : tied && chosenRow?.tieBrokenBy ? `Not picked: ${chosenName} on ${providerName(chosen.provider)} lists the same and can also ${CAPABILITY_WORDS[chosenRow.tieBrokenBy]}.`
+     : tied ? `Not picked: ${chosenName} on ${providerName(chosen.provider)} lists the same and comes first.`
+      : `Not picked: ${chosenName} on ${providerName(chosen.provider)} lists less.`;
   }
  }
  return { operationClass: cls, job, stamp, line };
@@ -321,12 +369,16 @@ function modelRow(entry: CatalogEntry, catalog: ProviderCatalog, credentials: re
  const cls = options.operationClass && entry.operationClasses.includes(options.operationClass) ? options.operationClass : entry.operationClasses[0]!;
  const category = categoryOfClass(cls);
  const categoryRecord = PROVIDER_CATEGORIES.find((item) => item.id === category)!;
- const stands = studioProviderStanding(catalog, credentials, entry.operationClasses, options.commercial ?? true, new Date(options.now ?? Date.now()).toISOString().slice(0, 10), options);
- const routed = entry.operationClasses.some((item) => studioRouteFor(entry.provider, item) !== null && studioClassHold(item) === null);
+ const stands = studioEstimateSelection(catalog, credentials, entry.operationClasses, options.use === undefined ? options.commercial ?? true : options.use === "commercial", new Date(options.now ?? Date.now()).toISOString().slice(0, 10), options);
+ const routed = entry.operationClasses.some((item) => {
+  const hold = options.holdOf?.(entry.provider, item);
+  return studioRouteFor(entry.provider, item) !== null && studioClassHold(item) === null && hold?.kind !== "deferred" && hold?.kind !== "mesh_delivery";
+ });
  const capable = entry.operationClasses.some((item) => OPERATION_CLASSES[item].requiredCapabilities.every((cap) => "value" in entry.capabilities[cap] && entry.capabilities[cap].value));
  const retired = "value" in entry.deprecation && entry.deprecation.value.status === "removed";
- let status = retired ? "Retired." : !routed ? "Listed. The studio cannot use it yet." : !capable ? "Listed. What it can do is not confirmed." : commercialOf(entry) !== "Allowed" ? "The studio uses this for work marked non-commercial only." : "The studio uses this.";
- const statusStamp = retired ? "stale" : !routed || !capable ? "pending" : commercialOf(entry) !== "Allowed" ? "held" : "passed";
+ const hold = options.holdOf?.(entry.provider, cls);
+ let status = retired ? "Retired." : !routed ? "Listed. The studio cannot use it yet." : !capable ? "Listed. What it can do is not confirmed." : hold?.kind === "result_route_unverified" ? `The studio holds this route: ${hold.reason}.` : commercialOf(entry) !== "Allowed" ? "The studio uses this for work marked non-commercial only." : "The studio uses this.";
+ const statusStamp = retired ? "stale" : !routed || !capable ? "pending" : hold?.kind === "result_route_unverified" || commercialOf(entry) !== "Allowed" ? "held" : "passed";
  if ("value" in entry.deprecation && entry.deprecation.value.status === "deprecated" && entry.deprecation.value.date !== undefined) status += ` Retiring on ${studioDayMonth(entry.deprecation.value.date, options.timeZone ?? "UTC")}.`;
  const identity = identityOf(entry);
  const alsoOfferedBy = identity === null ? [] : catalog.entries.filter((other) => identityOf(other) === identity && other.provider !== entry.provider).map((other) => ({ provider: other.provider, providerName: providerName(other.provider) }));
@@ -334,7 +386,7 @@ function modelRow(entry: CatalogEntry, catalog: ProviderCatalog, credentials: re
   provider: entry.provider, providerName: providerName(entry.provider), model: entry.model, name: entry.name, path: `/account/providers/${encodeURIComponent(entry.provider)}/models/${encodeURIComponent(entry.model)}`, category, status, statusStamp,
   facts: categoryRecord.facts.map((cap) => ({ phrase: CAPABILITY_LABELS[cap], value: !("value" in entry.capabilities[cap]) ? "Not confirmed" : entry.capabilities[cap].value ? "Yes" : "No" })),
   listed: listedRate(entry), referenceMicros: studioListedJobPrice(entry, cls).micros, commercial: commercialOf(entry),
-  standing: stands.map((stand) => jobStanding(entry, stand, catalog)),
+  standing: stands.map((stand) => jobStanding(entry, stand, catalog, options)),
   language: category === "language" ? languageSummary(entry) : null,
   alsoOfferedBy, alsoOfferedByLine: alsoOfferedByLineOf(alsoOfferedBy.map((item) => item.providerName))
  };
@@ -361,7 +413,8 @@ export async function studioModelPageView(
   entry: (p, m) => offers.find((item) => item.provider === p && item.model === m),
   forClass: (c) => offers.filter((item) => item.operationClasses.includes(c)),
  };
- const standing = studioProviderStanding(subset, credentials, [operationClass], options.commercial ?? true,
+ if (options.quotes !== undefined) options = { ...options, referenceQuotes: await studioReferenceQuotesFor(catalog, [...new Set(catalog.entries.flatMap((item) => item.operationClasses))], options.quotes) };
+ const standing = studioEstimateSelection(subset, credentials, [operationClass], options.use === undefined ? options.commercial ?? true : options.use === "commercial",
   new Date(options.now ?? Date.now()).toISOString().slice(0, 10), options)[0]!;
  const selection = standing.selection;
  const chosen = selection?.status === "selected" ? selection.chosen : null;
@@ -377,19 +430,25 @@ export async function studioModelPageView(
   else if (eligible?.excluded?.code === "credential_failing") studio = `Not picked: your ${providerName(item.provider)} key is not working.`;
   else if (eligible?.excluded?.code === "removal_date_passed") studio = "Not picked: retired.";
   else if (eligible?.excluded?.code === "licence_unknown" || eligible?.excluded?.code === "licence_prohibited") studio = "Not picked for commercial work: its terms do not say it may be used.";
-  else if (eligible?.excluded !== undefined) studio = jobStanding(item, standing, subset).line;
+  else if (eligible?.excluded !== undefined) studio = jobStanding(item, standing, subset, options).line;
+  else if (options.referenceQuotes !== undefined && selection?.status !== "refused" && selection?.considered.find((candidate) => candidate.provider === item.provider && candidate.model === item.model)?.excluded?.code === "no_quote") studio = "Not picked: no comparable reference price is known.";
   else if (chosen === null && !OPERATION_CLASSES[operationClass].routedByPrice) studio = "Checks that hold a decision keep the model their controls were confirmed on. The studio does not swap it for a cheaper one.";
   else if (chosen === null) studio = studioListedJobPrice(item, operationClass).comparable
    ? "The studio picks from the prices quoted when the work runs." : "Its listed price cannot be compared.";
   else if (chosen.provider === item.provider && chosen.model === item.model) {
    const tied = selection?.status === "selected" && selection.considered.some((candidate) => candidate.excluded === undefined &&
     (candidate.provider !== item.provider || candidate.model !== item.model) && candidate.quote?.maximumMicroUsd === chosen.quote.maximumMicroUsd);
-   studio = selectedResult?.tieBrokenBy ? `Uses this one: it lists the same and can also ${CAPABILITY_WORDS[selectedResult.tieBrokenBy]}.`
-    : tied ? "Uses this one: it lists the same and comes first." : "Uses this one: it lists least for this model.";
+   const pickedQuote = selectionQuoteFor(options.referenceQuotes, item.provider, item.model, operationClass);
+   const hold = options.holdOf?.(item.provider, operationClass);
+   studio = options.referenceQuotes !== undefined ? `Uses this one based on ${studioQuoteBasis(pickedQuote)}.${hold?.kind === "result_route_unverified" ? ` The studio holds this route: ${hold.reason}.` : ""}`
+    : selectedResult?.tieBrokenBy ? `Uses this one: it lists the same and can also ${CAPABILITY_WORDS[selectedResult.tieBrokenBy]}.`
+     : tied ? "Uses this one: it lists the same and comes first." : "Uses this one: it lists least for this model.";
   } else {
    const chosenEntry = offers.find((candidate) => candidate.provider === chosen.provider && candidate.model === chosen.model)!;
    const samePrice = studioListedJobPrice(item, operationClass).micros === studioListedJobPrice(chosenEntry, operationClass).micros;
-   studio = samePrice ? selectedResult?.tieBrokenBy ? `Not used: ${providerName(chosen.provider)} lists the same and can also ${CAPABILITY_WORDS[selectedResult.tieBrokenBy]}.` : `Not used: ${providerName(chosen.provider)} lists the same and comes first.` : `Not used: ${providerName(chosen.provider)} lists less for the same model.`;
+   const pickedQuote = selectionQuoteFor(options.referenceQuotes, chosen.provider, chosen.model, operationClass);
+   studio = options.referenceQuotes !== undefined ? `Not used: ${providerName(chosen.provider)} comes first based on ${studioQuoteBasis(pickedQuote)}.`
+    : samePrice ? selectedResult?.tieBrokenBy ? `Not used: ${providerName(chosen.provider)} lists the same and can also ${CAPABILITY_WORDS[selectedResult.tieBrokenBy]}.` : `Not used: ${providerName(chosen.provider)} lists the same and comes first.` : `Not used: ${providerName(chosen.provider)} lists less for the same model.`;
   }
   const commercial = "value" in item.licence.commercialUse ? item.licence.commercialUse.value === "allowed" ? "Allowed" : "Not allowed" : "Not cleared";
   const referenceMicros = studioListedJobPrice(item, operationClass).micros;
@@ -449,7 +508,8 @@ export async function studioProvidersView(db: StateDatabase, accountId: string, 
  const entries = catalog.entries.filter((entry) => entry.operationClasses.some((cls) => categoryOfClass(cls) === category));
  const credentials = await credentialsFor(db, accountId, catalog.entries.map((entry) => entry.provider));
  const classes = [...new Set(entries.flatMap((entry) => entry.operationClasses).filter((cls) => categoryOfClass(cls) === category))];
- const standing = studioProviderStanding(catalog, credentials, classes, options.commercial ?? true, new Date(options.now ?? Date.now()).toISOString().slice(0, 10), options);
+ if (options.quotes !== undefined) options = { ...options, referenceQuotes: await studioReferenceQuotesFor(catalog, classes, options.quotes) };
+ const standing = studioEstimateSelection(catalog, credentials, classes, options.use === undefined ? options.commercial ?? true : options.use === "commercial", new Date(options.now ?? Date.now()).toISOString().slice(0, 10), options);
  const picks = standing.map((item) => {
   if (item.operationClass === "gate-instrument" && options.pin === undefined) return "Checks that hold a decision keep the model their controls were confirmed on. The studio does not swap it for a cheaper one.";
   const job = OPERATION_CLASSES[item.operationClass].job;
@@ -457,7 +517,10 @@ export async function studioProvidersView(db: StateDatabase, accountId: string, 
   if (item.selection?.status === "selected") {
    const chosen = item.selection.chosen;
    const entry = catalog.entry(chosen.provider, chosen.model)!;
-   return `For ${lower}, the studio picks ${entry.name} on ${providerName(entry.provider)}: ${studioMoney(studioListedJobPrice(entry, item.operationClass).micros!)} for ${selected.referenceWords} at listed prices.`;
+   const quote = selectionQuoteFor(options.referenceQuotes, entry.provider, entry.model, item.operationClass);
+   const amount = options.referenceQuotes === undefined ? studioListedJobPrice(entry, item.operationClass).micros : quote === undefined ? null : studioEstimateAmount(entry, item.operationClass, quote);
+   const hold = options.holdOf?.(entry.provider, item.operationClass);
+   return `For ${lower}, the studio picks ${entry.name} on ${providerName(entry.provider)}: ${amount === null ? "price unknown" : studioMoney(amount)} for ${selected.referenceWords}, based on ${studioQuoteBasis(quote)}.${hold?.kind === "result_route_unverified" ? ` The studio holds this route: ${hold.reason}.` : ""}`;
   }
   const eligible = item.eligibility.status === "refused" ? [] : item.eligibility.considered.filter((candidate) => candidate.excluded === undefined);
   return eligible.length === 0 ? `For ${lower}, nothing the studio can use is set up yet.` : `For ${lower}, the studio asks for a quote when the work runs: its listed prices cannot be compared.`;
@@ -493,6 +556,7 @@ export async function studioProviderPageView(db: StateDatabase, accountId: strin
  if (record === undefined) return null;
  const catalog = options.catalog ?? loadProviderCatalog();
  const entries = catalog.entries.filter((entry) => entry.provider === provider);
+ if (options.quotes !== undefined) options = { ...options, referenceQuotes: await studioReferenceQuotesFor(catalog, [...new Set(entries.flatMap((item) => item.operationClasses))], options.quotes) };
  const credentials = await credentialsFor(db, accountId, catalog.entries.map((entry) => entry.provider));
  const key = await keyState(db, accountId, provider, options.timeZone ?? "UTC");
  const affiliate = (options.affiliates ?? AFFILIATE_LINKS)[provider];

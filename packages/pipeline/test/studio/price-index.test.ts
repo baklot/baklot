@@ -1,0 +1,96 @@
+import { expect, test } from "bun:test";
+import { OPERATION_CLASSES, type OperationClass } from "../../../core/src/operation-classes.ts";
+import { selectProvider } from "../../../core/src/provider-selection.ts";
+import type { CatalogEntry } from "../../../core/src/provider-catalog-entry.ts";
+import { hostedCredentialDocumentId } from "../../src/hosted/credential-identity.ts";
+import { MemoryStateDatabase } from "../../src/hosted/memory-state.ts";
+import { loadProviderCatalog, type ProviderCatalog } from "../../src/hosted/provider-catalog.ts";
+import { studioPriceIndexView, studioKindReferencePrices } from "../../src/hosted/studio/price-index.ts";
+import { studioEstimateSelection } from "../../src/hosted/studio/provider-pages.ts";
+import type { StudioReferenceQuotePort } from "../../src/hosted/studio/reference-quote.ts";
+
+const source = { kind: "provider_document" as const, url: "https://example.test/rates", observedAt: "2026-11-15" };
+function fixture() {
+ const base = loadProviderCatalog().forClass("shot-video").find((entry) => entry.provider === "kie" && "value" in entry.capabilities.startFrame && entry.capabilities.startFrame.value && "value" in entry.capabilities.imageToVideo && entry.capabilities.imageToVideo.value)!;
+ if (!base) throw new Error("missing usable KIE fixture");
+ const common = { ...base, operationClasses: ["shot-video" as const], requestShape: undefined, capabilities: { ...base.capabilities, startFrame: { value: true as const, source }, imageToVideo: { value: true as const, source } }, deprecation: { value: { status: "active" as const }, source } };
+ const kie: CatalogEntry = { ...common, provider: "kie", model: "reference-kie", name: "KIE reference", identity: { unknown: true }, listPrice: { value: { amountMicroUsd: 900, unit: "per_request" }, source }, licence: { commercialUse: { unknown: true } } };
+ const atlas: CatalogEntry = { ...common, provider: "atlasCloud", model: "reference-atlas", name: "Atlas reference", identity: { value: { id: "shared", name: "Shared model" }, source }, listPrice: { value: { amountMicroUsd: 200, unit: "per_request" }, source }, licence: { commercialUse: { value: "allowed", source } } };
+ const oxen: CatalogEntry = { ...atlas, provider: "oxen", model: "reference-oxen", name: "Oxen reference", listPrice: { value: { amountMicroUsd: 1, unit: "per_request" }, source } };
+ const entries = [kie, atlas, oxen];
+ const catalog: ProviderCatalog = { revision: "fixture-revision", entries, entry: (p, m) => entries.find((entry) => entry.provider === p && entry.model === m), forClass: (cls) => entries.filter((entry) => entry.operationClasses.includes(cls)) };
+ const port: StudioReferenceQuotePort = { async quote(entry, operationClass) { return { provider: entry.provider, model: entry.model, operationClass, basis: entry.provider === "atlasCloud" ? "vendor_prices_each_request" : "catalog_rate", maximumMicroUsd: entry.provider === "atlasCloud" ? null : entry.provider === "kie" ? 100 : 1, source: { label: source.url, url: source.url, observedAt: source.observedAt } }; } };
+ const holdOf = (provider: string, _cls: OperationClass) => provider === "oxen" ? { kind: "deferred" as const, reason: "deferred by the owner", sentence: "Deferred.", anchor: { document: "fixture", lines: "1", quote: "deferred" } } : provider === "kie" ? { kind: "result_route_unverified" as const, reason: "its result route is not verified yet", sentence: "Held." } : null;
+ return { entries, catalog, port, holdOf };
+}
+async function configured() {
+ const db = new MemoryStateDatabase();
+ await db.transaction(async (tx) => { for (const provider of ["kie", "atlasCloud", "oxen"]) tx.set(`providerCredentials/${hostedCredentialDocumentId("account", provider)}`, { schema: 1, state: "active", revision: 1 }); });
+ return db;
+}
+
+test("estimate uses selectProvider over the reference amounts, with unverified holds visible", async () => {
+ const { entries, catalog, port, holdOf } = fixture();
+ const credentials = ["kie", "atlasCloud", "oxen"].map((provider) => ({ provider, state: "active" as const }));
+ const expected = selectProvider({
+  accountId: "listed-prices", candidates: entries.map(({ provider, model }) => ({ provider, model })),
+  rule: { mode: "cheapest_eligible", permitted: entries.filter((entry) => entry.provider !== "oxen").map(({ provider, model }) => ({ provider, model })), fallback: true, estimates: false },
+  requirements: { generatorProhibited: false, capabilities: OPERATION_CLASSES["shot-video"].requiredCapabilities, limits: {}, commercialUse: false },
+  catalog: { kind: "consulted", revision: catalog.revision, entries, nowDate: "2026-11-16" }, credentials,
+  quotes: entries.map((entry, index) => ({ provider: entry.provider, model: entry.model, ref: `reference-${index}`, accountId: "listed-prices", maximumMicroUsd: entry.provider === "kie" ? 100 : entry.provider === "atlasCloud" ? 200 : 1, source: "provider_facts" as const, current: true })),
+  maxOperationMicroUsd: Number.MAX_SAFE_INTEGER, budgets: { kind: "not_consulted" }
+ });
+ const quotes = await Promise.all(entries.map((entry) => port.quote(entry, "shot-video")));
+ const actual = studioEstimateSelection(catalog, credentials, ["shot-video"], false, "2026-11-16", { draft: "any", referenceQuotes: quotes, holdOf })[0]!.selection;
+ expect(actual).toEqual(expected);
+ if (actual?.status !== "selected") throw new Error("expected a pick");
+ expect(actual.chosen.provider).toBe("kie");
+ const view = await studioPriceIndexView(await configured(), "account", "shots", "non_commercial", { catalog, quotes: port, holdOf, now: Date.UTC(2026, 10, 16) });
+ expect(view.pick).toContain("KIE reference");
+ expect(view.pick).toContain("The studio holds this route: its result route is not verified yet.");
+ expect(view.unmatchedCount).toBe(1);
+ const offers = view.groups.flatMap((group) => group.offers);
+ expect(offers.find((offer) => offer.provider === "kie")?.hold).toContain("Held.");
+ expect(offers.find((offer) => offer.provider === "kie")?.listed).toMatchObject({ rateMicros: 900, unit: "per_request" });
+ expect(view.fallbackOrder).toEqual(["Atlas reference on Atlas Cloud"]);
+ expect(offers.find((offer) => offer.provider === "oxen")?.standing).toBe("excluded");
+ expect(offers.find((offer) => offer.provider === "atlasCloud")?.standing).toBe("fallback");
+ const atlas = offers.find((offer) => offer.provider === "atlasCloud")!;
+ expect(atlas.reference.maximumMicroUsd).toBeNull();
+ expect(atlas.reference.line).not.toContain("Bound");
+ expect(atlas.reference.line).toContain("vendor prices each request");
+ for (const offer of offers) { expect(offer.listed.line).toContain(source.url); expect(offer.listed.line).toContain(source.observedAt); expect(offer.reference.line).toContain(source.url); expect(offer.reference.line).toContain(source.observedAt); }
+ const commercial = await studioPriceIndexView(await configured(), "account", "shots", "commercial", { catalog, quotes: port, holdOf, now: Date.UTC(2026, 10, 16) });
+ expect(commercial.pick).toContain("Atlas reference");
+ expect(commercial.groups.flatMap((group) => group.offers).find((offer) => offer.provider === "kie")?.standingLine).toContain("commercial terms");
+});
+
+test("setup reference prices leave unknown as null and keep the cheapest per kind", async () => {
+ const { catalog, port } = fixture();
+ const priceOf = await studioKindReferencePrices(catalog, port);
+ expect(priceOf("kie", "shots")).toBe(100);
+ expect(priceOf("atlasCloud", "shots")).toBe(200);
+ expect(priceOf("fal", "shots")).toBeNull();
+ expect(priceOf("kie", "music")).toBeNull();
+});
+
+test("missing quotes and keys exclude offers and a bound Atlas quote is refused", async () => {
+ const { catalog, port, holdOf } = fixture();
+ const noKieQuote: StudioReferenceQuotePort = {
+  async quote(entry, cls) {
+   return entry.provider === "kie" ? { provider: entry.provider, model: entry.model, operationClass: cls, basis: "none", maximumMicroUsd: null, source: null } : port.quote(entry, cls);
+  }
+ };
+ const noQuote = await studioPriceIndexView(await configured(), "account", "shots", "non_commercial", { catalog, quotes: noKieQuote, holdOf });
+ expect(noQuote.groups.flatMap((group) => group.offers).find((offer) => offer.provider === "kie")?.standingLine).toContain("no comparable reference price");
+ const noKeys = await studioPriceIndexView(new MemoryStateDatabase(), "account", "shots", "non_commercial", { catalog, quotes: port, holdOf });
+ expect(noKeys.pick).toContain("No estimate pick");
+ expect(noKeys.groups.flatMap((group) => group.offers).find((offer) => offer.provider === "kie")?.standingLine).toContain("key is not saved");
+ const badAtlas: StudioReferenceQuotePort = {
+  async quote(entry, cls) {
+   const quote = await port.quote(entry, cls);
+   return entry.provider === "atlasCloud" ? { ...quote, basis: "catalog_rate", maximumMicroUsd: 1 } : quote;
+  }
+ };
+ await expect(studioPriceIndexView(await configured(), "account", "shots", "commercial", { catalog, quotes: badAtlas, holdOf })).rejects.toThrow("Atlas Cloud reference quote cannot be bound");
+});
