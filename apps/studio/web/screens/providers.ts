@@ -7,10 +7,10 @@ import { linkedLine } from "../stage/head.ts";
  * Providers (L-PROV 8.2, provider capabilities section 5): the companies whose models the studio runs, what each can make
  * (the capabilities section, built by its lazy chunk), what the account has spent and reserved, a tab for each category,
  * and the category's pane with the studio's picks and each provider's row. Every sentence, amount and label after the head
- * is the server's; the client holds only the head's words, the rules' names and the link. A category tab keeps the use the
- * matrix is read for.
+ * is the server's; the client holds only the head's words, the rules' names and the links' words. A category tab keeps the
+ * use the matrix is read for; `prices` is the Prices page for the category's first kind of work in that use.
  */
-export function providersScreen(view: StudioProvidersView, capabilities: HTMLElement, use: StudioUse): HTMLElement {
+export function providersScreen(view: StudioProvidersView, capabilities: HTMLElement, use: StudioUse, prices: string): HTMLElement {
   return h(
     "div",
     { class: "account stack providers wide" },
@@ -45,7 +45,7 @@ export function providersScreen(view: StudioProvidersView, capabilities: HTMLEle
       h("h2", { id: "category-title" }, view.category.label),
       h("p", null, view.category.sentence),
       view.pickLines.length === 0 ? null : h("ul", { class: "picked" }, view.pickLines.map((pick) => h("li", null, linkedLine(pick.line, pick.links)))),
-      h("p", { class: "meta" }, view.comparison),
+      h("p", { class: "meta" }, view.comparison, " ", h("a", { href: prices, "data-action": "compare-prices" }, "Compare prices")),
       h(
         "ul",
         { class: "ruled provider-list" },

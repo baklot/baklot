@@ -1,4 +1,4 @@
-import type { StudioPriceIndexOffer, StudioPriceIndexView } from "../../../../packages/pipeline/src/hosted/studio/price-index.ts";
+import type { StudioPriceCite, StudioPriceIndexOffer, StudioPriceIndexView } from "../../../../packages/pipeline/src/hosted/studio/price-index.ts";
 import type { StudioUse } from "../../../../packages/pipeline/src/hosted/studio/provider-use.ts";
 import { h, svg } from "../dom.ts";
 import { stateMark } from "../icons.ts";
@@ -45,7 +45,7 @@ export function pricesScreen(view: StudioPriceIndexView, hooks: PricesHooks): HT
       { class: "screen-head glass-rail stacked" },
       h("h1", { tabindex: "-1" }, "Prices"),
       h("p", { class: "lead" }, "What each provider charges for the same job, one model at a time, and which provider the studio would use."),
-      h("p", { class: "meta revision" }, `${view.labels.revision}: `, h("code", null, view.catalogRevision)),
+      h("p", { class: "meta revision", title: view.catalogRevision }, view.catalogLine),
     ),
     controls,
     h(
@@ -95,8 +95,8 @@ function priceTable(offers: readonly StudioPriceIndexOffer[], view: StudioPriceI
       { class: offer.standing === "picked" ? "is-pick" : undefined, "data-provider": offer.provider, "data-model": offer.model, "data-standing": offer.standing },
       h("th", { scope: "row" }, h("a", { href: providerPath(offer.provider) }, offer.providerName)),
       h("td", { "data-label": heads[1] }, h("div", null, offer.name)),
-      h("td", { "data-label": heads[2] }, h("div", null, offer.listed.amount === null ? null : h("strong", { class: "num" }, offer.listed.amount), h("span", { class: "row-note" }, offer.listed.note))),
-      h("td", { "data-label": heads[3] }, h("div", null, offer.reference.amount === null ? null : h("strong", { class: "num" }, offer.reference.amount), h("span", { class: "row-note" }, offer.reference.note))),
+      h("td", { "data-label": heads[2] }, priceCell(offer.listed)),
+      h("td", { "data-label": heads[3] }, priceCell(offer.reference)),
       h("td", { "data-label": heads[4] }, h(
         "div",
         null,
@@ -104,5 +104,16 @@ function priceTable(offers: readonly StudioPriceIndexOffer[], view: StudioPriceI
         offer.hold === null ? null : h("span", { class: "row-note" }, offer.hold),
       )),
     ))),
+  );
+}
+
+/** A price: the amount in tabular figures when there is one, the server's note, and its source linked to the page it was read from with the day. */
+function priceCell(price: { readonly amount: string | null; readonly note: string; readonly cite: StudioPriceCite | null }): HTMLElement {
+  return h(
+    "div",
+    null,
+    price.amount === null ? null : h("strong", { class: "num" }, price.amount),
+    h("span", { class: "row-note" }, price.note),
+    price.cite === null ? null : h("span", { class: "row-note cite" }, price.cite.href === null ? price.cite.text : h("a", { href: price.cite.href, target: "_blank", rel: "noopener noreferrer" }, price.cite.text), ", ", price.cite.date),
   );
 }

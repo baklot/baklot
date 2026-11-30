@@ -5,7 +5,7 @@ import type { CatalogEntry } from "../../../core/src/provider-catalog-entry.ts";
 import { hostedCredentialDocumentId } from "../../src/hosted/credential-identity.ts";
 import { MemoryStateDatabase } from "../../src/hosted/memory-state.ts";
 import { loadProviderCatalog, type ProviderCatalog } from "../../src/hosted/provider-catalog.ts";
-import { studioPriceIndexView, studioKindReferencePrices } from "../../src/hosted/studio/price-index.ts";
+import { studioPriceIndexView, studioKindReferencePrices, studioReadRange } from "../../src/hosted/studio/price-index.ts";
 import { studioEstimateSelection } from "../../src/hosted/studio/provider-pages.ts";
 import type { StudioReferenceQuotePort } from "../../src/hosted/studio/reference-quote.ts";
 
@@ -95,22 +95,35 @@ test("missing quotes and keys exclude offers and a bound Atlas quote is refused"
  await expect(studioPriceIndexView(await configured(), "account", "shots", "commercial", { catalog, quotes: badAtlas, holdOf })).rejects.toThrow("Atlas Cloud reference quote cannot be bound");
 });
 
-test("each offer carries its amounts apart from their notes, and the kinds name their group", async () => {
+test("each offer carries its amounts apart from their notes and cites, and the kinds name their group", async () => {
  const { catalog, port, holdOf } = fixture();
  const view = await studioPriceIndexView(await configured(), "account", "shots", "non_commercial", { catalog, quotes: port, holdOf, now: Date.UTC(2026, 10, 16) });
  const offers = view.groups.flatMap((group) => group.offers);
  const kie = offers.find((offer) => offer.provider === "kie")!;
  expect([kie.listed.amount, kie.reference.amount]).toEqual(["$0.0009", "$0.0001"]);
- expect(kie.listed.note).toBe(`$0.0009 per request. Source: ${source.url}. Date: ${source.observedAt}.`);
- expect(kie.reference.note).toBe(`Based on the provider's sourced rate. Source: ${source.url}. Date: ${source.observedAt}.`);
+ expect(kie.listed.note).toBe("$0.0009 per request.");
+ expect(kie.reference.note).toBe("Based on the provider's sourced rate.");
+ // A source whose label is its address is cited by the page's host, with the day it was read.
+ const cite = { text: "example.test", href: source.url, date: "15 November 2026" };
+ expect([kie.listed.cite, kie.reference.cite]).toEqual([cite, cite]);
  // The vendor prices each Atlas request: no amount is shown as bound, and its note says why.
  const atlas = offers.find((offer) => offer.provider === "atlasCloud")!;
  expect(atlas.reference.amount).toBeNull();
- expect(atlas.reference.note).toBe(atlas.reference.line);
+ expect(atlas.reference.note).toBe("The vendor prices each request.");
  for (const offer of offers) {
-  expect(offer.listed.line).toContain(offer.listed.note.slice(offer.listed.note.indexOf("Source:")));
+  expect(offer.listed.line).toContain(offer.listed.note);
   if (offer.listed.amount !== null) expect(offer.listed.line).toContain(`Reference price: ${offer.listed.amount}.`);
  }
+ expect(view.catalogLine).toBe(`Catalog ${catalog.revision.replace(/^sha256:/, "").slice(0, 12)}, prices read 15 November 2026. A listed price is a reference; a run is bound to its own price for the exact request.`);
+ expect([view.labels.listed, view.labels.reference, view.labels.standing]).toEqual(["Listed price", "A run is bound to", "The studio"]);
  expect(view.kinds.map((kind) => [kind.id, kind.group])).toContainEqual(["shots", "Video"]);
  expect(view.kinds.map((kind) => [kind.id, kind.group])).toContainEqual(["reading-writing", "Language models"]);
+});
+
+test("the days listed prices were read say the month and year once where they repeat", () => {
+ expect(studioReadRange([])).toBeNull();
+ expect(studioReadRange(["2026-11-16", "not a day"])).toBe("16 November 2026");
+ expect(studioReadRange(["2026-11-16", "2026-11-11", "2026-11-13"])).toBe("11 to 16 November 2026");
+ expect(studioReadRange(["2026-11-02", "2026-10-28"])).toBe("28 October to 2 November 2026");
+ expect(studioReadRange(["2027-01-04", "2026-12-30"])).toBe("30 December 2026 to 4 January 2027");
 });

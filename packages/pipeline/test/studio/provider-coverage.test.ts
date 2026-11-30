@@ -60,7 +60,7 @@ test("the matrix presents the catalog, holds and the owner's saved keys", async 
   ["hyper3d", ["not_offered", "not_offered", "not_offered", "not_offered", "listed", "not_offered", "not_offered", "not_offered", "not_offered", "not_offered", "not_offered", "not_offered"]],
   ["stability", ["not_offered", "not_offered", "listed", "not_offered", "not_offered", "not_offered", "not_offered", "not_offered", "not_offered", "not_offered", "not_offered", "not_offered"]],
  ]);
- expect(coverage.headline).toBe("The studio can make 4 of 12 kinds of work.");
+ expect(coverage.headline).toBe("This studio can make 4 of 12 kinds of work.");
  expect(matrix.rows.find((row) => row.provider === "oxen")!.cells.find((cell) => cell.kind === "shots")!.text).toContain("deferred by the owner");
 });
 

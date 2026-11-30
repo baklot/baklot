@@ -286,7 +286,7 @@ export async function studioCoverage(db: StateDatabase, accountId: string, optio
  const ready = kinds.filter((kind) => kind.ready).length;
  const addable = kinds.filter((kind) => kind.fixable).map((kind) => studioKindWords(kind.label));
  return {
-  headline: `The studio can make ${ready} of ${kinds.length} kinds of work.`, ready, total: kinds.length, kinds,
+  headline: `This studio can make ${ready} of ${kinds.length} kinds of work.`, ready, total: kinds.length, kinds,
   setupLine: addable.length === 0 ? null : `You can add ${studioWordList(addable)} in setup.`,
  };
 }

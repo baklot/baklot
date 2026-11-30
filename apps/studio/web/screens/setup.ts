@@ -100,39 +100,51 @@ export function setupScreen(first: StudioSetupView, session: SessionView): HTMLE
     );
   }
 
-  function currentProviderStep(step: SetupStep): Child[] {
+  /** The field that saves the provider's key with the passkey and the server's word on what saving asks; lit until a key is saved. */
+  function keyForm(step: SetupStep, lit: boolean): [HTMLFormElement, HTMLElement] {
     const id = `setup-key-${step.provider}`;
     const input = h("input", { id, name: "key", type: "password", autocomplete: "off", autocapitalize: "off", spellcheck: "false", "aria-describedby": `setup-status ${id}-hint` });
     const form = h(
       "form",
       { class: "key-form", novalidate: true, "data-action": "save-key", "data-provider": step.provider },
       h("div", null, h("label", { for: id }, step.saveKey.label), input),
-      h("button", { type: "submit", class: "lit", "data-primary": true }, "Save key"),
+      h("button", { type: "submit", class: lit ? "lit" : undefined, "data-primary": lit ? true : undefined }, "Save key"),
     );
     form.addEventListener("submit", (event) => {
       event.preventDefault();
       void saveKey(step, input);
     });
+    return [form, h("p", { class: "hint", id: `${id}-hint` }, step.saveKey.notice)];
+  }
+
+  function currentProviderStep(step: SetupStep): Child[] {
+    const [form, hint] = keyForm(step, true);
     const skip = h("button", { type: "button", "data-action": "skip", "data-provider": step.provider, "aria-describedby": `step-skip-${step.provider}` }, "Skip for now");
     skip.addEventListener("click", () => void act(() => providersApi.setupSkip(session.csrfToken, step.provider, true)));
     const signUp = step.signUp;
+    // The keys page sits on the sign-up line, as the provider's two ways in: an account to make, and the page its keys are on.
+    const keys = step.keysPage === null ? null : h("a", { class: "keys-link", href: step.keysPage.href, target: "_blank", rel: "noopener" }, step.keysPage.text);
     return [
       signUp === null
-        ? h("p", { class: "meta" }, step.signUpNotice)
-        : h("p", { class: "sign-up" }, h("span", null, signUp.question), h("a", { class: "button quiet", href: signUp.href, target: "_blank", rel: "noopener", "data-action": "sign-up" }, signUp.text, externalGlyph())),
+        ? h("p", { class: "sign-up" }, h("span", { class: "meta" }, step.signUpNotice), keys)
+        : h("p", { class: "sign-up" }, h("span", null, signUp.question), h("a", { class: "button quiet", href: signUp.href, target: "_blank", rel: "noopener", "data-action": "sign-up" }, signUp.text, externalGlyph()), keys),
       signUp?.disclosure == null ? null : h("p", { class: "disclosure" }, signUp.disclosure),
       signUp?.attribution == null ? null : h("p", { class: "attribution meta" }, signUp.attribution),
-      step.keysPage === null ? h("p", { class: "meta" }, step.keysNotice) : h("p", { class: "keys-link" }, h("a", { href: step.keysPage.href, target: "_blank", rel: "noopener" }, step.keysPage.text)),
+      step.keysPage === null ? h("p", { class: "meta" }, step.keysNotice) : null,
       h("p", { class: "hint" }, step.testNotice),
       form,
-      h("p", { class: "hint", id: `${id}-hint` }, step.saveKey.notice),
+      hint,
       statusLine(),
       h("div", { class: "step-actions" }, skip),
       h("p", { class: "meta skip-line", id: `step-skip-${step.provider}` }, step.skipLine),
     ];
   }
 
-  /** The step a key was just saved in: the key as its page reads it now, Test key where the provider has a free test, and Next. */
+  /**
+   * The step a key was just saved in: each kind it adds marked as the studio now reads it (a tick once the key makes it
+   * possible, though a cap may still be missing), the key as its page reads it now, the field to replace the key, Test key
+   * where the provider has a free test, and Next.
+   */
   function savedStep(done: SavedKey, total: number, isCurrent: boolean): HTMLElement {
     const step = done.step;
     const kinds = new Map(view.coverage.kinds.map((kind) => [kind.id, kind]));
@@ -151,12 +163,12 @@ export function setupScreen(first: StudioSetupView, session: SessionView): HTMLE
       head(0, total, step.name),
       h("p", null, h("strong", null, "Adds: "), step.adds),
       h("ul", { class: "add-chips" }, step.covers.map((cover) => {
-        const kind = kinds.get(cover.id);
-        return h("li", { "data-kind": cover.id }, kind === undefined ? stateMark(cover.state) : coverageMark(kind), kindGlyph(cover.id), cover.label);
+        const state = kinds.get(cover.id)?.state ?? cover.state;
+        return h("li", { class: `s-${state}`, "data-kind": cover.id, title: cover.reference }, stateMark(state), kindGlyph(cover.id), cover.label);
       })),
       h("p", { class: "key-state" }, done.key.stampStatus === null || done.key.stamp === null ? null : h("span", { class: "stamp", "data-status": done.key.stampStatus }, done.key.stamp)),
       h("p", { class: "meta" }, done.key.line),
-      isCurrent ? [statusLine(), h("div", { class: "step-actions" }, test, next)] : null,
+      isCurrent ? [...keyForm(step, false), statusLine(), h("div", { class: "step-actions" }, test, next)] : null,
     );
   }
 

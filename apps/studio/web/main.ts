@@ -361,7 +361,9 @@ async function renderProviders(context: RouteContext, signedIn: SessionView, foc
     else query.set("use", next);
     rereadWith(context, "/account/providers", query, (again, nextFocus) => renderProviders(again, signedIn, nextFocus), `#matrix-use-${next}`);
   });
-  show("providers", "Providers", [providersScreen(view, capabilities, use)], { keepScroll: focus !== null });
+  const firstKind = view.matrix.columns.find((column) => column.category === view.category.id)?.id ?? FIRST_PRICED_KIND;
+  const prices = `/account/prices?${new URLSearchParams({ kind: firstKind, ...(use === "commercial" ? {} : { use }) })}`;
+  show("providers", "Providers", [providersScreen(view, capabilities, use, prices)], { keepScroll: focus !== null });
   if (focus !== null) document.querySelector<HTMLElement>(focus)?.focus();
 }
 

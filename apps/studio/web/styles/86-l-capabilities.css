@@ -107,7 +107,6 @@
 
 /* ---- Prices -------------------------------------------------------------------------------------------------------- */
 .prices .revision { margin-top: 8px; overflow-wrap: anywhere; }
-.prices .revision code { font-size: var(--size-small); }
 .price-controls { display: grid; grid-template-columns: minmax(200px, 1fr) minmax(240px, 1.4fr) auto; align-items: end; gap: 14px 18px; padding: 18px 24px 20px; }
 .price-controls .field { display: grid; gap: 6px; min-width: 0; }
 .price-controls .hint { grid-column: 1 / -1; margin: 0; }
@@ -129,7 +128,7 @@
 .price-table th:nth-child(3) { width: 20%; }
 .price-table th:nth-child(4) { width: 22%; }
 .price-table :is(td, th) { overflow-wrap: anywhere; }
-.price-table a { display: inline-flex; align-items: flex-start; min-height: 44px; min-width: 44px; }
+.price-table th a { display: inline-flex; align-items: flex-start; min-height: 44px; min-width: 44px; }
 .price-table .num { display: block; font-variant-numeric: tabular-nums; font-weight: 650; }
 .price-table .row-note { display: block; margin-top: 2px; font-size: var(--size-meta); font-weight: 450; color: var(--ink-2); }
 .price-table tr.is-pick :is(th, td) { background: rgb(127 203 132 / 0.07); }
@@ -162,7 +161,7 @@
 .add-chips li { display: inline-flex; align-items: center; gap: 6px; min-height: 32px; padding: 4px 10px 4px 8px; border-radius: var(--r-patch); background: rgb(0 0 0 / 0.28); box-shadow: inset 0 0 0 1px var(--hair); font-size: var(--size-small); font-weight: 600; }
 .setup-step .sign-up { display: flex; flex-wrap: wrap; align-items: center; gap: 8px 12px; }
 .setup-step .disclosure { max-width: 46ch; font-size: var(--size-meta); line-height: 1.5; color: var(--ink-2); }
-.setup-step .keys-link a { display: inline-flex; align-items: center; min-height: 44px; }
+.setup-step .keys-link { display: inline-flex; align-items: center; min-height: 44px; }
 .skip-line { color: var(--ink-2); }
 
 /* ---- The owner's notice on the studio home ------------------------------------------------------------------------ */
@@ -188,6 +187,7 @@
   .price-table tr { padding: 10px 0; border-bottom: 1px solid var(--hair); }
   .price-table tbody tr:last-child { border-bottom: 0; }
   .price-table :is(th, td) { padding: 4px 12px; border-bottom: 0; }
+  .price-table tr > :nth-child(n) { width: auto; }
   .price-table td[data-label] { display: grid; grid-template-columns: 7rem minmax(0, 1fr); gap: 12px; }
   .price-table td[data-label]::before { content: attr(data-label); font-size: var(--size-small); font-weight: 650; color: var(--ink-2); }
   .price-table tr.is-pick th:first-child { box-shadow: none; }

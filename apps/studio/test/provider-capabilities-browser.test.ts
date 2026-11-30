@@ -24,7 +24,7 @@ const OWNER = "owner@example.com";
 const SHOTS = process.env["S4_SHOTS_DIR"] ?? null;
 const VIEWPORTS = [{ width: 1440, height: 900 }, { width: 390, height: 844 }] as const;
 
-type ProvidersPage = { readonly matrix: StudioCapabilityMatrix; readonly coverage: StudioCoverage; readonly categories: readonly { readonly id: string; readonly label: string }[] };
+type ProvidersPage = { readonly matrix: StudioCapabilityMatrix; readonly coverage: StudioCoverage; readonly categories: readonly { readonly id: string; readonly label: string }[]; readonly category: { readonly id: string } };
 
 let stack: StudioLocalStack;
 let session: BrowserSession;
@@ -91,13 +91,46 @@ function matrixFirst(): Promise<boolean> {
   });
 }
 
+/** The outermost elements that run past the window's right edge, named by tag and class, so a sideways scroll says what caused it. */
+function wideElements(): Promise<string[]> {
+  return page.evaluate(() => {
+    const past = (element: Element) => element.getBoundingClientRect().right > document.documentElement.clientWidth + 0.5;
+    return Array.from(document.querySelectorAll("body *")).filter((element) => past(element) && (element.parentElement === null || !past(element.parentElement))).map((element) => `${element.tagName.toLowerCase()}.${Array.from(element.classList).join(".")}`);
+  });
+}
+
+/** Two frames after a resize: the chrome's own resize work has run, so a measure reads the settled page. */
+function settled(): Promise<void> {
+  return page.evaluate(() => {
+    const { promise, resolve } = Promise.withResolvers<void>();
+    requestAnimationFrame(() => requestAnimationFrame(() => resolve()));
+    return promise;
+  });
+}
+
 /** A full-page screenshot at each width, kept when S4_SHOTS_DIR is set; the page must not scroll sideways at either width. */
 async function shoot(name: string, reload: () => Promise<void>): Promise<void> {
   for (const viewport of VIEWPORTS) {
     await page.setViewportSize(viewport);
     await reload();
-    expect({ name, width: viewport.width, sideways: await sideways() }).toEqual({ name, width: viewport.width, sideways: 0 });
+    const over = await sideways();
+    expect({ name, width: viewport.width, sideways: over, wide: over > 0 ? await wideElements() : [] }).toEqual({ name, width: viewport.width, sideways: 0, wide: [] });
     if (viewport.width === 390 && name.startsWith("providers")) expect({ name, collisions: await collisions() }).toEqual({ name, collisions: [] });
+    if (SHOTS !== null) {
+      await mkdir(SHOTS, { recursive: true });
+      await page.screenshot({ path: path.join(SHOTS, `${viewport.width}-${name}.png`), fullPage: true });
+    }
+  }
+  await page.setViewportSize(VIEWPORTS[0]);
+}
+
+/** The page as it stands at each width, not read again: for a state the page holds only until its next read. */
+async function shootHere(name: string): Promise<void> {
+  for (const viewport of VIEWPORTS) {
+    await page.setViewportSize(viewport);
+    await settled();
+    const over = await sideways();
+    expect({ name, width: viewport.width, sideways: over, wide: over > 0 ? await wideElements() : [] }).toEqual({ name, width: viewport.width, sideways: 0, wide: [] });
     if (SHOTS !== null) {
       await mkdir(SHOTS, { recursive: true });
       await page.screenshot({ path: path.join(SHOTS, `${viewport.width}-${name}.png`), fullPage: true });
@@ -152,6 +185,9 @@ describe("the provider capability pages on the local stack", () => {
     const said = await page.locator("main .cap-table td.cell .visually-hidden").allTextContents();
     expect(said).toEqual(commercial.matrix.rows.flatMap((row) => row.cells.map((cell, index) => [`${commercial.matrix.columns[index]!.label}: ${cell.text}`, cell.detail, cell.requestNote].filter((line) => line !== null).join(" "))));
     expect(await page.locator("main .legend dd").allTextContents()).toEqual(commercial.matrix.legend.map((item) => item.line));
+    // The category pane's Compare prices opens Prices on the category's first kind of work.
+    const firstKind = commercial.matrix.columns.find((column) => column.category === commercial.category.id)!.id;
+    expect(await page.getAttribute('main section.category a[data-action="compare-prices"]', "href")).toBe(`/account/prices?kind=${firstKind}`);
     // Negative control: the order check fails once the matrix is moved under the category pane.
     await page.evaluate(() => document.querySelector("main section.category")!.after(document.querySelector("main section.capabilities")!));
     expect(await matrixFirst()).toBe(false);
@@ -200,6 +236,7 @@ describe("the provider capability pages on the local stack", () => {
     const sounds = (matrix: StudioCapabilityMatrix) => matrix.rows.find((row) => row.provider === "elevenLabs")!.cells.find((cell) => cell.kind === "sound-effects")!.state;
     expect(sounds(commercial.matrix)).toBe("non_commercial_only");
     expect(await page.getAttribute('main .cap-table tr[data-provider="elevenLabs"] td[data-kind="sound-effects"]', "data-state")).toBe(sounds(nonCommercial.matrix));
+    expect(await page.getAttribute('main section.category a[data-action="compare-prices"]', "href")).toBe(`/account/prices?kind=${firstKind}&use=non_commercial`);
     await shoot("providers-nc-fresh", async () => {
       await page.goto(`${stack.origin}/account/providers?use=non_commercial`, { waitUntil: "load" });
       await ready("providers");
@@ -225,6 +262,10 @@ describe("the provider capability pages on the local stack", () => {
     });
     expect(await page.textContent("main .answer-line")).toBe(shots.pick);
     expect(await page.textContent("main .more-unmatched > summary")).toBe(shots.unmatchedLine);
+    expect(await page.textContent("main .revision")).toBe(shots.catalogLine);
+    // Each priced cell cites its source by the words the server gives, linked to the page the price was read from.
+    const cited = shots.groups.flatMap((group) => group.identity === null ? [] : group.offers.flatMap((offer) => [offer.listed.cite, offer.reference.cite]));
+    expect(await page.locator("main .price-group:not(.unmatched) .cite").allTextContents()).toEqual(cited.flatMap((cite) => cite === null ? [] : [`${cite.text}, ${cite.date}`]));
 
     // Set up: the server's steps in order; the first step's key is saved with the passkey and stays in its step.
     const setup = await view<StudioSetupView>("/api/studio/account/setup");
@@ -246,11 +287,10 @@ describe("the provider capability pages on the local stack", () => {
     await page.waitForSelector('main .setup-step.is-done[data-provider="gemini"] .stamp');
     expect(await page.textContent("#setup-status")).toBe("Gemini key saved.");
     expect(await page.locator('main .setup-step.is-done [data-action="test-key"]').count()).toBe(1);
-    await shoot("setup-saved-fresh", async () => {
-      // The saved step lives in the page; a new read shows the steps the server lists now.
-      await page.goto(`${stack.origin}/account/setup`, { waitUntil: "load" });
-      await ready("setup");
-    });
+    await shootHere("setup-saved-fresh");
+    // The saved step lives in the page; a new read shows the steps the server lists now.
+    await page.goto(`${stack.origin}/account/setup`, { waitUntil: "load" });
+    await ready("setup");
 
     // Skip for now takes the open step out; Bring them back returns it.
     const after = await view<StudioSetupView>("/api/studio/account/setup");
