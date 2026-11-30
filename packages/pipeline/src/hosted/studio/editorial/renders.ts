@@ -745,12 +745,12 @@ export async function runStudioEditorialRender(
         const program = cached.outputs.find((output) => output.name === "program");
         const stored = program === undefined ? null : await rt.media.store.stat(address, program.digest);
         if (!stored) throw new EditorialFailure("source_missing", "the prior render program is missing");
-        await writeRevision(rt, address, record, claim, stored, await consentGuard(rt, address, record, plan, now));
+        await writeRevision(rt, address, record, claim, stored, await renderFence(rt, address, record, plan));
       }
       const facts = FACT_KINDS[record.kind] === true
         ? { probes: cached.probes.map((probe) => ({ ...probe, mediaType: mediaTypeOf(plan, probe.digest) })), silences: cached.silences, tool: cached.tool }
         : undefined;
-      const finished = await settleClaim(rt, address, renderId, claim, now, { state: "finished", outcome: cached, failure: null, consent: await consentGuard(rt, address, record, plan, now), ...(facts === undefined ? {} : { facts }) });
+      const finished = await settleClaim(rt, address, renderId, claim, now, { state: "finished", outcome: cached, failure: null, fence: await renderFence(rt, address, record, plan), ...(facts === undefined ? {} : { facts }) });
       result = { disposition: "finished", record: finished };
     } else {
       const worker = rt.editorial.worker;

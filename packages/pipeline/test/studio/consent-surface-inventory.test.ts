@@ -1070,9 +1070,10 @@ sendReview(MEDIA_STORE, "put", "armStudioSendPermit", "The staging decoder permi
 const renderFile = `${PIPELINE}/editorial/renders.ts`;
 const renderGuards = [
   guard(renderFile, "consentGuard", "assertStudioConsentFence"),
-  guard(renderFile, "writeRevision", "consent"),
-  { ...guard(renderFile, "conclude", "consentGuard"), insideCall: "writeRevision" },
-  { ...guard(renderFile, "runStudioEditorialRender", "consentGuard"), insideCall: "writeRevision" },
+  guard(renderFile, "writeRevision", "studioConsentGatedDatabase"),
+  { ...guard(renderFile, "conclude", "renderFence"), insideCall: "writeRevision" },
+  { ...guard(renderFile, "runStudioEditorialRender", "renderFence"), insideCall: "writeRevision" },
+  { ...guard(renderFile, "conclude", "renderFence"), insideCall: "settleClaim" },
 ];
 
 const primitiveNames = ["studioAudioReviewConsent", "studioAudioConsentHold", "studioAudioDigestConsent", "studioCopiedConsent"] as const;
