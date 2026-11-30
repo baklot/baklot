@@ -1,6 +1,7 @@
 import { createHash } from "node:crypto";
 import { open } from "node:fs/promises";
 import { Readable, Writable } from "node:stream";
+import { ACCEPT_TRAILERS_HEADER } from "../src/http2-trailers.ts";
 import { FramedMediaStreamParser, writeFramedMediaStream, type ConstituentFile } from "../src/media-framing.ts";
 
 export const RENDER_METADATA_LIMIT = 16_384;
@@ -11,6 +12,14 @@ export const RENDER_FILE_COUNT = 16;
 /** The request header that carries the render job (base64url JSON), and the response header that answers it with the digest of that value. The server, the client and the canary all read these names here. */
 export const RENDER_JOB_HEADER = "x-backlot-render";
 export const RENDER_DIGEST_HEADER = "x-backlot-render-request-digest";
+
+/**
+ * The one request RenderWorkerClient and the render canary send to POST /render. Both build it here so they cannot drift: the
+ * `te: trailers` header is what makes Cloud Run's front end deliver the worker's `x-backlot-status` trailer.
+ */
+export function renderRequestHeaders(token: string, job: string): Record<string, string> {
+  return { ":method": "POST", ":path": "/render", authorization: `Bearer ${token}`, "content-type": "application/octet-stream", [RENDER_JOB_HEADER]: job, ...ACCEPT_TRAILERS_HEADER };
+}
 
 export interface RenderFrame {
   readonly digest: string;

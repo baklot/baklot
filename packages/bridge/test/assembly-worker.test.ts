@@ -2,7 +2,7 @@ import { describe, expect, it } from "bun:test";
 import { createHash } from "node:crypto";
 import { spawn, type ChildProcess } from "node:child_process";
 import { once } from "node:events";
-import { connect, constants, type ClientHttp2Session } from "node:http2";
+import { connect, constants, createServer as createHttp2Server, type ClientHttp2Session } from "node:http2";
 import { mkdtemp, mkdir, readFile, rm, stat, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -432,6 +432,33 @@ describe("assembly constituent transport", () => {
    expect(outcome.kind).toBe("rendered");
    expect(await store.verify(cutDigest)).toBe(true);
    expect(fixture.events).toEqual(["run", "ready", "exec", "delete"]);
+  } finally {
+   const closed = once(server, "close");
+   server.close();
+   await closed;
+   await rm(dir, { recursive: true, force: true });
+  }
+ });
+ it("asks for response trailers, which Cloud Run's front end forwards only to a request that sends `te: trailers`", async () => {
+  const server = createHttp2Server();
+  let accepted: unknown;
+  server.on("stream", (stream, headers) => {
+   if (!isServerHttp2Stream(stream)) throw new Error("not a server stream");
+   accepted = headers.te;
+   stream.on("error", () => { });
+   stream.resume();
+   stream.once("end", () => { stream.respond({ ":status": 500 }); stream.end("Render failed"); });
+  });
+  server.listen(0, "127.0.0.1");
+  await once(server, "listening");
+  const dir = await mkdtemp(join(tmpdir(), "store-client-te-"));
+  try {
+   const address = server.address();
+   if (!address || typeof address === "string") throw new Error("Missing test server address");
+   const store = new EphemeralScopedStore(dir);
+   const client = new IsolatedMediaClient(store, { assemblerServiceUrl: `http://127.0.0.1:${address.port}`, getAuthToken: async () => "token" });
+   await client.assembler(store).assemble({ productionId: "test-prod", shots: [], narration: [], music: null, captionsDigest: null, fps: 24, width: 1280, height: 720 }).catch(() => { });
+   expect(accepted).toBe("trailers");
   } finally {
    const closed = once(server, "close");
    server.close();
