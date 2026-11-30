@@ -29,6 +29,14 @@ type ProvidersPage = { readonly matrix: StudioCapabilityMatrix; readonly coverag
 /** What became of a held request: the page aborted it, or the answer reached the page. */
 type Settled = "aborted" | "answered" | `failed: ${string}`;
 
+declare global {
+  /** The draw log a step keeps in the page: every screen drawn since it started, and the observer that keeps it. */
+  interface Window {
+    raceDraws?: string[];
+    raceObserver?: MutationObserver;
+  }
+}
+
 let stack: StudioLocalStack;
 let session: BrowserSession;
 let page: Page;
@@ -102,20 +110,42 @@ async function mark(name: string): Promise<void> {
   }, name);
 }
 
-/** Waits until the page has drawn a screen in place of the one marked `name`. */
-async function redrawnAfter(name: string): Promise<void> {
-  await page.waitForFunction((name) => {
+/** Waits until the page has drawn `screen` in place of the one marked `name`. */
+async function redrawnAfter(name: string, screen: string): Promise<void> {
+  await page.waitForFunction(([name, screen]) => {
     const main = document.querySelector("main");
     const drawn = main?.firstElementChild;
-    return main?.dataset.ready === "true" && drawn !== null && drawn !== undefined && drawn.getAttribute("data-race-mark") !== name;
-  }, name, { timeout: 30_000 });
+    return main?.dataset.ready === "true" && main.dataset.screen === screen && drawn !== null && drawn !== undefined && drawn.getAttribute("data-race-mark") !== name;
+  }, [name, screen] as const, { timeout: 30_000 });
 }
 
-/** The mark of the screen on the page now, and what that screen is. */
-async function onScreen(): Promise<{ readonly screen: string | null; readonly mark: string | null; readonly notFound: boolean }> {
+/**
+ * Starts a log of every screen the page draws from now on, in order, so a step can tell the newer screen was the only one
+ * drawn: no error message or not-found page in between, and nothing after it. A screen is drawn when the page replaces the
+ * children of `main`; the log takes the screen's name as the page set it for that draw.
+ */
+async function logDraws(): Promise<void> {
+  await page.evaluate(() => {
+    const main = document.querySelector("main");
+    if (main === null) throw new Error("the page has no main");
+    window.raceObserver?.disconnect();
+    const draws: string[] = [];
+    window.raceDraws = draws;
+    window.raceObserver = new MutationObserver((records) => {
+      if (records.some((record) => record.target === main)) draws.push(main.dataset.screen ?? "");
+    });
+    window.raceObserver.observe(main, { childList: true });
+  });
+}
+
+/** The mark of the screen on the page now, what that screen is, and every screen drawn since the log started. */
+async function onScreen(): Promise<{ readonly screen: string | null; readonly mark: string | null; readonly notFound: boolean; readonly draws: readonly string[] }> {
   return page.evaluate(() => {
     const main = document.querySelector("main");
-    return { screen: main?.dataset.screen ?? null, mark: main?.firstElementChild?.getAttribute("data-race-mark") ?? null, notFound: document.getElementById("not-found-title") !== null };
+    return {
+      screen: main?.dataset.screen ?? null, mark: main?.firstElementChild?.getAttribute("data-race-mark") ?? null, notFound: document.getElementById("not-found-title") !== null,
+      draws: window.raceDraws ?? ["the log was not started"],
+    };
   });
 }
 
@@ -213,8 +243,9 @@ describe("the capability pages and the owner's home when reads answer late", () 
     await page.selectOption("#price-kind", first);
     await slowKind.seen;
     await mark("before");
+    await logDraws();
     await page.selectOption("#price-kind", second);
-    await redrawnAfter("before");
+    await redrawnAfter("before", "prices");
     await mark("newest");
     expect(await slowKind.release()).toEqual(["aborted"]);
     expect({
@@ -222,7 +253,7 @@ describe("the capability pages and the owner's home when reads answer late", () 
       title: await page.textContent("#answer-title"),
       kind: await page.inputValue("#price-kind"),
       drawn: await onScreen(),
-    }).toEqual({ address: { path: "/account/prices", query: { kind: second } }, title: secondView.kindLabel, kind: second, drawn: { screen: "prices", mark: "newest", notFound: false } });
+    }).toEqual({ address: { path: "/account/prices", query: { kind: second } }, title: secondView.kindLabel, kind: second, drawn: { screen: "prices", mark: "newest", notFound: false, draws: ["prices"] } });
   }, BROWSER_TIMEOUT_MS);
 
   test("Prices: a kind choice still being read is the base of the next use choice, which keeps that kind and wins", async () => {
@@ -234,8 +265,9 @@ describe("the capability pages and the owner's home when reads answer late", () 
     await page.selectOption("#price-kind", first);
     await slowKind.seen;
     await mark("before");
+    await logDraws();
     await page.click('label[for="price-use-non_commercial"]');
-    await redrawnAfter("before");
+    await redrawnAfter("before", "prices");
     await mark("newest");
     expect(await slowKind.release()).toEqual(["aborted"]);
     expect({
@@ -246,7 +278,7 @@ describe("the capability pages and the owner's home when reads answer late", () 
       drawn: await onScreen(),
     }).toEqual({
       address: { path: "/account/prices", query: { kind: first, use: "non_commercial" } }, title: firstNonCommercial.kindLabel, kind: first, nonCommercial: true,
-      drawn: { screen: "prices", mark: "newest", notFound: false },
+      drawn: { screen: "prices", mark: "newest", notFound: false, draws: ["prices"] },
     });
   }, BROWSER_TIMEOUT_MS);
 
@@ -258,12 +290,13 @@ describe("the capability pages and the owner's home when reads answer late", () 
     await page.selectOption("#price-kind", first);
     await refused.seen;
     await mark("before");
+    await logDraws();
     await page.selectOption("#price-kind", second);
-    await redrawnAfter("before");
+    await redrawnAfter("before", "prices");
     await mark("newest");
     expect(await refused.release()).toEqual(["aborted"]);
     expect({ address: address(), title: await page.textContent("#answer-title"), drawn: await onScreen() })
-      .toEqual({ address: { path: "/account/prices", query: { kind: second } }, title: secondView.kindLabel, drawn: { screen: "prices", mark: "newest", notFound: false } });
+      .toEqual({ address: { path: "/account/prices", query: { kind: second } }, title: secondView.kindLabel, drawn: { screen: "prices", mark: "newest", notFound: false, draws: ["prices"] } });
   }, BROWSER_TIMEOUT_MS);
 
   test("Providers: non-commercial answers after commercial was chosen and drawn, and commercial stays, its own legend with it", async () => {
@@ -278,8 +311,9 @@ describe("the capability pages and the owner's home when reads answer late", () 
     await page.click('label[for="matrix-use-non_commercial"]');
     await slowUse.seen;
     await mark("before");
+    await logDraws();
     await page.click('label[for="matrix-use-commercial"]');
-    await redrawnAfter("before");
+    await redrawnAfter("before", "providers");
     await mark("newest");
     expect(await slowUse.release()).toEqual(["aborted"]);
     expect({
@@ -287,7 +321,7 @@ describe("the capability pages and the owner's home when reads answer late", () 
       commercial: await checked("matrix-use-commercial"),
       legend: await page.locator("main .legend dd").allTextContents(),
       drawn: await onScreen(),
-    }).toEqual({ address: { path: "/account/providers", query: {} }, commercial: true, legend: commercial.matrix.legend.map((item) => item.line), drawn: { screen: "providers", mark: "newest", notFound: false } });
+    }).toEqual({ address: { path: "/account/providers", query: {} }, commercial: true, legend: commercial.matrix.legend.map((item) => item.line), drawn: { screen: "providers", mark: "newest", notFound: false, draws: ["providers"] } });
   }, BROWSER_TIMEOUT_MS);
 
   test("Providers: a superseded read that answers 404 after the newer use is drawn leaves the newer use on screen", async () => {
@@ -297,12 +331,13 @@ describe("the capability pages and the owner's home when reads answer late", () 
     await page.click('label[for="matrix-use-non_commercial"]');
     await refused.seen;
     await mark("before");
+    await logDraws();
     await page.click('label[for="matrix-use-commercial"]');
-    await redrawnAfter("before");
+    await redrawnAfter("before", "providers");
     await mark("newest");
     expect(await refused.release()).toEqual(["aborted"]);
     expect({ address: address(), commercial: await checked("matrix-use-commercial"), drawn: await onScreen() })
-      .toEqual({ address: { path: "/account/providers", query: {} }, commercial: true, drawn: { screen: "providers", mark: "newest", notFound: false } });
+      .toEqual({ address: { path: "/account/providers", query: {} }, commercial: true, drawn: { screen: "providers", mark: "newest", notFound: false, draws: ["providers"] } });
   }, BROWSER_TIMEOUT_MS);
 
   test("Setup: of two quick use switches answered in reverse order, the second is drawn and the first is aborted", async () => {
@@ -312,12 +347,13 @@ describe("the capability pages and the owner's home when reads answer late", () 
     await page.click('label[for="setup-use-non_commercial"]');
     await slowUse.seen;
     await mark("before");
+    await logDraws();
     await page.click('label[for="setup-use-commercial"]');
-    await redrawnAfter("before");
+    await redrawnAfter("before", "setup");
     await mark("newest");
     expect(await slowUse.release()).toEqual(["aborted"]);
     expect({ address: address(), commercial: await checked("setup-use-commercial"), drawn: await onScreen() })
-      .toEqual({ address: { path: "/account/setup", query: {} }, commercial: true, drawn: { screen: "setup", mark: "newest", notFound: false } });
+      .toEqual({ address: { path: "/account/setup", query: {} }, commercial: true, drawn: { screen: "setup", mark: "newest", notFound: false, draws: ["setup"] } });
   }, BROWSER_TIMEOUT_MS);
 
   test("Setup: a superseded read that answers 404 after the newer use is drawn leaves the newer use on screen", async () => {
@@ -327,12 +363,13 @@ describe("the capability pages and the owner's home when reads answer late", () 
     await page.click('label[for="setup-use-non_commercial"]');
     await refused.seen;
     await mark("before");
+    await logDraws();
     await page.click('label[for="setup-use-commercial"]');
-    await redrawnAfter("before");
+    await redrawnAfter("before", "setup");
     await mark("newest");
     expect(await refused.release()).toEqual(["aborted"]);
     expect({ address: address(), commercial: await checked("setup-use-commercial"), drawn: await onScreen() })
-      .toEqual({ address: { path: "/account/setup", query: {} }, commercial: true, drawn: { screen: "setup", mark: "newest", notFound: false } });
+      .toEqual({ address: { path: "/account/setup", query: {} }, commercial: true, drawn: { screen: "setup", mark: "newest", notFound: false, draws: ["setup"] } });
   }, BROWSER_TIMEOUT_MS);
 
   test("the home draws its productions while the coverage read is held, and the notice joins them when it answers", async () => {
@@ -370,8 +407,9 @@ describe("the capability pages and the owner's home when reads answer late", () 
     await page.click('#topbar nav[aria-label="Account"] a[href="/account/providers"]');
     await ready("providers");
     await mark("providers");
+    await logDraws();
     expect(await lateCoverage.release()).toEqual(["aborted"]);
-    expect({ drawn: await onScreen(), notices: await page.locator("main .setup-notice").count() }).toEqual({ drawn: { screen: "providers", mark: "providers", notFound: false }, notices: 0 });
+    expect({ drawn: await onScreen(), notices: await page.locator("main .setup-notice").count() }).toEqual({ drawn: { screen: "providers", mark: "providers", notFound: false, draws: [] }, notices: 0 });
   }, BROWSER_TIMEOUT_MS);
 
   test("no step raised a page error or reached outside the loopback stack", () => {
