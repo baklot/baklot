@@ -24,7 +24,7 @@ import {
  compileStudioPlanFromState,
  enqueueStudioGateAction,
  finishStudioGateAction,
- gateRunReasons,
+ gateStatusOf,
  isStudioStarted,
  loadStudioBindingState,
  readStudioProductionView,
@@ -38,6 +38,7 @@ import {
 } from "./controller.ts";
 import { fenceStudioWorkDatabase, outstandingStudioActions, readStudioHead, readStudioPlanPointer, studioCommitFence, studioProduction, studioSerializingActions, type StudioAddress, type StudioCommitFence } from "./controller-core.ts";
 import {
+ CUT_UNIT,
  INTENT_UNIT,
  studioDigest,
  studioUnitOf,
@@ -56,6 +57,8 @@ import { STUDIO_DEPENDENCY_GRAPH, type StudioEvidenceNode, type StudioProduction
 import { isStudioState, STUDIO_GATE_ACTION_FORMAT, STUDIO_GATE_ACTION_KIND } from "./kind.ts";
 import { StudioFollowOnWaiting, studioAuthorizedInFlight } from "./held-gates.ts";
 import { parseStudioSelector, resolveStudioSelector, studioArtifactCurrency, studioArtifactInputDigest, studioEvidenceNodes, studioGateBinding, studioMediumExcludedNodes } from "./graph.ts";
+import { studioCandidate, type StudioEvaluation } from "./evaluation.ts";
+import { studioStageRequiresRenderedGateInputs } from "./rendered-gate-inputs.ts";
 import { STUDIO_INSTRUMENTS, type StudioInstrumentDeps, type StudioInstrumentRegistry } from "./instruments/index.ts";
 import type { StudioMediaSubjects, StudioMeasurePort, StudioMeasureScope } from "./instruments/media/port.ts";
 import type { EditJudge } from "./edit-judge.ts";
@@ -854,6 +857,30 @@ function freeInstrumentGatesOf(state: StudioBindingState, unit: StudioUnitRef): 
 }
 
 /**
+ * Whether a gate's free check may be enqueued on this unit now, apart from outstanding actions and the work epoch: the refusals
+ * `enqueueStudioGateAction` meets that mean the unit has not begun (a wait, a still with no current still, a cut lock with no current edit
+ * decision, an assembly before the cut lock has passed). It reads the same facts as the controller's own check of them (controller.ts
+ * `gateRunReasons`, which this file cannot import without moving the technique pins), and the loop test that compares the two keeps them equal.
+ */
+function gateMayRun(view: StudioProductionView, evaluation: StudioEvaluation, unit: StudioUnitRef, gate: string): boolean {
+ const judged = evaluation.units.find((item) => item.unit.id === unit.id);
+ if (judged !== undefined && Object.hasOwn(judged.waiting, gate)) return false;
+ const shotId = unit.params["shotId"];
+ if (gate === "still" && unit.kind === "shot" && shotId !== undefined) {
+  const candidate = studioCandidate(view.state, "shot-still", shotId);
+  if (!candidate.ok || !candidate.current) return false;
+ }
+ if (gate === "cut_lock") {
+  if (!studioArtifactCurrency(view.state, "edit-decision").current) return false;
+  if (studioStageRequiresRenderedGateInputs("cut") && !studioArtifactCurrency(view.state, "cut-proxy").current) return false;
+ }
+ if (gate === "assembly") {
+  if (gateStatusOf(evaluation.graph, CUT_UNIT.id, "cut_lock") !== "passed") return false;
+  if (studioStageRequiresRenderedGateInputs("qc") && !["program-mix", "finished-cut"].every((artifactId) => studioArtifactCurrency(view.state, artifactId).current)) return false;
+ }
+ return true;
+}
+/**
  * Whether one unit's free instrument check is owed, and the outstanding action that would run it when one is enqueued already. This is the
  * one predicate the refresh pass and its post-check share: the unit has free instrument nodes for the gate under the live policy, their
  * required artifacts are current, the free binding exists, no instrument evidence sits on that binding, and either an action for that
@@ -868,7 +895,7 @@ async function owedFreeCheck(loop: Loop, unit: StudioUnitRef, gate: string): Pro
  const bound = view.evaluation?.units.find((item) => item.unit.id === unit.id)?.instrumentBindings[gate]?.free;
  if (bound === undefined || instrumentEvidenceOn(view, unit, gate, "free", bound).length > 0) return null;
  const pending = await outstandingFreeAction(loop, unit, gate, bound);
- if (pending === undefined && view.evaluation !== null && gateRunReasons(view, view.evaluation, unit, gate as EngineGate).length > 0) return null;
+ if (pending === undefined && view.evaluation !== null && !gateMayRun(view, view.evaluation, unit, gate)) return null;
  return { pending };
 }
 

@@ -667,7 +667,7 @@ export async function readStudioProductionView(db: StateDatabase, address: Studi
  * The refusals a gate on a unit of the run meets (L17, L20, L32, L33): a waiting gate, a still with no current still, a cut
  * lock with no current edit decision, and an assembly before the cut lock has passed. Empty when the gate may be enqueued.
  */
-export function gateRunReasons(view: StudioProductionView, evaluation: StudioEvaluation, unit: StudioUnitRef, gate: EngineGate): string[] {
+function gateRunReasons(view: StudioProductionView, evaluation: StudioEvaluation, unit: StudioUnitRef, gate: EngineGate): string[] {
  const reasons: string[] = [];
  const judged = evaluation.units.find((item) => item.unit.id === unit.id);
  if (judged !== undefined && Object.hasOwn(judged.waiting, gate)) reasons.push(`${gate} on ${unit.id} waits: ${judged.waiting[gate]}`);
