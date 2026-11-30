@@ -520,6 +520,7 @@ reviewed(["route GET /mcp", "route DELETE /mcp"], "The stateless MCP endpoint re
 reviewed(["route POST /__operator/proof-session", "route POST /__operator/tariffs/state", "route POST /__operator/tariffs"], "Operator routes issue a proof session or manage signed tariffs; none returns recording material.");
 reviewed(["route POST /__work/sweep"], "The authenticated sweep responds with counts; the work callbacks it invokes are reviewed independently below.");
 reviewed(["route GET /api/studio/account/providers", "route GET /api/studio/account/providers/:provider", "route GET /api/studio/account/providers/:provider/models/:model", "route GET /api/studio/productions/:id/spend", "route GET /api/studio/productions/:id/activity", "route POST /api/studio/productions/:id/spend/settle/options", "route POST /api/studio/productions/:id/spend/settle"], "Provider, spend and activity views expose configuration or accounting records, not recording files or transcript revisions.");
+reviewed(["route GET /api/studio/account/coverage", "route GET /api/studio/account/setup", "route POST /api/studio/account/setup/skip", "route GET /api/studio/account/prices"], "Coverage, setup and prices use account credentials, catalog facts and setup preferences, not production recordings or transcripts.");
 reviewed(["route POST /account/agents/executor", "route POST /api/studio/productions/:id/stages/:stageId/work/again"], "Executor selection and make-again enqueue work; they do not return its material.");
 reviewed(["route POST /api/studio/productions/:id/stages/:stageId/work/confirm"], "Editorial confirmation returns a work id; subsequent agent material is sent under the consent-aware work fence.", [
   routeGuard("apps/studio/server/routes/agent-work.ts", "POST /api/studio/productions/:id/stages/:stageId/work/confirm", "confirmStudioEditorialHeldMake"),
@@ -569,6 +570,7 @@ const expectedMounts = [
   "oauthRoutes@apps/studio/server/routes/oauth.ts", "mcpRoutes@apps/studio/server/mcp.ts",
   "operatorProofRoutes@apps/studio/server/operator-proof.ts", "studioWorkRoutes@apps/studio/server/routes/work.ts",
   "providerRoutes@apps/studio/server/routes/providers.ts", "operatorTariffRoutes@apps/studio/server/operator-tariffs.ts",
+  "setupRoutes@apps/studio/server/routes/setup.ts", "priceRoutes@apps/studio/server/routes/prices.ts",
   "agentWorkRoutes@apps/studio/server/routes/agent-work.ts", "toolsRoutes@apps/studio/server/routes/tools.ts",
   "studioLiveRoutes@apps/studio/server/routes/live.ts", "studioWorkspaceRoutes@apps/studio/server/routes/workspace.ts",
 ];

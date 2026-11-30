@@ -348,8 +348,11 @@ describe("the provider capability pages on the local stack", () => {
     expect(after.steps.map((step) => step.provider)).not.toContain("gemini");
     // The limits step names each making cap the server says is still missing.
     expect(await page.locator('main .setup-step[data-step="limits"] .cap-classes li').allTextContents()).toEqual((after.limits?.classes ?? []).map((item) => item.label));
+    const skipPost = page.waitForResponse((response) => new URL(response.url()).pathname === "/api/studio/account/setup/skip" && response.request().method() === "POST", { timeout: 20_000 });
     await page.click(`main .setup-step.is-current [data-action="skip"][data-provider="${next.provider}"]`);
+    expect((await skipPost).status()).toBe(200);
     const skipped = await view<StudioSetupView>("/api/studio/account/setup");
+    expect(skipped.skippedLine).not.toBeNull();
     await page.waitForFunction((line) => document.querySelector("main .skipped-line span")?.textContent === line, skipped.skippedLine);
     expect(skipped.steps.map((step) => step.provider)).not.toContain(next.provider);
     expect(await page.locator(`main .setup-step[data-provider="${next.provider}"]`).count()).toBe(0);
