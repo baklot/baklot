@@ -116,9 +116,9 @@ function sourceFiles(directory: string): string[] {
 const TEXT = new Map([...sourceFiles("packages"), ...sourceFiles("apps")].filter((file) => file !== SELF)
   .map((file) => [file, readFileSync(join(ROOT, file), "utf8")] as const));
 
-test("no file outside consent-fence.ts casts to a clearance brand, and the fence constructs exactly three (clearance, inert clearance, wire clearance)", () => {
+test("no file outside consent-fence.ts casts to a clearance or cleared-transaction brand, and the fence constructs exactly three (clearance, inert clearance, wire clearance)", () => {
   const casts = [...TEXT.entries()].filter(([file, text]) => file !== FENCE
-    && /\bas\s+StudioConsent(?:Wire)?Clearance\b|<\s*StudioConsent(?:Wire)?Clearance\s*>|\bclearanceBrand\b|\bwireClearanceBrand\b/.test(text))
+    && /\bas\s+StudioConsent(?:Wire)?Clearance\b|<\s*StudioConsent(?:Wire)?Clearance\s*>|\bclearanceBrand\b|\bwireClearanceBrand\b|\bas\s+StudioClearedTransaction\b|<\s*StudioClearedTransaction\s*>|\bclearedTransactionBrand\b/.test(text))
     .map(([file]) => file);
   expect(casts).toEqual([]);
   const constructions = [...(TEXT.get(FENCE) ?? "").matchAll(/\{\s*\[(?:wire)?[cC]learanceBrand\]: true\s*\}/g)];
