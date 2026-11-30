@@ -2,7 +2,6 @@ import type { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { mkdir } from "node:fs/promises";
 import { STUDIO_LOUDNESS_STANDARDS } from "../../../../packages/core/src/studio/loudness-standards.ts";
 import { advanceEditorial } from "../../../../packages/pipeline/src/hosted/studio/editorial/advance.ts";
-import { editorialRenderFor } from "../../../../packages/pipeline/src/hosted/studio/editorial/renders.ts";
 import { loopbackFetch } from "../../test/agent-support.ts";
 import { connectProofAgent, listProductionWork, openProofMcp } from "../agent.ts";
 import { consentInBrowser } from "../consent.ts";
@@ -25,7 +24,7 @@ import { StudioProductionWaiting } from "../../../../packages/pipeline/src/hoste
 import { readStudioListeningAcceptance } from "../../../../packages/pipeline/src/hosted/studio/audio/acceptance-order.ts";
 import { readStudioCallBudget, studioActionBudgetId } from "../../../../packages/pipeline/src/hosted/studio/call-budget.ts";
 import { studioReviewMediaFor } from "../../../../packages/pipeline/src/hosted/studio/review-media.ts";
-import { readAgentWork, readAgentWorkIndex, readStageAgentState } from "../../../../packages/pipeline/src/hosted/studio/agent-records.ts";
+import { readAgentWork, readAgentWorkIndex } from "../../../../packages/pipeline/src/hosted/studio/agent-records.ts";
 import { readAgentExecutor, setAgentExecutor } from "../../../../packages/pipeline/src/hosted/studio/agent-executor.ts";
 import { createHostedAgentExecutor } from "../../../../packages/pipeline/src/hosted/studio/agent-hosted.ts";
 import { loadStudioAgentTasks } from "../../../../packages/pipeline/src/hosted/studio/agent-instructions.ts";
@@ -114,8 +113,7 @@ async function waitStage(page: Page, root: string, stageId: string, condition: (
     if (condition(view)) return view;
     await Bun.sleep(300);
   }
-  const made = view?.made.kind === "player" ? { state: view.made.player.state, line: view.made.player.line, current: view.made.player.current, render: view.made.render } : view?.made.kind;
-  throw new Error(`${stageId} did not become ready: ${diagnoseStore === null ? "" : await diagnoseStore()}; ${JSON.stringify({ made, status: view?.status, call: view?.call, candidate: view?.candidate?.candidateId })}`);
+  throw new Error(`${stageId} did not become ready: ${JSON.stringify({ status: view?.status, call: view?.call, candidate: view?.candidate })}; ${diagnoseStore === null ? "" : await diagnoseStore()}`);
 }
 
 function requireThat(value: unknown, message: string): asserts value {
@@ -268,8 +266,6 @@ async function screenshotStages(stack: LaneStack, productionId: string, lines: s
 
 async function runAudio(stack: LaneStack): Promise<readonly string[]> {
   const lines: string[] = [];
-  const append = lines.push.bind(lines);
-  lines.push = (...items) => { for (const item of items) console.log(`AUDIO_MILESTONE ${Date.now()} ${item}`); return append(...items); };
   const { page } = stack.session;
   await addVirtualPasskey(page);
   const productionId = await createPodcast(stack);
@@ -278,11 +274,7 @@ async function runAudio(stack: LaneStack): Promise<readonly string[]> {
   const root = `/api/studio/productions/${encodeURIComponent(productionId)}`;
   diagnoseStore = async () => {
     const state = (await readStudioProductionView(db, address, STUDIO_GATE_RELEASE)).state;
-    const candidate = (await readStageAgentState(db, address, "cut")).candidate;
-    const render = candidate ? await editorialRenderFor(db, address, "cut", candidate.candidateId) : null;
-    const copy = await studioReviewMediaFor(db, address, "cut", (state.artifacts.get("edit-decision")?.revision ?? 0) + 1);
-    const diagnostic = JSON.stringify({ render: render && { state: render.state, failure: render.failure, inputs: render.inputs }, copy: copy && { state: copy.state.state, failure: copy.state.failure } });
-    return diagnostic + " " + ["recording-set", "timeline", "sound-edit", "edit-decision", "cut-proxy", "captions", "program-mix"].map((id) => {
+    return ["recording-set", "timeline", "sound-edit", "edit-decision", "cut-proxy", "captions", "program-mix"].map((id) => {
       const held = state.artifacts.get(id);
       const currency = studioArtifactCurrency(graphStateOf(state), id);
       return `${id}@${held?.revision ?? "-"} current=${currency.current}${currency.reasons.length ? ` (${currency.reasons.join("; ").slice(0, 200)})` : ""}`;
@@ -663,7 +655,6 @@ async function runAudio(stack: LaneStack): Promise<readonly string[]> {
       const sheet = cutWork.material.items.find((item) => item.id === "cut-sheet")?.value as { suggested?: { timeline: unknown; soundEdit: unknown } } | undefined;
       requireThat(sheet?.suggested, `the cut sheet has no suggested cut: ${JSON.stringify(cutWork.material.items.map((item) => item.id))}`);
       const submitted = await submitDocuments(client, cutWork, [{ artifactId: "timeline", value: sheet.suggested.timeline }, { artifactId: "sound-edit", value: sheet.suggested.soundEdit }]);
-        console.log(`AUDIO_CANDIDATE ${Date.now()} generation ${generation} result ${submitted.result}`);
       requireThat(submitted.result === "candidate", `the first cut was refused: ${JSON.stringify(submitted)}`);
       const candidate = await waitStage(page, root, "cut", (view) => view.candidate != null && view.call.kind === "decide" && view.call.accept.enabled);
       requireThat(candidate.made.kind === "player", `the first cut has no player: ${candidate.made.kind}`);
