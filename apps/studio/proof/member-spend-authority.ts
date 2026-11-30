@@ -93,12 +93,17 @@ export async function proveMemberSpendAuthority(stack: LaneStack): Promise<reado
   const sourceDigest = `sha256:${createHash("sha256").update(sourceBytes).digest("hex")}`;
   const base = studioRuntime(db, release);
   const media = base.media!;
-  const rt = { ...base, media: { ...media, store: { ...media.store,
-    stat: async (_address: unknown, digest: string) => digest === sourceDigest
-      ? { digest, bytes: sourceBytes.length, mediaType: "application/json", durationSeconds: null }
-      : { digest, bytes: 1, mediaType: "image/png", durationSeconds: null },
-    readRange: async (_address: unknown, digest: string, range: { start: number; end: number }) => digest === sourceDigest ? sourceBytes.subarray(range.start, range.end + 1) : null,
-  } } };
+  const rt = {
+    ...base, media: {
+      ...media, store: {
+        ...media.store,
+        stat: async (_address: unknown, digest: string) => digest === sourceDigest
+          ? { digest, bytes: sourceBytes.length, mediaType: "application/json", durationSeconds: null }
+          : { digest, bytes: 1, mediaType: "image/png", durationSeconds: null },
+        readRange: async (_address: unknown, digest: string, range: { start: number; end: number }) => digest === sourceDigest ? sourceBytes.subarray(range.start, range.end + 1) : null,
+      }
+    }
+  };
   const options = { reads: { release, agentGrants: [] }, hasPasskey: true, timeZone: "UTC" };
   const noGrants = async () => [];
   const owner = { kind: "person" as const, accountId: ACCOUNT };
@@ -187,9 +192,16 @@ export async function proveMemberSpendAuthority(stack: LaneStack): Promise<reado
     const confirmed = await post(stack.session.page, `${api}/stages/sources/price`, { viewDigest: ownerView.viewDigest, startsDigest: ownerView.call.startsDigest, call: "accept" });
     requireThat(confirmed.status === 200 && typeof confirmed.body.ceilingMicros === "number", `Sources price confirmation failed: ${JSON.stringify(confirmed)}`);
     const sourcesCeiling = confirmed.body.ceilingMicros;
+    // Sources' send back remakes takes, which are media too: the page says the owner has confirmed the price only once every call it would start is confirmed.
+    const ownerNow = await stageJson<StudioStageView>(stack.session.page, `${api}/stages/sources`);
+    if (ownerNow.call.kind === "decide" && ownerNow.call.priceConfirmation?.sendBack?.state === "needed") {
+      const sentBack = await post(stack.session.page, `${api}/stages/sources/price`, { viewDigest: ownerNow.viewDigest, startsDigest: ownerNow.call.startsDigest, call: "send_back" });
+      requireThat(sentBack.status === 200 && typeof sentBack.body.ceilingMicros === "number", `Sources send back price confirmation failed: ${JSON.stringify(sentBack)}`);
+    }
     // The owner's confirmation changes what the member's page says: the member prepares from the refreshed view, not the one read before it.
     const refreshed = await stageJson<StudioStageView>(approverSession.page, `${api}/stages/sources`);
-    requireThat(refreshed.call.kind === "decide" && refreshed.call.note === "The owner has confirmed the price.", `the member's refreshed Sources view did not say the price was confirmed: ${JSON.stringify(refreshed.call)}`);
+    const ownerAfter = await stageJson<StudioStageView>(stack.session.page, `${api}/stages/sources`);
+    requireThat(refreshed.call.kind === "decide" && refreshed.call.note === "The owner has confirmed the price.", `the member's refreshed Sources view did not say the price was confirmed: ${JSON.stringify(refreshed.call)}; the owner's confirmations: ${JSON.stringify(ownerAfter.call.kind === "decide" ? ownerAfter.call.priceConfirmation : null)}`);
     const accepted = await post(approverSession.page, `${api}/stages/sources/calls/prepare`, { viewDigest: refreshed.viewDigest, call: "accept" });
     await Bun.sleep(5);
     const second = await post(approverSession.page, `${api}/stages/sources/calls/prepare`, { viewDigest: refreshed.viewDigest, call: "accept" });
