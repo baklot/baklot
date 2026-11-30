@@ -355,6 +355,14 @@ export async function studioCloudRunJobIdle(config: StudioCloudRunReadConfig, jo
   return listing.complete && listing.executions.every((state) => STUDIO_LAUNCH_TERMINAL_OUTCOMES.includes(state.outcome));
 }
 
+/** The arguments one work launch sends, which the local launcher builds the same way. */
+export function studioWorkJobArguments(
+  address: { readonly accountId: string; readonly productionId: string },
+  permit: { readonly attemptId: string; readonly epoch: string | null },
+): string[] {
+  return ["--account", address.accountId, "--production", address.productionId, "--attempt", permit.attemptId, "--epoch", permit.epoch ?? "none"];
+}
+
 /** Dispatches only the work already queued by an act or an executor switch. */
 export function createCloudRunJobDispatcher(
   options: Omit<StudioCloudRunJobConfig, "taskTimeoutSeconds"> & { readonly job: string },
@@ -365,7 +373,7 @@ export function createCloudRunJobDispatcher(
       return startStudioCloudRunJob(
         { ...config, taskTimeoutSeconds: 900, sendPermit: permit },
         job,
-        ["--account", address.accountId, "--production", address.productionId, "--attempt", permit.attemptId, "--epoch", permit.epoch ?? "none"],
+        studioWorkJobArguments(address, permit),
       );
     },
   };

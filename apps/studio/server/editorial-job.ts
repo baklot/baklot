@@ -3,17 +3,23 @@ import { join } from "node:path";
 import { Firestore } from "@google-cloud/firestore";
 import { SecretManagerServiceClient } from "@google-cloud/secret-manager";
 import { createCloudRunJobDispatcher } from "../../../packages/bridge/src/cloud-run-job.ts";
-import { IsolatedMediaClient, isolatedStudioMediaProbe } from "../../../packages/bridge/src/isolated-media.ts";
-import { CloudGcsStorageDriver } from "../../../packages/core/src/gcs-driver.ts";
-import { GcsArtifactStore, withArtifactScope } from "../../../packages/core/src/gcs-store.ts";
+import { IsolatedMediaClient, isolatedStudioMediaProbe, type IsolatedMediaClientOptions } from "../../../packages/bridge/src/isolated-media.ts";
+import { CloudGcsStorageDriver, type GcsStorageDriver } from "../../../packages/core/src/gcs-driver.ts";
+import { destroyPrivateArtifactCacheRoot, GcsArtifactStore, withArtifactScope } from "../../../packages/core/src/gcs-store.ts";
 import { FirestoreStateDatabase } from "../../../packages/pipeline/src/hosted/firestore-state.ts";
+import type { StateDatabase } from "../../../packages/pipeline/src/hosted/production-state.ts";
+import type { StudioWorkDispatcher } from "../../../packages/pipeline/src/hosted/studio/agent-ports.ts";
+import type { StudioEditorialRuntime, StudioRuntime } from "../../../packages/pipeline/src/hosted/studio/contract.ts";
 import type { StudioAddress } from "../../../packages/pipeline/src/hosted/studio/controller-core.ts";
 import { runStudioEditorialRender, type StudioEditorialRenderRuntime } from "../../../packages/pipeline/src/hosted/studio/editorial/renders.ts";
+import { withStudioLiveFeed } from "../../../packages/pipeline/src/hosted/studio/live-feed.ts";
+import type { StudioMediaJobs, StudioMediaStore } from "../../../packages/pipeline/src/hosted/studio/media-ports.ts";
 import { createStudioMediaStore, STUDIO_MEDIA_PREFIX } from "../../../packages/pipeline/src/hosted/studio/media-store.ts";
 import { loadStudioStageRegistry } from "../../../packages/pipeline/src/hosted/studio/stage-registry.ts";
 import { studioWorkerRuntimeOf } from "./app.ts";
 import { STUDIO_MAX_CLOCK_SKEW_MS } from "./clock.ts";
 import { parseAssemblyOrigin } from "./config.ts";
+import type { StudioClock, VendorFetch } from "./deps.ts";
 import { readStudioMediaJobEnvironment } from "./media-job.ts";
 import { deployedEditorialRuntime } from "./editorial-jobs.ts";
 import { keysOf } from "./interpreter.ts";
@@ -24,6 +30,12 @@ import { studioModelPortOf } from "./model-port.ts";
 
 const EDITORIAL_JOB_TIMEOUT_MS = 3600 * 1000;
 const RENDER_ID = /^render_[0-9a-f]{32}$/;
+
+/**
+ * The retries Cloud Run gives a failed editorial task: `max_retries` of the job in infra/studio/editorial.tf, which a test keeps equal.
+ * A run is attempted once and again at most this many times; the local launcher gives a render the same number.
+ */
+export const EDITORIAL_JOB_MAX_RETRIES = 1;
 
 /** The job is started with `--account <id> --production <id> --render <id>`, and with nothing else. */
 export function readStudioEditorialJobArguments(args: readonly string[]): { readonly address: StudioAddress; readonly renderId: string } {
@@ -70,47 +82,143 @@ export async function executeStudioEditorialJob(rt: StudioEditorialRenderRuntime
   return 1;
 }
 
-export async function main(env: Readonly<Record<string, string | undefined>> = process.env, args: readonly string[] = process.argv.slice(2)): Promise<0 | 1> {
+/** What the editorial job's entry needs from its platform. The deployed `main()` passes the GCP clients; a local stack passes its own. */
+export interface EditorialJobInjection {
+  openDatabase(project: string, database: string): StateDatabase;
+  vaultMaster(): Promise<Uint8Array>;
+  readonly storage: { readonly driver: GcsStorageDriver; readonly cacheDir: string; readonly privateCacheRoot?: true };
+  /** Deployed: `{ decoderServiceUrl }`. Local: `{ localRunner }`. */
+  readonly inspection: IsolatedMediaClientOptions;
+  /** Local: the program runner. Deployed: the assembly service named by STUDIO_ASSEMBLY_URL. */
+  readonly worker?: StudioEditorialRuntime["worker"];
+  /** Each launcher a local stack replaces is a client of a port the environment already binds. */
+  readonly launchers?: {
+    readonly media?: StudioMediaJobs;
+    readonly editorial?: StudioEditorialRuntime["jobs"];
+    /** `null`: the local stack has no work dispatcher, as a stack that never sets one. */
+    readonly work?: StudioWorkDispatcher | null;
+  };
+  readonly fetch: VendorFetch;
+  readonly clock?: StudioClock;
+  close?(): Promise<void>;
+}
+
+/** Reads one account's stored provider key for a credential revision, as the measure port asks for it. */
+export type StudioEditorialKeyReader = (accountId: string, provider: string, credentialRevision: number) => Promise<string | null>;
+
+/** The runtime one editorial render runs under: the media, editorial and work ports the job's environment names. */
+export function studioEditorialJobRuntimeOf(input: {
+  readonly db: StateDatabase;
+  readonly clock: StudioClock;
+  readonly store: StudioMediaStore;
+  readonly client: IsolatedMediaClient;
+  readonly keys: StudioEditorialKeyReader;
+  readonly fetch: VendorFetch;
+  readonly editorial: StudioEditorialRuntime;
+  readonly mediaJobs: StudioMediaJobs;
+  readonly workDispatcher?: StudioWorkDispatcher;
+}): StudioEditorialRenderRuntime & StudioRuntime {
+  const measure = studioMeasurePortOf({ db: input.db, media: input.store, worker: input.client, model: { port: studioModelPortOf(input.fetch), keys: input.keys }, clock: () => input.clock.now(), maxClockSkewMs: STUDIO_MAX_CLOCK_SKEW_MS });
+  const media = { store: input.store, tool: isolatedReviewMediaTool(input.client, input.store), measure,
+    jobs: input.mediaJobs,
+    notify: async () => { throw new Error("review notifications are unavailable in the editorial job"); } };
+  const rt = studioWorkerRuntimeOf({ db: input.db, clock: input.clock, media, editorial: input.editorial, ...(input.workDispatcher === undefined ? {} : { workDispatcher: input.workDispatcher }) });
+  return { ...rt, media, editorial: input.editorial };
+}
+
+/**
+ * The one editorial job entry. The deployed `main()` and the local launcher both run it, so the runtime, the live feed and the exit
+ * code are the deployed job's whichever one starts it. Exit 0: the render finished or was already settled. 1: it did not.
+ */
+export async function runStudioEditorialJob(env: Readonly<Record<string, string | undefined>>, args: readonly string[], injected: EditorialJobInjection): Promise<0 | 1> {
   const settings = readStudioMediaJobEnvironment(env);
   const assemblyUrl = readStudioEditorialAssemblyUrl(env);
   const continuation = readEditorialContinuationSettings(env);
   const { address, renderId } = readStudioEditorialJobArguments(args);
   loadStudioStageRegistry();
-  const secrets = new SecretManagerServiceClient();
-  let vaultMaster: Uint8Array;
+  const vaultMaster = await injected.vaultMaster();
+  if (vaultMaster.byteLength !== 32) throw new Error("the STUDIO_VAULT_MASTER_SECRET payload must be 32 bytes");
+  const clock: StudioClock = injected.clock ?? { now: () => Date.now() };
+  // The job's writes leave an entry in the production's live feed, so a page open on the stage learns that its render finished.
+  const db = withStudioLiveFeed(injected.openDatabase(settings.project, settings.database), { clock: () => clock.now() });
+  const { driver, cacheDir } = injected.storage;
+  const privateRoot = injected.storage.privateCacheRoot === true;
+  let source: GcsArtifactStore | undefined;
+  let store: StudioMediaStore | undefined;
   try {
-    const [version] = await secrets.accessSecretVersion({ name: continuation.vault });
-    const data = version.payload?.data;
-    if (!data) throw new Error("the STUDIO_VAULT_MASTER_SECRET payload must be 32 bytes");
-    vaultMaster = typeof data === "string" ? Buffer.from(data, "utf8") : data;
-    if (vaultMaster.byteLength !== 32) throw new Error("the STUDIO_VAULT_MASTER_SECRET payload must be 32 bytes");
+    source = new GcsArtifactStore({ bucket: settings.bucket, storageDriver: driver, localCacheDir: cacheDir, prefix: STUDIO_MEDIA_PREFIX, immutableWrites: true, ...(privateRoot ? { privateCacheRoot: true } : {}) });
+    const client = new IsolatedMediaClient(source, injected.inspection);
+    store = createStudioMediaStore({ db, bucket: settings.bucket, driver, cacheDir, ...(privateRoot ? { privateCacheRoot: true } : {}), probe: isolatedStudioMediaProbe(client), clock: () => clock.now(), maxClockSkewMs: STUDIO_MAX_CLOCK_SKEW_MS });
+    const deployedEditorial = deployedEditorialRuntime({ project: settings.project, ...continuation.editorial, assemblyUrl }, { fetch: injected.fetch });
+    const editorial: StudioEditorialRuntime = {
+      worker: injected.worker ?? deployedEditorial.worker,
+      jobs: injected.launchers?.editorial ?? deployedEditorial.jobs,
+    };
+    const workDispatcher = injected.launchers?.work === null ? undefined
+      : injected.launchers?.work ?? createCloudRunJobDispatcher({ job: continuation.work, fetch: injected.fetch });
+    const rt = studioEditorialJobRuntimeOf({
+      db, clock, store, client, keys: keysOf({ db, vaultMaster, clock }), fetch: injected.fetch, editorial,
+      mediaJobs: injected.launchers?.media ?? cloudRunMediaJobs({ project: settings.project, ...continuation.media, fetch: injected.fetch }),
+      ...(workDispatcher === undefined ? {} : { workDispatcher }),
+    });
+    return await withArtifactScope({ untilMs: Date.now() + EDITORIAL_JOB_TIMEOUT_MS }, () => executeStudioEditorialJob(rt, address, renderId, settings.runner));
   } finally {
-    await secrets.close();
-  }
-  const firestore = new Firestore({ projectId: settings.project, databaseId: settings.database });
-  try {
-    const db = new FirestoreStateDatabase(firestore);
-    const driver = new CloudGcsStorageDriver();
-    const cacheDir = join(tmpdir(), "baklot-studio-editorial");
-    const source = new GcsArtifactStore({ bucket: settings.bucket, storageDriver: driver, localCacheDir: cacheDir, prefix: STUDIO_MEDIA_PREFIX, immutableWrites: true });
-    const client = new IsolatedMediaClient(source, { decoderServiceUrl: settings.inspectionUrl });
-    const store = createStudioMediaStore({ db, bucket: settings.bucket, driver, cacheDir, probe: isolatedStudioMediaProbe(client), maxClockSkewMs: STUDIO_MAX_CLOCK_SKEW_MS });
-    try {
-      const clock = { now: () => Date.now() };
-      const measure = studioMeasurePortOf({ db, media: store, worker: client, model: { port: studioModelPortOf(fetch), keys: keysOf({ db, vaultMaster, clock }) }, clock: clock.now, maxClockSkewMs: STUDIO_MAX_CLOCK_SKEW_MS });
-      const media = { store, tool: isolatedReviewMediaTool(client, store), measure,
-        jobs: cloudRunMediaJobs({ project: settings.project, ...continuation.media, fetch }),
-        notify: async () => { throw new Error("review notifications are unavailable in the editorial job"); } };
-      const editorial = deployedEditorialRuntime({ project: settings.project, ...continuation.editorial, assemblyUrl }, { fetch });
-      const workDispatcher = createCloudRunJobDispatcher({ job: continuation.work, fetch });
-      const rt = studioWorkerRuntimeOf({ db, clock, media, editorial, workDispatcher });
-      return await withArtifactScope({ untilMs: Date.now() + EDITORIAL_JOB_TIMEOUT_MS }, () => executeStudioEditorialJob({ ...rt, media, editorial }, address, renderId, settings.runner));
-    } finally {
-      await store.dispose?.();
+    await store?.dispose?.();
+    // The feed's entries are written after the job's transactions commit: they land before the connection goes.
+    await db.flushLive();
+    if (privateRoot) {
+      await source?.dispose();
+      await destroyPrivateArtifactCacheRoot(cacheDir);
     }
-  } finally {
-    await firestore.terminate();
+    await injected.close?.();
   }
+}
+
+/**
+ * `--check`: validates the environment with the readers the run uses and prints each group it binds as one JSON line. Every group is
+ * required, so any that does not read answers 1. It opens no store, reads no secret and starts no job.
+ */
+export function checkStudioEditorialComposition(env: Readonly<Record<string, string | undefined>>, print: (line: string) => void = console.log): 0 | 1 {
+  const groups = {
+    media: () => readStudioMediaJobEnvironment(env),
+    assembly: () => readStudioEditorialAssemblyUrl(env),
+    continuation: () => readEditorialContinuationSettings(env),
+  };
+  const ports: Record<keyof typeof groups, boolean> = { media: false, assembly: false, continuation: false };
+  const errors: string[] = [];
+  for (const [name, read] of Object.entries(groups) as [keyof typeof groups, () => unknown][]) {
+    try { read(); ports[name] = true; }
+    catch (error) { errors.push(error instanceof Error ? error.message : `${name} is invalid`); }
+  }
+  print(JSON.stringify({ event: "studio_job_composition", process: "studio-editorial", ports, ...(errors.length === 0 ? {} : { errors }) }));
+  return errors.length === 0 ? 0 : 1;
+}
+
+export async function main(env: Readonly<Record<string, string | undefined>> = process.env, args: readonly string[] = process.argv.slice(2)): Promise<0 | 1> {
+  if (args.length === 1 && args[0] === "--check") return checkStudioEditorialComposition(env);
+  const settings = readStudioMediaJobEnvironment(env);
+  let firestore: Firestore | undefined;
+  return runStudioEditorialJob(env, args, {
+    openDatabase: (project, database) => {
+      firestore = new Firestore({ projectId: project, databaseId: database });
+      return new FirestoreStateDatabase(firestore);
+    },
+    async vaultMaster() {
+      const secrets = new SecretManagerServiceClient();
+      try {
+        const [version] = await secrets.accessSecretVersion({ name: readEditorialContinuationSettings(env).vault });
+        const data = version.payload?.data;
+        if (!data) throw new Error("the STUDIO_VAULT_MASTER_SECRET payload must be 32 bytes");
+        return typeof data === "string" ? Buffer.from(data, "utf8") : data;
+      } finally {
+        await secrets.close();
+      }
+    },
+    storage: { driver: new CloudGcsStorageDriver(), cacheDir: join(tmpdir(), "baklot-studio-editorial") },
+    inspection: { decoderServiceUrl: settings.inspectionUrl },
+    fetch: (input, init) => fetch(input, init),
+    close: async () => { await firestore?.terminate(); },
+  });
 }
 
 if (import.meta.main) {

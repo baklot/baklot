@@ -1,11 +1,10 @@
 import { randomUUID } from "node:crypto";
 import { startStudioCloudRunJob } from "../../../packages/bridge/src/cloud-run-job.ts";
 import { withArtifactScope } from "../../../packages/core/src/gcs-store.ts";
-import type { StudioEditorialRuntime, StudioRuntime } from "../../../packages/pipeline/src/hosted/studio/contract.ts";
-import type { StudioMediaRuntime } from "../../../packages/pipeline/src/hosted/studio/media-ports.ts";
-import { runStudioEditorialRender, type StudioEditorialRenderRuntime } from "../../../packages/pipeline/src/hosted/studio/editorial/renders.ts";
-import type { VendorFetch } from "./deps.ts";
-import { localStudioMediaJob } from "./media-runtime.ts";
+import type { StudioEditorialRuntime } from "../../../packages/pipeline/src/hosted/studio/contract.ts";
+import type { VendorFetch, StudioServerDeps } from "./deps.ts";
+import { EDITORIAL_JOB_MAX_RETRIES, runStudioEditorialJob } from "./editorial-job.ts";
+import { localEditorialInjection, localJobEnv } from "./local-jobs.ts";
 import { programWorkerFromAssemblyUrl } from "./program-tool.ts";
 
 /** A render runs at most this long: the editorial job's task timeout (L-EDIT 5.6). */
@@ -46,40 +45,32 @@ export function cloudRunEditorialJobs(input: {
   };
 }
 
-/** The runs the local port gives one render: the renderer allows a record three attempts and fails it on the claim after them, so the record is never left queued. */
-const LOCAL_RENDER_RUNS = 4;
-
 /**
- * Runs the render in this process on the local stack, the way the deployed job does: a run that answers anything but
- * `finished` is logged with what it answered, and a `retry` (the attempt failed and the record went back on the queue) is
- * run again, as Cloud Run starts the task again after an exit of 1. The start does not wait for the render. `afterFinished`
- * is the wake: it runs once the render has finished, so the stage that asked for it can record the result (the animatic does).
+ * Runs the render in this process on the local stack through `runStudioEditorialJob`, the entry the deployed job runs, with the
+ * deployed job's attempts: Cloud Run starts a task again after an exit of 1 up to `max_retries` times, and so does this. A run that
+ * answers anything but `finished` prints what it answered; a render that is still queued after its last run waits for a relaunch, as it does
+ * deployed. The start does not wait for the render. `afterFinished` is the wake: it runs once the render has finished, so the stage that asked
+ * for it can record the result (the animatic does).
  */
-export function localEditorialJobs(rt: StudioEditorialRenderRuntime | (() => StudioRuntime), afterFinished?: (target: { readonly accountId: string; readonly productionId: string; readonly renderId: string }) => Promise<void>): StudioEditorialRuntime["jobs"] {
+export function localEditorialJobs(depsOf: () => StudioServerDeps, afterFinished?: (target: { readonly accountId: string; readonly productionId: string; readonly renderId: string }) => Promise<void>): StudioEditorialRuntime["jobs"] {
   return {
     async start(target) {
-      void (async () => {
-        const runtime = typeof rt === "function" ? rt() : rt;
-        if (!runtime.media || !runtime.editorial) throw new Error("editorial runtime is unavailable");
-        const owned = "jobs" in runtime.media && "tool" in runtime.media
-          ? await localStudioMediaJob(runtime.media as StudioMediaRuntime) : null;
-        const jobRuntime = owned === null ? runtime : { ...runtime, media: owned.media };
-        try {
-          await withArtifactScope({ untilMs: Date.now() + EDITORIAL_JOB_TIMEOUT_SECONDS * 1000 }, async () => {
-            for (let attempt = 1; attempt <= LOCAL_RENDER_RUNS; attempt++) {
-              const run = await runStudioEditorialRender(jobRuntime as StudioEditorialRenderRuntime, { accountId: target.accountId, productionId: target.productionId }, target.renderId, { runner: `local-${randomUUID()}` });
-              if (run.disposition === "finished" || run.disposition === "settled") {
-                await afterFinished?.(target);
-                return;
-              }
-              console.error(JSON.stringify({ event: "editorial_render_not_finished", disposition: run.disposition, renderId: target.renderId, attempt, detail: run.detail ?? null }));
-              if (run.disposition !== "retry") return;
-            }
-          });
-        } finally {
-          await owned?.dispose();
+      // One scope holds every run and the wake: a deployed run is a new process with no scope, while here each run would otherwise
+      // inherit the scope of the request that started it, which has closed by the time a second run starts.
+      void withArtifactScope({ untilMs: Date.now() + EDITORIAL_JOB_TIMEOUT_SECONDS * 1000 * (1 + EDITORIAL_JOB_MAX_RETRIES) }, async () => {
+        for (let attempt = 0; attempt <= EDITORIAL_JOB_MAX_RETRIES; attempt++) {
+          const deps = depsOf();
+          const code = await runStudioEditorialJob(
+            localJobEnv({ deps }, "studio-editorial", `local-${randomUUID()}`),
+            ["--account", target.accountId, "--production", target.productionId, "--render", target.renderId],
+            localEditorialInjection(deps),
+          ).catch((error: unknown) => { console.error("Editorial render failed", error); return 1 as const; });
+          if (code === 0) {
+            await afterFinished?.(target);
+            return;
+          }
         }
-      })().catch((error: unknown) => { console.error("Editorial render failed", error); });
+      }).catch((error: unknown) => { console.error("Editorial render failed", error); });
       return true;
     },
   };
