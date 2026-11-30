@@ -24,15 +24,22 @@ const cutLock = (state: ReturnType<typeof stateOf>) => {
  return bound.binding;
 };
 
-/** The binding of the starter picture production's cut lock on origin/main, before the recording set and audio relations were bound. */
-const PICTURE_ON_MAIN = {
+/**
+ * The picture cut-lock binding, all six slots. The artifact and input digests are origin/main's, and the rubric and config digests come from the
+ * policy record, not the release. The control and implementation digests move with the regenerated release: edit-validity-buildtimeline's
+ * document control and the implementation digests of the instruments this gate reads. Any other slot that moves fails this pin.
+ */
+const PICTURE_CUT_LOCK = {
  artifactDigest: "sha256:c184edb5ed5e5ddee3aa8e6295ceb3d2a34332764532639d4babfa82f9260ac3",
  inputDigest: "sha256:bec0efd880219d18bfb8416b9bc84cd60432913c303bc4a11ccdb096b8e020d2",
+ rubricDigest: "sha256:4ebbc8de01c9ec4fa4c1b728f9ccbf33db71de69c3f8fe28a7a68477a4360c75",
+ configDigest: "sha256:9c0a04511b868ee2836bce54f68274101b7225a7181a3aecc62a13db50a0fede",
+ controlDigest: "sha256:744512816d8d96f1a3c287d6db830e56f1a0a603b0cce01b5f4e9d27c783452a",
+ implementationDigest: "sha256:f3b95348eb00a29da22028ede9c87f6c826dd9c11b39e7ab88b56c62e2fe5003",
 };
 
-test("a picture production's cut-lock binding is the one origin/main computed: audio-only inputs move no picture digest", () => {
- const picture = cutLock(stateOf("picture"));
- expect({ artifactDigest: picture.artifactDigest, inputDigest: picture.inputDigest }).toEqual(PICTURE_ON_MAIN);
+test("a picture production's cut-lock binding pins all six slots: audio-only inputs move no picture digest", () => {
+ expect(cutLock(stateOf("picture"))).toEqual(PICTURE_CUT_LOCK);
 });
 
 test("an audio production's cut-lock binding moves with its recording set and with an authored handover", () => {
