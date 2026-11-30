@@ -109,7 +109,7 @@ export async function studioStageCall(rt: StudioRuntime, address: StudioAddress,
  const confirmed = view.startsDigest !== undefined && input.startsDigest === view.startsDigest;
  if (paidCandidateAccept && (typeof displayedCeiling !== "number" || !confirmed))
   throw new StudioStageCallRefused("price_unconfirmed", "Confirm the price shown before making this call.");
- if (typeof displayedCeiling === "number" && !confirmed)
+ if (typeof displayedCeiling === "number" && !confirmed && (input.call === "accept" ? view.startsMediaWork?.accept : view.startsMediaWork?.sendBack) !== false)
   throw new StudioStageCallRefused("price_unconfirmed", "Confirm the price shown before making this call.");
  const agent = await readStageAgentState(rt.db, address, input.stageId);
  if (input.call === "send_back" && isStudioEditorialStage(input.stageId)
@@ -133,10 +133,12 @@ export async function studioStageCall(rt: StudioRuntime, address: StudioAddress,
    : paidAccept ? await studioCandidateAcceptStartsDetailed(rt, address, input.stageId, agent.candidate?.role ?? null) : null;
   const which = input.call === "accept" ? "accept" : "sendBack";
   if (preview !== null && preview.ceilings[which] !== ceiling) throw new StudioStageCallRefused("price_changed", "the price this call showed has changed");
-  const candidate = { person: input.person, ...input.candidate, expectedEpoch,
+  const candidate = {
+   person: input.person, ...input.candidate, expectedEpoch,
   ...(editorial || paidAccept ? { ceilingMicros: typeof ceiling === "number" ? ceiling : null, pricedItems: preview?.pricedWork?.[which].items ?? [] } : {}),
    guard: async (reader: StudioReader) => { await assertStageCallReviewMediaCurrent(reader, address, view); if (editorial) await assertStudioPriceFence(reader, address, priceFence); },
-   ...(ports === undefined ? {} : { ports }) };
+   ...(ports === undefined ? {} : { ports })
+  };
   if (input.call === "send_back") {
    const sent = await sendBackStudioAgentCandidate(rt, address, candidate);
    await deliverAcceptedAct(rt, address, sent.token, sent.epoch);

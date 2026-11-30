@@ -1,3 +1,4 @@
+import { OPERATION_CLASSES } from "../../../../core/src/operation-classes.ts";
 import { studioStudyAwaitingPrice, studioStudyHeldPrice } from "./study-price.ts";
 import { studioAnimaticAwaitingPrice, studioAnimaticHeldPrice } from "./animatic-price.ts";
 import { studioPriceConfirmations } from "./decision-price.ts";
@@ -1014,6 +1015,12 @@ async function startsOf(rt: StudioRuntime, address: StudioAddress, stage: StageP
   return stage.status.stamp === "waiting_human" ? studioCallStartsDetailed(rt, address, id) : null;
 }
 
+/** Whether a call starts media: work that needs a confirmed price. Analysis (agent text, model reads, gates) keeps PR #328's standing limits and needs none. */
+function startsMedia(detail: StudioStageStartsDetail, which: "accept" | "sendBack"): boolean {
+  if (detail.pricedWork === undefined) return detail.startsPaidWork[which];
+  return detail.pricedWork[which].items.some((item) => OPERATION_CLASSES[item.operationClass]?.spendClass !== "analysis");
+}
+
 function currentCallView(stage: StageProjection, made: StudioStageMade | null = null, pins: StudioStagePinsFence | null = null, detail: StudioStageStartsDetail | null = null): StudioStageCallView {
   if (stage.binding === null || stage.source === null) throw new StateValueIntegrityError("the selected stage has no binding");
   const reviewMedia = playerReviewMediaFence(made);
@@ -1027,7 +1034,7 @@ function currentCallView(stage: StageProjection, made: StudioStageMade | null = 
       decisionViewDigest: stage.decisionView?.viewDigest ?? null, player: playerDigest(made, pins), starts: startsDigest
     }),
     ...(startsDigest === null ? {} : { startsDigest }),
-    ...(detail === null ? {} : { startsCeilings: detail.ceilings, startsPaidWork: detail.startsPaidWork }),
+    ...(detail === null ? {} : { startsCeilings: detail.ceilings, startsPaidWork: detail.startsPaidWork, startsMediaWork: { accept: startsMedia(detail, "accept"), sendBack: startsMedia(detail, "sendBack") } }),
     decisionViewDigest: stage.decisionView?.viewDigest ?? null,
     fence: stageCallFence(stage.binding, stage.callsHead, stage.notesHead, stage.source), ...(pins === null ? {} : { pins }),
     ...(reviewMedia === undefined ? {} : { reviewMedia }),
@@ -2272,8 +2279,10 @@ async function viewOnce(rt: StudioRuntime, address: StudioAddress, person: Studi
       const price = await studioListeningHeldPrice(rt, address, waiting);
       const links = [...price.links];
       status = { ...status, stamp: "held", word: "Held", line: price.line, links };
-      call = { kind: "waiting", line: price.line, question: selected.definition.question, target: null, invite: null, links,
-        ...(price.digest === null ? {} : { retry: true, priceDigest: price.digest }) };
+      call = {
+        kind: "waiting", line: price.line, question: selected.definition.question, target: null, invite: null, links,
+        ...(price.digest === null ? {} : { retry: true, priceDigest: price.digest })
+      };
     }
   }
   if (projection.scope.medium !== "audio" && (stageId === "voice" || stageId === "score" || stageId === "sound") && selected.notApplicable === null) {
@@ -2284,8 +2293,10 @@ async function viewOnce(rt: StudioRuntime, address: StudioAddress, person: Studi
       const price = await studioAudioHeldPrice(rt, address, waiting);
       const links = [...price.links];
       status = { ...status, stamp: "held", word: "Held", line: price.line, links };
-      call = { kind: "waiting", line: price.line, question: selected.definition.question, target: null, invite: null, links,
-        ...(price.digest === null ? {} : { retry: true, priceDigest: price.digest }) };
+      call = {
+        kind: "waiting", line: price.line, question: selected.definition.question, target: null, invite: null, links,
+        ...(price.digest === null ? {} : { retry: true, priceDigest: price.digest })
+      };
     }
   }
   if (projection.scope.medium !== "audio" && stageId === "takes" && selected.notApplicable === null) {
@@ -2296,8 +2307,10 @@ async function viewOnce(rt: StudioRuntime, address: StudioAddress, person: Studi
       const price = await studioLipSyncHeldPrice(rt, address, waiting);
       const links = [...price.links];
       status = { ...status, stamp: "held", word: "Held", line: price.line, links };
-      call = { kind: "waiting", line: price.line, question: selected.definition.question, target: null, invite: null, links,
-        ...(price.digest === null ? {} : { retry: true, priceDigest: price.digest }) };
+      call = {
+        kind: "waiting", line: price.line, question: selected.definition.question, target: null, invite: null, links,
+        ...(price.digest === null ? {} : { retry: true, priceDigest: price.digest })
+      };
     }
   }
   const waitingEditorialPrice = selected.notApplicable === null ? await studioEditorialPriceAwaiting(rt, address, stageId) : null;

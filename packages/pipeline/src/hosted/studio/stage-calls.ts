@@ -135,6 +135,8 @@ export interface StudioStageCallView {
  readonly startsCeilings?: { readonly accept: StudioCallCeiling; readonly sendBack: StudioCallCeiling };
  /** Whether each call would queue paid work, including work whose price is withheld. */
  readonly startsPaidWork?: { readonly accept: boolean; readonly sendBack: boolean };
+ /** Whether each call would queue media: work that needs the confirmed price it shows. Analysis work is not in it. */
+ readonly startsMediaWork?: { readonly accept: boolean; readonly sendBack: boolean };
  /** The decision handler's own digest as this view was read, when the stage has one. The view digest covers it. */
  readonly decisionViewDigest?: string | null;
  readonly notReadyLine?: string;
