@@ -50,9 +50,11 @@ it("refuses a probe with no container", async () => {
   await expect(runMaster(source, req, async (_registry, tool, id) => {
    calls.push(`${tool}/${id}`);
    if (id !== "master-facts" && id !== "loudness") throw new Error(`unexpected command ${id}`);
-   return { tool: { id: tool, version: "test" }, argv: [id], exitCode: 0, outputs: {},
+   return {
+    tool: { id: tool, version: "test" }, argv: [id], exitCode: 0, outputs: {},
     stdout: Buffer.from(JSON.stringify({ streams: [{ codec_type: "audio", codec_name: "aac", sample_rate: "48000", channels: 2 }], format: { format_name: "" } })),
-    stderr: Buffer.from("Summary:\n I: -20 LUFS\n LRA: 1 LU\n Peak: -2 dBFS") };
+    stderr: Buffer.from("[Parsed_ebur128_0 @ 0x1] t: 3.0  TARGET:-23 LUFS    M: -20.0 S: -20.0     I: -20.0 LUFS       LRA:   0.0 LU  FTPK: -2.0 dBFS  TPK: -2.0 dBFS\nSummary:\n I: -20 LUFS\n LRA: 1 LU\n Peak: -2 dBFS")
+   };
   })).rejects.toMatchObject({ code: "source_unreadable", detail: "Program container is unavailable" });
   expect(calls).toEqual(["ffprobe/master-facts", "ffmpeg/loudness"]);
  } finally { await rm(dir, { recursive: true, force: true }); }
@@ -83,13 +85,15 @@ it("masters a lavfi picture and rejects enlargement", async () => {
   expect(isolated.output.facts.width).toBe(1280);
   expect(isolated.output.facts.height).toBe(720);
   expect(await store.verify(isolated.output.digest)).toBe(true);
-  const malformed = new IsolatedMediaClient(store, { localRunner: async () => {
-   const json = Buffer.from(JSON.stringify(isolated));
-   const header = Buffer.alloc(4); header.writeUInt32BE(json.length);
-   const name = Buffer.from(isolated.output.digest), frame = Buffer.alloc(4 + name.length + 8);
-   frame.writeUInt32BE(name.length); name.copy(frame, 4); frame.writeBigUInt64BE(BigInt(isolated.output.bytes), 4 + name.length);
-   return Buffer.concat([header, json, frame, Buffer.alloc(isolated.output.bytes)]);
-  } });
+  const malformed = new IsolatedMediaClient(store, {
+   localRunner: async () => {
+    const json = Buffer.from(JSON.stringify(isolated));
+    const header = Buffer.alloc(4); header.writeUInt32BE(json.length);
+    const name = Buffer.from(isolated.output.digest), frame = Buffer.alloc(4 + name.length + 8);
+    frame.writeUInt32BE(name.length); name.copy(frame, 4); frame.writeBigUInt64BE(BigInt(isolated.output.bytes), 4 + name.length);
+    return Buffer.concat([header, json, frame, Buffer.alloc(isolated.output.bytes)]);
+   }
+  });
   await expect(malformed.master({ ...req, sourceDigest: input.digest }, store)).rejects.toThrow();
   await expect(client.master({ ...req, sourceDigest: input.digest, master: { ...req.master, loudness: { ...req.master.loudness, maxTruePeakDbfs: -100 } } }, store)).rejects.toMatchObject({ code: "true_peak" });
   await expect(runMaster(source, { ...req, master: { ...req.master, width: 3840, height: 2160 } })).rejects.toMatchObject({ code: "cannot_upscale" });

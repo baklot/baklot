@@ -1,5 +1,6 @@
 import { beforeAll, afterAll, describe } from "bun:test";
 import { startStudioLocalStack, type StudioLocalStack } from "../../../../apps/studio/server/local-stack.ts";
+import { testBundleDirectory } from "../../../../apps/studio/test/bundle.ts";
 import { studioRuntimeOf } from "../../../../apps/studio/server/app.ts";
 import { seedDeliveryCut, acceptDeliveryFixtureStage, writeDeliveryFixturePrograms, writeDeliveryFixtureSpecifications, reviseDeliveryMasterSpec } from "../../../../apps/studio/proof/fixtures/delivery-production.ts";
 import { writeIdentity } from "../../../../apps/studio/server/identity.ts";
@@ -198,7 +199,7 @@ describe("release authority against a ready production", () => {
   world = await seedDeliveryCut();
   await world.db.transaction(async (tx) => writeIdentity(tx, "delivery-owner@baklot.test", ACCOUNT, Date.now()));
   release = world.release;
-  local = await startStudioLocalStack({ db: world.db, release });
+  local = await startStudioLocalStack({ db: world.db, release, bundleDir: await testBundleDirectory() });
   runtime = { ...studioRuntimeOf(local.deps), release };
   for (const id of ["picture", "mix", "titles-captions"] as const) await acceptDeliveryFixtureStage(world, id);
   await writeDeliveryFixturePrograms(world, local);

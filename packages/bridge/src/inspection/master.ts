@@ -6,6 +6,7 @@ import { loadStudioToolRegistry } from "../../../pipeline/src/hosted/studio/tool
 import { runToolCommand, type StudioCommandInput } from "../tool-command.ts";
 import type { ArtifactDigest } from "../../../core/src/domain.ts";
 
+import { loudnessRangeOf, shortTermLoudnessOf } from "./loudness-range.ts";
 import { masterSoundLengthDifference, type MasterFacts, type MasterFailureCode, type MasterLoudness, type MasterOutcome, type MasterRequest } from "./master-contract.ts";
 export class MasterError extends Error {
  readonly detail?: string;
@@ -65,7 +66,9 @@ export async function runMaster(path: string, request: MasterRequest, runCommand
   if (!audio || !audio.codec_name || !Number(audio.sample_rate) || !Number(audio.channels)) throw new MasterError("source_unreadable", "Program has no readable audio");
   const summary = loud.stderr.toString("utf8").split("Summary:").at(-1) ?? "";
   const value = (pattern: RegExp): number => { const n = Number(pattern.exec(summary)?.[1]); if (!Number.isFinite(n)) throw new MasterError("source_unreadable", "Loudness summary is unavailable"); return n; };
-  const loudness = { integratedLufs: value(/\bI:\s*(-?\d+(?:\.\d+)?)\s+LUFS/), loudnessRangeLu: value(/\bLRA:\s*(-?\d+(?:\.\d+)?)\s+LU/), truePeakDbfs: value(/\bPeak:\s*(-?\d+(?:\.\d+)?)\s+dBFS/) };
+  const shortTerm = shortTermLoudnessOf(loud.stderr.toString("utf8"));
+  if (shortTerm.length === 0) throw new MasterError("source_unreadable", "Loudness range is unavailable");
+  const loudness = { integratedLufs: value(/\bI:\s*(-?\d+(?:\.\d+)?)\s+LUFS/), loudnessRangeLu: loudnessRangeOf(shortTerm), truePeakDbfs: value(/\bPeak:\s*(-?\d+(?:\.\d+)?)\s+dBFS/) };
   const [num, den] = String(video?.avg_frame_rate ?? "0/1").split("/").map(Number);
   const frames = video ? Number(video.nb_read_frames) : null;
   if (video && (!Number.isSafeInteger(frames) || !frames || !den || !num)) throw new MasterError("source_unreadable", "Picture facts unavailable");
