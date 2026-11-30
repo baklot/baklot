@@ -26,8 +26,9 @@ import { hostedCredentialDocumentId } from "../../src/hosted/credential-identity
 import { MemoryStateDatabase } from "../../src/hosted/memory-state.ts";
 import { operationClassSettingsPath } from "../../src/hosted/operation-class-settings.ts";
 import { readOperationLedger } from "../../src/hosted/operation-ledger.ts";
-import { currentHostedOperationId, hostedOperationPath, operationInputDigest, operationTransportDigest, type ProviderOperation } from "../../src/hosted/operation-state.ts";
+import { currentHostedOperationId, hostedOperationAdmissionPath, hostedOperationId, hostedOperationPath, operationInputDigest, operationTransportDigest, type ProviderOperation } from "../../src/hosted/operation-state.ts";
 import { OperationRepository } from "../../src/hosted/operation-state.ts";
+import { hostedActionOperationIndexPath, prepareOperationIndexAppend, prepareOperationIndexTransition, readActionOperationIndexInTransaction } from "../../src/hosted/operation-index.ts";
 import { personAccountAuthority, prepareOwnerAct, recordOwnerAct, StudioOwnerActRefused } from "../../src/hosted/studio/owner-acts.ts";
 import { hostedAccountKey, hostedActionPath, hostedProductionPath, ProductionRepository, StateConflict, type Action, type Json, type Production, type StateDatabase, type StateTransaction } from "../../src/hosted/production-state.ts";
 import type { ProviderCatalog } from "../../src/hosted/provider-catalog.ts";
@@ -44,6 +45,7 @@ import { studioLibraryAddress, ensureStudioLibrary } from "../../src/hosted/stud
 import { StudioMediaFetchRefused, type StudioMediaFetchBinding } from "../../src/hosted/studio/media-fetch.ts";
 import { advanceStudioMediaJob, cancelStudioMediaJob, enqueueStudioMediaJob as enqueueUnfundedMediaJob, readStudioMediaJob, STUDIO_POLL_UNUSABLE_LIMIT_MS, studioMediaJobIdentity, type StudioMediaJobInput, type StudioMediaRuntime } from "../../src/hosted/studio/media-jobs.ts";
 import { STUDIO_GREENLIGHT_HELD_DETAIL } from "../../src/hosted/studio/animatic-greenlight.ts";
+import { newStudioCallBudget, readStudioCallBudget, studioCallBudgetId, studioCallBudgetPath, type StudioCallBudget } from "../../src/hosted/studio/call-budget.ts";
 import { studioProviderInputHasRecording } from "../../src/hosted/studio/audio/consent.ts";
 
 import { publishStudioProviderInput, type StudioArtifactSigner } from "../../src/hosted/studio/provider-asset.ts";
@@ -344,6 +346,27 @@ function hookedDatabase(inner: StateDatabase, matches: (path: string) => boolean
  return { db, fired: () => fired };
 }
 
+/** A job queued before price enforcement, then held when its legacy budget is read at admission. */
+async function legacyPriceHeldStudy() {
+ const w = await world("poc-study", ["fal"]);
+ const input = await inputFor(w, "poc-study");
+ const oldBudgetId = await fundBudget(w.db, ADDRESS, "legacy-study");
+ const queued = await enqueueUnfundedMediaJob(w.db, ADDRESS, input, { clock: () => NOW, spendBudgetId: oldBudgetId });
+ const old = await readStudioCallBudget(w.db, ADDRESS, oldBudgetId);
+ if (old === null) throw new Error("legacy budget missing");
+ await w.db.transaction(async (tx) => { tx.set(studioCallBudgetPath(ADDRESS, oldBudgetId), { ...old, ceilingMicros: null }); });
+ expect((await advanceStudioMediaJob(w.db, ADDRESS, queued.actionId, w.runtime)).kind).toBe("held");
+ expect((await readStudioMediaJob(w.db, ADDRESS, queued.actionId)).outcome).toMatchObject({ outcome: "held", reason: "spend_refused" });
+ return { w, input, queued, oldBudgetId };
+}
+
+async function confirmMediaBudget(w: Harness, id: string, operationClass: OperationClass, state: "priced" | "held" = "priced", ceilingMicros = 1000): Promise<string> {
+ const budgetId = studioCallBudgetId("retry", id);
+ const record = newStudioCallBudget(ADDRESS, budgetId, ceilingMicros, [{ stageId: "proof-of-concept", operationClass, subject: "poc-study/output/1", quantity: 1, attempts: 1, state, maximumMicros: state === "priced" ? 1000 : null }]);
+ await w.db.transaction(async (tx) => { tx.create(record.path, record.value); });
+ return budgetId;
+}
+
 /** The operation of a logical step, as stored. */
 async function operationOfStep(w: Harness, logicalStepId: string): Promise<ProviderOperation | null> {
  return w.db.get<ProviderOperation>(hostedOperationPath(ACCOUNT, await currentHostedOperationId(w.db, ACCOUNT, ADDRESS.productionId, logicalStepId)));
@@ -423,6 +446,282 @@ async function replacePublisherInput(w: Harness, input: StudioInputRef): Promise
 const classes: readonly OperationClass[] = ["poc-study", "board-study", "still-edit", "shot-edit", "model-3d", "scratch-narration", "final-voice", "sound-effect", "lip-sync", "temp-score", "score"];
 
 describe("studio media jobs", () => {
+ test("a legacy animatic price hold re-arms the same source and attempt under the new greenlight budget", async () => {
+  const w = await greenlitSources();
+  const input = await scoreSource(w);
+  const queued = await enqueueUnfundedMediaJob(w.db, ADDRESS, input, { clock: () => NOW });
+  const before = await w.db.get<Action>(hostedActionPath(ACCOUNT, queued.actionId));
+  if (!before?.spendBudgetId?.startsWith("decision:")) throw new Error("greenlight budget missing");
+  const old = await readStudioCallBudget(w.db, ADDRESS, before.spendBudgetId);
+  if (old === null) throw new Error("greenlight budget missing");
+  await w.db.transaction(async (tx) => { tx.set(studioCallBudgetPath(ADDRESS, before.spendBudgetId!), { ...old, ceilingMicros: null }); });
+  expect((await advanceStudioMediaJob(w.db, ADDRESS, queued.actionId, w.runtime)).kind).toBe("held");
+  expect((await readStudioMediaJob(w.db, ADDRESS, queued.actionId)).outcome).toMatchObject({ outcome: "held", reason: "spend_refused" });
+  expect(w.sent).toEqual([]);
+  expect(await readOperationLedger(w.db, ACCOUNT, ADDRESS.productionId)).toEqual([]);
+
+  const newId = studioCallBudgetId("animatic", before.spendBudgetId.slice("decision:".length));
+  const confirmed = newStudioCallBudget(ADDRESS, newId, 1000, [{ stageId: "animatic", operationClass: "temp-score", subject: "temp-score", quantity: 1, attempts: 1, state: "priced", maximumMicros: 1000 }]);
+  await w.db.transaction(async (tx) => { tx.create(confirmed.path, confirmed.value); });
+  const { requiresGreenlight: _requiresGreenlight, ...withoutGreenlight } = input;
+  await expect(enqueueUnfundedMediaJob(w.db, ADDRESS, withoutGreenlight, { spendBudgetId: newId, clock: () => NOW })).rejects.toThrow("different input");
+  const discoveryBefore = (await readStudioOpenWork(w.db)).find((entry) => entry.productionId === ADDRESS.productionId)?.revision ?? 0;
+  const rearmed = await enqueueUnfundedMediaJob(w.db, ADDRESS, input, { clock: () => NOW });
+  expect(rearmed.actionId).toBe(queued.actionId);
+  expect(rearmed.payload.attempt).toBe(input.attempt);
+  expect(await w.db.get<Action>(hostedActionPath(ACCOUNT, queued.actionId))).toMatchObject({ status: "pending", result: null, owner: null, claimId: null, expiresAtMs: null, spendBudgetId: newId });
+  expect((await readStudioOpenWork(w.db)).find((entry) => entry.productionId === ADDRESS.productionId)!.revision).toBeGreaterThan(discoveryBefore);
+  expect((await readStudioCallBudget(w.db, ADDRESS, newId))?.committedMicros).toBe(0);
+  expect((await advanceStudioMediaJob(w.db, ADDRESS, queued.actionId, w.runtime)).kind).toBe("finished");
+  expect((await readStudioMediaJob(w.db, ADDRESS, queued.actionId)).outcome?.outcome).toBe("result");
+  expect(w.sent).toHaveLength(1);
+  expect((await readOperationLedger(w.db, ACCOUNT, ADDRESS.productionId)).map((entry) => entry.operationClass)).toEqual(["temp-score"]);
+  expect(await readStudioCallBudget(w.db, ADDRESS, newId)).toMatchObject({ committedMicros: 100, allowance: [{ operationClass: "temp-score", operations: 1, used: 1 }] });
+  expect((await enqueueUnfundedMediaJob(w.db, ADDRESS, input, { clock: () => NOW })).actionId).toBe(queued.actionId);
+  expect(w.sent).toHaveLength(1);
+ });
+
+ test("a study price hold re-arms atomically with its request guard and the confirmed budget", async () => {
+  const { w, input, queued } = await legacyPriceHeldStudy();
+  const newId = await confirmMediaBudget(w, "study-rearm", "poc-study");
+  const actionPath = hostedActionPath(ACCOUNT, queued.actionId);
+  const requestPath = `${hostedProductionPath(ACCOUNT, ADDRESS.productionId)}/testRequests/study`;
+  await w.db.transaction(async (tx) => { tx.create(requestPath, { trigger: "original", actionId: queued.actionId }); });
+  const before = await w.db.get<Action>(actionPath);
+  const discovery = await readStudioOpenWork(w.db);
+  const reject = async (tx: StateTransaction) => {
+   const request = await tx.get<{ trigger: string }>(requestPath);
+   if (request?.trigger !== "replacement") throw new StateConflict("study request changed");
+  };
+  await expect(enqueueUnfundedMediaJob(w.db, ADDRESS, input, { spendBudgetId: newId, clock: () => NOW, guard: reject })).rejects.toThrow("study request changed");
+  expect(await w.db.get(actionPath)).toEqual(before);
+  expect(await readStudioOpenWork(w.db)).toEqual(discovery);
+  expect((await readStudioCallBudget(w.db, ADDRESS, newId))?.committedMicros).toBe(0);
+  const rearmed = await enqueueUnfundedMediaJob(w.db, ADDRESS, input, {
+   spendBudgetId: newId, clock: () => NOW,
+   guard: async (tx, actionId) => {
+    const request = await tx.get<{ trigger: string; actionId: string }>(requestPath);
+    if (request?.trigger !== "original" || request.actionId !== actionId) throw new StateConflict("study request changed");
+    return () => { tx.set(requestPath, { ...request, rearmed: true }); };
+   },
+  });
+  expect(rearmed.actionId).toBe(queued.actionId);
+  expect(rearmed.payload.attempt).toBe(input.attempt);
+  expect(await w.db.get(requestPath)).toEqual({ trigger: "original", actionId: queued.actionId, rearmed: true });
+  const otherId = await confirmMediaBudget(w, "pending-replay", "poc-study");
+  let replayGuardCalled = false;
+  const pending = await w.db.get<Action>(actionPath);
+  expect((await enqueueUnfundedMediaJob(w.db, ADDRESS, input, { spendBudgetId: otherId, guard: async () => { replayGuardCalled = true; } })).actionId).toBe(queued.actionId);
+  expect(await w.db.get(actionPath)).toEqual(pending);
+  expect(replayGuardCalled).toBe(false);
+  expect((await advanceStudioMediaJob(w.db, ADDRESS, queued.actionId, w.runtime)).kind).toBe("finished");
+  expect(w.sent).toHaveLength(1);
+  expect(await readStudioCallBudget(w.db, ADDRESS, newId)).toMatchObject({ committedMicros: 100, allowance: [{ operationClass: "poc-study", operations: 1, used: 1 }] });
+ });
+
+ test("re-arm refuses missing, empty, unpriced and exhausted class allowances without changing the hold", async () => {
+  const { w, input, queued, oldBudgetId } = await legacyPriceHeldStudy();
+  const actionPath = hostedActionPath(ACCOUNT, queued.actionId);
+  const before = await w.db.get<Action>(actionPath);
+  const discovery = await readStudioOpenWork(w.db);
+  const wrongClass = await confirmMediaBudget(w, "wrong-class", "sound-effect");
+  const heldItem = await confirmMediaBudget(w, "held-item", "poc-study", "held");
+  const zero = await confirmMediaBudget(w, "zero", "poc-study", "priced", 0);
+  const exhausted = await confirmMediaBudget(w, "exhausted", "poc-study");
+  const exhaustedRecord = await readStudioCallBudget(w.db, ADDRESS, exhausted);
+  if (exhaustedRecord === null || exhaustedRecord.allowance === undefined) throw new Error("allowance missing");
+  await w.db.transaction(async (tx) => { tx.set(studioCallBudgetPath(ADDRESS, exhausted), { ...exhaustedRecord, allowance: exhaustedRecord.allowance!.map((entry) => ({ ...entry, used: entry.operations })) }); });
+  for (const spendBudgetId of [studioCallBudgetId("retry", "absent"), wrongClass, heldItem, zero, exhausted]) {
+   await expect(enqueueUnfundedMediaJob(w.db, ADDRESS, input, { spendBudgetId, clock: () => NOW })).rejects.toThrow("confirmed price");
+   expect(await w.db.get(actionPath)).toEqual(before);
+   expect(await readStudioOpenWork(w.db)).toEqual(discovery);
+  }
+  expect((await enqueueUnfundedMediaJob(w.db, ADDRESS, input, { spendBudgetId: oldBudgetId, clock: () => NOW })).actionId).toBe(queued.actionId);
+  expect(await w.db.get(actionPath)).toEqual(before);
+  expect(w.sent).toEqual([]);
+ });
+
+ test("ordinary terminal holds stay immutable and stale epochs or changed requests cannot re-arm a price hold", async () => {
+  const { w, input, queued } = await legacyPriceHeldStudy();
+  const newId = await confirmMediaBudget(w, "scope", "poc-study");
+  const actionPath = hostedActionPath(ACCOUNT, queued.actionId);
+  const before = await w.db.get<Action>(actionPath);
+  if (before === null || input.draft.kind !== "image") throw new Error("fixture missing");
+  await expect(enqueueUnfundedMediaJob(w.db, ADDRESS, { ...input, draft: { ...input.draft, prompt: "Different work" } }, { spendBudgetId: newId })).rejects.toThrow("different input");
+  await expect(enqueueUnfundedMediaJob(w.db, ADDRESS, input, { spendBudgetId: newId, expectedWorkEpoch: "stale" })).rejects.toThrow("work_epoch_changed");
+  await expect(enqueueUnfundedMediaJob(w.db, ADDRESS, input, { spendBudgetId: newId, releaseHoldId: "stale", studioStudySource: { stageId: "proof-of-concept", trigger: "call:other", logicalStepId: queued.payload.logicalStepId, inputDigest: queued.payload.inputDigest } })).rejects.toThrow("media study source changed");
+  expect(await w.db.get(actionPath)).toEqual(before);
+  const nonPrice = { ...before, result: { outcome: "held", reason: "route_unavailable", detail: "route unavailable" } as Json };
+  await w.db.transaction(async (tx) => { tx.set(actionPath, nonPrice); });
+  expect((await enqueueUnfundedMediaJob(w.db, ADDRESS, input, { spendBudgetId: newId })).actionId).toBe(queued.actionId);
+  expect(await w.db.get(actionPath)).toEqual(nonPrice);
+  expect(w.sent).toEqual([]);
+ });
+
+ test("a source changed after the hold was observed cannot be re-armed", async () => {
+  const { w, input, queued } = await legacyPriceHeldStudy();
+  const newId = await confirmMediaBudget(w, "race", "poc-study");
+  const actionPath = hostedActionPath(ACCOUNT, queued.actionId);
+  const hooked = hookedDatabase(w.db, (path) => path === hostedActionOperationIndexPath(ACCOUNT, queued.actionId), 1, async () => {
+   await w.db.transaction(async (tx) => {
+    const action = await tx.get<Action>(actionPath);
+    if (action === null) throw new Error("action missing");
+    tx.set(actionPath, { ...action, result: { outcome: "held", reason: "route_unavailable", detail: "changed concurrently" } });
+   });
+  });
+  await expect(enqueueUnfundedMediaJob(hooked.db, ADDRESS, input, { spendBudgetId: newId })).rejects.toThrow("price hold moved");
+  expect(hooked.fired()).toBe(true);
+  expect(await w.db.get<Action>(actionPath)).toMatchObject({ status: "succeeded", result: { reason: "route_unavailable" } });
+  expect((await readStudioCallBudget(w.db, ADDRESS, newId))?.committedMicros).toBe(0);
+  expect(w.sent).toEqual([]);
+ });
+
+ test("an unindexed operation cannot be hidden behind an apparent price hold", async () => {
+  const w = await world("poc-study", ["fal"]);
+  const input = await inputFor(w, "poc-study");
+  const old = await fundBudget(w.db, ADDRESS, "sent-source");
+  const queued = await enqueueUnfundedMediaJob(w.db, ADDRESS, input, { spendBudgetId: old });
+  w.setSend("pending");
+  expect((await advanceStudioMediaJob(w.db, ADDRESS, queued.actionId, w.runtime)).kind).toBe("sent");
+  const newId = await confirmMediaBudget(w, "unindexed", "poc-study");
+  const actionPath = hostedActionPath(ACCOUNT, queued.actionId);
+  await w.db.transaction(async (tx) => {
+   const action = await tx.get<Action>(actionPath);
+   if (action === null) throw new Error("action missing");
+   tx.set(actionPath, { ...action, status: "succeeded", result: { outcome: "held", reason: "spend_refused", detail: "apparent hold" } });
+   tx.delete(hostedActionOperationIndexPath(ACCOUNT, queued.actionId));
+  });
+  const before = await w.db.get<Action>(actionPath);
+  await expect(enqueueUnfundedMediaJob(w.db, ADDRESS, input, { spendBudgetId: newId })).rejects.toThrow("membership is incomplete");
+  expect(await w.db.get(actionPath)).toEqual(before);
+  expect(w.sent).toHaveLength(1);
+  expect((await readStudioCallBudget(w.db, ADDRESS, newId))?.committedMicros).toBe(0);
+ });
+
+ test("a submitted older member prevents re-arm even when the current operation is not submitted", async () => {
+  const w = await world("poc-study", ["fal"]);
+  const input = await inputFor(w, "poc-study");
+  const old = await fundBudget(w.db, ADDRESS, "older-sent-source");
+  const queued = await enqueueUnfundedMediaJob(w.db, ADDRESS, input, { spendBudgetId: old });
+  w.setSend("pending");
+  expect((await advanceStudioMediaJob(w.db, ADDRESS, queued.actionId, w.runtime)).kind).toBe("sent");
+  const newId = await confirmMediaBudget(w, "older-sent", "poc-study");
+  const actionPath = hostedActionPath(ACCOUNT, queued.actionId);
+  const first = await operationOfStep(w, queued.payload.logicalStepId);
+  if (first === null) throw new Error("operation missing");
+  const nextId = hostedOperationId(ADDRESS.productionId, queued.payload.logicalStepId, 1);
+  const next: ProviderOperation = { ...first, id: nextId, admissionOrdinal: 1, indexOrdinal: 1, state: "reserved", dispatchNonce: null, dispatchConsumed: false, providerJobId: null };
+  await w.db.transaction(async (tx) => {
+   const action = await tx.get<Action>(actionPath);
+   const head = await readActionOperationIndexInTransaction(tx, ACCOUNT, ADDRESS.productionId, queued.actionId);
+   const append = await prepareOperationIndexAppend(tx, ACCOUNT, head, nextId);
+   if (action === null) throw new Error("action missing");
+   append.commit();
+   tx.create(hostedOperationPath(ACCOUNT, nextId), next);
+   tx.set(hostedOperationAdmissionPath(ACCOUNT, ADDRESS.productionId, queued.payload.logicalStepId), { format: "operation-admission-v1", productionId: ADDRESS.productionId, logicalStepId: queued.payload.logicalStepId, ordinal: 1, operationId: nextId });
+   tx.set(actionPath, { ...action, status: "succeeded", result: { outcome: "held", reason: "spend_refused", detail: "apparent hold" } });
+  });
+  await w.db.transaction(async (tx) => {
+   const operation = await tx.get<ProviderOperation>(hostedOperationPath(ACCOUNT, nextId));
+   if (operation === null) throw new Error("operation missing");
+   const transition = await prepareOperationIndexTransition(tx, ACCOUNT, operation, "not_submitted");
+   transition();
+   tx.set(hostedOperationPath(ACCOUNT, nextId), { ...operation, state: "not_submitted" });
+  });
+  const before = await w.db.get<Action>(actionPath);
+  await expect(enqueueUnfundedMediaJob(w.db, ADDRESS, input, { spendBudgetId: newId })).rejects.toThrow("may have been submitted");
+  expect(await w.db.get(actionPath)).toEqual(before);
+  expect(w.sent).toHaveLength(1);
+  expect((await readStudioCallBudget(w.db, ADDRESS, newId))?.committedMicros).toBe(0);
+ });
+
+ test("an unconsumed not-submitted operation re-arms the same attempt at its next admission ordinal", async () => {
+  const w = await world("poc-study", ["fal"]);
+  const input = await inputFor(w, "poc-study");
+  const old = await fundBudget(w.db, ADDRESS, "unsent-source");
+  const queued = await enqueueUnfundedMediaJob(w.db, ADDRESS, input, { spendBudgetId: old });
+  const started = Promise.withResolvers<void>();
+  const unblock = Promise.withResolvers<void>();
+  const runtime: StudioMediaRuntime = { ...w.runtime, credentials: { ...w.runtime.credentials, async forOperation() { started.resolve(); await unblock.promise; return "test-key"; } } };
+  const advance = advanceStudioMediaJob(w.db, ADDRESS, queued.actionId, runtime);
+  await started.promise;
+  w.setNow(NOW + 1001);
+  expect((await cancelStudioMediaJob(w.db, ADDRESS, queued.actionId, w.runtime)).outcome).toMatchObject({ outcome: "not_submitted" });
+  unblock.resolve();
+  await expect(advance).rejects.toThrow();
+  const previous = await operationOfStep(w, queued.payload.logicalStepId);
+  expect(previous).toMatchObject({ state: "not_submitted", admissionOrdinal: 0 });
+  const actionPath = hostedActionPath(ACCOUNT, queued.actionId);
+  await w.db.transaction(async (tx) => {
+   const action = await tx.get<Action>(actionPath);
+   if (action === null) throw new Error("action missing");
+   tx.set(actionPath, { ...action, result: { outcome: "held", reason: "spend_refused", detail: "next admission needs a new price" } });
+  });
+  const newId = await confirmMediaBudget(w, "unsent-rearm", "poc-study");
+  if (previous === null) throw new Error("operation missing");
+  await w.db.transaction(async (tx) => { tx.set(hostedOperationPath(ACCOUNT, previous.id), { ...previous, dispatchConsumed: true }); });
+  await expect(enqueueUnfundedMediaJob(w.db, ADDRESS, input, { spendBudgetId: newId })).rejects.toThrow("may have been submitted");
+  expect(await w.db.get<Action>(actionPath)).toMatchObject({ status: "succeeded", result: { reason: "spend_refused" } });
+  const { dispatchConsumed: _dispatchConsumed, ...withoutConsumptionProof } = previous;
+  await w.db.transaction(async (tx) => { tx.set(hostedOperationPath(ACCOUNT, previous.id), { ...withoutConsumptionProof, dispatchNonce: "unknown-permit" }); });
+  await expect(enqueueUnfundedMediaJob(w.db, ADDRESS, input, { spendBudgetId: newId })).rejects.toThrow("may have been submitted");
+  await w.db.transaction(async (tx) => { tx.set(hostedOperationPath(ACCOUNT, previous.id), previous); });
+  const rearmed = await enqueueUnfundedMediaJob(w.db, ADDRESS, input, { spendBudgetId: newId });
+  expect(rearmed.actionId).toBe(queued.actionId);
+  expect(rearmed.payload).toMatchObject({ attempt: input.attempt, expectedOrdinal: 1 });
+  expect((await advanceStudioMediaJob(w.db, ADDRESS, queued.actionId, w.runtime)).kind).toBe("finished");
+  expect(w.sent).toHaveLength(1);
+  expect((await operationOfStep(w, queued.payload.logicalStepId))?.admissionOrdinal).toBe(1);
+  expect(await readStudioCallBudget(w.db, ADDRESS, newId)).toMatchObject({ committedMicros: 100, allowance: [{ operationClass: "poc-study", operations: 1, used: 1 }] });
+ });
+
+ test("the confirmed budget is rechecked inside the re-arm transaction", async () => {
+  const { w, input, queued } = await legacyPriceHeldStudy();
+  const newId = await confirmMediaBudget(w, "budget-race", "poc-study");
+  const actionPath = hostedActionPath(ACCOUNT, queued.actionId);
+  const before = await w.db.get<Action>(actionPath);
+  const discovery = await readStudioOpenWork(w.db);
+  const hooked = hookedDatabase(w.db, (path) => path === hostedActionOperationIndexPath(ACCOUNT, queued.actionId), 1, async () => {
+   await w.db.transaction(async (tx) => {
+    const budget = await tx.get<StudioCallBudget>(studioCallBudgetPath(ADDRESS, newId));
+    if (budget === null) throw new Error("budget missing");
+    tx.set(studioCallBudgetPath(ADDRESS, newId), { ...budget, ceilingMicros: null });
+   });
+  });
+  await expect(enqueueUnfundedMediaJob(hooked.db, ADDRESS, input, { spendBudgetId: newId })).rejects.toThrow("confirmed price");
+  expect(hooked.fired()).toBe(true);
+  expect(await w.db.get(actionPath)).toEqual(before);
+  expect(await readStudioOpenWork(w.db)).toEqual(discovery);
+  expect(w.sent).toEqual([]);
+ });
+ test("a price withdrawn after quote holds the unsent action and a new price re-arms the same attempt", async () => {
+  const w = await world("poc-study", ["fal"]);
+  const input = await inputFor(w, "poc-study");
+  const oldId = await confirmMediaBudget(w, "quote-race-old", "poc-study");
+  const queued = await enqueueUnfundedMediaJob(w.db, ADDRESS, input, { spendBudgetId: oldId, clock: () => NOW });
+  let changed = false;
+  const runtime: StudioMediaRuntime = { ...w.runtime, quotes: { async quote(args) {
+   const quote = await w.runtime.quotes.quote(args);
+   await w.db.transaction(async (tx) => {
+    const budget = await tx.get<StudioCallBudget>(studioCallBudgetPath(ADDRESS, oldId));
+    if (budget === null) throw new Error("budget missing");
+    tx.set(studioCallBudgetPath(ADDRESS, oldId), { ...budget, ceilingMicros: null });
+   });
+   changed = true;
+   return quote;
+  } } };
+  expect((await advanceStudioMediaJob(w.db, ADDRESS, queued.actionId, runtime)).kind).toBe("held");
+  expect(changed).toBe(true);
+  expect((await readStudioMediaJob(w.db, ADDRESS, queued.actionId)).outcome).toMatchObject({ outcome: "held", reason: "spend_refused" });
+  expect(w.sent).toEqual([]);
+  const nextId = await confirmMediaBudget(w, "quote-race-new", "poc-study");
+  const rearmed = await enqueueUnfundedMediaJob(w.db, ADDRESS, input, { spendBudgetId: nextId, clock: () => NOW });
+  expect(rearmed.actionId).toBe(queued.actionId);
+  expect(rearmed.payload.attempt).toBe(input.attempt);
+  expect((await advanceStudioMediaJob(w.db, ADDRESS, rearmed.actionId, w.runtime)).kind).toBe("finished");
+  expect(w.sent).toHaveLength(1);
+ });
+
  test("stage-real-product runs a still edit through the fal wire fake", async () => {
   const w = await world("still-edit", ["fal"]);
   const key = "fal-test-key";

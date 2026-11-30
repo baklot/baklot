@@ -32,14 +32,21 @@ async function advanceRequest(rt: StudioRuntime, address: StudioAddress, request
   if (current === null || current.state !== "active" || current.trigger !== request.trigger || current.authorizedEpoch !== request.authorizedEpoch || current.releaseHoldId !== request.releaseHoldId) {
     return { outcome: "done", boardChanged: false };
   }
+  if (current.priceNeeded === true) return { outcome: "waiting", boardChanged: false, reason: "the study changed and needs a new confirmed price" };
+  let retryingUnsent = false;
   if (current.lastActionId !== undefined) {
     const last = await rt.db.get<Action>(hostedActionPath(address.accountId, current.lastActionId));
     if (last === null || last.status === "pending" || last.status === "running") return { outcome: "waiting", boardChanged: false, reason: last === null ? "the last study job is missing" : "the last study job is still running" };
     const result = last.result;
     if (result !== null && typeof result === "object" && !Array.isArray(result) && result.outcome !== "result") {
-      const lastActionId = current.lastActionId;
-      await rt.db.transaction((tx) => setStudioStudyRequestState(tx, address, current, { state: "held", lastActionId }));
-      return { outcome: "held", boardChanged: false };
+      const repriced = result.outcome === "held" && result.reason === "spend_refused"
+        && current.priceWake?.epoch === epoch && current.priceWake.budgetId !== last.spendBudgetId;
+      if (!repriced) {
+        const lastActionId = current.lastActionId;
+        await rt.db.transaction((tx) => setStudioStudyRequestState(tx, address, current, { state: "held", lastActionId }));
+        return { outcome: "held", boardChanged: false };
+      }
+      retryingUnsent = true;
     }
   }
   let boardChanged = false;
@@ -54,7 +61,7 @@ async function advanceRequest(rt: StudioRuntime, address: StudioAddress, request
   // job 1 with no obvious cause.
   if (current.stageId === "storyboard") {
     const before = (await readStudioArtifact(rt.db, { ...address, artifactId: "board" }))?.pointer.revision ?? null;
-    deferred = before === null && current.lastActionId === undefined && current.trigger.startsWith("decision:");
+    deferred = before === null && (current.lastActionId === undefined || retryingUnsent) && current.trigger.startsWith("decision:");
     if (!deferred) {
       const board = await deriveStudioBoard(rt, address, epoch);
       boardChanged = board !== null && board.revision !== before;
@@ -82,6 +89,14 @@ async function advanceRequest(rt: StudioRuntime, address: StudioAddress, request
   const budget = await studyBudgetOption(rt.db, address, current.stageId, current.trigger);
   if (budget.spendBudgetId === undefined) {
     return { outcome: "waiting", boardChanged, reason: "The study waits for a confirmed price: the owner prices it with Make again once the spending limit and the study's cap are set." };
+  }
+  if (current.priceWake !== undefined && (current.priceWake.epoch !== epoch
+    || !current.priceWake.jobs.some((item) => item.logicalStepId === job.logicalStepId && item.inputDigest === job.inputDigest))) {
+    await rt.db.transaction(async (tx) => {
+      const checked = await assertStudioStudyRequestCurrent(tx, address, current);
+      tx.set(studioStudyRequestPath(address, current.stageId), { ...checked, priceNeeded: true });
+    });
+    return { outcome: "waiting", boardChanged, reason: "the confirmed study price no longer names this work" };
   }
   if (pass !== null && !pass.named.has(`${job.logicalStepId}\n${job.inputDigest}`)) return { outcome: "waiting", boardChanged, reason: "the Resume release does not name the next study job" };
   const enqueued = await enqueueStudioMediaJob(rt.db, address, job.input, {
@@ -175,17 +190,18 @@ export async function resumeStudioStudyRequest(rt: StudioRuntime, address: Studi
   const epoch = fenced.epoch;
   const release = await readStudioReviewedRelease(fenced.db, address, epoch);
   const entry = release?.studies?.find((item) => item.stageId === request.stageId && item.trigger === request.trigger);
-  if (release === null || entry === undefined || request.releaseHoldId !== epoch) {
-    // No Resume names this request, so the sweep starts nothing. The request is read only to say why no job is named.
+  const released = release !== null && entry !== undefined && request.releaseHoldId === epoch;
+  const repriced = request.priceWake !== undefined && request.priceWake.epoch === epoch;
+  if ((!repriced && !released) || (request.releaseHoldId !== undefined && !released)) {
     if ((rt.clock ?? Date.now)() >= untilMs) return { outcome: "waiting", reason: "the pass reached its deadline" };
     return { outcome: "waiting", reason: await unmetStudy({ ...rt, db: fenced.db }, address, request) };
   }
   if ((rt.clock ?? Date.now)() >= untilMs) return { outcome: "waiting", reason: "the pass reached its deadline" };
   const obligations = Object.keys((await readStudioAfterWork(fenced.db, address))?.obligations ?? {}).length;
   if (STUDIO_AFTER_WORK_LIMIT - obligations < STUDIO_ACT_JOURNAL_OWNER_RESERVE) return "deferred";
-  const named = new Set(entry.jobs.map((job) => `${job.logicalStepId}\n${job.inputDigest}`));
+  const pass = released ? { release, named: new Set(entry.jobs.map((job) => `${job.logicalStepId}\n${job.inputDigest}`)) } : null;
   const fencedRt: StudioRuntime = { ...rt, db: fenced.db };
-  const step = await advanceRequest(fencedRt, address, request, epoch, { release, named });
+  const step = await advanceRequest(fencedRt, address, request, epoch, pass);
   if (step.outcome !== "waiting") return "done";
   if (step.reason === undefined) throw new StateConflict("study wait has no reason");
   return { outcome: "waiting", reason: step.reason };

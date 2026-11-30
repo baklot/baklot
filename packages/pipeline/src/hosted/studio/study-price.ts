@@ -1,20 +1,22 @@
-import { assertStudioWorkActive } from "./resume-hold.ts";
+import { randomUUID } from "node:crypto";
+import { hostedActionPath, type Action } from "../production-state.ts";
+import { AGENT_WORK_ATTEMPT_LIMIT } from "./agent-answers.ts";
+import { readAgentExecutor } from "./agent-executor.ts";
+import { loadStudioAgentTasks } from "./agent-instructions.ts";
 import { newStudioCallBudget, readStudioFiniteCallBudgetId, studioCallBudgetId, studioDecisionBudgetId, studioStudyBudgetId } from "./call-budget.ts";
-import type { StudioAddress, StudioReader } from "./controller-core.ts";
+import { sameStudioCommitFence, studioCommitFence, type StudioAddress, type StudioReader } from "./controller-core.ts";
 import { studioDigest, type StudioPerson, type StudioRuntime } from "./contract.ts";
+import { STUDIO_MEDIA_ACTION_KIND } from "./kind.ts";
+import { prepareStudioOpenWork } from "./open-work-index.ts";
 import { assertStudioPriceFence, studioPriceFence } from "./price-fence.ts";
-import { studioExactMoney, type StudioLineLink } from "./stage-view.ts";
-import { StudioStageCallRefused } from "./stage-calls.ts";
-import { studioCallStartsDetailed } from "./starts.ts";
-import type { StudioPricedItem } from "./ceiling-types.ts";
-import { readStudioStudyRequest, type StudioStudyRequest, type StudioStudyStage } from "./study-request.ts";
+import { assertStudioWorkActive, readStudioWorkFence } from "./resume-hold.ts";
+import { studioExactMoney, readStudioProductionSpend, type StudioLineLink } from "./stage-view.ts";
+import { readStageCallsHead, readStageNotesHead, StudioStageCallRefused } from "./stage-calls.ts";
+import { studioStageStartsDetailed, type StudioCallStartWork } from "./starts.ts";
+import type { StudioCeilingItem, StudioPricedItem } from "./ceiling-types.ts";
+import { readStudioStudyRequest, studioStudyRequestPath, type StudioStudyRequest, type StudioStudyStage } from "./study-request.ts";
 
-/**
- * A study whose call or rejection recorded no finite price waits for one (see `study-work.ts`): the stage's page shows it held, and
- * Make again on that row prices it. The price is what the stage's start would be confirmed at now, shown on the row, and recorded under
- * `study:<stageId>:<trigger>` only when the press names the digest of what the row showed, so the study, its review and everything
- * after draw on the amount the owner was shown. A call whose most could not be known recorded no price at all.
- */
+/** A priced Make again binds the pending study jobs, their reads, and the recorded request to one owner confirmation. */
 
 /**
  * The confirmed price a study request's work counts against, when one with a finite ceiling exists: the owner's re-price of the held
@@ -22,6 +24,14 @@ import { readStudioStudyRequest, type StudioStudyRequest, type StudioStudyStage 
  * with no ceiling is no price, so nothing is ever drawn on it.
  */
 export async function studyBudgetOption(reader: StudioReader, address: StudioAddress, stageId: string, trigger: string): Promise<{ readonly spendBudgetId?: string }> {
+  if (stageId === "storyboard" || stageId === "proof-of-concept") {
+    const request = await readStudioStudyRequest(reader, address, stageId);
+    if (request?.trigger === trigger && request.priceNeeded === true) return {};
+    if (request?.trigger === trigger && request.priceWake !== undefined) {
+      const wakeBudget = await readStudioFiniteCallBudgetId(reader, address, request.priceWake.budgetId);
+      if (wakeBudget !== null) return { spendBudgetId: wakeBudget };
+    }
+  }
   const [kind, ...rest] = trigger.split(":");
   const id = rest.join(":");
   const own = await readStudioFiniteCallBudgetId(reader, address, studioStudyBudgetId(stageId, trigger));
@@ -31,42 +41,75 @@ export async function studyBudgetOption(reader: StudioReader, address: StudioAdd
   return finite === null ? {} : { spendBudgetId: finite };
 }
 
-/** The waiting request of a study stage, with the budget the owner's Make again would write, or null when it is not waiting for a price. */
+/** A terminal admission hold is recoverable only if its recorded outcome is the price refusal. */
+export async function readStudioStudyPriceHold(reader: StudioReader, address: StudioAddress, request: StudioStudyRequest): Promise<Action | null> {
+  if (request.lastActionId === undefined) return null;
+  const action = await reader.get<Action>(hostedActionPath(address.accountId, request.lastActionId));
+  const result = action?.result;
+  return action?.productionId === address.productionId && action.kind === STUDIO_MEDIA_ACTION_KIND && action.status === "succeeded"
+    && result !== null && typeof result === "object" && !Array.isArray(result)
+    && result.outcome === "held" && result.reason === "spend_refused" ? action : null;
+}
+
+/** The waiting request and its price record, including an unsent legacy admission hold. */
 export async function studioStudyAwaitingPrice(reader: StudioReader, address: StudioAddress, stageId: string): Promise<{ readonly request: StudioStudyRequest; readonly budgetId: string } | null> {
   if (stageId !== "storyboard" && stageId !== "proof-of-concept") return null;
-  const request = await readStudioStudyRequest(reader, address, stageId as StudioStudyStage);
-  if (request === null || request.state !== "active") return null;
-  if ((await studyBudgetOption(reader, address, request.stageId, request.trigger)).spendBudgetId !== undefined) return null;
+  const request = await readStudioStudyRequest(reader, address, stageId);
+  if (request === null || request.state === "complete") return null;
+  const held = await readStudioStudyPriceHold(reader, address, request);
+  if (request.state === "held" && held === null && request.priceNeeded !== true) return null;
+  const workFence = request.priceWake === undefined ? null : await readStudioWorkFence(reader, address);
+  const staleWake = request.priceWake !== undefined && workFence?.epoch !== request.priceWake.epoch;
+  const finite = (await studyBudgetOption(reader, address, request.stageId, request.trigger)).spendBudgetId;
+  if (!staleWake && request.priceNeeded !== true && finite !== undefined && (held === null || (request.priceWake?.budgetId === finite && held.spendBudgetId !== finite))) return null;
   return { request, budgetId: studioStudyBudgetId(request.stageId, request.trigger) };
 }
 
 /** The line a held row shows while its study waits for a price that cannot be shown yet (no limit, no cap, a call whose most is not known). */
 export const STUDIO_STUDY_PRICE_LINE = "The study waits for a confirmed price. Set the spending limit and the study's cap, then press Make again to confirm the price shown for it.";
 
-/** What a held study row shows and what its Make again binds: the amount, the line, and the digest of what the line was about. */
+/** What the owner sees and the exact remaining jobs the confirmation authorizes. */
 export interface StudioStudyHeldPrice {
-  /** Null when no finite price can be shown: Make again is not eligible. */
   readonly ceilingMicros: number | null;
   readonly line: string;
   readonly links: readonly StudioLineLink[];
-  /** The digest the press names. Null with no price. */
   readonly digest: string | null;
   readonly items: readonly StudioPricedItem[];
+  readonly jobs: readonly { readonly logicalStepId: string; readonly inputDigest: string }[];
 }
 
-/** The price a held study would be confirmed at now: its call's accept, or for the storyboard's rejection its send back. */
+const NO_WORK: StudioCallStartWork = { stages: [], operations: [], agentCeilings: [], uncapped: [], withheld: [] };
+
+/** Price the recorded request's real remaining jobs and the reads those jobs will queue. */
 export async function studioStudyHeldPrice(rt: StudioRuntime, address: StudioAddress, request: StudioStudyRequest): Promise<StudioStudyHeldPrice> {
-  const callStage = request.callStageId;
-  const [detail, priceFence] = await Promise.all([studioCallStartsDetailed(rt, address, callStage ?? "storyboard"), studioPriceFence(rt.db, address)]);
-  const which = callStage === undefined ? "sendBack" : "accept";
-  const ceiling = detail?.ceilings[which] ?? null;
-  if (typeof ceiling !== "number") return { ceilingMicros: null, line: STUDIO_STUDY_PRICE_LINE, links: [{ text: "Spending limits", path: "/account/limits" }], digest: null, items: [] };
+  // The planner reaches the media engine, which the front-door import closure must not load.
+  const { planStudioStudies } = await import("./intent-generation.ts");
+  const [plan, priceFence, spend, executor] = await Promise.all([
+    planStudioStudies(rt, address, request.stageId, { preview: true }),
+    studioPriceFence(rt.db, address), readStudioProductionSpend(rt.db, address), readAgentExecutor(rt.db, address.accountId),
+  ]);
+  const unavailable = { ceilingMicros: null, line: STUDIO_STUDY_PRICE_LINE, links: [{ text: "Spending limits", path: "/account/limits" }], digest: null, items: [], jobs: [] };
+  if (plan.kind !== "jobs") return unavailable;
+  const operations: StudioCeilingItem[] = plan.jobs.map(({ input }) => {
+    if (input.stationId === null) throw new Error("a study job names no station");
+    return { stageId: input.stationId, operationClass: input.operationClass, subject: input.result.artifactId, quantity: 1, attempts: 1 };
+  });
+  if (executor.choice === "studio") {
+    const reads = loadStudioAgentTasks()[request.stageId].reads.filter((read) => read.enabled && !read.gate).length;
+    if (reads > 0) operations.push({ stageId: request.stageId, operationClass: "model-review", quantity: reads * plan.jobs.length, attempts: AGENT_WORK_ATTEMPT_LIMIT });
+  }
+  const detail = await studioStageStartsDetailed(rt, address, { accept: { ...NO_WORK, operations }, sendBack: NO_WORK }, { budgetMicros: spend.budgetMicros, spentMicros: spend.spentMicros });
+  const ceiling = detail?.ceilings.accept ?? null;
+  const items = detail?.pricedWork?.accept.items ?? [];
+  if (typeof ceiling !== "number" || items.some((item) => item.operationClass !== "model-review" && item.state !== "priced")) return unavailable;
+  const jobs = plan.jobs.map(({ logicalStepId, inputDigest }) => ({ logicalStepId, inputDigest }));
   return {
     ceilingMicros: ceiling,
     line: `Make again starts the studies: at most ${studioExactMoney(ceiling)} on your keys.`,
     links: [],
-    items: detail?.pricedWork?.[which].items ?? [],
-    digest: studioDigest({ stageId: request.stageId, call: "study", trigger: request.trigger, fence: priceFence, what: detail?.whatDigest?.[which] ?? null }),
+    items,
+    jobs,
+    digest: studioDigest({ stageId: request.stageId, call: "study", request, fence: priceFence, jobs, what: detail?.whatDigest?.accept ?? null }),
   };
 }
 
@@ -77,21 +120,39 @@ export async function studioStudyHeldPrice(rt: StudioRuntime, address: StudioAdd
 export async function confirmStudioStudyPrice(rt: StudioRuntime, address: StudioAddress, input: { readonly person: StudioPerson; readonly stageId: string; readonly priceDigest?: string | undefined; readonly expectedEpoch?: string | null }): Promise<boolean> {
   if (input.person.kind !== "person" || input.person.accountId !== address.accountId) throw new StudioStageCallRefused("not_found", "studio production not found");
   const fence = await assertStudioWorkActive(rt.db, address, input.expectedEpoch);
+  const commitFence = await studioCommitFence(rt.db, address);
   const waiting = await studioStudyAwaitingPrice(rt.db, address, input.stageId);
   if (waiting === null) return false;
-  const priceFence = await studioPriceFence(rt.db, address);
+  const [priceFence, notes, calls, held, existing] = await Promise.all([
+    studioPriceFence(rt.db, address), readStageNotesHead(rt.db, address, waiting.request.stageId),
+    readStageCallsHead(rt.db, address, waiting.request.stageId), readStudioStudyPriceHold(rt.db, address, waiting.request),
+    readStudioFiniteCallBudgetId(rt.db, address, waiting.budgetId),
+  ]);
   const price = await studioStudyHeldPrice(rt, address, waiting.request);
   if (price.ceilingMicros === null || price.digest === null) {
     throw new StudioStageCallRefused("not_eligible", "The study cannot be priced yet. Set the spending limit and the study's cap first.");
   }
   if (input.priceDigest !== price.digest) throw new StudioStageCallRefused("price_changed", "the price changed since this page showed it");
-  const budget = newStudioCallBudget(address, waiting.budgetId, price.ceilingMicros, price.items);
+  const budgetId = existing === null ? waiting.budgetId : `${waiting.budgetId}:${randomUUID()}`;
+  const budget = newStudioCallBudget(address, budgetId, price.ceilingMicros, price.items);
   await rt.db.transaction(async (tx) => {
     await assertStudioWorkActive(tx, address, fence.epoch);
     await assertStudioPriceFence(tx, address, priceFence);
-    const request = await readStudioStudyRequest(tx, address, waiting.request.stageId);
-    if (request === null || request.trigger !== waiting.request.trigger) throw new StudioStageCallRefused("view_changed", "the study changed while its price was being read");
-    if (await readStudioFiniteCallBudgetId(tx, address, waiting.budgetId) === null) tx.set(budget.path, budget.value);
+    const [request, actualFence, actualNotes, actualCalls, actualHeld, priorBudget] = await Promise.all([
+      readStudioStudyRequest(tx, address, waiting.request.stageId), studioCommitFence(tx, address),
+      readStageNotesHead(tx, address, waiting.request.stageId), readStageCallsHead(tx, address, waiting.request.stageId),
+      readStudioStudyPriceHold(tx, address, waiting.request), readStudioFiniteCallBudgetId(tx, address, waiting.budgetId),
+    ]);
+    if (request === null || studioDigest(request) !== studioDigest(waiting.request) || !sameStudioCommitFence(actualFence, commitFence)
+      || studioDigest(actualNotes) !== studioDigest(notes) || studioDigest(actualCalls) !== studioDigest(calls)
+      || studioDigest(actualHeld) !== studioDigest(held) || priorBudget !== existing) {
+      throw new StudioStageCallRefused("view_changed", "the study changed while its price was being read");
+    }
+    const markOpen = await prepareStudioOpenWork(tx, address, (rt.clock ?? Date.now)());
+    const { priceNeeded: _priceNeeded, ...currentRequest } = request;
+    tx.set(budget.path, { ...budget.value, confirmedBy: input.person.accountId, confirmedAt: new Date((rt.clock ?? Date.now)()).toISOString(), stageId: request.stageId, round: request.trigger, authorizedEpoch: fence.epoch, whatDigest: price.digest });
+    tx.set(studioStudyRequestPath(address, request.stageId), { ...currentRequest, state: "active", priceWake: { epoch: fence.epoch, budgetId, jobs: price.jobs } });
+    markOpen();
   });
   // Loaded here: the study engine reaches generation, which the front door (this module is on its closure through the stage view) must not import.
   const { advanceStudioStudyPass } = await import("./study-work.ts");

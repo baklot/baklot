@@ -22,6 +22,7 @@ import { STUDIO_OPEN_WORK_IDLE_PASSES, STUDIO_OPEN_WORK_INDEX_PATH as INDEX_PATH
 import { readStudioStudyRequests, type StudioStudyRequest } from "./study-request.ts";
 import { studioDigest } from "./contract.ts";
 import { studioAnimaticWorkPath } from "./animatic-record.ts";
+import { readStudioAnimaticPriceWake } from "./animatic-greenlight.ts";
 import { readStudioTranscriptionJobs } from "./audio/transcription-work.ts";
 
 const OPEN_STATES: Readonly<Partial<Record<ProviderOperation["state"], true>>> = { reserved: true, dispatching: true, acknowledged: true, result_ready: true, unknown: true };
@@ -51,11 +52,11 @@ export async function clearStudioOpenWork(db: StateDatabase, address: StudioAddr
   if (OPEN_STATES[operation.state]) return false;
  }
  return db.transaction(async (tx) => {
-  const [stored, currentProduction, obligations, journal, fence, hold, agentIndex, accountOpen, animaticWork, transcriptions] = await Promise.all([
+  const [stored, currentProduction, obligations, journal, fence, hold, agentIndex, accountOpen, animaticWork, transcriptions, animaticWake] = await Promise.all([
    tx.get<StudioOpenWorkIndex>(INDEX_PATH), tx.get<Production>(productionPath), readStudioAfterWork(tx, address),
    readStudioActJournal(tx, address), readStudioWorkFence(tx, address), readStudioResumeHold(tx, address),
    readAgentWorkIndex(tx, address), readAgentWorkOpen(tx, address.accountId), tx.get<unknown>(studioAnimaticWorkPath(address)),
-   readStudioTranscriptionJobs(tx, address),
+   readStudioTranscriptionJobs(tx, address), readStudioAnimaticPriceWake(tx, address),
   ]);
   const rendererWait = currentProduction && !terminalProduction(currentProduction) ? await readStudioRendererWait(tx, address) : [];
   const index = checkedIndex(stored);
@@ -66,10 +67,12 @@ export async function clearStudioOpenWork(db: StateDatabase, address: StudioAddr
   if (journal && Object.keys(journal.entries).length > 0) return false;
   // An animatic render in flight belongs to the sweep: the deployed job that renders it cannot tell the studio it has finished.
   if (animaticWork !== null) return false;
+  if (!terminalProduction(currentProduction) && animaticWake?.pending === true && animaticWake.epoch === fence.epoch) return false;
   if (!terminalProduction(currentProduction) && transcriptions !== null && Object.values(transcriptions.jobs).some((job) => job.state !== "done")) return false;
   if (hold?.state === "released" && hold.wake === "pending") return false;
   if (!terminalProduction(currentProduction) && rendererWait.length > 0) return false;
   const studyRequests = await readStudioStudyRequests(tx, address);
+  if (!terminalProduction(currentProduction) && studyRequests.some((item) => item.state === "active" && item.priceNeeded !== true && item.priceWake !== undefined && item.priceWake.epoch === fence.epoch)) return false;
   // Discovery keeps a production with an active study request only until that request has been idle for the whole bound. A
   // parked request is read by the next Resume, and the next owner act or Resume writes the entry again.
   const parked = (current.idlePasses ?? 0) >= STUDIO_OPEN_WORK_IDLE_PASSES;
@@ -1230,8 +1233,9 @@ async function workProduction(rt: StudioWorkRuntime, address: StudioAddress, unt
     else if (outcome !== "done") waits.push({ stageId: request.stageId, reason: outcome.reason });
    }
   }
-  // The animatic's render finishes in the editorial job, a process with no studio runtime, so the sweep records it.
-  if (!terminalProduction(production) && rt.resumeAnimatic && rt.clock() < untilMs && await rt.db.get<unknown>(studioAnimaticWorkPath(address)) !== null) {
+  // Render completion and an owner's committed price wake both require a replay after a process exit.
+  const animaticWake = await readStudioAnimaticPriceWake(rt.db, address);
+  if (!terminalProduction(production) && rt.resumeAnimatic && rt.clock() < untilMs && (await rt.db.get<unknown>(studioAnimaticWorkPath(address)) !== null || (animaticWake?.pending === true && animaticWake.epoch === epoch))) {
    await assertStudioWorkActive(rt.db, address, epoch);
    if (await rt.resumeAnimatic(address, epoch) === "stopped") return;
   }

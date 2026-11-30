@@ -26,6 +26,14 @@ export const studioStudyRequestSchema = z.object({
   releaseHoldId: z.string().regex(uuid).optional(),
   /** The stage whose accepted call started this request. A finished batch's reads replay that call. */
   callStageId: z.enum(["shot-plan", "directions", "proof-of-concept"]).optional(),
+  /** A priced Make again names the exact unsent jobs the sweep may resume under this epoch. */
+  priceWake: z.object({
+    epoch: z.string().regex(uuid).nullable(),
+    budgetId: z.string().min(1).max(500),
+    jobs: z.array(z.object({ logicalStepId: z.string().min(1).max(500), inputDigest: z.string().min(1).max(100) }).strict()).min(1),
+  }).strict().optional(),
+  /** The confirmed jobs moved before enqueue, so the owner must price the remaining request again. */
+  priceNeeded: z.literal(true).optional(),
 }).strict().refine((value) => value.releaseHoldId === undefined || value.releaseHoldId === value.authorizedEpoch, { message: "release must match the authorizing epoch" });
 export type StudioStudyRequest = z.infer<typeof studioStudyRequestSchema>;
 
@@ -106,7 +114,8 @@ export async function prepareStudioStudyRequest(reader: Pick<StateTransaction, "
 /** Reads only, so a guard inside another transaction can prove the request is still the one it was planned from. */
 export async function assertStudioStudyRequestCurrent(reader: Pick<StateTransaction, "get">, address: StudioAddress, request: StudioStudyRequest): Promise<StudioStudyRequest> {
   const current = await readStudioStudyRequest(reader, address, request.stageId);
-  if (current === null || current.trigger !== request.trigger || current.state !== request.state || current.authorizedEpoch !== request.authorizedEpoch || current.releaseHoldId !== request.releaseHoldId) {
+  if (current === null || current.trigger !== request.trigger || current.state !== request.state || current.authorizedEpoch !== request.authorizedEpoch || current.releaseHoldId !== request.releaseHoldId
+    || current.lastActionId !== request.lastActionId || current.callStageId !== request.callStageId || current.priceNeeded !== request.priceNeeded || JSON.stringify(current.priceWake) !== JSON.stringify(request.priceWake)) {
     throw new StateConflict("study request changed");
   }
   return current;

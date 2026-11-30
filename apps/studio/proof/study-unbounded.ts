@@ -31,6 +31,7 @@ import { studioMediaRuntimeOf } from "../server/runtime.ts";
 import { openBrowserSession } from "./browser.ts";
 import type { LaneStack } from "./lanes.ts";
 import { addVirtualPasskey } from "./review-helpers.ts";
+import type { StudyNetwork } from "./study-network.ts";
 import { stageJson } from "./stages.ts";
 
 function requireThat(value: unknown, message: string): asserts value {
@@ -38,7 +39,7 @@ function requireThat(value: unknown, message: string): asserts value {
 }
 
 /** An unbounded Directions call, followed by the real owner's Make again route on the held study. */
-export async function proveUnboundedStudy(stack: LaneStack): Promise<string> {
+export async function proveUnboundedStudy(stack: LaneStack, network: StudyNetwork): Promise<string> {
   const db = new MemoryStateDatabase();
   const release = f3Release();
   const person = { kind: "person" as const, accountId: ACCOUNT };
@@ -60,8 +61,10 @@ export async function proveUnboundedStudy(stack: LaneStack): Promise<string> {
   const local = await startStudioLocalStack({ db, release, accounts: [email], wireFakes: stack.providers.wireFakes, providerIo: stack.providers.io, pricing: stack.providers.pricing, providerAffiliates: stack.providers.affiliates, testOnlySimulatedHoldWriterCutover: async () => true });
   const browser = await openBrowserSession();
   const received: StudioMediaRequest[] = [];
+  let wireAttempts = 0;
   const wire = Bun.serve({ hostname: "127.0.0.1", port: 0, async fetch(request) {
-    if (request.method !== "POST" || new URL(request.url).pathname !== "/image") return new Response(null, { status: 404 });
+    wireAttempts += 1;
+    if (request.method !== "POST" || new URL(request.url()).pathname !== "/image") return new Response(null, { status: 404 });
     received.push(await request.json() as StudioMediaRequest);
     const png = syntheticPng(320, 180);
     return new Response(new Uint8Array(png.byteLength).fill(0).map((_, index) => png[index]!), { headers: { "content-type": "image/png" } });
@@ -150,5 +153,6 @@ export async function proveUnboundedStudy(stack: LaneStack): Promise<string> {
     wire.stop(true);
     await browser.close();
     await local.close();
+    network.record(browser, local, wireAttempts);
   }
 }

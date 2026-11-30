@@ -1,9 +1,12 @@
+import { randomUUID } from "node:crypto";
+import { hostedActionPath, type Action } from "../production-state.ts";
 import type { StudioCeilingItem, StudioPricedItem } from "./ceiling-types.ts";
-import { animaticGreenlightChallengeId } from "./animatic-greenlight.ts";
-import { newStudioCallBudget, readStudioFiniteCallBudgetId, studioAnimaticBudgetId, studioCallBudgetId } from "./call-budget.ts";
+import { animaticGreenlightChallengeId, readStudioAnimaticPriceWake, studioAnimaticPriceWakePath, type StudioAnimaticPriceWake } from "./animatic-greenlight.ts";
+import { newStudioCallBudget, readStudioCallBudget, readStudioFiniteCallBudgetId, studioAnimaticBudgetId, studioCallBudgetId, type StudioCallBudget } from "./call-budget.ts";
 import { studioDigest, type StudioPerson, type StudioRuntime } from "./contract.ts";
 import { loadStudioBindingState } from "./controller.ts";
-import type { StudioAddress } from "./controller-core.ts";
+import { sameStudioCommitFence, studioCommitFence, type StudioAddress } from "./controller-core.ts";
+import { prepareStudioOpenWork } from "./open-work-index.ts";
 import { assertStudioPriceFence, studioPriceFence } from "./price-fence.ts";
 import { STUDIO_GATE_RELEASE } from "./release-data.ts";
 import { assertStudioWorkActive } from "./resume-hold.ts";
@@ -23,16 +26,14 @@ export const STUDIO_ANIMATIC_PRICE_LINE = "The animatic's sources wait for a con
 
 export interface StudioAnimaticAwaitingPrice {
   readonly challengeId: string;
-  /** The budget the owner's Make again writes. */
   readonly budgetId: string;
-  /** The sources the greenlight would buy, as the planner names them. */
-  readonly jobs: readonly { readonly logicalStepId: string; readonly inputDigest: string; readonly subject?: string; readonly stationId: StudioCeilingItem["stageId"]; readonly operationClass: StudioCeilingItem["operationClass"] }[];
+  readonly jobs: readonly { readonly actionId: string; readonly logicalStepId: string; readonly inputDigest: string; readonly subject: string; readonly stationId: StudioCeilingItem["stageId"]; readonly operationClass: StudioCeilingItem["operationClass"] }[];
+  readonly wake: StudioAnimaticPriceWake | null;
+  readonly budgets: readonly { readonly id: string; readonly value: StudioCallBudget | null }[];
+  readonly actions: readonly { readonly id: string; readonly value: Action | null }[];
 }
 
-/**
- * The standing greenlight whose sources wait for a price: a picture production's greenlight stands, a source is still needed, and neither
- * the greenlight's own price nor the owner's re-price is finite. Null otherwise.
- */
+/** Find the remaining sources not covered by an existing confirmation, including a legacy partial confirmation. */
 export async function studioAnimaticAwaitingPrice(rt: StudioRuntime, address: StudioAddress): Promise<StudioAnimaticAwaitingPrice | null> {
   if (rt.media === undefined || rt.editorial === undefined) return null;
   const release = rt.release ?? STUDIO_GATE_RELEASE;
@@ -41,18 +42,42 @@ export async function studioAnimaticAwaitingPrice(rt: StudioRuntime, address: St
   const challengeId = await animaticGreenlightChallengeId(rt.db, address, release);
   if (challengeId === null) return null;
   const budgetId = studioAnimaticBudgetId(challengeId);
-  if (await readStudioFiniteCallBudgetId(rt.db, address, budgetId) !== null || await readStudioFiniteCallBudgetId(rt.db, address, studioCallBudgetId("decision", challengeId)) !== null) return null;
-  // Loaded here: the planner reaches the media engine, which the front door (this module is on its closure through the stage view) must not import.
-  const { planStudioAnimaticSources } = await import("./intent-generation.ts");
+  // The planner and media identity reach the media engine, which the front-door import closure must not load.
+  const [{ planStudioAnimaticSources }, { studioMediaJobIdentity }] = await Promise.all([import("./intent-generation.ts"), import("./media-jobs.ts")]);
   const plan = await planStudioAnimaticSources(rt, address, { pricing: true });
   if (plan.kind !== "jobs") return null;
-  return {
-    challengeId, budgetId,
-    jobs: plan.jobs.map((job) => {
-      if (job.input.stationId === null) throw new Error("a source job names no station");
-      return { logicalStepId: job.logicalStepId, inputDigest: job.inputDigest, subject: job.input.result.artifactId, stationId: job.input.stationId, operationClass: job.input.operationClass };
-    }),
-  };
+  const storedWake = await readStudioAnimaticPriceWake(rt.db, address);
+  const wake = storedWake?.challengeId === challengeId ? storedWake : null;
+  const ids = [...new Set([...(wake?.allocations.map((entry) => entry.budgetId).reverse() ?? []), budgetId, studioCallBudgetId("decision", challengeId)])];
+  const budgets = await Promise.all(ids.map(async (id) => ({ id, value: await readStudioCallBudget(rt.db, address, id) })));
+  const jobs = await Promise.all(plan.jobs.map(async (job) => {
+    if (job.input.stationId === null) throw new Error("a source job names no station");
+    const identity = await studioMediaJobIdentity(rt.db, address, job.input);
+    return { actionId: identity.actionId, logicalStepId: job.logicalStepId, inputDigest: job.inputDigest, subject: job.input.result.artifactId, stationId: job.input.stationId, operationClass: job.input.operationClass };
+  }));
+  const actions = await Promise.all(jobs.map(async (job) => ({ id: job.actionId, value: await rt.db.get<Action>(hostedActionPath(address.accountId, job.actionId)) })));
+  const remaining = new Map<string, number>();
+  const uncovered = jobs.filter((job, position) => {
+    const action = actions[position]!.value;
+    const outcome = action?.result;
+    const priceHeld = action?.status === "succeeded" && outcome !== null && typeof outcome === "object" && !Array.isArray(outcome)
+      && outcome.outcome === "held" && outcome.reason === "spend_refused";
+    const covered = budgets.some(({ id, value }) => {
+      if (value?.ceilingMicros == null) return false;
+      const allocation = wake?.allocations.find((entry) => entry.budgetId === id);
+      if (allocation !== undefined && !allocation.jobs.some((item) => item.logicalStepId === job.logicalStepId && item.inputDigest === job.inputDigest)) return false;
+      if (priceHeld && (action?.spendBudgetId === id || allocation === undefined)) return false;
+      const allowance = value.allowance?.find((entry) => entry.operationClass === job.operationClass);
+      if (value.allowance !== undefined && allowance === undefined) return false;
+      const key = `${id}\n${job.operationClass}`;
+      const available = remaining.get(key) ?? (allowance === undefined ? Number.MAX_SAFE_INTEGER : allowance.operations - allowance.used);
+      if (available <= 0) return false;
+      remaining.set(key, available - 1);
+      return true;
+    });
+    return !covered;
+  });
+  return uncovered.length === 0 ? null : { challengeId, budgetId, jobs: uncovered, wake: storedWake, budgets, actions };
 }
 
 /** What a held animatic row shows and what its Make again binds. */
@@ -72,13 +97,14 @@ export async function studioAnimaticHeldPrice(rt: StudioRuntime, address: Studio
   const operations = waiting.jobs.map((job): StudioCeilingItem => ({ stageId: job.stationId, operationClass: job.operationClass, subject: job.subject ?? job.logicalStepId, quantity: 1, attempts: 1 }));
   const detail = await studioStageStartsDetailed(rt, address, { accept: { ...NO_WORK, operations }, sendBack: NO_WORK }, { budgetMicros: spend.budgetMicros, spentMicros: spend.spentMicros });
   const ceiling = detail?.ceilings.accept ?? null;
-  if (typeof ceiling !== "number") return { ceilingMicros: null, line: STUDIO_ANIMATIC_PRICE_LINE, links: [{ text: "Spending limits", path: "/account/limits" }], digest: null, items: [] };
+  const items = detail?.pricedWork?.accept.items ?? [];
+  if (typeof ceiling !== "number" || items.some((item) => item.state !== "priced")) return { ceilingMicros: null, line: STUDIO_ANIMATIC_PRICE_LINE, links: [{ text: "Spending limits", path: "/account/limits" }], digest: null, items: [] };
   return {
     ceilingMicros: ceiling,
     line: `Make again starts the animatic's sources: at most ${studioExactMoney(ceiling)} on your keys.`,
     links: [],
-    items: detail?.pricedWork?.accept.items ?? [],
-    digest: studioDigest({ stageId: "animatic", call: "make_again", challengeId: waiting.challengeId, fence: priceFence, jobs: waiting.jobs.map((job) => [job.logicalStepId, job.inputDigest]), what: detail?.whatDigest?.accept ?? null }),
+    items,
+    digest: studioDigest({ stageId: "animatic", call: "make_again", challengeId: waiting.challengeId, fence: priceFence, jobs: waiting.jobs, budgets: waiting.budgets, actions: waiting.actions, wake: waiting.wake, what: detail?.whatDigest?.accept ?? null }),
   };
 }
 
@@ -91,17 +117,39 @@ export async function confirmStudioAnimaticPrice(rt: StudioRuntime, address: Stu
   if (input.stageId !== "animatic") return false;
   if (input.person.kind !== "person" || input.person.accountId !== address.accountId) throw new StudioStageCallRefused("not_found", "studio production not found");
   const fence = await assertStudioWorkActive(rt.db, address, input.expectedEpoch);
+  const commitFence = await studioCommitFence(rt.db, address);
   const waiting = await studioAnimaticAwaitingPrice(rt, address);
   if (waiting === null) return false;
   const priceFence = await studioPriceFence(rt.db, address);
   const price = await studioAnimaticHeldPrice(rt, address, waiting);
   if (price.ceilingMicros === null || price.digest === null) throw new StudioStageCallRefused("not_eligible", "The animatic's sources cannot be priced yet. Set the spending limit and the caps first.");
   if (input.priceDigest !== price.digest) throw new StudioStageCallRefused("price_changed", "the price changed since this page showed it");
-  const budget = newStudioCallBudget(address, waiting.budgetId, price.ceilingMicros, price.items);
+  const previous = waiting.budgets.find((entry) => entry.id === waiting.budgetId)?.value;
+  const budgetId = previous?.ceilingMicros == null ? waiting.budgetId : `${waiting.budgetId}:${randomUUID()}`;
+  const budget = newStudioCallBudget(address, budgetId, price.ceilingMicros, price.items);
+  const prior = waiting.wake?.challengeId === waiting.challengeId ? waiting.wake.allocations : [];
+  const wake: StudioAnimaticPriceWake = {
+    format: "studio-animatic-price-wake-v1", challengeId: waiting.challengeId, epoch: fence.epoch, pending: true,
+    allocations: [...prior, { budgetId, jobs: waiting.jobs.map(({ actionId, logicalStepId, inputDigest }) => ({ actionId, logicalStepId, inputDigest })) }],
+  };
   await rt.db.transaction(async (tx) => {
     await assertStudioWorkActive(tx, address, fence.epoch);
     await assertStudioPriceFence(tx, address, priceFence);
-    if (await readStudioFiniteCallBudgetId(tx, address, waiting.budgetId) === null) tx.set(budget.path, budget.value);
+    const [actualFence, actualWake, budgets, actions, newBudget] = await Promise.all([
+      studioCommitFence(tx, address), readStudioAnimaticPriceWake(tx, address),
+      Promise.all(waiting.budgets.map(async ({ id }) => ({ id, value: await readStudioCallBudget(tx, address, id) }))),
+      Promise.all(waiting.actions.map(async ({ id }) => ({ id, value: await tx.get<Action>(hostedActionPath(address.accountId, id)) }))),
+      readStudioCallBudget(tx, address, budgetId),
+    ]);
+    if (!sameStudioCommitFence(actualFence, commitFence) || studioDigest(actualWake) !== studioDigest(waiting.wake)
+      || studioDigest(budgets) !== studioDigest(waiting.budgets) || studioDigest(actions) !== studioDigest(waiting.actions)
+      || (budgetId !== waiting.budgetId && newBudget !== null)) {
+      throw new StudioStageCallRefused("view_changed", "the animatic sources changed while their price was being read");
+    }
+    const markOpen = await prepareStudioOpenWork(tx, address, (rt.clock ?? Date.now)());
+    tx.set(budget.path, { ...budget.value, confirmedBy: input.person.accountId, confirmedAt: new Date((rt.clock ?? Date.now)()).toISOString(), stageId: "animatic", round: waiting.challengeId, authorizedEpoch: fence.epoch, whatDigest: price.digest });
+    tx.set(studioAnimaticPriceWakePath(address), wake);
+    markOpen();
   });
   // Loaded here: the continuation reaches the media engine, which the front door must not import.
   const { advanceStudioAnimaticAfterAct } = await import("./animatic-continuation.ts");

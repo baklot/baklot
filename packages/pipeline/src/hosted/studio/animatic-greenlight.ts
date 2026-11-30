@@ -1,5 +1,6 @@
 import type { StudioGateRelease } from "../../../../core/src/studio/gate-release.ts";
-import type { StateDatabase } from "../production-state.ts";
+import { z } from "zod";
+import { hostedProductionPath, StateConflict, type StateDatabase, type StateTransaction } from "../production-state.ts";
 import { INTENT_UNIT, type StudioBindingState } from "./contract.ts";
 import { loadStudioBindingState } from "./controller.ts";
 import { readStudioFiniteCallBudgetId, studioAnimaticBudgetId, studioCallBudgetId, studioDecisionBudgetId } from "./call-budget.ts";
@@ -65,14 +66,47 @@ export async function animaticGreenlightChallengeId(db: StateDatabase, address: 
   const budgetId = id === null ? null : await studioDecisionBudgetId(db, address, id);
   return budgetId === null ? null : budgetId.slice("decision:".length);
 }
+const animaticPriceWakeSchema = z.object({
+  format: z.literal("studio-animatic-price-wake-v1"),
+  challengeId: z.string().min(1),
+  epoch: z.string().uuid().nullable(),
+  pending: z.boolean(),
+  allocations: z.array(z.object({
+    budgetId: z.string().min(1).max(500),
+    jobs: z.array(z.object({ actionId: z.string().min(1).max(500), logicalStepId: z.string().min(1).max(500), inputDigest: z.string().min(1).max(100) }).strict()).min(1),
+  }).strict()),
+}).strict();
+export type StudioAnimaticPriceWake = z.infer<typeof animaticPriceWakeSchema>;
+
+export function studioAnimaticPriceWakePath(address: StudioAddress): string {
+  return `${hostedProductionPath(address.accountId, address.productionId)}/animaticPrices/current`;
+}
+
+export async function readStudioAnimaticPriceWake(reader: Pick<StateTransaction, "get">, address: StudioAddress): Promise<StudioAnimaticPriceWake | null> {
+  const value = await reader.get<unknown>(studioAnimaticPriceWakePath(address));
+  if (value === null) return null;
+  const checked = animaticPriceWakeSchema.safeParse(value);
+  if (!checked.success) throw new StateConflict("invalid animatic price wake");
+  return checked.data;
+}
+
 
 /**
  * The budget a paid animatic source counts against: the owner's re-price of the greenlight when it is finite, else the price confirmed
  * with the greenlight itself, or undefined when no greenlight stands. Whether the record named exists and is finite is the enqueue's to
  * check: a source with no finite price holds there.
  */
-export async function animaticGreenlightBudgetId(db: StateDatabase, address: StudioAddress, release: StudioGateRelease | null): Promise<string | undefined> {
+export async function animaticGreenlightBudgetId(db: StateDatabase, address: StudioAddress, release: StudioGateRelease | null, job?: { readonly logicalStepId: string; readonly inputDigest: string }): Promise<string | undefined> {
   const challengeId = await animaticGreenlightChallengeId(db, address, release);
   if (challengeId === null) return undefined;
+  if (job !== undefined) {
+    const wake = await readStudioAnimaticPriceWake(db, address);
+    if (wake?.challengeId === challengeId) {
+      const allocation = [...wake.allocations].reverse().find((entry) => entry.jobs.some((item) => item.logicalStepId === job.logicalStepId && item.inputDigest === job.inputDigest));
+      if (allocation !== undefined && await readStudioFiniteCallBudgetId(db, address, allocation.budgetId) !== null) return allocation.budgetId;
+      const own = studioAnimaticBudgetId(challengeId);
+      if (wake.allocations.some((entry) => entry.budgetId === own)) return studioCallBudgetId("decision", challengeId);
+    }
+  }
   return (await readStudioFiniteCallBudgetId(db, address, studioAnimaticBudgetId(challengeId))) ?? studioCallBudgetId("decision", challengeId);
 }

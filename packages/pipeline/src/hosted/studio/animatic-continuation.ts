@@ -1,9 +1,10 @@
+import { hostedActionPath, type Action } from "../production-state.ts";
 import { StudioAnimaticRefused } from "./animatic.ts";
 import { advanceStudioListeningScreening } from "./audio/continuation.ts";
-import { animaticSpendStillAuthorized } from "./animatic-greenlight.ts";
+import { animaticSpendStillAuthorized, readStudioAnimaticPriceWake, studioAnimaticPriceWakePath } from "./animatic-greenlight.ts";
 import { advanceStudioAnimatic, studioAnimaticCurrent, type StudioAnimaticProgress } from "./animatic-make.ts";
 import { studioAnimaticWorkPath } from "./animatic-record.ts";
-import type { StudioRuntime } from "./contract.ts";
+import { studioDigest, type StudioRuntime } from "./contract.ts";
 import { loadStudioBindingState } from "./controller.ts";
 import { fenceStudioWorkDatabase, type StudioAddress } from "./controller-core.ts";
 import { STUDIO_LIBRARY_PRODUCTION_ID } from "./library.ts";
@@ -62,7 +63,23 @@ export async function resumeStudioAnimatic(rt: StudioRuntime, address: StudioAdd
   if (media === undefined || rt.editorial === undefined) return "done";
   try {
     const fenced = await fenceStudioWorkDatabase(rt.db, address, expectedEpoch);
+    const wake = await readStudioAnimaticPriceWake(fenced.db, address);
     await advanceStudioAnimatic({ ...rt, db: fenced.db, media }, address, { expectedEpoch: fenced.epoch, requireGreenlight: true });
+    const latest = wake?.pending && wake.epoch === fenced.epoch ? wake.allocations.at(-1) : undefined;
+    if (wake !== null && latest !== undefined) {
+      await fenced.db.transaction(async (tx) => {
+        const current = await readStudioAnimaticPriceWake(tx, address);
+        const actions = await Promise.all(latest.jobs.map((job) => tx.get<Action>(hostedActionPath(address.accountId, job.actionId))));
+        if (current === null || studioDigest(current) !== studioDigest(wake)) return;
+        const handedOff = latest.jobs.some((job, index) => {
+          const action = actions[index];
+          const payload = action?.payload as { readonly logicalStepId?: unknown; readonly inputDigest?: unknown } | null | undefined;
+          return action?.productionId === address.productionId && action.spendBudgetId === latest.budgetId
+            && payload?.logicalStepId === job.logicalStepId && payload.inputDigest === job.inputDigest;
+        });
+        if (handedOff) tx.set(studioAnimaticPriceWakePath(address), { ...current, pending: false });
+      });
+    }
     return "done";
   } catch (error) {
     if (error instanceof StudioWorkStopped) return "stopped";
