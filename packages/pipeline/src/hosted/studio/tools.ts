@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import { readFileSync, readdirSync } from "node:fs";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -202,6 +203,38 @@ const MEDIA_INPUTS: Readonly<Record<string, {
     mediaTypes: REVIEW_VIDEO, filter: "graph",
   },
 };
+
+const PNG_NAME = "^[A-Za-z0-9][A-Za-z0-9._-]*\\.png$";
+const SVG_NAME = "^[A-Za-z0-9][A-Za-z0-9._-]*\\.svg$";
+const exactRule = (kind: string, pattern: string | null, min: number | null = null, max: number | null = null) => ({ kind, pattern, min, max });
+const exactParam = (name: string) => ({ param: name });
+/** Exact grammars for the mark placement and measurement commands. The measurement program is pinned by its SHA-256. */
+const EXACT_MARK_COMMANDS: Readonly<Record<string, { readonly argv: readonly (string | { readonly param: string })[]; readonly params: Readonly<Record<string, unknown>>; readonly programAt?: number; readonly programDigest?: string }>> = {
+  "imagemagick/mark-raster-transparent": {
+    argv: ["magick", "-background", "none", "-define", "png:color-type=6", exactParam("input"), exactParam("output")],
+    params: { input: exactRule("input", SVG_NAME), output: exactRule("output", PNG_NAME) },
+  },
+  "imagemagick/distort-perspective": {
+    argv: ["magick", exactParam("input"), "-background", "none", "-virtual-pixel", "transparent", "-set", "option:distort:viewport", exactParam("extent"), "-distort", "Perspective", exactParam("points"), "-define", "png:color-type=6", exactParam("output")],
+    params: { input: exactRule("input", PNG_NAME), extent: exactRule("filter", "^[1-9][0-9]{0,3}x[1-9][0-9]{0,3}$"), points: exactRule("filter", "^[0-9]{1,4},[0-9]{1,4}( [0-9]{1,4},[0-9]{1,4}){7}$"), output: exactRule("output", PNG_NAME) },
+  },
+  "imagemagick/composite-mark": {
+    argv: ["magick", exactParam("input"), "-colorspace", "sRGB", exactParam("layer"), "-composite", exactParam("output")],
+    params: { input: exactRule("input", PNG_NAME), layer: exactRule("input", PNG_NAME), output: exactRule("output", PNG_NAME) },
+  },
+  "opencv/trace-overlap": {
+    argv: ["python3", "-I", "-c", "", exactParam("vector"), exactParam("plate"), exactParam("picture"), exactParam("red"), exactParam("green"), exactParam("blue"), exactParam("tolerance")],
+    programAt: 3,
+    programDigest: "sha256:e96e14ec0b26e42fe841989a28f10e11fe5d93e29d37688cdcb3804e373b99dd",
+    params: { vector: exactRule("input", PNG_NAME), plate: exactRule("input", PNG_NAME), picture: exactRule("input", PNG_NAME), red: exactRule("number", null, 0, 255), green: exactRule("number", null, 0, 255), blue: exactRule("number", null, 0, 255), tolerance: exactRule("number", null, 0, 255) },
+  },
+};
+/** Object keys are sorted, so a comparison does not depend on the order a file lists them. */
+function canonicalJson(value: unknown): string {
+  return JSON.stringify(value, (_key, item: unknown) => item && typeof item === "object" && !Array.isArray(item)
+    ? Object.fromEntries(Object.entries(item).sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0)))
+    : item);
+}
 /** Reject declarations whose dynamic positions have no reviewed tool grammar. */
 export function validateStudioCommandSafety(command: StudioToolCommand): void {
   const program = programCommandFor(command.tool, command.id);
@@ -254,6 +287,18 @@ export function validateStudioCommandSafety(command: StudioToolCommand): void {
       !output || output.kind !== "output" || output.pattern !== "^[A-Za-z0-9][A-Za-z0-9._-]*\\.png$") {
       throw new Error("mark rasterizer must use its fixed SVG and PNG grammar");
     }
+  }
+  const exact = EXACT_MARK_COMMANDS[`${command.tool}/${command.id}`];
+  if (exact) {
+    const program = exact.programAt === undefined ? undefined : command.argv[exact.programAt];
+    if (exact.programAt !== undefined && (typeof program !== "string" || `sha256:${createHash("sha256").update(program).digest("hex")}` !== exact.programDigest)) {
+      throw new Error(`${command.tool}/${command.id} must run its reviewed measurement program`);
+    }
+    const argv = command.argv.map((part, index) => index === exact.programAt ? "" : part);
+    if (canonicalJson(argv) !== canonicalJson(exact.argv) || canonicalJson(command.params) !== canonicalJson(exact.params)) {
+      throw new Error(`${command.tool}/${command.id} must use its fixed grammar`);
+    }
+    return;
   }
   const review = REVIEW_COMMANDS[`${command.tool}/${command.id}`];
   if (review && Object.entries(command.params).some(([name, rule]) => JSON.stringify(rule) !== JSON.stringify(REVIEW_PARAMETERS[name]))) {
@@ -319,9 +364,13 @@ export function studioToolOutputSuffix(command: StudioToolCommand, parameter: st
   return ".json";
 }
 
-/** Pin mark decoding to librsvg rather than content detection or the SVG delegate. */
+/** Pin decoders: librsvg for vector marks, and the PNG coder for placed pictures. */
 export function studioToolInputCoder(command: StudioToolCommand, parameter: string): string {
-  return command.tool === "imagemagick" && command.id === "shared-mark-raster" && parameter === "input" ? "rsvg:" : "";
+  if (command.tool !== "imagemagick") return "";
+  if (command.id === "shared-mark-raster" || command.id === "mark-raster-transparent") return parameter === "input" ? "rsvg:" : "";
+  if (command.id === "distort-perspective") return parameter === "input" ? "png:" : "";
+  if (command.id === "composite-mark") return parameter === "input" || parameter === "layer" ? "png:" : "";
+  return "";
 }
 
 /** Fixed demuxer and decoder options for the bound MIME, never supplied as job arguments. */

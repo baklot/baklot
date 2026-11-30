@@ -625,3 +625,63 @@ describe("declared tool command boundary", () => {
     } finally { await rm(directory, { recursive: true, force: true }); }
   });
 });
+
+describe("the interpreter binding of a proof worker", () => {
+  async function traceJob(directory: string) {
+    const png = Buffer.alloc(24);
+    Buffer.from([137, 80, 78, 71, 13, 10, 26, 10]).copy(png); png.write("IHDR", 12);
+    const path = join(directory, "image.png");
+    await writeFile(path, png);
+    const bound = { path, digest: sha(png), mediaType: "image/png" };
+    const job = { directory, resolveInput: async (name: string) => ["vector.png", "plate.png", "picture.png"].includes(name) ? bound : null };
+    const params = { vector: "vector.png", plate: "plate.png", picture: "picture.png", red: 230, green: 57, blue: 70, tolerance: 8 };
+    return { job, params };
+  }
+  /** A venv outside the command's fixed PATH whose cv2 is a stub that only carries a version. */
+  async function stubVenv(directory: string): Promise<string> {
+    expect(Bun.spawnSync(["python3", "-m", "venv", "--without-pip", join(directory, "venv")]).exitCode).toBe(0);
+    const python = join(directory, "venv", "bin", "python");
+    const site = Bun.spawnSync([python, "-c", "import sysconfig; print(sysconfig.get_paths()['purelib'])"]).stdout.toString().trim();
+    await writeFile(join(site, "cv2.py"), "__version__ = '9.9.9'\n");
+    return python;
+  }
+
+  test("the receipt of a bound run names the interpreter and versions that ran, apart from the declared argv and the registry's version", async () => {
+    const directory = await mkdtemp(join(tmpdir(), "studio-interpreter-"));
+    try {
+      const python = await stubVenv(directory);
+      const { job, params } = await traceJob(directory);
+      const receipt = await runToolCommand(registry, "opencv", "trace-overlap", params, job, { pythonInterpreter: python });
+      expect(receipt.argv.slice(0, 3)).toEqual(["python3", "-I", "-c"]);
+      expect(receipt.tool).toEqual({ id: "opencv", version: registry.byId.opencv!.version });
+      expect(receipt.runtime).toEqual({ interpreter: join(await realpath(directory), "venv", "bin", "python"), python: expect.stringMatching(/^3\.\d+\.\d+/), cv2: "9.9.9" });
+    } finally { await rm(directory, { recursive: true, force: true }); }
+  });
+
+  test("a run without the binding is unchanged: the same receipt fields, no runtime", async () => {
+    const directory = await mkdtemp(join(tmpdir(), "studio-interpreter-"));
+    try {
+      const { job, params } = await traceJob(directory);
+      const receipt = await runToolCommand(registry, "opencv", "trace-overlap", params, job);
+      expect(Object.keys(receipt).sort()).toEqual(["argv", "exitCode", "outputs", "stderr", "stdout", "tool"]);
+      const other = await workspace();
+      try {
+        const ffprobe = await runToolCommand(registry, "ffprobe", "streams", { input: "audio.wav" }, other, { pythonInterpreter: join(directory, "unused") });
+        expect(Object.keys(ffprobe).sort()).toEqual(["argv", "exitCode", "outputs", "stderr", "stdout", "tool"]);
+      } finally { await rm(other.directory, { recursive: true, force: true }); }
+    } finally { await rm(directory, { recursive: true, force: true }); }
+  });
+
+  test("an unusable binding is refused, and an interpreter that does not report its versions is refused", async () => {
+    const directory = await mkdtemp(join(tmpdir(), "studio-interpreter-"));
+    try {
+      const { job, params } = await traceJob(directory);
+      await expect(runToolCommand(registry, "opencv", "trace-overlap", params, job, { pythonInterpreter: "python3" })).rejects.toThrow("absolute path");
+      await expect(runToolCommand(registry, "opencv", "trace-overlap", params, job, { pythonInterpreter: join(directory, "missing") })).rejects.toThrow("absolute path");
+      // A shell script cannot stand in for the interpreter: it does not answer the version probe.
+      const impostor = join(directory, "impostor");
+      await writeFile(impostor, "#!/bin/sh\necho '{\"footprintPixels\":1}'\n", { mode: 0o755 });
+      await expect(runToolCommand(registry, "opencv", "trace-overlap", params, job, { pythonInterpreter: impostor })).rejects.toThrow("did not report its versions");
+    } finally { await rm(directory, { recursive: true, force: true }); }
+  });
+});

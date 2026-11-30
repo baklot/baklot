@@ -8,6 +8,9 @@ export const RENDER_OUTCOME_LIMIT = 1024 * 1024;
 export const RENDER_FILE_LIMIT = 512 * 1024 * 1024;
 export const RENDER_TOTAL_LIMIT = 1024 * 1024 * 1024;
 export const RENDER_FILE_COUNT = 16;
+/** The request header that carries the render job (base64url JSON), and the response header that answers it with the digest of that value. The server, the client and the canary all read these names here. */
+export const RENDER_JOB_HEADER = "x-backlot-render";
+export const RENDER_DIGEST_HEADER = "x-backlot-render-request-digest";
 
 export interface RenderFrame {
   readonly digest: string;
