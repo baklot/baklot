@@ -383,6 +383,7 @@ async function tabThroughControls(page: Page): Promise<string[]> {
   const expected = new Set(controls.ids);
   const reached = new Set<string>();
   const failures: string[] = [];
+  const visited: string[] = [];
   for (let step = 0; step < controls.ids.length + controls.playerStops + 4 && reached.size < controls.ids.length; step += 1) {
     await page.keyboard.press("Tab");
     const focus = await page.evaluate(() => {
@@ -396,12 +397,14 @@ async function tabThroughControls(page: Page): Promise<string[]> {
         outlined: style.outlineStyle !== "none" && width >= 2 && active.matches(":focus-visible"),
       };
     });
+    visited.push(focus === null ? "none" : focus.id ?? `unmarked ${focus.label}`);
     if (focus === null || focus.id === null) continue;
     if (expected.has(focus.id)) reached.add(focus.id);
     if (!focus.outlined) failures.push(`Focus not visible on "${focus.label}"`);
   }
-  for (const id of controls.ids) {
-    if (!reached.has(id)) failures.push(`Control ${id} not reached by Tab`);
-  }
+  // What Tab visited, in order, so a control not reached can be told from a page that moved focus elsewhere or drew itself again.
+  const missing = controls.ids.filter((id) => !reached.has(id));
+  for (const id of missing) failures.push(`Control ${id} not reached by Tab`);
+  if (missing.length > 0) failures.push(`Tab visited, in order: ${visited.join(", ")}`);
   return failures;
 }
