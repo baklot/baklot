@@ -10,7 +10,7 @@ import {
   OWN_PROJECT_ID, assetPath, projectPath, sharedCardWords, sharedStamp, usedByWords,
   type SharedAsset, type SharedLibraryView, type SharedPlace,
 } from "../api-shared.ts";
-import { h } from "../dom.ts";
+import { h, renderedWith } from "../dom.ts";
 import { openNewSharedAsset, type NewSharedAssetActions } from "./asset-new.ts";
 
 export interface SharedLibraryActions {
@@ -72,9 +72,9 @@ export function sharedLibraryScreen(view: SharedLibraryView, actions: SharedLibr
   });
 
   const kind = h("select", { id: "shared-kind", name: "kind" }, h("option", { value: "" }, "All"), view.kinds.map((entry) => h("option", { value: entry.id }, entry.label)));
-  kind.value = view.kind !== null && view.kinds.some((entry) => entry.id === view.kind) ? view.kind : "";
+  renderedWith(kind, view.kind !== null && view.kinds.some((entry) => entry.id === view.kind) ? view.kind : "");
   const where = h("select", { id: "shared-where", name: "where" }, h("option", { value: "" }, "All"), view.places.map((place) => h("option", { value: place.projectId }, placeLabel(place))));
-  where.value = chosen === null ? "" : chosen.projectId;
+  renderedWith(where, chosen === null ? "" : chosen.projectId);
   const change = (): void => actions.filter(kind.value === "" ? null : kind.value, where.value === "" ? null : where.value);
   kind.addEventListener("change", change);
   where.addEventListener("change", change);

@@ -2,7 +2,7 @@ import type {
   StudioCommissionCreateBody, StudioMedium, StudioNewProductionChoices, StudioPlacementChoice, StudioProductionForm,
   StudioProductionStory, StudioProjectKind,
 } from "../api.ts";
-import { h, replaceChildren, type Child } from "../dom.ts";
+import { h, renderedWith, replaceChildren, type Child } from "../dom.ts";
 import { creationRefusal } from "../refusals.ts";
 
 type Choices = StudioNewProductionChoices;
@@ -79,14 +79,14 @@ export function newProductionScreen(choices: Choices, preset: NewProductionPrese
     choices.projects.filter((project) => project.clientId === clientId && project.parentId === parentId && project.kind !== "client");
 
   const title = h("input", { id: "new-title", name: "title", type: "text", maxlength: 200, autocomplete: "off" });
-  if (preset.title !== null) title.value = preset.title;
+  if (preset.title !== null) renderedWith(title, preset.title);
   const forSelect = h(
     "select",
     { id: "new-for", name: "for" },
     choices.clients.map((client) => h("option", { value: client.projectId }, client.title)),
     h("option", { value: NEW_CLIENT }, "A new client"),
   );
-  if (preset.client !== null && choices.clients.some((client) => client.projectId === preset.client)) forSelect.value = preset.client;
+  if (preset.client !== null && choices.clients.some((client) => client.projectId === preset.client)) renderedWith(forSelect, preset.client);
   const clientName = h("input", { id: "new-client-name", type: "text", maxlength: 120, autocomplete: "off" });
   const clientGroup = h("div", { class: "field", id: "new-client-group", hidden: true }, h("label", { for: "new-client-name" }, "Client's name"), clientName);
 
@@ -125,7 +125,7 @@ export function newProductionScreen(choices: Choices, preset: NewProductionPrese
   const formSelect = h("select", { id: "new-form", "aria-describedby": "new-form-fit" }, allForms.map((form) => h("option", { value: form }, FORM_WORD[form])));
   let formTouched = false;
   if (preset.form !== null && allForms.some((form) => form === preset.form)) {
-    formSelect.value = preset.form;
+    renderedWith(formSelect, preset.form);
     formTouched = true;
   }
   const fit = h("p", { class: "fit", id: "new-form-fit", role: "status" });

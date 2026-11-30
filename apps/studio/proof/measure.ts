@@ -91,12 +91,18 @@ export async function measureStudioPage(page: Page, options: MeasureOptions = {}
     // ready screen once it has settled.
     const notReady = (): MeasureResult => ({ screen: expected ?? "", viewport: "", failures: [`The ${expected ?? ""} screen was not ready within ${readyWaitMs} ms, so it was not measured`], minima: {}, counts: {}, geometry: {}, reads: read });
     if (expected !== null && !(await ready(page, expected, readyWaitMs))) return notReady();
+    // The draw this read is of. It is taken once the screen is ready and before it is settled, so a same-stage redraw that lands during or after the
+    // settle is seen by the count below and read again from the top, never measured as the render that was settled.
+    const before = await drawsOf(page);
     await settleStudioPage(page);
+    if (before !== (await drawsOf(page))) {
+      if (read < MEASURE_READS) continue;
+      return { screen: expected ?? "", viewport: "", failures: [DRAWN_AGAIN], minima: {}, counts: {}, geometry: {}, reads: read };
+    }
     if (expected !== null && !(await ready(page, expected, 0))) {
       if (read < MEASURE_READS) continue;
       return notReady();
     }
-    const before = await drawsOf(page);
     const measured = (await page.evaluate(measureInPage, options)) as PageMeasurement;
     const failures = [...measured.failures];
     if (options.keyboard === true) failures.push(...(await tabThroughControls(page)));

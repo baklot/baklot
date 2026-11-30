@@ -1580,6 +1580,9 @@ export function createPlayer(host: HTMLElement, options: PlayerOptions): Player 
     if (intent !== null) stopPlayback(true);
     if (draft !== undefined && draft.anchor !== null) selectAnchor(draft.anchor);
     const want = draft !== undefined && draft.anchor === null ? "none" : selection.type === "clip" ? "shot" : selection.type === "track" ? "track" : "moment";
+    // A note typed, or a pin chosen, and then collapsed is reopened as it was left: the words stay, and so does the pin choice. Only Cancel resets it.
+    const left = Array.from(choiceList.querySelectorAll<HTMLInputElement>('input[name="pin"]'));
+    const kept = draft === undefined && (textarea.value !== textarea.defaultValue || left.some((radio) => radio.checked !== radio.defaultChecked)) ? (left.find((radio) => radio.checked)?.value ?? null) : null;
     const radios: HTMLInputElement[] = [];
     replaceChildren(choiceList, choices().map((choice) => {
       const input = h("input", { type: "radio", name: "pin", value: choice.value });
@@ -1593,6 +1596,8 @@ export function createPlayer(host: HTMLElement, options: PlayerOptions): Player 
         h("span", { class: "pin-choice-text" }, h("span", { class: "pin-choice-name" }, choice.text), choice.detail !== "" ? [" ", h("span", { class: "pin-choice-detail" }, choice.detail)] : null),
       );
     }));
+    const again = kept === null ? undefined : radios.find((radio) => radio.value === kept);
+    if (again !== undefined) again.checked = true;
     // One stop in the Tab order for the choices, as the browser gives native radios and the invite page's roles keep: the
     // chosen one. The arrow keys move between them.
     const tabStop = (): void => {

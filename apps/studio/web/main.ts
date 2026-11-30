@@ -181,12 +181,18 @@ function pathWithQuery(context: RouteContext): string {
   return query === "" ? context.path : `${context.path}?${query}`;
 }
 
-async function failed(error: unknown, signal?: AbortSignal): Promise<void> {
+/** What a screen that replaces the page after a wait (a lazily loaded module) asks at the moment it would replace it: `may` says whether nothing unsent or in use would be lost, and `held` is told when it said no. */
+interface ReplaceGuard {
+  readonly may: () => boolean;
+  readonly held: () => void;
+}
+
+async function failed(error: unknown, signal?: AbortSignal, guard?: ReplaceGuard): Promise<void> {
   if (signal?.aborted) return;
   // An owner who opens a production they archived reads its archived page, with Restore: that answer is not a failure.
   const archived = archivedFrameOf(error);
   if (archived !== null && session !== null) {
-    const shown = await showArchivedProduction(archived, session, signal).then(() => true, () => false);
+    const shown = await showArchivedProduction(archived, session, signal, guard).then(() => true, () => false);
     if (signal?.aborted || shown) return;
   }
   console.error("studio screen failed:", error);
@@ -540,10 +546,12 @@ async function renderArchived(context: RouteContext, signedIn: SessionView, noti
  * A production its owner archived, at any of its addresses (the frame route's 409 `archived`): its archived page, with
  * Restore. Restored, the same address opens again, so the page that was asked for opens on the production as it was.
  */
-async function showArchivedProduction(frame: StudioArchivedFrame, signedIn: SessionView, signal?: AbortSignal): Promise<void> {
+async function showArchivedProduction(frame: StudioArchivedFrame, signedIn: SessionView, signal?: AbortSignal, guard?: ReplaceGuard): Promise<void> {
   const here = `${location.pathname}${location.search}`;
   const screens = await archivedScreens().catch(() => null);
   if (signal?.aborted) return;
+  // The module took time to arrive, and a person may have begun typing since: this is the last moment before the page is replaced.
+  if (guard !== undefined && !guard.may()) return guard.held();
   if (screens === null) return showMessage(STUDIO_UPDATED);
   drawChrome({ place: null });
   show("archived-production", `${frame.title} · Archived productions`, [screens.archivedProductionScreen(frame, signedIn, {
@@ -775,7 +783,11 @@ async function renderStage(context: RouteContext, signedIn: SessionView, notice 
     // replace the screen, and never over what the person has not sent: then the page says what happened on its status line.
     redraw: () => liveRedraw(
       (mayDraw) => renderStage(context, signedIn, "", true, mayDraw),
-      (error, held) => (held ? Promise.resolve(liveNotice(`${refusedWords(error) ?? SIGNED_OUT} What you have written here is kept.`, true)) : failed(error, context.signal)),
+      (error, held, mayReplace) => {
+        const kept = (): void => liveNotice(`${archivedFrameOf(error) !== null ? "This production was archived." : (refusedWords(error) ?? SIGNED_OUT)} What you have written here is kept.`, true);
+        if (held) return Promise.resolve(kept());
+        return failed(error, context.signal, { may: mayReplace, held: kept });
+      },
     ),
   });
 }

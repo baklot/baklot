@@ -534,6 +534,18 @@ describe("the player on real stage pages", () => {
     });
     await page.keyboard.press("ArrowUp");
     expect(await stops()).toEqual([["moment", true, 0], ["shot", false, -1], ["track", false, -1], ["none", false, -1]]);
+    // Collapsing the editor keeps the draft whole, the pin choice with its words; only Cancel drops it.
+    const field = '.made-player [data-note-field]';
+    const checkedPin = (): Promise<string | null> => page.evaluate(() => document.querySelector<HTMLInputElement>('.made-player input[name="pin"]:checked')?.value ?? null);
+    await page.fill(field, NOTE);
+    await page.check('.made-player input[name="pin"][value="none"]');
+    await page.click('.made-player [data-player="note"]');
+    await page.waitForSelector(".made-player form.player-note-form", { state: "hidden" });
+    await page.click('.made-player [data-player="note"]');
+    expect({ pin: await checkedPin(), words: await page.inputValue(field) }).toEqual({ pin: "none", words: NOTE });
+    await page.click('.made-player [data-player="cancel-note"]');
+    await page.click('.made-player [data-player="note"]');
+    expect({ pin: await checkedPin(), words: await page.inputValue(field) }).toEqual({ pin: "moment", words: "" });
     await page.fill(".made-player [data-note-field]", NOTE);
     const pinned = page.waitForResponse((response) => response.url().endsWith(`${apiRoot(compared)}/stages/animatic/notes`) && response.request().method() === "POST");
     await page.click('.made-player [data-player="pin"]');

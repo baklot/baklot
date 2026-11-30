@@ -27,10 +27,12 @@ const TIMEOUT_MS = 120_000;
 const ENTRY = `
 import { ApiError } from ${JSON.stringify(path.join(WEB, "api.ts"))};
 import { holds, inUse, unsentChoice, whenReleased } from ${JSON.stringify(path.join(WEB, "live-guard.ts"))};
-import { afterCheck, checkPage, liveNotice, liveRedraw, pageCheckUi, transient } from ${JSON.stringify(path.join(WEB, "live-page.ts"))};
+import { afterCheck, checkPage, deferredNotice, liveNotice, liveRedraw, newVersionNotice, pageCheckUi, transient } from ${JSON.stringify(path.join(WEB, "live-page.ts"))};
 import { noteAnswer } from ${JSON.stringify(path.join(WEB, "review/answer.ts"))};
 import { keepPlace } from ${JSON.stringify(path.join(WEB, "focus-carry.ts"))};
-Object.assign(globalThis, { ApiError, holds, inUse, unsentChoice, whenReleased, afterCheck, checkPage, liveNotice, liveRedraw, pageCheckUi, transient, noteAnswer, keepPlace });
+import { stageNotes } from ${JSON.stringify(path.join(WEB, "stage/notes.ts"))};
+import { renderedWith } from ${JSON.stringify(path.join(WEB, "dom.ts"))};
+Object.assign(globalThis, { ApiError, holds, inUse, unsentChoice, whenReleased, afterCheck, checkPage, deferredNotice, liveNotice, liveRedraw, newVersionNotice, pageCheckUi, transient, noteAnswer, keepPlace, stageNotes, renderedWith });
 `;
 
 let session: BrowserSession;
@@ -74,17 +76,21 @@ interface Globals {
   afterCheck: (outcome: string, retry: () => void) => void;
   checkPage: (page: unknown, frameJson: string, ui: unknown, viewNamed: boolean) => Promise<string>;
   liveNotice: (words: string, refused?: boolean) => void;
-  liveRedraw: (draw: (mayDraw: () => boolean) => Promise<void>, terminal: (error: unknown, held: boolean) => Promise<void>) => Promise<unknown>;
+  deferredNotice: () => void;
+  newVersionNotice: (version: number | null) => void;
+  liveRedraw: (draw: (mayDraw: () => boolean) => Promise<void>, terminal: (error: unknown, held: boolean, mayReplace: () => boolean) => Promise<void>) => Promise<unknown>;
   pageCheckUi: (rest: unknown) => unknown;
   transient: (error: unknown) => boolean;
   noteAnswer: (view: unknown, note: unknown, actions: unknown) => { button: HTMLElement; form: HTMLElement };
   keepPlace: (root: HTMLElement, draw: () => void, hooks?: unknown) => string;
+  stageNotes: (view: unknown, actions: unknown, composer: unknown, close: () => void) => HTMLElement | null;
+  renderedWith: (field: HTMLElement, value: string | boolean) => void;
 }
 
 /** What the refresh did on one check of a page whose stage changed (or did not), as the browser page runs it. */
 interface Checked { outcome: string; drew: number; deferred: number; idleAsked: number; newVersion: number }
 
-function check(page: Page, how: { changed: boolean; viewNamed?: boolean; fails?: boolean; redraw?: "drawn" | "deferred" | "failed" } = { changed: true }): Promise<Checked> {
+function check(page: Page, how: { changed: boolean; viewNamed?: boolean; fails?: boolean; redraw?: "drawn" | "deferred" | "failed"; real?: boolean; version?: number | null } = { changed: true }): Promise<Checked> {
   return page.evaluate(async (options) => {
     const g = globalThis as unknown as Globals;
     const seen = { drew: 0, deferred: 0, idleAsked: 0, newVersion: 0 };
@@ -92,7 +98,7 @@ function check(page: Page, how: { changed: boolean; viewNamed?: boolean; fails?:
       signal: new AbortController().signal,
       view: { viewDigest: "a" },
       readFrame: async () => { if (options.fails === true) throw new TypeError("network"); return { changed: false }; },
-      readView: async () => ({ viewDigest: options.changed ? "b" : "a", version: 2 }),
+      readView: async () => ({ viewDigest: options.changed ? "b" : "a", version: options.version === undefined ? 2 : options.version }),
       redraw: async () => {
         if (options.redraw === "deferred") return "deferred";
         if (options.redraw === "failed") return "failed";
@@ -100,9 +106,12 @@ function check(page: Page, how: { changed: boolean; viewNamed?: boolean; fails?:
         return undefined;
       },
     };
+    // `real` runs the page's own notices (what the refresh says on the work area's status line), not stand-ins that only count.
     const ui = g.pageCheckUi({
       keptWordsWaiting: () => false, recheckWhenSettled: () => undefined,
-      recheckWhenIdle: () => { seen.idleAsked += 1; }, deferred: () => { seen.deferred += 1; }, newVersion: () => { seen.newVersion += 1; },
+      recheckWhenIdle: () => { seen.idleAsked += 1; },
+      deferred: () => { seen.deferred += 1; if (options.real === true) g.deferredNotice(); },
+      newVersion: (version: number | null) => { seen.newVersion += 1; if (options.real === true) g.newVersionNotice(version); },
     });
     const outcome = await g.checkPage(live, JSON.stringify({ changed: false }), ui, options.viewNamed ?? true);
     return { outcome, ...seen };
@@ -154,6 +163,38 @@ describe("P1: unsent words are never discarded", () => {
     expect(await held(page)).toBe("In dialog");
   }, TIMEOUT_MS);
 
+  test("a field whose first value the app chose is rendered with it: the composer's Pin it to menu opened on a drawn region is not an edit until the person moves it", async () => {
+    const page = await open(STAGE('<div id="host"></div>'));
+    const state = await page.evaluate(() => {
+      const g = globalThis as unknown as Globals;
+      const view = { productionId: "p", stage: { id: "s" }, viewDigest: "d", notes: [] };
+      const composer = { open: true, why: null, draft: null, pending: { words: "A region of the picture", anchor: { kind: "object", objectId: "shot", digest: "d" } } };
+      document.getElementById("host")!.append(g.stageNotes(view, { reload: async () => undefined, go: () => undefined }, composer, () => undefined)!);
+      const menu = document.querySelector("select[name=pin]") as HTMLSelectElement;
+      const opened = { value: menu.value, unsent: g.unsentChoice() !== null };
+      menu.value = "none";
+      return { opened, moved: g.unsentChoice() === menu };
+    });
+    expect(state).toEqual({ opened: { value: "region", unsent: false }, moved: true });
+  }, TIMEOUT_MS);
+
+  test("renderedWith makes a value the app set the rendered default for a menu, a radio, a checkbox, a text field and a text area", async () => {
+    const page = await open(STAGE('<select aria-label="Menu"><option value="a">A</option><option value="b">B</option></select><input type="radio" name="r" aria-label="Radio"><input type="checkbox" aria-label="Tick"><input aria-label="Guest"><textarea aria-label="Words"></textarea>'));
+    const state = await page.evaluate(() => {
+      const g = globalThis as unknown as Globals;
+      const field = (label: string): HTMLElement => document.querySelector(`[aria-label="${label}"]`) as HTMLElement;
+      g.renderedWith(field("Menu"), "b");
+      g.renderedWith(field("Radio"), true);
+      g.renderedWith(field("Tick"), true);
+      g.renderedWith(field("Guest"), "Rowan");
+      g.renderedWith(field("Words"), "A brief");
+      const asRendered = g.unsentChoice() === null;
+      (field("Menu") as HTMLSelectElement).value = "a";
+      return { asRendered, moved: g.unsentChoice() === field("Menu") };
+    });
+    expect(state).toEqual({ asRendered: true, moved: true });
+  }, TIMEOUT_MS);
+
   test("visibility does not matter: a collapsed answer draft still holds, no update redraws, the line shows, and reopening shows the words", async () => {
     const page = await open(STAGE('<div id="host"></div>'));
     const result = await page.evaluate(async () => {
@@ -167,9 +208,18 @@ describe("P1: unsent words are never discarded", () => {
       return { collapsed: form.hidden, holds: g.unsentChoice() !== null };
     });
     expect(result).toEqual({ collapsed: true, holds: true });
-    const checked = await check(page);
+    const status = (): Promise<{ text: string; visible: boolean; inEditor: boolean } | null> => page.evaluate(() => {
+      const line = document.querySelector<HTMLElement>("#work > .live-new-version");
+      return line === null ? null : { text: line.textContent ?? "", visible: line.getClientRects().length > 0, inEditor: line.closest(".note-answer") !== null };
+    });
+    // The page's own notices, not stand-ins: a collapsed draft's editor is hidden, so the line is on the work area, never beside the field.
+    const checked = await check(page, { changed: true, real: true, version: 4 });
     expect(checked).toMatchObject({ outcome: "held", drew: 0 });
     expect(checked.idleAsked).toBe(1);
+    expect(await status()).toEqual({ text: "This stage has a new version. Your text is kept: check it against version 4 before you send it. Sending or cancelling it shows the update.", visible: true, inEditor: false });
+    // A changed view with no version to name still says so.
+    await check(page, { changed: true, real: true, version: null });
+    expect(await status()).toEqual({ text: "This page has changed. Send or cancel what you have typed to see it.", visible: true, inEditor: false });
     expect(await page.evaluate(() => {
       const form = document.querySelector(".note-answer") as HTMLElement;
       (document.querySelector('[data-action="note-answer"]') as HTMLElement).click();
@@ -373,6 +423,23 @@ describe("P5: a redraw commits only if nothing holds, and only a terminal outcom
       return { answer, told };
     });
     expect(result).toEqual({ answer: "deferred", told: [true] });
+  }, TIMEOUT_MS);
+
+  test("a terminal screen that loads after a wait asks again before it replaces the page: words typed while it loads are kept, the line says what happened, and the answer is held", async () => {
+    const page = await open(STAGE('<textarea aria-label="Note"></textarea>'));
+    const result = await page.evaluate(async () => {
+      const g = globalThis as unknown as Globals;
+      const replaced: number[] = [];
+      const answer = await g.liveRedraw(async () => { throw new g.ApiError(409, "archived", {}); }, async (_error, isHeld, mayReplace) => {
+        // The screen's module takes time to arrive, and the person begins typing while it does (nothing was held when the answer came).
+        await new Promise((resolve) => setTimeout(resolve, 20));
+        (document.querySelector("textarea") as HTMLTextAreaElement).value = "words typed while the screen loaded";
+        if (isHeld || !mayReplace()) { g.liveNotice("This production was archived. What you have written here is kept.", true); return; }
+        replaced.push(1);
+      });
+      return { answer, replaced, kept: (document.querySelector("textarea") as HTMLTextAreaElement).value, line: document.querySelector("#work > .live-new-version")?.textContent ?? null };
+    });
+    expect(result).toEqual({ answer: "deferred", replaced: [], kept: "words typed while the screen loaded", line: "This production was archived. What you have written here is kept." });
   }, TIMEOUT_MS);
 });
 

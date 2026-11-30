@@ -46,6 +46,24 @@ export function replaceChildren(parent: Element, ...children: Child[]): void {
   append(parent, children);
 }
 
+/**
+ * Gives a field the value the app chose for it as the value it was rendered with: what the field says now is also its default, so the page
+ * can tell a choice the app made from one the person made (a field is the person's unsent edit only while it differs from its default).
+ * A menu's option, a radio or a checkbox, and a text field or a text area are all covered; a menu is given the option of that value.
+ */
+export function renderedWith(field: HTMLSelectElement | HTMLInputElement | HTMLTextAreaElement, value: string | boolean): void {
+  if (field instanceof HTMLSelectElement) {
+    field.value = String(value);
+    for (const option of Array.from(field.options)) option.defaultSelected = option.selected;
+  } else if (field instanceof HTMLInputElement && (field.type === "radio" || field.type === "checkbox")) {
+    field.checked = value === true || value === field.value;
+    field.defaultChecked = field.checked;
+  } else {
+    field.value = String(value);
+    field.defaultValue = field.value;
+  }
+}
+
 /** A time element with an ISO datetime attribute and a readable text in UTC. */
 export function timeElement(iso: string): HTMLTimeElement {
   return h("time", { datetime: iso }, formatTime(iso));

@@ -203,4 +203,23 @@ describe("a screen being replaced is not read (finding 6)", () => {
     // The first Tab is the one that clears the screen; every Tab of the read that follows finds the replacement settled.
     expect(running.slice(1).every((count) => count === 0)).toBe(true);
   }, TIMEOUT_MS);
+
+  test("a same-stage redraw that lands during the settle is read again from the top, so what is measured is the render that was settled", async () => {
+    // The first render animates for 800 ms, which the settle waits out; 200 ms in, the page draws the same stage again (counted, still ready), with a render
+    // that has its own animation. The measurement must not take the replacement as the render that was settled.
+    const page = await open(`<style>@keyframes slide { from { margin-left: 0 } to { margin-left: 4px } }</style>
+<main data-screen="stage" data-ready="true" data-draws="0"><button style="animation: slide 800ms">One</button></main>
+<script>
+  const main = document.querySelector("main");
+  setTimeout(() => {
+    main.innerHTML = '<button style="animation: slide 500ms">One</button><button>Two</button>';
+    main.setAttribute("data-draws", "1");
+  }, 200);
+  window.running = [];
+  document.addEventListener("keydown", (event) => { if (event.key === "Tab") window.running.push(document.getAnimations().filter((animation) => animation.playState === "running").length); }, true);
+</script>`);
+    const measured = await measureStudioPage(page, { keyboard: true });
+    expect(measured.reads).toBe(2);
+    expect(await page.evaluate(() => (window as unknown as { running: number[] }).running.every((count) => count === 0))).toBe(true);
+  }, TIMEOUT_MS);
 });

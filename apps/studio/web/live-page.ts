@@ -61,17 +61,19 @@ export function transient(error: unknown): boolean {
  * poll cadence. Only a terminal answer (`terminal`) may replace the screen, and never over what a person has not sent: then `terminal` is told it
  * is `held` and says what happened on the page's status line instead.
  */
-export async function liveRedraw(draw: (mayDraw: () => boolean) => Promise<void>, terminal: (error: unknown, held: boolean) => Promise<void>): Promise<void | "deferred" | "failed"> {
+export async function liveRedraw(draw: (mayDraw: () => boolean) => Promise<void>, terminal: (error: unknown, held: boolean, mayReplace: () => boolean) => Promise<void>): Promise<void | "deferred" | "failed"> {
   let held = false;
+  const mayReplace = (): boolean => {
+    held = unsentChoice() !== null || inUse();
+    return !held;
+  };
   try {
-    await draw(() => {
-      held = unsentChoice() !== null || inUse();
-      return !held;
-    });
+    await draw(mayReplace);
   } catch (error) {
     if (transient(error)) return "failed";
-    held = unsentChoice() !== null || inUse();
-    await terminal(error, held);
+    mayReplace();
+    // A terminal screen that is loaded after a wait asks `mayReplace` again when it would replace the page: what it finds is what is answered.
+    await terminal(error, held, mayReplace);
   }
   return held ? "deferred" : undefined;
 }
@@ -173,6 +175,8 @@ const LOST = "The studio cannot be reached. What you see may be out of date. Any
 const DEFERRED = "This page has changed. It will update when you finish here.";
 /** Said when the change is held back by a draft: what shows the update. */
 const DRAFT_HELD = "This page has changed. Send or cancel what you have written here to show the update.";
+/** Said when the view changed and a draft holds the update, with no version to name. */
+const DRAFT_CHANGED = "This page has changed. Send or cancel what you have typed to see it.";
 
 /**
  * The page's one polite status line for a change that is held back (`.live-new-version`, in the work area). It says what is waiting and what
@@ -190,6 +194,19 @@ export function liveNotice(words: string, refused = false): void {
   } else {
     work.prepend(h("p", { class: "status-line live-new-version", role: "status", "data-refused": refused ? "true" : null }, words));
   }
+}
+
+/** The line for a view that changed under a draft: names the version when the server does, and says plainly what shows the update either way. */
+export function newVersionNotice(version: number | null): void {
+  const field = unsentChoice();
+  if (field === null || version === null) return liveNotice(DRAFT_CHANGED);
+  const kept = field instanceof HTMLTextAreaElement || (field instanceof HTMLInputElement && field.type !== "radio" && field.type !== "checkbox") ? "text" : "choice";
+  liveNotice(`This stage has a new version. Your ${kept} is kept: check it against version ${version} before you send it. Sending or cancelling it shows the update.`);
+}
+
+/** The polite line for a change held back: the page has changed, and what will show it (sending or cancelling a draft, or finishing in a field). */
+export function deferredNotice(): void {
+  liveNotice(unsentChoice() !== null ? DRAFT_HELD : DEFERRED);
 }
 
 /**
@@ -236,17 +253,8 @@ export function holdLive(page: LivePage): void {
     const words = presenceWords(viewers, page.stageId);
     if (words !== null) document.querySelector('[data-screen="stage"] .stage-head > .stage-status')?.after(h("p", { class: "presence" }, words));
   };
-  const newVersion = (version: number | null): void => {
-    const field = unsentChoice();
-    if (field === null || version === null) return;
-    const kept = field instanceof HTMLTextAreaElement || (field instanceof HTMLInputElement && field.type !== "radio" && field.type !== "checkbox") ? "text" : "choice";
-    const words = `This stage has a new version. Your ${kept} is kept: check it against version ${version} before you send it. Sending or cancelling it shows the update.`;
-    const shown = document.querySelector(".live-new-version");
-    if (shown !== null) shown.textContent = words;
-    else (field.closest("form") ?? field).after(h("p", { class: "status-line live-new-version", role: "status" }, words));
-  };
-  /** The polite line for a change held back: the page has changed, and what will show it (sending or cancelling a draft, or finishing in a field). */
-  const deferred = (): void => liveNotice(unsentChoice() !== null ? DRAFT_HELD : DEFERRED);
+  const newVersion = newVersionNotice;
+  const deferred = deferredNotice;
   const env = browserLiveEnv(page.csrfToken);
   const check = async (viewNamed: boolean): Promise<void> => {
     const outcome = await checkPage(page, frameJson, pageCheckUi({
