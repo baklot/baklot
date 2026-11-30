@@ -25,6 +25,8 @@ import { requestAgentWorkDispatch } from "../../src/hosted/studio/agent-dispatch
 import { claimAgentRunner } from "../../src/hosted/studio/agent-work.ts";
 import { studioArchivedPath } from "../../src/hosted/studio/production-listing.ts";
 import { STUDIO_RESUME_HOLD_FORMAT, studioResumeActPath, studioResumeHoldPath, StudioWorkStopped, type StudioResumeGate, type StudioResumeHold } from "../../src/hosted/studio/resume-hold.ts";
+import { refreshStudioChecks } from "../../src/hosted/studio/loop.ts";
+import { createIsProvenFromRegistry, loadControlsRegistry } from "../../../core/src/measurability.ts";
 
 const RELEASE = `sha256:${"a".repeat(64)}`;
 const RELEASE_NEXT = `sha256:${"b".repeat(64)}`;
@@ -248,7 +250,7 @@ describe("studio work sweep", () => {
   await production(h, a); await production(h, b);
   await enqueue(h, a, [action(a, "one", "studio.media")]);
   await enqueue(h, b, [action(b, "two", "studio.media")], INITIAL + 1);
-  const rt = h.runtime({ async stepMedia(_a, _id, untilMs) { expect(untilMs).toBe(INITIAL + 35_000); h.setNow(INITIAL + 35_000); return "sent"; }, async accountsPage(after) { return after === null ? [a.accountId] : []; }, async productions() { return [a.productionId]; }, async refreshChecks(_db, item) { h.calls.push(`refresh:${item.productionId}`); } });
+  const rt = h.runtime({ async stepMedia(_a, _id, untilMs) { expect(untilMs).toBe(INITIAL + 30_000); h.setNow(INITIAL + 30_000); return "sent"; }, async accountsPage(after) { return after === null ? [a.accountId] : []; }, async productions() { return [a.productionId]; }, async refreshChecks(_db, item) { h.calls.push(`refresh:${item.productionId}`); } });
   const result = await sweepStudioWork(rt, { budgetMs: 45_000 });
   expect(result.productions).toBe(1);
   expect(result.steps).toBe(1);
@@ -256,6 +258,55 @@ describe("studio work sweep", () => {
   expect(result.refresh).toEqual({ state: "complete", refreshed: 1, failed: 0 });
   expect(h.calls).toContain("refresh:budget");
   expect(h.calls.some((call) => call.includes("later"))).toBe(false);
+ });
+
+ const RECLAIMED = { state: "available", deleted: 0, promoted: 0, finished: 0, kept: 0, skipped: 0, complete: false } as const;
+ const refreshOf = (h: Harness, overrides: TestRuntimeOverrides = {}) => h.runtime({ async accountsPage(after) { return after === null ? ["account"] : []; }, async productions() { return ["p1"]; }, async refreshChecks(_db, item) { h.calls.push(`refresh:${item.productionId}`); }, ...overrides });
+
+ test("ordinary work and staging reclamation both stop before the refresh window, so a busy sweep still reads a page and refreshes", async () => {
+  const h = harness(), a = address("busy");
+  await production(h, a);
+  await enqueue(h, a, [action(a, "one", "studio.media")]);
+  let reclaimUntil = -1;
+  const rt = refreshOf(h, {
+   async stepMedia() { h.setNow(INITIAL + 10_000); return "sent"; },
+   // Reclamation uses every millisecond it is given: it takes the whole of whatever the sweep lets it have.
+   async reclaimStaging(untilMs) { reclaimUntil = untilMs; h.setNow(untilMs); return RECLAIMED; },
+  });
+  const result = await sweepStudioWork(rt, { budgetMs: 45_000 });
+  expect(reclaimUntil).toBe(INITIAL + 30_000);
+  expect(result.refresh).toEqual({ state: "complete", refreshed: 1, failed: 0 });
+  expect(h.calls).toContain("refresh:p1");
+  expect(h.logs).toContain(`studio work sweep: 1 productions, 1 steps, 0 settled, 1 refreshed, release ${RELEASE.slice(7)}, scan complete`);
+ });
+
+ test("a release whose scan is already complete holds no window back from ordinary work", async () => {
+  const h = harness(), a = address("quiet");
+  await production(h, a);
+  await enqueue(h, a, [action(a, "one", "studio.media")]);
+  expect(await refreshStudioReleases(refreshOf(h), { untilMs: INITIAL + 20_000 })).toMatchObject({ state: "complete" });
+  let workUntil = -1;
+  await sweepStudioWork(refreshOf(h, { async stepMedia(_a, _id, untilMs) { workUntil = untilMs; return "nothing"; } }), { budgetMs: 45_000 });
+  expect(workUntil).toBe(INITIAL + 45_000);
+ });
+
+ test("the report line names the release and says whether the scan finished, was cut before it read a page, or could not read the accounts", async () => {
+  const key = RELEASE.slice(7);
+  const cut = harness(), a = address("cut");
+  await production(cut, a);
+  await enqueue(cut, a, [action(a, "one", "studio.media")]);
+  // Ordinary work overruns its window, so fewer than 10 s remain and no account page is admitted.
+  await sweepStudioWork(refreshOf(cut, { async stepMedia() { cut.setNow(INITIAL + 36_000); return "sent"; } }), { budgetMs: 45_000 });
+  expect(cut.logs).toContain(`studio work sweep: 1 productions, 1 steps, 0 settled, 0 refreshed, release ${key}, scan skipped`);
+  const broken = harness();
+  await sweepStudioWork(refreshOf(broken, { async accountsPage() { throw new Error("down"); } }), { budgetMs: 45_000 });
+  expect(broken.logs).toContain(`studio work sweep: 0 productions, 0 steps, 0 settled, 0 refreshed, release ${key}, scan unavailable`);
+  const partial = harness();
+  await sweepStudioWork(refreshOf(partial, { async refreshChecks() { throw new StudioRefreshDeferred(); } }), { budgetMs: 45_000 });
+  expect(partial.logs).toContain(`studio work sweep: 0 productions, 0 steps, 0 settled, 0 refreshed, release ${key}, scan partial`);
+  const none = harness();
+  await sweepStudioWork(none.runtime(), { budgetMs: 45_000 });
+  expect(none.logs).toContain("studio work sweep: 0 productions, 0 steps, 0 settled, release refresh unavailable");
  });
 
  test("a deadline reached while listing actions prevents arming and starting a step", async () => {
@@ -901,6 +952,25 @@ describe("release refresh", () => {
   const rt = single(h, async (_db, _address, options) => { seen.push(options); });
   expect(await refreshStudioReleases(rt, { untilMs: INITIAL + 20_000 })).toEqual({ state: "complete", refreshed: 1, failed: 0 });
   expect(seen).toEqual([{ untilMs: INITIAL + 20_000, expectedEpoch: null }]);
+ });
+
+ test("a completed import is skipped before the executor, so it gets no failed marker and does not hold the cursor open; a genuinely missing record still fails", async () => {
+  const h = harness(), live = address("p-live", "a"), imported = address("p-import", "a"), missing = address("p-missing", "a");
+  await production(h, live);
+  await new ProductionRepository(h.db, "a", { clock: h.clock, maxClockSkewMs: 0 }).create(imported.productionId, { format: "imported-v1" });
+  // The real executor of the engine, so a record that is not a studio production is refused exactly as it is when deployed.
+  const refreshChecks: NonNullable<StudioWorkRuntime["refreshChecks"]> = async (db, a, options) => {
+   if (a.productionId === "p-live") return;
+   await refreshStudioChecks(db, a, { isProven: createIsProvenFromRegistry(loadControlsRegistry()), leaseMs: 60_000, maxClockSkewMs: 0, clock: h.clock, expectedEpoch: options.expectedEpoch, untilMs: options.untilMs });
+  };
+  const rt = h.runtime({ refreshChecks, async accountsPage(after) { return after === null ? ["a"] : []; }, async productions() { return ["p-import", "p-live", "p-missing"]; } });
+  expect(await refreshStudioReleases(rt, { untilMs: INITIAL + 20_000 })).toEqual({ state: "partial", refreshed: 1, failed: 1 });
+  expect(await h.db.get(MARKER(imported, RELEASE))).toBeNull();
+  expect(await h.db.get(MARKER(live))).toMatchObject({ state: "done" });
+  expect(await h.db.get(MARKER(missing))).toMatchObject({ state: "failed" });
+  // Once the missing record leaves the index, nothing is pending and the scan completes, though the import is still listed.
+  const clean = { ...rt, async productions() { return ["p-import", "p-live"]; } };
+  expect(await refreshStudioReleases(clean, { untilMs: INITIAL + 20_000 })).toMatchObject({ state: "complete", failed: 0 });
  });
 
  test("a pass that leaves a check owed records a failed marker with a backoff, never a done marker, and the production is retried after it", async () => {

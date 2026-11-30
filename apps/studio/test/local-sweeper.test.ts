@@ -1,4 +1,8 @@
 import { describe, expect, test } from "bun:test";
+import { spawnSync } from "node:child_process";
+import { fileURLToPath } from "node:url";
+import { MemoryStateDatabase } from "../../../packages/pipeline/src/hosted/memory-state.ts";
+import { releaseRefreshCursor } from "../../../scripts/studio/live-facts.ts";
 import { startStudioLocalStack } from "../server/local-stack.ts";
 import { createLocalSweeper } from "../server/local-sweeper.ts";
 import { STUDIO_WORK_SWEEP_PATH } from "../server/routes/work.ts";
@@ -35,6 +39,22 @@ describe("the local stack's sweep", () => {
     try {
       await expect(stack.sweep()).rejects.toThrow("mounts no sweep route");
       expect((await loopbackRequest(stack.port, { method: "POST", path: STUDIO_WORK_SWEEP_PATH })).status).toBe(404);
+    } finally {
+      await stack.close();
+    }
+  });
+});
+
+/** The deploy compares the key `release-key.ts` prints with the cursor the mounted sweep writes: they must be one release key, read from the sweep and not recomputed by the same function. */
+describe("the deploy's release key and the mounted sweep's", () => {
+  test("the cursor a mounted sweep writes is found under the key the deploy's CLI prints", async () => {
+    const db = new MemoryStateDatabase();
+    const stack = await startStudioLocalStack({ bundleDir: await testBundleDirectory(), db });
+    try {
+      await stack.sweep();
+      const printed = spawnSync(process.execPath, [fileURLToPath(new URL("../../../scripts/studio/release-key.ts", import.meta.url))], { encoding: "utf8" }).stdout.trim();
+      expect(await releaseRefreshCursor(db, printed)).toMatchObject({ state: "complete" });
+      expect(await releaseRefreshCursor(db, `sha256:${"0".repeat(64)}`)).toMatchObject({ state: "absent" });
     } finally {
       await stack.close();
     }

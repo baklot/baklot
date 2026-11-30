@@ -272,11 +272,18 @@ export async function run(_stack: LaneStack): Promise<readonly string[]> {
       SH03: await takeFrom(directory, join(directory, "still-sh03.png"), "take-sh03", 30),
     };
     for (const [shot, bytes] of Object.entries(takes)) await write(`take/${shot}/1`, "take", await store(`shot/${shot}`, "take", bytes, "video/mp4"));
-    // A new process of the same code: its own release key, so its own refresh cursor. The takes owe their first check, and the sweep makes it.
-    const takeStack = await sweepStack(newProcessOf(STUDIO_GATE_RELEASE, "takes"));
+    // A deploy had moved the technical instruments' pins since these takes were checked: a sweep under the retired pins records their first checks there, and the evidence counts on no live binding.
+    const retiredTakeStack = await sweepStack(retiredPins(STUDIO_GATE_RELEASE, "takes"));
     const operationsBefore = (await readOperationLedger(db, ADDRESS.accountId, ADDRESS.productionId)).length;
+    const recordedTakes = await retiredTakeStack.sweep();
+    requireThat(recordedTakes.refresh.refreshed >= 1, `the sweep under the retired pins refreshed nothing for the takes: ${JSON.stringify(recordedTakes.refresh)}`);
+    const staleTakes = await liveOutcomes(db, "technical");
+    requireThat(!staleTakes.has("shot/SH02") && !staleTakes.has("shot/SH03"), "a take check recorded under a retired pin counted on a live binding");
+    // A new process of the same code: its own release key, so its own refresh cursor. The takes' checks are stale under it, and the sweep re-makes them with no person acting.
+    const takeStack = await sweepStack(newProcessOf(STUDIO_GATE_RELEASE, "takes"));
     const takeSweep = await takeStack.sweep();
     requireThat(takeSweep.refresh.refreshed >= 1 && takeSweep.refresh.failed === 0, `the sweep did not refresh the takes' checks: ${JSON.stringify(takeSweep.refresh)}`);
+    lines.push(`release refresh: the takes' free checks were first recorded under retired pins (sweep refreshed ${recordedTakes.refresh.refreshed}) and counted on no live binding; the new release's sweep re-made them (refreshed ${takeSweep.refresh.refreshed}, failed ${takeSweep.refresh.failed}); no metered operation started`);
     requireThat((await readOperationLedger(db, ADDRESS.accountId, ADDRESS.productionId)).length === operationsBefore, "the refresh started a metered operation");
     const take = await liveOutcomes(db, "technical");
     requireThat(take.has("shot/SH02") && take.has("shot/SH03"), "a take gate reached no decision");

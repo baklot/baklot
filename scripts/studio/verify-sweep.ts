@@ -26,6 +26,8 @@ export interface VerifySweepDeps {
 }
 
 const POLL_SECONDS = 5;
+/** A read is never given less than this: a real `gcloud logging read` needs seconds to start, so a budget nearly spent must not kill every read at once. The deadline is overrun by at most this. */
+const READ_FLOOR_MS = 10_000;
 
 export async function verifySweep(input: VerifySweepInput, deps: VerifySweepDeps): Promise<{ readonly lines: readonly string[]; readonly ok: boolean }> {
   const sleep = deps.sleep ?? ((ms: number) => {
@@ -37,21 +39,31 @@ export async function verifySweep(input: VerifySweepInput, deps: VerifySweepDeps
   const deadline = now() + input.waitSeconds * 1000;
   let report: StudioSweepReport | null = null;
   let lastError: string | null = null;
+  // Each read gets what is left of the budget, and the wait between reads never outlasts it. A sweep that was cut before it read an account page,
+  // or could not read its cursor, proves nothing about this revision: a later sweep may, so it is read again until the budget is spent.
   for (;;) {
     try {
-      report = await latestSweepReport({ project: input.project, service: input.service, revision: input.revision, since: input.since, ...(deps.run === undefined ? {} : { run: deps.run }) });
+      report = await latestSweepReport({ project: input.project, service: input.service, revision: input.revision, since: input.since, timeoutMs: Math.max(READ_FLOOR_MS, deadline - now()), ...(deps.run === undefined ? {} : { run: deps.run }) });
       lastError = null;
     } catch (error) {
       lastError = error instanceof Error ? error.message : "the sweep report could not be read";
     }
-    if (report !== null || now() >= deadline) break;
-    await sleep(Math.min(POLL_SECONDS, input.waitSeconds) * 1000);
+    if (report !== null && report.scan !== "skipped" && report.scan !== "unavailable") break;
+    const left = deadline - now();
+    if (left <= 0) break;
+    await sleep(Math.min(POLL_SECONDS * 1000, left));
   }
   if (report === null) {
     return { ok: false, lines: [`FAIL sweep: no "studio work sweep:" line from revision ${input.revision} within ${input.waitSeconds} s${lastError === null ? "" : ` (${lastError})`}`] };
   }
   if (report.refresh === "unavailable") {
     return { ok: false, lines: [`FAIL sweep: revision ${input.revision} reported release refresh unavailable: its sweep has no refresh port or no accounts reader`] };
+  }
+  if (report.releaseKey !== input.releaseKey) {
+    return { ok: false, lines: [`FAIL sweep: revision ${input.revision} refreshed under release ${report.releaseKey ?? "none"}, not the release ${input.releaseKey} this checkout generates`] };
+  }
+  if (report.scan === "skipped" || report.scan === "unavailable") {
+    return { ok: false, lines: [`FAIL sweep: revision ${input.revision}'s latest sweep ${report.scan === "skipped" ? "ran out of time before it read an account page" : "could not read the release cursor or the accounts"}, so its release refresh did not advance`] };
   }
   const store = await deps.open();
   try {

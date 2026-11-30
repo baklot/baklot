@@ -12,13 +12,13 @@ import { studioReleaseRefreshPath } from "../../packages/pipeline/src/hosted/stu
  */
 
 /** Runs `gcloud <args>` and returns its standard output. A failure rejects with gcloud's own message. */
-export type GcloudRunner = (args: readonly string[]) => Promise<string>;
+export type GcloudRunner = (args: readonly string[], timeoutMs?: number) => Promise<string>;
 
 const exec = promisify(execFile);
 
-export const runGcloud: GcloudRunner = async (args) => {
+export const runGcloud: GcloudRunner = async (args, timeoutMs) => {
   try {
-    return (await exec("gcloud", [...args], { maxBuffer: 16 * 1024 * 1024 })).stdout;
+    return (await exec("gcloud", [...args], { maxBuffer: 16 * 1024 * 1024, ...(timeoutMs === undefined ? {} : { timeout: Math.max(1, Math.floor(timeoutMs)), killSignal: "SIGKILL" as const }) })).stdout;
   } catch (error) {
     const detail = error instanceof Error && "stderr" in error ? String(error.stderr).trim() : "";
     throw new Error(`gcloud ${args.slice(0, 2).join(" ")} failed${detail === "" ? "" : `: ${detail}`}`);
@@ -30,13 +30,19 @@ export function studioReleaseKey(): string {
   return studioDigest(STUDIO_GATE_RELEASE);
 }
 
-/** One `studio work sweep:` line, and whether that sweep ran the release refresh or reported it unavailable. */
+/** What the sweep's `scan` token says its release scan did (work-index.ts `scanOf`). */
+export type StudioSweepScan = "complete" | "partial" | "skipped" | "unavailable";
+
+/** One `studio work sweep:` line, whether that sweep ran the release refresh or reported it unavailable, and for which release key with what scan outcome. */
 export interface StudioSweepReport {
   readonly line: string;
   readonly refresh: "unavailable" | "ran";
+  /** The release key the sweep refreshed under, as `sha256:<hex>`. Null when the refresh was unavailable. */
+  readonly releaseKey: string | null;
+  readonly scan: StudioSweepScan | null;
 }
 
-const SWEEP_LINE = /^studio work sweep: \d+ productions, \d+ steps, \d+ settled(?:, release refresh unavailable|, \d+ refreshed)$/;
+const SWEEP_LINE = /^studio work sweep: \d+ productions, \d+ steps, \d+ settled(?:, release refresh unavailable|, \d+ refreshed, release ([a-f0-9]{64}), scan (complete|partial|skipped|unavailable))$/;
 const SAFE_LABEL = /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/;
 const SAFE_TIME = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?Z$/;
 
@@ -50,6 +56,8 @@ export async function latestSweepReport(input: {
   readonly revision: string;
   readonly since: string;
   readonly run?: GcloudRunner;
+  /** The time left to read the log, in milliseconds: a read that outlasts it is killed. */
+  readonly timeoutMs?: number;
 }): Promise<StudioSweepReport | null> {
   for (const [label, value] of [["project", input.project], ["service", input.service], ["revision", input.revision]] as const) {
     if (!SAFE_LABEL.test(value)) throw new Error(`latestSweepReport: invalid ${label}`);
@@ -62,14 +70,15 @@ export async function latestSweepReport(input: {
     'textPayload:"studio work sweep:"',
     `timestamp>="${input.since}"`,
   ].join(" AND ");
-  const out = await (input.run ?? runGcloud)(["logging", "read", filter, `--project=${input.project}`, "--order=desc", "--limit=1", "--format=json"]);
+  const out = await (input.run ?? runGcloud)(["logging", "read", filter, `--project=${input.project}`, "--order=desc", "--limit=1", "--format=json"], input.timeoutMs);
   const entries: unknown = JSON.parse(out.trim() === "" ? "[]" : out);
   if (!Array.isArray(entries)) throw new Error("latestSweepReport: gcloud did not return a list");
   for (const entry of entries) {
     const text = isRecord(entry) ? entry["textPayload"] : undefined;
     if (typeof text !== "string") continue;
     const line = text.trim();
-    if (SWEEP_LINE.test(line)) return { line, refresh: line.endsWith(", release refresh unavailable") ? "unavailable" : "ran" };
+    const match = SWEEP_LINE.exec(line);
+    if (match !== null) return { line, refresh: match[1] === undefined ? "unavailable" : "ran", releaseKey: match[1] === undefined ? null : `sha256:${match[1]}`, scan: match[1] === undefined ? null : match[2] as StudioSweepScan };
   }
   return null;
 }

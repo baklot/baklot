@@ -9,7 +9,7 @@ import { hostedAccountKey, hostedActionPath, hostedProductionPath, ProductionRep
 import { assertStateMutationBudget } from "../state-values.ts";
 import { assertStudioLease, fenceStudioWorkDatabase, type StudioAddress } from "./controller-core.ts";
 import { recompileStudioPlan, StudioIntentBindingChanged } from "./controller.ts";
-import { STUDIO_GATE_ACTION_FORMAT, STUDIO_GATE_ACTION_KIND, STUDIO_GENERATE_ACTION_KIND, STUDIO_INTERPRET_ACTION_KIND, STUDIO_MEDIA_ACTION_KIND } from "./kind.ts";
+import { isStudioState, STUDIO_GATE_ACTION_FORMAT, STUDIO_GATE_ACTION_KIND, STUDIO_GENERATE_ACTION_KIND, STUDIO_INTERPRET_ACTION_KIND, STUDIO_MEDIA_ACTION_KIND } from "./kind.ts";
 import { deferStudioRendererWait, dropStudioRendererWait, readStudioRendererWait, type StudioRendererResume, type StudioRendererWaitEntry } from "./renderer-wait.ts";
 import { readStudioActJournal, type StudioActToken } from "./act-journal-store.ts";
 import { readAgentExecutor } from "./agent-executor.ts";
@@ -185,9 +185,12 @@ export interface StudioOxenReconcileState {
 export type StudioReconcileResult = "adopted" | "held" | "not_applicable" | "pending" | "ready" | "result_ready";
 
 const WORK_STEP_LIMIT = 10;
-const REFRESH_RESERVE_MS = 10_000;
 const REFRESH_PAGE_SIZE = 200;
 const REFRESH_PAGE_BUDGET_MS = 10_000;
+/** Time kept past the page admission for the cursor read, the account page and the first production's marker reads, so a sweep that reaches refresh with only the window left still admits a page. */
+const REFRESH_READ_ALLOWANCE_MS = 5_000;
+/** The last part of the route's budget, which only the release refresh may use: ordinary work and staging reclamation both stop before it. */
+const REFRESH_RESERVE_MS = REFRESH_PAGE_BUDGET_MS + REFRESH_READ_ALLOWANCE_MS;
 const REFRESH_BACKOFF_MS = 60_000;
 const REFRESH_BACKOFF_MAX_MS = 86_400_000;
 const OXEN_BACKOFF_MS = 60_000;
@@ -847,7 +850,7 @@ async function moveCursor(rt: StudioWorkRuntime, expected: ReleaseCursor, next: 
  });
 }
 
-type RefreshOutcome = "done" | "pending" | "success" | "failure";
+type RefreshOutcome = "done" | "pending" | "success" | "failure" | "skipped";
 
 async function recordRefresh(rt: StudioWorkRuntime, expected: ReleaseCursor, address: StudioAddress, outcome: RefreshOutcome, expectedEpoch: string | null): Promise<{ readonly cursor: ReleaseCursor; readonly refreshed: boolean } | null> {
  const path = studioReleaseRefreshPath(rt.releaseKey);
@@ -892,8 +895,11 @@ async function recordRefresh(rt: StudioWorkRuntime, expected: ReleaseCursor, add
  });
 }
 
+/** What one scan observed, for the sweep's report line: pages of accounts it read, and whether the cursor or an account page could not be read. */
+export interface StudioRefreshTrace { pages: number; unavailable: boolean }
+
 /** The cursor is a scan position, not proof of success. Failed checks remain pending for a later cycle. */
-export async function refreshStudioReleases(rt: StudioWorkRuntime, options: { readonly untilMs: number }): Promise<StudioWorkSweep["refresh"]> {
+export async function refreshStudioReleases(rt: StudioWorkRuntime, options: { readonly untilMs: number; readonly trace?: StudioRefreshTrace }): Promise<StudioWorkSweep["refresh"]> {
  if (!rt.refreshChecks || !rt.accountsPage) return { state: "unavailable", refreshed: 0, failed: 0 };
  if (!Number.isSafeInteger(options.untilMs) || options.untilMs < 0) throw new StateConflict("invalid release refresh deadline");
  const path = studioReleaseRefreshPath(rt.releaseKey);
@@ -901,7 +907,7 @@ export async function refreshStudioReleases(rt: StudioWorkRuntime, options: { re
  while (rt.clock() < options.untilMs) {
   let cursor: ReleaseCursor;
   try { cursor = refreshCursor(await rt.db.get<StoredReleaseCursor>(path), rt.releaseKey); }
-  catch { rt.log("studio release refresh cursor unavailable"); return { state: "partial", refreshed, failed: failed + 1 }; }
+  catch { rt.log("studio release refresh cursor unavailable"); if (options.trace) options.trace.unavailable = true; return { state: "partial", refreshed, failed: failed + 1 }; }
   if (cursor.complete) return { state: "complete", refreshed, failed };
   if (options.untilMs - rt.clock() < REFRESH_PAGE_BUDGET_MS) return { state: "partial", refreshed, failed };
   let page: readonly string[];
@@ -911,8 +917,10 @@ export async function refreshStudioReleases(rt: StudioWorkRuntime, options: { re
     typeof id !== "string" || !id || (cursor.accountAfter !== null && id <= cursor.accountAfter) || (i > 0 && id <= page[i - 1]!))) throw new StateConflict("invalid account page");
   } catch {
    rt.log("studio release refresh accounts unavailable");
+   if (options.trace) options.trace.unavailable = true;
    return { state: "partial", refreshed, failed: failed + 1 };
   }
+  if (options.trace) options.trace.pages++;
   if (cursor.current && page.length === 0) return { state: "partial", refreshed, failed: failed + 1 };
   const accounts = cursor.current
    ? [cursor.current.accountId, ...page.filter((id) => id > cursor.current!.accountId)]
@@ -948,9 +956,11 @@ export async function refreshStudioReleases(rt: StudioWorkRuntime, options: { re
     const markerPath = `${hostedProductionPath(accountId, productionId)}/releaseRefresh/${rt.releaseKey.slice(7)}`;
     let marker: RefreshMarker | null;
     let workFence: StudioWorkFence;
+    let skipped: boolean;
     try {
-     const [rawMarker, fence] = await Promise.all([rt.db.get<RefreshMarker>(markerPath), readStudioWorkFence(rt.db, address)]);
+     const [rawMarker, fence, production] = await Promise.all([rt.db.get<RefreshMarker>(markerPath), readStudioWorkFence(rt.db, address), rt.db.get<Production>(hostedProductionPath(accountId, productionId))]);
      marker = checkedMarker(rawMarker);
+     skipped = production !== null && (!isStudioState(production.state) || production.status === "completed" || production.status === "cancelled");
      workFence = fence;
     } catch {
      rt.log(`studio release refresh failed: ${productionId}`);
@@ -961,7 +971,8 @@ export async function refreshStudioReleases(rt: StudioWorkRuntime, options: { re
      continue;
     }
     let outcome: RefreshOutcome;
-    if (workFence.state !== "active") outcome = "pending";
+    if (skipped) outcome = "skipped";
+    else if (workFence.state !== "active") outcome = "pending";
     else if (marker?.state === "done") outcome = "done";
     else if ((marker?.state === "running" && marker.untilMs > rt.clock() - rt.maxClockSkewMs) ||
      (marker?.state === "failed" && marker.format === "studio-release-refresh-marker-v2" && marker.nextAtMs > rt.clock())) outcome = "pending";
@@ -1356,10 +1367,27 @@ async function readPassEpoch(db: StateDatabase, address: StudioAddress): Promise
  catch { return undefined; }
 }
 
+/**
+ * How much of the sweep's budget only the release refresh may use. A scan that already finished for this release needs none, and is read
+ * as one document; a cursor that cannot be read keeps the window, because the refresh then reports it and must be able to try.
+ */
+async function refreshWindowMs(rt: StudioWorkRuntime): Promise<number> {
+ if (!rt.refreshChecks || !rt.accountsPage) return 0;
+ try { return refreshCursor(await rt.db.get<StoredReleaseCursor>(studioReleaseRefreshPath(rt.releaseKey)), rt.releaseKey).complete ? 0 : REFRESH_RESERVE_MS; }
+ catch { return REFRESH_RESERVE_MS; }
+}
+
+/** What the sweep's report line says the release scan did: finished, made progress, was cut before it read a page, or could not read the cursor or the accounts. */
+function scanOf(refresh: StudioWorkSweep["refresh"], trace: StudioRefreshTrace): "complete" | "partial" | "skipped" | "unavailable" {
+ if (refresh.state === "complete") return "complete";
+ if (trace.unavailable) return "unavailable";
+ return trace.pages === 0 ? "skipped" : "partial";
+}
+
 /** Advance only indexed, already-enqueued work and reserve part of the budget for release refresh. */
 export async function sweepStudioWork(rt: StudioWorkRuntime, options: { readonly budgetMs: number }): Promise<StudioWorkSweep> {
  const untilMs = deadline(rt, options.budgetMs);
- const workUntilMs = Math.max(rt.clock(), untilMs - REFRESH_RESERVE_MS);
+ const workUntilMs = Math.max(rt.clock(), untilMs - await refreshWindowMs(rt));
  const counts: WorkCounts = { productions: 0, steps: 0, settled: 0, released: 0, orphansRemoved: 0 };
  const entries = [...await readStudioOpenWork(rt.db)].sort((a, b) => a.sinceMs - b.sinceMs || a.accountId.localeCompare(b.accountId) || a.productionId.localeCompare(b.productionId));
  for (const entry of entries) {
@@ -1369,9 +1397,9 @@ export async function sweepStudioWork(rt: StudioWorkRuntime, options: { readonly
  }
  const reclaimStaging = rt.reclaimStaging;
  if (!reclaimStaging) rt.log("studio review orphan collection unavailable");
- else if (rt.clock() < untilMs) {
+ else if (rt.clock() < workUntilMs) {
   try {
-   const result = await withArtifactScope({ untilMs }, () => reclaimStaging(untilMs));
+   const result = await withArtifactScope({ untilMs: workUntilMs }, () => reclaimStaging(workUntilMs));
    if ((result.state !== "available" && result.state !== "unavailable") ||
     !Number.isSafeInteger(result.deleted) || result.deleted < 0 || (result.state === "unavailable" && result.deleted !== 0)) throw new StateConflict("invalid staging reclaim count");
    if (result.state === "unavailable") rt.log("studio review orphan collection unavailable");
@@ -1382,8 +1410,9 @@ export async function sweepStudioWork(rt: StudioWorkRuntime, options: { readonly
   } catch { rt.log("studio review orphan collection unavailable"); }
  }
  else rt.log("studio review staging reclaim deferred");
- const refresh = await withArtifactScope({ untilMs }, () => refreshStudioReleases(rt, { untilMs }));
- rt.log(`studio work sweep: ${counts.productions} productions, ${counts.steps} steps, ${counts.settled} settled${refresh.state === "unavailable" ? ", release refresh unavailable" : `, ${refresh.refreshed} refreshed`}`);
+ const trace: StudioRefreshTrace = { pages: 0, unavailable: false };
+ const refresh = await withArtifactScope({ untilMs }, () => refreshStudioReleases(rt, { untilMs, trace }));
+ rt.log(`studio work sweep: ${counts.productions} productions, ${counts.steps} steps, ${counts.settled} settled${refresh.state === "unavailable" ? ", release refresh unavailable" : `, ${refresh.refreshed} refreshed, release ${rt.releaseKey.slice(7)}, scan ${scanOf(refresh, trace)}`}`);
  return { ...counts, refresh };
 }
 

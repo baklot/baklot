@@ -1,17 +1,24 @@
 import { randomUUID } from "node:crypto";
 import { describe, expect, test } from "bun:test";
+import { grantTestSpend, withSpendGrant } from "../../../packages/core/src/spend-authority.ts";
+import { STUDIO_DEPENDENCY_GRAPH, type StudioEvidenceNode } from "../../../packages/pipeline/src/hosted/studio/dependency-graph.ts";
+import { editorialRenderIndexPath } from "../../../packages/pipeline/src/hosted/studio/editorial/renders.ts";
+import { studioDigest } from "../../../packages/pipeline/src/hosted/studio/contract.ts";
+import { STUDIO_GATE_ACTION_KIND } from "../../../packages/pipeline/src/hosted/studio/kind.ts";
+import { hostedAccountKey, type Action, type StateDatabase, type StateTransaction } from "../../../packages/pipeline/src/hosted/production-state.ts";
 import { createIsProvenFromRegistry, loadControlsRegistry } from "../../../packages/core/src/measurability.ts";
 import type { StudioGateRelease } from "../../../packages/core/src/studio/gate-release.ts";
 import { MemoryStateDatabase } from "../../../packages/pipeline/src/hosted/memory-state.ts";
 import { readOperationLedger } from "../../../packages/pipeline/src/hosted/operation-ledger.ts";
 import { shotUnit, type StudioRuntime } from "../../../packages/pipeline/src/hosted/studio/contract.ts";
 import { enqueueStudioGateAction } from "../../../packages/pipeline/src/hosted/studio/controller.ts";
+import { assemblyEditJudge } from "../../../packages/pipeline/src/hosted/studio/instruments/edit-validity-judge.ts";
 import type { StudioMeasurePort, StudioMeasureRequest } from "../../../packages/pipeline/src/hosted/studio/instruments/media/port.ts";
 import { owedStudioFreeChecks } from "../../../packages/pipeline/src/hosted/studio/loop.ts";
 import { StudioWorkStopped } from "../../../packages/pipeline/src/hosted/studio/resume-hold.ts";
 import { StudioRefreshDeferred, StudioRefreshIncomplete } from "../../../packages/pipeline/src/hosted/studio/work-index.ts";
 import { resumedHold } from "../../../packages/pipeline/test/studio/fixtures/hold.ts";
-import { ADDRESS, claimAction, clock, FLOW_TAKE_FRAMES, generate, lockIntent, OPTIONS, runtimeOf } from "../../../packages/pipeline/test/studio/fixtures/produce-flow.ts";
+import { ADDRESS, claimAction, clock, FLOW_TAKE_FRAMES, generate, lockIntent, OPTIONS, passAllShots, passAssembly, passAudio, passCutLock, runtimeOf, seedWorld, takeRefs, writeCut, type Spend } from "../../../packages/pipeline/test/studio/fixtures/produce-flow.ts";
 import { seedF3 } from "../../../packages/pipeline/test/studio/fixtures/produce-production.ts";
 import { fixedAgentReadiness } from "../../../packages/pipeline/test/studio/fixtures/readiness-port.ts";
 import { studioRefreshChecksOf } from "../server/refresh-checks.ts";
@@ -26,6 +33,8 @@ const MEASURES = { medium: "photoreal", renderStyle: "natural light", forbidText
 
 const measure: StudioMeasurePort = {
   async measure(request: StudioMeasureRequest) {
+    // The release refresh runs free checks only: a request that carries a judge is a metered read, and the refresh must never make one.
+    if (request.judge !== null) throw new Error("the release refresh asked for a judged, metered read");
     return {
       checks: request.checks.map((check) => ({
         check, result: "pass" as const, reasons: [],
@@ -98,5 +107,58 @@ describe("the release refresh executor", () => {
     const before = await owedOf(db, studio);
     await expect(refresh(db, ADDRESS, { untilMs: clock() + 60_000, expectedEpoch: randomUUID() })).rejects.toBeInstanceOf(StudioWorkStopped);
     expect(await owedOf(db, studio)).toEqual(before);
+  }, 120_000);
+});
+
+/** The release a deploy that moved the pins of the named gates' instruments leaves: those instruments' implementation digests changed. */
+function movedPins(base: StudioGateRelease, unitKind: string, gates: readonly string[], tag: string): StudioGateRelease {
+  const names = new Set((STUDIO_DEPENDENCY_GRAPH.evidence as readonly StudioEvidenceNode[])
+    .filter((node) => node.unitKind === unitKind && gates.includes(node.gate) && node.authority === "instrument").map((node) => node.instrument));
+  return { ...base, instruments: Object.fromEntries(Object.entries(base.instruments).map(([id, entry]) =>
+    names.has(id) && entry.implementationDigest !== null ? [id, { ...entry, implementationDigest: studioDigest({ tag, id }) }] : [id, entry])) };
+}
+
+describe("the finished render's evidence reaches the assembly check when the refresh runs it", () => {
+  test("the loop asks for it when it runs the cut's assembly check, from the state of the claimed binding", async () => {
+    const spend: Spend = (run) => withSpendGrant(grantTestSpend(), run);
+    const { db, release } = await seedWorld();
+    await lockIntent(db, release);
+    await passAllShots(db, runtimeOf(release, spend), release);
+    await passAudio(db, release);
+    const takes = await takeRefs(db, ["SH02", "SH03", "SH04"]);
+    await writeCut(db, takes);
+    await passCutLock(db, release, takes);
+    await passAssembly(db, release);
+    const moved = movedPins(release, "cut", ["assembly"], "release-b");
+    // Every action document of the cut unit's gate, settled or not (`listActions` lists only the outstanding ones).
+    const actionsOf = (gate: string): number => [...(db as unknown as { documents: Map<string, Action> }).documents.values()]
+      .filter((doc) => doc.kind === STUDIO_GATE_ACTION_KIND && (doc.payload as { unitId?: string; gate?: string } | null)?.unitId === "cut" && (doc.payload as { gate?: string } | null)?.gate === gate).length;
+    const assemblyBefore = actionsOf("assembly");
+    let reads = 0;
+    const watching: StateDatabase = {
+      get: <T>(path: string) => {
+        if (path === editorialRenderIndexPath(ADDRESS)) reads++;
+        return db.get<T>(path);
+      },
+      listActions: (accountKey, productionId) => db.listActions(accountKey, productionId),
+      transaction: <T>(body: (tx: StateTransaction) => Promise<T>) => db.transaction(body),
+    };
+    // The media port is present, so the finished-render reader goes as far as the render index; no render exists to read.
+    const studio: StudioRuntime = { ...studioOf(db as MemoryStateDatabase, moved), editJudge: assemblyEditJudge, media: {} as NonNullable<StudioRuntime["media"]> };
+    await studioRefreshChecksOf(studio)(watching, ADDRESS, { untilMs: clock() + 60_000, expectedEpoch: null }).catch(() => undefined);
+    expect(actionsOf("assembly")).toBeGreaterThan(assemblyBefore);
+    expect(reads).toBeGreaterThan(0);
+  }, 180_000);
+});
+
+describe("the release refresh never makes a metered read", () => {
+  test("a refresh of a production with an armed judged group enqueues no judged action and sends no judged request", async () => {
+    const { db, studio, refresh } = await stale();
+    await refresh(db, ADDRESS, options);
+    const actions: Action[] = await db.listActions(hostedAccountKey(ADDRESS.accountId), ADDRESS.productionId);
+    const judged = actions.filter((action) => action.kind === STUDIO_GATE_ACTION_KIND && JSON.stringify(action.payload).includes('"cost":"judged"'));
+    expect(judged).toEqual([]);
+    expect(actions.every((action) => !action.paid)).toBe(true);
+    expect(await owedOf(db, studio)).toEqual([]);
   }, 120_000);
 });
