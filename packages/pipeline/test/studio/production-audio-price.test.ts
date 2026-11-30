@@ -7,7 +7,7 @@ import { operationClassSettingsPath } from "../../src/hosted/operation-class-set
 import { studioReviewDecisionPath, type StudioRuntime } from "../../src/hosted/studio/contract.ts";
 import { outstandingStudioActions } from "../../src/hosted/studio/controller-core.ts";
 import { advanceStudioMediaJob } from "../../src/hosted/studio/media-jobs.ts";
-import { newStudioCallBudget, STUDIO_CONFIRMED_PRICE_REQUIRED, studioCallBudgetId } from "../../src/hosted/studio/call-budget.ts";
+import { newStudioCallBudget, readStudioCallBudget, STUDIO_CONFIRMED_PRICE_REQUIRED, studioCallBudgetId } from "../../src/hosted/studio/call-budget.ts";
 import { STUDIO_AUDIO_NO_PRICE } from "../../src/hosted/studio/production-audio-work.ts";
 import { studioCallStartsDetailed } from "../../src/hosted/studio/starts.ts";
 import { loadStudioBindingState } from "../../src/hosted/studio/controller.ts";
@@ -156,6 +156,13 @@ describe("audio stages recover a make held without a price", () => {
     };
     await expect(queueMakeAgain({ ...world.rt, db: crashDb }, ADDRESS, { person: owner, stageId: "voice", viewDigest: page.viewDigest, options, priceDigest: page.call.priceDigest }, null)).rejects.toThrow("simulated crash after commit");
     expect(await outstandingStudioActions(world.db, ADDRESS)).toEqual([]);
+    const acts = Object.values((await readStudioActJournal(world.db, ADDRESS))?.entries ?? {});
+    expect(acts).toHaveLength(1);
+    const act = acts[0]!.act;
+    if (act.kind !== "retry" || act.stageId !== "voice") throw new Error("the committed voice wake is missing");
+    expect(await readStudioCallBudget(world.db, ADDRESS, studioCallBudgetId("retry", act.retryId))).toMatchObject({
+      ceilingMicros: CAP, allowance: [{ operationClass: "final-voice", operations: 1, used: 0 }],
+    });
     const sent: string[] = [];
     const sweep: StudioWorkRuntime = {
       db: world.db, clock, maxClockSkewMs: 0, workerId: "audio-sweep", leaseMs: 60_000, releaseKey: "test",

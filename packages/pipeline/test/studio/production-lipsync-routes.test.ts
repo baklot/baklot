@@ -207,6 +207,14 @@ test("a price-held lip sync is confirmed on Takes and queues only the named join
     },
   };
   await expect(queueMakeAgain({ ...rt, db: crashDb }, ADDRESS, { person: world.owner, stageId: "takes", viewDigest: page.viewDigest, options: world.options, priceDigest: page.call.priceDigest }, null)).rejects.toThrow("simulated crash after commit");
+  const acts = Object.values((await readStudioActJournal(world.db, ADDRESS))?.entries ?? {});
+  expect(acts).toHaveLength(1);
+  const act = acts[0]!.act;
+  if (act.kind !== "retry" || act.stageId !== "takes") throw new Error("the committed lip sync wake is missing");
+  expect(await readStudioCallBudget(world.db, ADDRESS, `retry:${act.retryId}`)).toMatchObject({
+    ceilingMicros: CAP, allowance: [{ operationClass: "lip-sync", operations: 1, used: 0 }],
+  });
+  expect((await world.db.get<Action>(hostedActionPath(ACCOUNT, heldId)))?.status).toBe("succeeded");
   const ids: string[] = [];
   const sweep: StudioWorkRuntime = {
     db: world.db, clock, maxClockSkewMs: 0, workerId: "lip-sweep", leaseMs: 60_000, releaseKey: "test",
