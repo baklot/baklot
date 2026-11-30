@@ -71,10 +71,13 @@ async function hold(pathname: string, matches: (url: URL) => boolean): Promise<{
   const released = Promise.withResolvers<void>();
   const delivered: Promise<void>[] = [];
   const onPath = (url: URL) => url.pathname === pathname;
+  // A request that never comes fails the step by name instead of stalling the test.
+  const late = setTimeout(() => arrived.reject(new Error(`no request of ${pathname} arrived to hold`)), 30_000);
   const handler = async (route: Route) => {
     if (!matches(new URL(route.request().url()))) return route.continue();
     const done = Promise.withResolvers<void>();
     delivered.push(done.promise);
+    clearTimeout(late);
     arrived.resolve();
     const response = await route.fetch();
     await released.promise;
@@ -131,7 +134,8 @@ describe("the capability pages and the owner's home when reads answer late", () 
     const firstView = await view<StudioPriceIndexView>(`/api/studio/account/prices?kind=${first}`);
     const secondView = await view<StudioPriceIndexView>(`/api/studio/account/prices?kind=${second}`);
     expect(firstView.kindLabel).not.toBe(secondView.kindLabel);
-    const slowKind = await hold("/api/studio/account/prices", (url) => url.searchParams.get("kind") === first && !url.searchParams.has("use"));
+    // The client names the use on every read of Prices.
+    const slowKind = await hold("/api/studio/account/prices", (url) => url.searchParams.get("kind") === first && url.searchParams.get("use") === "commercial");
     await page.selectOption("#price-kind", first!);
     await slowKind.seen;
     await page.selectOption("#price-kind", second!);
@@ -145,12 +149,16 @@ describe("the capability pages and the owner's home when reads answer late", () 
 
     // Prices: a kind choice still being read is the base of the next use choice, which keeps that kind and wins.
     const firstNonCommercial = await view<StudioPriceIndexView>(`/api/studio/account/prices?kind=${first}&use=non_commercial`);
-    const slowAgain = await hold("/api/studio/account/prices", (url) => url.searchParams.get("kind") === first && !url.searchParams.has("use"));
+    const slowAgain = await hold("/api/studio/account/prices", (url) => url.searchParams.get("kind") === first && url.searchParams.get("use") === "commercial");
     await page.selectOption("#price-kind", first!);
     await slowAgain.seen;
+    const nonCommercialAnswer = page.waitForResponse((response) => {
+      const url = new URL(response.url());
+      return url.pathname === "/api/studio/account/prices" && url.searchParams.get("use") === "non_commercial";
+    });
     await page.click('label[for="price-use-non_commercial"]');
-    await page.waitForFunction(() => new URL(location.href).searchParams.get("use") === "non_commercial");
-    await page.waitForFunction((label) => document.getElementById("answer-title")?.textContent === label && (document.getElementById("price-use-non_commercial") as HTMLInputElement | null)?.checked === true, firstNonCommercial.kindLabel);
+    await nonCommercialAnswer;
+    await page.waitForTimeout(AFTER_ANSWER_MS);
     await slowAgain.release();
     expect({
       address: address(),
@@ -188,10 +196,13 @@ describe("the capability pages and the owner's home when reads answer late", () 
     const coverage = await view<StudioCoverage>("/api/studio/account/coverage");
     expect(coverage.setupLine).not.toBeNull();
     const slowCoverage = await hold("/api/studio/account/coverage", () => true);
+    const homeAnswer = page.waitForResponse((response) => new URL(response.url()).pathname === "/api/studio/home");
     await page.goto(`${stack.origin}/studio`, { waitUntil: "load" });
     await slowCoverage.seen;
-    await ready("studio");
-    expect({ head: await page.textContent("main .studio > .studio-head h1"), notices: await page.locator("main .setup-notice").count() }).toEqual({ head: "Productions", notices: 0 });
+    await homeAnswer;
+    await page.waitForTimeout(AFTER_ANSWER_MS);
+    expect({ screen: await page.getAttribute("main", "data-screen"), head: await page.locator("main .studio > .studio-head h1").textContent({ timeout: 1_000 }).catch(() => null), notices: await page.locator("main .setup-notice").count() })
+      .toEqual({ screen: "studio", head: "Productions", notices: 0 });
     await slowCoverage.release();
     expect(await page.textContent("main .setup-notice p")).toBe(`${coverage.headline} ${coverage.setupLine}`);
     expect(await page.evaluate(() => document.querySelector("main .studio > .studio-head")?.nextElementSibling?.classList.contains("setup-notice"))).toBe(true);
@@ -205,10 +216,10 @@ describe("the capability pages and the owner's home when reads answer late", () 
     };
     await page.route(coverageOnly, refuse);
     await page.goto(`${stack.origin}/studio`, { waitUntil: "load" });
-    await ready("studio");
+    await page.waitForSelector('main[data-ready="true"]', { timeout: 30_000 });
     await page.waitForTimeout(AFTER_ANSWER_MS);
     await page.unroute(coverageOnly, refuse);
-    expect({ refused, screen: await page.getAttribute("main", "data-screen"), head: await page.textContent("main .studio > .studio-head h1"), notices: await page.locator("main .setup-notice").count() })
+    expect({ refused, screen: await page.getAttribute("main", "data-screen"), head: await page.locator("main .studio > .studio-head h1").textContent({ timeout: 1_000 }).catch(() => null), notices: await page.locator("main .setup-notice").count() })
       .toEqual({ refused: true, screen: "studio", head: "Productions", notices: 0 });
 
     // A coverage answer that arrives after the owner left the home adds nothing to the page they went to.
