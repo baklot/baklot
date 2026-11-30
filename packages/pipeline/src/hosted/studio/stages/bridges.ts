@@ -6,8 +6,9 @@ import { readStudioArtifact } from "../artifact-store.ts";
 import type { StudioAddress } from "../controller-core.ts";
 import { studioPassageSegments, type StudioArtifactSnapshot } from "../contract.ts";
 import { studioArtifactCurrency } from "../graph.ts";
-import { readStudioProductionView, type StudioProductionView } from "../controller.ts";
+import { loadStudioBindingState, readStudioProductionView, type StudioProductionView } from "../controller.ts";
 import { studioJoinNeedsHuman, studioJoinReviewMarkers } from "../joins/gate-actions.ts";
+import { studioJoinRepairs, studioTransitionsRole } from "../joins/applicability.ts";
 import { STUDIO_BRIDGE_HELD_LINE } from "../joins/bridges.ts";
 import { studioJoinLine, studioJoinsOf, studioPassageLine, studioPlanJoinLabel, type StudioJoin } from "../joins/joins.ts";
 import { checkJoinCandidate, joinAgentContext } from "../joins/join-sheet.ts";
@@ -20,6 +21,9 @@ import { genericStage, type StudioStageContext, type StudioStageModule } from ".
 /** The most joins a review source may declare (the source schema's own bound). Past it the source declares none and the player finds each cut itself. */
 const MAX_DECLARED_JOINS = 200;
 const TEXT = 500;
+const noJoinsLine = (hasTimeline: boolean): string => hasTimeline
+  ? "First cut was made with straight cuts. Ask for a dissolve or another join with a note on First cut."
+  : "No joins yet. First cut uses straight cuts unless you make Transitions first.";
 const clip = (value: string): string => [...value].slice(0, TEXT).join("");
 
 /**
@@ -123,6 +127,19 @@ export const stage: StudioStageModule = {
   makesFromMediaFacts: true,
   agentContext: joinAgentContext,
   checkCandidate: checkJoinCandidate,
+  waitingLine(ctx) {
+    if (studioTransitionsRole(ctx.binding) !== "no_joins") return null;
+    return noJoinsLine(ctx.binding.artifacts.has("timeline"));
+  },
+  async canMake(rt, address) {
+    const state = await loadStudioBindingState(rt.db, address, rt.release ?? null);
+    const role = studioTransitionsRole(state);
+    if (role === "not_applicable") return { ok: false, line: "Not needed. This film has one shot, so there is nothing to join.", links: [] };
+    if (role === "no_joins" && state.artifacts.has("timeline")) return { ok: false, line: noJoinsLine(true), links: [] };
+    const repair = studioJoinRepairs(state)[0];
+    if (repair !== undefined) return { ok: false, line: `${repair.words} (join_needs_repair:${repair.joinId})`, links: [] };
+    return { ok: true };
+  },
   async reviewSource(rt, address, version, stageId, stat) {
     if (stageId !== "bridges") return null;
     const source = await animaticStage.reviewSource!(rt, address, version, "animatic", stat);
@@ -137,21 +154,28 @@ export const stage: StudioStageModule = {
     return { ready: false, line: "The takes reel is not ready to play. Wait for the accepted takes before reviewing the join." };
   },
   async made(ctx) {
+    if (studioTransitionsRole(ctx.binding) === "no_joins") return { kind: "nothing", text: noJoinsLine(ctx.binding.artifacts.has("timeline")) };
     if (ctx.madeBy === null || !ctx.binding.plan.ok) return studioNothingMade();
     const plan = ctx.binding.plan.plan;
     const { joins, replaced } = studioJoinsOf(plan, ctx.binding.artifacts);
     const blocks: StudioBlock[] = [];
-    if (joins.length > 0) blocks.push({ type: "list", items: joins.map((join) => studioJoinLine(join, plan)) });
+    if (joins.length > 0) blocks.push({ type: "list", items: joins.map((join) =>
+      join.kind === "contract" && join.document.method === "generated_bridge"
+        ? `${join.from} to ${join.to} asks for a generated bridge, which the studio does not make yet. Write a note asking for a cut or a dissolve and Send back.`
+        : studioJoinLine(join, plan)) });
+    const repairs = studioJoinRepairs(ctx.binding);
+    if (repairs.length > 0) blocks.push({ type: "list", items: repairs.map((repair) => repair.words) });
     if (replaced.length > 0) blocks.push({ type: "read", text: `A contract transition replaces the working join${replaced.length === 1 ? "" : "s"} ${replaced.map((item) => item.id).join(", ")}.` });
     if (plan.passages.length > 0) blocks.push({ type: "heading", text: "Passages" }, { type: "list", items: plan.passages.map((passage) => studioPassageLine(passage)) });
     if (plan.passages.some((passage) => passage.segments.some((shot) => {
       const accepted = ctx.binding.qualified?.get("accepted")?.get(`shot/${shot}`);
       return accepted === undefined || !("digest" in accepted);
     }))) blocks.push({ type: "read", text: "A passage waits for its accepted takes before its join can be reviewed." });
-    if (plan.transitions.some((transition) => transition.method === "generated_bridge") || plan.passages.some((passage) => passage.construction === "bridged")) {
+    const heldBridge = joins.some((join) => join.kind === "contract" && join.document.method === "generated_bridge");
+    if (plan.passages.some((passage) => passage.construction === "bridged")) {
       blocks.push({ type: "read", text: STUDIO_BRIDGE_HELD_LINE });
     }
-    if (plan.passages.length > 0 || plan.transitions.some((transition) => transition.method === "generated_bridge")) {
+    if (plan.passages.length > 0 || heldBridge) {
       const view = await readStudioProductionView(ctx.rt.db, ctx.address, ctx.rt.release ?? null);
       if (studioJoinNeedsHuman(view)) {
         blocks.push({ type: "read", text: "The join needs your review." });

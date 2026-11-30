@@ -64,7 +64,7 @@ describe("editorial note pins", () => {
       [ref.digest, { frames: ref.artifactId.startsWith("score-take/") ? 180 : ref.artifactId.startsWith("voice-take/") ? 30 : 60, rate: 30, durationSeconds: 6 }] as const));
     const notes = [{ note: { id: "note_shot", anchor: shotPin } }];
     const ports = {
-      production: async () => ({ state: { plan: { ok: true, plan: { fps: 30, shots: [{ id: "SH001" }, { id: "SH002" }, { id: "SH003" }], narration: [{ id: "L2", placement: { shotId: "SH002", offsetFrames: 0 } }] } }, artifacts: new Map() } }),
+      production: async () => ({ state: { plan: { ok: true, plan: { fps: 30, passages: [], transitions: [], shots: [{ id: "SH001" }, { id: "SH002" }, { id: "SH003" }], narration: [{ id: "L2", placement: { shotId: "SH002", offsetFrames: 0 } }] } }, artifacts: new Map() } }),
       media: () => ({ takes, voice, music, sounds: [] }),
       facts: async () => facts,
       artifact: async () => null,
@@ -129,11 +129,11 @@ describe("editorial note pins", () => {
     const qualified = new Map([["accepted", new Map(planShots.map((shot) => [`shot/${shot.id}`, takeOf(shot.id)] as const))]]);
     const artifacts = new Map([["passage/P1", { artifactId: "passage/P1", revision: 1, digest: studioDigest("passage P1") }]]);
     const stateOf = (passed: boolean, accepted = qualified) => ({
-      state: { plan: { ok: true, plan: { fps: 30, shots: planShots, passages: [{ id: "P1", segments: ["SH002", "SH003"] }], narration: [{ id: "L2", placement: { shotId: "SH002", offsetFrames: 0 } }] } }, artifacts, qualified: accepted },
+      state: { plan: { ok: true, plan: { fps: 30, shots: planShots, transitions: [], passages: [{ id: "P1", segments: ["SH002", "SH003"] }], narration: [{ id: "L2", placement: { shotId: "SH002", offsetFrames: 0 } }] } }, artifacts, qualified: accepted },
       evaluation: { graph: { stations: [{ units: [{ id: "passage/P1", status: passed ? "passed" : "pending", gates: [] }] }] } },
     });
     const make = (passed: boolean, accepted = qualified) => ({
-      production: async () => stateOf(passed, accepted), media: () => ({ takes, voice, music, sounds: [] }), facts: async () => facts, artifact: async () => null, notes: async () => [],
+      production: async () => stateOf(passed, accepted), media: () => ({ takes, voice, music, sounds: [] }), facts: async () => facts, artifact: async () => null, notes: async () => [], transitions: async () => true,
     }) as never;
     const rt = { db: {} } as never;
     const address = { accountId: "account", productionId: "production" };
@@ -144,7 +144,7 @@ describe("editorial note pins", () => {
     const ports = make(true);
     const first = timeline.items[0]!, second = timeline.items[1]!, third = timeline.items[2]!;
     const withEffect = (kind: string, frames: number) => ({ ...timeline, items: [first, second, third], transitions: [{ from: "SH001", to: "SH002", method: "effect", frames, audioRelation: "none", effect: { kind, parameters: {} } }, timeline.transitions[1]!] });
-    const plainShots = { production: async () => ({ state: { plan: { ok: true, plan: { fps: 30, shots: [{ id: "SH001" }, { id: "SH002" }, { id: "SH003" }], narration: [{ id: "L2", placement: { shotId: "SH002", offsetFrames: 0 } }] } }, artifacts: new Map() } }), media: () => ({ takes, voice, music, sounds: [] }), facts: async () => facts, artifact: async () => null, notes: async () => [] } as never;
+    const plainShots = { production: async () => ({ state: { plan: { ok: true, plan: { fps: 30, passages: [], transitions: [], shots: [{ id: "SH001" }, { id: "SH002" }, { id: "SH003" }], narration: [{ id: "L2", placement: { shotId: "SH002", offsetFrames: 0 } }] } }, artifacts: new Map() } }), media: () => ({ takes, voice, music, sounds: [] }), facts: async () => facts, artifact: async () => null, notes: async () => [] } as never;
     for (const kind of ["fade_black", "fade_white", "slide_left", "slide_right", "zoom_in"]) expect(await check(withEffect(kind, 6), plainShots)).not.toContain("unsupported_join");
     expect(await check(withEffect("wipe", 6), plainShots)).toContain("unsupported_join");
     expect(await check(withEffect("fade_black", 61), plainShots)).toContain("handle_deficit");

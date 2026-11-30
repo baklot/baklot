@@ -85,12 +85,13 @@ async function guarded<T>(action: () => Promise<T>, ctx?: StudioContext): Promis
   try {
     return await action();
   } catch (error) {
-    if (ctx !== undefined && error instanceof StudioStageCallRefused && error.code === "not_ready" && error.line !== undefined) {
+    if (ctx !== undefined && error instanceof StudioStageCallRefused
+      && (error.code === "not_ready" || error.code.startsWith("join_needs_repair:")) && error.line !== undefined) {
       ctx.json(409, { error: error.code, line: error.line });
       return;
     }
     if (error instanceof StudioStageCallRefused || error instanceof StudioViewRefused || error instanceof StudioGreenlightRefused || error instanceof StudioDecisionRefused || error instanceof StudioAccessRefused || error instanceof StudioReviewRefused || error instanceof StudioRoundRefused) {
-      const status = REFUSAL_STATUS[error.code];
+      const status = error instanceof StudioStageCallRefused && error.code.startsWith("join_needs_repair:") ? 409 : REFUSAL_STATUS[error.code];
       if (status !== undefined) throw new HttpError(status, error.code === "not_studio" ? "not_found" : error.code);
     }
     throw error;

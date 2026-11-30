@@ -43,11 +43,12 @@ import { studioInstrumentCost } from "./control-standing.ts";
 import { parseStudioSelector, resolveStudioSelector, studioArtifactCurrency, studioDecisionBinding, studioEntrySnapshot, studioEvidenceNodes, studioGateBinding } from "./graph.ts";
 import { STUDIO_INSTRUMENTS } from "./instruments/index.ts";
 import { isStudioState, STUDIO_GATE_ACTION_FORMAT, STUDIO_GATE_ACTION_KIND } from "./kind.ts";
+import { studioJoinRepairs, studioStageInputsFor, studioTransitionsRole } from "./joins/applicability.ts";
 import type { StudioReviewRenditionRef } from "./model-call.ts";
 import { HUMAN_CURRENCY_KEYS, readStudioReviewChallenge } from "./review.ts";
 import { studioReviewMediaFor, studioReviewMediaFrom, type StudioReviewMediaRead } from "./review-media.ts";
 import {
-  loadStageBindingSource, noteStates, readStageCalls, readStageCallsHead, readStageNotes, readStageNoteSends,
+  loadStageBindingSource, noteStates, readStageCalls, readStageCallsHead, readStageNotes, readStageNoteSends, studioStageBindingOf,
   readStageSourceFence, stageBindingFrom, stageCallState, studioStageNotesHeadPath, type StudioStageBindingSource, type StudioStageBinding, type StudioStageCallsHead, type StudioStageSourceFence,
 } from "./stage-calls.ts";
 import { effectiveStageDefinition, loadStudioStageRegistry, studioEvidenceStation, type StudioStageScope } from "./stage-registry.ts";
@@ -161,6 +162,7 @@ interface InputAcceptance {
 }
 export interface PreparedEnvironment {
   readonly source: StudioStageBindingSource;
+  readonly state: StudioBindingState;
   readonly scope: StudioStageScope;
   readonly stages: ReadonlyMap<CreativeStation, StudioStageDefinition>;
   readonly bindings: ReadonlyMap<CreativeStation, StudioStageBinding>;
@@ -179,8 +181,12 @@ async function prepareEnvironment(rt: StudioRuntime, address: StudioAddress): Pr
   const [view, commission] = await Promise.all([source.productionView(), readStudioCommission(rt.db, address)]);
   const scope = studioAgentStageScope(source, view.state, commission);
   const definitions = registry.inPhaseOrder.map((stage) => effectiveStageDefinition(registry, stage.id, scope));
+  const oneShot = studioTransitionsRole(view.state) === "not_applicable";
   const rows = await Promise.all(definitions.map(async ({ definition: stage, notApplicable }) => {
-    const [binding, head] = await Promise.all([stageBindingFrom(rt.db, address, source, stage, scope), readStageCallsHead(rt.db, address, stage.id)]);
+    const [binding, head] = await Promise.all([
+      oneShot && stage.id === "bridges" ? Promise.resolve(studioStageBindingOf([], [])) : stageBindingFrom(rt.db, address, source, stage, scope),
+      readStageCallsHead(rt.db, address, stage.id),
+    ]);
     const calls = await readStageCalls(rt.db, address, stage.id, head);
     return { stage, binding, head, calls, notApplicable };
   }));
@@ -207,8 +213,8 @@ async function prepareEnvironment(rt: StudioRuntime, address: StudioAddress): Pr
       if (newest.actor.kind === "person") inputs.set(row.stage.id, { stageId: row.stage.id, bindingDigest: studioDigest(latest.map((decision) => ({ id: decision.id, digests: decision.digests })).sort((a, b) => a.id.localeCompare(b.id))), kind: "decision", id: newest.id, at: newest.createdAt, person: newest.actor });
     }
   }
-  const notApplicable = new Set(rows.filter((row) => row.notApplicable !== null).map((row) => row.stage.id));
-  return { source, scope, stages: new Map(rows.map((row) => [row.stage.id, row.stage])), bindings: new Map(rows.map((row) => [row.stage.id, row.binding])), heads: new Map(rows.map((row) => [row.stage.id, row.head])), calls: new Map(rows.map((row) => [row.stage.id, row.calls])), inputs, notApplicable };
+  const notApplicable = new Set(rows.filter((row) => row.notApplicable !== null || (oneShot && row.stage.id === "bridges")).map((row) => row.stage.id));
+  return { source, state: view.state, scope, stages: new Map(rows.map((row) => [row.stage.id, row.stage])), bindings: new Map(rows.map((row) => [row.stage.id, row.binding])), heads: new Map(rows.map((row) => [row.stage.id, row.head])), calls: new Map(rows.map((row) => [row.stage.id, row.calls])), inputs, notApplicable };
 }
 
 /** The id a pricing preview gives the call the owner has not yet made. */
@@ -252,13 +258,18 @@ export async function prepareAgentInputEnvironment(rt: StudioRuntime, address: S
   return prepareEnvironment(rt, address);
 }
 function inputDigest(stageId: CreativeStation, env: PreparedEnvironment, commission: { readonly at: string; readonly person: StudioPerson } | null, productionId: string): { digest: string; startedBy: StudioAgentWorkRecord["startedBy"] } | null {
+  if (stageId === "bridges") {
+    const role = studioTransitionsRole(env.state);
+    if (role === "not_applicable" || (role === "no_joins" && env.state.artifacts.has("timeline")) || studioJoinRepairs(env.state).length > 0) return null;
+  }
+  if (stageId === "cut" && studioJoinRepairs(env.state).length > 0) return null;
   const stage = env.stages.get(stageId)!;
   if (stage.inputs.length === 0) {
     if (commission === null) return null;
     return { digest: studioDigest({ commission: productionId }), startedBy: { kind: "commission", stageId, id: productionId, at: commission.at, person: commission.person } };
   }
   if (stage.inputs[0] === "*") return null;
-  const accepted = stage.inputs.map((id) => env.inputs.get(id as CreativeStation));
+  const accepted = studioStageInputsFor(stageId, stage.inputs.filter((id): id is CreativeStation => id !== "*"), env.state).map((id) => env.inputs.get(id));
   if (accepted.some((item) => item === undefined)) return null;
   const values = accepted as InputAcceptance[];
   const newest = [...values].sort((a, b) => b.at.localeCompare(a.at) || b.id.localeCompare(a.id))[0];
@@ -291,10 +302,11 @@ async function gateEnvironmentCurrent(tx: StateTransaction, address: StudioAddre
 }
 /** A non-gate read is claimable only once every input it requires is accepted on the environment it was prepared against. */
 async function readInputsAccepted(env: PreparedEnvironment, stageId: CreativeStation): Promise<boolean> {
+  if (stageId === "bridges" && studioTransitionsRole(env.state) === "not_applicable") return false;
   const stage = env.stages.get(stageId);
   if (stage === undefined) return false;
   const view = await env.source.productionView();
-  return studioAgentRequiredInputs(stage).every((id) => {
+  return studioStageInputsFor(stageId, studioAgentRequiredInputs(stage), view.state).every((id) => {
     const input = env.stages.get(id);
     const binding = env.bindings.get(id);
     return input !== undefined && binding !== undefined && studioAgentInputAccepted(input, binding, env.calls.get(id) ?? [], view);
@@ -1031,10 +1043,14 @@ async function advanceAgentWorkOnce(rt: StudioRuntime, address: StudioAddress, a
   let mediaDisposition: StudioAgentMediaDisposition = "none";
   const readyMediaSubjects = new Set<string>();
   let finished: StudioAgentWorkRecord | null = null;
+  let transitionsSendBack: StageCall | null = null;
   if (act.kind === "stage_call") {
     const binding = env.bindings.get(act.stageId);
     const calls = env.calls.get(act.stageId) ?? [];
-    if (!binding || stageCallState(calls, binding.digest)?.id !== act.callId) return { workIds: [], dispatch: false };
+    const latest = calls.at(-1);
+    if (binding && act.stageId === "bridges" && latest?.id === act.callId && latest.call === "send_back"
+      && studioDigest(latest.binding.artifacts) === studioDigest(binding.artifacts)) transitionsSendBack = latest;
+    if (!binding || (stageCallState(calls, binding.digest)?.id !== act.callId && transitionsSendBack === null)) return { workIds: [], dispatch: false };
   } else if (act.kind === "decision") {
     const stage = env.stages.get(act.stageId)!;
     const decisions = view.review.versions.flatMap((entry) => entry.decisions).filter((decision) =>
@@ -1120,7 +1136,7 @@ async function advanceAgentWorkOnce(rt: StudioRuntime, address: StudioAddress, a
       const targetPatterns = checkedTask(taskFor, destination, env.scope.medium)?.make?.targets ?? env.stages.get(destination)!.artifacts.patterns;
       const bases = targetBinding.artifacts.filter((artifact) => targetPatterns.some((pattern) => matches(artifact.artifactId, pattern)));
       const calls = env.calls.get(stage.id) ?? [];
-      const currentCall = stageCallState(calls, target.digest);
+      const currentCall = stageCallState(calls, target.digest) ?? (stage.id === "bridges" ? transitionsSendBack : null);
       const decisions = view.review.versions.flatMap((entry) => entry.decisions).filter((decision) => {
         if (decision.stage !== stage.decision?.humanStage || decision.actor.kind !== "person"
           || view.review.head?.current[studioSubjectKey(decision.stage, decision.subject)] !== decision.version) return false;
@@ -2438,6 +2454,7 @@ async function queueMakeAgainOnce(rt: StudioRuntime, address: StudioAddress, inp
   if (input.person.kind !== "person" || input.person.accountId !== address.accountId) throw new StateConflict("not_found");
   const view = await readStudioStageCallView(rt, address, input.person, input.stageId, input.options);
   if (input.viewDigest !== view.viewDigest) throw new StateConflict("view_changed");
+  const makeCheck = input.stageId === "bridges" ? await studioStageModuleFor("bridges", "picture").canMake?.(rt, address) : undefined;
   const now = nowOf(rt); const at = new Date(now).toISOString();
   const againId = `again_${randomBytes(16).toString("hex")}`;
   return rt.db.transaction(async (tx) => {
@@ -2449,6 +2466,7 @@ async function queueMakeAgainOnce(rt: StudioRuntime, address: StudioAddress, inp
     const records = await Promise.all(entries.map((item) => readAgentWork(tx, address, item.workId)));
     const previous = records.filter((item): item is StudioAgentWorkRecord => item !== null).sort((a, b) => b.updatedAt.localeCompare(a.updatedAt))[0];
     if (!previous) throw new StateConflict("nothing_to_make_again");
+    if (previous.kind === "make" && makeCheck !== undefined && !makeCheck.ok) throw new StateConflict(makeCheck.line);
     const previousEntry = entries.find((entry) => entry.workId === previous.workId);
     if (!previousEntry || previousEntry.stageId !== previous.stageId || previousEntry.kind !== previous.kind
       || previousEntry.state !== previous.state || previousEntry.executor !== previous.executor) throw new StateValueIntegrityError("agent work index disagrees with its record");

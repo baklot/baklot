@@ -6,7 +6,12 @@ import type { StudioAddress } from "../controller-core.ts";
 import { STUDIO_GATE_ACTION_FORMAT, STUDIO_GATE_ACTION_KIND } from "../kind.ts";
 import { studioReviewMediaFor, studioViewingDigests } from "../review-media.ts";
 import { STUDIO_STAGE_MODULES } from "../stages/index.ts";
+import type { StudioStageModule } from "../stages/generic.ts";
 import type { StudioReads } from "../views.ts";
+import { studioTransitionsRole } from "../joins/applicability.ts";
+import { editorialTransitionsAccepted } from "./candidate-check.ts";
+import { cutModelOfVersion } from "./cut-model.ts";
+import { studioCutJoinFindings, studioCutJoinsOf, studioCutStarts } from "./cut-joins.ts";
 import { editorialRenderFor } from "./renders.ts";
 
 export type CutLockValidity = "pass" | "fail" | "held";
@@ -39,11 +44,31 @@ export async function cutLockReadiness(rt: StudioRuntime, address: StudioAddress
   readonly agent?: typeof readStageAgentState;
   readonly render?: typeof editorialRenderFor;
   readonly copy?: typeof studioReviewMediaFor;
+  readonly transitions?: typeof editorialTransitionsAccepted;
+  readonly model?: typeof cutModelOfVersion;
+  readonly source?: NonNullable<StudioStageModule["reviewSource"]>;
 } = {}): Promise<{ readonly ready: boolean; readonly why: string | null }> {
   const view = await (ports.production ?? readStudioProductionView)(rt.db, address, reads.release);
   const decision = view.state.artifacts.get("edit-decision");
   if (!decision) return { ready: false, why: cutLockLine({ version: null, waiting: null, mediaReady: false, validity: "held" }) };
   const version = decision.revision;
+  if (studioTransitionsRole(view.state) === "joins") {
+    if (!await (ports.transitions ?? editorialTransitionsAccepted)(rt, address, view.state)) return { ready: false, why: "transitions_not_accepted" };
+    if (!view.state.plan.ok) return { ready: false, why: "cut_not_following_joins" };
+    const model = await (ports.model ?? cutModelOfVersion)(rt.db, address, version);
+    if (model === null) return { ready: false, why: "cut_not_following_joins" };
+    const plan = view.state.plan.plan;
+    const segmentsOf = new Map<string, readonly string[]>();
+    for (const item of model.timeline.items) if (item.kind === "passage") {
+      const passage = plan.passages.find((entry) => entry.id === item.passageId);
+      if (passage === undefined) return { ready: false, why: "cut_not_following_joins" };
+      segmentsOf.set(item.passageId, passage.segments);
+    }
+    const joins = studioCutJoinsOf(view.state, segmentsOf);
+    const starts = studioCutStarts(model.timeline, plan, segmentsOf);
+    if (studioCutJoinFindings({ plan, timeline: model.timeline, soundEdit: model.soundEdit, joins, segmentsOf, starts }).length > 0)
+      return { ready: false, why: "cut_not_following_joins" };
+  }
   const [cut, sound, render, copy] = await Promise.all([
     (ports.agent ?? readStageAgentState)(rt.db, address, "cut"), (ports.agent ?? readStageAgentState)(rt.db, address, "sound-edit"),
     (ports.render ?? editorialRenderFor)(rt.db, address, "cut", version), (ports.copy ?? studioReviewMediaFor)(rt.db, address, "cut-review", version),
@@ -54,7 +79,7 @@ export async function cutLockReadiness(rt: StudioRuntime, address: StudioAddress
     && render!.inputs.some((input) => input.artifactId === "edit-decision" && input.revision === version && input.digest === decision.digest)
     && copy !== null && studioViewingDigests(copy).length > 0;
   if (mediaReady && copy) {
-    const source = await STUDIO_STAGE_MODULES["cut-review"].reviewSource?.(rt, address, version, "cut-review");
+    const source = await (ports.source ?? STUDIO_STAGE_MODULES["cut-review"].reviewSource)?.(rt, address, version, "cut-review");
     mediaReady = source !== null && source !== undefined && studioDigest(source) === copy.record.sourceDigest;
   }
   let validity: CutLockValidity = "held";

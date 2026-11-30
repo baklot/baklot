@@ -1,6 +1,5 @@
-import { creativeStationSchema, type CreativeStation, type StudioMedium } from "../../../../../core/src/studio/common.ts";
+import type { CreativeStation, StudioMedium } from "../../../../../core/src/studio/common.ts";
 import { STUDIO_AUDIO_STAGE_MODULES } from "../audio/stages/index.ts";
-import { registerStudioHostedPriceGate } from "../price-gate.ts";
 import type { StudioStageModule } from "./generic.ts";
 import { STUDIO_STAGE_MODULES } from "./index.ts";
 
@@ -52,5 +51,3 @@ export function studioStageModuleFor(id: CreativeStation, medium: StudioMedium):
 export function studioStageConfirmsHostedPrice(id: CreativeStation): boolean {
   return [STUDIO_STAGE_MODULES[id], STUDIO_AUDIO_STAGE_MODULES[id]].some((module) => module?.reviewSourceDeferred === true || module?.confirmsHostedPrice === true);
 }
-
-registerStudioHostedPriceGate((stageId) => creativeStationSchema.safeParse(stageId).success && studioStageConfirmsHostedPrice(stageId as CreativeStation));

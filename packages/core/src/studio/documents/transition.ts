@@ -11,7 +11,7 @@ import {
 import { validateWithZod, type StudioValidationResult } from "../validation.ts";
 
 /** The sha256 of contracts/studio/documents/transition.schema.json. The mirror agreement test checks this pin. */
-export const TRANSITION_SCHEMA_SHA256 = "2f5ad2e775efb165077a2faac2d6e54e6c897a51826a404cd49dc7b0b3b9f34b";
+export const TRANSITION_SCHEMA_SHA256 = "98ea59b658fed77ed3ccae6aae8a9e36b803ecfcc6da1199925964fc56ad1a9b";
 
 const transitionShape = z
   .object({
@@ -31,7 +31,7 @@ const transitionShape = z
 
 type TransitionShape = z.infer<typeof transitionShape>;
 
-function refineTransition(transition: TransitionShape, ctx: z.RefinementCtx, requirePrompt: boolean): void {
+function refineTransition(transition: TransitionShape, ctx: z.RefinementCtx, strictWrite: boolean): void {
   if (transition.id !== `${transition.from}~${transition.to}`) {
     ctx.addIssue({
       code: z.ZodIssueCode.custom,
@@ -42,25 +42,30 @@ function refineTransition(transition: TransitionShape, ctx: z.RefinementCtx, req
   if (transition.method === "match" && transition.correspondence === undefined) {
     ctx.addIssue({ code: z.ZodIssueCode.custom, path: ["correspondence"], message: "required for a match" });
   }
-  if (requirePrompt && transition.method === "generated_bridge" && transition.prompt === undefined) {
+  if (strictWrite && transition.method === "generated_bridge" && transition.prompt === undefined) {
     ctx.addIssue({ code: z.ZodIssueCode.custom, path: ["prompt"], message: "required for a generated bridge" });
   }
   if (transition.method !== "match" && transition.correspondence !== undefined) {
     ctx.addIssue({ code: z.ZodIssueCode.custom, path: ["correspondence"], message: "allowed only for a match" });
   }
+  if (strictWrite) {
+    const overlapped = transition.audioRelation === "j_cut" || transition.audioRelation === "l_cut";
+    if (overlapped !== (transition.audioOverlapFrames !== undefined)) {
+      ctx.addIssue({ code: z.ZodIssueCode.custom, path: ["audioOverlapFrames"], message: overlapped ? "required for a J-cut and an L-cut" : "allowed only for a J-cut and an L-cut" });
+    }
+  }
 }
 
 /**
  * A contract transition between two shots: a match or a generated bridge (phase 6, station 23).
- * Refinements in this document: the id is from and to joined by ~; a match carries correspondence; no other method does; a generated bridge
- * carries its prompt. What is written is held to all of them.
+ * A match carries correspondence; a generated bridge carries its prompt; and only a J-cut or L-cut carries its required overlap.
+ * What is written is held to all of them.
  */
 export const transitionSchema = transitionShape.superRefine((transition, ctx) => refineTransition(transition, ctx, true));
 
 /**
- * What was stored before a generated bridge had to carry its prompt still reads: the same document without that one refinement. A stored
- * bridge with no prompt reads as a bridge with no prompt (it is held, and a request for it is refused where the prompt is used), and the next
- * revision written for it is the strict kind.
+ * What was stored before the prompt and overlap rules still reads. A bridge without a prompt is held, and a missing overlap is
+ * repaired before acceptance; the next revision written for either is the strict kind.
  */
 export const transitionStoredSchema = transitionShape.superRefine((transition, ctx) => refineTransition(transition, ctx, false));
 

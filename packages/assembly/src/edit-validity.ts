@@ -261,7 +261,7 @@ export function checkEditValidity(input: EditValidityInput): EditValidityResult 
 
     shotInputs.push({
       id: item.shotId as ShotId,
-      targetFrames: shot.targetFrames,
+      targetFrames: item.kind === "take" ? item.outFrame - item.inFrame : item.durationInFrames,
       handleFrames: shot.handleFrames,
       digest: (item.kind === "take" ? item.take.digest : item.digest) as ArtifactDigest,
     });

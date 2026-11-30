@@ -27,7 +27,7 @@ import { assertStudioNoteStageAccess, assertStudioReviewFence, StudioReviewRefus
 import { isStudioMediaAnchor, type StudioAnchorTargets } from "./anchors.ts";
 import { studioReviewMediaFor, studioReviewMediaFrom, type StudioReviewMediaRead } from "./review-media.ts";
 import { prepareStudioGreenlight, recordStudioGreenlight } from "./greenlight.ts";
-import { assertStageCallReady, assertStageCallReviewMediaCurrent, assertStageNotesCanAccept, assertStageNotesCanSendBack, noteStates, openNoteBodies, pinStageNote, readStageCalls, readStageCallsHead, readStageNoteSends, readStageNotes, readStageNotesHead, readStagePinsFence, readStageSourceFence, recordImportedStageCall, recordStageCall, stageCallFence, StudioStageCallRefused, withdrawStageNote, type StudioNoteState, type StudioStageCallView, type StudioStageDecisionHandler } from "./stage-calls.ts";
+import { assertStageCallReady, assertStageCallReviewMediaCurrent, assertStageNotesCanAccept, assertStageNotesCanSendBack, assertTransitionsRevisionAllowed, noteStates, openNoteBodies, pinStageNote, readStageCalls, readStageCallsHead, readStageNoteSends, readStageNotes, readStageNotesHead, readStagePinsFence, readStageSourceFence, recordImportedStageCall, recordStageCall, stageCallFence, StudioStageCallRefused, withdrawStageNote, type StudioNoteState, type StudioStageCallView, type StudioStageDecisionHandler } from "./stage-calls.ts";
 import { effectiveStageDefinition, loadStudioStageRegistry } from "./stage-registry.ts";
 import { readStudioHomeView, readStudioProductionFrame, readStudioStageCallView, readStudioStageView, type StageId, type StudioHomeView, type StudioProductionFrameView, type StudioStageView, type StudioStageViewOptions } from "./stage-view.ts";
 import { studioStageModuleFor } from "./stages/modules.ts";
@@ -114,12 +114,16 @@ export async function studioStageCall(rt: StudioRuntime, address: StudioAddress,
   const editorial = isStudioEditorialStage(input.stageId);
   if (editorial && input.call === "accept" && view.startsDigest !== undefined && input.startsDigest !== view.startsDigest)
    throw new StudioStageCallRefused("price_unconfirmed", "Confirm the price shown before accepting.");
-  assertStageCallReady(view);
+  if (input.call === "accept" || input.stageId !== "bridges") assertStageCallReady(view);
   const ports = rt.agentReviewSource === undefined ? undefined : { reviewSource: rt.agentReviewSource };
   const ceiling = input.call === "accept" ? view.startsCeilings?.accept : view.startsCeilings?.sendBack;
   const candidate = { person: input.person, ...input.candidate, expectedEpoch,
    ...(editorial ? { ceilingMicros: typeof ceiling === "number" ? ceiling : null } : {}),
-   guard: async (reader: StudioReader) => { await assertStageCallReviewMediaCurrent(reader, address, view); if (editorial) await assertStudioPriceFence(reader, address, priceFence); },
+   guard: async (reader: StudioReader) => {
+    if (input.call === "accept" || input.stageId !== "bridges") await assertStageCallReviewMediaCurrent(reader, address, view);
+    if (input.stageId === "bridges" && input.call === "send_back") await assertTransitionsRevisionAllowed(reader, rt.db, address);
+    if (editorial) await assertStudioPriceFence(reader, address, priceFence);
+   },
    ...(ports === undefined ? {} : { ports }) };
   if (input.call === "send_back") {
    const sent = await sendBackStudioAgentCandidate(rt, address, candidate);

@@ -1,6 +1,7 @@
 import { describe, expect, test } from "bun:test";
+import { checkEditValidity } from "../../../assembly/src/edit-validity.ts";
 import { checkEditorialCandidate } from "../../src/hosted/studio/editorial/candidate-check.ts";
-import { editorialAgentContext } from "../../src/hosted/studio/editorial/cut-sheet.ts";
+import { canMakeEditorial, editorialAgentContext } from "../../src/hosted/studio/editorial/cut-sheet.ts";
 import { CUT_UNIT, studioDigest, studioPassageResolve, type StudioBindingState } from "../../src/hosted/studio/contract.ts";
 import { studioArtifactCurrency, studioArtifactInputDigest, studioDecisionBinding, studioGateBinding } from "../../src/hosted/studio/graph.ts";
 import { STUDIO_STARTER } from "../../src/hosted/studio/starter.ts";
@@ -48,14 +49,119 @@ function world(content: unknown = fade, revision = 1) {
   return { intent, state, reads, artifact };
 }
 const work = { stageId: "cut", kind: "make", noteIds: [], notesStageId: null } as never;
-const candidate = (picture: unknown) => ({ work, base: [], documents: [
-  { artifactId: "timeline", content: picture }, { artifactId: "sound-edit", content: sound },
+const candidate = (picture: unknown, audio: unknown = sound) => ({ work, base: [], documents: [
+  { artifactId: "timeline", content: picture }, { artifactId: "sound-edit", content: audio },
 ], answers: [] }) as never;
 function ports(w: { state: unknown; artifact: unknown }) {
-  return { production: async () => ({ state: w.state }), media: () => media, facts: async () => facts, artifact: w.artifact, notes: async () => [] } as never;
+  return { production: async () => ({ state: w.state }), media: () => media, facts: async () => facts, artifact: w.artifact, notes: async () => [], transitions: async () => true } as never;
 }
 
 describe("accepted editorial joins", () => {
+  test("a J-cut needs the actual incoming line six frames before the picture", async () => {
+    const intent = { schemaVersion: 1, id: fade.id, from: fade.from, to: fade.to, intent: "Carry the voice.",
+      method: "cut", frames: 0, audioRelation: "j_cut", audioOverlapFrames: 6 };
+    const w = world(intent);
+    const picture = structuredClone(timeline);
+    picture.transitions[0] = { from: fade.from, to: fade.to, method: "cut", frames: 0, audioRelation: "j_cut" };
+    const honest = structuredClone(sound);
+    honest.placements.L2!.anchor.offsetFrames = -6;
+    expect(await checkEditorialCandidate(runtime, address, candidate(picture, honest), ports(w))).toEqual([]);
+    const validity = { plan: { fps: 30, shots: plan.shots.map((shot) => ({ id: shot.id, targetFrames: 60, handleFrames: 0 })) },
+      timeline: picture, soundEdit: honest, accepted: takes, armed: true };
+    expect(checkEditValidity(validity).status).toBe("pass");
+    const overlapping = structuredClone(honest);
+    overlapping.placements.L1 = { ...honest.placements.L2!, artifact: { ...honest.placements.L2!.artifact, artifactId: "voice-take/L1/1" },
+      anchor: { shotId: "SH001", offsetFrames: 50 }, durationInFrames: 10 };
+    const conflict = checkEditValidity({ ...validity, soundEdit: overlapping });
+    expect(conflict.status).toBe("fail");
+    if (conflict.status === "fail") expect(conflict.failures).toContainEqual(expect.objectContaining({ kind: "talk_over" }));
+    const labelOnly = await checkEditorialCandidate(runtime, address, candidate(picture), ports(w));
+    expect(labelOnly).toContain("line_off_shot");
+    expect(labelOnly).toContain("join_sound:SH001~SH002:j_cut_missing");
+    const missing = structuredClone(honest);
+    delete missing.placements.L2;
+    expect(await checkEditorialCandidate(runtime, address, candidate(picture, missing), ports(w))).toContain("join_sound_unplaced:SH001~SH002");
+    const unaccepted = { production: async () => ({ state: w.state }), media: () => media, facts: async () => facts,
+      artifact: w.artifact, notes: async () => [], transitions: async () => false } as never;
+    expect(await checkEditorialCandidate(runtime, address, candidate(picture, honest), unaccepted)).toContain("transitions_not_accepted");
+    const legacy = world({ schemaVersion: 1, id: intent.id, from: intent.from, to: intent.to, intent: "Carry the voice.",
+      method: "cut", frames: 0, audioRelation: "j_cut" });
+    const inputs = (state: unknown) => ({ inputs: async () => ({ state, media, facts, timing: { ok: true, shots: [], lines: [], frames: 180 } }) }) as never;
+    expect(await canMakeEditorial(runtime, address, inputs(legacy.state))).toMatchObject({ ok: false, line: expect.stringContaining("join_needs_repair:SH001~SH002") });
+    expect(await checkEditorialCandidate(runtime, address, candidate(picture), ports(legacy))).toContain("join_needs_repair:SH001~SH002");
+    expect(await canMakeEditorial(runtime, address, inputs(w.state))).toEqual({ ok: true });
+    const sheet = await editorialAgentContext(runtime, address, work, {
+      inputs: async () => ({ state: w.state, media, facts, timing: { ok: true, shots: [], lines: [], frames: 180 } }),
+      bases: async () => [], artifact: w.artifact, recordTiming: async () => {},
+    } as never);
+    if (!sheet?.value || typeof sheet.value !== "object" || Array.isArray(sheet.value)) throw new Error("expected cut sheet");
+    expect(sheet.value.joins).toEqual([expect.objectContaining({ cut: expect.objectContaining({ audioRelation: "j_cut", overlapFrames: 6,
+      picture: { method: "cut", frames: 0 } }), expectedAnchors: [{ lineId: "L2", shotId: "SH002", offsetFrames: -6 }] })]);
+    const straight = world({ schemaVersion: 1, id: intent.id, from: intent.from, to: intent.to, intent: "Cut.",
+      method: "cut", frames: 0, audioRelation: "none" });
+    expect(await checkEditorialCandidate(runtime, address, candidate(timeline), ports(straight))).toEqual([]);
+  });
+
+  test("an extended outgoing trim does not create talk-over in an honest J-cut", async () => {
+    const intent = { schemaVersion: 1, id: fade.id, from: fade.from, to: fade.to, intent: "Carry the voice.",
+      method: "cut", frames: 0, audioRelation: "j_cut", audioOverlapFrames: 6 };
+    const w = world(intent);
+    const picture = structuredClone(timeline);
+    if (picture.items[0]?.kind !== "take") throw new Error("take fixture");
+    picture.items[0].outFrame = 70;
+    picture.transitions[0] = { from: fade.from, to: fade.to, method: "cut", frames: 0, audioRelation: "j_cut" };
+    const audio = structuredClone(sound);
+    audio.placements.L2!.anchor.offsetFrames = -6;
+    audio.placements.L1 = { ...audio.placements.L2!, artifact: { artifactId: "voice-take/L1/1", revision: 1, digest: studioDigest("L1") },
+      anchor: { shotId: "SH001", offsetFrames: 50 }, durationInFrames: 10 };
+    const longerFacts = new Map<string, { frames: number; rate: number; durationSeconds: number }>(facts);
+    longerFacts.set(picture.items[0].take.digest, { frames: 70, rate: 30, durationSeconds: 3 });
+    longerFacts.set(audio.placements.L1.artifact.digest, { frames: 10, rate: 30, durationSeconds: 1 });
+    const moreVoice = new Map([...voice, ["L1", audio.placements.L1.artifact]]);
+    const extendedPlan = { ...plan, narration: [
+      { id: "L1", text: "Outgoing", placement: { shotId: "SH001", offsetFrames: 50 } }, ...plan.narration,
+    ] };
+    const extended = { ...w.state, plan: { ok: true, plan: extendedPlan } };
+    const candidatePorts = { production: async () => ({ state: extended }), media: () => ({ ...media, voice: moreVoice }),
+      facts: async () => longerFacts, artifact: w.artifact, notes: async () => [], transitions: async () => true } as never;
+    expect(await checkEditorialCandidate(runtime, address, candidate(picture, audio), candidatePorts)).toEqual([]);
+    const validity = checkEditValidity({ plan: { fps: 30, shots: plan.shots.map((shot) => ({ id: shot.id, targetFrames: 60, handleFrames: 0 })) },
+      timeline: picture, soundEdit: audio, accepted: takes, armed: true });
+    expect(validity).toMatchObject({ status: "pass" });
+  });
+
+  test("a legacy match with frames is a zero-frame cut, while a bridge holds", async () => {
+    const w = world();
+    const contract = (method: "match" | "generated_bridge") => {
+      const document = { schemaVersion: 1, id: fade.id, from: fade.from, to: fade.to, intent: "Join.", method,
+        frames: 6, audioRelation: "none", ...(method === "match" ? { correspondence: "graphic" } : { prompt: "Join." }) };
+      const id = `transition/${fade.id}`, ref = { artifactId: id, revision: 1, digest: studioDigest(document) };
+      const artifacts = new Map([...w.state.artifacts, [id, { ...ref, type: "transition", content: document, inputDigest: null }]]);
+      if (method === "generated_bridge") artifacts.delete(w.intent.artifactId);
+      return { state: { ...w.state, plan: { ok: true, plan: { ...plan, transitions: [document] } },
+        artifacts },
+        artifact: async (_db: unknown, input: { artifactId: string; revision?: number }) => input.artifactId === id ? { revision: ref, content: document } : null };
+    };
+    const match = contract("match");
+    expect(await checkEditorialCandidate(runtime, address, candidate(timeline), ports(match))).toEqual([]);
+    const wrong = structuredClone(timeline);
+    wrong.transitions[0] = { ...wrong.transitions[0]!, method: "dissolve", frames: 6 };
+    expect(await checkEditorialCandidate(runtime, address, candidate(wrong), ports(match))).toContain("join_differs:SH001~SH002");
+    expect(await checkEditorialCandidate(runtime, address, candidate(timeline), ports(contract("generated_bridge")))).toContain("join_held:SH001~SH002");
+    const bridge = contract("generated_bridge");
+    const inputs = (state: unknown) => ({ inputs: async () => ({ state, media, facts, timing: { ok: true, shots: [], lines: [], frames: 180 } }) }) as never;
+    expect(await canMakeEditorial(runtime, address, inputs(bridge.state))).toEqual({ ok: false,
+      line: "SH001 to SH002: the generated bridge is held. On Transitions, write a note asking for a cut or dissolve and Send back. (join_held:SH001~SH002)", links: [] });
+    const unplaced = { schemaVersion: 1, id: fade.id, from: fade.from, to: fade.to, intent: "Join.", method: "generated_bridge",
+      frames: 6, audioRelation: "l_cut", audioOverlapFrames: 6, prompt: "Join." };
+    const ref = { artifactId: `transition/${fade.id}`, revision: 1, digest: studioDigest(unplaced) };
+    const unplacedBridge = { ...bridge.state, plan: { ok: true, plan: { ...plan, transitions: [unplaced] } },
+      artifacts: new Map([...bridge.state.artifacts, [ref.artifactId, { ...ref, type: "transition", content: unplaced, inputDigest: null }]]) };
+    expect(await canMakeEditorial(runtime, address, inputs(unplacedBridge))).toEqual({ ok: false,
+      line: "SH001 to SH002: the generated bridge is held. On Transitions, write a note asking for a cut or dissolve and Send back. (join_held:SH001~SH002)", links: [] });
+    expect(await canMakeEditorial(runtime, address, inputs(match.state))).toEqual({ ok: true });
+  });
+
   test("the cut sheet supplies the exact accepted transition revision and digest", async () => {
     const w = world();
     const result = await editorialAgentContext(runtime, address, work, {
@@ -64,7 +170,10 @@ describe("accepted editorial joins", () => {
     } as never);
     expect(result?.kind).toBe("cut-sheet");
     if (!result?.value || typeof result.value !== "object" || Array.isArray(result.value)) throw new Error("expected cut sheet");
-    expect(result.value.joins).toEqual([{ ref: { artifactId: w.intent.artifactId, revision: 1, digest: w.intent.digest }, document: fade }]);
+    expect(result.value.joins).toEqual([{ ref: { artifactId: w.intent.artifactId, revision: 1, digest: w.intent.digest }, document: fade,
+      cut: { id: fade.id, from: fade.from, to: fade.to, state: "ready", picture: { method: "effect", effect: "fade_black", frames: 6 },
+        effectParameters: {}, audioRelation: "none", overlapFrames: null },
+      expectedAnchors: [{ lineId: "L2", shotId: "SH002", offsetFrames: 0 }] }]);
     expect(result.value.rules).toEqual({ lineOnShot: true, answers: "Answer only a note whose pin you changed.",
       joins: "Keep the listed joins. Revise Transitions before changing one. A match is a cut; a generated bridge is held." });
     expect(w.reads).toContainEqual(expect.objectContaining({ artifactId: w.intent.artifactId, revision: 1 }));
@@ -86,8 +195,7 @@ describe("accepted editorial joins", () => {
   test("the candidate must keep every accepted join until the intent is revised", async () => {
     const w = world();
     const refusal = await checkEditorialCandidate(runtime, address, candidate(timeline), ports(w));
-    expect(refusal.join(" ")).toContain("SH001 to SH002");
-    expect(refusal.join(" ")).toContain("Transitions");
+    expect(refusal).toContain("join_differs:SH001~SH002");
     const matching = structuredClone(timeline);
     matching.transitions[0] = { from: fade.from, to: fade.to, method: fade.method, frames: fade.frames,
       audioRelation: fade.audioRelation, effect: structuredClone(fade.effect) };
@@ -99,13 +207,13 @@ describe("accepted editorial joins", () => {
     ]) {
       const wrong = structuredClone(matching);
       wrong.transitions[0] = changed as typeof wrong.transitions[number];
-      expect((await checkEditorialCandidate(runtime, address, candidate(wrong), ports(w))).join(" ")).toContain("SH001 to SH002");
+      expect(await checkEditorialCandidate(runtime, address, candidate(wrong), ports(w))).toContain("join_differs:SH001~SH002");
     }
     const reordered = structuredClone(timeline);
     reordered.items = [reordered.items[1]!, reordered.items[0]!, reordered.items[2]!];
     reordered.transitions = [{ from: "SH002", to: "SH001", method: "cut", frames: 0, audioRelation: "none" },
       { from: "SH001", to: "SH003", method: "cut", frames: 0, audioRelation: "none" }];
-    expect((await checkEditorialCandidate(runtime, address, candidate(reordered), ports(w))).join(" ")).toContain("SH001 to SH002");
+    expect(await checkEditorialCandidate(runtime, address, candidate(reordered), ports(w))).toContain("join_missing:SH001~SH002");
     const revised = { schemaVersion: 1, id: fade.id, from: fade.from, to: fade.to, intent: "Cut directly.", method: "cut", frames: 0, audioRelation: "none" };
     expect(await checkEditorialCandidate(runtime, address, candidate(timeline), ports(world(revised, 2)))).toEqual([]);
   });
@@ -121,20 +229,21 @@ describe("accepted editorial joins", () => {
     const picture = { ...timeline, items: [timeline.items[0]!, { kind: "passage", passageId: "P1", digest: resolved.digest, durationInFrames: 120 }],
       transitions: [{ from: "SH001", to: "P1", method: "cut", frames: 0, audioRelation: "none" }] };
     const passagePorts = { production: async () => ({ state, evaluation: { graph: { stations: [{ units: [{ id: "passage/P1", status: "passed", gates: [] }] }] } } }),
-      media: () => media, facts: async () => facts, artifact: w.artifact, notes: async () => [] } as never;
-    expect((await checkEditorialCandidate(runtime, address, candidate(picture), passagePorts)).join(" ")).toContain("SH001 to SH002");
+      media: () => media, facts: async () => facts, artifact: w.artifact, notes: async () => [], transitions: async () => true } as never;
+    expect(await checkEditorialCandidate(runtime, address, candidate(picture), passagePorts)).toContain("join_differs:SH001~SH002");
     picture.transitions[0] = { from: "SH001", to: "P1", method: "effect", frames: 6, audioRelation: "none", effect: fade.effect } as typeof picture.transitions[number];
     expect(await checkEditorialCandidate(runtime, address, candidate(picture), passagePorts)).toEqual([]);
   });
 
-  test("contract joins replace working intents and a held bridge cannot become a cut", async () => {
+  test("a match replaces a working intent and an unreplaced bridge cannot become a cut", async () => {
     const w = world();
     const match = { schemaVersion: 1, id: fade.id, from: fade.from, to: fade.to, intent: "Match their shapes.",
       method: "match", frames: 0, correspondence: "graphic", audioRelation: "none" };
-    const contractWorld = (document: object) => {
+    const contractWorld = (document: object, includeIntent = true) => {
       const ref = { artifactId: `transition/${fade.id}`, revision: 3, digest: studioDigest(document) };
       const state = { ...w.state, plan: { ok: true, plan: { ...plan, transitions: [document] } },
         artifacts: new Map([...w.state.artifacts, [ref.artifactId, { ...ref, type: "transition", content: document, inputDigest: null }]]) };
+      if (!includeIntent) state.artifacts.delete(w.intent.artifactId);
       const artifact = async (db: unknown, input: { artifactId: string; revision?: number }) => input.artifactId === ref.artifactId && input.revision === ref.revision
         ? { revision: ref, content: document } : w.artifact(db, input);
       return { state, artifact, ref };
@@ -145,25 +254,32 @@ describe("accepted editorial joins", () => {
       bases: async () => [], artifact: current.artifact, recordTiming: async () => {},
     } as never);
     if (!sheet?.value || typeof sheet.value !== "object" || Array.isArray(sheet.value)) throw new Error("expected cut sheet");
-    expect(sheet.value.joins).toEqual([{ ref: current.ref, document: match }]);
+    expect(sheet.value.joins).toEqual([expect.objectContaining({ ref: current.ref, document: match,
+      cut: expect.objectContaining({ state: "ready", picture: { method: "cut", frames: 0 } }) })]);
     expect(await checkEditorialCandidate(runtime, address, candidate(timeline), ports(current))).toEqual([]);
+    for (const relation of ["j_cut", "l_cut"]) {
+      const legacy = contractWorld({ ...match, frames: 6, audioRelation: relation });
+      const inputs = { inputs: async () => ({ state: legacy.state, media, facts, timing: { ok: true, shots: [], lines: [], frames: 180 } }) } as never;
+      expect(await canMakeEditorial(runtime, address, inputs)).toEqual({ ok: true });
+      expect(await checkEditorialCandidate(runtime, address, candidate(timeline), ports(legacy))).toEqual([]);
+    }
     const wrong = structuredClone(timeline);
     wrong.transitions[0] = { from: fade.from, to: fade.to, method: "dissolve", frames: 6, audioRelation: "none" };
-    expect((await checkEditorialCandidate(runtime, address, candidate(wrong), ports(current))).join(" ")).toContain("SH001 to SH002");
+    expect(await checkEditorialCandidate(runtime, address, candidate(wrong), ports(current))).toContain("join_differs:SH001~SH002");
     const bridge = contractWorld({ schemaVersion: 1, id: fade.id, from: fade.from, to: fade.to, intent: "Join the shots.",
-      method: "generated_bridge", frames: 12, audioRelation: "none", prompt: "Join the shots." });
+      method: "generated_bridge", frames: 12, audioRelation: "none", prompt: "Join the shots." }, false);
     const heldSheet = await editorialAgentContext(runtime, address, work, {
       inputs: async () => ({ state: bridge.state, media, facts, timing: { ok: true, shots: [], lines: [], frames: 180 } }),
       bases: async () => [], artifact: bridge.artifact, recordTiming: async () => {},
     } as never);
     if (!heldSheet?.value || typeof heldSheet.value !== "object" || Array.isArray(heldSheet.value)) throw new Error("expected cut sheet");
-    expect(heldSheet.value.joins).toEqual([{ ref: bridge.ref, document: {
+    expect(heldSheet.value.joins).toEqual([expect.objectContaining({ ref: bridge.ref, document: {
       schemaVersion: 1, id: fade.id, from: fade.from, to: fade.to, method: "generated_bridge", frames: 12, audioRelation: "none", status: "held",
-    } }]);
-    expect((await checkEditorialCandidate(runtime, address, candidate(timeline), ports(bridge))).join(" ")).toContain("SH001 to SH002");
+    }, cut: expect.objectContaining({ state: "held", picture: null }) })]);
+    expect(await checkEditorialCandidate(runtime, address, candidate(timeline), ports(bridge))).toContain("join_held:SH001~SH002");
   });
 
-  test("the cut gate and timeline become stale when Transitions changes", () => {
+  test("the timeline becomes stale when Transitions changes, without moving the cut lock binding", () => {
     expect(loadStudioStageRegistry().byId.cut.inputs).toContain("bridges");
     const w = world();
     const policy = { gates: [{ station: "produce", unitKind: "cut", gate: "cut_lock", rubricDigest: studioDigest("rubric"), configDigest: studioDigest("config") }] };
@@ -183,8 +299,8 @@ describe("accepted editorial joins", () => {
     if (!second.ok) throw new Error(second.reasons.join("; "));
     const updatedDecision = studioDecisionBinding(after, "cut", { kind: "production" });
     if (!updatedDecision.ok) throw new Error(updatedDecision.reasons.join("; "));
-    expect(updatedDecision.binding.inputDigest).not.toBe(decision.binding.inputDigest);
-    expect(second.binding.inputDigest).not.toBe(first.binding.inputDigest);
+    expect(updatedDecision.binding.inputDigest).toBe(decision.binding.inputDigest);
+    expect(second.binding.inputDigest).toBe(first.binding.inputDigest);
     expect(studioArtifactCurrency(after, "timeline").current).toBe(false);
   });
 });

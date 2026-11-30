@@ -91,12 +91,7 @@ const VALIDATORS: Readonly<Partial<Record<ArtifactType, StudioDocumentValidator>
   "direction-book": registered(validateDirectionBook),
   ident: registered(validateIdent),
   product: registered(validateProduct),
-  transition: registered((value) => {
-    if (value !== null && typeof value === "object" && !Array.isArray(value) && Object.hasOwn(value, "audioOverlapFrames")) {
-      return { valid: false, failures: [{ field: "value", reason: "Unrecognized key(s) in object: 'audioOverlapFrames'" }] };
-    }
-    return validateTransition(value);
-  }),
+  transition: registered(validateTransition),
   passage: registered(validatePassage),
   "picture-treatment": registered(validatePictureTreatment),
   "recording-plan": registered(validateRecordingPlan),
@@ -112,11 +107,6 @@ const VALIDATORS: Readonly<Partial<Record<ArtifactType, StudioDocumentValidator>
   "master-spec": registered(validateMasterSpec),
   mix: registered(validateMix),
   "production-plan": registered((value) => {
-    if (value !== null && typeof value === "object" && "transitions" in value && Array.isArray(value.transitions)
-      && value.transitions.some((item) => item !== null && typeof item === "object" && !Array.isArray(item)
-        && Object.hasOwn(item, "audioOverlapFrames"))) {
-      return { valid: false, failures: [{ field: "value", reason: "Unrecognized key(s) in object: 'audioOverlapFrames'" }] };
-    }
     return value !== null && typeof value === "object" && "medium" in value && value.medium === "audio"
       ? validateProductionPlan(value)
       : validateProductionPlanV3(value);
@@ -134,12 +124,7 @@ export function studioDocumentValidator(type: ArtifactType): StudioDocumentValid
  * with the rules it was written under; every other type is read with the validator that guards writes.
  */
 const STORED_VALIDATORS: Readonly<Partial<Record<ArtifactType, StudioDocumentValidator>>> = {
-  transition: registered((value) => {
-    if (value !== null && typeof value === "object" && !Array.isArray(value) && Object.hasOwn(value, "audioOverlapFrames")) {
-      return { valid: false, failures: [{ field: "value", reason: "Unrecognized key(s) in object: 'audioOverlapFrames'" }] };
-    }
-    return validateStoredTransition(value);
-  }),
+  transition: registered(validateStoredTransition),
   "transition-intent": registered(validateStoredTransitionIntent),
 };
 

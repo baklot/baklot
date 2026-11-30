@@ -10,7 +10,10 @@ import { passageUnit, studioDigest, studioPassageResolve, type StudioBindingStat
 import { readStudioProductionView, unitViewOf } from "../controller.ts";
 import type { StudioAddress } from "../controller-core.ts";
 import { studioJoinsOf } from "../joins/joins.ts";
-import { readStageNotes } from "../stage-calls.ts";
+import { readStageBinding, readStageCalls, readStageCallsHead, readStageNotes, stageCallState } from "../stage-calls.ts";
+import { loadStudioStageRegistry } from "../stage-registry.ts";
+import { studioTransitionsRole } from "../joins/applicability.ts";
+import { studioCutJoinFindings, studioCutJoinsOf, studioCutStarts } from "./cut-joins.ts";
 import type { StudioStageModule } from "../stages/generic.ts";
 import { readMediaFacts } from "./facts.ts";
 import { cutModelOf, cutReviewTracks, cutVoiceSpeakers, type StudioCutItem, type StudioCutModel } from "./cut-model.ts";
@@ -123,6 +126,30 @@ export async function editorialJoinIntents(rt: StudioRuntime, address: StudioAdd
   }));
 }
 
+/** A current person call must bind the same join and passage revisions as this production view. */
+export async function editorialTransitionsAccepted(rt: StudioRuntime, address: StudioAddress, state: StudioBindingState): Promise<boolean> {
+  const { binding } = await readStageBinding(rt.db, address, loadStudioStageRegistry().byId.bridges, rt.release ?? undefined);
+  const head = await readStageCallsHead(rt.db, address, "bridges");
+  if (head === null) return false;
+  const call = stageCallState(await readStageCalls(rt.db, address, "bridges", head), binding.digest);
+  if (call?.call !== "accept" || call.actor.kind !== "person") return false;
+  const relevant = (id: string) => id.startsWith("transition/") || id.startsWith("transition-intent/") || id.startsWith("passage/");
+  const bound = binding.artifacts.filter((ref) => relevant(ref.artifactId));
+  const current = [...state.artifacts.values()].filter((snapshot) => relevant(snapshot.artifactId));
+  if (bound.length !== current.length || current.some((snapshot) => !bound.some((ref) =>
+    ref.artifactId === snapshot.artifactId && ref.revision === snapshot.revision && ref.digest === snapshot.digest))) return false;
+  if (!state.plan.ok) return false;
+  for (const join of studioJoinsOf(state.plan.plan, state.artifacts).joins) {
+    const id = `${join.kind === "intent" ? "transition-intent" : "transition"}/${join.from}~${join.to}`;
+    const snapshot = state.artifacts.get(id);
+    if (snapshot === undefined || snapshot.digest !== studioDigest(join.document)) return false;
+  }
+  const plan = state.artifacts.get("production-plan");
+  const currentPlan = await readStudioArtifact(rt.db, { ...address, artifactId: "production-plan" });
+  if (!plan || !currentPlan || currentPlan.revision.revision !== plan.revision || currentPlan.revision.digest !== plan.digest) return false;
+  return studioDigest(await readStageCallsHead(rt.db, address, "bridges")) === studioDigest(head);
+}
+
 type CandidateInput = Parameters<NonNullable<StudioStageModule["checkCandidate"]>>[2];
 const sameRef = (a: { artifactId: string; revision: number; digest: string }, b: { artifactId: string; revision: number; digest: string } | undefined): boolean =>
   b !== undefined && a.artifactId === b.artifactId && a.revision === b.revision && a.digest === b.digest;
@@ -133,6 +160,7 @@ export async function checkEditorialCandidate(rt: StudioRuntime, address: Studio
   readonly facts?: typeof readMediaFacts;
   readonly artifact?: typeof readStudioArtifact;
   readonly notes?: typeof readStageNotes;
+  readonly transitions?: typeof editorialTransitionsAccepted;
 } = {}): Promise<readonly string[]> {
   const codes = new Set<string>();
   if (input.work.stageId === "cut" && !input.documents.some((item) => item.artifactId === "timeline")) codes.add("shot_missing");
@@ -141,6 +169,9 @@ export async function checkEditorialCandidate(rt: StudioRuntime, address: Studio
   const { state } = view;
   if (!state.plan.ok) return ["shot_missing"];
   const plan = state.plan.plan;
+  const joinsAccepted = studioTransitionsRole(state) !== "joins" || await (ports.transitions ?? editorialTransitionsAccepted)(rt, address, state);
+  if (!joinsAccepted) codes.add("transitions_not_accepted");
+  else await editorialJoinIntents(rt, address, state, ports.artifact);
   const media = (ports.media ?? acceptedEditorialMedia)(state);
   const document = (id: string) => input.documents.find((item) => item.artifactId === id)?.content;
   const baseContent = (id: string) => input.base.find((item) => item.artifactId === id)?.content;
@@ -170,16 +201,6 @@ export async function checkEditorialCandidate(rt: StudioRuntime, address: Studio
   const expected = plan.shots.map((shot) => shot.id);
   if (shotIds.length !== expected.length || new Set(shotIds).size !== expected.length || expected.some((id) => !shotIds.includes(id))
     || (input.work.kind !== "revise" && !equal(shotIds, expected))) codes.add("shot_missing");
-  const boundaries = t.items.map((item) => item.kind === "passage" ? segmentsOf.get(item.passageId) ?? [] : [item.shotId]);
-  for (const { document } of await editorialJoinIntents(rt, address, state, ports.artifact)) {
-    const index = t.transitions.findIndex((_join, i) => boundaries[i]?.at(-1) === document.from && boundaries[i + 1]?.[0] === document.to);
-    const actual = t.transitions[index];
-    if (actual === undefined || !equal(
-      { method: actual.method, frames: actual.frames, audioRelation: actual.audioRelation, effect: actual.effect ?? null },
-      { method: document.method === "match" ? "cut" : document.method, frames: document.frames, audioRelation: document.audioRelation,
-        effect: "effect" in document ? document.effect ?? null : null },
-    )) codes.add(`Join ${document.from} to ${document.to} differs from the accepted Transitions intent. Revise Transitions first.`);
-  }
   const digests = [...t.items.map((item) => item.kind === "take" ? item.take.digest : item.digest), ...Object.values(s.placements).map((item) => item.artifact.digest)];
   const facts = await (ports.facts ?? readMediaFacts)(rt.db, address, digests);
   for (const item of t.items) {
@@ -201,19 +222,7 @@ export async function checkEditorialCandidate(rt: StudioRuntime, address: Studio
   });
   const scriptDoc = state.artifacts.get("script");
   const script = scriptDoc?.content == null ? null : validateScript(scriptDoc.content);
-  const starts = new Map<string, number>();
-  let position = 0;
-  t.items.forEach((item, i) => {
-    const id = item.kind === "passage" ? item.passageId : item.shotId;
-    starts.set(id, position);
-    // The segments of a resolved passage start where their targets say, one after another, with no join between them.
-    let inside = position;
-    for (const segment of item.kind === "passage" ? segmentsOf.get(item.passageId) ?? [] : []) {
-      starts.set(segment, inside);
-      inside += plan.shots.find((shot) => shot.id === segment)?.targetFrames ?? 0;
-    }
-    position += (item.kind === "take" ? item.outFrame - item.inFrame : item.durationInFrames) - (t.transitions[i] === undefined ? 0 : studioTransitionOverlap(t.transitions[i]!));
-  });
+  const starts = studioCutStarts(t, plan, segmentsOf);
   const speakers = cutVoiceSpeakers(plan);
   const speech: SpeechSpan[] = [];
   for (const [id, placement] of Object.entries(s.placements)) {
@@ -232,11 +241,8 @@ export async function checkEditorialCandidate(rt: StudioRuntime, address: Studio
     }
   }
   if (findSpeechConflicts(speech).length > 0) codes.add("talk_over");
-  for (const cue of plan.narration) {
-    const voice = media.voice.get(cue.id);
-    const matching = Object.values(s.placements).filter((entry) => entry.kind === "voice" && sameRef(entry.artifact, voice));
-    if (matching.length !== 1 || matching[0]!.anchor.shotId !== cue.placement.shotId || matching[0]!.anchor.offsetFrames !== cue.placement.offsetFrames) codes.add("line_off_shot");
-  }
+  const joins = joinsAccepted ? studioCutJoinsOf(state, segmentsOf) : [];
+  for (const code of studioCutJoinFindings({ plan, timeline: t, soundEdit: s, joins, segmentsOf, starts })) codes.add(code);
   if (input.answers.some((answer) => !input.work.noteIds.includes(answer.noteId))) codes.add("unknown_note");
   if (input.work.kind === "revise") {
     const oldTimeline = validateTimeline(baseContent("timeline") ?? currentTimeline?.content);

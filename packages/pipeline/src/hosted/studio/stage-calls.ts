@@ -20,7 +20,8 @@ import { studioDigest, type StudioArtifactSnapshot, type StudioAssertionVerifier
 import { iso, nowOf, readStudioHead, type StudioAddress, type StudioReader } from "./controller-core.ts";
 import { readStudioProductionView, type StudioProductionView } from "./controller.ts";
 import { studioEvidenceNodes } from "./graph.ts";
-import { studioJoinReviewMarkers } from "./joins/gate-actions.ts";
+import { studioJoinReelMarker, studioJoinReviewMarkers } from "./joins/gate-actions.ts";
+import { studioTransitionsRole } from "./joins/applicability.ts";
 import { prepareStudioStudyRequest, studioStudyForCall } from "./study-request.ts";
 import { STUDIO_INSTRUMENTS, studioCheckOnStage, studioInstrumentOnStage } from "./instruments/index.ts";
 import { isImportedState } from "./imported-kind.ts";
@@ -34,6 +35,7 @@ import { assertStudioWorkActive, StudioWorkStopped } from "./resume-hold.ts";
 import { studioReviewMediaFrom, studioViewingDigests } from "./review-media.ts";
 import { HUMAN_CURRENCY_KEYS, loadStudioReviewState, readStudioReviewChallenge, studioReviewSequence, type PreparedStudioDecision, type StudioDecisionWritePreparation } from "./review.ts";
 import { studioLayerArtifactIndexPath } from "./scope-store.ts";
+import { readCurrentStudioSharedFreeze } from "./shared-freeze.ts";
 import { effectiveStageDefinition, loadStudioStageRegistry, studioEvidenceStation, type StudioStageScope } from "./stage-registry.ts";
 import type { StudioEscalationChoice, StudioLineLink } from "./stage-view.ts";
 import type { StudioReads } from "./views.ts";
@@ -57,11 +59,19 @@ export interface StudioStageDecisionHandler {
  record(rt: StudioRuntime, address: StudioAddress, input: { person: StudioPerson; challengeId: string; response: Json }, options: { verifier: StudioAssertionVerifier; prepareWrites?: StudioDecisionWritePreparation }): Promise<{ readonly decisionIds: readonly string[] }>;
 }
 
-export type StudioStageCallRefusalCode = "not_found" | "view_changed" | "notes_open" | "note_required" | "not_waiting" | "not_ready" | "passkey_required" | "invalid_body" | "not_author" | "not_open" | "not_a_decision" | "not_eligible" | "challenge_expired" | "choice_unavailable" | "model_not_eligible" | "price_changed" | "price_unconfirmed";
+export type StudioStageCallRefusalCode = "not_found" | "view_changed" | "notes_open" | "note_required" | "not_waiting" | "not_ready" | "passkey_required" | "invalid_body" | "not_author" | "not_open" | "not_a_decision" | "not_eligible" | "challenge_expired" | "choice_unavailable" | "model_not_eligible" | "price_changed" | "price_unconfirmed" | `join_needs_repair:${string}`;
 export class StudioStageCallRefused extends Error {
  constructor(readonly code: StudioStageCallRefusalCode, message: string, readonly line?: string) { super(message); this.name = "StudioStageCallRefused"; }
 }
 function refuse(code: StudioStageCallRefusalCode, message: string): never { throw new StudioStageCallRefused(code, message); }
+/** Read the release freeze inside the caller's existing transaction. */
+export async function assertTransitionsRevisionAllowed(reader: StudioReader, db: StateDatabase, address: StudioAddress): Promise<void> {
+ const transactionDb: StateDatabase = {
+  get: reader.get.bind(reader), listActions: db.listActions.bind(db),
+  transaction: async (body) => body(reader as StateTransaction),
+ };
+ if (await readCurrentStudioSharedFreeze(transactionDb, address) !== null) refuse("not_eligible", "A released production keeps its existing Transitions.");
+}
 
 function settledValue<T>(result: PromiseSettledResult<T>): T {
  if (result.status === "rejected") throw result.reason;
@@ -138,6 +148,7 @@ export interface StudioStageCallView {
  /** The decision handler's own digest as this view was read, when the stage has one. The view digest covers it. */
  readonly decisionViewDigest?: string | null;
  readonly notReadyLine?: string;
+ readonly joinRepair?: { readonly joinId: string; readonly words: string };
  readonly pins?: StudioStagePinsFence;
  readonly reviewMedia?: StudioStageReviewMediaFence;
  readonly fence: StudioStageCallFence;
@@ -396,6 +407,7 @@ export async function stageBindingFrom(db: StateDatabase, address: StudioAddress
  validStage(stage.id);
  const state = bindingSourceState(db, address, loaded);
  const snapshots = loaded.snapshots;
+ if (stage.id === "bridges" && studioTransitionsRole((await loaded.productionView()).state) === "not_applicable") return studioStageBindingOf([], []);
  const stationOf = (station: string) => scope === undefined
   ? station : studioEvidenceStation(loadStudioStageRegistry(), station, scope);
  // A decision that shows one document alone is a call on that document, though another stage makes it: the stage binds it without owning it.
@@ -459,7 +471,13 @@ export async function stageBindingFrom(db: StateDatabase, address: StudioAddress
    return selectedEvidence;
   }));
   evidence.push(...items.flatMap((result) => settledValue(result)));
-  if (stage.id === "bridges" && includePlacedChecks) evidence.push(...studioJoinReviewMarkers(view));
+  if (stage.id === "bridges" && includePlacedChecks) {
+   const markers = studioJoinReviewMarkers(view);
+   evidence.push(...markers);
+   if (view.state.medium !== "audio" && markers.length > 0) {
+    evidence.push(studioJoinReelMarker(view.state));
+   }
+  }
  }
  return studioStageBindingOf(artifacts, evidence);
 }
@@ -515,8 +533,9 @@ async function checkView(reader: StudioReader, address: StudioAddress, person: S
 }
 function checkWaiting(view: StudioStageCallView, calls: readonly StageCall[], action: "note" | "accept" | "send_back"): void {
  const current = stageCallState(calls, view.binding.digest);
- const reopen = view.stageId === "sound-edit" && !view.decisionStage && view.reopenable === true && current?.call === "accept" && action !== "accept";
- if ((view.binding.artifacts.length === 0 && view.binding.evidence.length === 0) || (!reopen && (!view.waiting || (!view.decisionStage && current !== null)))) refuse("not_waiting", "There is nothing to make a call on yet.");
+ const reopen = (view.stageId === "sound-edit" || view.stageId === "bridges") && !view.decisionStage && view.reopenable === true && current?.call === "accept" && action !== "accept";
+ const acceptWithdrawn = view.stageId === "bridges" && !view.decisionStage && current?.call === "send_back" && action === "accept" && view.waiting;
+ if ((view.binding.artifacts.length === 0 && view.binding.evidence.length === 0) || (!reopen && !acceptWithdrawn && (!view.waiting || (!view.decisionStage && current !== null)))) refuse("not_waiting", "There is nothing to make a call on yet.");
 }
 /** Refuses a call while its stage's review media is being prepared. */
 export function assertStageCallReady(view: StudioStageCallView): void {
@@ -597,10 +616,16 @@ async function recordCall(rt: StudioRuntime, address: StudioAddress, input: Stag
   if (await isStudioProductionArchived(tx, address)) refuse("not_found", "studio production not found");
   await assertStudioWorkActive(tx, address, workFence.epoch);
   if (input.guard !== undefined) await input.guard(tx);
+  if (input.view.stageId === "bridges" && input.call === "send_back" && input.view.imported !== true) await assertTransitionsRevisionAllowed(tx, rt.db, address);
   const current = await stageContext(tx, address, input.view);
+  if (input.call === "accept" && input.view.joinRepair !== undefined) {
+   throw new StudioStageCallRefused(`join_needs_repair:${input.view.joinRepair.joinId}`, input.view.joinRepair.words, input.view.joinRepair.words);
+  }
   checkWaiting(input.view, current.calls, input.call);
-  await assertStageCallReviewMediaCurrent(tx, address, input.view);
-  if (input.call === "accept") assertStageNotesCanAccept(current.notes);
+  if (input.call === "accept" || input.view.stageId !== "bridges") await assertStageCallReviewMediaCurrent(tx, address, input.view);
+  if (input.call === "accept") {
+   assertStageNotesCanAccept(current.notes);
+  }
   const noteIds = input.call === "send_back" ? assertStageNotesCanSendBack(current.notes, input.view.binding.digest) : [];
   const candidate = { schemaVersion: 1, id: callId, productionId: address.productionId, stageId: input.view.stageId, call: input.call, binding: input.view.binding, version: input.view.version, noteIds, actor: input.person, createdAt };
   const checked = validateStageCall(candidate);

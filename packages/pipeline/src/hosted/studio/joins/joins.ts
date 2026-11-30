@@ -6,11 +6,17 @@ import type { StudioArtifactSnapshot } from "../contract.ts";
 /**
  * The joins of a production (L-IJ 3.1): the hand-over between each two neighbouring shots, as the editor's working intent or the
  * contract transition (a match or a generated bridge) says. A pair inside a passage has no join of its own: the passage says how its
- * segments meet. A contract transition wins over a working intent on the same pair, and the intent is listed as replaced.
+ * segments meet. A match replaces a working intent on the same pair; an intent replaces a held generated bridge.
  */
 export type StudioJoin =
   | { readonly kind: "intent"; readonly from: string; readonly to: string; readonly document: StoredTransitionIntent }
   | { readonly kind: "contract"; readonly from: string; readonly to: string; readonly document: Transition };
+
+/** Older contract transitions can name a sound overlap without recording its length. */
+export function studioLegacyContractWithoutOverlap(join: StudioJoin): boolean {
+  return join.kind === "contract" && (join.document.audioRelation === "j_cut" || join.document.audioRelation === "l_cut")
+    && join.document.audioOverlapFrames === undefined;
+}
 
 export type StudioJoinList = {
   readonly joins: readonly StudioJoin[];
@@ -42,13 +48,36 @@ export function studioJoinsOf(plan: ProductionPlanV3, artifacts: ReadonlyMap<str
     const intent = validateStoredTransitionIntent(artifacts.get(`transition-intent/${id}`)?.content);
     if (contract !== undefined) {
       const checked = validateStoredTransition(contract);
-      if (checked.valid) joins.push({ kind: "contract", from, to, document: checked.value });
-      if (intent.valid) replaced.push(intent.value);
+      if (checked.valid && checked.value.method === "generated_bridge" && intent.valid && intent.value.id === id) {
+        joins.push({ kind: "intent", from, to, document: intent.value });
+      } else {
+        if (checked.valid) joins.push({ kind: "contract", from, to, document: checked.value });
+        if (intent.valid) replaced.push(intent.value);
+      }
     } else if (intent.valid) {
       joins.push({ kind: "intent", from, to, document: intent.value });
     }
   }
   return { joins, replaced };
+}
+
+/** The last outgoing and first incoming plan lines, ordered by their placement on the shot. */
+export function studioJoinLines(plan: ProductionPlanV3, from: string, to: string): {
+  readonly before: ProductionPlanV3["narration"][number] | null;
+  readonly after: ProductionPlanV3["narration"][number] | null;
+} {
+  let before: ProductionPlanV3["narration"][number] | null = null;
+  let after: ProductionPlanV3["narration"][number] | null = null;
+  for (const cue of plan.narration) {
+    if (cue.placement.shotId === from && (before === null || cue.placement.offsetFrames >= before.placement.offsetFrames)) before = cue;
+    if (cue.placement.shotId === to && (after === null || cue.placement.offsetFrames < after.placement.offsetFrames)) after = cue;
+  }
+  return { before, after };
+}
+
+/** OTIO's cut point is inside the transition; the incoming picture starts at its in-offset. */
+export function studioJoinIncomingStart(cutPoint: number, inOffset: number): number {
+  return cutPoint - inOffset;
 }
 
 /**

@@ -2,6 +2,7 @@ import { createHash, type KeyLike } from "node:crypto";
 import type { ProductionPlanShotV3, ProductionPlanV3 } from "../../../../core/src/production-plan-v3.ts";
 import type { ProductionPlanAudioV1 } from "../../../../core/src/production-plan-audio-v1.ts";
 import type { ArtifactRef, ArtifactType, AspectRatio, AudioMode, ControlMedium, CreativeStation, EngineGate, EngineStation, HumanStage, ModelCapability, OperationClass, Principal, StudioMedium, UnitKind } from "../../../../core/src/studio/common.ts";
+import { validateStoredTransitionIntent } from "../../../../core/src/studio/documents/transition-intent.ts";
 import type { StudioPolicySnapshot } from "../../../../core/src/studio/policy.ts";
 import type { StudioGateRelease } from "../../../../core/src/studio/gate-release.ts";
 import type { StudioProjectKind } from "../../../../core/src/studio/projects.ts";
@@ -792,10 +793,9 @@ export const STUDIO_AUDIO_COMPILED_CONTRACT_TYPES: readonly ArtifactType[] = [
 export const STUDIO_AUDIO_REQUIRED_COMPILE_TYPES: readonly ArtifactType[] = ["brief", "constraints", "cast", "canon", "script", "voice-direction", "recording-plan"];
 
 /**
- * The produce units a production runs, in order. Picture: one unit per plan shot, one per plan passage, one per generated bridge (a
- * transition whose method is a generated bridge), then audio and cut. Sound: audio and cut, never a shot, a passage or a bridge
- * (L-IJ 3.3, 4.4). A passage or bridge that leaves the plan leaves the run, as a dropped shot does. A picture plan that does not
- * compile has no shot units.
+ * The produce units a production runs, in order. Picture: one unit per plan shot, one per plan passage, one per generated bridge
+ * without a replacement working intent, then audio and cut. Sound: audio and cut, never a shot, a passage or a bridge (L-IJ 3.3, 4.4).
+ * A passage or bridge that leaves the plan leaves the run, as a dropped shot does. A picture plan that does not compile has no shot units.
  */
 export function studioProduceRefs(state: StudioBindingState): readonly StudioUnitRef[] {
   if ((state.medium ?? "picture") === "audio" || !state.plan.ok) return [AUDIO_UNIT, CUT_UNIT];
@@ -803,7 +803,16 @@ export function studioProduceRefs(state: StudioBindingState): readonly StudioUni
   return [
     ...plan.shots.map((shot) => shotUnit(shot.id)),
     ...plan.passages.map((passage) => passageUnit(passage.id)),
-    ...plan.transitions.filter((transition) => transition.method === "generated_bridge").map((transition) => bridgeUnit(transition.from, transition.to)),
+    ...plan.transitions.filter((transition) => {
+      if (transition.method !== "generated_bridge") return false;
+      const adjacent = plan.shots.some((shot, index) => shot.id === transition.from && plan.shots[index + 1]?.id === transition.to);
+      const inPassage = plan.passages.some((passage) => passage.segments.some((segment, index) => segment === transition.from && passage.segments[index + 1] === transition.to));
+      if (!adjacent || inPassage) return true;
+      const artifact = state.artifacts.get(`transition-intent/${transition.id}`);
+      if (artifact === undefined) return true;
+      const intent = validateStoredTransitionIntent(artifact.content);
+      return !intent.valid || intent.value.id !== transition.id;
+    }).map((transition) => bridgeUnit(transition.from, transition.to)),
     AUDIO_UNIT,
     CUT_UNIT,
   ];

@@ -117,6 +117,30 @@
           "prompt": {}
         }
       }
+    },
+    {
+      "description": "audioOverlapFrames is required for a J-cut and an L-cut and absent otherwise (L-IJ 5.1).",
+      "if": {
+        "type": "object",
+        "required": ["audioRelation"],
+        "properties": {
+          "audioRelation": { "enum": ["j_cut", "l_cut"] }
+        }
+      },
+      "then": {
+        "type": "object",
+        "additionalProperties": true,
+        "required": ["audioOverlapFrames"],
+        "properties": { "audioOverlapFrames": {} }
+      },
+      "else": {
+        "not": {
+          "type": "object",
+          "additionalProperties": true,
+          "required": ["audioOverlapFrames"],
+          "properties": { "audioOverlapFrames": {} }
+        }
+      }
     }
   ]
 }

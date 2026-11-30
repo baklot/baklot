@@ -58,8 +58,8 @@ export class StudioEditorialBudgetUnconfirmed extends StateConflict {
 }
 
 /**
- * Whether a stage's hosted agent work needs a confirmed price (the name is the original editorial stages'; the rule is derived from the stage
- * modules in `studioStageConfirmsHostedPrice`, so a stage is gated by what its module declares, never by a name listed here).
+ * Whether a stage's hosted agent work needs a confirmed price. The dependency-free gate is checked against
+ * the declarations of both media's stage modules by price-gate-load-order.test.ts.
  */
 export function isStudioEditorialStage(stageId: string): boolean {
   return studioStageNeedsConfirmedPrice(stageId);

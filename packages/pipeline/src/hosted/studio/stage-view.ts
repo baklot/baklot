@@ -46,14 +46,16 @@ import { STUDIO_GATE_ACTION_KIND } from "./kind.ts";
 import { studioArtifactCurrency, studioDecisionBinding, studioEvidenceNodes } from "./graph.ts";
 import { studioInterpretationAvailability } from "./interpretation-availability.ts";
 import { studioJoinNeedsHuman } from "./joins/gate-actions.ts";
+import { studioJoinRepairs, studioStageInputsFor, studioTransitionsRole, type StudioJoinRepair } from "./joins/applicability.ts";
 import { readStudioLedger, type LedgerReadout, type LedgerRow } from "./provider-views.ts";
 import { HUMAN_CURRENCY_KEYS, studioReviewSequence } from "./review.ts";
 import type { StudioPlayerSource } from "./review-media.ts";
 import { readStudioLayerArtifact } from "./scope-store.ts";
+import { readCurrentStudioSharedFreeze } from "./shared-freeze.ts";
 import { readStudioShareOffer } from "./share-offer.ts";
 import { readStudioPlacement, type StudioPlacementView } from "./projects.ts";
 import {
-  assertStageBindingSourceCurrent, loadStageBindingSource, stageBindingFrom, noteStates, readStageCalls,
+  assertStageBindingSourceCurrent, loadStageBindingSource, stageBindingFrom, studioStageBindingOf, noteStates, readStageCalls,
   readStageCallsHead, readStageNotes, readStageNotesHead, readStageNoteSends, readStagePinsFence, stageCallFence, stageCallState, stageViewDigest,
   STUDIO_PLAYER_CALL_NOT_READY, StudioStageCallRefused, type StudioDecisionCall, type StudioNoteState, type StudioStageBinding, type StudioStageBindingSource,
   type StudioStageCallView, type StudioStageCallsHead, type StudioStageNotesHead, type StudioStagePinsFence, type StudioStageReviewMediaFence, type StudioStageSourceFence,
@@ -718,10 +720,15 @@ async function projectOnce(rt: StudioRuntime, address: StudioAddress, person: St
   const scope: StudioStageScope = { medium: commission?.medium ?? "picture", form: commission?.form ?? brief?.form ?? null, story: commission?.story ?? brief?.story ?? null, seriesId: placement?.seriesId ?? null };
   const relocationScope = scope.medium === "audio" ? scope : undefined;
   const projections = await Promise.all(registry.inPhaseOrder.map(async (base): Promise<StageProjection> => {
-    const { definition, notApplicable } = effectiveStageDefinition(registry, base.id, scope);
+    const effective = effectiveStageDefinition(registry, base.id, scope);
+    const { definition } = effective;
+    const notApplicable: NotApplicable | null = definition.id === "bridges" && studioTransitionsRole(production.state) === "not_applicable"
+      ? { stage: "bridges", when: { medium: "picture" }, text: "Not needed. This film has one shot, so there is nothing to join.", go: null }
+      : effective.notApplicable;
     const module = studioStageModuleFor(definition.id, scope.medium);
     const [binding, decisionView] = await Promise.all([
-      stageBindingFrom(db, address, source, definition, relocationScope),
+      notApplicable !== null && definition.id === "bridges" && scope.medium === "picture"
+        ? Promise.resolve(studioStageBindingOf([], [])) : stageBindingFrom(db, address, source, definition, relocationScope),
       definition.decision !== null && module.decision !== undefined
         && (selected === definition.id || definition.decision.applies === "when_open")
         ? module.decision.view(rt, address, person, options.reads) : Promise.resolve(null),
@@ -753,7 +760,12 @@ async function projectOnce(rt: StudioRuntime, address: StudioAddress, person: St
     const readinessBinding = binding.artifacts.length === 0 && binding.evidence.length > 0
       ? await stageBindingFrom(db, address, source, definition, relocationScope, false) : binding;
     const baseStatus = studioStageStatusOf(definition, notApplicable, engine, current, readinessBinding, version, production, person, options.reads.agentGrants, options.timeZone, [], [], scope.medium);
-    const status = studioSoundScreeningStatus(baseStatus, scope.medium, definition.id, version);
+    const baseResolved = definition.id === "bridges" && selected === "bridges" && current !== null && "call" in current
+      && current.call === "send_back" && current.noteIds.length > 0 && current.noteIds.every((id) =>
+        notes.some((note) => note.note.id === id && (note.state === "answered" || note.state === "withdrawn")));
+    const status = baseResolved
+      ? { ...baseStatus, stamp: "waiting_human" as const, word: "Waiting for you", line: "The revision is closed. Accept Transitions to continue." }
+      : studioSoundScreeningStatus(baseStatus, scope.medium, definition.id, version);
     return {
       definition, notApplicable, binding, artifacts, source: source.source, callsHead, watchCallsHead, calls,
       notesHead: selected === definition.id ? notesHead : null, notes, decisionStage, decisionView, current, engine, version, status
@@ -1001,13 +1013,13 @@ async function startsOf(rt: StudioRuntime, address: StudioAddress, stage: StageP
       return studioEditorialCandidateStartsDetailed(rt, address, id, hasOpenNote);
     }
   }
-  if (id === "sound-edit" && stage.status.stamp === "passed" && stage.current !== null && "call" in stage.current && stage.current.call === "accept") {
+  if ((id === "sound-edit" || id === "bridges") && stage.status.stamp === "passed" && stage.current !== null && "call" in stage.current && stage.current.call === "accept") {
     return studioEditorialCandidateStartsDetailed(rt, address, id);
   }
   return stage.status.stamp === "waiting_human" ? studioCallStartsDetailed(rt, address, id) : null;
 }
 
-function currentCallView(stage: StageProjection, made: StudioStageMade | null = null, pins: StudioStagePinsFence | null = null, detail: StudioStageStartsDetail | null = null): StudioStageCallView {
+function currentCallView(stage: StageProjection, made: StudioStageMade | null = null, pins: StudioStagePinsFence | null = null, detail: StudioStageStartsDetail | null = null, repair?: StudioJoinRepair): StudioStageCallView {
   if (stage.binding === null || stage.source === null) throw new StateValueIntegrityError("the selected stage has no binding");
   const reviewMedia = playerReviewMediaFence(made);
   const starts = detail === null ? null : detail.starts;
@@ -1015,7 +1027,7 @@ function currentCallView(stage: StageProjection, made: StudioStageMade | null = 
   return {
     stageId: stage.definition.id, decisionStage: stage.decisionStage,
     waiting: stage.status.stamp === "waiting_human", version: stage.version, binding: stage.binding,
-    ...(stage.definition.id === "sound-edit" && stage.status.stamp === "passed" && !stage.decisionStage && stage.current !== null && "call" in stage.current && stage.current.call === "accept" ? { reopenable: true } : {}),
+    ...((stage.definition.id === "sound-edit" || stage.definition.id === "bridges") && stage.status.stamp === "passed" && !stage.decisionStage && stage.current !== null && "call" in stage.current && stage.current.call === "accept" ? { reopenable: true } : {}),
     viewDigest: stageViewDigest({
       binding: stage.binding, status: stage.status, notes: stage.notes, current: stage.current,
       decisionViewDigest: stage.decisionView?.viewDigest ?? null, player: playerDigest(made, pins), starts: startsDigest
@@ -1025,6 +1037,7 @@ function currentCallView(stage: StageProjection, made: StudioStageMade | null = 
     decisionViewDigest: stage.decisionView?.viewDigest ?? null,
     fence: stageCallFence(stage.binding, stage.callsHead, stage.notesHead, stage.source), ...(pins === null ? {} : { pins }),
     ...(reviewMedia === undefined ? {} : { reviewMedia }),
+    ...(repair === undefined ? {} : { joinRepair: { joinId: repair.joinId, words: repair.words } }),
     ...(made?.callReadiness?.ready === false ? { notReadyLine: made.callReadiness.line } : {}),
   };
 }
@@ -1050,11 +1063,11 @@ export async function readStudioStageCallView(rt: StudioRuntime, address: Studio
       const page = await viewOnce(rt, address, person, stageId, normalizedOptions, projection);
       const pins = page.made.kind === "player" && page.made.player.stageId !== stageId
         ? await readStagePinsFence(rt.db, address, page.made.player.stageId) : null;
-      const view = currentCallView(selected, page.made, pins, starts);
+      const view = currentCallView(selected, page.made, pins, starts, stageId === "bridges" ? studioJoinRepairs(projection.production.state)[0] : undefined);
       if (view.viewDigest !== page.viewDigest) throw new StudioStageCallRefused("view_changed", "the stage changed while it was being read");
       return view;
     }
-    if (!hasMedia) return currentCallView(selected, null, null, starts);
+    if (!hasMedia) return currentCallView(selected, null, null, starts, stageId === "bridges" ? studioJoinRepairs(projection.production.state)[0] : undefined);
     const { made, module, context } = stageMadeOf(rt, address, person, normalizedOptions, selected, projection);
     let result = await made;
     if (result.kind === "player" || (selected.notApplicable === null && module.callReadiness !== undefined)) {
@@ -1064,7 +1077,7 @@ export async function readStudioStageCallView(rt: StudioRuntime, address: Studio
     }
     const pins = result.kind === "player" && result.player.stageId !== stageId
       ? await readStagePinsFence(rt.db, address, result.player.stageId) : null;
-    return currentCallView(selected, result, pins, starts);
+    return currentCallView(selected, result, pins, starts, stageId === "bridges" ? studioJoinRepairs(projection.production.state)[0] : undefined);
   });
 }
 
@@ -1301,6 +1314,7 @@ async function callOf(rt: StudioRuntime, address: StudioAddress, person: StudioP
       go: stage.notApplicable.go === null ? null : link(projection, stage.notApplicable.go), next
     };
   }
+  const transitionsReleased = definition.id === "bridges" && await readCurrentStudioSharedFreeze(rt.db, address) !== null;
   // A shot that needs a choice is owed it whatever else the stage is doing: a failed or held engine gate, or a still whose tries are used before any take exists, never hides the choices.
   const choicesOwed = stage.decisionStage && stage.decisionView?.ready === true && stage.decisionView.choices != null;
   if (stage.status.stamp === "waiting_human" || choicesOwed) {
@@ -1321,7 +1335,7 @@ async function callOf(rt: StudioRuntime, address: StudioAddress, person: StudioP
         whyLinks: needsPasskey ? [{ text: "Add a passkey", path: `/account/passkey?next=${encodeURIComponent(`/studio/${projection.production.production.id}/${definition.id}`)}` }] : [],
         passkey: stage.decisionStage, hasPasskey: options.hasPasskey
       },
-      sendBack: { enabled: !missingHandler && (!stage.decisionStage || options.hasPasskey) && (stage.decisionView?.ready ?? true), passkey: stage.decisionStage }
+      sendBack: { enabled: !transitionsReleased && !missingHandler && (!stage.decisionStage || options.hasPasskey) && (stage.decisionView?.ready ?? true), passkey: stage.decisionStage }
     };
   }
   if (stage.current !== null && (stage.status.word === "Accepted" || stage.status.word === "Sent back")) {
@@ -1332,11 +1346,13 @@ async function callOf(rt: StudioRuntime, address: StudioAddress, person: StudioP
     const who = by === "you" ? "You" : by;
     const action = outcome === "accepted" ? "accepted this" : "sent this back";
     const passkey = stage.decisionStage;
-    const line = `${who} ${action}${passkey ? " with a passkey" : ""} on ${dayMonth(at, formatter)}.`;
+    const line = definition.id === "bridges" && outcome === "sent_back"
+      ? "Transitions is being revised. First cut waits for it to be accepted."
+      : `${who} ${action}${passkey ? " with a passkey" : ""} on ${dayMonth(at, formatter)}.`;
     return {
       kind: "made", outcome, by, at, line, links: [], passkey, question: definition.question, next,
-      ...(definition.id === "sound-edit" && outcome === "accepted" && !stage.decisionStage ? {
-        sendBack: { enabled: true, passkey: false as const }, starts, ...(starts === null ? {} : { startsDigest: studioDigest(starts) }),
+      ...((definition.id === "sound-edit" || definition.id === "bridges") && outcome === "accepted" && !stage.decisionStage ? {
+        sendBack: { enabled: !transitionsReleased, passkey: false as const }, starts, ...(starts === null ? {} : { startsDigest: studioDigest(starts) }),
       } : {}),
     };
   }
@@ -1348,7 +1364,8 @@ async function callOf(rt: StudioRuntime, address: StudioAddress, person: StudioP
       links: definition.flow.runningLine === null ? stage.status.links : [], question: definition.question, target
     };
   }
-  const blockedInputs = definition.inputs[0] === "*" ? [] : definition.inputs.filter((id): id is StageId => id !== "*")
+  const blockedInputs = definition.inputs[0] === "*" ? [] : studioStageInputsFor(definition.id,
+    definition.inputs.filter((id): id is StageId => id !== "*"), projection.production.state)
     .filter((id) => { const status = projection.stages.get(id)!.status; return status.stamp !== "passed" && status.word !== "Not needed"; });
   if (definition.flow.gate !== null) {
     const waiting = definition.flow.gate.filter((id) => projection.stages.get(id)!.status.stamp !== "passed");
@@ -2065,7 +2082,9 @@ async function viewOnce(rt: StudioRuntime, address: StudioAddress, person: Studi
   const starts = startsDetail?.starts ?? null;
   const [notes, change, evidence, files, versions, ledger, initialMade, initialCall, extraMeasurements] = await Promise.all([
     noteViews(rt, address, person, options.reads, selected, formatter, made, projection.scope.medium, options.allowTimelineSource), changeOf(rt, address, selected, projection.placement),
-    evidenceOf(rt.db, address, person, projection, selected, options.reads, formatter, projection.scope.medium === "audio" ? projection.scope : undefined, options.includeCandidate !== false), filesOf(rt.db, address, artifacts),
+    selected.notApplicable !== null && stageId === "bridges" && projection.scope.medium === "picture"
+      ? Promise.resolve({ tools: [], agents: [] })
+      : evidenceOf(rt.db, address, person, projection, selected, options.reads, formatter, projection.scope.medium === "audio" ? projection.scope : undefined, options.includeCandidate !== false), filesOf(rt.db, address, artifacts),
     versionsOf(rt.db, address, person, options.reads, primary, formatter), readStudioLedger(rt.db, address), made,
     callOf(rt, address, person, projection, selected, options, formatter, starts), measurements,
   ]);
@@ -2099,15 +2118,19 @@ async function viewOnce(rt: StudioRuntime, address: StudioAddress, person: Studi
       ? undefined : async () => module.callReadiness!(await context));
     madeResult = { ...madeResult, callReadiness: readiness };
     if (!readiness.ready && call.kind === "decide") {
-      call = { ...call, accept: { ...call.accept, enabled: false, why: readiness.line, whyLinks: [] }, sendBack: { ...call.sendBack, enabled: false } };
+      call = { ...call, accept: { ...call.accept, enabled: false, why: readiness.line, whyLinks: [] }, ...(stageId === "bridges" ? {} : { sendBack: { ...call.sendBack, enabled: false } }) };
     }
-    if (!readiness.ready && call.kind === "made" && call.sendBack !== undefined) {
+    if (stageId !== "bridges" && !readiness.ready && call.kind === "made" && call.sendBack !== undefined) {
       call = { ...call, sendBack: { ...call.sendBack, enabled: false } };
     }
   }
+  const repair = stageId === "bridges" ? studioJoinRepairs(projection.production.state)[0] : undefined;
+  if (repair !== undefined && call.kind === "decide") {
+    call = { ...call, accept: { ...call.accept, enabled: false, why: repair.words, whyLinks: [] } };
+  }
   const requiredInputs = selected.definition.inputs[0] === "*"
     ? projection.registry.inPhaseOrder.filter((stage) => stage.id !== stageId).map((stage) => stage.id)
-    : selected.definition.inputs.filter((id): id is StageId => id !== "*");
+    : studioStageInputsFor(stageId, selected.definition.inputs.filter((id): id is StageId => id !== "*"), projection.production.state);
   const inputsAccepted = requiredInputs.every((id) => {
     const status = projection.stages.get(id)?.status;
     return status?.stamp === "passed" || status?.word === "Not needed";
@@ -2159,11 +2182,19 @@ async function viewOnce(rt: StudioRuntime, address: StudioAddress, person: Studi
   if (phase === undefined) throw new StateValueIntegrityError("the stage has no phase");
   const nextId = nextStageId(projection, stageId);
   const inputs = selected.definition.inputs[0] === "*" ? "every" as const
-    : selected.definition.inputs.filter((id): id is StageId => id !== "*").map((id) => statusLink(projection, id));
+    : studioStageInputsFor(stageId, selected.definition.inputs.filter((id): id is StageId => id !== "*"), projection.production.state)
+      .map((id) => statusLink(projection, id));
   const feeds = projection.registry.inPhaseOrder.filter((stage) => stage.id !== stageId
-    && projection.stages.get(stage.id)!.definition.inputs.some((input) => input === stageId || input === "*")).map((stage) => statusLink(projection, stage.id));
+    && (projection.stages.get(stage.id)!.definition.inputs[0] === "*" || studioStageInputsFor(stage.id,
+      projection.stages.get(stage.id)!.definition.inputs.filter((id): id is StageId => id !== "*"), projection.production.state).includes(stageId)))
+    .map((stage) => statusLink(projection, stage.id));
   let status = selected.status.word === "Out of date" && selected.status.engine?.status !== "stale"
     ? { ...selected.status, line: movedInputLine(projection, artifacts) } : selected.status;
+  if (stageId === "cut" && studioTransitionsRole(projection.production.state) === "joins"
+    && projection.stages.get("bridges")?.status.stamp !== "passed") {
+    status = { ...status, line: "First cut waits for Transitions to be accepted." };
+    if (call.kind === "waiting") call = { ...call, line: "First cut waits for Transitions to be accepted." };
+  }
   const lock = projection.production.evaluation?.qualified.get("locked")?.get("cut");
   const lockedVersion = primary?.revision.inputs?.find((input) => input.artifactId === "edit-decision")?.revision;
   if (module.requiresRenderedGateInputs && status.word === "Out of date" && (lock === undefined || "unavailable" in lock) && lockedVersion !== undefined) {
@@ -2203,7 +2234,7 @@ async function viewOnce(rt: StudioRuntime, address: StudioAddress, person: Studi
       const editorial = ["bridges", "cut", "sound-edit", "picture", "mix", "titles-captions"].includes(stageId);
       call = await callOf(rt, address, person, projection, { ...selected, status, notes: candidateView.notes }, options, formatter, editorial ? starts : null);
       if (madeResult.callReadiness?.ready === false && call.kind === "decide") {
-        call = { ...call, accept: { ...call.accept, enabled: false, why: madeResult.callReadiness.line, whyLinks: [] }, sendBack: { ...call.sendBack, enabled: false } };
+        call = { ...call, accept: { ...call.accept, enabled: false, why: madeResult.callReadiness.line, whyLinks: [] }, ...(stageId === "bridges" ? {} : { sendBack: { ...call.sendBack, enabled: false } }) };
       }
       if (call.kind === "decide") {
         if (candidateView.unresolvedWorkNotes) {
@@ -2222,7 +2253,10 @@ async function viewOnce(rt: StudioRuntime, address: StudioAddress, person: Studi
     const pending = [...agent.work].filter((work) => work.kind !== "read" &&
       (work.state === "queued" || work.state === "running" || work.state === "held" || work.state === "unusable"))
       .sort((a, b) => b.updatedAt.localeCompare(a.updatedAt))[0];
-    if (pending !== undefined && agent.candidate?.state !== "current") {
+    const latestCall = selected.calls.at(-1);
+    const withdrawnRevision = stageId === "bridges" && latestCall?.call === "send_back" && latestCall.noteIds.length > 0
+      && latestCall.noteIds.every((id) => selected.notes.some((note) => note.note.id === id && (note.state === "answered" || note.state === "withdrawn")));
+    if (pending !== undefined && agent.candidate?.state !== "current" && !withdrawnRevision) {
       const availability = await agentWorkAvailability(rt, address, stageId, pending.kind, {
         taskFor: (id) => loadStudioAgentTasks()[id],
         medium: projection.scope.medium,
@@ -2240,8 +2274,10 @@ async function viewOnce(rt: StudioRuntime, address: StudioAddress, person: Studi
         (pending.state === "queued" && line === "This stage could not start. Make again starts it.")))
         || (priceHeld && pending.kind === "make" && makePrice === null);
       const links = priceHeld ? makePrice?.starts.accept?.links ?? (pending.kind === "make" ? [] : [{ text: "Spending limits", path: "/account/limits" }]) : availability.links;
-      status = { ...status, stamp: held ? "held" : "pending", word: held ? "Held" : "In progress", line, links };
-      call = { kind: "waiting", line, question: selected.definition.question, target: null, invite: null, links, ...(retry ? { retry: true } : {}), ...(confirmedPrice ? { confirmMake: true } : {}) };
+      const displayLine = stageId === "bridges" && pending.kind === "revise" && !held
+        ? `Transitions is being revised. First cut waits for it to be accepted. ${line}` : line;
+      status = { ...status, stamp: held ? "held" : "pending", word: held ? "Held" : "In progress", line: displayLine, links };
+      call = { kind: "waiting", line: displayLine, question: selected.definition.question, target: null, invite: null, links, ...(retry ? { retry: true } : {}), ...(confirmedPrice ? { confirmMake: true } : {}) };
     }
   }
   // A study whose call recorded no price waits for one; Make again on this row prices it.
@@ -2263,7 +2299,7 @@ async function viewOnce(rt: StudioRuntime, address: StudioAddress, person: Studi
   if (stageId === "storyboard" && selected.notApplicable === null && await readStudioStudyRouteHold(rt.db, address, "storyboard")) {
     status = { ...status, stamp: "held", word: "Held", line: "The storyboard study waits for a verified image route.", links: [] };
   }
-  const callView = currentCallView(selected, madeResult, sourceFence, startsDetail);
+  const callView = currentCallView(selected, madeResult, sourceFence, startsDetail, repair);
   const cost = stageCosts(ledger, stageId);
   const listedSpent = cost.reduce((sum, row) => sum + (row.exact.spentMicros ?? 0), 0);
   const costNote = spend.spentMicros > listedSpent ? "Earlier work on this stage is counted in the total and is not listed here yet." : null;

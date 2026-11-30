@@ -87,6 +87,15 @@ export function studioJoinReviewMarkers(view: StudioProductionView): readonly { 
     }];
   });
 }
+/** The exact reel and accepted takes on which the person reviewed a measured join. */
+export function studioJoinReelMarker(state: StudioBindingState): { readonly id: string; readonly inputDigest: string } {
+  const reel = state.artifacts.get("reel/takes");
+  const takes = [...(state.qualified?.get("accepted") ?? new Map())]
+    .filter(([key]) => key.startsWith("shot/")).sort(([a], [b]) => a.localeCompare(b));
+  return { id: "transitions-takes-reel", inputDigest: studioDigest({
+    reel: reel === undefined ? null : { revision: reel.revision, digest: reel.digest }, takes,
+  }) };
+}
 
 /** Project a current Transitions call into the existing human gate authority for the joins it actually measured. */
 export function studioJoinHumanAuthority(view: StudioProductionView, call: StageCall, accountId: string): StudioHumanAuthority {
@@ -96,6 +105,8 @@ export function studioJoinHumanAuthority(view: StudioProductionView, call: Stage
     || call.actor.accountId !== accountId || call.productionId !== view.production.id) return view.human;
   const policyVersion = String(view.state.policy.version);
   const markers = studioJoinReviewMarkers(view);
+  const reel = studioJoinReelMarker(view.state);
+  if (!call.binding.evidence.some((entry) => entry.id === reel.id && entry.inputDigest === reel.inputDigest)) return view.human;
   for (const unit of view.evaluation?.units ?? []) {
     if (unit.unit.kind !== "passage" && unit.unit.kind !== "bridge") continue;
     const marker = markers.find((item) => item.id === `join-review/${unit.unit.id}`);

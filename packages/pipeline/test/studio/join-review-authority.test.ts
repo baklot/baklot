@@ -11,8 +11,9 @@ import { driveJoinsToPassage, joinsReviewMedia, joinsWorld, prepareJoinsReviewRe
 import { ADDRESS } from "./fixtures/produce-flow.ts";
 import { resolveStudioUnits } from "../../src/hosted/studio/lock.ts";
 import { readStudioStageCallView, readStudioStageView } from "../../src/hosted/studio/stage-view.ts";
-import { readStageCalls, recordStageCall } from "../../src/hosted/studio/stage-calls.ts";
-import { studioStageCall } from "../../src/hosted/studio/front-door.ts";
+import { readStageBinding, readStageCalls, recordStageCall, stageCallState } from "../../src/hosted/studio/stage-calls.ts";
+import { studioPinStageNote, studioStageCall } from "../../src/hosted/studio/front-door.ts";
+import { loadStudioStageRegistry } from "../../src/hosted/studio/stage-registry.ts";
 import { STUDIO_TITLE_FORMAT, studioTitlePath } from "../../src/hosted/studio/title.ts";
 import { readStudioArtifact, writeStudioArtifact } from "../../src/hosted/studio/artifact-store.ts";
 import { withArtifactScope } from "../../../core/src/gcs-store.ts";
@@ -109,6 +110,7 @@ test("unarmed passage holds the cut until a current Transitions call", async () 
       expect(shown.made).toMatchObject({ kind: "player", player: { stageId: "takes", state: "ready" } });
       expect(shown.call).toMatchObject({ kind: "decide", accept: { enabled: true } });
       const callView = await readStudioStageCallView(prepared.rt, ADDRESS, person, "bridges", options);
+      expect(callView.binding.evidence).toEqual(expect.arrayContaining([expect.objectContaining({ id: "transitions-takes-reel" })]));
       const copy = await studioReviewMediaFor(world.db, ADDRESS, "takes", prepared.version);
       if (copy === null) throw new Error("the ready review copy disappeared");
       const statePath = `${hostedProductionPath(ADDRESS.accountId, ADDRESS.productionId)}/reviewMedia/${copy.record.id}/state/current`;
@@ -149,6 +151,41 @@ test("unarmed passage holds the cut until a current Transitions call", async () 
   expect(view.evaluation!.units.find((unit) => unit.unit.id === "cut")?.waiting.cut_lock).toContain("passage/P1");
 });
 
+test("a changed takes reel withdraws the old passage review authority", async () => {
+  const world = await joinsWorld();
+  await driveJoinsToPassage(world, undefined, undefined, true);
+  await world.db.transaction(async (tx) => {
+    tx.set(`studioAccounts/${ADDRESS.accountId}`, { format: "studio-account-v1", email: "owner@example.test" });
+    tx.set(studioTitlePath(ADDRESS.accountId, ADDRESS.productionId), { format: STUDIO_TITLE_FORMAT, title: "Joins" });
+  });
+  const person = { kind: "person" as const, accountId: ADDRESS.accountId };
+  const options = { reads: { release: world.release, agentGrants: [] }, hasPasskey: true, timeZone: "UTC" };
+  const media = joinsReviewMedia(world);
+  try {
+    const prepared = await prepareJoinsReviewReel(world, media);
+    await waitForJoinsReviewReel(world, prepared.version);
+    await withArtifactScope({ untilMs: Date.now() + 60_000 }, async () => {
+      const stage = await readStudioStageCallView(prepared.rt, ADDRESS, person, "bridges", options);
+      await studioStageCall(prepared.rt, ADDRESS, { person, stageId: "bridges", call: "accept", viewDigest: stage.viewDigest }, options);
+    });
+    let view = await readStudioProductionView(world.db, ADDRESS, world.release);
+    let passage = view.evaluation!.graph.stations.flatMap((station) => station.units).find((unit) => unit.id === "passage/P1")!;
+    expect(passage.gates.find((gate) => gate.id === "review")?.status).toBe("passed");
+    const reel = await readStudioArtifact(world.db, { ...ADDRESS, artifactId: "reel/takes" });
+    if (!reel?.revision.inputs || !reel.revision.inputDigest) throw new Error("takes reel inputs missing");
+    await writeStudioArtifact(world.db, { ...ADDRESS, artifactId: "reel/takes", type: "takes-reel", baseRevision: reel.revision.revision,
+      content: null, digest: reel.revision.digest, inputs: reel.revision.inputs, inputDigest: reel.revision.inputDigest,
+      author: person, origin: "human_edit", summary: "A new reel revision" }, { clock: world.rt.clock! });
+    const binding = (await readStageBinding(world.db, ADDRESS, loadStudioStageRegistry().byId.bridges, world.release)).binding;
+    expect(stageCallState(await readStageCalls(world.db, ADDRESS, "bridges"), binding.digest)).toBeNull();
+    view = await readStudioProductionView(world.db, ADDRESS, world.release);
+    passage = view.evaluation!.graph.stations.flatMap((station) => station.units).find((unit) => unit.id === "passage/P1")!;
+    expect(passage.gates.find((gate) => gate.id === "review")?.status).not.toBe("passed");
+  } finally {
+    await media.store.dispose?.();
+  }
+});
+
 test("Transitions explains that an unmade passage waits for accepted takes", async () => {
   const world = await joinsWorld();
   await world.db.transaction(async (tx) => {
@@ -179,6 +216,7 @@ test("Transitions refuses an unarmed join review until the takes reel plays", as
   expect(JSON.stringify(shown.made)).toContain("The takes reel is not ready to play.");
   expect(JSON.stringify(shown.made)).toContain("Wait for the accepted takes before reviewing the join.");
   expect(shown.call.kind === "decide" && shown.call.accept.enabled).toBe(false);
+  expect(shown.call.kind === "decide" && shown.call.sendBack.enabled).toBe(true);
   await expect(studioStageCall(world.rt, ADDRESS, {
     person, stageId: "bridges", call: "accept", viewDigest: shown.viewDigest,
   }, options)).rejects.toMatchObject({ code: "not_ready" });
@@ -204,4 +242,10 @@ test("Transitions refuses an unarmed join review until the takes reel plays", as
     await media.store.dispose?.();
   }
   expect(await readStageCalls(world.db, ADDRESS, "bridges")).toEqual([]);
+  const repair = await readStudioStageView(world.rt, ADDRESS, person, "bridges", options);
+  await studioPinStageNote(world.rt, ADDRESS, { person, stageId: "bridges", viewDigest: repair.viewDigest, body: "SH02~SH03: explain the hand-off.", expectedEpoch: null }, options);
+  const pending = await readStudioStageCallView(world.rt, ADDRESS, person, "bridges", options);
+  if (pending.startsDigest === undefined) throw new Error("Transitions revision has no price digest");
+  await expect(studioStageCall(world.rt, ADDRESS, { person, stageId: "bridges", call: "send_back", viewDigest: pending.viewDigest, startsDigest: pending.startsDigest }, options))
+    .resolves.toMatchObject({ callId: expect.any(String) });
 });

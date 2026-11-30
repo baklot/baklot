@@ -6,7 +6,7 @@ import type { StudioPointer, StudioRevision } from "../../../../core/src/studio/
 import { StateConflict } from "../production-state.ts";
 import type { StudioRenderJob } from "./agent-ports.ts";
 import { buildStudioAnimatic, studioAnimaticClipFrames, studioAnimaticFrameSize, studioAnimaticMeasurement, studioAnimaticReviewSource, StudioAnimaticRefused, type StudioAnimaticBuild, type StudioAnimaticFile, type StudioAnimaticJoin, type StudioAnimaticSources } from "./animatic.ts";
-import { studioRenderableJoin } from "../../../../core/src/studio/joins.ts";
+import { studioCutJoinOf } from "./editorial/cut-joins.ts";
 import { TRANSITION_EFFECT_KINDS } from "../../../../core/src/studio/documents/transition-intent.ts";
 import { studioJoinsOf } from "./joins/joins.ts";
 import { parseStudioAnimaticEvidence, readStudioAnimaticEvidence, studioAnimaticEvidencePath, studioAnimaticWorkPath, type StudioAnimaticEvidenceRecord } from "./animatic-record.ts";
@@ -309,12 +309,15 @@ export async function makeStudioAnimatic(rt: StudioAnimaticMakeRuntime, address:
   const joins: StudioAnimaticJoin[] = [];
   for (const [index, shot] of plan.shots.slice(1).entries()) {
     const found = listed.find((join) => join.from === plan.shots[index]!.id && join.to === shot.id);
-    if (found === undefined || found.kind !== "intent") { joins.push({ method: "cut", frames: 0 }); continue; }
-    const document = found.document;
-    const drawn = studioRenderableJoin({ method: document.method, frames: document.frames, effect: document.effect });
+    if (found === undefined) { joins.push({ method: "cut", frames: 0 }); continue; }
+    const normalized = studioCutJoinOf(found);
+    if (normalized.state === "held") { joins.push({ method: "cut", frames: 0 }); continue; }
+    const drawn = normalized.picture;
     if (drawn === null) return { kind: "held", reason: "sources_missing", detail: `The join from ${found.from} to ${found.to} cannot be drawn in the animatic.` };
-    const intent = state.artifacts.get(`transition-intent/${found.from}~${found.to}`)!;
-    refs.push({ artifactId: intent.artifactId, revision: intent.revision, digest: intent.digest });
+    if (found.kind === "intent") {
+      const intent = state.artifacts.get(`transition-intent/${found.from}~${found.to}`)!;
+      refs.push({ artifactId: intent.artifactId, revision: intent.revision, digest: intent.digest });
+    }
     joins.push(drawn.method === "effect" ? { method: "effect", effect: drawn.effect, frames: drawn.frames } : { method: drawn.method, frames: drawn.frames });
   }
   const shots: StudioAnimaticSources["shots"][number][] = [];

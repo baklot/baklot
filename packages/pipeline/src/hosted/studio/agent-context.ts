@@ -36,6 +36,7 @@ import { loadStudioReviewItems, readStudioReviewSound, readStudioReviewSource, s
 import { loadStageBindingSource, readStageCalls, stageBindingFrom, stageCallState, readStageNotes, readStageSourceFence, type StudioStageBinding, type StudioStageBindingSource, type StudioStageSourceFence } from "./stage-calls.ts";
 import { effectiveStageDefinition, loadStudioStageRegistry, studioEvidenceStation, studioStageNotApplicable, type StudioStageRegistry, type StudioStageScope } from "./stage-registry.ts";
 import { studioStageModuleFor } from "./stages/modules.ts";
+import { studioStageInputsFor, studioTransitionsRole } from "./joins/applicability.ts";
 
 export type StudioAgentContextPart = StudioModelPart;
 export type StudioAgentContextResult =
@@ -402,10 +403,11 @@ export async function assembleAgentContext(rt: StudioRuntime, address: StudioAdd
   const selected: typeof source.snapshots[number][] = [];
   let needsMediaFacts = false;
   const inputMedia: { readonly stageId: CreativeStation; readonly ref: StudioAgentWorkRecord["bases"][number] }[] = [];
-  const inputIds = work.subject?.kind === "gate" ? [] : stage.inputs[0] === "*" ? registry.inPhaseOrder.filter((entry) => entry.id !== stage.id).map((entry) => entry.id) : stage.inputs;
-  const required = new Set<string>(studioAgentRequiredInputs(stage));
+  const inputIds = work.subject?.kind === "gate" ? [] : stage.inputs[0] === "*" ? registry.inPhaseOrder.filter((entry) => entry.id !== stage.id).map((entry) => entry.id)
+    : studioStageInputsFor(stage.id, stage.inputs.filter((id): id is CreativeStation => id !== "*"), view.state);
+  const required = new Set<string>(studioStageInputsFor(stage.id, studioAgentRequiredInputs(stage), view.state));
   for (const inputId of inputIds) {
-    if (inputId === "*") continue;
+    if (inputId === "bridges" && studioTransitionsRole(view.state) === "not_applicable") continue;
     const input = definition(inputId);
     const binding = await stageBindingFrom(rt.db, address, source, input, scope);
     if (!studioAgentInputAccepted(input, binding, await readStageCalls(rt.db, address, inputId), view)) {

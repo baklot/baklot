@@ -4,10 +4,11 @@ import type { StageCall } from "../../../../../core/src/studio/stage-call.ts";
 import type { StateDatabase } from "../../production-state.ts";
 import { readStudioArtifact } from "../artifact-store.ts";
 import { studioDigest, studioReviewConsumedPath } from "../contract.ts";
-import { openStudioCutReview } from "../controller.ts";
+import { openStudioCutReview, readStudioProductionView } from "../controller.ts";
 import { nowOf } from "../controller-core.ts";
 import { cutLockLine, cutLockReadiness } from "../editorial/readiness.ts";
 import { editorialMeasurements } from "../editorial/measurements.ts";
+import { studioTransitionsRole } from "../joins/applicability.ts";
 import { readStudioReviewChallenge, type StudioDecisionWritePreparation } from "../review.ts";
 import { prepareStudioRoundCall, recordStudioRoundCall, studioRoundView, type StudioRoundStage } from "../rounds.ts";
 import { readStageBinding, readStageCalls, readStageCallsHead, readStageSourceFence, stageCallState, type StudioStageCallsHead, type StudioStageSourceFence } from "../stage-calls.ts";
@@ -25,7 +26,7 @@ export const CUT_ROUND: StudioRoundStage = {
 };
 
 const CUT_INPUTS = ["cut", "continuity", "sound-edit"] as const;
-type CutInput = typeof CUT_INPUTS[number];
+type CutInput = typeof CUT_INPUTS[number] | "bridges";
 interface CutCallFence {
   readonly source: StudioStageSourceFence;
   readonly calls: readonly { readonly stageId: CutInput; readonly head: StudioStageCallsHead; readonly call: StageCall }[];
@@ -43,19 +44,24 @@ function waitingFor(stageId: CutInput): StudioStageCallRefused {
 export async function readCutLockCalls(rt: StudioRuntime, address: StudioAddress): Promise<CutCallFence> {
   const edit = await readStudioArtifact(rt.db, { ...address, artifactId: "edit-decision" });
   if (edit === null) throw new StudioStageCallRefused("not_ready", "Nothing is open for your call here yet.");
+  const before = await readStageSourceFence(rt.db, address, null);
+  const view = await readStudioProductionView(rt.db, address, rt.release ?? STUDIO_GATE_RELEASE);
+  const inputs: readonly CutInput[] = studioTransitionsRole(view.state) === "joins" ? [...CUT_INPUTS, "bridges"] : CUT_INPUTS;
   const registry = loadStudioStageRegistry();
   const calls: { stageId: CutInput; head: StudioStageCallsHead; call: StageCall; source: StudioStageSourceFence }[] = [];
-  for (const stageId of CUT_INPUTS) {
+  for (const stageId of inputs) {
     const { binding, source } = await readStageBinding(rt.db, address, registry.byId[stageId], rt.release ?? STUDIO_GATE_RELEASE);
     const head = await readStageCallsHead(rt.db, address, stageId);
     const call = stageCallState(await readStageCalls(rt.db, address, stageId, head), binding.digest);
     const ref = binding.artifacts.find((item) => item.artifactId === "edit-decision");
-    if (!head || !call || call.call !== "accept" || call.actor.kind !== "person" || call.version !== edit.revision.revision
-      || !ref || ref.revision !== edit.revision.revision || ref.digest !== edit.revision.digest) throw waitingFor(stageId);
+    if (!head || !call || call.call !== "accept" || call.actor.kind !== "person"
+      || stageId !== "bridges" && (call.version !== edit.revision.revision
+        || !ref || ref.revision !== edit.revision.revision || ref.digest !== edit.revision.digest)) throw waitingFor(stageId);
     calls.push({ stageId, head, call, source });
   }
   const source = calls[0]!.source;
-  if (calls.some((item) => stableSource(item.source) !== stableSource(source))
+  if (before.artifacts !== source.artifacts || before.production !== source.production || before.controller !== source.controller
+    || calls.some((item) => stableSource(item.source) !== stableSource(source))
     || stableSource(await readStageSourceFence(rt.db, address, source.series?.id ?? null)) !== stableSource(source))
     throw new StudioStageCallRefused("view_changed", "The cut changed while its calls were read.");
   return { source, calls: calls.map(({ stageId, head, call }) => ({ stageId, head, call })) };
@@ -103,9 +109,9 @@ export const decision: StudioStageDecisionHandler = {
     }
   },
   async prepare(rt, address, input) {
+    const fence = await readCutLockCalls(rt, address);
     const readiness = await cutLockReadiness(rt, address, input.person, { release: rt.release ?? STUDIO_GATE_RELEASE, agentGrants: [] });
     if (!readiness.ready) throw new StudioStageCallRefused("not_ready", readiness.why ?? "The cut is not ready.");
-    const fence = await readCutLockCalls(rt, address);
     return prepareStudioRoundCall(fencedCutRuntime(rt, address, fence), address, cutRound(fence), { person: input.person, viewDigest: input.viewDigest, call: input.call, reason: input.reason });
   },
   async prepared(rt, address, challengeId) {
@@ -118,9 +124,9 @@ export const decision: StudioStageDecisionHandler = {
     return { call: challenge.challenge.decision === "approve" ? "accept" : "send_back" };
   },
   async record(rt, address, input, options) {
+    const fence = await readCutLockCalls(rt, address);
     const readiness = await cutLockReadiness(rt, address, input.person, { release: rt.release ?? STUDIO_GATE_RELEASE, agentGrants: [] });
     if (!readiness.ready) throw new StudioStageCallRefused("not_ready", readiness.why ?? "The cut is not ready.");
-    const fence = await readCutLockCalls(rt, address);
     const prepareWrites: StudioDecisionWritePreparation = Object.assign(async (reader: Parameters<StudioDecisionWritePreparation>[0], decisions: Parameters<StudioDecisionWritePreparation>[1]) => {
       const [cut, sound] = await Promise.all([readStageAgentState(reader, address, "cut"), readStageAgentState(reader, address, "sound-edit")]);
       await assertCutLockCalls(reader, address, fence);
