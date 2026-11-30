@@ -135,6 +135,7 @@ export async function advanceStudioDeliveryWork(rt: StudioRuntime, address: Stud
   const production = await rt.db.get<Production>(hostedProductionPath(address.accountId, address.productionId));
   if (!production || isImportedState(production.state) || !isStudioState(production.state)) return [];
   const epoch = (await assertStudioWorkActive(rt.db, address, options.expectedEpoch)).epoch;
+  if (act.kind === "resume" && epoch !== act.holdId) await assertStudioWorkActive(rt.db, address, act.holdId);
   const kinds = ["masters", "package"] as const;
   const candidates = await Promise.all(kinds.map((kind) => {
     if (act.kind === "resume" && !act.entries.some((entry) => entry.kind === kind)) return null;

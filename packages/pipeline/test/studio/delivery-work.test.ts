@@ -200,6 +200,13 @@ describe("delivery work", () => {
     expect(id).toBeDefined();
     expect(await readLatestStudioDeliveryWork(db, address, "masters")).toMatchObject({ workId: id, epoch: holdId });
   });
+  test("a resume act cannot queue work under a different hold epoch", async () => {
+    const { rt, db } = await setup();
+    await setHold(db, released);
+    const resume = { kind: "resume", holdId: "5f04ebf8-5ad5-4fde-aafb-3dbc600eecbd", person, entries: [{ kind: "masters", inputDigest: digest, prior: null }] } as const;
+    await expect(advanceStudioDeliveryWork(rt, address, resume)).rejects.toThrow("work_epoch_changed");
+    expect(await readLatestStudioDeliveryWork(db, address, "masters")).toBeNull();
+  });
   test("expired claim cannot publish or settle", async () => {
     const { rt, db, advance } = await setup();
     const [id] = await advanceStudioDeliveryWork(rt, address, act);
