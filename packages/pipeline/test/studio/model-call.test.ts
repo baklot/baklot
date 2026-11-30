@@ -286,6 +286,25 @@ async function firstOperation(h: { db: StateDatabase; address: { accountId: stri
 }
 
 describe("hosted studio model calls", () => {
+ test("a wire clearance cannot authorize a different prepared transport", async () => {
+  const h = await harness({ keys: ["gemini"], models: [GEMINI] });
+  let refusal = "";
+  const port: StudioModelPort = {
+   ...h.port,
+   async send(_call, options) {
+    const other = h.port.prepare(GEMINI, h.request.operationClass, {
+     instructions: "A different request.", parts: [{ kind: "text", text: "Different material." }],
+     schema: h.request.schema, maxOutputTokens: h.request.maxOutputTokens,
+    });
+    try { return await h.port.send(other, options); }
+    catch (error) { refusal = error instanceof Error ? error.message : String(error); throw error; }
+   },
+  };
+  await expect(callStudioModel(h.db, h.address, h.claim, h.request, port, h.options)).rejects.toMatchObject({ code: "submission_unknown" });
+  expect(refusal).toBe("recording consent wire clearance unavailable");
+  expect(h.gemini.generations).toHaveLength(0);
+ });
+
  test("a hold after nonce consumption stops the actual send and leaves the admitted operation untouched", async () => {
   const h = await harness({ keys: ["gemini"], models: [GEMINI] });
   const hold = { format: STUDIO_RESUME_HOLD_FORMAT, holdId: "77777777-7777-4777-8777-777777777777", archivedAt: "2026-11-20T00:00:00.000Z", archivedBy: { kind: "person", accountId: h.address.accountId }, source: { kind: "legacy_archive_entry" }, state: "held" };
