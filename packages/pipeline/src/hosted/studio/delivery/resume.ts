@@ -1,8 +1,10 @@
 import type { DeliveryWorkHead } from "../../../../../core/src/studio/delivery-work.ts";
-import { hostedProductionPath, StateConflict, type StateTransaction } from "../../production-state.ts";
+import { hostedProductionPath, StateConflict, type Production, type StateTransaction } from "../../production-state.ts";
 import { canonicalStateJson } from "../../state-values.ts";
 import { studioDigest, type StudioRuntime } from "../contract.ts";
 import type { StudioAddress } from "../controller-core.ts";
+import { isStudioState } from "../kind.ts";
+import { isImportedState } from "../imported-kind.ts";
 import { readStudioResumeHold, StudioWorkStopped, type StudioResumeItem } from "../resume-hold.ts";
 import { studioMastersStart } from "./masters.ts";
 import { studioPackageStart } from "./package.ts";
@@ -30,13 +32,15 @@ export interface StudioDeliveryContinuation {
 
 /** Capture the work head and its records before the snapshot transaction, then fence the exact values it used. */
 export async function prepareStudioDeliveryContinuation(rt: StudioRuntime, address: StudioAddress): Promise<StudioDeliveryContinuation> {
-  const headPath = `${hostedProductionPath(address.accountId, address.productionId)}/deliveryWork/head`;
-  const head = await rt.db.get<DeliveryWorkHead>(headPath);
+  const productionPath = hostedProductionPath(address.accountId, address.productionId);
+  const headPath = `${productionPath}/deliveryWork/head`;
+  const [head, production] = await Promise.all([rt.db.get<DeliveryWorkHead>(headPath), rt.db.get<Production>(productionPath)]);
+  const eligible = production !== null && !isImportedState(production.state) && isStudioState(production.state);
   const entries: StudioResumeDelivery[] = [];
   const rows: { stageId: "master-spec" | "package"; item: StudioResumeItem }[] = [];
   const records: { path: string; value: unknown }[] = [];
   for (const kind of ["masters", "package"] as const) {
-    const candidate = await (kind === "masters" ? studioMastersStart : studioPackageStart)(rt, address);
+    const candidate = eligible ? await (kind === "masters" ? studioMastersStart : studioPackageStart)(rt, address) : null;
     const previous = await readLatestStudioDeliveryWork(rt.db, address, kind);
     const id = head?.latest[kind] ?? null;
     if (id !== (previous?.workId ?? null)) throw new StateConflict("resume snapshot moved");
