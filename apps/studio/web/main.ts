@@ -409,7 +409,7 @@ async function renderSetup(context: RouteContext, signedIn: SessionView, focus: 
   if (context.signal.aborted) return;
   drawChrome({ place: "setup" });
   show("setup", "Set up your studio", [setupScreen(view, signedIn, use, (next) => {
-    rereadWith(context, "/account/setup", new URLSearchParams(next === "commercial" ? {} : { use: next }), (again, nextFocus) => renderSetup(again, signedIn, nextFocus), `#setup-use-${next}`);
+    rereadWith(context, "/account/setup", () => new URLSearchParams(next === "commercial" ? {} : { use: next }), (again, nextFocus) => renderSetup(again, signedIn, nextFocus), `#setup-use-${next}`);
   })], { keepScroll: focus !== null });
   if (focus !== null) document.querySelector<HTMLElement>(focus)?.focus();
 }
