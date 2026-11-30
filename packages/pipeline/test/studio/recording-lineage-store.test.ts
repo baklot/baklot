@@ -61,6 +61,11 @@ test("content lineage resolves a passage by its digest and a picture timeline na
     expect(await studioContentLineage(counting, w.address, "timeline", picture)).toEqual([]);
     expect(reads).toBe(0);
     expect(studioRecordingRefsIn(picture)).toEqual([]);
+    // A picture production's timeline with a passage (narration over a cut) is neither resolved nor refused.
+    const pictureWorld = await audioRecordingFixture({ picture: true });
+    try {
+      expect(await studioContentLineage(pictureWorld.db, pictureWorld.address, "timeline", { ...cut.timeline })).toEqual([]);
+    } finally { await pictureWorld.close(); }
     expect(STUDIO_RECORDING_LINEAGE.timeline).toEqual({ from: "content" });
   } finally { await w.close(); }
 }, 60_000);

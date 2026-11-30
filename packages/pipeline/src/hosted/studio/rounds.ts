@@ -350,7 +350,8 @@ async function roundSnapshot(rt: StudioRuntime, address: StudioAddress, person: 
   const refs = artifact ? [{ artifactId: artifact.artifactId, revision: artifact.revision, digest: artifact.digest }] : [];
   const reviewSource = production.state.medium === "audio" && media.target && media.read
     ? await studioDecisionReviewSource(rt, address, media.target.stageId, media.target.version, media.read.record.id) : null;
-  const consent = await prepareStudioDecisionConsent(rt, address, { refs, reviewSource });
+  const consent: StudioConsentFence = production.state.medium === "audio"
+    ? await prepareStudioDecisionConsent(rt, address, { refs, reviewSource }) : { medium: "picture" };
   const snapshot: RoundSnapshot = { access, eligible, notes, items, source: loaded.source, noteHead, callHead, stageId: round.stageId, media, consent,
     standing: { live, frozen: record === null ? null : rosterOf(record.version.eligibleReviewersByRole), current: roundCurrentOf(review, round), versionCurrent },
     fence: studioDigest({ artifacts: loaded.source.artifacts, noteHead, callHead, policyVersion: production.state.policy.version, media }),
@@ -532,10 +533,10 @@ export async function recordStudioRoundCall(rt: StudioRuntime, address: StudioAd
   const guarded: StateDatabase = {
     get: rt.db.get.bind(rt.db), listActions: rt.db.listActions.bind(rt.db),
     transaction: (body) => rt.db.transaction(async (tx) => {
-      await assertRoundSnapshot(tx, address, snapshot, call === "accept", rt.clock);
       if (await tx.get(studioReviewConsumedPath(address.accountId, address.productionId, input.challengeId)) !== null) {
         throw new StudioDecisionRefused("challenge_consumed", "the challenge was already consumed");
       }
+      await assertRoundSnapshot(tx, address, snapshot, call === "accept", rt.clock);
       return body(tx);
     }),
   };

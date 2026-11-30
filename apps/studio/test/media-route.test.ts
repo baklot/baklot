@@ -590,7 +590,7 @@ describe("studio media route", () => {
           const held = await readScopedStudioStageView(rt, access, "screening", OPTIONS, ownerAgentGrants);
           expect({ raw: rawHeld.status, review: reviewHeld.status, proxy: proxyHeld.status, made: held.made }).toMatchObject({
             raw: 404, review: 404, proxy: 404,
-            made: { kind: "document", blocks: [{ type: "read", text: "Words withheld because consent is not on record." }] },
+            made: { kind: "document", blocks: [{ type: "read", text: "A recording in this version no longer has consent, so it is held. Replace the recording on Recording to go on." }] },
           });
           for (const response of [rawHeld, reviewHeld, proxyHeld]) expectError(response, 404, "not_found");
         });

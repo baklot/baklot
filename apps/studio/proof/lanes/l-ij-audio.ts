@@ -672,7 +672,16 @@ async function runAudio(stack: LaneStack): Promise<readonly string[]> {
       }
       const accepted = await decide(page, root, "cut");
       requireThat(accepted.ok, `First cut could not be accepted over HTTP: ${accepted.detail}`);
+      // A derived document (captions, the edit's measures) can land between the page load and the click: the call is then refused as view_changed, as a
+      // person's would be, and the page is read again and clicked again.
       const clickCall = async (id: string, passkey: boolean) => {
+        for (let attempt = 1; ; attempt++) {
+          const outcome = await clickCallOnce(id, passkey, attempt < 3);
+          if (outcome !== "view_changed") return;
+          await Bun.sleep(1500);
+        }
+      };
+      const clickCallOnce = async (id: string, passkey: boolean, retryable: boolean): Promise<"done" | "view_changed"> => {
         const first = await waitStage(page, root, id, (view) => view.call.kind === "decide" && view.call.accept.enabled);
         await page.goto(`${stack.local.origin}/studio/${encodeURIComponent(productionId)}/${id}`, { waitUntil: "load" });
         await page.waitForSelector(`main[data-screen="${id}"][data-ready="true"]`);
@@ -680,6 +689,7 @@ async function runAudio(stack: LaneStack): Promise<readonly string[]> {
         const shown = await stageJson<StudioStageView>(page, `${root}/stages/${id}`);
         await page.locator('[data-action="accept"]').click();
         const result = await done;
+        if (result.status() === 409 && retryable && (await result.text()).includes("view_changed")) return "view_changed";
         if (result.status() !== 200) {
           // Name what moved between the view the page carried and the view now, so a refusal is a diagnosis and not a flake.
           const now = await stageJson<StudioStageView>(page, `${root}/stages/${id}`);
@@ -694,6 +704,7 @@ async function runAudio(stack: LaneStack): Promise<readonly string[]> {
           walk("view(first ready read -> now)", first, now);
           throw new Error(`${id} accept refused: ${result.status()} ${await result.text()}; moved since the page load: ${moved.slice(0, 12).join(" | ") || "nothing visible"}`);
         }
+        return "done";
       };
       await clickCall("continuity", false);
       await clickCall("sound-edit", false);

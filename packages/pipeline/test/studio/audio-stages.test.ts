@@ -54,11 +54,15 @@ async function world() {
   cleanup.push(w.close);
   const previous = await readStudioArtifact(w.db, { ...w.address, artifactId: "recording-plan" });
   if (!previous) throw new Error("recording plan missing");
-  await writeStudioArtifact(w.db, { ...w.address, artifactId: "recording-plan", type: "recording-plan", baseRevision: previous.pointer.revision,
-    content: { schemaVersion: 1, recordings: [
+  await writeStudioArtifact(w.db, {
+    ...w.address, artifactId: "recording-plan", type: "recording-plan", baseRevision: previous.pointer.revision,
+    content: {
+      schemaVersion: 1, recordings: [
       { id: AUDIO_ID, order: 1, segmentId: STUDIO_STARTER.sceneId, where: "Studio", speakerIds: ["guest-a", "guest-b"], lineIds: [STUDIO_STARTER.beatId], targetSeconds: 30 },
       { id: "outro", order: 2, segmentId: STUDIO_STARTER.sceneId, where: "Remote", speakerIds: ["guest-b"], lineIds: [], targetSeconds: 90 },
-    ] }, author: w.person, origin: "human_edit", summary: "Two recording fixture." }, { clock: AUDIO_CLOCK });
+      ]
+    }, author: w.person, origin: "human_edit", summary: "Two recording fixture."
+  }, { clock: AUDIO_CLOCK });
   return w;
 }
 
@@ -186,10 +190,12 @@ describe("sound-only studio stage modules", () => {
     const ctx = await context(w, "shot-plan");
     const script = ctx.binding.artifacts.get("script")!.content as { scenes: { heading: string }[] };
     expect(madeBlocks(await STUDIO_AUDIO_STAGE_MODULES["shot-plan"]!.made(ctx))).toEqual([
-      { type: "table", head: ["Recording", "Part", "Who is heard", "Where", "Length"], rows: [
+      {
+        type: "table", head: ["Recording", "Part", "Who is heard", "Where", "Length"], rows: [
         [AUDIO_ID, script.scenes[0]!.heading, "Ana Ruiz, Ben Reed", "Studio", "0:30"],
         ["outro", script.scenes[0]!.heading, "Ben Reed", "Remote", "1:30"],
-      ] },
+        ]
+      },
       { type: "rows", rows: [["Total", "2.0 minutes"]] },
     ]);
     for (const [seconds, expected] of [[12, "0.2 minutes"], [60, "1 minute"], [615, "10 minutes"]] as const) {
@@ -249,10 +255,13 @@ describe("sound-only studio stage modules", () => {
     await w.db.transaction(async (tx) => tx.set(studioAnimaticEvidencePath(w.address, 1), {
       format: "studio-animatic-evidence-v1", planRevision: 1, measurement, timeline: "{}", media: {},
       render: { renderId: `render_${"a".repeat(32)}`, program: { digest: media.digest, bytes: media.bytes, mediaType: "audio/mp4" } },
-      audio: { cueSheet: { rate: 48_000, totalSamples: 96_000,
+      audio: {
+        cueSheet: {
+          rate: 48_000, totalSamples: 96_000,
         lines: [{ lineId: "line-1", recordingId: AUDIO_ID, startSample: 0, endSample: 23_040 }],
         relations: [{ from: AUDIO_ID, to: "outro", relation: "none", overlapSamples: 0, atSample: 48_000 }],
-      }, reviewSource: source },
+        }, reviewSource: source
+      },
     }));
     expect(STUDIO_AUDIO_STAGE_MODULES.screening!.waitingLine!(await context(w, "screening"))).toBeNull();
     const screening = await STUDIO_AUDIO_STAGE_MODULES.screening!.made(await context(w, "screening"));
@@ -275,8 +284,10 @@ describe("sound-only studio stage modules", () => {
     const w = await world();
     const brief = await readStudioArtifact(w.db, { ...w.address, artifactId: "brief" });
     if (!brief || !brief.content || typeof brief.content !== "object" || Array.isArray(brief.content)) throw new Error("brief missing");
-    await writeStudioArtifact(w.db, { ...w.address, artifactId: "brief", type: "brief", baseRevision: brief.revision.revision,
-      content: { ...brief.content, form: "podcast" }, author: w.person, origin: "human_edit", summary: "Audio brief." }, { clock: AUDIO_CLOCK });
+    await writeStudioArtifact(w.db, {
+      ...w.address, artifactId: "brief", type: "brief", baseRevision: brief.revision.revision,
+      content: { ...brief.content, form: "podcast" }, author: w.person, origin: "human_edit", summary: "Audio brief."
+    }, { clock: AUDIO_CLOCK });
     await w.grant("person-a"); await w.grant("person-b");
     const added = await addStudioRecording(w.rt, w.address, w.input);
     // The intake fixture needs only a locked station; the agent view evaluates the full workflow.
@@ -299,9 +310,11 @@ describe("sound-only studio stage modules", () => {
       const copy = await w.store.put({ ...w.address, unitId: `review-media/${stageId}`, operation: requested.id }, Buffer.from(`review ${stageId}`), "audio/mp4");
       const state: ReviewMediaState = {
         schemaVersion: 1, state: "finished", attempt: 1, runner: null, leaseUntil: null, updatedAt: new Date(AUDIO_CLOCK()).toISOString(), failure: null,
-        outputs: { rate: 30, frames: 30, timeline: { digest: copy.digest, bytes: copy.bytes },
+        outputs: {
+          rate: 30, frames: 30, timeline: { digest: copy.digest, bytes: copy.bytes },
           proxies: [{ key: "DEFAULT_MEDIA", digest: copy.digest, bytes: copy.bytes, mediaType: "audio/mp4", frames: 30, width: null, height: null, audio: true, keyframeInterval: null, bFrames: 0, moovFirst: true }],
-          windows: [], tool: { name: "ffmpeg", version: "fixture" }, preview: null, strip: null },
+          windows: [], tool: { name: "ffmpeg", version: "fixture" }, preview: null, strip: null
+        },
       };
       await w.db.transaction(async (tx) => tx.set(`${hostedProductionPath(w.address.accountId, w.address.productionId)}/reviewMedia/${requested.id}/state/current`, state));
       const input = { stageId, subject: { kind: "revision" as const, ...subject }, version: null };
@@ -315,8 +328,10 @@ describe("sound-only studio stage modules", () => {
     const recordingInput = await assertReady("voice", { artifactId: "recording-set", revision: set.revision.revision, digest: set.revision.digest }, recording);
 
     const rough = await w.store.put({ ...w.address, unitId: "intent", operation: "rough-review" }, Buffer.from("{}"), "audio/mp4");
-    const animatic = await writeStudioArtifact(w.db, { ...w.address, artifactId: "animatic", type: "animatic", baseRevision: null,
-      content: null, digest: rough.digest, author: w.person, origin: "human_edit", summary: "Listening rough." }, { clock: AUDIO_CLOCK });
+    const animatic = await writeStudioArtifact(w.db, {
+      ...w.address, artifactId: "animatic", type: "animatic", baseRevision: null,
+      content: null, digest: rough.digest, author: w.person, origin: "human_edit", summary: "Listening rough."
+    }, { clock: AUDIO_CLOCK });
     const ref = { artifactId: "animatic", revision: animatic.revision, digest: animatic.digest };
     const listening: StudioReviewSource = {
       schemaVersion: 1, productionId: w.address.productionId, stageId: "screening", version: ref.revision, label: "Version 1", title: "The listening rough",
@@ -346,14 +361,18 @@ describe("sound-only studio stage modules", () => {
     const w = await world();
     await w.grant("person-a");
     const initial = madeBlocks(await STUDIO_AUDIO_STAGE_MODULES.voice!.made(await context(w, "voice")));
-    expect(initial[0]).toEqual({ type: "table", head: ["Recording", "Who is heard", "Length", "Consent", "Words"], rows: [
+    expect(initial[0]).toEqual({
+      type: "table", head: ["Recording", "Who is heard", "Length", "Consent", "Words"], rows: [
       [AUDIO_ID, "Ana Ruiz, Ben Reed", "Not recorded", "Missing", "Writing down the words."],
       ["outro", "Ben Reed", "Not recorded", "Missing", "Writing down the words."],
-    ] });
-    expect(initial[1]).toEqual({ type: "uploads", items: [
+      ]
+    });
+    expect(initial[1]).toEqual({
+      type: "uploads", items: [
       { id: AUDIO_ID, label: `${AUDIO_ID}: Ana Ruiz, Ben Reed`, line: "Waiting for the file.", action: "add", path: `/api/studio/productions/${w.address.productionId}/recordings/${AUDIO_ID}/files/sha256/`, accept: STUDIO_RECORDING_MEDIA_TYPES },
       { id: "outro", label: "outro: Ben Reed", line: "Waiting for the file.", action: "add", path: `/api/studio/productions/${w.address.productionId}/recordings/outro/files/sha256/`, accept: STUDIO_RECORDING_MEDIA_TYPES },
-    ] });
+      ]
+    });
     await w.grant("person-b");
     const covered = madeBlocks(await STUDIO_AUDIO_STAGE_MODULES.voice!.made(await context(w, "voice")));
     expect(table(covered[0]).rows[0]![3]).toBe("On record: Commercial use allowed, Commercial use allowed");
@@ -467,11 +486,15 @@ describe("sound-only studio stage modules", () => {
     const recordingPlan = await readStudioArtifact(w.db, { ...w.address, artifactId: "recording-plan" });
     const set = await readStudioArtifact(w.db, { ...w.address, artifactId: "recording-set" });
     if (!recordingPlan || !set) throw new Error("recording or plan missing");
-    await writeStudioArtifact(w.db, { ...w.address, artifactId: "recording-plan", type: "recording-plan", baseRevision: recordingPlan.pointer.revision,
-      content: { schemaVersion: 1, recordings: [
+    await writeStudioArtifact(w.db, {
+      ...w.address, artifactId: "recording-plan", type: "recording-plan", baseRevision: recordingPlan.pointer.revision,
+      content: {
+        schemaVersion: 1, recordings: [
         { id: AUDIO_ID, order: 1, segmentId: STUDIO_STARTER.sceneId, where: "Studio", speakerIds: ["guest-a"], lineIds: [STUDIO_STARTER.beatId], targetSeconds: 30 },
         { id: "outro", order: 2, segmentId: STUDIO_STARTER.sceneId, where: "Remote", speakerIds: ["guest-b"], lineIds: [], targetSeconds: 90 },
-      ] }, author: w.person, origin: "human_edit", summary: "Removed a speaker from the plan." }, { clock: AUDIO_CLOCK });
+        ]
+      }, author: w.person, origin: "human_edit", summary: "Removed a speaker from the plan."
+    }, { clock: AUDIO_CLOCK });
     expect((await readStudioArtifact(w.db, { ...w.address, artifactId: "recording-set" }))?.pointer).toEqual(set.pointer);
     expect(await STUDIO_AUDIO_STAGE_MODULES.voice!.reviewSource!(rt, w.address, added.setRevision, "voice")).not.toBeNull();
     expect(await readStudioTranscripts(w.db, w.address, AUDIO_CLOCK)).toEqual([transcript]);
@@ -488,7 +511,9 @@ describe("sound-only studio stage modules", () => {
     expect(JSON.stringify(pages)).not.toContain("Private words");
     expect(JSON.stringify(pages)).toContain("Words withheld");
     expect((await studioPlayerMade(rt, w.address, { stageId: "voice", madeBy: maker, title: "The recordings", focus: "sound", versions: [added.setRevision] })).player.records).not.toContain(requested.id);
-    await expect(requestStudioReviewMedia(rt, w.address, source, null)).rejects.toMatchObject({ code: "invalid_source" });
+    await expect(requestStudioReviewMedia(rt, w.address, source, null)).rejects.toMatchObject({
+      name: "StudioConsentHeld", reason: "rights_withdrawn", withdrawnAt: new Date(AUDIO_NOW - 1000).toISOString(),
+    });
   });
 
   test("an older take also requires speakers added to the current plan", async () => {
@@ -496,12 +521,16 @@ describe("sound-only studio stage modules", () => {
     await w.grant("person-a"); await w.grant("person-b");
     const existing = await readStudioArtifact(w.db, { ...w.address, artifactId: "recording-plan" });
     if (!existing) throw new Error("recording plan missing");
-    const oneSpeaker = { schemaVersion: 1, recordings: [
+    const oneSpeaker = {
+      schemaVersion: 1, recordings: [
       { id: AUDIO_ID, order: 1, segmentId: STUDIO_STARTER.sceneId, where: "Studio", speakerIds: ["guest-a"], lineIds: [STUDIO_STARTER.beatId], targetSeconds: 30 },
       { id: "outro", order: 2, segmentId: STUDIO_STARTER.sceneId, where: "Remote", speakerIds: ["guest-b"], lineIds: [], targetSeconds: 90 },
-    ] };
-    const edited = await writeStudioArtifact(w.db, { ...w.address, artifactId: "recording-plan", type: "recording-plan", baseRevision: existing.pointer.revision,
-      content: oneSpeaker, author: w.person, origin: "human_edit", summary: "One planned speaker." }, { clock: AUDIO_CLOCK });
+      ]
+    };
+    const edited = await writeStudioArtifact(w.db, {
+      ...w.address, artifactId: "recording-plan", type: "recording-plan", baseRevision: existing.pointer.revision,
+      content: oneSpeaker, author: w.person, origin: "human_edit", summary: "One planned speaker."
+    }, { clock: AUDIO_CLOCK });
     const first = await addFile(w, AUDIO_ID, 1, "first recording");
     await cite(w, AUDIO_ID, 1, "guest-a", "person-a");
     await setRecordings(w, [{ recordingId: AUDIO_ID, file: first }]);
@@ -509,9 +538,11 @@ describe("sound-only studio stage modules", () => {
     await cite(w, AUDIO_ID, 2, "guest-a", "person-a");
     await setRecordings(w, [{ recordingId: AUDIO_ID, file: second }]);
     expect(await STUDIO_AUDIO_STAGE_MODULES.voice!.reviewSource!(w.rt, w.address, 1, "voice")).not.toBeNull();
-    await writeStudioArtifact(w.db, { ...w.address, artifactId: "recording-plan", type: "recording-plan", baseRevision: edited.revision,
+    await writeStudioArtifact(w.db, {
+      ...w.address, artifactId: "recording-plan", type: "recording-plan", baseRevision: edited.revision,
       content: { ...oneSpeaker, recordings: [{ ...oneSpeaker.recordings[0]!, speakerIds: ["guest-a", "guest-b"] }, oneSpeaker.recordings[1]!] },
-      author: w.person, origin: "human_edit", summary: "Added a planned speaker." }, { clock: AUDIO_CLOCK });
+      author: w.person, origin: "human_edit", summary: "Added a planned speaker."
+    }, { clock: AUDIO_CLOCK });
     expect(await STUDIO_AUDIO_STAGE_MODULES.voice!.reviewSource!(w.rt, w.address, 1, "voice")).toBeNull();
     expect(await STUDIO_AUDIO_STAGE_MODULES.voice!.reviewSource!(w.rt, w.address, 2, "voice")).toBeNull();
     await cite(w, AUDIO_ID, 1, "guest-b", "person-b");
@@ -566,7 +597,9 @@ describe("sound-only studio stage modules", () => {
     expect((await studioPlayerMade(rt, w.address, { stageId: "voice", madeBy: maker, title: "The recordings", focus: "sound", versions: [2] })).player.records).toContain(requested.id);
     await w.withdraw("person-a");
     expect((await studioPlayerMade(rt, w.address, { stageId: "voice", madeBy: maker, title: "The recordings", focus: "sound", versions: [2] })).player.records).toEqual([]);
-    await expect(requestStudioReviewMedia(rt, w.address, source, null)).rejects.toMatchObject({ code: "invalid_source" });
+    await expect(requestStudioReviewMedia(rt, w.address, source, null)).rejects.toMatchObject({
+      name: "StudioConsentHeld", reason: "rights_withdrawn", withdrawnAt: new Date(AUDIO_NOW - 1000).toISOString(),
+    });
   });
 
   test("an expired superseded take does not hold a synthetic listening rough review copy", async () => {
@@ -577,10 +610,12 @@ describe("sound-only studio stage modules", () => {
       schemaVersion: 1 as const, productionId: w.address.productionId, stageId: "screening" as const, version: 1,
       label: "Version 1", title: "The listening rough", rate: 25, frames: 50,
       programs: [{ key: "DEFAULT_MEDIA" as const, digest: media.digest, mediaType: "audio/mp4" }],
-      tracks: [{ id: "A1", kind: "Audio" as const, label: "Voices", items: [{
+      tracks: [{
+        id: "A1", kind: "Audio" as const, label: "Voices", items: [{
         id: "line", label: "Line", description: null, start: 0, duration: 50,
         source: { artifactId: "animatic", revision: 1, digest: media.digest, start: 0, duration: 50 },
-      }] }], markers: [], joins: null,
+        }]
+      }], markers: [], joins: null,
     };
     if (!w.rt.media) throw new Error("media unavailable");
     const rt: StudioReviewRuntime = { ...w.rt, media: w.rt.media };
@@ -596,29 +631,40 @@ describe("sound-only studio stage modules", () => {
     await setRecordings(w, [{ recordingId: AUDIO_ID, file }]);
     const first = await w.store.put({ ...w.address, unitId: "intent", operation: "rough-with-voice" }, Buffer.from("rough with recorded voice"), "audio/mp4");
     const second = await w.store.put({ ...w.address, unitId: "intent", operation: "rough-with-parts" }, Buffer.from("rough with separate parts"), "audio/mp4");
-    await writeStudioArtifact(w.db, { ...w.address, artifactId: "animatic", type: "animatic", baseRevision: null, content: null, digest: first.digest,
-      author: w.person, origin: "human_edit", summary: "Rough with voice.", inputs: [file] }, { clock: AUDIO_CLOCK });
-    await writeStudioArtifact(w.db, { ...w.address, artifactId: "animatic", type: "animatic", baseRevision: 1, content: null, digest: second.digest,
-      author: w.person, origin: "human_edit", summary: "Rough with parts.", inputs: [] }, { clock: AUDIO_CLOCK });
+    await writeStudioArtifact(w.db, {
+      ...w.address, artifactId: "animatic", type: "animatic", baseRevision: null, content: null, digest: first.digest,
+      author: w.person, origin: "human_edit", summary: "Rough with voice.", inputs: [file]
+    }, { clock: AUDIO_CLOCK });
+    await writeStudioArtifact(w.db, {
+      ...w.address, artifactId: "animatic", type: "animatic", baseRevision: 1, content: null, digest: second.digest,
+      author: w.person, origin: "human_edit", summary: "Rough with parts.", inputs: []
+    }, { clock: AUDIO_CLOCK });
     const source = (version: number, digest: string) => ({
       schemaVersion: 1 as const, productionId: w.address.productionId, stageId: "screening" as const, version,
       label: `Version ${version}`, title: "The listening rough", rate: 25, frames: 50,
       programs: [{ key: "DEFAULT_MEDIA" as const, digest, mediaType: "audio/mp4" }],
-      tracks: [{ id: "A1", kind: "Audio" as const, label: "Voices", items: [{
+      tracks: [{
+        id: "A1", kind: "Audio" as const, label: "Voices", items: [{
         id: "line", label: "Line", description: null, start: 0, duration: 50,
         source: { artifactId: "animatic", revision: version, digest, start: 0, duration: 50 },
-      }] }], markers: [], joins: null,
+        }]
+      }], markers: [], joins: null,
     });
     const fromInput = source(1, first.digest);
-    const fromPart = { ...source(2, second.digest), programs: [{ key: "DEFAULT_MEDIA" as const, mediaType: "audio/mp4" as const,
-      parts: [{ digest: second.digest, mediaType: "audio/mp4" as const }, { digest: file.digest, mediaType: "audio/wav" as const }] }] };
+    const fromPart = {
+      ...source(2, second.digest), programs: [{
+        key: "DEFAULT_MEDIA" as const, mediaType: "audio/mp4" as const,
+        parts: [{ digest: second.digest, mediaType: "audio/mp4" as const }, { digest: file.digest, mediaType: "audio/wav" as const }]
+      }]
+    };
     if (!w.rt.media) throw new Error("media unavailable");
     const rt: StudioReviewRuntime = { ...w.rt, media: w.rt.media };
     await requestStudioReviewMedia(rt, w.address, fromInput, null);
     await requestStudioReviewMedia(rt, w.address, fromPart, null);
     await w.withdraw("person-a");
-    await expect(requestStudioReviewMedia(rt, w.address, fromInput, null)).rejects.toMatchObject({ code: "invalid_source" });
-    await expect(requestStudioReviewMedia(rt, w.address, fromPart, null)).rejects.toMatchObject({ code: "invalid_source" });
+    const held = { name: "StudioConsentHeld", reason: "rights_withdrawn", withdrawnAt: new Date(AUDIO_NOW - 1000).toISOString() };
+    await expect(requestStudioReviewMedia(rt, w.address, fromInput, null)).rejects.toMatchObject(held);
+    await expect(requestStudioReviewMedia(rt, w.address, fromPart, null)).rejects.toMatchObject(held);
   });
 
   test("withdrawal prevents review copies and removes previously queued player records", async () => {
@@ -636,7 +682,9 @@ describe("sound-only studio stage modules", () => {
     const held = await studioPlayerMade(rt, w.address, { stageId: "voice", madeBy: maker, title: "The recordings", focus: "sound", versions: [1] });
     expect(held.player.records).toEqual([]);
     expect(held.player.timelines).toEqual([]);
-    await expect(requestStudioReviewMedia(rt, w.address, source, null)).rejects.toMatchObject({ code: "invalid_source" });
+    await expect(requestStudioReviewMedia(rt, w.address, source, null)).rejects.toMatchObject({
+      name: "StudioConsentHeld", reason: "rights_withdrawn", withdrawnAt: new Date(AUDIO_NOW - 1000).toISOString(),
+    });
   });
 
   test("Recording versions are sets; transcripts and cited consent follow the selected files", async () => {
@@ -665,9 +713,11 @@ describe("sound-only studio stage modules", () => {
     await cite(w, "outro", 1, "guest-b", "person-b");
     await setRecordings(w, [{ recordingId: AUDIO_ID, file: first }, { recordingId: "outro", file: second }]);
     const two = await STUDIO_AUDIO_STAGE_MODULES.voice!.reviewSource!(w.rt, w.address, 2, "voice");
-    expect(two?.programs).toEqual([{ key: "DEFAULT_MEDIA", mediaType: "audio/mp4", parts: [
+    expect(two?.programs).toEqual([{
+      key: "DEFAULT_MEDIA", mediaType: "audio/mp4", parts: [
       { digest: first.digest, mediaType: "audio/wav" }, { digest: second.digest, mediaType: "audio/wav" },
-    ] }]);
+      ]
+    }]);
     expect(validateReviewSource(two).valid).toBe(true);
     expect(await STUDIO_AUDIO_STAGE_MODULES.voice!.reviewSource!(w.rt, w.address, 1, "pages")).toBeNull();
     const malformed = await context(w, "voice");

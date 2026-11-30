@@ -588,7 +588,9 @@ describe("recording consent at worker boundaries", () => {
    const lease: AgentWorkLease = { owner: "assistant:test", claimId: "test", epoch: 1, expiresAtMs: AUDIO_NOW + 60_000, workEpoch: null };
    await expect(w.db.transaction((tx) => assertAgentWorkFenceInTransaction(tx, w.rt, w.address, fence, lease))).rejects.toThrow("work not found");
    await w.withdraw();
-   await expect(w.db.transaction((tx) => assertAgentWorkFenceInTransaction(tx, w.rt, w.address, fence, lease))).rejects.toThrow("binding_moved");
+   await expect(w.db.transaction((tx) => assertAgentWorkFenceInTransaction(tx, w.rt, w.address, fence, lease))).rejects.toMatchObject({
+    name: "StudioConsentHeld", reason: "rights_withdrawn", withdrawnAt: new Date(AUDIO_NOW - 1000).toISOString(),
+   });
   } finally { await w.close(); }
  });
 
@@ -599,7 +601,8 @@ describe("recording consent at worker boundaries", () => {
    const added = await addStudioRecording(w.rt, w.address, w.input);
    const file = { artifactId: added.artifactId, revision: added.revision, digest: `sha256:${w.input.hex}` };
    let calls = 0;
-   const port = studioMeasurePortOf({ db: w.db, media: w.store, clock: AUDIO_CLOCK, maxClockSkewMs: 1000,
+   const port = studioMeasurePortOf({
+    db: w.db, media: w.store, clock: AUDIO_CLOCK, maxClockSkewMs: 1000,
     worker: { async measure(request) { calls++; return { kind: "measure", operation: request.operation, skipped: [], checks: [] }; } },
     model: { port: studioModelPortOf(() => { throw new Error("model not expected"); }), keys: async () => null },
    });

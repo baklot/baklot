@@ -96,7 +96,7 @@ test.each([
      },
      create: tx.create.bind(tx), set: tx.set.bind(tx), delete: tx.delete.bind(tx),
     }));
-    const heldResult = typeof result === "object" && result !== null && "covered" in result && "history" in result;
+    const heldResult = typeof result === "object" && result !== null && "bound" in result && result.bound === true && "history" in result;
     const protectedHistory = heldResult && Array.isArray(result.history)
      && result.history.length >= scriptRevision.revision && result.history[scriptRevision.revision - 1] === true;
     if (grant && scriptRead && protectedHistory) protectedHistoryPrepared = true;

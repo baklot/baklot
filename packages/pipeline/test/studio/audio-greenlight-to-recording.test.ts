@@ -31,6 +31,8 @@ import { addStudioRecording } from "../../src/hosted/studio/audio/recordings.ts"
 import { makeStudioListeningRough } from "../../src/hosted/studio/audio/listening-rough.ts";
 import { readStudioTranscripts, transcribeStudioRecording } from "../../src/hosted/studio/audio/transcripts.ts";
 import { advanceEditorial } from "../../src/hosted/studio/editorial/advance.ts";
+import { studioAudioFirstCut } from "../../src/hosted/studio/editorial/audio-cut.ts";
+import { rederiveStudioEditDecision } from "../../src/hosted/studio/edit-decision.ts";
 import { lockStudioProduce } from "../../src/hosted/studio/lock.ts";
 import { studioRightsHistoryPath, studioRightsPath } from "../../src/hosted/studio/rights-ledger.ts";
 import type { RightsRecord } from "../../../core/src/studio/rights.ts";
@@ -60,8 +62,10 @@ async function passFixtureGate(db: StudioRuntime["db"], address: StudioAddress, 
   const lease = await new ProductionRepository(db, address.accountId, { maxClockSkewMs: 1_000, clock: AUDIO_CLOCK })
     .claim(address.productionId, enqueued.action.id, enqueued.production.revision, "audio-fixture", `claim-${enqueued.action.id}`, 60_000);
   if (lease === null) throw new Error("gate action could not be claimed");
-  await finishStudioGateAction(db, address, { lease, expectedRevision: enqueued.production.revision,
-    outcome: { result: "pass", evidenceId: enqueued.action.id, instrumentAvailable: true, detail: "Seeded fixture outcome, not a measured check." } }, leaseOptions);
+  await finishStudioGateAction(db, address, {
+    lease, expectedRevision: enqueued.production.revision,
+    outcome: { result: "pass", evidenceId: enqueued.action.id, instrumentAvailable: true, detail: "Seeded fixture outcome, not a measured check." }
+  }, leaseOptions);
 }
 
 async function approve(db: StudioRuntime["db"], address: StudioAddress, stage: "plan" | "screening", actor: typeof screener) {
@@ -109,16 +113,20 @@ describe("sound intent through recording with a worker-rendered seeded rough", (
         const state = await loadStudioBindingState(w.db, w.address, release);
         const binding = studioArtifactInputDigest(state, id);
         if (!binding.ok) throw new Error(binding.reasons.join("; "));
-        await writeStudioArtifact(w.db, { ...w.address, artifactId: id, type, baseRevision: null, content: null, digest: media.digest,
-          author: { kind: "system", component: "audio-proof-fixture" }, origin: "transform", summary: "Seeded local audio", inputs: [{ artifactId: "production-plan", revision: compiled.pointer.revision, digest: compiled.pointer.digest }], inputDigest: binding.digest }, { clock: AUDIO_CLOCK });
+        await writeStudioArtifact(w.db, {
+          ...w.address, artifactId: id, type, baseRevision: null, content: null, digest: media.digest,
+          author: { kind: "system", component: "audio-proof-fixture" }, origin: "transform", summary: "Seeded local audio", inputs: [{ artifactId: "production-plan", revision: compiled.pointer.revision, digest: compiled.pointer.digest }], inputDigest: binding.digest
+        }, { clock: AUDIO_CLOCK });
       }
       for (const id of ["pages", "bridges"] as const) {
         const { binding } = await readStageBinding(w.db, w.address, loadStudioStageRegistry().byId[id], release);
         const callId = `call_${id}`;
         await w.db.transaction(async (tx) => {
           tx.set(studioStageCallsHeadPath(w.address, id), { format: STUDIO_STAGE_CALL_HEAD_FORMAT, productionId: w.address.productionId, stageId: id, callIds: [callId] });
-          tx.set(studioStageCallPath(w.address, id, callId), { schemaVersion: 1, id: callId, productionId: w.address.productionId, stageId: id,
-            call: "accept", binding, version: null, noteIds: [], actor: w.person, createdAt: new Date(AUDIO_CLOCK()).toISOString() });
+          tx.set(studioStageCallPath(w.address, id, callId), {
+            schemaVersion: 1, id: callId, productionId: w.address.productionId, stageId: id,
+            call: "accept", binding, version: null, noteIds: [], actor: w.person, createdAt: new Date(AUDIO_CLOCK()).toISOString()
+          });
         });
       }
       const client = new IsolatedMediaClient(source, { localRunner: localInspectionRunner({ spawnChild: speech.spawn }) });
@@ -174,7 +182,18 @@ describe("sound intent through recording with a worker-rendered seeded rough", (
       expect(await canMakeFinal(editorial, w.address)).toMatchObject({ ok: false, line: "This stage waits for the picture lock: the picture has to stop changing first." });
       expect((await loadStudioRun(w.db, w.address, (await readStudioHead(w.db, w.address))!)).run.stations.find((station) => station.slug === "produce")?.status).not.toBe("locked");
 
-      // Recording consent holds the produce lock, ahead of the units' own gates: it is refused for the withdrawn consent, not for a unit that has not passed.
+      // A recording outside the edit is not the lock's subject. Once the take is cut in, its withdrawal must hold the lock.
+      await expect(lockStudioProduce(w.db, w.address, leaseOptions)).rejects.toMatchObject({ message: "produce is not locked: a unit has not passed" });
+      const file = { artifactId: added.artifactId, revision: added.revision, digest: `sha256:${hex}` };
+      const cut = studioAudioFirstCut([{ recordingId: "R01", order: 1, file, frames: 60 }], new Map(), 30);
+      if (!cut) throw new Error("audio cut missing");
+      for (const [artifactId, content] of [["timeline", cut.timeline], ["sound-edit", cut.soundEdit]] as const) {
+        await writeStudioArtifact(w.db, {
+          ...w.address, artifactId, type: artifactId, baseRevision: null,
+          content: content as unknown as Json, author: w.person, origin: "human_edit", summary: `Fixture ${artifactId}`
+        }, { clock: AUDIO_CLOCK });
+      }
+      await rederiveStudioEditDecision(w.db, w.address, { clock: AUDIO_CLOCK });
       await expect(lockStudioProduce(w.db, w.address, leaseOptions)).rejects.toMatchObject({ message: "produce is not locked: a unit has not passed" });
       const layer = { kind: "project" as const, projectId: "own" };
       await w.db.transaction(async (tx) => {

@@ -1,6 +1,7 @@
 import type { ArtifactRef, ArtifactType } from "../../../../../core/src/studio/common.ts";
 import type { StateTransaction } from "../../production-state.ts";
 import { StateValueIntegrityError } from "../../state-values.ts";
+import { productionMedium } from "../commission-store.ts";
 import { studioArtifactIndexPath, type StudioArtifactIndex } from "../contract.ts";
 
 /**
@@ -63,7 +64,9 @@ export async function studioContentLineage(reader: Pick<StateTransaction, "get">
   const refs = studioRecordingRefsIn(content);
   if (type === "timeline") {
     const passages = timelinePassages(content);
-    if (passages.length > 0) {
+    // A picture production's timeline can carry passages too (narration over a cut): they are not recordings, so nothing is resolved or refused for them.
+    // Only a timeline that has a passage reads the commission, so every other write reads nothing more than it did.
+    if (passages.length > 0 && await productionMedium(reader, address) === "audio") {
       const index = await reader.get<StudioArtifactIndex>(studioArtifactIndexPath(address.accountId, address.productionId, "recording"));
       const resolved = new Set<number>();
       for (const [artifactId, entry] of Object.entries(index?.entries ?? {})) {

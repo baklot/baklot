@@ -2071,17 +2071,21 @@ export async function prepareStudioStageDocumentHold<T extends Pick<StudioStageV
       ...(view.call.retry === undefined ? {} : { retry: view.call.retry }),
       ...(view.call.renderRetry === undefined ? {} : { renderRetry: view.call.renderRetry }),
     } : {};
-    return {
-      view: {
-        ...view, version: null,
-        status: { stamp: "held", word: "Held", line: STUDIO_RECORDING_HELD_LINE, links: [], engine: null },
-        call: { kind: "waiting", line: STUDIO_RECORDING_HELD_LINE, question: null, target: null, invite: null, links: [], ...recovery },
-        made: { kind: "document", madeBy: null, blocks: [{ type: "read", text: STUDIO_RECORDING_HELD_LINE }, ...uploads] },
-        madeWhen: null, notes: [], tools: [], agents: [], detailsNote: [], versions: [], files: [], inherited: [], share: null, change: null,
-        ...(view.candidate === undefined ? {} : { candidate: null }),
-      } as T,
-      assertCurrent,
-    };
+    const held = {
+      ...view, version: null,
+      status: { stamp: "held", word: "Held", line: STUDIO_RECORDING_HELD_LINE, links: [], engine: null },
+      call: { kind: "waiting", line: STUDIO_RECORDING_HELD_LINE, question: null, target: null, invite: null, links: [], ...recovery },
+      made: { kind: "document", madeBy: null, blocks: [{ type: "read", text: STUDIO_RECORDING_HELD_LINE }, ...uploads] },
+      madeWhen: null, notes: [], tools: [], agents: [], detailsNote: [], versions: [], files: [], inherited: [], share: null, change: null,
+      ...(view.candidate === undefined ? {} : { candidate: null }),
+      viewDigest: "",
+    } as T;
+    const ownerCanRecover = "viewer" in view && view.viewer !== null && typeof view.viewer === "object"
+      && "kind" in view.viewer && view.viewer.kind === "owner"
+      && (uploads.length > 0 || "confirmMake" in recovery || "retry" in recovery || "renderRetry" in recovery);
+    if (ownerCanRecover) return { view: { ...held, viewDigest: view.viewDigest }, assertCurrent };
+    const { viewDigest: _originalDigest, ...publicView } = held;
+    return { view: { ...held, viewDigest: studioDigest(publicView) }, assertCurrent };
   }
   const result = await rt.db.transaction(async (tx) => {
     const covered = await check(tx);
