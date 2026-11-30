@@ -8,8 +8,11 @@ import { useSwitch } from "./capabilities.ts";
 type PriceGroup = StudioPriceIndexView["groups"][number];
 
 export interface PricesHooks {
-  /** Reads the index again for a kind of work and a use; focus goes back to the control that asked. */
-  readonly choose: (kind: string, use: StudioUse, focus: string) => void;
+  /**
+   * Reads the index again for the kind of work or the use the person changed; the other keeps the value the address holds
+   * now, which a newer choice still being read may have set. Focus goes back to the control that asked.
+   */
+  readonly choose: (change: { readonly kind: string } | { readonly use: StudioUse }, focus: string) => void;
 }
 
 /**
@@ -25,13 +28,13 @@ export function pricesScreen(view: StudioPriceIndexView, hooks: PricesHooks): HT
     { label: group },
     view.kinds.filter((kind) => kind.group === group).map((kind) => h("option", { value: kind.id, selected: kind.id === view.kind }, kind.label)),
   )));
-  select.addEventListener("change", () => hooks.choose(select.value, view.use, "#price-kind"));
+  select.addEventListener("change", () => hooks.choose({ kind: select.value }, "#price-kind"));
   const controls = h(
     "form",
     { class: "price-controls glass-pane", "data-action": "price-controls" },
     h("div", { class: "field" }, h("label", { for: "price-kind" }, view.labels.work), select),
     h("p", { class: "ref-job" }, h("span", { class: "ref-label" }, "Reference job"), h("span", { class: "ref-value" }, view.referenceJob)),
-    useSwitch("price-use", view.use, (use) => hooks.choose(view.kind, use, `#price-use-${use}`)),
+    useSwitch("price-use", view.use, (use) => hooks.choose({ use }, `#price-use-${use}`)),
     h("p", { class: "hint" }, view.referenceClassLine),
   );
   controls.addEventListener("submit", (event) => event.preventDefault());

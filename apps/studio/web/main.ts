@@ -44,7 +44,7 @@ import { resumeDoneScreen, resumeNotPausedScreen, resumeScreen } from "./screens
 import { spendScreen } from "./screens/spend.ts";
 import { stageScreen } from "./screens/stage.ts";
 import { STUDIO_CLIENT_STAGE_MODULES } from "./stages/index.ts";
-import { studioScreen, type StudioNotice } from "./screens/studio.ts";
+import { attachSetupNotice, studioScreen, type StudioNotice } from "./screens/studio.ts";
 import { toolsScreen } from "./screens/tools.ts";
 import { toolScreen } from "./screens/tool.ts";
 import { techniqueScreen } from "./screens/technique.ts";
@@ -56,6 +56,7 @@ import { loadSharedStyles } from "./shared-styles.ts";
 import { loadBoardStyles } from "./board-styles.ts";
 import { stagePath } from "./stage/head.ts";
 import { STUDIO_BOOTED, STUDIO_UPDATED } from "./update-notice.ts";
+import type { StudioCoverage } from "../../../packages/pipeline/src/hosted/studio/provider-coverage.ts";
 import type { StudioUse } from "../../../packages/pipeline/src/hosted/studio/provider-use.ts";
 import { signWithPasskey } from "./webauthn.ts";
 import { workspaceApi, type StudioCheckpointId } from "./api-workspace.ts";
@@ -335,12 +336,16 @@ function useOf(query: URLSearchParams): StudioUse {
 
 /**
  * Reads a capability page again in place for a new query: the address changes without a new entry in the history, the
- * page keeps where it was scrolled, and the keyboard goes back to the control that asked.
+ * page keeps where it was scrolled, and the keyboard goes back to the control that asked. The new query starts from the
+ * address as it stands, so a choice still being read is the next one's base, and the read supersedes the route's
+ * earlier renders: of two quick choices the newest is drawn, whichever answer arrives last.
  */
-function rereadWith(context: RouteContext, path: string, query: URLSearchParams, render: (context: RouteContext, focus: string) => Promise<void>, focus: string): void {
+function rereadWith(context: RouteContext, path: string, next: (base: URLSearchParams) => URLSearchParams, render: (context: RouteContext, focus: string) => Promise<void>, focus: string): void {
+  const query = next(new URLSearchParams(location.search));
   const search = query.toString();
   history.replaceState(null, "", search === "" ? path : `${path}?${search}`);
-  void render({ ...context, query }, focus).catch((error: unknown) => failed(error, context.signal));
+  const signal = router.supersede();
+  void render({ ...context, query, signal }, focus).catch((error: unknown) => failed(error, signal));
 }
 
 /**
@@ -356,10 +361,11 @@ async function renderProviders(context: RouteContext, signedIn: SessionView, foc
   if (context.signal.aborted) return;
   drawChrome({ place: "providers" });
   const capabilities = capabilitiesSection(view.matrix, view.coverage, view.categories, (next) => {
-    const query = new URLSearchParams(context.query);
-    if (next === "commercial") query.delete("use");
-    else query.set("use", next);
-    rereadWith(context, "/account/providers", query, (again, nextFocus) => renderProviders(again, signedIn, nextFocus), `#matrix-use-${next}`);
+    rereadWith(context, "/account/providers", (query) => {
+      if (next === "commercial") query.delete("use");
+      else query.set("use", next);
+      return query;
+    }, (again, nextFocus) => renderProviders(again, signedIn, nextFocus), `#matrix-use-${next}`);
   });
   const firstKind = view.matrix.columns.find((column) => column.category === view.category.id)?.id ?? FIRST_PRICED_KIND;
   const prices = `/account/prices?${new URLSearchParams({ kind: firstKind, ...(use === "commercial" ? {} : { use }) })}`;
@@ -379,9 +385,12 @@ async function renderPrices(context: RouteContext, signedIn: SessionView, focus:
   if (context.signal.aborted) return;
   drawChrome({ place: "prices" });
   show("prices", "Prices", [pricesScreen(view, {
-    choose: (kind, use, nextFocus) => {
-      const query = new URLSearchParams({ kind, ...(use === "commercial" ? {} : { use }) });
-      rereadWith(context, "/account/prices", query, (again, againFocus) => renderPrices(again, signedIn, againFocus), nextFocus);
+    choose: (change, nextFocus) => {
+      rereadWith(context, "/account/prices", (base) => {
+        const kind = "kind" in change ? change.kind : base.get("kind") ?? FIRST_PRICED_KIND;
+        const use = "use" in change ? change.use : useOf(base);
+        return new URLSearchParams({ kind, ...(use === "commercial" ? {} : { use }) });
+      }, (again, againFocus) => renderPrices(again, signedIn, againFocus), nextFocus);
     },
   })], { keepScroll: focus !== null });
   if (focus !== null) document.querySelector<HTMLElement>(focus)?.focus();
@@ -545,20 +554,15 @@ async function renderConsent(context: RouteContext, signedIn: SessionView): Prom
 /**
  * Productions. After an archive the home is read again from the server, so the row leaves and the count is the server's;
  * the notice says what was done, under the head, and the keyboard starts on the heading. The owner's home also reads what
- * the studio can make: when setup can add kinds of work, it says so with the capability pages' sheet. A refused read of it
- * leaves the home without that notice.
+ * the studio can make, beside its own read and off its way: the productions draw when their read answers, and when setup
+ * can add kinds of work the notice joins them afterward with the capability pages' sheet. A read of it that fails leaves
+ * the home without the notice, and one that answers after the home was drawn again or left adds nothing.
  */
 async function renderStudio(context: RouteContext, signedIn: SessionView, notice: StudioNotice | null = null): Promise<void> {
   // The owner's grouped home draws with the shared sheet, which starts with the read; one that is late or fails leaves it plain.
   const sheet = signedIn.standing === "owner" ? loadSharedStyles().then(() => true, (error: unknown) => error instanceof LazySheetTimeout) : undefined;
-  const coverage = signedIn.standing !== "owner" ? Promise.resolve(null) : providersApi.coverage().then(async (read) => {
-    if (read.setupLine !== null) await capabilitiesSheet();
-    return read;
-  }, (error: unknown) => {
-    if (error instanceof ApiError) return null;
-    throw error;
-  });
-  const [view, setup] = await Promise.all([api.studioHome(), coverage]);
+  const coverage = signedIn.standing === "owner" ? setupCoverage() : null;
+  const view = await api.studioHome();
   if (context.signal.aborted) return;
   if (view.grouping !== undefined) {
     const styled = await (sheet ?? loadSharedStyles().then(() => true, (error: unknown) => error instanceof LazySheetTimeout));
@@ -572,11 +576,27 @@ async function renderStudio(context: RouteContext, signedIn: SessionView, notice
     }).catch((error: unknown) => failed(error, context.signal));
   };
   drawChrome({ place: "studio" });
-  show("studio", "Productions", [studioScreen(view, signedIn, {
+  const home = studioScreen(view, signedIn, {
     refresh: (next) => void renderStudio(context, signedIn, next).catch((error: unknown) => failed(error, context.signal)),
     leave: (error) => void failed(error, context.signal),
-  }, notice, openClient, setup)]);
+  }, notice, openClient);
+  show("studio", "Productions", [home]);
   if (notice !== null) main.querySelector<HTMLElement>("h1")?.focus({ preventScroll: true });
+  void coverage?.then((read) => {
+    if (read !== null && !context.signal.aborted && home.isConnected) attachSetupNotice(home, read);
+  });
+}
+
+/**
+ * What the studio can make, for the owner's home: the server's coverage when setup can add kinds of work, read with the
+ * capability pages' sheet the notice draws with; null when it cannot, and when the read fails in any way.
+ */
+function setupCoverage(): Promise<StudioCoverage | null> {
+  return providersApi.coverage().then(async (read) => {
+    if (read.setupLine === null) return null;
+    await capabilitiesSheet();
+    return read;
+  }).catch(() => null);
 }
 
 /**
