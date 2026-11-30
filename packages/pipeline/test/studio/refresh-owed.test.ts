@@ -97,3 +97,15 @@ test("a gate that may not run yet is not owed, in step with the controller's own
  expect(owed).toContain("shot/SH02/still");
  await expect(enqueue(shotUnit("SH02"), "still")).resolves.toBeDefined();
 }, 120_000);
+
+test("an outstanding action whose claim lapsed runs first, so the checks behind it are not refused as blocked", async () => {
+ const { db, runtime, release } = await stale();
+ const enqueued = await enqueueStudioGateAction(db, ADDRESS, { unit: shotUnit("SH02"), gate: "still", authority: "instrument", cost: "free" }, { ...OPTIONS, release });
+ await claimAction(db, enqueued.action.id, enqueued.production.revision);
+ const later: StudioAdvanceRuntime = { ...runtime, clock: () => clock() + 10 * 60_000 };
+ expect((await owedStudioFreeChecks(db, ADDRESS, later)).every((item) => !item.heldByLiveClaim)).toBe(true);
+ const advance = await refreshStudioChecks(db, ADDRESS, later);
+ expect(advance.waiting).toEqual([]);
+ expect(advance.actions.some((item) => item.actionId === enqueued.action.id && item.step === "finished")).toBe(true);
+ expect(await owedStudioFreeChecks(db, ADDRESS, later)).toEqual([]);
+}, 120_000);
