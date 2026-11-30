@@ -8,7 +8,6 @@
 /** Controls a person has changed on this page. A redraw replaces them, so the set empties with the page it belongs to. */
 const touched = new WeakSet<Element>();
 
-const TEXT_TYPES = ["", "text", "search", "email", "url", "tel", "number", "date", "datetime-local", "time", "month", "week", "password"];
 /** A field a person types or chooses in, where focus alone means they are mid-way through. */
 const ENTRY = "textarea, select, input:not([type=button], [type=submit], [type=reset], [type=checkbox], [type=radio], [type=range], [type=file], [type=hidden], [type=image])";
 /** How often a deferred refresh looks again whether what held it has gone, for what no event announces (a form cleared by the page itself). */
@@ -55,8 +54,9 @@ export function unsentChoice(): HTMLElement | null {
     } else if (touched.has(field)) {
       if (field instanceof HTMLSelectElement && field.selectedIndex !== drawnIndex(field)) return field;
       if (field instanceof HTMLInputElement) {
-        if ((field.type === "radio" || field.type === "checkbox") && field.checked !== field.defaultChecked) return field;
-        if (TEXT_TYPES.includes(field.type) && field.value !== "") return field;
+        if (field.type === "radio" || field.type === "checkbox") {
+          if (field.checked !== field.defaultChecked) return field;
+        } else if (field.value !== "") return field;
       }
     }
   }

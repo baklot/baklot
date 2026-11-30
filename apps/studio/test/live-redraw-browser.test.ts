@@ -102,10 +102,10 @@ describe("focus across a live redraw", () => {
     const same = (n: number): string => `<h1 tabindex="-1">Storyboard</h1><section aria-label="Notes">${"<button>Withdraw</button>".repeat(n)}</section>`;
     const page = await open(`<main>${same(2)}</main>`);
     await page.focus("main button >> nth=1");
-    expect(await redraw(page, same(3))).toBe("region:unknown");
+    expect(await redraw(page, same(3))).toBe("region:unmatched");
     expect(await focused(page)).toBe("section:Notes");
     await page.focus("main button >> nth=2");
-    expect(await redraw(page, same(1))).toBe("region:unknown");
+    expect(await redraw(page, same(1))).toBe("region:unmatched");
     expect(await focused(page)).toBe("section:Notes");
   }, TIMEOUT_MS);
 
@@ -192,8 +192,18 @@ describe("focus across a live redraw", () => {
   test("a button with no key is not carried, even when it is the only one of its kind: focus goes to the region (finding 1)", async () => {
     const page = await open(`<main>${CONTROLS.replace(/ data-focus-key="[^"]*"/g, "")}</main>`);
     await page.focus("main button:nth-of-type(2)");
-    expect(await redraw(page, CONTROLS.replace(/ data-focus-key="[^"]*"/g, ""))).toBe("region:unknown");
+    expect(await redraw(page, CONTROLS.replace(/ data-focus-key="[^"]*"/g, ""))).toBe("region:unmatched");
     expect(await focused(page)).toBe("section:Notes");
+    expect(await page.evaluate(() => document.querySelector("main")?.getAttribute("data-focus-missed"))).toBeNull();
+  }, TIMEOUT_MS);
+
+  test("a key two controls carry is a defect of the page, not a control to guess at: focus goes to the region and the draw is counted as missed", async () => {
+    const twice = `<h1 tabindex="-1">Storyboard</h1><section aria-label="Notes"><button data-focus-key="dup">One</button><button data-focus-key="dup">Two</button></section>`;
+    const page = await open(`<main>${twice}</main>`);
+    await page.focus("main button >> nth=1");
+    expect(await redraw(page, twice)).toBe("region:unknown");
+    expect(await focused(page)).toBe("section:Notes");
+    expect(await page.evaluate(() => document.querySelector("main")?.getAttribute("data-focus-missed"))).toBe("1:region:unknown");
   }, TIMEOUT_MS);
 
   test("a link's key is not what matches it: the destination is (finding 1)", async () => {

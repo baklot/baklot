@@ -24,24 +24,29 @@ export type CarryOutcome =
   | "none"
   | "same"
   | "region:gone" | "heading:gone"
+  | "region:unmatched" | "heading:unmatched"
   | "region:unknown" | "heading:unknown"
   | "region:unusable" | "heading:unusable"
   | "lost";
 
-/** Outcomes a draw may have: nothing to carry, the same control, or a control that is provably no longer there. */
+/**
+ * Outcomes a draw may have: nothing to carry, the same control, a control that is provably no longer there, or a control the page never
+ * made carriable (no key, or a shared destination), which focus leaves for its region on purpose. A duplicated key, an unusable control
+ * and a focus that ended on the body are not outcomes a draw may have.
+ */
 export function carried(outcome: CarryOutcome): boolean {
-  return outcome === "none" || outcome === "same" || outcome === "region:gone" || outcome === "heading:gone";
+  return outcome === "none" || outcome === "same" || outcome === "region:gone" || outcome === "heading:gone" || outcome === "region:unmatched" || outcome === "heading:unmatched";
 }
 
 /** How the focused control is told from the others on the page. */
 type Identity =
   | { readonly kind: "key"; readonly key: string; readonly tag: string }
   | { readonly kind: "link"; readonly href: string }
+  | { readonly kind: "unmatched" }
   | { readonly kind: "unknown" };
 
 /** One ancestor of the focused control, kept for when the control itself is not there. */
 interface Ancestor {
-  readonly key: string | null;
   readonly tag: string;
   readonly name: string;
 }
@@ -50,12 +55,6 @@ interface Ancestor {
 interface Held {
   readonly identity: Identity;
   readonly ancestors: readonly Ancestor[];
-}
-
-/** A region's own key: its `data-focus-key`, else the id the screen gives it. Regions are not controls, so an id names one. */
-function regionKey(element: Element): string | null {
-  const key = element.getAttribute("data-focus-key") ?? element.getAttribute("id");
-  return key === null || key === "" ? null : key;
 }
 
 function textOf(element: Element): string {
@@ -86,23 +85,25 @@ function withHref(root: Element, href: string): HTMLElement[] {
   return Array.from(root.querySelectorAll<HTMLElement>("a[href]")).filter((link) => link.getAttribute("href") === href);
 }
 
-/** Who the focused control is, if the page can say: a link's destination no other link has, or a key no other element has. */
+/**
+ * Who the focused control is, if the page can say: a key no other element has, or a link's destination no other link has. A control with no
+ * key, or a link whose destination is shared, is `unmatched`; a key more than one element carries is `unknown`.
+ */
 function identityOf(root: Element, active: HTMLElement): Identity {
   if (isLink(active)) {
     const href = active.getAttribute("href") ?? "";
-    return withHref(root, href).length === 1 ? { kind: "link", href } : { kind: "unknown" };
+    return withHref(root, href).length === 1 ? { kind: "link", href } : { kind: "unmatched" };
   }
   const key = active.getAttribute("data-focus-key");
-  if (key === null || key === "") return { kind: "unknown" };
+  if (key === null || key === "") return { kind: "unmatched" };
   return withKey(root, key).length === 1 ? { kind: "key", key, tag: active.tagName } : { kind: "unknown" };
 }
 
 function hold(root: Element, active: HTMLElement): Held {
   const ancestors: Ancestor[] = [];
   for (let parent = active.parentElement; parent !== null && parent !== root; parent = parent.parentElement) {
-    const key = regionKey(parent);
     const name = nameOf(parent);
-    if (key !== null || (LANDMARK[parent.tagName] === true && name !== "")) ancestors.push({ key, tag: parent.tagName, name });
+    if (LANDMARK[parent.tagName] === true && name !== "") ancestors.push({ tag: parent.tagName, name });
   }
   return { identity: identityOf(root, active), ancestors };
 }
@@ -123,25 +124,29 @@ function only(matches: readonly HTMLElement[]): HTMLElement | "gone" | "unknown"
   return matches.length === 1 ? matches[0]! : matches.length === 0 ? "gone" : "unknown";
 }
 
-/** The one region that held the control, found by key or by tag and name, when the new page has exactly one such. */
+/** The one region that held the control, found by tag and name, when the new page has exactly one such. */
 function region(root: Element, ancestor: Ancestor): HTMLElement | null {
-  const found = ancestor.key !== null
-    ? Array.from(root.querySelectorAll<HTMLElement>(`[data-focus-key="${CSS.escape(ancestor.key)}"], [id="${CSS.escape(ancestor.key)}"]`)).filter((candidate) => candidate.tagName === ancestor.tag)
-    : Array.from(root.querySelectorAll<HTMLElement>(ancestor.tag)).filter((candidate) => nameOf(candidate) === ancestor.name);
+  const found = Array.from(root.querySelectorAll<HTMLElement>(ancestor.tag)).filter((candidate) => nameOf(candidate) === ancestor.name);
   return found.length === 1 ? found[0]! : null;
 }
 
 /** The control a held identity names in `root`, or why there is not exactly one. */
-function matching(root: Element, identity: Exclude<Identity, { kind: "unknown" }>): HTMLElement | "gone" | "unknown" {
+function matching(root: Element, identity: Extract<Identity, { kind: "key" | "link" }>): HTMLElement | "gone" | "unknown" {
   return only(identity.kind === "link" ? withHref(root, identity.href) : withKey(root, identity.key).filter((candidate) => candidate.tagName === identity.tag));
 }
 
+/**
+ * Puts focus back by the rule above. A control the page gave no key (or a link whose destination another link shares) is `unmatched`: it is
+ * not carried by design and focus goes to its region. A key that more than one element carries is `unknown`: that is a defect of the page
+ * and the proof reports it.
+ */
 function restoreFocus(root: HTMLElement, held: Held): CarryOutcome {
-  let why: "gone" | "unknown" | "unusable" = "unknown";
+  let why: "gone" | "unknown" | "unmatched" | "unusable" = held.identity.kind === "unmatched" ? "unmatched" : "unknown";
   const identity = held.identity;
-  if (identity.kind !== "unknown") {
+  if (identity.kind === "key" || identity.kind === "link") {
     const match = matching(root, identity);
-    if (match === "gone" || match === "unknown") why = match;
+    if (match === "gone") why = "gone";
+    else if (match === "unknown") why = identity.kind === "link" ? "unmatched" : "unknown";
     else if (usable(match) && focusOn(match)) return "same";
     else why = "unusable";
   }
@@ -229,7 +234,7 @@ export function rememberOpener(): Opener | null {
 export function returnToOpener(opener: Opener | null): void {
   if (opener === null || opener.element.isConnected) return;
   const identity = opener.identity;
-  const match = identity.kind === "unknown" ? "unknown" : matching(document.body, identity);
+  const match = identity.kind === "key" || identity.kind === "link" ? matching(document.body, identity) : "unknown";
   if (match !== "gone" && match !== "unknown" && usable(match) && focusOn(match)) return;
   const main = document.getElementById("main");
   if (main !== null) focusOn(main);
