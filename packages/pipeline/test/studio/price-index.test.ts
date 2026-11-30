@@ -94,3 +94,23 @@ test("missing quotes and keys exclude offers and a bound Atlas quote is refused"
  };
  await expect(studioPriceIndexView(await configured(), "account", "shots", "commercial", { catalog, quotes: badAtlas, holdOf })).rejects.toThrow("Atlas Cloud reference quote cannot be bound");
 });
+
+test("each offer carries its amounts apart from their notes, and the kinds name their group", async () => {
+ const { catalog, port, holdOf } = fixture();
+ const view = await studioPriceIndexView(await configured(), "account", "shots", "non_commercial", { catalog, quotes: port, holdOf, now: Date.UTC(2026, 10, 16) });
+ const offers = view.groups.flatMap((group) => group.offers);
+ const kie = offers.find((offer) => offer.provider === "kie")!;
+ expect([kie.listed.amount, kie.reference.amount]).toEqual(["$0.0009", "$0.0001"]);
+ expect(kie.listed.note).toBe(`$0.0009 per request. Source: ${source.url}. Date: ${source.observedAt}.`);
+ expect(kie.reference.note).toBe(`Based on the provider's sourced rate. Source: ${source.url}. Date: ${source.observedAt}.`);
+ // The vendor prices each Atlas request: no amount is shown as bound, and its note says why.
+ const atlas = offers.find((offer) => offer.provider === "atlasCloud")!;
+ expect(atlas.reference.amount).toBeNull();
+ expect(atlas.reference.note).toBe(atlas.reference.line);
+ for (const offer of offers) {
+  expect(offer.listed.line).toContain(offer.listed.note.slice(offer.listed.note.indexOf("Source:")));
+  if (offer.listed.amount !== null) expect(offer.listed.line).toContain(`Reference price: ${offer.listed.amount}.`);
+ }
+ expect(view.kinds.map((kind) => [kind.id, kind.group])).toContainEqual(["shots", "Video"]);
+ expect(view.kinds.map((kind) => [kind.id, kind.group])).toContainEqual(["reading-writing", "Language models"]);
+});

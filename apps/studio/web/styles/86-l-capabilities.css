@@ -1,0 +1,195 @@
+/* The Providers, Prices and Set up pages (provider capabilities section 5), and the owner's setup notice on the studio home:
+   the capability table and its cards, the price index, the setup steps. Built on its own and loaded with those pages'
+   lazy chunks, so the eager app.css carries none of it. Material, type, controls and statuses stay identity.css's; the
+   rules are the approved mock's (plans/provider-capabilities/src/mock.css), less what PR-2 adds (credit, top-up, fallback
+   settings). */
+
+/* ---- Wider account pages: twelve kinds of work need the room ---------------------------------------------------- */
+.account.stack.wide { max-width: 1304px; }
+.account.stack.setup { max-width: 900px; }
+
+/* ---- Glyphs and marks ---------------------------------------------------------------------------------------------- */
+.ico { flex: none; width: 16px; height: 16px; color: var(--ink-2); }
+.button .ico { color: currentColor; margin-left: 2px; }
+.cell-mark { flex: none; width: 16px; height: 16px; display: inline-block; vertical-align: -3px; color: var(--ink-2); }
+.cell-mark .patch { fill: var(--pending); }
+.cell-mark[data-state="ready"] .patch { fill: var(--passed); }
+.cell-mark[data-state="key_failing"] .patch { fill: var(--failed); }
+.cell-mark[data-state="held"] .patch { fill: var(--held); }
+.cell-mark[data-state="needs_key"] .patch { fill: var(--waiting); }
+.cell-mark[data-state="out_of_credit"] .patch { fill: var(--stale); }
+.cell-mark[data-state="non_commercial_only"] { color: var(--ink); }
+.legend-box[open] .chev, .listed-box[open] .chev, .more-unmatched[open] > summary .chev { transform: rotate(90deg); }
+
+/* ---- Commercial or not: one segment, each half a radio that is its own target and edge ------------------------------ */
+.seg { display: flex; flex-wrap: wrap; margin: 0; padding: 0; border: 0; min-width: 0; }
+.seg legend { width: 100%; padding: 0; margin-bottom: 6px; font-weight: 650; }
+.seg label { position: relative; display: inline-flex; }
+.seg label span { display: inline-flex; align-items: center; min-height: 48px; padding: 10px 16px; font-weight: 650; color: var(--ink-2); background: rgb(0 0 0 / 0.3); }
+.seg input { -webkit-appearance: none; appearance: none; position: absolute; inset: 0; margin: 0; font: inherit; border: 1.5px solid var(--edge); background: transparent; cursor: pointer; }
+.seg label:first-of-type :is(span, input) { border-radius: var(--r-control) 0 0 var(--r-control); }
+.seg label:last-of-type :is(span, input) { border-radius: 0 var(--r-control) var(--r-control) 0; }
+.seg input:checked { border-color: var(--xenon); }
+.seg input:checked + span { color: var(--ink-on-lit); background: var(--xenon); }
+.seg input:focus-visible { outline: 2px solid var(--focus); outline-offset: 3px; }
+
+/* ---- What each provider can make --------------------------------------------------------------------------------- */
+.capabilities { padding: 20px 24px 18px; }
+.cap-intro { display: grid; gap: 8px; }
+.cap-title-row { display: flex; flex-wrap: wrap; align-items: flex-end; justify-content: space-between; gap: 12px 24px; }
+.cov-head { font-size: var(--size-lead); font-weight: 650; color: var(--ink); }
+.cov-group { margin-top: 10px; }
+.cov-group h3 { font-size: var(--size-body); font-weight: 700; color: var(--ink-2); }
+.cov-list { list-style: none; margin: 4px 0 0; padding: 0; display: grid; gap: 4px; }
+.cov-list li { display: block; line-height: 1.45; padding-left: 24px; text-indent: -24px; overflow-wrap: anywhere; }
+.cov-list li .ico { vertical-align: -3px; margin-right: 8px; }
+.cov-list li strong { margin-right: 4px; }
+.cov-list a { display: inline-flex; align-items: center; min-height: 44px; margin: -12px 0; text-indent: 0; }
+.cap-actions { display: flex; flex-wrap: wrap; gap: 10px 12px; margin-top: 8px; }
+
+/* The table: providers down, kinds of work across under their categories. */
+.cap-wrap { margin-top: 18px; }
+.cap-table { width: 100%; border-collapse: collapse; table-layout: fixed; }
+.cap-table col.c-name { width: 132px; }
+.cap-table col.c-key { width: 124px; }
+.cap-table col, .cap-table th, .cap-table td { box-sizing: border-box; }
+.cap-table thead th { font-size: var(--size-small); font-weight: 650; color: var(--ink-2); vertical-align: bottom; }
+.cap-table .cat-row th { padding: 0 4px 6px; text-align: center; border-bottom: 1px solid var(--hair); }
+.cap-table .cat-row th + th { box-shadow: inset 1px 0 0 var(--hair); }
+.cat-label { display: inline-flex; align-items: center; gap: 6px; color: var(--ink); font-weight: 700; font-size: var(--size-small); white-space: nowrap; }
+.cat-label .ico { color: var(--ink); }
+.cap-table .cap-row th { padding: 8px 4px 10px; border-bottom: 1px solid var(--hair); }
+.cap-table .cap-row :is(th.col-name, th.col-key) { text-align: left; padding-left: 0; }
+.cap-head { text-align: center; }
+.cap-label { display: grid; justify-items: center; gap: 4px; line-height: 1.2; overflow-wrap: break-word; hyphens: manual; font-size: 13px; }
+.cap-table .cat-start { box-shadow: inset 1px 0 0 var(--hair); }
+.cap-table tbody tr { border-bottom: 1px solid var(--hair); }
+.cap-table tbody tr:last-child { border-bottom: 0; }
+.cap-table tbody :is(th, td) { padding: 6px 4px; vertical-align: middle; }
+.cap-table tbody th.col-name { padding-left: 0; font-size: 15px; font-weight: 700; }
+.cap-table tbody th.col-name a { display: inline-flex; align-items: center; min-height: 44px; min-width: 44px; }
+.cap-table tbody tr.is-listed th.col-name a { font-weight: 600; color: var(--ink-2); }
+.cap-table .col-key .stamp { font-size: var(--size-small); white-space: normal; align-items: flex-start; }
+.cap-table .col-key .stamp::before { margin-top: 1px; }
+.cap-table .no-key-word { font-size: var(--size-small); margin: 0; }
+.cap-table td.cell { position: relative; padding-left: 2px; padding-right: 2px; text-align: center; }
+.cap-table tbody tr:hover, .cap-table tbody tr:focus-within { background: rgb(255 255 255 / 0.035); }
+/* A tick whose key is not checked yet, or whose test did not answer, carries a dot beside it. */
+.ready-note { display: inline-block; width: 5px; height: 5px; margin-left: 2px; border-radius: 50%; vertical-align: top; background: var(--ink); }
+
+/* At narrow widths a card for each provider in place of the table; the listed ones fold into one disclosure. */
+.cap-cards { display: none; margin: 16px 0 0; }
+.card-list { list-style: none; margin: 0; padding: 0; }
+.listed-box { border-top: 1px solid var(--hair); }
+.listed-box > summary { padding: 6px 0; }
+.cap-card { padding: 14px 0 16px; border-top: 1px solid var(--hair); }
+.cap-card .card-head { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 4px 12px; }
+.cap-card h3 { font-size: var(--size-h3); }
+.cap-card h3 a { display: inline-flex; align-items: center; min-height: 44px; min-width: 44px; }
+.cap-card .stamp { font-size: var(--size-small); }
+.card-caps { list-style: none; margin: 8px 0 0; padding: 0; display: grid; gap: 2px; }
+/* A row is the mark, then the kind and its state on one line; when both do not fit, the state moves under the kind as a
+   whole, so a kind's name never wraps beside its state. */
+.card-caps li { display: grid; grid-template-columns: 16px minmax(0, 1fr); align-items: start; column-gap: 10px; min-height: 36px; padding: 6px 0; }
+.card-caps li > .cell-mark { margin-top: 3px; }
+.card-line { display: flex; flex-wrap: wrap; align-items: baseline; justify-content: space-between; gap: 2px 12px; min-width: 0; }
+.card-cap { display: inline-flex; align-items: center; gap: 8px; font-weight: 600; white-space: nowrap; }
+.card-state { flex: 0 1 auto; min-width: 0; margin-left: auto; font-size: var(--size-small); line-height: 1.4; color: var(--ink-2); text-align: right; }
+.card-none { margin-top: 6px; font-size: var(--size-small); }
+
+/* What the marks mean. */
+.legend-box { margin-top: 16px; border-top: 1px solid var(--hair); }
+.legend-box > summary { padding: 4px 0; color: var(--ink); }
+.legend { display: grid; grid-template-columns: repeat(auto-fit, minmax(260px, 1fr)); gap: 12px 28px; margin: 4px 0 6px; }
+.legend dt { display: flex; align-items: center; gap: 10px; font-weight: 700; }
+.legend dd { margin: 4px 0 0 26px; font-size: var(--size-meta); color: var(--ink-2); line-height: 1.45; }
+.legend-box > .meta { margin-top: 6px; }
+
+/* ---- Prices -------------------------------------------------------------------------------------------------------- */
+.prices .revision { margin-top: 8px; overflow-wrap: anywhere; }
+.prices .revision code { font-size: var(--size-small); }
+.price-controls { display: grid; grid-template-columns: minmax(200px, 1fr) minmax(240px, 1.4fr) auto; align-items: end; gap: 14px 18px; padding: 18px 24px 20px; }
+.price-controls .field { display: grid; gap: 6px; min-width: 0; }
+.price-controls .hint { grid-column: 1 / -1; margin: 0; }
+.ref-job { display: grid; gap: 6px; margin: 0; }
+.ref-label { font-weight: 650; }
+.ref-value::first-letter { text-transform: uppercase; }
+.price-answer { padding: 18px 24px; }
+.price-answer h2 { margin-bottom: 8px; }
+.price-answer > p + p, .price-answer > .chain { margin-top: 8px; }
+.answer-line { display: flex; align-items: baseline; gap: 10px; font-size: var(--size-lead); font-weight: 650; line-height: 1.45; }
+.answer-line .cell-mark { align-self: center; }
+.chain h3 { font-size: var(--size-body); font-weight: 700; color: var(--ink-2); }
+.chain-list { margin: 6px 0 0; padding-left: 22px; display: grid; gap: 2px; }
+.price-group { padding: 20px 24px 18px; }
+.price-group h2 .id { font-size: 0.85em; font-weight: 500; color: var(--ink-2); white-space: normal; overflow-wrap: anywhere; }
+.price-table { margin-top: 10px; table-layout: fixed; }
+.price-table th:nth-child(1) { width: 13%; }
+.price-table th:nth-child(2) { width: 19%; }
+.price-table th:nth-child(3) { width: 20%; }
+.price-table th:nth-child(4) { width: 22%; }
+.price-table :is(td, th) { overflow-wrap: anywhere; }
+.price-table a { display: inline-flex; align-items: flex-start; min-height: 44px; min-width: 44px; }
+.price-table .num { display: block; font-variant-numeric: tabular-nums; font-weight: 650; }
+.price-table .row-note { display: block; margin-top: 2px; font-size: var(--size-meta); font-weight: 450; color: var(--ink-2); }
+.price-table tr.is-pick :is(th, td) { background: rgb(127 203 132 / 0.07); }
+.price-table tr.is-pick th:first-child { box-shadow: inset 3px 0 0 var(--passed); }
+.picked-word { display: inline-flex; gap: 8px; font-weight: 700; color: var(--ink); }
+.picked-word .cell-mark { margin-top: 3px; }
+.more-unmatched { margin-top: 6px; }
+.more-unmatched > summary { padding: 6px 0; }
+
+/* ---- Set up your studio ------------------------------------------------------------------------------------------ */
+.setup .cov-headline { margin-top: 8px; }
+.setup .screen-head > .meta { margin-top: 4px; }
+.setup-coverage { padding: 18px 24px; }
+.coverage { list-style: none; margin: 10px 0 0; padding: 0; display: grid; grid-template-columns: repeat(auto-fit, minmax(250px, 1fr)); gap: 2px 24px; }
+.coverage li { display: grid; grid-template-columns: 16px minmax(0, 1fr); grid-template-areas: "mark cap" ". word"; align-items: center; align-content: start; column-gap: 10px; padding: 8px 0; border-bottom: 1px solid var(--hair); }
+.coverage .cell-mark { grid-area: mark; }
+.cov-cap { grid-area: cap; display: inline-flex; align-items: center; gap: 8px; font-weight: 650; }
+.cov-word { grid-area: word; font-size: var(--size-small); color: var(--ink-2); overflow-wrap: anywhere; }
+.skipped-line { display: flex; flex-wrap: wrap; align-items: center; gap: 8px 12px; padding: 12px 24px; }
+.setup > .status-line { padding: 0 4px; }
+.setup-steps { list-style: none; margin: 0; padding: 0; display: grid; gap: 16px; }
+.setup-step { padding: 18px 24px 20px; }
+.setup-step:not(.is-current) { --fill: rgb(var(--nd-tint) / var(--nd-09)); }
+.setup-step.is-current { box-shadow: var(--edge-shadow), inset 4px 0 0 var(--xenon), inset 0 1px 0 var(--lip), inset 0 22px 26px -22px var(--inner-light), inset 0 -24px 30px -24px var(--inner-shade), var(--cast); }
+.setup-step > * + * { margin-top: 10px; }
+.setup-step h2 { font-size: var(--size-h2); }
+.step-count { margin: 0; }
+.step-actions { display: flex; flex-wrap: wrap; gap: 12px; }
+.add-chips { list-style: none; margin: 4px 0 0; padding: 0; display: flex; flex-wrap: wrap; gap: 8px; }
+.add-chips li { display: inline-flex; align-items: center; gap: 6px; min-height: 32px; padding: 4px 10px 4px 8px; border-radius: var(--r-patch); background: rgb(0 0 0 / 0.28); box-shadow: inset 0 0 0 1px var(--hair); font-size: var(--size-small); font-weight: 600; }
+.setup-step .sign-up { display: flex; flex-wrap: wrap; align-items: center; gap: 8px 12px; }
+.setup-step .disclosure { max-width: 46ch; font-size: var(--size-meta); line-height: 1.5; color: var(--ink-2); }
+.setup-step .keys-link a { display: inline-flex; align-items: center; min-height: 44px; }
+.skip-line { color: var(--ink-2); }
+
+/* ---- The owner's notice on the studio home ------------------------------------------------------------------------ */
+.setup-notice p + p { margin-top: 10px; }
+
+/* ---- Narrow widths ------------------------------------------------------------------------------------------------- */
+@media (max-width: 1100px) {
+  .cap-wrap { display: none; }
+  .cap-cards { display: block; }
+  .price-controls { grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); }
+  .price-controls .seg { grid-column: 1 / -1; }
+}
+@media (max-width: 760px) {
+  .capabilities, .price-controls, .price-answer, .price-group, .setup-coverage, .setup-step { padding-left: 18px; padding-right: 18px; }
+  .price-controls { grid-template-columns: minmax(0, 1fr); }
+  .answer-line { font-size: var(--size-body); }
+  .cov-head { font-size: var(--size-body); }
+}
+/* A phone reads each offer as its own block: the column's name beside each fact. */
+@media (max-width: 640px) {
+  .price-table thead { position: absolute; width: 1px; height: 1px; overflow: hidden; clip: rect(0 0 0 0); white-space: nowrap; }
+  .price-table, .price-table tbody, .price-table tr, .price-table th, .price-table td { display: block; }
+  .price-table tr { padding: 10px 0; border-bottom: 1px solid var(--hair); }
+  .price-table tbody tr:last-child { border-bottom: 0; }
+  .price-table :is(th, td) { padding: 4px 12px; border-bottom: 0; }
+  .price-table td[data-label] { display: grid; grid-template-columns: 7rem minmax(0, 1fr); gap: 12px; }
+  .price-table td[data-label]::before { content: attr(data-label); font-size: var(--size-small); font-weight: 650; color: var(--ink-2); }
+  .price-table tr.is-pick th:first-child { box-shadow: none; }
+  .price-table tr.is-pick { box-shadow: inset 3px 0 0 var(--passed); }
+}

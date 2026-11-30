@@ -21,6 +21,10 @@ const archivedScreens = () => import("./screens/archived.ts");
 /** Checks are one confirmer's pages (L-G 11.2), so they load on demand from their own files too. */
 const checksScreens = () => import("./screens/checks.ts");
 const checkSetScreens = () => import("./screens/check-set.ts");
+/** What each provider can make, Prices and Set up are the owner's capability pages: they load on demand with their own sheet. */
+const capabilitiesScreens = () => import("./screens/capabilities.ts");
+const pricesScreens = () => import("./screens/prices.ts");
+const setupScreens = () => import("./screens/setup.ts");
 import type { ChecksNotice } from "./screens/checks.ts";
 import type { CheckSetFocus } from "./screens/check-set.ts";
 import { agentsScreen } from "./screens/agents.ts";
@@ -46,12 +50,13 @@ import { toolScreen } from "./screens/tool.ts";
 import { techniqueScreen } from "./screens/technique.ts";
 import { sharedRefusal } from "./shared-refusals.ts";
 import { loadChecksStyles } from "./checks-styles.ts";
-import { LazySheetTimeout } from "./lazy-sheet.ts";
+import { LazySheetTimeout, loadCapabilitiesStyles } from "./lazy-sheet.ts";
 import { loadWorkspaceStyles } from "./workspace-styles.ts";
 import { loadSharedStyles } from "./shared-styles.ts";
 import { loadBoardStyles } from "./board-styles.ts";
 import { stagePath } from "./stage/head.ts";
 import { STUDIO_BOOTED, STUDIO_UPDATED } from "./update-notice.ts";
+import type { StudioUse } from "../../../packages/pipeline/src/hosted/studio/provider-use.ts";
 import { signWithPasskey } from "./webauthn.ts";
 import { workspaceApi, type StudioCheckpointId } from "./api-workspace.ts";
 import { checkpointScreen } from "./screens/checkpoint.ts";
@@ -97,9 +102,11 @@ const HANDLERS: Readonly<Record<(typeof STUDIO_CLIENT_PATHS)[number], RouteHandl
   "/account/passkey": (context) => guarded(context, renderPasskey),
   // The keys screen became the providers' pages: an old address opens Providers in its place.
   "/account/keys": () => router.navigate("/account/providers", { replace: true }),
-  "/account/providers": (context) => guarded(context, renderProviders),
+  "/account/providers": (context) => guarded(context, (_context, signedIn) => renderProviders(context, signedIn)),
   "/account/providers/:provider": (context) => guarded(context, (_context, signedIn) => renderProvider(context, signedIn)),
   "/account/providers/:provider/models/:model": (context) => guarded(context, renderModel),
+  "/account/prices": (context) => guarded(context, (_context, signedIn) => renderPrices(context, signedIn)),
+  "/account/setup": (context) => guarded(context, (_context, signedIn) => renderSetup(context, signedIn)),
   "/account/limits": (context) => guarded(context, (_context, signedIn) => renderLimits(context, signedIn)),
   "/account/agents": (context) => guarded(context, (_context, signedIn) => renderAgents(signedIn)),
   "/account/checks": (context) => guarded(context, (_context, signedIn) => renderChecks(context, signedIn)),
@@ -313,12 +320,80 @@ async function accountView<T>(signedIn: SessionView, read: () => Promise<T>): Pr
   }
 }
 
-/** Providers, opened on the category its `category` query names, or on the server's first category. */
-async function renderProviders(context: RouteContext, signedIn: SessionView): Promise<void> {
-  const view = await accountView(signedIn, () => providersApi.providers(context.query.get("category")));
+/**
+ * The capability pages' sheet, started before the page's data is read so the two run together, and settled when it has
+ * loaded or failed (it has its own deadline): a sheet that does not arrive leaves the page plain, not absent.
+ */
+function capabilitiesSheet(): Promise<unknown> {
+  return loadCapabilitiesStyles().catch(() => undefined);
+}
+
+/** The use a capability page is read for: the one its `use` query names, and commercial work unless it names the other. */
+function useOf(query: URLSearchParams): StudioUse {
+  return query.get("use") === "non_commercial" ? "non_commercial" : "commercial";
+}
+
+/**
+ * Reads a capability page again in place for a new query: the address changes without a new entry in the history, the
+ * page keeps where it was scrolled, and the keyboard goes back to the control that asked.
+ */
+function rereadWith(context: RouteContext, path: string, query: URLSearchParams, render: (context: RouteContext, focus: string) => Promise<void>, focus: string): void {
+  const search = query.toString();
+  history.replaceState(null, "", search === "" ? path : `${path}?${search}`);
+  void render({ ...context, query }, focus).catch((error: unknown) => failed(error, context.signal));
+}
+
+/**
+ * Providers, opened on the category its `category` query names, or on the server's first category, with what each provider
+ * can make for the use its `use` query names. The use switch reads the page again in place.
+ */
+async function renderProviders(context: RouteContext, signedIn: SessionView, focus: string | null = null): Promise<void> {
+  const styled = capabilitiesSheet();
+  const use = useOf(context.query);
+  const view = await accountView(signedIn, () => providersApi.providers(context.query.get("category"), use));
   if (view === null || context.signal.aborted) return;
+  const [{ capabilitiesSection }] = await Promise.all([capabilitiesScreens(), styled]);
+  if (context.signal.aborted) return;
   drawChrome({ place: "providers" });
-  show("providers", "Providers", [providersScreen(view)]);
+  const capabilities = capabilitiesSection(view.matrix, view.coverage, view.categories, (next) => {
+    const query = new URLSearchParams(context.query);
+    if (next === "commercial") query.delete("use");
+    else query.set("use", next);
+    rereadWith(context, "/account/providers", query, (again, nextFocus) => renderProviders(again, signedIn, nextFocus), `#matrix-use-${next}`);
+  });
+  show("providers", "Providers", [providersScreen(view, capabilities, use)], { keepScroll: focus !== null });
+  if (focus !== null) document.querySelector<HTMLElement>(focus)?.focus();
+}
+
+/** The kind of work Prices opens on when its address names none: the first kind. The server lists every kind it knows. */
+const FIRST_PRICED_KIND = "shots";
+
+/** Prices for the kind of work its `kind` query names and the use its `use` query names. Choosing either reads it again in place. */
+async function renderPrices(context: RouteContext, signedIn: SessionView, focus: string | null = null): Promise<void> {
+  const styled = capabilitiesSheet();
+  const view = await accountView(signedIn, () => providersApi.prices(context.query.get("kind") ?? FIRST_PRICED_KIND, useOf(context.query)));
+  if (view === null || context.signal.aborted) return;
+  const [{ pricesScreen }] = await Promise.all([pricesScreens(), styled]);
+  if (context.signal.aborted) return;
+  drawChrome({ place: "prices" });
+  show("prices", "Prices", [pricesScreen(view, {
+    choose: (kind, use, nextFocus) => {
+      const query = new URLSearchParams({ kind, ...(use === "commercial" ? {} : { use }) });
+      rereadWith(context, "/account/prices", query, (again, againFocus) => renderPrices(again, signedIn, againFocus), nextFocus);
+    },
+  })], { keepScroll: focus !== null });
+  if (focus !== null) document.querySelector<HTMLElement>(focus)?.focus();
+}
+
+/** Set up your studio. The page reads setup again in place after each act made on it. */
+async function renderSetup(context: RouteContext, signedIn: SessionView): Promise<void> {
+  const styled = capabilitiesSheet();
+  const view = await accountView(signedIn, () => providersApi.setup());
+  if (view === null || context.signal.aborted) return;
+  const [{ setupScreen }] = await Promise.all([setupScreens(), styled]);
+  if (context.signal.aborted) return;
+  drawChrome({ place: "setup" });
+  show("setup", "Set up your studio", [setupScreen(view, signedIn)]);
 }
 
 /**
@@ -460,12 +535,21 @@ async function renderConsent(context: RouteContext, signedIn: SessionView): Prom
 
 /**
  * Productions. After an archive the home is read again from the server, so the row leaves and the count is the server's;
- * the notice says what was done, under the head, and the keyboard starts on the heading.
+ * the notice says what was done, under the head, and the keyboard starts on the heading. The owner's home also reads what
+ * the studio can make: when setup can add kinds of work, it says so with the capability pages' sheet. A refused read of it
+ * leaves the home without that notice.
  */
 async function renderStudio(context: RouteContext, signedIn: SessionView, notice: StudioNotice | null = null): Promise<void> {
   // The owner's grouped home draws with the shared sheet, which starts with the read; one that is late or fails leaves it plain.
   const sheet = signedIn.standing === "owner" ? loadSharedStyles().then(() => true, (error: unknown) => error instanceof LazySheetTimeout) : undefined;
-  const view = await api.studioHome();
+  const coverage = signedIn.standing !== "owner" ? Promise.resolve(null) : providersApi.coverage().then(async (read) => {
+    if (read.setupLine !== null) await capabilitiesSheet();
+    return read;
+  }, (error: unknown) => {
+    if (error instanceof ApiError) return null;
+    throw error;
+  });
+  const [view, setup] = await Promise.all([api.studioHome(), coverage]);
   if (context.signal.aborted) return;
   if (view.grouping !== undefined) {
     const styled = await (sheet ?? loadSharedStyles().then(() => true, (error: unknown) => error instanceof LazySheetTimeout));
@@ -482,7 +566,7 @@ async function renderStudio(context: RouteContext, signedIn: SessionView, notice
   show("studio", "Productions", [studioScreen(view, signedIn, {
     refresh: (next) => void renderStudio(context, signedIn, next).catch((error: unknown) => failed(error, context.signal)),
     leave: (error) => void failed(error, context.signal),
-  }, notice, openClient)]);
+  }, notice, openClient, setup)]);
   if (notice !== null) main.querySelector<HTMLElement>("h1")?.focus({ preventScroll: true });
 }
 

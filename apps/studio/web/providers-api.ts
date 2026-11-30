@@ -1,8 +1,15 @@
 import type { StudioActivityView } from "../../../packages/pipeline/src/hosted/studio/activity.ts";
 import type { LimitsForm, StudioLimitsView } from "../../../packages/pipeline/src/hosted/studio/limits-view.ts";
+import type { StudioPriceIndexView } from "../../../packages/pipeline/src/hosted/studio/price-index.ts";
+import type { StudioCapabilityMatrix, StudioCoverage } from "../../../packages/pipeline/src/hosted/studio/provider-coverage.ts";
 import type { StudioModelPageView, StudioProviderPageView, StudioProvidersView } from "../../../packages/pipeline/src/hosted/studio/provider-pages.ts";
+import type { StudioSetupView } from "../../../packages/pipeline/src/hosted/studio/provider-setup.ts";
+import type { StudioUse } from "../../../packages/pipeline/src/hosted/studio/provider-use.ts";
 import type { StudioSpendPage } from "../../../packages/pipeline/src/hosted/studio/spend.ts";
 import { getJson, postJson, timeZone } from "./api.ts";
+
+/** Providers as the server reads them: the category's view, with what each provider can make and what the studio can make. */
+export type StudioProvidersPage = StudioProvidersView & { readonly matrix: StudioCapabilityMatrix; readonly coverage: StudioCoverage };
 
 /** A prepared owner act: the challenge the passkey signs and the id the record posts back. */
 export interface OwnerActStep {
@@ -23,8 +30,20 @@ const LIMITS_PATH = "/api/studio/account/limits";
  * no server code reaches the client). Every write passes the CSRF token the session reported (L69).
  */
 export const providersApi = {
-  /** A category the server does not know is refused. With none, the server opens on its first category. */
-  providers: (category: string | null) => getJson<StudioProvidersView>(`/api/studio/account/providers?${new URLSearchParams(category === null ? { tz: timeZone() } : { category, tz: timeZone() })}`),
+  /**
+   * A category the server does not know is refused. With none, the server opens on its first category. The matrix is read for
+   * commercial work unless the page asks for non-commercial work.
+   */
+  providers: (category: string | null, use: StudioUse = "commercial") => getJson<StudioProvidersPage>(`/api/studio/account/providers?${new URLSearchParams({
+    ...(category === null ? {} : { category }), ...(use === "commercial" ? {} : { use }), tz: timeZone(),
+  })}`),
+  /** What the studio can make, for the owner's notice on the studio home. */
+  coverage: () => getJson<StudioCoverage>("/api/studio/account/coverage"),
+  /** The price index for one kind of work and one use. A kind the server does not know is refused. */
+  prices: (kind: string, use: StudioUse) => getJson<StudioPriceIndexView>(`/api/studio/account/prices?${new URLSearchParams({ kind, use })}`),
+  setup: () => getJson<StudioSetupView>("/api/studio/account/setup"),
+  /** Skips a provider in setup, or brings it back. The answer is setup read again. */
+  setupSkip: (csrfToken: string, provider: string, skipped: boolean) => postJson<StudioSetupView>("/api/studio/account/setup/skip", { provider, skipped }, csrfToken),
   provider: (provider: string) => getJson<StudioProviderPageView>(`/api/studio/account/providers/${encodeURIComponent(provider)}?${zone()}`),
   model: (provider: string, model: string) =>
     getJson<StudioModelPageView>(`/api/studio/account/providers/${encodeURIComponent(provider)}/models/${encodeURIComponent(model)}?${zone()}`),

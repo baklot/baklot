@@ -271,7 +271,7 @@ describe("Checks screens in the browser", () => {
         const name = document.querySelector("main .checks-name");
         return [heading === null ? null : getComputedStyle(heading).marginBottom, name === null ? null : getComputedStyle(name).minHeight];
       })).toEqual(["12px", "44px"]);
-      expect(await page.locator('#topbar nav[aria-label="Account"] a').allTextContents()).toEqual(["Passkey", "Providers", "Tools", "Connected agents", "Checks", "Spending limits"]);
+      expect(await page.locator('#topbar nav[aria-label="Account"] a').allTextContents()).toEqual(["Passkey", "Providers", "Prices", "Tools", "Connected agents", "Checks", "Set up", "Spending limits"]);
       expect(await page.getAttribute('#topbar a[href="/account/checks"]', "aria-current")).toBe("page");
       expect(await page.textContent("main h1")).toBe(state.list.title);
       expect(await page.textContent("main .studio-head .lead")).toBe(state.list.lead);

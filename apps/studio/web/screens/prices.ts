@@ -1,0 +1,108 @@
+import type { StudioPriceIndexOffer, StudioPriceIndexView } from "../../../../packages/pipeline/src/hosted/studio/price-index.ts";
+import type { StudioUse } from "../../../../packages/pipeline/src/hosted/studio/provider-use.ts";
+import { h, svg } from "../dom.ts";
+import { stateMark } from "../icons.ts";
+import { providerPath } from "../paths.ts";
+import { useSwitch } from "./capabilities.ts";
+
+type PriceGroup = StudioPriceIndexView["groups"][number];
+
+export interface PricesHooks {
+  /** Reads the index again for a kind of work and a use; focus goes back to the control that asked. */
+  readonly choose: (kind: string, use: StudioUse, focus: string) => void;
+}
+
+/**
+ * Prices (provider capabilities section 5): what each provider charges for one kind of work's reference job, offer by
+ * offer, grouped by the model the catalog sources them as, with the studio's pick and what it would move to. It loads with
+ * its lazy chunk. Every sentence, amount and date is the server's; the client holds the head's words, the column heads and
+ * the switch's words.
+ */
+export function pricesScreen(view: StudioPriceIndexView, hooks: PricesHooks): HTMLElement {
+  const groups = [...new Set(view.kinds.map((kind) => kind.group))];
+  const select = h("select", { id: "price-kind", name: "kind" }, groups.map((group) => h(
+    "optgroup",
+    { label: group },
+    view.kinds.filter((kind) => kind.group === group).map((kind) => h("option", { value: kind.id, selected: kind.id === view.kind }, kind.label)),
+  )));
+  select.addEventListener("change", () => hooks.choose(select.value, view.use, "#price-kind"));
+  const controls = h(
+    "form",
+    { class: "price-controls glass-pane", "data-action": "price-controls" },
+    h("div", { class: "field" }, h("label", { for: "price-kind" }, view.labels.work), select),
+    h("p", { class: "ref-job" }, h("span", { class: "ref-label" }, "Reference job"), h("span", { class: "ref-value" }, view.referenceJob)),
+    useSwitch("price-use", view.use, (use) => hooks.choose(view.kind, use, `#price-use-${use}`)),
+    h("p", { class: "hint" }, view.referenceClassLine),
+  );
+  controls.addEventListener("submit", (event) => event.preventDefault());
+  const picked = view.groups.some((group) => group.offers.some((offer) => offer.standing === "picked"));
+  const unmatched = view.groups.find((group) => group.identity === null);
+  return h(
+    "div",
+    { class: "account stack prices wide" },
+    h(
+      "header",
+      { class: "screen-head glass-rail stacked" },
+      h("h1", { tabindex: "-1" }, "Prices"),
+      h("p", { class: "lead" }, "What each provider charges for the same job, one model at a time, and which provider the studio would use."),
+      h("p", { class: "meta revision" }, `${view.labels.revision}: `, h("code", null, view.catalogRevision)),
+    ),
+    controls,
+    h(
+      "section",
+      { class: "price-answer glass-pane", "aria-labelledby": "answer-title", "aria-live": "polite" },
+      h("h2", { id: "answer-title" }, view.kindLabel),
+      h("p", { class: "answer-line" }, picked ? stateMark("ready") : null, h("span", null, view.pick)),
+      h("p", null, view.runDifference),
+      view.fallbackOrder.length === 0
+        ? h("p", { class: "meta" }, view.labels.noFallbacks)
+        : h("div", { class: "chain" }, h("h3", null, view.labels.fallbacks), h("ol", { class: "chain-list" }, view.fallbackOrder.map((line) => h("li", null, line)))),
+    ),
+    view.groups.filter((group) => group.identity !== null).map((group, index) => h(
+      "section",
+      { class: "price-group glass-pane", "aria-labelledby": `price-group-${index}`, "data-identity": group.identity },
+      h("h2", { id: `price-group-${index}` }, group.label, " ", h("code", { class: "id" }, group.identity)),
+      priceTable(group.offers, view, `price-group-${index}`),
+    )),
+    unmatched === undefined ? null : unmatchedPane(unmatched, view),
+  );
+}
+
+/** The offers the catalog cannot match across providers: each at its own price, folded under the server's count. */
+function unmatchedPane(group: PriceGroup, view: StudioPriceIndexView): HTMLElement {
+  const chevron = svg("chevron");
+  chevron.classList.add("chev");
+  return h(
+    "section",
+    { class: "price-group unmatched glass-pane", "aria-labelledby": "price-unmatched" },
+    h("h2", { id: "price-unmatched" }, group.label),
+    h("details", { class: "more-unmatched" }, h("summary", null, chevron, view.unmatchedLine), priceTable(group.offers, view, "price-unmatched")),
+  );
+}
+
+/**
+ * One row for each offer: who offers it, its name there, its listed price, what a run is bound to, and where it stands.
+ * Each cell's facts sit in one block, so on a phone the column's name stands beside them as a pair.
+ */
+function priceTable(offers: readonly StudioPriceIndexOffer[], view: StudioPriceIndexView, labelledBy: string): HTMLElement {
+  const heads = ["Provider", "Model, as the provider names it", view.labels.listed, view.labels.reference, view.labels.standing];
+  return h(
+    "table",
+    { class: "ledger price-table", "aria-labelledby": labelledBy },
+    h("thead", null, h("tr", null, heads.map((head) => h("th", { scope: "col" }, head)))),
+    h("tbody", null, offers.map((offer) => h(
+      "tr",
+      { class: offer.standing === "picked" ? "is-pick" : undefined, "data-provider": offer.provider, "data-model": offer.model, "data-standing": offer.standing },
+      h("th", { scope: "row" }, h("a", { href: providerPath(offer.provider) }, offer.providerName)),
+      h("td", { "data-label": heads[1] }, h("div", null, offer.name)),
+      h("td", { "data-label": heads[2] }, h("div", null, offer.listed.amount === null ? null : h("strong", { class: "num" }, offer.listed.amount), h("span", { class: "row-note" }, offer.listed.note))),
+      h("td", { "data-label": heads[3] }, h("div", null, offer.reference.amount === null ? null : h("strong", { class: "num" }, offer.reference.amount), h("span", { class: "row-note" }, offer.reference.note))),
+      h("td", { "data-label": heads[4] }, h(
+        "div",
+        null,
+        offer.standing === "picked" ? h("span", { class: "picked-word" }, stateMark("ready"), offer.standingLine) : offer.standingLine,
+        offer.hold === null ? null : h("span", { class: "row-note" }, offer.hold),
+      )),
+    ))),
+  );
+}

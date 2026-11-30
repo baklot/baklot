@@ -106,3 +106,53 @@ test("mixed classes show the worst state and name the difference", async () => {
  expect(cell.detail).not.toContain("..");
  expect(cell.classes.find((item) => item.operationClass === "shot-still")!.state).toBe("not_capable");
 });
+
+test("rows carry the key stamp and a short state, the legend explains the marks, and coverage names who fixes a kind", async () => {
+ const db = new MemoryStateDatabase();
+ const probe = (provider: string, endpointId: string, result: "ok" | "forbidden" | "unreachable") => db.transaction(async (tx) => {
+  tx.set(providerProbePath(account, provider), { format: PROVIDER_PROBE_FORMAT, provider, credentialRevision: 1, endpointId, result, httpStatus: result === "ok" ? 200 : result === "forbidden" ? 403 : null, checkedAt: now });
+ });
+ const fresh = await studioCapabilityMatrix(db, account, options);
+ const freshCoverage = await studioCoverage(db, account, { ...options, matrix: fresh });
+ const kind = (id: string) => freshCoverage.kinds.find((item) => item.id === id)!;
+ expect(kind("review").reason).toBe("Needs your key for OpenAI and Gemini");
+ expect(kind("speech").reason).toBe("Needs your key for ElevenLabs");
+ expect(kind("models-3d").reason).toBe("The studio cannot make this yet. The studio holds this route: 3D models are held until the render worker can receive a model without the studio server reading it.");
+ expect(kind("sound-effects").reason).toBe("The studio cannot make this yet: its terms are not confirmed for commercial use, so it is for non-commercial work only.");
+ expect(freshCoverage.setupLine).toBe("You can add change a still, speech, review, checks and reading and writing in setup.");
+
+ for (const provider of ["kie", "openai", "gemini", "elevenLabs"]) await saveKey(db, provider);
+ await probe("openai", "openai.models", "ok");
+ await probe("gemini", "gemini.models", "forbidden");
+ await probe("elevenLabs", "elevenlabs.user", "unreachable");
+ const matrix = await studioCapabilityMatrix(db, account, options);
+ const row = (provider: string) => matrix.rows.find((item) => item.provider === provider)!;
+ expect(["openai", "gemini", "fal", "kie", "elevenLabs", "luma"].map((provider) => [provider, row(provider).routed, row(provider).key])).toEqual([
+  ["openai", true, { stamp: "Working", status: "passed" }],
+  ["gemini", true, { stamp: "Not working", status: "failed" }],
+  ["fal", true, { stamp: "Not saved", status: "pending" }],
+  ["kie", true, { stamp: "Saved", status: "pending" }],
+  ["elevenLabs", true, { stamp: "Not checked", status: "held" }],
+  ["luma", false, { stamp: "Takes no key", status: null }],
+ ]);
+ expect(matrix.listedLine).toBe("10 providers the studio lists but cannot use yet");
+ expect(row("luma").notOfferedLine).toBe("Does not offer change a shot, sketches and stills, change a still, 3D models, speech, sound effects, lip sync, music, review, checks and reading and writing.");
+ expect(row("atlasCloud").cells.find((cell) => cell.kind === "models-3d")!.short).toBe("Held: 3D delivery");
+ expect(row("oxen").cells.find((cell) => cell.kind === "shots")!.short).toBe("Held: deferred by the owner");
+ expect(row("elevenLabs").cells.find((cell) => cell.kind === "speech")!.short).toBe("Ready, its key test did not answer");
+ // The dot beside a tick: an unanswered key test is noted, a working key is not.
+ expect([row("elevenLabs").cells.find((cell) => cell.kind === "speech")!.noted, row("openai").cells.find((cell) => cell.kind === "review")!.noted]).toEqual([true, false]);
+ expect(row("gemini").cells.find((cell) => cell.kind === "review")!.short).toBe("Your key was refused");
+ expect(row("luma").cells.find((cell) => cell.kind === "shots")!.short).toBe("Listed, the studio cannot use it yet");
+ // Every state a cell shows has its line in the legend; credit is not read yet, so out of credit is not explained.
+ expect(matrix.legend.map((item) => item.state)).toEqual(["ready", "key_failing", "needs_key", "non_commercial_only", "held", "not_capable", "listed", "not_offered"]);
+ for (const cell of matrix.rows.flatMap((item) => item.cells)) expect(matrix.legend.some((item) => item.state === cell.state)).toBe(true);
+ const nonCommercial = await studioCapabilityMatrix(db, account, { ...options, use: "non_commercial" });
+ expect(nonCommercial.legend.some((item) => item.state === "non_commercial_only")).toBe(false);
+ const coverage = await studioCoverage(db, account, { ...options, matrix });
+ // OpenAI works, so review waits on its cap; a refused key is named as the fix where nothing better exists.
+ expect(coverage.kinds.find((item) => item.id === "review")!.reason).toBe("Set the making cap");
+ await probe("openai", "openai.models", "forbidden");
+ const refused = await studioCoverage(db, account, options);
+ expect(refused.kinds.find((item) => item.id === "review")!.reason).toBe("Your OpenAI and Gemini keys were refused");
+});

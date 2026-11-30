@@ -40,3 +40,17 @@ export function lazySheet(href: string, label: string, deadlineMs: number = LAZY
     return promise;
   };
 }
+
+// build.ts substitutes the path of this revision's provenanced capabilities stylesheet (86-l-capabilities*.css, built on its own).
+declare const STUDIO_CAPABILITIES_STYLESHEET_URL: string;
+let capabilitiesSheet: (() => Promise<void>) | undefined;
+
+/**
+ * The Providers, Prices and Set up pages' sheet, and the owner's setup notice on the studio home's: loaded with those pages, so the
+ * eager app.css carries none of it. The loader is made on the first call, so a module that imports this file and never asks
+ * for the sheet needs no URL.
+ */
+export function loadCapabilitiesStyles(): Promise<void> {
+  capabilitiesSheet ??= lazySheet(STUDIO_CAPABILITIES_STYLESHEET_URL, "Capabilities");
+  return capabilitiesSheet();
+}

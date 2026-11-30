@@ -1,3 +1,4 @@
+import type { StudioCoverage } from "../../../../packages/pipeline/src/hosted/studio/provider-coverage.ts";
 import { api, ApiError, type SessionView, type StudioHomeView, type StudioSpendView } from "../api.ts";
 import { h, type Child } from "../dom.ts";
 import { showDialog } from "../frame/dialogs.ts";
@@ -28,9 +29,10 @@ export interface StudioArchiveHooks {
  * productions (an invited member, `canCreate` false) has no New production. The owner's home is grouped as the server
  * groups it (L-ASSETS 5.2, the mock's productions home): each client's projects as a tree with the productions placed in
  * them, then the productions still being moved into their series and the ones shared with the person. With one client
- * there is no client heading, and its spend and Shared library sit in the head.
+ * there is no client heading, and its spend and Shared library sit in the head. When setup can add kinds of work, the
+ * owner's home says so under the head, in the server's words, with the way to setup.
  */
-export function studioScreen(view: StudioHomeView, session: SessionView, hooks: StudioArchiveHooks, notice: StudioNotice | null = null, openClient: (() => void) | null = null): HTMLElement {
+export function studioScreen(view: StudioHomeView, session: SessionView, hooks: StudioArchiveHooks, notice: StudioNotice | null = null, openClient: (() => void) | null = null, coverage: StudioCoverage | null = null): HTMLElement {
   const grouping = view.grouping;
   const single = grouping !== undefined && !grouping.showClients ? grouping.clients[0] ?? null : null;
   const archived = view.archived ?? 0;
@@ -51,7 +53,7 @@ export function studioScreen(view: StudioHomeView, session: SessionView, hooks: 
     ),
     archivedLink === null && libraryLink === null && create === null ? null : h("div", { class: "toolbar" }, archivedLink, libraryLink, clientButton, create),
   );
-  const said = notice === null ? null : pageNotice(notice);
+  const said = [notice === null ? null : pageNotice(notice), coverage?.setupLine == null ? null : setupNotice(coverage.headline, coverage.setupLine)];
   let rowIndex = 0;
   const drawRow: DrawRow = (item, heading) => {
     const titleId = `production-${rowIndex++}`;
@@ -74,7 +76,7 @@ export function studioScreen(view: StudioHomeView, session: SessionView, hooks: 
  * their series and those shared with the person, each under its own heading. Every row the home lists is drawn once: a
  * row the grouping does not place stays listed with the person's own productions being moved, or with those shared.
  */
-function groupedHome(view: StudioHomeView, grouping: HomeGrouping, head: HTMLElement, notice: HTMLElement | null, drawRow: DrawRow): HTMLElement {
+function groupedHome(view: StudioHomeView, grouping: HomeGrouping, head: HTMLElement, notice: Child, drawRow: DrawRow): HTMLElement {
   const rows = new Map(view.items.map((item) => [item.productionId, item]));
   const drawn = new Set<string>();
   const take = (ids: readonly string[]): HomeItem[] => ids.flatMap((id) => {
@@ -110,6 +112,16 @@ export function pageNotice(notice: StudioNotice): HTMLElement {
     notice.kind === "archived"
       ? [`${notice.title} is archived. `, h("a", { href: "/studio/archived" }, "Archived productions")]
       : [`${notice.title} is back in your productions. Nothing on it starts until you resume it. `, h("a", { href: `/studio/${encodeURIComponent(notice.productionId)}` }, "Open it")],
+  );
+}
+
+/** The owner's notice when setup can add kinds of work: what the studio can make and what setup adds, as the server says them, and the way to setup. */
+function setupNotice(headline: string, setupLine: string): HTMLElement {
+  return h(
+    "div",
+    { class: "glass-pane page-notice setup-notice", role: "status" },
+    h("p", null, `${headline} ${setupLine}`),
+    h("p", null, h("a", { class: "button lit", href: "/account/setup" }, "Set up your studio")),
   );
 }
 

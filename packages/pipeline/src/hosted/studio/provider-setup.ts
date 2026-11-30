@@ -4,7 +4,7 @@ import { STUDIO_KEY_PROVIDERS } from "../../../../core/src/provider-endpoints.ts
 import { probeDestinationOf } from "../../../../core/src/provider-probes.ts";
 import { PROVIDER_RECORDS } from "../../../../core/src/provider-records.ts";
 import { hostedAccountKey, StateConflict, type StateDatabase } from "../production-state.ts";
-import { studioCapabilityMatrix, studioCoverage, type StudioCapabilityMatrix, type StudioCoverage, type StudioCoverageOptions } from "./provider-coverage.ts";
+import { studioCapabilityMatrix, studioCoverage, studioKindWords, studioWordList, type StudioCapabilityMatrix, type StudioCapabilityState, type StudioCoverage, type StudioCoverageOptions } from "./provider-coverage.ts";
 import { studioMoney } from "./stage-view.ts";
 
 export type StudioReferencePrice = (provider: string, kind: StudioKindId) => number | null;
@@ -15,17 +15,26 @@ export interface StudioSetupView {
  readonly coverage: StudioCoverage;
  readonly steps: readonly {
   readonly provider: string; readonly name: string; readonly title: string;
-  readonly covers: readonly { readonly id: StudioKindId; readonly label: string; readonly reference: string }[];
-  readonly signUp: null | { readonly href: string; readonly text: string; readonly disclosure: string | null; readonly attribution: string | null };
+  /** Each kind this step adds, with the provider's own cell state for it. */
+  readonly covers: readonly { readonly id: StudioKindId; readonly label: string; readonly reference: string; readonly state: StudioCapabilityState }[];
+  /** The kinds it adds, as words for a sentence: "speech and music." */
+  readonly adds: string;
+  readonly signUp: null | { readonly href: string; readonly question: string; readonly text: string; readonly disclosure: string | null; readonly attribution: string | null };
   readonly signUpNotice: string | null;
   readonly keysPage: null | { readonly href: string; readonly text: string };
   readonly keysNotice: string | null;
-  readonly saveKey: { readonly path: string; readonly text: string; readonly notice: string };
+  readonly saveKey: { readonly path: string; readonly label: string; readonly text: string; readonly notice: string };
   readonly testable: boolean; readonly testNotice: string;
   readonly skipText: string;
+  /** What skipping this provider does. */
+  readonly skipLine: string;
  }[];
  readonly limits: null | { readonly title: string; readonly classes: readonly { readonly operationClass: string; readonly label: string }[]; readonly path: string; readonly text: string };
+ /** Where the making caps stand for what the studio can make and what these steps add. */
+ readonly limitsLine: string;
  readonly skipped: readonly { readonly provider: string; readonly name: string; readonly text: string; readonly resumeText: string }[];
+ /** The skipped providers in one line, or null when none is skipped. */
+ readonly skippedLine: string | null;
  readonly uncovered: readonly { readonly id: StudioKindId; readonly label: string; readonly reason: string }[];
 }
 export interface StudioSetupOptions extends StudioCoverageOptions {
@@ -143,26 +152,33 @@ export async function studioSetupView(db: StateDatabase, accountId: string, opti
   const href = affiliate?.link ?? ("value" in record.signUp ? record.signUp.value : null);
   const keyHref = "value" in record.keysPage ? record.keysPage.value : null;
   const testable = probeDestinationOf(row.provider) !== null;
+  const cells = matrix.rows.find((item) => item.provider === row.provider)!.cells;
+  const covers = row.covers.map((id) => {
+   const price = options.priceOf(row.provider, id);
+   if (price !== null && (!Number.isSafeInteger(price) || price < 0)) throw new Error("invalid reference price");
+   return { id, label: STUDIO_KINDS.find((kind) => kind.id === id)!.label, reference: price === null ? "Reference price unknown" : `Reference price: ${studioMoney(price)}`, state: cells.find((cell) => cell.kind === id)!.state };
+  });
+  const adds = studioWordList(covers.map((cover) => studioKindWords(cover.label)));
   return {
-   provider: row.provider, name: record.name, title: `Set up ${record.name}`,
-   covers: row.covers.map((id) => {
-    const price = options.priceOf(row.provider, id);
-    if (price !== null && (!Number.isSafeInteger(price) || price < 0)) throw new Error("invalid reference price");
-    return { id, label: STUDIO_KINDS.find((kind) => kind.id === id)!.label, reference: price === null ? "Reference price unknown" : `Reference price: ${studioMoney(price)}` };
-   }),
-   signUp: href === null ? null : { href, text: `Sign up for ${record.name}`, disclosure: affiliate == null ? null : "Baklot may earn a referral fee if you sign up through this link. It never changes which model the studio picks.", attribution: affiliate?.attribution ?? null },
+   provider: row.provider, name: record.name, title: `Set up ${record.name}`, covers, adds: `${adds}.`,
+   signUp: href === null ? null : { href, question: `No ${record.name} account yet?`, text: `Sign up for ${record.name}`, disclosure: affiliate == null ? null : "Baklot may earn a referral fee if you sign up through this link. It never changes which model the studio picks.", attribution: affiliate?.attribution ?? null },
    signUpNotice: href === null ? `A sign-up link for ${record.name} is not confirmed.` : null,
    keysPage: keyHref === null ? null : { href: keyHref, text: `Get a key from ${record.name}` },
    keysNotice: keyHref === null ? `A key page for ${record.name} is not confirmed.` : null,
-   saveKey: { path: `/account/providers/${encodeURIComponent(row.provider)}`, text: `Save your ${record.name} key`, notice: "Saving a key requires your passkey." },
+   saveKey: { path: `/account/providers/${encodeURIComponent(row.provider)}`, label: `${record.name} key`, text: `Save your ${record.name} key`, notice: "Saving a key requires your passkey." },
    testable, testNotice: testable ? "The studio can test this key for free." : "No documented free key test is available. The studio checks it when it uses it.", skipText: `Skip ${record.name}`,
+   skipLine: `If you skip ${record.name}, the studio looks for the fewest other providers that add ${adds}.`,
   };
  });
  const limitKinds = coverage.kinds.filter((kind) => (kind.state === "ready" || chosenRows.some((row) => row.covers.includes(kind.id))) && kind.missingCaps.length > 0);
  const limits = limitKinds.length === 0 ? null : { title: "Set the making caps", classes: limitKinds.flatMap((kind) => kind.missingCaps), path: "/account/limits", text: "Set the making caps" };
+ const limitsLine = limitKinds.length > 0 ? `Nothing is spent on ${studioWordList(limitKinds.map((kind) => studioKindWords(kind.label)))} until each has a making cap.`
+  : coverage.ready > 0 ? "Every kind of work the studio can make has a making cap." : "Each kind of work you add needs a making cap before anything is spent on it.";
+ const skippedNames = skipped.map((provider) => PROVIDER_RECORDS[provider]!.name);
  return {
-  title: "Set up providers", headline: chosenRows.length === 0 ? (wanted.length > 0 ? "Providers you skipped are needed to cover some kinds." : "No provider keys need to be added for the available kinds.") : `Set up ${chosenRows.length} provider${chosenRows.length === 1 ? "" : "s"} to cover the available kinds.`, coverage, steps, limits,
+  title: "Set up providers", headline: chosenRows.length === 0 ? (wanted.length > 0 ? "Providers you skipped are needed to cover some kinds." : "No provider keys need to be added for the available kinds.") : `Set up ${chosenRows.length} provider${chosenRows.length === 1 ? "" : "s"} to cover the available kinds.`, coverage, steps, limits, limitsLine,
   skipped: skipped.map((provider) => ({ provider, name: PROVIDER_RECORDS[provider]!.name, text: `${PROVIDER_RECORDS[provider]!.name} is skipped.`, resumeText: `Include ${PROVIDER_RECORDS[provider]!.name}` })),
+  skippedLine: skippedNames.length === 0 ? null : `Skipped: ${studioWordList(skippedNames)}.`,
   uncovered: wanted.filter((id) => !universe.includes(id)).map((id) => ({ id, label: STUDIO_KINDS.find((kind) => kind.id === id)!.label, reason: "Every provider that could cover this is skipped." })),
  };
 }

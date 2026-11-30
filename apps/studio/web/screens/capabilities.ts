@@ -1,0 +1,160 @@
+import type { StudioCategoryId } from "../../../../packages/core/src/provider-records.ts";
+import type { StudioCapabilityMatrix, StudioCapabilityRow, StudioCapabilityState, StudioCoverage, StudioCoverageKind } from "../../../../packages/pipeline/src/hosted/studio/provider-coverage.ts";
+import type { StudioUse } from "../../../../packages/pipeline/src/hosted/studio/provider-use.ts";
+import { h, svg } from "../dom.ts";
+import { categoryGlyph, kindGlyph, stateMark } from "../icons.ts";
+
+/**
+ * What each provider can make (provider capabilities section 5): the studio's coverage, the matrix of providers by kinds of
+ * work with its legend, and at narrow widths one card per provider. It loads with the Providers, Prices and Set up pages'
+ * lazy chunks, so the eager app.js carries none of it. Every sentence, state and label in a cell is the server's; the client
+ * holds only the section's headings, the column heads, the switch's words and the links' words.
+ */
+export function capabilitiesSection(matrix: StudioCapabilityMatrix, coverage: StudioCoverage, categories: readonly { readonly id: StudioCategoryId; readonly label: string }[], onUse: (use: StudioUse) => void): HTMLElement {
+  const fixable = coverage.kinds.filter((kind) => kind.fixable);
+  const cannot = coverage.kinds.filter((kind) => !kind.ready && !kind.fixable);
+  const prices = matrix.use === "commercial" ? "/account/prices" : `/account/prices?${new URLSearchParams({ use: matrix.use })}`;
+  return h(
+    "section",
+    { class: "capabilities glass-pane", "aria-labelledby": "cap-title" },
+    h(
+      "div",
+      { class: "cap-intro" },
+      h("div", { class: "cap-title-row" }, h("h2", { id: "cap-title" }, "What each provider can make"), useSwitch("matrix-use", matrix.use, onUse)),
+      h(
+        "div",
+        { id: "cap-summary", class: "cap-summary" },
+        h("p", { class: "cov-head" }, coverage.headline),
+        fixable.length === 0 ? null : h("div", { class: "cov-group" }, h("h3", null, "You can fix these in setup"), h("ul", { class: "cov-list" }, fixable.map(coverageLine))),
+        cannot.length === 0 ? null : h("div", { class: "cov-group" }, h("h3", null, "Not yet possible"), h("ul", { class: "cov-list" }, cannot.map(coverageLine))),
+      ),
+      h(
+        "p",
+        { class: "cap-actions" },
+        fixable.length > 0 ? h("a", { class: "button lit", href: "/account/setup" }, "Set up your studio") : h("a", { class: "button quiet", href: "/account/setup" }, "Review your setup"),
+        h("a", { class: "button quiet", href: prices }, "Compare prices"),
+      ),
+    ),
+    h("div", { class: "cap-wrap" }, matrixTable(matrix, categories)),
+    matrixCards(matrix),
+    h(
+      "details",
+      { class: "legend-box", open: true },
+      h("summary", null, chevron(), "What the marks mean"),
+      h("dl", { class: "legend" }, matrix.legend.map((item) => h("div", null, h("dt", null, stateMark(item.state), item.label), h("dd", null, item.line)))),
+      h("p", { class: "meta" }, matrix.legendNote),
+      h("p", { class: "meta" }, matrix.requestNote),
+    ),
+  );
+}
+
+/**
+ * Commercial or not: the switch the Providers and Prices pages are read for. Each choice is a radio drawn as one half of a
+ * segment; the radio is the whole half, so it is the target and carries the edge.
+ */
+export function useSwitch(id: string, use: StudioUse, onChange: (use: StudioUse) => void): HTMLFieldSetElement {
+  const choices: readonly (readonly [StudioUse, string])[] = [["commercial", "Commercial"], ["non_commercial", "Not commercial"]];
+  return h("fieldset", { class: "seg" }, h("legend", null, "The production is"), choices.map(([value, label]) => {
+    const input = h("input", { type: "radio", name: id, id: `${id}-${value}`, value, checked: use === value });
+    input.addEventListener("change", () => onChange(value));
+    return h("label", { for: `${id}-${value}` }, input, h("span", null, label));
+  }));
+}
+
+/** The mark a kind shows in a coverage list: ready, the state that keeps it from ready, or the key mark while it waits on a cap. */
+export function coverageMark(kind: StudioCoverageKind): SVGSVGElement {
+  const state: StudioCapabilityState = kind.ready ? "ready" : kind.fixable && kind.state === "ready" ? "needs_key" : kind.state;
+  return stateMark(state);
+}
+
+/** One kind in the coverage summary: its glyph, its name, and the server's reason; a reason the server links goes to its page. */
+function coverageLine(kind: StudioCoverageKind): HTMLElement {
+  const linked = kind.path !== null && kind.linkText === kind.reason;
+  return h("li", { "data-kind": kind.id }, kindGlyph(kind.id), h("strong", null, `${kind.label}: `), linked ? h("a", { href: kind.path }, kind.reason) : kind.reason);
+}
+
+/** The key's stamp in the row: the server's word on its status patch, or plain words for a provider that takes no key. */
+function keyStamp(row: StudioCapabilityRow): HTMLElement {
+  return row.key.status === null ? h("span", { class: "meta no-key-word" }, row.key.stamp) : h("span", { class: "stamp", "data-status": row.key.status }, row.key.stamp);
+}
+
+function chevron(): SVGSVGElement {
+  const mark = svg("chevron");
+  mark.classList.add("chev");
+  return mark;
+}
+
+/** Providers down, kinds of work across under their categories. Each cell is a mark with the server's sentence for it. */
+function matrixTable(matrix: StudioCapabilityMatrix, categories: readonly { readonly id: StudioCategoryId; readonly label: string }[]): HTMLElement {
+  const groups: { category: StudioCategoryId; span: number }[] = [];
+  for (const column of matrix.columns) {
+    const last = groups[groups.length - 1];
+    if (last !== undefined && last.category === column.category) last.span += 1;
+    else groups.push({ category: column.category, span: 1 });
+  }
+  // A category's first column draws the rule that divides it from the one before.
+  const starts = new Set(matrix.columns.flatMap((column, index) => (index > 0 && matrix.columns[index - 1]!.category !== column.category ? [index] : [])));
+  return h(
+    "table",
+    { class: "cap-table", "aria-labelledby": "cap-title", "aria-describedby": "cap-summary" },
+    h("colgroup", null, h("col", { class: "c-name" }), h("col", { class: "c-key" }), matrix.columns.map(() => h("col", { class: "c-kind" }))),
+    h(
+      "thead",
+      null,
+      h("tr", { class: "cat-row" }, h("td", { colspan: 2, class: "cap-corner" }), groups.map((group) => h(
+        "th",
+        { scope: "colgroup", colspan: group.span, class: "cat-head" },
+        h("span", { class: "cat-label" }, categoryGlyph(group.category), categories.find((category) => category.id === group.category)!.label),
+      ))),
+      h(
+        "tr",
+        { class: "cap-row" },
+        h("th", { scope: "col", class: "col-name" }, "Provider"),
+        h("th", { scope: "col", class: "col-key" }, "Key"),
+        matrix.columns.map((column, index) => h("th", { scope: "col", class: `cap-head${starts.has(index) ? " cat-start" : ""}`, "data-kind": column.id }, h("span", { class: "cap-label" }, kindGlyph(column.id), h("span", null, column.label)))),
+      ),
+    ),
+    h("tbody", null, matrix.rows.map((row) => h(
+      "tr",
+      { class: row.routed ? "is-routed" : "is-listed", "data-provider": row.provider },
+      h("th", { scope: "row", class: "col-name" }, h("a", { href: row.path }, row.name)),
+      h("td", { class: "col-key" }, keyStamp(row)),
+      row.cells.map((cell, index) => {
+        const said = [`${matrix.columns[index]!.label}: ${cell.text}`, cell.detail, cell.requestNote].filter((line) => line !== null).join(" ");
+        return h(
+          "td",
+          { class: `cell s-${cell.state}${starts.has(index) ? " cat-start" : ""}`, title: said, "data-kind": cell.kind, "data-state": cell.state },
+          stateMark(cell.state),
+          cell.noted ? h("span", { class: "ready-note", "aria-hidden": "true" }) : null,
+          h("span", { class: "visually-hidden" }, said),
+        );
+      }),
+    ))),
+  );
+}
+
+/**
+ * At narrow widths: a card for each provider the studio sends work to, with the kinds it offers and each state in the
+ * server's few words; the providers it only lists fold into one disclosure.
+ */
+function matrixCards(matrix: StudioCapabilityMatrix): HTMLElement {
+  const card = (row: StudioCapabilityRow) => h(
+    "li",
+    { class: "cap-card", "data-provider": row.provider },
+    h("div", { class: "card-head" }, h("h3", null, h("a", { href: row.path }, row.name)), keyStamp(row)),
+    h("ul", { class: "card-caps" }, row.cells.flatMap((cell, index) => (cell.state === "not_offered" ? [] : [h(
+      "li",
+      { class: `s-${cell.state}`, "data-kind": cell.kind, title: cell.text },
+      stateMark(cell.state),
+      h("span", { class: "card-line" }, h("span", { class: "card-cap" }, kindGlyph(cell.kind), matrix.columns[index]!.label), h("span", { class: "card-state" }, cell.short)),
+    )]))),
+    row.notOfferedLine === null ? null : h("p", { class: "meta card-none" }, row.notOfferedLine),
+  );
+  const listed = matrix.rows.filter((row) => !row.routed);
+  return h(
+    "div",
+    { class: "cap-cards" },
+    h("ul", { class: "card-list" }, matrix.rows.filter((row) => row.routed).map(card)),
+    listed.length === 0 ? null : h("details", { class: "listed-box" }, h("summary", null, chevron(), matrix.listedLine), h("ul", { class: "card-list" }, listed.map(card))),
+  );
+}

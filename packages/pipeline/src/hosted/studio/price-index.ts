@@ -13,8 +13,10 @@ import type { StudioUse } from "./provider-use.ts";
 
 export interface StudioPriceIndexOffer {
  readonly provider: string; readonly providerName: string; readonly model: string; readonly name: string; readonly operationClass: OperationClass;
- readonly listed: { readonly micros: number | null; readonly rateMicros: number | null; readonly unit: string | null; readonly outputRateMicros: number | null; readonly line: string; readonly source: StudioReferenceSource | null };
- readonly reference: StudioReferenceQuote & { readonly line: string };
+ /** `amount` is the reference job's listed price, or null when it cannot be compared; `note` is the rest of `line` without it. */
+ readonly listed: { readonly micros: number | null; readonly rateMicros: number | null; readonly unit: string | null; readonly outputRateMicros: number | null; readonly line: string; readonly amount: string | null; readonly note: string; readonly source: StudioReferenceSource | null };
+ /** `amount` is the price a run can be bound to, or null when there is none; `note` is its basis, source and date. */
+ readonly reference: StudioReferenceQuote & { readonly line: string; readonly amount: string | null; readonly note: string };
  readonly standing: "picked" | "fallback" | "eligible" | "excluded";
  readonly standingLine: string;
  readonly hold: string | null;
@@ -24,7 +26,8 @@ export interface StudioPriceIndexView {
  readonly title: string; readonly referenceJob: string; readonly pick: string; readonly runDifference: string;
  readonly referenceClass: OperationClass; readonly referenceClassLine: string;
  readonly labels: { readonly work: string; readonly use: string; readonly listed: string; readonly reference: string; readonly standing: string; readonly fallbacks: string; readonly noFallbacks: string; readonly revision: string };
- readonly kinds: readonly { readonly id: StudioKindId; readonly label: string }[];
+ /** Each kind with the category it is grouped under in a chooser. */
+ readonly kinds: readonly { readonly id: StudioKindId; readonly label: string; readonly group: string }[];
  readonly uses: readonly { readonly id: StudioUse; readonly label: string }[];
  readonly fallbackOrder: readonly string[]; readonly catalogRevision: string;
  readonly unmatchedCount: number; readonly unmatchedLine: string;
@@ -75,8 +78,11 @@ export async function studioPriceIndexView(db: StateDatabase, accountId: string,
   const listedSource = "value" in entry.listPrice ? sourceOf(entry.listPrice.source) : null;
   const units: Record<string, string> = { per_second_output: "per second", per_minute_output: "per minute", per_image: "per image", per_megapixel: "per megapixel", per_request: "per request", per_output: "per output", per_model: "per model", per_1k_characters: "per 1,000 characters", per_million_input_tokens: "per million input tokens", per_million_output_tokens: "per million output tokens", unstated: "with unit not stated" };
   const rate = "value" in entry.listPrice ? entry.listPrice.value : null;
-  const listedLine = rate === null ? `Listed price unknown. ${sourceLine(listedSource)}` : `Listed price: ${studioMoney(rate.amountMicroUsd)} ${units[rate.unit]}${rate.outputAmountMicroUsd === undefined ? "" : ` and ${studioMoney(rate.outputAmountMicroUsd)} per million output tokens`}.${listed === null ? " Reference price cannot be compared." : ` Reference price: ${studioMoney(listed)}.`} ${sourceLine(listedSource)}`;
+  const rateWords = rate === null ? null : `${studioMoney(rate.amountMicroUsd)} ${units[rate.unit]}${rate.outputAmountMicroUsd === undefined ? "" : ` and ${studioMoney(rate.outputAmountMicroUsd)} per million output tokens`}`;
+  const listedLine = rateWords === null ? `Listed price unknown. ${sourceLine(listedSource)}` : `Listed price: ${rateWords}.${listed === null ? " Reference price cannot be compared." : ` Reference price: ${studioMoney(listed)}.`} ${sourceLine(listedSource)}`;
+  const listedNote = rateWords === null ? `Listed price unknown. ${sourceLine(listedSource)}` : `${rateWords}.${listed === null ? " Reference price cannot be compared." : ""} ${sourceLine(listedSource)}`;
   const referenceLine = quote.basis === "vendor_prices_each_request" ? `The vendor prices each request. ${sourceLine(quote.source)}` : quote.maximumMicroUsd === null ? `Reference price unknown. ${sourceLine(quote.source)}` : `Bound reference price: ${studioMoney(quote.maximumMicroUsd)}, based on ${studioQuoteBasis(quote)}. ${sourceLine(quote.source)}`;
+  const referenceNote = quote.basis === "vendor_prices_each_request" || quote.maximumMicroUsd === null ? referenceLine : `Based on ${studioQuoteBasis(quote)}. ${sourceLine(quote.source)}`;
   const evaluation = result?.status === "refused" ? undefined : result?.considered.find((item) => item.provider === entry.provider && item.model === entry.model);
   const eligibility = standing.eligibility.status === "refused" ? undefined : standing.eligibility.considered.find((item) => item.provider === entry.provider && item.model === entry.model);
   const isPick = chosen?.provider === entry.provider && chosen.model === entry.model;
@@ -92,7 +98,8 @@ export async function studioPriceIndexView(db: StateDatabase, accountId: string,
   if (group === undefined) { group = { identity: identity?.id ?? null, label: identity?.name ?? "Not matched across providers", offers: [] }; groups.set(key, group); }
   group.offers.push({
    provider: entry.provider, providerName: PROVIDER_RECORDS[entry.provider]?.name ?? entry.provider, model: entry.model, name: entry.name, operationClass: cls,
-   listed: { micros: listed, rateMicros: rate?.amountMicroUsd ?? null, unit: rate?.unit ?? null, outputRateMicros: rate?.outputAmountMicroUsd ?? null, line: listedLine, source: listedSource }, reference: { ...quote, line: referenceLine }, standing: status, standingLine,
+   listed: { micros: listed, rateMicros: rate?.amountMicroUsd ?? null, unit: rate?.unit ?? null, outputRateMicros: rate?.outputAmountMicroUsd ?? null, line: listedLine, amount: listed === null ? null : studioMoney(listed), note: listedNote, source: listedSource },
+   reference: { ...quote, line: referenceLine, amount: quote.basis === "vendor_prices_each_request" || quote.maximumMicroUsd === null ? null : studioMoney(quote.maximumMicroUsd), note: referenceNote }, standing: status, standingLine,
    hold: hold?.kind === "result_route_unverified" ? `The studio holds this route: ${hold.reason}. ${hold.sentence}` : null
   });
  }
@@ -105,7 +112,7 @@ export async function studioPriceIndexView(db: StateDatabase, accountId: string,
   kind: kind.id, kindLabel: kind.label, use, title: "Prices", referenceJob: PROVIDER_CATEGORIES.find((category) => category.id === kind.category)!.referenceWords,
   referenceClass: cls, referenceClassLine: `This estimate uses ${OPERATION_CLASSES[cls].job.toLowerCase()} as its reference for this kind of work.`,
   labels: { work: "Kind of work", use: "Use", listed: "Listed price", reference: "Reference price", standing: "Standing", fallbacks: "Fallback order", noFallbacks: "No fallback is available for this estimate.", revision: "Catalog revision" },
-  kinds: STUDIO_KINDS.map(({ id, label }) => ({ id, label })), uses: [{ id: "commercial", label: "Commercial" }, { id: "non_commercial", label: "Noncommercial" }],
+  kinds: STUDIO_KINDS.map(({ id, label, category }) => ({ id, label, group: PROVIDER_CATEGORIES.find((item) => item.id === category)!.label })), uses: [{ id: "commercial", label: "Commercial" }, { id: "non_commercial", label: "Noncommercial" }],
   pick, runDifference: "Atlas Cloud prices the exact request when it runs, so a run may pick it.", fallbackOrder: selected?.fallbacks.map((item) => `${catalog.entry(item.provider, item.model)?.name ?? item.model} on ${PROVIDER_RECORDS[item.provider]?.name ?? item.provider}`) ?? [],
   catalogRevision: catalog.revision, unmatchedCount, unmatchedLine: `${unmatchedCount} ${unmatchedCount === 1 ? "offer is" : "offers are"} not matched across providers.`, groups: [...groups.values()]
  };

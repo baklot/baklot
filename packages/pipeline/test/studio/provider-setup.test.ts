@@ -1,8 +1,11 @@
 import { expect, test } from "bun:test";
 import type { CatalogEntry } from "../../../core/src/provider-catalog-entry.ts";
 import type { StudioKindId } from "../../../core/src/kinds-of-work.ts";
+import { hostedCredentialDocumentId } from "../../src/hosted/credential-identity.ts";
 import { MemoryStateDatabase } from "../../src/hosted/memory-state.ts";
+import { operationClassSettingsPath } from "../../src/hosted/operation-class-settings.ts";
 import { loadProviderCatalog, type ProviderCatalog } from "../../src/hosted/provider-catalog.ts";
+import { PROVIDER_PROBE_FORMAT, providerProbePath } from "../../src/hosted/studio/probe-record.ts";
 import { studioSetupPath, studioSetupSkip, studioSetupView, studioSmallestCover, type StudioCoverCandidate } from "../../src/hosted/studio/provider-setup.ts";
 
 const account = "setup";
@@ -75,4 +78,49 @@ test("skip and resume recompute from storage, and limits follow newly coverable 
  expect((await studioSetupView(db, account, options)).steps.map((step) => step.provider)).toEqual(["atlasCloud"]);
  await expect(studioSetupSkip(db, account, "luma", true)).rejects.toThrow("invalid studio setup provider");
  await expect(studioSetupSkip(db, account, "missing", true)).rejects.toThrow("invalid studio setup provider");
+});
+
+test("each step says what it adds and what skipping it does; the limits and skipped lines follow storage", async () => {
+ const db = new MemoryStateDatabase();
+ const base = loadProviderCatalog().forClass("shot-still").find((entry) => entry.provider === "fal")!;
+ const fal: CatalogEntry = { ...base, provider: "fal", model: "fal-test", operationClasses: ["poc-study", "board-study", "shot-still"], licence: { commercialUse: { value: "allowed", source } }, deprecation: { value: { status: "active" }, source } };
+ const atlas: CatalogEntry = { ...fal, provider: "atlasCloud", model: "atlas-test" };
+ const entries = [fal, atlas];
+ const catalog: ProviderCatalog = { revision: "test", entries, entry: (p, m) => entries.find((e) => e.provider === p && e.model === m), forClass: (cls) => entries.filter((e) => e.operationClasses.includes(cls)) };
+ const options = { use: "commercial" as const, now: Date.UTC(2026, 10, 30), holdOf: () => null, standingOf: {}, catalog, priceOf: () => 100 };
+ const initial = await studioSetupView(db, account, options);
+ const step = initial.steps[0]!;
+ expect(step.provider).toBe("atlasCloud");
+ expect(step.covers.map((cover) => [cover.id, cover.state])).toEqual([["stills", "needs_key"]]);
+ expect(step.adds).toBe("sketches and stills.");
+ expect(step.skipLine).toBe("If you skip Atlas Cloud, the studio looks for the fewest other providers that add sketches and stills.");
+ expect(step.signUp?.question).toBe("No Atlas Cloud account yet?");
+ expect(step.saveKey.label).toBe("Atlas Cloud key");
+ expect(initial.limitsLine).toBe("Nothing is spent on sketches and stills until each has a making cap.");
+ expect(initial.skippedLine).toBeNull();
+
+ // A refused fal key is the state the fal step carries once Atlas Cloud is skipped.
+ await db.transaction(async (tx) => {
+  tx.set(`providerCredentials/${hostedCredentialDocumentId(account, "fal")}`, { schema: 1, revision: 1, state: "active" });
+  tx.set(providerProbePath(account, "fal"), { format: PROVIDER_PROBE_FORMAT, provider: "fal", credentialRevision: 1, endpointId: "fal.flux", result: "forbidden", httpStatus: 403, checkedAt: options.now });
+ });
+ await studioSetupSkip(db, account, "atlasCloud", true);
+ const refused = await studioSetupView(db, account, options);
+ expect(refused.steps.map((item) => [item.provider, item.covers.map((cover) => cover.state)])).toEqual([["fal", ["key_failing"]]]);
+ expect(refused.skippedLine).toBe("Skipped: Atlas Cloud.");
+ await studioSetupSkip(db, account, "fal", true);
+ const both = await studioSetupView(db, account, options);
+ expect(both.skippedLine).toBe("Skipped: Atlas Cloud and fal.");
+ // Nothing the studio can make and nothing a step adds: the line names no kind and claims no cap.
+ expect(both.limitsLine).toBe("Each kind of work you add needs a making cap before anything is spent on it.");
+
+ // A working Atlas Cloud key with every class capped: no kind waits on a cap.
+ await studioSetupSkip(db, account, "atlasCloud", false);
+ await db.transaction(async (tx) => {
+  tx.set(`providerCredentials/${hostedCredentialDocumentId(account, "atlasCloud")}`, { schema: 1, revision: 1, state: "active" });
+  tx.set(operationClassSettingsPath(account), { schemaVersion: 1, revision: 1, classes: Object.fromEntries(["poc-study", "board-study", "shot-still"].map((id) => [id, { maxOperationMicroUsd: 1_000_000 }])) });
+ });
+ const capped = await studioSetupView(db, account, options);
+ expect(capped.coverage.ready).toBe(1);
+ expect(capped.limitsLine).toBe("Every kind of work the studio can make has a making cap.");
 });

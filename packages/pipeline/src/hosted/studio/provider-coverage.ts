@@ -1,7 +1,7 @@
 import { STUDIO_KINDS, type StudioKindId } from "../../../../core/src/kinds-of-work.ts";
 import { OPERATION_CLASSES, type OperationClass } from "../../../../core/src/operation-classes.ts";
 import type { CatalogEntry } from "../../../../core/src/provider-catalog-entry.ts";
-import { studioRouteFor } from "../../../../core/src/provider-endpoints.ts";
+import { STUDIO_KEY_PROVIDERS, studioRouteFor } from "../../../../core/src/provider-endpoints.ts";
 import { PROVIDER_RECORDS, type StudioCategoryId } from "../../../../core/src/provider-records.ts";
 import { selectProvider, type CandidateResult, type CredentialState } from "../../../../core/src/provider-selection.ts";
 import { loadProviderCatalog, type ProviderCatalog } from "../provider-catalog.ts";
@@ -28,28 +28,86 @@ const CELL_TEXT: Readonly<Record<StudioCapabilityState, string>> = {
  ready: "Ready",
 };
 
+/** The state in the fewest words, for a row with no room for the sentence (a provider's card at narrow widths). */
+const CELL_SHORT: Readonly<Record<StudioCapabilityState, string>> = {
+ not_offered: "Does not offer this",
+ listed: "Listed, the studio cannot use it yet",
+ not_capable: "Not confirmed",
+ held: "Held",
+ non_commercial_only: "Non-commercial work only",
+ needs_key: "Needs your key",
+ key_failing: "Your key was refused",
+ out_of_credit: "Out of credit",
+ ready: "Ready",
+};
+const HOLD_SHORT: Readonly<Record<StudioRouteHold["kind"], string>> = {
+ mesh_delivery: "Held: 3D delivery",
+ deferred: "Held: deferred by the owner",
+ result_route_unverified: "Held: result route not verified yet",
+};
+
+/** What each mark means, from ready to the furthest from it. Out of credit stays out until the studio reads credit (PR-2). */
+const LEGEND: readonly StudioCapabilityLegendItem[] = [
+ { state: "ready", label: "Ready", line: "Ready. A dot beside the tick: the key is not checked yet, or its test did not get an answer." },
+ { state: "key_failing", label: "Your key was refused", line: "The provider refused the key you saved." },
+ { state: "needs_key", label: "Needs your key", line: "No key is saved for this provider." },
+ { state: "non_commercial_only", label: "Non-commercial work only", line: "Non-commercial work only: its terms are not confirmed for commercial use, or they prohibit it." },
+ { state: "held", label: "Held", line: "The studio holds this route: 3D delivery, deferred by the owner, or its result route is not verified yet." },
+ { state: "not_capable", label: "Not confirmed", line: "Its models are not confirmed to do this the way the studio asks." },
+ { state: "listed", label: "Listed", line: "Listed. The studio cannot use it yet, for the reason the provider's row gives." },
+ { state: "not_offered", label: "Does not offer this", line: "The provider offers no model for this kind of work." },
+];
+
 export interface StudioClassCapability {
  readonly operationClass: OperationClass;
  readonly label: string;
  readonly state: StudioCapabilityState;
  readonly text: string;
+ /** The state in the fewest words, for a provider's card. */
+ readonly short: string;
  readonly requestDependent: boolean;
 }
 export interface StudioCapabilityCell {
  readonly kind: StudioKindId;
  readonly state: StudioCapabilityState;
  readonly text: string;
+ readonly short: string;
+ /** A ready cell whose key is not checked yet, or whose key test did not answer: the matrix marks it with a dot. */
+ readonly noted: boolean;
  readonly detail: string | null;
  readonly requestDependent: boolean;
  readonly requestNote: string | null;
  readonly classes: readonly StudioClassCapability[];
+}
+export type StudioKeyStampStatus = "passed" | "failed" | "held" | "pending";
+export interface StudioCapabilityRow {
+ readonly provider: string;
+ readonly name: string;
+ readonly path: string;
+ /** Whether the studio takes a key for this provider. */
+ readonly routed: boolean;
+ /** The saved key in the provider page's words; a provider the studio takes no key for has no status. */
+ readonly key: { readonly stamp: string; readonly status: StudioKeyStampStatus | null };
+ /** The kinds of work this provider offers none of, for a row drawn without them; null when it offers every kind. */
+ readonly notOfferedLine: string | null;
+ readonly cells: readonly StudioCapabilityCell[];
+}
+export interface StudioCapabilityLegendItem {
+ readonly state: StudioCapabilityState;
+ readonly label: string;
+ readonly line: string;
 }
 export interface StudioCapabilityMatrix {
  readonly use: StudioUse;
  readonly useLabel: string;
  readonly requestNote: string;
  readonly columns: readonly { readonly id: StudioKindId; readonly label: string; readonly category: StudioCategoryId }[];
- readonly rows: readonly { readonly provider: string; readonly name: string; readonly path: string; readonly cells: readonly StudioCapabilityCell[] }[];
+ readonly rows: readonly StudioCapabilityRow[];
+ /** The marks this view can show, each with its meaning. */
+ readonly legend: readonly StudioCapabilityLegendItem[];
+ readonly legendNote: string;
+ /** How many providers are listed without a key, for the fold that holds them at narrow widths. */
+ readonly listedLine: string;
 }
 export interface StudioCoverageKind {
  readonly id: StudioKindId;
@@ -67,6 +125,8 @@ export interface StudioCoverage {
  readonly ready: number;
  readonly total: number;
  readonly kinds: readonly StudioCoverageKind[];
+ /** What setup can add, for the owner's notice on the studio home; null when nothing can be added there. */
+ readonly setupLine: string | null;
 }
 export interface StudioCoverageOptions {
  readonly use: StudioUse;
@@ -78,6 +138,15 @@ export interface StudioCoverageOptions {
 
 const rank = (state: StudioCapabilityState): number => STUDIO_CELL_STATES.indexOf(state);
 const credentialBlocked = (item: CandidateResult): boolean => item.excluded === undefined || item.excluded.step === 6;
+
+/** "a", "a and b", "a, b and c". */
+export function studioWordList(items: readonly string[]): string {
+ return items.length <= 1 ? items[0] ?? "" : `${items.slice(0, -1).join(", ")} and ${items[items.length - 1]}`;
+}
+/** A kind's label inside a sentence: "Shots from a still" reads "shots from a still"; "3D models" stays as it is. */
+export function studioKindWords(label: string): string {
+ return label.charAt(0).toLowerCase() + label.slice(1);
+}
 
 /** Run the admission selector with synthetic quotes, stopping before pricing and account budgets. */
 function classSelection(accountId: string, operationClass: OperationClass, catalog: ProviderCatalog, entries: readonly CatalogEntry[], credentials: readonly CredentialState[], commercial: boolean, now: number): readonly CandidateResult[] {
@@ -95,8 +164,18 @@ function classSelection(accountId: string, operationClass: OperationClass, catal
  return selected.considered;
 }
 
-function classCell(operationClass: OperationClass, state: StudioCapabilityState, text = CELL_TEXT[state], requestDependent = false): StudioClassCapability {
- return { operationClass, label: OPERATION_CLASSES[operationClass].job, state, text, requestDependent };
+function classCell(operationClass: OperationClass, state: StudioCapabilityState, text = CELL_TEXT[state], requestDependent = false, short = CELL_SHORT[state]): StudioClassCapability {
+ return { operationClass, label: OPERATION_CLASSES[operationClass].job, state, text, short, requestDependent };
+}
+
+/** The key's stamp in the words the provider's own page uses for it. */
+function keyStamp(standing: StudioCredentialStanding, routed: boolean): StudioCapabilityRow["key"] {
+ if (!routed) return { stamp: "Takes no key", status: null };
+ if (standing.state === "failing") return { stamp: "Not working", status: "failed" };
+ if (standing.state !== "active") return { stamp: "Not saved", status: "pending" };
+ if (standing.probe === "ok") return { stamp: "Working", status: "passed" };
+ if (standing.probe === "unreachable") return { stamp: "Not checked", status: "held" };
+ return { stamp: "Saved", status: "pending" };
 }
 
 /** The matrix uses the same catalog, request-shape and selector eligibility as readiness, before price and caps. */
@@ -118,7 +197,7 @@ export async function studioCapabilityMatrix(db: StateDatabase, accountId: strin
   const nonCommercial = options.use === "non_commercial" ? requested : classSelection(accountId, operationClass, catalog, allowed, credentials, false, options.now);
   byClass.set(operationClass, { all, allowed, requested, nonCommercial });
  }
- const rows = providers.map((provider) => {
+ const rows = providers.map((provider): StudioCapabilityRow => {
   const standing: StudioCredentialStanding = standingByProvider.get(provider)!;
   const cells = STUDIO_KINDS.map((kind): StudioCapabilityCell => {
    const offered = kind.classes.some((cls) => byClass.get(cls)!.all.some((entry) => entry.provider === provider));
@@ -132,11 +211,12 @@ export async function studioCapabilityMatrix(db: StateDatabase, accountId: strin
     if (capable.length === 0) return classCell(cls, "not_capable");
     const dependent = data.allowed.some((entry) => entry.provider === provider && capable.some((candidate) => candidate.model === entry.model) && !studioRequestShape(entry).usable);
     const hold = options.holdOf(provider, cls);
-    if (hold !== null) return classCell(cls, "held", `${CELL_TEXT.held}: ${hold.reason}.`, dependent);
+    if (hold !== null) return classCell(cls, "held", `${CELL_TEXT.held}: ${hold.reason}.`, dependent, HOLD_SHORT[hold.kind]);
     const relevant = data.requested.filter((candidate) => candidate.provider === provider);
     if (relevant.some((candidate) => candidate.excluded === undefined)) {
-     const text = standing.probe === "unprobed" ? "Ready. Key not checked." : standing.probe === "unreachable" ? "Ready. The key test did not get an answer." : CELL_TEXT.ready;
-     return classCell(cls, "ready", text, dependent);
+     if (standing.probe === "unprobed") return classCell(cls, "ready", "Ready. Key not checked.", dependent, "Ready, key not checked");
+     if (standing.probe === "unreachable") return classCell(cls, "ready", "Ready. The key test did not get an answer.", dependent, "Ready, its key test did not answer");
+     return classCell(cls, "ready", CELL_TEXT.ready, dependent);
     }
     if (relevant.some((candidate) => candidate.excluded?.code === "credential_failing")) return classCell(cls, "key_failing", CELL_TEXT.key_failing, dependent);
     if (relevant.some((candidate) => candidate.excluded?.code === "credential_missing" || candidate.excluded?.code === "credential_revoked")) return classCell(cls, "needs_key", CELL_TEXT.needs_key, dependent);
@@ -147,11 +227,40 @@ export async function studioCapabilityMatrix(db: StateDatabase, accountId: strin
    const worst = classes.reduce((a, b) => rank(a.state) <= rank(b.state) ? a : b);
    const different = classes.filter((item) => item.state !== worst.state || item.text !== worst.text);
    const requestDependent = classes.some((item) => item.requestDependent);
-   return { kind: kind.id, state: worst.state, text: worst.text, detail: different.length === 0 ? null : classes.map((item) => `${item.label}: ${item.text}${item.text.endsWith(".") ? "" : "."}`).join(" "), requestDependent, requestNote: requestDependent ? "The model must be able to represent the request." : null, classes };
+   return {
+    kind: kind.id, state: worst.state, text: worst.text, short: worst.short, noted: worst.state === "ready" && worst.text !== CELL_TEXT.ready,
+    detail: different.length === 0 ? null : classes.map((item) => `${item.label}: ${item.text}${item.text.endsWith(".") ? "" : "."}`).join(" "), requestDependent, requestNote: requestDependent ? "The model must be able to represent the request." : null, classes,
+   };
   });
-  return { provider, name: PROVIDER_RECORDS[provider]!.name, path: `/account/providers/${encodeURIComponent(provider)}`, cells };
+  const missing = STUDIO_KINDS.filter((kind) => cells.find((cell) => cell.kind === kind.id)!.state === "not_offered").map((kind) => studioKindWords(kind.label));
+  const routed = STUDIO_KEY_PROVIDERS.includes(provider);
+  return {
+   provider, name: PROVIDER_RECORDS[provider]!.name, path: `/account/providers/${encodeURIComponent(provider)}`, routed, key: keyStamp(standing, routed),
+   notOfferedLine: missing.length === 0 ? null : `Does not offer ${studioWordList(missing)}.`, cells,
+  };
  });
- return { use: options.use, useLabel: options.use === "commercial" ? "Commercial work" : "Non-commercial work", requestNote: "Some models depend on the request. The studio checks the request when the work runs.", columns: STUDIO_KINDS.map(({ id, label, category }) => ({ id, label, category })), rows };
+ const listed = rows.filter((row) => !row.routed).length;
+ return {
+  use: options.use, useLabel: options.use === "commercial" ? "Commercial work" : "Non-commercial work", requestNote: "Some models depend on the request. The studio checks the request when the work runs.",
+  columns: STUDIO_KINDS.map(({ id, label, category }) => ({ id, label, category })), rows,
+  // Under the non-commercial view no cell can be held back by commercial terms, so that mark is not explained there.
+  legend: LEGEND.filter((item) => options.use === "commercial" || item.state !== "non_commercial_only"),
+  legendNote: "A cell is worked out for each kind of job in its column, and the one furthest from ready decides it.",
+  listedLine: `${listed} ${listed === 1 ? "provider the studio lists but cannot use yet" : "providers the studio lists but cannot use yet"}`,
+ };
+}
+
+/** Why the studio cannot make a kind, when no key, credit or cap would change that. */
+function cannotReason(best: StudioCapabilityCell): string {
+ switch (best.state) {
+  case "held": return `The studio cannot make this yet. ${best.text}`;
+  case "non_commercial_only": return best.text.endsWith("prohibit commercial use")
+   ? "The studio cannot make this yet: its terms prohibit commercial use, so it is for non-commercial work only."
+   : "The studio cannot make this yet: its terms are not confirmed for commercial use, so it is for non-commercial work only.";
+  case "listed": return "The studio cannot make this yet: only providers it cannot use yet offer it.";
+  case "not_offered": return "The studio cannot make this yet: no provider offers it.";
+  default: return "The studio cannot make this yet: no model it can use is confirmed to do this the way the studio asks.";
+ }
 }
 
 /** The best complete provider cell wins for each kind; every class also needs its own making cap. */
@@ -159,13 +268,25 @@ export async function studioCoverage(db: StateDatabase, accountId: string, optio
  const matrix = options.matrix ?? await studioCapabilityMatrix(db, accountId, options);
  const caps = new Map(await Promise.all(STUDIO_KINDS.flatMap((kind) => kind.classes).map(async (cls) => [cls, await capIn(db, accountId, cls)] as const)));
  const kinds = STUDIO_KINDS.map((kind): StudioCoverageKind => {
-  const best = matrix.rows.map((row) => row.cells.find((cell) => cell.kind === kind.id)!).reduce((a, b) => rank(a.state) >= rank(b.state) ? a : b);
+  const cells = matrix.rows.map((row) => row.cells.find((cell) => cell.kind === kind.id)!);
+  const best = cells.reduce((a, b) => rank(a.state) >= rank(b.state) ? a : b);
   const missingCaps = kind.classes.filter((cls) => caps.get(cls)!.kind === "unset").map((operationClass) => ({ operationClass, label: OPERATION_CLASSES[operationClass].job }));
   if (best.state === "ready" && missingCaps.length === 0) return { id: kind.id, label: kind.label, state: best.state, ready: true, fixable: false, reason: "Ready", path: null, linkText: null, missingCaps };
   if (best.state === "ready") return { id: kind.id, label: kind.label, state: best.state, ready: false, fixable: true, reason: "Set the making cap", path: "/account/limits", linkText: "Set the making cap", missingCaps };
-  if (best.state === "needs_key" || best.state === "key_failing" || best.state === "out_of_credit") return { id: kind.id, label: kind.label, state: best.state, ready: false, fixable: true, reason: best.text, path: "/account/setup", linkText: "Set up providers", missingCaps };
-  return { id: kind.id, label: kind.label, state: best.state, ready: false, fixable: false, reason: `The studio cannot make this yet: ${best.text}`, path: null, linkText: null, missingCaps };
+  if (best.state === "needs_key" || best.state === "key_failing" || best.state === "out_of_credit") {
+   // Name the providers whose key or credit would fix it, as setup lists them.
+   const names = matrix.rows.filter((_row, index) => cells[index]!.state === best.state).map((row) => row.name);
+   const reason = best.state === "needs_key" ? `Needs your key for ${studioWordList(names)}`
+    : best.state === "key_failing" ? `Your ${studioWordList(names)} ${names.length === 1 ? "key was" : "keys were"} refused`
+     : best.text;
+   return { id: kind.id, label: kind.label, state: best.state, ready: false, fixable: true, reason, path: "/account/setup", linkText: "Set up providers", missingCaps };
+  }
+  return { id: kind.id, label: kind.label, state: best.state, ready: false, fixable: false, reason: cannotReason(best), path: null, linkText: null, missingCaps };
  });
  const ready = kinds.filter((kind) => kind.ready).length;
- return { headline: `The studio can make ${ready} of ${kinds.length} kinds of work.`, ready, total: kinds.length, kinds };
+ const addable = kinds.filter((kind) => kind.fixable).map((kind) => studioKindWords(kind.label));
+ return {
+  headline: `The studio can make ${ready} of ${kinds.length} kinds of work.`, ready, total: kinds.length, kinds,
+  setupLine: addable.length === 0 ? null : `You can add ${studioWordList(addable)} in setup.`,
+ };
 }
