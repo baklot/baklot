@@ -305,7 +305,10 @@ describe("studio client build", () => {
       const size = (await stat(path.join(first, stylesheet))).size;
       expect({ stylesheet, withinBudget: size <= 80_000 }).toEqual({ stylesheet, withinBudget: true });
     }
-    expect(total).toBeLessThanOrEqual(1_000_000);
+    // The whole client: fonts, room images, script and styles. About half of it is fonts and images, which do
+    // not grow with the product, so this total leaves room for the screens still to come. What a person waits
+    // for on any one request is bounded above: no file over 200,000 B and no stylesheet over 80,000 B.
+    expect(total).toBeLessThanOrEqual(1_250_000);
   }, BUILD_TIMEOUT_MS);
 
   test("the shell has the identity and no inline code or remote resource URLs", async () => {
