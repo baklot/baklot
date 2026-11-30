@@ -342,7 +342,7 @@ export function buildGraph(repo: Repo): Graph {
       const joined = clean.join("/");
       // The run is relative to the repository root or to the reader, or to an ancestor of the reader (join(root, ...)).
       let base = readerDir;
-      for (;;) {
+      for (; ;) {
         linkPath(reader, posix.join(base, joined), false);
         if (base === ".") break;
         base = posix.dirname(base);
@@ -387,7 +387,63 @@ export interface Decision {
   /** Steps that need the macOS runner. When none is selected, verify runs on Linux. */
   readonly mac: boolean;
   readonly skipped: ReadonlyArray<{ step: string; why: string }>;
+  /**
+   * True when the tests are a full run only because the selected files would take longer than one shard of the full run (see decide). The
+   * other steps keep what the graph chose, so nothing but the test jobs widens.
+   */
+  readonly widened?: boolean;
 }
+
+/** The shards of a full run's tests: pr.yml's verify-tests matrix and its `--shard=<n>/3`. A test keeps the two in step. */
+export const TEST_SHARDS = 3;
+/** bun's own timings file (milliseconds per test file), which the full run balances its shards by. */
+export const TIMINGS_FILE = "scripts/ci/test-timings.json";
+/** What a test file with no timing is counted at when no file has one at all. */
+const UNTIMED_FALLBACK_MS = 1000;
+
+export interface TestEstimate {
+  readonly selectedMs: number;
+  readonly totalMs: number;
+  /** The selected files that have no timing. Each is counted at meanMs, the mean of the timed files (the cost the full run's shards give them). */
+  readonly untimedSelected: number;
+  readonly meanMs: number;
+}
+
+function readTimings(repo: Repo): Map<string, number> {
+  const timings = new Map<string, number>();
+  if (!repo.files.includes(TIMINGS_FILE)) return timings;
+  try {
+    const parsed: unknown = JSON.parse(repo.read(TIMINGS_FILE));
+    if (typeof parsed !== "object" || parsed === null || !("files" in parsed)) return timings;
+    const files = parsed.files;
+    if (typeof files !== "object" || files === null) return timings;
+    for (const [path, ms] of Object.entries(files)) if (typeof ms === "number" && Number.isFinite(ms) && ms >= 0) timings.set(path, ms);
+  } catch {
+    // An unreadable file gives no timings: every file is then counted at the fallback, and the reason says so.
+  }
+  return timings;
+}
+
+/** What the selected test files cost, and what the whole suite costs, by the timings file. A selected file with no timing is counted, never dropped. */
+export function estimateTests(repo: Repo, allTests: readonly string[], selected: readonly string[]): TestEstimate {
+  const timings = readTimings(repo);
+  const timed = allTests.filter((file) => timings.has(file));
+  const meanMs = timed.length === 0 ? UNTIMED_FALLBACK_MS : timed.reduce((sum, file) => sum + (timings.get(file) as number), 0) / timed.length;
+  const cost = (file: string): number => timings.get(file) ?? meanMs;
+  return {
+    selectedMs: selected.reduce((sum, file) => sum + cost(file), 0),
+    totalMs: allTests.reduce((sum, file) => sum + cost(file), 0),
+    untimedSelected: selected.filter((file) => !timings.has(file)).length,
+    meanMs,
+  };
+}
+
+function minutes(ms: number): string {
+  const min = ms / 60000;
+  return min < 1 ? "under 1 min" : `${min < 10 ? Math.round(min * 10) / 10 : Math.round(min)} min`;
+}
+
+const SHARD_WORDS = ["zero", "one", "two", "three", "four", "five", "six"];
 
 const ALL_STEPS: Readonly<Record<StepName, boolean>> = { tests: true, product: true, validate: true, path: true, otio: true, studioPath: true, lanes: true, broker: true, studioImage: true };
 
@@ -463,7 +519,17 @@ export function decide(repo: Repo, changed: readonly string[], options: DecideOp
   if (!steps.studioImage) skipped.push({ step: "studioImage", why: "no changed file is copied into an image build" });
   if (tests.length === 0) skipped.push({ step: "tests", why: "no test reads a changed file" });
   const mac = steps.tests || steps.product || steps.validate || steps.path || steps.otio || steps.studioPath || steps.lanes;
-  return { mode: "selected", reason: `${changed.length} changed file(s); ${tests.length} of ${allTests.length} test files read them`, changed, tests, steps, mac, skipped };
+  const reason = `${changed.length} changed file(s); selected ${tests.length} of ${allTests.length} test files`;
+  if (tests.length === 0) return { mode: "selected", reason: `${reason} (none read a changed file)`, changed, tests, steps, mac, skipped };
+  // A scoped run puts every selected file on one runner, and the full run puts a third of the suite on each of three. When the selected
+  // files would take longer than one shard of the full run, the scoped run is the slower one: the tests run in full instead.
+  const estimate = estimateTests(repo, allTests, tests);
+  const shardMs = estimate.totalMs / TEST_SHARDS;
+  const widen = estimate.selectedMs > shardMs;
+  const untimed = estimate.untimedSelected === 0 ? "" : `; ${estimate.untimedSelected} of them have no timing and are counted at the ${Math.round(estimate.meanMs / 1000)} s average`;
+  const rule = `${reason}, estimated ${minutes(estimate.selectedMs)}, ${widen ? "more than" : "within"} one shard (${minutes(shardMs)}): running ${widen ? `the full ${SHARD_WORDS[TEST_SHARDS] ?? TEST_SHARDS}-shard suite` : "only the selected files"}${untimed}`;
+  if (widen) return { mode: "all", reason: rule, changed, tests: allTests, steps, mac, skipped, widened: true };
+  return { mode: "selected", reason: rule, changed, tests, steps, mac, skipped };
 }
 
 /** Files that differ between two commits. Both trees must be in the checkout; their history need not be. */
@@ -508,7 +574,7 @@ export function render(decision: Decision): { outputs: string[]; summary: string
  * a full-run file changed (bunfig.toml, a tsconfig: the job installs and builds the bundle in the checkout).
  */
 export function studioImageDecision(decision: Decision, imageChanged: readonly string[] | undefined): { run: boolean; reason: string } {
-  if (decision.mode === "all") return { run: true, reason: "the decision is a full run" };
+  if (decision.mode === "all" && decision.widened !== true) return { run: true, reason: "the decision is a full run" };
   if (imageChanged === undefined) return { run: true, reason: "no passing record for the studio image" };
   const copied = imageChanged.find((file) => STUDIO_IMAGE_INPUTS.some((pattern) => pattern.test(file)));
   if (copied !== undefined) return { run: true, reason: `a file the image builds copy changed: ${copied}` };
