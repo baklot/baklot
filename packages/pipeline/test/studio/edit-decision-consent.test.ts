@@ -16,7 +16,7 @@ async function withCut() {
     const file = { artifactId: added.artifactId, revision: added.revision, digest: `sha256:${w.input.hex}` };
     const cut = studioAudioFirstCut([{ recordingId: AUDIO_ID, order: 1, file, frames: 60 }], new Map(), 30)!;
     for (const [artifactId, content] of [["timeline", cut.timeline], ["sound-edit", cut.soundEdit]] as const) {
-      await writeStudioArtifact(w.db, { ...w.address, artifactId, type: artifactId, baseRevision: null, content: content as unknown as Json,
+      await writeStudioArtifact(w.db, { lineage: { from: "human_input" }, ...w.address, artifactId, type: artifactId, baseRevision: null, content: content as unknown as Json,
         author: w.person, origin: "human_edit", summary: "Cut fixture" }, { clock: AUDIO_CLOCK });
     }
     return w;

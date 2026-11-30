@@ -39,6 +39,7 @@ test("audio Final checks requires the current Sound edit, Mix and Chapters calls
     await w.db.transaction(async (tx) => tx.delete(studioHeadPath(w.address.accountId, w.address.productionId)));
     for (const artifactId of ["sound-edit", "mix", "titles"] as const) {
       await writeStudioArtifact(w.db, {
+        lineage: { from: "human_input" },
         ...w.address, artifactId, type: artifactId, baseRevision: null,
         content: committedFixture(artifactId), author: w.person, origin: "human_edit", summary: "Finishing fixture"
       }, { clock: AUDIO_CLOCK });
@@ -71,6 +72,7 @@ test("audio Final checks requires the current Sound edit, Mix and Chapters calls
     const previous = await readStudioArtifact(w.db, { ...w.address, artifactId: "sound-edit" });
     if (!previous || !previous.content || typeof previous.content !== "object" || Array.isArray(previous.content)) throw new Error("sound edit missing");
     await writeStudioArtifact(w.db, {
+      lineage: { from: "human_input" },
       ...w.address, artifactId: "sound-edit", type: "sound-edit", baseRevision: previous.revision.revision,
       content: { ...previous.content, duckRampFrames: 4 }, author: w.person, origin: "human_edit", summary: "Revised sound edit"
     }, { clock: AUDIO_CLOCK });
@@ -135,6 +137,7 @@ test("audio Final checks plays the exact mixed program and holds it after consen
     if (!cut) throw new Error("audio cut missing");
     for (const [artifactId, content] of [["timeline", cut.timeline], ["sound-edit", cut.soundEdit]] as const) {
       await writeStudioArtifact(w.db, {
+        lineage: { from: "sources", refs: [recording] },
         ...w.address, artifactId, type: artifactId, baseRevision: null,
         content: content as unknown as Json, author: w.person, origin: "human_edit", summary: "The audio cut"
       }, { clock: AUDIO_CLOCK });
@@ -147,6 +150,7 @@ test("audio Final checks plays the exact mixed program and holds it after consen
     const mp3 = await w.store.put(owner, Buffer.from("not a WAV"), "audio/mpeg");
     const wav = await w.store.put(owner, Buffer.from("mixed program WAV"), "audio/wav");
     const writeProgram = async (baseRevision: number | null, digest: string, inputs: typeof editRef[]) => writeStudioArtifact(w.db, {
+      lineage: { from: "sources", refs: inputs },
       ...w.address, artifactId: "program-mix", type: "program-mix", baseRevision, content: null, digest,
       author: { kind: "system", component: "test" }, origin: "transform", summary: "Mixed program", inputs, inputDigest: editRef.digest,
     }, { clock: AUDIO_CLOCK });
@@ -166,6 +170,7 @@ test("audio Final checks plays the exact mixed program and holds it after consen
     // again must not carry the words of a take the new edit no longer has.
     const captionMarkers = async () => (await finishingReviewSource(w.rt, w.address, program.revision, "qc"))?.markers.filter((marker) => marker.kind === "caption").map((marker) => marker.text) ?? [];
     const captions = (words: string, inputs: typeof editRef[], baseRevision: number | null) => writeStudioArtifact(w.db, {
+      lineage: { from: "sources", refs: inputs },
       ...w.address, artifactId: "captions", type: "captions", baseRevision, content: { schemaVersion: 1, timingSource: "narration_cues", cues: [{ cueId: "interview-1", text: words, fromFrame: 0, toFrame: 30 }] },
       author: { kind: "system", component: "test" }, origin: "transform", summary: "Captions", inputs, inputDigest: editRef.digest,
     }, { clock: AUDIO_CLOCK });
@@ -247,15 +252,17 @@ test("audio Final checks plays the exact mixed program and holds it after consen
       return fence;
     }));
     let armed = true;
-    const racing: StudioRuntime = { ...rt, db: {
-      get: <T>(path: string) => rt.db.get<T>(path),
-      listActions: (account, production) => rt.db.listActions(account, production),
-      transaction: async <T>(body: (tx: StateTransaction) => Promise<T>) => {
-        // The commit is the transaction opened by recordStageCall; every read before it is a view or a snapshot.
-        if (armed && new Error().stack?.includes("recordStageCall")) { armed = false; await w.withdraw(); }
-        return rt.db.transaction(body);
-      },
-    } };
+    const racing: StudioRuntime = {
+      ...rt, db: {
+        get: <T>(path: string) => rt.db.get<T>(path),
+        listActions: (account, production) => rt.db.listActions(account, production),
+        transaction: async <T>(body: (tx: StateTransaction) => Promise<T>) => {
+          // The commit is the transaction opened by recordStageCall; every read before it is a view or a snapshot.
+          if (armed && new Error().stack?.includes("recordStageCall")) { armed = false; await w.withdraw(); }
+          return rt.db.transaction(body);
+        },
+      }
+    };
     await expect(studioStageCall(racing, w.address, { person: w.person, stageId: "qc", call: "accept", viewDigest: shown.viewDigest }, options))
       .rejects.toMatchObject({ code: "not_ready", line: STUDIO_RECORDING_HELD_LINE });
     expect(armed).toBe(false);

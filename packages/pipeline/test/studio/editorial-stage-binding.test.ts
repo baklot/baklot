@@ -20,7 +20,7 @@ describe("stage primary binding", () => {
     const db = await startedProduction();
     const { timeline, sound } = editorialFixture();
     const decision = deriveEditDecision(timeline, sound);
-    const written = await writeStudioArtifact(db, { ...ADDRESS, artifactId: "edit-decision", type: "edit-decision", baseRevision: null,
+    const written = await writeStudioArtifact(db, { lineage: { from: "no_recording_content" }, ...ADDRESS, artifactId: "edit-decision", type: "edit-decision", baseRevision: null,
       content: decision as unknown as Json, author: { kind: "system", component: "test.editorial" }, origin: "transform",
       inputs: [], inputDigest: studioDigest("fixture"), summary: "Derived cut" }, { clock });
     const source = await loadStageBindingSource(db, ADDRESS);

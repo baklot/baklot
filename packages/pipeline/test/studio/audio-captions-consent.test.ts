@@ -71,6 +71,7 @@ async function captionWorld() {
     const transcriptInput = studioArtifactInputDigest(await loadStudioBindingState(w.db, w.address), transcriptId);
     if (!transcriptInput.ok) throw new Error(transcriptInput.reasons.join("; "));
     const storedTranscript = await writeStudioArtifact(w.db, {
+      lineage: { from: "sources", refs: [file] },
       ...w.address, artifactId: transcriptId, type: "transcript", baseRevision: null,
       content: transcript, author: { kind: "system", component: "studio.transcribe" }, origin: "transform", summary: "Transcribed fixture recording",
       inputs: [file], inputDigest: transcriptInput.digest
@@ -79,6 +80,7 @@ async function captionWorld() {
     const writeDoc = async (artifactId: string, type: ArtifactType, content: Json) => {
       const old = await readStudioArtifact(w.db, { ...w.address, artifactId });
       return writeStudioArtifact(w.db, {
+        lineage: { from: "sources", refs: [file] },
         ...w.address, artifactId, type, baseRevision: old?.revision.revision ?? null,
         content, author: w.person, origin: "human_edit", summary: "Caption test edit"
       }, { clock: AUDIO_CLOCK });
@@ -88,6 +90,7 @@ async function captionWorld() {
     const decisionInput = studioArtifactInputDigest(await loadStudioBindingState(w.db, w.address), "edit-decision");
     if (!decisionInput.ok) throw new Error(decisionInput.reasons.join("; "));
     await writeStudioArtifact(w.db, {
+      lineage: { from: "sources", refs: [ref(timeline), ref(sound), file] },
       ...w.address, artifactId: "edit-decision", type: "edit-decision", baseRevision: null,
       content: deriveEditDecision(cut.timeline, cut.soundEdit) as unknown as Json, author: { kind: "system", component: "studio.edit-decision" },
       origin: "transform", summary: "Derived fixture edit", inputs: [ref(timeline), ref(sound)], inputDigest: decisionInput.digest
@@ -169,6 +172,7 @@ describe("caption recording consent", () => {
       if (!before.ok) throw new Error(before.reasons.join("; "));
       expect(stored?.revision.inputDigest).toBe(before.digest);
       await writeStudioArtifact(w.db, {
+        lineage: { from: "sources", refs: [w.file] },
         ...w.address, artifactId: w.transcriptRef.artifactId, type: "transcript", baseRevision: w.transcriptRef.revision,
         content: { ...w.transcript, text: "A corrected answer.", words: [{ text: "A corrected answer.", startMs: 0, endMs: 1500 }] },
         author: { kind: "system", component: "studio.transcribe" }, origin: "transform", summary: "Corrected fixture transcript",
@@ -210,6 +214,7 @@ describe("caption recording consent", () => {
           if (armed && path === pointer) {
             armed = false;
             await writeStudioArtifact(w.db, {
+              lineage: { from: "sources", refs: [w.file] },
               ...w.address, artifactId: w.transcriptRef.artifactId, type: "transcript", baseRevision: w.transcriptRef.revision,
               content: { ...w.transcript, text: "A changed answer.", words: [{ text: "A changed answer.", startMs: 0, endMs: 1500 }] },
               author: { kind: "system", component: "studio.transcribe" }, origin: "transform", summary: "Corrected fixture transcript",

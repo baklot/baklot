@@ -481,7 +481,7 @@ describe("the take: admitted only under a current approval, from the approved st
     const db = new MemoryStateDatabase();
     const seeded = await seedF3(db, { clock, takeFrames: 120 });
     const pin = { provider: "oxen", model: "kling-video-o1-image-to-video" };
-    await writeStudioArtifact(db, { ...ADDRESS, artifactId: "routing/shot/SH02", type: "routing", baseRevision: null, content: { schemaVersion: 1, scope: { kind: "shot", shotId: "SH02" }, rules: { "shot-video": { mode: "pinned", permitted: [pin], fallback: false, estimates: false, pin } } }, author: OWNER, origin: "human_edit", summary: "Pin the replay provider" }, { clock });
+    await writeStudioArtifact(db, { lineage: { from: "human_input" }, ...ADDRESS, artifactId: "routing/shot/SH02", type: "routing", baseRevision: null, content: { schemaVersion: 1, scope: { kind: "shot", shotId: "SH02" }, rules: { "shot-video": { mode: "pinned", permitted: [pin], fallback: false, estimates: false, pin } } }, author: OWNER, origin: "human_edit", summary: "Pin the replay provider" }, { clock });
     await installProduce(db, seeded.release);
     const base: StudioGenerationRuntime = { release: seeded.release, transport: new RecordingTransport(), quotes, renderer, artifacts: new MemoryArtifacts(), credentials: { forOperation: async () => OXEN_FAKE_KEY, forRead: async () => OXEN_FAKE_KEY }, downloadMedia: async () => { throw new Error("unexpected download"); }, pricing: { trustedTariffKeys: {}, quoteMaxAgeMs: null }, maxClockSkewMs: 0, clock };
     const still = await enqueueStudioGeneration(db, ADDRESS, { shotId: "SH02", artifact: "shot-still" }, { release: seeded.release, clock });
@@ -1424,7 +1424,7 @@ describe("recovery, retries and fences: a provider answer is never lost or resen
     const { digest } = await owned.put(syntheticPng(320, 180, "gradient"), "image/png");
     await writeStudioArtifact(
       w.db,
-      { accountId: ACCOUNT, productionId: PRODUCTION, artifactId: "shot-still/SH01/1", type: "shot-still", baseRevision: null, content: null, digest, author: SYSTEM, origin: "transform", summary: "published before the finish", inputs: [{ artifactId: "production-plan", revision: plan.revision, digest: plan.digest }], inputDigest: enqueued.payload.inputDigest },
+      { lineage: { from: "sources", refs: [{ artifactId: "production-plan", revision: plan.revision, digest: plan.digest }] }, accountId: ACCOUNT, productionId: PRODUCTION, artifactId: "shot-still/SH01/1", type: "shot-still", baseRevision: null, content: null, digest, author: SYSTEM, origin: "transform", summary: "published before the finish", inputs: [{ artifactId: "production-plan", revision: plan.revision, digest: plan.digest }], inputDigest: enqueued.payload.inputDigest },
       { clock },
     );
     const finished = await executeStudioGeneration(w.db, ADDRESS, await claim(w.db, enqueued.actionId, enqueued.production.revision), w.runtime);
@@ -1458,7 +1458,7 @@ describe("refusals: the enqueue writes nothing (L20, L29, L37)", () => {
     if (plan === undefined || plan.content === null) throw new Error("F3 has no plan content");
     await writeStudioArtifact(
       w.db,
-      { accountId: ACCOUNT, productionId: PRODUCTION, artifactId: "production-plan", type: "production-plan", baseRevision: plan.revision, content: plan.content, author: SYSTEM, origin: "transform", summary: "the same plan, a new revision", inputs: [], inputDigest: inputDigestOf(state, "production-plan") },
+      { lineage: { from: "no_recording_content" }, accountId: ACCOUNT, productionId: PRODUCTION, artifactId: "production-plan", type: "production-plan", baseRevision: plan.revision, content: plan.content, author: SYSTEM, origin: "transform", summary: "the same plan, a new revision", inputs: [], inputDigest: inputDigestOf(state, "production-plan") },
       { clock },
     );
     const refusal = await refusalOf(enqueueStudioGeneration(w.db, ADDRESS, { shotId: "SH02", artifact: "shot-still" }, { release: w.seeded.release, clock }));

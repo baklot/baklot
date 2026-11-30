@@ -913,7 +913,8 @@ describe("studio media jobs", () => {
   const input = await inputFor(w, "lip-sync");
   if (input.draft.kind !== "lip_sync") throw new Error("wrong fixture");
   const audio = { ...input.draft.audio, artifactId: "voice/provider-proof-voice/1" };
-  await writeStudioArtifact(w.db, { lineage: { from: "no_recording_content" },
+  await writeStudioArtifact(w.db, {
+   lineage: { from: "no_recording_content" },
    ...ADDRESS, artifactId: audio.artifactId, type: "voice-take", baseRevision: null, content: null, digest: audio.digest,
    author: { kind: "system", component: "provider-proof" }, origin: "transform", summary: "Local voice input",
    inputs: [], inputDigest: studioDigest({ input: audio.artifactId }),
@@ -2129,9 +2130,14 @@ describe("studio media jobs", () => {
   if (input.draft.kind !== "image_edit") throw new Error("wrong fixture");
   const owned = createOwnedArtifactStore({ accountId: ACCOUNT, source: { productionId: ADDRESS.productionId, unitId: "recording", operation: "fixture" }, state: w.db, store: w.store });
   const media = await owned.put(Buffer.from("private recording"), "audio/wav");
-  const recording = await writeStudioArtifact(w.db, { ...ADDRESS, artifactId: "recording/guest/1", type: "recording", baseRevision: null, content: null, digest: media.digest, author: { kind: "person", accountId: ACCOUNT }, origin: "human_edit", summary: "Recording", inputs: [] }, { clock: () => NOW });
+  const recording = { artifactId: "recording/guest/1", revision: 1, digest: media.digest };
   const base = await readStudioArtifact(w.db, { ...ADDRESS, artifactId: input.draft.base.artifactId });
   if (!base) throw new Error("source still missing");
+  // Deliberately bypass the store: this picture production cannot ingest recordings.
+  await w.db.transaction(async (tx) => {
+   tx.create(studioArtifactPointerPath(ACCOUNT, ADDRESS.productionId, recording.artifactId), { ...base.pointer, ...recording, type: "recording" });
+   tx.create(studioArtifactRevisionPath(ACCOUNT, ADDRESS.productionId, recording.artifactId, 1), { ...base.revision, ...recording, type: "recording", inputs: [] });
+  });
   await w.db.transaction(async (tx) => tx.set(studioArtifactRevisionPath(ACCOUNT, ADDRESS.productionId, base.revision.artifactId, base.revision.revision), {
    ...base.revision, inputs: [{ artifactId: recording.artifactId, revision: recording.revision, digest: recording.digest }],
   }));
@@ -2651,7 +2657,7 @@ describe("studio media jobs", () => {
   const second = wiredTransport(w);
   expect((await advanceStudioMediaJob(w.db, ADDRESS, again.actionId, { ...w.runtime, transport: second.transport })).kind).toBe("finished");
   expect(second.wire).toHaveLength(1);
-});
+ });
 
  test("a board sent back after the guard's last read is a request already in flight: it is made, and the source finishes as any other", async () => {
   const w = await greenlitSources();

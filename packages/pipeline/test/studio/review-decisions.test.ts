@@ -818,7 +818,7 @@ describe("review decisions: namespaces, expiry, older rounds and the live fence 
   const live: StudioLiveReview = { bindings: Object.fromEntries(liveOf(THREE())), artifactFence: await studioLiveFence(db, ADDRESS, 1) };
   const writing: StudioAssertionVerifier = {
    verify: async (input) => {
-    await writeStudioArtifact(db, {
+    await writeStudioArtifact(db, { lineage: { from: "human_input" },
      accountId: ACCOUNT,
      productionId: PRODUCTION,
      artifactId: "brief",

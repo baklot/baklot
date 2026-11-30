@@ -250,7 +250,7 @@ describe("advanceStudio after a change", () => {
     const first = await advanceStudio(db, ADDRESS, RUNTIME);
     const planRun = stepOf(first, "plan", "instrument", "enqueued")!.actionId;
     const bible = (await readStudioLayerArtifact(db, ACCOUNT, { kind: "project", projectId: SERIES_ID }, SERIES_BIBLE_ID))!;
-    await writeStudioLayerArtifacts(db, ACCOUNT, [{ layer: { kind: "project", projectId: SERIES_ID }, artifactId: SERIES_BIBLE_ID, type: "series-state", baseRevision: bible.pointer.revision, content: revisedBible(), author: PERSON, origin: "human_edit", summary: "Revise the bible" }], { clock });
+    await writeStudioLayerArtifacts(db, ACCOUNT, [{ lineage: { from: "human_input" }, layer: { kind: "project", projectId: SERIES_ID }, artifactId: SERIES_BIBLE_ID, type: "series-state", baseRevision: bible.pointer.revision, content: revisedBible(), author: PERSON, origin: "human_edit", summary: "Revise the bible" }], { clock });
 
     const stale = await readStudioWorkflow(db, ADDRESS, { release: STUDIO_GATE_RELEASE });
     expect(gateStatusOf(stale.graph!, "intent", "plan")).toBe("stale");

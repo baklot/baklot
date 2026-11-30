@@ -62,9 +62,11 @@ async function scenario() {
   await ensureStudioTitle(w.db, w.address, "A recorded conversation");
   const brief = await readStudioArtifact(w.db, { ...w.address, artifactId: "brief" });
   if (!brief || !brief.content || typeof brief.content !== "object" || Array.isArray(brief.content)) throw new Error("missing brief");
-  await writeStudioArtifact(w.db, { lineage: { from: "human_input" }, ...w.address, artifactId: "brief", type: "brief", baseRevision: brief.revision.revision,
+  await writeStudioArtifact(w.db, {
+    lineage: { from: "human_input" }, ...w.address, artifactId: "brief", type: "brief", baseRevision: brief.revision.revision,
     content: { ...brief.content, form: "podcast", story: "factual essay", container: "episode" },
-    author: w.person, origin: "human_edit", summary: "Sound-only brief" }, { clock: AUDIO_CLOCK });
+    author: w.person, origin: "human_edit", summary: "Sound-only brief"
+  }, { clock: AUDIO_CLOCK });
   const head = await readStudioHead(w.db, w.address);
   if (!head) throw new Error("missing studio head");
   const run = await loadStudioRun(w.db, w.address, head);
@@ -80,7 +82,7 @@ async function scenario() {
   const cut = studioAudioFirstCut([{ recordingId: AUDIO_ID, order: 1, file: oldTake, frames: 60 }], new Map(), 30);
   if (!cut) throw new Error("missing audio cut");
   for (const [id, content] of [["timeline", cut.timeline], ["sound-edit", cut.soundEdit]] as const) {
-    await writeStudioArtifact(w.db, { lineage: { from: "human_input" }, ...w.address, artifactId: id, type: id, baseRevision: null, content: content as unknown as Json, author: w.person, origin: "human_edit", summary: "Old cut" }, { clock: AUDIO_CLOCK });
+    await writeStudioArtifact(w.db, { lineage: { from: "sources", refs: [oldTake] }, ...w.address, artifactId: id, type: id, baseRevision: null, content: content as unknown as Json, author: w.person, origin: "human_edit", summary: "Old cut" }, { clock: AUDIO_CLOCK });
   }
   await rederiveStudioEditDecision(w.db, w.address, { clock: AUDIO_CLOCK });
   const edit = await readStudioArtifact(w.db, { ...w.address, artifactId: "edit-decision" });
@@ -91,8 +93,10 @@ async function scenario() {
   const candidate = async (file: ArtifactRef) => {
     const next = studioAudioFirstCut([{ recordingId: AUDIO_ID, order: 1, file, frames: 60 }], new Map(), 30);
     if (!next) throw new Error("missing candidate cut");
-    await writeMediaFacts(w.db, w.address, [{ digest: file.digest, mediaType: "audio/wav", frames: 96000, rate: 48000,
-      durationSeconds: 2, width: null, height: null, audio: true }], [], "render_aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+    await writeMediaFacts(w.db, w.address, [{
+      digest: file.digest, mediaType: "audio/wav", frames: 96000, rate: 48000,
+      durationSeconds: 2, width: null, height: null, audio: true
+    }], [], "render_aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
       { probedAt: at, tool: { name: "fixture", version: "1" } });
     const scope = { medium: "audio", form: "podcast", story: "factual essay" } as const;
     const source = await loadStageBindingSource(w.db, w.address);
@@ -108,8 +112,10 @@ async function scenario() {
       ], createdAt: at, updatedAt: at,
     });
     await w.db.transaction(async (tx) => {
-      tx.set(studioStageCallPath(w.address, "voice", callId), { schemaVersion: 1, id: callId, productionId: w.address.productionId,
-        stageId: "voice", call: "accept", binding, version: null, noteIds: [], actor: w.person, createdAt: at });
+      tx.set(studioStageCallPath(w.address, "voice", callId), {
+        schemaVersion: 1, id: callId, productionId: w.address.productionId,
+        stageId: "voice", call: "accept", binding, version: null, noteIds: [], actor: w.person, createdAt: at
+      });
       tx.set(studioStageCallsHeadPath(w.address, "voice"), { format: STUDIO_STAGE_CALL_HEAD_FORMAT, productionId: w.address.productionId, stageId: "voice", callIds: [callId] });
       tx.set(agentWorkPath(w.address, work.workId), work);
     });
@@ -124,18 +130,24 @@ async function scenario() {
       value: value as unknown as Json,
     })));
     const instructionsDigest = studioDigest("fixture instructions");
-    const record = studioAgentCandidateSchema.parse({ ...candidateFixture, productionId: w.address.productionId, stageId: "cut", role: "editor",
-      documents: documents.map(({ artifactId, base, content }) => ({ artifactId, base, content })), context: assembled.context, instructionsDigest });
+    const record = studioAgentCandidateSchema.parse({
+      ...candidateFixture, productionId: w.address.productionId, stageId: "cut", role: "editor",
+      documents: documents.map(({ artifactId, base, content }) => ({ artifactId, base, content })), context: assembled.context, instructionsDigest
+    });
     await w.db.transaction(async (tx) => {
-      tx.set(agentWorkPath(w.address, work.workId), { ...work, executor: "assistant", state: "done", resultId: candidateId,
-        context: assembled.context, contextDigest: assembled.context.digest, instructionsDigest });
+      tx.set(agentWorkPath(w.address, work.workId), {
+        ...work, executor: "assistant", state: "done", resultId: candidateId,
+        context: assembled.context, contextDigest: assembled.context.digest, instructionsDigest
+      });
       tx.set(agentCandidatePath(w.address, candidateId), record);
       tx.set(agentCandidateHeadPath(w.address, "cut"), { schemaVersion: 1, format: "studio-agent-candidate-head-v1", candidateId });
     });
-    return { candidateId, viewDigest: studioDigest("candidate view"), targetDigest: studioDigest("candidate target"), notes: [], role: record.role,
+    return {
+      candidateId, viewDigest: studioDigest("candidate view"), targetDigest: studioDigest("candidate target"), notes: [], role: record.role,
       roleLabel: "Editor", executor: record.executor, createdAt: record.createdAt, answers: [], expectedEffects: record.expectedEffects,
       goesOutOfDate: [], checks: { state: "validated", line: "Validated." }, kind: "made",
-      documents: documents.map(({ artifactId, base, content, value }) => ({ artifactId, base, digest: content.digest, content: value })) } satisfies StudioCandidatePreview;
+      documents: documents.map(({ artifactId, base, content, value }) => ({ artifactId, base, digest: content.digest, content: value }))
+    } satisfies StudioCandidatePreview;
   };
   const hold = async (view: StudioStageView, ref: ArtifactRef = editRef) => {
     const state = await loadStudioBindingState(w.db, w.address);
@@ -211,18 +223,28 @@ test("the First cut player omits the withdrawn version and keeps the covered can
       const source: StudioReviewSource = {
         schemaVersion: 1, productionId: w.address.productionId, stageId: "cut", version, label: `Version ${version}`,
         title: "The cut", rate: 30, frames: 60, programs: [{ key: "DEFAULT_MEDIA", digest: file.digest, mediaType: "audio/wav" }],
-        tracks: [{ id: "A1", kind: "Audio", label: "Voice", items: [{ id: AUDIO_ID, label: "Recording", description: null,
-          start: 0, duration: 60, source: { ...sourceRef, start: 0, duration: 60 } }] }], markers: [], joins: null,
+        tracks: [{
+          id: "A1", kind: "Audio", label: "Voice", items: [{
+            id: AUDIO_ID, label: "Recording", description: null,
+            start: 0, duration: 60, source: { ...sourceRef, start: 0, duration: 60 }
+          }]
+        }], markers: [], joins: null,
       };
       const requested = await requestStudioReviewMedia(rt, w.address, source, null);
       const proxy = await w.store.put({ ...w.address, unitId: "review-media/cut", operation: requested.id },
         Buffer.from(`review copy ${version}`), "audio/mp4");
-      const state: ReviewMediaState = { schemaVersion: 1, state: "finished", attempt: 1, runner: null, leaseUntil: null,
+      const state: ReviewMediaState = {
+        schemaVersion: 1, state: "finished", attempt: 1, runner: null, leaseUntil: null,
         updatedAt: new Date(AUDIO_CLOCK()).toISOString(), failure: null,
-        outputs: { rate: 30, frames: 60, timeline: { digest: proxy.digest, bytes: proxy.bytes },
-          proxies: [{ key: "DEFAULT_MEDIA", digest: proxy.digest, bytes: proxy.bytes, mediaType: "audio/mp4", frames: 60,
-            width: null, height: null, audio: true, keyframeInterval: null, bFrames: 0, moovFirst: true }],
-          windows: [], tool: { name: "ffmpeg", version: "fixture" }, preview: null, strip: null } };
+        outputs: {
+          rate: 30, frames: 60, timeline: { digest: proxy.digest, bytes: proxy.bytes },
+          proxies: [{
+            key: "DEFAULT_MEDIA", digest: proxy.digest, bytes: proxy.bytes, mediaType: "audio/mp4", frames: 60,
+            width: null, height: null, audio: true, keyframeInterval: null, bFrames: 0, moovFirst: true
+          }],
+          windows: [], tool: { name: "ffmpeg", version: "fixture" }, preview: null, strip: null
+        }
+      };
       await w.db.transaction(async (tx) => tx.set(`${hostedProductionPath(w.address.accountId, w.address.productionId)}/reviewMedia/${requested.id}/state/current`, state));
     };
     await copy(1, w.oldTake, w.editRef);
@@ -234,19 +256,27 @@ test("the First cut player omits the withdrawn version and keeps the covered can
     const renderId = studioEditorialRenderId("cut", planDigest, subject);
     const at = new Date(AUDIO_CLOCK()).toISOString();
     await w.db.transaction(async (tx) => {
-      tx.set(editorialRenderPath(w.address, renderId), { format: "studio-editorial-render-v1", schemaVersion: 1, renderId,
+      tx.set(editorialRenderPath(w.address, renderId), {
+        format: "studio-editorial-render-v1", schemaVersion: 1, renderId,
         productionId: w.address.productionId, kind: "cut", profile: "cut-v1", planDigest, identityVersion: 2, subject,
         inputs: [nextTake], writes: null, state: "finished", attempt: 1, lease: null,
-        outcome: { schemaVersion: 1, status: "ok", reason: null, detail: "", outputs: [{ name: "program", digest: nextTake.digest, bytes: 40, mediaType: "audio/wav" }],
-          facts: null, measurements: [], probes: [], silences: [], tool: { name: "ffmpeg", version: "fixture" }, wallMs: 0 }, timeline: null,
-        failure: null, worker: { service: "studio-assembly", vcpu: 8, memoryGib: 16 }, workEpoch: null, createdAt: at, updatedAt: at });
-      tx.set(editorialRenderIndexPath(w.address), { format: "studio-editorial-render-index-v1", schemaVersion: 1,
-        bySubject: { [`cut/${candidateId}`]: renderId }, open: [] });
+        outcome: {
+          schemaVersion: 1, status: "ok", reason: null, detail: "", outputs: [{ name: "program", digest: nextTake.digest, bytes: 40, mediaType: "audio/wav" }],
+          facts: null, measurements: [], probes: [], silences: [], tool: { name: "ffmpeg", version: "fixture" }, wallMs: 0
+        }, timeline: null,
+        failure: null, worker: { service: "studio-assembly", vcpu: 8, memoryGib: 16 }, workEpoch: null, createdAt: at, updatedAt: at
+      });
+      tx.set(editorialRenderIndexPath(w.address), {
+        format: "studio-editorial-render-index-v1", schemaVersion: 1,
+        bySubject: { [`cut/${candidateId}`]: renderId }, open: []
+      });
     });
     const scope = await candidateService.studioCandidateLineage(w.rt, w.address, candidateId);
     expect(scope).not.toHaveProperty("held");
-    const made = await studioPlayerMade(rt, w.address, { stageId: "cut", title: "The cut", focus: "sound", versions: [1, 2],
-      madeBy: { maker: { kind: "unknown", label: "Maker not recorded" }, at: null } });
+    const made = await studioPlayerMade(rt, w.address, {
+      stageId: "cut", title: "The cut", focus: "sound", versions: [1, 2],
+      madeBy: { maker: { kind: "unknown", label: "Maker not recorded" }, at: null }
+    });
     expect(made.player.timelines.map((item) => item.version)).toEqual([2]);
     const page = (await w.hold({ ...projection("cut", candidate), made })).view;
     expect(page.made.kind).toBe("player");
@@ -262,9 +292,11 @@ test("the First cut player omits the withdrawn version and keeps the covered can
     if (actual.made.kind !== "player" || !actual.candidate) throw new Error("the candidate player was not shown");
     expect(actual.made.player.timelines.map((item) => item.version)).toEqual([2]);
     expect(actual.call).toMatchObject({ kind: "decide", accept: { enabled: true }, sendBack: { enabled: true } });
-    const accepted = await studioStageCall(rt, w.address, { person: w.person, stageId: "cut", call: "accept", viewDigest: actual.viewDigest,
+    const accepted = await studioStageCall(rt, w.address, {
+      person: w.person, stageId: "cut", call: "accept", viewDigest: actual.viewDigest,
       candidate: { candidateId: actual.candidate.candidateId, viewDigest: actual.candidate.viewDigest },
-      ...(call.startsDigest === undefined ? {} : { startsDigest: call.startsDigest }) }, options);
+      ...(call.startsDigest === undefined ? {} : { startsDigest: call.startsDigest })
+    }, options);
     expect(accepted.callId).toBeNull();
   } finally { await w.close(); }
 }, 60_000);
@@ -295,25 +327,33 @@ test("Mix shows a candidate bound to the replacement edit, but not one bound to 
   let scope: { refs: ArtifactRef[]; digests: string[] } = { refs: [w.editRef], digests: [] };
   const lineage = spyOn(candidateService, "studioCandidateLineage").mockImplementation(async () => scope);
   try {
-    const mixContent = { schemaVersion: 2, standard: "ebu-r128", rule: "normalize",
+    const mixContent = {
+      schemaVersion: 2, standard: "ebu-r128", rule: "normalize",
       program: { targetLufs: -23, toleranceLu: 0.2, maxLoudnessRangeLu: null, maxTruePeakDbfs: -1 },
-      stems: { voice: { gainDb: 0 }, score: { gainDb: 0 }, bed: { gainDb: 0 }, effect: { gainDb: 0 } } };
-    const mix = await writeStudioArtifact(w.db, { lineage: { from: "sources", refs: [w.editRef] }, ...w.address, artifactId: "mix", type: "mix", baseRevision: null,
-      content: mixContent, author: w.person, origin: "human_edit", summary: "Old mix", inputs: [w.editRef] }, { clock: AUDIO_CLOCK });
+      stems: { voice: { gainDb: 0 }, score: { gainDb: 0 }, bed: { gainDb: 0 }, effect: { gainDb: 0 } }
+    };
+    const mix = await writeStudioArtifact(w.db, {
+      lineage: { from: "sources", refs: [w.editRef] }, ...w.address, artifactId: "mix", type: "mix", baseRevision: null,
+      content: mixContent, author: w.person, origin: "human_edit", summary: "Old mix", inputs: [w.editRef]
+    }, { clock: AUDIO_CLOCK });
     const mixRef: ArtifactRef = { artifactId: "mix", revision: mix.revision, digest: mix.digest };
     const record = studioAgentCandidateSchema.parse({ ...candidateFixture, productionId: w.address.productionId, stageId: "mix", role: "editor" });
-    const candidate: StudioCandidatePreview = { candidateId, viewDigest: studioDigest("mix candidate"), targetDigest: studioDigest("mix target"),
+    const candidate: StudioCandidatePreview = {
+      candidateId, viewDigest: studioDigest("mix candidate"), targetDigest: studioDigest("mix target"),
       notes: [], role: record.role, roleLabel: "Editor", executor: record.executor, createdAt: record.createdAt, answers: [], expectedEffects: [],
       goesOutOfDate: [], checks: { state: "validated", line: "Validated." }, kind: "made",
-      documents: [{ artifactId: "mix", base: { revision: mix.revision, digest: mix.digest }, digest: studioDigest(mixContent), content: mixContent }] };
+      documents: [{ artifactId: "mix", base: { revision: mix.revision, digest: mix.digest }, digest: studioDigest(mixContent), content: mixContent }]
+    };
     const view = projection("mix", candidate);
     expect((await w.hold(view, mixRef)).view).toEqual(view);
     const nextTake = await w.replace();
     const next = studioAudioFirstCut([{ recordingId: AUDIO_ID, order: 1, file: nextTake, frames: 60 }], new Map(), 30);
     if (!next) throw new Error("missing replacement cut");
     for (const [id, content] of [["timeline", next.timeline], ["sound-edit", next.soundEdit]] as const) {
-      await writeStudioArtifact(w.db, { lineage: { from: "human_input" }, ...w.address, artifactId: id, type: id, baseRevision: 1, content: content as unknown as Json,
-        author: w.person, origin: "human_edit", summary: "Replacement cut" }, { clock: AUDIO_CLOCK });
+      await writeStudioArtifact(w.db, {
+        lineage: { from: "sources", refs: [nextTake] }, ...w.address, artifactId: id, type: id, baseRevision: 1, content: content as unknown as Json,
+        author: w.person, origin: "human_edit", summary: "Replacement cut"
+      }, { clock: AUDIO_CLOCK });
     }
     await rederiveStudioEditDecision(w.db, w.address, { clock: AUDIO_CLOCK });
     const edit = await readStudioArtifact(w.db, { ...w.address, artifactId: "edit-decision" });

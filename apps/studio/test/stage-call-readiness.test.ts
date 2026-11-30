@@ -115,7 +115,7 @@ async function world(token: string): Promise<World> {
     const seed = async (version: 1 | 2) => {
       // Fixture media is published inside an artifact scope, as a request publishes it: the bounded local cache requires one.
       const stored = await withArtifactScope({ untilMs: Date.now() + 60_000 }, () => media.store.put({ ...address, unitId: "call-readiness", operation: `animatic-${version}` }, fixture.versions[version - 1]!.bytes, "video/mp4"));
-      await writeStudioArtifact(db, {
+      await writeStudioArtifact(db, { lineage: { from: "human_input" },
         ...address, artifactId: "animatic", type: "animatic", baseRevision: version === 1 ? null : 1,
         content: null, digest: stored.digest, author: person, origin: "human_edit", summary: `Animatic version ${version}.`
       });

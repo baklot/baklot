@@ -180,7 +180,7 @@ describe("quoted interpretation catalog readmission", () => {
  test("a send claim replaced during readmission cannot admit the old request", async () => {
   const db = await seed(pinned);
   const current = await readStudioArtifact(db, { ...ADDRESS, artifactId: "script" });
-  await writeStudioArtifact(db, {
+  await writeStudioArtifact(db, { lineage: { from: "human_input" },
    ...ADDRESS, artifactId: "script", type: "script", baseRevision: current?.pointer.revision ?? null,
    content: STARTER_SCRIPT, author: { kind: "person", accountId: ADDRESS.accountId }, origin: "human_edit", summary: "The quoted script."
   }, { clock: () => NOW_MS });

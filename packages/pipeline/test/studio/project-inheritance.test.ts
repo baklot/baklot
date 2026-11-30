@@ -49,7 +49,7 @@ async function fixture() {
  return db;
 }
 async function productionWrite(db: MemoryStateDatabase, productionId: string, artifactId: string, type: "cast" | "series-state", content: Json) {
- return writeStudioArtifact(db, { ...address(productionId), artifactId, type, content, baseRevision: null, author: actor, origin: "human_edit", summary: "Fixture" }, { clock });
+ return writeStudioArtifact(db, { lineage: { from: "human_input" }, ...address(productionId), artifactId, type, content, baseRevision: null, author: actor, origin: "human_edit", summary: "Fixture" }, { clock });
 }
 async function rejectsReason(promise: Promise<unknown>, reason: string) {
  try { await promise; throw new Error("write unexpectedly succeeded"); }

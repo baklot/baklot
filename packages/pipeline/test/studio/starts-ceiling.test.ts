@@ -53,7 +53,7 @@ async function rewordShots(world: World): Promise<void> {
   for (const shotId of ["SH01", "SH02", "SH03", "SH04"]) {
     const shot = await readStudioArtifact(world.db, { ...world.address, artifactId: `shot-contract/${shotId}` });
     if (shot === null || shot.content === null || typeof shot.content !== "object" || Array.isArray(shot.content)) throw new Error(`F3 ${shotId} is missing`);
-    await writeStudioArtifact(world.db, { ...world.address, artifactId: `shot-contract/${shotId}`, type: "shot-contract", baseRevision: shot.revision.revision, content: { ...shot.content, prompt: `${String(shot.content.prompt)} Slowly.` }, author: person(world), origin: "human_edit", summary: "Reword" });
+    await writeStudioArtifact(world.db, { lineage: { from: "human_input" }, ...world.address, artifactId: `shot-contract/${shotId}`, type: "shot-contract", baseRevision: shot.revision.revision, content: { ...shot.content, prompt: `${String(shot.content.prompt)} Slowly.` }, author: person(world), origin: "human_edit", summary: "Reword" });
   }
 }
 
@@ -85,13 +85,13 @@ async function giveNarratorVoice(world: World): Promise<void> {
   const cast = await readStudioArtifact(world.db, { ...world.address, artifactId: "cast" });
   if (cast === null || cast.content === null || typeof cast.content !== "object" || Array.isArray(cast.content) || !Array.isArray(cast.content.members)) throw new Error("F3 cast is missing");
   const members = cast.content.members.map((member) => ({ ...(member as object), provider: "elevenLabs" }));
-  await writeStudioArtifact(world.db, { ...world.address, artifactId: "cast", type: "cast", baseRevision: cast.revision.revision, content: { ...cast.content, members }, author: person(world), origin: "human_edit", summary: "Narrator voice" });
+  await writeStudioArtifact(world.db, { lineage: { from: "human_input" }, ...world.address, artifactId: "cast", type: "cast", baseRevision: cast.revision.revision, content: { ...cast.content, members }, author: person(world), origin: "human_edit", summary: "Narrator voice" });
 }
 
 async function chooseDirection(world: World): Promise<void> {
   const author = person(world);
-  await writeStudioArtifact(world.db, { ...world.address, artifactId: "premise", type: "premise", baseRevision: null, content: { schemaVersion: 1, statement: "A room changes as the day passes." }, author, origin: "human_edit", summary: "Premise" });
-  await writeStudioArtifact(world.db, { ...world.address, artifactId: "directions", type: "directions", baseRevision: null, content: { schemaVersion: 1, chosen: "warm", alternatives: { warm: { text: "Warm light across a quiet room." }, cold: { text: "Blue light." } } }, author, origin: "human_edit", summary: "Directions" });
+  await writeStudioArtifact(world.db, { lineage: { from: "human_input" }, ...world.address, artifactId: "premise", type: "premise", baseRevision: null, content: { schemaVersion: 1, statement: "A room changes as the day passes." }, author, origin: "human_edit", summary: "Premise" });
+  await writeStudioArtifact(world.db, { lineage: { from: "human_input" }, ...world.address, artifactId: "directions", type: "directions", baseRevision: null, content: { schemaVersion: 1, chosen: "warm", alternatives: { warm: { text: "Warm light across a quiet room." }, cold: { text: "Blue light." } } }, author, origin: "human_edit", summary: "Directions" });
 }
 
 test("accepting the shot list prints the most its storyboard studies can cost: admission's ceiling for the studies the planner would make", async () => {
@@ -128,7 +128,7 @@ test("a shot whose study is current is not priced: accepting starts no study for
   const shot = await readStudioArtifact(db, { ...address, artifactId: "shot-contract/SH01" });
   const input = studioArtifactInputDigest(await loadStudioBindingState(db, address, world.release), "board-study/SH01");
   if (!study || !shot || !input.ok) throw new Error("F3 SH01 study inputs missing");
-  await writeStudioArtifact(db, { ...address, artifactId: "board-study/SH01", type: "board-study", baseRevision: study.revision.revision, content: null, digest: study.revision.digest, author: { kind: "system", component: "fixture" }, origin: "transform", summary: "Current study", inputs: [{ artifactId: shot.revision.artifactId, revision: shot.revision.revision, digest: shot.revision.digest }], inputDigest: input.digest });
+  await writeStudioArtifact(db, { lineage: { from: "sources", refs: [{ artifactId: shot.revision.artifactId, revision: shot.revision.revision, digest: shot.revision.digest }] }, ...address, artifactId: "board-study/SH01", type: "board-study", baseRevision: study.revision.revision, content: null, digest: study.revision.digest, author: { kind: "system", component: "fixture" }, origin: "transform", summary: "Current study", inputs: [{ artifactId: shot.revision.artifactId, revision: shot.revision.revision, digest: shot.revision.digest }], inputDigest: input.digest });
   expect(before).toContain("SH01");
   const after = await shotsNeedingStudies(world);
   expect(after).toEqual(before.filter((id) => id !== "SH01"));
@@ -206,7 +206,7 @@ test("a shot whose generated imagery is prohibited is not priced: the price is f
   const all = await shotsNeedingStudies(world);
   const shot = await readStudioArtifact(db, { ...address, artifactId: "shot-contract/SH03" });
   if (shot === null || shot.content === null || typeof shot.content !== "object" || Array.isArray(shot.content)) throw new Error("F3 SH03 is missing");
-  await writeStudioArtifact(db, { ...address, artifactId: "shot-contract/SH03", type: "shot-contract", baseRevision: shot.revision.revision, content: { ...shot.content, prohibitions: [{ kind: "generated_imagery", detail: "No generated imagery." }] }, author: person(world), origin: "human_edit", summary: "Prohibit imagery" });
+  await writeStudioArtifact(db, { lineage: { from: "human_input" }, ...address, artifactId: "shot-contract/SH03", type: "shot-contract", baseRevision: shot.revision.revision, content: { ...shot.content, prohibitions: [{ kind: "generated_imagery", detail: "No generated imagery." }] }, author: person(world), origin: "human_edit", summary: "Prohibit imagery" });
   const plans = await studioCallStartPlans(rt, address, "shot-plan");
   expect(all).toContain("SH03");
   expect(plans.accept.operations).toEqual([{ stageId: "storyboard", operationClass: "board-study", quantity: all.length - 1, attempts: 1 }]);

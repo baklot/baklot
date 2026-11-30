@@ -30,6 +30,7 @@ export async function inheritedRecordingPlan(w: AudioFixture) {
  const recordingRef = { artifactId: recording.artifactId, revision: recording.revision, digest: `sha256:${w.input.hex}` };
  const layer = { kind: "project" as const, projectId: "own" };
  await writeStudioLayerArtifacts(w.db, w.address.accountId, [{
+  lineage: { from: "human_input" },
   layer, artifactId: "cast", type: "cast", baseRevision: null,
   content: { schemaVersion: 1, members: [{ role: "known_person", id: "other", name: "Other Guest", personId: "other-person", rightsRequired: { likeness: false, voice: true } }] },
   author: w.person, origin: "human_edit", summary: "Project cast",
@@ -53,7 +54,8 @@ export async function inheritedRecordingRough(w: AudioFixture & { readonly store
  const timeline = "{\"fixture\":\"listening rough\"}";
  const media = await w.store.put({ ...w.address, unitId: "intent", operation: "nested-plan-rough" }, Buffer.from(timeline), "audio/mp4");
  const rough = { artifactId: "animatic", revision: 1, digest: media.digest };
- await writeStudioArtifact(w.db, { lineage: { from: "sources", refs: [plan] },
+ await writeStudioArtifact(w.db, {
+  lineage: { from: "sources", refs: [plan] },
   ...w.address, artifactId: rough.artifactId, type: "animatic", baseRevision: null, content: null,
   digest: rough.digest, author: w.person, origin: "human_edit", summary: "Listening rough from inherited cast", inputs: [plan],
  }, { clock: AUDIO_CLOCK });
@@ -61,10 +63,12 @@ export async function inheritedRecordingRough(w: AudioFixture & { readonly store
   schemaVersion: 1, productionId: w.address.productionId, stageId: "screening", version: 1,
   label: "Version 1", title: "The listening rough", rate: 25, frames: 50,
   programs: [{ key: "DEFAULT_MEDIA", digest: rough.digest, mediaType: "audio/mp4" }],
-  tracks: [{ id: "A1", kind: "Audio", label: "Voices", items: [{
-   id: "line", label: "Line", description: null, start: 0, duration: 50,
-   source: { ...rough, start: 0, duration: 50 },
-  }] }], markers: [], joins: null,
+  tracks: [{
+   id: "A1", kind: "Audio", label: "Voices", items: [{
+    id: "line", label: "Line", description: null, start: 0, duration: 50,
+    source: { ...rough, start: 0, duration: 50 },
+   }]
+  }], markers: [], joins: null,
  };
  await w.db.transaction(async (tx) => tx.set(studioAnimaticEvidencePath(w.address, 1), {
   format: "studio-animatic-evidence-v1", planRevision: plan.revision,
