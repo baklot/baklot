@@ -65,13 +65,13 @@ async function scenario() {
     await w.db.transaction(async (tx) => tx.set(studioHeadPath(w.address.accountId, w.address.productionId), { ...head, runRef }));
     const transcript = { schemaVersion: 1, recordingId: AUDIO_ID, recording: take,
       words: [{ text: SECRET_WORDS, startMs: SECRET_START_MS, endMs: SECRET_END_MS }], text: SECRET_WORDS };
-    await writeStudioArtifact(w.db, { lineage: { from: "human_input" }, ...w.address, artifactId: `transcript/${AUDIO_ID}/1`, type: "transcript", baseRevision: null,
+    await writeStudioArtifact(w.db, { lineage: { from: "sources", refs: [take] }, ...w.address, artifactId: `transcript/${AUDIO_ID}/1`, type: "transcript", baseRevision: null,
       content: transcript as unknown as Json, author: w.person, origin: "human_edit", summary: "Transcript", inputs: [take] }, { clock: AUDIO_CLOCK });
     const cut = studioAudioFirstCut([{ recordingId: AUDIO_ID, order: 1, file: take, frames: 60 }], new Map(), 30);
     if (!cut) throw new Error("cut missing");
     for (const placement of Object.values(cut.soundEdit.placements)) placement.volume = SECRET_VOLUME;
     for (const [artifactId, content] of [["timeline", cut.timeline], ["sound-edit", cut.soundEdit]] as const) {
-      await writeStudioArtifact(w.db, { lineage: { from: "human_input" }, ...w.address, artifactId, type: artifactId, baseRevision: null,
+      await writeStudioArtifact(w.db, { lineage: { from: "sources", refs: [take] }, ...w.address, artifactId, type: artifactId, baseRevision: null, inputs: [take],
         content: content as unknown as Json, author: w.person, origin: "human_edit", summary: "Old cut" }, { clock: AUDIO_CLOCK });
     }
     await rederiveStudioEditDecision(w.db, w.address, { clock: AUDIO_CLOCK });

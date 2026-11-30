@@ -668,6 +668,7 @@ async function writeRevision(
    ...(input.operationId === undefined ? {} : { operationId: input.operationId }),
    ...(input.generator === undefined ? {} : { generator: input.generator }),
    ...(input.inputs === undefined ? {} : { inputs: input.inputs }),
+   lineage: input.inputs !== undefined && input.inputs.length > 0 ? { from: "sources", refs: input.inputs } : { from: "no_recording_content" },
   },
   { clock, expectedEpoch: claim.lease.workEpoch ?? null },
   async (tx) => { await generationPublicationGuard(address, claim, runtime, input.operationId ?? null)(tx); if (input.guard !== undefined) await input.guard(tx); return null; },

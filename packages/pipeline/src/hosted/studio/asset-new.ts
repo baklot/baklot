@@ -199,7 +199,7 @@ async function prepareLibraryFileRights(tx: StateTransaction, accountId: string,
         record();
       };
     }
-    if (earlier.status === "active") return () => {};
+    if (earlier.status === "active") return () => { };
   }
   throw new StateConflict("this picture has been declared and withdrawn too many times");
 }
@@ -247,7 +247,7 @@ export async function storeStudioLibraryUpload(rt: StudioRuntime, accountId: str
       try {
         await writeStudioArtifact(rt.db, {
           accountId, productionId, artifactId, type: "source", baseRevision: null, content: null, digest: stored.digest,
-          author: { kind: "person", accountId }, origin: "human_edit", summary: name, inputs: [],
+          author: { kind: "person", accountId }, origin: "human_edit", summary: name, inputs: [], lineage: { from: "human_input" },
           inputDigest: studioDigest({ artifactId, digest: stored.digest, mediaType: "image/png" }),
         }, { clock: () => now, expectedEpoch: null, guard: fence });
       } catch (error) {

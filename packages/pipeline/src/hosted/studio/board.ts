@@ -73,7 +73,7 @@ export async function deriveStudioBoard(rt: StudioRuntime, address: StudioAddres
   const revision = await writeStudioArtifact(rt.db, {
     ...address, artifactId: "board", type: "board", baseRevision: current?.pointer.revision ?? null,
     content: null, digest, author: { kind: "system", component: "studio-records" }, origin: "transform",
-    summary: "Storyboard index", inputs, inputDigest: binding.digest,
+    summary: "Storyboard index", inputs, inputDigest: binding.digest, lineage: inputs.length > 0 ? { from: "sources", refs: inputs } : { from: "no_recording_content" },
   }, {
     ...(rt.clock === undefined ? {} : { clock: rt.clock }), expectedEpoch, guard: async (tx) => {
       await guard(tx);

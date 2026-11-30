@@ -7,13 +7,11 @@ import { importedProductionStateSchema, importedRecordSchema } from "../../../co
 import { studioLiveChangesSchema, studioLiveEventSchema, studioLiveWireEventSchema } from "../../../core/src/studio/live.ts";
 import { studioEditorialRenderSchema } from "../../../core/src/studio/editorial-render.ts";
 import { studioAgentTaskForMedium } from "../../../core/src/studio/agent-task.ts";
-import type { ArtifactType } from "../../../core/src/studio/common.ts";
+import { artifactTypeSchema, type ArtifactType } from "../../../core/src/studio/common.ts";
 import { z } from "zod";
 import { STUDIO_AUDIO_STAGE_DOCUMENT_INPUTS, STUDIO_STAGE_DOCUMENT_INPUTS } from "../../src/hosted/studio/stages/modules.ts";
 import { STUDIO_AUDIO_COMPILED_CONTRACT_TYPES } from "../../src/hosted/studio/contract.ts";
 import { effectiveStageDefinition, loadStudioStageRegistry } from "../../src/hosted/studio/stage-registry.ts";
-import { STUDIO_DEPENDENCY_GRAPH, type StudioArtifactTypeNode } from "../../src/hosted/studio/dependency-graph.ts";
-import { parseStudioSelector } from "../../src/hosted/studio/graph.ts";
 import { studioContentLineage, STUDIO_RECORDING_LINEAGE, type StudioLineageSource } from "../../src/hosted/studio/audio/lineage.ts";
 import { loadStudioAgentTasks } from "../../src/hosted/studio/agent-instructions.ts";
 import { STUDIO_STAGE_MODULES } from "../../src/hosted/studio/stages/index.ts";
