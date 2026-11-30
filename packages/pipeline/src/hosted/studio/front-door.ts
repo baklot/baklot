@@ -104,7 +104,9 @@ export async function studioStageCall(rt: StudioRuntime, address: StudioAddress,
  if (input.startsDigest !== undefined && input.startsDigest !== (view.startsDigest ?? null)) throw new StudioStageCallRefused("price_changed", "the price this call showed has changed");
  if (view.viewDigest !== input.viewDigest) throw new StudioStageCallRefused("view_changed", "the stage changed while it was being read");
  const displayedCeiling = input.call === "accept" ? view.startsCeilings?.accept : view.startsCeilings?.sendBack;
- if (typeof displayedCeiling === "number" && (view.startsDigest === undefined || input.startsDigest !== view.startsDigest))
+ // A noneditorial candidate accept only writes the revision; the separate stage call prices its follow-on work.
+ const acceptsFreeCandidate = input.candidate !== undefined && input.call === "accept" && !isStudioEditorialStage(input.stageId);
+ if (!acceptsFreeCandidate && typeof displayedCeiling === "number" && (view.startsDigest === undefined || input.startsDigest !== view.startsDigest))
   throw new StudioStageCallRefused("price_unconfirmed", "Confirm the price shown before making this call.");
  const agent = await readStageAgentState(rt.db, address, input.stageId);
  if (input.call === "send_back" && isStudioEditorialStage(input.stageId)
