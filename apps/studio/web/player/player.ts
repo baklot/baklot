@@ -1616,6 +1616,8 @@ export function createPlayer(host: HTMLElement, options: PlayerOptions): Player 
     form.hidden = true;
     formOpen = false;
     refusal.textContent = "";
+    // A pin chosen and then collapsed is not kept (the editor reopens from the timeline state), so a hidden radio never counts as an unsent edit. The text is left alone: a collapsed note with text still holds a live redraw.
+    for (const radio of Array.from(form.querySelectorAll<HTMLInputElement>('input[name="pin"]'))) radio.checked = radio.defaultChecked;
     noteButton.setAttribute("aria-expanded", "false");
     if (restore) (opener !== null && section.contains(opener) && !form.contains(opener) ? opener : noteButton).focus({ preventScroll: true });
     opener = null;

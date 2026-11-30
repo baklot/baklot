@@ -98,3 +98,84 @@ describe("the player's note editor keeps the text across a collapse, and never t
     }
   }, 60_000);
 });
+
+/**
+ * A pin choice that is changed and then collapsed is not an unsent edit: the editor reopens from the timeline state, so a live update is applied and
+ * nothing says a choice was kept. The note text is a different matter: a collapsed note with text still holds the update.
+ */
+describe("a collapsed note editor and a live update", () => {
+  const entry = (web: string): string => `
+import { createPlayer } from ${JSON.stringify(web + "/player/player.ts")};
+import { checkPage, deferredNotice, newVersionNotice, pageCheckUi } from ${JSON.stringify(web + "/live-page.ts")};
+Object.assign(globalThis, { createPlayer, checkPage, deferredNotice, newVersionNotice, pageCheckUi });
+`;
+  test("a blank note with its pin changed and collapsed lets the update in and says nothing was kept; with text it still holds, and reopens with the text on This moment", async () => {
+    const web = fileURLToPath(new URL("../web", import.meta.url));
+    const built = await Bun.build({ entrypoints: ["/live-entry.ts"], files: { "/live-entry.ts": entry(web) }, target: "browser", format: "iife" });
+    if (!built.success || built.outputs[0] === undefined) throw new Error("Could not build the player and live modules");
+    const bundle = await built.outputs[0].text();
+    const model = readTimeline(buildStudioReviewTimeline({ source: cut(1, 60), sourceDigest: DIGEST, frames: 120, rate: 30, proxies: [], windows: [] }));
+    const browser = await openBrowserSession();
+    try {
+      await browser.page.setContent('<!doctype html><html><body><main id="main"><div id="work"><div data-screen="stage"><div id="host"></div></div></div></main></body></html>');
+      await browser.page.addScriptTag({ content: bundle });
+      const result = await browser.page.evaluate(async (given) => {
+        const g = globalThis as unknown as {
+          createPlayer: (host: HTMLElement, options: unknown) => { destroy(): void };
+          checkPage: (page: unknown, frameJson: string, ui: unknown, viewNamed: boolean) => Promise<string>;
+          deferredNotice: () => void;
+          newVersionNotice: (version: number | null) => void;
+          pageCheckUi: (rest: unknown) => unknown;
+        };
+        const host = document.getElementById("host") as HTMLElement;
+        const player = g.createPlayer(host, {
+          id: "live", title: "The cut", current: 1, focus: "picture", range: null,
+          timelines: [{ version: 1, label: "Version 1", model: given, media: {}, programme: null }], notes: [], frame: null, emphasize: [], shotDetails: false
+        });
+        const q = <T extends Element>(selector: string): T => host.querySelector(selector) as T;
+        const toggle = (): void => q<HTMLButtonElement>('[data-player="note"]').click();
+        const choose = (value: string): void => { const radio = q<HTMLInputElement>(`input[name="pin"][value="${value}"]`); radio.checked = true; radio.dispatchEvent(new Event("change", { bubbles: true })); };
+        const update = async (): Promise<{ outcome: string; drew: number; line: string | null }> => {
+          document.querySelector(".live-new-version")?.remove();
+          let drew = 0;
+          const live = {
+            signal: new AbortController().signal, view: { viewDigest: "a" },
+            readFrame: async () => ({ changed: false }), readView: async () => ({ viewDigest: "b", version: 2 }),
+            redraw: async () => { drew += 1; return undefined; },
+          };
+          const ui = g.pageCheckUi({
+            keptWordsWaiting: () => false, recheckWhenSettled: () => undefined, recheckWhenIdle: () => undefined,
+            deferred: () => g.deferredNotice(), newVersion: (version: number | null) => g.newVersionNotice(version),
+          });
+          const outcome = await g.checkPage(live, JSON.stringify({ changed: false }), ui, true);
+          return { outcome, drew, line: document.querySelector("#work > .live-new-version")?.textContent ?? null };
+        };
+        // (1) A blank note: the pin is changed to Not pinned, the editor collapsed (the Note button, then Escape), and a new version arrives.
+        toggle(); choose("none"); toggle();
+        const byButton = await update();
+        toggle(); choose("none");
+        q<HTMLTextAreaElement>("[data-note-field]").dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true }));
+        const byEscape = await update();
+        // (2) Text typed, the pin changed, collapsed: the text still holds the update, and reopening shows the text on This moment.
+        toggle(); choose("none");
+        const field = q<HTMLTextAreaElement>("[data-note-field]");
+        field.value = "Kept words.";
+        toggle();
+        const withText = await update();
+        toggle();
+        const reopened = { pin: host.querySelector<HTMLInputElement>('input[name="pin"]:checked')?.value ?? null, words: q<HTMLTextAreaElement>("[data-note-field]").value };
+        player.destroy();
+        return { byButton, byEscape, withText, reopened };
+      }, model);
+      // A blank note: the update is applied (the redraw ran) and no line says anything was kept.
+      expect(result.byButton).toEqual({ outcome: "settled", drew: 1, line: null });
+      expect(result.byEscape).toEqual({ outcome: "settled", drew: 1, line: null });
+      // With text: held, not redrawn, and the line says what shows the update.
+      expect(result.withText).toMatchObject({ outcome: "held", drew: 0 });
+      expect(result.withText.line).toContain("Your text is kept");
+      expect(result.reopened).toEqual({ pin: "moment", words: "Kept words." });
+    } finally {
+      await browser.close();
+    }
+  }, 60_000);
+});
