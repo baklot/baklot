@@ -255,6 +255,10 @@ describe("re-pricing a held take", () => {
     await press(current.price.digest);
     const budgetId = studioCallBudgetId("retry", first.retryId);
     expect(await readStudioCallBudget(world.db, ADDRESS, budgetId)).toMatchObject({ ceilingMicros: currentPrice.ceilingMicros, committedMicros: 0 });
+    // C-C: this retry pays only for the shown shot-video attempts.
+    expect(await readStudioCallBudget(world.db, ADDRESS, budgetId)).toMatchObject({
+      items: currentPrice.items, allowance: [{ operationClass: "shot-video", operations: currentPrice.items.reduce((sum, item) => sum + item.attempts, 0), used: 0 }],
+    });
     const [action] = await outstandingStudioActions(world.db, ADDRESS);
     expect(action?.spendBudgetId).toBe(budgetId);
     expect(await payloadOf(world.db, action!.id)).toMatchObject({ shotId: "SH02", artifact: "take", authority: { kind: "retry", retryId: first.retryId } });

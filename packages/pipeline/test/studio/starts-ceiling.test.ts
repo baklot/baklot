@@ -471,6 +471,11 @@ test("a Takes send-back records the printed amount for the room admission reads"
   const { callId } = await recordStageCall(rt, address, { person: person(world), call: "send_back", view, clientViewDigest: view.viewDigest, ceilingMicros: amount, pricedItems: detail?.pricedWork?.sendBack.items ?? [] });
   const budgetId = studioCallBudgetId("stage_call", callId);
   expect((await readStudioCallBudget(db, address, budgetId))?.ceilingMicros).toBe(amount);
+  // C-C: the stage-call writer preserves the priced shot and its operation count.
+  expect(await readStudioCallBudget(db, address, budgetId)).toMatchObject({
+    items: detail?.pricedWork?.sendBack.items,
+    allowance: [{ operationClass: "shot-video", operations: 1, used: 0 }],
+  });
   await db.transaction(async (tx) => tx.create(hostedActionPath(address.accountId, "take-started-by-call"), { spendBudgetId: budgetId }));
   expect(await studioCallBudgetRoom(db, address, "take-started-by-call")).toEqual({ budgetId, ceilingMicros: amount, remainingMicros: amount });
 });

@@ -35,6 +35,16 @@ export interface StudioCallBudget {
   /** Missing on legacy budgets; present budgets only authorize the itemised media classes and counts. */
   readonly allowance?: readonly StudioAllowanceEntry[];
   readonly items?: readonly StudioPricedItem[];
+  /** Provenance retained after a decision consumes its owner confirmation. Absent on legacy budgets. */
+  readonly confirmedBy?: string;
+  readonly confirmedAt?: string;
+  readonly round?: string | null;
+  readonly confirmedRound?: string | null;
+  readonly stageId?: string;
+  readonly authorizedEpoch?: string | null;
+  readonly decisionKind?: "accept" | "send_back" | "choose";
+  readonly choice?: string | null;
+  readonly subjects?: readonly ({ readonly kind: "production" } | { readonly kind: "shot"; readonly shotId: string })[];
 }
 
 export type StudioCallBudgetKind = "stage_call" | "decision" | "retry" | "study" | "animatic";

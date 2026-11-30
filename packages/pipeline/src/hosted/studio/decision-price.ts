@@ -88,13 +88,13 @@ function pricedChoices(value: unknown): readonly PricedChoice[] {
 async function choiceWork(rt: StudioRuntime, address: StudioAddress, stageId: StageId, choice: string | null, maximum: number | null, reads: StudioReads): Promise<{ readonly round: string | null; readonly items: readonly StudioPricedItem[]; readonly whatDigest: string }> {
   // The handler imports the stage view, which imports this module, so it cannot be loaded statically here.
   const { studioEscalationPriceSubject } = await import("./production-handlers.ts");
-  const [subject, round] = await Promise.all([studioEscalationPriceSubject(rt, address, reads), studioReviewRoundKey(rt.db, address, "escalation")]);
+  const [subject, round, fence] = await Promise.all([studioEscalationPriceSubject(rt, address, reads), studioReviewRoundKey(rt.db, address, "escalation"), readStudioWorkFence(rt.db, address)]);
   const items: readonly StudioPricedItem[] = subject === null || maximum === null ? [] : [{
     stageId: subject.context === "still" ? "sources" : "takes",
     operationClass: subject.context === "still" ? "shot-still" : "shot-video",
     subject: subject.shotId, quantity: subject.quantity, attempts: 2, state: "priced", maximumMicros: maximum,
   }];
-  const whatDigest = studioDigest({ stage: stageId, call: "choose", choice, round,
+  const whatDigest = studioDigest({ productionId: address.productionId, confirmedBy: address.accountId, epoch: fence.epoch, stage: stageId, call: "choose", choice, round,
     items: items.map(({ maximumMicros: _amount, ...item }) => item), uncapped: [], withheld: [] });
   return { round, items, whatDigest };
 }

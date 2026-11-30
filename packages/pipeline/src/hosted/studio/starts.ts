@@ -13,6 +13,7 @@ import { loadStudioAgentTasks } from "./agent-instructions.ts";
 import { AGENT_WORK_ATTEMPT_LIMIT } from "./agent-answers.ts";
 import { readStageAgentState } from "./agent-records.ts";
 import { isStudioEditorialStage, STUDIO_EDITORIAL_PRICE_LINE } from "./call-budget.ts";
+import { readStudioWorkFence } from "./resume-hold.ts";
 import type { StudioAgentWorkRecord } from "../../../../core/src/studio/agent-work.ts";
 
 /** Work actually started by one call, including separately priced hosted-agent work. */
@@ -197,14 +198,15 @@ export async function studioStageStartsDetailed(rt: StudioRuntime, address: Stud
   const audioSources = medium === "audio" && work.operations.some((item) => item.operationClass === "scratch-narration" || item.operationClass === "temp-score");
   return studioStartOf({ call, labels, budgetMicros: budget.budgetMicros, spentMicros: budget.spentMicros, ceilings, withheld: work.withheld, uncapped: work.uncapped.length > 0, ...(audioSources ? { priceScope: STUDIO_AUDIO_PRICE_SCOPE } : {}) });
  };
- const [accept, sendBack, acceptItems, sendBackItems] = await Promise.all([
+ const [accept, sendBack, acceptItems, sendBackItems, fence] = await Promise.all([
   line("accept", plans.accept), line("send_back", plans.sendBack),
   studioPricedItems(rt, address, plans.accept.operations), studioPricedItems(rt, address, plans.sendBack.operations),
+  readStudioWorkFence(rt.db, address),
  ]);
  if (accept === null && sendBack === null) return null;
  const plain = (start: StartOf | null): StartLine | null => start === null ? null : { line: start.line, links: start.links };
  const pricedWork = { accept: { round: null, items: acceptItems }, sendBack: { round: null, items: sendBackItems } };
- return { starts: { accept: plain(accept), sendBack: plain(sendBack) }, ceilings: { accept: accept?.ceilingMicros ?? null, sendBack: sendBack?.ceilingMicros ?? null }, startsPaidWork: { accept: startsPaid(plans.accept), sendBack: startsPaid(plans.sendBack) }, pricedWork, whatDigest: { accept: whatDigestOf(null, "accept", pricedWork.accept, plans.accept), sendBack: whatDigestOf(null, "send_back", pricedWork.sendBack, plans.sendBack) } };
+ return { starts: { accept: plain(accept), sendBack: plain(sendBack) }, ceilings: { accept: accept?.ceilingMicros ?? null, sendBack: sendBack?.ceilingMicros ?? null }, startsPaidWork: { accept: startsPaid(plans.accept), sendBack: startsPaid(plans.sendBack) }, pricedWork, whatDigest: { accept: whatDigestOf(address, fence.epoch, null, "accept", pricedWork.accept, plans.accept), sendBack: whatDigestOf(address, fence.epoch, null, "send_back", pricedWork.sendBack, plans.sendBack) } };
 }
 
 const NO_WORK: StudioCallStartWork = { stages: [], operations: [], agentCeilings: [], uncapped: [], withheld: [] };
@@ -261,9 +263,9 @@ export async function studioStageRoundKey(reader: StudioReader, address: StudioA
  return humanStage === undefined ? null : studioReviewRoundKey(reader, address, humanStage);
 }
 
-function whatDigestOf(stageId: CreativeStation | null, call: Call, priced: StudioCallWork, work: StudioCallStartWork): string {
+function whatDigestOf(address: StudioAddress, epoch: string | null, stageId: CreativeStation | null, call: Call, priced: StudioCallWork, work: StudioCallStartWork): string {
  const items = priced.items.map(({ maximumMicros: _amount, ...item }) => item);
- return studioDigest({ stage: stageId, call, choice: null, round: priced.round, stages: work.stages, items, uncapped: work.uncapped, withheld: work.withheld });
+ return studioDigest({ productionId: address.productionId, confirmedBy: address.accountId, epoch, stage: stageId, call, choice: null, round: priced.round, stages: work.stages, items, uncapped: work.uncapped, withheld: work.withheld });
 }
 /** The id the preview gives the call the owner has not yet made. */
 const PREVIEW_CALL_ID = "call_preview";
@@ -505,12 +507,12 @@ export async function studioCallStartsDetailed(rt: StudioRuntime, address: Studi
  if (none(plans.accept) && none(plans.sendBack) && !editorialNoSend) return null;
  const spend = await readStudioProductionSpend(rt.db, address);
  const detail = await studioStageStartsDetailed(rt, address, plans, { budgetMicros: spend.budgetMicros, spentMicros: spend.spentMicros });
- const round = await studioStageRoundKey(rt.db, address, stageId);
+ const [round, fence] = await Promise.all([studioStageRoundKey(rt.db, address, stageId), readStudioWorkFence(rt.db, address)]);
  const pricedWork = detail?.pricedWork === undefined ? undefined : {
   accept: { ...detail.pricedWork.accept, round }, sendBack: { ...detail.pricedWork.sendBack, round },
  };
  const identified = detail === null || pricedWork === undefined ? detail : { ...detail, pricedWork, whatDigest: {
-  accept: whatDigestOf(stageId, "accept", pricedWork.accept, plans.accept), sendBack: whatDigestOf(stageId, "send_back", pricedWork.sendBack, plans.sendBack),
+  accept: whatDigestOf(address, fence.epoch, stageId, "accept", pricedWork.accept, plans.accept), sendBack: whatDigestOf(address, fence.epoch, stageId, "send_back", pricedWork.sendBack, plans.sendBack),
  } };
  if (!editorialNoSend) return identified;
  return {
