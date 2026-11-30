@@ -2,6 +2,8 @@ import { describe, expect, spyOn, test } from "bun:test";
 import { randomUUID } from "node:crypto";
 import { TEST_READINESS } from "../../../../apps/studio/proof/archive-readiness-fixture.ts";
 import { acceptDeliveryFixtureStage, seedDeliveryCut, writeDeliveryFixtureSpecifications } from "../../../../apps/studio/proof/fixtures/delivery-production.ts";
+import { studioWorkRuntime } from "../../../../apps/studio/server/runtime.ts";
+import type { StudioServerDeps } from "../../../../apps/studio/server/deps.ts";
 import { hostedProductionPath, type StateDatabase, type StateTransaction } from "../../src/hosted/production-state.ts";
 import { studioActJournalPath } from "../../src/hosted/studio/act-journal-store.ts";
 import { readStudioArtifact, writeStudioArtifact } from "../../src/hosted/studio/artifact-store.ts";
@@ -181,13 +183,15 @@ describe("delivery Resume hand-off", () => {
     const hold = { format: STUDIO_RESUME_HOLD_FORMAT, holdId, archivedAt: at, archivedBy: owner,
       source: { kind: "legacy_archive_entry" }, state: "released", release: { at, by: owner, previewDigest }, wake: "pending" } as const;
     await db.transaction(async (tx) => tx.set(studioResumeHoldPath(ADDRESS), hold));
-    expect(await resumeStudioDeliveryWork(rt, ADDRESS, holdId)).toBe("done");
+    const server = studioWorkRuntime({ db, clock: { now: clock } } as unknown as StudioServerDeps, rt);
+    expect(typeof server.resumeDelivery).toBe("function");
+    expect(await server.resumeDelivery!(ADDRESS, holdId)).toBe("done");
     const record = { format: "studio-delivery-resume-v1", holdId, previewDigest: studioDigest("another preview"),
       entries: [{ kind: "masters", inputDigest: studioDigest("inputs"), prior: null }] } as const;
     await db.transaction(async (tx) => tx.set(resumePath(holdId), record));
     const log = spyOn(console, "error").mockImplementation(() => {});
     try {
-      expect(await resumeStudioDeliveryWork(rt, ADDRESS, holdId)).toBe("done");
+      expect(await server.resumeDelivery!(ADDRESS, holdId)).toBe("done");
       expect(log).toHaveBeenCalledWith(`studio delivery resume manifest mismatched: ${ADDRESS.productionId}`);
     } finally { log.mockRestore(); }
     expect(await db.get(headPath)).toBeNull();
