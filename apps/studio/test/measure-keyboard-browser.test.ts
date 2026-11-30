@@ -94,7 +94,7 @@ describe("the Tab check of a browser measurement", () => {
   test("a control Tab cannot reach fails, and the page that holds it is read once", async () => {
     const page = await open(`<main data-draws="0"><button id="trap">One</button><button>Two</button><button>Three</button></main>
       <script>document.getElementById("trap").addEventListener("keydown", (event) => { if (event.key === "Tab") event.preventDefault(); });</script>`);
-    expect(await keyboardRead(page)).toEqual({ failures: ["Control 1 not reached by Tab", "Control 2 not reached by Tab"], reads: 1 });
+    expect(await keyboardRead(page)).toEqual({ failures: ["Control 1 not reached by Tab", "Control 2 not reached by Tab", "Tab visited, in order: 0, 0, 0, 0, 0, 0, 0"], reads: 1 });
   }, TIMEOUT_MS);
 
   test("controls the page's own focus handling disables or removes still fail as unreached, on one read", async () => {
@@ -102,7 +102,7 @@ describe("the Tab check of a browser measurement", () => {
       <script>
         document.getElementById("one").addEventListener("focus", () => { document.getElementById("two").disabled = true; document.getElementById("three").remove(); });
       </script>`);
-    expect(await keyboardRead(page)).toEqual({ failures: ["Control 1 not reached by Tab", "Control 2 not reached by Tab"], reads: 1 });
+    expect(await keyboardRead(page)).toEqual({ failures: ["Control 1 not reached by Tab", "Control 2 not reached by Tab", "Tab visited, in order: 0, 3, none, 0, 3, none, 0, 3"], reads: 1 });
   }, TIMEOUT_MS);
 
   test("a control with no visible focus fails on one read", async () => {
@@ -172,7 +172,7 @@ describe("a screen being replaced is not read (finding 6)", () => {
     }, 300);`));
     const measured = await measureStudioPage(page, { keyboard: true });
     expect(measured.reads).toBe(2);
-    expect(measured.failures.filter((failure) => /Tab/.test(failure))).toEqual(["Control 1 not reached by Tab"]);
+    expect(measured.failures.filter((failure) => /Tab/.test(failure))).toEqual(["Control 1 not reached by Tab", "Tab visited, in order: 0, 0, 0, 0, 0, 0"]);
   }, TIMEOUT_MS);
 
   test("a screen that is never ready again is not measured, and says so after a bounded wait", async () => {
