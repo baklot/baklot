@@ -134,7 +134,7 @@ test("Takes and Shot review send back one take per noted shot, once", async () =
  for (const stage of ["takes", "shot-review"] as const) {
   const found = await enumerateStudioCallStarts(w.rt, w.address, stage, "send_back");
   // C-A: each noted shot remains an individual operation.
-  expect(found.items.filter((item) => item.operationClass === "shot-video")).toEqual(expected);
+  expect(found.items.filter((item) => item.operationClass === "shot-video")).toEqual([...expected]);
   noMediaOutsidePrice(found);
  }
 });

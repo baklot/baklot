@@ -68,7 +68,7 @@ describe("Try again through the stage route", () => {
   const retryPath = (stage: string) => `/api/studio/productions/${ADDRESS.productionId}/stages/${stage}/retry`;
 
   /** The Try again the Sources page offers on each shot's card, read through the stage route. */
-  async function offered(): Promise<ReadonlyMap<string, { readonly stageId: string; readonly retryId: string; readonly price: { readonly kind: string; readonly line: string; readonly digest?: string } } | null>> {
+  async function offered(): Promise<ReadonlyMap<string, { readonly stageId: string; readonly retryId: string; readonly price: { readonly kind: string; readonly line: string; readonly digest?: string } } | null | undefined>> {
     const reply = await call("GET", `/api/studio/productions/${ADDRESS.productionId}/stages/sources?tz=UTC`, { who: owner });
     expect(reply.status).toBe(200);
     const view = JSON.parse(reply.body) as StudioStageView;

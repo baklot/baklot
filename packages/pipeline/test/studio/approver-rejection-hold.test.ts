@@ -14,7 +14,7 @@ import { operationClassSettingsPath } from "../../src/hosted/operation-class-set
 import { operationInputDigest } from "../../src/hosted/operation-state.ts";
 import type { ProviderCatalog } from "../../src/hosted/provider-catalog.ts";
 import { hostedProductionPath, type Json, type Production, type StateDatabase } from "../../src/hosted/production-state.ts";
-import { outstandingStudioActions } from "../../src/hosted/studio/controller-core.ts";
+import { asJson, outstandingStudioActions } from "../../src/hosted/studio/controller-core.ts";
 import { studioDigest, studioSubjectKey, type StudioMediaRequest, type StudioMediaTransport, type StudioPerson, type StudioRuntime } from "../../src/hosted/studio/contract.ts";
 import { writeStudioArtifact } from "../../src/hosted/studio/artifact-store.ts";
 import { advanceStudioMediaJob, type StudioMediaRuntime } from "../../src/hosted/studio/media-jobs.ts";
@@ -187,7 +187,7 @@ async function rejectStoryboard(w: World, actor: StudioPerson, legacyNoPrice = f
   const budget = newStudioCallBudget(address, budgetId, 100_000);
   const decisions = await recordStudioDecision(w.db, address, { actor, challengeId: prepared.challengeId, response: {} }, {
     clock: w.clock, live, verifier: { verify: async () => ({ credentialId: `credential-${isOwner ? "owner" : "approver"}` }) },
-    prepareWrites: async () => legacyNoPrice ? [] : [{ path: budget.path, value: { ...budget.value }, create: true }],
+    prepareWrites: async () => legacyNoPrice ? [] : [{ path: budget.path, value: asJson(budget.value), create: true }],
   });
   if (legacyNoPrice) await w.db.transaction(async (tx) => { tx.set(studioCallBudgetPath(address, budgetId), { format: STUDIO_CALL_BUDGET_FORMAT, budgetId, ceilingMicros: null, committedMicros: 0 }); });
   expect(decisions).toHaveLength(1);

@@ -120,7 +120,9 @@ describe("equal-instant budget authority", () => {
       const actionId = await fixture.step();
       expect(actionId).not.toBeNull();
       expect(fixture.held).toEqual([]);
-      expect((await fixture.world.db.get<Action>(hostedActionPath(ACCOUNT, actionId!)))?.spendBudgetId).toBe(expected === "source" ? fixture.sourceBudgetId : fixture.callBudgetId);
+      const expectedBudgetId = expected === "source" ? fixture.sourceBudgetId : fixture.callBudgetId;
+      if (expectedBudgetId === null) throw new Error("fixture has no expected budget");
+      expect((await fixture.world.db.get<Action>(hostedActionPath(ACCOUNT, actionId!)))?.spendBudgetId).toBe(expectedBudgetId);
     }
   });
 
