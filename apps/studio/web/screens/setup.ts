@@ -97,10 +97,8 @@ export function setupScreen(first: StudioSetupView, session: SessionView, use: S
       "li",
       { class: `setup-step glass-pane${isCurrent ? " is-current" : ""}`, "aria-current": isCurrent ? "step" : undefined, "data-provider": step.provider },
       head(index, total, step.name),
-      // GAP (server, review finding 13): a step's cover carries its state but no words for it, so these chips cannot say
-      // their state to a screen reader yet. The server's setup view needs `covers[].text`, the provider's own cell words
-      // for that kind (the matrix cell's `short` for the cover's state); `said` then prints it beside the mark.
-      addsRow(step, (cover) => ({ state: cover.state, said: null })),
+      // Each chip says its state to a screen reader in the server's words for that kind.
+      addsRow(step, (cover) => ({ state: cover.state, said: cover.text })),
       isCurrent ? currentProviderStep(step) : open(index),
     );
   }
@@ -169,7 +167,7 @@ export function setupScreen(first: StudioSetupView, session: SessionView, use: S
       // Marked as the studio now reads each kind, with the server's reason for that reading as the words a reader hears.
       addsRow(step, (cover) => {
         const kind = kinds.get(cover.id);
-        return kind === undefined ? { state: cover.state, said: null } : { state: kind.ready || kind.state === "ready" ? "ready" : kind.state, said: kind.reason };
+        return kind === undefined ? { state: cover.state, said: cover.text } : { state: kind.ready || kind.state === "ready" ? "ready" : kind.state, said: kind.reason };
       }),
       h("p", { class: "key-state" }, done.key.stampStatus === null || done.key.stamp === null ? null : h("span", { class: "stamp", "data-status": done.key.stampStatus }, done.key.stamp)),
       h("p", { class: "meta" }, done.key.line),

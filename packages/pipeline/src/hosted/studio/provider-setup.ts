@@ -16,7 +16,7 @@ export interface StudioSetupView {
  readonly steps: readonly {
   readonly provider: string; readonly name: string; readonly title: string;
   /** Each kind this step adds, with the provider's own cell state for it. */
-  readonly covers: readonly { readonly id: StudioKindId; readonly label: string; readonly reference: string; readonly state: StudioCapabilityState }[];
+  readonly covers: readonly { readonly id: StudioKindId; readonly label: string; readonly reference: string; readonly state: StudioCapabilityState; /** The provider's own cell words for this kind, as the matrix says them. */ readonly text: string }[];
   /** The kinds it adds, as words for a sentence: "speech and music." */
   readonly adds: string;
   readonly signUp: null | { readonly href: string; readonly question: string; readonly text: string; readonly disclosure: string | null; readonly attribution: string | null };
@@ -134,6 +134,13 @@ export async function studioSetupSkip(db: StateDatabase, accountId: string, prov
 }
 
 /** Derive setup from current keys, limits and stored skips. No provider API is called. */
+/** The headline says only what the steps do: it never promises coverage a skip has taken away. */
+export function studioSetupHeadline(steps: number, wanted: number, uncovered: readonly string[]): string {
+ const left = uncovered.length === 0 ? "" : ` ${studioWordList(uncovered.map((label) => studioKindWords(label)))} stay${uncovered.length === 1 ? "s" : ""} uncovered while the providers you skipped are left out.`;
+ if (steps === 0) return wanted > 0 ? "Providers you skipped are needed to cover some kinds." : "No provider keys need to be added for the available kinds.";
+ return `Set up ${steps} provider${steps === 1 ? "" : "s"} to cover ${uncovered.length === 0 ? "the available kinds" : "what they can"}.${left}`;
+}
+
 export async function studioSetupView(db: StateDatabase, accountId: string, options: StudioSetupOptions): Promise<StudioSetupView> {
  const matrix = options.matrix ?? await studioCapabilityMatrix(db, accountId, options);
  const coverage = options.coverage ?? await studioCoverage(db, accountId, { ...options, matrix });
@@ -156,7 +163,7 @@ export async function studioSetupView(db: StateDatabase, accountId: string, opti
   const covers = row.covers.map((id) => {
    const price = options.priceOf(row.provider, id);
    if (price !== null && (!Number.isSafeInteger(price) || price < 0)) throw new Error("invalid reference price");
-   return { id, label: STUDIO_KINDS.find((kind) => kind.id === id)!.label, reference: price === null ? "Reference price unknown" : `Reference price: ${studioMoney(price)}`, state: cells.find((cell) => cell.kind === id)!.state };
+   return { id, label: STUDIO_KINDS.find((kind) => kind.id === id)!.label, reference: price === null ? "Reference price unknown" : `Reference price: ${studioMoney(price)}`, state: cells.find((cell) => cell.kind === id)!.state, text: cells.find((cell) => cell.kind === id)!.short };
   });
   const adds = studioWordList(covers.map((cover) => studioKindWords(cover.label)));
   return {
@@ -177,7 +184,7 @@ export async function studioSetupView(db: StateDatabase, accountId: string, opti
   : coverage.ready > 0 ? "Every kind of work the studio can make has a making cap." : "Each kind of work you add needs a making cap before anything is spent on it.";
  const skippedNames = skipped.map((provider) => PROVIDER_RECORDS[provider]!.name);
  return {
-  title: "Set up providers", headline: chosenRows.length === 0 ? (wanted.length > 0 ? "Providers you skipped are needed to cover some kinds." : "No provider keys need to be added for the available kinds.") : `Set up ${chosenRows.length} provider${chosenRows.length === 1 ? "" : "s"} to cover the available kinds.`, coverage, steps, limits, limitsLine,
+  title: "Set up providers", headline: studioSetupHeadline(chosenRows.length, wanted.length, wanted.filter((id) => !universe.includes(id)).map((id) => STUDIO_KINDS.find((kind) => kind.id === id)!.label)), coverage, steps, limits, limitsLine,
   skipped: skipped.map((provider) => ({ provider, name: PROVIDER_RECORDS[provider]!.name, text: `${PROVIDER_RECORDS[provider]!.name} is skipped.`, resumeText: `Include ${PROVIDER_RECORDS[provider]!.name}` })),
   skippedLine: skippedNames.length === 0 ? null : `Skipped: ${studioWordList(skippedNames)}.`,
   uncovered: wanted.filter((id) => !universe.includes(id)).map((id) => ({ id, label: STUDIO_KINDS.find((kind) => kind.id === id)!.label, reason: "Every provider that could cover this is skipped." })),

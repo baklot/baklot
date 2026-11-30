@@ -6,17 +6,19 @@ import { MemoryStateDatabase } from "../../src/hosted/memory-state.ts";
 import { operationClassSettingsPath } from "../../src/hosted/operation-class-settings.ts";
 import { loadProviderCatalog, type ProviderCatalog } from "../../src/hosted/provider-catalog.ts";
 import { PROVIDER_PROBE_FORMAT, providerProbePath } from "../../src/hosted/studio/probe-record.ts";
-import { studioSetupPath, studioSetupSkip, studioSetupView, studioSmallestCover, type StudioCoverCandidate } from "../../src/hosted/studio/provider-setup.ts";
+import { studioSetupHeadline, studioSetupPath, studioSetupSkip, studioSetupView, studioSmallestCover, type StudioCoverCandidate } from "../../src/hosted/studio/provider-setup.ts";
 import type { StudioReferenceQuotePort } from "../../src/hosted/studio/reference-quote.ts";
 
 const account = "setup";
 const source = { kind: "provider_document" as const, observedAt: "2026-11-16", url: "https://example.org/model" };
-const quotes: StudioReferenceQuotePort = { async quote(entry, operationClass) {
- const common = { provider: entry.provider, model: entry.model, operationClass };
- if (entry.provider === "atlasCloud") return { ...common, basis: "vendor_prices_each_request", maximumMicroUsd: null, source: null };
- if (!("value" in entry.quoteRate)) return { ...common, basis: "none", maximumMicroUsd: null, source: null };
- return { ...common, basis: "catalog_rate", maximumMicroUsd: entry.quoteRate.value.amountMicroUsd, source: { label: source.url, url: source.url, observedAt: source.observedAt } };
-} };
+const quotes: StudioReferenceQuotePort = {
+ async quote(entry, operationClass) {
+  const common = { provider: entry.provider, model: entry.model, operationClass };
+  if (entry.provider === "atlasCloud") return { ...common, basis: "vendor_prices_each_request", maximumMicroUsd: null, source: null };
+  if (!("value" in entry.quoteRate)) return { ...common, basis: "none", maximumMicroUsd: null, source: null };
+  return { ...common, basis: "catalog_rate", maximumMicroUsd: entry.quoteRate.value.amountMicroUsd, source: { label: source.url, url: source.url, observedAt: source.observedAt } };
+ }
+};
 const kinds: StudioKindId[] = ["shots", "stills", "speech"];
 
 test("set cover chooses provider count before known prices and then total price and ids", () => {
@@ -100,6 +102,7 @@ test("each step says what it adds and what skipping it does; the limits and skip
  expect(step.provider).toBe("atlasCloud");
  expect(step.covers.map((cover) => [cover.id, cover.state])).toEqual([["stills", "needs_key"]]);
  expect(step.adds).toBe("sketches and stills.");
+ expect(step.covers[0]?.text).toBe("Needs your key");
  expect(step.skipLine).toBe("If you skip Atlas Cloud, the studio looks for the fewest other providers that add sketches and stills.");
  expect(step.signUp?.question).toBe("No Atlas Cloud account yet?");
  expect(step.saveKey.label).toBe("Atlas Cloud key");
@@ -142,9 +145,11 @@ test("setup never offers a key for sound effects with no quote path", async () =
  };
  const entries = [entry];
  const catalog: ProviderCatalog = { revision: "test", entries, entry: (p, m) => entries.find((e) => e.provider === p && e.model === m), forClass: (cls) => entries.filter((e) => e.operationClasses.includes(cls)) };
- const noQuote = { async quote(item: CatalogEntry, operationClass: typeof entry.operationClasses[number]) {
-  return { provider: item.provider, model: item.model, operationClass, basis: "none" as const, maximumMicroUsd: null, source: null };
- } };
+ const noQuote = {
+  async quote(item: CatalogEntry, operationClass: typeof entry.operationClasses[number]) {
+   return { provider: item.provider, model: item.model, operationClass, basis: "none" as const, maximumMicroUsd: null, source: null };
+  }
+ };
  for (const use of ["commercial", "non_commercial"] as const) {
   const view = await studioSetupView(db, account, { use, now: Date.UTC(2026, 10, 30), holdOf: () => null, standingOf: {}, catalog, quotes: noQuote, priceOf: () => null });
   expect(view.steps).toEqual([]);
@@ -169,4 +174,14 @@ test("setup names the class when a saved provider's cap is too low", async () =>
  expect(view.steps).toEqual([]);
  expect(view.limits?.classes).toEqual([{ operationClass: "still-edit", label: "Changing a still by a note" }]);
  expect(view.limitsLine).toBe("Check the making caps for change a still before spending.");
+});
+
+test("the headline never promises coverage a skip has taken away", () => {
+ expect(studioSetupHeadline(2, 2, [])).toBe("Set up 2 providers to cover the available kinds.");
+ const partial = studioSetupHeadline(1, 3, ["Music", "Speech"]);
+ expect(partial).toBe("Set up 1 provider to cover what they can. music and speech stay uncovered while the providers you skipped are left out.");
+ expect(partial).not.toContain("available kinds");
+ expect(studioSetupHeadline(1, 2, ["Music"])).toContain("music stays uncovered");
+ expect(studioSetupHeadline(0, 1, ["Music"])).toBe("Providers you skipped are needed to cover some kinds.");
+ expect(studioSetupHeadline(0, 0, [])).toBe("No provider keys need to be added for the available kinds.");
 });
