@@ -517,6 +517,11 @@ async function runAudio(stack: LaneStack): Promise<readonly string[]> {
       const view = await stageJson<StudioStageView>(page, `${root}/stages/voice`);
       if (view.call.kind === "decide" && view.call.accept.enabled) { recordingReady = true; break; }
       if (i % 5 === 0) await nudgeStudioWork(work, address, { budgetMs: 60_000 });
+      // The page asks for the review copy of the current recordings when it opens: open it again now and then, as a person reloading would.
+      if (i > 0 && i % 300 === 0) {
+        await page.goto(`${stack.local.origin}/studio/${encodeURIComponent(productionId)}/voice`, { waitUntil: "load" });
+        await page.waitForSelector('main[data-screen="voice"][data-ready="true"]');
+      }
       await Bun.sleep(100);
     }
     requireThat(recordingReady, `Recording never became ready to accept within 420 seconds: ${JSON.stringify((await stageJson<StudioStageView>(page, `${root}/stages/voice`)).call)}`);
