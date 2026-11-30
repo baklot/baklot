@@ -21,11 +21,12 @@ import { StateConflict, hostedAccountKey, hostedActionPath, type Action, type St
 import { validateReviewSource } from "../../../core/src/studio/review-media.ts";
 import { validateScript } from "../../../core/src/studio/documents/script.ts";
 import { readStudioArtifact, writeStudioArtifact } from "../../src/hosted/studio/artifact-store.ts";
-import { openStudioPackageReview, readStudioProductionView } from "../../src/hosted/studio/controller.ts";
+import { openStudioPackageReview, readStudioProductionView, StudioControllerRefused } from "../../src/hosted/studio/controller.ts";
 import { studioPackageCheckPassed } from "../../src/hosted/studio/delivery/package-check.ts";
 import type { Json } from "../../src/hosted/production-state.ts";
 import { studioReviewMediaFor } from "../../src/hosted/studio/review-media.ts";
 import { hostedProductionPath } from "../../src/hosted/production-state.ts";
+import { StudioMediaRefused } from "../../src/hosted/studio/media-store.ts";
 import { StudioReviewWorkFullError } from "../../src/hosted/studio/review-media-index.ts";
 import { STUDIO_RESUME_HOLD_FORMAT, studioResumeHoldPath, type StudioResumeHold } from "../../src/hosted/studio/resume-hold.ts";
 
@@ -235,6 +236,21 @@ test("a full review queue fails the package instead of leaving it running", asyn
   });
 }, 300_000);
 
+test("review source storage refusal fails the package", async () => {
+  await scoped(async () => {
+    const { rt } = await packageWorld();
+    const media = rt.media!, staging = media.store.staging!;
+    const broken = { ...staging, stageSource: async () => { throw new StudioMediaRefused("storage_unavailable"); } };
+    const store = new Proxy(media.store, { get(target, key) {
+      if (key === "staging") return broken;
+      const value = Reflect.get(target, key, target);
+      return typeof value === "function" ? value.bind(target) : value;
+    } });
+    const pack = await packageRun({ ...rt, media: { ...media, store } });
+    expect(pack).toMatchObject({ state: "failed", failure: { code: "store_failed", detail: "the handoff review copy could not be made" } });
+  });
+}, 300_000);
+
 test("another outstanding action leaves a finished package eligible for a later gate", async () => {
   await scoped(async () => {
     const { world, rt } = await packageWorld();
@@ -254,6 +270,67 @@ test("another outstanding action leaves a finished package eligible for a later 
     const [retry] = await advanceStudioDeliveryWork(rt, ADDRESS, { kind: "state", cause: "gate-due" });
     expect(retry).toBeDefined();
     expect(retry).not.toBe(packed.workId);
+  });
+}, 300_000);
+
+test("a raced package gate is reused and run without creating a second action", async () => {
+  await scoped(async () => {
+    const { world, rt } = await packageWorld();
+    let raced = false;
+    const db: StateDatabase = {
+      get: world.db.get.bind(world.db), listActions: world.db.listActions.bind(world.db),
+      transaction: async <T>(body: (tx: StateTransaction) => Promise<T>) => {
+        let created = false;
+        const result = await world.db.transaction((tx) => body({
+          ...tx,
+          create: (path, value) => { if (!raced && path.includes("/actions/")) created = true; tx.create(path, value); },
+        }));
+        if (created) { raced = true; throw new StateConflict("gate created by a racing run"); }
+        return result;
+      },
+    };
+    const pack = await packageRun({ ...rt, db, measure: measuring("pass") });
+    expect(raced).toBe(true);
+    expect(pack).toMatchObject({ state: "finished", outputs: { gate: { result: "pass" } } });
+    if (pack.outputs?.kind !== "package" || !pack.outputs.gate) throw new Error("missing package gate");
+    expect(await world.db.get<Action>(hostedActionPath(ADDRESS.accountId, pack.outputs.gate.actionId))).toMatchObject({ status: "succeeded", paid: false });
+  });
+}, 300_000);
+
+test("a failed package gate fails delivery with gate_unavailable", async () => {
+  await scoped(async () => {
+    const { world, rt } = await packageWorld();
+    const first = await packageRun(rt);
+    expect(first.state).toBe("finished");
+    const gates = (await world.db.listActions(hostedAccountKey(ADDRESS.accountId), ADDRESS.productionId)).filter(isPackageGate);
+    expect(gates).toHaveLength(1);
+    await world.db.transaction(async (tx) => {
+      tx.set(hostedActionPath(ADDRESS.accountId, gates[0]!.id), { ...gates[0]!, status: "failed" });
+    });
+    const [id] = await advanceStudioDeliveryWork(rt, ADDRESS, { kind: "state", cause: "failed-gate" });
+    expect(id).toBeDefined();
+    const failed = await runStudioDeliveryWork(rt, ADDRESS, id!, { runner: "failed-gate" });
+    expect(failed).toMatchObject({ state: "failed", failure: { code: "gate_unavailable" } });
+  });
+}, 300_000);
+
+test("gate admission refusal fails delivery with bounded UTF-8 reasons", async () => {
+  await scoped(async () => {
+    const { world, rt } = await packageWorld();
+    const db: StateDatabase = {
+      get: world.db.get.bind(world.db), listActions: world.db.listActions.bind(world.db),
+      transaction: <T>(body: (tx: StateTransaction) => Promise<T>) => world.db.transaction((tx) => body({
+        ...tx,
+        create: (path, value) => {
+          if (path.includes("/actions/")) throw new StudioControllerRefused("not admitted", ["é".repeat(300)]);
+          tx.create(path, value);
+        },
+      })),
+    };
+    const failed = await packageRun({ ...rt, db });
+    expect(failed).toMatchObject({ state: "failed", failure: { code: "gate_unavailable" } });
+    expect(Buffer.byteLength(failed.failure!.detail, "utf8")).toBeLessThanOrEqual(500);
+    expect(failed.failure!.detail).toBe("é".repeat(250));
   });
 }, 300_000);
 
@@ -354,6 +431,41 @@ test("a package resumes when review media exists but the gate was not enqueued",
   });
 }, 300_000);
 
+test("a lost delivery lease cannot write the review source or launch record", async () => {
+  await scoped(async () => {
+    const { world, rt } = await packageWorld();
+    let now = clock(), expired = false;
+    const writesAfterExpiry: string[] = [];
+    const transaction = world.db.transaction.bind(world.db);
+    world.db.transaction = <T>(body: (tx: StateTransaction) => Promise<T>) => {
+      const pending: string[] = [];
+      return transaction((tx) => body({
+        ...tx,
+        create: (path, value) => { if (expired) pending.push(path); tx.create(path, value); },
+        set: (path, value) => { if (expired) pending.push(path); tx.set(path, value); },
+        delete: (path) => { if (expired) pending.push(path); tx.delete(path); },
+      })).then((value) => { writesAfterExpiry.push(...pending); return value; });
+    };
+    const media = rt.media!, staging = media.store.staging!;
+    if (!staging.stageSource) throw new Error("missing review source staging");
+    const delayed = { ...staging, stageSource: async (...args: Parameters<NonNullable<typeof staging.stageSource>>) => {
+      now += 16 * 60_000;
+      expired = true;
+      return staging.stageSource!(...args);
+    } };
+    const store = new Proxy(media.store, { get(target, key) {
+      if (key === "staging") return delayed;
+      const value = Reflect.get(target, key, target);
+      return typeof value === "function" ? value.bind(target) : value;
+    } });
+    const runtime = { ...rt, clock: () => now, media: { ...media, store } };
+    const [id] = await advanceStudioDeliveryWork(runtime, ADDRESS, { kind: "state", cause: "lease-loss" });
+    await expect(runStudioDeliveryWork(runtime, ADDRESS, id!, { runner: "expired" })).rejects.toBeInstanceOf(StudioDeliveryClaimLost);
+    expect(expired).toBe(true);
+    expect(writesAfterExpiry).toEqual([]);
+  });
+}, 300_000);
+
 test("a Pause and Resume between the review copy and the gate admits no gate under the new epoch", async () => {
   await scoped(async () => {
     const control = await packageWorld();
@@ -395,6 +507,28 @@ test("a Pause and Resume between the review copy and the gate admits no gate und
     const gates = (await world.db.listActions(hostedAccountKey(ADDRESS.accountId), ADDRESS.productionId)).filter(isPackageGate);
     expect(gates).toHaveLength(0);
     expect(await readLatestStudioDeliveryWork(world.db, ADDRESS, "package")).toMatchObject({ workId: id, state: "running", epoch: null });
+  });
+}, 300_000);
+
+test("an expired delivery lease cannot finish its claimed package gate", async () => {
+  await scoped(async () => {
+    const { world, rt } = await packageWorld();
+    let now = clock(), measured = false;
+    const passing = measuring("pass");
+    const measure: StudioMeasurePort = { measure: async (request) => {
+      const result = await passing.measure(request);
+      measured = true;
+      now += 16 * 60_000;
+      return result;
+    } };
+    const runtime = { ...rt, clock: () => now, measure };
+    const [id] = await advanceStudioDeliveryWork(runtime, ADDRESS, { kind: "state", cause: "expiry-during-check" });
+    await expect(runStudioDeliveryWork(runtime, ADDRESS, id!, { runner: "expired" })).rejects.toBeInstanceOf(StudioDeliveryClaimLost);
+    expect(measured).toBe(true);
+    const gates = (await world.db.listActions(hostedAccountKey(ADDRESS.accountId), ADDRESS.productionId)).filter(isPackageGate);
+    expect(gates).toHaveLength(1);
+    expect(gates[0]).toMatchObject({ status: "running", authorizedEpoch: null, workEpoch: null, result: null });
+    expect(await readLatestStudioDeliveryWork(world.db, ADDRESS, "package")).toMatchObject({ workId: id, state: "running" });
   });
 }, 300_000);
 

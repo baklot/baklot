@@ -189,6 +189,17 @@ describe("delivery work", () => {
     expect(await advanceStudioDeliveryWork(rt, address, resume)).toEqual([]);
     expect(calls).toEqual([first!, next!]);
   });
+  test("resume does not evaluate a delivery kind it did not name", async () => {
+    const { rt, db } = await setup();
+    await setHold(db, released);
+    const resume = { kind: "resume", holdId, person, entries: [{ kind: "masters", inputDigest: digest, prior: null }] } as const;
+    const [id] = await advanceWork(rt, address, resume, { expectedEpoch: holdId, starts: {
+      masters: async () => ({ inputDigest: digest }),
+      package: async () => { throw new Error("unreviewed package was evaluated"); },
+    } });
+    expect(id).toBeDefined();
+    expect(await readLatestStudioDeliveryWork(db, address, "masters")).toMatchObject({ workId: id, epoch: holdId });
+  });
   test("expired claim cannot publish or settle", async () => {
     const { rt, db, advance } = await setup();
     const [id] = await advanceStudioDeliveryWork(rt, address, act);

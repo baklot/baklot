@@ -135,10 +135,14 @@ export async function advanceStudioDeliveryWork(rt: StudioRuntime, address: Stud
   const production = await rt.db.get<Production>(hostedProductionPath(address.accountId, address.productionId));
   if (!production || isImportedState(production.state) || !isStudioState(production.state)) return [];
   const epoch = (await assertStudioWorkActive(rt.db, address, options.expectedEpoch)).epoch;
-  const candidates = await Promise.all([(options.starts?.masters ?? studioMastersStart)(rt, address), (options.starts?.package ?? studioPackageStart)(rt, address)]);
+  const kinds = ["masters", "package"] as const;
+  const candidates = await Promise.all(kinds.map((kind) => {
+    if (act.kind === "resume" && !act.entries.some((entry) => entry.kind === kind)) return null;
+    if (act.kind === "again" && act.stageId !== (kind === "masters" ? "master-spec" : "package")) return null;
+    return (options.starts?.[kind] ?? (kind === "masters" ? studioMastersStart : studioPackageStart))(rt, address);
+  }));
   const queued: string[] = [];
-  for (const [index, kind] of (["masters", "package"] as const).entries()) {
-    if (act.kind === "again" && act.stageId !== (kind === "masters" ? "master-spec" : "package")) continue;
+  for (const [index, kind] of kinds.entries()) {
     const candidate = candidates[index];
     if (!candidate || (act.kind === "resume" && !act.entries.some((entry) => entry.kind === kind && entry.inputDigest === candidate.inputDigest))) continue;
     const now = (rt.clock ?? Date.now)();

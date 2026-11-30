@@ -13,7 +13,7 @@ import { validateBrief } from "../../../../../core/src/studio/documents/brief.ts
 import { serializeOtio } from "../../../../../assembly/src/otio/convert.ts";
 import { verifyTimelineArchive } from "../../../../../assembly/src/otio/archive.ts";
 import { createProgramTimelineArchive } from "../../../../../assembly/src/program/archive.ts";
-import { hostedActionPath, hostedProductionPath, ProductionRepository, StateConflict, type Action, type Json, type Production } from "../../production-state.ts";
+import { hostedActionPath, hostedProductionPath, ProductionRepository, StateConflict, type Action, type Json, type Production, type StateTransaction } from "../../production-state.ts";
 import { readStudioArtifact, writeStudioArtifact } from "../artifact-store.ts";
 import { loadHistory } from "../../state-history.ts";
 import { DELIVER_UNIT, studioArtifactPointerPath, studioDigest, studioProductionScope, type StudioArtifactSnapshot, type StudioBindingState, type StudioRuntime } from "../contract.ts";
@@ -30,6 +30,8 @@ import { STUDIO_GATE_RELEASE } from "../release-data.ts";
 import { requestStudioReviewMedia, studioReviewMediaFor } from "../review-media.ts";
 import { StudioReviewWorkFullError } from "../review-media-index.ts";
 import { StudioWorkStopped } from "../resume-hold.ts";
+import { StudioMediaRefused } from "../media-store.ts";
+import type { StudioMediaOwner, StudioMediaWriteGuard, StudioReviewSourceSlot } from "../media-ports.ts";
 import { readStageBinding, readStageCalls, readStageNotes, readStageNoteSends, noteStates, stageCallState } from "../stage-calls.ts";
 import { loadStudioStageRegistry } from "../stage-registry.ts";
 import { finishingLock } from "../editorial/finishing-candidates.ts";
@@ -209,6 +211,7 @@ export async function runStudioPackageWork(rt: StudioRuntime, address: StudioAdd
       content = await store.put(new TextEncoder().encode(text), "application/json");
     } catch (error) {
       if (error instanceof StudioDeliveryClaimLost || error instanceof StudioDeliverySuperseded || error instanceof StudioWorkStopped) throw error;
+      await guard(rt.db);
       throw new StudioDeliveryFailure("store_failed", "the handoff file could not be stored");
     }
     const outputs: Record<string, unknown> = {};
@@ -241,15 +244,34 @@ export async function runStudioPackageWork(rt: StudioRuntime, address: StudioAdd
     const { stage } = await import("../stages/package.ts");
     const reviewSource = await stage.reviewSource?.(rt, address, revision!.revision, "package");
     if (!reviewSource) throw new StudioDeliveryFailure("store_failed", "the package review source is unavailable");
+    const fenced = studioDeliveryFencedDatabase(rt.db, lease);
+    const staging = rt.media.store.staging;
+    const reviewGuard = (inner: StudioMediaWriteGuard): StudioMediaWriteGuard => async (tx: StateTransaction) => {
+      await guard(tx);
+      await inner(tx);
+    };
+    const fencedStaging = staging === undefined ? undefined : new Proxy(staging, { get(target, key) {
+      if (key === "stageSource" && target.stageSource) return (sourceOwner: StudioMediaOwner, bytes: Uint8Array, mediaType: string, inner: StudioMediaWriteGuard, token: string) =>
+        target.stageSource!(sourceOwner, bytes, mediaType, reviewGuard(inner), token);
+      if (key === "commitSource" && target.commitSource) return (sourceOwner: StudioMediaOwner, slot: StudioReviewSourceSlot, inner: StudioMediaWriteGuard) =>
+        target.commitSource!(sourceOwner, slot, reviewGuard(inner));
+      const value = Reflect.get(target, key, target);
+      return typeof value === "function" ? value.bind(target) : value;
+    } });
+    const reviewStore = new Proxy(rt.media.store, { get(target, key) {
+      if (key === "staging") return fencedStaging;
+      const value = Reflect.get(target, key, target);
+      return typeof value === "function" ? value.bind(target) : value;
+    } });
     try {
-      const review = await requestStudioReviewMedia({ ...rt, media: rt.media }, address, reviewSource, null, async (tx) => guard(tx), lease.epoch);
+      const review = await requestStudioReviewMedia({ ...rt, db: fenced, media: { ...rt.media, store: reviewStore } }, address, reviewSource, null, async (tx) => guard(tx), lease.epoch);
       if (review.state.state === "failed" && !review.started) throw new StudioDeliveryFailure("store_failed", "the handoff review copy could not be made");
     } catch (error) {
-      if (error instanceof StudioReviewWorkFullError) throw new StudioDeliveryFailure("store_failed", "the handoff review copy could not be made");
+      await guard(rt.db);
+      if (error instanceof StudioReviewWorkFullError || error instanceof StudioMediaRefused) throw new StudioDeliveryFailure("store_failed", "the handoff review copy could not be made");
       throw error;
     }
     const options = { release: rt.release ?? STUDIO_GATE_RELEASE, ...(rt.clock ? { clock: rt.clock } : {}), maxClockSkewMs: rt.maxClockSkewMs, expectedEpoch: lease.epoch };
-    const fenced = studioDeliveryFencedDatabase(rt.db, lease);
     const gateId = packageGateActionId(rt, address, (await readStudioProductionView(fenced, address, options.release)).state);
     let action = gateId === null ? null : await fenced.get<Action>(hostedActionPath(address.accountId, gateId));
     if (action === null) {
@@ -276,9 +298,14 @@ export async function runStudioPackageWork(rt: StudioRuntime, address: StudioAdd
       const repository = new ProductionRepository(fenced, address.accountId, { maxClockSkewMs: rt.maxClockSkewMs, ...(rt.clock ? { clock: rt.clock } : {}) });
       const claim = await repository.claim(address.productionId, action.id, production.revision, "studio-delivery", randomUUID(), rt.leaseMs, lease.epoch);
       if (claim) {
-        const done = await runStudioGate(fenced, address, claim, production.revision, { isProven: rt.isProven, catalog: rt.catalog, measure: rt.measure, editJudge: rt.editJudge, release: options.release, clock: rt.clock, leaseMs: rt.leaseMs, maxClockSkewMs: rt.maxClockSkewMs, expectedEpoch: lease.epoch });
-        const result = done.evidence.result;
-        gate = { actionId: done.action.id, result: result === "pass" ? "pass" : result === "fail" ? "fail" : "held" };
+        try {
+          const done = await runStudioGate(fenced, address, claim, production.revision, { isProven: rt.isProven, catalog: rt.catalog, measure: rt.measure, editJudge: rt.editJudge, release: options.release, clock: rt.clock, leaseMs: rt.leaseMs, maxClockSkewMs: rt.maxClockSkewMs, expectedEpoch: lease.epoch });
+          const result = done.evidence.result;
+          gate = { actionId: done.action.id, result: result === "pass" ? "pass" : result === "fail" ? "fail" : "held" };
+        } catch (error) {
+          await lease.assertHeld();
+          throw error;
+        }
       }
     }
     return { kind: "package", produceLock: lockRevision === null ? null : { revision: lockRevision }, manifest: { revision: revision!.revision, digest: revision!.digest }, handoff: { digest: archive.digest, bytes: archive.bytes, contentDigest: content.digest, contentBytes: content.bytes, name, tracks: timeline.tracks.children.length, clips: (picture ? items.length : 0) + 1, media: verified.mediaCount }, gate };

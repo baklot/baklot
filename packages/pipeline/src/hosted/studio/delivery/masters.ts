@@ -94,7 +94,7 @@ export async function runStudioMastersWork(rt: StudioRuntime, address: StudioAdd
   if (!programFrames) throw new StudioDeliveryFailure("program_missing", "the locked cut has no picture timing");
   const outputs: MastersOutputs["masters"] = [];
   const allRefs = [inputs.captions, inputs.script, ...inputs.specs.flatMap(({ artifact, program }) => [artifact, program]), ...["edit-decision", "deliverables", "timeline"].flatMap((id) => { const item = inputs.state.artifacts.get(id); return item ? [item] : []; })].map(ref);
-  const guard = async (tx: StateTransaction) => {
+  const guard = async (tx: Pick<StateTransaction, "get">) => {
     await lease.assertHeld(tx);
     for (const item of allRefs) {
       const pointer = await tx.get<{ revision: number; digest: string }>(studioArtifactPointerPath(address.accountId, address.productionId, item.artifactId));
@@ -145,6 +145,7 @@ export async function runStudioMastersWork(rt: StudioRuntime, address: StudioAdd
         files.push({ kind, digest: file.digest, bytes: file.bytes, mediaType, name: studioSidecarFilename(brief.value.title, id, kind) });
       } catch (error) {
         if (error instanceof StudioDeliveryClaimLost || error instanceof StudioDeliverySuperseded || error instanceof StudioWorkStopped) throw error;
+        await guard(rt.db);
         throw new StudioDeliveryFailure("store_failed", `the ${kind} file could not be stored`, id);
       }
     };
