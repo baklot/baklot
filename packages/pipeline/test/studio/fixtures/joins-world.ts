@@ -128,9 +128,10 @@ async function acceptMeasuredJoins(w: World): Promise<void> {
   const address = addressOf(w);
   await w.db.transaction(async (tx) => {
     const account = `studioAccounts/${address.accountId}`;
-    if (await tx.get(account) === null) tx.create(account, { format: "studio-account-v1", email: "owner@example.test" });
     const title = studioTitlePath(address.accountId, address.productionId);
-    if (await tx.get(title) === null) tx.create(title, { format: STUDIO_TITLE_FORMAT, title: "Joins" });
+    const [hasAccount, hasTitle] = [await tx.get(account) !== null, await tx.get(title) !== null];
+    if (!hasAccount) tx.create(account, { format: "studio-account-v1", email: "owner@example.test" });
+    if (!hasTitle) tx.create(title, { format: STUDIO_TITLE_FORMAT, title: "Joins" });
   });
   const person = { kind: "person" as const, accountId: address.accountId };
   const options = { reads: { release: w.release, agentGrants: [] }, hasPasskey: true, timeZone: "UTC" };

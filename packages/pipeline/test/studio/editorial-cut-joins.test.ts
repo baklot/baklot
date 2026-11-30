@@ -7,6 +7,7 @@ import { STUDIO_STARTER } from "../../src/hosted/studio/starter.ts";
 import { loadStudioStageRegistry } from "../../src/hosted/studio/stage-registry.ts";
 import { editorialFixture } from "./fixtures/editorial-engine.ts";
 import { releaseForTests } from "./fixtures/change-harness.ts";
+import type { Json } from "../../src/hosted/production-state.ts";
 
 const address = { accountId: "account", productionId: "production" };
 const runtime = { db: {} } as never;
@@ -161,15 +162,15 @@ describe("accepted editorial joins", () => {
     const before = { ...w.state, shotContracts: new Map(), policy, release: releaseForTests(), qualified: new Map([["accepted", new Map()]]) } as unknown as StudioBindingState;
     const digest = studioArtifactInputDigest(before, "timeline");
     if (!digest.ok) throw new Error(digest.reasons.join("; "));
-    const timelineSnapshot = { artifactId: "timeline", type: "timeline", revision: 1, digest: studioDigest(timeline), content: timeline, inputDigest: digest.digest };
-    const state = { ...before, artifacts: new Map([...w.state.artifacts, ["timeline", timelineSnapshot]]) } as unknown as StudioBindingState;
+    const timelineSnapshot = { artifactId: "timeline", type: "timeline" as const, revision: 1, digest: studioDigest(timeline), content: timeline as unknown as Json, inputDigest: digest.digest };
+    const state = { ...before, artifacts: new Map<string, typeof w.intent | typeof timelineSnapshot>([...w.state.artifacts, ["timeline", timelineSnapshot]]) } as unknown as StudioBindingState;
     const first = studioGateBinding(state, CUT_UNIT, "cut_lock");
     if (!first.ok) throw new Error(first.reasons.join("; "));
     const decision = studioDecisionBinding(state, "cut", { kind: "production" });
     if (!decision.ok) throw new Error(decision.reasons.join("; "));
     expect(studioArtifactCurrency(state, "timeline").current).toBe(true);
     const later = world({ ...fade, frames: 8 }, 2);
-    const after = { ...state, artifacts: new Map([...w.state.artifacts, ["timeline", timelineSnapshot], [later.intent.artifactId, later.intent]]) } as unknown as StudioBindingState;
+    const after = { ...state, artifacts: new Map<string, typeof w.intent | typeof timelineSnapshot>([...w.state.artifacts, ["timeline", timelineSnapshot], [later.intent.artifactId, later.intent]]) } as unknown as StudioBindingState;
     const second = studioGateBinding(after, CUT_UNIT, "cut_lock");
     if (!second.ok) throw new Error(second.reasons.join("; "));
     const updatedDecision = studioDecisionBinding(after, "cut", { kind: "production" });

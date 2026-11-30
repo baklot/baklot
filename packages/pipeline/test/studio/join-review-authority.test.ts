@@ -106,7 +106,7 @@ test("unarmed passage holds the cut until a current Transitions call", async () 
   if (document === null || document.content === null) throw new Error("missing fixture passage");
   await writeStudioArtifact(world.db, {
     ...ADDRESS, artifactId: "passage/P1", type: "passage", baseRevision: document.revision.revision,
-    content: document.content, author: { kind: "person", accountId: ADDRESS.accountId }, origin: "authored", summary: "A new passage revision"
+    content: document.content, author: { kind: "person", accountId: ADDRESS.accountId }, origin: "human_edit", summary: "A new passage revision"
   }, { clock: world.rt.clock! });
   view = await readStudioProductionView(world.db, ADDRESS, world.release);
   passage = view.evaluation!.graph.stations.flatMap((station) => station.units).find((unit) => unit.id === "passage/P1")!;

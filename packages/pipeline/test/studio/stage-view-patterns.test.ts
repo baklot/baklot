@@ -10,7 +10,7 @@ import { ADDRESS, CLOCK_MS, OWNER, runtimeOver, startedProduction } from "./fixt
 
 test("stage view matches every registered artifact, document and unit pattern in both media", () => {
   const registry = loadStudioStageRegistry();
-  const patterns = new Set(STUDIO_DEPENDENCY_GRAPH.evidence.map((node) => node.unit));
+  const patterns = new Set<string>(STUDIO_DEPENDENCY_GRAPH.evidence.map((node) => node.unit));
   for (const medium of ["picture", "audio"] as const) {
     for (const stage of registry.inPhaseOrder) {
       const effective = effectiveStageDefinition(registry, stage.id, { medium, form: null, story: null });
@@ -71,7 +71,7 @@ test("an accepted First cut with stale inputs is out of date", async () => {
   const production = await source.productionView();
   const shot = [...production.state.artifacts.values()].find((artifact) => artifact.type === "shot-contract");
   if (!shot) throw new Error("starter has no shot");
-  const timeline = { ...shot, artifactId: "timeline", type: "timeline", inputDigest: `sha256:${"0".repeat(64)}` };
+  const timeline = { ...shot, artifactId: "timeline", type: "timeline" as const, inputDigest: `sha256:${"0".repeat(64)}` };
   const artifacts = new Map(production.state.artifacts);
   artifacts.set("timeline", timeline);
   const changed = { ...production, state: { ...production.state, artifacts } };
