@@ -19,6 +19,8 @@ import { passkeyRoutes } from "./routes/passkeys.ts";
 import { keysRoutes } from "./routes/keys.ts";
 import { limitsRoutes, studioLimitsViewRoute } from "./routes/limits.ts";
 import { providerRoutes } from "./routes/providers.ts";
+import { priceRoutes } from "./routes/prices.ts";
+import { setupRoutes } from "./routes/setup.ts";
 import { operatorTariffRoutes } from "./operator-tariffs.ts";
 import { studioRoutes } from "./routes/studio.ts";
 import { stageRoutes } from "./routes/stages.ts";
@@ -176,6 +178,8 @@ export function createStudioRequestListener(deps: StudioServerDeps, extraModules
     operatorProofRoutes(deps.proof),
     studioWorkRoutes(studioWorkMountOf(served, runtime)),
     providerRoutes(served),
+    setupRoutes(served),
+    priceRoutes(served),
     [studioLimitsViewRoute],
     operatorTariffRoutes(served),
     agentWorkRoutes(runtime),

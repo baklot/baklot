@@ -2,6 +2,9 @@ import { STUDIO_KEY_PROVIDERS } from "../../../../packages/core/src/provider-end
 import { PROVIDER_RECORDS } from "../../../../packages/core/src/provider-records.ts";
 import { studioSetupSkip, studioSetupView, type StudioReferencePrice } from "../../../../packages/pipeline/src/hosted/studio/provider-setup.ts";
 import { studioUseFromQuery, type StudioUse } from "../../../../packages/pipeline/src/hosted/studio/provider-use.ts";
+import { loadProviderCatalog } from "../../../../packages/pipeline/src/hosted/provider-catalog.ts";
+import { studioKindReferencePrices } from "../../../../packages/pipeline/src/hosted/studio/price-index.ts";
+import { studioReferenceQuotes } from "../reference-quotes.ts";
 import type { StudioServerDeps } from "../deps.ts";
 import { HttpError, type StudioContext, type StudioRouteModule } from "../http.ts";
 import { PROVIDER_STANDING, studioRouteHoldOf } from "../route-holds.ts";
@@ -22,9 +25,9 @@ function useOf(ctx: StudioContext): StudioUse {
 
 /** Account setup reads and writes are owner-only. The application mounts this route module. */
 export function setupRoutes(deps: StudioServerDeps, options: { readonly priceOf?: StudioReferencePrice } = {}): StudioRouteModule {
- const view = (accountId: string, use: StudioUse) => studioSetupView(deps.db, accountId, {
+ const view = async (accountId: string, use: StudioUse) => studioSetupView(deps.db, accountId, {
   use, now: deps.clock.now(), holdOf: studioRouteHoldOf, standingOf: PROVIDER_STANDING,
-  priceOf: options.priceOf ?? (() => null), ...(deps.providerAffiliates === undefined ? {} : { affiliates: deps.providerAffiliates }),
+  priceOf: options.priceOf ?? await studioKindReferencePrices(loadProviderCatalog(), studioReferenceQuotes(deps, accountId)), ...(deps.providerAffiliates === undefined ? {} : { affiliates: deps.providerAffiliates }),
  });
  return [
   {
