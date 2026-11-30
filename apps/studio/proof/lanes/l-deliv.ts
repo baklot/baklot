@@ -518,12 +518,13 @@ export async function run(stack: LaneStack): Promise<readonly string[]> {
     const copyCreates = db.writesSince(crashMark).filter((write) => write.kind === "create"
       && /\/reviewMedia\/rm_[a-f0-9]+$/.test(write.path) && write.value !== null && typeof write.value === "object"
       && "stageId" in write.value && write.value.stageId === "package" && "version" in write.value && write.value.version === manifest.revision.revision);
-    const gatesAfter = (await db.listActions(hostedAccountKey(ACCOUNT), ADDRESS.productionId)).filter((action) =>
-      !priorGateIds.has(action.id) && action.payload !== null && typeof action.payload === "object" && !Array.isArray(action.payload) && action.payload.gate === "package");
-    requireThat(copyCreates.length === 1 && gatesAfter.length === 1 && gatesAfter[0]?.id === gateId
-      && (await studioReviewMediaFor(db, ADDRESS, "package", manifest.revision.revision))?.record.id === copy.record.id
-      && (await readStudioArtifact(db, { ...ADDRESS, artifactId: "delivery-manifest" }))?.revision.revision === manifest.revision.revision,
-      "the reclaimed package created another manifest, review copy or gate");
+    // A finished gate action leaves the outstanding list, so the creation log is the record of how many gates were made.
+    const gateCreates = db.writesSince(crashMark).filter((write) => write.kind === "create" && write.value !== null && typeof write.value === "object" && !Array.isArray(write.value)
+      && "payload" in write.value && write.value.payload !== null && typeof write.value.payload === "object" && !Array.isArray(write.value.payload) && write.value.payload.gate === "package");
+    requireThat(copyCreates.length === 1, `the reclaimed package created ${copyCreates.length} review copy records for manifest revision ${manifest.revision.revision}: ${JSON.stringify(copyCreates.map((write) => write.path))}`);
+    requireThat(gateCreates.length === 1 && (await db.get<Action>(hostedActionPath(ACCOUNT, gateId)))?.status === "succeeded", `the reclaimed package created another gate or left the gate unfinished: ${JSON.stringify(gateCreates.map((write) => write.path))}`);
+    requireThat((await studioReviewMediaFor(db, ADDRESS, "package", manifest.revision.revision))?.record.id === copy.record.id, "the reclaimed package changed the review copy record");
+    requireThat((await readStudioArtifact(db, { ...ADDRESS, artifactId: "delivery-manifest" }))?.revision.revision === manifest.revision.revision, "the reclaimed package wrote another manifest revision");
     lines.push(`make again on the handoff: HTTP 200 (same work ${shortId(stuck.workId)}); finished reusing review copy ${shortId(copy.record.id)} and gate ${shortId(gateId)}; manifest revision ${manifest.revision.revision} unchanged`);
     const recoveredSnapshot = JSON.stringify(await db.get<DeliveryWork>(`${hostedProductionPath(ACCOUNT, ADDRESS.productionId)}/deliveryWork/head/records/${stuck.workId}`));
     const gateSnapshot = JSON.stringify(await db.get<Action>(hostedActionPath(ACCOUNT, gateId)));

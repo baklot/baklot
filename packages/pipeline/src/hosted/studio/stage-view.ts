@@ -754,11 +754,13 @@ async function projectOnce(rt: StudioRuntime, address: StudioAddress, person: St
     const readinessBinding = binding.artifacts.length === 0 && binding.evidence.length > 0
       ? await stageBindingFrom(db, address, source, definition, relocationScope, false) : binding;
     let baseStatus = studioStageStatusOf(definition, notApplicable, engine, current, readinessBinding, version, production, person, options.reads.agentGrants, options.timeZone, [], [], scope.medium);
-    if (module.status !== undefined && notApplicable === null && (definition.id === "release" || !["failed", "held", "stale", "running", "waiting_provider", "waiting_agent", "cancelled"].includes(engine?.status ?? ""))) {
+    if (module.status !== undefined && notApplicable === null && (definition.id === "release" || definition.id === "package" || !["failed", "held", "stale", "running", "waiting_provider", "waiting_agent", "cancelled"].includes(engine?.status ?? ""))) {
       const moduleStatus = await module.status({ db, address, definition, production, timeZone: options.timeZone, now: (rt.clock ?? Date.now)() });
+      // Release and Handoff report their own work: a released production reads Accepted whatever the package engine says, and Handoff work that is queued, stale or failed reads as that work, not as an old binding.
       const released = definition.id === "release" && moduleStatus !== null;
+      const own = released || (definition.id === "package" && moduleStatus !== null);
       const accepted = released && moduleStatus?.stamp === "passed" && current !== null && ("call" in current ? current.call === "accept" : current.outcome === "accepted");
-      baseStatus = studioStageStatusOf(definition, notApplicable, released ? null : engine, current, readinessBinding, version, production, person, options.reads.agentGrants, options.timeZone, [], [], scope.medium, accepted ? null : moduleStatus);
+      baseStatus = studioStageStatusOf(definition, notApplicable, own ? null : engine, current, readinessBinding, version, production, person, options.reads.agentGrants, options.timeZone, [], [], scope.medium, accepted ? null : moduleStatus);
     }
     const status = studioSoundScreeningStatus(baseStatus, scope.medium, definition.id, version);
     let deliveryWork: StageProjection["deliveryWork"] = null;
