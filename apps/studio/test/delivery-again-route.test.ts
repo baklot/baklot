@@ -1,11 +1,13 @@
 import { expect, test } from "bun:test";
 import { withArtifactScope } from "../../../packages/core/src/gcs-store.ts";
 import { deliveryWorkId, type DeliveryWorkHead } from "../../../packages/core/src/studio/delivery-work.ts";
+import { MemoryStateDatabase } from "../../../packages/pipeline/src/hosted/memory-state.ts";
 import { hostedProductionPath } from "../../../packages/pipeline/src/hosted/production-state.ts";
 import { readStudioArtifact } from "../../../packages/pipeline/src/hosted/studio/artifact-store.ts";
-import { CUT_UNIT, studioDigest } from "../../../packages/pipeline/src/hosted/studio/contract.ts";
+import { CUT_UNIT, studioDigest, type StudioRuntime } from "../../../packages/pipeline/src/hosted/studio/contract.ts";
 import { studioMastersStart } from "../../../packages/pipeline/src/hosted/studio/delivery/masters.ts";
-import { advanceStudioDeliveryWork, readLatestStudioDeliveryWork, runStudioDeliveryWork, StudioDeliveryFailure } from "../../../packages/pipeline/src/hosted/studio/delivery/work.ts";
+import { advanceStudioDeliveryWork, readLatestStudioDeliveryWork, readStudioDeliveryWorkView, runStudioDeliveryWork, StudioDeliveryFailure } from "../../../packages/pipeline/src/hosted/studio/delivery/work.ts";
+import { STUDIO_ADMISSION, STUDIO_STATE_FORMAT } from "../../../packages/pipeline/src/hosted/studio/kind.ts";
 import { advanceFinalLock } from "../../../packages/pipeline/src/hosted/studio/editorial/finishing-advance.ts";
 import { writeImportedProduction, type ImportedProductionInput } from "../../../packages/pipeline/src/hosted/studio/imported.ts";
 import { studioInviteeIndexPath } from "../../../packages/pipeline/src/hosted/studio/invitations.ts";
@@ -321,3 +323,51 @@ test("a newer failed record between the retry view and queue refuses view_change
     await media.store.dispose?.();
   }
 }, 75_000);
+
+async function retryableWorkFixture() {
+  const db = new MemoryStateDatabase();
+  const address = { accountId: "retry-account", productionId: "retry-production" };
+  const now = Date.UTC(2026, 0, 1);
+  const inputDigest = `sha256:${"1".repeat(64)}`;
+  await db.transaction(async (tx) => tx.create(hostedProductionPath(address.accountId, address.productionId), {
+    id: address.productionId, revision: 1, status: "active", updatedAtMs: 0,
+    state: { hostedAdmission: STUDIO_ADMISSION, stateFormat: STUDIO_STATE_FORMAT, policyVersion: 1, engine: null },
+  }));
+  const rt = { db, clock: () => now, delivery: { jobs: { start: async () => true }, signer: null, tool: null } } as unknown as StudioRuntime;
+  const starts = { masters: async () => ({ inputDigest }), package: async () => null };
+  const [id] = await advanceStudioDeliveryWork(rt, address, { kind: "state", cause: "fixture" }, { starts });
+  if (!id) throw new Error("fixture did not queue masters");
+  const record = await readLatestStudioDeliveryWork(db, address, "masters");
+  if (!record) throw new Error("fixture has no work record");
+  return { db, address, now, inputDigest, rt, starts, id, record, path: `${hostedProductionPath(address.accountId, address.productionId)}/deliveryWork/head/records/${id}` };
+}
+
+test("older-epoch running work offers Make again and queues under the current epoch", async () => {
+  const f = await retryableWorkFixture();
+  const holdId = "03f16684-cb07-4897-82d8-0dbba29f369c";
+  const owner = { kind: "person" as const, accountId: f.address.accountId };
+  const at = new Date(f.now).toISOString();
+  await f.db.transaction(async (tx) => {
+    tx.set(f.path, { ...f.record, state: "running", runner: "old", lease: { owner: "studio-delivery", claimId: "old", until: new Date(f.now + 60_000).toISOString() } });
+    tx.set(studioResumeHoldPath(f.address), { format: STUDIO_RESUME_HOLD_FORMAT, holdId, archivedAt: at, archivedBy: owner, source: { kind: "pause_act", id: "pause" }, state: "released", release: { previewDigest: f.inputDigest, at, by: owner }, wake: "done" });
+  });
+  expect(await readStudioDeliveryWorkView(f.db, f.address, "masters", { now: f.now, timeZone: "UTC" })).toMatchObject({ state: "stale", again: true, workId: f.id });
+  const [next] = await advanceStudioDeliveryWork(f.rt, f.address, { kind: "again", stageId: "master-spec", person: owner }, { starts: f.starts, expectedEpoch: holdId, expectedWorkId: f.id });
+  expect(next).not.toBe(f.id);
+  expect((await f.db.get<{ state: string }>(f.path))?.state).toBe("superseded");
+  expect(await readLatestStudioDeliveryWork(f.db, f.address, "masters")).toMatchObject({ workId: next, state: "queued", epoch: holdId, attempt: 2 });
+});
+
+test("superseded work retries only on its current candidate digest", async () => {
+  const f = await retryableWorkFixture();
+  const owner = { kind: "person" as const, accountId: f.address.accountId };
+  await f.db.transaction(async (tx) => tx.set(f.path, { ...f.record, state: "superseded" }));
+  expect(await readStudioDeliveryWorkView(f.db, f.address, "masters", { now: f.now, timeZone: "UTC" })).toMatchObject({ state: "stale", again: true, workId: f.id });
+  const mismatch = { masters: async () => ({ inputDigest: `sha256:${"2".repeat(64)}` }), package: async () => null };
+  const act = { kind: "again", stageId: "master-spec", person: owner } as const;
+  await expect(advanceStudioDeliveryWork(f.rt, f.address, act, { starts: mismatch, expectedWorkId: f.id })).rejects.toThrow("view_changed");
+  expect((await readLatestStudioDeliveryWork(f.db, f.address, "masters"))?.workId).toBe(f.id);
+  const [next] = await advanceStudioDeliveryWork(f.rt, f.address, act, { starts: f.starts, expectedWorkId: f.id });
+  expect(next).not.toBe(f.id);
+  expect(await readLatestStudioDeliveryWork(f.db, f.address, "masters")).toMatchObject({ workId: next, state: "queued", attempt: 2 });
+});
