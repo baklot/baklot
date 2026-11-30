@@ -75,6 +75,13 @@ describe("route holds", () => {
       expect(refused).toBeInstanceOf(StudioAdmissionHeld);
       expect((refused as StudioAdmissionHeld).reason).toBe("route_unavailable");
       expect((refused as StudioAdmissionHeld).detail).toBe("This provider route is deferred by the owner. Nothing was sent or reserved.");
+      expect(refused).toMatchObject({ routeHoldKind: "deferred" });
+      const unverified = await runtime.transport.prepare({ provider: "kie", model: "m", operationClass: "shot-video" } as never, undefined).catch((error: unknown) => error);
+      expect(unverified).toBeInstanceOf(StudioAdmissionHeld);
+      expect(unverified).toMatchObject({
+        reason: "route_unavailable", routeHoldKind: "result_route_unverified",
+        detail: "The provider's result route is not yet verified. Nothing was sent or reserved.",
+      });
     } finally {
       fetchPolicies.routes.splice(fetchPolicies.routes.indexOf(row), 1);
     }
