@@ -534,7 +534,7 @@ describe("the player on real stage pages", () => {
     });
     await page.keyboard.press("ArrowUp");
     expect(await stops()).toEqual([["moment", true, 0], ["shot", false, -1], ["track", false, -1], ["none", false, -1]]);
-    // Collapsing the editor keeps the draft whole, the pin choice with its words; only Cancel drops it.
+    // Collapsing the editor keeps the note text, and not the pin choice: reopened, it chooses from the timeline state as it always has (This moment). Cancel drops the text.
     const field = '.made-player [data-note-field]';
     const checkedPin = (): Promise<string | null> => page.evaluate(() => document.querySelector<HTMLInputElement>('.made-player input[name="pin"]:checked')?.value ?? null);
     await page.fill(field, NOTE);
@@ -542,7 +542,7 @@ describe("the player on real stage pages", () => {
     await page.click('.made-player [data-player="note"]');
     await page.waitForSelector(".made-player form.player-note-form", { state: "hidden" });
     await page.click('.made-player [data-player="note"]');
-    expect({ pin: await checkedPin(), words: await page.inputValue(field) }).toEqual({ pin: "none", words: NOTE });
+    expect({ pin: await checkedPin(), words: await page.inputValue(field) }).toEqual({ pin: "moment", words: NOTE });
     await page.click('.made-player [data-player="cancel-note"]');
     await page.click('.made-player [data-player="note"]');
     expect({ pin: await checkedPin(), words: await page.inputValue(field) }).toEqual({ pin: "moment", words: "" });
