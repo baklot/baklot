@@ -167,15 +167,29 @@ export async function runStudioPackageWork(rt: StudioRuntime, address: StudioAdd
   let dir: string | null = null;
   try {
     if (published && current) {
-      const [archive, content] = await Promise.all([
-        store.get(published.handoff.digest as ArtifactDigest), store.get(published.handoff.contentDigest as ArtifactDigest),
-      ]);
+      let saved: [StoredArtifact | null, StoredArtifact | null];
+      try {
+        saved = await Promise.all([
+          store.get(published.handoff.digest as ArtifactDigest), store.get(published.handoff.contentDigest as ArtifactDigest),
+        ]);
+      } catch (error) {
+        if (error instanceof StudioDeliveryClaimLost || error instanceof StudioDeliverySuperseded || error instanceof StudioWorkStopped) throw error;
+        await guard(rt.db);
+        throw new StudioDeliveryFailure("store_failed", "the published handoff could not be read");
+      }
+      const [archive, content] = saved;
       if (!archive || archive.bytes !== published.handoff.byteCount || !content) throw new StudioDeliveryFailure("store_failed", "the published handoff is unavailable");
       const verified = await (ports.verifyArchive ?? verifyTimelineArchive)(archive.path);
       if (!verified.valid || verified.archiveDigest !== published.handoff.digest || verified.contentDigest !== published.handoff.contentDigest || verified.mediaCount !== 1) {
         throw new StudioDeliveryFailure("handoff_invalid", verified.errors.join("; ") || "the published handoff is invalid");
       }
-      const text = await readFile(content.path, "utf8");
+      let text: string;
+      try { text = await readFile(content.path, "utf8"); }
+      catch (error) {
+        if (error instanceof StudioDeliveryClaimLost || error instanceof StudioDeliverySuperseded || error instanceof StudioWorkStopped) throw error;
+        await guard(rt.db);
+        throw new StudioDeliveryFailure("store_failed", "the published timeline could not be read");
+      }
       if (`sha256:${createHash("sha256").update(text).digest("hex")}` !== published.handoff.contentDigest) throw new StudioDeliveryFailure("handoff_invalid", "the published timeline digest differs");
       let timeline;
       try { timeline = deserializeOtio(text); }

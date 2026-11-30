@@ -419,6 +419,27 @@ test("a crashed package resumes after its manifest without making a new revision
   });
 }, 300_000);
 
+test("a published handoff that cannot be read fails instead of rebuilding", async () => {
+  await scoped(async () => {
+    const { world, rt } = await packageWorld();
+    const first = await packageRun(rt);
+    expect(first.state).toBe("finished");
+    const manifest = await readStudioArtifact(world.db, { ...ADDRESS, artifactId: "delivery-manifest" });
+    if (!manifest) throw new Error("missing manifest");
+    const media = rt.media!;
+    const store = new Proxy(media.store, { get(target, key) {
+      if (key === "artifactStore") return (...args: Parameters<typeof target.artifactStore>) => ({
+        ...target.artifactStore(...args), get: async () => { throw new Error("published store unavailable"); },
+      });
+      const value = Reflect.get(target, key, target);
+      return typeof value === "function" ? value.bind(target) : value;
+    } });
+    await expect(runStudioPackageWork({ ...rt, media: { ...media, store } }, ADDRESS, first, lease))
+      .rejects.toMatchObject({ code: "store_failed" });
+    expect((await readStudioArtifact(world.db, { ...ADDRESS, artifactId: "delivery-manifest" }))?.revision).toEqual(manifest.revision);
+  });
+}, 300_000);
+
 test("a package resumes when review media exists but the gate was not enqueued", async () => {
   await scoped(async () => {
     const { world, rt } = await packageWorld();
