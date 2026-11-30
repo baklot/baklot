@@ -66,6 +66,31 @@ function registered(validate: (value: unknown) => MirrorResult): StudioDocumentV
   };
 }
 
+/** The plan as it is read: a plan of either medium, with every rule an earlier revision was held to. */
+function validateProductionPlanStored(value: unknown): MirrorResult {
+  return value !== null && typeof value === "object" && "medium" in value && value.medium === "audio"
+    ? validateProductionPlan(value)
+    : validateProductionPlanV3(value);
+}
+
+/**
+ * The plan as it is written: the stored rules, and an embedded transition carries an audio overlap only for a J-cut or an L-cut
+ * (the strict-on-write rule of the transition document, L-IJ 5.1). A stored plan that carries one elsewhere still reads.
+ */
+function validateProductionPlanForWrite(value: unknown): MirrorResult {
+  const result = validateProductionPlanStored(value);
+  if (!result.valid || value === null || typeof value !== "object" || !("transitions" in value) || !Array.isArray(value.transitions)) return result;
+  const failures: Failure[] = [];
+  value.transitions.forEach((item, index) => {
+    if (item === null || typeof item !== "object" || Array.isArray(item)) return;
+    const { audioRelation, audioOverlapFrames } = item as { audioRelation?: unknown; audioOverlapFrames?: unknown };
+    if (audioOverlapFrames !== undefined && audioRelation !== "j_cut" && audioRelation !== "l_cut") {
+      failures.push({ field: `transitions[${index}].audioOverlapFrames`, reason: "allowed only for a J-cut and an L-cut" });
+    }
+  });
+  return failures.length === 0 ? result : { valid: false, failures };
+}
+
 const VALIDATORS: Readonly<Partial<Record<ArtifactType, StudioDocumentValidator>>> = {
   brief: registered(validateBrief),
   "audio-relation": registered(validateAudioRelation),
@@ -106,11 +131,7 @@ const VALIDATORS: Readonly<Partial<Record<ArtifactType, StudioDocumentValidator>
   "edit-decision": registered(validateEditDecision),
   "master-spec": registered(validateMasterSpec),
   mix: registered(validateMix),
-  "production-plan": registered((value) => {
-    return value !== null && typeof value === "object" && "medium" in value && value.medium === "audio"
-      ? validateProductionPlan(value)
-      : validateProductionPlanV3(value);
-  }),
+  "production-plan": registered(validateProductionPlanForWrite),
   routing: registered(validateRoutingRecord),
 };
 
@@ -125,6 +146,7 @@ export function studioDocumentValidator(type: ArtifactType): StudioDocumentValid
  */
 const STORED_VALIDATORS: Readonly<Partial<Record<ArtifactType, StudioDocumentValidator>>> = {
   transition: registered(validateStoredTransition),
+  "production-plan": registered(validateProductionPlanStored),
   "transition-intent": registered(validateStoredTransitionIntent),
 };
 
