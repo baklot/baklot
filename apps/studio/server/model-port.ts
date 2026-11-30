@@ -1,6 +1,7 @@
 import type { FetchImpl } from "../../../packages/core/src/spend-authority.ts";
 import type { StudioPreparedTransport } from "../../../packages/pipeline/src/hosted/studio/contract.ts";
 import type { StudioModelPort } from "../../../packages/pipeline/src/hosted/studio/model-call.ts";
+import { consumeStudioConsentWireGrant } from "../../../packages/pipeline/src/hosted/studio/audio/consent-fence.ts";
 import { deleteGeminiFile, uploadGeminiFile } from "../../../packages/providers/src/gemini-files.ts";
 import { countTextInput, prepareTextRequest, sendTextRequest, type PreparedTextRequest } from "../../../packages/providers/src/text-interpretation.ts";
 import { lookupTextModelFacts } from "../../../packages/providers/src/text-model-facts.ts";
@@ -36,6 +37,8 @@ export function studioModelPortOf(vendorFetch: FetchImpl): StudioModelPort {
    return result.ok ? { ok: true, inputTokens: result.evidence.inputTokens, evidenceDigest: result.evidence.evidenceDigest } : { ok: false, status: result.status };
   },
   async send(call, options) {
+   // The one wire request this grant permits: spent here, before any byte leaves, and only if the dispatch transaction minted it for this operation.
+   consumeStudioConsentWireGrant(options.consent);
    const result = await sendTextRequest(preparedOf(call), { apiKey: options.apiKey, fetchImpl: vendorFetch });
    return result.ok ? { ok: true, ...result.response } : { ok: false, status: result.status };
   },

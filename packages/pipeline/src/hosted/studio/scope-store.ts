@@ -22,6 +22,7 @@ import type { StudioAddress } from "./controller-core.ts";
 import { assertStudioWorkActive } from "./resume-hold.ts";
 import { readCurrentStudioSharedFreeze } from "./shared-freeze.ts";
 import type { StudioArtifactLineage } from "./audio/lineage-classes.ts";
+import { studioRecordingRefsIn } from "./audio/lineage.ts";
 
 export type { StudioLayer } from "../../../../core/src/studio/shared-freeze.ts";
 export type StudioWriteLayer = StudioLayer | { readonly kind: "production"; readonly productionId: string };
@@ -395,7 +396,7 @@ async function prepareSharedRevision(tx: StateTransaction, accountId: string, pr
   if (prepared.copiedFrom !== undefined) candidate.copiedFrom = prepared.copiedFrom;
   const checked = validateStudioRevision(candidate);
   if (!checked.valid) refuse("revision record is not valid", checked.failures);
-  return sealStudioArtifactRevision(tx, { record: checked.value, lineage: write.lineage, revisionPath: studioLayerArtifactRevisionPath(accountId, layer, artifactId, revision), pointerPath, pointer: { schemaVersion: 1, artifactId, type, revision, digest }, previousPointer: pointer, indexPath, previousIndex: index }, content, null);
+  return sealStudioArtifactRevision(tx, { record: checked.value, lineage: write.lineage, revisionPath: studioLayerArtifactRevisionPath(accountId, layer, artifactId, revision), pointerPath, pointer: { schemaVersion: 1, artifactId, type, revision, digest }, previousPointer: pointer, indexPath, previousIndex: index }, studioRecordingRefsIn(content), null);
 }
 
 /** Publishes first, then checks every fence and writes the whole batch in one transaction. */

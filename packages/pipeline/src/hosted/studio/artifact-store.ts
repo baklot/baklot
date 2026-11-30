@@ -52,11 +52,9 @@ import { readStudioRightsRecord } from "./rights-ledger.ts";
 import { studioSharedFreezePath } from "./shared-freeze.ts";
 import type { StudioReviewHead, StudioReviewVersionState } from "./review-records.ts";
 import { isStudioLibrary, STUDIO_LIBRARY_PRODUCTION_ID } from "./library.ts";
-import { studioContentLineage, studioRecordingRefsIn, studioVisibleTakeLineage } from "./audio/lineage.ts";
-import { STUDIO_RECORDING_LINEAGE, type StudioArtifactLineage } from "./audio/lineage-classes.ts";
+import { studioContentLineage, studioRecordingRefsIn } from "./audio/lineage.ts";
+import { STUDIO_RECORDING_LINEAGE, STUDIO_SOURCELESS_LINEAGE, type StudioArtifactLineage } from "./audio/lineage-classes.ts";
 import { productionMedium } from "./commission-store.ts";
-import { ledgerRights } from "./production-rights.ts";
-import { studioRightsCover } from "./rights-ledger.ts";
 import { readStudioAudioPlanProvenance, studioAudioPlanProvenancePath, type StudioAudioPlanProvenance } from "./audio/plan-provenance.ts";
 
 export type StudioGenerator = NonNullable<StudioRevision["generator"]>;
@@ -465,14 +463,18 @@ export async function prepareStudioArtifactRevision(tx: StateTransaction, prepar
   if (write.operationId !== undefined) candidate.operationId = write.operationId;
   if (write.proposalId !== undefined) candidate.proposalId = write.proposalId;
   if (write.generator !== undefined) candidate.generator = write.generator;
-  // Preserve the content-resolved lineage of the original four audio documents; producer declarations can add more sources.
-  const namesSources = type === "recording-set" || type === "transcript" || type === "timeline" || type === "sound-edit";
-  const namedByContent = content !== null && namesSources ? await studioContentLineage(tx, { accountId, productionId }, type, content) : [];
+  // The content's recording and transcript refs. A type that names them has them recorded as inputs, which the consent walk reads; every other type
+  // declares them. Only a recording-derived type's content is resolved, so a picture write reads nothing more than it did.
+  const namesSources = STUDIO_RECORDING_LINEAGE[type].from === "content";
+  const visible = content === null ? [] : namesSources
+    ? await studioContentLineage(tx, { accountId, productionId }, type, content)
+    : studioRecordingRefsIn(content);
   const declared = write.lineage?.from === "sources" ? write.lineage.refs : [];
-  if (write.inputs !== undefined || namedByContent.length > 0 || declared.length > 0) {
-    const named = new Map<string, ArtifactRef>();
-    for (const ref of [...(write.inputs ?? []), ...namedByContent, ...declared]) if (!named.has(`${ref.artifactId}@${ref.revision}`)) named.set(`${ref.artifactId}@${ref.revision}`, ref);
-    candidate.inputs = [...named.values()];
+  const named = namesSources ? visible : [];
+  if (write.inputs !== undefined || named.length > 0 || declared.length > 0) {
+    const inputs = new Map<string, ArtifactRef>();
+    for (const ref of [...(write.inputs ?? []), ...named, ...declared]) if (!inputs.has(`${ref.artifactId}@${ref.revision}`)) inputs.set(`${ref.artifactId}@${ref.revision}`, ref);
+    candidate.inputs = [...inputs.values()];
   }
   if (write.inputDigest !== undefined) candidate.inputDigest = write.inputDigest;
   if (consumed !== undefined) candidate.consumedSharedAssets = [...consumed];
@@ -487,7 +489,7 @@ export async function prepareStudioArtifactRevision(tx: StateTransaction, prepar
     previousPointer: pointer,
     indexPath,
     previousIndex: index,
-  }, content, { accountId, productionId });
+  }, visible, { accountId, productionId });
 }
 
 /** Merge same-type index updates before applying the complete, bounded transaction. */

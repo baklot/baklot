@@ -20,7 +20,7 @@ import { canonicalStateJson } from "../state-values.ts";
 import { StudioCallBudgetExceeded, StudioEditorialBudgetUnconfirmed } from "./call-budget.ts";
 import { admitStudioRequest, capIn, loadStudioAdmissionFacts, selectionDraftOver, sharedAddressDraftOver, storedRoutingOf, studioReadmissionRemaining, StudioAdmissionHeld, StudioCatalogChanged, type StudioReadmissionBound, type StudioSelectionPlan, type StudioStateFence } from "./admission.ts";
 import { studioArtifactFence } from "./artifact-store.ts";
-import { StudioConsentHeld } from "./audio/consent-fence.ts";
+import { issueStudioConsentWireClearance, revokeStudioConsentWireClearance, StudioConsentHeld, type StudioConsentFence, type StudioConsentWireClearance, type StudioConsentWireGrant } from "./audio/consent-fence.ts";
 import { assertStudioLease, type StudioAddress } from "./controller-core.ts";
 import { studioDigest, studioReviewHeadPath, type StudioInputRef, type StudioPreparedTransport } from "./contract.ts";
 import type { StudioGenerationClaim } from "./generation-claim.ts";
@@ -74,7 +74,7 @@ export interface StudioModelPort {
  /** Builds exact bytes without a credential or a network request. */
  prepare(model: ModelRef, operationClass: OperationClass, input: { readonly instructions: string; readonly parts: readonly StudioModelWirePart[]; readonly schema: Json; readonly maxOutputTokens: number }): StudioPreparedTransport;
  count(call: StudioPreparedTransport, options: { readonly resolveCredential: () => Promise<string | null>; readonly authorize: () => Promise<void>; readonly arm: ArmFreeSend }): Promise<{ readonly ok: true; readonly inputTokens: number; readonly evidenceDigest: string } | { readonly ok: false; readonly status: number | null }>;
- send(call: StudioPreparedTransport, options: { readonly apiKey: string }): Promise<{ readonly ok: true; readonly providerResponseId: string | null; readonly answer: string | null; readonly receipt: Uint8Array; readonly model: string } | { readonly ok: false; readonly status: number }>;
+ send(call: StudioPreparedTransport, options: { readonly apiKey: string; readonly consent: StudioConsentWireGrant }): Promise<{ readonly ok: true; readonly providerResponseId: string | null; readonly answer: string | null; readonly receipt: Uint8Array; readonly model: string } | { readonly ok: false; readonly status: number }>;
  upload(bytes: Uint8Array, mediaType: string, options: { readonly apiKey: string; readonly authorize: () => Promise<void>; readonly arm: ArmFreeSend }): Promise<{ readonly name: string; readonly uri: string }>;
  delete(name: string, options: { readonly apiKey: string; readonly authorize: () => Promise<void>; readonly arm: ArmFreeSend }): Promise<void>;
 }
@@ -88,6 +88,8 @@ export interface StudioModelCallOptions {
  readonly readInput: (address: StudioAddress, claim: StudioGenerationClaim, input: StudioModelInput) => Promise<Uint8Array>;
  /** Reads only through tx and throws if the caller's state moved before free work, admission or dispatch. */
  readonly callerGuard?: (tx: StateTransaction) => Promise<void>;
+ /** The consent fence the send is made under: prepared outside any transaction over the lineage the call reads, and checked by the dispatch transaction. */
+ readonly consent: StudioConsentFence;
  /**
   * The most this action may spend across all its attempts, as approved before the first send. Each attempt is admitted against what the
   * earlier attempts left of it, and the cap read at dispatch is held to the same remainder, so a cap raised after the approval cannot lift it.
@@ -550,6 +552,8 @@ async function runStudioModelCall(db: StateDatabase, address: StudioAddress, cla
    if (renditions.length > 0) await assertRenditionsCurrent(tx, address, renditions, renditionItems);
    if (options.callerGuard) await options.callerGuard(tx);
   };
+  // The wire clearance minted by the dispatch transaction, held until the send consumes it or the attempt ends.
+  const wireMint: { clearance: StudioConsentWireClearance | null } = { clearance: null };
   const authority: OperationAuthority = {
    quote: async (tx, context) => {
     if (preparedMembership) await verifyPreparedActionOperationMembershipInTransaction(tx, address.accountId, preparedMembership);
@@ -561,6 +565,11 @@ async function runStudioModelCall(db: StateDatabase, address: StudioAddress, cla
     await verify(tx);
     const op = context.operation;
     if (op.operationClass !== request.operationClass || op.requestDigest !== prepared.requestDigest || op.transportDigest !== prepared.transportDigest || op.quoteDigest !== prepared.quote.quoteDigest) throw new StateConflict("model dispatch binding changed");
+    // Consuming the dispatch permit releases the wire. Its clearance is minted here, after the consent fence is asserted in this transaction.
+    if (op.state === "dispatching" && op.dispatchConsumed === false && op.dispatchNonce !== null) {
+     if (wireMint.clearance !== null) revokeStudioConsentWireClearance(wireMint.clearance);
+     wireMint.clearance = await issueStudioConsentWireClearance(tx, address, new Date(clock()).toISOString(), options.consent, { operationId: op.id, nonce: op.dispatchNonce, transportDigest: prepared.transportDigest });
+    }
    },
    cost: async (tx, operation, digest, kind) => {
     if (kind !== "result") throw new StateConflict("model non-submission is not proven");
@@ -619,10 +628,14 @@ async function runStudioModelCall(db: StateDatabase, address: StudioAddress, cla
    throw new StudioAdmissionHeld("credential_unavailable", `no saved key for ${operation.provider}`);
   }
   let permit;
+  let minted: StudioConsentWireClearance | null = null;
   try {
    permit = await operations.authorizeDispatch({ operationId: operation.id, productionId: address.productionId, expectedRevision: claim.expectedRevision, lease: claim.lease });
    await operations.consumeDispatch({ permit, productionId: address.productionId, expectedRevision: claim.expectedRevision, lease: claim.lease, transport: prepared.transport });
+   minted = wireMint.clearance;
+   wireMint.clearance = null;
   } catch (error) {
+   if (wireMint.clearance !== null) { revokeStudioConsentWireClearance(wireMint.clearance); wireMint.clearance = null; }
    try {
     const current = await operations.getOperation(operation.id);
     if (current?.state === "reserved" || (current?.state === "dispatching" && current.dispatchConsumed === false && permit?.nonce === current.dispatchNonce)) await releaseOwnReservation(permit?.nonce ?? null, { unconsumedDispatch: true, ...(error instanceof StudioCatalogChanged ? { reason: "catalog_changed" as const } : {}) });
@@ -631,15 +644,17 @@ async function runStudioModelCall(db: StateDatabase, address: StudioAddress, cla
   }
   let outcome: Awaited<ReturnType<StudioModelPort["send"]>>;
   let unsafeResponse = false;
-  let refusedBeforeWire: StudioConsentHeld | null = null;
+  const consentHeld: { error: StudioConsentHeld | null } = { error: null };
   const checkConsentBeforeWire = async (): Promise<void> => {
    if (!options.callerGuard) return;
    try { await db.transaction((tx) => options.callerGuard!(tx)); }
    catch (error) {
-    if (error instanceof StudioConsentHeld) refusedBeforeWire = error;
+    if (error instanceof StudioConsentHeld) consentHeld.error = error;
     throw error;
    }
   };
+  if (minted === null) throw new StateConflict("recording consent wire clearance unavailable");
+  const grant: StudioConsentWireGrant = { clearance: minted, address, operationId: operation.id, nonce: permit.nonce, transportDigest: prepared.transportDigest };
   try {
    await authorize();
    await checkConsentBeforeWire();
@@ -647,18 +662,20 @@ async function runStudioModelCall(db: StateDatabase, address: StudioAddress, cla
     if (operationTransportDigest(observed) !== prepared.transportDigest) throw new StateConflict("the submitted request differs from the permitted transport");
     await authorize();
     await checkConsentBeforeWire();
-   }, () => port.send({ operationClass: request.operationClass, transport: prepared.transport, handle: prepared.handle }, { apiKey: key })));
+   }, () => port.send({ operationClass: request.operationClass, transport: prepared.transport, handle: prepared.handle }, { apiKey: key, consent: grant })));
    if (outcome.ok) unsafeResponse = responseContainsCredential(outcome.receipt, key);
    if (outcome.ok && !unsafeResponse && (outcome.model !== prepared.chosen.model || (prepared.chosen.provider === "gemini" && (() => { try { const root: unknown = JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(outcome.receipt)); return isRecord(root) && typeof root["modelVersion"] === "string" && root["modelVersion"] !== prepared.chosen.model; } catch { return true; } })()))) throw new Error("provider model mismatch");
   } catch (error) {
    if (error instanceof StudioWorkStopped) throw error;
-   // Only the exact exception from our own pre-wire authorization proves the consumed permit was not sent.
-   if (refusedBeforeWire !== null && error === refusedBeforeWire) {
+   // Only the exact error our own pre-wire check raised proves the consumed permit never reached the wire, so its reservation is released as not submitted.
+   if (consentHeld.error !== null && error === consentHeld.error) {
     try { await releaseOwnReservation(permit.nonce, { refusedBeforeWire: permit }); } catch { reportCleanup("studio_model_reservation_release_failed", 1, operation.id); }
     throw error;
    }
    try { await markUnresolved(operation.id, permit.nonce); } catch { reportCleanup("studio_model_unknown_record_failed", 1, operation.id); }
    throw new StudioModelCallRefused("submission_unknown", operation.id, `the result was not recorded and the request will not be sent again (${messageOf(error)})`);
+  } finally {
+   revokeStudioConsentWireClearance(grant.clearance);
   }
   if (!outcome.ok) {
    try { await markUnresolved(operation.id, permit.nonce); } catch { reportCleanup("studio_model_unknown_record_failed", 1, operation.id); }

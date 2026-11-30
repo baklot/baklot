@@ -87,43 +87,6 @@ export async function studioContentLineage(reader: Pick<StateTransaction, "get">
   return [...unique.values()].sort((a, b) => a.artifactId.localeCompare(b.artifactId) || a.revision - b.revision);
 }
 
-/** Find recording/take references and recorded-take digests visible anywhere in audio document content. */
-export async function studioVisibleTakeLineage(reader: Pick<StateTransaction, "get">, address: { readonly accountId: string; readonly productionId: string },
-  type: ArtifactType, content: unknown): Promise<ArtifactRef[]> {
-  const refs = await studioContentLineage(reader, address, type, content);
-  const digests = new Set<string>();
-  const visit = (value: unknown, depth: number): void => {
-    if (depth > 64 || value === null) return;
-    if (typeof value === "string") { if (DIGEST.test(value)) digests.add(value); return; }
-    if (Array.isArray(value)) { for (const item of value) visit(item, depth + 1); return; }
-    if (typeof value !== "object") return;
-    const item = value as Record<string, unknown>;
-    if (typeof item.artifactId === "string" && /^(take|bridge-take|voice-take)\//.test(item.artifactId)
-      && typeof item.revision === "number" && Number.isSafeInteger(item.revision) && item.revision > 0
-      && typeof item.digest === "string" && DIGEST.test(item.digest)) {
-      refs.push({ artifactId: item.artifactId, revision: item.revision, digest: item.digest });
-    }
-    for (const child of Object.values(item)) visit(child, depth + 1);
-  };
-  visit(content, 0);
-  if (digests.size > 0) {
-    for (const indexedType of ["recording", "take"] as const) {
-      const index = await reader.get<StudioArtifactIndex>(studioArtifactIndexPath(address.accountId, address.productionId, indexedType));
-      if (index === null) continue;
-      if (index.type !== indexedType || !index.entries || typeof index.entries !== "object" || Array.isArray(index.entries)) {
-        throw new StateValueIntegrityError("invalid take index");
-      }
-      for (const [artifactId, entry] of Object.entries(index.entries)) {
-        if (!entry || !Number.isSafeInteger(entry.revision) || entry.revision < 1 || typeof entry.digest !== "string" || !DIGEST.test(entry.digest)) {
-          throw new StateValueIntegrityError("invalid take index entry");
-        }
-        if (digests.has(entry.digest)) refs.push({ artifactId, revision: entry.revision, digest: entry.digest });
-      }
-    }
-  }
-  return [...new Map(refs.map((ref) => [`${ref.artifactId}@${ref.revision}:${ref.digest}`, ref] as const)).values()];
-}
-
 export { STUDIO_RECORDING_LINEAGE, type StudioLineageSource } from "./lineage-classes.ts";
 
 /**
