@@ -1,6 +1,6 @@
 import { spawn } from "node:child_process";
 import { createHash } from "node:crypto";
-import { createReadStream } from "node:fs";
+import { createReadStream, existsSync } from "node:fs";
 import { lstat, open, readFile, readdir, realpath } from "node:fs/promises";
 import { basename, isAbsolute, join, relative, sep } from "node:path";
 import { isSafeStudioToolFileName } from "../../core/src/studio/render-job.ts";
@@ -26,6 +26,8 @@ export interface StudioCommandResult {
   readonly stderr: Buffer;
   readonly exitCode: number;
   readonly outputs: Readonly<Record<string, string>>;
+  /** Present only for a run under a proof worker's interpreter binding. */
+  readonly runtime?: StudioCommandRuntime;
 }
 const internalTurntableWorkspaces = new WeakSet<StudioCommandWorkspace>();
 const DIGEST = /^sha256:[0-9a-f]{64}$/;
@@ -105,6 +107,10 @@ function safeFilter(command: string, name: string, value: string): boolean {
   if (command === "shared-product-samples") {
     const match = name === "sampling" ? /^(?:fps=([1-9]\d{0,2}\.\d{4}),)?scale=160:90$/.exec(value) : null;
     return match !== null && (match[1] === undefined || Number(match[1]) <= 240);
+  }
+  if (command === "distort-perspective") {
+    if (name === "extent") return /^[1-9]\d{0,3}x[1-9]\d{0,3}$/.test(value) && value.split("x").every((part) => Number(part) <= 8192);
+    return name === "points" && /^\d{1,4},\d{1,4}(?: \d{1,4},\d{1,4}){7}$/.test(value) && value.split(/[ ,]/).every((part) => Number(part) <= 8192);
   }
   return SAFE_FILTER.test(value);
 }
@@ -236,7 +242,7 @@ export async function buildToolCommand(registry: StudioToolRegistry, toolId: str
   const command = references.value.commands[0]!;
   validateStudioCommandSafety(command);
   const internalTurntable = toolId === "ffmpeg" && commandId === "encode-turntable";
-  const markRaster = toolId === "imagemagick" && commandId === "shared-mark-raster";
+  const markRaster = toolId === "imagemagick" && (commandId === "shared-mark-raster" || commandId === "mark-raster-transparent");
   if (internalTurntable && !internalTurntableWorkspaces.has(workspace)) throw new Error("turntable encoding is internal only");
   if (!params || typeof params !== "object" || Array.isArray(params)) throw new Error("invalid command parameters");
   for (const key of Object.keys(params)) if (!Object.hasOwn(command.params, key)) throw new Error(`undeclared command parameter: ${key}`);
@@ -310,43 +316,72 @@ export async function buildToolCommand(registry: StudioToolRegistry, toolId: str
   return { command, argv, outputs };
 }
 
+/**
+ * What a run under a proof worker's interpreter binding actually ran, as the interpreter itself reports it: its own path, its Python
+ * version and the version of the module the declared program imports. It is never the declared argv or the registry's pinned version.
+ */
+export interface StudioCommandRuntime {
+  readonly interpreter: string;
+  readonly python: string;
+  readonly cv2: string;
+}
+/** Options a worker is built with. Only the local proof worker passes one; no deployed composition does. */
+export interface StudioToolOptions {
+  /** The absolute path of the interpreter a declared `python3` starts. Python only: the command's PATH and environment stay the fixed ones. */
+  readonly pythonInterpreter?: string;
+}
+const INTERPRETER_PROBE = ["-I", "-c", "import json, sys\nimport cv2\nprint(json.dumps({'interpreter': sys.executable, 'python': sys.version.split()[0], 'cv2': cv2.__version__}, sort_keys=True))"];
+const PROBE_TIMEOUT_MS = 30_000;
+
 /** Runs one declared command without a shell or inherited credentials. */
-export async function runToolCommand(registry: StudioToolRegistry, toolId: string, commandId: string, params: Readonly<Record<string, string | number>>, workspace: StudioCommandWorkspace): Promise<StudioCommandResult> {
+export async function runToolCommand(registry: StudioToolRegistry, toolId: string, commandId: string, params: Readonly<Record<string, string | number>>, workspace: StudioCommandWorkspace, options: StudioToolOptions = {}): Promise<StudioCommandResult> {
   const built = await buildToolCommand(registry, toolId, commandId, params, workspace);
   const deadline = workspace.deadlineMs ?? built.command.timeoutMs;
   if (!Number.isFinite(deadline) || deadline <= 0) throw new Error("command deadline expired");
-  const executable = built.argv[0]!;
-  const child = spawn(executable, built.argv.slice(1), {
-    cwd: workspace.directory, shell: false, detached: process.platform !== "win32", stdio: ["ignore", "pipe", "pipe"],
-    env: {
-      PATH: process.env.NODE_ENV !== "production" && process.env.BACKLOT_REVIEW_LOCAL_TOOLS === "1" && commandId.startsWith("review-")
-        ? (process.env.PATH ?? "") : "/opt/homebrew/opt/ffmpeg-full/bin:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin",
-      HOME: workspace.directory, TMPDIR: workspace.directory, LANG: "C",
-    },
-  });
-  const stdout: Buffer[] = [], stderr: Buffer[] = [];
-  let size = 0;
-  let failure: Error | undefined;
-  const stop = (error: Error) => {
-    failure ??= error;
-    if (process.platform !== "win32" && child.pid !== undefined) {
-      try { process.kill(-child.pid, "SIGKILL"); return; } catch { /* It may already have exited. */ }
-    }
-    child.kill("SIGKILL");
+  // The binding replaces a declared python3 and nothing else. The receipt's argv stays the declared one; `runtime` says what ran.
+  const bound = built.argv[0] === "python3" ? options.pythonInterpreter : undefined;
+  if (bound !== undefined && (!isAbsolute(bound) || !existsSync(bound))) throw new Error("the python interpreter binding must be the absolute path of an existing interpreter");
+  const launch = async (executable: string, args: readonly string[], limitMs: number) => {
+    const child = spawn(executable, args, {
+      cwd: workspace.directory, shell: false, detached: process.platform !== "win32", stdio: ["ignore", "pipe", "pipe"],
+      env: {
+        PATH: process.env.NODE_ENV !== "production" && process.env.BACKLOT_REVIEW_LOCAL_TOOLS === "1" && commandId.startsWith("review-")
+          ? (process.env.PATH ?? "") : "/opt/homebrew/opt/ffmpeg-full/bin:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin",
+        HOME: workspace.directory, TMPDIR: workspace.directory, LANG: "C",
+      },
+    });
+    const stdout: Buffer[] = [], stderr: Buffer[] = [];
+    let size = 0;
+    let failure: Error | undefined;
+    const stop = (error: Error) => {
+      failure ??= error;
+      if (process.platform !== "win32" && child.pid !== undefined) {
+        try { process.kill(-child.pid, "SIGKILL"); return; } catch { /* It may already have exited. */ }
+      }
+      child.kill("SIGKILL");
+    };
+    const timer = setTimeout(() => stop(new Error("tool command timed out")), limitMs);
+    const collect = (target: Buffer[]) => (chunk: Buffer) => {
+      size += chunk.length;
+      if (size > outputLimit(toolId, commandId)) stop(new Error("tool command output exceeded its limit"));
+      else target.push(chunk);
+    };
+    child.stdout.on("data", collect(stdout));
+    child.stderr.on("data", collect(stderr));
+    const { promise, resolve, reject } = Promise.withResolvers<number>();
+    child.once("error", (error) => { failure ??= error; });
+    child.once("close", (code) => { clearTimeout(timer); if (failure) reject(failure); else resolve(code ?? -1); });
+    const exitCode = await promise;
+    return { stdout: Buffer.concat(stdout), stderr: Buffer.concat(stderr), exitCode };
   };
-  const timer = setTimeout(() => stop(new Error("tool command timed out")), Math.min(deadline, built.command.timeoutMs));
-  const collect = (target: Buffer[]) => (chunk: Buffer) => {
-    size += chunk.length;
-    if (size > outputLimit(toolId, commandId)) stop(new Error("tool command output exceeded its limit"));
-    else target.push(chunk);
-  };
-  child.stdout.on("data", collect(stdout));
-  child.stderr.on("data", collect(stderr));
-  const { promise, resolve, reject } = Promise.withResolvers<number>();
-  child.once("error", (error) => { failure ??= error; });
-  child.once("close", (code) => { clearTimeout(timer); if (failure) reject(failure); else resolve(code ?? -1); });
-  const exitCode = await promise;
-  return { tool: { id: toolId, version: registry.byId[toolId]!.version }, argv: built.argv, stdout: Buffer.concat(stdout), stderr: Buffer.concat(stderr), exitCode, outputs: built.outputs };
+  const ran = await launch(bound ?? built.argv[0]!, built.argv.slice(1), Math.min(deadline, built.command.timeoutMs));
+  const receipt = { tool: { id: toolId, version: registry.byId[toolId]!.version }, argv: built.argv, stdout: ran.stdout, stderr: ran.stderr, exitCode: ran.exitCode, outputs: built.outputs };
+  if (bound === undefined) return receipt;
+  const probe = await launch(bound, INTERPRETER_PROBE, PROBE_TIMEOUT_MS);
+  const reported: unknown = probe.exitCode === 0 ? JSON.parse(probe.stdout.toString("utf8")) : null;
+  const record = reported !== null && typeof reported === "object" && !Array.isArray(reported) ? reported as Record<string, unknown> : null;
+  if (record === null || typeof record.interpreter !== "string" || typeof record.python !== "string" || typeof record.cv2 !== "string") throw new Error("the bound interpreter did not report its versions");
+  return { ...receipt, runtime: { interpreter: record.interpreter, python: record.python, cv2: record.cv2 } };
 }
 
 /** Only the worker's private, digest-bound frame sequence may use this encoder. */

@@ -473,6 +473,16 @@ async function closeDecoderWire(session: ClientHttp2Session, stream: ClientHttp2
  session.destroy();
 }
 
+/**
+ * Destroys a source stream that will not be read. Its file may still be opening, and a destroyed stream reports a failed open as an
+ * 'error' event, which with no listener is an uncaught exception in whatever request or test is running when the open fails (the
+ * file was removed in the meantime). The listener is for that failure only: a stream nobody reads has nothing left to report.
+ */
+export function discardSource(stream: Readable): void {
+ stream.on("error", () => { });
+ stream.destroy();
+}
+
 
 export class IsolatedMediaClient implements IsolatedMediaPort, IsolatedMeasurePort {
  private readonly audience?: string;
@@ -523,14 +533,14 @@ export class IsolatedMediaClient implements IsolatedMediaPort, IsolatedMeasurePo
   }
 
   if (!this.options.decoderServiceUrl || !this.audience) {
-   sourceStream.destroy();
+   discardSource(sourceStream);
    throw new Error("Isolated decoder service URL is not configured; unprivileged media processing is unavailable");
   }
 
   let token: string;
-  try { token = await this.tokenProvider(this.audience); } catch (error) { sourceStream.destroy(); throw error; }
+  try { token = await this.tokenProvider(this.audience); } catch (error) { discardSource(sourceStream); throw error; }
   if (!token || /[\r\n]/.test(token)) {
-   sourceStream.destroy();
+   discardSource(sourceStream);
    throw new Error("Decoder IAM token issuance failed");
   }
 
@@ -541,13 +551,13 @@ export class IsolatedMediaClient implements IsolatedMediaPort, IsolatedMeasurePo
    framed = isTimeline ? frameTimelineInspection(metadata, sourceStream) : null;
    metaStr = framed ? "timeline-v1" : Buffer.from(JSON.stringify(metadata)).toString("base64url");
    if (!framed && metaStr.length > 4096) throw new Error("Decoder request metadata exceeds maximum size");
-  } catch (error) { sourceStream.destroy(); throw error; }
+  } catch (error) { discardSource(sourceStream); throw error; }
   let signal: AbortSignal | undefined;
   try {
    await boundary?.authorize();
    signal = boundary?.signal();
    signal?.throwIfAborted();
-  } catch (error) { framed?.stream.destroy(); sourceStream.destroy(); throw error; }
+  } catch (error) { framed?.stream.destroy(); discardSource(sourceStream); throw error; }
 
 
   const session = this.dial(this.audience);

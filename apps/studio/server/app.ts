@@ -118,6 +118,7 @@ export function studioRuntimeOf(deps: StudioServerDeps): StudioRuntime {
       },
     }),
     interpreter: studioChangeInterpreterOf(deps, { maxClockSkewMs: STUDIO_MAX_CLOCK_SKEW_MS }),
+    get workDispatcher() { return deps.workDispatcher; },
     ...(tools === undefined ? {} : { tools }),
   };
   const releaseScope = localReleaseScopeOf(deps);

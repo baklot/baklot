@@ -11,6 +11,8 @@
       ],
       "dropped": []
     },
+    "valid-reported-runtime.json": { "class": "synthetic", "sources": ["contracts/studio/technique-run.schema.json"], "assumptions": ["A tool call may carry the runtime its interpreter reported, as a diagnostic."], "dropped": [] },
+    "invalid-partial-reported-runtime.json": { "class": "synthetic", "sources": ["contracts/studio/technique-run.schema.json"], "assumptions": ["A reported runtime names the interpreter, Python and cv2 together."], "dropped": [], "rejects": { "layer": "schema", "instancePath": "/tools/0/reportedRuntime", "keyword": "required" } },
     "valid-instrument-measurement.json": { "class": "synthetic", "sources": ["contracts/studio/technique-run.schema.json"], "assumptions": ["Frame match has an instrument status without a tool command."], "dropped": [] },
     "invalid-implementation-digest.json": { "class": "synthetic", "sources": ["contracts/studio/technique-run.schema.json"], "assumptions": ["A present implementation digest must be a sha256."], "dropped": [], "rejects": { "layer": "schema", "instancePath": "/implementationDigest", "keyword": "pattern" } },
     "invalid-partial-command-measurement.json": { "class": "synthetic", "sources": ["contracts/studio/technique-run.schema.json"], "assumptions": ["A command measurement omits its command."], "dropped": [], "rejects": { "layer": "schema", "instancePath": "/measurements/0", "keyword": "dependentRequired" } },

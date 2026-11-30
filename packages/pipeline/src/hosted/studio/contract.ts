@@ -965,7 +965,7 @@ export interface StudioRuntime {
   delivery?: StudioDeliveryRuntime;
   catalog?: readonly CatalogEntry[];
   agentExecutor?: StudioHostedExecutor;
-  workDispatcher?: StudioWorkDispatcher;
+  workDispatcher?: StudioWorkDispatcher | undefined;
   /** The read-only readiness the agent availability lines read. Required: the process supplies the port it uses, and nothing falls back. */
   agentReadiness: StudioAgentReadinessPort;
   agentReviewSource?: StudioAgentReviewSourcePort;

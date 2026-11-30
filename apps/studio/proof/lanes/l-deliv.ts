@@ -138,7 +138,7 @@ export async function run(stack: LaneStack): Promise<readonly string[]> {
     tx.set(STUDIO_WRITER_ATTESTATION_PATH, simulatedWriterAttestation(STUDIO_LOCAL_DATABASE_IDENTITY, LOCAL_SOURCE_REVISION));
   });
   const local = await startStudioLocalStack({
-    db, accounts: [EMAIL, STRANGER], clock: () => Date.now() + clockOffset,
+    db, accounts: [EMAIL, STRANGER], clock: { now: () => Date.now() + clockOffset },
     wireFakes: stack.providers.wireFakes, providerIo: stack.providers.io,
     pricing: stack.providers.pricing, providerAffiliates: stack.providers.affiliates, inspectionSpawn: stack.speech.spawn,
     holdAttestationPublicKey: PROOF_ATTESTATION_PUBLIC_KEY, imageDigest: PROOF_IMAGE_DIGEST, rolloutId: PROOF_ROLLOUT_ID,
