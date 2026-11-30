@@ -68,6 +68,28 @@ export interface StudioStageModule {
   readonly canMake?: (rt: StudioRuntime, address: StudioAddress) => Promise<{ readonly ok: true } | { readonly ok: false; readonly line: string; readonly links: readonly StudioLineLink[]; readonly renderRetry?: true }>;
 }
 
+type StudioStageCallableHook = {
+  [Key in keyof StudioStageModule]-?: NonNullable<StudioStageModule[Key]> extends (...args: never[]) => unknown ? Key : never;
+}[keyof StudioStageModule] | "decision";
+
+type StudioStageHookConsentClass = "projection" | "decision" | "review-source" | "agent-material" | "candidate" | "readiness" | "measurement" | "scheduling";
+
+/** Classify the complete hook contract, including the decision handler's callable methods. */
+export const STUDIO_STAGE_HOOK_CONSENT = {
+  made: "projection",
+  decision: "decision",
+  makerAvailability: "readiness",
+  measurements: "measurement",
+  callReadiness: "readiness",
+  waitingLine: "readiness",
+  reviewSource: "review-source",
+  starts: "scheduling",
+  agentContext: "agent-material",
+  checkCandidate: "candidate",
+  candidateRecorded: "candidate",
+  canMake: "readiness",
+} as const satisfies Readonly<Record<StudioStageCallableHook, StudioStageHookConsentClass>>;
+
 /** How a review source finds the stored file behind a digest: the media store, or the granted-media state when the read may not contact media. */
 export type StudioReviewStat = (address: StudioAddress, digest: string) => Promise<StudioStoredMedia | null>;
 

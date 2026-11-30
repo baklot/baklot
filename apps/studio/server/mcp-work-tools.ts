@@ -103,7 +103,7 @@ async function run(name: string, call: () => Promise<CallToolResult>): Promise<C
   }
 }
 
-async function call(port: StudioAgentWorkPort, principal: StudioAgentPrincipal, name: string, args: unknown): Promise<CallToolResult> {
+async function dispatch(port: StudioAgentWorkPort, principal: StudioAgentPrincipal, name: string, args: unknown): Promise<CallToolResult> {
   if (name === "studio_work_list") {
     if (!closed(args, ["productionId"]) || (Object.hasOwn(args, "productionId") && !validId(args.productionId))) return failure("invalid_arguments");
     const productionId = args.productionId;
@@ -138,6 +138,11 @@ async function call(port: StudioAgentWorkPort, principal: StudioAgentPrincipal, 
     return run(name, async () => response(await port.submitRead({ principal, workId, challengeId, answer: { outcome, text, evidence } })));
   }
   return failure("unknown_tool");
+}
+
+async function call(port: StudioAgentWorkPort, principal: StudioAgentPrincipal, name: string, args: unknown): Promise<CallToolResult> {
+  if (!tools.some((tool) => tool.name === name)) return failure("unknown_tool");
+  return dispatch(port, principal, name, args);
 }
 
 /** The module registry is composed with other work modules in mcp.ts. */

@@ -31,7 +31,7 @@ export async function audioRecordingFixture(options: { readonly accountId?: stri
  await seedStudioStarter(db, address, person, { clock: AUDIO_CLOCK });
  const write = async (artifactId: string, type: ArtifactType, content: Json) => {
   const before = await readStudioArtifact(db, { ...address, artifactId });
-  await writeStudioArtifact(db, { ...address, artifactId, type, baseRevision: before?.pointer.revision ?? null, content, author: person, origin: "human_edit", summary: "Audio recording fixture" }, { clock: AUDIO_CLOCK });
+  await writeStudioArtifact(db, { ...address, artifactId, type, baseRevision: before?.pointer.revision ?? null, content, author: person, origin: "human_edit", summary: "Audio recording fixture", lineage: { from: "human_input" } }, { clock: AUDIO_CLOCK });
  };
  await write("constraints", "constraints", { schemaVersion: 1, timebase: { kind: "audio", sampleRate: 48000, envelope: { minSamples: 1, maxSamples: 4800000 } }, prohibitions: [], rightsRequirements: [] });
  await write("cast", "cast", { schemaVersion: 1, members: [

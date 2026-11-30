@@ -17,6 +17,7 @@ import { parseStudioSelector } from "../../src/hosted/studio/graph.ts";
 import { studioContentLineage, STUDIO_RECORDING_LINEAGE, type StudioLineageSource } from "../../src/hosted/studio/audio/lineage.ts";
 import { loadStudioAgentTasks } from "../../src/hosted/studio/agent-instructions.ts";
 import { STUDIO_STAGE_MODULES } from "../../src/hosted/studio/stages/index.ts";
+import { STUDIO_STAGE_HOOK_CONSENT } from "../../src/hosted/studio/stages/generic.ts";
 import { STUDIO_AUDIO_STAGE_MODULES } from "../../src/hosted/studio/audio/stages/index.ts";
 import { STUDIO_AFTER_ACT_STEPS } from "../../src/hosted/studio/after-act.ts";
 import { STUDIO_COMMISSION_FORMAT } from "../../src/hosted/studio/kind.ts";
@@ -234,32 +235,17 @@ function registeredStages(read: Source, file: string, name: string, medium: stri
   });
 }
 
-function functionType(sf: ts.SourceFile, type: ts.TypeNode | undefined): boolean {
-  if (!type) return false;
-  if (ts.isFunctionTypeNode(type)) return true;
-  if (ts.isParenthesizedTypeNode(type)) return functionType(sf, type.type);
-  if (ts.isTypeReferenceNode(type) && ts.isIdentifier(type.typeName)) {
-    const name = type.typeName.text;
-    const alias = sf.statements.find((item): item is ts.TypeAliasDeclaration => ts.isTypeAliasDeclaration(item) && item.name.text === name);
-    return alias !== undefined && functionType(sf, alias.type);
-  }
-  return false;
-}
-
-/** Enumerate the callable work ports from the real interface, not a parallel list of executor names. */
+/** The mapped registry is exhaustive over callable interface keys, including inherited and imported types. */
 function workPorts(file: string, text: string): string[] {
   const sf = parse(file, text);
-  const declaration = sf.statements.find((item): item is ts.InterfaceDeclaration => ts.isInterfaceDeclaration(item) && item.name.text === "StudioWorkRuntime");
-  if (!declaration) throw new Error("StudioWorkRuntime interface is missing");
-  const names: string[] = [];
-  for (const member of declaration.members) {
-    if (ts.isMethodSignature(member) || (ts.isPropertySignature(member) && functionType(sf, member.type))) {
-      const name = nodeName(member.name);
-      if (!name) throw new Error("computed work port name needs review");
-      names.push(`work ${name}`);
-    }
-  }
-  return names;
+  const registry = unwrap(variable(sf, "STUDIO_WORK_PORTS").initializer!);
+  if (!ts.isObjectLiteralExpression(registry)) throw new Error("STUDIO_WORK_PORTS is not an object");
+  return registry.properties.map((entry) => {
+    if (!ts.isPropertyAssignment(entry)) throw new Error("unsupported work port registration");
+    const name = nodeName(entry.name);
+    if (!name) throw new Error("computed work port name needs review");
+    return `work ${name}`;
+  });
 }
 
 function namedScope(sf: ts.SourceFile, name: string): ts.Node {
@@ -275,15 +261,7 @@ function namedScope(sf: ts.SourceFile, name: string): ts.Node {
 
 /** Inspect the deployed runtime object as well as its interface, including conditional registrations. */
 function registeredWork(read: Source): string[] {
-  const contract = parse(WORK_INTERFACE, read(WORK_INTERFACE));
-  const declaration = contract.statements.find((item): item is ts.InterfaceDeclaration => ts.isInterfaceDeclaration(item) && item.name.text === "StudioWorkRuntime");
-  if (!declaration) throw new Error("StudioWorkRuntime interface is missing");
-  const declared = declaration.members.map((member) => {
-    if (!ts.isMethodSignature(member) && !ts.isPropertySignature(member)) throw new Error("unnamed work-runtime member needs review");
-    const name = nodeName(member.name);
-    if (!name) throw new Error("computed work-runtime member needs review");
-    return name;
-  }).sort();
+  const ports = workPorts(WORK_INTERFACE, read(WORK_INTERFACE));
   const implementation = parse(WORK_RUNTIME, read(WORK_RUNTIME));
   const factory = namedScope(implementation, "studioWorkRuntime");
   if (!ts.isFunctionDeclaration(factory) || !factory.body) throw new Error("studioWorkRuntime factory is missing");
@@ -308,15 +286,13 @@ function registeredWork(read: Source): string[] {
     }
   };
   collect(returns[0]!.expression);
-  const actual = [...fields].sort();
-  if (JSON.stringify(actual) !== JSON.stringify(declared)) {
-    throw new Error(`work-runtime registration differs from its interface: registered ${actual.join(", ")}; declared ${declared.join(", ")}`);
-  }
+  const missing = ports.filter((port) => !fields.has(port.slice("work ".length)));
+  if (missing.length > 0) throw new Error(`work-runtime ports not registered: ${missing.join(", ")}`);
   const worker = parse("apps/studio/server/work-main.ts", read("apps/studio/server/work-main.ts"));
   const dispatch = namedScope(worker, "executeClaim");
   const binding = namedScope(worker, "bindDeployedAgentWork");
   return [
-    ...workPorts(WORK_INTERFACE, read(WORK_INTERFACE)),
+    ...ports,
     ...(calls(dispatch, "rt.agentExecutor.run").length > 0 && calls(binding, "createHostedAgentExecutor").length > 0 ? ["work hostedAgent"] : []),
   ];
 }
@@ -540,8 +516,8 @@ reviewed(["route GET /api/studio/tools", "route GET /api/studio/tools/:tool", "r
 
 reviewed(["tool studio_work_list"], "The work list returns work identities, roles and shared-work summaries, not material or audio bytes.");
 reviewed(["tool studio_work_read"], "Connected work returns assembled material and audio: the adapter records the send under the consent-aware fence and the media store guards bytes.", [
-  guard("apps/studio/server/mcp-work-tools.ts", "call", "readResponse"),
-  guard("apps/studio/server/mcp-work-tools.ts", "call", "port.read"),
+  guard("apps/studio/server/mcp-work-tools.ts", "dispatch", "readResponse"),
+  guard("apps/studio/server/mcp-work-tools.ts", "dispatch", "port.read"),
   guard(ADAPTER, "read", "assembleAgentContext"), guard(ADAPTER, "read", "recordAgentWorkSend"), ...agentGuards,
 ]);
 reviewed(["tool studio_work_submit", "tool studio_read_submit"], "Work submissions return acceptance or refusal metadata, not recording contents.");
@@ -790,7 +766,7 @@ describe("recording consent surface inventory", () => {
     const toolReview: Record<string, Review> = { "tool old": { why: "The old tool returns only its reviewed status record." } };
     expect(inventoryProblems(registeredTools((file) => files[file]!), toolReview, (file) => files[file]!)).toEqual(["tool new: not reviewed for recording consent"]);
 
-    const work = `interface StudioWorkRuntime { step(): Promise<void>; extract(): Promise<Uint8Array>; }`;
+    const work = `interface StudioWorkRuntime { step(): Promise<void>; extract(): Promise<Uint8Array>; } const STUDIO_WORK_PORTS = { step: true, extract: true };`;
     const workSources: Record<string, string> = {
       [WORK_INTERFACE]: work,
       [WORK_RUNTIME]: `function studioWorkRuntime() { return { step() {}, extract() { return readArtifact(); } }; }`,
@@ -1236,7 +1212,6 @@ primitiveReview(`${PIPELINE}/shared-views.ts`, "assertStudioSharedConsent", "stu
 primitiveReview(`${PIPELINE}/shared-views.ts`, "assetsAt", "studioCopiedConsent", "Shared asset listing checks consent of copied source revisions.");
 primitiveReview(`${PIPELINE}/shared-views.ts`, "assetDocuments", "studioCopiedConsent", "Shared asset documents check consent of copied source revisions.");
 
-const stageHookNames = ["made", "decision", "reviewSource", "agentContext", "checkCandidate", "candidateRecorded", "canMake", "measurements", "callReadiness", "starts", "waitingLine", "makerAvailability"] as const;
 interface HookSurface { readonly key: string; readonly file: string; readonly medium: string; readonly stage: string; readonly hook: string; readonly value: unknown }
 function registeredHooks(read: Source): HookSurface[] {
   const registries: Readonly<Record<string, Readonly<Record<string, unknown>>>> = {
@@ -1250,7 +1225,7 @@ function registeredHooks(read: Source): HookSurface[] {
     const medium = match[1]!, stage = match[2]!, file = match[3]!;
     const module = registries[medium]?.[stage];
     if (!module || typeof module !== "object") throw new Error(`${entry}: registered module is missing`);
-    for (const hook of stageHookNames) {
+    for (const hook of Object.keys(STUDIO_STAGE_HOOK_CONSENT)) {
       if (Object.hasOwn(module, hook)) result.push({ key: `hook ${medium} ${stage} ${hook}`, file, medium, stage, hook, value: (module as Record<string, unknown>)[hook] });
     }
   }
@@ -1353,30 +1328,68 @@ function hookProblems(hooks: readonly HookSurface[], read: Source): string[] {
   return problems.sort();
 }
 
-function audioAgentTasks(definitions = loadStudioAgentTasks()): string[] {
+function agentTaskArms(definitions = loadStudioAgentTasks()): string[] {
   const result: string[] = [];
   for (const [stage, definition] of Object.entries(definitions)) {
-    const task = studioAgentTaskForMedium(definition, "audio");
-    if (task.make?.enabled) result.push(`task ${stage} make ${task.make.role}`);
-    if (task.revise?.enabled) result.push(`task ${stage} revise ${task.revise.role}`);
-    for (const read of task.reads) if (read.enabled) result.push(`task ${stage} read ${read.role}`);
+    for (const production of ["picture", "audio"] as const) {
+      const task = studioAgentTaskForMedium(definition, production);
+      if (task.make?.enabled) result.push(`task ${production}/${stage}/make/${task.make.role}/none/${task.make.returns}-${task.make.gate ? "gate" : "stage"}`);
+      if (task.revise?.enabled) result.push(`task ${production}/${stage}/revise/${task.revise.role}/none/${task.revise.returns}-${task.revise.at ?? "stage"}`);
+      for (const read of task.reads) if (read.enabled) {
+        result.push(`task ${production}/${stage}/read/${read.role}/${read.medium}/${read.gate ? "gate" : read.subjects ?? "person"}`);
+      }
+    }
   }
   return result.sort();
 }
 
 const taskReviews: Record<string, Review> = {};
-function taskReview(kind: string, registrations: string): void {
-  reviewed(registrations.split(/\s+/).map((entry) => {
-    const [stage, role] = entry.split(":");
-    if (!stage || !role) throw new Error(`invalid task review ${entry}`);
-    return `task ${stage} ${kind} ${role}`;
-  }), "This audio task is assembled from items whose recording lineage is included in the send fence.",
+function taskReview(media: readonly string[], registrations: string): void {
+  const keys = media.flatMap((medium) => registrations.trim().split(/\s+/).map((entry) => `task ${medium}/${entry}`));
+  reviewed(keys, "This task is assembled from items whose recording lineage is included in the send fence.",
     [guard(`${PIPELINE}/agent-context.ts`, "assembleAgentContext", "prepareStudioConsentFence"),
     guard(`${PIPELINE}/agent-context.ts`, "assembleAgentContext", "studioRecordingRefsIn"), ...agentGuards], taskReviews);
 }
-taskReview("make", "audience:producer beat-map:story-editor bridges:editor brief:producer claims:fact-checker constitution:continuity constraints:producer cut:editor deliverable-intent:producer dialogue-voice:voice-director direction-book:art-director directions:art-director episode-arc:story-editor mix:mix pages:story-editor people:casting picture:colorist premise:story-editor references:fact-checker script-review:story-editor series-memory:continuity shot-plan:producer synopsis:story-editor titles-captions:caption treatment:story-editor");
-taskReview("read", "audience:story-editor beat-map:story-editor brief:producer claims:fact-checker constitution:continuity constraints:fact-checker continuity:continuity cut:continuity cut-review:continuity dialogue-voice:voice-director direction-book:art-director directions:art-director episode-arc:story-editor mix:sound-reviewer pages:story-editor people:casting picture:art-director premise:story-editor proof-of-concept:art-director references:fact-checker score:music screening:audience series-memory:continuity shot-plan:producer sound:sound-reviewer sound-edit:mix storyboard:art-director synopsis:story-editor titles-captions:voice-director treatment:story-editor voice:voice-director");
-taskReview("revise", "audience:producer beat-map:story-editor bridges:editor brief:producer claims:fact-checker constitution:continuity constraints:producer continuity:editor cut:editor cut-review:editor deliverable-intent:producer dialogue-voice:voice-director direction-book:art-director directions:art-director episode-arc:story-editor mix:mix pages:story-editor people:casting picture:colorist premise:story-editor references:fact-checker score:music series-memory:continuity shot-plan:producer sound:sound-reviewer sound-edit:sound-reviewer synopsis:story-editor titles-captions:caption treatment:story-editor voice:voice-director");
+taskReview(["picture", "audio"], `
+  audience/make/producer/none/document-stage audience/read/story-editor/text/person audience/revise/producer/none/document-stage
+  beat-map/make/story-editor/none/document-stage beat-map/read/story-editor/text/person beat-map/revise/story-editor/none/document-stage
+  brief/make/producer/none/document-stage brief/read/producer/text/person brief/revise/producer/none/document-stage
+  claims/make/fact-checker/none/document-stage claims/read/fact-checker/text/person claims/revise/fact-checker/none/document-stage
+  constitution/make/continuity/none/document-stage constitution/read/continuity/text/person constitution/revise/continuity/none/document-stage
+  constraints/make/producer/none/document-stage constraints/read/fact-checker/text/person constraints/revise/producer/none/document-stage
+  continuity/read/continuity/video/gate continuity/revise/editor/none/document-cut
+  cut-review/read/continuity/video/primary cut-review/revise/editor/none/document-cut
+  cut/make/editor/none/document-stage cut/revise/editor/none/document-stage
+  deliverable-intent/make/producer/none/document-stage deliverable-intent/revise/producer/none/document-stage
+  dialogue-voice/make/voice-director/none/document-stage dialogue-voice/read/voice-director/text/person dialogue-voice/revise/voice-director/none/document-stage
+  direction-book/make/art-director/none/document-stage direction-book/read/art-director/text/person direction-book/revise/art-director/none/document-stage
+  directions/make/art-director/none/document-stage directions/read/art-director/text/person directions/revise/art-director/none/document-stage
+  episode-arc/make/story-editor/none/document-stage episode-arc/read/story-editor/text/person episode-arc/revise/story-editor/none/document-stage
+  mix/make/mix/none/document-stage mix/read/sound-reviewer/audio/person mix/revise/mix/none/document-stage
+  pages/make/story-editor/none/document-stage pages/read/story-editor/text/person pages/revise/story-editor/none/document-stage
+  people/make/casting/none/document-stage people/read/casting/text/person people/revise/casting/none/document-stage
+  picture/make/colorist/none/document-stage picture/read/art-director/image/person picture/revise/colorist/none/document-stage
+  premise/make/story-editor/none/document-stage premise/read/story-editor/text/person premise/revise/story-editor/none/document-stage
+  proof-of-concept/read/art-director/image/person
+  references/make/fact-checker/none/document-stage references/read/fact-checker/text/person references/revise/fact-checker/none/document-stage
+  score/read/music/audio/person score/revise/music/none/generation_request-stage script-review/make/story-editor/none/read-gate
+  series-memory/make/continuity/none/document-stage series-memory/read/continuity/text/person series-memory/revise/continuity/none/document-stage
+  sound-edit/read/mix/audio/items sound-edit/revise/sound-reviewer/none/document-stage
+  sound/read/sound-reviewer/audio/person sound/revise/sound-reviewer/none/generation_request-stage storyboard/read/art-director/image/items
+  synopsis/make/story-editor/none/document-stage synopsis/read/story-editor/text/person synopsis/revise/story-editor/none/document-stage
+  titles-captions/make/caption/none/document-stage titles-captions/revise/caption/none/document-stage
+  treatment/make/story-editor/none/document-stage treatment/read/story-editor/text/person treatment/revise/story-editor/none/document-stage
+  voice/read/voice-director/audio/gate voice/revise/voice-director/none/generation_request-stage
+`);
+taskReview(["audio"], `
+  bridges/make/editor/none/document-stage bridges/revise/editor/none/document-stage cut/read/continuity/audio/primary
+  screening/read/audience/audio/person shot-plan/make/producer/none/document-stage shot-plan/read/producer/text/person
+  shot-plan/revise/producer/none/document-stage titles-captions/read/voice-director/audio/person
+`);
+taskReview(["picture"], `
+  cut/read/continuity/video/primary shot-plan/make/art-director/none/document-stage shot-plan/read/continuity/text/person
+  shot-plan/revise/art-director/none/document-stage titles-captions/read/voice-director/video/person
+`);
 
 function addProblems(scope: ts.Node): string[] {
   return calls(scope, "add").filter((call) => ts.isIdentifier(call.expression) && call.arguments.length !== 4)
@@ -1473,7 +1486,7 @@ describe("recording consent boundary inventories", () => {
   const builders = exportedPathBuilders(catalog);
   const decisions = decisionWriters(catalog, pathReviews);
   const hooks = registeredHooks(source);
-  const tasks = audioAgentTasks();
+  const tasks = agentTaskArms();
   const sends = sendSites(catalog);
   const derived = derivedSites(catalog, types);
   const jobs = jobSurfaces(source);
@@ -1495,9 +1508,23 @@ describe("recording consent boundary inventories", () => {
     expect(hookProblems(hooks, source)).toEqual([]);
   });
 
-  test("A: every enabled audio agent task uses the lineage-only assembler", () => {
+  test("A: every enabled task arm uses the lineage-only assembler", () => {
     expect(inventoryProblems(tasks, taskReviews, source)).toEqual([]);
     expect(agentScopeProblems(source(`${PIPELINE}/agent-context.ts`))).toEqual([]);
+  });
+
+  test("a second reader arm in a reviewed stage requires its own review", () => {
+    const definitions = loadStudioAgentTasks();
+    const audio = definitions.cut.media?.audio;
+    if (!audio || !audio.reads[0]) throw new Error("cut audio reader is missing");
+    const changed = {
+      ...definitions,
+      cut: { ...definitions.cut, media: { audio: {
+        ...audio, reads: [...audio.reads, { ...audio.reads[0], role: "mix" as const, medium: "text" as const, subjects: "items" as const }],
+      } } },
+    };
+    expect(inventoryProblems(agentTaskArms(changed), taskReviews, source))
+      .toContain("task audio/cut/read/mix/text/items: not reviewed for recording consent");
   });
 
   test("S: every model and permit send has a current guard review", () => {
@@ -1520,7 +1547,7 @@ describe("recording consent boundary inventories", () => {
   });
 
   test("hosted text callers and individual audio reader registrations cannot evade review", () => {
-    expect(tasks).toContain("task cut read continuity");
+    expect(tasks).toContain("task audio/cut/read/continuity/audio/primary");
     const text = `import { runHostedTextCall as invoke } from "./hosted-text-call.ts"; function rogue() { invoke({ callModel: () => send() }); }`;
     const added = sendSites([{ file: "new-hosted.ts", sf: parse("new-hosted.ts", text) }]);
     expect(inventoryProblems(added.map((site) => site.key), {}, () => text))

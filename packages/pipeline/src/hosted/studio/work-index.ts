@@ -134,6 +134,18 @@ export interface StudioWorkRuntime {
  log(line: string): void;
 }
 
+type StudioWorkPort = {
+ [Key in keyof StudioWorkRuntime]-?: NonNullable<StudioWorkRuntime[Key]> extends (...args: never[]) => unknown ? Key : never;
+}[keyof StudioWorkRuntime];
+
+/** Includes inherited and imported callable types, not just methods written on this interface. */
+export const STUDIO_WORK_PORTS = {
+ clock: true, stepMedia: true, stepGeneration: true, afterWork: true, deliverJournalAct: true,
+ resumeGates: true, dispatchAgentWork: true, retireAgentReads: true, reconcileUnknown: true, settle: true,
+ resumeRendererWait: true, resumeStudyRequest: true, resumeAnimatic: true, resumeTranscriptions: true,
+ reclaimStaging: true, refreshChecks: true, accountsPage: true, productions: true, log: true,
+} as const satisfies Readonly<Record<StudioWorkPort, true>>;
+
 export interface StudioWorkSweep {
  readonly productions: number;
  readonly steps: number;

@@ -155,8 +155,9 @@ export async function addStudioRecording(rt: StudioRuntime, address: StudioAddre
    const stored = await rt.media.store.put({ ...address, unitId: "audio", operation: `upload:${input.hex}`, workEpoch: epoch }, input.bytes, input.mediaType, guard, undefined, epoch);
    if (stored.digest !== digest) throw new StateConflict("stored recording digest changed");
    const fenced = await fenceStudioWorkDatabase(rt.db, address, epoch);
-   const recordWrite = await prepareStudioArtifactWrite(fenced.db, { ...address, artifactId, type: "recording", baseRevision: null, content: null, digest, author: input.person, origin: "human_edit", summary: `Added recording ${recording.id}`, inputs: [] });
-   const setWrite = await prepareStudioArtifactWrite(fenced.db, { ...address, artifactId: "recording-set", type: "recording-set", baseRevision: set?.revision ?? null, content, author: input.person, origin: "human_edit", summary: "Updated the recording set", inputs: content.items.flatMap((item) => item.file ? [item.file] : []) });
+   const recordWrite = await prepareStudioArtifactWrite(fenced.db, { ...address, artifactId, type: "recording", baseRevision: null, content: null, digest, author: input.person, origin: "human_edit", summary: `Added recording ${recording.id}`, inputs: [], lineage: { from: "recording_intake" } });
+   const setRefs = content.items.flatMap((item) => item.file ? [item.file] : []);
+   const setWrite = await prepareStudioArtifactWrite(fenced.db, { ...address, artifactId: "recording-set", type: "recording-set", baseRevision: set?.revision ?? null, content, author: input.person, origin: "human_edit", summary: "Updated the recording set", inputs: setRefs, lineage: { from: "sources", refs: setRefs } });
    return await rt.db.transaction(async (tx) => {
     await guard(tx);
     const pending = buffered(tx);

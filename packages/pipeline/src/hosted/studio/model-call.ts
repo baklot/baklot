@@ -20,6 +20,7 @@ import { canonicalStateJson } from "../state-values.ts";
 import { StudioCallBudgetExceeded, StudioEditorialBudgetUnconfirmed } from "./call-budget.ts";
 import { admitStudioRequest, capIn, loadStudioAdmissionFacts, selectionDraftOver, sharedAddressDraftOver, storedRoutingOf, studioReadmissionRemaining, StudioAdmissionHeld, StudioCatalogChanged, type StudioReadmissionBound, type StudioSelectionPlan, type StudioStateFence } from "./admission.ts";
 import { studioArtifactFence } from "./artifact-store.ts";
+import { StudioConsentHeld } from "./audio/consent-fence.ts";
 import { assertStudioLease, type StudioAddress } from "./controller-core.ts";
 import { studioDigest, studioReviewHeadPath, type StudioInputRef, type StudioPreparedTransport } from "./contract.ts";
 import type { StudioGenerationClaim } from "./generation-claim.ts";
@@ -579,7 +580,7 @@ async function runStudioModelCall(db: StateDatabase, address: StudioAddress, cla
   const operation = begun.operation;
   if (operation.transportDigest !== prepared.transportDigest) throw new StateConflict("the model step is already reserved under another transport");
   /** The lease or production may have moved, but this cancellation still owns only its admitted terms and permit. */
-  const releaseOwnReservation = (nonce: string | null, extra: { readonly unconsumedDispatch?: boolean; readonly reason?: "catalog_changed" } = {}): Promise<void> =>
+  const releaseOwnReservation = (nonce: string | null, extra: { readonly unconsumedDispatch?: boolean; readonly refusedBeforeWire?: { readonly operationId: string; readonly nonce: string }; readonly reason?: "catalog_changed" } = {}): Promise<void> =>
    operations.cancelReservedOperation(operation.id, {
     ...extra,
     guard: async (tx, current) => {
@@ -630,18 +631,32 @@ async function runStudioModelCall(db: StateDatabase, address: StudioAddress, cla
   }
   let outcome: Awaited<ReturnType<StudioModelPort["send"]>>;
   let unsafeResponse = false;
+  let refusedBeforeWire: StudioConsentHeld | null = null;
+  const checkConsentBeforeWire = async (): Promise<void> => {
+   if (!options.callerGuard) return;
+   try { await db.transaction((tx) => options.callerGuard!(tx)); }
+   catch (error) {
+    if (error instanceof StudioConsentHeld) refusedBeforeWire = error;
+    throw error;
+   }
+  };
   try {
    await authorize();
-   if (options.callerGuard) await db.transaction((tx) => options.callerGuard!(tx));
+   await checkConsentBeforeWire();
    outcome = await withHostedExecution(() => withHostedSpendAuthority(async (observed: OperationTransport) => {
     if (operationTransportDigest(observed) !== prepared.transportDigest) throw new StateConflict("the submitted request differs from the permitted transport");
     await authorize();
-    if (options.callerGuard) await db.transaction((tx) => options.callerGuard!(tx));
+    await checkConsentBeforeWire();
    }, () => port.send({ operationClass: request.operationClass, transport: prepared.transport, handle: prepared.handle }, { apiKey: key })));
    if (outcome.ok) unsafeResponse = responseContainsCredential(outcome.receipt, key);
    if (outcome.ok && !unsafeResponse && (outcome.model !== prepared.chosen.model || (prepared.chosen.provider === "gemini" && (() => { try { const root: unknown = JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(outcome.receipt)); return isRecord(root) && typeof root["modelVersion"] === "string" && root["modelVersion"] !== prepared.chosen.model; } catch { return true; } })()))) throw new Error("provider model mismatch");
   } catch (error) {
    if (error instanceof StudioWorkStopped) throw error;
+   // Only the exact exception from our own pre-wire authorization proves the consumed permit was not sent.
+   if (refusedBeforeWire !== null && error === refusedBeforeWire) {
+    try { await releaseOwnReservation(permit.nonce, { refusedBeforeWire: permit }); } catch { reportCleanup("studio_model_reservation_release_failed", 1, operation.id); }
+    throw error;
+   }
    try { await markUnresolved(operation.id, permit.nonce); } catch { reportCleanup("studio_model_unknown_record_failed", 1, operation.id); }
    throw new StudioModelCallRefused("submission_unknown", operation.id, `the result was not recorded and the request will not be sent again (${messageOf(error)})`);
   }

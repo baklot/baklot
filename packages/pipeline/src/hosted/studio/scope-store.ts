@@ -9,7 +9,7 @@ import { validateStudioPointer, validateStudioRevision, type StudioPointer, type
 import { hostedProductionPath, StateConflict, type Json, type Production, type StateDatabase, type StateTransaction } from "../production-state.ts";
 import { canonicalStateJson, loadJsonValueByDigest, publishJsonValue, stateScopePath, studioProjectStateScope, StateValueIntegrityError, verifyPublishedJsonValueByDigest, type StateScope } from "../state-values.ts";
 import { assertStudioAssetGenerationSlotFree } from "./asset-generation-slot.ts";
-import { prepareStudioArtifactRevision, prepareStudioArtifactWrite, readStudioArtifact, STUDIO_REMOVED_DIGEST, studioPointerRemoved, StudioArtifactConflict, StudioArtifactRefused, writePreparedStudioArtifactRevisions, type StudioArtifactRead, type StudioFailure, type StudioPreparedArtifactRevision, type StudioPreparedArtifactWrite } from "./artifact-store.ts";
+import { prepareStudioArtifactRevision, prepareStudioArtifactWrite, readStudioArtifact, sealStudioArtifactRevision, STUDIO_REMOVED_DIGEST, studioPointerRemoved, StudioArtifactConflict, StudioArtifactRefused, writePreparedStudioArtifactRevisions, type StudioArtifactRead, type StudioFailure, type StudioPreparedArtifactRevision, type StudioPreparedArtifactWrite } from "./artifact-store.ts";
 import { studioArtifactIndexPath, studioArtifactPointerPath, studioDigest, type StudioArtifactIndex, type StudioArtifactSnapshot } from "./contract.ts";
 import { matchStudioArtifactId } from "./graph.ts";
 import { isImportedState } from "./imported-kind.ts";
@@ -21,6 +21,7 @@ import { parseStudioTitle, studioTitlePath } from "./title.ts";
 import type { StudioAddress } from "./controller-core.ts";
 import { assertStudioWorkActive } from "./resume-hold.ts";
 import { readCurrentStudioSharedFreeze } from "./shared-freeze.ts";
+import type { StudioArtifactLineage } from "./audio/lineage-classes.ts";
 
 export type { StudioLayer } from "../../../../core/src/studio/shared-freeze.ts";
 export type StudioWriteLayer = StudioLayer | { readonly kind: "production"; readonly productionId: string };
@@ -35,6 +36,7 @@ export type StudioLayerWrite = {
   readonly author: Principal;
   readonly origin: ChangeOrigin;
   readonly summary: string;
+  readonly lineage: StudioArtifactLineage;
   readonly proposalId?: string;
   readonly inputs?: readonly ArtifactRef[];
   readonly inputDigest?: string;
@@ -45,6 +47,7 @@ export type StudioLayerWrite = {
   readonly type: ArtifactType;
   readonly baseRevision: number;
   readonly author: Principal;
+  readonly lineage: StudioArtifactLineage;
   readonly proposalId: string;
   readonly remove: true;
   readonly content?: never;
@@ -384,14 +387,15 @@ async function prepareSharedRevision(tx: StateTransaction, accountId: string, pr
   const revision = (currentRevision ?? 0) + 1;
   const candidate: Record<string, unknown> = { artifactId, type, revision, digest, parentRevision: currentRevision, baseDigest: pointer?.digest ?? null, schemaVersion: object(content) ? content.schemaVersion : null, createdAt, author: write.author, origin: write.origin, summary: write.summary };
   if (write.proposalId !== undefined) candidate.proposalId = write.proposalId;
+  const sources = write.lineage?.from === "sources" ? write.lineage.refs : [];
   if (prepared.copiedFrom !== undefined && write.origin === "change_request") {
-    candidate.inputs = [{ artifactId: prepared.copiedFrom.artifactId, revision: prepared.copiedFrom.revision, digest: prepared.copiedFrom.digest }];
-  } else if (write.inputs !== undefined) candidate.inputs = [...write.inputs];
+    candidate.inputs = [{ artifactId: prepared.copiedFrom.artifactId, revision: prepared.copiedFrom.revision, digest: prepared.copiedFrom.digest }, ...sources];
+  } else if (write.inputs !== undefined || sources.length > 0) candidate.inputs = [...(write.inputs ?? []), ...sources];
   if (write.inputDigest !== undefined) candidate.inputDigest = write.inputDigest;
   if (prepared.copiedFrom !== undefined) candidate.copiedFrom = prepared.copiedFrom;
   const checked = validateStudioRevision(candidate);
   if (!checked.valid) refuse("revision record is not valid", checked.failures);
-  return { record: checked.value, revisionPath: studioLayerArtifactRevisionPath(accountId, layer, artifactId, revision), pointerPath, pointer: { schemaVersion: 1, artifactId, type, revision, digest }, previousPointer: pointer, indexPath, previousIndex: index };
+  return sealStudioArtifactRevision(tx, { record: checked.value, lineage: write.lineage, revisionPath: studioLayerArtifactRevisionPath(accountId, layer, artifactId, revision), pointerPath, pointer: { schemaVersion: 1, artifactId, type, revision, digest }, previousPointer: pointer, indexPath, previousIndex: index }, content, null);
 }
 
 /** Publishes first, then checks every fence and writes the whole batch in one transaction. */
@@ -438,7 +442,7 @@ export async function writeStudioLayerArtifacts(db: StateDatabase, accountId: st
         kind: "production", value: {
           removed: true, digest: published.digest, schemaVersion: null, write: {
             accountId, productionId: write.layer.productionId, artifactId: write.artifactId, type: write.type, baseRevision: write.baseRevision,
-            content: null, author: write.author, origin: "change_request", proposalId: write.proposalId, summary: "Shared with the project",
+            content: null, author: write.author, origin: "change_request", proposalId: write.proposalId, summary: "Shared with the project", lineage: write.lineage,
           }
         }
       });

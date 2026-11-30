@@ -87,36 +87,50 @@ export async function studioContentLineage(reader: Pick<StateTransaction, "get">
   return [...unique.values()].sort((a, b) => a.artifactId.localeCompare(b.artifactId) || a.revision - b.revision);
 }
 
-export type StudioLineageSource =
-  | { readonly from: "content" }
-  | { readonly from: "producer"; readonly producers: readonly string[] }
-  | { readonly from: "none"; readonly why: string };
+/** Find recording/take references and recorded-take digests visible anywhere in audio document content. */
+export async function studioVisibleTakeLineage(reader: Pick<StateTransaction, "get">, address: { readonly accountId: string; readonly productionId: string },
+  type: ArtifactType, content: unknown): Promise<ArtifactRef[]> {
+  const refs = await studioContentLineage(reader, address, type, content);
+  const digests = new Set<string>();
+  const visit = (value: unknown, depth: number): void => {
+    if (depth > 64 || value === null) return;
+    if (typeof value === "string") { if (DIGEST.test(value)) digests.add(value); return; }
+    if (Array.isArray(value)) { for (const item of value) visit(item, depth + 1); return; }
+    if (typeof value !== "object") return;
+    const item = value as Record<string, unknown>;
+    if (typeof item.artifactId === "string" && /^(take|bridge-take|voice-take)\//.test(item.artifactId)
+      && typeof item.revision === "number" && Number.isSafeInteger(item.revision) && item.revision > 0
+      && typeof item.digest === "string" && DIGEST.test(item.digest)) {
+      refs.push({ artifactId: item.artifactId, revision: item.revision, digest: item.digest });
+    }
+    for (const child of Object.values(item)) visit(child, depth + 1);
+  };
+  visit(content, 0);
+  if (digests.size > 0) {
+    for (const indexedType of ["recording", "take"] as const) {
+      const index = await reader.get<StudioArtifactIndex>(studioArtifactIndexPath(address.accountId, address.productionId, indexedType));
+      if (index === null) continue;
+      if (index.type !== indexedType || !index.entries || typeof index.entries !== "object" || Array.isArray(index.entries)) {
+        throw new StateValueIntegrityError("invalid take index");
+      }
+      for (const [artifactId, entry] of Object.entries(index.entries)) {
+        if (!entry || !Number.isSafeInteger(entry.revision) || entry.revision < 1 || typeof entry.digest !== "string" || !DIGEST.test(entry.digest)) {
+          throw new StateValueIntegrityError("invalid take index entry");
+        }
+        if (digests.has(entry.digest)) refs.push({ artifactId, revision: entry.revision, digest: entry.digest });
+      }
+    }
+  }
+  return [...new Map(refs.map((ref) => [`${ref.artifactId}@${ref.revision}:${ref.digest}`, ref] as const)).values()];
+}
+
+export { STUDIO_RECORDING_LINEAGE, type StudioLineageSource } from "./lineage-classes.ts";
 
 /**
- * Every type downstream of `recording` or `transcript` in the audio dependency graph, and where its lineage comes from. The inventory test computes
- * this set from the graph and fails when a type is missing here, an entry names an unreachable type, a `content` type is one `studioContentLineage`
- * does not read, or a `producer` does not set `inputs`.
+ * These outputs cannot change the plan read by a consent snapshot. Keep this fence exclusion independent of the
+ * exhaustive content classification: a planning document may contain words without ceasing to be a plan input.
  */
-export const STUDIO_RECORDING_LINEAGE: Readonly<Partial<Record<ArtifactType, StudioLineageSource>>> = {
-  "recording-set": { from: "content" },
-  transcript: { from: "content" },
-  timeline: { from: "content" },
-  "sound-edit": { from: "content" },
-  "edit-decision": { from: "producer", producers: ["packages/pipeline/src/hosted/studio/edit-decision.ts#rederiveStudioEditDecision"] },
-  mix: { from: "producer", producers: ["packages/pipeline/src/hosted/studio/agent-candidates.ts#bindCandidateInputDigests"] },
-  titles: { from: "producer", producers: ["packages/pipeline/src/hosted/studio/agent-candidates.ts#bindCandidateInputDigests"] },
-  captions: { from: "producer", producers: ["packages/pipeline/src/hosted/studio/editorial/captions.ts#writeStudioCaptions"] },
-  "cut-proxy": { from: "producer", producers: ["packages/pipeline/src/hosted/studio/editorial/advance.ts#advanceEditorial"] },
-  "program-mix": { from: "producer", producers: ["packages/pipeline/src/hosted/studio/editorial/finishing-advance.ts#advanceFinishing"] },
-  "finished-cut": { from: "none", why: "Written only by a picture production's cut render; a sound-only production's final program is program-mix." },
-  master: { from: "none", why: "No writer exists in this tree; the delivery lane must name its program in inputs (contract 4.8 of the consent boundary)." },
-  "delivery-manifest": { from: "none", why: "No writer exists in this tree; the delivery lane must name what it packages in inputs (contract 4.8 of the consent boundary)." },
-};
-
-/**
- * The types made from recordings and transcripts. A consent snapshot fences the artifacts the *plan* is read from; these types cannot change a plan,
- * and a transcript or a render written while a review copy is being made must not move that fence (it read as missing consent).
- */
-export const STUDIO_RECORDING_DERIVED_TYPES: ReadonlySet<ArtifactType> = new Set(
-  (Object.keys(STUDIO_RECORDING_LINEAGE) as ArtifactType[]).filter((type) => type !== "recording-set"),
-);
+export const STUDIO_RECORDING_DERIVED_TYPES: ReadonlySet<ArtifactType> = new Set([
+  "transcript", "timeline", "sound-edit", "edit-decision", "mix", "titles", "captions", "cut-proxy", "program-mix",
+  "finished-cut", "master", "delivery-manifest",
+]);

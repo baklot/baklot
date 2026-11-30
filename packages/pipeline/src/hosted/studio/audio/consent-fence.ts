@@ -52,6 +52,39 @@ export async function assertStudioConsentFence(reader: Pick<StateTransaction, "g
   if (!held.covered) throw new StudioConsentHeld(held.reason, held.withdrawnAt);
 }
 
+const clearanceBrand: unique symbol = Symbol("studio-consent-clearance");
+/** A single act, issued only while the transaction's consent check is in scope. */
+export type StudioConsentClearance = { readonly [clearanceBrand]: true };
+const clearances = new WeakMap<StudioConsentClearance, {
+  readonly reader: Pick<StateTransaction, "get">;
+  readonly accountId: string;
+  readonly productionId: string;
+}>();
+
+/**
+ * Check before the transaction's first write. The clearance expires as soon as the callback finishes,
+ * even when it throws, and a capability may consume it only once for this transaction and production.
+ */
+export async function withStudioConsentClearance<T>(
+  reader: Pick<StateTransaction, "get">, address: StudioAddress, at: string, fence: StudioConsentFence,
+  act: (clearance: StudioConsentClearance) => Promise<T>,
+): Promise<T> {
+  await assertStudioConsentFence(reader, address, at, fence);
+  const clearance: StudioConsentClearance = { [clearanceBrand]: true };
+  clearances.set(clearance, { reader, accountId: address.accountId, productionId: address.productionId });
+  try { return await act(clearance); }
+  finally { clearances.delete(clearance); }
+}
+
+/** Called by the raw capability immediately before its one transaction-local act. */
+export function consumeStudioConsentClearance(clearance: StudioConsentClearance, reader: Pick<StateTransaction, "get">, address: StudioAddress): void {
+  const binding = clearances.get(clearance);
+  if (!binding || binding.reader !== reader || binding.accountId !== address.accountId || binding.productionId !== address.productionId) {
+    throw new StateConflict("recording consent clearance unavailable");
+  }
+  clearances.delete(clearance);
+}
+
 /** An advisory read in its own transaction, for a choice that must not wait for the commit. The commit still runs the fence. */
 export async function studioConsentCovered(rt: { readonly db: StateDatabase; readonly clock?: () => number }, address: StudioAddress, lineage: StudioAudioConsentScope): Promise<boolean> {
   const fence = await prepareStudioConsentFence(rt, address, lineage);
