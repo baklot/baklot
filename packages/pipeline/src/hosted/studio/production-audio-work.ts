@@ -257,7 +257,6 @@ export async function stepStudioAudio(ctx: StudioAudioStepContext): Promise<Stud
         continue;
       }
       const assertRecovery = async (tx: StateTransaction) => {
-        if (recoveredBudget === null) return;
         const liveOwed = await readStudioAudioOwed(tx, address, stage, listed.units, plan);
         const txRuntime = { ...rt, db: { get: tx.get.bind(tx), listActions: rt.db.listActions.bind(rt.db), transaction: rt.db.transaction.bind(rt.db) } };
         const requested = await readStudioRequestedUnits(txRuntime, address, stage, (candidate) => {
@@ -267,7 +266,9 @@ export async function stepStudioAudio(ctx: StudioAudioStepContext): Promise<Stud
         const fromNotes = liveOwed?.units.get(unit.key);
         const words = fromNotes === undefined ? null : requested?.get(unit.key)?.steering ?? fromNotes;
         const steering = words === "" ? null : words;
-        if (await recovery.studioAudioRecoveryBudget(tx, address, { ...recoveryInput, owed: liveOwed, steering }) !== recoveredBudget) throw new StateConflict("the audio work changed");
+        const liveAsk = fromNotes === undefined ? null : { steering, at: liveOwed!.at };
+        if (studioDigest(liveAsk) !== studioDigest(ask) || liveOwed?.callId !== owed?.callId
+          || (recoveredBudget !== null && await recovery.studioAudioRecoveryBudget(tx, address, { ...recoveryInput, owed: liveOwed, steering }) !== recoveredBudget)) throw new StateConflict("the audio work changed");
       };
       // The speaker's own rights: the voice this line is made in must be covered for it, under the terms of the production's use, and the use is recorded.
       const voiceRights = stage === "voice" && unit.speakerId !== null ? { speakerId: unit.speakerId, commercial: state.policy.nonCommercial !== true, lineId: unit.mediaUnit.id } : undefined;
@@ -310,7 +311,7 @@ export async function stepStudioAudio(ctx: StudioAudioStepContext): Promise<Stud
         continue;
       }
       try {
-        const queued = await enqueueStudioMediaJob(rt.db, address, input, { ...(rt.clock === undefined ? {} : { clock: rt.clock }), expectedWorkEpoch: ctx.epoch, spendBudgetId: budgetId, ...(recoveredBudget === null ? {} : { guard: assertRecovery }) });
+        const queued = await enqueueStudioMediaJob(rt.db, address, input, { ...(rt.clock === undefined ? {} : { clock: rt.clock }), expectedWorkEpoch: ctx.epoch, spendBudgetId: budgetId, guard: assertRecovery });
         return { kept: [], enqueued: [queued.actionId] };
       } catch (error) {
         if (holdOfError(ctx, unit, error) === "waiting") return { kept: [], enqueued: [] };

@@ -286,6 +286,48 @@ describe("audio stages recover a make held without a price", () => {
     expect(sent).toHaveLength(1);
     expect(sent[0]).toMatchObject({ kind: "sound_effect", description: expect.stringContaining("Current direction.") });
   });
+  test("a newer agent request at enqueue refuses an already-confirmed sound make", async () => {
+    const base = await audioWorld({ sound: true });
+    const world: World = { ...base, rt: { ...base.rt, catalog: audioCatalog().entries } };
+    await setCaps(world, { "final-voice": CAP, score: CAP, "sound-effect": CAP });
+    await acceptAudioInputs(world);
+    for (let turn = 0; turn < 10; turn++) {
+      const id = (await step(world)).enqueued[0];
+      if (!id) break;
+      await finishMediaAction(world, id);
+    }
+    await sendBackAudioStage(world, "sound", [null], "The first request.");
+    const candidate = studioAgentCandidateSchema.parse({
+      ...generationFixture, productionId: ADDRESS.productionId, stageId: "sound",
+      generation: { unit: "audio", steeringNote: "First direction.", requirements: [] },
+      createdAt: new Date(clock() + 120_000).toISOString(),
+    });
+    await world.db.transaction(async (tx) => {
+      tx.set(agentCandidatePath(ADDRESS, candidate.candidateId), candidate);
+      tx.set(agentCandidateHeadPath(ADDRESS, "sound"), { schemaVersion: 1, format: "studio-agent-candidate-head-v1", candidateId: candidate.candidateId });
+    });
+    let raced = false;
+    const raceDb: StateDatabase = {
+      get: world.db.get.bind(world.db), listActions: world.db.listActions.bind(world.db),
+      transaction: <T>(body: (tx: StateTransaction) => Promise<T>) => world.db.transaction((tx) => body({
+        ...tx,
+        async get<V>(path: string): Promise<V | null> {
+          if (path === agentCandidatePath(ADDRESS, candidate.candidateId)) {
+            raced = true;
+            return { ...candidate, generation: { ...candidate.generation!, steeringNote: "New direction." } } as V;
+          }
+          return tx.get<V>(path);
+        },
+      })),
+    };
+    const racedWorld: World = { ...world, rt: { ...world.rt, db: raceDb } };
+    expect((await step(racedWorld)).enqueued).toEqual([]);
+    expect(raced).toBe(true);
+    expect(await outstandingStudioActions(world.db, ADDRESS)).toEqual([]);
+    const id = (await step(world)).enqueued[0];
+    if (!id) throw new Error("the current request did not queue");
+    expect((await mediaPayloadOf(world, id)).draft).toMatchObject({ kind: "sound_effect", description: expect.stringContaining("First direction.") });
+  });
 });
 
 describe("P5: the price the stage prints is the confirmed price the call carries", () => {
