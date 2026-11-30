@@ -45,9 +45,11 @@ function scoreCover(selected: readonly StudioCoverCandidate[], universe: readonl
   const prices = selected.filter((candidate) => candidate.covers.includes(kind)).map((candidate) => priceOf(candidate.provider, kind));
   for (const price of prices) if (price !== null && (!Number.isSafeInteger(price) || price < 0)) throw new Error("invalid reference price");
   // If any competing quote is unknown, the cheapest of those offers is unknown too.
-  if (prices.length === 0 || prices.some((price) => price === null)) unknown++;
-  const known = prices.filter((price): price is number => price !== null);
-  if (known.length > 0) sum += Math.min(...known);
+  if (prices.length === 0 || prices.some((price) => price === null)) {
+   unknown++;
+  } else {
+   sum += Math.min(...prices as number[]);
+  }
   if (!Number.isSafeInteger(sum)) throw new Error("reference price total is too large");
  }
  return { unknown, sum, ids: selected.map((candidate) => candidate.provider).sort(byteCompare) };

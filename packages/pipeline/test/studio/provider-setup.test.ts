@@ -25,6 +25,16 @@ test("set cover chooses provider count before known prices and then total price 
  ];
  expect(studioSmallestCover(kinds, pair, (provider) => ({ a: 10, b: 20, c: 1, d: 1 })[provider] ?? null)).toEqual(["c", "d"]);
  expect(studioSmallestCover(kinds, pair, (provider) => provider === "c" ? null : 1)).toEqual(["a", "b"]);
+ const overlap: StudioCoverCandidate[] = [
+  { provider: "a", covers: ["shots", "stills"] }, { provider: "b", covers: ["stills", "speech"] },
+  { provider: "c", covers: ["shots", "stills"] }, { provider: "d", covers: ["stills", "speech"] },
+ ];
+ expect(studioSmallestCover(kinds, overlap, (provider, kind) => {
+  if ((provider === "b" || provider === "d") && kind === "stills") return null;
+  if (kind === "speech") return 1;
+  if (provider === "a") return kind === "shots" ? 3 : 1;
+  return kind === "shots" ? 1 : 100;
+ })).toEqual(["b", "c"]);
  expect(() => studioSmallestCover(["shots"], [{ provider: "a", covers: ["stills"] }], () => null)).toThrow("cannot cover");
  expect(() => studioSmallestCover(["shots"], [{ provider: "a", covers: ["shots"] }], () => -1)).toThrow("invalid reference price");
 });
