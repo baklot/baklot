@@ -516,14 +516,15 @@ test("[R3-9] a superseded finish is refused; the current release takes over afte
  const runtimeC: StudioAdvanceRuntime = { ...runtimeB, release: releaseC };
  await deploy(db, "101");
  let deployedC = false;
- // B claims its check, and C's deploy records its generation right after the claim commits: B's measurement still runs, but B can record nothing.
+ // B claims its check, and C's deploy records its generation right after the claim commits: B stops at its next transaction (a read inside one counts), before its instrument sends.
  const watching = watched(db, async () => {
   if (!deployedC && (await gateActionsOf(db)).some((action) => action.status === "running")) { deployedC = true; await deploy(db, "102"); }
  });
  const finished: unknown = await refreshStudioChecks(as(watching, "101"), ADDRESS, { ...runtimeB, release: releaseB }).then(() => null, (error: unknown) => error);
  expect(deployedC).toBe(true);
  expect(finished).toBeInstanceOf(StudioRefreshSuperseded);
- // B stopped at its first transaction after C's deploy, which may be a read inside one: it need not have reached the instrument, and recorded nothing either way.
+ // The measurement port, which stands for the inspection worker, was never called: the instrument sent nothing, and B recorded nothing either.
+ expect(spy.calls).toEqual([]);
  expect(await stillEvidenceOf(db, releaseB)).toEqual([]);
  const abandoned = await gateActionsOf(db);
  expect(abandoned.some((action) => action.status === "running")).toBe(true);

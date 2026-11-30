@@ -11,7 +11,7 @@ import type { StudioGateRelease } from "../../../packages/core/src/studio/gate-r
 import { MemoryStateDatabase } from "../../../packages/pipeline/src/hosted/memory-state.ts";
 import { readOperationLedger } from "../../../packages/pipeline/src/hosted/operation-ledger.ts";
 import { shotUnit, type StudioRuntime } from "../../../packages/pipeline/src/hosted/studio/contract.ts";
-import { enqueueStudioGateAction } from "../../../packages/pipeline/src/hosted/studio/controller.ts";
+import { enqueueStudioGateAction, readStudioProductionView } from "../../../packages/pipeline/src/hosted/studio/controller.ts";
 import { assemblyEditJudge } from "../../../packages/pipeline/src/hosted/studio/instruments/edit-validity-judge.ts";
 import type { StudioMeasurePort, StudioMeasureRequest } from "../../../packages/pipeline/src/hosted/studio/instruments/media/port.ts";
 import { owedStudioFreeChecks } from "../../../packages/pipeline/src/hosted/studio/loop.ts";
@@ -149,6 +149,33 @@ describe("the finished render's evidence reaches the assembly check when the ref
     expect(actionsOf("assembly")).toBeGreaterThan(assemblyBefore);
     expect(reads).toBeGreaterThan(0);
   }, 180_000);
+
+  // Round 3 test 21, the part that can be built on F3: on the release where cut_lock's instrument decides on committed controls, the refresh re-decides the cut lock after its pin moved.
+  // The assembly half is not built: F3's cut opens with a composite (SH01), which programOtio refuses (timeline-file.ts:49), so no finished render the loader accepts exists for it.
+  test("[R3-21a] after a deploy moves the cut lock's pins, the refresh re-decides it on committed controls, with no new approval", async () => {
+    const spend: Spend = (run) => withSpendGrant(grantTestSpend(), run);
+    const { db, release } = await seedWorld({ editorialPolicy: true });
+    await lockIntent(db, release);
+    await passAllShots(db, runtimeOf(release, spend), release);
+    await passAudio(db, release);
+    const takes = await takeRefs(db, ["SH02", "SH03", "SH04"]);
+    await writeCut(db, takes);
+    await passCutLock(db, release, takes);
+    const moved = movedPins(release, "cut", ["cut_lock"], "release-b");
+    const studio: StudioRuntime = { ...studioOf(db as MemoryStateDatabase, moved), editJudge: assemblyEditJudge };
+    const before = await readStudioProductionView(db, ADDRESS, moved);
+    const reviewBefore = JSON.stringify(before.review);
+    const live = before.evaluation?.units.find((unit) => unit.unit.id === "cut")?.instrumentBindings["cut_lock"]?.free;
+    expect((before.run?.evidence ?? []).some((item) => item.unitId === "cut" && item.gate === "cut_lock" && item.authority === "instrument" && studioDigest(item.binding) === studioDigest(live))).toBe(false);
+    await studioRefreshChecksOf(studio)(db, ADDRESS, { untilMs: clock() + 60_000, expectedEpoch: null }).catch((error: unknown) => { if (!(error instanceof StudioRefreshIncomplete)) throw error; });
+    const after = await readStudioProductionView(db, ADDRESS, moved);
+    const evidence = (after.run?.evidence ?? []).filter((item) => item.unitId === "cut" && item.gate === "cut_lock" && item.authority === "instrument" && studioDigest(item.binding) === studioDigest(live));
+    expect(evidence).toHaveLength(1);
+    expect(evidence[0]?.instrumentAvailable).toBe(true);
+    // It decides: the check is not advisory, so the displayed gate status can follow it.
+    expect(evidence[0]?.decides).not.toBe(false);
+    expect(JSON.stringify(after.review)).toBe(reviewBefore);
+  }, 300_000);
 });
 
 describe("the release refresh never makes a metered read", () => {
