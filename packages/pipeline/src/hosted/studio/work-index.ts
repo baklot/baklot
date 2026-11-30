@@ -102,23 +102,50 @@ export type StudioWorkStep = "sent" | "polled" | "finished" | "held" | "nothing"
  * `expectedEpoch` is the work epoch the sweep fenced the database to.
  */
 export type StudioRefreshChecksPort = (
-  db: StateDatabase,
-  address: StudioAddress,
-  options: { readonly untilMs: number; readonly expectedEpoch: string | null },
+ db: StateDatabase,
+ address: StudioAddress,
+ options: { readonly untilMs: number; readonly expectedEpoch: string | null },
 ) => Promise<void>;
 /** No new check may start before untilMs, or every owed check is held by another live claim. The sweep records "pending" and writes no marker. */
 export class StudioRefreshDeferred extends Error {
-  constructor(message = "release refresh deferred") {
-    super(message);
-    this.name = "StudioRefreshDeferred";
-  }
+ constructor(message = "release refresh deferred") {
+  super(message);
+  this.name = "StudioRefreshDeferred";
+ }
 }
 /** A pass ended with a free check still owed, or with waiting steps. The sweep records "failure" with backoff. */
 export class StudioRefreshIncomplete extends Error {
-  constructor(readonly owed: readonly { readonly unitId: string; readonly gate: string }[], readonly waiting: readonly StudioAdvanceWait[]) {
-    super(`release refresh incomplete: ${owed.length} owed, ${waiting.length} waiting`);
-    this.name = "StudioRefreshIncomplete";
-  }
+ constructor(readonly owed: readonly { readonly unitId: string; readonly gate: string }[], readonly waiting: readonly StudioAdvanceWait[]) {
+  super(`release refresh incomplete: ${owed.length} owed, ${waiting.length} waiting`);
+  this.name = "StudioRefreshIncomplete";
+ }
+}
+
+/**
+ * Whether this process is still the one the deploy generation names (hold-writer-cutover.ts studioRolloutFenceOf). It reads through the reader it is
+ * given, so a transaction's read is part of that transaction.
+ */
+export type StudioRefreshFence = (reader: Pick<StateTransaction, "get">) => Promise<boolean>;
+/** A deploy that started after this process superseded it, so a write of its release refresh was refused. Deliberately not a StateConflict: nothing retries or maps it. */
+export class StudioRefreshSuperseded extends Error {
+ constructor(message = "a later deploy superseded this process") {
+  super(message);
+  this.name = "StudioRefreshSuperseded";
+ }
+}
+/**
+ * `db` with the fence read first inside every transaction it opens, so a write of the release refresh commits only while this process is current.
+ * Reads outside a transaction pass through: a read changes nothing.
+ */
+export function studioRefreshFencedDatabase(db: StateDatabase, fence: StudioRefreshFence): StateDatabase {
+ return {
+  get: db.get.bind(db),
+  listActions: db.listActions.bind(db),
+  transaction: <T>(body: (tx: StateTransaction) => Promise<T>) => db.transaction(async (tx) => {
+   if (!await fence(tx)) throw new StudioRefreshSuperseded();
+   return body(tx);
+  }),
+ };
 }
 
 /**
@@ -152,6 +179,8 @@ export interface StudioWorkRuntime {
  resumeTranscriptions?(address: StudioAddress, expectedEpoch: string | null, untilMs: number): Promise<void>;
  reclaimStaging?(untilMs: number): Promise<StudioStagingReclaim>;
  refreshChecks?: StudioRefreshChecksPort;
+ /** The release refresh is available only with this, `refreshChecks` and `accountsPage`: every write it makes is passed through it. */
+ refreshFence?: StudioRefreshFence;
  accountsPage?(after: string | null, limit: number): Promise<readonly string[]>;
  productions(accountId: string): Promise<readonly string[]>;
  log(line: string): void;
@@ -163,7 +192,7 @@ export interface StudioWorkSweep {
  readonly settled: number;
  readonly released: number;
  readonly orphansRemoved: number;
- readonly refresh: { readonly state: "unavailable" | "partial" | "complete"; readonly refreshed: number; readonly failed: number };
+ readonly refresh: { readonly state: "unavailable" | "partial" | "complete" | "superseded"; readonly refreshed: number; readonly failed: number };
 }
 
 export interface StudioStagingReclaim {
@@ -895,21 +924,52 @@ async function recordRefresh(rt: StudioWorkRuntime, expected: ReleaseCursor, add
  });
 }
 
-/** What one scan observed, for the sweep's report line: pages of accounts it read, and whether the cursor or an account page could not be read. */
-export interface StudioRefreshTrace { pages: number; unavailable: boolean }
+/**
+ * What one scan observed, for the sweep's report line: how many times it moved the cursor or recorded a production (a read of a page is not
+ * progress, because the cursor does not move until a production is reached), and whether the cursor or an account page could not be read.
+ */
+export interface StudioRefreshTrace { advanced: number; unavailable: boolean }
+
+/** What the sweep read of the release's refresh before it split its budget: the one cursor read, and whether the deploy generation still names this process. */
+export interface StudioRefreshOpening {
+ /** The budget only the refresh may use: none once the scan finished for this release, or when a later deploy has superseded this process. */
+ readonly windowMs: number;
+ /** The scan finished for this release, as that cursor read saw it. A finished scan never reopens for the same key. */
+ readonly complete: boolean;
+ readonly superseded: boolean;
+}
 
 /** The cursor is a scan position, not proof of success. Failed checks remain pending for a later cycle. */
-export async function refreshStudioReleases(rt: StudioWorkRuntime, options: { readonly untilMs: number; readonly trace?: StudioRefreshTrace }): Promise<StudioWorkSweep["refresh"]> {
- if (!rt.refreshChecks || !rt.accountsPage) return { state: "unavailable", refreshed: 0, failed: 0 };
+export async function refreshStudioReleases(rt: StudioWorkRuntime, options: { readonly untilMs: number; readonly trace?: StudioRefreshTrace; readonly opening?: StudioRefreshOpening }): Promise<StudioWorkSweep["refresh"]> {
+ if (!rt.refreshChecks || !rt.accountsPage || !rt.refreshFence) return { state: "unavailable", refreshed: 0, failed: 0 };
  if (!Number.isSafeInteger(options.untilMs) || options.untilMs < 0) throw new StateConflict("invalid release refresh deadline");
+ if (options.opening?.superseded === true) return { state: "superseded", refreshed: 0, failed: 0 };
+ if (options.opening?.complete === true) return { state: "complete", refreshed: 0, failed: 0 };
+ // Every transaction the scan opens, and every one the port opens on the database it is handed, reads the deploy generation first.
+ const fenced: StudioWorkRuntime = { ...rt, db: studioRefreshFencedDatabase(rt.db, rt.refreshFence) };
+ const tally = { refreshed: 0, failed: 0 };
+ try { return await scanReleases(fenced, options, tally); }
+ catch (error) {
+  if (!(error instanceof StudioRefreshSuperseded)) throw error;
+  rt.log("studio release refresh superseded by a later deploy");
+  return { state: "superseded", ...tally };
+ }
+}
+
+async function scanReleases(rt: StudioWorkRuntime, options: { readonly untilMs: number; readonly trace?: StudioRefreshTrace }, tally: { refreshed: number; failed: number }): Promise<StudioWorkSweep["refresh"]> {
+ if (!rt.refreshChecks || !rt.accountsPage) return { state: "unavailable", refreshed: 0, failed: 0 };
  const path = studioReleaseRefreshPath(rt.releaseKey);
- let refreshed = 0, failed = 0;
+ const move = async (expected: ReleaseCursor, next: ReleaseCursor): Promise<ReleaseCursor | null> => {
+  const saved = await moveCursor(rt, expected, next);
+  if (saved !== null && options.trace) options.trace.advanced++;
+  return saved;
+ };
  while (rt.clock() < options.untilMs) {
   let cursor: ReleaseCursor;
   try { cursor = refreshCursor(await rt.db.get<StoredReleaseCursor>(path), rt.releaseKey); }
-  catch { rt.log("studio release refresh cursor unavailable"); if (options.trace) options.trace.unavailable = true; return { state: "partial", refreshed, failed: failed + 1 }; }
-  if (cursor.complete) return { state: "complete", refreshed, failed };
-  if (options.untilMs - rt.clock() < REFRESH_PAGE_BUDGET_MS) return { state: "partial", refreshed, failed };
+  catch { rt.log("studio release refresh cursor unavailable"); if (options.trace) options.trace.unavailable = true; return { state: "partial", refreshed: tally.refreshed, failed: tally.failed + 1 }; }
+  if (cursor.complete) return { state: "complete", ...tally };
+  if (options.untilMs - rt.clock() < REFRESH_PAGE_BUDGET_MS) return { state: "partial", ...tally };
   let page: readonly string[];
   try {
    page = await rt.accountsPage(cursor.accountAfter, REFRESH_PAGE_SIZE);
@@ -918,18 +978,17 @@ export async function refreshStudioReleases(rt: StudioWorkRuntime, options: { re
   } catch {
    rt.log("studio release refresh accounts unavailable");
    if (options.trace) options.trace.unavailable = true;
-   return { state: "partial", refreshed, failed: failed + 1 };
+   return { state: "partial", refreshed: tally.refreshed, failed: tally.failed + 1 };
   }
-  if (options.trace) options.trace.pages++;
-  if (cursor.current && page.length === 0) return { state: "partial", refreshed, failed: failed + 1 };
+  if (cursor.current && page.length === 0) return { state: "partial", refreshed: tally.refreshed, failed: tally.failed + 1 };
   const accounts = cursor.current
    ? [cursor.current.accountId, ...page.filter((id) => id > cursor.current!.accountId)]
    : page;
   let moved = false;
   for (const accountId of accounts) {
-   if (rt.clock() >= options.untilMs) return { state: "partial", refreshed, failed };
+   if (rt.clock() >= options.untilMs) return { state: "partial", ...tally };
    if (cursor.current === null) {
-    const next = await moveCursor(rt, cursor, { ...cursor, current: { accountId, productionAfter: null } });
+    const next = await move(cursor, { ...cursor, current: { accountId, productionAfter: null } });
     if (!next) { moved = true; break; }
     cursor = next;
    }
@@ -940,8 +999,8 @@ export async function refreshStudioReleases(rt: StudioWorkRuntime, options: { re
     if (new Set(productions).size !== productions.length || productions.some((id) => typeof id !== "string" || !id)) throw new StateConflict("invalid production index");
    } catch {
     rt.log("studio release refresh account unavailable");
-    failed++;
-    const next = await moveCursor(rt, cursor, { ...cursor, accountAfter: accountId, current: null, pending: cursor.pending + 1 });
+    tally.failed++;
+    const next = await move(cursor, { ...cursor, accountAfter: accountId, current: null, pending: cursor.pending + 1 });
     if (!next) moved = true;
     else cursor = next;
     if (moved) break;
@@ -951,7 +1010,7 @@ export async function refreshStudioReleases(rt: StudioWorkRuntime, options: { re
     const current = cursor.current;
     if (current === null || current.accountId !== accountId) { moved = true; break; }
     if (current.productionAfter !== null && productionId <= current.productionAfter) continue;
-    if (rt.clock() >= options.untilMs) return { state: "partial", refreshed, failed };
+    if (rt.clock() >= options.untilMs) return { state: "partial", ...tally };
     const address = { accountId, productionId };
     const markerPath = `${hostedProductionPath(accountId, productionId)}/releaseRefresh/${rt.releaseKey.slice(7)}`;
     let marker: RefreshMarker | null;
@@ -964,8 +1023,8 @@ export async function refreshStudioReleases(rt: StudioWorkRuntime, options: { re
      workFence = fence;
     } catch {
      rt.log(`studio release refresh failed: ${productionId}`);
-     failed++;
-     const next = await moveCursor(rt, cursor, { ...cursor, current: { accountId, productionAfter: productionId }, pending: cursor.pending + 1 });
+     tally.failed++;
+     const next = await move(cursor, { ...cursor, current: { accountId, productionAfter: productionId }, pending: cursor.pending + 1 });
      if (!next) { moved = true; break; }
      cursor = next;
      continue;
@@ -977,23 +1036,26 @@ export async function refreshStudioReleases(rt: StudioWorkRuntime, options: { re
     else if ((marker?.state === "running" && marker.untilMs > rt.clock() - rt.maxClockSkewMs) ||
      (marker?.state === "failed" && marker.format === "studio-release-refresh-marker-v2" && marker.nextAtMs > rt.clock())) outcome = "pending";
     else {
-     if (rt.clock() >= options.untilMs) return { state: "partial", refreshed, failed };
+     if (rt.clock() >= options.untilMs) return { state: "partial", ...tally };
      try {
       const scoped = await fenceStudioWorkDatabase(rt.db, address, workFence.epoch);
       await rt.refreshChecks(scoped.db, address, { untilMs: options.untilMs, expectedEpoch: workFence.epoch });
       outcome = "success";
      } catch (error) {
+      // A superseded process stops here: the production in hand gets no marker, and nothing after it is scanned.
+      if (error instanceof StudioRefreshSuperseded) throw error;
       if (error instanceof StudioWorkStopped || error instanceof StudioRefreshDeferred) outcome = "pending";
-      else { failed++; outcome = "failure"; rt.log(`studio release refresh failed: ${productionId}`); }
+      else { tally.failed++; outcome = "failure"; rt.log(`studio release refresh failed: ${productionId}`); }
      }
     }
     const recorded = await recordRefresh(rt, cursor, address, outcome, workFence.epoch);
     if (!recorded) { moved = true; break; }
+    if (options.trace) options.trace.advanced++;
     cursor = recorded.cursor;
-    if (recorded.refreshed) refreshed++;
+    if (recorded.refreshed) tally.refreshed++;
    }
    if (moved) break;
-   const next = await moveCursor(rt, cursor, { ...cursor, accountAfter: accountId, current: null });
+   const next = await move(cursor, { ...cursor, accountAfter: accountId, current: null });
    if (!next) { moved = true; break; }
    cursor = next;
   }
@@ -1004,12 +1066,12 @@ export async function refreshStudioReleases(rt: StudioWorkRuntime, options: { re
    ? { ...cursor, complete: true }
    : { ...cursor, cycle: cursor.cycle + 1, accountAfter: null, current: null, refreshed: 0, pending: 0 };
   if (!Number.isSafeInteger(next.cycle)) throw new StateConflict("release refresh cycle overflow");
-  const saved = await moveCursor(rt, cursor, next);
+  const saved = await move(cursor, next);
   if (!saved) continue;
-  if (quiet) return { state: "complete", refreshed, failed };
-  if (cursor.pending > 0) return { state: "partial", refreshed, failed };
+  if (quiet) return { state: "complete", ...tally };
+  if (cursor.pending > 0) return { state: "partial", ...tally };
  }
- return { state: "partial", refreshed, failed };
+ return { state: "partial", ...tally };
 }
 
 interface WorkCounts {
@@ -1368,26 +1430,38 @@ async function readPassEpoch(db: StateDatabase, address: StudioAddress): Promise
 }
 
 /**
- * How much of the sweep's budget only the release refresh may use. A scan that already finished for this release needs none, and is read
- * as one document; a cursor that cannot be read keeps the window, because the refresh then reports it and must be able to try.
+ * What the sweep reads before it splits its budget, and the one place it reads the release's cursor ahead of the scan. A process the deploy
+ * generation no longer names refreshes nothing, so it keeps no window: ordinary work gets the whole budget. A scan that already finished for
+ * this release needs no window either, and the scan is not read a second time; a cursor that cannot be read keeps the window, because the
+ * refresh then reports it and must be able to try.
  */
-async function refreshWindowMs(rt: StudioWorkRuntime): Promise<number> {
- if (!rt.refreshChecks || !rt.accountsPage) return 0;
- try { return refreshCursor(await rt.db.get<StoredReleaseCursor>(studioReleaseRefreshPath(rt.releaseKey)), rt.releaseKey).complete ? 0 : REFRESH_RESERVE_MS; }
- catch { return REFRESH_RESERVE_MS; }
+async function openRefresh(rt: StudioWorkRuntime): Promise<StudioRefreshOpening> {
+ if (!rt.refreshChecks || !rt.accountsPage || !rt.refreshFence) return { windowMs: 0, complete: false, superseded: false };
+ let current = true;
+ try { current = await rt.refreshFence(rt.db); } catch { current = true; }
+ if (!current) return { windowMs: 0, complete: false, superseded: true };
+ try {
+  const complete = refreshCursor(await rt.db.get<StoredReleaseCursor>(studioReleaseRefreshPath(rt.releaseKey)), rt.releaseKey).complete;
+  return { windowMs: complete ? 0 : REFRESH_RESERVE_MS, complete, superseded: false };
+ } catch { return { windowMs: REFRESH_RESERVE_MS, complete: false, superseded: false }; }
 }
 
-/** What the sweep's report line says the release scan did: finished, made progress, was cut before it read a page, or could not read the cursor or the accounts. */
-function scanOf(refresh: StudioWorkSweep["refresh"], trace: StudioRefreshTrace): "complete" | "partial" | "skipped" | "unavailable" {
+/**
+ * What the sweep's report line says the release scan did: finished, was superseded by a later deploy, could not read the cursor or the accounts,
+ * moved the cursor or recorded a production, or was cut before it did any of those (reading a page moves nothing).
+ */
+function scanOf(refresh: StudioWorkSweep["refresh"], trace: StudioRefreshTrace): "complete" | "superseded" | "unavailable" | "partial" | "skipped" {
  if (refresh.state === "complete") return "complete";
+ if (refresh.state === "superseded") return "superseded";
  if (trace.unavailable) return "unavailable";
- return trace.pages === 0 ? "skipped" : "partial";
+ return trace.advanced > 0 ? "partial" : "skipped";
 }
 
 /** Advance only indexed, already-enqueued work and reserve part of the budget for release refresh. */
 export async function sweepStudioWork(rt: StudioWorkRuntime, options: { readonly budgetMs: number }): Promise<StudioWorkSweep> {
  const untilMs = deadline(rt, options.budgetMs);
- const workUntilMs = Math.max(rt.clock(), untilMs - await refreshWindowMs(rt));
+ const opening = await openRefresh(rt);
+ const workUntilMs = Math.max(rt.clock(), untilMs - opening.windowMs);
  const counts: WorkCounts = { productions: 0, steps: 0, settled: 0, released: 0, orphansRemoved: 0 };
  const entries = [...await readStudioOpenWork(rt.db)].sort((a, b) => a.sinceMs - b.sinceMs || a.accountId.localeCompare(b.accountId) || a.productionId.localeCompare(b.productionId));
  for (const entry of entries) {
@@ -1410,8 +1484,8 @@ export async function sweepStudioWork(rt: StudioWorkRuntime, options: { readonly
   } catch { rt.log("studio review orphan collection unavailable"); }
  }
  else rt.log("studio review staging reclaim deferred");
- const trace: StudioRefreshTrace = { pages: 0, unavailable: false };
- const refresh = await withArtifactScope({ untilMs }, () => refreshStudioReleases(rt, { untilMs, trace }));
+ const trace: StudioRefreshTrace = { advanced: 0, unavailable: false };
+ const refresh = await withArtifactScope({ untilMs }, () => refreshStudioReleases(rt, { untilMs, trace, opening }));
  rt.log(`studio work sweep: ${counts.productions} productions, ${counts.steps} steps, ${counts.settled} settled${refresh.state === "unavailable" ? ", release refresh unavailable" : `, ${refresh.refreshed} refreshed, release ${rt.releaseKey.slice(7)}, scan ${scanOf(refresh, trace)}`}`);
  return { ...counts, refresh };
 }
@@ -1423,5 +1497,5 @@ export async function nudgeStudioWork(rt: StudioWorkRuntime, address: StudioAddr
  const expectedEpoch = await readPassEpoch(rt.db, address);
  const observed = checkedIndex(await rt.db.get<StudioOpenWorkIndex>(INDEX_PATH)).entries[workKey(address)];
  await withArtifactScope({ untilMs }, () => workProduction(rt, address, untilMs, counts, observed === undefined ? null : { revision: observed.revision, idlePasses: observed.idlePasses ?? 0 }, expectedEpoch));
- return { ...counts, refresh: { state: rt.refreshChecks && rt.accountsPage ? "partial" : "unavailable", refreshed: 0, failed: 0 } };
+ return { ...counts, refresh: { state: rt.refreshChecks && rt.accountsPage && rt.refreshFence ? "partial" : "unavailable", refreshed: 0, failed: 0 } };
 }

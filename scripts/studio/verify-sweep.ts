@@ -26,8 +26,6 @@ export interface VerifySweepDeps {
 }
 
 const POLL_SECONDS = 5;
-/** A read is never given less than this: a real `gcloud logging read` needs seconds to start, so a budget nearly spent must not kill every read at once. The deadline is overrun by at most this. */
-const READ_FLOOR_MS = 10_000;
 
 export async function verifySweep(input: VerifySweepInput, deps: VerifySweepDeps): Promise<{ readonly lines: readonly string[]; readonly ok: boolean }> {
   const sleep = deps.sleep ?? ((ms: number) => {
@@ -39,25 +37,35 @@ export async function verifySweep(input: VerifySweepInput, deps: VerifySweepDeps
   const deadline = now() + input.waitSeconds * 1000;
   let report: StudioSweepReport | null = null;
   let lastError: string | null = null;
-  // Each read gets what is left of the budget, and the wait between reads never outlasts it. A sweep that was cut before it read an account page,
-  // or could not read its cursor, proves nothing about this revision: a later sweep may, so it is read again until the budget is spent.
-  for (;;) {
+  // Each read gets what is left of the budget, and none starts once it is spent: a read outlasting the deadline is killed at it, and a report that
+  // arrives after it is discarded, so the step ends at its budget and not after it. A sweep that was cut before it moved the cursor, or could not
+  // read its cursor, proves nothing about this revision: a later sweep may, so it is read again until the budget is spent. A sweep that reports
+  // `superseded` is final: a deploy that started after this one made this revision stop refreshing, and another read will not change that.
+  for (; ;) {
+    const left = deadline - now();
+    if (left <= 0) break;
+    let read: StudioSweepReport | null = null;
     try {
-      report = await latestSweepReport({ project: input.project, service: input.service, revision: input.revision, since: input.since, timeoutMs: Math.max(READ_FLOOR_MS, deadline - now()), ...(deps.run === undefined ? {} : { run: deps.run }) });
+      read = await latestSweepReport({ project: input.project, service: input.service, revision: input.revision, since: input.since, timeoutMs: left, ...(deps.run === undefined ? {} : { run: deps.run }) });
       lastError = null;
     } catch (error) {
       lastError = error instanceof Error ? error.message : "the sweep report could not be read";
     }
+    if (now() > deadline) { report = null; break; }
+    if (read !== null) report = read;
     if (report !== null && report.scan !== "skipped" && report.scan !== "unavailable") break;
-    const left = deadline - now();
-    if (left <= 0) break;
-    await sleep(Math.min(POLL_SECONDS * 1000, left));
+    const wait = deadline - now();
+    if (wait <= 0) break;
+    await sleep(Math.min(POLL_SECONDS * 1000, wait));
   }
   if (report === null) {
     return { ok: false, lines: [`FAIL sweep: no "studio work sweep:" line from revision ${input.revision} within ${input.waitSeconds} s${lastError === null ? "" : ` (${lastError})`}`] };
   }
   if (report.refresh === "unavailable") {
     return { ok: false, lines: [`FAIL sweep: revision ${input.revision} reported release refresh unavailable: its sweep has no refresh port or no accounts reader`] };
+  }
+  if (report.scan === "superseded") {
+    return { ok: false, lines: [`FAIL sweep: revision ${input.revision}'s sweep reported scan superseded: the deploy generation does not name this revision's rollout, so its release refresh wrote nothing (a deploy started after this one, or the rollout id this revision serves is not the run and attempt the generation names)`] };
   }
   if (report.releaseKey !== input.releaseKey) {
     return { ok: false, lines: [`FAIL sweep: revision ${input.revision} refreshed under release ${report.releaseKey ?? "none"}, not the release ${input.releaseKey} this checkout generates`] };

@@ -47,9 +47,10 @@ import { resumeStudioInstrumentGates } from "../../../packages/pipeline/src/host
 import { assertStudioWorkActive } from "../../../packages/pipeline/src/hosted/studio/resume-hold.ts";
 import { reclaimStudioReviewStaging } from "../../../packages/pipeline/src/hosted/studio/review-media.ts";
 import { parseStudioIndex, studioIndexPath } from "../../../packages/pipeline/src/hosted/studio/production-index.ts";
-import { studioActionAdmitted, sweepStudioWork, type StudioOxenReconcileState, type StudioReconcileResult, type StudioRefreshChecksPort, type StudioWorkRuntime } from "../../../packages/pipeline/src/hosted/studio/work-index.ts";
+import { studioActionAdmitted, sweepStudioWork, type StudioOxenReconcileState, type StudioReconcileResult, type StudioRefreshChecksPort, type StudioRefreshFence, type StudioWorkRuntime } from "../../../packages/pipeline/src/hosted/studio/work-index.ts";
 import type { StudioRuntime } from "../../../packages/pipeline/src/hosted/studio/front-door.ts";
 import { studioModelPortOf } from "./model-port.ts";
+import { studioRolloutFenceOf } from "../../../packages/pipeline/src/hosted/studio/hold-writer-cutover.ts";
 import { studioRefreshChecksOf } from "./refresh-checks.ts";
 import { studioFetchPolicy } from "./fetch-policy.ts";
 import { STUDIO_WORK_SWEEP_BUDGET_MS, STUDIO_WORK_SWEEP_PATH, type StudioWorkMount } from "./routes/work.ts";
@@ -723,6 +724,8 @@ export interface StudioWorkRuntimeOptions {
  readonly accountsPage?: (after: string | null, limit: number) => Promise<readonly string[]>;
  /** This port resolves only after every owed free check completed; it must reject incomplete refreshes. */
  readonly refreshChecks?: StudioRefreshChecksPort;
+ /** Whether this process is still the one the deploy generation names. The release refresh is available only with it: every write the refresh makes passes through it. */
+ readonly refreshFence?: StudioRefreshFence;
  /** The real renderer for transform actions, when provided by the production lane. */
  readonly renderer?: StudioStillRenderer;
  /** Resolves the repository originally bound to this operation, not the account's current preference. */
@@ -927,7 +930,7 @@ export function studioWorkRuntime(deps: StudioServerDeps, studio: StudioRuntime,
    ),
   }),
   ...(accountsPage === undefined ? {} : { accountsPage }),
-  ...(accountsPage !== undefined && options.refreshChecks !== undefined ? { refreshChecks: options.refreshChecks } : {}),
+  ...(accountsPage !== undefined && options.refreshChecks !== undefined && options.refreshFence !== undefined ? { refreshChecks: options.refreshChecks, refreshFence: options.refreshFence } : {}),
   async productions(accountId) {
    const index = await db.get<unknown>(studioIndexPath(accountId));
    return index === null ? [] : parseStudioIndex(index).map((entry) => entry.productionId).sort();
@@ -942,7 +945,7 @@ export function studioWorkRuntime(deps: StudioServerDeps, studio: StudioRuntime,
  * mounted route.
  */
 export function studioDeployedWorkOptions(_deps: StudioServerDeps, studio: StudioRuntime): StudioWorkRuntimeOptions {
- return { refreshChecks: studioRefreshChecksOf(studio) };
+ return { refreshChecks: studioRefreshChecksOf(studio), refreshFence: studioRolloutFenceOf(studio) };
 }
 
 /** An unconfigured scheduler identity has no work route. */

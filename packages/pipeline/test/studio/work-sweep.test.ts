@@ -26,6 +26,7 @@ import { claimAgentRunner } from "../../src/hosted/studio/agent-work.ts";
 import { studioArchivedPath } from "../../src/hosted/studio/production-listing.ts";
 import { STUDIO_RESUME_HOLD_FORMAT, studioResumeActPath, studioResumeHoldPath, StudioWorkStopped, type StudioResumeGate, type StudioResumeHold } from "../../src/hosted/studio/resume-hold.ts";
 import { refreshStudioChecks } from "../../src/hosted/studio/loop.ts";
+import { buildStudioDeployGeneration, STUDIO_DEPLOY_GENERATION_PATH, studioRolloutFenceOf } from "../../src/hosted/studio/hold-writer-cutover.ts";
 import { createIsProvenFromRegistry, loadControlsRegistry } from "../../../core/src/measurability.ts";
 
 const RELEASE = `sha256:${"a".repeat(64)}`;
@@ -71,6 +72,7 @@ function harness(): Harness {
     async settle(a) { calls.push(`settle:${a.productionId}`); return 0; },
     async accountsPage() { return []; },
     async productions() { return []; },
+    async refreshFence() { return true; },
     log(line) { logs.push(line); },
     ...otherOverrides,
    };
@@ -2231,4 +2233,130 @@ describe("held work and resume wake", () => {
    expect(await h.db.get(agentWorkPath(a, work.workId))).toEqual(work);
   });
  }
+});
+
+// ---- Round 3: the deploy generation fences the release refresh -------------------------------------------------------------------------
+
+describe("the release refresh and the deploy generation", () => {
+ const REVISION = "0123456789abcdef0123456789abcdef01234567";
+ const identityOf = (run: string) => ({ database: "projects/p/databases/studio", sourceRevision: REVISION, rolloutId: `c${REVISION.slice(0, 12)}-${run}-1` });
+ const deployed = (db: MemoryStateDatabase, run: string) => db.transaction(async (tx) => tx.set(STUDIO_DEPLOY_GENERATION_PATH, buildStudioDeployGeneration({ deployRunId: run, attempt: "1", at: "2026-11-30T10:00:00.000Z" })));
+ const KEY = RELEASE.slice(7);
+ const cursorPath = `studioReleaseRefresh/${KEY}`;
+ const markerOf = (a: StudioAddress) => `${hostedProductionPath(a.accountId, a.productionId)}/releaseRefresh/${KEY}`;
+ /** A runtime that refreshes through the real fence, as the process that was started from run `run`. */
+ const fencedAs = (h: Harness, run: string, overrides: TestRuntimeOverrides = {}) => h.runtime({
+  refreshFence: studioRolloutFenceOf({ db: h.db, identity: identityOf(run) }),
+  async accountsPage(after) { return after === null ? ["account"] : []; },
+  async productions() { return ["p1", "p2"]; },
+  async refreshChecks(_db, item) { h.calls.push(`refresh:${item.productionId}`); },
+  ...overrides,
+ });
+
+ test("[R3-14] a process the deploy generation does not name refreshes nothing and gives ordinary work the whole budget", async () => {
+  const h = harness(), a = address("busy");
+  await production(h, a);
+  await enqueue(h, a, [action(a, "one", "studio.media")]);
+  await deployed(h.db, "701");
+  let workUntil = -1;
+  const result = await sweepStudioWork(fencedAs(h, "700", { async stepMedia(_a, _id, untilMs) { workUntil = untilMs; return "nothing"; } }), { budgetMs: 45_000 });
+  // The window a refresh would have kept is not kept: nothing will use it.
+  expect(workUntil).toBe(INITIAL + 45_000);
+  expect(result.refresh).toEqual({ state: "superseded", refreshed: 0, failed: 0 });
+  expect(h.logs).toContain(`studio work sweep: 1 productions, 1 steps, 0 settled, 0 refreshed, release ${KEY}, scan superseded`);
+  expect(h.calls.filter((call) => call.startsWith("refresh:"))).toEqual([]);
+  expect(await h.db.get(cursorPath)).toBeNull();
+  expect(await h.db.get(markerOf(address("p1")))).toBeNull();
+  // The same process under the generation that does name it refreshes as before.
+  await deployed(h.db, "700");
+  const current = await sweepStudioWork(fencedAs(h, "700"), { budgetMs: 45_000 });
+  expect(current.refresh).toEqual({ state: "complete", refreshed: 2, failed: 0 });
+ });
+
+ test("[R3-15] a deploy mid-scan stops the scan at its next write: the production in hand gets no marker and the next is not scanned", async () => {
+  const h = harness();
+  await deployed(h.db, "700");
+  const first = address("p1", "account"), second = address("p2", "account");
+  await production(h, first); await production(h, second);
+  let deployedNow = false;
+  // After the first production's marker commits, a later deploy writes its generation: the sweep's next write is refused.
+  const watching: StateDatabase = {
+   get: (path) => h.db.get(path),
+   listActions: (key, id) => h.db.listActions(key, id),
+   async transaction(body) {
+    const done = await h.db.transaction(body);
+    if (!deployedNow && await h.db.get(markerOf(first)) !== null) { deployedNow = true; await deployed(h.db, "701"); }
+    return done;
+   },
+  };
+  const result = await sweepStudioWork(fencedAs(h, "700", { db: watching, refreshFence: studioRolloutFenceOf({ db: h.db, identity: identityOf("700") }) }), { budgetMs: 45_000 });
+  expect(deployedNow).toBe(true);
+  expect(result.refresh.state).toBe("superseded");
+  // The port reads before it writes, so the second production's port call may start; what it may not do is record anything.
+  expect(h.calls.filter((call) => call.startsWith("refresh:"))[0]).toBe("refresh:p1");
+  expect(await h.db.get(markerOf(first))).toMatchObject({ state: "done" });
+  expect(await h.db.get(markerOf(second))).toBeNull();
+  expect(h.logs.at(-1)).toBe(`studio work sweep: 0 productions, 0 steps, 0 settled, 1 refreshed, release ${KEY}, scan superseded`);
+ });
+
+ test("[R3-15] a port that finds the process superseded stops the scan with no marker for the production in hand", async () => {
+  const h = harness();
+  await deployed(h.db, "700");
+  const rt = fencedAs(h, "700", {
+   async refreshChecks(db, item) {
+    h.calls.push(`refresh:${item.productionId}`);
+    // The port's own first write, on the database it was handed, after a later deploy: refused before it commits anything.
+    await deployed(h.db, "701");
+    await db.transaction(async (tx) => tx.set("refresh/fixture", { at: item.productionId }));
+   },
+  });
+  const result = await refreshStudioReleases(rt, { untilMs: INITIAL + 20_000 });
+  expect(result).toEqual({ state: "superseded", refreshed: 0, failed: 0 });
+  expect(h.calls.filter((call) => call.startsWith("refresh:"))).toEqual(["refresh:p1"]);
+  expect(await h.db.get("refresh/fixture")).toBeNull();
+  expect(await h.db.get(markerOf(address("p1")))).toBeNull();
+  expect(await h.db.get(markerOf(address("p2")))).toBeNull();
+ });
+
+ test("[R3-17] a scan already complete is reported complete without a second read of its cursor, though ordinary work ran the clock to the deadline", async () => {
+  const h = harness(), a = address("quiet");
+  await production(h, a);
+  await enqueue(h, a, [action(a, "one", "studio.media")]);
+  expect(await refreshStudioReleases(h.runtime({ async accountsPage(after) { return after === null ? ["account"] : []; }, async productions() { return ["p1"]; }, async refreshChecks() { }, }), { untilMs: INITIAL + 20_000 })).toMatchObject({ state: "complete" });
+  let cursorReads = 0;
+  const counting: StateDatabase = {
+   get: (path) => { if (path === cursorPath) cursorReads++; return h.db.get(path); },
+   listActions: (key, id) => h.db.listActions(key, id),
+   transaction: (body) => h.db.transaction(body),
+  };
+  const rt = h.runtime({ db: counting, async accountsPage(after) { return after === null ? ["account"] : []; }, async productions() { return ["p1"]; }, async refreshChecks() { }, async stepMedia() { h.setNow(INITIAL + 45_000); return "sent"; } });
+  const result = await sweepStudioWork(rt, { budgetMs: 45_000 });
+  expect(result.refresh).toEqual({ state: "complete", refreshed: 0, failed: 0 });
+  expect(h.logs.at(-1)).toBe(`studio work sweep: 1 productions, 1 steps, 0 settled, release ${KEY}, scan complete`.replace(", release", ", 0 refreshed, release"));
+  expect(cursorReads).toBe(1);
+ });
+
+ test("[R3-18] an account page that uses the window before the cursor moves reports scan skipped, and leaves the cursor as it found it", async () => {
+  const h = harness();
+  // A partial scan: account a was refreshed, then the clock ran out.
+  const partial = h.runtime({
+   async accountsPage(after) { return ["a", "b"].filter((id) => after === null || id > after); },
+   async productions() { return ["p1"]; },
+   async refreshChecks(_db, item) { if (item.accountId === "a") h.setNow(INITIAL + 20_000); },
+  });
+  expect((await refreshStudioReleases(partial, { untilMs: INITIAL + 20_000 })).state).toBe("partial");
+  h.setNow(INITIAL);
+  const before = await h.db.get(cursorPath);
+  expect(before).toMatchObject({ accountAfter: "a", complete: false });
+  // The next sweep reads its page, and the page takes the rest of the budget: the cursor has not moved.
+  const slow = h.runtime({
+   async accountsPage(after) { h.setNow(INITIAL + 45_000); return ["a", "b"].filter((id) => after === null || id > after); },
+   async productions() { return ["p1"]; },
+   async refreshChecks() { },
+  });
+  const result = await sweepStudioWork(slow, { budgetMs: 45_000 });
+  expect(result.refresh.state).toBe("partial");
+  expect(h.logs.at(-1)).toBe(`studio work sweep: 0 productions, 0 steps, 0 settled, 0 refreshed, release ${KEY}, scan skipped`);
+  expect(await h.db.get(cursorPath)).toEqual(before);
+ });
 });
