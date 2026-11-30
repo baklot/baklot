@@ -3,7 +3,7 @@ import type { CreativeStation, Principal } from "../../../../core/src/studio/com
 import type { StudioReviewVersion } from "../../../../core/src/studio/review.ts";
 import { hostedProductionPath, StateConflict, type StateDatabase, type StateTransaction } from "../production-state.ts";
 import { assertStateMutationBudget } from "../state-values.ts";
-import { studioJournalBackoffMs } from "./act-journal-store.ts";
+import { studioJournalBackoffMs } from "./journal-backoff.ts";
 import type { StudioAddress } from "./controller-core.ts";
 import { prepareStudioOpenWork } from "./open-work-index.ts";
 import { readStudioReviewVersion } from "./review-records.ts";

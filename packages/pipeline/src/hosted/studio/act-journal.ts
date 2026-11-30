@@ -4,7 +4,8 @@ import { assertStateMutationBudget } from "../state-values.ts";
 import { studioDigest, type StudioRuntime } from "./contract.ts";
 import type { StudioAddress } from "./controller-core.ts";
 import { readStudioReviewedRelease, readStudioWorkFence, studioReleaseScope } from "./resume-hold.ts";
-import { readStudioActJournal, studioActJournalPath, studioJournalBackoffMs, type StudioActJournal, type StudioActToken } from "./act-journal-store.ts";
+import { readStudioActJournal, studioActJournalPath, type StudioActJournal, type StudioActToken } from "./act-journal-store.ts";
+import { studioJournalBackoffMs } from "./journal-backoff.ts";
 import { studioJournalEntryHeld } from "./follow-on.ts";
 import { StudioFollowOnWaiting, StudioProductionWaiting, STUDIO_WAITING_RETRY_MS } from "./held-gates.ts";
 
