@@ -37,12 +37,12 @@ export function shotState(view: StudioStageView, stamp: string, word: string, li
  */
 function retryRegion(view: StudioStageView, card: StillCard, retry: NonNullable<StillCard["retry"]>, actions: StageScreenActions): HTMLElement {
   const alert = h("p", { class: "call-alert", role: "alert", hidden: true });
-  const button = h("button", { type: "button", class: "lit", "data-action": "try-again", "data-shot": card.shotId, disabled: retry.price.kind !== "priced" }, "Try again");
+  const button = h("button", { type: "button", class: "lit", "data-action": "try-again", "data-shot": card.shotId, disabled: retry.price.kind === "held" }, "Try again");
   const price = h("p", { class: "call-then", "data-starts": "try-again" }, retry.price.line);
   button.addEventListener("click", () => {
-    if (retry.price.kind !== "priced") return;
+    if (retry.price.kind === "held") return;
     button.disabled = true;
-    void api.retryHeldStep(view.productionId, retry.stageId, { shotId: card.shotId, retryId: retry.retryId, priceDigest: retry.price.digest }).then(() => actions.reload()).catch((error: unknown) => {
+    void api.retryHeldStep(view.productionId, retry.stageId, { shotId: card.shotId, retryId: retry.retryId, ...(retry.price.kind === "priced" ? { priceDigest: retry.price.digest } : {}) }).then(() => actions.reload()).catch((error: unknown) => {
       alert.textContent = stageRefusal(error);
       alert.hidden = false;
       button.disabled = false;
@@ -92,7 +92,7 @@ function stillCard(view: StudioStageView, card: StillCard, actions: StageScreenA
 export function stillsBlock(view: StudioStageView, block: StillsBlock, actions: StageScreenActions): HTMLElement {
   return h(
     "section",
-    { class: "still-round", "aria-label": "Stills", "data-round": block.round === null ? null : block.round.version },
+    { class: "still-round", "aria-label": view.stage.id === "takes" ? "Held takes" : "Stills", "data-round": block.round === null ? null : block.round.version },
     h("p", { class: "still-round-line read" }, block.line),
     block.cards.length === 0 ? null : h("div", { class: "still-cards" }, block.cards.map((card) => stillCard(view, card, actions))),
   );

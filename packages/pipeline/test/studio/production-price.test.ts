@@ -1,5 +1,6 @@
 import { describe, expect, test } from "bun:test";
 import { hostedActionPath, type Action } from "../../src/hosted/production-state.ts";
+import { hostedCredentialDocumentId } from "../../src/hosted/credential-identity.ts";
 import { loadProviderCatalog } from "../../src/hosted/provider-catalog.ts";
 import { newStudioCallBudget, readStudioCallBudget, studioCallBudgetId, studioCallBudgetPath, STUDIO_CONFIRMED_PRICE_REQUIRED } from "../../src/hosted/studio/call-budget.ts";
 import { shotUnit, type StudioRuntime } from "../../src/hosted/studio/contract.ts";
@@ -13,7 +14,10 @@ import { readStudioProductionRead } from "../../src/hosted/studio/production-rea
 import { studioRetryHeldStep } from "../../src/hosted/studio/production-retry.ts";
 import { loadStudioReviewState, prepareStudioDecision, recordStudioDecision } from "../../src/hosted/studio/review.ts";
 import { StudioStageCallRefused } from "../../src/hosted/studio/stage-calls.ts";
-import { readStudioStageCallView, studioExactMoney } from "../../src/hosted/studio/stage-view.ts";
+import { readStudioArtifact } from "../../src/hosted/studio/artifact-store.ts";
+import { STUDIO_STAGE_NOTE_HEAD_FORMAT } from "../../src/hosted/studio/kind.ts";
+import { studioStageNotePath, studioStageNotesHeadPath } from "../../src/hosted/studio/stage-calls.ts";
+import { readStudioStageCallView, readStudioStageView, studioExactMoney } from "../../src/hosted/studio/stage-view.ts";
 import { F3_SHOT_IDS } from "./fixtures/produce-production.ts";
 import { ACCOUNT, ADDRESS, CREDENTIAL, OPTIONS, clock, generate, latestVersion, opening, runGate, verifier, type PersonPrincipal } from "./fixtures/produce-flow.ts";
 import { DEPS, acceptStage, driveStudioProduction, failTechnical, makeAll, ownedWorld, payloadOf, runAction, sendBackStage, served, setOperationCaps, sourcesCards, type World } from "./fixtures/l-prod-world.ts";
@@ -90,6 +94,169 @@ async function nextAction(world: World, deps = DEPS) {
   if (id === undefined) throw new Error(`no generation was queued: ${JSON.stringify(next)}`);
   return { id, payload: await payloadOf(world.db, id), action: await world.db.get<Action>(hostedActionPath(ACCOUNT, id)) };
 }
+test("region send back confirms only the still and take classes the driver sends", async () => {
+  const world = await stillRoundWorld();
+  const read = await readOf(world);
+  const notes = await Promise.all(["SH01", "SH02"].map(async (shotId) => {
+    const artifact = await readStudioArtifact(world.db, { ...ADDRESS, artifactId: `shot-still/${shotId}/1` });
+    if (artifact === null) throw new Error(`missing ${shotId} still`);
+    return {
+      schemaVersion: 1, id: `note_region_${shotId}`, productionId: ADDRESS.productionId, stageId: "sources",
+      madeOn: { version: 1, bindingDigest: read.view.head!.planDigest },
+      anchor: { kind: "region", frame: 0, x: 0.1, y: 0.1, width: 0.4, height: 0.4, artifact: { artifactId: artifact.pointer.artifactId, revision: artifact.pointer.revision, digest: artifact.pointer.digest } },
+      author: world.owner, body: `Change part of ${shotId}.`, createdAt: new Date(clock()).toISOString(),
+    };
+  }));
+  await world.db.transaction(async (tx) => {
+    for (const note of notes) tx.set(studioStageNotePath(ADDRESS, "sources", note.id), note);
+    tx.set(studioStageNotesHeadPath(ADDRESS, "sources"), { format: STUDIO_STAGE_NOTE_HEAD_FORMAT, productionId: ADDRESS.productionId, stageId: "sources", notes: notes.map(({ id }) => ({ id, answer: false, withdrawal: false })) });
+  });
+  const options = optionsOf(world);
+  const view = await readStudioStageCallView(world.rt, ADDRESS, world.owner, "sources", options);
+  const shown = view.startsCeilings?.sendBack;
+  if (typeof shown !== "number") throw new Error("Sources did not show a finite send-back price");
+  const prepared = await studioPrepareStageDecision(world.rt, ADDRESS, { person: world.owner, stageId: "sources", call: "send_back", viewDigest: view.viewDigest, ...(view.startsDigest === undefined ? {} : { startsDigest: view.startsDigest }) }, options);
+  await studioRecordStageDecision(world.rt, ADDRESS, { person: world.owner, stageId: "sources", challengeId: prepared.challengeId, response: { challengeId: prepared.challengeId, credentialId: CREDENTIAL } }, { verifier });
+  const budgetId = studioCallBudgetId("decision", prepared.challengeId);
+  const budget = await readStudioCallBudget(world.db, ADDRESS, budgetId);
+  expect(budget?.ceilingMicros).toBe(shown);
+  const pictureItems = budget!.items!.filter((item) => item.operationClass === "shot-still" || item.operationClass === "shot-video" || item.operationClass === "still-edit");
+  expect(pictureItems.map(({ subject, operationClass }) => [subject, operationClass]).sort()).toEqual([["SH02", "shot-still"], ["SH03", "shot-video"], ["SH04", "shot-video"]]);
+  const sent = new Set<string>();
+  const local = new Set<string>();
+  for (let turn = 0; turn < 8 && (!sent.has("SH02:shot-still") || !local.has("SH01")); turn += 1) {
+    const next = await nextAction(world);
+    if (next.payload.operationClass === null) local.add(next.payload.shotId);
+    else sent.add(`${next.payload.shotId}:${next.payload.operationClass}`);
+    expect((await runAction(world.db, world.runtime, next.id)).outcome.outcome).toBe("result");
+  }
+  expect(local.has("SH01")).toBe(true);
+  expect(sent.has("SH02:shot-still")).toBe(true);
+  expect([...sent].sort()).toEqual(pictureItems.map(({ subject, operationClass }) => `${subject}:${operationClass}`).sort());
+});
+test("a held local still retries from its card without a cap, budget, or provider send", async () => {
+  const world = await screenedWorld();
+  await setOperationCaps(world.db, {}, 2);
+  const first = await nextAction(world);
+  expect(first.payload).toMatchObject({ shotId: "SH01", artifact: "shot-still", mode: "transform", operationClass: null });
+  expect(first.action?.spendBudgetId).toBeUndefined();
+  expect((await runAction(world.db, { ...world.runtime, renderer: undefined }, first.id)).outcome).toMatchObject({ outcome: "held", reason: "renderer_unavailable" });
+  const before = await readOf(world);
+  expect(before.shots.find(({ shot }) => shot.id === "SH01")!.attempts!.still.used).toBe(0);
+  const retry = (await sourcesCards(world)).get("SH01")!.retry!;
+  expect(retry.price.kind).toBe("free");
+  const sends = stillRequests(world) + world.runtime.routed.takes.sent.length;
+  await studioRetryHeldStep(served(world), ADDRESS, { person: world.owner, stageId: "sources", shotId: "SH01", retryId: retry.retryId });
+  expect(await readStudioCallBudget(world.db, ADDRESS, studioCallBudgetId("retry", retry.retryId))).toBeNull();
+  const [action] = await outstandingStudioActions(world.db, ADDRESS);
+  expect(action).toBeDefined();
+  expect(action!.spendBudgetId).toBeUndefined();
+  expect(await payloadOf(world.db, action!.id)).toMatchObject({ shotId: "SH01", artifact: "shot-still", mode: "transform", operationClass: null, authority: { kind: "retry", retryId: retry.retryId } });
+  expect((await runAction(world.db, world.runtime, action!.id)).outcome).toMatchObject({ outcome: "result", operationId: null });
+  expect(stillRequests(world) + world.runtime.routed.takes.sent.length).toBe(sends);
+});
+
+test("a held local take retries from Sources without a cap, budget, or provider send", async () => {
+  const world = await stillRoundWorld();
+  await approveSources(world);
+  await setOperationCaps(world.db, {}, 2);
+  const first = await nextAction(world);
+  expect(first.payload).toMatchObject({ shotId: "SH01", artifact: "take", mode: "transform", operationClass: null });
+  expect(first.action?.spendBudgetId).toBeUndefined();
+  expect((await runAction(world.db, { ...world.runtime, renderer: undefined }, first.id)).outcome).toMatchObject({ outcome: "held", reason: "renderer_unavailable" });
+  const before = await readOf(world);
+  expect(before.shots.find(({ shot }) => shot.id === "SH01")!.attempts!.take.used).toBe(0);
+  const retry = (await sourcesCards(world)).get("SH01")!.retry!;
+  expect(retry).toMatchObject({ stageId: "takes", price: { kind: "free" } });
+  const takes = await readStudioStageView(world.rt, ADDRESS, world.owner, "takes", optionsOf(world));
+  const blocks = takes.made.kind === "table" || takes.made.kind === "player" ? takes.made.blocks : [];
+  expect(blocks).toContainEqual(expect.objectContaining({ type: "stills", cards: [expect.objectContaining({ shotId: "SH01", retry })] }));
+  const sends = stillRequests(world) + world.runtime.routed.takes.sent.length;
+  await studioRetryHeldStep(served(world), ADDRESS, { person: world.owner, stageId: "takes", shotId: "SH01", retryId: retry.retryId });
+  expect(await readStudioCallBudget(world.db, ADDRESS, studioCallBudgetId("retry", retry.retryId))).toBeNull();
+  const [action] = await outstandingStudioActions(world.db, ADDRESS);
+  expect(action!.spendBudgetId).toBeUndefined();
+  expect(await payloadOf(world.db, action!.id)).toMatchObject({ shotId: "SH01", artifact: "take", mode: "transform", operationClass: null, authority: { kind: "retry", retryId: retry.retryId } });
+  expect((await runAction(world.db, world.runtime, action!.id)).outcome).toMatchObject({ outcome: "result", operationId: null });
+  expect(stillRequests(world) + world.runtime.routed.takes.sent.length).toBe(sends);
+});
+
+async function confirmAndRunHeldTake(world: OwnerWorld) {
+  const read = await readOf(world);
+  expect(read.shots.find(({ shot }) => shot.id === "SH02")!.attempts!.take.used).toBe(0);
+  const retry = (await sourcesCards(world)).get("SH02")!.retry!;
+  if (retry.price.kind !== "priced") throw new Error(`no retry price: ${retry.price.line}`);
+  const takeView = await readStudioStageView(world.rt, ADDRESS, world.owner, "takes", optionsOf(world));
+  const blocks = takeView.made.kind === "table" || takeView.made.kind === "player" ? takeView.made.blocks : [];
+  expect(blocks).toContainEqual(expect.objectContaining({ type: "stills", cards: expect.arrayContaining([expect.objectContaining({ shotId: "SH02", retry })]) }));
+  const sentBefore = world.runtime.routed.takes.sent.length;
+  const rt = { ...served(world), clock: () => clock() + 10 };
+  await studioRetryHeldStep(rt, ADDRESS, { person: world.owner, stageId: "takes", shotId: "SH02", retryId: retry.retryId, priceDigest: retry.price.digest });
+  const budgetId = studioCallBudgetId("retry", retry.retryId);
+  const budget = await readStudioCallBudget(world.db, ADDRESS, budgetId);
+  expect(budget?.allowance).toEqual([{ operationClass: "shot-video", operations: 2, used: 0 }]);
+  const [action] = await outstandingStudioActions(world.db, ADDRESS);
+  expect(action?.spendBudgetId).toBe(budgetId);
+  expect(await payloadOf(world.db, action!.id)).toMatchObject({ shotId: "SH02", operationClass: "shot-video", authority: { kind: "retry", retryId: retry.retryId } });
+  expect((await runAction(world.db, world.runtime, action!.id)).outcome.outcome).toBe("result");
+  expect(world.runtime.routed.takes.sent).toHaveLength(sentBefore + 1);
+}
+
+test("a class absent from a finite allowance holds without spending a try and the owner reprices it", async () => {
+  const world = await stillRoundWorld();
+  const { budgetId, shown } = await approveSources(world);
+  const restricted = newStudioCallBudget(ADDRESS, budgetId, shown, [{ stageId: "sources", operationClass: "shot-still", subject: "SH02", quantity: 1, attempts: 1, state: "priced", maximumMicros: 1_000_000 }]);
+  await world.db.transaction(async (tx) => tx.set(restricted.path, restricted.value));
+  expect((await runAction(world.db, world.runtime, (await nextAction(world)).id)).outcome.outcome).toBe("result");
+  const held = await nextAction(world);
+  expect(held.payload.shotId).toBe("SH02");
+  expect(held.action?.spendBudgetId).toBe(budgetId);
+  const sentBefore = world.runtime.routed.takes.sent.length;
+  expect((await runAction(world.db, world.runtime, held.id)).outcome).toMatchObject({ outcome: "held", reason: "spend_refused", detail: STUDIO_CONFIRMED_PRICE_REQUIRED });
+  expect(world.runtime.routed.takes.sent).toHaveLength(sentBefore);
+  expect((await readStudioCallBudget(world.db, ADDRESS, budgetId))?.committedMicros).toBe(0);
+  await confirmAndRunHeldTake(world);
+});
+
+test("ambiguous simultaneous acts hold a take until the owner confirms a new retry", async () => {
+  const world = await stillRoundWorld();
+  await approveSources(world);
+  const callId = await sendBackStage(world.db, "takes", ["SH02"], world.release, { unpriced: true });
+  const path = studioActPaths.call(ADDRESS, "takes", callId);
+  const call = (await world.db.get<Record<string, unknown>>(path))!;
+  await world.db.transaction(async (tx) => tx.set(path, { ...call, createdAt: new Date(clock()).toISOString() }));
+  expect(await studioShotStepBudget(world.rt, ADDRESS, await readOf(world), "SH02", "take")).toBeNull();
+  expect((await runAction(world.db, world.runtime, (await nextAction(world)).id)).outcome.outcome).toBe("result");
+  const held = await nextAction(world);
+  expect(held.payload.shotId).toBe("SH02");
+  expect(held.action?.spendBudgetId).toBeUndefined();
+  const sentBefore = world.runtime.routed.takes.sent.length;
+  expect((await runAction(world.db, world.runtime, held.id)).outcome).toMatchObject({ outcome: "held", reason: "spend_refused" });
+  expect(world.runtime.routed.takes.sent).toHaveLength(sentBefore);
+  await confirmAndRunHeldTake(world);
+});
+
+test("a missing provider key holds a take without a try; restoring it reveals a priced retry", async () => {
+  const world = await stillRoundWorld();
+  await approveSources(world);
+  const paths = ["kie", "oxen", "atlasCloud"].map((provider) => `providerCredentials/${hostedCredentialDocumentId(ACCOUNT, provider)}`);
+  const credentials = await Promise.all(paths.map((path) => world.db.get(path)));
+  if (credentials.some((credential) => credential === null)) throw new Error("fixture credential missing");
+  await world.db.transaction(async (tx) => { for (const path of paths) tx.delete(path); });
+  expect((await runAction(world.db, world.runtime, (await nextAction(world)).id)).outcome.outcome).toBe("result");
+  const held = await nextAction(world);
+  expect(held.payload.shotId).toBe("SH02");
+  const sentBefore = world.runtime.routed.takes.sent.length;
+  expect((await runAction(world.db, world.runtime, held.id)).outcome.outcome).toBe("held");
+  expect(world.runtime.routed.takes.sent).toHaveLength(sentBefore);
+  const missingKey = (await sourcesCards(world)).get("SH02")!.retry!.price;
+  expect(missingKey.kind).toBe("held");
+  expect(missingKey.line).toMatch(/key/i);
+  await world.db.transaction(async (tx) => { for (const [index, path] of paths.entries()) tx.set(path, credentials[index]); });
+  await confirmAndRunHeldTake(world);
+});
+
+
 
 describe("the person's price follows still and take work", () => {
   test("Sources price pays for a take and its repair, but insufficient remaining room holds the next quote", async () => {
@@ -287,7 +454,7 @@ test("an escalation budget is the chosen model's signed maximum, not another pri
   await rejectStill(world, false);
   const identity = (id: string) => ({ value: { id, name: id }, source: { kind: "price_index" as const, observedAt: "2026-11-11" } });
   const catalog = loadProviderCatalog().entries.map((entry) => ({ ...entry, identity: "value" in entry.identity ? entry.identity : identity(`${entry.provider}:${entry.model}`) }));
-  const rt: StudioRuntime = { ...world.rt, catalog };
+  const rt: StudioRuntime = { ...world.rt, catalog, clock: () => clock() + 3 };
   const options = optionsOf(world);
   const offered = await studioEscalationChoices(rt, ADDRESS, "SH03", options.reads);
   const model = offered.find((choice) => choice.id.startsWith("model:atlasCloud/") && choice.enabled);
@@ -300,4 +467,11 @@ test("an escalation budget is the chosen model's signed maximum, not another pri
   expect(signed).toBe(model.maximumMicros);
   await studioRecordStageDecision(rt, ADDRESS, { person: world.owner, stageId: "shot-review", challengeId: prepared.challengeId, response: { challengeId: prepared.challengeId, credentialId: CREDENTIAL } }, { verifier });
   expect(await readStudioCallBudget(world.db, ADDRESS, studioCallBudgetId("decision", prepared.challengeId))).toMatchObject({ ceilingMicros: signed, committedMicros: 0 });
+  const next = await nextAction({ ...world, rt });
+  expect(next.payload).toMatchObject({ shotId: "SH03", artifact: "shot-still", operationClass: "shot-still" });
+  expect(next.action?.spendBudgetId).toBe(studioCallBudgetId("decision", prepared.challengeId));
+  const count = stillRequests(world);
+  expect((await runAction(world.db, world.runtime, next.id)).outcome.outcome).toBe("result");
+  expect(stillRequests(world)).toBeGreaterThan(count);
+  expect((await readStudioCallBudget(world.db, ADDRESS, studioCallBudgetId("decision", prepared.challengeId)))!.committedMicros).toBeGreaterThan(0);
 });

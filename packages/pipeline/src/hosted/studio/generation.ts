@@ -33,6 +33,7 @@ import { StudioRightsHeld } from "./rights-ledger.ts";
 import { loadStudioAppliedEscalations } from "./applied-escalations.ts";
 import { studioShotAttempts } from "./attempts.ts";
 import { coverageKey, STUDIO_ACT_USE_FORMAT, studioActCoverage, studioActPaths, studioAttemptHeld, studioPersonsAct, studioRetryNamesHold, type StudioActUseRecord } from "./production-authority.ts";
+import { studioShotWork } from "./production-starts.ts";
 import {
  assertActive,
  asJson,
@@ -289,6 +290,21 @@ function sameFrame(a: ArtifactRef, b: ArtifactRef): boolean {
  */
 export async function enqueueStudioGeneration(db: StateDatabase, address: StudioAddress, target: StudioGenerationTarget, options: StudioGenerationEnqueueOptions): Promise<StudioGenerationEnqueued> {
  const workFence = await assertStudioWorkActive(db, address);
+ if (target.authority?.kind === "retry") {
+  const waits = await readStudioRendererWaitDocument(db, address);
+  const entry = Object.values(waits?.steps ?? {}).find((item) => item.shotId === target.shotId && item.artifact === target.artifact);
+  if (entry !== undefined && await inspectStudioRendererWait(db, address, entry, options.release) === "ready") {
+   const original = await db.get<Action>(hostedActionPath(address.accountId, entry.actionId));
+   if (original === null) throw new StateConflict("renderer origin moved");
+   const retained = studioReleaseScope(original, workFence.epoch) !== null;
+   const release = retained ? await readStudioReviewedRelease(db, address, workFence.epoch) : null;
+   if (retained && !release?.rendererWaits.some((item) => item.logicalStepId === entry.logicalStepId && item.actionId === entry.actionId && item.inputDigest === entry.inputDigest)) {
+    throw new StudioRendererWaiting(entry.logicalStepId);
+   }
+   return enqueueStudioGenerationWithWait(db, address, target, options, entry, workFence.epoch,
+    retained && workFence.epoch !== null ? { holdId: workFence.epoch, original } : undefined);
+  }
+ }
  return enqueueStudioGenerationWithWait(db, address, target, options, null, workFence.epoch);
 }
 
@@ -325,7 +341,8 @@ async function enqueueStudioGenerationWithWait(db: StateDatabase, address: Studi
  if (!Array.isArray(steering) || steering.some((line) => typeof line !== "string" || line.trim().length === 0)) refuse("invalid generation steering", []);
  if (target.technique !== undefined && (typeof target.technique !== "string" || target.technique.trim().length === 0)) refuse("invalid generation technique", []);
  const technique = target.technique ?? null;
- const generated = shot.stillSource === "generated";
+ const work = studioShotWork(shot, kind);
+ const generated = work.mode === "generation";
  if (!generated && (steering.length > 0 || technique !== null)) refuse("a transform takes no steering or technique", [target.shotId]);
  if (kind === "still" && gatePassed(evaluation, unit.id, "still")) refuse(`the still gate of ${unit.id} has passed`, [unit.id]);
 
@@ -356,15 +373,14 @@ async function enqueueStudioGenerationWithWait(db: StateDatabase, address: Studi
 
  const attempt = nextAttemptNumber(state, run, kind, target.shotId);
  const logicalStepId = `shot/${target.shotId}/${kind}/${attempt}`;
- const operationClass = generated ? (kind === "still" ? "shot-still" : "shot-video") : null;
  const expectedOrdinal = generated ? await nextStudioAdmissionOrdinal(db, accountId, { productionId, logicalStepId, inputBindingDigest: inputDigest }) : 0;
  const payload: StudioGenerateActionPayload = {
   format: STUDIO_GENERATE_ACTION_FORMAT,
   unitId: unit.id,
   shotId: target.shotId,
   artifact: target.artifact,
-  mode: generated ? "generation" : "transform",
-  operationClass,
+  mode: work.mode,
+  operationClass: work.operationClass,
   attempt,
   logicalStepId,
   expectedOrdinal,

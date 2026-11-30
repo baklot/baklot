@@ -5,7 +5,7 @@ import { readStudioActJournal } from "../../../packages/pipeline/src/hosted/stud
 import { studioActPaths } from "../../../packages/pipeline/src/hosted/studio/production-authority.ts";
 import type { StudioStageView } from "../../../packages/pipeline/src/hosted/studio/stage-view.ts";
 import { ACCOUNT, ADDRESS } from "../../../packages/pipeline/test/studio/fixtures/produce-flow.ts";
-import { leaveHeldCheck, payloadOf, releaseHold, runAction, served, stillsHeldWorld } from "../../../packages/pipeline/test/studio/fixtures/l-prod-world.ts";
+import { DEPS, acceptStage, driveStudioProduction, leaveHeldCheck, ownedWorld, payloadOf, releaseHold, runAction, served, setOperationCaps, stillsHeldWorld } from "../../../packages/pipeline/test/studio/fixtures/l-prod-world.ts";
 import { createStudioServer } from "../server/app.ts";
 import { accountPath } from "../server/identity.ts";
 import { stageRoutes } from "../server/routes/stages.ts";
@@ -151,4 +151,39 @@ describe("Try again through the stage route", () => {
     expect(await retriesKept()).toEqual([]);
     expect((await outstandingStudioActions(held.world.db, ADDRESS)).map((action) => action.id)).toEqual([left.id]);
   });
+});
+
+test("the local transform's Sources card posts Try again without a price digest", async () => {
+  const world = await ownedWorld();
+  await acceptStage(world.db, "references");
+  await acceptStage(world.db, "shot-plan");
+  await setOperationCaps(world.db, {}, 2);
+  const first = await driveStudioProduction(world, DEPS);
+  expect(await payloadOf(world.db, first.enqueued[0]!)).toMatchObject({ shotId: "SH01", mode: "transform" });
+  expect((await runAction(world.db, { ...world.runtime, renderer: undefined }, first.enqueued[0]!)).outcome).toMatchObject({ outcome: "held", reason: "renderer_unavailable" });
+  const deps = testDeps({ db: world.db });
+  const now = Date.now();
+  let token = "";
+  await world.db.transaction(async (tx) => { token = openSession(tx, { accountId: ACCOUNT, email: "owner@example.test", origin: "email_code", now, fresh: true }); });
+  const server = createStudioServer(deps, [stageRoutes(served(world))]);
+  const port = await listenLoopback(server);
+  try {
+    const headers = { origin: deps.config.publicOrigin, cookie: `${sessionCookieName(deps.config)}=${token}`, "x-csrf-token": csrfTokenFor(token) };
+    const page = await loopbackRequest(port, { method: "GET", path: `/api/studio/productions/${ADDRESS.productionId}/stages/sources?tz=UTC`, headers });
+    expect(page.status).toBe(200);
+    const view = JSON.parse(page.body) as StudioStageView;
+    const block = view.made.kind === "table" ? view.made.blocks.find((item) => item.type === "stills") : undefined;
+    if (block?.type !== "stills") throw new Error("Sources shows no still cards");
+    const retry = block.cards.find((card) => card.shotId === "SH01")?.retry;
+    expect(retry?.price.kind).toBe("free");
+    if (retry === undefined || retry === null) throw new Error("no local retry");
+    const body = Buffer.from(JSON.stringify({ shotId: "SH01", retryId: retry.retryId }));
+    const response = await loopbackRequest(port, { method: "POST", path: `/api/studio/productions/${ADDRESS.productionId}/stages/sources/retry`, headers: { ...headers, "content-type": "application/json", "content-length": String(body.length) }, body });
+    expect({ status: response.status, body: JSON.parse(response.body) }).toEqual({ status: 200, body: { retryId: retry.retryId } });
+    const [action] = await outstandingStudioActions(world.db, ADDRESS);
+    expect(await payloadOf(world.db, action!.id)).toMatchObject({ shotId: "SH01", mode: "transform", operationClass: null });
+    expect((await runAction(world.db, world.runtime, action!.id)).outcome).toMatchObject({ outcome: "result", operationId: null });
+  } finally {
+    await closeServer(server);
+  }
 });

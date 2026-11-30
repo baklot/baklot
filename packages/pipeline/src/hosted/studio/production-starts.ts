@@ -1,13 +1,22 @@
 import type { ProductionPlanShotV3 } from "../../../../core/src/production-plan-v3.ts";
 import type { StudioCeilingItem } from "./ceiling-types.ts";
 
+/** The driver and forecasts use the same mode and paid class for every picture step. */
+export function studioShotWork(shot: Pick<ProductionPlanShotV3, "stillSource">, kind: "still" | "take"):
+ | { readonly mode: "transform"; readonly operationClass: null }
+ | { readonly mode: "generation"; readonly operationClass: "shot-still" | "shot-video" } {
+ return shot.stillSource === "generated"
+  ? { mode: "generation", operationClass: kind === "still" ? "shot-still" : "shot-video" }
+  : { mode: "transform", operationClass: null };
+}
+
 export interface StudioSourceStartShot {
  readonly shot: ProductionPlanShotV3;
  /** A passed current take does not need another generation on this call. */
  readonly hasPassedTake: boolean;
  /** Count remaining after this call's rejection; retries cannot exceed this budget. */
  readonly stillAttemptsRemaining: number;
- /** A note on part of a still is an edit; a note on the whole still requests a new still. */
+ /** An open note, whether on the whole still or a region, sends the shot back. */
  readonly note: "region" | "still" | null;
 }
 
@@ -31,15 +40,16 @@ export function studioSourcesStartItems(input: {
  for (const { shot, hasPassedTake, stillAttemptsRemaining, note } of input.shots) {
   if (!Number.isSafeInteger(stillAttemptsRemaining) || stillAttemptsRemaining < 0) throw new Error(`invalid still budget for ${shot.id}`);
   if (note !== null) {
-   if (note === "region") items.push({ stageId: "sources", operationClass: "still-edit", subject: shot.id, quantity: 1, attempts: 1 });
-   if (shot.stillSource === "generated" && stillAttemptsRemaining > 0) {
-    items.push({ stageId: "sources", operationClass: "shot-still", subject: shot.id, quantity: 1, attempts: stillAttemptsRemaining });
+   const work = studioShotWork(shot, "still");
+   if (work.operationClass !== null && stillAttemptsRemaining > 0) {
+    items.push({ stageId: "sources", operationClass: work.operationClass, subject: shot.id, quantity: 1, attempts: stillAttemptsRemaining });
    }
    continue;
   }
-  if (hasPassedTake || shot.stillSource !== "generated") continue;
+  const work = studioShotWork(shot, "take");
+  if (hasPassedTake || work.operationClass === null) continue;
   const seconds = studioShotVideoSeconds(shot);
-  items.push({ stageId: "takes", operationClass: "shot-video", subject: shot.id, quantity: seconds, attempts: 2 });
+  items.push({ stageId: "takes", operationClass: work.operationClass, subject: shot.id, quantity: seconds, attempts: 2 });
   // The lip sync of a speaking shot is counted once, by `studioLipSyncCallItems`, which names the shots whose voice is recorded.
  }
  return items;
@@ -54,14 +64,16 @@ export function studioTakesAcceptStartItems(input: {
  return input.shots.filter((item) => item.hasTake).map(({ shot }) => ({ stageId: "shot-review", operationClass: "model-review", subject: shot.id, quantity: studioShotVideoSeconds(shot), attempts: 1 }));
 }
 
-/**
- * Takes or Shot review, Send back: one take for each noted shot, one try. A note on part of the picture is an edit, but the take is
- * the dearer of the two and a person may be asked for either, so the take is what the line prices.
- */
+/** Takes or Shot review, Send back: one generated take for each noted shot. Local transforms have no provider cost. */
 export function studioTakesSendBackStartItems(input: {
  readonly shots: readonly { readonly shot: ProductionPlanShotV3; readonly noted: boolean }[];
 }): readonly StudioCeilingItem[] {
- return input.shots.filter((item) => item.noted).map(({ shot }) => ({ stageId: "takes", operationClass: "shot-video", subject: shot.id, quantity: studioShotVideoSeconds(shot), attempts: 1 }));
+ return input.shots.flatMap(({ shot, noted }) => {
+  const work = studioShotWork(shot, "take");
+  return noted && work.operationClass !== null
+   ? [{ stageId: "takes", operationClass: work.operationClass, subject: shot.id, quantity: studioShotVideoSeconds(shot), attempts: 1 }]
+   : [];
+ });
 }
 
 /** Escalation, a model: one more take, or one more still, with two tries. Every other choice costs nothing. */
@@ -87,8 +99,9 @@ export function studioFirstStillStartItems(input: {
  const items: StudioCeilingItem[] = [];
  for (const { shot, approvedStill, stillAttemptsRemaining } of input.shots) {
   if (!Number.isSafeInteger(stillAttemptsRemaining) || stillAttemptsRemaining < 0) throw new Error(`invalid still budget for ${shot.id}`);
-  if (approvedStill || shot.stillSource !== "generated" || stillAttemptsRemaining === 0) continue;
-  items.push({ stageId: "sources", operationClass: "shot-still", subject: shot.id, quantity: 1, attempts: stillAttemptsRemaining });
+  const work = studioShotWork(shot, "still");
+  if (approvedStill || work.operationClass === null || stillAttemptsRemaining === 0) continue;
+  items.push({ stageId: "sources", operationClass: work.operationClass, subject: shot.id, quantity: 1, attempts: stillAttemptsRemaining });
  }
  return items;
 }

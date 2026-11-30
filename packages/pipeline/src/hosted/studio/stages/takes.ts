@@ -11,6 +11,8 @@ import { studioStartsOnStillWords, studioTakeMadeWithWords, studioTakeStateWords
 import { studioPlayerMade, type StudioReviewRuntime } from "../review-media.ts";
 import { generationNames, studioNothingMade, type StudioBlock, type StudioStageMade } from "../stage-view.ts";
 import { genericStage, type StudioStageContext, type StudioStageModule, type StudioStartsContext, type StudioStartsItem } from "./generic.ts";
+import { studioAttemptHeld } from "../production-authority.ts";
+import { stage as sourcesStage } from "./sources.ts";
 
 const FRAME_MATCH = "technique-starts-on-still";
 export const TAKES_BEING_MADE = "The takes are being put together for you to watch.";
@@ -49,11 +51,22 @@ async function rowOf(ctx: StudioStageContext, read: Awaited<ReturnType<typeof re
 
 async function made(ctx: StudioStageContext): Promise<StudioStageMade> {
   const read = await readStudioProductionRead(ctx.rt, ctx.address, ctx.reads);
-  if (read.plan === null || !read.shots.some((item) => item.take.ok)) return studioNothingMade();
+  if (read.plan === null) return studioNothingMade();
+  let heldTakes: Extract<StudioBlock, { type: "stills" }> | null = null;
+  if ((read.view.run?.attempts ?? []).some((attempt) => attempt.kind === "take" && studioAttemptHeld(attempt))) {
+    const sources = await sourcesStage.made(ctx);
+    const stills = sources.kind === "table" ? sources.blocks.find((block) => block.type === "stills") : undefined;
+    if (stills?.type === "stills") {
+      const cards = stills.cards.filter((card) => card.retry?.stageId === "takes");
+      if (cards.length > 0) heldTakes = { type: "stills", round: null, line: "Takes waiting to be tried again.", cards };
+    }
+  }
+  if (heldTakes === null && !read.shots.some((item) => item.take.ok)) return studioNothingMade();
   const madeBy = ctx.madeBy ?? UNKNOWN_MAKER;
   const says = saysOf(read);
   const lipSyncHeld = studioLipSyncHeldLines(ctx.rt, read);
   const blocks: StudioBlock[] = [
+    ...(heldTakes === null ? [] : [heldTakes]),
     ...lipSyncHeld.map((text): StudioBlock => ({ type: "read", text })),
     { type: "list", items: read.shots.filter((item) => item.take.ok).map((item) => `${item.shot.id}: ${says.get(item.shot.id) ?? ""}`) },
     { type: "table", head: ["Shot", "Take", "Made with", "Starts on the still", "State"], rows: await Promise.all(read.shots.map((item) => rowOf(ctx, read, item))) },

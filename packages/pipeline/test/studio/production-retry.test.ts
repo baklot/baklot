@@ -63,7 +63,7 @@ import {
   DEPS, acceptStage, driveStudioProduction, failTechnical, leaveHeldCheck, ownedWorld, passIntentGates, payloadOf, releaseHold, runAction, runCalls, sendBackStage, served, setOperationCaps, sourcesCards, stillsHeldWorld, takesHeldWorld, type World,
 } from "./fixtures/l-prod-world.ts";
 
-function retryPrice(retry: { readonly price: { readonly kind: "priced"; readonly digest: string } | { readonly kind: "held"; readonly line: string } }): string {
+function retryPrice(retry: { readonly price: { readonly kind: "priced"; readonly digest: string } | { readonly kind: "held" | "free"; readonly line: string } }): string {
   if (retry.price.kind !== "priced") throw new Error(retry.price.line);
   return retry.price.digest;
 }

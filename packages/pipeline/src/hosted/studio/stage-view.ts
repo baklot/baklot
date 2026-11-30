@@ -358,8 +358,8 @@ export interface StudioEscalationChoice {
   readonly id: string; readonly label: string; readonly line: string; readonly enabled: boolean;
   readonly why: string | null; readonly link: { readonly href: string; readonly label: string } | null;
 }
-/** What a held step's Try again shows the owner before it is pressed: the most it can cost and the digest the press names, or why no price can be shown. */
-export type StudioRetryPriceView = { readonly kind: "priced"; readonly line: string; readonly digest: string } | { readonly kind: "held"; readonly line: string };
+/** What a held step's Try again shows: a bound price, free local work, or the reason it is held. */
+export type StudioRetryPriceView = { readonly kind: "priced"; readonly line: string; readonly digest: string } | { readonly kind: "free" | "held"; readonly line: string };
 export interface StudioStillCard {
   readonly shotId: string; readonly says: string;
   readonly still: StudioMediaRef | null; readonly sketch: StudioMediaRef | null;
