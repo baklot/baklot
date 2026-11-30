@@ -28,6 +28,9 @@ export interface LocalDeliveryTestHooks {
   readonly beforeClaim?: (target: Parameters<StudioDeliveryJobs["start"]>[0]) => Promise<void>;
   readonly putFault?: (input: { readonly mediaType: string }) => Error | null;
   readonly onRunError?: (target: Parameters<StudioDeliveryJobs["start"]>[0], error: unknown) => void;
+  readonly execute?: Parameters<typeof runStudioDeliveryWork>[3]["execute"];
+  readonly afterRun?: (target: Parameters<StudioDeliveryJobs["start"]>[0]) => Promise<void>;
+  readonly onRunEnd?: (target: Parameters<StudioDeliveryJobs["start"]>[0]) => void;
 }
 
 export function localDeliveryJobs(runtimeOf: () => StudioRuntime, testOnly?: LocalDeliveryTestHooks): StudioDeliveryJobs {
@@ -59,17 +62,18 @@ export function localDeliveryJobs(runtimeOf: () => StudioRuntime, testOnly?: Loc
         try {
           await testOnly?.beforeClaim?.(target);
           await withArtifactScope({ untilMs: Date.now() + DELIVERY_JOB_TIMEOUT_SECONDS * 1000 }, async () => {
-            await runStudioDeliveryWork(jobRuntime, address, target.workId, { runner: `local-${randomUUID()}` });
+            await runStudioDeliveryWork(jobRuntime, address, target.workId, { runner: `local-${randomUUID()}`, ...(testOnly?.execute === undefined ? {} : { execute: testOnly.execute }) });
           });
         } finally {
           await owned?.dispose();
         }
+        await testOnly?.afterRun?.(target);
         await afterStudioAct(runtime, address, { kind: "work_finished", workId: target.workId });
       };
       void outsideArtifactScope(run).catch((error: unknown) => {
         testOnly?.onRunError?.(target, error);
         console.error("Delivery work failed", error);
-      });
+      }).finally(() => testOnly?.onRunEnd?.(target));
       return true;
     },
   };
