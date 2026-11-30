@@ -3,7 +3,7 @@ import { readFile } from "node:fs/promises";
 import { connect, constants } from "node:http2";
 import { GoogleAuth } from "google-auth-library";
 import { validateStudioRenderOutcome } from "../../core/src/studio/render-job.ts";
-import { RENDER_DIGEST_HEADER, RENDER_JOB_HEADER, RENDER_OUTCOME_LIMIT } from "./framing.ts";
+import { RENDER_DIGEST_HEADER, RENDER_OUTCOME_LIMIT, renderRequestHeaders } from "./framing.ts";
 
 // The studio-render-canary job. It sends one fixed ffprobe/streams job, over fixtures/canary.mp4,
 // to the render worker, and passes only when the worker probes a 64 by 64 video stream. It writes
@@ -34,6 +34,7 @@ export interface RenderReply {
   readonly body: Buffer;
 }
 
+/** `init.headers` is the whole request head, pseudo-headers included, exactly as renderRequestHeaders builds it. */
 export type RenderPost = (origin: string, init: { readonly headers: Record<string, string>; readonly body: Buffer; readonly timeoutMs: number; readonly bodyLimit: number }) => Promise<RenderReply>;
 
 /** HTTP/2, as RenderWorkerClient sends it: the one transport on which the worker's `x-backlot-status` trailer is visible. */
@@ -49,7 +50,7 @@ export const postHttp2: RenderPost = (origin, init) => new Promise<RenderReply>(
   };
   const timer = setTimeout(() => { session.destroy(); finish(new Error(`no answer in ${init.timeoutMs} ms`)); }, init.timeoutMs);
   session.on("error", (error) => finish(error));
-  const stream = session.request({ ":method": "POST", ":path": "/render", ...init.headers });
+  const stream = session.request(init.headers);
   let status = 0;
   let headers: Record<string, string | string[] | undefined> = {};
   let trailers: Record<string, unknown> = {};
@@ -74,6 +75,16 @@ export const postHttp2: RenderPost = (origin, init) => new Promise<RenderReply>(
 export interface RenderCanaryResult {
   readonly ok: boolean;
   readonly detail: string;
+  /** On a failure after the worker answered: what arrived (status, header names, trailers, body length). Never the body or a token. */
+  readonly saw?: string;
+}
+
+const SAW_VALUE_LIMIT = 80;
+
+/** One line naming what a reply carried, so a failed deploy can be read from the job's log alone. */
+export function describeReply(reply: RenderReply): string {
+  const trailers = Object.entries(reply.trailers).map(([name, value]) => `${name}=${JSON.stringify(String(value).slice(0, SAW_VALUE_LIMIT))}`);
+  return `status ${reply.status}; headers [${Object.keys(reply.headers).join(", ")}]; trailers [${trailers.join(", ")}]; body ${reply.body.byteLength} bytes`;
 }
 
 function sha256(value: Uint8Array | string): string {
@@ -153,39 +164,36 @@ export async function runRenderCanary(options: RenderCanaryOptions): Promise<Ren
     response = await options.post(origin, {
       timeoutMs: REQUEST_TIMEOUT_MS,
       bodyLimit: 4 + RENDER_OUTCOME_LIMIT,
-      headers: {
-        authorization: `Bearer ${options.idToken}`,
-        "content-type": "application/octet-stream",
-        [RENDER_JOB_HEADER]: header,
-      },
+      headers: renderRequestHeaders(options.idToken, header),
       body: frameInput(options.input),
     });
   } catch (error) {
     return { ok: false, detail: `render worker unreachable: ${errorText(error)}` };
   }
 
+  const failed = (detail: string): RenderCanaryResult => ({ ok: false, detail, saw: describeReply(response) });
   try {
-    if (response.status !== 200) return fail(`render worker answered ${response.status}`);
+    if (response.status !== 200) return failed(`render worker answered ${response.status}`);
     if (response.headers[RENDER_DIGEST_HEADER] !== sha256(header)) {
-      return fail("render response does not answer the canary request");
+      return failed("render response does not answer the canary request");
     }
     // The worker sends its headers and starts the body before it has verified the launcher's exit and the sandbox's teardown;
     // only the trailer says both held. RenderWorkerClient refuses a response without it, and so does the canary.
-    if (response.trailers["x-backlot-status"] !== "ok") return fail("render response did not complete cleanly");
+    if (response.trailers["x-backlot-status"] !== "ok") return failed("render response did not complete cleanly");
     const outcome = validateStudioRenderOutcome(parseOutcome(response.body));
-    if (!outcome.valid) return fail("render outcome is malformed");
+    if (!outcome.valid) return failed("render outcome is malformed");
     const { value } = outcome;
-    if (value.jobId !== job.jobId) return fail("render outcome answers another job");
-    if (value.status !== "ok") return fail(`render status ${value.status}: ${value.reason ?? "no reason given"}`);
-    if (value.outputs.length !== 0) return fail("ffprobe/streams produced output files");
+    if (value.jobId !== job.jobId) return failed("render outcome answers another job");
+    if (value.status !== "ok") return failed(`render status ${value.status}: ${value.reason ?? "no reason given"}`);
+    if (value.outputs.length !== 0) return failed("ffprobe/streams produced output files");
     const size = videoSize(value.values);
-    if (!size) return fail("ffprobe reported no video stream");
+    if (!size) return failed("ffprobe reported no video stream");
     if (size.width !== EXPECTED_WIDTH || size.height !== EXPECTED_HEIGHT) {
-      return fail(`ffprobe reported ${String(size.width)}x${String(size.height)}, expected ${EXPECTED_WIDTH}x${EXPECTED_HEIGHT}`);
+      return failed(`ffprobe reported ${String(size.width)}x${String(size.height)}, expected ${EXPECTED_WIDTH}x${EXPECTED_HEIGHT}`);
     }
     return { ok: true, detail: `render worker probed ${EXPECTED_WIDTH}x${EXPECTED_HEIGHT} for ${INPUT_NAME}` };
   } catch (error) {
-    return fail(`render response could not be read: ${errorText(error)}`);
+    return failed(`render response could not be read: ${errorText(error)}`);
   }
 }
 
@@ -198,7 +206,7 @@ if (import.meta.main) {
     const idToken = await client.idTokenProvider.fetchIdToken(audience);
     const input = new Uint8Array(await readFile(new URL("./fixtures/canary.mp4", import.meta.url)));
     const result = await runRenderCanary({ serviceUrl, idToken, input, post: postHttp2 });
-    process.stdout.write(`${result.ok ? "PASS" : "FAIL"} render canary: ${result.detail}\n`);
+    process.stdout.write(`${result.ok ? "PASS" : "FAIL"} render canary: ${result.detail}${result.saw ? ` (saw ${result.saw})` : ""}\n`);
     if (!result.ok) process.exitCode = 1;
   } catch (error) {
     process.stderr.write(`FAIL render canary: ${errorText(error)}\n`);

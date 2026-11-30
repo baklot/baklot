@@ -6,7 +6,7 @@ import { describe, expect, it } from "bun:test";
 import { loadStudioToolRegistry } from "../../pipeline/src/hosted/studio/tools.ts";
 import { validateRenderRequest } from "./execute.ts";
 import { RENDER_DIGEST_HEADER, RENDER_JOB_HEADER } from "./framing.ts";
-import { canaryJob, postHttp2, renderOrigin, runRenderCanary, type RenderPost, type RenderReply } from "./render-canary.ts";
+import { canaryJob, describeReply, postHttp2, renderOrigin, runRenderCanary, type RenderPost, type RenderReply } from "./render-canary.ts";
 
 const SERVICE_URL = "https://studio-render.example.run.app";
 const TOKEN = "test-id-token";
@@ -66,6 +66,7 @@ describe("render canary", () => {
     expect(request.method).toBe("POST");
     expect(request.headers.authorization).toBe(`Bearer ${TOKEN}`);
     expect(request.headers["content-type"]).toBe("application/octet-stream");
+    expect(request.headers.te).toBe("trailers");
     const job = JSON.parse(Buffer.from(request.headers[RENDER_JOB_HEADER]!, "base64url").toString("utf8"));
     expect(job.command).toBe("ffprobe/streams");
     expect(job.params).toEqual({ input: "canary.mp4" });
@@ -87,7 +88,7 @@ describe("render canary", () => {
 
   it("fails when the probed size is not 64 by 64", async () => {
     const { post } = worker({ width: 32, height: 64 });
-    expect(await runRenderCanary({ serviceUrl: SERVICE_URL, idToken: TOKEN, input, post })).toEqual({
+    expect(await runRenderCanary({ serviceUrl: SERVICE_URL, idToken: TOKEN, input, post })).toMatchObject({
       ok: false,
       detail: "ffprobe reported 32x64, expected 64x64",
     });
@@ -95,7 +96,7 @@ describe("render canary", () => {
 
   it("fails when the worker refuses the caller, as a missing invoker grant would", async () => {
     const post: RenderPost = async () => ({ status: 403, headers: {}, trailers: {}, body: Buffer.from("Forbidden") });
-    expect(await runRenderCanary({ serviceUrl: SERVICE_URL, idToken: TOKEN, input, post })).toEqual({
+    expect(await runRenderCanary({ serviceUrl: SERVICE_URL, idToken: TOKEN, input, post })).toMatchObject({
       ok: false,
       detail: "render worker answered 403",
     });
@@ -103,7 +104,7 @@ describe("render canary", () => {
 
   it("fails when the worker answers with a refused outcome", async () => {
     const { post } = worker("refused");
-    expect(await runRenderCanary({ serviceUrl: SERVICE_URL, idToken: TOKEN, input, post })).toEqual({
+    expect(await runRenderCanary({ serviceUrl: SERVICE_URL, idToken: TOKEN, input, post })).toMatchObject({
       ok: false,
       detail: "render status refused: invalid job",
     });
@@ -130,15 +131,26 @@ describe("render canary", () => {
     expect(() => renderOrigin("http://studio-render.example.run.app")).toThrow("invalid render service URL");
   });
 
-  it("fails a 200 with a matching digest and a valid outcome when the completion trailer is missing or not ok", async () => {
+  it("fails a 200 with a matching digest and a valid outcome when the completion trailer is missing or not ok, and says what arrived", async () => {
     for (const trailers of [{}, { "x-backlot-status": "failed" }]) {
       const { post } = worker({ width: 64, height: 64 }, trailers);
-      expect(await runRenderCanary({ serviceUrl: SERVICE_URL, idToken: TOKEN, input, post })).toEqual({ ok: false, detail: "render response did not complete cleanly" });
+      const result = await runRenderCanary({ serviceUrl: SERVICE_URL, idToken: TOKEN, input, post });
+      expect(result).toMatchObject({ ok: false, detail: "render response did not complete cleanly" });
+      expect(result.saw).toBe(`status 200; headers [content-type, ${RENDER_DIGEST_HEADER}]; trailers [${Object.entries(trailers).map(([name, value]) => `${name}=${JSON.stringify(value)}`).join(", ")}]; body ${result.saw!.match(/body (\d+) bytes/)![1]} bytes`);
+      expect(result.saw).not.toContain(TOKEN);
     }
   });
 
+  it("describes a reply by status, header names, trailer names and values, and body length only", () => {
+    const line = describeReply({ status: 200, headers: { "content-type": "application/octet-stream", authorization: undefined }, trailers: { "x-backlot-status": "ok" }, body: Buffer.from("secret body") });
+    expect(line).toBe('status 200; headers [content-type, authorization]; trailers [x-backlot-status="ok"]; body 11 bytes');
+    expect(line).not.toContain("secret body");
+  });
+
   describe("over a real HTTP/2 connection", () => {
-    async function serve(trailer: boolean): Promise<{ readonly server: Http2Server; readonly url: string }> {
+    // `trailer` true or false sends or withholds the trailer outright. "te-only" is Cloud Run's front end: it forwards the worker's trailer
+    // only to a caller whose request says `te: trailers`, and drops it otherwise.
+    async function serve(trailer: boolean | "te-only"): Promise<{ readonly server: Http2Server; readonly url: string }> {
       const server = createServer();
       server.on("stream", (stream, requestHeaders) => {
         const header = String(requestHeaders[RENDER_JOB_HEADER]);
@@ -146,13 +158,21 @@ describe("render canary", () => {
         const json = Buffer.from(JSON.stringify({ schemaVersion: 1, jobId, status: "ok", reason: null, outputs: [], values: { streams: [{ codec_type: "video", width: 64, height: 64 }] }, tool: TOOL, argv: ["ffprobe"], wallMs: 1 }));
         const length = Buffer.alloc(4);
         length.writeUInt32BE(json.length);
+        const forwarded = trailer === "te-only" ? requestHeaders.te === "trailers" : trailer;
         stream.respond({ ":status": 200, [RENDER_DIGEST_HEADER]: digest(header) }, { waitForTrailers: true });
-        stream.once("wantTrailers", () => stream.sendTrailers(trailer ? { "x-backlot-status": "ok" } : {}));
+        stream.once("wantTrailers", () => stream.sendTrailers(forwarded ? { "x-backlot-status": "ok" } : {}));
         stream.end(Buffer.concat([length, json]));
       });
       await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
       return { server, url: `http://127.0.0.1:${(server.address() as AddressInfo).port}` };
     }
+
+    it("passes against a front end that forwards the trailer only to a request that sent `te: trailers`", async () => {
+      const { server, url } = await serve("te-only");
+      try {
+        expect(await runRenderCanary({ serviceUrl: url, idToken: TOKEN, input, post: postHttp2 })).toEqual({ ok: true, detail: "render worker probed 64x64 for canary.mp4" });
+      } finally { server.close(); }
+    });
 
     it("passes when the worker ends its reply with the clean trailer", async () => {
       const { server, url } = await serve(true);
@@ -164,7 +184,7 @@ describe("render canary", () => {
     it("fails when the worker's reply ends without the clean trailer", async () => {
       const { server, url } = await serve(false);
       try {
-        expect(await runRenderCanary({ serviceUrl: url, idToken: TOKEN, input, post: postHttp2 })).toEqual({ ok: false, detail: "render response did not complete cleanly" });
+        expect(await runRenderCanary({ serviceUrl: url, idToken: TOKEN, input, post: postHttp2 })).toMatchObject({ ok: false, detail: "render response did not complete cleanly" });
       } finally { server.close(); }
     });
   });
