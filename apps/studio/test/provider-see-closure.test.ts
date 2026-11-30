@@ -1,44 +1,42 @@
 import { describe, expect, test } from "bun:test";
-import { INSTRUMENT_MODULES, implementationClosure, readRepo } from "../../../scripts/studio/gate-release.ts";
+import { execFileSync } from "node:child_process";
+import { readdirSync } from "node:fs";
+import { resolve } from "node:path";
+import { DATA_PATH, INSTRUMENT_MODULES, REPO_ROOT, TECHNIQUES_DIR, implementationClosure, readRepo, techniqueImplementationDigests } from "../../../scripts/studio/gate-release.ts";
 
-/**
- * The provider capabilities PR "See" moves no instrument pin: no file it adds or edits is inside any instrument's release
- * closure, so release-data.ts stays as it is. `bun scripts/studio/gate-release.ts --check` is the gate; this names the files.
- */
-const HOSTED = "packages/pipeline/src/hosted/studio";
-const SEE_FILES = [
-  "packages/core/src/kinds-of-work.ts",
-  `${HOSTED}/route-hold.ts`,
-  `${HOSTED}/credential-standing.ts`,
-  `${HOSTED}/provider-use.ts`,
-  `${HOSTED}/provider-coverage.ts`,
-  `${HOSTED}/provider-setup.ts`,
-  `${HOSTED}/price-index.ts`,
-  `${HOSTED}/reference-quote.ts`,
-  `${HOSTED}/provider-pages.ts`,
-  `${HOSTED}/class-readiness.ts`,
-  `${HOSTED}/class-holds.ts`,
-  "apps/studio/server/route-holds.ts",
-  "apps/studio/server/reference-quotes.ts",
-  "apps/studio/server/routes/providers.ts",
-  "apps/studio/server/routes/setup.ts",
-  "apps/studio/server/routes/prices.ts",
-  "apps/studio/server/runtime.ts",
-];
+/** Track the whole patch, not a hand-maintained subset. Include staged and unstaged tracked changes. */
+function changedPaths(): string[] {
+  const git = (...args: string[]) => execFileSync("git", args, { cwd: REPO_ROOT, encoding: "utf8" });
+  const base = git("merge-base", "HEAD", "origin/main").trim();
+  return git("diff", "--name-only", "-z", "--no-renames", base, "--").split("\0").filter(Boolean);
+}
 
-const closure = new Set<string>();
-for (const [id, module] of Object.entries(INSTRUMENT_MODULES)) for (const file of Object.keys(implementationClosure(id, module, readRepo))) closure.add(file);
+/** Use the same readers as the generator, including worker and shared inputs and technique implementations. */
+function releaseInputs(): Set<string> {
+  const files = new Set<string>([DATA_PATH]);
+  for (const [id, module] of Object.entries(INSTRUMENT_MODULES)) {
+    for (const file of Object.keys(implementationClosure(id, module, readRepo))) files.add(file);
+  }
+  const techniques = readdirSync(resolve(REPO_ROOT, TECHNIQUES_DIR)).filter((file) => file.endsWith(".json")).sort().map((file) => `${TECHNIQUES_DIR}/${file}`);
+  techniqueImplementationDigests((file) => {
+    files.add(file);
+    return readRepo(file);
+  }, techniques);
+  return files;
+}
 
-describe("provider capabilities PR 1 stays out of the instrument release closure", () => {
-  test("no file it adds or edits is in any instrument closure", () => {
-    for (const file of SEE_FILES) {
-      readRepo(file);
-      expect(closure.has(file)).toBe(false);
-    }
+const inputs = releaseInputs();
+const pinnedChanges = (paths: readonly string[]) => paths.filter((file) => inputs.has(file));
+
+describe("provider capabilities PR 1 stays out of release inputs", () => {
+  test("no changed path is in an instrument or technique release closure", () => {
+    expect(pinnedChanges(changedPaths())).toEqual([]);
   });
 
-  test("negative control: the check does see a file that is in the closure", () => {
-    expect(closure.has("packages/core/src/provider-selection.ts")).toBe(true);
-    expect(closure.has("packages/pipeline/src/hosted/studio/contract.ts")).toBe(true);
+  test("negative control: changed instrument, shared worker and technique inputs are rejected", () => {
+    const instrument = "packages/core/src/provider-selection.ts";
+    const worker = "packages/bridge/inspection-worker/measure.ts";
+    const technique = "packages/pipeline/src/hosted/studio/techniques/index.ts";
+    expect(pinnedChanges(["apps/studio/server/app.ts", instrument, worker, technique])).toEqual([instrument, worker, technique]);
   });
 });
