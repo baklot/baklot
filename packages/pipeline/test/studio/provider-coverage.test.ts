@@ -1,0 +1,108 @@
+import { expect, test } from "bun:test";
+import { OPERATION_CLASS_IDS, type OperationClass } from "../../../core/src/operation-classes.ts";
+import { PROVIDER_RECORDS } from "../../../core/src/provider-records.ts";
+import type { CatalogEntry } from "../../../core/src/provider-catalog-entry.ts";
+import { PROVIDER_STANDING, studioRouteHoldOf } from "../../../../apps/studio/server/route-holds.ts";
+import { hostedCredentialDocumentId } from "../../src/hosted/credential-identity.ts";
+import { MemoryStateDatabase } from "../../src/hosted/memory-state.ts";
+import { operationClassSettingsPath } from "../../src/hosted/operation-class-settings.ts";
+import { loadProviderCatalog, type ProviderCatalog } from "../../src/hosted/provider-catalog.ts";
+import { studioCapabilityMatrix, studioCoverage, type StudioCoverageOptions } from "../../src/hosted/studio/provider-coverage.ts";
+import { PROVIDER_PROBE_FORMAT, providerProbePath } from "../../src/hosted/studio/probe-record.ts";
+
+const account = "coverage";
+const now = Date.UTC(2026, 10, 30);
+const options: StudioCoverageOptions = { use: "commercial", now, holdOf: studioRouteHoldOf, standingOf: PROVIDER_STANDING };
+const source = { kind: "provider_document" as const, observedAt: "2026-11-16", url: "https://example.org/terms" };
+
+function catalogOf(entries: readonly CatalogEntry[]): ProviderCatalog {
+ return { revision: "test", entries, entry: (provider, model) => entries.find((entry) => entry.provider === provider && entry.model === model), forClass: (operationClass) => entries.filter((entry) => entry.operationClasses.includes(operationClass)) };
+}
+async function saveKey(db: MemoryStateDatabase, provider: string) {
+ await db.transaction(async (tx) => { tx.set(`providerCredentials/${hostedCredentialDocumentId(account, provider)}`, { schema: 1, revision: 1, state: "active" }); });
+}
+async function caps(db: MemoryStateDatabase, classes: readonly OperationClass[]) {
+ await db.transaction(async (tx) => { tx.set(operationClassSettingsPath(account), { schemaVersion: 1, revision: 1, classes: Object.fromEntries(classes.map((id) => [id, { maxOperationMicroUsd: 1_000_000 }])) }); });
+}
+
+function still(licence: CatalogEntry["licence"]): CatalogEntry {
+ const base = loadProviderCatalog().forClass("shot-still").find((entry) => entry.provider === "fal")!;
+ return { ...base, operationClasses: ["poc-study", "board-study", "shot-still"], licence, deprecation: { value: { status: "active" }, source } };
+}
+
+test("the matrix presents the catalog, holds and the owner's saved keys", async () => {
+ const db = new MemoryStateDatabase();
+ for (const provider of ["kie", "elevenLabs", "openai", "gemini"]) await saveKey(db, provider);
+ await caps(db, OPERATION_CLASS_IDS);
+ const matrix = await studioCapabilityMatrix(db, account, options);
+ const coverage = await studioCoverage(db, account, { ...options, matrix });
+ expect(matrix.rows.map((row) => row.provider)).toEqual(Object.keys(PROVIDER_RECORDS));
+ expect(matrix.columns).toHaveLength(12);
+ expect(matrix.rows).toHaveLength(17);
+ expect(matrix.rows.every((row) => row.cells.length === 12)).toBe(true);
+ expect(coverage.kinds.every((kind) => kind.reason.length > 0)).toBe(true);
+ expect(matrix.rows.map((row) => [row.provider, row.cells.map((cell) => cell.state)])).toEqual([
+  ["openai", ["not_offered", "not_offered", "not_capable", "not_offered", "not_offered", "not_capable", "not_offered", "not_offered", "not_offered", "ready", "ready", "ready"]],
+  ["gemini", ["not_capable", "not_offered", "not_capable", "not_offered", "not_offered", "not_capable", "not_offered", "not_offered", "not_capable", "ready", "ready", "ready"]],
+  ["fal", ["not_capable", "not_offered", "held", "needs_key", "held", "not_offered", "not_offered", "not_offered", "not_offered", "not_offered", "not_offered", "not_offered"]],
+  ["atlasCloud", ["held", "held", "held", "held", "held", "held", "not_offered", "not_capable", "held", "not_capable", "not_capable", "not_capable"]],
+  ["kie", ["held", "held", "not_capable", "not_offered", "not_offered", "not_capable", "not_offered", "held", "held", "not_offered", "not_offered", "not_offered"]],
+  ["oxen", ["held", "not_offered", "not_offered", "not_offered", "not_offered", "not_offered", "not_offered", "not_offered", "not_offered", "not_capable", "not_capable", "not_capable"]],
+  ["elevenLabs", ["not_offered", "not_offered", "not_offered", "not_offered", "not_offered", "ready", "non_commercial_only", "not_offered", "not_capable", "not_offered", "not_offered", "not_offered"]],
+  ["luma", ["listed", "not_offered", "not_offered", "not_offered", "not_offered", "not_offered", "not_offered", "not_offered", "not_offered", "not_offered", "not_offered", "not_offered"]],
+  ["minimax", ["listed", "not_offered", "not_offered", "not_offered", "not_offered", "not_offered", "not_offered", "not_offered", "not_offered", "not_offered", "not_offered", "not_offered"]],
+  ["replicate", ["listed", "not_offered", "listed", "not_offered", "not_offered", "listed", "not_offered", "not_offered", "listed", "not_offered", "not_offered", "not_offered"]],
+  ["runway", ["listed", "not_offered", "not_offered", "not_offered", "not_offered", "not_offered", "not_offered", "not_offered", "not_offered", "not_offered", "not_offered", "not_offered"]],
+  ["pexels", ["listed", "not_offered", "not_offered", "not_offered", "not_offered", "not_offered", "not_offered", "not_offered", "not_offered", "not_offered", "not_offered", "not_offered"]],
+  ["twelveLabs", ["not_offered", "not_offered", "not_offered", "not_offered", "not_offered", "not_offered", "not_offered", "not_offered", "not_offered", "listed", "listed", "not_offered"]],
+  ["meshy", ["not_offered", "not_offered", "not_offered", "not_offered", "listed", "not_offered", "not_offered", "not_offered", "not_offered", "not_offered", "not_offered", "not_offered"]],
+  ["tripo", ["not_offered", "not_offered", "listed", "not_offered", "listed", "not_offered", "not_offered", "not_offered", "not_offered", "not_offered", "not_offered", "not_offered"]],
+  ["hyper3d", ["not_offered", "not_offered", "not_offered", "not_offered", "listed", "not_offered", "not_offered", "not_offered", "not_offered", "not_offered", "not_offered", "not_offered"]],
+  ["stability", ["not_offered", "not_offered", "listed", "not_offered", "not_offered", "not_offered", "not_offered", "not_offered", "not_offered", "not_offered", "not_offered", "not_offered"]],
+ ]);
+ expect(coverage.headline).toBe("The studio can make 4 of 12 kinds of work.");
+ expect(matrix.rows.find((row) => row.provider === "oxen")!.cells.find((cell) => cell.kind === "shots")!.text).toContain("deferred by the owner");
+});
+
+test("a refused key, uncertain terms and a missing class cap give different remedies", async () => {
+ const db = new MemoryStateDatabase();
+ await saveKey(db, "fal");
+ const entry = still({ commercialUse: { value: "allowed", source } });
+ const local = { ...options, holdOf: () => null, standingOf: {}, catalog: catalogOf([entry]) };
+ await caps(db, ["poc-study", "board-study"]);
+ let matrix = await studioCapabilityMatrix(db, account, local);
+ let cell = matrix.rows.find((row) => row.provider === "fal")!.cells.find((item) => item.kind === "stills")!;
+ expect(cell.state).toBe("ready");
+ expect(cell.requestDependent).toBe(true);
+ let coverage = await studioCoverage(db, account, { ...local, matrix });
+ expect(coverage.kinds.find((item) => item.id === "stills")).toMatchObject({ ready: false, reason: "Set the making cap", path: "/account/limits", missingCaps: [{ operationClass: "shot-still" }] });
+ await db.transaction(async (tx) => { tx.set(providerProbePath(account, "fal"), { format: PROVIDER_PROBE_FORMAT, provider: "fal", credentialRevision: 1, endpointId: "fal.flux", result: "forbidden", httpStatus: 403, checkedAt: now }); });
+ matrix = await studioCapabilityMatrix(db, account, local);
+ cell = matrix.rows.find((row) => row.provider === "fal")!.cells.find((item) => item.kind === "stills")!;
+ expect(cell.state).toBe("key_failing");
+ expect(cell.text).toBe("Your key was refused");
+ await db.transaction(async (tx) => { tx.set(providerProbePath(account, "fal"), { format: PROVIDER_PROBE_FORMAT, provider: "fal", credentialRevision: 1, endpointId: "fal.flux", result: "unreachable", httpStatus: null, checkedAt: now }); });
+ matrix = await studioCapabilityMatrix(db, account, local);
+ expect(matrix.rows.find((row) => row.provider === "fal")!.cells.find((item) => item.kind === "stills")!.text).toBe("Ready. The key test did not get an answer.");
+ const unknown = { ...local, catalog: catalogOf([still({ commercialUse: { unknown: true } })]) };
+ matrix = await studioCapabilityMatrix(db, account, unknown);
+ expect(matrix.rows.find((row) => row.provider === "fal")!.cells.find((item) => item.kind === "stills")!.state).toBe("non_commercial_only");
+ matrix = await studioCapabilityMatrix(db, account, { ...unknown, use: "non_commercial" });
+ expect(matrix.rows.find((row) => row.provider === "fal")!.cells.find((item) => item.kind === "stills")!.state).toBe("ready");
+ const prohibited = { ...local, catalog: catalogOf([still({ commercialUse: { value: "prohibited", source } })]) };
+ matrix = await studioCapabilityMatrix(db, account, prohibited);
+ expect(matrix.rows.find((row) => row.provider === "fal")!.cells.find((item) => item.kind === "stills")!.text).toBe("Non-commercial work only: its terms prohibit commercial use");
+});
+
+test("mixed classes show the worst state and name the difference", async () => {
+ const db = new MemoryStateDatabase();
+ await saveKey(db, "fal");
+ const entry = { ...still({ commercialUse: { value: "allowed", source } }), operationClasses: ["poc-study", "board-study"] as OperationClass[] };
+ const matrix = await studioCapabilityMatrix(db, account, { ...options, holdOf: () => null, standingOf: {}, catalog: catalogOf([entry]) });
+ const cell = matrix.rows.find((row) => row.provider === "fal")!.cells.find((item) => item.kind === "stills")!;
+ expect(cell.state).toBe("not_capable");
+ expect(cell.detail).toContain("Proof-of-concept sketches: Ready");
+ expect(cell.detail).toContain("Shot stills: Its models are not confirmed");
+ expect(cell.detail).not.toContain("..");
+ expect(cell.classes.find((item) => item.operationClass === "shot-still")!.state).toBe("not_capable");
+});

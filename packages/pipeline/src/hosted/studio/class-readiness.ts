@@ -1,13 +1,12 @@
 import { OPERATION_CLASSES, type OperationClass } from "../../../../core/src/operation-classes.ts";
 import { studioRouteFor } from "../../../../core/src/provider-endpoints.ts";
-import { selectProvider, type CredentialState } from "../../../../core/src/provider-selection.ts";
-import { hostedCredentialDocumentId } from "../credential-identity.ts";
+import { selectProvider } from "../../../../core/src/provider-selection.ts";
 import { loadProviderCatalog, type ProviderCatalog } from "../provider-catalog.ts";
 import type { StateDatabase } from "../production-state.ts";
 import { capIn } from "./admission.ts";
 import { studioClassHold } from "./class-holds.ts";
+import { selectionCredentials, studioCredentialStandings } from "./credential-standing.ts";
 import type { StudioGenerationRequest, StudioMediaRequestDraft } from "./contract.ts";
-import { probeCredentialState, readProviderProbe } from "./probe-record.ts";
 import { studioRequestShape } from "./request-shape.ts";
 
 export type StudioClassReadiness =
@@ -35,19 +34,14 @@ export async function studioClassReadiness(db: StateDatabase, accountId: string,
   return shape.usable || (options.draft === "any" && shape.reason === "depends_on_request");
  }).map(({ provider, model }) => ({ provider, model }));
  const providers = [...new Set(permitted.map(({ provider }) => provider))];
- const credentials: CredentialState[] = await Promise.all(providers.map(async (provider) => {
-  const stored = await db.get<{ schema: number; revision: number; state: string }>(`providerCredentials/${hostedCredentialDocumentId(accountId, provider)}`);
-  if (stored === null || stored.schema !== 1 || !Number.isSafeInteger(stored.revision) || stored.revision < 1) return { provider, state: "missing" };
-  if (stored.state === "revoked") return { provider, state: "revoked" };
-  if (stored.state !== "active") return { provider, state: "missing" };
-  const probe = await readProviderProbe(db, accountId, provider);
-  return { provider, state: probeCredentialState(probe, stored.revision) === "failing" ? "failing" : "active" };
- }));
- const selection = selectProvider({ accountId, candidates, rule: { mode: options.pin ? "pinned" : "cheapest_eligible", permitted, fallback: false, estimates: false, ...(options.pin ? { pin: options.pin } : {}) },
+ const credentials = selectionCredentials(await studioCredentialStandings(db, accountId, providers));
+ const selection = selectProvider({
+  accountId, candidates, rule: { mode: options.pin ? "pinned" : "cheapest_eligible", permitted, fallback: false, estimates: false, ...(options.pin ? { pin: options.pin } : {}) },
   requirements: { generatorProhibited: false, capabilities: OPERATION_CLASSES[operationClass].requiredCapabilities, limits: {}, commercialUse: options.commercial },
   catalog: { kind: "consulted", revision: catalog.revision, entries, nowDate: new Date(options.now ?? Date.now()).toISOString().slice(0, 10) }, credentials,
   quotes: candidates.map((item, index) => ({ ...item, ref: `readiness-${index}`, accountId, maximumMicroUsd: 1, source: "provider_facts", current: true })),
-  maxOperationMicroUsd: Number.MAX_SAFE_INTEGER, budgets: { kind: "not_consulted" } });
+  maxOperationMicroUsd: Number.MAX_SAFE_INTEGER, budgets: { kind: "not_consulted" }
+ });
  if (selection.status === "refused") return { kind: "no_route" };
  const ready = selection.considered.filter((item) => item.excluded === undefined).map(({ provider, model }) => ({ provider, model }));
  if (ready.length) return { kind: "ready", candidates: ready };
