@@ -4,22 +4,26 @@ import { bridgeUnit, passageUnit, studioDigest } from "../../src/hosted/studio/c
 import { loadStudioCheckCalls, studioSubjectMedia } from "../../src/hosted/studio/control-standing.ts";
 import { studioCheckCallPath } from "../../src/hosted/studio/control-sets.ts";
 import { STUDIO_DEPENDENCY_GRAPH, type StudioEvidenceNode } from "../../src/hosted/studio/dependency-graph.ts";
-import { readStudioProductionView } from "../../src/hosted/studio/controller.ts";
+import { loadStudioBindingState, readStudioProductionView, type StudioProductionView } from "../../src/hosted/studio/controller.ts";
+import { hostedActionId } from "../../src/hosted/controller.ts";
 import { advanceStudio } from "../../src/hosted/studio/loop.ts";
 import { fixtureCheckRun } from "./fixtures/check-run.ts";
-import { driveJoinsToPassage, joinsReviewMedia, joinsWorld, prepareJoinsReviewReel, waitForJoinsReviewReel } from "./fixtures/joins-world.ts";
+import { driveJoinsToPassage, joinsReviewMedia, joinsWorld, prepareJoinsReviewReel, seedJoinsProduction, waitForJoinsReviewReel } from "./fixtures/joins-world.ts";
 import { ADDRESS } from "./fixtures/produce-flow.ts";
 import { resolveStudioUnits } from "../../src/hosted/studio/lock.ts";
 import { readStudioStageCallView, readStudioStageView } from "../../src/hosted/studio/stage-view.ts";
-import { readStageBinding, readStageCalls, recordStageCall, stageCallState } from "../../src/hosted/studio/stage-calls.ts";
+import { readStageBinding, readStageCalls, recordStageCall, stageCallState, studioStageBindingOf, studioStageCallPath, studioStageCallsHeadPath } from "../../src/hosted/studio/stage-calls.ts";
 import { studioPinStageNote, studioStageCall } from "../../src/hosted/studio/front-door.ts";
+import { readStudioJoinHumanAuthority, studioJoinHumanAuthority, studioJoinReviewMarkers, studioJoinReelMarker } from "../../src/hosted/studio/joins/gate-actions.ts";
 import { loadStudioStageRegistry } from "../../src/hosted/studio/stage-registry.ts";
 import { STUDIO_TITLE_FORMAT, studioTitlePath } from "../../src/hosted/studio/title.ts";
 import { readStudioArtifact, writeStudioArtifact } from "../../src/hosted/studio/artifact-store.ts";
 import { withArtifactScope } from "../../../core/src/gcs-store.ts";
 import { studioReviewMediaFor } from "../../src/hosted/studio/review-media.ts";
 import type { StudioMediaLaunch } from "../../src/hosted/studio/media-ports.ts";
-import { hostedProductionPath } from "../../src/hosted/production-state.ts";
+import { hostedActionPath, hostedProductionPath } from "../../src/hosted/production-state.ts";
+import { MemoryStateDatabase } from "../../src/hosted/memory-state.ts";
+import { STUDIO_STAGE_CALL_HEAD_FORMAT } from "../../src/hosted/studio/kind.ts";
 
 const nodes = STUDIO_DEPENDENCY_GRAPH.evidence as readonly StudioEvidenceNode[];
 const joinNode = (kind: "passage" | "bridge") => nodes.find((node) => node.instrument === "join-review-agent" && node.unitKind === kind)!;
@@ -184,6 +188,83 @@ test("a changed takes reel withdraws the old passage review authority", async ()
   } finally {
     await media.store.dispose?.();
   }
+});
+
+test("a whole passage needs no nonexistent measurement row for its person's review", async () => {
+  const db = new MemoryStateDatabase();
+  const release = await seedJoinsProduction(db, ADDRESS.accountId, ADDRESS, "human");
+  const original = await readStudioProductionView(db, ADDRESS, release);
+  if (!original.state.plan.ok) throw new Error("fixture plan is missing");
+  const wf = { artifactDigest: studioDigest("artifact"), inputDigest: studioDigest("input"), rubricDigest: studioDigest("rubric"),
+    configDigest: studioDigest("config"), controlDigest: studioDigest("control"), implementationDigest: studioDigest("implementation") };
+  const qualified = new Map(original.state.qualified);
+  qualified.set("accepted", new Map([["shot/SH03", { artifactId: "take/SH03/1", digest: studioDigest("take") }]]));
+  const plan = { ...original.state.plan, plan: { ...original.state.plan.plan, passages: original.state.plan.plan.passages.map((passage) =>
+    passage.id === "P1" ? { ...passage, construction: "whole" as const, segments: ["SH03"] } : passage) } };
+  const item = { station: "produce", unitId: "passage/P1", gate: "technical", authority: "instrument", cost: "free",
+    evidenceId: "evidence_whole", binding: wf, result: "pass", instrumentAvailable: true };
+  const unit = { unit: passageUnit("P1"), bindings: { technical: wf, review: wf },
+    instrumentBindings: { technical: { free: wf } }, authorityBindings: { review: { human: wf } } };
+  const graph = { stations: [{ units: [{ id: "passage/P1", gates: [{ id: "technical", status: "passed" }, { id: "review", status: "held" }] }] }] };
+  const view = { ...original, state: { ...original.state, qualified, plan }, run: { evidence: [item] },
+    evaluation: { units: [unit], graph } } as unknown as StudioProductionView;
+  const marker = studioJoinReviewMarkers(view)[0]!;
+  const reel = studioJoinReelMarker(view.state);
+  const binding = studioStageBindingOf([], [marker, reel]);
+  const call = { schemaVersion: 1 as const, id: "call_whole", productionId: ADDRESS.productionId, stageId: "bridges" as const,
+    call: "accept" as const, binding, version: null, noteIds: [], actor: { kind: "person" as const, accountId: ADDRESS.accountId }, createdAt: "2026-11-12T09:00:00.000Z" };
+  expect(studioJoinHumanAuthority(view, call, ADDRESS.accountId).evidence).toHaveLength(view.human.evidence.length + 1);
+  const absent = { ...view, run: { ...view.run!, evidence: [] } };
+  expect(studioJoinHumanAuthority(absent, call, ADDRESS.accountId).evidence).toEqual(view.human.evidence);
+  const unarmed = { ...view, evaluation: { ...view.evaluation!, graph: { ...view.evaluation!.graph,
+    stations: [{ ...view.evaluation!.graph.stations[0]!, units: [{ ...view.evaluation!.graph.stations[0]!.units[0]!,
+      gates: [{ id: "technical", status: "held" }, { id: "review", status: "held" }] }] }] } } } as unknown as StudioProductionView;
+  expect(studioJoinHumanAuthority(unarmed, call, ADDRESS.accountId).evidence).toEqual(view.human.evidence);
+});
+
+test("an unrelated working join makes an accepted passage review stale", async () => {
+  const db = new MemoryStateDatabase();
+  const release = await seedJoinsProduction(db, ADDRESS.accountId, ADDRESS, "human");
+  const original = await readStudioProductionView(db, ADDRESS, release);
+  const wf = { artifactDigest: studioDigest("artifact"), inputDigest: studioDigest("input"), rubricDigest: studioDigest("rubric"),
+    configDigest: studioDigest("config"), controlDigest: studioDigest("control"), implementationDigest: studioDigest("implementation") };
+  const accepted = new Map(["SH03", "SH04"].map((shot) => [`shot/${shot}`, { artifactId: `take/${shot}/1`, digest: studioDigest(shot) }] as const));
+  const qualified = new Map(original.state.qualified);
+  qualified.set("accepted", accepted);
+  const item = { station: "produce", unitId: "passage/P1", gate: "technical", authority: "instrument", cost: "free",
+    evidenceId: "evidence_passage", binding: wf, result: "pass", instrumentAvailable: true };
+  const passage = { unit: passageUnit("P1"), bindings: { technical: wf, review: wf },
+    instrumentBindings: { technical: { free: wf } }, authorityBindings: { review: { human: wf } } };
+  const graph = { stations: [{ units: [{ id: "passage/P1", gates: [{ id: "technical", status: "passed" }, { id: "review", status: "held" }] }] }] };
+  const view = { ...original, state: { ...original.state, qualified }, run: { evidence: [item] },
+    evaluation: { units: [passage], graph } } as unknown as StudioProductionView;
+  const check = { instrument: "passage-join-instruments", check: "continuity", result: "pass" };
+  const actionId = hostedActionId(ADDRESS.productionId, "gate/passage/P1/technical/instrument", studioDigest(wf));
+  await db.transaction(async (tx) => tx.set(hostedActionPath(ADDRESS.accountId, actionId), {
+    id: actionId, productionId: ADDRESS.productionId, status: "succeeded", result: { evidenceId: item.evidenceId, result: "pass", checks: [check] }
+  }));
+  const base = (await readStageBinding(db, ADDRESS, loadStudioStageRegistry().byId.bridges, release)).binding;
+  const marker = studioJoinReviewMarkers(view)[0]!;
+  const reel = studioJoinReelMarker(view.state);
+  const binding = studioStageBindingOf(base.artifacts, [...base.evidence, marker, reel,
+    { id: `${item.evidenceId}/${check.instrument}/${check.check}/${studioDigest({ check })}`, inputDigest: wf.inputDigest }]);
+  const call = { schemaVersion: 1, id: "call_passage", productionId: ADDRESS.productionId, stageId: "bridges",
+    call: "accept", binding, version: null, noteIds: [], actor: { kind: "person", accountId: ADDRESS.accountId }, createdAt: "2026-11-12T09:00:00.000Z" };
+  await db.transaction(async (tx) => {
+    tx.set(studioStageCallPath(ADDRESS, "bridges", call.id), call);
+    tx.set(studioStageCallsHeadPath(ADDRESS, "bridges"), { format: STUDIO_STAGE_CALL_HEAD_FORMAT, productionId: ADDRESS.productionId, stageId: "bridges", callIds: [call.id] });
+  });
+  expect((await readStudioJoinHumanAuthority(db, ADDRESS, view)).evidence).toHaveLength(view.human.evidence.length + 1);
+  await writeStudioArtifact(db, { ...ADDRESS, artifactId: "transition-intent/SH01~SH02", type: "transition-intent", baseRevision: null,
+    content: { schemaVersion: 1, id: "SH01~SH02", from: "SH01", to: "SH02", intent: "Cut.", method: "cut", frames: 0, audioRelation: "none" },
+    author: { kind: "person", accountId: ADDRESS.accountId }, origin: "human_edit", summary: "A separate join" }, { clock: () => Date.UTC(2026, 10, 12, 9) });
+  const changedState = await loadStudioBindingState(db, ADDRESS, release);
+  const changed = { ...view, state: { ...changedState, qualified } };
+  const changedBase = (await readStageBinding(db, ADDRESS, loadStudioStageRegistry().byId.bridges, release)).binding;
+  expect(changedBase.artifacts).not.toEqual(base.artifacts);
+  expect(studioJoinReviewMarkers(changed)[0]).toEqual(marker);
+  expect(studioJoinReelMarker(changed.state)).toEqual(reel);
+  expect((await readStudioJoinHumanAuthority(db, ADDRESS, changed)).evidence).toEqual(changed.human.evidence);
 });
 
 test("Transitions explains that an unmade passage waits for accepted takes", async () => {

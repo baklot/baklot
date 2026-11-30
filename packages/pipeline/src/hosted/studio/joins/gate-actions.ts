@@ -116,9 +116,16 @@ export function studioJoinHumanAuthority(view: StudioProductionView, call: Stage
     const result = view.evaluation!.graph.stations.flatMap((station) => station.units).find((item) => item.id === unit.unit.id);
     const binding = unit.authorityBindings.review?.human;
     if (binding === undefined || result?.gates.find((gate) => gate.id === measure)?.status !== "passed") continue;
-    const measured = view.run?.evidence.some((item) => item.unitId === unit.unit.id && item.gate === measure && item.authority === "instrument"
-      && item.result === "pass" && item.instrumentAvailable && item.decides !== false
-      && call.binding.evidence.some((entry) => entry.id.startsWith(`${item.evidenceId}/${instrument}/`) && entry.inputDigest === item.binding.inputDigest));
+    const whole = unit.unit.kind === "passage" && view.state.plan.ok && view.state.plan.plan.passages.some((passage) =>
+      passage.id === unit.unit.params["id"] && passage.construction === "whole" && passage.segments.length === 1);
+    const measured = view.run?.evidence.some((item) => {
+      const live = item.cost === undefined ? unit.bindings[measure] : unit.instrumentBindings[measure]?.[item.cost];
+      return item.unitId === unit.unit.id && item.gate === measure && item.authority === "instrument"
+        && item.result === "pass" && item.instrumentAvailable && item.decides !== false
+        && (whole
+          ? live !== undefined && studioDigest(item.binding) === studioDigest(live)
+          : call.binding.evidence.some((entry) => entry.id.startsWith(`${item.evidenceId}/${instrument}/`) && entry.inputDigest === item.binding.inputDigest));
+    });
     if (!measured) continue;
     const humanBinding = {
       stageId: "take", artifactDigest: binding.artifactDigest, inputDigest: binding.inputDigest,
@@ -138,6 +145,17 @@ export function studioJoinHumanAuthority(view: StudioProductionView, call: Stage
   return { humanAuthority: { ...view.human.humanAuthority, reviews }, evidence };
 }
 
+/**
+ * The digest of the current Transitions binding, or null when the production moved while it was read. stage-calls.ts binds it when it
+ * loads. This module must not import that file: stage-calls reaches release-data.ts, and gate-release.ts refuses a technique whose import
+ * closure reaches it. Unbound, no Transitions call is current, so no join review is projected (fail closed).
+ */
+export type StudioJoinBindingDigest = (db: StateDatabase, address: StudioAddress, view: StudioProductionView) => Promise<string | null>;
+let currentJoinBindingDigest: StudioJoinBindingDigest | null = null;
+export function bindStudioJoinBindingDigest(reader: StudioJoinBindingDigest): void {
+  currentJoinBindingDigest = reader;
+}
+
 /** Read the latest Transitions call without importing the generated release into the controller's closure. */
 export async function readStudioJoinHumanAuthority(db: StateDatabase, address: StudioAddress, view: StudioProductionView): Promise<StudioHumanAuthority> {
   if (view.evaluation === null || !view.evaluation.units.some((item) => item.unit.kind === "passage" || item.unit.kind === "bridge")) return view.human;
@@ -154,6 +172,8 @@ export async function readStudioJoinHumanAuthority(db: StateDatabase, address: S
     || checked.value.binding.digest !== studioDigest({ artifacts: checked.value.binding.artifacts, evidence: checked.value.binding.evidence })) {
     throw new StateValueIntegrityError(`stage call ${id} is missing or invalid`);
   }
+  const digest = currentJoinBindingDigest === null ? null : await currentJoinBindingDigest(db, address, view);
+  if (digest === null || digest !== checked.value.binding.digest) return view.human;
   if (studioDigest(head) !== studioDigest(await db.get(path))) throw new StateConflict("Transitions calls changed while the production was read");
   return studioJoinHumanAuthority(view, checked.value, address.accountId);
 }

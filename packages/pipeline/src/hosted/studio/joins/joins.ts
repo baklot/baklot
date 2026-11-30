@@ -6,16 +6,19 @@ import type { StudioArtifactSnapshot } from "../contract.ts";
 /**
  * The joins of a production (L-IJ 3.1): the hand-over between each two neighbouring shots, as the editor's working intent or the
  * contract transition (a match or a generated bridge) says. A pair inside a passage has no join of its own: the passage says how its
- * segments meet. A match replaces a working intent on the same pair; an intent replaces a held generated bridge.
+ * segments meet. A working intent replaces a contract match or a held generated bridge on the same pair.
  */
 export type StudioJoin =
   | { readonly kind: "intent"; readonly from: string; readonly to: string; readonly document: StoredTransitionIntent }
-  | { readonly kind: "contract"; readonly from: string; readonly to: string; readonly document: Transition };
+  | {
+    readonly kind: "contract"; readonly from: string; readonly to: string; readonly document: Transition;
+    readonly fallback?: { readonly relation: "j_cut" | "l_cut"; readonly shotId: string }
+  };
 
-/** Older contract transitions can name a sound overlap without recording its length. */
+/** Contract sound overlap falls back to a straight cut when its length or required voice line is absent. */
 export function studioLegacyContractWithoutOverlap(join: StudioJoin): boolean {
-  return join.kind === "contract" && (join.document.audioRelation === "j_cut" || join.document.audioRelation === "l_cut")
-    && join.document.audioOverlapFrames === undefined;
+  return join.kind === "contract" && ((join.document.audioRelation === "j_cut" || join.document.audioRelation === "l_cut")
+    && join.document.audioOverlapFrames === undefined || join.fallback !== undefined);
 }
 
 export type StudioJoinList = {
@@ -48,10 +51,17 @@ export function studioJoinsOf(plan: ProductionPlanV3, artifacts: ReadonlyMap<str
     const intent = validateStoredTransitionIntent(artifacts.get(`transition-intent/${id}`)?.content);
     if (contract !== undefined) {
       const checked = validateStoredTransition(contract);
-      if (checked.valid && checked.value.method === "generated_bridge" && intent.valid && intent.value.id === id) {
+      if (checked.valid && intent.valid && intent.value.id === id) {
         joins.push({ kind: "intent", from, to, document: intent.value });
       } else {
-        if (checked.valid) joins.push({ kind: "contract", from, to, document: checked.value });
+        if (checked.valid) {
+          const relation = checked.value.audioRelation;
+          const shotId = relation === "j_cut" ? to : relation === "l_cut" ? from : null;
+          const fallback = checked.value.method === "match" && shotId !== null
+            && !plan.narration.some((cue) => cue.placement.shotId === shotId)
+            ? { relation: relation as "j_cut" | "l_cut", shotId } : undefined;
+          joins.push({ kind: "contract", from, to, document: checked.value, ...(fallback === undefined ? {} : { fallback }) });
+        }
         if (intent.valid) replaced.push(intent.value);
       }
     } else if (intent.valid) {
@@ -85,6 +95,9 @@ export function studioJoinIncomingStart(cutPoint: number, inOffset: number): num
  * spare. With no plan to read the neighbours' handles from, no shortfall is claimed.
  */
 export function studioJoinHow(join: StudioJoin, plan: ProductionPlanV3 | null, bridgeArmed = false): string {
+  if (join.kind === "contract" && join.fallback !== undefined) {
+    return `the plan asks for a ${join.fallback.relation === "j_cut" ? "J-cut" : "L-cut"} but no line is placed on ${join.fallback.shotId}: it plays as a straight cut`;
+  }
   const document = join.document;
   let how: string;
   if (document.method === "cut") how = "cut";
@@ -115,7 +128,8 @@ export function studioPlanJoinLabel(join: StudioJoin, plan: ProductionPlanV3 | n
 
 /** The list line for a join: `{from} to {to}: {how}. {intent}` (3.1). */
 export function studioJoinLine(join: StudioJoin, plan: ProductionPlanV3, bridgeArmed = false): string {
-  return `${studioPlanJoinLabel(join, plan, bridgeArmed)}. ${join.document.intent}`;
+  return join.kind === "contract" && join.fallback !== undefined
+    ? studioPlanJoinLabel(join, plan, bridgeArmed) : `${studioPlanJoinLabel(join, plan, bridgeArmed)}. ${join.document.intent}`;
 }
 
 /** The line for a passage: `{id}: {segments joined with ", then "}, {construction}. {intent}` (3.1). */

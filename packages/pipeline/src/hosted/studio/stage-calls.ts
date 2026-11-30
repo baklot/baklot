@@ -18,9 +18,9 @@ import { productionMedium, readStudioCommission } from "./commission-store.ts";
 import { prepareStudioListeningAcceptance } from "./audio/acceptance-order.ts";
 import { studioDigest, type StudioArtifactSnapshot, type StudioAssertionVerifier, type StudioPerson, type StudioRuntime } from "./contract.ts";
 import { iso, nowOf, readStudioHead, type StudioAddress, type StudioReader } from "./controller-core.ts";
-import { readStudioProductionView, type StudioProductionView } from "./controller.ts";
+import { loadStudioBindingState, readStudioProductionView, type StudioProductionView } from "./controller.ts";
 import { studioEvidenceNodes } from "./graph.ts";
-import { studioJoinReelMarker, studioJoinReviewMarkers } from "./joins/gate-actions.ts";
+import { bindStudioJoinBindingDigest, studioJoinReelMarker, studioJoinReviewMarkers } from "./joins/gate-actions.ts";
 import { studioTransitionsRole } from "./joins/applicability.ts";
 import { prepareStudioStudyRequest, studioStudyForCall } from "./study-request.ts";
 import { STUDIO_INSTRUMENTS, studioCheckOnStage, studioInstrumentOnStage } from "./instruments/index.ts";
@@ -482,6 +482,32 @@ export async function stageBindingFrom(db: StateDatabase, address: StudioAddress
  return studioStageBindingOf(artifacts, evidence);
 }
 
+/** Project a stage binding from the controller's preliminary view without recursively reading the controller. */
+export async function studioStageBindingForView(db: StateDatabase, address: StudioAddress, view: StudioProductionView, stage: StudioStageDefinition): Promise<StudioStageBinding | null> {
+ const source = await readStageSourceFence(db, address);
+ const current = await loadStudioBindingState(db, address, view.state.release);
+ const refs = (state: typeof current) => [...state.artifacts.values()].map(({ artifactId, revision, digest }) => ({ artifactId, revision, digest }))
+  .sort((a, b) => a.artifactId.localeCompare(b.artifactId));
+ if (source.production !== studioDigest(view.production) || source.controller !== studioDigest(view.head)
+  || studioDigest(refs(current)) !== studioDigest(refs(view.state))) return null;
+ const loaded: StudioStageBindingSource = {
+  source, snapshots: [...view.state.artifacts.values()], productionView: () => Promise.resolve(view),
+ };
+ bindingSources.set(loaded, { db, accountId: address.accountId, productionId: address.productionId, actions: new Map() });
+ const binding = await stageBindingFrom(db, address, loaded, stage);
+ try { await assertStageBindingSourceCurrent(db, address, loaded); } catch (error) {
+  if (error instanceof StudioStageCallRefused) return null;
+  throw error;
+ }
+ return binding;
+}
+
+/** The digest of the Transitions binding as it stands for this view, or null when the production moved while it was read. */
+export async function studioJoinBindingDigest(db: StateDatabase, address: StudioAddress, view: StudioProductionView): Promise<string | null> {
+ return (await studioStageBindingForView(db, address, view, loadStudioStageRegistry().byId.bridges))?.digest ?? null;
+}
+bindStudioJoinBindingDigest(studioJoinBindingDigest);
+
 /** Refuses a shared source whose artifact, controller, review, production or series pointers moved. */
 export async function assertStageBindingSourceCurrent(db: StateDatabase, address: StudioAddress, loaded: StudioStageBindingSource): Promise<void> {
  bindingSourceState(db, address, loaded);
@@ -537,6 +563,7 @@ function checkWaiting(view: StudioStageCallView, calls: readonly StageCall[], ac
  const acceptWithdrawn = view.stageId === "bridges" && !view.decisionStage && current?.call === "send_back" && action === "accept" && view.waiting;
  if ((view.binding.artifacts.length === 0 && view.binding.evidence.length === 0) || (!reopen && !acceptWithdrawn && (!view.waiting || (!view.decisionStage && current !== null)))) refuse("not_waiting", "There is nothing to make a call on yet.");
 }
+
 /** Refuses a call while its stage's review media is being prepared. */
 export function assertStageCallReady(view: StudioStageCallView): void {
  if (view.notReadyLine !== undefined) throw new StudioStageCallRefused("not_ready", view.notReadyLine, view.notReadyLine);

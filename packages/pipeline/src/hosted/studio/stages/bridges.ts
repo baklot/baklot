@@ -22,7 +22,7 @@ import { genericStage, type StudioStageContext, type StudioStageModule } from ".
 const MAX_DECLARED_JOINS = 200;
 const TEXT = 500;
 const noJoinsLine = (hasTimeline: boolean): string => hasTimeline
-  ? "First cut was made with straight cuts. Ask for a dissolve or another join with a note on First cut."
+  ? "First cut was made with straight cuts. When Cut review opens, pin a note and send it back to request a dissolve."
   : "No joins yet. First cut uses straight cuts unless you make Transitions first.";
 const clip = (value: string): string => [...value].slice(0, TEXT).join("");
 
