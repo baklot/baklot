@@ -58,7 +58,15 @@ async function programMixReviewSource(rt: StudioRuntime, address: StudioAddress,
     && derived.some((item) => item.artifactId === "edit-decision" && item.revision === editRef.revision && item.digest === editRef.digest)
     && derived.filter((item) => item.artifactId.startsWith("transcript/")).every((item) => mixed.some((input) => input.artifactId === `recording/${item.artifactId.slice("transcript/".length)}`));
   const parsed = bound && captionArtifact ? validateCaptions(captionArtifact.content) : null;
-  return { ...finishedReviewSource(model, { productionId: address.productionId, digest: mix.revision.digest, mediaType: "audio/wav" }, "qc", version, parsed?.valid ? parsed.value : null), title: "The final program" };
+  const source = { ...finishedReviewSource(model, { productionId: address.productionId, digest: mix.revision.digest, mediaType: "audio/wav" }, "qc", version, parsed?.valid ? parsed.value : null), title: "The final program" };
+  // The words on the copy are made from the transcripts of the recordings: the exact captions revision is part of what the copy is bound to, so that
+  // a review copy, its OTIO and its consent hold all name the captions they carry, not whatever the live pointer says later.
+  if (!(parsed?.valid && captionArtifact)) return source;
+  const span = Math.max(1, source.frames ?? 1);
+  return { ...source, tracks: [...source.tracks, { id: "CAPTIONS", kind: "Audio" as const, label: "Captions", items: [{
+    id: "captions", label: "Captions", description: null, start: 0, duration: span,
+    source: { artifactId: "captions", revision: captionArtifact.revision.revision, digest: captionArtifact.revision.digest, start: 0, duration: span },
+  }] }] };
 }
 
 /** Resolve the real output and its cut model, never a not-yet-rendered document as playable media. */

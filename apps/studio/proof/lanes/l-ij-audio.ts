@@ -524,129 +524,135 @@ async function runAudio(stack: LaneStack): Promise<readonly string[]> {
     lines.push("Listening review accepted for the owner; Recording accepted over HTTP");
     const agent = await connectProofAgent({ origin: stack.local.origin, consent: consentInBrowser(page), fetch: loopbackFetch(stack.local.port) });
     const client = await openProofMcp(agent);
-    await page.goto(`${stack.local.origin}/studio/${encodeURIComponent(productionId)}/cut`, { waitUntil: "load" });
-    await page.waitForSelector('main[data-screen="cut"][data-ready="true"]');
-    await withArtifactScope({ untilMs: Date.now() + 120_000 }, () => advanceEditorial(rt, address));
-    const cutWork = await readWork(client, productionId, "cut", "make");
-    const sheet = cutWork.material.items.find((item) => item.id === "cut-sheet")?.value as { suggested?: { timeline: unknown; soundEdit: unknown } } | undefined;
-    requireThat(sheet?.suggested, `the cut sheet has no suggested cut: ${JSON.stringify(cutWork.material.items.map((item) => item.id))}`);
-    const submitted = await submitDocuments(client, cutWork, [{ artifactId: "timeline", value: sheet.suggested.timeline }, { artifactId: "sound-edit", value: sheet.suggested.soundEdit }]);
-    requireThat(submitted.result === "candidate", `the first cut was refused: ${JSON.stringify(submitted)}`);
-    const candidate = await waitStage(page, root, "cut", (view) => view.candidate != null && view.call.kind === "decide" && view.call.accept.enabled);
-    requireThat(candidate.made.kind === "player", `the first cut has no player: ${candidate.made.kind}`);
-    lines.push("First cut: the editor's suggested sound-only cut accepted as a candidate, rendered to a WAV program with a review copy");
-    const accepted = await decide(page, root, "cut");
-    requireThat(accepted.ok, `First cut could not be accepted over HTTP: ${accepted.detail}`);
-    const clickCall = async (id: string, passkey: boolean) => {
-      const first = await waitStage(page, root, id, (view) => view.call.kind === "decide" && view.call.accept.enabled);
-      await page.goto(`${stack.local.origin}/studio/${encodeURIComponent(productionId)}/${id}`, { waitUntil: "load" });
-      await page.waitForSelector(`main[data-screen="${id}"][data-ready="true"]`);
-      const done = page.waitForResponse((item) => new URL(item.url()).pathname === `${root}/stages/${id}/calls${passkey ? "/record" : ""}` && item.request().method() === "POST", { timeout: 60_000 });
-      const shown = await stageJson<StudioStageView>(page, `${root}/stages/${id}`);
-      await page.locator('[data-action="accept"]').click();
-      const result = await done;
-      if (result.status() !== 200) {
-        // Name what moved between the view the page carried and the view now, so a refusal is a diagnosis and not a flake.
-        const now = await stageJson<StudioStageView>(page, `${root}/stages/${id}`);
-        const moved: string[] = [];
-        const walk = (path: string, before: unknown, after: unknown): void => {
-          if (JSON.stringify(before) === JSON.stringify(after)) return;
-          if (before !== null && after !== null && typeof before === "object" && typeof after === "object" && !Array.isArray(before)) {
-            for (const key of new Set([...Object.keys(before), ...Object.keys(after as object)])) walk(`${path}.${key}`, (before as Record<string, unknown>)[key], (after as Record<string, unknown>)[key]);
-          } else moved.push(`${path}: ${JSON.stringify(before)?.slice(0, 160)} -> ${JSON.stringify(after)?.slice(0, 160)}`);
-        };
-        walk("view(page load -> now)", shown, now);
-        walk("view(first ready read -> now)", first, now);
-        throw new Error(`${id} accept refused: ${result.status()} ${await result.text()}; moved since the page load: ${moved.slice(0, 12).join(" | ") || "nothing visible"}`);
-      }
-    };
-    await clickCall("continuity", false);
-    await clickCall("sound-edit", false);
-    await withArtifactScope({ untilMs: Date.now() + 120_000 }, () => advanceEditorial(rt, address));
-    lines.push("Continuity and Sound edit accepted on the sound-only cut");
-    for (let i = 0; i < 120; i++) {
-      const view = await stageJson<StudioStageView>(page, `${root}/stages/cut-review`);
-      if (view.call.kind === "decide" && view.call.accept.enabled) break;
-      if (i % 4 === 0) await withArtifactScope({ untilMs: Date.now() + 120_000 }, () => advanceEditorial(rt, address));
-      await Bun.sleep(250);
-    }
-    await clickCall("cut-review", true);
-    lines.push("edit locked: Cut review accepted with a passkey");
-    {
-      // The fake recognizer hears a recording by its tone: each recording's words sit where its voice is placed in the program, and the
-      // earlier voice stops where the next one begins, as the join's hand-over states.
-      const spoken = await readStudioTranscripts(db, address);
-      const timeline = sheet.suggested.timeline as { fps: number; items: { passageId: string; durationInFrames: number }[]; transitions: { method: string; frames: number }[] };
-      const tones: Record<string, number> = { R01: 440, R02: 523 };
-      let start = 0;
-      stack.speech.setToneCues(timeline.items.map((item, index) => {
-        const transcript = spoken.find((entry) => entry.recordingId === item.passageId && "text" in entry);
-        requireThat(transcript !== undefined && "text" in transcript && tones[item.passageId] !== undefined, `no transcript or tone for ${item.passageId}`);
-        const next = timeline.transitions[index], overlap = next?.method === "dissolve" ? next.frames : 0;
-        const cue = { frequency: tones[item.passageId]!, fromMs: Math.round(start * 1000 / timeline.fps), toMs: Math.round((start + item.durationInFrames - overlap) * 1000 / timeline.fps), text: transcript.text };
-        start += item.durationInFrames - overlap;
-        return cue;
-      }));
-    }
-    await page.goto(`${stack.local.origin}/studio/${encodeURIComponent(productionId)}/mix`, { waitUntil: "load" });
-    await page.waitForSelector('main[data-screen="mix"][data-ready="true"]');
-    await page.locator('fieldset input[type="radio"][value="apple-podcasts"]').check();
-    const chosen = page.waitForResponse((item) => new URL(item.url()).pathname === `${root}/loudness` && item.request().method() === "POST", { timeout: 60_000 });
-    await page.getByRole("button", { name: "Use this standard" }).click();
-    requireThat((await chosen).status() === 200, "the loudness choice was refused");
-    const confirm = async (id: string) => {
-      await page.goto(`${stack.local.origin}/studio/${encodeURIComponent(productionId)}/${id}`, { waitUntil: "load" });
-      await page.waitForSelector(`main[data-screen="${id}"][data-ready="true"]`);
-      const button = page.getByRole("button", { name: "Confirm this make" });
-      if (await button.count() === 1) {
-        const done = page.waitForResponse((item) => new URL(item.url()).pathname === `${root}/stages/${id}/work/confirm` && item.request().method() === "POST", { timeout: 60_000 });
-        await button.click();
-        requireThat((await done).status() === 200, `${id} price confirmation refused`);
-        return true;
-      }
-      return false;
-    };
-    const mixConfirmed = await confirm("mix");
-    const mixWork = await readWork(client, productionId, "mix", "make");
-    const standard = STUDIO_LOUDNESS_STANDARDS.standards.find((item) => item.id === "apple-podcasts")!;
-    const mixDoc = { schemaVersion: 2, standard: standard.id, program: { targetLufs: standard.targetLufs, toleranceLu: standard.toleranceLu, maxTruePeakDbfs: standard.maxTruePeakDbfs, maxLoudnessRangeLu: standard.maxLoudnessRangeLu },
-      rule: "linear", stems: { voice: { gainDb: 0 }, score: { gainDb: 0 }, bed: { gainDb: 0 }, effect: { gainDb: 0 } } };
-    requireThat((await submitDocuments(client, mixWork, [{ artifactId: "mix", value: mixDoc }])).result === "candidate", "the mix was refused");
-    const titlesConfirmed = await confirm("titles-captions");
-    const titleWork = await readWork(client, productionId, "titles-captions", "make");
-    const chapterSheet = titleWork.material.items.find((item) => item.id === "chapter-sheet")?.value as { names?: string[]; recordings?: { start: number; frames: number; heading: string | null }[] } | undefined;
-    requireThat(chapterSheet?.recordings?.length === 2, `the chapter sheet is missing: ${JSON.stringify(titleWork.material.items.map((item) => item.id))}`);
-    const chapters = Object.fromEntries(chapterSheet.recordings.map((item, index) => [`C${index + 1}`, { text: item.heading ?? chapterSheet.names![0]!, placement: "lower-third", face: "sans", size: "title", fromFrame: item.start, toFrame: chapterSheet.recordings![index + 1]?.start ?? item.start + item.frames }]));
-    const chapterResult = await submitDocuments(client, titleWork, [{ artifactId: "titles", value: { schemaVersion: 2, titles: chapters } }]);
-    requireThat(chapterResult.result === "candidate", `the chapters were refused: ${JSON.stringify(chapterResult)} sheet=${JSON.stringify(chapterSheet)}`);
-    lines.push(`Mix and Chapters made by the connected assistant (price confirmations shown: mix=${mixConfirmed}, chapters=${titlesConfirmed}); loudness standard apple-podcasts`);
-    await waitStage(page, root, "mix", (view) => view.candidate != null && view.call.kind === "decide" && view.call.accept.enabled);
-    await clickCall("mix", false);
-    await waitStage(page, root, "titles-captions", (view) => view.call.kind === "decide" && view.call.accept.enabled);
-    await clickCall("titles-captions", false);
-    for (let i = 0; i < 120; i++) {
-      const view = await stageJson<StudioStageView>(page, `${root}/stages/qc`);
-      if (view.call.kind === "decide" && view.call.accept.enabled) break;
-      if (i % 4 === 0) await withArtifactScope({ untilMs: Date.now() + 120_000 }, () => advanceEditorial(rt, address));
-      await Bun.sleep(250);
-    }
-    const finalChecks = await stageJson<StudioStageView>(page, `${root}/stages/qc`);
-    requireThat(finalChecks.made.kind === "player" && finalChecks.made.player.state === "ready" && finalChecks.made.player.timelines.length === 1,
-      `Final checks has no playable program: ${finalChecks.made.kind} ${JSON.stringify(finalChecks.made.kind === "player" ? finalChecks.made.player.state : null)}`);
-    lines.push("Final checks plays the program mix it binds (a review copy of that exact revision)");
-    await clickCall("qc", false);
-    let locked = false;
-    for (let i = 0; i < 120 && !locked; i++) {
+    const produceThroughLock = async (round: 1 | 2, tones: Record<string, number>): Promise<void> => {
+      // The edit, the mix, the chapters and the lock, from the recordings now in the set. Run again after a take is replaced.
+      const note = (line: string) => lines.push(round === 1 ? line : `replacement round: ${line}`);
+      await page.goto(`${stack.local.origin}/studio/${encodeURIComponent(productionId)}/cut`, { waitUntil: "load" });
+      await page.waitForSelector('main[data-screen="cut"][data-ready="true"]');
       await withArtifactScope({ untilMs: Date.now() + 120_000 }, () => advanceEditorial(rt, address));
-      const head = await readStudioHead(db, address);
-      locked = head !== null && (await loadStudioRun(db, address, head)).run.stations.some((station) => station.slug === "produce" && station.status === "locked");
-      if (!locked) await Bun.sleep(250);
-    }
-    const programMix = await readStudioArtifact(db, { ...address, artifactId: "program-mix" });
-    requireThat(programMix !== null, "the program mix was not made");
-    lines.push(`program mix made over HTTP: program-mix revision ${programMix.revision.revision} (${programMix.revision.digest.slice(0, 19)}); Mix, Chapters & transcript and Final checks accepted`);
-    requireThat(locked, "produce did not lock after Final checks was accepted");
-    lines.push("final lock: Final checks accepted, the assembly gate (loudness, audio cohesion, caption timing) passed on the program mix, and produce locked");
+      const cutWork = await readWork(client, productionId, "cut", "make");
+      const sheet = cutWork.material.items.find((item) => item.id === "cut-sheet")?.value as { suggested?: { timeline: unknown; soundEdit: unknown } } | undefined;
+      requireThat(sheet?.suggested, `the cut sheet has no suggested cut: ${JSON.stringify(cutWork.material.items.map((item) => item.id))}`);
+      const submitted = await submitDocuments(client, cutWork, [{ artifactId: "timeline", value: sheet.suggested.timeline }, { artifactId: "sound-edit", value: sheet.suggested.soundEdit }]);
+      requireThat(submitted.result === "candidate", `the first cut was refused: ${JSON.stringify(submitted)}`);
+      const candidate = await waitStage(page, root, "cut", (view) => view.candidate != null && view.call.kind === "decide" && view.call.accept.enabled);
+      requireThat(candidate.made.kind === "player", `the first cut has no player: ${candidate.made.kind}`);
+      note("First cut: the editor's suggested sound-only cut accepted as a candidate, rendered to a WAV program with a review copy");
+      const accepted = await decide(page, root, "cut");
+      requireThat(accepted.ok, `First cut could not be accepted over HTTP: ${accepted.detail}`);
+      const clickCall = async (id: string, passkey: boolean) => {
+        const first = await waitStage(page, root, id, (view) => view.call.kind === "decide" && view.call.accept.enabled);
+        await page.goto(`${stack.local.origin}/studio/${encodeURIComponent(productionId)}/${id}`, { waitUntil: "load" });
+        await page.waitForSelector(`main[data-screen="${id}"][data-ready="true"]`);
+        const done = page.waitForResponse((item) => new URL(item.url()).pathname === `${root}/stages/${id}/calls${passkey ? "/record" : ""}` && item.request().method() === "POST", { timeout: 60_000 });
+        const shown = await stageJson<StudioStageView>(page, `${root}/stages/${id}`);
+        await page.locator('[data-action="accept"]').click();
+        const result = await done;
+        if (result.status() !== 200) {
+          // Name what moved between the view the page carried and the view now, so a refusal is a diagnosis and not a flake.
+          const now = await stageJson<StudioStageView>(page, `${root}/stages/${id}`);
+          const moved: string[] = [];
+          const walk = (path: string, before: unknown, after: unknown): void => {
+            if (JSON.stringify(before) === JSON.stringify(after)) return;
+            if (before !== null && after !== null && typeof before === "object" && typeof after === "object" && !Array.isArray(before)) {
+              for (const key of new Set([...Object.keys(before), ...Object.keys(after as object)])) walk(`${path}.${key}`, (before as Record<string, unknown>)[key], (after as Record<string, unknown>)[key]);
+            } else moved.push(`${path}: ${JSON.stringify(before)?.slice(0, 160)} -> ${JSON.stringify(after)?.slice(0, 160)}`);
+          };
+          walk("view(page load -> now)", shown, now);
+          walk("view(first ready read -> now)", first, now);
+          throw new Error(`${id} accept refused: ${result.status()} ${await result.text()}; moved since the page load: ${moved.slice(0, 12).join(" | ") || "nothing visible"}`);
+        }
+      };
+      await clickCall("continuity", false);
+      await clickCall("sound-edit", false);
+      await withArtifactScope({ untilMs: Date.now() + 120_000 }, () => advanceEditorial(rt, address));
+      note("Continuity and Sound edit accepted on the sound-only cut");
+      for (let i = 0; i < 120; i++) {
+        const view = await stageJson<StudioStageView>(page, `${root}/stages/cut-review`);
+        if (view.call.kind === "decide" && view.call.accept.enabled) break;
+        if (i % 4 === 0) await withArtifactScope({ untilMs: Date.now() + 120_000 }, () => advanceEditorial(rt, address));
+        await Bun.sleep(250);
+      }
+      await clickCall("cut-review", true);
+      note("edit locked: Cut review accepted with a passkey");
+      {
+        // The fake recognizer hears a recording by its tone: each recording's words sit where its voice is placed in the program, and the
+        // earlier voice stops where the next one begins, as the join's hand-over states.
+        const spoken = await readStudioTranscripts(db, address);
+        const timeline = sheet.suggested.timeline as { fps: number; items: { passageId: string; durationInFrames: number }[]; transitions: { method: string; frames: number }[] };
+          let start = 0;
+        stack.speech.setToneCues(timeline.items.map((item, index) => {
+          const transcript = spoken.find((entry) => entry.recordingId === item.passageId && "text" in entry);
+          requireThat(transcript !== undefined && "text" in transcript && tones[item.passageId] !== undefined, `no transcript or tone for ${item.passageId}`);
+          const next = timeline.transitions[index], overlap = next?.method === "dissolve" ? next.frames : 0;
+          const cue = { frequency: tones[item.passageId]!, fromMs: Math.round(start * 1000 / timeline.fps), toMs: Math.round((start + item.durationInFrames - overlap) * 1000 / timeline.fps), text: transcript.text };
+          start += item.durationInFrames - overlap;
+          return cue;
+        }));
+      }
+      await page.goto(`${stack.local.origin}/studio/${encodeURIComponent(productionId)}/mix`, { waitUntil: "load" });
+      await page.waitForSelector('main[data-screen="mix"][data-ready="true"]');
+      if (round === 1) {
+        await page.locator('fieldset input[type="radio"][value="apple-podcasts"]').check();
+        const chosen = page.waitForResponse((item) => new URL(item.url()).pathname === `${root}/loudness` && item.request().method() === "POST", { timeout: 60_000 });
+        await page.getByRole("button", { name: "Use this standard" }).click();
+        requireThat((await chosen).status() === 200, "the loudness choice was refused");
+      }
+      const confirm = async (id: string) => {
+        await page.goto(`${stack.local.origin}/studio/${encodeURIComponent(productionId)}/${id}`, { waitUntil: "load" });
+        await page.waitForSelector(`main[data-screen="${id}"][data-ready="true"]`);
+        const button = page.getByRole("button", { name: "Confirm this make" });
+        if (await button.count() === 1) {
+          const done = page.waitForResponse((item) => new URL(item.url()).pathname === `${root}/stages/${id}/work/confirm` && item.request().method() === "POST", { timeout: 60_000 });
+          await button.click();
+          requireThat((await done).status() === 200, `${id} price confirmation refused`);
+          return true;
+        }
+        return false;
+      };
+      const mixConfirmed = await confirm("mix");
+      const mixWork = await readWork(client, productionId, "mix", "make");
+      const standard = STUDIO_LOUDNESS_STANDARDS.standards.find((item) => item.id === "apple-podcasts")!;
+      const mixDoc = { schemaVersion: 2, standard: standard.id, program: { targetLufs: standard.targetLufs, toleranceLu: standard.toleranceLu, maxTruePeakDbfs: standard.maxTruePeakDbfs, maxLoudnessRangeLu: standard.maxLoudnessRangeLu },
+        rule: "linear", stems: { voice: { gainDb: 0 }, score: { gainDb: 0 }, bed: { gainDb: 0 }, effect: { gainDb: 0 } } };
+      requireThat((await submitDocuments(client, mixWork, [{ artifactId: "mix", value: mixDoc }])).result === "candidate", "the mix was refused");
+      const titlesConfirmed = await confirm("titles-captions");
+      const titleWork = await readWork(client, productionId, "titles-captions", "make");
+      const chapterSheet = titleWork.material.items.find((item) => item.id === "chapter-sheet")?.value as { names?: string[]; recordings?: { start: number; frames: number; heading: string | null }[] } | undefined;
+      requireThat(chapterSheet?.recordings?.length === 2, `the chapter sheet is missing: ${JSON.stringify(titleWork.material.items.map((item) => item.id))}`);
+      const chapters = Object.fromEntries(chapterSheet.recordings.map((item, index) => [`C${index + 1}`, { text: item.heading ?? chapterSheet.names![0]!, placement: "lower-third", face: "sans", size: "title", fromFrame: item.start, toFrame: chapterSheet.recordings![index + 1]?.start ?? item.start + item.frames }]));
+      const chapterResult = await submitDocuments(client, titleWork, [{ artifactId: "titles", value: { schemaVersion: 2, titles: chapters } }]);
+      requireThat(chapterResult.result === "candidate", `the chapters were refused: ${JSON.stringify(chapterResult)} sheet=${JSON.stringify(chapterSheet)}`);
+      note(`Mix and Chapters made by the connected assistant (price confirmations shown: mix=${mixConfirmed}, chapters=${titlesConfirmed}); loudness standard apple-podcasts`);
+      await waitStage(page, root, "mix", (view) => view.candidate != null && view.call.kind === "decide" && view.call.accept.enabled);
+      await clickCall("mix", false);
+      await waitStage(page, root, "titles-captions", (view) => view.call.kind === "decide" && view.call.accept.enabled);
+      await clickCall("titles-captions", false);
+      for (let i = 0; i < 120; i++) {
+        const view = await stageJson<StudioStageView>(page, `${root}/stages/qc`);
+        if (view.call.kind === "decide" && view.call.accept.enabled) break;
+        if (i % 4 === 0) await withArtifactScope({ untilMs: Date.now() + 120_000 }, () => advanceEditorial(rt, address));
+        await Bun.sleep(250);
+      }
+      const finalChecks = await stageJson<StudioStageView>(page, `${root}/stages/qc`);
+      requireThat(finalChecks.made.kind === "player" && finalChecks.made.player.state === "ready" && finalChecks.made.player.timelines.length === 1,
+        `Final checks has no playable program: ${finalChecks.made.kind} ${JSON.stringify(finalChecks.made.kind === "player" ? finalChecks.made.player.state : null)}`);
+      note("Final checks plays the program mix it binds (a review copy of that exact revision)");
+      await clickCall("qc", false);
+      let locked = false;
+      for (let i = 0; i < 120 && !locked; i++) {
+        await withArtifactScope({ untilMs: Date.now() + 120_000 }, () => advanceEditorial(rt, address));
+        const head = await readStudioHead(db, address);
+        locked = head !== null && (await loadStudioRun(db, address, head)).run.stations.some((station) => station.slug === "produce" && station.status === "locked");
+        if (!locked) await Bun.sleep(250);
+      }
+      const programMix = await readStudioArtifact(db, { ...address, artifactId: "program-mix" });
+      requireThat(programMix !== null, "the program mix was not made");
+      note(`program mix made over HTTP: program-mix revision ${programMix.revision.revision} (${programMix.revision.digest.slice(0, 19)}); Mix, Chapters & transcript and Final checks accepted`);
+      requireThat(locked, "produce did not lock after Final checks was accepted");
+      note("final lock: Final checks accepted, the assembly gate (loudness, audio cohesion, caption timing) passed on the program mix, and produce locked");
+    };
+    await produceThroughLock(1, { R01: 440, R02: 523 });
     {
       // The owner withdraws Ana Ruiz's consent in the shared library, over HTTP with a passkey, and every surface that carries R01 is held.
       type LibraryRow = { artifactId: string; held: string | null; media: { url: string } | null };
@@ -679,6 +685,63 @@ async function runAudio(stack: LaneStack): Promise<readonly string[]> {
       const heldFinal = await stageJson<StudioStageView>(page, `${root}/stages/qc`);
       requireThat(heldFinal.status.stamp === "held" && heldFinal.made.kind !== "player", `Final checks is not held after the withdrawal: ${heldFinal.status.stamp} ${heldFinal.made.kind}`);
       lines.push("consent withdrawn over HTTP (passkey): program-mix and recording R01 are held in the Library, their media returns 404, and Final checks no longer plays the program");
+
+      // Ana Ruiz gives fresh consent and the replacement takes go in. A withdrawn grant releases nothing: the old takes and the old program stay held,
+      // while a take that cites the fresh grant is taken in, edited, mixed and locked.
+      await page.goto(`${stack.local.origin}/studio/${encodeURIComponent(productionId)}/voice`, { waitUntil: "load" });
+      await page.waitForSelector('main[data-screen="voice"][data-ready="true"]');
+      const stale = await put("R01", await proofWav(6, 330));
+      requireThat(stale.status === 409 && stale.body.error === "consent_withdrawn", `a take with only the withdrawn consent on record was not refused as withdrawn: ${JSON.stringify(stale)}`);
+      const freshPrepared = await post(page, `${root}/consent/options`, { kind: "consent", projectId: place.projectId, subject: GUEST_ID, evidence: "Ana Ruiz gave fresh recorded consent after withdrawing the first.", commercialUse: "allowed" });
+      const freshStep = freshPrepared.body as { challengeId?: unknown; webAuthnChallenge?: unknown };
+      requireThat(freshPrepared.status === 200 && typeof freshStep.challengeId === "string" && typeof freshStep.webAuthnChallenge === "string", `fresh consent options refused: ${JSON.stringify(freshPrepared)}`);
+      const freshConsent = await post(page, `${root}/consent`, { challengeId: freshStep.challengeId, response: await assertPasskey(page, freshStep.webAuthnChallenge) });
+      const freshGrantId = (freshConsent.body as { grant?: { useId?: unknown } }).grant?.useId;
+      requireThat(freshConsent.status === 200 && typeof freshGrantId === "string" && freshGrantId !== grantId, `fresh consent refused: ${JSON.stringify(freshConsent)}`);
+      const wavs = { R01: await proofWav(6, 330), R02: await proofWav(6, 600) };
+      for (const id of ["R01", "R02"] as const) {
+        const taken = await put(id, wavs[id]);
+        requireThat(taken.status === 200, `replacement ${id} citing the fresh grant was refused: ${JSON.stringify(taken)}`);
+      }
+      const replaced = await ledgerRights(db, address);
+      requireThat(["R01", "R02"].every((id) => replaced.some((use) => use.kind === "consent" && use.scopeId === id && use.cites === freshGrantId))
+        && ["R01", "R02"].every((id) => replaced.some((use) => use.kind === "consent" && use.scopeId === id && use.cites === grantId)), "the replacement takes do not cite the fresh grant while the first takes still cite the withdrawn one");
+      const afterReplacement = await rows();
+      for (const id of ["recording/R01/1", "recording/R02/1", "program-mix"]) {
+        requireThat(afterReplacement.find((item) => item.artifactId === id)?.held === "rights_withdrawn", `${id} is not still held after the fresh grant`);
+      }
+      for (const id of ["recording/R01/2", "recording/R02/2"]) {
+        const row = afterReplacement.find((item) => item.artifactId === id);
+        requireThat(row !== undefined && row.held === null && row.media !== null, `${id} is not served after it cited the fresh grant: ${JSON.stringify(row)}`);
+      }
+      lines.push("fresh consent recorded over HTTP (passkey); replacement takes R01 and R02 cite it and are served; the first takes and the first program stay held");
+      let spoken = await readStudioTranscripts(db, address);
+      for (let i = 0; i < 100 && !(["R01", "R02"] as const).every((id) => spoken.some((item) => item.recordingId === id && "text" in item && item.recording.digest === `sha256:${wavs[id].hex}`)); i++) {
+        await nudgeStudioWork(work, address, { budgetMs: 60_000 });
+        await Bun.sleep(100);
+        spoken = await readStudioTranscripts(db, address);
+      }
+      requireThat((["R01", "R02"] as const).every((id) => spoken.some((item) => item.recordingId === id && "text" in item && item.recording.digest === `sha256:${wavs[id].hex}`)), "the replacement takes have no transcripts");
+      let voiceReady = false;
+      for (let i = 0; i < 360 && !voiceReady; i++) {
+        const view = await stageJson<StudioStageView>(page, `${root}/stages/voice`);
+        voiceReady = view.call.kind === "decide" && view.call.accept.enabled;
+        if (!voiceReady) { if (i % 5 === 0) await nudgeStudioWork(work, address, { budgetMs: 60_000 }); await Bun.sleep(500); }
+      }
+      requireThat(voiceReady, `Recording did not open for the replacement takes: ${JSON.stringify((await stageJson<StudioStageView>(page, `${root}/stages/voice`)).call)}`);
+      const replacedCall = await decide(page, root, "voice");
+      requireThat(replacedCall.ok, `Recording could not be accepted for the replacement takes: ${replacedCall.detail}`);
+      const staleCut = await stageJson<StudioStageView>(page, `${root}/stages/cut`);
+      requireThat(staleCut.status.stamp !== "passed", `the old First cut still reads Accepted after its takes were replaced: ${JSON.stringify(staleCut.status)}`);
+      await produceThroughLock(2, { R01: 330, R02: 600 });
+      const finalState = await rows();
+      const newProgram = finalState.find((item) => item.artifactId === "program-mix");
+      requireThat(newProgram !== undefined && newProgram.held === null && newProgram.media !== null, `the new program mix is not served: ${JSON.stringify(newProgram)}`);
+      const mixed = await readStudioArtifact(db, { ...address, artifactId: "program-mix" });
+      const inputIds = (mixed?.revision.inputs ?? []).map((input) => input.artifactId);
+      requireThat(inputIds.includes("recording/R01/2") && inputIds.includes("recording/R02/2") && !inputIds.includes("recording/R01/1") && !inputIds.includes("recording/R02/1"),
+        `the new program is not made from the replacement takes alone: ${inputIds.join(", ")}`);
+      lines.push("the new program mix is made from the replacement takes alone; the withdrawn takes are absent from it and still held");
     }
   }
   

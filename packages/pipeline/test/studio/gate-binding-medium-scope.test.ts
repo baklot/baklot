@@ -14,7 +14,7 @@ const starter: StudioArtifactSnapshot[] = STUDIO_STARTER.documents.map((doc) => 
  const content = starterEffectiveContent(doc.artifactId, doc.content);
  return { artifactId: doc.artifactId, type: doc.type, revision: 1, digest: studioDigest(content), content, inputDigest: null };
 });
-const snapshot = (artifactId: string, type: string, content: unknown): StudioArtifactSnapshot =>
+const snapshot = (artifactId: string, type: StudioArtifactSnapshot["type"], content: unknown): StudioArtifactSnapshot =>
  ({ artifactId, type, revision: 1, digest: studioDigest(content), content: content as never, inputDigest: null });
 const stateOf = (medium: "picture" | "audio", extra: readonly StudioArtifactSnapshot[] = []) =>
  buildStudioBindingState({ productionId, artifacts: [...starter, ...extra], policy, release: STUDIO_GATE_RELEASE, medium });

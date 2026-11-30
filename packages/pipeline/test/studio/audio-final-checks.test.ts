@@ -13,15 +13,19 @@ import { studioAudioFirstCut } from "../../src/hosted/studio/editorial/audio-cut
 import { completeFinishingRender } from "../../src/hosted/studio/editorial/finishing-advance.ts";
 import { finishingStageAcceptances } from "../../src/hosted/studio/editorial/finishing-candidates.ts";
 import { studioDigest } from "../../src/hosted/studio/contract.ts";
+import { studioAudioReviewSourceScope } from "../../src/hosted/studio/audio/consent.ts";
 import { finishingReviewSource } from "../../src/hosted/studio/editorial/review-sources-finishing.ts";
 import { STUDIO_STAGE_CALL_HEAD_FORMAT } from "../../src/hosted/studio/kind.ts";
 import { lockStudioProduce, resolveStudioUnits } from "../../src/hosted/studio/lock.ts";
 import { studioPipelineFor } from "../../src/hosted/studio/pipelines.ts";
 import { STUDIO_GATE_RELEASE } from "../../src/hosted/studio/release-data.ts";
 import { runStudioReviewMedia, studioPlayerMade, studioReviewMediaFor, studioViewMediaDigests, type StudioReviewRuntime } from "../../src/hosted/studio/review-media.ts";
-import { readStageBinding, readStageCallsHead, studioStageCallPath, studioStageCallsHeadPath, type StageId } from "../../src/hosted/studio/stage-calls.ts";
+import { readStageBinding, readStageCalls, readStageCallsHead, studioStageCallPath, studioStageCallsHeadPath, type StageId } from "../../src/hosted/studio/stage-calls.ts";
 import { loadStudioStageRegistry } from "../../src/hosted/studio/stage-registry.ts";
-import { readStudioStageView } from "../../src/hosted/studio/stage-view.ts";
+import { readStudioStageCallView, readStudioStageView } from "../../src/hosted/studio/stage-view.ts";
+import { studioStageCall } from "../../src/hosted/studio/front-door.ts";
+import type { StudioRuntime } from "../../src/hosted/studio/contract.ts";
+import type { StateTransaction } from "../../src/hosted/production-state.ts";
 import { AUDIO_CLOCK, AUDIO_ID, audioRecordingFixture } from "./fixtures/audio-recording.ts";
 import { ADDRESS, OWNER, clock, committedFixture, lockIntent, passAllShots, passAssembly, passAudio, passCutLock, runtimeOf, seedWorld, takeRefs, writeCut } from "./fixtures/produce-flow.ts";
 import { spend } from "./fixtures/l-prod-world.ts";
@@ -168,6 +172,10 @@ test("audio Final checks plays the exact mixed program and holds it after consen
     expect(await captionMarkers()).toEqual([]);
     await captions("The words of this edit", [editRef], 1);
     expect(await captionMarkers()).toEqual(["The words of this edit"]);
+    // The captions revision the copy carries is part of the consent scope the copy is held by.
+    const bound = await readStudioArtifact(w.db, { ...w.address, artifactId: "captions" });
+    const scoped = studioAudioReviewSourceScope((await finishingReviewSource(w.rt, w.address, program.revision, "qc"))!);
+    expect(scoped.refs).toContainEqual({ artifactId: "captions", revision: bound!.revision.revision, digest: bound!.revision.digest });
 
     // The recording fixture's short run is enough for intake, not the stage-view evaluator.
     const head = await readStudioHead(w.db, w.address);
@@ -226,7 +234,22 @@ test("audio Final checks plays the exact mixed program and holds it after consen
     expect(view.made.player.timelines.map((timeline) => timeline.version)).toEqual([program.revision]);
     expect(Object.values(view.made.player.timelines[0]!.media).map((media) => media.kind)).toEqual(["audio"]);
     expect(Object.values(view.made.player.timelines[0]!.media).map((media) => media.digest)).toEqual([finished.outputs!.proxies[0]!.digest]);
-    await w.withdraw();
+    // The player was read, then consent is withdrawn before the call commits: the acceptance is refused inside its own transaction.
+    const shown = await readStudioStageCallView(rt, w.address, w.person, "qc", options);
+    let armed = true;
+    const racing: StudioRuntime = { ...rt, db: {
+      get: <T>(path: string) => rt.db.get<T>(path),
+      listActions: (account, production) => rt.db.listActions(account, production),
+      transaction: async <T>(body: (tx: StateTransaction) => Promise<T>) => {
+        // The commit is the transaction opened by recordStageCall; every read before it is a view or a snapshot.
+        if (armed && new Error().stack?.includes("recordStageCall")) { armed = false; await w.withdraw(); }
+        return rt.db.transaction(body);
+      },
+    } };
+    await expect(studioStageCall(racing, w.address, { person: w.person, stageId: "qc", call: "accept", viewDigest: shown.viewDigest }, options))
+      .rejects.toMatchObject({ code: "not_ready" });
+    expect(armed).toBe(false);
+    expect(await readStageCalls(w.db, w.address, "qc")).toEqual([]);
     const held = await readStudioStageView(rt, w.address, w.person, "qc", options);
     expect(held.status).toMatchObject({ stamp: "held", line: "Words withheld because consent is not on record." });
     expect(held.made).toMatchObject({ kind: "document", blocks: [{ type: "read", text: "Words withheld because consent is not on record." }] });
