@@ -39,9 +39,10 @@ import {
 
 const reads = (world: World) => ({ release: world.release, agentGrants: [] });
 
-function retryPrice(retry: { readonly price: { readonly kind: "priced"; readonly digest: string } | { readonly kind: "held"; readonly line: string } }): string {
-  if (retry.price.kind !== "priced") throw new Error(retry.price.line);
-  return retry.price.digest;
+function retryPrice(retry: { readonly price: { readonly kind: "priced"; readonly digest: string } | { readonly kind: "held"; readonly line: string } | { readonly kind: "free"; readonly line: string } }): string | undefined {
+  if (retry.price.kind === "held") throw new Error(retry.price.line);
+  // A free retry (a held local transform) is pressed with no price digest.
+  return retry.price.kind === "priced" ? retry.price.digest : undefined;
 }
 
 /** The model of another provider the passkey chooses, the choices shown with its ceiling, and the call prepared for it. */
