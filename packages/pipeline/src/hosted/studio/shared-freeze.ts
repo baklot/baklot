@@ -5,7 +5,7 @@ import { validateStudioPointer, type StudioPointer } from "../../../../core/src/
 import { StateConflict, type StateDatabase, type StateTransaction } from "../production-state.ts";
 import { canonicalStateJson, StateValueIntegrityError } from "../state-values.ts";
 import { loadStudioArtifacts } from "./artifact-store.ts";
-import { studioArtifactIndexPath, studioArtifactPointerPath, studioReviewDecisionPath, studioReviewHeadPath, studioSubjectKey, type StudioArtifactIndex, type StudioArtifactSnapshot } from "./contract.ts";
+import { studioArtifactIndexPath, studioReviewDecisionPath, studioReviewHeadPath, studioSubjectKey, type StudioArtifactIndex, type StudioArtifactSnapshot } from "./contract.ts";
 import { buildStudioBindingState } from "./binding-state.ts";
 import { studioDecisionBinding } from "./graph.ts";
 import { readStudioPolicy } from "./production.ts";
@@ -111,12 +111,9 @@ export async function currentStudioSharedFreezeFrom(reader: Pick<StateTransactio
       const index = await reader.get<StudioArtifactIndex>(studioArtifactIndexPath(address.accountId, address.productionId, type));
       if (index === null) continue;
       if (index.format !== STUDIO_ARTIFACT_INDEX_FORMAT || index.type !== type) throw new StateValueIntegrityError("invalid artifact index");
+      // The binding below is built from the index entry's revision and digest alone, so the entry is the whole fact and no second read
+      // of its pointer is made: a plain database can take a commit between two gets, which would read as corruption rather than as a changed view.
       for (const [artifactId, entry] of Object.entries(index.entries)) {
-        const pointer = await reader.get<StudioPointer>(studioArtifactPointerPath(address.accountId, address.productionId, artifactId));
-        if (pointer === null || !validateStudioPointer(pointer).valid || pointer.type !== type
-          || pointer.artifactId !== artifactId || pointer.revision !== entry.revision || pointer.digest !== entry.digest) {
-          throw new StateValueIntegrityError("artifact index is out of step with its pointer");
-        }
         artifacts.push({ artifactId, type, revision: entry.revision, digest: entry.digest, content: null, inputDigest: null });
       }
     }

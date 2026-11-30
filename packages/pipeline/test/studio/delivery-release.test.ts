@@ -13,12 +13,12 @@ import { loadStudioLayers } from "../../src/hosted/studio/effective.ts";
 import { readStudioLayerArtifact, sharedLayerTypes, studioLayerArtifactIndexPath, writeStudioLayerArtifacts } from "../../src/hosted/studio/scope-store.ts";
 import { MemoryStateDatabase } from "../../src/hosted/memory-state.ts";
 import { studioSharedFreezePath } from "../../src/hosted/studio/shared-freeze-path.ts";
-import { readCurrentStudioSharedFreeze } from "../../src/hosted/studio/shared-freeze.ts";
+import { currentStudioSharedFreezeFrom, readCurrentStudioSharedFreeze } from "../../src/hosted/studio/shared-freeze.ts";
 import { studioStageCallPath, studioStageCallsHeadPath, studioStageNotePath, studioStageNotesHeadPath } from "../../src/hosted/studio/stage-calls.ts";
 import { readStudioRelease } from "../../src/hosted/studio/delivery/release.ts";
 import { ensureStudioSpeakerVoiceUse } from "../../src/hosted/studio/production-rights.ts";
 import { recordStudioRights, studioRightsHistoryPath, studioRightsPath } from "../../src/hosted/studio/rights-ledger.ts";
-import { CUT_UNIT } from "../../src/hosted/studio/contract.ts";
+import { CUT_UNIT, studioArtifactIndexPath } from "../../src/hosted/studio/contract.ts";
 import { ACCOUNT, person, runGate, type Seeded } from "./fixtures/produce-flow.ts";
 import { passkeyResponse } from "./fixtures/greenlight-passkey.ts";
 import { loadStudioReviewState } from "../../src/hosted/studio/review.ts";
@@ -435,6 +435,31 @@ describe("release authority against a ready production", () => {
   expect((await view(rt)).status.word).toBe("Out of date");
   const destinations = await studioStageView(rt, ADDRESS, owner, "destinations", options());
   expect(destinations.delivery?.release.current).toBe(false);
+ }, 240_000);
+
+ test("a master specification revision committed between the freeze's index read and its next read is a changed view, never an integrity error", async () => {
+  const { db, rt } = fresh();
+  await record(rt, await prepare(rt));
+  const stored = await db.get<unknown>(studioSharedFreezePath(ADDRESS));
+  expect(stored).not.toBeNull();
+  const specIndex = studioArtifactIndexPath(ACCOUNT, ADDRESS.productionId, "master-spec");
+  let revised = false;
+  // A plain database, as the commit-fence readers and the round openers pass: each get is its own read, so a commit can land between two of them.
+  const plain = {
+   get: async <T,>(path: string): Promise<T | null> => {
+    const value = await db.get<T>(path);
+    if (path === specIndex && !revised) {
+     revised = true;
+     await reviseDeliveryMasterSpec({ ...world, db, release }, "16x9", (content) => ({ ...(content as Record<string, Json>), captionFormat: "none" }));
+    }
+    return value;
+   },
+  };
+  const during = await currentStudioSharedFreezeFrom(plain, ADDRESS, stored);
+  expect(revised).toBe(true);
+  // The read answered from what it saw (the index it read), and a read taken after the commit agrees the release is void.
+  expect(during === null || during.decisionId !== undefined).toBe(true);
+  expect(await readCurrentStudioSharedFreeze(db, ADDRESS)).toBeNull();
  }, 240_000);
 
  for (const input of ["finished-cut", "program-mix", "captions", "script", "deliverables", "edit-decision"] as const) {
