@@ -163,27 +163,25 @@ describe("cutting the still of a stitched segment from the previous accepted tak
     expect(await artifactIds(world, "SH04")).toEqual(["shot-still/SH04/1"]);
   });
 
-  test("cuts the last decoded frame when the container names no frame count, and ignores a container count that is wrong", async () => {
+  // One held world per test: building one costs about 40 s on the CI runner, and a test that built two took 86 s.
+  const probedWorld = (world: World, rewrite: (video: Record<string, unknown>) => Record<string, unknown>) => spied(world, async (job, real) => {
+    if (job.command !== "ffprobe/review-count") return null;
+    const outcome = await real();
+    const streams = (outcome.values.streams as Record<string, unknown>[]).map((stream) => stream.codec_type === "video" ? rewrite(stream) : stream);
+    return { ...outcome, values: { ...outcome.values, streams } as StudioRenderOutcome["values"] };
+  });
+  const frameOf = (spy: Spy): unknown => spy.jobs.find((job) => job.command === "ffmpeg/passage-still")?.params.frame;
+
+  test("cuts the last decoded frame when the container's frame count is wrong: a count that disagrees with the decoded frames never picks the frame", async () => {
     const world = await buildHeldWorld();
-    const probed = (rewrite: (video: Record<string, unknown>) => Record<string, unknown>) => spied(world, async (job, real) => {
-      if (job.command !== "ffprobe/review-count") return null;
-      const outcome = await real();
-      const streams = (outcome.values.streams as Record<string, unknown>[]).map((stream) => stream.codec_type === "video" ? rewrite(stream) : stream);
-      return { ...outcome, values: { ...outcome.values, streams } as StudioRenderOutcome["values"] };
-    });
-    const frameOf = (spy: Spy): unknown => spy.jobs.find((job) => job.command === "ffmpeg/passage-still")?.params.frame;
-    // A container count that disagrees with the decoded frames never picks the frame.
-    const lying = probed((video) => ({ ...video, nb_frames: String(JOIN_TAKE_FRAMES + 40) }));
+    const lying = probedWorld(world, (video) => ({ ...video, nb_frames: String(JOIN_TAKE_FRAMES + 40) }));
     await expect(extractStudioPassageStill(lying.rt, ADDRESS, "SH04")).resolves.toMatchObject({ kind: "made" });
     expect(frameOf(lying)).toBe(`select=eq(n\\,${JOIN_TAKE_FRAMES - 1})`);
-    // An MP4 whose container reports no nb_frames at all: the counted frames are all there is.
-    const other = await buildHeldWorld();
-    const bare = spied(other, async (job, real) => {
-      if (job.command !== "ffprobe/review-count") return null;
-      const outcome = await real();
-      const streams = (outcome.values.streams as Record<string, unknown>[]).map((stream) => { const { nb_frames: _count, ...rest } = stream; return rest; });
-      return { ...outcome, values: { ...outcome.values, streams } as StudioRenderOutcome["values"] };
-    });
+  });
+
+  test("cuts the last decoded frame when the container names no frame count: the counted frames are all there is", async () => {
+    const world = await buildHeldWorld();
+    const bare = probedWorld(world, (video) => { const { nb_frames: _count, ...rest } = video; return rest; });
     await expect(extractStudioPassageStill(bare.rt, ADDRESS, "SH04")).resolves.toMatchObject({ kind: "made" });
     expect(frameOf(bare)).toBe(`select=eq(n\\,${JOIN_TAKE_FRAMES - 1})`);
   });
