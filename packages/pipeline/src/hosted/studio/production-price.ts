@@ -22,7 +22,7 @@ import type { StudioProductionRead } from "./production-read.ts";
 import { studioShotVideoSeconds, studioShotWork } from "./production-starts.ts";
 import { studioNotedShotsOfCall, type StudioReviseStage } from "./production-revise.ts";
 import { readStageCalls } from "./stage-calls.ts";
-import { studioAgentItemCeiling, studioItemsCeilingMicros, studioPricedItems } from "./starts.ts";
+import { studioItemsCeilingMicros, studioPricedItems } from "./starts.ts";
 import { studioPriceFence } from "./price-fence.ts";
 import type { StudioPricedItem } from "./ceiling-types.ts";
 import { STAGE_REASON_LINES, studioExactMoney } from "./stage-view.ts";
@@ -131,7 +131,9 @@ export async function studioRetryHeldPrice(rt: StudioRuntime, address: StudioAdd
   const items = studioRetryItems(read, shotId, kind);
   const ceilingMicros = items.length === 0 ? null : await studioItemsCeilingMicros(rt, address, items);
   if (ceilingMicros === null) {
-    const eligibility = items.length === 0 ? null : await studioAgentItemCeiling(rt, address, items);
+    // The spend engine reaches stage views through admission; load it after this module initializes.
+    const { studioClassCeiling } = await import("./spend.ts");
+    const eligibility = items.length === 0 ? null : await studioClassCeiling(rt, address, items);
     return { kind: "held", line: eligibility?.kind === "held" ? `${STAGE_REASON_LINES[eligibility.reason]} Resolve that hold, then reload to see the retry price.` : STUDIO_RETRY_HELD_LINE };
   }
   const [pricedItems, fence] = await Promise.all([studioPricedItems(rt, address, items), studioPriceFence(rt.db, address)]);

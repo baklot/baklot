@@ -1,4 +1,3 @@
-import { OPERATION_CLASSES } from "../../../../core/src/operation-classes.ts";
 import type { CreativeStation, HumanStage, StatusReasonCode } from "../../../../core/src/studio/common.ts";
 import { studioDigest, studioReviewHeadPath, type StudioRuntime } from "./contract.ts";
 import { readAgentExecutor, reholdUnconfirmedEditorialWork, type AgentExecutorChoice } from "./agent-executor.ts";
@@ -193,8 +192,7 @@ export async function studioStageStartsDetailed(rt: StudioRuntime, address: Stud
   }
   // Loaded here, not at the top: admission reaches the media engine, which the front door must not import.
  const { studioClassCeiling } = await import("./spend.ts");
- const analysis = (items: readonly StudioCeilingItem[]): boolean => OPERATION_CLASSES[items[0]!.operationClass].spendClass === "analysis";
- const ceilings = [...work.agentCeilings, ...await Promise.all([...groups.values()].map((items) => analysis(items) ? studioAgentItemCeiling(rt, address, items) : studioClassCeiling(rt, address, items)))];
+ const ceilings = [...work.agentCeilings, ...await Promise.all([...groups.values()].map((items) => studioClassCeiling(rt, address, items)))];
   const audioSources = medium === "audio" && work.operations.some((item) => item.operationClass === "scratch-narration" || item.operationClass === "temp-score");
   return studioStartOf({ call, labels, budgetMicros: budget.budgetMicros, spentMicros: budget.spentMicros, ceilings, withheld: work.withheld, uncapped: work.uncapped.length > 0, ...(audioSources ? { priceScope: STUDIO_AUDIO_PRICE_SCOPE } : {}) });
  };
@@ -214,17 +212,6 @@ const NO_WORK: StudioCallStartWork = { stages: [], operations: [], agentCeilings
 /** Whether a call starts any paid work: priced, in no price, or not yet knowable. */
 function startsPaid(work: StudioCallStartWork): boolean {
  return work.operations.length > 0 || work.uncapped.length > 0 || work.agentCeilings.length > 0 || work.withheld.length > 0;
-}
-
-/**
- * The ceiling of hosted analysis work (an agent's make or read, a gate read): one seam, so the cap the line prints and the cap the executor
- * enforces come from one function. Today it prices the items with the class caps admission enforces; the per-item ceiling of the hosted
- * executor replaces its body when it lands.
- */
-export async function studioAgentItemCeiling(rt: StudioRuntime, address: StudioAddress, items: readonly StudioCeilingItem[]): Promise<StudioCostCeiling> {
- // Loaded here, not at the top: admission reaches the media engine, which the front door must not import.
- const { studioClassCeiling } = await import("./spend.ts");
- return studioClassCeiling(rt, address, items);
 }
 
 /**
