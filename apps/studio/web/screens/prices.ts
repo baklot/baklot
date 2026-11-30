@@ -107,13 +107,19 @@ function priceTable(offers: readonly StudioPriceIndexOffer[], view: StudioPriceI
   );
 }
 
-/** A price: the amount in tabular figures when there is one, the server's note, and its source linked to the page it was read from with the day. */
+/**
+ * A price: the amount in tabular figures when there is one, the server's note, and its source with the day it was read. A
+ * source with an address is one link, its source and day together, so the whole line is the 44 px target.
+ */
 function priceCell(price: { readonly amount: string | null; readonly note: string; readonly cite: StudioPriceCite | null }): HTMLElement {
+  const cite = price.cite;
   return h(
     "div",
     null,
     price.amount === null ? null : h("strong", { class: "num" }, price.amount),
     h("span", { class: "row-note" }, price.note),
-    price.cite === null ? null : h("span", { class: "row-note cite" }, price.cite.href === null ? price.cite.text : h("a", { href: price.cite.href, target: "_blank", rel: "noopener noreferrer" }, price.cite.text), ", ", price.cite.date),
+    cite === null ? null : cite.href === null
+      ? h("span", { class: "row-note cite" }, cite.text, ", ", cite.date)
+      : h("a", { class: "row-note cite", href: cite.href, target: "_blank", rel: "noopener noreferrer" }, cite.text, ", ", cite.date),
   );
 }

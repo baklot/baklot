@@ -84,7 +84,11 @@ function chevron(): SVGSVGElement {
   return mark;
 }
 
-/** Providers down, kinds of work across under their categories. Each cell is a mark with the server's sentence for it. */
+/**
+ * Providers down, kinds of work across under their categories. Each cell is a mark with the server's sentence for it. The
+ * rows and the narrow-width cards name their provider in their own attribute, so the category pane's provider rows stay the
+ * page's only items marked `data-provider`.
+ */
 function matrixTable(matrix: StudioCapabilityMatrix, categories: readonly { readonly id: StudioCategoryId; readonly label: string }[]): HTMLElement {
   const groups: { category: StudioCategoryId; span: number }[] = [];
   for (const column of matrix.columns) {
@@ -116,7 +120,7 @@ function matrixTable(matrix: StudioCapabilityMatrix, categories: readonly { read
     ),
     h("tbody", null, matrix.rows.map((row) => h(
       "tr",
-      { class: row.routed ? "is-routed" : "is-listed", "data-provider": row.provider },
+      { class: row.routed ? "is-routed" : "is-listed", "data-cap-provider": row.provider },
       h("th", { scope: "row", class: "col-name" }, h("a", { href: row.path }, row.name)),
       h("td", { class: "col-key" }, keyStamp(row)),
       row.cells.map((cell, index) => {
@@ -140,7 +144,7 @@ function matrixTable(matrix: StudioCapabilityMatrix, categories: readonly { read
 function matrixCards(matrix: StudioCapabilityMatrix): HTMLElement {
   const card = (row: StudioCapabilityRow) => h(
     "li",
-    { class: "cap-card", "data-provider": row.provider },
+    { class: "cap-card", "data-cap-provider": row.provider },
     h("div", { class: "card-head" }, h("h3", null, h("a", { href: row.path }, row.name)), keyStamp(row)),
     h("ul", { class: "card-caps" }, row.cells.flatMap((cell, index) => (cell.state === "not_offered" ? [] : [h(
       "li",

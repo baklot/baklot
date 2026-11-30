@@ -129,6 +129,8 @@
 .price-table th:nth-child(4) { width: 22%; }
 .price-table :is(td, th) { overflow-wrap: anywhere; }
 .price-table th a { display: inline-flex; align-items: flex-start; min-height: 44px; min-width: 44px; }
+/* A source and its day are one link: the line is the target, as wide as its words and 44 px tall. */
+.price-table a.cite { display: flex; align-items: flex-start; width: fit-content; max-width: 100%; min-width: 44px; min-height: 44px; }
 .price-table .num { display: block; font-variant-numeric: tabular-nums; font-weight: 650; }
 .price-table .row-note { display: block; margin-top: 2px; font-size: var(--size-meta); font-weight: 450; color: var(--ink-2); }
 .price-table tr.is-pick :is(th, td) { background: rgb(127 203 132 / 0.07); }
@@ -163,6 +165,10 @@
 .setup-step .disclosure { max-width: 46ch; font-size: var(--size-meta); line-height: 1.5; color: var(--ink-2); }
 .setup-step .keys-link { display: inline-flex; align-items: center; min-height: 44px; }
 .skip-line { color: var(--ink-2); }
+
+/* ---- The category pane ---------------------------------------------------------------------------------------------- */
+/* Compare prices ends the pane's comparison sentence; it is a 44 px target, as the pane's other links are. */
+.category .meta a[data-action="compare-prices"] { display: inline-flex; align-items: center; min-height: 44px; min-width: 44px; }
 
 /* ---- The owner's notice on the studio home ------------------------------------------------------------------------ */
 .setup-notice p + p { margin-top: 10px; }

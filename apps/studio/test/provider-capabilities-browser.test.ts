@@ -7,6 +7,7 @@ import type { StudioCapabilityMatrix, StudioCoverage } from "../../../packages/p
 import type { StudioSetupView } from "../../../packages/pipeline/src/hosted/studio/provider-setup.ts";
 import { GEMINI_FAKE_API_KEY } from "../../../packages/providers/test/wire-fakes/gemini.ts";
 import { openBrowserSession, type BrowserSession } from "../proof/browser.ts";
+import { measureStudioPage, STUDIO_VIEWPORTS } from "../proof/measure.ts";
 import { isLoopbackHost } from "../server/config.ts";
 import { startStudioLocalStack, type StudioLocalStack } from "../server/local-stack.ts";
 import { testBundleDirectory } from "./bundle.ts";
@@ -31,6 +32,7 @@ let session: BrowserSession;
 let page: Page;
 const outside: string[] = [];
 const errors: string[] = [];
+const misses: string[] = [];
 
 beforeAll(async () => {
   stack = await startStudioLocalStack({ bundleDir: await testBundleDirectory(), accounts: [OWNER] });
@@ -139,6 +141,16 @@ async function shootHere(name: string): Promise<void> {
   await page.setViewportSize(VIEWPORTS[0]);
 }
 
+/** The studio's design gate (13 section 7) at its five viewports, keyboard included; every miss is kept with its page and size. */
+async function gated(name: string, reload: () => Promise<void>): Promise<void> {
+  for (const viewport of STUDIO_VIEWPORTS) {
+    await page.setViewportSize(viewport);
+    await reload();
+    for (const failure of (await measureStudioPage(page, { keyboard: true })).failures) misses.push(`${name} ${viewport.width}x${viewport.height}: ${failure}`);
+  }
+  await page.setViewportSize(VIEWPORTS[0]);
+}
+
 describe("the provider capability pages on the local stack", () => {
   test("the owner reads the matrix, follows a link, switches the use, compares prices, and sets up a key with a skip", async () => {
     // Sign in with the emailed code and add a passkey, as a person does.
@@ -165,10 +177,12 @@ describe("the provider capability pages on the local stack", () => {
     await page.goto(`${stack.origin}/studio`, { waitUntil: "load" });
     await ready("studio");
     expect(await page.textContent("main .setup-notice p")).toBe(`${fresh.headline} ${fresh.setupLine}`);
-    await shoot("studio-fresh", async () => {
+    const home = async () => {
       await page.goto(`${stack.origin}/studio`, { waitUntil: "load" });
       await ready("studio");
-    });
+    };
+    await shoot("studio-fresh", home);
+    await gated("studio-fresh", home);
 
     // Providers: the matrix comes before the category pane, with the server's headline, reasons and every cell's words.
     await page.click('#topbar nav[aria-label="Account"] a[href="/account/providers"]');
@@ -218,7 +232,7 @@ describe("the provider capability pages on the local stack", () => {
     // A provider's name in the matrix opens its page.
     await page.goto(`${stack.origin}/account/providers`, { waitUntil: "load" });
     await ready("providers");
-    await page.click('main .cap-table tr[data-provider="gemini"] th a');
+    await page.click('main .cap-table tr[data-cap-provider="gemini"] th a');
     await ready("provider");
     expect(new URL(page.url()).pathname).toBe("/account/providers/gemini");
     await page.goBack();
@@ -235,7 +249,7 @@ describe("the provider capability pages on the local stack", () => {
     expect(await page.evaluate(() => document.activeElement?.id)).toBe("matrix-use-non_commercial");
     const sounds = (matrix: StudioCapabilityMatrix) => matrix.rows.find((row) => row.provider === "elevenLabs")!.cells.find((cell) => cell.kind === "sound-effects")!.state;
     expect(sounds(commercial.matrix)).toBe("non_commercial_only");
-    expect(await page.getAttribute('main .cap-table tr[data-provider="elevenLabs"] td[data-kind="sound-effects"]', "data-state")).toBe(sounds(nonCommercial.matrix));
+    expect(await page.getAttribute('main .cap-table tr[data-cap-provider="elevenLabs"] td[data-kind="sound-effects"]', "data-state")).toBe(sounds(nonCommercial.matrix));
     expect(await page.getAttribute('main section.category a[data-action="compare-prices"]', "href")).toBe(`/account/prices?kind=${firstKind}&use=non_commercial`);
     await shoot("providers-nc-fresh", async () => {
       await page.goto(`${stack.origin}/account/providers?use=non_commercial`, { waitUntil: "load" });
@@ -256,10 +270,12 @@ describe("the provider capability pages on the local stack", () => {
     await page.click('label[for="price-use-commercial"]');
     await page.waitForFunction(() => new URL(location.href).searchParams.get("use") === null);
     const shots = await view<StudioPriceIndexView>("/api/studio/account/prices?kind=shots");
-    await shoot("prices-shots", async () => {
+    const prices = async () => {
       await page.goto(`${stack.origin}/account/prices`, { waitUntil: "load" });
       await ready("prices");
-    });
+    };
+    await shoot("prices-shots", prices);
+    await gated("prices-shots", prices);
     expect(await page.textContent("main .answer-line")).toBe(shots.pick);
     expect(await page.textContent("main .more-unmatched > summary")).toBe(shots.unmatchedLine);
     expect(await page.textContent("main .revision")).toBe(shots.catalogLine);
@@ -272,10 +288,12 @@ describe("the provider capability pages on the local stack", () => {
     expect(setup.steps.length).toBeGreaterThan(1);
     await page.click('#topbar nav[aria-label="Account"] a[href="/account/setup"]');
     await ready("setup");
-    await shoot("setup-fresh", async () => {
+    const setupPage = async () => {
       await page.goto(`${stack.origin}/account/setup`, { waitUntil: "load" });
       await ready("setup");
-    });
+    };
+    await shoot("setup-fresh", setupPage);
+    await gated("setup-fresh", setupPage);
     expect(await page.locator("main .setup-step[data-provider] h2").allTextContents()).toEqual(setup.steps.map((step) => step.name));
     const first = setup.steps[0]!;
     expect(first.provider).toBe("gemini");
@@ -312,8 +330,8 @@ describe("the provider capability pages on the local stack", () => {
     const gemini = keyed.matrix.rows.find((row) => row.provider === "gemini")!;
     const readyKinds = gemini.cells.filter((cell) => cell.state === "ready").map((cell) => cell.kind);
     expect(readyKinds).toEqual(first.covers.map((cover) => cover.id));
-    for (const kind of readyKinds) expect(await page.getAttribute(`main .cap-table tr[data-provider="gemini"] td[data-kind="${kind}"]`, "data-state")).toBe("ready");
-    expect(await page.textContent('main .cap-table tr[data-provider="gemini"] .col-key .stamp')).toBe(gemini.key.stamp);
+    for (const kind of readyKinds) expect(await page.getAttribute(`main .cap-table tr[data-cap-provider="gemini"] td[data-kind="${kind}"]`, "data-state")).toBe("ready");
+    expect(await page.textContent('main .cap-table tr[data-cap-provider="gemini"] .col-key .stamp')).toBe(gemini.key.stamp);
     await shoot("providers", async () => {
       await page.goto(`${stack.origin}/account/providers`, { waitUntil: "load" });
       await ready("providers");
@@ -323,6 +341,7 @@ describe("the provider capability pages on the local stack", () => {
       await ready("setup");
     });
 
+    expect(misses).toEqual([]);
     expect(errors).toEqual([]);
     expect(outside).toEqual([]);
   }, BROWSER_TIMEOUT_MS);
