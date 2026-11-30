@@ -109,7 +109,7 @@ export async function studioStageCall(rt: StudioRuntime, address: StudioAddress,
    throw new StudioStageCallRefused("price_unconfirmed", STUDIO_EDITORIAL_PRICE_LINE, STUDIO_EDITORIAL_PRICE_LINE);
  }
  // An acceptance of recording-derived material is recorded only while its recordings still have consent, checked again where it commits.
- const callConsent = input.call === "accept" ? await studioAudioCallConsentGuard(rt, address, view.binding) : null;
+ const callConsent = input.call === "accept" ? await studioAudioCallConsentGuard(rt, address, input.stageId, view.binding) : null;
  if (input.candidate === undefined && agent.candidate?.state === "current") throw new StudioStageCallRefused("not_eligible", "the current candidate must be named");
  if (input.candidate !== undefined) {
   if (view.decisionStage) throw new StudioStageCallRefused("passkey_required", "this stage needs a passkey decision");

@@ -4,9 +4,11 @@ import { readStudioCommission } from "../commission-store.ts";
 import type { StudioBindingState } from "../contract.ts";
 import { loadStudioBindingState } from "../controller.ts";
 import type { StudioAddress } from "../controller-core.ts";
-import { StudioStageCallRefused } from "../stage-calls.ts";
+import { StudioStageCallRefused, type StageId } from "../stage-calls.ts";
 import { captureStudioAudioConsent, studioAudioReviewConsent } from "./consent.ts";
 import { lockedCutRecordings } from "./cut-recordings.ts";
+import { studioRecordingLineage } from "../editorial/audio-lineage.ts";
+import { validateRecordingSet } from "../../../../../core/src/studio/documents/recording-set.ts";
 
 /** The stage view's own line for material whose recording consent is not on record. */
 const CALL_CONSENT_HOLD = "The recording cannot be played because consent is unavailable.";
@@ -17,6 +19,25 @@ function recordingDerived(artifact: ArtifactRef): boolean {
 }
 
 /**
+ * The recordings a call itself names. The Recording call names the files of its recording set. A call on finished material (Mix, Chapters, Final
+ * checks) is made from the cut that is already accepted, whose sound edit and program name the recordings. Cut and Sound edit accept a new document over the old cut, which still names
+ * the withdrawn take after a replacement, so neither the live cut nor the live edit says anything about them.
+ */
+function recordingsOfBinding(state: StudioBindingState, stageId: StageId, bound: readonly ArtifactRef[]): ArtifactRef[] {
+ const live = (id: string) => {
+  const held = state.artifacts.get(id), ref = bound.find((item) => item.artifactId === id);
+  return held !== undefined && ref !== undefined && ref.revision === held.revision && ref.digest === held.digest ? held : null;
+ };
+ if (stageId === "voice") {
+  const set = live("recording-set");
+  const checked = set === null ? null : validateRecordingSet(set.content);
+  return studioRecordingLineage(checked?.valid ? checked.value.items.flatMap((item) => item.file === null ? [] : [item.file]) : []);
+ }
+ if (stageId === "mix" || stageId === "titles-captions" || stageId === "qc") return lockedCutRecordings(state);
+ return [];
+}
+
+/**
  * A call that accepts recording-derived material is recorded only while every recording that material is made from still has consent.
  * The refs are the recordings in the cut (or the current takes before a cut exists) and the recording-derived artifacts the call binds.
  * The returned guard reads the rights again inside the transaction that records the call, so a withdrawal between the view and the
@@ -24,12 +45,12 @@ function recordingDerived(artifact: ArtifactRef): boolean {
  */
 export async function studioAudioCallConsentGuard(
  rt: { readonly db: StateDatabase; readonly clock?: () => number; readonly release?: Parameters<typeof loadStudioBindingState>[2] },
- address: StudioAddress, binding: { readonly artifacts: readonly ArtifactRef[] },
+ address: StudioAddress, stageId: StageId, binding: { readonly artifacts: readonly ArtifactRef[] },
 ): Promise<((reader: Pick<StateTransaction, "get">) => Promise<void>) | null> {
  if ((await readStudioCommission(rt.db, address))?.medium !== "audio") return null;
  const state: StudioBindingState = await loadStudioBindingState(rt.db, address, rt.release ?? null);
  const refs = new Map<string, ArtifactRef>();
- for (const ref of [...lockedCutRecordings(state), ...binding.artifacts.filter(recordingDerived)]) {
+ for (const ref of [...recordingsOfBinding(state, stageId, binding.artifacts), ...binding.artifacts.filter(recordingDerived)]) {
   refs.set(`${ref.artifactId}@${ref.revision}:${ref.digest}`, { artifactId: ref.artifactId, revision: ref.revision, digest: ref.digest });
  }
  if (refs.size === 0) return null;

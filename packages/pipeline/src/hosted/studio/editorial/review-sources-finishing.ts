@@ -11,6 +11,7 @@ import { readStudioProductionView } from "../controller.ts";
 import { STUDIO_GATE_RELEASE } from "../release-data.ts";
 import { colorReelModel } from "./finishing-candidates.ts";
 import { cutModelOfVersion, type StudioCutModel } from "./cut-model.ts";
+import { STUDIO_REVIEW_CAPTIONS_TRACK } from "../review-timeline.ts";
 import { editorialRenderFor } from "./renders.ts";
 import { cutReviewSource } from "./review-sources.ts";
 
@@ -63,7 +64,7 @@ async function programMixReviewSource(rt: StudioRuntime, address: StudioAddress,
   // a review copy, its OTIO and its consent hold all name the captions they carry, not whatever the live pointer says later.
   if (!(parsed?.valid && captionArtifact)) return source;
   const span = Math.max(1, source.frames ?? 1);
-  return { ...source, tracks: [...source.tracks, { id: "CAPTIONS", kind: "Audio" as const, label: "Captions", items: [{
+  return { ...source, tracks: [...source.tracks, { id: STUDIO_REVIEW_CAPTIONS_TRACK, kind: "Audio" as const, label: "Captions", items: [{
     id: "captions", label: "Captions", description: null, start: 0, duration: span,
     source: { artifactId: "captions", revision: captionArtifact.revision.revision, digest: captionArtifact.revision.digest, start: 0, duration: span },
   }] }] };

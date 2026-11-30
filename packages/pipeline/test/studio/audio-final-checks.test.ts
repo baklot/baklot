@@ -237,6 +237,15 @@ test("audio Final checks plays the exact mixed program and holds it after consen
     expect(Object.values(view.made.player.timelines[0]!.media).map((media) => media.digest)).toEqual([finished.outputs!.proxies[0]!.digest]);
     // The player was read, then consent is withdrawn before the call commits: the acceptance is refused inside its own transaction.
     const shown = await readStudioStageCallView(rt, w.address, w.person, "qc", options);
+    // Every stage that accepts recording-derived material reads the same guard over the artifacts its own call binds.
+    const accepting = ["voice", "mix", "titles-captions", "qc"] as const;
+    const guards = await Promise.all(accepting.map(async (stageId) => {
+      const { binding } = await readStageBinding(w.db, w.address, loadStudioStageRegistry().byId[stageId]);
+      const guard = await studioAudioCallConsentGuard(rt, w.address, stageId, binding);
+      if (guard === null) throw new Error(`${stageId} has no call consent guard: ${JSON.stringify(binding.artifacts.map((a) => a.artifactId))}`);
+      await guard(w.db);
+      return [stageId, guard] as const;
+    }));
     let armed = true;
     const racing: StudioRuntime = { ...rt, db: {
       get: <T>(path: string) => rt.db.get<T>(path),
@@ -250,6 +259,7 @@ test("audio Final checks plays the exact mixed program and holds it after consen
     await expect(studioStageCall(racing, w.address, { person: w.person, stageId: "qc", call: "accept", viewDigest: shown.viewDigest }, options))
       .rejects.toMatchObject({ code: "not_ready" });
     expect(armed).toBe(false);
+    for (const [stageId, guard] of guards) await expect(guard(w.db), stageId).rejects.toMatchObject({ code: "not_ready" });
     expect(await readStageCalls(w.db, w.address, "qc")).toEqual([]);
     const held = await readStudioStageView(rt, w.address, w.person, "qc", options);
     expect(held.status).toMatchObject({ stamp: "held", line: "Words withheld because consent is not on record." });
@@ -263,23 +273,26 @@ test("audio Final checks plays the exact mixed program and holds it after consen
   } finally { await w.close(); }
 }, 120_000);
 
-test("every audio stage call reads the same in-transaction consent guard: the current takes stand in until a cut exists", async () => {
+test("every audio stage call reads the same in-transaction consent guard: the Recording call names the takes in its recording set", async () => {
   const w = await audioRecordingFixture();
   try {
     await w.grant();
     await addStudioRecording(w.rt, w.address, w.input);
-    const guard = await studioAudioCallConsentGuard(w.rt, w.address, { artifacts: [] });
+    // This fixture is for stage-call reads; its shortened engine run is not evaluable.
+    await w.db.transaction(async (tx) => tx.delete(studioHeadPath(w.address.accountId, w.address.productionId)));
+    const { binding } = await readStageBinding(w.db, w.address, loadStudioStageRegistry().byId.voice);
+    const guard = await studioAudioCallConsentGuard(w.rt, w.address, "voice", binding);
     if (guard === null) throw new Error("an audio production with a take has a call consent guard");
     await guard(w.db);
     await w.withdraw();
     await expect(guard(w.db)).rejects.toMatchObject({ code: "not_ready" });
-    await expect(studioAudioCallConsentGuard(w.rt, w.address, { artifacts: [] })).rejects.toMatchObject({ code: "not_ready" });
+    await expect(studioAudioCallConsentGuard(w.rt, w.address, "voice", binding)).rejects.toMatchObject({ code: "not_ready" });
   } finally { await w.close(); }
 });
 
 test("a picture production has no call consent guard", async () => {
   const w = await audioRecordingFixture({ picture: true });
   try {
-    expect(await studioAudioCallConsentGuard(w.rt, w.address, { artifacts: [] })).toBeNull();
+    expect(await studioAudioCallConsentGuard(w.rt, w.address, "voice", { artifacts: [] })).toBeNull();
   } finally { await w.close(); }
 });

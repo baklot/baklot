@@ -23,6 +23,7 @@ import { STUDIO_GATE_RELEASE } from "../../../../packages/pipeline/src/hosted/st
 import { StudioProductionWaiting } from "../../../../packages/pipeline/src/hosted/studio/held-gates.ts";
 import { readStudioListeningAcceptance } from "../../../../packages/pipeline/src/hosted/studio/audio/acceptance-order.ts";
 import { readStudioCallBudget, studioActionBudgetId } from "../../../../packages/pipeline/src/hosted/studio/call-budget.ts";
+import { studioReviewMediaFor } from "../../../../packages/pipeline/src/hosted/studio/review-media.ts";
 import { readAgentWork, readAgentWorkIndex } from "../../../../packages/pipeline/src/hosted/studio/agent-records.ts";
 import { readAgentExecutor, setAgentExecutor } from "../../../../packages/pipeline/src/hosted/studio/agent-executor.ts";
 import { createHostedAgentExecutor } from "../../../../packages/pipeline/src/hosted/studio/agent-hosted.ts";
@@ -727,13 +728,32 @@ async function runAudio(stack: LaneStack): Promise<readonly string[]> {
         spoken = await readStudioTranscripts(db, address);
       }
       requireThat((["R01", "R02"] as const).every((id) => spoken.some((item) => item.recordingId === id && "text" in item && item.recording.digest === `sha256:${wavs[id].hex}`)), "the replacement takes have no transcripts");
+      // The audio unit's gates are made again for the new takes, as they were for the first ones; the listening copy follows from them.
+      let technicalAgain: string | undefined;
+      for (let i = 0; i < 200 && technicalAgain !== "passed"; i++) {
+        await nudgeStudioWork(work, address, { budgetMs: 60_000 });
+        const produced = await readStudioProductionView(db, address, STUDIO_GATE_RELEASE);
+        technicalAgain = produced.evaluation?.graph.stations.flatMap((station) => station.units).find((unit) => unit.id === "audio")?.gates.find((gate) => gate.id === "technical")?.status;
+        if (technicalAgain !== "passed") await Bun.sleep(250);
+      }
+      requireThat(technicalAgain === "passed", `the audio unit's technical gate did not pass on the replacement takes: ${technicalAgain}`);
+      lines.push("audio unit: both replacement takes measured by the audio technical gate, which passed");
+      // The Recording page asks for the review copy of the current set when it opens, as it did for the first takes.
+      await page.goto(`${stack.local.origin}/studio/${encodeURIComponent(productionId)}/voice`, { waitUntil: "load" });
+      await page.waitForSelector('main[data-screen="voice"][data-ready="true"]');
       let voiceReady = false;
       for (let i = 0; i < 360 && !voiceReady; i++) {
         const view = await stageJson<StudioStageView>(page, `${root}/stages/voice`);
         voiceReady = view.call.kind === "decide" && view.call.accept.enabled;
         if (!voiceReady) { if (i % 5 === 0) await nudgeStudioWork(work, address, { budgetMs: 60_000 }); await Bun.sleep(500); }
       }
-      requireThat(voiceReady, `Recording did not open for the replacement takes: ${JSON.stringify((await stageJson<StudioStageView>(page, `${root}/stages/voice`)).call)}`);
+      if (!voiceReady) {
+        const setNow = await readStudioArtifact(db, { ...address, artifactId: "recording-set" });
+        const copies = await Promise.all([1, 2, 3, 4, 5, 6].map(async (v) => { const c = await studioReviewMediaFor(db, address, "voice", v); return `v${v}:${c === null ? "none" : c.state.state + (c.state.failure ? ":" + JSON.stringify(c.state.failure) : "")}`; }));
+        const index = await readAgentWorkIndex(db, address);
+        const view = await stageJson<StudioStageView>(page, `${root}/stages/voice`);
+        throw new Error(`Recording did not open for the replacement takes: set rev ${setNow?.revision.revision}; copies ${copies.join(" ")}; open work ${JSON.stringify(index.open.slice(0, 8))}; made=${JSON.stringify(view.made).slice(0, 1500)}; call=${JSON.stringify(view.call).slice(0, 400)}`);
+      }
       const replacedCall = await decide(page, root, "voice");
       requireThat(replacedCall.ok, `Recording could not be accepted for the replacement takes: ${replacedCall.detail}`);
       const staleCut = await stageJson<StudioStageView>(page, `${root}/stages/cut`);
