@@ -8,9 +8,9 @@ import type { StudioPointer } from "../../../../../core/src/studio/revision.ts";
 import type { ProgramInputSource, ProgramWorkerOutput, ProgramWorkerResult, StudioProgramWorker } from "../../../../../bridge/src/program-client.ts";
 import { hostedProductionPath, StateConflict, type StateDatabase, type StateTransaction } from "../../production-state.ts";
 import { withArtifactScope } from "../../../../../core/src/gcs-store.ts";
-import { canonicalStateJson, StateValueIntegrityError } from "../../state-values.ts";
+import { bufferedTransaction, canonicalStateJson, StateValueIntegrityError } from "../../state-values.ts";
 import { readStudioArtifact, writeStudioArtifact } from "../artifact-store.ts";
-import { assertStudioConsentFence, prepareStudioConsentFence, StudioConsentHeld, studioConsentGatedDatabase, type StudioConsentFence } from "../audio/consent-fence.ts";
+import { assertStudioConsentFence, prepareStudioConsentFence, StudioConsentHeld, studioConsentGatedDatabase, withStudioConsentClearance, writeStudioDecision, type StudioConsentFence } from "../audio/consent-fence.ts";
 import { studioArtifactPointerPath, studioDigest, type StudioEditorialRuntime, type StudioRuntime } from "../contract.ts";
 import type { StudioAddress } from "../controller-core.ts";
 import type { StudioMediaStore, StudioStoredMedia } from "../media-ports.ts";
@@ -443,22 +443,24 @@ interface Settlement {
 /** Writes the terminal record and closes the index entry in one transaction, if this execution still holds the claim. */
 async function settleClaim(rt: StudioEditorialRenderRuntime, address: StudioAddress, renderId: string, claim: Claim, now: () => number, settlement: Settlement): Promise<StudioEditorialRender> {
   const stamp = iso(now());
-  return studioConsentGatedDatabase(rt.db, address, settlement.fence, () => stamp).transaction(async (tx) => {
-    const record = await readAuthorizedClaim(tx, address, renderId, claim);
-    const index = await readIndex(tx, address);
+  return rt.db.transaction((rawTx) => withStudioConsentClearance(rawTx, address, stamp, settlement.fence, async (clearance, tx) => {
+    const staged = bufferedTransaction(tx);
+    const record = await readAuthorizedClaim(staged.tx, address, renderId, claim);
+    const index = await readIndex(staged.tx, address);
     if (settlement.facts !== undefined) {
-      await putMediaFacts(tx, address, settlement.facts.probes, settlement.facts.silences, renderId, { probedAt: stamp, tool: settlement.facts.tool });
+      await putMediaFacts(staged.tx, address, settlement.facts.probes, settlement.facts.silences, renderId, { probedAt: stamp, tool: settlement.facts.tool });
     }
     const settled = checkedRecord({
       ...record, state: settlement.state, lease: null, outcome: settlement.outcome, failure: settlement.failure, updatedAt: stamp,
     });
-    tx.set(editorialRenderPath(address, renderId), settled);
+    staged.tx.set(editorialRenderPath(address, renderId), settled);
     const closed = withRender(index, renderId, subjectKey(record.subject), false, false);
     const next = settlement.state === "finished" && settlement.outcome?.status === "ok" && settlement.outcome.outputs.length > 0
       ? { ...closed, byPlan: { ...closed.byPlan, [record.planDigest]: renderId } } : closed;
-    tx.set(editorialRenderIndexPath(address), checkedIndex(next));
+    staged.tx.set(editorialRenderIndexPath(address), checkedIndex(next));
+    writeStudioDecision(tx, address, clearance, staged.flush);
     return settled;
-  }).catch(editorialConsentHeld);
+  })).catch(editorialConsentHeld);
 }
 
 /** The plan the record names, read from the store and checked against its digest and its record's kind. */

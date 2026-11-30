@@ -10,7 +10,7 @@ import { REVIEW_MEDIA_TIMEOUT_MS, TRANSCRIBE_TIMEOUT_MS } from "../../../../brid
 import { GcsPreconditionError, type GcsObjectMetadata } from "../../../../core/src/gcs-driver.ts";
 import { hostedArtifactPath, hostedArtifactProductionGrantPath, hostedArtifactSourceGrantPath } from "../artifact-grants.ts";
 import { hostedProductionPath, StateConflict, type Json, type Production, type StateDatabase, type StateTransaction } from "../production-state.ts";
-import { assertStateMutationBudget, canonicalStateJson, publishJsonValue, STATE_MUTATION_MAX_DOCUMENTS, StateValueIntegrityError, verifyPublishedJsonValue, type JsonValueRef, type StateScope } from "../state-values.ts";
+import { assertStateMutationBudget, bufferedTransaction, canonicalStateJson, publishJsonValue, STATE_MUTATION_MAX_DOCUMENTS, StateValueIntegrityError, verifyPublishedJsonValue, type JsonValueRef, type StateScope } from "../state-values.ts";
 import { prepareJsonValues, verifyPreparedJsonValues, type PreparedJsonValues } from "../state-prepared-values.ts";
 import { encodeFirestoreDocument } from "../firestore-codec.ts";
 import type { StudioPerson, StudioRuntime } from "./contract.ts";
@@ -1096,7 +1096,7 @@ export async function studioReviewMediaFor(db: StateDatabase, address: StudioAdd
 }
 
 type Claim = { readonly runner: string; readonly attempt: number; readonly generation: number; readonly epoch: string | null };
-async function readClaim(tx: StateTransaction, rt: StudioReviewJobRuntime, address: StudioAddress, id: string, claim: Claim): Promise<{ readonly state: StudioReviewMediaState; readonly now: number; readonly held: boolean }> {
+async function readClaim(tx: Pick<StateTransaction, "get">, rt: StudioReviewJobRuntime, address: StudioAddress, id: string, claim: Claim): Promise<{ readonly state: StudioReviewMediaState; readonly now: number; readonly held: boolean }> {
   const [rawState, rawGeneration, fence] = await Promise.all([
     tx.get<unknown>(statePath(address, id)), tx.get<unknown>(claimPath(address, id)), readStudioWorkFence(tx, address),
   ]);
@@ -1358,7 +1358,7 @@ async function commitReviewOutputs(rt: StudioReviewJobRuntime, address: StudioAd
     const committed: PagedReviewCommit = { format: "studio-review-commit-v2", outputs: outputRef, files };
     await renewal;
     assertActive();
-    return await rt.db.transaction((tx) => withStudioConsentClearance(tx, address, new Date(clock(rt)).toISOString(), consent, async (clearance) => {
+    return await rt.db.transaction((rawTx) => withStudioConsentClearance(rawTx, address, new Date(clock(rt)).toISOString(), consent, async (clearance, tx) => {
       const { held: stillHeld } = await readClaim(tx, rt, address, record.id, claim);
       const raw = await tx.get<unknown>(claimPath(address, record.id));
       const current = checkedClaim(raw);
@@ -1367,7 +1367,7 @@ async function commitReviewOutputs(rt: StudioReviewJobRuntime, address: StudioAd
       await verifyPublishedJsonValue(tx, scope, files);
       await verifyPublishedJsonValue(tx, scope, outputRef);
       if (outputs.items) await verifyPublishedJsonValue(tx, scope, outputs.items);
-      writeStudioDecision(tx, address, clearance, () => tx.set(claimPath(address, record.id), { ...(raw as Record<string, unknown>), committed }));
+      writeStudioDecision(tx, address, clearance, (writer) => writer.set(claimPath(address, record.id), { ...(raw as Record<string, unknown>), committed }));
       return committed;
     }));
   } finally {
@@ -1428,7 +1428,7 @@ async function finishCommittedReview(rt: StudioReviewJobRuntime, address: Studio
       }
       continue;
     }
-    const stillHeld = await rt.db.transaction((tx) => withStudioConsentClearance(tx, address, new Date(clock(rt)).toISOString(), consent, async (clearance) => {
+    const stillHeld = await rt.db.transaction((rawTx) => withStudioConsentClearance(rawTx, address, new Date(clock(rt)).toISOString(), consent, async (clearance, tx) => {
       const [rawClaim, rawProof, rawState, currentFence] = await Promise.all([
         tx.get<unknown>(claimPath(address, record.id)), tx.get<unknown>(path),
         tx.get<unknown>(statePath(address, record.id)), readStudioWorkFence(tx, address),
@@ -1446,8 +1446,8 @@ async function finishCommittedReview(rt: StudioReviewJobRuntime, address: Studio
       const digests = { ...existing?.digests, [file.digest]: made };
       const next = paged ? { format: "studio-review-promotion-v2", recordId: record.id, generation, files: committed.files.digest, chunk, digests }
         : { format: "studio-review-promotion-v1", recordId: record.id, generation, digests };
-      writeStudioDecision(tx, address, clearance, () => {
-        if (existing === null) tx.create(path, next); else tx.set(path, next);
+      writeStudioDecision(tx, address, clearance, (writer) => {
+        if (existing === null) writer.create(path, next); else writer.set(path, next);
       });
       return true;
     }));
@@ -1464,7 +1464,7 @@ async function finishCommittedReview(rt: StudioReviewJobRuntime, address: Studio
     // Staged files already have a generation-bound, metadata-checked promotion proof.
     if (!promoted.has(file.digest) && !(await staging.stored(file))) return null;
   }
-  return rt.db.transaction<StudioReviewMediaState | "lost" | null>((tx) => withStudioConsentClearance(tx, address, new Date(clock(rt)).toISOString(), consent, async (clearance) => {
+  return rt.db.transaction<StudioReviewMediaState | "lost" | null>((rawTx) => withStudioConsentClearance(rawTx, address, new Date(clock(rt)).toISOString(), consent, async (clearance, tx) => {
     const [rawRecord, rawClaim, rawState, work, fence, ...rawProofs] = await Promise.all([
       tx.get<unknown>(recordPath(address, record.id)), tx.get<unknown>(claimPath(address, record.id)),
       tx.get<unknown>(statePath(address, record.id)), readStudioReviewWorkIndex(tx, address), readStudioWorkFence(tx, address),
@@ -1487,15 +1487,17 @@ async function finishCommittedReview(rt: StudioReviewJobRuntime, address: Studio
     if (currentState.state !== "running") return null;
     if (currentState.runner !== holder.runner || currentState.attempt !== holder.attempt || holder.attempt < 1 || generation < 1) return "lost";
     const now = clock(rt);
-    const journal = await prepareStudioActJournal(tx, address, now, holder.epoch);
+    const staged = bufferedTransaction(tx);
+    const journal = await prepareStudioActJournal(staged.tx, address, now, holder.epoch);
     journal.append({ kind: "media_ready", stageId: record.stageId, version: record.version });
     const nextWork = syncStudioReviewWork(work, record.id, false);
     const next: StudioReviewMediaState = { ...currentState, state: "finished", leaseUntil: null, updatedAt: new Date(now).toISOString(), outputs: loaded.outputs, failure: null };
     assertStateMutationBudget([next, ...(nextWork === null ? [] : [{ format: STUDIO_REVIEW_WORK_FORMAT, ids: nextWork }]), ...journal.mutationDocuments()]);
-    writeStudioDecision(tx, address, clearance, () => {
-      tx.set(statePath(address, record.id), next);
-      if (nextWork !== null) writeStudioReviewWorkIndex(tx, address, nextWork);
+    writeStudioDecision(tx, address, clearance, (writer) => {
+      writer.set(statePath(address, record.id), next);
+      if (nextWork !== null) writeStudioReviewWorkIndex(writer, address, nextWork);
       journal.write();
+      staged.flush(writer);
     });
     return next;
   }));

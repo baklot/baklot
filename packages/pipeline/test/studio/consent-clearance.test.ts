@@ -72,24 +72,32 @@ test("a wire grant is spent once, bound to its operation, and dies with a transa
   expect(() => consumeStudioConsentWireGrant(orphan)).toThrow("recording consent wire clearance unavailable");
 });
 
-test("a decision write runs only inside its own transaction, with a clearance that is spent once", async () => {
+test("a decision writer is transaction-bound, spent once, and expires with its write callback", async () => {
   const db = new MemoryStateDatabase();
   const picture = await pictureFence();
-  const writes: string[] = [];
-  await db.transaction((tx) => withStudioConsentClearance(tx, address, at, picture, async (clearance) => {
-    writeStudioDecision(tx, address, clearance, () => { writes.push("first"); });
-    expect(() => writeStudioDecision(tx, address, clearance, () => { writes.push("second"); })).toThrow("recording consent clearance unavailable");
+  let saved: StateTransaction | undefined;
+  await db.transaction((raw) => withStudioConsentClearance(raw, address, at, picture, async (clearance, tx) => {
+    writeStudioDecision(tx, address, clearance, (writer) => {
+      saved = writer;
+      writer.set("first", { value: true });
+    });
+    expect(() => saved!.set("late", {})).toThrow("recording consent clearance unavailable");
+    expect(() => writeStudioDecision(tx, address, clearance, () => { })).toThrow("recording consent clearance unavailable");
   }));
-  expect(writes).toEqual(["first"]);
+  expect(await db.get("first")).toEqual({ value: true });
+  expect(await db.get("late")).toBeNull();
+  expect(() => saved!.set("after", {})).toThrow("recording consent clearance unavailable");
 });
 
 test("a decision clearance cannot write through another transaction", async () => {
   const db = new MemoryStateDatabase();
+  const otherDb = new MemoryStateDatabase();
   const picture = await pictureFence();
-  const other = { async get<T>(_path: string): Promise<T | null> { return null; } } as unknown as StateTransaction;
   let wrote = false;
-  await db.transaction((tx) => withStudioConsentClearance(tx, address, at, picture, async (clearance) => {
-    expect(() => writeStudioDecision(other, address, clearance, () => { wrote = true; })).toThrow("recording consent clearance unavailable");
+  await db.transaction((raw) => withStudioConsentClearance(raw, address, at, picture, async (clearance) => {
+    await otherDb.transaction((otherRaw) => withStudioConsentClearance(otherRaw, address, at, picture, async (_otherClearance, other) => {
+      expect(() => writeStudioDecision(other, address, clearance, () => { wrote = true; })).toThrow("recording consent clearance unavailable");
+    }));
   }));
   expect(wrote).toBe(false);
 });

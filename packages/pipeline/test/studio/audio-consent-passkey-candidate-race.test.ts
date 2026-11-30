@@ -12,6 +12,7 @@ import { readStudioAgentCandidate } from "../../src/hosted/studio/agent-candidat
 import { agentCandidateHeadPath, agentCandidatePath, agentWorkPath } from "../../src/hosted/studio/agent-records.ts";
 import { readStudioArtifact, writeStudioArtifact, type StudioArtifactRead } from "../../src/hosted/studio/artifact-store.ts";
 import { addStudioRecording } from "../../src/hosted/studio/audio/recordings.ts";
+import { studioConsentCovered } from "../../src/hosted/studio/audio/consent-fence.ts";
 import { readStudioCommission, studioCommissionPath } from "../../src/hosted/studio/commission-store.ts";
 import { studioCommissionPolicy } from "../../src/hosted/studio/commission.ts";
 import { INTENT_UNIT, studioDigest, studioHeadPath, studioPolicyPath, studioProductionScope, studioReviewConsumedPath, type StudioAssertionVerifier, type StudioRuntime } from "../../src/hosted/studio/contract.ts";
@@ -198,5 +199,22 @@ test("a recording-plan candidate passkey acceptance commits while consent stands
     expect((await readStudioAgentCandidate(w.db, w.address, w.candidate.candidateId))?.state).toBe("accepted");
     expect((await readStudioArtifact(w.db, { ...w.address, artifactId: "recording-plan" }))?.pointer.revision).toBe(w.base.pointer.revision + 1);
     expect(await w.db.get(studioReviewConsumedPath(w.address.accountId, w.address.productionId, w.prepared.challengeId))).not.toBeNull();
+  } finally { await w.close(); }
+}, 120_000);
+
+test("a recording-plan candidate remains held if its source recording is withdrawn after acceptance", async () => {
+  const w = await candidateWorld();
+  try {
+    await accept(w, w.rt, testPasskeyVerifier);
+    const accepted = await readStudioArtifact(w.db, { ...w.address, artifactId: "recording-plan" });
+    if (!accepted) throw new Error("accepted recording plan missing");
+    await w.withdraw("ana-ruiz");
+    expect(await studioConsentCovered(w.rt, w.address, {
+      refs: [{
+        artifactId: accepted.revision.artifactId,
+        revision: accepted.revision.revision,
+        digest: accepted.revision.digest,
+      }], digests: []
+    })).toBe(false);
   } finally { await w.close(); }
 }, 120_000);
