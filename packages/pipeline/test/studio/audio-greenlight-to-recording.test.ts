@@ -191,7 +191,7 @@ describe("sound intent through recording with a worker-rendered seeded rough", (
       const cut = studioAudioFirstCut([{ recordingId: "R01", order: 1, file, frames: 60 }], new Map(), 30);
       if (!cut) throw new Error("audio cut missing");
       for (const [artifactId, content] of [["timeline", cut.timeline], ["sound-edit", cut.soundEdit]] as const) {
-        await writeStudioArtifact(w.db, { lineage: { from: "human_input" },
+        await writeStudioArtifact(w.db, { lineage: { from: "sources", refs: [file] },
           ...w.address, artifactId, type: artifactId, baseRevision: null,
           content: content as unknown as Json, author: w.person, origin: "human_edit", summary: `Fixture ${artifactId}`
         }, { clock: AUDIO_CLOCK });
