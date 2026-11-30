@@ -217,10 +217,10 @@ async function choicesFrom(rt: StudioRuntime, reader: Reader, address: StudioAdd
   const left = modelOfChoice(a.id)!, right = modelOfChoice(b.id)!;
   return left.model.localeCompare(right.model) || left.provider.localeCompare(right.provider);
  });
-const closed = await studioTransformClosed(rt, reader, address, state, snapshot.shotId, snapshot.transform, now);
-return [...models,
-{ id: "still_frame", label: "Hold the approved still for the shot's length", line: "No cost.", enabled: closed.still_frame === null, why: closed.still_frame, link: null, maximumMicros: null },
-{ id: "stock", label: "Use the licensed footage the shot list names", line: "No cost.", enabled: closed.stock === null, why: closed.stock, link: null, maximumMicros: null },
+ const closed = await studioTransformClosed(rt, reader, address, state, snapshot.shotId, snapshot.transform, now);
+ return [...models,
+ { id: "still_frame", label: "Hold the approved still for the shot's length", line: "No cost.", enabled: closed.still_frame === null, why: closed.still_frame, link: null, maximumMicros: null },
+ { id: "stock", label: "Use the licensed footage the shot list names", line: "No cost.", enabled: closed.stock === null, why: closed.stock, link: null, maximumMicros: null },
  { id: "amend_contract", label: "Change the shot on Shot list", line: "No cost. The shot's still and takes are made again after the change.", enabled: true, why: null, link: { href: `/studio/${encodeURIComponent(address.productionId)}/shot-plan`, label: "Shot list" }, maximumMicros: null },
  { id: "stop_shot", label: "Stop this shot", line: "Nothing more is made for this shot until the shot list changes.", enabled: true, why: null, link: null, maximumMicros: null },
  ];
@@ -437,39 +437,39 @@ export async function applyStudioEscalationOutcome(input: StudioRuntime, address
  if (model !== undefined && options.assertApprovedChoice === undefined) throw new StudioEscalationRefused("choice_unavailable", "The approved model ceiling is unavailable.");
  const at = new Date((rt.clock ?? Date.now)()).toISOString();
  const markerPath = studioEscalationAppliedPath(address, decisionId);
-if (model === undefined && outcome.kind === "execute_substitution") {
- const kind = outcome.substitution;
- if (options.transform === undefined || (kind !== "still_frame" && kind !== "stock") || snapshot.context !== "take") throw new StudioEscalationRefused("choice_unavailable", "This transform is unavailable.");
- // The render and the probe are claimed before they run, so one decision renders once however many calls arrive.
- const claim = await claimEscalationTransform(rt, address, decisionId);
- if (claim === "applied") return;
- if (claim === "held") throw new StudioEscalationInFlight(decisionId);
- try {
-  const made = await options.transform(rt, address, { shotId, kind, decisionId, afterAttempt: snapshot.afterAttempt, expectedEpoch });
-  const madeAt = new Date((rt.clock ?? Date.now)()).toISOString();
-  const prepared = await prepareStudioArtifactWrite(rt.db, { ...address, artifactId: made.artifactId, type: "take", baseRevision: null, content: null, digest: made.digest, inputDigest: made.inputDigest, inputs: made.inputs, author: { kind: "system", component: made.component }, origin: "transform", summary: made.summary });
-  const candidate = { schemaVersion: 1, format: "studio-escalation-applied-v1", decisionId, shotId, outcome, context: snapshot.context, afterAttempt: snapshot.afterAttempt, appliedAt: madeAt };
-  const checked = validateStudioEscalationApplied(candidate);
-  if (!checked.valid) throw new StateConflict("invalid escalation application");
-  await rt.db.transaction(async (tx) => {
-   if (await readStudioEscalationApplied(tx, address, decisionId) !== null) return;
-   // A call whose claim was taken over made its take beside another: only the holder of the claim publishes.
-   const held = await tx.get<TransformClaim>(studioEscalationClaimPath(address, decisionId));
-   if (held === null || held.token !== claim.token) throw new StudioEscalationInFlight(decisionId);
-   if (studioDigest(await signedDecision(tx, address, decisionId)) !== studioDigest(decision)) throw new StateConflict("the escalation decision moved");
-   await selection.guard(tx);
-   await made.guard(tx);
-   const revision = await prepareStudioArtifactRevision(tx, prepared, madeAt, expectedEpoch);
-   writePreparedStudioArtifactRevisions(tx, [revision], [{ path: markerPath, value: checked.value, create: true }]);
-   tx.delete(studioEscalationClaimPath(address, decisionId));
-  });
- } catch (error) {
-  await releaseEscalationTransformClaim(rt, address, decisionId, claim.token);
-  throw error;
+ if (model === undefined && outcome.kind === "execute_substitution") {
+  const kind = outcome.substitution;
+  if (options.transform === undefined || (kind !== "still_frame" && kind !== "stock") || snapshot.context !== "take") throw new StudioEscalationRefused("choice_unavailable", "This transform is unavailable.");
+  // The render and the probe are claimed before they run, so one decision renders once however many calls arrive.
+  const claim = await claimEscalationTransform(rt, address, decisionId);
+  if (claim === "applied") return;
+  if (claim === "held") throw new StudioEscalationInFlight(decisionId);
+  try {
+   const made = await options.transform(rt, address, { shotId, kind, decisionId, afterAttempt: snapshot.afterAttempt, expectedEpoch });
+   const madeAt = new Date((rt.clock ?? Date.now)()).toISOString();
+   const prepared = await prepareStudioArtifactWrite(rt.db, { ...address, artifactId: made.artifactId, type: "take", baseRevision: null, content: null, digest: made.digest, inputDigest: made.inputDigest, inputs: made.inputs, lineage: made.inputs.length > 0 ? { from: "sources", refs: made.inputs } : { from: "no_recording_content" }, author: { kind: "system", component: made.component }, origin: "transform", summary: made.summary });
+   const candidate = { schemaVersion: 1, format: "studio-escalation-applied-v1", decisionId, shotId, outcome, context: snapshot.context, afterAttempt: snapshot.afterAttempt, appliedAt: madeAt };
+   const checked = validateStudioEscalationApplied(candidate);
+   if (!checked.valid) throw new StateConflict("invalid escalation application");
+   await rt.db.transaction(async (tx) => {
+    if (await readStudioEscalationApplied(tx, address, decisionId) !== null) return;
+    // A call whose claim was taken over made its take beside another: only the holder of the claim publishes.
+    const held = await tx.get<TransformClaim>(studioEscalationClaimPath(address, decisionId));
+    if (held === null || held.token !== claim.token) throw new StudioEscalationInFlight(decisionId);
+    if (studioDigest(await signedDecision(tx, address, decisionId)) !== studioDigest(decision)) throw new StateConflict("the escalation decision moved");
+    await selection.guard(tx);
+    await made.guard(tx);
+    const revision = await prepareStudioArtifactRevision(tx, prepared, madeAt, expectedEpoch);
+    writePreparedStudioArtifactRevisions(tx, [revision], [{ path: markerPath, value: checked.value, create: true }]);
+    tx.delete(studioEscalationClaimPath(address, decisionId));
+   });
+  } catch (error) {
+   await releaseEscalationTransformClaim(rt, address, decisionId, claim.token);
+   throw error;
+  }
+  return;
  }
- return;
-}
-if (model === undefined) {
+ if (model === undefined) {
   const candidate = { schemaVersion: 1, format: "studio-escalation-applied-v1", decisionId, shotId, outcome, context: snapshot.context, afterAttempt: snapshot.afterAttempt, appliedAt: at };
   const checked = validateStudioEscalationApplied(candidate);
   if (!checked.valid) throw new StateConflict("invalid escalation application");
@@ -491,7 +491,7 @@ if (model === undefined) {
  }
  const operationClass = snapshot.context === "take" ? "shot-video" : "shot-still";
  const record: ShotRoutingRecord = { schemaVersion: 1, scope: { kind: "shot", shotId }, rules: { ...rules, [operationClass]: { permitted: [model], mode: "pinned", pin: model, fallback: false, estimates: false } } };
- const prepared = await prepareStudioArtifactWrite(rt.db, { ...address, artifactId, type: "routing", baseRevision: current?.pointer.revision ?? null, content: record as unknown as Json, author: decision.actor, origin: "human_edit", summary: "Pin the model chosen for this shot's escalation." });
+ const prepared = await prepareStudioArtifactWrite(rt.db, { ...address, artifactId, type: "routing", baseRevision: current?.pointer.revision ?? null, content: record as unknown as Json, author: decision.actor, origin: "human_edit", summary: "Pin the model chosen for this shot's escalation.", lineage: { from: "human_input" } });
  await rt.db.transaction(async (tx) => {
   if (await readStudioEscalationApplied(tx, address, decisionId) !== null) return;
   if (studioDigest(await signedDecision(tx, address, decisionId)) !== studioDigest(decision)) throw new StateConflict("the escalation decision moved");

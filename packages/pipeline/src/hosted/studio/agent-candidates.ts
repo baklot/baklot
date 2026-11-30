@@ -4,7 +4,7 @@ import {
   studioAgentCandidateHeadSchema, studioAgentCandidateSchema,
   type StudioAgentCandidate, type StudioAgentWorkRecord,
 } from "../../../../core/src/studio/agent-work.ts";
-import { artifactTypeSchema, digestSchema, type CreativeStation, type StudioMedium } from "../../../../core/src/studio/common.ts";
+import { artifactTypeSchema, digestSchema, type ArtifactRef, type CreativeStation, type StudioMedium } from "../../../../core/src/studio/common.ts";
 import { validateStageCall } from "../../../../core/src/studio/stage-call.ts";
 import { hostedOperationPath, type ProviderOperation } from "../operation-state.ts";
 import { StateConflict, type Json, type StateDatabase, type StateTransaction } from "../production-state.ts";
@@ -18,6 +18,7 @@ import { agentWorkChallenge, agentWorkFinishedOrigin, assertAgentWorkFenceInTran
 import { studioProductionRevise } from "./production-revise.ts";
 import { prepareStudioArtifactRevision, prepareStudioArtifactWrite, StudioArtifactConflict, writePreparedStudioArtifactRevisions, type StudioArtifactWrite } from "./artifact-store.ts";
 import { studioContentLineage } from "./audio/lineage.ts";
+import type { StudioArtifactLineage } from "./audio/lineage-classes.ts";
 import { studioAudioReviewSourceScope, type StudioAudioConsentScope } from "./audio/consent.ts";
 import { assertStudioConsentFence, prepareStudioDecisionConsent, STUDIO_RECORDING_HELD_LINE, STUDIO_RECORDING_WORK_HELD_DETAIL, type StudioDecisionSubject } from "./audio/consent-fence.ts";
 import { applyOperations, studioAfterChange, studioStaleOf } from "./change.ts";
@@ -415,8 +416,11 @@ export async function prepareStudioCandidateNoteTarget(rt: StudioRuntime, addres
 
 type CandidateActInput = { readonly person: StudioPerson; readonly candidateId: string; readonly viewDigest: string; readonly ports?: StudioAgentWorkPorts; readonly expectedEpoch?: string | null; readonly ceilingMicros?: number | null; readonly guard?: (reader: StudioReader) => Promise<void> };
 
+/** A candidate's document before its lineage, which is declared once the writer knows what the document was made from. */
+type CandidateWrite = Omit<StudioArtifactWrite, "lineage">;
+
 /** Bind a candidate's whole document set against one evaluated input snapshot. */
-export function bindCandidateInputDigests(bindingState: StudioBindingState, writes: readonly StudioArtifactWrite[]): StudioArtifactWrite[] {
+export function bindCandidateInputDigests(bindingState: StudioBindingState, writes: readonly CandidateWrite[]): CandidateWrite[] {
   const after = studioAfterChange(bindingState, writes.map((write) => ({
     artifactId: write.artifactId, type: write.type, revision: (write.baseRevision ?? 0) + 1,
     digest: studioDigest(write.content), content: write.content, inputDigest: null,
@@ -444,7 +448,7 @@ export async function studioCandidateLineage(rt: StudioRuntime, address: StudioA
   const replay = await candidateViewState(rt, address, candidateId, ports, undefined, true);
   const candidate = replay.candidate;
   const state = (await (await loadStageBindingSource(rt.db, address, rt.release)).productionView()).state;
-  const writes: StudioArtifactWrite[] = await Promise.all(candidate.documents.map(async (doc) => ({
+  const writes: CandidateWrite[] = await Promise.all(candidate.documents.map(async (doc) => ({
     ...address, artifactId: doc.artifactId, type: artifactTypeSchema.parse(doc.artifactId.split("/", 1)[0]),
     baseRevision: doc.base?.revision ?? null,
     content: await loadJsonValue(rt.db, studioProductionScope(address.accountId, address.productionId), doc.content),
@@ -478,6 +482,13 @@ async function assertRevisionNotesResolvedIn(reader: StudioReader, address: Stud
   assertRevisionNotesResolved(work, records);
 }
 
+/** What a candidate's document declares it was made from: the recordings and transcripts its agent was sent, the recordings and transcripts its content or inputs name, and its inputs. A document with none declares that it holds no recording content. */
+async function candidateLineage(rt: StudioRuntime, address: StudioAddress, state: CandidateViewState, write: CandidateWrite): Promise<StudioArtifactLineage> {
+  const recorded = (ref: ArtifactRef) => /^(recording|transcript)\//.test(ref.artifactId);
+  const refs: ArtifactRef[] = [...(write.inputs ?? []), ...state.sent.refs.filter(recorded), ...(await studioContentLineage(rt.db, address, write.type, write.content))];
+  return refs.length > 0 ? { from: "sources", refs } : { from: "no_recording_content" };
+}
+
 async function prepareCandidateAcceptance(rt: StudioRuntime, address: StudioAddress, input: CandidateActInput) {
   requirePerson(address, input.person);
   const state = await activeCandidateViewState(rt, address, input.candidateId, input.ports, input.expectedEpoch);
@@ -489,7 +500,7 @@ async function prepareCandidateAcceptance(rt: StudioRuntime, address: StudioAddr
   const source = await loadStageBindingSource(rt.db, address, rt.release);
   if (studioDigest(source.source) !== studioDigest(state.source)) throw new StudioStageCallRefused("view_changed", "the candidate's inputs moved");
   const bindingState = (await source.productionView()).state;
-  const writes: StudioArtifactWrite[] = [];
+  const writes: CandidateWrite[] = [];
   for (const doc of state.candidate.documents) {
     if (bindingState.layers?.sources.get(doc.artifactId)?.some((source) => source.layer.kind === "project")) {
       const line = "This candidate includes project-held content. Change it through a shared proposal instead.";
@@ -504,14 +515,15 @@ async function prepareCandidateAcceptance(rt: StudioRuntime, address: StudioAddr
     });
   }
   const boundWrites = bindCandidateInputDigests(bindingState, writes);
-  const layerWrites: StudioLayerWrite[] = boundWrites.map(({ accountId: _accountId, productionId, ...write }) => ({
+  const documentWrites: StudioArtifactWrite[] = await Promise.all(boundWrites.map(async (write) => ({ ...write, lineage: await candidateLineage(rt, address, state, write) })));
+  const layerWrites: StudioLayerWrite[] = documentWrites.map(({ accountId: _accountId, productionId, ...write }) => ({
     ...write, content: write.content!, layer: { kind: "production" as const, productionId },
   }));
   const [published, layerFence] = await Promise.all([
-    Promise.all(boundWrites.map((write) => prepareStudioArtifactWrite(fencedAgentResultDatabase(rt.db, address, state.workEpoch), write))),
+    Promise.all(documentWrites.map((write) => prepareStudioArtifactWrite(fencedAgentResultDatabase(rt.db, address, state.workEpoch), write))),
     prepareStudioLayerRefusals(rt.db, address.accountId, layerWrites),
   ]);
-  return { state, published, layerFence, documents: boundWrites.map((write) => ({ type: write.type, content: write.content!, ...(write.inputs ? { inputs: write.inputs } : {}) })) };
+  return { state, published, layerFence, documents: documentWrites.map((write) => ({ type: write.type, content: write.content!, ...(write.inputs ? { inputs: write.inputs } : {}) })) };
 }
 
 async function candidateDecisionConsent(rt: StudioRuntime, address: StudioAddress, prepared: { readonly state: CandidateViewState; readonly documents: NonNullable<StudioDecisionSubject["documents"]> }) {

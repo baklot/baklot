@@ -231,18 +231,21 @@ export async function writeStudioCaptions(db: StateDatabase, address: StudioAddr
   if (prior?.digest === digest && prior.inputDigest === input.digest) return { changed: false, waiting: false };
   const sound = view.state.artifacts.get("sound-edit");
   if (!sound) return { changed: false, waiting: true };
+  const sourceRefs = [...[decision, sound, script].map(({ artifactId, revision, digest }) => ({ artifactId, revision, digest })), ...transcripts];
   await writeStudioArtifact(db, {
     ...address, artifactId: "captions", type: "captions", baseRevision: prior?.revision ?? null,
     content: JSON.parse(canonicalStateJson(content)), digest, author: { kind: "system", component: "studio.captions" }, origin: "transform",
-    summary: "Timed captions to the locked narration", inputs: [...[decision, sound, script].map(({ artifactId, revision, digest }) => ({ artifactId, revision, digest })), ...transcripts], inputDigest: input.digest,
-  }, { ...options, expectedEpoch: fence.epoch, guard: async (tx) => {
-    await consent?.(tx);
-    for (const used of transcripts) {
-      const pointer = await tx.get<{ readonly revision: number; readonly digest: string }>(studioArtifactPointerPath(address.accountId, address.productionId, used.artifactId));
-      if (pointer?.revision !== used.revision || pointer.digest !== used.digest) throw new StateConflict("a transcript changed while captions were made");
+    summary: "Timed captions to the locked narration", inputs: sourceRefs, inputDigest: input.digest, lineage: { from: "sources", refs: sourceRefs },
+  }, {
+    ...options, expectedEpoch: fence.epoch, guard: async (tx) => {
+      await consent?.(tx);
+      for (const used of transcripts) {
+        const pointer = await tx.get<{ readonly revision: number; readonly digest: string }>(studioArtifactPointerPath(address.accountId, address.productionId, used.artifactId));
+        if (pointer?.revision !== used.revision || pointer.digest !== used.digest) throw new StateConflict("a transcript changed while captions were made");
+      }
+      const now = await readStageSourceFence(tx, address);
+      if (studioDigest(source) !== studioDigest(now)) throw new StateConflict("the locked edit or script changed while captions were made");
     }
-    const now = await readStageSourceFence(tx, address);
-    if (studioDigest(source) !== studioDigest(now)) throw new StateConflict("the locked edit or script changed while captions were made");
-  } });
+  });
   return { changed: true, waiting: false };
 }

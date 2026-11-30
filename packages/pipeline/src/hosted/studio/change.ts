@@ -38,6 +38,8 @@ import { deliverStudioJournalAct } from "./act-journal.ts";
 import { prepareStudioActJournal, type StudioJournalAct } from "./act-journal-store.ts";
 import { assertStudioWorkActive } from "./resume-hold.ts";
 import { assertStudioLayerRefusalsCurrent, prepareStudioLayerRefusals } from "./scope-store.ts";
+import type { StudioArtifactLineage } from "./audio/lineage-classes.ts";
+import { studioContentLineage } from "./audio/lineage.ts";
 import {
  INTENT_UNIT,
  studioArtifactRevisionPath,
@@ -1226,16 +1228,20 @@ export async function acceptStudioProposal(rt: StudioRuntime, address: StudioAdd
    return body(tx);
   }),
  };
+ const recorded = await studioContentLineage(rt.db, address, current.type, content);
+ const declared: StudioArtifactLineage = recorded.length > 0 ? { from: "sources", refs: recorded } : { from: "no_recording_content" };
  const write = {
   accountId: address.accountId, productionId: address.productionId, artifactId: target.artifactId,
   type: current.type, baseRevision: target.baseRevision, content, author: input.person,
   origin: "change_request" as const, proposalId: input.proposalId,
   summary: `Change accepted: ${record.proposal.expectedEffects[0] ?? input.proposalId}`,
+  lineage: declared,
  };
  const prepared = await prepareStudioArtifactWrite(fencedDb, write);
  const layerFences = await prepareStudioLayerRefusals(fencedDb, address.accountId, [{
   layer: { kind: "production", productionId: address.productionId }, artifactId: write.artifactId, type: write.type,
   baseRevision: write.baseRevision, content, author: write.author, origin: write.origin, summary: write.summary,
+  lineage: declared,
  }]);
  try {
   const result = await rt.db.transaction(async (tx) => {

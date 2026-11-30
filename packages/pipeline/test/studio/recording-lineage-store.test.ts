@@ -27,10 +27,11 @@ test("every revision the store writes lists the takes its content names, and the
     const { recording, cut } = await cutOf(w);
     const write = (artifactId: "timeline" | "sound-edit", content: unknown) => writeStudioArtifact(w.db, {
       ...w.address, artifactId, type: artifactId, baseRevision: null, content: content as Json, author: w.person, origin: "human_edit", summary: "The audio cut",
+      lineage: { from: "sources", refs: [recording] },
     }, { clock: AUDIO_CLOCK });
     await write("timeline", cut.timeline);
     await write("sound-edit", cut.soundEdit);
-    // Neither writer named a take: the store did, from the sound edit's placements and from the timeline's passage.
+    // Each writer declares the take it was cut from. The store adds that take as an input, and refuses a declaration that omits a take the content names.
     for (const id of ["timeline", "sound-edit"] as const) {
       const revision = await readStudioArtifact(w.db, { ...w.address, artifactId: id });
       expect(revision?.revision.inputs, id).toContainEqual(recording);

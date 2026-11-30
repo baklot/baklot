@@ -61,7 +61,7 @@ function prepared(type: ArtifactType, shape: Shape): StudioPreparedArtifactRevis
   };
 }
 
-/** The store's path: the refs the content names are the visible refs, then the lowest writer seals the revision. */
+/** The scope store's path: the refs its content names are the visible refs, and the lowest writer seals the revision with them. */
 function seal(type: ArtifactType, shape: Shape): Promise<StudioPreparedArtifactRevision> {
   return sealStudioArtifactRevision(EMPTY_TX, prepared(type, shape), studioRecordingRefsIn(shape.content), null);
 }
