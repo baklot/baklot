@@ -754,9 +754,11 @@ async function projectOnce(rt: StudioRuntime, address: StudioAddress, person: St
     const readinessBinding = binding.artifacts.length === 0 && binding.evidence.length > 0
       ? await stageBindingFrom(db, address, source, definition, relocationScope, false) : binding;
     let baseStatus = studioStageStatusOf(definition, notApplicable, engine, current, readinessBinding, version, production, person, options.reads.agentGrants, options.timeZone, [], [], scope.medium);
-    if (module.status !== undefined && notApplicable === null && !["failed", "held", "stale", "running", "waiting_provider", "waiting_agent", "cancelled"].includes(engine?.status ?? "")) {
+    if (module.status !== undefined && notApplicable === null && (definition.id === "release" || !["failed", "held", "stale", "running", "waiting_provider", "waiting_agent", "cancelled"].includes(engine?.status ?? ""))) {
       const moduleStatus = await module.status({ db, address, definition, production, timeZone: options.timeZone, now: (rt.clock ?? Date.now)() });
-      baseStatus = studioStageStatusOf(definition, notApplicable, engine, current, readinessBinding, version, production, person, options.reads.agentGrants, options.timeZone, [], [], scope.medium, moduleStatus);
+      const released = definition.id === "release" && moduleStatus !== null;
+      const accepted = released && moduleStatus?.stamp === "passed" && current !== null && ("call" in current ? current.call === "accept" : current.outcome === "accepted");
+      baseStatus = studioStageStatusOf(definition, notApplicable, released ? null : engine, current, readinessBinding, version, production, person, options.reads.agentGrants, options.timeZone, [], [], scope.medium, accepted ? null : moduleStatus);
     }
     const status = studioSoundScreeningStatus(baseStatus, scope.medium, definition.id, version);
     let deliveryWork: StageProjection["deliveryWork"] = null;

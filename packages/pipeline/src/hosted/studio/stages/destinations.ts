@@ -4,8 +4,8 @@ import { validateCurrentDeliveryManifest } from "../../../../../core/src/studio/
 import { validateMasterSpec } from "../../../../../core/src/studio/documents/master-spec.ts";
 import { StateValueIntegrityError } from "../../state-values.ts";
 import { readStudioArtifact } from "../artifact-store.ts";
-import { readStudioRelease } from "../delivery/release.ts";
-import { studioDayMonth, studioNothingMade } from "../stage-view.ts";
+import { readStudioReleaseState } from "../delivery/release.ts";
+import { principalName, studioDayMonth, studioNothingMade } from "../stage-view.ts";
 import type { StudioStageModule } from "./generic.ts";
 
 export const stage: StudioStageModule = {
@@ -33,7 +33,8 @@ export const stage: StudioStageModule = {
   return { kind: "document", madeBy: ctx.madeBy, blocks: [{ type: "list", items }, { type: "read", text: "The studio does not publish to these places. Once the film is released, get a link to each file below and upload it there yourself." }] };
  },
  async details(ctx) {
-  const release = await readStudioRelease(ctx.rt.db, ctx.address, ctx.reads.release);
+  const state = await readStudioReleaseState(ctx.rt.db, ctx.address);
+  const release = state.state === "current" ? state.read : null;
   const record = release ? await readStudioArtifact(ctx.rt.db, { ...ctx.address, artifactId: "delivery-manifest", revision: release.manifest.revision }) : null;
   const manifest = validateCurrentDeliveryManifest(record?.content);
   const entries = !release || !manifest.valid ? [] : await Promise.all(Object.entries(manifest.value.outputs).map(async ([id, output]) => {
@@ -46,6 +47,9 @@ export const stage: StudioStageModule = {
   }));
   const files = entries.flat();
   if (release && manifest.valid) files.push({ key: manifest.value.handoff.name, label: "The handoff", format: "OpenTimelineIO with its media (.otioz)", size: `${manifest.value.handoff.byteCount.toLocaleString("en-US")} bytes`, digest: manifest.value.handoff.digest, linkable: false });
-  return { tools: [], files: [], delivery: { release: { current: release !== null, line: release === null ? "Nothing is released yet. Links can be made once Release is accepted." : `Released by ${release.by.accountId === ctx.person.accountId ? "you" : release.by.accountId ?? "someone"}, ${studioDayMonth(release.at, ctx.timeZone)}.` }, files, links: [], owner: ctx.person.accountId === ctx.address.accountId, timeline: null, again: null, exportable: false, note: null } };
+  const line = state.state === "none" ? "Nothing is released yet. Links can be made once Release is accepted."
+   : state.state === "voided" ? "The last release no longer holds: what it released has changed. Release it again to make new links."
+   : `Released by ${await principalName(ctx.rt.db, ctx.person, state.read.by, ctx.reads.agentGrants)}, ${studioDayMonth(state.read.at, ctx.timeZone)}.`;
+  return { tools: [], files: [], delivery: { release: { current: release !== null, line }, files, links: [], owner: ctx.person.accountId === ctx.address.accountId, timeline: null, again: null, exportable: false, note: null } };
  },
 };

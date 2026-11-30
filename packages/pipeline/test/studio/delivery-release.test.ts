@@ -30,7 +30,8 @@ import { buildStudioBindingState } from "../../src/hosted/studio/binding-state.t
 import { DELIVER_UNIT, studioDigest, studioReviewConsumedPath, studioReviewChallengePath } from "../../src/hosted/studio/contract.ts";
 import { studioDecisionBinding, studioGateBinding } from "../../src/hosted/studio/graph.ts";
 import { HUMAN_CURRENCY_KEYS } from "../../src/hosted/studio/human-currency.ts";
-import { releaseDecision, studioReleaseReadiness } from "../../src/hosted/studio/delivery/release.ts";
+import { readStudioReleaseAdmission, releaseDecision, studioReleaseReadiness } from "../../src/hosted/studio/delivery/release.ts";
+import { readStudioProductionRead } from "../../src/hosted/studio/production-read.ts";
 import { ensureStudioTitle } from "../../src/hosted/studio/commission.ts";
 import { studioRuntime } from "./fixtures/l-prod-world.ts";
 import { ADDRESS, seedWorld } from "./fixtures/produce-flow.ts";
@@ -46,6 +47,9 @@ import { studioAccessOf } from "../../src/hosted/studio/access.ts";
 import { readScopedStudioStageView } from "../../src/hosted/studio/scope.ts";
 import { readStudioArtifact, writeStudioArtifact } from "../../src/hosted/studio/artifact-store.ts";
 import { hostedArtifactPath, hostedArtifactProductionGrantPath } from "../../src/hosted/artifact-grants.ts";
+import { hostedProductionPath } from "../../src/hosted/production-state.ts";
+import { studioReviewDecisionPath, studioReviewVersionStatePath } from "../../src/hosted/studio/contract.ts";
+import { studioCheckRunHeadPath } from "../../src/hosted/studio/control-sets.ts";
 import { hostedActionId } from "../../src/hosted/controller.ts";
 import { STUDIO_STAGE_NOTE_HEAD_FORMAT } from "../../src/hosted/studio/kind.ts";
 import type { StageCall } from "../../../core/src/studio/stage-call.ts";
@@ -106,22 +110,32 @@ test("release refuses a missing placement", async () => {
    const projects = await import(base + "projects.ts");
    const rights = await import(base + "production-rights.ts");
    const registry = await import(base + "stage-registry.ts");
+   const controller = await import(base + "controller.ts");
+   const packageStanding = await import(base + "delivery/package-standing.ts");
    await import(base + "stages/index.ts");
    const ids = Object.keys(registry.loadStudioStageRegistry().byId);
    mock.module(base + "stage-view.ts", () => ({ ...frame, readStudioProductionFrame: async () => ({
     phases: [{ stages: ids.map((id) => ({ id, stamp: "passed" })) }]
    }) }));
    mock.module(base + "production-rights.ts", () => ({ ...rights, readStudioRightsHold: async () => null }));
-   let placed = true;
+   let placed = true, passing = true;
    mock.module(base + "projects.ts", () => ({ ...projects, readStudioPlacement: async () => placed ? {} : null }));
+   mock.module(base + "controller.ts", () => ({ ...controller, readStudioProductionView: async () => ({}) }));
+   mock.module(base + "delivery/package-standing.ts", () => ({ ...packageStanding, studioPackageCheckWithStanding: () => passing }));
    const { studioReleaseReadiness } = await import(base + "delivery/release.ts");
-   const read = () => studioReleaseReadiness({ db: {} }, {}, {}, { release: {}, agentGrants: [] });
+   const read = () => studioReleaseReadiness({ db: { get: async () => null } }, { accountId: "test", productionId: "test" }, {}, { release: {}, agentGrants: [] });
    const baseline = await read();
    if (!baseline.ready) throw new Error("ready baseline: " + JSON.stringify(baseline));
    placed = false;
    const result = await read();
    if (result.ready || !result.why?.includes("being moved into its project")) {
     throw new Error("missing placement accepted: " + JSON.stringify(result));
+   }
+   placed = true;
+   passing = false;
+   const unchecked = await read();
+   if (unchecked.ready || unchecked.why !== "Release waits for the package check.") {
+    throw new Error("missing package check accepted: " + JSON.stringify(unchecked));
    }
   `;
   const child = Bun.spawn([process.execPath, "-e", script], { stdout: "pipe", stderr: "pipe" });
@@ -224,9 +238,39 @@ describe("release authority against a ready production", () => {
   if (local) { await local.close(); await local.deps.media?.store.dispose?.(); }
  });
 
+ test("an owed shot escalation makes the package ineligible for release", async () => {
+  const { db, rt } = fresh();
+  const head = await readStudioHead(db, ADDRESS);
+  if (head === null) throw new Error("fixture has no run");
+  const run = await loadStudioRun(db, ADDRESS, head);
+  const attempt = run.attempts?.find((item) => item.unitId === "shot/SH01" && item.kind === "take" && item.outcome === "result");
+  const technical = run.evidence.find((item) => item.unitId === "shot/SH01" && item.gate === "technical" && item.authority === "instrument");
+  if (!attempt || !technical) throw new Error("fixture has no take attempt or technical evidence");
+  const evidence = run.evidence.map((item) => item === technical ? { ...item, result: "fail" as const } : item);
+  const actionPath = hostedActionPath(ACCOUNT, hostedActionId(ADDRESS.productionId, `gate/${technical.unitId}/${technical.gate}/${technical.authority}`, studioDigest(technical.binding)));
+  const action = await db.get<Action>(actionPath);
+  if (!action || !action.result || typeof action.result !== "object" || Array.isArray(action.result)) throw new Error("fixture has no technical action");
+  const attempts = [...(run.attempts ?? []), { ...attempt, n: attempt.n + 1, outcome: "failed" as const, artifactId: null, operationId: null }];
+  const runRef = await publishJsonValue(db, studioProductionScope(ACCOUNT, ADDRESS.productionId), "studio-run", { ...run, attempts, evidence } as unknown as Json);
+  await db.transaction(async (tx) => {
+   tx.set(studioHeadPath(ACCOUNT, ADDRESS.productionId), { ...head, runRef });
+   tx.set(actionPath, { ...action, result: { ...action.result as Record<string, Json>, result: "fail" } });
+  });
+  const production = await readStudioProductionRead(rt, ADDRESS, options().reads);
+  expect(production.shots.find((item) => item.shot.id === "SH01")?.attempts?.escalation.required).toBe(true);
+  expect(production.view.evaluation?.qualified.get("locked")?.get("cut")).toMatchObject({ unavailable: expect.any(String) });
+  const readiness = await studioReleaseReadiness(rt, ADDRESS, owner, options().reads);
+  expect(readiness.ready).toBe(false);
+  expect(readiness.why).not.toBeNull();
+ }, 240_000);
+
  test("approve records one decision and one freeze; another prepare is refused", async () => {
   const { db, rt } = fresh();
   const prepared = await prepare(rt);
+  const admission = await readStudioReleaseAdmission(rt, ADDRESS, owner, options().reads);
+  expect(admission.readiness.ready).toBe(true);
+  expect(admission.fence.unpinned).toBe(false);
+  expect(admission.fence.mediaReads).toEqual([]);
   const review = (await loadStudioReviewState(db, ADDRESS)).versions.find((item) => item.version.stage === "package");
   if (!review) throw new Error("package review was not opened");
   const manifest = review.version.workingDocumentsShown.find((item) => item.artifactId === "delivery-manifest");
@@ -241,7 +285,7 @@ describe("release authority against a ready production", () => {
   expect((await decisions(db)).map((d) => d.decision)).toEqual(["approve"]);
   const freeze = await db.get<{ decisionId: string }>(studioSharedFreezePath(ADDRESS));
   expect(freeze?.decisionId).toBe(result.decisionIds[0]);
-  expect(await readStudioRelease(db, ADDRESS, release)).not.toBeNull();
+  expect(await readStudioRelease(db, ADDRESS)).not.toBeNull();
   expect((await view(rt)).status.word).toBe("Accepted");
   await expect(prepare(rt)).rejects.toMatchObject({ code: "not_ready", message: "This version is already released." });
  }, 240_000);
@@ -261,17 +305,19 @@ describe("release authority against a ready production", () => {
   expect(result.decisionIds).toHaveLength(1);
   expect((await decisions(db)).map((item) => item.actor)).toEqual([approver]);
   expect(await db.get(studioSharedFreezePath(ADDRESS))).toMatchObject({ decisionId: result.decisionIds[0] });
+  const destination = await studioStageView(rt, ADDRESS, owner, "destinations", options());
+  expect(destination.delivery?.release.line).toContain(`Released by ${email}, `);
  }, 240_000);
 
  test("master format change immediately voids release and shared freeze", async () => {
   const { db, rt } = fresh();
   await record(rt, await prepare(rt));
-  expect(await readStudioRelease(db, ADDRESS, release)).not.toBeNull();
+  expect(await readStudioRelease(db, ADDRESS)).not.toBeNull();
   expect(await readCurrentStudioSharedFreeze(db, ADDRESS)).not.toBeNull();
   await reviseDeliveryMasterSpec({ ...world, db, release }, "16x9", (content) => ({
    ...(content as Record<string, Json>), captionFormat: "none",
   }));
-  expect(await readStudioRelease(db, ADDRESS, release)).toBeNull();
+  expect(await readStudioRelease(db, ADDRESS)).toBeNull();
   expect(await readCurrentStudioSharedFreeze(db, ADDRESS)).toBeNull();
   expect((await view(rt)).status.word).toBe("Out of date");
   const destinations = await studioStageView(rt, ADDRESS, owner, "destinations", options());
@@ -282,7 +328,7 @@ describe("release authority against a ready production", () => {
   test(`${input} change voids the release and shared freeze`, async () => {
    const { db, rt } = fresh();
    await record(rt, await prepare(rt));
-   expect(await readStudioRelease(db, ADDRESS, release)).not.toBeNull();
+   expect(await readStudioRelease(db, ADDRESS)).not.toBeNull();
    expect(await readCurrentStudioSharedFreeze(db, ADDRESS)).not.toBeNull();
    const current = await readStudioArtifact(db, { ...ADDRESS, artifactId: input });
    if (!current) throw new Error(`${input} missing`);
@@ -312,7 +358,7 @@ describe("release authority against a ready production", () => {
    }
    await writeStudioArtifact(db, { ...ADDRESS, artifactId: input, type: input, baseRevision: current.revision.revision, content,
     ...(digest === undefined ? {} : { digest }), author: owner, origin: "human_edit", summary: `Revise ${input}` });
-   expect(await readStudioRelease(db, ADDRESS, release)).toBeNull();
+   expect(await readStudioRelease(db, ADDRESS)).toBeNull();
    expect(await readCurrentStudioSharedFreeze(db, ADDRESS)).toBeNull();
   }, 240_000);
  }
@@ -351,12 +397,119 @@ describe("release authority against a ready production", () => {
   expect(await db.get(studioSharedFreezePath(ADDRESS))).toBeNull();
  }, 240_000);
 
- test("a failed package inspection voids a previously released package", async () => {
+ test("every reader agrees on the release across check, pin and input changes", async () => {
+  const before = await studioStageView(fresh().rt, ADDRESS, owner, "destinations", options());
+  expect(before.delivery?.release).toEqual({ current: false, line: "Nothing is released yet. Links can be made once Release is accepted." });
+  expect(before.delivery?.files).toEqual([]);
+  const releaseStages: { scenario: string; word: string }[] = [];
+  for (const scenario of ["fresh", "failing check", "changed pin", "master specification", "send back"] as const) {
+   const { db, rt } = fresh();
+   await record(rt, await prepare(rt));
+   let candidateRelease = release;
+   if (scenario === "failing check") await failPackageInspection(db);
+   if (scenario === "changed pin") {
+    const inspection = release.instruments["package-inspection"]!;
+    candidateRelease = { ...release, instruments: { ...release.instruments, "package-inspection": { ...inspection, implementationDigest: studioDigest("new package inspection") } } };
+   }
+   if (scenario === "master specification") await reviseDeliveryMasterSpec({ ...world, db, release }, "16x9", (content) => ({ ...(content as Record<string, Json>), captionFormat: "none" }));
+   if (scenario === "send back") {
+    const approval = (await decisions(db)).find((item) => item.decision === "approve");
+    if (!approval) throw new Error("missing approval");
+    const rejected = { ...approval, id: "release_send_back", decision: "reject" as const, reason: "Change the handoff.", committedSequence: approval.committedSequence + 1 };
+    await db.transaction(async (tx) => {
+     const path = studioReviewVersionStatePath(ACCOUNT, ADDRESS.productionId, approval.version);
+     const version = await tx.get<{ decisionIds: string[] }>(path);
+     if (!version) throw new Error("missing version state");
+     tx.set(studioReviewDecisionPath(ACCOUNT, ADDRESS.productionId, rejected.id), rejected);
+     tx.set(path, { ...version, decisionIds: [...version.decisionIds, rejected.id] });
+    });
+   }
+   const current = scenario === "fresh" || scenario === "failing check" || scenario === "changed pin";
+   const candidateRt = { ...rt, release: candidateRelease };
+   const candidateOptions = { ...options(), reads: { release: candidateRelease, agentGrants: [] } };
+   expect({ scenario, release: (await readStudioRelease(db, ADDRESS)) !== null }).toEqual({ scenario, release: current });
+   expect({ scenario, freeze: (await readCurrentStudioSharedFreeze(db, ADDRESS)) !== null }).toEqual({ scenario, freeze: current });
+   expect({ scenario, layers: (await loadStudioLayers(db, ADDRESS)).freeze !== null }).toEqual({ scenario, layers: current });
+   releaseStages.push({ scenario, word: (await studioStageView(candidateRt, ADDRESS, owner, "release", candidateOptions)).status.word });
+   const destination = await studioStageView(candidateRt, ADDRESS, owner, "destinations", candidateOptions);
+   expect({ scenario, current: destination.delivery?.release.current }).toEqual({ scenario, current });
+   expect(destination.delivery?.release.line).toContain(current ? "Released by " : "The last release no longer holds:");
+   expect({ scenario, hasFiles: (destination.delivery?.files.length ?? 0) > 0 }).toEqual({ scenario, hasFiles: current });
+   const cast = await readStudioArtifact(db, { ...ADDRESS, artifactId: "cast" });
+   if (!cast || !cast.content || typeof cast.content !== "object" || Array.isArray(cast.content)) throw new Error("fixture has no cast");
+   const castContent = structuredClone(cast.content) as Record<string, Json>;
+   const members = castContent.members as Record<string, Json>[];
+   members[0]!.name = `${members[0]!.name} revised`;
+   const write = () => writeStudioLayerArtifacts(db, ACCOUNT, [{ layer, artifactId: "cast", type: "cast", baseRevision: cast.pointer.revision,
+    content: castContent, author: owner, origin: "human_edit", summary: "Production cast" }]);
+   if (current) await expect(write()).rejects.toMatchObject({ failures: expect.arrayContaining([{ field: "artifact", reason: "A released production keeps its existing documents." }]) });
+   else expect(await write()).toHaveLength(1);
+  }
+  expect(releaseStages).toEqual([
+   { scenario: "fresh", word: "Accepted" },
+   { scenario: "failing check", word: "Accepted" },
+   { scenario: "changed pin", word: "Accepted" },
+   { scenario: "master specification", word: "Out of date" },
+   { scenario: "send back", word: "Out of date" },
+  ]);
+ }, 240_000);
+
+ test("a control rerun during verification refuses the release", async () => {
   const { db, rt } = fresh();
-  await record(rt, await prepare(rt));
-  expect(await readStudioRelease(db, ADDRESS, release)).not.toBeNull();
-  await failPackageInspection(db);
-  expect(await readStudioRelease(db, ADDRESS, release)).toBeNull();
+  const prepared = await prepare(rt);
+  const inspection = release.instruments["package-inspection"]!;
+  const armed = inspection.armed?.document;
+  const manifest = inspection.controls.document;
+  if (!armed || !manifest) throw new Error("fixture has no armed package inspection");
+  const path = studioCheckRunHeadPath("package-inspection", "document", manifest, armed.judge);
+  let moved = false;
+  const verifier = { async verify(input: Parameters<typeof testPasskeyVerifier.verify>[0]) {
+   const verified = await testPasskeyVerifier.verify(input);
+   await db.transaction(async (tx) => {
+    const head = await tx.get<Record<string, unknown>>(path);
+    if (!head) throw new Error("missing inspection run head");
+    tx.set(path, { ...head, runId: "new-control-run" });
+   });
+   moved = true;
+   return verified;
+  } };
+  await expect(studioRecordStageDecision(rt, ADDRESS, { person: owner, stageId: "release", challengeId: prepared.challengeId, response: passkeyResponse(prepared) }, { verifier })).rejects.toMatchObject({ code: "view_changed" });
+  expect(moved).toBe(true);
+  expect(await decisions(db)).toEqual([]);
+  expect(await db.get(studioReviewConsumedPath(ACCOUNT, ADDRESS.productionId, prepared.challengeId))).toBeNull();
+  expect(await db.get(studioSharedFreezePath(ADDRESS))).toBeNull();
+ }, 240_000);
+
+ test("each recorded document moved refuses the release", async () => {
+  for (const target of ["controller head", "delivery work head", "review decision"] as const) {
+   const { db, rt } = fresh();
+   const prepared = await prepare(rt);
+   const existingDecision = (await loadStudioReviewState(db, ADDRESS)).versions.flatMap((version) => version.decisions)[0];
+   if (!existingDecision) throw new Error("fixture has no review decision");
+   const path = target === "controller head" ? studioHeadPath(ACCOUNT, ADDRESS.productionId)
+    : target === "delivery work head" ? `${hostedProductionPath(ACCOUNT, ADDRESS.productionId)}/deliveryWork/head`
+    : studioReviewDecisionPath(ACCOUNT, ADDRESS.productionId, existingDecision.id);
+   let moved = false;
+   const verifier = { async verify(input: Parameters<typeof testPasskeyVerifier.verify>[0]) {
+    const verified = await testPasskeyVerifier.verify(input);
+    await db.transaction(async (tx) => {
+     const value = await tx.get<Record<string, unknown>>(path);
+     if (!value) throw new Error(`missing ${target}`);
+     tx.set(path, target === "review decision" ? { ...value, createdAt: "2026-01-01T00:00:00.000Z" } : { ...value, testMove: true });
+    });
+    moved = true;
+    return verified;
+   } };
+   await expect(studioRecordStageDecision(rt, ADDRESS, { person: owner, stageId: "release", challengeId: prepared.challengeId, response: passkeyResponse(prepared) }, { verifier })).rejects.toMatchObject({ code: "view_changed" });
+   expect(moved).toBe(true);
+   expect(await decisions(db)).toEqual([]);
+   expect(await db.get(studioReviewConsumedPath(ACCOUNT, ADDRESS.productionId, prepared.challengeId))).toBeNull();
+   expect(await db.get(studioSharedFreezePath(ADDRESS))).toBeNull();
+  }
+  const { db, rt } = fresh();
+  const result = await record(rt, await prepare(rt));
+  expect(result.decisionIds).toHaveLength(1);
+  expect(await db.get(studioSharedFreezePath(ADDRESS))).toMatchObject({ decisionId: result.decisionIds[0] });
  }, 240_000);
 
  test("a prerequisite note changing after readiness refuses the release transaction", async () => {
@@ -438,7 +591,7 @@ describe("release authority against a ready production", () => {
     return db.transaction(body);
    },
   };
-  await expect(studioRecordStageDecision({ ...rt, db: wrapped }, ADDRESS, { person: owner, stageId: "release", challengeId: prepared.challengeId, response: passkeyResponse(prepared) }, { verifier })).rejects.toMatchObject({ code: "not_ready", message: expect.stringContaining("withdrawn") });
+  await expect(studioRecordStageDecision({ ...rt, db: wrapped }, ADDRESS, { person: owner, stageId: "release", challengeId: prepared.challengeId, response: passkeyResponse(prepared) }, { verifier })).rejects.toMatchObject({ code: "view_changed" });
   expect(injected).toBe(true);
   expect(await decisions(db)).toEqual([]);
   expect(await db.get(studioReviewConsumedPath(ACCOUNT, ADDRESS.productionId, prepared.challengeId))).toBeNull();
@@ -549,9 +702,9 @@ describe("release authority against a ready production", () => {
   const oldMasters = await readLatestStudioDeliveryWork(db, ADDRESS, "masters");
   const oldPackage = await readLatestStudioDeliveryWork(db, ADDRESS, "package");
   await record(runtime, await prepare(runtime));
-  expect(await readStudioRelease(db, ADDRESS, release)).not.toBeNull();
+  expect(await readStudioRelease(db, ADDRESS)).not.toBeNull();
   await reviseDeliveryMasterSpec(world, "16x9", (content) => ({ ...(content as Record<string, Json>), captionFormat: "none" }));
-  expect(await readStudioRelease(db, ADDRESS, release)).toBeNull();
+  expect(await readStudioRelease(db, ADDRESS)).toBeNull();
   expect(await readCurrentStudioSharedFreeze(db, ADDRESS)).toBeNull();
   await acceptDeliveryFixtureStage(world, "master-spec");
   await advanceStudioDeliveryWork(runtime, ADDRESS, { kind: "state", cause: "rebuild-after-format-change" });
@@ -570,7 +723,7 @@ describe("release authority against a ready production", () => {
    await Bun.sleep(200);
   }
   await record(runtime, await prepare(runtime));
-  expect(await readStudioRelease(db, ADDRESS, release)).not.toBeNull();
+  expect(await readStudioRelease(db, ADDRESS)).not.toBeNull();
   expect(await readCurrentStudioSharedFreeze(db, ADDRESS)).not.toBeNull();
  }, 240_000);
 });
