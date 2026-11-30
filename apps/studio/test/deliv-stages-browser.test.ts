@@ -293,6 +293,15 @@ describe("the delivery stages' client modules", () => {
     state.failed = true;
     await open(page, "package");
     expect(await page.locator("button.lit[data-action='delivery-again']").count()).toBe(1);
+    state.againError = "nothing_to_make_again";
+    await page.click("button[data-action='delivery-again']");
+    await page.waitForSelector("[role='alert']:not([hidden])");
+    expect(await mainText(page)).toContain("There is nothing to make again here.");
+    state.againError = "";
+    await page.click("button[data-action='delivery-again']");
+    await page.waitForFunction(() => document.querySelector("button[data-action='delivery-again']") === null);
+    expect(state.againRequests.at(-1)).toEqual({ stageId: "package", viewDigest: "sha256:view" });
+    state.failed = true;
     state.member = true;
     await open(page, "master-spec");
     expect(await page.locator("button[data-action='delivery-again']").count()).toBe(0);

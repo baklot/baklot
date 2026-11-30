@@ -108,6 +108,7 @@ test("Make again is owner-only, view-bound and idempotent on failed masters", as
       const retry = await send(owner, { ...body, viewDigest: before.viewDigest });
       expect(retry.status).toBe(200);
       const workId = JSON.parse(retry.body).workId;
+      expect(JSON.parse(retry.body)).toEqual({ workId });
       expect(workId).toMatch(/^dw_[0-9a-f]{64}$/);
       expect(workId).not.toBe(failedId);
       const latest = await readLatestStudioDeliveryWork(world.db, ADDRESS, "masters");
