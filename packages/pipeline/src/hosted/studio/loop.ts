@@ -24,6 +24,7 @@ import {
  compileStudioPlanFromState,
  enqueueStudioGateAction,
  finishStudioGateAction,
+ gateRunReasons,
  isStudioStarted,
  loadStudioBindingState,
  readStudioProductionView,
@@ -846,33 +847,92 @@ export async function resumeStudioInstrumentGates(
  }
 }
 
+/** The free instrument gates a unit kind runs, in the graph's order. */
+function freeInstrumentGatesOf(state: StudioBindingState, unit: StudioUnitRef): string[] {
+ return [...new Set(studioEvidenceNodes(state).filter((node) => node.unitKind === unit.kind && node.authority === "instrument"
+  && Object.hasOwn(STUDIO_INSTRUMENTS, node.instrument)).map((node) => node.gate))];
+}
+
 /**
- * Refreshes only stale free instrument evidence. It never starts an agent read, paid model step, replan or decision.
+ * Whether one unit's free instrument check is owed, and the outstanding action that would run it when one is enqueued already. This is the
+ * one predicate the refresh pass and its post-check share: the unit has free instrument nodes for the gate under the live policy, their
+ * required artifacts are current, the free binding exists, no instrument evidence sits on that binding, and either an action for that
+ * binding is enqueued or the gate may be enqueued now. A gate that may not run yet (no current still, no current edit decision, a wait)
+ * is not stale: it has not begun, so it owes nothing.
  */
-export async function refreshStudioChecks(db: StateDatabase, address: StudioAddress, runtime: StudioAdvanceRuntime): Promise<StudioAdvance> {
+async function owedFreeCheck(loop: Loop, unit: StudioUnitRef, gate: string): Promise<{ readonly pending: Action | undefined } | null> {
+ const view = await currentView(loop);
+ if (!view.state.policy.gates.some((record) => record.unitKind === unit.kind && record.gate === gate && record.authorities.includes("instrument"))) return null;
+ const nodes = nodesOfCost(view.state, unit, gate, "free");
+ if (nodes.length === 0 || !requiredArtifactsCurrent(view.state, nodes)) return null;
+ const bound = view.evaluation?.units.find((item) => item.unit.id === unit.id)?.instrumentBindings[gate]?.free;
+ if (bound === undefined || instrumentEvidenceOn(view, unit, gate, "free", bound).length > 0) return null;
+ const pending = await outstandingFreeAction(loop, unit, gate, bound);
+ if (pending === undefined && view.evaluation !== null && gateRunReasons(view, view.evaluation, unit, gate as EngineGate).length > 0) return null;
+ return { pending };
+}
+
+/** The outstanding free instrument action already enqueued for this binding, if any. */
+async function outstandingFreeAction(loop: Loop, unit: StudioUnitRef, gate: string, bound: WorkflowBinding): Promise<Action | undefined> {
+ return (await outstandingGateActions(loop)).find((action) => {
+  const payload = payloadOf(action, loop.address.productionId);
+  return payload !== null && payload.authority === "instrument" && payload.unitId === unit.id
+   && payload.gate === gate && payload.cost === "free" && digestOf(payload.binding) === digestOf(bound);
+ });
+}
+
+/** A free instrument check a production owes, and whether another worker's live claim holds it back. */
+export interface StudioOwedFreeCheck {
+ readonly unitId: string;
+ readonly gate: string;
+ readonly heldByLiveClaim: boolean;
+}
+
+/**
+ * Every free instrument check a production owes now, by the predicate `refreshStudioChecks` runs by. It reads and never writes. An owed check
+ * is held by a live claim when any action of the production is running under a lease that has not expired: a running action serializes
+ * the production's other work (only a pending agent action coexists with a free check), so no owed check can start until it ends.
+ */
+export async function owedStudioFreeChecks(db: StateDatabase, address: StudioAddress, runtime: StudioAdvanceRuntime): Promise<readonly StudioOwedFreeCheck[]> {
+ const fenced = await fenceStudioWorkDatabase(db, address, runtime.expectedEpoch);
+ await requireStudio(fenced.db, address);
+ const loop: Loop = { db: fenced.db, address, epoch: fenced.epoch, rt: resolve(runtime), actions: [], waiting: [], intentStarted: false, ...(runtime.scope === undefined ? {} : { scope: runtime.scope }) };
+ const initial = await currentView(loop);
+ const owed: StudioOwedFreeCheck[] = [];
+ if (initial.evaluation === null) return owed;
+ const now = loop.rt.clock();
+ const heldByLiveClaim = (await outstandingStudioActions(loop.db, address)).some((action) =>
+  action.status === "running" && action.expiresAtMs !== null && action.expiresAtMs > now - loop.rt.maxClockSkewMs);
+ for (const evaluated of initial.evaluation.units) {
+  for (const gate of freeInstrumentGatesOf(initial.state, evaluated.unit)) {
+   if (await owedFreeCheck(loop, evaluated.unit, gate) !== null) owed.push({ unitId: evaluated.unit.id, gate, heldByLiveClaim });
+  }
+ }
+ return owed;
+}
+
+/**
+ * Refreshes only stale free instrument evidence. It never starts an agent read, paid model step, replan or decision. With `untilMs`, no
+ * check starts once the clock reaches it, and the result says `deferred` when a check that was owed was left for that reason.
+ */
+export async function refreshStudioChecks(db: StateDatabase, address: StudioAddress, runtime: StudioAdvanceRuntime & { readonly untilMs?: number }): Promise<StudioAdvance & { readonly deferred?: true }> {
  const fenced = await fenceStudioWorkDatabase(db, address, runtime.expectedEpoch);
  db = fenced.db;
  await requireStudio(db, address);
  const loop: Loop = { db, address, epoch: fenced.epoch, rt: resolve(runtime), actions: [], waiting: [], intentStarted: false, ...(runtime.scope === undefined ? {} : { scope: runtime.scope }) };
  const initial = await currentView(loop);
+ let deferred = false;
  if (initial.evaluation !== null) {
-  for (const evaluated of initial.evaluation.units) {
+  scan: for (const evaluated of initial.evaluation.units) {
    const unit = evaluated.unit;
-   const gates = [...new Set(studioEvidenceNodes(initial.state).filter((node) => node.unitKind === unit.kind && node.authority === "instrument"
-    && Object.hasOwn(STUDIO_INSTRUMENTS, node.instrument)).map((node) => node.gate))];
-   for (const gate of gates) {
-    const view = await currentView(loop);
-    if (!view.state.policy.gates.some((record) => record.unitKind === unit.kind && record.gate === gate && record.authorities.includes("instrument"))) continue;
-    const nodes = nodesOfCost(view.state, unit, gate, "free");
-    if (nodes.length === 0 || !requiredArtifactsCurrent(view.state, nodes)) continue;
-    const bound = view.evaluation?.units.find((item) => item.unit.id === unit.id)?.instrumentBindings[gate]?.free;
-    if (bound === undefined || instrumentEvidenceOn(view, unit, gate, "free", bound).length > 0) continue;
-    const outstanding = await outstandingGateActions(loop);
-    const pending = outstanding.find((action) => {
-     const payload = payloadOf(action, address.productionId);
-     return payload !== null && payload.authority === "instrument" && payload.unitId === unit.id
-      && payload.gate === gate && payload.cost === "free" && digestOf(payload.binding) === digestOf(bound);
-    });
+   for (const gate of freeInstrumentGatesOf(initial.state, unit)) {
+    const owedCheck = await owedFreeCheck(loop, unit, gate);
+    if (owedCheck === null) continue;
+    if (runtime.untilMs !== undefined && loop.rt.clock() >= runtime.untilMs) {
+     deferred = true;
+     break scan;
+    }
+    const pending = owedCheck.pending;
     if (pending !== undefined) {
      await claimAndRun(loop, pending, gate, "instrument", true);
     } else {
@@ -886,7 +946,7 @@ export async function refreshStudioChecks(db: StateDatabase, address: StudioAddr
  }
  await assertStudioWorkActive(db, address, loop.epoch);
  const pointer = await readStudioPlanPointer(db, address);
- return { passes: 1, intentStarted: false, planRevision: pointer?.revision ?? null, actions: loop.actions, waiting: loop.waiting };
+ return { passes: 1, intentStarted: false, planRevision: pointer?.revision ?? null, actions: loop.actions, waiting: loop.waiting, ...(deferred ? { deferred: true as const } : {}) };
 }
 
 /** The outcome of a gate action whose binding moved, or whose binding is unavailable now (L52). */

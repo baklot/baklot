@@ -50,6 +50,7 @@ import { parseStudioIndex, studioIndexPath } from "../../../packages/pipeline/sr
 import { studioActionAdmitted, sweepStudioWork, type StudioOxenReconcileState, type StudioReconcileResult, type StudioRefreshChecksPort, type StudioWorkRuntime } from "../../../packages/pipeline/src/hosted/studio/work-index.ts";
 import type { StudioRuntime } from "../../../packages/pipeline/src/hosted/studio/front-door.ts";
 import { studioModelPortOf } from "./model-port.ts";
+import { studioRefreshChecksOf } from "./refresh-checks.ts";
 import { studioFetchPolicy } from "./fetch-policy.ts";
 import { STUDIO_WORK_SWEEP_BUDGET_MS, STUDIO_WORK_SWEEP_PATH, type StudioWorkMount } from "./routes/work.ts";
 import { googleSweeperKeys, type SweeperKeys } from "./work-auth.ts";
@@ -933,6 +934,15 @@ export function studioWorkRuntime(deps: StudioServerDeps, studio: StudioRuntime,
   },
   log: options.log ?? console.log,
  };
+}
+
+/**
+ * The one place the app's sweep options are composed. `createStudioRequestListener` mounts the sweep with them, and nothing else
+ * under apps/studio/server passes options to `studioWorkRuntime` or `studioWorkMountOf`. A lane reaches the sweep only through the
+ * mounted route.
+ */
+export function studioDeployedWorkOptions(_deps: StudioServerDeps, studio: StudioRuntime): StudioWorkRuntimeOptions {
+ return { refreshChecks: studioRefreshChecksOf(studio) };
 }
 
 /** An unconfigured scheduler identity has no work route. */

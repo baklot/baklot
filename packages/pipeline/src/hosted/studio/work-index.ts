@@ -14,6 +14,7 @@ import { deferStudioRendererWait, dropStudioRendererWait, readStudioRendererWait
 import { readStudioActJournal, type StudioActToken } from "./act-journal-store.ts";
 import { readAgentExecutor } from "./agent-executor.ts";
 import { effectiveAgentExecutor, readAgentWork, readAgentWorkIndex, readAgentWorkOpen } from "./agent-records.ts";
+import type { StudioAdvanceWait } from "./loop.ts";
 import { assertStudioWorkActive, readStudioReviewedRelease, readStudioResumeHold, readStudioWorkFence, studioReleaseScope, studioResumeHoldPath, StudioWorkStopped, type StudioReviewedResumeAct, type StudioResumeGate, type StudioResumeHold, type StudioWorkFence } from "./resume-hold.ts";
 import { studioAfterWorkHeld, studioJournalEntryHeld } from "./follow-on.ts";
 import { StudioFollowOnWaiting, StudioProductionWaiting, STUDIO_WAITING_RETRY_MS } from "./held-gates.ts";
@@ -96,7 +97,29 @@ export async function clearStudioOpenWork(db: StateDatabase, address: StudioAddr
 }
 
 export type StudioWorkStep = "sent" | "polled" | "finished" | "held" | "nothing";
-export type StudioRefreshChecksPort = (db: StateDatabase, address: StudioAddress) => Promise<void>;
+/**
+ * Re-runs a production's stale free instrument checks. It resolves only when, after its pass, no free instrument check is owed.
+ * `expectedEpoch` is the work epoch the sweep fenced the database to.
+ */
+export type StudioRefreshChecksPort = (
+  db: StateDatabase,
+  address: StudioAddress,
+  options: { readonly untilMs: number; readonly expectedEpoch: string | null },
+) => Promise<void>;
+/** No new check may start before untilMs, or every owed check is held by another live claim. The sweep records "pending" and writes no marker. */
+export class StudioRefreshDeferred extends Error {
+  constructor(message = "release refresh deferred") {
+    super(message);
+    this.name = "StudioRefreshDeferred";
+  }
+}
+/** A pass ended with a free check still owed, or with waiting steps. The sweep records "failure" with backoff. */
+export class StudioRefreshIncomplete extends Error {
+  constructor(readonly owed: readonly { readonly unitId: string; readonly gate: string }[], readonly waiting: readonly StudioAdvanceWait[]) {
+    super(`release refresh incomplete: ${owed.length} owed, ${waiting.length} waiting`);
+    this.name = "StudioRefreshIncomplete";
+  }
+}
 
 /**
  * What one sweep pass made of a study request: "deferred" when after-work capacity is short, "done" when the pass started or
@@ -761,7 +784,8 @@ type RefreshMarker =
  | { readonly format: "studio-release-refresh-marker-v1"; readonly state: "failed"; readonly atMs: number; readonly attempts: number }
  | { readonly format: "studio-release-refresh-marker-v2"; readonly state: "failed"; readonly attempts: number; readonly nextAtMs: number };
 
-function releasePath(release: string): string {
+/** The document that holds one release key's refresh cursor. */
+export function studioReleaseRefreshPath(release: string): string {
  if (!/^sha256:[a-f0-9]{64}$/.test(release)) throw new StateConflict("invalid release key");
  return `studioReleaseRefresh/${release.slice(7)}`;
 }
@@ -812,7 +836,7 @@ function sameCursor(a: ReleaseCursor, b: ReleaseCursor): boolean {
 }
 
 async function moveCursor(rt: StudioWorkRuntime, expected: ReleaseCursor, next: ReleaseCursor): Promise<ReleaseCursor | null> {
- const path = releasePath(rt.releaseKey);
+ const path = studioReleaseRefreshPath(rt.releaseKey);
  return rt.db.transaction(async (tx) => {
   const stored = await tx.get<StoredReleaseCursor>(path);
   if (!sameCursor(refreshCursor(stored, rt.releaseKey), expected)) return null;
@@ -826,7 +850,7 @@ async function moveCursor(rt: StudioWorkRuntime, expected: ReleaseCursor, next: 
 type RefreshOutcome = "done" | "pending" | "success" | "failure";
 
 async function recordRefresh(rt: StudioWorkRuntime, expected: ReleaseCursor, address: StudioAddress, outcome: RefreshOutcome, expectedEpoch: string | null): Promise<{ readonly cursor: ReleaseCursor; readonly refreshed: boolean } | null> {
- const path = releasePath(rt.releaseKey);
+ const path = studioReleaseRefreshPath(rt.releaseKey);
  const markerPath = `${hostedProductionPath(address.accountId, address.productionId)}/releaseRefresh/${rt.releaseKey.slice(7)}`;
  return rt.db.transaction(async (tx) => {
   const stored = await tx.get<StoredReleaseCursor>(path);
@@ -872,7 +896,7 @@ async function recordRefresh(rt: StudioWorkRuntime, expected: ReleaseCursor, add
 export async function refreshStudioReleases(rt: StudioWorkRuntime, options: { readonly untilMs: number }): Promise<StudioWorkSweep["refresh"]> {
  if (!rt.refreshChecks || !rt.accountsPage) return { state: "unavailable", refreshed: 0, failed: 0 };
  if (!Number.isSafeInteger(options.untilMs) || options.untilMs < 0) throw new StateConflict("invalid release refresh deadline");
- const path = releasePath(rt.releaseKey);
+ const path = studioReleaseRefreshPath(rt.releaseKey);
  let refreshed = 0, failed = 0;
  while (rt.clock() < options.untilMs) {
   let cursor: ReleaseCursor;
@@ -945,10 +969,10 @@ export async function refreshStudioReleases(rt: StudioWorkRuntime, options: { re
      if (rt.clock() >= options.untilMs) return { state: "partial", refreshed, failed };
      try {
       const scoped = await fenceStudioWorkDatabase(rt.db, address, workFence.epoch);
-      await rt.refreshChecks(scoped.db, address);
+      await rt.refreshChecks(scoped.db, address, { untilMs: options.untilMs, expectedEpoch: workFence.epoch });
       outcome = "success";
      } catch (error) {
-      if (error instanceof StudioWorkStopped) outcome = "pending";
+      if (error instanceof StudioWorkStopped || error instanceof StudioRefreshDeferred) outcome = "pending";
       else { failed++; outcome = "failure"; rt.log(`studio release refresh failed: ${productionId}`); }
      }
     }

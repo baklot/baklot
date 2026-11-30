@@ -35,7 +35,7 @@ import { oauthRoutes } from "./routes/oauth.ts";
 import { mcpRoutes } from "./mcp.ts";
 import { operatorProofRoutes } from "./operator-proof.ts";
 import { studioWorkRoutes } from "./routes/work.ts";
-import { studioWorkMountOf } from "./runtime.ts";
+import { studioDeployedWorkOptions, studioWorkMountOf } from "./runtime.ts";
 import { browserSessionOf } from "./session.ts";
 import { studioChangeInterpreterOf } from "./interpreter.ts";
 import { createStudioAgentWorkAdapter } from "./agent-work-adapter.ts";
@@ -173,7 +173,7 @@ export function createStudioRequestListener(deps: StudioServerDeps, extraModules
     oauthRoutes,
     mcpRoutes(agentWork, runtime),
     operatorProofRoutes(deps.proof),
-    studioWorkRoutes(studioWorkMountOf(served, runtime)),
+    studioWorkRoutes(studioWorkMountOf(served, runtime, studioDeployedWorkOptions(served, runtime))),
     providerRoutes(served),
     [studioLimitsViewRoute],
     operatorTariffRoutes(served),

@@ -1,0 +1,102 @@
+import { createRequire } from "node:module";
+import { FirestoreStateDatabase } from "../../packages/pipeline/src/hosted/firestore-state.ts";
+import type { StateDatabase } from "../../packages/pipeline/src/hosted/production-state.ts";
+import { latestSweepReport, releaseRefreshCursor, runGcloud, type GcloudRunner, type StudioSweepReport } from "./live-facts.ts";
+
+/**
+ * Proves, after a rollout, that the Cloud Scheduler reached the new revision and that the revision's sweep runs the release refresh.
+ * The deploy runs it after `gcloud scheduler jobs run studio-work-sweep`. It prints one PASS or FAIL line and exits 1 on FAIL.
+ */
+
+export interface VerifySweepInput {
+  readonly project: string;
+  readonly service: string;
+  readonly revision: string;
+  readonly since: string;
+  readonly releaseKey: string;
+  readonly waitSeconds: number;
+}
+
+export interface VerifySweepDeps {
+  readonly run?: GcloudRunner;
+  /** Opens the store only once a sweep line has been found, so a run that finds none opens nothing. */
+  readonly open: () => Promise<{ readonly db: StateDatabase; close(): Promise<void> }>;
+  readonly sleep?: (ms: number) => Promise<void>;
+  readonly now?: () => number;
+}
+
+const POLL_SECONDS = 5;
+
+export async function verifySweep(input: VerifySweepInput, deps: VerifySweepDeps): Promise<{ readonly lines: readonly string[]; readonly ok: boolean }> {
+  const sleep = deps.sleep ?? ((ms: number) => {
+    const { promise, resolve } = Promise.withResolvers<void>();
+    setTimeout(resolve, ms);
+    return promise;
+  });
+  const now = deps.now ?? Date.now;
+  const deadline = now() + input.waitSeconds * 1000;
+  let report: StudioSweepReport | null = null;
+  let lastError: string | null = null;
+  for (;;) {
+    try {
+      report = await latestSweepReport({ project: input.project, service: input.service, revision: input.revision, since: input.since, ...(deps.run === undefined ? {} : { run: deps.run }) });
+      lastError = null;
+    } catch (error) {
+      lastError = error instanceof Error ? error.message : "the sweep report could not be read";
+    }
+    if (report !== null || now() >= deadline) break;
+    await sleep(Math.min(POLL_SECONDS, input.waitSeconds) * 1000);
+  }
+  if (report === null) {
+    return { ok: false, lines: [`FAIL sweep: no "studio work sweep:" line from revision ${input.revision} within ${input.waitSeconds} s${lastError === null ? "" : ` (${lastError})`}`] };
+  }
+  if (report.refresh === "unavailable") {
+    return { ok: false, lines: [`FAIL sweep: revision ${input.revision} reported release refresh unavailable: its sweep has no refresh port or no accounts reader`] };
+  }
+  const store = await deps.open();
+  try {
+    const cursor = await releaseRefreshCursor(store.db, input.releaseKey);
+    if (cursor.state === "absent") {
+      return { ok: false, lines: [`FAIL sweep: revision ${input.revision} ran a sweep but wrote no release refresh cursor for ${input.releaseKey}`] };
+    }
+    return { ok: true, lines: [`PASS sweep: revision ${input.revision} ran release refresh (cursor ${cursor.state}, refreshed ${cursor.refreshed}, pending ${cursor.pending})`] };
+  } finally { await store.close(); }
+}
+
+function parseArguments(args: readonly string[]): VerifySweepInput & { readonly database: string } {
+  const values = new Map<string, string>();
+  for (let i = 0; i < args.length; i += 2) {
+    const flag = args[i], value = args[i + 1];
+    if (flag === undefined || !["--project", "--service", "--revision", "--database", "--since", "--release-key", "--wait-seconds"].includes(flag)
+      || value === undefined || value.startsWith("--") || values.has(flag)) throw new Error("expected --project, --service, --revision, --database, --since, --release-key and --wait-seconds, each once");
+    values.set(flag, value);
+  }
+  const get = (flag: string): string => {
+    const value = values.get(flag);
+    if (value === undefined) throw new Error(`${flag} is required`);
+    return value;
+  };
+  const project = get("--project"), database = get("--database"), releaseKey = get("--release-key"), waitSeconds = Number(get("--wait-seconds"));
+  if (!/^[a-z][a-z0-9-]{4,28}[a-z0-9]$/.test(project)) throw new Error("--project is not a project id");
+  if (!/^(?:\(default\)|[a-z][a-z0-9-]{2,61}[a-z0-9])$/.test(database)) throw new Error("--database is not a database id");
+  if (!/^sha256:[a-f0-9]{64}$/.test(releaseKey)) throw new Error("--release-key must be sha256: and 64 hex");
+  if (!Number.isSafeInteger(waitSeconds) || waitSeconds < 1 || waitSeconds > 1800) throw new Error("--wait-seconds must be a whole number from 1 to 1800");
+  return { project, service: get("--service"), revision: get("--revision"), since: get("--since"), releaseKey, waitSeconds, database };
+}
+
+async function main(): Promise<void> {
+  const input = parseArguments(process.argv.slice(2));
+  const result = await verifySweep(input, {
+    run: runGcloud,
+    open: async () => {
+      const requirePipeline = createRequire(new URL("../../packages/pipeline/package.json", import.meta.url));
+      const { Firestore } = requirePipeline("@google-cloud/firestore") as { Firestore: new (options: { projectId: string; databaseId: string }) => ConstructorParameters<typeof FirestoreStateDatabase>[0] & { terminate(): Promise<void> } };
+      const firestore = new Firestore({ projectId: input.project, databaseId: input.database });
+      return { db: new FirestoreStateDatabase(firestore), close: () => firestore.terminate() };
+    },
+  });
+  for (const line of result.lines) console.log(line);
+  if (!result.ok) process.exitCode = 1;
+}
+
+if (import.meta.main) main().catch((error: unknown) => { console.error(`FAIL sweep: ${error instanceof Error ? error.message : "verification failed"}`); process.exitCode = 1; });

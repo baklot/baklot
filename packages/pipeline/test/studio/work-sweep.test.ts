@@ -14,7 +14,7 @@ import { afterStudioAct, type StudioReplayScope } from "../../src/hosted/studio/
 import { readStudioArtifact, writeStudioArtifact } from "../../src/hosted/studio/artifact-store.ts";
 import { ensureStudioLibrary, studioLibraryAddress } from "../../src/hosted/studio/library.ts";
 import { readStudioRendererWait, studioRendererWaitPath, type StudioRendererWaitEntry } from "../../src/hosted/studio/renderer-wait.ts";
-import { clearStudioOpenWork, nudgeStudioWork, readStudioOpenWork, refreshStudioReleases, sweepStudioWork, type StudioWorkRuntime } from "../../src/hosted/studio/work-index.ts";
+import { clearStudioOpenWork, nudgeStudioWork, readStudioOpenWork, refreshStudioReleases, StudioRefreshDeferred, StudioRefreshIncomplete, sweepStudioWork, type StudioWorkRuntime } from "../../src/hosted/studio/work-index.ts";
 import { studioAnimaticWorkPath } from "../../src/hosted/studio/animatic-record.ts";
 import { markStudioOpenWork, prepareStudioOpenWorkBatch } from "../../src/hosted/studio/open-work-index.ts";
 import type { StudioAddress } from "../../src/hosted/studio/controller-core.ts";
@@ -24,7 +24,7 @@ import { agentExecutorPath, agentWorkIndexPath, agentWorkOpenPath, agentWorkPath
 import { requestAgentWorkDispatch } from "../../src/hosted/studio/agent-dispatch.ts";
 import { claimAgentRunner } from "../../src/hosted/studio/agent-work.ts";
 import { studioArchivedPath } from "../../src/hosted/studio/production-listing.ts";
-import { STUDIO_RESUME_HOLD_FORMAT, studioResumeActPath, studioResumeHoldPath, type StudioResumeGate, type StudioResumeHold } from "../../src/hosted/studio/resume-hold.ts";
+import { STUDIO_RESUME_HOLD_FORMAT, studioResumeActPath, studioResumeHoldPath, StudioWorkStopped, type StudioResumeGate, type StudioResumeHold } from "../../src/hosted/studio/resume-hold.ts";
 
 const RELEASE = `sha256:${"a".repeat(64)}`;
 const RELEASE_NEXT = `sha256:${"b".repeat(64)}`;
@@ -891,6 +891,50 @@ describe("release refresh", () => {
   expect(await refreshStudioReleases({ ...bound }, { untilMs: INITIAL + 20_000 })).toEqual({ state: "complete", refreshed: 0, failed: 0 });
   expect(await refreshStudioReleases({ ...bound, releaseKey: RELEASE_NEXT }, { untilMs: INITIAL + 20_000 })).toEqual({ state: "complete", refreshed: 3, failed: 0 });
   expect(seen).toEqual(["a/p1", "a/p2", "b/p3", "a/p1", "a/p2", "b/p3"]);
+ });
+
+ const MARKER = (a: StudioAddress, release = RELEASE) => `${hostedProductionPath(a.accountId, a.productionId)}/releaseRefresh/${release.slice(7)}`;
+ const single = (h: Harness, refreshChecks: NonNullable<StudioWorkRuntime["refreshChecks"]>) => h.runtime({ refreshChecks, async accountsPage(after) { return after === null ? ["a"] : []; }, async productions() { return ["p1"]; } });
+
+ test("the port receives the sweep's deadline and the work epoch it fenced the database to", async () => {
+  const h = harness(), seen: Array<{ readonly untilMs: number; readonly expectedEpoch: string | null }> = [];
+  const rt = single(h, async (_db, _address, options) => { seen.push(options); });
+  expect(await refreshStudioReleases(rt, { untilMs: INITIAL + 20_000 })).toEqual({ state: "complete", refreshed: 1, failed: 0 });
+  expect(seen).toEqual([{ untilMs: INITIAL + 20_000, expectedEpoch: null }]);
+ });
+
+ test("a pass that leaves a check owed records a failed marker with a backoff, never a done marker, and the production is retried after it", async () => {
+  const h = harness(), a = address("p1", "a");
+  let calls = 0;
+  const rt = single(h, async () => { calls++; throw new StudioRefreshIncomplete([{ unitId: "shot/SH01", gate: "still" }], []); });
+  expect(await refreshStudioReleases(rt, { untilMs: INITIAL + 20_000 })).toEqual({ state: "partial", refreshed: 0, failed: 1 });
+  expect(await h.db.get(MARKER(a))).toEqual({ format: "studio-release-refresh-marker-v2", state: "failed", attempts: 1, nextAtMs: INITIAL + 60_000 });
+  // Inside the backoff the production is skipped; at its end it is tried again and the backoff doubles.
+  await refreshStudioReleases(rt, { untilMs: INITIAL + 20_000 });
+  expect(calls).toBe(1);
+  h.setNow(INITIAL + 60_000);
+  await refreshStudioReleases(rt, { untilMs: INITIAL + 80_000 });
+  expect(calls).toBe(2);
+  expect(await h.db.get(MARKER(a))).toEqual({ format: "studio-release-refresh-marker-v2", state: "failed", attempts: 2, nextAtMs: INITIAL + 60_000 + 120_000 });
+ });
+
+ test("a deferred pass and a pass the work epoch stopped write no marker, and are not counted as refreshed or failed", async () => {
+  for (const error of [new StudioRefreshDeferred(), new StudioWorkStopped({ state: "paused", epoch: randomUUID() })]) {
+   const h = harness(), a = address("p1", "a");
+   const rt = single(h, async () => { throw error; });
+   expect(await refreshStudioReleases(rt, { untilMs: INITIAL + 20_000 })).toEqual({ state: "partial", refreshed: 0, failed: 0 });
+   expect(await h.db.get(MARKER(a))).toBeNull();
+  }
+ });
+
+ test("a pass that resolves writes the done marker, and a second sweep does not run it again", async () => {
+  const h = harness(), a = address("p1", "a");
+  let calls = 0;
+  const rt = single(h, async () => { calls++; });
+  await refreshStudioReleases(rt, { untilMs: INITIAL + 20_000 });
+  expect(await h.db.get(MARKER(a))).toMatchObject({ format: "studio-release-refresh-marker-v2", state: "done" });
+  await refreshStudioReleases(rt, { untilMs: INITIAL + 20_000 });
+  expect(calls).toBe(1);
  });
 
  test("an unavailable page or insufficient page budget never reports a completed pass", async () => {
