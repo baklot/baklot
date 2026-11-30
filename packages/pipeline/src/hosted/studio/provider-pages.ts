@@ -472,6 +472,7 @@ export async function studioProvidersView(db: StateDatabase, accountId: string, 
   let use = retired === models.length ? `Lists ${count}. ${retired === 1 ? "It is retired." : `All ${retired} are retired.`}` : used === 0 ? `Lists ${count}. The studio cannot use ${models.length === 1 ? "it" : "them"} yet.` : `Uses ${used} of ${count}.`;
   if (retired > 0 && retired !== models.length) use += ` ${retired} ${retired === 1 ? "is" : "are"} retired.`;
   if (used > 0 && models.filter((row) => row.status.startsWith("The studio uses this")).every((row) => row.referenceMicros === null)) use += used === 1 ? " Its listed price cannot be compared." : " Their listed prices cannot be compared.";
+  if (category === "language" && (id === "openai" || id === "gemini")) use = "Used for reading change requests, and model review.";
   return { id, name: record?.name ?? id, path: `/account/providers/${encodeURIComponent(id)}`, summary: record?.summary ?? "", key: await keyState(db, accountId, id, options.timeZone ?? "UTC"), use, ...sourceDetails(entries.filter((entry) => entry.provider === id), options.timeZone ?? "UTC") };
  }));
  const pickLines = picks.map((line, index) => {

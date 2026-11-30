@@ -5,7 +5,7 @@ import type { GcsStorageDriver } from "../../../packages/core/src/gcs-driver.ts"
 import { withArtifactScope } from "../../../packages/core/src/gcs-store.ts";
 import { createHostedAgentExecutor } from "../../../packages/pipeline/src/hosted/studio/agent-hosted.ts";
 import { loadStudioAgentTasks } from "../../../packages/pipeline/src/hosted/studio/agent-instructions.ts";
-import { requestAgentWorkDispatch } from "../../../packages/pipeline/src/hosted/studio/agent-dispatch.ts";
+import { requestSuccessorAgentWorkDispatch } from "../../../packages/pipeline/src/hosted/studio/agent-dispatch.ts";
 import { completeStudioAgentOutput } from "../../../packages/pipeline/src/hosted/studio/agent-reads.ts";
 import { FirestoreStateDatabase } from "../../../packages/pipeline/src/hosted/firestore-state.ts";
 import { withStudioLiveFeed, type StudioLiveDatabase } from "../../../packages/pipeline/src/hosted/studio/live-feed.ts";
@@ -169,6 +169,13 @@ export async function runProductionWork(rt: StudioRuntime, address: StudioAddres
   let failure: { readonly error: unknown } | undefined;
   const refused = new Set<string>();
   const released = new Set<string>();
+  // Progress is what this run itself wrote: a completion that returned, one fenced transaction under this runner's lease. A terminal
+  // state the run only reads back is no proof of that, because another act can supersede an open make while the run is active.
+  let completions = 0;
+  const recordCompletion: StudioWorkCompletion = async (...args) => {
+    await complete(...args);
+    completions += 1;
+  };
   let failedWorkId: string | undefined;
   try {
     while (nowOf(rt) - started < budget) {
@@ -182,7 +189,8 @@ export async function runProductionWork(rt: StudioRuntime, address: StudioAddres
       if (claimed === null) break;
       failedWorkId = claimed.workId;
       refused.clear();
-      if (await executeClaim(rt, address, claimed, runner, taskFor, complete, options.scheduleRenewal) === "released") released.add(claimed.workId);
+      const outcome = await executeClaim(rt, address, claimed, runner, taskFor, recordCompletion, options.scheduleRenewal);
+      if (outcome === "released") released.add(claimed.workId);
       failedWorkId = undefined;
     }
   } catch (error) {
@@ -210,7 +218,10 @@ export async function runProductionWork(rt: StudioRuntime, address: StudioAddres
       });
       if (needsSuccessor) {
         if (rt.workDispatcher === undefined) throw new Error("agent work dispatcher is required for the successor");
-        const launch = await requestAgentWorkDispatch(rt, address, runner.workEpoch ?? null);
+        // The skip is the run's own: a completion it wrote, under the ticket its own claim consumed (claimAgentRunner consumed exactly
+        // options.launch). A run with no ticket, a legacy job, or whose terminal states were written by others, waits out the backoff.
+        const progress = options.launch !== undefined && completions > 0 ? { consumedAttemptId: options.launch.attemptId } : undefined;
+        const launch = await requestSuccessorAgentWorkDispatch(rt, address, runner.workEpoch ?? null, progress);
         if (!launch.ok && !launch.deferred) throw launch.error;
       }
     }
@@ -247,6 +258,11 @@ export function studioWorkJobPorts(environment: DeployedJobEnvironment): StudioW
     editorial: environment.editorial !== undefined,
     mail: environment.mail !== undefined,
   };
+}
+
+/** The launch ticket the job was started with, as the job's arguments carry it: absent for a job started without one. */
+export function parseWorkLaunch(args: readonly string[]): { readonly attemptId: string; readonly epoch: string | null } | undefined {
+  return args.length === 8 ? { attemptId: args[5]!, epoch: args[7] === "none" ? null : args[7]! } : undefined;
 }
 
 export interface DeployedWorkInjection {
@@ -314,7 +330,7 @@ export function startDeployedWork(env: Readonly<Record<string, string | undefine
 
 async function runDeployedWork(env: Readonly<Record<string, string | undefined>>, args: readonly string[], injected: DeployedWorkInjection): Promise<void> {
   const address = parseWorkAddress(args);
-  const launch = args.length === 8 ? { attemptId: args[5]!, epoch: args[7] === "none" ? null : args[7]! } : undefined;
+  const launch = parseWorkLaunch(args);
   const environment = readDeployedJobConfig(env);
   if (environment.work === undefined) throw new Error("STUDIO_WORK_JOB and STUDIO_RENDER_URL are required for studio-work");
   const db = injected.openDatabase(environment.gcpProject, environment.firestoreDatabase);
