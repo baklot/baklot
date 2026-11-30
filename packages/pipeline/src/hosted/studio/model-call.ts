@@ -20,7 +20,7 @@ import { canonicalStateJson } from "../state-values.ts";
 import { StudioCallBudgetExceeded, StudioEditorialBudgetUnconfirmed } from "./call-budget.ts";
 import { admitStudioRequest, capIn, loadStudioAdmissionFacts, selectionDraftOver, sharedAddressDraftOver, storedRoutingOf, studioReadmissionRemaining, StudioAdmissionHeld, StudioCatalogChanged, type StudioReadmissionBound, type StudioSelectionPlan, type StudioStateFence } from "./admission.ts";
 import { studioArtifactFence } from "./artifact-store.ts";
-import { issueStudioConsentWireClearance, revokeStudioConsentWireClearance, StudioConsentHeld, type StudioConsentFence, type StudioConsentWireClearance, type StudioConsentWireGrant } from "./audio/consent-fence.ts";
+import { issueStudioConsentWireClearance, revokeStudioConsentWireClearance, StudioConsentFenceMoved, StudioConsentHeld, type StudioConsentFence, type StudioConsentWireClearance, type StudioConsentWireGrant } from "./audio/consent-fence.ts";
 import { assertStudioLease, type StudioAddress } from "./controller-core.ts";
 import { studioDigest, studioReviewHeadPath, type StudioInputRef, type StudioPreparedTransport } from "./contract.ts";
 import type { StudioGenerationClaim } from "./generation-claim.ts";
@@ -644,12 +644,12 @@ async function runStudioModelCall(db: StateDatabase, address: StudioAddress, cla
   }
   let outcome: Awaited<ReturnType<StudioModelPort["send"]>>;
   let unsafeResponse = false;
-  const consentHeld: { error: StudioConsentHeld | null } = { error: null };
+  const consentRefused: { error: StudioConsentHeld | StudioConsentFenceMoved | null } = { error: null };
   const checkConsentBeforeWire = async (): Promise<void> => {
    if (!options.callerGuard) return;
    try { await db.transaction((tx) => options.callerGuard!(tx)); }
    catch (error) {
-    if (error instanceof StudioConsentHeld) consentHeld.error = error;
+    if (error instanceof StudioConsentHeld || error instanceof StudioConsentFenceMoved) consentRefused.error = error;
     throw error;
    }
   };
@@ -667,8 +667,8 @@ async function runStudioModelCall(db: StateDatabase, address: StudioAddress, cla
    if (outcome.ok && !unsafeResponse && (outcome.model !== prepared.chosen.model || (prepared.chosen.provider === "gemini" && (() => { try { const root: unknown = JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(outcome.receipt)); return isRecord(root) && typeof root["modelVersion"] === "string" && root["modelVersion"] !== prepared.chosen.model; } catch { return true; } })()))) throw new Error("provider model mismatch");
   } catch (error) {
    if (error instanceof StudioWorkStopped) throw error;
-   // Both our own refusal and an unspent wire clearance are required to prove no request reached the transport.
-   if (consentHeld.error !== null && error === consentHeld.error && revokeStudioConsentWireClearance(grant.clearance)) {
+   // A refusal by the consent check before the wire, with the grant never spent, proves no request reached the transport.
+   if (consentRefused.error !== null && error === consentRefused.error && revokeStudioConsentWireClearance(grant.clearance)) {
     try { await releaseOwnReservation(permit.nonce, { refusedBeforeWire: permit }); } catch { reportCleanup("studio_model_reservation_release_failed", 1, operation.id); }
     throw error;
    }

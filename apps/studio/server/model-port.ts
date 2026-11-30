@@ -39,13 +39,13 @@ export function studioModelPortOf(vendorFetch: FetchImpl): StudioModelPort {
    return result.ok ? { ok: true, inputTokens: result.evidence.inputTokens, evidenceDigest: result.evidence.evidenceDigest } : { ok: false, status: result.status };
   },
   async send(call, options) {
+   // The grant is spent only as the request reaches fetch, so a refusal before that point leaves it unspent and no request was sent.
    const prepared = preparedOf(call);
-   const grant = { ...options.consent, address: { ...options.consent.address } };
-   if (operationTransportDigest(call.transport) !== grant.transportDigest) throw new StateConflict("recording consent wire clearance unavailable");
+   if (operationTransportDigest(call.transport) !== options.consent.transportDigest) throw new StateConflict("recording consent wire clearance unavailable");
    const result = await sendTextRequest(prepared, {
     apiKey: options.apiKey,
     fetchImpl: (input, init) => {
-     consumeStudioConsentWireGrant(grant);
+     consumeStudioConsentWireGrant(options.consent);
      return vendorFetch(input, init);
     },
    });
