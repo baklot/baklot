@@ -1,5 +1,6 @@
 import { expect, test } from "bun:test";
 import { studioModelPortOf } from "../../../../apps/studio/server/model-port.ts";
+import type { GeminiWireFake } from "../../../providers/test/wire-fakes/gemini.ts";
 import { createGeminiWireFake, GEMINI_FAKE_API_KEY } from "../../../providers/test/wire-fakes/gemini.ts";
 import { productionBudgetPath, stationBudgetPath, type Budget } from "../../src/hosted/budget-state.ts";
 import { hostedCredentialDocumentId } from "../../src/hosted/credential-identity.ts";
@@ -11,7 +12,8 @@ import { readStudioArtifact, writeStudioArtifact } from "../../src/hosted/studio
 import { assertStudioConsentFence, prepareStudioConsentFence, StudioConsentFenceMoved, StudioConsentHeld } from "../../src/hosted/studio/audio/consent-fence.ts";
 import { addStudioRecording } from "../../src/hosted/studio/audio/recordings.ts";
 import { studioDigest } from "../../src/hosted/studio/contract.ts";
-import { callStudioModel, type StudioModelCallRequest, type StudioModelPort } from "../../src/hosted/studio/model-call.ts";
+import type { StudioAddress } from "../../src/hosted/studio/controller-core.ts";
+import { callStudioModel, type StudioModelCallRequest, type StudioModelCallResult, type StudioModelPort } from "../../src/hosted/studio/model-call.ts";
 import { AUDIO_CLOCK, AUDIO_HEX, AUDIO_NOW, audioRecordingFixture } from "./fixtures/audio-recording.ts";
 
 /*
@@ -30,13 +32,27 @@ interface Race {
   readonly change: "withdrawal" | "unrelated-write";
 }
 
+interface Harness {
+  readonly w: {
+    readonly db: StateDatabase;
+    readonly address: StudioAddress;
+    withdraw(): Promise<void>;
+    close(): Promise<void>;
+  };
+  readonly call: () => Promise<StudioModelCallResult>;
+  readonly fake: GeminiWireFake;
+  readonly productionPath: string;
+  readonly stationPath: string;
+  readonly state: { consumed: string | null; reserved: { production: number; station: number } };
+}
+
 function consumedDispatch(value: unknown): string | null {
   if (typeof value !== "object" || value === null) return null;
   const operation = value as { readonly id?: unknown; readonly state?: unknown; readonly dispatchConsumed?: unknown };
   return operation.state === "dispatching" && operation.dispatchConsumed === true && typeof operation.id === "string" ? operation.id : null;
 }
 
-async function fixture(race: Race | null) {
+async function fixture(race: Race | null): Promise<Harness> {
   const w = await audioRecordingFixture();
   try {
     await w.grant();
@@ -140,9 +156,7 @@ async function fixture(race: Race | null) {
   }
 }
 
-type Fixture = Awaited<ReturnType<typeof fixture>>;
-
-async function expectNotSubmitted(h: Fixture): Promise<void> {
+async function expectNotSubmitted(h: Harness): Promise<void> {
   const id = h.state.consumed;
   if (id === null) throw new Error("the dispatch permit was not consumed");
   expect(h.state.reserved.production).toBeGreaterThan(0);

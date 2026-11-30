@@ -1464,110 +1464,109 @@ describe("recording consent boundary inventories", () => {
     expect(check("new-alias.ts", `const h = raw; h.set("x", {});`)).toEqual(["new-alias.ts:1: a clearance callback uses the raw transaction"]);
     expect(check("new-cleared.ts", `await tx.get("x");`)).toEqual([]);
   });
-});
 
-test("R: registered hooks are reviewed and their decision and agent hooks keep lineage", () => {
-  expect(inventoryProblems(hooks.map((hook) => hook.key), hookReviews, source)).toEqual([]);
-  expect(hookProblems(hooks, source)).toEqual([]);
-});
+  test("R: registered hooks are reviewed and their decision and agent hooks keep lineage", () => {
+    expect(inventoryProblems(hooks.map((hook) => hook.key), hookReviews, source)).toEqual([]);
+    expect(hookProblems(hooks, source)).toEqual([]);
+  });
 
-test("A: every enabled task arm uses the lineage-only assembler", () => {
-  expect(inventoryProblems(tasks, taskReviews, source)).toEqual([]);
-  expect(agentScopeProblems(source(`${PIPELINE}/agent-context.ts`))).toEqual([]);
-});
+  test("A: every enabled task arm uses the lineage-only assembler", () => {
+    expect(inventoryProblems(tasks, taskReviews, source)).toEqual([]);
+    expect(agentScopeProblems(source(`${PIPELINE}/agent-context.ts`))).toEqual([]);
+  });
 
-test("a second reader arm in a reviewed stage requires its own review", () => {
-  const definitions = loadStudioAgentTasks();
-  const audio = definitions.cut.media?.audio;
-  if (!audio || !audio.reads[0]) throw new Error("cut audio reader is missing");
-  const changed = {
-    ...definitions,
-    cut: {
-      ...definitions.cut, media: {
-        audio: {
-          ...audio, reads: [...audio.reads, { ...audio.reads[0], role: "mix" as const, medium: "text" as const, subjects: "items" as const }],
+  test("a second reader arm in a reviewed stage requires its own review", () => {
+    const definitions = loadStudioAgentTasks();
+    const audio = definitions.cut.media?.audio;
+    if (!audio || !audio.reads[0]) throw new Error("cut audio reader is missing");
+    const changed = {
+      ...definitions,
+      cut: {
+        ...definitions.cut, media: {
+          audio: {
+            ...audio, reads: [...audio.reads, { ...audio.reads[0], role: "mix" as const, medium: "text" as const, subjects: "items" as const }],
+          }
         }
-      }
-    },
-  };
-  expect(inventoryProblems(agentTaskArms(changed), taskReviews, source))
-    .toContain("task audio/cut/read/mix/text/items: not reviewed for recording consent");
-});
+      },
+    };
+    expect(inventoryProblems(agentTaskArms(changed), taskReviews, source))
+      .toContain("task audio/cut/read/mix/text/items: not reviewed for recording consent");
+  });
 
-test("S: every model and permit send has a current guard review", () => {
-  expect(inventoryProblems(sends.map((site) => site.key), sendReviews, source)).toEqual([]);
-  expect(sendGuardProblems(sends)).toEqual([]);
-  expect(providerGuards.flatMap((item) => guardProblems(source, "provider", item))).toEqual([]);
-});
+  test("S: every model and permit send has a current guard review", () => {
+    expect(inventoryProblems(sends.map((site) => site.key), sendReviews, source)).toEqual([]);
+    expect(sendGuardProblems(sends)).toEqual([]);
+    expect(providerGuards.flatMap((item) => guardProblems(source, "provider", item))).toEqual([]);
+  });
 
-test("X: every byte publication keeps its consent guard; derived writes are sealed by the store's lineage check", () => {
-  expect(byteGuards.flatMap((item) => guardProblems(source, "derived bytes", item))).toEqual([]);
-});
+  test("X: every byte publication keeps its consent guard; derived writes are sealed by the store's lineage check", () => {
+    expect(byteGuards.flatMap((item) => guardProblems(source, "derived bytes", item))).toEqual([]);
+  });
 
-test("J: render kinds, media drafts, after-act steps and work ports are reviewed", () => {
-  expect(inventoryProblems(jobs, jobReviews, source)).toEqual([]);
-});
+  test("J: render kinds, media drafts, after-act steps and work ports are reviewed", () => {
+    expect(inventoryProblems(jobs, jobReviews, source)).toEqual([]);
+  });
 
-test("P: direct callers of the consent primitives have a current review", () => {
-  expect(inventoryProblems(primitives, primitiveReviews, source)).toEqual([]);
-});
+  test("P: direct callers of the consent primitives have a current review", () => {
+    expect(inventoryProblems(primitives, primitiveReviews, source)).toEqual([]);
+  });
 
-test("hosted text callers and individual audio reader registrations cannot evade review", () => {
-  expect(tasks).toContain("task audio/cut/read/continuity/audio/primary");
-  const text = `import { runHostedTextCall as invoke } from "./hosted-text-call.ts"; function rogue() { invoke({ callModel: () => send() }); }`;
-  const added = sendSites([{ file: "new-hosted.ts", sf: parse("new-hosted.ts", text) }]);
-  expect(inventoryProblems(added.map((site) => site.key), {}, () => text))
-    .toEqual(["send new-hosted.ts#rogue runHostedTextCall: not reviewed for recording consent"]);
-});
+  test("hosted text callers and individual audio reader registrations cannot evade review", () => {
+    expect(tasks).toContain("task audio/cut/read/continuity/audio/primary");
+    const text = `import { runHostedTextCall as invoke } from "./hosted-text-call.ts"; function rogue() { invoke({ callModel: () => send() }); }`;
+    const added = sendSites([{ file: "new-hosted.ts", sf: parse("new-hosted.ts", text) }]);
+    expect(inventoryProblems(added.map((site) => site.key), {}, () => text))
+      .toEqual(["send new-hosted.ts#rogue runHostedTextCall: not reviewed for recording consent"]);
+  });
 
-test("each family rejects an added, unguarded or unclassified surface", async () => {
-  expect([...artifactTypeSchema.options, "new-audio"].filter((type) => !Object.hasOwn(STUDIO_RECORDING_LINEAGE, type)))
-    .toEqual(["new-audio"]);
+  test("each family rejects an added, unguarded or unclassified surface", async () => {
+    expect([...artifactTypeSchema.options, "new-audio"].filter((type) => !Object.hasOwn(STUDIO_RECORDING_LINEAGE, type)))
+      .toEqual(["new-audio"]);
 
-  const builderFile = `${PIPELINE}/stage-calls.ts`;
-  const builderText = `${source(builderFile)}\nexport function addedPath() { return "new"; }`;
-  const builderCatalog = catalog.map((entry) => entry.file === builderFile ? { file: builderFile, sf: parse(builderFile, builderText) } : entry);
-  expect(inventoryProblems(exportedPathBuilders(builderCatalog), pathReviews, source))
-    .toContain("path addedPath: not reviewed for recording consent");
-  const decisionText = `function rogue(tx) { tx.create(studioStageCallPath(), {}); }`;
-  const decisionCatalog = [{ file: "new-decision.ts", sf: parse("new-decision.ts", decisionText) }];
-  expect(inventoryProblems(decisionWriters(decisionCatalog, pathReviews), {}, () => decisionText))
-    .toEqual(["decision new-decision.ts#rogue: not reviewed for recording consent"]);
+    const builderFile = `${PIPELINE}/stage-calls.ts`;
+    const builderText = `${source(builderFile)}\nexport function addedPath() { return "new"; }`;
+    const builderCatalog = catalog.map((entry) => entry.file === builderFile ? { file: builderFile, sf: parse(builderFile, builderText) } : entry);
+    expect(inventoryProblems(exportedPathBuilders(builderCatalog), pathReviews, source))
+      .toContain("path addedPath: not reviewed for recording consent");
+    const decisionText = `function rogue(tx) { tx.create(studioStageCallPath(), {}); }`;
+    const decisionCatalog = [{ file: "new-decision.ts", sf: parse("new-decision.ts", decisionText) }];
+    expect(inventoryProblems(decisionWriters(decisionCatalog, pathReviews), {}, () => decisionText))
+      .toEqual(["decision new-decision.ts#rogue: not reviewed for recording consent"]);
 
-  const badHook = `export const stage = { async agentContext() { return { kind: "words", value: {} }; } };`;
-  expect(hookProblems([{ key: "hook audio new agentContext", file: "new-hook.ts", medium: "audio", stage: "new", hook: "agentContext", value: null }], () => badHook))
-    .toEqual(["hook audio new agentContext: agentContext return has no lineage"]);
-  const badArrowHook = `export const stage = { agentContext: async () => ({ kind: "words", value: {} }) };`;
-  expect(hookProblems([{ key: "hook audio new agentContext", file: "new-hook.ts", medium: "audio", stage: "new", hook: "agentContext", value: null }], () => badArrowHook))
-    .toEqual(["hook audio new agentContext: agentContext return has no lineage"]);
-  const addFile = parse("new-add.ts", `function assemble() { add("kind", "id", {}); }`);
-  expect(addProblems(namedScope(addFile, "assemble"))).toEqual(["agent add: each material item must supply four arguments"]);
+    const badHook = `export const stage = { async agentContext() { return { kind: "words", value: {} }; } };`;
+    expect(hookProblems([{ key: "hook audio new agentContext", file: "new-hook.ts", medium: "audio", stage: "new", hook: "agentContext", value: null }], () => badHook))
+      .toEqual(["hook audio new agentContext: agentContext return has no lineage"]);
+    const badArrowHook = `export const stage = { agentContext: async () => ({ kind: "words", value: {} }) };`;
+    expect(hookProblems([{ key: "hook audio new agentContext", file: "new-hook.ts", medium: "audio", stage: "new", hook: "agentContext", value: null }], () => badArrowHook))
+      .toEqual(["hook audio new agentContext: agentContext return has no lineage"]);
+    const addFile = parse("new-add.ts", `function assemble() { add("kind", "id", {}); }`);
+    expect(addProblems(namedScope(addFile, "assemble"))).toEqual(["agent add: each material item must supply four arguments"]);
 
-  const sendText = `function rogue() { callStudioModel(db, address, claim, request, port, {}); }`;
-  const badSend = sendSites([{ file: "new-send.ts", sf: parse("new-send.ts", sendText) }]);
-  expect(sendGuardProblems(badSend)).toEqual(["send new-send.ts#rogue callStudioModel: missing callerGuard"]);
+    const sendText = `function rogue() { callStudioModel(db, address, claim, request, port, {}); }`;
+    const badSend = sendSites([{ file: "new-send.ts", sf: parse("new-send.ts", sendText) }]);
+    expect(sendGuardProblems(badSend)).toEqual(["send new-send.ts#rogue callStudioModel: missing callerGuard"]);
 
-  const renderKinds = [...studioEditorialRenderSchema.innerType().shape.kind.options, "unreviewed"];
-  expect(inventoryProblems(jobSurfaces(source, renderKinds), jobReviews, source))
-    .toContain("render unreviewed: not reviewed for recording consent");
+    const renderKinds = [...studioEditorialRenderSchema.innerType().shape.kind.options, "unreviewed"];
+    expect(inventoryProblems(jobSurfaces(source, renderKinds), jobReviews, source))
+      .toContain("render unreviewed: not reviewed for recording consent");
 
-  const primitiveText = `import { studioAudioReviewConsent as check } from "./consent.ts"; function rogue() { check(); }`;
-  const badPrimitive = primitiveCallers([{ file: "new-caller.ts", sf: parse("new-caller.ts", primitiveText) }]);
-  expect(inventoryProblems(badPrimitive, {}, () => primitiveText))
-    .toEqual(["primitive new-caller.ts#rogue studioAudioReviewConsent: not reviewed for recording consent"]);
-});
+    const primitiveText = `import { studioAudioReviewConsent as check } from "./consent.ts"; function rogue() { check(); }`;
+    const badPrimitive = primitiveCallers([{ file: "new-caller.ts", sf: parse("new-caller.ts", primitiveText) }]);
+    expect(inventoryProblems(badPrimitive, {}, () => primitiveText))
+      .toEqual(["primitive new-caller.ts#rogue studioAudioReviewConsent: not reviewed for recording consent"]);
+  });
 
-test("deleting one review in every family fails its real inventory", async () => {
-  const families: readonly [readonly string[], Readonly<Record<string, Review>>][] = [
-    [builders, pathReviews], [decisions, decisionReviews], [hooks.map((hook) => hook.key), hookReviews], [tasks, taskReviews],
-    [sends.map((site) => site.key), sendReviews],
-    [jobs, jobReviews], [primitives, primitiveReviews],
-  ];
-  for (const [actual, reviewedEntries] of families) {
-    const removed = actual[0]!;
-    const mutated = { ...reviewedEntries };
-    delete mutated[removed];
-    expect(inventoryProblems(actual, mutated, source)).toContain(`${removed}: not reviewed for recording consent`);
-  }
-});
+  test("deleting one review in every family fails its real inventory", async () => {
+    const families: readonly [readonly string[], Readonly<Record<string, Review>>][] = [
+      [builders, pathReviews], [decisions, decisionReviews], [hooks.map((hook) => hook.key), hookReviews], [tasks, taskReviews],
+      [sends.map((site) => site.key), sendReviews],
+      [jobs, jobReviews], [primitives, primitiveReviews],
+    ];
+    for (const [actual, reviewedEntries] of families) {
+      const removed = actual[0]!;
+      const mutated = { ...reviewedEntries };
+      delete mutated[removed];
+      expect(inventoryProblems(actual, mutated, source)).toContain(`${removed}: not reviewed for recording consent`);
+    }
+  });
 });
