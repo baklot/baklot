@@ -1,6 +1,7 @@
 import type { Page } from "playwright";
 import type { StudioInvitedRole } from "../../../packages/core/src/studio/invitation.ts";
 import { openBrowserSession, type BrowserSession } from "./browser.ts";
+import type { StudioLocalStack } from "../server/local-stack.ts";
 import type { LaneStack } from "./lanes.ts";
 
 export interface InvitedReviewer {
@@ -69,15 +70,62 @@ export async function inviteAndSignIn(stack: LaneStack, role: StudioInvitedRole)
   }
 }
 
-/** Enroll the virtual authenticator already installed by openBrowserSession in this page's context. */
-export async function addVirtualPasskey(page: Page): Promise<string> {
+/** What signing in again reads from a stack: the capture that holds the sign-in code the studio emails. */
+export type SignInMail = Pick<StudioLocalStack, "resend">;
+
+/** What the passkey screen says, in place of its button, when the sign-in is older than the fresh window (L71). */
+const SIGN_IN_AGAIN = "Sign in again to add a passkey.";
+
+/**
+ * Signs the page's account out and in again with a new emailed code, as a person does when the passkey screen asks. The
+ * screen's own "Sign in again" link cannot do it: a session that is still valid is carried on to the page the link names,
+ * with no sign-in. Only a message that arrived after this send is read, so the code typed is always the new one.
+ */
+async function signInAgain(page: Page, mail: SignInMail): Promise<void> {
+  const email = await page.evaluate(async () => {
+    const response = await fetch("/auth/session");
+    if (!response.ok) throw new Error(`session: http ${response.status}`);
+    const body: unknown = await response.json();
+    if (typeof body !== "object" || body === null || !("email" in body) || typeof body.email !== "string") throw new Error("session has no email");
+    return body.email;
+  });
+  await page.click('button[data-action="sign-out"]');
+  await page.waitForSelector('main[data-screen="signin"][data-ready="true"]');
+  const before = mail.resend.messages().length;
+  await page.fill("#email", email);
+  await page.click('form[data-action="send-code"] button[type="submit"]');
+  await page.waitForSelector('form[data-action="sign-in"]:not([hidden])');
+  const message = mail.resend.messages().slice(before).filter((entry) => entry.to === email).at(-1);
+  const code = message === undefined ? undefined : /\b(\d{8})\b/.exec(message.text)?.[1];
+  if (code === undefined) throw new Error(`no sign-in code was mailed to ${email}`);
+  await page.fill("#code", code);
+  await page.click('form[data-action="sign-in"] button[type="submit"]');
+  await page.waitForURL(/\/account\/passkey(?:\?.*)?$/, { timeout: 20_000 });
+  await page.waitForSelector('main[data-screen="passkey"][data-ready="true"]');
+}
+
+/**
+ * Enroll the virtual authenticator already installed by openBrowserSession in this page's context.
+ *
+ * Enrollment needs a sign-in younger than ten minutes (L71, FRESH_WINDOW_MS). A page that signed in earlier in a long run, as
+ * the shared lane stack's does, finds the passkey screen saying "Sign in again to add a passkey." and offering no button.
+ * Given `mail`, the capture of the stack the page is on, this signs in again as a person does and then enrols. Without it a
+ * page in that state stops here by name: nothing waits on a button the page does not offer.
+ */
+export async function addVirtualPasskey(page: Page, mail?: SignInMail): Promise<string> {
   const origin = new URL(page.url()).origin;
   await page.goto(`${origin}/account/passkey`, { waitUntil: "load" });
   await page.waitForSelector('main[data-screen="passkey"][data-ready="true"]');
-  // The page offers the button only on a fresh sign-in. Without it, say so now: a click would wait out its own timeout, and the
-  // answer's timeout would fire first and read as a request that never came.
+  // The page offers the button only on a fresh sign-in. A page that signed in earlier signs in again when it was given the mail
+  // capture; without it, say so now: a click would wait out its own timeout, and the answer's timeout would fire first and read
+  // as a request that never came.
   const add = page.getByRole("button", { name: "Add a passkey" });
-  if (await add.count() === 0) throw new Error(`the passkey page has no Add a passkey button, so the sign-in is no longer fresh: ${(await page.locator("main").innerText()).replace(/\s+/g, " ")}`);
+  if (await add.count() === 0) {
+    const said = (await page.locator("main").innerText()).replace(/\s+/g, " ").trim();
+    if (!said.includes(SIGN_IN_AGAIN)) throw new Error(`the passkey screen has no Add a passkey button and does not ask to sign in again: ${said}`);
+    if (mail === undefined) throw new Error(`the passkey screen asks to sign in again, and this page was given no mail capture to read the new code from: ${said}`);
+    await signInAgain(page, mail);
+  }
   const answer = page.waitForResponse((response) => new URL(response.url()).pathname === "/account/passkeys/verify", { timeout: 20_000 });
   const settled = answer.then(() => undefined, () => undefined);
   await add.click();

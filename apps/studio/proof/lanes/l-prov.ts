@@ -60,7 +60,7 @@ import { addVirtualPasskey } from "../review-helpers.ts";
 
 export const name = "l-prov";
 const exec = promisify(execFile);
-const FAL_KEY = "fal-lane-fixture-key";
+export const FAL_KEY = "fal-lane-fixture-key";
 const KIE_KEY = "kie-lane-fixture-key";
 const ATLAS_KEY = "atlas-lane-fixture-key";
 const REFERRAL = "https://example.invalid/kie-affiliate";
@@ -100,7 +100,8 @@ export async function createProviderLaneFakes(): Promise<ProviderLaneFakes> {
   const audio = new Uint8Array(Buffer.from((await exec("ffmpeg", ["-nostdin", "-v", "error", "-f", "lavfi", "-i", "anullsrc=r=44100:cl=mono", "-t", "0.2", "-f", "mp3", "pipe:1"], { encoding: "buffer", maxBuffer: 1024 * 1024 })).stdout));
   const lipSyncAudio = new Uint8Array(Buffer.from((await exec("ffmpeg", ["-nostdin", "-v", "error", "-f", "lavfi", "-i", "anullsrc=r=44100:cl=mono", "-t", "2", "-f", "mp3", "pipe:1"], { encoding: "buffer", maxBuffer: 1024 * 1024 })).stdout));
   const video = new Uint8Array(Buffer.from((await exec("ffmpeg", ["-nostdin", "-v", "error", "-f", "lavfi", "-i", "color=c=black:s=320x180:r=24", "-t", "5", "-c:v", "libx264", "-pix_fmt", "yuv420p", "-movflags", "frag_keyframe+empty_moov", "-f", "mp4", "pipe:1"], { encoding: "buffer", maxBuffer: 2 * 1024 * 1024 })).stdout));
-  const fal = createFalWireFake({ apiKey: FAL_KEY, statusScript: ["COMPLETED"], imageBytes: (_path, width, height) => syntheticPng(width, height) });
+  // A queue result records no size, and the fake then asks for one pixel. A still edit keeps its input's size: the lane's pictures are 320 by 180.
+  const fal = createFalWireFake({ apiKey: FAL_KEY, statusScript: ["COMPLETED"], imageBytes: (_path, width, height) => width === 1 && height === 1 ? syntheticPng(320, 180) : syntheticPng(width, height) });
   const atlasCloud = createAtlasWireFake();
   let syntheticAtlas: AtlasWireFake | null = null;
   let syntheticKie: KieWireFake | null = null;
@@ -214,7 +215,7 @@ async function view<T>(page: Page, path: string): Promise<T> {
     return response.json();
   }, path) as Promise<T>;
 }
-async function saveKey(page: Page, origin: string, provider: string, key: string): Promise<StudioProviderPageView> {
+export async function saveKey(page: Page, origin: string, provider: string, key: string): Promise<StudioProviderPageView> {
   await visit(page, `${origin}/account/providers/${provider}`, "provider");
   const form = `form[data-action="save-key"][data-provider="${provider}"]`;
   const answered = page.waitForResponse((response) => new URL(response.url()).pathname === "/account/keys/save");
@@ -310,7 +311,7 @@ async function requireIdle(db: StateDatabase, address: StudioAddress, step: stri
   if (actions.length > 0) throw new Error(`${step} at ${address.productionId} cannot start; outstanding actions: ${JSON.stringify(actions)}`);
 }
 
-async function inputImage(stack: LaneStack): Promise<StudioInputRef> {
+export async function inputImage(stack: LaneStack): Promise<StudioInputRef> {
   const { db, media } = stack.local.deps;
   if (!media) throw new Error("local media store unavailable");
   const address = { accountId: stack.accountId, productionId: stack.productionId };
@@ -330,7 +331,7 @@ async function libraryInputImage(stack: LaneStack, address: StudioAddress, expec
   return { artifactId, revision: 1, digest: stored.digest, mediaType: "image/png", durationSeconds: null };
 }
 
-function stillEditInput(base: StudioInputRef, id: string): StudioMediaJobInput {
+export function stillEditInput(base: StudioInputRef, id: string): StudioMediaJobInput {
   return {
     operationClass: "still-edit", unit: { kind: "test", id }, stationId: "sources", scope: null,
     draft: { kind: "image_edit", base, instruction: "Change the light", area: null },
@@ -391,7 +392,7 @@ async function proofMediaBudget(db: StateDatabase, address: StudioAddress, input
   return budgetId;
 }
 
-async function drive(stack: LaneStack, address: StudioAddress, input: StudioMediaJobInput) {
+export async function drive(stack: LaneStack, address: StudioAddress, input: StudioMediaJobInput) {
   const db = stack.local.deps.db;
   const step = `media ${input.operationClass}/${input.unit.id}`;
   await requireIdle(db, address, step);
@@ -471,7 +472,7 @@ export async function run(initial: LaneStack): Promise<readonly string[]> {
   const api = `/api/studio/productions/${encodeURIComponent(stack.productionId)}`;
   const lines: string[] = [`starter outstanding: ${JSON.stringify(starterActions)}; provider jobs use a separate commissioned production`];
   lines.push("media prices: the run stands in for the owner confirming a separate $1.00 limit for each local fixture request");
-  await addVirtualPasskey(page);
+  await addVirtualPasskey(page, stack.local);
   await visit(page, `${origin}/account/keys`, "providers");
   const providers = await view<StudioProvidersView>(page, "/api/studio/account/providers?category=video");
   const labels = await page.locator('nav.rail-links[aria-label="Categories"] a').allTextContents();
