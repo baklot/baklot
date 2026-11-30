@@ -1,5 +1,5 @@
 import type { StateDatabase, StateTransaction } from "../../../packages/pipeline/src/hosted/production-state.ts";
-import { isStudioLiveRecord, readStudioLiveHead, studioLiveTouchOf } from "../../../packages/pipeline/src/hosted/studio/live-feed.ts";
+import { isStudioLiveRecord, studioLiveHeadPath, studioLiveTouchOf } from "../../../packages/pipeline/src/hosted/studio/live-feed.ts";
 import type { StudioAddress } from "../../../packages/pipeline/src/hosted/studio/controller-core.ts";
 
 export interface CommittedWrite {
@@ -8,22 +8,29 @@ export interface CommittedWrite {
   readonly value?: unknown;
 }
 
+export interface LoggedTransaction {
+  /** What the caller's tag named when the transaction ran: a transaction started under a job's call chain carries that job's tag. */
+  readonly tag: string | null;
+  readonly writes: readonly CommittedWrite[];
+}
+
 export interface WriteLog {
-  /** Every transaction that committed, in order, with what it wrote. A body the store ran again counts once: its last run. */
-  transactions(): readonly (readonly CommittedWrite[])[];
+  /** Every transaction that committed, in order. A body the store ran again counts once: its last run. */
+  transactions(): readonly LoggedTransaction[];
 }
 
 /**
- * Records what each committed transaction of `db` wrote. The database is patched in place, so it stays the instance it was (a
- * store a stack tests with `instanceof`). Put it under the live feed: the feed's own writes are recorded too, and a reader
- * leaves them out with `isStudioLiveRecord`.
+ * Records what each committed transaction of `db` wrote, with the tag `tagOf` gives while it runs. The database is patched in place,
+ * so it stays the instance it was (a store a stack tests with `instanceof`). Put it under the live feed: the feed's own writes are
+ * recorded too, under the tag of the job whose write they follow.
  */
-export function logCommittedWrites<T extends StateDatabase>(db: T): { readonly db: T; readonly log: WriteLog } {
-  const committed: (readonly CommittedWrite[])[] = [];
+export function logCommittedWrites<T extends StateDatabase>(db: T, tagOf: () => string | null = () => null): { readonly db: T; readonly log: WriteLog } {
+  const committed: LoggedTransaction[] = [];
   const original = db.transaction.bind(db);
   Object.defineProperty(db, "transaction", {
     configurable: true,
     value: async <R>(body: (tx: StateTransaction) => Promise<R>): Promise<R> => {
+      const tag = tagOf();
       let writes: CommittedWrite[] = [];
       const attempt = async (tx: StateTransaction): Promise<R> => {
         writes = [];
@@ -36,7 +43,7 @@ export function logCommittedWrites<T extends StateDatabase>(db: T): { readonly d
       };
       Object.defineProperty(attempt, "name", { value: body.name, configurable: true });
       const result = await original(attempt);
-      if (writes.length > 0) committed.push(writes);
+      if (writes.length > 0) committed.push({ tag, writes });
       return result;
     },
   });
@@ -66,26 +73,37 @@ export function expectedLiveEntries(writes: readonly CommittedWrite[], address: 
   return [...groups.values()].map((group) => liveSignature({ stages: group.stages, kinds: [...group.kinds] }));
 }
 
-/** The transactions of the log from `from` on that wrote a record the predicate names. */
-export function writtenSince(log: WriteLog, from: number, named: (write: CommittedWrite) => boolean): readonly (readonly CommittedWrite[])[] {
-  return log.transactions().slice(from).filter((writes) => writes.some(named));
-}
-
 /**
- * What the feed owes the pages for the transactions from `from` on, against what it holds after `afterSeq`: each expected entry,
- * counted, must be there. Returns the entries still missing, empty when every write reached the feed.
+ * What the feed owes the pages for the transactions of the log, set against the entries the feed's own writes appended, counted per
+ * signature. With a tag, only the transactions that ran under that tag are owed, and only the entries written by feed writes that ran
+ * under it count: a write of another job cannot stand in for one of this job's. Returns the entries still missing, empty when every
+ * write reached the feed.
  */
-export async function missingLiveEntries(db: StateDatabase, address: StudioAddress, log: WriteLog, from: number, afterSeq: number): Promise<readonly string[]> {
-  const head = await readStudioLiveHead(db, address);
+export function missingLiveEntries(log: WriteLog, address: StudioAddress, tag?: string): readonly string[] {
+  const head = studioLiveHeadPath(address);
   const held = new Map<string, number>();
-  for (const event of head.events) if (event.seq > afterSeq) held.set(liveSignature(event), (held.get(liveSignature(event)) ?? 0) + 1);
+  let seq = 0;
+  for (const transaction of log.transactions()) {
+    const written = transaction.writes.find((write) => write.path === head && write.op !== "delete")?.value as { readonly seq: number; readonly events: readonly { readonly seq: number; readonly stages: unknown; readonly kinds: readonly string[] }[] } | undefined;
+    if (written === undefined) continue;
+    if (tag === undefined || transaction.tag === tag) {
+      for (const event of written.events) if (event.seq > seq) held.set(liveSignature(event), (held.get(liveSignature(event)) ?? 0) + 1);
+    }
+    seq = Math.max(seq, written.seq);
+  }
   const missing: string[] = [];
-  for (const writes of log.transactions().slice(from)) {
-    for (const signature of expectedLiveEntries(writes, address)) {
+  for (const transaction of log.transactions()) {
+    if (tag !== undefined && transaction.tag !== tag) continue;
+    for (const signature of expectedLiveEntries(transaction.writes, address)) {
       const left = held.get(signature) ?? 0;
       if (left > 0) held.set(signature, left - 1);
       else missing.push(signature);
     }
   }
   return missing;
+}
+
+/** The writes of the log that the predicate names, one per transaction that made one. */
+export function writesNamed(log: WriteLog, named: (write: CommittedWrite) => boolean, tag?: string): readonly CommittedWrite[] {
+  return log.transactions().filter((transaction) => (tag === undefined || transaction.tag === tag) && transaction.writes.some(named)).map((transaction) => transaction.writes.find(named)!);
 }

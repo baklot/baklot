@@ -1,3 +1,4 @@
+import { AsyncLocalStorage } from "node:async_hooks";
 import { createHash } from "node:crypto";
 import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
@@ -15,11 +16,11 @@ import { agentWorkIndexPath, agentWorkOpenPath, agentWorkPath, readAgentWork, re
 import { advanceAgentWork } from "../../../../packages/pipeline/src/hosted/studio/agent-work.ts";
 import { advanceEditorial } from "../../../../packages/pipeline/src/hosted/studio/editorial/advance.ts";
 import { editorialRenderFor } from "../../../../packages/pipeline/src/hosted/studio/editorial/renders.ts";
-import { readStudioLiveHead } from "../../../../packages/pipeline/src/hosted/studio/live-feed.ts";
 import type { StudioReviewOpened } from "../../../../packages/pipeline/src/hosted/studio/media-ports.ts";
 import { readStageCalls } from "../../../../packages/pipeline/src/hosted/studio/stage-calls.ts";
 import { readStudioArtifact, writeStudioArtifact } from "../../../../packages/pipeline/src/hosted/studio/artifact-store.ts";
-import { studioDigest } from "../../../../packages/pipeline/src/hosted/studio/contract.ts";
+import { studioDigest, type StudioRuntime } from "../../../../packages/pipeline/src/hosted/studio/contract.ts";
+import { advanceStudioProduction } from "../../../../packages/pipeline/src/hosted/studio/production-work.ts";
 import { studioAgentReviewSource } from "../../server/agent-review-source.ts";
 import { studioRuntimeOf } from "../../server/app.ts";
 import { startStudioLocalStack, type StudioLocalStack, type StudioLocalStackOptions } from "../../server/local-stack.ts";
@@ -29,6 +30,13 @@ import { SoftwareAuthenticator } from "../../test/software-authenticator.ts";
 import { loopbackRequest, type LoopbackResponse } from "../../test/support.ts";
 import { makeEditorialFixture } from "./editorial.ts";
 import { seedEditorialProduction, type SeededEditorialProduction } from "./editorial-seed.ts";
+import { MemoryStateDatabase } from "../../../../packages/pipeline/src/hosted/memory-state.ts";
+import type { StudioRouteModule } from "../../server/http.ts";
+import { watchOutbound } from "../../test/outbound-guard.ts";
+import { logCommittedWrites, missingLiveEntries, writesNamed } from "../../test/write-log.ts";
+
+/** What the editorial job's transactions are logged under, so its feed entries are counted apart from any other job's. */
+const EDITORIAL_TAG = "editorial-job";
 
 const WAIT_MS = 120_000;
 const OWNER_EMAIL = "owner@continuation.example";
@@ -51,13 +59,25 @@ export interface WorkContinuationFacts {
   readonly render: StudioEditorialRender | null;
   /** The editorial launches made for the candidate's render. */
   readonly launches: number;
-  /** The live feed's position when the candidate was recorded and when the render had finished. */
-  readonly liveBefore: number;
-  readonly liveAfter: number;
   /** Review-open mail sent through the job's composed runtime: the captured recipients. */
   readonly mailed: readonly string[];
   /** The status of the owner's price confirmation. */
   readonly confirmStatus: number;
+  /** How many committed writes settled the candidate's render (finished or failed), and the feed entries still owed for the editorial job's writes. */
+  readonly terminalWrites: number;
+  readonly missingFeed: readonly string[];
+  /** The Takes reel's revision when it was made stale at the work's finish, and when the run ended: later when the job made it again. */
+  readonly staleReelRevision: number | null;
+  /** Whether the finishing act, run against the work job's composed runtime, made the reel again. */
+  readonly reelMade: boolean;
+  readonly reelRevision: number | null;
+  /** What the run reached outside the process: Google credential reads, render worker client calls, and sockets to non-loopback hosts. */
+  readonly googleReads: number;
+  readonly renderClientCalls: number;
+  readonly remoteConnects: readonly string[];
+  /** The requests that reached the render route, and every request the run's client sent. */
+  readonly renderRouteRequests: readonly string[];
+  readonly served: readonly string[];
 }
 
 function pause(ms: number): Promise<void> {
@@ -78,7 +98,11 @@ async function until<T>(read: () => Promise<T | null | undefined>, what: string)
 
 interface Session { readonly cookie: string; readonly csrf: string; readonly accountId: string }
 
+/** Every request this run's loopback client sent, as `METHOD path`: what the server was asked. */
+let served: string[] = [];
+
 function send(stack: StudioLocalStack, method: string, path: string, input: { readonly session?: Session; readonly json?: unknown } = {}): Promise<LoopbackResponse> {
+  served.push(`${method} ${path}`);
   const headers: Record<string, string> = { origin: stack.origin };
   if (input.session !== undefined) { headers["cookie"] = input.session.cookie; headers["x-csrf-token"] = input.session.csrf; }
   const body = input.json === undefined ? undefined : Buffer.from(JSON.stringify(input.json), "utf8");
@@ -166,9 +190,20 @@ function firstCut(seed: SeededEditorialProduction): { timeline: Timeline; sound:
  */
 export async function runWorkContinuation(options: WorkContinuationOptions = {}): Promise<WorkContinuationFacts> {
   const dir = await mkdtemp(join(tmpdir(), "work-continuation-"));
+  const outbound = watchOutbound();
+  const editorialJob = new AsyncLocalStorage<string>();
+  const logged = logCommittedWrites(new MemoryStateDatabase(), () => editorialJob.getStore() ?? null);
+  served = [];
+  const renderRouteRequests: string[] = [];
+  // The no-page proof: a request that reaches the render route is recorded and refused, so the run cannot pass by asking for the render the way a page would.
+  const renderRouteTripwire: StudioRouteModule = [{
+    method: "POST", path: "/api/studio/productions/:id/stages/:stageId/render",
+    handle: (ctx) => { renderRouteRequests.push(`POST /stages/${ctx.params["stageId"] ?? "?"}/render`); ctx.json(500, { error: "the render route was reached" }); },
+  }];
   let scripted: { timeline: Timeline; sound: SoundEdit } | undefined;
   let reviewers: StudioReviewOpened | undefined;
   let release: StudioGateRelease | undefined;
+  let jobRuntime: StudioRuntime | undefined;
   // The model answers over the wire: the OpenAI and Gemini fakes the stack mounts, with the first cut as their answer.
   const answerText = () => JSON.stringify({
     documents: [
@@ -180,6 +215,8 @@ export async function runWorkContinuation(options: WorkContinuationOptions = {})
   });
   const local = await startStudioLocalStack({
     accounts: [OWNER_EMAIL, REVIEWER_EMAIL],
+    db: logged.db,
+    routes: [renderRouteTripwire],
     ...(options.bundleDir === undefined ? {} : { bundleDir: options.bundleDir }),
     ...(options.stack ?? {}),
     wireFakes: [
@@ -192,19 +229,19 @@ export async function runWorkContinuation(options: WorkContinuationOptions = {})
         const bound = bindDeployedAgentWork(release === undefined ? runtime : { ...runtime, release }, deps);
         const hosted = bound.runtime.agentExecutor;
         if (hosted === undefined) throw new Error("the deployed binding has no executor");
-        return {
-          options: bound.options,
-          runtime: {
-            ...bound.runtime,
-            agentExecutor: {
-              async run(rt, address, work, context) {
-                // A review round opened during agent work notifies through the runtime this job composed from its environment.
-                if (reviewers !== undefined) await rt.media?.notify(reviewers);
-                await hosted.run(rt, address, work, context);
-              },
+        const composed: StudioRuntime = {
+          ...bound.runtime,
+          agentExecutor: {
+            async run(rt, address, work, context) {
+              // A review round opened during agent work notifies through the runtime this job composed from its environment.
+              if (reviewers !== undefined) await rt.media?.notify(reviewers);
+              await hosted.run(rt, address, work, context);
             },
           },
         };
+        // The runtime this job composed from its environment, kept for the leg that runs the finishing act against it.
+        jobRuntime = composed;
+        return { options: bound.options, runtime: composed };
       },
     },
   });
@@ -225,12 +262,13 @@ export async function runWorkContinuation(options: WorkContinuationOptions = {})
     const restore = local.setRelease(seed.release);
     const runtime = studioRuntimeOf(local.deps);
     reviewers = { address, stageId: "cut", version: { eligibleReviewersByRole: { checker: [{ kind: "person", accountId: reviewer.accountId }] } } } as unknown as StudioReviewOpened;
+    const reelId = "reel/takes";
 
     // The launches the work job makes through its editorial port are counted at the stack's own launcher, which is the port it was handed.
     const launched: string[] = [];
     const jobs = local.deps.editorial!.jobs;
     const start = jobs.start.bind(jobs);
-    jobs.start = async (target) => { launched.push(target.renderId); return start(target); };
+    jobs.start = async (target) => { launched.push(target.renderId); return editorialJob.run(EDITORIAL_TAG, () => start(target)); };
 
     await ownerSetup(local, owner, seed.productionId, (await readAgentExecutor(db, address.accountId)).revision);
     // The input probe is what holds the First cut maker; it runs through the editorial job entry.
@@ -267,21 +305,58 @@ export async function runWorkContinuation(options: WorkContinuationOptions = {})
     if (confirmed.status !== 200) throw new Error(`the price confirmation answered ${confirmed.status}: ${confirmed.body.slice(0, 300)}`);
     const done = await until(async () => { const work = await readAgentWork(db, address, held.workId); return work?.state === "done" || work?.state === "unusable" ? work : null; }, "the First cut work");
     const candidateId = done.resultId ?? "";
-    const liveBefore = (await readStudioLiveHead(db, address)).seq;
     await local.work?.settled();
 
     let render: StudioEditorialRender | null = null;
+    let missingFeed: readonly string[] = [];
+    let terminalWrites = 0;
     if (options.editorialGroup !== false) {
       render = await until(async () => { const found = await editorialRenderFor(db, address, "cut", candidateId); return found?.state === "finished" || found?.state === "failed" ? found : null; }, "the candidate's render");
-      await until(async () => (await readStudioLiveHead(db, address)).seq > liveBefore ? true : null, "the render's live feed entry");
+      // The terminal write is the one the page needs: the render's record settled, and the feed owes the owner an entry for that very write.
+      // Only what ran under the editorial job's own call chain is counted, on both sides: another job's feed entry cannot stand in for it.
+      const settled = render;
+      terminalWrites = writesNamed(logged.log, (write) => {
+        const record = write.value as { readonly renderId?: string; readonly state?: string } | undefined;
+        return write.path.includes("/editorialRenders/") && record?.renderId === settled.renderId && (record?.state === "finished" || record?.state === "failed");
+      }, EDITORIAL_TAG).length;
+      const deadline = Date.now() + 30_000;
+      for (;;) {
+        missingFeed = missingLiveEntries(logged.log, address, EDITORIAL_TAG);
+        if (missingFeed.length === 0 || Date.now() >= deadline) break;
+        await pause(300);
+      }
     } else {
       render = await editorialRenderFor(db, address, "cut", candidateId);
     }
-    const liveAfter = (await readStudioLiveHead(db, address)).seq;
+    let staleReelRevision: number | null = null;
+    let reelMade = false;
+    if (options.editorialGroup !== false) {
+      // The Takes reel the seed made goes out of date. The finishing act, run against the runtime the work job composed from its environment, has to make it again
+      // through the render tool port that environment binds: the one leg of the job that needs a reel the seed does not hold.
+      const current = await readStudioArtifact(db, { ...address, artifactId: reelId });
+      if (current === null || current.revision.inputs === undefined) throw new Error("the seeded production has no Takes reel to make stale");
+      const written = await writeStudioArtifact(db, {
+        ...address, artifactId: reelId, type: current.pointer.type, baseRevision: current.pointer.revision, content: null, digest: current.revision.digest,
+        inputs: current.revision.inputs, inputDigest: studioDigest({ stale: current.revision.inputDigest }),
+        author: { kind: "system", component: "work-continuation" }, origin: "transform", summary: "Takes reel made stale",
+      }, { clock: () => local.deps.clock.now() });
+      staleReelRevision = written.revision;
+      if (jobRuntime === undefined) throw new Error("the work job composed no runtime");
+      const composed = jobRuntime;
+      const stepped = await withArtifactScope({ untilMs: Date.now() + WAIT_MS }, () => advanceStudioProduction(composed, address, { kind: "work_finished" }));
+      reelMade = stepped.opened.includes("reel:takes");
+    }
+    const finalReel = await readStudioArtifact(db, { ...address, artifactId: reelId });
     const mailed = local.resend.messages().filter((message) => message.to === REVIEWER_EMAIL && message.subject !== SIGN_IN_SUBJECT).map((message) => message.to);
     restore();
-    return { candidateId, workState: done.state, render, launches: launched.filter((id) => id === render?.renderId).length, liveBefore, liveAfter, mailed, confirmStatus: confirmed.status };
+    return {
+      candidateId, workState: done.state, render, launches: launched.filter((id) => id === render?.renderId).length, mailed, confirmStatus: confirmed.status,
+      terminalWrites, missingFeed, staleReelRevision, reelMade, reelRevision: finalReel?.revision.revision ?? null,
+      googleReads: outbound.googleReads(), renderClientCalls: outbound.renderClientCalls(), remoteConnects: outbound.remoteConnects(),
+      renderRouteRequests, served: [...served],
+    };
   } finally {
+    outbound.restore();
     await local.close();
     await rm(dir, { recursive: true, force: true });
   }

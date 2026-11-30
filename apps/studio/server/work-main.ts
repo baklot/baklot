@@ -273,6 +273,8 @@ export interface DeployedWorkInjection {
   readonly mediaDriver?: GcsStorageDriver;
   readonly mediaToken?: () => Promise<string>;
   readonly workToken?: () => Promise<string | null>;
+  /** The token the Cloud Run call that starts an editorial render carries. Absent: the deployed process's Google credential, as `main()` runs it. */
+  readonly editorialToken?: () => Promise<string>;
   readonly workApiOrigin?: string;
   /** A local stack passes the dispatcher that starts this job in process, so work queued during the run starts the same way. */
   readonly workDispatcher?: StudioWorkDispatcher;
@@ -386,7 +388,7 @@ async function runDeployedWork(env: Readonly<Record<string, string | undefined>>
   // The editorial port is what turns a recorded cut, sound edit, color, mix or titles candidate into a started render.
   const deps: StudioServerDeps = !ports.editorial ? mediaDeps : {
     ...mediaDeps,
-    editorial: injected.editorial ?? deployedEditorialRuntime({ project: environment.gcpProject, ...environment.editorial! }, { fetch: vendorFetch }),
+    editorial: injected.editorial ?? deployedEditorialRuntime({ project: environment.gcpProject, ...environment.editorial! }, { fetch: vendorFetch, ...(injected.editorialToken === undefined ? {} : { token: injected.editorialToken }) }),
   };
   const runtime: StudioRuntime = studioRuntimeOf(deps);
   const bound = injected.bind?.(runtime, deps, environment) ?? bindDeployedAgentWork(runtime, deps);

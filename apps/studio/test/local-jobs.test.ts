@@ -3,7 +3,7 @@ import { createCloudRunJobDispatcher } from "../../../packages/bridge/src/cloud-
 import type { StudioAgentLaunchPermit } from "../../../packages/pipeline/src/hosted/studio/agent-ports.ts";
 import { readDeployedJobConfig } from "../server/config.ts";
 import { readEditorialContinuationSettings, readStudioEditorialAssemblyUrl } from "../server/editorial-job.ts";
-import { localJobEnv, localWorkDispatcher } from "../server/local-jobs.ts";
+import { localEditorialInjection, localJobEnv, localWorkDispatcher, type LocalWorkDispatcher } from "../server/local-jobs.ts";
 import { readStudioMediaJobEnvironment } from "../server/media-job.ts";
 import * as workMain from "../server/work-main.ts";
 import { studioWorkJobPorts } from "../server/work-main.ts";
@@ -93,6 +93,49 @@ describe("the local job environment", () => {
     const env = localJobEnv({ deps: testDeps() }, "studio-work");
     for (const key of ["STUDIO_PUBLIC_ORIGIN", "STUDIO_RENDER_URL", "STUDIO_INSPECTION_URL", "STUDIO_ASSEMBLY_URL"]) {
       expect(new URL(env[key]!).hostname.endsWith(".local.test"), key).toBe(true);
+    }
+  });
+});
+
+describe("the clients the local jobs run on", () => {
+  test("the editorial job keeps its work port bound when the stack has no dispatcher of its own, and the port starts the work job in process", async () => {
+    const entry = spyOn(workMain, "startDeployedWork").mockResolvedValue(undefined);
+    try {
+      // This is the stack the editorial lane runs on: no in-process work, so no dispatcher in its deps.
+      const deps = workDeps();
+      expect(deps.workDispatcher).toBeUndefined();
+      const dispatcher = localEditorialInjection(deps).launchers?.work as LocalWorkDispatcher | undefined;
+      expect(dispatcher).toBeDefined();
+      // A render that finishes and queues claimable work asks this port: the send edge checks the permit, then the work job's entry runs here.
+      await expect(dispatcher!.dispatch(ADDRESS, permit(null, { authorize: async () => { throw new Error("permit unavailable"); } }))).rejects.toThrow("permit unavailable");
+      expect(entry).not.toHaveBeenCalled();
+      const launch = permit(null);
+      await dispatcher!.dispatch(ADDRESS, launch);
+      await dispatcher!.settled();
+      expect(entry).toHaveBeenCalledTimes(1);
+      expect(entry.mock.calls[0]![1]).toEqual(await deployedArguments(launch));
+    } finally {
+      entry.mockRestore();
+    }
+  });
+
+  test("a stack that has its own dispatcher hands the editorial job that one", () => {
+    const deps = { ...workDeps(), workDispatcher: { async dispatch() { /* the stack's own */ } } };
+    expect(localEditorialInjection(deps).launchers?.work).toBe(deps.workDispatcher);
+  });
+
+  test("the work job's render tool port is served in process, not by the worker client with a Google credential", async () => {
+    const entry = spyOn(workMain, "startDeployedWork").mockResolvedValue(undefined);
+    try {
+      const dispatcher = localWorkDispatcher(workDeps);
+      await dispatcher.dispatch(ADDRESS, permit(null));
+      await dispatcher.settled();
+      const injection = entry.mock.calls[0]![2];
+      expect(injection.renderTool).toBeDefined();
+      // The environment still binds the port by its render URL; the injected client replaces how it is served, never whether.
+      expect(readDeployedJobConfig(localJobEnv({ deps: workDeps() }, "studio-work")).work?.renderUrl).toBe("https://render.local.test");
+    } finally {
+      entry.mockRestore();
     }
   });
 });
