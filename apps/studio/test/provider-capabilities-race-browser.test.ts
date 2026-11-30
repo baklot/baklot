@@ -172,9 +172,10 @@ describe("the capability pages and the owner's home when reads answer late", () 
     await ready("providers");
     const commercial = await view<ProvidersPage>("/api/studio/account/providers");
     const nonCommercial = await view<ProvidersPage>("/api/studio/account/providers?use=non_commercial");
-    const sounds = (matrix: StudioCapabilityMatrix) => matrix.rows.find((row) => row.provider === "elevenLabs")!.cells.find((cell) => cell.kind === "sound-effects")!.state;
-    expect(sounds(commercial.matrix)).not.toBe(sounds(nonCommercial.matrix));
-    const soundCell = 'main .cap-table tr[data-cap-provider="elevenLabs"] td[data-kind="sound-effects"]';
+    // The table is drawn from the view of the use that won: its switch and its legend are that view's.
+    const legendOf = (page_: ProvidersPage) => page_.matrix.legend.map((item) => item.line);
+    expect(commercial.matrix.use).toBe("commercial");
+    expect(nonCommercial.matrix.use).toBe("non_commercial");
     const slowUse = await hold("/api/studio/account/providers", (url) => url.searchParams.get("use") === "non_commercial");
     await page.click('label[for="matrix-use-non_commercial"]');
     await slowUse.seen;
@@ -189,8 +190,8 @@ describe("the capability pages and the owner's home when reads answer late", () 
     expect({
       address: address(),
       commercial: await checked("matrix-use-commercial"),
-      sounds: await page.getAttribute(soundCell, "data-state"),
-    }).toEqual({ address: { path: "/account/providers", query: {} }, commercial: true, sounds: sounds(commercial.matrix) });
+      legend: await page.locator("main .legend dd").allTextContents(),
+    }).toEqual({ address: { path: "/account/providers", query: {} }, commercial: true, legend: legendOf(commercial) });
 
     // The home draws its productions while the coverage read is held, and the notice joins them when it answers.
     const coverage = await view<StudioCoverage>("/api/studio/account/coverage");

@@ -265,17 +265,18 @@ describe("the provider capability pages on the local stack", () => {
     await page.waitForFunction((count) => document.querySelectorAll("main .legend dd").length === count, nonCommercial.matrix.legend.length);
     expect(await page.locator("main .legend dd").allTextContents()).toEqual(nonCommercial.matrix.legend.map((item) => item.line));
     expect(await page.evaluate(() => document.activeElement?.id)).toBe("matrix-use-non_commercial");
-    const sounds = (matrix: StudioCapabilityMatrix) => matrix.rows.find((row) => row.provider === "elevenLabs")!.cells.find((cell) => cell.kind === "sound-effects")!.state;
-    expect(sounds(commercial.matrix)).toBe("non_commercial_only");
-    expect(await page.getAttribute('main .cap-table tr[data-cap-provider="elevenLabs"] td[data-kind="sound-effects"]', "data-state")).toBe(sounds(nonCommercial.matrix));
+    // Sound effects have no bound price, so the studio holds them under either use and never offers a key for them.
+    const sounds = (matrix: StudioCapabilityMatrix) => matrix.rows.find((row) => row.provider === "elevenLabs")!.cells.find((cell) => cell.kind === "sound-effects")!;
+    expect(sounds(commercial.matrix).state).toBe("held");
+    expect(sounds(nonCommercial.matrix).state).toBe("held");
+    expect(await page.getAttribute('main .cap-table tr[data-cap-provider="elevenLabs"] td[data-kind="sound-effects"]', "data-state")).toBe("held");
     expect(await page.getAttribute('main section.category a[data-action="compare-prices"]', "href")).toBe(`/account/prices?kind=${firstKind}&use=non_commercial`);
-    // Set up, from the section's link, is read for the same use: its switch says so, and its steps are that use's steps,
-    // which for non-commercial work add sound effects to ElevenLabs's step.
+    // Set up, from the section's link, is read for the same use: its switch says so, and its steps are that use's steps.
     expect(await page.getAttribute('main .cap-actions a[href^="/account/setup"]', "href")).toBe("/account/setup?use=non_commercial");
     await page.click('main .cap-actions a[href^="/account/setup"]');
     await ready("setup");
     const nonCommercialSetup = await view<StudioSetupView>("/api/studio/account/setup?use=non_commercial");
-    expect(nonCommercialSetup.steps.flatMap((step) => step.covers.map((cover) => cover.id))).toContain("sound-effects");
+    expect(nonCommercialSetup.steps.flatMap((step) => step.covers.map((cover) => cover.id))).not.toContain("sound-effects");
     expect(await page.evaluate(() => (document.querySelector("#setup-use-non_commercial") as HTMLInputElement | null)?.checked)).toBe(true);
     expect(await page.locator("main .setup-step .add-chips li").evaluateAll((chips) => chips.map((chip) => chip.getAttribute("data-kind")))).toEqual(nonCommercialSetup.steps.flatMap((step) => step.covers.map((cover) => cover.id)));
     await page.goBack();
