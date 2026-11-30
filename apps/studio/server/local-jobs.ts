@@ -1,7 +1,6 @@
 import { randomUUID } from "node:crypto";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { studioWorkJobArguments } from "../../../packages/bridge/src/cloud-run-job.ts";
 import { localInspectionRunner } from "../../../packages/bridge/src/local-inspection.ts";
 import { withStudioLiveFeed } from "../../../packages/pipeline/src/hosted/studio/live-feed.ts";
 import type { StudioWorkDispatcher } from "../../../packages/pipeline/src/hosted/studio/agent-ports.ts";
@@ -115,7 +114,9 @@ export function localWorkDispatcher(depsOf: () => StudioServerDeps, options: Loc
       const started = (async () => {
         try {
           const env = localJobEnv({ deps }, "studio-work");
-          await startDeployedWork(options.env === undefined ? env : options.env(env), studioWorkJobArguments(address, permit), { ...localWorkInjection(deps, dispatcher, flush), ...(options.bind === undefined ? {} : { bind: options.bind }) });
+          // The arguments a deployed launch sends; the dispatcher test keeps them equal to what createCloudRunJobDispatcher sends for the same permit.
+          const args = ["--account", address.accountId, "--production", address.productionId, "--attempt", permit.attemptId, "--epoch", permit.epoch ?? "none"];
+          await startDeployedWork(options.env === undefined ? env : options.env(env), args, { ...localWorkInjection(deps, dispatcher, flush), ...(options.bind === undefined ? {} : { bind: options.bind }) });
         } catch (error) {
           console.error("Local work job failed", error);
         } finally {

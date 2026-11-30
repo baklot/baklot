@@ -2,6 +2,7 @@ import { Firestore } from "@google-cloud/firestore";
 import { SecretManagerServiceClient } from "@google-cloud/secret-manager";
 import { createCloudRunJobDispatcher } from "../../../packages/bridge/src/cloud-run-job.ts";
 import type { GcsStorageDriver } from "../../../packages/core/src/gcs-driver.ts";
+import { withArtifactScope } from "../../../packages/core/src/gcs-store.ts";
 import { createHostedAgentExecutor } from "../../../packages/pipeline/src/hosted/studio/agent-hosted.ts";
 import { loadStudioAgentTasks } from "../../../packages/pipeline/src/hosted/studio/agent-instructions.ts";
 import { requestAgentWorkDispatch } from "../../../packages/pipeline/src/hosted/studio/agent-dispatch.ts";
@@ -269,7 +270,7 @@ export interface DeployedWorkInjection {
   readonly bind?: (runtime: StudioRuntime, deps: StudioServerDeps, environment: DeployedJobEnvironment) => { readonly runtime: StudioRuntime; readonly options: RunProductionWorkOptions };
 }
 
-function bindDeployedAgentWork(runtime: StudioRuntime, deps: StudioServerDeps): { readonly runtime: StudioRuntime; readonly options: RunProductionWorkOptions } {
+export function bindDeployedAgentWork(runtime: StudioRuntime, deps: StudioServerDeps): { readonly runtime: StudioRuntime; readonly options: RunProductionWorkOptions } {
   const vault = studioVault(deps);
   const executor = createHostedAgentExecutor({
     port: studioModelPortOf(deps.vendorFetch),
@@ -303,8 +304,15 @@ export function deployedAgentWorkOptions(): RunProductionWorkOptions {
   };
 }
 
+/** The job's task timeout (infra/studio/work-runner.tf): every store write the work makes runs inside one artifact scope that ends with it. */
+const WORK_TASK_TIMEOUT_MS = 900_000;
+
 /** Validates the job configuration before opening the store or reading the vault key. */
-export async function startDeployedWork(env: Readonly<Record<string, string | undefined>>, args: readonly string[], injected: DeployedWorkInjection): Promise<void> {
+export function startDeployedWork(env: Readonly<Record<string, string | undefined>>, args: readonly string[], injected: DeployedWorkInjection): Promise<void> {
+  return withArtifactScope({ untilMs: Date.now() + WORK_TASK_TIMEOUT_MS }, () => runDeployedWork(env, args, injected));
+}
+
+async function runDeployedWork(env: Readonly<Record<string, string | undefined>>, args: readonly string[], injected: DeployedWorkInjection): Promise<void> {
   const address = parseWorkAddress(args);
   const launch = args.length === 8 ? { attemptId: args[5]!, epoch: args[7] === "none" ? null : args[7]! } : undefined;
   const environment = readDeployedJobConfig(env);

@@ -1,37 +1,38 @@
+import { createHash } from "node:crypto";
 import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { withArtifactScope } from "../../../../packages/core/src/gcs-store.ts";
+import type { StudioEditorialRender } from "../../../../packages/core/src/studio/editorial-render.ts";
+import type { StudioGateRelease } from "../../../../packages/core/src/studio/gate-release.ts";
 import type { SoundEdit } from "../../../../packages/core/src/studio/documents/sound-edit.ts";
 import type { Timeline } from "../../../../packages/core/src/studio/documents/timeline.ts";
-import { requestAgentWorkDispatch } from "../../../../packages/pipeline/src/hosted/studio/agent-dispatch.ts";
-import { readAgentExecutor, setAgentExecutor } from "../../../../packages/pipeline/src/hosted/studio/agent-executor.ts";
+import { createGeminiWireFake, GEMINI_FAKE_API_KEY, GEMINI_HOST } from "../../../../packages/providers/test/wire-fakes/gemini.ts";
+import { assembleAgentContext } from "../../../../packages/pipeline/src/hosted/studio/agent-context.ts";
+import { readAgentExecutor } from "../../../../packages/pipeline/src/hosted/studio/agent-executor.ts";
 import { loadStudioAgentTasks } from "../../../../packages/pipeline/src/hosted/studio/agent-instructions.ts";
-import type { StudioAgentOutput } from "../../../../packages/pipeline/src/hosted/studio/agent-ports.ts";
 import { agentWorkIndexPath, agentWorkOpenPath, agentWorkPath, readAgentWork, readAgentWorkIndex, readAgentWorkOpen } from "../../../../packages/pipeline/src/hosted/studio/agent-records.ts";
-import { advanceAgentWork, confirmStudioEditorialHeldMake } from "../../../../packages/pipeline/src/hosted/studio/agent-work.ts";
+import { advanceAgentWork } from "../../../../packages/pipeline/src/hosted/studio/agent-work.ts";
 import { advanceEditorial } from "../../../../packages/pipeline/src/hosted/studio/editorial/advance.ts";
 import { editorialRenderFor } from "../../../../packages/pipeline/src/hosted/studio/editorial/renders.ts";
-import type { StudioEditorialRender } from "../../../../packages/core/src/studio/editorial-render.ts";
 import { readStudioLiveHead } from "../../../../packages/pipeline/src/hosted/studio/live-feed.ts";
 import type { StudioReviewOpened } from "../../../../packages/pipeline/src/hosted/studio/media-ports.ts";
 import { readStageCalls } from "../../../../packages/pipeline/src/hosted/studio/stage-calls.ts";
-import { studioEditorialHeldMake, studioEditorialHeldMakeStartsDetailed } from "../../../../packages/pipeline/src/hosted/studio/starts.ts";
+import { readStudioArtifact, writeStudioArtifact } from "../../../../packages/pipeline/src/hosted/studio/artifact-store.ts";
 import { studioDigest } from "../../../../packages/pipeline/src/hosted/studio/contract.ts";
+import { studioAgentReviewSource } from "../../server/agent-review-source.ts";
 import { studioRuntimeOf } from "../../server/app.ts";
-import { productionBudgetPath } from "../../../../packages/pipeline/src/hosted/budget-state.ts";
-import { hostedCredentialDocumentId } from "../../../../packages/pipeline/src/hosted/credential-identity.ts";
-import { operationClassSettingsPath } from "../../../../packages/pipeline/src/hosted/operation-class-settings.ts";
-import { accountPath, type StudioAccountRecord } from "../../server/identity.ts";
-import { deployedAgentWorkOptions } from "../../server/work-main.ts";
-import { startStudioLocalStack, type StudioLocalStackOptions } from "../../server/local-stack.ts";
+import { startStudioLocalStack, type StudioLocalStack, type StudioLocalStackOptions } from "../../server/local-stack.ts";
+import { SIGN_IN_SUBJECT } from "../../server/sign-in-mail.ts";
+import { bindDeployedAgentWork } from "../../server/work-main.ts";
+import { SoftwareAuthenticator } from "../../test/software-authenticator.ts";
+import { loopbackRequest, type LoopbackResponse } from "../../test/support.ts";
 import { makeEditorialFixture } from "./editorial.ts";
 import { seedEditorialProduction, type SeededEditorialProduction } from "./editorial-seed.ts";
 
 const WAIT_MS = 120_000;
 const OWNER_EMAIL = "owner@continuation.example";
 const REVIEWER_EMAIL = "reviewer@continuation.example";
-const REVIEWER_ID = "acct_reviewer_continuation";
 const SHOT_FRAMES = { SH001: 29, SH002: 32, SH003: 29 } as const;
 const CUT_FRAMES = SHOT_FRAMES.SH001 + SHOT_FRAMES.SH002 + SHOT_FRAMES.SH003;
 
@@ -48,13 +49,15 @@ export interface WorkContinuationFacts {
   readonly workState: string | undefined;
   /** The render record for the candidate, or null when nothing started one. */
   readonly render: StudioEditorialRender | null;
-  /** The editorial launches the work job made for the candidate's render. */
+  /** The editorial launches made for the candidate's render. */
   readonly launches: number;
   /** The live feed's position when the candidate was recorded and when the render had finished. */
   readonly liveBefore: number;
   readonly liveAfter: number;
   /** Review-open mail sent through the job's composed runtime: the captured recipients. */
   readonly mailed: readonly string[];
+  /** The status of the owner's price confirmation. */
+  readonly confirmStatus: number;
 }
 
 function pause(ms: number): Promise<void> {
@@ -71,6 +74,68 @@ async function until<T>(read: () => Promise<T | null | undefined>, what: string)
     if (Date.now() >= end) throw new Error(`${what} did not happen within ${WAIT_MS} ms`);
     await pause(200);
   }
+}
+
+interface Session { readonly cookie: string; readonly csrf: string; readonly accountId: string }
+
+function send(stack: StudioLocalStack, method: string, path: string, input: { readonly session?: Session; readonly json?: unknown } = {}): Promise<LoopbackResponse> {
+  const headers: Record<string, string> = { origin: stack.origin };
+  if (input.session !== undefined) { headers["cookie"] = input.session.cookie; headers["x-csrf-token"] = input.session.csrf; }
+  const body = input.json === undefined ? undefined : Buffer.from(JSON.stringify(input.json), "utf8");
+  if (body !== undefined) { headers["content-type"] = "application/json"; headers["content-length"] = String(body.length); }
+  return loopbackRequest(stack.port, { method, path, headers, body });
+}
+
+function field(response: LoopbackResponse, name: string): string {
+  const value: unknown = Reflect.get(JSON.parse(response.body) as object, name);
+  if (typeof value !== "string") throw new Error(`the reply to ${response.status} has no ${name}: ${response.body.slice(0, 200)}`);
+  return value;
+}
+
+function mustBe(response: LoopbackResponse, status: number, what: string): LoopbackResponse {
+  if (response.status !== status) throw new Error(`${what} answered ${response.status}: ${response.body.slice(0, 300)}`);
+  return response;
+}
+
+/** Signs an address in the way a person does: the mailed code, then the session read back from the server. */
+async function signIn(stack: StudioLocalStack, email: string): Promise<Session> {
+  const sentAfter = stack.resend.messages().length;
+  mustBe(await send(stack, "POST", "/auth/code", { json: { email } }), 202, "requesting a sign-in code");
+  const code = await until(async () => {
+    const mail = stack.resend.messages().slice(sentAfter).filter((item) => item.to === email && item.subject === SIGN_IN_SUBJECT).at(-1);
+    return mail === undefined ? null : /\b([0-9]{8})\b/.exec(mail.text)?.[1] ?? null;
+  }, "the sign-in mail");
+  const verified = mustBe(await send(stack, "POST", "/auth/verify", { json: { email, code } }), 200, "verifying the code");
+  const setCookie = String(verified.headers["set-cookie"] ?? "");
+  const token = /baklot-studio=([^;]+)/.exec(setCookie)?.[1];
+  if (token === undefined) throw new Error("no session cookie");
+  const cookie = `baklot-studio=${token}`;
+  const current = mustBe(await loopbackRequest(stack.port, { method: "GET", path: "/auth/session", headers: { cookie, origin: stack.origin } }), 200, "reading the session");
+  return { cookie, csrf: field(current, "csrfToken"), accountId: field(current, "accountId") };
+}
+
+/** The owner's setup, through the routes the account pages post to: a passkey, both provider keys, the limits and the executor. */
+async function ownerSetup(stack: StudioLocalStack, session: Session, productionId: string, executorRevision: number): Promise<void> {
+  const rp = { rpId: stack.deps.config.relyingPartyId, origin: stack.origin };
+  const begun = mustBe(await send(stack, "POST", "/account/passkeys/options", { session, json: {} }), 200, "starting the passkey");
+  const reply: unknown = JSON.parse(begun.body);
+  const options: unknown = typeof reply === "object" && reply !== null && "options" in reply ? reply.options : null;
+  const challenge: unknown = typeof options === "object" && options !== null && "challenge" in options ? options.challenge : null;
+  if (typeof challenge !== "string") throw new Error("the passkey reply has no challenge");
+  const authenticator = new SoftwareAuthenticator();
+  const registered = authenticator.register({ challenge, ...rp });
+  mustBe(await send(stack, "POST", "/account/passkeys/verify", { session, json: { challengeId: field(begun, "challengeId"), response: registered } }), 200, "enrolling the passkey");
+  // One provider's key, so the model is the one whose fake carries the cut.
+  for (const [provider, key] of [["gemini", GEMINI_FAKE_API_KEY]] as const) {
+    const step = mustBe(await send(stack, "POST", "/account/keys/save/options", { session, json: { provider, keyDigest: createHash("sha256").update(key).digest("hex") } }), 200, `starting the ${provider} key`);
+    const response = authenticator.assert({ challenge: field(step, "webAuthnChallenge"), ...rp });
+    mustBe(await send(stack, "POST", "/account/keys/save", { session, json: { stepId: field(step, "stepId"), provider, key, response } }), 200, `saving the ${provider} key`);
+  }
+  const limits = { productionId, productionBudgetMicros: 20_000_000, stageBudgets: {}, caps: { "agent-authoring": 120_000, "model-review": 30_000 } };
+  const limitStep = mustBe(await send(stack, "POST", "/account/limits/options", { session, json: limits }), 200, "starting the limits");
+  const limitResponse = authenticator.assert({ challenge: field(limitStep, "webAuthnChallenge"), ...rp });
+  mustBe(await send(stack, "POST", "/account/limits", { session, json: { challengeId: field(limitStep, "challengeId"), response: limitResponse } }), 200, "saving the limits");
+  mustBe(await send(stack, "POST", "/account/agents/executor", { session, json: { executor: "studio", expectedRevision: executorRevision } }), 200, "choosing the studio executor");
 }
 
 /** The first cut the scripted editor hands in: each shot on its line, in order. */
@@ -94,74 +159,72 @@ function firstCut(seed: SeededEditorialProduction): { timeline: Timeline; sound:
 }
 
 /**
- * Hosted agent work records a First cut on a local stack that runs the deployed work job's entry and the deployed editorial job's entry,
- * with no page open and no request made: the scripted editor stands where the model would, and everything after it is the deployed code.
- * It returns what happened; callers assert on it, or print it as lane lines.
+ * Hosted agent work records a First cut on a local stack that runs the deployed work job's entry (`startDeployedWork`) and the deployed
+ * editorial job's entry (`runStudioEditorialJob`), with no stage page open. The owner's setup and price confirmation go through the same
+ * routes the pages post to; the only scripted part is the model's answer, which stands where the model call would. It returns what
+ * happened; callers assert on it, or print it as lane lines.
  */
 export async function runWorkContinuation(options: WorkContinuationOptions = {}): Promise<WorkContinuationFacts> {
   const dir = await mkdtemp(join(tmpdir(), "work-continuation-"));
-  const mailed: string[] = [];
   let scripted: { timeline: Timeline; sound: SoundEdit } | undefined;
   let reviewers: StudioReviewOpened | undefined;
+  let release: StudioGateRelease | undefined;
+  // The model answers over the wire: the OpenAI and Gemini fakes the stack mounts, with the first cut as their answer.
+  const answerText = () => JSON.stringify({
+    documents: [
+      { artifactId: "timeline", operations: [{ op: "set", path: "", from: null, before: null, value: scripted?.timeline ?? null }] },
+      { artifactId: "sound-edit", operations: [{ op: "set", path: "", from: null, before: null, value: scripted?.sound ?? null }] },
+    ],
+    expectedEffects: ["The accepted takes, narration and music are placed in the cut."],
+    answers: [],
+  });
   const local = await startStudioLocalStack({
-    accounts: [OWNER_EMAIL],
+    accounts: [OWNER_EMAIL, REVIEWER_EMAIL],
     ...(options.bundleDir === undefined ? {} : { bundleDir: options.bundleDir }),
     ...(options.stack ?? {}),
+    wireFakes: [
+      { host: GEMINI_HOST, fetch: (input, init) => createGeminiWireFake({ answerText: answerText() }).fetch(input, init) },
+    ],
     inProcessWork: {
       ...(options.editorialGroup === false ? { env: (env: Record<string, string>) => { const { STUDIO_EDITORIAL_JOB: _job, STUDIO_ASSEMBLY_URL: _url, ...rest } = env; return rest; } } : {}),
-      bind: (runtime) => ({
-        runtime: {
-          ...runtime,
-          agentExecutor: {
-            async run(rt, _address, work, context) {
-              if (work.stageId !== "cut" || work.kind !== "make" || scripted === undefined) throw new Error(`unexpected ${work.stageId} ${work.kind} work`);
-              // A review round opened during agent work notifies through the runtime this job composed from its environment.
-              if (reviewers !== undefined) await rt.media?.notify(reviewers);
-              const output: StudioAgentOutput = {
-                workId: work.workId, answerDigest: `sha256:${"1".repeat(64)}`, kind: "made",
-                made: {
-                  documents: [
-                    { artifactId: "timeline", operations: [{ op: "set", path: "", from: null, before: null, value: scripted.timeline as never }] },
-                    { artifactId: "sound-edit", operations: [{ op: "set", path: "", from: null, before: null, value: scripted.sound as never }] },
-                  ],
-                  expectedEffects: ["The accepted takes, narration and music are placed in the cut."],
-                },
-                answers: [],
-                executor: { kind: "hosted", provider: null, model: null, clientId: null, promptDigest: "sha256:scripted" },
-              };
-              await context.complete(output);
+      bind: (runtime, deps) => {
+        // The deployed executor, vault and recorder. The seeded production runs under a test release, which the job's runtime reads too.
+        const bound = bindDeployedAgentWork(release === undefined ? runtime : { ...runtime, release }, deps);
+        const hosted = bound.runtime.agentExecutor;
+        if (hosted === undefined) throw new Error("the deployed binding has no executor");
+        return {
+          options: bound.options,
+          runtime: {
+            ...bound.runtime,
+            agentExecutor: {
+              async run(rt, address, work, context) {
+                // A review round opened during agent work notifies through the runtime this job composed from its environment.
+                if (reviewers !== undefined) await rt.media?.notify(reviewers);
+                await hosted.run(rt, address, work, context);
+              },
             },
           },
-        },
-        options: deployedAgentWorkOptions(),
-      }),
+        };
+      },
     },
   });
   try {
+    const owner = await signIn(local, OWNER_EMAIL);
+    const reviewer = await signIn(local, REVIEWER_EMAIL);
     const fixture = await makeEditorialFixture(dir);
-    const seed = await seedEditorialProduction({ local, accountId: "continuation-owner" } as never, fixture);
+    const seed = await seedEditorialProduction({ local, accountId: owner.accountId } as never, fixture);
     scripted = firstCut(seed);
+    // The production's agent-authoring route permits the one model whose wire fake carries the cut.
+    const route = await readStudioArtifact(local.deps.db, { accountId: seed.accountId, productionId: seed.productionId, artifactId: "routing/class/agent-authoring" });
+    if (route === null) throw new Error("the seeded production has no agent-authoring route");
+    const routing = { schemaVersion: 1, scope: { kind: "class", operationClass: "agent-authoring" }, rules: { permitted: [{ provider: "gemini", model: "gemini-3.5-flash-lite" }], mode: "cheapest_eligible", fallback: false, estimates: false } };
+    await writeStudioArtifact(local.deps.db, { accountId: seed.accountId, productionId: seed.productionId, artifactId: route.pointer.artifactId, type: "routing", baseRevision: route.pointer.revision, content: routing, author: { kind: "system", component: "work-continuation" }, origin: "transform", summary: "Agent route", inputs: [], inputDigest: studioDigest(routing) }, { clock: () => local.deps.clock.now() });
+    release = seed.release;
     const address = { accountId: seed.accountId, productionId: seed.productionId };
     const db = local.deps.db;
     const restore = local.setRelease(seed.release);
     const runtime = studioRuntimeOf(local.deps);
-    const person = { kind: "person" as const, accountId: seed.accountId };
-
-    await db.transaction(async (tx) => {
-      const base = { format: "studio-account-v1" as const, createdAt: Date.now() };
-      // The owner's budget, per-class caps and provider keys are what quote the First cut maker's price.
-      const budgetPath = productionBudgetPath(address.accountId, address.productionId);
-      const budget = await tx.get<Record<string, unknown>>(budgetPath);
-      if (budget === null) throw new Error("the production budget is missing");
-      tx.set<StudioAccountRecord>(accountPath(seed.accountId), { ...base, email: OWNER_EMAIL });
-      tx.set<StudioAccountRecord>(accountPath(REVIEWER_ID), { ...base, email: REVIEWER_EMAIL });
-      tx.set(budgetPath, { ...budget, limitMicros: 20_000_000 });
-      tx.set(operationClassSettingsPath(address.accountId), { schemaVersion: 1, revision: 1, classes: {
-        "agent-authoring": { maxOperationMicroUsd: 120_000 }, "model-review": { maxOperationMicroUsd: 30_000 },
-      } });
-      for (const provider of ["gemini", "openai"]) tx.set(`providerCredentials/${hostedCredentialDocumentId(address.accountId, provider)}`, { schema: 1, revision: 1, state: "active" });
-    });
-    reviewers = { address, stageId: "cut", version: { eligibleReviewersByRole: { checker: [{ kind: "person", accountId: REVIEWER_ID }] } } } as unknown as StudioReviewOpened;
+    reviewers = { address, stageId: "cut", version: { eligibleReviewersByRole: { checker: [{ kind: "person", accountId: reviewer.accountId }] } } } as unknown as StudioReviewOpened;
 
     // The launches the work job makes through its editorial port are counted at the stack's own launcher, which is the port it was handed.
     const launched: string[] = [];
@@ -169,7 +232,7 @@ export async function runWorkContinuation(options: WorkContinuationOptions = {})
     const start = jobs.start.bind(jobs);
     jobs.start = async (target) => { launched.push(target.renderId); return start(target); };
 
-    await setAgentExecutor(runtime, address, { person, executor: "studio", expectedRevision: (await readAgentExecutor(db, address.accountId)).revision });
+    await ownerSetup(local, owner, seed.productionId, (await readAgentExecutor(db, address.accountId)).revision);
     // The input probe is what holds the First cut maker; it runs through the editorial job entry.
     await withArtifactScope({ untilMs: Date.now() + WAIT_MS }, () => advanceEditorial(runtime, address));
     await until(async () => { const probe = await editorialRenderFor(db, address, "takes", 1); return probe?.state === "finished" ? probe : null; }, "the input probe");
@@ -186,17 +249,23 @@ export async function runWorkContinuation(options: WorkContinuationOptions = {})
       tx.set(agentWorkIndexPath(address), { ...index, open: keep });
       tx.set(agentWorkOpenPath(address.accountId), { ...open, items: open.items.filter((item) => item.productionId !== address.productionId || keep.some((entry) => entry.workId === item.workId)) });
     });
+    const held = (await readAgentWorkIndex(db, address)).open.find((entry) => entry.stageId === "cut" && entry.kind === "make" && entry.state === "held");
+    if (held === undefined) throw new Error("the First cut maker is not held for its price");
+    const heldWork = await readAgentWork(db, address, held.workId);
+    if (heldWork === null) throw new Error("the held First cut maker has no record");
+    // The maker reads the inputs' review copies. Reading a stage asks for its copy, as the page does, and the media job makes it.
+    const root = `/api/studio/productions/${encodeURIComponent(seed.productionId)}`;
+    await until(async () => {
+      for (const stageId of ["takes", "voice", "score", "sound", "cut"]) mustBe(await send(local, "GET", `${root}/stages/${stageId}`, { session: owner }), 200, `reading ${stageId}`);
+      const assembled = await withArtifactScope({ untilMs: Date.now() + WAIT_MS }, () => assembleAgentContext(runtime, address, heldWork, { reviewSource: studioAgentReviewSource }));
+      return assembled.kind === "held" ? null : true;
+    }, "the inputs' review copies");
 
-    // The owner confirms the quoted price, which queues the make and asks for the work job. Nothing else starts it.
-    const held = await studioEditorialHeldMake(runtime, address, "cut");
-    if (held === null) throw new Error("the First cut maker is not held for its price");
-    const quote = await studioEditorialHeldMakeStartsDetailed(runtime, address, held);
-    if (quote === null || quote.quoteExecutor === undefined) throw new Error("the held First cut has no quoted price");
-    const startsDigest = studioDigest({ starts: quote.starts, workId: held.workId, executor: quote.quoteExecutor });
-    const workId = await confirmStudioEditorialHeldMake(runtime, address, { person, stageId: "cut", startsDigest, expectedEpoch: null });
-    const dispatched = await requestAgentWorkDispatch(runtime, address, null);
-    if (!dispatched.ok) throw new Error(`the work job was not requested: ${String((dispatched.error as Error | undefined)?.message)}`);
-    const done = await until(async () => { const work = await readAgentWork(db, address, workId); return work?.state === "done" || work?.state === "unusable" ? work : null; }, "the First cut work");
+    // The owner reads the stage and confirms the price the way the page does; the route queues the make and asks for the work job.
+    const stage = mustBe(await send(local, "GET", `${root}/stages/cut`, { session: owner }), 200, "reading the First cut stage");
+    const confirmed = await send(local, "POST", `${root}/stages/cut/work/confirm`, { session: owner, json: { viewDigest: field(stage, "viewDigest"), tz: "UTC" } });
+    if (confirmed.status !== 200) throw new Error(`the price confirmation answered ${confirmed.status}: ${confirmed.body.slice(0, 300)}`);
+    const done = await until(async () => { const work = await readAgentWork(db, address, held.workId); return work?.state === "done" || work?.state === "unusable" ? work : null; }, "the First cut work");
     const candidateId = done.resultId ?? "";
     const liveBefore = (await readStudioLiveHead(db, address)).seq;
     await local.work?.settled();
@@ -209,9 +278,9 @@ export async function runWorkContinuation(options: WorkContinuationOptions = {})
       render = await editorialRenderFor(db, address, "cut", candidateId);
     }
     const liveAfter = (await readStudioLiveHead(db, address)).seq;
-    mailed.push(...local.resend.messages().filter((message) => message.to === REVIEWER_EMAIL).map((message) => message.to));
+    const mailed = local.resend.messages().filter((message) => message.to === REVIEWER_EMAIL && message.subject !== SIGN_IN_SUBJECT).map((message) => message.to);
     restore();
-    return { candidateId, workState: done.state, render, launches: launched.filter((id) => id === render?.renderId).length, liveBefore, liveAfter, mailed: [...mailed] };
+    return { candidateId, workState: done.state, render, launches: launched.filter((id) => id === render?.renderId).length, liveBefore, liveAfter, mailed, confirmStatus: confirmed.status };
   } finally {
     await local.close();
     await rm(dir, { recursive: true, force: true });
