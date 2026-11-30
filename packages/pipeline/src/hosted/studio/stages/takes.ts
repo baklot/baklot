@@ -5,7 +5,7 @@
 import { readStudioArtifact } from "../artifact-store.ts";
 import { readStudioProductionRead, type StudioProductionShotRead } from "../production-read.ts";
 import { studioLipSyncHeldLines } from "../production-audio-read.ts";
-import { failedWordsOf, heldLineOf, notedShotsOf, saysOf, takeNumberOf, takesReelReviewSource, UNKNOWN_MAKER } from "../production-stage-support.ts";
+import { failedWordsOf, heldLineOf, notedShotsOf, routeHoldLineOf, saysOf, takeNumberOf, takesReelReviewSource, UNKNOWN_MAKER } from "../production-stage-support.ts";
 import { studioTakesAcceptStartItems, studioTakesSendBackStartItems } from "../production-starts.ts";
 import { studioStartsOnStillWords, studioTakeMadeWithWords, studioTakeStateWords } from "../production-words.ts";
 import { studioPlayerMade, type StudioReviewRuntime } from "../review-media.ts";
@@ -43,13 +43,14 @@ async function rowOf(ctx: StudioStageContext, read: Awaited<ReturnType<typeof re
     studioTakeStateWords({
       stillApproved: item.approvedStill !== null && "artifactId" in item.approvedStill, takeMade: take !== null, gate: item.gates.technical,
       exhausted: item.attempts?.take.exhausted === true, n, failedReason: failedWordsOf(item, "technical"), heldLine: heldLineOf(read, item, "technical"),
+      heldStepLine: routeHoldLineOf(read, item, "take"),
     }),
   ];
 }
 
 async function made(ctx: StudioStageContext): Promise<StudioStageMade> {
   const read = await readStudioProductionRead(ctx.rt, ctx.address, ctx.reads);
-  if (read.plan === null || !read.shots.some((item) => item.take.ok)) return studioNothingMade();
+  if (read.plan === null || !read.shots.some((item) => item.take.ok || routeHoldLineOf(read, item, "take") !== null)) return studioNothingMade();
   const madeBy = ctx.madeBy ?? UNKNOWN_MAKER;
   const says = saysOf(read);
   const lipSyncHeld = studioLipSyncHeldLines(ctx.rt, read);

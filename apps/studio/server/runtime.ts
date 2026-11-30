@@ -690,7 +690,7 @@ export function studioMediaRuntimeOf(
    const directAudio = DIRECT_AUDIO_ENDPOINTS[route.endpointId] === true;
    if (directAudio && context !== undefined && (spool === undefined || spool.released)) throw new StateConflict("Direct audio spool was not reserved");
    const hold = studioRouteHold({ provider: request.provider, model: request.model, operationClass: request.operationClass }, route.endpointId);
-   if (hold !== null) throw new StudioAdmissionHeld("route_unavailable", hold.sentence);
+   if (hold !== null) throw Object.assign(new StudioAdmissionHeld("route_unavailable", hold.sentence), { routeHoldKind: hold.kind });
    return routed.prepare(request, context);
   },
   async send(prepared, context) {

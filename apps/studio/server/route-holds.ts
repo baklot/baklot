@@ -2,6 +2,7 @@ import { studioRouteFor } from "../../../packages/core/src/provider-endpoints.ts
 import type { OperationClass } from "../../../packages/core/src/operation-classes.ts";
 import { studioClassHold } from "../../../packages/pipeline/src/hosted/studio/class-holds.ts";
 import type { StudioDecisionAnchor, StudioProviderStandingNote, StudioRouteHold } from "../../../packages/pipeline/src/hosted/studio/route-hold.ts";
+import { STUDIO_ROUTE_HOLD_SENTENCES } from "../../../packages/pipeline/src/hosted/studio/production-words.ts";
 import { studioFetchPolicy } from "./fetch-policy.ts";
 
 /** ElevenLabs returns its audio in the request's own answer, so these routes have no result host to fetch from. */
@@ -50,7 +51,7 @@ export function studioRouteHold(binding: HoldBinding, endpointId: string, policy
     return {
       kind: "deferred", anchor: deferred.anchors[0],
       reason: "deferred by the owner",
-      sentence: "This provider route is deferred by the owner. Nothing was sent or reserved.",
+      sentence: STUDIO_ROUTE_HOLD_SENTENCES.deferred,
     };
   }
   if (DIRECT_AUDIO_ENDPOINTS[endpointId] === true || studioRouteFor(binding.provider, binding.operationClass)?.transport === "model") return null;
@@ -58,7 +59,7 @@ export function studioRouteHold(binding: HoldBinding, endpointId: string, policy
     return {
       kind: "result_route_unverified",
       reason: "its result route is not verified yet",
-      sentence: "The provider's result route is not yet verified. Nothing was sent or reserved.",
+      sentence: STUDIO_ROUTE_HOLD_SENTENCES.result_route_unverified,
     };
   }
   return null;
