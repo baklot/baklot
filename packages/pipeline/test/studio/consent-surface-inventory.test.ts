@@ -968,7 +968,9 @@ decisionReview(candidatesFile, "sendBackStudioAgentCandidate", "A send-back reco
 decisionReview(`${PIPELINE}/agent-work.ts`, "advanceAgentWorkOnce", "The work advance checks a challenge's existence and does not accept recorded material.");
 decisionReview(`${PIPELINE}/agent-work.ts`, "acceptedEditorialReadOrigin", "The candidate path is a key in a local provenance map, not a database write.");
 decisionReview(reviewFile, "prepareStudioDecision", "Round challenges are prepared through a transaction guarded by the round consent snapshot.", roundGuards);
-decisionReview(reviewFile, "recordStudioDecision", "Passkey decision and consumption writes use the round's transaction wrapper and candidate preparation.", [
+decisionReview(reviewFile, "recordStudioDecision", "Accepting decisions write only under the clearance their consent fence mints in the decision transaction; a send-back accepts nothing and writes unfenced.", [
+  { ...guard(reviewFile, "recordStudioDecision", "withStudioConsentClearance"), insideCall: "transaction" },
+  { ...guard(reviewFile, "recordStudioDecision", "writeStudioDecision"), insideCall: "withStudioConsentClearance" },
   guard(reviewFile, "recordStudioDecision", "options.prepareWrites"), ...roundGuards,
   guard(candidatesFile, "prepareStudioAgentCandidateAccept", "assertStudioConsentFence"),
 ]);

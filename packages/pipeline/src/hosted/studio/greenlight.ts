@@ -27,6 +27,7 @@ import { loadStudioArtifacts, studioArtifactFence } from "./artifact-store.ts";
 import { INTENT_UNIT, studioDigest, studioReviewConsumedPath, studioSubjectKey, type StudioAssertionVerifier, type StudioRunValue } from "./contract.ts";
 import { loadStudioBindingState, openStudioIntentReview, readStudioLiveReviewBindings, readStudioProductionView, type StudioBindingState } from "./controller.ts";
 import { loadStudioRun, readStudioHead, readStudioPlanPointer, type StudioAddress, type StudioClockOptions, type StudioReader } from "./controller-core.ts";
+import { prepareStudioConsentFence } from "./audio/consent-fence.ts";
 import { readStudioCommission } from "./commission-store.ts";
 import { readStudioWorkFence } from "./resume-hold.ts";
 import { studioEvidenceNodes, studioGateBinding } from "./graph.ts";
@@ -441,6 +442,8 @@ export async function recordStudioGreenlight(db: StateDatabase, address: StudioA
   { challengeId: input.challengeId, actor: input.actor, response: input.response },
   {
    ...(options.prepareWrites === undefined ? {} : { prepareWrites: options.prepareWrites }),
+   // A greenlight accepts the plan and the board, which no recording feeds, so its fence covers no recording lineage.
+   consent: await prepareStudioConsentFence({ db }, address, { refs: [], digests: [] }),
    verifier: options.verifier, live, ...(options.clock === undefined ? {} : { clock: options.clock }), guard: async (tx) => {
     const instruments: Record<string, StudioGateRelease["instruments"][string]> = {};
     for (const item of standing) instruments[item.instrument] = options.release.instruments[item.instrument]!;

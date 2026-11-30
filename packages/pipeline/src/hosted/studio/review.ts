@@ -52,6 +52,7 @@ import {
  type StudioSubject,
 } from "./contract.ts";
 import { studioArtifactFence } from "./artifact-store.ts";
+import { withStudioConsentClearance, writeStudioDecision, type StudioConsentFence } from "./audio/consent-fence.ts";
 import { prepareStudioStudyRequest, studioStudyForRejection } from "./study-request.ts";
 import { assertActive, asJson, iso, nowOf, type StudioAddress, type StudioClockOptions, type StudioReader } from "./controller-core.ts";
 import { STUDIO_REVIEW_CHALLENGE_EPOCH_FORMAT, STUDIO_REVIEW_CHALLENGE_FORMAT, STUDIO_REVIEW_CONSUMED_FORMAT, STUDIO_REVIEW_HEAD_FORMAT, STUDIO_REVIEW_VERSION_STATE_FORMAT, isStudioState } from "./kind.ts";
@@ -208,6 +209,8 @@ export interface RecordStudioDecisionOptions extends StudioClockOptions {
  /** Read-only guard in the decision transaction, before any write. */
  readonly guard?: (tx: StateTransaction) => Promise<void>;
  readonly prepareWrites?: StudioDecisionWritePreparation;
+ /** The fence of the recorded material an accepting decision accepts. Its writes run only under the clearance it mints; a send-back accepts nothing and needs none. */
+ readonly consent?: StudioConsentFence;
 }
 
 /** An eligibility grant that held when a decision was recorded (L26). */
@@ -726,12 +729,21 @@ export async function recordStudioDecision(db: StateDatabase, address: StudioAdd
    paths.add(write.path);
   }
   assertStateMutationBudget([...writes.map((write) => write.value), ...journalWrites.map((write) => "remove" in write ? null : write.value), ...(studyWrite?.documents ?? [])]);
-  for (const write of [...writes, ...journalWrites]) {
-   if ("remove" in write) tx.delete(write.path);
-   else if (write.create) tx.create(write.path, write.value);
-   else tx.set(write.path, write.value);
+  const applyWrites = (target: StateTransaction): void => {
+   for (const write of [...writes, ...journalWrites]) {
+    if ("remove" in write) target.delete(write.path);
+    else if (write.create) target.create(write.path, write.value);
+    else target.set(write.path, write.value);
+   }
+   studyWrite?.write(target);
+  };
+  // A send-back accepts nothing, so it writes without a fence. An accepting decision writes only under the clearance its fence mints.
+  if (decisions.every((decision) => "decision" in decision && decision.decision === "reject")) applyWrites(tx);
+  else {
+   const consent = options.consent;
+   if (consent === undefined) throw new StateValueIntegrityError("an accepting decision needs the consent fence of the recording material it accepts");
+   await withStudioConsentClearance(tx, address, iso(at), consent, async (clearance) => writeStudioDecision(tx, address, clearance, () => applyWrites(tx)));
   }
-  studyWrite?.write(tx);
   return decisions;
  });
 }
