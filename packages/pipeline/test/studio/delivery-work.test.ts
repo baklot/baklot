@@ -1,6 +1,6 @@
 import { describe, expect, test } from "bun:test";
 import { MemoryStateDatabase } from "../../src/hosted/memory-state.ts";
-import { hostedProductionPath } from "../../src/hosted/production-state.ts";
+import { hostedProductionPath, type StateTransaction } from "../../src/hosted/production-state.ts";
 import { STUDIO_ADMISSION, STUDIO_STATE_FORMAT } from "../../src/hosted/studio/kind.ts";
 import type { StudioRuntime } from "../../src/hosted/studio/contract.ts";
 import type { StudioDeliveryLease } from "../../src/hosted/studio/delivery/work.ts";
@@ -187,8 +187,66 @@ describe("delivery work", () => {
     expect(next).not.toBe(first);
     expect(await readLatestStudioDeliveryWork(db, address, "masters")).toMatchObject({ state: "queued", epoch: holdId, attempt: 2, startedBy: { kind: "resume", id: holdId, person } });
     advance(60_001);
-    expect(await advanceStudioDeliveryWork(rt, address, resume)).toEqual([]);
-    expect(calls).toEqual([first!, next!]);
+    expect(await advanceStudioDeliveryWork(rt, address, resume)).toEqual([next!]);
+    expect(calls).toEqual([first!, next!, next!]);
+  });
+  test("resume replays an unacknowledged queue under its original id", async () => {
+    const { rt, db, calls } = await setup();
+    await setHold(db, released);
+    const resume = { kind: "resume", holdId, person, entries: [{ kind: "masters", inputDigest: digest, prior: null }] } as const;
+    const crashed = { ...rt, delivery: { ...rt.delivery!, jobs: { start: async () => { throw new Error("crash before dispatch"); } } } } as StudioRuntime;
+    await expect(advanceStudioDeliveryWork(crashed, address, resume)).rejects.toThrow("crash before dispatch");
+    const work = await readLatestStudioDeliveryWork(db, address, "masters");
+    expect(work).toMatchObject({ state: "queued", epoch: holdId });
+    expect(work?.launchAccepted).toBeUndefined();
+    expect(await advanceStudioDeliveryWork(rt, address, resume)).toEqual([work!.workId]);
+    expect(calls).toEqual([work!.workId]);
+    expect(await readLatestStudioDeliveryWork(db, address, "masters")).toMatchObject({ workId: work!.workId, launchAccepted: true });
+  });
+  test("resume retries the same dispatch when its launch acknowledgment was lost", async () => {
+    const { rt, db, calls } = await setup();
+    await setHold(db, released);
+    const transaction = db.transaction.bind(db);
+    let crash = true;
+    db.transaction = <T>(body: (tx: StateTransaction) => Promise<T>) => transaction((tx) => body({
+      ...tx,
+      set: (path, value) => {
+        if (crash && path.includes("/deliveryWork/head/records/") && value !== null && typeof value === "object" && "launchAccepted" in value && value.launchAccepted === true) {
+          crash = false;
+          throw new Error("lost acknowledgment");
+        }
+        tx.set(path, value);
+      },
+    }));
+    const resume = { kind: "resume", holdId, person, entries: [{ kind: "masters", inputDigest: digest, prior: null }] } as const;
+    await expect(advanceStudioDeliveryWork(rt, address, resume)).rejects.toThrow("lost acknowledgment");
+    const work = await readLatestStudioDeliveryWork(db, address, "masters");
+    expect(work?.launchAccepted).toBeUndefined();
+    expect(calls).toEqual([work!.workId]);
+    expect(await advanceStudioDeliveryWork(rt, address, resume)).toEqual([work!.workId]);
+    expect(calls).toEqual([work!.workId, work!.workId]);
+    expect(await readLatestStudioDeliveryWork(db, address, "masters")).toMatchObject({ workId: work!.workId, launchAccepted: true });
+  });
+  test("resume retries a refused launch on the same record", async () => {
+    const { rt, db, calls } = await setup(false);
+    await setHold(db, released);
+    const resume = { kind: "resume", holdId, person, entries: [{ kind: "masters", inputDigest: digest, prior: null }] } as const;
+    const [id] = await advanceStudioDeliveryWork(rt, address, resume);
+    expect(await readLatestStudioDeliveryWork(db, address, "masters")).toMatchObject({ workId: id, launchAccepted: false });
+    const accepted = { ...rt, delivery: { ...rt.delivery!, jobs: { start: async ({ workId }: { workId: string }) => { calls.push(workId); return true; } } } } as StudioRuntime;
+    expect(await advanceStudioDeliveryWork(accepted, address, resume)).toEqual([id!]);
+    expect(calls).toEqual([id!, id!]);
+    expect(await readLatestStudioDeliveryWork(db, address, "masters")).toMatchObject({ workId: id, launchAccepted: true });
+  });
+  test("Make again refuses a candidate that differs from the authorized failed work", async () => {
+    const { rt, db, calls } = await setup();
+    const [id] = await advanceStudioDeliveryWork(rt, address, act);
+    run = async () => { throw new StudioDeliveryFailure("store_failed", "write failed"); };
+    expect((await runStudioDeliveryWork(rt, address, id!, { runner: "runner" })).state).toBe("failed");
+    inputDigest = `sha256:${"2".repeat(64)}`;
+    await expect(advanceWork(rt, address, { kind: "again", stageId: "master-spec", person }, { starts, expectedWorkId: id! })).rejects.toThrow("view_changed");
+    expect(await readLatestStudioDeliveryWork(db, address, "masters")).toMatchObject({ workId: id, inputDigest: digest, state: "failed" });
+    expect(calls).toEqual([id!]);
   });
   test("resume does not evaluate a delivery kind it did not name", async () => {
     const { rt, db } = await setup();

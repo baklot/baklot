@@ -86,7 +86,7 @@ export function studioDeliveryWorkRetryable(work: DeliveryWork | null, now: numb
   if (work.state === "superseded") return candidateDigest === undefined || candidateDigest === work.inputDigest;
   if ((work.epoch ?? null) !== epoch) return true;
   return work.state === "queued"
-    ? work.launchAccepted === false || now - Date.parse(work.updatedAt) > RESTART_MS
+    ? work.launchAccepted !== true || now - Date.parse(work.updatedAt) > RESTART_MS
     : work.lease === null || Date.parse(work.lease.until) <= now;
 }
 function failureLine(failure: NonNullable<DeliveryWork["failure"]>): string {
@@ -161,14 +161,13 @@ export async function advanceStudioDeliveryWork(rt: StudioRuntime, address: Stud
       await assertStudioWorkActive(tx, address, epoch);
       const head = await readHead(tx, address);
       const previous = head.latest[kind] ? await readRecord(tx, address, head.latest[kind]!) : null;
-      if (options.expectedWorkId !== undefined && (previous?.workId !== options.expectedWorkId || !studioDeliveryWorkRetryable(previous, now, epoch, candidate.inputDigest))) throw new StateConflict("view_changed");
+      if (options.expectedWorkId !== undefined && (previous?.workId !== options.expectedWorkId || previous.inputDigest !== candidate.inputDigest || !studioDeliveryWorkRetryable(previous, now, epoch, candidate.inputDigest))) throw new StateConflict("view_changed");
       const same = previous?.inputDigest === candidate.inputDigest;
-      if (same && act.kind === "resume" && (previous.epoch ?? null) === act.holdId) return { id: previous.workId, start: false, queued: false, answer: false };
       if (same && previous.state === "finished" && kind === "masters") return { id: previous.workId, start: false, queued: false, answer: false };
       if (same && previous.state === "failed" && act.kind !== "again") return { id: previous.workId, start: false, queued: false, answer: false };
       if (same && (previous.epoch ?? null) === epoch && (previous.state === "queued" || previous.state === "running")) {
         const restart = previous.state === "queued"
-          ? previous.launchAccepted === false || now - Date.parse(previous.updatedAt) > RESTART_MS
+          ? previous.launchAccepted !== true || now - Date.parse(previous.updatedAt) > RESTART_MS
           : !previous.lease || Date.parse(previous.lease.until) <= now;
         if (restart) {
           const { launchAccepted: _launchAccepted, ...pending } = previous;
@@ -176,6 +175,7 @@ export async function advanceStudioDeliveryWork(rt: StudioRuntime, address: Stud
         }
         return { id: previous.workId, start: restart, queued: false, answer: act.kind === "again" };
       }
+      if (same && act.kind === "resume" && (previous.epoch ?? null) === act.holdId) return { id: previous.workId, start: false, queued: false, answer: false };
       const attempt = same ? previous.attempt + 1 : 1;
       const id = deliveryWorkId(address.productionId, kind, candidate.inputDigest, attempt, epoch);
       const existing = await readRecord(tx, address, id);
