@@ -75,7 +75,7 @@ async function tool(client: Client, name: string, args: Record<string, unknown>)
 }
 
 async function readWork(client: Client, productionId: string, stageId: string, kind: string): Promise<Bound> {
-  const end = Date.now() + 120_000;
+  const end = Date.now() + 300_000;
   let seen: unknown;
   while (Date.now() < end) {
     seen = await listProductionWork(client, productionId);

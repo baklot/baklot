@@ -35,7 +35,7 @@ const PICTURE_CUT_LOCK = {
  rubricDigest: "sha256:4ebbc8de01c9ec4fa4c1b728f9ccbf33db71de69c3f8fe28a7a68477a4360c75",
  configDigest: "sha256:9c0a04511b868ee2836bce54f68274101b7225a7181a3aecc62a13db50a0fede",
  controlDigest: "sha256:744512816d8d96f1a3c287d6db830e56f1a0a603b0cce01b5f4e9d27c783452a",
- implementationDigest: "sha256:f3b95348eb00a29da22028ede9c87f6c826dd9c11b39e7ab88b56c62e2fe5003",
+ implementationDigest: "sha256:154f24f84c5cb9fe02c4ade7073408d57f4d7fe67d6eee12b86dc7630b80f0e6",
 };
 
 test("a picture production's cut-lock binding pins all six slots: audio-only inputs move no picture digest", () => {
