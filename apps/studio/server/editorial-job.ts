@@ -95,8 +95,7 @@ export interface EditorialJobInjection {
   readonly launchers?: {
     readonly media?: StudioMediaJobs;
     readonly editorial?: StudioEditorialRuntime["jobs"];
-    /** `null`: the local stack has no work dispatcher, as a stack that never sets one. */
-    readonly work?: StudioWorkDispatcher | null;
+    readonly work?: StudioWorkDispatcher;
   };
   readonly fetch: VendorFetch;
   readonly clock?: StudioClock;
@@ -154,8 +153,7 @@ export async function runStudioEditorialJob(env: Readonly<Record<string, string 
       worker: injected.worker ?? deployedEditorial.worker,
       jobs: injected.launchers?.editorial ?? deployedEditorial.jobs,
     };
-    const workDispatcher = injected.launchers?.work === null ? undefined
-      : injected.launchers?.work ?? createCloudRunJobDispatcher({ job: continuation.work, fetch: injected.fetch });
+    const workDispatcher = injected.launchers?.work ?? createCloudRunJobDispatcher({ job: continuation.work, fetch: injected.fetch });
     const rt = studioEditorialJobRuntimeOf({
       db, clock, store, client, keys: keysOf({ db, vaultMaster, clock }), fetch: injected.fetch, editorial,
       mediaJobs: injected.launchers?.media ?? cloudRunMediaJobs({ project: settings.project, ...continuation.media, fetch: injected.fetch }),

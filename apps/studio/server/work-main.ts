@@ -19,7 +19,7 @@ import { readStudioWorkFence } from "../../../packages/pipeline/src/hosted/studi
 import { claimAgentRunner, claimAgentWork, releaseAgentRunner, workTaskEnabled } from "../../../packages/pipeline/src/hosted/studio/agent-work.ts";
 import type { StudioEditorialRuntime, StudioRuntime } from "../../../packages/pipeline/src/hosted/studio/contract.ts";
 import type { StudioMediaRuntime } from "../../../packages/pipeline/src/hosted/studio/media-ports.ts";
-import type { StudioWorkDispatcher } from "../../../packages/pipeline/src/hosted/studio/agent-ports.ts";
+import type { StudioToolPort, StudioWorkDispatcher } from "../../../packages/pipeline/src/hosted/studio/agent-ports.ts";
 import { outstandingStudioActions } from "../../../packages/pipeline/src/hosted/studio/controller-core.ts";
 import type { StudioAddress } from "../../../packages/pipeline/src/hosted/studio/controller-core.ts";
 import { studioRuntimeOf } from "./app.ts";
@@ -280,6 +280,8 @@ export interface DeployedWorkInjection {
   readonly media?: (base: StudioServerDeps) => StudioMediaRuntime;
   /** A local stack passes its own editorial port. */
   readonly editorial?: StudioEditorialRuntime;
+  /** A local stack passes its own client of the render tool port the environment binds (STUDIO_RENDER_URL), so no worker connection or Google credential is used. */
+  readonly renderTool?: StudioToolPort;
   /** A local stack passes its captured sender. Absent or null: the key is read from the secret the environment names. */
   readonly mail?: StudioMail | null;
   /** The wiring binds the hosted executor and the fenced result recorder here. */
@@ -371,6 +373,7 @@ async function runDeployedWork(env: Readonly<Record<string, string | undefined>>
     pricing: environment.pricing,
     workDispatcher: dispatcher,
     renderUrl: environment.work.renderUrl,
+    ...(injected.renderTool === undefined ? {} : { renderTool: injected.renderTool }),
   };
   const mediaDeps: StudioServerDeps = !ports.media ? baseDeps : {
     ...baseDeps,

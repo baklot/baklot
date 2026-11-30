@@ -8,6 +8,7 @@ import type { EditorialJobInjection } from "./editorial-job.ts";
 import type { StudioServerDeps } from "./deps.ts";
 import { localStudioMediaStorage, notifyStudioReviewOpened } from "./media-runtime.ts";
 import { startDeployedWork, type DeployedWorkInjection } from "./work-main.ts";
+import { localStudioToolPort } from "../../../packages/pipeline/src/hosted/studio/local-tool-port.ts";
 
 /** The deployed jobs a local stack can run in process, each through the entry function its deployed `main()` calls. */
 export type LocalJobProcess = "studio-work" | "studio-editorial" | "studio-delivery";
@@ -52,7 +53,8 @@ export function localEditorialInjection(deps: StudioServerDeps): EditorialJobInj
     storage: { driver: storage.driver, cacheDir: join(tmpdir(), `baklot-studio-local-job-${randomUUID()}`), privateCacheRoot: true },
     inspection: { localRunner: localInspectionRunner(storage.inspectionRunner) },
     worker: deps.editorial.worker,
-    launchers: { media: deps.media!.jobs, editorial: deps.editorial.jobs, work: deps.workDispatcher ?? null },
+    // A stack with no dispatcher of its own still binds the work port the environment names: it starts the work job in process.
+    launchers: { media: deps.media!.jobs, editorial: deps.editorial.jobs, work: deps.workDispatcher ?? localWorkDispatcher(() => deps) },
     fetch: deps.vendorFetch,
     clock: deps.clock,
   };
@@ -81,6 +83,8 @@ function localWorkInjection(deps: StudioServerDeps, dispatcher: StudioWorkDispat
     media: (base) => ({ ...media, notify: (event) => notifyStudioReviewOpened(base, event) }),
     editorial,
     mail: deps.mail ?? null,
+    // The render tool port the environment binds is served in process: no worker connection and no Google credential.
+    renderTool: localStudioToolPort(media.store),
     workDispatcher: dispatcher,
   };
 }
