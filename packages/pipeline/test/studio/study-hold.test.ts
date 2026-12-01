@@ -1,4 +1,5 @@
-import { newStudioCallBudget, studioCallBudgetId } from "../../src/hosted/studio/call-budget.ts";
+import { studioCallBudgetId } from "../../src/hosted/studio/call-budget.ts";
+import { fundedCallBudget } from "./funding.ts";
 import { afterEach, describe, expect, test } from "bun:test";
 import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
@@ -118,7 +119,7 @@ async function acceptShotPlan(db: MemoryStateDatabase): Promise<void> {
   const id = "call_shot_plan";
   const call = { schemaVersion: 1, id, productionId: address.productionId, stageId: "shot-plan", call: "accept", binding, version: null, noteIds: [], actor: person, createdAt: new Date(0).toISOString() };
   // The commit also records the price the call was confirmed at; its studies wait for one.
-  const budget = newStudioCallBudget(address, studioCallBudgetId("stage_call", id), 1_000_000_000_000);
+  const budget = fundedCallBudget(address, studioCallBudgetId("stage_call", id), 1_000_000_000_000);
   await db.transaction(async (tx) => {
     tx.create(budget.path, budget.value);
     tx.set(studioStageCallPath(address, "shot-plan", id), call);
