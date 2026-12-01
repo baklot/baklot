@@ -67,18 +67,19 @@ export function cloudRunMediaJobs(input: {
 }
 
 /** Local stacks launch the same engine in the background, without a Cloud Run request. */
-export function localMediaJobs(rt: StudioReviewJobRuntime, cleanup?: () => Promise<void>): StudioMediaJobs {
+export function localMediaJobs(rt: StudioReviewJobRuntime, cleanup?: () => Promise<void>, track?: (run: Promise<unknown>) => void): StudioMediaJobs {
   return {
     async start(target) {
       try {
         await target.authorize();
         if (target.now() >= target.deadlineMs) throw new Error("review launch permit expired");
       } catch { await cleanup?.(); return false; }
-      void withArtifactScope({ untilMs: Date.now() + MEDIA_JOB_TIMEOUT_SECONDS * 1000 }, () =>
+      const run = withArtifactScope({ untilMs: Date.now() + MEDIA_JOB_TIMEOUT_SECONDS * 1000 }, () =>
         executeStudioMediaJob(rt, { accountId: target.accountId, productionId: target.productionId }, target.id, `local-${randomUUID()}`, { epoch: target.epoch, attemptId: target.attemptId }))
         .catch((error: unknown) => { console.error("Review media job failed", error); })
         .finally(() => cleanup?.())
         .catch((error: unknown) => { console.error("Review media job cleanup failed", error); });
+      track?.(run);
       return true;
     },
   };

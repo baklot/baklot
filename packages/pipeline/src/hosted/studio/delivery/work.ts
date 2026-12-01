@@ -5,6 +5,7 @@ import { hostedProductionPath, StateConflict, type Production, type StateDatabas
 import { StateValueIntegrityError } from "../../state-values.ts";
 import type { StudioPerson, StudioRuntime } from "../contract.ts";
 import type { StudioAddress } from "../controller-core.ts";
+import { prepareStudioActJournal } from "../act-journal-store.ts";
 import { isStudioState } from "../kind.ts";
 import { isImportedState } from "../imported-kind.ts";
 import { assertStudioWorkActive, readStudioWorkFence, StudioWorkStopped } from "../resume-hold.ts";
@@ -234,9 +235,11 @@ export async function advanceStudioDeliveryWork(rt: StudioRuntime, address: Stud
       const existing = await readRecord(tx, address, id);
       if (existing) return { id, start: false, queued: false, answer: act.kind === "again", claim: null };
       const claim = dispatchClaim(now);
-      const value = checked({ schemaVersion: 1, format: "studio-delivery-work-v1", workId: id, productionId: address.productionId, kind,
+      const value = checked({
+        schemaVersion: 1, format: "studio-delivery-work-v1", workId: id, productionId: address.productionId, kind,
         startedBy: { kind: act.kind === "state" ? "version" : act.kind, id: actId(act), at: stamp, person: act.person ?? null }, attempt,
-        inputDigest: candidate.inputDigest, epoch, state: "queued", lease: claim, runner: null, outputs: null, failure: null, queuedAt: stamp, updatedAt: stamp, finishedAt: null });
+        inputDigest: candidate.inputDigest, epoch, state: "queued", lease: claim, runner: null, outputs: null, failure: null, queuedAt: stamp, updatedAt: stamp, finishedAt: null
+      });
       if (same && (previous.epoch ?? null) !== epoch && (previous.state === "queued" || previous.state === "running")) {
         tx.set(recordPath(address, previous.workId), checked({ ...previous, state: "superseded" }));
       }
@@ -321,9 +324,13 @@ export async function runStudioDeliveryWork(rt: StudioRuntime, address: StudioAd
   return rt.db.transaction(async (tx) => {
     await assertHeld(tx);
     const record = (await readRecord(tx, address, workId))!;
-    const stamp = new Date(now()).toISOString();
+    const nowMs = now();
+    const stamp = new Date(nowMs).toISOString();
     const settled = checked({ ...record, state, outputs, failure, lease: null, finishedAt: stamp, updatedAt: stamp });
+    const journal = state === "superseded" ? null : await prepareStudioActJournal(tx, address, nowMs, epoch, { authorizedEpoch: record.epoch ?? null });
+    journal?.append({ kind: "work_finished", workId });
     tx.set(recordPath(address, workId), settled);
+    journal?.write();
     return settled;
   });
 }
