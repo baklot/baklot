@@ -10,25 +10,25 @@ import { recompileStudioPlan } from "../../src/hosted/studio/controller.ts";
 import { readStudioLayerArtifact, studioLayerArtifactRevisionPath, writeStudioLayerArtifacts } from "../../src/hosted/studio/scope-store.ts";
 import { AUDIO_CLOCK, AUDIO_NOW, audioRecordingFixture } from "./fixtures/audio-recording.ts";
 import { inheritedRecordingPlan } from "./fixtures/audio-plan-lineage.ts";
+import type { AudioWorld } from "./fixtures/audio-world.ts";
 
-type Fixture = Awaited<ReturnType<typeof audioRecordingFixture>>;
 const projectLayer = { kind: "project" as const, projectId: "own" };
 const at = new Date(AUDIO_NOW).toISOString();
 const otherCast = { schemaVersion: 1, members: [{ role: "known_person", id: "other", name: "Other Guest", personId: "other-person", rightsRequired: { likeness: false, voice: true } }] };
 const editedCast = { schemaVersion: 1, members: [{ role: "known_person", id: "other", name: "Other Guest, edited", personId: "other-person", rightsRequired: { likeness: false, voice: true } }] };
 
 /** Consent for these refs as an owner's page or a worker would read it now. */
-async function consentOf(w: Fixture, scope: StudioAudioConsentScope) {
+async function consentOf(w: AudioWorld, scope: StudioAudioConsentScope) {
  return studioAudioReviewConsent(w.db, w.address, at, await captureStudioAudioConsent(w.db, w.address), scope);
 }
 
-async function projectRevision(w: Fixture, revision: number): Promise<StudioRevision> {
+async function projectRevision(w: AudioWorld, revision: number): Promise<StudioRevision> {
  const record = await w.db.get<StudioRevision>(studioLayerArtifactRevisionPath(w.address.accountId, projectLayer, "cast", revision));
  if (record === null) throw new Error(`project cast revision ${revision} missing`);
  return record;
 }
 
-async function compilePlan(w: Fixture): Promise<ArtifactRef> {
+async function compilePlan(w: AudioWorld): Promise<ArtifactRef> {
  const compiled = await recompileStudioPlan(w.db, w.address, { clock: AUDIO_CLOCK });
  if (compiled.failures.length > 0 || !compiled.pointer) throw new Error(`plan compile failed: ${JSON.stringify(compiled.failures)}`);
  return { artifactId: "production-plan", revision: compiled.pointer.revision, digest: compiled.pointer.digest };
@@ -38,7 +38,7 @@ async function compilePlan(w: Fixture): Promise<ArtifactRef> {
  * A production cast that cites no recording, inherited by its project as a copy, then edited by an ordinary project write. The edit cites its
  * project base, as the shared change writer does for an edit of an existing asset (proposedLineage). Returns the recompiled plan.
  */
-async function inheritedCastEdit(w: Fixture): Promise<ArtifactRef> {
+async function inheritedCastEdit(w: AudioWorld): Promise<ArtifactRef> {
  await seedAudioDocuments(w.db, w.address);
  const source = await readStudioArtifact(w.db, { ...w.address, artifactId: "cast" });
  if (source === null) throw new Error("production cast missing");
@@ -62,7 +62,7 @@ async function inheritedCastEdit(w: Fixture): Promise<ArtifactRef> {
 
 describe("an inherited cast edit with no recording content", () => {
  test("holds neither the Listening rough nor its narration", async () => {
-  const w = await audioRecordingFixture({ locked: false });
+  const w: AudioWorld = await audioRecordingFixture({ locked: false });
   try {
    const plan = await inheritedCastEdit(w);
    const planRecord = await readStudioArtifact(w.db, { ...w.address, artifactId: "production-plan", revision: plan.revision });
@@ -90,7 +90,7 @@ describe("an inherited cast edit with no recording content", () => {
  });
 
  test("a project base is followed only as the revision it replaced, and anything else fails closed", async () => {
-  const w = await audioRecordingFixture({ locked: false });
+  const w: AudioWorld = await audioRecordingFixture({ locked: false });
   try {
    const plan = await inheritedCastEdit(w);
    const scope = { refs: [plan], digests: [] };
@@ -115,7 +115,7 @@ describe("an inherited cast edit with no recording content", () => {
  });
 
  test("a project edit whose base copy cites a withdrawn take is held", async () => {
-  const w = await audioRecordingFixture();
+  const w: AudioWorld = await audioRecordingFixture();
   try {
    await inheritedRecordingPlan(w);
    const base = await readStudioLayerArtifact(w.db, w.address.accountId, projectLayer, "cast");
