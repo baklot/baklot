@@ -13,7 +13,11 @@ import { captureProviderPollEvidence } from "../../../packages/pipeline/src/host
 import type { StudioMediaStore } from "../../../packages/pipeline/src/hosted/studio/media-ports.ts";
 import { STUDIO_POLL_UNUSABLE_LIMIT_MS } from "../../../packages/pipeline/src/hosted/studio/media-jobs.ts";
 import { STUDIO_ADMISSION, STUDIO_STATE_FORMAT } from "../../../packages/pipeline/src/hosted/studio/kind.ts";
-import { studioInviteeIndexPath } from "../../../packages/pipeline/src/hosted/studio/invitations.ts";
+import { planStudioInvitation, studioInviteeIndexPath } from "../../../packages/pipeline/src/hosted/studio/invitations.ts";
+import { studioInvitationPath, studioMemberIndexPath } from "../../../packages/pipeline/src/hosted/studio/access.ts";
+import type { StudioPolicySnapshot } from "../../../packages/core/src/studio/policy.ts";
+import { studioPolicyPath } from "../../../packages/pipeline/src/hosted/studio/contract.ts";
+import { studioStarterPolicy } from "../../../packages/pipeline/src/hosted/studio/starter.ts";
 import { ownerActConsumedPath } from "../../../packages/pipeline/src/hosted/studio/owner-act-paths.ts";
 import { readStudioPollResponse, recordStudioProviderFailure } from "../../../packages/pipeline/src/hosted/studio/settlement.ts";
 import { STUDIO_PRODUCTION_INDEX_FORMAT, studioIndexPath } from "../../../packages/pipeline/src/hosted/studio/production-index.ts";
@@ -46,15 +50,30 @@ interface World {
  readonly auth: SoftwareAuthenticator;
 }
 
+/** Admits a person to a production the way an invitation does, so their session is honoured: the policy, the invitation and both indexes. */
+async function admitMember(db: MemoryStateDatabase, ownerAccountId: string, productionId: string, accountId: string): Promise<void> {
+ const owner = { kind: "person" as const, accountId: ownerAccountId };
+ const address = { accountId: ownerAccountId, productionId };
+ const createdAt = new Date(NOW).toISOString();
+ const email = `${accountId}@example.test`;
+ const policy = await db.get<StudioPolicySnapshot>(studioPolicyPath(ownerAccountId, productionId, 1)) ?? studioStarterPolicy(productionId, owner, createdAt);
+ const plan = planStudioInvitation({ address, owner, ownerEmail: `${ownerAccountId}@example.test`, email, role: "approver", accountId, policy, invitationId: `inv_${accountId}`, invitations: [], createdAt });
+ await db.transaction(async (tx) => {
+  tx.set(studioPolicyPath(ownerAccountId, productionId, 1), { ...policy, memberships: plan.memberships });
+  tx.create(studioInvitationPath(address, plan.invitation.id), plan.invitation);
+  tx.create(studioMemberIndexPath(accountId), { format: "studio-member-v1", productions: [{ ownerAccountId, productionId, invitationId: plan.invitation.id, role: "approver" }] });
+  tx.create(studioInviteeIndexPath(email), { format: "studio-invitee-v1", entries: [{ ownerAccountId, productionId, invitationId: plan.invitation.id }] });
+ });
+}
+
 async function world(): Promise<World> {
  const db = new MemoryStateDatabase();
  const clock = manualClock(NOW);
  const deps = testDeps({ db, clock });
  const session = await signIn(deps, ACCOUNT);
  const other = await signIn(deps, OTHER_ACCOUNT);
- const member = await signIn(deps, "acct_member_0003");
+ const member = await signIn(deps, "acct_member_0003", { listed: false });
  await db.transaction(async (tx) => {
-  tx.set(studioInviteeIndexPath("acct_member_0003@example.test"), {});
   for (const [accountId, productionId] of [[ACCOUNT, FILM], [ACCOUNT, SECOND_FILM], [OTHER_ACCOUNT, "foreign_film"]] as const) {
    tx.create(hostedProductionPath(accountId, productionId), {
     id: productionId, revision: 0, status: "active", updatedAtMs: NOW,
@@ -69,6 +88,7 @@ async function world(): Promise<World> {
    ]
   });
  });
+ await admitMember(db, ACCOUNT, FILM, "acct_member_0003");
  const budgets = new BudgetRepository(db, ACCOUNT);
  await budgets.createProductionBudget(FILM, 900_000);
  await budgets.createProductionBudget(SECOND_FILM, 900_000);
@@ -288,12 +308,15 @@ test("settlement binds the named production, all members and a passkey, and roll
   const proof = () => wire(w.auth.assert({ challenge: prepared.webAuthnChallenge, rpId: w.deps.config.relyingPartyId, origin: w.deps.config.publicOrigin }));
   const foreignPath = `/api/studio/productions/${SECOND_FILM}/spend/settle`;
   expect((await request(port, w, "POST", foreignPath, w.session, { challengeId: prepared.challengeId, response: proof() })).status).toBe(404);
-  const standingPath = studioInviteeIndexPath(`${ACCOUNT}@example.test`);
-  await w.db.transaction(async (tx) => { tx.set(standingPath, {}); });
+  // The settling account becomes a member between prepare and record: it leaves the owner list and a live invitation from another owner admits it, so its session is honoured as a member's.
+  const owners: string[] = w.deps.config.accounts as string[];
+  const accountAddress = `${ACCOUNT}@example.test`;
+  owners.splice(owners.indexOf(accountAddress), 1);
+  await admitMember(w.db, OTHER_ACCOUNT, "foreign_film", ACCOUNT);
   expect((await request(port, w, "POST", path, w.session, { challengeId: prepared.challengeId, response: proof() })).status).toBe(404);
   expect(await w.db.get(ownerActConsumedPath(ACCOUNT, prepared.challengeId))).toBeNull();
   expect(await w.budgets.getProductionBudget(FILM)).toMatchObject({ reservedMicros: 120_000, spentMicros: 0 });
-  await w.db.transaction(async (tx) => { tx.delete(standingPath); });
+  owners.push(accountAddress);
   expect((await request(port, w, "POST", path, w.session, { challengeId: prepared.challengeId, response: {} })).status).toBe(403);
   const firstOperation = await w.db.get<ProviderOperation>(hostedOperationPath(ACCOUNT, ids[0]!));
   const secondOperation = await w.db.get<ProviderOperation>(hostedOperationPath(ACCOUNT, ids[1]!));

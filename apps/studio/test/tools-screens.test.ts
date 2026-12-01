@@ -11,7 +11,7 @@ import { openBrowserSession, type BrowserSession } from "../proof/browser.ts";
 import { measureStudioPage, type StudioViewport } from "../proof/measure.ts";
 import { settleStudioPage } from "../proof/settle.ts";
 import { createStudioServer } from "../server/app.ts";
-import { accountPath } from "../server/identity.ts";
+import { accountPath, identityPath, type StudioIdentityRecord } from "../server/identity.ts";
 import { toolsRoutes } from "../server/routes/tools.ts";
 import { openSession } from "../server/session.ts";
 import { loadStudioBundle, studioStaticRoutes } from "../server/static.ts";
@@ -87,11 +87,15 @@ describe("tools screens in the browser", () => {
     const now = Date.now();
     await db.transaction(async (tx) => {
       tx.create(accountPath(ACCOUNT_ID), { format: "studio-account-v1", email: EMAIL, createdAt: now });
+      tx.create<StudioIdentityRecord>(identityPath(EMAIL), { format: "studio-identity-v1", accountId: ACCOUNT_ID, email: EMAIL, createdAt: now });
       token = openSession(tx, { accountId: ACCOUNT_ID, email: EMAIL, origin: "email_code", now, fresh: true });
     });
     const bundle = await loadStudioBundle(await testBundleDirectory());
     // The tools routes as the wiring slice mounts them: an extra module replaces a production route with the same path.
-    server = createStudioServer(testDeps({ db }), [studioStaticRoutes(bundle), toolsRoutes()]);
+    const deps = testDeps({ db });
+    // A person's session is honoured only while its address is admitted: this person is on the owner list.
+    (deps.config.accounts as string[]).push(EMAIL);
+    server = createStudioServer(deps, [studioStaticRoutes(bundle), toolsRoutes()]);
     port = await listenLoopback(server);
     origin = `http://127.0.0.1:${port}`;
     for (const [name, screen] of Object.entries(SCREENS) as [ScreenName, (typeof SCREENS)[ScreenName]][]) {

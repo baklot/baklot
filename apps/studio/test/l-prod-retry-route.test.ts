@@ -7,7 +7,7 @@ import type { StudioStageView } from "../../../packages/pipeline/src/hosted/stud
 import { ACCOUNT, ADDRESS } from "../../../packages/pipeline/test/studio/fixtures/produce-flow.ts";
 import { leaveHeldCheck, payloadOf, releaseHold, runAction, served, stillsHeldWorld } from "../../../packages/pipeline/test/studio/fixtures/l-prod-world.ts";
 import { createStudioServer } from "../server/app.ts";
-import { accountPath } from "../server/identity.ts";
+import { accountPath, identityPath, normalizeEmail, readIdentity, type StudioIdentityRecord } from "../server/identity.ts";
 import { stageRoutes } from "../server/routes/stages.ts";
 import { csrfTokenFor, openSession, sessionCookieName } from "../server/session.ts";
 import { closeServer, listenLoopback, loopbackRequest, testDeps, type LoopbackResponse } from "./support.ts";
@@ -34,14 +34,18 @@ describe("Try again through the stage route", () => {
     const live = testDeps({ db: world.db });
     Object.assign(deps, live);
     const now = Date.now();
+    const ownerAccount = await world.db.get<{ readonly email: string }>(accountPath(ACCOUNT));
+    if (ownerAccount === null) throw new Error("the world has no owner account");
+    const ownerIdentity = await readIdentity(world.db, ownerAccount.email);
     await world.db.transaction(async (tx) => {
       tx.create(accountPath(STRANGER), { format: "studio-account-v1", email: "stranger@example.test", createdAt: now });
+      // The address must map back to the account (the one admission rule).
+      tx.create<StudioIdentityRecord>(identityPath("stranger@example.test"), { format: "studio-identity-v1", accountId: STRANGER, email: "stranger@example.test", createdAt: now });
+      if (ownerIdentity === null) tx.create<StudioIdentityRecord>(identityPath(ownerAccount.email), { format: "studio-identity-v1", accountId: ACCOUNT, email: normalizeEmail(ownerAccount.email), createdAt: now });
       owner.token = openSession(tx, { accountId: ACCOUNT, email: "owner@example.test", origin: "email_code", now, fresh: true });
       stranger.token = openSession(tx, { accountId: STRANGER, email: "stranger@example.test", origin: "email_code", now, fresh: true });
     });
     // A person's session is honoured only while its address is admitted: both people are on the owner list of this world's config.
-    const ownerAccount = await world.db.get<{ readonly email: string }>(accountPath(ACCOUNT));
-    if (ownerAccount === null) throw new Error("the world has no owner account");
     const owners: string[] = live.config.accounts as string[];
     owners.push(ownerAccount.email, "stranger@example.test");
     owner.csrf = csrfTokenFor(owner.token);

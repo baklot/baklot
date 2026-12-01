@@ -4,7 +4,7 @@ import { MemoryStateDatabase } from "../../../packages/pipeline/src/hosted/memor
 import { loadStudioTechniqueRegistry } from "../../../packages/pipeline/src/hosted/studio/techniques.ts";
 import { studioTechniqueView, studioToolsView, studioToolView } from "../../../packages/pipeline/src/hosted/studio/tool-views.ts";
 import { createStudioServer } from "../server/app.ts";
-import { accountPath } from "../server/identity.ts";
+import { accountPath, identityPath, type StudioIdentityRecord } from "../server/identity.ts";
 import { openSession } from "../server/session.ts";
 import { storedText } from "./browser-acts.ts";
 import { closeServer, listenLoopback, loopbackRequest, testDeps } from "./support.ts";
@@ -23,11 +23,17 @@ beforeEach(async () => {
   await db.transaction(async (tx) => {
     tx.create(accountPath("owner"), { format: "studio-account-v1", email: "owner@example.com", createdAt: now });
     tx.create(accountPath("other"), { format: "studio-account-v1", email: "other@example.com", createdAt: now });
+    // The address must map back to its account (the one admission rule).
+    tx.create<StudioIdentityRecord>(identityPath("owner@example.com"), { format: "studio-identity-v1", accountId: "owner", email: "owner@example.com", createdAt: now });
+    tx.create<StudioIdentityRecord>(identityPath("other@example.com"), { format: "studio-identity-v1", accountId: "other", email: "other@example.com", createdAt: now });
     owner = `baklot-studio=${openSession(tx, { accountId: "owner", email: "owner@example.com", origin: "email_code", now, fresh: true })}`;
     other = `baklot-studio=${openSession(tx, { accountId: "other", email: "other@example.com", origin: "email_code", now, fresh: true })}`;
     missingAccount = `baklot-studio=${openSession(tx, { accountId: "missing", email: "missing@example.com", origin: "email_code", now, fresh: true })}`;
   });
-  server = createStudioServer(testDeps({ db }));
+  // A person's session is honoured only while its address is admitted: these two are on the owner list.
+  const deps = testDeps({ db });
+  (deps.config.accounts as string[]).push("owner@example.com", "other@example.com");
+  server = createStudioServer(deps);
   port = await listenLoopback(server);
 });
 afterEach(async () => { if (server) await closeServer(server); });

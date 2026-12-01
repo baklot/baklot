@@ -79,6 +79,12 @@ function refused(res: { readonly status: number; readonly body: string }): void 
   expect(JSON.parse(res.body)).toEqual({ error: "not_found" });
 }
 
+/** A removed person's session is no longer admitted (their invitation is withdrawn), so it is signed out: 401, not a hidden page. */
+function signedOut(res: { readonly status: number; readonly body: string }): void {
+  expect(res.status).toBe(401);
+  expect(JSON.parse(res.body)).toEqual({ error: "unauthenticated" });
+}
+
 describe("the workspace pages", () => {
   test("the owner reads Team, Production settings and each checkpoint of a production with no one invited", async () => {
     const team = jsonOf(await get("/team", owner)) as StudioTeamView;
@@ -160,13 +166,13 @@ describe("removing someone", () => {
     expect(jsonOf(await get("/team", owner))).toEqual(before);
   }, TIMEOUT_MS);
 
-  test("the owner removes the approver: the approver's next read answers 404, and Team lists the removal", async () => {
+  test("the owner removes the approver: the approver's next read answers 401, and Team lists the removal", async () => {
     const approver = people[APPROVER]!;
     expect((await get("/checkpoints/intent", approver.session)).status).toBe(404);
     expect((await get("", approver.session)).status).toBe(200);
     expect((await withdraw(owner, approver.invitationId)).status).toBe(200);
-    // Their access ended with the answer: the frame itself, which they could read a moment ago, is refused.
-    refused(await get("", approver.session));
+    // Their access ended with the answer: their invitation is gone, so the session is no longer admitted and the frame they could read a moment ago answers 401.
+    signedOut(await get("", approver.session));
     for (const person of [owner, people[DELEGATE]!.session]) {
       const team = jsonOf(await get("/team", person)) as StudioTeamView;
       expect(team.people.map((entry) => entry.email).sort()).toEqual([DELEGATE, SCREENER]);
@@ -180,8 +186,8 @@ describe("removing someone", () => {
     const delegate = people[DELEGATE]!;
     expect((await get("/team", delegate.session)).status).toBe(200);
     expect((await withdraw(owner, delegate.invitationId)).status).toBe(200);
-    refused(await get("/team", delegate.session));
-    refused(await get("/settings", delegate.session));
+    signedOut(await get("/team", delegate.session));
+    signedOut(await get("/settings", delegate.session));
     const team = jsonOf(await get("/team", owner)) as StudioTeamView;
     expect(team.people.map((entry) => entry.email)).toEqual([SCREENER]);
   }, TIMEOUT_MS);

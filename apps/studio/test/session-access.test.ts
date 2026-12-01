@@ -49,6 +49,7 @@ async function request(port: number, method: "GET" | "POST", path: string, sessi
   const body = json === undefined ? undefined : Buffer.from(JSON.stringify(json));
   return loopbackRequest(port, {
     method, path, headers: {
+      "sec-fetch-site": "same-origin",
       ...(method === "POST" ? { origin: ORIGIN } : {}),
       ...(session === undefined ? {} : { cookie: session.cookie, ...(session.csrf === undefined ? {} : { "x-csrf-token": session.csrf }) }),
       ...(body === undefined ? {} : { "content-type": "application/json", "content-length": String(body.length) }),
@@ -140,7 +141,6 @@ describe("a session is honoured, and renewed, only while its account is admitted
       const renewed = await boot(port, owner);
       expect(renewed.status).toBe(200);
       expect(sessionSetCookie(renewed)).toBeDefined();
-      const stored = await recordOf(w, owner);
 
       // The address leaves the owner list (STUDIO_ACCOUNTS): the session on it is not honoured on the next request.
       const owners: string[] = w.deps.config.accounts as string[];
@@ -151,10 +151,15 @@ describe("a session is honoured, and renewed, only while its account is admitted
       expect(ended.status).toBe(401);
       expect(parsed(ended)).toEqual({ error: "unauthenticated" });
       expect(sessionSetCookie(ended)).toBeUndefined();
+      // The loss is definite, so it is written once as the session's tombstone; nothing was extended.
+      expect(await recordOf(w, owner)).toEqual({ format: "studio-session-v1", revokedAt: w.deps.clock.now() });
+      expect(writeCount(w)).toBe(writes + 1);
       for (const path of ["/api/studio/home", "/api/studio/account/agents"]) expect((await request(port, "GET", path, owner)).status).toBe(401);
       expect(await loadSession(w.deps, owner.token, w.deps.clock.now())).toBeNull();
-      expect(await recordOf(w, owner)).toEqual(stored);
-      expect(writeCount(w)).toBe(writes);
+      expect(writeCount(w)).toBe(writes + 1);
+      // Listing the address again does not bring the old cookie back.
+      owners.push(OWNER);
+      expect(await loadSession(w.deps, owner.token, w.deps.clock.now())).toBeNull();
     });
   });
 
@@ -181,18 +186,19 @@ describe("a session is honoured, and renewed, only while its account is admitted
       // The owner's own sign-in is stale by now (a withdrawal is durable access, so it needs a fresh one): sign in again first.
       await withdraw(port, await signedIn(w, port, OWNER), second, secondInvitation);
       w.advance(2 * DAY);
-      const stored = await recordOf(w, member);
       const writes = writeCount(w);
       const ended = await boot(port, member);
       expect(ended.status).toBe(401);
       expect(sessionSetCookie(ended)).toBeUndefined();
-      expect(await recordOf(w, member)).toEqual(stored);
-      expect(writeCount(w)).toBe(writes);
+      // The loss is definite, so it is written once as the session's tombstone: nothing was extended, and the invitation coming back does not revive it.
+      expect(await recordOf(w, member)).toEqual({ format: "studio-session-v1", revokedAt: w.deps.clock.now() });
+      expect(writeCount(w)).toBe(writes + 1);
       expect(await loadSession(w.deps, member.token, w.deps.clock.now())).toBeNull();
+      expect(writeCount(w)).toBe(writes + 1);
     });
   });
 
-  test("what the decision costs: an owner reads no more than before, a member reads their invitation again", async () => {
+  test("what the decision costs: an owner reads the session, the account and the identity, a member reads their invitation again", async () => {
     const w = world();
     await withServer(w.deps, [studioInvitationRoutes(w.rt)], async (port) => {
       const owner = await signedIn(w, port, OWNER);
@@ -206,8 +212,8 @@ describe("a session is honoured, and renewed, only while its account is admitted
       expect(await loadSession(deps, member.token, w.deps.clock.now())).not.toBeNull();
       const memberReads = counted.reads() - ownerReads;
       console.log(`session decision reads: owner ${ownerReads}, member with one invitation ${memberReads}`);
-      // An owner: the session and the account (the owner list is configuration). A member: those two, then the invitee index, the invitation, and its access.
-      expect(ownerReads).toBe(2);
+      // An owner: the session, the account and the address's identity (the round trip; the owner list is configuration). A member: those three, then the invitee index, the invitation, and its access.
+      expect(ownerReads).toBe(3);
       expect(memberReads).toBeGreaterThan(ownerReads);
       expect(memberReads).toBeLessThanOrEqual(20);
     });
