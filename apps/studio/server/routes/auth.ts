@@ -1,7 +1,7 @@
 import { BlockList, isIP } from "node:net";
 import type { StudioConfig } from "../config.ts";
 import { HttpError, type StudioContext, type StudioRouteModule } from "../http.ts";
-import { csrfTokenFor, loadSession, requireOrigin, requireSignedInWrite, revokeSession, sessionCookieName, sessionCookieOptions, sessionTokenOf, SESSION_TTL_SECONDS } from "../session.ts";
+import { csrfTokenFor, loadSession, PERSON_IDLE_TTL_MS, renewSession, requireOrigin, requireSignedInWrite, revokeSession, sessionCookieName, sessionCookieOptions, sessionTokenOf } from "../session.ts";
 import { requestSignInCode, verifySignInCode } from "../sign-in.ts";
 
 /** The browser sign-in routes (SV1). The owner of app.ts mounts this module. */
@@ -112,14 +112,18 @@ async function verify(ctx: StudioContext): Promise<void> {
   }
   if (outcome.kind === "refused") return ctx.json(400, { error: "invalid_or_expired_code" });
   const config = ctx.deps.config;
-  ctx.setCookie(sessionCookieName(config), outcome.token, sessionCookieOptions(config, SESSION_TTL_SECONDS));
+  ctx.setCookie(sessionCookieName(config), outcome.token, sessionCookieOptions(config, PERSON_IDLE_TTL_MS / 1000));
   ctx.json(200, { status: "signed_in", accountId: outcome.accountId });
 }
 
 async function currentSession(ctx: StudioContext): Promise<void> {
   const token = sessionTokenOf(ctx.headers, sessionCookieName(ctx.deps.config));
-  const session = token === undefined ? null : await loadSession(ctx.deps, token, ctx.deps.clock.now());
-  if (session === null) throw new HttpError(401, "unauthenticated");
+  const now = ctx.deps.clock.now();
+  const session = token === undefined ? null : await loadSession(ctx.deps, token, now);
+  if (token === undefined || session === null) throw new HttpError(401, "unauthenticated");
+  // The one place a read writes the session: a person's session is renewed on the boot call, and the cookie says so.
+  const renewedTo = await renewSession(ctx.deps, token, now);
+  if (renewedTo !== null) ctx.setCookie(sessionCookieName(ctx.deps.config), token, sessionCookieOptions(ctx.deps.config, Math.ceil((renewedTo - now) / 1000)));
   const checks = ctx.deps.checks;
   const canCheck = checks === undefined ? false : await ctx.deps.db.transaction((tx) =>
     checks.store.sources.allowed({ kind: "person", accountId: session.accountId }, tx));

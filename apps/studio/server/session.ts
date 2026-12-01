@@ -7,8 +7,15 @@ import { HttpError, type SetCookieOptions, type StudioContext } from "./http.ts"
 import { accountPath, digestOf, isProofMarked, operatorProofVerified, type StudioAccountRecord } from "./identity.ts";
 import { studioStandingOf } from "./standing.ts";
 
-export const SESSION_TTL_MS = 12 * 60 * 60 * 1000;
-export const SESSION_TTL_SECONDS = SESSION_TTL_MS / 1000;
+/** The lifetime of a session an operator opens (the proofs), and of one opened before sessions were remembered. It never renews. */
+export const BASE_SESSION_TTL_MS = 12 * 60 * 60 * 1000;
+const DAY_MS = 24 * 60 * 60 * 1000;
+/** A session a person opened ends after this long without a load of the studio, and every load renews it. */
+export const PERSON_IDLE_TTL_MS = 30 * DAY_MS;
+/** A session a person opened ends this long after sign-in, however often it was used. */
+export const PERSON_HARD_TTL_MS = 90 * DAY_MS;
+/** A renewal is written only when it would add at least this much, so a session is written at most once a day. */
+export const RENEWAL_STEP_MS = DAY_MS;
 export const FRESH_WINDOW_MS = 10 * 60 * 1000;
 const CSRF_LABEL = "backlot-studio-csrf-v1";
 const SECURE_COOKIE = "__Host-baklot-studio";
@@ -90,11 +97,34 @@ export function openSession(
     email: input.email,
     origin: input.origin,
     createdAt: input.now,
-    expiresAt: input.now + SESSION_TTL_MS,
+    expiresAt: input.origin === "operator" ? input.now + BASE_SESSION_TTL_MS : personExpiry(input.now, input.now),
     ...(input.fresh ? { freshUntil: input.now + FRESH_WINDOW_MS } : {}),
   };
   tx.create<StudioSessionRecord>(sessionPath(token), record);
   return token;
+}
+
+/** When a person's session opened at `createdAt` and used at `now` ends: the idle limit from now, never past the hard stop. */
+function personExpiry(createdAt: number, now: number): number {
+  return Math.min(now + PERSON_IDLE_TTL_MS, createdAt + PERSON_HARD_TTL_MS);
+}
+
+/**
+ * Renews a person's session on a load of the studio and returns its new end, or null when nothing was written. This is the
+ * only place a read writes the session record. A record that is signed out, expired or an operator's is left alone, and a
+ * renewal is written only when it adds at least RENEWAL_STEP_MS, so a session is written at most once a day. A session
+ * opened under the 12 hour rule renews on its first load. The record is read again in the writing transaction, so a
+ * sign-out that lands first is never undone.
+ */
+export async function renewSession(deps: StudioServerDeps, token: string, now: number): Promise<number | null> {
+  return deps.db.transaction(async (tx) => {
+    const record = await tx.get<StudioSessionRecord | RevokedSessionRecord>(sessionPath(token));
+    if (record === null || !("accountId" in record) || record.origin === "operator" || now >= record.expiresAt) return null;
+    const next = personExpiry(record.createdAt, now);
+    if (next - record.expiresAt < RENEWAL_STEP_MS) return null;
+    tx.set<StudioSessionRecord>(sessionPath(token), { ...record, expiresAt: next });
+    return next;
+  });
 }
 
 /**
