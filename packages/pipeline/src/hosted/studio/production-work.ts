@@ -29,7 +29,7 @@ import { outstandingStudioActions, studioSerializingAmong, StudioControllerRefus
 import { enqueueStudioGeneration } from "./generation.ts";
 import { lockStudioIntent, resolveStudioUnits } from "./lock.ts";
 import { advanceStudio, gateAuthorized } from "./loop.ts";
-import { studioServiceDrainGuard } from "./hold-writer-cutover.ts";
+import { studioLoopOptionsOf } from "./hold-writer-cutover.ts";
 import type { StudioProductionAct, StudioProductionBlocker, StudioProductionPort, StudioProductionStepResult } from "./production-ports.ts";
 import { parseStudioGateActionPayload } from "./held-gates.ts";
 import { STUDIO_GATE_ACTION_KIND, STUDIO_GENERATE_ACTION_KIND, STUDIO_MEDIA_ACTION_KIND } from "./kind.ts";
@@ -258,7 +258,7 @@ async function runGates(ctx: Context): Promise<void> {
   const { rt } = ctx;
   await advanceStudio(rt.db, ctx.address, {
     isProven: rt.isProven, catalog: rt.catalog, measure: rt.measure, clock: rt.clock, release: ctx.reads.release,
-    leaseMs: rt.leaseMs, maxClockSkewMs: rt.maxClockSkewMs, expectedEpoch: ctx.epoch, ...studioServiceDrainGuard(rt),
+    leaseMs: rt.leaseMs, maxClockSkewMs: rt.maxClockSkewMs, expectedEpoch: ctx.epoch, ...studioLoopOptionsOf(rt, ctx.address),
   });
 }
 

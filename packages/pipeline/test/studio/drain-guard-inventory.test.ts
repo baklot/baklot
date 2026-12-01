@@ -4,7 +4,7 @@ import { join, relative, resolve } from "node:path";
 
 // Final review finding 8 (and its P1): the drain guard on an ordinary moved-binding finish is a property of the service process, and every place that builds a loop
 // runtime from a studio runtime must carry it. This inventory fails when a call of a gate runner in the service's sources does not take its runtime options through
-// `studioServiceDrainGuard`, so a rebuilt runtime that drops the identity cannot go unnoticed. The release refresh (refreshStudioChecks) is never guarded and is not listed.
+// `studioLoopOptionsOf` (the drain guard of a service and the finished-render reader of an assembly check, both derived from the studio runtime), so a rebuilt runtime that drops the identity cannot go unnoticed. The release refresh (refreshStudioChecks) is never guarded and is not listed.
 
 const ROOT = resolve(import.meta.dir, "../../../..");
 const RUNNERS = ["advanceStudio", "runFreeIntentInstruments", "resumeStudioInstrumentGates", "runStudioGate"] as const;
@@ -44,7 +44,7 @@ describe("every gate runner call in the service's sources carries the drain guar
         for (const match of source.matchAll(new RegExp(`(?<![\\w.])${runner}\\(`, "g"))) {
           const line = source.slice(source.lastIndexOf("\n", match.index) + 1, match.index);
           if (/^\s*(\/\/|\*|import|export)/.test(line) || /\bfunction\s+$/.test(line)) continue;
-          calls.push({ file, runner, guarded: callText(source, match.index!).includes("studioServiceDrainGuard(") });
+          calls.push({ file, runner, guarded: callText(source, match.index!).includes("studioLoopOptionsOf(") });
         }
       }
     }

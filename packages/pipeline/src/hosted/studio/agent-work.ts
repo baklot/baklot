@@ -54,7 +54,7 @@ import { effectiveStageDefinition, loadStudioStageRegistry, studioEvidenceStatio
 import { studioStageModuleFor } from "./stages/modules.ts";
 import { readStudioStageCallView, type StudioStageViewOptions } from "./stage-view.ts";
 import { STUDIO_GATE_RELEASE } from "./release-data.ts";
-import { studioServiceDrainGuard } from "./hold-writer-cutover.ts";
+import { studioLoopOptionsOf } from "./hold-writer-cutover.ts";
 import { assertStudioPriceFence, studioPriceFence } from "./price-fence.ts";
 import { studioEditorialHeldMake, studioEditorialHeldMakeStartsDetailed } from "./starts.ts";
 import { studioCommissionPath, parseStudioCommissionRecord, readStudioCommission } from "./commission-store.ts";
@@ -1003,7 +1003,7 @@ async function advanceAgentWorkOnce(rt: StudioRuntime, address: StudioAddress, a
   // The study engine queues its art-director reads through stage_call and decision acts, which can reach this step without
   // the intent step first. Those reads need the board's free instrument evidence before they are judged.
   const studyAdvisory = act.kind === "stage_call" || act.kind === "decision";
-  if (studyAdvisory && preview === undefined && scope === undefined) await runFreeIntentInstruments(rt.db, address, { isProven: rt.isProven, catalog: rt.catalog, measure: rt.measure, editJudge: rt.editJudge, clock: rt.clock, release: rt.release ?? STUDIO_GATE_RELEASE, leaseMs: rt.leaseMs, maxClockSkewMs: rt.maxClockSkewMs, expectedEpoch, ...studioServiceDrainGuard(rt) });
+  if (studyAdvisory && preview === undefined && scope === undefined) await runFreeIntentInstruments(rt.db, address, { isProven: rt.isProven, catalog: rt.catalog, measure: rt.measure, editJudge: rt.editJudge, clock: rt.clock, release: rt.release ?? STUDIO_GATE_RELEASE, leaseMs: rt.leaseMs, maxClockSkewMs: rt.maxClockSkewMs, expectedEpoch, ...studioLoopOptionsOf(rt, address) });
   const prepared = await prepareEnvironment(rt, address);
   const env = hypothetical === undefined ? prepared : await withHypotheticalCall(rt, address, prepared, hypothetical);
   const view = await env.source.productionView();
