@@ -123,10 +123,9 @@ export async function readStudioCallBudget(reader: StudioReader, address: Studio
 async function legacyAnimaticAllowance(reader: StudioReader, address: StudioAddress, budget: StudioCallBudget, challengeId: string | null): Promise<readonly StudioAllowanceEntry[]> {
   let items: unknown = budget.items;
   if (items === undefined && challengeId !== null) {
-    // The price-fence module reaches stage-calls, which imports this module.
-    const { readStudioPreparedPrice } = await import("./price-fence.ts");
-    const prepared = await readStudioPreparedPrice(reader, address, challengeId);
-    if (prepared?.ceilingMicros === budget.ceilingMicros) items = prepared.items;
+    // Read the prepared decision's price record directly: the price-fence module reaches stage-calls, which imports this module.
+    const prepared = await reader.get<{ readonly format?: string; readonly ceilingMicros?: unknown; readonly items?: unknown } | null>(`${hostedProductionPath(address.accountId, address.productionId)}/priceFences/${challengeId}`);
+    if (prepared?.format === "studio-price-fence-v1" && prepared.ceilingMicros === budget.ceilingMicros) items = prepared.items;
   }
   if (!Array.isArray(items) || !items.every((item) => item !== null && typeof item === "object"
     && typeof item.stageId === "string" && Object.hasOwn(OPERATION_CLASSES, item.operationClass)

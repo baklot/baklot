@@ -8,11 +8,11 @@ import { sameStudioCommitFence, studioCommitFence, type StudioAddress, type Stud
 import { studioDigest, type StudioPerson, type StudioRuntime } from "./contract.ts";
 import { STUDIO_MEDIA_ACTION_KIND } from "./kind.ts";
 import { prepareStudioOpenWork } from "./open-work-index.ts";
-import { assertStudioPriceCeiling, assertStudioPriceFence, studioPriceFence } from "./price-fence.ts";
+import { assertStudioPriceFence, studioPriceFence } from "./price-fence.ts";
 import { assertStudioWorkActive, readStudioWorkFence } from "./resume-hold.ts";
 import { studioExactMoney, readStudioProductionSpend, type StudioLineLink } from "./stage-view.ts";
 import { readStageCallsHead, readStageNotesHead, StudioStageCallRefused } from "./stage-calls.ts";
-import { studioStageStartsDetailed, type StudioCallStartWork } from "./starts.ts";
+import { assertStudioPriceCeiling, studioStageStartsDetailed, type StudioCallStartWork } from "./starts.ts";
 import type { StudioCeilingItem, StudioPricedItem } from "./ceiling-types.ts";
 import { readStudioStudyRequest, studioStudyRequestPath, type StudioStudyRequest, type StudioStudyStage } from "./study-request.ts";
 

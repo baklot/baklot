@@ -1,5 +1,6 @@
 import { OPERATION_CLASSES } from "../../../../core/src/operation-classes.ts";
 import type { CreativeStation, HumanStage, StatusReasonCode } from "../../../../core/src/studio/common.ts";
+import type { StateDatabase, StateTransaction } from "../production-state.ts";
 import { studioDigest, studioReviewHeadPath, type StudioRuntime } from "./contract.ts";
 import { readAgentExecutor, reholdUnconfirmedEditorialWork, type AgentExecutorChoice } from "./agent-executor.ts";
 import { productionMedium } from "./commission-store.ts";
@@ -235,6 +236,22 @@ export async function studioItemsCeilingMicros(rt: StudioRuntime, address: Studi
  const detail = await studioStageStartsDetailed(rt, address, { accept: { ...NO_WORK, operations }, sendBack: NO_WORK }, { budgetMicros: spend.budgetMicros, spentMicros: spend.spentMicros });
  const ceiling = detail?.ceilings.accept ?? null;
  return typeof ceiling === "number" ? ceiling : null;
+}
+
+/** Recomputes the shown ceiling in the transaction that records a confirmation: a price that moved since the page was read is refused, not recorded. */
+export async function assertStudioPriceCeiling(tx: StateTransaction, rt: StudioRuntime, address: StudioAddress, items: readonly StudioPricedItem[], ceiling: number): Promise<void> {
+ const db: StateDatabase = {
+  get: tx.get.bind(tx),
+  transaction: (body) => body(tx),
+  listActions: async () => { throw new Error("actions are unavailable in a price transaction"); },
+ };
+ const { StudioStageCallRefused } = await import("./stage-calls.ts");
+ const operations = items.map(({ stageId, operationClass, subject, quantity, attempts }) => ({
+  stageId, operationClass, quantity, attempts, ...(subject === null ? {} : { subject }),
+ }));
+ if (await studioItemsCeilingMicros({ ...rt, db }, address, operations) !== ceiling) {
+  throw new StudioStageCallRefused("price_changed", "the price this call showed has changed");
+ }
 }
 
 /** Class readiness is retained for every item, including held work excluded from the printed amount. */

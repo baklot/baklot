@@ -21,7 +21,8 @@ import { deliverStudioJournalAct } from "./act-journal.ts";
 import { prepareStudioActJournal, type StudioActToken } from "./act-journal-store.ts";
 import { newStudioCallBudget, studioCallBudgetId } from "./call-budget.ts";
 import { studioRetryHeldPrice } from "./production-price.ts";
-import { assertStudioPriceCeiling, assertStudioPriceFence } from "./price-fence.ts";
+import { assertStudioPriceFence } from "./price-fence.ts";
+import { assertStudioPriceCeiling } from "./starts.ts";
 import { studioDigest, type StudioPerson, type StudioRuntime } from "./contract.ts";
 import { readStudioHead, type StudioAddress } from "./controller-core.ts";
 import {
