@@ -1,21 +1,24 @@
+import { randomUUID } from "node:crypto";
 import { expect, test } from "bun:test";
 import { createIsProvenFromRegistry, loadControlsRegistry } from "../../../core/src/measurability.ts";
 import type { StudioGateRelease } from "../../../core/src/studio/gate-release.ts";
 import { MemoryStateDatabase } from "../../src/hosted/memory-state.ts";
-import { hostedAccountKey, hostedActionPath, hostedProductionPath, type Action, type Production, type StateDatabase, type StateTransaction } from "../../src/hosted/production-state.ts";
+import { hostedAccountKey, hostedActionPath, hostedProductionPath, ProductionRepository, type Action, type Production, type StateDatabase, type StateTransaction } from "../../src/hosted/production-state.ts";
 import { studioDigest, shotUnit } from "../../src/hosted/studio/contract.ts";
-import { enqueueStudioGateAction, readStudioProductionView } from "../../src/hosted/studio/controller.ts";
+import { enqueueStudioGateAction, loadStudioBindingState, readStudioProductionView } from "../../src/hosted/studio/controller.ts";
+import { loadStudioArtifacts, writeStudioArtifact } from "../../src/hosted/studio/artifact-store.ts";
+import { studioArtifactInputDigest } from "../../src/hosted/studio/graph.ts";
 import { STUDIO_DEPENDENCY_GRAPH, type StudioEvidenceNode } from "../../src/hosted/studio/dependency-graph.ts";
 import { STUDIO_GATE_ACTION_KIND } from "../../src/hosted/studio/kind.ts";
 import { loadStudioCheckCalls } from "../../src/hosted/studio/control-standing.ts";
 import { studioEvidenceNodes } from "../../src/hosted/studio/graph.ts";
 import { STUDIO_INSTRUMENTS, type StudioMediaInstrumentEntry } from "../../src/hosted/studio/instruments/index.ts";
 import type { StudioMeasurePort, StudioMeasureRequest } from "../../src/hosted/studio/instruments/media/port.ts";
-import { advanceStudio, instrumentOutcome, owedStudioFreeChecks, refreshStudioChecks, type StudioAdvanceRuntime } from "../../src/hosted/studio/loop.ts";
+import { advanceStudio, instrumentOutcome, owedStudioFreeChecks, refreshStudioChecks, runStudioGate, StudioGateNotSettled, type StudioAdvanceRuntime } from "../../src/hosted/studio/loop.ts";
 import { buildStudioDeployGeneration, STUDIO_DEPLOY_GENERATION_PATH, studioRolloutFenceOf } from "../../src/hosted/studio/hold-writer-cutover.ts";
 import { admitStudioSend, assertStudioSendCutoff, StudioSendCutoff } from "../../src/hosted/studio/send-cutoff.ts";
 import { studioRefreshFencedDatabase, StudioRefreshSuperseded } from "../../src/hosted/studio/work-index.ts";
-import { ADDRESS, clock, FLOW_TAKE_FRAMES, generate, lockIntent, OPTIONS, runtimeOf } from "./fixtures/produce-flow.ts";
+import { ADDRESS, clock, FLOW_TAKE_FRAMES, generate, lockIntent, OPTIONS, ownMedia, runtimeOf } from "./fixtures/produce-flow.ts";
 import { seedF3 } from "./fixtures/produce-production.ts";
 import { loadProviderCatalog } from "../../src/hosted/provider-catalog.ts";
 
@@ -301,3 +304,108 @@ test("[R4-2] release A's ordinary continuation cannot settle the check release B
  expect(evidence[0]?.binding).toBe(await liveStillBinding(db, moved));
  expect(spy.calls.length).toBe(new Set(spy.calls).size);
 }, 300_000);
+
+// ---- Q1: who may record binding_moved --------------------------------------------------------------------------------------------------------
+
+/** A claim with its own id each time, so a claim after a release is a new claim and not a replay of the first. */
+async function claimFresh(db: StateDatabase, actionId: string): Promise<{ readonly lease: NonNullable<Awaited<ReturnType<ProductionRepository["claim"]>>>; readonly revision: number }> {
+ const repository = new ProductionRepository(db, ADDRESS.accountId, { maxClockSkewMs: 1_000, clock });
+ const production = await repository.getProduction(ADDRESS.productionId);
+ const lease = await repository.claim(ADDRESS.productionId, actionId, production!.revision, "runner", randomUUID(), 60_000);
+ if (lease === null) throw new Error(`${actionId} could not be claimed`);
+ return { lease, revision: production!.revision };
+}
+
+/** A new attempt of SH02's still: the production moved under a claim that was enqueued on the earlier one. The pins are the same. */
+async function moveStill(db: StateDatabase, release: StudioGateRelease): Promise<void> {
+ const state = await loadStudioBindingState(db, ADDRESS, release);
+ const latest = (await loadStudioArtifacts(db, ADDRESS)).filter((item) => item.artifactId.startsWith("shot-still/SH02/")).length;
+ const inputs = studioArtifactInputDigest(state, `shot-still/SH02/${latest}`);
+ if (!inputs.ok) throw new Error(`the new still has no input digest: ${inputs.reasons.join("; ")}`);
+ const digest = studioDigest({ test: "another attempt of the SH02 still", latest });
+ await ownMedia(db, digest, "image/png");
+ await writeStudioArtifact(db, {
+  ...ADDRESS, artifactId: `shot-still/SH02/${latest + 1}`, type: "shot-still", baseRevision: null, content: null, digest, summary: "Another attempt", inputDigest: inputs.digest,
+  author: { kind: "system", component: "studio.render" }, origin: "generation", operationId: `operation-${studioDigest({ test: "attempt", latest }).slice(7)}`,
+  generator: { provider: "fal", model: "flux", parametersDigest: studioDigest({ p: latest }), promptDigest: studioDigest({ q: latest }), catalogRevision: loadProviderCatalog().revision },
+ }, { clock });
+}
+
+/** What a job is: a process with no rollout of its own, which the deploy generation never names. */
+const jobFence = (db: StateDatabase) => studioRolloutFenceOf({ db, identity: undefined });
+
+test("[R4-20] a job settles a move of the production itself as binding_moved on the action's own binding: the pins are the ones it runs, so the move is true under any release", async () => {
+ const spy = port();
+ const { db, runtime, release } = await stale(spy.port);
+ await deploy(db, "101");
+ const enqueued = await enqueueStudioGateAction(db, ADDRESS, { unit: shotUnit("SH02"), gate: "still", authority: "instrument", cost: "free" }, { ...OPTIONS, release });
+ const { lease, revision } = await claimFresh(db, enqueued.action.id);
+ await moveStill(db, release);
+ const finished = await runStudioGate(db, ADDRESS, lease, revision, { ...runtime, rolloutFence: jobFence(db) });
+ expect(finished.evidence.result).toBe("env_blocked");
+ const settled = await actionOf(db, enqueued.action.id);
+ expect(settled?.status).toBe("succeeded");
+ expect(JSON.stringify(settled?.result)).toContain("binding_moved");
+ expect(spy.calls).toEqual([]);
+}, 240_000);
+
+test("[R4-21] an action enqueued under newer pins is released by a job and by a service the generation no longer names, with no evidence; the current service then passes it", async () => {
+ const spy = port();
+ const { db, runtime, release } = await stale(spy.port);
+ const newer = movedPins(release, "shot", ["still"], "release-b");
+ await deploy(db, "101");
+ const enqueued = await enqueueStudioGateAction(db, ADDRESS, { unit: shotUnit("SH02"), gate: "still", authority: "instrument", cost: "free" }, { ...OPTIONS, release: newer });
+ // The older process rebuilds the binding under its own pins: they differ from the action's, so neither a job nor an older service may say the production moved.
+ for (const [who, fence] of [["a job", jobFence(db)], ["a superseded service", fenceOf(db, "100")]] as const) {
+  const { lease, revision } = await claimFresh(db, enqueued.action.id);
+  const refused: unknown = await runStudioGate(db, ADDRESS, lease, revision, { ...runtime, release, rolloutFence: fence }).then(() => null, (error: unknown) => error);
+  expect({ who, refused: refused instanceof StudioGateNotSettled }).toEqual({ who, refused: true });
+  const pending = await actionOf(db, enqueued.action.id);
+  expect({ who, status: pending?.status, owner: pending?.owner }).toEqual({ who, status: "pending", owner: null });
+  expect(await stillEvidenceOf(db, newer)).toEqual([]);
+ }
+ // The current service runs it on the live binding.
+ const { lease, revision } = await claimFresh(db, enqueued.action.id);
+ const finished = await runStudioGate(db, ADDRESS, lease, revision, { ...runtime, release: newer, rolloutFence: fenceOf(db, "101") });
+ expect(finished.evidence.result).toBe("pass");
+ const evidence = await stillEvidenceOf(db, newer);
+ expect(evidence).toHaveLength(1);
+ expect(evidence[0]?.binding).toBe(await liveStillBinding(db, newer));
+}, 300_000);
+
+test("[R4-23] a runtime with no rollout fence does not settle a move of pins", async () => {
+ const spy = port();
+ const { db, runtime, release } = await stale(spy.port);
+ const newer = movedPins(release, "shot", ["still"], "release-b");
+ const enqueued = await enqueueStudioGateAction(db, ADDRESS, { unit: shotUnit("SH02"), gate: "still", authority: "instrument", cost: "free" }, { ...OPTIONS, release: newer });
+ const { lease, revision } = await claimFresh(db, enqueued.action.id);
+ const refused: unknown = await runStudioGate(db, ADDRESS, lease, revision, { ...runtime, release }).then(() => null, (error: unknown) => error);
+ expect(refused).toBeInstanceOf(StudioGateNotSettled);
+ expect((await actionOf(db, enqueued.action.id))?.status).toBe("pending");
+ expect(await stillEvidenceOf(db, newer)).toEqual([]);
+}, 240_000);
+
+test("[R4-24] a generation written after the early read but before the finish commits refuses the settlement", async () => {
+ const spy = port();
+ const { db, runtime, release } = await stale(spy.port);
+ const newer = movedPins(release, "shot", ["still"], "release-b");
+ await deploy(db, "100");
+ const enqueued = await enqueueStudioGateAction(db, ADDRESS, { unit: shotUnit("SH02"), gate: "still", authority: "instrument", cost: "free" }, { ...OPTIONS, release: newer });
+ const { lease, revision } = await claimFresh(db, enqueued.action.id);
+ let fired = false;
+ // The service is current when the engine reads the generation first; a deploy lands right after that read, before the finish transaction.
+ const racing: StateDatabase = {
+  get: async <T>(path: string) => {
+   const found = await db.get<T>(path);
+   if (!fired && path === STUDIO_DEPLOY_GENERATION_PATH) { fired = true; await deploy(db, "101"); }
+   return found;
+  },
+  listActions: (key, id) => db.listActions(key, id),
+  transaction: (body) => db.transaction(body),
+ };
+ const refused: unknown = await runStudioGate(racing, ADDRESS, lease, revision, { ...runtime, release, rolloutFence: fenceOf(racing, "100") }).then(() => null, (error: unknown) => error);
+ expect(fired).toBe(true);
+ expect(refused).toBeInstanceOf(StudioGateNotSettled);
+ expect((await actionOf(db, enqueued.action.id))?.status).toBe("pending");
+ expect(await stillEvidenceOf(db, newer)).toEqual([]);
+}, 240_000);

@@ -109,8 +109,8 @@ export interface StudioAdvanceRuntime {
  readonly holdNewGates?: true;
  readonly maxClockSkewMs: number;
  /**
-  * Whether the deploy generation names this process (hold-writer-cutover.ts studioRolloutFenceOf). A process it does not name may not settle a free gate
-  * action as moved: an action a newer rollout's refresh enqueued is that rollout's to run, and a settlement here would put evidence on its binding.
+  * Whether the deploy generation names this process (hold-writer-cutover.ts studioRolloutFenceOf). A process it does not name, and any process with no fence (a job
+  * has no rollout), may not settle a gate action as moved when the action's pin slots differ from the ones it rebuilt: the action is the current rollout's to settle.
   */
  readonly rolloutFence?: ((reader: Pick<StateTransaction, "get">) => Promise<boolean>) | undefined;
  /** The process's own database, unfenced, which a refresh uses only to release a claim it holds: a process a later deploy superseded can still free its own claim. */
@@ -517,6 +517,13 @@ function reasonsOf(error: unknown): string[] {
 class StudioWakeDeferred extends Error { }
 /** A refresh claim whose binding moved between its scan and its run: released unfinished, so the next pass can withdraw the action and enqueue the live binding. */
 class StudioRefreshMoved extends StudioWakeDeferred { }
+/**
+ * A claimed gate action that this process may not settle: the claim is released and nothing is recorded, so the action stays pending for the process that may. `move_not_judged`:
+ * the action's pins are not this release's and this process is not the current rollout, so it cannot say the production moved. `measure_retry`: the inspection failed in a way that may pass.
+ */
+export class StudioGateNotSettled extends StudioWakeDeferred {
+ constructor(readonly reason: "move_not_judged" | "measure_retry") { super(reason); }
+}
 /** A refresh's measurement could not be made. The claim is released and nothing is recorded, so the check stays owed and the production's marker fails and backs off. */
 class StudioMeasureUnavailable extends Error { }
 
@@ -1300,7 +1307,17 @@ export function instrumentOutcome(state: StudioBindingState, unitInput: UnitKind
 export async function runStudioGate(db: StateDatabase, address: StudioAddress, lease: Lease, expectedRevision: number, runtime: StudioAdvanceRuntime): Promise<StudioGateFinished> {
  const fenced = await fenceStudioWorkDatabase(db, address, runtime.expectedEpoch);
  await assertStudioWorkActive(fenced.db, address, lease.workEpoch ?? null);
- return runGate(fenced.db, address, lease, expectedRevision, resolve(runtime), undefined, fenced.epoch, undefined, runtime.scope);
+ const rt = resolve(runtime);
+ try { return await runGate(fenced.db, address, lease, expectedRevision, rt, undefined, fenced.epoch, undefined, runtime.scope); }
+ catch (error) {
+  // A claim this process may not settle under is released, not left to lapse: the action is pending again for the process that may.
+  if (error instanceof StudioGateNotSettled) {
+   const repository = new ProductionRepository(rt.releaseDb ?? fenced.db, address.accountId, { maxClockSkewMs: rt.maxClockSkewMs, clock: rt.clock });
+   const current = await repository.getProduction(address.productionId);
+   if (current !== null) await repository.release(address.productionId, current.revision, lease).catch(() => undefined);
+  }
+  throw error;
+ }
 }
 
 async function runGate(db: StateDatabase, address: StudioAddress, lease: Lease, expectedRevision: number, rt: Resolved, knownCalls: StudioConfirmedChecks | undefined, expectedEpoch: string | null, wake?: { readonly reviewed: StudioResumeGate; readonly untilMs: number }, scope?: StudioReplayScope, refresh?: { readonly untilMs: number | undefined }): Promise<StudioGateFinished> {
@@ -1326,6 +1343,11 @@ const live = payload.authority === "instrument" && payload.cost === "free" ? fre
 const moved = !live.ok || digestOf(live.binding) !== digestOf(payload.binding);
 // A refresh never settles an action whose binding moved: it releases the claim, and the next pass withdraws the action. Nothing is recorded on a binding nobody reads.
 if (moved && refresh !== undefined) throw new StudioRefreshMoved();
+// Whether the release this action was enqueued under may differ from this process's: its pin slots are not the ones this process rebuilt, or the live binding cannot be rebuilt.
+// With equal pin slots the move is the production's (an edit, a new take), which is true under any release, so any process records it. With different ones only the current
+// rollout may say so: a job has no rollout and an older instance is superseded, and either would put `binding_moved` on a binding the current release reads. Absent fence: never current.
+const releaseMayHaveMoved = moved && !(live.ok && live.binding.implementationDigest === payload.binding.implementationDigest && live.binding.controlDigest === payload.binding.controlDigest);
+const isCurrent = async (reader: Pick<StateTransaction, "get">): Promise<boolean> => rt.rolloutFence !== undefined && await rt.rolloutFence(reader);
 const stopAt = wake?.untilMs ?? refresh?.untilMs;
 if (stopAt !== undefined) {
  await assertStudioWorkActive(db, address, expectedEpoch);
@@ -1333,6 +1355,8 @@ if (stopAt !== undefined) {
 }
 let outcome: StudioGateOutcome;
 if (moved) {
+ // An early read, so a process that may not settle does not publish a run value first; the finish transaction decides.
+ if (releaseMayHaveMoved && !await isCurrent(db)) throw new StudioGateNotSettled("move_not_judged");
  outcome = bindingMoved(lease.actionId, live);
  } else if (payload.authority === "agent") {
   throw new StudioControllerRefused("the loop never runs an agent action", [`action ${lease.actionId} is a live agent action`]);
@@ -1370,8 +1394,8 @@ if (moved) {
   within: async (tx) => {
    const current = await tx.get<Action>(hostedActionPath(address.accountId, lease.actionId));
    if (current === null || current.fingerprint !== action!.fingerprint || !await gateAuthorized(tx, address, current, expectedEpoch, scope, wake?.reviewed)) throw new StudioWakeDeferred();
-   // A process the deploy generation no longer names does not settle a free action as moved: the action is a newer rollout's to run, and the evidence would land on its binding.
-   if (moved && payload.authority === "instrument" && payload.cost === "free" && rt.rolloutFence !== undefined && !await rt.rolloutFence(tx)) throw new StudioWakeDeferred();
+   // The same test inside the finish transaction, which decides: a generation written after the early read refuses the settlement.
+   if (releaseMayHaveMoved && !await isCurrent(tx)) throw new StudioGateNotSettled("move_not_judged");
   },
  });
 }
