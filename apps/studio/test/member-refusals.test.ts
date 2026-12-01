@@ -173,11 +173,17 @@ function changedBetween(before: Map<string, string>, after: Map<string, string>)
   return [...new Set([...before.keys(), ...after.keys()])].filter((path) => before.get(path) !== after.get(path)).sort();
 }
 
+/** The ceiling the page carries on a choice, in micro-USD. The view type omits it; the served choice has it, null for a free one. */
+function ceilingOf(choice: object): number | null {
+  const ceiling: unknown = Reflect.get(choice, "maximumMicros");
+  return typeof ceiling === "number" ? ceiling : null;
+}
+
 /** The first model choice of Shot review's escalation, which must be enabled and carry a bounded price ceiling: a paid way on. A page that offers none fails the test; it never falls back to a free choice. */
 function paidChoice(view: StudioStageView): string {
   if (view.call.kind !== "decide" || view.call.choices == null) throw new Error("Shot review offers no escalation choices");
-  const choice = view.call.choices.find((item) => item.enabled && item.id.startsWith("model:") && typeof item.maximumMicros === "number" && item.maximumMicros > 0);
-  if (choice === undefined) throw new Error(`no enabled model choice with a bounded ceiling is offered: ${JSON.stringify(view.call.choices.map((item) => [item.id, item.enabled, item.maximumMicros]))}`);
+  const choice = view.call.choices.find((item) => item.enabled && item.id.startsWith("model:") && (ceilingOf(item) ?? 0) > 0);
+  if (choice === undefined) throw new Error(`no enabled model choice with a bounded ceiling is offered: ${JSON.stringify(view.call.choices.map((item) => [item.id, item.enabled, ceilingOf(item)]))}`);
   return choice.id;
 }
 
