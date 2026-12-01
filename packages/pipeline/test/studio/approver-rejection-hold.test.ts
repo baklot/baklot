@@ -1,4 +1,5 @@
-import { newStudioCallBudget, STUDIO_CALL_BUDGET_FORMAT, studioCallBudgetId, studioCallBudgetPath } from "../../src/hosted/studio/call-budget.ts";
+import { STUDIO_CALL_BUDGET_FORMAT, studioCallBudgetId, studioCallBudgetPath } from "../../src/hosted/studio/call-budget.ts";
+import { fundedCallBudget } from "./funding.ts";
 import { afterEach, describe, expect, test } from "bun:test";
 import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
@@ -184,7 +185,7 @@ async function rejectStoryboard(w: World, actor: StudioPerson, legacyNoPrice = f
   const live = { artifactFence: await studioLiveFence(w.db, address, policy.version), bindings: { [studioSubjectKey("board", board)]: binding } };
   // The lower-level decision fixture records either the owner's finite price or an old null-ceiling record.
   const budgetId = studioCallBudgetId("decision", prepared.challengeId);
-  const budget = newStudioCallBudget(address, budgetId, 100_000);
+  const budget = fundedCallBudget(address, budgetId, 100_000);
   const decisions = await recordStudioDecision(w.db, address, { actor, challengeId: prepared.challengeId, response: {} }, {
     clock: w.clock, live, verifier: { verify: async () => ({ credentialId: `credential-${isOwner ? "owner" : "approver"}` }) },
     prepareWrites: async () => legacyNoPrice ? [] : [{ path: budget.path, value: asJson(budget.value), create: true }],
