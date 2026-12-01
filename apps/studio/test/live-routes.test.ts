@@ -236,7 +236,8 @@ afterEach(() => {
 
 /** A second signed-in session for the same account, opened the way a sign-in opens one: signing one out leaves the other. */
 async function anotherSession(of: Session): Promise<Session> {
-  const opened = await signIn(deps, of.accountId);
+  // Every caller is an invited member: a second session must not put the member's address on the owner list.
+  const opened = await signIn(deps, of.accountId, { listed: false });
   return { cookie: opened.cookie, csrf: opened.csrf, accountId: of.accountId };
 }
 
