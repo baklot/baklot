@@ -105,9 +105,9 @@ export interface LowerThirdProps {
  * Editorial LowerThird: Names a place or a moment on the timeline.
  *
  * Restrained broadcast aesthetic:
- * - Pine (#004135) card field
- * - Mist (#F4F6FC) typography
- * - Sage (#5DA271) vertical accent hairline
+ * - Field (#12263A) card field
+ * - Paper (#F2F5F8) typography
+ * - Accent (#3F8A8A) vertical accent hairline
  * - Mask-driven wipe reveal anchored to the declared safe area margin
  */
 export const LowerThird: React.FC<LowerThirdProps> = ({
@@ -155,9 +155,9 @@ export const LowerThird: React.FC<LowerThirdProps> = ({
   }
 
   const safe = BrandKit.getSafeArea(videoWidth, videoHeight);
-  const pineBg: BrandColorHex = BrandColors.pine;
-  const sageAccent: BrandColorHex = BrandColors.sage;
-  const mistText: BrandColorHex = BrandColors.mist;
+  const fieldBg: BrandColorHex = BrandColors.field;
+  const accentColor: BrandColorHex = BrandColors.accent;
+  const paperText: BrandColorHex = BrandColors.paper;
 
   const clipRightPercent = Math.max(0, Math.min(100, (1 - anim.wipeProgress) * 100));
 
@@ -179,12 +179,12 @@ export const LowerThird: React.FC<LowerThirdProps> = ({
         zIndex: 30,
       }}
     >
-      {/* Sage Vertical Accent Hairline */}
+      {/* Vertical Accent Hairline */}
       <div
         data-accent-line="true"
         style={{
           width: BrandKit.spacing.xs,
-          backgroundColor: sageAccent,
+          backgroundColor: accentColor,
           transform: `scaleY(${anim.accentProgress})`,
           transformOrigin: "bottom",
           flexShrink: 0,
@@ -194,7 +194,7 @@ export const LowerThird: React.FC<LowerThirdProps> = ({
       {/* Editorial Content Card */}
       <div
         style={{
-          backgroundColor: pineBg,
+          backgroundColor: fieldBg,
           paddingTop: BrandKit.spacing.md,
           paddingBottom: BrandKit.spacing.md,
           paddingLeft: BrandKit.spacing.lg,
@@ -209,7 +209,7 @@ export const LowerThird: React.FC<LowerThirdProps> = ({
           <div
             data-slot="kicker"
             style={{
-              color: sageAccent,
+              color: accentColor,
               fontFamily: BrandKit.fonts.sans,
               fontSize: BrandKit.typography.caption.fontSize,
               lineHeight: `${BrandKit.typography.caption.lineHeight}px`,
@@ -225,7 +225,7 @@ export const LowerThird: React.FC<LowerThirdProps> = ({
         <div
           data-slot="title"
           style={{
-            color: mistText,
+            color: paperText,
             fontFamily: BrandKit.fonts.sans,
             fontSize: BrandKit.typography.heading.fontSize,
             lineHeight: `${BrandKit.typography.heading.lineHeight}px`,
@@ -240,7 +240,7 @@ export const LowerThird: React.FC<LowerThirdProps> = ({
           <div
             data-slot="subtitle"
             style={{
-              color: mistText,
+              color: paperText,
               fontFamily: BrandKit.fonts.sans,
               fontSize: BrandKit.typography.label.fontSize,
               lineHeight: `${BrandKit.typography.label.lineHeight}px`,

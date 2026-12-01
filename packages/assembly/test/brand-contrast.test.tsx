@@ -7,7 +7,7 @@ import { StatChip } from "../src/remotion/brand/StatChip.tsx";
 
 /**
  * Jason rejected the previous overlays. One measurable reason: secondary text
- * was drawn in sage on a pine field, which is 3.80:1 and misses the 4.5:1 bar.
+ * was drawn in accent on a field, which is 3.82:1 and misses the 4.5:1 bar.
  * These tests make that a build failure rather than something noticed on a screen.
  */
 
@@ -47,15 +47,15 @@ function textColorsIn(markup: string): string[] {
   }
   return [...found];
 }
-describe("overlay text contrast on the pine field", () => {
-  test("sage on pine is the known-bad pairing and must stay rejected", () => {
-    const ratio = contrastRatio(BrandColors.sage, BrandColors.pine);
+describe("overlay text contrast on the field", () => {
+  test("accent on field is the known-bad pairing and must stay rejected", () => {
+    const ratio = contrastRatio(BrandColors.accent, BrandColors.field);
     expect(ratio).toBeLessThan(4.5);
     expect(ratio).toBeGreaterThan(3.0);
   });
 
-  test("mist on pine clears the bar", () => {
-    expect(contrastRatio(BrandColors.mist, BrandColors.pine)).toBeGreaterThan(4.5);
+  test("paper on field clears the bar", () => {
+    expect(contrastRatio(BrandColors.paper, BrandColors.field)).toBeGreaterThan(4.5);
   });
 
   test("StatChip renders no text below 4.5:1", () => {
@@ -63,7 +63,7 @@ describe("overlay text contrast on the pine field", () => {
       React.createElement(StatChip, {
         value: "2.5",
         unit: "LBS",
-        label: "STARLINK MINI",
+        label: "HARBOR LAMP",
         detail: "SHIPPED READY TO USE",
         relFrame: 30,
         durationInFrames: 120,
@@ -72,10 +72,10 @@ describe("overlay text contrast on the pine field", () => {
     const colors = textColorsIn(markup);
     expect(colors.length).toBeGreaterThan(0);
     for (const c of colors) {
-      expect({ color: c, ratio: contrastRatio(c, BrandColors.pine) }).toMatchObject({
+      expect({ color: c, ratio: contrastRatio(c, BrandColors.field) }).toMatchObject({
         ratio: expect.any(Number),
       });
-      expect(contrastRatio(c, BrandColors.pine)).toBeGreaterThanOrEqual(4.5);
+      expect(contrastRatio(c, BrandColors.field)).toBeGreaterThanOrEqual(4.5);
     }
   });
 
@@ -89,7 +89,7 @@ describe("overlay text contrast on the pine field", () => {
       })
     );
     for (const c of textColorsIn(markup)) {
-      expect(contrastRatio(c, BrandColors.pine)).toBeGreaterThanOrEqual(4.5);
+      expect(contrastRatio(c, BrandColors.field)).toBeGreaterThanOrEqual(4.5);
     }
   });
 });
