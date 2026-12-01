@@ -2472,9 +2472,11 @@ describe("the release refresh and the deploy generation", () => {
   await production(h, address("p1", "account"));
   // Not a MemoryStateDatabase: the test seam does not apply, so a missing incarnation document is "none", not "local".
   const plain: StateDatabase = { get: (path) => h.db.get(path), listActions: (key, id) => h.db.listActions(key, id), transaction: (body) => h.db.transaction(body) };
+  // A valid generation that names this process, through the real fence: the refresh is refused for the missing incarnation, not by the earlier rollout check.
+  await deployed(h.db, "700");
   const before = documentsOf(h.db);
   const result = await sweepStudioWork(h.runtime({
-   db: plain, refreshIncarnation: studioReleaseIncarnationOf({ db: plain }, RELEASE),
+   db: plain, refreshFence: studioRolloutFenceOf({ db: plain, identity: identityOf("700") }), refreshIncarnation: studioReleaseIncarnationOf({ db: plain }, RELEASE),
    async accountsPage(after) { return after === null ? ["account"] : []; }, async productions() { return ["p1"]; },
    async refreshChecks(_db, item) { h.calls.push(`refresh:${item.productionId}`); },
   }), { budgetMs: 45_000 });
