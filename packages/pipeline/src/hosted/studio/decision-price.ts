@@ -18,7 +18,7 @@ import { studioDigest, type StudioPerson, type StudioRuntime } from "./contract.
 import type { StudioAddress, StudioReader } from "./controller-core.ts";
 import { assertStudioPriceFence, studioPriceFence } from "./price-fence.ts";
 import { readStudioDecisionNotes, studioSendBackNotesDigest } from "./production-stage-support.ts";
-import { StudioStageCallRefused } from "./stage-calls.ts";
+import { readStageCallsHead, readStageNotesHead, readStageSourceFence, stageCallFence, StudioStageCallRefused } from "./stage-calls.ts";
 import { readStudioStageCallView, studioExactMoney, type StageId, type StudioPriceConfirmation, type StudioPriceConfirmations, type StudioStageViewOptions } from "./stage-view.ts";
 import type { StudioPricedItem } from "./ceiling-types.ts";
 import { STUDIO_GATE_RELEASE } from "./release-data.ts";
@@ -168,10 +168,33 @@ export async function confirmStudioDecisionPrice(rt: StudioRuntime, address: Stu
   const shown = input.call === "choose" ? null : (input.call === "accept" ? view.startsCeilings?.accept : view.startsCeilings?.sendBack) ?? null;
   if (input.call !== "choose" && typeof shown !== "number") throw new StudioStageCallRefused("not_eligible", STUDIO_DECISION_PRICE_NOT_ELIGIBLE, STUDIO_DECISION_PRICE_NOT_ELIGIBLE);
   if (input.call !== "choose" && input.startsDigest !== (view.startsDigest ?? "")) throw new StudioStageCallRefused("price_changed", "the price this call showed has changed");
+  let choiceSnapshot: { readonly shotId: string; readonly context: "still" | "take"; readonly quantity: number; readonly maximumMicros: number } | null = null;
+  if (input.call === "choose") {
+    // These modules import the stage view, which imports this module; the handler digest binds the displayed shot, choices and review.
+    const [{ studioStageModuleFor }, { studioEscalationPriceSubject }] = await Promise.all([import("./stages/modules.ts"), import("./production-handlers.ts")]);
+    const handler = studioStageModuleFor(input.stageId, await productionMedium(rt.db, address)).decision;
+    if (handler?.id !== "escalation") throw new StudioStageCallRefused("not_a_decision", "this stage has no escalation choice");
+    const decision = await handler.view(rt, address, input.person, input.options.reads);
+    if (decision.viewDigest !== view.decisionViewDigest) throw new StudioStageCallRefused("view_changed", "the escalation changed while it was being read");
+    const selected = pricedChoices(decision.choices).find((item) => item.id === input.choice && item.enabled);
+    const subject = await studioEscalationPriceSubject(rt, address, input.options.reads);
+    if (subject === null || typeof selected?.maximumMicros !== "number" || !Number.isSafeInteger(selected.maximumMicros) || selected.maximumMicros < 0) {
+      throw new StudioStageCallRefused("not_eligible", STUDIO_DECISION_PRICE_NOT_ELIGIBLE);
+    }
+    choiceSnapshot = { ...subject, maximumMicros: selected.maximumMicros };
+  }
   const quote = await studioDecisionPriceQuote(rt, address, { stageId: input.stageId, call: input.call, choice: input.choice, reads: input.options.reads });
   if (!quote.startsPaid) throw new StudioStageCallRefused("not_eligible", "This call starts no paid work, so there is no price to confirm.");
   if (typeof quote.ceiling !== "number") throw new StudioStageCallRefused("not_eligible", quote.line ?? STUDIO_DECISION_PRICE_NOT_ELIGIBLE, quote.line ?? STUDIO_DECISION_PRICE_NOT_ELIGIBLE);
   if (input.call !== "choose" && (quote.ceiling !== shown || quote.startsDigest !== view.startsDigest)) throw new StudioStageCallRefused("price_changed", "the price this call showed has changed");
+  if (choiceSnapshot !== null) {
+    const item = quote.items[0];
+    if (quote.items.length !== 1 || item?.subject !== choiceSnapshot.shotId || item.quantity !== choiceSnapshot.quantity
+      || item.operationClass !== (choiceSnapshot.context === "still" ? "shot-still" : "shot-video")) {
+      throw new StudioStageCallRefused("view_changed", "the escalation shot changed while its price was being read");
+    }
+    if (quote.ceiling !== choiceSnapshot.maximumMicros) throw new StudioStageCallRefused("price_changed", "the price this choice showed has changed");
+  }
   const record: StudioDecisionPrice = {
     format: STUDIO_DECISION_PRICE_FORMAT, stageId: input.stageId, call: input.call, choice: input.choice, whatDigest: quote.whatDigest,
     round: quote.round, items: quote.items,
@@ -182,6 +205,13 @@ export async function confirmStudioDecisionPrice(rt: StudioRuntime, address: Stu
   await rt.db.transaction(async (tx) => {
     await assertStudioWorkActive(tx, address, fence.epoch);
     await assertStudioPriceFence(tx, address, priceFence);
+    const [calls, notes, source] = await Promise.all([
+      readStageCallsHead(tx, address, input.stageId), readStageNotesHead(tx, address, input.stageId),
+      readStageSourceFence(tx, address, view.fence.source.series?.id ?? null),
+    ]);
+    if (studioDigest(stageCallFence(view.binding, calls, notes, source)) !== studioDigest(view.fence)) {
+      throw new StudioStageCallRefused("view_changed", "the decision changed while its price was being read");
+    }
     const round = input.call === "choose" ? await studioReviewRoundKey(tx, address, "escalation") : await studioStageRoundKey(tx, address, input.stageId);
     if (round !== quote.round) throw new StudioStageCallRefused("view_changed", "the review round changed while the price was being read");
     if (input.call === "send_back" && (quote.notesDigest === undefined || studioSendBackNotesDigest(await readStudioDecisionNotes(tx, address, input.stageId)) !== quote.notesDigest)) {
