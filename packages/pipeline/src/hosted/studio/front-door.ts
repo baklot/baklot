@@ -24,6 +24,7 @@ import { STUDIO_GATE_RELEASE } from "./release-data.ts";
 import { assertStudioAccessCurrent, type StudioAccess } from "./access.ts";
 import { memberFencedDatabase } from "./member-fence.ts";
 import { STUDIO_MEMBER_DECISION_HANDLERS } from "./member-decision.ts";
+import type { StudioReviewChallengeRecord } from "./review.ts";
 import { assertStudioMemberDecisionCurrent, readScopedStudioStageView, type StudioOwnerAgentGrants } from "./scope.ts";
 import { assertStudioNoteStageAccess, assertStudioReviewFence, StudioReviewRefused, writeStudioNoteWithdrawal } from "./review-pages.ts";
 import { isStudioMediaAnchor, type StudioAnchorTargets } from "./anchors.ts";
@@ -37,7 +38,7 @@ import { isStudioEditorialStage, newStudioCallBudget, STUDIO_EDITORIAL_PRICE_LIN
 import { studioCallStartsDetailed } from "./starts.ts";
 import { readAgentExecutor } from "./agent-executor.ts";
 import { assertStudioPriceFence, readStudioPreparedPrice, studioDecisionPriceUnconfirmed, studioPreparedPriceWrite, studioPriceFence } from "./price-fence.ts";
-import { readStudioReviewChallenge, type PreparedStudioDecision, type StudioCandidateDecisionBinding, type StudioDecisionWritePreparation, type StudioReviewChallengeRecord } from "./review.ts";
+import { readStudioReviewChallenge, type PreparedStudioDecision, type StudioCandidateDecisionBinding, type StudioDecisionWritePreparation } from "./review.ts";
 import { recordStaleDecisionRefusal } from "./review-refusals.ts";
 import {
  assertStudioProposalConsent,
