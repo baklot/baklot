@@ -1,7 +1,7 @@
 import { describe, expect, test } from "bun:test";
 import { OPERATION_CLASSES, type OperationClass } from "../../core/src/operation-classes.ts";
 import { MODEL_CAPABILITIES, type CatalogEntry, type Fact, type QuoteRate } from "../../core/src/provider-catalog-entry.ts";
-import { selectProvider, type SelectionInput, type SelectionQuote } from "../../core/src/provider-selection.ts";
+import { selectProvider, type ProviderSelection, type SelectionInput, type SelectionQuote } from "../../core/src/provider-selection.ts";
 import type { StudioMediaRequest } from "../../pipeline/src/hosted/studio/contract.ts";
 import { loadProviderCatalog } from "../../pipeline/src/hosted/provider-catalog.ts";
 import { quoteFromRate, SERVICE_CAPABILITY } from "../src/studio/quote-source.ts";
@@ -100,5 +100,51 @@ describe("provider-facts upper bounds", () => {
   const imageResult = selectProvider({ ...selection, candidates: imageCandidates, rule: { ...selection.rule, permitted: imageCandidates }, catalog: { kind: "consulted", revision: "catalog", entries: imageEntries, nowDate: "2026-11-16" }, quotes: imageQuotes });
   expect(imageQuotes.map((quote) => quote.maximumMicroUsd)).toEqual([200, 150]);
   expect(imageResult.status === "selected" ? imageResult.chosen.model : null).toBe("image");
+ });
+});
+
+describe("sound effects on a commercial production, on the real catalog", () => {
+ const catalog = loadProviderCatalog();
+ const effects = (): CatalogEntry[] => catalog.forClass("sound-effect").filter((item) => item.provider === "elevenLabs");
+ const effectRequest = (model: string, durationSeconds: number): StudioMediaRequest => ({ ...base, provider: "elevenLabs", model, operationClass: "sound-effect", kind: "sound_effect", description: "Wind", durationSeconds });
+ function pick(entries: readonly CatalogEntry[], commercialUse: boolean, seconds: number): ProviderSelection {
+  const candidates = entries.map(({ provider, model }) => ({ provider, model }));
+  const quotes: SelectionQuote[] = entries.flatMap((item) => {
+   const maximumMicroUsd = quoteFromRate(item, effectRequest(item.model, seconds));
+   return maximumMicroUsd === null ? [] : [{ provider: item.provider, model: item.model, ref: item.model, accountId: "account", maximumMicroUsd, source: "provider_facts" as const, current: true }];
+  });
+  return selectProvider({
+   accountId: "account", candidates, rule: { mode: "cheapest_eligible", permitted: candidates, fallback: false, estimates: false },
+   requirements: { generatorProhibited: false, capabilities: OPERATION_CLASSES["sound-effect"].requiredCapabilities, limits: {}, commercialUse },
+   catalog: { kind: "consulted", revision: catalog.revision, entries, nowDate: "2026-12-01" },
+   credentials: [{ provider: "elevenLabs", state: "active" }], quotes, maxOperationMicroUsd: 1_000_000, budgets: { kind: "not_consulted" },
+  });
+ }
+ const codes = (selection: ProviderSelection): (string | undefined)[] => selection.status === "refused" ? [] : selection.considered.map((item) => item.excluded?.code);
+
+ test("a commercial production selects an ElevenLabs effects model and quotes the rate times the seconds, rounded up", () => {
+  expect(effects().map((item) => item.model)).toEqual(["eleven_text_to_sound_v2", "eleven_text_to_sound_v3"]);
+  const v3 = effects().find((item) => item.model === "eleven_text_to_sound_v3")!;
+  expect(v3.quoteRate).toMatchObject({ value: { amountMicroUsd: 120_000, unit: "per_minute_output" } });
+  expect(quoteFromRate(v3, effectRequest(v3.model, 7))).toBe(14_000);
+  // 120000 micro-USD per minute for 3.00001 seconds is 6000.02, which rounds up.
+  expect(quoteFromRate(v3, effectRequest(v3.model, 3.00001))).toBe(6_001);
+  const selection = pick(effects(), true, 3.00001);
+  expect(selection.status).toBe("selected");
+  if (selection.status !== "selected") throw new Error("expected a selected offer");
+  expect({ provider: selection.chosen.provider, model: selection.chosen.model, maximumMicroUsd: selection.chosen.quote.maximumMicroUsd }).toEqual({ provider: "elevenLabs", model: "eleven_text_to_sound_v3", maximumMicroUsd: 6_001 });
+ });
+ test("the other effects model is allowed for commercial work but has no quote rate, so it is not picked", () => {
+  const v2 = effects().find((item) => item.model === "eleven_text_to_sound_v2")!;
+  expect(v2.licence.commercialUse).toMatchObject({ value: "allowed", source: { kind: "owner_decision", basis: "published_terms", decision: "docs/decisions/0019-provider-categories-and-launch-routes.md#D14" } });
+  expect(v2.quoteRate).toEqual({ unknown: true });
+  expect(codes(pick(effects(), true, 3))).toEqual(["no_quote", undefined]);
+ });
+ test("with the commercial-use fact unknown, a commercial production is refused every effects model and a non-commercial one is not", () => {
+  const unknownLicence = effects().map((item): CatalogEntry => ({ ...item, licence: { ...item.licence, commercialUse: unknown } }));
+  const commercial = pick(unknownLicence, true, 3);
+  expect(commercial.status).not.toBe("selected");
+  expect(codes(commercial)).toEqual(["licence_unknown", "licence_unknown"]);
+  expect(pick(unknownLicence, false, 3).status).toBe("selected");
  });
 });

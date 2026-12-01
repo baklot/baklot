@@ -50,7 +50,7 @@ test("the matrix presents the catalog, holds and the owner's saved keys", async 
   ["atlasCloud", ["held", "held", "held", "held", "held", "held", "not_offered", "not_capable", "held", "not_capable", "not_capable", "not_capable"]],
   ["kie", ["held", "held", "not_capable", "not_offered", "not_offered", "not_capable", "not_offered", "held", "held", "not_offered", "not_offered", "not_offered"]],
   ["oxen", ["held", "not_offered", "not_offered", "not_offered", "not_offered", "not_offered", "not_offered", "not_offered", "not_offered", "not_capable", "not_capable", "not_capable"]],
-  ["elevenLabs", ["not_offered", "not_offered", "not_offered", "not_offered", "not_offered", "ready", "held", "not_offered", "not_capable", "not_offered", "not_offered", "not_offered"]],
+  ["elevenLabs", ["not_offered", "not_offered", "not_offered", "not_offered", "not_offered", "ready", "ready", "not_offered", "not_capable", "not_offered", "not_offered", "not_offered"]],
   ["luma", ["listed", "not_offered", "not_offered", "not_offered", "not_offered", "not_offered", "not_offered", "not_offered", "not_offered", "not_offered", "not_offered", "not_offered"]],
   ["minimax", ["listed", "not_offered", "not_offered", "not_offered", "not_offered", "not_offered", "not_offered", "not_offered", "not_offered", "not_offered", "not_offered", "not_offered"]],
   ["replicate", ["listed", "not_offered", "listed", "not_offered", "not_offered", "listed", "not_offered", "not_offered", "listed", "not_offered", "not_offered", "not_offered"]],
@@ -62,7 +62,7 @@ test("the matrix presents the catalog, holds and the owner's saved keys", async 
   ["hyper3d", ["not_offered", "not_offered", "not_offered", "not_offered", "listed", "not_offered", "not_offered", "not_offered", "not_offered", "not_offered", "not_offered", "not_offered"]],
   ["stability", ["not_offered", "not_offered", "listed", "not_offered", "not_offered", "not_offered", "not_offered", "not_offered", "not_offered", "not_offered", "not_offered", "not_offered"]],
  ]);
- expect(coverage.headline).toBe("This studio can make 4 of 12 kinds of work.");
+ expect(coverage.headline).toBe("This studio can make 5 of 12 kinds of work.");
  expect(matrix.rows.find((row) => row.provider === "oxen")!.cells.find((cell) => cell.kind === "shots")!.text).toContain("deferred by the owner");
 });
 
@@ -120,8 +120,8 @@ test("rows carry the key stamp and a short state, the legend explains the marks,
  expect(kind("review").reason).toBe("Needs your key for OpenAI and Gemini");
  expect(kind("speech").reason).toBe("Needs your key for ElevenLabs");
  expect(kind("models-3d").reason).toBe("The studio cannot make this yet. The studio holds this route: 3D models are held until the render worker can receive a model without the studio server reading it.");
- expect(kind("sound-effects").reason).toBe("The studio cannot make this yet. No bound price is confirmed for this work.");
- expect(freshCoverage.setupLine).toBe("You can add change a still, speech, review, checks and reading and writing in setup.");
+ expect(kind("sound-effects").reason).toBe("Needs your key for ElevenLabs");
+ expect(freshCoverage.setupLine).toBe("You can add change a still, speech, sound effects, review, checks and reading and writing in setup.");
 
  for (const provider of ["kie", "openai", "gemini", "elevenLabs"]) await saveKey(db, provider);
  await probe("openai", "openai.models", "ok");
