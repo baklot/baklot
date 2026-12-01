@@ -16,8 +16,8 @@ import { validateRoutingRecord } from "../../packages/core/src/routing-record.ts
 import { loadProviderCatalog } from "../../packages/pipeline/src/hosted/provider-catalog.ts";
 import { loadStudioArtifacts } from "../../packages/pipeline/src/hosted/studio/artifact-store.ts";
 import { readStudioPolicy } from "../../packages/pipeline/src/hosted/studio/production.ts";
-import { STUDIO_HOLD_WRITER_IDS } from "../../packages/pipeline/src/hosted/studio/hold-writers.ts";
-import { STUDIO_WRITER_ATTESTATION_PATH } from "../../packages/pipeline/src/hosted/studio/hold-writer-cutover.ts";
+import { readStudioWriterAttestation } from "../../packages/pipeline/src/hosted/studio/hold-writer-cutover.ts";
+import type { StudioGateRelease } from "../../packages/core/src/studio/gate-release.ts";
 import {
   describeStudioResource, latestStudioDeploy, latestSweepReport, readyStudioRevision, releaseRefreshCursor, studioAccountFacts, studioCheckFacts,
   studioClassFacts, studioClassVerdict, studioProductionFacts, studioReleaseKey, studioResourceContainer, studioSchedulerReady, type GcloudRunner,
@@ -46,6 +46,8 @@ export interface PreflightDependencies {
   readonly run?: GcloudRunner;
   readonly fetch?: typeof fetch;
   readonly now?: () => number;
+  /** The shipped release the check standings are read against; the one this checkout generates when absent. */
+  readonly release?: StudioGateRelease;
   readonly open: (project: string, database: string) => Promise<{ readonly db: StateDatabase; close(): Promise<void> }>;
 }
 
@@ -208,20 +210,18 @@ export async function studioPreflight(input: PreflightInput, deps: PreflightDepe
       return { fact: "active, null epoch" };
     });
     await read(14, "check standing", "dependency graph, shipped release and stored confirmations", async () => {
-      const facts = await studioCheckFacts(store(), input.medium);
+      const facts = await studioCheckFacts(store(), input.medium, deps.release);
       const packages = facts.filter((fact) => fact.package);
       fail(packages.length > 0 && packages.every((fact) => "decides" in fact.standing && fact.standing.decides === true), "package check does not decide");
       const person = facts.filter((fact) => !("decides" in fact.standing && fact.standing.decides === true));
       return {
         level: person.length ? "INFO" : "PASS",
-        fact: `${input.medium}: package check decides; ${person.length ? `a person is the check for ${person.map((fact) => `${fact.instrument}/${fact.controlMedium}`).join(", ")}` : "every required check decides"}`,
+        fact: `${[...new Set(facts.map((fact) => fact.productionMedium))].join("+")}: package check decides; ${person.length ? `a person is the check for ${person.map((fact) => `${fact.instrument}/${fact.controlMedium}`).join(", ")}` : "every required check decides"}`,
       };
     });
     await read(15, "writer attestation", "studioHold writer attestation", async () => {
-      const record = await store().get<unknown>(STUDIO_WRITER_ATTESTATION_PATH);
-      const writers = isRecord(record) && Array.isArray(record.writers) ? record.writers : [];
-      const matches = writers.length === STUDIO_HOLD_WRITER_IDS.length && new Set(writers).size === writers.length && STUDIO_HOLD_WRITER_IDS.every((id) => writers.includes(id));
-      return { level: "INFO", fact: matches ? "writer inventory matches the attestation" : "attestation absent or inventory differs; Pause, Archive and Restore are not part of this run" };
+      const matches = await readStudioWriterAttestation(store()) !== null;
+      return { level: "INFO", fact: matches ? "the attestation is present and lists exactly the writer inventory" : "attestation absent or inventory differs; Pause, Archive and Restore are not part of this run" };
     });
     await read(16, "stuck work", "editorial renders, delivery records and agent launch", async () => {
       if (input.production === undefined) return { level: "INFO", fact: "no production selected" };
