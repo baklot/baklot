@@ -141,7 +141,7 @@ describe("signing in with a passkey from the sign-in page", () => {
       await page.click('button[data-action="sign-out"]');
       await page.waitForSelector('main[data-screen="signin"][data-ready="true"]');
       // The passkey is offered before the emailed code, and the code form is still there.
-      const order = await page.evaluate(() => [...document.querySelectorAll('[data-action="passkey-sign-in"], form[data-action="send-code"]')].map((element) => element.getAttribute("data-action")));
+      const order = await page.evaluate(() => Array.from(document.querySelectorAll('[data-action="passkey-sign-in"], form[data-action="send-code"]'), (element) => element.getAttribute("data-action")));
       expect(order).toEqual(["passkey-sign-in", "send-code"]);
       const sent = local.resend.messages().length;
       await page.click('[data-action="passkey-sign-in"]');
