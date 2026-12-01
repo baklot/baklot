@@ -62,16 +62,16 @@ function timelinePassages(content: unknown): { readonly passageId: string; reado
  * reads nothing, as on main.
  */
 export function studioLineageNeedsMedium(write: {
- readonly type: ArtifactType;
- readonly content: unknown;
- readonly inputs?: readonly ArtifactRef[] | undefined;
- readonly lineage?: StudioArtifactLineage | undefined;
+  readonly type: ArtifactType;
+  readonly content: unknown;
+  readonly inputs?: readonly ArtifactRef[] | undefined;
+  readonly lineage?: StudioArtifactLineage | undefined;
 }): boolean {
- if (write.inputs !== undefined || write.lineage?.from === "sources") return true;
- if (!Object.hasOwn(STUDIO_RECORDING_LINEAGE, write.type)) return false;
- const source = STUDIO_RECORDING_LINEAGE[write.type].from;
- if (source === "recording") return true;
- return source === "content" && (studioRecordingRefsIn(write.content).length > 0 || (write.type === "timeline" && timelinePassages(write.content).length > 0));
+  if (write.inputs !== undefined || write.lineage?.from === "sources") return true;
+  if (!Object.hasOwn(STUDIO_RECORDING_LINEAGE, write.type)) return false;
+  const source = STUDIO_RECORDING_LINEAGE[write.type].from;
+  if (source === "recording") return true;
+  return source === "content" && (studioRecordingRefsIn(write.content).length > 0 || (write.type === "timeline" && timelinePassages(write.content).length > 0));
 }
 
 /**
@@ -80,9 +80,9 @@ export function studioLineageNeedsMedium(write: {
  * read before that transaction.
  */
 export async function studioContentLineage(reader: Pick<StateTransaction, "get">, address: { readonly accountId: string; readonly productionId: string },
- type: ArtifactType, content: unknown): Promise<ArtifactRef[]> {
- const medium = type === "timeline" && timelinePassages(content).length > 0 ? await productionMedium(reader, address) : null;
- return studioContentLineageWith(reader, address, type, content, medium);
+  type: ArtifactType, content: unknown): Promise<ArtifactRef[]> {
+  const medium = type === "timeline" && timelinePassages(content).length > 0 ? await productionMedium(reader, address) : null;
+  return studioContentLineageWith(reader, address, type, content, medium);
 }
 
 /**
@@ -92,32 +92,32 @@ export async function studioContentLineage(reader: Pick<StateTransaction, "get">
  * picture timeline's passages are narration over a cut, not recordings, so nothing is resolved or refused for them.
  */
 export async function studioContentLineageWith(reader: Pick<StateTransaction, "get">, address: { readonly accountId: string; readonly productionId: string },
- type: ArtifactType, content: unknown, medium: StudioMedium | null): Promise<ArtifactRef[]> {
- const refs = studioRecordingRefsIn(content);
- if (type === "timeline") {
-  const passages = timelinePassages(content);
-  if (passages.length > 0) {
-   if (medium === null) throw new StateValueIntegrityError("a passage needs its production's medium, read before the write's transaction");
-   if (medium === "audio") {
-    const index = await reader.get<StudioArtifactIndex>(studioArtifactIndexPath(address.accountId, address.productionId, "recording"));
-    const resolved = new Set<number>();
-    for (const [artifactId, entry] of Object.entries(index?.entries ?? {})) {
-     if (!artifactId.startsWith("recording/") || entry === null || typeof entry !== "object") continue;
-     const id = artifactId.split("/")[1];
-     passages.forEach((passage, position) => {
-      if (passage.passageId !== id || passage.digest !== entry.digest) return;
-      resolved.add(position);
-      refs.push({ artifactId, revision: entry.revision, digest: entry.digest });
-     });
+  type: ArtifactType, content: unknown, medium: StudioMedium | null): Promise<ArtifactRef[]> {
+  const refs = studioRecordingRefsIn(content);
+  if (type === "timeline") {
+    const passages = timelinePassages(content);
+    if (passages.length > 0) {
+      if (medium === null) throw new StateValueIntegrityError("a passage needs its production's medium, read before the write's transaction");
+      if (medium === "audio") {
+        const index = await reader.get<StudioArtifactIndex>(studioArtifactIndexPath(address.accountId, address.productionId, "recording"));
+        const resolved = new Set<number>();
+        for (const [artifactId, entry] of Object.entries(index?.entries ?? {})) {
+          if (!artifactId.startsWith("recording/") || entry === null || typeof entry !== "object") continue;
+          const id = artifactId.split("/")[1];
+          passages.forEach((passage, position) => {
+            if (passage.passageId !== id || passage.digest !== entry.digest) return;
+            resolved.add(position);
+            refs.push({ artifactId, revision: entry.revision, digest: entry.digest });
+          });
+        }
+        // A passage that plays no recorded take cannot be held when that take's grant is withdrawn: the write is refused, never recorded without its lineage.
+        if (resolved.size !== passages.length) throw new StateValueIntegrityError("a passage names no recorded take");
+      }
     }
-    // A passage that plays no recorded take cannot be held when that take's grant is withdrawn: the write is refused, never recorded without its lineage.
-    if (resolved.size !== passages.length) throw new StateValueIntegrityError("a passage names no recorded take");
-   }
   }
- }
- const unique = new Map<string, ArtifactRef>();
- for (const ref of refs) unique.set(`${ref.artifactId}@${ref.revision}`, ref);
- return [...unique.values()].sort((a, b) => a.artifactId.localeCompare(b.artifactId) || a.revision - b.revision);
+  const unique = new Map<string, ArtifactRef>();
+  for (const ref of refs) unique.set(`${ref.artifactId}@${ref.revision}`, ref);
+  return [...unique.values()].sort((a, b) => a.artifactId.localeCompare(b.artifactId) || a.revision - b.revision);
 }
 
 export { STUDIO_RECORDING_LINEAGE, type StudioLineageSource } from "./lineage-classes.ts";

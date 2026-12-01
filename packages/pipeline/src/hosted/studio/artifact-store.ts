@@ -11,7 +11,7 @@
 import { routingArtifactId, validateRoutingRecord } from "../../../../core/src/routing-record.ts";
 import type { ChangeRefusal } from "../../../../core/src/studio/change-proposal.ts";
 import type { StudioAssetVersionRef } from "../../../../core/src/studio/asset-ref.ts";
-import { artifactRefSchema, artifactTypeSchema, type ArtifactRef, type ArtifactType, type ChangeOrigin, type Principal } from "../../../../core/src/studio/common.ts";
+import { artifactRefSchema, artifactTypeSchema, type ArtifactRef, type ArtifactType, type ChangeOrigin, type Principal, type StudioMedium } from "../../../../core/src/studio/common.ts";
 import { studioDocumentValidator } from "../../../../core/src/studio/documents/index.ts";
 import { studioConsumedSharedAssetSchema, validateStudioPointer, validateStudioRevision, type StudioConsumedSharedAsset, type StudioPointer, type StudioRevision } from "../../../../core/src/studio/revision.ts";
 import { studioProjectChain, validateStudioProjects } from "../../../../core/src/studio/projects.ts";
@@ -52,7 +52,7 @@ import { readStudioRightsRecord } from "./rights-ledger.ts";
 import { studioSharedFreezePath } from "./shared-freeze.ts";
 import type { StudioReviewHead, StudioReviewVersionState } from "./review-records.ts";
 import { isStudioLibrary, STUDIO_LIBRARY_PRODUCTION_ID } from "./library.ts";
-import { studioContentLineage, studioRecordingRefsIn } from "./audio/lineage.ts";
+import { studioContentLineageWith, studioLineageNeedsMedium, studioRecordingRefsIn } from "./audio/lineage.ts";
 import { STUDIO_RECORDING_LINEAGE, STUDIO_SOURCELESS_LINEAGE, type StudioArtifactLineage } from "./audio/lineage-classes.ts";
 import { productionMedium } from "./commission-store.ts";
 import { readStudioAudioPlanProvenance, studioAudioPlanProvenancePath, type StudioAudioPlanProvenance } from "./audio/plan-provenance.ts";
@@ -314,6 +314,8 @@ export interface StudioPreparedArtifactWrite {
   readonly write: StudioArtifactWrite;
   readonly digest: string;
   readonly schemaVersion: number | null;
+  /** The production's medium, read before the transaction when `studioLineageNeedsMedium` says the write depends on it; null otherwise. */
+  readonly medium: StudioMedium | null;
   /** Only the authorized shared-proposal or internal migration writer supplies a removed document. */
   readonly removed?: true;
 }
@@ -344,9 +346,10 @@ const RECORDED_ARTIFACT = /^(recording|transcript)\//;
  * a ref, or records one as an input, declares its sources and includes each of them. Any other revision states why it has none (`no_recording_content`,
  * `human_input`, `seed`), so a generated scratch clip or a transform that reads no take needs no source refs. A shared revision has no production
  * address, so its layer path is checked instead. Bare digests are not refs and are not checked here.
+ * `medium` is the production's medium, read before the transaction. Only audio writes a recording.
  */
 export async function sealStudioArtifactRevision(tx: StateTransaction, item: StudioPreparedArtifactRevision, visible: readonly ArtifactRef[],
-  address: { readonly accountId: string; readonly productionId: string } | null): Promise<StudioPreparedArtifactRevision> {
+  address: { readonly accountId: string; readonly productionId: string } | null, medium: StudioMedium | null): Promise<StudioPreparedArtifactRevision> {
   const { record, lineage } = item;
   const id = record.artifactId;
   const classification = Object.hasOwn(STUDIO_RECORDING_LINEAGE, record.type) ? STUDIO_RECORDING_LINEAGE[record.type] : undefined;
@@ -372,7 +375,7 @@ export async function sealStudioArtifactRevision(tx: StateTransaction, item: Stu
     if (address === null && record.origin === "change_request" && record.parentRevision !== null) refuse(`${id}: a shared change request names the revision it changes`);
   }
   if (classification.from === "recording") {
-    if (lineage.from !== "recording_intake" || address === null || record.revision !== 1 || await productionMedium(tx, address) !== "audio") {
+    if (lineage.from !== "recording_intake" || address === null || record.revision !== 1 || medium !== "audio") {
       refuse(`${id}: a recording is written only as an audio intake`);
     }
   } else if (lineage.from === "recording_intake") refuse(`${id}: recording intake lineage belongs only to a recording`);
@@ -410,14 +413,27 @@ export async function prepareStudioArtifactWrite(db: StateDatabase, write: Studi
     digest = write.digest;
     schemaVersion = null;
   }
-  const prepared: StudioPreparedArtifactWrite = { write, digest, schemaVersion };
+  const medium = await studioWriteMedium(db, { accountId, productionId }, write);
+  const prepared: StudioPreparedArtifactWrite = { write, digest, schemaVersion, medium };
   if (consumed !== undefined) preparedCitations.set(prepared, consumed);
   return prepared;
 }
 
+/**
+ * Reads the production's medium before a write's transaction, for a write whose lineage or inputs depend on it; every other write reads nothing here,
+ * as on main. A studio production's medium is fixed when it is created: its commission is written once, in the transaction that creates the production,
+ * and an earlier production has no commission and is always picture. An imported production is read-only (`assertWritable` refuses its documents), so
+ * its medium never decides a write. A transaction therefore sees the medium this read saw.
+ */
+export async function studioWriteMedium(reader: Pick<StateDatabase, "get">, address: { readonly accountId: string; readonly productionId: string },
+  write: Parameters<typeof studioLineageNeedsMedium>[0]): Promise<StudioMedium | null> {
+  return studioLineageNeedsMedium(write) ? productionMedium(reader, address) : null;
+}
+
 /** Read and validate a revision without writing, so several revisions can share one transaction. */
 export async function prepareStudioArtifactRevision(tx: StateTransaction, prepared: StudioPreparedArtifactWrite, createdAt: string, expectedEpoch?: string | null): Promise<StudioPreparedArtifactRevision> {
-  const { write, digest, schemaVersion } = prepared;
+  const { write, digest, schemaVersion, medium } = prepared;
+  if (medium === null && studioLineageNeedsMedium(write)) throw new StateValueIntegrityError("the production's medium was not read before this transaction");
   const consumed = preparedCitations.get(prepared);
   const { accountId, productionId, artifactId, type, content } = write;
   const scope = studioProductionScope(accountId, productionId);
@@ -463,18 +479,24 @@ export async function prepareStudioArtifactRevision(tx: StateTransaction, prepar
   if (write.operationId !== undefined) candidate.operationId = write.operationId;
   if (write.proposalId !== undefined) candidate.proposalId = write.proposalId;
   if (write.generator !== undefined) candidate.generator = write.generator;
-  // The content's recording and transcript refs. A type that names them has them recorded as inputs, which the consent walk reads; every other type
-  // declares them. Only a recording-derived type's content is resolved, so a picture write reads nothing more than it did.
+  // The content's recording and transcript refs. Only a recording-derived type's content names takes that the consent walk must reach, and only a
+  // timeline's passage resolves, so only those read the medium, from the value prepared before this transaction.
   const namesSources = STUDIO_RECORDING_LINEAGE[type].from === "content";
   const visible = content === null ? [] : namesSources
-    ? await studioContentLineage(tx, { accountId, productionId }, type, content)
+    ? await studioContentLineageWith(tx, { accountId, productionId }, type, content, medium)
     : studioRecordingRefsIn(content);
   const declared = write.lineage?.from === "sources" ? write.lineage.refs : [];
   const named = namesSources ? visible : [];
-  if (write.inputs !== undefined || named.length > 0 || declared.length > 0) {
-    const inputs = new Map<string, ArtifactRef>();
-    for (const ref of [...(write.inputs ?? []), ...named, ...declared]) if (!inputs.has(`${ref.artifactId}@${ref.revision}`)) inputs.set(`${ref.artifactId}@${ref.revision}`, ref);
-    candidate.inputs = [...inputs.values()];
+  if (medium === "audio") {
+    // Audio: the caller's inputs, then the takes the content names and the sources the writer declares, each once. The consent walk reads them.
+    if (write.inputs !== undefined || named.length > 0 || declared.length > 0) {
+      const inputs = new Map<string, ArtifactRef>();
+      for (const ref of [...(write.inputs ?? []), ...named, ...declared]) if (!inputs.has(`${ref.artifactId}@${ref.revision}`)) inputs.set(`${ref.artifactId}@${ref.revision}`, ref);
+      candidate.inputs = [...inputs.values()];
+    }
+  } else if (write.inputs !== undefined) {
+    // Picture, or no commission: exactly the caller's inputs, as on main. A picture revision adds no take it names and no source it declares.
+    candidate.inputs = [...write.inputs];
   }
   if (write.inputDigest !== undefined) candidate.inputDigest = write.inputDigest;
   if (consumed !== undefined) candidate.consumedSharedAssets = [...consumed];
@@ -489,7 +511,7 @@ export async function prepareStudioArtifactRevision(tx: StateTransaction, prepar
     previousPointer: pointer,
     indexPath,
     previousIndex: index,
-  }, visible, { accountId, productionId });
+  }, visible, { accountId, productionId }, medium);
 }
 
 /** Merge same-type index updates before applying the complete, bounded transaction. */

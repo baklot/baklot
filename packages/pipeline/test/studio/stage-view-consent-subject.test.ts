@@ -177,7 +177,7 @@ test("First cut shows a covered replacement candidate, not the held version, and
     expect(held.view.call).toEqual(next.call);
     expect(held.view.viewDigest).toBe(next.viewDigest);
     expect(held.view.versions).toEqual([]);
-    expect(JSON.stringify(held.view)).toContain(studioRecordingHeldVersionLine(1));
+    expect(JSON.stringify(held.view)).toContain(studioRecordingHeldVersionLine(1, "rights_withdrawn"));
     await w.db.transaction((tx) => held.assertCurrent(tx));
     const path = studioRightsPath(w.address.accountId, { kind: "project", projectId: "own" }, "grant-person-a-again");
     await w.db.transaction(async (tx) => {
@@ -364,7 +364,7 @@ test("Mix shows a candidate bound to the replacement edit, but not one bound to 
     expect(held.view.call).toEqual(view.call);
     expect(held.view.viewDigest).toBe(view.viewDigest);
     expect(held.view.versions).toEqual([]);
-    expect(held.view.status.line).toContain(studioRecordingHeldVersionLine(1));
+    expect(held.view.status.line).toContain(studioRecordingHeldVersionLine(1, "rights_withdrawn"));
     expect(lineage).toHaveBeenCalledWith(w.rt, w.address, candidateId);
     scope = { refs: [w.editRef], digests: [] };
     expect((await w.hold(view, mixRef)).view.candidate).toBeNull();

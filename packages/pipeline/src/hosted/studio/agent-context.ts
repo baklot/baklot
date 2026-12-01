@@ -848,7 +848,7 @@ export async function assembleAgentContext(rt: StudioRuntime, address: StudioAdd
     await rt.db.transaction((tx) => assertStudioConsentFence(tx, address, new Date((rt.clock ?? Date.now)()).toISOString(), consentFence));
   } catch (error) {
     // The typed refusal travels with the held result, so a replay rethrows it rather than reporting a moved binding.
-    if (error instanceof StudioConsentHeld) return { kind: "held", reason: "binding_unavailable", detail: studioConsentWorkHeldDetail(error.reason, false), consentScope, context, sourceFence: source.source, refusal: error };
+    if (error instanceof StudioConsentHeld) return { kind: "held", reason: "binding_unavailable", detail: studioConsentWorkHeldDetail("rights_withdrawn", false), consentScope, context, sourceFence: source.source, refusal: error };
     throw error;
   }
   return { kind: "ready", context, parts: [{ kind: "text", text }, ...mediaParts], evidence, items: reviewItems, sourceFence: source.source, consent };
