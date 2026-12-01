@@ -10,7 +10,7 @@ import type { StudioAddress } from "../controller-core.ts";
 import { isImportedState } from "../imported-kind.ts";
 import { captureStudioAudioConsent, studioAudioReviewConsent, studioAudioReviewSourceScope, type StudioAudioConsentScope, type StudioAudioConsentSnapshot } from "./consent.ts";
 import { STUDIO_RECORDING_DERIVED_TYPES, studioContentLineage } from "./lineage.ts";
-import type { StudioAudioPlanSource } from "./plan-provenance.ts";
+import type { StudioAudioPlanProvenance } from "./plan-provenance.ts";
 
 /** Thrown inside the transaction that commits an act whose material has a take whose consent is withdrawn or missing. */
 export class StudioConsentHeld extends StateConflict {
@@ -274,8 +274,8 @@ export async function studioConsentCovered(rt: { readonly db: StateDatabase; rea
 
 export interface StudioDecisionSubject {
   readonly refs: readonly ArtifactRef[];
-  /** Layer-qualified revisions the subject is made from: the project copies and edits the production inherits. */
-  readonly layered?: readonly StudioAudioPlanSource[] | undefined;
+  /** Layer-qualified source revisions and the copy chains captured with the subject. */
+  readonly sources?: readonly StudioAudioPlanProvenance["inputs"][number]["sources"][number][] | undefined;
   readonly documents?: readonly { readonly type: ArtifactType; readonly content: Json; readonly inputs?: readonly ArtifactRef[] }[];
   readonly reviewSource?: StudioReviewSource | null | undefined;
   readonly sent?: StudioAudioConsentScope;
@@ -297,6 +297,6 @@ export async function prepareStudioDecisionConsent(rt: { readonly db: StateDatab
     for (const ref of scope.refs) add(ref);
     for (const digest of scope.digests) digests.add(digest);
   }
-  const layered = [...(subject.layered ?? []), ...(subject.sent?.layered ?? [])];
-  return prepareStudioConsentFence(rt, address, { refs: [...refs.values()], digests: [...digests], ...(layered.length === 0 ? {} : { layered }) });
+  const sources = [...(subject.sources ?? []), ...(subject.sent?.sources ?? [])];
+  return prepareStudioConsentFence(rt, address, { refs: [...refs.values()], digests: [...digests], ...(sources.length === 0 ? {} : { sources }) });
 }

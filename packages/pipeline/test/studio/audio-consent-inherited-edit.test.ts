@@ -116,9 +116,10 @@ describe("an inherited cast edit with no recording content", () => {
     expect({ name: item.name, consent: await consentOf(w, scope) }).toEqual({ name: item.name, consent: { covered: false, reason: "rights_missing", withdrawnAt: null } });
     expect({ name: item.name, prohibited: await studioProviderInputHasRecording(w.db, w.address, scope) }).toEqual({ name: item.name, prohibited: true });
    }
-   // A revision retyped so that it disagrees with its pointer does not load at all: the layer loader refuses it before any consent is read.
+   // A historical project revision retyped as a recording is held by the walk and the provider prohibition.
    await w.db.transaction(async (tx) => tx.set(path, { ...second, type: "recording" }));
-   await expect(consentOf(w, scope)).rejects.toThrow("shared artifact revision is missing or mismatched");
+   expect(await consentOf(w, scope)).toEqual({ covered: false, reason: "rights_missing", withdrawnAt: null });
+   expect(await studioProviderInputHasRecording(w.db, w.address, scope)).toBe(true);
    await w.db.transaction(async (tx) => tx.set(path, second));
    expect(await consentOf(w, scope)).toEqual({ covered: true });
   } finally { await w.close(); }
