@@ -8,6 +8,8 @@ import { studioPassageSegments, type StudioArtifactSnapshot } from "../contract.
 import { studioArtifactCurrency } from "../graph.ts";
 import { loadStudioBindingState, readStudioProductionView, type StudioProductionView } from "../controller.ts";
 import { studioJoinNeedsHuman, studioJoinReviewMarkers } from "../joins/gate-actions.ts";
+import { readStageBinding, readStageCalls, readStageCallsHead } from "../stage-calls.ts";
+import { stageCallState } from "../stage-call-state.ts";
 import { studioJoinRepairs, studioTransitionsRole } from "../joins/applicability.ts";
 import { STUDIO_BRIDGE_HELD_LINE } from "../joins/bridges.ts";
 import { studioJoinLine, studioJoinsOf, studioPassageLine, studioPlanJoinLabel, type StudioJoin } from "../joins/joins.ts";
@@ -136,6 +138,19 @@ async function joinReviewReel(ctx: StudioStageContext, view: StudioProductionVie
 }
 
 /**
+ * Whether an Accept written now needs the takes reel to have played. A measured join the owner must decide needs it. So does one whose
+ * review stands only on an earlier accept that a Send back opened a revision of (the lock it keeps does not replay the reel, a new Accept
+ * does): the bound join markers say a measured join is at stake, and no accept is current on this binding.
+ */
+async function joinReviewNeedsReel(ctx: StudioStageContext, view: StudioProductionView): Promise<boolean> {
+  if (studioJoinNeedsHuman(view)) return true;
+  if (studioJoinReviewMarkers(view).length === 0) return false;
+  const { binding } = await readStageBinding(ctx.rt.db, ctx.address, ctx.definition, ctx.reads.release);
+  const calls = await readStageCalls(ctx.rt.db, ctx.address, "bridges", await readStageCallsHead(ctx.rt.db, ctx.address, "bridges"));
+  return stageCallState(calls, binding.digest)?.call !== "accept";
+}
+
+/**
  * Transitions (L-IJ 3.2). The page lists every join in plain words, plan order: how the picture hands over, the sound across it, any
  * neighbour with too little footage to spare, and why. A passage is listed under Passages. A generated bridge is listed as held, and a
  * read says why the studio does not make one. Once the animatic exists the page plays it in the timeline player with a window around every
@@ -176,7 +191,7 @@ export const stage: StudioStageModule = {
   async callReadiness(ctx) {
     // The view reads the release the call binds. The hosted runtime sets no release override, so `ctx.rt.release` is null there.
     const view = await readStudioProductionView(ctx.rt.db, ctx.address, ctx.reads.release);
-    if (!studioJoinNeedsHuman(view) || await joinReviewReel(ctx, view)) return { ready: true };
+    if (!await joinReviewNeedsReel(ctx, view) || await joinReviewReel(ctx, view)) return { ready: true };
     return { ready: false, line: "The takes reel is not ready to play. Wait for the accepted takes before reviewing the join." };
   },
   async made(ctx) {
@@ -206,7 +221,7 @@ export const stage: StudioStageModule = {
     }
     if (plan.passages.length > 0 || heldBridge) {
       const view = await readStudioProductionView(ctx.rt.db, ctx.address, ctx.reads.release);
-      if (studioJoinNeedsHuman(view)) {
+      if (await joinReviewNeedsReel(ctx, view)) {
         blocks.push({ type: "read", text: "The join needs your review." });
         const made = await joinReviewReel(ctx, view);
         if (made !== null) return { ...made, blocks };

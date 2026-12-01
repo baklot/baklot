@@ -12,7 +12,8 @@ import { driveJoinsToPassage, joinsReviewMedia, joinsWorld, prepareJoinsReviewRe
 import { ADDRESS } from "./fixtures/produce-flow.ts";
 import { resolveStudioUnits } from "../../src/hosted/studio/lock.ts";
 import { readStudioStageCallView, readStudioStageView } from "../../src/hosted/studio/stage-view.ts";
-import { readStageBinding, readStageCalls, recordStageCall, stageCallState, studioStageBindingOf, studioStageCallPath, studioStageCallsHeadPath } from "../../src/hosted/studio/stage-calls.ts";
+import type { World } from "./fixtures/l-prod-world.ts";
+import { readStageBinding, readStageCalls, recordStageCall, stageCallState, studioStageBindingOf, studioStageCallPath, studioStageCallsHeadPath, withdrawStageNote } from "../../src/hosted/studio/stage-calls.ts";
 import { studioPinStageNote, studioStageCall } from "../../src/hosted/studio/front-door.ts";
 import { readStudioJoinHumanAuthority, studioJoinHumanAuthority, studioJoinReviewMarkers, studioJoinReelMarker } from "../../src/hosted/studio/joins/gate-actions.ts";
 import { loadStudioStageRegistry } from "../../src/hosted/studio/stage-registry.ts";
@@ -439,10 +440,84 @@ async function lockJoinsCut(db: StateDatabase, release: StudioGateRelease): Prom
   await decide(db, release, APPROVER, review.version, { decision: { value: "approve" } });
 }
 
+/**
+ * One media world per file. Building the passage's measuring pass runs real ffmpeg and the real decoder, which takes most of CI's 75 s limit, so
+ * the world is built once, at the passage's measuring pass, and every other test restores a copy of that state. The tests that follow the first
+ * do not touch media: what they prove is selection and lock projection over stored calls, and the real Send back and its readiness.
+ */
+let measured: { readonly snapshot: Map<string, unknown>; readonly release: StudioGateRelease } | null = null;
+
+/** The joins production with the held bridge replaced by a cut intent (a held bridge keeps the cut from passing), seeded and intent-locked. */
+async function cutIntentWorld(): Promise<World> {
+  const db = new MemoryStateDatabase();
+  const release = await seedJoinsProduction(db, undefined, ADDRESS, "human");
+  await writeStudioArtifact(db, {
+    ...ADDRESS, artifactId: "transition-intent/SH02~SH03", type: "transition-intent", baseRevision: null,
+    content: { schemaVersion: 1, id: "SH02~SH03", from: "SH02", to: "SH03", intent: "Cut across the change of room.", method: "cut", frames: 0, audioRelation: "none" },
+    author: { kind: "person", accountId: ADDRESS.accountId }, origin: "human_edit", summary: "A cut for the change of room",
+  }, { clock: () => Date.UTC(2026, 10, 12, 9) });
+  await lockIntent(db, release);
+  return joinsWorldOver(db, release, ADDRESS);
+}
+
+/** The passage at its measuring pass: built once (with its media), restored from a copy afterwards. */
+async function passageWorld(): Promise<World> {
+  if (measured === null) {
+    const built = await cutIntentWorld();
+    await driveJoinsToPassage(built, undefined, undefined, true);
+    await namedProduction(built.db);
+    measured = { snapshot: structuredClone(Reflect.get(built.db, "documents") as Map<string, unknown>), release: built.release };
+    return built;
+  }
+  const db = new MemoryStateDatabase();
+  Reflect.set(db, "documents", structuredClone(measured.snapshot));
+  return joinsWorldOver(db, measured.release, ADDRESS);
+}
+
+/** A stage call as the front door records one, written straight to the store on the stage's current binding. */
+async function seedCall(db: StateDatabase, release: StudioGateRelease, stageId: "bridges" | "cut" | "continuity" | "sound-edit", call: "accept" | "send_back", version: number | null = null) {
+  const { binding } = await readStageBinding(db, ADDRESS, loadStudioStageRegistry().byId[stageId], release);
+  const head = await readStageCallsHead(db, ADDRESS, stageId);
+  const id = `call_seed_${stageId.replace("-", "_")}_${(head?.callIds.length ?? 0) + 1}`;
+  const record = {
+    schemaVersion: 1, id, productionId: ADDRESS.productionId, stageId, call, binding, version, noteIds: [],
+    actor: { kind: "person", accountId: ADDRESS.accountId }, createdAt: "2026-11-12T09:00:00.000Z",
+  };
+  await db.transaction(async (tx) => {
+    tx.set(studioStageCallPath(ADDRESS, stageId, id), record);
+    tx.set(studioStageCallsHeadPath(ADDRESS, stageId), { format: STUDIO_STAGE_CALL_HEAD_FORMAT, productionId: ADDRESS.productionId, stageId, callIds: [...(head?.callIds ?? []), id] });
+  });
+  return record;
+}
+
+/** The shots, the audio and the passage's measuring gate passed, then the cut locked: the locked-cut state of a joins production. */
+async function lockedPassageCut(world: World): Promise<void> {
+  await writeMissingTake(world.db, world.release, "SH02");
+  for (const shotId of F3_GENERATED_SHOT_IDS) {
+    await passUnlessPassed(world.db, world.release, shotUnit(shotId), "technical", "instrument");
+    await passUnlessPassed(world.db, world.release, shotUnit(shotId), "review", "agent");
+  }
+  await passUnlessPassed(world.db, world.release, AUDIO_UNIT, "technical", "instrument");
+  await passUnlessPassed(world.db, world.release, AUDIO_UNIT, "review", "agent");
+  await resolveStudioUnits(world.db, ADDRESS, { ...world.rt, release: world.release });
+  await lockJoinsCut(world.db, world.release);
+}
+
+/** A real Send back of Transitions: a pinned note, then the priced call, through the hosted route. Returns the note. */
+async function sendBackTransitions(world: World, options: ReturnType<typeof bridgesOptions>): Promise<{ readonly noteId: string }> {
+  const person = { kind: "person" as const, accountId: ADDRESS.accountId };
+  const rt = hostedRuntime(world.rt);
+  const bridges = await readStudioStageCallView(rt, ADDRESS, person, "bridges", options);
+  const note = await studioPinStageNote(rt, ADDRESS, { person, stageId: "bridges", viewDigest: bridges.viewDigest, body: "SH02~SH03: use a dissolve.", expectedEpoch: null }, options);
+  const pending = await readStudioStageCallView(rt, ADDRESS, person, "bridges", options);
+  if (pending.startsDigest === undefined) throw new Error("Transitions revision has no price digest");
+  await studioStageCall(rt, ADDRESS, { person, stageId: "bridges", call: "send_back", viewDigest: pending.viewDigest, startsDigest: pending.startsDigest }, options);
+  expect(stageCallState(await readStageCalls(world.db, ADDRESS, "bridges"), pending.binding.digest)?.call).toBe("send_back");
+  return note;
+}
+
 test("the hosted route reads the release its call binds: without a takes reel Accept is refused, with the reel it is accepted", async () => {
-  const world = await joinsWorld();
-  await driveJoinsToPassage(world, undefined, undefined, true);
-  await namedProduction(world.db);
+  const world = await passageWorld();
   const person = { kind: "person" as const, accountId: ADDRESS.accountId };
   const options = bridgesOptions(world.release);
   const hosted = hostedRuntime(world.rt);
@@ -473,11 +548,11 @@ test("the hosted route reads the release its call binds: without a takes reel Ac
 });
 
 test("the call the stage shows on the current binding grants the join review, whichever call was written last", async () => {
-  const world = await joinsWorld();
-  await driveJoinsToPassage(world);
-  await namedProduction(world.db);
+  const world = await passageWorld();
   const bridges = loadStudioStageRegistry().byId.bridges;
+  await seedCall(world.db, world.release, "bridges", "accept");
   const bindingA = (await readStageBinding(world.db, ADDRESS, bridges, world.release)).binding;
+  expect(passageGate(await readStudioProductionView(world.db, ADDRESS, world.release), "review")).toBe("passed");
   // A call written later on another binding, as a release that moves the Transitions binding leaves behind. Written last, it must not decide A's review.
   const bindingB = studioStageBindingOf(bindingA.artifacts, [...bindingA.evidence, { id: "release-b/passage-join-instruments", inputDigest: studioDigest("release-b") }]);
   expect(bindingB.digest).not.toBe(bindingA.digest);
@@ -498,41 +573,43 @@ test("the call the stage shows on the current binding grants the join review, wh
   expect(passageGate(await readStudioProductionView(world.db, ADDRESS, world.release), "review")).toBe("passed");
 });
 
-test("a locked passage cut keeps @locked through a Transitions Send back, and a new lock waits for an accept", async () => {
-  const db = new MemoryStateDatabase();
-  const release = await seedJoinsProduction(db, undefined, ADDRESS, "human");
-  // The generated bridge SH02~SH03 is held, and a held bridge keeps the cut from passing. A cut intent for that pair replaces the bridge,
-  // so it is written before the intent is locked.
-  await writeStudioArtifact(db, {
-    ...ADDRESS, artifactId: "transition-intent/SH02~SH03", type: "transition-intent", baseRevision: null,
-    content: { schemaVersion: 1, id: "SH02~SH03", from: "SH02", to: "SH03", intent: "Cut across the change of room.", method: "cut", frames: 0, audioRelation: "none" },
-    author: { kind: "person", accountId: ADDRESS.accountId }, origin: "human_edit", summary: "A cut for the change of room",
-  }, { clock: () => Date.UTC(2026, 10, 12, 9) });
-  await lockIntent(db, release);
-  const world = joinsWorldOver(db, release, ADDRESS);
-  await namedProduction(world.db);
+test("a Send back on a passage whose cut is not locked withdraws its review: nothing resolves from the retained accept", async () => {
+  const world = await passageWorld();
+  const options = bridgesOptions(world.release);
+  await seedCall(world.db, world.release, "bridges", "accept");
+  expect(passageGate(await readStudioProductionView(world.db, ADDRESS, world.release), "review")).toBe("passed");
+  await sendBackTransitions(world, options);
+  const view = await readStudioProductionView(world.db, ADDRESS, world.release);
+  expect(passageGate(view, "review")).not.toBe("passed");
+  expect(view.evaluation!.units.find((unit) => unit.unit.id === "cut")?.waiting.cut_lock).toContain("passage/P1");
+  expect((await resolveStudioUnits(world.db, ADDRESS, { ...world.rt, release: world.release })).units).not.toContain("passage/P1");
+});
+
+test("a locked passage cut keeps the exact lock through a Transitions Send back, a new lock waits for the Transitions accept, and a new Accept needs the takes reel", async () => {
+  const world = await passageWorld();
   const person = { kind: "person" as const, accountId: ADDRESS.accountId };
   const options = bridgesOptions(world.release);
-  await driveJoinsToPassage(world);
-  await writeMissingTake(world.db, world.release, "SH02");
-  for (const shotId of F3_GENERATED_SHOT_IDS) {
-    await passUnlessPassed(world.db, world.release, shotUnit(shotId), "technical", "instrument");
-    await passUnlessPassed(world.db, world.release, shotUnit(shotId), "review", "agent");
-  }
-  await passUnlessPassed(world.db, world.release, AUDIO_UNIT, "technical", "instrument");
-  await passUnlessPassed(world.db, world.release, AUDIO_UNIT, "review", "agent");
-  await resolveStudioUnits(world.db, ADDRESS, { ...world.rt, release: world.release });
-  await lockJoinsCut(world.db, world.release);
-  expect((await readStudioProductionView(world.db, ADDRESS, world.release)).state.qualified?.get("locked")?.get(CUT_UNIT.id))
-    .toMatchObject({ artifactId: expect.any(String) });
-  const rt = hostedRuntime(world.rt);
-  const bridges = await readStudioStageCallView(rt, ADDRESS, person, "bridges", options);
-  await studioPinStageNote(rt, ADDRESS, { person, stageId: "bridges", viewDigest: bridges.viewDigest, body: "SH02~SH03: use a dissolve.", expectedEpoch: null }, options);
-  const pending = await readStudioStageCallView(rt, ADDRESS, person, "bridges", options);
-  if (pending.startsDigest === undefined) throw new Error("Transitions revision has no price digest");
-  await studioStageCall(rt, ADDRESS, { person, stageId: "bridges", call: "send_back", viewDigest: pending.viewDigest, startsDigest: pending.startsDigest }, options);
-  expect(stageCallState(await readStageCalls(world.db, ADDRESS, "bridges"), pending.binding.digest)?.call).toBe("send_back");
-  expect((await readStudioProductionView(world.db, ADDRESS, world.release)).state.qualified?.get("locked")?.get(CUT_UNIT.id))
-    .toMatchObject({ artifactId: expect.any(String) });
-  await expect(readCutLockCalls(world.rt, ADDRESS)).rejects.toMatchObject({ code: "not_ready" });
+  await seedCall(world.db, world.release, "bridges", "accept");
+  await lockedPassageCut(world);
+  const locked = (await readStudioProductionView(world.db, ADDRESS, world.release)).state.qualified?.get("locked")?.get(CUT_UNIT.id);
+  expect(locked).toMatchObject({ artifactId: expect.any(String), digest: expect.any(String) });
+  // The cut's other inputs are accepted on this edit, so the only thing a new lock can wait for is Transitions.
+  const edit = (await readStudioProductionView(world.db, ADDRESS, world.release)).state.artifacts.get("edit-decision");
+  if (edit === undefined) throw new Error("the locked cut has no edit decision");
+  for (const stageId of ["cut", "continuity", "sound-edit"] as const) await seedCall(world.db, world.release, stageId, "accept", edit.revision);
+  await expect(readCutLockCalls(world.rt, ADDRESS)).resolves.toMatchObject({ calls: expect.any(Array) });
+  const note = await sendBackTransitions(world, options);
+  // The same lock: the same edit decision artifact and digest, before and after the Send back.
+  expect((await readStudioProductionView(world.db, ADDRESS, world.release)).state.qualified?.get("locked")?.get(CUT_UNIT.id)).toEqual(locked);
+  // A new lock is not granted by the retained accept: it fails for Transitions and for nothing earlier.
+  await expect(readCutLockCalls(world.rt, ADDRESS)).rejects.toMatchObject({ code: "not_ready", message: expect.stringContaining("Transitions") });
+  // A fresh Accept on the unchanged binding needs the takes reel to have played, as the first did. The lock above did not replay it.
+  await withdrawStageNote(hostedRuntime(world.rt), ADDRESS, { person, stageId: "bridges", noteId: note.noteId, expectedEpoch: null });
+  const reaccept = await readStudioStageCallView(hostedRuntime(world.rt), ADDRESS, person, "bridges", options);
+  expect(reaccept.waiting).toBe(true);
+  expect(reaccept.notReadyLine).toContain("The takes reel is not ready to play.");
+  await expect(studioStageCall(hostedRuntime(world.rt), ADDRESS, { person, stageId: "bridges", call: "accept", viewDigest: reaccept.viewDigest }, options))
+    .rejects.toMatchObject({ code: "not_ready" });
+  expect(stageCallState(await readStageCalls(world.db, ADDRESS, "bridges"), reaccept.binding.digest)?.call).toBe("send_back");
+  expect((await readStudioProductionView(world.db, ADDRESS, world.release)).state.qualified?.get("locked")?.get(CUT_UNIT.id)).toEqual(locked);
 });

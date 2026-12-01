@@ -1,11 +1,12 @@
 import type { EngineGate } from "../../../../../core/src/studio/common.ts";
-import { STUDIO_UNIT_GATES, studioDigest, studioPassageResolve, studioProduceRefs, type StudioBindingState, type StudioUnitRef } from "../contract.ts";
+import { CUT_UNIT, STUDIO_UNIT_GATES, studioDigest, studioPassageResolve, studioProduceRefs, type StudioBindingState, type StudioUnitRef } from "../contract.ts";
 import { validateStageCall, type StageCall } from "../../../../../core/src/studio/stage-call.ts";
 import type { WorkflowEvidence, WorkflowHumanReview } from "../../workflow-graph.ts";
 import type { StudioProductionView } from "../controller.ts";
-import type { StudioHumanAuthority } from "../review.ts";
+import { HUMAN_CURRENCY_KEYS, type StudioHumanAuthority } from "../review.ts";
 import { studioAuthorityDecides, studioSubjectMedia } from "../control-standing.ts";
-import { studioEvidenceNodes } from "../graph.ts";
+import { studioDecisionBinding, studioEvidenceNodes } from "../graph.ts";
+import { graphStateOf } from "../evaluation.ts";
 import { hostedProductionPath, StateConflict, type StateDatabase } from "../../production-state.ts";
 import { StateValueIntegrityError } from "../../state-values.ts";
 import { STUDIO_STAGE_CALL_HEAD_FORMAT } from "../kind.ts";
@@ -182,19 +183,32 @@ export async function readStudioJoinHumanAuthority(db: StateDatabase, address: S
     calls.push(checked.value);
   }
   if (studioDigest(head) !== studioDigest(await db.get(path))) throw new StateConflict("Transitions calls changed while the production was read");
-  const approved = approvedJoinCall(calls, digest);
+  const approved = approvedJoinCall(calls, digest, studioCutIsLocked(view));
   return approved === null ? view.human : studioJoinHumanAuthority(view, approved, address.accountId);
 }
 
 /**
- * The accepted call whose review stands on this binding. A Send back on the binding opens a revision of the accept it revised, so that
- * accept keeps the review it granted until a join changes and its binding moves. A locked cut keeps its lock meanwhile. A new lock is not
- * granted this way: the lock's own fence reads the newest call and needs an accept (`readCutLockCalls`, `cutLockReadiness`).
+ * Whether the current edit revision has already been locked: a person's passing `cut_lock` decision is current on the cut decision's own
+ * binding (the four digests that judge the edit decision and its inputs, `HUMAN_CURRENCY_KEYS`). That binding is read from the state, not
+ * from the evaluation, which holds the cut's gates while a passage waits for its review. A new or different edit moves it, so a decision
+ * recorded on an earlier edit is not a lock on it.
  */
-function approvedJoinCall(calls: readonly StageCall[], digest: string): StageCall | null {
+export function studioCutIsLocked(view: StudioProductionView): boolean {
+  const live = studioDecisionBinding(graphStateOf(view.state), "cut", { kind: "production" });
+  return live.ok && view.human.evidence.some((item) => item.unitId === CUT_UNIT.id && item.gate === "cut_lock"
+    && item.authority === "human" && item.result === "pass" && HUMAN_CURRENCY_KEYS.every((key) => item.binding[key] === live.binding[key]));
+}
+
+/**
+ * The accepted call whose review stands on this binding. An accept stands as the review of its own binding. A Send back on the binding opens
+ * a revision of that accept; the accept it revised keeps its review ONLY for the edit revision that was already locked (`locked`), so the
+ * lock stays while the revision is open. It is never a passage verdict for an unlocked or new edit: before the lock a Send back withdraws it,
+ * and a new lock needs a fresh accept (`readCutLockCalls`, `cutLockReadiness`).
+ */
+function approvedJoinCall(calls: readonly StageCall[], digest: string, locked: boolean): StageCall | null {
   const current = stageCallState(calls, digest);
   if (current === null || current.call === "accept") return current;
-  if (current.call !== "send_back") return null;
+  if (current.call !== "send_back" || !locked) return null;
   for (let index = calls.length - 1; index >= 0; index--) if (calls[index]!.call === "accept" && calls[index]!.binding.digest === digest) return calls[index]!;
   return null;
 }
