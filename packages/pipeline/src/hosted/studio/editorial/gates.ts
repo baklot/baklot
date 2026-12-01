@@ -7,7 +7,7 @@ import { studioRolloutFenceOf } from "../hold-writer-cutover.ts";
 import { enqueueStudioGateAction, readStudioProductionView, StudioControllerRefused } from "../controller.ts";
 import type { StudioAddress } from "../controller-core.ts";
 import { studioArtifactCurrency } from "../graph.ts";
-import { runStudioGate, StudioGateNotSettled } from "../loop.ts";
+import { runStudioGate } from "../loop.ts";
 import { STUDIO_GATE_RELEASE } from "../release-data.ts";
 import { upgradeStudioCutPolicy } from "../production-policy.ts";
 import { readStageBinding, readStageCalls, stageCallState } from "../stage-calls.ts";
@@ -83,8 +83,6 @@ export async function advanceCutGates(rt: StudioRuntime, address: StudioAddress,
         break;
       } catch (error) {
         if (error instanceof StudioControllerRefused) break;
-        // This process may not settle the gate (another rollout's, or a job): it is released and the gate stays pending for the process that may.
-        if (error instanceof StudioGateNotSettled) return;
         if (!(error instanceof StateConflict) || error.message !== "an action is outstanding for this production") throw error;
         if (attempt + 1 < ATTEMPTS) await sleep(RETRY_MS);
       }
