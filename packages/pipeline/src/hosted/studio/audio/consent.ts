@@ -174,6 +174,7 @@ export async function captureStudioAudioConsent(db: StateDatabase, address: Stud
   const seen = new Set<string>();
   while (sources.length > 0 && seen.size < 4096) {
    const source = sources.pop()!;
+   if (source.layer.kind === "production" && source.layer.productionId !== productionId) pending.push(source.layer.productionId);
    const key = JSON.stringify([source.layer, source.artifactId, source.revision, source.digest]);
    if (seen.has(key)) continue;
    seen.add(key);
