@@ -74,15 +74,29 @@ export interface ProbeClassification {
 
 /**
  * 2xx is ok. KIE also answers HTTP 200 with a body code, and that code decides when it is not 200. 401 is unauthorized
- * and 403 forbidden. Every other status, a timeout and a network fault are unreachable, which excludes nothing: a key is
- * judged only by a refusal of the key itself.
+ * and 403 forbidden. Gemini refuses a wrong key with HTTP 400 and a google.rpc.ErrorInfo detail whose reason is
+ * API_KEY_INVALID, which is unauthorized; any other Gemini 400 is not a refusal of the key. Every other status, a
+ * timeout and a network fault are unreachable, which excludes nothing: a key is judged only by a refusal of the key itself.
  */
 export function classifyProbe(provider: string, answer: ProbeAnswer | null): ProbeClassification {
  if (answer === null) return { result: "unreachable", httpStatus: null };
  const code = provider === "kie" ? kieBodyCode(answer.body) : undefined;
  if (code !== undefined && code !== 200) return { result: statusOutcome(code), httpStatus: answer.status };
  if (answer.status >= 200 && answer.status < 300) return { result: "ok", httpStatus: answer.status };
+ if (provider === "gemini" && answer.status === 400 && geminiRefusesKey(answer.body)) return { result: "unauthorized", httpStatus: answer.status };
  return { result: statusOutcome(answer.status), httpStatus: answer.status };
+}
+
+/**
+ * True when a Gemini error body carries an ErrorInfo detail (google.rpc.ErrorInfo, https://cloud.google.com/apis/design/errors)
+ * with reason API_KEY_INVALID. The reason value was observed from the vendor on 2026-12-01 for this probe route; the
+ * Gemini API pages do not list it.
+ */
+function geminiRefusesKey(body: unknown): boolean {
+ if (typeof body !== "object" || body === null || !("error" in body)) return false;
+ const error = body.error;
+ if (typeof error !== "object" || error === null || !("details" in error) || !Array.isArray(error.details)) return false;
+ return error.details.some((detail: unknown) => typeof detail === "object" && detail !== null && "reason" in detail && detail.reason === "API_KEY_INVALID");
 }
 
 function statusOutcome(status: number): ProbeOutcomeClass {
