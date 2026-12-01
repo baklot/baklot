@@ -630,6 +630,6 @@ export function failureLabel(error: unknown): string {
   const part = (value: unknown, pattern: RegExp): string | null => typeof value === "string" && pattern.test(value) ? value : null;
   const phase = part(detail.phase, /^[a-z_]{1,40}$/);
   const thrownName = typeof detail.thrown === "object" && detail.thrown !== null ? part(detail.thrown.name, /^[A-Za-z0-9_]{1,64}$/) : null;
-  const thrownCode = typeof detail.thrown === "object" && detail.thrown !== null ? part(detail.thrown.code, /^[A-Z0-9_]{1,40}$/) : null;
+  const thrownCode = typeof detail.thrown === "object" && detail.thrown !== null ? part(detail.thrown.code, /^(?:[A-Z0-9_]{1,40}|other)$/) : null;
   return [error.name, phase === null ? null : `phase=${phase}`, thrownName === null ? null : `thrown=${thrownName}${thrownCode === null ? "" : `/${thrownCode}`}`].filter((item) => item !== null).join(" ");
 }

@@ -12,7 +12,7 @@ import { createGeminiWireFake, GEMINI_FAKE_API_KEY, GEMINI_HOST } from "../../..
 import { assembleAgentContext } from "../../../../packages/pipeline/src/hosted/studio/agent-context.ts";
 import { readAgentExecutor } from "../../../../packages/pipeline/src/hosted/studio/agent-executor.ts";
 import { loadStudioAgentTasks } from "../../../../packages/pipeline/src/hosted/studio/agent-instructions.ts";
-import { agentWorkIndexPath, agentWorkOpenPath, agentWorkPath, readAgentWork, readAgentWorkIndex, readAgentWorkOpen } from "../../../../packages/pipeline/src/hosted/studio/agent-records.ts";
+import { agentWorkIndexPath, agentWorkOpenPath, agentWorkPath, readAgentWork, readAgentWorkIndex, readAgentWorkOpen, readStageAgentReadHead } from "../../../../packages/pipeline/src/hosted/studio/agent-records.ts";
 import { advanceAgentWork } from "../../../../packages/pipeline/src/hosted/studio/agent-work.ts";
 import { advanceEditorial } from "../../../../packages/pipeline/src/hosted/studio/editorial/advance.ts";
 import { editorialRenderFor } from "../../../../packages/pipeline/src/hosted/studio/editorial/renders.ts";
@@ -49,6 +49,8 @@ export interface WorkContinuationOptions {
   readonly editorialGroup?: boolean;
   /** The client bundle the local stack serves, for a caller that builds its own. */
   readonly bundleDir?: string;
+  /** Where the run's scratch directory is made. Default: the system temp directory. */
+  readonly scratchRoot?: string;
   readonly stack?: Pick<StudioLocalStackOptions, "inspectionSpawn" | "wireFakes" | "pricing">;
 }
 
@@ -78,8 +80,8 @@ export interface WorkContinuationFacts {
   /** The requests that reached the render route, and every request the run's client sent. */
   readonly renderRouteRequests: readonly string[];
   readonly served: readonly string[];
-  /** The work the production has open once the render has settled and the reel was made again: what the render made eligible for a next work job. */
-  readonly workAfterRender: readonly { readonly kind: string; readonly stageId: string; readonly state: string }[];
+  /** The read the finished render made eligible, as its persisted record names it: the work id, the candidate it is about, and its state when found and when the run ended. Null when there is none. */
+  readonly eligibleRead: { readonly workId: string; readonly subject: string; readonly stateWhenFound: string; readonly stateAtEnd: string } | null;
 }
 
 function pause(ms: number): Promise<void> {
@@ -199,7 +201,14 @@ export async function runWorkContinuation(options: WorkContinuationOptions = {})
   // The traps are claimed before anything of this run exists: a run refused them (another run owns them) touches nothing, so the active run's request log and stack are not disturbed.
   const outbound = watchOutbound();
   served = [];
-  const dir = await mkdtemp(join(tmpdir(), "work-continuation-"));
+  let dir: string;
+  try {
+    dir = await mkdtemp(join(options.scratchRoot ?? tmpdir(), "work-continuation-"));
+  } catch (error) {
+    // The traps are process-wide: a run that cannot make its scratch directory gives them back before it fails.
+    outbound.restore();
+    throw error;
+  }
   const editorialJob = new AsyncLocalStorage<string>();
   const logged = logCommittedWrites(new MemoryStateDatabase(), () => editorialJob.getStore() ?? null);
   const renderRouteRequests: string[] = [];
@@ -344,12 +353,23 @@ export async function runWorkContinuation(options: WorkContinuationOptions = {})
     } else {
       render = await editorialRenderFor(db, address, "cut", candidateId);
     }
-    // What the finished render made eligible, read before the finishing act below runs. The wake after the render queues it, so it is waited for.
-    const openWork = async () => (await readAgentWorkIndex(db, address)).open.map((entry) => ({ kind: entry.kind, stageId: entry.stageId, state: entry.state }));
-    let workAfterRender = await openWork();
+    // The read the finished render made eligible, found by what its persisted record says it is about (this candidate), in whatever state it has reached: open work first, then the
+    // stage's recorded reads for one an eager launch already finished. The wake after the render queues it, so it is waited for.
+    const readOfCandidate = async (): Promise<{ readonly workId: string; readonly state: string; readonly subject: string } | null> => {
+      for (const entry of (await readAgentWorkIndex(db, address)).open) {
+        if (entry.kind !== "read" || entry.stageId !== "cut") continue;
+        const record = await readAgentWork(db, address, entry.workId);
+        if (record?.kind === "read" && record.stageId === "cut" && record.subject?.kind === "candidate" && record.subject.candidateId === candidateId) return { workId: record.workId, state: record.state, subject: record.subject.candidateId };
+      }
+      for (const read of (await readStageAgentReadHead(db, address, "cut")).reads) {
+        if (read.subject.kind === "candidate" && read.subject.candidateId === candidateId && read.workId !== null) return { workId: read.workId, state: "done", subject: read.subject.candidateId };
+      }
+      return null;
+    };
+    let eligibleRead = await readOfCandidate();
     if (options.editorialGroup !== false) {
-      const queuedBy = Date.now() + 30_000;
-      while (!workAfterRender.some((entry) => entry.kind === "read" && entry.stageId === "cut" && entry.state === "queued") && Date.now() < queuedBy) { await pause(300); workAfterRender = await openWork(); }
+      const foundBy = Date.now() + 30_000;
+      while (eligibleRead === null && Date.now() < foundBy) { await pause(300); eligibleRead = await readOfCandidate(); }
     }
     let staleReelRevision: number | null = null;
     let reelMade = false;
@@ -370,13 +390,18 @@ export async function runWorkContinuation(options: WorkContinuationOptions = {})
       reelMade = stepped.opened.includes("reel:takes");
     }
     const finalReel = await readStudioArtifact(db, { ...address, artifactId: reelId });
+    // The same read, by its work id, once the run has ended: whatever state the work job reached with it.
+    const eligibleReadFacts = eligibleRead === null ? null : {
+      workId: eligibleRead.workId, subject: eligibleRead.subject, stateWhenFound: eligibleRead.state,
+      stateAtEnd: (await readAgentWork(db, address, eligibleRead.workId))?.state ?? "missing",
+    };
     const mailed = local.resend.messages().filter((message) => message.to === REVIEWER_EMAIL && message.subject !== SIGN_IN_SUBJECT).map((message) => message.to);
     restore();
     return {
       candidateId, workState: done.state, render, launches: launched.filter((id) => id === render?.renderId).length, mailed, confirmStatus: confirmed.status,
       terminalWrites, missingFeed, staleReelRevision, reelMade, reelRevision: finalReel?.revision.revision ?? null,
       googleReads: watch.googleReads(), renderClientCalls: watch.renderClientCalls(), remoteConnects: watch.remoteConnects(),
-      renderRouteRequests, served: [...served], workAfterRender,
+      renderRouteRequests, served: [...served], eligibleRead: eligibleReadFacts,
     };
   } finally {
     try {

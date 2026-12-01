@@ -38,16 +38,21 @@ describe("the live stream reader", () => {
         held.resolve(socket);
       });
     });
+    let stream: Awaited<ReturnType<typeof openLiveStream>> | undefined;
+    let socket: Socket | undefined;
     try {
-      const stream = await openLiveStream(await listen(server), "/live", "");
-      const socket = await held.promise;
+      stream = await openLiveStream(await listen(server), "/live", "");
+      socket = await held.promise;
       // The ready frame has arrived once the wait has seen it; the end comes only after that, when the test lets the server's socket go.
       await stream.waitForCount((frame) => frame.event === "ready", 1);
       const waiting = stream.waitForCount((frame) => frame.event === "change", 1);
       socket.end();
       await expect(waiting).rejects.toThrow(/the server closed the stream: 0 of 1 matching frames in \[\["ready"/);
     } finally {
-      server.close();
+      // However the wait ended, neither side outlives the test.
+      stream?.close();
+      socket?.destroy();
+      await new Promise<void>((resolve) => server.close(() => resolve()));
     }
   });
 });

@@ -158,11 +158,26 @@ export class StudioMediaRefused extends Error {
   }
 }
 
-/** A thrown value reduced to what is safe to log: its class name and a code made of capitals, digits and underscores. */
+/** The class names a refusal may report for what was thrown: the built-in ones and this repository's own. Anything else (an SDK's class) is reported as `other`. */
+const REPORTABLE_NAMES: ReadonlySet<string> = new Set([
+  "Error", "TypeError", "RangeError", "SyntaxError", "AbortError", "TimeoutError", "StateConflict", "StateValueIntegrityError", "ArtifactCacheCapacityError",
+  "ArtifactScopeRequired", "ArtifactStoreDisposed", "ArtifactCacheRootExists", "ArtifactCacheRootUnknown", "ArtifactCacheRootShared", "ArtifactCacheRootActive",
+  "ArtifactCacheRootClosing", "GcsPreconditionError", "StudioMediaRefused", "StudioMediaInputError",
+]);
+/** The error codes a refusal may report: the Node file system and socket codes a cache or an upload can raise. Anything else is reported as `other`. */
+const REPORTABLE_CODES: ReadonlySet<string> = new Set([
+  "ENOENT", "ENOSPC", "EMFILE", "ENFILE", "EACCES", "EPERM", "EEXIST", "EISDIR", "ENOTDIR", "ENOTEMPTY", "EIO", "EBUSY", "EROFS", "EDQUOT", "ENOMEM", "ENAMETOOLONG",
+  "ECONNRESET", "ECONNREFUSED", "ETIMEDOUT", "EPIPE", "EAI_AGAIN", "ENOTFOUND", "ERR_STREAM_PREMATURE_CLOSE",
+]);
+
+/** A thrown value reduced to what is safe to log: a class name and a code, each only when it is on the lists above and `other` otherwise. No message, path or value. */
 export function studioMediaCauseOf(error: unknown): { readonly name: string; readonly code: string | null } {
   const name = error instanceof Error ? error.name : typeof error;
   const code: unknown = typeof error === "object" && error !== null && "code" in error ? error.code : undefined;
-  return { name: /^[A-Za-z0-9_]{1,64}$/.test(name) ? name : "Error", code: typeof code === "string" && /^[A-Z0-9_]{1,40}$/.test(code) ? code : null };
+  return {
+    name: REPORTABLE_NAMES.has(name) ? name : "other",
+    code: code === undefined || code === null ? null : typeof code === "string" && REPORTABLE_CODES.has(code) ? code : "other",
+  };
 }
 
 class StudioMediaInputError extends Error { }
@@ -740,7 +755,8 @@ export function createStudioMediaStore(input: {
   function stagedArtifactStore(owner: StudioMediaOwner, guard: StudioMediaWriteGuard, reviewSend?: StudioReviewSend): ArtifactStore {
     const checked: ArtifactStore = {
       async put(source, mediaType) {
-        if (driver.list === undefined || input.cache !== undefined) throw new StudioMediaRefused("storage_unavailable", { phase: "driver_list_missing" });
+        if (driver.list === undefined) throw new StudioMediaRefused("storage_unavailable", { phase: "driver_list_missing" });
+        if (input.cache !== undefined) throw new StudioMediaRefused("storage_unavailable", { phase: "cached_store_staging" });
         const sourceIsFile = typeof source === "string" && existsSync(source);
         const expected = sourceIsFile ? (await statFile(source as string)).size
           : typeof source === "string" ? Buffer.byteLength(source) : source.byteLength;

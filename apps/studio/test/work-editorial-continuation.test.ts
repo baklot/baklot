@@ -31,9 +31,13 @@ describe("hosted agent work records an editorial candidate", () => {
     expect(facts.renderClientCalls).toBe(0);
     expect(facts.googleReads).toBe(0);
     expect(facts.remoteConnects).toEqual([]);
-    // The finished render made the First cut's review read eligible: it is queued for the next work job. Which trigger launches that job (the eager request or the sweep) and the
-    // claim itself are the integrated tree's leg: the mounted sweep is D1's.
-    expect(facts.workAfterRender).toContainEqual({ kind: "read", stageId: "cut", state: "queued" });
+    // The finished render made the First cut's review read eligible. It is this candidate's read, named by its persisted record (work id and subject), and it has reached some state
+    // (queued, running or done, whichever an eager launch left it in). Which trigger launches the work job and the claim itself are the integrated tree's leg (the mounted sweep is D1's).
+    expect(facts.eligibleRead).not.toBeNull();
+    expect(facts.eligibleRead?.workId).toMatch(/^work_[a-f0-9]{64}$/);
+    expect(facts.eligibleRead?.subject).toBe(facts.candidateId);
+    expect(["queued", "running", "done"]).toContain(facts.eligibleRead!.stateWhenFound);
+    expect(["queued", "running", "done"]).toContain(facts.eligibleRead!.stateAtEnd);
   }, 600_000);
 
 
@@ -46,6 +50,18 @@ describe("hosted agent work records an editorial candidate", () => {
     expect(GoogleAuth.prototype.getIdTokenClient).toBe(credential);
     expect(net.Socket.prototype.connect).toBe(connect);
   });
+  test("a run whose scratch directory cannot be made gives the outbound traps back, and the next run may take them", async () => {
+    const render = RenderWorkerClient.prototype.render;
+    const credential = GoogleAuth.prototype.getIdTokenClient;
+    const connect = net.Socket.prototype.connect;
+    await expect(runWorkContinuation({ scratchRoot: "/nonexistent/scratch-root" })).rejects.toThrow();
+    expect(RenderWorkerClient.prototype.render).toBe(render);
+    expect(GoogleAuth.prototype.getIdTokenClient).toBe(credential);
+    expect(net.Socket.prototype.connect).toBe(connect);
+    // Released, not merely restored: a later run is not refused.
+    await expect(runWorkContinuation({ bundleDir: "/nonexistent/studio-bundle" })).rejects.not.toThrow("already installed");
+  });
+
   test("a second continuation run while one is running is refused without touching the first run's request log or traps, and the trapped methods are the originals once both calls end", async () => {
     const render = RenderWorkerClient.prototype.render;
     const credential = GoogleAuth.prototype.getIdTokenClient;
@@ -76,7 +92,7 @@ describe("hosted agent work records an editorial candidate", () => {
     expect(facts.candidateId).toMatch(/^cand_/);
     expect(facts.render).toBeNull();
     expect(facts.launches).toBe(0);
-    // With no render there is nothing for it to have made eligible: the read of the leg above is not queued.
-    expect(facts.workAfterRender).not.toContainEqual({ kind: "read", stageId: "cut", state: "queued" });
+    // With no render there is nothing for it to have made eligible: the candidate has no read.
+    expect(facts.eligibleRead).toBeNull();
   }, 600_000);
 });
