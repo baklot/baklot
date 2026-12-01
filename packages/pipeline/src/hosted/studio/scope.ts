@@ -384,8 +384,15 @@ function memberCall(input: StudioMemberProjectionInput, visible: ReadonlySet<Sta
     const next = `/studio/${encodeURIComponent(access.address.productionId)}/${stageId}`;
     // A member is never shown an amount: only whether the owner has confirmed the price of what this call would start.
     const owners = stage.call.kind === "decide" ? stage.call.priceConfirmation : undefined;
-    const asked = [owners?.accept, owners?.sendBack, ...Object.values(owners?.choices ?? {})].filter((item) => item !== null && item !== undefined);
-    const priceNote = asked.length === 0 ? null : asked.every((item) => item.state === "confirmed") ? "The owner has confirmed the price." : "The owner must confirm the price first.";
+    const asked = [
+      ...(owners?.accept == null ? [] : [{ label: "Accept", state: owners.accept.state }]),
+      ...(owners?.sendBack == null ? [] : [{ label: "Send back", state: owners.sendBack.state }]),
+      ...Object.entries(owners?.choices ?? {}).map(([label, item]) => ({ label, state: item.state })),
+    ];
+    const states = new Set(asked.map((item) => item.state));
+    const priceNote = asked.length === 0 ? null : states.size === 1
+      ? asked[0]!.state === "confirmed" ? "The owner has confirmed the price." : "The owner must confirm the price first."
+      : asked.map((item) => `${item.label}: ${item.state === "confirmed" ? "the owner has confirmed the price" : "the owner must confirm the price first"}.`).join(" ");
     return {
       kind: "decide", question: stage.stage.question, starts: null, ...(priceNote === null ? {} : { note: priceNote }),
       accept: {
@@ -533,10 +540,12 @@ function memberMedia(ref: StudioMediaRef | null): StudioMediaRef | null {
 }
 
 function memberBoard(board: Extract<StudioStageMade, { kind: "board" }>["board"]): Extract<StudioStageMade, { kind: "board" }>["board"] {
-  return { cards: board.cards.map((card) => ({
+  return {
+    cards: board.cards.map((card) => ({
     shotId: card.shotId, label: card.label, frames: card.frames, textOnly: card.textOnly, exclusion: card.exclusion,
     clauses: [...card.clauses], line: memberWorkLine(card.line), sketch: memberMedia(card.sketch),
-  })) };
+    }))
+  };
 }
 
 /** Only named fields cross this boundary. A new owner field cannot become visible by being added to a block. */
@@ -551,9 +560,11 @@ function memberBlock(block: StudioBlock): StudioBlock {
     case "list": return { type: "list", items: block.items.map(memberWorkLine) };
     case "quote": return { type: "quote", text: block.text };
     case "points": return { type: "points", items: block.items.map(([label, value]) => [label, memberWorkLine(value)]) };
-    case "uploads": return { type: "uploads", items: block.items.map(({ id, label, line, action, path, accept }) => ({
+    case "uploads": return {
+      type: "uploads", items: block.items.map(({ id, label, line, action, path, accept }) => ({
       id, label, line: memberWorkLine(line), action, path, accept: [...accept],
-    })) };
+      }))
+    };
     case "table": return { type: "table", head: [...block.head], rows: block.rows.map((row) => row.map(memberWorkLine)) };
     case "page": return {
       type: "page", artifactId: block.artifactId, revision: block.revision, note: block.note,
@@ -587,20 +598,24 @@ function memberBlock(block: StudioBlock): StudioBlock {
         })),
       })),
     };
-    case "shot-details": return { type: "shot-details", shots: block.shots.map((shot) => ({
+    case "shot-details": return {
+      type: "shot-details", shots: block.shots.map((shot) => ({
       shotId: shot.shotId, still: memberMedia(shot.still), contract: shot.contract.map(([label, value]) => [label, value]),
       checks: shot.checks.map(memberWorkLine), read: shot.read === null ? null : memberWorkLine(shot.read),
       stamp: shot.stamp, word: shot.word, line: memberWorkLine(shot.line), tries: shot.tries,
-    })) };
+      }))
+    };
     case "archive": return { type: "archive", rows: block.rows.map(({ what, version, date, digest, record }) => ({ what, version, date, digest, record })) };
     case "release": return { type: "release", gates: block.gates.map(({ id, label, stamp, word }) => ({ id, label, stamp, word })) };
     case "board": return { type: "board", board: memberBoard(block.board) };
-    case "records": return { type: "records", records: block.records.map((record) => ({
+    case "records": return {
+      type: "records", records: block.records.map((record) => ({
       recordId: record.recordId, name: record.name, kind: record.kind, summary: memberWorkLine(record.summary),
       recordedAt: record.recordedAt, held: record.held, media: memberMedia(record.media),
       playbackHold: record.playbackHold === null ? null : memberWorkLine(record.playbackHold),
       durationSeconds: record.durationSeconds, textUrl: record.textUrl,
-    })) };
+      }))
+    };
   }
 }
 
@@ -973,8 +988,10 @@ export async function studioShownAudioPlanMade(rt: StudioRuntime, address: Studi
   return {
     kind: "table", madeBy: { maker: { kind: "unknown", label: "Maker not recorded" }, at: null },
     blocks: [
-      { type: "table", head: ["Recording", "Part", "Who is heard", "Where", "Length"], rows: recordings.map((item) =>
-        [item.id, headings.get(item.segmentId) ?? item.segmentId, item.speakerIds.join(", "), item.where, length(item.targetSeconds)]) },
+      {
+        type: "table", head: ["Recording", "Part", "Who is heard", "Where", "Length"], rows: recordings.map((item) =>
+          [item.id, headings.get(item.segmentId) ?? item.segmentId, item.speakerIds.join(", "), item.where, length(item.targetSeconds)])
+      },
       { type: "rows", rows: [["Total", `${Math.round(recordings.reduce((sum, item) => sum + item.targetSeconds, 0) / 60)} minutes`]] },
     ],
   };

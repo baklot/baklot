@@ -108,6 +108,25 @@ test("an invited approver sees a held still without the owner's retry price or c
   expect(card).not.toHaveProperty("retry");
 }, 75_000);
 
+test("an approver sees Accept confirmed independently of Send back", async () => {
+  const world = await ownedWorld();
+  const access = await invite(world.db);
+  await acceptStage(world.db, "references");
+  await acceptStage(world.db, "shot-plan");
+  await makeAll(world, DEPS);
+  const opts = options(world.release);
+  const rt = withImages(world.rt);
+  const shown = await readStudioStageCallView(rt, ADDRESS, owner, "sources", opts);
+  if (shown.startsDigest === undefined) throw new Error("decision has no price");
+  await confirmStudioDecisionPrice(rt, ADDRESS, { person: owner, stageId: "sources", call: "accept", choice: null, viewDigest: shown.viewDigest, startsDigest: shown.startsDigest, options: opts });
+  const page = await readScopedStudioStageView(rt, access, "sources", opts, noGrants);
+  expect(page.call).toMatchObject({
+    kind: "decide", accept: { enabled: true },
+    note: "Accept: the owner has confirmed the price. Send back: the owner must confirm the price first.",
+  });
+  expectMemberHasNoAmounts(page);
+}, 75_000);
+
 test("a member is told to refetch when the owner confirms a Sources decision price", async () => {
   const world = await ownedWorld();
   const access = await invite(world.db);
@@ -122,7 +141,7 @@ test("a member is told to refetch when the owner confirms a Sources decision pri
   const live = withStudioLiveFeed(world.db, { clock });
   const rt = withImages({ ...world.rt, db: live });
   const before = await readScopedStudioStageView(rt, access, "sources", opts, noGrants);
-  expect(before.call).toMatchObject({ kind: "decide", note: "The owner must confirm the price first." });
+  expect(before.call).toMatchObject({ kind: "decide", note: "Accept: the owner must confirm the price first. Send back: the owner has confirmed the price." });
   const cursor = (await readStudioLiveHead(world.db, ADDRESS)).seq;
   const ownerView = await readStudioStageCallView(rt, ADDRESS, owner, "sources", opts);
   if (ownerView.startsDigest === undefined) throw new Error("decision has no price");
@@ -229,9 +248,15 @@ test("an invited delegate never receives the held lip sync price on Takes", asyn
   if (needs.get("SH02")?.kind !== "due") throw new Error("lip sync is not due");
   const take = read.view.state.artifacts.get("take/SH02/1")!;
   const voice = read.view.state.artifacts.get(`voice-take/${SPOKEN_LINE}/1`)!;
-  const rt = { ...world.rt, media: { store: { async stat(_address: unknown, digest: string) {
+  const rt = {
+    ...world.rt, media: {
+      store: {
+        async stat(_address: unknown, digest: string) {
     return { digest, bytes: 4096, mediaType: digest === take.digest ? "video/mp4" : "audio/wav", durationSeconds: 5 };
-  } } } as never };
+        }
+      }
+    } as never
+  };
   expect(voice).toBeDefined();
   const ownerView = await readStudioStageView(rt, ADDRESS, owner, "takes", world.options);
   expect(ownerView.status.line).toMatch(/Make again starts.*lip-sync.*at most \$/);
