@@ -7,7 +7,7 @@ import { MemoryStateDatabase } from "../../src/hosted/memory-state.ts";
 import { hostedProductionPath, type Json, type Production, type StateDatabase, type StateTransaction } from "../../src/hosted/production-state.ts";
 import { publishJsonValue } from "../../src/hosted/state-values.ts";
 import { readStudioArtifact, STUDIO_REMOVED_DIGEST, studioPointerRemoved, StudioArtifactConflict, StudioArtifactRefused, writeStudioArtifact } from "../../src/hosted/studio/artifact-store.ts";
-import { studioArtifactIndexPath, studioArtifactPointerPath, studioArtifactRevisionPath, studioDigest, studioProductionScope, studioReviewDecisionPath, studioReviewHeadPath, studioReviewVersionPath, studioReviewVersionStatePath, studioSubjectKey, type StudioPerson, type StudioRuntime } from "../../src/hosted/studio/contract.ts";
+import { studioArtifactIndexPath, studioArtifactPointerPath, studioArtifactRevisionPath, studioDigest, studioProductionScope, type StudioPerson, type StudioRuntime } from "../../src/hosted/studio/contract.ts";
 import { commissionStudioProduction } from "../../src/hosted/studio/production.ts";
 import { readStudioLayerArtifact, studioLayerRoot, studioLayerStateScope, writeStudioLayerArtifacts, type StudioLayerWrite } from "../../src/hosted/studio/scope-store.ts";
 import { readStudioProjects, studioProjectsPath } from "../../src/hosted/studio/projects.ts";
@@ -20,11 +20,10 @@ import { bindStudioSharedAssets, SharedProposalWriteRefused, studioSharedAssetDe
 import { readStudioSharedLibrary } from "../../src/hosted/studio/shared-views.ts";
 import { STUDIO_GATE_RELEASE } from "../../src/hosted/studio/release-data.ts";
 import { readStudioEffectiveDocument } from "../../src/hosted/studio/effective.ts";
-import { STUDIO_REVIEW_HEAD_FORMAT, STUDIO_REVIEW_VERSION_STATE_FORMAT } from "../../src/hosted/studio/kind.ts";
-import { prepareStudioSharedFreeze, writeStudioSharedFreeze } from "../../src/hosted/studio/shared-freeze.ts";
 import { readStudioStageView } from "../../src/hosted/studio/stage-view.ts";
 import { studioStarterPolicy } from "../../src/hosted/studio/starter.ts";
 import { STUDIO_TITLE_FORMAT, studioTitlePath } from "../../src/hosted/studio/title.ts";
+import { approveReleaseFreeze } from "./fixtures/release-approval.ts";
 
 const accountId = "shared-owner";
 const person: StudioPerson = { kind: "person", accountId };
@@ -842,16 +841,7 @@ describe("sharing a whole document", () => {
 
  async function freezeConsumer(db: StateDatabase, productionId: string): Promise<void> {
   const address = production(productionId);
-  const prepared = await prepareStudioSharedFreeze(db, address);
-  const binding = { artifactDigest: studioDigest("artifact"), inputDigest: studioDigest("input"), rubricDigest: studioDigest("rubric"), configDigest: studioDigest("config"), controlDigest: studioDigest("control"), implementationDigest: studioDigest("implementation") };
-  const subject = { kind: "production" } as const;
-  await db.transaction(async (tx) => {
-   await writeStudioSharedFreeze(tx, prepared, "release_1", at);
-   tx.set(studioReviewHeadPath(accountId, productionId), { format: STUDIO_REVIEW_HEAD_FORMAT, productionId, sequence: 1, nextVersion: 2, current: { [studioSubjectKey("package", subject)]: 1 } });
-   tx.set(studioReviewVersionPath(accountId, productionId, 1), { schemaVersion: 1, productionId, stage: "package", subject, version: 1, binding, eligibleReviewersByRole: { approver: [person] }, viewingDigests: [], workingDocumentsShown: [], policySnapshotVersion: 1, createdAt: at });
-   tx.set(studioReviewVersionStatePath(accountId, productionId, 1), { format: STUDIO_REVIEW_VERSION_STATE_FORMAT, version: 1, openedAtProductionRevision: 0, decisionIds: ["release_1"] });
-   tx.set(studioReviewDecisionPath(accountId, productionId, "release_1"), { schemaVersion: 1, id: "release_1", version: 1, digests: binding, actor: person, createdAt: at, committedSequence: 1, subject, stage: "package", policySnapshotVersion: 1, eligibilityAtDecision: { role: "approver", scope: "production", grantedAt: at }, credentialId: "test-key", challengeId: "challenge_1", decision: "approve" });
-  });
+  await approveReleaseFreeze(db, address, person, clock);
  }
 
  test("a frozen consumer keeps its own look through an active production's share", async () => {

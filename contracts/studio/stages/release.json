@@ -20,8 +20,8 @@
     "applies": "always"
   },
   "artifacts": {
-    "patterns": [],
-    "primary": null
+    "patterns": ["delivery-manifest"],
+    "primary": "delivery-manifest"
   },
   "maker": {
     "kind": "none"

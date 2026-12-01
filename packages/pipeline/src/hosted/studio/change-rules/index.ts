@@ -9,6 +9,7 @@ import { rules as cast } from "./cast.ts";
 import { rules as claims } from "./claims.ts";
 import { rules as constraints } from "./constraints.ts";
 import { rules as deliverables } from "./deliverables.ts";
+import { rules as destinations } from "./destinations.ts";
 import { rules as directionBook } from "./direction-book.ts";
 import { rules as directions } from "./directions.ts";
 import { rules as editDecision } from "./edit-decision.ts";
@@ -37,7 +38,7 @@ import type { StudioChangeRules } from "./types.ts";
 export type { StudioChangeReads, StudioChangeRuleInput, StudioChangeRules } from "./types.ts";
 
 const RULES: Readonly<Partial<Record<ArtifactType, StudioChangeRules>>> = {
- "audio-relation": audioRelation, audience, beats, brief, canon, captions, cast, claims, constraints, deliverables,
+ "audio-relation": audioRelation, audience, beats, brief, canon, captions, cast, claims, constraints, deliverables, destinations,
  "direction-book": directionBook, directions, "edit-decision": editDecision, "episode-arc": episodeArc,
  "master-spec": masterSpec, mix, passage, "picture-treatment": pictureTreatment, premise,
  "production-plan": productionPlan, "recording-plan": recordingPlan, references, routing, script, "series-state": seriesState,

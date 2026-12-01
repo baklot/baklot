@@ -28,8 +28,8 @@ export function localInspectionRunner(options: LocalInspectionRunnerOptions = {}
    ? frameTimelineInspection(metadata, Readable.from([bytes])) : null;
   const encoded = framed ? operation === "listening_rough" ? "listening-rough-v1" : "review-media-v1" : Buffer.from(JSON.stringify(metadata), "utf8").toString("base64url");
   if (!framed && encoded.length > 16384) throw new Error("Decoder request metadata exceeds its limit");
-  const limit = operation === "review_media" || operation === "listening_rough" ? MAX_REVIEW_RESPONSE : MAX_RESPONSE;
-  const operationTimeout = operation === "review_media" || operation === "listening_rough" ? REVIEW_MEDIA_TIMEOUT_MS : operation === "probe_media" ? MEDIA_PROBE_TIMEOUT_MS : DECODER_TIMEOUT_MS;
+  const limit = operation === "review_media" || operation === "listening_rough" || operation === "master" ? MAX_REVIEW_RESPONSE : MAX_RESPONSE;
+  const operationTimeout = operation === "review_media" || operation === "listening_rough" || operation === "master" ? REVIEW_MEDIA_TIMEOUT_MS : operation === "probe_media" ? MEDIA_PROBE_TIMEOUT_MS : DECODER_TIMEOUT_MS;
   const timeout = options.timeoutMs ?? operationTimeout;
   if (!Number.isSafeInteger(timeout) || timeout < 1 || timeout > operationTimeout) throw new Error("Invalid local decoder timeout");
   const spool = await mkdtemp(join(tmpdir(), "backlot-local-inspection-"));

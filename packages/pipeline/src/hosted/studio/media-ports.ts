@@ -8,6 +8,7 @@ import type { StudioReviewVersion } from "../../../../core/src/studio/review.ts"
 import type { ReviewMediaOutcome } from "../../../../bridge/src/inspection/review-media.ts";
 import type { ListeningRoughOutcome, ListeningRoughRequest } from "../../../../bridge/src/inspection/listening-rough-types.ts";
 import type { TranscribeOutcome, Transcription } from "../../../../bridge/src/inspection/transcribe.ts";
+import type { MasterOutcome, MasterRequest } from "../../../../bridge/src/inspection/master-contract.ts";
 import type { ArtifactWriteGuard } from "../artifact-registry-v2.ts";
 import type { StateTransaction } from "../production-state.ts";
 import type { PreparedJsonValues } from "../state-prepared-values.ts";
@@ -87,6 +88,8 @@ export interface StudioReviewMediaTool {
   derive(input: { readonly owner: StudioMediaOwner; readonly program: StudioStoredMedia; readonly parts?: readonly StudioStoredMedia[]; readonly rate: number | null; readonly windows: readonly { readonly start: number; readonly duration: number }[]; readonly guard: (tx: StateTransaction) => Promise<void>; readonly send: StudioReviewSend }): Promise<ReviewMediaOutcome>;
   listeningRough?(input: { readonly owner: StudioMediaOwner; readonly request: ListeningRoughRequest; readonly guard: (tx: StateTransaction) => Promise<void>; readonly send: GcsSendBoundary }): Promise<ListeningRoughOutcome>;
   transcribe(input: { readonly source: StudioStoredMedia; readonly measuredDurationMs: number; readonly send: StudioReviewSend }): Promise<{ readonly outcome: TranscribeOutcome; readonly transcription: Transcription }>;
+  /** Makes one master from a finished program in the inspection worker and writes it through `out`. Present where the process can reach the worker. */
+  master?(input: { readonly owner: StudioMediaOwner; readonly program: StudioStoredMedia; readonly master: MasterRequest }, out: ArtifactStore): Promise<MasterOutcome>;
 }
 /**
  * What one launch request established. A refused launch never reached an execution, so no execution exists; an

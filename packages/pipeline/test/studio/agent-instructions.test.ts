@@ -94,6 +94,7 @@ describe("agent instructions and tasks", () => {
     expected.push("script-review:make");
     // Transitions ships its editor with its page: the make that writes each join, the revise that answers a Send back, and the read of each join (L-IJ 3.2).
     expected.push("bridges:make", "bridges:read:editor", "bridges:revise");
+    expected.push("destinations:make", "destinations:revise", "master-spec:make");
     // The production's audio stages ship their agents with their stage pages: a revise that answers a Send back, and the read of each stage's reel.
     for (const [id, role] of [["voice", "voice-director"], ["score", "music"], ["sound", "sound-reviewer"]] as const) expected.push(`${id}:revise`, `${id}:read:${role}`);
     expected.push("continuity:revise", "sound-edit:revise", "cut-review:revise");

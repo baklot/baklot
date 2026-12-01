@@ -139,7 +139,7 @@ const EXPECTED_DECISIONS: { stage: string; gate: string; subject: string; binds:
   { stage: "take", gate: "review", subject: "shot", binds: ["take/{shotId}/{n}", "shot-contract/{shotId}", "shot-still/{shotId}@approved"] },
   { stage: "escalation", gate: "review", subject: "shot", binds: ["shot-contract/{shotId}", "shot-still/{shotId}/{n}", "take/{shotId}/{n}"] },
   { stage: "cut", gate: "cut_lock", subject: "production", binds: ["edit-decision"] },
-  { stage: "package", gate: "package", subject: "production", binds: ["delivery-manifest", "master/{deliverable}"] },
+  { stage: "package", gate: "package", subject: "production", binds: ["delivery-manifest", "master/{deliverable}", "master-spec/{deliverable}", "master-spec/{deliverable}#revision", "deliverables", "edit-decision", "finished-cut", "program-mix", "captions", "script"] },
 ];
 
 function approvedStillInput(node: ArtifactTypeNode | undefined): boolean {

@@ -39,7 +39,6 @@ import { readStudioPolicy } from "./production.ts";
 import { assertStageNotesCanAccept, noteStates, readStageNotes, readStageNoteSends, StudioStageCallRefused } from "./stage-calls.ts";
 import { studioShownDocuments } from "./shown-documents.ts";
 import {
- HUMAN_CURRENCY_KEYS,
  loadStudioReviewState,
  prepareStudioDecision,
  readStudioReviewChallenge,
@@ -50,6 +49,7 @@ import {
  type StudioDecisionWritePreparation,
  type StudioCandidateDecisionBinding,
 } from "./review.ts";
+import { HUMAN_CURRENCY_KEYS } from "./human-currency.ts";
 import { readStudioReviewVersion } from "./review-records.ts";
 
 /** The gates the greenlight reads: each must have evidence on its live binding before prepare (L55). */

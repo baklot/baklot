@@ -38,7 +38,7 @@ export function currentBinding(production: StudioProductionView, record: StudioR
     });
   }
   const target = reviewTargetsOf(version)[0];
-  if (target === undefined || version.stage === "cut") {
+  if (target === undefined || version.stage === "cut" || version.stage === "package") {
     const live = studioDecisionBinding(production.state, version.stage, version.subject);
     return live.ok && HUMAN_CURRENCY_KEYS.every((key) => live.binding[key] === version.binding[key]);
   }

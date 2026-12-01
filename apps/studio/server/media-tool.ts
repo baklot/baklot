@@ -28,5 +28,8 @@ export function isolatedReviewMediaTool(client: IsolatedMediaPort, store: Studio
         await rm(dir, { recursive: true, force: true });
       }
     },
+    master({ program, master }, out) {
+      return client.master({ ...master, sourceDigest: program.digest as ArtifactDigest }, out);
+    },
   };
 }

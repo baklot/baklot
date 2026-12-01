@@ -31,7 +31,7 @@ import { STUDIO_DEPENDENCY_GRAPH } from "./dependency-graph.ts";
 import { STUDIO_GATE_ACTION_FORMAT, STUDIO_GATE_ACTION_KIND } from "./kind.ts";
 import type { StudioMediaStore } from "./media-ports.ts";
 import type { StudioModelPart, StudioReviewRenditionRef } from "./model-call.ts";
-import { HUMAN_CURRENCY_KEYS } from "./review.ts";
+import { HUMAN_CURRENCY_KEYS } from "./human-currency.ts";
 import { loadStudioReviewItems, readStudioReviewSound, readStudioReviewSource, studioReviewMediaFor } from "./review-media.ts";
 import { loadStageBindingSource, readStageCalls, stageBindingFrom, stageCallState, readStageNotes, readStageSourceFence, type StudioStageBinding, type StudioStageBindingSource, type StudioStageSourceFence } from "./stage-calls.ts";
 import { effectiveStageDefinition, loadStudioStageRegistry, studioEvidenceStation, studioStageNotApplicable, type StudioStageRegistry, type StudioStageScope } from "./stage-registry.ts";

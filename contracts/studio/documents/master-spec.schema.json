@@ -2,53 +2,46 @@
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "$id": "https://backlot.local/contracts/studio/documents/master-spec.schema.json",
   "title": "Master specification",
-  "description": "The packaging facts one intended output must carry (phase 10, station 40; 05 section 2). One document per deliverable, artifact id master-spec/<deliverableId>. It holds packaging facts only, so changing it never touches the greenlight. Picture changes belong to a deliverable in the contract.",
-  "type": "object",
-  "additionalProperties": false,
-  "required": ["schemaVersion", "deliverableId", "container", "codec", "raster", "fps", "loudness"],
-  "properties": {
-    "schemaVersion": { "const": 1 },
-    "deliverableId": { "$ref": "https://backlot.local/contracts/studio/common.schema.json#/$defs/localId" },
-    "container": {
-      "$ref": "https://backlot.local/contracts/studio/common.schema.json#/$defs/nonEmptyString",
-      "x-finding": {
-        "ref": "docs/plans/studio-application/stations/10-mastering-and-delivery.md Findings, items 10 to 13",
-        "status": "open",
-        "note": "The container vocabulary is not defined, so the value is free text."
+  "oneOf": [
+    {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["schemaVersion", "deliverableId", "kind", "container", "codec", "colour", "raster", "fps", "audio", "captionFormat", "loudness"],
+      "properties": {
+        "schemaVersion": { "const": 1 },
+        "deliverableId": { "$ref": "https://backlot.local/contracts/studio/common.schema.json#/$defs/localId" },
+        "kind": { "const": "picture" },
+        "container": { "const": "mp4" },
+        "codec": { "const": "h264" },
+        "colour": { "const": "bt709" },
+        "raster": { "$ref": "https://backlot.local/contracts/studio/common.schema.json#/$defs/resolution" },
+        "fps": { "$ref": "https://backlot.local/contracts/studio/common.schema.json#/$defs/positiveInteger" },
+        "audio": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["codec", "sampleRate", "channels"],
+          "properties": { "codec": { "const": "aac" }, "sampleRate": { "const": 48000 }, "channels": { "const": 2 } }
+        },
+        "captionFormat": { "enum": ["webvtt", "none"] },
+        "loudness": { "$ref": "https://backlot.local/contracts/studio/documents/mix.schema.json#/$defs/loudnessExpectation" }
       }
     },
-    "codec": {
-      "$ref": "https://backlot.local/contracts/studio/common.schema.json#/$defs/nonEmptyString",
-      "x-finding": {
-        "ref": "docs/plans/studio-application/stations/10-mastering-and-delivery.md Findings, items 10 to 13",
-        "status": "open",
-        "note": "The codec vocabulary is not defined, so the value is free text."
-      }
-    },
-    "colour": {
-      "$ref": "https://backlot.local/contracts/studio/common.schema.json#/$defs/nonEmptyString",
-      "x-finding": {
-        "ref": "docs/plans/studio-application/05-delivery-archive.md section 2 and stations/40 field 1",
-        "status": "open",
-        "note": "Colour is named as a packaging fact but its vocabulary is not defined, so it is optional and free text."
-      }
-    },
-    "raster": {
-      "$ref": "https://backlot.local/contracts/studio/common.schema.json#/$defs/resolution",
-      "description": "The frame raster, width by height (the common resolution definition)."
-    },
-    "fps": { "$ref": "https://backlot.local/contracts/studio/common.schema.json#/$defs/positiveInteger" },
-    "loudness": {
-      "$ref": "https://backlot.local/contracts/studio/documents/mix.schema.json#/$defs/loudnessExpectation",
-      "description": "This master's delivery loudness envelope (SD10). The package gate measures against it."
-    },
-    "captionFormat": {
-      "$ref": "https://backlot.local/contracts/studio/common.schema.json#/$defs/nonEmptyString",
-      "x-finding": {
-        "ref": "docs/plans/studio-application/stations/10-mastering-and-delivery.md Findings, items 10 to 13",
-        "status": "open",
-        "note": "The caption format vocabulary is not defined, so the value is free text and optional."
+    {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["schemaVersion", "deliverableId", "kind", "container", "codec", "sampleRate", "channels", "transcript", "chapters", "loudness"],
+      "properties": {
+        "schemaVersion": { "const": 1 },
+        "deliverableId": { "$ref": "https://backlot.local/contracts/studio/common.schema.json#/$defs/localId" },
+        "kind": { "const": "sound" },
+        "container": { "enum": ["m4a", "mp3", "wav"] },
+        "codec": { "enum": ["aac", "mp3", "pcm_s24le"] },
+        "sampleRate": { "enum": [44100, 48000] },
+        "channels": { "enum": [1, 2] },
+        "transcript": { "enum": ["webvtt", "none"] },
+        "chapters": { "enum": ["podcast-json", "none"] },
+        "loudness": { "$ref": "https://backlot.local/contracts/studio/documents/mix.schema.json#/$defs/loudnessExpectation" }
       }
     }
-  }
+  ]
 }

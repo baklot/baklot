@@ -1,8 +1,16 @@
 {
   "schemaVersion": 1,
   "deliverableId": "16x9",
+  "kind": "picture",
   "container": "mp4",
   "codec": "h264",
+  "colour": "bt709",
+  "audio": {
+    "codec": "aac",
+    "sampleRate": 48000,
+    "channels": 2
+  },
+  "captionFormat": "webvtt",
   "raster": {
     "width": 1920,
     "height": 1080

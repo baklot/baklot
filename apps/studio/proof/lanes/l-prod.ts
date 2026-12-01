@@ -35,6 +35,7 @@ function requireThat(value: unknown, message: string): asserts value {
 async function contextOf(world: World, stageId: "sources" | "takes" | "shot-review"): Promise<StudioStageContext> {
   return {
     rt: world.rt, address: ADDRESS, person: person(ACCOUNT), reads: { release: world.release, agentGrants: [] }, definition: loadStudioStageRegistry().byId[stageId],
+    timeZone: "UTC",
     artifacts: [], primary: null, binding: await loadStudioBindingState(world.db, ADDRESS, world.release), placement: null, effective: null, madeBy: null,
   };
 }

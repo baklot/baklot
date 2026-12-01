@@ -15,14 +15,13 @@
   "decision": null,
   "artifacts": {
     "patterns": [
-      "master/*",
       "delivery-manifest"
     ],
     "primary": "delivery-manifest"
   },
   "maker": {
-    "kind": "agent",
-    "role": "editor"
+    "kind": "tool",
+    "tool": "master"
   },
   "readers": [],
   "change": null,

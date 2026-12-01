@@ -201,6 +201,7 @@ describe("a recorded animatic", () => {
     const primary = (await readStudioArtifact(w.db, { ...ADDRESS, artifactId: "animatic" }))!;
     const context = (definition: StudioStageContext["definition"]): StudioStageContext => ({
       rt: w.rt, address: ADDRESS, person: { kind: "person", accountId: F3_ACCOUNT_ID }, reads: { release: w.rt.release!, agentGrants: [] },
+      timeZone: "UTC",
       definition, artifacts: [primary], primary, binding: state, placement: null, effective: null,
       madeBy: { maker: { kind: "system", label: "studio.animatic" }, at: primary.revision.createdAt },
     });

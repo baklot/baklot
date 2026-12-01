@@ -207,6 +207,18 @@ const MEDIA_INPUTS: Readonly<Record<string, {
     mediaTypes: REVIEW_VIDEO, filter: "frame",
   },
 };
+// These hashes pin the complete reviewed declarations, including parameter bounds.
+const MASTER_COMMANDS: Readonly<Record<string, string>> = {
+  "ffmpeg/master-picture": "cb522c25bc8477a07e0ed74017185de7155e4e4d55aee2232f02519fd923874b",
+  "ffmpeg/master-picture-video-copy": "acd91b60318edeb63d7de7c92c0363304f8a0597b53c540275133ac3669bad2f",
+  "ffmpeg/master-picture-copy": "6f51f0979b5af449db4c6c3eaf35b3e655f086bd78b926b47af41a44a5428a90",
+  "ffmpeg/master-sound-aac": "062fa3a0f5cb314e7fd34e0a5e97878cfabc910065de31bcd2b238c4a4d054fd",
+  "ffmpeg/master-sound-mp3": "832c3f1aad41847af49fd3a32454bf60a145e78995d74712a27b4f61b664867e",
+  "ffmpeg/master-sound-wav": "215cad3a0b72485013c990322a31a8ccce17dc6fa9f93eda735835ebb49f367d",
+  "ffmpeg/loudness": "79ac89a29fff4cb09efa6e872d21fe8928eaebd41ba543ecf0180143bc64fd62",
+  "ffmpeg/loudness-range": "3110fbb75cd1476c33392c91ebac1709cd4fef4208016e84c0a03343cf8bf924",
+  "ffprobe/master-facts": "ae13550870e6782630c040d55554d456d1c6cd55eaf8595d29127e2ce30359de",
+};
 
 const PNG_NAME = "^[A-Za-z0-9][A-Za-z0-9._-]*\\.png$";
 const SVG_NAME = "^[A-Za-z0-9][A-Za-z0-9._-]*\\.svg$";
@@ -241,6 +253,11 @@ function canonicalJson(value: unknown): string {
 }
 /** Reject declarations whose dynamic positions have no reviewed tool grammar. */
 export function validateStudioCommandSafety(command: StudioToolCommand): void {
+  const masterHash = MASTER_COMMANDS[`${command.tool}/${command.id}`];
+  if (masterHash) {
+    if (createHash("sha256").update(JSON.stringify(command)).digest("hex") !== masterHash) throw new Error("master command differs from reviewed declaration");
+    return;
+  }
   const program = programCommandFor(command.tool, command.id);
   if (program) { assertProgramCommand(command, program); return; }
   if (assemblyCommandFor(command.tool, command.id)) { assertAssemblyCommand(command); return; }
@@ -386,6 +403,11 @@ export function studioMediaInputOptions(command: StudioToolCommand, parameter: s
     return [];
   }
   if (assemblyCommandFor(command.tool, command.id)) return null;
+  if (parameter === "input" && MASTER_COMMANDS[`${command.tool}/${command.id}`]) {
+    if (!mediaType || !REVIEW_MEDIA_TYPES.includes(mediaType as typeof REVIEW_MEDIA_TYPES[number])) throw new Error("unsupported media type");
+    const format = mediaType === "audio/wav" || mediaType === "audio/x-wav" ? "wav" : mediaType === "audio/mpeg" ? "mp3" : mediaType === "audio/flac" || mediaType === "audio/x-flac" ? "flac" : "mov";
+    return ["-protocol_whitelist", "file", "-format_whitelist", format, "-f", format, ...(format === "mov" ? ["-enable_drefs", "0", "-use_absolute_path", "0"] : [])];
+  }
   const profile = MEDIA_INPUTS[`${command.tool}/${command.id}`];
   if (!profile || parameter !== "input") return null;
   if (!mediaType || !profile.mediaTypes.includes(mediaType)) throw new Error("unsupported media type");
@@ -423,6 +445,13 @@ export function studioRepeatedInputName(name: string, index: number, maxIndex = 
 
 /** Expand fixed per-file options without allowing a job to supply argv. */
 export function studioToolArgvTemplate(command: StudioToolCommand, mediaTypes: readonly (string | undefined)[], requestedFormat?: string): readonly StudioToolArgvPart[] {
+  if (MASTER_COMMANDS[`${command.tool}/${command.id}`]) {
+    if (mediaTypes.length !== 1) throw new Error("invalid media input count");
+    const input = command.argv.findIndex(part => typeof part !== "string" && part.param === "input");
+    const insertion = command.tool === "ffmpeg" ? input - 1 : input;
+    if (input < 1 || insertion < 1) throw new Error("invalid media input position");
+    return [...command.argv.slice(0, insertion), ...studioMediaInputOptions(command, "input", mediaTypes[0])!, ...command.argv.slice(insertion)];
+  }
   const profile = MEDIA_INPUTS[`${command.tool}/${command.id}`];
   if (!profile) return command.argv;
   const files = profile.files;

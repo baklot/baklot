@@ -41,6 +41,7 @@ import { studioShotAttempts, type StudioShotAttempts } from "./attempts.ts";
 import { buildStudioBindingState } from "./binding-state.ts";
 import {
  CUT_UNIT,
+ DELIVER_UNIT,
  INTENT_UNIT,
  STUDIO_AUDIO_COMPILED_CONTRACT_TYPES,
  STUDIO_COMPILED_CONTRACT_TYPES,
@@ -79,6 +80,7 @@ import { readStudioPolicy } from "./production.ts";
 import { loadStudioReviewState, openStudioReviewVersion, readStudioReviewChallenge, reviewTargetsOf, studioHumanAuthority, studioLiveFenceOf, studioReviewSequence, studioRoundArtifactDigest, type StudioHumanAuthority, type StudioLiveReview, type StudioReviewBinding, type StudioReviewState, type StudioRoundItem } from "./review.ts";
 import { readStudioReviewVersion } from "./review-records.ts";
 import { studioStageRequiresRenderedGateInputs } from "./rendered-gate-inputs.ts";
+import { studioPackageCheckWithStanding } from "./delivery/package-standing.ts";
 import {
  PLAN_ARTIFACT,
  StudioControllerRefused,
@@ -1108,6 +1110,40 @@ export async function openStudioCutReview(db: StateDatabase, address: StudioAddr
  return openStudioReviewVersion(db, address, { stage: "cut", subject: { kind: "production" }, binding: decision.binding, ...openingOf(input, production), artifactFence, reviewSequence }, { ...options, expectedEpoch: fenced.epoch });
 }
 
+/**
+ * Opens the release review: one version over the production, bound to the deliver unit's package gate. It waits for the
+ * package check, so a release is never opened over a handoff nobody has checked.
+ */
+export async function openStudioPackageReview(db: StateDatabase, address: StudioAddress, input: StudioOpeningInput, options: StudioClockOptions = {}): Promise<StudioReviewVersion> {
+ const fenced = await fenceStudioWorkDatabase(db, address, options.expectedEpoch);
+ db = fenced.db;
+ const artifactFence = await studioArtifactFence(db, address);
+ const reviewSequence = await studioReviewSequence(db, address);
+ const production = await studioProduction(db, address);
+ const state = await loadStudioBindingState(db, address, input.release);
+ const view = await readStudioProductionView(db, address, input.release);
+ const unit = view.evaluation?.units.find((candidate) => candidate.unit.id === DELIVER_UNIT.id);
+ if (unit === undefined) throw new StudioControllerRefused("the release waits for the package check", ["the deliver unit does not exist"]);
+ const packageWaiting = unit.waiting["package"];
+ if (packageWaiting !== undefined) throw new StudioControllerRefused("the release waits for the package check", [`package ${packageWaiting}`]);
+ if (!studioPackageCheckWithStanding(view)) throw new StudioControllerRefused("the release waits for the package check", ["the current package check has not passed"]);
+ const checkedDecision = studioDecisionBinding(view.state, "package", { kind: "production" });
+ const decision = studioDecisionBinding(state, "package", { kind: "production" });
+ if (!decision.ok) throw new StudioControllerRefused("the release is not bound", decision.reasons);
+ if (!checkedDecision.ok || studioDigest(checkedDecision.binding) !== studioDigest(decision.binding)) {
+  throw new StudioControllerRefused("the release waits for the package check", ["the package changed while opening the review"]);
+ }
+ const checkedOpening: StateDatabase = {
+  get: db.get.bind(db), listActions: db.listActions.bind(db),
+  transaction: (body) => db.transaction(async (tx) => {
+   const checkCalls = await loadStudioCheckCalls(tx, input.release, view.checkCatalog);
+   if (!studioPackageCheckWithStanding({ ...view, checkCalls })) throw new StudioControllerRefused("the release waits for the package check", ["the current package check has not passed"]);
+   return body(tx);
+  }),
+ };
+ return openStudioReviewVersion(checkedOpening, address, { stage: "package", subject: { kind: "production" }, binding: decision.binding, ...openingOf(input, production), artifactFence, reviewSequence }, { ...options, expectedEpoch: fenced.epoch });
+}
+
 /** Opens an intent review: the greenlight for board or plan, or the screening (L22). */
 export async function openStudioIntentReview(db: StateDatabase, address: StudioAddress, stage: StudioIntentReviewStage, input: StudioOpeningInput, options: StudioClockOptions = {}): Promise<StudioReviewVersion> {
  const fenced = await fenceStudioWorkDatabase(db, address, options.expectedEpoch);
@@ -1173,8 +1209,8 @@ export async function readStudioLiveReviewBindings(db: StateDatabase, address: S
   for (const target of reviewTargetsOf(record.version)) {
    const unit = studioUnitOf(target.unitId);
    if (unit === null || !challenge.subjectKeys.includes(target.subjectKey)) continue;
-   const gate = record.version.stage === "cut"
-    ? studioDecisionBinding(view.state, "cut", record.version.subject)
+   const gate = record.version.stage === "cut" || record.version.stage === "package"
+    ? studioDecisionBinding(view.state, record.version.stage, record.version.subject)
     : studioGateBinding(view.state, unit, target.gate as EngineGate);
    if (gate.ok) bindings[target.subjectKey] = gate.binding;
   }

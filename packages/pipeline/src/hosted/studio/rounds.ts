@@ -12,7 +12,9 @@ import type { StudioAddress, StudioClockOptions } from "./controller-core.ts";
 import { resolveStudioSelector, studioDecisionBinding, studioGateBinding } from "./graph.ts";
 import { STUDIO_GATE_RELEASE } from "./release-data.ts";
 import { studioReviewMediaFor, studioViewingDigests, type StudioReviewMediaRead } from "./review-media.ts";
-import { HUMAN_CURRENCY_KEYS, loadStudioReviewState, prepareStudioDecision, readStudioReviewChallenge, recordStudioDecision, reviewTargetsOf, StudioDecisionRefused, studioCurrentVersion, studioEligibility, studioReviewSequence, type PreparedStudioDecision, type StudioDecisionWritePreparation, type StudioReviewState, type StudioReviewVersionRecord, type StudioVectorItem } from "./review.ts";
+import { loadStudioReviewState, prepareStudioDecision, readStudioReviewChallenge, recordStudioDecision, reviewTargetsOf, StudioDecisionRefused, studioCurrentVersion, studioEligibility, studioReviewSequence, type PreparedStudioDecision, type StudioDecisionWritePreparation, type StudioReviewState, type StudioReviewVersionRecord, type StudioVectorItem } from "./review.ts";
+import { HUMAN_CURRENCY_KEYS } from "./human-currency.ts";
+import type { RecordStudioDecisionOptions } from "./review.ts";
 import { deliverReviewNotices, reviewNoticeSenderOf, withReviewNoticeRecord } from "./review-notices.ts";
 import { currentBinding, currentItems, snapshotDatabase } from "./round-currency.ts";
 import { assertStageNotesCanAccept, loadStageBindingSource, noteStates, readStageCalls, readStageCallsHead, readStageNoteSends, readStageNotes, readStageNotesHead, readStageSourceFence, StudioStageCallRefused, type StageId, type StudioDecisionCall, type StudioNoteState, type StudioStageCallsHead, type StudioStageNotesHead, type StudioStageSourceFence } from "./stage-calls.ts";
@@ -191,7 +193,7 @@ function liveRoundInputs(production: StudioProductionView, round: StudioRoundSta
     else if ((stage === "still" || stage === "take") && subject.kind === "shot") {
       unit = shotUnit(subject.shotId); gate = stage === "still" ? "still" : "review";
     }
-    const binding = stage === "escalation" || stage === "cut" ? studioDecisionBinding(state, stage, subject)
+    const binding = stage === "escalation" || stage === "cut" || stage === "package" ? studioDecisionBinding(state, stage, subject)
       : unit === null || gate === null ? null : studioGateBinding(state, unit, gate);
     const selectors: string[] = stage === "escalation"
       ? STUDIO_DEPENDENCY_GRAPH.decisions.filter((item) => item.stage === stage && item.subject === subject.kind)
@@ -382,6 +384,8 @@ export async function openStudioRound(rt: StudioRuntime, address: StudioAddress,
   readonly mailWaitMs?: number;
   /** The runtime the mail is sent through, when `rt.db` is a fence that holds for the opening only. */
   readonly deliveryRuntime?: StudioRuntime;
+  /** False opens the round with no mail owed and none sent (preparing Release): no notice record is written. Default true. */
+  readonly notify?: boolean;
 } = {}): Promise<StudioReviewVersion> {
   // The caller's epoch, or the one now in force when it names none; the opening is bound to it either way.
   const epoch = options.expectedEpoch !== undefined ? options.expectedEpoch : (await readStudioWorkFence(rt.db, address)).epoch;
@@ -395,8 +399,9 @@ export async function openStudioRound(rt: StudioRuntime, address: StudioAddress,
   const source = { policy: production.state.policy, viewingDigests,
     documents: studioShownDocuments(round.humanStage, [...production.state.artifacts.values()]) };
   const eligibleReviewersByRole = reviewersOf(round, source.policy, production.review, address.accountId);
-  // The version commits with its notice record, one entry per person it names other than the owner.
-  const noticed = withReviewNoticeRecord(rt.db, address, { stage: round.humanStage, notice: round.stageId, eligible: eligibleReviewersByRole, now: rt.clock ?? Date.now });
+  // The version commits with its notice record, one entry per person it names other than the owner. A silent opening writes none, so nothing is owed for the sweep to send.
+  const notifies = options.notify !== false;
+  const noticed = notifies ? withReviewNoticeRecord(rt.db, address, { stage: round.humanStage, notice: round.stageId, eligible: eligibleReviewersByRole, now: rt.clock ?? Date.now }) : rt.db;
   const guarded: StateDatabase = {
     get: noticed.get.bind(noticed), listActions: noticed.listActions.bind(noticed),
     transaction: (body) => noticed.transaction(async (tx) => {
@@ -413,7 +418,7 @@ export async function openStudioRound(rt: StudioRuntime, address: StudioAddress,
   if (version.stage !== round.humanStage || canonicalStateJson(version.subject) !== canonicalStateJson(round.subject)) {
     throw new StudioRoundRefused("invalid_payload", "The opener returned a different review.");
   }
-  await sendOpeningNotices(options.deliveryRuntime ?? rt, address, version.version, epoch, options.mailWaitMs ?? STUDIO_ROUND_MAIL_WAIT_MS);
+  if (notifies) await sendOpeningNotices(options.deliveryRuntime ?? rt, address, version.version, epoch, options.mailWaitMs ?? STUDIO_ROUND_MAIL_WAIT_MS);
   return version;
 }
 
@@ -451,7 +456,7 @@ export async function studioRoundRosterChanged(rt: StudioRuntime, address: Studi
   return frozen !== null && (frozen.length !== live.length || frozen.some((id, index) => id !== live[index]));
 }
 
-function decisionParts(snapshot: RoundSnapshot, call: "accept" | "send_back", outcome?: StudioReviewOutcome): { readonly decision?: { readonly value: "approve" | "reject"; readonly reason?: string }; readonly vector?: readonly StudioVectorItem[]; readonly outcome?: StudioReviewOutcome } {
+function decisionParts(snapshot: RoundSnapshot, call: "accept" | "send_back", round: StudioRoundStage, outcome?: StudioReviewOutcome): { readonly decision?: { readonly value: "approve" | "reject"; readonly reason?: string }; readonly vector?: readonly StudioVectorItem[]; readonly outcome?: StudioReviewOutcome } {
   if (snapshot.view.version?.stage === "escalation") {
     if (outcome === undefined) throw new StudioRoundRefused("invalid_payload", "The escalation needs an outcome.");
     assertStageNotesCanAccept(snapshot.notes);
@@ -472,12 +477,12 @@ function decisionParts(snapshot: RoundSnapshot, call: "accept" | "send_back", ou
   }
   if (call === "accept") return { decision: { value: "approve" } };
   const open = snapshot.notes.filter((note) => note.state === "open");
-  if (!open.some((note) => note.note.anchor !== null)) throw new StudioRoundRefused("note_required", "Add a pinned note first.");
+  if (round.humanStage === "package" ? open.length === 0 : !open.some((note) => note.note.anchor !== null)) throw new StudioRoundRefused("note_required", round.humanStage === "package" ? "Add a note first." : "Add a pinned note first.");
   return { decision: { value: "reject", reason: open.map((note) => note.note.body).join("\n\n") } };
 }
 
 export async function prepareStudioRoundCall(rt: StudioRuntime, address: StudioAddress, round: StudioRoundStage, input: {
-  readonly person: StudioPerson; readonly viewDigest: string; readonly call: "accept" | "send_back"; readonly reason: string | null; readonly outcome?: StudioReviewOutcome; readonly expectedEpoch?: string | null;
+  readonly person: StudioPerson; readonly viewDigest: string; readonly call: "accept" | "send_back"; readonly reason: string | null; readonly outcome?: StudioReviewOutcome; readonly expectedEpoch?: string | null; readonly notifyOnOpen?: boolean;
 }): Promise<PreparedStudioDecision> {
   const reads: StudioReads = { release: rt.release ?? STUDIO_GATE_RELEASE, agentGrants: [] };
   const workEpoch = input.expectedEpoch !== undefined ? input.expectedEpoch : (await readStudioWorkFence(rt.db, address)).epoch;
@@ -497,18 +502,18 @@ export async function prepareStudioRoundCall(rt: StudioRuntime, address: StudioA
         return body(tx);
       }),
     };
-    await openStudioRound({ ...rt, db: guardedOpening }, address, round, { deliveryRuntime: rt });
+    await openStudioRound({ ...rt, db: guardedOpening }, address, round, { deliveryRuntime: rt, notify: input.notifyOnOpen !== false });
     snapshot = await roundSnapshot(rt, address, input.person, round, reads);
     if (snapshot.fence !== fence) throw new StudioRoundRefused("view_changed", "The review changed while it opened.");
     if (!snapshot.view.ready || snapshot.view.version === null) throw new StudioRoundRefused("not_ready", snapshot.view.why ?? "The review is not ready.");
   }
-  const parts = decisionParts(snapshot, input.call, input.outcome);
+  const parts = decisionParts(snapshot, input.call, round, input.outcome);
   const expected = snapshot.view.viewDigest;
   const guarded: StateDatabase = {
     get: rt.db.get.bind(rt.db), listActions: rt.db.listActions.bind(rt.db),
     transaction: (body) => rt.db.transaction(async (tx) => {
       await assertRoundSnapshot(tx, address, snapshot);
-      decisionParts(snapshot, input.call, input.outcome);
+      decisionParts(snapshot, input.call, round, input.outcome);
       return body(tx);
     }),
   };
@@ -519,7 +524,7 @@ export async function prepareStudioRoundCall(rt: StudioRuntime, address: StudioA
 
 export async function recordStudioRoundCall(rt: StudioRuntime, address: StudioAddress, round: StudioRoundStage, input: {
   readonly person: StudioPerson; readonly challengeId: string; readonly response: Json;
-}, options: { readonly verifier: StudioAssertionVerifier; readonly prepareWrites?: StudioDecisionWritePreparation }): Promise<{ readonly decisionIds: readonly string[] }> {
+}, options: { readonly verifier: StudioAssertionVerifier; readonly prepareWrites?: StudioDecisionWritePreparation; readonly alongside?: RecordStudioDecisionOptions["alongside"] }): Promise<{ readonly decisionIds: readonly string[] }> {
   const challenge = await readStudioReviewChallenge(rt.db, address, input.challengeId);
   if (challenge === null || challenge.challenge.stage !== round.humanStage || canonicalStateJson(challenge.actor) !== canonicalStateJson(input.person)) {
     throw new StudioDecisionRefused("not_found", "no challenge of this actor has that id");
@@ -533,7 +538,7 @@ export async function recordStudioRoundCall(rt: StudioRuntime, address: StudioAd
     throw new StudioRoundRefused("view_changed", "The review changed since it was shown.");
   }
   const call = challenge.challenge.vector?.some((item) => item.decision === "reject") || challenge.challenge.decision === "reject" ? "send_back" : "accept";
-  const parts = decisionParts(snapshot, call, challenge.challenge.outcome);
+  const parts = decisionParts(snapshot, call, round, challenge.challenge.outcome);
   if (canonicalStateJson(parts.vector ?? null) !== canonicalStateJson(challenge.challenge.vector ?? null)
     || canonicalStateJson(parts.decision?.value ?? null) !== canonicalStateJson(challenge.challenge.decision ?? null)
     || canonicalStateJson(parts.decision?.reason ?? null) !== canonicalStateJson(challenge.reason ?? null)) {
@@ -552,6 +557,7 @@ export async function recordStudioRoundCall(rt: StudioRuntime, address: StudioAd
   const decisions = await recordStudioDecision(guarded, address, { challengeId: input.challengeId, actor: input.person, response: input.response }, {
     verifier: options.verifier, live, ...(rt.clock === undefined ? {} : { clock: rt.clock }),
     ...(options.prepareWrites === undefined ? {} : { prepareWrites: options.prepareWrites }),
+    ...(options.alongside === undefined ? {} : { alongside: options.alongside }),
   });
   return { decisionIds: decisions.map((decision) => decision.id) };
 }

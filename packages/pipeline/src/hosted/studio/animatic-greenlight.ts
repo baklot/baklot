@@ -6,7 +6,8 @@ import { studioDecisionBudgetId } from "./call-budget.ts";
 import type { StudioAddress } from "./controller-core.ts";
 import { studioGateBinding } from "./graph.ts";
 import { STUDIO_GATE_RELEASE } from "./release-data.ts";
-import { HUMAN_CURRENCY_KEYS, loadStudioReviewState, studioCurrentVersion } from "./review.ts";
+import { loadStudioReviewState, studioCurrentVersion } from "./review.ts";
+import { HUMAN_CURRENCY_KEYS } from "./human-currency.ts";
 
 /** A paid animatic source was refused because the board's greenlight does not stand. Nothing was queued, reserved or sent. */
 export class StudioGreenlightGone extends Error {

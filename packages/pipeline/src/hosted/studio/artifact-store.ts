@@ -34,11 +34,6 @@ import {
   studioArtifactRevisionPath,
   studioDigest,
   studioProductionScope,
-  studioReviewDecisionPath,
-  studioReviewHeadPath,
-  studioReviewVersionPath,
-  studioReviewVersionStatePath,
-  studioSubjectKey,
   type StudioArtifactIndex,
   type StudioArtifactSnapshot,
 } from "./contract.ts";
@@ -49,8 +44,8 @@ import { assertStudioWorkActive } from "./resume-hold.ts";
 import { assertStudioLayerRefusalsCurrent, prepareStudioLayerRefusals, readStudioLayerArtifact, sharedLayerTypes, studioLayerArtifactIndexPath, studioLayerArtifactPointerPath, studioLayerArtifactRevisionPath, studioLayerStateScope } from "./scope-store.ts";
 import { studioProjectsPath } from "./projects.ts";
 import { readStudioRightsRecord } from "./rights-ledger.ts";
-import { studioSharedFreezePath } from "./shared-freeze.ts";
-import type { StudioReviewHead, StudioReviewVersionState } from "./review-records.ts";
+import { studioSharedFreezePath } from "./shared-freeze-path.ts";
+import { currentStudioSharedFreezeFrom } from "./shared-freeze.ts";
 import { isStudioLibrary, STUDIO_LIBRARY_PRODUCTION_ID } from "./library.ts";
 import { readStudioAudioPlanProvenance, studioAudioPlanProvenancePath, type StudioAudioPlanProvenance } from "./audio/plan-provenance.ts";
 
@@ -609,19 +604,6 @@ export async function studioArtifactFence(reader: Pick<StateTransaction, "get">,
     layer, type, index: await reader.get<StudioArtifactIndex>(studioLayerArtifactIndexPath(address.accountId, layer, type)),
   }))));
   const freeze = await reader.get<unknown>(studioSharedFreezePath(address));
-  let approval: unknown = null;
-  if (freeze !== null) {
-    const head = await reader.get<StudioReviewHead>(studioReviewHeadPath(address.accountId, address.productionId));
-    const current = head?.current?.[studioSubjectKey("package", { kind: "production" })];
-    if (current !== undefined) {
-      const version = await reader.get<unknown>(studioReviewVersionPath(address.accountId, address.productionId, current));
-      const state = await reader.get<StudioReviewVersionState>(studioReviewVersionStatePath(address.accountId, address.productionId, current));
-      const decisions = [];
-      for (const id of state?.decisionIds ?? []) {
-        decisions.push(await reader.get<unknown>(studioReviewDecisionPath(address.accountId, address.productionId, id)));
-      }
-      approval = { current, version, state, decisions };
-    }
-  }
-  return studioDigest({ entries, placement, chain, shared, freeze, approval });
+  const freezeCurrent = freeze !== null && await currentStudioSharedFreezeFrom(reader, address, freeze) !== null;
+  return studioDigest({ entries, placement, chain, shared, freeze, freezeCurrent });
 }

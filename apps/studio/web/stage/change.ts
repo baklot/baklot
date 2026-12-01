@@ -6,8 +6,8 @@ import type { StageScreenActions } from "../screens/stage.ts";
 import { linkedLine } from "./head.ts";
 
 /**
- * The Change form of a stage with a change scope (studio.js screenPages): `Describe the change` and `Change`, and `Which
- * shot` when the stage offers more than one target. Change asks the server for a quote and opens it; nothing is sent until
+ * The Change form of a stage with a change scope: `Describe the change` and `Change`, and a shot or master selector
+ * when the stage offers more than one target. Change asks the server for a quote and opens it; nothing is sent until
  * the person presses Send there. A hold prints the server's line with its links, and the words typed stay in the field.
  */
 function changeControl(view: StudioStageView, change: StudioStageChange, session: SessionView, actions: StageScreenActions): HTMLElement {
@@ -20,7 +20,7 @@ function changeControl(view: StudioStageView, change: StudioStageChange, session
   const form = h(
     "form",
     { class: change.available ? "change glass-pane" : "change glass-pane unavailable", "data-change-control": true, "data-action": change.available ? "change" : null, novalidate: true },
-    which === null ? null : h("div", { class: "change-which" }, h("label", { for: "change-target" }, "Which shot"), which),
+    which === null ? null : h("div", { class: "change-which" }, h("label", { for: "change-target" }, view.stage.id === "master-spec" ? "Which master" : "Which shot"), which),
     h("label", { for: "change-text" }, "Describe the change"),
     h("div", { class: "change-entry" }, text, submit),
     h("div", { class: "off" }, off, change.link === null ? null : h("a", { class: "button", href: change.link.href }, change.link.label)),

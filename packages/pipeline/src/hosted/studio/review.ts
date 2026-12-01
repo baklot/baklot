@@ -17,6 +17,7 @@
  * the verifier ran refuses the decision (phase C3 L25).
  */
 import { creativeStationSchema, digestSchema, type ArtifactRef, type CreativeStation, type DecisionValue, type HumanStage, type Principal, type Role } from "../../../../core/src/studio/common.ts";
+import { HUMAN_CURRENCY_KEYS } from "./human-currency.ts";
 import { studioAgentCandidateHeadSchema, studioAgentCandidateIdSchema, studioAgentCandidateSchema } from "../../../../core/src/studio/agent-work.ts";
 import { validateStudioPolicySnapshot, type StudioPolicySnapshot } from "../../../../core/src/studio/policy.ts";
 import {
@@ -208,6 +209,7 @@ export interface RecordStudioDecisionOptions extends StudioClockOptions {
  /** Read-only guard in the decision transaction, before any write. */
  readonly guard?: (tx: StateTransaction) => Promise<void>;
  readonly prepareWrites?: StudioDecisionWritePreparation;
+ readonly alongside?: (tx: StateTransaction, decisions: readonly StudioReviewDecision[]) => Promise<void>;
 }
 
 /** An eligibility grant that held when a decision was recorded (L26). */
@@ -289,8 +291,6 @@ function assertChallengeBinding(address: StudioAddress, id: string, record: Stud
  return prepared.epoch;
 }
 
-/** The four digests a human decision is current on (phase C2 L23): the bytes judged, their inputs, the rubric and the config. */
-export const HUMAN_CURRENCY_KEYS = ["artifactDigest", "inputDigest", "rubricDigest", "configDigest"] as const;
 
 async function readHead(reader: StudioReader, address: StudioAddress): Promise<StudioReviewHead | null> {
  const head = await reader.get<StudioReviewHead>(studioReviewHeadPath(address.accountId, address.productionId));
@@ -725,6 +725,7 @@ export async function recordStudioDecision(db: StateDatabase, address: StudioAdd
    if (paths.has(write.path)) throw new StateValueIntegrityError("decision writes repeat a document path");
    paths.add(write.path);
   }
+  if (options.alongside !== undefined) await options.alongside(tx, decisions);
   assertStateMutationBudget([...writes.map((write) => write.value), ...journalWrites.map((write) => "remove" in write ? null : write.value), ...(studyWrite?.documents ?? [])]);
   for (const write of [...writes, ...journalWrites]) {
    if ("remove" in write) tx.delete(write.path);

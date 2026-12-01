@@ -305,6 +305,25 @@ async function advanceEditorialStep(rt: StudioRuntime, address: StudioAddress, a
   const { advanceEditorial } = await import("./editorial/advance.ts");
   await advanceEditorial(rt, address, { expectedEpoch });
 }
+
+/** The acts that can change what delivery may start: a call or decision on a stage, a new revision, finished work or a finished check. */
+const DELIVERY_ACTS: ReadonlySet<StudioAct["kind"]> = new Set(["stage_call", "decision", "version", "make_again", "work_finished", "action_finished", "media_ready"]);
+
+/**
+ * The delivery step: queues the masters and the package work that are due after this act, and starts their jobs. It writes only
+ * queued records. A retained continuation may derive only the work its release names, and delivery work is never named there, so
+ * it does nothing under a scope; a runtime with no delivery port starts none. Loaded lazily to keep encoding off the front-door
+ * static import closure.
+ */
+async function advanceDeliveryStep(rt: StudioRuntime, address: StudioAddress, act: StudioAct, expectedEpoch: string | null, scope?: StudioReplayScope): Promise<void> {
+  if (scope !== undefined || rt.delivery === undefined || !DELIVERY_ACTS.has(act.kind)) return;
+  const { advanceStudioDeliveryWork } = await import("./delivery/work.ts");
+  const delivery = act.kind === "stage_call" ? { kind: "stage_call" as const, stageId: act.stageId, id: act.callId }
+    : act.kind === "decision" ? { kind: "decision" as const, stageId: act.stageId, ids: act.decisionIds }
+    : act.kind === "version" ? { kind: "version" as const, artifactId: act.artifactId, revision: act.revision }
+    : { kind: "state" as const, cause: act.kind };
+  await advanceStudioDeliveryWork(rt, address, delivery, { expectedEpoch });
+}
 /** Advance intent before agent work, so gate actions exist before the agent step. */
 export const STUDIO_AFTER_ACT_STEPS: readonly { readonly name: (typeof STUDIO_AFTER_ACT_ORDER)[number]; readonly run: StudioAdvancer }[] = [
   { name: "intent", run: advanceIntent },
@@ -312,6 +331,7 @@ export const STUDIO_AFTER_ACT_STEPS: readonly { readonly name: (typeof STUDIO_AF
   { name: "agent", run: advanceAgents },
   { name: "production", run: advanceProduction },
   { name: "editorial", run: advanceEditorialStep },
+  { name: "delivery", run: advanceDeliveryStep },
 ];
 
 /** Advance each installed owner in order after the act's record has been written. */

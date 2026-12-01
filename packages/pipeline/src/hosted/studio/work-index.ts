@@ -161,6 +161,7 @@ export interface StudioWorkRuntime {
  /** Sends the "review is open" mail still owed for the production, from its notice records, under the pass's epoch and before `untilMs`. Absent in a process with no mail to send: the notices stay owed. */
  deliverReviewNotices?(address: StudioAddress, expectedEpoch: string | null, untilMs: number): Promise<{ readonly refused: number; readonly unresolved: number } | void>;
  resumeGates?(address: StudioAddress, gates: readonly StudioResumeGate[], expectedEpoch: string | null, untilMs: number): Promise<void>;
+ resumeDelivery?(address: StudioAddress, holdId: string): Promise<"done" | "deferred">;
  dispatchAgentWork?(address: StudioAddress, expectedEpoch: string | null): Promise<{ readonly ok: true } | { readonly ok: false; readonly error: unknown; readonly deferred?: true }>;
  retireAgentReads?(address: StudioAddress, expectedEpoch: string | null, after?: string): Promise<{ readonly retired: number; readonly nextCursor: string | null }>;
  reconcileUnknown(address: StudioAddress, operation: ProviderOperation, guard: (tx: StateTransaction) => Promise<void>, saved: StudioOxenReconcileState, save: (next: StudioOxenReconcileState) => Promise<void>, deadlines: { readonly admissionUntilMs: number; readonly claimUntilMs: number }): Promise<StudioReconcileResult>;
@@ -1188,6 +1189,7 @@ async function handoffResumeWake(rt: StudioWorkRuntime, address: StudioAddress, 
   if (!rt.resumeGates || rt.clock() >= untilMs) return;
   await rt.resumeGates(address, unfinished, epoch, untilMs);
  }
+ if (rt.resumeDelivery && await rt.resumeDelivery(address, hold.holdId) === "deferred") return;
  if (deferCompletion || rt.clock() >= untilMs) return;
  await rt.db.transaction(async (tx) => {
   const [current, fence, currentAct] = await Promise.all([

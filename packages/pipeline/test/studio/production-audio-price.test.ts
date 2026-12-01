@@ -127,6 +127,7 @@ describe("P5: music the animatic's timing unlocks after the call that priced the
     await acceptAudioInputs(world, { confirmed: false });
     const made = await STUDIO_STAGE_MODULES.voice.made({
       rt: world.rt, address: ADDRESS, person: person(ACCOUNT), reads: { release: world.release, agentGrants: [] }, definition: loadStudioStageRegistry().byId.voice,
+      timeZone: "UTC",
       artifacts: [], primary: null, binding: await loadStudioBindingState(world.db, ADDRESS, world.release), placement: null, effective: null, madeBy: null,
     });
     if (made.kind !== "table") throw new Error(`the stage made ${made.kind}`);

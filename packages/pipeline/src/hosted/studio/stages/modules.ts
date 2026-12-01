@@ -13,9 +13,9 @@ import { STUDIO_STAGE_MODULES } from "./index.ts";
 export const STUDIO_STAGE_DOCUMENT_INPUTS: Readonly<Record<CreativeStation, readonly string[]>> = {
   "animatic": [], "archive": [], "audience": [], "beat-map": ["script"], "bridges": ["animatic", "production-plan", "reel/takes", "timeline"],
   "brief": [], "claims": ["references"], "constitution": [], "constraints": [], "continuity": [],
-  "cut": [], "cut-review": [], "deliverable-intent": [], "destinations": [],
+  "cut": [], "cut-review": [], "deliverable-intent": [], "destinations": ["deliverables", "delivery-manifest"],
   "dialogue-voice": ["script", "cast"], "direction-book": ["directions", "premise", "constraints", "poc-study/*"],
-  "directions": [], "episode-arc": [], "master-spec": [], "mix": [], "package": [], "pages": ["constraints"],
+  "directions": [], "episode-arc": [], "master-spec": ["brief"], "mix": [], "package": [], "pages": ["constraints"],
   "people": [], "picture": [], "premise": [], "proof-of-concept": [], "qc": [], "references": [],
   "release": [], "score": [], "screening": ["animatic"], "script-review": [],
   "series-memory": ["series-state", "brand", "product", "ident", "direction-book", "cast", "canon", "references", "@series"],

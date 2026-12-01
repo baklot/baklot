@@ -44,6 +44,7 @@ async function world() {
   async function context(definition: StudioStageDefinition, artifact: StudioArtifactRead, runtime: StudioRuntime = rt): Promise<StudioStageContext> {
     return {
       rt: runtime, address, person, reads: { release: STUDIO_GATE_RELEASE, agentGrants: [] }, definition,
+      timeZone: "UTC",
       artifacts: [artifact], primary: artifact, effective: null, madeBy,
       binding: await loadStudioBindingState(db, address, STUDIO_GATE_RELEASE), placement: await readStudioPlacement(db, address),
     };

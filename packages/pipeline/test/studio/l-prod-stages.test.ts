@@ -30,6 +30,7 @@ async function contextOf(world: World, stageId: Stage, viewer: StudioPerson = pe
   const rt = { ...world.rt, media: { notify: async () => { }, store } } as unknown as StudioRuntime;
   return {
     rt, address: ADDRESS, person: viewer, reads: { release: world.release, agentGrants: [] }, definition: loadStudioStageRegistry().byId[stageId],
+    timeZone: "UTC",
     artifacts: [], primary: null, binding: await loadStudioBindingState(world.db, ADDRESS, world.release), placement: null, effective: null, madeBy: null,
   };
 }

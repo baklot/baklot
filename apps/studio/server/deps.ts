@@ -56,6 +56,8 @@ export interface StudioServerDeps {
   readonly checks?: StudioChecksRuntime;
   /** The editorial renders: the worker they read through and the job that runs them. Absent where none is configured. */
   readonly editorial?: StudioEditorialRuntime;
+  /** Delivery: the master tool, the jobs that run masters and the package, and the signer for links. Absent where none is configured. */
+  readonly delivery?: StudioRuntime["delivery"];
   readonly sweeperEmail?: string;
   readonly pricing?: StudioPricing;
   readonly workDispatcher?: StudioRuntime["workDispatcher"];

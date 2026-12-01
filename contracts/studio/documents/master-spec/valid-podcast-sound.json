@@ -1,0 +1,12 @@
+{
+  "schemaVersion": 1,
+  "deliverableId": "soundtrack",
+  "kind": "sound",
+  "container": "m4a",
+  "codec": "aac",
+  "sampleRate": 48000,
+  "channels": 2,
+  "transcript": "webvtt",
+  "chapters": "podcast-json",
+  "loudness": { "targetLufs": -16, "toleranceLu": 1, "maxLoudnessRangeLu": null, "maxTruePeakDbfs": -1 }
+}

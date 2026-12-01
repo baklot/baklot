@@ -74,7 +74,8 @@ export async function buildStudioBundle(options: { readonly outDir?: string } = 
   const editStyleFiles = styleFiles.filter((file) => file.startsWith("80-l-edit"));
   const workspaceStyleFiles = styleFiles.filter((file) => file.startsWith("85-l-workspace"));
   const capabilitiesStyleFiles = styleFiles.filter((file) => file.startsWith("86-l-capabilities"));
-  const lazyStyleFiles = [...sharedStyleFiles, ...boardStyleFiles, ...checksStyleFiles, ...workspaceStyleFiles, ...editStyleFiles, ...capabilitiesStyleFiles];
+  const delivStyleFiles = styleFiles.filter((file) => file.startsWith("85-l-deliv"));
+  const lazyStyleFiles = [...sharedStyleFiles, ...boardStyleFiles, ...checksStyleFiles, ...workspaceStyleFiles, ...editStyleFiles, ...capabilitiesStyleFiles, ...delivStyleFiles];
   const appStyleFiles = styleFiles.filter((file) => !lazyStyleFiles.includes(file));
   const sharedStyles = new Uint8Array(await (await bundleStyles(stylesDir, sharedStyleFiles)).arrayBuffer());
   const sharedStyleName = `l-assets-${digest(sharedStyles).slice(7)}.css`;
@@ -94,6 +95,9 @@ export async function buildStudioBundle(options: { readonly outDir?: string } = 
   const capabilitiesStyles = new Uint8Array(await (await bundleStyles(stylesDir, capabilitiesStyleFiles)).arrayBuffer());
   const capabilitiesStyleName = `l-capabilities-${digest(capabilitiesStyles).slice(7)}.css`;
   await Bun.write(path.join(outDir, capabilitiesStyleName), capabilitiesStyles);
+  const delivStyles = new Uint8Array(await (await bundleStyles(stylesDir, delivStyleFiles)).arrayBuffer());
+  const delivStyleName = `l-deliv-${digest(delivStyles).slice(7)}.css`;
+  await Bun.write(path.join(outDir, delivStyleName), delivStyles);
   await Bun.write(path.join(outDir, "app.css"), await bundleStyles(stylesDir, appStyleFiles));
 
   const built = await Bun.build({
@@ -109,6 +113,7 @@ export async function buildStudioBundle(options: { readonly outDir?: string } = 
       STUDIO_SHARED_STYLESHEET_URL: JSON.stringify(`/${sharedStyleName}`), STUDIO_BOARD_STYLESHEET_URL: JSON.stringify(`/${boardStyleName}`),
       STUDIO_CHECKS_STYLESHEET_URL: JSON.stringify(`/${checksStyleName}`), STUDIO_WORKSPACE_STYLESHEET_URL: JSON.stringify(`/${workspaceStyleName}`),
       STUDIO_EDIT_STYLESHEET_URL: JSON.stringify(`/${editStyleName}`), STUDIO_CAPABILITIES_STYLESHEET_URL: JSON.stringify(`/${capabilitiesStyleName}`),
+      STUDIO_DELIV_STYLESHEET_URL: JSON.stringify(`/${delivStyleName}`),
     },
     naming: { entry: "app.js", chunk: "[name]-[hash].js" },
   });

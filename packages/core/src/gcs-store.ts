@@ -171,6 +171,11 @@ export async function withArtifactScope<T>(
   });
 }
 
+/** Runs `fn` outside any artifact scope: work a scope started but that outlives it (a job handed off from inside another job's scope) must take its own scope, not inherit one that has ended. */
+export function outsideArtifactScope<T>(fn: () => T): T {
+  return artifactScopes.exit(fn);
+}
+
 /** Extend the current scope until a response or another deferred consumer settles. */
 export function holdArtifactScope(until: Promise<unknown>): void {
   const scope = artifactScopes.getStore();
