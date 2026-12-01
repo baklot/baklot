@@ -2068,37 +2068,42 @@ export async function prepareStudioStageDocumentHold<T extends Pick<StudioStageV
       if (candidateScope.held === true || candidateSnapshot === null) return rightsMissing;
       return studioAudioReviewConsent(reader, address, at, candidateSnapshot, candidateScope);
     };
+    // The covered flags are what the held check answers; `holds` keeps the consent each flag came from, so a hold names its reason.
     const result = await rt.db.transaction(async (tx) => {
       const at = new Date((rt.clock ?? Date.now)()).toISOString();
       const bound = await check(tx);
       const candidate = await candidateConsent(tx, at);
       const candidateOk = candidateScope !== null && candidate.covered;
       const visible = bound.covered ? candidateScope === null || candidateOk : candidateOk;
-      return { bound, candidate, candidateOk, visible, history: visible ? await Promise.all(history.map((item) => historyConsent(tx, item, at))) : [] };
+      const historyHolds = visible ? await Promise.all(history.map((item) => historyConsent(tx, item, at))) : [];
+      return {
+        bound: bound.covered, candidate: candidateOk, visible, history: historyHolds.map((hold) => hold.covered),
+        holds: { bound, candidate, history: historyHolds },
+      };
     });
     const assertCurrent = async (reader: Pick<StateDatabase, "get">): Promise<void> => {
       if (!result.visible) return;
       const at = new Date((rt.clock ?? Date.now)()).toISOString();
-      if ((result.bound.covered && !(await check(reader)).covered) || (result.candidateOk && !((await candidateConsent(reader, at)).covered))) {
+      if ((result.bound && !(await check(reader)).covered) || (result.candidate && !(await candidateConsent(reader, at)).covered)) {
         throw new StudioStageCallRefused("view_changed", "the stage changed while it was being read");
       }
       for (const [index, allowed] of result.history.entries()) {
-        if (allowed.covered && !(await historyConsent(reader, history[index]!, at)).covered) {
+        if (allowed && !(await historyConsent(reader, history[index]!, at)).covered) {
           throw new StudioStageCallRefused("view_changed", "the stage changed while it was being read");
         }
       }
     };
-    if (result.bound.covered && result.visible) {
-      return { view: { ...view, versions: view.versions.filter((_, index) => result.history[index]?.covered) }, assertCurrent };
+    if (result.bound && result.visible) {
+      return { view: { ...view, versions: view.versions.filter((_, index) => result.history[index]) }, assertCurrent };
     }
-    if (result.candidateOk) {
+    if (result.candidate) {
       // The current version is held on its own consent; earlier versions keep their own. Each names the reason it is held.
       const heldVersions = new Map<number, StudioConsentHeldReason>();
       view.versions.forEach((item, index) => {
-        const consent = result.history[index];
+        const consent = result.holds.history[index];
         if (consent !== undefined && !consent.covered) heldVersions.set(item.version, consent.reason);
       });
-      if (!result.bound.covered && heldVersions.size === 0 && view.version !== null) heldVersions.set(view.version, result.bound.reason);
+      if (!result.bound && heldVersions.size === 0 && view.version !== null && !result.holds.bound.covered) heldVersions.set(view.version, result.holds.bound.reason);
       const lines = [...heldVersions].map(([version, reason]) => studioRecordingHeldVersionLine(version, reason));
       const made = view.made.kind === "player" ? {
         ...view.made,
@@ -2113,13 +2118,13 @@ export async function prepareStudioStageDocumentHold<T extends Pick<StudioStageV
           ...view, made, status: { ...view.status, line: [view.status.line, ...lines].filter(Boolean).join(" ") },
           notes: view.notes.filter((note) => note.madeOn === null && note.anchor === null),
           tools: [], agents: [], files: [], inherited: [], change: null,
-          versions: view.versions.filter((_, index) => result.history[index]?.covered),
+          versions: view.versions.filter((_, index) => result.history[index]),
         },
         assertCurrent,
       };
     }
     // Nothing of this stage is covered: the held shape names the hold. A closed gate reads as main does; a withdrawn or missing consent keeps its own line.
-    const hold = result.bound.covered ? result.candidate : result.bound;
+    const hold = result.bound ? result.holds.candidate : result.holds.bound;
     if (hold.covered) throw new StateValueIntegrityError("a held stage has no hold reason");
     if (hold.reason === "recordings_closed") return { view: closedRecordingHeld(view, state), assertCurrent };
     const uploads = view.stage.id === "voice" && "viewer" in view && view.viewer !== null
