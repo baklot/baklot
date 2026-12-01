@@ -100,9 +100,9 @@ test("legacy greenlight consent accounts for earlier reservations and lets them 
   const second = await begin(w, "legacy-second");
   expect((await readStudioCallBudget(w.db, ADDRESS, id))?.allowance).toEqual([{ operationClass: "shot-still", operations: 2, used: 2 }]);
   await expect(begin(w, "legacy-third")).rejects.toBeInstanceOf(StudioCallBudgetExceeded);
-  await w.operations.cancelReservedOperation(first.operation.id);
+  await w.operations.writeOffOperation({ operationId: first.operation.id, evidenceDigest: "fixture-writeoff", states: ["reserved"] });
   await w.operations.cancelReservedOperation(second.operation.id);
-  expect((await w.db.get<Budget>(productionBudgetPath(ADDRESS.accountId, ADDRESS.productionId)))?.reservedMicros).toBe(0);
+  expect(await w.db.get<Budget>(productionBudgetPath(ADDRESS.accountId, ADDRESS.productionId))).toMatchObject({ reservedMicros: 0, spentMicros: 60_000 });
 });
 
 test("a legacy queued cut continuity read cannot reserve without a finite confirmed call budget", async () => {
