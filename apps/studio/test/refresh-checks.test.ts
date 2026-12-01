@@ -207,12 +207,10 @@ describe("the finished render's evidence reaches the assembly check when the ref
           if (!deleted && found !== null && path === hostedActionPath(ADDRESS.accountId, queued.action.id)) {
             deleted = true;
             await db.transaction(async (tx) => {
+              const production = advances ? await tx.get<{ revision: number }>(productionPath) : null;
               tx.delete(path);
               // The refresh's own next write after the withdrawal (it enqueued a prerequisite) moves the production on: the claim the advance is about to make reads a stale revision.
-              if (advances) {
-                const production = await tx.get<{ revision: number }>(productionPath);
-                if (production !== null) tx.set(productionPath, { ...production, revision: production.revision + 1 });
-              }
+              if (production !== null) tx.set(productionPath, { ...production, revision: production.revision + 1 });
             });
           }
           return found;
