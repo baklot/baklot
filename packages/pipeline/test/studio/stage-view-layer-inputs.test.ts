@@ -3,7 +3,7 @@ import { createIsProvenFromRegistry, loadControlsRegistry } from "../../../core/
 import { MemoryStateDatabase } from "../../src/hosted/memory-state.ts";
 import { writeStudioArtifact } from "../../src/hosted/studio/artifact-store.ts";
 import { studioArtifactIndexPath, studioArtifactPointerPath, studioArtifactRevisionPath, studioDigest, type StudioPerson, type StudioRuntime } from "../../src/hosted/studio/contract.ts";
-import { loadStudioBindingState, recompileStudioPlan } from "../../src/hosted/studio/controller.ts";
+import { loadStudioBindingState } from "../../src/hosted/studio/controller.ts";
 import { readStudioPlacement } from "../../src/hosted/studio/projects.ts";
 import { STUDIO_GATE_RELEASE } from "../../src/hosted/studio/release-data.ts";
 import { readStudioLayerArtifact, writeStudioLayerArtifacts } from "../../src/hosted/studio/scope-store.ts";
@@ -59,7 +59,7 @@ test("a stale picture stage ignores a project revision's base but reports a move
     await writeStudioArtifact(db, { ...address, artifactId: "canon", type: "canon", baseRevision: null, content: { schemaVersion: 1, scope: "production", entries: [] }, author: person, origin: "human_edit", summary: "Production canon", inputs: [input], lineage: { from: "sources", refs: [input] } }, { clock: () => now });
     await writeStudioArtifact(db, {
       ...address, artifactId: "mix", type: "mix", baseRevision: mix.revision,
-      content: { schemaVersion: 2, standard: "ebu-r128", rule: "normalize", program: { targetLufs: -22, toleranceLu: 0.2, maxLoudnessRangeLu: null, maxTruePeakDbfs: -1 }, stems: { voice: { gainDb: 0 }, score: { gainDb: 0 }, bed: { gainDb: 0 }, effect: { gainDb: 0 } } },
+      content: { schemaVersion: 2, standard: "ebu-r128", rule: "normalize", program: { targetLufs: -23, toleranceLu: 0.2, maxLoudnessRangeLu: null, maxTruePeakDbfs: -1 }, stems: { voice: { gainDb: 1 }, score: { gainDb: 0 }, bed: { gainDb: 0 }, effect: { gainDb: 0 } } },
       author: person, origin: "human_edit", summary: "Update mix", lineage: { from: "human_input" }, inputDigest: studioDigest("obsolete"),
     }, { clock: () => now });
     const productionBinding = await loadStudioBindingState(db, address, STUDIO_GATE_RELEASE);
