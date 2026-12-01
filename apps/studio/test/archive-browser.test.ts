@@ -790,7 +790,7 @@ describe("Archive in the browser", () => {
       notice: document.querySelector("main .page-notice")?.textContent ?? null,
       link: document.querySelector("main .page-notice a")?.getAttribute("href") ?? null,
       focus: document.activeElement?.tagName ?? null,
-    }))).toEqual({ notice: "Overnight, Episode 2 is back in your productions. Nothing on it starts until you resume it. Open it", link: "/studio/prod_night", focus: "H1" });
+    }))).toEqual({ notice: "Overnight, Episode 2 is back in your productions. Anything that was waiting on it stays on hold until you resume it. Open it", link: "/studio/prod_night", focus: "H1" });
     expect((await archivedRows(page)).map((row) => row.title)).toEqual(["Desk lamp, six seconds"]);
     expect(state.posts).toEqual([{ path: "/api/studio/productions/prod_night/restore", body: {}, csrf: CSRF }]);
 
