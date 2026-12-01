@@ -1,7 +1,8 @@
 import { spawn } from "node:child_process";
 import { createHash } from "node:crypto";
 import { createReadStream, existsSync } from "node:fs";
-import { lstat, open, readFile, readdir, realpath } from "node:fs/promises";
+import { constants } from "node:fs";
+import { copyFile, lstat, open, readFile, readdir, realpath } from "node:fs/promises";
 import { basename, isAbsolute, join, relative, sep } from "node:path";
 import { isSafeStudioToolFileName } from "../../core/src/studio/render-job.ts";
 import { validateStudioToolCommandReferences, type StudioToolCommand } from "../../core/src/studio/tool-command.ts";
@@ -115,6 +116,15 @@ export function outputLimit(toolId: string, commandId: string): number {
   if (toolId === "ffprobe" && (commandId === "review-keyframes" || commandId === "assembly-timing-packets")) return 32 * 1024 * 1024;
   if (toolId === "ffmpeg" && PER_FRAME_OUTPUT[commandId] === true) return 256 * 1024 * 1024;
   return MAX_OUTPUT;
+}
+
+/**
+ * Stages `source` as its own file at `destination`: an APFS clone where the volume has them, a plain copy otherwise. Never a
+ * hard link: on macOS a hard-linked file can resolve to the path of its other link, which is outside the job directory the
+ * check in `verifiedFile` holds an input to. The destination must not exist.
+ */
+export async function stageOwnFile(source: string, destination: string): Promise<void> {
+  await copyFile(source, destination, constants.COPYFILE_FICLONE | constants.COPYFILE_EXCL);
 }
 
 async function verifiedFile(input: { readonly path: string; readonly digest: string }, directory: string): Promise<string> {

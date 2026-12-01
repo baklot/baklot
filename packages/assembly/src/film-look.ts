@@ -16,10 +16,10 @@
 
 import { createHash } from "node:crypto";
 import { createReadStream } from "node:fs";
-import { copyFile, link, mkdtemp, realpath, rename, rm, stat } from "node:fs/promises";
+import { copyFile, mkdtemp, realpath, rename, rm, stat } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { extname, join } from "node:path";
-import { runToolCommand } from "../../bridge/src/tool-command.ts";
+import { runToolCommand, stageOwnFile } from "../../bridge/src/tool-command.ts";
 import { loadStudioToolRegistry } from "../../pipeline/src/hosted/studio/tools.ts";
 
 /** What a declared command reported: its exit code and its output as text. */
@@ -39,7 +39,7 @@ async function sha256(path: string): Promise<string> {
 
 /**
  * The private job directory one call to the assembler's declared commands runs in (L-EDIT 4.8, CARRY 150).
- * A file a command reads is linked into the job under a fixed name and bound to its digest, and the runner checks
+ * A file a command reads is staged in the job as its own file under a fixed name and bound to its digest, and the runner checks
  * that digest before any command reads it. A command's output is written in the job and then moved to its
  * destination. It lives here, not in assemble.ts, because assemble.ts imports this module.
  */
@@ -61,7 +61,8 @@ export class AssemblyJob {
     try {
       const path = join(this.directory, name);
       const real = await realpath(source);
-      try { await link(real, path); } catch { await copyFile(real, path); }
+      // A hard link here can resolve to the source's path on macOS, which the runner refuses as outside the job directory.
+      await stageOwnFile(real, path);
       this.bound.set(name, { path, digest: await sha256(path) });
     } catch (error) {
       // A missing source fails the way ffprobe and ffmpeg report it, so the text is the same whichever tool would read it.
