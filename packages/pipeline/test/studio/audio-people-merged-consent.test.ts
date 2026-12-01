@@ -9,8 +9,10 @@ import { readStudioArtifact, writeStudioArtifact } from "../../src/hosted/studio
 import { assertStudioConsentFence, prepareStudioDecisionConsent, STUDIO_RECORDING_HELD_LINE } from "../../src/hosted/studio/audio/consent-fence.ts";
 import { studioArtifactRevisionPath, studioDigest, studioHeadPath } from "../../src/hosted/studio/contract.ts";
 import { readStudioLayerArtifact, studioLayerArtifactRevisionPath, writeStudioLayerArtifacts } from "../../src/hosted/studio/scope-store.ts";
-import { readStageBinding, readStageCalls, readStageCallsHead, readStageNotesHead, recordStageCall, stageCallFence, studioStageBindingOf, studioStageDecisionSubject, type StudioStageCallView } from "../../src/hosted/studio/stage-calls.ts";
+import { readStageBinding, readStageCalls, readStageCallsHead, readStageNotesHead, recordStageCall, stageCallFence, stageViewDigest, studioStageBindingOf, studioStageDecisionSubject, type StudioStageCallView } from "../../src/hosted/studio/stage-calls.ts";
 import { loadStudioStageRegistry } from "../../src/hosted/studio/stage-registry.ts";
+import { STUDIO_GATE_RELEASE } from "../../src/hosted/studio/release-data.ts";
+import { readStudioStageCallView, readStudioStageView } from "../../src/hosted/studio/stage-view.ts";
 import { AUDIO_CLOCK, AUDIO_NOW, audioRecordingFixture } from "./fixtures/audio-recording.ts";
 import { inheritedRecordingPlan } from "./fixtures/audio-plan-lineage.ts";
 import type { AudioWorld } from "./fixtures/audio-world.ts";
@@ -153,6 +155,28 @@ describe("an ordinary People acceptance on a merged stage", () => {
     expect((await post(fresh.viewDigest)).status).toBe(200);
     expect((await readStageCalls(w.db, w.address, "people")).map((call) => call.call)).toEqual(["accept"]);
    });
+  } finally { await w.close(); }
+ });
+
+ test("picture People keeps the original view digest", async () => {
+  const w = await audioRecordingFixture({ locked: false, picture: true });
+  try {
+   await ensureStudioTitle(w.db, w.address, "A picture production");
+   const path = hostedProductionPath(w.address.accountId, w.address.productionId);
+   const production = await w.db.get<Production>(path);
+   if (!production || !production.state || typeof production.state !== "object" || Array.isArray(production.state)) throw new Error("production missing");
+   await w.db.transaction(async (tx) => {
+    tx.delete(studioHeadPath(w.address.accountId, w.address.productionId));
+    tx.set(path, { ...production, state: { ...production.state as Record<string, Json>, engine: null } });
+   });
+   const options = { hasPasskey: false, timeZone: "UTC", reads: { release: STUDIO_GATE_RELEASE, agentGrants: [] } };
+   const page = await readStudioStageView(w.rt, w.address, w.person, "people", options);
+   const view = await readStudioStageCallView(w.rt, w.address, w.person, "people", options);
+   expect(view.viewDigest).toBe(stageViewDigest({
+    binding: view.binding, status: page.status, notes: [], current: null,
+    decisionViewDigest: view.decisionViewDigest ?? null, starts: view.startsDigest ?? null,
+   }));
+   expect(page.viewDigest).toBe(view.viewDigest);
   } finally { await w.close(); }
  });
 

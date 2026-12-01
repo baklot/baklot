@@ -53,7 +53,7 @@ import { readStudioShareOffer } from "./share-offer.ts";
 import { readStudioPlacement, type StudioPlacementView } from "./projects.ts";
 import {
   assertStageBindingSourceCurrent, loadStageBindingSource, stageBindingFrom, noteStates, readStageCalls,
-  readStageCallsHead, readStageNotes, readStageNotesHead, readStageNoteSends, readStagePinsFence, stageCallFence, stageCallState, stageViewDigest,
+  readStageCallsHead, readStageNotes, readStageNotesHead, readStageNoteSends, readStagePinsFence, stageCallFence, stageCallState, stageViewDigest, studioStageAudioSourcesDigest,
   STUDIO_PLAYER_CALL_NOT_READY, StudioStageCallRefused, type StudioDecisionCall, type StudioNoteState, type StudioStageBinding, type StudioStageBindingSource,
   type StudioStageCallView, type StudioStageCallsHead, type StudioStageNotesHead, type StudioStagePinsFence, type StudioStageReviewMediaFence, type StudioStageSourceFence,
 } from "./stage-calls.ts";
@@ -993,18 +993,19 @@ async function startsOf(rt: StudioRuntime, address: StudioAddress, stage: StageP
   return stage.status.stamp === "waiting_human" ? studioCallStartsDetailed(rt, address, id) : null;
 }
 
-function currentCallView(stage: StageProjection, made: StudioStageMade | null = null, pins: StudioStagePinsFence | null = null, detail: StudioStageStartsDetail | null = null): StudioStageCallView {
+async function currentCallView(rt: StudioRuntime, address: StudioAddress, medium: StudioStageScope["medium"], stage: StageProjection, made: StudioStageMade | null = null, pins: StudioStagePinsFence | null = null, detail: StudioStageStartsDetail | null = null): Promise<StudioStageCallView> {
   if (stage.binding === null || stage.source === null) throw new StateValueIntegrityError("the selected stage has no binding");
   const reviewMedia = playerReviewMediaFence(made);
   const starts = detail === null ? null : detail.starts;
   const startsDigest = starts === null ? null : detail?.quoteWorkId === undefined ? studioDigest(starts) : studioDigest({ starts, workId: detail.quoteWorkId, executor: detail.quoteExecutor });
+  const audioSources = medium === "audio" ? await studioStageAudioSourcesDigest(rt, address, stage.binding, stage.definition.artifacts.primary) : null;
   return {
     stageId: stage.definition.id, decisionStage: stage.decisionStage,
     waiting: stage.status.stamp === "waiting_human", version: stage.version, binding: stage.binding,
     ...(stage.definition.id === "sound-edit" && stage.status.stamp === "passed" && !stage.decisionStage && stage.current !== null && "call" in stage.current && stage.current.call === "accept" ? { reopenable: true } : {}),
     viewDigest: stageViewDigest({
       binding: stage.binding, status: stage.status, notes: stage.notes, current: stage.current,
-      decisionViewDigest: stage.decisionView?.viewDigest ?? null, player: playerDigest(made, pins), starts: startsDigest
+      decisionViewDigest: stage.decisionView?.viewDigest ?? null, player: playerDigest(made, pins), starts: startsDigest, audioSources
     }),
     ...(startsDigest === null ? {} : { startsDigest }),
     ...(detail === null ? {} : { startsCeilings: detail.ceilings, startsPaidWork: detail.startsPaidWork }),
@@ -1036,11 +1037,11 @@ export async function readStudioStageCallView(rt: StudioRuntime, address: Studio
       const page = await viewOnce(rt, address, person, stageId, normalizedOptions, projection);
       const pins = page.made.kind === "player" && page.made.player.stageId !== stageId
         ? await readStagePinsFence(rt.db, address, page.made.player.stageId) : null;
-      const view = currentCallView(selected, page.made, pins, starts);
+      const view = await currentCallView(rt, address, projection.scope.medium, selected, page.made, pins, starts);
       if (view.viewDigest !== page.viewDigest) throw new StudioStageCallRefused("view_changed", "the stage changed while it was being read");
       return view;
     }
-    if (!hasMedia) return currentCallView(selected, null, null, starts);
+    if (!hasMedia) return currentCallView(rt, address, projection.scope.medium, selected, null, null, starts);
     const { made, module, context } = stageMadeOf(rt, address, person, normalizedOptions, selected, projection);
     let result = await made;
     if (result.kind === "player") {
@@ -1050,7 +1051,7 @@ export async function readStudioStageCallView(rt: StudioRuntime, address: Studio
     }
     const pins = result.kind === "player" && result.player.stageId !== stageId
       ? await readStagePinsFence(rt.db, address, result.player.stageId) : null;
-    return currentCallView(selected, result, pins, starts);
+    return currentCallView(rt, address, projection.scope.medium, selected, result, pins, starts);
   });
 }
 
@@ -2349,7 +2350,7 @@ async function viewOnce(rt: StudioRuntime, address: StudioAddress, person: Studi
   if (stageId === "storyboard" && selected.notApplicable === null && await readStudioStudyRouteHold(rt.db, address, "storyboard")) {
     status = { ...status, stamp: "held", word: "Held", line: "The storyboard study waits for a verified image route.", links: [] };
   }
-  const callView = currentCallView(selected, madeResult, sourceFence, startsDetail);
+  const callView = await currentCallView(rt, address, projection.scope.medium, selected, madeResult, sourceFence, startsDetail);
   const cost = stageCosts(ledger, stageId);
   const listedSpent = cost.reduce((sum, row) => sum + (row.exact.spentMicros ?? 0), 0);
   const costNote = spend.spentMicros > listedSpent ? "Earlier work on this stage is counted in the total and is not listed here yet." : null;
