@@ -42,6 +42,7 @@ export interface StudioDeliveryWorkView {
 export type StudioMasterWorkView = StudioDeliveryWorkView;
 const LEASE_MS = 15 * 60 * 1000;
 const RESTART_MS = 60 * 1000;
+const DISPATCH_MS = 60 * 1000;
 export function studioDeliveryFencedDatabase(db: StateDatabase, lease: StudioDeliveryLease): StateDatabase {
   return {
     get: db.get.bind(db),
@@ -79,6 +80,17 @@ export async function readLatestStudioDeliveryWork(db: Reader, address: StudioAd
   const id = (await readHead(db, address)).latest[kind];
   return id === null ? null : readRecord(db, address, id);
 }
+/** A queued record holds a bounded dispatch claim (who may launch it: `claimId`, and until when) from the commit that queues it until its launch is acknowledged, refused or thrown. */
+function dispatchHeld(work: DeliveryWork, now: number): boolean {
+  return work.state === "queued" && work.lease !== null && Date.parse(work.lease.until) > now;
+}
+function dispatchClaim(now: number): NonNullable<DeliveryWork["lease"]> {
+  return { owner: "studio-delivery", claimId: randomUUID(), until: new Date(now + DISPATCH_MS).toISOString() };
+}
+/** Queued work needs a launch when none was acknowledged and no unexpired claim is in flight, or when an acknowledged launch never claimed it. */
+export function studioDeliveryLaunchNeeded(work: DeliveryWork, now: number): boolean {
+  return (work.launchAccepted !== true && !dispatchHeld(work, now)) || now - Date.parse(work.updatedAt) > RESTART_MS;
+}
 /** The view and the queue transaction use the same definition of retryable work. */
 export function studioDeliveryWorkRetryable(work: DeliveryWork | null, now: number, epoch: string | null, candidateDigest?: string | null): boolean {
   if (work === null || work.state === "finished") return false;
@@ -86,7 +98,7 @@ export function studioDeliveryWorkRetryable(work: DeliveryWork | null, now: numb
   if (work.state === "superseded") return candidateDigest === undefined || candidateDigest === work.inputDigest;
   if ((work.epoch ?? null) !== epoch) return true;
   return work.state === "queued"
-    ? work.launchAccepted !== true || now - Date.parse(work.updatedAt) > RESTART_MS
+    ? studioDeliveryLaunchNeeded(work, now)
     : work.lease === null || Date.parse(work.lease.until) <= now;
 }
 function failureLine(failure: NonNullable<DeliveryWork["failure"]>): string {
@@ -161,45 +173,61 @@ export async function advanceStudioDeliveryWork(rt: StudioRuntime, address: Stud
       await assertStudioWorkActive(tx, address, epoch);
       const head = await readHead(tx, address);
       const previous = head.latest[kind] ? await readRecord(tx, address, head.latest[kind]!) : null;
-      if (options.expectedWorkId !== undefined && (previous?.workId !== options.expectedWorkId || previous.inputDigest !== candidate.inputDigest || !studioDeliveryWorkRetryable(previous, now, epoch, candidate.inputDigest))) throw new StateConflict("view_changed");
+      if (options.expectedWorkId !== undefined) {
+        if (previous?.workId !== options.expectedWorkId || previous.inputDigest !== candidate.inputDigest || !studioDeliveryWorkRetryable(previous, now, epoch, candidate.inputDigest)) throw new StateConflict("view_changed");
+        // The inputs were read before this transaction. Read them again inside it: a master specification (or any input) accepted since selection is a changed view, not an obsolete attempt.
+        const reader: StateDatabase = { get: (path) => tx.get(path), listActions: rt.db.listActions.bind(rt.db), transaction: (body) => body(tx) };
+        const fresh = await (options.starts?.[kind] ?? (kind === "masters" ? studioMastersStart : studioPackageStart))({ ...rt, db: reader }, address);
+        if (fresh?.inputDigest !== candidate.inputDigest) throw new StateConflict("view_changed");
+      }
       const same = previous?.inputDigest === candidate.inputDigest;
-      if (same && previous.state === "finished" && kind === "masters") return { id: previous.workId, start: false, queued: false, answer: false };
-      if (same && previous.state === "failed" && act.kind !== "again") return { id: previous.workId, start: false, queued: false, answer: false };
+      if (same && previous.state === "finished" && kind === "masters") return { id: previous.workId, start: false, queued: false, answer: false, claim: null };
+      if (same && previous.state === "failed" && act.kind !== "again") return { id: previous.workId, start: false, queued: false, answer: false, claim: null };
       if (same && (previous.epoch ?? null) === epoch && (previous.state === "queued" || previous.state === "running")) {
-        const restart = previous.state === "queued"
-          ? previous.launchAccepted !== true || now - Date.parse(previous.updatedAt) > RESTART_MS
-          : !previous.lease || Date.parse(previous.lease.until) <= now;
+        const restart = previous.state === "queued" ? studioDeliveryLaunchNeeded(previous, now) : !previous.lease || Date.parse(previous.lease.until) <= now;
+        const claim = restart && previous.state === "queued" ? dispatchClaim(now) : null;
         if (restart) {
           const { launchAccepted: _launchAccepted, ...pending } = previous;
-          tx.set(recordPath(address, previous.workId), checked({ ...pending, updatedAt: stamp }));
+          tx.set(recordPath(address, previous.workId), checked({ ...pending, ...(claim === null ? {} : { lease: claim }), updatedAt: stamp }));
         }
-        return { id: previous.workId, start: restart, queued: false, answer: act.kind === "again" };
+        return { id: previous.workId, start: restart, queued: false, answer: act.kind === "again", claim: claim?.claimId ?? null };
       }
-      if (same && act.kind === "resume" && (previous.epoch ?? null) === act.holdId) return { id: previous.workId, start: false, queued: false, answer: false };
+      if (same && act.kind === "resume" && (previous.epoch ?? null) === act.holdId) return { id: previous.workId, start: false, queued: false, answer: false, claim: null };
       const attempt = same ? previous.attempt + 1 : 1;
       const id = deliveryWorkId(address.productionId, kind, candidate.inputDigest, attempt, epoch);
       const existing = await readRecord(tx, address, id);
-      if (existing) return { id, start: false, queued: false, answer: act.kind === "again" };
+      if (existing) return { id, start: false, queued: false, answer: act.kind === "again", claim: null };
+      const claim = dispatchClaim(now);
       const value = checked({ schemaVersion: 1, format: "studio-delivery-work-v1", workId: id, productionId: address.productionId, kind,
         startedBy: { kind: act.kind === "state" ? "version" : act.kind, id: actId(act), at: stamp, person: act.person ?? null }, attempt,
-        inputDigest: candidate.inputDigest, epoch, state: "queued", lease: null, runner: null, outputs: null, failure: null, queuedAt: stamp, updatedAt: stamp, finishedAt: null });
+        inputDigest: candidate.inputDigest, epoch, state: "queued", lease: claim, runner: null, outputs: null, failure: null, queuedAt: stamp, updatedAt: stamp, finishedAt: null });
       if (same && (previous.epoch ?? null) !== epoch && (previous.state === "queued" || previous.state === "running")) {
         tx.set(recordPath(address, previous.workId), checked({ ...previous, state: "superseded" }));
       }
       tx.create(recordPath(address, id), value);
       tx.set(headPath(address), deliveryWorkHeadSchema.parse({ ...head, workIds: [...head.workIds, id], latest: { ...head.latest, [kind]: id } }));
-      return { id, start: true, queued: true, answer: false };
+      return { id, start: true, queued: true, answer: false, claim: claim.claimId };
     });
     if (result.queued || result.start || result.answer) queued.push(result.id);
     if (result.start) {
-      const launchAccepted = rt.delivery ? await rt.delivery.jobs.start({ ...address, workId: result.id }) : false;
-      await rt.db.transaction(async (tx) => {
-        await assertStudioWorkActive(tx, address, epoch);
-        const current = await readRecord(tx, address, result.id);
-        if (current?.state === "queued" && current.updatedAt === stamp) {
-          tx.set(recordPath(address, result.id), checked({ ...current, launchAccepted }));
-        }
-      });
+      // The queue commit holds the dispatch claim; the acknowledgment (or the refusal) releases it. A launch that throws releases it too, so the next act can launch.
+      const settle = async (launchAccepted: boolean | null): Promise<void> => {
+        await rt.db.transaction(async (tx) => {
+          await assertStudioWorkActive(tx, address, epoch);
+          const current = await readRecord(tx, address, result.id);
+          if (current?.state === "queued" && current.updatedAt === stamp && current.lease?.claimId === result.claim) {
+            tx.set(recordPath(address, result.id), checked({ ...current, lease: null, ...(launchAccepted === null ? {} : { launchAccepted }) }));
+          }
+        });
+      };
+      let launchAccepted: boolean;
+      try {
+        launchAccepted = rt.delivery ? await rt.delivery.jobs.start({ ...address, workId: result.id }) : false;
+      } catch (error) {
+        await settle(null);
+        throw error;
+      }
+      await settle(launchAccepted);
     }
   }
   return queued;

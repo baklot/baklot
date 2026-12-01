@@ -500,6 +500,38 @@
       "timeoutMs": 1800000
     },
     {
+      "tool": "ffmpeg",
+      "id": "loudness-range",
+      "argv": [
+        "ffmpeg",
+        "-nostdin",
+        "-v",
+        "info",
+        "-nostats",
+        "-i",
+        {
+          "param": "input"
+        },
+        "-map",
+        "0:a:0",
+        "-filter_complex",
+        "[0:a:0]apad=pad_dur=1.5,ebur128",
+        "-f",
+        "null",
+        "-"
+      ],
+      "params": {
+        "input": {
+          "kind": "input",
+          "pattern": null,
+          "min": null,
+          "max": null
+        }
+      },
+      "does": "Runs the fixed loudness range operation: the program followed by 1.5 seconds of silence, as EBU Tech 3342 asks of a file measurement.",
+      "timeoutMs": 1800000
+    },
+    {
       "tool": "ffprobe",
       "id": "master-facts",
       "argv": [

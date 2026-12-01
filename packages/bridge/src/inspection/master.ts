@@ -66,7 +66,10 @@ export async function runMaster(path: string, request: MasterRequest, runCommand
   if (!audio || !audio.codec_name || !Number(audio.sample_rate) || !Number(audio.channels)) throw new MasterError("source_unreadable", "Program has no readable audio");
   const summary = loud.stderr.toString("utf8").split("Summary:").at(-1) ?? "";
   const value = (pattern: RegExp): number => { const n = Number(pattern.exec(summary)?.[1]); if (!Number.isFinite(n)) throw new MasterError("source_unreadable", "Loudness summary is unavailable"); return n; };
-  const shortTerm = shortTermLoudnessOf(loud.stderr.toString("utf8"));
+  // EBU Tech 3342 section 5: a file-based range is measured on the signal followed by 1.5 s of silence (the latency of the loudness analysis window),
+  // or the last 1.5 s of the program never reach a full window. Only the range is measured that way; the integrated loudness, peak and sample count read the actual samples above.
+  const ranged = await run("ffmpeg", "loudness-range", { input: basename(file) });
+  const shortTerm = shortTermLoudnessOf(ranged.stderr.toString("utf8"));
   if (shortTerm.length === 0) throw new MasterError("source_unreadable", "Loudness range is unavailable");
   const loudness = { integratedLufs: value(/\bI:\s*(-?\d+(?:\.\d+)?)\s+LUFS/), loudnessRangeLu: loudnessRangeOf(shortTerm), truePeakDbfs: value(/\bPeak:\s*(-?\d+(?:\.\d+)?)\s+dBFS/) };
   const [num, den] = String(video?.avg_frame_rate ?? "0/1").split("/").map(Number);

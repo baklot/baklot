@@ -212,6 +212,7 @@ const MASTER_COMMANDS: Readonly<Record<string, string>> = {
   "ffmpeg/master-sound-mp3": "832c3f1aad41847af49fd3a32454bf60a145e78995d74712a27b4f61b664867e",
   "ffmpeg/master-sound-wav": "215cad3a0b72485013c990322a31a8ccce17dc6fa9f93eda735835ebb49f367d",
   "ffmpeg/loudness": "79ac89a29fff4cb09efa6e872d21fe8928eaebd41ba543ecf0180143bc64fd62",
+  "ffmpeg/loudness-range": "3110fbb75cd1476c33392c91ebac1709cd4fef4208016e84c0a03343cf8bf924",
   "ffprobe/master-facts": "ae13550870e6782630c040d55554d456d1c6cd55eaf8595d29127e2ce30359de",
 };
 

@@ -203,8 +203,8 @@ describe("delivery work", () => {
     expect(calls).toEqual([work!.workId]);
     expect(await readLatestStudioDeliveryWork(db, address, "masters")).toMatchObject({ workId: work!.workId, launchAccepted: true });
   });
-  test("resume retries the same dispatch when its launch acknowledgment was lost", async () => {
-    const { rt, db, calls } = await setup();
+  test("resume retries the same dispatch when its launch acknowledgment was lost, once the dispatch claim lapses", async () => {
+    const { rt, db, calls, advance } = await setup();
     await setHold(db, released);
     const transaction = db.transaction.bind(db);
     let crash = true;
@@ -223,6 +223,10 @@ describe("delivery work", () => {
     const work = await readLatestStudioDeliveryWork(db, address, "masters");
     expect(work?.launchAccepted).toBeUndefined();
     expect(calls).toEqual([work!.workId]);
+    // The unacknowledged launch still holds its bounded claim: nothing launches a second time yet.
+    expect(await advanceStudioDeliveryWork(rt, address, resume)).toEqual([]);
+    expect(calls).toEqual([work!.workId]);
+    advance(60_001);
     expect(await advanceStudioDeliveryWork(rt, address, resume)).toEqual([work!.workId]);
     expect(calls).toEqual([work!.workId, work!.workId]);
     expect(await readLatestStudioDeliveryWork(db, address, "masters")).toMatchObject({ workId: work!.workId, launchAccepted: true });
@@ -247,6 +251,67 @@ describe("delivery work", () => {
     await expect(advanceWork(rt, address, { kind: "again", stageId: "master-spec", person }, { starts, expectedWorkId: id! })).rejects.toThrow("view_changed");
     expect(await readLatestStudioDeliveryWork(db, address, "masters")).toMatchObject({ workId: id, inputDigest: digest, state: "failed" });
     expect(calls).toEqual([id!]);
+  });
+  test("Make again refuses inputs that moved between its selection and its queue commit", async () => {
+    const { rt, db, calls } = await setup();
+    const [id] = await advanceStudioDeliveryWork(rt, address, act);
+    run = async () => { throw new StudioDeliveryFailure("store_failed", "write failed"); };
+    expect((await runStudioDeliveryWork(rt, address, id!, { runner: "runner" })).state).toBe("failed");
+    // The selection sees the failed work's own inputs. A barrier right after it moves them, before the queue transaction commits.
+    let selections = 0;
+    const moved = { masters: async () => {
+      const selected = { inputDigest };
+      if (++selections === 1) inputDigest = `sha256:${"2".repeat(64)}`;
+      return selected;
+    }, package: async () => null };
+    await expect(advanceWork(rt, address, { kind: "again", stageId: "master-spec", person }, { starts: moved, expectedWorkId: id! })).rejects.toThrow("view_changed");
+    expect(selections).toBe(2);
+    expect(await readLatestStudioDeliveryWork(db, address, "masters")).toMatchObject({ workId: id, inputDigest: digest, state: "failed" });
+    expect(calls).toEqual([id!]);
+  });
+  test("a second advance while the first launch is unacknowledged starts nothing; the claim lapses and is released", async () => {
+    const { rt, db, calls } = await setup();
+    const held = Promise.withResolvers<void>();
+    const launching = Promise.withResolvers<void>();
+    let jobs = 0;
+    const slow = { ...rt, delivery: { ...rt.delivery!, jobs: { start: async ({ workId }: { workId: string }) => { jobs++; calls.push(workId); launching.resolve(); if (jobs === 1) await held.promise; return true; } } } } as StudioRuntime;
+    const first = advanceStudioDeliveryWork(slow, address, act);
+    await launching.promise;
+    const queued = await readLatestStudioDeliveryWork(db, address, "masters");
+    expect(queued).toMatchObject({ state: "queued", lease: { owner: "studio-delivery" } });
+    expect(queued?.launchAccepted).toBeUndefined();
+    // A second ordinary advance and a Resume-style replay find an unexpired claim and launch nothing.
+    expect(await advanceStudioDeliveryWork(slow, address, act)).toEqual([]);
+    expect(await advanceStudioDeliveryWork(slow, address, act)).toEqual([]);
+    expect(jobs).toBe(1);
+    held.resolve();
+    const [id] = await first;
+    expect(jobs).toBe(1);
+    expect(await readLatestStudioDeliveryWork(db, address, "masters")).toMatchObject({ workId: id, launchAccepted: true, lease: null });
+    // A launch that never answers (the dispatcher died) keeps its claim only for a bounded time: after it lapses the next act launches again.
+    const other = await setup();
+    const stuckLaunch = Promise.withResolvers<void>();
+    const stuck = { ...other.rt, delivery: { ...other.rt.delivery!, jobs: { start: async ({ workId }: { workId: string }) => { other.calls.push(workId); stuckLaunch.resolve(); return Promise.withResolvers<boolean>().promise; } } } } as StudioRuntime;
+    void advanceStudioDeliveryWork(stuck, address, act);
+    await stuckLaunch.promise;
+    expect(other.calls).toHaveLength(1);
+    expect(await advanceStudioDeliveryWork(other.rt, address, act)).toEqual([]);
+    expect(other.calls).toHaveLength(1);
+    other.advance(60_001);
+    expect(await advanceStudioDeliveryWork(other.rt, address, act)).toEqual([other.calls[0]!]);
+    expect(other.calls).toEqual([other.calls[0]!, other.calls[0]!]);
+  });
+  test("a refused launch releases its claim; Make again and the next act recover it without a Resume wake", async () => {
+    const { rt, db, calls } = await setup(false);
+    const [id] = await advanceStudioDeliveryWork(rt, address, act);
+    // The port refused: the claim is released and the work is plainly retryable, whatever became of any wake.
+    expect(await readLatestStudioDeliveryWork(db, address, "masters")).toMatchObject({ workId: id, state: "queued", launchAccepted: false, lease: null });
+    expect(await readStudioMasterWork(db, address, "UTC", rt.clock!())).toMatchObject({ state: "stale", again: true, workId: id });
+    const accepting = { ...rt, delivery: { ...rt.delivery!, jobs: { start: async ({ workId }: { workId: string }) => { calls.push(workId); return true; } } } } as StudioRuntime;
+    expect(await advanceWork(accepting, address, { kind: "again", stageId: "master-spec", person }, { starts, expectedWorkId: id! })).toEqual([id!]);
+    expect(calls).toEqual([id!, id!]);
+    expect(await readLatestStudioDeliveryWork(db, address, "masters")).toMatchObject({ workId: id, launchAccepted: true, lease: null });
+    expect((await runStudioDeliveryWork(accepting, address, id!, { runner: "runner" })).state).toBe("finished");
   });
   test("resume does not evaluate a delivery kind it did not name", async () => {
     const { rt, db } = await setup();

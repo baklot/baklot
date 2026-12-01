@@ -27,19 +27,24 @@ it("gates silence and quiet passages out, and measures the spread of the rest", 
  expect(loudnessRangeOf([...Array.from({ length: 30 }, () => -20), ...Array.from({ length: 5 }, () => -50)])).toBe(0);
 });
 
-it("measures the same range for a steady tone whether the program is just under, at or just over the 3 s window", async () => {
+it("measures a steady tone the same way whether the program is just under, at or just over the 3 s window, with no 20 LU step", async () => {
  const dir = await mkdtemp(join(tmpdir(), "loudness-range-"));
  try {
+  const ranges: number[] = [];
   for (const seconds of [2.9, 3, 3.2, 3.35, 3.5]) {
    const source = join(dir, `tone-${seconds}.m4a`);
    const made = spawnSync("ffmpeg", ["-v", "error", "-y", "-f", "lavfi", "-i", `sine=frequency=440:sample_rate=48000:duration=${seconds}`, "-c:a", "aac", "-ac", "2", source]);
    if (made.status !== 0) throw new Error(made.stderr.toString());
    const request: MasterRequest = { sourceDigest: `sha256:${createHash("sha256").update(await readFile(source)).digest("hex")}`, master: { kind: "sound", container: "m4a", codec: "aac", width: null, height: null, fps: null, sampleRate: 48000, channels: 2, programFrames: 90, loudness: { targetLufs: -22, toleranceLu: 1.5, maxLoudnessRangeLu: 6, maxTruePeakDbfs: 0 } } };
    const result = await runMaster(source, request);
-   expect(result.probe.loudnessRangeLu).toBe(0);
-   expect(result.output.facts.loudnessRangeLu).toBe(0);
+   // The 1.5 s of silence EBU Tech 3342 adds to a file-based range puts partly silent windows at the end of a short program: a few LU at most, and the same few at every length here.
+   // ffmpeg's own summary read 20 LU for some of these lengths and 0 for the rest, which is the step this measurement exists to avoid.
+   expect(result.probe.loudnessRangeLu).toBeLessThan(3);
+   expect(result.output.facts.loudnessRangeLu).toBeLessThan(3);
+   ranges.push(result.probe.loudnessRangeLu);
    await rm(join(dir, "master-output.m4a"), { force: true });
   }
+  expect(Math.max(...ranges) - Math.min(...ranges)).toBeLessThanOrEqual(0.3);
  } finally { await rm(dir, { recursive: true, force: true }); }
 }, 120000);
 
@@ -56,5 +61,25 @@ it("still refuses a program whose loudness range is truly too wide, and passes i
   const measured = await runMaster(source, request(20));
   expect(measured.probe.loudnessRangeLu).toBeGreaterThan(13);
   expect(measured.probe.loudnessRangeLu).toBeLessThan(17);
+ } finally { await rm(dir, { recursive: true, force: true }); }
+}, 120000);
+
+it("measures the last 1.5 s of a program that steps down at its tail, as EBU Tech 3342 section 5 asks (silence is added to the range measurement alone)", async () => {
+ const dir = await mkdtemp(join(tmpdir(), "loudness-tail-"));
+ try {
+  const source = join(dir, "tail.m4a");
+  // 3.5 s at -6 dB, then 1.5 s ten decibels lower: every full unpadded window still holds the loud passage, so the unpadded range is about 2 LU
+  // and a cap of 3 LU passes it. The windows the 1.5 s of added silence completes reach the quiet tail, and the range is about 7 LU.
+  const made = spawnSync("ffmpeg", ["-v", "error", "-y", "-filter_complex", "sine=duration=3.5:frequency=440:sample_rate=48000,volume=-6dB[a];sine=duration=1.5:frequency=440:sample_rate=48000,volume=-16dB[b];[a][b]concat=n=2:v=0:a=1", "-c:a", "aac", "-ac", "2", source]);
+  if (made.status !== 0) throw new Error(made.stderr.toString());
+  const digest = `sha256:${createHash("sha256").update(await readFile(source)).digest("hex")}`;
+  const request = (maxLoudnessRangeLu: number): MasterRequest => ({ sourceDigest: digest, master: { kind: "sound", container: "m4a", codec: "aac", width: null, height: null, fps: null, sampleRate: 48000, channels: 2, programFrames: 150, loudness: { targetLufs: -20, toleranceLu: 30, maxLoudnessRangeLu, maxTruePeakDbfs: 0 } } });
+  await expect(runMaster(source, request(3))).rejects.toMatchObject({ code: "loudness_range" });
+  const measured = await runMaster(source, request(20));
+  expect(measured.probe.loudnessRangeLu).toBeGreaterThan(5);
+  expect(measured.probe.loudnessRangeLu).toBeLessThan(10);
+  // Integrated loudness and the sample count still read the actual samples: the padding adds no sound to either.
+  expect(measured.probe.sampleCount).toBeGreaterThan(5 * 48000 - 4800);
+  expect(measured.probe.sampleCount).toBeLessThan(5 * 48000 + 4800);
  } finally { await rm(dir, { recursive: true, force: true }); }
 }, 120000);

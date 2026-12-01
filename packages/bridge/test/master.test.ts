@@ -14,7 +14,7 @@ import { loadStudioToolRegistry, validateStudioCommandSafety } from "../../pipel
 
 it("pins each master command and rejects modified declarations", () => {
  const registry = loadStudioToolRegistry();
- for (const id of ["ffmpeg/master-picture", "ffmpeg/master-picture-video-copy", "ffmpeg/master-picture-copy", "ffmpeg/master-sound-aac", "ffmpeg/master-sound-mp3", "ffmpeg/master-sound-wav", "ffmpeg/loudness", "ffprobe/master-facts"]) {
+ for (const id of ["ffmpeg/master-picture", "ffmpeg/master-picture-video-copy", "ffmpeg/master-picture-copy", "ffmpeg/master-sound-aac", "ffmpeg/master-sound-mp3", "ffmpeg/master-sound-wav", "ffmpeg/loudness", "ffmpeg/loudness-range", "ffprobe/master-facts"]) {
   const command = registry.commandsById[id]!;
   expect(command).toBeDefined();
   expect(() => validateStudioCommandSafety(command)).not.toThrow();
@@ -34,7 +34,7 @@ it("registers the commands used by the master worker", async () => {
  const fixed = [...source.matchAll(/run\("(ffmpeg|ffprobe)",\s*"([^"]+)"/g)].map(match => `${match[1]}/${match[2]}`);
  const encoders = [...source.matchAll(/"(master-(?:picture(?:-video-copy|-copy)?|sound-(?:aac|mp3|wav)))"/g)].map(match => `ffmpeg/${match[1]}`);
  const calls = [...new Set([...fixed, ...encoders])];
- expect(calls.length).toBe(9);
+ expect(calls.length).toBe(10);
  expect(calls.filter(id => !declared.has(id))).toEqual([]);
  declared.delete("ffmpeg/master-picture");
  expect(calls.filter(id => !declared.has(id))).toEqual(["ffmpeg/master-picture"]);
@@ -49,14 +49,14 @@ it("refuses a probe with no container", async () => {
   const calls: string[] = [];
   await expect(runMaster(source, req, async (_registry, tool, id) => {
    calls.push(`${tool}/${id}`);
-   if (id !== "master-facts" && id !== "loudness") throw new Error(`unexpected command ${id}`);
+   if (id !== "master-facts" && id !== "loudness" && id !== "loudness-range") throw new Error(`unexpected command ${id}`);
    return {
     tool: { id: tool, version: "test" }, argv: [id], exitCode: 0, outputs: {},
     stdout: Buffer.from(JSON.stringify({ streams: [{ codec_type: "audio", codec_name: "aac", sample_rate: "48000", channels: 2 }], format: { format_name: "" } })),
     stderr: Buffer.from("[Parsed_ebur128_0 @ 0x1] t: 3.0  TARGET:-23 LUFS    M: -20.0 S: -20.0     I: -20.0 LUFS       LRA:   0.0 LU  FTPK: -2.0 dBFS  TPK: -2.0 dBFS\nSummary:\n I: -20 LUFS\n LRA: 1 LU\n Peak: -2 dBFS")
    };
   })).rejects.toMatchObject({ code: "source_unreadable", detail: "Program container is unavailable" });
-  expect(calls).toEqual(["ffprobe/master-facts", "ffmpeg/loudness"]);
+  expect(calls).toEqual(["ffprobe/master-facts", "ffmpeg/loudness", "ffmpeg/loudness-range"]);
  } finally { await rm(dir, { recursive: true, force: true }); }
 });
 
