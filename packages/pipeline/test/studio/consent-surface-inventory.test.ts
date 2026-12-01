@@ -412,7 +412,7 @@ function reviewed(keys: readonly string[], why: string, guards?: readonly Guard[
 
 // Exact route keys, not path-prefix exemptions. A new endpoint in an existing module still needs review.
 reviewed(["route GET /health"], "Health reports process status and never reads production artifacts.");
-reviewed(["route POST /auth/code", "route POST /auth/verify", "route GET /auth/session", "route POST /auth/sign-out"], "Authentication returns session state or challenges, not recording material.");
+reviewed(["route POST /auth/code", "route POST /auth/verify", "route GET /auth/session", "route POST /auth/sign-out", "route POST /auth/passkey/options", "route POST /auth/passkey/verify"], "Authentication returns session state or challenges, not recording material.");
 reviewed(["route POST /account/passkeys/options", "route POST /account/passkeys/verify"], "Passkey enrollment returns its challenge or credential result, not production artifacts.");
 reviewed(["route GET /account/keys", "route POST /account/keys/save/options", "route POST /account/keys/save", "route POST /account/keys/test", "route POST /account/keys/remove/options", "route POST /account/keys/remove"], "Provider credential management returns key metadata and authentication results, not recordings.");
 reviewed(["route GET /api/studio/account/limits", "route POST /account/limits/options", "route POST /account/limits"], "Account budget views and limit changes contain spending and authorization data, not media.");

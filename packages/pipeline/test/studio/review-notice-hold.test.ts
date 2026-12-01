@@ -343,27 +343,32 @@ describe("every opening of a production's review carries its notice (naming conv
   }
   const users = (pattern: RegExp) => sources().filter((file) => pattern.test(readFileSync(join(ROOT, file), "utf8")));
   const RAW = /\bopenStudioReviewVersion\b/;
-  const DELEGATES = /\bopenStudio(StillRound|TakeRound|CutReview|IntentReview|Escalation)\b/;
+  const DELEGATES = /\bopenStudio(StillRound|TakeRound|CutReview|PackageReview|IntentReview|Escalation)\b/;
   const STUDIO = "packages/pipeline/src/hosted/studio/";
 
-  test("the raw version opener is named only by the review module that defines it, the five controller delegates, and the lane that drives review records directly (by name)", () => {
+  test("the raw version opener is named only by the review module that defines it, the six controller delegates, and the lane that drives review records directly (by name)", () => {
     expect(users(RAW)).toEqual([
       "apps/studio/proof/lanes/l-f.ts", // lane exception: it writes review records with no mail to send
-      `${STUDIO}controller.ts`, // the five delegates
+      "apps/studio/proof/lanes/l-ij-passages.ts", // lane exception: it opens one review version on a seeded production with no mail to send
+      `${STUDIO}controller.ts`, // the six delegates
       `${STUDIO}review.ts`, // the definition
     ]);
     const controller = read("controller.ts");
-    expect(controller.match(/\bopenStudioReviewVersion\(/g)).toHaveLength(5);
-    for (const delegate of ["openStudioStillRound", "openStudioTakeRound", "openStudioCutReview", "openStudioIntentReview", "openStudioEscalation"]) {
+    expect(controller.match(/\bopenStudioReviewVersion\(/g)).toHaveLength(6);
+    for (const delegate of ["openStudioStillRound", "openStudioTakeRound", "openStudioCutReview", "openStudioPackageReview", "openStudioIntentReview", "openStudioEscalation"]) {
       expect(controller).toMatch(new RegExp(`export async function ${delegate}\\(`));
     }
   });
 
   test("the delegates are named only by the adapters, the controller itself, and the lanes and proof shots that drive them directly (by name)", () => {
     expect(users(DELEGATES)).toEqual([
+      "apps/studio/proof/fixtures/delivery-production.ts", // fixture exception: opens a cut review on a seeded world
       "apps/studio/proof/lanes/l-prod.ts", // lane exception
+      "apps/studio/proof/member-spend-authority.ts", // proof exception: opens the board review of a seeded production
       "apps/studio/proof/paid-shots.ts", // fixture exception
+      "apps/studio/proof/study-animatic.ts", // study exception: opens the board review of a seeded production
       `${STUDIO}controller.ts`,
+      `${STUDIO}delivery/release.ts`, // the round adapter: the release description (opened with notify off, Release preparation sends nothing)
       `${STUDIO}greenlight.ts`, // the greenlight adapter
       `${STUDIO}production-rounds.ts`, // the round adapter: still, take and escalation descriptions
       `${STUDIO}screening.ts`, // the round adapter: the screening description
