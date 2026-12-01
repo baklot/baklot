@@ -155,12 +155,20 @@ const DECOY_PUBLIC_KEY: Uint8Array<ArrayBuffer> = (() => {
   return new Uint8Array(Buffer.concat([Buffer.from([0xa5, 0x01, 0x02, 0x03, 0x26, 0x20, 0x01, 0x21, 0x58, 0x20]), x, Buffer.from([0x22, 0x58, 0x20]), y]));
 })();
 
+let signatureChecks = 0;
+
+/** How many assertion verifications this process has run, a real credential's and a decoy's alike. A test reads it to see that a missing credential costs one. */
+export function passkeySignatureChecks(): number {
+  return signatureChecks;
+}
+
 /** True when the assertion verifies for this credential under this challenge, origin and relying party, with user verification. */
 async function assertionHolds(
   rp: PasskeyRelyingParty,
   parsed: ParsedSignIn,
   credential: { readonly id: string; readonly publicKey: Uint8Array<ArrayBuffer>; readonly counter: number },
 ): Promise<number | null> {
+  signatureChecks += 1;
   try {
     const verified = await verifyAuthenticationResponse({
       response: parsed.response,

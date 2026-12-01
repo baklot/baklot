@@ -1,7 +1,7 @@
 import { afterEach, describe, expect, test } from "bun:test";
 import type { AuthenticationResponseJSON } from "@simplewebauthn/server";
 import { accountPath, identityPath, OPERATOR_PROOF_KIND, writeIdentity, type StudioAccountRecord, type StudioIdentityRecord } from "../server/identity.ts";
-import { passkeySignInOptions } from "../server/passkey-sign-in.ts";
+import { passkeySignatureChecks, passkeySignInOptions } from "../server/passkey-sign-in.ts";
 import { beginPasskeyEnrollment, completePasskeyEnrollment, PASSKEY_CHALLENGE_LIFETIME_MS, passkeyCredentialPath, relyingPartyOf, type StoredPasskeyCredential } from "../server/passkeys.ts";
 import { FRESH_WINDOW_MS, PERSON_IDLE_TTL_MS, sessionPath, type StudioSessionRecord } from "../server/session.ts";
 import { limiterSizes } from "../server/sign-in.ts";
@@ -390,9 +390,12 @@ describe("sign in with a passkey", () => {
     const who = await person(h);
     const stranger = new SoftwareAuthenticator();
     const before = writeCount(h);
-    // An unknown credential under the real handle, and a real credential's wrong signature: both are refused the same way.
+    const checks = passkeySignatureChecks();
+    // An unknown credential under the real handle, and a real credential's wrong signature: both are refused the same way, and each costs exactly one signature check.
     refused((await signInWith(h, { accountId: who.accountId, auth: stranger })).res);
+    expect(passkeySignatureChecks() - checks).toBe(1);
     refused((await signInWith(h, who, { origin: "https://evil.example" })).res);
+    expect(passkeySignatureChecks() - checks).toBe(2);
     expectUntouched(h, before);
   });
 });

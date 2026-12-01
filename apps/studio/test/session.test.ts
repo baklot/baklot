@@ -428,4 +428,19 @@ describe("a renewal is one live decision", () => {
     expect(h.clock.now() - opened.createdAt).toBe(100 * DAY);
     expect(stored.expiresAt).toBe(opened.createdAt + PERSON_HARD_TTL_MS);
   });
+
+  test("a person's session on a marked (proof) account is not honoured, even where the address is on the owner list", async () => {
+    const h = await harness(HTTPS_ORIGIN);
+    const token = await signIn(h);
+    const before = await loadSession(h.deps, token, h.clock.now());
+    if (before === null) throw new Error("the session is missing");
+    const account = await h.deps.db.get<StudioAccountRecord>(accountPath(before.accountId));
+    if (account === null) throw new Error("the account is missing");
+    expect(await loadSession(h.deps, token, h.clock.now())).not.toBeNull();
+    await h.deps.db.transaction(async (tx) => { tx.set(accountPath(before.accountId), { ...account, proof: { kind: OPERATOR_PROOF_KIND, email: LISTED } }); });
+    expect(await loadSession(h.deps, token, h.clock.now())).toBeNull();
+    const reply = await h.request({ method: "GET", path: "/auth/session", headers: { cookie: `${SECURE}=${token}` } });
+    expect(reply.status).toBe(401);
+    expect(sessionSetCookie(reply)).toBeUndefined();
+  });
 });
