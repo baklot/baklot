@@ -26,7 +26,7 @@ import { readStudioAgentReviewSource } from "./agent-review-source.ts";
 import type { StudioAgentReviewSourcePort } from "./agent-ports.ts";
 import type { StudioStoredMedia } from "./media-ports.ts";
 import { captureStudioAudioConsent } from "./audio/consent.ts";
-import { assertStudioConsentFence, STUDIO_RECORDING_RESULT_WITHHELD_DETAIL, STUDIO_RECORDING_WORK_HELD_DETAIL } from "./audio/consent-fence.ts";
+import { assertStudioConsentFence, STUDIO_RECORDING_RESULT_HELD_DETAIL, STUDIO_RECORDING_WORK_HELD_DETAIL } from "./audio/consent-fence.ts";
 import { studioGrantedMediaFrom } from "./media-store.ts";
 import { assembleAgentContext, effectiveSources, STUDIO_AGENT_REVIEW_NOT_READY, studioAgentGateNodes, studioAgentInputAccepted, studioAgentMediaOwner, studioAgentRequiredInputs, studioAgentStageScope, type StudioAgentConsentFence, type StudioAgentContextPart } from "./agent-context.ts";
 import { agentCandidateHeadPath, agentCandidatePath, agentWorkIndexPath, agentWorkOpenFits, agentWorkOpenPath, agentWorkPath, closeProductionAgentWork, effectiveAgentExecutor, pruneTerminalAgentWork, readAgentWork, readAgentWorkIndex, readAgentWorkOpen, readStageAgentReadHead, readStageAgentState, studioCandidateTargetDigest, type StudioStageAgentState } from "./agent-records.ts";
@@ -83,7 +83,7 @@ function workEntry(work: StudioAgentWorkRecord): StudioAgentWorkIndex["open"][nu
 function checkedWork(value: unknown): StudioAgentWorkRecord { return studioAgentWorkRecordSchema.parse(value); }
 function recordingConsentHeld(work: StudioAgentWorkRecord): boolean {
   return work.state === "held" && work.hold?.reason === "binding_unavailable"
-    && (work.hold.detail === STUDIO_RECORDING_WORK_HELD_DETAIL || work.hold.detail === STUDIO_RECORDING_RESULT_WITHHELD_DETAIL);
+    && (work.hold.detail === STUDIO_RECORDING_WORK_HELD_DETAIL || work.hold.detail === STUDIO_RECORDING_RESULT_HELD_DETAIL);
 }
 function assertRunner(index: StudioAgentWorkIndex, lease: AgentRunnerLease | undefined, now: number, skew: number): void {
   if (!lease || !index.runner || index.runner.executionNonce !== lease.executionNonce || index.runner.expiresAtMs !== lease.expiresAtMs || (index.runner.workEpoch ?? null) !== (lease.workEpoch ?? null) || lease.expiresAtMs <= now + skew) throw new StateConflict("stale or expired runner lease");

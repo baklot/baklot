@@ -572,7 +572,7 @@ async function runAudio(stack: LaneStack): Promise<readonly string[]> {
         requireThat(library.status === 200 && library.body.items, `library read refused: ${library.status}`);
         return library.body.items;
       };
-      // The Recording page is held after a withdrawal and offers no file input; the same upload route takes a replacement over HTTP.
+      // Use the Recording page's upload route for the replacement takes.
       const putOver = (recordingId: string, file: { readonly bytes: Uint8Array; readonly hex: string }) => page.evaluate(async ({ target, data }) => {
         const session = await (await fetch("/auth/session")).json() as { csrfToken: string };
         const bytes = Uint8Array.from(atob(data), (c) => c.charCodeAt(0));
@@ -581,6 +581,7 @@ async function runAudio(stack: LaneStack): Promise<readonly string[]> {
       }, { target: `${root}/recordings/${recordingId}/files/sha256/${file.hex}`, data: Buffer.from(file.bytes).toString("base64") });
       let currentGrant = grantId;
       let generation = 1;
+      let heldRevisionNoteId: string | null = null;
       const withdrawCurrent = async (): Promise<void> => {
         const withdraw = `/api/studio/projects/${encodeURIComponent(place.projectId)}/shared/rights/${encodeURIComponent(currentGrant)}/withdraw`;
         const preparedWithdrawal = await post(page, `${withdraw}/options`, {});
@@ -740,6 +741,22 @@ async function runAudio(stack: LaneStack): Promise<readonly string[]> {
           return "done";
         };
         await clickCall("continuity", false);
+        if (heldRevisionNoteId !== null) {
+          const noteId = heldRevisionNoteId;
+          const recovered = await waitStage(page, root, "sound-edit", (view) =>
+            view.status.stamp !== "held" && view.notes.some((item) => item.id === noteId && item.mayWithdraw));
+          requireThat(recovered.notes.some((item) => item.id === noteId && item.state === "sent"),
+            "the superseded revise did not preserve the owner's sent note");
+          await page.goto(`${stack.local.origin}/studio/${encodeURIComponent(productionId)}/sound-edit`, { waitUntil: "load" });
+          await page.waitForSelector('main[data-screen="sound-edit"][data-ready="true"]');
+          const response = page.waitForResponse((item) => new URL(item.url()).pathname === `${root}/stages/sound-edit/notes/${noteId}/withdraw` && item.request().method() === "POST");
+          await page.locator(`[data-action="note-withdraw"][data-note-id="${noteId}"]`).click();
+          const withdrawn = await response;
+          requireThat(withdrawn.status() === 200, `the owner could not withdraw the old Sound edit note: ${withdrawn.status()}`);
+          await waitStage(page, root, "sound-edit", (view) => view.notes.some((item) => item.id === noteId && item.state === "withdrawn"));
+          heldRevisionNoteId = null;
+          lines.push("the owner withdrew the unanswered note from the superseded Sound edit before accepting the replacement");
+        }
         await clickCall("sound-edit", false);
         await withArtifactScope({ untilMs: Date.now() + 120_000 }, () => advanceEditorial(rt, address));
         note("Continuity and Sound edit accepted on the sound-only cut");
@@ -748,6 +765,7 @@ async function runAudio(stack: LaneStack): Promise<readonly string[]> {
           const sound = await stageJson<StudioStageView>(page, `${root}/stages/sound-edit`);
           const pinned = await post(page, `${root}/stages/sound-edit/notes`, { viewDigest: sound.viewDigest, body: "Lower the voice in the sound edit." });
           requireThat(pinned.status === 200 && typeof (pinned.body as { noteId?: unknown }).noteId === "string", `Sound edit note refused: ${JSON.stringify(pinned)}`);
+          heldRevisionNoteId = (pinned.body as { noteId: string }).noteId;
           const noted = await stageJson<StudioStageView>(page, `${root}/stages/sound-edit`);
           const starts = "startsDigest" in noted.call && noted.call.startsDigest !== undefined ? { startsDigest: noted.call.startsDigest } : {};
           const sent = await post(page, `${root}/stages/sound-edit/calls`, { viewDigest: noted.viewDigest, ...starts, call: "send_back" });

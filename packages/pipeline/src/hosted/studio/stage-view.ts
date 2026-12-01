@@ -2312,7 +2312,7 @@ async function viewOnce(rt: StudioRuntime, address: StudioAddress, person: Studi
       const recordingHold = projection.scope.medium === "audio" && pending.state === "held" && pending.hold?.reason === "binding_unavailable"
         ? await import("./audio/consent-fence.ts") : null;
       const consentHeld = recordingHold !== null && (pending.hold?.detail === recordingHold.STUDIO_RECORDING_WORK_HELD_DETAIL
-        || pending.hold?.detail === recordingHold.STUDIO_RECORDING_RESULT_WITHHELD_DETAIL);
+        || pending.hold?.detail === recordingHold.STUDIO_RECORDING_RESULT_HELD_DETAIL);
       const makePrice = priceHeld && pending.kind === "make" && startsDetail?.quoteWorkId === pending.workId ? startsDetail : null;
       const confirmedPrice = typeof makePrice?.ceilings.accept === "number";
       const line = consentHeld ? recordingHold!.STUDIO_RECORDING_HELD_LINE

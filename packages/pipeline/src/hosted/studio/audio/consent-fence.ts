@@ -34,6 +34,7 @@ export function studioRecordingHeldVersionLine(version: number): string {
 }
 export const STUDIO_RECORDING_WORK_HELD_DETAIL = "A recording this work uses no longer has consent. Nothing was sent.";
 export const STUDIO_RECORDING_RESULT_WITHHELD_DETAIL = "The assistant already answered. Its result is withheld because a recording it uses no longer has consent. The request was sent, and it may have cost money.";
+export const STUDIO_RECORDING_RESULT_HELD_DETAIL = STUDIO_RECORDING_RESULT_WITHHELD_DETAIL;
 
 export type StudioConsentFence =
   | { readonly medium: "picture" }
