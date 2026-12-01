@@ -26,6 +26,7 @@ import { studioInstrumentCost } from "../control-standing.ts";
 import { STUDIO_INSTRUMENTS } from "../instruments/index.ts";
 import { studioProduceLockCurrent } from "../lock.ts";
 import { runStudioGate } from "../loop.ts";
+import { studioLoopOptionsOf } from "../hold-writer-cutover.ts";
 import { STUDIO_GATE_RELEASE } from "../release-data.ts";
 import { requestStudioReviewMedia, studioReviewMediaFor } from "../review-media.ts";
 import { StudioReviewWorkFullError } from "../review-media-index.ts";
@@ -353,7 +354,7 @@ export async function runStudioPackageWork(rt: StudioRuntime, address: StudioAdd
       const claim = await repository.claim(address.productionId, action.id, production.revision, "studio-delivery", randomUUID(), rt.leaseMs, lease.epoch);
       if (claim) {
         try {
-          const done = await runStudioGate(fenced, address, claim, production.revision, { isProven: rt.isProven, catalog: rt.catalog, measure: rt.measure, editJudge: rt.editJudge, release: options.release, clock: rt.clock, leaseMs: rt.leaseMs, maxClockSkewMs: rt.maxClockSkewMs, expectedEpoch: lease.epoch });
+          const done = await runStudioGate(fenced, address, claim, production.revision, { isProven: rt.isProven, catalog: rt.catalog, measure: rt.measure, editJudge: rt.editJudge, release: options.release, clock: rt.clock, leaseMs: rt.leaseMs, maxClockSkewMs: rt.maxClockSkewMs, expectedEpoch: lease.epoch, ...studioLoopOptionsOf(rt, address) });
           const result = done.evidence.result;
           gate = { actionId: done.action.id, result: result === "pass" ? "pass" : result === "fail" ? "fail" : "held" };
         } catch (error) {

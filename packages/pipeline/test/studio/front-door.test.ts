@@ -137,6 +137,13 @@ describe("the facade's import closure", () => {
     }
   });
 
+  // hold-writer-cutover.ts (studioLoopOptionsOf) reads the finished render's evidence through a lazy import: a static one would put the editorial gate runner's closure on the front door.
+  test("keeps the editorial evidence reader out of the static closure", () => {
+    const names = [...closure].map((file) => file.replace(/^.*\/packages\//, "packages/"));
+    expect(names).toContain("packages/pipeline/src/hosted/studio/hold-writer-cutover.ts");
+    expect(names).not.toContain("packages/pipeline/src/hosted/studio/editorial/evidence.ts");
+  });
+
   test("reaches the views and the starter it is built from", () => {
     const names = [...closure].map((file) => file.split("/").pop());
     expect(names).toContain("views.ts");
