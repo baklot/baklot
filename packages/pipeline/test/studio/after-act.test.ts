@@ -66,7 +66,7 @@ describe("afterStudioAct", () => {
     for (const entry of before) steps.push({ name: entry.name, run: async () => { seen.push(entry.name); } });
     try {
       expect(await afterStudioAct(runtime, address, { kind: "retry", stageId: "takes", retryId: "retry_ordinary" }, null)).toBe("delivered");
-      expect(seen).toEqual(["intent", "study", "production", "editorial"]);
+      expect(seen).toEqual(["intent", "study", "production", "editorial", "delivery"]);
     } finally {
       steps.splice(0, steps.length, ...before);
     }

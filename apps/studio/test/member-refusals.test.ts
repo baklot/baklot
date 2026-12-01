@@ -156,6 +156,14 @@ async function viewOf(world: World, session: Session, stageId: string): Promise<
 const prepare = (world: World, session: Session, stageId: string, json: unknown) => send(world.stack, "POST", stagePath(stageId, "/calls/prepare"), { ...session, json });
 const record = (world: World, session: Session, stageId: string, challengeId: string, response: unknown) => send(world.stack, "POST", stagePath(stageId, "/calls/record"), { ...session, json: { challengeId, response } });
 
+/** Spend authority: what a member's accept starts is paid only at a price the owner confirmed for that call, so the owner confirms it first. */
+async function ownerConfirmsPrice(world: World, stageId: string): Promise<void> {
+  const view = await viewOf(world, world.owner, stageId) as StudioStageView & { call: { startsDigest?: string } };
+  if (view.call.startsDigest === undefined) throw new Error(`${stageId} shows the owner no priced accept to confirm`);
+  const confirmed = await send(world.stack, "POST", stagePath(stageId, "/price"), { ...world.owner, json: { viewDigest: view.viewDigest, startsDigest: view.call.startsDigest, call: "accept" } });
+  expect(confirmed.status).toBe(200);
+}
+
 function errorOf(reply: LoopbackResponse): string {
   const body: unknown = JSON.parse(reply.body);
   if (typeof body !== "object" || body === null || !("error" in body) || typeof body.error !== "string") throw new Error(`no refusal in ${reply.body}`);
@@ -294,6 +302,7 @@ test("control: the owner's choose still prepares and records", async () => {
 
 test("control: a member's round accept still prepares and records", async () => {
   const world = await stillRoundWorld();
+  await ownerConfirmsPrice(world, "sources");
   const view = await viewOf(world, world.member, "sources");
   expect(view.call).toMatchObject({ kind: "decide" });
   const prepared = await prepare(world, world.member, "sources", { viewDigest: view.viewDigest, call: "accept" });
@@ -306,6 +315,7 @@ test("control: a member's round accept still prepares and records", async () => 
 
 test("control: a member's take-round accept prepares and records through the Shot review handler as a take challenge", async () => {
   const world = await takeRoundWorld();
+  // The take round's accept starts no priced work (the owner's page shows no price to confirm), so there is nothing for the owner to confirm first.
   const view = await viewOf(world, world.member, "shot-review");
   const prepared = await prepare(world, world.member, "shot-review", { viewDigest: view.viewDigest, call: "accept" });
   expect(prepared.status).toBe(200);

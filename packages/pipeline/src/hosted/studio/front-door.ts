@@ -128,7 +128,8 @@ export async function studioStageCall(rt: StudioRuntime, address: StudioAddress,
   if (input.call === "accept" || input.stageId !== "bridges") assertStageCallReady(view);
   const ports = rt.agentReviewSource === undefined ? undefined : { reviewSource: rt.agentReviewSource };
   const ceiling = input.call === "accept" ? view.startsCeilings?.accept : view.startsCeilings?.sendBack;
-  const preview = editorial && typeof ceiling === "number" ? await studioEditorialCandidateStartsDetailed(rt, address, input.stageId) : null;
+  // Transitions prices a send back only while a note is open: the preview is read with the same state the page showed (startsOf in stage-view.ts).
+  const preview = editorial && typeof ceiling === "number" ? await studioEditorialCandidateStartsDetailed(rt, address, input.stageId, input.stageId !== "bridges" || view.startsPaidWork?.sendBack !== false) : null;
   const which = input.call === "accept" ? "accept" : "sendBack";
   if (preview !== null && preview.ceilings[which] !== ceiling) throw new StudioStageCallRefused("price_changed", "the price this call showed has changed");
   const candidate = {

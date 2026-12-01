@@ -15,7 +15,7 @@ async function checkReservation(stageId: "cut" | "pages", needsPrice: boolean): 
   const work = { ...workFixture, stageId, kind: "read" };
   await db.transaction(async (tx) => { tx.set(agentWorkPath(address, work.workId), work); });
   const reserve = (withBudget: boolean) => db.transaction(async (tx) => {
-    const commit = await prepareStudioCallBudgetCharge(tx, address, { studioWorkId: work.workId, ...(withBudget ? { spendBudgetId: budgetId } : {}) }, 60_000);
+    const commit = await prepareStudioCallBudgetCharge(tx, address, { studioWorkId: work.workId, ...(withBudget ? { spendBudgetId: budgetId } : {}) }, 60_000, "agent-authoring");
     commit();
   });
   if (needsPrice) await expect(reserve(false)).rejects.toBeInstanceOf(StudioEditorialBudgetUnconfirmed);
