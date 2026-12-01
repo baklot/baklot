@@ -38,7 +38,10 @@ const STUDIO: Json = { hostedAdmission: STUDIO_ADMISSION, stateFormat: STUDIO_ST
 const TRANSPORT: OperationTransport = { endpointId: "fal.queue", url: "https://example.invalid/", method: "POST", bodyDigest: "body" };
 const address = (productionId: string, accountId = "account"): StudioAddress => ({ accountId, productionId });
 
-interface TestRuntimeOverrides extends Omit<Partial<StudioWorkRuntime>, "afterWork"> {
+/** A refresh stub that returns nothing leaves nothing owed (the harness answers `{ leftOwed: 0 }` for it); the real port always returns the count. */
+type StubRefreshChecks = (...args: Parameters<NonNullable<StudioWorkRuntime["refreshChecks"]>>) => Promise<{ readonly leftOwed: number } | void>;
+interface TestRuntimeOverrides extends Omit<Partial<StudioWorkRuntime>, "afterWork" | "refreshChecks"> {
+ refreshChecks?: StubRefreshChecks;
  afterWork?(address: StudioAddress, actionId: string, epoch: string | null, scope?: StudioReplayScope): Promise<"delivered" | "stopped" | "held" | void>;
 }
 interface Harness {
@@ -60,7 +63,7 @@ function harness(): Harness {
   db, logs, calls, clock,
   setNow(value) { now = value; },
   runtime(overrides = {}) {
-   const { afterWork, ...otherOverrides } = overrides;
+   const { afterWork, refreshChecks, ...otherOverrides } = overrides;
    return {
     db, clock, maxClockSkewMs: 0, workerId: "sweeper", leaseMs: 300_000, releaseKey: RELEASE,
     async stepMedia(a, id) { calls.push(`media:${a.productionId}:${id}`); return "nothing"; },
@@ -76,6 +79,7 @@ function harness(): Harness {
     async productions() { return []; },
     async refreshFence() { return true; },
     log(line) { logs.push(line); },
+    ...(refreshChecks === undefined ? {} : { refreshChecks: async (...args: Parameters<StubRefreshChecks>) => (await refreshChecks(...args)) ?? { leftOwed: 0 } }),
     ...otherOverrides,
    };
   },
@@ -934,7 +938,7 @@ describe("release refresh", () => {
    async productions(account) { return account === "a" ? ["p1", "p2"] : ["p3"]; },
   });
   expect(await refreshStudioReleases(base, { untilMs: INITIAL + 20_000 })).toEqual({ state: "unavailable", refreshed: 0, failed: 0 });
-  const bound = { ...base, async refreshChecks(db: StateDatabase, a: StudioAddress) { await db.get("refresh/fixture"); seen.push(`${a.accountId}/${a.productionId}`); } };
+  const bound = { ...base, async refreshChecks(db: StateDatabase, a: StudioAddress) { await db.get("refresh/fixture"); seen.push(`${a.accountId}/${a.productionId}`); return { leftOwed: 0 }; } };
   const { accountsPage: removedPage, ...unpaged } = bound;
   expect(removedPage).toBeDefined();
   expect(await refreshStudioReleases(unpaged, { untilMs: INITIAL + 20_000 })).toEqual({ state: "unavailable", refreshed: 0, failed: 0 });
@@ -949,7 +953,7 @@ describe("release refresh", () => {
  });
 
  const MARKER = (a: StudioAddress, release = RELEASE) => `${hostedProductionPath(a.accountId, a.productionId)}/releaseRefresh/${release.slice(7)}`;
- const single = (h: Harness, refreshChecks: NonNullable<StudioWorkRuntime["refreshChecks"]>) => h.runtime({ refreshChecks, async accountsPage(after) { return after === null ? ["a"] : []; }, async productions() { return ["p1"]; } });
+ const single = (h: Harness, refreshChecks: StubRefreshChecks) => h.runtime({ refreshChecks, async accountsPage(after) { return after === null ? ["a"] : []; }, async productions() { return ["p1"]; } });
 
  test("the port receives the sweep's deadline and the work epoch it fenced the database to", async () => {
   const h = harness(), seen: Array<{ readonly untilMs: number; readonly expectedEpoch: string | null }> = [];
@@ -963,7 +967,7 @@ describe("release refresh", () => {
   await production(h, live);
   await new ProductionRepository(h.db, "a", { clock: h.clock, maxClockSkewMs: 0 }).create(imported.productionId, { format: "imported-v1" });
   // The real executor of the engine, so a record that is not a studio production is refused exactly as it is when deployed.
-  const refreshChecks: NonNullable<StudioWorkRuntime["refreshChecks"]> = async (db, a, options) => {
+  const refreshChecks: StubRefreshChecks = async (db, a, options) => {
    if (a.productionId === "p-live") return;
    await refreshStudioChecks(db, a, { isProven: createIsProvenFromRegistry(loadControlsRegistry()), leaseMs: 60_000, maxClockSkewMs: 0, clock: h.clock, expectedEpoch: options.expectedEpoch, untilMs: options.untilMs });
   };

@@ -110,7 +110,7 @@ export interface StudioRefreshAttempts {
 /**
  * Runs a production's owed free instrument checks once each, in dependency order. A check that passes is recorded; one that does not is deleted and listed in the attempts, and stays owed.
  * It resolves with how many checks are still owed afterwards, and throws Deferred when the pass was cut short or a live claim holds the rest, and Busy when owed checks remain that nothing live holds.
- * `expectedEpoch` is the work epoch the sweep fenced the database to. A port that returns nothing leaves nothing owed.
+ * `expectedEpoch` is the work epoch the sweep fenced the database to. A port must return the count: the marker it leads to is terminal.
  */
 export type StudioRefreshChecksPort = (
  db: StateDatabase,
@@ -122,7 +122,7 @@ export type StudioRefreshChecksPort = (
   /** The process's own database, unfenced. The only write a refresh makes through it is releasing a claim it holds, which a process that a later deploy superseded must still be able to do so its claim does not stay held until the lease lapses. */
   readonly releaseDb?: StateDatabase;
  },
-) => Promise<{ readonly leftOwed: number } | void>;
+) => Promise<{ readonly leftOwed: number }>;
 /** No new check may start before untilMs, or every owed check is held by another live claim. The sweep records "pending" and writes no marker. */
 export class StudioRefreshDeferred extends Error {
  constructor(message = "release refresh deferred") {
@@ -1152,7 +1152,7 @@ async function scanReleases(rt: StudioWorkRuntime, options: { readonly untilMs: 
       if (rt.refreshFence !== undefined && !await rt.refreshFence(rt.db)) throw new StudioRefreshSuperseded();
       const scoped = await fenceStudioWorkDatabase(rt.db, address, workFence.epoch);
       const result = await rt.refreshChecks(scoped.db, address, { untilMs: options.untilMs, expectedEpoch: workFence.epoch, releaseDb, attempts: { actionIds: attemptedIds, record: recordAttempt(rt, address, incarnation) } });
-      outcome = result !== undefined && result.leftOwed > 0 ? "owed" : "success";
+      outcome = result.leftOwed > 0 ? "owed" : "success";
      } catch (error) {
       // A superseded process stops here: the production in hand gets no marker, and nothing after it is scanned.
       if (error instanceof StudioRefreshSuperseded) throw error;
