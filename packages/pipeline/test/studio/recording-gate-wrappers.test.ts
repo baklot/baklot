@@ -4,6 +4,8 @@ import type { StateDatabase } from "../../src/hosted/production-state.ts";
 import { fenceStudioReplayDatabase, type StudioReplayScope } from "../../src/hosted/studio/after-act.ts";
 import { closeStudioRecordingsForTest, openStudioRecordingsForTest, studioRecordingsOpen } from "../../src/hosted/studio/audio/recording-gate.ts";
 import { fenceStudioWorkDatabase } from "../../src/hosted/studio/controller-core.ts";
+import type { StudioRuntime } from "../../src/hosted/studio/contract.ts";
+import { fencedCutRuntime } from "../../src/hosted/studio/stages/cut-review.ts";
 
 const address = { accountId: "recording-gate-owner", productionId: "recording-gate-production" };
 const scope: StudioReplayScope = {
@@ -42,5 +44,21 @@ describe("recording gate through continuation fences", () => {
     expect(studioRecordingsOpen(fenceStudioReplayDatabase(unknown, address, null, scope))).toBe(false);
     closeStudioRecordingsForTest(root);
     expect(studioRecordingsOpen(replay)).toBe(false);
+  });
+
+  test("cut decision fence follows its source and does not open an unregistered wrapper", async () => {
+    const root = new MemoryStateDatabase();
+    openStudioRecordingsForTest(root);
+    const work = (await fenceStudioWorkDatabase(root, address)).db;
+    const fence = { source: { artifacts: "", production: "", controller: "", reviewSequence: null, series: null }, calls: [] };
+    const cut = fencedCutRuntime({ db: work } as StudioRuntime, address, fence).db;
+    expect(studioRecordingsOpen(cut)).toBe(true);
+    const unknown: StateDatabase = {
+      get: root.get.bind(root), listActions: root.listActions.bind(root), transaction: root.transaction.bind(root),
+    };
+    const unknownCut = fencedCutRuntime({ db: unknown } as StudioRuntime, address, fence).db;
+    expect(studioRecordingsOpen(unknownCut)).toBe(false);
+    closeStudioRecordingsForTest(root);
+    expect(studioRecordingsOpen(cut)).toBe(false);
   });
 });

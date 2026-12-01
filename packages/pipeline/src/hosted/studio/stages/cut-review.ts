@@ -4,6 +4,7 @@ import type { StageCall } from "../../../../../core/src/studio/stage-call.ts";
 import type { StateDatabase } from "../../production-state.ts";
 import { readStudioArtifact } from "../artifact-store.ts";
 import { isStudioConsentHeldLine } from "../audio/consent-fence.ts";
+import { studioRecordingsThrough } from "../audio/recording-gate.ts";
 import { studioDigest, studioReviewConsumedPath } from "../contract.ts";
 import { openStudioCutReview } from "../controller.ts";
 import { nowOf } from "../controller-core.ts";
@@ -75,14 +76,14 @@ export async function assertCutLockCalls(reader: StudioReader, address: StudioAd
 function cutRound(fence: CutCallFence): StudioRoundStage {
   return { ...CUT_ROUND, binds: studioDigest(fence.calls) };
 }
-function fencedCutRuntime(rt: StudioRuntime, address: StudioAddress, fence: CutCallFence): StudioRuntime {
-  const db: StateDatabase = {
+export function fencedCutRuntime(rt: StudioRuntime, address: StudioAddress, fence: CutCallFence): StudioRuntime {
+  const db: StateDatabase = studioRecordingsThrough({
     get: rt.db.get.bind(rt.db), listActions: rt.db.listActions.bind(rt.db),
     transaction: (body) => rt.db.transaction(async (tx) => {
       await assertCutLockCalls(tx, address, fence);
       return body(tx);
     }),
-  };
+  }, rt.db);
   return { ...rt, db };
 }
 
