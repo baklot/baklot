@@ -22,6 +22,7 @@ import { acceptStudioProposal, loadStudioProposal, rejectStudioProposal, request
 import { STUDIO_GATE_RELEASE } from "./release-data.ts";
 import { assertStudioAccessCurrent, type StudioAccess } from "./access.ts";
 import { memberFencedDatabase } from "./member-fence.ts";
+import { STUDIO_MEMBER_DECISION_HANDLERS } from "./member-decision.ts";
 import { assertStudioMemberDecisionCurrent, readScopedStudioStageView, type StudioOwnerAgentGrants } from "./scope.ts";
 import { assertStudioNoteStageAccess, assertStudioReviewFence, StudioReviewRefused, writeStudioNoteWithdrawal } from "./review-pages.ts";
 import { isStudioMediaAnchor, type StudioAnchorTargets } from "./anchors.ts";
@@ -349,6 +350,7 @@ export async function studioPrepareStageDecision(rt: StudioRuntime, address: Stu
  const medium = await productionMedium(rt.db, address);
  const definition = effectiveStageDefinition(loadStudioStageRegistry(), input.stageId, { medium, form: null, story: null }).definition;
  const handler = decisionHandler(input.stageId, medium);
+ if (member !== undefined) assertMemberMayPrepare(handler.id, input.call);
  if (definition.decision?.applies === "when_open" && !(await handler.view(rt, address, input.person, options.reads)).ready) {
   throw new StudioStageCallRefused("not_a_decision", "this stage has no decision open");
  }
@@ -455,8 +457,9 @@ async function recordStageDecision(rt: StudioRuntime, address: StudioAddress, in
  const member = input.access?.viewer.kind === "member" ? input.access : undefined;
  if (member === undefined) await assertStudioPerson(rt.db, address, input.person);
  const handler = decisionHandler(input.stageId, await productionMedium(rt.db, address));
- const prepared = await handler.prepared(rt, address, input.challengeId);
  const challenge = await readStudioReviewChallenge(rt.db, address, input.challengeId);
+ if (member !== undefined) assertMemberMayRecord(handler.id, challenge);
+ const prepared = await handler.prepared(rt, address, input.challengeId);
  const binding = challenge?.candidateBinding;
  if (input.candidate === undefined ? binding !== undefined : binding?.stageId !== input.stageId ||
   binding?.candidateId !== input.candidate.candidateId || binding?.viewDigest !== input.candidate.viewDigest) {
@@ -527,6 +530,23 @@ async function recordStageDecision(rt: StudioRuntime, address: StudioAddress, in
   console.error("Studio continuation lookup failed", error instanceof Error ? error.name : typeof error);
  }
  return recorded;
+}
+
+/**
+ * A member (an invited approver or screener) decides only the calls the owner delegates by handler: a handler outside the allowlist
+ * is the owner's alone, and so is an escalation, which spends money on a model the owner chooses. Both refuse before the handler runs.
+ */
+const OWNER_DECIDES = "This decision is the owner's to make.";
+const OWNER_CHOOSES = "The owner chooses how this shot goes on.";
+
+function assertMemberMayPrepare(handlerId: StudioStageDecisionHandler["id"], call: "accept" | "send_back" | "choose"): void {
+ if (!STUDIO_MEMBER_DECISION_HANDLERS.has(handlerId)) throw new StudioStageCallRefused("not_eligible", OWNER_DECIDES);
+ if (call === "choose") throw new StudioStageCallRefused("not_eligible", OWNER_CHOOSES);
+}
+
+function assertMemberMayRecord(handlerId: StudioStageDecisionHandler["id"], challenge: Awaited<ReturnType<typeof readStudioReviewChallenge>>): void {
+ if (!STUDIO_MEMBER_DECISION_HANDLERS.has(handlerId)) throw new StudioStageCallRefused("not_eligible", OWNER_DECIDES);
+ if (challenge !== null && (challenge.challenge.stage === "escalation" || challenge.challenge.outcome !== undefined)) throw new StudioStageCallRefused("not_eligible", OWNER_CHOOSES);
 }
 
 function decisionHandler(stageId: StageId, medium: "picture" | "audio"): StudioStageDecisionHandler {
