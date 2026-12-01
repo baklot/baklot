@@ -774,6 +774,14 @@ async function runAudio(stack: LaneStack): Promise<readonly string[]> {
             const current = await readAgentExecutor(db, address.accountId);
             if (current.choice !== choice.choice) await setAgentExecutor(rt, address, { person: { kind: "person", accountId: address.accountId }, executor: choice.choice, expectedRevision: current.revision });
           }
+          const heldSound = await stageJson<StudioStageView>(page, `${root}/stages/sound-edit`);
+          requireThat(heldSound.status.line === STUDIO_RECORDING_HELD_LINE && heldSound.call.kind === "waiting",
+            `the held Sound edit does not explain the recording hold: ${JSON.stringify(heldSound.call)}`);
+          await page.goto(`${stack.local.origin}/studio/${encodeURIComponent(productionId)}/sound-edit`, { waitUntil: "load" });
+          await page.waitForSelector('main[data-screen="sound-edit"][data-ready="true"]');
+          const recovery = page.locator(".stage-call a").filter({ hasText: "Recording" });
+          requireThat(await recovery.isVisible() && await recovery.getAttribute("href") === `/studio/${encodeURIComponent(productionId)}/voice`,
+            "the held Sound edit does not offer the Recording replacement path");
           lines.push("leg 2: Sound edit note and send-back submitted over stage routes; the hosted work runner held the queued revise for binding_unavailable after withdrawal, before any fake Gemini generation");
           return "interrupted";
         }

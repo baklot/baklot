@@ -2308,6 +2308,7 @@ async function viewOnce(rt: StudioRuntime, address: StudioAddress, person: Studi
       });
       const active = pending.state === "running";
       const priceHeld = pending.state === "held" && pending.hold?.detail === EDITORIAL_PRICE_LINE;
+      // The consent fence imports the stage registry; defer it until registry initialization finishes.
       const recordingHold = projection.scope.medium === "audio" && pending.state === "held" && pending.hold?.reason === "binding_unavailable"
         ? await import("./audio/consent-fence.ts") : null;
       const consentHeld = recordingHold !== null && (pending.hold?.detail === recordingHold.STUDIO_RECORDING_WORK_HELD_DETAIL
