@@ -1,5 +1,5 @@
 import { execFile } from "node:child_process";
-import { randomBytes } from "node:crypto";
+import { randomBytes, randomUUID } from "node:crypto";
 import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -17,23 +17,29 @@ import { productionBudgetPath, type Budget } from "../../../../packages/pipeline
 import { operationClassSettingsPath } from "../../../../packages/pipeline/src/hosted/operation-class-settings.ts";
 import { readOperationLedger } from "../../../../packages/pipeline/src/hosted/operation-ledger.ts";
 import { hostedOperationPath, type ProviderOperation } from "../../../../packages/pipeline/src/hosted/operation-state.ts";
-import { hostedActionPath, type Action, type Json, type StateDatabase } from "../../../../packages/pipeline/src/hosted/production-state.ts";
+import { hostedAccountKey, hostedActionPath, hostedProductionPath, type Action, type Json, type StateDatabase } from "../../../../packages/pipeline/src/hosted/production-state.ts";
 import { loadProviderCatalog } from "../../../../packages/pipeline/src/hosted/provider-catalog.ts";
 import { writeStudioArtifact } from "../../../../packages/pipeline/src/hosted/studio/artifact-store.ts";
 import { enqueueStudioGateAction, readStudioProductionView } from "../../../../packages/pipeline/src/hosted/studio/controller.ts";
-import { shotUnit, studioDigest, type StudioGateOutcome } from "../../../../packages/pipeline/src/hosted/studio/contract.ts";
+import { shotUnit, studioDigest, type StudioGateOutcome, type StudioUnitRef } from "../../../../packages/pipeline/src/hosted/studio/contract.ts";
 import { studioArtifactInputDigest } from "../../../../packages/pipeline/src/hosted/studio/graph.ts";
 import { documentControlsSchema, runDocumentControls } from "../../../../packages/pipeline/src/hosted/studio/instruments/controls.ts";
 import { STUDIO_INSTRUMENTS, type StudioInstrumentDeps } from "../../../../packages/pipeline/src/hosted/studio/instruments/index.ts";
 import { studioJudgedReadDigest } from "../../../../packages/pipeline/src/hosted/studio/instruments/media/judged.ts";
 import type { StudioMediaSubject } from "../../../../packages/pipeline/src/hosted/studio/instruments/media/port.ts";
-import { refreshStudioChecks, runStudioGate, type StudioAdvance, type StudioAdvanceRuntime } from "../../../../packages/pipeline/src/hosted/studio/loop.ts";
+import { owedStudioFreeChecks, runStudioGate, type StudioAdvanceRuntime } from "../../../../packages/pipeline/src/hosted/studio/loop.ts";
 import type { StudioMediaRuntime } from "../../../../packages/pipeline/src/hosted/studio/media-ports.ts";
 import { STUDIO_GATE_RELEASE } from "../../../../packages/pipeline/src/hosted/studio/release-data.ts";
+import { STUDIO_PRODUCTION_INDEX_FORMAT, studioIndexPath } from "../../../../packages/pipeline/src/hosted/studio/production-index.ts";
+import { studioResumeHoldPath } from "../../../../packages/pipeline/src/hosted/studio/resume-hold.ts";
 import { claimAction, clock, ADDRESS, LEASE_MS, OPTIONS, SKEW_MS, lockIntent, reviewStills, shotGateStatuses } from "../../../../packages/pipeline/test/studio/fixtures/produce-flow.ts";
 import { fixtureCheckRun } from "../../../../packages/pipeline/test/studio/fixtures/check-run.ts";
 import { F3_ACCOUNT_ID, F3_OWNER_ID, seedF3 } from "../../../../packages/pipeline/test/studio/fixtures/produce-production.ts";
 import { STUDIO_MAX_CLOCK_SKEW_MS } from "../../server/clock.ts";
+import { parseStudioReleaseIncarnation, STUDIO_RELEASE_INCARNATION_PATH, studioDatabaseIdentity, studioReleaseIncarnationId } from "../../../../packages/pipeline/src/hosted/studio/hold-writer-cutover.ts";
+import { revokeHoldAttestation, STUDIO_DEPLOYED_DATABASE } from "../../../../scripts/studio-migrations/hold-attestation-revoke.ts";
+import { identityPath } from "../../server/identity.ts";
+import { resumedHold } from "../../../../packages/pipeline/test/studio/fixtures/hold.ts";
 import { keysOf } from "../../server/interpreter.ts";
 import { startStudioLocalStack, type StudioLocalStack } from "../../server/local-stack.ts";
 import { studioMeasurePortOf } from "../../server/measure-port.ts";
@@ -64,7 +70,25 @@ const MEASURES: Json = { medium: "photoreal", renderStyle: "natural light on a s
 const JUDGE_MODEL = { provider: "gemini", model: "gemini-3.5-flash-lite" } as const;
 const JUDGED_INSTRUMENT = "still-forbidden-text";
 const JUDGE_CAP_MICROS = 500_000;
+/** The address whose account the scheduler's sweep reaches through the account directory: F3's owner. */
+const SWEEP_OWNER = "sweep-owner@example.test";
 const TEXT_ANSWER = { classification: "none", confidence: 0.93, explanation: "No text is visible in the picture." };
+/** The deploys of this lane: each sweep stack is one deploy run, whose revoke step records its generation before the stack serves. */
+const LANE_PROJECT = "studio-l-g-proof";
+const LANE_REVISION = "0123456789abcdef0123456789abcdef01234567";
+let deployRun = 700_000;
+
+/** Every document of the lane's store as bytes: what a superseded sweep must leave exactly as it found it. */
+function documentsOf(db: MemoryStateDatabase): string {
+  return JSON.stringify([...(db as unknown as { documents: Map<string, unknown> }).documents.entries()].sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0)));
+}
+
+/** The gate actions of the production that ask for a model read, settled or not: read from every document, not from the outstanding list. */
+function judgedActionsOf(db: MemoryStateDatabase): number {
+  const prefix = `hostedAccounts/${hostedAccountKey(ADDRESS.accountId)}/actions/`;
+  return [...(db as unknown as { documents: Map<string, unknown> }).documents.entries()]
+    .filter(([path, value]) => path.startsWith(prefix) && JSON.stringify((value as Action).payload).includes('"cost":"judged"')).length;
+}
 
 function requireThat(value: unknown, message: string): asserts value {
   if (!value) throw new Error(message);
@@ -78,16 +102,29 @@ function outcomeOf(action: Action | null): StudioGateOutcome {
   return result as unknown as StudioGateOutcome;
 }
 
-/** The gate outcomes one refresh finished, by the unit each gate ran on. */
-async function outcomesOf(db: StateDatabase, advance: StudioAdvance, gate: string): Promise<ReadonlyMap<string, StudioGateOutcome>> {
+/** The outcome each unit's free instrument gate holds on its live binding under the generated release, by unit. A check recorded on a binding that moved is not on it. */
+async function liveOutcomes(db: StateDatabase, gate: string, release: StudioGateRelease = STUDIO_GATE_RELEASE): Promise<ReadonlyMap<string, StudioGateOutcome>> {
+  const view = await readStudioProductionView(db, ADDRESS, release);
   const outcomes = new Map<string, StudioGateOutcome>();
-  for (const item of advance.actions) {
-    if (item.gate !== gate || item.authority !== "instrument" || item.step !== "finished") continue;
-    const action = await db.get<Action>(hostedActionPath(ADDRESS.accountId, item.actionId));
-    const payload: unknown = action?.payload;
-    if (isRecord(payload) && typeof payload["unitId"] === "string") outcomes.set(payload["unitId"], outcomeOf(action));
+  for (const evaluated of view.evaluation?.units ?? []) {
+    const bound = evaluated.instrumentBindings[gate]?.free;
+    if (bound === undefined) continue;
+    const item = view.run?.evidence.find((entry) => entry.unitId === evaluated.unit.id && entry.gate === gate && entry.authority === "instrument"
+      && (entry.cost === "free" || entry.cost === undefined) && studioDigest(entry.binding) === studioDigest(bound));
+    if (item !== undefined) outcomes.set(evaluated.unit.id, outcomeOf(await db.get<Action>(hostedActionPath(ADDRESS.accountId, item.evidenceId))));
   }
   return outcomes;
+}
+
+/** The release a deploy that moved every instrument's pin retires: the same release with each implementation digest changed, so no check recorded under it is on a live binding. */
+function retiredPins(base: StudioGateRelease, tag: string): StudioGateRelease {
+  return { ...base, instruments: Object.fromEntries(Object.entries(base.instruments).map(([id, entry]) =>
+    [id, entry.implementationDigest === null ? entry : { ...entry, implementationDigest: studioDigest({ lane: name, tag, instrument: id }) }])) };
+}
+
+/** A release with the same bindings as `base` and a different key: a new process of the same code, which has its own release key and so its own refresh cursor. */
+function newProcessOf(base: StudioGateRelease, tag: string): StudioGateRelease {
+  return { ...base, instruments: { ...base.instruments, [`lane-${tag}`]: { implementationDigest: null, controls: {} } } };
 }
 
 /** What a gate decided, in words: the checks that did not pass with their reasons, or how many passed. */
@@ -155,6 +192,7 @@ export async function run(_stack: LaneStack): Promise<readonly string[]> {
   const vaultMaster = randomBytes(32);
   const gemini = createGeminiWireFake({ answerText: JSON.stringify(TEXT_ANSWER) });
   let local: StudioLocalStack | undefined;
+  const sweepStacks: StudioLocalStack[] = [];
   try {
     // ---- the production: F3, intent locked, in its own store -----------------------------------------------------------------
     const seeded = await seedF3(db, { clock, generatedTakeFrames: TAKE_FRAMES, generatedMeasures: MEASURES });
@@ -170,6 +208,12 @@ export async function run(_stack: LaneStack): Promise<readonly string[]> {
     requireThat(media?.measure !== undefined, "the local stack has no production measure port");
     const measure = media.measure;
     const runtime: StudioAdvanceRuntime = { isProven: createIsProvenFromRegistry(loadControlsRegistry()), clock, leaseMs: LEASE_MS, maxClockSkewMs: SKEW_MS, release: STUDIO_GATE_RELEASE, measure };
+    /** One ordinary act on a free instrument gate: the check is enqueued and run once under the generated release, as an owner's advance does. Nothing but a person's or an agent's act runs a check the refresh left owed. */
+    const ordinaryAct = async (unit: StudioUnitRef, gate: "still" | "technical"): Promise<StudioGateOutcome> => {
+      const queued = await enqueueStudioGateAction(db, ADDRESS, { unit, gate, authority: "instrument", cost: "free" }, { ...OPTIONS, release: STUDIO_GATE_RELEASE });
+      const held = await claimAction(db, queued.action.id, queued.production.revision);
+      return outcomeOf((await runStudioGate(db, ADDRESS, held, queued.production.revision, { ...runtime, measure })).action);
+    };
 
     const store = async (unitId: string, operation: string, bytes: Uint8Array, mediaType: string): Promise<string> => {
       const owned = media.store.artifactStore({ ...ADDRESS, unitId, operation });
@@ -188,6 +232,24 @@ export async function run(_stack: LaneStack): Promise<readonly string[]> {
         generator: { provider: "fal", model: "fal-ai/flux/dev", parametersDigest: studioDigest({ lane: name, parameters: artifactId }), promptDigest: studioDigest({ lane: name, prompt: artifactId }), catalogRevision: loadProviderCatalog().revision },
       }, { clock });
     };
+
+    // The scheduler's sweep reaches this production through the account directory and the account's production index, as it reaches one on the deployed store.
+    await db.transaction(async (tx) => {
+      const index = await tx.get<unknown>(studioIndexPath(ADDRESS.accountId));
+      tx.create(identityPath(SWEEP_OWNER), { format: "studio-identity-v1", accountId: ADDRESS.accountId, email: SWEEP_OWNER, createdAt: clock() });
+      if (index === null) tx.create(studioIndexPath(ADDRESS.accountId), { format: STUDIO_PRODUCTION_INDEX_FORMAT, productions: [{ productionId: ADDRESS.productionId, createdAt: new Date(clock()).toISOString() }] });
+    });
+    // Each sweep stack is one process of the studio over this store and this media bucket, with its own release: it serves the same mounted route the deployed app serves.
+    const sweepClock = { now: clock() };
+    const sweepStack = async (release: StudioGateRelease): Promise<StudioLocalStack> => {
+      // The deploy's own revoke step records this run before the stack serves: every earlier stack is superseded from here on, as an earlier revision is on a real rollout.
+      const runId = String(++deployRun);
+      await revokeHoldAttestation({ db, database: studioDatabaseIdentity(LANE_PROJECT, STUDIO_DEPLOYED_DATABASE), project: LANE_PROJECT, deploy: { runId, attempt: "1" }, releaseKey: studioDigest(release), print: () => undefined, clock });
+      const stack = await startStudioLocalStack({ db, vaultMaster, accounts: [SWEEP_OWNER], release, media, sourceRevision: LANE_REVISION, rolloutId: `c${LANE_REVISION.slice(0, 12)}-${runId}-1` });
+      Object.assign(stack.deps.clock, { now: () => sweepClock.now });
+      sweepStacks.push(stack);
+      return stack;
+    };
     lines.push(`production: F3 locked in its own store; media runtime is the studio's (real inspection worker behind the production measure port); released instruments run under the generated release, which arms no check`);
 
     // ---- the still round ----------------------------------------------------------------------------------------------------
@@ -200,17 +262,41 @@ export async function run(_stack: LaneStack): Promise<readonly string[]> {
       SH04: syntheticPng(640, 360, "gradient"),
     };
     for (const [shot, bytes] of Object.entries(stills)) await write(`shot-still/${shot}/1`, "shot-still", await store(`shot/${shot}`, "still", bytes, "image/png"));
-    const stillAdvance = await refreshStudioChecks(db, ADDRESS, runtime);
-    const still = await outcomesOf(db, stillAdvance, "still");
-    for (const shot of ["SH02", "SH03", "SH04"]) requireThat(still.has(`shot/${shot}`), `the still gate of ${shot} reached no decision`);
+    // A deploy had moved the instruments' pins since these stills were checked: the first sweep runs under the retired pins and records the checks there.
+    const retiredStack = await sweepStack(retiredPins(STUDIO_GATE_RELEASE, "stills"));
+    const operationsAtStills = (await readOperationLedger(db, ADDRESS.accountId, ADDRESS.productionId)).length;
+    const recorded = await retiredStack.sweep();
+    requireThat(recorded.refresh.refreshed >= 1, `the sweep under the retired pins refreshed nothing: ${JSON.stringify(recorded.refresh)}`);
+    requireThat((await liveOutcomes(db, "still")).size === 0, "a check recorded under a retired pin counted on a live binding");
+    // The new process has a new release key. Its sweep finds no evidence on the live bindings and re-runs the free checks, with no person acting.
+    const stillStack = await sweepStack(newProcessOf(STUDIO_GATE_RELEASE, "stills"));
+    const stillSweep = await stillStack.sweep();
+    // A production with a check left owed is not counted refreshed (its marker says owed): what the sweep did is read from the evidence below.
+    requireThat(stillSweep.refresh.state === "complete" && stillSweep.refresh.failed === 0, `the sweep did not finish the stale checks: ${JSON.stringify(stillSweep.refresh)}`);
+    const still = await liveOutcomes(db, "still");
+    const evidenceBefore = (await readStudioProductionView(db, ADDRESS, STUDIO_GATE_RELEASE)).run?.evidence.length;
+    const secondSweep = await stillStack.sweep();
+    requireThat(secondSweep.refresh.refreshed === 0 && (await readStudioProductionView(db, ADDRESS, STUDIO_GATE_RELEASE)).run?.evidence.length === evidenceBefore, "a second sweep of the same release did work");
+    requireThat((await readOperationLedger(db, ADDRESS.accountId, ADDRESS.productionId)).length === operationsAtStills, "the refresh started a metered operation");
+    lines.push(`release refresh: the stills' free checks were first recorded under retired pins (sweep refreshed ${recorded.refresh.refreshed}) and counted on no live binding; the new release's sweep through the mounted /__work/sweep route re-ran the ones that pass and left the failing still owed (failed ${stillSweep.refresh.failed}) with no person acting; a second sweep refreshed ${secondSweep.refresh.refreshed} and wrote no evidence; no metered operation started`);
+    // The next deploy has started: the retired release's process is superseded, and its sweep refreshes nothing and writes nothing.
+    const beforeSuperseded = documentsOf(db);
+    const supersededSweep = await retiredStack.sweep();
+    requireThat(supersededSweep.refresh.state === "superseded" && supersededSweep.refresh.refreshed === 0 && supersededSweep.refresh.failed === 0, `the retired release's sweep was not superseded: ${JSON.stringify(supersededSweep.refresh)}`);
+    requireThat(documentsOf(db) === beforeSuperseded, "a superseded sweep wrote to the store");
+    lines.push(`release fence: after the next deploy the retired release's sweep wrote nothing (scan superseded)`);
+    for (const shot of ["SH02", "SH03"]) requireThat(still.has(`shot/${shot}`), `the still gate of ${shot} reached no decision`);
     requireThat(still.get("shot/SH02")!.result === "pass" && still.get("shot/SH03")!.result === "pass", "a good still did not pass its gate");
-    requireThat(still.get("shot/SH04")!.result === "fail" && still.get("shot/SH04")!.checks?.some((check) => check.check === "size" && check.reasons.includes("wrong_size")) === true, "a still of the wrong size did not fail on its size");
-    lines.push(`still gate: SH02 ${decided(still.get("shot/SH02")!)}; SH03 ${decided(still.get("shot/SH03")!)}; SH04 ${decided(still.get("shot/SH04")!)}`);
+    // The still of the wrong size does not pass, so the refresh recorded nothing for it: left owed. One ordinary act runs it once and it fails on its size.
+    requireThat(!still.has("shot/SH04"), "the refresh recorded a still check that did not pass");
+    const stillAct = await ordinaryAct(shotUnit("SH04"), "still");
+    requireThat(stillAct.result === "fail" && stillAct.checks?.some((check) => check.check === "size" && check.reasons.includes("wrong_size")) === true, "a still of the wrong size did not fail on its size");
+    lines.push(`still gate: SH02 ${decided(still.get("shot/SH02")!)}; SH03 ${decided(still.get("shot/SH03")!)}; SH04 left owed by the refresh, then one ordinary act: ${decided(stillAct)}`);
     requireThat(gemini.requests.length === 0, "a still check reached the judge with no judge confirmed");
     lines.push(`judges: none confirmed, so the two vision reads asked no model (${gemini.requests.length} requests to the Gemini fake)`);
-    const audio = (await outcomesOf(db, stillAdvance, "technical")).get("audio");
-    requireThat(audio !== undefined, "the audio gate was not refreshed with the stills");
-    lines.push(`audio gate: ${audio.result}; the fixture's recordings are records with no bytes in the store, so no sound instrument measured anything in this lane (the sound checks run on their control sets in media-controls.test.ts)`);
+    const audio = (await liveOutcomes(db, "technical")).get("audio");
+    requireThat(audio === undefined, "the refresh recorded an audio check that did not pass");
+    lines.push(`audio gate: left owed by the refresh, not held; the fixture's recordings are records with no bytes in the store, so no sound instrument measured anything in this lane (the sound checks run on their control sets in media-controls.test.ts)`);
 
     await reviewStills(db, STUDIO_GATE_RELEASE, ["SH02", "SH03"], { SH02: "approve", SH03: "approve" });
     const afterRound = { SH02: await shotGateStatuses(db, STUDIO_GATE_RELEASE, "SH02"), SH03: await shotGateStatuses(db, STUDIO_GATE_RELEASE, "SH03"), SH04: await shotGateStatuses(db, STUDIO_GATE_RELEASE, "SH04") };
@@ -223,13 +309,35 @@ export async function run(_stack: LaneStack): Promise<readonly string[]> {
       SH03: await takeFrom(directory, join(directory, "still-sh03.png"), "take-sh03", 30),
     };
     for (const [shot, bytes] of Object.entries(takes)) await write(`take/${shot}/1`, "take", await store(`shot/${shot}`, "take", bytes, "video/mp4"));
-    const takeAdvance = await refreshStudioChecks(db, ADDRESS, runtime);
-    const take = await outcomesOf(db, takeAdvance, "technical");
-    requireThat(take.has("shot/SH02") && take.has("shot/SH03"), "a take gate reached no decision");
+    // A deploy had moved the technical instruments' pins since these takes were checked: a sweep under the retired pins records their first checks there, and the evidence counts on no live binding.
+    const retiredTakeRelease = retiredPins(STUDIO_GATE_RELEASE, "takes");
+    const retiredTakeStack = await sweepStack(retiredTakeRelease);
+    const operationsBefore = (await readOperationLedger(db, ADDRESS.accountId, ADDRESS.productionId)).length;
+    const recordedTakes = await retiredTakeStack.sweep();
+    requireThat(recordedTakes.refresh.refreshed >= 1, `the sweep under the retired pins refreshed nothing for the takes: ${JSON.stringify(recordedTakes.refresh)}`);
+    const staleTakes = await liveOutcomes(db, "technical");
+    requireThat(!staleTakes.has("shot/SH02") && !staleTakes.has("shot/SH03"), "a take check recorded under a retired pin counted on a live binding");
+    // The retired sweep did record both takes' checks: on the retired release's own bindings, which are not the live ones (under pins no release arms, a check reports as advice and passes).
+    const recordedTakeOutcomes = await liveOutcomes(db, "technical", retiredTakeRelease);
+    requireThat(recordedTakeOutcomes.has("shot/SH02") && recordedTakeOutcomes.has("shot/SH03"), "the sweep under the retired pins recorded no check for SH02 and SH03 on the retired release's bindings");
+    // A new process of the same code: its own release key, so its own refresh cursor. The takes' checks are stale under it, and the sweep re-makes them with no person acting.
+    const takeStack = await sweepStack(newProcessOf(STUDIO_GATE_RELEASE, "takes"));
+    const takeSweep = await takeStack.sweep();
+    // A production with a check left owed is not counted refreshed (its marker says owed): what the sweep did is read from the evidence below.
+    requireThat(takeSweep.refresh.state === "complete" && takeSweep.refresh.failed === 0, `the sweep did not finish the takes' checks: ${JSON.stringify(takeSweep.refresh)}`);
+    lines.push(`release refresh: the takes' free checks (SH02 and SH03) were first recorded under retired pins, on the retired release's bindings (sweep refreshed ${recordedTakes.refresh.refreshed}), and counted on no live binding; the new release's sweep re-made the one that passes and left the one that fails owed (failed ${takeSweep.refresh.failed}); no metered operation started`);
+    requireThat((await readOperationLedger(db, ADDRESS.accountId, ADDRESS.productionId)).length === operationsBefore, "the refresh started a metered operation");
+    const take = await liveOutcomes(db, "technical");
+    requireThat(take.has("shot/SH02"), "a take gate reached no decision");
     requireThat(take.get("shot/SH02")!.result === "pass", `a good take did not pass its gate: ${take.get("shot/SH02")!.detail}`);
-    requireThat(take.get("shot/SH03")!.result === "fail" && take.get("shot/SH03")!.checks?.some((check) => check.check === "rate" && check.reasons.includes("wrong_rate")) === true, `a take at the wrong rate did not fail on its rate: ${take.get("shot/SH03")!.detail}`);
-    lines.push(`take gate: SH02 ${decided(take.get("shot/SH02")!)}; SH03 ${decided(take.get("shot/SH03")!)}`);
-    lines.push(`take gate: SH02 ${advice(take.get("shot/SH02")!)}; SH03 ${advice(take.get("shot/SH03")!)}`);
+    // The take at the wrong rate does not pass, so the refresh recorded nothing for it: the check is left owed. One ordinary act (an owner's or an agent's advance) runs it once and it fails on its rate.
+    requireThat(!take.has("shot/SH03"), "the refresh recorded a take check that did not pass");
+    const takeRetry = await takeStack.sweep();
+    requireThat(takeRetry.refresh.refreshed === 0, `a second sweep of the same release did work for the left-owed take: ${JSON.stringify(takeRetry.refresh)}`);
+    const takeAct = await ordinaryAct(shotUnit("SH03"), "technical");
+    requireThat(takeAct.result === "fail" && takeAct.checks?.some((check) => check.check === "rate" && check.reasons.includes("wrong_rate")) === true, `a take at the wrong rate did not fail on its rate: ${takeAct.detail}`);
+    lines.push(`take gate: SH02 ${decided(take.get("shot/SH02")!)}; SH03 left owed by the refresh, then one ordinary act: ${decided(takeAct)}`);
+    lines.push(`take gate: SH02 ${advice(take.get("shot/SH02")!)}; SH03 ${advice(takeAct)}`);
     const takeStatuses = { SH02: await shotGateStatuses(db, STUDIO_GATE_RELEASE, "SH02"), SH03: await shotGateStatuses(db, STUDIO_GATE_RELEASE, "SH03") };
     requireThat(takeStatuses.SH02["technical"] === "passed" && takeStatuses.SH03["technical"] === "failed", `the take gates did not settle: ${JSON.stringify(takeStatuses)}`);
     lines.push(`take gate status: SH02 ${takeStatuses.SH02["technical"]}, SH03 ${takeStatuses.SH03["technical"]}`);
@@ -328,6 +436,87 @@ export async function run(_stack: LaneStack): Promise<readonly string[]> {
     lines.push(`package-inspection spec: ${specs.length} examples through the production port and the real worker, every one met (${specs.filter((control) => control.expect === "pass").length} as specified passes; ${specs.filter((control) => control.expect === "not_pass").length} fail as spec_mismatch: ${specs.filter((control) => control.expect === "not_pass").map((control) => control.id.replace(/^spec-asks-for-|^manifest-counts-/, "").replace(/-/g, " ")).join(", ")})`);
     await checksPath({ local, db, lines, media: lgMedia, candidatesDir, laneName: name, address: ADDRESS, store, measure, release: STUDIO_GATE_RELEASE, advisoryInstrument: JUDGED_INSTRUMENT });
 
+    // ---- the metered guard: a mounted sweep under a release that arms a judge sends the judge nothing -----------------------------------
+    const guard = armedWithFakeJudge(retiredPins(STUDIO_GATE_RELEASE, "metered"));
+    const guardView = await readStudioProductionView(db, ADDRESS, guard.release);
+    const judgedBinding = guardView.evaluation?.units.find((unit) => unit.unit.id === "shot/SH02")?.instrumentBindings["still"]?.judged;
+    requireThat(judgedBinding !== undefined, "SH02 has no judged still binding under the armed release");
+    requireThat(!(guardView.run?.evidence ?? []).some((item) => item.unitId === "shot/SH02" && item.gate === "still" && item.cost === "judged" && studioDigest(item.binding) === studioDigest(judgedBinding)), "SH02's judged binding already has evidence");
+    const judgedBefore = judgedActionsOf(db);
+    const requestsBeforeGuard = gemini.requests.length;
+    const ledgerBeforeGuard = (await readOperationLedger(db, ADDRESS.accountId, ADDRESS.productionId)).length;
+    const guarded = await (await sweepStack(guard.release)).sweep();
+    // The wrong-size still, the wrong-rate take and the audio with no bytes stay owed, so the production is not counted refreshed: the scan finished and nothing failed.
+    requireThat(guarded.refresh.state === "complete" && guarded.refresh.failed === 0, `the sweep under the armed release did not finish: ${JSON.stringify(guarded.refresh)}`);
+    requireThat(gemini.requests.length === requestsBeforeGuard && judgedActionsOf(db) === judgedBefore && (await readOperationLedger(db, ADDRESS.accountId, ADDRESS.productionId)).length === ledgerBeforeGuard, "the mounted sweep made a judged action, asked the judge or started a metered operation");
+    lines.push(`metered guard: ${JUDGED_INSTRUMENT} armed on SH02; the mounted sweep sent ${gemini.requests.length - requestsBeforeGuard} judge requests and made ${judgedActionsOf(db) - judgedBefore} judged actions; no metered operation started`);
+
+    // ---- the sweep's other outcomes, through the same mounted route ---------------------------------------------------------------
+    const advanceFor = (release: StudioGateRelease): StudioAdvanceRuntime => ({ ...runtime, clock: () => sweepClock.now, release });
+    const markerOf = (release: StudioGateRelease) => db.get<{ readonly state: string; readonly attempts?: number; readonly nextAtMs?: number; readonly incarnation?: string }>(
+      `${hostedProductionPath(ADDRESS.accountId, ADDRESS.productionId)}/releaseRefresh/${studioDigest(release).slice(7)}`);
+    // The incarnation the store records now: the deploy step of the sweep stack in hand wrote it, and every marker of that sweep carries its id.
+    const storedIncarnation = async (): Promise<string | null> => {
+      const recorded = parseStudioReleaseIncarnation(await db.get(STUDIO_RELEASE_INCARNATION_PATH));
+      return recorded === null ? null : studioReleaseIncarnationId(recorded);
+    };
+    const evidenceCount = async () => (await readStudioProductionView(db, ADDRESS, STUDIO_GATE_RELEASE)).run?.evidence.length ?? 0;
+    const operationsAtEnd = (await readOperationLedger(db, ADDRESS.accountId, ADDRESS.productionId)).length;
+    const requestsAtEnd = gemini.requests.length;
+    // Another worker holds a gate action of this production under a live claim: the sweep takes nothing, defers, and writes no marker.
+    const heldRelease = retiredPins(STUDIO_GATE_RELEASE, "held");
+    const heldStack = await sweepStack(heldRelease);
+    const claimed = await enqueueStudioGateAction(db, ADDRESS, { unit: shotUnit("SH02"), gate: "still", authority: "instrument", cost: "free" }, { ...OPTIONS, release: heldRelease });
+    await claimAction(db, claimed.action.id, claimed.production.revision);
+    const owedHeld = await owedStudioFreeChecks(db, ADDRESS, advanceFor(heldRelease));
+    requireThat(owedHeld.length > 0 && owedHeld.every((item) => item.heldByLiveClaim), `the held production's owed checks are not all held: ${JSON.stringify(owedHeld)}`);
+    const deferred = await heldStack.sweep();
+    requireThat(deferred.refresh.refreshed === 0 && deferred.refresh.failed === 0 && await markerOf(heldRelease) === null, `a pass held by a live claim was not deferred: ${JSON.stringify(deferred.refresh)}`);
+    sweepClock.now += 10 * 60_000;
+    const resumedSweep = await heldStack.sweep();
+    // The checks that pass are re-made; the ones that do not (the wrong-size still, the wrong-rate take, the audio with no bytes, and under pins no release arms the intent document checks) are attempted once, recorded nowhere and left owed: the marker says owed, and the production is not counted refreshed.
+    const leftOwed = (await owedStudioFreeChecks(db, ADDRESS, advanceFor(heldRelease))).map((item) => `${item.unitId}/${item.gate}`).sort();
+    requireThat(resumedSweep.refresh.state === "complete" && resumedSweep.refresh.failed === 0 && (await markerOf(heldRelease))?.state === "owed" && ["audio/technical", "shot/SH03/technical", "shot/SH04/still"].every((id) => leftOwed.includes(id)), `the sweep did not finish the held checks once the claim lapsed, or did not leave the checks that cannot pass owed: ${JSON.stringify({ refresh: resumedSweep.refresh, leftOwed, marker: await markerOf(heldRelease) })}`);
+    lines.push(`release refresh deferred: with another worker's claim live the sweep refreshed ${deferred.refresh.refreshed}, failed ${deferred.refresh.failed} and wrote no marker; once the claim lapsed it ran the checks, the marker is owed and ${leftOwed.join(", ")} are left to an owner's act`);
+    // The production moves under a work epoch (a resumed production never returns to a null epoch): the sweep marks it waiting for its owner, calls no check, and does not fail, back off or keep the scan open.
+    await resumedHold(db, ADDRESS);
+    const waitRelease = retiredPins(STUDIO_GATE_RELEASE, "epoch");
+    const waitStack = await sweepStack(waitRelease);
+    const evidenceBeforeEpoch = await evidenceCount();
+    const waited = await waitStack.sweep();
+    const waitMarker = await markerOf(waitRelease);
+    const waitIncarnation = await storedIncarnation();
+    requireThat(waited.refresh.refreshed === 0 && waited.refresh.failed === 0 && waited.refresh.waiting === 1 && waited.refresh.state === "complete" && waitMarker?.state === "waiting" && waitIncarnation !== null && waitMarker.incarnation === waitIncarnation && await evidenceCount() === evidenceBeforeEpoch,
+      `a production under a work epoch was not marked waiting with no check run, under the store's incarnation: ${JSON.stringify({ refresh: waited.refresh, waitMarker, waitIncarnation })}`);
+    requireThat((await owedStudioFreeChecks(db, ADDRESS, advanceFor(waitRelease))).length > 0, "the production under a work epoch owes no check, so the leg proves nothing");
+    sweepClock.now += 61_000;
+    const waitedAgain = await waitStack.sweep();
+    requireThat(waitedAgain.refresh.refreshed === 0 && waitedAgain.refresh.failed === 0 && waitedAgain.refresh.waiting === undefined && (await markerOf(waitRelease))?.state === "waiting" && await evidenceCount() === evidenceBeforeEpoch,
+      `a later sweep touched the waiting production: ${JSON.stringify(waitedAgain.refresh)}`);
+    lines.push(`release refresh waiting: under a work epoch the sweep refreshed ${waited.refresh.refreshed}, failed ${waited.refresh.failed}, counted ${waited.refresh.waiting} waiting for owner, wrote a waiting marker and ran no check (evidence unchanged, the check still owed); the scan completed and a later sweep did not revisit it`);
+    // The epoch moves again, to a hold: the production is paused, so it waits for its owner too, and the sweep records no evidence.
+    await db.transaction(async (tx) => {
+      tx.set(studioResumeHoldPath(ADDRESS), {
+        format: "studio-resume-hold-v1", holdId: randomUUID(), archivedAt: new Date(clock()).toISOString(), archivedBy: { kind: "person", accountId: ADDRESS.accountId },
+        source: { kind: "pause_act", id: "1795176000000-pause-0123456789abcdef0123456789abcdef" }, state: "held",
+      });
+    });
+    const pausedRelease = retiredPins(STUDIO_GATE_RELEASE, "paused");
+    const evidenceBeforePause = await evidenceCount();
+    const pausedStack = await sweepStack(pausedRelease);
+    const refused = await pausedStack.sweep();
+    const pausedMarker = await markerOf(pausedRelease);
+    const pausedIncarnation = await storedIncarnation();
+    requireThat(refused.refresh.refreshed === 0 && refused.refresh.failed === 0 && refused.refresh.waiting === 1 && refused.refresh.state === "complete" && pausedMarker?.state === "waiting" && pausedIncarnation !== null && pausedMarker.incarnation === pausedIncarnation && pausedIncarnation !== waitIncarnation && await evidenceCount() === evidenceBeforePause,
+      `a sweep touched a paused production, held the scan open, or recorded it under another incarnation: ${JSON.stringify({ refresh: refused.refresh, pausedMarker, pausedIncarnation })}`);
+    sweepClock.now += 61_000;
+    const pausedAgain = await pausedStack.sweep();
+    requireThat(pausedAgain.refresh.refreshed === 0 && pausedAgain.refresh.failed === 0 && pausedAgain.refresh.waiting === undefined && (await markerOf(pausedRelease))?.state === "waiting" && await evidenceCount() === evidenceBeforePause, `a later sweep touched the paused production: ${JSON.stringify(pausedAgain.refresh)}`);
+    lines.push(`release refresh paused: after the work epoch moved to a hold the sweep refreshed ${refused.refresh.refreshed}, failed ${refused.refresh.failed}, counted ${refused.refresh.waiting} waiting for owner, wrote a waiting marker and recorded no evidence`);
+    requireThat((await readOperationLedger(db, ADDRESS.accountId, ADDRESS.productionId)).length === operationsAtEnd && gemini.requests.length === requestsAtEnd, "a refresh sweep started a metered operation or asked the judge");
+    requireThat(sweepStacks.every((stack) => stack.vendor.refused() === 0), "a sweep stack refused a vendor request");
+    lines.push(`release refresh metering: ${sweepStacks.length} sweep stacks served the route; no sweep started a metered operation or asked the judge`);
+
     requireThat(local.vendor.refused() === 0, `the lane's stack refused ${local.vendor.refused()} vendor requests`);
     lines.push(`network: ${local.vendor.served()} vendor requests served by the Gemini fake, ${local.vendor.refused()} refused, ${gemini.generations.length} generation`);
     const external = local.vendor.refused() + _stack.local.vendor.refused() + _stack.session.nonLoopbackRequests().length;
@@ -335,6 +524,7 @@ export async function run(_stack: LaneStack): Promise<readonly string[]> {
     lines.push(`network: ${external} non-loopback requests`);
     return lines;
   } finally {
+    for (const stack of sweepStacks) await stack.close();
     await local?.close();
     await local?.deps.media?.store.dispose?.();
     await rm(directory, { recursive: true, force: true });

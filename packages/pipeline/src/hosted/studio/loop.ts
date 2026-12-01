@@ -19,11 +19,13 @@ import type { CatalogEntry } from "../../../../core/src/provider-catalog-entry.t
 import type { StudioGateRelease } from "../../../../core/src/studio/gate-release.ts";
 import { ProductionRepository, StateConflict, hostedAccountKey, hostedActionPath, hostedProductionPath, type Action, type Lease, type Production, type StateDatabase, type StateTransaction } from "../production-state.ts";
 import { loadProviderCatalog } from "../provider-catalog.ts";
+import { hostedActionId } from "../controller.ts";
 import type { WorkflowBinding, WorkflowEvidence } from "../workflow-graph.ts";
 import {
  compileStudioPlanFromState,
  enqueueStudioGateAction,
  finishStudioGateAction,
+ gateStatusOf,
  isStudioStarted,
  loadStudioBindingState,
  readStudioProductionView,
@@ -35,8 +37,9 @@ import {
  type StudioGateFinished,
  type StudioProductionView,
 } from "./controller.ts";
-import { fenceStudioWorkDatabase, outstandingStudioActions, readStudioHead, readStudioPlanPointer, studioCommitFence, studioProduction, studioSerializingActions, type StudioAddress, type StudioCommitFence } from "./controller-core.ts";
+import { assertStudioLease, fenceStudioWorkDatabase, outstandingStudioActions, readStudioHead, readStudioPlanPointer, sameStudioCommitFence, studioCommitFence, studioProduction, studioSerializingActions, type StudioAddress, type StudioCommitFence } from "./controller-core.ts";
 import {
+ CUT_UNIT,
  INTENT_UNIT,
  studioDigest,
  studioUnitOf,
@@ -56,6 +59,8 @@ import { isStudioState, STUDIO_GATE_ACTION_FORMAT, STUDIO_GATE_ACTION_KIND } fro
 import { enqueueStudioJoinGateActions, type StudioJoinGateSteps } from "./joins/gate-actions.ts";
 import { StudioFollowOnWaiting, studioAuthorizedInFlight } from "./held-gates.ts";
 import { parseStudioSelector, resolveStudioSelector, studioArtifactCurrency, studioArtifactInputDigest, studioEvidenceNodes, studioGateBinding, studioMediumExcludedNodes } from "./graph.ts";
+import { studioCandidate, type StudioEvaluation } from "./evaluation.ts";
+import { studioStageRequiresRenderedGateInputs } from "./rendered-gate-inputs.ts";
 import { STUDIO_INSTRUMENTS, type StudioInstrumentDeps, type StudioInstrumentRegistry } from "./instruments/index.ts";
 import type { StudioMediaSubjects, StudioMeasurePort, StudioMeasureScope } from "./instruments/media/port.ts";
 import type { EditJudge } from "./edit-judge.ts";
@@ -63,14 +68,19 @@ import type { StudioGenerationClaim } from "./generation-claim.ts";
 import { loadStudioCheckCalls, studioAuthorityDecides, studioAuthorityUnarmed, studioCheckArming, studioCheckStanding, studioEmptyMeansNotApplicable, studioInstrumentCost, studioSubjectMedia, type StudioConfirmedChecks } from "./control-standing.ts";
 import { readStudioProduction } from "./production.ts";
 import { STUDIO_GATE_RELEASE } from "./release-data.ts";
+import { studioDrainAllowsFinish } from "./hold-writer-cutover.ts";
 import { assertStudioWorkActive, readStudioReviewedRelease, studioReleaseScope, StudioWorkStopped, type StudioResumeGate } from "./resume-hold.ts";
 import type { StudioReplayScope } from "./after-act.ts";
+import { StudioSendCutoff, withStudioSendCutoff } from "./send-cutoff.ts";
 
 /** The most passes one `advanceStudio` call runs before it refuses (L52, step 7). */
 export const STUDIO_LOOP_MAX_PASSES = 16;
 
 /** The owner the loop claims an action under. A claim id names one attempt (production-state.ts claim). */
 export const STUDIO_LOOP_OWNER = "studio-loop";
+
+/** The most passes one `refreshStudioChecks` call repeats while checks it ran make others owed. */
+export const STUDIO_REFRESH_MAX_PASSES = 4;
 
 const BRIEF_ARTIFACT = "brief";
 const INTENT_STATION = "intent";
@@ -92,6 +102,8 @@ export interface StudioAdvanceRuntime {
  readonly editJudge?: EditJudge | undefined;
  /** Verified finished-render evidence supplied by the editorial job for this gate invocation. */
  readonly editorialEvidence?: StudioBindingState["editorialEvidence"];
+ /** Reads the verified finished-render evidence for an assembly gate at the moment it runs, from the evaluated state the gate rebuilt. Used when `editorialEvidence` was not supplied up front. */
+ readonly editorialEvidenceFor?: ((state: StudioBindingState) => Promise<StudioBindingState["editorialEvidence"]>) | undefined;
  readonly clock?: (() => number) | undefined;
  readonly leaseMs: number;
  /** Bind all advancement, including claims and publication, to this work epoch. */
@@ -101,6 +113,23 @@ export interface StudioAdvanceRuntime {
  /** A post-release continuation may discover new gates but cannot authorize them. */
  readonly holdNewGates?: true;
  readonly maxClockSkewMs: number;
+ /**
+  * Whether the deploy generation names this process (hold-writer-cutover.ts studioRolloutFenceOf). Only the release refresh sets it (refresh-checks.ts), for its send admission:
+  * ordinary work is never fenced by the rollout, so a serving revision keeps working after a failed deploy.
+  */
+ readonly rolloutFence?: ((reader: Pick<StateTransaction, "get">) => Promise<boolean>) | undefined;
+ /** The process's own database, unfenced, which a refresh uses only to release a claim it holds: a process a later deploy superseded can still free its own claim. */
+ readonly releaseDb?: StateDatabase | undefined;
+ /**
+  * Set only by the release refresh: the checks it already ran on this production in this incarnation and did not record, and the write that adds one inside the transaction that deletes
+  * its action. The refresh records a pass and deletes anything else; an action id in `attempted` is never run again by it.
+  */
+ readonly refreshAttempts?: { readonly attempted: Set<string>; readonly record: (tx: StateTransaction, actionId: string) => Promise<void> } | undefined;
+ /**
+  * Set only by a service process (studioServiceDrainGuard: it has a rollout id; jobs have none): its ordinary moved-binding finish reads the drain record in the committing transaction and
+  * is refused when the record names another release's incarnation than its own (final review finding 8).
+  */
+ readonly drainGuard?: true | undefined;
 }
 
 /** One action the call enqueued or finished. A finished action carries the result it recorded. */
@@ -132,9 +161,14 @@ interface Resolved {
  readonly deps: StudioInstrumentDeps;
  readonly measure?: StudioMeasurePort | undefined;
  readonly editorialEvidence?: StudioBindingState["editorialEvidence"];
+ readonly editorialEvidenceFor?: ((state: StudioBindingState) => Promise<StudioBindingState["editorialEvidence"]>) | undefined;
  readonly clock: () => number;
  readonly leaseMs: number;
  readonly maxClockSkewMs: number;
+ readonly rolloutFence?: ((reader: Pick<StateTransaction, "get">) => Promise<boolean>) | undefined;
+ readonly releaseDb?: StateDatabase | undefined;
+ readonly refreshAttempts?: { readonly attempted: Set<string>; readonly record: (tx: StateTransaction, actionId: string) => Promise<void> } | undefined;
+ readonly drainGuard?: true | undefined;
 }
 
 interface Loop {
@@ -147,6 +181,16 @@ interface Loop {
  readonly actions: StudioAdvancedAction[];
  waiting: StudioAdvanceWait[];
  intentStarted: boolean;
+ /** Set by `refreshStudioChecks`: the release refresh runs free checks only, and finishes without adopting a newer plan. */
+ readonly refresh?: true;
+ /** The refresh deadline: no claim is taken and no instrument is dispatched at or after it. */
+ readonly untilMs?: number;
+ /** Set when a claim or a check was left unstarted because `untilMs` was reached. */
+ deferred?: true;
+ /** The action ids the refresh already ran and did not record: skipped by the owed predicate for the rest of the incarnation. Only the refresh fills it. */
+ readonly attempted?: Set<string>;
+ /** Counts the refresh claims released because the binding they were enqueued on moved before they ran: the next pass withdraws that action, so a pass that released one has not finished the call. */
+ moved?: number;
 }
 
 let defaultCatalog: readonly CatalogEntry[] | undefined;
@@ -159,9 +203,14 @@ function resolve(runtime: StudioAdvanceRuntime): Resolved {
   deps: { isProven: runtime.isProven, catalog, editJudge: runtime.editJudge },
   measure: runtime.measure,
   editorialEvidence: runtime.editorialEvidence,
+  editorialEvidenceFor: runtime.editorialEvidenceFor,
   clock: runtime.clock ?? Date.now,
   leaseMs: runtime.leaseMs,
   maxClockSkewMs: runtime.maxClockSkewMs,
+  rolloutFence: runtime.rolloutFence,
+  releaseDb: runtime.releaseDb,
+  refreshAttempts: runtime.refreshAttempts,
+  drainGuard: runtime.drainGuard,
  };
 }
 
@@ -487,6 +536,21 @@ function reasonsOf(error: unknown): string[] {
 }
 
 class StudioWakeDeferred extends Error { }
+/** A refresh claim whose binding moved between its scan and its run: released unfinished, so the next pass can withdraw the action and enqueue the live binding. */
+class StudioRefreshMoved extends StudioWakeDeferred { }
+/** A free check the refresh ran that did not pass: its action was deleted under the refresh's exact lease and the attempt recorded in the same transaction. The check stays owed. */
+class StudioRefreshNotPassed extends StudioWakeDeferred { }
+/** A service process's moved-binding finish the drain record refuses: the claim is released and nothing is recorded. */
+export class StudioDrainRefused extends StudioWakeDeferred { }
+/** A refresh claim whose gate the fresh read for the claimed binding no longer permits, or whose finished render that read cannot supply: released unfinished, and the visit is deferred. Nothing is measured, deleted or recorded. */
+class StudioRefreshNotRunnable extends StudioWakeDeferred { }
+
+/** The clock a refresh's writes read: at or after the deadline it throws, so a transaction that reads it aborts before it writes anything (the rule of the claim's own clock). */
+function refreshClock(loop: Loop): number {
+ const now = loop.rt.clock();
+ if (loop.untilMs !== undefined && now >= loop.untilMs) throw new StudioWakeDeferred();
+ return now;
+}
 
 /**
  * The lease a gate action is claimed for. A gate that runs a media instrument measures through the process's port, and the result
@@ -502,13 +566,20 @@ function gateLeaseMs(rt: Resolved, unit: StudioUnitRef | null, payload: { readon
 
 /** Claims one studio gate action and runs it. Returns false when the claim is unavailable. */
 async function claimAndRun(loop: Loop, action: Action, gate: string, authority: "instrument" | "agent", freeOnly = false, wake?: { readonly reviewed: StudioResumeGate; readonly untilMs: number }): Promise<boolean> {
+ const pastDeadline = (): boolean => loop.untilMs !== undefined && loop.rt.clock() >= loop.untilMs;
+ if (pastDeadline()) { loop.deferred = true; return false; }
  const production = await studioProduction(loop.db, loop.address);
  const payload = payloadOf(action, loop.address.productionId);
  const unit = payload === null ? null : studioUnitOf(payload.unitId);
  const confirmed = freeOnly ? await loadStudioCheckCalls(loop.db, loop.rt.release, loop.rt.deps.catalog ?? []) : undefined;
  if (freeOnly && (unit === null || payload?.cost !== "free")) return false;
- if (freeOnly && (await studioSerializingActions(loop.db, loop.address)).some((other) => other.id !== action.id
-  && (other.status !== "pending" || payloadOf(other, loop.address.productionId)?.authority !== "agent"))) return false;
+ const blockers = freeOnly ? (await studioSerializingActions(loop.db, loop.address)).filter((other) => other.id !== action.id
+  && (other.status !== "pending" || payloadOf(other, loop.address.productionId)?.authority !== "agent")) : [];
+ if (blockers.length > 0) {
+  // Another worker's live lease holds the production: a refresh defers this visit and records nothing (Busy is for a blocker that will not clear by itself).
+  if (loop.refresh === true && blockers.some((other) => other.status === "running" && other.expiresAtMs !== null && other.expiresAtMs > loop.rt.clock() - loop.rt.maxClockSkewMs)) loop.deferred = true;
+  return false;
+ }
  if (!await gateAuthorized(loop.db, loop.address, action, loop.epoch, loop.scope, wake?.reviewed)) return false;
  const claimDb: StateDatabase = {
   get: loop.db.get.bind(loop.db),
@@ -519,6 +590,7 @@ async function claimAndRun(loop: Loop, action: Action, gate: string, authority: 
    const now = loop.rt.clock();
    if (current?.id !== action.id || current.fingerprint !== action.fingerprint || currentPayload?.gate !== gate
     || currentPayload.authority !== authority || !await gateAuthorized(tx, loop.address, current, loop.epoch, loop.scope, wake?.reviewed)
+    || (loop.untilMs !== undefined && now >= loop.untilMs)
     || (wake !== undefined && (now >= wake.untilMs || (current.status !== "pending" && !(current.status === "running"
      && current.expiresAtMs !== null && current.expiresAtMs <= now - loop.rt.maxClockSkewMs))))) throw new StudioWakeDeferred();
    return body(tx);
@@ -528,28 +600,42 @@ async function claimAndRun(loop: Loop, action: Action, gate: string, authority: 
   maxClockSkewMs: loop.rt.maxClockSkewMs,
   clock: () => {
    const now = loop.rt.clock();
-   if (wake !== undefined && now >= wake.untilMs) throw new StudioWakeDeferred();
+   if ((wake !== undefined && now >= wake.untilMs) || (loop.untilMs !== undefined && now >= loop.untilMs)) throw new StudioWakeDeferred();
    return now;
   },
  });
- const claimId = `${STUDIO_LOOP_OWNER}:${action.id}:${action.epoch + 1}:${production.revision}`;
+ // A refresh claim names one invocation. The deterministic id of the advance path makes a second overlapping sweep's claim an idempotent replay of the first's live lease, so both would run the instrument.
+ const claimId = `${STUDIO_LOOP_OWNER}:${action.id}:${action.epoch + 1}:${production.revision}${loop.refresh === true ? `:${globalThis.crypto.randomUUID()}` : ""}`;
  let lease: Lease | null;
  try { lease = await repository.claim(loop.address.productionId, action.id, production.revision, STUDIO_LOOP_OWNER, claimId, gateLeaseMs(loop.rt, unit, payload), loop.epoch); }
- catch (error) { if (error instanceof StudioWakeDeferred) return false; throw error; }
- if (lease === null) return false;
+ catch (error) {
+  if (error instanceof StudioWakeDeferred) { if (pastDeadline()) loop.deferred = true; return false; }
+  // Another sweep withdrew the action between this sweep's read and its claim: nothing is claimed, and the check is the other sweep's to enqueue.
+  if (loop.refresh === true && error instanceof StateConflict && error.message === "action not found") return false;
+  throw error;
+ }
+ // The refresh's claim was refused because another worker holds a live lease: this visit is deferred (pending, no marker), whatever a later read of that lease says. The next sweep takes the action over once it lapses.
+ if (lease === null) { if (loop.refresh === true) loop.deferred = true; return false; }
  try {
-  const finished = await runGate(loop.db, loop.address, lease, production.revision, loop.rt, confirmed, loop.epoch, wake, loop.scope);
+  const finished = await runGate(loop.db, loop.address, lease, production.revision, loop.rt, confirmed, loop.epoch, wake, loop.scope, loop.refresh === true ? { untilMs: loop.untilMs } : undefined);
   loop.actions.push({ actionId: action.id, gate, authority, step: "finished", result: finished.evidence.result });
   return true;
  } catch (error) {
+  // The refresh ran this check and it did not pass: its action is deleted and its attempt recorded, so there is no claim left to release and no run to repeat.
+  if (error instanceof StudioRefreshNotPassed) { loop.attempted?.add(action.id); return false; }
   if (error instanceof StudioWakeDeferred || (payload?.authority === "instrument" && payload.cost === "free")) {
    const current = await repository.getProduction(loop.address.productionId);
    if (current !== null) {
-    const release = new ProductionRepository(loop.db, loop.address.accountId, { maxClockSkewMs: loop.rt.maxClockSkewMs, clock: loop.rt.clock });
+    const release = new ProductionRepository(loop.rt.releaseDb ?? loop.db, loop.address.accountId, { maxClockSkewMs: loop.rt.maxClockSkewMs, clock: loop.rt.clock });
     await release.release(loop.address.productionId, current.revision, lease).catch(() => undefined);
    }
   }
-  if (error instanceof StudioWakeDeferred) return false;
+  if (error instanceof StudioWakeDeferred) {
+   if (error instanceof StudioRefreshMoved) loop.moved = (loop.moved ?? 0) + 1;
+   if (error instanceof StudioRefreshNotRunnable) loop.deferred = true;
+   if (pastDeadline()) loop.deferred = true;
+   return false;
+  }
   throw error;
  }
 }
@@ -602,12 +688,17 @@ async function enqueueGate(loop: Loop, gate: string, authority: "instrument" | "
    loop.db,
    loop.address,
    { unit, gate: gate as EngineGate, authority, ...(cost === undefined ? {} : { cost }) },
-   { release: loop.rt.release, clock: loop.rt.clock, maxClockSkewMs: loop.rt.maxClockSkewMs, expectedEpoch: loop.epoch, ...(holdId === null ? {} : { releaseHoldId: holdId }) },
+   { release: loop.rt.release, clock: loop.refresh === true ? () => refreshClock(loop) : loop.rt.clock, maxClockSkewMs: loop.rt.maxClockSkewMs, expectedEpoch: loop.epoch, ...(holdId === null ? {} : { releaseHoldId: holdId }) },
   );
   loop.actions.push({ actionId: enqueued.action.id, gate, authority, step: holdId === null ? "enqueued" : "held", result: null });
   return enqueued.action;
  } catch (error) {
   if (error instanceof StudioWorkStopped) throw error;
+  // The refresh's deadline was reached inside the enqueue, before it wrote anything: the check is left for the next sweep.
+  if (loop.refresh === true && error instanceof StudioWakeDeferred) { loop.deferred = true; return null; }
+  // Another worker's live lease refuses the enqueue (an action is outstanding): this visit is deferred, whatever a later read of that lease says. Busy is for a blocker that will not clear by itself.
+  if (loop.refresh === true && error instanceof StateConflict && error.message === "an action is outstanding for this production"
+   && (await outstandingStudioActions(loop.db, loop.address)).some((other) => other.status === "running" && other.expiresAtMs !== null && other.expiresAtMs > loop.rt.clock() - loop.rt.maxClockSkewMs)) loop.deferred = true;
   if (error instanceof StudioControllerRefused || error instanceof StateConflict) {
    if ((loop.scope !== undefined || loop.holdNewGates) && error instanceof StateConflict && error.message === "an action is outstanding for this production") {
     const blocker = (await outstandingStudioActions(loop.db, loop.address))[0];
@@ -890,47 +981,249 @@ export async function resumeStudioInstrumentGates(
  }
 }
 
+/** The free instrument gates a unit kind runs, in the graph's order. */
+function freeInstrumentGatesOf(state: StudioBindingState, unit: StudioUnitRef): string[] {
+ return [...new Set(studioEvidenceNodes(state).filter((node) => node.unitKind === unit.kind && node.authority === "instrument"
+  && Object.hasOwn(STUDIO_INSTRUMENTS, node.instrument)).map((node) => node.gate))];
+}
+
 /**
- * Refreshes only stale free instrument evidence. It never starts an agent read, paid model step, replan or decision.
+ * Whether a gate's free check may be enqueued on this unit now, apart from outstanding actions and the work epoch: the refusals
+ * `enqueueStudioGateAction` meets that mean the unit has not begun (a wait, a still with no current still, a cut lock with no current edit
+ * decision, an assembly before the cut lock has passed). It reads the same facts as the controller's own check of them (controller.ts
+ * `gateRunReasons`, which this file cannot import without moving the technique pins), and the loop test that compares the two keeps them equal.
  */
-export async function refreshStudioChecks(db: StateDatabase, address: StudioAddress, runtime: StudioAdvanceRuntime): Promise<StudioAdvance> {
+function gateMayRun(view: StudioProductionView, evaluation: StudioEvaluation, unit: StudioUnitRef, gate: string): boolean {
+ const judged = evaluation.units.find((item) => item.unit.id === unit.id);
+ if (judged !== undefined && Object.hasOwn(judged.waiting, gate)) return false;
+ const shotId = unit.params["shotId"];
+ if (gate === "still" && unit.kind === "shot" && shotId !== undefined) {
+  const candidate = studioCandidate(view.state, "shot-still", shotId);
+  if (!candidate.ok || !candidate.current) return false;
+ }
+ if (gate === "cut_lock") {
+  if (!studioArtifactCurrency(view.state, "edit-decision").current) return false;
+  if (studioStageRequiresRenderedGateInputs("cut") && !studioArtifactCurrency(view.state, "cut-proxy").current) return false;
+ }
+ if (gate === "assembly") {
+  if (gateStatusOf(evaluation.graph, CUT_UNIT.id, "cut_lock") !== "passed") return false;
+  if (studioStageRequiresRenderedGateInputs("qc") && !["program-mix", "finished-cut"].every((artifactId) => studioArtifactCurrency(view.state, artifactId).current)) return false;
+ }
+ return true;
+}
+
+/**
+ * `gateMayRun`, and for an assembly also a readable finished render (rt.editorialEvidence ?? the loader's read of the evaluated state): the refresh's one attempt at a check is never spent where the
+ * check cannot run under the current pins (a cut lock held by its take, an assembly with no committed render). Refresh only: ordinary runners keep their behaviour.
+ */
+async function refreshMayRun(loop: Loop, view: StudioProductionView, evaluation: StudioEvaluation, unit: StudioUnitRef, gate: string): Promise<boolean> {
+ if (!gateMayRun(view, evaluation, unit, gate)) return false;
+ if (gate !== "assembly") return true;
+ return (loop.rt.editorialEvidence ?? await loop.rt.editorialEvidenceFor?.(view.state)) !== undefined;
+}
+/**
+ * Whether one unit's free instrument check is owed, and the outstanding action that would run it when one is enqueued already. This is the
+ * one predicate the refresh pass and its post-check share: the unit has free instrument nodes for the gate under the live policy, their
+ * required artifacts are current, the free binding exists, no instrument evidence sits on that binding, and either an action for that
+ * binding is enqueued or the gate may be enqueued now. A gate that may not run yet (no current still, no current edit decision, a wait)
+ * is not stale: it has not begun, so it owes nothing.
+ */
+async function owedFreeCheck(loop: Loop, unit: StudioUnitRef, gate: string): Promise<{ readonly pending: Action | undefined; readonly attempted: boolean } | null> {
+ const view = await currentView(loop);
+ if (!view.state.policy.gates.some((record) => record.unitKind === unit.kind && record.gate === gate && record.authorities.includes("instrument"))) return null;
+ const nodes = nodesOfCost(view.state, unit, gate, "free");
+ if (nodes.length === 0 || !requiredArtifactsCurrent(view.state, nodes)) return null;
+ const bound = view.evaluation?.units.find((item) => item.unit.id === unit.id)?.instrumentBindings[gate]?.free;
+ if (bound === undefined || instrumentEvidenceOn(view, unit, gate, "free", bound).length > 0) return null;
+ if (view.evaluation === null || !await refreshMayRun(loop, view, view.evaluation, unit, gate)) return null;
+ const pending = await outstandingFreeAction(loop, unit, gate, bound);
+ // The id the enqueue would write (controller.ts), so a check the refresh already ran is recognised whether or not its action is still there.
+ const id = pending?.id ?? hostedActionId(loop.address.productionId, `gate/${unit.id}/${gate}/instrument`, digestOf(bound));
+ return { pending, attempted: loop.attempted?.has(id) === true };
+}
+
+/** The outstanding free instrument action already enqueued for this binding, if any. */
+async function outstandingFreeAction(loop: Loop, unit: StudioUnitRef, gate: string, bound: WorkflowBinding): Promise<Action | undefined> {
+ return (await outstandingGateActions(loop)).find((action) => {
+  const payload = payloadOf(action, loop.address.productionId);
+  return payload !== null && payload.authority === "instrument" && payload.unitId === unit.id
+   && payload.gate === gate && payload.cost === "free" && digestOf(payload.binding) === digestOf(bound);
+ });
+}
+
+/** A free instrument check a production owes, and whether another worker's live claim holds it back. */
+export interface StudioOwedFreeCheck {
+ readonly unitId: string;
+ readonly gate: string;
+ readonly heldByLiveClaim: boolean;
+ /** The refresh already ran this check in this incarnation and it did not pass: it stays owed and is not run again. */
+ readonly attempted: boolean;
+}
+
+/**
+ * Every free instrument check a production owes now, by the predicate `refreshStudioChecks` runs by. It reads and never writes. An owed check
+ * is held by a live claim when any action of the production is running under a lease that has not expired: a running action serializes
+ * the production's other work (only a pending agent action coexists with a free check), so no owed check can start until it ends.
+ */
+export async function owedStudioFreeChecks(db: StateDatabase, address: StudioAddress, runtime: StudioAdvanceRuntime): Promise<readonly StudioOwedFreeCheck[]> {
+ const fenced = await fenceStudioWorkDatabase(db, address, runtime.expectedEpoch);
+ await requireStudio(fenced.db, address);
+ const loop: Loop = { db: fenced.db, address, epoch: fenced.epoch, rt: resolve(runtime), actions: [], waiting: [], intentStarted: false, ...(runtime.refreshAttempts === undefined ? {} : { attempted: runtime.refreshAttempts.attempted }), ...(runtime.scope === undefined ? {} : { scope: runtime.scope }) };
+ const initial = await currentView(loop);
+ const owed: StudioOwedFreeCheck[] = [];
+ if (initial.evaluation === null) return owed;
+ const now = loop.rt.clock();
+ const heldByLiveClaim = (await outstandingStudioActions(loop.db, address)).some((action) =>
+  action.status === "running" && action.expiresAtMs !== null && action.expiresAtMs > now - loop.rt.maxClockSkewMs);
+ for (const evaluated of initial.evaluation.units) {
+  for (const gate of freeInstrumentGatesOf(initial.state, evaluated.unit)) {
+   const owedCheck = await owedFreeCheck(loop, evaluated.unit, gate);
+   if (owedCheck !== null) owed.push({ unitId: evaluated.unit.id, gate, heldByLiveClaim, attempted: owedCheck.attempted });
+  }
+ }
+ return owed;
+}
+
+/** The free gate binding of one unit's gate as `runGate` rebuilds it for a free action. The withdrawal and the executor share it, so they cannot disagree on whether an action's binding is the live one. */
+function freeGateBindingOf(state: StudioBindingState, unit: StudioUnitRef, gate: string): StudioGateBindingResult {
+ const group = { cost: "free" as const, instruments: nodesOfCost(state, unit, gate, "free").map((node) => node.instrument) };
+ return studioGateBinding(state, unit, gate as EngineGate, "instrument", group);
+}
+
+/**
+ * Withdraws the free instrument actions an earlier release left enqueued on a binding that is no longer live, by deleting the action document: the
+ * enqueue undone, with nothing settled and no evidence written. The controller refuses every new gate while any gate action is outstanding, and an
+ * action is enqueued on the binding of the release that enqueued it, so a sweep that died after enqueueing under one release would otherwise leave
+ * that action blocking every check the next release owes. A settled action can never be retried (its id is derived from the binding, and a settled
+ * action stops the id being enqueued again), so the withdrawal leaves none: the id is free, and whichever release finds that binding live enqueues it.
+ *
+ * Only an action no one holds: a pending one, or a running one whose lease lapsed by this sweep's clock, which no work epoch, release hold or
+ * agent work refers to, on a production under no work epoch. The transaction reads it again, and leaves it when it moved, when its lease is live
+ * or when the production's artifacts or reviews moved since the binding was read. It is invisible to a person: an action document is outside the
+ * production document the live feed and the stage views read.
+ */
+async function withdrawObsoleteFreeActions(loop: Loop): Promise<void> {
+ if (loop.epoch !== null) return;
+ // Everything the withdrawal decides by is read first and compared again in the deleting transaction: the production's revision and head move with every
+ // enqueue and finish, so a check enqueued, or a prerequisite finished, between these reads and the delete leaves the action where it is.
+ const productionBefore = await studioProduction(loop.db, loop.address);
+ const headBefore = digestOf(await readStudioHead(loop.db, loop.address));
+ const fence = await studioCommitFence(loop.db, loop.address);
+ const view = await currentView(loop);
+ for (const action of await outstandingGateActions(loop)) {
+  const payload = payloadOf(action, loop.address.productionId);
+  if (payload === null || payload.authority !== "instrument" || payload.cost !== "free" || action.paid !== false) continue;
+  if ((action.authorizedEpoch ?? null) !== null || action.studioWorkId !== undefined || action.releaseHoldId !== undefined) continue;
+  const unit = studioUnitOf(payload.unitId);
+  if (unit === null) continue;
+  if (action.status === "running" && !(action.expiresAtMs !== null && action.expiresAtMs <= loop.rt.clock() - loop.rt.maxClockSkewMs)) continue;
+  const live = freeGateBindingOf(view.state, unit, payload.gate);
+  if (live.ok && digestOf(live.binding) === digestOf(payload.binding) && (view.evaluation === null || await refreshMayRun(loop, view, view.evaluation, unit, payload.gate))) continue;
+  try {
+   await loop.db.transaction(async (tx) => {
+    await assertStudioWorkActive(tx, loop.address, null);
+    const path = hostedActionPath(loop.address.accountId, action.id);
+    const current = await tx.get<Action>(path);
+    if (current === null) return;
+    // The whole document, not some of its fields: an action re-created under the same id, or one that moved in any way, is not the one that was judged obsolete.
+    if (digestOf(current) !== digestOf(action)) return;
+    const now = refreshClock(loop);
+    if (current.status === "running" && !(current.expiresAtMs !== null && current.expiresAtMs <= now - loop.rt.maxClockSkewMs)) return;
+    const productionNow = await tx.get<Production>(hostedProductionPath(loop.address.accountId, loop.address.productionId));
+    if (productionNow === null || productionNow.revision !== productionBefore.revision || digestOf(await readStudioHead(tx, loop.address)) !== headBefore) return;
+    if (!sameStudioCommitFence(await studioCommitFence(tx, loop.address), fence)) return;
+    // The fence reads above can take the rest of the window: the deadline is read again right before the delete, so a withdrawal never lands after it.
+    refreshClock(loop);
+    tx.delete(path);
+   });
+  } catch (error) {
+   if (error instanceof StudioWakeDeferred) { loop.deferred = true; return; }
+   throw error;
+  }
+ }
+}
+
+/**
+ * Refreshes only stale free instrument evidence. It never starts an agent read, paid model step, replan or decision. With `untilMs`, no
+ * claim is taken and no instrument is dispatched once the clock reaches it, and the result says `deferred` when a check that was owed was left for that reason.
+ */
+export async function refreshStudioChecks(db: StateDatabase, address: StudioAddress, runtime: StudioAdvanceRuntime & { readonly untilMs?: number }): Promise<StudioAdvance & { readonly deferred?: true }> {
  const fenced = await fenceStudioWorkDatabase(db, address, runtime.expectedEpoch);
  db = fenced.db;
  await requireStudio(db, address);
- const loop: Loop = { db, address, epoch: fenced.epoch, rt: resolve(runtime), actions: [], waiting: [], intentStarted: false, ...(runtime.scope === undefined ? {} : { scope: runtime.scope }) };
- const initial = await currentView(loop);
- if (initial.evaluation !== null) {
-  for (const evaluated of initial.evaluation.units) {
-   const unit = evaluated.unit;
-   const gates = [...new Set(studioEvidenceNodes(initial.state).filter((node) => node.unitKind === unit.kind && node.authority === "instrument"
-    && Object.hasOwn(STUDIO_INSTRUMENTS, node.instrument)).map((node) => node.gate))];
-   for (const gate of gates) {
-    const view = await currentView(loop);
-    if (!view.state.policy.gates.some((record) => record.unitKind === unit.kind && record.gate === gate && record.authorities.includes("instrument"))) continue;
-    const nodes = nodesOfCost(view.state, unit, gate, "free");
-    if (nodes.length === 0 || !requiredArtifactsCurrent(view.state, nodes)) continue;
-    const bound = view.evaluation?.units.find((item) => item.unit.id === unit.id)?.instrumentBindings[gate]?.free;
-    if (bound === undefined || instrumentEvidenceOn(view, unit, gate, "free", bound).length > 0) continue;
-    const outstanding = await outstandingGateActions(loop);
-    const pending = outstanding.find((action) => {
-     const payload = payloadOf(action, address.productionId);
-     return payload !== null && payload.authority === "instrument" && payload.unitId === unit.id
-      && payload.gate === gate && payload.cost === "free" && digestOf(payload.binding) === digestOf(bound);
-    });
-    if (pending !== undefined) {
-     await claimAndRun(loop, pending, gate, "instrument", true);
-    } else {
-     if (loop.epoch === null) {
-      const action = await enqueueGate(loop, gate, "instrument", unit, "free");
-      if (action !== null) await claimAndRun(loop, action, gate, "instrument", true);
-     }
-    }
+ const loop: Loop = { db, address, epoch: fenced.epoch, rt: resolve(runtime), actions: [], waiting: [], intentStarted: false, refresh: true, attempted: runtime.refreshAttempts?.attempted ?? new Set<string>(), ...(runtime.untilMs === undefined ? {} : { untilMs: runtime.untilMs }), ...(runtime.scope === undefined ? {} : { scope: runtime.scope }) };
+ // A check that runs can move the binding of a check that depends on it (a take reads its still's approval), so the pass repeats until it runs nothing. A check the refresh already ran in
+ // this incarnation and did not record is attempted never again: it stays owed.
+ let passes = 0, lastPassRan = false;
+ for (; passes < STUDIO_REFRESH_MAX_PASSES && loop.deferred !== true; passes++) {
+  // The deadline is checked before anything else of a pass: before the withdrawal, the scan and the clearing of the waits, so a wait an earlier attempt recorded survives it.
+  if (loop.untilMs !== undefined && loop.rt.clock() >= loop.untilMs) { loop.deferred = true; break; }
+  lastPassRan = false;
+  await withdrawObsoleteFreeActions(loop);
+  if (loop.deferred === true) break;
+  const view = await currentView(loop);
+  if (view.evaluation === null) break;
+  // An action already enqueued for a live binding runs first: while it is outstanding no other check can be enqueued.
+  const owedNow: { readonly unit: StudioUnitRef; readonly gate: string; readonly pending: Action | undefined }[] = [];
+  for (const evaluated of view.evaluation.units) {
+   for (const gate of freeInstrumentGatesOf(view.state, evaluated.unit)) {
+    const owedCheck = await owedFreeCheck(loop, evaluated.unit, gate);
+    if (owedCheck !== null && !owedCheck.attempted) owedNow.push({ unit: evaluated.unit, gate, pending: owedCheck.pending });
    }
   }
+  if (owedNow.length === 0) break;
+  owedNow.sort((a, b) => Number(a.pending === undefined) - Number(b.pending === undefined));
+  loop.waiting = [];
+  const movedBefore = loop.moved ?? 0;
+  const ranBefore = loop.actions.length;
+  for (const { unit, gate } of owedNow) {
+   const owedCheck = await owedFreeCheck(loop, unit, gate);
+   if (owedCheck === null || owedCheck.attempted) continue;
+   if (loop.untilMs !== undefined && loop.rt.clock() >= loop.untilMs) {
+    loop.deferred = true;
+    break;
+   }
+   const pending = owedCheck.pending;
+   if (pending !== undefined) {
+    await claimAndRun(loop, pending, gate, "instrument", true);
+   } else if (loop.epoch === null) {
+    const action = await enqueueGate(loop, gate, "instrument", unit, "free");
+    if (action !== null) await claimAndRun(loop, action, gate, "instrument", true);
+   }
+   if (loop.deferred === true) break;
+  }
+  lastPassRan = loop.actions.length > ranBefore || (loop.moved ?? 0) > movedBefore;
+  if (!lastPassRan) break;
  }
+ // A dependency chain longer than the pass limit is continued by the next visit, not abandoned: the pass that ran the last allowed round ran something, and more may now be owed.
+ if (loop.deferred !== true && passes >= STUDIO_REFRESH_MAX_PASSES && lastPassRan) loop.deferred = true;
  await assertStudioWorkActive(db, address, loop.epoch);
  const pointer = await readStudioPlanPointer(db, address);
- return { passes: 1, intentStarted: false, planRevision: pointer?.revision ?? null, actions: loop.actions, waiting: loop.waiting };
+ return { passes: 1, intentStarted: false, planRevision: pointer?.revision ?? null, actions: loop.actions, waiting: loop.waiting, ...(loop.deferred === true ? { deferred: true as const } : {}) };
+}
+
+/**
+ * One transaction that ends the refresh's attempt at a check that did not pass: the production is present and not terminal, the work epoch is the lease's, the action is held under exactly this
+ * lease (epoch, owner, claim id, work epoch, unexpired: assertStudioLease) and unpaid, the attempt is recorded, and the action is deleted. Reads come before writes. A lease that lapsed and was
+ * taken over cannot delete its replacement's action or write a receipt: the whole transaction fails and the caller releases what it holds (nothing, then).
+ */
+async function withdrawRefreshAttempt(db: StateDatabase, address: StudioAddress, lease: Lease, rt: Resolved): Promise<void> {
+ try {
+  await db.transaction(async (tx) => {
+   const production = await tx.get<Production>(hostedProductionPath(address.accountId, address.productionId));
+   if (production === null || production.status === "completed" || production.status === "cancelled") throw new StateConflict("production is terminal or absent");
+   await assertStudioWorkActive(tx, address, lease.workEpoch ?? null);
+   const path = hostedActionPath(address.accountId, lease.actionId);
+   const current = await tx.get<Action>(path);
+   assertStudioLease(current, lease, address.productionId, rt.clock(), rt.maxClockSkewMs);
+   if (current.paid) throw new StateConflict("a paid action is never withdrawn");
+   await rt.refreshAttempts?.record(tx, lease.actionId);
+   tx.delete(path);
+  });
+ } catch (error) {
+  if (error instanceof StateConflict) throw new StudioWakeDeferred();
+  throw error;
+ }
 }
 
 /** The outcome of a gate action whose binding moved, or whose binding is unavailable now (L52). */
@@ -1063,10 +1356,12 @@ export function instrumentOutcome(state: StudioBindingState, unitInput: UnitKind
    const scope: StudioMeasureScope | undefined = options.scope === undefined ? undefined
     : { ...options.scope, node, step: studioDigest({ actionId, instrument: node.instrument, medium, files: subject.files.map((file) => file.digest), checks }) };
    parts.push(Promise.resolve().then(() => entry.operation(subject, { measure, checks, judge, ...(scope === undefined ? {} : { scope }) })).then((measured): StudioInstrumentCheck[] => {
-    if ("unavailable" in measured) return [{
-     instrument: node.instrument, check: "measure", medium, result: "held", reasons: [measured.unavailable],
-     ...(standing.decides === false ? { decides: false as const } : {})
-    }];
+    if ("unavailable" in measured) {
+     return [{
+      instrument: node.instrument, check: "measure", medium, result: "held", reasons: [measured.unavailable],
+      ...(standing.decides === false ? { decides: false as const } : {})
+     }];
+    }
     const reported: StudioInstrumentCheck[] = measured.checks.map((check) => {
      const checkStanding = studioCheckStanding({
       node, medium, release, confirmed, judgeModel: check.measured.read, catalog,
@@ -1082,10 +1377,14 @@ export function instrumentOutcome(state: StudioBindingState, unitInput: UnitKind
      reported.push({ instrument: node.instrument, check: "judge", medium, result: "held", reasons: ["judge_mismatch: the read does not match the confirmed judge"] });
     }
     return reported;
-   }).catch(() => [{
-    instrument: node.instrument, check: "run", medium, result: "held", reasons: [`instrument_error: ${node.instrument} threw`],
-    ...(standing.decides === false ? { decides: false as const } : {})
-   }]));
+   }).catch((error: unknown) => {
+    // A refresh whose deadline passed before this request was sent sent nothing: the whole check is deferred, never recorded as a held verdict.
+    if (error instanceof StudioSendCutoff) throw error;
+    return [{
+     instrument: node.instrument, check: "run", medium, result: "held" as const, reasons: [`instrument_error: ${node.instrument} threw`],
+     ...(standing.decides === false ? { decides: false as const } : {})
+    }];
+   }));
   }
  }
  const finish = (groups: StudioInstrumentCheck[][]): StudioGateOutcome => {
@@ -1101,7 +1400,14 @@ export function instrumentOutcome(state: StudioBindingState, unitInput: UnitKind
    ...(checks.length > 0 && deciding.length === 0 ? { decides: false as const } : {})
   };
  };
- if (parts.some((part) => part instanceof Promise)) return Promise.all(parts).then(finish);
+ if (parts.some((part) => part instanceof Promise)) {
+  // Every part is waited for before the outcome, or its failure, is returned: a request already sent finishes (or reaches its own deadline) while the claim that sent it is still held, so no other sweep claims the action and sends it again.
+  return Promise.allSettled(parts).then((settled) => {
+   const failed = settled.find((part): part is PromiseRejectedResult => part.status === "rejected");
+   if (failed !== undefined) throw failed.reason;
+   return finish(settled.map((part) => (part as PromiseFulfilledResult<StudioInstrumentCheck[]>).value));
+  });
+ }
  return finish(parts as StudioInstrumentCheck[][]);
 }
 
@@ -1113,10 +1419,19 @@ export function instrumentOutcome(state: StudioBindingState, unitInput: UnitKind
 export async function runStudioGate(db: StateDatabase, address: StudioAddress, lease: Lease, expectedRevision: number, runtime: StudioAdvanceRuntime): Promise<StudioGateFinished> {
  const fenced = await fenceStudioWorkDatabase(db, address, runtime.expectedEpoch);
  await assertStudioWorkActive(fenced.db, address, lease.workEpoch ?? null);
- return runGate(fenced.db, address, lease, expectedRevision, resolve(runtime), undefined, fenced.epoch, undefined, runtime.scope);
+ try { return await runGate(fenced.db, address, lease, expectedRevision, resolve(runtime), undefined, fenced.epoch, undefined, runtime.scope); }
+ catch (error) {
+  // A refused finish leaves the claim this caller took: it is released here, so the exact lease is not held until it expires.
+  if (error instanceof StudioDrainRefused) {
+   const repository = new ProductionRepository(db, address.accountId, { maxClockSkewMs: runtime.maxClockSkewMs, clock: runtime.clock ?? Date.now });
+   const current = await repository.getProduction(address.productionId);
+   if (current !== null) await repository.release(address.productionId, current.revision, lease).catch(() => undefined);
+  }
+  throw error;
+ }
 }
 
-async function runGate(db: StateDatabase, address: StudioAddress, lease: Lease, expectedRevision: number, rt: Resolved, knownCalls: StudioConfirmedChecks | undefined, expectedEpoch: string | null, wake?: { readonly reviewed: StudioResumeGate; readonly untilMs: number }, scope?: StudioReplayScope): Promise<StudioGateFinished> {
+async function runGate(db: StateDatabase, address: StudioAddress, lease: Lease, expectedRevision: number, rt: Resolved, knownCalls: StudioConfirmedChecks | undefined, expectedEpoch: string | null, wake?: { readonly reviewed: StudioResumeGate; readonly untilMs: number }, scope?: StudioReplayScope, refresh?: { readonly untilMs: number | undefined }): Promise<StudioGateFinished> {
  await assertStudioWorkActive(db, address, expectedEpoch);
  await assertStudioWorkActive(db, address, lease.workEpoch ?? null);
  const action = await db.get<Action>(hostedActionPath(address.accountId, lease.actionId));
@@ -1128,17 +1443,24 @@ async function runGate(db: StateDatabase, address: StudioAddress, lease: Lease, 
  if (unit === null) throw new StudioControllerRefused("unknown unit", [`action ${lease.actionId} names no studio unit`]);
  const fence = await studioCommitFence(db, address);
  // The state the gate was enqueued on: the evaluated one. A take gate's `@approved` still and a cut gate's accepted takes exist only in the evaluation's qualified table, so a plain binding state could neither rebuild their binding nor give an instrument its subject.
- const state = (await readStudioProductionView(db, address, rt.release)).state;
+ const view = await readStudioProductionView(db, address, rt.release);
+ const state = view.state;
  const selected = payload.authority === "instrument" && payload.cost !== undefined ? nodesOfCost(state, unit, payload.gate, payload.cost) : undefined;
  const group = selected === undefined ? undefined : { cost: payload.cost!, instruments: selected.map((node) => node.instrument) };
  const aggregate = payload.authority === "instrument" && payload.cost === undefined && nodesOfCost(state, unit, payload.gate, "judged").length === 0
   ? studioGateBinding(state, unit, payload.gate) : null;
- const live = aggregate !== null && aggregate.ok && digestOf(aggregate.binding) === digestOf(payload.binding)
-  ? aggregate : studioGateBinding(state, unit, payload.gate, payload.authority, group);
+ const live = payload.authority === "instrument" && payload.cost === "free" ? freeGateBindingOf(state, unit, payload.gate)
+  : aggregate !== null && aggregate.ok && digestOf(aggregate.binding) === digestOf(payload.binding)
+   ? aggregate : studioGateBinding(state, unit, payload.gate, payload.authority, group);
  const moved = !live.ok || digestOf(live.binding) !== digestOf(payload.binding);
- if (wake !== undefined) {
+ // A refresh never settles an action whose binding moved: it releases the claim, and the next pass withdraws the action. Nothing is recorded on a binding nobody reads.
+ if (moved && refresh !== undefined) throw new StudioRefreshMoved();
+ // The fresh read for the claimed binding no longer permits the gate (an upstream check lost its pass since the scan): release and defer, no measurement, no delete, no receipt.
+ if (refresh !== undefined && payload.authority === "instrument" && view.evaluation !== null && !gateMayRun(view, view.evaluation, unit, payload.gate)) throw new StudioRefreshNotRunnable();
+ const stopAt = wake?.untilMs ?? refresh?.untilMs;
+ if (stopAt !== undefined) {
   await assertStudioWorkActive(db, address, expectedEpoch);
-  if (rt.clock() >= wake.untilMs) throw new StudioWakeDeferred();
+  if (rt.clock() >= stopAt) throw new StudioWakeDeferred();
  }
  let outcome: StudioGateOutcome;
  if (moved) {
@@ -1148,20 +1470,46 @@ async function runGate(db: StateDatabase, address: StudioAddress, lease: Lease, 
  } else {
   if (!await gateAuthorized(db, address, action!, expectedEpoch, scope, wake?.reviewed)) throw new StudioWakeDeferred();
   const confirmed = knownCalls ?? await loadStudioCheckCalls(db, rt.release, rt.deps.catalog ?? []);
-  if (wake !== undefined) {
+  // Finished-render evidence is read for the binding this claim runs, after it was claimed and found live, never earlier: an assembly that became runnable only in this call (the cut lock passed a moment ago) has no evidence from a scan that excluded it.
+  const evidence = payload.gate === "assembly" ? rt.editorialEvidence ?? await rt.editorialEvidenceFor?.(state) : undefined;
+  // The eligibility read accepted a render that this read cannot supply (a later media read failed): the claim is released and nothing is recorded, so the check's only attempt is not spent on it.
+  if (refresh !== undefined && payload.gate === "assembly" && evidence === undefined) throw new StudioRefreshNotRunnable();
+  if (stopAt !== undefined) {
    await assertStudioWorkActive(db, address, expectedEpoch);
-   if (rt.clock() >= wake.untilMs) throw new StudioWakeDeferred();
+   if (rt.clock() >= stopAt) throw new StudioWakeDeferred();
   }
-  const measuredState = payload.gate === "assembly" && rt.editorialEvidence !== undefined ? { ...state, editorialEvidence: rt.editorialEvidence } : state;
-  outcome = await instrumentOutcome(measuredState, unit, payload.gate, lease.actionId, rt.release, rt.deps,
-   { confirmed, scope: { address, claim: { lease, expectedRevision }, fence }, ...(selected === undefined ? {} : { nodes: selected }), ...(rt.measure === undefined ? {} : { measure: rt.measure }) });
+  const measuredState = evidence !== undefined ? { ...state, editorialEvidence: evidence } : state;
+  const measureInstruments = () => Promise.resolve(instrumentOutcome(measuredState, unit, payload.gate, lease.actionId, rt.release, rt.deps,
+   { confirmed, scope: { address, claim: { lease, expectedRevision }, fence }, ...(selected === undefined ? {} : { nodes: selected }), ...(rt.measure === undefined ? {} : { measure: rt.measure }) }));
+  // A refresh starts no request once its deadline has passed, once a later deploy has superseded the process, or once its claim is gone. The port asks for this at the last
+  // boundary before the request, inside the consent read, and again for the deadline after that read: a failed admission turns into a deferral (the claim is released and no
+  // verdict is recorded). A request admitted before the move may complete; what it measured is never recorded. A measurement that could not be made is not recorded either:
+  // the action is deleted under the refresh's lease and its id receipted (the refresh records passes only), and the check stays owed for the owner's next act.
+  const admit = async (reader: Pick<StateTransaction, "get">): Promise<void> => {
+   if (rt.rolloutFence !== undefined && !await rt.rolloutFence(reader)) throw new StudioSendCutoff("a later deploy superseded this process before the request was sent");
+   const held = await reader.get<Action>(hostedActionPath(address.accountId, lease.actionId));
+   if (held === null || held.status !== "running" || held.claimId !== lease.claimId || held.expiresAtMs === null || held.expiresAtMs <= rt.clock() - rt.maxClockSkewMs) throw new StudioSendCutoff("the refresh's claim is no longer held");
+  };
+  try {
+   outcome = refresh === undefined ? await measureInstruments() : await withStudioSendCutoff({ untilMs: refresh.untilMs ?? Number.POSITIVE_INFINITY, clock: rt.clock, admit }, measureInstruments);
+  } catch (error) {
+   if (error instanceof StudioSendCutoff) throw new StudioWakeDeferred();
+   throw error;
+  }
+  // The refresh records a pass and nothing else: a fail, a hold or an unavailable check is deleted under the refresh's lease and listed, and stays owed for the owner's next act.
+  if (refresh !== undefined && outcome.result !== "pass") {
+   await withdrawRefreshAttempt(db, address, lease, rt);
+   throw new StudioRefreshNotPassed();
+  }
  }
  return finishStudioGateAction(db, address, { lease, expectedRevision, outcome }, {
   clock: rt.clock, maxClockSkewMs: rt.maxClockSkewMs, fence, expectedEpoch,
-  ...((wake !== undefined || scope !== undefined || (expectedEpoch !== null && action!.authorizedEpoch !== expectedEpoch)) ? { preservePlanOnFinish: true } : {}),
+  ...((wake !== undefined || scope !== undefined || refresh !== undefined || (expectedEpoch !== null && action!.authorizedEpoch !== expectedEpoch)) ? { preservePlanOnFinish: true } : {}),
   within: async (tx) => {
    const current = await tx.get<Action>(hostedActionPath(address.accountId, lease.actionId));
    if (current === null || current.fingerprint !== action!.fingerprint || !await gateAuthorized(tx, address, current, expectedEpoch, scope, wake?.reviewed)) throw new StudioWakeDeferred();
+   // A service process refuses an ordinary moved-binding result, and releases its claim, when the drain record names another release's incarnation than its own: it is a stalled handler of an earlier release, and the new release measures that check itself.
+   if (moved && refresh === undefined && rt.drainGuard === true && !await studioDrainAllowsFinish(tx, studioDigest(rt.release))) throw new StudioDrainRefused();
   },
  });
 }

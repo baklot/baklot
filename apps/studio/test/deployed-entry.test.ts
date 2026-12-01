@@ -14,7 +14,8 @@ import { readDeployedConfig } from "../server/config.ts";
 import type { StudioSecretReader } from "../server/deps.ts";
 import { studioCookieName, type StudioRouteModule } from "../server/http.ts";
 import { startDeployedStudio, type DeployedInjection, type DeployedStudio } from "../server/main.ts";
-import { MASTER, REVISION, RESEND, deployedEnv, type Env } from "./deployed-env.ts";
+import { createLocalSweeper, type StudioLocalSweeper } from "../server/local-sweeper.ts";
+import { MASTER, PUBLIC_ORIGIN, REVISION, RESEND, deployedEnv, type Env } from "./deployed-env.ts";
 import { closeServer, listenLoopback, loopbackRequest, testDeps } from "./support.ts";
 import { testBundleDirectory } from "./bundle.ts";
 
@@ -410,5 +411,39 @@ describe("studio deployed entry", () => {
     } finally {
       await closeServer(server);
     }
+  });
+
+  describe("the scheduler's sweep route", () => {
+    const NOW = Date.now();
+    async function sweepWith(injected: Partial<DeployedInjection>, token: (sweeper: StudioLocalSweeper) => string) {
+      const sweeper = createLocalSweeper();
+      const studio = await startDeployedStudio(deployedEnv({ PORT: String(await freePort()), STUDIO_BUNDLE_DIR: await BUNDLE, STUDIO_SWEEPER_EMAIL: sweeper.email }), {
+        openDatabase: fakeFirestore().openDatabase, secrets: fakeSecrets({ [MASTER]: MASTER_BYTES }),
+        vendorFetch: sweeper.certs.fetch, clock: { now: () => NOW }, ...injected,
+      });
+      try {
+        return await loopbackRequest(studio.port, { method: "POST", path: "/__work/sweep", headers: { authorization: `Bearer ${token(sweeper)}` } });
+      } finally {
+        await studio.close();
+      }
+    }
+    const audience = `${PUBLIC_ORIGIN}/__work/sweep`;
+
+    test("with the accounts reader the sweep runs the release refresh: its report is not unavailable", async () => {
+      const response = await sweepWith({ studioAccountsPage: async () => [] }, (sweeper) => sweeper.token(audience, NOW));
+      expect(response.status).toBe(200);
+      expect(JSON.parse(response.body)).toMatchObject({ refresh: { state: "complete", refreshed: 0, failed: 0 } });
+    });
+
+    test("without the accounts reader the refresh reports unavailable, as an app with no directory does", async () => {
+      const response = await sweepWith({}, (sweeper) => sweeper.token(audience, NOW));
+      expect(response.status).toBe(200);
+      expect(JSON.parse(response.body)).toMatchObject({ refresh: { state: "unavailable" } });
+    });
+
+    test("a token minted for another audience is refused", async () => {
+      const response = await sweepWith({ studioAccountsPage: async () => [] }, (sweeper) => sweeper.token("https://elsewhere.example/__work/sweep", NOW));
+      expect(response.status).toBe(401);
+    });
   });
 });
