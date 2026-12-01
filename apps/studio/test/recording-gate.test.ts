@@ -36,7 +36,7 @@ const uploadPath = (id: string) => `/api/studio/productions/${id}/recordings/int
 
 type Block = { readonly type: string; readonly text?: string; readonly head?: readonly string[]; readonly items?: readonly { readonly action: string | null }[]; readonly rows?: readonly (readonly string[])[] };
 type LibraryJson = { readonly items: { readonly artifactId: string; readonly held: string | null; readonly details: string[]; readonly media: { readonly url: string } | null }[] };
-type StageJson = { readonly status: { readonly stamp: string; readonly line: string }; readonly call: { readonly kind: string }; readonly made: { readonly blocks: readonly Block[] } };
+type StageJson = { readonly status: { readonly stamp: string; readonly line: string }; readonly call: { readonly kind: string; readonly line: string }; readonly made: { readonly blocks: readonly Block[] } };
 
 /** A compiled audio production whose intent is locked, so its Recording and Pages stages open. */
 async function lockedWorld(options: Parameters<typeof audioRecordingFixture>[0] = {}) {
@@ -219,6 +219,28 @@ async function takeWorld(consent: "covered" | "withdrawn", recording: "open" | "
 }
 
 describe("closed recording surfaces", () => {
+  test.each([
+    ["voice", STUDIO_RECORDINGS_CLOSED_LINE],
+    ["pages", STUDIO_RECORDINGS_CLOSED_WORDS],
+    ["cut-review", STUDIO_RECORDING_CLOSED_HELD_LINE],
+    ["mix", STUDIO_RECORDING_CLOSED_HELD_LINE],
+    ["cut", STUDIO_RECORDING_CLOSED_HELD_LINE],
+  ])("closed store uses the correct held words for %s", async (id, line) => {
+    const { w } = await takeWorld("covered", "closed");
+    try {
+      const deps = testDeps({ db: w.db, clock: { now: AUDIO_CLOCK } });
+      const owner = await signIn(deps, w.address.accountId);
+      await withServer(deps, [stageRoutes(w.rt)], async (port) => {
+        const response = await loopbackRequest(port, { method: "GET", path: `/api/studio/productions/${w.address.productionId}/stages/${id}`, headers: { cookie: owner.cookie } });
+        expect(response.status).toBe(200);
+        const view = JSON.parse(response.body) as StageJson;
+        expect(view.status).toMatchObject({ stamp: "held", line });
+        expect(view.call).toMatchObject({ kind: "waiting", line });
+        expect(view.made.blocks[0]).toEqual({ type: "read", text: line });
+      });
+    } finally { await w.close(); }
+  });
+
   test.each(["open", "closed"] as const)("a take whose consent is withdrawn keeps the withdrawal words while recording is %s", async (recording) => {
     const { w, added } = await takeWorld("withdrawn", recording);
     try {
@@ -229,6 +251,14 @@ describe("closed recording surfaces", () => {
         const stage = async (id: string) => JSON.parse((await loopbackRequest(port, { method: "GET", path: `${root}/stages/${id}`, headers: { cookie: owner.cookie } })).body) as StageJson;
         const voice = await stage("voice");
         expect(voice.status).toMatchObject({ stamp: "held", line: STUDIO_RECORDING_HELD_LINE });
+        if (recording === "closed") {
+          expect(voice.made.blocks).toContainEqual({ type: "read", text: STUDIO_RECORDINGS_CLOSED_LINE });
+          expect(voice.made.blocks.some((block) => block.type === "uploads")).toBe(false);
+          expect(JSON.stringify(voice.made)).not.toMatch(/add (a |the |their )?(new )?recording|replace/i);
+        } else {
+          expect(voice.made.blocks.some((block) => block.type === "uploads")).toBe(true);
+          expect(JSON.stringify(voice.made)).toMatch(/add the new recording/i);
+        }
         expect(JSON.stringify(voice)).not.toContain(STUDIO_RECORDINGS_CLOSED_WORDS);
         const pages = await stage("pages");
         expect(pages.status).toMatchObject({ stamp: "held", line: STUDIO_RECORDING_HELD_LINE });
