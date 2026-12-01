@@ -19,9 +19,11 @@ import { STUDIO_CHANGE_REQUEST_SENT_FORMAT, STUDIO_GATE_ACTION_KIND, STUDIO_INTE
 import type { StudioAgentWorkIndex, StudioAgentWorkRecord } from "../../../../core/src/studio/agent-work.ts";
 import { parseStudioIndex, studioIndexPath } from "./production-index.ts";
 import { readStudioArchived, studioArchivedPath, STUDIO_ARCHIVED_FORMAT, type StudioArchivedEntry } from "./production-listing.ts";
+import { isImportedState } from "./imported-kind.ts";
+import { readImportedSettingsSource } from "./imported.ts";
 import { readStudioLedger } from "./provider-views.ts";
 import { abandonStudioStaleReviewWork, inspectStudioReviewArchive, recoverStudioReviewWork } from "./review-media.ts";
-import { readStudioWorkFence, STUDIO_RESUME_HOLD_FORMAT, studioResumeHoldPath, type StudioResumeHold } from "./resume-hold.ts";
+import { readStudioResumeHold, readStudioWorkFence, STUDIO_RESUME_HOLD_FORMAT, studioResumeHoldPath, type StudioResumeHold } from "./resume-hold.ts";
 import { studioSendPermitsBlockArchive } from "./send-permit.ts";
 import { withStudioSpendRead } from "./spend.ts";
 import { loadStudioStageRegistry } from "./stage-registry.ts";
@@ -215,6 +217,39 @@ export async function pauseStudioProduction(rt: StudioRuntime, address: StudioAd
 
 type StudioOwnerFence = (tx: StateTransaction) => Promise<boolean>;
 
+/**
+ * An import is a completed record that nothing can start, spend, send or resume, so Archive and Restore only change whether it is listed: no work hold
+ * (there is no work to hold, and a hold would stay held after Restore), no readiness receipt (the importer is not a runtime that follows the hold
+ * protocol, and the production has no budget for the work checks to read) and no writer cutover. The archive document is the whole change.
+ */
+async function setImportedArchived(rt: StudioRuntime, address: StudioAddress, person: StudioPerson, ownerFence?: StudioOwnerFence): Promise<{ readonly changed: boolean }> {
+  if (ownerFence !== undefined && typeof ownerFence !== "function") throw new StateConflict("invalid archive owner fence");
+  const changed = await rt.db.transaction(async (tx) => {
+    if (ownerFence !== undefined && !await ownerFence(tx)) throw new StudioArchiveRefused("not_found");
+    const [index, archived, production] = await Promise.all([
+      tx.get<unknown>(studioIndexPath(address.accountId)), readStudioArchived(tx, address.accountId),
+      tx.get<Production>(hostedProductionPath(address.accountId, address.productionId)),
+    ]);
+    if (!listed(index, address.productionId) || production === null || production.id !== address.productionId || !isImportedState(production.state)) throw new StudioArchiveRefused("not_found");
+    return importedVisibility(tx, rt, address, person, true, archived);
+  });
+  return { changed };
+}
+
+/** The change itself, inside a transaction that has read the listing, the archive and the production. Whether it changed anything is what it returns. */
+async function importedVisibility(tx: StateTransaction, rt: StudioRuntime, address: StudioAddress, person: StudioPerson, archive: boolean, archived: ReadonlyMap<string, StudioArchivedEntry>): Promise<boolean> {
+  if (archived.has(address.productionId) === archive) return false;
+  // An import never has a hold. One that is there is not something this branch understands.
+  if (await readStudioResumeHold(tx, address) !== null) throw new StudioArchiveRefused("not_ready");
+  const next = new Map(archived);
+  if (archive) next.set(address.productionId, { productionId: address.productionId, archivedAt: new Date(nowOf(rt)).toISOString(), archivedBy: person });
+  else next.delete(address.productionId);
+  const document = archiveDocument(next);
+  assertStateMutationBudget([document]);
+  tx.set(studioArchivedPath(address.accountId), document);
+  return true;
+}
+
 async function holdStudioProduction(rt: StudioRuntime, address: StudioAddress, person: StudioPerson, act: "archive" | "pause", ownerFence?: StudioOwnerFence): Promise<{ readonly changed: boolean }> {
   owner(address.accountId, person);
   if (ownerFence !== undefined && typeof ownerFence !== "function") throw new StateConflict("invalid archive owner fence");
@@ -223,6 +258,7 @@ async function holdStudioProduction(rt: StudioRuntime, address: StudioAddress, p
   const attemptedRecoveries = new Set<string>();
   for (; ;) {
     const before = await rt.db.get<Production>(productionPath);
+    if (before !== null && before.id === address.productionId && act === "archive" && isImportedState(before.state)) return setImportedArchived(rt, address, person, ownerFence);
     if (before === null || before.id !== address.productionId) throw new StudioArchiveRefused("not_found");
     const actions = await rt.db.listActions(hostedAccountKey(address.accountId), address.productionId);
     const result = await rt.db.transaction(async (tx): Promise<"changed" | "unchanged" | "moved" | "cleanup" | { reviewBusy: true; epoch: string | null; launchUnresolved: boolean; launches: readonly string[] } | { recover: readonly string[]; epoch: string | null }> => {
@@ -443,6 +479,7 @@ export async function restoreStudioProduction(rt: StudioRuntime, address: Studio
       tx.get<Production>(hostedProductionPath(address.accountId, address.productionId)),
     ]);
     if (!listed(index, address.productionId) || production === null || production.id !== address.productionId) throw new StudioArchiveRefused("not_found");
+    if (isImportedState(production.state)) return importedVisibility(tx, rt, address, person, false, archived);
     const entry = archived.get(address.productionId);
     if (entry === undefined) return false;
     if (!await hasStudioHoldWriterCutover(rt, tx)) throw restoreNotReady();
@@ -512,6 +549,12 @@ export async function readStudioArchivedView(rt: StudioRuntime, accountId: strin
   entries.sort((a, b) => b.archivedAt.localeCompare(a.archivedAt) || a.productionId.localeCompare(b.productionId));
   const items = await Promise.all(entries.map(async ({ productionId, archivedAt }): Promise<StudioArchivedItem> => {
     const address = { accountId, productionId };
+    const stored = await rt.db.get<Production>(hostedProductionPath(accountId, productionId));
+    if (stored !== null && stored.id === productionId && isImportedState(stored.state)) {
+      // An import has no budget, commission or brief: its title, form and spend on record are what its own settings page reads.
+      const source = await readImportedSettingsSource(rt.db, address);
+      return { productionId, title: source.title, formWord: source.state.form === null ? "" : loadStudioStageRegistry().frame.formWords[source.state.form], archivedAt, spend: source.spend };
+    }
     const [production, title, commission, brief, spend] = await Promise.all([
       rt.db.get<Production>(hostedProductionPath(accountId, productionId)), readStudioTitle(rt.db, address),
       readStudioCommission(rt.db, address), readStudioArtifact(rt.db, { ...address, artifactId: "brief" }),
