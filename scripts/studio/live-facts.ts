@@ -45,6 +45,36 @@ export async function describeStudioResource(input: {
   return raw;
 }
 
+/** The one ready revision receiving all traffic, or null if the service is not fully converged. */
+export function readyStudioRevision(service: Record<string, unknown>): string | null {
+  const status = isRecord(service.status) ? service.status : null;
+  if (status === null || typeof status.latestReadyRevisionName !== "string"
+    || status.latestReadyRevisionName === "" || status.latestCreatedRevisionName !== status.latestReadyRevisionName
+    || !Array.isArray(status.traffic) || !Array.isArray(status.conditions)) return null;
+  const ready = status.conditions.some((condition) => isRecord(condition) && condition.type === "Ready" && condition.status === "True");
+  const traffic = status.traffic.filter(isRecord);
+  if (!ready || traffic.length !== status.traffic.length) return null;
+  let total = 0;
+  for (const item of traffic) {
+    const percent = item.percent ?? 0;
+    if (typeof percent !== "number" || !Number.isFinite(percent) || percent < 0) return null;
+    if (percent > 0 && item.revisionName !== status.latestReadyRevisionName) return null;
+    total += percent;
+  }
+  return total === 100 ? status.latestReadyRevisionName : null;
+}
+
+/** Read the sole container from a Cloud Run v1 service or job description. */
+export function studioResourceContainer(resource: Record<string, unknown>, kind: "service" | "job"): Record<string, unknown> | null {
+  let current: unknown = resource;
+  for (const name of kind === "service" ? ["spec", "template", "spec", "containers"] : ["spec", "template", "spec", "template", "spec", "containers"]) {
+    if (!isRecord(current)) return null;
+    current = current[name];
+  }
+  if (!Array.isArray(current) || current.length !== 1 || !isRecord(current[0])) return null;
+  return current[0];
+}
+
 /** The release key the live sweep records its refresh cursor under: the digest of the release this checkout generates. */
 export function studioReleaseKey(): string {
   return studioDigest(STUDIO_GATE_RELEASE);
