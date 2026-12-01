@@ -4,7 +4,7 @@ import { setAgentExecutor } from "../../src/hosted/studio/agent-executor.ts";
 import { readAgentWork, readAgentWorkIndex } from "../../src/hosted/studio/agent-records.ts";
 import { ACCEPT_UPLOADS, ACCEPT_WRITING_COMMITS } from "./fixtures/decision-study-board-accept-writes.ts";
 import { afterEach, describe, expect, test } from "bun:test";
-import { newStudioCallBudget, readStudioCallBudget, studioActionBudgetId, STUDIO_CALL_BUDGET_FORMAT, studioCallBudgetId, studioCallBudgetPath, studioStudyBudgetId } from "../../src/hosted/studio/call-budget.ts";
+import { readStudioCallBudget, studioActionBudgetId, STUDIO_CALL_BUDGET_FORMAT, studioCallBudgetId, studioCallBudgetPath, studioStudyBudgetId } from "../../src/hosted/studio/call-budget.ts";
 import { hostedAccountKey } from "../../src/hosted/production-state.ts";
 import { productionBudgetPath, type Budget } from "../../src/hosted/budget-state.ts";
 import { STUDIO_MEDIA_ACTION_KIND } from "../../src/hosted/studio/kind.ts";
@@ -47,6 +47,7 @@ import { readStudioStageCallView, type StudioStageViewOptions, readStudioStageVi
 import { advanceStudioStudyPass } from "../../src/hosted/studio/study-work.ts";
 import { readStudioStudyRequest, studioStudyRequestPath } from "../../src/hosted/studio/study-request.ts";
 import { STUDIO_TITLE_FORMAT, studioTitlePath } from "../../src/hosted/studio/title.ts";
+import { fundedCallBudget } from "./funding.ts";
 import { withSimulatedHoldWriterCutover, wrapSimulatedMemoryDatabase } from "./fixtures/hold-cutover-simulation.ts";
 import { runtimeOver } from "./fixtures/change-harness.ts";
 import { F3_ACCOUNT_ID, F3_PRODUCTION_ID, f3Documents, f3Policy, f3Release } from "./fixtures/produce-production.ts";
@@ -252,7 +253,7 @@ async function rejectStoryboard(w: World, db: StateDatabase): Promise<string> {
     clock: w.clock, live, verifier: { verify: async () => ({ credentialId: "credential-owner" }) },
   });
   // The front door records the price the rejection was confirmed at with the decision; this lower-level path records it itself.
-  const budget = newStudioCallBudget(address, studioCallBudgetId("decision", prepared.challengeId), 100_000);
+  const budget = fundedCallBudget(address, studioCallBudgetId("decision", prepared.challengeId), 100_000);
   await db.transaction(async (tx) => { tx.create(budget.path, budget.value); });
   expect(decisions).toHaveLength(1);
   return decisions[0]!.id;
@@ -401,7 +402,7 @@ describe("decision-started storyboard study: when the board index appears", () =
     const callId = callIdOf(await studioStageCall(w.rt, address, { person, stageId: "directions", call: "accept", viewDigest: directions.viewDigest, ...(directions.startsDigest === undefined ? {} : { startsDigest: directions.startsDigest }) }, options));
     const rooted = studioCallBudgetId("stage_call", callId);
     const other = studioCallBudgetId("stage_call", "call_that_made_the_study");
-    const otherBudget = newStudioCallBudget(address, other, 100_000);
+    const otherBudget = fundedCallBudget(address, other, 100_000);
     await w.db.transaction(async (tx) => { tx.set(otherBudget.path, otherBudget.value); });
     await setAgentExecutor(w.rt, address, { person, executor: "studio", expectedRevision: 0 });
     for (let round = 0; round < 12; round++) {

@@ -1,4 +1,4 @@
-import { newStudioCallBudget, studioCallBudgetId } from "../../src/hosted/studio/call-budget.ts";
+import { studioCallBudgetId } from "../../src/hosted/studio/call-budget.ts";
 import { afterEach, describe, expect, test } from "bun:test";
 import { randomUUID } from "node:crypto";
 import { mkdtemp, rm } from "node:fs/promises";
@@ -36,6 +36,7 @@ import { planStudioStudies } from "../../src/hosted/studio/intent-generation.ts"
 import { markStudioOpenWork, STUDIO_OPEN_WORK_INDEX_PATH, studioOpenWorkKey } from "../../src/hosted/studio/open-work-index.ts";
 import { readStudioOpenWork, sweepStudioWork, type StudioWorkRuntime } from "../../src/hosted/studio/work-index.ts";
 import { STUDIO_TITLE_FORMAT, studioTitlePath } from "../../src/hosted/studio/title.ts";
+import { fundedCallBudget } from "./funding.ts";
 import { withSimulatedHoldWriterCutover } from "./fixtures/hold-cutover-simulation.ts";
 import { runtimeOver } from "./fixtures/change-harness.ts";
 import { F3_ACCOUNT_ID, F3_PRODUCTION_ID, f3Documents, f3Policy, f3Release } from "./fixtures/produce-production.ts";
@@ -125,7 +126,7 @@ async function acceptShotPlan(db: MemoryStateDatabase): Promise<void> {
   const id = "call_shot_plan";
   const call = { schemaVersion: 1, id, productionId: address.productionId, stageId: "shot-plan", call: "accept", binding, version: null, noteIds: [], actor: person, createdAt: new Date(0).toISOString() };
   // The commit also records the price the call was confirmed at; its studies wait for one.
-  const budget = newStudioCallBudget(address, studioCallBudgetId("stage_call", id), 100_000);
+  const budget = fundedCallBudget(address, studioCallBudgetId("stage_call", id), 100_000);
   await db.transaction(async (tx) => {
     tx.create(budget.path, budget.value);
     tx.set(studioStageCallPath(address, "shot-plan", id), call);
