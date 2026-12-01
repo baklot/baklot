@@ -148,6 +148,14 @@ describe("where a sign-in continues", () => {
       // A local path, with its query and fragment, is kept in its normalized form.
       expect(await continueHref("/studio/some-production?tab=a")).toBe("/studio/some-production?tab=a");
       expect(await continueHref("/a/../studio")).toBe("/studio");
+      // A fragment stays on the destination.
+      expect(await continueHref("/studio/some-production?tab=a#notes")).toBe("/studio/some-production?tab=a#notes");
+      // A double-encoded separator is path data: it is neither decoded into a slash or backslash nor read as an authority, and the result is a same-origin path.
+      for (const encoded of ["/%252f%252fevil.example", "/%255cevil.example", "/studio/%252fevil.example/%255c"]) {
+        const href = await continueHref(encoded);
+        expect({ encoded, href }).toEqual({ encoded, href: encoded });
+        expect(new URL(href ?? "", local.origin).origin).toBe(local.origin);
+      }
     });
   }, BROWSER_TIMEOUT_MS);
 });
