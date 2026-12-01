@@ -23,7 +23,6 @@ async function legacy(db: MemoryStateDatabase, productionId: string) {
   return address;
 }
 function ref(record: StudioArtifactRead) {
-function ref(record: NonNullable<Awaited<ReturnType<typeof readStudioArtifact>>>) {
   return { artifactId: "canon", revision: record.pointer.revision, digest: record.pointer.digest };
 }
 
