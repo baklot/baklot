@@ -105,7 +105,7 @@ async function seedOwnerRetry(db: MemoryStateDatabase, action: Action, selected:
   tx.set(agentWorkPath(address, work.workId), work);
   tx.set(agentExecutorPath(address.accountId), { schemaVersion: 1, revision: currentRevision, executor: current, setAt: at, setBy: actor });
   tx.set(hostedActionPath(address.accountId, action.id), {
-   ...base, authorizedEpoch: null, kind: "studio.gate", payload: { format: "studio-gate-action-v1", authority: "agent", binding }, studioWorkId: work.workId,
+   ...base, authorizedEpoch: null, kind: "studio.gate", payload: { format: "studio-gate-action-v1", authority: "agent", operationClass: "model-review", binding }, studioWorkId: work.workId,
    studioWorkHandoff: { format: "studio-work-handoff-v1", workId: work.workId, previousWorkId: previous.workId, authorizedEpoch: holdId, againId, viewDigest: previewDigest, ownerAccountId: address.accountId, executor: selected, executorRevision: 1 },
   });
  });
