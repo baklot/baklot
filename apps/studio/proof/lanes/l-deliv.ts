@@ -469,6 +469,9 @@ export async function run(stack: LaneStack): Promise<readonly string[]> {
 
     // Second version: ready to release again, the challenge is kept for the rights controls.
     const secondView = await stageJson<StudioStageView>(page, `${root}/stages/release`);
+    requireThat(secondView.status.word === "Out of date" && secondView.call.kind === "decide" && secondView.call.accept.enabled && secondView.call.sendBack.enabled,
+      `the rebuilt Release page did not offer its decision: ${JSON.stringify({ status: secondView.status, call: secondView.call })}`);
+    lines.push("rebuilt Release page: label stays Out of date and the stage call state offers Release and Send back before any round is open");
     const secondPrepare = await post(page, `${root}/stages/release/calls/prepare`, { viewDigest: secondView.viewDigest, call: "accept", tz: "UTC" });
     const second = challengeOf(secondPrepare, "second version prepare");
     lines.push("second Release version: prepare accepted (challenge issued)");

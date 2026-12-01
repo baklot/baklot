@@ -9,7 +9,7 @@ import type { PreparedStudioDecision } from "../../src/hosted/studio/review.ts";
 import { advanceFinalLock } from "../../src/hosted/studio/editorial/finishing-advance.ts";
 import { advanceStudioDeliveryWork, readLatestStudioDeliveryWork } from "../../src/hosted/studio/delivery/work.ts";
 import { studioPrepareStageDecision, studioRecordStageDecision, studioStageView, studioPinStageNote } from "../../src/hosted/studio/front-door.ts";
-import { readStudioProductionFrame, readStudioStageCallView, readStudioStageView } from "../../src/hosted/studio/stage-view.ts";
+import { readStudioProductionFrame, readStudioStageView } from "../../src/hosted/studio/stage-view.ts";
 import { loadStudioLayers } from "../../src/hosted/studio/effective.ts";
 import { readStudioLayerArtifact, sharedLayerTypes, studioLayerArtifactIndexPath, writeStudioLayerArtifacts } from "../../src/hosted/studio/scope-store.ts";
 import { MemoryStateDatabase } from "../../src/hosted/memory-state.ts";
@@ -909,22 +909,19 @@ describe("release authority against a ready production", () => {
   });
   expect(await db.get(studioSharedFreezePath(ADDRESS))).not.toBeNull();
 
+  // The entry the owner uses: the stage's call state carries the decision although no round is open yet, and the route its button calls prepares it.
+  const entryRt = fork();
+  const entry = await view(entryRt);
+  expect(entry.status.word).toBe("Out of date");
+  expect(entry.call).toMatchObject({ kind: "decide", accept: { enabled: true, label: expect.any(String) }, sendBack: { enabled: true } });
+  const entryPrepared = await studioPrepareStageDecision(entryRt, ADDRESS, { person: owner, stageId: "release", call: "accept", viewDigest: entry.viewDigest }, options());
+  expect(entryPrepared.challengeId).toEqual(expect.any(String));
+
   const sentRt = fork();
   const message = "Change the new handoff before release.";
-  // Seed the note so the regression can reach the rejection even when the stale status blocks the note control.
-  const callView = await readStudioStageCallView(sentRt, ADDRESS, owner, "release", options());
-  const noteId = "note_new_release";
-  await sentRt.db.transaction(async (tx) => {
-   tx.set(studioStageNotePath(ADDRESS, "release", noteId), {
-    schemaVersion: 1, id: noteId, productionId: ADDRESS.productionId, stageId: "release",
-    madeOn: { version: callView.version, bindingDigest: callView.binding.digest }, anchor: null,
-    author: owner, body: message, createdAt: new Date(Date.now() - 60_000).toISOString(),
-   });
-   tx.set(studioStageNotesHeadPath(ADDRESS, "release"), {
-    format: STUDIO_STAGE_NOTE_HEAD_FORMAT, productionId: ADDRESS.productionId, stageId: "release",
-    notes: [{ id: noteId, answer: false, withdrawal: false }],
-   });
-  });
+  // The note field works on the rebuilt page: the owner pins the note through the same entry the page uses.
+  const noteView = await readStudioStageView(sentRt, ADDRESS, owner, "release", options());
+  await studioPinStageNote(sentRt, ADDRESS, { person: owner, stageId: "release", viewDigest: noteView.viewDigest, body: message, expectedEpoch: null }, options());
   await record(sentRt, await prepare(sentRt, "send_back"));
   const sent = await status(sentRt);
   expect({ page: { stamp: sent.page.status.stamp, word: sent.page.status.word }, frame: sent.frame }).toEqual({
@@ -947,6 +944,22 @@ describe("release authority against a ready production", () => {
   await studioPinStageNote(pendingRt, ADDRESS, {
    person: owner, stageId: "release", viewDigest: pending.page.viewDigest, body: "A note on the open version.", expectedEpoch: null,
   }, options());
+
+  // A prepared review that loses a prerequisite after the rebuild (a required right withdrawn) is blocked, not advertised as waiting for the person.
+  const blockedRt = fork();
+  await prepare(blockedRt);
+  expect((await status(blockedRt)).page.status.word).toBe("Waiting for you");
+  await blockedRt.db.transaction(async (tx) => {
+   tx.set(studioRightsHistoryPath(ACCOUNT, layer, grant.useId, 1), grant);
+   tx.set(studioRightsPath(ACCOUNT, layer, grant.useId), { ...grant, status: "withdrawn", withdrawnAt: new Date().toISOString(), withdrawnBy: owner });
+  });
+  const blocked = await status(blockedRt);
+  const reason = (await releaseDecision.view(blockedRt, ADDRESS, owner, options().reads)).why;
+  expect(reason).toContain("narrator");
+  expect({ page: { stamp: blocked.page.status.stamp, word: blocked.page.status.word, line: blocked.page.status.line }, frame: blocked.frame }).toEqual({
+   page: { stamp: "held", word: "Held", line: reason }, frame: { stamp: "held", word: "Held" },
+  });
+  expect(blocked.page.call).toMatchObject({ kind: "waiting", line: reason });
 
   await record(runtime, await prepare(runtime));
   expect(await readStudioRelease(db, ADDRESS)).not.toBeNull();

@@ -44,11 +44,20 @@ export async function studioReleaseReadiness(rt: StudioRuntime, address: StudioA
  const stamped = depends.map((id) => ({ id, stamp: stamps.get(id) ?? ("pending" as StageStamp) }));
  const waiting = stamped.filter((item) => item.stamp !== "passed").map((item) => RELEASE_STAGE_NAMES[item.id] ?? registry.byId[item.id]?.label ?? item.id);
  if (waiting.length > 0) return { ready: false, why: `Release waits for ${joined(waiting)}.`, stamps: stamped };
+ const why = await studioReleasePrerequisiteWhy(rt, address, reads);
+ return why === null ? { ready: true, why: null, stamps: stamped } : { ready: false, why, stamps: stamped };
+}
+
+/**
+ * What a release still needs beyond its gate stages: the rights record, the placement and the package check with current standing, as the line the person reads.
+ * It does not read the stage frame, so the frame itself can ask it of a prepared review whose binding still holds.
+ */
+export async function studioReleasePrerequisiteWhy(rt: StudioRuntime, address: StudioAddress, reads: StudioReads): Promise<string | null> {
  const hold = await readStudioRightsHold(rt.db, address, new Date(nowOf(rt)).toISOString());
- if (hold !== null) return { ready: false, why: `${hold.use.subject}: ${studioRightsHoldDetail(hold)}`, stamps: stamped };
- if (await readStudioPlacement(rt.db, address) === null) return { ready: false, why: "This production is being moved into its project. Reload the page to see it.", stamps: stamped };
- if (!studioPackageCheckWithStanding(await readStudioProductionView(rt.db, address, reads.release))) return { ready: false, why: "Release waits for the package check.", stamps: stamped };
- return { ready: true, why: null, stamps: stamped };
+ if (hold !== null) return `${hold.use.subject}: ${studioRightsHoldDetail(hold)}`;
+ if (await readStudioPlacement(rt.db, address) === null) return "This production is being moved into its project. Reload the page to see it.";
+ if (!studioPackageCheckWithStanding(await readStudioProductionView(rt.db, address, reads.release))) return "Release waits for the package check.";
+ return null;
 }
 
 export interface StudioReleaseRead {

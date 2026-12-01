@@ -127,7 +127,7 @@ function stageView(id: DelivStage, released: boolean): StudioStageView {
   }
 }
 
-const state = { released: false, timelineReads: [] as string[], timelineFails: false, failed: false, member: false, againRequests: [] as unknown[], againError: "" };
+const state = { released: false, rebuilt: false, timelineReads: [] as string[], timelineFails: false, failed: false, member: false, againRequests: [] as unknown[], againError: "" };
 
 function stub(): StudioRouteModule {
   return [
@@ -136,7 +136,10 @@ function stub(): StudioRouteModule {
     { method: "GET", path: "/api/studio/productions/:id/stages/:stageId", handle: (ctx: StudioContext) => {
       const id = ctx.params["stageId"] ?? "";
       if (!STAGES.some((stage) => stage.id === id)) return ctx.json(404, { error: "not_found" });
-      const view = stageView(id as DelivStage, state.released);
+      const base = stageView(id as DelivStage, state.released);
+      // A rebuilt production: the old release is voided (Out of date) and the new handoff is ready, so the server's call state is the decision, enabled.
+      const view = state.rebuilt && id === "release" && base.call.kind === "decide"
+        ? { ...base, status: { ...base.status, stamp: "stale", word: "Out of date" }, call: { ...base.call, accept: { ...base.call.accept, enabled: true, why: null } } } as StudioStageView : base;
       const retry = state.failed && (id === "master-spec" || id === "package") ? {
         release: { line: "", current: false }, files: [], links: [], owner: true, timeline: null,
         again: { kind: id === "master-spec" ? "masters" : "package", line: id === "master-spec" ? "The master could not be made. The studio could not store a file." : "The handoff could not be made.", workId: WORK_ID },
@@ -228,6 +231,22 @@ describe("the delivery stages' client modules", () => {
     for (const id of ["master-spec", "release"] as const) {
       await open(page, id);
       expect({ id, made: await page.evaluate(() => Array.from(document.querySelectorAll("main [data-artifact]"), (el) => el.textContent ?? "").join(" ")) }).toEqual({ id, made: expect.not.stringMatching(/Format check on|Every likeness|stages it depends on are not accepted/) });
+    }
+  }, TIMEOUT_MS);
+
+  test("a rebuilt Release keeps its Out of date label and still renders the decision, enabled, before any round is open", async () => {
+    const page = session.page;
+    await page.setViewportSize({ width: 1440, height: 900 });
+    state.rebuilt = true;
+    try {
+      await open(page, "release");
+      expect(await page.evaluate(() => ({
+        stamp: document.querySelector("header.stage-head .stamp")?.textContent,
+        accept: document.querySelector<HTMLButtonElement>("header.stage-head [data-action=accept]")?.disabled,
+        sendBack: document.querySelector<HTMLButtonElement>("header.stage-head [data-action=send-back]")?.disabled,
+      }))).toEqual({ stamp: "Out of date", accept: false, sendBack: false });
+    } finally {
+      state.rebuilt = false;
     }
   }, TIMEOUT_MS);
 

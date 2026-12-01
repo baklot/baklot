@@ -760,6 +760,7 @@ async function projectOnce(rt: StudioRuntime, address: StudioAddress, person: St
       const releaseStatus = definition.id === "release" && moduleStatus !== null;
       const own = releaseStatus || (definition.id === "package" && moduleStatus !== null);
       let pendingRelease = false;
+      let blockedRelease: StudioStageStatus | null = null;
       if (releaseStatus && moduleStatus?.stamp === "stale" && current === null) {
         const subject = { kind: "production" as const };
         const currentVersion = production.review.head?.current[studioSubjectKey("package", subject)];
@@ -768,10 +769,20 @@ async function projectOnce(rt: StudioRuntime, address: StudioAddress, person: St
         if (review !== undefined) {
           const live = studioDecisionBinding(production.state, "package", subject);
           pendingRelease = live.ok && HUMAN_CURRENCY_KEYS.every((key) => live.binding[key] === review.version.binding[key]);
+          // A prepared review that has lost a prerequisite (a right withdrawn, the package check no longer standing) is blocked, not waiting for the person.
+          // The page and the frame read the same prerequisite, so they agree; it does not read the frame, which would recurse.
+          if (pendingRelease) {
+            const { studioReleasePrerequisiteWhy } = await import("./delivery/release.ts");
+            const why = await studioReleasePrerequisiteWhy(rt, address, options.reads);
+            if (why !== null) {
+              pendingRelease = false;
+              blockedRelease = { stamp: "held", word: "Held", line: why, links: [], engine: null };
+            }
+          }
         }
       }
       const currentRelease = releaseStatus && (current !== null || pendingRelease);
-      baseStatus = studioStageStatusOf(definition, notApplicable, own ? null : engine, current, readinessBinding, version, production, person, options.reads.agentGrants, options.timeZone, [], [], scope.medium, currentRelease ? null : moduleStatus);
+      baseStatus = studioStageStatusOf(definition, notApplicable, own ? null : engine, current, readinessBinding, version, production, person, options.reads.agentGrants, options.timeZone, [], [], scope.medium, currentRelease ? null : blockedRelease ?? moduleStatus);
     }
     const status = studioSoundScreeningStatus(baseStatus, scope.medium, definition.id, version);
     let deliveryWork: StageProjection["deliveryWork"] = null;
@@ -1029,6 +1040,11 @@ async function startsOf(rt: StudioRuntime, address: StudioAddress, stage: StageP
   return stage.status.stamp === "waiting_human" ? studioCallStartsDetailed(rt, address, id) : null;
 }
 
+/** A rebuilt production whose old release was voided keeps that Out of date label, and still offers the new decision (and its notes) once the handoff is ready: preparing it opens the round. */
+function releaseOffersDecision(stage: StageProjection): boolean {
+  return stage.definition.id === "release" && stage.status.word === "Out of date" && stage.current === null && stage.decisionStage && stage.decisionView?.ready === true;
+}
+
 function currentCallView(stage: StageProjection, made: StudioStageMade | null = null, pins: StudioStagePinsFence | null = null, detail: StudioStageStartsDetail | null = null): StudioStageCallView {
   if (stage.binding === null || stage.source === null) throw new StateValueIntegrityError("the selected stage has no binding");
   const reviewMedia = playerReviewMediaFence(made);
@@ -1040,7 +1056,7 @@ function currentCallView(stage: StageProjection, made: StudioStageMade | null = 
   });
   return {
     stageId: stage.definition.id, decisionStage: stage.decisionStage,
-    waiting: stage.status.stamp === "waiting_human", version: stage.version, binding: stage.binding,
+    waiting: stage.status.stamp === "waiting_human" || releaseOffersDecision(stage), version: stage.version, binding: stage.binding,
     ...(stage.definition.id === "sound-edit" && stage.status.stamp === "passed" && !stage.decisionStage && stage.current !== null && "call" in stage.current && stage.current.call === "accept" ? { reopenable: true } : {}),
     viewDigest: stage.deliveryWork === null ? callDigest : studioDigest({ callDigest, deliveryWork: stage.deliveryWork }),
     ...(startsDigest === null ? {} : { startsDigest }),
@@ -1337,7 +1353,7 @@ async function callOf(rt: StudioRuntime, address: StudioAddress, person: StudioP
   }
   // A shot that needs a choice is owed it whatever else the stage is doing: a failed or held engine gate, or a still whose tries are used before any take exists, never hides the choices.
   const choicesOwed = stage.decisionStage && stage.decisionView?.ready === true && stage.decisionView.choices != null;
-  if (stage.status.stamp === "waiting_human" || choicesOwed) {
+  if (stage.status.stamp === "waiting_human" || choicesOwed || releaseOffersDecision(stage)) {
     const notesOpen = stage.notes.some((note) => note.state === "open" || note.state === "sent");
     const missingHandler = stage.decisionStage && studioStageModuleFor(definition.id, projection.scope.medium).decision === undefined;
     const needsPasskey = !notesOpen && !missingHandler && stage.decisionStage && !options.hasPasskey;
@@ -1398,7 +1414,9 @@ async function callOf(rt: StudioRuntime, address: StudioAddress, person: StudioP
     const input = link(projection, blockedInputs[0]!);
     return { kind: "waiting", line: `This stage starts when ${input.label} is accepted.`, links: [], question: definition.question, target: input, invite: stage.decisionView?.invite ?? null };
   }
-  return { kind: "waiting", line: stage.status.line, links: stage.status.links, question: definition.question, target, invite: stage.decisionView?.invite ?? null };
+  // A blocked Release says why in the words its readiness already uses ("Release waits for the mix.", the rights line), not an empty line.
+  const releaseWhy = definition.id === "release" && stage.status.line === "" && stage.decisionView?.ready === false ? stage.decisionView.why : null;
+  return { kind: "waiting", line: releaseWhy ?? stage.status.line, links: stage.status.links, question: definition.question, target, invite: stage.decisionView?.invite ?? null };
 }
 
 function sameBinding(a: WorkflowBinding, b: WorkflowBinding): boolean {
