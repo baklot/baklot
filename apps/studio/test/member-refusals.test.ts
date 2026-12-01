@@ -1,8 +1,16 @@
 import { afterAll, expect, test } from "bun:test";
+import { createHash } from "node:crypto";
+import { mkdtemp, rm } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { MemoryGcsStorageDriver } from "../../../packages/core/src/gcs-driver.ts";
+import { writeStudioArtifact } from "../../../packages/pipeline/src/hosted/studio/artifact-store.ts";
+import { openStudioTakeRound } from "../../../packages/pipeline/src/hosted/studio/controller.ts";
+import { createStudioMediaStore } from "../../../packages/pipeline/src/hosted/studio/media-store.ts";
 import type { StudioGateRelease } from "../../../packages/core/src/studio/gate-release.ts";
 import { MemoryStateDatabase } from "../../../packages/pipeline/src/hosted/memory-state.ts";
-import type { StateDatabase } from "../../../packages/pipeline/src/hosted/production-state.ts";
-import { studioDigest } from "../../../packages/pipeline/src/hosted/studio/contract.ts";
+import { hostedProductionPath, type StateDatabase } from "../../../packages/pipeline/src/hosted/production-state.ts";
+import { studioDigest, studioReviewConsumedPath } from "../../../packages/pipeline/src/hosted/studio/contract.ts";
 import { studioWebAuthnChallenge } from "../../../packages/pipeline/src/hosted/studio/greenlight.ts";
 import { inviteToStudioProduction } from "../../../packages/pipeline/src/hosted/studio/invitations.ts";
 import { escalationDecision } from "../../../packages/pipeline/src/hosted/studio/production-handlers.ts";
@@ -10,11 +18,11 @@ import { readStudioReviewChallenge } from "../../../packages/pipeline/src/hosted
 import type { StudioStageView } from "../../../packages/pipeline/src/hosted/studio/stage-view.ts";
 import { STUDIO_STAGE_MODULES } from "../../../packages/pipeline/src/hosted/studio/stages/index.ts";
 import { STUDIO_TITLE_FORMAT, studioTitlePath } from "../../../packages/pipeline/src/hosted/studio/title.ts";
-import { ACCOUNT, ADDRESS, person } from "../../../packages/pipeline/test/studio/fixtures/produce-flow.ts";
-import { acceptedWorld, exhaustedStillWorld, stillRoundOpen } from "../../../packages/pipeline/test/studio/fixtures/l-prod-world.ts";
+import { ACCOUNT, ADDRESS, OPTIONS, clock, opening, person } from "../../../packages/pipeline/test/studio/fixtures/produce-flow.ts";
+import { DEPS, acceptStage, acceptedWorld, exhaustedStillWorld, stillRoundOpen, takesMade } from "../../../packages/pipeline/test/studio/fixtures/l-prod-world.ts";
 import { studioRuntimeOf } from "../server/app.ts";
 import { identityPath, mintAccountId, writeIdentity } from "../server/identity.ts";
-import { startStudioLocalStack, type StudioLocalStack } from "../server/local-stack.ts";
+import { startStudioLocalStack, type StudioLocalStack, type StudioLocalStackOptions } from "../server/local-stack.ts";
 import { passkeyCredentialPath, passkeySummaryPath } from "../server/passkeys.ts";
 import { csrfTokenFor, openSession, sessionCookieName } from "../server/session.ts";
 import { testBundleDirectory } from "./bundle.ts";
@@ -55,8 +63,8 @@ async function sessionOf(stack: StudioLocalStack, accountId: string, email: stri
   return { cookie: `${sessionCookieName(stack.deps.config)}=${token}`, csrf: csrfTokenFor(token), accountId };
 }
 
-/** The studio over a fixture world's own store, with the owner and one invited approver signed in, each with a passkey. */
-async function serve(db: StateDatabase, release: StudioGateRelease): Promise<World> {
+/** The studio over a fixture world's own store, with the owner and one invited approver signed in, each with a passkey. `seed` runs once the approver is invited, before the studio starts. */
+async function serve(db: StateDatabase, release: StudioGateRelease, options: { readonly catalog?: StudioLocalStackOptions["catalog"]; readonly seed?: (memberId: string) => Promise<void> } = {}): Promise<World> {
   if (!(db instanceof MemoryStateDatabase)) throw new Error("the fixture world is in memory");
   const memberId = mintAccountId();
   await db.transaction(async (tx) => {
@@ -66,16 +74,18 @@ async function serve(db: StateDatabase, release: StudioGateRelease): Promise<Wor
     writeIdentity(tx, MEMBER_EMAIL, memberId, NOW);
   });
   await inviteToStudioProduction({ db, clock: () => NOW }, ADDRESS, { owner: person(ACCOUNT), email: MEMBER_EMAIL, role: "approver", mintAccount: async () => memberId });
-  const stack = await startStudioLocalStack({ db, accounts: [OWNER_EMAIL], release, clock: { now: () => NOW }, bundleDir: await testBundleDirectory() });
+  await options.seed?.(memberId);
+  const stack = await startStudioLocalStack({ db, accounts: [OWNER_EMAIL], release, clock: { now: () => NOW }, bundleDir: await testBundleDirectory(), ...(options.catalog === undefined ? {} : { catalog: options.catalog }) });
   stacks.push(stack);
   const owner = await sessionOf(stack, ACCOUNT, OWNER_EMAIL);
   const member = await sessionOf(stack, memberId, MEMBER_EMAIL);
   return { stack, db, release, owner, ownerAuth: await enrollPasskey(stack, owner), member, memberAuth: await enrollPasskey(stack, member) };
 }
 
+/** Shot review in escalation. The studio offers the catalog the fixture world offers, which names the models of other families, so a paid model is on offer. */
 async function escalationWorld(): Promise<World> {
   const stuck = await exhaustedStillWorld();
-  return serve(stuck.world.db, stuck.world.release);
+  return serve(stuck.world.db, stuck.world.release, { catalog: stuck.rt.catalog });
 }
 
 async function stillRoundWorld(): Promise<World> {
@@ -86,6 +96,53 @@ async function stillRoundWorld(): Promise<World> {
   });
   await stillRoundOpen(base);
   return serve(base.db, base.release);
+}
+
+const dirs: string[] = [];
+afterAll(async () => { for (const dir of dirs.splice(0)) await rm(dir, { recursive: true, force: true }); });
+
+/** The takes reel's review copy, finished as the render worker leaves it: the artifact, its record and state, and the index. Returns the digests a person views. */
+async function finishTakesCopy(db: StateDatabase): Promise<readonly string[]> {
+  const dir = await mkdtemp(join(tmpdir(), "member-refusals-"));
+  dirs.push(dir);
+  const store = createStudioMediaStore({ db, bucket: "member-refusals", driver: new MemoryGcsStorageDriver(), cacheDir: dir, probe: async () => ({ durationSeconds: 1 }) });
+  const reel = await store.put({ ...ADDRESS, unitId: "fixture", operation: "reel" }, Buffer.from("takes reel"), "video/mp4");
+  const revision = await writeStudioArtifact(db, { ...ADDRESS, artifactId: "reel/takes", type: "takes-reel", baseRevision: null, content: null, digest: reel.digest, author: { kind: "system", component: "studio-reel" }, origin: "transform", summary: "Takes reel", inputs: [], inputDigest: studioDigest([]) }, { clock });
+  const sourceDigest = studioDigest({ fixture: "take review source" });
+  const id = `rm_${createHash("sha256").update(`review-h264-v2\n${sourceDigest}`).digest("hex").slice(0, 40)}`;
+  const timeline = studioDigest("take timeline");
+  const video = studioDigest("take video");
+  const root = hostedProductionPath(ACCOUNT, PRODUCTION);
+  await db.transaction(async (tx) => {
+    tx.create(`${root}/reviewMedia/${id}`, { schemaVersion: 1, id, productionId: PRODUCTION, stageId: "takes", version: revision.revision, sourceDigest, profile: "review-h264-v2", requestedAt: new Date(clock()).toISOString(), requestedBy: null });
+    tx.create(`${root}/reviewMedia/${id}/state/current`, {
+      schemaVersion: 1, state: "finished", attempt: 1, runner: null, leaseUntil: null, updatedAt: new Date(clock()).toISOString(), failure: null,
+      outputs: {
+        rate: 30, frames: 30, timeline: { digest: timeline, bytes: 100 },
+        proxies: [{ key: "DEFAULT_MEDIA", digest: video, bytes: 100, mediaType: "video/mp4", frames: 30, width: 320, height: 180, audio: true, keyframeInterval: 15, bFrames: 0, moovFirst: true }],
+        windows: [], tool: { name: "ffmpeg", version: "fixture" }, preview: null, strip: null,
+      },
+    });
+    tx.create(`${root}/reviewMediaIndex/takes/versions/${String(revision.revision).padStart(20, "0")}`, { schemaVersion: 1, id });
+  });
+  return [timeline, video].sort();
+}
+
+/** Every take made and Takes accepted, the takes reel's review copy finished, and one take round open over all four shots for the owner and the approver. */
+async function takeRoundWorld(): Promise<World> {
+  const base = await acceptedWorld({ ownerAccountId: ACCOUNT });
+  await base.db.transaction(async (tx) => {
+    tx.create(`studioAccounts/${ACCOUNT}`, { format: "studio-account-v1", email: "owner@example.test" });
+    tx.set(studioTitlePath(ACCOUNT, PRODUCTION), { format: STUDIO_TITLE_FORMAT, title: "The take round" });
+  });
+  await takesMade(base, DEPS);
+  await acceptStage(base.db, "takes", base.release);
+  return serve(base.db, base.release, {
+    seed: async (memberId) => {
+      const viewingDigests = await finishTakesCopy(base.db);
+      await openStudioTakeRound(base.db, ADDRESS, { ...opening(base.release), eligibleReviewersByRole: { owner: [person(ACCOUNT)], approver: [person(memberId)] }, viewingDigests, shotIds: ["SH01", "SH02", "SH03", "SH04"] }, OPTIONS);
+    },
+  });
 }
 
 const stagePath = (stageId: string, tail: string) => `/api/studio/productions/${PRODUCTION}/stages/${stageId}${tail}`;
@@ -116,11 +173,11 @@ function changedBetween(before: Map<string, string>, after: Map<string, string>)
   return [...new Set([...before.keys(), ...after.keys()])].filter((path) => before.get(path) !== after.get(path)).sort();
 }
 
-/** The first enabled model choice of Shot review's escalation: the paid way on. */
+/** The first model choice of Shot review's escalation, which must be enabled and carry a bounded price ceiling: a paid way on. A page that offers none fails the test; it never falls back to a free choice. */
 function paidChoice(view: StudioStageView): string {
   if (view.call.kind !== "decide" || view.call.choices == null) throw new Error("Shot review offers no escalation choices");
-  const choice = view.call.choices.find((item) => item.enabled && item.id.startsWith("model:")) ?? view.call.choices.find((item) => item.enabled);
-  if (choice === undefined) throw new Error("no escalation choice is enabled");
+  const choice = view.call.choices.find((item) => item.enabled && item.id.startsWith("model:") && typeof item.maximumMicros === "number" && item.maximumMicros > 0);
+  if (choice === undefined) throw new Error(`no enabled model choice with a bounded ceiling is offered: ${JSON.stringify(view.call.choices.map((item) => [item.id, item.enabled, item.maximumMicros]))}`);
   return choice.id;
 }
 
@@ -161,6 +218,28 @@ test("a member's escalation challenge, seeded through the engine, is refused at 
   expect(refused.status).toBe(403);
   expect(errorOf(refused)).toBe("not_eligible");
   expect(await counterOf(world, world.member, world.memberAuth)).toBe(counter);
+  expect(changedBetween(before, storeOf(world.db))).toEqual([]);
+}, 300_000);
+
+test("a member who names a challenge that is not theirs is answered as for an id that does not exist", async () => {
+  const world = await escalationWorld();
+  const ownerView = await viewOf(world, world.owner, "shot-review");
+  const prepared = await prepare(world, world.owner, "shot-review", { viewDigest: ownerView.viewDigest, call: "choose", choice: paidChoice(ownerView) });
+  expect(prepared.status).toBe(200);
+  const { challengeId, webAuthnChallenge } = JSON.parse(prepared.body) as { challengeId: string; webAuthnChallenge: string };
+  const owners = await readStudioReviewChallenge(world.db, ADDRESS, challengeId);
+  expect(owners?.challenge.stage).toBe("escalation");
+  const memberCounter = await counterOf(world, world.member, world.memberAuth);
+  const ownerCounter = await counterOf(world, world.owner, world.ownerAuth);
+  const before = storeOf(world.db);
+  const assertion = assertionFor(world.stack, world.memberAuth, webAuthnChallenge);
+  const foreign = await record(world, world.member, "shot-review", challengeId, assertion);
+  const missing = await record(world, world.member, "shot-review", `challenge-${"0".repeat(64)}`, assertion);
+  expect([foreign.status, foreign.body]).toEqual([404, JSON.stringify({ error: "not_found" })]);
+  expect([missing.status, missing.body]).toEqual([foreign.status, foreign.body]);
+  expect(await counterOf(world, world.member, world.memberAuth)).toBe(memberCounter);
+  expect(await counterOf(world, world.owner, world.ownerAuth)).toBe(ownerCounter);
+  expect(await world.db.get(studioReviewConsumedPath(ACCOUNT, PRODUCTION, challengeId))).toBeNull();
   expect(changedBetween(before, storeOf(world.db))).toEqual([]);
 }, 300_000);
 
@@ -215,6 +294,20 @@ test("control: a member's round accept still prepares and records", async () => 
   expect(prepared.status).toBe(200);
   const { challengeId, webAuthnChallenge } = JSON.parse(prepared.body) as { challengeId: string; webAuthnChallenge: string };
   const recorded = await record(world, world.member, "sources", challengeId, assertionFor(world.stack, world.memberAuth, webAuthnChallenge));
+  expect(recorded.status).toBe(200);
+  expect(JSON.parse(recorded.body).decisionIds.length).toBeGreaterThan(0);
+}, 300_000);
+
+test("control: a member's take-round accept prepares and records through the Shot review handler as a take challenge", async () => {
+  const world = await takeRoundWorld();
+  const view = await viewOf(world, world.member, "shot-review");
+  const prepared = await prepare(world, world.member, "shot-review", { viewDigest: view.viewDigest, call: "accept" });
+  expect(prepared.status).toBe(200);
+  const { challengeId, webAuthnChallenge } = JSON.parse(prepared.body) as { challengeId: string; webAuthnChallenge: string };
+  const challenge = await readStudioReviewChallenge(world.db, ADDRESS, challengeId);
+  expect(challenge?.challenge.stage).toBe("take");
+  expect(challenge?.challenge.outcome).toBeUndefined();
+  const recorded = await record(world, world.member, "shot-review", challengeId, assertionFor(world.stack, world.memberAuth, webAuthnChallenge));
   expect(recorded.status).toBe(200);
   expect(JSON.parse(recorded.body).decisionIds.length).toBeGreaterThan(0);
 }, 300_000);

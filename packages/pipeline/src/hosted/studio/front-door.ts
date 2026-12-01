@@ -7,6 +7,7 @@ import type { ArtifactRef } from "../../../../core/src/studio/common.ts";
 import type { StudioGateRelease } from "../../../../core/src/studio/gate-release.ts";
 import type { StageNoteAnchor } from "../../../../core/src/studio/stage-note.ts";
 import { StateConflict, type Json, type StateDatabase, type StateTransaction } from "../production-state.ts";
+import { canonicalStateJson } from "../state-values.ts";
 import { studioDigest, type StudioAssertionVerifier, type StudioPerson, type StudioRuntime } from "./contract.ts";
 import { acceptStudioAgentCandidate, candidateNotes, prepareStudioAgentCandidateAccept, prepareStudioAgentCandidateSendBack, prepareStudioCandidateNoteTarget, readStudioAgentCandidate, readStudioAgentCandidateView, sendBackStudioAgentCandidate } from "./agent-candidates.ts";
 import { readStageAgentState } from "./agent-records.ts";
@@ -36,7 +37,7 @@ import { isStudioEditorialStage, newStudioCallBudget, STUDIO_EDITORIAL_PRICE_LIN
 import { studioCallStartsDetailed } from "./starts.ts";
 import { readAgentExecutor } from "./agent-executor.ts";
 import { assertStudioPriceFence, readStudioPreparedPrice, studioDecisionPriceUnconfirmed, studioPreparedPriceWrite, studioPriceFence } from "./price-fence.ts";
-import { readStudioReviewChallenge, type PreparedStudioDecision, type StudioCandidateDecisionBinding, type StudioDecisionWritePreparation } from "./review.ts";
+import { readStudioReviewChallenge, type PreparedStudioDecision, type StudioCandidateDecisionBinding, type StudioDecisionWritePreparation, type StudioReviewChallengeRecord } from "./review.ts";
 import { recordStaleDecisionRefusal } from "./review-refusals.ts";
 import {
  assertStudioProposalConsent,
@@ -458,7 +459,7 @@ async function recordStageDecision(rt: StudioRuntime, address: StudioAddress, in
  if (member === undefined) await assertStudioPerson(rt.db, address, input.person);
  const handler = decisionHandler(input.stageId, await productionMedium(rt.db, address));
  const challenge = await readStudioReviewChallenge(rt.db, address, input.challengeId);
- if (member !== undefined) assertMemberMayRecord(handler.id, challenge);
+ if (member !== undefined) assertMemberMayRecord(handler.id, challenge, input.person);
  const prepared = await handler.prepared(rt, address, input.challengeId);
  const binding = challenge?.candidateBinding;
  if (input.candidate === undefined ? binding !== undefined : binding?.stageId !== input.stageId ||
@@ -544,9 +545,14 @@ function assertMemberMayPrepare(handlerId: StudioStageDecisionHandler["id"], cal
  if (call === "choose") throw new StudioStageCallRefused("not_eligible", OWNER_CHOOSES);
 }
 
-function assertMemberMayRecord(handlerId: StudioStageDecisionHandler["id"], challenge: Awaited<ReturnType<typeof readStudioReviewChallenge>>): void {
+/**
+ * A challenge is classified only when it is this member's own. A missing challenge and another person's get what they got before:
+ * the engine's not_found, so a member learns nothing about what someone else prepared.
+ */
+function assertMemberMayRecord(handlerId: StudioStageDecisionHandler["id"], challenge: StudioReviewChallengeRecord | null, person: StudioPerson): void {
  if (!STUDIO_MEMBER_DECISION_HANDLERS.has(handlerId)) throw new StudioStageCallRefused("not_eligible", OWNER_DECIDES);
- if (challenge !== null && (challenge.challenge.stage === "escalation" || challenge.challenge.outcome !== undefined)) throw new StudioStageCallRefused("not_eligible", OWNER_CHOOSES);
+ if (challenge === null || canonicalStateJson(challenge.actor) !== canonicalStateJson(person)) return;
+ if (challenge.challenge.stage === "escalation" || challenge.challenge.outcome !== undefined) throw new StudioStageCallRefused("not_eligible", OWNER_CHOOSES);
 }
 
 function decisionHandler(stageId: StageId, medium: "picture" | "audio"): StudioStageDecisionHandler {
