@@ -133,6 +133,25 @@ describe("the passkey screen's Sign in again link", () => {
   }, BROWSER_TIMEOUT_MS);
 });
 
+describe("where a sign-in continues", () => {
+  test("only a local path of this origin is carried on: a tab or line break inside //host, a backslash, an absolute URL and dot segments that leave // all fall back to the studio", async () => {
+    await withSignedInPerson(async (local, session) => {
+      const { page } = session;
+      const continueHref = async (next: string): Promise<string | null> => {
+        await page.goto(`${local.origin}/account/passkey?next=${encodeURIComponent(next)}`, { waitUntil: "load" });
+        await page.waitForSelector('main[data-screen="passkey"][data-ready="true"]');
+        return page.locator("main a.button:not(.lit)").getAttribute("href");
+      };
+      for (const hostile of ["/\t/evil.example", "/\n/evil.example", "/\r/evil.example", "//evil.example", "/\\evil.example", "/\\/evil.example", "https://evil.example", "javascript:alert(1)", "/.//evil.example", "evil.example"]) {
+        expect({ hostile, href: await continueHref(hostile) }).toEqual({ hostile, href: "/studio" });
+      }
+      // A local path, with its query and fragment, is kept in its normalized form.
+      expect(await continueHref("/studio/some-production?tab=a")).toBe("/studio/some-production?tab=a");
+      expect(await continueHref("/a/../studio")).toBe("/studio");
+    });
+  }, BROWSER_TIMEOUT_MS);
+});
+
 describe("signing in with a passkey from the sign-in page", () => {
   test("a person who added a passkey signs out and signs back in with it alone: no mail, a fresh session, and the sign-in page offers the passkey first", async () => {
     await withSignedInPerson(async (local, session) => {

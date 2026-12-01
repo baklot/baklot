@@ -4,6 +4,9 @@ import { PasskeyCancelled } from "./webauthn.ts";
 
 const UNREACHABLE = "The studio could not be reached. Try again.";
 
+/** What the page says when the studio did not confirm a sign-out: the session may still be valid, so the person is not shown as signed out. */
+export const SIGN_OUT_UNCONFIRMED = "The studio did not confirm the sign-out, so you may still be signed in on this device. Try again.";
+
 /** What a paused production's refused workflow change says (409 `production_paused`); the frame's line leads to Resume. */
 export const PRODUCTION_PAUSED = "This production is paused. Nothing new starts until it is resumed.";
 
