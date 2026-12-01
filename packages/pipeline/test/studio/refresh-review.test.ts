@@ -167,10 +167,12 @@ test("[R4-8] an action deleted between this sweep's read and its claim is not cl
 test("[R4-12] a deadline that passes while the withdrawal reads its commit fence leaves the action where it is", async () => {
  const spy = port();
  const { db, runtime, enqueued } = await obsolete(spy.port);
- let jumped = false;
+ let jumped = false, sawAction = false;
  const reading = racing(db, async () => undefined, (path, state) => {
-  // The first read of the withdrawal's transaction is the action's own; every read after it spends the window.
-  if (state.inWithdrawal && !path.includes(`/actions/`)) jumped = true;
+  // The withdrawal's own reads of the action and the clock pass in time; the reads of the commit fence that follow spend the window.
+  if (!state.inWithdrawal) return;
+  if (path.includes(`/actions/`)) sawAction = true;
+  else if (sawAction && (path.includes("/productions/") || path.includes("studio"))) jumped = true;
  });
  const advance = await refreshStudioChecks(reading.db, ADDRESS, { ...runtime, clock: () => clock() + (jumped ? 5_000 : 0), untilMs: clock() + 3_000 });
  expect(jumped).toBe(true);
