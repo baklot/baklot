@@ -54,13 +54,17 @@ async function made(ctx: StudioStageContext): Promise<StudioStageMade> {
   const madeBy = ctx.madeBy ?? UNKNOWN_MAKER;
   const says = saysOf(read);
   const lipSyncHeld = studioLipSyncHeldLines(ctx.rt, read);
+  // With no take made, the table only explains holds: it lists no takes and says no take is being made.
+  const taken = read.shots.filter((item) => item.take.ok);
+  const takeList: StudioBlock[] = taken.length === 0 ? [] : [{ type: "list", items: taken.map((item) => `${item.shot.id}: ${says.get(item.shot.id) ?? ""}`) }];
+  const making: StudioBlock[] = taken.length === 0 ? [] : [{ type: "read", text: TAKES_BEING_MADE }];
   const blocks: StudioBlock[] = [
     ...lipSyncHeld.map((text): StudioBlock => ({ type: "read", text })),
-    { type: "list", items: read.shots.filter((item) => item.take.ok).map((item) => `${item.shot.id}: ${says.get(item.shot.id) ?? ""}`) },
+    ...takeList,
     { type: "table", head: ["Shot", "Take", "Made with", "Starts on the still", "State"], rows: await Promise.all(read.shots.map((item) => rowOf(ctx, read, item))) },
   ];
   const media = "media" in ctx.rt && ctx.rt.media;
-  if (ctx.primary === null || !media) return { kind: "table", madeBy, blocks: [{ type: "read", text: TAKES_BEING_MADE }, ...blocks] };
+  if (ctx.primary === null || !media) return { kind: "table", madeBy, blocks: [...making, ...blocks] };
   const last = ctx.primary.revision.revision;
   const first = Math.max(1, last - 4);
   const player = await studioPlayerMade(ctx.rt as StudioReviewRuntime, ctx.address, {
