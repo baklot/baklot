@@ -7,6 +7,7 @@ import type { ArtifactRef } from "../../../../core/src/studio/common.ts";
 import type { StudioGateRelease } from "../../../../core/src/studio/gate-release.ts";
 import type { StageNoteAnchor } from "../../../../core/src/studio/stage-note.ts";
 import { StateConflict, type Json, type StateDatabase, type StateTransaction } from "../production-state.ts";
+import { canonicalStateJson } from "../state-values.ts";
 import { studioDigest, type StudioAssertionVerifier, type StudioPerson, type StudioRuntime } from "./contract.ts";
 import { acceptStudioAgentCandidate, candidateNotes, prepareStudioAgentCandidateAccept, prepareStudioAgentCandidateSendBack, prepareStudioCandidateNoteTarget, readStudioAgentCandidate, readStudioAgentCandidateView, sendBackStudioAgentCandidate } from "./agent-candidates.ts";
 import { readStageAgentState } from "./agent-records.ts";
@@ -22,6 +23,8 @@ import { acceptStudioProposal, loadStudioProposal, rejectStudioProposal, request
 import { STUDIO_GATE_RELEASE } from "./release-data.ts";
 import { assertStudioAccessCurrent, type StudioAccess } from "./access.ts";
 import { memberFencedDatabase } from "./member-fence.ts";
+import { STUDIO_MEMBER_DECISION_HANDLERS } from "./member-decision.ts";
+import type { StudioReviewChallengeRecord } from "./review.ts";
 import { assertStudioMemberDecisionCurrent, readScopedStudioStageView, type StudioOwnerAgentGrants } from "./scope.ts";
 import { assertStudioNoteStageAccess, assertStudioReviewFence, StudioReviewRefused, writeStudioNoteWithdrawal } from "./review-pages.ts";
 import { isStudioMediaAnchor, type StudioAnchorTargets } from "./anchors.ts";
@@ -353,6 +356,7 @@ export async function studioPrepareStageDecision(rt: StudioRuntime, address: Stu
  const medium = await productionMedium(rt.db, address);
  const definition = effectiveStageDefinition(loadStudioStageRegistry(), input.stageId, { medium, form: null, story: null }).definition;
  const handler = decisionHandler(input.stageId, medium);
+ if (member !== undefined) assertMemberMayPrepare(handler.id, input.call);
  if (definition.decision?.applies === "when_open" && !(await handler.view(rt, address, input.person, options.reads)).ready) {
   throw new StudioStageCallRefused("not_a_decision", "this stage has no decision open");
  }
@@ -459,8 +463,9 @@ async function recordStageDecision(rt: StudioRuntime, address: StudioAddress, in
  const member = input.access?.viewer.kind === "member" ? input.access : undefined;
  if (member === undefined) await assertStudioPerson(rt.db, address, input.person);
  const handler = decisionHandler(input.stageId, await productionMedium(rt.db, address));
- const prepared = await handler.prepared(rt, address, input.challengeId);
  const challenge = await readStudioReviewChallenge(rt.db, address, input.challengeId);
+ if (member !== undefined) assertMemberMayRecord(handler.id, challenge, input.person);
+ const prepared = await handler.prepared(rt, address, input.challengeId);
  const binding = challenge?.candidateBinding;
  if (input.candidate === undefined ? binding !== undefined : binding?.stageId !== input.stageId ||
   binding?.candidateId !== input.candidate.candidateId || binding?.viewDigest !== input.candidate.viewDigest) {
@@ -531,6 +536,28 @@ async function recordStageDecision(rt: StudioRuntime, address: StudioAddress, in
   console.error("Studio continuation lookup failed", error instanceof Error ? error.name : typeof error);
  }
  return recorded;
+}
+
+/**
+ * A member (an invited approver or screener) decides only the calls the owner delegates by handler: a handler outside the allowlist
+ * is the owner's alone, and so is an escalation, which spends money on a model the owner chooses. Both refuse before the handler runs.
+ */
+const OWNER_DECIDES = "This decision is the owner's to make.";
+const OWNER_CHOOSES = "The owner chooses how this shot goes on.";
+
+function assertMemberMayPrepare(handlerId: StudioStageDecisionHandler["id"], call: "accept" | "send_back" | "choose"): void {
+ if (!STUDIO_MEMBER_DECISION_HANDLERS.has(handlerId)) throw new StudioStageCallRefused("not_eligible", OWNER_DECIDES);
+ if (call === "choose") throw new StudioStageCallRefused("not_eligible", OWNER_CHOOSES);
+}
+
+/**
+ * A challenge is classified only when it is this member's own. A missing challenge and another person's get what they got before:
+ * the engine's not_found, so a member learns nothing about what someone else prepared.
+ */
+function assertMemberMayRecord(handlerId: StudioStageDecisionHandler["id"], challenge: StudioReviewChallengeRecord | null, person: StudioPerson): void {
+ if (!STUDIO_MEMBER_DECISION_HANDLERS.has(handlerId)) throw new StudioStageCallRefused("not_eligible", OWNER_DECIDES);
+ if (challenge === null || canonicalStateJson(challenge.actor) !== canonicalStateJson(person)) return;
+ if (challenge.challenge.stage === "escalation" || challenge.challenge.outcome !== undefined) throw new StudioStageCallRefused("not_eligible", OWNER_CHOOSES);
 }
 
 function decisionHandler(stageId: StageId, medium: "picture" | "audio"): StudioStageDecisionHandler {
