@@ -1,6 +1,6 @@
 import type { StudioAgentView, StudioAgentsView } from "../../../../packages/pipeline/src/hosted/studio/views.ts";
 import { api, ApiError, type SessionView } from "../api.ts";
-import { h } from "../dom.ts";
+import { h, renderedWith } from "../dom.ts";
 import { revokeRefusal } from "../refusals.ts";
 
 type ExecutorChoice = StudioAgentsView["executor"]["choice"];
@@ -122,7 +122,7 @@ function executorPane(view: StudioAgentsView, session: SessionView, saved: strin
           () => {
             // The save was acknowledged even if the fresh view could not be read. Show the choice it saved.
             for (const radio of radios) {
-              radio.checked = radio.value === executor;
+              renderedWith(radio, radio.value === executor);
               radio.disabled = false;
             }
             selected();

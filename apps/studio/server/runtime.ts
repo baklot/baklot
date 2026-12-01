@@ -40,6 +40,7 @@ import { publishStudioStartFrame } from "../../../packages/pipeline/src/hosted/s
 import { STUDIO_GATE_RELEASE } from "../../../packages/pipeline/src/hosted/studio/release-data.ts";
 import { afterStudioAct } from "../../../packages/pipeline/src/hosted/studio/after-act.ts";
 import { deliverStudioJournalAct } from "../../../packages/pipeline/src/hosted/studio/act-journal.ts";
+import { deliverReviewNotices, reviewNoticeSenderOf } from "../../../packages/pipeline/src/hosted/studio/review-notices.ts";
 import { requestAgentWorkDispatch } from "../../../packages/pipeline/src/hosted/studio/agent-dispatch.ts";
 import { retireObsoleteStudioRevisionReads } from "../../../packages/pipeline/src/hosted/studio/agent-work.ts";
 import { loadStudioAgentTasks } from "../../../packages/pipeline/src/hosted/studio/agent-instructions.ts";
@@ -51,6 +52,7 @@ import { studioActionAdmitted, sweepStudioWork, type StudioOxenReconcileState, t
 import type { StudioRuntime } from "../../../packages/pipeline/src/hosted/studio/front-door.ts";
 import { studioModelPortOf } from "./model-port.ts";
 import { studioFetchPolicy } from "./fetch-policy.ts";
+import { DIRECT_AUDIO_ENDPOINTS, studioResultPolicy, studioRouteHold } from "./route-holds.ts";
 import { STUDIO_WORK_SWEEP_BUDGET_MS, STUDIO_WORK_SWEEP_PATH, type StudioWorkMount } from "./routes/work.ts";
 import { googleSweeperKeys, type SweeperKeys } from "./work-auth.ts";
 import { readStudioPollResponse, readStudioUnknownFailureResponse, recordStudioProviderFailure, settleStudioOpenOperations } from "../../../packages/pipeline/src/hosted/studio/settlement.ts";
@@ -64,7 +66,6 @@ const SHORT_INPUT_TTL_MS = 15 * 60_000;
 const HUNYUAN_INPUT_TTL_MS = 24 * 60 * 60_000 + 15 * 60_000;
 const HUNYUAN_INPUT_MIN_MS = 24 * 60 * 60_000 + 5 * 60_000;
 const PROVIDER_INPUT_HOSTS = ["storage.googleapis.com"] as const;
-const DIRECT_AUDIO_ENDPOINTS: Readonly<Record<string, true>> = { "elevenlabs.tts": true, "elevenlabs.sfx": true };
 const DIRECT_AUDIO_CLASSES = new Set<string>(STUDIO_ROUTES.filter((route) => DIRECT_AUDIO_ENDPOINTS[route.endpointId] === true).map((route) => route.operationClass));
 
 const PROVIDER_WAIT_MS = 10_000;
@@ -312,7 +313,7 @@ export async function studioDownloadMedia(
  clock: () => number,
  skew: number,
 ): Promise<{ readonly bytes: Uint8Array; readonly mediaType: string }> {
- const policy = studioFetchPolicy(binding, endpointId);
+ const policy = studioResultPolicy(binding, endpointId);
  if (deps.providerIo === undefined || policy === null) throw new StudioMediaFetchRefused("The provider's result cannot be fetched safely.");
  const snapshot = await db.transaction(async (tx) => {
   const claim = await actionClaim(tx, address, actionId, owner, clock, skew);
@@ -552,7 +553,7 @@ async function reconcileTerminalOxen(
  } else if (saved.failure !== null) {
   return hold("provider_failed");
  }
- if (saved.held === "result_policy_missing" && studioFetchPolicy({ provider: operation.provider, model: operation.model, operationClass: "shot-video" }, "oxen.video") === null) return "held";
+ if (saved.held === "result_policy_missing" && studioResultPolicy({ provider: operation.provider, model: operation.model, operationClass: "shot-video" }, "oxen.video") === null) return "held";
  const vault = studioVault({ db, vaultMaster: deps.vaultMaster, clock: deps.clock });
  const apiKey = await vault.retrieveForWorker({ accountId: address.accountId }, "oxen", operation.credentialRevision);
  if (apiKey === null) return hold("credential_unavailable");
@@ -689,9 +690,8 @@ export function studioMediaRuntimeOf(
    if (route === null) throw new StudioAdmissionHeld("route_unavailable", "The provider route is unavailable.");
    const directAudio = DIRECT_AUDIO_ENDPOINTS[route.endpointId] === true;
    if (directAudio && context !== undefined && (spool === undefined || spool.released)) throw new StateConflict("Direct audio spool was not reserved");
-   if (!directAudio && studioFetchPolicy({ provider: request.provider, model: request.model, operationClass: request.operationClass }, route.endpointId) === null) {
-    throw new StudioAdmissionHeld("route_unavailable", "The provider's result route is not yet verified. Nothing was sent or reserved.");
-   }
+   const hold = studioRouteHold({ provider: request.provider, model: request.model, operationClass: request.operationClass }, route.endpointId);
+   if (hold !== null) throw Object.assign(new StudioAdmissionHeld("route_unavailable", hold.sentence), { routeHoldKind: hold.kind });
    return routed.prepare(request, context);
   },
   async send(prepared, context) {
@@ -860,6 +860,12 @@ export function studioWorkRuntime(deps: StudioServerDeps, studio: StudioRuntime,
   },
   afterWork: (address, actionId, expectedEpoch, scope) => afterStudioAct(studio, address, { kind: "action_finished", actionId }, expectedEpoch, scope),
   deliverJournalAct: (address, token, expectedEpoch) => deliverStudioJournalAct(studio, address, token, expectedEpoch),
+  async deliverReviewNotices(address, expectedEpoch, untilMs) {
+   // A process with no mail credentials has no sender and leaves every notice owed for one that has them.
+   const send = reviewNoticeSenderOf(studio);
+   if (send === null) return;
+   return deliverReviewNotices(studio, address, send, { epoch: expectedEpoch, untilMs });
+  },
   async resumeGates(address, gates, expectedEpoch, untilMs) {
    await resumeStudioInstrumentGates(db, address, gates, {
     isProven: studio.isProven, catalog: studio.catalog, measure: studio.measure, editJudge: studio.editJudge, clock, untilMs,

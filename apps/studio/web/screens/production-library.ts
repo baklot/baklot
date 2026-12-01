@@ -7,7 +7,7 @@
 
 import type { StudioProductionFrameView } from "../api.ts";
 import { localPath, type ProductionLibraryItem, type ProductionLibraryView } from "../api-shared.ts";
-import { h } from "../dom.ts";
+import { h, renderedWith } from "../dom.ts";
 import { workspaceHead } from "../review/notes-calls.ts";
 import { stagePath } from "../stage/head.ts";
 
@@ -70,7 +70,7 @@ function shelf(productionId: string, label: string, items: readonly ProductionLi
 
 export function productionLibraryScreen(frame: StudioProductionFrameView, view: ProductionLibraryView, actions: ProductionLibraryActions): HTMLElement {
   const select = h("select", { id: "library-kind", name: "kind" }, h("option", { value: "" }, "All"), view.kinds.map((kind) => h("option", { value: kind.id }, kind.label)));
-  select.value = view.kind !== null && view.kinds.some((kind) => kind.id === view.kind) ? view.kind : "";
+  renderedWith(select, view.kind !== null && view.kinds.some((kind) => kind.id === view.kind) ? view.kind : "");
   select.addEventListener("change", () => actions.chooseKind(select.value === "" ? null : select.value));
 
   const shelves: readonly { readonly kind: string | null; readonly label: string }[] = view.kind === null

@@ -6,7 +6,7 @@ import {
 } from "../../../../core/src/studio/live.ts";
 import { hostedProductionPath, type StateDatabase, type StateTransaction } from "../production-state.ts";
 import type { StudioAddress } from "./controller-core.ts";
-import type { StageId } from "./stage-calls.ts";
+import type { CreativeStation as StageId } from "../../../../core/src/studio/common.ts";
 import { loadStudioStageRegistry } from "./stage-registry.ts";
 
 export type { StudioLiveEvent, StudioLiveKind };

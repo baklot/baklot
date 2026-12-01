@@ -249,7 +249,7 @@ describe("recording consent at worker boundaries", () => {
      createdAt: new Date(AUDIO_NOW).toISOString(), author: { kind: "system", component: "audio-test" },
      origin: "transform", summary: "Unbound scratch", inputs: [], inputDigest: ref.digest,
     }));
-    const consent = await studioAudioConsentHold(w.db, w.address, new Date(AUDIO_NOW).toISOString(), null, { refs: [ref], digests: [] });
+    const consent = await studioAudioConsentHold(w.db, w.address, new Date(AUDIO_NOW).toISOString(), null, { refs: [ref], digests: [] }, [], true);
     expect(consent).toEqual(w === picture ? { covered: true } : { covered: false, reason: "rights_missing", withdrawnAt: null });
    }
   } finally { await picture.close(); await audio.close(); }

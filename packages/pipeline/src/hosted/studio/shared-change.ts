@@ -28,6 +28,7 @@ import { bindStudioSharedAssets, SharedProposalWriteRefused, studioSharedAssetDe
 import { readStudioArchived } from "./production-listing.ts";
 import { readStudioProjects, studioPlacementOf, studioProjectUsers, studioProjectsPath } from "./projects.ts";
 import { readStageCalls, type StageId } from "./stage-calls.ts";
+import { studioRecordingsThrough } from "./audio/recording-gate.ts";
 import { loadStudioStageRegistry } from "./stage-registry.ts";
 import { readStudioStageView, type StageLink } from "./stage-view.ts";
 import { parseStudioTitle, studioTitlePath } from "./title.ts";
@@ -522,6 +523,7 @@ export function observeStudioSharedReads(db: StateDatabase): { readonly reader: 
    create: tx.create.bind(tx), set: tx.set.bind(tx), delete: tx.delete.bind(tx),
   })),
  };
+ studioRecordingsThrough(reader, db);
  return {
   reader, assertCurrent: async (tx) => {
    if (moved) throw new StudioSharedRefused("view_changed", "This changed. Reload and try again.");

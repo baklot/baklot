@@ -29,6 +29,7 @@ import { loadStudioStageRegistry } from "./stage-registry.ts";
 import { parseStudioTitle, studioTitlePath } from "./title.ts";
 import { readStudioAfterWork } from "./work-index.ts";
 import { prepareStudioOpenWork } from "./open-work-index.ts";
+import { hasPendingReviewNotices } from "./review-notice-record.ts";
 import { readStudioStudyRequest, readStudioStudyRequests, studioStudyRequestPath, type StudioStudyRequest } from "./study-request.ts";
 import type { StudioStudyContinuation } from "./study-work.ts";
 import { STUDIO_ACT_JOURNAL_OWNER_RESERVE } from "./act-journal-store.ts";
@@ -738,7 +739,8 @@ export async function resumeStudioProduction(rt: StudioRuntime, address: StudioA
       ]);
       if (existingEvent !== null || existingBalance !== null) throw refusal(address, "unresolved_work");
       const wake = current.view.items.length > 0 ? "pending" : "done";
-      const markOpen = wake === "pending" ? await prepareStudioOpenWork(tx, address, now) : null;
+      // Mail a Pause left owed is sent after the Resume even when no other work is: the production goes back into discovery for it.
+      const markOpen = wake === "pending" || await hasPendingReviewNotices(tx, address) ? await prepareStudioOpenWork(tx, address, now) : null;
       const at = new Date(now).toISOString();
       const released = { ...hold, state: "released" as const, release: { previewDigest: input.previewDigest, at, by: person }, wake };
       const event = {

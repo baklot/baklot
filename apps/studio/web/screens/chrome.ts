@@ -6,7 +6,7 @@ import { spendBlock } from "./studio.ts";
  * The page the person is on, for `aria-current`. The studio's own link is current on Productions only; Providers is
  * current on the providers list, a provider's page and a model's page.
  */
-export type ChromePlace = "studio" | "passkey" | "providers" | "limits" | "agents" | "checks" | "tools" | null;
+export type ChromePlace = "studio" | "passkey" | "providers" | "prices" | "setup" | "limits" | "agents" | "checks" | "tools" | null;
 
 export interface ChromeOptions {
   /** The email of the signed-in person, or null when signed out. */
@@ -55,9 +55,9 @@ export function renderChrome(topbar: Element, options: ChromeOptions): void {
     : h("div", { class: "facts" }, h("span", { class: "scope" }, options.production.scope), options.production.spend === null ? null : spendBlock(options.production.spend));
   const phases = options.production === undefined
     ? null
-    : h("button", { type: "button", class: "quiet phase-toggle", "aria-expanded": "false", "aria-controls": "rail" }, "Phases");
-  const about = options.about ? h("button", { type: "button", class: "quiet" }, "About") : null;
-  const signOut = signedIn ? h("button", { type: "button", class: "quiet", "data-action": "sign-out" }, "Sign out") : null;
+    : h("button", { type: "button", class: "quiet phase-toggle", "data-focus-key": "phases-toggle", "aria-expanded": "false", "aria-controls": "rail" }, "Phases");
+  const about = options.about ? h("button", { type: "button", class: "quiet", "data-focus-key": "about" }, "About") : null;
+  const signOut = signedIn ? h("button", { type: "button", class: "quiet", "data-action": "sign-out", "data-focus-key": "sign-out" }, "Sign out") : null;
   const who = h(
     "div",
     { class: "who" },
@@ -69,9 +69,11 @@ export function renderChrome(topbar: Element, options: ChromeOptions): void {
         h("a", { href: "/account/passkey", "aria-current": current(options.place === "passkey") }, "Passkey"),
         options.standing === "member" ? null : [
           h("a", { href: "/account/providers", "aria-current": current(options.place === "providers") }, "Providers"),
+          h("a", { href: "/account/prices", "aria-current": current(options.place === "prices") }, "Prices"),
           h("a", { href: "/tools", "aria-current": current(options.place === "tools") }, "Tools"),
           h("a", { href: "/account/agents", "aria-current": current(options.place === "agents") }, "Connected agents"),
           options.canCheck ? h("a", { href: "/account/checks", "aria-current": current(options.place === "checks") }, "Checks") : null,
+          h("a", { href: "/account/setup", "aria-current": current(options.place === "setup") }, "Set up"),
           h("a", { href: "/account/limits", "aria-current": current(options.place === "limits") }, "Spending limits"),
         ],
       )

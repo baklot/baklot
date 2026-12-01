@@ -37,7 +37,7 @@ async function transcriptFor(db: StateDatabase, address: StudioAddress, recordin
  return checked.value;
 }
 
-export type StudioTranscriptRead = Transcript | { readonly recordingId: string; readonly withheld: "rights_missing" | "rights_withdrawn" };
+export type StudioTranscriptRead = Transcript | { readonly recordingId: string; readonly withheld: "rights_missing" | "rights_withdrawn" | "recordings_closed" };
 
 /** Current transcripts, with words withheld whenever a recording's cited consent no longer covers it. */
 export async function readStudioTranscripts(db: StateDatabase, address: StudioAddress, clock: () => number = Date.now): Promise<StudioTranscriptRead[]> {

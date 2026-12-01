@@ -6,6 +6,7 @@ import type { ModelRef } from "../../../core/src/provider-vocabulary.ts";
 import { paidFetch, withHostedExecution, withHostedSpendAuthority } from "../../../core/src/spend-authority.ts";
 import { createElevenLabsWireFake, ELEVENLABS_FAKE_API_KEY } from "../../../providers/test/wire-fakes/elevenlabs.ts";
 import { createKieWireFake } from "../../../providers/test/wire-fakes/kie.ts";
+import { createWireFake, type WireFake } from "../../../providers/test/wire-fakes/kit.ts";
 import { hostedCredentialDocumentId } from "../../src/hosted/credential-identity.ts";
 import { MemoryStateDatabase } from "../../src/hosted/memory-state.ts";
 import { loadStudioAdmissionFacts, studioSelectionInput } from "../../src/hosted/studio/admission.ts";
@@ -360,5 +361,66 @@ describe("the destinations and their authority", () => {
     const voice = await runProviderProbe(db, ACCOUNT, "elevenLabs", { credentials, fetch: eleven.fetch, clock: CLOCK });
     expect(voice).toMatchObject({ status: "recorded", record: { provider: "elevenLabs", endpointId: "elevenlabs.user", result: "ok", httpStatus: 200 } });
     expect(eleven.requests.map((request) => request.url)).toEqual(["https://api.elevenlabs.io/v1/user/subscription"]);
+  });
+
+  // Captured 2026-12-01 by sending the probe's own request once with a made-up key (never a real one).
+  // ElevenLabs: HTTP 401, content-type application/json. Documented at https://elevenlabs.io/docs/eleven-api/resources/errors
+  const ELEVENLABS_BAD_KEY = { detail: { type: "authentication_error", code: "unauthorized", message: "Invalid API key", status: "invalid_api_key", request_id: "d6c337b5b1a6ccb0241bb1b88f706ee5" } };
+  // Gemini: HTTP 400 (not 401), a google.rpc.ErrorInfo detail with reason API_KEY_INVALID.
+  const GEMINI_BAD_KEY = {
+   error: {
+    code: 400,
+    message: "API key not valid. Please pass a valid API key.",
+    status: "INVALID_ARGUMENT",
+    details: [
+     { "@type": "type.googleapis.com/google.rpc.ErrorInfo", reason: "API_KEY_INVALID", domain: "googleapis.com", metadata: { service: "generativelanguage.googleapis.com" } },
+     { "@type": "type.googleapis.com/google.rpc.LocalizedMessage", locale: "en-US", message: "API key not valid. Please pass a valid API key." },
+    ],
+   },
+  };
+  const GEMINI_BAD_REQUEST = { error: { code: 400, message: "Invalid value at 'page_size'.", status: "INVALID_ARGUMENT", details: [{ "@type": "type.googleapis.com/google.rpc.ErrorInfo", reason: "INVALID_PAGE_SIZE", domain: "googleapis.com" }] } };
+
+  function geminiWire(): WireFake {
+   return createWireFake([{ id: "gemini.models", method: "GET", host: "generativelanguage.googleapis.com", path: "/v1beta/models", handle: () => new Response(JSON.stringify({ models: [] }), { status: 200, headers: { "content-type": "application/json" } }) }]);
+  }
+
+  test("ElevenLabs answers a wrong key with 401 and its documented authentication_error body, and the probe records it as unauthorized", async () => {
+    const db = new MemoryStateDatabase();
+    await seedF4(db, { clock: CLOCK });
+    const eleven = createElevenLabsWireFake({ apiKey: ELEVENLABS_FAKE_API_KEY });
+    eleven.inject("elevenlabs.user", { kind: "status", status: 401, body: ELEVENLABS_BAD_KEY });
+    await setCredential(db, "elevenLabs", 1);
+    const run = await runProviderProbe(db, ACCOUNT, "elevenLabs", { credentials: readerFor(db, { elevenLabs: "wrong-key" }), fetch: eleven.fetch, clock: CLOCK });
+    expect(run).toMatchObject({ status: "recorded", record: { provider: "elevenLabs", result: "unauthorized", httpStatus: 401 } });
+  });
+
+  test("an ElevenLabs 400 without the key marker stays unreachable", async () => {
+    const db = new MemoryStateDatabase();
+    await seedF4(db, { clock: CLOCK });
+    const eleven = createElevenLabsWireFake({ apiKey: ELEVENLABS_FAKE_API_KEY });
+    eleven.inject("elevenlabs.user", { kind: "status", status: 400, body: { detail: { type: "validation_error", code: "invalid_parameters", message: "bad request", status: "invalid_parameters" } } });
+    await setCredential(db, "elevenLabs", 1);
+    const run = await runProviderProbe(db, ACCOUNT, "elevenLabs", { credentials: readerFor(db, { elevenLabs: ELEVENLABS_FAKE_API_KEY }), fetch: eleven.fetch, clock: CLOCK });
+    expect(run).toMatchObject({ status: "recorded", record: { result: "unreachable", httpStatus: 400 } });
+  });
+
+  test("Gemini answers a wrong key with HTTP 400 and reason API_KEY_INVALID, and the probe records it as unauthorized", async () => {
+    const db = new MemoryStateDatabase();
+    await seedF4(db, { clock: CLOCK });
+    const gemini = geminiWire();
+    gemini.inject("gemini.models", { kind: "status", status: 400, body: GEMINI_BAD_KEY });
+    await setCredential(db, "gemini", 1);
+    const run = await runProviderProbe(db, ACCOUNT, "gemini", { credentials: readerFor(db, { gemini: "wrong-key" }), fetch: gemini.fetch, clock: CLOCK });
+    expect(run).toMatchObject({ status: "recorded", record: { provider: "gemini", endpointId: "gemini.models", result: "unauthorized", httpStatus: 400 } });
+  });
+
+  test("a Gemini 400 without the key marker stays unreachable", async () => {
+    const db = new MemoryStateDatabase();
+    await seedF4(db, { clock: CLOCK });
+    const gemini = geminiWire();
+    gemini.inject("gemini.models", { kind: "status", status: 400, body: GEMINI_BAD_REQUEST });
+    await setCredential(db, "gemini", 1);
+    const run = await runProviderProbe(db, ACCOUNT, "gemini", { credentials: readerFor(db, { gemini: "any-key" }), fetch: gemini.fetch, clock: CLOCK });
+    expect(run).toMatchObject({ status: "recorded", record: { result: "unreachable", httpStatus: 400 } });
   });
 });

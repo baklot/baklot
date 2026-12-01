@@ -9,8 +9,9 @@ import { studioPlayerMade, type StudioReviewRuntime } from "../../review-media.t
 import { studioRightsCover } from "../../rights-ledger.ts";
 import { studioNothingMade, type StudioBlock } from "../../stage-view.ts";
 import type { StudioStageModule } from "../../stages/generic.ts";
-import { captureStudioAudioConsent, studioAudioReviewConsent, studioRecordingConsent } from "../consent.ts";
+import { captureStudioAudioConsent, studioAudioReviewConsent, studioConsentHeldLine, studioRecordingConsent } from "../consent.ts";
 import { studioAudioPlanOf, studioAudioRecordingsInOrder, studioAudioSpeakersOf } from "../plan.ts";
+import { STUDIO_RECORDINGS_CLOSED_LINE, studioRecordingsOpen } from "../recording-gate.ts";
 import { STUDIO_RECORDING_MEDIA_TYPES } from "../recordings.ts";
 import { readStudioTranscriptionJobs } from "../transcription-work.ts";
 import { readStudioTranscripts } from "../transcripts.ts";
@@ -77,6 +78,7 @@ export const stage: StudioStageModule = {
       ledgerRights(ctx.rt.db, ctx.address), readStudioTranscripts(ctx.rt.db, ctx.address, ctx.rt.clock), readStudioTranscriptionJobs(ctx.rt.db, ctx.address),
     ]);
     const at = new Date((ctx.rt.clock ?? Date.now)()).toISOString();
+    const recordingsOpen = studioRecordingsOpen(ctx.rt.db);
     const recordings = studioAudioRecordingsInOrder(plan);
     const details = await Promise.all(recordings.map(async (recording) => {
       const speakers = studioAudioSpeakersOf(plan, recording);
@@ -87,7 +89,7 @@ export const stage: StudioStageModule = {
         throw new StateValueIntegrityError("the recording set names a missing recording");
       }
       const media = file === null || !ctx.rt.media ? null : await ctx.rt.media.store.stat(ctx.address, file.digest);
-      const hold = file === null ? null : studioRecordingConsent(rights, recording.id, file, at, plan);
+      const hold = file === null ? null : studioRecordingConsent(rights, recording.id, file, at, plan, recordingsOpen);
       const grants = speakers.map((speaker) => {
         if (speaker.role !== "known_person") return null;
         const use = file === null ? null : rights.find((entry) => entry.kind === "consent" && entry.subject === speaker.personId
@@ -98,14 +100,15 @@ export const stage: StudioStageModule = {
         return result.covered ? result.grant : null;
       });
       const consent = hold !== null && !hold.covered
-        ? hold.reason === "rights_withdrawn" && hold.withdrawnAt !== null ? `Withdrawn on ${dayMonthOf(hold.withdrawnAt)}` : "Missing"
+        ? hold.reason === "recordings_closed" ? "Held"
+          : hold.reason === "rights_withdrawn" && hold.withdrawnAt !== null ? `Withdrawn on ${dayMonthOf(hold.withdrawnAt)}` : "Missing"
         : grants.every((grant) => grant !== null)
           ? `On record: ${grants.map((grant) => grant!.terms.commercialUse === "allowed" ? "Commercial use allowed" : "No commercial use").join(", ")}` : file === null ? "Missing" : "On record";
       const transcript = file !== null && transcripts.some((entry) => !("withheld" in entry) && entry.recordingId === recording.id && entry.recording.artifactId === file.artifactId
         && entry.recording.revision === file.revision && entry.recording.digest === file.digest);
       const job = work?.jobs[recording.id];
       const currentJob = file !== null && job?.file.artifactId === file.artifactId && job.file.revision === file.revision && job.file.digest === file.digest ? job : null;
-      const words = hold !== null && !hold.covered ? "Words withheld." : transcript ? "Written down"
+      const words = hold !== null && !hold.covered ? (hold.reason === "recordings_closed" ? studioConsentHeldLine(hold.reason) : "Words withheld.") : transcript ? "Written down"
         : currentJob?.state === "held" && currentJob.reason === "speech_unavailable" ? "The speech tool is unavailable. The words cannot be written down yet."
           : currentJob?.state === "held" ? "The words could not be written down." : "Writing down the words.";
       let withdrawnSpeaker: string | null = null;
@@ -138,13 +141,14 @@ export const stage: StudioStageModule = {
         upload: {
           id: recording.id, label: `${recording.id}: ${speakers.map((speaker) => speaker.name).join(", ")}`,
           line: uploadLine,
-          action: ctx.person.accountId === ctx.address.accountId ? file === null ? "add" as const : "replace" as const : null,
+          action: recordingsOpen && ctx.person.accountId === ctx.address.accountId ? file === null ? "add" as const : "replace" as const : null,
           path: `/api/studio/productions/${encodeURIComponent(ctx.address.productionId)}/recordings/${encodeURIComponent(recording.id)}/files/sha256/`,
           accept: STUDIO_RECORDING_MEDIA_TYPES,
         },
       };
     }));
     const blocks: StudioBlock[] = [
+      ...(recordingsOpen ? [] : [{ type: "read" as const, text: STUDIO_RECORDINGS_CLOSED_LINE }]),
       { type: "table", head: ["Recording", "Who is heard", "Length", "Consent", "Words"], rows: details.map((detail) => detail.row) },
       { type: "uploads", items: details.map((detail) => detail.upload) },
     ];

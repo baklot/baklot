@@ -12,6 +12,7 @@
  * Review writes never move the production revision, the controller head or an action (L18). Prepare writes a version and a
  * challenge; record writes the decision records, the consumption and the review head only through the review engine.
  */
+import { withReviewNoticeRecord } from "./review-notice-record.ts";
 import { createHash } from "node:crypto";
 import type { Principal, Role, DecisionValue, ControlMedium, StudioMedium } from "../../../../core/src/studio/common.ts";
 import type { StudioGateRelease } from "../../../../core/src/studio/gate-release.ts";
@@ -296,15 +297,18 @@ async function greenlightVersion(
  options: StudioClockOptions & { readonly expectedEpoch: string | null },
 ): Promise<StudioReviewVersion> {
  const fence = await studioArtifactFence(db, address);
- const stage = studioGreenlightStage((await readStudioCommission(db, address))?.medium ?? "picture");
+ const medium = (await readStudioCommission(db, address))?.medium ?? "picture";
+ const stage = studioGreenlightStage(medium);
  const documents = studioShownDocuments(stage, await loadStudioArtifacts(db, address));
  const current = studioCurrentVersion(await loadStudioReviewState(db, address), stage, { kind: "production" });
  if (current !== null && HUMAN_CURRENCY_KEYS.every((key) => current.version.binding[key] === input.binding[key])
   && canonicalStateJson(current.version.workingDocumentsShown) === canonicalStateJson(documents)) return current.version;
+ // The version commits with its notice record, as every opening of a production's review does: the approvers are owed the mail.
+ const noticed = withReviewNoticeRecord(db, address, { stage, notice: greenlightNoteStage(medium), eligible: input.eligibleReviewersByRole, now: options.clock ?? Date.now });
  const guarded: StateDatabase = {
-  get: db.get.bind(db),
-  listActions: db.listActions.bind(db),
-  transaction: (body) => db.transaction(async (tx) => {
+  get: noticed.get.bind(noticed),
+  listActions: noticed.listActions.bind(noticed),
+  transaction: (body) => noticed.transaction(async (tx) => {
    if (input.access !== null) await assertStudioAccessCurrent(tx, input.access);
    if (await studioArtifactFence(tx, address) !== fence) throw new StateConflict("the shown documents changed before the review opened");
    return body(tx);

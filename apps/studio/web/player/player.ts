@@ -1583,7 +1583,7 @@ export function createPlayer(host: HTMLElement, options: PlayerOptions): Player 
     const radios: HTMLInputElement[] = [];
     replaceChildren(choiceList, choices().map((choice) => {
       const input = h("input", { type: "radio", name: "pin", value: choice.value });
-      input.checked = choice.value === want;
+      input.defaultChecked = choice.value === want;
       choiceOf.set(input, choice.selection);
       radios.push(input);
       return h(
@@ -1616,6 +1616,8 @@ export function createPlayer(host: HTMLElement, options: PlayerOptions): Player 
     form.hidden = true;
     formOpen = false;
     refusal.textContent = "";
+    // A pin chosen and then collapsed is not kept (the editor reopens from the timeline state), so a hidden radio never counts as an unsent edit. The text is left alone: a collapsed note with text still holds a live redraw.
+    for (const radio of Array.from(form.querySelectorAll<HTMLInputElement>('input[name="pin"]'))) radio.checked = radio.defaultChecked;
     noteButton.setAttribute("aria-expanded", "false");
     if (restore) (opener !== null && section.contains(opener) && !form.contains(opener) ? opener : noteButton).focus({ preventScroll: true });
     opener = null;
@@ -1783,8 +1785,12 @@ export function createPlayer(host: HTMLElement, options: PlayerOptions): Player 
     else if (what === "note") {
       if (formOpen) closeNote(true);
       else openNote();
-    } else if (what === "cancel-note") closeNote(true);
-    else if (what === "inspector") {
+    } else if (what === "cancel-note") {
+      // Cancel drops the note: its words and its pin choice go back to what the form was rendered with, so it stops holding a live refresh.
+      textarea.value = textarea.defaultValue;
+      for (const radio of Array.from(form.querySelectorAll<HTMLInputElement>('input[name="pin"]'))) radio.checked = radio.defaultChecked;
+      closeNote(true);
+    } else if (what === "inspector") {
       if (inspector.hidden) {
         openInspector(inspectorTab ?? "timeline");
         inspector.scrollIntoView({ block: "nearest" });

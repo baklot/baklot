@@ -1,3 +1,4 @@
+import { replaceMain } from "./main-region.ts";
 import { STUDIO_BOOTED, STUDIO_UPDATED } from "./update-notice.ts";
 
 // A static module can disappear between requests during a deploy, before the app can render its own message.
@@ -12,7 +13,7 @@ window.addEventListener("load", () => {
   message.setAttribute("role", "alert");
   message.textContent = STUDIO_UPDATED;
   pane.append(message);
-  main.replaceChildren(pane);
+  replaceMain(main, pane);
   main.dataset.screen = "message";
   main.dataset.ready = "true";
 });

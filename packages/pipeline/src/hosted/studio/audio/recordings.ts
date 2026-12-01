@@ -17,11 +17,12 @@ import { assertStudioWorkActive, StudioWorkStopped } from "../resume-hold.ts";
 import { prepareStudioOpenWork } from "../open-work-index.ts";
 import { studioRecordingConsent, type StudioRecordingConsent } from "./consent.ts";
 import { prepareStudioTranscription } from "./transcription-work.ts";
+import { STUDIO_RECORDINGS_CLOSED_LINE, studioRecordingsOpen } from "./recording-gate.ts";
 import { recordingOf, studioAudioPlanOf, studioAudioSpeakersOf } from "./plan.ts";
 
 export const STUDIO_RECORDING_MAX_BYTES = 256 * 1024 * 1024;
 export const STUDIO_RECORDING_MEDIA_TYPES = ["audio/wav", "audio/x-wav", "audio/mpeg", "audio/mp4", "audio/flac", "audio/x-flac"] as const;
-export type StudioRecordingRefusalCode = "not_found" | "not_audio" | "not_started" | "digest_mismatch" | "too_large" | "not_audio_file" | "consent_missing" | "consent_withdrawn";
+export type StudioRecordingRefusalCode = "not_found" | "not_audio" | "recordings_closed" | "not_started" | "digest_mismatch" | "too_large" | "not_audio_file" | "consent_missing" | "consent_withdrawn";
 export class StudioRecordingRefused extends StateConflict {
  constructor(readonly code: StudioRecordingRefusalCode, readonly line?: string) { super(line ?? code); this.name = "StudioRecordingRefused"; }
 }
@@ -98,6 +99,7 @@ export async function addStudioRecording(rt: StudioRuntime, address: StudioAddre
  const production = await rt.db.get<Production>(hostedProductionPath(address.accountId, address.productionId));
  if (!production || production.id !== address.productionId || !isStudioState(production.state)) throw new StudioRecordingRefused("not_found");
  if (await productionMedium(rt.db, address) !== "audio") throw new StudioRecordingRefused("not_audio");
+ if (!studioRecordingsOpen(rt.db)) throw new StudioRecordingRefused("recordings_closed", STUDIO_RECORDINGS_CLOSED_LINE);
  const head = await readStudioHead(rt.db, address);
  const run = head === null ? null : await loadStudioRun(rt.db, address, head);
  if (!run || run.run.stations.find((station) => station.slug === "intent")?.status !== "locked") throw new StudioRecordingRefused("not_started");

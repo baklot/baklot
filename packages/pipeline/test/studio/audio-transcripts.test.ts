@@ -8,6 +8,7 @@ import { fakeSpeech } from "../../../../apps/studio/test/fake-speech.ts";
 import { hostedProductionPath } from "../../src/hosted/production-state.ts";
 import { readStudioArtifact, writeStudioArtifact } from "../../src/hosted/studio/artifact-store.ts";
 import { addStudioRecording } from "../../src/hosted/studio/audio/recordings.ts";
+import { closeStudioRecordingsForTest, openStudioRecordingsForTest } from "../../src/hosted/studio/audio/recording-gate.ts";
 import { readStudioTranscriptionJobs, resumeStudioTranscriptions } from "../../src/hosted/studio/audio/transcription-work.ts";
 import { readStudioTranscripts, transcribeStudioRecording } from "../../src/hosted/studio/audio/transcripts.ts";
 import { studioPolicyPath, type StudioRuntime } from "../../src/hosted/studio/contract.ts";
@@ -76,6 +77,37 @@ describe("recording transcripts", () => {
    expect((await readStudioTranscriptionJobs(w.db, w.address))?.jobs.interview?.state).toBe("pending");
    expect(await readStudioArtifact(w.db, { ...w.address, artifactId: "transcript/interview/1" })).toBeNull();
   } finally { await w.close(); }
+ });
+ test("closed recording leaves a queued transcription queued, and the same ticket finishes when recording reopens", async () => {
+  const w = await audioRecordingFixture();
+  const speech = await fakeSpeech();
+  const source = new GcsArtifactStore({ bucket: w.bucket, storageDriver: w.driver, localCacheDir: w.dir, prefix: STUDIO_MEDIA_PREFIX, immutableWrites: true });
+  try {
+   const client = new IsolatedMediaClient(source, { localRunner: localInspectionRunner({ spawnChild: speech.spawn }) });
+   const real = isolatedReviewMediaTool(client, w.store);
+   let sent = 0;
+   const tool = { ...real, async transcribe(input: Parameters<typeof real.transcribe>[0]) { sent += 1; return real.transcribe(input); } };
+   const rt = { ...w.rt, media: { ...w.media, tool } };
+   const bytes = audioFixture(), hex = createHash("sha256").update(bytes).digest("hex");
+   await w.grant();
+   const added = await addStudioRecording(rt, w.address, { ...w.input, bytes, hex });
+   const queued = (await readStudioTranscriptionJobs(w.db, w.address))?.jobs.interview;
+   expect(queued).toMatchObject({ state: "pending", reason: null });
+
+   closeStudioRecordingsForTest(w.db);
+   await sweepStudioWork(sweepRuntime(rt), { budgetMs: 60_000 });
+   expect(sent).toBe(0);
+   expect((await readStudioTranscriptionJobs(w.db, w.address))?.jobs.interview).toEqual(queued);
+   expect(await readStudioArtifact(w.db, { ...w.address, artifactId: "transcript/interview/1" })).toBeNull();
+   await expect(transcribeStudioRecording(rt, w.address, "interview")).rejects.toThrow("recording consent unavailable");
+   expect(sent).toBe(0);
+
+   openStudioRecordingsForTest(w.db);
+   await sweepStudioWork(sweepRuntime(rt), { budgetMs: 60_000 });
+   expect(sent).toBe(1);
+   expect((await readStudioTranscriptionJobs(w.db, w.address))?.jobs.interview).toMatchObject({ state: "done", reason: null, file: { artifactId: added.artifactId, digest: `sha256:${hex}` } });
+   expect(await readStudioTranscripts(w.db, w.address)).toMatchObject([{ recordingId: "interview", text: "Hello, world!" }]);
+  } finally { await source.dispose(); await speech.dispose(); await w.close(); }
  });
  test("withdrawal withholds saved transcript text from direct readers", async () => {
   const w = await audioRecordingFixture();

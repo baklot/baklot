@@ -12,7 +12,9 @@ import type { StudioAddress, StudioClockOptions } from "./controller-core.ts";
 import { resolveStudioSelector, studioBoundInputs, studioDecisionBinding, studioGateBinding } from "./graph.ts";
 import { STUDIO_GATE_RELEASE } from "./release-data.ts";
 import { studioReviewMediaFor, studioViewingDigests, type StudioReviewMediaRead } from "./review-media.ts";
-import { HUMAN_CURRENCY_KEYS, loadStudioReviewState, prepareStudioDecision, readStudioReviewChallenge, recordStudioDecision, reviewTargetsOf, StudioDecisionRefused, studioCurrentVersion, studioEligibility, type PreparedStudioDecision, type StudioDecisionWritePreparation, type StudioReviewState, type StudioReviewVersionRecord, type StudioVectorItem } from "./review.ts";
+import { HUMAN_CURRENCY_KEYS, loadStudioReviewState, prepareStudioDecision, readStudioReviewChallenge, recordStudioDecision, reviewTargetsOf, StudioDecisionRefused, studioCurrentVersion, studioEligibility, studioReviewSequence, type PreparedStudioDecision, type StudioDecisionWritePreparation, type StudioReviewState, type StudioReviewVersionRecord, type StudioVectorItem } from "./review.ts";
+import { deliverReviewNotices, reviewNoticeSenderOf, withReviewNoticeRecord } from "./review-notices.ts";
+import { currentBinding, currentItems, snapshotDatabase } from "./round-currency.ts";
 import { assertStageNotesCanAccept, loadStageBindingSource, noteStates, readStageCalls, readStageCallsHead, readStageNoteSends, readStageNotes, readStageNotesHead, readStageSourceFence, StudioStageCallRefused, type StageId, type StudioDecisionCall, type StudioNoteState, type StudioStageCallsHead, type StudioStageNotesHead, type StudioStageSourceFence } from "./stage-calls.ts";
 import { studioDecisionConsentError, studioDecisionReviewSource } from "./stage-calls.ts";
 import { assertStudioConsentFence, prepareStudioDecisionConsent, type StudioConsentFence } from "./audio/consent-fence.ts";
@@ -126,10 +128,6 @@ export function studioStillVector(input: {
   };
 }
 
-function snapshotDatabase(tx: StateTransaction): StateDatabase {
-  return { get: tx.get.bind(tx), transaction: (body) => body(tx), listActions: async () => { throw new Error("actions are not read by a round"); } };
-}
-
 async function accessFor(tx: StateTransaction, address: StudioAddress, person: StudioPerson): Promise<StudioAccess> {
   if (person.kind !== "person") throw new StudioAccessRefused();
   const account = await tx.get<{ readonly format?: unknown; readonly email?: unknown }>(`studioAccounts/${person.accountId}`);
@@ -169,10 +167,6 @@ async function mediaOf(db: StateDatabase, address: StudioAddress, round: StudioR
   if (artifact === undefined) return { required: true, target: null, read: null };
   const resolved = { stageId: target.stageId, version: artifact.revision };
   return { required: true, target: resolved, read: await studioReviewMediaFor(db, address, resolved.stageId, resolved.version) };
-}
-
-function currentItems(review: StudioReviewState, record: StudioReviewVersionRecord): readonly string[] {
-  return record.version.round?.items.filter((item) => review.head?.current[studioSubjectKey(record.version.stage, { kind: "shot", shotId: item.shotId })] === record.version.version).map((item) => item.shotId) ?? [];
 }
 
 function currentRound(review: StudioReviewState, round: StudioRoundStage): StudioReviewVersionRecord | null {
@@ -218,29 +212,6 @@ function liveRoundInputs(production: StudioProductionView, round: StudioRoundSta
     });
     return { subject, binding: binding === null ? null : binding.ok ? binding.binding : { unavailable: binding.reasons }, inputs };
   });
-}
-
-function currentBinding(production: StudioProductionView, record: StudioReviewVersionRecord, review: StudioReviewState): boolean {
-  const version = record.version;
-  if (version.round !== undefined) {
-    const current = new Set(currentItems(review, record));
-    if (current.size === 0) return false;
-    return version.round.items.filter((item) => current.has(item.shotId)).every((item) => {
-      const unit = studioUnitOf(`shot/${item.shotId}`);
-      if (unit === null) return false;
-      const live = studioGateBinding(production.state, unit, version.stage === "take" ? "review" : "still");
-      return live.ok && HUMAN_CURRENCY_KEYS.every((key) => live.binding[key] === item.binding[key]);
-    });
-  }
-  const target = reviewTargetsOf(version)[0];
-  if (target === undefined || version.stage === "cut") {
-    const live = studioDecisionBinding(production.state, version.stage, version.subject);
-    return live.ok && HUMAN_CURRENCY_KEYS.every((key) => live.binding[key] === version.binding[key]);
-  }
-  const unit = studioUnitOf(target.unitId);
-  if (unit === null) return false;
-  const live = studioGateBinding(production.state, unit, target.gate as Parameters<typeof studioGateBinding>[2]);
-  return live.ok && HUMAN_CURRENCY_KEYS.every((key) => live.binding[key] === target.binding[key]);
 }
 
 /**
@@ -381,7 +352,7 @@ export async function studioRoundStanding(rt: StudioRuntime, address: StudioAddr
 /** A round's current version: its number (null when none) and how many decisions it holds. */
 export interface StudioRoundCurrent { readonly version: number | null; readonly decisions: number }
 
-function roundCurrentOf(review: StudioReviewState, round: StudioRoundStage): StudioRoundCurrent {
+export function roundCurrentOf(review: StudioReviewState, round: StudioRoundStage): StudioRoundCurrent {
   const record = currentRound(review, round);
   return { version: record?.version.version ?? null, decisions: record?.decisions.length ?? 0 };
 }
@@ -393,43 +364,93 @@ async function assertRoundReplaces(tx: StateTransaction, address: StudioAddress,
 }
 
 /**
- * Opening is fenced to the artifacts, policy, review head and review copy it showed. `expectedEpoch` is the work epoch the
- * caller began under: an opening for a production that was paused or resumed since is refused, never adopted.
+ * What the readiness read saw of the production's reviews: the head's sequence, which every opening and every decision advances.
+ * An opening decided from that read names it: inside its own transaction it is refused, writing nothing, when anything in the
+ * production's reviews moved since, whatever shots that was about. A round that stays open for other shots moves it too.
  */
-export async function openStudioRound(rt: StudioRuntime, address: StudioAddress, round: StudioRoundStage, options: { readonly expectedEpoch?: string | null; readonly replaces?: StudioRoundCurrent } = {}): Promise<StudioReviewVersion> {
+export interface StudioRoundRead { readonly reviewSequence: number | null }
+
+export function roundReadOf(review: StudioReviewState): StudioRoundRead {
+  return { reviewSequence: review.head?.sequence ?? null };
+}
+
+async function assertRoundRead(tx: StateTransaction, address: StudioAddress, expected: StudioRoundRead): Promise<void> {
+  if (await studioReviewSequence(tx, address) !== expected.reviewSequence) throw new StudioRoundRefused("view_changed", "The review changed while it was being opened.");
+}
+
+/** A refusal that says the readiness read the caller decided from is out of date: the pass ends, and the next one reads again. */
+export function isStaleRoundRead(error: unknown): boolean {
+  return (error instanceof StudioRoundRefused || error instanceof StudioStageCallRefused) && error.code === "view_changed";
+}
+
+/** How long the opener waits for the first send of its mail before it returns: the rest continues, and a sweep finishes what it leaves. */
+export const STUDIO_ROUND_MAIL_WAIT_MS = 5_000;
+
+/**
+ * Opening is fenced to the artifacts, policy, review head and review copy it showed. `expectedEpoch` is the work epoch the
+ * caller began under: an opening for a production that was paused or resumed since is refused, never adopted. `replaces` is the
+ * round the caller decided from: refused with `view_changed` when that round moved or was decided since. `from` is the readiness
+ * read the caller decided from: refused with `view_changed` when anything in the production's reviews moved since.
+ *
+ * The "review is open" mail commits with the version, one entry per person it names (`review-notice-record.ts`). The opener tries
+ * to send it once, waits at most `STUDIO_ROUND_MAIL_WAIT_MS` for that, and a send that fails, is late, or never happens is
+ * retried from the record by the sweep, so the open itself never waits on mail.
+ */
+export async function openStudioRound(rt: StudioRuntime, address: StudioAddress, round: StudioRoundStage, options: {
+  readonly expectedEpoch?: string | null;
+  readonly replaces?: StudioRoundCurrent;
+  readonly from?: StudioRoundRead;
+  /** How long to wait for the first send of the mail before returning. Default `STUDIO_ROUND_MAIL_WAIT_MS`. */
+  readonly mailWaitMs?: number;
+  /** The runtime the mail is sent through, when `rt.db` is a fence that holds for the opening only. */
+  readonly deliveryRuntime?: StudioRuntime;
+} = {}): Promise<StudioReviewVersion> {
   // The caller's epoch, or the one now in force when it names none; the opening is bound to it either way.
   const epoch = options.expectedEpoch !== undefined ? options.expectedEpoch : (await readStudioWorkFence(rt.db, address)).epoch;
-  const media: unknown = Reflect.get(rt, "media");
-  if (media === null || typeof media !== "object" || !("notify" in media) || typeof media.notify !== "function") {
-    throw new StudioRoundRefused("not_ready", "The review service is not available.");
-  }
+  if (rt.media === undefined) throw new StudioRoundRefused("not_ready", "The review service is not available.");
   const release = rt.release ?? STUDIO_GATE_RELEASE;
   const loaded = await loadStageBindingSource(rt.db, address, release);
   const production = await loaded.productionView();
   const mediaRead = await mediaOf(rt.db, address, round, production);
   const viewingDigests = mediaRead.read === null ? [] : studioViewingDigests(mediaRead.read);
   if (mediaRead.required && viewingDigests.length === 0) throw new StudioRoundRefused("not_ready", "The review copy is still being prepared.");
-  const source = {
-    policy: production.state.policy, viewingDigests,
-    documents: studioShownDocuments(round.humanStage, [...production.state.artifacts.values()])
-  };
+  const source = { policy: production.state.policy, viewingDigests,
+    documents: studioShownDocuments(round.humanStage, [...production.state.artifacts.values()]) };
+  const eligibleReviewersByRole = reviewersOf(round, source.policy, production.review, address.accountId);
+  // The version commits with its notice record, one entry per person it names other than the owner.
+  const noticed = withReviewNoticeRecord(rt.db, address, { stage: round.humanStage, notice: round.stageId, eligible: eligibleReviewersByRole, now: rt.clock ?? Date.now });
   const guarded: StateDatabase = {
-    get: rt.db.get.bind(rt.db), listActions: rt.db.listActions.bind(rt.db),
-    transaction: (body) => rt.db.transaction(async (tx) => {
+    get: noticed.get.bind(noticed), listActions: noticed.listActions.bind(noticed),
+    transaction: (body) => noticed.transaction(async (tx) => {
       await assertRoundFence(tx, address, loaded.source, mediaRead);
       if (options.replaces !== undefined) await assertRoundReplaces(tx, address, round, options.replaces);
+      if (options.from !== undefined) await assertRoundRead(tx, address, options.from);
       return body(tx);
     }),
   };
   const version = await round.open(guarded, address, {
-    release, eligibleReviewersByRole: reviewersOf(round, source.policy, production.review, address.accountId),
+    release, eligibleReviewersByRole,
     viewingDigests: source.viewingDigests, workingDocumentsShown: source.documents,
   }, { ...(rt.clock === undefined ? {} : { clock: rt.clock }), expectedEpoch: epoch });
   if (version.stage !== round.humanStage || canonicalStateJson(version.subject) !== canonicalStateJson(round.subject)) {
     throw new StudioRoundRefused("invalid_payload", "The opener returned a different review.");
   }
-  await media.notify({ address, stageId: round.stageId, version });
+  await sendOpeningNotices(options.deliveryRuntime ?? rt, address, version.version, epoch, options.mailWaitMs ?? STUDIO_ROUND_MAIL_WAIT_MS);
   return version;
+}
+
+/** The inline try at the mail of a version just opened. A process with no mail leaves every entry owed; a slow send is left running. */
+async function sendOpeningNotices(delivery: StudioRuntime, address: StudioAddress, version: number, epoch: string | null, waitMs: number): Promise<void> {
+  const send = reviewNoticeSenderOf(delivery);
+  if (send === null) return;
+  const now = delivery.clock ?? Date.now;
+  const drain = deliverReviewNotices(delivery, address, send, { only: version, epoch, startBy: now() + waitMs })
+    .then(() => undefined, (error: unknown) => {
+      console.log(JSON.stringify({ event: "review_notice_deferred", productionId: address.productionId, version, reason: error instanceof Error ? error.name : "unknown" }));
+    });
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const wait = new Promise<void>((resolve) => { timer = setTimeout(resolve, waitMs); });
+  try { await Promise.race([drain, wait]); } finally { clearTimeout(timer); }
 }
 
 /**
@@ -500,7 +521,7 @@ export async function prepareStudioRoundCall(rt: StudioRuntime, address: StudioA
         return body(tx);
       }),
     };
-    await openStudioRound({ ...rt, db: guardedOpening }, address, round);
+    await openStudioRound({ ...rt, db: guardedOpening }, address, round, { deliveryRuntime: rt });
     snapshot = await roundSnapshot(rt, address, input.person, round, reads);
     if (snapshot.fence !== fence) throw new StudioRoundRefused("view_changed", "The review changed while it opened.");
     if (!snapshot.view.ready || snapshot.view.version === null) throw new StudioRoundRefused("not_ready", snapshot.view.why ?? "The review is not ready.");

@@ -16,6 +16,13 @@ export interface MailMessage {
   readonly text: string;
   readonly html: string;
   readonly inline: readonly MailInlineImage[];
+  /**
+   * Resend's `Idempotency-Key`: a second request with the same key within 24 hours gets the first one's answer and sends nothing.
+   * Up to 256 characters. A guard against a duplicate only; whoever sends decides alone whether a message is owed.
+   */
+  readonly idempotencyKey?: string;
+  /** Ends the request: a send that runs past it throws, and whether Resend accepted the mail is then unknown. */
+  readonly signal?: AbortSignal;
 }
 
 export interface EmailSender {
@@ -57,7 +64,9 @@ export function createResendSender(options: ResendSenderOptions): EmailSender {
           authorization: `Bearer ${options.apiKey}`,
           "content-type": "application/json",
           "user-agent": STUDIO_USER_AGENT,
+          ...(message.idempotencyKey === undefined ? {} : { "idempotency-key": message.idempotencyKey }),
         },
+        ...(message.signal === undefined ? {} : { signal: message.signal }),
         body: JSON.stringify({
           from: message.from,
           to: [message.to],
@@ -115,6 +124,10 @@ export interface CapturedResend {
 export function createCapturedResend(): CapturedResend {
   const requests: CapturedResendRequest[] = [];
   const accepted: MailMessage[] = [];
+  // Resend's idempotency (docs captured in docs/plans/studio-application/research/vendors/resend-idempotency.md): a key seen before
+  // answers with the first request's result when the payload is the same, and 409 invalid_idempotent_request when it is not.
+  // The 24-hour lifetime is not modelled: a test that needs a key to have expired uses a new key.
+  const keyed = new Map<string, { readonly payload: string; readonly id: string }>();
   const fetch: VendorFetch = async (input, init) => {
     const url = typeof input === "string" ? input : input instanceof URL ? input.href : input.url;
     const headers: Record<string, string> = {};
@@ -128,8 +141,16 @@ export function createCapturedResend(): CapturedResend {
     if (headers["user-agent"] === undefined) return resendRefusal(403, "missing_user_agent");
     const message = mailOf(body);
     if (message === null) return resendRefusal(422, "validation_error");
+    const key = headers["idempotency-key"];
+    if (key !== undefined) {
+      if (key.length < 1 || key.length > 256) return resendRefusal(400, "invalid_idempotency_key");
+      const seen = keyed.get(key);
+      if (seen !== undefined) return seen.payload === text ? Response.json({ id: seen.id }) : resendRefusal(409, "invalid_idempotent_request");
+    }
     accepted.push(message);
-    return Response.json({ id: `captured-${accepted.length}` });
+    const id = `captured-${accepted.length}`;
+    if (key !== undefined) keyed.set(key, { payload: text, id });
+    return Response.json({ id });
   };
   return {
     mount: { host: "api.resend.com", fetch },

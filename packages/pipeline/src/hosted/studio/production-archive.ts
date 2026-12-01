@@ -1,3 +1,4 @@
+import { prepareCancelReviewNotices } from "./review-notice-record.ts";
 import { randomBytes, randomUUID } from "node:crypto";
 import { validateBrief } from "../../../../core/src/studio/documents/brief.ts";
 import { productionBudgetPath, type Budget } from "../budget-state.ts";
@@ -361,8 +362,9 @@ async function holdStudioProduction(rt: StudioRuntime, address: StudioAddress, p
       }
       if (changeSends.recover.length > 0) return { recover: changeSends.recover.slice(0, 16), epoch: fence.epoch };
       const idle = { format: STUDIO_CHANGE_REQUEST_SENT_FORMAT, state: "idle" } as const;
-      // Leave room for the index, archived entry, hold, and act.
-      if (changeSends.clear.length > STATE_MUTATION_MAX_DOCUMENTS - 4) {
+      // Leave room for the index, archived entry, hold and act, and for the notice cutoff and the two discovery writes (the index and
+      // the member entry) that Archive adds when notices are owed: seven documents beside the change-send claims.
+      if (changeSends.clear.length > STATE_MUTATION_MAX_DOCUMENTS - 7) {
         const batch = changeSends.clear.slice(0, STATE_MUTATION_MAX_DOCUMENTS - 1);
         const remaining = changeSends.clear.slice(batch.length);
         assertStateMutationBudget([{ format: STUDIO_CHANGE_SEND_INDEX_FORMAT, requestIds: remaining }, ...batch.map(() => idle)]);
@@ -375,6 +377,16 @@ async function holdStudioProduction(rt: StudioRuntime, address: StudioAddress, p
       } catch (error) {
         if (!(error instanceof StateConflict) && !(error instanceof StateValueIntegrityError)) throw error;
       }
+      // Nobody is asked to review an archived production: its unsent "review is open" mail is cancelled by one write, a cutoff on the
+      // notice index that the deliverer honours, so a backlog of any size fits Archive's document budget. The production leaves
+      // discovery with it only when the notices were all that kept it there: the checks `clearStudioOpenWork` makes are made here too.
+      const noticesCancelled = await prepareCancelReviewNotices(tx, address, now);
+      const { prepareStudioOpenWorkRelease, studioOpenWorkKeptByWork } = await import("./work-index.ts");
+      const keptByWork = noticesCancelled.any && await studioOpenWorkKeptByWork(tx, address, production, freshActions.filter((action): action is Action => action !== null)).catch((error: unknown) => {
+        if (error instanceof StateConflict || error instanceof StateValueIntegrityError) return true;
+        throw error;
+      });
+      const discoveryRelease = noticesCancelled.any && !keptByWork ? await prepareStudioOpenWorkRelease(tx, address, { epoch: fence.epoch, requireActive: false, ignoreNotices: true }) : null;
       const at = new Date(now).toISOString();
       const holdId = randomUUID();
       const hold: StudioResumeHold = {
@@ -385,11 +397,13 @@ async function holdStudioProduction(rt: StudioRuntime, address: StudioAddress, p
       next.set(address.productionId, { productionId: address.productionId, archivedAt: at, archivedBy: person, holdId });
       const document = archiveDocument(next);
       const event = { format: "studio-archive-act-v1", act: "archive", at, by: person, holdId, ...(followOn === undefined ? {} : { followOn }) } as const;
-      assertStateMutationBudget([document, event, hold, ...(changeSends.clear.length === 0 ? [] : [
+      assertStateMutationBudget([document, event, hold, ...noticesCancelled.documents, ...(discoveryRelease === null ? [] : [{ format: "studio-open-work-v1", entries: {} }, { format: "studio-open-work-member-v1" }]), ...(changeSends.clear.length === 0 ? [] : [
         { format: STUDIO_CHANGE_SEND_INDEX_FORMAT, requestIds: [] }, ...changeSends.clear.map(() => idle),
       ])]);
       for (const requestId of changeSends.clear) tx.set(studioChangeSendPath(address.accountId, address.productionId, requestId), idle);
       if (changeSends.clear.length > 0) writeStudioChangeSendIndex(tx, address, []);
+      noticesCancelled.write();
+      discoveryRelease?.();
       tx.set(studioResumeHoldPath(address), hold);
       tx.set(studioArchivedPath(address.accountId), document);
       tx.create(eventPath, event);

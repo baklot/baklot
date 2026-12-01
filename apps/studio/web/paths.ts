@@ -6,6 +6,8 @@ export const STUDIO_CLIENT_PATHS = [
   "/account/providers",
   "/account/providers/:provider",
   "/account/providers/:provider/models/:model",
+  "/account/prices",
+  "/account/setup",
   "/account/limits",
   "/account/agents",
   "/account/checks",

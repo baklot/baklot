@@ -1,4 +1,5 @@
 import { expect, test } from "bun:test";
+import { studioRecordingsThrough } from "../../../packages/pipeline/src/hosted/studio/audio/recording-gate.ts";
 import type { StateDatabase, StateTransaction } from "../../../packages/pipeline/src/hosted/production-state.ts";
 import { readStudioArtifact, writeStudioArtifact } from "../../../packages/pipeline/src/hosted/studio/artifact-store.ts";
 import { addStudioRecording, type StudioRecordingAdded } from "../../../packages/pipeline/src/hosted/studio/audio/recordings.ts";
@@ -127,6 +128,7 @@ function withdrawAtResponseFence(w: AudioFixture, owner: SignedIn, ready: () => 
    }
   },
  };
+ studioRecordingsThrough(db, w.db);
  return { db, fired: () => fired };
 }
 

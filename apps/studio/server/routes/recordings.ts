@@ -6,7 +6,7 @@ import { HttpError, type StudioContext, type StudioRouteModule } from "../http.t
 import { browserSessionOf } from "../session.ts";
 import { writeBrowserSession } from "./browser-act.ts";
 
-const STATUS: Record<StudioRecordingRefusalCode, number> = { not_found: 404, not_audio: 409, not_started: 409, digest_mismatch: 400, too_large: 413, not_audio_file: 415, consent_missing: 409, consent_withdrawn: 409 };
+const STATUS: Record<StudioRecordingRefusalCode, number> = { not_found: 404, not_audio: 409, recordings_closed: 409, not_started: 409, digest_mismatch: 400, too_large: 413, not_audio_file: 415, consent_missing: 409, consent_withdrawn: 409 };
 
 export function recordingsRoutes(rt: StudioRuntime): StudioRouteModule {
  async function access(ctx: StudioContext) {

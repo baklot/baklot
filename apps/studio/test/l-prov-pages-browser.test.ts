@@ -212,7 +212,7 @@ describe("the provider lane's screens on the local stack", () => {
     await page.goto(`${stack.origin}/account/keys`, { waitUntil: "load" });
     await page.waitForURL(`${stack.origin}/account/providers`);
     await page.waitForSelector('main[data-screen="providers"][data-ready="true"]');
-    expect(await page.locator('#topbar nav[aria-label="Account"] a').allTextContents()).toEqual(["Passkey", "Providers", "Tools", "Connected agents", "Spending limits"]);
+    expect(await page.locator('#topbar nav[aria-label="Account"] a').allTextContents()).toEqual(["Passkey", "Providers", "Prices", "Tools", "Connected agents", "Set up", "Spending limits"]);
     expect(await page.getAttribute('#topbar nav[aria-label="Account"] a[href="/account/providers"]', "aria-current")).toBe("page");
     const providers = await view<StudioProvidersView>(page, "/api/studio/account/providers?category=video");
     expect(await page.locator(".spend-pane .rule").evaluateAll((rows) => rows.map((row) => [row.querySelector("strong")?.textContent, row.querySelector(".num")?.textContent])))

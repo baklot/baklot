@@ -8,7 +8,7 @@ import { StateValueIntegrityError } from "../../state-values.ts";
 import { studioArtifactCurrency } from "../graph.ts";
 import { stillDecision } from "../production-handlers.ts";
 import { readStudioProductionRead } from "../production-read.ts";
-import { dayMonthOf, failedWordsOf, heldLineOf, imageRefOf, notedShotsOf, openStillRoundOf, personNameOf, saysOf, stillApprovalOf, UNKNOWN_MAKER } from "../production-stage-support.ts";
+import { dayMonthOf, failedWordsOf, heldLineOf, imageRefOf, notedShotsOf, openStillRoundOf, personNameOf, routeHoldLineOf, saysOf, stillApprovalOf, UNKNOWN_MAKER } from "../production-stage-support.ts";
 import { studioRetryOffer } from "../production-authority.ts";
 import { studioSourcesStartItems } from "../production-starts.ts";
 import { studioShotContractRows, studioStillCardWords, studioStillSourceWords, studioStillsLine, studioTriesLine } from "../production-words.ts";
@@ -56,6 +56,7 @@ async function made(ctx: StudioStageContext): Promise<StudioStageMade> {
       round: round !== null && round.shotIds.includes(shotId) ? round.n : null,
       exhausted: item.attempts?.escalation.required === true,
       heldLine: heldLineOf(read, item, "still"), failedWords: failedWordsOf(item, "still"),
+      heldStepLine: retry === null ? null : routeHoldLineOf(read, item, retryKind),
       heldStep: retry === null ? null : approved ? "take" : "still",
     });
     return {

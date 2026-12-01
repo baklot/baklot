@@ -1,0 +1,3 @@
+# Changing this file asks CI for the whole suite on the pull request that changes it (FULL_RUN_PATTERNS in scripts/ci-affected.ts), so that
+# its gated run can carry the deploy receipt for the merge. It is not part of the verification harness. Nothing reads the text below.
+none yet
