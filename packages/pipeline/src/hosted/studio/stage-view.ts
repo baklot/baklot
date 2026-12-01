@@ -1790,8 +1790,9 @@ function stageCosts(ledger: LedgerReadout, stageId: StageId): StudioStageCost[] 
   });
 }
 
-function movedInputLine(projection: StudioProjection, artifacts: readonly StudioArtifactRead[]): string {
-  for (const { revision } of artifacts) for (const input of revision.inputs ?? []) {
+function movedInputLine(projection: StudioProjection, artifacts: readonly StageArtifactRead[]): string {
+  for (const { revision, sourceLayer } of artifacts) for (const input of revision.inputs ?? []) {
+    if (sourceLayer?.kind === "project") continue;
     const current = projection.production.state.artifacts.get(input.artifactId);
     if (current?.digest === input.digest) continue;
     const owner = projection.registry.inPhaseOrder.find((stage) => stage.artifacts.patterns.some((pattern) => matches(input.artifactId, pattern)));
