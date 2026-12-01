@@ -15,6 +15,7 @@ import { prepareHistoryAppend, type HistoryHead } from "../state-history.ts";
 import { bufferedTransaction, canonicalStateJson, loadJsonValueByDigest, publishJsonValue, verifyPublishedJsonValueByDigest, type StateScope } from "../state-values.ts";
 import { studioArtifactPointerPath, studioHeadPath, studioProductionScope, studioReviewHeadPath, type StudioControllerHead, type StudioRunValue } from "./contract.ts";
 import { studioArtifactFence } from "./artifact-store.ts";
+import { studioRecordingsThrough } from "./audio/recording-gate.ts";
 import { isStudioState, STUDIO_GATE_ACTION_KIND } from "./kind.ts";
 import { readStudioProduction } from "./production.ts";
 import { assertStudioWorkActive, readStudioReviewedRelease, readStudioWorkFence, type StudioReviewedResumeAct } from "./resume-hold.ts";
@@ -66,14 +67,14 @@ export async function fenceStudioWorkDatabase(db: StateDatabase, address: Studio
  const { epoch } = await assertStudioWorkActive(db, address, expectedEpoch);
  return {
   epoch,
-  db: {
+  db: studioRecordingsThrough<StateDatabase>({
    get: db.get.bind(db),
    listActions: db.listActions.bind(db),
    transaction: <T>(body: (tx: StateTransaction) => Promise<T>) => db.transaction(async (tx) => {
     await assertStudioWorkActive(tx, address, epoch);
     return body(tx);
    }),
-  },
+  }, db),
  };
 }
 

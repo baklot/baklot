@@ -1,6 +1,7 @@
 import type { CreativeStation } from "../../../../core/src/studio/common.ts";
 import { validateReviewSource } from "../../../../core/src/studio/review-media.ts";
 import { hostedActionPath, hostedProductionPath, StateConflict, type Action, type Production, type StateDatabase, type StateTransaction } from "../production-state.ts";
+import { studioRecordingsThrough } from "./audio/recording-gate.ts";
 import { studioDigest, type StudioGenerationAuthority, type StudioRuntime } from "./contract.ts";
 import { fenceStudioWorkDatabase, type StudioAddress } from "./controller-core.ts";
 import { StudioRendererWaiting } from "./renderer-wait.ts";
@@ -65,14 +66,14 @@ export async function assertStudioReplayScope(reader: Pick<StateTransaction, "ge
 }
 /** Recheck the root token and release in every mutation made by a retained continuation. */
 export function fenceStudioReplayDatabase(db: StateDatabase, address: StudioAddress, epoch: string | null, scope: StudioReplayScope): StateDatabase {
-  return {
+  return studioRecordingsThrough<StateDatabase>({
     get: db.get.bind(db),
     listActions: db.listActions.bind(db),
     transaction: <T>(body: (tx: StateTransaction) => Promise<T>) => db.transaction(async (tx) => {
       await assertStudioReplayScope(tx, address, epoch, scope);
       return body(tx);
     }),
-  };
+  }, db);
 }
 
 
