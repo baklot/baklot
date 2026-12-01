@@ -2,7 +2,7 @@ import { afterAll, expect, test } from "bun:test";
 import type { StudioGateRelease } from "../../../packages/core/src/studio/gate-release.ts";
 import { MemoryStateDatabase } from "../../../packages/pipeline/src/hosted/memory-state.ts";
 import type { StateDatabase } from "../../../packages/pipeline/src/hosted/production-state.ts";
-import { studioDigest, type StudioRuntime } from "../../../packages/pipeline/src/hosted/studio/contract.ts";
+import { studioDigest } from "../../../packages/pipeline/src/hosted/studio/contract.ts";
 import { studioWebAuthnChallenge } from "../../../packages/pipeline/src/hosted/studio/greenlight.ts";
 import { inviteToStudioProduction } from "../../../packages/pipeline/src/hosted/studio/invitations.ts";
 import { escalationDecision } from "../../../packages/pipeline/src/hosted/studio/production-handlers.ts";
@@ -12,6 +12,7 @@ import { STUDIO_STAGE_MODULES } from "../../../packages/pipeline/src/hosted/stud
 import { STUDIO_TITLE_FORMAT, studioTitlePath } from "../../../packages/pipeline/src/hosted/studio/title.ts";
 import { ACCOUNT, ADDRESS, person } from "../../../packages/pipeline/test/studio/fixtures/produce-flow.ts";
 import { acceptedWorld, exhaustedStillWorld, stillRoundOpen } from "../../../packages/pipeline/test/studio/fixtures/l-prod-world.ts";
+import { studioRuntimeOf } from "../server/app.ts";
 import { identityPath, mintAccountId, writeIdentity } from "../server/identity.ts";
 import { startStudioLocalStack, type StudioLocalStack } from "../server/local-stack.ts";
 import { passkeyCredentialPath, passkeySummaryPath } from "../server/passkeys.ts";
@@ -38,7 +39,6 @@ const NOW = Date.UTC(2026, 10, 12, 9, 0, 0);
 interface World {
   readonly stack: StudioLocalStack;
   readonly db: MemoryStateDatabase;
-  readonly rt: StudioRuntime;
   readonly owner: Session;
   readonly ownerAuth: SoftwareAuthenticator;
   readonly member: Session;
@@ -56,7 +56,7 @@ async function sessionOf(stack: StudioLocalStack, accountId: string, email: stri
 }
 
 /** The studio over a fixture world's own store, with the owner and one invited approver signed in, each with a passkey. */
-async function serve(db: StateDatabase, rt: StudioRuntime, release: World["release"]): Promise<World> {
+async function serve(db: StateDatabase, release: StudioGateRelease): Promise<World> {
   if (!(db instanceof MemoryStateDatabase)) throw new Error("the fixture world is in memory");
   const memberId = mintAccountId();
   await db.transaction(async (tx) => {
@@ -70,12 +70,12 @@ async function serve(db: StateDatabase, rt: StudioRuntime, release: World["relea
   stacks.push(stack);
   const owner = await sessionOf(stack, ACCOUNT, OWNER_EMAIL);
   const member = await sessionOf(stack, memberId, MEMBER_EMAIL);
-  return { stack, db, rt, release, owner, ownerAuth: await enrollPasskey(stack, owner), member, memberAuth: await enrollPasskey(stack, member) };
+  return { stack, db, release, owner, ownerAuth: await enrollPasskey(stack, owner), member, memberAuth: await enrollPasskey(stack, member) };
 }
 
 async function escalationWorld(): Promise<World> {
   const stuck = await exhaustedStillWorld();
-  return serve(stuck.world.db, stuck.rt, stuck.world.release);
+  return serve(stuck.world.db, stuck.world.release);
 }
 
 async function stillRoundWorld(): Promise<World> {
@@ -85,7 +85,7 @@ async function stillRoundWorld(): Promise<World> {
     tx.set(studioTitlePath(ACCOUNT, PRODUCTION), { format: STUDIO_TITLE_FORMAT, title: "The still round" });
   });
   await stillRoundOpen(base);
-  return serve(base.db, base.rt, base.release);
+  return serve(base.db, base.release);
 }
 
 const stagePath = (stageId: string, tail: string) => `/api/studio/productions/${PRODUCTION}/stages/${stageId}${tail}`;
@@ -145,11 +145,13 @@ test("a member's choose is refused and writes no consent and no challenge", asyn
 test("a member's escalation challenge, seeded through the engine, is refused at record and spends no counter", async () => {
   const world = await escalationWorld();
   const choice = paidChoice(await viewOf(world, world.owner, "shot-review"));
+  // The runtime the server is built over, so the challenge the engine prepares is the one the server's own record would otherwise accept.
+  const rt = studioRuntimeOf(world.stack.deps);
   const reads = { release: world.release, agentGrants: [] };
   const memberPerson = person(world.member.accountId);
-  const shown = await escalationDecision.view(world.rt, ADDRESS, memberPerson, reads);
+  const shown = await escalationDecision.view(rt, ADDRESS, memberPerson, reads);
   // The engine prepares what the front door no longer will: the member's own escalation challenge, its consent written.
-  const prepared = await escalationDecision.prepare(world.rt, ADDRESS, { person: memberPerson, viewDigest: shown.viewDigest, call: "accept", reason: null, choice });
+  const prepared = await escalationDecision.prepare(rt, ADDRESS, { person: memberPerson, viewDigest: shown.viewDigest, call: "accept", reason: null, choice });
   const challenge = await readStudioReviewChallenge(world.db, ADDRESS, prepared.challengeId);
   expect(challenge?.challenge.stage).toBe("escalation");
   expect(challenge?.challenge.outcome).toBeDefined();
