@@ -1863,7 +1863,7 @@ async function closedRecordingHeld<T extends HeldStage>(view: T, state: StudioBi
   const recording = view.stage.id === "voice";
   // The consent fence imports the stage registry while stage modules initialize.
   const { studioConsentStageHeldLine } = await import("./audio/consent-fence.ts");
-  const line = recording ? STUDIO_RECORDINGS_CLOSED_LINE : studioConsentHeldLine("recordings_closed");
+  const line = recording ? STUDIO_RECORDINGS_CLOSED_LINE : view.stage.id === "pages" ? STUDIO_RECORDINGS_CLOSED_WORDS : studioConsentStageHeldLine("recordings_closed");
   const blocks: StudioBlock[] = [{ type: "read", text: line }];
   if (recording) {
     const set = state.artifacts.get("recording-set");
