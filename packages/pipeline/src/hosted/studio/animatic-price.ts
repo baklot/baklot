@@ -104,7 +104,7 @@ export async function studioAnimaticHeldPrice(rt: StudioRuntime, address: Studio
     line: `Make again starts the animatic's sources: at most ${studioExactMoney(ceiling)} on your keys.`,
     links: [],
     items,
-    digest: studioDigest({ stageId: "animatic", call: "make_again", challengeId: waiting.challengeId, fence: priceFence, jobs: waiting.jobs, budgets: waiting.budgets, actions: waiting.actions, wake: waiting.wake, what: detail?.whatDigest?.accept ?? null }),
+    digest: studioDigest({ stageId: "animatic", call: "make_again", challengeId: waiting.challengeId, fence: priceFence, jobs: waiting.jobs, budgets: waiting.budgets, actions: waiting.actions, wake: waiting.wake, what: detail?.whatDigest?.accept ?? null, ceilingMicros: ceiling }),
   };
 }
 
@@ -147,7 +147,7 @@ export async function confirmStudioAnimaticPrice(rt: StudioRuntime, address: Stu
       throw new StudioStageCallRefused("view_changed", "the animatic sources changed while their price was being read");
     }
     const markOpen = await prepareStudioOpenWork(tx, address, (rt.clock ?? Date.now)());
-    tx.set(budget.path, { ...budget.value, confirmedBy: input.person.accountId, confirmedAt: new Date((rt.clock ?? Date.now)()).toISOString(), stageId: "animatic", round: waiting.challengeId, authorizedEpoch: fence.epoch, decisionKind: "make_again", subjects: [{ kind: "production" }], whatDigest: price.digest });
+    tx.set(budget.path, { ...budget.value, confirmedBy: input.person.accountId, confirmedAt: new Date((rt.clock ?? Date.now)()).toISOString(), stageId: "animatic", round: waiting.challengeId, authorizedEpoch: fence.epoch, decisionKind: "make_again", subjects: [{ kind: "production" }], whatDigest: studioDigest({ stageId: "animatic", call: "make_again", challengeId: waiting.challengeId, epoch: fence.epoch, jobs: waiting.jobs, items: price.items.map(({ maximumMicros: _amount, ...item }) => item) }) });
     tx.set(studioAnimaticPriceWakePath(address), wake);
     markOpen();
   });
