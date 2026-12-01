@@ -1,7 +1,7 @@
 import { api, ApiError, archivedFrameOf, checksApi, useSession, type SessionView, type StudioArchivedFrame, type StudioCommissionCreateBody, type StudioProductionFrameView, type StudioResumePage } from "./api.ts";
 import { h, replaceChildren } from "./dom.ts";
 import { openAbout } from "./frame/dialogs.ts";
-import { bindPhasesToggle, frameShell as frameWithPause } from "./frame/rail.ts";
+import { bindPhasesToggle, frameShell as frameWithPause, railPlace } from "./frame/rail.ts";
 import type { StudioPauseHooks } from "./frame/pause.ts";
 import { proposalPath, requestPath, STUDIO_CLIENT_PATHS } from "./paths.ts";
 import { providersApi } from "./providers-api.ts";
@@ -10,7 +10,9 @@ import { historyScreen } from "./review/history.ts";
 import { inviteScreen } from "./review/invite.ts";
 import { notesCallsScreen, workspaceHead } from "./review/notes-calls.ts";
 import { MAKING_POLL, pollProgress, pollUntilChanged, type PollProgress } from "./poll.ts";
-import { holdLive } from "./live-page.ts";
+import { keepPlace } from "./focus-carry.ts";
+import { replaceMain } from "./main-region.ts";
+import { holdLive, liveRedraw, terminalAnswer, type ReplaceGuard } from "./live-page.ts";
 import { RenderOrder } from "./render-order.ts";
 import { browserLiveEnv, readLiveBaseline } from "./live.ts";
 import { Router, type RouteContext, type RouteHandler } from "./router.ts";
@@ -179,12 +181,12 @@ function pathWithQuery(context: RouteContext): string {
   return query === "" ? context.path : `${context.path}?${query}`;
 }
 
-async function failed(error: unknown, signal?: AbortSignal): Promise<void> {
+async function failed(error: unknown, signal?: AbortSignal, guard?: ReplaceGuard): Promise<void> {
   if (signal?.aborted) return;
   // An owner who opens a production they archived reads its archived page, with Restore: that answer is not a failure.
   const archived = archivedFrameOf(error);
   if (archived !== null && session !== null) {
-    const shown = await showArchivedProduction(archived, session, signal).then(() => true, () => false);
+    const shown = await showArchivedProduction(archived, session, signal, guard).then(() => true, () => false);
     if (signal?.aborted || shown) return;
   }
   console.error("studio screen failed:", error);
@@ -195,13 +197,26 @@ async function failed(error: unknown, signal?: AbortSignal): Promise<void> {
     router.navigate("/signin", { replace: true });
     return;
   }
-  // An invited member who opens an owner's page (an agent connection, a proposal) is told it is the owner's. The account's
-  // provider and limits pages answer a member 404 instead, and accountView says the same words for them.
-  if (error instanceof ApiError && error.status === 403 && error.code === "not_an_owner") return showMessage(NOT_AN_OWNER);
-  if (error instanceof ApiError && error.status === 403) return showMessage("You do not have access to this production.");
-  if (error instanceof ApiError && error.status === 404) return showMessage("This production is not in your studio.");
-  if (error instanceof ApiError && error.status >= 400 && error.status < 500 && error.status !== 408 && error.status !== 429) return showMessage("The studio refused this request.");
+  const words = refusedWords(error);
+  if (words !== null) return showMessage(words);
   showMessage("The studio could not be reached. Reload to try again.");
+}
+
+/** What a signed-out page says on its status line when it cannot be replaced over what a person has written. */
+const SIGNED_OUT = "You were signed out.";
+
+/**
+ * What the studio's own refusal says, or null when the answer is not one (a 401 is the sign-in page's, and a network error or a 5xx is not a
+ * refusal). An invited member who opens an owner's page (an agent connection, a proposal) is told it is the owner's. The account's provider and
+ * limits pages answer a member 404 instead, and accountView says the same words for them.
+ */
+function refusedWords(error: unknown): string | null {
+  if (!(error instanceof ApiError)) return null;
+  if (error.status === 403 && error.code === "not_an_owner") return NOT_AN_OWNER;
+  if (error.status === 403) return "You do not have access to this production.";
+  if (error.status === 404) return "This production is not in your studio.";
+  if (error.status >= 400 && error.status < 500 && error.status !== 401 && error.status !== 408 && error.status !== 429) return "The studio refused this request.";
+  return null;
 }
 
 /**
@@ -218,10 +233,20 @@ async function sent<T>(write: Promise<T>): Promise<T> {
   }
 }
 
+/**
+ * Draws a screen into the page. `main`'s `data-draws` counts the draws (main-region.ts), so a reader of the page (the proof's
+ * measurement) can tell that a read was taken across two screens. A draw that keeps the scroll is a redraw in place: focus inside
+ * `main` returns to the same control, or to the region or heading when that control is gone, and the Phases drawer stays open if it
+ * was (focus-carry.ts).
+ */
 function show(name: string, title: string, nodes: Node[], options: { keepScroll?: boolean } = {}): void {
-  replaceChildren(main, ...nodes);
-  main.dataset.screen = name;
-  main.dataset.ready = "true";
+  const draw = (): void => {
+    replaceMain(main, ...nodes);
+    main.dataset.screen = name;
+    main.dataset.ready = "true";
+  };
+  if (options.keepScroll === true) keepPlace(main, draw, railPlace());
+  else draw();
   document.title = `${title} · Baklot`;
   if (options.keepScroll !== true) window.scrollTo(0, 0);
 }
@@ -231,10 +256,13 @@ function showMessage(text: string): void {
   show("message", "Baklot", [h("section", { class: "glass-pane note-pane" }, h("p", { class: "empty", role: "alert" }, text))]);
 }
 
-/** The top bar for the session the page holds. A member's frame carries no spend, so inside it the bar shows none. */
-function drawChrome(options: { place: ChromePlace; frame?: StudioProductionFrameView; about?: boolean }): void {
+/**
+ * The top bar for the session the page holds. A member's frame carries no spend, so inside it the bar shows none. A bar drawn again
+ * beside a page drawn again in place (`inPlace`) keeps focus where it was, so a live refresh does not take it from a person on the bar.
+ */
+function drawChrome(options: { place: ChromePlace; frame?: StudioProductionFrameView; about?: boolean; inPlace?: boolean }): void {
   const frame = options.frame;
-  renderChrome(topbar, {
+  const draw = (): void => renderChrome(topbar, {
     email: session?.email ?? null,
     canCheck: session?.canCheck === true,
     standing: session?.standing ?? null,
@@ -245,6 +273,8 @@ function drawChrome(options: { place: ChromePlace; frame?: StudioProductionFrame
     onAbout: openAbout,
     onPhases: bindPhasesToggle,
   });
+  if (options.inPlace === true) keepPlace(topbar, draw);
+  else draw();
 }
 
 async function signOut(): Promise<void> {
@@ -328,7 +358,7 @@ async function renderProviders(context: RouteContext, signedIn: SessionView): Pr
 async function renderProvider(context: RouteContext, signedIn: SessionView, notice: KeyNotice = null, reloaded = false): Promise<void> {
   const view = await accountView(signedIn, () => providersApi.provider(context.params.provider ?? ""));
   if (view === null || context.signal.aborted) return;
-  drawChrome({ place: "providers" });
+  drawChrome({ place: "providers", inPlace: reloaded });
   const reload = (next: KeyNotice) => renderProvider(context, signedIn, next, true).catch((error: unknown) => failed(error, context.signal));
   show("provider", view.name, [providerScreen(view, signedIn, reload, notice)], { keepScroll: reloaded });
   const category = context.query.get("category");
@@ -346,7 +376,7 @@ async function renderModel(context: RouteContext, signedIn: SessionView): Promis
 async function renderLimits(context: RouteContext, signedIn: SessionView, notice = "", reloaded = false): Promise<void> {
   const view = await accountView(signedIn, () => providersApi.limits(context.query.get("productionId")));
   if (view === null || context.signal.aborted) return;
-  drawChrome({ place: "limits" });
+  drawChrome({ place: "limits", inPlace: reloaded });
   show("limits", "Spending limits", [limitsScreen(view, signedIn, {
     reload: (next) => renderLimits(context, signedIn, next, true).catch((error: unknown) => failed(error, context.signal)),
     choose: (productionId) => router.navigate(`/account/limits?${new URLSearchParams({ productionId })}`),
@@ -378,7 +408,7 @@ async function renderChecks(context: RouteContext, signedIn: SessionView, notice
   if (view === null || context.signal.aborted) return;
   const [{ checksScreen }] = await Promise.all([checksScreens(), styled]);
   if (context.signal.aborted) return;
-  drawChrome({ place: "checks" });
+  drawChrome({ place: "checks", inPlace: notice !== null });
   show("checks", "Checks", [checksScreen(view, {
     putFile: (sha256, mediaType, bytes) => checksApi.putFile(signedIn.csrfToken, sha256, mediaType, bytes),
     setBudget: async (checksBudgetMicros) => {
@@ -407,7 +437,7 @@ async function renderCheckSet(context: RouteContext, signedIn: SessionView, noti
   if (view === null || context.signal.aborted) return;
   const [{ checkSetScreen }] = await Promise.all([checkSetScreens(), styled]);
   if (context.signal.aborted) return;
-  drawChrome({ place: "checks" });
+  drawChrome({ place: "checks", inPlace: notice !== null || focus !== null || carried !== null });
   const again = (next: string | null, nextFocus: CheckSetFocus, progress: PollProgress | null = null): Promise<void> =>
     renderCheckSet(context, signedIn, next, nextFocus, progress).catch((error: unknown) => failed(error, context.signal));
   show("check-set", `${view.name} · Checks`, [checkSetScreen(view, signedIn, { reload: (next, nextFocus) => again(next, nextFocus) }, notice, focus)], {
@@ -510,10 +540,12 @@ async function renderArchived(context: RouteContext, signedIn: SessionView, noti
  * A production its owner archived, at any of its addresses (the frame route's 409 `archived`): its archived page, with
  * Restore. Restored, the same address opens again, so the page that was asked for opens on the production as it was.
  */
-async function showArchivedProduction(frame: StudioArchivedFrame, signedIn: SessionView, signal?: AbortSignal): Promise<void> {
+async function showArchivedProduction(frame: StudioArchivedFrame, signedIn: SessionView, signal?: AbortSignal, guard?: ReplaceGuard): Promise<void> {
   const here = `${location.pathname}${location.search}`;
   const screens = await archivedScreens().catch(() => null);
   if (signal?.aborted) return;
+  // The module took time to arrive, and a person may have begun typing since: this is the last moment before the page is replaced.
+  if (guard !== undefined && !guard.may()) return guard.held();
   if (screens === null) return showMessage(STUDIO_UPDATED);
   drawChrome({ place: null });
   show("archived-production", `${frame.title} · Archived productions`, [screens.archivedProductionScreen(frame, signedIn, {
@@ -634,7 +666,7 @@ async function renderAsset(context: RouteContext, signedIn: SessionView, reloade
   if ("sessionChanged" in read || read.view.accountId !== signedIn.accountId) {
     // Retire the old controls and their draft before refreshing credentials.
     delete main.dataset.ready;
-    replaceChildren(main);
+    replaceMain(main);
     if (!mayRefresh) throw new ApiError(401, "unauthenticated", {});
     checked = false;
     return guarded(context, (route, current) => renderAsset(route, current, reloaded, "", false, carried));
@@ -643,7 +675,7 @@ async function renderAsset(context: RouteContext, signedIn: SessionView, reloade
   const screens = await sharedScreens(context, started);
   if (screens === null || session !== signedIn) return;
   const asset = view.asset;
-  drawChrome({ place: null });
+  drawChrome({ place: null, inPlace: reloaded });
   const actions: AssetScreenActions = {
     call: async (viewDigest, call) => {
       const shown = view.call;
@@ -707,7 +739,7 @@ const stageRenders = new RenderOrder();
  * A stage inside its production's frame: the top bar with the production, the rail, and the stage page in the work column.
  * A stage id the production does not have is the frame's not-found page, which lists every stage.
  */
-async function renderStage(context: RouteContext, signedIn: SessionView, notice = "", keepScroll = false): Promise<void> {
+async function renderStage(context: RouteContext, signedIn: SessionView, notice = "", keepScroll = false, mayDraw: () => boolean = () => true): Promise<void> {
   // A reload or a redraw that was waiting on a request when the person left the page arrives with the signal of a route that is gone: it does nothing,
   // and takes no turn from the route they are on.
   const turn = stageRenders.begin(context.signal);
@@ -719,27 +751,40 @@ async function renderStage(context: RouteContext, signedIn: SessionView, notice 
   // Where the page stands in the production's log, read before the frame and the stage: the connection opens after it, so a change
   // made between those reads and the stream opening reaches the page instead of being absorbed into the stream's first position.
   const baseline = await readLiveBaseline(productionId, browserLiveEnv(signedIn.csrfToken));
-  const frame = await api.productionFrame(productionId);
+  const frame = await api.productionFrame(productionId, context.signal);
   const known = frame.phases.some((phase) => phase.stages.some((stage) => stage.id === stageId));
-  if (!known) return turn.current() ? showStageNotFound(frame) : undefined;
-  const view = await api.stage(productionId, stageId);
+  if (!known) return turn.current() && mayDraw() ? showStageNotFound(frame) : undefined;
+  const view = await api.stage(productionId, stageId, context.signal);
   // A stage with its own lazy sheet has it in before it is drawn, so it never shows unstyled; a sheet that failed draws plain.
   await STUDIO_CLIENT_STAGE_MODULES[view.stage.id].styles?.().catch(() => undefined);
   if (view.stage.id === "storyboard") await (boardSheet ?? loadBoardStyles().catch(() => undefined));
   // A page drawn again from a live change, and one drawn again for a refused pin, can both be reading at once. The one that began last is the one
   // the person is waiting on and the one the kept words are put back into: drawing the other over it, after it, would take them out again.
   if (!turn.current()) return;
+  // The reads above took time, and a person may have begun something since the live refresh decided to draw: this is the last moment before the page is replaced.
+  if (!mayDraw()) return;
   const stage = stageScreen(view, signedIn, {
     reload: (message) => renderStage(context, signedIn, message ?? "", true).catch((error: unknown) => failed(error, context.signal)),
     go: (path) => router.navigate(path),
   });
   const content = notice === "" ? stage : h("div", { class: "frame-content" }, h("p", { class: "frame-notice glass-pane", role: "status" }, notice), stage);
-  drawChrome({ place: null, frame });
+  drawChrome({ place: null, frame, inPlace: keepScroll });
   show(stageId, `${view.stage.label} · ${frame.title}`, [frameShell(frame, stageId, content)], { keepScroll });
   holdLive({
     signal: context.signal, csrfToken: signedIn.csrfToken, productionId, stageId, view, frame, baseline,
-    readFrame: () => api.productionFrame(productionId), readView: () => api.stage(productionId, stageId),
-    redraw: () => renderStage(context, signedIn, "", true).catch((error: unknown) => failed(error, context.signal)),
+    readFrame: () => api.productionFrame(productionId, context.signal), readView: () => api.stage(productionId, stageId, context.signal),
+    // A read that fails for a reason to wait out replaces nothing (the refresh reads again at the poll cadence); the studio's own refusal may
+    // replace the screen, and never over what the person has not sent: then the page says what happened on its status line. An answer for a route
+    // the person has left does nothing at all (`liveRedraw` and `terminalAnswer` check the route's signal before they read the page's holds).
+    redraw: () => liveRedraw(
+      (mayDraw) => renderStage(context, signedIn, "", true, mayDraw),
+      terminalAnswer(
+        context.signal,
+        (error) => (archivedFrameOf(error) !== null ? "This production was archived." : (refusedWords(error) ?? SIGNED_OUT)),
+        (error, guard) => failed(error, context.signal, guard),
+      ),
+      context.signal,
+    ),
   });
 }
 
@@ -941,7 +986,7 @@ async function renderSpend(context: RouteContext, signedIn: SessionView, notice 
   if (context.signal.aborted) return;
   if (view === null) return showStageNotFound(frame);
   const reload = (next: string) => renderSpend(context, signedIn, next, true).catch((error: unknown) => failed(error, context.signal));
-  drawChrome({ place: null, frame });
+  drawChrome({ place: null, frame, inPlace: reloaded });
   show("models-spend", `Keys & spend · ${frame.title}`, [frameShell(frame, null, spendScreen(frame, view, signedIn, reload, notice))], { keepScroll: reloaded });
 }
 
@@ -1024,7 +1069,7 @@ async function renderTeam(context: RouteContext, signedIn: SessionView, notice =
   if (context.signal.aborted || epoch !== workspaceEpoch) return;
   if (view === null) return showStageNotFound(frame);
   const again = (said: string): void => redrawWorkspace(context, epoch, () => renderTeam(context, signedIn, said, true, epoch));
-  drawChrome({ place: null, frame });
+  drawChrome({ place: null, frame, inPlace: keepScroll });
   show("team", `Team · ${frame.title}`, [frameShell(frame, null, teamScreen(frame, view, notice, {
     remove: async (invitationId) => { await sent(workspaceApi.removePerson(signedIn.csrfToken, productionId, invitationId)); },
     reload: again,
@@ -1048,7 +1093,7 @@ async function renderSettings(context: RouteContext, signedIn: SessionView, keep
   await styled;
   if (context.signal.aborted || epoch !== workspaceEpoch) return;
   if (view === null) return showStageNotFound(frame);
-  drawChrome({ place: null, frame });
+  drawChrome({ place: null, frame, inPlace: keepScroll });
   show("settings", `Production settings · ${frame.title}`, [frameShell(frame, null, settingsScreen(frame, view))], { keepScroll });
   holdWorkspaceLive({
     refused: (error) => refuseWorkspace(context, error),
@@ -1071,7 +1116,7 @@ async function renderCheckpoint(context: RouteContext, signedIn: SessionView, ke
   await styled;
   if (context.signal.aborted || epoch !== workspaceEpoch) return;
   if (view === null) return showStageNotFound(frame);
-  drawChrome({ place: null, frame });
+  drawChrome({ place: null, frame, inPlace: keepScroll });
   show("checkpoint", `${view.heading} · ${frame.title}`, [frameShell(frame, null, checkpointScreen(frame, view))], { keepScroll });
   holdWorkspaceLive({
     refused: (error) => refuseWorkspace(context, error),

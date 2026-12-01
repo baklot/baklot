@@ -289,7 +289,7 @@ function actionsFor(player: Player, models: ReadonlyMap<number, PlayerTimelineMo
   const second = Math.round(model.rate);
   const end = length > 1 ? start + length : start + 2 * second;
   const action = (text: string, name: string, attributes: Readonly<Record<string, string>>, run: () => void): HTMLElement => {
-    const button = h("button", { type: "button", "data-action": name, "data-note-id": note.id, ...attributes }, text);
+    const button = h("button", { type: "button", "data-action": name, "data-note-id": note.id, "data-focus-key": `${name}:${note.id}`, ...attributes }, text);
     button.addEventListener("click", () => {
       player.element.scrollIntoView({ block: "start" });
       run();

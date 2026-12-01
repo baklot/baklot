@@ -5,7 +5,7 @@
  */
 
 import { api, type StudioInvitedRole, type StudioProductionFrameView } from "../api.ts";
-import { h } from "../dom.ts";
+import { h, renderedWith } from "../dom.ts";
 import { invitationRefusal, NOT_AN_OWNER } from "../refusals.ts";
 import { workspaceHead } from "./notes-calls.ts";
 
@@ -30,7 +30,7 @@ export function inviteScreen(frame: StudioProductionFrameView, preselect: string
   const choices = ROLES.map((entry) => {
     const id = `invite-role-${entry.role}`;
     const input = h("input", { type: "radio", id, name: "role", value: entry.role, "aria-describedby": `${id}-hint` });
-    input.checked = entry.role === preselect;
+    renderedWith(input, entry.role === preselect);
     return { role: entry.role, input, row: h("div", { class: "role-choice" }, input, h("label", { for: id }, entry.name), h("p", { class: "hint", id: `${id}-hint` }, entry.hint)) };
   });
   // One stop in the Tab order for the group, as the browser gives native radios: the chosen one, or the first while none

@@ -1,5 +1,6 @@
 import type { StudioProductionFrameView } from "../api.ts";
 import { h, replaceChildren, type Child } from "../dom.ts";
+import { rememberOpener, returnToOpener } from "../focus-carry.ts";
 
 /**
  * The one shared dialog of the shell (`dialog#dialog`): a head with its title and Close, then its body. Escape closes it
@@ -21,6 +22,11 @@ export function showDialog(title: string, wide: boolean, ...body: Child[]): HTML
     if (event.key !== "Escape") return;
     event.preventDefault();
     dialog.close();
+  };
+  // A page drawn while the dialog is open replaces the control it was opened from, which the browser cannot then return focus to.
+  const opener = rememberOpener();
+  dialog.onclose = () => {
+    if (!dialog.open) returnToOpener(opener);
   };
   dialog.showModal();
   return dialog;

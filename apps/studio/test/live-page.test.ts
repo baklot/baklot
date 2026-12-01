@@ -72,7 +72,7 @@ describe("a page that is kept current by live changes", () => {
     };
     const refresh = coalescedRefresh({
       gapMs: 500, after: c.after,
-      read: (viewNamed) => checkPage(live, JSON.stringify(live.frame), { typedWords: () => typing, keptWordsWaiting: () => false, recheckWhenSettled: () => undefined, newVersion: () => { log.newVersion++; } }, viewNamed),
+      read: async (viewNamed) => void await checkPage(live, JSON.stringify(live.frame), { typedWords: () => typing, keptWordsWaiting: () => false, recheckWhenSettled: () => undefined, newVersion: () => { log.newVersion++; } }, viewNamed),
     });
     return { c, refresh, log, route };
   }
@@ -158,7 +158,7 @@ describe("a live change that arrives while a refused pin's words wait to be put 
     const recheck = oneRecheck((run) => whenKeptWordsSettle(key, c.after, run, c.now), () => refresh.touch(true));
     const refresh = coalescedRefresh({
       gapMs: 500, after: c.after,
-      read: (viewNamed) => checkPage(live, JSON.stringify(live.frame), {
+      read: async (viewNamed) => void await checkPage(live, JSON.stringify(live.frame), {
         typedWords: () => state.typed,
         keptWordsWaiting: () => keptWordsWaiting(key, c.now()),
         recheckWhenSettled: () => recheck.queue(),
