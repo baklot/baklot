@@ -3,9 +3,10 @@ import { describe, expect, test } from "bun:test";
 import { grantTestSpend, withSpendGrant } from "../../../packages/core/src/spend-authority.ts";
 import { STUDIO_DEPENDENCY_GRAPH, type StudioEvidenceNode } from "../../../packages/pipeline/src/hosted/studio/dependency-graph.ts";
 import { editorialRenderIndexPath } from "../../../packages/pipeline/src/hosted/studio/editorial/renders.ts";
-import { studioDigest } from "../../../packages/pipeline/src/hosted/studio/contract.ts";
+import { CUT_UNIT, studioDigest } from "../../../packages/pipeline/src/hosted/studio/contract.ts";
+import { advanceCutGates } from "../../../packages/pipeline/src/hosted/studio/editorial/gates.ts";
 import { STUDIO_GATE_ACTION_KIND } from "../../../packages/pipeline/src/hosted/studio/kind.ts";
-import { hostedAccountKey, type Action, type StateDatabase, type StateTransaction } from "../../../packages/pipeline/src/hosted/production-state.ts";
+import { hostedAccountKey, hostedActionPath, type Action, type StateDatabase, type StateTransaction } from "../../../packages/pipeline/src/hosted/production-state.ts";
 import { createIsProvenFromRegistry, loadControlsRegistry } from "../../../packages/core/src/measurability.ts";
 import type { StudioGateRelease } from "../../../packages/core/src/studio/gate-release.ts";
 import { MemoryStateDatabase } from "../../../packages/pipeline/src/hosted/memory-state.ts";
@@ -175,6 +176,38 @@ describe("the finished render's evidence reaches the assembly check when the ref
     // It decides: the check is not advisory, so the displayed gate status can follow it.
     expect(evidence[0]?.decides).not.toBe(false);
     expect(JSON.stringify(after.review)).toBe(reviewBefore);
+  }, 300_000);
+
+  // Finding 11: a release refresh withdraws an obsolete queued check by deleting it. An editorial advance that read the action a moment earlier then loses its claim.
+  test("[R4-11] an editorial advance whose observed cut gate is deleted between its lookup and its claim evaluates again and the lock is decided", async () => {
+    const spend: Spend = (run) => withSpendGrant(grantTestSpend(), run);
+    const { db, release } = await seedWorld({ editorialPolicy: true });
+    await lockIntent(db, release);
+    await passAllShots(db, runtimeOf(release, spend), release);
+    await passAudio(db, release);
+    const takes = await takeRefs(db, ["SH02", "SH03", "SH04"]);
+    await writeCut(db, takes);
+    await passCutLock(db, release, takes);
+    const moved = movedPins(release, "cut", ["cut_lock"], "release-b");
+    // The check is queued under the new pins and not yet claimed: the action the advance will find.
+    const queued = await enqueueStudioGateAction(db, ADDRESS, { unit: CUT_UNIT, gate: "cut_lock", authority: "instrument", cost: "free" }, { ...OPTIONS, release: moved });
+    let deleted = false;
+    const racing: StateDatabase = {
+      get: async <T>(path: string) => {
+        const found = await db.get<T>(path);
+        if (!deleted && found !== null && path === hostedActionPath(ADDRESS.accountId, queued.action.id)) { deleted = true; await db.transaction(async (tx) => tx.delete(path)); }
+        return found;
+      },
+      listActions: (key, id) => db.listActions(key, id),
+      transaction: (body) => db.transaction(body),
+    };
+    const studio: StudioRuntime = { ...studioOf(db, moved), db: racing, editJudge: assemblyEditJudge };
+    await advanceCutGates(studio, ADDRESS);
+    expect(deleted).toBe(true);
+    const view = await readStudioProductionView(db, ADDRESS, moved);
+    const live = view.evaluation?.units.find((unit) => unit.unit.id === "cut")?.instrumentBindings["cut_lock"]?.free;
+    const evidence = (view.run?.evidence ?? []).filter((item) => item.unitId === "cut" && item.gate === "cut_lock" && item.authority === "instrument" && studioDigest(item.binding) === studioDigest(live));
+    expect(evidence).toHaveLength(1);
   }, 300_000);
 });
 

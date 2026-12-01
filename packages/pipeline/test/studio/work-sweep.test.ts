@@ -1,3 +1,4 @@
+import { studioLiveHeadPath, withStudioLiveFeed } from "../../src/hosted/studio/live-feed.ts";
 import { fixedAgentReadiness } from "./fixtures/readiness-port.ts";
 import { randomUUID } from "node:crypto";
 import { describe, expect, test } from "bun:test";
@@ -2358,5 +2359,52 @@ describe("the release refresh and the deploy generation", () => {
   expect(result.refresh.state).toBe("partial");
   expect(h.logs.at(-1)).toBe(`studio work sweep: 0 productions, 0 steps, 0 settled, 0 refreshed, release ${KEY}, scan skipped`);
   expect(await h.db.get(cursorPath)).toEqual(before);
+ });
+
+ // Finding 5: the live feed's own write after each commit goes through the same fence as the commit.
+ for (const redeployed of [false, true]) {
+  test(`[R4-5] the live-feed write that follows a refresh commit ${redeployed ? "is refused when a deploy landed between the commit and it" : "is written while the process is current"}`, async () => {
+   const h = harness();
+   await deployed(h.db, "700");
+   const first = address("p1", "account"), second = address("p2", "account");
+   await production(h, first); await production(h, second);
+   let deployedNow = false;
+   // The store under the feed: after the first production's marker commits, a later deploy writes its generation, before the feed's own follow-up transaction.
+   const inner: StateDatabase = {
+    get: (path) => h.db.get(path),
+    listActions: (key, id) => h.db.listActions(key, id),
+    async transaction(body) {
+     const done = await h.db.transaction(body);
+     if (redeployed && !deployedNow && await h.db.get(markerOf(first)) !== null) { deployedNow = true; await deployed(h.db, "701"); }
+     return done;
+    },
+   };
+   const live = withStudioLiveFeed(inner, { clock: h.clock });
+   const logged = console.log;
+   console.log = () => undefined;
+   try { await sweepStudioWork(fencedAs(h, "700", { db: live }), { budgetMs: 45_000 }); } finally { console.log = logged; }
+   await live.flushLive();
+   expect(deployedNow).toBe(redeployed);
+   expect(await h.db.get(markerOf(first))).toMatchObject({ state: "done" });
+   // The feed entry names the production's change: written when current, never after a later deploy.
+   expect((await h.db.get(studioLiveHeadPath(first))) !== null).toBe(!redeployed);
+  });
+ }
+
+ // Finding 10: a generation that cannot be read is not a current one.
+ test("[R4-10] a generation that cannot be read reports the scan unavailable even with a valid completed cursor, and the line says so", async () => {
+  const h = harness();
+  const a = address("p1", "account");
+  await production(h, a);
+  const scan = { async accountsPage(after: string | null) { return after === null ? ["account"] : []; }, async productions() { return ["p1"]; }, async refreshChecks() { } };
+  // A scan that finished for this release leaves a valid completed cursor.
+  expect(await refreshStudioReleases(h.runtime(scan), { untilMs: INITIAL + 20_000 })).toMatchObject({ state: "complete" });
+  expect(await h.db.get(cursorPath)).toMatchObject({ complete: true });
+  const unreadable = h.runtime({ ...scan, async refreshFence() { throw new Error("the generation could not be read"); } });
+  const result = await sweepStudioWork(unreadable, { budgetMs: 45_000 });
+  expect(result.refresh).toEqual({ state: "partial", refreshed: 0, failed: 1 });
+  expect(h.logs.at(-1)).toBe(`studio work sweep: 0 productions, 0 steps, 0 settled, 0 refreshed, release ${KEY}, scan unavailable`);
+  // The same process with a readable generation reports the finished scan.
+  expect((await sweepStudioWork(h.runtime(scan), { budgetMs: 45_000 })).refresh.state).toBe("complete");
  });
 });

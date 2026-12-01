@@ -2,6 +2,7 @@ import { describe, expect, test } from "bun:test";
 import { spawnSync } from "node:child_process";
 import { fileURLToPath } from "node:url";
 import { MemoryStateDatabase } from "../../../packages/pipeline/src/hosted/memory-state.ts";
+import { buildStudioDeployGeneration, STUDIO_DEPLOY_GENERATION_PATH } from "../../../packages/pipeline/src/hosted/studio/hold-writer-cutover.ts";
 import { releaseRefreshCursor } from "../../../scripts/studio/live-facts.ts";
 import { startStudioLocalStack } from "../server/local-stack.ts";
 import { createLocalSweeper } from "../server/local-sweeper.ts";
@@ -55,6 +56,22 @@ describe("the deploy's release key and the mounted sweep's", () => {
       const printed = spawnSync(process.execPath, [fileURLToPath(new URL("../../../scripts/studio/release-key.ts", import.meta.url))], { encoding: "utf8" }).stdout.trim();
       expect(await releaseRefreshCursor(db, printed)).toMatchObject({ state: "complete" });
       expect(await releaseRefreshCursor(db, `sha256:${"0".repeat(64)}`)).toMatchObject({ state: "absent" });
+    } finally {
+      await stack.close();
+    }
+  });
+
+  // Finding 9: the sweep route answers `superseded` as it answers every other state, and the local response guard accepts it, so a lane or a test reads what Cloud Run serves.
+  test("a stack the deploy generation no longer names answers the mounted route with a superseded refresh and writes no cursor", async () => {
+    const db = new MemoryStateDatabase();
+    const revision = "0123456789abcdef0123456789abcdef01234567";
+    await db.transaction(async (tx) => tx.set(STUDIO_DEPLOY_GENERATION_PATH, buildStudioDeployGeneration({ deployRunId: "900", attempt: "1", at: "2026-11-30T10:00:00.000Z" })));
+    const stack = await startStudioLocalStack({ bundleDir: await testBundleDirectory(), db, sourceRevision: revision, rolloutId: `c${revision.slice(0, 12)}-899-1` });
+    try {
+      const sweep = await stack.sweep();
+      expect(sweep.refresh).toEqual({ state: "superseded", refreshed: 0, failed: 0 });
+      // Ordinary work still ran (the staging cursor is its own); the release refresh wrote no cursor and no marker.
+      expect([...(db as unknown as { documents: Map<string, unknown> }).documents.keys()].filter((path) => path.includes("eleaseRefresh"))).toEqual([]);
     } finally {
       await stack.close();
     }
