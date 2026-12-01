@@ -14,7 +14,8 @@ import {
 } from "../src/hosted/operation-state.ts";
 import { ProductionRepository, type Json, type Lease, type StateDatabase } from "../src/hosted/production-state.ts";
 import { STUDIO_ADMISSION, STUDIO_STATE_FORMAT } from "../src/hosted/studio/kind.ts";
-import { newStudioCallBudget, studioCallBudgetId } from "../src/hosted/studio/call-budget.ts";
+import { fundedCallBudget } from "./studio/funding.ts";
+import { studioCallBudgetId } from "../src/hosted/studio/call-budget.ts";
 
 /** Phase E slice E4b: a quote that names a station draws on that station's budget in the transaction that writes the operation. */
 const ACCOUNT = "account";
@@ -87,9 +88,9 @@ function harness(stationId?: string): Harness {
 async function open(h: Harness, state: Json | null): Promise<Run> {
   await h.productions.create(FILM, state);
   await h.budget.createProductionBudget(FILM, 10_000);
-  const funded = state === null ? null : newStudioCallBudget({ accountId: ACCOUNT, productionId: FILM }, studioCallBudgetId("decision", "owner-confirmed"), 10_000);
+  const funded = state === null ? null : fundedCallBudget({ accountId: ACCOUNT, productionId: FILM }, studioCallBudgetId("decision", "owner-confirmed"), 10_000);
   if (funded !== null) await h.db.transaction(async (tx) => { tx.set(funded.path, funded.value); });
-  await h.productions.enqueue({ productionId: FILM, expectedRevision: 0, nextStatus: "active", nextState: state, action: { id: ACTION, kind: "generate", paid: false, payload: null, ...(funded === null ? {} : { spendBudgetId: funded.value.budgetId }) } });
+  await h.productions.enqueue({ productionId: FILM, expectedRevision: 0, nextStatus: "active", nextState: state, action: { id: ACTION, kind: "generate", paid: false, payload: funded === null ? null : { operationClass: "shot-still" }, ...(funded === null ? {} : { spendBudgetId: funded.value.budgetId }) } });
   await h.db.transaction(async (tx) => { tx.create(hostedActionOperationIndexPath(ACCOUNT, ACTION), emptyActionOperationIndex(FILM, ACTION)); });
   const lease = await h.productions.claim(FILM, ACTION, 1, "worker", "claim-action-1", 1000);
   if (!lease) throw new Error("claim failed");
@@ -135,9 +136,9 @@ describe("a quote with no station writes a production-only reservation", () => {
     const h = harness();
     const run = await open(h, STUDIO);
     const { operation } = await beginStep(h, run);
-    expect(operation).toStrictEqual({ ...OPERATION_DOC, admissionOrdinal: 0, workEpoch: null });
+    expect(operation).toStrictEqual({ ...OPERATION_DOC, operationClass: "shot-still", admissionOrdinal: 0, workEpoch: null });
     expect(await written(h, OPERATION)).toStrictEqual({
-      operation: { ...OPERATION_DOC, admissionOrdinal: 0, workEpoch: null },
+      operation: { ...OPERATION_DOC, operationClass: "shot-still", admissionOrdinal: 0, workEpoch: null },
       reservation: RESERVATION_DOC,
       accountBudget: null,
       productionBudget: BUDGET_DOC,
