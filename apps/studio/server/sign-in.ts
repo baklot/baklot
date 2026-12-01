@@ -3,7 +3,8 @@ import { studioInvitationAdmitsFrom } from "../../../packages/pipeline/src/hoste
 import type { StudioMail, StudioServerDeps } from "./deps.ts";
 import { createResendSender, ResendRefusal } from "./mail.ts";
 import { accountPath, digestOf, isProofMarked, mintAccountId, normalizeEmail, proofIdentityReserved, readIdentity, type StudioAccountRecord, writeIdentity } from "./identity.ts";
-import { openSession } from "./session.ts";
+import { openSession, sessionExpiryFor } from "./session.ts";
+import { registrationKeyOf } from "./oauth.ts";
 import { signInMail } from "./sign-in-mail.ts";
 
 /** cld's rules, email-auth.ts:1-40 (L69). */
@@ -38,7 +39,7 @@ export type CodeRequestOutcome =
  * with this one shape, so a reply never reveals whether an address is admitted (SR1-SERVER-006).
  */
 export type VerifyOutcome =
-  | { readonly kind: "signed_in"; readonly accountId: string; readonly token: string }
+  | { readonly kind: "signed_in"; readonly accountId: string; readonly token: string; readonly expiresAt: number }
   | { readonly kind: "refused" }
   | { readonly kind: "rate_limited"; readonly retryAfterSeconds: number };
 
@@ -51,8 +52,14 @@ interface Limits {
   readonly sendsByClient: Map<string, Window>;
   readonly sendsByAddress: Map<string, Window>;
   readonly verifyByClient: Map<string, Window>;
+  readonly passkeyOptionsByClient: Map<string, Window>;
   readonly lastSendAt: Map<string, number>;
 }
+
+/** A limiter map holds expired entries only up to this many keys; at it, the next new key sweeps them out. */
+const SWEEP_AT_KEYS = 256;
+/** The most keys a limiter map holds: when sweeping expired entries is not enough, the oldest go. */
+const MAX_TRACKED_KEYS = 10_000;
 
 /** Per-process limits, one set for each server instance (R20: scale to zero resets them). */
 const limitsByDeps = new WeakMap<StudioServerDeps, Limits>();
@@ -60,21 +67,56 @@ const limitsByDeps = new WeakMap<StudioServerDeps, Limits>();
 function limitsFor(deps: StudioServerDeps): Limits {
   const existing = limitsByDeps.get(deps);
   if (existing !== undefined) return existing;
-  const created: Limits = { sendsByClient: new Map(), sendsByAddress: new Map(), verifyByClient: new Map(), lastSendAt: new Map() };
+  const created: Limits = { sendsByClient: new Map(), sendsByAddress: new Map(), verifyByClient: new Map(), passkeyOptionsByClient: new Map(), lastSendAt: new Map() };
   limitsByDeps.set(deps, created);
   return created;
+}
+
+/**
+ * The key a client is limited under: an IPv6 client by its /64, as the OAuth registration limiter does, so one host cannot spread
+ * attempts across the addresses it owns. Code and passkey sign-in share it.
+ */
+function clientKey(client: string): string {
+  return registrationKeyOf(client);
+}
+
+/** Drops expired entries, and the oldest when the map is still full, so a limiter map stays bounded. */
+function evict<V>(entries: Map<string, V>, expired: (value: V) => boolean): void {
+  if (entries.size < SWEEP_AT_KEYS) return;
+  for (const [key, value] of entries) if (expired(value)) entries.delete(key);
+  for (const key of entries.keys()) {
+    if (entries.size < MAX_TRACKED_KEYS) break;
+    entries.delete(key);
+  }
+}
+
+/** How many keys each limiter map holds. A test reads it to see that expired windows are dropped. */
+export function limiterSizes(deps: StudioServerDeps): Readonly<Record<keyof Limits, number>> {
+  const limits = limitsFor(deps);
+  return { sendsByClient: limits.sendsByClient.size, sendsByAddress: limits.sendsByAddress.size, verifyByClient: limits.verifyByClient.size, passkeyOptionsByClient: limits.passkeyOptionsByClient.size, lastSendAt: limits.lastSendAt.size };
 }
 
 /** Null when the key may act now; otherwise the seconds until its window resets. */
 function takeWindow(windows: Map<string, Window>, key: string, max: number, windowMs: number, now: number): number | null {
   let window = windows.get(key);
   if (window === undefined || now >= window.resetsAt) {
+    evict(windows, (entry) => now >= entry.resetsAt);
     window = { count: 0, resetsAt: now + windowMs };
     windows.set(key, window);
   }
   if (window.count >= max) return Math.max(1, Math.ceil((window.resetsAt - now) / 1000));
   window.count++;
   return null;
+}
+
+/** An attempt to redeem a sign-in (a code or a passkey): null when it may go on, otherwise the seconds to wait. One window serves both. */
+export function takeVerifyAttempt(deps: StudioServerDeps, client: string, now: number): number | null {
+  return takeWindow(limitsFor(deps).verifyByClient, clientKey(client), MAX_VERIFY_PER_CLIENT, CLIENT_WINDOW_MS, now);
+}
+
+/** A request for passkey sign-in options: null when it may go on, otherwise the seconds to wait. The same budget a code request has. */
+export function takePasskeyOptions(deps: StudioServerDeps, client: string, now: number): number | null {
+  return takeWindow(limitsFor(deps).passkeyOptionsByClient, clientKey(client), MAX_SENDS_PER_CLIENT, CLIENT_WINDOW_MS, now);
 }
 
 export function codePath(email: string): string {
@@ -105,7 +147,7 @@ function sameHash(stored: string, candidate: string): boolean {
 }
 
 /** True for the configured proof account's address. While the switch is on it never receives a code and no code redeems for it. */
-function proofAddress(deps: StudioServerDeps, email: string): boolean {
+export function proofAddress(deps: StudioServerDeps, email: string): boolean {
   return deps.proof !== undefined && normalizeEmail(deps.proof.accountEmail) === email;
 }
 
@@ -176,7 +218,7 @@ export async function requestSignInCode(deps: StudioServerDeps, rawEmail: string
   if (!EMAIL.test(email)) return { kind: "invalid_email" };
   const now = deps.clock.now();
   const limits = limitsFor(deps);
-  const clientWait = takeWindow(limits.sendsByClient, client, MAX_SENDS_PER_CLIENT, CLIENT_WINDOW_MS, now);
+  const clientWait = takeWindow(limits.sendsByClient, clientKey(client), MAX_SENDS_PER_CLIENT, CLIENT_WINDOW_MS, now);
   if (clientWait !== null) return { kind: "rate_limited", retryAfterSeconds: clientWait };
   const last = limits.lastSendAt.get(email);
   if (last !== undefined && now - last < MIN_SEND_INTERVAL_MS) {
@@ -184,6 +226,7 @@ export async function requestSignInCode(deps: StudioServerDeps, rawEmail: string
   }
   const hourWait = takeWindow(limits.sendsByAddress, email, MAX_SENDS_PER_ADDRESS_PER_HOUR, HOUR_MS, now);
   if (hourWait !== null) return { kind: "rate_limited", retryAfterSeconds: hourWait };
+  evict(limits.lastSendAt, (at) => now - at >= MIN_SEND_INTERVAL_MS);
   limits.lastSendAt.set(email, now);
 
   const mail = deliveryFor(deps, email);
@@ -211,7 +254,7 @@ export async function requestSignInCode(deps: StudioServerDeps, rawEmail: string
  */
 export async function verifySignInCode(deps: StudioServerDeps, rawEmail: string, rawCode: string, client: string): Promise<VerifyOutcome> {
   const now = deps.clock.now();
-  const wait = takeWindow(limitsFor(deps).verifyByClient, client, MAX_VERIFY_PER_CLIENT, CLIENT_WINDOW_MS, now);
+  const wait = takeVerifyAttempt(deps, client, now);
   if (wait !== null) return { kind: "rate_limited", retryAfterSeconds: wait };
   const email = normalizeEmail(rawEmail);
   const code = rawCode.replace(/[\s-]/g, "");
@@ -251,6 +294,6 @@ export async function verifySignInCode(deps: StudioServerDeps, rawEmail: string,
     const accountId = existing ?? mintAccountId();
     if (existing === null) writeIdentity(tx, email, accountId, now);
     const token = openSession(tx, { accountId, email, origin: "email_code", now, fresh: true });
-    return { kind: "signed_in", accountId, token };
+    return { kind: "signed_in", accountId, token, expiresAt: sessionExpiryFor("email_code", now) };
   });
 }

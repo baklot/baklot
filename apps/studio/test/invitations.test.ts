@@ -366,7 +366,8 @@ describe("studio invitations", () => {
               accountId: result.accountId, cookie: `${sessionCookieName(w.deps.config)}=${result.token}`,
               csrf: csrfTokenFor(result.token)
             };
-            errorIs(await request(port, "GET", `/api/studio/productions/${id}/stages/storyboard`, session), 404, "not_found");
+            // S-01: a session minted before the withdrawal committed is not honoured once the invitation is gone.
+            errorIs(await request(port, "GET", `/api/studio/productions/${id}/stages/storyboard`, session), 401, "unauthenticated");
           } else {
             expect(result.kind).toBe("refused");
           }

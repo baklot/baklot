@@ -19,7 +19,8 @@ export function passkeyScreen(session: SessionView, next = "/studio"): HTMLEleme
     ]
     : [
       h("p", { class: "lead" }, "Sign in again to add a passkey."),
-      h("p", null, h("a", { class: "button lit", href: `/signin?next=${encodeURIComponent(next)}&fresh=1`, "data-primary": true }, "Sign in again")),
+      // After signing in again the person lands back on this page, with a fresh sign-in, to add the passkey.
+      h("p", null, h("a", { class: "button lit", href: `/signin?next=${encodeURIComponent(`/account/passkey?next=${encodeURIComponent(next)}`)}&fresh=1`, "data-primary": true }, "Sign in again")),
     ];
   return door(
     h(

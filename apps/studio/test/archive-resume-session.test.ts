@@ -144,11 +144,15 @@ for (const scenario of ["preview", "snapshot refusal", "preparation refusal", "s
           return openSession(tx, { accountId: memberId, email: MEMBER_EMAIL, origin: "email_code", now: stack.deps.clock.now(), fresh: false });
         });
         const memberCookie = `${sessionCookieName(stack.deps.config)}=${memberToken}`;
-        expect(jsonOf(await send(stack, "GET", "/auth/session", { cookie: memberCookie }))).toMatchObject({ standing: "member" });
+        // S-01: an invitee index with no live invitation admits no one, so this member holds no session at all.
+        expect((await send(stack, "GET", "/auth/session", { cookie: memberCookie })).status).toBe(401);
         const authMark = db.mark();
         const authSnapshot = db.snapshot();
         const forged = `${path}?accountId=${encodeURIComponent(session.accountId)}&standing=owner`;
-        for (const cookie of [memberCookie, stranger.cookie]) {
+        const forgedMember = await send(stack, "GET", forged, { cookie: memberCookie });
+        expect(forgedMember.status).toBe(401);
+        expect(jsonOf(forgedMember)).toEqual({ error: "unauthenticated" });
+        for (const cookie of [stranger.cookie]) {
           const reply = await send(stack, "GET", forged, { cookie });
           expect(reply.status).toBe(404);
           expect(jsonOf(reply)).toEqual({ error: "not_found" });

@@ -132,3 +132,22 @@ describe("the passkey screen's Sign in again link", () => {
     });
   }, BROWSER_TIMEOUT_MS);
 });
+
+describe("signing in with a passkey from the sign-in page", () => {
+  test("a person who added a passkey signs out and signs back in with it alone: no mail, a fresh session, and the sign-in page offers the passkey first", async () => {
+    await withSignedInPerson(async (local, session) => {
+      const { page } = session;
+      await addVirtualPasskey(page, local);
+      await page.click('button[data-action="sign-out"]');
+      await page.waitForSelector('main[data-screen="signin"][data-ready="true"]');
+      // The passkey is offered before the emailed code, and the code form is still there.
+      const order = await page.evaluate(() => [...document.querySelectorAll('[data-action="passkey-sign-in"], form[data-action="send-code"]')].map((element) => element.getAttribute("data-action")));
+      expect(order).toEqual(["passkey-sign-in", "send-code"]);
+      const sent = local.resend.messages().length;
+      await page.click('[data-action="passkey-sign-in"]');
+      await page.waitForURL((url) => url.pathname === "/studio" || url.pathname.startsWith("/studio/"));
+      expect(await isFresh(page)).toBe(true);
+      expect(local.resend.messages().length).toBe(sent);
+    });
+  }, BROWSER_TIMEOUT_MS);
+});

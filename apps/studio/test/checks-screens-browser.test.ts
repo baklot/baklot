@@ -144,7 +144,11 @@ describe("Checks screens in the browser", () => {
       token = openSession(tx, { accountId: ACCOUNT_ID, email: EMAIL, origin: "email_code", now, fresh: true });
     });
     const bundle = await loadStudioBundle(await testBundleDirectory());
-    server = createStudioServer(testDeps({ db }), [studioStaticRoutes(bundle)]);
+    const deps = testDeps({ db });
+    // A person's session is honoured only while its address is admitted: this person is on the owner list.
+    const owners: string[] = deps.config.accounts as string[];
+    owners.push(EMAIL);
+    server = createStudioServer(deps, [studioStaticRoutes(bundle)]);
     const port = await listenLoopback(server);
     // localhost, not 127.0.0.1: a passkey's relying party is a host name, and the virtual authenticator signs for it.
     origin = `http://localhost:${port}`;

@@ -123,6 +123,8 @@ export const oauthRoutes: StudioRouteModule = [
       const session = await browserWrite(ctx);
       await oauthGuard(ctx, async () => {
         const decision = decisionOf(ctx.readJson());
+        // S-02: connecting an agent hands out access that outlives this session, so it needs a fresh sign-in. Nothing was read or written yet. Denying needs none.
+        if (decision === "allow" && !session.fresh && !session.operatorIssued) throw new HttpError(403, "fresh_sign_in_required");
         // SR1-PROOF-OAUTH: consent given from an operator session binds the code, and the grant it becomes, to that session.
         const location = await decideConsent(ctx.deps, ctx.params["requestId"] ?? "", session.accountId, decision, session.operatorIssued ? digestOf(session.token) : undefined);
         ctx.json(200, { redirect: location });

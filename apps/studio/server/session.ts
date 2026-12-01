@@ -4,8 +4,9 @@ import type { StateTransaction } from "../../../packages/pipeline/src/hosted/pro
 import type { StudioConfig } from "./config.ts";
 import type { StudioServerDeps } from "./deps.ts";
 import { HttpError, type SetCookieOptions, type StudioContext } from "./http.ts";
-import { accountPath, digestOf, isProofMarked, operatorProofVerified, type StudioAccountRecord } from "./identity.ts";
+import { accountPath, digestOf, isProofMarked, normalizeEmail, operatorProofVerified, type StudioAccountRecord } from "./identity.ts";
 import { studioStandingOf } from "./standing.ts";
+import { studioInvitationAdmitsFrom } from "../../../packages/pipeline/src/hosted/studio/invitations.ts";
 
 /** The lifetime of a session an operator opens (the proofs), and of one opened before sessions were remembered. It never renews. */
 export const BASE_SESSION_TTL_MS = 12 * 60 * 60 * 1000;
@@ -23,7 +24,7 @@ const PLAIN_COOKIE = "baklot-studio";
 /** A session token is 32 random bytes in lowercase hex. Anything else in the cookie is not a session. */
 const SESSION_TOKEN = /^[0-9a-f]{64}$/;
 
-export type SessionOrigin = "email_code" | "operator";
+export type SessionOrigin = "email_code" | "passkey" | "operator";
 
 export interface StudioSessionRecord {
   readonly format: "studio-session-v1";
@@ -97,7 +98,7 @@ export function openSession(
     email: input.email,
     origin: input.origin,
     createdAt: input.now,
-    expiresAt: input.origin === "operator" ? input.now + BASE_SESSION_TTL_MS : personExpiry(input.now, input.now),
+    expiresAt: sessionExpiryFor(input.origin, input.now),
     ...(input.fresh ? { freshUntil: input.now + FRESH_WINDOW_MS } : {}),
   };
   tx.create<StudioSessionRecord>(sessionPath(token), record);
@@ -109,22 +110,9 @@ function personExpiry(createdAt: number, now: number): number {
   return Math.min(now + PERSON_IDLE_TTL_MS, createdAt + PERSON_HARD_TTL_MS);
 }
 
-/**
- * Renews a person's session on a load of the studio and returns its new end, or null when nothing was written. This is the
- * only place a read writes the session record. A record that is signed out, expired or an operator's is left alone, and a
- * renewal is written only when it adds at least RENEWAL_STEP_MS, so a session is written at most once a day. A session
- * opened under the 12 hour rule renews on its first load. The record is read again in the writing transaction, so a
- * sign-out that lands first is never undone.
- */
-export async function renewSession(deps: StudioServerDeps, token: string, now: number): Promise<number | null> {
-  return deps.db.transaction(async (tx) => {
-    const record = await tx.get<StudioSessionRecord | RevokedSessionRecord>(sessionPath(token));
-    if (record === null || !("accountId" in record) || record.origin === "operator" || now >= record.expiresAt) return null;
-    const next = personExpiry(record.createdAt, now);
-    if (next - record.expiresAt < RENEWAL_STEP_MS) return null;
-    tx.set<StudioSessionRecord>(sessionPath(token), { ...record, expiresAt: next });
-    return next;
-  });
+/** When a session of this origin opened at `now` ends: an operator's lives BASE_SESSION_TTL_MS, a person's PERSON_IDLE_TTL_MS. */
+export function sessionExpiryFor(origin: SessionOrigin, now: number): number {
+  return origin === "operator" ? now + BASE_SESSION_TTL_MS : personExpiry(now, now);
 }
 
 /**
@@ -136,24 +124,93 @@ export async function renewSession(deps: StudioServerDeps, token: string, now: n
  * opens nothing (SR1-PROOF-HUMAN-LOGIN).
  */
 export async function loadSession(deps: StudioServerDeps, token: string, now: number): Promise<LiveSession | null> {
-  const record = await deps.db.get<StudioSessionRecord | RevokedSessionRecord>(sessionPath(token));
+  return (await currentSession(deps, deps.db, token, now))?.live ?? null;
+}
+
+/**
+ * Whether a person may hold a session now: the address is on the owner list, or a live invitation names this same account
+ * (the invitation, the member index entry, the withdrawal and the policy are all read again). The one admission decision of
+ * a person's session: a session opened by a code or a passkey is honoured, and renewed, only while it holds (S-01). It is the
+ * decision a code sign-in applies, so a passkey sign-in applies it unchanged.
+ */
+export async function personAdmitted(config: Pick<StudioConfig, "accounts">, reader: Pick<StateTransaction, "get">, email: string, accountId: string): Promise<boolean> {
+  const address = normalizeEmail(email);
+  return config.accounts.includes(address) || await studioInvitationAdmitsFrom(reader, address, accountId);
+}
+
+interface CurrentSession {
+  readonly record: StudioSessionRecord;
+  readonly live: LiveSession;
+}
+
+/**
+ * The decision every session read makes, from one reader (the store, or the transaction that may renew). An operator session
+ * is honoured only while its account holds the proof marker for the configured proof account (SR-1); that branch is
+ * explicit and unchanged. A person's session (an email-code or passkey one) is honoured only on an unmarked account that is
+ * admitted now (SR1-PROOF-HUMAN-LOGIN: a marked account belongs to the operator proof alone).
+ */
+async function currentSession(deps: StudioServerDeps, reader: Pick<StateTransaction, "get">, token: string, now: number): Promise<CurrentSession | null> {
+  const record = await reader.get<StudioSessionRecord | RevokedSessionRecord>(sessionPath(token));
   if (record === null || !("accountId" in record) || now >= record.expiresAt) return null;
-  const account = await deps.db.get<StudioAccountRecord>(accountPath(record.accountId));
+  const account = await reader.get<StudioAccountRecord>(accountPath(record.accountId));
   if (account === null) return null;
   const operator = record.origin === "operator";
-  const proofAccount = operator && operatorProofVerified(deps.proof, account);
-  if (operator && !proofAccount) return null;
-  if (!operator && isProofMarked(account)) return null;
+  let proofAccount = false;
+  let standing: "owner" | "member";
+  if (operator) {
+    proofAccount = operatorProofVerified(deps.proof, account);
+    if (!proofAccount) return null;
+    standing = await studioStandingOf(deps.config, reader, account.email);
+  } else {
+    if (isProofMarked(account) || !(await personAdmitted(deps.config, reader, account.email, record.accountId))) return null;
+    standing = deps.config.accounts.includes(normalizeEmail(account.email)) ? "owner" : "member";
+  }
   return {
-    token,
-    accountId: record.accountId,
-    email: account.email,
-    standing: await studioStandingOf(deps.config, deps.db, account.email),
-    fresh: record.freshUntil !== undefined && now < record.freshUntil,
-    freshUntil: record.freshUntil ?? 0,
-    operatorIssued: operator,
-    proofAccount,
+    record,
+    live: {
+      token,
+      accountId: record.accountId,
+      email: account.email,
+      standing,
+      fresh: record.freshUntil !== undefined && now < record.freshUntil,
+      freshUntil: record.freshUntil ?? 0,
+      operatorIssued: operator,
+      proofAccount,
+    },
   };
+}
+
+/** A live session and, when this read renewed it, the new end and the instant the decision was made. */
+export interface LoadedSession {
+  readonly session: LiveSession;
+  readonly renewal: { readonly expiresAt: number; readonly at: number } | null;
+}
+
+/**
+ * The session for the studio's boot call: one transaction decides that the session is usable now and whether it renews, with
+ * the clock read inside it on each attempt, so a retried or delayed request can neither extend a session that expired nor
+ * outlive a sign-out or a withdrawn admission (S-04). The hard stop is read from the stored `createdAt`. A renewal writes
+ * the stored `expiresAt` only: `freshUntil` is never touched. A person's session is written at most once a day (when the
+ * renewal adds RENEWAL_STEP_MS or more); an operator's session never renews. Null means the session is not usable, and the
+ * caller answers 401 with no cookie. This is the only read that writes a session.
+ */
+export async function loadRenewedSession(deps: StudioServerDeps, token: string): Promise<LoadedSession | null> {
+  return deps.db.transaction(async (tx) => {
+    const now = deps.clock.now();
+    const current = await currentSession(deps, tx, token, now);
+    if (current === null) return null;
+    const { record, live } = current;
+    if (record.origin === "operator") return { session: live, renewal: null };
+    const next = personExpiry(record.createdAt, now);
+    if (next - record.expiresAt < RENEWAL_STEP_MS) return { session: live, renewal: null };
+    tx.set<StudioSessionRecord>(sessionPath(token), { ...record, expiresAt: next });
+    return { session: live, renewal: { expiresAt: next, at: now } };
+  });
+}
+
+/** The seconds a cookie set at `at` lives to reach the stored expiry. */
+export function cookieMaxAgeSeconds(expiresAt: number, at: number): number {
+  return Math.max(0, Math.ceil((expiresAt - at) / 1000));
 }
 
 /** The browser session a route acts for: its account, its fresh window, whether an operator issued it, and its CSRF token (D-L61). */
@@ -203,6 +260,18 @@ export async function requireSignedInWrite(ctx: StudioContext, options?: { reado
   const sent = ctx.headers["x-csrf-token"];
   if (typeof sent !== "string" || !sameText(sent, csrfTokenFor(session.token))) throw new HttpError(403, "csrf_refused");
   if (session.standing === "member" && !options?.members) throw new HttpError(403, "not_an_owner");
+  return session;
+}
+
+/**
+ * A signed-in write that hands out durable access (an agent's connection, an invitation): it needs a fresh sign-in as well. A
+ * session whose sign-in is older than the fresh window is refused with the fresh-sign-in refusal before anything is read or
+ * written, and the page sends the person through `/signin?...&fresh=1`. An operator session (the proofs) is not a person's
+ * and is exempt, as it is everywhere else (S-02, S-03).
+ */
+export async function requireFreshSignedInWrite(ctx: StudioContext, options?: { readonly members?: boolean }): Promise<LiveSession> {
+  const session = await requireSignedInWrite(ctx, options);
+  if (!session.fresh && !session.operatorIssued) throw new HttpError(403, "fresh_sign_in_required");
   return session;
 }
 

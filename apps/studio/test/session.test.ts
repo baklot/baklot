@@ -1,10 +1,14 @@
 import { afterEach, describe, expect, test } from "bun:test";
 import { createHmac } from "node:crypto";
-import { accountPath, digestOf, type StudioAccountRecord } from "../server/identity.ts";
-import { csrfTokenFor, FRESH_WINDOW_MS, loadSession, openSession, PERSON_HARD_TTL_MS, PERSON_IDLE_TTL_MS, renewSession, sessionPath, type StudioSessionRecord } from "../server/session.ts";
-import { fieldsOf, HTTPS_ORIGIN, jsonOf, LISTED, latestCode, requestCode, sessionSetCookie, startHarness, tokenOf, verifyCode, type SignInHarness } from "./sign-in-harness.ts";
+import { accountPath, digestOf, OPERATOR_PROOF_KIND, writeIdentity, type StudioAccountRecord } from "../server/identity.ts";
+import { csrfTokenFor, FRESH_WINDOW_MS, loadRenewedSession, loadSession, openSession, PERSON_HARD_TTL_MS, PERSON_IDLE_TTL_MS, sessionPath, type StudioSessionRecord } from "../server/session.ts";
+import { fieldsOf, HTTPS_ORIGIN, jsonOf, LISTED, OTHER_LISTED, PROOF, latestCode, requestCode, sessionSetCookie, startHarness, tokenOf, verifyCode, type SignInHarness } from "./sign-in-harness.ts";
 import type { LoopbackResponse } from "./support.ts";
+import { relyingPartyOf, beginPasskeyEnrollment } from "../server/passkeys.ts";
+import { MemoryStateDatabase } from "../../../packages/pipeline/src/hosted/memory-state.ts";
+import type { StateDatabase, StateTransaction } from "../../../packages/pipeline/src/hosted/production-state.ts";
 
+const PROOF_ACCOUNT = "acct_PROOFACCOUNTAAAAAAAAAAAAAA";
 const CLIENT = "203.0.113.20";
 const PLAIN = "baklot-studio";
 let open: SignInHarness[] = [];
@@ -52,7 +56,8 @@ describe("studio session", () => {
     expect(attributesOf(plainCookie)).not.toContain("Secure");
   });
   test("the account record supplies the current email to the session", async () => {
-    const h = await harness();
+    const h = await startHarness({ accounts: [LISTED, OTHER_LISTED] });
+    open.push(h);
     const token = await signIn(h);
     const cookie = `${PLAIN}=${token}`;
     const before = await loadSession(h.deps, token, h.clock.now());
@@ -60,10 +65,10 @@ describe("studio session", () => {
     const path = accountPath(before.accountId);
     const account = await h.deps.db.get<StudioAccountRecord>(path);
     if (account === null) throw new Error("the account is missing");
-    await h.deps.db.transaction(async (tx) => { tx.set(path, { ...account, email: "updated@example.com" }); });
-    expect((await loadSession(h.deps, token, h.clock.now()))?.email).toBe("updated@example.com");
+    await h.deps.db.transaction(async (tx) => { tx.set(path, { ...account, email: OTHER_LISTED }); });
+    expect((await loadSession(h.deps, token, h.clock.now()))?.email).toBe(OTHER_LISTED);
     const current = await h.request({ method: "GET", path: "/auth/session", headers: { cookie } });
-    expect(fieldsOf(jsonOf(current))["email"]).toBe("updated@example.com");
+    expect(fieldsOf(jsonOf(current))["email"]).toBe(OTHER_LISTED);
   });
 
   test("a session whose account is missing is signed out on session and studio routes", async () => {
@@ -256,13 +261,17 @@ describe("a session is remembered", () => {
   });
 
   test("an operator session is never renewed", async () => {
-    const h = await harness();
-    const token = await h.deps.db.transaction(async (tx) => openSession(tx, { accountId: "acct_operator", email: "proof@example.test", origin: "operator", now: h.clock.now(), fresh: false }));
+    const h = await startHarness({ accounts: [LISTED], proofAccount: PROOF });
+    open.push(h);
+    await h.deps.db.transaction(async (tx) => { writeIdentity(tx, PROOF, PROOF_ACCOUNT, h.clock.now(), 0, { kind: OPERATOR_PROOF_KIND, email: PROOF }); });
+    const token = await h.deps.db.transaction(async (tx) => openSession(tx, { accountId: PROOF_ACCOUNT, email: PROOF, origin: "operator", now: h.clock.now(), fresh: false }));
     const before = await recordOf(h, token);
     expect(before.expiresAt - before.createdAt).toBe(12 * HOUR);
     const written = writesTo(h, token);
     h.clock.advance(6 * HOUR);
-    expect(await renewSession(h.deps, token, h.clock.now())).toBeNull();
+    const loaded = await loadRenewedSession(h.deps, token);
+    expect(loaded?.session.operatorIssued).toBe(true);
+    expect(loaded?.renewal).toBeNull();
     expect(await recordOf(h, token)).toEqual(before);
     expect(writesTo(h, token)).toBe(written);
   });
@@ -275,7 +284,7 @@ describe("a session is remembered", () => {
     const revoked = await recordOf(h, token);
     const written = writesTo(h, token);
     h.clock.advance(2 * DAY);
-    expect(await renewSession(h.deps, token, h.clock.now())).toBeNull();
+    expect(await loadRenewedSession(h.deps, token)).toBeNull();
     const reply = await boot(h, token);
     expect(reply.status).toBe(401);
     expect(sessionSetCookie(reply)).toBeUndefined();
@@ -297,5 +306,126 @@ describe("a session is remembered", () => {
     expect(reply.status).toBe(200);
     expect(maxAgeOf(reply)).toBe(PERSON_IDLE_TTL_MS / 1000);
     expect((await recordOf(h, legacy)).expiresAt).toBe(createdAt + HOUR + PERSON_IDLE_TTL_MS);
+  });
+});
+
+/** A store a test can reach into at the moment a request's transaction starts: before its body runs, or as a retry that runs the body twice. */
+class InterceptedDb implements StateDatabase {
+  before: (() => Promise<void>) | null = null;
+  retryAfterRollback: (() => void) | null = null;
+  constructor(readonly inner: MemoryStateDatabase) {}
+  get<T>(path: string): Promise<T | null> { return this.inner.get<T>(path); }
+  listActions(accountKey: string, productionId?: string) { return this.inner.listActions(accountKey, productionId); }
+  async transaction<T>(body: (tx: StateTransaction) => Promise<T>): Promise<T> {
+    const before = this.before;
+    if (before !== null) { this.before = null; await before(); }
+    const retry = this.retryAfterRollback;
+    if (retry !== null) {
+      this.retryAfterRollback = null;
+      // The first attempt runs the whole body and is rolled back, as a Firestore transaction that lost a conflict is; the body then runs again.
+      class Conflict extends Error {}
+      try { await this.inner.transaction(async (tx) => { await body(tx); throw new Conflict(); }); } catch (error) { if (!(error instanceof Conflict)) throw error; }
+      retry();
+    }
+    return this.inner.transaction(body);
+  }
+}
+
+async function intercepted(origin: string = HTTPS_ORIGIN): Promise<{ readonly h: SignInHarness; readonly db: InterceptedDb }> {
+  const db = new InterceptedDb(new MemoryStateDatabase());
+  const h = await startHarness({ origin, accounts: [LISTED], db });
+  open.push(h);
+  return { h, db };
+}
+
+describe("a renewal is one live decision", () => {
+  const SECURE = "__Host-baklot-studio";
+
+  test("the sign-in cookie and a renewed cookie both carry the stored expiry and every flag", async () => {
+    const h = await harness(HTTPS_ORIGIN);
+    await requestCode(h, LISTED, CLIENT);
+    const signedIn = await verifyCode(h, LISTED, latestCode(h), CLIENT);
+    const first = sessionSetCookie(signedIn) ?? "";
+    const token = tokenOf(first);
+    const opened = await recordOf(h, token);
+    expect(maxAgeOf(signedIn)).toBe((opened.expiresAt - h.clock.now()) / 1000);
+    h.clock.advance(2 * DAY + 5);
+    const renewed = await h.request({ method: "GET", path: "/auth/session", headers: { cookie: `${SECURE}=${token}` } });
+    const cookie = sessionSetCookie(renewed) ?? "";
+    const stored = await recordOf(h, token);
+    expect(cookie.startsWith(`${SECURE}=${token}`)).toBe(true);
+    for (const flag of ["HttpOnly", "Secure", "SameSite=Lax", "Path=/"]) expect(attributesOf(cookie)).toContain(flag);
+    expect(maxAgeOf(renewed)).toBe(Math.ceil((stored.expiresAt - h.clock.now()) / 1000));
+    expect(stored.expiresAt).toBe(h.clock.now() + PERSON_IDLE_TTL_MS);
+  });
+
+  test("only the boot call renews: any other read of the studio leaves the record, the cookie and the writes alone", async () => {
+    const h = await harness(HTTPS_ORIGIN);
+    const token = await signIn(h);
+    h.clock.advance(3 * DAY);
+    const before = await recordOf(h, token);
+    const writes = writesTo(h, token);
+    const read = await h.request({ method: "GET", path: "/api/studio/home", headers: { cookie: `${SECURE}=${token}` } });
+    expect(read.status).toBe(200);
+    expect(sessionSetCookie(read)).toBeUndefined();
+    expect(await recordOf(h, token)).toEqual(before);
+    expect(writesTo(h, token)).toBe(writes);
+  });
+
+  test("a renewal never refreshes the fresh window: enrolment is still refused after it", async () => {
+    const h = await harness(HTTPS_ORIGIN);
+    const token = await signIn(h);
+    const opened = await recordOf(h, token);
+    h.clock.advance(3 * DAY);
+    const renewed = await h.request({ method: "GET", path: "/auth/session", headers: { cookie: `${SECURE}=${token}` } });
+    expect(sessionSetCookie(renewed)).toBeDefined();
+    expect(fieldsOf(jsonOf(renewed))["fresh"]).toBe(false);
+    const stored = await recordOf(h, token);
+    expect(stored.freshUntil).toBe(opened.freshUntil);
+    const rp = relyingPartyOf(h.deps.config);
+    const session = { accountId: stored.accountId, freshUntil: stored.freshUntil ?? 0, operatorIssued: false };
+    await expect(beginPasskeyEnrollment(h.deps.db, rp, session, h.clock)).rejects.toMatchObject({ code: "fresh_sign_in_required" });
+  });
+
+  test("a retried renewal reads the clock again: a session that expired between attempts is not extended and answers 401 with no cookie", async () => {
+    const { h, db } = await intercepted();
+    const token = await signIn(h);
+    const opened = await recordOf(h, token);
+    h.clock.advance(2 * DAY);
+    // The first attempt would renew (and is rolled back); before the second, the clock passes the session's end.
+    db.retryAfterRollback = () => h.clock.advance(opened.expiresAt - h.clock.now() + 1);
+    // The first attempt, rolled back, had set a new expiry; the stored record must still be the one the sign-in wrote.
+    const reply = await h.request({ method: "GET", path: "/auth/session", headers: { cookie: `${SECURE}=${token}` } });
+    expect(reply.status).toBe(401);
+    expect(jsonOf(reply)).toEqual({ error: "unauthenticated" });
+    expect(sessionSetCookie(reply)).toBeUndefined();
+    expect(await recordOf(h, token)).toEqual(opened);
+    // The record is the whole proof: the rolled-back first attempt left no write in the store (the recording wrapper above counts a rolled-back attempt's writes, so it cannot).
+  });
+
+  test("a sign-out that commits before the renewal transaction wins: 401, no cookie, the tombstone stays", async () => {
+    const { h, db } = await intercepted();
+    const token = await signIn(h);
+    h.clock.advance(2 * DAY);
+    db.before = async () => {
+      await db.inner.transaction(async (tx) => { tx.set(sessionPath(token), { format: "studio-session-v1", revokedAt: h.clock.now() }); });
+    };
+    const reply = await h.request({ method: "GET", path: "/auth/session", headers: { cookie: `${SECURE}=${token}` } });
+    expect(reply.status).toBe(401);
+    expect(sessionSetCookie(reply)).toBeUndefined();
+    expect(fieldsOf(await h.deps.db.get(sessionPath(token)))).toEqual({ format: "studio-session-v1", revokedAt: h.clock.now() });
+  });
+
+  test("the hard stop comes from the stored createdAt, not from the request: a renewal near it is cut to it", async () => {
+    const h = await harness(HTTPS_ORIGIN);
+    const token = await signIn(h);
+    const opened = await recordOf(h, token);
+    for (let step = 0; step < 4; step++) {
+      h.clock.advance(25 * DAY);
+      await h.request({ method: "GET", path: "/auth/session", headers: { cookie: `${SECURE}=${token}` } });
+    }
+    const stored = await recordOf(h, token);
+    expect(h.clock.now() - opened.createdAt).toBe(100 * DAY);
+    expect(stored.expiresAt).toBe(opened.createdAt + PERSON_HARD_TTL_MS);
   });
 });

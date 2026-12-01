@@ -6,7 +6,7 @@
 
 import { api, type StudioInvitedRole, type StudioProductionFrameView } from "../api.ts";
 import { h, renderedWith } from "../dom.ts";
-import { invitationRefusal, NOT_AN_OWNER } from "../refusals.ts";
+import { invitationRefusal, NOT_AN_OWNER, signInAgain } from "../refusals.ts";
 import { workspaceHead } from "./notes-calls.ts";
 
 /** What each role is called and does, in the words Invite someone and Team both print. */
@@ -65,6 +65,8 @@ export function inviteScreen(frame: StudioProductionFrameView, preselect: string
       status.textContent = `Invitation sent to ${address}. They can sign in now.`;
       email.value = "";
     } catch (error) {
+      // A stale sign-in cannot invite: sign in again and come back to this page.
+      if (signInAgain(error)) return;
       status.textContent = invitationRefusal(error, address);
     } finally {
       send.disabled = false;

@@ -38,10 +38,17 @@ export interface SignedIn {
   readonly csrf: string;
 }
 
-/** A live browser session for an account, opened in the store the way a sign-in opens it. */
-export async function signIn(deps: StudioServerDeps, accountId: string): Promise<SignedIn> {
+/**
+ * A live browser session for an account, opened in the store the way a sign-in opens it. A person's session is honoured only
+ * while its address is admitted, so by default the helper puts the account's address on the owner list of the deps' own config.
+ * `listed: false` leaves it off, for an invited member: the test then writes the invitation that admits it.
+ */
+export async function signIn(deps: StudioServerDeps, accountId: string, options: { readonly listed?: boolean } = {}): Promise<SignedIn> {
+  const email = `${accountId}@example.test`;
+  // The test config is a plain array built by readStudioConfig; this is the one place a test adds an owner to it.
+  const owners: string[] = deps.config.accounts as string[];
+  if (options.listed !== false && !owners.includes(email)) owners.push(email);
   const token = await deps.db.transaction(async (tx) => {
-    const email = `${accountId}@example.test`;
     if ((await tx.get<StudioAccountRecord>(accountPath(accountId))) === null) writeIdentity(tx, email, accountId, deps.clock.now());
     return openSession(tx, { accountId, email, origin: "email_code", now: deps.clock.now(), fresh: true });
   });

@@ -39,6 +39,11 @@ describe("Try again through the stage route", () => {
       owner.token = openSession(tx, { accountId: ACCOUNT, email: "owner@example.test", origin: "email_code", now, fresh: true });
       stranger.token = openSession(tx, { accountId: STRANGER, email: "stranger@example.test", origin: "email_code", now, fresh: true });
     });
+    // A person's session is honoured only while its address is admitted: both people are on the owner list of this world's config.
+    const ownerAccount = await world.db.get<{ readonly email: string }>(accountPath(ACCOUNT));
+    if (ownerAccount === null) throw new Error("the world has no owner account");
+    const owners: string[] = live.config.accounts as string[];
+    owners.push(ownerAccount.email, "stranger@example.test");
     owner.csrf = csrfTokenFor(owner.token);
     stranger.csrf = csrfTokenFor(stranger.token);
     server = createStudioServer(live, [stageRoutes(served(world))]);

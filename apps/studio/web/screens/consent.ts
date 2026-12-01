@@ -1,6 +1,6 @@
 import { api, type ConsentView, type SessionView } from "../api.ts";
 import { h } from "../dom.ts";
-import { consentRefusal } from "../refusals.ts";
+import { consentRefusal, signInAgain } from "../refusals.ts";
 import { door } from "./sign-in.ts";
 
 /**
@@ -22,6 +22,8 @@ export function consentScreen(requestId: string, view: ConsentView, session: Ses
         window.location.assign(reply.redirect);
       },
       (error: unknown) => {
+        // A stale sign-in cannot allow a connection: sign in again and come back to this request.
+        if (signInAgain(error)) return;
         status.textContent = consentRefusal(error);
         for (const button of buttons) button.disabled = false;
       },

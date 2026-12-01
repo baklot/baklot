@@ -219,11 +219,12 @@ test("real invited sessions are members and owner-only routes refuse them", asyn
         withdrawn = await request("POST", invitationPath, ownerSession, {});
       }
       expect(withdrawn.status).toBe(200);
-      expect(JSON.parse((await request("GET", "/auth/session", member)).body).standing).toBe("member");
-      expect(JSON.parse((await request("GET", "/api/studio/home", member)).body).items).toEqual([]);
+      // S-01: with the last invitation withdrawn the member holds no session: every request answers alike, so nothing tells a real production from a missing one.
+      expect((await request("GET", "/auth/session", member)).status).toBe(401);
+      expect((await request("GET", "/api/studio/home", member)).status).toBe(401);
       const inaccessible = await request("GET", `/api/studio/productions/${productionId}/stages/storyboard`, member);
       const missing = await request("GET", "/api/studio/productions/missing/stages/storyboard", member);
-      expect(inaccessible.status).toBe(404);
+      expect(inaccessible.status).toBe(401);
       expect(inaccessible.body).toBe(missing.body);
     }
   });
@@ -284,8 +285,9 @@ test("an invited approver signs the member view and makes the greenlight call", 
     expect((await send(stack, "POST", `${invitations}/${invitationId}/withdraw`, { ...owner, json: {} })).status).toBe(200);
     const rejected = await recordWith(stack, revoked, productionId, challenged.challengeId,
       assertionFor(stack, revokedAuth, challenged.webAuthnChallenge));
-    expect(rejected.status).toBe(404);
-    expect(JSON.parse(rejected.body)).toEqual({ error: "not_found" });
+    // S-01: the withdrawn approver's session is not honoured at all, so the record is refused before it reads anything.
+    expect(rejected.status).toBe(401);
+    expect(JSON.parse(rejected.body)).toEqual({ error: "unauthenticated" });
     expect(await stack.deps.db.get(studioReviewConsumedPath(owner.accountId, productionId, challenged.challengeId))).toBeNull();
     expect((await send(stack, "POST", invitations, { ...owner, json: { email: "approver@example.com", role: "approver" } })).status).toBe(200);
     const approver = await signIn(stack, "approver@example.com");

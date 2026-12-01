@@ -310,18 +310,28 @@ async function renderSignIn(context: RouteContext): Promise<void> {
   const current = await currentSession();
   const next = nextPath(context);
   // A signed-in person goes on, unless they came here to sign in again for a fresh sign-in (`fresh=1`, from a page that needs one) and theirs is not fresh.
-  const needsFresh = context.query.get("fresh") === "1" && current !== null && current !== "unreachable" && !current.fresh;
+  const fresh = context.query.get("fresh") === "1";
+  const needsFresh = fresh && current !== null && current !== "unreachable" && !current.fresh;
   if (current !== null && current !== "unreachable" && !needsFresh) return continueTo(next);
   // The door carries About on its corner, so the bar carries none here.
   drawChrome({ place: null, about: false });
+  const signedInNow = async (): Promise<void> => {
+    checked = false;
+    await currentSession();
+  };
   show("signin", "Sign in", [
     signInScreen(async () => {
-      checked = false;
-      await currentSession();
-      // An agent's connection request resumes at the server, with no passkey step. Other sign-ins offer the passkey step first.
+      await signedInNow();
+      // An agent's connection request resumes at the server, with no passkey step. A sign-in asked for by a page that needs a fresh one
+      // goes straight back to it. Other sign-ins offer the passkey step first.
       if (next.startsWith("/oauth/")) window.location.assign(next);
+      else if (fresh) continueTo(next);
       else router.navigate(`/account/passkey?next=${encodeURIComponent(next)}`, { replace: true });
-    }, openAbout),
+    }, openAbout, async () => {
+      // A passkey is the sign-in and the passkey step both: it goes where the person was going.
+      await signedInNow();
+      continueTo(next);
+    }),
   ]);
 }
 

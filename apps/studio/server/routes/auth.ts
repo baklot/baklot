@@ -1,13 +1,16 @@
 import { BlockList, isIP } from "node:net";
 import type { StudioConfig } from "../config.ts";
 import { HttpError, type StudioContext, type StudioRouteModule } from "../http.ts";
-import { csrfTokenFor, loadSession, PERSON_IDLE_TTL_MS, renewSession, requireOrigin, requireSignedInWrite, revokeSession, sessionCookieName, sessionCookieOptions, sessionTokenOf } from "../session.ts";
+import { cookieMaxAgeSeconds, csrfTokenFor, loadRenewedSession, requireOrigin, requireSignedInWrite, revokeSession, sessionCookieName, sessionCookieOptions, sessionTokenOf } from "../session.ts";
+import { passkeySignInOptions, verifyPasskeySignIn } from "../passkey-sign-in.ts";
 import { requestSignInCode, verifySignInCode } from "../sign-in.ts";
 
 /** The browser sign-in routes (SV1). The owner of app.ts mounts this module. */
 export const authRoutes: StudioRouteModule = [
   { method: "POST", path: "/auth/code", handle: requestCode },
   { method: "POST", path: "/auth/verify", handle: verify },
+  { method: "POST", path: "/auth/passkey/options", handle: passkeyOptions },
+  { method: "POST", path: "/auth/passkey/verify", handle: passkeyVerify },
   { method: "GET", path: "/auth/session", handle: currentSession },
   { method: "POST", path: "/auth/sign-out", handle: signOut },
 ];
@@ -112,18 +115,46 @@ async function verify(ctx: StudioContext): Promise<void> {
   }
   if (outcome.kind === "refused") return ctx.json(400, { error: "invalid_or_expired_code" });
   const config = ctx.deps.config;
-  ctx.setCookie(sessionCookieName(config), outcome.token, sessionCookieOptions(config, PERSON_IDLE_TTL_MS / 1000));
+  ctx.setCookie(sessionCookieName(config), outcome.token, sessionCookieOptions(config, cookieMaxAgeSeconds(outcome.expiresAt, ctx.deps.clock.now())));
+  ctx.json(200, { status: "signed_in", accountId: outcome.accountId });
+}
+
+async function passkeyOptions(ctx: StudioContext): Promise<void> {
+  requireOrigin(ctx);
+  const outcome = await passkeySignInOptions(ctx.deps, clientOf(ctx));
+  if (outcome.kind === "rate_limited") {
+    return ctx.json(429, { error: "rate_limited", retryAfterSeconds: outcome.retryAfterSeconds }, { "retry-after": String(outcome.retryAfterSeconds) });
+  }
+  ctx.json(200, { options: outcome.options });
+}
+
+async function passkeyVerify(ctx: StudioContext): Promise<void> {
+  requireOrigin(ctx);
+  // A body that is not JSON is a refusal like any malformed attempt, never an error: it still counts against the window.
+  let body: unknown;
+  try {
+    body = ctx.readJson();
+  } catch (error) {
+    if (!(error instanceof HttpError)) throw error;
+  }
+  const outcome = await verifyPasskeySignIn(ctx.deps, body, clientOf(ctx));
+  if (outcome.kind === "rate_limited") {
+    return ctx.json(429, { error: "rate_limited", retryAfterSeconds: outcome.retryAfterSeconds }, { "retry-after": String(outcome.retryAfterSeconds) });
+  }
+  if (outcome.kind === "refused") return ctx.json(400, { error: "invalid_passkey" });
+  const config = ctx.deps.config;
+  ctx.setCookie(sessionCookieName(config), outcome.token, sessionCookieOptions(config, cookieMaxAgeSeconds(outcome.expiresAt, ctx.deps.clock.now())));
   ctx.json(200, { status: "signed_in", accountId: outcome.accountId });
 }
 
 async function currentSession(ctx: StudioContext): Promise<void> {
   const token = sessionTokenOf(ctx.headers, sessionCookieName(ctx.deps.config));
-  const now = ctx.deps.clock.now();
-  const session = token === undefined ? null : await loadSession(ctx.deps, token, now);
-  if (token === undefined || session === null) throw new HttpError(401, "unauthenticated");
-  // The one place a read writes the session: a person's session is renewed on the boot call, and the cookie says so.
-  const renewedTo = await renewSession(ctx.deps, token, now);
-  if (renewedTo !== null) ctx.setCookie(sessionCookieName(ctx.deps.config), token, sessionCookieOptions(ctx.deps.config, Math.ceil((renewedTo - now) / 1000)));
+  // The one place a read writes the session: one transaction decides that the session is usable and whether it renews (S-04).
+  // When revocation, expiry or a withdrawn admission wins, nothing is answered from an earlier read and no cookie is set.
+  const loaded = token === undefined ? null : await loadRenewedSession(ctx.deps, token);
+  if (token === undefined || loaded === null) throw new HttpError(401, "unauthenticated");
+  const { session, renewal } = loaded;
+  if (renewal !== null) ctx.setCookie(sessionCookieName(ctx.deps.config), token, sessionCookieOptions(ctx.deps.config, cookieMaxAgeSeconds(renewal.expiresAt, renewal.at)));
   const checks = ctx.deps.checks;
   const canCheck = checks === undefined ? false : await ctx.deps.db.transaction((tx) =>
     checks.store.sources.allowed({ kind: "person", accountId: session.accountId }, tx));

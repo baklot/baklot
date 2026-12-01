@@ -3,6 +3,7 @@ import type { StudioInvitedRole } from "../../../packages/core/src/studio/invita
 import { openBrowserSession, type BrowserSession } from "./browser.ts";
 import type { StudioLocalStack } from "../server/local-stack.ts";
 import type { LaneStack } from "./lanes.ts";
+import { ensureFreshSignIn } from "./fresh-sign-in.ts";
 
 export interface InvitedReviewer {
   readonly email: string;
@@ -29,6 +30,8 @@ export async function inviteAndSignIn(stack: LaneStack, role: StudioInvitedRole)
       && message.subject === "Your Baklot Studio sign-in code").length;
   const email = prior === 0 ? `${role}@baklot.test` : `${role}+${prior}@baklot.test`;
   const { page } = stack.session;
+  // Inviting hands out access, so it needs a fresh sign-in: a lane that has been running a while signs in again first.
+  await ensureFreshSignIn(page);
   const root = `${stack.local.origin}/studio/${encodeURIComponent(stack.productionId)}`;
   const beforeInvite = stack.local.resend.messages().length;
   await page.goto(`${root}/invite?role=${role}`, { waitUntil: "load" });

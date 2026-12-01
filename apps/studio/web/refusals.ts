@@ -399,6 +399,16 @@ export function invitationRefusal(error: unknown, email: string): string {
   return UNREACHABLE;
 }
 
+/**
+ * A write that hands out durable access (an invitation, an agent's connection) is refused `fresh_sign_in_required` while the sign-in is
+ * older than the fresh window. The page then sends the person through `/signin?next=<this page>&fresh=1` and back. True when it did.
+ */
+export function signInAgain(error: unknown): boolean {
+  if (!(error instanceof ApiError) || error.code !== "fresh_sign_in_required") return false;
+  window.location.assign(`/signin?next=${encodeURIComponent(window.location.pathname + window.location.search)}&fresh=1`);
+  return true;
+}
+
 /** Words for a refused recording upload. */
 export function recordingRefusal(error: unknown): string {
   if (error instanceof ApiError) {
