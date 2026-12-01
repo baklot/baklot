@@ -387,7 +387,7 @@ async function reviewFixture(stack: LaneStack): Promise<number> {
 /** Each local proof request stands in for the owner's finite confirmation of that exact case. */
 async function proofMediaBudget(db: StateDatabase, address: StudioAddress, input: StudioMediaJobInput): Promise<string> {
   const budgetId = studioCallBudgetId("decision", `provider-proof-${studioDigest(input)}`);
-  const budget = newStudioCallBudget(address, budgetId, 1_000_000);
+  const budget = newStudioCallBudget(address, budgetId, 1_000_000, [{ stageId: "screening", operationClass: input.operationClass, subject: null, quantity: 1, attempts: 2, state: "priced", maximumMicros: 1_000_000 }]);
   await db.transaction(async (tx) => { if (await readStudioCallBudget(tx, address, budgetId) === null) tx.create(budget.path, budget.value); });
   return budgetId;
 }
