@@ -83,11 +83,15 @@
           },
           "clearSpace": {
             "$ref": "https://backlot.local/contracts/studio/common.schema.json#/$defs/nonEmptyString"
+          },
+          "colour": {
+            "$ref": "https://backlot.local/contracts/studio/common.schema.json#/$defs/nonEmptyString",
+            "description": "The single colour the mark is drawn in: a palette entry name."
           }
         }
       },
       "minItems": 1,
-      "description": "Mark ids must be unique, and each background must name an entry in the palette."
+      "description": "Mark ids must be unique, each background must name an entry in the palette, and a mark's colour, when present, must name an entry in the palette."
     },
     "palette": {
       "type": "array",

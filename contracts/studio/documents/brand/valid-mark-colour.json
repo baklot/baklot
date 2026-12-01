@@ -1,0 +1,34 @@
+{
+  "schemaVersion": 1,
+  "scope": "client",
+  "marks": [
+    {
+      "id": "primary",
+      "name": "Primary mark",
+      "vector": {
+        "digest": "sha256:1111111111111111111111111111111111111111111111111111111111111111",
+        "mediaType": "image/svg+xml"
+      },
+      "backgrounds": [
+        "Ink"
+      ],
+      "minWidthPx": 80,
+      "clearSpace": "Leave space equal to the mark height.",
+      "colour": "Cream"
+    }
+  ],
+  "palette": [
+    {
+      "name": "Ink",
+      "hex": "#202020",
+      "use": "Mark background"
+    },
+    {
+      "name": "Cream",
+      "hex": "#F1ECE2",
+      "use": "Mark colour on Ink"
+    }
+  ],
+  "type": [],
+  "rules": []
+}

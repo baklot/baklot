@@ -15,7 +15,7 @@ import {
 import { validateWithZod, type StudioValidationResult } from "../validation.ts";
 
 /** The sha256 of contracts/studio/documents/shot-contract.schema.json. The mirror agreement test checks this pin. */
-export const STUDIO_SHOT_CONTRACT_SCHEMA_SHA256 = "4ff7c026784ced8d4204aee5ca61070806878bbdbb8d064de5980652709471f8";
+export const STUDIO_SHOT_CONTRACT_SCHEMA_SHA256 = "a69762966e6b3d3db707c88ccf69a142592fe69d576bbd89a3785de922ad781f";
 
 const visualStatusSchema = z.enum(["illustrative reconstruction", "hypothetical future", "deterministic diagram", "archival record"]);
 
@@ -45,6 +45,15 @@ const narrationRangeSchema = z
   .object({
     start: narrationBoundarySchema.refine((boundary) => boundary !== "programEnd", "start is never programEnd"),
     end: narrationBoundarySchema.refine((boundary) => boundary !== "programStart", "end is never programStart"),
+  })
+  .strict();
+
+// The client's mark and where it sits: the four corners of its footprint, in picture pixels at the plan resolution. It stays in
+// the contract and is not compiled into the plan, as narration is not.
+const clientMarkSchema = z
+  .object({
+    markId: localIdSchema,
+    corners: z.array(z.tuple([z.number().finite(), z.number().finite()])).length(4),
   })
   .strict();
 
@@ -82,6 +91,7 @@ const rawShotContractSchema = z
     grammarRequest: grammarRequestSchema.optional(),
     visualStudy: nonEmptyStringSchema.optional(),
     narration: narrationRangeSchema.optional(),
+    clientMark: clientMarkSchema.optional(),
   })
   .strict();
 
@@ -124,6 +134,11 @@ export const shotContractSchema = rawShotContractSchema.superRefine((shot, ctx) 
   const allowed = allowedAudioModes(source, characters);
   if (allowed !== undefined && audio !== undefined && !allowed.includes(audio)) {
     addIssue(ctx, ["performance", "audio", "mode"], `${source} with ${characters} performers cannot use '${audio}' audio`);
+  }
+
+  // clientMark: the mark is placed on a generated still only.
+  if (shot.clientMark !== undefined && source !== "generated") {
+    addIssue(ctx, ["performance", "source", "kind"], "a client mark is placed on a generated still, so the shot's source must be generated");
   }
 });
 
