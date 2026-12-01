@@ -2,6 +2,7 @@ import { expect, test } from "bun:test";
 import type { StateDatabase, StateTransaction } from "../../src/hosted/production-state.ts";
 import { loadStudioArtifacts } from "../../src/hosted/studio/artifact-store.ts";
 import { addStudioRecording } from "../../src/hosted/studio/audio/recordings.ts";
+import { studioRecordingsThrough } from "../../src/hosted/studio/audio/recording-gate.ts";
 import { studioArtifactPointerPath } from "../../src/hosted/studio/contract.ts";
 import { listStudioRights, recordStudioRights, studioRightsIndexPath } from "../../src/hosted/studio/rights-ledger.ts";
 import { audioRecordingFixture } from "./fixtures/audio-recording.ts";

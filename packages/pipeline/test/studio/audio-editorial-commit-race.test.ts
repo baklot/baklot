@@ -8,6 +8,7 @@ import { agentCandidateHeadPath, agentCandidatePath, agentWorkPath } from "../..
 import { prepareStudioActJournal, readStudioActJournal } from "../../src/hosted/studio/act-journal-store.ts";
 import { readStudioArtifact, writeStudioArtifact } from "../../src/hosted/studio/artifact-store.ts";
 import { addStudioRecording } from "../../src/hosted/studio/audio/recordings.ts";
+import { studioRecordingsThrough } from "../../src/hosted/studio/audio/recording-gate.ts";
 import { STUDIO_RECORDING_HELD_LINE } from "../../src/hosted/studio/audio/consent-fence.ts";
 import { studioHeadPath, studioProductionScope } from "../../src/hosted/studio/contract.ts";
 import { rederiveStudioEditDecision } from "../../src/hosted/studio/edit-decision.ts";

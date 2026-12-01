@@ -12,6 +12,7 @@ import { readStudioAgentCandidate } from "../../src/hosted/studio/agent-candidat
 import { agentCandidateHeadPath, agentCandidatePath, agentWorkPath } from "../../src/hosted/studio/agent-records.ts";
 import { readStudioArtifact, writeStudioArtifact, type StudioArtifactRead } from "../../src/hosted/studio/artifact-store.ts";
 import { addStudioRecording } from "../../src/hosted/studio/audio/recordings.ts";
+import { studioRecordingsThrough } from "../../src/hosted/studio/audio/recording-gate.ts";
 import { STUDIO_RECORDING_HELD_LINE, studioConsentCovered } from "../../src/hosted/studio/audio/consent-fence.ts";
 import { readStudioCommission, studioCommissionPath } from "../../src/hosted/studio/commission-store.ts";
 import { studioCommissionPolicy } from "../../src/hosted/studio/commission.ts";

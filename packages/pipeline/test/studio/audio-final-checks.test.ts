@@ -4,6 +4,7 @@ import { hostedProductionPath, StateConflict, type Json } from "../../src/hosted
 import { publishJsonValue } from "../../src/hosted/state-values.ts";
 import { readStudioArtifact, writeStudioArtifact } from "../../src/hosted/studio/artifact-store.ts";
 import { addStudioRecording } from "../../src/hosted/studio/audio/recordings.ts";
+import { studioRecordingsThrough } from "../../src/hosted/studio/audio/recording-gate.ts";
 import { ensureStudioTitle } from "../../src/hosted/studio/commission.ts";
 import { studioHeadPath, studioProductionScope } from "../../src/hosted/studio/contract.ts";
 import { loadStudioBindingState } from "../../src/hosted/studio/controller.ts";

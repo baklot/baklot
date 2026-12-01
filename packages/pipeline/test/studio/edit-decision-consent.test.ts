@@ -2,6 +2,7 @@ import { expect, test } from "bun:test";
 import type { Json, StateDatabase, StateTransaction } from "../../src/hosted/production-state.ts";
 import { readStudioArtifact, writeStudioArtifact } from "../../src/hosted/studio/artifact-store.ts";
 import { addStudioRecording } from "../../src/hosted/studio/audio/recordings.ts";
+import { studioRecordingsThrough } from "../../src/hosted/studio/audio/recording-gate.ts";
 import { ensureStudioTitle } from "../../src/hosted/studio/commission.ts";
 import { rederiveStudioEditDecision } from "../../src/hosted/studio/edit-decision.ts";
 import { studioAudioFirstCut } from "../../src/hosted/studio/editorial/audio-cut.ts";

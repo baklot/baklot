@@ -5,6 +5,8 @@ import { StateConflict, type Json, type StateDatabase } from "../../src/hosted/p
 import { canonicalStateJson, publishJsonValue } from "../../src/hosted/state-values.ts";
 import { readStudioArtifact, writeStudioArtifact } from "../../src/hosted/studio/artifact-store.ts";
 import { captureStudioAudioConsent, studioAudioReviewConsent } from "../../src/hosted/studio/audio/consent.ts";
+import { prepareStudioDecisionConsent } from "../../src/hosted/studio/audio/consent-fence.ts";
+import { studioRecordingsThrough } from "../../src/hosted/studio/audio/recording-gate.ts";
 import { addStudioRecording } from "../../src/hosted/studio/audio/recordings.ts";
 import { studioCommissionPolicy } from "../../src/hosted/studio/commission.ts";
 import { CUT_UNIT, studioArtifactPointerPath, studioDigest, studioHeadPath, studioPolicyPath, studioProductionScope } from "../../src/hosted/studio/contract.ts";
