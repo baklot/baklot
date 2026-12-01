@@ -18,7 +18,7 @@ import type { StudioMeasurePort, StudioMeasureRequest } from "../../../packages/
 import { owedStudioFreeChecks } from "../../../packages/pipeline/src/hosted/studio/loop.ts";
 import { StudioWorkStopped } from "../../../packages/pipeline/src/hosted/studio/resume-hold.ts";
 import { StudioRefreshDeferred, studioReleaseRefreshPath, sweepStudioWork } from "../../../packages/pipeline/src/hosted/studio/work-index.ts";
-import { buildStudioDeployGeneration, buildStudioReleaseIncarnation, parseStudioReleaseIncarnation, STUDIO_DEPLOY_GENERATION_PATH, STUDIO_RELEASE_INCARNATION_PATH, studioReleaseIncarnationId } from "../../../packages/pipeline/src/hosted/studio/hold-writer-cutover.ts";
+import { buildStudioDeployGeneration, buildStudioReleaseDrained, buildStudioReleaseIncarnation, STUDIO_RELEASE_DRAINED_PATH, parseStudioReleaseIncarnation, STUDIO_DEPLOY_GENERATION_PATH, STUDIO_RELEASE_INCARNATION_PATH, studioReleaseIncarnationId } from "../../../packages/pipeline/src/hosted/studio/hold-writer-cutover.ts";
 import { hostedProductionPath, ProductionRepository } from "../../../packages/pipeline/src/hosted/production-state.ts";
 import { hostedActionId } from "../../../packages/pipeline/src/hosted/controller.ts";
 import { STUDIO_GENERATE_ACTION_KIND } from "../../../packages/pipeline/src/hosted/studio/kind.ts";
@@ -378,6 +378,8 @@ async function mountedWorld(answer: (request: StudioMeasureRequest) => Promise<M
   await db.transaction(async (tx) => {
     tx.set(STUDIO_DEPLOY_GENERATION_PATH, buildStudioDeployGeneration({ deployRunId: "900", attempt: "1", at: "2026-11-30T10:00:00.000Z" }));
     tx.set(STUDIO_RELEASE_INCARNATION_PATH, buildStudioReleaseIncarnation({ releaseKey: key, deployRunId: "900", attempt: "1", at: "2026-11-30T10:00:00.000Z" }));
+    // The deploy's drain step has run: a store that is not a bare memory store (the failing view a test wraps it in) opens the refresh only on this record.
+    tx.set(STUDIO_RELEASE_DRAINED_PATH, buildStudioReleaseDrained({ incarnation: "900-1", deployRunId: "900", attempt: "1", at: "2026-11-30T10:05:00.000Z" }));
   });
   const calls: string[] = [];
   const state = { now: clock() };
