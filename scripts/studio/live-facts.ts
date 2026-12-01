@@ -8,6 +8,9 @@ import { parseStudioReleaseDrained, parseStudioReleaseIncarnation, STUDIO_RELEAS
 import { studioReleaseRefreshPath } from "../../packages/pipeline/src/hosted/studio/work-index.ts";
 import type { StudioCredentialStanding } from "../../packages/pipeline/src/hosted/studio/credential-standing.ts";
 import type { ProviderProbeRecord } from "../../packages/pipeline/src/hosted/studio/probe-record.ts";
+import type { OperationClass } from "../../packages/core/src/operation-classes.ts";
+import type { OperationCap } from "../../packages/core/src/operation-class-settings.ts";
+import type { StudioClassReadiness } from "../../packages/pipeline/src/hosted/studio/class-readiness.ts";
 
 /**
  * Every read of live studio state that a CI step or the preflight prints a verdict on. A fact has one reader here: the deploy step and
@@ -147,6 +150,27 @@ export async function studioAccountFacts(db: StateDatabase, email: string): Prom
     return { standing, probe: probe?.credentialRevision === standing.revision ? probe : null };
   }));
   return { accountId, executor, assistantConnected, keys };
+}
+
+/** The same cap and readiness the studio uses, without a quote, reservation or provider request. */
+export async function studioClassFacts(
+  db: StateDatabase,
+  accountId: string,
+  operationClass: OperationClass,
+  options: { readonly commercial: boolean; readonly now: number },
+): Promise<{
+  readonly cap: OperationCap;
+  readonly result: StudioClassReadiness | { readonly kind: "held"; readonly reason: string };
+}> {
+  const [{ capIn }, { studioClassReadiness }, { studioClassHold }] = await Promise.all([
+    import("../../packages/pipeline/src/hosted/studio/admission.ts"),
+    import("../../packages/pipeline/src/hosted/studio/class-readiness.ts"),
+    import("../../packages/pipeline/src/hosted/studio/class-holds.ts"),
+  ]);
+  const cap = await capIn(db, accountId, operationClass);
+  const hold = studioClassHold(operationClass);
+  if (hold !== null) return { cap, result: { kind: "held", reason: hold.reason } };
+  return { cap, result: await studioClassReadiness(db, accountId, operationClass, { commercial: options.commercial, pin: null, draft: "any", now: options.now }) };
 }
 
 /** The release key the live sweep records its refresh cursor under: the digest of the release this checkout generates. */

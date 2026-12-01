@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test";
-import { describeStudioResource, latestStudioDeploy, readyStudioRevision, studioAccountFacts, studioResourceContainer, studioSchedulerReady } from "./live-facts.ts";
+import { describeStudioResource, latestStudioDeploy, readyStudioRevision, studioAccountFacts, studioClassFacts, studioResourceContainer, studioSchedulerReady } from "./live-facts.ts";
 import { MemoryStateDatabase } from "../../packages/pipeline/src/hosted/memory-state.ts";
 import { identityPath, accountPath } from "../../apps/studio/server/identity.ts";
 import { hostedCredentialDocumentId } from "../../packages/pipeline/src/hosted/credential-identity.ts";
@@ -14,6 +14,12 @@ const service = {
 };
 
 describe("preflight resource facts", () => {
+  test("reports an intentionally held class separately from an unset cap", async () => {
+    const db = new MemoryStateDatabase();
+    expect(await studioClassFacts(db, "acct_test", "model-3d", { commercial: true, now: 1 })).toEqual({ cap: { kind: "unset" }, result: { kind: "held", reason: "mesh_delivery" } });
+    expect(await studioClassFacts(db, "acct_test", "agent-authoring", { commercial: true, now: 1 })).toEqual({ cap: { kind: "unset" }, result: { kind: "no_cap" } });
+  });
+
   test("reads account metadata and never treats a stale probe as a current key test", async () => {
     const db = new MemoryStateDatabase(), email = "owner@example.test", account = "acct_test";
     expect(await studioAccountFacts(db, email)).toBeNull();
