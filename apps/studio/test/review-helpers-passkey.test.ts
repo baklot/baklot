@@ -98,3 +98,37 @@ describe("enrolling a virtual passkey on a page whose sign-in may have outlived 
     });
   }, BROWSER_TIMEOUT_MS);
 });
+
+describe("the passkey screen's Sign in again link", () => {
+  test("opens the sign-in form for a signed-in person whose sign-in is stale, and the new sign-in is fresh", async () => {
+    await withSignedInPerson(async (local, session) => {
+      const { page } = session;
+      skew.ms = FRESH_WINDOW_MS + 1_000;
+      expect((await passkeyScreen(page, local.origin)).said).toContain(SIGN_IN_AGAIN);
+      await page.getByRole("link", { name: "Sign in again" }).click();
+      await page.waitForSelector('main[data-screen="signin"][data-ready="true"]');
+      expect(new URL(page.url()).pathname).toBe("/signin");
+      expect(await page.locator('form[data-action="send-code"]').count()).toBe(1);
+      await page.fill("#email", PERSON);
+      await page.click('form[data-action="send-code"] button[type="submit"]');
+      await page.waitForSelector('form[data-action="sign-in"]:not([hidden])');
+      const code = /\b(\d{8})\b/.exec(local.resend.messages().filter((entry) => entry.to === PERSON).at(-1)?.text ?? "")?.[1];
+      if (code === undefined) throw new Error("the local sign-in message has no code");
+      await page.fill("#code", code);
+      await page.click('form[data-action="sign-in"] button[type="submit"]');
+      await page.waitForURL(/\/account\/passkey(?:\?.*)?$/);
+      expect(await isFresh(page)).toBe(true);
+      expect((await passkeyScreen(page, local.origin)).buttons).toBe(1);
+    });
+  }, BROWSER_TIMEOUT_MS);
+
+  test("a stale session sent to the sign-in page by any other link is still carried on to its page", async () => {
+    await withSignedInPerson(async (local, session) => {
+      const { page } = session;
+      skew.ms = FRESH_WINDOW_MS + 1_000;
+      await page.goto(`${local.origin}/signin?next=%2Faccount%2Fpasskey`, { waitUntil: "load" });
+      await page.waitForSelector('main[data-screen="passkey"][data-ready="true"]');
+      expect(await page.locator('form[data-action="send-code"]').count()).toBe(0);
+    });
+  }, BROWSER_TIMEOUT_MS);
+});

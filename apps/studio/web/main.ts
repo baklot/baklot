@@ -309,7 +309,9 @@ function productionPath(productionId: string): string {
 async function renderSignIn(context: RouteContext): Promise<void> {
   const current = await currentSession();
   const next = nextPath(context);
-  if (current !== null && current !== "unreachable") return continueTo(next);
+  // A signed-in person goes on, unless they came here to sign in again for a fresh sign-in (`fresh=1`, from a page that needs one) and theirs is not fresh.
+  const needsFresh = context.query.get("fresh") === "1" && current !== null && current !== "unreachable" && !current.fresh;
+  if (current !== null && current !== "unreachable" && !needsFresh) return continueTo(next);
   // The door carries About on its corner, so the bar carries none here.
   drawChrome({ place: null, about: false });
   show("signin", "Sign in", [
