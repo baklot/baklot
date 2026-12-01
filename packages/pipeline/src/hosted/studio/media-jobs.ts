@@ -420,6 +420,7 @@ async function planStudioMediaJob(db: StateDatabase, address: StudioAddress, val
  readonly inputDigest: string;
  readonly actionId: string;
 }> {
+ if (isAnimaticSource(value.operationClass, value.result)) value = await afterGreenlightHolds(db, address, value);
  const { logicalStepId, actionId } = mediaStep(address, value);
  if (Buffer.byteLength(logicalStepId, "utf8") > 500) throw new StateConflict("media logical step id exceeds the operation store limit");
  const audioPlan = await audioMediaPlanInput(db, address);
@@ -503,8 +504,8 @@ export async function enqueueStudioMediaJob(db: StateDatabase, address: StudioAd
  const fence = await studioCommitFence(db, address);
  if (value.requiresGreenlight === true) await assertAnimaticSpendStillAuthorized(db, address, options.release ?? null);
  if (value.listeningAuthorization !== undefined) await assertStudioListeningAuthorization(db, address, options.release, value.listeningAuthorization);
- // A source held only because the greenlight did not stand ended its action: its retry is the next attempt of its step.
- const planned = await planStudioMediaJob(db, address, value.requiresGreenlight === true ? await afterGreenlightHolds(db, address, value) : value, options.release ?? null);
+ // The shared planner advances past proven-unsent greenlight holds for both pricing and enqueue.
+ const planned = await planStudioMediaJob(db, address, value, options.release ?? null);
  const { logicalStepId, boardBinding, normalized, result, inputDigest, actionId } = planned;
  if ((options.releaseHoldId === undefined) !== (options.studioStudySource === undefined)) throw new StateConflict("media release provenance is incomplete");
  if (options.studioStudySource !== undefined && (options.studioStudySource.logicalStepId !== logicalStepId || options.studioStudySource.inputDigest !== inputDigest
