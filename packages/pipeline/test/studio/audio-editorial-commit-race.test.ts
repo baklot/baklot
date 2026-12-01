@@ -13,15 +13,31 @@ import { studioHeadPath, studioProductionScope } from "../../src/hosted/studio/c
 import { rederiveStudioEditDecision } from "../../src/hosted/studio/edit-decision.ts";
 import { studioAudioFirstCut } from "../../src/hosted/studio/editorial/audio-cut.ts";
 import { recordAcceptedEditorialCalls } from "../../src/hosted/studio/editorial/candidate-acceptance.ts";
-import { readStageCalls, readStageCallsHead } from "../../src/hosted/studio/stage-calls.ts";
+import { readStageCalls, readStageCallsHead, studioStageCallsHeadPath } from "../../src/hosted/studio/stage-calls.ts";
 import { AUDIO_CLOCK, AUDIO_ID, audioRecordingFixture } from "./fixtures/audio-recording.ts";
 
 /**
- * Top-level transactions `recordAcceptedEditorialCalls` opens before its commit. Measured on this tree: six run the consent
- * snapshot and its re-reads, the seventh is the commit that runs the consent check before its first write. A withdrawal
- * placed before the seventh sits between the read and the commit, after the snapshot has been taken.
+ * Writes a transaction body would make. The body runs to its end inside a transaction that then throws, so the memory store
+ * keeps none of it. Returns null when the body throws its own error, in which case the caller treats the body as not a commit.
  */
-const COMMIT_TRANSACTION = 7;
+async function plannedWrites(db: StateDatabase, body: (tx: StateTransaction) => Promise<unknown>): Promise<string[] | null> {
+  const paths: string[] = [];
+  const rollback = new Error("planned writes only");
+  try {
+    await db.transaction(async (tx) => {
+      await body({
+        get: tx.get.bind(tx),
+        create: (path) => { paths.push(path); },
+        set: (path) => { paths.push(path); },
+        delete: (path) => { paths.push(path); },
+      });
+      throw rollback;
+    });
+  } catch (error) {
+    if (error !== rollback) return null;
+  }
+  return paths;
+}
 
 /** An accepted cut candidate whose two documents are staged, its journal act written, and the edit decision current. */
 async function acceptedCut() {
@@ -76,35 +92,47 @@ async function acceptedCut() {
   return w;
 }
 
-test("the editorial commit refuses a withdrawal between its read and its commit, writing no call, head or journal entry", async () => {
-  const w = await acceptedCut();
-  try {
-    const beforeJournal = await readStudioActJournal(w.db, w.address);
-    let transactions = 0, withdrawn = false;
-    const db: StateDatabase = {
-      get: w.db.get.bind(w.db), listActions: w.db.listActions.bind(w.db),
-      async transaction<T>(body: (tx: StateTransaction) => Promise<T>): Promise<T> {
-        if (++transactions === COMMIT_TRANSACTION) { withdrawn = true; await w.withdraw(); }
-        return w.db.transaction(body);
-      },
-    };
-    await expect(recordAcceptedEditorialCalls({ ...w.rt, db }, w.address, null)).rejects.toMatchObject({
-      code: "not_ready", line: STUDIO_RECORDING_HELD_LINE,
-    });
-    expect(withdrawn).toBe(true);
-    expect(transactions).toBeGreaterThanOrEqual(COMMIT_TRANSACTION);
-    expect(await readStageCalls(w.db, w.address, "cut")).toEqual([]);
-    expect(await readStageCallsHead(w.db, w.address, "cut")).toBeNull();
-    expect(await readStudioActJournal(w.db, w.address)).toEqual(beforeJournal);
-  } finally { await w.close(); }
-}, 120_000);
-
-test("the editorial commit records the accepted cut's call while consent stands", async () => {
-  const w = await acceptedCut();
-  try {
-    await recordAcceptedEditorialCalls(w.rt, w.address, null);
-    const calls = await readStageCalls(w.db, w.address, "cut");
-    expect(calls).toHaveLength(1);
-    expect((await readStageCallsHead(w.db, w.address, "cut"))?.callIds).toEqual([calls[0]!.id]);
-  } finally { await w.close(); }
-}, 120_000);
+for (const withdraw of [true, false]) {
+  test(`the editorial commit ${withdraw ? "refuses a withdrawal made after its read and before its commit, writing no call, head or journal entry" : "records the accepted cut's call while consent stands"}`, async () => {
+    const w = await acceptedCut();
+    try {
+      const beforeJournal = await readStudioActJournal(w.db, w.address);
+      const beforeHead = await readStageCallsHead(w.db, w.address, "cut");
+      // Trigger: the first transaction whose planned writes include a stage-call record of this production's cut stage. That is the
+      // commit: the consent check runs before its first write, so the withdrawal lands between the read and the commit. Nothing else
+      // is matched, so the snapshot transactions that read consent before the commit do not trigger it.
+      const recordsPrefix = `${studioStageCallsHeadPath(w.address, "cut")}/records/`;
+      let withdrawn = false;
+      const commitWrites: string[] = [];
+      const db: StateDatabase = {
+        get: w.db.get.bind(w.db), listActions: w.db.listActions.bind(w.db),
+        async transaction<T>(body: (tx: StateTransaction) => Promise<T>): Promise<T> {
+          if (withdraw && !withdrawn) {
+            const writes = await plannedWrites(w.db, body);
+            if (writes?.some((path) => path.startsWith(recordsPrefix))) {
+              withdrawn = true;
+              commitWrites.push(...writes);
+              await w.withdraw();
+            }
+          }
+          return w.db.transaction(body);
+        },
+      };
+      if (withdraw) {
+        await expect(recordAcceptedEditorialCalls({ ...w.rt, db }, w.address, null)).rejects.toMatchObject({
+          code: "not_ready", line: STUDIO_RECORDING_HELD_LINE,
+        });
+        expect(withdrawn).toBe(true);
+        expect(commitWrites.some((path) => path.startsWith(recordsPrefix))).toBe(true);
+        expect(await readStageCalls(w.db, w.address, "cut")).toEqual([]);
+        expect(await readStageCallsHead(w.db, w.address, "cut")).toEqual(beforeHead);
+        expect(await readStudioActJournal(w.db, w.address)).toEqual(beforeJournal);
+      } else {
+        await recordAcceptedEditorialCalls({ ...w.rt, db }, w.address, null);
+        expect(withdrawn).toBe(false);
+        expect(await readStageCalls(w.db, w.address, "cut")).toHaveLength(1);
+        expect((await readStageCallsHead(w.db, w.address, "cut"))?.callIds).toHaveLength(1);
+      }
+    } finally { await w.close(); }
+  }, 120_000);
+}
