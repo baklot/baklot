@@ -52,11 +52,14 @@ async function inheritedCastEdit(w: AudioWorld): Promise<ArtifactRef> {
  await w.db.transaction(async (tx) => tx.set(studioLayerArtifactRevisionPath(w.address.accountId, projectLayer, "cast", created.revision.revision), {
   ...created.revision, origin: "change_request", proposalId: "share-test", inputs: [{ artifactId: copy.artifactId, revision: copy.revision, digest: copy.digest }], copiedFrom: copy,
  }));
- await writeStudioLayerArtifacts(w.db, w.address.accountId, [{
-  lineage: { from: "sources", refs: [{ artifactId: "cast", revision: created.revision.revision, digest: created.revision.digest }] },
-  layer: projectLayer, artifactId: "cast", type: "cast", baseRevision: created.revision.revision, content: editedCast,
-  author: w.person, origin: "human_edit", summary: "Edit the inherited cast",
- }], { clock: AUDIO_CLOCK });
+ for (const [baseRevision, content] of [[created.revision.revision, editedCast], [created.revision.revision + 1, otherCast]] as const) {
+  const base = await projectRevision(w, baseRevision);
+  await writeStudioLayerArtifacts(w.db, w.address.accountId, [{
+   lineage: { from: "sources", refs: [{ artifactId: "cast", revision: base.revision, digest: base.digest }] },
+   layer: projectLayer, artifactId: "cast", type: "cast", baseRevision, content,
+   author: w.person, origin: "human_edit", summary: "Edit the inherited cast",
+  }], { clock: AUDIO_CLOCK });
+ }
  return compilePlan(w);
 }
 
@@ -69,7 +72,7 @@ describe("an inherited cast edit with no recording content", () => {
    if (planRecord === null) throw new Error("compiled plan missing");
    const provenance = readStudioAudioPlanProvenance(await w.db.get(studioAudioPlanProvenancePath(w.address, plan.revision, plan.digest)), plan, planRecord.revision.inputs);
    const castSources = provenance?.inputs.find((input) => input.ref.artifactId === "cast")?.sources ?? [];
-   expect(castSources.some((source) => source.layer.kind === "project" && source.revision === 2)).toBe(true);
+   expect(castSources.some((source) => source.layer.kind === "project" && source.revision === 3)).toBe(true);
 
    const rough = { artifactId: "animatic", revision: 1, digest: studioDigest("inherited-listening-rough") };
    const narration = { artifactId: "scratch-narration/line-1", revision: 1, digest: studioDigest("inherited-narration") };
@@ -102,17 +105,41 @@ describe("an inherited cast edit with no recording content", () => {
     { name: "cites itself as its base", fields: { parentRevision: 2, baseDigest: second.digest, inputs: [{ artifactId: "cast", revision: 2, digest: second.digest }] } },
     { name: "cites a digest the replaced revision does not have", fields: { inputs: [{ artifactId: "cast", revision: 1, digest: studioDigest("not-the-base") }] } },
     { name: "cites a revision that does not exist", fields: { parentRevision: 9, baseDigest: studioDigest("missing"), inputs: [{ artifactId: "cast", revision: 9, digest: studioDigest("missing") }] } },
+    { name: "records the wrong base digest", fields: { baseDigest: studioDigest("not-the-base") } },
     { name: "cites another artifact's revision", fields: { inputs: [{ artifactId: "script", revision: 1, digest: first.digest }] } },
+    { name: "cites the same base twice", fields: { inputs: [{ artifactId: "cast", revision: 1, digest: first.digest }, { artifactId: "cast", revision: 1, digest: first.digest }] } },
+    { name: "cites a second non-copy input", fields: { inputs: [{ artifactId: "cast", revision: 1, digest: first.digest }, { artifactId: "script", revision: 1, digest: first.digest }] } },
+    { name: "cites a production-layer input", fields: { inputs: [{ artifactId: "cast", revision: 1, digest: first.digest }, { artifactId: "recording/external/1", revision: 1, digest: studioDigest("production-recording") }] } },
    ];
    for (const item of cases) {
     await w.db.transaction(async (tx) => tx.set(path, { ...second, ...item.fields }));
     expect({ name: item.name, consent: await consentOf(w, scope) }).toEqual({ name: item.name, consent: { covered: false, reason: "rights_missing", withdrawnAt: null } });
+    expect({ name: item.name, prohibited: await studioProviderInputHasRecording(w.db, w.address, scope) }).toEqual({ name: item.name, prohibited: true });
    }
    // A revision retyped so that it disagrees with its pointer does not load at all: the layer loader refuses it before any consent is read.
    await w.db.transaction(async (tx) => tx.set(path, { ...second, type: "recording" }));
    await expect(consentOf(w, scope)).rejects.toThrow("shared artifact revision is missing or mismatched");
    await w.db.transaction(async (tx) => tx.set(path, second));
    expect(await consentOf(w, scope)).toEqual({ covered: true });
+  } finally { await w.close(); }
+ });
+
+ test("seventy same-layer revisions without takes remain covered", async () => {
+  const w: AudioWorld = await audioRecordingFixture({ locked: false });
+  try {
+   await inheritedCastEdit(w);
+   for (let revision = 3; revision < 70; revision++) {
+    const base = await projectRevision(w, revision);
+    await writeStudioLayerArtifacts(w.db, w.address.accountId, [{
+     lineage: { from: "sources", refs: [{ artifactId: "cast", revision, digest: base.digest }] },
+     layer: projectLayer, artifactId: "cast", type: "cast", baseRevision: revision,
+     content: revision % 2 ? editedCast : otherCast, author: w.person, origin: "human_edit", summary: "Edit inherited cast",
+    }], { clock: AUDIO_CLOCK });
+   }
+   const plan = await compilePlan(w);
+   const scope = { refs: [plan], digests: [] };
+   expect(await consentOf(w, scope)).toEqual({ covered: true });
+   expect(await studioProviderInputHasRecording(w.db, w.address, scope)).toBe(false);
   } finally { await w.close(); }
  });
 

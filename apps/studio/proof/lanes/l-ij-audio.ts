@@ -764,8 +764,9 @@ async function runAudio(stack: LaneStack): Promise<readonly string[]> {
           // Queue the owner's Sound edit revision through the stage routes while the assistant is selected.
           const sound = await stageJson<StudioStageView>(page, `${root}/stages/sound-edit`);
           const pinned = await post(page, `${root}/stages/sound-edit/notes`, { viewDigest: sound.viewDigest, body: "Lower the voice in the sound edit." });
-          requireThat(pinned.status === 200 && typeof (pinned.body as { noteId?: unknown }).noteId === "string", `Sound edit note refused: ${JSON.stringify(pinned)}`);
-          heldRevisionNoteId = (pinned.body as { noteId: string }).noteId;
+          const body = pinned.body;
+          requireThat(pinned.status === 200 && body !== null && typeof body === "object" && "noteId" in body && typeof body.noteId === "string", `Sound edit note refused: ${JSON.stringify(pinned)}`);
+          heldRevisionNoteId = body.noteId;
           const noted = await stageJson<StudioStageView>(page, `${root}/stages/sound-edit`);
           const starts = "startsDigest" in noted.call && noted.call.startsDigest !== undefined ? { startsDigest: noted.call.startsDigest } : {};
           const sent = await post(page, `${root}/stages/sound-edit/calls`, { viewDigest: noted.viewDigest, ...starts, call: "send_back" });

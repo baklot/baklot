@@ -9,7 +9,7 @@ import { StudioAdmissionHeld } from "./admission.ts";
 import { AGENT_WORK_ATTEMPT_LIMIT } from "./agent-answers.ts";
 import { studioHostedWorkCeiling } from "./agent-ceiling.ts";
 import { assembleAgentContext, STUDIO_AGENT_REVIEW_NOT_READY } from "./agent-context.ts";
-import { prepareStudioConsentFence, StudioConsentHeld, STUDIO_RECORDING_RESULT_WITHHELD_DETAIL, STUDIO_RECORDING_WORK_HELD_DETAIL } from "./audio/consent-fence.ts";
+import { prepareStudioConsentFence, StudioConsentHeld, STUDIO_RECORDING_RESULT_HELD_DETAIL, STUDIO_RECORDING_WORK_HELD_DETAIL } from "./audio/consent-fence.ts";
 import { instructionsFor, type StudioAgentSubjectMaker } from "./agent-instructions.ts";
 import { agentRowMakers } from "./agent-makers.ts";
 import type { StudioAgentOutput, StudioAgentReviewSourcePort, StudioAgentWorkRecord, StudioHostedExecutor } from "./agent-ports.ts";
@@ -423,7 +423,7 @@ export function createHostedAgentExecutor(options: StudioHostedAgentExecutorOpti
             else await close("completed");
             completion.hold = async (currentLease) => {
               await close("binding_unavailable");
-              await holdAgentWork(rt, address, { ...transition, lease: currentLease, reason: "binding_unavailable", detail: STUDIO_RECORDING_RESULT_WITHHELD_DETAIL });
+              await holdAgentWork(rt, address, { ...transition, lease: currentLease, reason: "binding_unavailable", detail: STUDIO_RECORDING_RESULT_HELD_DETAIL });
             };
             return result;
           }
@@ -443,7 +443,7 @@ export function createHostedAgentExecutor(options: StudioHostedAgentExecutorOpti
         } catch (error) {
           if (error instanceof StudioWorkStopped) throw error;
           await assertStudioWorkActive(rt.db, address, lease.workEpoch ?? null);
-          if (error instanceof StudioConsentHeld) return hold("binding_unavailable", answered ? STUDIO_RECORDING_RESULT_WITHHELD_DETAIL : STUDIO_RECORDING_WORK_HELD_DETAIL);
+          if (error instanceof StudioConsentHeld) return hold("binding_unavailable", answered ? STUDIO_RECORDING_RESULT_HELD_DETAIL : STUDIO_RECORDING_WORK_HELD_DETAIL);
           if (error instanceof HeldFollowOnChanged) {
             await close("held_follow_on_changed", true);
             await releaseAgentWorkClaim(rt, address, transition);
