@@ -38,6 +38,8 @@ import { prepareStudioStudyRequest, readStudioStudyRequest } from "../../src/hos
 import { resumeStudioStudyRequest } from "../../src/hosted/studio/study-work.ts";
 import { STUDIO_TITLE_FORMAT, studioTitlePath } from "../../src/hosted/studio/title.ts";
 import { sweepStudioWork, type StudioWorkRuntime } from "../../src/hosted/studio/work-index.ts";
+import { studioCallBudgetId } from "../../src/hosted/studio/call-budget.ts";
+import { fundedCallBudget } from "./funding.ts";
 import { runtimeOver } from "./fixtures/change-harness.ts";
 import { withSimulatedHoldWriterCutover } from "./fixtures/hold-cutover-simulation.ts";
 import { F3_ACCOUNT_ID, F3_PRODUCTION_ID, f3Documents, f3Policy, f3Release } from "./fixtures/produce-production.ts";
@@ -145,7 +147,9 @@ function sweepOf(w: World): StudioWorkRuntime {
 async function acceptShotPlan(db: MemoryStateDatabase, callId: string): Promise<void> {
   const binding = (await readStageBinding(db, address, loadStudioStageRegistry().byId["shot-plan"])).binding;
   const call = { schemaVersion: 1, id: callId, productionId: address.productionId, stageId: "shot-plan", call: "accept", binding, version: null, noteIds: [], actor: person, createdAt: new Date(0).toISOString() };
+  const budget = fundedCallBudget(address, studioCallBudgetId("stage_call", callId), 100_000);
   await db.transaction(async (tx) => {
+    tx.create(budget.path, budget.value);
     tx.set(studioStageCallPath(address, "shot-plan", callId), call);
     tx.set(studioStageCallsHeadPath(address, "shot-plan"), { format: STUDIO_STAGE_CALL_HEAD_FORMAT, productionId: address.productionId, stageId: "shot-plan", callIds: [callId] });
   });
