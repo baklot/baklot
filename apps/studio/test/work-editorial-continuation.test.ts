@@ -96,3 +96,66 @@ describe("hosted agent work records an editorial candidate", () => {
     expect(facts.eligibleRead).toBeNull();
   }, 600_000);
 });
+
+/**
+ * The render-to-successor proof. Locally nothing wakes queued work except the mounted sweep (the one D1 mounts), so this leg refuses the eager send that follows the First cut's
+ * render at the launcher, lets the persisted retry deadline pass on the stack's clock, and calls the mounted `local.sweep()`: the real work entry has to consume the ticket and claim
+ * exactly the read the render made eligible.
+ */
+describe("the work the render made eligible reaches the work job when the eager send is lost", () => {
+  const claimsOfRead = (claims: readonly { readonly workId: string }[], workId: string) => claims.filter((claim) => claim.workId === workId).length;
+
+  test("the sweep, once the persisted retry deadline has passed, consumes the refused send's ticket and claims exactly that read", async () => {
+    const facts = await runWorkContinuation({ bundleDir: await testBundleDirectory(), successor: { refuseEager: true, sweep: true } });
+    const read = facts.eligibleRead!;
+    const leg = facts.successor!;
+    expect(facts.render?.state).toBe("finished");
+    expect(read.workId).toMatch(/^work_[a-f0-9]{64}$/);
+    expect(read.subject).toBe(facts.candidateId);
+    // The one eager send after the render was refused at the launcher; its ticket records the failure and the persisted retry deadline.
+    expect(leg.refusedSends).toBe(1);
+    expect(read.stateWhenFound).toBe("queued");
+    expect(leg.before.read).toEqual({ workId: read.workId, subject: facts.candidateId, state: "queued" });
+    expect(leg.before.launch).toMatchObject({ state: "failed", consumed: false });
+    expect(leg.deadlineMs).toBeGreaterThan(0);
+    expect(claimsOfRead(leg.before.claims, read.workId)).toBe(0);
+    // A sweep before that deadline wakes nothing.
+    expect(leg.early!.read.state).toBe("queued");
+    expect(leg.early!.started).toBe(leg.before.started);
+    expect(claimsOfRead(leg.early!.claims, read.workId)).toBe(0);
+    // The clock moved past the deadline, and the sweep's own dispatch started the work job.
+    expect(leg.sweptAtMs).toBeGreaterThan(leg.deadlineMs!);
+    expect(leg.after.started).toBeGreaterThanOrEqual(leg.before.started + 1);
+    // That run's first claim is the read: this work id, this subject, once, under the very ticket the refused send left, which the run consumed. (The run goes on to what the read made claimable.)
+    const claimedBySweep = leg.after.claims.slice(leg.before.claims.length);
+    expect(claimedBySweep[0]).toMatchObject({ workId: read.workId, kind: "read", subject: facts.candidateId });
+    expect(claimedBySweep[0]!.launch).toMatchObject({ attemptId: leg.before.launch!.attemptId, consumed: true });
+    expect(claimsOfRead(leg.after.claims, read.workId)).toBe(1);
+    expect(leg.after.read.state).not.toBe("queued");
+  }, 600_000);
+
+  test("negative control: with the sweep not called the read stays unclaimed", async () => {
+    const facts = await runWorkContinuation({ bundleDir: await testBundleDirectory(), successor: { refuseEager: true, sweep: false } });
+    const read = facts.eligibleRead!;
+    const leg = facts.successor!;
+    expect(leg.refusedSends).toBe(1);
+    expect(leg.before.launch).toMatchObject({ state: "failed", consumed: false });
+    expect(leg.after.read).toEqual({ workId: read.workId, subject: facts.candidateId, state: "queued" });
+    expect(claimsOfRead(leg.after.claims, read.workId)).toBe(0);
+    expect(leg.after.started).toBe(leg.before.started);
+    expect(leg.after.launch).toEqual(leg.before.launch);
+  }, 600_000);
+
+  test("negative control: with the eager send not refused it claims the read, and the sweep has nothing to recover, so the read is claimed once and not twice", async () => {
+    const facts = await runWorkContinuation({ bundleDir: await testBundleDirectory(), successor: { refuseEager: false, sweep: true } });
+    const read = facts.eligibleRead!;
+    const leg = facts.successor!;
+    expect(leg.refusedSends).toBe(0);
+    expect(leg.sendsAfterRender).toBeGreaterThanOrEqual(1);
+    expect(claimsOfRead(leg.before.claims, read.workId)).toBe(1);
+    expect(leg.before.launch?.consumed).toBe(true);
+    expect(claimsOfRead(leg.after.claims, read.workId)).toBe(1);
+    // Whatever the sweep claimed after that, the read is not in it.
+    expect(leg.after.claims.slice(leg.before.claims.length).map((claim) => claim.workId)).not.toContain(read.workId);
+  }, 600_000);
+});

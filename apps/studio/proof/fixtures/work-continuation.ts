@@ -13,10 +13,13 @@ import { assembleAgentContext } from "../../../../packages/pipeline/src/hosted/s
 import { readAgentExecutor } from "../../../../packages/pipeline/src/hosted/studio/agent-executor.ts";
 import { loadStudioAgentTasks } from "../../../../packages/pipeline/src/hosted/studio/agent-instructions.ts";
 import { agentWorkIndexPath, agentWorkOpenPath, agentWorkPath, readAgentWork, readAgentWorkIndex, readAgentWorkOpen, readStageAgentReadHead } from "../../../../packages/pipeline/src/hosted/studio/agent-records.ts";
+import { requestAgentWorkDispatch } from "../../../../packages/pipeline/src/hosted/studio/agent-dispatch.ts";
 import { advanceAgentWork } from "../../../../packages/pipeline/src/hosted/studio/agent-work.ts";
 import { advanceEditorial } from "../../../../packages/pipeline/src/hosted/studio/editorial/advance.ts";
 import { editorialRenderFor } from "../../../../packages/pipeline/src/hosted/studio/editorial/renders.ts";
 import type { StudioReviewOpened } from "../../../../packages/pipeline/src/hosted/studio/media-ports.ts";
+import { editorialRenderFor as renderRecordFor } from "../../../../packages/pipeline/src/hosted/studio/editorial/renders.ts";
+import { reviewNoticeSenderOf } from "../../../../packages/pipeline/src/hosted/studio/review-notices.ts";
 import { readStageCalls } from "../../../../packages/pipeline/src/hosted/studio/stage-calls.ts";
 import { readStudioArtifact, writeStudioArtifact } from "../../../../packages/pipeline/src/hosted/studio/artifact-store.ts";
 import { studioDigest, type StudioRuntime } from "../../../../packages/pipeline/src/hosted/studio/contract.ts";
@@ -52,6 +55,41 @@ export interface WorkContinuationOptions {
   /** Where the run's scratch directory is made. Default: the system temp directory. */
   readonly scratchRoot?: string;
   readonly stack?: Pick<StudioLocalStackOptions, "inspectionSpawn" | "wireFakes" | "pricing">;
+  /**
+   * The render-to-successor leg: once the First cut's render settles and the read it made eligible is found by its persisted record, the launcher refuses the first send
+   * requested after the render (`refuseEager`), and the mounted sweep is called (`sweep`): once before the persisted retry deadline, then again after the clock is advanced past it.
+   * Absent, the run does none of this and the eager send is left alone.
+   */
+  readonly successor?: { readonly refuseEager: boolean; readonly sweep: boolean };
+}
+
+/** A launch ticket as the work index records it. */
+export interface WorkLaunchFacts { readonly attemptId: string; readonly state: string; readonly consumed: boolean; readonly nextAttemptAtMs: number | null }
+/** The eligible read as its persisted record stands. */
+export interface WorkReadFacts { readonly workId: string; readonly subject: string; readonly state: string }
+/** One work the deployed work job's executor ran: what the real work entry claimed. */
+export interface WorkClaimFacts {
+  readonly workId: string;
+  readonly kind: string;
+  readonly subject: string | null;
+  /** The launch ticket as the work index recorded it when the executor ran this work: the ticket the run's own claim consumed. */
+  readonly launch: WorkLaunchFacts | null;
+}
+
+export interface WorkSuccessorFacts {
+  /** Sends requested after the render settled, and how many of those the launcher refused. */
+  readonly sendsAfterRender: number;
+  readonly refusedSends: number;
+  /** After the eager send was refused (or, with no refusal, after the read was claimed): before any sweep. */
+  readonly before: { readonly launch: WorkLaunchFacts | null; readonly read: WorkReadFacts; readonly claims: readonly WorkClaimFacts[]; readonly started: number };
+  /** After the sweep that ran before the persisted retry deadline; null when no sweep was called. */
+  readonly early: { readonly read: WorkReadFacts; readonly claims: readonly WorkClaimFacts[]; readonly started: number } | null;
+  /** The persisted retry deadline, and the clock when the second sweep ran. */
+  readonly deadlineMs: number | null;
+  readonly sweptAtMs: number | null;
+  /** After the sweep past the deadline (or, with no sweep, after waiting the same grace). */
+  readonly after: { readonly launch: WorkLaunchFacts | null; readonly read: WorkReadFacts; readonly claims: readonly WorkClaimFacts[]; readonly started: number };
+  readonly sweepProductions: number | null;
 }
 
 export interface WorkContinuationFacts {
@@ -82,6 +120,8 @@ export interface WorkContinuationFacts {
   readonly served: readonly string[];
   /** The read the finished render made eligible, as its persisted record names it: the work id, the candidate it is about, and its state when found and when the run ended. Null when there is none. */
   readonly eligibleRead: { readonly workId: string; readonly subject: string; readonly stateWhenFound: string; readonly stateAtEnd: string } | null;
+  /** The render-to-successor leg's facts; null when the run was not asked for it. */
+  readonly successor: WorkSuccessorFacts | null;
 }
 
 function pause(ms: number): Promise<void> {
@@ -221,6 +261,14 @@ export async function runWorkContinuation(options: WorkContinuationOptions = {})
   let reviewers: StudioReviewOpened | undefined;
   let release: StudioGateRelease | undefined;
   let jobRuntime: StudioRuntime | undefined;
+  // The clock the stack and both jobs read: real time plus a jump the successor leg makes once, past the persisted retry deadline.
+  let clockJumpMs = 0;
+  // The First cut's candidate, once the work job has recorded it: from then on the model is asked for the read of it, and not for a cut.
+  let settledCandidate: string | null = null;
+  // One fake for the reads: its Files API keeps an upload between the request that starts it and the one that finishes it.
+  const readFake = createGeminiWireFake({ answerText: JSON.stringify({ outcome: "no_concerns", text: "The cut plays as scripted.", evidence: [] }) });
+  // Every work the deployed work job's executor ran, in order.
+  const claims: WorkClaimFacts[] = [];
   // The model answers over the wire: the OpenAI and Gemini fakes the stack mounts, with the first cut as their answer.
   const answerText = () => JSON.stringify({
     documents: [
@@ -235,11 +283,12 @@ export async function runWorkContinuation(options: WorkContinuationOptions = {})
   local = await startStudioLocalStack({
     accounts: [OWNER_EMAIL, REVIEWER_EMAIL],
     db: logged.db,
+    clock: { now: () => Date.now() + clockJumpMs },
     routes: [renderRouteTripwire],
     ...(options.bundleDir === undefined ? {} : { bundleDir: options.bundleDir }),
     ...(options.stack ?? {}),
     wireFakes: [
-      { host: GEMINI_HOST, fetch: (input, init) => createGeminiWireFake({ answerText: answerText() }).fetch(input, init) },
+      { host: GEMINI_HOST, fetch: (input, init) => (settledCandidate === null ? createGeminiWireFake({ answerText: answerText() }) : readFake).fetch(input, init) },
     ],
     inProcessWork: {
       ...(options.editorialGroup === false ? { env: (env: Record<string, string>) => { const { STUDIO_EDITORIAL_JOB: _job, STUDIO_ASSEMBLY_URL: _url, ...rest } = env; return rest; } } : {}),
@@ -253,7 +302,19 @@ export async function runWorkContinuation(options: WorkContinuationOptions = {})
           agentExecutor: {
             async run(rt, address, work, context) {
               // A review round opened during agent work notifies through the runtime this job composed from its environment.
-              if (reviewers !== undefined) await rt.media?.notify(reviewers);
+              if (reviewers !== undefined) {
+                // The sender the job composed from its environment's mail group rides on the media port. It is asked for one version's mail to the reviewer, as the opener and the sweep ask.
+                const sendMail = reviewNoticeSenderOf(rt);
+                const person = reviewers.version.eligibleReviewersByRole["checker"]?.[0];
+                if (sendMail !== null && person?.kind === "person") {
+                  await sendMail({ address, stageId: "cut", version: reviewers.version, accountId: person.accountId, key: `${address.productionId}:v0:${person.accountId}`, signal: new AbortController().signal, canStart: () => true });
+                }
+              }
+              const ticket = (await readAgentWorkIndex(rt.db, address)).launch;
+              claims.push({
+                workId: work.workId, kind: work.kind, subject: work.subject?.kind === "candidate" ? work.subject.candidateId : null,
+                launch: ticket === undefined ? null : { attemptId: ticket.attemptId, state: ticket.state, consumed: ticket.consumed === true, nextAttemptAtMs: ticket.nextAttemptAtMs ?? null },
+              });
               await hosted.run(rt, address, work, context);
             },
           },
@@ -293,7 +354,35 @@ export async function runWorkContinuation(options: WorkContinuationOptions = {})
     const launched: string[] = [];
     const jobs = local.deps.editorial!.jobs;
     const start = jobs.start.bind(jobs);
-    jobs.start = async (target) => { launched.push(target.renderId); return editorialJob.run(EDITORIAL_TAG, () => start(target)); };
+    // The successor leg holds the render's own start until the clock has moved past the work job's launch ticket, so the send that follows the render is one the ticket no longer defers.
+    const renderGate = Promise.withResolvers<void>();
+    // The held start runs in the context this run began in, as a launch from a process of its own: the work job's artifact scope that asked for it has closed by then.
+    const topLevel = AsyncLocalStorage.snapshot();
+    let holdRenders = false;
+    jobs.start = async (target) => {
+      launched.push(target.renderId);
+      const run = () => editorialJob.run(EDITORIAL_TAG, () => start(target));
+      if (!holdRenders) return run();
+      void renderGate.promise.then(() => topLevel(run)).catch((error: unknown) => { console.error("The held render did not start", error); });
+      return true;
+    };
+
+    // The launcher the work job is started through. The leg's refusal applies to the first send requested after the First cut's render settled: the eager send that follows the render.
+    const launcher = local.work;
+    let sendsAfterRender = 0;
+    let refusedSends = 0;
+    if (options.successor !== undefined) {
+      if (launcher === undefined) throw new Error("the successor leg needs the stack's own work launcher");
+      const send = launcher.dispatch.bind(launcher);
+      launcher.dispatch = async (target, permit) => {
+        const render = settledCandidate === null ? null : await renderRecordFor(db, address, "cut", settledCandidate);
+        if (render?.state === "finished" || render?.state === "failed") {
+          sendsAfterRender++;
+          if (options.successor!.refuseEager && refusedSends === 0) { refusedSends++; throw new Error("the launcher refused this send"); }
+        }
+        return send(target, permit);
+      };
+    }
 
     await ownerSetup(local, owner, seed.productionId, (await readAgentExecutor(db, address.accountId)).revision);
     // The input probe is what holds the First cut maker; it runs through the editorial job entry.
@@ -312,10 +401,11 @@ export async function runWorkContinuation(options: WorkContinuationOptions = {})
       tx.set(agentWorkIndexPath(address), { ...index, open: keep });
       tx.set(agentWorkOpenPath(address.accountId), { ...open, items: open.items.filter((item) => item.productionId !== address.productionId || keep.some((entry) => entry.workId === item.workId)) });
     });
-    const held = (await readAgentWorkIndex(db, address)).open.find((entry) => entry.stageId === "cut" && entry.kind === "make" && entry.state === "held");
-    if (held === undefined) throw new Error("the First cut maker is not held for its price");
+    // The seeded accept carries a priced call budget since spend authority: the First cut maker is queued with that price, and a seed with none holds it until the owner confirms one.
+    const held = (await readAgentWorkIndex(db, address)).open.find((entry) => entry.stageId === "cut" && entry.kind === "make" && (entry.state === "held" || entry.state === "queued"));
+    if (held === undefined) throw new Error(`the First cut maker is neither queued nor held for its price: ${JSON.stringify((await readAgentWorkIndex(db, address)).open)}`);
     const heldWork = await readAgentWork(db, address, held.workId);
-    if (heldWork === null) throw new Error("the held First cut maker has no record");
+    if (heldWork === null) throw new Error("the First cut maker has no record");
     // The maker reads the inputs' review copies. Reading a stage asks for its copy, as the page does, and the media job makes it.
     const root = `/api/studio/productions/${encodeURIComponent(seed.productionId)}`;
     await until(async () => {
@@ -324,13 +414,31 @@ export async function runWorkContinuation(options: WorkContinuationOptions = {})
       return assembled.kind === "held" ? null : true;
     }, "the inputs' review copies");
 
-    // The owner reads the stage and confirms the price the way the page does; the route queues the make and asks for the work job.
-    const stage = mustBe(await send(local, "GET", `${root}/stages/cut`, { session: owner }), 200, "reading the First cut stage");
-    const confirmed = await send(local, "POST", `${root}/stages/cut/work/confirm`, { session: owner, json: { viewDigest: field(stage, "viewDigest"), tz: "UTC" } });
-    if (confirmed.status !== 200) throw new Error(`the price confirmation answered ${confirmed.status}: ${confirmed.body.slice(0, 300)}`);
+    // A held maker: the owner reads the stage and confirms the price the way the page does, and the route queues the make and asks for the work job. A queued one already has its price:
+    // the request for the work job is the one the act that queued it makes.
+    let confirmedStatus = 200;
+    // From here on the only render the editorial job is asked for is the First cut's.
+    holdRenders = options.successor !== undefined;
+    if (held.state === "held") {
+      const stage = mustBe(await send(local, "GET", `${root}/stages/cut`, { session: owner }), 200, "reading the First cut stage");
+      const confirmed = await send(local, "POST", `${root}/stages/cut/work/confirm`, { session: owner, json: { viewDigest: field(stage, "viewDigest"), tz: "UTC" } });
+      if (confirmed.status !== 200) throw new Error(`the price confirmation answered ${confirmed.status}: ${confirmed.body.slice(0, 300)}`);
+      confirmedStatus = confirmed.status;
+    } else {
+      const requested = await requestAgentWorkDispatch(runtime, address, null);
+      if (!requested.ok) throw new Error(`the work job was not requested for the queued First cut maker: ${String(requested.error)}`);
+    }
     const done = await until(async () => { const work = await readAgentWork(db, address, held.workId); return work?.state === "done" || work?.state === "unusable" ? work : null; }, "the First cut work");
     const candidateId = done.resultId ?? "";
+    settledCandidate = candidateId;
     await local.work?.settled();
+    if (options.successor !== undefined) {
+      // The work job's own launch ticket defers any send for a window after it: the clock moves past it, and the held render starts.
+      const ticket = (await readAgentWorkIndex(db, address)).launch;
+      const now = local.deps.clock.now();
+      clockJumpMs += Math.max((ticket?.nextAttemptAtMs ?? now) - now, 0) + 1_000;
+      renderGate.resolve();
+    }
 
     let render: StudioEditorialRender | null = null;
     let missingFeed: readonly string[] = [];
@@ -371,6 +479,51 @@ export async function runWorkContinuation(options: WorkContinuationOptions = {})
       const foundBy = Date.now() + 30_000;
       while (eligibleRead === null && Date.now() < foundBy) { await pause(300); eligibleRead = await readOfCandidate(); }
     }
+    let successor: WorkSuccessorFacts | null = null;
+    if (options.successor !== undefined) {
+      if (eligibleRead === null) throw new Error("the render made no read eligible, so there is nothing for a successor to claim");
+      const read = eligibleRead;
+      const readNow = async (): Promise<WorkReadFacts> => ({ workId: read.workId, subject: read.subject, state: (await readAgentWork(db, address, read.workId))?.state ?? "missing" });
+      const launchNow = async (): Promise<WorkLaunchFacts | null> => {
+        const launch = (await readAgentWorkIndex(db, address)).launch;
+        return launch === undefined ? null : { attemptId: launch.attemptId, state: launch.state, consumed: launch.consumed === true, nextAttemptAtMs: launch.nextAttemptAtMs ?? null };
+      };
+      const claimedRead = () => claims.some((claim) => claim.workId === read.workId);
+      const startedNow = () => launcher?.started() ?? 0;
+      if (options.successor.refuseEager) {
+        // The send that follows the render is refused at the launcher, and its ticket records the failure.
+        await until(async () => (refusedSends > 0 && (await launchNow())?.state === "failed" ? true : null), "the refused eager send and its ticket");
+      } else {
+        // Nothing refuses the eager send: the real work entry claims the read on its own.
+        await until(async () => (claimedRead() ? true : null), "the eager send's claim of the read");
+      }
+      await launcher?.settled();
+      const before = { launch: await launchNow(), read: await readNow(), claims: [...claims], started: startedNow() };
+      let early: WorkSuccessorFacts["early"] = null;
+      let sweptAtMs: number | null = null;
+      let sweepProductions: number | null = null;
+      const deadlineMs = before.launch?.nextAttemptAtMs ?? null;
+      if (options.successor.sweep) {
+        // A sweep before the persisted retry deadline recovers nothing: the ticket is not due.
+        await local.sweep();
+        await launcher?.settled();
+        early = { read: await readNow(), claims: [...claims], started: startedNow() };
+        // The clock moves past the persisted deadline (or, with no failed ticket, by the retry window), and the mounted sweep runs again.
+        const now = local.deps.clock.now();
+        clockJumpMs += deadlineMs === null ? 120_000 : Math.max(deadlineMs - now, 0) + 1_000;
+        sweptAtMs = local.deps.clock.now();
+        const answer = await local.sweep();
+        sweepProductions = answer.productions;
+        if (options.successor.refuseEager) await until(async () => (claimedRead() ? true : null), "the sweep's claim of the read");
+        await launcher?.settled();
+      } else {
+        await pause(3_000);
+      }
+      successor = {
+        sendsAfterRender, refusedSends, before, early, deadlineMs, sweptAtMs, sweepProductions,
+        after: { launch: await launchNow(), read: await readNow(), claims: [...claims], started: startedNow() },
+      };
+    }
     let staleReelRevision: number | null = null;
     let reelMade = false;
     if (options.editorialGroup !== false) {
@@ -398,10 +551,10 @@ export async function runWorkContinuation(options: WorkContinuationOptions = {})
     const mailed = local.resend.messages().filter((message) => message.to === REVIEWER_EMAIL && message.subject !== SIGN_IN_SUBJECT).map((message) => message.to);
     restore();
     return {
-      candidateId, workState: done.state, render, launches: launched.filter((id) => id === render?.renderId).length, mailed, confirmStatus: confirmed.status,
+      candidateId, workState: done.state, render, launches: launched.filter((id) => id === render?.renderId).length, mailed, confirmStatus: confirmedStatus,
       terminalWrites, missingFeed, staleReelRevision, reelMade, reelRevision: finalReel?.revision.revision ?? null,
       googleReads: watch.googleReads(), renderClientCalls: watch.renderClientCalls(), remoteConnects: watch.remoteConnects(),
-      renderRouteRequests, served: [...served], eligibleRead: eligibleReadFacts,
+      renderRouteRequests, served: [...served], eligibleRead: eligibleReadFacts, successor,
     };
   } finally {
     try {

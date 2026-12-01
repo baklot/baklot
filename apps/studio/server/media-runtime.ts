@@ -112,6 +112,14 @@ function withMailNotices(deps: StudioServerDeps, media: StudioMediaRuntime): Stu
   return send === null ? media : withReviewNoticeSender(media, send);
 }
 
+/**
+ * The stack's media port as a job that composed its own deps reads it: the review-mail sender and `notify` are rebuilt over the job's deps (its mail and its fetch), so the job
+ * delivers notices with the credentials its environment named and not the stack's.
+ */
+export function studioMediaWithJobMail(base: StudioServerDeps, media: StudioMediaRuntime): StudioMediaRuntime {
+  return { ...withMailNotices(base, media), notify: reviewNotify(base) };
+}
+
 export function deployedStudioMediaRuntime(deps: StudioServerDeps, settings: NonNullable<DeployedEnvironment["media"]>, input: { readonly project: string; readonly token?: () => Promise<string>; readonly driver?: GcsStorageDriver }): StudioMediaRuntime {
   const driver = input.driver ?? new CloudGcsStorageDriver();
   const cacheDir = join(tmpdir(), "baklot-studio-media");

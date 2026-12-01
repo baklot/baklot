@@ -8,7 +8,7 @@ import { withStudioLiveFeed } from "../../../packages/pipeline/src/hosted/studio
 import type { StudioWorkDispatcher } from "../../../packages/pipeline/src/hosted/studio/agent-ports.ts";
 import type { EditorialJobInjection } from "./editorial-job.ts";
 import type { StudioServerDeps } from "./deps.ts";
-import { localStudioMediaStorage, notifyStudioReviewOpened } from "./media-runtime.ts";
+import { localStudioMediaStorage, studioMediaWithJobMail } from "./media-runtime.ts";
 import { startDeployedWork, type DeployedWorkInjection } from "./work-main.ts";
 import { localStudioToolPort } from "../../../packages/pipeline/src/hosted/studio/local-tool-port.ts";
 
@@ -94,7 +94,7 @@ function localWorkInjection(deps: StudioServerDeps, dispatcher: StudioWorkDispat
     },
     clock: deps.clock,
     vendorFetch: deps.vendorFetch,
-    media: (base) => ({ ...media, notify: (event) => notifyStudioReviewOpened(base, event) }),
+    media: (base) => studioMediaWithJobMail(base, media),
     editorial,
     mail: deps.mail ?? null,
     // The render tool port the environment binds is served in process: no worker connection and no Google credential.
