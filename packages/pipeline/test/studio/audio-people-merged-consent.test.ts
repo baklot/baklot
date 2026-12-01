@@ -9,7 +9,7 @@ import { readStudioArtifact, writeStudioArtifact } from "../../src/hosted/studio
 import { assertStudioConsentFence, prepareStudioDecisionConsent, STUDIO_RECORDING_HELD_LINE } from "../../src/hosted/studio/audio/consent-fence.ts";
 import { studioArtifactRevisionPath, studioDigest, studioHeadPath } from "../../src/hosted/studio/contract.ts";
 import { readStudioLayerArtifact, studioLayerArtifactRevisionPath, writeStudioLayerArtifacts } from "../../src/hosted/studio/scope-store.ts";
-import { readStageBinding, readStageCalls, readStageCallsHead, readStageNotesHead, recordStageCall, stageCallFence, stageViewDigest, studioStageBindingOf, studioStageDecisionSubject, type StudioStageCallView } from "../../src/hosted/studio/stage-calls.ts";
+import { readStageBinding, readStageCalls, readStageCallsHead, readStageNotesHead, recordStageCall, stageCallFence, stageViewDigest, studioStageAudioSourcesDigest, studioStageBindingOf, studioStageDecisionSubject, type StudioStageCallView } from "../../src/hosted/studio/stage-calls.ts";
 import { loadStudioStageRegistry } from "../../src/hosted/studio/stage-registry.ts";
 import { STUDIO_GATE_RELEASE } from "../../src/hosted/studio/release-data.ts";
 import { readStudioStageCallView, readStudioStageView } from "../../src/hosted/studio/stage-view.ts";
@@ -326,6 +326,7 @@ describe("an ordinary People acceptance on a merged stage", () => {
     schemaVersion: null, createdAt: at, author: w.person, origin: "human_edit", summary: "Unindexed recording set", inputs: [],
    }));
    const binding = studioStageBindingOf([primary], []);
+   expect(await studioStageAudioSourcesDigest(w.rt, w.address, binding, primary.artifactId)).toBeNull();
    const [calls, notes] = await Promise.all([readStageCallsHead(w.db, w.address, "voice"), readStageNotesHead(w.db, w.address, "voice")]);
    const view = { ...original, stageId: "voice" as const, binding, viewDigest: studioDigest({ stageId: "voice", binding }), fence: stageCallFence(binding, calls, notes, original.fence.source) };
    const subject = await studioStageDecisionSubject(w.rt, w.address, view);
