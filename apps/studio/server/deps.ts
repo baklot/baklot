@@ -62,6 +62,8 @@ export interface StudioServerDeps {
   readonly pricing?: StudioPricing;
   readonly workDispatcher?: StudioRuntime["workDispatcher"];
   readonly renderUrl?: string;
+  /** A local stack's own client of the render tool port `renderUrl` configures: it replaces the worker client, never removes the port. */
+  readonly renderTool?: StudioRuntime["tools"];
   readonly providerIo?: StudioProviderIo;
   /**
    * The hosts a provider input URL may name, in place of the signed-storage host the deployed studio fixes. Only the in-process

@@ -145,11 +145,39 @@ export type StudioMediaProbe = (source: { path: string }, mediaType: string, bou
 
 export class StudioMediaRefused extends Error {
   readonly code: "duration_unavailable" | "storage_unavailable";
-  constructor(code: "duration_unavailable" | "storage_unavailable" = "duration_unavailable") {
+  /** Where the refusal came from: a short label of the storage step, never a message or a path. Null for a refusal that names no step. */
+  readonly phase: string | null;
+  /** What a thrown value was, reduced to its class name and a code like `ENOSPC`: no message, path or value. Null when nothing was thrown. Not `cause`: the raw error stays hidden. */
+  readonly thrown: { readonly name: string; readonly code: string | null } | null;
+  constructor(code: "duration_unavailable" | "storage_unavailable" = "duration_unavailable", detail?: { readonly phase: string; readonly cause?: unknown }) {
     super(code);
     this.code = code;
     this.name = "StudioMediaRefused";
+    this.phase = detail?.phase ?? null;
+    this.thrown = detail === undefined || detail.cause === undefined ? null : studioMediaCauseOf(detail.cause);
   }
+}
+
+/** The class names a refusal may report for what was thrown: the built-in ones and this repository's own. Anything else (an SDK's class) is reported as `other`. */
+const REPORTABLE_NAMES: ReadonlySet<string> = new Set([
+  "Error", "TypeError", "RangeError", "SyntaxError", "AbortError", "TimeoutError", "StateConflict", "StateValueIntegrityError", "ArtifactCacheCapacityError",
+  "ArtifactScopeRequired", "ArtifactStoreDisposed", "ArtifactCacheRootExists", "ArtifactCacheRootUnknown", "ArtifactCacheRootShared", "ArtifactCacheRootActive",
+  "ArtifactCacheRootClosing", "GcsPreconditionError", "StudioMediaRefused", "StudioMediaInputError",
+]);
+/** The error codes a refusal may report: the Node file system and socket codes a cache or an upload can raise. Anything else is reported as `other`. */
+const REPORTABLE_CODES: ReadonlySet<string> = new Set([
+  "ENOENT", "ENOSPC", "EMFILE", "ENFILE", "EACCES", "EPERM", "EEXIST", "EISDIR", "ENOTDIR", "ENOTEMPTY", "EIO", "EBUSY", "EROFS", "EDQUOT", "ENOMEM", "ENAMETOOLONG",
+  "ECONNRESET", "ECONNREFUSED", "ETIMEDOUT", "EPIPE", "EAI_AGAIN", "ENOTFOUND", "ERR_STREAM_PREMATURE_CLOSE",
+]);
+
+/** A thrown value reduced to what is safe to log: a class name and a code, each only when it is on the lists above and `other` otherwise. No message, path or value. */
+export function studioMediaCauseOf(error: unknown): { readonly name: string; readonly code: string | null } {
+  const name = error instanceof Error ? error.name : typeof error;
+  const code: unknown = typeof error === "object" && error !== null && "code" in error ? error.code : undefined;
+  return {
+    name: REPORTABLE_NAMES.has(name) ? name : "other",
+    code: code === undefined || code === null ? null : typeof code === "string" && REPORTABLE_CODES.has(code) ? code : "other",
+  };
 }
 
 class StudioMediaInputError extends Error { }
@@ -170,21 +198,21 @@ const verifying = new Map<string, GenerationVerification>();
 const ABORTED = Symbol("media-request-aborted");
 let nextDriverId = 0;
 
-async function storageCall<T>(run: () => Promise<T>): Promise<T> {
+async function storageCall<T>(run: () => Promise<T>, phase = "storage"): Promise<T> {
   try {
     return await run();
   } catch (error) {
     if (error instanceof StudioMediaRefused) throw error;
-    throw new StudioMediaRefused("storage_unavailable");
+    throw new StudioMediaRefused("storage_unavailable", { phase, cause: error });
   }
 }
 
-async function ownedCall<T>(run: () => Promise<T>): Promise<T> {
+async function ownedCall<T>(run: () => Promise<T>, phase = "owned"): Promise<T> {
   try {
     return await run();
   } catch (error) {
     if (error instanceof StudioMediaRefused || error instanceof StudioMediaInputError || error instanceof StateConflict) throw error;
-    throw new StudioMediaRefused("storage_unavailable");
+    throw new StudioMediaRefused("storage_unavailable", { phase, cause: error });
   }
 }
 
@@ -384,7 +412,7 @@ export function createStudioMediaStore(input: {
   let disposed = false, active = 0;
   let drained: (() => void) | null = null, disposing: Promise<void> | null = null;
   const tracked = async <T>(run: () => Promise<T>): Promise<T> => {
-    if (disposed) throw new StudioMediaRefused("storage_unavailable");
+    if (disposed) throw new StudioMediaRefused("storage_unavailable", { phase: "store_disposed" });
     active++;
     try { return await run(); }
     finally {
@@ -401,7 +429,7 @@ export function createStudioMediaStore(input: {
     async stageSource(owner, bytes, mediaType, guard, attemptToken) {
       if (typeof guard !== "function" || !attemptToken) throw new StateConflict("review source attempt required");
       await assertStudioWorkActive(db, owner, owner.workEpoch ?? null);
-      if (driver.list === undefined) throw new StudioMediaRefused("storage_unavailable");
+      if (driver.list === undefined) throw new StudioMediaRefused("storage_unavailable", { phase: "driver_list_missing" });
       if (!(bytes instanceof Uint8Array) || bytes.byteLength < 1 || bytes.byteLength > STUDIO_REVIEW_SOURCE_MAX_BYTES ||
         mediaType !== "application/json") throw new StudioMediaInputError("Invalid review source");
       const file: StudioStagedReviewFile = {
@@ -410,7 +438,7 @@ export function createStudioMediaStore(input: {
       };
       if (!validReviewSourceFile(file)) throw new StudioMediaInputError("Invalid review source");
       const name = studioReviewSourceStagingObjectName(owner, file.digest);
-      if (!driver.guardedUpload) throw new StudioMediaRefused("storage_unavailable");
+      if (!driver.guardedUpload) throw new StudioMediaRefused("storage_unavailable", { phase: "driver_upload_missing" });
       const send = await permit(owner, { operation: "source", recordId: owner.operation, attemptToken, digest: file.digest }, guard);
       try {
         await driver.guardedUpload(bucket, name, bytes, {
@@ -541,7 +569,7 @@ export function createStudioMediaStore(input: {
           const fence = rawFence as Record<string, unknown>;
           return fence.generation === generation && Number.isSafeInteger(fence.atMs) && (fence.atMs as number) >= 0;
         };
-        if (!driver.guardedDelete) throw new StudioMediaRefused("storage_unavailable");
+        if (!driver.guardedDelete) throw new StudioMediaRefused("storage_unavailable", { phase: "driver_delete_missing" });
         const send = await permit({ ...sourceName, workEpoch: expectedEpoch }, { operation: "remove-source", name, generation }, async (tx) => {
           if (!(await allowed(tx))) throw new StateConflict("review source removal is not fenced");
         });
@@ -563,7 +591,7 @@ export function createStudioMediaStore(input: {
         const fence = claim.reclaimed as Record<string, unknown>;
         return fence.generation === parsed.generation && Number.isSafeInteger(fence.atMs) && (fence.atMs as number) >= 0;
       };
-      if (!driver.guardedDelete) throw new StudioMediaRefused("storage_unavailable");
+      if (!driver.guardedDelete) throw new StudioMediaRefused("storage_unavailable", { phase: "driver_delete_missing" });
       const send = await permit({ ...parsed, workEpoch: expectedEpoch }, { operation: "remove-output", name, generation }, async (tx) => {
         if (!(await allowed(tx))) throw new StateConflict("review staging removal is not fenced");
       });
@@ -727,7 +755,8 @@ export function createStudioMediaStore(input: {
   function stagedArtifactStore(owner: StudioMediaOwner, guard: StudioMediaWriteGuard, reviewSend?: StudioReviewSend): ArtifactStore {
     const checked: ArtifactStore = {
       async put(source, mediaType) {
-        if (driver.list === undefined || input.cache !== undefined) throw new StudioMediaRefused("storage_unavailable");
+        if (driver.list === undefined) throw new StudioMediaRefused("storage_unavailable", { phase: "driver_list_missing" });
+        if (input.cache !== undefined) throw new StudioMediaRefused("storage_unavailable", { phase: "cached_store_staging" });
         const sourceIsFile = typeof source === "string" && existsSync(source);
         const expected = sourceIsFile ? (await statFile(source as string)).size
           : typeof source === "string" ? Buffer.byteLength(source) : source.byteLength;
@@ -746,7 +775,7 @@ export function createStudioMediaStore(input: {
           if (hashed.bytes !== expected) throw new StudioMediaInputError("Media size changed during staging");
           let durationSeconds: number | null = null;
           if (/^(audio|video)\//i.test(mediaType)) {
-            if (!reviewSend?.workSignal) throw new StudioMediaRefused("storage_unavailable");
+            if (!reviewSend?.workSignal) throw new StudioMediaRefused("storage_unavailable", { phase: "review_send_missing" });
             const workSignal = reviewSend.workSignal;
             const skew = permitRuntime.maxClockSkewMs;
             const probePermit = await armStudioSendPermit(permitRuntime, owner, {
@@ -795,7 +824,7 @@ export function createStudioMediaStore(input: {
           heldFiles.set(name, held);
           await db.transaction(async (tx) => { await guard(tx); });
           if (!(await staging.stored(file))) {
-            if (!driver.guardedUploadFile) throw new StudioMediaRefused("storage_unavailable");
+            if (!driver.guardedUploadFile) throw new StudioMediaRefused("storage_unavailable", { phase: "driver_upload_missing" });
             const send = await permit(owner, { operation: "stage-output", recordId: owner.operation, claimGeneration: owner.staging?.generation, digest: file.digest }, guard);
             try {
               await driver.guardedUploadFile(bucket, name, held, {
@@ -807,7 +836,7 @@ export function createStudioMediaStore(input: {
             }
             const metadata = await driver.stat(bucket, name);
             if (!storedMetadataMatches(metadata, file) || !(await verifyNamedGeneration(driver, bucket, name, file, metadata!.generation))) {
-              throw new StudioMediaRefused("storage_unavailable");
+              throw new StudioMediaRefused("storage_unavailable", { phase: "stage_verify_failed" });
             }
           }
           const recordPath = hostedArtifactPath(owner.accountId, file.digest);
@@ -876,15 +905,15 @@ export function createStudioMediaStore(input: {
             }
             if (typeof durationSeconds !== "number" || !Number.isFinite(durationSeconds) || durationSeconds <= 0) throw new StudioMediaRefused();
             if ((await statFile(probePath)).size !== size) throw new StudioMediaInputError("Media size changed during probing");
-            artifact = await storageCall(persist);
+            artifact = await storageCall(persist, "persist");
           } finally {
             if (scratch !== null) await rm(scratch, { force: true });
           }
         } else {
-          artifact = await storageCall(persist);
+          artifact = await storageCall(persist, "persist");
         }
         if (artifact.bytes !== size || artifact.bytes > STUDIO_MEDIA_MAX_BYTES) throw new StudioMediaInputError("Media size changed during storage");
-        if (!(await storageCall(() => base.verify(artifact.digest)))) throw new StudioMediaRefused("storage_unavailable");
+        if (!(await storageCall(() => base.verify(artifact.digest), "verify_call"))) throw new StudioMediaRefused("storage_unavailable", { phase: "verify_failed" });
         const recordPath = hostedArtifactPath(accountId, artifact.digest);
         await db.transaction(async (tx) => {
           const current = await tx.get<OwnedMedia>(recordPath);
@@ -932,7 +961,7 @@ export function createStudioMediaStore(input: {
     const digest = `sha256:${createHash("sha256").update(bytes).digest("hex")}`;
     const name = objectPath(digest);
     if (await storageCall(() => driver.stat(bucket, name)) !== null) return;
-    if (!driver.guardedUpload) throw new StudioMediaRefused("storage_unavailable");
+    if (!driver.guardedUpload) throw new StudioMediaRefused("storage_unavailable", { phase: "driver_upload_missing" });
     const send = await permit({ ...owner, workEpoch: epoch }, { operation: "object", digest, bytes: bytes.byteLength, mediaType }, guard, "board");
     try {
       await driver.guardedUpload(bucket, name, bytes, {
@@ -987,7 +1016,7 @@ export function createStudioMediaStore(input: {
       if (!source) tx.create(sourcePath, { digest: stored.digest, layer: owner.layer, requestId: owner.requestId } satisfies ArtifactLayerSourceGrant);
     });
     const media = await statLayer(owner.accountId, owner.layer, stored.digest);
-    if (!media) throw new StudioMediaRefused("storage_unavailable");
+    if (!media) throw new StudioMediaRefused("storage_unavailable", { phase: "layer_missing" });
     return media;
   }
 
@@ -1013,7 +1042,7 @@ export function createStudioMediaStore(input: {
 
   return {
     artifactStore(owner, guard, options) {
-      if (disposed) throw new StudioMediaRefused("storage_unavailable");
+      if (disposed) throw new StudioMediaRefused("storage_unavailable", { phase: "store_disposed" });
       const inner = artifactStore(owner, guard, options);
       return {
         put: (source, mediaType) => tracked(() => inner.put(source, mediaType)),
@@ -1045,7 +1074,7 @@ export function createStudioMediaStore(input: {
       if (fenceEpoch !== undefined && guard) await fencedObjectWrite(owner, bytes, mediaType, guard, fenceEpoch);
       const stored = await artifactStore(owner, guard, reviewSend === undefined ? undefined : { reviewSend }).put(bytes, mediaType);
       const media = await stat(owner, stored.digest);
-      if (!media) throw new StudioMediaRefused("storage_unavailable");
+      if (!media) throw new StudioMediaRefused("storage_unavailable", { phase: "readback_missing" });
       return media;
     }),
     putLayer: (owner, bytes, mediaType) => tracked(() => putLayer(owner, bytes, mediaType)),

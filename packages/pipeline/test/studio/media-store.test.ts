@@ -565,11 +565,12 @@ describe("studio media store", () => {
       cache: { maxBytes: 1024 * 1024, requireScope: true },
     });
     const bytes = Buffer.from("scoped image");
-    await expect(configured.put(OWNER, bytes, "image/png")).rejects.toMatchObject({ code: "storage_unavailable" });
+    await expect(configured.put(OWNER, bytes, "image/png")).rejects.toMatchObject({ code: "storage_unavailable", phase: "persist" });
     expect(await db.get(hostedArtifactPath(OWNER.accountId, digestOf(bytes)))).toBeNull();
     const recordId = `rm_${"a".repeat(40)}`;
     const stagedOwner: StudioMediaOwner = { ...OWNER, unitId: "review-media/animatic", operation: recordId, staging: { recordId, generation: 1 } };
-    await expect(configured.put(stagedOwner, bytes, "image/png", async () => { })).rejects.toMatchObject({ code: "storage_unavailable" });
+    // A cached store does not stage review media: its own step, not the one for a driver that has no list.
+    await expect(configured.put(stagedOwner, bytes, "image/png", async () => { })).rejects.toMatchObject({ code: "storage_unavailable", phase: "cached_store_staging" });
     const untilMs = Date.now() + 60_000;
     const capacity = await configured.reserveCapacity!(bytes.length, untilMs);
     expect(capacity.bytes).toBe(bytes.length);
@@ -752,6 +753,44 @@ describe("studio media store", () => {
     await expectStorageFailure(store.artifactStore(OWNER).put(source, "image/png"));
     expect(await db.get(hostedArtifactPath(OWNER.accountId, digestOf(source)))).toBeNull();
     expect(await db.get(hostedArtifactProductionGrantPath(OWNER.accountId, digestOf(source), OWNER.productionId))).toBeNull();
+  });
+
+  test("a storage refusal names its step and what was thrown there, and nothing else of it", async () => {
+    const { driver, store } = await setup();
+    const failing = async () => { throw Object.assign(new Error("no space left on /var/secret/path"), { code: "ENOSPC" }); };
+    Object.assign(driver, { guardedUpload: failing, upload: failing });
+    let caught: unknown;
+    try { await store.put(OWNER, Buffer.from("full disk source"), "image/png"); } catch (error) { caught = error; }
+    expect(caught).toBeInstanceOf(StudioMediaRefused);
+    const refused = caught as StudioMediaRefused;
+    expect(refused.message).toBe("storage_unavailable");
+    expect(refused.phase).toBe("persist");
+    expect(refused.thrown).toEqual({ name: "Error", code: "ENOSPC" });
+    expect(JSON.stringify(refused)).not.toContain("secret");
+    expect((refused as Error & { cause?: unknown }).cause).toBeUndefined();
+  });
+
+  test("an error class or a code that is not on the lists is reported as other, however identifier-shaped it is", async () => {
+    const { driver, store } = await setup();
+    class VendorQuotaError extends Error { override name = "VendorQuotaError"; }
+    const failing = async () => { throw Object.assign(new VendorQuotaError("quota for project acme-secret"), { code: "ACME_SECRET_QUOTA" }); };
+    Object.assign(driver, { guardedUpload: failing, upload: failing });
+    let caught: unknown;
+    try { await store.put(OWNER, Buffer.from("quota source"), "image/png"); } catch (error) { caught = error; }
+    const refused = caught as StudioMediaRefused;
+    expect(refused.phase).toBe("persist");
+    expect(refused.thrown).toEqual({ name: "other", code: "other" });
+    expect(JSON.stringify(refused)).not.toContain("ACME");
+    expect(JSON.stringify(refused)).not.toContain("Vendor");
+  });
+
+  test("a disposed store refuses with its own step, apart from a failed storage call", async () => {
+    const { store } = await setup();
+    await store.dispose!();
+    let caught: unknown;
+    try { await store.put(OWNER, Buffer.from("late"), "image/png"); } catch (error) { caught = error; }
+    expect((caught as StudioMediaRefused).phase).toBe("store_disposed");
+    expect((caught as StudioMediaRefused).thrown).toBeNull();
   });
 
   test("integrity checks the production grant before storage and shares verified generations with range reads", async () => {

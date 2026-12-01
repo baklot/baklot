@@ -105,7 +105,7 @@ export function studioWorkerRuntimeOf(deps: Pick<StudioServerDeps, "db" | "clock
 export function studioRuntimeOf(deps: StudioServerDeps): StudioRuntime {
   const media = deps.media;
   const renderUrl = deps.renderUrl;
-  const tools: StudioToolPort | undefined = media === undefined || renderUrl === undefined ? undefined : {
+  const tools: StudioToolPort | undefined = media === undefined || renderUrl === undefined ? undefined : deps.renderTool ?? {
     async run(address, job, owner, expectedEpoch, guard) {
       const store = studioRenderOutputStore(media.store, address, owner, expectedEpoch, guard);
       const outcome = await new RenderWorkerClient(store, { serviceUrl: renderUrl }).render(studioRenderJobSchema.parse(job));

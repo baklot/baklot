@@ -7,6 +7,7 @@ import type { StudioProgramPlan } from "../../../../packages/core/src/studio/pro
 import { readStudioArtifact, writeStudioArtifact } from "../../../../packages/pipeline/src/hosted/studio/artifact-store.ts";
 import { studioDigest } from "../../../../packages/pipeline/src/hosted/studio/contract.ts";
 import { readEditorialRender, requestEditorialRender } from "../../../../packages/pipeline/src/hosted/studio/editorial/renders.ts";
+import { runWorkContinuation } from "../fixtures/work-continuation.ts";
 import type { LaneStack } from "../lanes.ts";
 
 export const name = "l-edit-render";
@@ -117,10 +118,29 @@ export async function run(stack: LaneStack): Promise<readonly string[]> {
     const external = session.nonLoopbackRequests().length + local.vendor.refused();
     requireThat(external === 0, `the lane made ${external} non-loopback requests`);
 
+    // The deployed work job and editorial job entries, on their own stack, with no page open: hosted agent work records a First cut.
+    const continued = await runWorkContinuation();
+    requireThat(continued.workState === "done" && continued.render?.state === "finished" && continued.render.outcome?.status === "ok", "the recorded cut's render did not finish from the work job");
+    requireThat(continued.launches === 1, `the work job launched the render ${continued.launches} times`);
+    requireThat(continued.terminalWrites >= 1 && continued.missingFeed.length === 0, `the editorial job's terminal render write did not reach the live feed (${continued.terminalWrites} terminal writes, ${continued.missingFeed.length} feed entries missing)`);
+    requireThat(continued.mailed.length === 1, `review-open mail reached ${continued.mailed.length} reviewers`);
+    requireThat(continued.renderRouteRequests.length === 0, `the run reached the render route ${continued.renderRouteRequests.length} times`);
+    requireThat(continued.reelMade && continued.staleReelRevision !== null && continued.reelRevision !== null && continued.reelRevision > continued.staleReelRevision, "the work job's finishing act did not make the out-of-date Takes reel again");
+    requireThat(continued.googleReads === 0 && continued.renderClientCalls === 0 && continued.remoteConnects.length === 0, `the work job reached outside the process: ${continued.googleReads} Google credential reads, ${continued.renderClientCalls} render worker calls, ${continued.remoteConnects.length} remote sockets`);
+    const withoutPort = await runWorkContinuation({ editorialGroup: false });
+    requireThat(withoutPort.workState === "done" && /^cand_/.test(withoutPort.candidateId), "the work job without the editorial group did not record its candidate");
+    requireThat(withoutPort.render === null && withoutPort.launches === 0, "a work job without the editorial group still started a render");
+
     return [
       `cut render: ${facts.frames} frames at ${facts.fps} a second, ${facts.width} by ${facts.height}, ${facts.videoCodec}`,
       "read through the stage API: finished",
       `network: ${external} non-loopback requests`,
+      `work job: a hosted First cut was recorded and its render ${continued.render.state} (${continued.render.outcome?.facts?.frames ?? "?"} frames) with no stage page open, launched ${continued.launches} time from the work job`,
+      `live feed: the render's terminal write was written ${continued.terminalWrites} time and every write of the editorial job has its entry`,
+      `reel: the out-of-date Takes reel went from revision ${continued.staleReelRevision} to ${continued.reelRevision} through the job's own render tool; ${continued.googleReads} Google credential reads, ${continued.renderClientCalls} render worker calls, ${continued.remoteConnects.length} sockets to other hosts`,
+      `render route: ${continued.renderRouteRequests.length} requests reached it of ${continued.served.length} the run sent`,
+      `review mail: ${continued.mailed.length} review-open mail sent to the reviewer through the work job's mail binding`,
+      "negative control: without STUDIO_EDITORIAL_JOB in the work job's environment the candidate was recorded and no render started",
     ];
   } finally {
     rmSync(dir, { recursive: true, force: true });

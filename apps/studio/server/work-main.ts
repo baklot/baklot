@@ -2,6 +2,7 @@ import { Firestore } from "@google-cloud/firestore";
 import { SecretManagerServiceClient } from "@google-cloud/secret-manager";
 import { createCloudRunJobDispatcher } from "../../../packages/bridge/src/cloud-run-job.ts";
 import type { GcsStorageDriver } from "../../../packages/core/src/gcs-driver.ts";
+import { withArtifactScope } from "../../../packages/core/src/gcs-store.ts";
 import { createHostedAgentExecutor } from "../../../packages/pipeline/src/hosted/studio/agent-hosted.ts";
 import { loadStudioAgentTasks } from "../../../packages/pipeline/src/hosted/studio/agent-instructions.ts";
 import { requestSuccessorAgentWorkDispatch } from "../../../packages/pipeline/src/hosted/studio/agent-dispatch.ts";
@@ -16,12 +17,15 @@ import type { StudioAgentOutput, StudioAgentRunContext, StudioAgentRunnerLease, 
 import { effectiveAgentExecutor, readAgentWork, readAgentWorkIndex } from "../../../packages/pipeline/src/hosted/studio/agent-records.ts";
 import { readStudioWorkFence } from "../../../packages/pipeline/src/hosted/studio/resume-hold.ts";
 import { claimAgentRunner, claimAgentWork, releaseAgentRunner, workTaskEnabled } from "../../../packages/pipeline/src/hosted/studio/agent-work.ts";
-import type { StudioRuntime } from "../../../packages/pipeline/src/hosted/studio/contract.ts";
+import type { StudioEditorialRuntime, StudioRuntime } from "../../../packages/pipeline/src/hosted/studio/contract.ts";
+import type { StudioMediaRuntime } from "../../../packages/pipeline/src/hosted/studio/media-ports.ts";
+import type { StudioToolPort, StudioWorkDispatcher } from "../../../packages/pipeline/src/hosted/studio/agent-ports.ts";
 import { outstandingStudioActions } from "../../../packages/pipeline/src/hosted/studio/controller-core.ts";
 import type { StudioAddress } from "../../../packages/pipeline/src/hosted/studio/controller-core.ts";
 import { studioRuntimeOf } from "./app.ts";
 import { readDeployedJobConfig, type DeployedJobEnvironment } from "./config.ts";
-import type { StudioClock, StudioSecretReader, StudioServerDeps, VendorFetch } from "./deps.ts";
+import type { StudioClock, StudioMail, StudioSecretReader, StudioServerDeps, VendorFetch } from "./deps.ts";
+import { deployedEditorialRuntime } from "./editorial-jobs.ts";
 import { deployedStudioMediaRuntime } from "./media-runtime.ts";
 import { studioModelPortOf } from "./model-port.ts";
 import { studioAgentReviewSource } from "./agent-review-source.ts";
@@ -236,6 +240,26 @@ export function parseWorkAddress(args: readonly string[]): StudioAddress {
   return { accountId: args[1]!, productionId: args[3]! };
 }
 
+/**
+ * The ports the work job binds. Each one is bound exactly where the environment names its group, and an injected client
+ * changes how a port talks to the platform, never whether it is bound.
+ */
+export interface StudioWorkJobPorts {
+  readonly work: boolean;
+  readonly media: boolean;
+  readonly editorial: boolean;
+  readonly mail: boolean;
+}
+
+export function studioWorkJobPorts(environment: DeployedJobEnvironment): StudioWorkJobPorts {
+  return {
+    work: environment.work !== undefined,
+    media: environment.media !== undefined,
+    editorial: environment.editorial !== undefined,
+    mail: environment.mail !== undefined,
+  };
+}
+
 /** The launch ticket the job was started with, as the job's arguments carry it: absent for a job started without one. */
 export function parseWorkLaunch(args: readonly string[]): { readonly attemptId: string; readonly epoch: string | null } | undefined {
   return args.length === 8 ? { attemptId: args[5]!, epoch: args[7] === "none" ? null : args[7]! } : undefined;
@@ -249,7 +273,19 @@ export interface DeployedWorkInjection {
   readonly mediaDriver?: GcsStorageDriver;
   readonly mediaToken?: () => Promise<string>;
   readonly workToken?: () => Promise<string | null>;
+  /** The token the Cloud Run call that starts an editorial render carries. Absent: the deployed process's Google credential, as `main()` runs it. */
+  readonly editorialToken?: () => Promise<string>;
   readonly workApiOrigin?: string;
+  /** A local stack passes the dispatcher that starts this job in process, so work queued during the run starts the same way. */
+  readonly workDispatcher?: StudioWorkDispatcher;
+  /** A local stack passes its own media runtime, built over the deps the job composed. */
+  readonly media?: (base: StudioServerDeps) => StudioMediaRuntime;
+  /** A local stack passes its own editorial port. */
+  readonly editorial?: StudioEditorialRuntime;
+  /** A local stack passes its own client of the render tool port the environment binds (STUDIO_RENDER_URL), so no worker connection or Google credential is used. */
+  readonly renderTool?: StudioToolPort;
+  /** A local stack passes its captured sender. Absent or null: the key is read from the secret the environment names. */
+  readonly mail?: StudioMail | null;
   /** The wiring binds the hosted executor and the fenced result recorder here. */
   readonly bind?: (runtime: StudioRuntime, deps: StudioServerDeps, environment: DeployedJobEnvironment) => { readonly runtime: StudioRuntime; readonly options: RunProductionWorkOptions };
 }
@@ -275,19 +311,28 @@ export function bindDeployedAgentWork(runtime: StudioRuntime, deps: StudioServer
     },
     reviewSource: studioAgentReviewSource,
   });
+  return { runtime: { ...runtime, agentExecutor: executor }, options: deployedAgentWorkOptions() };
+}
+
+/** The task lookup and the fenced result recorder the deployed work job runs with, whichever executor produces the work's result. */
+export function deployedAgentWorkOptions(): RunProductionWorkOptions {
   return {
-    runtime: { ...runtime, agentExecutor: executor },
-    options: {
-      taskFor: (stageId) => loadStudioAgentTasks()[stageId],
-      complete: async (rt, address, work, output, leases) => {
-        await completeStudioAgentOutput(rt, address, work, output, leases, { reviewSource: studioAgentReviewSource });
-      },
+    taskFor: (stageId) => loadStudioAgentTasks()[stageId],
+    complete: async (rt, address, work, output, leases) => {
+      await completeStudioAgentOutput(rt, address, work, output, leases, { reviewSource: studioAgentReviewSource });
     },
   };
 }
 
+/** The job's task timeout (infra/studio/work-runner.tf): every store write the work makes runs inside one artifact scope that ends with it. */
+const WORK_TASK_TIMEOUT_MS = 900_000;
+
 /** Validates the job configuration before opening the store or reading the vault key. */
-export async function startDeployedWork(env: Readonly<Record<string, string | undefined>>, args: readonly string[], injected: DeployedWorkInjection): Promise<void> {
+export function startDeployedWork(env: Readonly<Record<string, string | undefined>>, args: readonly string[], injected: DeployedWorkInjection): Promise<void> {
+  return withArtifactScope({ untilMs: Date.now() + WORK_TASK_TIMEOUT_MS }, () => runDeployedWork(env, args, injected));
+}
+
+async function runDeployedWork(env: Readonly<Record<string, string | undefined>>, args: readonly string[], injected: DeployedWorkInjection): Promise<void> {
   const address = parseWorkAddress(args);
   const launch = parseWorkLaunch(args);
   const environment = readDeployedJobConfig(env);
@@ -304,7 +349,18 @@ export async function startDeployedWork(env: Readonly<Record<string, string | un
   if (!mayStart) return;
   const vaultMaster = await injected.secrets.access(environment.vaultMasterSecret);
   if (vaultMaster.byteLength !== VAULT_MASTER_BYTES) throw new Error("the STUDIO_VAULT_MASTER_SECRET payload must be 32 bytes");
-  const dispatcher = createCloudRunJobDispatcher({
+  // The decision function names which groups the environment configures; each group's settings are present exactly where it says.
+  const ports = studioWorkJobPorts(environment);
+  let mail: StudioMail | undefined;
+  if (ports.mail) {
+    if (injected.mail === undefined || injected.mail === null) {
+      const apiKey = Buffer.from(await injected.secrets.access(environment.mail!.resendKeySecret)).toString("utf8").trim();
+      if (apiKey === "") throw new Error("the STUDIO_RESEND_KEY_SECRET payload is empty");
+      mail = { from: environment.mail!.from, apiKey };
+    } else mail = injected.mail;
+  }
+  const vendorFetch: VendorFetch = injected.vendorFetch ?? ((input, init) => fetch(input, init));
+  const dispatcher = injected.workDispatcher ?? createCloudRunJobDispatcher({
     job: environment.work.job, fetch: injected.vendorFetch ?? fetch,
     ...(injected.workToken === undefined ? {} : { getAccessToken: injected.workToken }),
     ...(injected.workApiOrigin === undefined ? {} : { apiOrigin: injected.workApiOrigin }),
@@ -313,26 +369,54 @@ export async function startDeployedWork(env: Readonly<Record<string, string | un
     config: environment.config,
     db,
     clock: injected.clock ?? { now: () => Date.now() },
-    vendorFetch: injected.vendorFetch ?? ((input, init) => fetch(input, init)),
+    vendorFetch,
     vaultMaster,
+    ...(mail === undefined ? {} : { mail }),
     pricing: environment.pricing,
     workDispatcher: dispatcher,
     renderUrl: environment.work.renderUrl,
+    ...(injected.renderTool === undefined ? {} : { renderTool: injected.renderTool }),
   };
-  const deps: StudioServerDeps = environment.media === undefined ? baseDeps : {
+  const mediaDeps: StudioServerDeps = !ports.media ? baseDeps : {
     ...baseDeps,
-    media: deployedStudioMediaRuntime(baseDeps, environment.media, {
+    media: injected.media?.(baseDeps) ?? deployedStudioMediaRuntime(baseDeps, environment.media!, {
       project: environment.gcpProject,
       ...(injected.mediaDriver === undefined ? {} : { driver: injected.mediaDriver }),
       ...(injected.mediaToken === undefined ? {} : { token: injected.mediaToken }),
     }),
+  };
+  // The editorial port is what turns a recorded cut, sound edit, color, mix or titles candidate into a started render.
+  const deps: StudioServerDeps = !ports.editorial ? mediaDeps : {
+    ...mediaDeps,
+    editorial: injected.editorial ?? deployedEditorialRuntime({ project: environment.gcpProject, ...environment.editorial! }, { fetch: vendorFetch, ...(injected.editorialToken === undefined ? {} : { token: injected.editorialToken }) }),
   };
   const runtime: StudioRuntime = studioRuntimeOf(deps);
   const bound = injected.bind?.(runtime, deps, environment) ?? bindDeployedAgentWork(runtime, deps);
   await runProductionWork(bound.runtime, address, { ...bound.options, ...(launch === undefined ? {} : { launch }) });
 }
 
+/** The ports the work job needs to do its work: a missing one means work that silently does not happen. */
+const REQUIRED_WORK_PORTS = ["work", "media", "editorial"] as const;
+
+/**
+ * `--check`: validates the environment with the reader the run uses, prints the ports it binds as one JSON line and
+ * answers 1 when a required port is not bound. It opens no store, reads no secret and starts no job.
+ */
+export function checkStudioWorkComposition(env: Readonly<Record<string, string | undefined>>, print: (line: string) => void = console.log): 0 | 1 {
+  let ports: StudioWorkJobPorts = { work: false, media: false, editorial: false, mail: false };
+  let error: string | undefined;
+  try { ports = studioWorkJobPorts(readDeployedJobConfig(env)); }
+  catch (caught) { error = caught instanceof Error ? caught.message : "the environment is invalid"; }
+  const missing = REQUIRED_WORK_PORTS.filter((name) => !ports[name]);
+  print(JSON.stringify({ event: "studio_job_composition", process: "studio-work", ports, ...(error === undefined ? {} : { error }) }));
+  return error === undefined && missing.length === 0 ? 0 : 1;
+}
+
 export async function main(env: Readonly<Record<string, string | undefined>> = process.env, args: readonly string[] = process.argv.slice(2)): Promise<void> {
+  if (args.length === 1 && args[0] === "--check") {
+    process.exitCode = checkStudioWorkComposition(env);
+    return;
+  }
   const secrets = new SecretManagerServiceClient();
   let firestore: Firestore | undefined;
   let live: StudioLiveDatabase | undefined;

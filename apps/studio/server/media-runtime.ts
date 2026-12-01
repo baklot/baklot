@@ -34,6 +34,18 @@ interface LocalMediaJob {
 }
 const LOCAL_MEDIA_JOB_FACTORIES = new WeakMap<StudioMediaRuntime, () => Promise<LocalMediaJob>>();
 
+/** What a job started on the local stack reads the stack's media through: the stack's own in-memory driver and its inspection runner options. */
+export interface LocalStudioMediaStorage {
+  readonly driver: GcsStorageDriver;
+  readonly bucket: string;
+  readonly inspectionRunner: LocalInspectionRunnerOptions;
+}
+const LOCAL_MEDIA_STORAGE = new WeakMap<StudioMediaRuntime, LocalStudioMediaStorage>();
+
+export function localStudioMediaStorage(media: StudioMediaRuntime): LocalStudioMediaStorage | null {
+  return LOCAL_MEDIA_STORAGE.get(media) ?? null;
+}
+
 /** The editorial and media workers share the same uncached, job-private store construction. */
 export function localStudioMediaJob(media: StudioMediaRuntime): Promise<LocalMediaJob | null> {
   const create = LOCAL_MEDIA_JOB_FACTORIES.get(media);
@@ -156,5 +168,6 @@ export function localStudioMediaRuntime(deps: StudioServerDeps, options: { reado
     notify: reviewNotify(deps),
   });
   LOCAL_MEDIA_JOB_FACTORIES.set(media, createJob);
+  LOCAL_MEDIA_STORAGE.set(media, { driver, bucket, inspectionRunner: runnerOptions });
   return media;
 }
