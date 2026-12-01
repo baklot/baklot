@@ -4,6 +4,7 @@ import { signIn, withServer } from "../../../../apps/studio/test/agent-support.t
 import { loopbackRequest, testDeps } from "../../../../apps/studio/test/support.ts";
 import { hostedProductionPath, type Json, type Production } from "../../src/hosted/production-state.ts";
 import { ensureStudioTitle } from "../../src/hosted/studio/commission.ts";
+import { readStudioArtifact } from "../../src/hosted/studio/artifact-store.ts";
 import { assertStudioConsentFence, prepareStudioDecisionConsent, STUDIO_RECORDING_HELD_LINE } from "../../src/hosted/studio/audio/consent-fence.ts";
 import { studioArtifactRevisionPath, studioDigest, studioHeadPath } from "../../src/hosted/studio/contract.ts";
 import { readStudioLayerArtifact, studioLayerArtifactRevisionPath, writeStudioLayerArtifacts } from "../../src/hosted/studio/scope-store.ts";
@@ -140,6 +141,38 @@ describe("an ordinary People acceptance on a merged stage", () => {
    await expect(recordStageCall(w.rt, w.address, { person: w.person, call: "accept", clientViewDigest: view.viewDigest, view }))
     .rejects.toMatchObject({ code: "not_ready", line: STUDIO_RECORDING_HELD_LINE });
    expect(await readStageCalls(w.db, w.address, "people")).toEqual([]);
+  } finally { await w.close(); }
+ });
+
+ test("a changed copy chain cannot replace the chain captured for the decision", async () => {
+  const w: AudioWorld = await audioRecordingFixture();
+  try {
+   const original = await readStudioArtifact(w.db, { ...w.address, artifactId: "cast" });
+   if (!original || original.revision.parentRevision === null) throw new Error("production cast history missing");
+   const previous = await readStudioArtifact(w.db, { ...w.address, artifactId: "cast", revision: original.revision.parentRevision });
+   if (!previous) throw new Error("prior production cast missing");
+   await writeStudioLayerArtifacts(w.db, w.address.accountId, [{
+    lineage: { from: "human_input" }, layer: projectLayer, artifactId: "cast", type: "cast", baseRevision: null, content: otherCast,
+    author: w.person, origin: "human_edit", summary: "Project cast",
+   }], { clock: AUDIO_CLOCK });
+   const shared = await readStudioLayerArtifact(w.db, w.address.accountId, projectLayer, "cast");
+   if (!shared) throw new Error("project cast missing");
+   const source = (revision: number, digest: string) => ({ productionId: w.address.productionId, artifactId: "cast", revision, digest });
+   const copy = source(original.revision.revision, original.revision.digest);
+   const path = studioLayerArtifactRevisionPath(w.address.accountId, projectLayer, "cast", 1);
+   const record = { ...shared.revision, origin: "change_request", proposalId: "share-test", inputs: [{ artifactId: copy.artifactId, revision: copy.revision, digest: copy.digest }], copiedFrom: copy };
+   await w.db.transaction(async (tx) => {
+    tx.set(path, record);
+    tx.delete(studioHeadPath(w.address.accountId, w.address.productionId));
+   });
+   const view = await peopleView(w);
+   const subject = await studioStageDecisionSubject(w.rt, w.address, view);
+   expect(subject.sources?.find((item) => item.layer.kind === "project")?.copies).toEqual([copy]);
+   const fence = await prepareStudioDecisionConsent(w.rt, w.address, subject);
+   const replacement = source(previous.revision.revision, previous.revision.digest);
+   await w.db.transaction(async (tx) => tx.set(path, { ...record, inputs: [{ artifactId: replacement.artifactId, revision: replacement.revision, digest: replacement.digest }], copiedFrom: replacement }));
+   await expect(w.db.transaction((tx) => assertStudioConsentFence(tx, w.address, at, fence)))
+    .rejects.toMatchObject({ name: "StudioConsentHeld", reason: "rights_missing" });
   } finally { await w.close(); }
  });
 

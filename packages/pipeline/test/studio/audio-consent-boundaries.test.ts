@@ -31,8 +31,7 @@ type ConsentFixture = { readonly db: StateDatabase; readonly address: StudioAddr
 async function projectCopy(w: ConsentFixture) {
  const source = await readStudioArtifact(w.db, { ...w.address, artifactId: "cast" });
  if (!source) throw new Error("copy source missing");
- await writeStudioLayerArtifacts(w.db, w.address.accountId, [{
-  lineage: { from: "human_input" },
+ await writeStudioLayerArtifacts(w.db, w.address.accountId, [{ lineage: { from: "human_input" },
   layer: projectLayer, artifactId: "cast", type: "cast", baseRevision: null, content: otherCast,
   author: w.person, origin: "human_edit", summary: "Project cast",
  }], { clock: AUDIO_CLOCK });
@@ -74,8 +73,7 @@ describe("recording consent at worker boundaries", () => {
     });
    });
    const scope = await compiledPlanScope(w);
-   const write = async (baseRevision: number, name: string) => writeStudioLayerArtifacts(w.db, w.address.accountId, [{
-    lineage: { from: "human_input" },
+   const write = async (baseRevision: number, name: string) => writeStudioLayerArtifacts(w.db, w.address.accountId, [{ lineage: { from: "human_input" },
     layer: projectLayer, artifactId: "cast", type: "cast", baseRevision,
     content: { ...otherCast, members: [{ ...otherCast.members[0]!, name }] },
     author: w.person, origin: "human_edit", summary: "Revise project cast",
@@ -333,8 +331,7 @@ describe("recording consent at worker boundaries", () => {
   const original = await audioRecordingFixture();
   const series = await readStudioArtifact(original.db, { ...original.address, artifactId: "series-state" });
   if (!series || !series.content || typeof series.content !== "object" || Array.isArray(series.content)) throw new Error("original series state missing");
-  await writeStudioArtifact(original.db, {
-   lineage: { from: "human_input" },
+  await writeStudioArtifact(original.db, { lineage: { from: "human_input" },
    ...original.address, artifactId: "series-state", type: "series-state", baseRevision: series.revision.revision,
    content: { ...series.content, episodeNumber: 2, inheritance: { kind: "locked", digest: `sha256:${"a".repeat(64)}` } }, author: original.person, origin: "human_edit", summary: "Distinct episode",
   }, { clock: AUDIO_CLOCK });
@@ -370,8 +367,7 @@ describe("recording consent at worker boundaries", () => {
    for (const [baseRevision, name] of [[1, "Temporary"], [2, "Other Guest"]] as const) {
     const base = await readStudioLayerArtifact(target.db, target.address.accountId, projectLayer, "cast", baseRevision);
     if (!base) throw new Error("project cast base missing");
-    await writeStudioLayerArtifacts(target.db, target.address.accountId, [{
-     lineage: { from: "sources", refs: [{ artifactId: "cast", revision: baseRevision, digest: base.revision.digest }] },
+    await writeStudioLayerArtifacts(target.db, target.address.accountId, [{ lineage: { from: "sources", refs: [{ artifactId: "cast", revision: baseRevision, digest: base.revision.digest }] },
      layer: projectLayer, artifactId: "cast", type: "cast", baseRevision,
      content: { ...otherCast, members: [{ ...otherCast.members[0]!, name }] },
      author: target.person, origin: "human_edit", summary: "Revise project cast",
@@ -392,8 +388,7 @@ describe("recording consent at worker boundaries", () => {
   try {
    const series = await readStudioArtifact(original.db, { ...original.address, artifactId: "series-state" });
    if (!series || !series.content || typeof series.content !== "object" || Array.isArray(series.content)) throw new Error("series state missing");
-   await writeStudioArtifact(original.db, {
-    lineage: { from: "human_input" },
+   await writeStudioArtifact(original.db, { lineage: { from: "human_input" },
     ...original.address, artifactId: "series-state", type: "series-state", baseRevision: series.revision.revision,
     content: { ...series.content, episodeNumber: 2, inheritance: { kind: "locked", digest: `sha256:${"a".repeat(64)}` } },
     author: original.person, origin: "human_edit", summary: "Distinct episode",
@@ -404,8 +399,7 @@ describe("recording consent at worker boundaries", () => {
     cleanups.push(middle.close);
     const middleSeries = await readStudioArtifact(middle.db, { ...middle.address, artifactId: "series-state" });
     if (!middleSeries || !middleSeries.content || typeof middleSeries.content !== "object" || Array.isArray(middleSeries.content)) throw new Error("middle series state missing");
-    await writeStudioArtifact(middle.db, {
-     lineage: { from: "human_input" },
+    await writeStudioArtifact(middle.db, { lineage: { from: "human_input" },
      ...middle.address, artifactId: "series-state", type: "series-state", baseRevision: middleSeries.revision.revision,
      content: { ...middleSeries.content, episodeNumber: 3, inheritance: { kind: "locked", digest: `sha256:${"b".repeat(64)}` } },
      author: middle.person, origin: "human_edit", summary: "Distinct episode",
@@ -444,8 +438,7 @@ describe("recording consent at worker boundaries", () => {
    expect(JSON.stringify(held)).not.toContain("Ana Ruiz");
    expect(fences).toHaveLength(1);
    await expect(fences[0]!(picture.db)).rejects.toMatchObject({ code: "view_changed" });
-   await writeStudioLayerArtifacts(original.db, original.address.accountId, [{
-    lineage: { from: "human_input" },
+   await writeStudioLayerArtifacts(original.db, original.address.accountId, [{ lineage: { from: "human_input" },
     layer: projectLayer, artifactId: "cast", type: "cast", baseRevision: shared.revision.revision,
     content: { schemaVersion: 1, members: [{ role: "known_person", id: "clean", name: "Clean Guest", personId: "clean-person", rightsRequired: { likeness: false, voice: true } }] },
     author: original.person, origin: "human_edit", summary: "Cast without recording lineage",
@@ -475,8 +468,7 @@ describe("recording consent at worker boundaries", () => {
   const original = await audioRecordingFixture({ locked: false });
   const series = await readStudioArtifact(original.db, { ...original.address, artifactId: "series-state" });
   if (!series || !series.content || typeof series.content !== "object" || Array.isArray(series.content)) throw new Error("series state missing");
-  await writeStudioArtifact(original.db, {
-   lineage: { from: "human_input" },
+  await writeStudioArtifact(original.db, { lineage: { from: "human_input" },
    ...original.address, artifactId: "series-state", type: "series-state", baseRevision: series.revision.revision,
    content: { ...series.content, episodeNumber: 2, inheritance: { kind: "locked", digest: `sha256:${"a".repeat(64)}` } },
    author: original.person, origin: "human_edit", summary: "Distinct episode",
@@ -491,8 +483,7 @@ describe("recording consent at worker boundaries", () => {
     ...current.revision, origin: "transform", author: { kind: "system", component: "test" }, inputDigest: copy.digest,
     inputs: [{ artifactId: copy.artifactId, revision: copy.revision, digest: copy.digest }], copiedFrom: copy,
    }));
-   await writeStudioArtifact(target.db, {
-    lineage: { from: "human_input" },
+   await writeStudioArtifact(target.db, { lineage: { from: "human_input" },
     ...target.address, artifactId: "cast", type: "cast", baseRevision: current.revision.revision, content: current.content,
     author: target.person, origin: "human_edit", summary: "Newer cast",
    }, { clock: AUDIO_CLOCK });
@@ -564,8 +555,7 @@ describe("recording consent at worker boundaries", () => {
   const w = await audioRecordingFixture({ locked: false });
   try {
    await seedAudioDocuments(w.db, w.address);
-   await writeStudioLayerArtifacts(w.db, w.address.accountId, [{
-    lineage: { from: "human_input" },
+   await writeStudioLayerArtifacts(w.db, w.address.accountId, [{ lineage: { from: "human_input" },
     layer: { kind: "project", projectId: "own" }, artifactId: "cast", type: "cast", baseRevision: null,
     content: { schemaVersion: 1, members: [{ role: "known_person", id: "other", name: "Other Guest", personId: "other-person", rightsRequired: { likeness: false, voice: true } }] },
     author: w.person, origin: "human_edit", summary: "A project cast member.",
