@@ -1,11 +1,12 @@
 import { describe, expect, test } from "bun:test";
-import { describeStudioResource, latestStudioDeploy, readyStudioRevision, studioAccountFacts, studioClassFacts, studioProductionFacts, studioResourceContainer, studioSchedulerReady } from "./live-facts.ts";
+import { describeStudioResource, latestStudioDeploy, readyStudioRevision, studioAccountFacts, studioCheckFacts, studioClassFacts, studioProductionFacts, studioResourceContainer, studioSchedulerReady } from "./live-facts.ts";
 import { MemoryStateDatabase } from "../../packages/pipeline/src/hosted/memory-state.ts";
 import { identityPath, accountPath } from "../../apps/studio/server/identity.ts";
 import { hostedCredentialDocumentId } from "../../packages/pipeline/src/hosted/credential-identity.ts";
 import { providerProbePath } from "../../packages/pipeline/src/hosted/studio/probe-record.ts";
 import { hostedProductionPath } from "../../packages/pipeline/src/hosted/production-state.ts";
 import { productionBudgetPath } from "../../packages/pipeline/src/hosted/budget-state.ts";
+import { STUDIO_GATE_RELEASE } from "../../packages/pipeline/src/hosted/studio/release-data.ts";
 
 const service = {
   status: {
@@ -16,6 +17,17 @@ const service = {
 };
 
 describe("preflight resource facts", () => {
+  test("checks package standing separately for each production medium", async () => {
+    const db = new MemoryStateDatabase();
+    for (const medium of ["picture", "audio"] as const) {
+      const facts = await studioCheckFacts(db, medium);
+      expect(facts.find((fact) => fact.package)).toMatchObject({ productionMedium: medium, controlMedium: "document", standing: { decides: true } });
+      const missing = { ...STUDIO_GATE_RELEASE, instruments: { ...STUDIO_GATE_RELEASE.instruments, "package-inspection": { implementationDigest: null, controls: {} } } };
+      const changed = await studioCheckFacts(db, medium, missing);
+      expect(changed.find((fact) => fact.package)?.standing).toEqual({ holds: "unarmed" });
+    }
+  });
+
   test("reads an existing production's budget and fence without changing it", async () => {
     const db = new MemoryStateDatabase(), address = { accountId: "acct_test", productionId: "production" };
     await expect(studioProductionFacts(db, address, 1000)).rejects.toThrow("production not found");

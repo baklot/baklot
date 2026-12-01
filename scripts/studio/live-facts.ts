@@ -13,6 +13,10 @@ import type { OperationCap } from "../../packages/core/src/operation-class-setti
 import type { StudioClassReadiness } from "../../packages/pipeline/src/hosted/studio/class-readiness.ts";
 import type { Budget } from "../../packages/pipeline/src/hosted/budget-state.ts";
 import type { StudioWorkFence } from "../../packages/pipeline/src/hosted/studio/resume-hold.ts";
+import type { StudioGateRelease } from "../../packages/core/src/studio/gate-release.ts";
+import type { ControlMedium } from "../../packages/core/src/studio/common.ts";
+import type { StudioCheckStanding } from "../../packages/pipeline/src/hosted/studio/control-standing.ts";
+import type { StudioEvidenceNode } from "../../packages/pipeline/src/hosted/studio/dependency-graph.ts";
 
 /**
  * Every read of live studio state that a CI step or the preflight prints a verdict on. A fact has one reader here: the deploy step and
@@ -212,6 +216,37 @@ export async function studioProductionFacts(db: StateDatabase, address: { readon
   const staleEditorial = records.filter((record) => record !== null && record.state === "queued" && now - Date.parse(record.updatedAt) > renders.RESTART_AFTER_MS).map((record) => record!.renderId);
   const refusedDelivery = [masters, handoff].filter((work) => work !== null && work.state === "queued" && work.launchAccepted === false).map((work) => work!.workId);
   return { budget, fence, staleEditorial, refusedDelivery, failedAgentLaunch: agent.launch?.state === "failed" };
+}
+
+/** Evaluate each required policy instrument against the shipped controls and stored confirmations. */
+export async function studioCheckFacts(db: StateDatabase, medium: "picture" | "audio", release: StudioGateRelease = STUDIO_GATE_RELEASE): Promise<readonly {
+  readonly productionMedium: "picture" | "audio";
+  readonly instrument: string;
+  readonly controlMedium: ControlMedium;
+  readonly package: boolean;
+  readonly standing: StudioCheckStanding;
+}[]> {
+  const [{ studioProducePolicyGates }, { STUDIO_DEPENDENCY_GRAPH }, { loadStudioCheckCalls, studioCheckStanding }] = await Promise.all([
+    import("../../packages/pipeline/src/hosted/studio/production-policy.ts"),
+    import("../../packages/pipeline/src/hosted/studio/dependency-graph.ts"),
+    import("../../packages/pipeline/src/hosted/studio/control-standing.ts"),
+  ]);
+  const gates = studioProducePolicyGates({ medium, release, confirmed: {} });
+  const confirmed = await loadStudioCheckCalls(db, release);
+  const allowed: readonly ControlMedium[] = medium === "picture" ? ["cel_animation", "photoreal", "image", "audio"] : ["audio"];
+  const facts: { productionMedium: "picture" | "audio"; instrument: string; controlMedium: ControlMedium; package: boolean; standing: StudioCheckStanding }[] = [];
+  for (const node of STUDIO_DEPENDENCY_GRAPH.evidence as readonly StudioEvidenceNode[]) {
+    const isPackage = node.instrument === "package-inspection" && node.gate === "package" && node.unitKind === "deliver";
+    const applicable = gates.some((gate) => gate.station === node.station && gate.unitKind === node.unitKind && gate.gate === node.gate);
+    if (node.decides !== "required" || (!isPackage && !applicable) || (node.requiredForMedium !== undefined && !node.requiredForMedium.includes(medium))) continue;
+    for (const controlMedium of node.media) {
+      if (isPackage ? controlMedium !== "document" : !allowed.includes(controlMedium)) continue;
+      facts.push({ productionMedium: medium, instrument: node.instrument, controlMedium, package: isPackage,
+        standing: studioCheckStanding({ node, medium: controlMedium, release, confirmed, judgeModel: null }) });
+    }
+  }
+  if (!facts.some((fact) => fact.package)) throw new Error("the package check is absent from the dependency graph");
+  return facts;
 }
 
 /** The release key the live sweep records its refresh cursor under: the digest of the release this checkout generates. */
