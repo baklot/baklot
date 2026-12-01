@@ -1,7 +1,8 @@
 import { spawn } from "node:child_process";
 import { createHash } from "node:crypto";
 import { createReadStream, existsSync } from "node:fs";
-import { lstat, open, readFile, readdir, realpath } from "node:fs/promises";
+import { constants } from "node:fs";
+import { copyFile, link, lstat, open, readFile, readdir, realpath } from "node:fs/promises";
 import { basename, isAbsolute, join, relative, sep } from "node:path";
 import { isSafeStudioToolFileName } from "../../core/src/studio/render-job.ts";
 import { validateStudioToolCommandReferences, type StudioToolCommand } from "../../core/src/studio/tool-command.ts";
@@ -115,6 +116,36 @@ export function outputLimit(toolId: string, commandId: string): number {
   if (toolId === "ffprobe" && (commandId === "review-keyframes" || commandId === "assembly-timing-packets")) return 32 * 1024 * 1024;
   if (toolId === "ffmpeg" && PER_FRAME_OUTPUT[commandId] === true) return 256 * 1024 * 1024;
   return MAX_OUTPUT;
+}
+
+/** The ways `stageJobInput` puts a file in place. A test replaces one to reach a branch this host cannot. */
+export interface StageJobInputOps {
+  readonly cloneOrCopy: (source: string, destination: string) => Promise<void>;
+  readonly link: (source: string, destination: string) => Promise<void>;
+  readonly copy: (source: string, destination: string) => Promise<void>;
+}
+const STAGE_OPS: StageJobInputOps = {
+  cloneOrCopy: (source, destination) => copyFile(source, destination, constants.COPYFILE_FICLONE | constants.COPYFILE_EXCL),
+  link: (source, destination) => link(source, destination),
+  copy: (source, destination) => copyFile(source, destination, constants.COPYFILE_EXCL),
+};
+function exists(error: unknown): boolean {
+  return typeof error === "object" && error !== null && "code" in error && error.code === "EEXIST";
+}
+
+/**
+ * Stages `source` in a job directory as `destination`, which must not exist (an existing one is an error in every branch).
+ * macOS never links: a hard-linked file can resolve to the other link's path there (measured on macOS 27.0 / APFS, one
+ * `realpath` in about 900 came back as the source's path after the source was opened by its other name), which `verifiedFile`
+ * then refuses as outside the job directory. So macOS clones where the volume can (APFS) and copies where it cannot. Every other
+ * platform keeps the hard link, which has no aliasing there and costs nothing; a link that fails for any reason but "exists",
+ * such as across devices, falls back to an exclusive copy.
+ */
+export async function stageJobInput(source: string, destination: string, platform: string = process.platform, ops: StageJobInputOps = STAGE_OPS): Promise<void> {
+  if (platform === "darwin") return ops.cloneOrCopy(source, destination);
+  try { return await ops.link(source, destination); }
+  catch (error) { if (exists(error)) throw error; }
+  await ops.copy(source, destination);
 }
 
 async function verifiedFile(input: { readonly path: string; readonly digest: string }, directory: string): Promise<string> {
