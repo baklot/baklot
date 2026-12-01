@@ -14,16 +14,37 @@ import { studioJoinLine, studioJoinsOf, studioPassageLine, studioPlanJoinLabel, 
 import { checkJoinCandidate, joinAgentContext } from "../joins/join-sheet.ts";
 import { UNKNOWN_MAKER } from "../production-stage-support.ts";
 import { studioPlayerMade, type StudioReviewRuntime } from "../review-media.ts";
-import { studioNothingMade, type StudioBlock } from "../stage-view.ts";
+import { readStudioProductionFrame, studioNothingMade, type StudioBlock } from "../stage-view.ts";
+import type { StudioPerson, StudioRuntime } from "../contract.ts";
+import { STUDIO_GATE_RELEASE } from "../release-data.ts";
+import type { StudioReads } from "../views.ts";
 import { stage as animaticStage } from "./animatic.ts";
 import { genericStage, type StudioStageContext, type StudioStageModule } from "./generic.ts";
 
 /** The most joins a review source may declare (the source schema's own bound). Past it the source declares none and the player finds each cut itself. */
 const MAX_DECLARED_JOINS = 200;
 const TEXT = 500;
-const noJoinsLine = (hasTimeline: boolean): string => hasTimeline
-  ? "First cut was made with straight cuts. When Cut review opens, pin a note and send it back to request a dissolve."
-  : "No joins yet. First cut uses straight cuts unless you make Transitions first.";
+/** Where a cut with no joins stands. `null` before a first cut is made; only `open` names Cut review, the one route a join can be requested by. */
+type JoinlessCut = "open" | "locked" | "other";
+function noJoinsLine(cut: JoinlessCut | null): string {
+ if (cut === null) return "No joins yet. First cut uses straight cuts unless you make Transitions first.";
+ if (cut === "open") return "First cut was made with straight cuts. Pin a note on Cut review and send it back to request a dissolve.";
+ if (cut === "locked") return "First cut was made with straight cuts, and the picture is locked.";
+ return "First cut was made with straight cuts.";
+}
+/**
+ * Where a cut with no joins stands, read from the production frame. A note on Cut review requests a join only while First cut is
+ * accepted and Cut review waits for the owner. A passed Cut review is the locked picture, and it has no route back.
+ */
+async function joinlessCut(rt: StudioRuntime, address: StudioAddress, reads: StudioReads, hasTimeline: boolean): Promise<JoinlessCut | null> {
+ if (!hasTimeline) return null;
+ const owner: StudioPerson = { kind: "person", accountId: address.accountId };
+ const stages = (await readStudioProductionFrame(rt, address, owner, { reads, hasPasskey: false, timeZone: "UTC" })).phases.flatMap((phase) => phase.stages);
+ const cut = stages.find((stage) => stage.id === "cut");
+ const review = stages.find((stage) => stage.id === "cut-review");
+ if (review?.stamp === "passed") return "locked";
+ return cut?.word === "Accepted" && review?.stamp === "waiting_human" ? "open" : "other";
+}
 const clip = (value: string): string => [...value].slice(0, TEXT).join("");
 
 /**
@@ -129,13 +150,17 @@ export const stage: StudioStageModule = {
   checkCandidate: checkJoinCandidate,
   waitingLine(ctx) {
     if (studioTransitionsRole(ctx.binding) !== "no_joins") return null;
-    return noJoinsLine(ctx.binding.artifacts.has("timeline"));
+    // With a timeline, canMake names the cut's state, which needs the production frame this hook cannot await.
+    return ctx.binding.artifacts.has("timeline") ? null : noJoinsLine(null);
   },
   async canMake(rt, address) {
     const state = await loadStudioBindingState(rt.db, address, rt.release ?? null);
     const role = studioTransitionsRole(state);
     if (role === "not_applicable") return { ok: false, line: "Not needed. This film has one shot, so there is nothing to join.", links: [] };
-    if (role === "no_joins" && state.artifacts.has("timeline")) return { ok: false, line: noJoinsLine(true), links: [] };
+    if (role === "no_joins" && state.artifacts.has("timeline")) {
+      const cut = await joinlessCut(rt, address, { release: rt.release ?? STUDIO_GATE_RELEASE, agentGrants: [] }, true);
+      return { ok: false, line: noJoinsLine(cut), links: [] };
+    }
     const repair = studioJoinRepairs(state)[0];
     if (repair !== undefined) return { ok: false, line: `${repair.words} (join_needs_repair:${repair.joinId})`, links: [] };
     return { ok: true };
@@ -154,7 +179,10 @@ export const stage: StudioStageModule = {
     return { ready: false, line: "The takes reel is not ready to play. Wait for the accepted takes before reviewing the join." };
   },
   async made(ctx) {
-    if (studioTransitionsRole(ctx.binding) === "no_joins") return { kind: "nothing", text: noJoinsLine(ctx.binding.artifacts.has("timeline")) };
+    if (studioTransitionsRole(ctx.binding) === "no_joins") {
+      const hasTimeline = ctx.binding.artifacts.has("timeline");
+      return { kind: "nothing", text: noJoinsLine(await joinlessCut(ctx.rt, ctx.address, ctx.reads, hasTimeline)) };
+    }
     if (ctx.madeBy === null || !ctx.binding.plan.ok) return studioNothingMade();
     const plan = ctx.binding.plan.plan;
     const { joins, replaced } = studioJoinsOf(plan, ctx.binding.artifacts);

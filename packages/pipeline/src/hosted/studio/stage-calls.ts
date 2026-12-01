@@ -489,6 +489,7 @@ export async function studioStageBindingForView(db: StateDatabase, address: Stud
  const refs = (state: typeof current) => [...state.artifacts.values()].map(({ artifactId, revision, digest }) => ({ artifactId, revision, digest }))
   .sort((a, b) => a.artifactId.localeCompare(b.artifactId));
  if (source.production !== studioDigest(view.production) || source.controller !== studioDigest(view.head)
+  || source.reviewSequence !== (view.review.head?.sequence ?? null)
   || studioDigest(refs(current)) !== studioDigest(refs(view.state))) return null;
  const loaded: StudioStageBindingSource = {
   source, snapshots: [...view.state.artifacts.values()], productionView: () => Promise.resolve(view),
