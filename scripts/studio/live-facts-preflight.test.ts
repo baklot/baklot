@@ -40,6 +40,8 @@ describe("preflight resource facts", () => {
     expect(await studioProductionFacts(db, address, 1000)).toEqual({
       budget, fence: { state: "active", epoch: null }, staleEditorial: [], refusedDelivery: [], failedAgentLaunch: false,
     });
+    await db.transaction(async (tx) => { tx.set(productionBudgetPath(address.accountId, address.productionId), { ...budget, spentMicros: -1 }); });
+    await expect(studioProductionFacts(db, address, 1000)).rejects.toThrow("invalid production budget");
   });
 
   test("reports an intentionally held class separately from an unset cap", async () => {

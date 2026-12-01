@@ -224,6 +224,9 @@ export async function studioProductionFacts(db: StateDatabase, address: { readon
     readLatestStudioDeliveryWork(db, address, "package"),
     readAgentWorkIndex(db, address),
   ]);
+  if (budget !== null && (!isRecord(budget) || !["limitMicros", "reservedMicros", "spentMicros"].every((key) =>
+    typeof budget[key as keyof Budget] === "number" && Number.isSafeInteger(budget[key as keyof Budget]) && (budget[key as keyof Budget] as number) >= 0)
+    || typeof budget.breached !== "boolean")) throw new Error("invalid production budget");
   let open: readonly string[] = [];
   if (rawIndex !== null) {
     const checked = validateStudioEditorialRenderIndex(rawIndex);
