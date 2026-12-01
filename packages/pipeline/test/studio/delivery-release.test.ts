@@ -408,7 +408,7 @@ describe("release authority against a ready production", () => {
   await expect(prepare(rt)).rejects.toMatchObject({ code: "not_ready", message: "This version is already released." });
  }, 240_000);
 
- test("an invited approver releases through the member front door", async () => {
+ test("an invited approver is refused Release at the member front door, and nothing is written", async () => {
   const { db, rt } = fresh();
   const accountId = "acct_release_approver";
   const email = "release-approver@baklot.test";
@@ -417,14 +417,26 @@ describe("release authority against a ready production", () => {
   const access = await studioAccessOf(db, { accountId, email }, ADDRESS.productionId);
   const approver = person(accountId);
   const grants = async () => [];
+  // The approver still sees the stage; the decision is the owner's alone.
   const shown = await readScopedStudioStageView(rt, access, "release", options(), grants);
-  const prepared = await studioPrepareStageDecision(rt, ADDRESS, { person: approver, access, ownerAgentGrants: grants, stageId: "release", call: "accept", viewDigest: shown.viewDigest }, options());
-  const result = await studioRecordStageDecision(rt, ADDRESS, { person: approver, access, stageId: "release", challengeId: prepared.challengeId, response: passkeyResponse(prepared) }, { verifier: testPasskeyVerifier });
+  const reviewBefore = (await loadStudioReviewState(db, ADDRESS)).versions.length;
+  await expect(studioPrepareStageDecision(rt, ADDRESS, { person: approver, access, ownerAgentGrants: grants, stageId: "release", call: "accept", viewDigest: shown.viewDigest }, options())).rejects.toMatchObject({ code: "not_eligible" });
+  expect((await decisions(db)).map((item) => item.actor)).toEqual([]);
+  expect(await db.get(studioSharedFreezePath(ADDRESS))).toBeNull();
+  expect(await readStudioRelease(db, ADDRESS)).toBeNull();
+  expect((await loadStudioReviewState(db, ADDRESS)).versions).toHaveLength(reviewBefore);
+ }, 240_000);
+
+ test("the owner releases through the same front door", async () => {
+  const { db, rt } = fresh();
+  const shown = await view(rt);
+  const prepared = await studioPrepareStageDecision(rt, ADDRESS, { person: owner, stageId: "release", call: "accept", viewDigest: shown.viewDigest }, options());
+  const result = await studioRecordStageDecision(rt, ADDRESS, { person: owner, stageId: "release", challengeId: prepared.challengeId, response: passkeyResponse(prepared) }, { verifier: testPasskeyVerifier });
   expect(result.decisionIds).toHaveLength(1);
-  expect((await decisions(db)).map((item) => item.actor)).toEqual([approver]);
+  expect((await decisions(db)).map((item) => item.actor)).toEqual([owner]);
   expect(await db.get(studioSharedFreezePath(ADDRESS))).toMatchObject({ decisionId: result.decisionIds[0] });
   const destination = await studioStageView(rt, ADDRESS, owner, "destinations", options());
-  expect(destination.delivery?.release.line).toContain(`Released by ${email}, `);
+  expect(destination.delivery?.release.line).toContain("Released by ");
  }, 240_000);
 
  test("master format change immediately voids release and shared freeze", async () => {
