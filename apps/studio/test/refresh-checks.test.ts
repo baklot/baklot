@@ -17,14 +17,16 @@ import { assemblyEditJudge } from "../../../packages/pipeline/src/hosted/studio/
 import type { StudioMeasurePort, StudioMeasureRequest } from "../../../packages/pipeline/src/hosted/studio/instruments/media/port.ts";
 import { owedStudioFreeChecks } from "../../../packages/pipeline/src/hosted/studio/loop.ts";
 import { StudioWorkStopped } from "../../../packages/pipeline/src/hosted/studio/resume-hold.ts";
-import { StudioRefreshDeferred, StudioRefreshIncomplete, studioReleaseRefreshPath, sweepStudioWork } from "../../../packages/pipeline/src/hosted/studio/work-index.ts";
+import { StudioRefreshDeferred, studioReleaseRefreshPath, sweepStudioWork } from "../../../packages/pipeline/src/hosted/studio/work-index.ts";
 import { buildStudioDeployGeneration, buildStudioReleaseIncarnation, parseStudioReleaseIncarnation, STUDIO_DEPLOY_GENERATION_PATH, STUDIO_RELEASE_INCARNATION_PATH, studioReleaseIncarnationId } from "../../../packages/pipeline/src/hosted/studio/hold-writer-cutover.ts";
-import { hostedProductionPath } from "../../../packages/pipeline/src/hosted/production-state.ts";
+import { hostedProductionPath, ProductionRepository } from "../../../packages/pipeline/src/hosted/production-state.ts";
+import { hostedActionId } from "../../../packages/pipeline/src/hosted/controller.ts";
+import { STUDIO_GENERATE_ACTION_KIND } from "../../../packages/pipeline/src/hosted/studio/kind.ts";
 import { STUDIO_PRODUCTION_INDEX_FORMAT, studioIndexPath } from "../../../packages/pipeline/src/hosted/studio/production-index.ts";
 import type { StudioServerDeps } from "../server/deps.ts";
 import { studioDeployedWorkOptions, studioWorkRuntime } from "../server/runtime.ts";
-import { ADDRESS, claimAction, clock, FLOW_TAKE_FRAMES, generate, lockIntent, OPTIONS, passAllShots, passAssembly, passAudio, passCutLock, runtimeOf, seedWorld, takeRefs, writeCut, type Spend } from "../../../packages/pipeline/test/studio/fixtures/produce-flow.ts";
-import { seedF3 } from "../../../packages/pipeline/test/studio/fixtures/produce-production.ts";
+import { ADDRESS, claimAction, clock, FLOW_TAKE_FRAMES, generate, judgeStillGate, lockIntent, OPTIONS, passAllShots, passAssembly, passAudio, passCutLock, requireGenerated, reviewStills, runtimeOf, seedWorld, takeRefs, writeCut, type Spend } from "../../../packages/pipeline/test/studio/fixtures/produce-flow.ts";
+import { F3_SHOT_IDS, seedF3 } from "../../../packages/pipeline/test/studio/fixtures/produce-production.ts";
 import { fixedAgentReadiness } from "../../../packages/pipeline/test/studio/fixtures/readiness-port.ts";
 import { studioRefreshChecksOf } from "../server/refresh-checks.ts";
 
@@ -66,7 +68,9 @@ async function stale() {
 const owedOf = async (db: MemoryStateDatabase, studio: StudioRuntime) => owedStudioFreeChecks(db, ADDRESS, {
   isProven: studio.isProven, clock, leaseMs: 60_000, maxClockSkewMs: 1_000, release: studio.release, measure,
 });
-const options = { untilMs: clock() + 60_000, expectedEpoch: null } as const;
+/** The attempts a production has before the refresh runs: none. A check that does not pass is deleted and the receipt goes nowhere (the sweep supplies the real one). */
+const NO_ATTEMPTS = { actionIds: [] as string[], record: async () => undefined };
+const options = { untilMs: clock() + 60_000, expectedEpoch: null, attempts: NO_ATTEMPTS } as const;
 
 describe("the release refresh executor", () => {
   test("re-runs the stale free checks and resolves once none is owed, starting nothing metered", async () => {
@@ -84,7 +88,7 @@ describe("the release refresh executor", () => {
     const { db, studio, refresh } = await stale();
     const before = await owedOf(db, studio);
     expect(before.length).toBeGreaterThan(0);
-    await expect(refresh(db, ADDRESS, { untilMs: clock(), expectedEpoch: null })).rejects.toBeInstanceOf(StudioRefreshDeferred);
+    await expect(refresh(db, ADDRESS, { untilMs: clock(), expectedEpoch: null, attempts: NO_ATTEMPTS })).rejects.toBeInstanceOf(StudioRefreshDeferred);
     expect(await owedOf(db, studio)).toEqual(before);
   }, 120_000);
 
@@ -100,7 +104,7 @@ describe("the release refresh executor", () => {
   test("refuses work under a superseded epoch before any check runs", async () => {
     const { db, studio, refresh } = await stale();
     const before = await owedOf(db, studio);
-    await expect(refresh(db, ADDRESS, { untilMs: clock() + 60_000, expectedEpoch: randomUUID() })).rejects.toBeInstanceOf(StudioWorkStopped);
+    await expect(refresh(db, ADDRESS, { untilMs: clock() + 60_000, expectedEpoch: randomUUID(), attempts: NO_ATTEMPTS })).rejects.toBeInstanceOf(StudioWorkStopped);
     expect(await owedOf(db, studio)).toEqual(before);
   }, 120_000);
 });
@@ -140,7 +144,7 @@ describe("the finished render's evidence reaches the assembly check when the ref
     };
     // The media port is present, so the finished-render reader goes as far as the render index; no render exists to read.
     const studio: StudioRuntime = { ...studioOf(db as MemoryStateDatabase, moved), editJudge: assemblyEditJudge, media: {} as NonNullable<StudioRuntime["media"]> };
-    await studioRefreshChecksOf(studio)(watching, ADDRESS, { untilMs: clock() + 60_000, expectedEpoch: null }).catch(() => undefined);
+    await studioRefreshChecksOf(studio)(watching, ADDRESS, { untilMs: clock() + 60_000, expectedEpoch: null, attempts: NO_ATTEMPTS }).catch(() => undefined);
     expect(actionsOf("assembly")).toBeGreaterThan(assemblyBefore);
     expect(reads).toBeGreaterThan(0);
   }, 180_000);
@@ -162,7 +166,7 @@ describe("the finished render's evidence reaches the assembly check when the ref
     const reviewBefore = JSON.stringify(before.review);
     const live = before.evaluation?.units.find((unit) => unit.unit.id === "cut")?.instrumentBindings["cut_lock"]?.free;
     expect((before.run?.evidence ?? []).some((item) => item.unitId === "cut" && item.gate === "cut_lock" && item.authority === "instrument" && studioDigest(item.binding) === studioDigest(live))).toBe(false);
-    await studioRefreshChecksOf(studio)(db, ADDRESS, { untilMs: clock() + 60_000, expectedEpoch: null }).catch((error: unknown) => { if (!(error instanceof StudioRefreshIncomplete)) throw error; });
+    await studioRefreshChecksOf(studio)(db, ADDRESS, { untilMs: clock() + 60_000, expectedEpoch: null, attempts: NO_ATTEMPTS });
     const after = await readStudioProductionView(db, ADDRESS, moved);
     const evidence = (after.run?.evidence ?? []).filter((item) => item.unitId === "cut" && item.gate === "cut_lock" && item.authority === "instrument" && studioDigest(item.binding) === studioDigest(live));
     expect(evidence).toHaveLength(1);
@@ -298,5 +302,199 @@ describe("a deploy that returns to earlier pins", () => {
     expect(returned).toBe("902-1");
     expect(await db.get(markerOf(keyA))).toMatchObject({ state: "done", incarnation: returned });
     expect(await db.get(studioReleaseRefreshPath(keyA))).toMatchObject({ complete: true, incarnation: returned });
+  }, 300_000);
+});
+
+// ---- The refresh records passes only and runs each check once per incarnation (through the mounted sweep route) ------------------------------------------------
+
+type MeasureAnswer = Awaited<ReturnType<StudioMeasurePort["measure"]>>;
+const measuredOf = (request: StudioMeasureRequest) => ({ command: ["fixture"], input: request.subject.files.map((file) => file.label), sha256: request.subject.files[0]!.digest, values: {}, ran: "2026-11-24T00:00:00.000Z", tool: "fixture", toolVersion: "1", read: null });
+/** A worker-shaped answer: one row per requested check, all with this result and these reasons. */
+const rows = (request: StudioMeasureRequest, result: "pass" | "fail" | "held", reasons: string[] = []): MeasureAnswer => ({ checks: request.checks.map((check) => ({ check, result, reasons, measured: measuredOf(request) })) });
+const REV = "0123456789abcdef0123456789abcdef01234567";
+
+/** F3 with its intent locked and SH02's still made, mounted behind the app's own sweep. `answer` decides each request; undefined passes it. */
+async function mountedWorld(answer: (request: StudioMeasureRequest) => Promise<MeasureAnswer | undefined> | MeasureAnswer | undefined = () => undefined, options: { readonly takes?: boolean; readonly unarmed?: readonly string[] } = {}) {
+  const db = new MemoryStateDatabase();
+  const seeded = await seedF3(db, { clock, generatedTakeFrames: FLOW_TAKE_FRAMES, generatedMeasures: MEASURES, ...(options.unarmed === undefined ? {} : { unarmed: options.unarmed }) });
+  await lockIntent(db, seeded.release);
+  const release = seeded.release, key = studioDigest(release);
+  if (options.takes === true) {
+    const world = runtimeOf(release, (run) => withSpendGrant(grantTestSpend(), run));
+    for (const shotId of F3_SHOT_IDS) { await requireGenerated(db, world, shotId, "shot-still"); await judgeStillGate(db, world, release, shotId); }
+    await reviewStills(db, release, F3_SHOT_IDS, Object.fromEntries(F3_SHOT_IDS.map((shotId) => [shotId, "approve" as const])));
+    await requireGenerated(db, world, "SH02", "take");
+  } else {
+    await generate(db, runtimeOf(release, async (run) => run()), "SH02", "shot-still");
+  }
+  await db.transaction(async (tx) => tx.set(studioIndexPath(ADDRESS.accountId), { format: STUDIO_PRODUCTION_INDEX_FORMAT, productions: [{ productionId: ADDRESS.productionId, createdAt: new Date(clock()).toISOString() }] }));
+  await db.transaction(async (tx) => {
+    tx.set(STUDIO_DEPLOY_GENERATION_PATH, buildStudioDeployGeneration({ deployRunId: "900", attempt: "1", at: "2026-11-30T10:00:00.000Z" }));
+    tx.set(STUDIO_RELEASE_INCARNATION_PATH, buildStudioReleaseIncarnation({ releaseKey: key, deployRunId: "900", attempt: "1", at: "2026-11-30T10:00:00.000Z" }));
+  });
+  const calls: string[] = [];
+  const state = { now: clock() };
+  const port: StudioMeasurePort = {
+    async measure(request) {
+      if (request.judge !== null) throw new Error("the release refresh asked for a judged, metered read");
+      calls.push(`${request.subject.medium}|${request.operation}|${request.checks.join(",")}`);
+      return (await answer(request)) ?? rows(request, "pass");
+    },
+  };
+  /** One scheduled sweep of the app; `wrap` gives it a view of the store that can fail. */
+  const sweep = (wrap: (inner: StateDatabase) => StateDatabase = (inner) => inner) => {
+    const store = wrap(db);
+    const studio = {
+      ...studioOf(db, release), db: store, clock: () => state.now, measure: port,
+      identity: { database: "projects/p/databases/studio", sourceRevision: REV, rolloutId: `c${REV.slice(0, 12)}-900-1` },
+    } as StudioRuntime;
+    const deps = { config: { publicOrigin: "http://localhost:8080" }, db: store, clock: { now: () => state.now }, studioAccountsPage: async (after: string | null) => (after === null ? [ADDRESS.accountId] : []) } as unknown as StudioServerDeps;
+    return sweepStudioWork(studioWorkRuntime(deps, studio, { ...studioDeployedWorkOptions(deps, studio), log: () => undefined }), { budgetMs: 45_000 });
+  };
+  const prod = hostedProductionPath(ADDRESS.accountId, ADDRESS.productionId);
+  const view = () => readStudioProductionView(db, ADDRESS, release);
+  const evidenceOf = async (unitId: string, gate: string) => ((await view()).run?.evidence ?? []).filter((item) => item.unitId === unitId && item.gate === gate && item.authority === "instrument" && item.cost === "free");
+  const liveBinding = async (unitId: string, gate: string): Promise<string> => studioDigest((await view()).evaluation?.units.find((item) => item.unit.id === unitId)?.instrumentBindings[gate]?.free);
+  const actionIdOf = async (unitId: string, gate: string): Promise<string> => hostedActionId(ADDRESS.productionId, `gate/${unitId}/${gate}/instrument`, await liveBinding(unitId, gate));
+  return {
+    db, release, key, calls, state, sweep, evidenceOf, actionIdOf, liveBinding, prod,
+    marker: () => db.get<{ state: string; incarnation: string }>(`${prod}/releaseRefresh/${key.slice(7)}`),
+    attempts: () => db.get<{ actionIds: string[]; incarnation: string }>(`${prod}/releaseRefreshAttempts/${key.slice(7)}`),
+    cursor: () => db.get<{ complete: boolean; owed: number; waiting: number; pending: number; refreshed: number }>(studioReleaseRefreshPath(key)),
+    imageCalls: () => calls.filter((call) => call.startsWith("image|")).length,
+  };
+}
+
+describe("the refresh records passes and runs each check once", () => {
+  // The answers hit SH02's still check, the one a test can make deciding. R4-51 uses its take check, whose shot_inspection is the unarmed one.
+  const TAKE = { unit: "shot/SH02", gate: "still" } as const;
+  /** The still instrument is left to decide on its committed controls (D3(c)), so a held or failing row from the worker decides. */
+  const DECIDING = { unarmed: ["still-decode-dimensions"] } as const;
+  const variants: readonly [string, (request: StudioMeasureRequest) => MeasureAnswer | undefined][] = [
+    ["a held row measurement_failed", (request) => (request.subject.medium === "image" ? rows(request, "held", ["measurement_failed"]) : undefined)],
+    ["a deciding fail row does_not_decode with no held row beside it", (request) => (request.subject.medium === "image" ? rows(request, "fail", ["does_not_decode"]) : undefined)],
+    ["a measure-unavailable answer", (request) => (request.subject.medium === "image" ? { unavailable: "instrument_unavailable: the inspection worker did not answer" } : undefined)],
+  ];
+  for (const [label, answer] of variants) {
+    test(`[R4-50] ${label}: no evidence, no action document, the id in the attempts document, the marker owed, the cursor owed 1, and a second sweep makes no port call`, async () => {
+      const w = await mountedWorld(answer, DECIDING);
+      const actionId = await w.actionIdOf(TAKE.unit, TAKE.gate);
+      const result = await w.sweep();
+      expect(result.refresh).toMatchObject({ state: "complete", refreshed: 0, failed: 0 });
+      expect(await w.evidenceOf(TAKE.unit, TAKE.gate)).toEqual([]);
+      expect(await w.db.get(hostedActionPath(ADDRESS.accountId, actionId))).toBeNull();
+      expect((await w.attempts())?.actionIds).toContain(actionId);
+      expect(await w.marker()).toMatchObject({ state: "owed", incarnation: "900-1" });
+      expect(await w.cursor()).toMatchObject({ complete: true, owed: 1 });
+      const before = w.calls.length;
+      await w.sweep();
+      expect(w.calls.length).toBe(before);
+    }, 300_000);
+  }
+
+  test("[R4-51] a deciding pass beside an unarmed shot_inspection that answers measure-unavailable is recorded as a pass", async () => {
+    const w = await mountedWorld((request) => (request.operation === "shot_inspection" ? { unavailable: "instrument_unavailable: the inspection worker did not answer" } : undefined), { takes: true });
+    await w.sweep();
+    expect(w.calls.some((call) => call.includes("|shot_inspection|"))).toBe(true);
+    const technical = await w.evidenceOf("shot/SH02", "technical");
+    expect(technical).toHaveLength(1);
+    expect(technical[0]).toMatchObject({ result: "pass" });
+  }, 300_000);
+
+  test("[R4-52] a check that fails fast runs once per call, and a second check of the same production still runs and passes in that call", async () => {
+    const w = await mountedWorld((request) => (request.subject.medium === "image" ? rows(request, "fail", ["does_not_decode"]) : undefined), DECIDING);
+    await w.sweep();
+    expect(w.imageCalls()).toBe(1);
+    expect(await w.evidenceOf(TAKE.unit, TAKE.gate)).toEqual([]);
+    const audio = await w.evidenceOf("audio", "technical");
+    expect(audio).toHaveLength(1);
+    expect(audio[0]).toMatchObject({ result: "pass" });
+  }, 300_000);
+
+  /** A world whose first request (SH02's still measurement) waits inside the worker until released, then answers with a failing row. */
+  const blockedWorld = async () => {
+    let entered!: () => void;
+    const inside = new Promise<void>((resolve) => { entered = resolve; });
+    let release!: () => void;
+    const held = new Promise<void>((resolve) => { release = resolve; });
+    let blocked = false;
+    const w = await mountedWorld(async (request) => {
+      if (request.subject.medium !== "image" || blocked) return undefined;
+      blocked = true;
+      entered();
+      await held;
+      return rows(request, "fail", ["does_not_decode"]);
+    }, DECIDING);
+    return { w, inside, release };
+  };
+
+  test("[R4-53] a sweep that fails after its delete loses its cursor write, and a later sweep makes no port call and records owed", async () => {
+    const { w, inside, release } = await blockedWorld();
+    const actionId = await w.actionIdOf(TAKE.unit, TAKE.gate);
+    // Sweep 1 claims the check and holds it inside the worker. Its writes to the cursor fail from here on: the process dies after its delete commits.
+    let dying = false;
+    const cursorPath = studioReleaseRefreshPath(w.key);
+    const dies = (inner: StateDatabase): StateDatabase => ({
+      get: (path) => inner.get(path), listActions: (key, id) => inner.listActions(key, id),
+      transaction: (body) => inner.transaction((tx) => body(new Proxy(tx, {
+        get: (target, property) => {
+          if (dying && (property === "set" || property === "create")) return (path: string, value: unknown) => { if (path === cursorPath) throw new Error("the process died"); return (target as unknown as Record<string, (p: string, v: unknown) => void>)[property as string]!(path, value); };
+          const member: unknown = Reflect.get(target, property);
+          return typeof member === "function" ? member.bind(target) : member;
+        },
+      }))),
+    });
+    const first = w.sweep(dies).then(() => null, (error: unknown) => error);
+    await inside;
+    dying = true;
+    // Sweep 2 visits while the live claim is held: pending, no marker.
+    expect((await w.sweep()).refresh).toMatchObject({ state: "partial", refreshed: 0 });
+    expect(await w.marker()).toBeNull();
+    expect(await w.cursor()).toMatchObject({ complete: false });
+    release();
+    expect(String(await first)).toContain("the process died");
+    expect((await w.attempts())?.actionIds).toContain(actionId);
+    expect(await w.marker()).toBeNull();
+    const before = w.calls.length;
+    await w.sweep();
+    expect(w.calls.length).toBe(before);
+    expect(await w.marker()).toMatchObject({ state: "owed" });
+    expect(await w.cursor()).toMatchObject({ owed: 1 });
+  }, 300_000);
+
+  test("[R4-54] a refresh whose lease lapsed and was taken over cannot delete the action or write a receipt, and the takeover's lease is intact", async () => {
+    const { w, inside, release } = await blockedWorld();
+    const actionId = await w.actionIdOf(TAKE.unit, TAKE.gate);
+    const first = w.sweep().then(() => null, (error: unknown) => error);
+    await inside;
+    const running = await w.db.get<Action>(hostedActionPath(ADDRESS.accountId, actionId));
+    expect(running).toMatchObject({ status: "running" });
+    // The lease lapses by the clock and another runner takes the action over under the very same claim id (the repository gives the takeover the next lease epoch).
+    w.state.now = clock() + 10 * 60_000;
+    const production = await w.db.get<{ revision: number }>(w.prod);
+    const takeover = await new ProductionRepository(w.db, ADDRESS.accountId, { maxClockSkewMs: 1_000, clock: () => w.state.now }).claim(ADDRESS.productionId, actionId, production!.revision, "studio-loop", running!.claimId!, 60_000, null);
+    expect(takeover).not.toBeNull();
+    expect(takeover!.epoch).toBe(running!.epoch + 1);
+    release();
+    await first;
+    const after = await w.db.get<Action>(hostedActionPath(ADDRESS.accountId, actionId));
+    expect(after).toMatchObject({ status: "running", epoch: takeover!.epoch, claimId: running!.claimId });
+    expect(await w.attempts()).toBeNull();
+  }, 300_000);
+
+  test("[R4-57] a production whose only blocker is a suspended paid dispatch is marked waiting: no measurement request, the scan completes", async () => {
+    const w = await mountedWorld();
+    // A paid dispatch that may already have reached its provider: running, its lease long lapsed. Nothing may be enqueued beside it and nothing live holds it.
+    await w.db.transaction(async (tx) => tx.create(hostedActionPath(ADDRESS.accountId, "paid-dispatch"), {
+      id: "paid-dispatch", productionId: ADDRESS.productionId, kind: STUDIO_GENERATE_ACTION_KIND, paid: true, payload: null, fingerprint: "paid-dispatch",
+      status: "running", epoch: 1, owner: "worker", claimId: "claim", expiresAtMs: clock() - 10_000_000, createdAtMs: clock(), updatedAtMs: clock(), result: null,
+    } as unknown as Action));
+    const result = await w.sweep();
+    expect(w.calls).toEqual([]);
+    expect(result.refresh).toMatchObject({ state: "complete", refreshed: 0, failed: 0, waiting: 1 });
+    expect(await w.marker()).toMatchObject({ state: "waiting" });
+    expect(await w.cursor()).toMatchObject({ complete: true, waiting: 1 });
+    await w.sweep();
+    expect(w.calls).toEqual([]);
   }, 300_000);
 });

@@ -546,7 +546,7 @@ describe("studio work composition", () => {
   const runtimeDb = new MemoryStateDatabase();
   const studio: StudioRuntime = { db: runtimeDb, clock: () => now, leaseMs: 30_000, maxClockSkewMs: 1_000, isProven: () => false, agentReadiness: fixedAgentReadiness(), interpreter: null };
   let calls = 0;
-  const work = studioWorkRuntime(w.deps, studio, { refreshChecks: async () => { calls++; }, log: () => { } });
+  const work = studioWorkRuntime(w.deps, studio, { refreshChecks: async () => { calls++; return { leftOwed: 0 }; }, log: () => { } });
   expect(work.db).toBe(runtimeDb);
   expect((await refreshStudioReleases(work, { untilMs: now + 1000 })).state).toBe("unavailable");
   expect(calls).toBe(0);

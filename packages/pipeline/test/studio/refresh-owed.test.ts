@@ -13,7 +13,7 @@ import { STUDIO_DEPENDENCY_GRAPH, type StudioEvidenceNode } from "../../src/host
 import type { Json } from "../../src/hosted/production-state.ts";
 import { STUDIO_GATE_ACTION_KIND } from "../../src/hosted/studio/kind.ts";
 import type { StudioMeasurePort, StudioMeasureRequest } from "../../src/hosted/studio/instruments/media/port.ts";
-import { owedStudioFreeChecks, refreshStudioChecks, type StudioAdvanceRuntime } from "../../src/hosted/studio/loop.ts";
+import { owedStudioFreeChecks, refreshStudioChecks, STUDIO_REFRESH_MAX_PASSES, type StudioAdvanceRuntime } from "../../src/hosted/studio/loop.ts";
 import { ADDRESS, claimAction, clock, FLOW_TAKE_FRAMES, generate, judgeStillGate, lockIntent, OPTIONS, OWNER, ownMedia, requireGenerated, reviewStills, runtimeOf, type Spend } from "./fixtures/produce-flow.ts";
 import { resumedHold } from "./fixtures/hold.ts";
 import { F3_SHOT_IDS, seedF3 } from "./fixtures/produce-production.ts";
@@ -420,12 +420,13 @@ test("[R3-4] a valid queued take is run, not withdrawn: the binding it was enque
  const advance = await refreshStudioChecks(traced.db, ADDRESS, runtime);
  expect(advance.waiting).toEqual([]);
  // The same action id finished with evidence: it was claimed and run where it stood. A withdrawal that deleted it and enqueued the id again would end in the same document, so the deletes are what the test reads.
- expect(traced.deleted).toEqual([]);
+ // The refresh deletes the checks of this production that did not pass (they stay owed); the queued take passed, so it is the one document that is not deleted.
+ expect(traced.deleted).not.toContain(hostedActionPath(ADDRESS.accountId, queued.action.id));
  expect(await actionOf(db, queued.action.id)).toMatchObject({ id: queued.action.id, status: "succeeded" });
  expect(await finishedUnits(db, advance)).toContain("shot/SH02/technical");
  const evidence = (await readStudioProductionView(db, ADDRESS, release)).run?.evidence.filter((item) => item.evidenceId === queued.action.id) ?? [];
  expect(evidence).toHaveLength(1);
- expect(await owedStudioFreeChecks(db, ADDRESS, runtime)).toEqual([]);
+ expect((await owedStudioFreeChecks(db, ADDRESS, runtime)).map(idOf)).not.toContain("shot/SH02/technical");
 }, 240_000);
 
 // ---- Round 3: overlapping and superseded processes ---------------------------------------------------------------------------------------
@@ -653,3 +654,39 @@ test("[R3-12] a check whose send is cut off is deferred, records nothing and rel
  await refreshStudioChecks(db, ADDRESS, { ...runtime, measure: measure });
  expect(await owedStudioFreeChecks(db, ADDRESS, runtime)).toEqual([]);
 }, 180_000);
+
+test("[R4-58] a dependency chain longer than the pass limit is deferred, and the next visit finishes it", async () => {
+ const spy = recordingMeasure();
+ const { db, runtime, release } = await stale(spy.port);
+ const claimed = new Set<string>();
+ let writes = 0;
+ // Every claim of SH02's still is followed by a new attempt of that still: the binding it was enqueued on moves under it, so a pass runs nothing to completion and the next pass owes the check again. The chain is one longer than the passes allowed.
+ const watching = watched(db, async () => {
+  const running = (await gateActionsOf(db)).find((action) => action.status === "running");
+  if (running === undefined || !JSON.stringify(running.payload).includes('"gate":"still"') || claimed.has(running.id) || writes > STUDIO_REFRESH_MAX_PASSES) return;
+  claimed.add(running.id);
+  writes++;
+  const id = `shot-still/SH02/${writes + 1}`;
+  const state = await loadStudioBindingState(db, ADDRESS, release);
+  const inputs = studioArtifactInputDigest(state, id);
+  if (!inputs.ok) throw new Error(`the new still has no input digest: ${inputs.reasons.join("; ")}`);
+  const digest = studioDigest({ test: `attempt ${writes + 1} of the SH02 still` });
+  await ownMedia(db, digest, "image/png");
+  await writeStudioArtifact(db, {
+   ...ADDRESS, artifactId: id, type: "shot-still", baseRevision: null, content: null, digest, summary: `Attempt ${writes + 1}`, inputDigest: inputs.digest,
+   author: { kind: "system", component: "studio.render" }, origin: "generation", operationId: `operation-${studioDigest({ test: id }).slice(7)}`,
+   generator: { provider: "fal", model: "flux", parametersDigest: studioDigest({ p: writes }), promptDigest: studioDigest({ q: writes }), catalogRevision: loadProviderCatalog().revision },
+  }, { clock });
+ });
+ const first = await refreshStudioChecks(watching, ADDRESS, runtime);
+ expect(writes).toBe(STUDIO_REFRESH_MAX_PASSES);
+ expect(first.deferred).toBe(true);
+ expect(spy.calls).toEqual([]);
+ // The chain's last link is still owed: nothing was abandoned, and the owed predicate names it.
+ expect((await owedStudioFreeChecks(db, ADDRESS, runtime)).map(idOf)).toContain("shot/SH02/still");
+ // The next visit meets no more writes, runs the check on the live binding once, and is not deferred.
+ const second = await refreshStudioChecks(db, ADDRESS, runtime);
+ expect(second.deferred).toBeUndefined();
+ expect(await owedStudioFreeChecks(db, ADDRESS, runtime)).toEqual([]);
+ expect(spy.calls.filter((call) => call.includes("decodes"))).toHaveLength(1);
+}, 300_000);
