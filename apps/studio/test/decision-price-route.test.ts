@@ -67,7 +67,7 @@ describe("owner decision price route", () => {
       const stalePrice = await post({ ...body, startsDigest: "sha256:stale" }, owner);
       expect([stalePrice.status, JSON.parse(stalePrice.body)]).toEqual([409, { error: "price_changed" }]);
       const noPrice = await post({ ...body, call: "choose", choice: "not-offered" }, owner);
-      expect([noPrice.status, JSON.parse(noPrice.body)]).toEqual([403, { error: "not_eligible" }]);
+      expect([noPrice.status, JSON.parse(noPrice.body)]).toEqual([409, { error: "not_a_decision" }]);
       expect(await readStudioDecisionPrice(world.db, ADDRESS, "sources", "accept")).toBeNull();
       const confirmed = await post(body, owner);
       expect(confirmed.status).toBe(200);
