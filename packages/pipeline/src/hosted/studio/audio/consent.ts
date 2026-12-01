@@ -330,6 +330,7 @@ export async function studioAudioConsentHold(reader: Pick<StateTransaction, "get
   }
   const remaining = (record.inputs ?? []).filter((input) => copy === undefined || input.artifactId !== copy.artifactId || input.revision !== copy.revision || input.digest !== copy.digest);
   if (layer.kind === "project") {
+   if ((record.type === "recording" || record.type === "transcript") && copy !== undefined && !copy.artifactId.startsWith(`${record.type}/`)) return MISSING;
    const bases = projectBaseRefs(record);
    if (bases === null || ((record.type === "recording" || record.type === "transcript") && copy === undefined)) return MISSING;
    for (const base of bases) pending.push({ ref: base, productionId, source: { layer, ...base }, ancestors: nextAncestors, depth });

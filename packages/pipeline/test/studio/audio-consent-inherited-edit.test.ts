@@ -144,6 +144,26 @@ describe("an inherited cast edit with no recording content", () => {
   } finally { await w.close(); }
  });
 
+ test("a project recording copied from the real take follows that take's consent", async () => {
+  const w: AudioWorld = await audioRecordingFixture();
+  try {
+   const { recording } = await inheritedRecordingPlan(w);
+   const sourcePath = studioArtifactRevisionPath(w.address.accountId, w.address.productionId, recording.artifactId, recording.revision);
+   const original = await w.db.get<StudioRevision>(sourcePath);
+   if (!original) throw new Error("recording revision missing");
+   const copy = { productionId: w.address.productionId, ...recording };
+   const path = studioLayerArtifactRevisionPath(w.address.accountId, projectLayer, recording.artifactId, recording.revision);
+   await w.db.transaction(async (tx) => tx.set(path, {
+    ...original, author: w.person, origin: "change_request", proposalId: "share-test", inputs: [recording], copiedFrom: copy,
+   }));
+   const scope = { refs: [], digests: [], sources: [{ layer: projectLayer, ...recording, copies: [copy], complete: true }] };
+   expect(await consentOf(w, scope)).toEqual({ covered: true });
+   expect(await studioProviderInputHasRecording(w.db, w.address, scope)).toBe(true);
+   await w.withdraw("ana-ruiz");
+   expect(await consentOf(w, scope)).toEqual({ covered: false, reason: "rights_withdrawn", withdrawnAt: new Date(AUDIO_NOW - 1000).toISOString() });
+  } finally { await w.close(); }
+ });
+
  test("a base whose declared digest differs from its actual predecessor is refused", async () => {
   const w: AudioWorld = await audioRecordingFixture({ locked: false });
   try {
