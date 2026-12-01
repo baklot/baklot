@@ -2,8 +2,8 @@ import { randomBytes, randomInt, timingSafeEqual } from "node:crypto";
 import { studioInvitationAdmitsFrom } from "../../../packages/pipeline/src/hosted/studio/invitations.ts";
 import type { StudioMail, StudioServerDeps } from "./deps.ts";
 import { createResendSender, ResendRefusal } from "./mail.ts";
-import { accountPath, digestOf, isProofMarked, mintAccountId, normalizeEmail, proofIdentityReserved, readIdentity, type StudioAccountRecord, writeIdentity } from "./identity.ts";
-import { openSession, sessionExpiryFor } from "./session.ts";
+import { accountPath, digestOf, mintAccountId, normalizeEmail, proofAddress, proofIdentityReserved, readIdentity, type StudioAccountRecord, writeIdentity } from "./identity.ts";
+import { openSession, personAdmitted, sessionExpiryFor } from "./session.ts";
 import { registrationKeyOf } from "./oauth.ts";
 import { signInMail } from "./sign-in-mail.ts";
 
@@ -52,6 +52,7 @@ interface Limits {
   readonly sendsByClient: Map<string, Window>;
   readonly sendsByAddress: Map<string, Window>;
   readonly verifyByClient: Map<string, Window>;
+  readonly passkeyVerifyByClient: Map<string, Window>;
   readonly passkeyOptionsByClient: Map<string, Window>;
   readonly lastSendAt: Map<string, number>;
 }
@@ -67,7 +68,7 @@ const limitsByDeps = new WeakMap<StudioServerDeps, Limits>();
 function limitsFor(deps: StudioServerDeps): Limits {
   const existing = limitsByDeps.get(deps);
   if (existing !== undefined) return existing;
-  const created: Limits = { sendsByClient: new Map(), sendsByAddress: new Map(), verifyByClient: new Map(), passkeyOptionsByClient: new Map(), lastSendAt: new Map() };
+  const created: Limits = { sendsByClient: new Map(), sendsByAddress: new Map(), verifyByClient: new Map(), passkeyVerifyByClient: new Map(), passkeyOptionsByClient: new Map(), lastSendAt: new Map() };
   limitsByDeps.set(deps, created);
   return created;
 }
@@ -93,7 +94,7 @@ function evict<V>(entries: Map<string, V>, expired: (value: V) => boolean): void
 /** How many keys each limiter map holds. A test reads it to see that expired windows are dropped. */
 export function limiterSizes(deps: StudioServerDeps): Readonly<Record<keyof Limits, number>> {
   const limits = limitsFor(deps);
-  return { sendsByClient: limits.sendsByClient.size, sendsByAddress: limits.sendsByAddress.size, verifyByClient: limits.verifyByClient.size, passkeyOptionsByClient: limits.passkeyOptionsByClient.size, lastSendAt: limits.lastSendAt.size };
+  return { sendsByClient: limits.sendsByClient.size, sendsByAddress: limits.sendsByAddress.size, verifyByClient: limits.verifyByClient.size, passkeyVerifyByClient: limits.passkeyVerifyByClient.size, passkeyOptionsByClient: limits.passkeyOptionsByClient.size, lastSendAt: limits.lastSendAt.size };
 }
 
 /** Null when the key may act now; otherwise the seconds until its window resets. */
@@ -109,9 +110,14 @@ function takeWindow(windows: Map<string, Window>, key: string, max: number, wind
   return null;
 }
 
-/** An attempt to redeem a sign-in (a code or a passkey): null when it may go on, otherwise the seconds to wait. One window serves both. */
+/** An attempt to redeem an emailed code: null when it may go on, otherwise the seconds to wait. */
 export function takeVerifyAttempt(deps: StudioServerDeps, client: string, now: number): number | null {
   return takeWindow(limitsFor(deps).verifyByClient, clientKey(client), MAX_VERIFY_PER_CLIENT, CLIENT_WINDOW_MS, now);
+}
+
+/** An attempt to sign in with a passkey: its own budget, the same numbers, so failures of one method never lock out the other (P-01-LIMIT). */
+export function takePasskeyVerifyAttempt(deps: StudioServerDeps, client: string, now: number): number | null {
+  return takeWindow(limitsFor(deps).passkeyVerifyByClient, clientKey(client), MAX_VERIFY_PER_CLIENT, CLIENT_WINDOW_MS, now);
 }
 
 /** A request for passkey sign-in options: null when it may go on, otherwise the seconds to wait. The same budget a code request has. */
@@ -146,16 +152,11 @@ function sameHash(stored: string, candidate: string): boolean {
   return left.length === right.length && timingSafeEqual(left, right);
 }
 
-/** True for the configured proof account's address. While the switch is on it never receives a code and no code redeems for it. */
-export function proofAddress(deps: StudioServerDeps, email: string): boolean {
-  return deps.proof !== undefined && normalizeEmail(deps.proof.accountEmail) === email;
-}
-
 /** Mail is off without its configuration, and the proof account never receives a code. */
 function deliveryFor(deps: StudioServerDeps, email: string): StudioMail | null {
   const mail = deps.mail;
   if (mail === undefined) return null;
-  if (proofAddress(deps, email)) return null;
+  if (proofAddress(deps.proof, email)) return null;
   return mail;
 }
 
@@ -266,7 +267,7 @@ export async function verifySignInCode(deps: StudioServerDeps, rawEmail: string,
     const record = await tx.get<StudioEmailCodeRecord>(codePath(email));
     const existing = await readIdentity(tx, email);
     const account = existing === null ? null : await tx.get<StudioAccountRecord>(accountPath(existing));
-    const reserved = isProofMarked(account) || proofAddress(deps, email);
+
     const usable = record !== null && record.consumedAt === undefined && record.attempts < MAX_ATTEMPTS && now < record.expiresAt;
     if (record === null || !usable) {
       // One record write, as a wrong code makes, so a missing record and a listed one take the same store path (SR1-SERVER-006).
@@ -279,14 +280,10 @@ export async function verifySignInCode(deps: StudioServerDeps, rawEmail: string,
       tx.set<StudioEmailCodeRecord>(codePath(email), { ...record, attempts: record.attempts + 1 });
       return { kind: "refused" };
     }
-    // SR1-PROOF-HUMAN-LOGIN: the proof identity is reserved whether or not the switch is on. A right code for a marked account,
-    // or for the configured proof address, opens no session, however early it was issued.
-    if (reserved) {
-      tx.set<StudioEmailCodeRecord>(codePath(email), { ...record, attempts: record.attempts + 1 });
-      return { kind: "refused" };
-    }
-    // An invited code is bound to the minted identity and the current grant in this transaction.
-    if (!deps.config.accounts.includes(email) && (existing === null || !(await studioInvitationAdmitsFrom(tx, email, existing)))) {
+    // SR1-PROOF-HUMAN-LOGIN and admission: the one predicate a session and a passkey sign-in apply (session.ts personAdmitted): the
+    // proof identity and address are reserved, the identity round trip holds, and the address is on the owner list or has a live
+    // invitation for this account. A right code that fails it opens no session, however early it was issued.
+    if (!(await personAdmitted(deps, tx, { email, accountId: existing, account }))) {
       tx.set<StudioEmailCodeRecord>(codePath(email), { ...record, attempts: record.attempts + 1 });
       return { kind: "refused" };
     }

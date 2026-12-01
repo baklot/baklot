@@ -1,8 +1,8 @@
 import { afterEach, describe, expect, test } from "bun:test";
 import { createHmac } from "node:crypto";
-import { accountPath, digestOf, OPERATOR_PROOF_KIND, writeIdentity, type StudioAccountRecord } from "../server/identity.ts";
+import { accountPath, digestOf, identityPath, OPERATOR_PROOF_KIND, writeIdentity, type StudioAccountRecord, type StudioIdentityRecord } from "../server/identity.ts";
 import { csrfTokenFor, FRESH_WINDOW_MS, loadRenewedSession, loadSession, openSession, PERSON_HARD_TTL_MS, PERSON_IDLE_TTL_MS, sessionPath, type StudioSessionRecord } from "../server/session.ts";
-import { fieldsOf, HTTPS_ORIGIN, jsonOf, LISTED, OTHER_LISTED, PROOF, latestCode, requestCode, sessionSetCookie, startHarness, tokenOf, verifyCode, type SignInHarness } from "./sign-in-harness.ts";
+import { fieldsOf, HTTPS_ORIGIN, jsonOf, LISTED, OTHER_LISTED, PROOF, latestCode, ReadHookDb, requestCode, sessionSetCookie, startHarness, tokenOf, verifyCode, type SignInHarness } from "./sign-in-harness.ts";
 import type { LoopbackResponse } from "./support.ts";
 import { relyingPartyOf, beginPasskeyEnrollment } from "../server/passkeys.ts";
 import { MemoryStateDatabase } from "../../../packages/pipeline/src/hosted/memory-state.ts";
@@ -65,7 +65,10 @@ describe("studio session", () => {
     const path = accountPath(before.accountId);
     const account = await h.deps.db.get<StudioAccountRecord>(path);
     if (account === null) throw new Error("the account is missing");
-    await h.deps.db.transaction(async (tx) => { tx.set(path, { ...account, email: OTHER_LISTED }); });
+    await h.deps.db.transaction(async (tx) => {
+      tx.set(path, { ...account, email: OTHER_LISTED });
+      tx.set<StudioIdentityRecord>(identityPath(OTHER_LISTED), { format: "studio-identity-v1", accountId: before.accountId, email: OTHER_LISTED, createdAt: h.clock.now() });
+    });
     expect((await loadSession(h.deps, token, h.clock.now()))?.email).toBe(OTHER_LISTED);
     const current = await h.request({ method: "GET", path: "/auth/session", headers: { cookie } });
     expect(fieldsOf(jsonOf(current))["email"]).toBe(OTHER_LISTED);
@@ -194,8 +197,11 @@ async function recordOf(h: SignInHarness, token: string): Promise<StudioSessionR
   return record;
 }
 
+const SAME_ORIGIN = { "sec-fetch-site": "same-origin" } as const;
+
+/** The studio's own boot call: a browser marks it same-origin, which is what lets it renew the session. */
 function boot(h: SignInHarness, token: string) {
-  return h.request({ method: "GET", path: "/auth/session", headers: { cookie: `${PLAIN}=${token}` } });
+  return h.request({ method: "GET", path: "/auth/session", headers: { cookie: `${PLAIN}=${token}`, ...SAME_ORIGIN } });
 }
 
 describe("a session is remembered", () => {
@@ -269,7 +275,7 @@ describe("a session is remembered", () => {
     expect(before.expiresAt - before.createdAt).toBe(12 * HOUR);
     const written = writesTo(h, token);
     h.clock.advance(6 * HOUR);
-    const loaded = await loadRenewedSession(h.deps, token);
+    const loaded = await loadRenewedSession(h.deps, token, { renew: true });
     expect(loaded?.session.operatorIssued).toBe(true);
     expect(loaded?.renewal).toBeNull();
     expect(await recordOf(h, token)).toEqual(before);
@@ -284,7 +290,7 @@ describe("a session is remembered", () => {
     const revoked = await recordOf(h, token);
     const written = writesTo(h, token);
     h.clock.advance(2 * DAY);
-    expect(await loadRenewedSession(h.deps, token)).toBeNull();
+    expect(await loadRenewedSession(h.deps, token, { renew: true })).toBeNull();
     const reply = await boot(h, token);
     expect(reply.status).toBe(401);
     expect(sessionSetCookie(reply)).toBeUndefined();
@@ -350,7 +356,7 @@ describe("a renewal is one live decision", () => {
     const opened = await recordOf(h, token);
     expect(maxAgeOf(signedIn)).toBe((opened.expiresAt - h.clock.now()) / 1000);
     h.clock.advance(2 * DAY + 5);
-    const renewed = await h.request({ method: "GET", path: "/auth/session", headers: { cookie: `${SECURE}=${token}` } });
+    const renewed = await h.request({ method: "GET", path: "/auth/session", headers: { cookie: `${SECURE}=${token}`, ...SAME_ORIGIN } });
     const cookie = sessionSetCookie(renewed) ?? "";
     const stored = await recordOf(h, token);
     expect(cookie.startsWith(`${SECURE}=${token}`)).toBe(true);
@@ -377,7 +383,7 @@ describe("a renewal is one live decision", () => {
     const token = await signIn(h);
     const opened = await recordOf(h, token);
     h.clock.advance(3 * DAY);
-    const renewed = await h.request({ method: "GET", path: "/auth/session", headers: { cookie: `${SECURE}=${token}` } });
+    const renewed = await h.request({ method: "GET", path: "/auth/session", headers: { cookie: `${SECURE}=${token}`, ...SAME_ORIGIN } });
     expect(sessionSetCookie(renewed)).toBeDefined();
     expect(fieldsOf(jsonOf(renewed))["fresh"]).toBe(false);
     const stored = await recordOf(h, token);
@@ -395,7 +401,7 @@ describe("a renewal is one live decision", () => {
     // The first attempt would renew (and is rolled back); before the second, the clock passes the session's end.
     db.retryAfterRollback = () => h.clock.advance(opened.expiresAt - h.clock.now() + 1);
     // The first attempt, rolled back, had set a new expiry; the stored record must still be the one the sign-in wrote.
-    const reply = await h.request({ method: "GET", path: "/auth/session", headers: { cookie: `${SECURE}=${token}` } });
+    const reply = await h.request({ method: "GET", path: "/auth/session", headers: { cookie: `${SECURE}=${token}`, ...SAME_ORIGIN } });
     expect(reply.status).toBe(401);
     expect(jsonOf(reply)).toEqual({ error: "unauthenticated" });
     expect(sessionSetCookie(reply)).toBeUndefined();
@@ -410,7 +416,7 @@ describe("a renewal is one live decision", () => {
     db.before = async () => {
       await db.inner.transaction(async (tx) => { tx.set(sessionPath(token), { format: "studio-session-v1", revokedAt: h.clock.now() }); });
     };
-    const reply = await h.request({ method: "GET", path: "/auth/session", headers: { cookie: `${SECURE}=${token}` } });
+    const reply = await h.request({ method: "GET", path: "/auth/session", headers: { cookie: `${SECURE}=${token}`, ...SAME_ORIGIN } });
     expect(reply.status).toBe(401);
     expect(sessionSetCookie(reply)).toBeUndefined();
     expect(fieldsOf(await h.deps.db.get(sessionPath(token)))).toEqual({ format: "studio-session-v1", revokedAt: h.clock.now() });
@@ -422,7 +428,7 @@ describe("a renewal is one live decision", () => {
     const opened = await recordOf(h, token);
     for (let step = 0; step < 4; step++) {
       h.clock.advance(25 * DAY);
-      await h.request({ method: "GET", path: "/auth/session", headers: { cookie: `${SECURE}=${token}` } });
+      await h.request({ method: "GET", path: "/auth/session", headers: { cookie: `${SECURE}=${token}`, ...SAME_ORIGIN } });
     }
     const stored = await recordOf(h, token);
     expect(h.clock.now() - opened.createdAt).toBe(100 * DAY);
@@ -442,5 +448,183 @@ describe("a renewal is one live decision", () => {
     const reply = await h.request({ method: "GET", path: "/auth/session", headers: { cookie: `${SECURE}=${token}` } });
     expect(reply.status).toBe(401);
     expect(sessionSetCookie(reply)).toBeUndefined();
+  });
+});
+
+async function mapAddress(h: SignInHarness, email: string, accountId: string): Promise<void> {
+  await h.deps.db.transaction(async (tx) => {
+    tx.set<StudioIdentityRecord>(identityPath(email), { format: "studio-identity-v1", accountId, email, createdAt: h.clock.now() });
+  });
+}
+
+/** The stored session document as written: a live record carries accountId and expiresAt, a signed-out one only revokedAt. */
+async function rawOf(h: SignInHarness, token: string): Promise<Readonly<Record<string, unknown>>> {
+  return fieldsOf(await h.deps.db.get(sessionPath(token)));
+}
+
+describe("a session is honoured only while its address is admitted, and losing admission is permanent", () => {
+  const OTHER_ACCOUNT = "acct_REMAPPEDAAAAAAAAAAAAAAAAA";
+
+  test("a cookie stops working, and is not renewed, when its address is remapped to another account; restoring the address does not bring it back", async () => {
+    const h = await harness();
+    const token = await signIn(h);
+    const opened = await recordOf(h, token);
+    h.clock.advance(2 * DAY);
+    await mapAddress(h, LISTED, OTHER_ACCOUNT);
+    const refused = await boot(h, token);
+    expect(refused.status).toBe(401);
+    expect(sessionSetCookie(refused)).toBeUndefined();
+    // Nothing was extended: the record is now a tombstone and carries no expiry at all.
+    const stored = await rawOf(h, token);
+    expect(stored["expiresAt"]).toBeUndefined();
+    expect(stored["revokedAt"]).toBe(h.clock.now());
+    await mapAddress(h, LISTED, opened.accountId);
+    expect(await loadSession(h.deps, token, h.clock.now())).toBeNull();
+    expect((await boot(h, token)).status).toBe(401);
+  });
+
+  test("the plain session read revokes a session whose address was remapped, so restoring the address does not revive it", async () => {
+    const h = await harness();
+    const token = await signIn(h);
+    const opened = await recordOf(h, token);
+    await mapAddress(h, LISTED, OTHER_ACCOUNT);
+    expect(await loadSession(h.deps, token, h.clock.now())).toBeNull();
+    expect((await rawOf(h, token))["revokedAt"]).toBe(h.clock.now());
+    await mapAddress(h, LISTED, opened.accountId);
+    expect(await loadSession(h.deps, token, h.clock.now())).toBeNull();
+  });
+
+  test("a session whose address becomes the configured proof address is not honoured while its account is still unmarked", async () => {
+    const h = await startHarness({ accounts: [LISTED, PROOF], proofAccount: PROOF });
+    open.push(h);
+    const accountId = "acct_UNMARKEDPERSONAAAAAAAAAAA";
+    await h.deps.db.transaction(async (tx) => { writeIdentity(tx, PROOF, accountId, h.clock.now()); });
+    const token = await h.deps.db.transaction(async (tx) => openSession(tx, { accountId, email: PROOF, origin: "email_code", now: h.clock.now(), fresh: true }));
+    expect(await loadSession(h.deps, token, h.clock.now())).toBeNull();
+    h.clock.advance(2 * DAY);
+    const reply = await boot(h, token);
+    expect(reply.status).toBe(401);
+    expect(sessionSetCookie(reply)).toBeUndefined();
+  });
+
+  test("a store error during the admission read tombstones nothing", async () => {
+    const db = new ReadHookDb();
+    const h = await startHarness({ accounts: [LISTED], db });
+    open.push(h);
+    const token = await signIn(h);
+    const opened = await recordOf(h, token);
+    h.clock.advance(2 * DAY);
+    db.afterRead = (path) => { if (path === identityPath(LISTED)) throw new Error("store unavailable"); };
+    await expect(loadSession(h.deps, token, h.clock.now())).rejects.toThrow("store unavailable");
+    await expect(loadRenewedSession(h.deps, token, { renew: true })).rejects.toThrow("store unavailable");
+    db.afterRead = null;
+    expect(await recordOf(h, token)).toEqual(opened);
+    expect((await boot(h, token)).status).toBe(200);
+  });
+});
+
+describe("expiry during one attempt", () => {
+  test("a session that expires while the store is read inside one renewal attempt is not extended or honoured", async () => {
+    const db = new ReadHookDb();
+    const h = await startHarness({ accounts: [LISTED], db });
+    open.push(h);
+    const token = await signIn(h);
+    const opened = await recordOf(h, token);
+    h.clock.advance(2 * DAY);
+    // The last awaited read of the decision is the address's identity; the clock passes the session's end while it is read.
+    db.afterRead = (path) => { if (path === identityPath(LISTED)) h.clock.advance(opened.expiresAt - h.clock.now() + 1); };
+    const reply = await boot(h, token);
+    expect(reply.status).toBe(401);
+    expect(sessionSetCookie(reply)).toBeUndefined();
+    db.afterRead = null;
+    expect(await recordOf(h, token)).toEqual(opened);
+  });
+});
+
+describe("a renewal needs a same-origin request", () => {
+  test("a cross-site, same-site, top-level or header-less read answers as before and writes nothing, sets no cookie; the same-origin boot renews", async () => {
+    const h = await harness();
+    const token = await signIn(h);
+    h.clock.advance(2 * DAY);
+    const before = await recordOf(h, token);
+    const written = writesTo(h, token);
+    const transactionsWritten = h.store.writes().length;
+    for (const fetchSite of [undefined, "cross-site", "same-site", "none", "Same-Origin"]) {
+      const headers: Record<string, string> = { cookie: `${PLAIN}=${token}`, ...(fetchSite === undefined ? {} : { "sec-fetch-site": fetchSite }) };
+      const reply = await h.request({ method: "GET", path: "/auth/session", headers });
+      expect(reply.status).toBe(200);
+      expect(fieldsOf(jsonOf(reply))["email"]).toBe(LISTED);
+      expect(sessionSetCookie(reply)).toBeUndefined();
+    }
+    expect(await recordOf(h, token)).toEqual(before);
+    expect(writesTo(h, token)).toBe(written);
+    expect(h.store.writes()).toHaveLength(transactionsWritten);
+    const renewed = await boot(h, token);
+    expect(renewed.status).toBe(200);
+    expect(maxAgeOf(renewed)).toBe(PERSON_IDLE_TTL_MS / 1000);
+    expect(writesTo(h, token)).toBe(written + 1);
+  });
+});
+
+describe("sign-out", () => {
+  function signOutOf(h: SignInHarness, token: string, extra: Readonly<Record<string, string>> = {}) {
+    return h.request({ method: "POST", path: "/auth/sign-out", headers: { origin: h.origin, cookie: `${PLAIN}=${token}`, "x-forwarded-for": CLIENT, "x-csrf-token": csrfTokenFor(token), ...extra } });
+  }
+
+  test("signing out a session that is no longer live (expired) still tombstones it and clears the cookie", async () => {
+    const h = await harness();
+    const token = await signIn(h);
+    h.clock.advance(PERSON_IDLE_TTL_MS + 1);
+    expect(await loadSession(h.deps, token, h.clock.now())).toBeNull();
+    const out = await signOutOf(h, token);
+    expect(out.status).toBe(200);
+    expect(sessionSetCookie(out)).toContain("Max-Age=0");
+    expect((await rawOf(h, token))["revokedAt"]).toBe(h.clock.now());
+    expect((await rawOf(h, token))["expiresAt"]).toBeUndefined();
+  });
+
+  test("signing out a session whose address lost admission, before any request noticed, tombstones it so readmission does not revive it", async () => {
+    const h = await harness();
+    const token = await signIn(h);
+    const opened = await recordOf(h, token);
+    await mapAddress(h, LISTED, "acct_REMAPPEDAAAAAAAAAAAAAAAAA");
+    expect((await signOutOf(h, token)).status).toBe(200);
+    expect((await rawOf(h, token))["revokedAt"]).toBe(h.clock.now());
+    await mapAddress(h, LISTED, opened.accountId);
+    expect(await loadSession(h.deps, token, h.clock.now())).toBeNull();
+  });
+
+  test("signing out an already signed-out token answers 200 and writes nothing more", async () => {
+    const h = await harness();
+    const token = await signIn(h);
+    expect((await signOutOf(h, token)).status).toBe(200);
+    const writes = h.store.writes().length;
+    h.clock.advance(1000);
+    expect((await signOutOf(h, token)).status).toBe(200);
+    expect(h.store.writes()).toHaveLength(writes);
+  });
+
+  test("signing out a token the store has never seen writes nothing, sets no cookie and answers 401", async () => {
+    const h = await harness();
+    await signIn(h);
+    const unknown = "cd".repeat(32);
+    const writes = h.store.writes().length;
+    const out = await signOutOf(h, unknown);
+    expect(out.status).toBe(401);
+    expect(jsonOf(out)).toEqual({ error: "unauthenticated" });
+    expect(sessionSetCookie(out)).toBeUndefined();
+    expect(h.store.writes()).toHaveLength(writes);
+  });
+
+  test("a sign-out needs the exact Origin and the token's own CSRF value, even for a session that is not live", async () => {
+    const h = await harness();
+    const token = await signIn(h);
+    h.clock.advance(PERSON_IDLE_TTL_MS + 1);
+    const writes = h.store.writes().length;
+    const foreign = await signOutOf(h, token, { origin: "https://evil.example" });
+    expect(foreign.status).toBe(403);
+    const wrong = await signOutOf(h, token, { "x-csrf-token": "0".repeat(64) });
+    expect(wrong.status).toBe(403);
+    expect(h.store.writes()).toHaveLength(writes);
   });
 });

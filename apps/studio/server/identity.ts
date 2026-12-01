@@ -36,6 +36,11 @@ export function isProofMarked(account: { readonly proof?: unknown } | null): boo
   return account !== null && account.proof !== undefined;
 }
 
+/** True for the configured proof account's address. While the proof is configured that address is the operator proof's alone: no code or passkey signs it in as a person. */
+export function proofAddress(proof: { readonly accountEmail: string } | undefined, email: string): boolean {
+  return proof !== undefined && normalizeEmail(proof.accountEmail) === normalizeEmail(email);
+}
+
 /**
  * True when the account carries the marker for the configured proof account: the marker names that address and the account
  * still holds it. Reads only. Without a proof configuration nothing verifies.

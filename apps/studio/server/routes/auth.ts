@@ -1,7 +1,7 @@
 import { BlockList, isIP } from "node:net";
 import type { StudioConfig } from "../config.ts";
 import { HttpError, type StudioContext, type StudioRouteModule } from "../http.ts";
-import { cookieMaxAgeSeconds, csrfTokenFor, loadRenewedSession, requireOrigin, requireSignedInWrite, revokeSession, sessionCookieName, sessionCookieOptions, sessionTokenOf } from "../session.ts";
+import { cookieMaxAgeSeconds, csrfTokenFor, loadRenewedSession, requireOrigin, revokeSession, sessionCookieName, sessionCookieOptions, sessionTokenOf, signOutToken } from "../session.ts";
 import { passkeySignInOptions, verifyPasskeySignIn } from "../passkey-sign-in.ts";
 import { requestSignInCode, verifySignInCode } from "../sign-in.ts";
 
@@ -149,21 +149,25 @@ async function passkeyVerify(ctx: StudioContext): Promise<void> {
 
 async function currentSession(ctx: StudioContext): Promise<void> {
   const token = sessionTokenOf(ctx.headers, sessionCookieName(ctx.deps.config));
-  // The one place a read writes the session: one transaction decides that the session is usable and whether it renews (S-04).
+  // The one place a read writes the session: one transaction decides that the session is usable and whether it renews (S-04). It
+  // renews only for a request the browser marked same-origin (RENEW-CSRF); any other request is answered as before and writes nothing.
   // When revocation, expiry or a withdrawn admission wins, nothing is answered from an earlier read and no cookie is set.
-  const loaded = token === undefined ? null : await loadRenewedSession(ctx.deps, token);
+  const loaded = token === undefined ? null : await loadRenewedSession(ctx.deps, token, { renew: ctx.headers["sec-fetch-site"] === "same-origin" });
   if (token === undefined || loaded === null) throw new HttpError(401, "unauthenticated");
   const { session, renewal } = loaded;
-  if (renewal !== null) ctx.setCookie(sessionCookieName(ctx.deps.config), token, sessionCookieOptions(ctx.deps.config, cookieMaxAgeSeconds(renewal.expiresAt, renewal.at)));
   const checks = ctx.deps.checks;
   const canCheck = checks === undefined ? false : await ctx.deps.db.transaction((tx) =>
     checks.store.sources.allowed({ kind: "person", accountId: session.accountId }, tx));
+  // The cookie's Max-Age is computed here, just before the response is sent, from the expiry the store committed.
+  if (renewal !== null) ctx.setCookie(sessionCookieName(ctx.deps.config), token, sessionCookieOptions(ctx.deps.config, cookieMaxAgeSeconds(renewal.expiresAt, ctx.deps.clock.now())));
   ctx.json(200, { accountId: session.accountId, email: session.email, standing: session.standing, fresh: session.fresh, proofAccount: session.proofAccount, csrfToken: csrfTokenFor(session.token), canCheck });
 }
 
 async function signOut(ctx: StudioContext): Promise<void> {
-  const session = await requireSignedInWrite(ctx, { members: true });
-  await revokeSession(ctx.deps, session.token, ctx.deps.clock.now());
-  ctx.setCookie(sessionCookieName(ctx.deps.config), session.token, sessionCookieOptions(ctx.deps.config, 0));
+  const token = signOutToken(ctx);
+  // A session that is no longer live (expired, or its account lost its admission) is signed out too; a token the store has never
+  // seen writes nothing and is answered as unauthenticated.
+  if (!(await revokeSession(ctx.deps, token, ctx.deps.clock.now()))) throw new HttpError(401, "unauthenticated");
+  ctx.setCookie(sessionCookieName(ctx.deps.config), token, sessionCookieOptions(ctx.deps.config, 0));
   ctx.json(200, { status: "signed_out" });
 }

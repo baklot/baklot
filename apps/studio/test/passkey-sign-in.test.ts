@@ -1,11 +1,11 @@
-import { afterEach, describe, expect, test } from "bun:test";
+import { afterEach, describe, expect, spyOn, test } from "bun:test";
 import type { AuthenticationResponseJSON } from "@simplewebauthn/server";
 import { accountPath, identityPath, OPERATOR_PROOF_KIND, writeIdentity, type StudioAccountRecord, type StudioIdentityRecord } from "../server/identity.ts";
 import { passkeySignatureChecks, passkeySignInOptions } from "../server/passkey-sign-in.ts";
 import { beginPasskeyEnrollment, completePasskeyEnrollment, PASSKEY_CHALLENGE_LIFETIME_MS, passkeyCredentialPath, relyingPartyOf, type StoredPasskeyCredential } from "../server/passkeys.ts";
 import { FRESH_WINDOW_MS, PERSON_IDLE_TTL_MS, sessionPath, type StudioSessionRecord } from "../server/session.ts";
 import { limiterSizes } from "../server/sign-in.ts";
-import { fieldsOf, HTTPS_ORIGIN, jsonOf, LISTED, OTHER_LISTED, PROOF, browser, latestCode, requestCode, sessionSetCookie, startHarness, tokenOf, verifyCode, type HarnessOptions, type SignInHarness } from "./sign-in-harness.ts";
+import { fieldsOf, HTTPS_ORIGIN, jsonOf, LISTED, OTHER_LISTED, PROOF, browser, latestCode, ReadHookDb, requestCode, sessionSetCookie, startHarness, tokenOf, verifyCode, type HarnessOptions, type SignInHarness } from "./sign-in-harness.ts";
 import { SoftwareAuthenticator, type AssertionInput } from "./software-authenticator.ts";
 import { loopbackRequest, type LoopbackResponse } from "./support.ts";
 
@@ -398,32 +398,83 @@ describe("sign in with a passkey", () => {
     expect(passkeySignatureChecks() - checks).toBe(2);
     expectUntouched(h, before);
   });
+
+  test("a credential with a nonzero stored counter does the same signature work as a decoy, and the counter rule applies only after a valid proof", async () => {
+    const h = await harness();
+    const who = await person(h);
+    expect((await signInWith(h, who, { counter: 5 })).res.status).toBe(200);
+    const verifySpy = spyOn(globalThis.crypto.subtle, "verify");
+    try {
+      const calls = (): number => verifySpy.mock.calls.length;
+      const before = writeCount(h);
+      // A same-origin assertion with a broken signature, against a credential whose stored counter is 5.
+      const challenge = await issue(h);
+      const good = assertion(h, who, challenge, { counter: 3 });
+      const signature = good.response.signature;
+      const broken = { ...good, response: { ...good.response, signature: `${signature.slice(0, 20)}${signature[20] === "A" ? "B" : "A"}${signature.slice(21)}` } };
+      let start = calls();
+      refused(await verify(h, { challenge, response: broken }));
+      expect(calls() - start).toBe(1);
+      // A credential nobody enrolled reaches the same boundary the same number of times.
+      start = calls();
+      refused((await signInWith(h, { accountId: who.accountId, auth: new SoftwareAuthenticator() })).res);
+      expect(calls() - start).toBe(1);
+      // A valid proof with an equal, lower or zero counter reaches the boundary too, and is refused after it, with nothing written.
+      for (const counter of [5, 3, 0]) {
+        start = calls();
+        refused((await signInWith(h, who, { counter })).res);
+        expect(calls() - start).toBe(1);
+      }
+      expectUntouched(h, before);
+      expect(await counterOf(h, who)).toBe(5);
+      expect((await signInWith(h, who, { counter: 6 })).res.status).toBe(200);
+      expect(await counterOf(h, who)).toBe(6);
+    } finally {
+      verifySpy.mockRestore();
+    }
+  });
+
+  test("a challenge that expires while the store is read inside one attempt admits nobody and writes nothing", async () => {
+    const db = new ReadHookDb();
+    const h = await harness({ db });
+    const who = await person(h);
+    const challenge = await issue(h);
+    const before = writeCount(h);
+    // The last awaited read of an attempt is the replay marker; the clock passes the challenge's end while it is read.
+    db.afterRead = (path) => { if (path.startsWith("studioPasskeySignIns/")) h.clock.advance(PASSKEY_CHALLENGE_LIFETIME_MS); };
+    refused(await verify(h, { challenge, response: assertion(h, who, challenge) }));
+    db.afterRead = null;
+    expectUntouched(h, before);
+    expect(await counterOf(h, who)).toBe(0);
+  });
 });
 
 describe("the attempt limit", () => {
-  test("code and passkey attempts share one window per client; a 16th attempt is refused 429 and a valid one from another client is not", async () => {
+  test("code and passkey attempts have separate windows per client: failures of one never lock out the other", async () => {
     const h = await harness();
     const who = await person(h);
-    const client = freshClient();
-    const attempts: number[] = [];
-    for (let index = 0; index < 8; index++) {
-      attempts.push((await verifyCode(h, LISTED, "00000000", client)).status);
-      attempts.push((await verify(h, { challenge: "x" }, client)).status);
-    }
-    expect(attempts.slice(0, 15).every((status) => status === 400)).toBe(true);
-    const sixteenth = await verify(h, { challenge: "x" }, client);
-    expect(attempts[15]).toBe(429);
+    const codeClient = freshClient();
+    for (let index = 0; index < 15; index++) expect((await verifyCode(h, LISTED, "00000000", codeClient)).status).toBe(400);
+    expect((await verifyCode(h, LISTED, "00000000", codeClient)).status).toBe(429);
+    // The code window is spent, and a valid passkey from the same client still signs in.
+    expect((await signInWith(h, who, {}, codeClient)).res.status).toBe(200);
+
+    const passkeyClient = freshClient();
+    for (let index = 0; index < 15; index++) expect((await verify(h, { challenge: "x" }, passkeyClient)).status).toBe(400);
+    const sixteenth = await verify(h, { challenge: "x" }, passkeyClient);
     expect(sixteenth.status).toBe(429);
     expect(sixteenth.headers["retry-after"]).toBeDefined();
     expect(jsonOf(sixteenth)).toMatchObject({ error: "rate_limited" });
-    const challenge = await issue(h, client);
-    const limited = await verify(h, { challenge, response: assertion(h, who, challenge) }, client);
+    const challenge = await issue(h, passkeyClient);
+    const limited = await verify(h, { challenge, response: assertion(h, who, challenge) }, passkeyClient);
     expect(limited.status).toBe(429);
     expect(sessionSetCookie(limited)).toBeUndefined();
+    // The passkey window is spent, and a code attempt from the same client is still answered as a code attempt.
+    expect((await verifyCode(h, LISTED, "00000000", passkeyClient)).status).toBe(400);
     expect((await signInWith(h, who, {}, freshClient())).res.status).toBe(200);
     h.clock.advance(15 * 60 * 1000);
-    const again = await issue(h, client);
-    expect((await verify(h, { challenge: again, response: assertion(h, who, again) }, client)).status).toBe(200);
+    const again = await issue(h, passkeyClient);
+    expect((await verify(h, { challenge: again, response: assertion(h, who, again) }, passkeyClient)).status).toBe(200);
   });
 
   test("an IPv6 client is limited per /64, so one host cannot spread attempts over its addresses", async () => {

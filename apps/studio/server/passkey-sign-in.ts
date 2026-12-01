@@ -6,10 +6,10 @@ import {
   type PublicKeyCredentialRequestOptionsJSON,
 } from "@simplewebauthn/server";
 import type { StudioServerDeps } from "./deps.ts";
-import { accountPath, isProofMarked, normalizeEmail, readIdentity, type StudioAccountRecord } from "./identity.ts";
+import { accountPath, normalizeEmail, type StudioAccountRecord } from "./identity.ts";
 import { PASSKEY_CHALLENGE_LIFETIME_MS, passkeyCredentialPath, relyingPartyOf, type PasskeyRelyingParty, type StoredPasskeyCredential } from "./passkeys.ts";
 import { openSession, personAdmitted, sessionExpiryFor } from "./session.ts";
-import { proofAddress, takePasskeyOptions, takeVerifyAttempt } from "./sign-in.ts";
+import { takePasskeyOptions, takePasskeyVerifyAttempt } from "./sign-in.ts";
 
 /**
  * Sign in with a passkey. The person is not known until the assertion arrives: the options name no credential, so the reply
@@ -191,7 +191,7 @@ async function assertionHolds(
  * invitation for this account, the proof account refused). Every refusal is the one `refused`; none of them writes.
  */
 export async function verifyPasskeySignIn(deps: StudioServerDeps, body: unknown, client: string): Promise<PasskeySignInOutcome> {
-  const wait = takeVerifyAttempt(deps, client, deps.clock.now());
+  const wait = takePasskeyVerifyAttempt(deps, client, deps.clock.now());
   if (wait !== null) return { kind: "rate_limited", retryAfterSeconds: wait };
   const parsed = parse(body);
   if (parsed === null || liveChallengeExpiry(deps, parsed.challenge, deps.clock.now()) === null) return { kind: "refused" };
@@ -204,24 +204,32 @@ export async function verifyPasskeySignIn(deps: StudioServerDeps, body: unknown,
     const stored = await tx.get<StoredPasskeyCredential>(credentialPath);
     // The operator's credential (and a revoked one) never signs anyone in; it takes the decoy path like a missing one.
     const eligible = stored !== null && stored.revokedAt === undefined && stored.origin === "enrolled";
+    // Both paths run the signature check with a zero counter baseline, so a credential with a nonzero stored counter does the same
+    // work as the decoy (P-02): the library would otherwise refuse on the counter before it verified the signature.
     const newCounter = await assertionHolds(rp, parsed, eligible
-      ? { id: stored.credentialId, publicKey: Buffer.from(stored.publicKey, "base64url"), counter: stored.counter }
+      ? { id: stored.credentialId, publicKey: Buffer.from(stored.publicKey, "base64url"), counter: 0 }
       : { id: parsed.credentialId, publicKey: DECOY_PUBLIC_KEY, counter: 0 });
     if (!eligible || newCounter === null) return { kind: "refused" };
 
     // Possession is proved. Reads before writes from here: the account, its identity, its admission and the replay marker.
+    // The library was called with a zero baseline so both paths reached the signature; the counter rule is this server's, applied
+    // now (the library's own: when either counter is nonzero the asserted one must be greater than the stored one).
+    if ((newCounter > 0 || stored.counter > 0) && newCounter <= stored.counter) return { kind: "refused" };
     const account = await tx.get<StudioAccountRecord>(accountPath(parsed.accountId));
     if (account === null || account.format !== "studio-account-v1") return { kind: "refused" };
     const email = normalizeEmail(account.email);
-    if ((await readIdentity(tx, email)) !== parsed.accountId) return { kind: "refused" };
-    if (isProofMarked(account) || proofAddress(deps, email)) return { kind: "refused" };
-    if (!(await personAdmitted(deps.config, tx, email, parsed.accountId))) return { kind: "refused" };
+    if (!(await personAdmitted(deps, tx, { email, accountId: parsed.accountId, account }))) return { kind: "refused" };
     const marker = markerPath(parsed.challenge);
     if ((await tx.get(marker)) !== null) return { kind: "refused" };
 
+    // The clock is read again after the last awaited read, immediately before the writes (S-04): a challenge that expired while the
+    // store was being read admits nobody, and the session and the marker are stamped with this instant.
+    const at = deps.clock.now();
+    const liveUntil = liveChallengeExpiry(deps, parsed.challenge, at);
+    if (liveUntil === null) return { kind: "refused" };
     tx.set<StoredPasskeyCredential>(credentialPath, { ...stored, counter: newCounter });
-    tx.create<UsedChallengeRecord>(marker, { format: MARKER_FORMAT, accountId: parsed.accountId, usedAt: now, expiresAt });
-    const token = openSession(tx, { accountId: parsed.accountId, email, origin: "passkey", now, fresh: true });
-    return { kind: "signed_in", accountId: parsed.accountId, token, expiresAt: sessionExpiryFor("passkey", now) };
+    tx.create<UsedChallengeRecord>(marker, { format: MARKER_FORMAT, accountId: parsed.accountId, usedAt: at, expiresAt: liveUntil });
+    const token = openSession(tx, { accountId: parsed.accountId, email, origin: "passkey", now: at, fresh: true });
+    return { kind: "signed_in", accountId: parsed.accountId, token, expiresAt: sessionExpiryFor("passkey", at) };
   });
 }
