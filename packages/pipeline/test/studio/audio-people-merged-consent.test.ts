@@ -1,4 +1,9 @@
 import { describe, expect, test } from "bun:test";
+import { stageRoutes } from "../../../../apps/studio/server/routes/stages.ts";
+import { signIn, withServer } from "../../../../apps/studio/test/agent-support.ts";
+import { loopbackRequest, testDeps } from "../../../../apps/studio/test/support.ts";
+import { hostedProductionPath, type Json, type Production } from "../../src/hosted/production-state.ts";
+import { ensureStudioTitle } from "../../src/hosted/studio/commission.ts";
 import { assertStudioConsentFence, prepareStudioDecisionConsent, STUDIO_RECORDING_HELD_LINE } from "../../src/hosted/studio/audio/consent-fence.ts";
 import { studioArtifactRevisionPath, studioDigest, studioHeadPath } from "../../src/hosted/studio/contract.ts";
 import { readStudioLayerArtifact, studioLayerArtifactRevisionPath, writeStudioLayerArtifacts } from "../../src/hosted/studio/scope-store.ts";
@@ -41,6 +46,41 @@ describe("an ordinary People acceptance on a merged stage", () => {
   } finally { await w.close(); }
  });
 
+ test("the People stage accepts the merged cast through POST calls", async () => {
+  const w = await audioRecordingFixture({ locked: false });
+  try {
+   await writeStudioLayerArtifacts(w.db, w.address.accountId, [{
+    lineage: { from: "human_input" }, layer: projectLayer, artifactId: "cast", type: "cast", baseRevision: null, content: otherCast,
+    author: w.person, origin: "human_edit", summary: "Project cast",
+   }], { clock: AUDIO_CLOCK });
+   await ensureStudioTitle(w.db, w.address, "Recorded conversation");
+   const path = hostedProductionPath(w.address.accountId, w.address.productionId);
+   const production = await w.db.get<Production>(path);
+   if (!production || !production.state || typeof production.state !== "object" || Array.isArray(production.state)) throw new Error("production missing");
+   await w.db.transaction(async (tx) => {
+    tx.delete(studioHeadPath(w.address.accountId, w.address.productionId));
+    tx.set(path, { ...production, state: { ...production.state as Record<string, Json>, engine: null } });
+   });
+   const deps = testDeps({ db: w.db, clock: { now: AUDIO_CLOCK } });
+   const session = await signIn(deps, w.address.accountId);
+   await withServer(deps, [stageRoutes(w.rt)], async (port) => {
+    const base = `/api/studio/productions/${w.address.productionId}/stages/people`;
+    const shown = await loopbackRequest(port, { method: "GET", path: base, headers: { cookie: session.cookie } });
+    expect(shown.status).toBe(200);
+    const page = JSON.parse(shown.body) as { viewDigest: string };
+    const body = Buffer.from(JSON.stringify({ viewDigest: page.viewDigest, call: "accept" }));
+    const result = await loopbackRequest(port, {
+     method: "POST", path: `${base}/calls`, headers: {
+      cookie: session.cookie, origin: deps.config.publicOrigin, "x-csrf-token": session.csrf,
+      "content-type": "application/json", "content-length": String(body.length),
+     }, body
+    });
+    expect({ status: result.status, body: result.body }).toMatchObject({ status: 200 });
+    expect((await readStageCalls(w.db, w.address, "people")).map((call) => call.call)).toEqual(["accept"]);
+   });
+  } finally { await w.close(); }
+ });
+
  test("stays held when a layer source cites a withdrawn take", async () => {
   const w: AudioWorld = await audioRecordingFixture();
   try {
@@ -57,6 +97,25 @@ describe("an ordinary People acceptance on a merged stage", () => {
     code: "not_ready", line: STUDIO_RECORDING_HELD_LINE,
    });
    expect(await readStageCalls(w.db, w.address, "people")).toEqual([]);
+  } finally { await w.close(); }
+ });
+
+ test("the subject keeps the layer revisions used to build the call view", async () => {
+  const w: AudioWorld = await audioRecordingFixture();
+  try {
+   await writeStudioLayerArtifacts(w.db, w.address.accountId, [{
+    lineage: { from: "human_input" }, layer: projectLayer, artifactId: "cast", type: "cast", baseRevision: null, content: otherCast,
+    author: w.person, origin: "human_edit", summary: "Project cast",
+   }], { clock: AUDIO_CLOCK });
+   await w.db.transaction(async (tx) => tx.delete(studioHeadPath(w.address.accountId, w.address.productionId)));
+   const view = await peopleView(w);
+   await writeStudioLayerArtifacts(w.db, w.address.accountId, [{
+    lineage: { from: "human_input" }, layer: projectLayer, artifactId: "cast", type: "cast", baseRevision: 1,
+    content: { ...otherCast, members: [{ ...otherCast.members[0]!, name: "Another name" }] },
+    author: w.person, origin: "human_edit", summary: "Later project edit",
+   }], { clock: AUDIO_CLOCK });
+   const subject = await studioStageDecisionSubject(w.rt, w.address, view);
+   expect(subject.sources?.find((source) => source.layer.kind === "project")?.revision).toBe(1);
   } finally { await w.close(); }
  });
 
