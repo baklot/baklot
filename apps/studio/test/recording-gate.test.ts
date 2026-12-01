@@ -244,6 +244,7 @@ describe("closed recording surfaces", () => {
         const { view } = await prepareStudioStageDocumentHold(w.rt, w.address, stageView, binding, state, snapshot.fence);
         expect(view.status).toMatchObject({ stamp: "held", line });
         expect(view.call).toMatchObject({ kind: "waiting", line });
+        if (view.made.kind !== "document") throw new Error(`held made is ${view.made.kind}`);
         expect(view.made.blocks[0]).toEqual({ type: "read", text: line });
       });
     } finally { await w.close(); }
