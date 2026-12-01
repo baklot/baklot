@@ -1,7 +1,7 @@
 import { createRequire } from "node:module";
 import { FirestoreStateDatabase } from "../../packages/pipeline/src/hosted/firestore-state.ts";
 import type { StateDatabase } from "../../packages/pipeline/src/hosted/production-state.ts";
-import { latestSweepReport, releaseRefreshCursor, runGcloud, type GcloudRunner, type StudioSweepReport } from "./live-facts.ts";
+import { latestSweepReport, releaseIncarnation, releaseRefreshCursor, runGcloud, type GcloudRunner, type StudioSweepReport } from "./live-facts.ts";
 
 /**
  * Proves, after a rollout, that the Cloud Scheduler reached the new revision and that the revision's sweep runs the release refresh.
@@ -62,7 +62,7 @@ export async function verifySweep(input: VerifySweepInput, deps: VerifySweepDeps
     return { ok: false, lines: [`FAIL sweep: no "studio work sweep:" line from revision ${input.revision} within ${input.waitSeconds} s${lastError === null ? "" : ` (${lastError})`}`] };
   }
   if (report.refresh === "unavailable") {
-    return { ok: false, lines: [`FAIL sweep: revision ${input.revision} reported release refresh unavailable: its sweep has no refresh port or no accounts reader`] };
+    return { ok: false, lines: [`FAIL sweep: revision ${input.revision} reported release refresh unavailable: its sweep has no refresh port, no accounts reader, or the store names no release incarnation for this release`] };
   }
   if (report.scan === "superseded") {
     return { ok: false, lines: [`FAIL sweep: revision ${input.revision}'s sweep reported scan superseded: the deploy generation does not name this revision's rollout, so its release refresh wrote nothing (a deploy started after this one, or the rollout id this revision serves is not the run and attempt the generation names)`] };
@@ -75,11 +75,22 @@ export async function verifySweep(input: VerifySweepInput, deps: VerifySweepDeps
   }
   const store = await deps.open();
   try {
+    // The incarnation first: "live" means live under the release this checkout generates, and the cursor is read against the incarnation the deploy recorded.
+    const incarnation = await releaseIncarnation(store.db);
+    if (incarnation === null) {
+      return { ok: false, lines: [`FAIL sweep: revision ${input.revision} ran a sweep, but the store records no release incarnation (the deploy's revoke step writes it)`] };
+    }
+    if (incarnation.releaseKey !== input.releaseKey) {
+      return { ok: false, lines: [`FAIL sweep: the store's release incarnation ${incarnation.id} names ${incarnation.releaseKey}, not the release ${input.releaseKey} this checkout generates`] };
+    }
     const cursor = await releaseRefreshCursor(store.db, input.releaseKey);
     if (cursor.state === "absent") {
       return { ok: false, lines: [`FAIL sweep: revision ${input.revision} ran a sweep but wrote no release refresh cursor for ${input.releaseKey}`] };
     }
-    return { ok: true, lines: [`PASS sweep: revision ${input.revision} ran release refresh (cursor ${cursor.state}, refreshed ${cursor.refreshed}, pending ${cursor.pending})`] };
+    if (cursor.incarnation !== incarnation.id) {
+      return { ok: false, lines: [`FAIL sweep: the release refresh cursor for ${input.releaseKey} belongs to incarnation ${cursor.incarnation ?? "none"}, not the recorded ${incarnation.id}`] };
+    }
+    return { ok: true, lines: [`PASS sweep: revision ${input.revision} ran release refresh (incarnation ${incarnation.id}, cursor ${cursor.state}, refreshed ${cursor.refreshed}, pending ${cursor.pending}, waiting for owner ${cursor.waiting})`] };
   } finally { await store.close(); }
 }
 

@@ -27,7 +27,7 @@ import { claimAgentRunner } from "../../src/hosted/studio/agent-work.ts";
 import { studioArchivedPath } from "../../src/hosted/studio/production-listing.ts";
 import { STUDIO_RESUME_HOLD_FORMAT, studioResumeActPath, studioResumeHoldPath, StudioWorkStopped, type StudioResumeGate, type StudioResumeHold } from "../../src/hosted/studio/resume-hold.ts";
 import { refreshStudioChecks } from "../../src/hosted/studio/loop.ts";
-import { buildStudioDeployGeneration, STUDIO_DEPLOY_GENERATION_PATH, studioRolloutFenceOf } from "../../src/hosted/studio/hold-writer-cutover.ts";
+import { buildStudioDeployGeneration, buildStudioReleaseIncarnation, STUDIO_DEPLOY_GENERATION_PATH, STUDIO_RELEASE_INCARNATION_PATH, studioReleaseIncarnationOf, studioRolloutFenceOf } from "../../src/hosted/studio/hold-writer-cutover.ts";
 import { createIsProvenFromRegistry, loadControlsRegistry } from "../../../core/src/measurability.ts";
 
 const RELEASE = `sha256:${"a".repeat(64)}`;
@@ -981,14 +981,14 @@ describe("release refresh", () => {
   let calls = 0;
   const rt = single(h, async () => { calls++; throw new StudioRefreshIncomplete([{ unitId: "shot/SH01", gate: "still" }], []); });
   expect(await refreshStudioReleases(rt, { untilMs: INITIAL + 20_000 })).toEqual({ state: "partial", refreshed: 0, failed: 1 });
-  expect(await h.db.get(MARKER(a))).toEqual({ format: "studio-release-refresh-marker-v2", state: "failed", attempts: 1, nextAtMs: INITIAL + 60_000, rollout: "" });
+  expect(await h.db.get(MARKER(a))).toEqual({ format: "studio-release-refresh-marker-v2", state: "failed", attempts: 1, nextAtMs: INITIAL + 60_000, incarnation: "local" });
   // Inside the backoff the production is skipped; at its end it is tried again and the backoff doubles.
   await refreshStudioReleases(rt, { untilMs: INITIAL + 20_000 });
   expect(calls).toBe(1);
   h.setNow(INITIAL + 60_000);
   await refreshStudioReleases(rt, { untilMs: INITIAL + 80_000 });
   expect(calls).toBe(2);
-  expect(await h.db.get(MARKER(a))).toEqual({ format: "studio-release-refresh-marker-v2", state: "failed", attempts: 2, nextAtMs: INITIAL + 60_000 + 120_000, rollout: "" });
+  expect(await h.db.get(MARKER(a))).toEqual({ format: "studio-release-refresh-marker-v2", state: "failed", attempts: 2, nextAtMs: INITIAL + 60_000 + 120_000, incarnation: "local" });
  });
 
  test("a deferred pass and a pass the work epoch stopped write no marker, and are not counted as refreshed or failed", async () => {
@@ -1139,7 +1139,7 @@ describe("release refresh", () => {
   expect(cursor?.complete).toBe(true);
  });
 
- test("v1 progress migrates by revisiting markers, preserving done and waiting for a live legacy claim", async () => {
+ test("a v1 cursor and v1 markers are read as absent: every production is visited again, and a marker is overwritten in place", async () => {
   const h = harness(), seen: string[] = [], prefix = `${hostedProductionPath("a", "done")}/releaseRefresh/${RELEASE.slice(7)}`;
   await h.db.transaction(async (tx) => {
    tx.create(`studioReleaseRefresh/${RELEASE.slice(7)}`, { format: "studio-release-refresh-v1", release: RELEASE, accounts: { [hostedAccountKey("a")]: { done: 1, last: "done" } } });
@@ -1152,13 +1152,10 @@ describe("release refresh", () => {
    async productions() { return ["done", "failed", "running"]; },
    async refreshChecks(_db, a) { seen.push(a.productionId); },
   });
-  expect(await refreshStudioReleases(rt, { untilMs: INITIAL + 20_000 })).toEqual({ state: "partial", refreshed: 1, failed: 0 });
-  expect(seen).toEqual(["failed"]);
-  expect((await h.db.get<{ format: string }>(prefix))?.format).toBe("studio-release-refresh-marker-v1");
+  expect(await refreshStudioReleases(rt, { untilMs: INITIAL + 20_000 })).toEqual({ state: "complete", refreshed: 3, failed: 0 });
+  expect(seen).toEqual(["done", "failed", "running"]);
+  expect(await h.db.get(prefix)).toMatchObject({ format: "studio-release-refresh-marker-v2", state: "done", incarnation: "local" });
   expect((await h.db.get<{ format: string }>(`studioReleaseRefresh/${RELEASE.slice(7)}`))?.format).toBe("studio-release-refresh-v2");
-  h.setNow(INITIAL + 30_001);
-  expect(await refreshStudioReleases({ ...rt }, { untilMs: h.clock() + 20_000 })).toEqual({ state: "complete", refreshed: 1, failed: 0 });
-  expect(seen).toEqual(["failed", "running"]);
  });
 
  test("an account inserted behind the active position is visited in the next cycle", async () => {
@@ -2416,6 +2413,75 @@ describe("the release refresh and the deploy generation", () => {
   expect(await h.db.get(markerOf(paused))).toMatchObject({ state: "waiting" });
   expect(await h.db.get(markerOf(archived))).toMatchObject({ state: "waiting" });
   expect(await h.db.get(cursorPath)).toMatchObject({ complete: true, waiting: 2, pending: 0 });
+ });
+
+ // ---- Q2: scan bookkeeping belongs to the release incarnation ---------------------------------------------------------------------------
+ const documentsOf = (db: MemoryStateDatabase): string => JSON.stringify([...(db as unknown as { documents: Map<string, unknown> }).documents.entries()]);
+ const KEY_B = `sha256:${"b".repeat(64)}`;
+ const incarnate = (db: MemoryStateDatabase, releaseKey: string, run: string) =>
+  db.transaction(async (tx) => tx.set(STUDIO_RELEASE_INCARNATION_PATH, buildStudioReleaseIncarnation({ releaseKey, deployRunId: run, attempt: "1", at: "2026-11-30T10:00:00.000Z" })));
+ /** A runtime whose incarnation is read from the store, as the deployed process's is. */
+ const withIncarnation = (h: Harness, overrides: TestRuntimeOverrides = {}) => h.runtime({
+  refreshIncarnation: studioReleaseIncarnationOf({ db: h.db }, RELEASE),
+  async accountsPage(after) { return after === null ? ["account"] : []; },
+  async productions() { return ["p1"]; },
+  async refreshChecks(_db, item) { h.calls.push(`refresh:${item.productionId}`); },
+  ...overrides,
+ });
+
+ test("[R4-32] a deploy that returns to earlier pins reopens the scan: the production is checked again and its marker is overwritten in place", async () => {
+  const h = harness(), a = address("p1", "account");
+  await production(h, a);
+  // Incarnation A: its scan completes.
+  await incarnate(h.db, RELEASE, "900");
+  expect((await sweepStudioWork(withIncarnation(h), { budgetMs: 45_000 })).refresh).toEqual({ state: "complete", refreshed: 1, failed: 0 });
+  expect(await h.db.get(markerOf(a))).toMatchObject({ state: "done", incarnation: "900-1" });
+  // Incarnation B moved a pin, and the production changed while B served. A deploys again with A's pins: the recorded incarnation is a new one.
+  await incarnate(h.db, KEY_B, "901");
+  await incarnate(h.db, RELEASE, "902");
+  const before = h.calls.filter((call) => call.startsWith("refresh:")).length;
+  const result = await sweepStudioWork(withIncarnation(h), { budgetMs: 45_000 });
+  expect(result.refresh).toEqual({ state: "complete", refreshed: 1, failed: 0 });
+  expect(h.calls.filter((call) => call.startsWith("refresh:")).length).toBe(before + 1);
+  expect(await h.db.get(markerOf(a))).toMatchObject({ state: "done", incarnation: "902-1" });
+  expect(await h.db.get(cursorPath)).toMatchObject({ complete: true, incarnation: "902-1" });
+ });
+
+ test("[R4-33] a deploy with the same release key keeps the incarnation: the opening reports the scan complete with no reserved window and no reads of the productions", async () => {
+  const h = harness(), a = address("busy");
+  await production(h, a);
+  await enqueue(h, a, [action(a, "one", "studio.media")]);
+  await incarnate(h.db, RELEASE, "900");
+  await sweepStudioWork(withIncarnation(h, { async productions() { return ["p1"]; } }), { budgetMs: 45_000 });
+  expect(await h.db.get(cursorPath)).toMatchObject({ complete: true });
+  // A' : the generation moves, the incarnation does not.
+  await deployed(h.db, "701");
+  let workUntil = -1, productionReads = 0;
+  const result = await sweepStudioWork(withIncarnation(h, {
+   refreshFence: async () => true,
+   async stepMedia(_a, _id, untilMs) { workUntil = untilMs; return "nothing"; },
+   async productions() { productionReads++; return ["p1"]; },
+  }), { budgetMs: 45_000 });
+  expect(result.refresh).toEqual({ state: "complete", refreshed: 0, failed: 0 });
+  expect(workUntil).toBe(INITIAL + 45_000);
+  expect(productionReads).toBe(0);
+ });
+
+ test("[R4-35] a store that is not the memory test store and records no incarnation reports the refresh unavailable and writes nothing", async () => {
+  const h = harness();
+  await production(h, address("p1", "account"));
+  // Not a MemoryStateDatabase: the test seam does not apply, so a missing incarnation document is "none", not "local".
+  const plain: StateDatabase = { get: (path) => h.db.get(path), listActions: (key, id) => h.db.listActions(key, id), transaction: (body) => h.db.transaction(body) };
+  const before = documentsOf(h.db);
+  const result = await sweepStudioWork(h.runtime({
+   db: plain, refreshIncarnation: studioReleaseIncarnationOf({ db: plain }, RELEASE),
+   async accountsPage(after) { return after === null ? ["account"] : []; }, async productions() { return ["p1"]; },
+   async refreshChecks(_db, item) { h.calls.push(`refresh:${item.productionId}`); },
+  }), { budgetMs: 45_000 });
+  expect(result.refresh).toEqual({ state: "unavailable", refreshed: 0, failed: 0 });
+  expect(h.logs.at(-1)).toBe("studio work sweep: 0 productions, 0 steps, 0 settled, release refresh unavailable");
+  expect(h.calls.filter((call) => call.startsWith("refresh:"))).toEqual([]);
+  expect(documentsOf(h.db)).toBe(before);
  });
 
  // Finding 10: a generation that cannot be read is not a current one.
