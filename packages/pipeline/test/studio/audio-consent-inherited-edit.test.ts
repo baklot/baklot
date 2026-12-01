@@ -101,6 +101,8 @@ describe("an inherited cast edit with no recording content", () => {
    expect(await consentOf(w, scope)).toEqual({ covered: true });
    const first = await projectRevision(w, 1);
    const second = await projectRevision(w, 2);
+   const production = await readStudioArtifact(w.db, { ...w.address, artifactId: "cast" });
+   if (production === null) throw new Error("production cast missing");
    const path = studioLayerArtifactRevisionPath(w.address.accountId, projectLayer, "cast", 2);
    const cases: readonly { readonly name: string; readonly fields: Partial<StudioRevision> }[] = [
     { name: "cites itself as its base", fields: { parentRevision: 2, baseDigest: second.digest, inputs: [{ artifactId: "cast", revision: 2, digest: second.digest }] } },
@@ -110,7 +112,7 @@ describe("an inherited cast edit with no recording content", () => {
     { name: "cites another artifact's revision", fields: { inputs: [{ artifactId: "script", revision: 1, digest: first.digest }] } },
     { name: "cites the same base twice", fields: { inputs: [{ artifactId: "cast", revision: 1, digest: first.digest }, { artifactId: "cast", revision: 1, digest: first.digest }] } },
     { name: "cites a second non-copy input", fields: { inputs: [{ artifactId: "cast", revision: 1, digest: first.digest }, { artifactId: "script", revision: 1, digest: first.digest }] } },
-    { name: "cites a production-layer input", fields: { inputs: [{ artifactId: "cast", revision: 1, digest: first.digest }, { artifactId: "recording/external/1", revision: 1, digest: studioDigest("production-recording") }] } },
+    { name: "cites a production-layer revision as its only input", fields: { inputs: [{ artifactId: "cast", revision: production.revision.revision, digest: production.revision.digest }] } },
    ];
    for (const item of cases) {
     await w.db.transaction(async (tx) => tx.set(path, { ...second, ...item.fields }));
@@ -219,6 +221,7 @@ describe("an inherited cast edit with no recording content", () => {
    const snapshot = await captureStudioAudioConsent(target.db, target.address, scope);
    expect(snapshot.medium === "audio" && snapshot.linked.some((item) => item.productionId === original.address.productionId)).toBe(true);
    expect(await studioAudioReviewConsent(target.db, target.address, at, snapshot, scope)).toEqual({ covered: true });
+   expect(await studioProviderInputHasRecording(target.db, target.address, scope)).toBe(true);
    await original.withdraw("ana-ruiz");
    expect(await studioAudioReviewConsent(target.db, target.address, at, snapshot, scope)).toEqual({
     covered: false, reason: "rights_withdrawn", withdrawnAt: new Date(AUDIO_NOW - 1000).toISOString(),

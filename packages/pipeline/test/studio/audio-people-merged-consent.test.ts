@@ -4,7 +4,7 @@ import { signIn, withServer } from "../../../../apps/studio/test/agent-support.t
 import { loopbackRequest, testDeps } from "../../../../apps/studio/test/support.ts";
 import { hostedProductionPath, type Json, type Production } from "../../src/hosted/production-state.ts";
 import { ensureStudioTitle } from "../../src/hosted/studio/commission.ts";
-import { readStudioArtifact } from "../../src/hosted/studio/artifact-store.ts";
+import { readStudioArtifact, writeStudioArtifact } from "../../src/hosted/studio/artifact-store.ts";
 import { assertStudioConsentFence, prepareStudioDecisionConsent, STUDIO_RECORDING_HELD_LINE } from "../../src/hosted/studio/audio/consent-fence.ts";
 import { studioArtifactRevisionPath, studioDigest, studioHeadPath } from "../../src/hosted/studio/contract.ts";
 import { readStudioLayerArtifact, studioLayerArtifactRevisionPath, writeStudioLayerArtifacts } from "../../src/hosted/studio/scope-store.ts";
@@ -54,6 +54,12 @@ describe("an ordinary People acceptance on a merged stage", () => {
     lineage: { from: "human_input" }, layer: projectLayer, artifactId: "cast", type: "cast", baseRevision: null, content: otherCast,
     author: w.person, origin: "human_edit", summary: "Project cast",
    }], { clock: AUDIO_CLOCK });
+   const brief = await readStudioArtifact(w.db, { ...w.address, artifactId: "brief" });
+   if (!brief || !brief.content || typeof brief.content !== "object" || Array.isArray(brief.content)) throw new Error("brief missing");
+   await writeStudioArtifact(w.db, {
+    lineage: { from: "human_input" }, ...w.address, artifactId: "brief", type: "brief", baseRevision: brief.revision.revision,
+    content: { ...brief.content, form: "podcast", story: "factual essay", container: "episode" }, author: w.person, origin: "human_edit", summary: "Audio brief",
+   }, { clock: AUDIO_CLOCK });
    await ensureStudioTitle(w.db, w.address, "Recorded conversation");
    const path = hostedProductionPath(w.address.accountId, w.address.productionId);
    const production = await w.db.get<Production>(path);
