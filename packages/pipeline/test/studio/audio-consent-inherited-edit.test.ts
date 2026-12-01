@@ -125,6 +125,19 @@ describe("an inherited cast edit with no recording content", () => {
   } finally { await w.close(); }
  });
 
+ test("a base whose declared digest differs from its actual predecessor is refused", async () => {
+  const w: AudioWorld = await audioRecordingFixture({ locked: false });
+  try {
+   const plan = await inheritedCastEdit(w);
+   const scope = { refs: [plan], digests: [] };
+   const base = await projectRevision(w, 2);
+   const path = studioLayerArtifactRevisionPath(w.address.accountId, projectLayer, "cast", 2);
+   await w.db.transaction(async (tx) => tx.set(path, { ...base, baseDigest: studioDigest("wrong declared base") }));
+   expect(await consentOf(w, scope)).toEqual({ covered: false, reason: "rights_missing", withdrawnAt: null });
+   expect(await studioProviderInputHasRecording(w.db, w.address, scope)).toBe(true);
+  } finally { await w.close(); }
+ });
+
  test("seventy same-layer revisions without takes remain covered", async () => {
   const w: AudioWorld = await audioRecordingFixture({ locked: false });
   try {
