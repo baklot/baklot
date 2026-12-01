@@ -29,7 +29,7 @@ import { agentWorkAvailability } from "./agent-availability.ts";
 import { loadStudioAgentTasks } from "./agent-instructions.ts";
 import { readStudioAgentCandidateView, studioCandidateLineage } from "./agent-candidates.ts";
 import { readStudioArtifact, type StudioArtifactRead } from "./artifact-store.ts";
-import { STUDIO_RECORDINGS_CLOSED_LINE, STUDIO_RECORDINGS_CLOSED_WORDS } from "./audio/recording-gate.ts";
+import { STUDIO_RECORDINGS_CLOSED_LINE, STUDIO_RECORDINGS_CLOSED_WORDS, studioRecordingsOpen } from "./audio/recording-gate.ts";
 import { captureStudioAudioConsent, captureStudioCopiedConsent, studioAudioReviewConsent, studioConsentHeldLine, studioCopiedConsent, type StudioConsentHeldReason, type StudioCopiedConsent, type StudioRecordingConsent } from "./audio/consent.ts";
 import { studioAnchorPointsAt, studioAnchorWords, textAt } from "./anchors.ts";
 import { productionMedium, readStudioCommission } from "./commission-store.ts";
@@ -1857,12 +1857,11 @@ function withPublicDigest<T extends { readonly viewDigest: string }>(held: T): T
 }
 
 /**
- * A closed recording gate holds the stage. Recording keeps the closure line and one row per take, with no words, player or upload. Any other
- * stage says its words are withheld until recording opens on the studio.
+ * A closed recording gate holds each stage with copy appropriate to that stage.
  */
 function closedRecordingHeld<T extends HeldStage>(view: T, state: StudioBindingState): T {
   const recording = view.stage.id === "voice";
-  const line = recording ? STUDIO_RECORDINGS_CLOSED_LINE : studioConsentHeldLine("recordings_closed");
+  const line = recording ? STUDIO_RECORDINGS_CLOSED_LINE : view.stage.id === "pages" ? STUDIO_RECORDINGS_CLOSED_WORDS : studioConsentStageHeldLine("recordings_closed");
   const blocks: StudioBlock[] = [{ type: "read", text: line }];
   if (recording) {
     const set = state.artifacts.get("recording-set");
@@ -2128,7 +2127,8 @@ export async function prepareStudioStageDocumentHold<T extends Pick<StudioStageV
     const hold = result.bound ? result.holds.candidate : result.holds.bound;
     if (hold.covered) throw new StateValueIntegrityError("a held stage has no hold reason");
     if (hold.reason === "recordings_closed") return { view: closedRecordingHeld(view, state), assertCurrent };
-    const uploads = view.stage.id === "voice" && "viewer" in view && view.viewer !== null
+    const closedWithdrawal = view.stage.id === "voice" && hold.reason === "rights_withdrawn" && !studioRecordingsOpen(rt.db);
+    const uploads = !closedWithdrawal && view.stage.id === "voice" && "viewer" in view && view.viewer !== null
       && typeof view.viewer === "object" && "kind" in view.viewer && view.viewer.kind === "owner"
       && (view.made.kind === "document" || view.made.kind === "table" || view.made.kind === "checks" || view.made.kind === "player")
       ? view.made.blocks.filter((block) => block.type === "uploads") : [];
@@ -2146,7 +2146,7 @@ export async function prepareStudioStageDocumentHold<T extends Pick<StudioStageV
       ...view, version: null,
       status: { stamp: "held", word: "Held", line, links, engine: null },
       call: { kind: "waiting", line, question: null, target: null, invite: null, links, ...recovery },
-      made: { kind: "document", madeBy: null, blocks: [{ type: "read", text: line }, ...uploads] },
+      made: { kind: "document", madeBy: null, blocks: [{ type: "read", text: line }, ...(closedWithdrawal ? [{ type: "read" as const, text: STUDIO_RECORDINGS_CLOSED_LINE }] : []), ...uploads] },
       madeWhen: null, notes: [], tools: [], agents: [], detailsNote: [], versions: [], files: [], inherited: [], share: null, change: null,
       ...(view.candidate === undefined ? {} : { candidate: null }),
       viewDigest: "",
