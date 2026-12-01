@@ -447,6 +447,23 @@ describe("sign in with a passkey", () => {
     expectUntouched(h, before);
     expect(await counterOf(h, who)).toBe(0);
   });
+
+  test("a sign-in that takes time inside one attempt stamps the session and the marker with the instant just before the writes", async () => {
+    const db = new ReadHookDb();
+    const h = await harness({ db });
+    const who = await person(h);
+    const challenge = await issue(h);
+    db.afterRead = (path) => { if (path.startsWith("studioPasskeySignIns/")) h.clock.advance(5_000); };
+    const res = await verify(h, { challenge, response: assertion(h, who, challenge) });
+    db.afterRead = null;
+    expect(res.status).toBe(200);
+    const record = await h.deps.db.get<StudioSessionRecord>(sessionPath(tokenOf(sessionSetCookie(res) ?? "")));
+    expect(record?.createdAt).toBe(h.clock.now());
+    expect(record?.expiresAt).toBe(h.clock.now() + PERSON_IDLE_TTL_MS);
+    const marker = h.store.writes().find((write) => write.path.startsWith("studioPasskeySignIns/"));
+    expect(marker).toBeDefined();
+    expect(fieldsOf(await h.deps.db.get(marker?.path ?? ""))["usedAt"]).toBe(h.clock.now());
+  });
 });
 
 describe("the attempt limit", () => {

@@ -142,7 +142,7 @@ describe("where a sign-in continues", () => {
         await page.waitForSelector('main[data-screen="passkey"][data-ready="true"]');
         return page.locator("main a.button:not(.lit)").getAttribute("href");
       };
-      for (const hostile of ["/\t/evil.example", "/\n/evil.example", "/\r/evil.example", "//evil.example", "/\\evil.example", "/\\/evil.example", "https://evil.example", "javascript:alert(1)", "/.//evil.example", "evil.example"]) {
+      for (const hostile of ["/\t/evil.example", "/\n/evil.example", "/\r/evil.example", "//evil.example", "/\\evil.example", "/\\/evil.example", "https://evil.example", "javascript:alert(1)", "/.//evil.example", "evil.example", "//["]) {
         expect({ hostile, href: await continueHref(hostile) }).toEqual({ hostile, href: "/studio" });
       }
       // A local path, with its query and fragment, is kept in its normalized form.
