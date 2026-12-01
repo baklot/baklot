@@ -26,6 +26,30 @@ export const runGcloud: GcloudRunner = async (args, timeoutMs) => {
   }
 };
 
+/** The newest main-branch deploy run for exactly this commit, without triggering a workflow. */
+export async function latestStudioDeploy(input: {
+  readonly repository: string;
+  readonly revision: string;
+  readonly token: string;
+  readonly fetch?: typeof fetch;
+}): Promise<{ readonly id: number; readonly status: string; readonly conclusion: string | null } | null> {
+  if (!/^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/.test(input.repository) || !/^[a-f0-9]{40}$/.test(input.revision) || input.token === "") {
+    throw new Error("invalid deploy run query");
+  }
+  const url = new URL(`https://api.github.com/repos/${input.repository}/actions/workflows/studio-deploy.yml/runs`);
+  url.search = new URLSearchParams({ branch: "main", head_sha: input.revision, per_page: "100" }).toString();
+  const response = await (input.fetch ?? fetch)(url, { headers: { authorization: `Bearer ${input.token}`, accept: "application/vnd.github+json", "x-github-api-version": "2022-11-28" } });
+  if (!response.ok) throw new Error(`GitHub deploy run query returned HTTP ${response.status}`);
+  const body: unknown = await response.json();
+  if (!isRecord(body) || !Array.isArray(body.workflow_runs)) throw new Error("invalid deploy run response");
+  const latest: unknown = body.workflow_runs[0];
+  if (latest === undefined) return null;
+  if (!isRecord(latest) || latest.head_sha !== input.revision || latest.head_branch !== "main"
+    || typeof latest.id !== "number" || !Number.isSafeInteger(latest.id) || typeof latest.status !== "string"
+    || !(latest.conclusion === null || typeof latest.conclusion === "string")) throw new Error("invalid deploy run record");
+  return { id: latest.id, status: latest.status, conclusion: latest.conclusion };
+}
+
 /** Read a deployed resource without invoking it or changing its configuration. */
 export async function describeStudioResource(input: {
   readonly kind: "service" | "job" | "scheduler";

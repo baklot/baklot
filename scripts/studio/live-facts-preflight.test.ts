@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test";
-import { describeStudioResource, readyStudioRevision, studioResourceContainer, studioSchedulerReady } from "./live-facts.ts";
+import { describeStudioResource, latestStudioDeploy, readyStudioRevision, studioResourceContainer, studioSchedulerReady } from "./live-facts.ts";
 
 const service = {
   status: {
@@ -10,6 +10,20 @@ const service = {
 };
 
 describe("preflight resource facts", () => {
+  test("reads the newest deploy for the exact revision without dispatching", async () => {
+    const revision = "a".repeat(40);
+    const fake: typeof fetch = async (input, init) => {
+      expect(init?.method).toBeUndefined();
+      const url = new URL(String(input));
+      expect(url.searchParams.get("head_sha")).toBe(revision);
+      expect(url.searchParams.get("branch")).toBe("main");
+      return Response.json({ workflow_runs: [{ id: 1, head_sha: revision, head_branch: "main", status: "completed", conclusion: "success" }] });
+    };
+    expect(await latestStudioDeploy({ repository: "owner/repo", revision, token: "test", fetch: fake })).toEqual({ id: 1, status: "completed", conclusion: "success" });
+    const wrong: typeof fetch = async () => Response.json({ workflow_runs: [{ id: 1, head_sha: "b".repeat(40), head_branch: "main", status: "completed", conclusion: "success" }] });
+    await expect(latestStudioDeploy({ repository: "owner/repo", revision, token: "test", fetch: wrong })).rejects.toThrow("invalid deploy run record");
+  });
+
   test("reads a service without invoking or modifying it", async () => {
     let args: readonly string[] = [];
     const result = await describeStudioResource({ kind: "service", name: "studio", project: "project-id", region: "us-central1", run: async (call) => { args = call; return JSON.stringify(service); } });
