@@ -238,7 +238,7 @@ export async function run(_stack: LaneStack): Promise<readonly string[]> {
     const sweepStack = async (release: StudioGateRelease): Promise<StudioLocalStack> => {
       // The deploy's own revoke step records this run before the stack serves: every earlier stack is superseded from here on, as an earlier revision is on a real rollout.
       const runId = String(++deployRun);
-      await revokeHoldAttestation({ db, database: studioDatabaseIdentity(LANE_PROJECT, STUDIO_DEPLOYED_DATABASE), project: LANE_PROJECT, deploy: { runId, attempt: "1" }, print: () => undefined, clock });
+      await revokeHoldAttestation({ db, database: studioDatabaseIdentity(LANE_PROJECT, STUDIO_DEPLOYED_DATABASE), project: LANE_PROJECT, deploy: { runId, attempt: "1" }, releaseKey: studioDigest(release), print: () => undefined, clock });
       const stack = await startStudioLocalStack({ db, vaultMaster, accounts: [SWEEP_OWNER], release, media, sourceRevision: LANE_REVISION, rolloutId: `c${LANE_REVISION.slice(0, 12)}-${runId}-1` });
       Object.assign(stack.deps.clock, { now: () => sweepClock.now });
       sweepStacks.push(stack);

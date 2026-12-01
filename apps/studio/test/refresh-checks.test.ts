@@ -3,9 +3,10 @@ import { describe, expect, test } from "bun:test";
 import { grantTestSpend, withSpendGrant } from "../../../packages/core/src/spend-authority.ts";
 import { STUDIO_DEPENDENCY_GRAPH, type StudioEvidenceNode } from "../../../packages/pipeline/src/hosted/studio/dependency-graph.ts";
 import { editorialRenderIndexPath } from "../../../packages/pipeline/src/hosted/studio/editorial/renders.ts";
-import { studioDigest } from "../../../packages/pipeline/src/hosted/studio/contract.ts";
+import { CUT_UNIT, studioDigest } from "../../../packages/pipeline/src/hosted/studio/contract.ts";
+import { advanceCutGates } from "../../../packages/pipeline/src/hosted/studio/editorial/gates.ts";
 import { STUDIO_GATE_ACTION_KIND } from "../../../packages/pipeline/src/hosted/studio/kind.ts";
-import { hostedAccountKey, type Action, type StateDatabase, type StateTransaction } from "../../../packages/pipeline/src/hosted/production-state.ts";
+import { hostedAccountKey, hostedActionPath, type Action, type StateDatabase, type StateTransaction } from "../../../packages/pipeline/src/hosted/production-state.ts";
 import { createIsProvenFromRegistry, loadControlsRegistry } from "../../../packages/core/src/measurability.ts";
 import type { StudioGateRelease } from "../../../packages/core/src/studio/gate-release.ts";
 import { MemoryStateDatabase } from "../../../packages/pipeline/src/hosted/memory-state.ts";
@@ -16,8 +17,7 @@ import { assemblyEditJudge } from "../../../packages/pipeline/src/hosted/studio/
 import type { StudioMeasurePort, StudioMeasureRequest } from "../../../packages/pipeline/src/hosted/studio/instruments/media/port.ts";
 import { owedStudioFreeChecks } from "../../../packages/pipeline/src/hosted/studio/loop.ts";
 import { StudioWorkStopped } from "../../../packages/pipeline/src/hosted/studio/resume-hold.ts";
-import { StudioRefreshDeferred, StudioRefreshIncomplete, StudioRefreshWaiting } from "../../../packages/pipeline/src/hosted/studio/work-index.ts";
-import { resumedHold } from "../../../packages/pipeline/test/studio/fixtures/hold.ts";
+import { StudioRefreshDeferred, StudioRefreshIncomplete } from "../../../packages/pipeline/src/hosted/studio/work-index.ts";
 import { ADDRESS, claimAction, clock, FLOW_TAKE_FRAMES, generate, lockIntent, OPTIONS, passAllShots, passAssembly, passAudio, passCutLock, runtimeOf, seedWorld, takeRefs, writeCut, type Spend } from "../../../packages/pipeline/test/studio/fixtures/produce-flow.ts";
 import { seedF3 } from "../../../packages/pipeline/test/studio/fixtures/produce-production.ts";
 import { fixedAgentReadiness } from "../../../packages/pipeline/test/studio/fixtures/readiness-port.ts";
@@ -73,16 +73,6 @@ describe("the release refresh executor", () => {
     expect((await readOperationLedger(db, ADDRESS.accountId, ADDRESS.productionId)).length).toBe(operations);
     // A second pass finds nothing owed and does nothing.
     await refresh(db, ADDRESS, options);
-  }, 120_000);
-
-  test("a pass that leaves a check owed under a work epoch waits for the owner: no check can be enqueued, so the sweep records that and does not fail or retry it", async () => {
-    const { db, studio, refresh } = await stale();
-    const epoch = await resumedHold(db, ADDRESS);
-    const owed = await owedOf(db, studio);
-    expect(owed.length).toBeGreaterThan(0);
-    await expect(refresh(db, ADDRESS, { untilMs: clock() + 60_000, expectedEpoch: epoch })).rejects.toBeInstanceOf(StudioRefreshWaiting);
-    // Nothing ran: the same checks are still owed.
-    expect(await owedOf(db, studio)).toEqual(owed);
   }, 120_000);
 
   test("defers a pass whose deadline has passed, starting nothing", async () => {
@@ -175,6 +165,38 @@ describe("the finished render's evidence reaches the assembly check when the ref
     // It decides: the check is not advisory, so the displayed gate status can follow it.
     expect(evidence[0]?.decides).not.toBe(false);
     expect(JSON.stringify(after.review)).toBe(reviewBefore);
+  }, 300_000);
+
+  // Finding 11: a release refresh withdraws an obsolete queued check by deleting it. An editorial advance that read the action a moment earlier then loses its claim.
+  test("[R4-11] an editorial advance whose observed cut gate is deleted between its lookup and its claim evaluates again and the lock is decided", async () => {
+    const spend: Spend = (run) => withSpendGrant(grantTestSpend(), run);
+    const { db, release } = await seedWorld({ editorialPolicy: true });
+    await lockIntent(db, release);
+    await passAllShots(db, runtimeOf(release, spend), release);
+    await passAudio(db, release);
+    const takes = await takeRefs(db, ["SH02", "SH03", "SH04"]);
+    await writeCut(db, takes);
+    await passCutLock(db, release, takes);
+    const moved = movedPins(release, "cut", ["cut_lock"], "release-b");
+    // The check is queued under the new pins and not yet claimed: the action the advance will find.
+    const queued = await enqueueStudioGateAction(db, ADDRESS, { unit: CUT_UNIT, gate: "cut_lock", authority: "instrument", cost: "free" }, { ...OPTIONS, release: moved });
+    let deleted = false;
+    const racing: StateDatabase = {
+      get: async <T>(path: string) => {
+        const found = await db.get<T>(path);
+        if (!deleted && found !== null && path === hostedActionPath(ADDRESS.accountId, queued.action.id)) { deleted = true; await db.transaction(async (tx) => tx.delete(path)); }
+        return found;
+      },
+      listActions: (key, id) => db.listActions(key, id),
+      transaction: (body) => db.transaction(body),
+    };
+    const studio: StudioRuntime = { ...studioOf(db, moved), db: racing, editJudge: assemblyEditJudge };
+    await advanceCutGates(studio, ADDRESS);
+    expect(deleted).toBe(true);
+    const view = await readStudioProductionView(db, ADDRESS, moved);
+    const live = view.evaluation?.units.find((unit) => unit.unit.id === "cut")?.instrumentBindings["cut_lock"]?.free;
+    const evidence = (view.run?.evidence ?? []).filter((item) => item.unitId === "cut" && item.gate === "cut_lock" && item.authority === "instrument" && studioDigest(item.binding) === studioDigest(live));
+    expect(evidence).toHaveLength(1);
   }, 300_000);
 });
 

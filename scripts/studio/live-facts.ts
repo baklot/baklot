@@ -4,6 +4,7 @@ import { isRecord } from "../../packages/bridge/src/validation.ts";
 import type { StateDatabase } from "../../packages/pipeline/src/hosted/production-state.ts";
 import { studioDigest } from "../../packages/pipeline/src/hosted/studio/contract.ts";
 import { STUDIO_GATE_RELEASE } from "../../packages/pipeline/src/hosted/studio/release-data.ts";
+import { parseStudioReleaseIncarnation, STUDIO_RELEASE_INCARNATION_PATH, studioReleaseIncarnationId } from "../../packages/pipeline/src/hosted/studio/hold-writer-cutover.ts";
 import { studioReleaseRefreshPath } from "../../packages/pipeline/src/hosted/studio/work-index.ts";
 
 /**
@@ -83,23 +84,32 @@ export async function latestSweepReport(input: {
   return null;
 }
 
-/** Where one release's refresh scan stands: not started, finished a quiet cycle, or still working through accounts and retries. */
+/** Where one release's refresh scan stands: not started, finished a quiet cycle, or still working through accounts and retries. `incarnation` is the one that wrote the cursor. */
 export async function releaseRefreshCursor(db: StateDatabase, releaseKey: string): Promise<{
   readonly state: "absent" | "complete" | "partial";
   readonly cycle: number;
   readonly refreshed: number;
   readonly pending: number;
+  readonly waiting: number;
+  readonly incarnation: string | null;
 }> {
   const stored = await db.get<unknown>(studioReleaseRefreshPath(releaseKey));
-  if (stored === null) return { state: "absent", cycle: 0, refreshed: 0, pending: 0 };
+  if (stored === null) return { state: "absent", cycle: 0, refreshed: 0, pending: 0, waiting: 0, incarnation: null };
   if (!isRecord(stored)) throw new Error("releaseRefreshCursor: the stored cursor is not an object");
   // The first cursor format carried no counts; its scan restarts under the second, so it reads as not complete.
-  if (stored["format"] === "studio-release-refresh-v1") return { state: "partial", cycle: 0, refreshed: 0, pending: 0 };
-  const { format, releaseKey: storedKey, cycle, refreshed, pending, complete } = stored;
+  if (stored["format"] === "studio-release-refresh-v1") return { state: "partial", cycle: 0, refreshed: 0, pending: 0, waiting: 0, incarnation: null };
+  const { format, releaseKey: storedKey, cycle, refreshed, pending, waiting, complete, incarnation } = stored;
   if (format !== "studio-release-refresh-v2" || storedKey !== releaseKey || typeof complete !== "boolean"
     || typeof cycle !== "number" || !Number.isSafeInteger(cycle) || typeof refreshed !== "number" || !Number.isSafeInteger(refreshed)
-    || typeof pending !== "number" || !Number.isSafeInteger(pending)) {
+    || typeof pending !== "number" || !Number.isSafeInteger(pending)
+    || typeof waiting !== "number" || !Number.isSafeInteger(waiting) || typeof incarnation !== "string") {
     throw new Error("releaseRefreshCursor: the stored cursor is not a release refresh cursor for this key");
   }
-  return { state: complete ? "complete" : "partial", cycle, refreshed, pending };
+  return { state: complete ? "complete" : "partial", cycle, refreshed, pending, waiting, incarnation };
+}
+
+/** The release incarnation the deploy's revoke step recorded: the release key it started under and its id. Null when none is recorded or it does not parse. */
+export async function releaseIncarnation(db: StateDatabase): Promise<{ readonly releaseKey: string; readonly id: string } | null> {
+  const parsed = parseStudioReleaseIncarnation(await db.get<unknown>(STUDIO_RELEASE_INCARNATION_PATH));
+  return parsed === null ? null : { releaseKey: parsed.releaseKey, id: studioReleaseIncarnationId(parsed) };
 }
