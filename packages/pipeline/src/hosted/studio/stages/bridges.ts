@@ -16,7 +16,7 @@ import { studioJoinLine, studioJoinsOf, studioPassageLine, studioPlanJoinLabel, 
 import { checkJoinCandidate, joinAgentContext } from "../joins/join-sheet.ts";
 import { UNKNOWN_MAKER } from "../production-stage-support.ts";
 import { studioPlayerMade, type StudioReviewRuntime } from "../review-media.ts";
-import { readStudioProductionFrame, studioNothingMade, type StudioBlock } from "../stage-view.ts";
+import { readStudioProductionFrame, readStudioStageView, studioNothingMade, type StudioBlock } from "../stage-view.ts";
 import type { StudioPerson, StudioRuntime } from "../contract.ts";
 import { STUDIO_GATE_RELEASE } from "../release-data.ts";
 import type { StudioReads } from "../views.ts";
@@ -34,18 +34,19 @@ function noJoinsLine(cut: JoinlessCut | null): string {
  if (cut === "locked") return "First cut was made with straight cuts, and the picture is locked.";
  return "First cut was made with straight cuts.";
 }
-/**
- * Where a cut with no joins stands, read from the production frame. A note on Cut review requests a join only while First cut is
- * accepted and Cut review waits for the owner. A passed Cut review is the locked picture, and it has no route back.
- */
+/** Read the owner's selected Cut review, including its decision and player readiness, before offering its Send back route. */
 async function joinlessCut(rt: StudioRuntime, address: StudioAddress, reads: StudioReads, hasTimeline: boolean): Promise<JoinlessCut | null> {
  if (!hasTimeline) return null;
  const owner: StudioPerson = { kind: "person", accountId: address.accountId };
- const stages = (await readStudioProductionFrame(rt, address, owner, { reads, hasPasskey: false, timeZone: "UTC" })).phases.flatMap((phase) => phase.stages);
+ // A passkey can be set up on Cut review; this checks the other conditions for its owner's Send back route.
+ const options = { reads, hasPasskey: true, timeZone: "UTC" };
+ const stages = (await readStudioProductionFrame(rt, address, owner, options)).phases.flatMap((phase) => phase.stages);
  const cut = stages.find((stage) => stage.id === "cut");
  const review = stages.find((stage) => stage.id === "cut-review");
  if (review?.stamp === "passed") return "locked";
- return cut?.word === "Accepted" && review?.stamp === "waiting_human" ? "open" : "other";
+ if (cut?.word !== "Accepted") return "other";
+ const selected = await readStudioStageView(rt, address, owner, "cut-review", options);
+ return selected.call.kind === "decide" && selected.call.sendBack.enabled ? "open" : "other";
 }
 const clip = (value: string): string => [...value].slice(0, TEXT).join("");
 
