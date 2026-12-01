@@ -46,6 +46,18 @@ export function isStudioConsentHeldLine(line: string | null | undefined): boolea
 }
 export const STUDIO_RECORDING_WORK_HELD_DETAIL = "A recording this work uses no longer has consent. Nothing was sent.";
 export const STUDIO_RECORDING_RESULT_HELD_DETAIL = "A recording this work used no longer has consent, so its result is held. It had already been sent.";
+export const STUDIO_RECORDING_CLOSED_WORK_HELD_DETAIL = "A recording this work uses is held until recording opens on the studio. Nothing was sent.";
+export const STUDIO_RECORDING_CLOSED_RESULT_HELD_DETAIL = "A recording this work used is held until recording opens on the studio, so its result is held. It had already been sent.";
+/** The detail a work's consent hold carries. A closed gate and a withdrawn or missing consent each say what is true, before and after a send. */
+export function studioConsentWorkHeldDetail(reason: StudioConsentHeldReason, sent: boolean): string {
+  if (reason === "recordings_closed") return sent ? STUDIO_RECORDING_CLOSED_RESULT_HELD_DETAIL : STUDIO_RECORDING_CLOSED_WORK_HELD_DETAIL;
+  return sent ? STUDIO_RECORDING_RESULT_HELD_DETAIL : STUDIO_RECORDING_WORK_HELD_DETAIL;
+}
+/** True for any detail a consent hold of a work carries, so a caller compares the hold and not its words. */
+export function isStudioConsentWorkHeldDetail(detail: string | null | undefined): boolean {
+  return detail === STUDIO_RECORDING_WORK_HELD_DETAIL || detail === STUDIO_RECORDING_RESULT_HELD_DETAIL
+    || detail === STUDIO_RECORDING_CLOSED_WORK_HELD_DETAIL || detail === STUDIO_RECORDING_CLOSED_RESULT_HELD_DETAIL;
+}
 
 export type StudioConsentFence =
   | { readonly medium: "picture" }

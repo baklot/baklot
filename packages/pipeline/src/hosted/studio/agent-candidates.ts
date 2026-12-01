@@ -20,7 +20,8 @@ import { prepareStudioArtifactRevision, prepareStudioArtifactWrite, StudioArtifa
 import { studioContentLineage } from "./audio/lineage.ts";
 import type { StudioArtifactLineage } from "./audio/lineage-classes.ts";
 import { studioAudioReviewSourceScope, type StudioAudioConsentScope } from "./audio/consent.ts";
-import { assertStudioConsentFence, prepareStudioConsentFence, prepareStudioDecisionConsent, STUDIO_RECORDING_HELD_LINE, STUDIO_RECORDING_WORK_HELD_DETAIL, withStudioConsentClearance, writeStudioDecision, type StudioDecisionSubject } from "./audio/consent-fence.ts";
+import { assertStudioConsentFence, prepareStudioConsentFence, prepareStudioDecisionConsent, studioConsentStageHeldLine, withStudioConsentClearance, writeStudioDecision, type StudioDecisionSubject } from "./audio/consent-fence.ts";
+import { studioRecordingsThrough } from "./audio/recording-gate.ts";
 import { applyOperations, studioAfterChange, studioStaleOf } from "./change.ts";
 import { productionMedium, readStudioCommission } from "./commission-store.ts";
 import { isStudioEditorialStage, newStudioCallBudget, STUDIO_EDITORIAL_PRICE_LINE, studioCallBudgetId } from "./call-budget.ts";
@@ -96,14 +97,14 @@ export async function assertAgentCompletion(tx: StateTransaction, rt: StudioRunt
 
 /** Fence every publication transaction, including immutable pages staged before the result commit. */
 export function fencedAgentResultDatabase(db: StateDatabase, address: StudioAddress, epoch: string | null): StateDatabase {
-  return {
+  return studioRecordingsThrough<StateDatabase>({
     get: db.get.bind(db),
     listActions: db.listActions.bind(db),
     transaction: (body) => db.transaction(async (tx) => {
       await assertStudioWorkActive(tx, address, epoch);
       return body(tx);
     }),
-  };
+  }, db);
 }
 function transactionRuntime(rt: StudioRuntime, tx: StateTransaction): StudioRuntime {
   const db: StateDatabase = {
@@ -111,6 +112,7 @@ function transactionRuntime(rt: StudioRuntime, tx: StateTransaction): StudioRunt
     transaction: <T>(body: (transaction: StateTransaction) => Promise<T>): Promise<T> => body(tx),
     listActions: () => { throw new StateConflict("action listing is unavailable inside this transaction"); },
   };
+  studioRecordingsThrough(db, rt.db);
   return { ...rt, db };
 }
 function answerVersion(work: StudioAgentWorkRecord, medium: StudioMedium): number {
@@ -310,6 +312,7 @@ async function candidateViewState(rt: StudioRuntime, address: StudioAddress, can
     transaction: db.transaction.bind(db),
     listActions: db.listActions.bind(db),
   };
+  studioRecordingsThrough(replay, db);
   let material: StudioAgentContextResult | null = null;
   try { material = await assembleAgentContext({ ...rt, db: replay }, address, work, ports, expectedEpoch === undefined ? undefined : { expectedEpoch }); }
   catch (error) {
@@ -320,8 +323,9 @@ async function candidateViewState(rt: StudioRuntime, address: StudioAddress, can
   const matches = material?.kind === "ready" && canonicalStateJson(material.context) === canonicalStateJson(candidate.context);
   const held = !matches;
   if (!allowHeld && held) {
-    if (material?.kind === "held" && material.detail === STUDIO_RECORDING_WORK_HELD_DETAIL) {
-      throw new StudioStageCallRefused("not_ready", STUDIO_RECORDING_HELD_LINE, STUDIO_RECORDING_HELD_LINE);
+    if (material?.kind === "held" && material.refusal !== undefined) {
+      const line = studioConsentStageHeldLine(material.refusal.reason);
+      throw new StudioStageCallRefused("not_ready", line, line);
     }
     throw new StudioStageCallRefused("view_changed", "the candidate's inputs moved");
   }

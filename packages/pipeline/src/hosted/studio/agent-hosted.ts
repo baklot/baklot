@@ -9,7 +9,8 @@ import { StudioAdmissionHeld } from "./admission.ts";
 import { AGENT_WORK_ATTEMPT_LIMIT } from "./agent-answers.ts";
 import { studioHostedWorkCeiling } from "./agent-ceiling.ts";
 import { assembleAgentContext, STUDIO_AGENT_REVIEW_NOT_READY } from "./agent-context.ts";
-import { prepareStudioConsentFence, StudioConsentHeld, STUDIO_RECORDING_RESULT_HELD_DETAIL, STUDIO_RECORDING_WORK_HELD_DETAIL } from "./audio/consent-fence.ts";
+import { prepareStudioConsentFence, StudioConsentHeld, studioConsentWorkHeldDetail } from "./audio/consent-fence.ts";
+import { studioRecordingsThrough } from "./audio/recording-gate.ts";
 import { instructionsFor, type StudioAgentSubjectMaker } from "./agent-instructions.ts";
 import { agentRowMakers } from "./agent-makers.ts";
 import type { StudioAgentOutput, StudioAgentReviewSourcePort, StudioAgentWorkRecord, StudioHostedExecutor } from "./agent-ports.ts";
@@ -165,7 +166,7 @@ export function createHostedAgentExecutor(options: StudioHostedAgentExecutorOpti
   return {
     async run(rt, address, work, context) {
       // Set when an answer is ready: a withdrawal that commits before the candidate does holds the work, rather than failing the run.
-      const completion: { hold?: (lease: AgentWorkLease) => Promise<void> } = {};
+      const completion: { hold?: (lease: AgentWorkLease, reason: StudioConsentHeld["reason"]) => Promise<void> } = {};
       // A recorded send matters even when its answer failed validation.
       let hadSubmission = false;
       const output = await context.withWorkLease(async (lease): Promise<StudioAgentOutput | null> => {
@@ -320,14 +321,14 @@ export function createHostedAgentExecutor(options: StudioHostedAgentExecutorOpti
               if (currentAction.studioWorkId === undefined) tx.set(path, { ...currentAction, studioWorkId: currentWork.workId });
             });
           }
-          const claimDb: StateDatabase = ignoredHeld === null ? rt.db : {
+          const claimDb: StateDatabase = ignoredHeld === null ? rt.db : studioRecordingsThrough({
             get: rt.db.get.bind(rt.db),
             listActions: rt.db.listActions.bind(rt.db),
             transaction: <T>(body: (tx: StateTransaction) => Promise<T>) => rt.db.transaction(async (tx) => {
               await assertIgnoredHeld(tx);
               return body(tx);
             }),
-          };
+          }, rt.db);
           const claimRepository = ignoredHeld === null ? repository : new ProductionRepository(claimDb, address.accountId, {
             ...(rt.clock ? { clock: rt.clock } : {}), maxClockSkewMs: rt.maxClockSkewMs,
           });
@@ -438,9 +439,9 @@ export function createHostedAgentExecutor(options: StudioHostedAgentExecutorOpti
             const result = { workId: work.workId, kind: instructions.answerSchemaName === "agent_read" ? "read" as const : instructions.answerSchemaName === "agent_generation" ? "generation_request" as const : "made" as const, ...outcome.value, answerDigest: outcome.answerDigest, executor } satisfies StudioAgentOutput;
             if (gate) actionLease = await repository.renew(address.productionId, production.revision, activeLease(), AGENT_STUDIO_LEASE_MS);
             else await close("completed");
-            completion.hold = async (currentLease) => {
+            completion.hold = async (currentLease, reason) => {
               await close("binding_unavailable");
-              await holdAgentWork(rt, address, { ...transition, lease: currentLease, reason: "binding_unavailable", detail: STUDIO_RECORDING_RESULT_HELD_DETAIL });
+              await holdAgentWork(rt, address, { ...transition, lease: currentLease, reason: "binding_unavailable", detail: studioConsentWorkHeldDetail(reason, true) });
             };
             return result;
           }
@@ -460,7 +461,7 @@ export function createHostedAgentExecutor(options: StudioHostedAgentExecutorOpti
         } catch (error) {
           if (error instanceof StudioWorkStopped) throw error;
           await assertStudioWorkActive(rt.db, address, lease.workEpoch ?? null);
-          if (error instanceof StudioConsentHeld) return hold("binding_unavailable", hadSubmission ? STUDIO_RECORDING_RESULT_HELD_DETAIL : STUDIO_RECORDING_WORK_HELD_DETAIL);
+          if (error instanceof StudioConsentHeld) return hold("binding_unavailable", studioConsentWorkHeldDetail(error.reason, hadSubmission));
           if (error instanceof HeldFollowOnChanged) {
             await close("held_follow_on_changed", true);
             await releaseAgentWorkClaim(rt, address, transition);
@@ -476,7 +477,9 @@ export function createHostedAgentExecutor(options: StudioHostedAgentExecutorOpti
         catch (error) {
           // A withdrawal committed between the answer and its candidate holds the work, as it does at every other check in this executor.
           if (!(error instanceof StudioConsentHeld) || !completion.hold) throw error;
-          await context.withWorkLease(completion.hold);
+          const { reason } = error;
+          const hold = completion.hold;
+          await context.withWorkLease((currentLease) => hold(currentLease, reason));
         }
       }
     },

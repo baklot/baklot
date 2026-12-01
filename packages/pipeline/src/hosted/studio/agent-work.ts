@@ -26,7 +26,8 @@ import { readStudioAgentReviewSource } from "./agent-review-source.ts";
 import type { StudioAgentReviewSourcePort } from "./agent-ports.ts";
 import type { StudioStoredMedia } from "./media-ports.ts";
 import { captureStudioAudioConsent } from "./audio/consent.ts";
-import { assertStudioConsentFence, prepareStudioConsentFence, StudioConsentHeld, STUDIO_RECORDING_RESULT_HELD_DETAIL, STUDIO_RECORDING_WORK_HELD_DETAIL, type StudioConsentFence } from "./audio/consent-fence.ts";
+import { assertStudioConsentFence, isStudioConsentWorkHeldDetail, prepareStudioConsentFence, StudioConsentHeld, type StudioConsentFence } from "./audio/consent-fence.ts";
+import { studioRecordingsThrough } from "./audio/recording-gate.ts";
 import { studioAudioPlanSources } from "./audio/plan-provenance.ts";
 import { studioGrantedMediaFrom } from "./media-store.ts";
 import { assembleAgentContext, effectiveSources, STUDIO_AGENT_REVIEW_NOT_READY, studioAgentGateNodes, studioAgentInputAccepted, studioAgentMediaOwner, studioAgentRequiredInputs, studioAgentStageScope, type StudioAgentConsentFence, type StudioAgentContextPart } from "./agent-context.ts";
@@ -83,8 +84,7 @@ function workEntry(work: StudioAgentWorkRecord): StudioAgentWorkIndex["open"][nu
 }
 function checkedWork(value: unknown): StudioAgentWorkRecord { return studioAgentWorkRecordSchema.parse(value); }
 function recordingConsentHeld(work: StudioAgentWorkRecord): boolean {
-  return work.state === "held" && work.hold?.reason === "binding_unavailable"
-    && (work.hold.detail === STUDIO_RECORDING_WORK_HELD_DETAIL || work.hold.detail === STUDIO_RECORDING_RESULT_HELD_DETAIL);
+  return work.state === "held" && work.hold?.reason === "binding_unavailable" && isStudioConsentWorkHeldDetail(work.hold.detail);
 }
 function assertRunner(index: StudioAgentWorkIndex, lease: AgentRunnerLease | undefined, now: number, skew: number): void {
   if (!lease || !index.runner || index.runner.executionNonce !== lease.executionNonce || index.runner.expiresAtMs !== lease.expiresAtMs || (index.runner.workEpoch ?? null) !== (lease.workEpoch ?? null) || lease.expiresAtMs <= now + skew) throw new StateConflict("stale or expired runner lease");
@@ -2051,6 +2051,7 @@ function observeAgentPreview(rt: StudioRuntime, address: StudioAddress): { reado
   };
   // The preview's source port must be a database-only selector. Do not expose
   // the media store, which could otherwise read GCS while preparing a preview.
+  studioRecordingsThrough(db, rt.db);
   const { media: _media, ...withoutMedia } = rt;
   const runtime: StudioRuntime = { ...withoutMedia, db };
   return { runtime, observed };

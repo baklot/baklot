@@ -1845,6 +1845,45 @@ function inheritedOf(projection: StudioProjection, stage: StageProjection): Stud
   return result;
 }
 
+type HeldStage = Pick<StudioStageView,
+  "stage" | "status" | "version" | "call" | "made" | "madeWhen" | "notes" | "tools" | "agents" | "detailsNote" |
+  "versions" | "files" | "inherited" | "share" | "change" | "viewDigest"> & { readonly candidate?: StudioCandidatePreview | null };
+
+/** The public digest of a held view: the digest of the view as it is shown, without its own digest field. */
+function withPublicDigest<T extends { readonly viewDigest: string }>(held: T): T {
+  const { viewDigest: _originalDigest, ...publicView } = held;
+  return { ...held, viewDigest: studioDigest(publicView) };
+}
+
+/**
+ * A closed recording gate holds the stage. Recording keeps the closure line and one row per take, with no words, player or upload. Any other
+ * stage says its words are withheld until recording opens on the studio.
+ */
+function closedRecordingHeld<T extends HeldStage>(view: T, state: StudioBindingState): T {
+  const recording = view.stage.id === "voice";
+  const line = recording ? STUDIO_RECORDINGS_CLOSED_LINE : studioConsentHeldLine("recordings_closed");
+  const blocks: StudioBlock[] = [{ type: "read", text: line }];
+  if (recording) {
+    const set = state.artifacts.get("recording-set");
+    const parsed = set === undefined ? null : validateRecordingSet(set.content);
+    if (parsed !== null && !parsed.valid) throw new StateValueIntegrityError("the recording set does not match its document schema");
+    const rows = (parsed?.value.items ?? []).map((item) => item.file === null ? [item.recordingId, "Not recorded", ""] : [item.recordingId, "Held", STUDIO_RECORDINGS_CLOSED_WORDS]);
+    if (rows.length > 0) blocks.push({ type: "table", head: ["Recording", "Consent", "Words"], rows });
+  }
+  const held = {
+    ...view,
+    version: null,
+    status: { stamp: "held", word: "Held", line, links: [], engine: null },
+    call: { kind: "waiting", line, question: null, target: null, invite: null, links: [] },
+    made: { kind: "document", madeBy: null, blocks },
+    madeWhen: null, notes: [], tools: [], agents: [], detailsNote: [], versions: [], files: [],
+    inherited: [], share: null, change: null,
+    ...(view.candidate === undefined ? {} : { candidate: null }),
+    viewDigest: "",
+  } as T;
+  return withPublicDigest(held);
+}
+
 /**
  * Hold uncovered material while keeping an independently covered audio candidate and the owner's recovery controls available.
  * A block can combine several documents, so a held input suppresses the notes, reads and details that accompany it.
@@ -1989,10 +2028,11 @@ export async function prepareStudioStageDocumentHold<T extends Pick<StudioStageV
     if (snapshot.medium === "picture") return { kind: "project" as const, copy: await captureStudioCopiedConsent(rt.db, address.accountId, artifact.revision) };
     return { kind: "production" as const, ref: artifact.revision };
   }));
-  const historyCovered = async (reader: Pick<StateDatabase, "get">, item: typeof history[number], at: string): Promise<boolean> => {
-    if (item.kind === "missing") return snapshot.medium === "picture";
-    if (item.kind === "project") return (await studioCopiedConsent(reader, item.copy, at)).covered;
-    return snapshot.medium === "picture" || (await studioAudioReviewConsent(reader, address, at, snapshot, { refs: [item.ref], digests: [] })).covered;
+  const rightsMissing: StudioRecordingConsent = { covered: false, reason: "rights_missing", withdrawnAt: null };
+  const historyConsent = async (reader: Pick<StateDatabase, "get">, item: typeof history[number], at: string): Promise<StudioRecordingConsent> => {
+    if (item.kind === "missing") return snapshot.medium === "picture" ? { covered: true } : rightsMissing;
+    if (item.kind === "project") return studioCopiedConsent(reader, item.copy, at);
+    return snapshot.medium === "picture" ? { covered: true } : studioAudioReviewConsent(reader, address, at, snapshot, { refs: [item.ref], digests: [] });
   };
   const check = async (reader: Pick<StateDatabase, "get">): Promise<StudioRecordingConsent> => {
     const at = new Date((rt.clock ?? Date.now)()).toISOString();
@@ -2006,7 +2046,7 @@ export async function prepareStudioStageDocumentHold<T extends Pick<StudioStageV
   };
   if (snapshot.medium === "audio") {
     // The fence imports the stage registry, which is still initializing when stage modules first load.
-    const { STUDIO_RECORDING_HELD_LINE, studioRecordingHeldVersionLine } = await import("./audio/consent-fence.ts");
+    const { studioConsentStageHeldLine, studioRecordingHeldVersionLine } = await import("./audio/consent-fence.ts");
     let candidateScope: { readonly refs: readonly ArtifactRef[]; readonly digests: readonly string[]; readonly held?: true } | null = null;
     if (view.candidate?.kind === "made") {
       try {
@@ -2022,35 +2062,44 @@ export async function prepareStudioStageDocumentHold<T extends Pick<StudioStageV
     if (candidateSnapshot !== null && (candidateSnapshot.medium !== "audio" || candidateSnapshot.fence !== expectedFence)) {
       throw new StudioStageCallRefused("view_changed", "the stage changed while it was being read");
     }
-    const candidateCovered = async (reader: Pick<StateDatabase, "get">, at: string): Promise<boolean> =>
-      candidateScope !== null && candidateScope.held !== true && candidateSnapshot !== null
-      && (await studioAudioReviewConsent(reader, address, at, candidateSnapshot, candidateScope)).covered;
+    // No candidate is covered by nothing to hold; a candidate with no readable lineage is held on rights.
+    const candidateConsent = async (reader: Pick<StateDatabase, "get">, at: string): Promise<StudioRecordingConsent> => {
+      if (candidateScope === null) return { covered: true };
+      if (candidateScope.held === true || candidateSnapshot === null) return rightsMissing;
+      return studioAudioReviewConsent(reader, address, at, candidateSnapshot, candidateScope);
+    };
     const result = await rt.db.transaction(async (tx) => {
       const at = new Date((rt.clock ?? Date.now)()).toISOString();
       const bound = await check(tx);
-      const candidate = await candidateCovered(tx, at);
-      const visible = bound ? candidateScope === null || candidate : candidate;
-      return { bound, candidate, visible, history: visible ? await Promise.all(history.map((item) => historyCovered(tx, item, at))) : [] };
+      const candidate = await candidateConsent(tx, at);
+      const candidateOk = candidateScope !== null && candidate.covered;
+      const visible = bound.covered ? candidateScope === null || candidateOk : candidateOk;
+      return { bound, candidate, candidateOk, visible, history: visible ? await Promise.all(history.map((item) => historyConsent(tx, item, at))) : [] };
     });
     const assertCurrent = async (reader: Pick<StateDatabase, "get">): Promise<void> => {
       if (!result.visible) return;
       const at = new Date((rt.clock ?? Date.now)()).toISOString();
-      if ((result.bound && !(await check(reader))) || (result.candidate && !(await candidateCovered(reader, at)))) {
+      if ((result.bound.covered && !(await check(reader)).covered) || (result.candidateOk && !((await candidateConsent(reader, at)).covered))) {
         throw new StudioStageCallRefused("view_changed", "the stage changed while it was being read");
       }
       for (const [index, allowed] of result.history.entries()) {
-        if (allowed && !(await historyCovered(reader, history[index]!, at))) {
+        if (allowed.covered && !(await historyConsent(reader, history[index]!, at)).covered) {
           throw new StudioStageCallRefused("view_changed", "the stage changed while it was being read");
         }
       }
     };
-    if (result.bound && result.visible) {
-      return { view: { ...view, versions: view.versions.filter((_, index) => result.history[index]) }, assertCurrent };
+    if (result.bound.covered && result.visible) {
+      return { view: { ...view, versions: view.versions.filter((_, index) => result.history[index]?.covered) }, assertCurrent };
     }
-    if (result.candidate) {
-      const heldVersions = new Set(view.versions.filter((_, index) => !result.history[index]).map((item) => item.version));
-      if (heldVersions.size === 0 && view.version !== null) heldVersions.add(view.version);
-      const lines = [...heldVersions].map(studioRecordingHeldVersionLine);
+    if (result.candidateOk) {
+      // The current version is held on its own consent; earlier versions keep their own. Each names the reason it is held.
+      const heldVersions = new Map<number, StudioConsentHeldReason>();
+      view.versions.forEach((item, index) => {
+        const consent = result.history[index];
+        if (consent !== undefined && !consent.covered) heldVersions.set(item.version, consent.reason);
+      });
+      if (!result.bound.covered && heldVersions.size === 0 && view.version !== null) heldVersions.set(view.version, result.bound.reason);
+      const lines = [...heldVersions].map(([version, reason]) => studioRecordingHeldVersionLine(version, reason));
       const made = view.made.kind === "player" ? {
         ...view.made,
         player: {
@@ -2064,11 +2113,15 @@ export async function prepareStudioStageDocumentHold<T extends Pick<StudioStageV
           ...view, made, status: { ...view.status, line: [view.status.line, ...lines].filter(Boolean).join(" ") },
           notes: view.notes.filter((note) => note.madeOn === null && note.anchor === null),
           tools: [], agents: [], files: [], inherited: [], change: null,
-          versions: view.versions.filter((_, index) => result.history[index]),
+          versions: view.versions.filter((_, index) => result.history[index]?.covered),
         },
         assertCurrent,
       };
     }
+    // Nothing of this stage is covered: the held shape names the hold. A closed gate reads as main does; a withdrawn or missing consent keeps its own line.
+    const hold = result.bound.covered ? result.candidate : result.bound;
+    if (hold.covered) throw new StateValueIntegrityError("a held stage has no hold reason");
+    if (hold.reason === "recordings_closed") return { view: closedRecordingHeld(view, state), assertCurrent };
     const uploads = view.stage.id === "voice" && "viewer" in view && view.viewer !== null
       && typeof view.viewer === "object" && "kind" in view.viewer && view.viewer.kind === "owner"
       && (view.made.kind === "document" || view.made.kind === "table" || view.made.kind === "checks" || view.made.kind === "player")
@@ -2082,60 +2135,50 @@ export async function prepareStudioStageDocumentHold<T extends Pick<StudioStageV
       ...(view.call.retry === undefined ? {} : { retry: view.call.retry }),
       ...(view.call.renderRetry === undefined ? {} : { renderRetry: view.call.renderRetry }),
     } : {};
+    const line = studioConsentStageHeldLine(hold.reason);
     const held = {
       ...view, version: null,
-      status: { stamp: "held", word: "Held", line: STUDIO_RECORDING_HELD_LINE, links, engine: null },
-      call: { kind: "waiting", line: STUDIO_RECORDING_HELD_LINE, question: null, target: null, invite: null, links, ...recovery },
-      made: { kind: "document", madeBy: null, blocks: [{ type: "read", text: STUDIO_RECORDING_HELD_LINE }, ...uploads] },
+      status: { stamp: "held", word: "Held", line, links, engine: null },
+      call: { kind: "waiting", line, question: null, target: null, invite: null, links, ...recovery },
+      made: { kind: "document", madeBy: null, blocks: [{ type: "read", text: line }, ...uploads] },
       madeWhen: null, notes: [], tools: [], agents: [], detailsNote: [], versions: [], files: [], inherited: [], share: null, change: null,
       ...(view.candidate === undefined ? {} : { candidate: null }),
       viewDigest: "",
     } as T;
     const ownerCanRecover = owner && (uploads.length > 0 || "confirmMake" in recovery || "retry" in recovery || "renderRetry" in recovery);
     if (ownerCanRecover) return { view: { ...held, viewDigest: view.viewDigest }, assertCurrent };
-    const { viewDigest: _originalDigest, ...publicView } = held;
-    return { view: { ...held, viewDigest: studioDigest(publicView) }, assertCurrent };
+    return { view: withPublicDigest(held), assertCurrent };
   }
   const result = await rt.db.transaction(async (tx) => {
     const consent = await check(tx);
     const at = new Date((rt.clock ?? Date.now)()).toISOString();
-    return { consent, covered: consent.covered, history: consent.covered ? await Promise.all(history.map((item) => historyCovered(tx, item, at))) : [] };
+    return { consent, history: consent.covered ? await Promise.all(history.map((item) => historyConsent(tx, item, at))) : [] };
   });
   const assertCurrent = async (reader: Pick<StateDatabase, "get">): Promise<void> => {
     if (!result.consent.covered) return;
     if (!(await check(reader)).covered) throw new StudioStageCallRefused("view_changed", "the stage changed while it was being read");
     const at = new Date((rt.clock ?? Date.now)()).toISOString();
     for (const [index, allowed] of result.history.entries()) {
-      if (allowed && !(await historyCovered(reader, history[index]!, at))) {
+      if (allowed.covered && !(await historyConsent(reader, history[index]!, at)).covered) {
         throw new StudioStageCallRefused("view_changed", "the stage changed while it was being read");
       }
     }
   };
-  if (result.consent.covered) return { view: { ...view, versions: view.versions.filter((_, index) => result.history[index]) }, assertCurrent };
-  // Recording keeps telling the owner what is happening while it is closed: the closure line and each take's status, with no words, player or upload.
-  const closedRecording = view.stage.id === "voice" && result.consent.reason === "recordings_closed";
-  const holdLine = closedRecording ? STUDIO_RECORDINGS_CLOSED_LINE : studioConsentHeldLine(result.consent.reason);
-  const heldBlocks: StudioBlock[] = [{ type: "read", text: holdLine }];
-  if (closedRecording) {
-    const set = state.artifacts.get("recording-set");
-    const parsed = set === undefined ? null : validateRecordingSet(set.content);
-    if (parsed !== null && !parsed.valid) throw new StateValueIntegrityError("the recording set does not match its document schema");
-    const rows = (parsed?.value.items ?? []).map((item) => item.file === null ? [item.recordingId, "Not recorded", ""] : [item.recordingId, "Held", STUDIO_RECORDINGS_CLOSED_WORDS]);
-    if (rows.length > 0) heldBlocks.push({ type: "table", head: ["Recording", "Consent", "Words"], rows });
-  }
+  if (result.consent.covered) return { view: { ...view, versions: view.versions.filter((_, index) => result.history[index]?.covered) }, assertCurrent };
+  if (result.consent.reason === "recordings_closed") return { view: closedRecordingHeld(view, state), assertCurrent };
+  const holdLine = studioConsentHeldLine(result.consent.reason);
   const held = {
     ...view,
     version: null,
     status: { stamp: "held", word: "Held", line: holdLine, links: [], engine: null },
     call: { kind: "waiting", line: holdLine, question: null, target: null, invite: null, links: [] },
-    made: { kind: "document", madeBy: null, blocks: heldBlocks },
+    made: { kind: "document", madeBy: null, blocks: [{ type: "read", text: holdLine }] },
     madeWhen: null, notes: [], tools: [], agents: [], detailsNote: [], versions: [], files: [],
     inherited: [], share: null, change: null,
     ...(view.candidate === undefined ? {} : { candidate: null }),
     viewDigest: "",
   } as T;
-  const { viewDigest: _originalDigest, ...publicView } = held;
-  return { view: { ...held, viewDigest: studioDigest(publicView) }, assertCurrent };
+  return { view: withPublicDigest(held), assertCurrent };
 }
 
 export async function holdStudioStageDocuments<T extends Pick<StudioStageView,
