@@ -90,52 +90,52 @@ export interface StudioOpenWorkReleaseOptions {
 export async function prepareStudioOpenWorkRelease(tx: StateTransaction, address: StudioAddress, options: StudioOpenWorkReleaseOptions): Promise<(() => void) | null> {
  const key = workKey(address);
  const productionPath = hostedProductionPath(address.accountId, address.productionId);
-  const [stored, currentProduction, obligations, journal, fence, hold, agentIndex, accountOpen, animaticWork, transcriptions, pendingNotices] = await Promise.all([
-   tx.get<StudioOpenWorkIndex>(INDEX_PATH), tx.get<Production>(productionPath), readStudioAfterWork(tx, address),
-   readStudioActJournal(tx, address), readStudioWorkFence(tx, address), readStudioResumeHold(tx, address),
-   readAgentWorkIndex(tx, address), readAgentWorkOpen(tx, address.accountId), tx.get<unknown>(studioAnimaticWorkPath(address)),
-   readStudioTranscriptionJobs(tx, address), hasPendingReviewNotices(tx, address),
-  ]);
-  const rendererWait = currentProduction && !terminalProduction(currentProduction) ? await readStudioRendererWait(tx, address) : [];
-  const index = checkedIndex(stored);
-  const current = index.entries[key];
-  if (options.requireActive !== false && (fence.state !== "active" || fence.epoch !== options.epoch)) return null;
-  if (current === undefined || (options.observedRevision !== undefined && current.revision !== options.observedRevision)) return null;
-  if (!currentProduction || (options.terminal === true && currentProduction.status !== "completed" && currentProduction.status !== "cancelled")) return null;
-  if (obligations && Object.keys(obligations.obligations).length > 0) return null;
+ const [stored, currentProduction, obligations, journal, fence, hold, agentIndex, accountOpen, animaticWork, transcriptions, pendingNotices] = await Promise.all([
+  tx.get<StudioOpenWorkIndex>(INDEX_PATH), tx.get<Production>(productionPath), readStudioAfterWork(tx, address),
+  readStudioActJournal(tx, address), readStudioWorkFence(tx, address), readStudioResumeHold(tx, address),
+  readAgentWorkIndex(tx, address), readAgentWorkOpen(tx, address.accountId), tx.get<unknown>(studioAnimaticWorkPath(address)),
+  readStudioTranscriptionJobs(tx, address), hasPendingReviewNotices(tx, address),
+ ]);
+ const rendererWait = currentProduction && !terminalProduction(currentProduction) ? await readStudioRendererWait(tx, address) : [];
+ const index = checkedIndex(stored);
+ const current = index.entries[key];
+ if (options.requireActive !== false && (fence.state !== "active" || fence.epoch !== options.epoch)) return null;
+ if (current === undefined || (options.observedRevision !== undefined && current.revision !== options.observedRevision)) return null;
+ if (!currentProduction || (options.terminal === true && currentProduction.status !== "completed" && currentProduction.status !== "cancelled")) return null;
+ if (obligations && Object.keys(obligations.obligations).length > 0) return null;
  if (journal && Object.keys(journal.entries).length > 0) return null;
  // A person owed the "review is open" mail keeps the production in discovery until the mail is sent, skipped or refused for good.
  if (pendingNotices && options.ignoreNotices !== true) return null;
-  // An animatic render in flight belongs to the sweep: the deployed job that renders it cannot tell the studio it has finished.
-  if (animaticWork !== null) return null;
-  if (!terminalProduction(currentProduction) && transcriptions !== null && Object.values(transcriptions.jobs).some((job) => job.state !== "done")) return null;
-  if (hold?.state === "released" && hold.wake === "pending") return null;
-  if (!terminalProduction(currentProduction) && rendererWait.length > 0) return null;
-  const studyRequests = await readStudioStudyRequests(tx, address);
-  // Discovery keeps a production with an active study request only until that request has been idle for the whole bound. A
-  // parked request is read by the next Resume, and the next owner act or Resume writes the entry again.
-  const parked = (current.idlePasses ?? 0) >= STUDIO_OPEN_WORK_IDLE_PASSES;
-  if (!terminalProduction(currentProduction) && !parked && studyRequests.some((item) => item.state === "active")) return null;
-  // Queue pins and the account index are read in the same transaction as the clear.
-  // A runner or a launch ticket does not own the work: it can disappear before claiming.
-  const accountIds = accountOpen.items.filter((item) => item.productionId === address.productionId).map((item) => item.workId);
-  const workIds = [...new Set([...agentIndex.open.map((entry) => entry.workId), ...accountIds])];
-  const work = await Promise.all(workIds.map((id) => readAgentWork(tx, address, id)));
-  for (let i = 0; i < workIds.length; i++) {
-   const record = work[i];
-   const entry = agentIndex.open.find((item) => item.workId === workIds[i]);
-   if (!record || !entry || record.stageId !== entry.stageId || record.kind !== entry.kind
-    || record.executor !== entry.executor || record.state !== entry.state
-    || record.state === "queued" || record.state === "running" || accountIds.includes(workIds[i]!)) return null;
-  }
-  const entries = { ...index.entries };
-  delete entries[key];
-  return () => {
-   if (Object.keys(entries).length === 0) tx.delete(INDEX_PATH);
-   else tx.set(INDEX_PATH, { format: "studio-open-work-v1", entries } satisfies StudioOpenWorkIndex);
-   tx.delete(memberPath(key, "entries"));
-  };
+ // An animatic render in flight belongs to the sweep: the deployed job that renders it cannot tell the studio it has finished.
+ if (animaticWork !== null) return null;
+ if (!terminalProduction(currentProduction) && transcriptions !== null && Object.values(transcriptions.jobs).some((job) => job.state !== "done")) return null;
+ if (hold?.state === "released" && hold.wake === "pending") return null;
+ if (!terminalProduction(currentProduction) && rendererWait.length > 0) return null;
+ const studyRequests = await readStudioStudyRequests(tx, address);
+ // Discovery keeps a production with an active study request only until that request has been idle for the whole bound. A
+ // parked request is read by the next Resume, and the next owner act or Resume writes the entry again.
+ const parked = (current.idlePasses ?? 0) >= STUDIO_OPEN_WORK_IDLE_PASSES;
+ if (!terminalProduction(currentProduction) && !parked && studyRequests.some((item) => item.state === "active")) return null;
+ // Queue pins and the account index are read in the same transaction as the clear.
+ // A runner or a launch ticket does not own the work: it can disappear before claiming.
+ const accountIds = accountOpen.items.filter((item) => item.productionId === address.productionId).map((item) => item.workId);
+ const workIds = [...new Set([...agentIndex.open.map((entry) => entry.workId), ...accountIds])];
+ const work = await Promise.all(workIds.map((id) => readAgentWork(tx, address, id)));
+ for (let i = 0; i < workIds.length; i++) {
+  const record = work[i];
+  const entry = agentIndex.open.find((item) => item.workId === workIds[i]);
+  if (!record || !entry || record.stageId !== entry.stageId || record.kind !== entry.kind
+   || record.executor !== entry.executor || record.state !== entry.state
+   || record.state === "queued" || record.state === "running" || accountIds.includes(workIds[i]!)) return null;
  }
+ const entries = { ...index.entries };
+ delete entries[key];
+ return () => {
+  if (Object.keys(entries).length === 0) tx.delete(INDEX_PATH);
+  else tx.set(INDEX_PATH, { format: "studio-open-work-v1", entries } satisfies StudioOpenWorkIndex);
+  tx.delete(memberPath(key, "entries"));
+ };
+}
 
 export type StudioWorkStep = "sent" | "polled" | "finished" | "held" | "nothing";
 export type StudioRefreshChecksPort = (db: StateDatabase, address: StudioAddress) => Promise<void>;
@@ -184,7 +184,7 @@ type StudioWorkPort = {
 
 /** Includes inherited and imported callable types, not just methods written on this interface. */
 export const STUDIO_WORK_PORTS = {
- clock: true, stepMedia: true, stepGeneration: true, afterWork: true, deliverJournalAct: true,
+ clock: true, stepMedia: true, stepGeneration: true, afterWork: true, deliverJournalAct: true, deliverReviewNotices: true,
  resumeGates: true, dispatchAgentWork: true, retireAgentReads: true, reconcileUnknown: true, settle: true,
  resumeRendererWait: true, resumeStudyRequest: true, resumeAnimatic: true, resumeTranscriptions: true,
  reclaimStaging: true, refreshChecks: true, accountsPage: true, productions: true, log: true,

@@ -144,7 +144,7 @@ describe("recording gate", () => {
       const added = await addStudioRecording(w.rt, w.address, w.input);
       const file = { artifactId: added.artifactId, revision: added.revision, digest: `sha256:${w.input.hex}` };
       const content = { schemaVersion: 1 as const, recordingId: "interview", recording: file, words: [{ text: "Private words", startMs: 0, endMs: 20 }], text: "Private words" };
-      await writeStudioArtifact(w.db, { ...w.address, artifactId: "transcript/interview/1", type: "transcript", baseRevision: null, content, author: { kind: "system", component: "studio.transcribe" }, origin: "transform", summary: "Transcribed.", inputs: [file], inputDigest: file.digest }, { clock: AUDIO_CLOCK });
+      await writeStudioArtifact(w.db, { ...w.address, artifactId: "transcript/interview/1", type: "transcript", baseRevision: null, content, author: { kind: "system", component: "studio.transcribe" }, origin: "transform", summary: "Transcribed.", inputs: [file], inputDigest: file.digest, lineage: { from: "sources", refs: [file] } }, { clock: AUDIO_CLOCK });
       const root = `/api/studio/productions/${w.address.productionId}`;
       const get = (port: number, path: string) => loopbackRequest(port, { method: "GET", path, headers: { cookie: owner.cookie } });
       const library = async (port: number) => {

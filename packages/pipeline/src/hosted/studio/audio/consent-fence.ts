@@ -8,13 +8,13 @@ import { studioArtifactFence } from "../artifact-store.ts";
 import { readStudioCommission } from "../commission-store.ts";
 import type { StudioAddress } from "../controller-core.ts";
 import { isImportedState } from "../imported-kind.ts";
-import { captureStudioAudioConsent, studioAudioReviewConsent, studioAudioReviewSourceScope, type StudioAudioConsentScope, type StudioAudioConsentSnapshot } from "./consent.ts";
+import { captureStudioAudioConsent, studioAudioReviewConsent, studioAudioReviewSourceScope, type StudioAudioConsentScope, type StudioAudioConsentSnapshot, type StudioConsentHeldReason } from "./consent.ts";
 import { STUDIO_RECORDING_DERIVED_TYPES, studioContentLineage } from "./lineage.ts";
 import type { StudioAudioPlanProvenance } from "./plan-provenance.ts";
 
 /** Thrown inside the transaction that commits an act whose material has a take whose consent is withdrawn or missing. */
 export class StudioConsentHeld extends StateConflict {
-  constructor(readonly reason: "rights_missing" | "rights_withdrawn", readonly withdrawnAt: string | null) {
+  constructor(readonly reason: StudioConsentHeldReason, readonly withdrawnAt: string | null) {
     super(`consent_held: ${reason}`);
     this.name = "StudioConsentHeld";
   }

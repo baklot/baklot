@@ -480,7 +480,7 @@ describe("sound-only studio stage modules", () => {
     await cite(w, AUDIO_ID, 1, "guest-a", "person-a"); await cite(w, AUDIO_ID, 1, "guest-b", "person-b");
     await setRecordings(w, [{ recordingId: AUDIO_ID, file }]);
     const transcript = { schemaVersion: 1 as const, recordingId: AUDIO_ID, recording: file, words: [{ text: "Private", startMs: 0, endMs: 300 }], text: "Private words" };
-    await writeStudioArtifact(w.db, { ...w.address, artifactId: `transcript/${AUDIO_ID}/1`, type: "transcript", baseRevision: null, content: transcript, author: { kind: "system", component: "studio.transcribe" }, origin: "transform", summary: "Transcribed.", inputs: [file], inputDigest: file.digest }, { clock: AUDIO_CLOCK });
+    await writeStudioArtifact(w.db, { ...w.address, artifactId: `transcript/${AUDIO_ID}/1`, type: "transcript", baseRevision: null, content: transcript, author: { kind: "system", component: "studio.transcribe" }, origin: "transform", summary: "Transcribed.", inputs: [file], inputDigest: file.digest, lineage: { from: "sources", refs: [file] } }, { clock: AUDIO_CLOCK });
     const open = await STUDIO_AUDIO_STAGE_MODULES.voice!.made(await context(w, "voice"));
     expect(table(madeBlocks(open)[0]).rows[0]![3]).toMatch(/^On record/);
     expect(madeBlocks(open).some((block) => block.type === "read" && block.text === STUDIO_RECORDINGS_CLOSED_LINE)).toBe(false);

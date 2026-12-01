@@ -138,14 +138,15 @@ export async function addStudioRecording(rt: StudioRuntime, address: StudioAddre
    // (L-IJ-spec.md:333), a withdrawn grant holds the uses that cite it, and media is held by its digest, so the same bytes under a fresh grant would be held
    // as well. A held take is never answered as the replacement; the person is told, in plain words, to record again.
    const file: ArtifactRef = { artifactId: duplicate.artifactId, revision: duplicate.revision, digest: duplicate.digest };
-   const held = studioRecordingConsent(await consentRecords(rt.db, address), recording.id, file, at, plan);
+   // Intake is refused above while recording is closed, so these two reads ask only about the take's own grant.
+   const held = studioRecordingConsent(await consentRecords(rt.db, address), recording.id, file, at, plan, true);
    if (!held.covered) refuseHeldDuplicate(held);
    const setRevision = await previousSetRevision(rt.db, address, duplicate, set.revision);
    // The cited grant is read again in the transaction that answers with this take, so a withdrawal after the read above holds the answer.
    await rt.db.transaction(async (tx) => {
     await guard(tx);
     const checkedAt = new Date((rt.clock ?? Date.now)()).toISOString();
-    const inside = studioRecordingConsent(await consentRecords(tx, address), recording.id, file, checkedAt, plan);
+    const inside = studioRecordingConsent(await consentRecords(tx, address), recording.id, file, checkedAt, plan, true);
     if (!inside.covered) refuseHeldDuplicate(inside);
    });
    return { artifactId: duplicate.artifactId, revision: duplicate.revision, setRevision };
