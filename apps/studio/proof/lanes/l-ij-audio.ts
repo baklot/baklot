@@ -684,9 +684,12 @@ async function runAudio(stack: LaneStack): Promise<readonly string[]> {
           const journalBefore = await readStudioActJournal(db, address);
           const editBefore = (await readStudioArtifact(db, { ...address, artifactId: "edit-decision" }))?.revision.revision ?? null;
           const attempt = await post(page, `${root}/stages/cut/calls`, request);
-          requireThat(attempt.status === 409 && JSON.stringify(attempt.body) === JSON.stringify({ error: "not_ready", line: STUDIO_RECORDING_HELD_LINE }), `the pre-withdrawal cut acceptance did not return the consent refusal: ${JSON.stringify(attempt)}`);
+          requireThat(attempt.status === 409 && JSON.stringify(attempt.body) === JSON.stringify({ error: "view_changed" }), `the stale pre-withdrawal cut acceptance did not return view_changed: ${JSON.stringify(attempt)}`);
           const heldCut = await stageJson<StudioStageView>(page, `${root}/stages/cut`);
           requireThat(heldCut.status.stamp === "held" && heldCut.status.line === STUDIO_RECORDING_HELD_LINE, `the reloaded cut does not show the consent hold: ${JSON.stringify(heldCut.status)}`);
+          const heldRecording = await stageJson<StudioStageView>(page, `${root}/stages/voice`);
+          const recordingBlocks = heldRecording.made.kind === "document" || heldRecording.made.kind === "table" || heldRecording.made.kind === "checks" || heldRecording.made.kind === "player" ? heldRecording.made.blocks : [];
+          requireThat(recordingBlocks.some((block) => block.type === "uploads" && block.items.some((item) => item.id === "R01" && item.action === "replace")), `Recording has no replacement control: ${JSON.stringify(heldRecording.made)}`);
           const callsAfter = await readStageCalls(db, address, "cut");
           const candidateAfter = await readStudioAgentCandidate(db, address, request.candidate.candidateId);
           const journalAfter = await readStudioActJournal(db, address);
@@ -696,8 +699,8 @@ async function runAudio(stack: LaneStack): Promise<readonly string[]> {
           requireThat(JSON.stringify(callsAfter) === JSON.stringify(callsBefore), `the refused acceptance recorded a stage call: ${JSON.stringify({ callsBefore, callsAfter })}`);
           requireThat(candidateBefore?.state === "current" && JSON.stringify(candidateAfter) === JSON.stringify(candidateBefore), `the refused acceptance changed the candidate: ${JSON.stringify({ candidateBefore, candidateAfter })}`);
           requireThat(acceptanceEntries.length === 0 && editAfter === editBefore, `the refused acceptance recorded a journal entry or edit decision: ${JSON.stringify({ acceptanceEntries, editBefore, editAfter })}`);
-          lines.push(`leg 1 endpoint: old cut candidate refused with 409 not_ready and the consent line; no call, candidate acceptance, journal entry or edit decision`);
-          lines.push(`leg 1 reload: the cut displays its separate consent hold`);
+          lines.push("leg 1 endpoint: the stale cut acceptance returned 409 view_changed; no call, candidate acceptance, journal entry or edit decision");
+          lines.push("leg 1 reload: the cut displays the consent hold and Recording offers replacement");
           return "interrupted";
         }
         const accepted = await decide(page, root, "cut");
