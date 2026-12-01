@@ -18,7 +18,8 @@ import { applyStudioEscalationOutcome, prepareStudioEscalationChoice, prepareStu
 import { prepareStudioAdmission } from "../../src/hosted/studio/admission.ts";
 import { studioShotAttempts } from "../../src/hosted/studio/attempts.ts";
 import { enqueueStudioGeneration, loadStudioGenerationContext } from "../../src/hosted/studio/generation.ts";
-import { newStudioCallBudget, studioCallBudgetId } from "../../src/hosted/studio/call-budget.ts";
+import { studioCallBudgetId } from "../../src/hosted/studio/call-budget.ts";
+import { fundedCallBudget } from "./funding.ts";
 import { readStudioProductionRead } from "../../src/hosted/studio/production-read.ts";
 import type { StudioReviewDecision } from "../../../core/src/studio/review.ts";
 import { challengeIdOf, loadStudioReviewState, type StudioReviewChallengeRecord, type StudioReviewConsumed, type StudioReviewState } from "../../src/hosted/studio/review.ts";
@@ -192,7 +193,7 @@ describe("escalation application", () => {
   await expect(enqueueStudioGeneration(world.db, ADDRESS, { shotId: "SH03", artifact: "shot-still" }, { release: world.release, clock })).rejects.toThrow("an escalation is required");
   const consentPath = `${studioReviewChallengePath(ACCOUNT, ADDRESS.productionId, challengeId)}/escalationChoice/current`;
   if (selected.choice.maximumMicros === null) throw new Error("fixture choice has no finite price");
-  const budget = newStudioCallBudget(ADDRESS, studioCallBudgetId("decision", challengeId), selected.choice.maximumMicros);
+  const budget = fundedCallBudget(ADDRESS, studioCallBudgetId("decision", challengeId), selected.choice.maximumMicros);
   await world.db.transaction(async (tx) => {
    tx.create(consentPath, { challengeId, shotId: "SH03", choiceId: selected.choice.id, maximumMicros: selected.choice.maximumMicros });
    tx.create(budget.path, budget.value);
