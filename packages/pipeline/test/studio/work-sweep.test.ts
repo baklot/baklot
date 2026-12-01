@@ -113,7 +113,8 @@ async function admission(h: Harness, a: StudioAddress, id: string, kind: string,
  if (!(await h.db.get<Production>(hostedProductionPath(a.accountId, a.productionId)))) await production(h, a);
  if (!(await budget.getProductionBudget(a.productionId))) await budget.createProductionBudget(a.productionId, 10_000);
  const lease: Lease = { actionId: id, productionId: a.productionId, owner: "old-worker", claimId: `claim-${id}`, epoch: 1, expiresAtMs: h.clock() + 100_000 };
- const running: Action = { ...action(a, id, kind), status: "running", owner: lease.owner, claimId: lease.claimId, epoch: lease.epoch, expiresAtMs: lease.expiresAtMs, spendBudgetId: await fundBudget(h.db, a) };
+ const operationClass = kind === "studio.interpret" ? "change-interpretation" : provider === "oxen" ? "shot-video" : "shot-still";
+ const running: Action = { ...action(a, id, kind), payload: { operationClass }, status: "running", owner: lease.owner, claimId: lease.claimId, epoch: lease.epoch, expiresAtMs: lease.expiresAtMs, spendBudgetId: await fundBudget(h.db, a) };
  await h.db.transaction(async (tx) => {
   tx.create(hostedActionPath(a.accountId, id), running);
   tx.create(hostedActionOperationIndexPath(a.accountId, id), emptyActionOperationIndex(a.productionId, id));
