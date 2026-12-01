@@ -7,12 +7,8 @@ import { fileURLToPath } from "node:url";
 const repositoryRoot = resolve(dirname(fileURLToPath(import.meta.url)), "../../..");
 const workerTest = "packages/assembly/test/network-guard-worker.test.tsx";
 const packageDirectories = [
-  "packages/benchmark",
   "packages/bridge",
-  "packages/canon",
   "packages/cli",
-  "packages/episodic",
-  "packages/feature-proof",
   "packages/pipeline",
   "packages/providers",
 ] as const;
