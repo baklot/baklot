@@ -39,8 +39,9 @@ export interface ReviewNoticeEntry {
   /** When the first request was authorized to go on the wire: the retry limit counts from it. Never moves. */
   readonly firstWireAtMs?: number;
   /**
-   * Some request's answer is unknown: it may have been accepted. Set by the transaction that authorizes a request and cleared
-   * only by a definite answer to that request when no earlier request left one open; never cleared by a later refusal.
+   * Some request's answer is unknown: it may have been accepted. The transaction that authorizes a request sets it, since that
+   * request's answer is not yet known. A definite answer to that request (a refusal, or a request that never opened) puts back
+   * what it was before, so an unknown answer from an earlier request is never forgotten by a later refusal.
    */
   readonly uncertain?: boolean;
   /** Closed without a message: the person has the owner's address or no account. */
