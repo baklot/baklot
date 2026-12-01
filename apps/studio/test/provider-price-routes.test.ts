@@ -3,11 +3,10 @@ import type { CatalogEntry } from "../../../packages/core/src/provider-catalog-e
 import type { OperationClass } from "../../../packages/core/src/operation-classes.ts";
 import { hostedCredentialDocumentId } from "../../../packages/pipeline/src/hosted/credential-identity.ts";
 import { loadProviderCatalog, type ProviderCatalog } from "../../../packages/pipeline/src/hosted/provider-catalog.ts";
-import { studioInviteeIndexPath } from "../../../packages/pipeline/src/hosted/studio/invitations.ts";
 import type { StudioPriceIndexView } from "../../../packages/pipeline/src/hosted/studio/price-index.ts";
 import type { StudioReferenceQuotePort } from "../../../packages/pipeline/src/hosted/studio/reference-quote.ts";
 import { priceRoutes } from "../server/routes/prices.ts";
-import { ACCOUNT, signIn, withServer } from "./agent-support.ts";
+import { ACCOUNT, admitMember, signIn, withServer } from "./agent-support.ts";
 import { loopbackRequest, testDeps } from "./support.ts";
 
 test("prices route hides members, validates queries and ranks the owner's use", async () => {
@@ -15,9 +14,9 @@ test("prices route hides members, validates queries and ranks the owner's use", 
  const deps = testDeps({ clock: { now: () => now } });
  const owner = await signIn(deps, ACCOUNT);
  const memberId = "acct_member_0003";
- const member = await signIn(deps, memberId);
+ const member = await signIn(deps, memberId, { listed: false });
+ await admitMember(deps.db, { accountId: ACCOUNT, productionId: "film_member" }, { ownerEmail: `${ACCOUNT}@example.test`, accountId: memberId });
  await deps.db.transaction(async (tx) => {
-  tx.set(studioInviteeIndexPath(`${memberId}@example.test`), {});
   for (const provider of ["kie", "atlasCloud"]) tx.set(`providerCredentials/${hostedCredentialDocumentId(ACCOUNT, provider)}`, { schema: 1, state: "active", revision: 1 });
  });
  const source = { kind: "provider_document" as const, url: "https://example.test/prices", observedAt: "2026-11-16" };

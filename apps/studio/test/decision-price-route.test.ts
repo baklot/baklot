@@ -24,7 +24,8 @@ describe("owner decision price route", () => {
     attachLocalReleaseScope(deps, releaseScope);
     const owner = await signIn(deps, ACCOUNT);
     const other = await signIn(deps, "decision-price-other");
-    const member = await signIn(deps, APPROVER.accountId);
+    // The invited member is not on the owner list: the invitation below is what admits them.
+    const member = await signIn(deps, APPROVER.accountId, { listed: false });
     const email = `${APPROVER.accountId}@example.test`;
     const production = await world.db.get<Production>(hostedProductionPath(ACCOUNT, ADDRESS.productionId));
     const version = (production?.state as Record<string, unknown> | undefined)?.["policyVersion"];

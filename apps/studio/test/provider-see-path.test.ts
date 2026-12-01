@@ -3,7 +3,7 @@ import type { CatalogEntry } from "../../../packages/core/src/provider-catalog-e
 import { hostedCredentialDocumentId } from "../../../packages/pipeline/src/hosted/credential-identity.ts";
 import { MemoryStateDatabase } from "../../../packages/pipeline/src/hosted/memory-state.ts";
 import { loadProviderCatalog, type ProviderCatalog } from "../../../packages/pipeline/src/hosted/provider-catalog.ts";
-import { studioInviteeIndexPath } from "../../../packages/pipeline/src/hosted/studio/invitations.ts";
+import { admitMember } from "./agent-support.ts";
 import { studioPriceIndexView } from "../../../packages/pipeline/src/hosted/studio/price-index.ts";
 import type { StudioReferenceQuotePort } from "../../../packages/pipeline/src/hosted/studio/reference-quote.ts";
 import type { StudioCapabilityMatrix, StudioCoverage } from "../../../packages/pipeline/src/hosted/studio/provider-coverage.ts";
@@ -28,9 +28,10 @@ test("the owner sees the matrix, coverage, setup and prices through the running 
     const accountId = mintAccountId();
     const memberToken = await db.transaction(async (tx) => {
       writeIdentity(tx, email, accountId, stack.deps.clock.now());
-      tx.create(studioInviteeIndexPath(email), { format: "studio-invitee-v1", entries: [] });
       return openSession(tx, { accountId, email, origin: "email_code", now: stack.deps.clock.now(), fresh: false });
     });
+    // Admitted the way an invitation does: a person's session is honoured only while an invitation names them.
+    await admitMember(db, { accountId: mintAccountId(), productionId: "film_see_member" }, { ownerEmail: LISTED, accountId, email, at: stack.deps.clock.now() });
     const memberCookie = `${sessionCookieName(stack.deps.config)}=${memberToken}`;
     const memberSession = jsonOf(await send(stack, "GET", "/auth/session", { cookie: memberCookie })) as { standing: string; csrfToken: string };
     expect(memberSession.standing).toBe("member");

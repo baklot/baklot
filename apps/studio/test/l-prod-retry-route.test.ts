@@ -173,7 +173,15 @@ test("the local transform's Sources card posts Try again without a price digest"
   const deps = testDeps({ db: world.db });
   const now = Date.now();
   let token = "";
-  await world.db.transaction(async (tx) => { token = openSession(tx, { accountId: ACCOUNT, email: "owner@example.test", origin: "email_code", now, fresh: true }); });
+  const ownerAccount = await world.db.get<{ readonly email: string }>(accountPath(ACCOUNT));
+  if (ownerAccount === null) throw new Error("the world has no owner account");
+  const ownerIdentity = await readIdentity(world.db, ownerAccount.email);
+  await world.db.transaction(async (tx) => {
+    // The address must map back to the account, and a person's session is honoured only while the address is admitted (the one admission rule).
+    if (ownerIdentity === null) tx.create<StudioIdentityRecord>(identityPath(ownerAccount.email), { format: "studio-identity-v1", accountId: ACCOUNT, email: normalizeEmail(ownerAccount.email), createdAt: now });
+    token = openSession(tx, { accountId: ACCOUNT, email: "owner@example.test", origin: "email_code", now, fresh: true });
+  });
+  (deps.config.accounts as string[]).push(ownerAccount.email);
   const server = createStudioServer(deps, [stageRoutes(served(world))]);
   const port = await listenLoopback(server);
   try {

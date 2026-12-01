@@ -3,6 +3,14 @@ import type { StateDatabase } from "../../../packages/pipeline/src/hosted/produc
 import { MemoryStateDatabase } from "../../../packages/pipeline/src/hosted/memory-state.ts";
 import { createStudioServer } from "../server/app.ts";
 import type { StudioServerDeps } from "../server/deps.ts";
+import type { StudioPolicySnapshot } from "../../../packages/core/src/studio/policy.ts";
+import type { StudioAddress } from "../../../packages/pipeline/src/hosted/studio/controller-core.ts";
+import { hostedProductionPath, type Production } from "../../../packages/pipeline/src/hosted/production-state.ts";
+import { studioInvitationPath, studioMemberIndexPath } from "../../../packages/pipeline/src/hosted/studio/access.ts";
+import { studioPolicyPath } from "../../../packages/pipeline/src/hosted/studio/contract.ts";
+import { STUDIO_ADMISSION, STUDIO_STATE_FORMAT } from "../../../packages/pipeline/src/hosted/studio/kind.ts";
+import { studioStarterPolicy } from "../../../packages/pipeline/src/hosted/studio/starter.ts";
+import { planStudioInvitation, studioInvitationIndexPath, studioInviteeIndexPath } from "../../../packages/pipeline/src/hosted/studio/invitations.ts";
 import type { StudioRouteModule } from "../server/http.ts";
 import { accountPath, identityPath, normalizeEmail, readIdentity, writeIdentity, type StudioAccountRecord, type StudioIdentityRecord } from "../server/identity.ts";
 import { pkceChallengeOf } from "../server/oauth.ts";
@@ -36,6 +44,38 @@ export interface SignedIn {
   readonly token: string;
   readonly cookie: string;
   readonly csrf: string;
+}
+
+/**
+ * Admits a person to a production the way an invitation does, so a member's session is honoured under the one admission rule: the
+ * policy names them, and the invitation, its index, the invitee index and the member index all exist. The production's own policy
+ * version is read, so this works on any world that has a production.
+ */
+export async function admitMember(db: StateDatabase, address: StudioAddress, input: { readonly ownerEmail: string; readonly accountId: string; readonly email?: string; readonly role?: "approver" | "screener" | "delegate"; readonly at?: number }): Promise<void> {
+  const email = input.email ?? `${input.accountId}@example.test`;
+  const owner = { kind: "person" as const, accountId: address.accountId };
+  const createdAt = new Date(input.at ?? Date.UTC(2026, 10, 17)).toISOString();
+  const productionPath = hostedProductionPath(address.accountId, address.productionId);
+  const production = await db.get<Production>(productionPath);
+  // The owner's account record names the address an invitation was sent from; a world with only a bare owner id gets one.
+  if ((await db.get<StudioAccountRecord>(accountPath(address.accountId))) === null) await db.transaction(async (tx) => tx.create<StudioAccountRecord>(accountPath(address.accountId), { format: "studio-account-v1", email: normalizeEmail(input.ownerEmail), createdAt: Date.parse(createdAt) }));
+  // A world with no production gets the smallest one an invitation can name: policy version 1 and the starter policy.
+  if (production === null) await db.transaction(async (tx) => tx.create(productionPath, { id: address.productionId, revision: 0, status: "active", updatedAtMs: Date.parse(createdAt), state: { hostedAdmission: STUDIO_ADMISSION, stateFormat: STUDIO_STATE_FORMAT, policyVersion: 1, engine: null } }));
+  const version = production === null ? 1 : (production.state as Record<string, unknown> | undefined)?.["policyVersion"];
+  if (typeof version !== "number") throw new Error("the production has no policy version");
+  const policyPath = studioPolicyPath(address.accountId, address.productionId, version);
+  const stored = await db.get<StudioPolicySnapshot>(policyPath) ?? studioStarterPolicy(address.productionId, owner, createdAt);
+  const policy = { ...stored, memberships: stored.memberships.filter((grant) => grant.principal.kind !== "person" || grant.principal.accountId !== input.accountId) };
+  const id = `inv_${input.accountId}`;
+  const role = input.role ?? "approver";
+  const plan = planStudioInvitation({ address, owner, ownerEmail: input.ownerEmail, email, role, accountId: input.accountId, invitationId: id, policy, invitations: [], createdAt });
+  await db.transaction(async (tx) => {
+    tx.set(policyPath, { ...policy, memberships: plan.memberships });
+    tx.set(studioInvitationPath(address, id), plan.invitation);
+    tx.set(studioInvitationIndexPath(address), { ids: [id] });
+    tx.set(studioInviteeIndexPath(email), { format: "studio-invitee-v1", entries: [{ ownerAccountId: address.accountId, productionId: address.productionId, invitationId: id }] });
+    tx.set(studioMemberIndexPath(input.accountId), { format: "studio-member-v1", productions: [{ ownerAccountId: address.accountId, productionId: address.productionId, invitationId: id, role }] });
+  });
 }
 
 /**

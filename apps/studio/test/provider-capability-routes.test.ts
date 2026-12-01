@@ -1,11 +1,10 @@
 import { expect, test } from "bun:test";
 import { MemoryStateDatabase } from "../../../packages/pipeline/src/hosted/memory-state.ts";
-import { studioInviteeIndexPath } from "../../../packages/pipeline/src/hosted/studio/invitations.ts";
 import type { StudioCapabilityMatrix, StudioCoverage } from "../../../packages/pipeline/src/hosted/studio/provider-coverage.ts";
 import type { StudioSetupView } from "../../../packages/pipeline/src/hosted/studio/provider-setup.ts";
 import { providerRoutes } from "../server/routes/providers.ts";
 import { setupRoutes } from "../server/routes/setup.ts";
-import { ACCOUNT, signIn, withServer, type SignedIn } from "./agent-support.ts";
+import { ACCOUNT, admitMember, signIn, withServer, type SignedIn } from "./agent-support.ts";
 import { loopbackRequest, testDeps, type LoopbackResponse } from "./support.ts";
 
 function parsed<T>(response: LoopbackResponse): T { return JSON.parse(response.body) as T; }
@@ -14,8 +13,8 @@ test("owners see matrix and coverage and can skip and resume setup; members see 
  const db = new MemoryStateDatabase();
  const deps = testDeps({ db });
  const session = await signIn(deps, ACCOUNT);
- const member = await signIn(deps, "acct_member_0003");
- await db.transaction(async (tx) => { tx.set(studioInviteeIndexPath("acct_member_0003@example.test"), {}); });
+ const member = await signIn(deps, "acct_member_0003", { listed: false });
+ await admitMember(db, { accountId: ACCOUNT, productionId: "film_member" }, { ownerEmail: `${ACCOUNT}@example.test`, accountId: "acct_member_0003" });
  await withServer(deps, [providerRoutes(deps), setupRoutes(deps)], async (port) => {
   const request = (method: string, path: string, who?: SignedIn, body?: unknown, headers: Record<string, string> = {}) => loopbackRequest(port, {
    method, path, headers: { ...(who === undefined ? {} : { cookie: who.cookie, "x-csrf-token": who.csrf }), origin: deps.config.publicOrigin, "content-type": "application/json", ...headers }, body: body === undefined ? undefined : Buffer.from(JSON.stringify(body)),

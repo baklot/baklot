@@ -10,7 +10,6 @@ import { advanceStudioDeliveryWork, readLatestStudioDeliveryWork, readStudioDeli
 import { STUDIO_ADMISSION, STUDIO_STATE_FORMAT } from "../../../packages/pipeline/src/hosted/studio/kind.ts";
 import { advanceFinalLock } from "../../../packages/pipeline/src/hosted/studio/editorial/finishing-advance.ts";
 import { writeImportedProduction, type ImportedProductionInput } from "../../../packages/pipeline/src/hosted/studio/imported.ts";
-import { studioInviteeIndexPath } from "../../../packages/pipeline/src/hosted/studio/invitations.ts";
 import { lockStudioProduce, resolveStudioUnits } from "../../../packages/pipeline/src/hosted/studio/lock.ts";
 import { STUDIO_ARCHIVED_FORMAT, studioArchivedPath } from "../../../packages/pipeline/src/hosted/studio/production-listing.ts";
 import { STUDIO_RESUME_HOLD_FORMAT, studioResumeHoldPath } from "../../../packages/pipeline/src/hosted/studio/resume-hold.ts";
@@ -21,7 +20,7 @@ import { studioMasterToolOf } from "../server/delivery-jobs.ts";
 import { localStudioMediaRuntime } from "../server/media-runtime.ts";
 import { studioDeliveryRoutes } from "../server/routes/delivery.ts";
 import { stageRoutes } from "../server/routes/stages.ts";
-import { signIn, withServer, type SignedIn } from "./agent-support.ts";
+import { admitMember, signIn, withServer, type SignedIn } from "./agent-support.ts";
 import { loopbackRequest, testDeps } from "./support.ts";
 
 const ORIGIN = "http://localhost:4317";
@@ -52,9 +51,10 @@ test("Make again is owner-only, view-bound and idempotent on failed masters", as
     } });
     expect(failed.state).toBe("failed");
     const owner = await signIn(deps, ACCOUNT);
-    const member = await signIn(deps, "acct_again_member");
+    const member = await signIn(deps, "acct_again_member", { listed: false });
     const other = await signIn(deps, "acct_again_other");
-    await world.db.transaction(async (tx) => tx.set(studioInviteeIndexPath("acct_again_member@example.test"), { format: "studio-invitee-v1", entries: [] }));
+    // A person's session is honoured only while an invitation admits them: this member holds a real one on this production.
+    await admitMember(world.db, ADDRESS, { ownerEmail: "owner@example.test", accountId: "acct_again_member" });
     const imported = await writeImportedProduction(world.db, { owner: person(ACCOUNT), title: "Imported", state: importedState, records: [{ name: "Brief", sha256: "a".repeat(64), views: [{ stageId: "brief", blocks: [] }], kind: "document", source: "brief.json", recordedAt: "2026-10-02T09:00:00.000Z", mediaType: "application/json", bytes: null, size: 1, content: { text: "Brief" }, durationSeconds: null, summary: "Brief", acceptance: null, checks: [], costMicros: 0 }], media: null }, { clock, dryRun: false });
     await withServer(deps, [studioDeliveryRoutes(rt), stageRoutes(rt)], async (port) => {
       const base = `/api/studio/productions/${ADDRESS.productionId}`;
