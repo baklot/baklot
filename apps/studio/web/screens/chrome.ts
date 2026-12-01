@@ -55,9 +55,9 @@ export function renderChrome(topbar: Element, options: ChromeOptions): void {
     : h("div", { class: "facts" }, h("span", { class: "scope" }, options.production.scope), options.production.spend === null ? null : spendBlock(options.production.spend));
   const phases = options.production === undefined
     ? null
-    : h("button", { type: "button", class: "quiet phase-toggle", "aria-expanded": "false", "aria-controls": "rail" }, "Phases");
-  const about = options.about ? h("button", { type: "button", class: "quiet" }, "About") : null;
-  const signOut = signedIn ? h("button", { type: "button", class: "quiet", "data-action": "sign-out" }, "Sign out") : null;
+    : h("button", { type: "button", class: "quiet phase-toggle", "data-focus-key": "phases-toggle", "aria-expanded": "false", "aria-controls": "rail" }, "Phases");
+  const about = options.about ? h("button", { type: "button", class: "quiet", "data-focus-key": "about" }, "About") : null;
+  const signOut = signedIn ? h("button", { type: "button", class: "quiet", "data-action": "sign-out", "data-focus-key": "sign-out" }, "Sign out") : null;
   const who = h(
     "div",
     { class: "who" },

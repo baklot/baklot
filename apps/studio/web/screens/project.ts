@@ -13,7 +13,7 @@ import {
   type NewProjectRequest, type ProjectScreenView, type SharedAsset, type SharedNotice, type SharedProductionRow, type SharedProject,
 } from "../api-shared.ts";
 import type { StudioProjectRefusalCode } from "../commission-contract.ts";
-import { h, replaceChildren, type Child } from "../dom.ts";
+import { h, renderedWith, replaceChildren, type Child } from "../dom.ts";
 import { linkedLine, stagePath } from "../stage/head.ts";
 import { spendBlock } from "./studio.ts";
 
@@ -229,7 +229,7 @@ function openNewProject(parent: SharedProject | null, siblingTitles: readonly st
   const siblings = siblingTitles.map((title) => title.toLowerCase());
 
   const kind = h("select", { id: "project-kind", name: "kind" }, kinds.map((option) => h("option", { value: option }, kindOption(option, parent?.kind ?? "client"))));
-  kind.value = start;
+  renderedWith(kind, start);
   const name = h("input", { id: "project-name", name: "title", type: "text", autocomplete: "off", maxlength: 120 });
   const word = h("input", { id: "project-word", name: "label", type: "text", autocomplete: "off", maxlength: 40, "aria-describedby": "project-word-hint" });
   const planned = h("input", { id: "project-episodes", name: "plannedEpisodes", type: "text", inputmode: "numeric", autocomplete: "off", "aria-describedby": "project-episodes-hint" });

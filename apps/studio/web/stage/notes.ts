@@ -1,5 +1,5 @@
 import { api, ApiError, type StudioStageNote, type StudioStageView } from "../api.ts";
-import { h } from "../dom.ts";
+import { h, renderedWith } from "../dom.ts";
 import { NO_NOTES_FROM_PLAYER, stagePlayerOf } from "../player/mount.ts";
 import { addressedIn, NOTE_ANSWERED, NOTE_OPEN, NOTE_SENT, NOTE_WITHDRAWN, PIN_IT_TO } from "../player/words.ts";
 import { NOTE_REQUIRED, stageRefusal } from "../refusals.ts";
@@ -30,7 +30,7 @@ export function noteStamp(note: StudioStageNote): HTMLElement {
 
 export function noteCard(view: StudioStageView, note: StudioStageNote, actions: StageScreenActions): HTMLElement {
   const alert = h("p", { class: "call-alert", role: "alert", hidden: true });
-  const withdraw = note.mayWithdraw ? h("button", { type: "button", class: "quiet", "data-action": "note-withdraw", "data-note-id": note.id }, "Withdraw") : null;
+  const withdraw = note.mayWithdraw ? h("button", { type: "button", class: "quiet", "data-action": "note-withdraw", "data-note-id": note.id, "data-focus-key": `note-withdraw:${note.id}` }, "Withdraw") : null;
   if (withdraw !== null) {
     withdraw.addEventListener("click", async () => {
       withdraw.disabled = true;
@@ -95,7 +95,11 @@ function composerForm(view: StudioStageView, actions: StageScreenActions, compos
   const pinId = `note-pin-${view.stage.id}`;
   const pinTo = choices.length < 2 ? null : h("select", { id: pinId, name: "pin" }, choices.map((choice) => h("option", { value: choice.value }, choice.words)));
   const kept = composer.draft?.chosen;
-  if (pinTo !== null) pinTo.value = composer.pending === null && kept !== undefined && choices.some((choice) => choice.value === kept) ? kept : chosen;
+  if (pinTo !== null) {
+    // The option the composer starts on is what the menu is rendered with; a choice kept from an earlier draft is the person's own, so it differs from that.
+    renderedWith(pinTo, chosen);
+    pinTo.value = composer.pending === null && kept !== undefined && choices.some((choice) => choice.value === kept) ? kept : chosen;
+  }
   pin.addEventListener("click", async () => {
     const body = field.value.trim();
     if (body === "") {
