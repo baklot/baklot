@@ -1,0 +1,20 @@
+name: Native media setup
+description: Installs the native tools, models and Python environments the verify jobs share, on whichever runner the job is on (macOS or Linux). One step name, so the trusted gate's per-job step requirement ("Native media setup") holds on both.
+
+runs:
+  using: composite
+  steps:
+  - name: Native media setup on macOS
+    if: runner.os == 'macOS'
+    uses: ./.github/actions/macos-native-setup
+
+  - name: Native media setup on Linux
+    if: runner.os == 'Linux'
+    uses: ./.github/actions/linux-native-setup
+
+  - name: Refuse any other runner
+    if: runner.os != 'macOS' && runner.os != 'Linux'
+    shell: bash
+    run: |
+      echo "no native media setup for ${{ runner.os }}"
+      exit 1
