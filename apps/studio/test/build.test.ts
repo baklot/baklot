@@ -98,7 +98,7 @@ describe("studio client build", () => {
     const outputs = await outputsOf(first);
     const chunks = outputs.filter((name) => CHUNK.test(name));
     const sheets = outputs.filter((name) => SHARED_STYLES.test(name) || BOARD_STYLES.test(name) || CHECKS_STYLES.test(name) || WORKSPACE_STYLES.test(name) || EDIT_STYLES.test(name) || CAPABILITIES_STYLES.test(name) || DELIV_STYLES.test(name));
-    expect(sheets).toHaveLength(6);
+    expect(sheets).toHaveLength(7);
     expect(outputs.filter((name) => !chunks.includes(name) && !sheets.includes(name))).toEqual([...identity, "app.css", "app.js", "boot.js", "index.html", STUDIO_PROVENANCE_FILE].sort());
     expect(chunks.some((name) => name.startsWith("archived-"))).toBe(true);
     expect(chunks.some((name) => name.startsWith("shared-"))).toBe(true);
