@@ -19,18 +19,22 @@ import { validateStudioPolicySnapshot } from "../../../../core/src/studio/policy
 import type { StageCall } from "../../../../core/src/studio/stage-call.ts";
 import type { StudioStageDefinition, StudioStageFrame } from "../../../../core/src/studio/stage.ts";
 import { hostedProductionPath, StateConflict, type Json, type Production, type StateDatabase, type StateTransaction } from "../production-state.ts";
-import { assertStateMutationBudget, loadJsonValue, publishJsonValue, StateValueIntegrityError } from "../state-values.ts";
+import {
+  assertStateMutationBudget, canonicalStateJson, JSON_VALUE_PAGE_BYTES, JSON_VALUE_PUBLICATION_BATCH, loadJsonValue, publishJsonValue, StateValueIntegrityError, stateScopePath,
+  type JsonValueRef, type StateScope,
+} from "../state-values.ts";
 import { studioAnchorWords } from "./anchors.ts";
 import { studioPolicyPath, studioProductionScope, type StudioPerson } from "./contract.ts";
 import type { StudioAddress } from "./controller-core.ts";
 import { isImportedState } from "./imported-kind.ts";
 import type { StudioMediaStore } from "./media-ports.ts";
+import type { ImportObjectProbe } from "./import/object-probe.ts";
 import { STUDIO_MEDIA_TYPES, studioMediaRef } from "./media-store.ts";
 import { bytesMatchMediaType } from "./imported-bytes.ts";
 import { importedRecordingHold } from "./imported-recordings.ts";
 import { parseStudioIndex, STUDIO_PRODUCTION_INDEX_FORMAT, studioIndexPath } from "./production-index.ts";
 import { isStudioProductionArchived } from "./production-listing.ts";
-import { placeStudioProduction } from "./projects.ts";
+import { calculateStudioPlacement, studioProjectsPath } from "./projects.ts";
 import {
   noteStates, readStageCalls, readStageCallsHead, readStageNoteSends, readStageNotes, readStageNotesHead, readStageSourceFence,
   stageCallFence, stageCallState, stageViewDigest, studioStageBindingOf,
@@ -154,9 +158,14 @@ export interface ImportedProductionInput {
   readonly state: Omit<ImportedProductionState, "policyVersion">;
   readonly records: readonly ImportedRecordInput[];
   readonly media: StudioMediaStore | null;
+  /** Reads the bucket's own objects, whatever grants exist: how a plan finds a body or marker that would refuse an upload. Omitted where the store has no bucket to read. */
+  readonly objects?: ImportObjectProbe;
 }
 
 export type ImportedWriteOutcome = "created" | "unchanged" | "updated" | "planned";
+
+/** What a write means to do with the account as it is now: make the production, replace the one this source made before, or leave it as it is. */
+export type ImportedIntent = "create" | "replace" | "unchanged";
 
 /** What a write holds, whatever its outcome: how many records, how many of them keep their content or bytes, and how many stages they fill. */
 export interface ImportedWriteResult {
@@ -167,24 +176,112 @@ export interface ImportedWriteResult {
   readonly stages: number;
 }
 
+/**
+ * What one production's import would do, whole: the same answer a dry run gives and a write acts on. `digest` is the SHA-256 (lowercase hex) of
+ * the source, the owner's account, the production, the intent, the title and the ordered records and media bodies, so a plan that was
+ * read and reviewed can be named, and a write can refuse to run any other.
+ */
+export interface ImportedPlan {
+  readonly productionId: string;
+  readonly accountId: string;
+  readonly intent: ImportedIntent;
+  readonly records: number;
+  readonly held: number;
+  readonly stages: number;
+  readonly digest: string;
+  /** How many media objects the plan read from the bucket (body and marker) for a conflict: 0 where the target has no bucket probe. */
+  readonly probed: number;
+}
+
+/** A write that was asked to carry out a plan other than the one it computed: nothing was written. */
+export class ImportedPlanChanged extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = "ImportedPlanChanged";
+  }
+}
+
 /** The most records one stage of an import holds: the bound of a stage head (imported-production.schema.json), which every reader enforces. */
 export const IMPORTED_STAGE_RECORD_LIMIT = 500;
 
-/** Whether the record's content or bytes are kept: a document's content always, a media file's bytes only when a store is given and keeps its type. */
-function keptOf(item: ImportedRecordInput, media: StudioMediaStore | null): boolean {
-  if (item.kind === "document" && item.content !== null) return true;
-  return item.bytes !== null && media !== null && STUDIO_MEDIA_TYPES.some((type) => type === item.mediaType) && bytesMatchMediaType(item.mediaType, item.bytes);
+/** What the publishing transaction also commits for a caller (the import's report and its verification state): counted in the plan's budget so a write cannot refuse for it. */
+export interface ImportedReceipt {
+  readonly path: string;
+  readonly value: Json;
+}
+const RECEIPT_RESERVE_BYTES = 16 * 1024;
+
+/**
+ * What a write that did not finish left in the store. Firestore and the bucket cannot commit together, so staging cannot be undone: the material is
+ * content-addressed, no reader or listing reaches it, and a later run reuses it.
+ */
+export interface StagedMaterial {
+  readonly path: string;
+  documents: number;
+  pages: number;
+  mediaBodies: number;
+  records: number;
+  /** The call in progress, and so the one that failed when the write stops: what may have left a partial write. */
+  operation: string;
+}
+
+/** The publication's last step. It commits whole or not at all, so it leaves no partial write of its own. */
+const PUBLISHING_TRANSACTION = "the publishing transaction";
+
+export function stagedSentence(staged: StagedMaterial): string {
+  const failed = staged.operation === PUBLISHING_TRANSACTION
+    ? `${PUBLISHING_TRANSACTION} failed, and it commits whole or not at all`
+    : `${staged.operation} failed and may have left a partial write`;
+  return `Staging under ${staged.path}: ${failed}. Completed before it: ${staged.documents} record documents (${staged.pages} pages), ${staged.mediaBodies} media bodies, ${staged.records} records. Not an exact inventory: earlier runs may have staged more. None of it is visible to the owner, and a later run reuses it.`;
+}
+
+/** The publishing transaction, or a step before it, failed after material was staged. */
+export class ImportedPublishFailed extends Error {
+  constructor(readonly causeMessage: string, readonly staged: StagedMaterial) {
+    super(`publication did not finish: ${causeMessage}. ${stagedSentence(staged)}`);
+    this.name = "ImportedPublishFailed";
+  }
+}
+
+const OWN_PLACEMENT = { client: { projectId: "own" }, part: null } as const;
+
+/** A placement as the plan and the publishing transaction use it: the projects document it leaves, and whether that document must be written. */
+interface PlannedPlacement {
+  readonly projects: unknown;
+  readonly changed: boolean;
+}
+
+/**
+ * The reference publishJsonValue returns for a record's content, worked out without writing, with the mutation budget of every page batch and of the
+ * manifest checked, so a plan refuses what publishing would refuse. publishPreparedImport checks the reference it publishes is this one.
+ */
+function plannedContentRef(scope: StateScope, value: Json): JsonValueRef {
+  const scopePath = stateScopePath(scope);
+  const data = Buffer.from(canonicalStateJson(value), "utf8");
+  const digest = `sha256:${createHash("sha256").update(data).digest("hex")}`;
+  const ref: JsonValueRef = { format: "json-pages-v1", kind: "imported-record", digest, bytes: data.length, pageCount: Math.ceil(data.length / JSON_VALUE_PAGE_BYTES) };
+  for (let start = 0; start < ref.pageCount; start += JSON_VALUE_PUBLICATION_BATCH) {
+    const pages = [];
+    for (let ordinal = start; ordinal < Math.min(start + JSON_VALUE_PUBLICATION_BATCH, ref.pageCount); ordinal++) {
+      const chunk = data.subarray(ordinal * JSON_VALUE_PAGE_BYTES, Math.min((ordinal + 1) * JSON_VALUE_PAGE_BYTES, data.length));
+      pages.push({ format: "json-page-v1", scope: scopePath, kind: ref.kind, digest, ordinal, bytes: chunk.length, chunkDigest: `sha256:${createHash("sha256").update(chunk).digest("hex")}`, data: chunk.toString("base64") });
+    }
+    assertStateMutationBudget(pages);
+  }
+  assertStateMutationBudget([{ format: "json-pages-manifest-v1", scope: scopePath, ref }]);
+  return ref;
 }
 
 function mediaKindOf(kind: ImportedRecord["kind"]): "image" | "video" | "audio" | null {
   return kind === "image" || kind === "video" || kind === "audio" ? kind : null;
 }
 
-async function writeBatches(db: StateDatabase, documents: readonly { readonly path: string; readonly value: Json }[]): Promise<void> {
+async function writeBatches(db: StateDatabase, documents: readonly { readonly path: string; readonly value: Json }[], onWritten: (count: number) => void): Promise<void> {
   for (let start = 0; start < documents.length; start += WRITE_BATCH) {
     const batch = documents.slice(start, start + WRITE_BATCH);
     assertStateMutationBudget(batch.map((item) => item.value));
     await db.transaction(async (tx) => { for (const item of batch) tx.set(item.path, item.value); });
+    onWritten(batch.length);
   }
 }
 
@@ -194,13 +291,27 @@ export async function isPublished(db: Pick<StateDatabase, "get">, address: Studi
   return index !== null && validateImportedIndex(index).valid && listing !== null && parseStudioIndex(listing).some((entry) => entry.productionId === address.productionId);
 }
 
+/** Everything a plan worked out, kept so the write carries out exactly that. */
+export interface PreparedImport {
+  readonly plan: ImportedPlan;
+  readonly input: ImportedProductionInput;
+  readonly address: StudioAddress;
+  readonly state: ImportedProductionState;
+  readonly title: string;
+  /** The production document as the plan read it, or null when there was none. */
+  readonly existing: Production | null;
+  readonly records: readonly ImportedRecord[];
+  readonly heads: readonly ImportedStageHead[];
+  readonly index: ImportedIndex;
+  readonly policy: Json;
+}
+
 /**
- * Writes an import, or answers what it would write. The same source digest writes nothing (`unchanged`); a different one
- * rewrites the index, the stage heads and the records and updates `state.import` (`updated`): notes and calls stay, and
- * their bindings go out of date as on any production. Order is what keeps a half-written import from showing: records,
- * heads and index first, the production record after them, the account's index entry last.
+ * Answers what an import would do and checks everything a write would check, reading and writing nothing: the state, every record (its stored
+ * form, its pages, its media), every stage head, the held media against the bucket, the placement, and the size of every commit. A dry run
+ * and a write both come through here, so a plan that is `planned` is a plan the write does not refuse for what it can see.
  */
-export async function writeImportedProduction(db: StateDatabase, input: ImportedProductionInput, options: { readonly clock: () => number; readonly dryRun: boolean }): Promise<ImportedWriteResult> {
+export async function prepareImportedProduction(db: StateDatabase, input: ImportedProductionInput, options: { readonly clock: () => number }): Promise<PreparedImport> {
   const productionId = importedProductionIdOf(importedSourceKeyOf(input.state.import.source));
   const address: StudioAddress = { accountId: input.owner.accountId, productionId };
   const state = validateImportedProductionState({ ...input.state, policyVersion: 1 });
@@ -216,18 +327,15 @@ export async function writeImportedProduction(db: StateDatabase, input: Imported
   if (existingState !== null && !existingState.valid) throw new StateValueIntegrityError("the stored import state is invalid");
   // The same source digest is unchanged only while the import is fully published: a production that is present and not listed, or has no index, is completed again.
   const published = existingState !== null && await isPublished(db, address);
-  const outcome: Exclude<ImportedWriteOutcome, "planned"> = existingState === null ? "created"
-    : existingState.value.import.sourceDigest === state.value.import.sourceDigest && published ? "unchanged" : "updated";
-  const counts = {
-    records: input.records.length,
-    held: input.records.filter((item) => keptOf(item, input.media)).length,
-    stages: new Set(input.records.flatMap((item) => item.views.map((view) => view.stageId))).size,
-  };
+  const intent: ImportedIntent = existingState === null ? "create"
+    : existingState.value.import.sourceDigest === state.value.import.sourceDigest && published ? "unchanged" : "replace";
+
   // A stage head lists at most IMPORTED_STAGE_RECORD_LIMIT records (the schema's bound, which readers enforce): an import that would exceed it is
   // refused here, before any record, media file or head is written, so no index is ever committed that counts what a head cannot hold.
   // The exact head each stage would publish (the list readStageHead will read, duplicates included) is validated here with the reader's own
   // schema, so two records with one identity, or a stage over the bound, refuse the import before anything is staged.
-  for (const stage of loadStudioStageRegistry().inPhaseOrder) {
+  const registry = loadStudioStageRegistry();
+  for (const stage of registry.inPhaseOrder) {
     const onStage = input.records.filter((item) => item.views.some((view) => view.stageId === stage.id));
     if (onStage.length === 0) continue;
     const recordIds = onStage.map((item) => importedRecordIdOf(item.source, item.sha256));
@@ -237,13 +345,12 @@ export async function writeImportedProduction(db: StateDatabase, input: Imported
     const head = validateImportedStageHead({ schemaVersion: 1, format: "studio-imported-stage-v1", stageId: stage.id, version: 1, recordIds });
     if (!head.valid) throw new ImportedWriteRefused(`the stage ${stage.id} would publish a head the reader rejects: ${JSON.stringify(head.failures)}`);
   }
-  if (options.dryRun) return { productionId, outcome: "planned", ...counts };
-  if (outcome === "unchanged") return { productionId, outcome, ...counts };
 
-  const registry = loadStudioStageRegistry();
   const scope = studioProductionScope(address.accountId, productionId);
-  const at = new Date(options.clock()).toISOString();
   const records: ImportedRecord[] = [];
+  const mediaDigests: string[] = [];
+  const unheld: string[] = [];
+  let probed = 0;
   for (const item of input.records) {
     const recordId = importedRecordIdOf(item.source, item.sha256);
     const stages = [...new Set(item.views.map((view) => view.stageId))];
@@ -251,7 +358,7 @@ export async function writeImportedProduction(db: StateDatabase, input: Imported
     let held = false;
     let summary = item.summary;
     if (item.kind === "document" && item.content !== null) {
-      const ref = await publishJsonValue(db, scope, "imported-record", item.content);
+      const ref = plannedContentRef(scope, item.content);
       content = { format: "json-pages-v1", kind: "imported-record", digest: ref.digest, bytes: ref.bytes, pageCount: ref.pageCount };
       held = true;
     } else if (item.bytes !== null) {
@@ -261,11 +368,29 @@ export async function writeImportedProduction(db: StateDatabase, input: Imported
         // The label is the earlier engine's; the bytes are what was exported. A file that is not what it says is named, never stored or served.
         summary = `The studio does not keep this file: its bytes are not ${item.mediaType}.`;
       } else {
-        const { media } = input;
-        const bytes = item.bytes;
-        const stored = await withArtifactScope({ untilMs: Date.now() + 60_000 }, () => media.put({ ...address, unitId: "import", operation: input.state.import.importId }, bytes, item.mediaType));
-        if (stored.digest !== `sha256:${item.sha256}`) throw new ImportedWriteRefused(`the bytes of ${item.name} do not hash to its record`);
+        if (createHash("sha256").update(item.bytes).digest("hex") !== item.sha256) throw new ImportedWriteRefused(`the bytes of ${item.name} do not hash to its record`);
         held = true;
+        mediaDigests.push(`sha256:${item.sha256}`);
+        const digest = `sha256:${item.sha256}`;
+        const granted = await input.media.stat(address, digest) !== null;
+        if (granted) {
+          // A body the account already holds is not uploaded again, so the plan counts it as held only if the bucket still has it whole.
+          const found = input.media.checkIntegrity === undefined ? null : await input.media.checkIntegrity(address, digest);
+          if (found === null || found.kind !== "matched" || found.bytes !== item.bytes.byteLength) {
+            unheld.push(`${digest} (${found === null ? "the media store cannot check an object" : found.kind === "unavailable" ? found.reason : found.kind === "mismatch" ? "the object does not match its digest" : `the object is ${found.bytes} bytes, not ${item.bytes.byteLength}`})`);
+          }
+        } else if (intent === "unchanged") {
+          // A published import is only verified, never written: a body it needs without its grant would be found after the run, not before it.
+          unheld.push(`${digest} (the published import has no grant for it)`);
+        }
+        // The bucket is shared by every account: a body or marker can be there for another production or an interrupted attempt, with or without
+        // this grant. One that conflicts would refuse the upload after the pages before it were written, and one that conflicts under a published
+        // import would make its verification fail after the run, so it is looked for now, read-only, whatever the intent.
+        if (input.objects !== undefined) {
+          probed += 1;
+          const conflict = await input.objects.conflict(digest, item.bytes, item.mediaType);
+          if (conflict !== null) unheld.push(`${digest} (${conflict})`);
+        }
       }
     }
     const record = validateImportedRecord({
@@ -277,6 +402,8 @@ export async function writeImportedProduction(db: StateDatabase, input: Imported
     if (!record.valid) throw new ImportedWriteRefused(`the record ${item.name} is not valid: ${JSON.stringify(record.failures)}`);
     records.push(record.value);
   }
+  if (unheld.length > 0) throw new ImportedWriteRefused(`held media is not whole in the bucket, or conflicts with an object there, and nothing was written: ${unheld.join("; ")}`);
+  for (let start = 0; start < records.length; start += WRITE_BATCH) assertStateMutationBudget(records.slice(start, start + WRITE_BATCH));
 
   const previousHeads = new Map<StageId, ImportedStageHead>();
   for (const stage of registry.inPhaseOrder) {
@@ -299,36 +426,149 @@ export async function writeImportedProduction(db: StateDatabase, input: Imported
   });
   if (!index.valid) throw new ImportedWriteRefused(`the import index is not valid: ${JSON.stringify(index.failures)}`);
 
-  // Records are content-addressed (an id is its source and digest), so writing them first changes nothing a reader follows.
-  await writeBatches(db, records.map((record) => ({ path: importedRecordPath(address, record.recordId), value: record as unknown as Json })));
+  const at = new Date(options.clock()).toISOString();
   const policy = validateStudioPolicySnapshot({ ...studioStarterPolicy(productionId, input.owner, at), gates: [], createdBy: IMPORT_SYSTEM });
   if (!policy.valid) throw new StateValueIntegrityError(`the import policy is not valid: ${JSON.stringify(policy.failures)}`);
-  await db.transaction(async (tx) => {
-    if (await tx.get(studioPolicyPath(address.accountId, productionId, 1)) === null) tx.create(studioPolicyPath(address.accountId, productionId, 1), policy.value as unknown as Json);
-  });
-  await placeStudioProduction(db, address, IMPORT_SYSTEM, { client: { projectId: "own" }, part: null }, null, { clock: options.clock });
-  // Everything a reader follows moves together: the stage heads, the index that counts them, the title, the production and its place in the
-  // account's listing. A reader sees the previous snapshot or this one, never a head that disagrees with its index, and a production that is
-  // present is always listed. (A stage that no longer has records keeps its old head document, which the new index does not count.)
+
+  if (intent !== "unchanged") {
+    // What the publishing transaction will commit, sized and placed now, so a dry run meets the refusals a write would: the placement limit,
+    // a listing or projects document that no longer fits, and a commit over the mutation budget.
+    const [storedListing, storedProjects] = await Promise.all([db.get<unknown>(studioIndexPath(address.accountId)), db.get<unknown>(studioProjectsPath(address.accountId))]);
+    const placed = calculateStudioPlacement(storedProjects, address, IMPORT_SYSTEM, OWN_PLACEMENT, null, { clock: options.clock });
+    assertStateMutationBudget(publicationDocuments({ address, heads, index: index.value, title, state: state.value, clock: options.clock, storedListing, at, placed }).concat([policy.value as unknown as Json, { reserved: "x".repeat(RECEIPT_RESERVE_BYTES) }, { reserved: "pending verification" }]));
+  }
+
+  const held = records.filter((record) => record.held).length;
+  const stages = new Set(input.records.flatMap((item) => item.views.map((view) => view.stageId))).size;
+  const digest = createHash("sha256").update(canonicalStateJson({
+    format: "studio-import-plan-v1", source: state.value.import.source as unknown as Json, sourceDigest: state.value.import.sourceDigest, accountId: address.accountId, productionId, intent, title,
+    records: records.map((record) => ({ recordId: record.recordId, sha256: record.sha256, held: record.held })), media: mediaDigests,
+  }), "utf8").digest("hex");
+  return {
+    plan: { productionId, accountId: address.accountId, intent, records: records.length, held, stages, digest, probed },
+    input, address, state: state.value, title, existing, records, heads, index: index.value, policy: policy.value as unknown as Json,
+  };
+}
+
+/** The documents the publishing transaction commits besides the placement and the caller's receipt: heads, index, title, production and listing. */
+function publicationDocuments(parts: {
+  readonly address: StudioAddress; readonly heads: readonly ImportedStageHead[]; readonly index: ImportedIndex; readonly title: string; readonly state: ImportedProductionState;
+  readonly clock: () => number; readonly storedListing: unknown; readonly at: string; readonly placed: PlannedPlacement;
+}): Json[] {
+  const { address } = parts;
+  const entries = parts.storedListing === null ? [] : parseStudioIndex(parts.storedListing);
+  const next: Production = { id: address.productionId, revision: 0, status: "completed", state: parts.state as unknown as Json, updatedAtMs: parts.clock() };
+  const listing = entries.some((entry) => entry.productionId === address.productionId)
+    ? [] : [{ format: STUDIO_PRODUCTION_INDEX_FORMAT, productions: [...entries, { productionId: address.productionId, createdAt: parts.at }] }];
+  return [
+    ...parts.heads.map((head) => head as unknown as Json),
+    parts.index as unknown as Json, { format: STUDIO_TITLE_FORMAT, title: parts.title }, next as unknown as Json, ...listing as unknown as Json[],
+    ...(parts.placed.changed ? [parts.placed.projects as unknown as Json] : []),
+  ];
+}
+
+/** What names the production document a plan was made against: its revision and the import it holds, or nothing when it is absent or is not a valid import. */
+function stampOf(production: Production | null): string | null {
+  if (production === null) return null;
+  const state = validateImportedProductionState(production.state);
+  return `${production.revision}\n${state.valid ? `${state.value.import.importId}\n${state.value.import.sourceDigest}` : "not an import"}`;
+}
+
+function resultOf(plan: ImportedPlan, outcome: ImportedWriteOutcome): ImportedWriteResult {
+  return { productionId: plan.productionId, outcome, records: plan.records, held: plan.held, stages: plan.stages };
+}
+
+/**
+ * Carries out a prepared import. Order is what keeps a half-written import from showing: records, then one transaction that moves everything
+ * a reader follows together: the owner's policy, the stage heads, the index that counts them, the title, the production, its place in the
+ * account's listing and its project placement, and the caller's receipt. A reader sees the previous snapshot or this one, never a head that
+ * disagrees with its index, a production that is not listed, or a placement that has no production. (A stage that no longer has records keeps
+ * its old head document, which the new index does not count.) The transaction reads the live state again and refuses what the plan assumed.
+ */
+export async function publishPreparedImport(db: StateDatabase, prepared: PreparedImport, options: { readonly clock: () => number; readonly expectedPlan?: string; readonly receipt?: readonly ImportedReceipt[]; readonly staging?: StateDatabase }): Promise<ImportedWriteResult> {
+  const { plan, address } = prepared;
+  if (options.expectedPlan !== undefined && options.expectedPlan !== plan.digest) throw new ImportedPlanChanged(`the plan is ${plan.digest}, not the ${options.expectedPlan} that was reviewed; nothing was written`);
+  if (plan.intent === "unchanged") return resultOf(plan, "unchanged");
+  const staged: StagedMaterial = { path: hostedProductionPath(address.accountId, address.productionId), documents: 0, pages: 0, mediaBodies: 0, records: 0, operation: "the first staging call" };
+  try {
+    await stageAndPublish(db, options.staging ?? db, prepared, options, staged);
+  } catch (error) {
+    // Firestore and the bucket cannot commit together, so what the failed call and the calls before it staged stays: it is named, and a later run reuses it.
+    throw new ImportedPublishFailed(error instanceof Error ? error.message : String(error), staged);
+  }
+  return resultOf(plan, plan.intent === "create" ? "created" : "updated");
+}
+
+/** `staging` is the database the unpublished material goes through: not the live feed's wrapper, so staging writes no `live/head` for a production nobody can see. The publishing transaction goes through `db`. */
+async function stageAndPublish(db: StateDatabase, staging: StateDatabase, prepared: PreparedImport, options: { readonly clock: () => number; readonly receipt?: readonly ImportedReceipt[] }, staged: StagedMaterial): Promise<void> {
+  const { input, address, state, title, existing, records, heads, index } = prepared;
+  const productionId = address.productionId;
+  const scope = studioProductionScope(address.accountId, productionId);
+  const productionPath = hostedProductionPath(address.accountId, productionId);
+  const at = new Date(options.clock()).toISOString();
+
+  // Records are content-addressed (an id is its source and digest), so writing them first changes nothing a reader follows.
+  for (const item of input.records) {
+    if (item.kind === "document" && item.content !== null) {
+      staged.operation = `the pages and manifest of the record document ${item.name.slice(0, 60)}`;
+      const ref = await publishJsonValue(staging, scope, "imported-record", item.content);
+      staged.documents += 1;
+      staged.pages += ref.pageCount;
+      const record = records.find((candidate) => candidate.recordId === importedRecordIdOf(item.source, item.sha256))!;
+      if (record.content === null || record.content.digest !== ref.digest || record.content.bytes !== ref.bytes || record.content.pageCount !== ref.pageCount) throw new StateValueIntegrityError(`the published content of ${item.name} is not the planned content`);
+    } else if (item.bytes !== null) {
+      const record = records.find((candidate) => candidate.recordId === importedRecordIdOf(item.source, item.sha256))!;
+      if (!record.held) continue;
+      staged.operation = `the media body, marker, metadata and grant of ${item.name.slice(0, 60)}`;
+      const media = input.media!;
+      const bytes = item.bytes;
+      const stored = await withArtifactScope({ untilMs: Date.now() + 60_000 }, () => media.put({ ...address, unitId: "import", operation: input.state.import.importId }, bytes, item.mediaType));
+      staged.mediaBodies += 1;
+      if (stored.digest !== `sha256:${item.sha256}`) throw new ImportedWriteRefused(`the bytes of ${item.name} do not hash to its record`);
+    }
+  }
+  staged.operation = "the batched writes of the record documents";
+  await writeBatches(staging, records.map((record) => ({ path: importedRecordPath(address, record.recordId), value: record as unknown as Json })), (written) => { staged.records += written; });
+  staged.operation = PUBLISHING_TRANSACTION;
   const listingPath = studioIndexPath(address.accountId);
+  const projectsPath = studioProjectsPath(address.accountId);
   await db.transaction(async (tx) => {
     const current = await tx.get<Production>(productionPath);
-    const stored = await tx.get<unknown>(listingPath);
-    const entries = stored === null ? [] : parseStudioIndex(stored);
-    const documents: { readonly path: string; readonly value: Json }[] = [
+    const [storedListing, storedProjects] = await Promise.all([tx.get<unknown>(listingPath), tx.get<unknown>(projectsPath)]);
+    // What the plan assumed of the live state: the production was absent, or was this import, as it read it.
+    if (stampOf(current) !== stampOf(existing)) throw new StateConflict("the production changed after the import was planned; nothing was published");
+    const placed = calculateStudioPlacement(storedProjects, address, IMPORT_SYSTEM, OWN_PLACEMENT, null, { clock: options.clock });
+    const documents = [
       ...heads.map((head) => ({ path: importedStageHeadPath(address, head.stageId), value: head as unknown as Json })),
-      { path: importedIndexPath(address), value: index.value as unknown as Json },
+      { path: importedIndexPath(address), value: index as unknown as Json },
       { path: studioTitlePath(address.accountId, productionId), value: { format: STUDIO_TITLE_FORMAT, title } },
     ];
-    const next: Production = { id: productionId, revision: 0, status: "completed", state: state.value as unknown as Json, updatedAtMs: options.clock() };
+    const next: Production = { id: productionId, revision: 0, status: "completed", state: state as unknown as Json, updatedAtMs: options.clock() };
+    const entries = storedListing === null ? [] : parseStudioIndex(storedListing);
     const listing = entries.some((entry) => entry.productionId === productionId)
       ? null : { format: STUDIO_PRODUCTION_INDEX_FORMAT, productions: [...entries, { productionId, createdAt: at }] };
-    assertStateMutationBudget([...documents.map((item) => item.value), next, ...(listing === null ? [] : [listing])]);
+    const receipts = options.receipt ?? [];
+    assertStateMutationBudget([...documents.map((item) => item.value), next, ...(listing === null ? [] : [listing]), ...(placed.changed ? [placed.projects] : []), ...(current === null ? [prepared.policy] : []), ...receipts.map((item) => item.value)]);
     for (const item of documents) tx.set(item.path, item.value);
     if (current === null) tx.create(productionPath, next); else tx.set(productionPath, next);
+    // The owner's policy is written here and only when the root is absent, so a policy an earlier failed run left is replaced by this plan's, never read.
+    if (current === null) tx.set(studioPolicyPath(address.accountId, productionId, 1), prepared.policy);
     if (listing !== null) tx.set(listingPath, listing);
+    if (placed.changed) { if (storedProjects === null) tx.create(projectsPath, placed.projects); else tx.set(projectsPath, placed.projects); }
+    for (const item of receipts) tx.set(item.path, item.value);
   });
-  return { productionId, outcome, ...counts };
+}
+
+/**
+ * Writes an import, or answers what it would write (`dryRun`). The same source digest writes nothing (`unchanged`); a different one
+ * rewrites the index, the stage heads and the records and updates `state.import` (`updated`): notes and calls stay, and
+ * their bindings go out of date as on any production. A dry run and a write plan the same way (prepareImportedProduction); a write that is
+ * given `expectedPlan` runs only that plan and writes nothing otherwise.
+ */
+export async function writeImportedProduction(db: StateDatabase, input: ImportedProductionInput, options: { readonly clock: () => number; readonly dryRun: boolean; readonly expectedPlan?: string; readonly receipt?: readonly ImportedReceipt[] }): Promise<ImportedWriteResult> {
+  const prepared = await prepareImportedProduction(db, input, { clock: options.clock });
+  if (options.dryRun) return resultOf(prepared.plan, "planned");
+  return publishPreparedImport(db, prepared, { clock: options.clock, ...(options.expectedPlan === undefined ? {} : { expectedPlan: options.expectedPlan }), ...(options.receipt === undefined ? {} : { receipt: options.receipt }) });
 }
 
 // ---------------------------------------------------------------------------------------------------------------------

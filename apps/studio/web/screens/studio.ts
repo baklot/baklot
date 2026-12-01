@@ -111,7 +111,7 @@ export function pageNotice(notice: StudioNotice): HTMLElement {
     { class: "glass-pane page-notice", role: "status" },
     notice.kind === "archived"
       ? [`${notice.title} is archived. `, h("a", { href: "/studio/archived" }, "Archived productions")]
-      : [`${notice.title} is back in your productions. Nothing on it starts until you resume it. `, h("a", { href: `/studio/${encodeURIComponent(notice.productionId)}` }, "Open it")],
+      : [`${notice.title} is back in your productions. Anything that was waiting on it stays on hold until you resume it. `, h("a", { href: `/studio/${encodeURIComponent(notice.productionId)}` }, "Open it")],
   );
 }
 
