@@ -2,14 +2,14 @@ import { randomUUID } from "node:crypto";
 import { hostedActionPath, type Action } from "../production-state.ts";
 import type { StudioCeilingItem, StudioPricedItem } from "./ceiling-types.ts";
 import { animaticGreenlightChallengeId, readStudioAnimaticPriceWake, studioAnimaticPriceWakePath, type StudioAnimaticPriceWake } from "./animatic-greenlight.ts";
-import { newStudioCallBudget, readStudioCallBudget, readStudioFiniteCallBudgetId, studioAnimaticBudgetId, studioCallBudgetId, type StudioCallBudget } from "./call-budget.ts";
+import { newStudioCallBudget, readStudioCallBudget, studioAnimaticBudgetId, studioCallBudgetId, type StudioCallBudget } from "./call-budget.ts";
 import { studioDigest, type StudioPerson, type StudioRuntime } from "./contract.ts";
 import { loadStudioBindingState } from "./controller.ts";
 import { sameStudioCommitFence, studioCommitFence, type StudioAddress } from "./controller-core.ts";
 import { prepareStudioOpenWork } from "./open-work-index.ts";
 import { assertStudioPriceFence, studioPriceFence } from "./price-fence.ts";
 import { STUDIO_GATE_RELEASE } from "./release-data.ts";
-import { assertStudioWorkActive } from "./resume-hold.ts";
+import { assertStudioWorkActive, readStudioWorkFence } from "./resume-hold.ts";
 import { StudioStageCallRefused } from "./stage-calls.ts";
 import { readStudioProductionSpend, studioExactMoney, type StudioLineLink } from "./stage-view.ts";
 import { studioStageStartsDetailed, type StudioCallStartWork } from "./starts.ts";
@@ -46,10 +46,10 @@ export async function studioAnimaticAwaitingPrice(rt: StudioRuntime, address: St
   const [{ planStudioAnimaticSources }, { studioMediaJobIdentity }] = await Promise.all([import("./intent-generation.ts"), import("./media-jobs.ts")]);
   const plan = await planStudioAnimaticSources(rt, address, { pricing: true });
   if (plan.kind !== "jobs") return null;
-  const storedWake = await readStudioAnimaticPriceWake(rt.db, address);
-  const wake = storedWake?.challengeId === challengeId ? storedWake : null;
+  const [storedWake, fence] = await Promise.all([readStudioAnimaticPriceWake(rt.db, address), readStudioWorkFence(rt.db, address)]);
+  const wake = storedWake?.challengeId === challengeId && storedWake.epoch === fence.epoch ? storedWake : null;
   const ids = [...new Set([...(wake?.allocations.map((entry) => entry.budgetId).reverse() ?? []), budgetId, studioCallBudgetId("decision", challengeId)])];
-  const budgets = await Promise.all(ids.map(async (id) => ({ id, value: await readStudioCallBudget(rt.db, address, id) })));
+  const budgets = await Promise.all(ids.map(async (id) => ({ id, value: await readStudioCallBudget(rt.db, address, id, { animatic: true }) })));
   const jobs = await Promise.all(plan.jobs.map(async (job) => {
     if (job.input.stationId === null) throw new Error("a source job names no station");
     const identity = await studioMediaJobIdentity(rt.db, address, job.input);
@@ -63,7 +63,8 @@ export async function studioAnimaticAwaitingPrice(rt: StudioRuntime, address: St
     const priceHeld = action?.status === "succeeded" && outcome !== null && typeof outcome === "object" && !Array.isArray(outcome)
       && outcome.outcome === "held" && outcome.reason === "spend_refused";
     const covered = budgets.some(({ id, value }) => {
-      if (value?.ceilingMicros == null) return false;
+      if (value?.ceilingMicros == null || (value.authorizedEpoch ?? null) !== fence.epoch) return false;
+      if (wake === null && storedWake?.challengeId === challengeId && storedWake.allocations.some((entry) => entry.budgetId === id)) return false;
       const allocation = wake?.allocations.find((entry) => entry.budgetId === id);
       if (allocation !== undefined && !allocation.jobs.some((item) => item.logicalStepId === job.logicalStepId && item.inputDigest === job.inputDigest)) return false;
       if (priceHeld && (action?.spendBudgetId === id || allocation === undefined)) return false;
@@ -127,7 +128,7 @@ export async function confirmStudioAnimaticPrice(rt: StudioRuntime, address: Stu
   const previous = waiting.budgets.find((entry) => entry.id === waiting.budgetId)?.value;
   const budgetId = previous?.ceilingMicros == null ? waiting.budgetId : `${waiting.budgetId}:${randomUUID()}`;
   const budget = newStudioCallBudget(address, budgetId, price.ceilingMicros, price.items);
-  const prior = waiting.wake?.challengeId === waiting.challengeId ? waiting.wake.allocations : [];
+  const prior = waiting.wake?.challengeId === waiting.challengeId && waiting.wake.epoch === fence.epoch ? waiting.wake.allocations : [];
   const wake: StudioAnimaticPriceWake = {
     format: "studio-animatic-price-wake-v1", challengeId: waiting.challengeId, epoch: fence.epoch, pending: true,
     allocations: [...prior, { budgetId, jobs: waiting.jobs.map(({ actionId, logicalStepId, inputDigest }) => ({ actionId, logicalStepId, inputDigest })) }],
@@ -137,9 +138,9 @@ export async function confirmStudioAnimaticPrice(rt: StudioRuntime, address: Stu
     await assertStudioPriceFence(tx, address, priceFence);
     const [actualFence, actualWake, budgets, actions, newBudget] = await Promise.all([
       studioCommitFence(tx, address), readStudioAnimaticPriceWake(tx, address),
-      Promise.all(waiting.budgets.map(async ({ id }) => ({ id, value: await readStudioCallBudget(tx, address, id) }))),
+      Promise.all(waiting.budgets.map(async ({ id }) => ({ id, value: await readStudioCallBudget(tx, address, id, { animatic: true }) }))),
       Promise.all(waiting.actions.map(async ({ id }) => ({ id, value: await tx.get<Action>(hostedActionPath(address.accountId, id)) }))),
-      readStudioCallBudget(tx, address, budgetId),
+      readStudioCallBudget(tx, address, budgetId, { animatic: true }),
     ]);
     if (!sameStudioCommitFence(actualFence, commitFence) || studioDigest(actualWake) !== studioDigest(waiting.wake)
       || studioDigest(budgets) !== studioDigest(waiting.budgets) || studioDigest(actions) !== studioDigest(waiting.actions)

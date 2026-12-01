@@ -3,10 +3,11 @@ import { z } from "zod";
 import { hostedProductionPath, StateConflict, type StateDatabase, type StateTransaction } from "../production-state.ts";
 import { INTENT_UNIT, type StudioBindingState } from "./contract.ts";
 import { loadStudioBindingState } from "./controller.ts";
-import { readStudioFiniteCallBudgetId, studioAnimaticBudgetId, studioCallBudgetId, studioDecisionBudgetId } from "./call-budget.ts";
+import { readStudioCallBudget, studioAnimaticBudgetId, studioCallBudgetId, studioDecisionBudgetId } from "./call-budget.ts";
 import type { StudioAddress } from "./controller-core.ts";
 import { studioGateBinding } from "./graph.ts";
 import { STUDIO_GATE_RELEASE } from "./release-data.ts";
+import { readStudioWorkFence } from "./resume-hold.ts";
 import { HUMAN_CURRENCY_KEYS, loadStudioReviewState, studioCurrentVersion } from "./review.ts";
 
 /** A paid animatic source was refused because the board's greenlight does not stand. Nothing was queued, reserved or sent. */
@@ -92,21 +93,29 @@ export async function readStudioAnimaticPriceWake(reader: Pick<StateTransaction,
 
 
 /**
- * The budget a paid animatic source counts against: the owner's re-price of the greenlight when it is finite, else the price confirmed
- * with the greenlight itself, or undefined when no greenlight stands. Whether the record named exists and is finite is the enqueue's to
- * check: a source with no finite price holds there.
+ * The standing greenlight's price or its re-price only buys new sources in the work epoch that confirmed it.
+ * A wake allocation additionally has to name the source. Earlier epochs need a new confirmation unless a reviewed
+ * release explicitly names the work; the current Resume manifest does not name unqueued animatic sources.
  */
 export async function animaticGreenlightBudgetId(db: StateDatabase, address: StudioAddress, release: StudioGateRelease | null, job?: { readonly logicalStepId: string; readonly inputDigest: string }): Promise<string | undefined> {
   const challengeId = await animaticGreenlightChallengeId(db, address, release);
   if (challengeId === null) return undefined;
-  if (job !== undefined) {
-    const wake = await readStudioAnimaticPriceWake(db, address);
-    if (wake?.challengeId === challengeId) {
-      const allocation = [...wake.allocations].reverse().find((entry) => entry.jobs.some((item) => item.logicalStepId === job.logicalStepId && item.inputDigest === job.inputDigest));
-      if (allocation !== undefined && await readStudioFiniteCallBudgetId(db, address, allocation.budgetId) !== null) return allocation.budgetId;
-      const own = studioAnimaticBudgetId(challengeId);
-      if (wake.allocations.some((entry) => entry.budgetId === own)) return studioCallBudgetId("decision", challengeId);
+  const [fence, wake] = await Promise.all([readStudioWorkFence(db, address), readStudioAnimaticPriceWake(db, address)]);
+  const own = studioAnimaticBudgetId(challengeId);
+  if (wake?.challengeId === challengeId && wake.epoch === fence.epoch) {
+    for (let i = wake.allocations.length - 1; i >= 0; i--) {
+      const allocation = wake.allocations[i]!;
+      if (job === undefined ? allocation.budgetId !== own : !allocation.jobs.some((item) => item.logicalStepId === job.logicalStepId && item.inputDigest === job.inputDigest)) continue;
+      const budget = await readStudioCallBudget(db, address, allocation.budgetId);
+      if (budget?.ceilingMicros != null && (budget.authorizedEpoch ?? null) === fence.epoch) return allocation.budgetId;
     }
   }
-  return (await readStudioFiniteCallBudgetId(db, address, studioAnimaticBudgetId(challengeId))) ?? studioCallBudgetId("decision", challengeId);
+  // Never rediscover the canonical re-price as an unscoped fallback after its wake ceased to apply.
+  if (!wake?.allocations.some((allocation) => allocation.budgetId === own)) {
+    const budget = await readStudioCallBudget(db, address, own);
+    if (budget?.ceilingMicros != null && (budget.authorizedEpoch ?? null) === fence.epoch) return own;
+  }
+  const decision = studioCallBudgetId("decision", challengeId);
+  const budget = await readStudioCallBudget(db, address, decision);
+  return budget?.ceilingMicros != null && (budget.authorizedEpoch ?? null) === fence.epoch ? decision : undefined;
 }
