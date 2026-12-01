@@ -1,0 +1,154 @@
+name: Linux native media setup
+description: Installs the native tools, models and Python environments the verify jobs that run on ubuntu share, with the same pins as macos-native-setup. The caller checks out the repository and installs Bun first (pr.yml pins the Bun version).
+
+runs:
+  using: composite
+  steps:
+  - name: Read pinned OTIO Python version
+    id: otio_python
+    shell: bash
+    run: |
+      set -euo pipefail
+      version="$(cat scripts/otio-python-version.txt)"
+      [[ "$version" =~ ^[0-9]+\.[0-9]+$ ]] || { echo "Invalid OTIO Python version"; exit 1; }
+      printf 'version=%s\n' "$version" >> "$GITHUB_OUTPUT"
+
+  - uses: astral-sh/setup-uv@v5
+    with:
+      python-version: ${{ steps.otio_python.outputs.version }}
+
+  - name: Install native media tools
+    shell: bash
+    run: |
+      set -euo pipefail
+      . /etc/os-release
+      echo "runner image: $PRETTY_NAME"
+      sudo apt-get update
+      sudo apt-get install -y --no-install-recommends \
+        ffmpeg imagemagick librsvg2-bin tesseract-ocr tesseract-ocr-eng fonts-liberation fonts-dejavu-core \
+        cmake build-essential xz-utils curl ca-certificates \
+        libxi6 libxxf86vm1 libxfixes3 libxrender1 libxkbcommon0 libsm6 libgl1
+      # The suite needs ImageMagick 7's `magick` (place-the-mark, the degradation builders); the same major version render-worker.Dockerfile ships.
+      command -v magick || { echo "ImageMagick 7 (magick) is not installed on this runner image"; exit 1; }
+      magick -version | sed -n 1p
+      ffmpeg -hide_banner -filters > "$RUNNER_TEMP/ffmpeg-filters.txt"
+      grep -q ' drawtext ' "$RUNNER_TEMP/ffmpeg-filters.txt"
+      {
+        echo "FFMPEG_PATH=$(command -v ffmpeg)"
+        echo "FFPROBE_PATH=$(command -v ffprobe)"
+        echo "TESSERACT_PATH=$(command -v tesseract)"
+      } >> "$GITHUB_ENV"
+      # Test fixtures and gates name the Homebrew locations of these tools (/opt/homebrew/bin/ffmpeg and the like). The same tools live at /usr/bin here.
+      sudo mkdir -p /opt/homebrew/bin
+      for tool in ffmpeg ffprobe magick tesseract; do sudo ln -sf "$(command -v "$tool")" "/opt/homebrew/bin/$tool"; done
+
+  # The same Blender build render-worker.Dockerfile ships, checked against the same SHA-256.
+  - name: Install Blender
+    shell: bash
+    run: |
+      set -euo pipefail
+      curl -fL --retry 5 --retry-delay 5 --retry-all-errors -o "$RUNNER_TEMP/blender.tar.xz" https://mirror.blender.org/release/Blender5.2/blender-5.2.4-linux-x64.tar.xz
+      echo '2fd14c50987426897ba60237ee996edf2b4151f4b1a72a460ca20be58c1d2d86  '"$RUNNER_TEMP/blender.tar.xz" | sha256sum -c -
+      sudo mkdir -p /opt/blender
+      sudo tar -xJf "$RUNNER_TEMP/blender.tar.xz" -C /opt/blender --strip-components=1
+      sudo ln -sf /opt/blender/blender /usr/local/bin/blender
+      sudo mkdir -p /opt/homebrew/bin
+      sudo ln -sf /opt/blender/blender /opt/homebrew/bin/blender
+      rm -f "$RUNNER_TEMP/blender.tar.xz"
+
+  - name: Install Python fixture dependencies
+    shell: bash
+    run: |
+      set -euo pipefail
+      # setup-uv already creates the configured Python environment.
+      .venv/bin/python --version
+      # opencv-python-headless 4.10 matches python3-opencv=4.10.0 pinned in packages/bridge/render-worker.Dockerfile (place-the-mark's overlap controls import cv2).
+      uv pip install --python .venv/bin/python Pillow numpy "opencv-python-headless==4.10.0.84"
+      echo "${{ github.workspace }}/.venv/bin" >> "$GITHUB_PATH"
+
+  # whisper.cpp at the tag and SHA-256 inspection-worker.Dockerfile builds, and the same two calibrated models.
+  - name: Restore whisper.cpp and the calibrated speech models
+    id: speech_cache
+    uses: actions/cache@v4
+    with:
+      path: |
+        ~/.cache/whisper-models
+        ~/.cache/whisper
+        ~/.local/whisper-bin
+      key: linux-speech-v1-whisper-1.9.5-ggml-large-v3-turbo-q5_0-silero-5.1.2
+
+  - name: Install whisper.cpp and the calibrated speech models
+    if: steps.speech_cache.outputs.cache-hit != 'true'
+    shell: bash
+    run: |
+      set -euo pipefail
+      mkdir -p "$HOME/.cache/whisper-models" "$HOME/.cache/whisper" "$HOME/.local/whisper-bin" "$RUNNER_TEMP/whisper-src"
+      curl -fL --retry 5 --retry-delay 5 --retry-all-errors -o "$RUNNER_TEMP/whisper.tar.gz" https://github.com/ggml-org/whisper.cpp/archive/refs/tags/v1.9.5.tar.gz
+      echo "ff1a9053feb509ff9d7729703355541ae9690073a6b1c40eb692c962e0dc1720  $RUNNER_TEMP/whisper.tar.gz" | sha256sum -c -
+      tar -xzf "$RUNNER_TEMP/whisper.tar.gz" --strip-components=1 -C "$RUNNER_TEMP/whisper-src"
+      cmake -S "$RUNNER_TEMP/whisper-src" -B "$RUNNER_TEMP/whisper-build" -DCMAKE_BUILD_TYPE=Release -DBUILD_SHARED_LIBS=OFF \
+        -DWHISPER_BUILD_IS_DEV=OFF -DWHISPER_BUILD_TESTS=OFF -DGGML_NATIVE=OFF -DGGML_OPENMP=OFF
+      cmake --build "$RUNNER_TEMP/whisper-build" --parallel --target whisper-cli whisper-vad-speech-segments
+      cp "$RUNNER_TEMP/whisper-build/bin/whisper-cli" "$RUNNER_TEMP/whisper-build/bin/whisper-vad-speech-segments" "$HOME/.local/whisper-bin/"
+      curl -fL --retry 5 --retry-delay 5 --retry-all-errors -o "$HOME/.cache/whisper-models/ggml-large-v3-turbo-q5_0.bin" \
+        https://huggingface.co/ggerganov/whisper.cpp/resolve/5359861c739e955e79d9a303bcbc70fb988958b1/ggml-large-v3-turbo-q5_0.bin
+      curl -fL --retry 5 --retry-delay 5 --retry-all-errors -o "$HOME/.cache/whisper/ggml-silero-v5.1.2.bin" \
+        https://huggingface.co/ggml-org/whisper-vad/resolve/9ffd54a1e1ee413ddf265af9913beaf518d1639b/ggml-silero-v5.1.2.bin
+
+  - name: Check the speech models and put whisper.cpp on the path
+    shell: bash
+    run: |
+      set -euo pipefail
+      printf '%s  %s\n' \
+        '394221709cd5ad1f40c46e6031ca61bce88931e6e088c188294c6d5a55ffa7e2' "$HOME/.cache/whisper-models/ggml-large-v3-turbo-q5_0.bin" \
+        '29940d98d42b91fbd05ce489f3ecf7c72f0a42f027e4875919a28fb4c04ea2cf' "$HOME/.cache/whisper/ggml-silero-v5.1.2.bin" \
+        | sha256sum -c -
+      echo "$HOME/.local/whisper-bin" >> "$GITHUB_PATH"
+      "$HOME/.local/whisper-bin/whisper-cli" --version 2>&1 || true
+
+  - name: Install dependencies
+    shell: bash
+    run: bun install --frozen-lockfile
+
+  - name: Install the system libraries the headless browsers need
+    shell: bash
+    run: bunx playwright install-deps chromium
+
+  - name: Preinstall Remotion headless browser
+    shell: bash
+    run: bun run packages/assembly/src/remotion/ensure-browser.ts
+
+  - name: Install the headless browser used by otio:prove
+    shell: bash
+    run: bunx playwright install --only-shell chromium
+
+  - name: Prepare pinned OTIO parser virtual environment
+    shell: bash
+    run: |
+      set -euo pipefail
+      uv venv .backlot/otio-verify --python .venv/bin/python
+      uv pip install \
+        --python .backlot/otio-verify/bin/python \
+        -r scripts/otio-verify-requirements.txt
+      .backlot/otio-verify/bin/python -c \
+        'import opentimelineio as o; assert o.__version__ == "0.18.1"'
+
+  - name: Record tool versions and resources
+    shell: bash
+    run: |
+      echo "=== System architecture & resources ==="
+      uname -a
+      nproc
+      free -m
+      df -h
+      echo "=== Native tool versions ==="
+      bun --version
+      uv --version
+      .venv/bin/python --version
+      .venv/bin/python -c "import PIL, numpy; print('Pillow:', PIL.__version__, 'numpy:', numpy.__version__)"
+      ffmpeg -version | head -n 1
+      ffprobe -version | head -n 1
+      magick -version | head -n 1
+      rsvg-convert -v
+      tesseract --version | head -n 1
+      blender --version | head -n 1
