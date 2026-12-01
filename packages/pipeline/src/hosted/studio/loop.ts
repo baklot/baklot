@@ -1440,7 +1440,7 @@ async function runGate(db: StateDatabase, address: StudioAddress, lease: Lease, 
   // A refresh starts no request once its deadline has passed, once a later deploy has superseded the process, or once its claim is gone. The port asks for this at the last
   // boundary before the request, inside the consent read, and again for the deadline after that read: a failed admission turns into a deferral (the claim is released and no
   // verdict is recorded). A request admitted before the move may complete; what it measured is never recorded. A measurement that could not be made is not recorded either:
-  // the claim is released and the check stays owed, so the production's marker fails, backs off and retries.
+  // the action is deleted under the refresh's lease and its id receipted (the refresh records passes only), and the check stays owed for the owner's next act.
   const admit = async (reader: Pick<StateTransaction, "get">): Promise<void> => {
    if (rt.rolloutFence !== undefined && !await rt.rolloutFence(reader)) throw new StudioSendCutoff("a later deploy superseded this process before the request was sent");
    const held = await reader.get<Action>(hostedActionPath(address.accountId, lease.actionId));
