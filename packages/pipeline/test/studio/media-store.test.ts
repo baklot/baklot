@@ -754,6 +754,30 @@ describe("studio media store", () => {
     expect(await db.get(hostedArtifactProductionGrantPath(OWNER.accountId, digestOf(source), OWNER.productionId))).toBeNull();
   });
 
+  test("a storage refusal names its step and what was thrown there, and nothing else of it", async () => {
+    const { driver, store } = await setup();
+    const failing = async () => { throw Object.assign(new Error("no space left on /var/secret/path"), { code: "ENOSPC" }); };
+    Object.assign(driver, { guardedUpload: failing, upload: failing });
+    let caught: unknown;
+    try { await store.put(OWNER, Buffer.from("full disk source"), "image/png"); } catch (error) { caught = error; }
+    expect(caught).toBeInstanceOf(StudioMediaRefused);
+    const refused = caught as StudioMediaRefused;
+    expect(refused.message).toBe("storage_unavailable");
+    expect(refused.phase).toBe("persist");
+    expect(refused.thrown).toEqual({ name: "Error", code: "ENOSPC" });
+    expect(JSON.stringify(refused)).not.toContain("secret");
+    expect((refused as Error & { cause?: unknown }).cause).toBeUndefined();
+  });
+
+  test("a disposed store refuses with its own step, apart from a failed storage call", async () => {
+    const { store } = await setup();
+    await store.dispose!();
+    let caught: unknown;
+    try { await store.put(OWNER, Buffer.from("late"), "image/png"); } catch (error) { caught = error; }
+    expect((caught as StudioMediaRefused).phase).toBe("store_disposed");
+    expect((caught as StudioMediaRefused).thrown).toBeNull();
+  });
+
   test("integrity checks the production grant before storage and shares verified generations with range reads", async () => {
     const { db, driver, store } = await setup();
     const bytes = Buffer.from("integrity source");

@@ -225,9 +225,9 @@ export async function completeAgentCandidate(rt: StudioRuntime, address: StudioA
     return journalToken;
   });
   try { await STUDIO_STAGE_MODULES[work.stageId].candidateRecorded?.(rt, address, { candidateId, expectedEpoch: input.lease.workEpoch ?? null }); }
-  catch (error) { console.error("Candidate render continuation failed", error instanceof Error ? error.name : typeof error); }
+  catch (error) { console.error("Candidate render continuation failed", failureLabel(error)); }
   try { await deliverStudioJournalAct(rt, address, token, input.lease.workEpoch ?? null); }
-  catch (error) { console.error("Agent result continuation failed", error instanceof Error ? error.name : typeof error); }
+  catch (error) { console.error("Agent result continuation failed", failureLabel(error)); }
   // A request to make something again goes to the production, which checks it against what the stage makes and wakes the driver with it.
   if (candidate.kind === "generation_request" && candidate.generation !== null) {
     try { await studioProductionRevise(rt, address, { stageId: candidate.stageId, candidateId, generation: candidate.generation, noteIds: work.noteIds }); }
@@ -618,4 +618,18 @@ export async function sendBackStudioAgentCandidate(rt: StudioRuntime, address: S
     return journalToken;
   });
   return { callId, token, epoch: state.workEpoch };
+}
+
+/**
+ * What a failed continuation is logged as: the error's class name, and for a storage refusal the step it came from and the class and code of what was
+ * thrown there (`StudioMediaRefused phase=persist thrown=Error/ENOSPC`). Never a message, a path or a value: each part is checked against a short pattern.
+ */
+export function failureLabel(error: unknown): string {
+  if (!(error instanceof Error)) return typeof error;
+  const detail = error as { readonly phase?: unknown; readonly thrown?: { readonly name?: unknown; readonly code?: unknown } | null };
+  const part = (value: unknown, pattern: RegExp): string | null => typeof value === "string" && pattern.test(value) ? value : null;
+  const phase = part(detail.phase, /^[a-z_]{1,40}$/);
+  const thrownName = typeof detail.thrown === "object" && detail.thrown !== null ? part(detail.thrown.name, /^[A-Za-z0-9_]{1,64}$/) : null;
+  const thrownCode = typeof detail.thrown === "object" && detail.thrown !== null ? part(detail.thrown.code, /^[A-Z0-9_]{1,40}$/) : null;
+  return [error.name, phase === null ? null : `phase=${phase}`, thrownName === null ? null : `thrown=${thrownName}${thrownCode === null ? "" : `/${thrownCode}`}`].filter((item) => item !== null).join(" ");
 }
