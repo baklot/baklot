@@ -392,7 +392,7 @@ async function renderProviders(context: RouteContext, signedIn: SessionView, foc
   if (view === null || context.signal.aborted) return;
   const [{ capabilitiesSection }] = await Promise.all([capabilitiesScreens(), styled]);
   if (context.signal.aborted) return;
-  drawChrome({ place: "providers" });
+  drawChrome({ place: "providers", inPlace: focus !== null });
   const capabilities = capabilitiesSection(view.matrix, view.coverage, view.categories, (next) => {
     rereadWith(context, "/account/providers", (query) => {
       if (next === "commercial") query.delete("use");
@@ -416,7 +416,7 @@ async function renderPrices(context: RouteContext, signedIn: SessionView, focus:
   if (view === null || context.signal.aborted) return;
   const [{ pricesScreen }] = await Promise.all([pricesScreens(), styled]);
   if (context.signal.aborted) return;
-  drawChrome({ place: "prices" });
+  drawChrome({ place: "prices", inPlace: focus !== null });
   show("prices", "Prices", [pricesScreen(view, {
     choose: (change, nextFocus) => {
       rereadWith(context, "/account/prices", (base) => {
@@ -440,7 +440,7 @@ async function renderSetup(context: RouteContext, signedIn: SessionView, focus: 
   if (view === null || context.signal.aborted) return;
   const [{ setupScreen }] = await Promise.all([setupScreens(), styled]);
   if (context.signal.aborted) return;
-  drawChrome({ place: "setup" });
+  drawChrome({ place: "setup", inPlace: focus !== null });
   show("setup", "Set up your studio", [setupScreen(view, signedIn, use, (next) => {
     rereadWith(context, "/account/setup", () => new URLSearchParams(next === "commercial" ? {} : { use: next }), (again, nextFocus) => renderSetup(again, signedIn, nextFocus), `#setup-use-${next}`);
   })], { keepScroll: focus !== null });

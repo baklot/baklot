@@ -365,7 +365,7 @@ async function nextRevision(source: string, target: string): Promise<void> {
     renamed.set(file.path, next);
     await rename(path.join(target, file.path), path.join(target, next));
   }
-  expect(new Set([...renamed.keys()].map((name) => name.split("-")[0]))).toEqual(new Set(["archived", "checks", "main", "shared"]));
+  expect(new Set([...renamed.keys()].map((name) => name.split("-")[0]))).toEqual(new Set(["archived", "capabilities", "checks", "main", "prices", "setup", "shared"]));
   const files: { path: string; sha256: string }[] = [];
   for (const file of provenance.files) {
     const name = renamed.get(file.path) ?? file.path;
@@ -1059,8 +1059,10 @@ describe("Archive in the browser", () => {
 
   test("the boot fallback recovers when app.js belongs to A but its static shared chunk is missing on B", async () => {
     const page = session.page;
-    const oldChunk = [...bundleA.files.keys()].find((name) => name.startsWith("main-"))!;
-    const newChunk = [...bundleB.files.keys()].find((name) => name.startsWith("main-"))!;
+    // The chunk app.js imports statically: other "main-" chunks (the one the capabilities, prices and setup screens share) are loaded lazily.
+    const staticMain = (bundle: StudioBundle): string => new RegExp(`\\bfrom\\s*["']\\./(main-[0-9a-z]{8}\\.js)["']`).exec(new TextDecoder().decode(bundle.files.get("app.js")!.bytes))![1]!;
+    const oldChunk = staticMain(bundleA);
+    const newChunk = staticMain(bundleB);
     expect(oldChunk).not.toBe(newChunk);
     expect(bundleB.files.has(oldChunk)).toBe(false);
     const app = new TextDecoder().decode(bundleA.files.get("app.js")!.bytes);
