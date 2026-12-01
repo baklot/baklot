@@ -3,7 +3,7 @@ import { StudioAccessRefused } from "../access.ts";
 import type { StageCall } from "../../../../../core/src/studio/stage-call.ts";
 import type { StateDatabase } from "../../production-state.ts";
 import { readStudioArtifact } from "../artifact-store.ts";
-import { STUDIO_RECORDING_HELD_LINE } from "../audio/consent-fence.ts";
+import { isStudioConsentHeldLine } from "../audio/consent-fence.ts";
 import { studioDigest, studioReviewConsumedPath } from "../contract.ts";
 import { openStudioCutReview } from "../controller.ts";
 import { nowOf } from "../controller-core.ts";
@@ -105,7 +105,7 @@ export const decision: StudioStageDecisionHandler = {
   },
   async prepare(rt, address, input) {
     const readiness = await cutLockReadiness(rt, address, input.person, { release: rt.release ?? STUDIO_GATE_RELEASE, agentGrants: [] });
-    if (!readiness.ready && !(input.call === "send_back" && readiness.why === STUDIO_RECORDING_HELD_LINE)) {
+    if (!readiness.ready && !(input.call === "send_back" && isStudioConsentHeldLine(readiness.why))) {
       const line = readiness.why ?? "The cut is not ready.";
       throw new StudioStageCallRefused("not_ready", line, line);
     }
@@ -124,7 +124,7 @@ export const decision: StudioStageDecisionHandler = {
   async record(rt, address, input, options) {
     const readiness = await cutLockReadiness(rt, address, input.person, { release: rt.release ?? STUDIO_GATE_RELEASE, agentGrants: [] });
     if (!readiness.ready) {
-      const challenge = readiness.why === STUDIO_RECORDING_HELD_LINE ? await readStudioReviewChallenge(rt.db, address, input.challengeId) : null;
+      const challenge = isStudioConsentHeldLine(readiness.why) ? await readStudioReviewChallenge(rt.db, address, input.challengeId) : null;
       if (challenge?.challenge.decision !== "reject") {
         const line = readiness.why ?? "The cut is not ready.";
         throw new StudioStageCallRefused("not_ready", line, line);

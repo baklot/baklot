@@ -53,10 +53,14 @@ export function studioConsentWorkHeldDetail(reason: StudioConsentHeldReason, sen
   if (reason === "recordings_closed") return sent ? STUDIO_RECORDING_CLOSED_RESULT_HELD_DETAIL : STUDIO_RECORDING_CLOSED_WORK_HELD_DETAIL;
   return sent ? STUDIO_RECORDING_RESULT_HELD_DETAIL : STUDIO_RECORDING_WORK_HELD_DETAIL;
 }
-/** True for any detail a consent hold of a work carries, so a caller compares the hold and not its words. */
+/** The reason a work's consent hold detail records, or null when the detail is not a consent hold. A caller compares the hold, not its words. */
+export function studioConsentWorkHeldReason(detail: string | null | undefined): StudioConsentHeldReason | null {
+  if (detail === STUDIO_RECORDING_CLOSED_WORK_HELD_DETAIL || detail === STUDIO_RECORDING_CLOSED_RESULT_HELD_DETAIL) return "recordings_closed";
+  if (detail === STUDIO_RECORDING_WORK_HELD_DETAIL || detail === STUDIO_RECORDING_RESULT_HELD_DETAIL) return "rights_withdrawn";
+  return null;
+}
 export function isStudioConsentWorkHeldDetail(detail: string | null | undefined): boolean {
-  return detail === STUDIO_RECORDING_WORK_HELD_DETAIL || detail === STUDIO_RECORDING_RESULT_HELD_DETAIL
-    || detail === STUDIO_RECORDING_CLOSED_WORK_HELD_DETAIL || detail === STUDIO_RECORDING_CLOSED_RESULT_HELD_DETAIL;
+  return studioConsentWorkHeldReason(detail) !== null;
 }
 
 export type StudioConsentFence =

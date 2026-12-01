@@ -301,7 +301,7 @@ export function createStudioAgentWorkAdapter(options: {
     } catch (error) {
       if (gate !== null) await releaseGate(address, gate.repository, gate.lease);
       if (error instanceof StudioConsentHeld) {
-        await holdAgentWork(rt, address, { workId: work.workId, lease, reason: "binding_unavailable", detail: STUDIO_RECORDING_RESULT_HELD_DETAIL });
+        await holdAgentWork(rt, address, { workId: work.workId, lease, reason: "binding_unavailable", detail: studioConsentWorkHeldDetail(error.reason, true) });
         throw new StudioAgentWorkRefused("review_not_ready");
       }
       return refusal(error);

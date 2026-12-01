@@ -30,7 +30,7 @@ import { loadStudioAgentTasks } from "./agent-instructions.ts";
 import { readStudioAgentCandidateView, studioCandidateLineage } from "./agent-candidates.ts";
 import { readStudioArtifact, type StudioArtifactRead } from "./artifact-store.ts";
 import { STUDIO_RECORDINGS_CLOSED_LINE, STUDIO_RECORDINGS_CLOSED_WORDS } from "./audio/recording-gate.ts";
-import { captureStudioAudioConsent, captureStudioCopiedConsent, studioAudioReviewConsent, studioConsentHeldLine, studioCopiedConsent, type StudioCopiedConsent, type StudioRecordingConsent } from "./audio/consent.ts";
+import { captureStudioAudioConsent, captureStudioCopiedConsent, studioAudioReviewConsent, studioConsentHeldLine, studioCopiedConsent, type StudioConsentHeldReason, type StudioCopiedConsent, type StudioRecordingConsent } from "./audio/consent.ts";
 import { studioAnchorPointsAt, studioAnchorWords, textAt } from "./anchors.ts";
 import { productionMedium, readStudioCommission } from "./commission-store.ts";
 import { studioArtifactPointerPath, studioArtifactRevisionPath, studioDigest, studioProductionScope, studioSubjectKey, type StudioArtifactSnapshot, type StudioBindingState, type StudioCheckRead, type StudioEffectiveSource, type StudioPerson, type StudioRuntime, type StudioSubject } from "./contract.ts";
@@ -2372,11 +2372,14 @@ async function viewOnce(rt: StudioRuntime, address: StudioAddress, person: Studi
       // The consent fence imports the stage registry; defer it until registry initialization finishes.
       const recordingHold = projection.scope.medium === "audio" && pending.state === "held" && pending.hold?.reason === "binding_unavailable"
         ? await import("./audio/consent-fence.ts") : null;
-      const consentHeld = recordingHold !== null && (pending.hold?.detail === recordingHold.STUDIO_RECORDING_WORK_HELD_DETAIL
-        || pending.hold?.detail === recordingHold.STUDIO_RECORDING_RESULT_HELD_DETAIL);
+      const workDetail = pending.hold?.detail;
+      const consentReason: StudioConsentHeldReason | null = recordingHold === null || !recordingHold.isStudioConsentWorkHeldDetail(workDetail) ? null
+        : workDetail === recordingHold.studioConsentWorkHeldDetail("recordings_closed", false) || workDetail === recordingHold.studioConsentWorkHeldDetail("recordings_closed", true) ? "recordings_closed" : "rights_withdrawn";
+      const consentLine = consentReason === null || recordingHold === null ? null : recordingHold.studioConsentStageHeldLine(consentReason);
+      const consentHeld = consentLine !== null;
       const makePrice = priceHeld && pending.kind === "make" && startsDetail?.quoteWorkId === pending.workId ? startsDetail : null;
       const confirmedPrice = typeof makePrice?.ceilings.accept === "number";
-      const line = consentHeld ? recordingHold!.STUDIO_RECORDING_HELD_LINE
+      const line = consentLine !== null ? consentLine
         : priceHeld ? makePrice?.starts.accept?.line ?? (pending.kind === "make" ? "Make again starts this with your connected assistant." : EDITORIAL_PRICE_LINE) : active ? (pending.executor === "assistant"
           ? `Waiting for ${options.reads.agentGrants.find((grant) => pending.lease?.owner === `assistant:${grant.clientId}`)?.clientName ?? "your assistant"} to make it.`
           : "This stage is being made.")
