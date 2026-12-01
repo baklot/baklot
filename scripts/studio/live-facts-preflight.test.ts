@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test";
-import { describeStudioResource, latestStudioDeploy, readyStudioRevision, studioAccountFacts, studioCheckFacts, studioClassFacts, studioProductionFacts, studioResourceContainer, studioSchedulerReady } from "./live-facts.ts";
+import { describeStudioResource, latestStudioDeploy, readyStudioRevision, studioAccountFacts, studioCheckFacts, studioClassFacts, studioClassVerdict, studioProductionFacts, studioResourceContainer, studioSchedulerReady } from "./live-facts.ts";
 import { MemoryStateDatabase } from "../../packages/pipeline/src/hosted/memory-state.ts";
 import { identityPath, accountPath } from "../../apps/studio/server/identity.ts";
 import { hostedCredentialDocumentId } from "../../packages/pipeline/src/hosted/credential-identity.ts";
@@ -46,6 +46,13 @@ describe("preflight resource facts", () => {
     const db = new MemoryStateDatabase();
     expect(await studioClassFacts(db, "acct_test", "model-3d", { commercial: true, now: 1 })).toEqual({ cap: { kind: "unset" }, result: { kind: "held", reason: "mesh_delivery" } });
     expect(await studioClassFacts(db, "acct_test", "agent-authoring", { commercial: true, now: 1 })).toEqual({ cap: { kind: "unset" }, result: { kind: "no_cap" } });
+  });
+
+  test("applies the final-run class scope without hiding held or out-of-scope states", () => {
+    expect(studioClassVerdict("shot-still", { kind: "no_cap" }, null)).toEqual({ level: "INFO", detail: "not ready, outside the checked scope: no_cap" });
+    expect(studioClassVerdict("shot-still", { kind: "no_cap" }, new Set(["shot-still"]))).toEqual({ level: "FAIL", detail: "not ready in checked scope: no_cap" });
+    expect(studioClassVerdict("agent-authoring", { kind: "no_cap" }, null)).toEqual({ level: "FAIL", detail: "not ready in checked scope: no_cap" });
+    expect(studioClassVerdict("model-3d", { kind: "held", reason: "mesh_delivery" }, new Set(["model-3d"]))).toEqual({ level: "INFO", detail: "held: mesh_delivery" });
   });
 
   test("reads account metadata and never treats a stale probe as a current key test", async () => {

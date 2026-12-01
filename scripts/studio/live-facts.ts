@@ -184,6 +184,20 @@ export async function studioClassFacts(
   return { cap, result: await studioClassReadiness(db, accountId, operationClass, { commercial: options.commercial, pin: null, draft: "any", now: options.now }) };
 }
 
+/** A held class is informative; a missing prerequisite fails only inside the final run's checked scope. */
+export function studioClassVerdict(
+  operationClass: OperationClass,
+  result: StudioClassReadiness | { readonly kind: "held"; readonly reason: string },
+  namedProductionRoutes: ReadonlySet<OperationClass> | null,
+): { readonly level: "PASS" | "INFO" | "FAIL"; readonly detail: string } {
+  if (result.kind === "held") return { level: "INFO", detail: `held: ${result.reason}` };
+  if (result.kind === "ready") return { level: "PASS", detail: "ready" };
+  const required = operationClass === "agent-authoring" || operationClass === "model-review" || namedProductionRoutes?.has(operationClass) === true;
+  return required
+    ? { level: "FAIL", detail: `not ready in checked scope: ${result.kind}` }
+    : { level: "INFO", detail: `not ready, outside the checked scope: ${result.kind}` };
+}
+
 /** Read a production's budget, fence and stuck work without requesting any restart. */
 export async function studioProductionFacts(db: StateDatabase, address: { readonly accountId: string; readonly productionId: string }, now: number): Promise<{
   readonly budget: Budget | null;
