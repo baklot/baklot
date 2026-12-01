@@ -18,6 +18,8 @@ export interface StudioReferenceQuote {
  readonly operationClass: OperationClass;
  readonly basis: StudioReferenceQuoteBasis;
  readonly maximumMicroUsd: number | null;
+ /** The least a valid request can be billed, priced by the same function admission quotes with, or absent when the rate has no smaller unit than the reference job. */
+ readonly minimumMicroUsd?: number | null;
  readonly source: StudioReferenceSource | null;
 }
 

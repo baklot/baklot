@@ -177,14 +177,7 @@ function classCell(operationClass: OperationClass, state: StudioCapabilityState,
  return { operationClass, label: OPERATION_CLASSES[operationClass].job, state, text, short, requestDependent, minimumMicroUsd, quoteAtRun };
 }
 
-/** Units times the rate, divided by the divisor and rounded up as quoteFromRate rounds it. Null when the rate is not a safe positive integer. */
-function billedMicros(amountMicroUsd: number, units: number, divisor: number): number | null {
- if (!Number.isSafeInteger(amountMicroUsd) || amountMicroUsd <= 0) return null;
- const rounded = (BigInt(amountMicroUsd) * BigInt(units) + BigInt(divisor) - 1n) / BigInt(divisor);
- return rounded > BigInt(Number.MAX_SAFE_INTEGER) ? null : Number(rounded);
-}
-
-/** A reference job is a universal minimum only for fixed-price requests, a fixed tariff, or a per-character rate. Speech bills at least one character, since media-jobs requires nonempty text. */
+/** A reference job is a universal minimum only for fixed-price requests or a fixed tariff. A per-character rate has the floor the reference port prices for one billable character with the runtime's own function (media-jobs requires nonempty text). */
 function minimumBound(entry: CatalogEntry, quote: StudioReferenceQuote): number | null {
  if (quote.basis === "tariff") return quote.maximumMicroUsd;
  if (quote.basis !== "catalog_rate" || !("value" in entry.quoteRate)) return null;
@@ -192,7 +185,7 @@ function minimumBound(entry: CatalogEntry, quote: StudioReferenceQuote): number 
  const rate = entry.quoteRate.value;
  switch (rate.unit) {
   case "per_request": case "per_output": case "per_image": case "per_model": return quote.maximumMicroUsd;
-  case "per_1k_characters": return billedMicros(rate.amountMicroUsd, 1, 1_000);
+  case "per_1k_characters": return quote.minimumMicroUsd ?? null;
   default: return null;
  }
 }

@@ -6,6 +6,8 @@ import { hostedCredentialDocumentId } from "../../src/hosted/credential-identity
 import { MemoryStateDatabase } from "../../src/hosted/memory-state.ts";
 import { loadProviderCatalog, type ProviderCatalog } from "../../src/hosted/provider-catalog.ts";
 import { studioPriceIndexView, studioKindReferencePrices, studioReadRange } from "../../src/hosted/studio/price-index.ts";
+import { studioClassHold } from "../../src/hosted/studio/class-holds.ts";
+import type { StudioHoldLookup } from "../../src/hosted/studio/provider-pages.ts";
 import { studioEstimateSelection } from "../../src/hosted/studio/provider-pages.ts";
 import type { StudioReferenceQuotePort } from "../../src/hosted/studio/reference-quote.ts";
 import { STUDIO_KINDS, type StudioKindId } from "../../../core/src/kinds-of-work.ts";
@@ -207,6 +209,20 @@ test("the run note names Atlas Cloud only for kinds whose class has an Atlas rou
   const served = kind.classes.some((cls) => studioRouteFor("atlasCloud", cls) !== null);
   expect(await runNoteOf(kind.id)).toBe(served ? ATLAS_RUN : REFERENCE_RUN);
  }
+});
+
+test("the run note names Atlas Cloud only where its route is not held", async () => {
+ const catalog = loadProviderCatalog();
+ const run = async (kind: StudioKindId, holdOf?: StudioHoldLookup) => (await studioPriceIndexView(new MemoryStateDatabase(), "account", kind, "commercial", { catalog, quotes: realQuotes(), now: NOW, ...(holdOf === undefined ? {} : { holdOf }) })).runDifference;
+ // 3D is registered for Atlas Cloud and its class is held.
+ expect(studioRouteFor("atlasCloud", "model-3d")).not.toBeNull();
+ const classHeld = (_provider: string, cls: OperationClass) => studioClassHold(cls) === null ? null : { kind: "mesh_delivery" as const, reason: "held", sentence: "Held." };
+ expect(await run("models-3d", classHeld)).toBe(REFERENCE_RUN);
+ // A kind Atlas serves with no hold still says a run may pick it.
+ expect(await run("shots", classHeld)).toBe(ATLAS_RUN);
+ // A route held for any reason is not one a run can pick.
+ const unverified = (provider: string) => provider === "atlasCloud" ? { kind: "result_route_unverified" as const, reason: "its result route is not verified yet", sentence: "Held." } : null;
+ expect(await run("shots", unverified)).toBe(REFERENCE_RUN);
 });
 
 test("a Checks model with no bound reference is excluded even with its key saved", async () => {

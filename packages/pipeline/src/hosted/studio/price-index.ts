@@ -149,7 +149,8 @@ export async function studioPriceIndexView(db: StateDatabase, accountId: string,
  const pickedQuote = chosen === undefined ? undefined : quotes.find((quote) => quote.provider === chosen.provider && quote.model === chosen.model && quote.operationClass === cls);
  const amount = pickedEntry === undefined || pickedQuote === undefined ? null : studioEstimateAmount(pickedEntry, cls, pickedQuote);
  const pickedHold = chosen === undefined ? null : options.holdOf?.(chosen.provider, cls) ?? null;
- const atlasPicks = kind.classes.some((item) => studioRouteFor("atlasCloud", item) !== null);
+ // A run can pick Atlas Cloud only through a route the studio does not hold.
+ const atlasPicks = kind.classes.some((item) => studioRouteFor("atlasCloud", item) !== null && (options.holdOf?.("atlasCloud", item) ?? null) === null);
  const pick = pickedEntry === undefined ? (OPERATION_CLASSES[cls].routedByPrice ? "No estimate pick is available for this work." : "Checks keep the model their controls were confirmed on.") : `The estimate picks ${pickedEntry.name} on ${PROVIDER_RECORDS[pickedEntry.provider]?.name ?? pickedEntry.provider} at ${amount === null ? "an unknown price" : studioMoney(amount)}, based on ${studioQuoteBasis(pickedQuote)}.${studioCeilingCaveat(pickedEntry, cls, pickedQuote)}${pickedHold?.kind === "result_route_unverified" ? ` The studio holds this route: ${pickedHold.reason}.` : ""}`;
  return {
   kind: kind.id, kindLabel: kind.label, use, title: "Prices", referenceJob: PROVIDER_CATEGORIES.find((category) => category.id === kind.category)!.referenceWords,

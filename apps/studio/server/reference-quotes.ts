@@ -64,7 +64,10 @@ export function studioReferenceQuotes(deps: StudioServerDeps, accountId: string)
    const request = referenceRequest(entry, operationClass);
    if (request === null || !("value" in entry.quoteRate)) return none();
    const maximum = quoteFromRate(entry, request);
-   return maximum === null ? none() : { ...common, basis: "catalog_rate", maximumMicroUsd: maximum, source: sourceOf(entry.quoteRate.source) };
+   if (maximum === null) return none();
+   // A per-character price has a smaller valid request than the reference job: one billable character, priced by admission's own function.
+   const minimum = "kind" in request && request.kind === "speech" ? quoteFromRate(entry, { ...request, text: "x" }) : undefined;
+   return { ...common, basis: "catalog_rate", maximumMicroUsd: maximum, ...(minimum === undefined ? {} : { minimumMicroUsd: minimum }), source: sourceOf(entry.quoteRate.source) };
   }
  };
 }

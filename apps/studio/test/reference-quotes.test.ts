@@ -41,3 +41,14 @@ test("Oxen uses only the account's current verified tariff", async () => {
  expect(await port.quote(entry, "shot-video")).toMatchObject({ basis: "tariff", maximumMicroUsd: 1234, source: { url: statement.evidenceUrl, observedAt: new Date(statement.validFromMs).toISOString() } });
  expect(await studioReferenceQuotes(deps, "another-account").quote(entry, "shot-video")).toMatchObject({ basis: "none", maximumMicroUsd: null });
 });
+
+test("a per-character rate carries the floor admission's own quote function gives for one character", async () => {
+  const catalog = loadProviderCatalog();
+  const port = studioReferenceQuotes(testDeps({ clock: { now: () => Date.UTC(2026, 10, 30) } }), "account");
+  const speech = catalog.forClass("scratch-narration").find((entry) => entry.provider === "elevenLabs" && "value" in entry.quoteRate && entry.quoteRate.value.unit === "per_1k_characters")!;
+  const quote = await port.quote(speech, "scratch-narration");
+  expect(quote.minimumMicroUsd).toBe(Math.ceil(("value" in speech.quoteRate ? speech.quoteRate.value.amountMicroUsd : 0) / 1000));
+  expect(quote.minimumMicroUsd!).toBeLessThan(quote.maximumMicroUsd!);
+  const still = catalog.forClass("still-edit").find((entry) => entry.provider === "fal" && "value" in entry.quoteRate)!;
+  expect((await port.quote(still, "still-edit")).minimumMicroUsd).toBeUndefined();
+});
