@@ -305,7 +305,7 @@ export async function runWorkContinuation(options: WorkContinuationOptions = {})
               if (reviewers !== undefined) {
                 // The sender the job composed from its environment's mail group rides on the media port. It is asked for one version's mail to the reviewer, as the opener and the sweep ask.
                 const sendMail = reviewNoticeSenderOf(rt);
-                const person = reviewers.version.eligibleReviewersByRole["checker"]?.[0];
+                const person = reviewers.version.eligibleReviewersByRole["approver"]?.[0];
                 if (sendMail !== null && person?.kind === "person") {
                   await sendMail({ address, stageId: "cut", version: reviewers.version, accountId: person.accountId, key: `${address.productionId}:v0:${person.accountId}`, signal: new AbortController().signal, canStart: () => true });
                 }
@@ -347,7 +347,7 @@ export async function runWorkContinuation(options: WorkContinuationOptions = {})
     const db = local.deps.db;
     const restore = local.setRelease(seed.release);
     const runtime = studioRuntimeOf(local.deps);
-    reviewers = { address, stageId: "cut", version: { eligibleReviewersByRole: { checker: [{ kind: "person", accountId: reviewer.accountId }] } } } as unknown as StudioReviewOpened;
+    reviewers = { address, stageId: "cut", version: { eligibleReviewersByRole: { approver: [{ kind: "person", accountId: reviewer.accountId }] } } } as unknown as StudioReviewOpened;
     const reelId = "reel/takes";
 
     // The launches the work job makes through its editorial port are counted at the stack's own launcher, which is the port it was handed.
