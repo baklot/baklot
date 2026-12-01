@@ -33,6 +33,7 @@ import { StudioRightsHeld } from "./rights-ledger.ts";
 import { loadStudioAppliedEscalations } from "./applied-escalations.ts";
 import { studioShotAttempts } from "./attempts.ts";
 import { coverageKey, STUDIO_ACT_USE_FORMAT, studioActCoverage, studioActPaths, studioAttemptHeld, studioPersonsAct, studioRetryNamesHold, type StudioActUseRecord } from "./production-authority.ts";
+import { STUDIO_ROUTE_HOLD_SENTENCES, type StudioVisibleRouteHold } from "./production-words.ts";
 import {
  assertActive,
  asJson,
@@ -1265,14 +1266,34 @@ export async function executeStudioGeneration(db: StateDatabase, address: Studio
  }
 
  let begun: StudioBegun;
+ const routeHolds = new Set<StudioVisibleRouteHold>();
+ // Admission collects individual route refusals while considering other offers. Keep only their closed codes locally.
+ const transport: StudioMediaTransport = {
+  prepare: async (request, context) => {
+   try {
+    return await runtime.transport.prepare(request, context);
+   } catch (error) {
+    if (error instanceof StudioAdmissionHeld && error.reason === "route_unavailable") {
+     const kind = (error as StudioAdmissionHeld & { readonly routeHoldKind?: unknown }).routeHoldKind;
+     if (kind === "deferred" || kind === "result_route_unverified") routeHolds.add(kind);
+    }
+    throw error;
+   }
+  },
+  send: (prepared, context) => runtime.transport.send(prepared, context),
+ };
  try {
-  begun = await beginStudioGeneration(db, address, claim, runtime);
+  begun = await beginStudioGeneration(db, address, claim, { ...runtime, transport });
  } catch (error) {
   if (error instanceof StudioAdmissionHeld || (error instanceof StateConflict && error.message === "resume release cap exceeded")) {
    const reason = error instanceof StudioAdmissionHeld ? error.reason : "spend_refused";
    const detail = error instanceof StudioAdmissionHeld ? error.detail : error.message;
    const outcome: StudioGenerationOutcome = { outcome: "held", reason, detail };
-   const held = attemptOf(payload, { mode: "generation", operationId: null, artifactId: null, outcome: "held" }, clock());
+   const reasons = reason === "route_unavailable" ? [...routeHolds].filter((kind) => detail.includes(STUDIO_ROUTE_HOLD_SENTENCES[kind])) : [];
+   const held = {
+    ...attemptOf(payload, { mode: "generation", operationId: null, artifactId: null, outcome: "held" }, clock()),
+    ...(reasons.length === 1 ? { routeHoldKind: reasons[0]! } : {}),
+   };
    try {
     return await finish(db, address, claim, runtime, context, payload, held, outcome, "succeeded", unadmittedGuard(address, claim, payload));
    } catch (finishError) {

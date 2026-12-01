@@ -5,6 +5,8 @@ import type { StudioPerson } from "../../../../packages/pipeline/src/hosted/stud
 import type { StudioAddress } from "../../../../packages/pipeline/src/hosted/studio/controller-core.ts";
 import { ownerActChallengePath } from "../../../../packages/pipeline/src/hosted/studio/owner-act-paths.ts";
 import { prepareOwnerAct, recordOwnerAct, type OwnerActChallengeRecord } from "../../../../packages/pipeline/src/hosted/studio/owner-acts.ts";
+import { studioCapabilityMatrix, studioCoverage } from "../../../../packages/pipeline/src/hosted/studio/provider-coverage.ts";
+import { studioUseFromQuery, type StudioUse } from "../../../../packages/pipeline/src/hosted/studio/provider-use.ts";
 import { studioModelPageView, studioProviderPageView, studioProvidersView } from "../../../../packages/pipeline/src/hosted/studio/provider-pages.ts";
 import { prepareStudioProviderFailure } from "../../../../packages/pipeline/src/hosted/studio/settlement.ts";
 import { studioSpendPage } from "../../../../packages/pipeline/src/hosted/studio/spend.ts";
@@ -13,8 +15,10 @@ import type { StudioServerDeps } from "../deps.ts";
 import { HttpError, type StudioContext, type StudioRouteModule } from "../http.ts";
 import { limitsWebAuthnChallenge, studioOwnerActOptions } from "../limits.ts";
 import { createStudioAssertionVerifier, relyingPartyOf } from "../passkeys.ts";
+import { PROVIDER_STANDING, studioRouteHoldOf } from "../route-holds.ts";
 import { requireBrowserSession, requireSignedInWrite, sessionCookieName, sessionTokenOf } from "../session.ts";
 import { ownerRefusals } from "./browser-act.ts";
+import { studioReferenceQuotes } from "../reference-quotes.ts";
 
 const PRODUCTION_ID = /^[A-Za-z0-9_-]{1,100}$/;
 const TIME_ZONE = /^[A-Za-z0-9_+\-/]{1,64}$/;
@@ -43,6 +47,14 @@ function timeZoneOf(ctx: StudioContext): string {
  if (!TIME_ZONE.test(requested)) return "UTC";
  try { new Intl.DateTimeFormat("en-GB", { timeZone: requested }); return requested; } catch { return "UTC"; }
 }
+function useOf(ctx: StudioContext): StudioUse {
+ const value = ctx.url.searchParams.get("use");
+ if (value === null) return "commercial";
+ const use = studioUseFromQuery(value);
+ if (use === null) throw new HttpError(400, "invalid_payload");
+ return use;
+}
+
 
 function bodyOf(ctx: StudioContext): Record<string, unknown> {
  const value = ctx.readJson();
@@ -69,7 +81,21 @@ export function providerRoutes(deps: StudioServerDeps): StudioRouteModule {
     const person = await owner(ctx);
     const category = ctx.url.searchParams.get("category") ?? "video";
     if (!PROVIDER_CATEGORIES.some((item) => item.id === category)) throw new HttpError(400, "invalid_payload");
-    ctx.json(200, await studioProvidersView(deps.db, person.accountId, category as StudioCategoryId, { now: deps.clock.now(), timeZone: timeZoneOf(ctx) }));
+    const use = useOf(ctx);
+    const options = { use, now: deps.clock.now(), holdOf: studioRouteHoldOf, standingOf: PROVIDER_STANDING, quotes: studioReferenceQuotes(deps, person.accountId) };
+    const [view, matrix] = await Promise.all([
+     studioProvidersView(deps.db, person.accountId, category as StudioCategoryId, { now: options.now, timeZone: timeZoneOf(ctx), use, quotes: options.quotes, holdOf: studioRouteHoldOf }),
+     studioCapabilityMatrix(deps.db, person.accountId, options),
+    ]);
+    const coverage = await studioCoverage(deps.db, person.accountId, { ...options, matrix });
+    ctx.json(200, { ...view, matrix, coverage });
+   },
+  },
+  {
+   method: "GET", path: "/api/studio/account/coverage", bearerRefusalStatus: 401,
+   handle: async (ctx) => {
+    const person = await owner(ctx);
+    ctx.json(200, await studioCoverage(deps.db, person.accountId, { use: useOf(ctx), now: deps.clock.now(), holdOf: studioRouteHoldOf, standingOf: PROVIDER_STANDING, quotes: studioReferenceQuotes(deps, person.accountId) }));
    },
   },
   {
@@ -77,7 +103,7 @@ export function providerRoutes(deps: StudioServerDeps): StudioRouteModule {
    handle: async (ctx) => {
     const person = await owner(ctx);
     if (!Object.hasOwn(PROVIDER_RECORDS, ctx.params.provider ?? "")) throw new HttpError(404, "not_found");
-    const view = await studioProviderPageView(deps.db, person.accountId, ctx.params.provider ?? "", { now: deps.clock.now(), timeZone: timeZoneOf(ctx), ...(deps.providerAffiliates === undefined ? {} : { affiliates: deps.providerAffiliates }) });
+    const view = await studioProviderPageView(deps.db, person.accountId, ctx.params.provider ?? "", { now: deps.clock.now(), timeZone: timeZoneOf(ctx), quotes: studioReferenceQuotes(deps, person.accountId), holdOf: studioRouteHoldOf, ...(deps.providerAffiliates === undefined ? {} : { affiliates: deps.providerAffiliates }) });
     if (view === null) throw new HttpError(404, "not_found");
     ctx.json(200, view);
    },
@@ -87,7 +113,7 @@ export function providerRoutes(deps: StudioServerDeps): StudioRouteModule {
    handle: async (ctx) => {
     const person = await owner(ctx);
     if (!Object.hasOwn(PROVIDER_RECORDS, ctx.params.provider ?? "")) throw new HttpError(404, "not_found");
-    const view = await studioModelPageView(deps.db, person.accountId, ctx.params.provider ?? "", ctx.params.model ?? "", { now: deps.clock.now(), timeZone: timeZoneOf(ctx) });
+    const view = await studioModelPageView(deps.db, person.accountId, ctx.params.provider ?? "", ctx.params.model ?? "", { now: deps.clock.now(), timeZone: timeZoneOf(ctx), quotes: studioReferenceQuotes(deps, person.accountId), holdOf: studioRouteHoldOf });
     if (view === null) throw new HttpError(404, "not_found");
     ctx.json(200, view);
    },

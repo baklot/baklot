@@ -16,6 +16,8 @@ import { studioMediaRef } from "./media-store.ts";
 import { noteStates, readStageCalls, readStageCallsHead, readStageNoteSends, readStageNotes, readStageNotesHead, type StageId } from "./stage-calls.ts";
 import { CHECK_WORDS, measurementReason } from "./check-words.ts";
 import type { StudioMadeBy, StudioMediaRef } from "./stage-view.ts";
+import { studioLastAttempt } from "./production-authority.ts";
+import { studioRouteHoldWords } from "./production-words.ts";
 import type { StudioStageContext } from "./stages/generic.ts";
 
 export const UNKNOWN_MAKER: StudioMadeBy = { maker: { kind: "unknown", label: "Maker not recorded" }, at: null };
@@ -99,6 +101,14 @@ export function failedWordsOf(item: StudioProductionShotRead, gate: string): str
 export function heldLineOf(read: StudioProductionRead, item: StudioProductionShotRead, gate: string): string | null {
   const waiting = read.view.evaluation?.units.find((unit) => unit.unit.id === shotUnit(item.shot.id).id)?.waiting[gate];
   return waiting ?? reasonsOf(item, gate, "held");
+}
+
+/** A held generation may carry only a closed route code, never a provider's error or admission detail. */
+export function routeHoldLineOf(read: StudioProductionRead, item: StudioProductionShotRead, kind: "still" | "take"): string | null {
+  if (read.view.run === null) return null;
+  const last = studioLastAttempt(read.view.run, item.shot.id, kind)?.attempt;
+  if (last?.outcome !== "held") return null;
+  return studioRouteHoldWords((last as typeof last & { readonly routeHoldKind?: unknown }).routeHoldKind);
 }
 
 /** One line of What the checks found: the check's label, and what it found in words. */

@@ -7,6 +7,17 @@ import type { ProductionPlanShotV3, ProductionPlanV3 } from "../../../../core/sr
 import type { WorkflowStatus } from "../workflow-graph.ts";
 import type { StageStamp } from "./stage-view.ts";
 
+/** Only these server-owned route hold sentences can be carried from admission into a shot. */
+export const STUDIO_ROUTE_HOLD_SENTENCES = {
+ deferred: "This provider route is deferred by the owner. Nothing was sent or reserved.",
+ result_route_unverified: "The provider's result route is not yet verified. Nothing was sent or reserved.",
+} as const;
+export type StudioVisibleRouteHold = keyof typeof STUDIO_ROUTE_HOLD_SENTENCES;
+
+export function studioRouteHoldWords(kind: unknown): string | null {
+ return kind === "deferred" || kind === "result_route_unverified" ? STUDIO_ROUTE_HOLD_SENTENCES[kind] : null;
+}
+
 const STILL_SOURCE_WORDS: Readonly<Record<ProductionPlanShotV3["stillSource"], string>> = {
  generated: "Made by a model from the shot's description.",
  composite: "Made from set type and shapes: no model is used.",
@@ -52,6 +63,8 @@ export interface StudioStillCardState {
  readonly failedWords: string | null;
  /** The step of this shot that ended held, which the person's Try again starts again. Absent or null while none is. */
  readonly heldStep?: "still" | "take" | null;
+ /** The server-owned reason this step was held, or null for an unrelated hold. */
+ readonly heldStepLine?: string | null;
 }
 
 /** What a step that was not started asks of the person. */
@@ -61,8 +74,8 @@ const HELD_STEP_ASK = "Check your keys and limits, then try again.";
 export function studioStillCardWords(state: StudioStillCardState): { readonly stamp: StageStamp; readonly word: string; readonly line: string } {
  const words = stillGateWords(state);
  // A step that ended held was not started. A still with no approval is held, and an approved shot says its take was not started beside the approval.
- if (state.heldStep === "still" && state.gate !== "passed") return { stamp: "held", word: "Held", line: `Its still was not started. ${HELD_STEP_ASK}` };
- if (state.heldStep === "take") return { ...words, line: `${words.line} Its take was not started. ${HELD_STEP_ASK}` };
+ if (state.heldStep === "still" && state.gate !== "passed") return { stamp: "held", word: "Held", line: `Its still was not started. ${state.heldStepLine ?? HELD_STEP_ASK}` };
+ if (state.heldStep === "take") return { ...words, line: `${words.line} Its take was not started. ${state.heldStepLine ?? HELD_STEP_ASK}` };
  return words;
 }
 
@@ -110,11 +123,13 @@ export interface StudioTakeRowState {
  readonly n: number | null;
  readonly failedReason: string | null;
  readonly heldLine: string | null;
+ readonly heldStepLine?: string | null;
 }
 
 /** The State cell of a take's row. */
 export function studioTakeStateWords(state: StudioTakeRowState): string {
  if (!state.stillApproved) return "Waits for its still to be approved";
+ if (state.heldStepLine != null) return state.heldStepLine;
  if (state.gate === "failed") {
   return state.exhausted ? "Failed twice. The call is on Shot review." : `Failed: ${sentence(state.failedReason ?? "a check failed")}. Take ${(state.n ?? 0) + 1} is being made.`;
  }
