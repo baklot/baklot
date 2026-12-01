@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test";
-import { describeStudioResource, readyStudioRevision, studioResourceContainer } from "./live-facts.ts";
+import { describeStudioResource, readyStudioRevision, studioResourceContainer, studioSchedulerReady } from "./live-facts.ts";
 
 const service = {
   status: {
@@ -28,5 +28,15 @@ describe("preflight resource facts", () => {
     const job = { spec: { template: { spec: { template: { spec: { containers: [{ image: "job" }] } } } } } };
     expect(studioResourceContainer(job, "job")?.image).toBe("job");
     await expect(describeStudioResource({ kind: "job", name: "--bad", project: "project-id", region: "us-central1", run: async () => "{}" })).rejects.toThrow("invalid studio resource identifier");
+  });
+
+  test("requires an enabled scheduler with a recent successful attempt to the sweep", () => {
+    const now = Date.parse("2026-01-01T00:00:00Z"), origin = "https://studio.example";
+    const url = `${origin}/__work/sweep`;
+    const job = { state: "ENABLED", lastAttemptTime: "2025-12-31T23:59:00Z", httpTarget: { uri: url, oidcToken: { audience: url } } };
+    expect(studioSchedulerReady(job, origin, now)).toBe(true);
+    expect(studioSchedulerReady({ ...job, status: { code: 7 } }, origin, now)).toBe(false);
+    expect(studioSchedulerReady({ ...job, lastAttemptTime: "2025-12-31T23:50:00Z" }, origin, now)).toBe(false);
+    expect(studioSchedulerReady({ ...job, httpTarget: { uri: url, oidcToken: { audience: origin } } }, origin, now)).toBe(false);
   });
 });

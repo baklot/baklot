@@ -64,15 +64,27 @@ export function readyStudioRevision(service: Record<string, unknown>): string | 
   return total === 100 ? status.latestReadyRevisionName : null;
 }
 
-/** Read the sole container from a Cloud Run v1 service or job description. */
+/** Read the first container, as the deployed-image verifier does, from a Cloud Run v1 description. */
 export function studioResourceContainer(resource: Record<string, unknown>, kind: "service" | "job"): Record<string, unknown> | null {
   let current: unknown = resource;
   for (const name of kind === "service" ? ["spec", "template", "spec", "containers"] : ["spec", "template", "spec", "template", "spec", "containers"]) {
     if (!isRecord(current)) return null;
     current = current[name];
   }
-  if (!Array.isArray(current) || current.length !== 1 || !isRecord(current[0])) return null;
+  if (!Array.isArray(current) || !isRecord(current[0])) return null;
   return current[0];
+}
+
+/** A recent successful Scheduler attempt to the exact sweep audience. This observes an attempt, not the app's sweep report. */
+export function studioSchedulerReady(job: Record<string, unknown>, origin: string, now: number): boolean {
+  const target = isRecord(job.httpTarget) ? job.httpTarget : null;
+  const oidc = target !== null && isRecord(target.oidcToken) ? target.oidcToken : null;
+  const status = isRecord(job.status) ? job.status : null;
+  const attempt = typeof job.lastAttemptTime === "string" ? Date.parse(job.lastAttemptTime) : NaN;
+  const url = `${origin}/__work/sweep`;
+  return job.state === "ENABLED" && target?.uri === url && oidc?.audience === url
+    && Number.isFinite(attempt) && attempt <= now && now - attempt <= 180_000
+    && (job.status === undefined || (status !== null && (status.code === undefined || status.code === 0)));
 }
 
 /** The release key the live sweep records its refresh cursor under: the digest of the release this checkout generates. */
