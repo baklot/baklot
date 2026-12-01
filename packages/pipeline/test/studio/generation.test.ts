@@ -28,6 +28,8 @@ import { operationClassSettingsPath } from "../../src/hosted/operation-class-set
 import { BudgetRepository } from "../../src/hosted/budget-state.ts";
 import { loadProviderCatalog } from "../../src/hosted/provider-catalog.ts";
 import { loadStudioBindingState, openStudioIntentReview, openStudioStillRound } from "../../src/hosted/studio/controller.ts";
+import * as studioController from "../../src/hosted/studio/controller.ts";
+import { closeStudioRecordingsForTest, openStudioRecordingsForTest, studioRecordingsOpen, studioRecordingsThrough } from "../../src/hosted/studio/audio/recording-gate.ts";
 import * as requestShapes from "../../src/hosted/studio/request-shape.ts";
 import { commitStudioTransition, loadStudioRun, readStudioHead, studioProduction, StudioControllerRefused, type StudioAddress } from "../../src/hosted/studio/controller-core.ts";
 import { readStudioArtifact, writeStudioArtifact } from "../../src/hosted/studio/artifact-store.ts";
@@ -1181,6 +1183,39 @@ describe("recovery, retries and fences: a provider answer is never lost or resen
       expect((await prepareStudioRendererWait(readOnly, ADDRESS, wait, options)).availability).toBe("unresolved");
     } finally {
       put.mockRestore(); get.mockRestore(); verify.mockRestore(); render.mockRestore();
+    }
+  });
+
+  test("renderer preview passes through the source recording gate", async () => {
+    const w = await world();
+    const enqueued = await enqueueStudioGeneration(w.db, ADDRESS, { shotId: "SH01", artifact: "shot-still" }, { release: w.seeded.release, clock });
+    await executeStudioGeneration(w.db, ADDRESS, await claim(w.db, enqueued.actionId, enqueued.production.revision), { ...w.runtime, renderer: undefined });
+    const wait = (await readStudioRendererWait(w.db, ADDRESS))[0]!;
+    const readView = studioController.readStudioProductionView;
+    const observed: boolean[] = [];
+    const view = spyOn(studioController, "readStudioProductionView").mockImplementation(async (db, address, release) => {
+      observed.push(studioRecordingsOpen(db));
+      return readView(db, address, release);
+    });
+    const wrapper: StateDatabase = {
+      get: w.db.get.bind(w.db), listActions: w.db.listActions.bind(w.db), transaction: w.db.transaction.bind(w.db),
+    };
+    const preview = async (db: StateDatabase) => {
+      expect((await prepareStudioRendererWait(db, ADDRESS, wait, { release: w.seeded.release, clock })).availability).toBe("ready");
+      return observed.pop();
+    };
+    try {
+      openStudioRecordingsForTest(w.db);
+      expect(await preview(w.db)).toBe(true);
+      closeStudioRecordingsForTest(w.db);
+      expect(await preview(w.db)).toBe(false);
+      openStudioRecordingsForTest(w.db);
+      expect(await preview(wrapper)).toBe(false);
+      studioRecordingsThrough(wrapper, w.db);
+      expect(await preview(wrapper)).toBe(true);
+    } finally {
+      view.mockRestore();
+      closeStudioRecordingsForTest(w.db);
     }
   });
 
