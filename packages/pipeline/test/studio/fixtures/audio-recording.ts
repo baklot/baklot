@@ -9,6 +9,7 @@ import { MemoryStateDatabase } from "../../../src/hosted/memory-state.ts";
 import { hostedProductionPath, type Json, type Production } from "../../../src/hosted/production-state.ts";
 import { publishJsonValue } from "../../../src/hosted/state-values.ts";
 import { readStudioArtifact, writeStudioArtifact } from "../../../src/hosted/studio/artifact-store.ts";
+import { openStudioRecordingsForTest } from "../../../src/hosted/studio/audio/recording-gate.ts";
 import { studioCommissionPath } from "../../../src/hosted/studio/commission-store.ts";
 import { studioDigest, studioHeadPath, studioProductionScope, type StudioRuntime } from "../../../src/hosted/studio/contract.ts";
 import { STUDIO_COMMISSION_FORMAT, STUDIO_HEAD_FORMAT, STUDIO_RUN_FORMAT } from "../../../src/hosted/studio/kind.ts";
@@ -23,8 +24,10 @@ export const AUDIO_BYTES = Buffer.from("synthetic recording bytes");
 export const AUDIO_HEX = createHash("sha256").update(AUDIO_BYTES).digest("hex");
 export const AUDIO_ID = "interview";
 
-export async function audioRecordingFixture(options: { readonly accountId?: string; readonly productionId?: string; readonly db?: MemoryStateDatabase; readonly twoSpeakers?: boolean; readonly locked?: boolean; readonly picture?: boolean; readonly recordingId?: string } = {}) {
+export async function audioRecordingFixture(options: { readonly accountId?: string; readonly productionId?: string; readonly db?: MemoryStateDatabase; readonly twoSpeakers?: boolean; readonly locked?: boolean; readonly picture?: boolean; readonly recordingId?: string; readonly recordings?: "closed" } = {}) {
  const db = options.db ?? new MemoryStateDatabase();
+ // A deployed studio is closed; every fixture that adds a take opens recording itself, as a test and the local stack do.
+ if (options.recordings !== "closed") openStudioRecordingsForTest(db);
  const accountId = options.accountId ?? "audio_owner";
  const address = { accountId, productionId: options.productionId ?? "audio_production" };
  const person = { kind: "person" as const, accountId };

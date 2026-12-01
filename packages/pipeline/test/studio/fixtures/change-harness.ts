@@ -5,6 +5,7 @@
 import type { StudioGateRelease } from "../../../../core/src/studio/gate-release.ts";
 import { MemoryStateDatabase } from "../../../src/hosted/memory-state.ts";
 import type { Json, StateDatabase, StateTransaction } from "../../../src/hosted/production-state.ts";
+import { studioRecordingsThrough } from "../../../src/hosted/studio/audio/recording-gate.ts";
 import { recompileStudioPlan } from "../../../src/hosted/studio/controller.ts";
 import { STUDIO_DEPENDENCY_GRAPH, STUDIO_DEPENDENCY_GRAPH_SHA256 } from "../../../src/hosted/studio/dependency-graph.ts";
 import { readStudioArtifact } from "../../../src/hosted/studio/artifact-store.ts";
@@ -78,7 +79,7 @@ export function countingWrites(db: StateDatabase): { readonly db: StateDatabase;
    );
   },
  };
- return { db: counted, writes: () => count };
+ return { db: studioRecordingsThrough(counted, db), writes: () => count };
 }
 
 /** The current revision number of an artifact in the production, or null. */

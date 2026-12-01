@@ -15,12 +15,26 @@ import { ledgerRights } from "../production-rights.ts";
 import { studioLayerArtifactRevisionPath } from "../scope-store.ts";
 import { studioRightsCover } from "../rights-ledger.ts";
 import { studioAudioPlanOf } from "./plan.ts";
+import { STUDIO_RECORDINGS_CLOSED_LIBRARY, STUDIO_RECORDINGS_CLOSED_WORDS, studioRecordingsOpen } from "./recording-gate.ts";
 import { readStudioAudioPlanProvenance, studioAudioPlanProvenancePath, type StudioAudioPlanProvenance, type StudioAudioPlanSource } from "./plan-provenance.ts";
 
 export type StudioRecordingConsent = { readonly covered: true } | {
- readonly covered: false; readonly reason: "rights_missing" | "rights_withdrawn"; readonly withdrawnAt: string | null;
+ readonly covered: false; readonly reason: "rights_missing" | "rights_withdrawn" | "recordings_closed"; readonly withdrawnAt: string | null;
 };
 const MISSING: StudioRecordingConsent = { covered: false, reason: "rights_missing", withdrawnAt: null };
+const CLOSED: StudioRecordingConsent = { covered: false, reason: "recordings_closed", withdrawnAt: null };
+
+export type StudioConsentHeldReason = Exclude<StudioRecordingConsent, { readonly covered: true }>["reason"];
+
+/** The one place a hold reason becomes words: the line a held stage, the Recording page and Pages show in place of a take's words. */
+export function studioConsentHeldLine(reason: StudioConsentHeldReason): string {
+ return reason === "recordings_closed" ? STUDIO_RECORDINGS_CLOSED_WORDS : "Words withheld because consent is not on record.";
+}
+
+/** The Library's detail for a held take. */
+export function studioConsentLibraryDetail(reason: StudioConsentHeldReason): string {
+ return reason === "recordings_closed" ? STUDIO_RECORDINGS_CLOSED_LIBRARY : reason === "rights_withdrawn" ? "Consent withdrawn" : "Consent required";
+}
 
 type ProvenanceSource = StudioAudioPlanProvenance["inputs"][number]["sources"][number];
 type ProvenanceReader = (reader: Pick<StateTransaction, "get">, address: StudioAddress, ref: ArtifactRef, record: StudioRevision) => Promise<readonly ProvenanceSource[] | null>;
@@ -52,8 +66,16 @@ const PLAN_BOUND_TRANSFORMS: Readonly<Partial<Record<ArtifactType, true>>> = {
  "scratch-narration": true, "temp-score": true,
 };
 
-/** A take needs both its recorded intake uses and every speaker in the current plan. */
-export function studioRecordingConsent(records: readonly RightsRecord[], recordingId: string, file: ArtifactRef, at: string, plan: ProductionPlanAudioV1 | null): StudioRecordingConsent {
+/**
+ * A take needs both its recorded intake uses and every speaker in the current plan. While recording is closed a take is held
+ * even when its consent covers it; a withdrawn or missing consent is reported as such first.
+ */
+export function studioRecordingConsent(records: readonly RightsRecord[], recordingId: string, file: ArtifactRef, at: string, plan: ProductionPlanAudioV1 | null, recordingsOpen: boolean): StudioRecordingConsent {
+ const coverage = studioRecordingRightsConsent(records, recordingId, file, at, plan);
+ return coverage.covered && !recordingsOpen ? CLOSED : coverage;
+}
+
+function studioRecordingRightsConsent(records: readonly RightsRecord[], recordingId: string, file: ArtifactRef, at: string, plan: ProductionPlanAudioV1 | null): StudioRecordingConsent {
  const prefix = `recording/${recordingId}/`;
  const ordinal = file.artifactId.startsWith(prefix) ? file.artifactId.slice(prefix.length) : "";
  const recording = plan?.recordings.find((item) => item.id === recordingId);
@@ -101,6 +123,8 @@ type LinkedConsentPlan = { readonly productionId: string; readonly plan: Product
 export type StudioAudioConsentSnapshot = { readonly medium: "picture" } | {
  readonly medium: "audio"; readonly plan: ProductionPlanAudioV1 | null; readonly fence: string;
  readonly linked: readonly LinkedConsentPlan[];
+ /** Whether recording was open when the snapshot was taken. Only `captureStudioAudioConsent` sets it. */
+ readonly recordingsOpen: boolean;
 };
 
 /** Hydrate source-production plans outside the transaction; each source fence is checked before its lineage is used. */
@@ -174,7 +198,7 @@ export async function captureStudioAudioConsent(db: StateDatabase, address: Stud
   }
  }
  if (primary === null) throw new Error("audio consent binding unavailable");
- return { medium: "audio", plan: primary.plan, fence: primary.fence, linked };
+ return { medium: "audio", plan: primary.plan, fence: primary.fence, linked, recordingsOpen: studioRecordingsOpen(db) };
 }
 
 export type StudioAudioConsentScope = { readonly refs: readonly ArtifactRef[]; readonly digests: readonly string[] };
@@ -236,7 +260,7 @@ export function studioAudioReviewSourceScope(source: StudioReviewSource): Studio
 }
 
 /** Resolve exactly the immutable recording inputs named by this media and its review source. */
-export async function studioAudioConsentHold(reader: Pick<StateTransaction, "get">, address: StudioAddress, at: string, plan: ProductionPlanAudioV1 | null, scope: StudioAudioConsentScope, linked: readonly LinkedConsentPlan[] = []): Promise<StudioRecordingConsent> {
+export async function studioAudioConsentHold(reader: Pick<StateTransaction, "get">, address: StudioAddress, at: string, plan: ProductionPlanAudioV1 | null, scope: StudioAudioConsentScope, linked: readonly LinkedConsentPlan[], recordingsOpen: boolean): Promise<StudioRecordingConsent> {
  if (await productionMedium(reader, address) !== "audio") return { covered: true };
  const index = await reader.get<StudioArtifactIndex>(studioArtifactIndexPath(address.accountId, address.productionId, "recording"));
  if (index !== null && (index.format !== STUDIO_ARTIFACT_INDEX_FORMAT || index.type !== "recording" || !index.entries || typeof index.entries !== "object" || Array.isArray(index.entries))) return MISSING;
@@ -322,6 +346,7 @@ export async function studioAudioConsentHold(reader: Pick<StateTransaction, "get
   }
  }
  const ledgers = new Map<string, RightsRecord[]>();
+ let closed: StudioRecordingConsent | null = null;
  for (const { productionId, ref: file } of recordings.values()) {
   const original = { accountId: address.accountId, productionId };
   let records = ledgers.get(productionId);
@@ -338,10 +363,13 @@ export async function studioAudioConsentHold(reader: Pick<StateTransaction, "get
   const match = /^recording\/([A-Za-z0-9][A-Za-z0-9._-]*)\/([1-9][0-9]*)$/.exec(file.artifactId);
   if (!match) return MISSING;
   const sourcePlan = productionId === address.productionId ? plan : linked.find((item) => item.productionId === productionId)?.plan ?? null;
-  const coverage = studioRecordingConsent(records, match[1]!, file, at, sourcePlan);
-  if (!coverage.covered) return coverage;
+  const coverage = studioRecordingConsent(records, match[1]!, file, at, sourcePlan, recordingsOpen);
+  if (coverage.covered) continue;
+  // A later take whose consent is withdrawn or missing is the more specific answer than a closed gate.
+  if (coverage.reason !== "recordings_closed") return coverage;
+  closed ??= coverage;
  }
- return { covered: true };
+ return closed ?? { covered: true };
 }
 
 /** Picture productions do not acquire an audio recording consent gate. */
@@ -351,7 +379,7 @@ export async function studioAudioReviewConsent(reader: Pick<StateTransaction, "g
  if (snapshot.medium !== "audio" || await studioArtifactFence(reader, address) !== snapshot.fence) return MISSING;
  const indexed = await indexedMediaRefs(reader, address, scope.digests);
  if (indexed === null) return MISSING;
- return studioAudioConsentHold(reader, address, at, snapshot.plan, { refs: [...scope.refs, ...indexed], digests: scope.digests }, snapshot.linked);
+ return studioAudioConsentHold(reader, address, at, snapshot.plan, { refs: [...scope.refs, ...indexed], digests: scope.digests }, snapshot.linked, snapshot.recordingsOpen);
 }
 
 const mediaTypes = artifactTypeSchema.options.filter((type) =>

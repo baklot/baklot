@@ -1,4 +1,5 @@
 import { randomUUID } from "node:crypto";
+import { studioRecordingsOpen } from "./recording-gate.ts";
 import { z } from "zod";
 import { TRANSCRIBE_TIMEOUT_MS } from "../../../../../bridge/src/sandbox-launch.ts";
 import { artifactRefSchema, localIdSchema, type ArtifactRef } from "../../../../../core/src/studio/common.ts";
@@ -50,6 +51,8 @@ export async function prepareStudioTranscription(tx: StateTransaction, address: 
 /** Sweep durable work; a missing decoder is an explicit held state rather than a lost task. */
 export async function resumeStudioTranscriptions(rt: StudioRuntime, address: StudioAddress, epoch: string | null, untilMs: number): Promise<void> {
  const now = rt.clock ?? Date.now;
+ // While recording is closed a take is held, so a claim would only fail and park its ticket as speech_failed for good. The ticket stays queued until recording opens.
+ if (!studioRecordingsOpen(rt.db)) return;
  const initial = await readStudioTranscriptionJobs(rt.db, address);
  for (const id of Object.keys(initial?.jobs ?? {}).sort()) {
   if (now() >= untilMs) return;

@@ -9,7 +9,7 @@ import type { StudioAddress } from "../../../../packages/pipeline/src/hosted/stu
 import { studioAccessOf, StudioAccessRefused, type StudioAccess } from "../../../../packages/pipeline/src/hosted/studio/access.ts";
 import { productionMedium } from "../../../../packages/pipeline/src/hosted/studio/commission-store.ts";
 import { readStudioTranscripts } from "../../../../packages/pipeline/src/hosted/studio/audio/transcripts.ts";
-import { captureStudioAudioConsent, studioAudioReviewConsent } from "../../../../packages/pipeline/src/hosted/studio/audio/consent.ts";
+import { captureStudioAudioConsent, studioAudioReviewConsent, studioConsentHeldLine } from "../../../../packages/pipeline/src/hosted/studio/audio/consent.ts";
 import { readStudioArtifact } from "../../../../packages/pipeline/src/hosted/studio/artifact-store.ts";
 import { readScopedStudioHome, readScopedStudioFrame, readScopedStudioStageView } from "../../../../packages/pipeline/src/hosted/studio/scope.ts";
 import { readStudioHomeGroups } from "../../../../packages/pipeline/src/hosted/studio/shared-views.ts";
@@ -271,7 +271,7 @@ export function stageRoutes(rt: StudioRuntime): StudioRouteModule {
               const current = await readStudioTranscripts(rt.db, access.address, rt.clock);
               for (const item of spoken) {
                 const transcript = current.find((entry) => entry.recordingId === item.id);
-                const expected = transcript === undefined ? null : "withheld" in transcript ? "Words withheld because consent is not on record." : transcript.text;
+                const expected = transcript === undefined ? null : "withheld" in transcript ? studioConsentHeldLine(transcript.withheld) : transcript.text;
                 if (item.next?.type !== "read" || item.next.text !== expected) throw new HttpError(409, "view_changed");
               }
             }
