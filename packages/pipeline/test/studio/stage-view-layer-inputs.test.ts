@@ -2,8 +2,8 @@ import { expect, test } from "bun:test";
 import { createIsProvenFromRegistry, loadControlsRegistry } from "../../../core/src/measurability.ts";
 import { MemoryStateDatabase } from "../../src/hosted/memory-state.ts";
 import { readStudioArtifact, writeStudioArtifact } from "../../src/hosted/studio/artifact-store.ts";
-import { studioArtifactIndexPath, studioArtifactPointerPath, studioDigest, type StudioPerson, type StudioRuntime } from "../../src/hosted/studio/contract.ts";
-import { loadStudioBindingState } from "../../src/hosted/studio/controller.ts";
+import { studioArtifactIndexPath, studioArtifactPointerPath, studioArtifactRevisionPath, studioDigest, type StudioPerson, type StudioRuntime } from "../../src/hosted/studio/contract.ts";
+import { loadStudioBindingState, recompileStudioPlan } from "../../src/hosted/studio/controller.ts";
 import { readStudioPlacement } from "../../src/hosted/studio/projects.ts";
 import { STUDIO_GATE_RELEASE } from "../../src/hosted/studio/release-data.ts";
 import { readStudioLayerArtifact, writeStudioLayerArtifacts } from "../../src/hosted/studio/scope-store.ts";
@@ -31,6 +31,7 @@ test("a stale picture stage ignores a project revision's base but reports a move
   await db.transaction(async (tx) => {
     tx.delete(studioArtifactPointerPath(accountId, address.productionId, "canon"));
     tx.delete(studioArtifactIndexPath(accountId, address.productionId, "canon"));
+    tx.delete(studioArtifactRevisionPath(accountId, address.productionId, "canon", 1));
   });
   await writeStudioArtifact(db, {
     ...address, artifactId: "mix", type: "mix", baseRevision: null,
@@ -59,6 +60,7 @@ test("a stale picture stage ignores a project revision's base but reports a move
     const input = { artifactId: "brief", revision: brief.revision.revision, digest: brief.revision.digest };
     await writeStudioArtifact(db, { ...address, artifactId: "canon", type: "canon", baseRevision: null, content: { schemaVersion: 1, scope: "production", entries: [] }, author: person, origin: "human_edit", summary: "Production canon", inputs: [input], lineage: { from: "sources", refs: [input] } }, { clock: () => now });
     await writeStudioArtifact(db, { ...address, artifactId: "brief", type: "brief", baseRevision: brief.revision.revision, content: { ...brief.content, title: "Changed brief" }, author: person, origin: "human_edit", summary: "Update brief", lineage: { from: "human_input" } }, { clock: () => now });
+    expect((await recompileStudioPlan(db, address, { clock: () => now })).failures).toEqual([]);
     const productionBinding = await loadStudioBindingState(db, address, STUDIO_GATE_RELEASE);
     expect(productionBinding.layers?.sources.get("canon")?.at(-1)?.layer.kind).toBe("production");
     const moved = await readStudioStageView(rt, address, person, "constitution", options);
