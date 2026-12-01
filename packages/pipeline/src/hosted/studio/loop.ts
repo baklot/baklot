@@ -684,6 +684,9 @@ async function enqueueGate(loop: Loop, gate: string, authority: "instrument" | "
   if (error instanceof StudioControllerRefused || error instanceof StateConflict) {
    if ((loop.scope !== undefined || loop.holdNewGates) && error instanceof StateConflict && error.message === "an action is outstanding for this production") {
     const blocker = (await outstandingStudioActions(loop.db, loop.address))[0];
+  // Another worker's live lease refuses the enqueue (an action is outstanding): this visit is deferred, whatever a later read of that lease says. Busy is for a blocker that will not clear by itself.
+  if (loop.refresh === true && error instanceof StateConflict && error.message === "an action is outstanding for this production"
+   && (await outstandingStudioActions(loop.db, loop.address)).some((other) => other.status === "running" && other.expiresAtMs !== null && other.expiresAtMs > loop.rt.clock() - loop.rt.maxClockSkewMs)) loop.deferred = true;
     if (blocker !== undefined && await gateNeedsReview(loop, blocker) && !loop.actions.some((item) => item.actionId === blocker.id && item.step === "held")) {
      loop.actions.push({ actionId: blocker.id, gate, authority, step: "held", result: null });
     }

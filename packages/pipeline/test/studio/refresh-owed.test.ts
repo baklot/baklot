@@ -11,7 +11,7 @@ import { enqueueStudioGateAction, readStudioProductionView, recompileStudioPlan,
 import { readStudioHead, readStudioPlanPointer } from "../../src/hosted/studio/controller-core.ts";
 import { STUDIO_DEPENDENCY_GRAPH, type StudioEvidenceNode } from "../../src/hosted/studio/dependency-graph.ts";
 import type { Json } from "../../src/hosted/production-state.ts";
-import { STUDIO_GATE_ACTION_KIND } from "../../src/hosted/studio/kind.ts";
+import { STUDIO_GATE_ACTION_KIND, STUDIO_GENERATE_ACTION_KIND } from "../../src/hosted/studio/kind.ts";
 import type { StudioMeasurePort, StudioMeasureRequest } from "../../src/hosted/studio/instruments/media/port.ts";
 import { advanceStudio, owedStudioFreeChecks, refreshStudioChecks, STUDIO_REFRESH_MAX_PASSES, type StudioAdvanceRuntime } from "../../src/hosted/studio/loop.ts";
 import { ADDRESS, claimAction, clock, FLOW_TAKE_FRAMES, generate, judgeStillGate, lockIntent, OPTIONS, OWNER, ownMedia, requireGenerated, reviewStills, runtimeOf, type Spend } from "./fixtures/produce-flow.ts";
@@ -122,6 +122,34 @@ test("a check whose action another worker holds under a live lease is owed but h
  // The refused claim is itself the deferral (final review finding 2): the visit is pending whatever a later read of that lease says.
  expect(advance.deferred).toBe(true);
  expect((await owedStudioFreeChecks(db, ADDRESS, runtime)).find((item) => idOf(item) === "shot/SH02/still")?.heldByLiveClaim).toBe(true);
+}, 120_000);
+
+test("[R4-57c] an enqueue another worker's live lease refuses defers the visit: the pass reports deferred, enqueues nothing and writes no verdict", async () => {
+ const spy = recordingMeasure();
+ const { db, runtime } = await stale(spy.port);
+ // A paid dispatch of another worker, running under a lease that has not lapsed: every enqueue of this production is refused while it stands.
+ await db.transaction(async (tx) => tx.create(hostedActionPath(ADDRESS.accountId, "paid-dispatch"), {
+  id: "paid-dispatch", productionId: ADDRESS.productionId, kind: STUDIO_GENERATE_ACTION_KIND, paid: true, payload: null, fingerprint: "paid-dispatch",
+  status: "running", epoch: 1, owner: "worker", claimId: "claim", expiresAtMs: clock() + 60_000, createdAtMs: clock(), updatedAtMs: clock(), result: null,
+ } as unknown as Action));
+ const advance = await refreshStudioChecks(db, ADDRESS, runtime);
+ expect(advance.deferred).toBe(true);
+ expect(advance.actions).toEqual([]);
+ expect(spy.calls).toEqual([]);
+}, 120_000);
+
+test("[R4-57d] a pending check another worker's live lease holds the production against (the serialising precheck) defers the visit", async () => {
+ const spy = recordingMeasure();
+ const { db, runtime, release } = await stale(spy.port);
+ const enqueued = await enqueueStudioGateAction(db, ADDRESS, { unit: shotUnit("SH02"), gate: "still", authority: "instrument", cost: "free" }, { ...OPTIONS, release });
+ await db.transaction(async (tx) => tx.create(hostedActionPath(ADDRESS.accountId, "paid-dispatch"), {
+  id: "paid-dispatch", productionId: ADDRESS.productionId, kind: STUDIO_GENERATE_ACTION_KIND, paid: true, payload: null, fingerprint: "paid-dispatch",
+  status: "running", epoch: 1, owner: "worker", claimId: "claim", expiresAtMs: clock() + 60_000, createdAtMs: clock(), updatedAtMs: clock(), result: null,
+ } as unknown as Action));
+ const advance = await refreshStudioChecks(db, ADDRESS, runtime);
+ expect(advance.deferred).toBe(true);
+ expect(spy.calls).toEqual([]);
+ expect(await actionOf(db, enqueued.action.id)).toMatchObject({ status: "pending" });
 }, 120_000);
 
 test("a gate that may not run yet is not owed, in step with the controller's own refusal of it", async () => {
