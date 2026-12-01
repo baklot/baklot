@@ -249,7 +249,7 @@ export async function compareKlingQuotes(kiePrice: number, atlasPrice: number): 
   const address = { accountId: facts.accountId, productionId: facts.productionId };
   const actionId = "quote-proof";
   const spendBudgetId = studioCallBudgetId("decision", actionId);
-  const budget = newStudioCallBudget(address, spendBudgetId, funds.availableMicroUsd);
+  const budget = newStudioCallBudget(address, spendBudgetId, funds.availableMicroUsd, [{ stageId: "takes", operationClass: "shot-video", subject: null, quantity: 1, attempts: 2, state: "priced", maximumMicros: funds.availableMicroUsd }]);
   const action: Action = {
     id: actionId, productionId: address.productionId, kind: "studio.generate", paid: false, payload: null, fingerprint: actionId,
     status: "pending", epoch: 0, owner: null, claimId: null, expiresAtMs: null, createdAtMs: 100, updatedAtMs: 100, result: null, spendBudgetId,
