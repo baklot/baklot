@@ -3,6 +3,7 @@ import { hostedActionId } from "../../controller.ts";
 import { hostedActionPath, ProductionRepository, StateConflict, type Action } from "../../production-state.ts";
 import { readStudioCallBudget, studioCallBudgetId } from "../call-budget.ts";
 import { CUT_UNIT, studioDigest, type StudioRuntime } from "../contract.ts";
+import { studioRolloutFenceOf } from "../hold-writer-cutover.ts";
 import { enqueueStudioGateAction, readStudioProductionView, StudioControllerRefused } from "../controller.ts";
 import type { StudioAddress } from "../controller-core.ts";
 import { studioArtifactCurrency } from "../graph.ts";
@@ -58,12 +59,18 @@ export async function advanceCutGates(rt: StudioRuntime, address: StudioAddress,
           : { action: existing, production: view.production };
         if (authority === "instrument" && (enqueued.action.status === "pending" || enqueued.action.status === "running")) {
           const repository = new ProductionRepository(rt.db, address.accountId, { maxClockSkewMs: rt.maxClockSkewMs, ...(rt.clock ? { clock: rt.clock } : {}) });
-          const lease = await repository.claim(address.productionId, enqueued.action.id, enqueued.production.revision, "studio-editorial", randomUUID(), rt.leaseMs, epoch);
+          // A gate observed a moment ago and deleted since (a release refresh withdraws an obsolete queued check) is a lost claim: evaluate again, never abort the render completion.
+          let lease: Awaited<ReturnType<typeof repository.claim>>;
+          try { lease = await repository.claim(address.productionId, enqueued.action.id, enqueued.production.revision, "studio-editorial", randomUUID(), rt.leaseMs, epoch); }
+          catch (error) {
+            if (error instanceof StateConflict && error.message === "action not found") continue;
+            throw error;
+          }
           const editorialEvidence = gate === "assembly" ? await readFinishedEvidence(rt, address, view.state) : undefined;
           if (lease !== null) await runStudioGate(rt.db, address, lease, enqueued.production.revision, {
             isProven: rt.isProven, catalog: rt.catalog, measure: rt.measure, editJudge: rt.editJudge,
             ...(editorialEvidence === undefined ? {} : { editorialEvidence }),
-            release, clock: rt.clock, leaseMs: rt.leaseMs, maxClockSkewMs: rt.maxClockSkewMs, expectedEpoch: epoch,
+            release, clock: rt.clock, leaseMs: rt.leaseMs, maxClockSkewMs: rt.maxClockSkewMs, expectedEpoch: epoch, rolloutFence: studioRolloutFenceOf(rt),
           });
         }
         if (authority === "agent" && (enqueued.action.status === "pending" || enqueued.action.status === "running")) {

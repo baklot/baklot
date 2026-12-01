@@ -16,7 +16,7 @@ import { assemblyEditJudge } from "../../../packages/pipeline/src/hosted/studio/
 import type { StudioMeasurePort, StudioMeasureRequest } from "../../../packages/pipeline/src/hosted/studio/instruments/media/port.ts";
 import { owedStudioFreeChecks } from "../../../packages/pipeline/src/hosted/studio/loop.ts";
 import { StudioWorkStopped } from "../../../packages/pipeline/src/hosted/studio/resume-hold.ts";
-import { StudioRefreshDeferred, StudioRefreshIncomplete } from "../../../packages/pipeline/src/hosted/studio/work-index.ts";
+import { StudioRefreshDeferred, StudioRefreshIncomplete, StudioRefreshWaiting } from "../../../packages/pipeline/src/hosted/studio/work-index.ts";
 import { resumedHold } from "../../../packages/pipeline/test/studio/fixtures/hold.ts";
 import { ADDRESS, claimAction, clock, FLOW_TAKE_FRAMES, generate, lockIntent, OPTIONS, passAllShots, passAssembly, passAudio, passCutLock, runtimeOf, seedWorld, takeRefs, writeCut, type Spend } from "../../../packages/pipeline/test/studio/fixtures/produce-flow.ts";
 import { seedF3 } from "../../../packages/pipeline/test/studio/fixtures/produce-production.ts";
@@ -75,12 +75,12 @@ describe("the release refresh executor", () => {
     await refresh(db, ADDRESS, options);
   }, 120_000);
 
-  test("rejects a pass that leaves a check owed: under a work epoch no check can be enqueued, so the sweep records a failure", async () => {
+  test("a pass that leaves a check owed under a work epoch waits for the owner: no check can be enqueued, so the sweep records that and does not fail or retry it", async () => {
     const { db, studio, refresh } = await stale();
     const epoch = await resumedHold(db, ADDRESS);
     const owed = await owedOf(db, studio);
     expect(owed.length).toBeGreaterThan(0);
-    await expect(refresh(db, ADDRESS, { untilMs: clock() + 60_000, expectedEpoch: epoch })).rejects.toBeInstanceOf(StudioRefreshIncomplete);
+    await expect(refresh(db, ADDRESS, { untilMs: clock() + 60_000, expectedEpoch: epoch })).rejects.toBeInstanceOf(StudioRefreshWaiting);
     // Nothing ran: the same checks are still owed.
     expect(await owedOf(db, studio)).toEqual(owed);
   }, 120_000);

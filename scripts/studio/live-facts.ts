@@ -42,7 +42,7 @@ export interface StudioSweepReport {
   readonly scan: StudioSweepScan | null;
 }
 
-const SWEEP_LINE = /^studio work sweep: \d+ productions, \d+ steps, \d+ settled(?:, release refresh unavailable|, \d+ refreshed, release ([a-f0-9]{64}), scan (complete|partial|skipped|unavailable|superseded))$/;
+const SWEEP_LINE = /^studio work sweep: \d+ productions, \d+ steps, \d+ settled(?:, release refresh unavailable|, \d+ refreshed(?:, \d+ waiting for owner)?, release ([a-f0-9]{64}), scan (complete|partial|skipped|unavailable|superseded))$/;
 const SAFE_LABEL = /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/;
 const SAFE_TIME = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?Z$/;
 

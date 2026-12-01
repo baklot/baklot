@@ -725,7 +725,9 @@ export interface StudioWorkRuntimeOptions {
  /** This port resolves only after every owed free check completed; it must reject incomplete refreshes. */
  readonly refreshChecks?: StudioRefreshChecksPort;
  /** Whether this process is still the one the deploy generation names. The release refresh is available only with it: every write the refresh makes passes through it. */
- readonly refreshFence?: StudioRefreshFence;
+  readonly refreshFence?: StudioRefreshFence;
+  /** The rollout this process was started from: the release refresh's cursor and markers carry it. */
+  readonly refreshRollout?: string;
  /** The real renderer for transform actions, when provided by the production lane. */
  readonly renderer?: StudioStillRenderer;
  /** Resolves the repository originally bound to this operation, not the account's current preference. */
@@ -867,7 +869,7 @@ export function studioWorkRuntime(deps: StudioServerDeps, studio: StudioRuntime,
   async resumeGates(address, gates, expectedEpoch, untilMs) {
    await resumeStudioInstrumentGates(db, address, gates, {
     isProven: studio.isProven, catalog: studio.catalog, measure: studio.measure, editJudge: studio.editJudge, clock, untilMs,
-    release: studio.release ?? STUDIO_GATE_RELEASE, leaseMs: studio.leaseMs, maxClockSkewMs: studio.maxClockSkewMs, expectedEpoch,
+    release: studio.release ?? STUDIO_GATE_RELEASE, leaseMs: studio.leaseMs, maxClockSkewMs: studio.maxClockSkewMs, expectedEpoch, rolloutFence: studioRolloutFenceOf(studio),
    });
   },
   dispatchAgentWork: (address, expectedEpoch) => requestAgentWorkDispatch(studio, address, expectedEpoch),
@@ -930,7 +932,7 @@ export function studioWorkRuntime(deps: StudioServerDeps, studio: StudioRuntime,
    ),
   }),
   ...(accountsPage === undefined ? {} : { accountsPage }),
-  ...(accountsPage !== undefined && options.refreshChecks !== undefined && options.refreshFence !== undefined ? { refreshChecks: options.refreshChecks, refreshFence: options.refreshFence } : {}),
+  ...(accountsPage !== undefined && options.refreshChecks !== undefined && options.refreshFence !== undefined ? { refreshChecks: options.refreshChecks, refreshFence: options.refreshFence, ...(options.refreshRollout === undefined ? {} : { refreshRollout: options.refreshRollout }) } : {}),
   async productions(accountId) {
    const index = await db.get<unknown>(studioIndexPath(accountId));
    return index === null ? [] : parseStudioIndex(index).map((entry) => entry.productionId).sort();
@@ -945,7 +947,7 @@ export function studioWorkRuntime(deps: StudioServerDeps, studio: StudioRuntime,
  * mounted route.
  */
 export function studioDeployedWorkOptions(_deps: StudioServerDeps, studio: StudioRuntime): StudioWorkRuntimeOptions {
- return { refreshChecks: studioRefreshChecksOf(studio), refreshFence: studioRolloutFenceOf(studio) };
+ return { refreshChecks: studioRefreshChecksOf(studio), refreshFence: studioRolloutFenceOf(studio), ...(studio.identity?.rolloutId === undefined ? {} : { refreshRollout: studio.identity.rolloutId }) };
 }
 
 /** An unconfigured scheduler identity has no work route. */

@@ -24,6 +24,7 @@ import { studioRepairSteering } from "./check-words.ts";
 import { applyStudioEscalationOutcome, StudioEscalationInFlight, StudioEscalationRefused, studioEscalationConsentAuthority } from "./escalation.ts";
 import { readStudioCommission } from "./commission-store.ts";
 import { AUDIO_UNIT, shotUnit, studioDigest, studioSubjectKey, INTENT_UNIT, type StudioGenerationAuthority, type StudioRunValue, type StudioRuntime, type StudioUnitRef } from "./contract.ts";
+import { studioRolloutFenceOf } from "./hold-writer-cutover.ts";
 import { enqueueStudioGateAction, unitViewOf } from "./controller.ts";
 import { outstandingStudioActions, studioSerializingAmong, StudioControllerRefused, type StudioAddress } from "./controller-core.ts";
 import { enqueueStudioGeneration } from "./generation.ts";
@@ -257,7 +258,7 @@ async function runGates(ctx: Context): Promise<void> {
   const { rt } = ctx;
   await advanceStudio(rt.db, ctx.address, {
     isProven: rt.isProven, catalog: rt.catalog, measure: rt.measure, clock: rt.clock, release: ctx.reads.release,
-    leaseMs: rt.leaseMs, maxClockSkewMs: rt.maxClockSkewMs, expectedEpoch: ctx.epoch,
+    leaseMs: rt.leaseMs, maxClockSkewMs: rt.maxClockSkewMs, expectedEpoch: ctx.epoch, rolloutFence: studioRolloutFenceOf(rt),
   });
 }
 

@@ -953,7 +953,7 @@ describe("release refresh", () => {
   const h = harness(), seen: Array<{ readonly untilMs: number; readonly expectedEpoch: string | null }> = [];
   const rt = single(h, async (_db, _address, options) => { seen.push(options); });
   expect(await refreshStudioReleases(rt, { untilMs: INITIAL + 20_000 })).toEqual({ state: "complete", refreshed: 1, failed: 0 });
-  expect(seen).toEqual([{ untilMs: INITIAL + 20_000, expectedEpoch: null }]);
+  expect(seen.map(({ untilMs, expectedEpoch }) => ({ untilMs, expectedEpoch }))).toEqual([{ untilMs: INITIAL + 20_000, expectedEpoch: null }]);
  });
 
  test("a completed import is skipped before the executor, so it gets no failed marker and does not hold the cursor open; a genuinely missing record still fails", async () => {
@@ -980,7 +980,7 @@ describe("release refresh", () => {
   let calls = 0;
   const rt = single(h, async () => { calls++; throw new StudioRefreshIncomplete([{ unitId: "shot/SH01", gate: "still" }], []); });
   expect(await refreshStudioReleases(rt, { untilMs: INITIAL + 20_000 })).toEqual({ state: "partial", refreshed: 0, failed: 1 });
-  expect(await h.db.get(MARKER(a))).toEqual({ format: "studio-release-refresh-marker-v2", state: "failed", attempts: 1, nextAtMs: INITIAL + 60_000 });
+  expect(await h.db.get(MARKER(a))).toEqual({ format: "studio-release-refresh-marker-v2", state: "failed", attempts: 1, nextAtMs: INITIAL + 60_000, rollout: "" });
   // Inside the backoff the production is skipped; at its end it is tried again and the backoff doubles.
   await refreshStudioReleases(rt, { untilMs: INITIAL + 20_000 });
   expect(calls).toBe(1);

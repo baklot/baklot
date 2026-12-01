@@ -23,6 +23,11 @@ export class StudioSendCutoff extends Error {
 interface SendCutoff {
   readonly untilMs: number;
   readonly clock: () => number;
+  /**
+   * What the process must still hold at the last boundary before a request: the deploy generation still names it, and the refresh's claim is still its own. It runs
+   * inside the port's consent transaction, so those reads are part of that transaction, and it throws `StudioSendCutoff` when one fails.
+   */
+  readonly admit?: (reader: { get<T>(path: string): Promise<T | null> }) => Promise<void>;
 }
 
 const cutoffs = new AsyncLocalStorage<SendCutoff>();
@@ -36,4 +41,9 @@ export function withStudioSendCutoff<T>(cutoff: SendCutoff, run: () => Promise<T
 export function assertStudioSendCutoff(): void {
   const cutoff = cutoffs.getStore();
   if (cutoff !== undefined && cutoff.clock() >= cutoff.untilMs) throw new StudioSendCutoff();
+}
+
+/** Runs the refresh's admission inside the consent transaction. A run outside any cutoff admits as it always did. */
+export async function admitStudioSend(reader: { get<T>(path: string): Promise<T | null> }): Promise<void> {
+  await cutoffs.getStore()?.admit?.(reader);
 }
