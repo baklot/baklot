@@ -6,6 +6,8 @@ import { studioDigest } from "../../packages/pipeline/src/hosted/studio/contract
 import { STUDIO_GATE_RELEASE } from "../../packages/pipeline/src/hosted/studio/release-data.ts";
 import { parseStudioReleaseDrained, parseStudioReleaseIncarnation, STUDIO_RELEASE_DRAINED_PATH, STUDIO_RELEASE_INCARNATION_PATH, studioReleaseIncarnationId } from "../../packages/pipeline/src/hosted/studio/hold-writer-cutover.ts";
 import { studioReleaseRefreshPath } from "../../packages/pipeline/src/hosted/studio/work-index.ts";
+import type { StudioCredentialStanding } from "../../packages/pipeline/src/hosted/studio/credential-standing.ts";
+import type { ProviderProbeRecord } from "../../packages/pipeline/src/hosted/studio/probe-record.ts";
 
 /**
  * Every read of live studio state that a CI step or the preflight prints a verdict on. A fact has one reader here: the deploy step and
@@ -109,6 +111,42 @@ export function studioSchedulerReady(job: Record<string, unknown>, origin: strin
   return job.state === "ENABLED" && target?.uri === url && oidc?.audience === url
     && Number.isFinite(attempt) && attempt <= now && now - attempt <= 180_000
     && (job.status === undefined || (status !== null && (status.code === undefined || status.code === 0)));
+}
+
+/** Account and key metadata only: never unseal credentials or contact a provider. */
+export async function studioAccountFacts(db: StateDatabase, email: string): Promise<{
+  readonly accountId: string;
+  readonly executor: "studio" | "assistant";
+  readonly assistantConnected: boolean;
+  readonly keys: readonly { readonly standing: StudioCredentialStanding; readonly probe: ProviderProbeRecord | null }[];
+} | null> {
+  const [{ accountPath, normalizeEmail, readIdentity }, { readAgentExecutor }, { studioCredentialStanding }, { readProviderProbe }] = await Promise.all([
+    import("../../apps/studio/server/identity.ts"),
+    import("../../packages/pipeline/src/hosted/studio/agent-executor.ts"),
+    import("../../packages/pipeline/src/hosted/studio/credential-standing.ts"),
+    import("../../packages/pipeline/src/hosted/studio/probe-record.ts"),
+  ]);
+  const accountId = await readIdentity(db, email);
+  if (accountId === null) return null;
+  const account = await db.get<unknown>(accountPath(accountId));
+  if (!isRecord(account) || account.format !== "studio-account-v1" || typeof account.email !== "string" || normalizeEmail(account.email) !== normalizeEmail(email)) return null;
+  const executor = (await readAgentExecutor(db, accountId)).choice;
+  let assistantConnected = false;
+  if (executor === "assistant") {
+    const index = await db.get<unknown>(`studioAccountAgentGrants/${accountId}`);
+    if (index !== null) {
+      if (!isRecord(index) || index.format !== "studio-agent-grant-index-v1" || !Array.isArray(index.grantIds)
+        || index.grantIds.some((id) => typeof id !== "string" || !/^[A-Za-z0-9_-]+$/.test(id))) throw new Error("invalid agent grant index");
+      const grants = await Promise.all(index.grantIds.map((id) => db.get<unknown>(`studioAgentGrants/${id}`)));
+      assistantConnected = grants.some((grant) => isRecord(grant) && grant.format === "studio-agent-grant-v1"
+        && grant.accountId === accountId && grant.revokedAt === null && grant.scope === "studio:work");
+    }
+  }
+  const keys = await Promise.all(["openai", "gemini"].map(async (provider) => {
+    const [standing, probe] = await Promise.all([studioCredentialStanding(db, accountId, provider), readProviderProbe(db, accountId, provider)]);
+    return { standing, probe: probe?.credentialRevision === standing.revision ? probe : null };
+  }));
+  return { accountId, executor, assistantConnected, keys };
 }
 
 /** The release key the live sweep records its refresh cursor under: the digest of the release this checkout generates. */

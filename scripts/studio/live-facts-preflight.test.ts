@@ -1,5 +1,9 @@
 import { describe, expect, test } from "bun:test";
-import { describeStudioResource, latestStudioDeploy, readyStudioRevision, studioResourceContainer, studioSchedulerReady } from "./live-facts.ts";
+import { describeStudioResource, latestStudioDeploy, readyStudioRevision, studioAccountFacts, studioResourceContainer, studioSchedulerReady } from "./live-facts.ts";
+import { MemoryStateDatabase } from "../../packages/pipeline/src/hosted/memory-state.ts";
+import { identityPath, accountPath } from "../../apps/studio/server/identity.ts";
+import { hostedCredentialDocumentId } from "../../packages/pipeline/src/hosted/credential-identity.ts";
+import { providerProbePath } from "../../packages/pipeline/src/hosted/studio/probe-record.ts";
 
 const service = {
   status: {
@@ -10,6 +14,23 @@ const service = {
 };
 
 describe("preflight resource facts", () => {
+  test("reads account metadata and never treats a stale probe as a current key test", async () => {
+    const db = new MemoryStateDatabase(), email = "owner@example.test", account = "acct_test";
+    expect(await studioAccountFacts(db, email)).toBeNull();
+    await db.transaction(async (tx) => {
+      tx.set(identityPath(email), { format: "studio-identity-v1", accountId: account, email, createdAt: 1 });
+      tx.set(accountPath(account), { format: "studio-account-v1", email, createdAt: 1 });
+      tx.set(`providerCredentials/${hostedCredentialDocumentId(account, "openai")}`, { schema: 1, revision: 2, state: "active" });
+      tx.set(providerProbePath(account, "openai"), { format: "provider-probe-v1", provider: "openai", credentialRevision: 1, endpointId: "test", result: "ok", httpStatus: 200, checkedAt: 1 });
+    });
+    const facts = await studioAccountFacts(db, email);
+    expect(facts?.accountId).toBe(account);
+    expect(facts?.executor).toBe("assistant");
+    expect(facts?.assistantConnected).toBe(false);
+    expect(facts?.keys[0]).toMatchObject({ standing: { state: "active", probe: "unprobed" }, probe: null });
+    expect(facts?.keys[1]?.standing.state).toBe("missing");
+  });
+
   test("reads the newest deploy for the exact revision without dispatching", async () => {
     const revision = "a".repeat(40);
     const fake: typeof fetch = async (input, init) => {
