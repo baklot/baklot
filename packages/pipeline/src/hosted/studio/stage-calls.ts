@@ -176,13 +176,33 @@ export async function studioStageDecisionSubject(rt: StudioRuntime, address: Stu
  if (media && !current) throw new StudioStageCallRefused("view_changed", "The review copy changed while it was being read.");
  const reviewSource = media && current ? await studioDecisionReviewSource(rt, address, media.stageId, media.current, current.recordId) : null;
  if (primary === undefined) return { refs: [], reviewSource };
- const captured = stageBindingStates.get(view.binding);
- const state = captured !== undefined && captured.db === rt.db && captured.accountId === address.accountId && captured.productionId === address.productionId
-  ? captured.state : await loadStudioBindingState(rt.db, address, rt.release ?? STUDIO_GATE_RELEASE);
- const rows = state.layers?.sources.get(primary.artifactId);
- if (rows === undefined || rows.length === 0) return { refs: [primary], reviewSource };
- const sources = (await studioAudioPlanSources(rt.db, address, state, [primary]))[0]!.sources;
- return { refs: [], sources, reviewSource };
+ const sources = await audioDecisionSources(rt, address, view.binding, primary);
+ return sources === null ? { refs: [primary], reviewSource } : { refs: [], sources, reviewSource };
+}
+
+/** The rows and copy chain belong to the binding that produced the view, not a later binding. */
+async function audioDecisionSources(rt: StudioRuntime, address: StudioAddress, binding: StudioStageBinding, primary: ArtifactRef): Promise<NonNullable<StudioDecisionSubject["sources"]> | null> {
+ const captured = stageBindingStates.get(binding);
+ const own = captured !== undefined && captured.db === rt.db && captured.accountId === address.accountId && captured.productionId === address.productionId ? captured : null;
+ const existing = own?.sources.get(primary.artifactId);
+ if (existing !== undefined) return existing;
+ const read = async () => {
+  const state = own?.state ?? await loadStudioBindingState(rt.db, address, rt.release ?? STUDIO_GATE_RELEASE);
+  const rows = state.layers?.sources.get(primary.artifactId);
+  if (rows === undefined || rows.length === 0) return null;
+  return (await studioAudioPlanSources(rt.db, address, state, [primary]))[0]!.sources;
+ };
+ const pending = read();
+ own?.sources.set(primary.artifactId, pending);
+ return pending;
+}
+
+/** Include the bound audio primary's source identities in the token the owner receives. */
+export async function studioStageAudioSourcesDigest(rt: StudioRuntime, address: StudioAddress, binding: StudioStageBinding, primaryId: string | null): Promise<string | null> {
+ const primary = binding.artifacts.find((ref) => ref.artifactId === primaryId);
+ if (primary === undefined) return null;
+ const sources = await audioDecisionSources(rt, address, binding, primary);
+ return sources === null ? null : studioDigest(sources);
 }
 export interface StudioStageBindingRead { readonly binding: StudioStageBinding; readonly source: StudioStageSourceFence }
 
@@ -199,7 +219,7 @@ interface BindingSourceState {
  readonly actions: Map<string, Promise<Action | null>>;
 }
 const bindingSources = new WeakMap<StudioStageBindingSource, BindingSourceState>();
-const stageBindingStates = new WeakMap<StudioStageBinding, { readonly db: StateDatabase; readonly accountId: string; readonly productionId: string; readonly state: StudioBindingState }>();
+const stageBindingStates = new WeakMap<StudioStageBinding, { readonly db: StateDatabase; readonly accountId: string; readonly productionId: string; readonly state: StudioBindingState; readonly sources: Map<string, Promise<NonNullable<StudioDecisionSubject["sources"]> | null>> }>();
 
 function bindingSourceState(db: StateDatabase, address: StudioAddress, loaded: StudioStageBindingSource): BindingSourceState {
  const state = bindingSources.get(loaded);
@@ -338,10 +358,11 @@ export function stageCallState(calls: readonly StageCall[], bindingDigest: strin
  for (let index = calls.length - 1; index >= 0; index--) if (calls[index]!.binding.digest === bindingDigest) return calls[index]!;
  return null;
 }
-export function stageViewDigest(parts: { readonly binding: StudioStageBinding; readonly status: { readonly stamp: string; readonly word: string }; readonly notes: readonly StudioNoteState[]; readonly current: StageCall | StudioDecisionCall | null; readonly decisionViewDigest: string | null; readonly player?: string | null; readonly starts?: string | null }): string {
+export function stageViewDigest(parts: { readonly binding: StudioStageBinding; readonly status: { readonly stamp: string; readonly word: string }; readonly notes: readonly StudioNoteState[]; readonly current: StageCall | StudioDecisionCall | null; readonly decisionViewDigest: string | null; readonly player?: string | null; readonly starts?: string | null; readonly audioSources?: string | null }): string {
  const openNoteIds = parts.notes.filter((item) => item.state === "open" || item.state === "sent").map((item) => item.note.id).sort();
  return studioDigest({
   bindingDigest: parts.binding.digest, status: { stamp: parts.status.stamp, word: parts.status.word }, openNoteIds, currentCall: parts.current, decisionViewDigest: parts.decisionViewDigest,
+  ...(parts.audioSources == null ? {} : { audioSources: parts.audioSources }),
   ...(parts.player == null ? {} : { player: parts.player }),
   // What the call starts and the most it can cost is part of what the person decides on: a changed price is a changed view.
   ...(parts.starts == null ? {} : { starts: parts.starts })
@@ -502,7 +523,7 @@ export async function stageBindingFrom(db: StateDatabase, address: StudioAddress
   evidence.push(...items.flatMap((result) => settledValue(result)));
  }
  const binding = studioStageBindingOf(artifacts, evidence);
- stageBindingStates.set(binding, { db, accountId: address.accountId, productionId: address.productionId, state: (await loaded.productionView()).state });
+ stageBindingStates.set(binding, { db, accountId: address.accountId, productionId: address.productionId, state: (await loaded.productionView()).state, sources: new Map() });
  return binding;
 }
 

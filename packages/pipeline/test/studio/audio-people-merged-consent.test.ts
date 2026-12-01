@@ -3,6 +3,7 @@ import { stageRoutes } from "../../../../apps/studio/server/routes/stages.ts";
 import { signIn, withServer } from "../../../../apps/studio/test/agent-support.ts";
 import { loopbackRequest, testDeps } from "../../../../apps/studio/test/support.ts";
 import { hostedProductionPath, type Json, type Production } from "../../src/hosted/production-state.ts";
+import { readStudioActJournal } from "../../src/hosted/studio/act-journal-store.ts";
 import { ensureStudioTitle } from "../../src/hosted/studio/commission.ts";
 import { readStudioArtifact, writeStudioArtifact } from "../../src/hosted/studio/artifact-store.ts";
 import { assertStudioConsentFence, prepareStudioDecisionConsent, STUDIO_RECORDING_HELD_LINE } from "../../src/hosted/studio/audio/consent-fence.ts";
@@ -83,6 +84,73 @@ describe("an ordinary People acceptance on a merged stage", () => {
      }, body
     });
     expect({ status: result.status, body: result.body }).toMatchObject({ status: 200 });
+    expect((await readStageCalls(w.db, w.address, "people")).map((call) => call.call)).toEqual(["accept"]);
+   });
+  } finally { await w.close(); }
+ });
+
+ test("POST rejects an old People view after the project cast changes and returns", async () => {
+  const w = await audioRecordingFixture({ locked: false });
+  try {
+   await writeStudioLayerArtifacts(w.db, w.address.accountId, [{
+    lineage: { from: "human_input" }, layer: projectLayer, artifactId: "cast", type: "cast", baseRevision: null, content: otherCast,
+    author: w.person, origin: "human_edit", summary: "Project cast",
+   }], { clock: AUDIO_CLOCK });
+   const brief = await readStudioArtifact(w.db, { ...w.address, artifactId: "brief" });
+   if (!brief || !brief.content || typeof brief.content !== "object" || Array.isArray(brief.content)) throw new Error("brief missing");
+   await writeStudioArtifact(w.db, {
+    lineage: { from: "human_input" }, ...w.address, artifactId: "brief", type: "brief", baseRevision: brief.revision.revision,
+    content: { ...brief.content, form: "podcast", story: "factual essay", container: "episode" }, author: w.person, origin: "human_edit", summary: "Audio brief",
+   }, { clock: AUDIO_CLOCK });
+   await ensureStudioTitle(w.db, w.address, "Recorded conversation");
+   const path = hostedProductionPath(w.address.accountId, w.address.productionId);
+   const production = await w.db.get<Production>(path);
+   if (!production || !production.state || typeof production.state !== "object" || Array.isArray(production.state)) throw new Error("production missing");
+   await w.db.transaction(async (tx) => {
+    tx.delete(studioHeadPath(w.address.accountId, w.address.productionId));
+    tx.set(path, { ...production, state: { ...production.state as Record<string, Json>, engine: null } });
+   });
+   const deps = testDeps({ db: w.db, clock: { now: AUDIO_CLOCK } });
+   const session = await signIn(deps, w.address.accountId);
+   await withServer(deps, [stageRoutes(w.rt)], async (port) => {
+    const base = `/api/studio/productions/${w.address.productionId}/stages/people`;
+    const shown = await loopbackRequest(port, { method: "GET", path: base, headers: { cookie: session.cookie } });
+    expect(shown.status).toBe(200);
+    const page = JSON.parse(shown.body) as { viewDigest: string };
+    const before = await readStageBinding(w.db, w.address, loadStudioStageRegistry().byId.people);
+    for (const [baseRevision, content] of [[1, { ...otherCast, members: [{ ...otherCast.members[0]!, name: "Temporary" }] }], [2, otherCast]] as const) {
+     const previous = await readStudioLayerArtifact(w.db, w.address.accountId, projectLayer, "cast", baseRevision);
+     if (!previous) throw new Error("project cast revision missing");
+     await writeStudioLayerArtifacts(w.db, w.address.accountId, [{
+      lineage: { from: "sources", refs: [{ artifactId: "cast", revision: baseRevision, digest: previous.revision.digest }] },
+      layer: projectLayer, artifactId: "cast", type: "cast", baseRevision, content,
+      author: w.person, origin: "human_edit", summary: "Revise project cast",
+     }], { clock: AUDIO_CLOCK });
+    }
+    const after = await readStageBinding(w.db, w.address, loadStudioStageRegistry().byId.people);
+    expect(after.binding).toEqual(before.binding);
+    const beforeJournal = await readStudioActJournal(w.db, w.address);
+    const beforeHead = await w.db.get(studioHeadPath(w.address.accountId, w.address.productionId));
+    const post = async (viewDigest: string) => {
+     const body = Buffer.from(JSON.stringify({ viewDigest, call: "accept" }));
+     return loopbackRequest(port, {
+      method: "POST", path: `${base}/calls`, headers: {
+       cookie: session.cookie, origin: deps.config.publicOrigin, "x-csrf-token": session.csrf,
+       "content-type": "application/json", "content-length": String(body.length),
+      }, body,
+     });
+    };
+    const stale = await post(page.viewDigest);
+    expect({ status: stale.status, ...JSON.parse(stale.body) }).toMatchObject({ status: 409, error: "view_changed" });
+    expect(await readStageCalls(w.db, w.address, "people")).toEqual([]);
+    expect(await readStageCallsHead(w.db, w.address, "people")).toBeNull();
+    expect(await readStudioActJournal(w.db, w.address)).toEqual(beforeJournal);
+    expect(await w.db.get(studioHeadPath(w.address.accountId, w.address.productionId))).toEqual(beforeHead);
+    const reloaded = await loopbackRequest(port, { method: "GET", path: base, headers: { cookie: session.cookie } });
+    expect(reloaded.status).toBe(200);
+    const fresh = JSON.parse(reloaded.body) as { viewDigest: string };
+    expect(fresh.viewDigest).not.toBe(page.viewDigest);
+    expect((await post(fresh.viewDigest)).status).toBe(200);
     expect((await readStageCalls(w.db, w.address, "people")).map((call) => call.call)).toEqual(["accept"]);
    });
   } finally { await w.close(); }
