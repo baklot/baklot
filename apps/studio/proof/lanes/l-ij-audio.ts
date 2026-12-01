@@ -594,6 +594,9 @@ async function runAudio(stack: LaneStack): Promise<readonly string[]> {
       requireThat(transcript && "text" in transcript && transcript.text === "Hello, world!" && transcript.recording.digest === `sha256:${wav.hex}`, `fake speech transcript missing or mismatched: ${JSON.stringify(transcripts)}`);
       lines.push("transcript written for R01 by the fake speech tool: Hello, world!");
       await closedTakeLeg(stack, productionId, wav.hex, lines);
+      // The closed leg left the page on a closed Recording page with no upload input; recording is open again, so load it fresh.
+      await page.goto(`${stack.local.origin}/studio/${encodeURIComponent(productionId)}/voice`, { waitUntil: "load" });
+      await page.waitForSelector('main[data-screen="voice"][data-ready="true"]');
       const wav2 = await proofWav(6, 523);
       const second = await put("R02", wav2);
       requireThat(second.status === 200, `recording R02 failed: ${JSON.stringify(second)}`);
