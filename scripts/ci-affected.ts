@@ -70,7 +70,8 @@ export const STUDIO_IMAGE_INPUTS: readonly RegExp[] = [
 /**
  * The explicit request for the whole suite on a pull request: a pull request that changes this file asks for a full run. It is read from the pull request's OWN diff (its
  * merge commit against its first parent), by the planner (the --merge-parent argument below) and by the trusted gate, never from the diff against the last green tree,
- * which the baseline decides and which can hide the change. The file is free text and is not part of the verification harness (scripts/ci-proven.ts).
+ * which the baseline decides and which can hide the change. The file is free text and is not part of the verification harness (scripts/ci-proven.ts). The file is also in
+ * FULL_RUN_PATTERNS, so a baseline diff that shows it is ordinary scoping that runs everything; it is not read as a request.
  */
 export const FULL_RUN_REQUEST = "ci/full-run-request";
 export const fullRunRequested = (mergeDiff: readonly string[]): boolean => mergeDiff.includes(FULL_RUN_REQUEST);
@@ -81,6 +82,7 @@ export const FULL_RUN_PATTERNS: ReadonlyArray<readonly [RegExp, string]> = [
   // A local action (every file of it) and the scripts and data the verify jobs run are read by no test and no import, so only a full run proves them.
   [/^\.github\/actions\//, "a local action the CI jobs use"],
   [/^scripts\/ci\//, "a script or data file the verify jobs run"],
+  [/^ci\/full-run-request$/, "the explicit full-run request file"],
   [/^(package\.json|bun\.lock|bunfig\.toml|tsconfig[^/]*\.json|Dockerfile|\.dockerignore)$/, "root build and dependency configuration"],
   [/(^|\/)(package\.json|package-lock\.json|tsconfig[^/]*\.json)$/, "a workspace manifest or tsconfig"],
   [/^scripts\/(ci-|run-|otio-|verify-otio)/, "a script the CI itself runs"],
