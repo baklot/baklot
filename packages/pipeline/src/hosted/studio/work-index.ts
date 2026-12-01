@@ -44,19 +44,29 @@ export async function clearStudioOpenWork(db: StateDatabase, address: StudioAddr
  const production = await db.get<Production>(productionPath);
  if (!production) throw new StateConflict("open work production missing");
  const terminal = production.status === "completed" || production.status === "cancelled";
- if (!terminal && (await db.listActions(hostedAccountKey(address.accountId), address.productionId)).some((action) => action.status === "pending" || action.status === "running")) return false;
- const ledger = await readOperationLedger(db, address.accountId, address.productionId);
- for (const item of ledger) {
-  const operation = await db.get<ProviderOperation>(hostedOperationPath(address.accountId, item.operationId));
-  if (operation === null || operation.productionId !== address.productionId) throw new StateConflict("open work ledger names a missing operation");
-  if (OPEN_STATES[operation.state]) return false;
- }
+ if (await studioOpenWorkKeptByWork(db, address, production, terminal ? [] : await db.listActions(hostedAccountKey(address.accountId), address.productionId))) return false;
  return db.transaction(async (tx) => {
   const release = await prepareStudioOpenWorkRelease(tx, address, { epoch: workFence.epoch, observedRevision: before.revision, terminal });
   if (release === null) return false;
   release();
   return true;
  });
+}
+
+/**
+ * The checks `clearStudioOpenWork` makes before its transaction, for a caller that holds no database of its own: an outstanding
+ * action of a production that is not finished, or an operation still open on the ledger, keeps the production in discovery.
+ * Archive shares it, so it never drops an entry that work other than review mail still needs.
+ */
+export async function studioOpenWorkKeptByWork(reader: Pick<StateDatabase, "get">, address: StudioAddress, production: Production, actions: readonly Pick<Action, "status">[]): Promise<boolean> {
+ const terminal = production.status === "completed" || production.status === "cancelled";
+ if (!terminal && actions.some((action) => action.status === "pending" || action.status === "running")) return true;
+ for (const item of await readOperationLedger(reader, address.accountId, address.productionId)) {
+  const operation = await reader.get<ProviderOperation>(hostedOperationPath(address.accountId, item.operationId));
+  if (operation === null || operation.productionId !== address.productionId) throw new StateConflict("open work ledger names a missing operation");
+  if (OPEN_STATES[operation.state]) return true;
+ }
+ return false;
 }
 
 /** What keeps a production in discovery, and how its entry is removed: the reads of `clearStudioOpenWork`, as one step of a caller's transaction. */
@@ -149,7 +159,7 @@ export interface StudioWorkRuntime {
  afterWork(address: StudioAddress, actionId: string, expectedEpoch: string | null, scope?: StudioReplayScope): Promise<"delivered" | "stopped" | "held">;
  deliverJournalAct?(address: StudioAddress, token: StudioActToken, expectedEpoch: string | null): Promise<"delivered" | "stopped" | "held" | "waiting">;
  /** Sends the "review is open" mail still owed for the production, from its notice records, under the pass's epoch and before `untilMs`. Absent in a process with no mail to send: the notices stay owed. */
- deliverReviewNotices?(address: StudioAddress, expectedEpoch: string | null, untilMs: number): Promise<void>;
+ deliverReviewNotices?(address: StudioAddress, expectedEpoch: string | null, untilMs: number): Promise<{ readonly refused: number; readonly unresolved: number } | void>;
  resumeGates?(address: StudioAddress, gates: readonly StudioResumeGate[], expectedEpoch: string | null, untilMs: number): Promise<void>;
  dispatchAgentWork?(address: StudioAddress, expectedEpoch: string | null): Promise<{ readonly ok: true } | { readonly ok: false; readonly error: unknown; readonly deferred?: true }>;
  retireAgentReads?(address: StudioAddress, expectedEpoch: string | null, after?: string): Promise<{ readonly retired: number; readonly nextCursor: string | null }>;
@@ -174,6 +184,8 @@ export interface StudioWorkSweep {
  readonly settled: number;
  readonly released: number;
  readonly orphansRemoved: number;
+ /** Review-open mails that ended this sweep without a message the person got: unresolved (maybe sent) or refused. Each has a log line naming its production and version. */
+ readonly noticesEnded: number;
  readonly refresh: { readonly state: "unavailable" | "partial" | "complete"; readonly refreshed: number; readonly failed: number };
 }
 
@@ -1017,6 +1029,7 @@ interface WorkCounts {
  settled: number;
  released: number;
  orphansRemoved: number;
+ noticesEnded: number;
 }
 
 /** Apply an idle release's reviewed plan update; retained continuations carry their own intent. */
@@ -1055,11 +1068,12 @@ async function recoverJournal(rt: StudioWorkRuntime, address: StudioAddress, unt
 }
 
 /** Sends the "review is open" mail a crash or a refusal left unsent. The record names what is owed; nothing is scanned for it. */
-async function recoverReviewNotices(rt: StudioWorkRuntime, address: StudioAddress, untilMs: number, epoch: string | null): Promise<void> {
+async function recoverReviewNotices(rt: StudioWorkRuntime, address: StudioAddress, untilMs: number, epoch: string | null, counts: WorkCounts): Promise<void> {
  if (!rt.deliverReviewNotices || !await hasPendingReviewNotices(rt.db, address)) return;
  if (rt.clock() >= untilMs) return;
  await assertStudioWorkActive(rt.db, address, epoch);
- await rt.deliverReviewNotices(address, epoch, untilMs);
+ const outcome = await rt.deliverReviewNotices(address, epoch, untilMs);
+ if (outcome) counts.noticesEnded += outcome.refused + outcome.unresolved;
 }
 
 const WAKE_LAUNCH_RETRY_MS = 60_000;
@@ -1248,7 +1262,7 @@ async function workProduction(rt: StudioWorkRuntime, address: StudioAddress, unt
   await recoverAfterWork(rt, address, untilMs, epoch);
  } catch (error) { if (reportFailure(error)) return; }
  // The owed review mail has its own step: a failure in the journal or after-work cannot defer it, nor can it defer them.
- try { await recoverReviewNotices(rt, address, untilMs, epoch); }
+ try { await recoverReviewNotices(rt, address, untilMs, epoch, counts); }
  catch (error) { if (reportFailure(error)) return; }
  try {
   await assertStudioWorkActive(rt.db, address, epoch);
@@ -1381,7 +1395,7 @@ async function readPassEpoch(db: StateDatabase, address: StudioAddress): Promise
 export async function sweepStudioWork(rt: StudioWorkRuntime, options: { readonly budgetMs: number }): Promise<StudioWorkSweep> {
  const untilMs = deadline(rt, options.budgetMs);
  const workUntilMs = Math.max(rt.clock(), untilMs - REFRESH_RESERVE_MS);
- const counts: WorkCounts = { productions: 0, steps: 0, settled: 0, released: 0, orphansRemoved: 0 };
+ const counts: WorkCounts = { productions: 0, steps: 0, settled: 0, released: 0, orphansRemoved: 0, noticesEnded: 0 };
  const entries = [...await readStudioOpenWork(rt.db)].sort((a, b) => a.sinceMs - b.sinceMs || a.accountId.localeCompare(b.accountId) || a.productionId.localeCompare(b.productionId));
  for (const entry of entries) {
   if (rt.clock() >= workUntilMs) break;
@@ -1404,14 +1418,14 @@ export async function sweepStudioWork(rt: StudioWorkRuntime, options: { readonly
  }
  else rt.log("studio review staging reclaim deferred");
  const refresh = await withArtifactScope({ untilMs }, () => refreshStudioReleases(rt, { untilMs }));
- rt.log(`studio work sweep: ${counts.productions} productions, ${counts.steps} steps, ${counts.settled} settled${refresh.state === "unavailable" ? ", release refresh unavailable" : `, ${refresh.refreshed} refreshed`}`);
+ rt.log(`studio work sweep: ${counts.productions} productions, ${counts.steps} steps, ${counts.settled} settled, ${counts.noticesEnded} review notices ended unsent${refresh.state === "unavailable" ? ", release refresh unavailable" : `, ${refresh.refreshed} refreshed`}`);
  return { ...counts, refresh };
 }
 
 /** A nudge does not run release refresh; a bound refresh remains partial, not complete. */
 export async function nudgeStudioWork(rt: StudioWorkRuntime, address: StudioAddress, options: { readonly budgetMs: number }): Promise<StudioWorkSweep> {
  const untilMs = deadline(rt, options.budgetMs);
- const counts: WorkCounts = { productions: 0, steps: 0, settled: 0, released: 0, orphansRemoved: 0 };
+ const counts: WorkCounts = { productions: 0, steps: 0, settled: 0, released: 0, orphansRemoved: 0, noticesEnded: 0 };
  const expectedEpoch = await readPassEpoch(rt.db, address);
  const observed = checkedIndex(await rt.db.get<StudioOpenWorkIndex>(INDEX_PATH)).entries[workKey(address)];
  await withArtifactScope({ untilMs }, () => workProduction(rt, address, untilMs, counts, observed === undefined ? null : { revision: observed.revision, idlePasses: observed.idlePasses ?? 0 }, expectedEpoch));

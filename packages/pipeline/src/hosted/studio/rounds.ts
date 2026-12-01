@@ -14,6 +14,7 @@ import { STUDIO_GATE_RELEASE } from "./release-data.ts";
 import { studioReviewMediaFor, studioViewingDigests, type StudioReviewMediaRead } from "./review-media.ts";
 import { HUMAN_CURRENCY_KEYS, loadStudioReviewState, prepareStudioDecision, readStudioReviewChallenge, recordStudioDecision, reviewTargetsOf, StudioDecisionRefused, studioCurrentVersion, studioEligibility, studioReviewSequence, type PreparedStudioDecision, type StudioDecisionWritePreparation, type StudioReviewState, type StudioReviewVersionRecord, type StudioVectorItem } from "./review.ts";
 import { deliverReviewNotices, reviewNoticeSenderOf, withReviewNoticeRecord } from "./review-notices.ts";
+import { currentBinding, currentItems, snapshotDatabase } from "./round-currency.ts";
 import { assertStageNotesCanAccept, loadStageBindingSource, noteStates, readStageCalls, readStageCallsHead, readStageNoteSends, readStageNotes, readStageNotesHead, readStageSourceFence, StudioStageCallRefused, type StageId, type StudioDecisionCall, type StudioNoteState, type StudioStageCallsHead, type StudioStageNotesHead, type StudioStageSourceFence } from "./stage-calls.ts";
 import { STUDIO_DEPENDENCY_GRAPH } from "./dependency-graph.ts";
 import { loadStudioStageRegistry } from "./stage-registry.ts";
@@ -125,10 +126,6 @@ export function studioStillVector(input: {
   };
 }
 
-function snapshotDatabase(tx: StateTransaction): StateDatabase {
-  return { get: tx.get.bind(tx), transaction: (body) => body(tx), listActions: async () => { throw new Error("actions are not read by a round"); } };
-}
-
 async function accessFor(tx: StateTransaction, address: StudioAddress, person: StudioPerson): Promise<StudioAccess> {
   if (person.kind !== "person") throw new StudioAccessRefused();
   const account = await tx.get<{ readonly format?: unknown; readonly email?: unknown }>(`studioAccounts/${person.accountId}`);
@@ -168,10 +165,6 @@ async function mediaOf(db: StateDatabase, address: StudioAddress, round: StudioR
   if (artifact === undefined) return { required: true, target: null, read: null };
   const resolved = { stageId: target.stageId, version: artifact.revision };
   return { required: true, target: resolved, read: await studioReviewMediaFor(db, address, resolved.stageId, resolved.version) };
-}
-
-function currentItems(review: StudioReviewState, record: StudioReviewVersionRecord): readonly string[] {
-  return record.version.round?.items.filter((item) => review.head?.current[studioSubjectKey(record.version.stage, { kind: "shot", shotId: item.shotId })] === record.version.version).map((item) => item.shotId) ?? [];
 }
 
 function currentRound(review: StudioReviewState, round: StudioRoundStage): StudioReviewVersionRecord | null {
@@ -215,29 +208,6 @@ function liveRoundInputs(production: StudioProductionView, round: StudioRoundSta
     });
     return { subject, binding: binding === null ? null : binding.ok ? binding.binding : { unavailable: binding.reasons }, inputs };
   });
-}
-
-function currentBinding(production: StudioProductionView, record: StudioReviewVersionRecord, review: StudioReviewState): boolean {
-  const version = record.version;
-  if (version.round !== undefined) {
-    const current = new Set(currentItems(review, record));
-    if (current.size === 0) return false;
-    return version.round.items.filter((item) => current.has(item.shotId)).every((item) => {
-      const unit = studioUnitOf(`shot/${item.shotId}`);
-      if (unit === null) return false;
-      const live = studioGateBinding(production.state, unit, version.stage === "take" ? "review" : "still");
-      return live.ok && HUMAN_CURRENCY_KEYS.every((key) => live.binding[key] === item.binding[key]);
-    });
-  }
-  const target = reviewTargetsOf(version)[0];
-  if (target === undefined || version.stage === "cut") {
-    const live = studioDecisionBinding(production.state, version.stage, version.subject);
-    return live.ok && HUMAN_CURRENCY_KEYS.every((key) => live.binding[key] === version.binding[key]);
-  }
-  const unit = studioUnitOf(target.unitId);
-  if (unit === null) return false;
-  const live = studioGateBinding(production.state, unit, target.gate as Parameters<typeof studioGateBinding>[2]);
-  return live.ok && HUMAN_CURRENCY_KEYS.every((key) => live.binding[key] === target.binding[key]);
 }
 
 /**
@@ -452,7 +422,7 @@ async function sendOpeningNotices(delivery: StudioRuntime, address: StudioAddres
   const send = reviewNoticeSenderOf(delivery);
   if (send === null) return;
   const now = delivery.clock ?? Date.now;
-  const drain = deliverReviewNotices(delivery, address, send, { only: version, epoch, untilMs: now() + waitMs })
+  const drain = deliverReviewNotices(delivery, address, send, { only: version, epoch, startBy: now() + waitMs })
     .then(() => undefined, (error: unknown) => {
       console.log(JSON.stringify({ event: "review_notice_deferred", productionId: address.productionId, version, reason: error instanceof Error ? error.name : "unknown" }));
     });

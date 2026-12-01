@@ -15,10 +15,14 @@ import { prepareStudioOpenWork } from "./open-work-index.ts";
 export const REVIEW_NOTICE_MAX_FAILURES = 6;
 /** How long a claimed entry belongs to its claimant. A claimant that dies leaves the entry due again after this. */
 export const REVIEW_NOTICE_CLAIM_MS = 120_000;
-/** How long Resend keeps an idempotency key (its documentation says 24 hours): a retry within this time of the first request reuses the key. */
-export const REVIEW_NOTICE_KEY_WINDOW_MS = 24 * 3_600_000;
-/** The keys a notice may use (`...`, `...:r2`, `...:r3`): an outcome still unknown after the last window is recorded, not sent again. */
-export const REVIEW_NOTICE_MAX_KEY_REVS = 3;
+/** How long Resend keeps an idempotency key (its documentation says 24 hours), counted from the request it accepted. */
+export const REVIEW_NOTICE_KEY_LIFE_MS = 24 * 3_600_000;
+/**
+ * How long after its first request goes on the wire a notice may be retried: an hour inside the key's life. A request the
+ * provider accepted was accepted at or after that first request, so every retry that starts inside this limit reuses a key the
+ * provider still holds, and a reviewer cannot get two mails for one notice.
+ */
+export const REVIEW_NOTICE_RETRY_LIMIT_MS = 23 * 3_600_000;
 const RESEND_KEY_LIMIT = 256;
 
 export interface ReviewNoticeEntry {
@@ -30,19 +34,22 @@ export interface ReviewNoticeEntry {
   readonly refusals?: number;
   /** When the entry may next be claimed: the commit time, a claim's end, or the end of a backoff. */
   readonly dueAtMs: number;
-  /** Requests started for this person, counted by the claim before each one goes out. */
+  /** Requests authorized to go on the wire, counted by the transaction that authorizes each one. */
   readonly attempts?: number;
-  /** The key window the latest request belongs to: when its first request started, under which key revision. */
-  readonly window?: { readonly startedAtMs: number; readonly rev: number };
-  /** A request in the window may have been accepted: it was claimed and has no definite answer. */
+  /** When the first request was authorized to go on the wire: the retry limit counts from it. Never moves. */
+  readonly firstWireAtMs?: number;
+  /**
+   * Some request's answer is unknown: it may have been accepted. Set by the transaction that authorizes a request and cleared
+   * only by a definite answer to that request when no earlier request left one open; never cleared by a later refusal.
+   */
   readonly uncertain?: boolean;
   /** Closed without a message: the person has the owner's address or no account. */
   readonly skippedAtMs?: number;
-  /** Closed after the last allowed refusal. */
+  /** Closed with no message: every request was answered with a refusal, and the retry limit or the cap came. */
   readonly refusedAtMs?: number;
-  /** Closed with no message: the review no longer waits on this person (replaced, decided, withdrawn) or the production was archived. */
+  /** Closed with no message: the review no longer waits on this person (replaced, decided, withdrawn, not current) or the production was archived. */
   readonly obsoleteAtMs?: number;
-  /** Closed with no further request: the outcome of the last request is still unknown after the last key window. */
+  /** Closed with no further request: a request's answer was never known and the retry limit came. The mail may have been sent. */
   readonly unresolvedAtMs?: number;
 }
 
@@ -57,6 +64,11 @@ export interface ReviewNoticeRecord {
 export interface ReviewNoticePending {
   readonly format: "studio-review-notices-pending-v1";
   readonly versions: readonly number[];
+  /**
+   * Archive's one write: every version up to `throughVersion` is cancelled at `atMs`. The deliverer honours it and retires each
+   * record as it reaches it, so cancelling costs one document however many notices were owed. Later versions are not covered.
+   */
+  readonly cancelled?: { readonly throughVersion: number; readonly atMs: number };
 }
 
 export function studioReviewNoticePath(address: StudioAddress, version: number): string {
@@ -80,15 +92,27 @@ export function checkedReviewNotice(value: ReviewNoticeRecord | null, address: S
 
 export function checkedReviewNoticePending(value: ReviewNoticePending | null): ReviewNoticePending {
   if (value === null) return { format: "studio-review-notices-pending-v1", versions: [] };
-  if (value.format !== "studio-review-notices-pending-v1" || !Array.isArray(value.versions) || value.versions.some((item) => !Number.isSafeInteger(item) || item < 1)) {
+  if (value.format !== "studio-review-notices-pending-v1" || !Array.isArray(value.versions) || value.versions.some((item) => !Number.isSafeInteger(item) || item < 1)
+    || (value.cancelled !== undefined && (!Number.isSafeInteger(value.cancelled.throughVersion) || !Number.isSafeInteger(value.cancelled.atMs)))) {
     throw new StateConflict("invalid review notice index");
   }
   return value;
 }
 
-/** Whether any version of the production still has an entry to send. The open-work clear reads it so the sweep keeps visiting. */
+/** The index with its pending versions replaced, keeping Archive's cutoff for the versions it still covers. */
+export function reviewNoticePendingWith(pending: ReviewNoticePending, versions: readonly number[]): ReviewNoticePending {
+  const cancelled = pending.cancelled !== undefined && versions.some((item) => item <= pending.cancelled!.throughVersion) ? pending.cancelled : undefined;
+  return { format: "studio-review-notices-pending-v1", versions, ...(cancelled === undefined ? {} : { cancelled }) };
+}
+
+/** Whether a version is cancelled by the index's cutoff: Archive closed it without a message. */
+export const reviewNoticeCancelled = (pending: ReviewNoticePending, version: number): boolean =>
+  pending.cancelled !== undefined && version <= pending.cancelled.throughVersion;
+
+/** Whether any version of the production still has an entry to send. A version Archive cancelled does not count. The open-work clear reads it so the sweep keeps visiting. */
 export async function hasPendingReviewNotices(reader: Pick<StateTransaction, "get">, address: StudioAddress): Promise<boolean> {
-  return checkedReviewNoticePending(await reader.get<ReviewNoticePending>(studioReviewNoticePendingPath(address))).versions.length > 0;
+  const pending = checkedReviewNoticePending(await reader.get<ReviewNoticePending>(studioReviewNoticePendingPath(address)));
+  return pending.versions.some((version) => !reviewNoticeCancelled(pending, version));
 }
 
 /** The people a version names, other than the owner: each is mailed once. Sorted, so the record is the same wherever it is built. */
@@ -98,12 +122,11 @@ export function reviewNoticeRecipients(address: StudioAddress, eligible: Readonl
 }
 
 /**
- * The key Resend sees for one version, person and key revision, and the key a test finds the mail by. Resend takes up to 256
- * characters and keeps a key for 24 hours; a longer name is replaced by its digest rather than refused. Revision 1 is the bare
- * key; a later revision (the 24 hours ran out with the outcome unknown) ends in `:r2`, `:r3`.
+ * The key Resend sees for one version and person, and the key a test finds the mail by. One key serves the notice for its whole
+ * life. Resend takes up to 256 characters and keeps a key for 24 hours; a longer name is replaced by its digest rather than refused.
  */
-export function reviewNoticeKey(address: StudioAddress, version: number, accountId: string, rev = 1): string {
-  const key = `${address.productionId}:v${version}:${accountId}${rev === 1 ? "" : `:r${rev}`}`;
+export function reviewNoticeKey(address: StudioAddress, version: number, accountId: string): string {
+  const key = `${address.productionId}:v${version}:${accountId}`;
   return key.length <= RESEND_KEY_LIMIT ? key : `sha256:${createHash("sha256").update(key).digest("hex")}`;
 }
 
@@ -121,7 +144,7 @@ export async function prepareReviewNotices(tx: StateTransaction, address: Studio
         format: "studio-review-notice-v1", productionId: address.productionId, version, stageId,
         recipients: recipients.map((accountId) => ({ accountId, sentAtMs: null, failures: 0, dueAtMs: nowMs })),
       };
-      const next: ReviewNoticePending = { format: "studio-review-notices-pending-v1", versions: [...before.versions, version] };
+      const next = reviewNoticePendingWith({ ...before, versions: [...before.versions, version] }, [...before.versions, version]);
       assertStateMutationBudget([record, next, ...markOpen.documents]);
       tx.create(studioReviewNoticePath(address, version), record);
       if (pending === null) tx.create(studioReviewNoticePendingPath(address), next); else tx.set(studioReviewNoticePendingPath(address), next);
@@ -158,24 +181,15 @@ export function withReviewNoticeRecord(db: StateDatabase, address: StudioAddress
 }
 
 /**
- * Archive closes every unsent entry (nobody is asked to review an archived production) and drops the pending index in the
- * archiving transaction. Reads first; `write` stages the writes. `any` says whether a pending index existed.
+ * Archive cancels every unsent notice with one write: a cutoff on the pending index, which the deliverer honours, retiring each
+ * record as it reaches it. Nobody is asked to review an archived production. Reads first; `write` stages the one write. `any`
+ * says whether any version was owed.
  */
 export async function prepareCancelReviewNotices(tx: StateTransaction, address: StudioAddress, nowMs: number): Promise<{ readonly any: boolean; readonly documents: readonly unknown[]; write(): void }> {
   const pending = checkedReviewNoticePending(await tx.get<ReviewNoticePending>(studioReviewNoticePendingPath(address)));
-  if (pending.versions.length === 0) return { any: false, documents: [], write() { } };
-  const records = await Promise.all(pending.versions.map(async (version) => checkedReviewNotice(await tx.get<ReviewNoticeRecord>(studioReviewNoticePath(address, version)), address, version)));
-  const changed = records.flatMap((record) => record === null || record.recipients.every(reviewNoticeClosed) ? [] : [{
-    path: studioReviewNoticePath(address, record.version),
-    value: { ...record, recipients: record.recipients.map((entry): ReviewNoticeEntry => reviewNoticeClosed(entry) ? entry : { ...entry, obsoleteAtMs: nowMs }) } satisfies ReviewNoticeRecord,
-  }]);
-  const documents = changed.map((item) => item.value);
-  assertStateMutationBudget(documents);
-  return {
-    any: true, documents,
-    write() {
-      for (const item of changed) tx.set(item.path, item.value);
-      tx.delete(studioReviewNoticePendingPath(address));
-    },
-  };
+  const owed = pending.versions.filter((version) => !reviewNoticeCancelled(pending, version));
+  if (owed.length === 0) return { any: false, documents: [], write() { } };
+  const next: ReviewNoticePending = { ...pending, cancelled: { throughVersion: Math.max(...pending.versions), atMs: nowMs } };
+  assertStateMutationBudget([next]);
+  return { any: true, documents: [next], write() { tx.set(studioReviewNoticePendingPath(address), next); } };
 }

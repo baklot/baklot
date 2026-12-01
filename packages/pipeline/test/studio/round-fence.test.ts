@@ -5,8 +5,8 @@ import { studioReviewHeadPath } from "../../src/hosted/studio/contract.ts";
 import { loadStudioReviewState } from "../../src/hosted/studio/review.ts";
 import { advanceStudioProduction } from "../../src/hosted/studio/production-work.ts";
 import { F3_SHOT_IDS } from "./fixtures/produce-production.ts";
-import { ADDRESS, APPROVER, decide, latestVersion } from "./fixtures/produce-flow.ts";
-import { DEPS, WORK, acceptStage, acceptedWorld, makeNext, payloadOf, stillRounds, type World } from "./fixtures/l-prod-world.ts";
+import { ADDRESS, APPROVER, decide, latestVersion, person, runtimeOf, seedWorld, RoutedTransport, ACCOUNT } from "./fixtures/produce-flow.ts";
+import { DEPS, WORK, acceptStage, acceptedWorld, failTechnical, makeNext, passIntentGates, payloadOf, spend, stillRounds, studioRuntime, takesMade, variedStills, type World } from "./fixtures/l-prod-world.ts";
 
 /**
  * Two callers decide from one readiness read. The first opens the round; the second reaches the opener with a list that is now
@@ -112,5 +112,63 @@ test("a competing opening that lands between the opener's two source reads ends 
   expect(reads).toBeGreaterThanOrEqual(2);
   // The competing pass opened the one round; the stale pass opened nothing, held nothing and threw nothing.
   expect(await versionCount(world)).toBe(before + 1);
+  expect(outcome).toEqual({ enqueued: [], opened: [], held: [] });
+});
+
+/**
+ * The prerequisite read of a round step loads the production's bindings: a read of the review head, the projection, and a second
+ * read of it. A competing review write committed between those two reads is as stale as one inside the opener, and ends the pass
+ * the same way: nothing opened, nothing held, nothing thrown. The hook arms at the first read made from `inputsAccepted` that
+ * carries its name in the stack, which is the placement read between the two fences, so the first head read after it is the
+ * second fence: the competing write lands just before it.
+ */
+function competingBetweenSourceReads(world: World, compete: () => Promise<void> = async () => { await advanceStudioProduction(world.rt, ADDRESS, WORK, DEPS); }) {
+  const head = studioReviewHeadPath(ADDRESS.accountId, ADDRESS.productionId);
+  const seen = { reads: 0 };
+  let armed = false;
+  const db: StateDatabase = {
+    get: async (path) => {
+      if (!armed && (new Error().stack ?? "").includes("inputsAccepted")) armed = true;
+      if (armed && path === head) {
+        seen.reads += 1;
+        if (seen.reads === 1) await compete();
+      }
+      return world.db.get(path);
+    },
+    listActions: (...args) => world.db.listActions(...args),
+    transaction: (body) => world.db.transaction(body),
+  };
+  return { rt: { ...world.rt, db }, seen };
+}
+
+test("a competing opening between the prerequisite's two source reads ends the still step as stale, never as a failure", async () => {
+  const world = await readyToOpen();
+  const before = await versionCount(world);
+  const stale = competingBetweenSourceReads(world);
+  const outcome = await advanceStudioProduction(stale.rt, ADDRESS, WORK, DEPS).then((result) => result, (error: unknown) => error);
+  expect(stale.seen.reads).toBeGreaterThanOrEqual(1);
+  expect(await versionCount(world)).toBe(before + 1);
+  expect(outcome).toEqual({ enqueued: [], opened: [], held: [] });
+});
+
+test("a competing opening between the prerequisite's two source reads ends the take step as stale, never as a failure", async () => {
+  const { db, release } = await seedWorld({ reviewRoute: "human", ownerAccountId: ACCOUNT });
+  await passIntentGates(db, release, person(ACCOUNT));
+  await db.transaction(async (tx) => { tx.create(`studioAccounts/${ACCOUNT}`, { format: "studio-account-v1", email: "owner@example.test" }); });
+  const world: World = { db, release, rt: studioRuntime(db, release), runtime: runtimeOf(release, spend, new RoutedTransport(spend, variedStills())) };
+  await takesMade(world, { runGates: failTechnical("SH02", 1) });
+  await acceptStage(db, "takes", release);
+  const head = studioReviewHeadPath(ADDRESS.accountId, ADDRESS.productionId);
+  // A review write between the two reads: the head's sequence moves, as an opening or a decision moves it. (Opening a round of takes needs the takes reel, which this fixture does not render.)
+  const bump = () => world.db.transaction(async (tx) => {
+    const current = await tx.get<{ readonly sequence: number }>(head);
+    if (current === null) throw new Error("the fixture has a review head");
+    tx.set(head, { ...current, sequence: current.sequence + 1 });
+  });
+  const stale = competingBetweenSourceReads(world, bump);
+  const outcome = await advanceStudioProduction(stale.rt, ADDRESS, WORK, DEPS).then((result) => result, (error: unknown) => error);
+  expect(stale.seen.reads).toBeGreaterThanOrEqual(1);
+  // The pass ended as stale: nothing opened, nothing held, nothing thrown.
+  expect(outcome).not.toBeInstanceOf(Error);
   expect(outcome).toEqual({ enqueued: [], opened: [], held: [] });
 });

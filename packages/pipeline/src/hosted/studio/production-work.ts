@@ -523,9 +523,10 @@ export function stillRoundShots(read: StudioProductionRead): { readonly ready: r
 async function stepRounds(ctx: Context, read: StudioProductionRead): Promise<boolean | "stale"> {
   const { ready, pending } = stillRoundShots(read);
   if (ready.length === 0 || pending > 0) return false;
-  if (!await inputsAccepted(ctx, read, "sources")) return false;
   const round = studioStillRoundStage(ready);
   try {
+    // The prerequisite read loads the production's bindings in two source reads: a competing commit between them is as stale as one inside the opener.
+    if (!await inputsAccepted(ctx, read, "sources")) return false;
     await openStudioRound(ctx.rt, ctx.address, round, { from: roundReadOf(read.view.review) });
   } catch (error) {
     // The round moved or was decided since this read. The pass ends with nothing opened or held: the steps after this one would
@@ -569,9 +570,9 @@ async function stepTakeRound(ctx: Context, read: StudioProductionRead): Promise<
   // A shot with any lip sync need is not judged: a voice file the shot list does not name, a voice not yet joined, and a joined take whose speech nobody has measured all wait.
   const ready = studioTakeRoundReady(takeRoundShots(read), needs);
   if (ready.length === 0) return false;
-  if (!await inputsAccepted(ctx, read, "shot-review")) return false;
   const round = studioTakeRoundStage(ready);
   try {
+    if (!await inputsAccepted(ctx, read, "shot-review")) return false;
     await openStudioRound(ctx.rt, ctx.address, round, { from: roundReadOf(read.view.review) });
   } catch (error) {
     if (isStaleRoundRead(error)) return "stale";

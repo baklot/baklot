@@ -376,11 +376,16 @@ async function holdStudioProduction(rt: StudioRuntime, address: StudioAddress, p
       } catch (error) {
         if (!(error instanceof StateConflict) && !(error instanceof StateValueIntegrityError)) throw error;
       }
-      // Nobody is asked to review an archived production: its unsent "review is open" mail is cancelled here, and with it the
-      // reason those notices kept the production in the sweep's discovery. Other retained work still keeps the entry.
+      // Nobody is asked to review an archived production: its unsent "review is open" mail is cancelled by one write, a cutoff on the
+      // notice index that the deliverer honours, so a backlog of any size fits Archive's document budget. The production leaves
+      // discovery with it only when the notices were all that kept it there: the checks `clearStudioOpenWork` makes are made here too.
       const noticesCancelled = await prepareCancelReviewNotices(tx, address, now);
-      const { prepareStudioOpenWorkRelease } = await import("./work-index.ts");
-      const discoveryRelease = noticesCancelled.any ? await prepareStudioOpenWorkRelease(tx, address, { epoch: fence.epoch, requireActive: false, ignoreNotices: true }) : null;
+      const { prepareStudioOpenWorkRelease, studioOpenWorkKeptByWork } = await import("./work-index.ts");
+      const keptByWork = noticesCancelled.any && await studioOpenWorkKeptByWork(tx, address, production, freshActions.filter((action): action is Action => action !== null)).catch((error: unknown) => {
+        if (error instanceof StateConflict || error instanceof StateValueIntegrityError) return true;
+        throw error;
+      });
+      const discoveryRelease = noticesCancelled.any && !keptByWork ? await prepareStudioOpenWorkRelease(tx, address, { epoch: fence.epoch, requireActive: false, ignoreNotices: true }) : null;
       const at = new Date(now).toISOString();
       const holdId = randomUUID();
       const hold: StudioResumeHold = {
