@@ -6,8 +6,12 @@ import { publishJsonValue } from "../../../packages/pipeline/src/hosted/state-va
 import { hostedProductionPath, type Json, type Production, type StateDatabase } from "../../../packages/pipeline/src/hosted/production-state.ts";
 import { loadStudioArtifacts, writeStudioArtifact } from "../../../packages/pipeline/src/hosted/studio/artifact-store.ts";
 import { addStudioRecording } from "../../../packages/pipeline/src/hosted/studio/audio/recordings.ts";
+import { STUDIO_RECORDING_CLOSED_HELD_LINE, STUDIO_RECORDING_HELD_LINE, StudioConsentHeld, studioRecordingHeldVersionLine } from "../../../packages/pipeline/src/hosted/studio/audio/consent-fence.ts";
+import { cutLockReadiness } from "../../../packages/pipeline/src/hosted/studio/editorial/readiness.ts";
+import { studioDecisionConsentError } from "../../../packages/pipeline/src/hosted/studio/stage-calls.ts";
+import { STUDIO_GATE_RELEASE } from "../../../packages/pipeline/src/hosted/studio/release-data.ts";
 import {
-  closeStudioRecordingsForTest, openStudioRecordingsForTest, STUDIO_RECORDINGS_CLOSED_LINE, STUDIO_RECORDINGS_CLOSED_WORDS,
+  closeStudioRecordingsForTest, openStudioRecordingsForTest, STUDIO_RECORDINGS_CLOSED_LIBRARY, STUDIO_RECORDINGS_CLOSED_LINE, STUDIO_RECORDINGS_CLOSED_WORDS,
   studioRecordingsOpen, studioRecordingsThrough,
 } from "../../../packages/pipeline/src/hosted/studio/audio/recording-gate.ts";
 import { readStudioTranscriptionJobs } from "../../../packages/pipeline/src/hosted/studio/audio/transcription-work.ts";
@@ -198,5 +202,62 @@ describe("recording gate", () => {
       });
       expect(await readStudioTranscripts(w.db, w.address)).toEqual([{ recordingId: "interview", withheld: "recordings_closed" }]);
     } finally { await w.close(); }
+  });
+});
+
+/** A take added while open, with its transcript. Its consent may be withdrawn, and recording may then close over the same store. */
+async function takeWorld(consent: "covered" | "withdrawn", recording: "open" | "closed") {
+  const w = await lockedWorld();
+  await w.grant();
+  const added = await addStudioRecording(w.rt, w.address, w.input);
+  const file = { artifactId: added.artifactId, revision: added.revision, digest: `sha256:${w.input.hex}` };
+  const content = { schemaVersion: 1 as const, recordingId: "interview", recording: file, words: [{ text: "Private words", startMs: 0, endMs: 20 }], text: "Private words" };
+  await writeStudioArtifact(w.db, { ...w.address, artifactId: "transcript/interview/1", type: "transcript", baseRevision: null, content, author: { kind: "system", component: "studio.transcribe" }, origin: "transform", summary: "Transcribed.", inputs: [file], inputDigest: file.digest, lineage: { from: "sources", refs: [file] } }, { clock: AUDIO_CLOCK });
+  if (consent === "withdrawn") await w.withdraw();
+  if (recording === "closed") closeStudioRecordingsForTest(w.db);
+  return { w, added, file };
+}
+
+describe("closed recording surfaces", () => {
+  test.each(["open", "closed"] as const)("a take whose consent is withdrawn keeps the withdrawal words while recording is %s", async (recording) => {
+    const { w, added } = await takeWorld("withdrawn", recording);
+    try {
+      const deps = testDeps({ db: w.db, clock: { now: AUDIO_CLOCK } });
+      const owner = await signIn(deps, w.address.accountId);
+      const root = `/api/studio/productions/${w.address.productionId}`;
+      await withServer(deps, [studioSharedRoutes(w.rt), stageRoutes(w.rt)], async (port) => {
+        const stage = async (id: string) => JSON.parse((await loopbackRequest(port, { method: "GET", path: `${root}/stages/${id}`, headers: { cookie: owner.cookie } })).body) as StageJson;
+        const voice = await stage("voice");
+        expect(voice.status).toMatchObject({ stamp: "held", line: STUDIO_RECORDING_HELD_LINE });
+        expect(JSON.stringify(voice)).not.toContain(STUDIO_RECORDINGS_CLOSED_WORDS);
+        const pages = await stage("pages");
+        expect(pages.status).toMatchObject({ stamp: "held", line: STUDIO_RECORDING_HELD_LINE });
+        expect(JSON.stringify(pages)).not.toContain("Private words");
+        const library = JSON.parse((await loopbackRequest(port, { method: "GET", path: `${root}/library`, headers: { cookie: owner.cookie } })).body) as LibraryJson;
+        const row = library.items.find((item) => item.artifactId === added.artifactId);
+        expect(row?.details).toContain("Consent withdrawn");
+        expect(row?.details).not.toContain(STUDIO_RECORDINGS_CLOSED_LIBRARY);
+      });
+    } finally { await w.close(); }
+  });
+
+  test.each([
+    ["closed", STUDIO_RECORDING_CLOSED_HELD_LINE],
+    ["withdrawn", STUDIO_RECORDING_HELD_LINE],
+  ] as const)("the cut's readiness and an accept refusal name a %s hold by its own words", async (consent, line) => {
+    const { w, file } = await takeWorld(consent === "withdrawn" ? "withdrawn" : "covered", consent === "closed" ? "closed" : "open");
+    try {
+      // Readiness reads only the decision's own ref, so the take itself is the decision's lineage.
+      const decision = new Map([["edit-decision", { artifactId: file.artifactId, revision: file.revision, digest: file.digest }]]);
+      const ports = { production: async () => ({ state: { medium: "audio", artifacts: decision } }) } as unknown as Parameters<typeof cutLockReadiness>[4];
+      expect(await cutLockReadiness(w.rt, w.address, w.person, { release: STUDIO_GATE_RELEASE, agentGrants: [] }, ports)).toEqual({ ready: false, why: line });
+      const refusal = (error: unknown) => { try { studioDecisionConsentError(error); } catch (caught) { return caught; } throw new Error("no refusal"); };
+      expect(refusal(new StudioConsentHeld(consent === "closed" ? "recordings_closed" : "rights_withdrawn", null))).toMatchObject({ code: "not_ready", line });
+    } finally { await w.close(); }
+  });
+
+  test("a held version names a closed hold and a withdrawn one by their own words", () => {
+    expect(studioRecordingHeldVersionLine(2, "recordings_closed")).toBe("Version 2 is held until recording opens on the studio.");
+    expect(studioRecordingHeldVersionLine(2, "rights_withdrawn")).toBe("Version 2 is held: a recording in it no longer has consent.");
   });
 });

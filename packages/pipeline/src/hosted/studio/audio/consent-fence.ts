@@ -229,11 +229,11 @@ function studioConsentWriteTransaction(tx: StudioClearedTransaction, address: St
 
 /** Each transaction of an existing database consumer is one fenced, guarded act. */
 export function studioConsentGatedDatabase(db: StateDatabase, address: StudioAddress, fence: StudioConsentFence, at: () => string): StateDatabase {
-  return {
+  return studioRecordingsThrough<StateDatabase>({
     get: db.get.bind(db),
     listActions: db.listActions.bind(db),
     transaction: <T>(body: (tx: StateTransaction) => Promise<T>) => db.transaction((raw) => withStudioConsentClearance(raw, address, at(), fence, (clearance, tx) => body(studioConsentWriteTransaction(tx, address, clearance)))),
-  };
+  }, db);
 }
 
 /** One wire request's clearance. Only issueStudioConsentWireClearance mints it, in the transaction that consumes the dispatch permit. */
