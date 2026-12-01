@@ -22,7 +22,7 @@ import { readStudioStageCallView, readStudioStageView, studioExactMoney } from "
 import { F3_SHOT_IDS } from "./fixtures/produce-production.ts";
 import { ACCOUNT, ADDRESS, CREDENTIAL, OPTIONS, clock, generate, latestVersion, opening, runGate, verifier, type PersonPrincipal } from "./fixtures/produce-flow.ts";
 import { DEPS, acceptStage, driveStudioProduction, failTechnical, makeAll, ownedWorld, payloadOf, runAction, sendBackStage, served, setOperationCaps, sourcesCards, type World } from "./fixtures/l-prod-world.ts";
-import { fundBudget } from "./funding.ts";
+import { fundBudget, fundedCallBudget } from "./funding.ts";
 
 type OwnerWorld = World & { readonly owner: PersonPrincipal };
 const readsOf = (world: World) => ({ release: world.release, agentGrants: [] });
@@ -394,7 +394,7 @@ describe("the person's price follows still and take work", () => {
     const newerId = studioCallBudgetId("stage_call", callId);
     expect(await readStudioCallBudget(world.db, ADDRESS, older.budgetId)).not.toBeNull();
     expect(await studioShotStepBudget(world.rt, ADDRESS, await readOf(world), "SH02", "take")).toBeNull();
-    const newer = newStudioCallBudget(ADDRESS, newerId, 1_000_000);
+    const newer = fundedCallBudget(ADDRESS, newerId, 1_000_000);
     await world.db.transaction(async (tx) => { tx.set(newer.path, { ...newer.value, ceilingMicros: null }); });
     expect(await studioShotStepBudget(world.rt, ADDRESS, await readOf(world), "SH02", "take")).toBeNull();
     await world.db.transaction(async (tx) => { tx.set(newer.path, newer.value); });

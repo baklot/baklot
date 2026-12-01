@@ -27,6 +27,7 @@ import { assertStateMutationBudget } from "../state-values.ts";
 import { admitStudioRequest, capIn, createStudioOperationAuthority, loadStudioAdmissionFacts, selectionDraftOver, storedRoutingOf, StudioAdmissionHeld, StudioCatalogChanged, type PreparedStudioAdmission, type StudioAdmissionContext, type StudioReadmissionBound } from "./admission.ts";
 import { animaticGreenlightBudgetId, assertAnimaticSpendStillAuthorized, STUDIO_GREENLIGHT_HELD_DETAIL, StudioGreenlightGone } from "./animatic-greenlight.ts";
 import { assertStudioListeningAuthorization, assertStudioListeningCallsCurrent, STUDIO_LISTENING_ACCEPTANCE_HELD_DETAIL, StudioListeningAcceptanceGone } from "./audio/authorization.ts";
+import { studioPriceHoldIsUnsent } from "./audio/price-unsent.ts";
 import { captureStudioAudioConsent, studioAudioReviewConsent, studioProviderInputHasRecording, type StudioAudioConsentSnapshot } from "./audio/consent.ts";
 import { productionMedium } from "./commission-store.ts";
 import { assertStudioAssetGenerationRequestCurrent, prepareStudioAssetGenerationRequestInTransaction, readStudioAssetGenerationRequest, recoverDeclinedStudioAssetGeneration, type StudioAssetGenerationOwnerFence, type StudioAssetGenerationRequest, type StudioAssetGenerationRequestInput } from "./asset-generation-request.ts";
@@ -398,14 +399,23 @@ async function isUnsentListeningHold(db: StateDatabase, address: StudioAddress, 
 }
 
 /** Keep old attempts immutable, advancing only past holds proven unsent. */
-async function afterGreenlightHolds(db: StateDatabase, address: StudioAddress, value: StudioMediaJobInput): Promise<StudioMediaJobInput> {
+async function afterUnsentHolds(db: StateDatabase, address: StudioAddress, value: StudioMediaJobInput): Promise<{ readonly value: StudioMediaJobInput; readonly priceHolds: readonly { readonly action: Action; readonly logicalStepId: string }[] }> {
+ const priceHolds: { action: Action; logicalStepId: string }[] = [];
  const maxScannedAttempts = value.listeningAuthorization === undefined ? Number.MAX_SAFE_INTEGER : STUDIO_LISTENING_MAX_ATTEMPTS;
  for (let offset = 0; offset < maxScannedAttempts && Number.isSafeInteger(value.attempt + offset); offset++) {
   const attempt = value.attempt + offset;
   const held = await db.get<Action>(hostedActionPath(address.accountId, mediaStep(address, { ...value, attempt }).actionId));
   const outcome = held?.status === "succeeded" ? held.result as unknown as StudioMediaOutcome | null : null;
-  const approvalHold = outcome?.outcome === "held" && outcome.reason === "prohibition" && (outcome.detail === STUDIO_GREENLIGHT_HELD_DETAIL || (value.listeningAuthorization !== undefined && outcome.detail === STUDIO_LISTENING_ACCEPTANCE_HELD_DETAIL));
-  if (held === null || (!approvalHold && !await isUnsentListeningHold(db, address, held))) return attempt === value.attempt ? value : { ...value, attempt };
+  const approvalHold = isAnimaticSource(value.operationClass, value.result) && outcome?.outcome === "held" && outcome.reason === "prohibition" && (outcome.detail === STUDIO_GREENLIGHT_HELD_DETAIL || (value.listeningAuthorization !== undefined && outcome.detail === STUDIO_LISTENING_ACCEPTANCE_HELD_DETAIL));
+  const step = mediaStep(address, { ...value, attempt });
+  const heldPayload = held?.payload;
+  const fence = outcome?.outcome === "held" && outcome.reason === "spend_refused" ? await readStudioWorkFence(db, address) : null;
+  const oldPriceHold = held !== null && fence?.state === "active" && outcome?.outcome === "held" && outcome.reason === "spend_refused"
+   && held.id === step.actionId && held.productionId === address.productionId && held.kind === STUDIO_MEDIA_ACTION_KIND
+   && heldPayload !== null && typeof heldPayload === "object" && !Array.isArray(heldPayload) && heldPayload.logicalStepId === step.logicalStepId
+   && (held.authorizedEpoch ?? null) !== fence.epoch && await studioPriceHoldIsUnsent(db, address, held, step.logicalStepId);
+  if (oldPriceHold) priceHolds.push({ action: held!, logicalStepId: step.logicalStepId });
+  if (held === null || (!approvalHold && !oldPriceHold && !await isUnsentListeningHold(db, address, held))) return { value: attempt === value.attempt ? value : { ...value, attempt }, priceHolds };
  }
  if (value.listeningAuthorization !== undefined) throw new StudioListeningAttemptsExhausted();
  throw new StateConflict("media step attempts are exhausted");
@@ -419,8 +429,10 @@ async function planStudioMediaJob(db: StateDatabase, address: StudioAddress, val
  readonly result: StudioMediaResultTarget;
  readonly inputDigest: string;
  readonly actionId: string;
+ readonly priceHolds: readonly { readonly action: Action; readonly logicalStepId: string }[];
 }> {
- if (isAnimaticSource(value.operationClass, value.result)) value = await afterGreenlightHolds(db, address, value);
+ const advanced = isAnimaticSource(value.operationClass, value.result) || value.studyAuthorization !== undefined ? await afterUnsentHolds(db, address, value) : { value, priceHolds: [] };
+ value = advanced.value;
  const { logicalStepId, actionId } = mediaStep(address, value);
  if (Buffer.byteLength(logicalStepId, "utf8") > 500) throw new StateConflict("media logical step id exceeds the operation store limit");
  const audioPlan = await audioMediaPlanInput(db, address);
@@ -437,7 +449,7 @@ async function planStudioMediaJob(db: StateDatabase, address: StudioAddress, val
  const stableAuthorization = studyAuthorization === undefined ? {} : { studyAuthorization: { stageId: studyAuthorization.stageId, callId: studyAuthorization.callId, bindingDigest: studyAuthorization.bindingDigest, callsHeadDigest: studyAuthorization.callsHeadDigest } };
  const inputDigest = studioDigest({ ...bindingInput, ...stableAuthorization, ...(boardBinding === null ? {} : { artifactInputDigest: boardBinding.digest }), ...(audioPlan === null ? {} : { audioPlan }) });
  const result = { ...value.result, artifactId: studioMediaResultArtifactId(value.scope, value.result.artifactId), inputs: withAudioPlan(boardBinding?.inputs ?? value.result.inputs, audioPlan) };
- return { logicalStepId, boardBinding, normalized, result, inputDigest, actionId };
+ return { logicalStepId, boardBinding, normalized, result, inputDigest, actionId, priceHolds: advanced.priceHolds };
 }
 
 /**
@@ -567,7 +579,7 @@ export async function enqueueStudioMediaJob(db: StateDatabase, address: StudioAd
    if (payload.studyAuthorization !== undefined) await assertStudyAuthorization(tx, address, payload.studyAuthorization, false);
    if (value.studyAuthorization !== undefined) await assertStudyAuthorization(tx, address, value.studyAuthorization, true);
    if (payload.listeningAuthorization !== undefined) await assertStudioListeningCallsCurrent(tx, address, payload.listeningAuthorization);
-   const budget = await readStudioCallBudget(tx, address, spendBudgetId, { animatic: isAnimaticSource(payload.operationClass, payload.result) });
+   const budget = await readStudioCallBudget(tx, address, spendBudgetId);
    if (budget === null || budget.ceilingMicros === null || budget.ceilingMicros <= budget.committedMicros || !studioBudgetAllows(budget, address, payload.operationClass)) {
     throw new StudioAdmissionHeld("spend_refused", STUDIO_CONFIRMED_PRICE_REQUIRED);
    }
@@ -656,6 +668,12 @@ export async function enqueueStudioMediaJob(db: StateDatabase, address: StudioAd
    guard: async (tx) => {
     const current = await studioCommitFence(tx, address);
     if (current.artifacts !== fence.artifacts || current.reviewSequence !== fence.reviewSequence) throw new StateConflict("media inputs moved before enqueue");
+    for (const prior of planned.priceHolds) {
+     const action = await tx.get<Action>(hostedActionPath(address.accountId, prior.action.id));
+     if (action === null || studioDigest(action) !== studioDigest(prior.action) || !await studioPriceHoldIsUnsent(tx, address, action, prior.logicalStepId)) {
+      throw new StateConflict("previous media price hold may have been submitted");
+     }
+    }
     if (value.studyAuthorization !== undefined) await assertStudyAuthorization(tx, address, value.studyAuthorization, true);
     if (value.listeningAuthorization !== undefined) await assertStudioListeningCallsCurrent(tx, address, value.listeningAuthorization);
     const writeRequest = options.guard === undefined ? undefined : await options.guard(tx, actionId);
@@ -1457,19 +1475,21 @@ async function admitAssetAndDispatch(db: StateDatabase, address: StudioAddress, 
  };
  const remaining = fee?.approval ? Math.max(0, fee.approval.maximumMicros - history.usedMicros) : 0;
  if (fee === null || fee.approval === null || !sameAssetQuoteBinding(fee.quote, quote) || quote.maximumMicros > remaining) {
-  try { await db.transaction(async (tx) => {
-   const production = await tx.get<Production>(hostedProductionPath(address.accountId, address.productionId));
-   const action = await tx.get<Action>(hostedActionPath(address.accountId, lease.actionId));
-   if (production === null || production.revision !== revision) throw new StateConflict("media claim moved");
-   assertStudioLease(action, lease, address.productionId, (runtime.clock ?? Date.now)(), runtime.maxClockSkewMs);
-   const trusted = await authorityOf(db, address, runtime, prepared).quote(tx, { production, action, lease, preparedAuthority: prepared, logicalStepId: payload.logicalStepId, inputBindingDigest: prepared.requestDigest });
-   if (studioDigest(trusted) !== studioDigest(prepared.quote)) throw new StateConflict("asset quote changed");
-   const currentCap = await capIn(tx, address.accountId, payload.operationClass);
-   if (currentCap.kind !== "set" || currentCap.maxOperationMicroUsd !== quote.capMicros) throw new StateConflict("operation cap changed during quote");
-   const next = await prepareStudioAssetFeeQuoteInTransaction(tx, address.accountId, { requestId, quote, expectedRevision: fee?.revision ?? null, ...(membership === undefined ? {} : { membership }) });
-   next.commit();
-   if (action.result !== null) tx.set(hostedActionPath(address.accountId, lease.actionId), { ...action, result: null });
-  }); } catch (error) {
+  try {
+   await db.transaction(async (tx) => {
+    const production = await tx.get<Production>(hostedProductionPath(address.accountId, address.productionId));
+    const action = await tx.get<Action>(hostedActionPath(address.accountId, lease.actionId));
+    if (production === null || production.revision !== revision) throw new StateConflict("media claim moved");
+    assertStudioLease(action, lease, address.productionId, (runtime.clock ?? Date.now)(), runtime.maxClockSkewMs);
+    const trusted = await authorityOf(db, address, runtime, prepared).quote(tx, { production, action, lease, preparedAuthority: prepared, logicalStepId: payload.logicalStepId, inputBindingDigest: prepared.requestDigest });
+    if (studioDigest(trusted) !== studioDigest(prepared.quote)) throw new StateConflict("asset quote changed");
+    const currentCap = await capIn(tx, address.accountId, payload.operationClass);
+    if (currentCap.kind !== "set" || currentCap.maxOperationMicroUsd !== quote.capMicros) throw new StateConflict("operation cap changed during quote");
+    const next = await prepareStudioAssetFeeQuoteInTransaction(tx, address.accountId, { requestId, quote, expectedRevision: fee?.revision ?? null, ...(membership === undefined ? {} : { membership }) });
+    next.commit();
+    if (action.result !== null) tx.set(hostedActionPath(address.accountId, lease.actionId), { ...action, result: null });
+   });
+  } catch (error) {
    // The make's source licence was withdrawn while it was quoted: nothing was quoted for the owner to sign, so the make is held with the sentence.
    if (error instanceof StudioRightsHeld) return holdAsset(db, address, lease, revision, runtime, { outcome: "held", reason: error.reason, detail: error.detail });
    throw error;
@@ -1616,9 +1636,9 @@ export async function advanceStudioMediaJob(db: StateDatabase, address: StudioAd
   }
  };
  const heldLease = lease;
-const step = runtime.withClaimScope === undefined ? await work(heldLease) : await runtime.withClaimScope(heldLease, () => work(heldLease));
-if (step.kind === "finished") await proposeFinishedMake(db, address, actionId, payload, runtime);
-return step;
+ const step = runtime.withClaimScope === undefined ? await work(heldLease) : await runtime.withClaimScope(heldLease, () => work(heldLease));
+ if (step.kind === "finished") await proposeFinishedMake(db, address, actionId, payload, runtime);
+ return step;
 }
 
 /** Cancel only when the request is known not to have been sent. */
@@ -1669,7 +1689,7 @@ export async function readStudioMediaJob(db: StateDatabase, address: StudioAddre
  const feeStatus = fee === null ? null : fee.declined !== null ? "declined" : fee.approval === null ? "waiting_approval" : "approved";
  const state = outcome?.outcome === "held" ? "held"
   : (action!.status === "pending" || action!.status === "running") && feeStatus === "waiting_approval" ? "waiting_approval"
-  : action!.status === "pending" ? "queued" : action!.status === "running" ? "running" : action!.status === "failed" ? "failed" : "done";
+   : action!.status === "pending" ? "queued" : action!.status === "running" ? "running" : action!.status === "failed" ? "failed" : "done";
  return {
   actionId, state, outcome, operationId: operation?.id ?? null, quotedMicros: fee?.quote.maximumMicros ?? operation?.maximumMicros ?? null,
   ...(payload.assetGenerationRequestId === undefined ? {} : { fee: fee === null || feeStatus === null ? null : { revision: fee.revision, maximumMicros: fee.quote.maximumMicros, provider: fee.quote.provider, model: fee.quote.model, status: feeStatus } }),

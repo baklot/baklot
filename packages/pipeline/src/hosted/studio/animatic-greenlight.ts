@@ -107,15 +107,15 @@ export async function animaticGreenlightBudgetId(db: StateDatabase, address: Stu
       const allocation = wake.allocations[i]!;
       if (job === undefined ? allocation.budgetId !== own : !allocation.jobs.some((item) => item.logicalStepId === job.logicalStepId && item.inputDigest === job.inputDigest)) continue;
       const budget = await readStudioCallBudget(db, address, allocation.budgetId);
-      if (budget?.ceilingMicros != null && (budget.authorizedEpoch ?? null) === fence.epoch) return allocation.budgetId;
+      if (budget?.ceilingMicros != null && budget.allowance !== undefined && (budget.authorizedEpoch ?? null) === fence.epoch) return allocation.budgetId;
     }
   }
   // Never rediscover the canonical re-price as an unscoped fallback after its wake ceased to apply.
   if (!wake?.allocations.some((allocation) => allocation.budgetId === own)) {
     const budget = await readStudioCallBudget(db, address, own);
-    if (budget?.ceilingMicros != null && (budget.authorizedEpoch ?? null) === fence.epoch) return own;
+    if (budget?.ceilingMicros != null && budget.allowance !== undefined && (budget.authorizedEpoch ?? null) === fence.epoch) return own;
   }
   const decision = studioCallBudgetId("decision", challengeId);
   const budget = await readStudioCallBudget(db, address, decision);
-  return budget?.ceilingMicros != null && (budget.authorizedEpoch ?? null) === fence.epoch ? decision : undefined;
+  return budget?.ceilingMicros != null && budget.allowance !== undefined && (budget.authorizedEpoch ?? null) === fence.epoch ? decision : undefined;
 }

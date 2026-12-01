@@ -11,7 +11,7 @@ import { studioLipSyncInputDigest } from "../../src/hosted/studio/production-lip
 import { readStudioProductionRead, type StudioProductionRead } from "../../src/hosted/studio/production-read.ts";
 import { studioTakeRoundReady } from "../../src/hosted/studio/production-work.ts";
 import { hostedActionPath, type Action } from "../../src/hosted/production-state.ts";
-import { newStudioCallBudget, studioCallBudgetId, studioCallBudgetPath } from "../../src/hosted/studio/call-budget.ts";
+import { studioCallBudgetId, studioCallBudgetPath } from "../../src/hosted/studio/call-budget.ts";
 import { studioLipSyncCallItems } from "../../src/hosted/studio/production-audio-stage.ts";
 import { studioDecisionPriceActs } from "../../src/hosted/studio/production-audio-read.ts";
 import { STUDIO_STAGE_NOTE_HEAD_FORMAT } from "../../src/hosted/studio/kind.ts";
@@ -22,6 +22,7 @@ import { recordStudioRights } from "../../src/hosted/studio/rights-ledger.ts";
 import { ACCOUNT, ADDRESS, clock } from "./fixtures/produce-flow.ts";
 import { DEPS, acceptedWorld, sendBackStage, takesMade, type World } from "./fixtures/l-prod-world.ts";
 import { audioWorld, bytesOf, mediaPayloadOf, writeMedia } from "./fixtures/l-prod-audio-world.ts";
+import { fundedCallBudget } from "./funding.ts";
 
 const ref = (snapshot: StudioArtifactSnapshot) => ({ artifactId: snapshot.artifactId, revision: snapshot.revision, digest: snapshot.digest });
 
@@ -176,7 +177,7 @@ describe("P5: a lip sync is held unless a call's confirmed price and the speaker
   test("with no grant for the speaker's voice it is held even where a price is confirmed", async () => {
     const { world, step, held } = await due();
     await sendBackStage(world.db, "takes", ["SH02"], world.release);
-    const budget = newStudioCallBudget(ADDRESS, studioCallBudgetId("stage_call", "call_takes_back"), 50_000_000);
+    const budget = fundedCallBudget(ADDRESS, studioCallBudgetId("stage_call", "call_takes_back"), 50_000_000);
     await world.db.transaction(async (tx) => { tx.set(budget.path, budget.value); });
     expect(await step()).toBeNull();
     expect(held).toEqual([["shot/SH02", "rights_missing", expect.stringContaining("No grant for this voice")]]);
@@ -184,7 +185,7 @@ describe("P5: a lip sync is held unless a call's confirmed price and the speaker
 
   const confirmTakesSendBack = async (world: World, ceiling: number | null) => {
     await sendBackStage(world.db, "takes", ["SH02"], world.release);
-    const budget = newStudioCallBudget(ADDRESS, studioCallBudgetId("stage_call", "call_takes_back"), ceiling ?? 0);
+    const budget = fundedCallBudget(ADDRESS, studioCallBudgetId("stage_call", "call_takes_back"), ceiling ?? 0);
     await world.db.transaction(async (tx) => { tx.set(budget.path, ceiling === null ? { ...budget.value, ceilingMicros: null } : budget.value); });
   };
 
@@ -218,11 +219,11 @@ describe("P5: a lip sync is held unless a call's confirmed price and the speaker
     const approvals = studioDecisionPriceActs(view.review, "still", "SH02");
     expect(approvals.length).toBeGreaterThan(0);
     const wanted = approvals.at(-1)!.budgetId;
-    const decisionBudget = newStudioCallBudget(ADDRESS, wanted, 40_000_000);
+    const decisionBudget = fundedCallBudget(ADDRESS, wanted, 40_000_000);
     await world.db.transaction(async (tx) => { tx.set(decisionBudget.path, decisionBudget.value); });
     // A later Send back on Takes, with a finite price, that names another shot only.
     await sendBackStage(world.db, "takes", ["SH01"], world.release);
-    const other = newStudioCallBudget(ADDRESS, studioCallBudgetId("stage_call", "call_takes_back"), 50_000_000);
+    const other = fundedCallBudget(ADDRESS, studioCallBudgetId("stage_call", "call_takes_back"), 50_000_000);
     await world.db.transaction(async (tx) => { tx.set(other.path, other.value); });
     const actionId = await step();
     expect(held).toEqual([]);

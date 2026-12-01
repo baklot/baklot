@@ -80,14 +80,16 @@ function plannedListeningRoughLines(state: StudioBindingState) {
     if (lineIds.has(placeholderId)) throw new StudioListeningRoughRefused("invalid_sources", `The placeholder ${placeholderId} conflicts with a script line.`);
     const names = studioAudioSpeakersOf(plan, recording).map((speaker) => speaker.name).join(", ");
     const minutes = Math.max(1, Math.round(recording.targetSamples / plan.sampleRate / 60));
-    return { recording, lines: [
-      ...studioAudioLinesOf(plan, recording.id).map((line) => {
-        const direction = voice.value.lines.find((entry) => entry.lineId === line.id);
-        if (!direction) throw new StudioListeningRoughRefused("invalid_sources", `Voice direction for ${line.id} is missing.`);
-        return { id: line.id, text: line.text, pauseSamples: directionPauseSamples(direction.pauses, plan.sampleRate), placeholder: false };
-      }),
-      { id: placeholderId, text: `Here ${names} speak, for about ${minutes} minutes.`, pauseSamples: Math.round(plan.sampleRate * 0.5), placeholder: true },
-    ] };
+    return {
+      recording, lines: [
+        ...studioAudioLinesOf(plan, recording.id).map((line) => {
+          const direction = voice.value.lines.find((entry) => entry.lineId === line.id);
+          if (!direction) throw new StudioListeningRoughRefused("invalid_sources", `Voice direction for ${line.id} is missing.`);
+          return { id: line.id, text: line.text, pauseSamples: directionPauseSamples(direction.pauses, plan.sampleRate), placeholder: false };
+        }),
+        { id: placeholderId, text: `Here ${names} speak, for about ${minutes} minutes.`, pauseSamples: Math.round(plan.sampleRate * 0.5), placeholder: true },
+      ]
+    };
   });
 }
 function plannedListeningRoughRelations(state: StudioBindingState, plan: ProductionPlanAudioV1): ListeningRoughRequest["relations"][number][] {
@@ -211,18 +213,20 @@ export async function makeStudioListeningRough(
     const context = { decisionId: options.startedBy.id, accepted: acceptedStages, latest, epoch, source };
     const recovery = await price?.listeningRecoveryBudget(rt.db, address, context);
     const spendBudgetId = recovery ?? options.spendBudgetId;
-    if (spendBudgetId === undefined || (await readStudioCallBudget(rt.db, address, spendBudgetId))?.ceilingMicros == null) {
+    const budget = spendBudgetId === undefined ? null : await readStudioCallBudget(rt.db, address, spendBudgetId);
+    if (budget?.ceilingMicros == null || budget.allowance === undefined) {
       return { kind: "held", detail: "The confirmed price for the listening rough is unavailable. Nothing was queued or reserved." };
     }
     const guard = async (tx: StateTransaction) => {
       await assertAccepted(tx);
       if (!(await studioAudioReviewConsent(tx, address, new Date((rt.clock ?? Date.now)()).toISOString(), consentSnapshot, { refs: authoringRefs, digests: [] })).covered) throw new StateConflict("Recording consent is unavailable.");
       if (studioDigest(await readStudioListeningAcceptance(tx, address)) !== studioDigest(latest)) throw new StateConflict("The listening rough acceptance changed before enqueue.");
-      if ((await readStudioCallBudget(tx, address, spendBudgetId))?.ceilingMicros == null || (recovery !== undefined && await price!.listeningRecoveryBudget(tx, address, context) !== recovery)) {
+      const currentBudget = await readStudioCallBudget(tx, address, spendBudgetId!);
+      if (currentBudget?.ceilingMicros == null || currentBudget.allowance === undefined || (recovery !== undefined && await price!.listeningRecoveryBudget(tx, address, context) !== recovery)) {
         throw new StateConflict("The confirmed price for the listening rough is unavailable.");
       }
     };
-    const queued = await enqueueStudioMediaJob(rt.db, address, job, { ...(rt.clock ? { clock: rt.clock } : {}), ...(rt.release === undefined ? {} : { release: rt.release }), spendBudgetId, expectedWorkEpoch: epoch, guard });
+    const queued = await enqueueStudioMediaJob(rt.db, address, job, { ...(rt.clock ? { clock: rt.clock } : {}), ...(rt.release === undefined ? {} : { release: rt.release }), spendBudgetId: spendBudgetId!, expectedWorkEpoch: epoch, guard });
     return { kind: "queued", actionId: queued.actionId };
   };
   for (const recording of planned) for (const line of recording.lines) {

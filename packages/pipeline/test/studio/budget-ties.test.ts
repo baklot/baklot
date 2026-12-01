@@ -12,6 +12,7 @@ import { recordStudioRights } from "../../src/hosted/studio/rights-ledger.ts";
 import { studioStageCallPath } from "../../src/hosted/studio/stage-calls.ts";
 import { ACCOUNT, ADDRESS, clock } from "./fixtures/produce-flow.ts";
 import { DEPS, acceptedWorld, sendBackStage, takesMade } from "./fixtures/l-prod-world.ts";
+import { fundedCallBudget } from "./funding.ts";
 import { acceptAnyStage, audioWorld, bytesOf, writeMedia } from "./fixtures/l-prod-audio-world.ts";
 
 const instant = clock() + 1_000;
@@ -28,7 +29,7 @@ async function lipSyncFixture(options: { stage?: "takes" | "shot-review"; source
   const approval = view.review.versions.flatMap((version) => version.decisions).find((decision) =>
     decision.stage === "still" && decision.decision === "approve" && decision.subject.kind === "shot" && decision.subject.shotId === "SH02");
   if (approval === undefined) throw new Error("fixture has no Sources approval for SH02");
-  const sourceBudget = newStudioCallBudget(ADDRESS, studioCallBudgetId("decision", approval.challengeId), 50_000_000);
+  const sourceBudget = fundedCallBudget(ADDRESS, studioCallBudgetId("decision", approval.challengeId), 50_000_000);
   const callId = options.stage === undefined ? null : await sendBackStage(world.db, options.stage, ["SH02"], world.release);
   const callPath = options.stage === undefined || callId === null ? null : studioStageCallPath(ADDRESS, options.stage, callId);
   const call = callPath === null ? null : await world.db.get<Record<string, unknown>>(callPath);

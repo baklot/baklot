@@ -2,7 +2,7 @@ import { productionBudgetPath, stationBudgetPath } from "../../budget-state.ts";
 import { studioPriceHoldIsUnsent as unsent } from "./price-unsent.ts";
 import { hostedActionPath, hostedProductionPath, StateConflict, type Action } from "../../production-state.ts";
 import { prepareStudioActJournal } from "../act-journal-store.ts";
-import { newStudioCallBudget, readStudioCallBudget, studioCallBudgetId, type StudioCallBudget } from "../call-budget.ts";
+import { newStudioCallBudget, readStudioCallBudget, readStudioFiniteCallBudgetId, studioCallBudgetId, type StudioCallBudget } from "../call-budget.ts";
 import type { StudioCeilingItem, StudioPricedItem } from "../ceiling-types.ts";
 import { studioDigest, type StudioPerson, type StudioRuntime } from "../contract.ts";
 import { outstandingStudioActions, sameStudioCommitFence, studioCommitFence, studioSerializingAmong, type StudioAddress, type StudioCommitFence, type StudioReader } from "../controller-core.ts";
@@ -41,7 +41,7 @@ export async function studioLipSyncRecoveryBudget(reader: StudioReader, address:
   const prices = await readPrices(reader, address);
   if (prices?.epoch !== input.epoch) return null;
   const entry = prices.entries.find((item) => item.shotId === input.shotId && item.binding === input.binding && item.attempt === input.attempt);
-  return entry && (await readStudioCallBudget(reader, address, entry.budgetId))?.ceilingMicros != null ? entry.budgetId : null;
+  return entry ? readStudioFiniteCallBudgetId(reader, address, entry.budgetId) : null;
 }
 
 /** The journal sweep resumes only the joins named in this owner's price. */
@@ -98,10 +98,10 @@ export async function studioLipSyncAwaitingPrice(rt: StudioRuntime, address: Stu
       const budget = await readStudioCallBudget(rt.db, address, id);
       budgets[id] = budget;
       const allowance = budget?.allowance?.find((entry) => entry.operationClass === "lip-sync");
-      left.set(id, { room: budget?.ceilingMicros == null ? -1 : budget.ceilingMicros - budget.committedMicros, count: budget?.allowance === undefined ? null : allowance === undefined ? 0 : allowance.operations - allowance.used });
+      left.set(id, { room: budget?.ceilingMicros == null || budget.allowance === undefined ? -1 : budget.ceilingMicros - budget.committedMicros, count: allowance === undefined ? 0 : allowance.operations - allowance.used });
     }
     const available = id === null ? undefined : left.get(id);
-    if (action === null && available && available.room > 0 && (available.count === null || available.count > 0)) { if (available.count !== null) available.count--; continue; }
+    if (action === null && available && available.room > 0 && available.count !== null && available.count > 0) { available.count--; continue; }
     pending.push({ shotId, binding, attempt, action, ...step });
   }
   return pending.length === 0 ? null : { epoch: workFence.epoch, fence, heads, notes, recovery, budgets, pending };

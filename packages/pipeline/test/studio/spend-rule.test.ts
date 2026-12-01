@@ -6,7 +6,7 @@ import { readOperationLedger } from "../../src/hosted/operation-ledger.ts";
 import { emptyActionOperationIndex, hostedActionOperationIndexPath, hostedOperationId, hostedOperationPath, OperationRepository } from "../../src/hosted/operation-state.ts";
 import { hostedActionPath, ProductionRepository, type Action, type Lease } from "../../src/hosted/production-state.ts";
 import { admitStudioRequest, StudioAdmissionHeld, type StudioAdmitInput } from "../../src/hosted/studio/admission.ts";
-import { newStudioCallBudget, prepareStudioCallBudgetCharge, readStudioCallBudget, STUDIO_CALL_BUDGET_FORMAT, StudioCallBudgetExceeded, StudioConfirmedPriceRequired, studioCallBudgetId, studioCallBudgetPath, studioSpendNeedsConfirmedPrice } from "../../src/hosted/studio/call-budget.ts";
+import { prepareStudioCallBudgetCharge, readStudioCallBudget, STUDIO_CALL_BUDGET_FORMAT, StudioCallBudgetExceeded, StudioConfirmedPriceRequired, studioCallBudgetId, studioCallBudgetPath, studioSpendNeedsConfirmedPrice } from "../../src/hosted/studio/call-budget.ts";
 import { STUDIO_ADMISSION, STUDIO_STATE_FORMAT } from "../../src/hosted/studio/kind.ts";
 import { studioLibraryAddress } from "../../src/hosted/studio/library.ts";
 import { loadStudioStageRegistry } from "../../src/hosted/studio/stage-registry.ts";
@@ -20,6 +20,7 @@ import { ownerActChallengePath, ownerActConsumedPath, ownerActId, ownerActPath }
 import { ensureStudioLibrary } from "../../src/hosted/studio/library.ts";
 import { STUDIO_MEDIA_ACTION_FORMAT, STUDIO_MEDIA_ACTION_KIND } from "../../src/hosted/studio/kind.ts";
 import { recordSourceGrant } from "./fixtures/source-grant.ts";
+import { fundedCallBudget } from "./funding.ts";
 
 const NOW = 1_000;
 const ACCOUNT = "spend-rule";
@@ -41,7 +42,7 @@ async function world(operationClass: OperationClass, price: Price) {
   tx.create(hostedActionOperationIndexPath(ACCOUNT, actionId), emptyActionOperationIndex(address.productionId, actionId));
   if (price === "legacy-null") tx.create(studioCallBudgetPath(address, budgetId), { format: STUDIO_CALL_BUDGET_FORMAT, budgetId, ceilingMicros: null, committedMicros: 0 });
   if (price === "exhausted" || price === "partial" || price === "funded") {
-   const value = newStudioCallBudget(address, budgetId, price === "funded" ? 100 : 60);
+   const value = fundedCallBudget(address, budgetId, price === "funded" ? 100 : 60);
    tx.create(value.path, { ...value.value, committedMicros: price === "exhausted" ? 60 : price === "partial" ? 1 : 0 });
   }
  });

@@ -5,7 +5,7 @@ import { hostedActionPath, hostedProductionPath, StateConflict, type Action } fr
 import { StudioProductionWaiting } from "../held-gates.ts";
 import { prepareStudioActJournal } from "../act-journal-store.ts";
 import { animaticGreenlightDecisionId } from "../animatic-greenlight.ts";
-import { newStudioCallBudget, readStudioCallBudget, studioCallBudgetId, type StudioCallBudget } from "../call-budget.ts";
+import { newStudioCallBudget, readStudioCallBudget, readStudioFiniteCallBudgetId, studioCallBudgetId, type StudioCallBudget } from "../call-budget.ts";
 import type { StudioCeilingItem, StudioPricedItem } from "../ceiling-types.ts";
 import { studioDigest, type StudioListeningRoughAuthorization, type StudioPerson, type StudioRuntime } from "../contract.ts";
 import { loadStudioBindingState } from "../controller.ts";
@@ -69,7 +69,7 @@ export async function listeningRecoveryBudget(reader: StudioReader, address: Stu
   const recovery = await readRecovery(reader, address);
   if (recovery?.context !== contextOf(input.decisionId, input.accepted, input.latest, input.epoch)) return undefined;
   const entry = recovery.entries.find((item) => item.artifactId === input.source.artifactId && item.inputDigest === input.source.inputDigest);
-  if (!entry || (await readStudioCallBudget(reader, address, entry.budgetId))?.ceilingMicros == null) return undefined;
+  if (!entry || await readStudioFiniteCallBudgetId(reader, address, entry.budgetId) === null) return undefined;
   return entry.budgetId;
 }
 
@@ -123,8 +123,10 @@ export async function studioListeningAwaitingPrice(rt: StudioRuntime, address: S
   const budgets = Object.fromEntries(await Promise.all(ids.map(async (id) => [id, await readStudioCallBudget(rt.db, address, id)] as const)));
   const remaining = new Map(ids.map((id) => {
     const budget = budgets[id];
-    return [id, { room: budget?.ceilingMicros == null ? -1 : budget.ceilingMicros - budget.committedMicros,
-      classes: budget?.allowance === undefined ? null : new Map(budget.allowance.map((entry) => [entry.operationClass, entry.operations - entry.used])) }] as const;
+    return [id, {
+      room: budget?.ceilingMicros == null || budget.allowance === undefined ? -1 : budget.ceilingMicros - budget.committedMicros,
+      classes: new Map((budget?.allowance ?? []).map((entry) => [entry.operationClass, entry.operations - entry.used]))
+    }] as const;
   }));
   const items: StudioCeilingItem[] = pending.map(({ source }) => ({ stageId: "screening", operationClass: source.operationClass, subject: source.artifactId, quantity: 1, attempts: 1 }));
   const prices = await studioPricedItems(rt, address, items);
@@ -134,8 +136,8 @@ export async function studioListeningAwaitingPrice(rt: StudioRuntime, address: S
     const left = remaining.get(override?.budgetId ?? original ?? "");
     if (!left || left.room < 0 || (left.room === 0 && prices[index]?.maximumMicros !== 0)) return true;
     const count = left.classes?.get(source.operationClass);
-    if (left.classes !== null && (count === undefined || count < 1)) return true;
-    if (left.classes !== null) left.classes.set(source.operationClass, count! - 1);
+    if (count === undefined || count < 1) return true;
+    left.classes.set(source.operationClass, count - 1);
     return false;
   });
   if (uncovered.length === 0) return null;

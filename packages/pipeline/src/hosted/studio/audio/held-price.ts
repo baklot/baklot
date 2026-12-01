@@ -5,7 +5,7 @@ import { studioAgentInputAccepted, studioAgentRequiredInputs, studioAgentStageSc
 import { readStageAgentState } from "../agent-records.ts";
 import { prepareStudioActJournal } from "../act-journal-store.ts";
 import { readStudioArtifact } from "../artifact-store.ts";
-import { newStudioCallBudget, readStudioCallBudget, studioCallBudgetId, type StudioCallBudget } from "../call-budget.ts";
+import { newStudioCallBudget, readStudioCallBudget, readStudioFiniteCallBudgetId, studioCallBudgetId, type StudioCallBudget } from "../call-budget.ts";
 import type { StudioCeilingItem, StudioPricedItem } from "../ceiling-types.ts";
 import { readStudioCommission } from "../commission-store.ts";
 import { INTENT_UNIT, studioDigest, type StudioPerson, type StudioRuntime } from "../contract.ts";
@@ -52,7 +52,7 @@ export async function studioAudioRecoveryBudget(reader: StudioReader, address: S
   const prices = await readPrices(reader, address, input.unit.stage);
   if (prices?.epoch !== input.epoch) return null;
   const entry = prices.entries.find((item) => item.key === input.unit.key && item.binding === input.binding && item.ask === askOf(input.owed, input.unit, input.steering) && item.attempt === input.attempt);
-  return entry && (await readStudioCallBudget(reader, address, entry.budgetId))?.ceilingMicros != null ? entry.budgetId : null;
+  return entry ? readStudioFiniteCallBudgetId(reader, address, entry.budgetId) : null;
 }
 
 export async function hasStudioAudioRecovery(reader: StudioReader, address: StudioAddress, unit: StudioAudioUnit, epoch: string | null): Promise<boolean> {
@@ -159,7 +159,7 @@ export async function studioAudioAwaitingPrice(rt: StudioRuntime, address: Studi
   // This price module is imported by the audio driver; load its draft builder after initialization.
   const { draftOf } = await import("../production-audio-work.ts");
   const budgets: Record<string, StudioCallBudget | null> = {};
-  const left = new Map<string, { room: number; classes: Map<string, number> | null }>();
+  const left = new Map<string, { room: number; classes: Map<string, number> }>();
   const pending: PendingAudio[] = [];
   for (const unit of listed.units) {
     const fromNotes = owed?.units.get(unit.key);
@@ -188,13 +188,15 @@ export async function studioAudioAwaitingPrice(rt: StudioRuntime, address: Studi
     if (id !== null && !Object.hasOwn(budgets, id)) {
       const budget = await readStudioCallBudget(rt.db, address, id);
       budgets[id] = budget;
-      left.set(id, { room: budget?.ceilingMicros == null ? -1 : budget.ceilingMicros - budget.committedMicros,
-        classes: budget?.allowance === undefined ? null : new Map(budget.allowance.map((entry) => [entry.operationClass, entry.operations - entry.used])) });
+      left.set(id, {
+        room: budget?.ceilingMicros == null || budget.allowance === undefined ? -1 : budget.ceilingMicros - budget.committedMicros,
+        classes: new Map((budget?.allowance ?? []).map((entry) => [entry.operationClass, entry.operations - entry.used]))
+      });
     }
     const available = id === null ? undefined : left.get(id);
-    const count = available?.classes?.get(unit.operationClass);
-    const covered = action === null && available !== undefined && available.room > 0 && (available.classes === null || (count !== undefined && count > 0));
-    if (covered) { if (available.classes !== null) available.classes.set(unit.operationClass, count! - 1); continue; }
+    const count = available?.classes.get(unit.operationClass);
+    const covered = action === null && available !== undefined && available.room > 0 && count !== undefined && count > 0;
+    if (covered) { available.classes.set(unit.operationClass, count - 1); continue; }
     pending.push({ unit, binding: binding.digest, ask, attempt: front.attempt, action, ...step });
   }
   return pending.length === 0 ? null : { stage, epoch: workFence.epoch, fence, heads, notes, candidate, recovery, budgets, pending };

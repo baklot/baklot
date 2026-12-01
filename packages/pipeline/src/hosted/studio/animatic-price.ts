@@ -45,35 +45,41 @@ export async function studioAnimaticAwaitingPrice(rt: StudioRuntime, address: St
   if (challengeId === null) return null;
   const budgetId = studioAnimaticBudgetId(challengeId);
   // The planner and media identity reach the media engine, which the front-door import closure must not load.
-  const [{ planStudioAnimaticSources }, { studioMediaJobIdentity }] = await Promise.all([import("./intent-generation.ts"), import("./media-jobs.ts")]);
+  const [{ planStudioAnimaticSources }, { studioMediaJobIdentity }, { studioPriceHoldIsUnsent }] = await Promise.all([import("./intent-generation.ts"), import("./media-jobs.ts"), import("./audio/price-unsent.ts")]);
   const plan = await planStudioAnimaticSources(rt, address, { pricing: true });
   if (plan.kind !== "jobs") return null;
   const [storedWake, fence] = await Promise.all([readStudioAnimaticPriceWake(rt.db, address), readStudioWorkFence(rt.db, address)]);
   const wake = storedWake?.challengeId === challengeId && storedWake.epoch === fence.epoch ? storedWake : null;
   const ids = [...new Set([...(wake?.allocations.map((entry) => entry.budgetId).reverse() ?? []), budgetId, studioCallBudgetId("decision", challengeId)])];
-  const budgets = await Promise.all(ids.map(async (id) => ({ id, value: await readStudioCallBudget(rt.db, address, id, { animatic: true }) })));
+  const budgets = await Promise.all(ids.map(async (id) => ({ id, value: await readStudioCallBudget(rt.db, address, id) })));
   const jobs = await Promise.all(plan.jobs.map(async (job) => {
     if (job.input.stationId === null) throw new Error("a source job names no station");
     const identity = await studioMediaJobIdentity(rt.db, address, job.input);
     return { actionId: identity.actionId, logicalStepId: job.logicalStepId, inputDigest: job.inputDigest, subject: job.input.result.artifactId, stationId: job.input.stationId, operationClass: job.input.operationClass };
   }));
   const actions = await Promise.all(jobs.map(async (job) => ({ id: job.actionId, value: await rt.db.get<Action>(hostedActionPath(address.accountId, job.actionId)) })));
+  const unsafeHolds = await Promise.all(actions.map(async ({ value }, index) => {
+    const result = value?.result;
+    if (value?.status !== "succeeded" || result === null || typeof result !== "object" || Array.isArray(result) || result.outcome !== "held" || result.reason !== "spend_refused") return false;
+    return (value.authorizedEpoch ?? null) !== fence.epoch || !await studioPriceHoldIsUnsent(rt.db, address, value, jobs[index]!.logicalStepId);
+  }));
   const remaining = new Map<string, number>();
   const uncovered = jobs.filter((job, position) => {
     const action = actions[position]!.value;
     const outcome = action?.result;
     const priceHeld = action?.status === "succeeded" && outcome !== null && typeof outcome === "object" && !Array.isArray(outcome)
       && outcome.outcome === "held" && outcome.reason === "spend_refused";
+    if (unsafeHolds[position]) return true;
     const covered = budgets.some(({ id, value }) => {
-      if (value?.ceilingMicros == null || (value.authorizedEpoch ?? null) !== fence.epoch) return false;
+      if (value?.ceilingMicros == null || value.allowance === undefined || (value.authorizedEpoch ?? null) !== fence.epoch) return false;
       if (wake === null && storedWake?.challengeId === challengeId && storedWake.allocations.some((entry) => entry.budgetId === id)) return false;
       const allocation = wake?.allocations.find((entry) => entry.budgetId === id);
-      if (allocation !== undefined && !allocation.jobs.some((item) => item.logicalStepId === job.logicalStepId && item.inputDigest === job.inputDigest)) return false;
+      if (allocation !== undefined && !allocation.jobs.some((item) => item.actionId === job.actionId && item.logicalStepId === job.logicalStepId && item.inputDigest === job.inputDigest)) return false;
       if (priceHeld && (action?.spendBudgetId === id || allocation === undefined)) return false;
       const allowance = value.allowance?.find((entry) => entry.operationClass === job.operationClass);
-      if (value.allowance !== undefined && allowance === undefined) return false;
+      if (allowance === undefined) return false;
       const key = `${id}\n${job.operationClass}`;
-      const available = remaining.get(key) ?? (allowance === undefined ? Number.MAX_SAFE_INTEGER : allowance.operations - allowance.used);
+      const available = remaining.get(key) ?? allowance.operations - allowance.used;
       if (available <= 0) return false;
       remaining.set(key, available - 1);
       return true;
@@ -152,9 +158,9 @@ export async function confirmStudioAnimaticPrice(rt: StudioRuntime, address: Stu
     if (await animaticSpendFence(tx, address, waiting.jobs) !== spendFence) throw new StudioStageCallRefused("price_changed", "the price changed since this page showed it");
     const [actualFence, actualWake, budgets, actions, newBudget] = await Promise.all([
       studioCommitFence(tx, address), readStudioAnimaticPriceWake(tx, address),
-      Promise.all(waiting.budgets.map(async ({ id }) => ({ id, value: await readStudioCallBudget(tx, address, id, { animatic: true }) }))),
+      Promise.all(waiting.budgets.map(async ({ id }) => ({ id, value: await readStudioCallBudget(tx, address, id) }))),
       Promise.all(waiting.actions.map(async ({ id }) => ({ id, value: await tx.get<Action>(hostedActionPath(address.accountId, id)) }))),
-      readStudioCallBudget(tx, address, budgetId, { animatic: true }),
+      readStudioCallBudget(tx, address, budgetId),
     ]);
     if (!sameStudioCommitFence(actualFence, commitFence) || studioDigest(actualWake) !== studioDigest(waiting.wake)
       || studioDigest(budgets) !== studioDigest(waiting.budgets) || studioDigest(actions) !== studioDigest(waiting.actions)

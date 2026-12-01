@@ -1,7 +1,7 @@
 import type { StudioAgentWorkRecord } from "../../../../../core/src/studio/agent-work.ts";
 import type { StudioAct } from "../act.ts";
 import { animaticSpendStillAuthorized } from "../animatic-greenlight.ts";
-import { readStudioCallBudget, studioCallBudgetId, studioDecisionBudgetId } from "../call-budget.ts";
+import { readStudioCallBudget, readStudioFiniteCallBudgetId, studioCallBudgetId, studioDecisionBudgetId } from "../call-budget.ts";
 import { INTENT_UNIT, studioDigest, studioReviewHeadPath, type StudioListeningRoughAuthorization, type StudioRuntime } from "../contract.ts";
 import { loadStudioBindingState } from "../controller.ts";
 import { fenceStudioWorkDatabase, type StudioAddress } from "../controller-core.ts";
@@ -57,14 +57,14 @@ export async function listeningBudget(
     if (decisionBudget !== latest.budgetId) return undefined;
     const prepared = await readStudioPreparedPrice(rt.db, address, decisionBudget.slice("decision:".length));
     const budget = await readStudioCallBudget(rt.db, address, latest.budgetId);
-    if (budget === null || prepared === null || typeof prepared.ceilingMicros !== "number" || prepared.ceilingMicros !== budget.ceilingMicros) return undefined;
+    if (budget === null || budget.allowance === undefined || prepared === null || typeof prepared.ceilingMicros !== "number" || prepared.ceilingMicros !== budget.ceilingMicros) return undefined;
   } else {
     const stage = accepted.find((item) => item.id === latest.stageId && item.callId === latest.id);
     if (!stage || latest.budgetId !== studioCallBudgetId("stage_call", stage.callId)) return undefined;
     const head = await readStageCallsHead(rt.db, address, stage.id);
     if (studioDigest(head) !== stage.headDigest) return undefined;
     const call = (await readStageCalls(rt.db, address, stage.id, head)).find((item) => item.id === stage.callId);
-    if (!call || call.call !== "accept" || (await readStudioCallBudget(rt.db, address, latest.budgetId))?.ceilingMicros == null) return undefined;
+    if (!call || call.call !== "accept" || await readStudioFiniteCallBudgetId(rt.db, address, latest.budgetId) === null) return undefined;
   }
   return latest.budgetId;
 }
