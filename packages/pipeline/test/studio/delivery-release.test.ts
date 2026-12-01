@@ -63,7 +63,9 @@ import { openStudioPackageReview } from "../../src/hosted/studio/controller.ts";
 import { openStudioRound } from "../../src/hosted/studio/rounds.ts";
 import { RELEASE_ROUND } from "../../src/hosted/studio/delivery/release.ts";
 import { studioCheckCallHeadPath, studioCheckCallPath, studioCheckRunPath } from "../../src/hosted/studio/control-sets.ts";
-import { notifyStudioReviewOpened } from "../../../../apps/studio/server/media-runtime.ts";
+import { studioReviewNoticeSender } from "../../../../apps/studio/server/media-runtime.ts";
+import { withReviewNoticeSender } from "../../src/hosted/studio/review-notices.ts";
+import { studioReviewNoticePendingPath } from "../../src/hosted/studio/review-notice-record.ts";
 import { opening } from "./fixtures/produce-flow.ts";
 
 test("release module can be imported before the stage registry", () => {
@@ -336,21 +338,20 @@ describe("release authority against a ready production", () => {
     })).then((result) => { writes.push(...pending); return result; });
    },
   };
-  let notifications = 0;
-  const observed: StudioRuntime = { ...rt, db: watched, media: { ...rt.media, async notify(event) {
-   notifications++;
-   await notifyStudioReviewOpened({ ...local.deps, db }, event);
-  } } };
+  // The review-open mail is owed through a notice record the opener writes in its own transaction and sends through the media port's sender.
+  const send = studioReviewNoticeSender({ ...local.deps, db });
+  if (send === null) throw new Error("the local stack has no mail credentials");
+  const observed: StudioRuntime = { ...rt, db: watched, media: withReviewNoticeSender({ ...rt.media }, send) };
   const mailBefore = local.resend.requests().length;
   const prepared = await prepare(observed);
   expect(prepared.challengeId).toBeString();
-  expect(notifications).toBe(0);
+  expect(writes.filter(({ path }) => path.includes("/studioWork/reviewNotice"))).toEqual([]);
+  expect(await db.get(studioReviewNoticePendingPath(ADDRESS))).toBeNull();
   expect(local.resend.requests()).toHaveLength(mailBefore);
   expect(writes.some(({ path }) => path.includes("/reviewVersions/"))).toBe(true);
   expect(writes.filter(({ path }) => /\/[^/]*(?:budget|reservation|operation|accounting)[^/]*(?:\/|$)/i.test(path))).toEqual([]);
   expect(writes.filter(({ path, value }) => path.includes("/actions/") && value !== null && typeof value === "object" && "paid" in value && value.paid === true)).toEqual([]);
   await openStudioRound(observed, ADDRESS, RELEASE_ROUND);
-  expect(notifications).toBe(1);
   expect(local.resend.requests()).toHaveLength(mailBefore + 1);
   expect(local.resend.messages().at(-1)?.to).toBe(email);
  }, 240_000);
