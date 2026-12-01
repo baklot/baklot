@@ -239,12 +239,13 @@ export async function run(stack: LaneStack): Promise<readonly string[]> {
       await strangerContext.close();
     }
 
-    // A screener is invited through the real flow but cannot make the owner's release decision.
+    // A screener is invited through the real flow but cannot make the owner's release decision: the service refuses a member's
+    // prepare on Release as not_eligible (member refusals, S0), before the view, the price or the handler.
     const screener = await inviteAndSignIn({ ...stack, local, productionId: ADDRESS.productionId }, "screener");
     try {
       const ownerBefore = productionDocuments(world.db, ADDRESS.productionId);
       const denied = await post(screener.session.page, `${root}/stages/release/calls/prepare`, { viewDigest: ownerView.viewDigest, call: "accept", tz: "UTC" });
-      requireThat(denied.status === 404 && JSON.stringify(denied.body).includes("not_found"), `screener release prepare was not hidden: ${JSON.stringify(denied)}`);
+      requireThat(denied.status === 403 && JSON.stringify(denied.body).includes("not_eligible"), `screener release prepare was not refused as not_eligible: ${JSON.stringify(denied)}`);
       requireThat(productionDocuments(world.db, ADDRESS.productionId) === ownerBefore, "screener release prepare changed production documents");
       lines.push(`screener release prepare refused: HTTP ${denied.status} ${JSON.stringify(denied.body)}; production documents unchanged`);
     } finally {
