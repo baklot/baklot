@@ -13,6 +13,11 @@ import { STUDIO_DEPENDENCY_GRAPH, type StudioEvidenceNode } from "../../src/host
 import type { Json } from "../../src/hosted/production-state.ts";
 import { STUDIO_GATE_ACTION_KIND, STUDIO_GENERATE_ACTION_KIND } from "../../src/hosted/studio/kind.ts";
 import type { StudioMeasurePort, StudioMeasureRequest } from "../../src/hosted/studio/instruments/media/port.ts";
+import { StudioProductionWaiting } from "../../src/hosted/studio/held-gates.ts";
+import { afterStudioAct } from "../../src/hosted/studio/after-act.ts";
+import { createStudioProductionPort } from "../../src/hosted/studio/production-work.ts";
+import { fixedAgentReadiness } from "./fixtures/readiness-port.ts";
+import type { StudioRuntime } from "../../src/hosted/studio/contract.ts";
 import { advanceStudio, owedStudioFreeChecks, refreshStudioChecks, STUDIO_REFRESH_MAX_PASSES, type StudioAdvanceRuntime } from "../../src/hosted/studio/loop.ts";
 import { ADDRESS, claimAction, clock, FLOW_TAKE_FRAMES, generate, judgeStillGate, lockIntent, OPTIONS, OWNER, ownMedia, requireGenerated, reviewStills, runtimeOf, type Spend } from "./fixtures/produce-flow.ts";
 import { resumedHold } from "./fixtures/hold.ts";
@@ -755,6 +760,32 @@ test("[R4-65] a handler of the old release that wakes after the drain and claims
  await refreshStudioChecks(db, ADDRESS, runtimeB);
  expect(await owedStudioFreeChecks(db, ADDRESS, runtimeB)).toEqual([]);
  expect(spy.calls.filter((call) => call.includes("decodes"))).toHaveLength(1);
+ const evidence = await stillEvidenceOf(db, releaseB);
+ expect(evidence).toHaveLength(1);
+ expect(evidence[0]).toMatchObject({ result: "pass", instrumentAvailable: true, binding: await liveStillBinding(db, releaseB) });
+}, 300_000);
+
+test("[R4-65] the reviewer's case, through the installed production port: the old release's replay releases the pending check, goes on into the production driver, and still cannot settle it; the new release measures and passes", async () => {
+ const spy = recordingMeasure();
+ const { db, runtime, release: releaseA } = await stale(spy.port);
+ const releaseB = movedPins(releaseA, "shot", ["still"], "release-b");
+ await deployed(db, studioDigest(releaseB), true);
+ const enqueued = await enqueueStudioGateAction(db, ADDRESS, stillCheck, { ...OPTIONS, release: releaseB });
+ // The old service: a studio runtime of release A with the rollout id of its build, and the production port the hosted app installs (app.ts).
+ const identity = { database: "projects/p/databases/studio", sourceRevision: "0123456789abcdef0123456789abcdef01234567", rolloutId: "c0123456789ab-800-1" } as NonNullable<StudioRuntime["identity"]>;
+ const old: StudioRuntime = { db, clock, leaseMs: 60_000, maxClockSkewMs: 1_000, isProven: runtime.isProven, interpreter: null, agentReadiness: fixedAgentReadiness(), release: releaseA, measure: spy.port, identity, production: createStudioProductionPort() };
+ // A late journal replay of an act: the intent step releases the claim, then the production driver finds the same pending check and runs it through its default gate runner.
+ const delivered = await afterStudioAct(old, ADDRESS, { kind: "work_finished", workId: "w-late" }, null).then(() => null, (error: unknown) => error);
+ // It reached the production driver (which keeps its act and waits) and the driver's own gate runner did not settle the check.
+ expect(delivered).toBeInstanceOf(StudioProductionWaiting);
+ const left = await actionOf(db, enqueued.action.id);
+ expect(left).toMatchObject({ status: "pending", owner: null, claimId: null });
+ expect(left?.epoch).toBeGreaterThan(enqueued.action.epoch);
+ expect(await stillEvidenceOf(db, releaseB)).toEqual([]);
+ expect(spy.calls).toEqual([]);
+ const runtimeB: StudioAdvanceRuntime = { ...runtime, release: releaseB };
+ await refreshStudioChecks(db, ADDRESS, runtimeB);
+ expect(await owedStudioFreeChecks(db, ADDRESS, runtimeB)).toEqual([]);
  const evidence = await stillEvidenceOf(db, releaseB);
  expect(evidence).toHaveLength(1);
  expect(evidence[0]).toMatchObject({ result: "pass", instrumentAvailable: true, binding: await liveStillBinding(db, releaseB) });
