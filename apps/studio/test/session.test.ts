@@ -198,9 +198,11 @@ describe("a session is remembered", () => {
     const h = await harness();
     await requestCode(h, LISTED, CLIENT);
     const res = await verifyCode(h, LISTED, latestCode(h), CLIENT);
-    expect(maxAgeOf(res)).toBe(PERSON_IDLE_TTL_MS / 1000);
+    // Written out, so a change to the constants shows here: 30 days idle, 90 days hard.
+    expect(maxAgeOf(res)).toBe(2_592_000);
+    expect(PERSON_HARD_TTL_MS).toBe(7_776_000_000);
     const record = await recordOf(h, tokenOf(sessionSetCookie(res) ?? ""));
-    expect(record.expiresAt - record.createdAt).toBe(PERSON_IDLE_TTL_MS);
+    expect(record.expiresAt - record.createdAt).toBe(2_592_000_000);
   });
 
   test("the boot call renews a session at most once a day, and says so in the cookie", async () => {
