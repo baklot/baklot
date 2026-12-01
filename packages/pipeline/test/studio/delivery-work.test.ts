@@ -257,15 +257,19 @@ describe("delivery work", () => {
     const [id] = await advanceStudioDeliveryWork(rt, address, act);
     run = async () => { throw new StudioDeliveryFailure("store_failed", "write failed"); };
     expect((await runStudioDeliveryWork(rt, address, id!, { runner: "runner" })).state).toBe("failed");
-    // The selection sees the failed work's own inputs. A barrier right after it moves them, before the queue transaction commits.
+    // The selection reads the master specification through the database it is given and answers from it. A barrier right after that read accepts a
+    // replacement specification, before the queue transaction commits; the failed work's own digest still matches the selection.
+    const specification = `${hostedProductionPath(address.accountId, address.productionId)}/inputs/master-specification`;
+    await db.transaction(async (tx) => tx.set(specification, { revision: 1 }));
     let selections = 0;
-    const moved = { masters: async () => {
-      const selected = { inputDigest };
-      if (++selections === 1) inputDigest = `sha256:${"2".repeat(64)}`;
-      return selected;
+    const moved = { masters: async (selecting: StudioRuntime) => {
+      await selecting.db.get(specification);
+      selections++;
+      await db.transaction(async (tx) => tx.set(specification, { revision: 2 }));
+      return { inputDigest };
     }, package: async () => null };
     await expect(advanceWork(rt, address, { kind: "again", stageId: "master-spec", person }, { starts: moved, expectedWorkId: id! })).rejects.toThrow("view_changed");
-    expect(selections).toBe(2);
+    expect(selections).toBe(1);
     expect(await readLatestStudioDeliveryWork(db, address, "masters")).toMatchObject({ workId: id, inputDigest: digest, state: "failed" });
     expect(calls).toEqual([id!]);
   });

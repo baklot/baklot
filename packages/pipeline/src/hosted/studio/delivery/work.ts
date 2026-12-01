@@ -8,6 +8,7 @@ import type { StudioAddress } from "../controller-core.ts";
 import { isStudioState } from "../kind.ts";
 import { isImportedState } from "../imported-kind.ts";
 import { assertStudioWorkActive, readStudioWorkFence, StudioWorkStopped } from "../resume-hold.ts";
+import { recordStudioReads, studioReadFenceHolds } from "../read-fence.ts";
 import { studioMastersStart, runStudioMastersWork } from "./masters.ts";
 import { studioPackageStart, runStudioPackageWork } from "./package.ts";
 import { StudioDeliveryFailure } from "./failure.ts";
@@ -158,10 +159,13 @@ export async function advanceStudioDeliveryWork(rt: StudioRuntime, address: Stud
   const epoch = (await assertStudioWorkActive(rt.db, address, options.expectedEpoch)).epoch;
   if (act.kind === "resume" && epoch !== act.holdId) await assertStudioWorkActive(rt.db, address, act.holdId);
   const kinds = ["masters", "package"] as const;
+  // Make again records what selection reads, to carry that source fence into its queue transaction.
+  const selection = options.expectedWorkId === undefined ? null : recordStudioReads(rt.db, address);
+  const selecting: StudioRuntime = selection === null ? rt : { ...rt, db: selection.db };
   const candidates = await Promise.all(kinds.map((kind) => {
     if (act.kind === "resume" && !act.entries.some((entry) => entry.kind === kind)) return null;
     if (act.kind === "again" && act.stageId !== (kind === "masters" ? "master-spec" : "package")) return null;
-    return (options.starts?.[kind] ?? (kind === "masters" ? studioMastersStart : studioPackageStart))(rt, address);
+    return (options.starts?.[kind] ?? (kind === "masters" ? studioMastersStart : studioPackageStart))(selecting, address);
   }));
   const queued: string[] = [];
   for (const [index, kind] of kinds.entries()) {
@@ -175,10 +179,9 @@ export async function advanceStudioDeliveryWork(rt: StudioRuntime, address: Stud
       const previous = head.latest[kind] ? await readRecord(tx, address, head.latest[kind]!) : null;
       if (options.expectedWorkId !== undefined) {
         if (previous?.workId !== options.expectedWorkId || previous.inputDigest !== candidate.inputDigest || !studioDeliveryWorkRetryable(previous, now, epoch, candidate.inputDigest)) throw new StateConflict("view_changed");
-        // The inputs were read before this transaction. Read them again inside it: a master specification (or any input) accepted since selection is a changed view, not an obsolete attempt.
-        const reader: StateDatabase = { get: (path) => tx.get(path), listActions: rt.db.listActions.bind(rt.db), transaction: (body) => body(tx) };
-        const fresh = await (options.starts?.[kind] ?? (kind === "masters" ? studioMastersStart : studioPackageStart))({ ...rt, db: reader }, address);
-        if (fresh?.inputDigest !== candidate.inputDigest) throw new StateConflict("view_changed");
+        // The inputs were read before this transaction (selection reads large values, which cannot be loaded inside one). Every mutable document that
+        // selection read is checked again here: a master specification (or any input) accepted since selection is a changed view, not an obsolete attempt.
+        if (!await studioReadFenceHolds(tx, selection!.fence(), { phase: "database" })) throw new StateConflict("view_changed");
       }
       const same = previous?.inputDigest === candidate.inputDigest;
       if (same && previous.state === "finished" && kind === "masters") return { id: previous.workId, start: false, queued: false, answer: false, claim: null };
