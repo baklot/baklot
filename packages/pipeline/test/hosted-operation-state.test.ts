@@ -87,7 +87,7 @@ function cases(name: string, database: () => StateDatabase): void {
    await productions.create("film", state);
    await budget.createProductionBudget("film", 100);
    const spendBudgetId = await fundBudget(db, address);
-   await productions.enqueue({ productionId: "film", expectedRevision: 0, nextStatus: "active", nextState: state, action: { id: "action", kind: "generate", paid: false, payload: null, spendBudgetId } });
+   await productions.enqueue({ productionId: "film", expectedRevision: 0, nextStatus: "active", nextState: state, action: { id: "action", kind: "generate", paid: false, payload: { operationClass: "shot-still" }, spendBudgetId } });
    await db.transaction(async (tx) => { tx.create(hostedActionOperationIndexPath("account", "action"), emptyActionOperationIndex("film", "action")); });
    const lease = await productions.claim("film", "action", 1, "worker", "claim", 1_000, null);
    if (!lease) throw new Error("missing claim");
