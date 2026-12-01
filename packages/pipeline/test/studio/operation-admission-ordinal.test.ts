@@ -81,7 +81,7 @@ interface Harness {
 /** Enqueue and claim one action. The returned revision is what a begin on this lease must expect. */
 async function enqueueAction(h: Harness, productionId: string, expectedRevision: number, state: Json, actionId: string): Promise<{ lease: Lease; expectedRevision: number }> {
   const spendBudgetId = state === STUDIO ? await fundBudget(h.db, { accountId: ACCOUNT, productionId }) : undefined;
-  await h.productions.enqueue({ productionId, expectedRevision, nextStatus: "active", nextState: state, action: { id: actionId, kind: "generate", paid: false, payload: null, ...(spendBudgetId === undefined ? {} : { spendBudgetId }) } });
+  await h.productions.enqueue({ productionId, expectedRevision, nextStatus: "active", nextState: state, action: { id: actionId, kind: "generate", paid: false, payload: spendBudgetId === undefined ? null : { operationClass: "shot-still" }, ...(spendBudgetId === undefined ? {} : { spendBudgetId }) } });
   await h.db.transaction(async (tx) => {
     const path = hostedActionOperationIndexPath(ACCOUNT, actionId);
     if (!(await tx.get(path))) tx.create(path, emptyActionOperationIndex(productionId, actionId));
