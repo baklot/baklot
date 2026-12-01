@@ -191,7 +191,9 @@ export async function readStudioJoinHumanAuthority(db: StateDatabase, address: S
  * Whether the current edit revision has already been locked: a person's passing `cut_lock` decision is current on the cut decision's own
  * binding (the four digests that judge the edit decision and its inputs, `HUMAN_CURRENCY_KEYS`). That binding is read from the state, not
  * from the evaluation, which holds the cut's gates while a passage waits for its review. A new or different edit moves it, so a decision
- * recorded on an earlier edit is not a lock on it.
+ * recorded on an earlier edit is not a lock on it. The recorded lock (`@locked`, and the human `cut_lock` evidence) carries the edit
+ * decision's content digest, not its revision: a kept lock follows the cut's content, so an edit that leaves and returns to the same
+ * content with no new Cut review is the same locked cut.
  */
 export function studioCutIsLocked(view: StudioProductionView): boolean {
   const live = studioDecisionBinding(graphStateOf(view.state), "cut", { kind: "production" });

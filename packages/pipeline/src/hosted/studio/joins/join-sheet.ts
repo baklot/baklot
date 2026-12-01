@@ -80,7 +80,7 @@ export async function joinAgentContext(rt: StudioRuntime, address: StudioAddress
       };
     }),
     existing,
-    rules: "Write an ordinary cut, dissolve or effect and its sound and reason for each hand-off. Do not invent a match, passage or generated bridge; pairs inside a passage belong to that passage. Omit replacesContractDigest from every intent; only the owner's acceptance supplies it.",
+    rules: "Write an ordinary cut, dissolve or effect and its sound and reason for each hand-off. Do not invent a match, passage or generated bridge; pairs inside a passage belong to that passage.",
   };
   const value = JSON.parse(JSON.stringify(payload)) as Json;
   if (Buffer.byteLength(JSON.stringify(value), "utf8") > 120_000) return null;
@@ -97,13 +97,13 @@ export async function checkJoinCandidate(rt: StudioRuntime, address: StudioAddre
   if (!state.plan.ok) return ["shot_missing"];
   const plan = state.plan.plan;
   for (const document of input.documents) {
-    if (document.content !== null && typeof document.content === "object" && !Array.isArray(document.content)
-      && Object.hasOwn(document.content, "replacesContractDigest")) return ["invalid_join"];
     const checked = validateTransitionIntent(document.content);
     if (!checked.valid || document.artifactId !== `transition-intent/${checked.value.id}`) return ["invalid_join"];
     const { from, to } = checked.value;
     const index = plan.shots.findIndex((shot) => shot.id === from);
     if (index < 0 || plan.shots[index + 1]?.id !== to || plan.passages.some((passage) => inPassage(passage.segments, from, to))) return ["invalid_join"];
+    // A planned match cut keeps its picture; its transition is set by the plan, so no working intent can stand for the pair.
+    if (plan.transitions.some((transition) => transition.id === checked.value.id && transition.method === "match")) return ["contract_match"];
   }
   return [];
 }

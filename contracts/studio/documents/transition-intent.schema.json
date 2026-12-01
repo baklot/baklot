@@ -41,10 +41,6 @@
     "audioRelation": {
       "$ref": "https://backlot.local/contracts/studio/common.schema.json#/$defs/audioRelation"
     },
-    "replacesContractDigest": {
-      "$ref": "https://backlot.local/contracts/studio/common.schema.json#/$defs/digest",
-      "description": "The exact contract match the owner accepted this revision to replace."
-    },
     "audioOverlapFrames": {
       "type": "integer",
       "minimum": 1,

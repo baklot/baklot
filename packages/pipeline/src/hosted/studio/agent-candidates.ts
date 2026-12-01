@@ -5,9 +5,6 @@ import {
   type StudioAgentCandidate, type StudioAgentWorkRecord,
 } from "../../../../core/src/studio/agent-work.ts";
 import { artifactTypeSchema, digestSchema, type CreativeStation, type StudioMedium } from "../../../../core/src/studio/common.ts";
-import { planTransitionOf } from "../../../../core/src/studio/documents/index.ts";
-import { validateStoredTransition } from "../../../../core/src/studio/documents/transition.ts";
-import { validateTransitionIntent } from "../../../../core/src/studio/documents/transition-intent.ts";
 import { validateStageCall } from "../../../../core/src/studio/stage-call.ts";
 import { hostedOperationPath, type ProviderOperation } from "../operation-state.ts";
 import { StateConflict, type Json, type StateDatabase, type StateTransaction } from "../production-state.ts";
@@ -19,7 +16,7 @@ import { agentCandidateHeadPath, agentCandidatePath, readAgentWork, studioCandid
 import { validateAgentGeneration, validateAgentMade } from "./agent-validate.ts";
 import { agentWorkChallenge, agentWorkFinishedOrigin, assertAgentWorkFenceInTransaction, fenceAgentReviewMedia, finishAgentWorkInTransaction, prepareAgentWorkFence, type AgentWorkLease, type AgentRunnerLease, type StudioAgentInputFence, type StudioAgentWorkPorts } from "./agent-work.ts";
 import { studioProductionRevise } from "./production-revise.ts";
-import { prepareStudioAcceptedTransitionIntentWrite, prepareStudioArtifactRevision, prepareStudioArtifactWrite, StudioArtifactConflict, writePreparedStudioArtifactRevisions, type StudioArtifactWrite } from "./artifact-store.ts";
+import { prepareStudioArtifactRevision, prepareStudioArtifactWrite, StudioArtifactConflict, writePreparedStudioArtifactRevisions, type StudioArtifactWrite } from "./artifact-store.ts";
 import { applyOperations, studioAfterChange, studioStaleOf } from "./change.ts";
 import { productionMedium, readStudioCommission } from "./commission-store.ts";
 import { isStudioEditorialStage, newStudioCallBudget, STUDIO_EDITORIAL_PRICE_LINE, studioCallBudgetId } from "./call-budget.ts";
@@ -442,31 +439,18 @@ async function prepareCandidateAcceptance(rt: StudioRuntime, address: StudioAddr
   if (studioDigest(source.source) !== studioDigest(state.source)) throw new StudioStageCallRefused("view_changed", "the candidate's inputs moved");
   const bindingState = (await source.productionView()).state;
   const writes: StudioArtifactWrite[] = [];
-  const replacements = new Set<string>();
   for (const doc of state.candidate.documents) {
     if (bindingState.layers?.sources.get(doc.artifactId)?.some((source) => source.layer.kind === "project")) {
       const line = "This candidate includes project-held content. Change it through a shared proposal instead.";
       throw new StudioStageCallRefused("not_ready", line, line);
     }
-    let content = await loadJsonValue(rt.db, studioProductionScope(address.accountId, address.productionId), doc.content);
-    if (state.candidate.stageId === "bridges" && doc.artifactId.startsWith("transition-intent/")) {
-      if (content !== null && typeof content === "object" && !Array.isArray(content) && Object.hasOwn(content, "replacesContractDigest")) {
-        throw new StudioStageCallRefused("not_eligible", "A candidate cannot authorize its own contract replacement.");
-      }
-      const intent = validateTransitionIntent(content);
-      if (!intent.valid || doc.artifactId !== `transition-intent/${intent.value.id}`) throw new StudioStageCallRefused("not_eligible", "The transition intent is invalid.");
-      const match = state.work.kind === "revise" && bindingState.plan.ok
-        ? bindingState.plan.plan.transitions.find((transition) => transition.id === intent.value.id && transition.method === "match") : undefined;
-      if (match !== undefined) {
-        const source = bindingState.artifacts.get(`transition/${intent.value.id}`);
-        const contract = validateStoredTransition(source?.content);
-        if (!source || !contract.valid || studioDigest(planTransitionOf(contract.value)) !== studioDigest(match)) {
-          throw new StudioStageCallRefused("view_changed", "The contract match changed.");
-        }
-        content = { ...(content as Record<string, Json>), replacesContractDigest: source.digest };
-        replacements.add(doc.artifactId);
-      }
+    // A planned match cut keeps its picture and its transition is set by the plan, so no working intent stands for the pair. Nothing is written.
+    if (state.candidate.stageId === "bridges" && doc.artifactId.startsWith("transition-intent/") && bindingState.plan.ok
+      && bindingState.plan.plan.transitions.some((transition) => transition.method === "match" && doc.artifactId === `transition-intent/${transition.id}`)) {
+      const line = "This pair is a planned match cut, and its transition is set by the plan. A Transitions note cannot change it.";
+      throw new StudioStageCallRefused("not_eligible", line, line);
     }
+    const content = await loadJsonValue(rt.db, studioProductionScope(address.accountId, address.productionId), doc.content);
     writes.push({
       ...address, artifactId: doc.artifactId,
       type: artifactTypeSchema.parse(doc.artifactId.split("/", 1)[0]), baseRevision: doc.base?.revision ?? null,
@@ -479,9 +463,7 @@ async function prepareCandidateAcceptance(rt: StudioRuntime, address: StudioAddr
     ...write, content: write.content!, layer: { kind: "production" as const, productionId },
   }));
   const [published, layerFence] = await Promise.all([
-    Promise.all(boundWrites.map((write) => replacements.has(write.artifactId)
-      ? prepareStudioAcceptedTransitionIntentWrite(fencedAgentResultDatabase(rt.db, address, state.workEpoch), write)
-      : prepareStudioArtifactWrite(fencedAgentResultDatabase(rt.db, address, state.workEpoch), write))),
+    Promise.all(boundWrites.map((write) => prepareStudioArtifactWrite(fencedAgentResultDatabase(rt.db, address, state.workEpoch), write))),
     prepareStudioLayerRefusals(rt.db, address.accountId, layerWrites),
   ]);
   return { state, published, layerFence };

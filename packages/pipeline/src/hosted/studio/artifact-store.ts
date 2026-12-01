@@ -326,20 +326,8 @@ export interface StudioPreparedArtifactRevision {
   readonly previousIndex: StudioArtifactIndex | null;
 }
 
-/** An owner's candidate acceptance is the only writer that may persist a match replacement. */
-export async function prepareStudioAcceptedTransitionIntentWrite(db: StateDatabase, write: StudioArtifactWrite): Promise<StudioPreparedArtifactWrite> {
-  if (write.type !== "transition-intent" || write.origin !== "agent_proposal" || write.author.kind !== "person"
-    || write.proposalId === undefined || write.content === null || typeof write.content !== "object" || Array.isArray(write.content)
-    || !Object.hasOwn(write.content, "replacesContractDigest")) refuse("invalid accepted transition replacement");
-  return prepareStudioArtifactWriteInternal(db, write, undefined, true);
-}
-
 /** Validate and publish outside the transaction; publication alone never advances an artifact. */
 export async function prepareStudioArtifactWrite(db: StateDatabase, write: StudioArtifactWrite, consumedSharedAssets?: readonly StudioConsumedSharedAsset[]): Promise<StudioPreparedArtifactWrite> {
-  return prepareStudioArtifactWriteInternal(db, write, consumedSharedAssets, false);
-}
-
-async function prepareStudioArtifactWriteInternal(db: StateDatabase, write: StudioArtifactWrite, consumedSharedAssets: readonly StudioConsumedSharedAsset[] | undefined, ownerReplacement: boolean): Promise<StudioPreparedArtifactWrite> {
   const { accountId, productionId, artifactId, type, content } = write;
   if (!artifactTypeSchema.safeParse(type).success) refuse(`unknown artifact type ${String(type)}`);
   const consumed = await prepareConsumedSharedAssets(db, accountId, consumedSharedAssets);
@@ -349,8 +337,6 @@ async function prepareStudioArtifactWriteInternal(db: StateDatabase, write: Stud
   let digest: string;
   let schemaVersion: number | null;
   if (content !== null) {
-    if (type === "transition-intent" && typeof content === "object" && !Array.isArray(content)
-      && Object.hasOwn(content, "replacesContractDigest") && !ownerReplacement) refuse("only an accepted Transitions revision may replace a contract match");
     if (validator === undefined) refuse(`no runtime schema for ${type}`);
     const checked = validator(content);
     if (!checked.valid) refuse(`${type} does not match its schema`, checked.failures);
