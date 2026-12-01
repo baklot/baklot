@@ -109,8 +109,8 @@ export interface StudioAdvanceRuntime {
  readonly holdNewGates?: true;
  readonly maxClockSkewMs: number;
  /**
-  * Whether the deploy generation names this process (hold-writer-cutover.ts studioRolloutFenceOf). A process it does not name may not settle a free gate
-  * action as moved: an action a newer rollout's refresh enqueued is that rollout's to run, and a settlement here would put evidence on its binding.
+  * Whether the deploy generation names this process (hold-writer-cutover.ts studioRolloutFenceOf). Only the release refresh sets it (refresh-checks.ts), for its send admission:
+  * ordinary work is never fenced by the rollout, so a serving revision keeps working after a failed deploy.
   */
  readonly rolloutFence?: ((reader: Pick<StateTransaction, "get">) => Promise<boolean>) | undefined;
  /** The process's own database, unfenced, which a refresh uses only to release a claim it holds: a process a later deploy superseded can still free its own claim. */
@@ -517,8 +517,6 @@ function reasonsOf(error: unknown): string[] {
 class StudioWakeDeferred extends Error { }
 /** A refresh claim whose binding moved between its scan and its run: released unfinished, so the next pass can withdraw the action and enqueue the live binding. */
 class StudioRefreshMoved extends StudioWakeDeferred { }
-/** A refresh's measurement could not be made. The claim is released and nothing is recorded, so the check stays owed and the production's marker fails and backs off. */
-class StudioMeasureUnavailable extends Error { }
 
 /** The clock a refresh's writes read: at or after the deadline it throws, so a transaction that reads it aborts before it writes anything (the rule of the claim's own clock). */
 function refreshClock(loop: Loop): number {
@@ -1125,9 +1123,7 @@ export interface StudioInstrumentOutcomeOptions {
  readonly nodes?: readonly StudioEvidenceNode[];
  /** Where the measurement runs: the production whose grants the files are read through, the gate action's claim a paid read is metered under, and the state fence the gate's binding was read from (#279). */
  readonly scope?: { readonly address: StudioAddress; readonly claim?: StudioGenerationClaim | undefined; readonly fence?: StudioCommitFence | undefined };
- /** Set by a release refresh: a measurement that could not be made (the port said unavailable, or the entry threw) throws `StudioMeasureUnavailable` instead of recording a held verdict, so the check stays owed and is tried again. */
- readonly retryUnavailable?: true;
-}
+ }
 
 /** A unit-kind-only call is synchronous for the document-only legacy callers. */
 export function instrumentOutcome(state: StudioBindingState, unit: UnitKind, gate: string, actionId: string, release: StudioGateRelease, deps: StudioInstrumentDeps, options?: StudioInstrumentOutcomeOptions): StudioGateOutcome;
@@ -1236,7 +1232,6 @@ export function instrumentOutcome(state: StudioBindingState, unitInput: UnitKind
     : { ...options.scope, node, step: studioDigest({ actionId, instrument: node.instrument, medium, files: subject.files.map((file) => file.digest), checks }) };
    parts.push(Promise.resolve().then(() => entry.operation(subject, { measure, checks, judge, ...(scope === undefined ? {} : { scope }) })).then((measured): StudioInstrumentCheck[] => {
     if ("unavailable" in measured) {
-     if (options.retryUnavailable === true) throw new StudioMeasureUnavailable(measured.unavailable);
      return [{
       instrument: node.instrument, check: "measure", medium, result: "held", reasons: [measured.unavailable],
       ...(standing.decides === false ? { decides: false as const } : {})
@@ -1259,8 +1254,7 @@ export function instrumentOutcome(state: StudioBindingState, unitInput: UnitKind
     return reported;
    }).catch((error: unknown) => {
     // A refresh whose deadline passed before this request was sent sent nothing: the whole check is deferred, never recorded as a held verdict.
-    if (error instanceof StudioSendCutoff || error instanceof StudioMeasureUnavailable) throw error;
-    if (options.retryUnavailable === true) throw new StudioMeasureUnavailable(`instrument_error: ${node.instrument} threw`);
+    if (error instanceof StudioSendCutoff) throw error;
     return [{
      instrument: node.instrument, check: "run", medium, result: "held" as const, reasons: [`instrument_error: ${node.instrument} threw`],
      ...(standing.decides === false ? { decides: false as const } : {})
@@ -1347,7 +1341,7 @@ if (moved) {
   }
   const measuredState = evidence !== undefined ? { ...state, editorialEvidence: evidence } : state;
   const measureInstruments = () => Promise.resolve(instrumentOutcome(measuredState, unit, payload.gate, lease.actionId, rt.release, rt.deps,
-   { confirmed, scope: { address, claim: { lease, expectedRevision }, fence }, ...(selected === undefined ? {} : { nodes: selected }), ...(rt.measure === undefined ? {} : { measure: rt.measure }), ...(refresh === undefined ? {} : { retryUnavailable: true as const }) }));
+   { confirmed, scope: { address, claim: { lease, expectedRevision }, fence }, ...(selected === undefined ? {} : { nodes: selected }), ...(rt.measure === undefined ? {} : { measure: rt.measure }) }));
   // A refresh starts no request once its deadline has passed, once a later deploy has superseded the process, or once its claim is gone. The port asks for this at the last
   // boundary before the request, inside the consent read, and again for the deadline after that read: a failed admission turns into a deferral (the claim is released and no
   // verdict is recorded). A request admitted before the move may complete; what it measured is never recorded. A measurement that could not be made is not recorded either:
@@ -1360,7 +1354,7 @@ if (moved) {
   try {
    outcome = refresh === undefined ? await measureInstruments() : await withStudioSendCutoff({ untilMs: refresh.untilMs ?? Number.POSITIVE_INFINITY, clock: rt.clock, admit }, measureInstruments);
   } catch (error) {
-   if (error instanceof StudioSendCutoff || error instanceof StudioMeasureUnavailable) throw new StudioWakeDeferred();
+   if (error instanceof StudioSendCutoff) throw new StudioWakeDeferred();
    throw error;
   }
  }
@@ -1370,8 +1364,6 @@ if (moved) {
   within: async (tx) => {
    const current = await tx.get<Action>(hostedActionPath(address.accountId, lease.actionId));
    if (current === null || current.fingerprint !== action!.fingerprint || !await gateAuthorized(tx, address, current, expectedEpoch, scope, wake?.reviewed)) throw new StudioWakeDeferred();
-   // A process the deploy generation no longer names does not settle a free action as moved: the action is a newer rollout's to run, and the evidence would land on its binding.
-   if (moved && payload.authority === "instrument" && payload.cost === "free" && rt.rolloutFence !== undefined && !await rt.rolloutFence(tx)) throw new StudioWakeDeferred();
   },
  });
 }

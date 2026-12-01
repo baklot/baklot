@@ -3,7 +3,6 @@ import { hostedActionId } from "../../controller.ts";
 import { hostedActionPath, ProductionRepository, StateConflict, type Action } from "../../production-state.ts";
 import { readStudioCallBudget, studioCallBudgetId } from "../call-budget.ts";
 import { CUT_UNIT, studioDigest, type StudioRuntime } from "../contract.ts";
-import { studioRolloutFenceOf } from "../hold-writer-cutover.ts";
 import { enqueueStudioGateAction, readStudioProductionView, StudioControllerRefused } from "../controller.ts";
 import type { StudioAddress } from "../controller-core.ts";
 import { studioArtifactCurrency } from "../graph.ts";
@@ -70,7 +69,7 @@ export async function advanceCutGates(rt: StudioRuntime, address: StudioAddress,
           if (lease !== null) await runStudioGate(rt.db, address, lease, enqueued.production.revision, {
             isProven: rt.isProven, catalog: rt.catalog, measure: rt.measure, editJudge: rt.editJudge,
             ...(editorialEvidence === undefined ? {} : { editorialEvidence }),
-            release, clock: rt.clock, leaseMs: rt.leaseMs, maxClockSkewMs: rt.maxClockSkewMs, expectedEpoch: epoch, rolloutFence: studioRolloutFenceOf(rt),
+            release, clock: rt.clock, leaseMs: rt.leaseMs, maxClockSkewMs: rt.maxClockSkewMs, expectedEpoch: epoch,
           });
         }
         if (authority === "agent" && (enqueued.action.status === "pending" || enqueued.action.status === "running")) {

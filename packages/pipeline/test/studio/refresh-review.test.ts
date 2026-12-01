@@ -183,29 +183,6 @@ test("[R4-12] a deadline that passes while the withdrawal reads its commit fence
 
 // ---- Finding 13: a measurement that could not be made is not recorded ------------------------------------------------------------------------
 
-test("[R4-13] a worker that was down records nothing and releases the claim; the next pass decides the check", async () => {
- let down = true;
- const spy = port(async (request) => down ? { unavailable: "instrument_unavailable: the inspection worker did not answer" } : passing(request));
- const { db, runtime, release } = await stale(spy.port);
- const advance = await refreshStudioChecks(db, ADDRESS, runtime);
- expect(spy.calls.length).toBeGreaterThan(0);
- // No verdict of any kind: the check is still owed, and the action it ran under is pending with no holder.
- expect(advance.actions.filter((item) => item.step === "finished")).toEqual([]);
- expect(await stillEvidenceOf(db, release)).toEqual([]);
- expect((await owedStudioFreeChecks(db, ADDRESS, runtime)).map((item) => `${item.unitId}/${item.gate}`)).toContain("shot/SH02/still");
- const left = await gateActionsOf(db);
- expect(left).toHaveLength(1);
- expect(left[0]).toMatchObject({ status: "pending", owner: null, claimId: null });
- down = false;
- await refreshStudioChecks(db, ADDRESS, runtime);
- const evidence = await stillEvidenceOf(db, release);
- expect(evidence).toHaveLength(1);
- expect(evidence[0]).toMatchObject({ result: "pass", instrumentAvailable: true });
- expect(await owedStudioFreeChecks(db, ADDRESS, runtime)).toEqual([]);
-}, 240_000);
-
-// ---- Finding 6: admitted inspections finish before the claim is released --------------------------------------------------------------------
-
 test("[R4-6] a subject cut off while a sibling's request is still on the wire does not release the claim until that request has finished", async () => {
  const { db, release } = await stale(port().port);
  const state = (await readStudioProductionView(db, ADDRESS, release)).state;
@@ -227,7 +204,7 @@ test("[R4-6] a subject cut off while a sibling's request is still on the wire do
  const confirmed = await loadStudioCheckCalls(db, release, loadProviderCatalog().entries);
  let settled = false;
  const running = Promise.resolve(instrumentOutcome(state, shotUnit("SH02"), "still", "action", release, { isProven: createIsProvenFromRegistry(loadControlsRegistry()), catalog: loadProviderCatalog().entries },
-  { confirmed, nodes: [node!], measure, registry: { ...STUDIO_INSTRUMENTS, [node!.instrument]: doubled }, retryUnavailable: true })).then(() => "recorded", (error: unknown) => error).finally(() => { settled = true; });
+  { confirmed, nodes: [node!], measure, registry: { ...STUDIO_INSTRUMENTS, [node!.instrument]: doubled } })).then(() => "recorded", (error: unknown) => error).finally(() => { settled = true; });
  // Let the second subject fail: the first is still on the wire, so nothing has been returned yet.
  for (let turn = 0; turn < 50; turn++) await Promise.resolve();
  expect(requests).toBe(2);
@@ -279,25 +256,3 @@ test("[R4-1] a deploy that lands after the request started lets it finish, recor
  expect(left).toHaveLength(1);
  expect(left[0]).toMatchObject({ status: "pending", owner: null, claimId: null });
 }, 240_000);
-
-// ---- Finding 2: a superseded process does not settle what a newer rollout enqueued -----------------------------------------------------------
-
-test("[R4-2] release A's ordinary continuation cannot settle the check release B enqueued as moved: the action stays pending and B runs it", async () => {
- const spy = port();
- const { db, runtime, release } = await stale(spy.port);
- const moved = movedPins(release, "shot", ["still"], "release-b");
- // B is deployed and has enqueued its check on its own binding. A (the earlier rollout, its pins the earlier ones) is still serving and runs its ordinary loop.
- await deploy(db, "101");
- const queued = await enqueueStudioGateAction(db, ADDRESS, { unit: shotUnit("SH02"), gate: "still", authority: "instrument", cost: "free" }, { ...OPTIONS, release: moved });
- await advanceStudio(db, ADDRESS, { ...runtime, release, rolloutFence: fenceOf(db, "100") }).catch(() => undefined);
- const kept = await actionOf(db, queued.action.id);
- expect(kept?.status).toBe("pending");
- expect(await stillEvidenceOf(db, moved)).toEqual([]);
- expect(await stillEvidenceOf(db, release)).toEqual([]);
- // B runs its check on its own binding, once.
- await refreshStudioChecks(as(db, "101"), ADDRESS, { ...runtime, release: moved, rolloutFence: fenceOf(db, "101") });
- const evidence = await stillEvidenceOf(db, moved);
- expect(evidence).toHaveLength(1);
- expect(evidence[0]?.binding).toBe(await liveStillBinding(db, moved));
- expect(spy.calls.length).toBe(new Set(spy.calls).size);
-}, 300_000);
