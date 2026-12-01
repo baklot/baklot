@@ -22,7 +22,7 @@ export { editorialRenderPath, readEditorialRender } from "./render-read.ts";
 /** A claimed record runs under this lease, and every step renews it. */
 const LEASE_MS = 10 * 60 * 1000;
 /** A queued record this old is started again by the next request for it. */
-const RESTART_AFTER_MS = 60 * 1000;
+export const RESTART_AFTER_MS = 60 * 1000;
 /** The claim after the last allowed attempt fails worker_unavailable without running. */
 const MAX_ATTEMPTS = 3;
 /** Input bytes are verified and forwarded in chunks of this size, so memory does not grow with the input. */
