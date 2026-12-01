@@ -27,6 +27,8 @@ import { readDeployedJobConfig, type DeployedJobEnvironment } from "./config.ts"
 import type { StudioClock, StudioMail, StudioSecretReader, StudioServerDeps, VendorFetch } from "./deps.ts";
 import { deployedEditorialRuntime } from "./editorial-jobs.ts";
 import { deployedStudioMediaRuntime } from "./media-runtime.ts";
+import { cloudRunDeliveryJobs } from "./delivery-jobs.ts";
+import type { StudioDeliveryRuntime } from "../../../packages/pipeline/src/hosted/studio/delivery-ports.ts";
 import { studioModelPortOf } from "./model-port.ts";
 import { studioAgentReviewSource } from "./agent-review-source.ts";
 import { studioVault } from "./vault.ts";
@@ -247,6 +249,7 @@ export function parseWorkAddress(args: readonly string[]): StudioAddress {
 export interface StudioWorkJobPorts {
   readonly work: boolean;
   readonly media: boolean;
+  readonly delivery: boolean;
   readonly editorial: boolean;
   readonly mail: boolean;
 }
@@ -255,6 +258,7 @@ export function studioWorkJobPorts(environment: DeployedJobEnvironment): StudioW
   return {
     work: environment.work !== undefined,
     media: environment.media !== undefined,
+    delivery: environment.media !== undefined,
     editorial: environment.editorial !== undefined,
     mail: environment.mail !== undefined,
   };
@@ -280,6 +284,7 @@ export interface DeployedWorkInjection {
   readonly workDispatcher?: StudioWorkDispatcher;
   /** A local stack passes its own media runtime, built over the deps the job composed. */
   readonly media?: (base: StudioServerDeps) => StudioMediaRuntime;
+  readonly delivery?: StudioDeliveryRuntime;
   /** A local stack passes its own editorial port. */
   readonly editorial?: StudioEditorialRuntime;
   /** A local stack passes its own client of the render tool port the environment binds (STUDIO_RENDER_URL), so no worker connection or Google credential is used. */
@@ -384,6 +389,7 @@ async function runDeployedWork(env: Readonly<Record<string, string | undefined>>
       ...(injected.mediaDriver === undefined ? {} : { driver: injected.mediaDriver }),
       ...(injected.mediaToken === undefined ? {} : { token: injected.mediaToken }),
     }),
+    delivery: injected.delivery ?? { signer: null, tool: null, jobs: cloudRunDeliveryJobs({ project: environment.gcpProject, ...environment.media!.delivery, fetch: vendorFetch, ...(injected.mediaToken === undefined ? {} : { token: injected.mediaToken }) }) },
   };
   // The editorial port is what turns a recorded cut, sound edit, color, mix or titles candidate into a started render.
   const deps: StudioServerDeps = !ports.editorial ? mediaDeps : {
@@ -396,14 +402,14 @@ async function runDeployedWork(env: Readonly<Record<string, string | undefined>>
 }
 
 /** The ports the work job needs to do its work: a missing one means work that silently does not happen. */
-const REQUIRED_WORK_PORTS = ["work", "media", "editorial"] as const;
+const REQUIRED_WORK_PORTS = ["work", "media", "editorial", "delivery"] as const;
 
 /**
  * `--check`: validates the environment with the reader the run uses, prints the ports it binds as one JSON line and
  * answers 1 when a required port is not bound. It opens no store, reads no secret and starts no job.
  */
 export function checkStudioWorkComposition(env: Readonly<Record<string, string | undefined>>, print: (line: string) => void = console.log): 0 | 1 {
-  let ports: StudioWorkJobPorts = { work: false, media: false, editorial: false, mail: false };
+  let ports: StudioWorkJobPorts = { work: false, media: false, delivery: false, editorial: false, mail: false };
   let error: string | undefined;
   try { ports = studioWorkJobPorts(readDeployedJobConfig(env)); }
   catch (caught) { error = caught instanceof Error ? caught.message : "the environment is invalid"; }

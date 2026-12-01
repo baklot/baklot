@@ -35,7 +35,7 @@ import { seedCheckCalls } from "../../../../packages/pipeline/test/studio/fixtur
 import type { StudioLocalStack } from "../../server/local-stack.ts";
 
 const exec = promisify(execFile);
-export async function seedDeliveryCut(db: MemoryStateDatabase = new MemoryStateDatabase()): Promise<Seeded> {
+export async function seedDeliveryCut(db: MemoryStateDatabase = new MemoryStateDatabase(), outputs: "both" | "picture" | "sound" = "both"): Promise<Seeded> {
   const documents = f3Documents({ generatedTakeFrames: 120, resolution: { width: 1280, height: 720 } }).map((doc) => {
     if (!doc.content || typeof doc.content !== "object" || Array.isArray(doc.content)) return doc;
     if (doc.artifactId === "constraints") {
@@ -43,9 +43,10 @@ export async function seedDeliveryCut(db: MemoryStateDatabase = new MemoryStateD
       return { ...doc, content: { ...doc.content, timebase: { ...timebase, fps: 30 } } };
     }
     if (doc.artifactId === "deliverables") return { ...doc, content: { schemaVersion: 1, outputs: {
-      "master/16x9": { kind: "picture", aspect: "16:9", resolution: { width: 1280, height: 720 }, fps: 30 },
-      "master/soundtrack": { kind: "sound", mixTarget: "-20 LUFS stereo" },
+      ...(outputs === "sound" ? {} : { "master/16x9": { kind: "picture", aspect: "16:9", resolution: { width: 1280, height: 720 }, fps: 30 } }),
+      ...(outputs === "picture" ? {} : { "master/soundtrack": { kind: "sound", mixTarget: "-20 LUFS stereo" } }),
     } } };
+    if (doc.artifactId === "script" && outputs === "sound") return { ...doc, content: { ...doc.content, lines: [...(doc.content.lines as Json[]), { id: "l2", beatId: "b3", text: "The light crosses the floor." }] } };
     return doc;
   });
   const seeded = await seedF3(db, { clock, ownerAccountId: ACCOUNT, generatedTakeFrames: 120,
@@ -147,9 +148,9 @@ export async function acceptDeliveryFixtureStage(world: Seeded, stageId: StageId
 }
 
 /** The two formats are authored fixture documents, with current graph inputs. */
-export async function writeDeliveryFixtureSpecifications(world: Seeded): Promise<void> {
+export async function writeDeliveryFixtureSpecifications(world: Seeded, override?: readonly { id: string; content: Json }[]): Promise<void> {
   const loudness = { targetLufs: -20, toleranceLu: 1.5, maxLoudnessRangeLu: 6, maxTruePeakDbfs: -3 };
-  const specs: readonly { id: string; content: Json }[] = [
+  const specs: readonly { id: string; content: Json }[] = override ?? [
     { id: "16x9", content: { schemaVersion: 1, deliverableId: "16x9", kind: "picture", container: "mp4", codec: "h264", colour: "bt709", raster: { width: 1280, height: 720 }, fps: 30, audio: { codec: "aac", sampleRate: 48000, channels: 2 }, captionFormat: "webvtt", loudness } },
     { id: "soundtrack", content: { schemaVersion: 1, deliverableId: "soundtrack", kind: "sound", container: "m4a", codec: "aac", sampleRate: 48000, channels: 2, transcript: "none", chapters: "none", loudness } },
   ];
@@ -183,7 +184,7 @@ export async function reviseDeliveryMasterSpec(world: Seeded, id: "16x9" | "soun
 }
 
 /** Store genuine picture and sound bytes and bind their revisions to the current editorial inputs. */
-export async function writeDeliveryFixturePrograms(world: Seeded, local: StudioLocalStack): Promise<{ frames: number; fps: number }> {
+export async function writeDeliveryFixturePrograms(world: Seeded, local: StudioLocalStack): Promise<{ frames: number; fps: number; written: Record<string, Uint8Array> }> {
   const media = local.deps.media;
   if (!media) throw new Error("delivery fixture needs the local media store");
   const timeline = await readStudioArtifact(world.db, { ...ADDRESS, artifactId: "timeline" });
@@ -193,6 +194,7 @@ export async function writeDeliveryFixturePrograms(world: Seeded, local: StudioL
     - parsed.value.transitions.filter((item) => item.method === "dissolve").reduce((sum, item) => sum + item.frames, 0);
   const fps = parsed.value.fps;
   if (frames !== 90 || fps !== 30) throw new Error(`delivery fixture expected 90 frames at 30 fps, got ${frames} at ${fps}`);
+  const written: Record<string, Uint8Array> = {};
   const directory = await mkdtemp(join(tmpdir(), "delivery-fixture-"));
   try {
     const picture = join(directory, "finished.mp4"), sound = join(directory, "mix.wav");
@@ -214,11 +216,12 @@ export async function writeDeliveryFixturePrograms(world: Seeded, local: StudioL
         return { artifactId: id, revision: item.revision, digest: item.digest };
       });
       const bytes = new Uint8Array(await readFile(file));
+      written[artifactId] = bytes;
       const actual = await withArtifactScope({ untilMs: Date.now() + 60_000 }, () => media.store.put({ ...ADDRESS, unitId: "cut", operation: "delivery-fixture" }, bytes, mime));
       const previous = await readStudioArtifact(world.db, { ...ADDRESS, artifactId });
       await writeStudioArtifact(world.db, { ...ADDRESS, artifactId, type: artifactId, baseRevision: previous?.revision.revision ?? null, content: null, digest: actual.digest, author: { kind: "system", component: "delivery-fixture" }, origin: "transform", inputs, inputDigest: binding.digest, summary: `Fixture ${artifactId}` }, { clock });
     }
-    return { frames, fps };
+    return { frames, fps, written };
   } finally {
     await rm(directory, { recursive: true, force: true });
   }

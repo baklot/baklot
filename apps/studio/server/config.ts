@@ -74,7 +74,7 @@ export interface DeployedJobEnvironment {
   readonly mail?: StudioMailEnvironment;
   readonly proof?: StudioProofEnvironment;
   readonly work?: StudioWorkEnvironment;
-  readonly media?: { readonly bucket: string; readonly inspectionUrl: string; readonly region: string; readonly job: string };
+  readonly media?: { readonly bucket: string; readonly inspectionUrl: string; readonly region: string; readonly job: string; readonly delivery: { readonly region: string; readonly job: string } };
   readonly checksBucket?: string;
   readonly editorial?: { readonly region: string; readonly job: string; readonly assemblyUrl: string };
   readonly sweeperEmail?: string;
@@ -164,7 +164,7 @@ export function readDeployedJobConfig(env: Env): DeployedJobEnvironment {
     job: parseWorkJob(workPair[0]),
     renderUrl: parseRenderOrigin(workPair[1]),
   };
-  const mediaNames = ["STUDIO_MEDIA_BUCKET", "STUDIO_INSPECTION_URL", "STUDIO_MEDIA_JOB"] as const;
+  const mediaNames = ["STUDIO_MEDIA_BUCKET", "STUDIO_INSPECTION_URL", "STUDIO_MEDIA_JOB", "STUDIO_DELIVERY_JOB"] as const;
   const mediaValues = mediaNames.map((name) => optional(env, name));
   let media: DeployedJobEnvironment["media"];
   if (mediaValues.some((value) => value !== undefined)) {
@@ -173,7 +173,9 @@ export function readDeployedJobConfig(env: Env): DeployedJobEnvironment {
     if (!/^[a-z0-9][a-z0-9._-]{1,220}[a-z0-9]$/.test(bucket)) throw new Error("STUDIO_MEDIA_BUCKET must be a Cloud Storage bucket name");
     const match = /^([a-z0-9]+(?:-[a-z0-9]+)*)\/([a-z](?:[a-z0-9-]{0,61}[a-z0-9])?)$/.exec(mediaValues[2]!);
     if (!match) throw new Error("STUDIO_MEDIA_JOB must be a region and job name");
-    media = { bucket, inspectionUrl: parseInspectionOrigin(mediaValues[1]!), region: match[1]!, job: match[2]! };
+    const delivery = REGION_JOB.exec(mediaValues[3]!);
+    if (!delivery) throw new Error("STUDIO_DELIVERY_JOB must be a region and job name");
+    media = { bucket, inspectionUrl: parseInspectionOrigin(mediaValues[1]!), region: match[1]!, job: match[2]!, delivery: { region: delivery[1]!, job: delivery[2]! } };
   }
   const checksBucket = optional(env, "STUDIO_CHECKS_BUCKET");
   if (checksBucket !== undefined) {
