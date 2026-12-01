@@ -31,6 +31,9 @@ describe("hosted agent work records an editorial candidate", () => {
     expect(facts.renderClientCalls).toBe(0);
     expect(facts.googleReads).toBe(0);
     expect(facts.remoteConnects).toEqual([]);
+    // The finished render made the First cut's review read eligible: it is queued for the next work job. Which trigger launches that job (the eager request or the sweep) and the
+    // claim itself are the integrated tree's leg: the mounted sweep is D1's.
+    expect(facts.workAfterRender).toContainEqual({ kind: "read", stageId: "cut", state: "queued" });
   }, 600_000);
 
 
@@ -73,5 +76,7 @@ describe("hosted agent work records an editorial candidate", () => {
     expect(facts.candidateId).toMatch(/^cand_/);
     expect(facts.render).toBeNull();
     expect(facts.launches).toBe(0);
+    // With no render there is nothing for it to have made eligible: the read of the leg above is not queued.
+    expect(facts.workAfterRender).not.toContainEqual({ kind: "read", stageId: "cut", state: "queued" });
   }, 600_000);
 });

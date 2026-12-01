@@ -78,6 +78,8 @@ export interface WorkContinuationFacts {
   /** The requests that reached the render route, and every request the run's client sent. */
   readonly renderRouteRequests: readonly string[];
   readonly served: readonly string[];
+  /** The work the production has open once the render has settled and the reel was made again: what the render made eligible for a next work job. */
+  readonly workAfterRender: readonly { readonly kind: string; readonly stageId: string; readonly state: string }[];
 }
 
 function pause(ms: number): Promise<void> {
@@ -102,7 +104,7 @@ interface Session { readonly cookie: string; readonly csrf: string; readonly acc
 let served: string[] = [];
 
 /** What the running run's loopback client has sent so far, in order. */
-export function workContinuationRequests(): readonly string[] {
+export function workContinuationRequests(): string[] {
   return [...served];
 }
 
@@ -342,6 +344,13 @@ export async function runWorkContinuation(options: WorkContinuationOptions = {})
     } else {
       render = await editorialRenderFor(db, address, "cut", candidateId);
     }
+    // What the finished render made eligible, read before the finishing act below runs. The wake after the render queues it, so it is waited for.
+    const openWork = async () => (await readAgentWorkIndex(db, address)).open.map((entry) => ({ kind: entry.kind, stageId: entry.stageId, state: entry.state }));
+    let workAfterRender = await openWork();
+    if (options.editorialGroup !== false) {
+      const queuedBy = Date.now() + 30_000;
+      while (!workAfterRender.some((entry) => entry.kind === "read" && entry.stageId === "cut" && entry.state === "queued") && Date.now() < queuedBy) { await pause(300); workAfterRender = await openWork(); }
+    }
     let staleReelRevision: number | null = null;
     let reelMade = false;
     if (options.editorialGroup !== false) {
@@ -367,7 +376,7 @@ export async function runWorkContinuation(options: WorkContinuationOptions = {})
       candidateId, workState: done.state, render, launches: launched.filter((id) => id === render?.renderId).length, mailed, confirmStatus: confirmed.status,
       terminalWrites, missingFeed, staleReelRevision, reelMade, reelRevision: finalReel?.revision.revision ?? null,
       googleReads: watch.googleReads(), renderClientCalls: watch.renderClientCalls(), remoteConnects: watch.remoteConnects(),
-      renderRouteRequests, served: [...served],
+      renderRouteRequests, served: [...served], workAfterRender,
     };
   } finally {
     try {
