@@ -4,7 +4,7 @@ import { isRecord } from "../../packages/bridge/src/validation.ts";
 import type { StateDatabase } from "../../packages/pipeline/src/hosted/production-state.ts";
 import { studioDigest } from "../../packages/pipeline/src/hosted/studio/contract.ts";
 import { STUDIO_GATE_RELEASE } from "../../packages/pipeline/src/hosted/studio/release-data.ts";
-import { parseStudioReleaseIncarnation, STUDIO_RELEASE_INCARNATION_PATH, studioReleaseIncarnationId } from "../../packages/pipeline/src/hosted/studio/hold-writer-cutover.ts";
+import { parseStudioReleaseDrained, parseStudioReleaseIncarnation, STUDIO_RELEASE_DRAINED_PATH, STUDIO_RELEASE_INCARNATION_PATH, studioReleaseIncarnationId } from "../../packages/pipeline/src/hosted/studio/hold-writer-cutover.ts";
 import { studioReleaseRefreshPath } from "../../packages/pipeline/src/hosted/studio/work-index.ts";
 
 /**
@@ -84,20 +84,25 @@ export async function latestSweepReport(input: {
   return null;
 }
 
-/** Where one release's refresh scan stands: not started, finished a quiet cycle, or still working through accounts and retries. `incarnation` is the one that wrote the cursor. */
+/**
+ * Where one release's refresh scan stands: not started, finished a quiet cycle, or still working through accounts and retries. `incarnation` is the one that wrote the cursor.
+ * `owed` is the number of checks the scan left owed (the cursor's `owed` count, work-index.ts); a cursor that carries no `owed` field reads as 0, and one that carries a value
+ * that is not a whole number is refused.
+ */
 export async function releaseRefreshCursor(db: StateDatabase, releaseKey: string): Promise<{
   readonly state: "absent" | "complete" | "partial";
   readonly cycle: number;
   readonly refreshed: number;
   readonly pending: number;
   readonly waiting: number;
+  readonly owed: number;
   readonly incarnation: string | null;
 }> {
   const stored = await db.get<unknown>(studioReleaseRefreshPath(releaseKey));
-  if (stored === null) return { state: "absent", cycle: 0, refreshed: 0, pending: 0, waiting: 0, incarnation: null };
+  if (stored === null) return { state: "absent", cycle: 0, refreshed: 0, pending: 0, waiting: 0, owed: 0, incarnation: null };
   if (!isRecord(stored)) throw new Error("releaseRefreshCursor: the stored cursor is not an object");
   // The first cursor format carried no counts; its scan restarts under the second, so it reads as not complete.
-  if (stored["format"] === "studio-release-refresh-v1") return { state: "partial", cycle: 0, refreshed: 0, pending: 0, waiting: 0, incarnation: null };
+  if (stored["format"] === "studio-release-refresh-v1") return { state: "partial", cycle: 0, refreshed: 0, pending: 0, waiting: 0, owed: 0, incarnation: null };
   const { format, releaseKey: storedKey, cycle, refreshed, pending, waiting, complete, incarnation } = stored;
   if (format !== "studio-release-refresh-v2" || storedKey !== releaseKey || typeof complete !== "boolean"
     || typeof cycle !== "number" || !Number.isSafeInteger(cycle) || typeof refreshed !== "number" || !Number.isSafeInteger(refreshed)
@@ -105,11 +110,19 @@ export async function releaseRefreshCursor(db: StateDatabase, releaseKey: string
     || typeof waiting !== "number" || !Number.isSafeInteger(waiting) || typeof incarnation !== "string") {
     throw new Error("releaseRefreshCursor: the stored cursor is not a release refresh cursor for this key");
   }
-  return { state: complete ? "complete" : "partial", cycle, refreshed, pending, waiting, incarnation };
+  const owed = stored["owed"] === undefined ? 0 : stored["owed"];
+  if (typeof owed !== "number" || !Number.isSafeInteger(owed)) throw new Error("releaseRefreshCursor: the stored cursor is not a release refresh cursor for this key");
+  return { state: complete ? "complete" : "partial", cycle, refreshed, pending, waiting, owed, incarnation };
 }
 
 /** The release incarnation the deploy's revoke step recorded: the release key it started under and its id. Null when none is recorded or it does not parse. */
 export async function releaseIncarnation(db: StateDatabase): Promise<{ readonly releaseKey: string; readonly id: string } | null> {
   const parsed = parseStudioReleaseIncarnation(await db.get<unknown>(STUDIO_RELEASE_INCARNATION_PATH));
   return parsed === null ? null : { releaseKey: parsed.releaseKey, id: studioReleaseIncarnationId(parsed) };
+}
+
+/** The release the deploy's drain step recorded as drained (studioHold/releaseDrained): the incarnation it names. Null when none is recorded or it does not parse. */
+export async function releaseDrained(db: StateDatabase): Promise<{ readonly incarnation: string } | null> {
+  const parsed = parseStudioReleaseDrained(await db.get<unknown>(STUDIO_RELEASE_DRAINED_PATH));
+  return parsed === null ? null : { incarnation: parsed.incarnation };
 }

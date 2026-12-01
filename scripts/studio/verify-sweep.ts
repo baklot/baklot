@@ -1,7 +1,7 @@
 import { createRequire } from "node:module";
 import { FirestoreStateDatabase } from "../../packages/pipeline/src/hosted/firestore-state.ts";
 import type { StateDatabase } from "../../packages/pipeline/src/hosted/production-state.ts";
-import { latestSweepReport, releaseIncarnation, releaseRefreshCursor, runGcloud, type GcloudRunner, type StudioSweepReport } from "./live-facts.ts";
+import { latestSweepReport, releaseDrained, releaseIncarnation, releaseRefreshCursor, runGcloud, type GcloudRunner, type StudioSweepReport } from "./live-facts.ts";
 
 /**
  * Proves, after a rollout, that the Cloud Scheduler reached the new revision and that the revision's sweep runs the release refresh.
@@ -86,6 +86,10 @@ export async function verifySweep(input: VerifySweepInput, deps: VerifySweepDeps
       if (incarnation.releaseKey !== input.releaseKey) {
         return { ok: false, lines: [`FAIL sweep: the store's release incarnation ${incarnation.id} names ${incarnation.releaseKey}, not the release ${input.releaseKey} this checkout generates`] };
       }
+      const drained = await releaseDrained(store.db);
+      if (drained === null || drained.incarnation !== incarnation.id) {
+        return { ok: false, lines: [`FAIL sweep: the deploy's drain step has not recorded incarnation ${incarnation.id} as drained`] };
+      }
       const cursor = await releaseRefreshCursor(store.db, input.releaseKey);
       if (cursor.state === "absent") {
         return { ok: false, lines: [`FAIL sweep: revision ${input.revision} ran a sweep but wrote no release refresh cursor for ${input.releaseKey}`] };
@@ -93,7 +97,7 @@ export async function verifySweep(input: VerifySweepInput, deps: VerifySweepDeps
       if (cursor.incarnation !== incarnation.id) {
         return { ok: false, lines: [`FAIL sweep: the release refresh cursor for ${input.releaseKey} belongs to incarnation ${cursor.incarnation ?? "none"}, not the recorded ${incarnation.id}`] };
       }
-      return { ok: true, lines: [`PASS sweep: revision ${input.revision} ran release refresh (incarnation ${incarnation.id}, cursor ${cursor.state}, refreshed ${cursor.refreshed}, pending ${cursor.pending}, waiting for owner ${cursor.waiting})`] };
+      return { ok: true, lines: [`PASS sweep: revision ${input.revision} ran release refresh (incarnation ${incarnation.id}, drained, cursor ${cursor.state}, refreshed ${cursor.refreshed}, left owed ${cursor.owed}, pending ${cursor.pending}, waiting for owner ${cursor.waiting})`] };
     } finally { await store.close().catch(() => undefined); }
   };
   let storeError = "the store could not be read";
