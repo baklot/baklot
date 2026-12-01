@@ -148,4 +148,16 @@ describe("the runner's output cap", () => {
     expect(outputLimit("ffmpeg", "shared-mark-scale")).toBe(4 * MiB);
     expect(outputLimit("ffprobe", "l-edit-signalstats")).toBe(4 * MiB);
   });
+
+  test("the master's two ebur128 passes and the editorial meter have the per-frame budget, so a long program the master accepts is measured", () => {
+    // A two-hour program at 30 fps is within the 216,000-frame bound the master accepts; the meter logs ten lines a second, about 200 bytes each with ffmpeg's prefix.
+    const twoHours = 2 * 3600 * 10 * 200;
+    expect(twoHours).toBeGreaterThan(4 * MiB);
+    const commands = loadStudioToolRegistry().commands;
+    for (const id of ["loudness", "loudness-range", "l-edit-ebur128"]) {
+      const command = commands.find((item) => item.tool === "ffmpeg" && item.id === id);
+      expect({ id, logsEbur128: command?.argv.some((part) => typeof part === "string" && part.includes("ebur128")) }).toEqual({ id, logsEbur128: true });
+      expect({ id, fits: outputLimit("ffmpeg", id) >= twoHours }).toEqual({ id, fits: true });
+    }
+  });
 });

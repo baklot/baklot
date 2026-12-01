@@ -8,7 +8,7 @@ import { isImportedState } from "../imported-kind.ts";
 import { readStudioResumeHold, StudioWorkStopped, type StudioResumeItem } from "../resume-hold.ts";
 import { studioMastersStart } from "./masters.ts";
 import { studioPackageStart } from "./package.ts";
-import { advanceStudioDeliveryWork, readLatestStudioDeliveryWork, type StudioResumeDelivery } from "./work.ts";
+import { advanceStudioDeliveryWork, readLatestStudioDeliveryWork, studioDeliveryLaunchInFlight, type StudioResumeDelivery } from "./work.ts";
 
 export interface StudioDeliveryResumeRecord {
   readonly format: "studio-delivery-resume-v1";
@@ -105,6 +105,9 @@ export async function resumeStudioDeliveryWork(rt: StudioRuntime, address: Studi
       return "done";
     }
     await advanceStudioDeliveryWork(rt, address, { kind: "resume", holdId, person: hold.release.by, entries: record.entries }, { expectedEpoch: holdId });
+    // Another dispatcher may hold a live claim on a reviewed record it has not yet launched. The wake stays pending: if that dispatcher died, the sweep after
+    // its claim lapses launches the record; closing the wake now would leave nothing to do it.
+    if (await studioDeliveryLaunchInFlight(rt.db, address, record.entries, (rt.clock ?? Date.now)())) return "deferred";
     return "done";
   } catch (error) {
     if (error instanceof StudioWorkStopped) return "deferred";

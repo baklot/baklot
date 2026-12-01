@@ -504,6 +504,8 @@ interface StageProjection {
   readonly engine: EngineStatus | null;
   readonly version: number | null;
   readonly status: StudioStageStatus;
+  /** A prepared Release whose binding and own prerequisites hold: its other stages are checked once every stage is projected. */
+  readonly releasePending?: true;
   readonly deliveryWork: { readonly state: string; readonly workId: string | null } | null;
 }
 interface StudioProjection {
@@ -753,6 +755,7 @@ async function projectOnce(rt: StudioRuntime, address: StudioAddress, person: St
     // Placed checks bind existing work but are not, by themselves, a stage's work to accept.
     const readinessBinding = binding.artifacts.length === 0 && binding.evidence.length > 0
       ? await stageBindingFrom(db, address, source, definition, relocationScope, false) : binding;
+    let releasePending = false;
     let baseStatus = studioStageStatusOf(definition, notApplicable, engine, current, readinessBinding, version, production, person, options.reads.agentGrants, options.timeZone, [], [], scope.medium);
     if (module.status !== undefined && notApplicable === null && (definition.id === "release" || definition.id === "package" || !["failed", "held", "stale", "running", "waiting_provider", "waiting_agent", "cancelled"].includes(engine?.status ?? ""))) {
       const moduleStatus = await module.status({ db, address, definition, production, timeZone: options.timeZone, now: (rt.clock ?? Date.now)() });
@@ -782,6 +785,7 @@ async function projectOnce(rt: StudioRuntime, address: StudioAddress, person: St
         }
       }
       const currentRelease = releaseStatus && (current !== null || pendingRelease);
+      releasePending = pendingRelease;
       baseStatus = studioStageStatusOf(definition, notApplicable, own ? null : engine, current, readinessBinding, version, production, person, options.reads.agentGrants, options.timeZone, [], [], scope.medium, currentRelease ? null : blockedRelease ?? moduleStatus);
     }
     const status = studioSoundScreeningStatus(baseStatus, scope.medium, definition.id, version);
@@ -794,9 +798,22 @@ async function projectOnce(rt: StudioRuntime, address: StudioAddress, person: St
     }
     return {
       definition, notApplicable, binding, artifacts, source: source.source, callsHead, watchCallsHead, calls,
-      notesHead: selected === definition.id ? notesHead : null, notes, decisionStage, decisionView, current, engine, version, status, deliveryWork
+      notesHead: selected === definition.id ? notesHead : null, notes, decisionStage, decisionView, current, engine, version, status, deliveryWork,
+      ...(releasePending ? { releasePending: true as const } : {})
     };
   }));
+  // A prepared Release is Waiting for you only if the stages readiness reads are still accepted: the same projected stamps, the same line.
+  if (projections.some((item) => item.releasePending === true)) {
+    const { studioReleaseWaitingLine } = await import("./delivery/release.ts");
+    const stamps = new Map(projections.map((item) => [item.definition.id, item.status.stamp] as const));
+    const waiting = studioReleaseWaitingLine(stamps);
+    if (waiting !== null) {
+      const index = projections.findIndex((item) => item.releasePending === true);
+      const held: StudioStageStatus = { stamp: "held", word: "Held", line: waiting, links: [], engine: null };
+      const { releasePending: _pending, ...rest } = projections[index]!;
+      projections[index] = { ...rest, status: held };
+    }
+  }
   return { registry, source, production, placement, spend, title, brief, scope, stages: new Map(projections.map((item) => [item.definition.id, item])) };
 }
 

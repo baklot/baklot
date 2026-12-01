@@ -489,6 +489,14 @@ describe("release authority against a ready production", () => {
   expect(details.delivery?.files).toEqual([]);
   // The full projection refuses outright on the same persisted disagreement: it shows nothing.
   await expect(studioStageView(rt, ADDRESS, owner, "destinations", options())).rejects.toThrow("out of step");
+  // A corrupt release is not an unfrozen one: the shared record stays locked against writes whose own pointer and index agree.
+  const cast = await readStudioArtifact(db, { ...ADDRESS, artifactId: "cast" });
+  if (!cast || !cast.content || typeof cast.content !== "object" || Array.isArray(cast.content)) throw new Error("fixture has no cast");
+  const castContent = structuredClone(cast.content) as Record<string, Json>;
+  const members = castContent.members as Record<string, Json>[];
+  members[0]!.name = `${members[0]!.name} revised`;
+  await expect(writeStudioLayerArtifacts(db, ACCOUNT, [{ layer, artifactId: "cast", type: "cast", baseRevision: cast.pointer.revision,
+   content: castContent, author: owner, origin: "human_edit", summary: "Production cast" }])).rejects.toMatchObject({ failures: expect.arrayContaining([{ field: "artifact", reason: "A released production keeps its existing documents." }]) });
  }, 240_000);
 
  for (const input of ["finished-cut", "program-mix", "captions", "script", "deliverables", "edit-decision"] as const) {
@@ -961,6 +969,22 @@ describe("release authority against a ready production", () => {
    page: { stamp: "held", word: "Held", line: reason }, frame: { stamp: "held", word: "Held" },
   });
   expect(blocked.page.call).toMatchObject({ kind: "waiting", line: reason });
+
+  // A stage Release reads goes stale after prepare while the prepared binding still holds: only assembly instrument pins move (Mix and Final checks
+  // read them). Release is Held with readiness's own line on the page and the frame, not Waiting for you.
+  const stageRt = fork();
+  await prepare(stageRt);
+  expect((await status(stageRt)).page.status.word).toBe("Waiting for you");
+  const assemblyPins = ["audio-cohesion-rendered-mix", "loudness-measured", "archive-matches-request", "conformance-to-locked-edit", "caption-timing-vs-narration-cues", "text-integrity-titled-windows"];
+  const instruments = Object.fromEntries(Object.entries(release.instruments).map(([name, entry]) => [name, assemblyPins.includes(name) ? { ...entry, implementationDigest: studioDigest(`moved-${name}`) } : entry]));
+  const moved = { ...options(), reads: { release: { ...release, instruments }, agentGrants: [] } };
+  const staleView = await readStudioStageView(stageRt, ADDRESS, owner, "release", moved);
+  const staleFrame = (await readStudioProductionFrame(stageRt, ADDRESS, owner, moved)).phases.flatMap((phase) => phase.stages).find((stage) => stage.id === "release");
+  const readiness = await studioReleaseReadiness(stageRt, ADDRESS, owner, moved.reads);
+  expect(readiness.ready).toBe(false);
+  expect({ page: [staleView.status.stamp, staleView.status.word, staleView.status.line], frame: [staleFrame?.stamp, staleFrame?.word] }).toEqual({
+   page: ["held", "Held", readiness.why ?? ""], frame: ["held", "Held"],
+  });
 
   await record(runtime, await prepare(runtime));
   expect(await readStudioRelease(db, ADDRESS)).not.toBeNull();

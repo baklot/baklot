@@ -8,7 +8,7 @@ import type { StudioAddress } from "../controller-core.ts";
 import { isStudioState } from "../kind.ts";
 import { isImportedState } from "../imported-kind.ts";
 import { assertStudioWorkActive, readStudioWorkFence, StudioWorkStopped } from "../resume-hold.ts";
-import { recordStudioReads, studioReadFenceHolds } from "../read-fence.ts";
+import { recordStudioReads, studioReadFenceHolds, type StudioReadRecorder } from "../read-fence.ts";
 import { studioMastersStart, runStudioMastersWork } from "./masters.ts";
 import { studioPackageStart, runStudioPackageWork } from "./package.ts";
 import { StudioDeliveryFailure } from "./failure.ts";
@@ -88,6 +88,14 @@ function dispatchHeld(work: DeliveryWork, now: number): boolean {
 function dispatchClaim(now: number): NonNullable<DeliveryWork["lease"]> {
   return { owner: "studio-delivery", claimId: randomUUID(), until: new Date(now + DISPATCH_MS).toISOString() };
 }
+/** True while a named record is queued, unacknowledged, and its dispatch claim has not lapsed: some dispatcher may still be about to launch it. */
+export async function studioDeliveryLaunchInFlight(db: Reader, address: StudioAddress, entries: readonly { readonly kind: "masters" | "package"; readonly inputDigest: string }[], now: number): Promise<boolean> {
+  for (const entry of entries) {
+    const work = await readLatestStudioDeliveryWork(db, address, entry.kind);
+    if (work !== null && work.inputDigest === entry.inputDigest && work.state === "queued" && work.launchAccepted !== true && dispatchHeld(work, now)) return true;
+  }
+  return false;
+}
 /** Queued work needs a launch when none was acknowledged and no unexpired claim is in flight, or when an acknowledged launch never claimed it. */
 export function studioDeliveryLaunchNeeded(work: DeliveryWork, now: number): boolean {
   return (work.launchAccepted !== true && !dispatchHeld(work, now)) || now - Date.parse(work.updatedAt) > RESTART_MS;
@@ -152,6 +160,28 @@ function actId(act: StudioDeliveryAct): string {
     case "resume": return act.holdId;
   }
 }
+/**
+ * The runtime Make again's selectors run on. Point reads and action-collection queries through the recording database are fenced (the documents of each
+ * query's actions are point reads checked inside the queue transaction; the query's membership is checked again just before it, since a transaction cannot
+ * re-query); the clock and release are given. A read the fence cannot pin, the media port or any other runtime port, throws instead of being left outside
+ * it, as the Release admission does (read-fence.ts).
+ */
+export function fencedSelectionRuntime(rt: StudioRuntime, recorder: StudioReadRecorder): StudioRuntime {
+  const unpinned = (what: string): never => { throw new Error(`delivery selection cannot fence ${what}`); };
+  const db = new Proxy(recorder.db, {
+    get(target, property, receiver) {
+      if (property === "get" || property === "transaction" || property === "listActions") return Reflect.get(target, property, receiver);
+      return unpinned(`a read of the database through ${String(property)}`);
+    },
+  });
+  return new Proxy(rt, {
+    get(target, property, receiver) {
+      if (property === "db") return db;
+      if (property === "clock" || property === "release") return Reflect.get(target, property, receiver);
+      return unpinned(`the runtime's ${String(property)}`);
+    },
+  });
+}
 export async function advanceStudioDeliveryWork(rt: StudioRuntime, address: StudioAddress, act: StudioDeliveryAct, options: { readonly expectedEpoch?: string | null; readonly expectedWorkId?: string; readonly starts?: { readonly masters: typeof studioMastersStart; readonly package: typeof studioPackageStart } } = {}): Promise<readonly string[]> {
   if (act.kind === "request" || (act.kind === "again" && act.stageId === "archive")) throw new Error("delivery export is not built here");
   const production = await rt.db.get<Production>(hostedProductionPath(address.accountId, address.productionId));
@@ -161,7 +191,7 @@ export async function advanceStudioDeliveryWork(rt: StudioRuntime, address: Stud
   const kinds = ["masters", "package"] as const;
   // Make again records what selection reads, to carry that source fence into its queue transaction.
   const selection = options.expectedWorkId === undefined ? null : recordStudioReads(rt.db, address);
-  const selecting: StudioRuntime = selection === null ? rt : { ...rt, db: selection.db };
+  const selecting: StudioRuntime = selection === null ? rt : fencedSelectionRuntime(rt, selection);
   const candidates = await Promise.all(kinds.map((kind) => {
     if (act.kind === "resume" && !act.entries.some((entry) => entry.kind === kind)) return null;
     if (act.kind === "again" && act.stageId !== (kind === "masters" ? "master-spec" : "package")) return null;
@@ -173,6 +203,8 @@ export async function advanceStudioDeliveryWork(rt: StudioRuntime, address: Stud
     if (!candidate || (act.kind === "resume" && !act.entries.some((entry) => entry.kind === kind && entry.inputDigest === candidate.inputDigest))) continue;
     const now = (rt.clock ?? Date.now)();
     const stamp = new Date(now).toISOString();
+    // An action query's membership cannot be re-read inside a transaction: it is checked here, just before it (the actions' own documents are checked inside).
+    if (selection !== null && !await studioReadFenceHolds({ get: (path) => rt.db.get(path) }, selection.fence(), { database: rt.db, phase: "external", mediaPresence: { present: "media" in rt, defined: rt.media !== undefined } })) throw new StateConflict("view_changed");
     const result = await rt.db.transaction(async (tx) => {
       await assertStudioWorkActive(tx, address, epoch);
       const head = await readHead(tx, address);
@@ -188,10 +220,12 @@ export async function advanceStudioDeliveryWork(rt: StudioRuntime, address: Stud
       if (same && previous.state === "failed" && act.kind !== "again") return { id: previous.workId, start: false, queued: false, answer: false, claim: null };
       if (same && (previous.epoch ?? null) === epoch && (previous.state === "queued" || previous.state === "running")) {
         const restart = previous.state === "queued" ? studioDeliveryLaunchNeeded(previous, now) : !previous.lease || Date.parse(previous.lease.until) <= now;
-        const claim = restart && previous.state === "queued" ? dispatchClaim(now) : null;
+        // A restart of running work whose worker lease expired also takes a dispatch claim, and the record goes back to queued: the stale worker then loses its claim
+        // (it can neither write nor settle), and the next job claims the work only through the queue.
+        const claim = restart ? dispatchClaim(now) : null;
         if (restart) {
           const { launchAccepted: _launchAccepted, ...pending } = previous;
-          tx.set(recordPath(address, previous.workId), checked({ ...pending, ...(claim === null ? {} : { lease: claim }), updatedAt: stamp }));
+          tx.set(recordPath(address, previous.workId), checked({ ...pending, state: "queued", runner: null, lease: claim, updatedAt: stamp }));
         }
         return { id: previous.workId, start: restart, queued: false, answer: act.kind === "again", claim: claim?.claimId ?? null };
       }

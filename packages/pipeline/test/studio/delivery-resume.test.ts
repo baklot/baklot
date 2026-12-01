@@ -138,6 +138,30 @@ describe("delivery Resume hand-off", () => {
     expect(await readStudioResumeHold(db, ADDRESS)).toMatchObject({ state: "released", wake: "done" });
   }, 75_000);
 
+  test("the wake stays pending while a dead dispatcher's claim is live, and a sweep after it lapses launches the reviewed record", async () => {
+    const { db, rt, oldId, launches } = await queuedAndPaused();
+    const view = await readStudioResumeView(rt, ADDRESS, owner, allow);
+    await resumeStudioProduction(rt, ADDRESS, owner, view, allow);
+    // A dispatcher commits the queued record under its claim and dies before its launch is answered.
+    const started = Promise.withResolvers<void>();
+    const dying = { ...rt, delivery: { ...rt.delivery!, jobs: { start: async () => { started.resolve(); return Promise.withResolvers<boolean>().promise; } } } } as StudioRuntime;
+    void resumeStudioDeliveryWork(dying, ADDRESS, view.holdId);
+    await started.promise;
+    const queued = await readLatestStudioDeliveryWork(db, ADDRESS, "masters");
+    expect(queued).toMatchObject({ state: "queued", epoch: view.holdId, lease: { owner: "studio-delivery" } });
+    expect(queued?.launchAccepted).toBeUndefined();
+    // A real sweep before the claim lapses launches nothing and leaves the wake pending.
+    await nudgeStudioWork(wakeRuntime(rt), ADDRESS, { budgetMs: 10_000 });
+    expect(await readStudioResumeHold(db, ADDRESS)).toMatchObject({ state: "released", wake: "pending" });
+    expect(launches).toEqual([oldId]);
+    // After it lapses, the same sweep launches the same record and closes the wake.
+    const later = { ...rt, clock: () => clock() + 61_000 } as StudioRuntime;
+    await nudgeStudioWork(wakeRuntime(later), ADDRESS, { budgetMs: 10_000 });
+    expect(launches).toEqual([oldId, queued!.workId]);
+    expect(await readLatestStudioDeliveryWork(db, ADDRESS, "masters")).toMatchObject({ workId: queued!.workId, launchAccepted: true });
+    expect(await readStudioResumeHold(db, ADDRESS)).toMatchObject({ state: "released", wake: "done" });
+  }, 75_000);
+
   test("nothing due produces no delivery row or record and the wake completes", async () => {
     const db = new MemoryStateDatabase();
     await seedStudioStarter(db, ADDRESS, owner, { clock });

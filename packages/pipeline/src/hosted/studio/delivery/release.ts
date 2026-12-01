@@ -33,6 +33,14 @@ function joined(words: readonly string[]): string {
  return words.length < 2 ? words.join("") : `${words.slice(0, -1).join(", ")} and ${words[words.length - 1]}`;
 }
 
+/** The line for the stages Release reads that are not accepted, from their stamps (the page and the frame project the same stamps), or null when all are. */
+export function studioReleaseWaitingLine(stamps: ReadonlyMap<StageId, StageStamp>): string | null {
+ const registry = loadStudioStageRegistry();
+ const depends = [...(registry.byId.release.flow.gate ?? []), "master-spec" as const] as readonly StageId[];
+ const waiting = depends.filter((id) => (stamps.get(id) ?? "pending") !== "passed").map((id) => RELEASE_STAGE_NAMES[id] ?? registry.byId[id]?.label ?? id);
+ return waiting.length > 0 ? `Release waits for ${joined(waiting)}.` : null;
+}
+
 /** The first unmet condition of a release, in the order the person reads it, and the stamps it was read from. */
 export async function studioReleaseReadiness(rt: StudioRuntime, address: StudioAddress, _person: StudioPerson, reads: StudioReads): Promise<StudioReleaseReadiness> {
  const registry = loadStudioStageRegistry();
@@ -42,8 +50,8 @@ export async function studioReleaseReadiness(rt: StudioRuntime, address: StudioA
  const frame = await readStudioProductionFrame(rt, address, { kind: "person", accountId: address.accountId }, { reads, hasPasskey: true, timeZone: "UTC" });
  const stamps = new Map(frame.phases.flatMap((phase) => phase.stages.map((stage) => [stage.id as StageId, stage.stamp] as const)));
  const stamped = depends.map((id) => ({ id, stamp: stamps.get(id) ?? ("pending" as StageStamp) }));
- const waiting = stamped.filter((item) => item.stamp !== "passed").map((item) => RELEASE_STAGE_NAMES[item.id] ?? registry.byId[item.id]?.label ?? item.id);
- if (waiting.length > 0) return { ready: false, why: `Release waits for ${joined(waiting)}.`, stamps: stamped };
+ const waiting = studioReleaseWaitingLine(stamps);
+ if (waiting !== null) return { ready: false, why: waiting, stamps: stamped };
  const why = await studioReleasePrerequisiteWhy(rt, address, reads);
  return why === null ? { ready: true, why: null, stamps: stamped } : { ready: false, why, stamps: stamped };
 }

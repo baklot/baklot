@@ -1,6 +1,6 @@
 import { describe, expect, test } from "bun:test";
 import { MemoryStateDatabase } from "../../src/hosted/memory-state.ts";
-import { hostedProductionPath, type StateTransaction } from "../../src/hosted/production-state.ts";
+import { hostedAccountKey, hostedActionPath, hostedProductionPath, type StateTransaction } from "../../src/hosted/production-state.ts";
 import { STUDIO_ADMISSION, STUDIO_STATE_FORMAT } from "../../src/hosted/studio/kind.ts";
 import type { StudioRuntime } from "../../src/hosted/studio/contract.ts";
 import type { StudioDeliveryLease } from "../../src/hosted/studio/delivery/work.ts";
@@ -273,6 +273,25 @@ describe("delivery work", () => {
     expect(await readLatestStudioDeliveryWork(db, address, "masters")).toMatchObject({ workId: id, inputDigest: digest, state: "failed" });
     expect(calls).toEqual([id!]);
   });
+  test("Make again's selection fails closed on a read it cannot pin, and fences an action query's membership", async () => {
+    const { rt, db, calls } = await setup();
+    const [id] = await advanceStudioDeliveryWork(rt, address, act);
+    run = async () => { throw new StudioDeliveryFailure("store_failed", "write failed"); };
+    expect((await runStudioDeliveryWork(rt, address, id!, { runner: "runner" })).state).toBe("failed");
+    const again = { kind: "again", stageId: "master-spec", person } as const;
+    // A selector that reaches for the media port (or any runtime port other than the database, clock and release) is refused, not left outside the fence.
+    const throughMedia = { masters: async (selecting: StudioRuntime) => { void selecting.media; return { inputDigest }; }, package: async () => null };
+    await expect(advanceWork(rt, address, again, { starts: throughMedia, expectedWorkId: id! })).rejects.toThrow("delivery selection cannot fence the runtime's media");
+    // A selector that queries actions is fenced: an action that appears after the query and before the commit is a changed view.
+    const querying = { masters: async (selecting: StudioRuntime) => {
+      await selecting.db.listActions(hostedAccountKey(address.accountId), address.productionId);
+      await db.transaction(async (tx) => tx.set(hostedActionPath(address.accountId, "late"), { id: "late", productionId: address.productionId, kind: "test", paid: false, payload: null, fingerprint: "f", status: "pending" }));
+      return { inputDigest };
+    }, package: async () => null };
+    await expect(advanceWork(rt, address, again, { starts: querying, expectedWorkId: id! })).rejects.toThrow("view_changed");
+    expect(await readLatestStudioDeliveryWork(db, address, "masters")).toMatchObject({ workId: id, state: "failed" });
+    expect(calls).toEqual([id!]);
+  });
   test("a second advance while the first launch is unacknowledged starts nothing; the claim lapses and is released", async () => {
     const { rt, db, calls } = await setup();
     const held = Promise.withResolvers<void>();
@@ -304,6 +323,46 @@ describe("delivery work", () => {
     other.advance(60_001);
     expect(await advanceStudioDeliveryWork(other.rt, address, act)).toEqual([other.calls[0]!]);
     expect(other.calls).toEqual([other.calls[0]!, other.calls[0]!]);
+  });
+  test("a slow first dispatch that succeeds after a second has started does not do the work twice: one worker runs it, the other exits, one set of outputs", async () => {
+    const { rt, db, advance } = await setup();
+    let executions = 0;
+    run = async () => { executions++; return { kind: "masters", masters: [] }; };
+    const settled: string[] = [];
+    const slow = Promise.withResolvers<void>();
+    const firstStarted = Promise.withResolvers<void>();
+    let starts = 0;
+    const dispatching = { ...rt, delivery: { ...rt.delivery!, jobs: { start: async ({ workId }: { workId: string }) => {
+      const mine = ++starts;
+      if (mine === 1) { firstStarted.resolve(); await slow.promise; }
+      const result = await runStudioDeliveryWork(dispatching, address, workId, { runner: `job-${mine}` });
+      settled.push(`${mine}:${result.state}:${result.runner}`);
+      return true;
+    } } } } as StudioRuntime;
+    const first = advanceStudioDeliveryWork(dispatching, address, act);
+    await firstStarted.promise;
+    // The first dispatch is still waiting when its claim lapses: a later advance starts the same work id, and that job runs it to the end.
+    advance(60_001);
+    const [id] = await advanceStudioDeliveryWork(dispatching, address, act);
+    expect(starts).toBe(2);
+    expect(await readLatestStudioDeliveryWork(db, address, "masters")).toMatchObject({ workId: id, state: "finished", runner: "job-2" });
+    // The slow first dispatch now gets through: it finds the work settled and exits without running it, writing it or changing the record.
+    const finished = await readLatestStudioDeliveryWork(db, address, "masters");
+    slow.resolve();
+    await first;
+    expect(executions).toBe(1);
+    expect(settled).toEqual(["2:finished:job-2", "1:finished:job-2"]);
+    expect(await readLatestStudioDeliveryWork(db, address, "masters")).toEqual(finished);
+  });
+  test("running work whose worker lease expired is restarted under a dispatch claim, and the stale worker can no longer settle it", async () => {
+    const { rt, db, calls, advance } = await setup();
+    const [id] = await advanceStudioDeliveryWork(rt, address, act);
+    run = async (lease) => { advance(15 * 60_000 + 1); await lease.assertHeld(); return { kind: "masters", masters: [] }; };
+    await expect(runStudioDeliveryWork(rt, address, id!, { runner: "expired" })).rejects.toBeInstanceOf(StudioDeliveryClaimLost);
+    expect((await readLatestStudioDeliveryWork(db, address, "masters"))?.state).toBe("running");
+    expect(await advanceStudioDeliveryWork(rt, address, act)).toEqual([id!]);
+    expect(calls).toEqual([id!, id!]);
+    expect(await readLatestStudioDeliveryWork(db, address, "masters")).toMatchObject({ workId: id, state: "queued", runner: null, launchAccepted: true, lease: null });
   });
   test("a refused launch releases its claim; Make again and the next act recover it without a Resume wake", async () => {
     const { rt, db, calls } = await setup(false);

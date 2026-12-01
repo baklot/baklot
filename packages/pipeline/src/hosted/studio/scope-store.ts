@@ -20,7 +20,7 @@ import { STUDIO_STARTER } from "./starter.ts";
 import { parseStudioTitle, studioTitlePath } from "./title.ts";
 import type { StudioAddress } from "./controller-core.ts";
 import { assertStudioWorkActive } from "./resume-hold.ts";
-import { readCurrentStudioSharedFreeze } from "./shared-freeze.ts";
+import { studioSharedFreezeHoldsWrites } from "./shared-freeze.ts";
 
 export type { StudioLayer } from "../../../../core/src/studio/shared-freeze.ts";
 export type StudioWriteLayer = StudioLayer | { readonly kind: "production"; readonly productionId: string };
@@ -214,7 +214,7 @@ async function prepareLayerRefusals(db: StateDatabase, accountId: string, writes
   const targets = new Set(fenceTargets ? writes.flatMap((write) => write.layer.kind === "production" ? [write.layer.productionId] : []) : []);
   for (const productionId of targets) {
     await capture(hostedProductionPath(accountId, productionId));
-    if (await readCurrentStudioSharedFreeze(freezeReader, { accountId, productionId }) !== null) {
+    if (await studioSharedFreezeHoldsWrites(freezeReader, { accountId, productionId })) {
       failures.push({ field: "artifact", reason: "A released production keeps its existing documents." });
     }
   }
@@ -311,7 +311,7 @@ async function prepareLayerRefusals(db: StateDatabase, accountId: string, writes
         const production = await capture(productionPath) as Production | null;
         if (production === null || (production.status !== "active" && production.status !== "awaiting_review")) continue;
         // Use the same captured freeze reader for both explicit targets and other consumers.
-        if (await readCurrentStudioSharedFreeze(freezeReader, { accountId, productionId: placement.productionId }) !== null) continue;
+        if (await studioSharedFreezeHoldsWrites(freezeReader, { accountId, productionId: placement.productionId })) continue;
         const layer: StudioWriteLayer = { kind: "production", productionId: placement.productionId };
         const contents = (await peerContents(layer, write)).filter((content) => conflicts(write.type, write.content, content, (name) => name).length > 0);
         if (contents.length === 0) continue;

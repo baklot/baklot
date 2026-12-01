@@ -119,9 +119,9 @@ const MAX_OUTPUT = 4 * 1024 * 1024;
  * with ffmpeg 8.1.2: levels (two metadata filters) print about 494 KB a minute at 30 fps, so about 988 KB at 60 fps; scene
  * scores, printed on stdout, about 118 KB a minute at 30 fps and 237 KB at 60 fps (ffmpeg 7.1.5 prints the same bytes); loudness
  * about 97 KB a minute at any rate. At 256 MiB the runner reads about 4.5 hours of 60 fps levels, 19 hours of 60 fps scene scores
- * and 46 hours of loudness. The render keeps a summary of the scene scores, so its outcome does not grow with the cut. A longer cut
+ * and 46 hours of loudness (the padded range pass prints the same one line per 100 ms). The render keeps a summary of the scene scores, so its outcome does not grow with the cut. A longer cut
  * fails with the output limit. */
-const PER_FRAME_OUTPUT: Readonly<Record<string, true>> = { "l-edit-ebur128": true, "l-edit-scdet": true, "l-edit-signalstats": true, "loudness": true };
+const PER_FRAME_OUTPUT: Readonly<Record<string, true>> = { "l-edit-ebur128": true, "l-edit-scdet": true, "l-edit-signalstats": true, "loudness": true, "loudness-range": true };
 export function outputLimit(toolId: string, commandId: string): number {
   if (toolId === "ffprobe" && (commandId === "review-keyframes" || commandId === "assembly-timing-packets")) return 32 * 1024 * 1024;
   if (toolId === "ffmpeg" && PER_FRAME_OUTPUT[commandId] === true) return 256 * 1024 * 1024;
