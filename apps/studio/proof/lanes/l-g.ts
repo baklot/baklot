@@ -36,7 +36,7 @@ import { claimAction, clock, ADDRESS, LEASE_MS, OPTIONS, SKEW_MS, lockIntent, re
 import { fixtureCheckRun } from "../../../../packages/pipeline/test/studio/fixtures/check-run.ts";
 import { F3_ACCOUNT_ID, F3_OWNER_ID, seedF3 } from "../../../../packages/pipeline/test/studio/fixtures/produce-production.ts";
 import { STUDIO_MAX_CLOCK_SKEW_MS } from "../../server/clock.ts";
-import { studioDatabaseIdentity } from "../../../../packages/pipeline/src/hosted/studio/hold-writer-cutover.ts";
+import { parseStudioReleaseIncarnation, STUDIO_RELEASE_INCARNATION_PATH, studioDatabaseIdentity, studioReleaseIncarnationId } from "../../../../packages/pipeline/src/hosted/studio/hold-writer-cutover.ts";
 import { revokeHoldAttestation, STUDIO_DEPLOYED_DATABASE } from "../../../../scripts/studio-migrations/hold-attestation-revoke.ts";
 import { identityPath } from "../../server/identity.ts";
 import { resumedHold } from "../../../../packages/pipeline/test/studio/fixtures/hold.ts";
@@ -436,8 +436,13 @@ export async function run(_stack: LaneStack): Promise<readonly string[]> {
 
     // ---- the sweep's other outcomes, through the same mounted route ---------------------------------------------------------------
     const advanceFor = (release: StudioGateRelease): StudioAdvanceRuntime => ({ ...runtime, clock: () => sweepClock.now, release });
-    const markerOf = (release: StudioGateRelease) => db.get<{ readonly state: string; readonly attempts?: number; readonly nextAtMs?: number }>(
+    const markerOf = (release: StudioGateRelease) => db.get<{ readonly state: string; readonly attempts?: number; readonly nextAtMs?: number; readonly incarnation?: string }>(
       `${hostedProductionPath(ADDRESS.accountId, ADDRESS.productionId)}/releaseRefresh/${studioDigest(release).slice(7)}`);
+    // The incarnation the store records now: the deploy step of the sweep stack in hand wrote it, and every marker of that sweep carries its id.
+    const storedIncarnation = async (): Promise<string | null> => {
+      const recorded = parseStudioReleaseIncarnation(await db.get(STUDIO_RELEASE_INCARNATION_PATH));
+      return recorded === null ? null : studioReleaseIncarnationId(recorded);
+    };
     const evidenceCount = async () => (await readStudioProductionView(db, ADDRESS, STUDIO_GATE_RELEASE)).run?.evidence.length ?? 0;
     const operationsAtEnd = (await readOperationLedger(db, ADDRESS.accountId, ADDRESS.productionId)).length;
     const requestsAtEnd = gemini.requests.length;
@@ -461,8 +466,9 @@ export async function run(_stack: LaneStack): Promise<readonly string[]> {
     const evidenceBeforeEpoch = await evidenceCount();
     const waited = await waitStack.sweep();
     const waitMarker = await markerOf(waitRelease);
-    requireThat(waited.refresh.refreshed === 0 && waited.refresh.failed === 0 && waited.refresh.waiting === 1 && waited.refresh.state === "complete" && waitMarker?.state === "waiting" && await evidenceCount() === evidenceBeforeEpoch,
-      `a production under a work epoch was not marked waiting with no check run: ${JSON.stringify({ refresh: waited.refresh, waitMarker })}`);
+    const waitIncarnation = await storedIncarnation();
+    requireThat(waited.refresh.refreshed === 0 && waited.refresh.failed === 0 && waited.refresh.waiting === 1 && waited.refresh.state === "complete" && waitMarker?.state === "waiting" && waitIncarnation !== null && waitMarker.incarnation === waitIncarnation && await evidenceCount() === evidenceBeforeEpoch,
+      `a production under a work epoch was not marked waiting with no check run, under the store's incarnation: ${JSON.stringify({ refresh: waited.refresh, waitMarker, waitIncarnation })}`);
     requireThat((await owedStudioFreeChecks(db, ADDRESS, advanceFor(waitRelease))).length > 0, "the production under a work epoch owes no check, so the leg proves nothing");
     sweepClock.now += 61_000;
     const waitedAgain = await waitStack.sweep();
@@ -478,8 +484,15 @@ export async function run(_stack: LaneStack): Promise<readonly string[]> {
     });
     const pausedRelease = retiredPins(STUDIO_GATE_RELEASE, "paused");
     const evidenceBeforePause = await evidenceCount();
-    const refused = await (await sweepStack(pausedRelease)).sweep();
-    requireThat(refused.refresh.refreshed === 0 && refused.refresh.failed === 0 && refused.refresh.waiting === 1 && (await markerOf(pausedRelease))?.state === "waiting" && await evidenceCount() === evidenceBeforePause, `a sweep touched a paused production: ${JSON.stringify(refused.refresh)}`);
+    const pausedStack = await sweepStack(pausedRelease);
+    const refused = await pausedStack.sweep();
+    const pausedMarker = await markerOf(pausedRelease);
+    const pausedIncarnation = await storedIncarnation();
+    requireThat(refused.refresh.refreshed === 0 && refused.refresh.failed === 0 && refused.refresh.waiting === 1 && refused.refresh.state === "complete" && pausedMarker?.state === "waiting" && pausedIncarnation !== null && pausedMarker.incarnation === pausedIncarnation && pausedIncarnation !== waitIncarnation && await evidenceCount() === evidenceBeforePause,
+      `a sweep touched a paused production, held the scan open, or recorded it under another incarnation: ${JSON.stringify({ refresh: refused.refresh, pausedMarker, pausedIncarnation })}`);
+    sweepClock.now += 61_000;
+    const pausedAgain = await pausedStack.sweep();
+    requireThat(pausedAgain.refresh.refreshed === 0 && pausedAgain.refresh.failed === 0 && pausedAgain.refresh.waiting === undefined && (await markerOf(pausedRelease))?.state === "waiting" && await evidenceCount() === evidenceBeforePause, `a later sweep touched the paused production: ${JSON.stringify(pausedAgain.refresh)}`);
     lines.push(`release refresh paused: after the work epoch moved to a hold the sweep refreshed ${refused.refresh.refreshed}, failed ${refused.refresh.failed}, counted ${refused.refresh.waiting} waiting for owner, wrote a waiting marker and recorded no evidence`);
     requireThat((await readOperationLedger(db, ADDRESS.accountId, ADDRESS.productionId)).length === operationsAtEnd && gemini.requests.length === requestsAtEnd, "a refresh sweep started a metered operation or asked the judge");
     requireThat(sweepStacks.every((stack) => stack.vendor.refused() === 0), "a sweep stack refused a vendor request");

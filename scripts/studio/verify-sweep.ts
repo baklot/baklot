@@ -73,25 +73,44 @@ export async function verifySweep(input: VerifySweepInput, deps: VerifySweepDeps
   if (report.scan === "skipped" || report.scan === "unavailable") {
     return { ok: false, lines: [`FAIL sweep: revision ${input.revision}'s latest sweep ${report.scan === "skipped" ? "ran out of time before it read an account page" : "could not read the release cursor or the accounts"}, so its release refresh did not advance`] };
   }
-  const store = await deps.open();
-  try {
-    // The incarnation first: "live" means live under the release this checkout generates, and the cursor is read against the incarnation the deploy recorded.
-    const incarnation = await releaseIncarnation(store.db);
-    if (incarnation === null) {
-      return { ok: false, lines: [`FAIL sweep: revision ${input.revision} ran a sweep, but the store records no release incarnation (the deploy's revoke step writes it)`] };
-    }
-    if (incarnation.releaseKey !== input.releaseKey) {
-      return { ok: false, lines: [`FAIL sweep: the store's release incarnation ${incarnation.id} names ${incarnation.releaseKey}, not the release ${input.releaseKey} this checkout generates`] };
-    }
-    const cursor = await releaseRefreshCursor(store.db, input.releaseKey);
-    if (cursor.state === "absent") {
-      return { ok: false, lines: [`FAIL sweep: revision ${input.revision} ran a sweep but wrote no release refresh cursor for ${input.releaseKey}`] };
-    }
-    if (cursor.incarnation !== incarnation.id) {
-      return { ok: false, lines: [`FAIL sweep: the release refresh cursor for ${input.releaseKey} belongs to incarnation ${cursor.incarnation ?? "none"}, not the recorded ${incarnation.id}`] };
-    }
-    return { ok: true, lines: [`PASS sweep: revision ${input.revision} ran release refresh (incarnation ${incarnation.id}, cursor ${cursor.state}, refreshed ${cursor.refreshed}, pending ${cursor.pending}, waiting for owner ${cursor.waiting})`] };
-  } finally { await store.close(); }
+  // The store reads sit inside the same deadline as the log polling. A rejected open, read or close (a transient Firestore error) is tried again after the poll interval, and a read that
+  // hangs is cut at what is left of the deadline, so one bad read never fails the deploy and nothing outlasts the budget. A persistent failure ends at the deadline with the keyed line.
+  const verdict = async (): Promise<{ readonly lines: readonly string[]; readonly ok: boolean }> => {
+    const store = await deps.open();
+    try {
+      // The incarnation first: "live" means live under the release this checkout generates, and the cursor is read against the incarnation the deploy recorded.
+      const incarnation = await releaseIncarnation(store.db);
+      if (incarnation === null) {
+        return { ok: false, lines: [`FAIL sweep: revision ${input.revision} ran a sweep, but the store records no release incarnation (the deploy's revoke step writes it)`] };
+      }
+      if (incarnation.releaseKey !== input.releaseKey) {
+        return { ok: false, lines: [`FAIL sweep: the store's release incarnation ${incarnation.id} names ${incarnation.releaseKey}, not the release ${input.releaseKey} this checkout generates`] };
+      }
+      const cursor = await releaseRefreshCursor(store.db, input.releaseKey);
+      if (cursor.state === "absent") {
+        return { ok: false, lines: [`FAIL sweep: revision ${input.revision} ran a sweep but wrote no release refresh cursor for ${input.releaseKey}`] };
+      }
+      if (cursor.incarnation !== incarnation.id) {
+        return { ok: false, lines: [`FAIL sweep: the release refresh cursor for ${input.releaseKey} belongs to incarnation ${cursor.incarnation ?? "none"}, not the recorded ${incarnation.id}`] };
+      }
+      return { ok: true, lines: [`PASS sweep: revision ${input.revision} ran release refresh (incarnation ${incarnation.id}, cursor ${cursor.state}, refreshed ${cursor.refreshed}, pending ${cursor.pending}, waiting for owner ${cursor.waiting})`] };
+    } finally { await store.close().catch(() => undefined); }
+  };
+  let storeError = "the store could not be read";
+  for (; ;) {
+    const left = deadline - now();
+    if (left <= 0) break;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    try {
+      return await Promise.race([verdict(), new Promise<never>((_, reject) => { timer = setTimeout(() => reject(new Error(`the store read took longer than the ${input.waitSeconds} s deadline allows`)), left); })]);
+    } catch (error) {
+      storeError = error instanceof Error ? error.message : storeError;
+    } finally { if (timer !== undefined) clearTimeout(timer); }
+    const wait = deadline - now();
+    if (wait <= 0) break;
+    await sleep(Math.min(POLL_SECONDS * 1000, wait));
+  }
+  return { ok: false, lines: [`FAIL sweep: revision ${input.revision} ran a sweep for release ${input.releaseKey}, but the store's incarnation and cursor could not be read within ${input.waitSeconds} s (${storeError})`] };
 }
 
 function parseArguments(args: readonly string[]): VerifySweepInput & { readonly database: string } {

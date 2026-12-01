@@ -12,9 +12,9 @@ import { studioEvidenceNodes } from "../../src/hosted/studio/graph.ts";
 import { STUDIO_INSTRUMENTS, type StudioMediaInstrumentEntry } from "../../src/hosted/studio/instruments/index.ts";
 import type { StudioMeasurePort, StudioMeasureRequest } from "../../src/hosted/studio/instruments/media/port.ts";
 import { advanceStudio, instrumentOutcome, owedStudioFreeChecks, refreshStudioChecks, type StudioAdvanceRuntime } from "../../src/hosted/studio/loop.ts";
-import { buildStudioDeployGeneration, buildStudioReleaseIncarnation, STUDIO_DEPLOY_GENERATION_PATH, STUDIO_RELEASE_INCARNATION_PATH, studioReleaseIncarnationOf, studioRolloutFenceOf } from "../../src/hosted/studio/hold-writer-cutover.ts";
+import { buildStudioDeployGeneration, STUDIO_DEPLOY_GENERATION_PATH, studioRolloutFenceOf } from "../../src/hosted/studio/hold-writer-cutover.ts";
 import { admitStudioSend, assertStudioSendCutoff, StudioSendCutoff } from "../../src/hosted/studio/send-cutoff.ts";
-import { refreshStudioReleases, studioReleaseRefreshPath, StudioRefreshIncomplete, studioRefreshFencedDatabase, StudioRefreshSuperseded, type StudioWorkRuntime } from "../../src/hosted/studio/work-index.ts";
+import { studioRefreshFencedDatabase, StudioRefreshSuperseded } from "../../src/hosted/studio/work-index.ts";
 import { ADDRESS, clock, FLOW_TAKE_FRAMES, generate, lockIntent, OPTIONS, runtimeOf } from "./fixtures/produce-flow.ts";
 import { seedF3 } from "./fixtures/produce-production.ts";
 import { loadProviderCatalog } from "../../src/hosted/provider-catalog.ts";
@@ -105,64 +105,6 @@ async function obsolete(measure: StudioMeasurePort) {
  const moved = movedPins(release, "shot", ["still"], "release-b");
  return { db, runtime: { ...runtime, release: moved } as StudioAdvanceRuntime, enqueued, moved, release };
 }
-
-// ---- Q2 R4-32 through the mounted route: a deploy that returns to earlier pins checks what changed while the other release served -----------------------
-
-test("[R4-32b] a deploy that returns to earlier pins checks, through the scan and the real checker, what changed while another release served, and records evidence on the restored pin", async () => {
- const spy = port();
- const { db, runtime, release: releaseA } = await stale(spy.port);
- const releaseB = movedPins(releaseA, "shot", ["still"], "release-b");
- const keyA = studioDigest(releaseA), keyB = studioDigest(releaseB);
- expect(keyA).not.toBe(keyB);
- const hexOf = (key: string): string => key.slice(7);
- const markerOf = (key: string) => `${productionPath}/releaseRefresh/${hexOf(key)}`;
- const roll = async (run: string, key: string): Promise<void> => {
-  await deploy(db, run);
-  await db.transaction(async (tx) => tx.set(STUDIO_RELEASE_INCARNATION_PATH, buildStudioReleaseIncarnation({ releaseKey: key, deployRunId: run, attempt: "1", at: "2026-11-30T10:00:00.000Z" })));
- };
- /** One scan of the release in `run`, with the real checker the app mounts (without its deadline plumbing) over the shared database. */
- const scan = async (run: string, release: StudioGateRelease, key: string) => {
-  const rt = {
-   db, clock, maxClockSkewMs: 1_000, workerId: "w", leaseMs: 60_000, releaseKey: key,
-   refreshFence: fenceOf(db, run), refreshIncarnation: studioReleaseIncarnationOf({ db }, key),
-   async accountsPage(after: string | null) { return after === null ? [ADDRESS.accountId] : []; },
-   async productions() { return [ADDRESS.productionId]; },
-   log: () => undefined,
-   async refreshChecks(scoped: StateDatabase, address: typeof ADDRESS, options: { readonly untilMs: number; readonly expectedEpoch: string | null; readonly releaseDb?: StateDatabase }) {
-    const run_: StudioAdvanceRuntime = { ...runtime, release, expectedEpoch: options.expectedEpoch, rolloutFence: fenceOf(db, run), ...(options.releaseDb === undefined ? {} : { releaseDb: options.releaseDb }) };
-    const advance = await refreshStudioChecks(scoped, address, { ...run_, untilMs: options.untilMs });
-    const owed = await owedStudioFreeChecks(scoped, address, run_);
-    if (owed.length > 0 || advance.waiting.length > 0) throw new StudioRefreshIncomplete(owed, advance.waiting);
-   },
-  } as unknown as StudioWorkRuntime;
-  return refreshStudioReleases(rt, { untilMs: clock() + 30_000 });
- };
- const evidenceOf = async (release: StudioGateRelease, unit: string) => ((await readStudioProductionView(db, ADDRESS, release)).run?.evidence ?? [])
-  .filter((item) => item.unitId === unit && item.gate === "still" && item.authority === "instrument" && item.cost === "free").map((item) => studioDigest(item.binding));
- const liveBinding = async (release: StudioGateRelease, unit: string): Promise<string> =>
-  studioDigest((await readStudioProductionView(db, ADDRESS, release)).evaluation?.units.find((item) => item.unit.id === unit)?.instrumentBindings["still"]?.free);
-
- // Release A's scan completes, and the marker is A's first incarnation.
- await roll("900", keyA);
- expect(await scan("900", releaseA, keyA)).toMatchObject({ state: "complete", refreshed: 1, failed: 0 });
- expect(await db.get(markerOf(keyA))).toMatchObject({ state: "done", incarnation: "900-1" });
- // Release B serves, and the production changes meanwhile: another shot's still is made and B's scan checks it on B's binding.
- await roll("901", keyB);
- await generate(db, runtimeOf(releaseB, async (work) => work()), "SH01", "shot-still");
- expect(await scan("901", releaseB, keyB)).toMatchObject({ state: "complete", refreshed: 1, failed: 0 });
- expect(await evidenceOf(releaseB, "shot/SH01")).toEqual([await liveBinding(releaseB, "shot/SH01")]);
- // The new shot's still is owed on A's pins, which A's evidence from before the change cannot cover.
- const bindingA = await liveBinding(releaseA, "shot/SH01");
- expect(await evidenceOf(releaseA, "shot/SH01")).not.toContain(bindingA);
- expect((await owedStudioFreeChecks(db, ADDRESS, runtime)).map((item) => `${item.unitId}/${item.gate}`)).toContain("shot/SH01/still");
- // A deploys again: a new incarnation of the same key. The scan reopens, checks the owed still once, and overwrites A's marker in place.
- await roll("902", keyA);
- expect(await scan("902", releaseA, keyA)).toMatchObject({ state: "complete", refreshed: 1, failed: 0 });
- expect(await evidenceOf(releaseA, "shot/SH01")).toContain(bindingA);
- expect(await owedStudioFreeChecks(db, ADDRESS, runtime)).toEqual([]);
- expect(await db.get(markerOf(keyA))).toMatchObject({ state: "done", incarnation: "902-1" });
- expect(await db.get(studioReleaseRefreshPath(keyA))).toMatchObject({ complete: true, incarnation: "902-1" });
-}, 300_000);
 
 // ---- Finding 3: the withdrawal compares everything it judged by when it deletes ------------------------------------------------------------
 
