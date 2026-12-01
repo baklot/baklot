@@ -273,7 +273,9 @@ function registeredWork(read: Source): string[] {
     const name = nodeName(member.name);
     if (!name) throw new Error("computed work-runtime member needs review");
     return name;
-  }).sort();
+  })
+    // `refreshIncarnationId` is set by the release refresh on its own copy of the runtime and never supplied by a process, so no registration names it (work-index.ts).
+    .filter((name) => name !== "refreshIncarnationId").sort();
   const implementation = parse(WORK_RUNTIME, read(WORK_RUNTIME));
   const factory = namedScope(implementation, "studioWorkRuntime");
   if (!ts.isFunctionDeclaration(factory) || !factory.body) throw new Error("studioWorkRuntime factory is missing");
@@ -412,7 +414,7 @@ function reviewed(keys: readonly string[], why: string, guards?: readonly Guard[
 
 // Exact route keys, not path-prefix exemptions. A new endpoint in an existing module still needs review.
 reviewed(["route GET /health"], "Health reports process status and never reads production artifacts.");
-reviewed(["route POST /auth/code", "route POST /auth/verify", "route GET /auth/session", "route POST /auth/sign-out"], "Authentication returns session state or challenges, not recording material.");
+reviewed(["route POST /auth/code", "route POST /auth/verify", "route POST /auth/passkey/options", "route POST /auth/passkey/verify", "route GET /auth/session", "route POST /auth/sign-out"], "Authentication returns session state or challenges, not recording material.");
 reviewed(["route POST /account/passkeys/options", "route POST /account/passkeys/verify"], "Passkey enrollment returns its challenge or credential result, not production artifacts.");
 reviewed(["route GET /account/keys", "route POST /account/keys/save/options", "route POST /account/keys/save", "route POST /account/keys/test", "route POST /account/keys/remove/options", "route POST /account/keys/remove"], "Provider credential management returns key metadata and authentication results, not recordings.");
 reviewed(["route GET /api/studio/account/limits", "route POST /account/limits/options", "route POST /account/limits"], "Account budget views and limit changes contain spending and authorization data, not media.");
@@ -561,7 +563,7 @@ reviewed(["work resumeTranscriptions"], "Transcription checks recording consent 
   guard("packages/pipeline/src/hosted/studio/audio/transcription-work.ts", "resumeStudioTranscriptions", "transcribeStudioRecording"),
   guard(TRANSCRIPTS, "transcribeStudioRecording", "studioAudioReviewConsent"), ...digestGuards,
 ]);
-reviewed(["work reclaimStaging", "work refreshChecks", "work refreshFence"], "Staging reclamation and control refresh return maintenance counts or completion, and the refresh fence answers only whether a later deploy superseded this process, not production recording contents.");
+reviewed(["work reclaimStaging", "work refreshChecks", "work refreshFence", "work refreshIncarnation"], "Staging reclamation and control refresh return maintenance counts or completion, the refresh fence answers only whether a later deploy superseded this process, and the incarnation reader returns the id of this release's drained incarnation, not production recording contents.");
 reviewed(["work resumeDelivery"], "Resuming delivery work queues the reviewed masters or handoff under the hold epoch and returns only done or deferred; it reads no recording contents.");
 reviewed(["work hostedAgent"], "The hosted executor assembles context and sends it under the same consent-aware work fence used for connected reads.", [
   guard("apps/studio/server/work-main.ts", "executeClaim", "rt.agentExecutor.run"),
