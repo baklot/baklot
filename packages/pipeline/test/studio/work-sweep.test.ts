@@ -29,6 +29,7 @@ import { studioArchivedPath } from "../../src/hosted/studio/production-listing.t
 import { STUDIO_RESUME_HOLD_FORMAT, studioResumeActPath, studioResumeHoldPath, StudioWorkStopped, type StudioResumeGate, type StudioResumeHold } from "../../src/hosted/studio/resume-hold.ts";
 import { refreshStudioChecks } from "../../src/hosted/studio/loop.ts";
 import { buildStudioDeployGeneration, buildStudioReleaseIncarnation, STUDIO_DEPLOY_GENERATION_PATH, STUDIO_RELEASE_INCARNATION_PATH, studioReleaseIncarnationOf, studioRolloutFenceOf } from "../../src/hosted/studio/hold-writer-cutover.ts";
+import { buildStudioReleaseDrained, STUDIO_RELEASE_DRAINED_PATH } from "../../src/hosted/studio/hold-writer-cutover.ts";
 import { createIsProvenFromRegistry, loadControlsRegistry } from "../../../core/src/measurability.ts";
 
 const RELEASE = `sha256:${"a".repeat(64)}`;
@@ -2561,5 +2562,75 @@ test("[R4-36] paused, archived and resumed productions are marked waiting with n
   expect(h.logs.at(-1)).toBe(`studio work sweep: 0 productions, 0 steps, 0 settled, 0 refreshed, release ${KEY}, scan unavailable`);
   // The same process with a readable generation reports the finished scan.
   expect((await sweepStudioWork(h.runtime(scan), { budgetMs: 45_000 })).refresh.state).toBe("complete");
+ });
+});
+
+describe("the release refresh opens only for an incarnation the deploy recorded as drained", () => {
+ const REVISION = "0123456789abcdef0123456789abcdef01234567";
+ const AT = "2026-11-30T10:00:00.000Z";
+ const KEY = RELEASE.slice(7);
+ const identityOf = (run: string) => ({ database: "projects/p/databases/studio", sourceRevision: REVISION, rolloutId: `c${REVISION.slice(0, 12)}-${run}-1` });
+ const documentsOf = (db: MemoryStateDatabase): string => {
+  const documents: unknown = Reflect.get(db, "documents");
+  if (!(documents instanceof Map)) throw new Error("the memory store has no document map");
+  return JSON.stringify([...documents.entries()]);
+ };
+ const plainOf = (db: MemoryStateDatabase): StateDatabase => ({ get: (path) => db.get(path), listActions: (key, id) => db.listActions(key, id), transaction: (body) => db.transaction(body) });
+ /** The deploy's revoke step for run 700: its generation, and the incarnation of RELEASE. */
+ const revoked = (db: MemoryStateDatabase) => db.transaction(async (tx) => {
+  tx.set(STUDIO_DEPLOY_GENERATION_PATH, buildStudioDeployGeneration({ deployRunId: "700", attempt: "1", at: AT }));
+  tx.set(STUDIO_RELEASE_INCARNATION_PATH, buildStudioReleaseIncarnation({ releaseKey: RELEASE, deployRunId: "700", attempt: "1", at: AT }));
+ });
+ const drained = (db: MemoryStateDatabase, incarnation: string) => db.transaction(async (tx) => tx.set(STUDIO_RELEASE_DRAINED_PATH, buildStudioReleaseDrained({ incarnation, deployRunId: "700", attempt: "1", at: AT })));
+
+ test("[R4-62] a store that is not the memory test store and holds the incarnation but no drained record reports the refresh unavailable and writes nothing; with the record, the scan runs", async () => {
+  const h = harness(), a = address("p1", "account");
+  await production(h, a);
+  await revoked(h.db);
+  // Not a MemoryStateDatabase: the test seam that counts a parsed incarnation as drained does not apply, so the record is required.
+  const plain = plainOf(h.db);
+  const sweep = () => sweepStudioWork(h.runtime({
+   db: plain, refreshFence: studioRolloutFenceOf({ db: plain, identity: identityOf("700") }), refreshIncarnation: studioReleaseIncarnationOf({ db: plain }, RELEASE),
+   async accountsPage(after) { return after === null ? ["account"] : []; }, async productions() { return ["p1"]; },
+   async refreshChecks(_db, item) { h.calls.push(`refresh:${item.productionId}`); },
+  }), { budgetMs: 45_000 });
+  const before = documentsOf(h.db);
+  const closed = await sweep();
+  expect(closed.refresh).toEqual({ state: "unavailable", refreshed: 0, failed: 0 });
+  expect(h.logs.at(-1)).toBe("studio work sweep: 0 productions, 0 steps, 0 settled, release refresh unavailable");
+  expect(h.calls.filter((call) => call.startsWith("refresh:"))).toEqual([]);
+  expect(documentsOf(h.db)).toBe(before);
+  // A record that names another incarnation opens nothing either.
+  await drained(h.db, "699-1");
+  const other = documentsOf(h.db);
+  expect((await sweep()).refresh).toEqual({ state: "unavailable", refreshed: 0, failed: 0 });
+  expect(h.calls.filter((call) => call.startsWith("refresh:"))).toEqual([]);
+  expect(documentsOf(h.db)).toBe(other);
+  // The record that names it opens the scan.
+  await drained(h.db, "700-1");
+  expect((await sweep()).refresh).toEqual({ state: "complete", refreshed: 1, failed: 0 });
+  expect(h.calls.filter((call) => call.startsWith("refresh:"))).toEqual(["refresh:p1"]);
+  expect(await h.db.get(`${hostedProductionPath(a.accountId, a.productionId)}/releaseRefresh/${KEY}`)).toMatchObject({ state: "done", incarnation: "700-1" });
+  expect(await h.db.get(`studioReleaseRefresh/${KEY}`)).toMatchObject({ complete: true, incarnation: "700-1" });
+ });
+
+ test("the incarnation reader names the id only for the record that names it, and a memory store with no record counts a parsed incarnation as drained", async () => {
+  const h = harness();
+  await revoked(h.db);
+  const memory = studioReleaseIncarnationOf({ db: h.db }, RELEASE);
+  const plain = studioReleaseIncarnationOf({ db: plainOf(h.db) }, RELEASE);
+  expect(await h.db.transaction(async (tx) => memory(tx))).toBe("700-1");
+  expect(await h.db.transaction(async (tx) => plain(tx))).toBeNull();
+  await drained(h.db, "700-1");
+  expect(await h.db.transaction(async (tx) => plain(tx))).toBe("700-1");
+  // A record naming another incarnation is not the record, in either kind of store; one that does not parse is none.
+  await drained(h.db, "699-1");
+  expect(await h.db.transaction(async (tx) => plain(tx))).toBeNull();
+  expect(await h.db.transaction(async (tx) => memory(tx))).toBeNull();
+  await h.db.transaction(async (tx) => tx.set(STUDIO_RELEASE_DRAINED_PATH, { format: "studio-release-drained-v1", incarnation: "700-1" }));
+  expect(await h.db.transaction(async (tx) => plain(tx))).toBeNull();
+  // The incarnation of another release key is none, drained or not.
+  await drained(h.db, "700-1");
+  expect(await h.db.transaction(async (tx) => studioReleaseIncarnationOf({ db: plainOf(h.db) }, RELEASE_NEXT)(tx))).toBeNull();
  });
 });
