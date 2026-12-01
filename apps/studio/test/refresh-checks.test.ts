@@ -109,6 +109,9 @@ describe("the release refresh executor", () => {
   }, 120_000);
 });
 
+/** The binding an action was enqueued on. */
+const queuedBinding = (action: Action): unknown => (action.payload as { binding?: unknown } | null)?.binding;
+
 /** The release a deploy that moved the pins of the named gates' instruments leaves: those instruments' implementation digests changed. */
 function movedPins(base: StudioGateRelease, unitKind: string, gates: readonly string[], tag: string): StudioGateRelease {
   const names = new Set((STUDIO_DEPENDENCY_GRAPH.evidence as readonly StudioEvidenceNode[])
@@ -118,7 +121,7 @@ function movedPins(base: StudioGateRelease, unitKind: string, gates: readonly st
 }
 
 describe("the finished render's evidence reaches the assembly check when the refresh runs it", () => {
-  test("the loop asks for it when it runs the cut's assembly check, from the state of the claimed binding", async () => {
+  test("[R4-56] the loop asks for it when it considers the cut's assembly check, from the state of the claimed binding, and runs, attempts and counts nothing without a render", async () => {
     const spend: Spend = (run) => withSpendGrant(grantTestSpend(), run);
     const { db, release } = await seedWorld();
     await lockIntent(db, release);
@@ -144,8 +147,12 @@ describe("the finished render's evidence reaches the assembly check when the ref
     };
     // The media port is present, so the finished-render reader goes as far as the render index; no render exists to read.
     const studio: StudioRuntime = { ...studioOf(db as MemoryStateDatabase, moved), editJudge: assemblyEditJudge, media: {} as NonNullable<StudioRuntime["media"]> };
-    await studioRefreshChecksOf(studio)(watching, ADDRESS, { untilMs: clock() + 60_000, expectedEpoch: null, attempts: NO_ATTEMPTS }).catch(() => undefined);
-    expect(actionsOf("assembly")).toBeGreaterThan(assemblyBefore);
+    const receipts: string[] = [];
+    await studioRefreshChecksOf(studio)(watching, ADDRESS, { untilMs: clock() + 60_000, expectedEpoch: null, attempts: { actionIds: [], record: async (_tx, id) => { receipts.push(id); } } }).catch(() => undefined);
+    // [R4-56] No finished render is readable, so the assembly is neither enqueued, nor run, nor attempted (no receipt), nor counted as owed: the one attempt is not spent where the check cannot run.
+    expect(actionsOf("assembly")).toBe(assemblyBefore);
+    expect(receipts).toEqual([]);
+    expect((await owedStudioFreeChecks(db, ADDRESS, { isProven: studio.isProven, clock, leaseMs: 60_000, maxClockSkewMs: 1_000, release: moved, measure, editorialEvidenceFor: async () => undefined })).filter((item) => item.gate === "assembly")).toEqual([]);
     expect(reads).toBeGreaterThan(0);
   }, 180_000);
 
@@ -207,6 +214,46 @@ describe("the finished render's evidence reaches the assembly check when the ref
     const evidence = (view.run?.evidence ?? []).filter((item) => item.unitId === "cut" && item.gate === "cut_lock" && item.authority === "instrument" && studioDigest(item.binding) === studioDigest(live));
     expect(evidence).toHaveLength(1);
   }, 300_000);
+
+  // Q-D: the refresh never spends its one attempt on a gate that may not run. A cut lock queued before an upstream check's pins moved waits for that upstream, and the upstream's review is owed again too.
+  test("[R4-55] a cut lock queued before the audio check's pins moved is withdrawn with no receipt, the audio check runs and passes, and the cut lock is then decided on its binding with the same edit", async () => {
+    const spend: Spend = (run) => withSpendGrant(grantTestSpend(), run);
+    const { db, release } = await seedWorld({ editorialPolicy: true, unarmed: ["audio-duration-transcript-continuity", "score-duration-continuity"] });
+    await lockIntent(db, release);
+    await passAllShots(db, runtimeOf(release, spend), release);
+    await passAudio(db, release);
+    const takes = await takeRefs(db, ["SH02", "SH03", "SH04"]);
+    await writeCut(db, takes);
+    await passCutLock(db, release, takes);
+    // Release B moves the cut lock's pins: its check is owed and is queued under B. Release C moves the audio check's pins as well: the audio is owed again, its review with it, and the cut lock waits for both.
+    const releaseB = movedPins(release, "cut", ["cut_lock"], "release-b");
+    const releaseC = movedPins(releaseB, "audio", ["technical"], "release-c");
+    const queued = await enqueueStudioGateAction(db, ADDRESS, { unit: CUT_UNIT, gate: "cut_lock", authority: "instrument", cost: "free" }, { ...OPTIONS, release: releaseB });
+    const lockBinding = studioDigest(queuedBinding(queued.action));
+    const viewC = () => readStudioProductionView(db, ADDRESS, releaseC);
+    const bindingOf = (view: Awaited<ReturnType<typeof viewC>>, unitId: string, gate: string) => studioDigest(view.evaluation?.units.find((unit) => unit.unit.id === unitId)?.instrumentBindings[gate]?.free);
+    const before = await viewC();
+    // The queued action is on the live binding, and the gate may not run: nothing but the withdrawal can tell it from a check that is due.
+    expect(bindingOf(before, "cut", "cut_lock")).toBe(lockBinding);
+    expect(Object.hasOwn(before.evaluation?.units.find((unit) => unit.unit.id === "cut")?.waiting ?? {}, "cut_lock")).toBe(true);
+    const editBefore = before.state.artifacts.get("edit-decision");
+    const receipts: string[] = [];
+    const studio: StudioRuntime = { ...studioOf(db as MemoryStateDatabase, releaseC), editJudge: assemblyEditJudge };
+    const refreshC = () => studioRefreshChecksOf(studio)(db, ADDRESS, { untilMs: clock() + 60_000, expectedEpoch: null, attempts: { actionIds: [], record: async (_tx, id) => { receipts.push(id); } } });
+    const evidenceOf = (view: Awaited<ReturnType<typeof viewC>>, unitId: string, gate: string) => (view.run?.evidence ?? []).filter((item) => item.unitId === unitId && item.gate === gate && item.authority === "instrument");
+    const owedC = () => owedStudioFreeChecks(db, ADDRESS, { isProven: studio.isProven, clock, leaseMs: 60_000, maxClockSkewMs: 1_000, release: releaseC, measure });
+    // One sweep: the cut lock is withdrawn with no receipt, the audio check runs and passes, and the cut lock is then run on its binding and passes.
+    await refreshC();
+    expect(receipts).toEqual([]);
+    const after = await viewC();
+    expect(evidenceOf(after, "audio", "technical").filter((item) => studioDigest(item.binding) === bindingOf(after, "audio", "technical") && item.result === "pass")).toHaveLength(1);
+    const lock = evidenceOf(after, "cut", "cut_lock").filter((item) => studioDigest(item.binding) === lockBinding);
+    expect(lock).toHaveLength(1);
+    expect(lock[0]).toMatchObject({ result: "pass", instrumentAvailable: true });
+    expect(await owedC()).toEqual([]);
+    const editAfter = after.state.artifacts.get("edit-decision");
+    expect({ revision: editAfter?.revision, digest: editAfter?.digest }).toEqual({ revision: editBefore?.revision, digest: editBefore?.digest });
+  }, 600_000);
 });
 
 describe("the release refresh never makes a metered read", () => {

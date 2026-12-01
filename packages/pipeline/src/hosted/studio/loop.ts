@@ -945,6 +945,16 @@ function gateMayRun(view: StudioProductionView, evaluation: StudioEvaluation, un
  }
  return true;
 }
+
+/**
+ * `gateMayRun`, and for an assembly also a readable finished render (rt.editorialEvidence ?? the loader's read of the evaluated state): the refresh's one attempt at a check is never spent where the
+ * check cannot run under the current pins (a cut lock held by its take, an assembly with no committed render). Refresh only: ordinary runners keep their behaviour.
+ */
+async function refreshMayRun(loop: Loop, view: StudioProductionView, evaluation: StudioEvaluation, unit: StudioUnitRef, gate: string): Promise<boolean> {
+ if (!gateMayRun(view, evaluation, unit, gate)) return false;
+ if (gate !== "assembly") return true;
+ return (loop.rt.editorialEvidence ?? await loop.rt.editorialEvidenceFor?.(view.state)) !== undefined;
+}
 /**
  * Whether one unit's free instrument check is owed, and the outstanding action that would run it when one is enqueued already. This is the
  * one predicate the refresh pass and its post-check share: the unit has free instrument nodes for the gate under the live policy, their
@@ -959,8 +969,8 @@ async function owedFreeCheck(loop: Loop, unit: StudioUnitRef, gate: string): Pro
  if (nodes.length === 0 || !requiredArtifactsCurrent(view.state, nodes)) return null;
  const bound = view.evaluation?.units.find((item) => item.unit.id === unit.id)?.instrumentBindings[gate]?.free;
  if (bound === undefined || instrumentEvidenceOn(view, unit, gate, "free", bound).length > 0) return null;
+ if (view.evaluation === null || !await refreshMayRun(loop, view, view.evaluation, unit, gate)) return null;
  const pending = await outstandingFreeAction(loop, unit, gate, bound);
- if (pending === undefined && view.evaluation !== null && !gateMayRun(view, view.evaluation, unit, gate)) return null;
  // The id the enqueue would write (controller.ts), so a check the refresh already ran is recognised whether or not its action is still there.
  const id = pending?.id ?? hostedActionId(loop.address.productionId, `gate/${unit.id}/${gate}/instrument`, digestOf(bound));
  return { pending, attempted: loop.attempted?.has(id) === true };
@@ -1042,7 +1052,7 @@ async function withdrawObsoleteFreeActions(loop: Loop): Promise<void> {
   if (unit === null) continue;
   if (action.status === "running" && !(action.expiresAtMs !== null && action.expiresAtMs <= loop.rt.clock() - loop.rt.maxClockSkewMs)) continue;
   const live = freeGateBindingOf(view.state, unit, payload.gate);
-  if (live.ok && digestOf(live.binding) === digestOf(payload.binding)) continue;
+  if (live.ok && digestOf(live.binding) === digestOf(payload.binding) && (view.evaluation === null || await refreshMayRun(loop, view, view.evaluation, unit, payload.gate))) continue;
   try {
    await loop.db.transaction(async (tx) => {
     await assertStudioWorkActive(tx, loop.address, null);
