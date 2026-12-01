@@ -125,7 +125,7 @@ describe("an ordinary People acceptance on a merged stage", () => {
      if (!previous) throw new Error("project cast revision missing");
      await writeStudioLayerArtifacts(w.db, w.address.accountId, [{
       lineage: { from: "sources", refs: [{ artifactId: "cast", revision: baseRevision, digest: previous.revision.digest }] },
-      layer: projectLayer, artifactId: "cast", type: "cast", baseRevision, content,
+      layer: projectLayer, artifactId: "cast", type: "cast", baseRevision, content: content as Json,
       author: w.person, origin: "human_edit", summary: "Revise project cast",
      }], { clock: AUDIO_CLOCK });
     }
