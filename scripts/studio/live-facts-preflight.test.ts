@@ -7,6 +7,7 @@ import { providerProbePath } from "../../packages/pipeline/src/hosted/studio/pro
 import { hostedProductionPath } from "../../packages/pipeline/src/hosted/production-state.ts";
 import { productionBudgetPath } from "../../packages/pipeline/src/hosted/budget-state.ts";
 import { STUDIO_GATE_RELEASE } from "../../packages/pipeline/src/hosted/studio/release-data.ts";
+import { providerKeySavedPath } from "../../apps/studio/server/vault.ts";
 
 const service = {
   status: {
@@ -54,13 +55,14 @@ describe("preflight resource facts", () => {
       tx.set(identityPath(email), { format: "studio-identity-v1", accountId: account, email, createdAt: 1 });
       tx.set(accountPath(account), { format: "studio-account-v1", email, createdAt: 1 });
       tx.set(`providerCredentials/${hostedCredentialDocumentId(account, "openai")}`, { schema: 1, revision: 2, state: "active" });
+      tx.set(providerKeySavedPath(account, "openai"), { format: "studio-key-saved-v1", provider: "openai", revision: 2, savedAt: "2026-01-01T00:00:00.000Z" });
       tx.set(providerProbePath(account, "openai"), { format: "provider-probe-v1", provider: "openai", credentialRevision: 1, endpointId: "test", result: "ok", httpStatus: 200, checkedAt: 1 });
     });
     const facts = await studioAccountFacts(db, email);
     expect(facts?.accountId).toBe(account);
     expect(facts?.executor).toBe("assistant");
     expect(facts?.assistantConnected).toBe(false);
-    expect(facts?.keys[0]).toMatchObject({ standing: { state: "active", probe: "unprobed" }, probe: null });
+    expect(facts?.keys[0]).toMatchObject({ standing: { state: "active", probe: "unprobed" }, savedAt: "2026-01-01T00:00:00.000Z", probe: null });
     expect(facts?.keys[1]?.standing.state).toBe("missing");
   });
 

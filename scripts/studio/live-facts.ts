@@ -127,13 +127,14 @@ export async function studioAccountFacts(db: StateDatabase, email: string): Prom
   readonly accountId: string;
   readonly executor: "studio" | "assistant";
   readonly assistantConnected: boolean;
-  readonly keys: readonly { readonly standing: StudioCredentialStanding; readonly probe: ProviderProbeRecord | null }[];
+  readonly keys: readonly { readonly standing: StudioCredentialStanding; readonly savedAt: string | null; readonly probe: ProviderProbeRecord | null }[];
 } | null> {
-  const [{ accountPath, normalizeEmail, readIdentity }, { readAgentExecutor }, { studioCredentialStanding }, { readProviderProbe }] = await Promise.all([
+  const [{ accountPath, normalizeEmail, readIdentity }, { readAgentExecutor }, { studioCredentialStanding }, { readProviderProbe }, { providerKeySavedPath }] = await Promise.all([
     import("../../apps/studio/server/identity.ts"),
     import("../../packages/pipeline/src/hosted/studio/agent-executor.ts"),
     import("../../packages/pipeline/src/hosted/studio/credential-standing.ts"),
     import("../../packages/pipeline/src/hosted/studio/probe-record.ts"),
+    import("../../apps/studio/server/vault.ts"),
   ]);
   const accountId = await readIdentity(db, email);
   if (accountId === null) return null;
@@ -152,8 +153,12 @@ export async function studioAccountFacts(db: StateDatabase, email: string): Prom
     }
   }
   const keys = await Promise.all(["openai", "gemini"].map(async (provider) => {
-    const [standing, probe] = await Promise.all([studioCredentialStanding(db, accountId, provider), readProviderProbe(db, accountId, provider)]);
-    return { standing, probe: probe?.credentialRevision === standing.revision ? probe : null };
+    const [standing, probe, saved] = await Promise.all([
+      studioCredentialStanding(db, accountId, provider), readProviderProbe(db, accountId, provider), db.get<unknown>(providerKeySavedPath(accountId, provider)),
+    ]);
+    const savedAt = isRecord(saved) && saved.format === "studio-key-saved-v1" && saved.provider === provider
+      && saved.revision === standing.revision && typeof saved.savedAt === "string" ? saved.savedAt : null;
+    return { standing, savedAt, probe: probe?.credentialRevision === standing.revision ? probe : null };
   }));
   return { accountId, executor, assistantConnected, keys };
 }
