@@ -9,7 +9,7 @@ import { validateStudioPointer, validateStudioRevision, type StudioPointer, type
 import { hostedProductionPath, StateConflict, type Json, type Production, type StateDatabase, type StateTransaction } from "../production-state.ts";
 import { canonicalStateJson, loadJsonValueByDigest, publishJsonValue, stateScopePath, studioProjectStateScope, StateValueIntegrityError, verifyPublishedJsonValueByDigest, type StateScope } from "../state-values.ts";
 import { assertStudioAssetGenerationSlotFree } from "./asset-generation-slot.ts";
-import { prepareStudioArtifactRevision, prepareStudioArtifactWrite, readStudioArtifact, sealStudioArtifactRevision, STUDIO_REMOVED_DIGEST, studioPointerRemoved, StudioArtifactConflict, StudioArtifactRefused, writePreparedStudioArtifactRevisions, type StudioArtifactRead, type StudioFailure, type StudioPreparedArtifactRevision, type StudioPreparedArtifactWrite } from "./artifact-store.ts";
+import { prepareStudioArtifactRevision, prepareStudioArtifactWrite, readStudioArtifact, sealStudioArtifactRevision, STUDIO_REMOVED_DIGEST, studioPointerRemoved, studioWriteMedium, StudioArtifactConflict, StudioArtifactRefused, writePreparedStudioArtifactRevisions, type StudioArtifactRead, type StudioFailure, type StudioPreparedArtifactRevision, type StudioPreparedArtifactWrite } from "./artifact-store.ts";
 import { studioArtifactIndexPath, studioArtifactPointerPath, studioDigest, type StudioArtifactIndex, type StudioArtifactSnapshot } from "./contract.ts";
 import { matchStudioArtifactId } from "./graph.ts";
 import { isImportedState } from "./imported-kind.ts";
@@ -396,7 +396,7 @@ async function prepareSharedRevision(tx: StateTransaction, accountId: string, pr
   if (prepared.copiedFrom !== undefined) candidate.copiedFrom = prepared.copiedFrom;
   const checked = validateStudioRevision(candidate);
   if (!checked.valid) refuse("revision record is not valid", checked.failures);
-  return sealStudioArtifactRevision(tx, { record: checked.value, lineage: write.lineage, revisionPath: studioLayerArtifactRevisionPath(accountId, layer, artifactId, revision), pointerPath, pointer: { schemaVersion: 1, artifactId, type, revision, digest }, previousPointer: pointer, indexPath, previousIndex: index }, studioRecordingRefsIn(content), null);
+  return sealStudioArtifactRevision(tx, { record: checked.value, lineage: write.lineage, revisionPath: studioLayerArtifactRevisionPath(accountId, layer, artifactId, revision), pointerPath, pointer: { schemaVersion: 1, artifactId, type, revision, digest }, previousPointer: pointer, indexPath, previousIndex: index }, studioRecordingRefsIn(content), null, null);
 }
 
 /** Publishes first, then checks every fence and writes the whole batch in one transaction. */
@@ -441,7 +441,9 @@ export async function writeStudioLayerArtifacts(db: StateDatabase, accountId: st
       if (published.digest !== STUDIO_REMOVED_DIGEST) throw new StateValueIntegrityError("removed document digest differs");
       prepared.push({
         kind: "production", value: {
-          removed: true, digest: published.digest, schemaVersion: null, write: {
+          removed: true, digest: published.digest, schemaVersion: null,
+          medium: await studioWriteMedium(guarded, { accountId, productionId: write.layer.productionId }, { type: write.type, content: null, lineage: write.lineage }),
+          write: {
             accountId, productionId: write.layer.productionId, artifactId: write.artifactId, type: write.type, baseRevision: write.baseRevision,
             content: null, author: write.author, origin: "change_request", proposalId: write.proposalId, summary: "Shared with the project", lineage: write.lineage,
           }

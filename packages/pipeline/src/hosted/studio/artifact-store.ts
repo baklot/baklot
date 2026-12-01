@@ -349,7 +349,7 @@ const RECORDED_ARTIFACT = /^(recording|transcript)\//;
  * `medium` is the production's medium, read before the transaction. Only audio writes a recording.
  */
 export async function sealStudioArtifactRevision(tx: StateTransaction, item: StudioPreparedArtifactRevision, visible: readonly ArtifactRef[],
-  address: { readonly accountId: string; readonly productionId: string } | null, medium: StudioMedium | null): Promise<StudioPreparedArtifactRevision> {
+  address: { readonly accountId: string; readonly productionId: string } | null, medium: StudioMedium | null = null): Promise<StudioPreparedArtifactRevision> {
   const { record, lineage } = item;
   const id = record.artifactId;
   const classification = Object.hasOwn(STUDIO_RECORDING_LINEAGE, record.type) ? STUDIO_RECORDING_LINEAGE[record.type] : undefined;

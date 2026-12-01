@@ -33,6 +33,11 @@ export async function readStudioCommission(db: StudioReader, address: StudioAddr
  return parseStudioCommissionRecord(await db.get<unknown>(studioCommissionPath(address)), address);
 }
 
+/**
+ * The medium a production is made in. Its commission is written once, in the transaction that creates the production, and is never replaced, so a
+ * read before a write's transaction is the medium that transaction sees. An earlier production has no commission and is picture. An imported
+ * production is read-only: no artifact document can be written to it, so its medium never decides a write.
+ */
 export async function productionMedium(db: StudioReader, address: StudioAddress): Promise<StudioMedium> {
  const commission = await readStudioCommission(db, address);
  if (commission !== null) return commission.medium;
