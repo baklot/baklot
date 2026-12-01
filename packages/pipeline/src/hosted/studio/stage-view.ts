@@ -1849,8 +1849,8 @@ const STAGE_CONSENT_HOLD = "Words withheld because consent is not on record.";
 export async function prepareStudioStageDocumentHold<T extends Pick<StudioStageView,
   "stage" | "status" | "version" | "call" | "made" | "madeWhen" | "notes" | "tools" | "agents" | "detailsNote" |
   "versions" | "files" | "inherited" | "share" | "change" | "viewDigest"> & { readonly candidate?: StudioCandidatePreview | null }>(
-  rt: StudioRuntime, address: StudioAddress, view: T, binding: StudioStageBinding, state: StudioBindingState, expectedFence: string,
-): Promise<{ readonly view: T; readonly assertCurrent: (reader: Pick<StateDatabase, "get">) => Promise<void> }> {
+    rt: StudioRuntime, address: StudioAddress, view: T, binding: StudioStageBinding, state: StudioBindingState, expectedFence: string,
+  ): Promise<{ readonly view: T; readonly assertCurrent: (reader: Pick<StateDatabase, "get">) => Promise<void> }> {
   const snapshot = await captureStudioAudioConsent(rt.db, address);
   if ((state.medium ?? "picture") !== snapshot.medium) {
     throw new StudioStageCallRefused("view_changed", "the stage changed while it was being read");
@@ -2017,7 +2017,7 @@ export async function prepareStudioStageDocumentHold<T extends Pick<StudioStageV
     }
     const candidateCovered = async (reader: Pick<StateDatabase, "get">, at: string): Promise<boolean> =>
       candidateScope !== null && candidateScope.held !== true && candidateSnapshot !== null
-        && (await studioAudioReviewConsent(reader, address, at, candidateSnapshot, candidateScope)).covered;
+      && (await studioAudioReviewConsent(reader, address, at, candidateSnapshot, candidateScope)).covered;
     const result = await rt.db.transaction(async (tx) => {
       const at = new Date((rt.clock ?? Date.now)()).toISOString();
       const bound = await check(tx);
@@ -2066,6 +2066,10 @@ export async function prepareStudioStageDocumentHold<T extends Pick<StudioStageV
       && typeof view.viewer === "object" && "kind" in view.viewer && view.viewer.kind === "owner"
       && (view.made.kind === "document" || view.made.kind === "table" || view.made.kind === "checks" || view.made.kind === "player")
       ? view.made.blocks.filter((block) => block.type === "uploads") : [];
+    const owner = "viewer" in view && view.viewer !== null && typeof view.viewer === "object"
+      && "kind" in view.viewer && view.viewer.kind === "owner";
+    const links = owner && view.stage.id !== "voice"
+      ? [{ text: "Recording", path: `/studio/${encodeURIComponent(address.productionId)}/voice` }] : [];
     const recovery = view.call.kind === "waiting" ? {
       ...(view.call.confirmMake === undefined ? {} : { confirmMake: view.call.confirmMake }),
       ...(view.call.retry === undefined ? {} : { retry: view.call.retry }),
@@ -2073,16 +2077,14 @@ export async function prepareStudioStageDocumentHold<T extends Pick<StudioStageV
     } : {};
     const held = {
       ...view, version: null,
-      status: { stamp: "held", word: "Held", line: STUDIO_RECORDING_HELD_LINE, links: [], engine: null },
-      call: { kind: "waiting", line: STUDIO_RECORDING_HELD_LINE, question: null, target: null, invite: null, links: [], ...recovery },
+      status: { stamp: "held", word: "Held", line: STUDIO_RECORDING_HELD_LINE, links, engine: null },
+      call: { kind: "waiting", line: STUDIO_RECORDING_HELD_LINE, question: null, target: null, invite: null, links, ...recovery },
       made: { kind: "document", madeBy: null, blocks: [{ type: "read", text: STUDIO_RECORDING_HELD_LINE }, ...uploads] },
       madeWhen: null, notes: [], tools: [], agents: [], detailsNote: [], versions: [], files: [], inherited: [], share: null, change: null,
       ...(view.candidate === undefined ? {} : { candidate: null }),
       viewDigest: "",
     } as T;
-    const ownerCanRecover = "viewer" in view && view.viewer !== null && typeof view.viewer === "object"
-      && "kind" in view.viewer && view.viewer.kind === "owner"
-      && (uploads.length > 0 || "confirmMake" in recovery || "retry" in recovery || "renderRetry" in recovery);
+    const ownerCanRecover = owner && (uploads.length > 0 || "confirmMake" in recovery || "retry" in recovery || "renderRetry" in recovery);
     if (ownerCanRecover) return { view: { ...held, viewDigest: view.viewDigest }, assertCurrent };
     const { viewDigest: _originalDigest, ...publicView } = held;
     return { view: { ...held, viewDigest: studioDigest(publicView) }, assertCurrent };
@@ -2121,9 +2123,9 @@ export async function prepareStudioStageDocumentHold<T extends Pick<StudioStageV
 export async function holdStudioStageDocuments<T extends Pick<StudioStageView,
   "stage" | "status" | "version" | "call" | "made" | "madeWhen" | "notes" | "tools" | "agents" | "detailsNote" |
   "versions" | "files" | "inherited" | "share" | "change" | "viewDigest"> & { readonly candidate?: StudioCandidatePreview | null }>(
-  rt: StudioRuntime, address: StudioAddress, view: T, binding: StudioStageBinding, state: StudioBindingState, expectedFence: string,
-  captureConsent?: (assertCurrent: (reader: Pick<StateDatabase, "get">) => Promise<void>) => void,
-): Promise<T> {
+    rt: StudioRuntime, address: StudioAddress, view: T, binding: StudioStageBinding, state: StudioBindingState, expectedFence: string,
+    captureConsent?: (assertCurrent: (reader: Pick<StateDatabase, "get">) => Promise<void>) => void,
+  ): Promise<T> {
   const prepared = await prepareStudioStageDocumentHold(rt, address, view, binding, state, expectedFence);
   captureConsent?.(prepared.assertCurrent);
   return prepared.view;
@@ -2306,17 +2308,23 @@ async function viewOnce(rt: StudioRuntime, address: StudioAddress, person: Studi
       });
       const active = pending.state === "running";
       const priceHeld = pending.state === "held" && pending.hold?.detail === EDITORIAL_PRICE_LINE;
+      const recordingHold = projection.scope.medium === "audio" && pending.state === "held" && pending.hold?.reason === "binding_unavailable"
+        ? await import("./audio/consent-fence.ts") : null;
+      const consentHeld = recordingHold !== null && (pending.hold?.detail === recordingHold.STUDIO_RECORDING_WORK_HELD_DETAIL
+        || pending.hold?.detail === recordingHold.STUDIO_RECORDING_RESULT_WITHHELD_DETAIL);
       const makePrice = priceHeld && pending.kind === "make" && startsDetail?.quoteWorkId === pending.workId ? startsDetail : null;
       const confirmedPrice = typeof makePrice?.ceilings.accept === "number";
-      const line = priceHeld ? makePrice?.starts.accept?.line ?? (pending.kind === "make" ? "Make again starts this with your connected assistant." : EDITORIAL_PRICE_LINE) : active ? (pending.executor === "assistant"
-        ? `Waiting for ${options.reads.agentGrants.find((grant) => pending.lease?.owner === `assistant:${grant.clientId}`)?.clientName ?? "your assistant"} to make it.`
-        : "This stage is being made.")
-        : availability.state === "ready" ? availability.line || "This stage is being made." : availability.line;
+      const line = consentHeld ? recordingHold!.STUDIO_RECORDING_HELD_LINE
+        : priceHeld ? makePrice?.starts.accept?.line ?? (pending.kind === "make" ? "Make again starts this with your connected assistant." : EDITORIAL_PRICE_LINE) : active ? (pending.executor === "assistant"
+          ? `Waiting for ${options.reads.agentGrants.find((grant) => pending.lease?.owner === `assistant:${grant.clientId}`)?.clientName ?? "your assistant"} to make it.`
+          : "This stage is being made.")
+          : availability.state === "ready" ? availability.line || "This stage is being made." : availability.line;
       const held = priceHeld || (!active && availability.state !== "ready");
-      const retry = (!priceHeld && (pending.state === "held" || pending.state === "unusable" ||
+      const retry = !consentHeld && ((!priceHeld && (pending.state === "held" || pending.state === "unusable" ||
         (pending.state === "queued" && line === "This stage could not start. Make again starts it.")))
-        || (priceHeld && pending.kind === "make" && makePrice === null);
-      const links = priceHeld ? makePrice?.starts.accept?.links ?? (pending.kind === "make" ? [] : [{ text: "Spending limits", path: "/account/limits" }]) : availability.links;
+        || (priceHeld && pending.kind === "make" && makePrice === null));
+      const links = consentHeld ? [{ text: "Recording", path: `/studio/${encodeURIComponent(address.productionId)}/voice` }]
+        : priceHeld ? makePrice?.starts.accept?.links ?? (pending.kind === "make" ? [] : [{ text: "Spending limits", path: "/account/limits" }]) : availability.links;
       status = { ...status, stamp: held ? "held" : "pending", word: held ? "Held" : "In progress", line, links };
       call = { kind: "waiting", line, question: selected.definition.question, target: null, invite: null, links, ...(retry ? { retry: true } : {}), ...(confirmedPrice ? { confirmMake: true } : {}) };
     }
