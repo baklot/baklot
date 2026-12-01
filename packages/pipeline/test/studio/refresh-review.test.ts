@@ -140,6 +140,28 @@ test("[R4-3] an action that changed in any way after the withdrawal listed it is
  expect(await actionOf(db, enqueued.action.id)).not.toBeNull();
 }, 240_000);
 
+// ---- Round 3, R3-8: another sweep withdrew the action this sweep was about to claim -------------------------------------------------------------
+
+test("[R4-8] an action deleted between this sweep's read and its claim is not claimed and not an error: a later pass enqueues the check again and decides it once", async () => {
+ const spy = port();
+ const { db, runtime, release } = await stale(spy.port);
+ // The action is valid for this release: the withdrawal leaves it, the owed check names it, and the other sweep deletes it just before the claim.
+ const queued = await enqueueStudioGateAction(db, ADDRESS, { unit: shotUnit("SH02"), gate: "still", authority: "instrument", cost: "free" }, { ...OPTIONS, release });
+ let withdrawn = false;
+ const deletes = racing(db, async () => {
+  withdrawn = true;
+  await db.transaction(async (tx) => tx.delete(hostedActionPath(ADDRESS.accountId, queued.action.id)));
+ });
+ // The claim finds the action gone: that is "not claimed", not an error, and a later pass of the same call enqueues the check again and decides it.
+ const first = await refreshStudioChecks(deletes.db, ADDRESS, runtime);
+ expect(withdrawn).toBe(true);
+ expect(first.actions.filter((item) => item.step === "enqueued" && item.actionId === queued.action.id)).toHaveLength(1);
+ const evidence = await stillEvidenceOf(db, release);
+ expect(evidence).toHaveLength(1);
+ expect(spy.calls.length).toBe(new Set(spy.calls).size);
+ expect(await owedStudioFreeChecks(db, ADDRESS, runtime)).toEqual([]);
+}, 240_000);
+
 // ---- Finding 12: the deadline is read again right before the delete -------------------------------------------------------------------------
 
 test("[R4-12] a deadline that passes while the withdrawal reads its commit fence leaves the action where it is", async () => {

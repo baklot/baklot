@@ -920,7 +920,8 @@ async function recordRefresh(rt: StudioWorkRuntime, expected: ReleaseCursor, add
   const rawMarker = await tx.get<RefreshMarker>(markerPath);
   const marker = checkedMarker(rawMarker, rollout);
   const fence = await readStudioWorkFence(tx, address);
-  if (fence.state !== "active" || fence.epoch !== expectedEpoch) outcome = "pending";
+  // A production that is not active (paused or archived) is waiting for its owner as a resumed one is; only a fence that moved since the scan read it makes the outcome pending.
+  if (fence.state === "active" ? fence.epoch !== expectedEpoch : outcome !== "waiting") outcome = "pending";
   const cursor = refreshCursor(stored, rt.releaseKey, rollout);
   if (!sameCursor(cursor, expected) || cursor.current?.accountId !== address.accountId) return null;
   if (cursor.current.productionAfter !== null && address.productionId <= cursor.current.productionAfter) throw new StateConflict("release cursor cannot move backward");
@@ -1082,7 +1083,7 @@ async function scanReleases(rt: StudioWorkRuntime, options: { readonly untilMs: 
     }
     let outcome: RefreshOutcome;
     if (skipped) outcome = "skipped";
-    else if (workFence.state !== "active") outcome = "pending";
+    else if (workFence.state !== "active") outcome = "waiting";
     else if (marker?.state === "done") outcome = "done";
     // Waiting for its owner holds only while the production is still under its work epoch: once the owner has resumed, the check is tried again.
     else if (marker?.state === "waiting" && workFence.epoch !== null) outcome = "waiting";
@@ -1091,6 +1092,8 @@ async function scanReleases(rt: StudioWorkRuntime, options: { readonly untilMs: 
     else {
      if (rt.clock() >= options.untilMs) return { state: "partial", ...tally };
      try {
+      // A process a later deploy has superseded starts no port call: the generation is read right before it, not only inside the port's own transactions.
+      if (rt.refreshFence !== undefined && !await rt.refreshFence(rt.db)) throw new StudioRefreshSuperseded();
       const scoped = await fenceStudioWorkDatabase(rt.db, address, workFence.epoch);
       await rt.refreshChecks(scoped.db, address, { untilMs: options.untilMs, expectedEpoch: workFence.epoch, releaseDb });
       outcome = "success";
@@ -1107,7 +1110,8 @@ async function scanReleases(rt: StudioWorkRuntime, options: { readonly untilMs: 
     if (options.trace) options.trace.advanced++;
     cursor = recorded.cursor;
     if (recorded.refreshed) tally.refreshed++;
-    if (outcome === "waiting") tally.waiting = (tally.waiting ?? 0) + 1;
+    // The count is this cycle's, read from the cursor: a production counted in an earlier cycle is counted again only if it waits again.
+    if (recorded.cursor.waiting > 0) tally.waiting = recorded.cursor.waiting; else delete tally.waiting;
    }
    if (moved) break;
    const next = await move(cursor, { ...cursor, accountAfter: accountId, current: null });

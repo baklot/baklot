@@ -988,7 +988,7 @@ describe("release refresh", () => {
   h.setNow(INITIAL + 60_000);
   await refreshStudioReleases(rt, { untilMs: INITIAL + 80_000 });
   expect(calls).toBe(2);
-  expect(await h.db.get(MARKER(a))).toEqual({ format: "studio-release-refresh-marker-v2", state: "failed", attempts: 2, nextAtMs: INITIAL + 60_000 + 120_000 });
+  expect(await h.db.get(MARKER(a))).toEqual({ format: "studio-release-refresh-marker-v2", state: "failed", attempts: 2, nextAtMs: INITIAL + 60_000 + 120_000, rollout: "" });
  });
 
  test("a deferred pass and a pass the work epoch stopped write no marker, and are not counted as refreshed or failed", async () => {
@@ -2293,8 +2293,8 @@ describe("the release refresh and the deploy generation", () => {
   const result = await sweepStudioWork(fencedAs(h, "700", { db: watching, refreshFence: studioRolloutFenceOf({ db: h.db, identity: identityOf("700") }) }), { budgetMs: 45_000 });
   expect(deployedNow).toBe(true);
   expect(result.refresh.state).toBe("superseded");
-  // The port reads before it writes, so the second production's port call may start; what it may not do is record anything.
-  expect(h.calls.filter((call) => call.startsWith("refresh:"))[0]).toBe("refresh:p1");
+  // The generation is read before each port call: the second production's port is never called.
+  expect(h.calls.filter((call) => call.startsWith("refresh:"))).toEqual(["refresh:p1"]);
   expect(await h.db.get(markerOf(first))).toMatchObject({ state: "done" });
   expect(await h.db.get(markerOf(second))).toBeNull();
   expect(h.logs.at(-1)).toBe(`studio work sweep: 0 productions, 0 steps, 0 settled, 1 refreshed, release ${KEY}, scan superseded`);
@@ -2390,6 +2390,33 @@ describe("the release refresh and the deploy generation", () => {
    expect((await h.db.get(studioLiveHeadPath(first))) !== null).toBe(!redeployed);
   });
  }
+
+ // A production that is paused, archived or resumed (under a work epoch) waits for its owner: it is counted apart and does not hold the scan open.
+ test("[R4-4] paused and archived productions in the index are counted as waiting for their owner, and the scan completes with them present", async () => {
+  const h = harness();
+  const active = address("p1"), paused = address("p2"), archived = address("p3");
+  for (const a of [active, paused, archived]) await production(h, a);
+  const hold = (a: StudioAddress, holdId: string) => ({ format: STUDIO_RESUME_HOLD_FORMAT, holdId, archivedAt: new Date(INITIAL).toISOString(), archivedBy: { kind: "person" as const, accountId: a.accountId }, source: { kind: "archive_act" as const, id: `archive-${holdId}` }, state: "held" as const });
+  await h.db.transaction(async (tx) => {
+   const pausedHold = hold(paused, randomUUID()), archivedHold = hold(archived, randomUUID());
+   tx.set(studioResumeHoldPath(paused), pausedHold);
+   tx.set(studioResumeHoldPath(archived), archivedHold);
+   tx.set(studioArchivedPath(archived.accountId), { format: "studio-archived-v1", productions: [{ productionId: archived.productionId, archivedAt: archivedHold.archivedAt, archivedBy: archivedHold.archivedBy, holdId: archivedHold.holdId }] });
+  });
+  const rt = h.runtime({
+   async accountsPage(after) { return after === null ? ["account"] : []; },
+   async productions() { return ["p1", "p2", "p3"]; },
+   async refreshChecks(_db, item) { h.calls.push(`refresh:${item.productionId}`); },
+  });
+  const result = await sweepStudioWork(rt, { budgetMs: 45_000 });
+  expect(result.refresh).toEqual({ state: "complete", refreshed: 1, failed: 0, waiting: 2 });
+  expect(h.logs.at(-1)).toBe(`studio work sweep: 0 productions, 0 steps, 0 settled, 1 refreshed, 2 waiting for owner, release ${KEY}, scan complete`);
+  // Only the active production reached the port; the others wait and neither fails nor holds the scan open.
+  expect(h.calls.filter((call) => call.startsWith("refresh:"))).toEqual(["refresh:p1"]);
+  expect(await h.db.get(markerOf(paused))).toMatchObject({ state: "waiting" });
+  expect(await h.db.get(markerOf(archived))).toMatchObject({ state: "waiting" });
+  expect(await h.db.get(cursorPath)).toMatchObject({ complete: true, waiting: 2, pending: 0 });
+ });
 
  // Finding 10: a generation that cannot be read is not a current one.
  test("[R4-10] a generation that cannot be read reports the scan unavailable even with a valid completed cursor, and the line says so", async () => {
