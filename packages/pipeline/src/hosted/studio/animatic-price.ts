@@ -1,11 +1,13 @@
 import { randomUUID } from "node:crypto";
+import { owningStation } from "../../../../core/src/operation-classes.ts";
+import { productionBudgetPath, stationBudgetPath } from "../budget-state.ts";
 import { hostedActionPath, type Action } from "../production-state.ts";
 import type { StudioCeilingItem, StudioPricedItem } from "./ceiling-types.ts";
 import { animaticGreenlightChallengeId, readStudioAnimaticPriceWake, studioAnimaticPriceWakePath, type StudioAnimaticPriceWake } from "./animatic-greenlight.ts";
 import { newStudioCallBudget, readStudioCallBudget, studioAnimaticBudgetId, studioCallBudgetId, type StudioCallBudget } from "./call-budget.ts";
 import { studioDigest, type StudioPerson, type StudioRuntime } from "./contract.ts";
 import { loadStudioBindingState } from "./controller.ts";
-import { sameStudioCommitFence, studioCommitFence, type StudioAddress } from "./controller-core.ts";
+import { sameStudioCommitFence, studioCommitFence, type StudioAddress, type StudioReader } from "./controller-core.ts";
 import { prepareStudioOpenWork } from "./open-work-index.ts";
 import { assertStudioPriceFence, studioPriceFence } from "./price-fence.ts";
 import { STUDIO_GATE_RELEASE } from "./release-data.ts";
@@ -92,6 +94,16 @@ export interface StudioAnimaticHeldPrice {
 
 const NO_WORK: StudioCallStartWork = { stages: [], operations: [], agentCeilings: [], uncapped: [], withheld: [] };
 
+/** Price headroom includes reservations and settlements, which the settings-only price fence omits. */
+async function animaticSpendFence(reader: StudioReader, address: StudioAddress, jobs: StudioAnimaticAwaitingPrice["jobs"]): Promise<string> {
+  const stations = [...new Set(jobs.map((job) => owningStation(job.operationClass, job.stationId, "picture")))].sort();
+  const [production, ...budgets] = await Promise.all([
+    reader.get<unknown>(productionBudgetPath(address.accountId, address.productionId)),
+    ...stations.map((station) => reader.get<unknown>(stationBudgetPath(address.accountId, address.productionId, station))),
+  ]);
+  return studioDigest({ production, stations, budgets });
+}
+
 /** The price the sources would be bought at now: each at one try, through the class cap admission enforces, clipped to the production's headroom. */
 export async function studioAnimaticHeldPrice(rt: StudioRuntime, address: StudioAddress, waiting: StudioAnimaticAwaitingPrice): Promise<StudioAnimaticHeldPrice> {
   const [spend, priceFence] = await Promise.all([readStudioProductionSpend(rt.db, address), studioPriceFence(rt.db, address)]);
@@ -122,6 +134,7 @@ export async function confirmStudioAnimaticPrice(rt: StudioRuntime, address: Stu
   const waiting = await studioAnimaticAwaitingPrice(rt, address);
   if (waiting === null) return false;
   const priceFence = await studioPriceFence(rt.db, address);
+  const spendFence = await animaticSpendFence(rt.db, address, waiting.jobs);
   const price = await studioAnimaticHeldPrice(rt, address, waiting);
   if (price.ceilingMicros === null || price.digest === null) throw new StudioStageCallRefused("not_eligible", "The animatic's sources cannot be priced yet. Set the spending limit and the caps first.");
   if (input.priceDigest !== price.digest) throw new StudioStageCallRefused("price_changed", "the price changed since this page showed it");
@@ -136,6 +149,7 @@ export async function confirmStudioAnimaticPrice(rt: StudioRuntime, address: Stu
   await rt.db.transaction(async (tx) => {
     await assertStudioWorkActive(tx, address, fence.epoch);
     await assertStudioPriceFence(tx, address, priceFence);
+    if (await animaticSpendFence(tx, address, waiting.jobs) !== spendFence) throw new StudioStageCallRefused("price_changed", "the price changed since this page showed it");
     const [actualFence, actualWake, budgets, actions, newBudget] = await Promise.all([
       studioCommitFence(tx, address), readStudioAnimaticPriceWake(tx, address),
       Promise.all(waiting.budgets.map(async ({ id }) => ({ id, value: await readStudioCallBudget(tx, address, id, { animatic: true }) }))),
