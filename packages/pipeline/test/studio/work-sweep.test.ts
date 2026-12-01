@@ -2518,7 +2518,35 @@ test("[R4-36] paused, archived and resumed productions are marked waiting with n
   expect(documentsOf(h.db)).toBe(before);
  });
 
- // Finding 10: a generation that cannot be read is not a current one.
+ test("[Q2Q3-2] a failed read of the incarnation is not a missing incarnation: the sweep reports the keyed, retryable scan unavailable and writes nothing, and the next sweep refreshes", async () => {
+ const h = harness(), a = address("p1", "account");
+ await production(h, a);
+ await incarnate(h.db, RELEASE, "900");
+ let failing = true;
+ const read = studioReleaseIncarnationOf({ db: h.db }, RELEASE);
+ const flaky = h.runtime({
+  refreshIncarnation: async (db) => { if (failing) throw new Error("firestore unavailable"); return read(db); },
+  async accountsPage(after) { return after === null ? ["account"] : []; }, async productions() { return ["p1"]; },
+  async refreshChecks(_db, item) { h.calls.push(`refresh:${item.productionId}`); },
+ });
+ const before = documentsOf(h.db);
+ const first = await sweepStudioWork(flaky, { budgetMs: 45_000 });
+ expect(first.refresh).toEqual({ state: "partial", refreshed: 0, failed: 1 });
+ expect(h.logs.at(-1)).toBe(`studio work sweep: 0 productions, 0 steps, 0 settled, 0 refreshed, release ${KEY}, scan unavailable`);
+ expect(h.calls).toEqual([]);
+ expect(documentsOf(h.db)).toBe(before);
+ failing = false;
+ expect((await sweepStudioWork(flaky, { budgetMs: 45_000 })).refresh).toEqual({ state: "complete", refreshed: 1, failed: 0 });
+ expect(h.logs.at(-1)).toContain("scan complete");
+ // A record that is absent is still fail-closed: the unkeyed unavailable line.
+ const none = harness();
+ await production(none, address("p1", "account"));
+ const plain: StateDatabase = { get: (path) => none.db.get(path), listActions: (key, id) => none.db.listActions(key, id), transaction: (body) => none.db.transaction(body) };
+ await sweepStudioWork(none.runtime({ db: plain, refreshIncarnation: studioReleaseIncarnationOf({ db: plain }, RELEASE), async accountsPage(after) { return after === null ? ["account"] : []; }, async productions() { return ["p1"]; }, async refreshChecks() { } }), { budgetMs: 45_000 });
+ expect(none.logs.at(-1)).toBe("studio work sweep: 0 productions, 0 steps, 0 settled, release refresh unavailable");
+});
+
+// Finding 10: a generation that cannot be read is not a current one.
  test("[R4-10] a generation that cannot be read reports the scan unavailable even with a valid completed cursor, and the line says so", async () => {
   const h = harness();
   const a = address("p1", "account");

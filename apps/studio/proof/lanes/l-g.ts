@@ -454,21 +454,22 @@ export async function run(_stack: LaneStack): Promise<readonly string[]> {
     const resumedSweep = await heldStack.sweep();
     requireThat(resumedSweep.refresh.refreshed >= 1 && (await markerOf(heldRelease))?.state === "done" && (await owedStudioFreeChecks(db, ADDRESS, advanceFor(heldRelease))).length === 0, `the sweep did not finish the held checks once the claim lapsed: ${JSON.stringify(resumedSweep.refresh)}`);
     lines.push(`release refresh deferred: with another worker's claim live the sweep refreshed ${deferred.refresh.refreshed}, failed ${deferred.refresh.failed} and wrote no marker; once the claim lapsed it refreshed ${resumedSweep.refresh.refreshed} and the marker is done`);
-    // The production moves under a work epoch, which admits no new check: a pass that leaves a check owed is a failure, and the sweep backs the production off.
+    // The production moves under a work epoch (a resumed production never returns to a null epoch): the sweep marks it waiting for its owner, calls no check, and does not fail, back off or keep the scan open.
     await resumedHold(db, ADDRESS);
-    const failRelease = retiredPins(STUDIO_GATE_RELEASE, "epoch");
-    const failStack = await sweepStack(failRelease);
-    const incomplete = await failStack.sweep();
-    const first = await markerOf(failRelease);
-    requireThat(incomplete.refresh.failed >= 1 && first?.state === "failed" && first.attempts === 1 && first.nextAtMs === sweepClock.now + 60_000, `an incomplete pass did not fail with a backoff: ${JSON.stringify({ refresh: incomplete.refresh, first })}`);
-    const backedOff = await failStack.sweep();
-    requireThat(backedOff.refresh.failed === 0 && (await markerOf(failRelease))?.attempts === 1, "the production was retried inside its backoff");
+    const waitRelease = retiredPins(STUDIO_GATE_RELEASE, "epoch");
+    const waitStack = await sweepStack(waitRelease);
+    const evidenceBeforeEpoch = await evidenceCount();
+    const waited = await waitStack.sweep();
+    const waitMarker = await markerOf(waitRelease);
+    requireThat(waited.refresh.refreshed === 0 && waited.refresh.failed === 0 && waited.refresh.waiting === 1 && waited.refresh.state === "complete" && waitMarker?.state === "waiting" && await evidenceCount() === evidenceBeforeEpoch,
+      `a production under a work epoch was not marked waiting with no check run: ${JSON.stringify({ refresh: waited.refresh, waitMarker })}`);
+    requireThat((await owedStudioFreeChecks(db, ADDRESS, advanceFor(waitRelease))).length > 0, "the production under a work epoch owes no check, so the leg proves nothing");
     sweepClock.now += 61_000;
-    await failStack.sweep();
-    const second = await markerOf(failRelease);
-    requireThat(second?.state === "failed" && second.attempts === 2 && second.nextAtMs === sweepClock.now + 120_000, `the backoff did not double: ${JSON.stringify(second)}`);
-    lines.push(`release refresh incomplete: under a work epoch a stale check cannot be enqueued, so the pass reported failure (failed ${incomplete.refresh.failed}) and left a failed marker, backed off 60 s, did not retry inside the backoff, and doubled it to 120 s on the retry; no check ran`);
-    // The epoch moves again, to a hold: the sweep refuses the production, writes no marker and starts no check.
+    const waitedAgain = await waitStack.sweep();
+    requireThat(waitedAgain.refresh.refreshed === 0 && waitedAgain.refresh.failed === 0 && waitedAgain.refresh.waiting === undefined && (await markerOf(waitRelease))?.state === "waiting" && await evidenceCount() === evidenceBeforeEpoch,
+      `a later sweep touched the waiting production: ${JSON.stringify(waitedAgain.refresh)}`);
+    lines.push(`release refresh waiting: under a work epoch the sweep refreshed ${waited.refresh.refreshed}, failed ${waited.refresh.failed}, counted ${waited.refresh.waiting} waiting for owner, wrote a waiting marker and ran no check (evidence unchanged, the check still owed); the scan completed and a later sweep did not revisit it`);
+    // The epoch moves again, to a hold: the production is paused, so it waits for its owner too, and the sweep records no evidence.
     await db.transaction(async (tx) => {
       tx.set(studioResumeHoldPath(ADDRESS), {
         format: "studio-resume-hold-v1", holdId: randomUUID(), archivedAt: new Date(clock()).toISOString(), archivedBy: { kind: "person", accountId: ADDRESS.accountId },
@@ -478,8 +479,8 @@ export async function run(_stack: LaneStack): Promise<readonly string[]> {
     const pausedRelease = retiredPins(STUDIO_GATE_RELEASE, "paused");
     const evidenceBeforePause = await evidenceCount();
     const refused = await (await sweepStack(pausedRelease)).sweep();
-    requireThat(refused.refresh.refreshed === 0 && refused.refresh.failed === 0 && await markerOf(pausedRelease) === null && await evidenceCount() === evidenceBeforePause, `a sweep touched a production under a superseded epoch: ${JSON.stringify(refused.refresh)}`);
-    lines.push(`release refresh refused: after the work epoch moved to a hold the sweep refreshed ${refused.refresh.refreshed}, failed ${refused.refresh.failed}, wrote no marker and recorded no evidence`);
+    requireThat(refused.refresh.refreshed === 0 && refused.refresh.failed === 0 && refused.refresh.waiting === 1 && (await markerOf(pausedRelease))?.state === "waiting" && await evidenceCount() === evidenceBeforePause, `a sweep touched a paused production: ${JSON.stringify(refused.refresh)}`);
+    lines.push(`release refresh paused: after the work epoch moved to a hold the sweep refreshed ${refused.refresh.refreshed}, failed ${refused.refresh.failed}, counted ${refused.refresh.waiting} waiting for owner, wrote a waiting marker and recorded no evidence`);
     requireThat((await readOperationLedger(db, ADDRESS.accountId, ADDRESS.productionId)).length === operationsAtEnd && gemini.requests.length === requestsAtEnd, "a refresh sweep started a metered operation or asked the judge");
     requireThat(sweepStacks.every((stack) => stack.vendor.refused() === 0), "a sweep stack refused a vendor request");
     lines.push(`release refresh metering: ${sweepStacks.length} sweep stacks served the route; no sweep started a metered operation or asked the judge`);

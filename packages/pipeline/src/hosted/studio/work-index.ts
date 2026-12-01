@@ -972,10 +972,13 @@ export interface StudioRefreshOpening {
  readonly incarnation?: string | null;
 }
 
-/** The incarnation id this process's scan bookkeeping carries: "local" where no reader is bound (the test seam), null when the store names none or cannot be read. */
-async function resolveIncarnation(rt: StudioWorkRuntime): Promise<string | null> {
+/**
+ * The incarnation id this process's scan bookkeeping carries: "local" where no reader is bound (the test seam), null when the store names none for this release key (fail-closed),
+ * undefined when the read itself failed. A failed read says nothing about the record, so it is retried by the next sweep and never reported as a missing incarnation.
+ */
+async function resolveIncarnation(rt: StudioWorkRuntime): Promise<string | null | undefined> {
  if (rt.refreshIncarnation === undefined) return "local";
- try { return await rt.refreshIncarnation(rt.db); } catch { return null; }
+ try { return await rt.refreshIncarnation(rt.db); } catch { return undefined; }
 }
 
 /** The cursor is a scan position, not proof of success. Failed checks remain pending for a later cycle. */
@@ -984,11 +987,16 @@ export async function refreshStudioReleases(rt: StudioWorkRuntime, options: { re
  if (!Number.isSafeInteger(options.untilMs) || options.untilMs < 0) throw new StateConflict("invalid release refresh deadline");
  if (options.opening?.superseded === true) return { state: "superseded", refreshed: 0, failed: 0 };
  if (options.opening?.unavailable === true) {
-  rt.log("studio release refresh incarnation unavailable");
+  rt.log("studio release refresh state unavailable");
   if (options.trace) options.trace.unavailable = true;
   return { state: "partial", refreshed: 0, failed: 1 };
  }
  const incarnation = options.opening?.incarnation !== undefined ? options.opening.incarnation : await resolveIncarnation(rt);
+ if (incarnation === undefined) {
+  rt.log("studio release refresh state unavailable");
+  if (options.trace) options.trace.unavailable = true;
+  return { state: "partial", refreshed: 0, failed: 1 };
+ }
  if (incarnation === null) {
   rt.log("studio release refresh incarnation unavailable");
   return { state: "unavailable", refreshed: 0, failed: 0 };
@@ -1504,6 +1512,8 @@ async function openRefresh(rt: StudioWorkRuntime): Promise<StudioRefreshOpening>
  if (!current) return { windowMs: 0, complete: false, superseded: true };
  // The incarnation is read after the fence. A store that names none for this release key has nothing the refresh may write its bookkeeping under.
  const incarnation = await resolveIncarnation(rt);
+ // A read that failed is not a missing record: nothing is scanned and the sweep reports the keyed, retryable "scan unavailable", as for an unreadable generation.
+ if (incarnation === undefined) return { windowMs: 0, complete: false, superseded: false, unavailable: true };
  if (incarnation === null) return { windowMs: 0, complete: false, superseded: false, incarnation: null };
  try {
   const complete = refreshCursor(await rt.db.get<StoredReleaseCursor>(studioReleaseRefreshPath(rt.releaseKey)), rt.releaseKey, incarnation).complete;
