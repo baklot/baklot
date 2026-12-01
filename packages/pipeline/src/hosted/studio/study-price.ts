@@ -1,8 +1,10 @@
 import { randomUUID } from "node:crypto";
-import { hostedActionPath, type Action } from "../production-state.ts";
+import { hostedActionPath, StateConflict, type Action } from "../production-state.ts";
+import { StateValueIntegrityError } from "../state-values.ts";
 import { AGENT_WORK_ATTEMPT_LIMIT } from "./agent-answers.ts";
 import { readAgentExecutor } from "./agent-executor.ts";
 import { loadStudioAgentTasks } from "./agent-instructions.ts";
+import { studioPriceHoldIsUnsent } from "./audio/price-unsent.ts";
 import { newStudioCallBudget, readStudioFiniteCallBudgetId, studioCallBudgetId, studioDecisionBudgetId, studioStudyBudgetId } from "./call-budget.ts";
 import { sameStudioCommitFence, studioCommitFence, type StudioAddress, type StudioReader } from "./controller-core.ts";
 import { studioDigest, type StudioPerson, type StudioRuntime } from "./contract.ts";
@@ -51,6 +53,16 @@ export async function readStudioStudyPriceHold(reader: StudioReader, address: St
     && result.outcome === "held" && result.reason === "spend_refused" ? action : null;
 }
 
+async function studyHoldIsUnsent(reader: StudioReader, address: StudioAddress, action: Action): Promise<boolean> {
+  const payload = action.payload;
+  if (payload === null || typeof payload !== "object" || Array.isArray(payload) || typeof payload.logicalStepId !== "string") return false;
+  try { return await studioPriceHoldIsUnsent(reader, address, action, payload.logicalStepId); }
+  catch (error) {
+    if (error instanceof StateConflict || error instanceof StateValueIntegrityError) return false;
+    throw error;
+  }
+}
+
 /** The waiting request and its price record, including an unsent legacy admission hold. */
 export async function studioStudyAwaitingPrice(reader: StudioReader, address: StudioAddress, stageId: string): Promise<{ readonly request: StudioStudyRequest; readonly budgetId: string } | null> {
   if (stageId !== "storyboard" && stageId !== "proof-of-concept") return null;
@@ -58,6 +70,7 @@ export async function studioStudyAwaitingPrice(reader: StudioReader, address: St
   if (request === null || request.state === "complete") return null;
   const held = await readStudioStudyPriceHold(reader, address, request);
   if (request.state === "held" && held === null && request.priceNeeded !== true) return null;
+  if (held !== null && !await studyHoldIsUnsent(reader, address, held)) return { request, budgetId: studioStudyBudgetId(request.stageId, request.trigger) };
   const workFence = request.priceWake === undefined ? null : await readStudioWorkFence(reader, address);
   const staleWake = request.priceWake !== undefined && workFence?.epoch !== request.priceWake.epoch;
   const finite = (await studyBudgetOption(reader, address, request.stageId, request.trigger)).spendBudgetId;
@@ -82,13 +95,15 @@ const NO_WORK: StudioCallStartWork = { stages: [], operations: [], agentCeilings
 
 /** Price the recorded request's real remaining jobs and the reads those jobs will queue. */
 export async function studioStudyHeldPrice(rt: StudioRuntime, address: StudioAddress, request: StudioStudyRequest): Promise<StudioStudyHeldPrice> {
+  const unavailable = { ceilingMicros: null, line: STUDIO_STUDY_PRICE_LINE, links: [{ text: "Spending limits", path: "/account/limits" }], digest: null, items: [], jobs: [] };
+  const held = await readStudioStudyPriceHold(rt.db, address, request);
+  if (held !== null && !await studyHoldIsUnsent(rt.db, address, held)) return { ...unavailable, line: "The previous study attempt cannot be verified as unsent. Resolve it before trying again.", links: [] };
   // The planner reaches the media engine, which the front-door import closure must not load.
   const { planStudioStudies } = await import("./intent-generation.ts");
   const [plan, priceFence, spend, executor] = await Promise.all([
     planStudioStudies(rt, address, request.stageId, { preview: true }),
     studioPriceFence(rt.db, address), readStudioProductionSpend(rt.db, address), readAgentExecutor(rt.db, address.accountId),
   ]);
-  const unavailable = { ceilingMicros: null, line: STUDIO_STUDY_PRICE_LINE, links: [{ text: "Spending limits", path: "/account/limits" }], digest: null, items: [], jobs: [] };
   if (plan.kind !== "jobs") return unavailable;
   const operations: StudioCeilingItem[] = plan.jobs.map(({ input }) => {
     if (input.stationId === null) throw new Error("a study job names no station");
@@ -130,7 +145,7 @@ export async function confirmStudioStudyPrice(rt: StudioRuntime, address: Studio
   ]);
   const price = await studioStudyHeldPrice(rt, address, waiting.request);
   if (price.ceilingMicros === null || price.digest === null) {
-    throw new StudioStageCallRefused("not_eligible", "The study cannot be priced yet. Set the spending limit and the study's cap first.");
+    throw new StudioStageCallRefused("not_eligible", price.line);
   }
   if (input.priceDigest !== price.digest) throw new StudioStageCallRefused("price_changed", "the price changed since this page showed it");
   const budgetId = existing === null ? waiting.budgetId : `${waiting.budgetId}:${randomUUID()}`;
@@ -149,13 +164,17 @@ export async function confirmStudioStudyPrice(rt: StudioRuntime, address: Studio
       || studioDigest(actualHeld) !== studioDigest(held) || priorBudget !== existing) {
       throw new StudioStageCallRefused("view_changed", "the study changed while its price was being read");
     }
+    if (actualHeld !== null && !await studyHoldIsUnsent(tx, address, actualHeld)) {
+      throw new StudioStageCallRefused("view_changed", "the previous study attempt cannot be verified as unsent");
+    }
     const markOpen = await prepareStudioOpenWork(tx, address, (rt.clock ?? Date.now)());
-    const { priceNeeded: _priceNeeded, ...currentRequest } = request;
+    // Keep a current release for re-arming its held action; an earlier release cannot authorize this confirmation.
+    const { priceNeeded: _priceNeeded, releaseHoldId, ...currentRequest } = request;
     const subjects = request.stageId === "storyboard"
       ? price.items.filter((item) => item.operationClass === "board-study" && item.subject?.startsWith("board-study/")).map((item) => ({ kind: "shot" as const, shotId: item.subject!.slice("board-study/".length) }))
       : [{ kind: "production" as const }];
     tx.set(budget.path, { ...budget.value, confirmedBy: input.person.accountId, confirmedAt: new Date((rt.clock ?? Date.now)()).toISOString(), stageId: request.stageId, round: request.trigger, authorizedEpoch: fence.epoch, decisionKind: "make_again", subjects, whatDigest: price.digest });
-    tx.set(studioStudyRequestPath(address, request.stageId), { ...currentRequest, state: "active", priceWake: { epoch: fence.epoch, budgetId, jobs: price.jobs } });
+    tx.set(studioStudyRequestPath(address, request.stageId), { ...currentRequest, state: "active", authorizedEpoch: fence.epoch, ...(releaseHoldId !== undefined && releaseHoldId === fence.epoch ? { releaseHoldId } : {}), priceWake: { epoch: fence.epoch, budgetId, jobs: price.jobs } });
     markOpen();
   });
   // Loaded here: the study engine reaches generation, which the front door (this module is on its closure through the stage view) must not import.

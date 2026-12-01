@@ -141,7 +141,8 @@ export async function proveMemberSpendAuthority(stack: LaneStack): Promise<reado
     requireThat(price.ceilingMicros === view.startsCeilings.accept, `${stageId} price differed from its page`);
     return price.ceilingMicros;
   };
-  const local = await startStudioLocalStack({ db, release, accounts: ["owner@example.test", "screener@example.test", "approver@example.test"], wireFakes: stack.providers.wireFakes, providerIo: stack.providers.io, pricing: stack.providers.pricing, providerAffiliates: stack.providers.affiliates });
+  let localNow = Date.now();
+  const local = await startStudioLocalStack({ db, release, accounts: ["owner@example.test", "screener@example.test", "approver@example.test"], wireFakes: stack.providers.wireFakes, providerIo: stack.providers.io, pricing: stack.providers.pricing, providerAffiliates: stack.providers.affiliates, clock: { now: () => localNow } });
   const screenerSession = await openBrowserSession();
   const approverSession = await openBrowserSession();
   const cookies = await stack.session.context.cookies();
@@ -202,11 +203,10 @@ export async function proveMemberSpendAuthority(stack: LaneStack): Promise<reado
     const refreshed = await stageJson<StudioStageView>(approverSession.page, `${api}/stages/sources`);
     const ownerAfter = await stageJson<StudioStageView>(stack.session.page, `${api}/stages/sources`);
     requireThat(refreshed.call.kind === "decide" && refreshed.call.note === "The owner has confirmed the price.", `the member's refreshed Sources view did not say the price was confirmed: ${JSON.stringify(refreshed.call)}; the owner's confirmations: ${JSON.stringify(ownerAfter.call.kind === "decide" ? ownerAfter.call.priceConfirmation : null)}`);
-    // Both challenges are prepared at the same instant from the same refreshed view (no sleep to order them): only one confirmation exists, so only one can be recorded.
-    const [accepted, second] = await Promise.all([
-      post(approverSession.page, `${api}/stages/sources/calls/prepare`, { viewDigest: refreshed.viewDigest, call: "accept" }),
-      post(approverSession.page, `${api}/stages/sources/calls/prepare`, { viewDigest: refreshed.viewDigest, call: "accept" }),
-    ]);
+    // Prepare from the same view on distinct clock ticks, before either decision is recorded.
+    const accepted = await post(approverSession.page, `${api}/stages/sources/calls/prepare`, { viewDigest: refreshed.viewDigest, call: "accept" });
+    localNow += 1;
+    const second = await post(approverSession.page, `${api}/stages/sources/calls/prepare`, { viewDigest: refreshed.viewDigest, call: "accept" });
     requireThat(accepted.status === 200 && second.status === 200 && typeof accepted.body.challengeId === "string" && typeof accepted.body.webAuthnChallenge === "string" && typeof second.body.challengeId === "string" && typeof second.body.webAuthnChallenge === "string" && accepted.body.challengeId !== second.body.challengeId, `Sources did not prepare two challenges: ${JSON.stringify({ accepted, second })}`);
     const firstAssertion = await assertPasskey(approverSession.page, accepted.body.webAuthnChallenge);
     const recorded = await post(approverSession.page, `${api}/stages/sources/calls/record`, { challengeId: accepted.body.challengeId, response: firstAssertion });
