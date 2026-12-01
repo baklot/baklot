@@ -1859,8 +1859,10 @@ function withPublicDigest<T extends { readonly viewDigest: string }>(held: T): T
 /**
  * A closed recording gate holds each stage with copy appropriate to that stage.
  */
-function closedRecordingHeld<T extends HeldStage>(view: T, state: StudioBindingState): T {
+async function closedRecordingHeld<T extends HeldStage>(view: T, state: StudioBindingState): Promise<T> {
   const recording = view.stage.id === "voice";
+  // The consent fence imports the stage registry while stage modules initialize.
+  const { studioConsentStageHeldLine } = await import("./audio/consent-fence.ts");
   const line = recording ? STUDIO_RECORDINGS_CLOSED_LINE : view.stage.id === "pages" ? STUDIO_RECORDINGS_CLOSED_WORDS : studioConsentStageHeldLine("recordings_closed");
   const blocks: StudioBlock[] = [{ type: "read", text: line }];
   if (recording) {
@@ -2126,7 +2128,7 @@ export async function prepareStudioStageDocumentHold<T extends Pick<StudioStageV
     // Nothing of this stage is covered: the held shape names the hold. A closed gate reads as main does; a withdrawn or missing consent keeps its own line.
     const hold = result.bound ? result.holds.candidate : result.holds.bound;
     if (hold.covered) throw new StateValueIntegrityError("a held stage has no hold reason");
-    if (hold.reason === "recordings_closed") return { view: closedRecordingHeld(view, state), assertCurrent };
+    if (hold.reason === "recordings_closed") return { view: await closedRecordingHeld(view, state), assertCurrent };
     const closedWithdrawal = view.stage.id === "voice" && hold.reason === "rights_withdrawn" && !studioRecordingsOpen(rt.db);
     const uploads = !closedWithdrawal && view.stage.id === "voice" && "viewer" in view && view.viewer !== null
       && typeof view.viewer === "object" && "kind" in view.viewer && view.viewer.kind === "owner"
@@ -2171,7 +2173,7 @@ export async function prepareStudioStageDocumentHold<T extends Pick<StudioStageV
     }
   };
   if (result.consent.covered) return { view: { ...view, versions: view.versions.filter((_, index) => result.history[index]?.covered) }, assertCurrent };
-  if (result.consent.reason === "recordings_closed") return { view: closedRecordingHeld(view, state), assertCurrent };
+  if (result.consent.reason === "recordings_closed") return { view: await closedRecordingHeld(view, state), assertCurrent };
   const holdLine = studioConsentHeldLine(result.consent.reason);
   const held = {
     ...view,
