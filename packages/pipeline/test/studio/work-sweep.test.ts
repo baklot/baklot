@@ -2452,6 +2452,36 @@ test("[R4-36] paused, archived and resumed productions are marked waiting with n
  expect(h.calls.filter((call) => call.startsWith("refresh:"))).toEqual(["refresh:p1"]);
 });
 
+// Final review finding 11: a stored terminal marker keeps its class when the work fence would reclassify the production, so the cursor's counts agree with the markers every cycle.
+test("[R4-66] a production already marked owed that is then paused is still counted owed, not waiting, in the next cycle that a pending peer forces", async () => {
+ const h = harness();
+ const owed = address("p1"), peer = address("p2");
+ for (const a of [owed, peer]) await production(h, a);
+ const rt = h.runtime({
+  async accountsPage(after) { return after === null ? ["account"] : []; },
+  async productions() { return ["p1", "p2"]; },
+  async refreshChecks(_db, item) {
+   h.calls.push(`refresh:${item.productionId}`);
+   if (item.productionId === "p1") return { leftOwed: 1 };
+   // The peer stays pending in every cycle, so each sweep ends its cycle with work still to come.
+   throw new StudioRefreshDeferred();
+  },
+ });
+ const first = await sweepStudioWork(rt, { budgetMs: 45_000 });
+ expect(first.refresh.state).toBe("partial");
+ expect(await h.db.get(markerOf(owed))).toMatchObject({ state: "owed" });
+ // The owner pauses the owed production (a Resume hold puts it under a work epoch); the next cycle visits it again.
+ await resumedHold(h.db, owed);
+ h.setNow(h.clock() + 10_000);
+ const second = await sweepStudioWork(rt, { budgetMs: 45_000 });
+ expect(second.refresh.state).toBe("partial");
+ expect(h.calls.filter((call) => call === "refresh:p1")).toEqual(["refresh:p1"]);
+ expect(await h.db.get(markerOf(owed))).toMatchObject({ state: "owed" });
+ // It is counted owed in this cycle, never as waiting for its owner.
+ expect(second.refresh.waiting).toBeUndefined();
+ expect(h.logs.at(-1)).not.toContain("waiting for owner");
+});
+
 // ---- Q2: scan bookkeeping belongs to the release incarnation ---------------------------------------------------------------------------
  const documentsOf = (db: MemoryStateDatabase): string => JSON.stringify([...(db as unknown as { documents: Map<string, unknown> }).documents.entries()]);
  const KEY_B = `sha256:${"b".repeat(64)}`;

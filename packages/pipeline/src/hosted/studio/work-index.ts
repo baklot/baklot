@@ -951,7 +951,8 @@ async function recordRefresh(rt: StudioWorkRuntime, expected: ReleaseCursor, add
   // A production that is paused, archived or under a work epoch waits for its owner (the epoch never returns to null), read here in the transaction that records it, so a fence
   // that moved since the scan read it decides the outcome. One that is free again after a scan saw it waiting is tried again next cycle.
   const ownerWait = !(fence.state === "active" && fence.epoch === null);
-  if (ownerWait && outcome !== "skipped" && outcome !== "done") outcome = "waiting";
+  // A stored terminal marker keeps its class: an owed production that is paused later is still counted owed every cycle, and only an unmarked or failed one is reclassified by the fence.
+  if (ownerWait && outcome !== "skipped" && outcome !== "done" && (marker === null || marker.state === "failed")) outcome = "waiting";
   const cursor = refreshCursor(stored, rt.releaseKey, incarnation);
   if (!sameCursor(cursor, expected) || cursor.current?.accountId !== address.accountId) return null;
   if (cursor.current.productionAfter !== null && address.productionId <= cursor.current.productionAfter) throw new StateConflict("release cursor cannot move backward");
