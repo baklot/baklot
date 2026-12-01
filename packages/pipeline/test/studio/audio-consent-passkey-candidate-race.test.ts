@@ -168,6 +168,7 @@ function interposeWithdrawal(w: World) {
       }));
     },
   };
+  studioRecordingsThrough(db, w.db);
   return { db, verifier, writes, didWithdraw: () => withdrawn, before: () => before };
 }
 

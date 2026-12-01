@@ -119,6 +119,7 @@ for (const withdraw of [true, false]) {
           return w.db.transaction(body);
         },
       };
+      studioRecordingsThrough(db, w.db);
       if (withdraw) {
         await expect(recordAcceptedEditorialCalls({ ...w.rt, db }, w.address, null)).rejects.toMatchObject({
           code: "not_ready", line: STUDIO_RECORDING_HELD_LINE,

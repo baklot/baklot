@@ -264,6 +264,7 @@ test("audio Final checks plays the exact mixed program and holds it after consen
         },
       }
     };
+    studioRecordingsThrough(racing.db, rt.db);
     await expect(studioStageCall(racing, w.address, { person: w.person, stageId: "qc", call: "accept", viewDigest: shown.viewDigest }, options))
       .rejects.toMatchObject({ code: "not_ready", line: STUDIO_RECORDING_HELD_LINE });
     expect(armed).toBe(false);

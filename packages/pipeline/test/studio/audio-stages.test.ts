@@ -28,7 +28,7 @@ import { audioRelationHow } from "../../src/hosted/studio/audio/stages/bridges.t
 import { studioAudioConsentHold, studioRecordingConsent } from "../../src/hosted/studio/audio/consent.ts";
 import { addStudioRecording, STUDIO_RECORDING_MEDIA_TYPES } from "../../src/hosted/studio/audio/recordings.ts";
 import { readStudioTranscripts } from "../../src/hosted/studio/audio/transcripts.ts";
-import { closeStudioRecordingsForTest, openStudioRecordingsForTest, STUDIO_RECORDINGS_CLOSED_LINE, STUDIO_RECORDINGS_CLOSED_WORDS } from "../../src/hosted/studio/audio/recording-gate.ts";
+import { closeStudioRecordingsForTest, openStudioRecordingsForTest, studioRecordingsThrough, STUDIO_RECORDINGS_CLOSED_LINE, STUDIO_RECORDINGS_CLOSED_WORDS } from "../../src/hosted/studio/audio/recording-gate.ts";
 import type { StudioStageContext } from "../../src/hosted/studio/stages/generic.ts";
 import { STUDIO_STAGE_MODULES } from "../../src/hosted/studio/stages/index.ts";
 import { studioStageModuleFor } from "../../src/hosted/studio/stages/modules.ts";
@@ -445,6 +445,7 @@ describe("sound-only studio stage modules", () => {
         return result;
       },
     };
+    studioRecordingsThrough(db, w.db);
     const held = await studioPlayerMade({ ...rt, db }, w.address, { stageId: "voice", madeBy: maker, title: "The recordings", focus: "sound", versions: [1] });
     expect(withdrawn).toBe(true);
     expect(held.player.records).toEqual([]);

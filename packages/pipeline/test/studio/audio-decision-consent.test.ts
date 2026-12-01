@@ -99,6 +99,7 @@ function beforeCall(rt: StudioRuntime, before: () => Promise<void>) {
       }));
     },
   };
+  studioRecordingsThrough(db, rt.db);
   return { rt: { ...rt, db }, writes, armed: () => armed };
 }
 

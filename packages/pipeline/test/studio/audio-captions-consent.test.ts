@@ -91,7 +91,7 @@ async function captionWorld() {
     const sound = await writeDoc("sound-edit", "sound-edit", cut.soundEdit as unknown as Json);
     const decisionInput = studioArtifactInputDigest(await loadStudioBindingState(w.db, w.address), "edit-decision");
     if (!decisionInput.ok) throw new Error(decisionInput.reasons.join("; "));
-    await writeStudioArtifact(w.db, {
+    const editDecision = await writeStudioArtifact(w.db, {
       lineage: { from: "sources", refs: [ref(timeline), ref(sound), file] },
       ...w.address, artifactId: "edit-decision", type: "edit-decision", baseRevision: null,
       content: deriveEditDecision(cut.timeline, cut.soundEdit) as unknown as Json, author: { kind: "system", component: "studio.edit-decision" },
@@ -128,8 +128,9 @@ async function captionWorld() {
     }, { clock: AUDIO_CLOCK });
     const prepared = await prepareStudioDecision(w.db, w.address, { actor: w.person, version: review.version, decision: { value: "approve" } }, { clock: AUDIO_CLOCK });
     const live = await readStudioLiveReviewBindings(w.db, w.address, release, prepared.challengeId);
+    const consent = await prepareStudioDecisionConsent(w.rt, w.address, { refs: [ref(editDecision)] });
     await recordStudioDecision(w.db, w.address, { challengeId: prepared.challengeId, actor: w.person, response: passkeyResponse(prepared) },
-      { verifier: testPasskeyVerifier, clock: AUDIO_CLOCK, live });
+      { verifier: testPasskeyVerifier, clock: AUDIO_CLOCK, live, consent });
     const lock = (await readStudioProductionView(w.db, w.address, release)).state.qualified?.get("locked")?.get("cut");
     if (!lock || "unavailable" in lock) throw new Error(`fixture cut did not lock: ${JSON.stringify(lock)}`);
     return { ...w, file, transcript, transcriptRef: ref(storedTranscript), cut };
@@ -140,7 +141,7 @@ async function captionWorld() {
 function afterTranscriptRead(w: { db: StateDatabase; address: { accountId: string; productionId: string } }, effect: () => Promise<void>): { db: StateDatabase; didRun: () => boolean } {
   let fired = false;
   const setPointer = studioArtifactPointerPath(w.address.accountId, w.address.productionId, "recording-set");
-  return {
+  const result = {
     didRun: () => fired,
     db: {
       get: w.db.get.bind(w.db), listActions: w.db.listActions.bind(w.db),
@@ -160,6 +161,8 @@ function afterTranscriptRead(w: { db: StateDatabase; address: { accountId: strin
       },
     },
   };
+  studioRecordingsThrough(result.db, w.db);
+  return result;
 }
 
 describe("caption recording consent", () => {
@@ -226,6 +229,7 @@ describe("caption recording consent", () => {
           return value;
         }
       };
+      studioRecordingsThrough(racedDb, race.db);
       await expect(writeStudioCaptions(racedDb, w.address, options)).rejects.toThrow("a transcript changed while captions were made");
       expect(race.didRun()).toBe(true);
       expect(armed).toBe(false);

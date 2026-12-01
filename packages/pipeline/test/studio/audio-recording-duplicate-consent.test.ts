@@ -61,6 +61,7 @@ test("a withdrawal of the duplicate's cited grant after its read holds the answe
     return w.db.transaction(body);
    },
   };
+  studioRecordingsThrough(db, w.db);
   const result = await addStudioRecording({ ...w.rt, db }, w.address, w.input).then(
    (value) => ({ value, error: null }),
    (error: unknown) => ({ value: null, error }),

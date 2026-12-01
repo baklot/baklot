@@ -57,6 +57,7 @@ test("a withdrawal after derivation but before its revision transaction is refus
         return result;
       },
     };
+    studioRecordingsThrough(db, w.db);
     await expect(rederiveStudioEditDecision(db, w.address, { clock: AUDIO_CLOCK })).rejects.toMatchObject({ name: "StudioConsentHeld", reason: "rights_withdrawn" });
     expect(withdrawn).toBe(true);
     expect(await readStudioArtifact(w.db, { ...w.address, artifactId: "edit-decision" })).toBeNull();
