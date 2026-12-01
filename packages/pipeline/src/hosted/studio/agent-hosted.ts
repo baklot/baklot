@@ -3,8 +3,8 @@ import { validateStudioPointer, type StudioPointer } from "../../../../core/src/
 import { studioReviewRenditionFile } from "../../../../core/src/studio/review-media.ts";
 import type { StatusReasonCode } from "../../../../core/src/studio/common.ts";
 import type { StudioAgentHoldMedia } from "../../../../core/src/studio/agent-work.ts";
-import { emptyActionOperationIndex, hostedActionOperationIndexPath, hostedOperationPath, prepareActionOperationMembership, type ProviderOperation } from "../operation-state.ts";
-import { hostedActionPath, ProductionRepository, StateConflict, type Action, type Lease, type StateDatabase, type StateTransaction } from "../production-state.ts";
+import { currentHostedOperationId, emptyActionOperationIndex, hostedActionOperationIndexPath, hostedOperationPath, operationInputDigest, prepareActionOperationMembership, type ProviderOperation } from "../operation-state.ts";
+import { hostedActionPath, ProductionRepository, StateConflict, type Action, type Json, type Lease, type StateDatabase, type StateTransaction } from "../production-state.ts";
 import { StudioAdmissionHeld } from "./admission.ts";
 import { AGENT_WORK_ATTEMPT_LIMIT } from "./agent-answers.ts";
 import { studioHostedWorkCeiling } from "./agent-ceiling.ts";
@@ -152,8 +152,10 @@ async function operationsOf(rt: StudioRuntime, address: StudioAddress, actionId:
   for (const id of membership.operationIds) {
     const operation = await rt.db.get<ProviderOperation>(hostedOperationPath(address.accountId, id));
     if (!operation || operation.id !== id || operation.parentActionId !== actionId || operation.productionId !== address.productionId) throw new StateConflict("agent operation membership is invalid");
-    if (operation.logicalStepId.startsWith(prefix) && !steps.has(operation.logicalStepId)) throw new StateConflict("agent operation exceeds the attempt limit");
-    if (steps.has(operation.logicalStepId)) operations.push(operation);
+    const refreshed = /\/refresh\/[a-f0-9]{64}$/.exec(operation.logicalStepId);
+    const originalStep = refreshed ? operation.logicalStepId.slice(0, -refreshed[0].length) : operation.logicalStepId;
+    if (operation.logicalStepId.startsWith(prefix) && !steps.has(originalStep)) throw new StateConflict("agent operation exceeds the attempt limit");
+    if (steps.has(originalStep)) operations.push(operation);
   }
   return operations;
 }
@@ -164,8 +166,8 @@ export function createHostedAgentExecutor(options: StudioHostedAgentExecutorOpti
     async run(rt, address, work, context) {
       // Set when an answer is ready: a withdrawal that commits before the candidate does holds the work, rather than failing the run.
       const completion: { hold?: (lease: AgentWorkLease) => Promise<void> } = {};
-      // Set once the model has answered: a hold from then on says the result is withheld, never that nothing was sent.
-      let answered = false;
+      // A recorded send matters even when its answer failed validation.
+      let hadSubmission = false;
       const output = await context.withWorkLease(async (lease): Promise<StudioAgentOutput | null> => {
         await assertStudioWorkActive(rt.db, address, lease.workEpoch ?? null);
         if (work.startedBy.person.kind !== "person") throw new StateConflict("agent work was not started by a person");
@@ -389,10 +391,11 @@ export function createHostedAgentExecutor(options: StudioHostedAgentExecutorOpti
           };
           // A ceiling that could not be set is a refusal before any paid attempt, never a call with no bound.
           if (approved.kind === "held") return hold(approved.reason, `no spending ceiling could be set for this work (${approved.reason}), so nothing was sent`);
+          const boundSteps = new Map<string, string>();
           const outcome = await runHostedTextCall<CheckedAnswer>({
             operationClass,
             stationId: work.stageId,
-            stepOf: (attempt) => stepOf(work, attempt),
+            stepOf: (attempt) => boundSteps.get(stepOf(work, attempt)) ?? stepOf(work, attempt),
             baseRequest: { pin, instructions: instructions.text, parts: assembled.parts, schema: asJson(instructions.answerSchema), maxOutputTokens: instructions.maxOutputTokens },
             validate: async (answer) => instructions.answerSchemaName === "agent_read" ? validateAgentRead(work, answer, assembled.context, medium)
               : instructions.answerSchemaName === "agent_generation" ? validateAgentGeneration(work, answer, assembled.context, medium)
@@ -403,19 +406,33 @@ export function createHostedAgentExecutor(options: StudioHostedAgentExecutorOpti
             assertActive: async () => { await assertStudioWorkActive(rt.db, address, lease.workEpoch ?? null); },
             recordOperations: async () => {
               const members = await operationsOf(rt, address, actionId, work);
+              hadSubmission = members.some(submitted);
               for (const operation of members) await recordAgentWorkOperation(rt, address, { ...transition, instructionsDigest: instructions.digest, contextDigest: assembled.context.digest, operationId: operation.id });
               return members;
             },
             readOperation: (operationId) => rt.db.get<ProviderOperation>(hostedOperationPath(address.accountId, operationId)),
-            callModel: async (request, logicalStepId) => callStudioModel(rt.db, address, { lease: activeLease(), expectedRevision: production.revision }, request, options.port, {
-              consent: await prepareStudioConsentFence(rt, address, fence.consent?.scope ?? { refs: [], digests: [] }),
-              logicalStepId, keys: options.keys, readInput, ...(options.catalog ? { catalog: options.catalog } : {}), ...(approved.kind === "priced" ? { ceilingMicros: approved.maximumMicros } : {}),
-              commercial: policy.nonCommercial !== true, ...(rt.clock ? { clock: rt.clock } : {}), maxClockSkewMs: rt.maxClockSkewMs,
-              callerGuard: async (tx) => { await assertIgnoredHeld(tx); await assertAgentWorkFenceInTransaction(tx, rt, address, fence, lease, context.runner); await subjectMaker(tx, address, work); },
-            }),
+            callModel: async (request, logicalStepId) => {
+              let boundStep = logicalStepId;
+              if (medium === "audio" && work.kind === "revise") {
+                const previousId = await currentHostedOperationId(rt.db, address.accountId, address.productionId, logicalStepId);
+                const previous = await rt.db.get<ProviderOperation>(hostedOperationPath(address.accountId, previousId));
+                if (previous?.id === previousId && previous.productionId === address.productionId
+                  && previous.logicalStepId === logicalStepId && previous.state === "not_submitted"
+                  && (previous.parentActionId !== actionId || previous.inputBindingDigest !== operationInputDigest({ provider: previous.provider, model: previous.model, request } as unknown as Json))) {
+                  // The old step is terminal and unsent. A changed request or action must own a different binding.
+                  boundStep = `${logicalStepId}/refresh/${studioDigest({ actionId, request }).slice(7)}`;
+                  boundSteps.set(logicalStepId, boundStep);
+                }
+              }
+              return callStudioModel(rt.db, address, { lease: activeLease(), expectedRevision: production.revision }, request, options.port, {
+                consent: await prepareStudioConsentFence(rt, address, fence.consent?.scope ?? { refs: [], digests: [] }),
+                logicalStepId: boundStep, keys: options.keys, readInput, ...(options.catalog ? { catalog: options.catalog } : {}), ...(approved.kind === "priced" ? { ceilingMicros: approved.maximumMicros } : {}),
+                commercial: policy.nonCommercial !== true, ...(rt.clock ? { clock: rt.clock } : {}), maxClockSkewMs: rt.maxClockSkewMs,
+                callerGuard: async (tx) => { await assertIgnoredHeld(tx); await assertAgentWorkFenceInTransaction(tx, rt, address, fence, lease, context.runner); await subjectMaker(tx, address, work); },
+              });
+            },
           });
           if (outcome.kind === "answered") {
-            answered = true;
             await rt.db.transaction(async (tx) => { await assertAgentWorkFenceInTransaction(tx, rt, address, fence, lease, context.runner); await subjectMaker(tx, address, work); });
             const executor = { kind: "hosted" as const, provider: outcome.answer.provider, model: outcome.answer.model, clientId: null, promptDigest: `sha256:${outcome.operation.requestDigest}` };
             const result = { workId: work.workId, kind: instructions.answerSchemaName === "agent_read" ? "read" as const : instructions.answerSchemaName === "agent_generation" ? "generation_request" as const : "made" as const, ...outcome.value, answerDigest: outcome.answerDigest, executor } satisfies StudioAgentOutput;
@@ -443,7 +460,7 @@ export function createHostedAgentExecutor(options: StudioHostedAgentExecutorOpti
         } catch (error) {
           if (error instanceof StudioWorkStopped) throw error;
           await assertStudioWorkActive(rt.db, address, lease.workEpoch ?? null);
-          if (error instanceof StudioConsentHeld) return hold("binding_unavailable", answered ? STUDIO_RECORDING_RESULT_HELD_DETAIL : STUDIO_RECORDING_WORK_HELD_DETAIL);
+          if (error instanceof StudioConsentHeld) return hold("binding_unavailable", hadSubmission ? STUDIO_RECORDING_RESULT_HELD_DETAIL : STUDIO_RECORDING_WORK_HELD_DETAIL);
           if (error instanceof HeldFollowOnChanged) {
             await close("held_follow_on_changed", true);
             await releaseAgentWorkClaim(rt, address, transition);
