@@ -3,7 +3,8 @@ import { CUT_UNIT, STUDIO_UNIT_GATES, studioDigest, studioPassageResolve, studio
 import { validateStageCall, type StageCall } from "../../../../../core/src/studio/stage-call.ts";
 import type { WorkflowEvidence, WorkflowHumanReview } from "../../workflow-graph.ts";
 import type { StudioProductionView } from "../controller.ts";
-import { HUMAN_CURRENCY_KEYS, type StudioHumanAuthority } from "../review.ts";
+import { HUMAN_CURRENCY_KEYS } from "../human-currency.ts";
+import type { StudioHumanAuthority } from "../review.ts";
 import { studioAuthorityDecides, studioSubjectMedia } from "../control-standing.ts";
 import { studioDecisionBinding, studioEvidenceNodes } from "../graph.ts";
 import { graphStateOf } from "../evaluation.ts";

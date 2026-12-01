@@ -1,5 +1,6 @@
 import { StateConflict, type StateDatabase, type StateTransaction } from "../production-state.ts";
-import { HUMAN_CURRENCY_KEYS, reviewTargetsOf, type StudioReviewState, type StudioReviewVersionRecord } from "./review.ts";
+import { HUMAN_CURRENCY_KEYS } from "./human-currency.ts";
+import { reviewTargetsOf, type StudioReviewState, type StudioReviewVersionRecord } from "./review.ts";
 import { studioDigest, studioSubjectKey, studioUnitOf } from "./contract.ts";
 import type { StudioProductionView } from "./controller.ts";
 import type { StudioAddress } from "./controller-core.ts";
