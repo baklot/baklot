@@ -314,8 +314,8 @@ export interface StudioPreparedArtifactWrite {
   readonly write: StudioArtifactWrite;
   readonly digest: string;
   readonly schemaVersion: number | null;
-  /** The production's medium, read before the transaction when `studioLineageNeedsMedium` says the write depends on it; null otherwise. */
-  readonly medium: StudioMedium | null;
+  /** The production's medium, read before the transaction when `studioLineageNeedsMedium` says the write depends on it. Absent or null: not read. */
+  readonly medium?: StudioMedium | null;
   /** Only the authorized shared-proposal or internal migration writer supplies a removed document. */
   readonly removed?: true;
 }
@@ -432,7 +432,8 @@ export async function studioWriteMedium(reader: Pick<StateDatabase, "get">, addr
 
 /** Read and validate a revision without writing, so several revisions can share one transaction. */
 export async function prepareStudioArtifactRevision(tx: StateTransaction, prepared: StudioPreparedArtifactWrite, createdAt: string, expectedEpoch?: string | null): Promise<StudioPreparedArtifactRevision> {
-  const { write, digest, schemaVersion, medium } = prepared;
+  const { write, digest, schemaVersion } = prepared;
+  const medium = prepared.medium ?? null;
   if (medium === null && studioLineageNeedsMedium(write)) throw new StateValueIntegrityError("the production's medium was not read before this transaction");
   const consumed = preparedCitations.get(prepared);
   const { accountId, productionId, artifactId, type, content } = write;
