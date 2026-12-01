@@ -1,5 +1,6 @@
 import type { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { mkdir } from "node:fs/promises";
+import { loadavg } from "node:os";
 import { STUDIO_LOUDNESS_STANDARDS } from "../../../../packages/core/src/studio/loudness-standards.ts";
 import { advanceEditorial } from "../../../../packages/pipeline/src/hosted/studio/editorial/advance.ts";
 import { loopbackFetch } from "../../test/agent-support.ts";
@@ -25,6 +26,10 @@ import { readStudioListeningAcceptance } from "../../../../packages/pipeline/src
 import { readStudioCallBudget, studioActionBudgetId } from "../../../../packages/pipeline/src/hosted/studio/call-budget.ts";
 import { studioReviewMediaFor } from "../../../../packages/pipeline/src/hosted/studio/review-media.ts";
 import { readAgentWork, readAgentWorkIndex } from "../../../../packages/pipeline/src/hosted/studio/agent-records.ts";
+import { readStudioAgentCandidate } from "../../../../packages/pipeline/src/hosted/studio/agent-candidates.ts";
+import { readStudioActJournal } from "../../../../packages/pipeline/src/hosted/studio/act-journal-store.ts";
+import { readStageCalls } from "../../../../packages/pipeline/src/hosted/studio/stage-calls.ts";
+import { STUDIO_RECORDING_HELD_LINE, STUDIO_RECORDING_WORK_HELD_DETAIL } from "../../../../packages/pipeline/src/hosted/studio/audio/consent-fence.ts";
 import { readAgentExecutor, setAgentExecutor } from "../../../../packages/pipeline/src/hosted/studio/agent-executor.ts";
 import { createHostedAgentExecutor } from "../../../../packages/pipeline/src/hosted/studio/agent-hosted.ts";
 import { loadStudioAgentTasks } from "../../../../packages/pipeline/src/hosted/studio/agent-instructions.ts";
@@ -75,8 +80,9 @@ async function tool(client: Client, name: string, args: Record<string, unknown>)
 }
 
 async function readWork(client: Client, productionId: string, stageId: string, kind: string): Promise<Bound> {
-  const end = Date.now() + 300_000;
+  const started = Date.now(), end = started + 300_000;
   let seen: unknown;
+  try {
   while (Date.now() < end) {
     seen = await listProductionWork(client, productionId);
     const work = ((seen as { items?: Work[] }).items ?? []).find((item) => item.stageId === stageId && item.kind === kind && !item.claimed);
@@ -92,6 +98,10 @@ async function readWork(client: Client, productionId: string, stageId: string, k
     await Bun.sleep(100);
   }
   throw new Error(`no ${stageId} ${kind} work: ${JSON.stringify(seen)}`);
+  } finally {
+    const seconds = (Date.now() - started) / 1000;
+    if (seconds > 5) console.log(`wait readWork ${stageId} ${kind}: ${seconds.toFixed(3)}s loadavg1=${loadavg()[0]}`);
+  }
 }
 
 async function submitDocuments(client: Client, bound: Bound, docs: readonly { artifactId: string; value: unknown }[]): Promise<Record<string, unknown>> {
@@ -106,14 +116,19 @@ async function submitDocuments(client: Client, bound: Bound, docs: readonly { ar
 let diagnoseStore: (() => Promise<string>) | null = null;
 
 async function waitStage(page: Page, root: string, stageId: string, condition: (view: StudioStageView) => boolean): Promise<StudioStageView> {
-  const end = Date.now() + 300_000;
+  const started = Date.now(), end = started + 300_000;
   let view: StudioStageView | undefined;
+  try {
   while (Date.now() < end) {
     view = await stageJson<StudioStageView>(page, `${root}/stages/${stageId}`);
     if (condition(view)) return view;
     await Bun.sleep(300);
   }
   throw new Error(`${stageId} did not become ready: ${JSON.stringify({ status: view?.status, call: view?.call, candidate: view?.candidate })}; ${diagnoseStore === null ? "" : await diagnoseStore()}`);
+  } finally {
+    const seconds = (Date.now() - started) / 1000;
+    if (seconds > 5) console.log(`wait waitStage ${stageId}: ${seconds.toFixed(3)}s loadavg1=${loadavg()[0]}`);
+  }
 }
 
 function requireThat(value: unknown, message: string): asserts value {
@@ -645,7 +660,7 @@ async function runAudio(stack: LaneStack): Promise<readonly string[]> {
       };
       let loudnessChosen = false;
       /** One pass from First cut to the produce lock. With a leg, the consent is withdrawn at that point instead and the pass stops there. */
-      const produceThroughLock = async (leg: "cut" | "lock" | null, tones: Record<string, number>): Promise<"locked" | "interrupted"> => {
+      const produceThroughLock = async (leg: "cut" | "revise" | "lock" | null, tones: Record<string, number>): Promise<"locked" | "interrupted"> => {
         // The edit, the mix, the chapters and the lock, from the recordings now in the set. Run again after a take is replaced.
         const note = (line: string) => lines.push(generation === 1 ? line : `replacement round ${generation}: ${line}`);
         await page.goto(`${stack.local.origin}/studio/${encodeURIComponent(productionId)}/cut`, { waitUntil: "load" });
@@ -660,19 +675,29 @@ async function runAudio(stack: LaneStack): Promise<readonly string[]> {
         requireThat(candidate.made.kind === "player", `the first cut has no player: ${candidate.made.kind}`);
         note("First cut: the editor's suggested sound-only cut accepted as a candidate, rendered to a WAV program with a review copy");
         if (leg === "cut") {
-          // Leg 1: the consent is withdrawn after the cut is made and before it is accepted. The acceptance is refused and nothing is recorded.
-          const editBefore = (await readStudioArtifact(db, { ...address, artifactId: "edit-decision" }))?.revision.revision ?? null;
+          // Submit exactly the candidate and view the owner received before the grant was withdrawn.
+          requireThat(candidate.candidate != null && candidate.call.kind === "decide", "the pre-withdrawal cut candidate is missing");
+          const request = { viewDigest: candidate.viewDigest, ...(candidate.call.startsDigest === undefined ? {} : { startsDigest: candidate.call.startsDigest }), call: "accept", candidate: { candidateId: candidate.candidate.candidateId, viewDigest: candidate.candidate.viewDigest } };
           await withdrawCurrent();
-          const view = await stageJson<StudioStageView>(page, `${root}/stages/cut`);
-          const named = view.candidate == null ? {} : { candidate: { candidateId: view.candidate.candidateId, viewDigest: view.candidate.viewDigest } };
-          const attempt = view.call.kind === "decide" && view.call.accept.enabled
-            ? await post(page, `${root}/stages/cut/calls`, { viewDigest: view.viewDigest, ...(view.call.startsDigest === undefined ? {} : { startsDigest: view.call.startsDigest }), call: "accept", ...named }) : null;
-          requireThat(attempt === null || attempt.status === 409, `accepting the cut after the withdrawal was not refused: ${JSON.stringify(attempt)}`);
+          const callsBefore = await readStageCalls(db, address, "cut");
+          const candidateBefore = await readStudioAgentCandidate(db, address, request.candidate.candidateId);
+          const journalBefore = await readStudioActJournal(db, address);
+          const editBefore = (await readStudioArtifact(db, { ...address, artifactId: "edit-decision" }))?.revision.revision ?? null;
+          const attempt = await post(page, `${root}/stages/cut/calls`, request);
+          requireThat(attempt.status === 409 && JSON.stringify(attempt.body) === JSON.stringify({ error: "not_ready", line: STUDIO_RECORDING_HELD_LINE }), `the pre-withdrawal cut acceptance did not return the consent refusal: ${JSON.stringify(attempt)}`);
           const heldCut = await stageJson<StudioStageView>(page, `${root}/stages/cut`);
-          requireThat(heldCut.status.stamp !== "passed", `the cut reads Accepted after the withdrawal: ${JSON.stringify(heldCut.status)}`);
+          requireThat(heldCut.status.stamp === "held" && heldCut.status.line === STUDIO_RECORDING_HELD_LINE, `the reloaded cut does not show the consent hold: ${JSON.stringify(heldCut.status)}`);
+          const callsAfter = await readStageCalls(db, address, "cut");
+          const candidateAfter = await readStudioAgentCandidate(db, address, request.candidate.candidateId);
+          const journalAfter = await readStudioActJournal(db, address);
+          const addedEntries = Object.entries(journalAfter?.entries ?? {}).filter(([key]) => !(key in (journalBefore?.entries ?? {})));
+          const acceptanceEntries = addedEntries.filter(([, entry]) => (entry.act.kind === "version" || entry.act.kind === "stage_call") && entry.act.stageId === "cut");
           const editAfter = (await readStudioArtifact(db, { ...address, artifactId: "edit-decision" }))?.revision.revision ?? null;
-          requireThat(editAfter === editBefore, `an edit decision was written by the refused acceptance: ${editBefore} -> ${editAfter}`);
-          lines.push("leg 1: accepting the audio cut after the withdrawal was refused; nothing was recorded");
+          requireThat(JSON.stringify(callsAfter) === JSON.stringify(callsBefore), `the refused acceptance recorded a stage call: ${JSON.stringify({ callsBefore, callsAfter })}`);
+          requireThat(candidateBefore?.state === "current" && JSON.stringify(candidateAfter) === JSON.stringify(candidateBefore), `the refused acceptance changed the candidate: ${JSON.stringify({ candidateBefore, candidateAfter })}`);
+          requireThat(acceptanceEntries.length === 0 && editAfter === editBefore, `the refused acceptance recorded a journal entry or edit decision: ${JSON.stringify({ acceptanceEntries, editBefore, editAfter })}`);
+          lines.push(`leg 1 endpoint: old cut candidate refused with 409 not_ready and the consent line; no call, candidate acceptance, journal entry or edit decision`);
+          lines.push(`leg 1 reload: the cut displays its separate consent hold`);
           return "interrupted";
         }
         const accepted = await decide(page, root, "cut");
@@ -715,6 +740,40 @@ async function runAudio(stack: LaneStack): Promise<readonly string[]> {
         await clickCall("sound-edit", false);
         await withArtifactScope({ untilMs: Date.now() + 120_000 }, () => advanceEditorial(rt, address));
         note("Continuity and Sound edit accepted on the sound-only cut");
+        if (leg === "revise") {
+          // Queue the owner's Sound edit revision through the stage routes while the assistant is selected.
+          const sound = await stageJson<StudioStageView>(page, `${root}/stages/sound-edit`);
+          const pinned = await post(page, `${root}/stages/sound-edit/notes`, { viewDigest: sound.viewDigest, body: "Lower the voice in the sound edit." });
+          requireThat(pinned.status === 200 && typeof (pinned.body as { noteId?: unknown }).noteId === "string", `Sound edit note refused: ${JSON.stringify(pinned)}`);
+          const noted = await stageJson<StudioStageView>(page, `${root}/stages/sound-edit`);
+          const starts = "startsDigest" in noted.call && noted.call.startsDigest !== undefined ? { startsDigest: noted.call.startsDigest } : {};
+          const sent = await post(page, `${root}/stages/sound-edit/calls`, { viewDigest: noted.viewDigest, ...starts, call: "send_back" });
+          requireThat(sent.status === 200, `Sound edit send-back refused: ${JSON.stringify(sent)}`);
+          let revisions = (await readAgentWorkIndex(db, address)).open.filter((item) => item.stageId === "sound-edit" && item.kind === "revise");
+          for (let i = 0; i < 100 && revisions.length === 0; i++) {
+            await Bun.sleep(100);
+            revisions = (await readAgentWorkIndex(db, address)).open.filter((item) => item.stageId === "sound-edit" && item.kind === "revise");
+          }
+          requireThat(revisions.length === 1, `Sound edit revise was not queued: ${JSON.stringify(revisions)}`);
+          const workId = revisions[0]!.workId;
+          await withdrawCurrent();
+          const choice = await readAgentExecutor(db, address.accountId);
+          await setAgentExecutor(rt, address, { person: { kind: "person", accountId: address.accountId }, executor: "studio", expectedRevision: choice.revision });
+          const fake = createGeminiWireFake({ answerText: "{}" });
+          const executor = createHostedAgentExecutor({ port: studioModelPortOf(fake.fetch), keys: async () => GEMINI_FAKE_API_KEY, readInput: async () => { throw new Error("held revise attempted a media read"); } });
+          const tasks = loadStudioAgentTasks();
+          try {
+            await runProductionWork({ ...rt, agentExecutor: executor }, address, { taskFor: (stage) => stage === "sound-edit" ? tasks[stage] : null, complete: completeStudioAgentOutput, scheduleRenewal: () => () => undefined });
+            const held = await readAgentWork(db, address, workId);
+            requireThat(held?.state === "held" && held.hold?.reason === "binding_unavailable" && held.hold.detail === STUDIO_RECORDING_WORK_HELD_DETAIL && held.lease === null && fake.generations.length === 0,
+              `hosted Sound edit revise was not held before generation: ${JSON.stringify({ work: held, generations: fake.generations.length })}`);
+          } finally {
+            const current = await readAgentExecutor(db, address.accountId);
+            if (current.choice !== choice.choice) await setAgentExecutor(rt, address, { person: { kind: "person", accountId: address.accountId }, executor: choice.choice, expectedRevision: current.revision });
+          }
+          lines.push("leg 2: Sound edit note and send-back submitted over stage routes; the hosted work runner held the queued revise for binding_unavailable after withdrawal, before any fake Gemini generation");
+          return "interrupted";
+        }
         for (let i = 0; i < 120; i++) {
           const view = await stageJson<StudioStageView>(page, `${root}/stages/cut-review`);
           if (view.call.kind === "decide" && view.call.accept.enabled) break;
@@ -821,6 +880,8 @@ async function runAudio(stack: LaneStack): Promise<readonly string[]> {
       };
       requireThat(await produceThroughLock("cut", { R01: 440, R02: 523 }) === "interrupted", "leg 1 did not run");
       let tones = await replaceTakes();
+      requireThat(await produceThroughLock("revise", tones) === "interrupted", "leg 2 did not run");
+      tones = await replaceTakes();
       requireThat(await produceThroughLock("lock", tones) === "interrupted", "leg 3 did not run");
       tones = await replaceTakes();
       requireThat(await produceThroughLock(null, tones) === "locked", "the production did not lock");
