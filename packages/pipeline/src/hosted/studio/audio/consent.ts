@@ -481,7 +481,7 @@ export async function studioProviderInputHasRecording(reader: Pick<StateTransact
   }
   if (layer.kind === "project") {
    const bases = projectBaseRefs(record);
-   if (bases === null || record.type === "recording" || record.type === "transcript") return true;
+   if (bases === null) return true;
    for (const base of bases) pending.push({ ref: base, productionId, source: { layer, ...base }, ancestors: nextAncestors });
    continue;
   }

@@ -83,21 +83,21 @@ async function readWork(client: Client, productionId: string, stageId: string, k
   const started = Date.now(), end = started + 300_000;
   let seen: unknown;
   try {
-  while (Date.now() < end) {
-    seen = await listProductionWork(client, productionId);
-    const work = ((seen as { items?: Work[] }).items ?? []).find((item) => item.stageId === stageId && item.kind === kind && !item.claimed);
-    if (work) {
-      try { return await tool(client, "studio_work_read", { workId: work.workId }) as unknown as Bound; }
-      catch (error) {
-        // The copy a read needs may still be in the making: the work is held and offered again, so ask again.
-        if (!String(error).includes("review_not_ready") || Date.now() > end - 1000) throw new Error(`${stageId} ${kind} read refused: ${String(error)}; work=${JSON.stringify(work)}`);
-        await Bun.sleep(1000);
-        continue;
+    while (Date.now() < end) {
+      seen = await listProductionWork(client, productionId);
+      const work = ((seen as { items?: Work[] }).items ?? []).find((item) => item.stageId === stageId && item.kind === kind && !item.claimed);
+      if (work) {
+        try { return await tool(client, "studio_work_read", { workId: work.workId }) as unknown as Bound; }
+        catch (error) {
+          // The copy a read needs may still be in the making: the work is held and offered again, so ask again.
+          if (!String(error).includes("review_not_ready") || Date.now() > end - 1000) throw new Error(`${stageId} ${kind} read refused: ${String(error)}; work=${JSON.stringify(work)}`);
+          await Bun.sleep(1000);
+          continue;
+        }
       }
+      await Bun.sleep(100);
     }
-    await Bun.sleep(100);
-  }
-  throw new Error(`no ${stageId} ${kind} work: ${JSON.stringify(seen)}`);
+    throw new Error(`no ${stageId} ${kind} work: ${JSON.stringify(seen)}`);
   } finally {
     const seconds = (Date.now() - started) / 1000;
     if (seconds > 5) console.log(`wait readWork ${stageId} ${kind}: ${seconds.toFixed(3)}s loadavg1=${loadavg()[0]}`);
@@ -119,12 +119,12 @@ async function waitStage(page: Page, root: string, stageId: string, condition: (
   const started = Date.now(), end = started + 300_000;
   let view: StudioStageView | undefined;
   try {
-  while (Date.now() < end) {
-    view = await stageJson<StudioStageView>(page, `${root}/stages/${stageId}`);
-    if (condition(view)) return view;
-    await Bun.sleep(300);
-  }
-  throw new Error(`${stageId} did not become ready: ${JSON.stringify({ status: view?.status, call: view?.call, candidate: view?.candidate })}; ${diagnoseStore === null ? "" : await diagnoseStore()}`);
+    while (Date.now() < end) {
+      view = await stageJson<StudioStageView>(page, `${root}/stages/${stageId}`);
+      if (condition(view)) return view;
+      await Bun.sleep(300);
+    }
+    throw new Error(`${stageId} did not become ready: ${JSON.stringify({ status: view?.status, call: view?.call, candidate: view?.candidate })}; ${diagnoseStore === null ? "" : await diagnoseStore()}`);
   } finally {
     const seconds = (Date.now() - started) / 1000;
     if (seconds > 5) console.log(`wait waitStage ${stageId}: ${seconds.toFixed(3)}s loadavg1=${loadavg()[0]}`);
