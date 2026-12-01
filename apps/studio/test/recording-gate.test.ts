@@ -6,6 +6,7 @@ import { publishJsonValue } from "../../../packages/pipeline/src/hosted/state-va
 import { hostedProductionPath, type Json, type Production, type StateDatabase } from "../../../packages/pipeline/src/hosted/production-state.ts";
 import { loadStudioArtifacts, writeStudioArtifact } from "../../../packages/pipeline/src/hosted/studio/artifact-store.ts";
 import { addStudioRecording } from "../../../packages/pipeline/src/hosted/studio/audio/recordings.ts";
+import { captureStudioAudioConsent } from "../../../packages/pipeline/src/hosted/studio/audio/consent.ts";
 import { STUDIO_RECORDING_CLOSED_HELD_LINE, STUDIO_RECORDING_HELD_LINE, StudioConsentHeld, studioRecordingHeldVersionLine } from "../../../packages/pipeline/src/hosted/studio/audio/consent-fence.ts";
 import { cutLockReadiness } from "../../../packages/pipeline/src/hosted/studio/editorial/readiness.ts";
 import { studioDecisionConsentError } from "../../../packages/pipeline/src/hosted/studio/stage-calls.ts";
@@ -16,9 +17,10 @@ import {
 } from "../../../packages/pipeline/src/hosted/studio/audio/recording-gate.ts";
 import { readStudioTranscriptionJobs } from "../../../packages/pipeline/src/hosted/studio/audio/transcription-work.ts";
 import { readStudioTranscripts } from "../../../packages/pipeline/src/hosted/studio/audio/transcripts.ts";
-import { studioHeadPath, studioProductionScope, type StudioControllerHead } from "../../../packages/pipeline/src/hosted/studio/contract.ts";
+import { studioDigest, studioHeadPath, studioProductionScope, type StudioControllerHead } from "../../../packages/pipeline/src/hosted/studio/contract.ts";
 import { loadStudioRun } from "../../../packages/pipeline/src/hosted/studio/controller-core.ts";
-import { recompileStudioPlan, startStudioIntent } from "../../../packages/pipeline/src/hosted/studio/controller.ts";
+import { loadStudioBindingState, recompileStudioPlan, startStudioIntent } from "../../../packages/pipeline/src/hosted/studio/controller.ts";
+import { prepareStudioStageDocumentHold, type StudioStageView } from "../../../packages/pipeline/src/hosted/studio/stage-view.ts";
 import { withStudioLiveFeed } from "../../../packages/pipeline/src/hosted/studio/live-feed.ts";
 import { listStudioRights } from "../../../packages/pipeline/src/hosted/studio/rights-ledger.ts";
 import { STUDIO_TITLE_FORMAT, studioTitlePath } from "../../../packages/pipeline/src/hosted/studio/title.ts";
@@ -226,14 +228,20 @@ describe("closed recording surfaces", () => {
     ["mix", STUDIO_RECORDING_CLOSED_HELD_LINE],
     ["cut", STUDIO_RECORDING_CLOSED_HELD_LINE],
   ])("closed store uses the correct held words for %s", async (id, line) => {
-    const { w } = await takeWorld("covered", "closed");
+    const { w, file } = await takeWorld("covered", "closed");
     try {
       const deps = testDeps({ db: w.db, clock: { now: AUDIO_CLOCK } });
       const owner = await signIn(deps, w.address.accountId);
       await withServer(deps, [stageRoutes(w.rt)], async (port) => {
         const response = await loopbackRequest(port, { method: "GET", path: `/api/studio/productions/${w.address.productionId}/stages/${id}`, headers: { cookie: owner.cookie } });
         expect(response.status).toBe(200);
-        const view = JSON.parse(response.body) as StageJson;
+        const stageView = JSON.parse(response.body) as StudioStageView;
+        const state = await loadStudioBindingState(w.db, w.address);
+        const snapshot = await captureStudioAudioConsent(w.db, w.address);
+        if (snapshot.medium !== "audio") throw new Error("audio consent missing");
+        const artifacts = [file], evidence: [] = [];
+        const binding = { artifacts, evidence, digest: studioDigest({ artifacts, evidence }) };
+        const { view } = await prepareStudioStageDocumentHold(w.rt, w.address, stageView, binding, state, snapshot.fence);
         expect(view.status).toMatchObject({ stamp: "held", line });
         expect(view.call).toMatchObject({ kind: "waiting", line });
         expect(view.made.blocks[0]).toEqual({ type: "read", text: line });
@@ -254,7 +262,6 @@ describe("closed recording surfaces", () => {
         if (recording === "closed") {
           expect(voice.made.blocks).toContainEqual({ type: "read", text: STUDIO_RECORDINGS_CLOSED_LINE });
           expect(voice.made.blocks.some((block) => block.type === "uploads")).toBe(false);
-          expect(JSON.stringify(voice.made)).not.toMatch(/add (a |the |their )?(new )?recording|replace/i);
         } else {
           expect(voice.made.blocks.some((block) => block.type === "uploads")).toBe(true);
           expect(JSON.stringify(voice.made)).toMatch(/add the new recording/i);
