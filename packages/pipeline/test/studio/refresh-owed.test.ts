@@ -420,12 +420,13 @@ test("[R3-4] a valid queued take is run, not withdrawn: the binding it was enque
  const advance = await refreshStudioChecks(traced.db, ADDRESS, runtime);
  expect(advance.waiting).toEqual([]);
  // The same action id finished with evidence: it was claimed and run where it stood. A withdrawal that deleted it and enqueued the id again would end in the same document, so the deletes are what the test reads.
- expect(traced.deleted).toEqual([]);
+ // The refresh deletes the checks of this production that did not pass (they stay owed); the queued take passed, so it is the one document that is not deleted.
+ expect(traced.deleted).not.toContain(hostedActionPath(ADDRESS.accountId, queued.action.id));
  expect(await actionOf(db, queued.action.id)).toMatchObject({ id: queued.action.id, status: "succeeded" });
  expect(await finishedUnits(db, advance)).toContain("shot/SH02/technical");
  const evidence = (await readStudioProductionView(db, ADDRESS, release)).run?.evidence.filter((item) => item.evidenceId === queued.action.id) ?? [];
  expect(evidence).toHaveLength(1);
- expect(await owedStudioFreeChecks(db, ADDRESS, runtime)).toEqual([]);
+ expect((await owedStudioFreeChecks(db, ADDRESS, runtime)).map(idOf)).not.toContain("shot/SH02/technical");
 }, 240_000);
 
 // ---- Round 3: overlapping and superseded processes ---------------------------------------------------------------------------------------

@@ -17,7 +17,7 @@ import { assemblyEditJudge } from "../../../packages/pipeline/src/hosted/studio/
 import type { StudioMeasurePort, StudioMeasureRequest } from "../../../packages/pipeline/src/hosted/studio/instruments/media/port.ts";
 import { owedStudioFreeChecks } from "../../../packages/pipeline/src/hosted/studio/loop.ts";
 import { StudioWorkStopped } from "../../../packages/pipeline/src/hosted/studio/resume-hold.ts";
-import { StudioRefreshDeferred, StudioRefreshIncomplete, studioReleaseRefreshPath, sweepStudioWork } from "../../../packages/pipeline/src/hosted/studio/work-index.ts";
+import { StudioRefreshDeferred, studioReleaseRefreshPath, sweepStudioWork } from "../../../packages/pipeline/src/hosted/studio/work-index.ts";
 import { buildStudioDeployGeneration, buildStudioReleaseIncarnation, parseStudioReleaseIncarnation, STUDIO_DEPLOY_GENERATION_PATH, STUDIO_RELEASE_INCARNATION_PATH, studioReleaseIncarnationId } from "../../../packages/pipeline/src/hosted/studio/hold-writer-cutover.ts";
 import { hostedProductionPath } from "../../../packages/pipeline/src/hosted/production-state.ts";
 import { STUDIO_PRODUCTION_INDEX_FORMAT, studioIndexPath } from "../../../packages/pipeline/src/hosted/studio/production-index.ts";
@@ -66,7 +66,9 @@ async function stale() {
 const owedOf = async (db: MemoryStateDatabase, studio: StudioRuntime) => owedStudioFreeChecks(db, ADDRESS, {
   isProven: studio.isProven, clock, leaseMs: 60_000, maxClockSkewMs: 1_000, release: studio.release, measure,
 });
-const options = { untilMs: clock() + 60_000, expectedEpoch: null } as const;
+/** The attempts a production has before the refresh runs: none. A check that does not pass is deleted and the receipt goes nowhere (the sweep supplies the real one). */
+const NO_ATTEMPTS = { actionIds: [] as string[], record: async () => undefined };
+const options = { untilMs: clock() + 60_000, expectedEpoch: null, attempts: NO_ATTEMPTS } as const;
 
 describe("the release refresh executor", () => {
   test("re-runs the stale free checks and resolves once none is owed, starting nothing metered", async () => {
@@ -84,7 +86,7 @@ describe("the release refresh executor", () => {
     const { db, studio, refresh } = await stale();
     const before = await owedOf(db, studio);
     expect(before.length).toBeGreaterThan(0);
-    await expect(refresh(db, ADDRESS, { untilMs: clock(), expectedEpoch: null })).rejects.toBeInstanceOf(StudioRefreshDeferred);
+    await expect(refresh(db, ADDRESS, { untilMs: clock(), expectedEpoch: null, attempts: NO_ATTEMPTS })).rejects.toBeInstanceOf(StudioRefreshDeferred);
     expect(await owedOf(db, studio)).toEqual(before);
   }, 120_000);
 
@@ -100,7 +102,7 @@ describe("the release refresh executor", () => {
   test("refuses work under a superseded epoch before any check runs", async () => {
     const { db, studio, refresh } = await stale();
     const before = await owedOf(db, studio);
-    await expect(refresh(db, ADDRESS, { untilMs: clock() + 60_000, expectedEpoch: randomUUID() })).rejects.toBeInstanceOf(StudioWorkStopped);
+    await expect(refresh(db, ADDRESS, { untilMs: clock() + 60_000, expectedEpoch: randomUUID(), attempts: NO_ATTEMPTS })).rejects.toBeInstanceOf(StudioWorkStopped);
     expect(await owedOf(db, studio)).toEqual(before);
   }, 120_000);
 });
@@ -140,7 +142,7 @@ describe("the finished render's evidence reaches the assembly check when the ref
     };
     // The media port is present, so the finished-render reader goes as far as the render index; no render exists to read.
     const studio: StudioRuntime = { ...studioOf(db as MemoryStateDatabase, moved), editJudge: assemblyEditJudge, media: {} as NonNullable<StudioRuntime["media"]> };
-    await studioRefreshChecksOf(studio)(watching, ADDRESS, { untilMs: clock() + 60_000, expectedEpoch: null }).catch(() => undefined);
+    await studioRefreshChecksOf(studio)(watching, ADDRESS, { untilMs: clock() + 60_000, expectedEpoch: null, attempts: NO_ATTEMPTS }).catch(() => undefined);
     expect(actionsOf("assembly")).toBeGreaterThan(assemblyBefore);
     expect(reads).toBeGreaterThan(0);
   }, 180_000);
@@ -162,7 +164,7 @@ describe("the finished render's evidence reaches the assembly check when the ref
     const reviewBefore = JSON.stringify(before.review);
     const live = before.evaluation?.units.find((unit) => unit.unit.id === "cut")?.instrumentBindings["cut_lock"]?.free;
     expect((before.run?.evidence ?? []).some((item) => item.unitId === "cut" && item.gate === "cut_lock" && item.authority === "instrument" && studioDigest(item.binding) === studioDigest(live))).toBe(false);
-    await studioRefreshChecksOf(studio)(db, ADDRESS, { untilMs: clock() + 60_000, expectedEpoch: null }).catch((error: unknown) => { if (!(error instanceof StudioRefreshIncomplete)) throw error; });
+    await studioRefreshChecksOf(studio)(db, ADDRESS, { untilMs: clock() + 60_000, expectedEpoch: null, attempts: NO_ATTEMPTS });
     const after = await readStudioProductionView(db, ADDRESS, moved);
     const evidence = (after.run?.evidence ?? []).filter((item) => item.unitId === "cut" && item.gate === "cut_lock" && item.authority === "instrument" && studioDigest(item.binding) === studioDigest(live));
     expect(evidence).toHaveLength(1);

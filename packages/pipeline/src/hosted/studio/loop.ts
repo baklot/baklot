@@ -19,6 +19,7 @@ import type { CatalogEntry } from "../../../../core/src/provider-catalog-entry.t
 import type { StudioGateRelease } from "../../../../core/src/studio/gate-release.ts";
 import { ProductionRepository, StateConflict, hostedAccountKey, hostedActionPath, hostedProductionPath, type Action, type Lease, type Production, type StateDatabase, type StateTransaction } from "../production-state.ts";
 import { loadProviderCatalog } from "../provider-catalog.ts";
+import { hostedActionId } from "../controller.ts";
 import type { WorkflowBinding, WorkflowEvidence } from "../workflow-graph.ts";
 import {
  compileStudioPlanFromState,
@@ -36,7 +37,7 @@ import {
  type StudioGateFinished,
  type StudioProductionView,
 } from "./controller.ts";
-import { fenceStudioWorkDatabase, outstandingStudioActions, readStudioHead, readStudioPlanPointer, sameStudioCommitFence, studioCommitFence, studioProduction, studioSerializingActions, type StudioAddress, type StudioCommitFence } from "./controller-core.ts";
+import { assertStudioLease, fenceStudioWorkDatabase, outstandingStudioActions, readStudioHead, readStudioPlanPointer, sameStudioCommitFence, studioCommitFence, studioProduction, studioSerializingActions, type StudioAddress, type StudioCommitFence } from "./controller-core.ts";
 import {
  CUT_UNIT,
  INTENT_UNIT,
@@ -115,6 +116,11 @@ export interface StudioAdvanceRuntime {
  readonly rolloutFence?: ((reader: Pick<StateTransaction, "get">) => Promise<boolean>) | undefined;
  /** The process's own database, unfenced, which a refresh uses only to release a claim it holds: a process a later deploy superseded can still free its own claim. */
  readonly releaseDb?: StateDatabase | undefined;
+ /**
+  * Set only by the release refresh: the checks it already ran on this production in this incarnation and did not record, and the write that adds one inside the transaction that deletes
+  * its action. The refresh records a pass and deletes anything else; an action id in `attempted` is never run again by it.
+  */
+ readonly refreshAttempts?: { readonly attempted: Set<string>; readonly record: (tx: StateTransaction, actionId: string) => Promise<void> } | undefined;
 }
 
 /** One action the call enqueued or finished. A finished action carries the result it recorded. */
@@ -152,6 +158,7 @@ interface Resolved {
  readonly maxClockSkewMs: number;
  readonly rolloutFence?: ((reader: Pick<StateTransaction, "get">) => Promise<boolean>) | undefined;
  readonly releaseDb?: StateDatabase | undefined;
+ readonly refreshAttempts?: { readonly attempted: Set<string>; readonly record: (tx: StateTransaction, actionId: string) => Promise<void> } | undefined;
 }
 
 interface Loop {
@@ -170,6 +177,8 @@ interface Loop {
  readonly untilMs?: number;
  /** Set when a claim or a check was left unstarted because `untilMs` was reached. */
  deferred?: true;
+ /** The action ids the refresh already ran and did not record: skipped by the owed predicate for the rest of the incarnation. Only the refresh fills it. */
+ readonly attempted?: Set<string>;
  /** Counts the refresh claims released because the binding they were enqueued on moved before they ran: the next pass withdraws that action, so a pass that released one has not finished the call. */
  moved?: number;
 }
@@ -190,6 +199,7 @@ function resolve(runtime: StudioAdvanceRuntime): Resolved {
   maxClockSkewMs: runtime.maxClockSkewMs,
   rolloutFence: runtime.rolloutFence,
   releaseDb: runtime.releaseDb,
+  refreshAttempts: runtime.refreshAttempts,
  };
 }
 
@@ -517,6 +527,8 @@ function reasonsOf(error: unknown): string[] {
 class StudioWakeDeferred extends Error { }
 /** A refresh claim whose binding moved between its scan and its run: released unfinished, so the next pass can withdraw the action and enqueue the live binding. */
 class StudioRefreshMoved extends StudioWakeDeferred { }
+/** A free check the refresh ran that did not pass: its action was deleted under the refresh's exact lease and the attempt recorded in the same transaction. The check stays owed. */
+class StudioRefreshNotPassed extends StudioWakeDeferred { }
 
 /** The clock a refresh's writes read: at or after the deadline it throws, so a transaction that reads it aborts before it writes anything (the rule of the claim's own clock). */
 function refreshClock(loop: Loop): number {
@@ -588,6 +600,8 @@ catch (error) {
   loop.actions.push({ actionId: action.id, gate, authority, step: "finished", result: finished.evidence.result });
   return true;
  } catch (error) {
+  // The refresh ran this check and it did not pass: its action is deleted and its attempt recorded, so there is no claim left to release and no run to repeat.
+  if (error instanceof StudioRefreshNotPassed) { loop.attempted?.add(action.id); return false; }
   if (error instanceof StudioWakeDeferred || (payload?.authority === "instrument" && payload.cost === "free")) {
    const current = await repository.getProduction(loop.address.productionId);
    if (current !== null) {
@@ -938,7 +952,7 @@ function gateMayRun(view: StudioProductionView, evaluation: StudioEvaluation, un
  * binding is enqueued or the gate may be enqueued now. A gate that may not run yet (no current still, no current edit decision, a wait)
  * is not stale: it has not begun, so it owes nothing.
  */
-async function owedFreeCheck(loop: Loop, unit: StudioUnitRef, gate: string): Promise<{ readonly pending: Action | undefined } | null> {
+async function owedFreeCheck(loop: Loop, unit: StudioUnitRef, gate: string): Promise<{ readonly pending: Action | undefined; readonly attempted: boolean } | null> {
  const view = await currentView(loop);
  if (!view.state.policy.gates.some((record) => record.unitKind === unit.kind && record.gate === gate && record.authorities.includes("instrument"))) return null;
  const nodes = nodesOfCost(view.state, unit, gate, "free");
@@ -947,7 +961,9 @@ async function owedFreeCheck(loop: Loop, unit: StudioUnitRef, gate: string): Pro
  if (bound === undefined || instrumentEvidenceOn(view, unit, gate, "free", bound).length > 0) return null;
  const pending = await outstandingFreeAction(loop, unit, gate, bound);
  if (pending === undefined && view.evaluation !== null && !gateMayRun(view, view.evaluation, unit, gate)) return null;
- return { pending };
+ // The id the enqueue would write (controller.ts), so a check the refresh already ran is recognised whether or not its action is still there.
+ const id = pending?.id ?? hostedActionId(loop.address.productionId, `gate/${unit.id}/${gate}/instrument`, digestOf(bound));
+ return { pending, attempted: loop.attempted?.has(id) === true };
 }
 
 /** The outstanding free instrument action already enqueued for this binding, if any. */
@@ -964,6 +980,8 @@ export interface StudioOwedFreeCheck {
  readonly unitId: string;
  readonly gate: string;
  readonly heldByLiveClaim: boolean;
+ /** The refresh already ran this check in this incarnation and it did not pass: it stays owed and is not run again. */
+ readonly attempted: boolean;
 }
 
 /**
@@ -974,7 +992,7 @@ export interface StudioOwedFreeCheck {
 export async function owedStudioFreeChecks(db: StateDatabase, address: StudioAddress, runtime: StudioAdvanceRuntime): Promise<readonly StudioOwedFreeCheck[]> {
  const fenced = await fenceStudioWorkDatabase(db, address, runtime.expectedEpoch);
  await requireStudio(fenced.db, address);
- const loop: Loop = { db: fenced.db, address, epoch: fenced.epoch, rt: resolve(runtime), actions: [], waiting: [], intentStarted: false, ...(runtime.scope === undefined ? {} : { scope: runtime.scope }) };
+ const loop: Loop = { db: fenced.db, address, epoch: fenced.epoch, rt: resolve(runtime), actions: [], waiting: [], intentStarted: false, ...(runtime.refreshAttempts === undefined ? {} : { attempted: runtime.refreshAttempts.attempted }), ...(runtime.scope === undefined ? {} : { scope: runtime.scope }) };
  const initial = await currentView(loop);
  const owed: StudioOwedFreeCheck[] = [];
  if (initial.evaluation === null) return owed;
@@ -983,7 +1001,8 @@ export async function owedStudioFreeChecks(db: StateDatabase, address: StudioAdd
   action.status === "running" && action.expiresAtMs !== null && action.expiresAtMs > now - loop.rt.maxClockSkewMs);
  for (const evaluated of initial.evaluation.units) {
   for (const gate of freeInstrumentGatesOf(initial.state, evaluated.unit)) {
-   if (await owedFreeCheck(loop, evaluated.unit, gate) !== null) owed.push({ unitId: evaluated.unit.id, gate, heldByLiveClaim });
+   const owedCheck = await owedFreeCheck(loop, evaluated.unit, gate);
+   if (owedCheck !== null) owed.push({ unitId: evaluated.unit.id, gate, heldByLiveClaim, attempted: owedCheck.attempted });
   }
  }
  return owed;
@@ -1056,11 +1075,14 @@ export async function refreshStudioChecks(db: StateDatabase, address: StudioAddr
  const fenced = await fenceStudioWorkDatabase(db, address, runtime.expectedEpoch);
  db = fenced.db;
  await requireStudio(db, address);
- const loop: Loop = { db, address, epoch: fenced.epoch, rt: resolve(runtime), actions: [], waiting: [], intentStarted: false, refresh: true, ...(runtime.untilMs === undefined ? {} : { untilMs: runtime.untilMs }), ...(runtime.scope === undefined ? {} : { scope: runtime.scope }) };
- // A check that runs can move the binding of a check that depends on it (a take reads its still's approval), so the pass repeats until it runs nothing.
- for (let pass = 0; pass < STUDIO_REFRESH_MAX_PASSES && loop.deferred !== true; pass++) {
+ const loop: Loop = { db, address, epoch: fenced.epoch, rt: resolve(runtime), actions: [], waiting: [], intentStarted: false, refresh: true, attempted: runtime.refreshAttempts?.attempted ?? new Set<string>(), ...(runtime.untilMs === undefined ? {} : { untilMs: runtime.untilMs }), ...(runtime.scope === undefined ? {} : { scope: runtime.scope }) };
+ // A check that runs can move the binding of a check that depends on it (a take reads its still's approval), so the pass repeats until it runs nothing. A check the refresh already ran in
+ // this incarnation and did not record is attempted never again: it stays owed.
+ let passes = 0, lastPassRan = false;
+ for (; passes < STUDIO_REFRESH_MAX_PASSES && loop.deferred !== true; passes++) {
   // The deadline is checked before anything else of a pass: before the withdrawal, the scan and the clearing of the waits, so a wait an earlier attempt recorded survives it.
   if (loop.untilMs !== undefined && loop.rt.clock() >= loop.untilMs) { loop.deferred = true; break; }
+  lastPassRan = false;
   await withdrawObsoleteFreeActions(loop);
   if (loop.deferred === true) break;
   const view = await currentView(loop);
@@ -1070,7 +1092,7 @@ export async function refreshStudioChecks(db: StateDatabase, address: StudioAddr
   for (const evaluated of view.evaluation.units) {
    for (const gate of freeInstrumentGatesOf(view.state, evaluated.unit)) {
     const owedCheck = await owedFreeCheck(loop, evaluated.unit, gate);
-    if (owedCheck !== null) owedNow.push({ unit: evaluated.unit, gate, pending: owedCheck.pending });
+    if (owedCheck !== null && !owedCheck.attempted) owedNow.push({ unit: evaluated.unit, gate, pending: owedCheck.pending });
    }
   }
   if (owedNow.length === 0) break;
@@ -1080,7 +1102,7 @@ export async function refreshStudioChecks(db: StateDatabase, address: StudioAddr
   const ranBefore = loop.actions.length;
   for (const { unit, gate } of owedNow) {
    const owedCheck = await owedFreeCheck(loop, unit, gate);
-   if (owedCheck === null) continue;
+   if (owedCheck === null || owedCheck.attempted) continue;
    if (loop.untilMs !== undefined && loop.rt.clock() >= loop.untilMs) {
     loop.deferred = true;
     break;
@@ -1094,11 +1116,38 @@ export async function refreshStudioChecks(db: StateDatabase, address: StudioAddr
    }
    if (loop.deferred === true) break;
   }
-  if (loop.actions.length === ranBefore && (loop.moved ?? 0) === movedBefore) break;
+  lastPassRan = loop.actions.length > ranBefore || (loop.moved ?? 0) > movedBefore;
+  if (!lastPassRan) break;
  }
+ // A dependency chain longer than the pass limit is continued by the next visit, not abandoned: the pass that ran the last allowed round ran something, and more may now be owed.
+ if (loop.deferred !== true && passes >= STUDIO_REFRESH_MAX_PASSES && lastPassRan) loop.deferred = true;
  await assertStudioWorkActive(db, address, loop.epoch);
  const pointer = await readStudioPlanPointer(db, address);
  return { passes: 1, intentStarted: false, planRevision: pointer?.revision ?? null, actions: loop.actions, waiting: loop.waiting, ...(loop.deferred === true ? { deferred: true as const } : {}) };
+}
+
+/**
+ * One transaction that ends the refresh's attempt at a check that did not pass: the production is present and not terminal, the work epoch is the lease's, the action is held under exactly this
+ * lease (epoch, owner, claim id, work epoch, unexpired: assertStudioLease) and unpaid, the attempt is recorded, and the action is deleted. Reads come before writes. A lease that lapsed and was
+ * taken over cannot delete its replacement's action or write a receipt: the whole transaction fails and the caller releases what it holds (nothing, then).
+ */
+async function withdrawRefreshAttempt(db: StateDatabase, address: StudioAddress, lease: Lease, rt: Resolved): Promise<void> {
+ try {
+  await db.transaction(async (tx) => {
+   const production = await tx.get<Production>(hostedProductionPath(address.accountId, address.productionId));
+   if (production === null || production.status === "completed" || production.status === "cancelled") throw new StateConflict("production is terminal or absent");
+   await assertStudioWorkActive(tx, address, lease.workEpoch ?? null);
+   const path = hostedActionPath(address.accountId, lease.actionId);
+   const current = await tx.get<Action>(path);
+   assertStudioLease(current, lease, address.productionId, rt.clock(), rt.maxClockSkewMs);
+   if (current.paid) throw new StateConflict("a paid action is never withdrawn");
+   await rt.refreshAttempts?.record(tx, lease.actionId);
+   tx.delete(path);
+  });
+ } catch (error) {
+  if (error instanceof StateConflict) throw new StudioWakeDeferred();
+  throw error;
+ }
 }
 
 /** The outcome of a gate action whose binding moved, or whose binding is unavailable now (L52). */
@@ -1356,6 +1405,11 @@ if (moved) {
   } catch (error) {
    if (error instanceof StudioSendCutoff) throw new StudioWakeDeferred();
    throw error;
+  }
+  // The refresh records a pass and nothing else: a fail, a hold or an unavailable check is deleted under the refresh's lease and listed, and stays owed for the owner's next act.
+  if (refresh !== undefined && outcome.result !== "pass") {
+   await withdrawRefreshAttempt(db, address, lease, rt);
+   throw new StudioRefreshNotPassed();
   }
  }
  return finishStudioGateAction(db, address, { lease, expectedRevision, outcome }, {

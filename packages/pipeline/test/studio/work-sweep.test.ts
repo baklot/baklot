@@ -16,7 +16,7 @@ import { afterStudioAct, type StudioReplayScope } from "../../src/hosted/studio/
 import { readStudioArtifact, writeStudioArtifact } from "../../src/hosted/studio/artifact-store.ts";
 import { ensureStudioLibrary, studioLibraryAddress } from "../../src/hosted/studio/library.ts";
 import { readStudioRendererWait, studioRendererWaitPath, type StudioRendererWaitEntry } from "../../src/hosted/studio/renderer-wait.ts";
-import { clearStudioOpenWork, nudgeStudioWork, readStudioOpenWork, refreshStudioReleases, StudioRefreshDeferred, StudioRefreshIncomplete, sweepStudioWork, type StudioWorkRuntime } from "../../src/hosted/studio/work-index.ts";
+import { clearStudioOpenWork, nudgeStudioWork, readStudioOpenWork, refreshStudioReleases, StudioRefreshDeferred, sweepStudioWork, type StudioWorkRuntime } from "../../src/hosted/studio/work-index.ts";
 import { studioAnimaticWorkPath } from "../../src/hosted/studio/animatic-record.ts";
 import { markStudioOpenWork, prepareStudioOpenWorkBatch } from "../../src/hosted/studio/open-work-index.ts";
 import type { StudioAddress } from "../../src/hosted/studio/controller-core.ts";
@@ -980,7 +980,7 @@ describe("release refresh", () => {
  test("a pass that leaves a check owed records a failed marker with a backoff, never a done marker, and the production is retried after it", async () => {
   const h = harness(), a = address("p1", "a");
   let calls = 0;
-  const rt = single(h, async () => { calls++; throw new StudioRefreshIncomplete([{ unitId: "shot/SH01", gate: "still" }], []); });
+  const rt = single(h, async () => { calls++; throw new Error("the refresh could not finish"); });
   expect(await refreshStudioReleases(rt, { untilMs: INITIAL + 20_000 })).toEqual({ state: "partial", refreshed: 0, failed: 1 });
   expect(await h.db.get(MARKER(a))).toEqual({ format: "studio-release-refresh-marker-v2", state: "failed", attempts: 1, nextAtMs: INITIAL + 60_000, incarnation: "local" });
   // Inside the backoff the production is skipped; at its end it is tried again and the backoff doubles.
