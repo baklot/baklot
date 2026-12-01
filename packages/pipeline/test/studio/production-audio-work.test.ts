@@ -5,6 +5,9 @@ import { outstandingStudioActions } from "../../src/hosted/studio/controller-cor
 import { STUDIO_GATE_ACTION_KIND } from "../../src/hosted/studio/kind.ts";
 import { STUDIO_KEPT_CUE, STUDIO_KEPT_LINE } from "../../src/hosted/studio/production-audio-work.ts";
 import { advanceStudioProduction } from "../../src/hosted/studio/production-work.ts";
+import { advanceStudioMediaJob } from "../../src/hosted/studio/media-jobs.ts";
+import type { StudioMediaRequest } from "../../src/hosted/studio/contract.ts";
+import { mediaRuntime, setCaps } from "./fixtures/l-prod-audio-spend.ts";
 import { ADDRESS } from "./fixtures/produce-flow.ts";
 import { DEPS, WORK, type World } from "./fixtures/l-prod-world.ts";
 import {
@@ -156,8 +159,39 @@ describe("P5: narration, music and sound effects", () => {
     expect(await classesOf(world, (await step(world)).enqueued)).not.toContain("final-voice");
     await sendBackAudioStage(world, "voice", [{ kind: "time", ms: 0, sourceCueId: "l1" }], "Slower.");
     const retried = await step(world);
-    expect(retried.enqueued).toHaveLength(1);
-    expect(await mediaPayloadOf(world, retried.enqueued[0]!)).toMatchObject({ attempt: 3, result: { artifactId: "voice-take/l1/2" } });
+    expect(retried.enqueued).toEqual(first.enqueued);
+    expect(await mediaPayloadOf(world, retried.enqueued[0]!)).toMatchObject({ attempt: 2, result: { artifactId: "voice-take/l1/2" } });
+  });
+
+  test("a newer Send back replans an unsent sound hold without consuming the attempt", async () => {
+    const world = await audioWorld({ sound: true });
+    await setCaps(world, { "final-voice": 5_000_000, score: 5_000_000, "sound-effect": 5_000_000 });
+    await acceptAudioInputs(world);
+    let actionId: string | undefined;
+    for (let turn = 0; turn < 10; turn++) {
+      const id = (await step(world)).enqueued[0];
+      if (!id) break;
+      if ((await mediaPayloadOf(world, id)).operationClass === "sound-effect") { actionId = id; break; }
+      await finishMediaAction(world, id);
+    }
+    if (!actionId) throw new Error("no sound action was queued");
+    const original = await mediaPayloadOf(world, actionId);
+    await holdMediaAction(world, actionId, "spend_refused", "The call price is exhausted.");
+    await sendBackAudioStage(world, "sound", [null], "Make the rain quieter.");
+    expect((await step(world)).enqueued).toEqual([actionId]);
+    const replanned = await mediaPayloadOf(world, actionId);
+    expect(replanned.attempt).toBe(original.attempt);
+    expect(replanned.inputDigest).not.toBe(original.inputDigest);
+    expect(replanned.draft).toMatchObject({ kind: "sound_effect", description: expect.stringContaining("Make the rain quieter.") });
+    const sent: StudioMediaRequest[] = [];
+    const base = mediaRuntime(world);
+    const runtime = { ...base, transport: {
+      prepare: base.transport.prepare.bind(base.transport),
+      async send(prepared: Parameters<typeof base.transport.send>[0]) { sent.push(prepared.handle as StudioMediaRequest); return { providerJobId: "fake-sound", pending: true as const }; },
+    } };
+    expect((await advanceStudioMediaJob(world.db, ADDRESS, actionId, runtime)).kind).toBe("sent");
+    expect(sent).toHaveLength(1);
+    expect(sent[0]).toMatchObject({ kind: "sound_effect", description: expect.stringContaining("Make the rain quieter.") });
   });
 
   test("a held submission whose outcome is unknown is never made again, even by a Send back", async () => {

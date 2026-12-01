@@ -358,6 +358,27 @@ export async function afterStudioAct(rt: StudioRuntime, address: StudioAddress, 
       await assertStudioWorkActive(rt.db, address, epoch);
       return "delivered";
     }
+    if (scope === undefined && act.kind === "retry" && act.stageId === "screening" && act.retryId.startsWith("animatic:listening-")) {
+      // This journal entry belongs only to the priced listening sources, not the ordinary production turn.
+      const { advanceStudioListeningRoughAfterAct } = await import("./audio/continuation.ts");
+      await advanceStudioListeningRoughAfterAct(rt, address, act, epoch);
+      await assertStudioWorkActive(rt.db, address, epoch);
+      return "delivered";
+    }
+    if (scope === undefined && act.kind === "retry" && (act.stageId === "voice" || act.stageId === "score" || act.stageId === "sound") && act.retryId.startsWith("audio-price-")) {
+      // This wake can run only the audio units in the confirmed budget.
+      const { replayStudioAudioPrice } = await import("./audio/held-price.ts");
+      await replayStudioAudioPrice(rt, address, act.stageId, act.retryId, epoch);
+      await assertStudioWorkActive(rt.db, address, epoch);
+      return "delivered";
+    }
+    if (scope === undefined && act.kind === "retry" && act.stageId === "takes" && act.retryId.startsWith("lip-price-")) {
+      // The confirmed lip-sync wake cannot start other production work.
+      const { replayStudioLipSyncPrice } = await import("./audio/lipsync-price.ts");
+      await replayStudioLipSyncPrice(rt, address, act.retryId, epoch);
+      await assertStudioWorkActive(rt.db, address, epoch);
+      return "delivered";
+    }
     if (act.kind === "action_finished") {
       const action = await rt.db.get<Action>(hostedActionPath(address.accountId, act.actionId));
       if (!action || action.id !== act.actionId || action.productionId !== address.productionId ||

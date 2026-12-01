@@ -7,6 +7,7 @@ import { validateCast } from "../../../../core/src/studio/documents/cast.ts";
 import { hostedActionPath, StateConflict, type Action, type StateTransaction } from "../production-state.ts";
 import { hostedOperationPath, type ProviderOperation } from "../operation-state.ts";
 import { StateValueIntegrityError } from "../state-values.ts";
+import { animaticGreenlightBudgetId } from "./animatic-greenlight.ts";
 import { readStudioArtifact } from "./artifact-store.ts";
 import { deriveStudioBoard } from "./board.ts";
 import { studioDigest, type StudioMediaActionPayload, type StudioRuntime, type StudioStudyAuthorization } from "./contract.ts";
@@ -14,6 +15,7 @@ import { loadStudioBindingState } from "./controller.ts";
 import { outstandingStudioActions, type StudioAddress } from "./controller-core.ts";
 import { studioArtifactCurrency, studioArtifactInputDigest } from "./graph.ts";
 import { blockingStudioActions, enqueueStudioMediaJob, studioMediaJobIdentity, type StudioMediaEnqueueOptions, type StudioMediaJobInput } from "./media-jobs.ts";
+import { StudioAdmissionHeld } from "./admission.ts";
 import { studioProductionMusicDraft, studioProductionSpeechDraft, studioProductionVoiceLines } from "./production-audio.ts";
 import { STUDIO_GATE_RELEASE } from "./release-data.ts";
 import { studioPocStudyCurrent, studioPocStudyInputs } from "./poc-study-currency.ts";
@@ -270,7 +272,16 @@ export async function makeStudioAnimaticSources(rt: StudioRuntime, address: Stud
   if (plan.kind === "waiting") return plan;
   if (plan.kind === "complete") return { kind: "complete" };
   const { requireGreenlight, ...enqueue } = options;
-  const job = plan.jobs[0]!.input;
-  const queued = await enqueueStudioMediaJob(rt.db, address, requireGreenlight === true ? { ...job, requiresGreenlight: true } : job, { ...(rt.clock === undefined ? {} : { clock: rt.clock }), ...enqueue });
-  return { kind: "queued", actionId: queued.actionId };
+  const planned = plan.jobs[0]!;
+  const job = planned.input;
+  const budgetId = requireGreenlight === true && enqueue.spendBudgetId === undefined
+    ? await animaticGreenlightBudgetId(rt.db, address, rt.release ?? null, planned) : enqueue.spendBudgetId;
+  try {
+    const queued = await enqueueStudioMediaJob(rt.db, address, requireGreenlight === true ? { ...job, requiresGreenlight: true } : job, { ...(rt.clock === undefined ? {} : { clock: rt.clock }), ...enqueue, ...(budgetId === undefined ? {} : { spendBudgetId: budgetId }) });
+    return { kind: "queued", actionId: queued.actionId };
+  } catch (error) {
+    // A source no finite price covers is held here, before anything is queued, reserved or sent: the owner prices it with Make again.
+    if (error instanceof StudioAdmissionHeld && error.reason === "spend_refused") return { kind: "waiting", reason: error.detail };
+    throw error;
+  }
 }

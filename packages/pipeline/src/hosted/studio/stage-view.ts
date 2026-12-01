@@ -1,4 +1,6 @@
-import { STUDIO_STUDY_PRICE_LINE, studioStudyAwaitingPrice } from "./study-price.ts";
+import { studioStudyAwaitingPrice, studioStudyHeldPrice } from "./study-price.ts";
+import { studioAnimaticAwaitingPrice, studioAnimaticHeldPrice } from "./animatic-price.ts";
+import { studioPriceConfirmations } from "./decision-price.ts";
 import { STUDIO_AGENT_ROLES } from "../../../../core/src/studio/agent-roles.ts";
 import { studioAgentReadSchema, type StudioAgentCandidate, type StudioAgentRead } from "../../../../core/src/studio/agent-work.ts";
 import { statusReasonCodeSchema, type ArtifactRef, type ControlMedium, type CreativeStation, type Principal, type StatusReasonCode, type WorkflowStatus } from "../../../../core/src/studio/common.ts";
@@ -66,7 +68,7 @@ import {
 import { makerAvailability } from "./stage-executor.ts";
 import { effectiveStageDefinition, loadStudioStageRegistry, studioEvidenceStation, type StudioStageRegistry, type StudioStageScope } from "./stage-registry.ts";
 import { studioStageDocumentInputs, studioStageModuleFor } from "./stages/modules.ts";
-import { studioCallStartsDetailed, studioEditorialCandidateStartsDetailed, studioEditorialHeldMake, studioEditorialHeldMakeStartsDetailed, type StudioStageStartsDetail } from "./starts.ts";
+import { studioCallStartsDetailed, studioEditorialCandidateStartsDetailed, studioEditorialHeldMake, studioEditorialHeldMakeStartsDetailed, studioStartsDigest, studioStartsMedia, type StudioStageStartsDetail } from "./starts.ts";
 import { EDITORIAL_PRICE_LINE, studioEditorialPriceAwaiting } from "./editorial/price.ts";
 import { studioPersistedTechnique } from "./made-technique.ts";
 import { readStudioStudyRouteHold } from "./study-request.ts";
@@ -249,6 +251,19 @@ export interface StudioStageStarts {
   readonly accept: { readonly line: string; readonly links: readonly StudioLineLink[] } | null;
   readonly sendBack: { readonly line: string; readonly links: readonly StudioLineLink[] } | null;
 }
+/** One call's price confirmation: `needed` shows the owner the price and a Confirm button; `confirmed` says what was confirmed. */
+export interface StudioPriceConfirmation {
+  readonly state: "needed" | "confirmed";
+  readonly line: string;
+  /** Owner only: the individual operations the confirmation covers or leaves held. */
+  readonly work?: readonly { readonly label: string; readonly subject: string | null; readonly quantity: number; readonly attempts: number; readonly state: "priced" | "held" | "connected"; readonly maximum: string | null }[];
+}
+export interface StudioPriceConfirmations {
+  readonly accept: StudioPriceConfirmation | null;
+  readonly sendBack: StudioPriceConfirmation | null;
+  /** By choice id, for a decision with model choices: each choice that starts paid work. */
+  readonly choices?: Readonly<Record<string, StudioPriceConfirmation>>;
+}
 export type StudioStageCall = (
   | { readonly kind: "not_applicable"; readonly text: string; readonly go: StageLink | null; readonly next: StageLink | null }
   | {
@@ -262,10 +277,12 @@ export type StudioStageCall = (
     readonly accept: { readonly label: string; readonly enabled: boolean; readonly why: string | null; readonly whyLinks: readonly StudioLineLink[]; readonly passkey: boolean; readonly hasPasskey: boolean };
     readonly sendBack: { readonly enabled: boolean; readonly passkey: boolean };
     readonly invite: StudioLineLink | null;
+    /** Owner only: whether the owner has confirmed the price of what a member's decision on each call would start. */
+    readonly priceConfirmation?: StudioPriceConfirmations;
   }
   | { readonly kind: "made"; readonly outcome: "accepted" | "sent_back"; readonly by: string; readonly at: string; readonly line: string; readonly passkey: boolean; readonly question: string | null; readonly next: StageLink | null; readonly sendBack?: { readonly enabled: boolean; readonly passkey: false }; readonly starts?: StudioStageStarts | null; readonly startsDigest?: string }
   | { readonly kind: "running"; readonly line: string; readonly question: string | null; readonly target: StageLink | null }
-  | { readonly kind: "waiting"; readonly line: string; readonly question: string | null; readonly target: StageLink | null; readonly invite: StudioLineLink | null; readonly retry?: boolean; readonly confirmMake?: boolean; readonly renderRetry?: boolean }
+  | { readonly kind: "waiting"; readonly line: string; readonly question: string | null; readonly target: StageLink | null; readonly invite: StudioLineLink | null; readonly retry?: boolean; readonly confirmMake?: boolean; readonly renderRetry?: boolean; /** The digest of the price the owner's Make again confirms, named by the press so a price that changed since is refused. */ readonly priceDigest?: string }
 ) & { readonly links: readonly StudioLineLink[] };
 /** One standard of contracts/studio/loudness-standards.json, as the Mix stage prints it: `${name}: ${targetLufs} LUFS, loudest peak ${maxTruePeakDbfs} dB`. */
 export interface StudioLoudnessOption {
@@ -363,14 +380,16 @@ export interface StudioEscalationChoice {
   readonly id: string; readonly label: string; readonly line: string; readonly enabled: boolean;
   readonly why: string | null; readonly link: { readonly href: string; readonly label: string } | null;
 }
+/** What a held step's Try again shows: a bound price, free local work, or the reason it is held. */
+export type StudioRetryPriceView = { readonly kind: "priced"; readonly line: string; readonly digest: string } | { readonly kind: "free" | "held"; readonly line: string };
 export interface StudioStillCard {
   readonly shotId: string; readonly says: string;
   readonly still: StudioMediaRef | null; readonly sketch: StudioMediaRef | null;
   readonly contract: readonly (readonly [string, string])[];
   readonly source: string; readonly stamp: StageStamp; readonly word: string; readonly line: string; readonly tries: string;
   readonly earlier: readonly { readonly still: StudioMediaRef; readonly reason: string; readonly date: string }[];
-  /** A step of this shot that ended held, which only the person's Try again starts again: the stage the call is made on, and the hold it names. */
-  readonly retry: { readonly stageId: "sources" | "takes"; readonly retryId: string } | null;
+  /** Owner only: a held step and the price its Try again confirms. Omitted from member cards. */
+  readonly retry?: { readonly stageId: "sources" | "takes"; readonly retryId: string; readonly price: StudioRetryPriceView } | null;
 }
 export interface StudioShotDetail {
   readonly shotId: string; readonly still: StudioMediaRef | null;
@@ -1087,7 +1106,10 @@ async function startsOf(rt: StudioRuntime, address: StudioAddress, stage: StageP
   if ((id === "sound-edit" || id === "bridges") && stage.status.stamp === "passed" && stage.current !== null && "call" in stage.current && stage.current.call === "accept") {
     return studioEditorialCandidateStartsDetailed(rt, address, id);
   }
-  return stage.status.stamp === "waiting_human" ? studioCallStartsDetailed(rt, address, id) : null;
+  if (stage.status.stamp !== "waiting_human") return null;
+  // A candidate accepts a document, not the stage's separately priced media-starting call.
+  if (stage.definition.decision === null && (await readStageAgentState(rt.db, address, id)).candidate?.state === "current") return null;
+  return studioCallStartsDetailed(rt, address, id);
 }
 
 /** A rebuilt production whose old release was voided keeps that Out of date label, and still offers the new decision (and its notes) once the handoff is ready: preparing it opens the round. */
@@ -1095,11 +1117,12 @@ function releaseOffersDecision(stage: StageProjection): boolean {
   return stage.definition.id === "release" && stage.status.word === "Out of date" && stage.current === null && stage.decisionStage && stage.decisionView?.ready === true;
 }
 
+const startsMedia = studioStartsMedia;
+
 function currentCallView(stage: StageProjection, made: StudioStageMade | null = null, pins: StudioStagePinsFence | null = null, detail: StudioStageStartsDetail | null = null, repair?: StudioJoinRepair): StudioStageCallView {
   if (stage.binding === null || stage.source === null) throw new StateValueIntegrityError("the selected stage has no binding");
   const reviewMedia = playerReviewMediaFence(made);
-  const starts = detail === null ? null : detail.starts;
-  const startsDigest = starts === null ? null : detail?.quoteWorkId === undefined ? studioDigest(starts) : studioDigest({ starts, workId: detail.quoteWorkId, executor: detail.quoteExecutor });
+  const startsDigest = detail === null ? null : studioStartsDigest(detail);
   const callDigest = stageViewDigest({
     binding: stage.binding, status: stage.status, notes: stage.notes, current: stage.current,
     decisionViewDigest: stage.decisionView?.viewDigest ?? null, player: playerDigest(made, pins), starts: startsDigest
@@ -1110,7 +1133,7 @@ function currentCallView(stage: StageProjection, made: StudioStageMade | null = 
     ...((stage.definition.id === "sound-edit" || stage.definition.id === "bridges") && stage.status.stamp === "passed" && !stage.decisionStage && stage.current !== null && "call" in stage.current && stage.current.call === "accept" ? { reopenable: true } : {}),
     viewDigest: stage.deliveryWork === null ? callDigest : studioDigest({ callDigest, deliveryWork: stage.deliveryWork }),
     ...(startsDigest === null ? {} : { startsDigest }),
-    ...(detail === null ? {} : { startsCeilings: detail.ceilings, startsPaidWork: detail.startsPaidWork }),
+    ...(detail === null ? {} : { startsCeilings: detail.ceilings, startsPaidWork: detail.startsPaidWork, startsMediaWork: { accept: startsMedia(detail, "accept"), sendBack: startsMedia(detail, "sendBack") } }),
     decisionViewDigest: stage.decisionView?.viewDigest ?? null,
     fence: stageCallFence(stage.binding, stage.callsHead, stage.notesHead, stage.source), ...(pins === null ? {} : { pins }),
     ...(reviewMedia === undefined ? {} : { reviewMedia }),
@@ -2335,10 +2358,10 @@ async function viewOnce(rt: StudioRuntime, address: StudioAddress, person: Studi
         }))),
       } : { ...shared, kind: "generation_request", generation: studioCandidateGeneration(candidate.generation!) };
       status = { ...status, stamp: "waiting_human", word: "Waiting for you", line: "A candidate is waiting for you.", links: [], engine: null };
-      // Editorial acceptance records the call whose disclosed starts follow the accepted candidate.
-      const editorial = ["bridges", "cut", "sound-edit", "picture", "mix", "titles-captions"].includes(stageId);
-      call = await callOf(rt, address, person, projection, { ...selected, status, notes: candidateView.notes }, options, formatter, editorial ? starts : null);
-      if (madeResult.callReadiness?.ready === false && call.kind === "decide") {
+      // The candidate's own starts: a decision, an editorial accept, or a noneditorial accept that starts paid work (startsOf).
+      const startsWithCandidate = selected.definition.decision !== null || ["bridges", "cut", "sound-edit", "picture", "mix", "titles-captions"].includes(stageId) || starts !== null;
+      call = await callOf(rt, address, person, projection, { ...selected, status, notes: candidateView.notes }, options, formatter, startsWithCandidate ? starts : null);
+      if (madeResult.kind === "player" && madeResult.callReadiness?.ready === false && call.kind === "decide") {
         call = { ...call, accept: { ...call.accept, enabled: false, why: madeResult.callReadiness.line, whyLinks: [] }, ...(stageId === "bridges" ? {} : { sendBack: { ...call.sendBack, enabled: false } }) };
       }
       if (call.kind === "decide") {
@@ -2385,12 +2408,57 @@ async function viewOnce(rt: StudioRuntime, address: StudioAddress, person: Studi
       call = { kind: "waiting", line: displayLine, question: selected.definition.question, target: null, invite: null, links, ...(retry ? { retry: true } : {}), ...(confirmedPrice ? { confirmMake: true } : {}) };
     }
   }
-  // A study whose call recorded no price waits for one; Make again on this row prices it.
+  // A study (or the animatic's sources) with no finite price waits for one; Make again on this row prices it, at the amount the row shows.
   const awaitingPrice = selected.notApplicable === null && rt.media !== undefined ? await studioStudyAwaitingPrice(rt.db, address, stageId) : null;
-  if (awaitingPrice !== null) {
-    const links = [{ text: "Spending limits", path: "/account/limits" }];
-    status = { ...status, stamp: "held", word: "Held", line: STUDIO_STUDY_PRICE_LINE, links };
-    call = { kind: "waiting", line: STUDIO_STUDY_PRICE_LINE, question: selected.definition.question, target: null, invite: null, links, retry: true };
+  const awaitingAnimatic = selected.notApplicable === null && awaitingPrice === null && stageId === "animatic" ? await studioAnimaticAwaitingPrice(rt, address) : null;
+  const heldPrice = awaitingPrice !== null ? await studioStudyHeldPrice(rt, address, awaitingPrice.request)
+    : awaitingAnimatic !== null ? await studioAnimaticHeldPrice(rt, address, awaitingAnimatic) : null;
+  if (heldPrice !== null) {
+    const links = [...heldPrice.links];
+    status = { ...status, stamp: "held", word: "Held", line: heldPrice.line, links };
+    call = { kind: "waiting", line: heldPrice.line, question: selected.definition.question, target: null, invite: null, links, retry: true, ...(heldPrice.digest === null ? {} : { priceDigest: heldPrice.digest }) };
+  }
+  if (projection.scope.medium === "audio" && stageId === "screening" && selected.notApplicable === null) {
+    // The listening-price reader imports stage pricing, which imports this module.
+    const { studioListeningAwaitingPrice, studioListeningHeldPrice } = await import("./audio/listening-price.ts");
+    const waiting = await studioListeningAwaitingPrice(rt, address);
+    if (waiting !== null) {
+      const price = await studioListeningHeldPrice(rt, address, waiting);
+      const links = [...price.links];
+      status = { ...status, stamp: "held", word: "Held", line: price.line, links };
+      call = {
+        kind: "waiting", line: price.line, question: selected.definition.question, target: null, invite: null, links,
+        ...(price.digest === null ? {} : { retry: true, priceDigest: price.digest })
+      };
+    }
+  }
+  if (projection.scope.medium !== "audio" && (stageId === "voice" || stageId === "score" || stageId === "sound") && selected.notApplicable === null) {
+    // The audio price reader uses stage pricing, which imports this module.
+    const { studioAudioAwaitingPrice, studioAudioHeldPrice } = await import("./audio/held-price.ts");
+    const waiting = await studioAudioAwaitingPrice(rt, address, stageId);
+    if (waiting !== null) {
+      const price = await studioAudioHeldPrice(rt, address, waiting);
+      const links = [...price.links];
+      status = { ...status, stamp: "held", word: "Held", line: price.line, links };
+      call = {
+        kind: "waiting", line: price.line, question: selected.definition.question, target: null, invite: null, links,
+        ...(price.digest === null ? {} : { retry: true, priceDigest: price.digest })
+      };
+    }
+  }
+  if (projection.scope.medium !== "audio" && stageId === "takes" && selected.notApplicable === null) {
+    // Lip sync pricing uses the stage view through the pricing engine.
+    const { studioLipSyncAwaitingPrice, studioLipSyncHeldPrice } = await import("./audio/lipsync-price.ts");
+    const waiting = await studioLipSyncAwaitingPrice(rt, address);
+    if (waiting !== null) {
+      const price = await studioLipSyncHeldPrice(rt, address, waiting);
+      const links = [...price.links];
+      status = { ...status, stamp: "held", word: "Held", line: price.line, links };
+      call = {
+        kind: "waiting", line: price.line, question: selected.definition.question, target: null, invite: null, links,
+        ...(price.digest === null ? {} : { retry: true, priceDigest: price.digest })
+      };
+    }
   }
   const waitingEditorialPrice = selected.notApplicable === null ? await studioEditorialPriceAwaiting(rt, address, stageId) : null;
   if (waitingEditorialPrice !== null && startsDetail?.quoteWorkId === undefined) {
@@ -2404,7 +2472,10 @@ async function viewOnce(rt: StudioRuntime, address: StudioAddress, person: Studi
   if (stageId === "storyboard" && selected.notApplicable === null && await readStudioStudyRouteHold(rt.db, address, "storyboard")) {
     status = { ...status, stamp: "held", word: "Held", line: "The storyboard study waits for a verified image route.", links: [] };
   }
+  // The owner confirms the price of what a member's decision starts, first: each paid call says whether this owner has confirmed it.
+  if (call.kind === "decide") call = { ...call, priceConfirmation: await studioPriceConfirmations(rt, address, stageId, startsDetail, call.choices, options.reads) };
   const callView = currentCallView(selected, madeResult, sourceFence, startsDetail, repair);
+  if ((call.kind === "decide" || call.kind === "made") && callView.startsDigest !== undefined && call.starts != null) call = { ...call, startsDigest: callView.startsDigest };
   const cost = stageCosts(ledger, stageId);
   const listedSpent = cost.reduce((sum, row) => sum + (row.exact.spentMicros ?? 0), 0);
   const costNote = spend.spentMicros > listedSpent ? "Earlier work on this stage is counted in the total and is not listed here yet." : null;

@@ -47,7 +47,7 @@ const MAKE_AGAIN_REFUSALS: Readonly<Record<string, readonly [number, string]>> =
 };
 
 /** What a Make again answers. A queued retry names its work; otherwise the server's sentence says why nothing was queued. */
-export type StudioMakeAgainAnswer = { readonly workId: string } | { readonly workId: null; readonly line: string };
+export type StudioMakeAgainAnswer = { readonly workId: string } | { readonly workId: null; readonly line?: string };
 
 /**
  * Who does the agent work, and Make again (L-AGENTS 3.4, 5.1). Both are a person's browser acts: the session, the exact
@@ -80,8 +80,9 @@ export function agentWorkRoutes(rt: StudioRuntime): StudioRouteModule {
         const session = await requireSignedInWrite(ctx);
         const result = await makeAgainRefusals(async () => {
           const { address, epoch } = await addressOf(rt, ctx, session.accountId);
-          const body = objectBody(ctx, ["viewDigest", "tz"]);
+          const body = objectBody(ctx, ["viewDigest", "tz", "priceDigest"]);
           const viewDigest = viewDigestOf(body);
+          const priceDigest = typeof body["priceDigest"] === "string" && body["priceDigest"].length > 0 && body["priceDigest"].length <= DIGEST_MAX_LENGTH ? body["priceDigest"] : undefined;
           const zone = body["tz"];
           const options = await optionsOf(rt, session.accountId, typeof zone === "string" && TIME_ZONE.test(zone) ? zone : "");
           const person: StudioPerson = { kind: "person", accountId: session.accountId };
@@ -107,7 +108,7 @@ export function agentWorkRoutes(rt: StudioRuntime): StudioRouteModule {
             if (!dispatch.ok) await assertStudioWorkActive(rt.db, address, epoch);
             return { workId: queued.workId, dispatch: true };
           }
-          const result = await queueMakeAgain(rt, address, { person, stageId, viewDigest, options }, epoch);
+          const result = await queueMakeAgain(rt, address, { person, stageId, viewDigest, options, ...(priceDigest === undefined ? {} : { priceDigest }) }, epoch);
           // Before any hold, Make again has no journal continuation to request the runner.
           if (epoch === null && result.workId !== null && result.dispatch && rt.workDispatcher !== undefined) {
             const dispatch = await requestAgentWorkDispatch(rt, address, null, undefined, { makeAgainWorkId: result.workId });
@@ -183,6 +184,8 @@ async function makeAgainRefusals<T>(action: () => Promise<T>): Promise<T> {
  */
 function makeAgainAnswerOf(result: StudioMakeAgainResult): StudioMakeAgainAnswer {
   if (result.workId !== null) return { workId: result.workId };
+  // A held study or animatic row priced by the owner's Make again: the price was recorded and the work resumed, with no agent work queued.
+  if (result.studyPriced === true) return { workId: null };
   if (result.capacity !== undefined) {
     return { workId: null, line: `This account has ${result.capacity.openWork.toLocaleString("en-US")} pieces of work open, the most it can hold. New work starts when some of it finishes.` };
   }

@@ -80,14 +80,16 @@ function plannedListeningRoughLines(state: StudioBindingState) {
     if (lineIds.has(placeholderId)) throw new StudioListeningRoughRefused("invalid_sources", `The placeholder ${placeholderId} conflicts with a script line.`);
     const names = studioAudioSpeakersOf(plan, recording).map((speaker) => speaker.name).join(", ");
     const minutes = Math.max(1, Math.round(recording.targetSamples / plan.sampleRate / 60));
-    return { recording, lines: [
-      ...studioAudioLinesOf(plan, recording.id).map((line) => {
-        const direction = voice.value.lines.find((entry) => entry.lineId === line.id);
-        if (!direction) throw new StudioListeningRoughRefused("invalid_sources", `Voice direction for ${line.id} is missing.`);
-        return { id: line.id, text: line.text, pauseSamples: directionPauseSamples(direction.pauses, plan.sampleRate), placeholder: false };
-      }),
-      { id: placeholderId, text: `Here ${names} speak, for about ${minutes} minutes.`, pauseSamples: Math.round(plan.sampleRate * 0.5), placeholder: true },
-    ] };
+    return {
+      recording, lines: [
+        ...studioAudioLinesOf(plan, recording.id).map((line) => {
+          const direction = voice.value.lines.find((entry) => entry.lineId === line.id);
+          if (!direction) throw new StudioListeningRoughRefused("invalid_sources", `Voice direction for ${line.id} is missing.`);
+          return { id: line.id, text: line.text, pauseSamples: directionPauseSamples(direction.pauses, plan.sampleRate), placeholder: false };
+        }),
+        { id: placeholderId, text: `Here ${names} speak, for about ${minutes} minutes.`, pauseSamples: Math.round(plan.sampleRate * 0.5), placeholder: true },
+      ]
+    };
   });
 }
 function plannedListeningRoughRelations(state: StudioBindingState, plan: ProductionPlanAudioV1): ListeningRoughRequest["relations"][number][] {
@@ -136,6 +138,17 @@ export function studioListeningRoughSources(state: StudioBindingState): readonly
   for (const recording of plannedListeningRoughLines(state)) for (const line of recording.lines) add(`scratch-narration/${line.id}`, "scratch-narration", null, line.text);
   add("temp-score", "temp-score", listeningRoughScoreSeconds(plan), null);
   return sources;
+}
+
+/** The durable step identity used by both the maker and the price for its pending source. */
+export function studioListeningRoughSourceStep(state: StudioBindingState, source: StudioListeningRoughSource): { readonly unit: StudioMediaJobInput["unit"]; readonly operationClass: StudioListeningRoughSource["operationClass"]; readonly attempt: number } {
+  const plan = state.artifacts.get("production-plan");
+  if (!plan) throw new StudioListeningRoughRefused("invalid_sources", "The sound production plan is unavailable.");
+  const planRef = { artifactId: "production-plan", revision: plan.revision, digest: plan.digest };
+  const identity: StudioMediaJobInput["unit"] = source.operationClass === "scratch-narration"
+    ? { kind: "narration", id: `line-${studioDigest({ artifactId: source.artifactId, binding: source.inputDigest, planRef }).slice(7, 47)}` }
+    : { kind: "score", id: `score-${studioDigest({ binding: source.inputDigest, planRef }).slice(7, 47)}` };
+  return { unit: identity, operationClass: source.operationClass, attempt: (state.artifacts.get(source.artifactId)?.revision ?? 0) + 1 };
 }
 
 
@@ -193,50 +206,53 @@ export async function makeStudioListeningRough(
   }
   const planned = plannedListeningRoughLines(state);
   const sources = new Map(studioListeningRoughSources(state).map((source) => [source.artifactId, source]));
-  if (sources.size > 0 && (options.spendBudgetId === undefined || await readStudioCallBudget(rt.db, address, options.spendBudgetId) === null)) {
-    return { kind: "held", detail: "The confirmed price for the listening rough is unavailable. Nothing was queued or reserved." };
-  }
-  const assertSpend = async (tx: StateTransaction) => {
-    await assertAccepted(tx);
-    if (!(await studioAudioReviewConsent(tx, address, new Date((rt.clock ?? Date.now)()).toISOString(), consentSnapshot, { refs: authoringRefs, digests: [] })).covered) throw new StateConflict("Recording consent is unavailable.");
-    if (options.expectedAcceptance !== undefined && studioDigest(await readStudioListeningAcceptance(tx, address)) !== studioDigest(options.expectedAcceptance)) {
-      throw new StateConflict("The listening rough acceptance changed before enqueue.");
+  // Price discovery imports this maker dynamically; load its recovery helpers after both modules initialize.
+  const price = sources.size === 0 ? null : await import("./listening-price.ts");
+  const latest = options.expectedAcceptance === undefined ? await readStudioListeningAcceptance(rt.db, address) : options.expectedAcceptance;
+  const queue = async (source: StudioListeningRoughSource, job: StudioMediaJobInput): Promise<StudioListeningRoughProgress> => {
+    const context = { decisionId: options.startedBy.id, accepted: acceptedStages, latest, epoch, source };
+    const recovery = await price?.listeningRecoveryBudget(rt.db, address, context);
+    const spendBudgetId = recovery ?? options.spendBudgetId;
+    const budget = spendBudgetId === undefined ? null : await readStudioCallBudget(rt.db, address, spendBudgetId);
+    if (budget?.ceilingMicros == null || budget.allowance === undefined) {
+      return { kind: "held", detail: "The confirmed price for the listening rough is unavailable. Nothing was queued or reserved." };
     }
-    if (options.spendBudgetId === undefined || await readStudioCallBudget(tx, address, options.spendBudgetId) === null) {
-      throw new StateConflict("The confirmed price for the listening rough is unavailable.");
-    }
+    const guard = async (tx: StateTransaction) => {
+      await assertAccepted(tx);
+      if (!(await studioAudioReviewConsent(tx, address, new Date((rt.clock ?? Date.now)()).toISOString(), consentSnapshot, { refs: authoringRefs, digests: [] })).covered) throw new StateConflict("Recording consent is unavailable.");
+      if (studioDigest(await readStudioListeningAcceptance(tx, address)) !== studioDigest(latest)) throw new StateConflict("The listening rough acceptance changed before enqueue.");
+      const currentBudget = await readStudioCallBudget(tx, address, spendBudgetId!);
+      if (currentBudget?.ceilingMicros == null || currentBudget.allowance === undefined || (recovery !== undefined && await price!.listeningRecoveryBudget(tx, address, context) !== recovery)) {
+        throw new StateConflict("The confirmed price for the listening rough is unavailable.");
+      }
+    };
+    const queued = await enqueueStudioMediaJob(rt.db, address, job, { ...(rt.clock ? { clock: rt.clock } : {}), ...(rt.release === undefined ? {} : { release: rt.release }), spendBudgetId: spendBudgetId!, expectedWorkEpoch: epoch, guard });
+    return { kind: "queued", actionId: queued.actionId };
   };
   for (const recording of planned) for (const line of recording.lines) {
     const artifactId = `scratch-narration/${line.id}`;
-    const previous = state.artifacts.get(artifactId);
     const source = sources.get(artifactId);
     if (!source) continue;
-    const binding = { digest: source.inputDigest };
     const job: StudioMediaJobInput = {
-      operationClass: "scratch-narration", unit: { kind: "narration", id: `line-${studioDigest({ artifactId, binding: binding.digest, planRef }).slice(7, 47)}` },
-      stationId: "screening", scope: null,
+      ...studioListeningRoughSourceStep(state, source), stationId: "screening", scope: null,
       draft: { kind: "speech", text: line.text, voice: { provider: narrator.provider, id: narrator.voiceId }, languageCode: null, settings: null },
-      technique: null, pin: null, attempt: (previous?.revision ?? 0) + 1, plannedInputDigest: binding.digest, requiresGreenlight: true,
+      technique: null, pin: null, plannedInputDigest: source.inputDigest, requiresGreenlight: true,
       listeningAuthorization: { greenlightDecisionId: options.startedBy.id, stages: acceptedStages },
       result: { artifactId, type: "scratch-narration", summary: `Scratch narration for ${line.id}`, inputs: [planRef] },
     };
-    const queued = await enqueueStudioMediaJob(rt.db, address, job, { ...(rt.clock ? { clock: rt.clock } : {}), ...(rt.release === undefined ? {} : { release: rt.release }), ...(options.spendBudgetId === undefined ? {} : { spendBudgetId: options.spendBudgetId }), expectedWorkEpoch: epoch, guard: assertSpend });
-    return { kind: "queued", actionId: queued.actionId };
+    return queue(source, job);
   }
   const oldScore = state.artifacts.get("temp-score");
   const scoreSource = sources.get("temp-score");
   if (scoreSource) {
-    const binding = { digest: scoreSource.inputDigest };
     const job: StudioMediaJobInput = {
-      operationClass: "temp-score", unit: { kind: "score", id: `score-${studioDigest({ binding: binding.digest, planRef }).slice(7, 47)}` },
-      stationId: "screening", scope: null,
+      ...studioListeningRoughSourceStep(state, scoreSource), stationId: "screening", scope: null,
       draft: { kind: "music", brief: chosen.text.slice(0, 1000), title: `${plan.title}, temporary score`.slice(0, 80), durationSeconds: listeningRoughScoreSeconds(plan), instrumental: true },
-      technique: null, pin: null, attempt: (oldScore?.revision ?? 0) + 1, plannedInputDigest: binding.digest, requiresGreenlight: true,
+      technique: null, pin: null, plannedInputDigest: scoreSource.inputDigest, requiresGreenlight: true,
       listeningAuthorization: { greenlightDecisionId: options.startedBy.id, stages: acceptedStages },
       result: { artifactId: "temp-score", type: "temp-score", summary: "Temporary score for the listening rough", inputs: [planRef] },
     };
-    const queued = await enqueueStudioMediaJob(rt.db, address, job, { ...(rt.clock ? { clock: rt.clock } : {}), ...(rt.release === undefined ? {} : { release: rt.release }), ...(options.spendBudgetId === undefined ? {} : { spendBudgetId: options.spendBudgetId }), expectedWorkEpoch: epoch, guard: assertSpend });
-    return { kind: "queued", actionId: queued.actionId };
+    return queue(scoreSource, job);
   }
   if (!oldScore) return { kind: "held", detail: "The temporary score is unavailable." };
   const existing = state.artifacts.get("animatic");

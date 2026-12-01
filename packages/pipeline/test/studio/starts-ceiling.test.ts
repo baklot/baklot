@@ -101,7 +101,8 @@ test("accepting the shot list prints the most its storyboard studies can cost: a
   const needed = await shotsNeedingStudies(world);
   expect(needed.length).toBeGreaterThan(1);
   const plans = await studioCallStartPlans(rt, address, "shot-plan");
-  expect(plans.accept.operations).toEqual([{ stageId: "storyboard", operationClass: "board-study", quantity: needed.length, attempts: 1 }]);
+  // C-A: one identified item per study, rather than one grouped count.
+  expect(plans.accept.operations).toEqual(needed.map((id) => ({ stageId: "storyboard", operationClass: "board-study", subject: `board-study/${id}`, quantity: 1, attempts: 1 })));
   expect(plans.sendBack.operations).toEqual([]);
   // Admission's bound for that work: each study at most the class cap, all of it at most the production's headroom.
   const ceiling = await studioClassCeiling(rt, address, plans.accept.operations);
@@ -133,7 +134,8 @@ test("a shot whose study is current is not priced: accepting starts no study for
   const after = await shotsNeedingStudies(world);
   expect(after).toEqual(before.filter((id) => id !== "SH01"));
   const plans = await studioCallStartPlans(rt, address, "shot-plan");
-  expect(plans.accept.operations).toEqual([{ stageId: "storyboard", operationClass: "board-study", quantity: after.length, attempts: 1 }]);
+  // C-A: the remaining study items retain their subjects.
+  expect(plans.accept.operations).toEqual(after.map((id) => ({ stageId: "storyboard", operationClass: "board-study", subject: `board-study/${id}`, quantity: 1, attempts: 1 })));
 });
 
 test("accepting the chosen direction prints the most its proof-of-concept study can cost: admission's ceiling for that other kind of study", async () => {
@@ -141,7 +143,8 @@ test("accepting the chosen direction prints the most its proof-of-concept study 
   const { db, rt, address } = world;
   await chooseDirection(world);
   const plans = await studioCallStartPlans(rt, address, "directions");
-  expect(plans.accept.operations).toEqual([{ stageId: "proof-of-concept", operationClass: "poc-study", quantity: 1, attempts: 1 }]);
+  // C-A: the proof-of-concept item names the study.
+  expect(plans.accept.operations).toEqual([{ stageId: "proof-of-concept", operationClass: "poc-study", subject: "poc-study/1", quantity: 1, attempts: 1 }]);
   expect(plans.sendBack.operations).toEqual([]);
   const ceiling = await studioClassCeiling(rt, address, plans.accept.operations);
   if (ceiling.kind !== "priced") throw new Error(`expected a priced ceiling, got ${JSON.stringify(ceiling)}`);
@@ -168,7 +171,8 @@ test("the storyboard's Send back is priced: its rejection starts a study request
   const needed = await shotsNeedingStudies(world);
   const plans = await studioCallStartPlans(rt, address, "storyboard");
   expect(plans.accept.operations).toEqual([]);
-  expect(plans.sendBack.operations).toEqual([{ stageId: "storyboard", operationClass: "board-study", quantity: needed.length, attempts: 1 }]);
+  // C-A: each replacement study has its own subject.
+  expect(plans.sendBack.operations).toEqual(needed.map((id) => ({ stageId: "storyboard", operationClass: "board-study", subject: `board-study/${id}`, quantity: 1, attempts: 1 })));
   const ceiling = await studioClassCeiling(rt, address, plans.sendBack.operations);
   if (ceiling.kind !== "priced") throw new Error(`expected a priced ceiling, got ${JSON.stringify(ceiling)}`);
   const starts = await studioCallStarts(rt, address, "storyboard");
@@ -209,7 +213,8 @@ test("a shot whose generated imagery is prohibited is not priced: the price is f
   await writeStudioArtifact(db, { ...address, artifactId: "shot-contract/SH03", type: "shot-contract", baseRevision: shot.revision.revision, content: { ...shot.content, prohibitions: [{ kind: "generated_imagery", detail: "No generated imagery." }] }, author: person(world), origin: "human_edit", summary: "Prohibit imagery" });
   const plans = await studioCallStartPlans(rt, address, "shot-plan");
   expect(all).toContain("SH03");
-  expect(plans.accept.operations).toEqual([{ stageId: "storyboard", operationClass: "board-study", quantity: all.length - 1, attempts: 1 }]);
+  // C-A: the prohibited subject is absent from the individual study items.
+  expect(plans.accept.operations).toEqual(all.filter((id) => id !== "SH03").map((id) => ({ stageId: "storyboard", operationClass: "board-study", subject: `board-study/${id}`, quantity: 1, attempts: 1 })));
   const ceiling = await studioClassCeiling(rt, address, plans.accept.operations);
   if (ceiling.kind !== "priced") throw new Error(`expected a priced ceiling, got ${JSON.stringify(ceiling)}`);
   expect(ceiling.maximumMicros).toBe(STUDY_CAP * (all.length - 1));
@@ -303,15 +308,16 @@ test("a call that starts studies is priced for the reads of those studies, which
   const needed = await shotsNeedingStudies(world);
   // Accepting the shot list: one read of each new storyboard study, at every attempt a read is allowed.
   const board = await studioCallStartPlans(world.rt, world.address, "shot-plan");
+  // C-A: each study is itemised; the read forecast retains its independent count.
   expect(board.accept.operations).toEqual(expect.arrayContaining([
-    { stageId: "storyboard", operationClass: "board-study", quantity: needed.length, attempts: 1 },
+    ...needed.map((id) => ({ stageId: "storyboard", operationClass: "board-study", subject: `board-study/${id}`, quantity: 1, attempts: 1 })),
     { stageId: "storyboard", operationClass: "model-review", quantity: needed.length, attempts: AGENT_WORK_ATTEMPT_LIMIT },
   ]));
   // Accepting the directions: the one proof-of-concept study and its read.
   await chooseDirection(world);
   const concept = await studioCallStartPlans(world.rt, world.address, "directions");
   expect(concept.accept.operations).toEqual(expect.arrayContaining([
-    { stageId: "proof-of-concept", operationClass: "poc-study", quantity: 1, attempts: 1 },
+    { stageId: "proof-of-concept", operationClass: "poc-study", subject: "poc-study/1", quantity: 1, attempts: 1 },
     { stageId: "proof-of-concept", operationClass: "model-review", quantity: 1, attempts: AGENT_WORK_ATTEMPT_LIMIT },
   ]));
   // With a connected assistant as executor no read spends.
@@ -327,8 +333,8 @@ test("the storyboard's greenlight is priced for the scratch narration and tempor
   // F3's script has one line with a start frame, and no scratch audio: one narration and the score.
   const accepted = await studioCallStartPlans(world.rt, world.address, "storyboard");
   expect(accepted.accept.operations).toEqual(expect.arrayContaining([
-    { stageId: "animatic", operationClass: "scratch-narration", quantity: 1, attempts: 1 },
-    { stageId: "animatic", operationClass: "temp-score", quantity: 1, attempts: 1 },
+    expect.objectContaining({ stageId: "animatic", operationClass: "scratch-narration", subject: expect.stringMatching(/^scratch-narration\//), quantity: 1, attempts: 1 }),
+    { stageId: "animatic", operationClass: "temp-score", subject: "temp-score", quantity: 1, attempts: 1 },
   ]));
   // The rejection stands the greenlight down: it buys no audio. Another stage's call starts none while no greenlight stands.
   expect(accepted.sendBack.operations.some((item) => item.stageId === "animatic")).toBe(false);
@@ -355,4 +361,277 @@ test("the stage view's call data carries the same plain words about what the pri
   expect(line).not.toMatch(/resume/i);
   // The same line is what the call's price digest binds, so the words cannot differ from what a call was confirmed on.
   expect(view.call.startsDigest).toBeDefined();
+});
+
+import { hostedActionPath, hostedProductionPath, type Production } from "../../src/hosted/production-state.ts";
+import { newStudioCallBudget, readStudioCallBudget, studioCallBudgetId, studioCallBudgetRoom } from "../../src/hosted/studio/call-budget.ts";
+import { studioDigest } from "../../src/hosted/studio/contract.ts";
+import { STUDIO_STAGE_NOTE_HEAD_FORMAT } from "../../src/hosted/studio/kind.ts";
+import { openStudioReviewVersion, studioRoundArtifactDigest } from "../../src/hosted/studio/review.ts";
+import { studioStageNotePath, studioStageNotesHeadPath } from "../../src/hosted/studio/stage-calls.ts";
+import { studioCallStartsDetailed } from "../../src/hosted/studio/starts.ts";
+
+test("picture stage prices match their saved ceiling and the room admission reads", async () => {
+  const world = await seeded(STUDY_CAP);
+  const { db, rt, address } = world;
+  const generated = ["SH02", "SH03", "SH04"];
+  const gate = { rubricDigest: studioDigest("rubric"), configDigest: studioDigest("config"), controlDigest: studioDigest("control"), implementationDigest: studioDigest("implementation") };
+  const items = generated.map((shotId) => {
+    const binding = { artifactDigest: studioDigest({ still: shotId }), inputDigest: studioDigest({ input: shotId }), ...gate };
+    return { shotId, stillDigest: binding.artifactDigest, contractDigest: studioDigest({ contract: shotId }), canonRefsDigest: studioDigest({ canon: shotId }), binding };
+  });
+  const binding = { artifactDigest: studioRoundArtifactDigest(items), inputDigest: studioDigest(items.map((item) => item.binding)), ...gate };
+  const production = await db.get<Production>(hostedProductionPath(address.accountId, address.productionId));
+  if (!production) throw new Error("F3 production missing");
+  await openStudioReviewVersion(db, address, { stage: "still", round: items, binding, eligibleReviewersByRole: {}, viewingDigests: [], workingDocumentsShown: [], openedAtProductionRevision: production.revision }, { clock: rt.clock! });
+  const references = await readStageBinding(db, address, loadStudioStageRegistry().byId.references, world.release);
+  await db.transaction(async (tx) => {
+    const callId = "call_picture_references";
+    tx.set(studioStageCallPath(address, "references", callId), { schemaVersion: 1, id: callId, productionId: address.productionId, stageId: "references", call: "accept", binding: references.binding, version: 1, noteIds: [], actor: person(world), createdAt: new Date(rt.clock!()).toISOString() });
+    tx.set(studioStageCallsHeadPath(address, "references"), { format: STUDIO_STAGE_CALL_HEAD_FORMAT, productionId: address.productionId, stageId: "references", callIds: [callId] });
+  });
+  for (const stageId of ["takes", "shot-review"] as const) {
+    const before = await studioCallStartPlans(rt, address, stageId);
+    expect(before.sendBack.operations.some((item) => item.operationClass === "shot-video")).toBe(false);
+    const shotId = "SH02", id = `note_${stageId}_${shotId}`;
+    await db.transaction(async (tx) => {
+      tx.set(studioStageNotePath(address, stageId, id), { schemaVersion: 1, id, productionId: address.productionId, stageId, madeOn: { version: 1, bindingDigest: studioDigest({ stageId }) }, anchor: { kind: "object", objectId: shotId, digest: studioDigest({ shotId }) }, author: person(world), body: `Change ${shotId}.`, createdAt: new Date(rt.clock!()).toISOString() });
+      tx.set(studioStageNotesHeadPath(address, stageId), { format: STUDIO_STAGE_NOTE_HEAD_FORMAT, productionId: address.productionId, stageId, notes: [{ id, answer: false, withdrawal: false }] });
+    });
+  }
+  for (const [stageId, call, klass] of [
+    ["sources", "accept", "shot-video"], ["takes", "sendBack", "shot-video"],
+    ["shot-review", "sendBack", "shot-video"], ["screening", "accept", "shot-still"],
+  ] as const) {
+    const plans = await studioCallStartPlans(rt, address, stageId);
+    const work = plans[call];
+    expect(work.operations.some((item) => item.operationClass === klass), `${stageId} names picture work`).toBe(true);
+    const detail = await studioCallStartsDetailed(rt, address, stageId);
+    const printed = detail?.ceilings[call];
+    if (typeof printed !== "number") throw new Error(`${stageId} has no finite printed price`);
+    expect(detail?.starts[call]?.line).toContain(`at most ${studioExactMoney(printed)}`);
+    const groups = new Map<string, typeof work.operations[number][]>();
+    for (const item of work.operations) {
+      const key = `${item.stageId}/${item.operationClass}`;
+      groups.set(key, [...(groups.get(key) ?? []), item]);
+    }
+    let expected = 0;
+    for (const group of groups.values()) {
+      const price = await studioClassCeiling(rt, address, group);
+      if (price.kind === "priced") expected += price.maximumMicros;
+    }
+    const spend = await readStudioProductionSpend(db, address);
+    if (spend.budgetMicros === null) throw new Error("F3 production has no budget");
+    expect(printed).toBe(Math.min(expected, spend.budgetMicros - spend.spentMicros));
+    // Seed the value an owner act records, then exercise the same budget lookup admission uses.
+    const budgetId = studioCallBudgetId(stageId === "takes" ? "stage_call" : "decision", `picture_${stageId}`);
+    const saved = newStudioCallBudget(address, budgetId, printed), actionId = `picture_${stageId}`;
+    await db.transaction(async (tx) => { tx.create(saved.path, saved.value); tx.create(hostedActionPath(address.accountId, actionId), { spendBudgetId: budgetId }); });
+    expect((await readStudioCallBudget(db, address, budgetId))?.ceilingMicros).toBe(printed);
+    expect(await studioCallBudgetRoom(db, address, actionId)).toEqual({ budgetId, ceilingMicros: printed, remainingMicros: printed });
+  }
+});
+
+import { noteStates, readStageCalls, readStageCallsHead, readStageNotes, readStageNotesHead, readStageNoteSends, recordStageCall, stageCallFence, stageCallState, stageViewDigest } from "../../src/hosted/studio/stage-calls.ts";
+import { hostedArtifactPath, hostedArtifactProductionGrantPath } from "../../src/hosted/artifact-grants.ts";
+
+test("a Takes send-back records the printed amount for the room admission reads", async () => {
+  const world = await seeded(STUDY_CAP);
+  const { db, rt, address } = world;
+  const digest = studioDigest("takes-reel");
+  await db.transaction(async (tx) => {
+    tx.create(hostedArtifactPath(address.accountId, digest), { digest, mediaType: "video/mp4", bytes: 1, verifiedAtMs: rt.clock!() });
+    tx.create(hostedArtifactProductionGrantPath(address.accountId, digest, address.productionId), { digest, productionId: address.productionId });
+  });
+  await writeStudioArtifact(db, { ...address, artifactId: "reel/takes", type: "takes-reel", baseRevision: null, content: null,
+    digest, inputs: [], inputDigest: studioDigest("takes-input"),
+    author: { kind: "system", component: "test" }, origin: "transform", summary: "Takes reel" }, { clock: rt.clock! });
+  const stage = loadStudioStageRegistry().byId.takes;
+  const { binding, source } = await readStageBinding(db, address, stage, world.release);
+  const noteId = "note_takes_SH02";
+  await db.transaction(async (tx) => {
+    tx.set(studioStageNotePath(address, "takes", noteId), { schemaVersion: 1, id: noteId, productionId: address.productionId, stageId: "takes",
+      madeOn: { version: 1, bindingDigest: binding.digest }, anchor: { kind: "object", objectId: "SH02", digest: studioDigest("SH02") },
+      author: person(world), body: "Change SH02.", createdAt: new Date(rt.clock!()).toISOString() });
+    tx.set(studioStageNotesHeadPath(address, "takes"), { format: STUDIO_STAGE_NOTE_HEAD_FORMAT, productionId: address.productionId, stageId: "takes", notes: [{ id: noteId, answer: false, withdrawal: false }] });
+  });
+  const callsHead = await readStageCallsHead(db, address, "takes"), notesHead = await readStageNotesHead(db, address, "takes");
+  const calls = await readStageCalls(db, address, "takes", callsHead), records = await readStageNotes(db, address, "takes", notesHead);
+  const notes = noteStates(records, await readStageNoteSends(db, address, "takes", calls));
+  const current = stageCallState(calls, binding.digest);
+  const status = { stamp: "waiting_human", word: "Waiting for you" };
+  const view = { stageId: "takes" as const, decisionStage: false, waiting: true, version: 1, binding,
+    viewDigest: stageViewDigest({ binding, status, notes, current, decisionViewDigest: null }),
+    fence: stageCallFence(binding, callsHead, notesHead, source) };
+  const detail = await studioCallStartsDetailed(rt, address, "takes");
+  const amount = detail?.ceilings.sendBack;
+  if (typeof amount !== "number") throw new Error("Takes send-back has no finite price");
+  expect(detail?.starts.sendBack?.line).toContain(`at most ${studioExactMoney(amount)}`);
+  // C-C: a call records the itemised work the owner priced.
+  const { callId } = await recordStageCall(rt, address, { person: person(world), call: "send_back", view, clientViewDigest: view.viewDigest, ceilingMicros: amount, pricedItems: detail?.pricedWork?.sendBack.items ?? [] });
+  const budgetId = studioCallBudgetId("stage_call", callId);
+  expect((await readStudioCallBudget(db, address, budgetId))?.ceilingMicros).toBe(amount);
+  // C-C: the stage-call writer preserves the priced shot and its operation count.
+  expect(await readStudioCallBudget(db, address, budgetId)).toMatchObject({
+    items: detail?.pricedWork?.sendBack.items,
+    allowance: [{ operationClass: "shot-video", operations: 1, used: 0 }],
+  });
+  await db.transaction(async (tx) => tx.create(hostedActionPath(address.accountId, "take-started-by-call"), { spendBudgetId: budgetId }));
+  expect(await studioCallBudgetRoom(db, address, "take-started-by-call")).toEqual({ budgetId, ceilingMicros: amount, remainingMicros: amount });
+});
+
+import { studioPrepareStageDecision, studioRecordStageDecision } from "../../src/hosted/studio/front-door.ts";
+import { advanceStudioProduction } from "../../src/hosted/studio/production-work.ts";
+import { readStudioStageCallView } from "../../src/hosted/studio/stage-view.ts";
+import { ACCOUNT as F3_ACCOUNT, ADDRESS as F3_ADDRESS, CREDENTIAL, verifier } from "./fixtures/produce-flow.ts";
+import { acceptStage as acceptProductionStage, DEPS, driveStudioProduction, makeAll, ownedWorld, runAction } from "./fixtures/l-prod-world.ts";
+
+test("a Sources decision records its printed ceiling and the take action inherits its admission room", async () => {
+  const world = await ownedWorld();
+  const { db, rt, owner, release } = world;
+  await acceptProductionStage(db, "references");
+  await acceptProductionStage(db, "shot-plan");
+  const stills = await makeAll(world, DEPS);
+  expect(stills.filter((item) => item.artifact === "shot-still")).toHaveLength(4);
+  const options = { reads: { release, agentGrants: [] }, hasPasskey: true, timeZone: "UTC" };
+  const detail = await studioCallStartsDetailed(rt, F3_ADDRESS, "sources");
+  const amount = detail?.ceilings.accept;
+  if (typeof amount !== "number") throw new Error("Sources has no finite price");
+  expect(detail?.starts.accept?.line).toContain(`at most ${studioExactMoney(amount)}`);
+  const view = await readStudioStageCallView(rt, F3_ADDRESS, owner, "sources", options);
+  const prepared = await studioPrepareStageDecision(rt, F3_ADDRESS, { person: owner, stageId: "sources", call: "accept", viewDigest: view.viewDigest, ...(view.startsDigest === undefined ? {} : { startsDigest: view.startsDigest }) }, options);
+  const recorded = await studioRecordStageDecision(rt, F3_ADDRESS, { person: owner, stageId: "sources", challengeId: prepared.challengeId, response: { challengeId: prepared.challengeId, credentialId: CREDENTIAL } }, { verifier });
+  const budgetId = studioCallBudgetId("decision", prepared.challengeId);
+  expect((await readStudioCallBudget(db, F3_ADDRESS, budgetId))?.ceilingMicros).toBe(amount);
+  const act = { kind: "decision" as const, stageId: "sources" as const, decisionIds: recorded.decisionIds };
+  const first = await advanceStudioProduction(rt, F3_ADDRESS, act, DEPS);
+  expect(first.enqueued).toHaveLength(1);
+  const free = await db.get<{ id: string; spendBudgetId?: string; payload: { artifact: string; mode: string } }>(hostedActionPath(F3_ACCOUNT, first.enqueued[0]!));
+  expect(free?.payload).toMatchObject({ artifact: "take", mode: "transform" });
+  expect(free?.spendBudgetId).toBeUndefined();
+  expect((await runAction(db, world.runtime, first.enqueued[0]!)).outcome.outcome).toBe("result");
+  const stepped = await driveStudioProduction(world, DEPS, act);
+  const actions = await Promise.all(stepped.enqueued.map((id) => db.get<{ id: string; spendBudgetId?: string }>(hostedActionPath(F3_ACCOUNT, id))));
+  const action = actions.find((item) => item?.spendBudgetId === budgetId);
+  if (!action) throw new Error(`Sources decision did not enqueue a generated take under its price: ${JSON.stringify(stepped)}`);
+  expect(await studioCallBudgetRoom(db, F3_ADDRESS, action.id)).toEqual({ budgetId, ceilingMicros: amount, remainingMicros: amount });
+});
+
+import type { StudioPolicySnapshot } from "../../../core/src/studio/policy.ts";
+import { studioAccessOf, studioInvitationPath, studioMemberIndexPath } from "../../src/hosted/studio/access.ts";
+import { INTENT_UNIT, studioPolicyPath } from "../../src/hosted/studio/contract.ts";
+import { openStudioIntentReview } from "../../src/hosted/studio/controller.ts";
+import { confirmStudioDecisionPrice } from "../../src/hosted/studio/decision-price.ts";
+import { planStudioInvitation, studioInvitationIndexPath, studioInviteeIndexPath } from "../../src/hosted/studio/invitations.ts";
+import { readScopedStudioStageView } from "../../src/hosted/studio/scope.ts";
+import { APPROVER, OPTIONS as F3_OPTIONS, RoutedTransport, SCREENER, clock as f3Clock, decide, opening, runGate, runtimeOf, seedWorld } from "./fixtures/produce-flow.ts";
+import { spend, studioRuntime, variedStills } from "./fixtures/l-prod-world.ts";
+import { createHash } from "node:crypto";
+
+test("a screening decision records its printed ceiling and the still action inherits its admission room", async () => {
+  const { db, release } = await seedWorld({ ownerAccountId: F3_ACCOUNT });
+  const owner = { kind: "person", accountId: F3_ACCOUNT } as const, ownerEmail = "owner@example.test", memberEmail = "screener@example.test";
+  await db.transaction(async (tx) => {
+    tx.set(`studioAccounts/${F3_ACCOUNT}`, { format: "studio-account-v1", email: ownerEmail });
+    tx.set(studioTitlePath(F3_ACCOUNT, F3_ADDRESS.productionId), { format: STUDIO_TITLE_FORMAT, title: "Screening price" });
+  });
+  const production = await db.get<Production>(hostedProductionPath(F3_ACCOUNT, F3_ADDRESS.productionId));
+  const state = production?.state;
+  if (state === null || typeof state !== "object" || Array.isArray(state) || typeof state.policyVersion !== "number") throw new Error("policy version missing");
+  const policyPath = studioPolicyPath(F3_ACCOUNT, F3_ADDRESS.productionId, state.policyVersion);
+  const original = await db.get<StudioPolicySnapshot>(policyPath);
+  if (original === null) throw new Error("policy missing");
+  const policy = { ...original, memberships: original.memberships.filter((grant) => grant.principal.kind !== "person" || grant.principal.accountId !== SCREENER.accountId) };
+  const invitationId = "inv_screening_ceiling";
+  const invitation = planStudioInvitation({ address: F3_ADDRESS, owner, ownerEmail, email: memberEmail, role: "screener", accountId: SCREENER.accountId, invitationId, policy, invitations: [], createdAt: new Date(f3Clock()).toISOString() });
+  await db.transaction(async (tx) => {
+    tx.set(policyPath, { ...policy, memberships: invitation.memberships });
+    tx.set(studioInvitationPath(F3_ADDRESS, invitationId), invitation.invitation);
+    tx.set(studioInvitationIndexPath(F3_ADDRESS), { ids: [invitationId] });
+    tx.set(studioMemberIndexPath(SCREENER.accountId), { format: "studio-member-v1", productions: [{ ownerAccountId: F3_ACCOUNT, productionId: F3_ADDRESS.productionId, invitationId, role: "screener" }] });
+    tx.set(studioInviteeIndexPath(memberEmail), { format: "studio-invitee-v1", entries: [{ ownerAccountId: F3_ACCOUNT, productionId: F3_ADDRESS.productionId, invitationId }] });
+    tx.set(`studioAccounts/${SCREENER.accountId}`, { format: "studio-account-v1", email: memberEmail });
+  });
+  const access = await studioAccessOf(db, { accountId: SCREENER.accountId, email: memberEmail }, F3_ADDRESS.productionId);
+  const animatic = await readStudioArtifact(db, { ...F3_ADDRESS, artifactId: "animatic" });
+  if (!animatic) throw new Error("animatic missing");
+  const source = { schemaVersion: 1, productionId: F3_ADDRESS.productionId, stageId: "animatic", version: 1, label: "Version 1", title: "Animatic",
+    rate: 30, frames: 30, programs: [{ key: "DEFAULT_MEDIA", digest: animatic.revision.digest, mediaType: "video/mp4" }], tracks: [], markers: [], joins: null };
+  const sourceBytes = Buffer.from(JSON.stringify(source)), sourceDigest = `sha256:${createHash("sha256").update(sourceBytes).digest("hex")}`;
+  const base = studioRuntime(db, release);
+  const rt = { ...base, media: { ...base.media, store: {
+    stat: async (_address: unknown, digest: string) => digest === sourceDigest ? { digest, bytes: sourceBytes.length, mediaType: "application/json", durationSeconds: null } : null,
+    readRange: async (_address: unknown, digest: string, range: { start: number; end: number }) => digest === sourceDigest ? sourceBytes.subarray(range.start, range.end + 1) : null,
+  } } } as unknown as StudioRuntime;
+  const options = { reads: { release, agentGrants: [] }, hasPasskey: true, timeZone: "UTC" };
+  for (const [gate, authority] of [["plan", "instrument"], ["plan", "agent"], ["board", "instrument"], ["animatic", "instrument"], ["greenlight", "instrument"]] as const) await runGate(db, release, INTENT_UNIT, gate, authority);
+  const board = await openStudioIntentReview(db, F3_ADDRESS, "board", opening(release, owner), F3_OPTIONS);
+  await decide(db, release, APPROVER, board.version, { decision: { value: "approve" } });
+  await runGate(db, release, INTENT_UNIT, "screening", "instrument");
+  await acceptProductionStage(db, "references");
+  const copy = studioDigest("screening review copy");
+  const mediaId = `rm_${createHash("sha256").update(`review-h264-v1\n${sourceDigest}`).digest("hex").slice(0, 40)}`;
+  const root = hostedProductionPath(F3_ACCOUNT, F3_ADDRESS.productionId), at = new Date(f3Clock()).toISOString();
+  await db.transaction(async (tx) => {
+    tx.set(`${root}/reviewMedia/${mediaId}`, { schemaVersion: 1, id: mediaId, productionId: F3_ADDRESS.productionId, stageId: "animatic", version: 1, sourceDigest, profile: "review-h264-v1", requestedAt: at, requestedBy: null });
+    tx.set(`${root}/reviewMedia/${mediaId}/state/current`, { schemaVersion: 1, state: "finished", attempt: 1, runner: null, leaseUntil: null, updatedAt: at, failure: null,
+      outputs: { rate: 30, frames: 30, timeline: { digest: copy, bytes: 50 }, proxies: [{ key: "DEFAULT_MEDIA", digest: copy, bytes: 50, mediaType: "video/mp4", frames: 30, width: 320, height: 180, audio: true, keyframeInterval: 15, bFrames: 0, moovFirst: true }], windows: [], tool: { name: "ffmpeg", version: "fixture" }, preview: null, strip: null } });
+    tx.set(`${root}/reviewMediaIndex/animatic/versions/${String(1).padStart(20, "0")}`, { schemaVersion: 1, id: mediaId });
+  });
+  await openStudioIntentReview(db, F3_ADDRESS, "screening", { ...opening(release, owner), viewingDigests: [copy], eligibleReviewersByRole: { screener: [SCREENER] } }, F3_OPTIONS);
+  const detail = await studioCallStartsDetailed(rt, F3_ADDRESS, "screening"), amount = detail?.ceilings.accept;
+  if (typeof amount !== "number") throw new Error("screening has no finite price");
+  expect(detail?.starts.accept?.line).toContain(`at most ${studioExactMoney(amount)}`);
+  const grants = async () => [];
+  const before = await readScopedStudioStageView(rt, access, "screening", options, grants);
+  await expect(studioPrepareStageDecision(rt, F3_ADDRESS, { person: SCREENER, stageId: "screening", call: "accept", viewDigest: before.viewDigest, access, ownerAgentGrants: grants }, options)).rejects.toMatchObject({ code: "price_unconfirmed" });
+  const shown = await readStudioStageCallView(rt, F3_ADDRESS, owner, "screening", options);
+  if (shown.startsDigest === undefined) throw new Error("screening starts digest missing");
+  const confirmed = await confirmStudioDecisionPrice(rt, F3_ADDRESS, { person: owner, stageId: "screening", call: "accept", choice: null, viewDigest: shown.viewDigest, startsDigest: shown.startsDigest, options });
+  expect(confirmed.ceilingMicros).toBe(amount);
+  const member = await readScopedStudioStageView(rt, access, "screening", options, grants);
+  const prepared = await studioPrepareStageDecision(rt, F3_ADDRESS, { person: SCREENER, stageId: "screening", call: "accept", viewDigest: member.viewDigest, access, ownerAgentGrants: grants }, options);
+  const recorded = await studioRecordStageDecision(rt, F3_ADDRESS, { person: SCREENER, stageId: "screening", challengeId: prepared.challengeId, response: { challengeId: prepared.challengeId, credentialId: CREDENTIAL }, access }, { verifier });
+  const budgetId = studioCallBudgetId("decision", prepared.challengeId);
+  expect((await readStudioCallBudget(db, F3_ADDRESS, budgetId))?.ceilingMicros).toBe(amount);
+  const runtime = runtimeOf(release, spend, new RoutedTransport(spend, variedStills()));
+  let actionId: string | undefined;
+  for (let turn = 0; turn < 12 && actionId === undefined; turn += 1) {
+    const act = turn === 0 ? { kind: "decision" as const, stageId: "screening" as const, decisionIds: recorded.decisionIds } : { kind: "work_finished" as const };
+    const stepped = await advanceStudioProduction(rt, F3_ADDRESS, act, DEPS);
+    for (const id of stepped.enqueued) {
+      const action = await db.get<{ readonly spendBudgetId?: string }>(hostedActionPath(F3_ACCOUNT, id));
+      if (action?.spendBudgetId === budgetId) { actionId = id; break; }
+      expect((await runAction(db, runtime, id)).outcome.outcome).toBe("result");
+    }
+  }
+  if (actionId === undefined) throw new Error("screening did not enqueue a still under its price");
+  expect(await studioCallBudgetRoom(db, F3_ADDRESS, actionId)).toEqual({ budgetId, ceilingMicros: amount, remainingMicros: amount });
+});
+
+import { studioEscalationChoices, studioEscalationConsentMaximum } from "../../src/hosted/studio/escalation.ts";
+import { exhaustedStillWorld } from "./fixtures/l-prod-world.ts";
+
+test("a Shot review choice records the displayed maximum and gives that room to the new attempt", async () => {
+  const stuck = await exhaustedStillWorld();
+  const { world, owner, rt, reads } = stuck;
+  const options = { reads, hasPasskey: true, timeZone: "UTC" };
+  const choices = await studioEscalationChoices(rt, F3_ADDRESS, "SH03", reads);
+  const model = choices.find((item) => item.id.startsWith("model:atlasCloud/") && item.enabled);
+  if (!model || model.maximumMicros === null) throw new Error("no alternate model with a finite price");
+  expect(model.line).toContain(studioExactMoney(model.maximumMicros));
+  const view = await readStudioStageCallView(rt, F3_ADDRESS, owner, "shot-review", options);
+  await expect(studioPrepareStageDecision(rt, F3_ADDRESS, { person: owner, stageId: "shot-review", call: "choose", choice: "model:atlasCloud/not-offered", viewDigest: view.viewDigest }, options)).rejects.toMatchObject({ code: "choice_unavailable" });
+  const prepared = await studioPrepareStageDecision(rt, F3_ADDRESS, { person: owner, stageId: "shot-review", call: "choose", choice: model.id, viewDigest: view.viewDigest }, options);
+  const amount = await studioEscalationConsentMaximum(world.db, F3_ADDRESS, prepared.challengeId);
+  if (amount === null) throw new Error("the selected model's consent has no finite maximum");
+  expect(amount).toBe(model.maximumMicros);
+  const recorded = await studioRecordStageDecision(rt, F3_ADDRESS, { person: owner, stageId: "shot-review", challengeId: prepared.challengeId, response: { challengeId: prepared.challengeId, credentialId: CREDENTIAL } }, { verifier });
+  const budgetId = studioCallBudgetId("decision", prepared.challengeId);
+  expect((await readStudioCallBudget(world.db, F3_ADDRESS, budgetId))?.ceilingMicros).toBe(amount);
+  const step = await driveStudioProduction({ ...world, rt }, DEPS, { kind: "decision", stageId: "shot-review", decisionIds: recorded.decisionIds });
+  const actions = await Promise.all(step.enqueued.map((id) => world.db.get<{ id: string; spendBudgetId?: string }>(hostedActionPath(F3_ACCOUNT, id))));
+  const action = actions.find((item) => item?.spendBudgetId === budgetId);
+  if (!action) throw new Error("Shot review did not enqueue an attempt under its price");
+  expect(await studioCallBudgetRoom(world.db, F3_ADDRESS, action.id)).toEqual({ budgetId, ceilingMicros: amount, remainingMicros: amount });
 });

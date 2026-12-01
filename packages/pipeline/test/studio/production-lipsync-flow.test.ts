@@ -11,7 +11,7 @@ import { studioLipSyncInputDigest } from "../../src/hosted/studio/production-lip
 import { readStudioProductionRead, type StudioProductionRead } from "../../src/hosted/studio/production-read.ts";
 import { studioTakeRoundReady } from "../../src/hosted/studio/production-work.ts";
 import { hostedActionPath, type Action } from "../../src/hosted/production-state.ts";
-import { newStudioCallBudget, studioCallBudgetId } from "../../src/hosted/studio/call-budget.ts";
+import { studioCallBudgetId, studioCallBudgetPath } from "../../src/hosted/studio/call-budget.ts";
 import { studioLipSyncCallItems } from "../../src/hosted/studio/production-audio-stage.ts";
 import { studioDecisionPriceActs } from "../../src/hosted/studio/production-audio-read.ts";
 import { STUDIO_STAGE_NOTE_HEAD_FORMAT } from "../../src/hosted/studio/kind.ts";
@@ -22,6 +22,7 @@ import { recordStudioRights } from "../../src/hosted/studio/rights-ledger.ts";
 import { ACCOUNT, ADDRESS, clock } from "./fixtures/produce-flow.ts";
 import { DEPS, acceptedWorld, sendBackStage, takesMade, type World } from "./fixtures/l-prod-world.ts";
 import { audioWorld, bytesOf, mediaPayloadOf, writeMedia } from "./fixtures/l-prod-audio-world.ts";
+import { fundedCallBudget } from "./funding.ts";
 
 const ref = (snapshot: StudioArtifactSnapshot) => ({ artifactId: snapshot.artifactId, revision: snapshot.revision, digest: snapshot.digest });
 
@@ -162,6 +163,12 @@ describe("P5: a lip sync is held unless a call's confirmed price and the speaker
 
   test("with no confirmed call the make is held with its sentence and nothing is queued", async () => {
     const { world, step, held } = await due();
+    const view = await readStudioProductionView(world.db, ADDRESS, world.release);
+    const approvals = studioDecisionPriceActs(view.review, "still", "SH02");
+    expect(approvals.length).toBeGreaterThan(0);
+    await world.db.transaction(async (tx) => {
+      for (const approval of approvals) tx.delete(studioCallBudgetPath(ADDRESS, approval.budgetId));
+    });
     await grant(world);
     expect(await step()).toBeNull();
     expect(held).toEqual([["shot/SH02", "spend_refused", STUDIO_LIPSYNC_NO_PRICE]]);
@@ -170,7 +177,7 @@ describe("P5: a lip sync is held unless a call's confirmed price and the speaker
   test("with no grant for the speaker's voice it is held even where a price is confirmed", async () => {
     const { world, step, held } = await due();
     await sendBackStage(world.db, "takes", ["SH02"], world.release);
-    const budget = newStudioCallBudget(ADDRESS, studioCallBudgetId("stage_call", "call_takes_back"), 50_000_000);
+    const budget = fundedCallBudget(ADDRESS, studioCallBudgetId("stage_call", "call_takes_back"), 50_000_000);
     await world.db.transaction(async (tx) => { tx.set(budget.path, budget.value); });
     expect(await step()).toBeNull();
     expect(held).toEqual([["shot/SH02", "rights_missing", expect.stringContaining("No grant for this voice")]]);
@@ -178,8 +185,8 @@ describe("P5: a lip sync is held unless a call's confirmed price and the speaker
 
   const confirmTakesSendBack = async (world: World, ceiling: number | null) => {
     await sendBackStage(world.db, "takes", ["SH02"], world.release);
-    const budget = newStudioCallBudget(ADDRESS, studioCallBudgetId("stage_call", "call_takes_back"), ceiling);
-    await world.db.transaction(async (tx) => { tx.set(budget.path, budget.value); });
+    const budget = fundedCallBudget(ADDRESS, studioCallBudgetId("stage_call", "call_takes_back"), ceiling ?? 0);
+    await world.db.transaction(async (tx) => { tx.set(budget.path, ceiling === null ? { ...budget.value, ceilingMicros: null } : budget.value); });
   };
 
   test("a Send back that named the shot and confirmed a finite price pays for it: queued under that call's budget, for the speaker, the line and the shot, and the use is recorded", async () => {
@@ -190,7 +197,10 @@ describe("P5: a lip sync is held unless a call's confirmed price and the speaker
     expect(held).toEqual([]);
     const action = await world.db.get<Action>(hostedActionPath(ACCOUNT, actionId!));
     expect(action?.spendBudgetId).toBe("stage_call:call_takes_back");
-    expect(await mediaPayloadOf(world, actionId!)).toMatchObject({ operationClass: "lip-sync", requiresConfirmedPrice: true, voiceRights: { speakerId: "narrator", commercial: false, lineId: "l1", shotId: "SH02" } });
+    const payload = await mediaPayloadOf(world, actionId!);
+    expect(payload).toMatchObject({ operationClass: "lip-sync", voiceRights: { speakerId: "narrator", commercial: false, lineId: "l1", shotId: "SH02" } });
+    // Spend-authority spec C1: the price is required by class, not an opt-in payload flag.
+    expect(payload).not.toHaveProperty("requiresConfirmedPrice");
     expect((await ledgerRights(world.db, ADDRESS)).filter((record) => record.cites === "narrator-grant")).toEqual([expect.objectContaining({ kind: "voice", subject: "narrator", scope: "shot", scopeId: "SH02" })]);
   });
 
@@ -209,11 +219,11 @@ describe("P5: a lip sync is held unless a call's confirmed price and the speaker
     const approvals = studioDecisionPriceActs(view.review, "still", "SH02");
     expect(approvals.length).toBeGreaterThan(0);
     const wanted = approvals.at(-1)!.budgetId;
-    const decisionBudget = newStudioCallBudget(ADDRESS, wanted, 40_000_000);
+    const decisionBudget = fundedCallBudget(ADDRESS, wanted, 40_000_000);
     await world.db.transaction(async (tx) => { tx.set(decisionBudget.path, decisionBudget.value); });
     // A later Send back on Takes, with a finite price, that names another shot only.
     await sendBackStage(world.db, "takes", ["SH01"], world.release);
-    const other = newStudioCallBudget(ADDRESS, studioCallBudgetId("stage_call", "call_takes_back"), 50_000_000);
+    const other = fundedCallBudget(ADDRESS, studioCallBudgetId("stage_call", "call_takes_back"), 50_000_000);
     await world.db.transaction(async (tx) => { tx.set(other.path, other.value); });
     const actionId = await step();
     expect(held).toEqual([]);
@@ -229,7 +239,8 @@ describe("P5: a lip sync is held unless a call's confirmed price and the speaker
     expect(await studioLipSyncCallItems(ctx, "takes", "send_back", unjoined.read)).toEqual([]);
     // A note about to be sent, pinned to SH02, which no call has recorded yet.
     await world_note(unjoined.world, "takes", "SH02");
-    expect(await studioLipSyncCallItems(ctx, "takes", "send_back", unjoined.read)).toEqual([{ stageId: "takes", operationClass: "lip-sync", quantity: 1, attempts: 1 }]);
+    // Spend authority C-A: each priced item names the shot it starts.
+    expect(await studioLipSyncCallItems(ctx, "takes", "send_back", unjoined.read)).toEqual([{ stageId: "takes", operationClass: "lip-sync", subject: "SH02", quantity: 1, attempts: 1 }]);
     // An Accept of Takes starts no lip sync; the Sources decision's own is priced through the front door (production-lipsync-routes.test.ts).
     expect(await studioLipSyncCallItems(ctx, "takes", "accept", unjoined.read)).toEqual([]);
   });
@@ -238,7 +249,8 @@ describe("P5: a lip sync is held unless a call's confirmed price and the speaker
     const synced = await readOf({ joined: true, named: "voice", checked: true });
     const ctx = { rt: synced.world.rt, address: ADDRESS, reads: { release: synced.world.release, agentGrants: [] } };
     await world_note(synced.world, "takes", "SH02");
-    expect(await studioLipSyncCallItems(ctx, "takes", "send_back", synced.read)).toEqual([{ stageId: "takes", operationClass: "lip-sync", quantity: 1, attempts: 1 }]);
+    // Spend authority C-A: the priced item names the shot it starts.
+    expect(await studioLipSyncCallItems(ctx, "takes", "send_back", synced.read)).toEqual([{ stageId: "takes", operationClass: "lip-sync", subject: "SH02", quantity: 1, attempts: 1 }]);
     expect(await studioLipSyncCallItems(ctx, "shot-review", "send_back", synced.read)).toEqual([]);
   });
 

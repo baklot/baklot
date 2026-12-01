@@ -47,6 +47,7 @@ test("the board, the starts line, the direction-book sketch and the source recor
     for (const doc of f3Documents().filter((item) => item.artifactId !== "shot-contract/SH04")) {
       let content = doc.content;
       const record = content !== null && typeof content === "object" && !Array.isArray(content) ? content : null;
+      if (doc.artifactId === "brief" && record !== null) content = { ...record, story: "factual essay" };
       if (doc.artifactId === "shot-contract/SH03" && record !== null) content = { ...record, prohibitions: [{ kind: "generated_imagery", detail: "No generated imagery." }] };
       // Two sources, so a stage that drew only the first would show.
       if (doc.artifactId === "references" && record !== null && Array.isArray(record.entries)) content = { ...record, entries: [...record.entries, { ...(record.entries[0] as object), id: "src-2", claim: "The light moves across the room.", supportingPassage: "A second fixture passage." }] };

@@ -6,12 +6,12 @@
  * made again here: a person's Try again or Send back does that.
  */
 import type { StatusReasonCode } from "../../../../core/src/studio/common.ts";
-import { StateConflict } from "../production-state.ts";
+import { hostedActionPath, StateConflict, type Action } from "../production-state.ts";
 import { StudioAdmissionHeld } from "./admission.ts";
 import { readStudioArtifact } from "./artifact-store.ts";
-import { AUDIO_UNIT, type StudioArtifactSnapshot, type StudioInputRef, type StudioRuntime } from "./contract.ts";
-import { StudioControllerRefused, type StudioAddress } from "./controller-core.ts";
-import { unitViewOf } from "./controller.ts";
+import { AUDIO_UNIT, studioDigest, type StudioArtifactSnapshot, type StudioInputRef, type StudioRuntime } from "./contract.ts";
+import { sameStudioCommitFence, studioCommitFence, StudioControllerRefused, type StudioAddress } from "./controller-core.ts";
+import { readStudioProductionView, unitViewOf } from "./controller.ts";
 import { graphStateOf } from "./evaluation.ts";
 import { studioArtifactInputDigest } from "./graph.ts";
 import { enqueueStudioMediaJob, type StudioMediaJobInput } from "./media-jobs.ts";
@@ -20,7 +20,7 @@ import { studioCallBudgetId } from "./call-budget.ts";
 import { STUDIO_LIPSYNC_UNAVAILABLE, studioDecisionPriceActs, studioLipSyncOpen, studioNewestFiniteBudget, type StudioPriceAct } from "./production-audio-read.ts";
 import { studioNotedShotsOfCall } from "./production-revise.ts";
 import { ensureStudioSpeakerVoiceUse } from "./production-rights.ts";
-import { readStageCalls } from "./stage-calls.ts";
+import { readStageCalls, readStageCallsHead, readStageNotesHead } from "./stage-calls.ts";
 import { studioLipSyncInputDigest } from "./production-lipsync-binding.ts";
 import type { StudioProductionRead, StudioProductionShotRead } from "./production-read.ts";
 import { takeNumberOf } from "./production-stage-support.ts";
@@ -87,6 +87,7 @@ export interface StudioLipSyncContext {
   readonly address: StudioAddress;
   readonly read: StudioProductionRead;
   readonly epoch: string | null;
+  readonly priceRecovery?: { readonly budgetId: string };
   readonly hold: (unit: string, reason: StatusReasonCode, detail: string) => void;
 }
 
@@ -96,14 +97,14 @@ async function inputRefOf(rt: StudioRuntime, address: StudioAddress, snapshot: S
   return { artifactId: snapshot.artifactId, revision: snapshot.revision, digest: snapshot.digest, mediaType: media.mediaType, durationSeconds: media.durationSeconds ?? null };
 }
 
-export const STUDIO_LIPSYNC_NO_PRICE = "No price was confirmed for the lip sync of this take, so nothing is sent. Send the take back or accept its sources again so the price is shown first.";
+export const STUDIO_LIPSYNC_NO_PRICE = "No price was confirmed for the lip sync of this take, so nothing is sent. Confirm its Make again price on Takes before it starts.";
 
 /**
  * The budget a lip sync draws on: the newest act that confirmed a price covering this shot. Two acts do: the passkey decision that approved
  * the shot's still on Sources (its budget is `decision:<challengeId>`), and a Send back on Takes or Shot review with a note pinned to the shot.
- * A later call that did not cover this shot is not it. Null when that act confirmed no finite ceiling, which holds the make.
+ * A later call that did not cover this shot is not it. The make holds if that act has no finite ceiling or different budgets tie for newest.
  */
-async function lipSyncBudgetOf(ctx: StudioLipSyncContext, shotId: string): Promise<string | null> {
+export async function lipSyncBudgetOf(ctx: StudioLipSyncContext, shotId: string): Promise<string | null> {
   const acts: StudioPriceAct[] = [...studioDecisionPriceActs(ctx.read.view.review, "still", shotId)];
   const shotIds = ctx.read.shots.map((item) => item.shot.id);
   for (const stage of ["takes", "shot-review"] as const) {
@@ -113,6 +114,9 @@ async function lipSyncBudgetOf(ctx: StudioLipSyncContext, shotId: string): Promi
       if (named.has(shotId)) acts.push({ budgetId: studioCallBudgetId("stage_call", call.id), at: call.createdAt });
     }
   }
+  // The shot price module imports the audio read model, which reaches this driver.
+  const { studioShotStepActs } = await import("./production-price.ts");
+  acts.push(...(await studioShotStepActs(ctx.rt, ctx.address, ctx.read, shotId, "take")).filter((act) => act.budgetId.startsWith("retry:")));
   return studioNewestFiniteBudget(ctx.rt.db, ctx.address, acts);
 }
 
@@ -133,11 +137,30 @@ export async function stepStudioLipSync(ctx: StudioLipSyncContext, needs: Readon
     if (n === null) continue;
     const step = { unit: { kind: "lip-sync", id: shotId }, operationClass: "lip-sync" as const, attempt: n + 1 };
     const front = await readStudioMediaStep(rt.db, address, step);
-    if (front.kind === "in_flight") return front.actionId;
-    if (front.kind === "held" || front.kind === "failed") {
+    if (front.kind === "in_flight") {
+      if (ctx.priceRecovery !== undefined && (await rt.db.get<Action>(hostedActionPath(address.accountId, front.actionId)))?.spendBudgetId !== ctx.priceRecovery.budgetId) continue;
+      return front.actionId;
+    }
+    if ((front.kind === "held" && front.reason !== "spend_refused") || front.kind === "failed") {
       ctx.hold(unit, "not_started", front.kind === "held" ? `Held: ${front.detail}` : `Failed: ${front.detail}`);
       continue;
     }
+    const artifactId = `take/${shotId}/${n + 1}`;
+    const bound = studioArtifactInputDigest(graphStateOf(ctx.read.view.state), artifactId);
+    if (!bound.ok) {
+      ctx.hold(unit, "binding_unavailable", bound.reasons.join("; "));
+      continue;
+    }
+    const joined = [
+      { artifactId: need.take.artifactId, revision: need.take.revision, digest: need.take.digest },
+      { artifactId: need.voice.artifactId, revision: need.voice.revision, digest: need.voice.digest },
+    ];
+    const binding = studioLipSyncInputDigest(bound.digest, joined);
+    // The price reader uses this driver's readiness, so load it after the cycle initializes.
+    const recovery = await import("./audio/lipsync-price.ts");
+    const recoveryInput = { shotId, binding, attempt: step.attempt, epoch: ctx.epoch };
+    const recoveredBudget = await recovery.studioLipSyncRecoveryBudget(rt.db, address, recoveryInput);
+    if (ctx.priceRecovery !== undefined && recoveredBudget !== ctx.priceRecovery.budgetId) continue;
     const [video, audio] = await Promise.all([inputRefOf(rt, address, need.take, "video/"), inputRefOf(rt, address, need.voice, "audio/")]);
     if (video === null || audio === null) {
       ctx.hold(unit, "not_started", "The take or its voice is not in the media store.");
@@ -152,31 +175,53 @@ export async function stepStudioLipSync(ctx: StudioLipSyncContext, needs: Readon
         continue;
       }
     }
-    const budgetId = await lipSyncBudgetOf(ctx, shotId);
+    const budgetId = recoveredBudget ?? await lipSyncBudgetOf(ctx, shotId);
     if (budgetId === null) {
       ctx.hold(unit, "spend_refused", STUDIO_LIPSYNC_NO_PRICE);
       continue;
     }
-    const artifactId = `take/${shotId}/${n + 1}`;
-    const bound = studioArtifactInputDigest(graphStateOf(ctx.read.view.state), artifactId);
-    if (!bound.ok) {
-      ctx.hold(unit, "binding_unavailable", bound.reasons.join("; "));
-      continue;
-    }
-    const joined = [
-      { artifactId: need.take.artifactId, revision: need.take.revision, digest: need.take.digest },
-      { artifactId: need.voice.artifactId, revision: need.voice.revision, digest: need.voice.digest },
-    ];
     const input: StudioMediaJobInput = {
       operationClass: "lip-sync", unit: step.unit, stationId: "takes", scope: null, draft: { kind: "lip_sync", video, audio }, technique: "speak-a-line", pin: null,
-      attempt: step.attempt, plannedInputDigest: studioLipSyncInputDigest(bound.digest, joined), requiresConfirmedPrice: true as const, ...(voiceRights === undefined ? {} : { voiceRights }),
+      attempt: step.attempt, plannedInputDigest: studioLipSyncInputDigest(bound.digest, joined), ...(voiceRights === undefined ? {} : { voiceRights }),
       result: {
         artifactId, type: "take", summary: `${shotId}, moved to the line's voice`,
         inputs: joined,
       },
     };
+    if (front.kind === "held") {
+      const fence = await studioCommitFence(rt.db, address);
+      const stages = ["sources", "takes", "shot-review"] as const;
+      const [calls, notes, currentView] = await Promise.all([
+        Promise.all(stages.map((stage) => readStageCallsHead(rt.db, address, stage))),
+        Promise.all(stages.map((stage) => readStageNotesHead(rt.db, address, stage))),
+        readStudioProductionView(rt.db, address, rt.release ?? null),
+      ]);
+      const live = studioArtifactInputDigest(graphStateOf(currentView.state), artifactId);
+      if (!live.ok || live.digest !== bound.digest || joined.some((ref) => {
+        const artifact = currentView.state.artifacts.get(ref.artifactId);
+        return !artifact || artifact.revision !== ref.revision || artifact.digest !== ref.digest;
+      })) continue;
+      try {
+        return (await enqueueStudioMediaJob(rt.db, address, input, {
+          ...(rt.clock === undefined ? {} : { clock: rt.clock }), expectedWorkEpoch: ctx.epoch, spendBudgetId: budgetId, release: rt.release ?? null,
+          guard: async (tx) => {
+            if (!sameStudioCommitFence(fence, await studioCommitFence(tx, address))
+              || studioDigest(await Promise.all(stages.map((stage) => readStageCallsHead(tx, address, stage)))) !== studioDigest(calls)
+              || studioDigest(await Promise.all(stages.map((stage) => readStageNotesHead(tx, address, stage)))) !== studioDigest(notes)
+              || (recoveredBudget !== null && await recovery.studioLipSyncRecoveryBudget(tx, address, recoveryInput) !== recoveredBudget)) throw new StateConflict("the lip sync changed");
+          },
+        })).actionId;
+      } catch (error) {
+        if (error instanceof StudioAdmissionHeld) ctx.hold(unit, "spend_refused", error.detail);
+        else if (error instanceof StateConflict) ctx.hold(unit, "not_started", error.message);
+        else throw error;
+      }
+      continue;
+    }
     try {
-      return (await enqueueStudioMediaJob(rt.db, address, input, { ...(rt.clock === undefined ? {} : { clock: rt.clock }), expectedWorkEpoch: ctx.epoch, spendBudgetId: budgetId, release: rt.release ?? null })).actionId;
+      return (await enqueueStudioMediaJob(rt.db, address, input, { ...(rt.clock === undefined ? {} : { clock: rt.clock }), expectedWorkEpoch: ctx.epoch, spendBudgetId: budgetId, release: rt.release ?? null, ...(recoveredBudget === null ? {} : { guard: async (tx) => {
+        if (await recovery.studioLipSyncRecoveryBudget(tx, address, recoveryInput) !== recoveredBudget) throw new StateConflict("the lip sync price changed");
+      } }) })).actionId;
     } catch (error) {
       if (error instanceof StudioAdmissionHeld) ctx.hold(unit, "not_started", error.detail);
       else if (error instanceof StudioControllerRefused) ctx.hold(unit, "not_started", error.message);

@@ -38,7 +38,8 @@ import {
 } from "../../pipeline/src/hosted/studio/contract.ts";
 import { studioGateBinding } from "../../pipeline/src/hosted/studio/graph.ts";
 import { loadStudioReviewState, openStudioReviewVersion, prepareStudioDecision, recordStudioDecision } from "../../pipeline/src/hosted/studio/review.ts";
-import { enqueueStudioGeneration, executeStudioGeneration, loadStudioGenerationContext, type StudioGenerationClaim, type StudioGenerationRuntime } from "../../pipeline/src/hosted/studio/generation.ts";
+import { executeStudioGeneration, loadStudioGenerationContext, type StudioGenerationClaim, type StudioGenerationRuntime } from "../../pipeline/src/hosted/studio/generation.ts";
+import { enqueueFundedGeneration as enqueueStudioGeneration } from "../../pipeline/test/studio/funding.ts";
 import { publishStudioStartFrame, type StudioArtifactSigner } from "../../pipeline/src/hosted/studio/provider-asset.ts";
 import type { WorkflowBinding, WorkflowEvidence } from "../../pipeline/src/hosted/workflow-graph.ts";
 import { F3_ACCOUNT_ID, F3_OWNER_ID, F3_PRODUCTION_ID, F3_SHOT_IDS, type F3Seeded } from "../../pipeline/test/studio/fixtures/produce-production.ts";

@@ -15,7 +15,7 @@ import { loadStudioArtifacts, writeStudioArtifact } from "../../src/hosted/studi
 import { INTENT_UNIT, studioDigest, type StudioRuntime } from "../../src/hosted/studio/contract.ts";
 import { enqueueStudioGateAction, recompileStudioPlan, startStudioIntent } from "../../src/hosted/studio/controller.ts";
 import { commitStudioTransition, readStudioHead, readStudioPlanPointer, studioProduction, type StudioAddress } from "../../src/hosted/studio/controller-core.ts";
-import { enqueueStudioGeneration } from "../../src/hosted/studio/generation.ts";
+import { enqueueFundedGeneration as enqueueStudioGeneration } from "./funding.ts";
 import { advanceStudio, prepareStudioIntentContinuation, type StudioAdvanceRuntime } from "../../src/hosted/studio/loop.ts";
 import { STUDIO_GATE_RELEASE } from "../../src/hosted/studio/release-data.ts";
 import { readStudioReviewedRelease, STUDIO_RESUME_HOLD_FORMAT, studioResumeActPath, studioResumeHoldPath, type StudioResumeGate, type StudioResumeIntent } from "../../src/hosted/studio/resume-hold.ts";

@@ -33,6 +33,8 @@ import type { StudioProductionAct, StudioProductionBlocker, StudioProductionPort
 import { parseStudioGateActionPayload } from "./held-gates.ts";
 import { STUDIO_GATE_ACTION_KIND, STUDIO_GENERATE_ACTION_KIND, STUDIO_MEDIA_ACTION_KIND } from "./kind.ts";
 import { coverageKey, studioActCoverage, studioActUsedOnStep, studioAttemptHeld, studioPersonsAct, studioRetryNamesHold } from "./production-authority.ts";
+import { studioShotStepBudget } from "./production-price.ts";
+import { studioShotWork } from "./production-starts.ts";
 import { candidateAwaitsReview, readStudioProductionRead, stillRejectedByRound, type StudioProductionRead, type StudioProductionShotRead } from "./production-read.ts";
 import { studioStillRoundStage, studioTakeRoundStage } from "./production-rounds.ts";
 import { buildStudioSourceLedger, renderStudioReel, requestStudioReelReviewMedia, StudioReelUnavailable, type StudioReelStage } from "./reels.ts";
@@ -520,8 +522,13 @@ async function cutPassageStill(ctx: Context, shotId: string, source: StudioPassa
 /** Enqueues one generation under the authority that covers its step. A shot whose enqueue the engine refuses is left for a later act and the next shot is tried. */
 async function enqueue(ctx: Context, read: StudioProductionRead, shotId: string, artifact: "shot-still" | "take", steering: readonly string[] = []): Promise<boolean> {
   try {
-    const authority = await authorityFor(ctx, read, shotId, artifact === "take" ? "take" : "still");
-    const enqueued = await enqueueStudioGeneration(ctx.rt.db, ctx.address, { shotId, artifact, ...(steering.length === 0 ? {} : { steering }), authority }, { release: ctx.reads.release, ...(ctx.rt.clock === undefined ? {} : { clock: ctx.rt.clock }) });
+    const kind = artifact === "take" ? "take" : "still";
+    const authority = await authorityFor(ctx, read, shotId, kind);
+    const shot = read.shots.find((item) => item.shot.id === shotId)?.shot;
+    // Only generated work needs a price. Admission records the hold when no finite budget covers it.
+    const spendBudgetId = shot !== undefined && studioShotWork(shot, kind).mode === "transform"
+      ? null : await studioShotStepBudget(ctx.rt, ctx.address, read, shotId, kind);
+    const enqueued = await enqueueStudioGeneration(ctx.rt.db, ctx.address, { shotId, artifact, ...(steering.length === 0 ? {} : { steering }), authority, ...(spendBudgetId === null ? {} : { spendBudgetId }) }, { release: ctx.reads.release, ...(ctx.rt.clock === undefined ? {} : { clock: ctx.rt.clock }) });
     ctx.result.enqueued.push(enqueued.actionId);
     return true;
   } catch (error) {

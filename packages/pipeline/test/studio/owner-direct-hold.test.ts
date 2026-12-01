@@ -17,7 +17,8 @@ import { hostedActionPath, hostedProductionPath, ProductionRepository, type Acti
 import type { StudioMediaRequest, StudioMediaTransport, StudioRuntime } from "../../src/hosted/studio/contract.ts";
 import { outstandingStudioActions } from "../../src/hosted/studio/controller-core.ts";
 import { writeStudioArtifact } from "../../src/hosted/studio/artifact-store.ts";
-import { advanceStudioMediaJob, enqueueStudioMediaJob, studioMediaJobIdentity, type StudioMediaRuntime } from "../../src/hosted/studio/media-jobs.ts";
+import { advanceStudioMediaJob, studioMediaJobIdentity, type StudioMediaRuntime } from "../../src/hosted/studio/media-jobs.ts";
+import { enqueueFundedMediaJob as enqueueStudioMediaJob } from "./funding.ts";
 import { STUDIO_GATE_ACTION_KIND } from "../../src/hosted/studio/kind.ts";
 import { planStudioStudies, type StudioStudyJobPlan } from "../../src/hosted/studio/intent-generation.ts";
 import { afterStudioAct } from "../../src/hosted/studio/after-act.ts";
@@ -339,8 +340,9 @@ describe("owner direct study enqueue under a hold", () => {
     const w = await world();
     const epoch = await heldAndResumed(w);
     const shotPlan = await readStudioStageCallView(w.rt, address, person, "shot-plan", options);
+    if (shotPlan.startsDigest === undefined) throw new Error("the shot plan did not show its study price");
     const recorded = recording(w.db);
-    const { callId } = await studioStageCall({ ...w.rt, db: recorded.db } as StudioRuntime, address, { person, stageId: "shot-plan", call: "accept", viewDigest: shotPlan.viewDigest }, options) as { callId: string };
+    const { callId } = await studioStageCall({ ...w.rt, db: recorded.db } as StudioRuntime, address, { person, stageId: "shot-plan", call: "accept", viewDigest: shotPlan.viewDigest, startsDigest: shotPlan.startsDigest }, options) as { callId: string };
 
     // (a) The storyboard request is written by the accept's own commit, stamped with the hold id, and not released.
     const requestPath = studioStudyRequestPath(address, "storyboard");

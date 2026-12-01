@@ -24,6 +24,7 @@ import { createStudioQuoteSource } from "../../../cli/src/studio/quote-source.ts
 import { f1Policy, F1_PRODUCTION_ID } from "./fixtures/synthetic-production.ts";
 import { fixedAgentReadiness } from "./fixtures/readiness-port.ts";
 import { MemoryArtifacts } from "./fixtures/produce-flow.ts";
+import { fundBudget } from "./funding.ts";
 
 const accountId = "rights-admission";
 const productionId = F1_PRODUCTION_ID;
@@ -76,12 +77,13 @@ async function stack() {
  const catalog = loadProviderCatalog();
  const entry = catalog.entry("elevenLabs", model);
  if (!entry) throw new Error("the ElevenLabs entry is unavailable");
+ const spendBudgetId = await fundBudget(db, address);
  const leases: Lease[] = [];
  await db.transaction(async (tx) => {
   for (let n = 0; n < 4; n++) {
    const actionId = `voice-action-${n}`;
    const lease: Lease = { actionId, productionId, owner: "worker", claimId: `claim-${n}`, epoch: 1, expiresAtMs: now + 60_000 };
-   const action: Action = { id: actionId, productionId, kind: "studio.media", paid: false, payload: { operationClass: "final-voice" }, fingerprint: actionId, status: "running", epoch: 1, owner: lease.owner, claimId: lease.claimId, expiresAtMs: lease.expiresAtMs, createdAtMs: now, updatedAtMs: now, result: null };
+   const action: Action = { id: actionId, productionId, kind: "studio.media", paid: false, payload: { operationClass: "final-voice" }, fingerprint: actionId, status: "running", epoch: 1, owner: lease.owner, claimId: lease.claimId, expiresAtMs: lease.expiresAtMs, createdAtMs: now, updatedAtMs: now, result: null, spendBudgetId };
    tx.create(hostedActionPath(accountId, actionId), action);
    tx.create(hostedActionOperationIndexPath(accountId, actionId), emptyActionOperationIndex(productionId, actionId));
    leases.push(lease);

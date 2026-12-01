@@ -10,7 +10,9 @@ import { studioTakesAcceptStartItems, studioTakesSendBackStartItems } from "../p
 import { studioStartsOnStillWords, studioTakeMadeWithWords, studioTakeStateWords } from "../production-words.ts";
 import { studioPlayerMade, type StudioReviewRuntime } from "../review-media.ts";
 import { generationNames, studioNothingMade, type StudioBlock, type StudioStageMade } from "../stage-view.ts";
-import { genericStage, type StudioStageContext, type StudioStageModule, type StudioStartsItem } from "./generic.ts";
+import { genericStage, type StudioStageContext, type StudioStageModule, type StudioStartsContext, type StudioStartsItem } from "./generic.ts";
+import { studioAttemptHeld } from "../production-authority.ts";
+import { stage as sourcesStage } from "./sources.ts";
 
 const FRAME_MATCH = "technique-starts-on-still";
 export const TAKES_BEING_MADE = "The takes are being put together for you to watch.";
@@ -50,7 +52,17 @@ async function rowOf(ctx: StudioStageContext, read: Awaited<ReturnType<typeof re
 
 async function made(ctx: StudioStageContext): Promise<StudioStageMade> {
   const read = await readStudioProductionRead(ctx.rt, ctx.address, ctx.reads);
-  if (read.plan === null || !read.shots.some((item) => item.take.ok || routeHoldLineOf(read, item, "take") !== null)) return studioNothingMade();
+  if (read.plan === null) return studioNothingMade();
+  let heldTakes: Extract<StudioBlock, { type: "stills" }> | null = null;
+  if ((read.view.run?.attempts ?? []).some((attempt) => attempt.kind === "take" && studioAttemptHeld(attempt))) {
+    const sources = await sourcesStage.made(ctx);
+    const stills = sources.kind === "table" ? sources.blocks.find((block) => block.type === "stills") : undefined;
+    if (stills?.type === "stills") {
+      const cards = stills.cards.filter((card) => card.retry?.stageId === "takes");
+      if (cards.length > 0) heldTakes = { type: "stills", round: null, line: "Takes waiting to be tried again.", cards };
+    }
+  }
+  if (heldTakes === null && !read.shots.some((item) => item.take.ok || routeHoldLineOf(read, item, "take") !== null)) return studioNothingMade();
   const madeBy = ctx.madeBy ?? UNKNOWN_MAKER;
   const says = saysOf(read);
   const lipSyncHeld = studioLipSyncHeldLines(ctx.rt, read);
@@ -59,6 +71,7 @@ async function made(ctx: StudioStageContext): Promise<StudioStageMade> {
   const takeList: StudioBlock[] = taken.length === 0 ? [] : [{ type: "list", items: taken.map((item) => `${item.shot.id}: ${says.get(item.shot.id) ?? ""}`) }];
   const making: StudioBlock[] = taken.length === 0 ? [] : [{ type: "read", text: TAKES_BEING_MADE }];
   const blocks: StudioBlock[] = [
+    ...(heldTakes === null ? [] : [heldTakes]),
     ...lipSyncHeld.map((text): StudioBlock => ({ type: "read", text })),
     ...takeList,
     { type: "table", head: ["Shot", "Take", "Made with", "Starts on the still", "State"], rows: await Promise.all(read.shots.map((item) => rowOf(ctx, read, item))) },
@@ -74,7 +87,7 @@ async function made(ctx: StudioStageContext): Promise<StudioStageMade> {
 }
 
 /** What the call starts: Shot review's reads when an agent decides, or a take for each shot that carries a note. */
-async function starts(ctx: StudioStageContext, call: "accept" | "send_back" | "choose"): Promise<readonly StudioStartsItem[]> {
+async function starts(ctx: StudioStartsContext, call: "accept" | "send_back" | "choose"): Promise<readonly StudioStartsItem[]> {
   if (call === "choose") return [];
   const read = await readStudioProductionRead(ctx.rt, ctx.address, ctx.reads);
   if (read.plan === null) return [];

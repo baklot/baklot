@@ -78,6 +78,8 @@ describe("which stages a write touches", () => {
     expect(studioLiveTouchOf(`${production}/reviewChallenges/${b64("challenge-one")}/consumed/current`)).toBeNull();
     expect(studioLiveTouchOf(`${production}/invitations/inv_one`)).toEqual({ production: address, stages: "owner", kind: "team" });
     expect(studioLiveTouchOf(`${production}/changeRequests/${b64("one")}`)).toEqual({ production: address, stages: "owner", kind: "work" });
+    expect(STUDIO_LIVE_FAMILIES.animaticPrices).toMatchObject({ scope: "owner", kind: "work" });
+    expect(studioLiveTouchOf(`${production}/animaticPrices/current`)).toEqual({ production: address, stages: "owner", kind: "work" });
     expect(studioLiveTouchOf(`${production}/controller/current`)).toEqual({ production: address, stages: "all", kind: "work" });
     // Fail closed: a family nobody listed, or a path that names none, tells the owner alone.
     expect(studioLiveTouchOf(`${production}/a-new-family/one`)).toEqual({ production: address, stages: "owner", kind: "work" });
@@ -165,6 +167,42 @@ describe("the live feed around a database", () => {
       { seq: 1, at: AT, stages: "all", kinds: ["work"] },
       { seq: 2, at: AT, stages: "all", kinds: ["work"] },
     ]);
+  });
+
+  test("animatic price wake is registered and reaches only the owner", async () => {
+    const db = new MemoryStateDatabase();
+    const live = withStudioLiveFeed(db, { clock });
+    expect(STUDIO_LIVE_FAMILIES.animaticPrices).toMatchObject({ scope: "owner", kind: "work" });
+    await live.transaction(async (tx) => {
+      tx.set(`${production}/animaticPrices/current`, { ceilingMicros: 4000, allocations: [{ budgetId: "private" }] });
+    });
+    await live.flushLive();
+    const head = await readStudioLiveHead(db, address);
+    expect(studioLiveRead(head, 0, seeing("animatic")).events).toEqual([]);
+    expect(studioLiveRead(head, 0, new Set(loadStudioStageRegistry().inPhaseOrder.map((stage) => stage.id))).events).toEqual([]);
+    expect(studioLiveRead(head, 0, "all").events).toEqual([{ seq: 1, at: AT, stages: "all", kinds: ["work"] }]);
+  });
+
+  test("C-D: decision-price creates, replacements and deletions invalidate only the named stage without record data", async () => {
+    const db = new MemoryStateDatabase();
+    const live = withStudioLiveFeed(db, { clock });
+    const path = `${production}/decisionPrices/shot-review-choose`;
+    await live.transaction(async (tx) => { tx.create(path, { ceilingMicros: 3_000_000, secret: "private record" }); });
+    await live.flushLive();
+    await live.transaction(async (tx) => { tx.set(path, { ceilingMicros: 4_000_000, secret: "private replacement" }); });
+    await live.flushLive();
+    await live.transaction(async (tx) => { tx.delete(path); });
+    await live.flushLive();
+    await live.transaction(async (tx) => { tx.set(`${production}/decisionPrices/not-a-stage-accept`, { ceilingMicros: 5_000_000 }); });
+    await live.flushLive();
+    const head = await readStudioLiveHead(db, address);
+    const member = studioLiveRead(head, 0, seeing("shot-review"));
+    expect(member.events.map(({ stages, kinds }) => ({ stages, kinds }))).toEqual([
+      { stages: ["shot-review"], kinds: ["work"] }, { stages: ["shot-review"], kinds: ["work"] }, { stages: ["shot-review"], kinds: ["work"] },
+    ]);
+    expect(studioLiveRead(head, 0, seeing("sources")).events).toEqual([]);
+    expect(JSON.stringify(member)).not.toMatch(/ceilingMicros|private|3000000|4000000/);
+    expect(head.events.filter((event) => event.stages === "owner")).toHaveLength(4);
   });
 
   test("a transaction leaves an entry for each set of stages it wrote to, kinds that wrote the same stages together, and a read or a failed write leaves none", async () => {

@@ -220,9 +220,8 @@ export async function readStudioMediaStep(
 }
 
 /**
- * The first attempt of a unit that is not behind a step that has ended and has not been asked for again. A step that ended held or failed before
- * the person's newest Send back is passed over (the send back asked for it again); one that ended after it, or with no Send back, is the unit's
- * state. A step held with `submission_unknown` is never passed over: its reservation stands.
+ * The first attempt not answered by a later request. Failed or other retryable holds before a Send back are passed over.
+ * A price hold keeps its attempt for a newly confirmed request; an unknown submission keeps its reservation and cannot be retried.
  */
 export async function studioAudioFrontStep(
   db: StudioReader, address: StudioAddress, unit: StudioAudioUnit, owedAt: number | null,
@@ -231,13 +230,13 @@ export async function studioAudioFrontStep(
     const step = await readStudioMediaStep(db, address, { unit: unit.mediaUnit, operationClass: unit.operationClass, attempt });
     if (step.kind === "none" || step.kind === "in_flight") return { attempt, step };
     if (step.kind === "result") continue;
-    if (owedAt !== null && step.at < owedAt && (step.kind === "failed" || step.retryable)) continue;
+    if (owedAt !== null && step.at < owedAt && (step.kind === "failed" || (step.retryable && step.reason !== "spend_refused"))) continue;
     return { attempt, step };
   }
   return { attempt: unit.nextAttempt + 50, step: { kind: "failed", detail: "Every attempt of this step has been used.", at: 0 } };
 }
 
-export const STUDIO_AUDIO_NO_PRICE = "No price was confirmed for this make. Set a spending limit, then accept or send back again so the price is shown first.";
+export const STUDIO_AUDIO_NO_PRICE = "No price was confirmed for this make. Set a spending limit, then confirm the Make again price on this stage.";
 
 /** The decisions of a production's review, as budget resolution reads them. */
 export type StudioReviewedDecisions = StudioReviewState;
@@ -253,17 +252,25 @@ export function studioDecisionPriceActs(review: StudioReviewedDecisions | null, 
     .map((decision) => ({ budgetId: studioCallBudgetId("decision", decision.challengeId), at: decision.createdAt }));
 }
 
-/** The newest act, and its budget when that record confirms a finite ceiling. An older act's budget is never taken in its place. */
+/** The newest act's finite budget. Different budgets at the newest instant are ambiguous; an older act never supplies a fallback. */
 export async function studioNewestFiniteBudget(db: StudioReader, address: StudioAddress, acts: readonly StudioPriceAct[]): Promise<string | null> {
-  // Acts in one instant: the later one listed wins (an input stage listed after another is decided after it).
-  const newest = acts.map((act, index) => ({ act, index })).sort((x, y) => y.act.at.localeCompare(x.act.at) || y.index - x.index)[0]?.act;
-  return newest === undefined ? null : readStudioFiniteCallBudgetId(db, address, newest.budgetId);
+  let newest: StudioPriceAct | undefined;
+  let ambiguous = false;
+  for (const act of acts) {
+    if (newest === undefined || act.at > newest.at) {
+      newest = act;
+      ambiguous = false;
+    } else if (act.at === newest.at && act.budgetId !== newest.budgetId) {
+      ambiguous = true;
+    }
+  }
+  return newest === undefined || ambiguous ? null : readStudioFiniteCallBudgetId(db, address, newest.budgetId);
 }
 
 /**
  * The budget a paid make draws on: the Send back that asked for the unit, else the newest act that confirmed a price on one of the stage's
- * input stages (an Accept, or for a decision stage such as the screening, the passkey decision). Null when that act confirmed no finite
- * ceiling (no limit set, nothing priced, or a price that could not be bounded), which holds the make.
+ * input stages (an Accept, or for a decision stage such as the screening, the passkey decision). A missing finite ceiling or a tie between
+ * different budgets holds the make.
  */
 export async function studioAudioConfirmedBudget(db: StudioReader, address: StudioAddress, stage: StudioAudioStage, owedCallId: string | null, review: StudioReviewedDecisions | null = null): Promise<string | null> {
   if (owedCallId !== null) return readStudioFiniteCallBudgetId(db, address, studioCallBudgetId("stage_call", owedCallId));

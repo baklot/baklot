@@ -10,6 +10,8 @@ import { loadProviderCatalog, type ProviderCatalog } from "../../src/hosted/prov
 import { admitStudioRequest, StudioAdmissionHeld, type StudioAdmissionFacts, type StudioSelectionPlan } from "../../src/hosted/studio/admission.ts";
 import type { StudioGenerationRequest, StudioMediaRequest } from "../../src/hosted/studio/contract.ts";
 import { studioRequestShape } from "../../src/hosted/studio/request-shape.ts";
+import { hostedActionPath, type Action } from "../../src/hosted/production-state.ts";
+import { fundBudget } from "./funding.ts";
 
 const ACCOUNT = "shape-account";
 const catalog = loadProviderCatalog();
@@ -20,8 +22,11 @@ function entry(provider: string, model: string): CatalogEntry {
  return found;
 }
 
-function scenario(entries: readonly CatalogEntry[], draft: StudioGenerationRequest | StudioMediaRequest, pin?: ModelRef | { readonly identity: string }) {
+async function scenario(entries: readonly CatalogEntry[], draft: StudioGenerationRequest | StudioMediaRequest, pin?: ModelRef | { readonly identity: string }) {
  const db = new MemoryStateDatabase();
+ const spendBudgetId = await fundBudget(db, { accountId: ACCOUNT, productionId: "film" });
+ const action: Action = { id: "action", productionId: "film", kind: "studio.generate", paid: false, payload: {}, fingerprint: "fixture", status: "running", epoch: 1, owner: "worker", claimId: "claim", expiresAtMs: 1000, createdAtMs: 0, updatedAtMs: 0, result: null, spendBudgetId };
+ await db.transaction(async (tx) => { tx.set(hostedActionPath(ACCOUNT, action.id), action); });
  const models = entries.map(({ provider, model }) => ({ provider, model }));
  const scoped: ProviderCatalog = { revision: catalog.revision, entries, entry: (provider, model) => entries.find((item) => item.provider === provider && item.model === model), forClass: (operationClass) => entries.filter((item) => item.operationClasses.includes(operationClass)) };
  const funds = { availableMicroUsd: 1_000_000, breached: false };
@@ -55,7 +60,7 @@ const take: StudioGenerationRequest = { schemaVersion: 1, operationClass: "shot-
 const music: StudioMediaRequest = { schemaVersion: 1, operationClass: "score", provider: "kie", model: "suno/v6", kind: "music", brief: "Strings", title: "Scene", durationSeconds: 10.5, instrumental: true };
 
 test("shot admission skips a cheaper KIE take outside its documented duration", async () => {
- const s = scenario([entry("kie", "kling-3.0/video"), entry("oxen", "wan-v3-0-video")], take);
+ const s = await scenario([entry("kie", "kling-3.0/video"), entry("oxen", "wan-v3-0-video")], take);
  const chosen = await admitStudioRequest(s.input);
  expect({ provider: chosen.chosen.provider, model: chosen.chosen.model }).toEqual({ provider: "oxen", model: "wan-v3-0-video" });
  expect(s.prepared.map((request) => request.provider)).toEqual(["oxen"]);
@@ -66,7 +71,7 @@ test("shot admission skips a cheaper KIE take outside its documented duration", 
 });
 
 test("an identity pin chooses a compatible offer of that identity and no other model", async () => {
- const s = scenario([entry("atlasCloud", "suno/chirp-v6"), entry("kie", "suno/v6"), entry("kie", "suno/v6_mini")], music, { identity: "suno-v6" });
+ const s = await scenario([entry("atlasCloud", "suno/chirp-v6"), entry("kie", "suno/v6"), entry("kie", "suno/v6_mini")], music, { identity: "suno-v6" });
  const chosen = await admitStudioRequest(s.input);
  expect({ provider: chosen.chosen.provider, model: chosen.chosen.model }).toEqual({ provider: "kie", model: "suno/v6" });
  expect(s.prepared.map(({ provider, model }) => [provider, model])).toEqual([["kie", "suno/v6"]]);
@@ -82,7 +87,7 @@ test("same-model video admission compares both fitting offers and follows their 
   { kie: 377_500, atlas: 560_000, provider: "kie", model: "kling-3.0/video", maximum: 377_500 },
   { kie: 600_000, atlas: 560_000, provider: "atlasCloud", model: "kwaivgi/kling-v3.0-pro/image-to-video", maximum: 560_000 },
  ]) {
-  const s = scenario(offers, request, { identity: "kling-3.0" });
+  const s = await scenario(offers, request, { identity: "kling-3.0" });
   const quoted: string[] = [];
   const prepared = await admitStudioRequest({
    ...s.input,
@@ -100,7 +105,7 @@ test("same-model video admission compares both fitting offers and follows their 
 });
 
 test("a pinned incompatible offer holds even if another route can serve the shot", async () => {
- const s = scenario([entry("kie", "kling-3.0/video"), entry("oxen", "wan-v3-0-video")], take, { provider: "kie", model: "kling-3.0/video" });
+ const s = await scenario([entry("kie", "kling-3.0/video"), entry("oxen", "wan-v3-0-video")], take, { provider: "kie", model: "kling-3.0/video" });
  try { await admitStudioRequest(s.input); throw new Error("pin unexpectedly selected"); }
  catch (error) {
   expect(error).toBeInstanceOf(StudioAdmissionHeld);
@@ -127,7 +132,7 @@ function policyEntries(models: readonly string[], identities: readonly string[] 
 
 test("an unavailable cheaper result route is skipped before quote and the cheapest remaining eligible model wins", async () => {
  const models = ["a-cheap", "b-dearer", "c-eligible"];
- const s = scenario(policyEntries(models), policyStill);
+ const s = await scenario(policyEntries(models), policyStill);
  if (s.input.plan.status !== "ready") throw new Error("missing selection plan");
  const plan = {
   ...s.input.plan, draft: {
@@ -165,7 +170,7 @@ test("an unavailable cheaper result route is skipped before quote and the cheape
 
 test("all unavailable result routes hold with each candidate's refusal and no quote or reservation", async () => {
  const models = ["a", "b", "c", "d"];
- const s = scenario(policyEntries(models), policyStill);
+ const s = await scenario(policyEntries(models), policyStill);
  const attempted: string[] = [];
  const quote = async () => { throw new Error("unavailable routes must not be quoted"); };
  let held: unknown;
@@ -193,7 +198,7 @@ test("all unavailable result routes hold with each candidate's refusal and no qu
 
 test("an unavailable exact pin holds instead of falling back to a permitted model", async () => {
  const models = ["a-pinned", "b-other"];
- const s = scenario(policyEntries(models), policyStill, { provider: "fal", model: models[0]! });
+ const s = await scenario(policyEntries(models), policyStill, { provider: "fal", model: models[0]! });
  const attempted: string[] = [];
  let held: unknown;
  try {
@@ -213,7 +218,7 @@ test("an unavailable exact pin holds instead of falling back to a permitted mode
 
 test("an identity pin skips its unavailable offer but never falls through to a different identity", async () => {
  const models = ["a-unavailable", "b-available", "c-other"];
- const s = scenario(policyEntries(models, ["same", "same", "other"]), policyStill, { identity: "same" });
+ const s = await scenario(policyEntries(models, ["same", "same", "other"]), policyStill, { identity: "same" });
  const attempted: string[] = [];
  const prepared = await admitStudioRequest({
   ...s.input, requestShape: null, prepare: async (request) => {
@@ -226,7 +231,7 @@ test("an identity pin skips its unavailable offer but never falls through to a d
  expect(prepared.chosen).toMatchObject({ provider: "fal", model: "b-available" });
  expect(s.quoted.map((item) => item.model)).toEqual(["b-available"]);
 
- const heldCase = scenario(policyEntries(models, ["same", "same", "other"]), policyStill, { identity: "same" });
+ const heldCase = await scenario(policyEntries(models, ["same", "same", "other"]), policyStill, { identity: "same" });
  const heldAttempts: string[] = [];
  let held: unknown;
  try {
@@ -247,7 +252,7 @@ test("an identity pin skips its unavailable offer but never falls through to a d
 
 test("another hold or any unexpected preparation or quote exception propagates unchanged", async () => {
  for (const failure of [new Error("preparation failed"), new StudioAdmissionHeld("spend_refused", "budget moved")]) {
-  const s = scenario(policyEntries(["a", "b"]), policyStill);
+  const s = await scenario(policyEntries(["a", "b"]), policyStill);
   const attempted: string[] = [];
   await expect(admitStudioRequest({
    ...s.input, requestShape: null, prepare: async (request) => {
@@ -258,14 +263,14 @@ test("another hold or any unexpected preparation or quote exception propagates u
   expect(attempted).toEqual(["a"]);
   expect(s.quoted).toEqual([]);
  }
- const s = scenario(policyEntries(["a", "b"]), policyStill);
+ const s = await scenario(policyEntries(["a", "b"]), policyStill);
  const failure = new StudioAdmissionHeld("route_unavailable", "quote source failure");
  await expect(admitStudioRequest({ ...s.input, requestShape: null, quote: async () => { throw failure; } })).rejects.toBe(failure);
  expect(s.prepared.map((item) => item.model)).toEqual(["a"]);
 });
 
 test("a remaining quote failure keeps its hold reason and also names the unavailable route", async () => {
- const s = scenario(policyEntries(["a-unavailable", "b-unquoted"]), policyStill);
+ const s = await scenario(policyEntries(["a-unavailable", "b-unquoted"]), policyStill);
  let held: unknown;
  try {
   await admitStudioRequest({
@@ -291,7 +296,7 @@ test("3D candidates remain held before preparation and quote until a safe mesh c
   }
  };
  const draft: StudioMediaRequest = { schemaVersion: 1, operationClass: "model-3d", provider: "fal", model: "mesh", kind: "mesh", images: [{ artifactId: "still", revision: 1, digest: `sha256:${"a".repeat(64)}`, mediaType: "image/png", durationSeconds: null }], textured: true };
- const s = scenario([mesh], draft);
+ const s = await scenario([mesh], draft);
  let held: unknown;
  try { await admitStudioRequest({ ...s.input, requestShape: null }); } catch (error) { held = error; }
  expect(held).toBeInstanceOf(StudioAdmissionHeld);

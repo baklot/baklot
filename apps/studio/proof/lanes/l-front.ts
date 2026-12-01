@@ -99,5 +99,8 @@ export async function run(stack: LaneStack): Promise<readonly string[]> {
   const sibling = await defaultsShown(page);
   requireThat(sibling.story === PODCAST_STORY && sibling.medium === "audio", `a new production in ${SHOW} starts at story "${sibling.story}" and medium "${sibling.medium}", not factual essay and Sound only`);
   lines.push(`defaults: in ${SHOW}, a new production starts at its episode's story (${PODCAST_STORY}) and Sound only`);
+  const external = stack.session.nonLoopbackRequests().length + stack.local.vendor.refused();
+  requireThat(external === 0, `the lane made ${external} non-loopback requests`);
+  lines.push(`network: ${external} non-loopback requests`);
   return lines;
 }

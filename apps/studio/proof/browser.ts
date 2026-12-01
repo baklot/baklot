@@ -212,9 +212,10 @@ export async function assertPasskey(
   page: Page,
   challenge: string,
   userVerification: UserVerificationRequirement = "required",
+  credentialId?: string,
 ): Promise<Record<string, unknown>> {
   return page.evaluate(
-    async ({ challengeBase64Url, uv }) => {
+    async ({ challengeBase64Url, uv, credentialId: allowed }) => {
       const fromBase64Url = (value: string): ArrayBuffer => {
         const padded = value.replace(/-/g, "+").replace(/_/g, "/").padEnd(Math.ceil(value.length / 4) * 4, "=");
         const binary = atob(padded);
@@ -232,6 +233,8 @@ export async function assertPasskey(
         publicKey: {
           challenge: fromBase64Url(challengeBase64Url),
           userVerification: uv,
+          // One virtual authenticator serves every lane of a run and keeps each credential it enrolled: a caller that just enrolled one names it, so the browser never picks an earlier stack's.
+          ...(allowed === null ? {} : { allowCredentials: [{ type: "public-key" as const, id: fromBase64Url(allowed) }] }),
           timeout: 300_000,
         },
       });
@@ -251,6 +254,6 @@ export async function assertPasskey(
         },
       };
     },
-    { challengeBase64Url: challenge, uv: userVerification },
+    { challengeBase64Url: challenge, uv: userVerification, credentialId: credentialId ?? null },
   );
 }

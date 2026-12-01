@@ -18,7 +18,7 @@ import { createStudioCommission, type CreateStudioCommissionInput } from "./comm
 import { deliverStudioJournalAct } from "./act-journal.ts";
 import { readStudioActJournal, type StudioActToken } from "./act-journal-store.ts";
 import { assertStudioWorkActive } from "./resume-hold.ts";
-import { fenceStudioWorkDatabase, type StudioAddress, type StudioReader } from "./controller-core.ts";
+import { asJson, fenceStudioWorkDatabase, type StudioAddress, type StudioReader } from "./controller-core.ts";
 import { acceptStudioProposal, loadStudioProposal, rejectStudioProposal, requestStudioChange, studioProposalPreview, type DecideStudioProposalInput, type RequestStudioChangeInput, type RequestStudioChangeResult } from "./change.ts";
 import { STUDIO_GATE_RELEASE } from "./release-data.ts";
 import { assertStudioAccessCurrent, type StudioAccess } from "./access.ts";
@@ -35,10 +35,14 @@ import { effectiveStageDefinition, loadStudioStageRegistry } from "./stage-regis
 import { readStudioHomeView, readStudioProductionFrame, readStudioStageCallView, readStudioStageView, type StageId, type StudioHomeView, type StudioProductionFrameView, type StudioStageView, type StudioStageViewOptions } from "./stage-view.ts";
 import { studioStageModuleFor } from "./stages/modules.ts";
 import { isStudioEditorialStage, newStudioCallBudget, STUDIO_EDITORIAL_PRICE_LINE, studioCallBudgetId } from "./call-budget.ts";
-import { studioCallStartsDetailed } from "./starts.ts";
+import { readStudioDecisionPrice, studioDecisionPriceHolds, studioDecisionPricePath, studioDecisionPriceQuote, type StudioDecisionPrice } from "./decision-price.ts";
+import { studioEscalationConsentMaximum, studioEscalationConsentPath, type StudioEscalationConsent } from "./escalation.ts";
 import { readAgentExecutor } from "./agent-executor.ts";
-import { assertStudioPriceFence, readStudioPreparedPrice, studioDecisionPriceUnconfirmed, studioPreparedPriceWrite, studioPriceFence } from "./price-fence.ts";
-import { readStudioReviewChallenge, type PreparedStudioDecision, type StudioCandidateDecisionBinding, type StudioDecisionWritePreparation } from "./review.ts";
+import { assertStudioPriceFence, readStudioPreparedPrice, studioDecisionPriceUnconfirmed, studioPreparedPriceWrite, studioPriceFence, type StudioPreparedConsumes } from "./price-fence.ts";
+import { studioSendBackNotesDigest } from "./production-stage-support.ts";
+import { studioCallStartsDetailed, studioEditorialCandidateStartsDetailed, studioReviewRoundKey } from "./starts.ts";
+import type { StudioPricedItem } from "./ceiling-types.ts";
+import { readStudioReviewChallenge, type PreparedStudioDecision, type StudioCandidateDecisionBinding, type StudioDecisionExtraWrite, type StudioDecisionWritePreparation } from "./review.ts";
 import { recordStaleDecisionRefusal } from "./review-refusals.ts";
 import {
  assertStudioProposalConsent,
@@ -103,6 +107,10 @@ export async function studioStageCall(rt: StudioRuntime, address: StudioAddress,
  const view = await readStudioStageCallView(rt, address, input.person, input.stageId, options);
  if (input.startsDigest !== undefined && input.startsDigest !== (view.startsDigest ?? null)) throw new StudioStageCallRefused("price_changed", "the price this call showed has changed");
  if (view.viewDigest !== input.viewDigest) throw new StudioStageCallRefused("view_changed", "the stage changed while it was being read");
+ const displayedCeiling = input.call === "accept" ? view.startsCeilings?.accept : view.startsCeilings?.sendBack;
+ const confirmed = view.startsDigest !== undefined && input.startsDigest === view.startsDigest;
+ if (typeof displayedCeiling === "number" && !confirmed && (input.call === "accept" ? view.startsMediaWork?.accept : view.startsMediaWork?.sendBack) !== false)
+  throw new StudioStageCallRefused("price_unconfirmed", "Confirm the price shown before making this call.");
  const agent = await readStageAgentState(rt.db, address, input.stageId);
  if (input.call === "send_back" && isStudioEditorialStage(input.stageId)
   && (await readAgentExecutor(rt.db, address.accountId)).choice === "studio") {
@@ -120,14 +128,19 @@ export async function studioStageCall(rt: StudioRuntime, address: StudioAddress,
   if (input.call === "accept" || input.stageId !== "bridges") assertStageCallReady(view);
   const ports = rt.agentReviewSource === undefined ? undefined : { reviewSource: rt.agentReviewSource };
   const ceiling = input.call === "accept" ? view.startsCeilings?.accept : view.startsCeilings?.sendBack;
-  const candidate = { person: input.person, ...input.candidate, expectedEpoch,
-   ...(editorial ? { ceilingMicros: typeof ceiling === "number" ? ceiling : null } : {}),
+  const preview = editorial && typeof ceiling === "number" ? await studioEditorialCandidateStartsDetailed(rt, address, input.stageId) : null;
+  const which = input.call === "accept" ? "accept" : "sendBack";
+  if (preview !== null && preview.ceilings[which] !== ceiling) throw new StudioStageCallRefused("price_changed", "the price this call showed has changed");
+  const candidate = {
+   person: input.person, ...input.candidate, expectedEpoch,
+   ...(editorial ? { ceilingMicros: typeof ceiling === "number" ? ceiling : null, pricedItems: preview?.pricedWork?.[which].items ?? [] } : {}),
    guard: async (reader: StudioReader) => {
     if (input.call === "accept" || input.stageId !== "bridges") await assertStageCallReviewMediaCurrent(reader, address, view);
     if (input.stageId === "bridges" && input.call === "send_back") await assertTransitionsRevisionAllowed(reader, rt.db, address);
     if (editorial) await assertStudioPriceFence(reader, address, priceFence);
    },
-   ...(ports === undefined ? {} : { ports }) };
+   ...(ports === undefined ? {} : { ports })
+  };
   if (input.call === "send_back") {
    const sent = await sendBackStudioAgentCandidate(rt, address, candidate);
    await deliverAcceptedAct(rt, address, sent.token, sent.epoch);
@@ -138,10 +151,15 @@ export async function studioStageCall(rt: StudioRuntime, address: StudioAddress,
   await deliverAcceptedAct(rt, address, accepted.token, accepted.epoch);
   return { callId: null };
  }
+ const which = input.call === "accept" ? "accept" : "sendBack";
+ const shown = view.startsCeilings?.[which] ?? null;
+ const preview = view.imported !== true && typeof shown === "number" ? await studioCallStartsDetailed(rt, address, input.stageId) : null;
+ if (preview !== null && preview.ceilings[which] !== shown) throw new StudioStageCallRefused("price_changed", "the price this call showed has changed");
  const callInput = {
   person: input.person, call: input.call, clientViewDigest: input.viewDigest, view, expectedEpoch,
   // The amount the page showed is the price the call is confirmed at: the work it starts counts against it.
   ceilingMicros: (input.call === "accept" ? view.startsCeilings?.accept : view.startsCeilings?.sendBack) ?? null,
+  pricedItems: preview?.pricedWork?.[which].items ?? [],
   guard: async (tx: StateTransaction) => {
    await assertStudioPriceFence(tx, address, priceFence);
    const current = await readStageAgentState(tx, address, input.stageId);
@@ -402,20 +420,43 @@ export async function studioPrepareStageDecision(rt: StudioRuntime, address: Stu
  // The price this decision was prepared under travels with its challenge to the passkey step that records it: the fence of the
  // settings it stood on, and the amount the page showed, which the work the decision starts then counts against. It is written
  // through the work-fenced database, so a pause or archive that commits first refuses the write and leaves nothing under the production.
- const shownCeiling = (input.call === "accept" ? view.startsCeilings?.accept : view.startsCeilings?.sendBack) ?? null;
- // A person may only record a decision whose price they were shown, and a price that could not be bounded is no price: an
- // approver's page hides prices, and the owner's preview of one is not theirs to confirm.
- // What an approver would start is read from the enumerator itself, not from a page they never saw: every paid start, priced or not.
- const approverStartsPaid = member === undefined ? false : (await studioCallStartsDetailed(rt, address, input.stageId))?.startsPaidWork[input.call === "accept" ? "accept" : "sendBack"] ?? false;
+ const shownCeiling = input.call === "choose" ? null : (input.call === "accept" ? view.startsCeilings?.accept : view.startsCeilings?.sendBack) ?? null;
+ if (member === undefined && typeof shownCeiling === "number" && (view.startsDigest === undefined || input.startsDigest !== view.startsDigest))
+  throw new StudioStageCallRefused("price_unconfirmed", PRICE_UNCONFIRMED);
+ // A person may only record a decision whose price an owner was shown, and a price that could not be bounded is no price. What a decision
+ // would start is read from the enumerator itself, not from a page a member never saw: every paid start, priced or not. A member's decision
+ // that starts paid work is recorded only under the finite price the owner confirmed for exactly this stage, call, choice and work, which
+ // the recording spends (decision-price.ts). One that starts none stands on nothing.
+ const quote = await studioDecisionPriceQuote(rt, address, { stageId: input.stageId, call: input.call, choice, reads: options.reads });
+ let ownerPrice: StudioDecisionPrice | null = null;
+ let consumes: StudioPreparedConsumes | undefined;
+ if (member !== undefined) {
+ if (quote.startsPaid) {
+  ownerPrice = await readStudioDecisionPrice(rt.db, address, input.stageId, input.call);
+  const notesDigest = input.call === "send_back" ? studioSendBackNotesDigest(notes) : undefined;
+  if (!studioDecisionPriceHolds(ownerPrice, { stageId: input.stageId, call: input.call, choice, whatDigest: quote.whatDigest, fence: priceFence, epoch: fenced.epoch })
+   || (input.call === "send_back" && (quote.notesDigest === undefined || quote.notesDigest !== notesDigest))) throw new StudioStageCallRefused("price_unconfirmed", PRICE_UNCONFIRMED);
+  consumes = { kind: "owner_price", stageId: input.stageId, call: input.call, whatDigest: quote.whatDigest, round: quote.round, ...(notesDigest === undefined ? {} : { notesDigest }) };
+ } else consumes = { kind: "free" };
+ }
  if (isStudioEditorialStage(input.stageId) && handlerCall === "send_back"
-  && (await readAgentExecutor(rt.db, address.accountId)).choice === "studio" && view.startsPaidWork?.sendBack !== false
-  && (member !== undefined || typeof shownCeiling !== "number" || view.startsDigest === undefined || input.startsDigest !== view.startsDigest))
-  throw new StudioStageCallRefused("price_unconfirmed", STUDIO_EDITORIAL_PRICE_LINE, STUDIO_EDITORIAL_PRICE_LINE);
- if (studioDecisionPriceUnconfirmed({ shown: shownCeiling, approverStartsPaidWork: approverStartsPaid })) throw new StudioStageCallRefused("price_unconfirmed", PRICE_UNCONFIRMED);
+ && (await readAgentExecutor(rt.db, address.accountId)).choice === "studio" && view.startsPaidWork?.sendBack !== false
+ && (member !== undefined || typeof shownCeiling !== "number" || view.startsDigest === undefined || input.startsDigest !== view.startsDigest))
+ throw new StudioStageCallRefused("price_unconfirmed", STUDIO_EDITORIAL_PRICE_LINE, STUDIO_EDITORIAL_PRICE_LINE);
+ if (studioDecisionPriceUnconfirmed({ shown: shownCeiling })) throw new StudioStageCallRefused("price_unconfirmed", PRICE_UNCONFIRMED);
  const remember = async <T extends PreparedStudioDecision>(decision: T): Promise<T> => {
-  const write = studioPreparedPriceWrite(address, decision.challengeId, { fence: priceFence, ceilingMicros: shownCeiling });
-  await fencedDb.transaction(async (tx) => { tx.set(write.path, write.value); });
-  return decision;
+ // An escalation's choice is priced at its signed maximum, read from the consent its challenge was prepared with: never the send back's price.
+ const chosen = input.call === "choose" ? await studioEscalationConsentMaximum(rt.db, address, decision.challengeId) : null;
+ if (ownerPrice !== null && input.call === "choose" && chosen !== ownerPrice.ceilingMicros) throw new StudioStageCallRefused("price_changed", "the price this call showed has changed");
+ const ceilingMicros = input.call === "choose" ? chosen : ownerPrice !== null ? ownerPrice.ceilingMicros : shownCeiling;
+ if (input.call === "choose" && chosen !== quote.ceiling) throw new StudioStageCallRefused("price_changed", "the price this call showed has changed");
+ const challenge = await readStudioReviewChallenge(rt.db, address, decision.challengeId);
+ if (challenge === null) throw new StateConflict("prepared decision has no challenge");
+ // Some stages open their review version while preparing the challenge, after the price was confirmed.
+ const preparedRound = await studioReviewRoundKey(rt.db, address, challenge.challenge.stage);
+ const write = studioPreparedPriceWrite(address, decision.challengeId, { fence: priceFence, ceilingMicros, round: preparedRound, items: ownerPrice?.items ?? quote.items, ...(consumes === undefined ? {} : { consumes }) });
+ await fencedDb.transaction(async (tx) => { tx.set(write.path, write.value); });
+ return decision;
  };
  if (member !== undefined && handler.id === "greenlight") {
   return remember(await prepareStudioGreenlight(fencedDb, address, {
@@ -500,14 +541,45 @@ async function recordStageDecision(rt: StudioRuntime, address: StudioAddress, in
   if (member === undefined && input.candidate === undefined && (await readStageAgentState(reader, address, input.stageId)).candidate?.state === "current") throw new StudioStageCallRefused("view_changed", "a candidate is waiting for this decision");
   if (prepared?.call === "accept") assertStageNotesCanAccept(await decisionNotes(reader, address, input.stageId, undefined, decisionCandidate));
   const own = candidateWrites === undefined ? [] : await candidateWrites(reader, decisions);
-  // The work this decision starts counts against the amount it was confirmed at, one budget for the challenge however many decisions it records.
-  const budget = preparedPrice?.ceilingMicros == null ? null : newStudioCallBudget(address, studioCallBudgetId("decision", input.challengeId), preparedPrice.ceilingMicros);
+  // A member's decision stands on the owner's confirmed price, spent here by this one decision: a challenge prepared before the owner confirmed
+  // first, or a confirmation another decision already spent, records nothing. The record is read here, in the transaction that deletes it.
+  const spent: StudioDecisionExtraWrite[] = (["accept", "send_back", "choose"] as const).map((call) => ({ path: studioDecisionPricePath(address, input.stageId, call), remove: true }));
+  let pricedItems: readonly StudioPricedItem[] = preparedPrice?.items ?? [];
+  let confirmedPrice: StudioDecisionPrice | null = null;
+  const reviewStage = decisions[0]?.stage;
+  const round = reviewStage === undefined ? null : await studioReviewRoundKey(reader, address, reviewStage);
+  if (typeof preparedPrice?.ceilingMicros === "number" && preparedPrice.round !== round) throw new StudioStageCallRefused("price_unconfirmed", PRICE_UNCONFIRMED);
+  if (member !== undefined) {
+   const consumes = preparedPrice?.consumes;
+   if (consumes === undefined) throw new StudioStageCallRefused("price_unconfirmed", PRICE_UNCONFIRMED);
+   if (consumes.kind === "owner_price") {
+    const record = await readStudioDecisionPrice(reader, address, consumes.stageId, consumes.call);
+    if (record === null || consumes.stageId !== input.stageId || record.whatDigest !== consumes.whatDigest || record.ceilingMicros !== preparedPrice?.ceilingMicros || record.fence !== preparedPrice.fence || record.authorizedEpoch !== decisionEpoch || record.round !== consumes.round || (record.round !== null && record.round !== round) || decisions.some((decision) => decision.stage !== reviewStage)) throw new StudioStageCallRefused("price_unconfirmed", PRICE_UNCONFIRMED);
+    if (consumes.call === "send_back" && (consumes.notesDigest === undefined || consumes.notesDigest !== studioSendBackNotesDigest(await decisionNotes(reader, address, input.stageId)))) throw new StudioStageCallRefused("price_unconfirmed", PRICE_UNCONFIRMED);
+    pricedItems = record.items;
+    confirmedPrice = record;
+   }
+  }
+  // The decision's budget buys exactly the itemised, non-held work the owner confirmed.
+  const budget = typeof preparedPrice?.ceilingMicros === "number" ? newStudioCallBudget(address, studioCallBudgetId("decision", input.challengeId), preparedPrice.ceilingMicros, pricedItems) : null;
+  const firstDecision = decisions[0];
+  if (budget !== null && (firstDecision === undefined || prepared === null)) throw new StateConflict("priced decision has no decision provenance");
+  const escalation = currentChallenge?.challenge.stage === "escalation"
+   ? await reader.get<StudioEscalationConsent>(studioEscalationConsentPath(address, input.challengeId)) : null;
+  if (budget !== null && currentChallenge?.challenge.stage === "escalation" && escalation === null) throw new StateConflict("priced escalation has no choice provenance");
+  const budgetValue = budget === null ? null : {
+   ...budget.value, confirmedBy: confirmedPrice?.person.accountId ?? address.accountId,
+   confirmedAt: confirmedPrice?.at ?? firstDecision!.createdAt, round: preparedPrice?.round ?? null,
+   confirmedRound: confirmedPrice === null ? preparedPrice?.round ?? null : confirmedPrice.round,
+   stageId: input.stageId, authorizedEpoch: decisionEpoch, decisionKind: escalation === null ? prepared!.call : "choose",
+   choice: confirmedPrice?.choice ?? escalation?.choiceId ?? null, subjects: decisions.map((decision) => decision.subject),
+  };
   const approval = input.stageId === "shot-plan" && prepared?.call === "accept"
    ? decisions.find((decision) => decision.stage === "plan" && decision.subject.kind === "production" && decision.decision === "approve") : undefined;
   const listening = approval === undefined ? null : await prepareStudioListeningAcceptance(reader, address, {
    kind: "decision", stageId: "shot-plan", id: approval.id, budgetId: budget?.value.budgetId ?? null,
   });
-  return [...own, ...(budget === null ? [] : [{ path: budget.path, value: { ...budget.value }, create: true }]),
+  return [...own, ...spent, ...(budget === null ? [] : [{ path: budget.path, value: asJson(budgetValue), create: true }]),
    ...(listening === null ? [] : [{ path: listening.path, value: { ...listening.value }, create: false }])];
  };
  const prepareWrites = Object.assign(prepareDecisionWrites, { stageId: input.stageId });

@@ -1,4 +1,5 @@
 import { randomUUID } from "node:crypto";
+import { fundBudget } from "../../../packages/pipeline/test/studio/funding.ts";
 import { emptyActionOperationIndex, hostedActionOperationIndexPath, OperationRepository } from "../../../packages/pipeline/src/hosted/operation-state.ts";
 import { hostedActionPath, hostedProductionPath, type Action, type Lease, type Production, type StateDatabase } from "../../../packages/pipeline/src/hosted/production-state.ts";
 import { PROVIDER_RECORDS } from "../../../packages/core/src/provider-records.ts";
@@ -22,11 +23,12 @@ export async function addUnknownRuns(db: StateDatabase, input: { readonly accoun
  const production = await db.get<Production>(hostedProductionPath(accountId, productionId));
  if (production === null) throw new Error("the production does not exist");
  const actionId = `action-${randomUUID()}`;
+ const spendBudgetId = await fundBudget(db, { accountId, productionId }, actionId, count * 60_000);
  const lease: Lease = { actionId, productionId, owner: "worker", claimId: "claim", epoch: 1, expiresAtMs: now + 100_000 };
  const action: Action = {
   id: actionId, productionId, kind: "studio.media", paid: false, payload: { operationClass: "shot-still" },
   fingerprint: "fixture", status: "running", epoch: 1, owner: lease.owner, claimId: lease.claimId, expiresAtMs: lease.expiresAtMs,
-  createdAtMs: now, updatedAtMs: now, result: null
+  createdAtMs: now, updatedAtMs: now, result: null, spendBudgetId
  };
  await db.transaction(async (tx) => {
   tx.create(hostedActionPath(accountId, actionId), action);

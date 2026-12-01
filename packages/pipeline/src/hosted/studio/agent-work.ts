@@ -1,4 +1,5 @@
 import { confirmStudioStudyPrice } from "./study-price.ts";
+import { confirmStudioAnimaticPrice } from "./animatic-price.ts";
 import { hasFiniteStudioWorkBudget, hasStudioEditorialMakeConfirmation, isStudioEditorialStage, newStudioCallBudget, newStudioEditorialMakeConfirmation, readStudioCallBudget, STUDIO_EDITORIAL_PRICE_LINE, STUDIO_UNPRICED_BUDGET, StudioEditorialBudgetUnconfirmed, studioActionBudgetId, studioCallBudgetId, studioEditorialMakeBudgetId, studioEditorialMakeConfirmationPath, studioEditorialMakeNeedsConfirmation, studioOperationBudgetId, studioWorkBilledTo } from "./call-budget.ts";
 import { prepareStudioOpenWork } from "./open-work-index.ts";
 import { randomBytes } from "node:crypto";
@@ -2449,7 +2450,7 @@ export async function supersedeAgentWork(rt: StudioRuntime, address: StudioAddre
   });
 }
 
-export interface StudioMakeAgainInput { readonly person: StudioPerson; readonly stageId: CreativeStation; readonly viewDigest: string; readonly options: StudioStageViewOptions }
+export interface StudioMakeAgainInput { readonly person: StudioPerson; readonly stageId: CreativeStation; readonly viewDigest: string; readonly options: StudioStageViewOptions; /** The digest of the price a held row showed: a Make again that prices held media names it. */ readonly priceDigest?: string }
 export interface StudioMakeAgainResult { readonly workId: string | null; readonly dispatch: boolean; readonly studyPriced?: true; readonly superseded?: boolean; readonly capacity?: { readonly openWork: number } }
 async function queueMakeAgainOnce(rt: StudioRuntime, address: StudioAddress, input: StudioMakeAgainInput, expectedEpoch: string | null): Promise<StudioMakeAgainResult & { readonly token?: StudioActToken }> {
   if (input.person.kind !== "person" || input.person.accountId !== address.accountId) throw new StateConflict("not_found");
@@ -2509,11 +2510,14 @@ async function queueMakeAgainOnce(rt: StudioRuntime, address: StudioAddress, inp
     if (choice.choice === "studio" && isStudioEditorialStage(previous.stageId)
       && (previous.hold?.detail === STUDIO_EDITORIAL_PRICE_LINE || !await hasFiniteStudioWorkBudget(tx, address, previous)))
       throw new StateConflict(STUDIO_EDITORIAL_PRICE_LINE);
-    const inheritedBudget = await studioActionBudgetId(tx, address, { studioWorkId: previous.workId });
+    // Make again is the owner's own new act: it never reuses the price an earlier act confirmed (a ceiling is never raised, a new price is a new record). Analysis work
+    // (a make, a revise, a read of something that is not editorial) runs under the standing limits like any work a person starts. Editorial work keeps the finite call
+    // budget its stage requires, or the owner's own confirmation of this make.
+    const inheritedBudget = isStudioEditorialStage(previous.stageId) ? await studioActionBudgetId(tx, address, { studioWorkId: previous.workId }) : null;
     const attempt = previous.attempt + 1; const id = studioAgentWorkId(address.productionId, previous.stageId, previous.kind, previous.role, previous.inputBindingDigest, attempt);
     if (await readAgentWork(tx, address, id)) throw new StateConflict("nothing_to_make_again");
     const old = checkedWork({ ...previous, state: "superseded", lease: null, hold: null, updatedAt: at });
-    const { connectedFailures: _connectedFailures, authorizedEpoch: _authorizedEpoch, releaseHoldId: _releaseHoldId, ...previousWithoutFailures } = previous;
+    const { connectedFailures: _connectedFailures, authorizedEpoch: _authorizedEpoch, releaseHoldId: _releaseHoldId, budgetId: _previousBudgetId, ...previousWithoutFailures } = previous;
     const next = checkedWork({ ...previousWithoutFailures, workId: id, attempt, authorizedEpoch: expectedEpoch, executor: null, ...(ownConfirmation ? { budgetId: studioEditorialMakeBudgetId(id) } : inheritedBudget === null ? {} : { budgetId: inheritedBudget }), startedBy: { kind: "make_again", stageId: input.stageId, id: againId, at, person: input.person }, state: ownConfirmation ? "held" : "queued", hold: ownConfirmation ? { reason: "spend_refused", detail: STUDIO_EDITORIAL_PRICE_LINE } : null, lease: null, instructionsDigest: null, contextDigest: null, context: null, operationIds: [], resultId: null, createdAt: at, updatedAt: at });
     const nextIndex = studioAgentWorkIndexSchema.parse({ ...index, open: [...index.open.filter((item) => item.workId !== previous.workId), workEntry(next)] });
     const items = open.items.filter((item) => item.productionId !== address.productionId || item.workId !== previous.workId);
@@ -2545,8 +2549,12 @@ async function queueMakeAgainOnce(rt: StudioRuntime, address: StudioAddress, inp
 export async function queueMakeAgain(rt: StudioRuntime, address: StudioAddress, input: StudioMakeAgainInput, expectedEpoch?: string | null): Promise<StudioMakeAgainResult> {
   if (input.person.kind !== "person" || input.person.accountId !== address.accountId) throw new StateConflict("not_found");
   const fence = await assertStudioWorkActive(rt.db, address, expectedEpoch);
-  // A held study row waiting for a price: Make again confirms the price shown for it rather than retrying agent work.
-  if (await confirmStudioStudyPrice(rt, address, { person: input.person, stageId: input.stageId, expectedEpoch: fence.epoch })) return { workId: null, dispatch: false, studyPriced: true };
+  // The listening price imports stage pricing, which reaches this module through the stage view.
+  if (await confirmStudioStudyPrice(rt, address, { person: input.person, stageId: input.stageId, priceDigest: input.priceDigest, expectedEpoch: fence.epoch })
+    || await confirmStudioAnimaticPrice(rt, address, { person: input.person, stageId: input.stageId, priceDigest: input.priceDigest, expectedEpoch: fence.epoch })
+    || await (await import("./audio/listening-price.ts")).confirmStudioListeningPrice(rt, address, { person: input.person, stageId: input.stageId, priceDigest: input.priceDigest, expectedEpoch: fence.epoch })
+    || await (await import("./audio/held-price.ts")).confirmStudioAudioPrice(rt, address, { person: input.person, stageId: input.stageId, priceDigest: input.priceDigest, expectedEpoch: fence.epoch })
+    || await (await import("./audio/lipsync-price.ts")).confirmStudioLipSyncPrice(rt, address, { person: input.person, stageId: input.stageId, priceDigest: input.priceDigest, expectedEpoch: fence.epoch })) return { workId: null, dispatch: false, studyPriced: true };
   let result = await queueMakeAgainOnce(rt, address, input, fence.epoch);
   if (result.capacity !== undefined && await pruneTerminalAgentWork(rt, address.accountId) > 0) result = await queueMakeAgainOnce(rt, address, input, fence.epoch);
   const { token, ...answer } = result;

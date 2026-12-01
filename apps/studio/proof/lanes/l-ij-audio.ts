@@ -286,16 +286,20 @@ async function runAudio(stack: LaneStack): Promise<readonly string[]> {
   const route = await readStudioArtifact(db, { ...address, artifactId: "routing/class/temp-score" });
   await writeStudioArtifact(db, {
     ...address, artifactId: "routing/class/temp-score", type: "routing", baseRevision: route?.pointer.revision ?? null,
-    content: { schemaVersion: 1, scope: { kind: "class", operationClass: "temp-score" }, rules: {
+    content: {
+      schemaVersion: 1, scope: { kind: "class", operationClass: "temp-score" }, rules: {
       permitted: [{ provider: "kie", model: "suno/v6" }], mode: "pinned", pin: { provider: "kie", model: "suno/v6" }, fallback: false, estimates: false,
-    } }, author: { kind: "person", accountId: stack.accountId }, origin: "human_edit", summary: "Use the local KIE music wire for this proof.",
+      }
+    }, author: { kind: "person", accountId: stack.accountId }, origin: "human_edit", summary: "Use the local KIE music wire for this proof.",
   });
   const modelRoute = await readStudioArtifact(db, { ...address, artifactId: "routing/class/model-review" });
   await writeStudioArtifact(db, {
     ...address, artifactId: "routing/class/model-review", type: "routing", baseRevision: modelRoute?.pointer.revision ?? null,
-    content: { schemaVersion: 1, scope: { kind: "class", operationClass: "model-review" }, rules: {
+    content: {
+      schemaVersion: 1, scope: { kind: "class", operationClass: "model-review" }, rules: {
       permitted: [{ provider: "gemini", model: "gemini-3.5-flash-lite" }], mode: "pinned", pin: { provider: "gemini", model: "gemini-3.5-flash-lite" }, fallback: false, estimates: false,
-    } }, author: { kind: "person", accountId: stack.accountId }, origin: "human_edit", summary: "Use the local Gemini wire for this proof.",
+      }
+    }, author: { kind: "person", accountId: stack.accountId }, origin: "human_edit", summary: "Use the local Gemini wire for this proof.",
   });
   const compiled = await recompileStudioPlan(db, address);
   requireThat(compiled.failures.length === 0, `audio plan failed to compile: ${JSON.stringify(compiled.failures)}`);
@@ -506,6 +510,9 @@ async function runAudio(stack: LaneStack): Promise<readonly string[]> {
   await screenshotStages(stack, productionId, lines);
   const state = await loadStudioBindingState(db, address);
   requireThat(state.medium === "audio", `production medium was ${state.medium ?? "unset"}`);
+  const external = stack.session.nonLoopbackRequests().length + screener.session.nonLoopbackRequests().length + stack.local.vendor.refused();
+  requireThat(external === 0, `the lane made ${external} non-loopback requests`);
+  lines.push(`network: ${external} non-loopback requests`);
   return lines;
   } finally {
     await screener.session.close();

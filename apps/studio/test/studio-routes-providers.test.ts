@@ -1,5 +1,6 @@
 import { expect, test } from "bun:test";
 import { createHash } from "node:crypto";
+import { fundBudget } from "../../../packages/pipeline/test/studio/funding.ts";
 import type { ArtifactDigest } from "../../../packages/core/src/domain.ts";
 import type { ArtifactStore, StoredArtifact } from "../../../packages/core/src/ports.ts";
 import { BudgetRepository, legacyAccountBudgetPath, productionBudgetPath, reservationPath, type Budget, type Reservation } from "../../../packages/pipeline/src/hosted/budget-state.ts";
@@ -120,11 +121,12 @@ function fakeProviderMedia() {
 
 async function addAcknowledgedOxen(w: World, content: ArtifactStore, status: string) {
  const actionId = `action-${FILM}`;
+ const spendBudgetId = await fundBudget(w.db, { accountId: ACCOUNT, productionId: FILM }, actionId, 60_000);
  const lease: Lease = { actionId, productionId: FILM, owner: "worker", claimId: "claim", epoch: 1, expiresAtMs: NOW + 100_000 };
  const action: Action = {
   id: actionId, productionId: FILM, kind: "studio.generate", paid: false, payload: { operationClass: "shot-video" },
   fingerprint: "fixture", status: "running", epoch: 1, owner: lease.owner, claimId: lease.claimId, expiresAtMs: lease.expiresAtMs,
-  createdAtMs: NOW, updatedAtMs: NOW, result: null,
+  createdAtMs: NOW, updatedAtMs: NOW, result: null, spendBudgetId,
  };
  await w.db.transaction(async (tx) => {
   tx.create(hostedActionPath(ACCOUNT, actionId), action);

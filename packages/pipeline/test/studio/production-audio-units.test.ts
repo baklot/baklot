@@ -91,11 +91,13 @@ describe("the first step of a unit that nothing has answered", () => {
     expect((await studioAudioFrontStep(readerOf(running), ADDRESS, target, null)).step.kind).toBe("in_flight");
   });
 
-  test("a held step stays as it ended until a Send back that came later, then the next attempt is the front", async () => {
+  test("a price hold keeps its attempt after Send back; another retryable hold advances", async () => {
     const held = new Map([[actionIdOf(target, 2), ended({ outcome: "held", reason: "spend_refused", detail: "Cap." }, 1000)]]);
     expect((await studioAudioFrontStep(readerOf(held), ADDRESS, target, null)).step).toMatchObject({ kind: "held", detail: "Cap." });
     expect((await studioAudioFrontStep(readerOf(held), ADDRESS, target, 500)).step.kind).toBe("held");
-    expect(await studioAudioFrontStep(readerOf(held), ADDRESS, target, 2000)).toEqual({ attempt: 3, step: { kind: "none" } });
+    expect(await studioAudioFrontStep(readerOf(held), ADDRESS, target, 2000)).toMatchObject({ attempt: 2, step: { kind: "held", reason: "spend_refused", detail: "Cap." } });
+    const other = new Map([[actionIdOf(target, 2), ended({ outcome: "held", reason: "credential_unavailable", detail: "Key." }, 1000)]]);
+    expect(await studioAudioFrontStep(readerOf(other), ADDRESS, target, 2000)).toEqual({ attempt: 3, step: { kind: "none" } });
   });
 
   test("a failed step is passed over by a later Send back, and a held submission of unknown outcome never is", async () => {

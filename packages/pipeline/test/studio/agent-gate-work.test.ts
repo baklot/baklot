@@ -1,4 +1,4 @@
-import { readStudioCallBudget, studioActionBudgetId, studioCallBudgetId } from "../../src/hosted/studio/call-budget.ts";
+import { newStudioCallBudget, readStudioCallBudget, studioActionBudgetId, studioCallBudgetId } from "../../src/hosted/studio/call-budget.ts";
 import { describe, expect, test } from "bun:test";
 import workFixture from "../../../../contracts/studio/agent-work/valid-queued.json";
 import { studioAgentWorkRecordSchema } from "../../../core/src/studio/agent-work.ts";
@@ -522,13 +522,15 @@ describe("agent gate work leases", () => {
     }
   });
 
-  test("Make again keeps the budget the held work drew on: the retry of work held for want of room is not an unpriced start", async () => {
+  test("Make again on a non-editorial gate read does not inherit the preceding act's budget", async () => {
     const f = await heldGateForRetry("assistant");
     const budgetId = studioCallBudgetId("stage_call", "call_original");
+    const budget = newStudioCallBudget(ADDRESS, budgetId, 2);
     await f.db.transaction(async (tx) => {
       const previous = await readAgentWork(tx, ADDRESS, f.work.workId);
       if (!previous) throw new Error("gate fixture missing");
-      tx.set(agentWorkPath(ADDRESS, previous.workId), { ...previous, startedBy: { ...previous.startedBy, kind: "stage_call", id: "call_original" } });
+      tx.set(budget.path, budget.value);
+      tx.set(agentWorkPath(ADDRESS, previous.workId), { ...previous, budgetId, startedBy: { ...previous.startedBy, kind: "stage_call", id: "call_original" } });
     });
     expect(await studioActionBudgetId(f.db, ADDRESS, { studioWorkId: f.work.workId })).toBe(budgetId);
     const view = await readStudioStageCallView(f.rt, ADDRESS, OWNER, "script-review", viewOptions);
@@ -536,8 +538,10 @@ describe("agent gate work leases", () => {
     if (!retry.workId) throw new Error("retry missing");
     const next = await readAgentWork(f.db, ADDRESS, retry.workId);
     expect(next?.startedBy.kind).toBe("make_again");
-    expect(next?.budgetId).toBe(budgetId);
-    expect(await studioActionBudgetId(f.db, ADDRESS, { studioWorkId: retry.workId })).toBe(budgetId);
+    // Spec C6: a non-editorial Make again is a new owner act under the standing limits.
+    expect(next?.budgetId).toBeUndefined();
+    expect(await studioActionBudgetId(f.db, ADDRESS, { studioWorkId: retry.workId })).toBeNull();
+    expect(await readStudioCallBudget(f.db, ADDRESS, budgetId)).toEqual(budget.value);
   });
 
   test("gate retry claim refuses a forged handoff or a live predecessor", async () => {
@@ -911,13 +915,17 @@ test("a hosted editorial resume approval records and inherits the confirmed resu
   });
   const binding = studioDigest({ actionId: gate.action.id, binding: gate.binding });
   const workId = studioAgentWorkId(ADDRESS.productionId, "continuity", "read", "continuity", binding, 1);
-  const read = { workId, actionId: gate.action.id, fingerprint: gate.action.fingerprint, inputBindingDigest: binding,
-    executor: "studio" as const, stageId: "continuity" as const, role: "continuity" as const };
+  const read = {
+    workId, actionId: gate.action.id, fingerprint: gate.action.fingerprint, inputBindingDigest: binding,
+    executor: "studio" as const, stageId: "continuity" as const, role: "continuity" as const
+  };
   const named = { workId, inputBindingDigest: binding, executor: "studio" as const };
   const index = await readAgentWorkIndex(db, ADDRESS), open = await readAgentWorkOpen(db, ADDRESS.accountId);
   await db.transaction(async (tx) => {
-    const prepared = await prepareStudioApprovalReads(tx, ADDRESS, { reads: [read], agentWork: [named], holdId, at, by: OWNER,
-      executor: { choice: "studio", revision: 1 }, index, open, records: [], nowMs: CLOCK_MS, maxClockSkewMs: 1_000, confirmedHeadroomMicros: 90_000 });
+    const prepared = await prepareStudioApprovalReads(tx, ADDRESS, {
+      reads: [read], agentWork: [named], holdId, at, by: OWNER,
+      executor: { choice: "studio", revision: 1 }, index, open, records: [], nowMs: CLOCK_MS, maxClockSkewMs: 1_000, confirmedHeadroomMicros: 90_000
+    });
     prepared.write();
   });
   const budgetId = studioCallBudgetId("decision", `resume_${holdId}`);

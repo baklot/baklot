@@ -19,6 +19,10 @@ import { StateValueIntegrityError, assertStateMutationBudget } from "../state-va
 import { hostedProductionPath, type Production } from "../production-state.ts";
 import { deliverStudioJournalAct } from "./act-journal.ts";
 import { prepareStudioActJournal, type StudioActToken } from "./act-journal-store.ts";
+import { newStudioCallBudget, studioCallBudgetId } from "./call-budget.ts";
+import { studioRetryHeldPrice } from "./production-price.ts";
+import { assertStudioPriceFence } from "./price-fence.ts";
+import { assertStudioPriceCeiling } from "./starts.ts";
 import { studioDigest, type StudioPerson, type StudioRuntime } from "./contract.ts";
 import { readStudioHead, type StudioAddress } from "./controller-core.ts";
 import {
@@ -41,6 +45,8 @@ export interface StudioRetryInput {
   readonly shotId: string;
   /** The retry the page showed: the id of the hold the person saw, with the inputs the step would run under. */
   readonly retryId: string;
+  /** The digest of the price the card showed beside Try again: the press records that price as the budget the retry draws on, and a price that moved is refused. */
+  readonly priceDigest?: string | undefined;
   readonly expectedEpoch?: string | null;
 }
 
@@ -66,6 +72,10 @@ export async function studioRetryHeldStep(rt: StudioRuntime, address: StudioAddr
   if (inputDigest === null) throw new StudioStageCallRefused("not_open", "That step's inputs cannot be read now.");
   const retryId = studioRetryId({ stageId, shotId: input.shotId, kind, heldAt: held.attempt.at, tries: held.tries, inputDigest });
   if (retryId !== input.retryId) throw new StudioStageCallRefused("view_changed", "The step changed while you were looking at it.");
+  // Paid retries bind the displayed price. Local transforms have no provider price or budget.
+  const price = await studioRetryHeldPrice(rt, address, read, input.shotId, kind, retryId);
+  if (price.kind === "held") throw new StudioStageCallRefused("not_eligible", price.line);
+  if (price.kind === "priced" && input.priceDigest !== price.digest) throw new StudioStageCallRefused("price_changed", "The price changed since this page showed it.");
   // Work that blocks the production is outstanding: work an earlier Resume left held, which nothing will run before a later Resume, or an
   // action of another owner (an agent's read, a check of the intent). The driver stops at it and keeps nothing, so a press recorded now
   // would be heard by no one: the person is told why and what to do, and nothing is recorded. Held work cannot appear within one hold, and
@@ -76,6 +86,10 @@ export async function studioRetryHeldStep(rt: StudioRuntime, address: StudioAddr
   const token = await rt.db.transaction(async function retryHeldStepMutation(tx): Promise<StudioActToken> {
     if (await isStudioProductionArchived(tx, address)) throw new StudioStageCallRefused("not_found", NOT_FOUND);
     await assertStudioWorkActive(tx, address, workFence.epoch);
+    if (price.kind === "priced") {
+      await assertStudioPriceFence(tx, address, price.fence);
+      await assertStudioPriceCeiling(tx, rt, address, price.items, price.ceilingMicros);
+    }
     const path = studioActPaths.retry(address, retryId);
     const [production, head, existing] = await Promise.all([tx.get<Production>(hostedProductionPath(address.accountId, address.productionId)), readStudioHead(tx, address), tx.get<unknown>(path)]);
     if (production === null || production.status === "completed" || production.status === "cancelled") throw new StudioStageCallRefused("not_open", "The production is finished.");
@@ -87,8 +101,10 @@ export async function studioRetryHeldStep(rt: StudioRuntime, address: StudioAddr
       format: STUDIO_RETRY_FORMAT, id: retryId, productionId: address.productionId, stageId, shotId: input.shotId, kind,
       heldAt: held.attempt.at, tries: held.tries, inputDigest, actor: { kind: "person", accountId: input.person.accountId }, createdAt: new Date(now).toISOString(),
     };
-    assertStateMutationBudget([...(record === null ? [] : [record]), ...journal.mutationDocuments()]);
+    const budget = record === null || price.kind !== "priced" ? null : newStudioCallBudget(address, studioCallBudgetId("retry", retryId), price.ceilingMicros, price.items);
+    assertStateMutationBudget([...(record === null ? [] : [record]), ...(budget === null ? [] : [budget.value]), ...journal.mutationDocuments()]);
     if (record !== null) tx.create(path, record);
+    if (budget !== null) tx.create(budget.path, budget.value);
     journal.write();
     return continuation;
   });

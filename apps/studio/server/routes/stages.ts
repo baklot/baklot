@@ -364,11 +364,13 @@ export function stageRoutes(rt: StudioRuntime): StudioRouteModule {
         await guarded(async () => {
           const address = await addressOf(rt, ctx, session.accountId);
           const expectedEpoch = (await assertStudioWorkActive(rt.db, address)).epoch;
-          const body = objectBody(ctx, ["shotId", "retryId"]);
+          const body = objectBody(ctx, ["shotId", "retryId", "priceDigest"]);
           const shotId = body["shotId"];
           const retryId = body["retryId"];
+          const priceDigest = body["priceDigest"];
           if (typeof shotId !== "string" || !SHOT_ID.test(shotId) || typeof retryId !== "string" || !RETRY_ID.test(retryId)) throw new HttpError(400, "invalid_body");
-          ctx.json(200, await studioRetryHeldStep(rt, address, { person: personOf(session.accountId), stageId, shotId, retryId, expectedEpoch }));
+          if (priceDigest !== undefined && (typeof priceDigest !== "string" || priceDigest.length === 0 || priceDigest.length > 200)) throw new HttpError(400, "invalid_body");
+          ctx.json(200, await studioRetryHeldStep(rt, address, { person: personOf(session.accountId), stageId, shotId, retryId, priceDigest, expectedEpoch }));
         }, ctx);
       },
     },

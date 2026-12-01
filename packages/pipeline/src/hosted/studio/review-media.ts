@@ -1955,6 +1955,7 @@ export async function reclaimStudioReviewStaging(rt: StudioReviewReclaimRuntime,
       if (after === null) {
         if (current.after !== expected) return;
       } else if (current.after !== null && Buffer.compare(Buffer.from(current.after), Buffer.from(after)) >= 0) return;
+      if (raw !== null && current.after === after) return;
       const next: ReviewStagingCursor = { format: "studio-review-staging-cursor-v1", after };
       if (raw === null) tx.create(REVIEW_STAGING_CURSOR, next); else tx.set(REVIEW_STAGING_CURSOR, next);
     });

@@ -10,10 +10,11 @@ import { stillDecision } from "../production-handlers.ts";
 import { readStudioProductionRead } from "../production-read.ts";
 import { dayMonthOf, failedWordsOf, heldLineOf, imageRefOf, notedShotsOf, openStillRoundOf, personNameOf, routeHoldLineOf, saysOf, stillApprovalOf, UNKNOWN_MAKER } from "../production-stage-support.ts";
 import { studioRetryOffer } from "../production-authority.ts";
+// production-price reaches the stage view and the starts, which load the stage modules: it is loaded where it is used.
 import { studioSourcesStartItems } from "../production-starts.ts";
 import { studioShotContractRows, studioStillCardWords, studioStillSourceWords, studioStillsLine, studioTriesLine } from "../production-words.ts";
 import { studioNothingMade, type StudioBlock, type StudioStageMade, type StudioStillCard } from "../stage-view.ts";
-import { genericStage, type StudioStageContext, type StudioStageModule, type StudioStartsItem } from "./generic.ts";
+import { genericStage, type StudioStageContext, type StudioStageModule, type StudioStartsContext, type StudioStartsItem } from "./generic.ts";
 
 async function ledgerOf(ctx: StudioStageContext) {
   const stored = await ctx.rt.db.get<unknown>(`${hostedProductionPath(ctx.address.accountId, ctx.address.productionId)}/sourceLedger/current`);
@@ -47,8 +48,11 @@ async function made(ctx: StudioStageContext): Promise<StudioStageMade> {
     // A step that ended held started nothing and charged no try: only a person's Try again starts it again, named by the hold and by the inputs it would run under. An approved shot's first take is held, never its still.
     const approved = item.gates.still === "passed";
     const retryKind = approved ? "take" : "still";
-    const retry = read.view.run === null ? null
+    const offer = read.view.run === null ? null
       : studioRetryOffer(read.view.run, shotId, retryKind, item.attempts?.[retryKind].inputDigest ?? null);
+    const priced = offer === null ? null : await (await import("../production-price.ts")).studioRetryHeldPrice(ctx.rt, ctx.address, read, shotId, retryKind, offer.retryId);
+    // The amount stays on the server: the card shows the line and names the digest the press binds.
+    const retry = offer === null || priced === null ? null : { ...offer, price: priced.kind === "priced" ? { kind: "priced" as const, line: priced.line, digest: priced.digest } : priced };
     const words = studioStillCardWords({
       gate: item.gates.still, stillMade: stillId !== null,
       approvedBy: approval === null ? null : await personNameOf(ctx, approval.actor.accountId),
@@ -91,7 +95,7 @@ async function made(ctx: StudioStageContext): Promise<StudioStageMade> {
 }
 
 /** What the round's call starts: the takes the accepted stills let begin, or the stills sent back. */
-async function starts(ctx: StudioStageContext, call: "accept" | "send_back" | "choose"): Promise<readonly StudioStartsItem[]> {
+async function starts(ctx: StudioStartsContext, call: "accept" | "send_back" | "choose"): Promise<readonly StudioStartsItem[]> {
   if (call === "choose") return [];
   const read = await readStudioProductionRead(ctx.rt, ctx.address, ctx.reads);
   const round = openStillRoundOf(read.view.review);

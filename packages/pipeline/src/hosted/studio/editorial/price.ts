@@ -9,7 +9,7 @@ import { assertStudioPriceFence, studioPriceFence } from "../price-fence.ts";
 import { assertStudioWorkActive } from "../resume-hold.ts";
 import { readStageBinding, readStageCalls, readStageCallsHead, readStageSourceFence, stageCallState } from "../stage-calls.ts";
 import { loadStudioStageRegistry } from "../stage-registry.ts";
-import { studioEditorialCandidateStartsDetailed } from "../starts.ts";
+import { studioEditorialCandidateStartsDetailed, studioStartsDigest } from "../starts.ts";
 
 type EditorialStage = "cut" | "sound-edit" | "picture" | "mix" | "titles-captions";
 export interface EditorialPriceWait { readonly stageId: EditorialStage; readonly callId: string; readonly candidateId: string; readonly budgetId: string }
@@ -49,7 +49,7 @@ export async function confirmStudioEditorialPrice(rt: StudioRuntime, address: St
   const priceFence = await studioPriceFence(rt.db, address);
   const detail = await studioEditorialCandidateStartsDetailed(rt, address, waiting.stageId);
   const ceiling = detail?.ceilings.accept;
-  if (typeof ceiling !== "number" || !Number.isSafeInteger(ceiling) || ceiling < 0 || input.startsDigest !== studioDigest(detail!.starts)) throw new StateConflict("view_changed");
+  if (typeof ceiling !== "number" || !Number.isSafeInteger(ceiling) || ceiling < 0 || input.startsDigest !== studioStartsDigest(detail!)) throw new StateConflict("view_changed");
   const binding = await readStageBinding(rt.db, address, loadStudioStageRegistry().byId[waiting.stageId], rt.release ?? undefined);
   const head = await readStageCallsHead(rt.db, address, waiting.stageId);
   const token = await rt.db.transaction(async (tx) => {
@@ -65,7 +65,7 @@ export async function confirmStudioEditorialPrice(rt: StudioRuntime, address: St
     if (prior !== null && prior.ceilingMicros !== null) return null;
     const total = ceiling + (prior?.committedMicros ?? 0);
     if (!Number.isSafeInteger(total)) throw new StateConflict("invalid call budget ceiling");
-    const budget = newStudioCallBudget(address, waiting.budgetId, total);
+    const budget = newStudioCallBudget(address, waiting.budgetId, total, detail?.pricedWork?.accept.items ?? []);
     const journal = await prepareStudioActJournal(tx, address, (rt.clock ?? Date.now)(), input.expectedEpoch);
     const next = journal.append({ kind: "stage_call", stageId: waiting.stageId, callId: waiting.callId });
     if (prior === null) tx.create(budget.path, budget.value);

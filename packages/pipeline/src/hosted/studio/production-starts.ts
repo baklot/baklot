@@ -1,5 +1,14 @@
 import type { ProductionPlanShotV3 } from "../../../../core/src/production-plan-v3.ts";
-import type { StudioStartsItem } from "./stages/generic.ts";
+import type { StudioCeilingItem } from "./ceiling-types.ts";
+
+/** The driver and forecasts use the same mode and paid class for every picture step. */
+export function studioShotWork(shot: Pick<ProductionPlanShotV3, "stillSource">, kind: "still" | "take"):
+ | { readonly mode: "transform"; readonly operationClass: null }
+ | { readonly mode: "generation"; readonly operationClass: "shot-still" | "shot-video" } {
+ return shot.stillSource === "generated"
+  ? { mode: "generation", operationClass: kind === "still" ? "shot-still" : "shot-video" }
+  : { mode: "transform", operationClass: null };
+}
 
 export interface StudioSourceStartShot {
  readonly shot: ProductionPlanShotV3;
@@ -7,7 +16,7 @@ export interface StudioSourceStartShot {
  readonly hasPassedTake: boolean;
  /** Count remaining after this call's rejection; retries cannot exceed this budget. */
  readonly stillAttemptsRemaining: number;
- /** A note on part of a still is an edit; a note on the whole still requests a new still. */
+ /** An open note, whether on the whole still or a region, sends the shot back. */
  readonly note: "region" | "still" | null;
 }
 
@@ -25,26 +34,23 @@ export function studioShotVideoSeconds(shot: ProductionPlanShotV3): number {
 export function studioSourcesStartItems(input: {
  readonly call: "accept" | "send_back";
  readonly shots: readonly StudioSourceStartShot[];
-}): readonly StudioStartsItem[] {
+}): readonly StudioCeilingItem[] {
  if (input.call === "accept" && input.shots.some((item) => item.note !== null)) throw new Error("a still with an open note cannot be accepted");
- const items: StudioStartsItem[] = [];
+ const items: StudioCeilingItem[] = [];
  for (const { shot, hasPassedTake, stillAttemptsRemaining, note } of input.shots) {
   if (!Number.isSafeInteger(stillAttemptsRemaining) || stillAttemptsRemaining < 0) throw new Error(`invalid still budget for ${shot.id}`);
   if (note !== null) {
-   if (note === "region") items.push({ stageId: "sources", operationClass: "still-edit", quantity: 1, attempts: 1 });
-   if (shot.stillSource === "generated" && stillAttemptsRemaining > 0) {
-    items.push({ stageId: "sources", operationClass: "shot-still", quantity: 1, attempts: stillAttemptsRemaining });
+   const work = studioShotWork(shot, "still");
+   if (work.operationClass !== null && stillAttemptsRemaining > 0) {
+    items.push({ stageId: "sources", operationClass: work.operationClass, subject: shot.id, quantity: 1, attempts: stillAttemptsRemaining });
    }
    continue;
   }
-  if (hasPassedTake || shot.stillSource !== "generated") continue;
+  const work = studioShotWork(shot, "take");
+  if (hasPassedTake || work.operationClass === null) continue;
   const seconds = studioShotVideoSeconds(shot);
-  items.push({ stageId: "takes", operationClass: "shot-video", quantity: seconds, attempts: 2 });
-  const audio = shot.performance.audio;
-  const hasLine = shot.narrationCueId !== null || ("dialogue" in audio && audio.dialogue.length > 0);
-  if (shot.performance.characters.kind === "present" && audio.mode === "audio_conditioned_performance" && hasLine) {
-   items.push({ stageId: "takes", operationClass: "lip-sync", quantity: seconds, attempts: 1 });
-  }
+  items.push({ stageId: "takes", operationClass: work.operationClass, subject: shot.id, quantity: seconds, attempts: 2 });
+  // The lip sync of a speaking shot is counted once, by `studioLipSyncCallItems`, which names the shots whose voice is recorded.
  }
  return items;
 }
@@ -53,19 +59,21 @@ export function studioSourcesStartItems(input: {
 export function studioTakesAcceptStartItems(input: {
  readonly agentReviews: boolean;
  readonly shots: readonly { readonly shot: ProductionPlanShotV3; readonly hasTake: boolean }[];
-}): readonly StudioStartsItem[] {
+}): readonly StudioCeilingItem[] {
  if (!input.agentReviews) return [];
- return input.shots.filter((item) => item.hasTake).map(({ shot }) => ({ stageId: "shot-review", operationClass: "model-review", quantity: studioShotVideoSeconds(shot), attempts: 1 }));
+ return input.shots.filter((item) => item.hasTake).map(({ shot }) => ({ stageId: "shot-review", operationClass: "model-review", subject: shot.id, quantity: studioShotVideoSeconds(shot), attempts: 1 }));
 }
 
-/**
- * Takes or Shot review, Send back: one take for each noted shot, one try. A note on part of the picture is an edit, but the take is
- * the dearer of the two and a person may be asked for either, so the take is what the line prices.
- */
+/** Takes or Shot review, Send back: one generated take for each noted shot. Local transforms have no provider cost. */
 export function studioTakesSendBackStartItems(input: {
  readonly shots: readonly { readonly shot: ProductionPlanShotV3; readonly noted: boolean }[];
-}): readonly StudioStartsItem[] {
- return input.shots.filter((item) => item.noted).map(({ shot }) => ({ stageId: "takes", operationClass: "shot-video", quantity: studioShotVideoSeconds(shot), attempts: 1 }));
+}): readonly StudioCeilingItem[] {
+ return input.shots.flatMap(({ shot, noted }) => {
+  const work = studioShotWork(shot, "take");
+  return noted && work.operationClass !== null
+   ? [{ stageId: "takes", operationClass: work.operationClass, subject: shot.id, quantity: studioShotVideoSeconds(shot), attempts: 1 }]
+   : [];
+ });
 }
 
 /** Escalation, a model: one more take, or one more still, with two tries. Every other choice costs nothing. */
@@ -73,9 +81,27 @@ export function studioEscalationStartItems(input: {
  readonly shot: ProductionPlanShotV3;
  readonly context: "still" | "take";
  readonly model: boolean;
-}): readonly StudioStartsItem[] {
+}): readonly StudioCeilingItem[] {
  if (!input.model) return [];
  return input.context === "still"
-  ? [{ stageId: "sources", operationClass: "shot-still", quantity: 1, attempts: 2 }]
-  : [{ stageId: "takes", operationClass: "shot-video", quantity: studioShotVideoSeconds(input.shot), attempts: 2 }];
+  ? [{ stageId: "sources", operationClass: "shot-still", subject: input.shot.id, quantity: 1, attempts: 2 }]
+  : [{ stageId: "takes", operationClass: "shot-video", subject: input.shot.id, quantity: studioShotVideoSeconds(input.shot), attempts: 2 }];
+}
+
+/**
+ * The stills a call starts that is the last input a Sources round waits for (the screening's approval, or accepting references while the
+ * screening stands): one shot-still item for each generated shot that has no approved still, each at every try the still budget has left.
+ * A shot that is not generated (a composite, an excerpt or a capture) makes its still locally, which is no spend.
+ */
+export function studioFirstStillStartItems(input: {
+ readonly shots: readonly { readonly shot: ProductionPlanShotV3; readonly approvedStill: boolean; readonly stillAttemptsRemaining: number }[];
+}): readonly StudioCeilingItem[] {
+ const items: StudioCeilingItem[] = [];
+ for (const { shot, approvedStill, stillAttemptsRemaining } of input.shots) {
+  if (!Number.isSafeInteger(stillAttemptsRemaining) || stillAttemptsRemaining < 0) throw new Error(`invalid still budget for ${shot.id}`);
+  const work = studioShotWork(shot, "still");
+  if (approvedStill || work.operationClass === null || stillAttemptsRemaining === 0) continue;
+  items.push({ stageId: "sources", operationClass: work.operationClass, subject: shot.id, quantity: 1, attempts: stillAttemptsRemaining });
+ }
+ return items;
 }

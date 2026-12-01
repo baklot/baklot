@@ -126,6 +126,8 @@ export const STUDIO_LIVE_FAMILIES: Readonly<Record<string, StudioLiveFamily>> = 
   ...family("all", "work", "The review flow's versions and decisions decide which working documents each member may see (scope.ts), so any person's frame can change.",
     ["review", "reviewVersions", "reviewVersionStates", "reviewDecisions"]),
   ...family("none", "work", "An actor-bound passkey challenge, the marker that consumes it, and the price fence written with it (price-fence.ts): a person's private preparation, which changes nothing anyone sees. The decision it leads to is written to reviewDecisions, reviewVersionStates and review, which tell everyone.", ["reviewChallenges", "priceFences"]),
+  ...family("owner", "work", "The owner's confirmed price for what a member's decision starts (decision-price.ts): the owner's page says whether it is confirmed, and a member's page shows no price or amount.", ["decisionPrices"]),
+  ...family("owner", "work", "The animatic price wake contains owner-confirmed allocations and is visible only on the owner's pages.", ["animaticPrices"]),
   ...family("none", "work", "The feed's own record of what changed.", ["live"]),
   ...family("none", "work", "An index of open agent work, written in the same transaction as the work records it lists, which name their stages.", ["agentWorkIndex"]),
   ...family("none", "work", "The act journal and the scheduling records no page reads; `studioWork/resumeHold`, which a page shows as paused, is everyone's.", ["studioWork"]),
@@ -403,6 +405,11 @@ function noteTouch(touched: Map<string, Touched>, path: string, value?: unknown)
   if (touch.stages === "all") kind.all = true;
   else if (touch.stages === "owner") kind.owner = true;
   else for (const stage of touch.stages) kind.stages.add(stage);
+  // The record remains owner-only. Its stage alone invalidates the member's amount-free confirmation note.
+  // Parse the path rather than the value so replacement and deletion invalidate the same stage.
+  const relative = PRODUCTION_PATH.exec(path)?.[3];
+  const price = relative === undefined ? null : /^decisionPrices\/(.+)-(?:accept|send_back|choose)$/.exec(relative);
+  if (price !== null && isStage(price[1]!)) kind.stages.add(price[1]!);
 }
 
 function recording(tx: StateTransaction, touched: Map<string, Touched>): StateTransaction {

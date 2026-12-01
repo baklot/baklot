@@ -58,7 +58,11 @@ export interface StudioStartsItem {
   readonly operationClass: OperationClass;
   readonly quantity: number;
   readonly attempts: number;
+  readonly subject?: string;
 }
+
+/** What a stage hook reads to name the work a call starts: the runtime, the production and the release the pages are read under. */
+export type StudioStartsContext = Pick<StudioStageContext, "rt" | "address" | "reads">;
 
 export interface StudioStageModule {
   readonly made: (ctx: StudioStageContext) => Promise<StudioStageMade>;
@@ -83,7 +87,7 @@ export interface StudioStageModule {
    * (`reviewSourceDeferred`) has this without saying so; a module whose work starts from a call that prices nothing sets it.
    */
   readonly confirmsHostedPrice?: true;
-  readonly starts?: (ctx: StudioStageContext, call: "accept" | "send_back" | "choose", choice: string | null) => Promise<readonly StudioStartsItem[]>;
+  readonly starts?: (ctx: StudioStartsContext, call: "accept" | "send_back" | "choose", choice: string | null) => Promise<readonly StudioStartsItem[]>;
   /** This maker consumes its accepted media as references plus its own measured-facts context, never as a claimed read. */
   readonly makesFromMediaFacts?: true;
   readonly agentContext?: (rt: StudioRuntime, address: StudioAddress, work: StudioAgentWorkRecord) => Promise<{ readonly kind: string; readonly value: Json } | null>;

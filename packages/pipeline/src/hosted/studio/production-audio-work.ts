@@ -8,12 +8,14 @@
 import type { StatusReasonCode } from "../../../../core/src/studio/common.ts";
 import { validateCast } from "../../../../core/src/studio/documents/cast.ts";
 import { validateDirections } from "../../../../core/src/studio/documents/directions.ts";
-import { StateConflict, type Json } from "../production-state.ts";
+import { hostedActionPath, StateConflict, type Action, type Json, type StateTransaction } from "../production-state.ts";
 import { validateCanon } from "../../../../core/src/studio/documents/canon.ts";
 import { StudioAdmissionHeld } from "./admission.ts";
 import { readStudioArtifact, StudioArtifactConflict, writeStudioArtifact } from "./artifact-store.ts";
-import { studioArtifactPointerPath, type StudioArtifactSnapshot, type StudioBindingState, type StudioMediaRequestDraft, type StudioRuntime } from "./contract.ts";
-import { StudioControllerRefused, type StudioAddress } from "./controller-core.ts";
+import { studioArtifactPointerPath, studioDigest, type StudioArtifactSnapshot, type StudioBindingState, type StudioMediaRequestDraft, type StudioRuntime } from "./contract.ts";
+import { sameStudioCommitFence, studioCommitFence, StudioControllerRefused, type StudioAddress } from "./controller-core.ts";
+import { readStudioProductionView } from "./controller.ts";
+import { readStageCallsHead, readStageNotesHead } from "./stage-calls.ts";
 import { graphStateOf } from "./evaluation.ts";
 import { studioArtifactInputDigest } from "./graph.ts";
 import { ensureStudioSpeakerVoiceUse } from "./production-rights.ts";
@@ -21,6 +23,7 @@ import { enqueueStudioMediaJob, type StudioMediaJobInput } from "./media-jobs.ts
 import { studioAnimaticHoldTiming, studioProductionMusicDraft, studioProductionScorePlan, studioProductionSoundBeds, studioProductionSoundDraft, studioProductionSpeechDraft, studioProductionVoiceLines } from "./production-audio.ts";
 import { STUDIO_KEPT_CUE, STUDIO_KEPT_LINE, readStudioAudioOwed, studioAudioConfirmedBudget, STUDIO_AUDIO_NO_PRICE, studioAudioScratchOf, studioAudioFrontStep, studioAudioUnitsOf, STUDIO_AUDIO_STAGES, type StudioAudioOwed, type StudioAudioStage, type StudioAudioUnit } from "./production-audio-read.ts";
 import type { StudioProductionRead } from "./production-read.ts";
+import { readStudioRequestedUnits, studioAudioReviseUnits } from "./production-revise.ts";
 
 export { STUDIO_AUDIO_NO_PRICE, STUDIO_KEPT_CUE, STUDIO_KEPT_LINE } from "./production-audio-read.ts";
 const SYSTEM = { kind: "system", component: "studio.production-audio" } as const;
@@ -31,6 +34,8 @@ export interface StudioAudioStepContext {
   readonly address: StudioAddress;
   readonly read: StudioProductionRead;
   readonly epoch: string | null;
+  /** A replay of one owner's Make again may start only the units its budget names. */
+  readonly priceRecovery?: { readonly stage: StudioAudioStage; readonly budgetId: string };
   /** Whether every input stage of the stage is accepted under its current binding. */
   readonly accepted: (stage: StudioAudioStage) => Promise<boolean>;
   readonly hold: (unit: string, reason: StatusReasonCode, detail: string) => void;
@@ -67,7 +72,7 @@ function musicThemeOf(state: StudioBindingState): string | null {
 type Draft = { readonly kind: "ready"; readonly draft: StudioMediaRequestDraft } | { readonly kind: "held"; readonly reason: StatusReasonCode; readonly detail: string };
 
 /** The request a unit's make sends, from the production's own documents. */
-function draftOf(state: StudioBindingState, unit: StudioAudioUnit, steering: string | null): Draft {
+export function draftOf(state: StudioBindingState, unit: StudioAudioUnit, steering: string | null): Draft {
   if (!state.plan.ok) return { kind: "held", reason: "binding_unavailable", detail: "The shot list does not compile." };
   const plan = state.plan.plan;
   if (unit.stage === "voice") {
@@ -165,7 +170,9 @@ export async function stepStudioAudio(ctx: StudioAudioStepContext): Promise<Stud
   const { rt, address, read } = ctx;
   const state = read.view.state;
   if (!state.plan.ok || rt.media === undefined) return { kept: [], enqueued: [] };
+  const plan = state.plan.plan;
   for (const stage of STUDIO_AUDIO_STAGES) {
+    if (ctx.priceRecovery !== undefined && ctx.priceRecovery.stage !== stage) continue;
     const listed = studioAudioUnitsOf(state, stage);
     if (listed.kind === "held") {
       if (stage === "score") ctx.hold("score", "not_started", listed.reason);
@@ -204,12 +211,18 @@ export async function stepStudioAudio(ctx: StudioAudioStepContext): Promise<Stud
     for (const { unit, ask } of due) {
       if (ask === null) {
         const scratch = studioAudioScratchOf(state, unit, listed.units);
-        if (scratch !== null && await keepTake(ctx, unit, scratch)) return { kept: [unit.key], enqueued: [] };
+        if (scratch !== null) {
+          if (ctx.priceRecovery !== undefined) continue;
+          if (await keepTake(ctx, unit, scratch)) return { kept: [unit.key], enqueued: [] };
+        }
       }
       const owedAt = ask === null ? null : ask.at;
       const front = await studioAudioFrontStep(rt.db, address, unit, owedAt);
-      if (front.step.kind === "in_flight") return { kept: [], enqueued: [front.step.actionId] };
-      if (front.step.kind === "held") {
+      if (front.step.kind === "in_flight") {
+        if (ctx.priceRecovery !== undefined && (await rt.db.get<Action>(hostedActionPath(address.accountId, front.step.actionId)))?.spendBudgetId !== ctx.priceRecovery.budgetId) continue;
+        return { kept: [], enqueued: [front.step.actionId] };
+      }
+      if (front.step.kind === "held" && front.step.reason !== "spend_refused") {
         ctx.hold(unit.key, "not_started", `Held: ${front.step.detail}`);
         continue;
       }
@@ -232,6 +245,31 @@ export async function stepStudioAudio(ctx: StudioAudioStepContext): Promise<Stud
         ctx.hold(unit.key, "binding_unavailable", "The sound production plan is unavailable.");
         continue;
       }
+      // The price reader reaches this driver through the stage view, so load recovery after the cycle initializes.
+      const recovery = await import("./audio/held-price.ts");
+      const recoveryInput = { unit, binding: bound.digest, owed, steering: ask?.steering ?? null, attempt: front.attempt, epoch: ctx.epoch };
+      const recoveredBudget = await recovery.studioAudioRecoveryBudget(rt.db, address, recoveryInput);
+      if (ctx.priceRecovery !== undefined && recoveredBudget !== ctx.priceRecovery.budgetId) continue;
+      const staleRecovery = recoveredBudget === null && await recovery.hasStudioAudioRecovery(rt.db, address, unit, ctx.epoch);
+      const budgetId = recoveredBudget ?? (staleRecovery ? null : await studioAudioConfirmedBudget(rt.db, address, stage, owed !== null && ask !== null ? owed.callId : null, read.view.review));
+      if (budgetId === null) {
+        ctx.hold(unit.key, "spend_refused", STUDIO_AUDIO_NO_PRICE);
+        continue;
+      }
+      const assertRecovery = async (tx: StateTransaction) => {
+        const liveOwed = await readStudioAudioOwed(tx, address, stage, listed.units, plan);
+        const txRuntime = { ...rt, db: { get: tx.get.bind(tx), listActions: rt.db.listActions.bind(rt.db), transaction: rt.db.transaction.bind(rt.db) } };
+        const requested = await readStudioRequestedUnits(txRuntime, address, stage, (candidate) => {
+          const named = studioAudioReviseUnits(candidate, listed.units);
+          return named.ok ? named.keys : null;
+        });
+        const fromNotes = liveOwed?.units.get(unit.key);
+        const words = fromNotes === undefined ? null : requested?.get(unit.key)?.steering ?? fromNotes;
+        const steering = words === "" ? null : words;
+        const liveAsk = fromNotes === undefined ? null : { steering, at: liveOwed!.at };
+        if (studioDigest(liveAsk) !== studioDigest(ask) || liveOwed?.callId !== owed?.callId
+          || (recoveredBudget !== null && await recovery.studioAudioRecoveryBudget(tx, address, { ...recoveryInput, owed: liveOwed, steering }) !== recoveredBudget)) throw new StateConflict("the audio work changed");
+      };
       // The speaker's own rights: the voice this line is made in must be covered for it, under the terms of the production's use, and the use is recorded.
       const voiceRights = stage === "voice" && unit.speakerId !== null ? { speakerId: unit.speakerId, commercial: state.policy.nonCommercial !== true, lineId: unit.mediaUnit.id } : undefined;
       if (voiceRights !== undefined) {
@@ -243,16 +281,37 @@ export async function stepStudioAudio(ctx: StudioAudioStepContext): Promise<Stud
       }
       const input: StudioMediaJobInput = {
         operationClass: unit.operationClass, unit: unit.mediaUnit, stationId: stage, scope: null, draft: draft.draft, technique: null, pin: null,
-        attempt: front.attempt, plannedInputDigest: bound.digest, requiresConfirmedPrice: true as const, ...(voiceRights === undefined ? {} : { voiceRights }),
+        attempt: front.attempt, plannedInputDigest: bound.digest, ...(voiceRights === undefined ? {} : { voiceRights }),
         result: { artifactId: unit.nextArtifactId, type: unit.stage === "voice" ? "voice-take" : unit.stage === "score" ? "score-take" : "sound", summary: jobSummary(unit), inputs: audioPlan === undefined ? [] : [ref(audioPlan)] },
       };
-      const budgetId = await studioAudioConfirmedBudget(rt.db, address, stage, owed !== null && ask !== null ? owed.callId : null, read.view.review);
-      if (budgetId === null) {
-        ctx.hold(unit.key, "spend_refused", STUDIO_AUDIO_NO_PRICE);
+      if (front.step.kind === "held") {
+        if (recoveredBudget === null && (owedAt === null || front.step.at >= owedAt)) {
+          ctx.hold(unit.key, "not_started", `Held: ${front.step.detail}`);
+          continue;
+        }
+        const fence = await studioCommitFence(rt.db, address);
+        const [calls, notes, current] = await Promise.all([
+          readStageCallsHead(rt.db, address, stage), readStageNotesHead(rt.db, address, stage), readStudioProductionView(rt.db, address, rt.release ?? null),
+        ]);
+        const live = studioArtifactInputDigest(graphStateOf(current.state), unit.nextArtifactId);
+        if (!live.ok || live.digest !== bound.digest) continue;
+        try {
+          const rearmed = await enqueueStudioMediaJob(rt.db, address, input, {
+            ...(rt.clock === undefined ? {} : { clock: rt.clock }), expectedWorkEpoch: ctx.epoch, spendBudgetId: budgetId,
+            replanAudioPriceHold: true, guard: async (tx) => {
+              if (!sameStudioCommitFence(fence, await studioCommitFence(tx, address)) || studioDigest(await readStageCallsHead(tx, address, stage)) !== studioDigest(calls)
+                || studioDigest(await readStageNotesHead(tx, address, stage)) !== studioDigest(notes)) throw new StateConflict("the audio work changed");
+              await assertRecovery(tx);
+            },
+          });
+          return { kept: [], enqueued: [rearmed.actionId] };
+        } catch (error) {
+          if (holdOfError(ctx, unit, error) === "waiting") return { kept: [], enqueued: [] };
+        }
         continue;
       }
       try {
-        const queued = await enqueueStudioMediaJob(rt.db, address, input, { ...(rt.clock === undefined ? {} : { clock: rt.clock }), expectedWorkEpoch: ctx.epoch, spendBudgetId: budgetId });
+        const queued = await enqueueStudioMediaJob(rt.db, address, input, { ...(rt.clock === undefined ? {} : { clock: rt.clock }), expectedWorkEpoch: ctx.epoch, spendBudgetId: budgetId, guard: assertRecovery });
         return { kept: [], enqueued: [queued.actionId] };
       } catch (error) {
         if (holdOfError(ctx, unit, error) === "waiting") return { kept: [], enqueued: [] };

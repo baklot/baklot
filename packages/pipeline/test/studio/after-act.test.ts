@@ -57,6 +57,21 @@ describe("afterStudioAct", () => {
     expect(positions).toEqual([...new Set(positions)].sort((a, b) => a - b));
   });
 
+  test("an ordinary retry still follows the normal production turn", async () => {
+    const db = new MemoryStateDatabase();
+    const runtime = { db, agentReadiness: fixedAgentReadiness(), interpreter: null, ...options };
+    const steps = STUDIO_AFTER_ACT_STEPS as unknown as Array<(typeof STUDIO_AFTER_ACT_STEPS)[number]>;
+    const before = steps.splice(0);
+    const seen: string[] = [];
+    for (const entry of before) steps.push({ name: entry.name, run: async () => { seen.push(entry.name); } });
+    try {
+      expect(await afterStudioAct(runtime, address, { kind: "retry", stageId: "takes", retryId: "retry_ordinary" }, null)).toBe("delivered");
+      expect(seen).toEqual(["intent", "study", "production", "editorial"]);
+    } finally {
+      steps.splice(0, steps.length, ...before);
+    }
+  });
+
   test("commission advances the same starter intent as the original loop", async () => {
     const direct = new MemoryStateDatabase();
     const throughAct = new MemoryStateDatabase();

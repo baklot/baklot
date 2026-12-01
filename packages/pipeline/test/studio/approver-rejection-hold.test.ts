@@ -1,4 +1,5 @@
-import { newStudioCallBudget, studioCallBudgetId } from "../../src/hosted/studio/call-budget.ts";
+import { STUDIO_CALL_BUDGET_FORMAT, studioCallBudgetId, studioCallBudgetPath } from "../../src/hosted/studio/call-budget.ts";
+import { fundedCallBudget } from "./funding.ts";
 import { afterEach, describe, expect, test } from "bun:test";
 import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
@@ -14,7 +15,7 @@ import { operationClassSettingsPath } from "../../src/hosted/operation-class-set
 import { operationInputDigest } from "../../src/hosted/operation-state.ts";
 import type { ProviderCatalog } from "../../src/hosted/provider-catalog.ts";
 import { hostedProductionPath, type Json, type Production, type StateDatabase } from "../../src/hosted/production-state.ts";
-import { outstandingStudioActions } from "../../src/hosted/studio/controller-core.ts";
+import { asJson, outstandingStudioActions } from "../../src/hosted/studio/controller-core.ts";
 import { studioDigest, studioSubjectKey, type StudioMediaRequest, type StudioMediaTransport, type StudioPerson, type StudioRuntime } from "../../src/hosted/studio/contract.ts";
 import { writeStudioArtifact } from "../../src/hosted/studio/artifact-store.ts";
 import { advanceStudioMediaJob, type StudioMediaRuntime } from "../../src/hosted/studio/media-jobs.ts";
@@ -166,7 +167,7 @@ async function acceptShotPlan(w: World): Promise<void> {
  * with the live review the rejection path reads: the bindings are the version's own, so the live check passes. Returns the
  * decision id. Only the rejection path under test runs; the greenlight's plan and board evidence is not built here.
  */
-async function rejectStoryboard(w: World, actor: StudioPerson): Promise<string> {
+async function rejectStoryboard(w: World, actor: StudioPerson, legacyNoPrice = false): Promise<string> {
   await acceptShotPlan(w);
   const production = await w.db.get<Production>(hostedProductionPath(address.accountId, address.productionId));
   const binding = {
@@ -182,12 +183,14 @@ async function rejectStoryboard(w: World, actor: StudioPerson): Promise<string> 
   const prepared = await prepareStudioDecision(w.db, address, { actor, version: version.version, decision: { value: "reject", reason: "Change the board." } }, { clock: w.clock });
   const policy = await readStudioPolicy(w.db, address);
   const live = { artifactFence: await studioLiveFence(w.db, address, policy.version), bindings: { [studioSubjectKey("board", board)]: binding } };
-  // The front door records the price the decision was confirmed at with the decision; its study waits for one.
-  const budget = newStudioCallBudget(address, studioCallBudgetId("decision", prepared.challengeId), null);
+  // The lower-level decision fixture records either the owner's finite price or an old null-ceiling record.
+  const budgetId = studioCallBudgetId("decision", prepared.challengeId);
+  const budget = fundedCallBudget(address, budgetId, 100_000);
   const decisions = await recordStudioDecision(w.db, address, { actor, challengeId: prepared.challengeId, response: {} }, {
     clock: w.clock, live, verifier: { verify: async () => ({ credentialId: `credential-${isOwner ? "owner" : "approver"}` }) },
-    prepareWrites: async () => [{ path: budget.path, value: { ...budget.value }, create: true }],
+    prepareWrites: async () => legacyNoPrice ? [] : [{ path: budget.path, value: asJson(budget.value), create: true }],
   });
+  if (legacyNoPrice) await w.db.transaction(async (tx) => { tx.set(studioCallBudgetPath(address, budgetId), { format: STUDIO_CALL_BUDGET_FORMAT, budgetId, ceilingMicros: null, committedMicros: 0 }); });
   expect(decisions).toHaveLength(1);
   return decisions[0]!.id;
 }
@@ -233,5 +236,16 @@ describe("approver rejection of the storyboard under a hold", () => {
     await deliverDecisionAct(w, epoch);
     await sweepStudioWork(sweepOf(w), { budgetMs: 60_000 });
     expect(w.sent).toHaveLength(4);
+  });
+
+  test("an owner's rejection with a legacy null ceiling starts no study", async () => {
+    const w = await world();
+    const epoch = await heldAndResumed(w);
+    await rejectStoryboard(w, OWNER, true);
+    await deliverDecisionAct(w, epoch);
+    await sweepStudioWork(sweepOf(w), { budgetMs: 60_000 });
+    // Spec C1: a pre-existing null ceiling is not a confirmed price.
+    expect(w.sent).toHaveLength(0);
+    expect((await outstandingStudioActions(w.db, address)).every((action) => action.kind !== "studio.media")).toBe(true);
   });
 });

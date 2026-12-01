@@ -61,7 +61,6 @@ import { loadStudioReviewState, openStudioReviewVersion, prepareStudioDecision, 
 import {
   beginStudioGeneration,
   cancelStudioGeneration,
-  enqueueStudioGeneration,
   executeStudioGeneration,
   loadStudioGenerationContext,
   prepareStudioRendererWait,
@@ -75,6 +74,7 @@ import type { RightsRecord } from "../../../core/src/studio/rights.ts";
 import { readStudioRightsRecord, recordStudioRights, studioRightsHistoryPath, studioRightsPath } from "../../src/hosted/studio/rights-ledger.ts";
 import type { WorkflowBinding, WorkflowEvidence } from "../../src/hosted/workflow-graph.ts";
 import { F3_ACCOUNT_ID, F3_OWNER_ID, F3_PRODUCTION_ID, F3_SHOT_IDS, seedF3, type F3Seeded } from "./fixtures/produce-production.ts";
+import { enqueueFundedGeneration as enqueueStudioGeneration } from "./funding.ts";
 
 /**
   * Phase C3 and C4 slice S7: generation and transform actions on fixture F3, with recording test transports. No network, no

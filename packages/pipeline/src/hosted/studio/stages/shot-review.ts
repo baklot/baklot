@@ -10,7 +10,7 @@ import { studioEscalationStartItems, studioTakesSendBackStartItems } from "../pr
 import { studioShotContractRows, studioShotReviewWords, studioTriesLine } from "../production-words.ts";
 import { studioPlayerMade, type StudioReviewRuntime } from "../review-media.ts";
 import { studioNothingMade, type StudioBlock, type StudioShotDetail, type StudioStageMade } from "../stage-view.ts";
-import { genericStage, type StudioStageContext, type StudioStageModule, type StudioStartsItem } from "./generic.ts";
+import { genericStage, type StudioStageContext, type StudioStageModule, type StudioStartsContext, type StudioStartsItem } from "./generic.ts";
 import { TAKES_BEING_MADE } from "./takes.ts";
 
 const FIXED_CHOICES: Readonly<Record<string, true>> = { still_frame: true, stock: true, amend_contract: true, stop_shot: true };
@@ -48,7 +48,7 @@ async function made(ctx: StudioStageContext): Promise<StudioStageMade> {
 }
 
 /** What the call starts: a take for each shot that carries a note in the round, or one more take or still on a model's choice. */
-async function starts(ctx: StudioStageContext, call: "accept" | "send_back" | "choose", choice: string | null): Promise<readonly StudioStartsItem[]> {
+async function starts(ctx: StudioStartsContext, call: "accept" | "send_back" | "choose", choice: string | null): Promise<readonly StudioStartsItem[]> {
   const read = await readStudioProductionRead(ctx.rt, ctx.address, ctx.reads);
   if (read.plan === null) return [];
   if (call === "accept") return [];

@@ -11,6 +11,8 @@ import { ensureStudioIndexEntry, ensureStudioTitle } from "../../src/hosted/stud
 import { INTENT_UNIT, studioDigest, studioPolicyPath } from "../../src/hosted/studio/contract.ts";
 import { enqueueStudioGateAction, finishStudioGateAction, recompileStudioPlan, startStudioIntent } from "../../src/hosted/studio/controller.ts";
 import { fenceStudioWorkDatabase } from "../../src/hosted/studio/controller-core.ts";
+import { confirmStudioDecisionPrice, studioDecisionPricePath } from "../../src/hosted/studio/decision-price.ts";
+import { readStudioStageCallView } from "../../src/hosted/studio/stage-view.ts";
 import { studioPrepareStageDecision } from "../../src/hosted/studio/front-door.ts";
 import { memberFencedDatabase } from "../../src/hosted/studio/member-fence.ts";
 import { prepareStudioGreenlight, readStudioGreenlightView } from "../../src/hosted/studio/greenlight.ts";
@@ -304,11 +306,17 @@ describe("epoch-pinned writes", () => {
     const world = await memberWorld();
     await setAgentExecutor(world.rt, address, { person: owner, executor: "studio", expectedRevision: 0 });
     const detail = await studioCallStartsDetailed(world.rt, address, "storyboard");
-    // Nothing in the price (version-origin reads are billed to no call), but paid work all the same.
     expect(detail?.ceilings.accept ?? null).toBeNull();
     expect(detail?.startsPaidWork.accept).toBe(true);
-    const outcome = await studioPrepareStageDecision(world.rt, address, world.input, world.options).then(() => "prepared", (error: unknown) => error);
+    const memberView = await readScopedStudioStageView(world.rt, world.input.access, "storyboard", world.options, noGrants);
+    const outcome = await studioPrepareStageDecision(world.rt, address, { ...world.input, viewDigest: memberView.viewDigest }, world.options).then(() => "prepared", (error: unknown) => error);
     expect(outcome).toMatchObject({ code: "price_unconfirmed", message: "This decision starts paid work with no price shown. The owner must confirm the price." });
+    const ownerView = await readStudioStageCallView(world.rt, address, owner, "storyboard", world.options);
+    await expect(confirmStudioDecisionPrice(world.rt, address, {
+      person: owner, stageId: "storyboard", call: "accept", choice: null,
+      viewDigest: ownerView.viewDigest, startsDigest: ownerView.startsDigest ?? "", options: world.options,
+    })).rejects.toMatchObject({ code: "not_eligible" });
+    expect(await world.db.get(studioDecisionPricePath(address, "storyboard", "accept"))).toBeNull();
   });
 
   test("C2: a member revoked after the prepare's access check writes no challenge", async () => {

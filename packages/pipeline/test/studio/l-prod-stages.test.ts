@@ -139,17 +139,18 @@ describe("the words of the production stages", () => {
     expect(studioSourcesStartItems({ call: "accept", shots: [
       { shot: generated, hasPassedTake: false, stillAttemptsRemaining: 3, note: null },
       { shot: held, hasPassedTake: false, stillAttemptsRemaining: 3, note: null },
-    ] })).toEqual([{ stageId: "takes", operationClass: "shot-video", quantity: 3, attempts: 2 }]);
+    // C-A: the item identifies the shot being priced.
+    ] })).toEqual([{ stageId: "takes", operationClass: "shot-video", subject: "SH01", quantity: 3, attempts: 2 }]);
     // Takes, Accept: a read of each take, only on the agent route.
     const shots = [{ shot: generated, hasTake: true }, { shot: held, hasTake: false }];
-    expect(studioTakesAcceptStartItems({ agentReviews: true, shots })).toEqual([{ stageId: "shot-review", operationClass: "model-review", quantity: 3, attempts: 1 }]);
+    expect(studioTakesAcceptStartItems({ agentReviews: true, shots })).toEqual([{ stageId: "shot-review", operationClass: "model-review", subject: "SH01", quantity: 3, attempts: 1 }]);
     expect(studioTakesAcceptStartItems({ agentReviews: false, shots })).toEqual([]);
     // Send back: a take for each noted shot, one try.
     expect(studioTakesSendBackStartItems({ shots: [{ shot: generated, noted: true }, { shot: held, noted: false }] }))
-      .toEqual([{ stageId: "takes", operationClass: "shot-video", quantity: 3, attempts: 1 }]);
+      .toEqual([{ stageId: "takes", operationClass: "shot-video", subject: "SH01", quantity: 3, attempts: 1 }]);
     // Escalation: only a model costs, two tries, a still or a take.
-    expect(studioEscalationStartItems({ shot: generated, context: "take", model: true })).toEqual([{ stageId: "takes", operationClass: "shot-video", quantity: 3, attempts: 2 }]);
-    expect(studioEscalationStartItems({ shot: generated, context: "still", model: true })).toEqual([{ stageId: "sources", operationClass: "shot-still", quantity: 1, attempts: 2 }]);
+    expect(studioEscalationStartItems({ shot: generated, context: "take", model: true })).toEqual([{ stageId: "takes", operationClass: "shot-video", subject: "SH01", quantity: 3, attempts: 2 }]);
+    expect(studioEscalationStartItems({ shot: generated, context: "still", model: true })).toEqual([{ stageId: "sources", operationClass: "shot-still", subject: "SH01", quantity: 1, attempts: 2 }]);
     expect(studioEscalationStartItems({ shot: generated, context: "take", model: false })).toEqual([]);
   });
 });
@@ -267,7 +268,8 @@ describe("the stage modules read the production", () => {
     const ctx = await contextOf(world, "sources", owner);
     const read = await readStudioProductionRead(ctx.rt, ADDRESS, ctx.reads);
     // A composed shot makes its take with the studio's own tools: only a generated shot's take is paid.
-    const expected = read.shots.filter((item) => item.shot.stillSource === "generated").map((item) => ({ stageId: "takes" as const, operationClass: "shot-video" as const, quantity: Math.ceil(item.shot.requirements.durationSeconds), attempts: 2 }));
+    // C-A: the preview retains each generated shot's identity.
+    const expected = read.shots.filter((item) => item.shot.stillSource === "generated").map((item) => ({ stageId: "takes" as const, operationClass: "shot-video" as const, subject: item.shot.id, quantity: Math.ceil(item.shot.requirements.durationSeconds), attempts: 2 }));
     expect(expected.length).toBeGreaterThan(0);
     expect(await STUDIO_STAGE_MODULES.sources.starts!(ctx, "accept", null)).toEqual(expected);
     expect(await STUDIO_STAGE_MODULES.sources.starts!(ctx, "choose", "x")).toEqual([]);

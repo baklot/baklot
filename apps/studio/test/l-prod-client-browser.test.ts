@@ -5,11 +5,12 @@ import { fileURLToPath } from "node:url";
 import type { Page } from "playwright";
 import { MemoryStateDatabase } from "../../../packages/pipeline/src/hosted/memory-state.ts";
 import { readStudioStageView, type StudioProductionFrameView, type StudioStageView } from "../../../packages/pipeline/src/hosted/studio/stage-view.ts";
-import { ACCOUNT, ADDRESS, person } from "../../../packages/pipeline/test/studio/fixtures/produce-flow.ts";
+import { ACCOUNT, ADDRESS, APPROVER, decide, latestVersion, person } from "../../../packages/pipeline/test/studio/fixtures/produce-flow.ts";
 import type { StudioRuntime } from "../../../packages/pipeline/src/hosted/studio/contract.ts";
 import { studioStillCardWords } from "../../../packages/pipeline/src/hosted/studio/production-words.ts";
 import { STUDIO_TITLE_FORMAT, studioTitlePath } from "../../../packages/pipeline/src/hosted/studio/title.ts";
-import { acceptedWorld, exhaustedStillWorld, stillRoundOpen } from "../../../packages/pipeline/test/studio/fixtures/l-prod-world.ts";
+import { DEPS, acceptStage, acceptedWorld, driveStudioProduction, exhaustedStillWorld, ownedWorld, runAction, setOperationCaps, stillRoundOpen } from "../../../packages/pipeline/test/studio/fixtures/l-prod-world.ts";
+import { F3_SHOT_IDS } from "../../../packages/pipeline/test/studio/fixtures/produce-production.ts";
 import { syntheticPng } from "../../../packages/providers/test/wire-fakes/png.ts";
 import { openBrowserSession, type BrowserSession } from "../proof/browser.ts";
 import { measureStudioPage, STUDIO_VIEWPORTS } from "../proof/measure.ts";
@@ -160,6 +161,45 @@ describe("production stages in the browser", () => {
       window.scrollTo(0, 0);
     }, { view: payload, frame, stageId: view.stage.id, stageUrl: "/l-prod-test/stage.js", railUrl: "/l-prod-test/rail.js" });
   }
+
+  test("Sources and Takes enable free local retries and post no price digest", async () => {
+    const still = await ownedWorld();
+    await acceptStage(still.db, "references");
+    await acceptStage(still.db, "shot-plan");
+    await setOperationCaps(still.db, {}, 2);
+    const firstStill = (await driveStudioProduction(still, DEPS)).enqueued[0]!;
+    expect((await runAction(still.db, { ...still.runtime, renderer: undefined }, firstStill)).outcome).toMatchObject({ outcome: "held", reason: "renderer_unavailable" });
+    const options = (release: typeof still.release) => ({ hasPasskey: true, timeZone: "UTC", reads: { release, agentGrants: [] } });
+    const stillView = await readStudioStageView(withPictures(still.rt), ADDRESS, still.owner, "sources", options(still.release));
+
+    const take = await ownedWorld();
+    await stillRoundOpen(take);
+    await decide(take.db, take.release, APPROVER, await latestVersion(take.db), { vector: F3_SHOT_IDS.map((shotId) => ({ shotId, decision: "approve" as const })) });
+    await setOperationCaps(take.db, {}, 2);
+    const firstTake = (await driveStudioProduction(take, DEPS)).enqueued[0]!;
+    expect((await runAction(take.db, { ...take.runtime, renderer: undefined }, firstTake)).outcome).toMatchObject({ outcome: "held", reason: "renderer_unavailable" });
+    const takeView = await readStudioStageView(withPictures(take.rt), ADDRESS, take.owner, "takes", options(take.release));
+
+    await withBrowser([stillView, takeView], async ({ page, nonLoopbackRequests }) => {
+      const requests: { readonly path: string; readonly body: unknown }[] = [];
+      await page.route("**/api/studio/productions/*/stages/*/retry", (route) => {
+        requests.push({ path: new URL(route.request().url()).pathname, body: route.request().postDataJSON() });
+        return route.fulfill({ status: 200, contentType: "application/json", body: "{}" });
+      });
+      for (const view of [stillView, takeView]) {
+        await draw(page, view);
+        const button = page.locator('[data-action="try-again"][data-shot="SH01"]');
+        expect(await button.isEnabled()).toBe(true);
+        expect(await page.locator('.still-card[data-shot="SH01"] [data-starts="try-again"]').textContent()).toContain("No provider charge.");
+        const posted = page.waitForResponse((response) => response.url().endsWith(`/stages/${view.stage.id}/retry`) && response.request().method() === "POST");
+        await button.click();
+        expect((await posted).status()).toBe(200);
+      }
+      expect(requests.map((request) => request.path.split("/").slice(-2))).toEqual([["sources", "retry"], ["takes", "retry"]]);
+      expect(requests.map((request) => Object.keys(request.body as object).sort())).toEqual([["retryId", "shotId"], ["retryId", "shotId"]]);
+      expect(nonLoopbackRequests()).toEqual([]);
+    });
+  }, BROWSER_TIMEOUT_MS);
 
   test("Sources draws the open still round: one card to a shot, the still pinnable, the sketch tagged, the server's words", async () => {
     await withBrowser([roundView], async (session) => {

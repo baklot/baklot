@@ -5,7 +5,7 @@ import { readStudioActJournal } from "../../../packages/pipeline/src/hosted/stud
 import { studioActPaths } from "../../../packages/pipeline/src/hosted/studio/production-authority.ts";
 import type { StudioStageView } from "../../../packages/pipeline/src/hosted/studio/stage-view.ts";
 import { ACCOUNT, ADDRESS } from "../../../packages/pipeline/test/studio/fixtures/produce-flow.ts";
-import { leaveHeldCheck, payloadOf, releaseHold, runAction, served, stillsHeldWorld } from "../../../packages/pipeline/test/studio/fixtures/l-prod-world.ts";
+import { DEPS, acceptStage, driveStudioProduction, leaveHeldCheck, ownedWorld, payloadOf, releaseHold, runAction, served, setOperationCaps, stillsHeldWorld } from "../../../packages/pipeline/test/studio/fixtures/l-prod-world.ts";
 import { createStudioServer } from "../server/app.ts";
 import { accountPath } from "../server/identity.ts";
 import { stageRoutes } from "../server/routes/stages.ts";
@@ -68,7 +68,7 @@ describe("Try again through the stage route", () => {
   const retryPath = (stage: string) => `/api/studio/productions/${ADDRESS.productionId}/stages/${stage}/retry`;
 
   /** The Try again the Sources page offers on each shot's card, read through the stage route. */
-  async function offered(): Promise<ReadonlyMap<string, { readonly stageId: string; readonly retryId: string } | null>> {
+  async function offered(): Promise<ReadonlyMap<string, { readonly stageId: string; readonly retryId: string; readonly price: { readonly kind: string; readonly line: string; readonly digest?: string } } | null | undefined>> {
     const reply = await call("GET", `/api/studio/productions/${ADDRESS.productionId}/stages/sources?tz=UTC`, { who: owner });
     expect(reply.status).toBe(200);
     const view = JSON.parse(reply.body) as StudioStageView;
@@ -114,7 +114,15 @@ describe("Try again through the stage route", () => {
   test("the owner's press records the retry, starts that shot's still and no other, and a second press finds the step made", async () => {
     const cards = await offered();
     const retryId = cards.get("SH03")!.retryId;
-    const reply = await call("POST", retryPath("sources"), { who: owner, json: { shotId: "SH03", retryId } });
+    const price = cards.get("SH03")!.price;
+    // The card prints the most the retry can cost, and the press must name the digest of that price (spec C5): without it, or with another, nothing starts.
+    expect(price.kind).toBe("priced");
+    expect(price.line).toMatch(/^Try again starts the still: at most \$\d/);
+    refused(await call("POST", retryPath("sources"), { who: owner, json: { shotId: "SH03", retryId } }), 409, "price_changed");
+    refused(await call("POST", retryPath("sources"), { who: owner, json: { shotId: "SH03", retryId, priceDigest: "sha256:stale" } }), 409, "price_changed");
+    expect(await held.world.db.get(studioActPaths.retry(ADDRESS, retryId))).toBeNull();
+    expect(await outstandingStudioActions(held.world.db, ADDRESS)).toEqual([]);
+    const reply = await call("POST", retryPath("sources"), { who: owner, json: { shotId: "SH03", retryId, priceDigest: price.digest } });
     expect({ status: reply.status, body: JSON.parse(reply.body) as unknown }).toEqual({ status: 200, body: { retryId } });
     expect(await held.world.db.get(studioActPaths.retry(ADDRESS, retryId))).toMatchObject({ format: "studio-retry-v1", id: retryId, stageId: "sources", shotId: "SH03", kind: "still", actor: { kind: "person", accountId: ACCOUNT } });
     const open = await outstandingStudioActions(held.world.db, ADDRESS);
@@ -131,10 +139,11 @@ describe("Try again through the stage route", () => {
   });
 
   test("a press while work a Resume left held blocks the production is answered 409 not_ready with the line that says what to do, and records nothing", async () => {
-    const retryId = (await offered()).get("SH04")!.retryId;
+    const card = (await offered()).get("SH04")!;
+    const retryId = card.retryId;
     const left = await leaveHeldCheck(held.world);
     await releaseHold(held.world);
-    const reply = await call("POST", retryPath("sources"), { who: owner, json: { shotId: "SH04", retryId } });
+    const reply = await call("POST", retryPath("sources"), { who: owner, json: { shotId: "SH04", retryId, priceDigest: card.price.digest } });
     const body = JSON.parse(reply.body) as { readonly error?: unknown; readonly line?: unknown };
     expect({ status: reply.status, error: body.error }).toEqual({ status: 409, error: "not_ready" });
     expect(typeof body.line === "string" ? body.line : "").toContain("Resume");
@@ -142,4 +151,39 @@ describe("Try again through the stage route", () => {
     expect(await retriesKept()).toEqual([]);
     expect((await outstandingStudioActions(held.world.db, ADDRESS)).map((action) => action.id)).toEqual([left.id]);
   });
+});
+
+test("the local transform's Sources card posts Try again without a price digest", async () => {
+  const world = await ownedWorld();
+  await acceptStage(world.db, "references");
+  await acceptStage(world.db, "shot-plan");
+  await setOperationCaps(world.db, {}, 2);
+  const first = await driveStudioProduction(world, DEPS);
+  expect(await payloadOf(world.db, first.enqueued[0]!)).toMatchObject({ shotId: "SH01", mode: "transform" });
+  expect((await runAction(world.db, { ...world.runtime, renderer: undefined }, first.enqueued[0]!)).outcome).toMatchObject({ outcome: "held", reason: "renderer_unavailable" });
+  const deps = testDeps({ db: world.db });
+  const now = Date.now();
+  let token = "";
+  await world.db.transaction(async (tx) => { token = openSession(tx, { accountId: ACCOUNT, email: "owner@example.test", origin: "email_code", now, fresh: true }); });
+  const server = createStudioServer(deps, [stageRoutes(served(world))]);
+  const port = await listenLoopback(server);
+  try {
+    const headers = { origin: deps.config.publicOrigin, cookie: `${sessionCookieName(deps.config)}=${token}`, "x-csrf-token": csrfTokenFor(token) };
+    const page = await loopbackRequest(port, { method: "GET", path: `/api/studio/productions/${ADDRESS.productionId}/stages/sources?tz=UTC`, headers });
+    expect(page.status).toBe(200);
+    const view = JSON.parse(page.body) as StudioStageView;
+    const block = view.made.kind === "table" ? view.made.blocks.find((item) => item.type === "stills") : undefined;
+    if (block?.type !== "stills") throw new Error("Sources shows no still cards");
+    const retry = block.cards.find((card) => card.shotId === "SH01")?.retry;
+    expect(retry?.price.kind).toBe("free");
+    if (retry === undefined || retry === null) throw new Error("no local retry");
+    const body = Buffer.from(JSON.stringify({ shotId: "SH01", retryId: retry.retryId }));
+    const response = await loopbackRequest(port, { method: "POST", path: `/api/studio/productions/${ADDRESS.productionId}/stages/sources/retry`, headers: { ...headers, "content-type": "application/json", "content-length": String(body.length) }, body });
+    expect({ status: response.status, body: JSON.parse(response.body) }).toEqual({ status: 200, body: { retryId: retry.retryId } });
+    const [action] = await outstandingStudioActions(world.db, ADDRESS);
+    expect(await payloadOf(world.db, action!.id)).toMatchObject({ shotId: "SH01", mode: "transform", operationClass: null });
+    expect((await runAction(world.db, world.runtime, action!.id)).outcome).toMatchObject({ outcome: "result", operationId: null });
+  } finally {
+    await closeServer(server);
+  }
 });

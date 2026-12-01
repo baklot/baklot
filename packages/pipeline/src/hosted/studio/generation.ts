@@ -34,6 +34,8 @@ import { loadStudioAppliedEscalations } from "./applied-escalations.ts";
 import { studioShotAttempts } from "./attempts.ts";
 import { coverageKey, STUDIO_ACT_USE_FORMAT, studioActCoverage, studioActPaths, studioAttemptHeld, studioPersonsAct, studioRetryNamesHold, type StudioActUseRecord } from "./production-authority.ts";
 import { STUDIO_ROUTE_HOLD_SENTENCES, type StudioVisibleRouteHold } from "./production-words.ts";
+import { studioShotWork } from "./production-starts.ts";
+import { StudioCallBudgetExceeded, StudioConfirmedPriceRequired } from "./call-budget.ts";
 import {
  assertActive,
  asJson,
@@ -88,6 +90,8 @@ export interface StudioGenerationTarget {
  readonly technique?: string;
  /** The act that covers this spend. The action keeps it. */
  readonly authority?: StudioGenerationAuthority;
+ /** The budget of the newest act that covers this step (`production-price.ts`). It is the action's, outside the payload digest; with none, admission holds the step. */
+ readonly spendBudgetId?: string;
  /** Bridge requests stay refused until the transitions lane installs its continuity gate and transport. */
  readonly endFrame?: ArtifactRef;
 }
@@ -288,6 +292,21 @@ function sameFrame(a: ArtifactRef, b: ArtifactRef): boolean {
  */
 export async function enqueueStudioGeneration(db: StateDatabase, address: StudioAddress, target: StudioGenerationTarget, options: StudioGenerationEnqueueOptions): Promise<StudioGenerationEnqueued> {
  const workFence = await assertStudioWorkActive(db, address);
+ if (target.authority?.kind === "retry") {
+  const waits = await readStudioRendererWaitDocument(db, address);
+  const entry = Object.values(waits?.steps ?? {}).find((item) => item.shotId === target.shotId && item.artifact === target.artifact);
+  if (entry !== undefined && await inspectStudioRendererWait(db, address, entry, options.release) === "ready") {
+   const original = await db.get<Action>(hostedActionPath(address.accountId, entry.actionId));
+   if (original === null) throw new StateConflict("renderer origin moved");
+   const retained = studioReleaseScope(original, workFence.epoch) !== null;
+   const release = retained ? await readStudioReviewedRelease(db, address, workFence.epoch) : null;
+   if (retained && !release?.rendererWaits.some((item) => item.logicalStepId === entry.logicalStepId && item.actionId === entry.actionId && item.inputDigest === entry.inputDigest)) {
+    throw new StudioRendererWaiting(entry.logicalStepId);
+   }
+   return enqueueStudioGenerationWithWait(db, address, target, options, entry, workFence.epoch,
+    retained && workFence.epoch !== null ? { holdId: workFence.epoch, original } : undefined);
+  }
+ }
  return enqueueStudioGenerationWithWait(db, address, target, options, null, workFence.epoch);
 }
 
@@ -324,7 +343,8 @@ async function enqueueStudioGenerationWithWait(db: StateDatabase, address: Studi
  if (!Array.isArray(steering) || steering.some((line) => typeof line !== "string" || line.trim().length === 0)) refuse("invalid generation steering", []);
  if (target.technique !== undefined && (typeof target.technique !== "string" || target.technique.trim().length === 0)) refuse("invalid generation technique", []);
  const technique = target.technique ?? null;
- const generated = shot.stillSource === "generated";
+ const work = studioShotWork(shot, kind);
+ const generated = work.mode === "generation";
  if (!generated && (steering.length > 0 || technique !== null)) refuse("a transform takes no steering or technique", [target.shotId]);
  if (kind === "still" && gatePassed(evaluation, unit.id, "still")) refuse(`the still gate of ${unit.id} has passed`, [unit.id]);
 
@@ -355,15 +375,14 @@ async function enqueueStudioGenerationWithWait(db: StateDatabase, address: Studi
 
  const attempt = nextAttemptNumber(state, run, kind, target.shotId);
  const logicalStepId = `shot/${target.shotId}/${kind}/${attempt}`;
- const operationClass = generated ? (kind === "still" ? "shot-still" : "shot-video") : null;
  const expectedOrdinal = generated ? await nextStudioAdmissionOrdinal(db, accountId, { productionId, logicalStepId, inputBindingDigest: inputDigest }) : 0;
  const payload: StudioGenerateActionPayload = {
   format: STUDIO_GENERATE_ACTION_FORMAT,
   unitId: unit.id,
   shotId: target.shotId,
   artifact: target.artifact,
-  mode: generated ? "generation" : "transform",
-  operationClass,
+  mode: work.mode,
+  operationClass: work.operationClass,
   attempt,
   logicalStepId,
   expectedOrdinal,
@@ -389,6 +408,7 @@ async function enqueueStudioGenerationWithWait(db: StateDatabase, address: Studi
   nextState: production.state,
   action: {
    id: actionId, kind: STUDIO_GENERATE_ACTION_KIND, paid: false, payload: asJson(payload),
+   ...(target.spendBudgetId === undefined ? {} : { spendBudgetId: target.spendBudgetId }),
    ...(reviewedRenderer === undefined || resume === null ? {} : { releaseHoldId: reviewedRenderer.holdId, studioRendererSource: { logicalStepId: resume.logicalStepId, actionId: resume.actionId, inputDigest: resume.inputDigest } })
   },
   guard: async (tx) => {
@@ -611,6 +631,7 @@ export async function beginStudioGeneration(db: StateDatabase, address: StudioAd
  const begun = await new OperationRepository(db, accountId, { maxClockSkewMs: runtime.maxClockSkewMs, clock: runtime.clock ?? Date.now, authority: once }).beginOperation({ productionId, expectedRevision: claim.expectedRevision, lease: claim.lease, logicalStepId: payload.logicalStepId, inputBindingDigest: prepared.requestDigest }).catch((error: unknown) => {
   // A grant withdrawn between the preparation and the reservation stops the spend inside the transaction: nothing was reserved, so the work is held with the sentence.
   if (error instanceof StudioRightsHeld) throw new StudioAdmissionHeld(error.reason, error.detail);
+  if (error instanceof StudioCallBudgetExceeded || error instanceof StudioConfirmedPriceRequired) throw new StudioAdmissionHeld("spend_refused", error.message);
   throw error;
  });
  if (begun.disposition !== "send") refuse("the operation is already in flight", [begun.operation.state]);

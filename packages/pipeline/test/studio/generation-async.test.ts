@@ -32,7 +32,8 @@ import {
 import { studioGateBinding } from "../../src/hosted/studio/graph.ts";
 import { loadStudioReviewState, openStudioReviewVersion, prepareStudioDecision, recordStudioDecision } from "../../src/hosted/studio/review.ts";
 import { StudioMediaFetchRefused, type StudioMediaFetchBinding } from "../../src/hosted/studio/media-fetch.ts";
-import { enqueueStudioGeneration, executeStudioGeneration, type StudioGenerationClaim, type StudioGenerationRuntime } from "../../src/hosted/studio/generation.ts";
+import { executeStudioGeneration, type StudioGenerationClaim, type StudioGenerationRuntime } from "../../src/hosted/studio/generation.ts";
+import { enqueueFundedGeneration as enqueueStudioGeneration } from "./funding.ts";
 import type { WorkflowBinding, WorkflowEvidence } from "../../src/hosted/workflow-graph.ts";
 import { F3_ACCOUNT_ID, F3_OWNER_ID, F3_PRODUCTION_ID, F3_SHOT_IDS, type F3Seeded } from "./fixtures/produce-production.ts";
 import { seedF4 } from "./fixtures/take-production.ts";

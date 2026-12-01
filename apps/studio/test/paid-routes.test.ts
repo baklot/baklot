@@ -18,6 +18,8 @@ import { operationClassSettingsPath } from "../../../packages/pipeline/src/hoste
 import { loadProviderCatalog, unitPrice } from "../../../packages/pipeline/src/hosted/provider-catalog.ts";
 import { TariffRepository } from "../../../packages/pipeline/src/hosted/tariff-state.ts";
 import { studioDigest, type StudioCredentials } from "../../../packages/pipeline/src/hosted/studio/contract.ts";
+import { hostedActionPath } from "../../../packages/pipeline/src/hosted/production-state.ts";
+import { readStudioCallBudget, studioCallBudgetId } from "../../../packages/pipeline/src/hosted/studio/call-budget.ts";
 import { advanceStudioMediaJob, type StudioMediaJobInput, type StudioMediaRuntime } from "../../../packages/pipeline/src/hosted/studio/media-jobs.ts";
 import { commissionStudioProduction } from "../../../packages/pipeline/src/hosted/studio/production.ts";
 import { readStudioLedger } from "../../../packages/pipeline/src/hosted/studio/provider-views.ts";
@@ -280,6 +282,12 @@ describe("paid route acceptance", () => {
   expect(rows).toHaveLength(1);
   expect(rows[0]?.reservedMicros).toBeGreaterThan(0);
   expect(rows[0]?.maximumMicros).toBeLessThanOrEqual(10_000);
+  const outcome = result[0];
+  if (outcome === undefined || !("evidence" in outcome)) throw new Error("paid route has no evidence");
+  const action = await w.db.get<{ spendBudgetId?: string }>(hostedActionPath(ACCOUNT, outcome.evidence.actionId));
+  const budgetId = studioCallBudgetId("decision", `paid-route-${studioDigest({ step: "fal-still", job: w.job, maximumMicros: 10_000 })}`);
+  expect(action?.spendBudgetId).toBe(budgetId);
+  expect(await readStudioCallBudget(w.db, ADDRESS, budgetId)).toMatchObject({ ceilingMicros: 10_000, committedMicros: rows[0]?.maximumMicros });
   const again = await runPaidRoutePlan(w.input);
   expect(again[0]).toMatchObject({ step: "fal-still", status: "awaiting_settlement" });
   expect(w.fake.requests.filter((request) => request.method === "POST")).toHaveLength(1);

@@ -22,6 +22,7 @@ import { studioArtifactInputDigest } from "../../src/hosted/studio/graph.ts";
 import { createStudioOperationAuthority, type PreparedStudioAdmission, type StudioAdmissionContext } from "../../src/hosted/studio/admission.ts";
 import { recordStudioQuoteEvidence, STUDIO_QUOTE_EVIDENCE_FORMAT, type StudioQuoteEvidence } from "../../src/hosted/studio/quotes.ts";
 import type { StudioReviewState } from "../../src/hosted/studio/review.ts";
+import { fundBudget } from "./funding.ts";
 
 /*
  * Selection over bounded quotes for the take models (E6, L45, correction 8). These run the selection the admission runs,
@@ -274,12 +275,13 @@ async function harnessOf(state: StudioBindingState, clock: () => number, quoteFo
 
 /** Enqueues one studio generation action and claims it, as the worker does. */
 async function enqueue(h: Harness, actionId: string, expectedRevision: number, payload: StudioGenerateActionPayload): Promise<{ lease: Lease; expectedRevision: number }> {
+  const spendBudgetId = await fundBudget(h.db, { accountId: ACCOUNT, productionId: PRODUCTION });
   await h.productions.enqueue({
     productionId: PRODUCTION,
     expectedRevision,
     nextStatus: "active",
     nextState: { hostedAdmission: STUDIO_ADMISSION, stateFormat: STUDIO_STATE_FORMAT, policyVersion: 1, engine: null },
-    action: { id: actionId, kind: STUDIO_GENERATE_ACTION_KIND, paid: false, payload: payload as unknown as Json },
+    action: { id: actionId, kind: STUDIO_GENERATE_ACTION_KIND, paid: false, payload: payload as unknown as Json, spendBudgetId },
   });
   await h.db.transaction(async (tx) => {
     const path = hostedActionOperationIndexPath(ACCOUNT, actionId);

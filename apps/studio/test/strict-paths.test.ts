@@ -1,5 +1,6 @@
 import { describe, expect, test } from "bun:test";
 import { generateKeyPairSync, randomBytes, type KeyObject } from "node:crypto";
+import { studioDecisionPricePath } from "../../../packages/pipeline/src/hosted/studio/decision-price.ts";
 import { operatorPasskeyOf, operatorProofRequest } from "../proof/operator-client.ts";
 import { type OperatorPasskey } from "../server/operator-proof.ts";
 import { loadSession } from "../server/session.ts";
@@ -69,6 +70,18 @@ function mcpCall(port: number, token: string, method: string, params: unknown): 
 }
 
 describe("studio document paths on a store that validates them (SR1-SERVER-005)", () => {
+  test("decision price records use even Firestore document paths", async () => {
+    const address = { accountId: "account", productionId: "production" };
+    const db = new StrictMemoryStateDatabase();
+    for (const call of ["accept", "send_back", "choose"] as const) {
+      const path = studioDecisionPricePath(address, "sources", call);
+      expect(path).toEndWith(`/decisionPrices/sources-${call}`);
+      await db.transaction(async (tx) => { tx.set(path, { call }); });
+      expect(await db.get(path)).toEqual({ call });
+      expect(() => db.get(`${path}/extra`)).toThrow("even number of components");
+    }
+  });
+
   test("the deployed operator route issues a proof session", async () => {
     const now = Date.now();
     const deps = testDeps({ db: new StrictMemoryStateDatabase(), clock: { now: () => now }, proof: PROOF });

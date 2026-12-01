@@ -503,6 +503,27 @@ describe("review staging and metadata-only reclamation", () => {
     }
   });
 
+  test("an idle staging sweep leaves an unchanged cursor untouched but writes a changed cursor", async () => {
+    const w = await world();
+    const path = "studioReviewStaging/cursor";
+    await w.db.transaction(async (tx) => { tx.set(path, { format: "studio-review-staging-cursor-v1", after: null }); });
+    let cursorWrites = 0;
+    const db: StudioReviewReclaimRuntime["db"] = {
+      get: w.db.get.bind(w.db), listActions: w.db.listActions.bind(w.db),
+      transaction: (body) => w.db.transaction((tx) => body({
+        get: tx.get, create: tx.create, delete: tx.delete,
+        set(key, value) { if (key === path) cursorWrites++; tx.set(key, value); },
+      })),
+    };
+    const rt = { ...w.rt, db };
+    expect((await reclaimStudioReviewStaging(rt, { untilMs: NOW + 60_000 })).complete).toBe(true);
+    expect(cursorWrites).toBe(0);
+    await w.db.transaction(async (tx) => { tx.set(path, { format: "studio-review-staging-cursor-v1", after: "past-end" }); });
+    expect((await reclaimStudioReviewStaging(rt, { untilMs: NOW + 60_000 })).complete).toBe(true);
+    expect(cursorWrites).toBe(1);
+    expect(await w.db.get(path)).toEqual({ format: "studio-review-staging-cursor-v1", after: null });
+  });
+
   test("a store with no list capability reports unavailable without touching state", async () => {
     const w = await world();
     const { put, stat, readRange, putLayer, statLayer, readRangeLayer, artifactStore } = w.store;

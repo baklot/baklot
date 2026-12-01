@@ -12,7 +12,7 @@
  */
 import { describe, expect, test } from "bun:test";
 import { studioDigest, studioReviewConsumedPath, type StudioGenerationAuthority } from "../../src/hosted/studio/contract.ts";
-import { enqueueStudioGeneration } from "../../src/hosted/studio/generation.ts";
+import { enqueueFundedGeneration as enqueueStudioGeneration, fundBudget } from "./funding.ts";
 import { outstandingStudioActions, StudioControllerRefused } from "../../src/hosted/studio/controller-core.ts";
 import { studioPrepareStageDecision } from "../../src/hosted/studio/front-door.ts";
 import { readStudioStageCallView, readStudioStageView } from "../../src/hosted/studio/stage-view.ts";
@@ -38,6 +38,12 @@ import {
 } from "./fixtures/l-prod-world.ts";
 
 const reads = (world: World) => ({ release: world.release, agentGrants: [] });
+
+function retryPrice(retry: { readonly price: { readonly kind: "priced"; readonly digest: string } | { readonly kind: "held"; readonly line: string } | { readonly kind: "free"; readonly line: string } }): string | undefined {
+  if (retry.price.kind === "held") throw new Error(retry.price.line);
+  // A free retry (a held local transform) is pressed with no price digest.
+  return retry.price.kind === "priced" ? retry.price.digest : undefined;
+}
 
 /** The model of another provider the passkey chooses, the choices shown with its ceiling, and the call prepared for it. */
 async function chooseModel(stuck: Awaited<ReturnType<typeof exhaustedStillWorld>>, rt = stuck.rt) {
@@ -109,7 +115,7 @@ describe("paid work is bound to the act that covers it: this shot and this kind 
     }
     // The person's press on SH03 starts SH03's still and no other.
     const retry = cards.get("SH03")!.retry!;
-    expect(await studioRetryHeldStep(served(world), ADDRESS, { person: world.owner, stageId: "sources", shotId: "SH03", retryId: retry.retryId })).toEqual({ retryId: retry.retryId });
+    expect(await studioRetryHeldStep(served(world), ADDRESS, { person: world.owner, stageId: "sources", shotId: "SH03", retryId: retry.retryId, priceDigest: retryPrice(retry) })).toEqual({ retryId: retry.retryId });
     const open = await outstandingStudioActions(world.db, ADDRESS);
     expect(open).toHaveLength(1);
     expect(await payloadOf(world.db, open[0]!.id)).toMatchObject({ shotId: "SH03", artifact: "shot-still", authority: { kind: "retry", stageId: "sources", retryId: retry.retryId } });
@@ -142,7 +148,7 @@ describe("paid work is bound to the act that covers it: this shot and this kind 
     const card = (await sourcesCards(world)).get("SH04")!;
     expect(card).toMatchObject({ stamp: "passed", word: "Approved", retry: { stageId: "takes" } });
     expect(card.line).toContain("Its take was not started.");
-    await studioRetryHeldStep(served(world), ADDRESS, { person: world.owner, stageId: "takes", shotId: "SH04", retryId: card.retry!.retryId });
+    await studioRetryHeldStep(served(world), ADDRESS, { person: world.owner, stageId: "takes", shotId: "SH04", retryId: card.retry!.retryId, priceDigest: retryPrice(card.retry!) });
     const [open] = await outstandingStudioActions(world.db, ADDRESS);
     expect(await payloadOf(world.db, open!.id)).toMatchObject({ shotId: "SH04", artifact: "take", authority: { kind: "retry", stageId: "takes", retryId: card.retry!.retryId } });
   });
@@ -151,7 +157,7 @@ describe("paid work is bound to the act that covers it: this shot and this kind 
     const { world } = await stillsHeldWorld();
     // SH03's Try again is pressed on a runtime with no driver, so it is recorded and delivered and queues nothing.
     const sh03 = (await sourcesCards(world)).get("SH03")!.retry!;
-    await studioRetryHeldStep(world.rt, ADDRESS, { person: world.owner, stageId: "sources", shotId: "SH03", retryId: sh03.retryId });
+    await studioRetryHeldStep(world.rt, ADDRESS, { person: world.owner, stageId: "sources", shotId: "SH03", retryId: sh03.retryId, priceDigest: retryPrice(sh03) });
     const queue = (shotId: string, authority: StudioGenerationAuthority) => enqueueStudioGeneration(world.db, ADDRESS, { shotId, artifact: "shot-still", authority }, { release: world.release, clock });
     const uncovered = await queue("SH02", { kind: "work_finished" });
     expect((await runAction(world.db, world.runtime, uncovered.actionId)).outcome.outcome).toBe("held");
@@ -249,8 +255,11 @@ describe("the ceiling a person signed binds every try of the pinned model", () =
     const { world, rt } = stuck;
     const { model, prepared } = await chooseModel(stuck);
     // The passkey allowed two tries at the 1,000,000 cap: 2,000,000 for both together.
+    if (model.maximumMicros === null) throw new Error("The chosen model has no finite price");
     expect(model.maximumMicros).toBe(2_000_000);
     const recorded = await escalationDecision.record(rt, ADDRESS, passkey(stuck.owner, prepared.challengeId), { verifier });
+    // Spend-authority spec C3: the front door records the chosen model's signed maximum for this challenge.
+    await fundBudget(world.db, ADDRESS, prepared.challengeId, model.maximumMicros);
     const decision = { kind: "decision", stageId: "shot-review", decisionIds: recorded.decisionIds } as const;
     const applied = await advanceStudioProduction(rt, ADDRESS, decision, DEPS);
     expect(applied.enqueued).toHaveLength(1);
@@ -266,15 +275,18 @@ describe("the ceiling a person signed binds every try of the pinned model", () =
     // The decision's one try is used: delivered again it starts nothing. The person's Try again on the held still brings the retry, and a request inside what was signed is made.
     expect((await advanceStudioProduction(rt, ADDRESS, decision, DEPS)).enqueued).toEqual([]);
     const owned = { ...world, rt, owner: stuck.owner };
+    // Spend-authority spec C1: separate acts with different budgets need distinct timestamps.
+    let retryTime = clock();
+    const retryRt = { ...rt, clock: () => ++retryTime, production: createStudioProductionPort(DEPS) };
     const again = async () => {
       const retry = (await sourcesCards(owned)).get("SH03")!.retry!;
-      await studioRetryHeldStep({ ...rt, production: createStudioProductionPort(DEPS) }, ADDRESS, { person: stuck.owner, stageId: "sources", shotId: "SH03", retryId: retry.retryId });
+      await studioRetryHeldStep(retryRt, ADDRESS, { person: stuck.owner, stageId: "sources", shotId: "SH03", retryId: retry.retryId, priceDigest: retryPrice(retry) });
       return (await outstandingStudioActions(world.db, ADDRESS)).map((action) => action.id);
     };
     const retried = await again();
     expect(retried).toHaveLength(1);
     const made = await runAction(world.db, priced(1_500_000), retried[0]!);
-    if (made.outcome.outcome !== "result" || made.outcome.operationId === null) throw new Error(`the try inside the ceiling ended ${made.outcome.outcome}`);
+    if (made.outcome.outcome !== "result" || made.outcome.operationId === null) throw new Error(`the try inside the ceiling ended ${JSON.stringify(made.outcome)}`);
     const left = await studioSignedCeilingRemaining(world.db, ADDRESS, { ceilingMicros: 2_000_000, operationIds: [made.outcome.operationId] });
     expect(left).toBeLessThan(2_000_000);
 
