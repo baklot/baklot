@@ -13,6 +13,8 @@ export interface CeremonyInput {
 export interface AssertionInput extends CeremonyInput {
   /** The signature counter to report. Defaults to the next value for this authenticator. */
   readonly counter?: number;
+  /** The user handle the assertion reports (the account id the studio enrolled the credential under), as text. Omitted: none is reported. */
+  readonly userHandle?: string;
 }
 
 const FLAG_USER_PRESENT = 0x01;
@@ -88,6 +90,7 @@ export class SoftwareAuthenticator {
         clientDataJSON: clientDataJSON.toString("base64url"),
         authenticatorData: authenticatorData.toString("base64url"),
         signature: sign("sha256", signedData, this.privateKey).toString("base64url"),
+        ...(input.userHandle === undefined ? {} : { userHandle: Buffer.from(input.userHandle, "utf8").toString("base64url") }),
       },
     };
   }

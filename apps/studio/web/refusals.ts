@@ -4,6 +4,9 @@ import { PasskeyCancelled } from "./webauthn.ts";
 
 const UNREACHABLE = "The studio could not be reached. Try again.";
 
+/** What the page says when the studio did not confirm a sign-out: the session may still be valid, so the person is not shown as signed out. */
+export const SIGN_OUT_UNCONFIRMED = "The studio did not confirm the sign-out, so you may still be signed in on this device. Try again.";
+
 /** What a paused production's refused workflow change says (409 `production_paused`); the frame's line leads to Resume. */
 export const PRODUCTION_PAUSED = "This production is paused. Nothing new starts until it is resumed.";
 
@@ -405,6 +408,16 @@ export function invitationRefusal(error: unknown, email: string): string {
     }
   }
   return UNREACHABLE;
+}
+
+/**
+ * A write that hands out durable access (an invitation, an agent's connection) is refused `fresh_sign_in_required` while the sign-in is
+ * older than the fresh window. The page then sends the person through `/signin?next=<this page>&fresh=1` and back. True when it did.
+ */
+export function signInAgain(error: unknown): boolean {
+  if (!(error instanceof ApiError) || error.code !== "fresh_sign_in_required") return false;
+  window.location.assign(`/signin?next=${encodeURIComponent(window.location.pathname + window.location.search)}&fresh=1`);
+  return true;
 }
 
 /** Words for a refused recording upload. */

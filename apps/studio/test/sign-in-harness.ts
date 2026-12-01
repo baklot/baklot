@@ -93,6 +93,34 @@ export function fieldsOf(value: unknown): Readonly<Record<string, unknown>> {
   return Object.fromEntries(Object.entries(value));
 }
 
+/**
+ * A store whose transactions call `afterRead(path)` after each read inside a transaction body: a test moves the clock in the middle of
+ * one attempt (no retry involved), or makes one read fail, by what the hook does. Put it under `startHarness({ db })`.
+ */
+export class ReadHookDb implements StateDatabase {
+  afterRead: ((path: string) => void) | null = null;
+  constructor(readonly inner: StateDatabase = new MemoryStateDatabase()) {}
+  async get<T>(path: string): Promise<T | null> {
+    const read = await this.inner.get<T>(path);
+    this.afterRead?.(path);
+    return read;
+  }
+  listActions(accountKey: string, productionId?: string) { return this.inner.listActions(accountKey, productionId); }
+  transaction<T>(body: (tx: StateTransaction) => Promise<T>): Promise<T> {
+    return this.inner.transaction((tx) => body(new Proxy(tx, {
+      get: (target, property) => {
+        const value: unknown = Reflect.get(target, property, target);
+        if (property !== "get" || typeof value !== "function") return typeof value === "function" ? value.bind(target) : value;
+        return async (path: string) => {
+          const read: unknown = await value.call(target, path);
+          this.afterRead?.(path);
+          return read;
+        };
+      },
+    })));
+  }
+}
+
 export interface HarnessOptions {
   readonly origin?: string;
   readonly accounts?: readonly string[];

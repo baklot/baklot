@@ -12,7 +12,7 @@ import { openBrowserSession, type BrowserSession } from "../proof/browser.ts";
 import { measureStudioPage } from "../proof/measure.ts";
 import { startStudioLocalStack, type StudioLocalStack } from "../server/local-stack.ts";
 import { createStudioServer } from "../server/app.ts";
-import { accountPath } from "../server/identity.ts";
+import { accountPath, identityPath, type StudioIdentityRecord } from "../server/identity.ts";
 import { openSession } from "../server/session.ts";
 import { loadStudioBundle, studioStaticRoutes } from "../server/static.ts";
 import { testBundleDirectory } from "./bundle.ts";
@@ -141,10 +141,15 @@ describe("Checks screens in the browser", () => {
     const now = Date.now();
     await db.transaction(async (tx) => {
       tx.create(accountPath(ACCOUNT_ID), { format: "studio-account-v1", email: EMAIL, createdAt: now });
+      tx.create<StudioIdentityRecord>(identityPath(EMAIL), { format: "studio-identity-v1", accountId: ACCOUNT_ID, email: EMAIL, createdAt: now });
       token = openSession(tx, { accountId: ACCOUNT_ID, email: EMAIL, origin: "email_code", now, fresh: true });
     });
     const bundle = await loadStudioBundle(await testBundleDirectory());
-    server = createStudioServer(testDeps({ db }), [studioStaticRoutes(bundle)]);
+    const deps = testDeps({ db });
+    // A person's session is honoured only while its address is admitted: this person is on the owner list.
+    const owners: string[] = deps.config.accounts as string[];
+    owners.push(EMAIL);
+    server = createStudioServer(deps, [studioStaticRoutes(bundle)]);
     const port = await listenLoopback(server);
     // localhost, not 127.0.0.1: a passkey's relying party is a host name, and the virtual authenticator signs for it.
     origin = `http://localhost:${port}`;

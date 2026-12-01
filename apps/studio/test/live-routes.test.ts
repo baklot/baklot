@@ -236,7 +236,8 @@ afterEach(() => {
 
 /** A second signed-in session for the same account, opened the way a sign-in opens one: signing one out leaves the other. */
 async function anotherSession(of: Session): Promise<Session> {
-  const opened = await signIn(deps, of.accountId);
+  // Every caller is an invited member: a second session must not put the member's address on the owner list.
+  const opened = await signIn(deps, of.accountId, { listed: false });
   return { cookie: opened.cookie, csrf: opened.csrf, accountId: of.accountId };
 }
 
@@ -606,7 +607,8 @@ describe("streams are bounded and end when access does", () => {
     const end = await stream.waitFor((frame) => frame.event === "end", 15_000);
     expect(end.data).toEqual({ reason: "access" });
     const refused = await call("GET", changes(), approver);
-    expect([refused.status, json(refused)]).toEqual([404, { error: "not_found" }]);
+    // S-01: the withdrawn member's session is not honoured once the grant is gone.
+    expect([refused.status, json(refused)]).toEqual([401, { error: "unauthenticated" }]);
   });
 });
 
@@ -811,10 +813,11 @@ describe("an imported production is the owner's to read alone (08 row 9)", () =>
     });
     for (const path of [events(), changes(), `/api/studio/productions/${productionId}`]) {
       const refused = await call("GET", path, screener);
-      expect([path, refused.status, json(refused)]).toEqual([path, 404, { error: "not_found" }]);
+      // S-01: a member's only grant opens nothing on an import, so the session is not honoured at all: the same refusal as no session.
+      expect([path, refused.status, json(refused)]).toEqual([path, 401, { error: "unauthenticated" }]);
     }
     const refusedPresence = await call("POST", presence(), screener, { stageId: null });
-    expect([refusedPresence.status, json(refusedPresence)]).toEqual([404, { error: "not_found" }]);
+    expect([refusedPresence.status, json(refusedPresence)]).toEqual([401, { error: "unauthenticated" }]);
     expect((await call("GET", changes(), owner)).status).toBe(200);
     const stream = await open(events(), owner);
     expect(stream.status).toBe(200);

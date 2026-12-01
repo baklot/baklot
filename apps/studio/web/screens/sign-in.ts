@@ -1,5 +1,6 @@
 import { api, ApiError } from "../api.ts";
 import { h, type Child } from "../dom.ts";
+import { PasskeyCancelled, signWithPasskey } from "../webauthn.ts";
 import { waitText } from "./wait.ts";
 
 const SENT = "If this address can use the studio, a code is on its way.";
@@ -9,7 +10,7 @@ const SENT = "If this address can use the studio, a code is on its way.";
  * can use the studio. The code step opens after a send, and each refusal says what to do next. The screen is the door
  * and, at the window's foot where the top rail carries none, a corner with About.
  */
-export function signInScreen(onSignedIn: () => void, onAbout: () => void): DocumentFragment {
+export function signInScreen(onSignedIn: () => void, onAbout: () => void, onPasskeySignedIn: () => void): DocumentFragment {
   const requestStatus = h("p", { class: "status-line", role: "status", id: "request-status" });
   const codeStatus = h("p", { class: "status-line", role: "alert", id: "code-status" });
   const email = h("input", { id: "email", name: "email", type: "email", autocomplete: "email", required: true, spellcheck: "false", "aria-describedby": "request-status" });
@@ -67,6 +68,8 @@ export function signInScreen(onSignedIn: () => void, onAbout: () => void): Docum
     }
   }
 
+  // Passkey sign-in comes first where the browser has passkeys. It asks for no address, so the page still never says whether an address can use the studio.
+  const passkeyBlock = passkeysSupported() ? passkeySignInBlock(onPasskeySignedIn, send) : null;
   const about = h("button", { type: "button", class: "quiet" }, "About");
   about.addEventListener("click", () => onAbout());
   const screen = document.createDocumentFragment();
@@ -76,6 +79,7 @@ export function signInScreen(onSignedIn: () => void, onAbout: () => void): Docum
         "section",
         { class: "panel glass-page", "aria-labelledby": "sign-in-title" },
         h("h1", { id: "sign-in-title" }, "Sign in"),
+        passkeyBlock,
         h("p", { class: "lead" }, "We email a one-time code to your address. Enter it here to sign in."),
         requestForm,
         codeForm,
@@ -141,4 +145,48 @@ function verifyRefusal(error: unknown): string {
 function retryAfter(error: ApiError): number {
   const seconds = error.body.retryAfterSeconds;
   return typeof seconds === "number" && seconds > 0 ? Math.ceil(seconds) : 60;
+}
+
+/** True where the browser can run a passkey ceremony. */
+function passkeysSupported(): boolean {
+  return typeof window.PublicKeyCredential === "function" && "credentials" in navigator && navigator.credentials !== undefined;
+}
+
+/**
+ * Sign in with a passkey, offered first: one button, no address. The studio's options name no credential, the browser offers the
+ * person's own passkey for this site, and the studio checks the assertion. A cancelled ceremony says nothing; a refusal says to send a
+ * code instead and never why. The emailed code stays below, as before.
+ */
+function passkeySignInBlock(onPasskeySignedIn: () => void, sendCode: HTMLButtonElement): HTMLElement {
+  const status = h("p", { class: "status-line", role: "alert", id: "passkey-sign-in-status" });
+  const button = h("button", { type: "button", class: "lit", "data-primary": true, "data-action": "passkey-sign-in" }, "Sign in with a passkey");
+  // The passkey is the action that moves the work here; the code step takes it back when it opens.
+  sendCode.removeAttribute("data-primary");
+  button.addEventListener("click", () => {
+    button.disabled = true;
+    status.textContent = "";
+    signInWithPasskey().then(
+      () => onPasskeySignedIn(),
+      (error: unknown) => {
+        status.textContent = passkeyRefusal(error);
+        button.disabled = false;
+      },
+    );
+  });
+  return h("div", { class: "panel-form", "data-passkey-sign-in": true }, button, status);
+}
+
+async function signInWithPasskey(): Promise<void> {
+  const { options } = await api.passkeySignInOptions();
+  const response = await signWithPasskey(options.challenge);
+  await api.passkeySignIn(options.challenge, response);
+}
+
+function passkeyRefusal(error: unknown): string {
+  if (error instanceof PasskeyCancelled) return "";
+  if (error instanceof ApiError) {
+    if (error.code === "rate_limited") return `Too many attempts. Try again in ${waitText(retryAfter(error))}.`;
+    if (error.code === "invalid_passkey") return "That passkey could not be used. Send a code instead.";
+  }
+  return "The studio could not be reached. Try again.";
 }

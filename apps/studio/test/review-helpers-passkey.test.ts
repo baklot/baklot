@@ -98,3 +98,83 @@ describe("enrolling a virtual passkey on a page whose sign-in may have outlived 
     });
   }, BROWSER_TIMEOUT_MS);
 });
+
+describe("the passkey screen's Sign in again link", () => {
+  test("opens the sign-in form for a signed-in person whose sign-in is stale, and the new sign-in is fresh", async () => {
+    await withSignedInPerson(async (local, session) => {
+      const { page } = session;
+      skew.ms = FRESH_WINDOW_MS + 1_000;
+      expect((await passkeyScreen(page, local.origin)).said).toContain(SIGN_IN_AGAIN);
+      await page.getByRole("link", { name: "Sign in again" }).click();
+      await page.waitForSelector('main[data-screen="signin"][data-ready="true"]');
+      expect(new URL(page.url()).pathname).toBe("/signin");
+      expect(await page.locator('form[data-action="send-code"]').count()).toBe(1);
+      await page.fill("#email", PERSON);
+      await page.click('form[data-action="send-code"] button[type="submit"]');
+      await page.waitForSelector('form[data-action="sign-in"]:not([hidden])');
+      const code = /\b(\d{8})\b/.exec(local.resend.messages().filter((entry) => entry.to === PERSON).at(-1)?.text ?? "")?.[1];
+      if (code === undefined) throw new Error("the local sign-in message has no code");
+      await page.fill("#code", code);
+      await page.click('form[data-action="sign-in"] button[type="submit"]');
+      await page.waitForURL(/\/account\/passkey(?:\?.*)?$/);
+      expect(await isFresh(page)).toBe(true);
+      expect((await passkeyScreen(page, local.origin)).buttons).toBe(1);
+    });
+  }, BROWSER_TIMEOUT_MS);
+
+  test("a stale session sent to the sign-in page by any other link is still carried on to its page", async () => {
+    await withSignedInPerson(async (local, session) => {
+      const { page } = session;
+      skew.ms = FRESH_WINDOW_MS + 1_000;
+      await page.goto(`${local.origin}/signin?next=%2Faccount%2Fpasskey`, { waitUntil: "load" });
+      await page.waitForSelector('main[data-screen="passkey"][data-ready="true"]');
+      expect(await page.locator('form[data-action="send-code"]').count()).toBe(0);
+    });
+  }, BROWSER_TIMEOUT_MS);
+});
+
+describe("where a sign-in continues", () => {
+  test("only a local path of this origin is carried on: a tab or line break inside //host, a backslash, an absolute URL and dot segments that leave // all fall back to the studio", async () => {
+    await withSignedInPerson(async (local, session) => {
+      const { page } = session;
+      const continueHref = async (next: string): Promise<string | null> => {
+        await page.goto(`${local.origin}/account/passkey?next=${encodeURIComponent(next)}`, { waitUntil: "load" });
+        await page.waitForSelector('main[data-screen="passkey"][data-ready="true"]');
+        return page.locator("main a.button:not(.lit)").getAttribute("href");
+      };
+      for (const hostile of ["/\t/evil.example", "/\n/evil.example", "/\r/evil.example", "//evil.example", "/\\evil.example", "/\\/evil.example", "https://evil.example", "javascript:alert(1)", "/.//evil.example", "evil.example", "//["]) {
+        expect({ hostile, href: await continueHref(hostile) }).toEqual({ hostile, href: "/studio" });
+      }
+      // A local path, with its query and fragment, is kept in its normalized form.
+      expect(await continueHref("/studio/some-production?tab=a")).toBe("/studio/some-production?tab=a");
+      expect(await continueHref("/a/../studio")).toBe("/studio");
+      // A fragment stays on the destination.
+      expect(await continueHref("/studio/some-production?tab=a#notes")).toBe("/studio/some-production?tab=a#notes");
+      // A double-encoded separator is path data: it is neither decoded into a slash or backslash nor read as an authority, and the result is a same-origin path.
+      for (const encoded of ["/%252f%252fevil.example", "/%255cevil.example", "/studio/%252fevil.example/%255c"]) {
+        const href = await continueHref(encoded);
+        expect({ encoded, href }).toEqual({ encoded, href: encoded });
+        expect(new URL(href ?? "", local.origin).origin).toBe(local.origin);
+      }
+    });
+  }, BROWSER_TIMEOUT_MS);
+});
+
+describe("signing in with a passkey from the sign-in page", () => {
+  test("a person who added a passkey signs out and signs back in with it alone: no mail, a fresh session, and the sign-in page offers the passkey first", async () => {
+    await withSignedInPerson(async (local, session) => {
+      const { page } = session;
+      await addVirtualPasskey(page, local);
+      await page.click('button[data-action="sign-out"]');
+      await page.waitForSelector('main[data-screen="signin"][data-ready="true"]');
+      // The passkey is offered before the emailed code, and the code form is still there.
+      const order = await page.evaluate(() => Array.from(document.querySelectorAll('[data-action="passkey-sign-in"], form[data-action="send-code"]'), (element) => element.getAttribute("data-action")));
+      expect(order).toEqual(["passkey-sign-in", "send-code"]);
+      const sent = local.resend.messages().length;
+      await page.click('[data-action="passkey-sign-in"]');
+      await page.waitForURL((url) => url.pathname === "/studio" || url.pathname.startsWith("/studio/"));
+      expect(await isFresh(page)).toBe(true);
+      expect(local.resend.messages().length).toBe(sent);
+    });
+  }, BROWSER_TIMEOUT_MS);
+});

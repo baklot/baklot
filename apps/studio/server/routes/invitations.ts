@@ -8,7 +8,7 @@ import { HttpError, type StudioContext, type StudioRouteModule } from "../http.t
 import { digestOf, normalizeEmail, resolveAccount } from "../identity.ts";
 import { invitationMail } from "../invitation-mail.ts";
 import { createResendSender, ResendRefusal } from "../mail.ts";
-import { requireBrowserSession, requireSignedInWrite } from "../session.ts";
+import { requireBrowserSession, requireFreshSignedInWrite } from "../session.ts";
 
 const PRODUCTION_ID = /^[A-Za-z0-9_-]{1,100}$/;
 const INVITATION_ID = /^inv_[A-Za-z0-9_-]{1,128}$/;
@@ -68,7 +68,7 @@ export function studioInvitationRoutes(rt: StudioRuntime): StudioRouteModule {
     {
       method: "POST", path: "/api/studio/productions/:id/invitations",
       handle: async (ctx) => {
-        const session = await requireSignedInWrite(ctx);
+        const session = await requireFreshSignedInWrite(ctx);
         await guarded(async () => {
           const access = await ownerAccess(rt, ctx, session.accountId, session.email, session.standing);
           const body = objectBody(ctx, ["email", "role"]);
@@ -107,7 +107,7 @@ export function studioInvitationRoutes(rt: StudioRuntime): StudioRouteModule {
     {
       method: "POST", path: "/api/studio/productions/:id/invitations/:invitationId/withdraw",
       handle: async (ctx) => {
-        const session = await requireSignedInWrite(ctx);
+        const session = await requireFreshSignedInWrite(ctx);
         await guarded(async () => {
           const access = await ownerAccess(rt, ctx, session.accountId, session.email, session.standing);
           const invitationId = ctx.params["invitationId"] ?? "";

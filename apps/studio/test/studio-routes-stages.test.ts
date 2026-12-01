@@ -183,7 +183,8 @@ describe("studio stage routes", () => {
     const frame = await send(stack, "GET", root, { cookie: session.cookie });
     expect(frame.status).toBe(409);
     expect(jsonOf(frame)).toMatchObject({ error: "archived", productionId, title: "Summer card", spend: JSON.parse(oldFrame.body).spend });
-    refused(await send(stack, "GET", root, { cookie: member.cookie }), 404, "not_found");
+    // Archiving ends the member's invitation, so their session is no longer admitted: it is signed out, not shown a hidden page.
+    refused(await send(stack, "GET", root, { cookie: member.cookie }), 401, "unauthenticated");
     refused(await send(stack, "GET", root, { cookie: stranger.cookie }), 404, "not_found");
     refused(await send(stack, "POST", `${root}/stages/brief/calls`, { ...session, json: { viewDigest: "old", call: "accept" } }), 404, "not_found");
     refused(await send(stack, "POST", `${root}/changes`, { ...session, json: { stageId: "pages", artifactId: "script", baseRevision: 1, text: "Change" } }), 404, "not_found");

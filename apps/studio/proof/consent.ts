@@ -1,5 +1,6 @@
 import type { Page } from "playwright";
 import { PROOF_AGENT_REDIRECT_URI, type ConsentFlow } from "./agent.ts";
+import { ensureFreshSignIn } from "./fresh-sign-in.ts";
 
 /**
  * The person's consent for the proof agent, sent as the signed-in person's browser would send it. A channel carries one
@@ -89,6 +90,8 @@ export function consentInBrowser(page: Page, options: BrowserConsentOptions = {}
   const screenWait = limit(options.screenTimeout);
   const callbackWait = limit(options.callbackTimeout);
   return async (authorizeUrl) => {
+    // Allowing a connection needs a fresh sign-in; a lane that has been running a while signs in again first.
+    await ensureFreshSignIn(page);
     await page.route(
       (url) => url.href.startsWith(PROOF_AGENT_REDIRECT_URI),
       (route) => route.fulfill({ status: 200, contentType: "text/plain", body: CALLBACK_BODY }),

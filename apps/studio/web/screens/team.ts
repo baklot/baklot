@@ -7,7 +7,7 @@
 import { ApiError, type StudioProductionFrameView } from "../api.ts";
 import type { StudioTeamView } from "../api-workspace.ts";
 import { h } from "../dom.ts";
-import { invitationRefusal } from "../refusals.ts";
+import { invitationRefusal, signInAgain } from "../refusals.ts";
 import { ROLES } from "../review/invite.ts";
 import { workspaceHead } from "../review/notes-calls.ts";
 
@@ -45,6 +45,8 @@ function removal(person: Person, status: HTMLElement, actions: TeamActions): HTM
       actions.remove(person.invitationId).then(
         () => actions.reload(`${person.email} was removed.`),
         (error: unknown) => {
+          // A stale sign-in cannot remove someone (a withdrawal): sign in again and come back to this page.
+          if (signInAgain(error)) return;
           // A lapsed session or an owner-only refusal leaves the page; any other refusal is said here, and the person may try again.
           status.textContent = error instanceof ApiError && error.status === 404 ? "This person is no longer on the team." : invitationRefusal(error, person.email);
           confirm.disabled = false;

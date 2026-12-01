@@ -4,7 +4,7 @@ import { MemoryStateDatabase } from "../../../packages/pipeline/src/hosted/memor
 import { createStudioServer } from "../server/app.ts";
 import type { StudioServerDeps } from "../server/deps.ts";
 import type { StudioRouteModule } from "../server/http.ts";
-import { accountPath, writeIdentity, type StudioAccountRecord } from "../server/identity.ts";
+import { accountPath, identityPath, normalizeEmail, readIdentity, writeIdentity, type StudioAccountRecord, type StudioIdentityRecord } from "../server/identity.ts";
 import { pkceChallengeOf } from "../server/oauth.ts";
 import { openSession, csrfTokenFor, sessionCookieName } from "../server/session.ts";
 import type { StudioAgentPrincipal, StudioAgentWorkPort, StudioWorkListItem, StudioWorkRead, StudioWorkSubmitted, StudioReadSubmitted } from "../server/agent-work-port.ts";
@@ -38,13 +38,24 @@ export interface SignedIn {
   readonly csrf: string;
 }
 
-/** A live browser session for an account, opened in the store the way a sign-in opens it. */
-export async function signIn(deps: StudioServerDeps, accountId: string): Promise<SignedIn> {
-  const token = await deps.db.transaction(async (tx) => {
-    const email = `${accountId}@example.test`;
-    if ((await tx.get<StudioAccountRecord>(accountPath(accountId))) === null) writeIdentity(tx, email, accountId, deps.clock.now());
-    return openSession(tx, { accountId, email, origin: "email_code", now: deps.clock.now(), fresh: true });
+/**
+ * A live browser session for an account, opened in the store the way a sign-in opens it. A person's session is honoured only
+ * while its address is admitted, so by default the helper puts the account's address on the owner list of the deps' own config.
+ * `listed: false` leaves it off, for an invited member: the test then writes the invitation that admits it.
+ */
+export async function signIn(deps: StudioServerDeps, accountId: string, options: { readonly listed?: boolean } = {}): Promise<SignedIn> {
+  const { token, email } = await deps.db.transaction(async (tx) => {
+    const account = await tx.get<StudioAccountRecord>(accountPath(accountId));
+    // A test may have written the account by hand with its own address; the session is for that address.
+    const address = account === null ? `${accountId}@example.test` : normalizeEmail(account.email);
+    if (account === null) writeIdentity(tx, address, accountId, deps.clock.now());
+    // An account a test wrote by hand has no identity record; the address must still map back to it (the one admission rule).
+    else if ((await readIdentity(tx, address)) === null) tx.create<StudioIdentityRecord>(identityPath(address), { format: "studio-identity-v1", accountId, email: address, createdAt: deps.clock.now() });
+    return { token: openSession(tx, { accountId, email: address, origin: "email_code", now: deps.clock.now(), fresh: true }), email: address };
   });
+  // The test config is a plain array built by readStudioConfig; this is the one place a test adds an owner to it.
+  const owners: string[] = deps.config.accounts as string[];
+  if (options.listed !== false && !owners.includes(email)) owners.push(email);
   return { token, cookie: `${sessionCookieName(deps.config)}=${token}`, csrf: csrfTokenFor(token) };
 }
 

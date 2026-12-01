@@ -6,6 +6,7 @@ import { openBrowserSession } from "./browser.ts";
 import { startStudioLocalStack, type StudioLocalStack } from "../server/local-stack.ts";
 import { seedLocalStarterProduction } from "./local-starter.ts";
 import { requireLoopbackOnly } from "./loopback.ts";
+import { noteCodeRequested, useSignInMail, waitForCodeWindow } from "./fresh-sign-in.ts";
 import { createProviderLaneFakes, type ProviderLaneFakes } from "./lanes/l-prov.ts";
 import { fakeSpeech, type FakeSpeech } from "../test/fake-speech.ts";
 
@@ -96,6 +97,8 @@ async function main(): Promise<void> {
   // The lanes prove the studio's flows, not the recognizer: the real whisper model takes tens of seconds a clip on a CPU-only runner, and inspection-transcribe.test.ts keeps proving it.
   const speech = await fakeSpeech();
   const local = await startStudioLocalStack({ accounts: [PERSON], wireFakes: providers.wireFakes, providerIo: providers.io, pricing: providers.pricing, providerAffiliates: providers.affiliates, inspectionSpawn: speech.spawn });
+  // A step that hands out access (an invitation, an agent's connection) signs the owner in again when the lane's sign-in is no longer fresh.
+  useSignInMail(local);
   let session: BrowserSession | undefined;
   try {
     session = await openBrowserSession();
@@ -144,11 +147,13 @@ async function main(): Promise<void> {
 /** Signs the owner in through the form with the code in the local mail capture, ending on the passkey page the sign-in lands on. */
 async function signInOwner(local: StudioLocalStack, page: Page): Promise<void> {
   // A browser that holds a session is sent on from the sign-in page, so the owner leaves the old one by dropping its cookie, as a person signing out does.
+  await waitForCodeWindow(PERSON);
   await page.context().clearCookies();
   await page.goto(`${local.origin}/signin`, { waitUntil: "load" });
   await page.waitForSelector('main[data-screen="signin"][data-ready="true"]');
   await page.fill("#email", PERSON);
   await page.click('form[data-action="send-code"] button[type="submit"]');
+  noteCodeRequested(PERSON);
   await page.waitForSelector('form[data-action="sign-in"]:not([hidden])');
   const message = local.resend.messages().filter((entry) => entry.to === PERSON).at(-1);
   const code = message === undefined ? undefined : /\b(\d{8})\b/.exec(message.text)?.[1];

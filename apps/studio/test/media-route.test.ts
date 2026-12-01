@@ -908,7 +908,7 @@ describe("studio media route", () => {
     await withWorld(async (w) => {
       const media = await w.store.put(w.ownerOf("session-race"), Buffer.from("private after sign out"), "image/png");
       w.show("brief", [w.ref("brief", media.digest)]);
-      w.afterRead(() => revokeSession(w.deps, w.owner.token, NOW));
+      w.afterRead(async () => { await revokeSession(w.deps, w.owner.token, NOW); });
       await withServer(w.deps, [studioMediaRoutes(w.rt)], async (port) => {
         const result = await request(port, w.path("brief", media.digest), w.owner);
         expectError(result, 401, "unauthenticated");

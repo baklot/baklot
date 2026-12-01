@@ -5,7 +5,7 @@ import { bindPhasesToggle, frameShell as frameWithPause, railPlace } from "./fra
 import type { StudioPauseHooks } from "./frame/pause.ts";
 import { proposalPath, requestPath, STUDIO_CLIENT_PATHS } from "./paths.ts";
 import { providersApi } from "./providers-api.ts";
-import { NOT_AN_OWNER } from "./refusals.ts";
+import { NOT_AN_OWNER, SIGN_OUT_UNCONFIRMED } from "./refusals.ts";
 import { historyScreen } from "./review/history.ts";
 import { inviteScreen } from "./review/invite.ts";
 import { notesCallsScreen, workspaceHead } from "./review/notes-calls.ts";
@@ -287,7 +287,13 @@ function drawChrome(options: { place: ChromePlace; frame?: StudioProductionFrame
 
 async function signOut(): Promise<void> {
   if (session !== null) {
-    await api.signOut(session.csrfToken).catch(() => undefined);
+    try {
+      await api.signOut(session.csrfToken);
+    } catch (error) {
+      // The studio did not confirm: the session may still be valid and this browser still holds its cookie, so it is not shown as
+      // signed out. A 401 means the studio holds no live session for it, so there is nothing left to sign out of.
+      if (!(error instanceof ApiError) || error.status !== 401) return showMessage(SIGN_OUT_UNCONFIRMED);
+    }
   }
   session = null;
   checked = true;
@@ -296,12 +302,24 @@ async function signOut(): Promise<void> {
 }
 
 /**
- * Where a sign-in continues: the local path the page asked for. A path that is not local, or that names a backslash or
- * a protocol-relative address, is refused and the studio is shown instead.
+ * Where a sign-in continues: a local path of this origin the page asked for, as the browser itself reads it. A value with a control
+ * character (a browser drops tabs and line breaks before it parses, so `/\t/host` becomes `//host`) or a backslash is refused; the rest
+ * is parsed against this origin, must stay on it, and only the normalized path, query and fragment are used, in every anchor, router
+ * transition and OAuth hand-off. Anything else shows the studio instead.
  */
 function nextPath(context: RouteContext): string {
   const next = context.query.get("next");
-  return next !== null && next.startsWith("/") && !next.startsWith("//") && !next.includes("\\") ? next : "/studio";
+  if (next === null || !next.startsWith("/") || /[\u0000-\u001f\u007f\\]/.test(next)) return "/studio";
+  let parsed: URL;
+  try {
+    parsed = new URL(next, window.location.origin);
+  } catch {
+    return "/studio";
+  }
+  if (parsed.origin !== window.location.origin) return "/studio";
+  const local = `${parsed.pathname}${parsed.search}${parsed.hash}`;
+  // Dot segments can leave a leading `//` in the normalized path (`/.//host`), which an anchor would read as another site.
+  return local.startsWith("//") ? "/studio" : local;
 }
 
 /** Passes a sign-in on to the page it was for. A server path (an OAuth request) is loaded whole: the server answers it. */
@@ -317,17 +335,29 @@ function productionPath(productionId: string): string {
 async function renderSignIn(context: RouteContext): Promise<void> {
   const current = await currentSession();
   const next = nextPath(context);
-  if (current !== null && current !== "unreachable") return continueTo(next);
+  // A signed-in person goes on, unless they came here to sign in again for a fresh sign-in (`fresh=1`, from a page that needs one) and theirs is not fresh.
+  const fresh = context.query.get("fresh") === "1";
+  const needsFresh = fresh && current !== null && current !== "unreachable" && !current.fresh;
+  if (current !== null && current !== "unreachable" && !needsFresh) return continueTo(next);
   // The door carries About on its corner, so the bar carries none here.
   drawChrome({ place: null, about: false });
+  const signedInNow = async (): Promise<void> => {
+    checked = false;
+    await currentSession();
+  };
   show("signin", "Sign in", [
     signInScreen(async () => {
-      checked = false;
-      await currentSession();
-      // An agent's connection request resumes at the server, with no passkey step. Other sign-ins offer the passkey step first.
+      await signedInNow();
+      // An agent's connection request resumes at the server, with no passkey step. A sign-in asked for by a page that needs a fresh one
+      // goes straight back to it. Other sign-ins offer the passkey step first.
       if (next.startsWith("/oauth/")) window.location.assign(next);
+      else if (fresh) continueTo(next);
       else router.navigate(`/account/passkey?next=${encodeURIComponent(next)}`, { replace: true });
-    }, openAbout),
+    }, openAbout, async () => {
+      // A passkey is the sign-in and the passkey step both: it goes where the person was going.
+      await signedInNow();
+      continueTo(next);
+    }),
   ]);
 }
 
