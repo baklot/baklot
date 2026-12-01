@@ -1,4 +1,5 @@
 import { expect, test } from "bun:test";
+import { studioRecordingsThrough } from "../../../packages/pipeline/src/hosted/studio/audio/recording-gate.ts";
 import { hostedProductionPath, type Json, type Production, type StateDatabase, type StateTransaction } from "../../../packages/pipeline/src/hosted/production-state.ts";
 import { readStudioArtifact, writeStudioArtifact } from "../../../packages/pipeline/src/hosted/studio/artifact-store.ts";
 import { studioArtifactRevisionPath, studioDigest, studioHeadPath, studioProductionScope, type StudioControllerHead } from "../../../packages/pipeline/src/hosted/studio/contract.ts";
@@ -108,6 +109,7 @@ test.each([
     return result;
    },
   };
+  studioRecordingsThrough(db, w.db);
   const raced = await withServer(deps, [studioReviewRoutes({ ...w.rt, db })], get);
   expect(withdrawn).toBe(true);
   expect(raced.body).not.toContain(secret);

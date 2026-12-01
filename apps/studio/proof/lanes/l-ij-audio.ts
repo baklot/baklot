@@ -4,7 +4,7 @@ import { withArtifactScope } from "../../../../packages/core/src/gcs-store.ts";
 import { createStudioKieTransport } from "../../../../packages/cli/src/studio/kie-transport.ts";
 import { hostedActionPath, type Action } from "../../../../packages/pipeline/src/hosted/production-state.ts";
 import { validateProductionPlanAudioV1 } from "../../../../packages/core/src/production-plan-audio-v1.ts";
-import { readStudioArtifact, writeStudioArtifact } from "../../../../packages/pipeline/src/hosted/studio/artifact-store.ts";
+import { loadStudioArtifacts, readStudioArtifact, writeStudioArtifact } from "../../../../packages/pipeline/src/hosted/studio/artifact-store.ts";
 import { readStudioAnimaticEvidence } from "../../../../packages/pipeline/src/hosted/studio/animatic-record.ts";
 import { loadStudioBindingState, recompileStudioPlan } from "../../../../packages/pipeline/src/hosted/studio/controller.ts";
 import { loadStudioRun, outstandingStudioActions, readStudioHead } from "../../../../packages/pipeline/src/hosted/studio/controller-core.ts";
@@ -25,6 +25,8 @@ import { loadStudioReviewState } from "../../../../packages/pipeline/src/hosted/
 import { nudgeStudioWork, studioActionAdmitted } from "../../../../packages/pipeline/src/hosted/studio/work-index.ts";
 import { advanceStudioListeningRoughAfterAct } from "../../../../packages/pipeline/src/hosted/studio/audio/continuation.ts";
 import type { StudioListeningRoughProgress } from "../../../../packages/pipeline/src/hosted/studio/audio/listening-rough.ts";
+import { closeStudioRecordingsForTest, openStudioRecordingsForTest, STUDIO_RECORDINGS_CLOSED_LINE, STUDIO_RECORDINGS_CLOSED_WORDS } from "../../../../packages/pipeline/src/hosted/studio/audio/recording-gate.ts";
+import { readStudioTranscriptionJobs } from "../../../../packages/pipeline/src/hosted/studio/audio/transcription-work.ts";
 import { readStudioTranscripts } from "../../../../packages/pipeline/src/hosted/studio/audio/transcripts.ts";
 import { studioExactMoney, type StudioStageView } from "../../../../packages/pipeline/src/hosted/studio/stage-view.ts";
 import { KIE_OUTPUT_HOST } from "../../../../packages/providers/test/wire-fakes/kie.ts";
@@ -63,6 +65,79 @@ async function post(page: Page, path: string, body: unknown): Promise<{ status: 
     const response = await fetch(target, { method: "POST", credentials: "same-origin", headers: { "content-type": "application/json", "x-csrf-token": session.csrfToken }, body: JSON.stringify(data) });
     return { status: response.status, body: await response.json() };
   }, { target: path, data: body });
+}
+
+async function getJson(page: Page, path: string): Promise<{ status: number; body: unknown }> {
+  return page.evaluate(async (target) => {
+    const response = await fetch(target, { credentials: "same-origin", headers: { accept: "application/json" } });
+    return { status: response.status, body: await response.json().catch(() => null) };
+  }, path);
+}
+
+async function putRecording(page: Page, path: string, bytes: Uint8Array): Promise<{ status: number; body: { error?: string; line?: string } }> {
+  return page.evaluate(async ({ target, data }) => {
+    const session = await (await fetch("/auth/session")).json() as { csrfToken: string };
+    const response = await fetch(target, { method: "PUT", credentials: "same-origin", headers: { accept: "application/json", "content-type": "audio/wav", "x-csrf-token": session.csrfToken }, body: new Uint8Array(data) });
+    return { status: response.status, body: await response.json() };
+  }, { target: path, data: Array.from(bytes) });
+}
+
+/** Closed, as the deployed studio is: a new take is refused on the route and the page offers no way to add one. */
+async function closedUploadLeg(stack: LaneStack, productionId: string, wav: { readonly bytes: Uint8Array; readonly hex: string }, lines: string[]): Promise<void> {
+  const { page } = stack.session;
+  const db = stack.local.deps.db;
+  const address = { accountId: stack.accountId, productionId };
+  const root = `/api/studio/productions/${encodeURIComponent(productionId)}`;
+  closeStudioRecordingsForTest(db);
+  await page.goto(`${stack.local.origin}/studio/${encodeURIComponent(productionId)}/voice`, { waitUntil: "load" });
+  await page.waitForSelector('main[data-screen="voice"][data-ready="true"]');
+  const text = await page.locator(".stage-made").innerText();
+  requireThat(text.includes(STUDIO_RECORDINGS_CLOSED_LINE), `closed Recording page did not show its line: ${text.slice(0, 400)}`);
+  requireThat(await page.locator('.stage-made input[type="file"]').count() === 0 && await page.getByRole("button", { name: /Add the file|Replace the file/ }).count() === 0, "closed Recording page still offered an upload");
+  const refused = await putRecording(page, `${root}/recordings/R01/files/sha256/${wav.hex}`, wav.bytes);
+  requireThat(refused.status === 409 && refused.body.error === "recordings_closed" && refused.body.line === STUDIO_RECORDINGS_CLOSED_LINE, `closed upload was not refused: ${JSON.stringify(refused)}`);
+  const rt = studioRuntimeOf(stack.local.deps);
+  const written = {
+    recordings: (await loadStudioArtifacts(db, address, ["recording", "recording-set"])).length,
+    consent: (await ledgerRights(db, address)).filter((use) => use.scopeId === "R01").length,
+    jobs: Object.keys((await readStudioTranscriptionJobs(db, address))?.jobs ?? {}).length,
+    stored: rt.media === undefined ? null : await rt.media.store.stat(address, `sha256:${wav.hex}`),
+  };
+  requireThat(written.recordings === 0 && written.consent === 0 && written.jobs === 0 && written.stored === null, `a refused closed upload left records: ${JSON.stringify(written)}`);
+  lines.push(`recording closed: the page shows "${STUDIO_RECORDINGS_CLOSED_LINE}" with no upload, and the PUT returned 409 recordings_closed with nothing written`);
+}
+
+/** Recording closes again over a store that already holds a take: every surface that uses it holds it. */
+async function closedTakeLeg(stack: LaneStack, productionId: string, hex: string, lines: string[]): Promise<void> {
+  const { page } = stack.session;
+  const db = stack.local.deps.db;
+  const root = `/api/studio/productions/${encodeURIComponent(productionId)}`;
+  closeStudioRecordingsForTest(db);
+  for (const id of ["voice", "pages"] as const) {
+    const view = await stageJson<StudioStageView>(page, `${root}/stages/${id}`);
+    const line = id === "voice" ? STUDIO_RECORDINGS_CLOSED_LINE : STUDIO_RECORDINGS_CLOSED_WORDS;
+    requireThat(view.status.stamp === "held" && view.status.line === line && view.call.kind === "waiting", `${id} did not hold the take while recording is closed: ${JSON.stringify(view.status)}`);
+    if (id === "voice") {
+      const blocks = view.made.kind === "document" ? view.made.blocks : [];
+      requireThat(blocks.some((block) => block.type === "read" && block.text === STUDIO_RECORDINGS_CLOSED_LINE)
+        && blocks.some((block) => block.type === "table" && block.rows.some((row) => row[0] === "R01" && row[1] === "Held"))
+        && !blocks.some((block) => block.type === "uploads"), `the held Recording page lost its closure line or take rows: ${JSON.stringify(view.made)}`);
+      await page.goto(`${stack.local.origin}/studio/${encodeURIComponent(productionId)}/voice`, { waitUntil: "load" });
+      await page.waitForSelector('main[data-screen="voice"][data-ready="true"]');
+      const text = await page.locator(".stage-made").innerText();
+      requireThat(text.includes(STUDIO_RECORDINGS_CLOSED_LINE) && text.includes("Held") && await page.locator('.stage-made input[type="file"]').count() === 0, `the held Recording page did not show the closure line and take status: ${text.slice(0, 300)}`);
+    }
+  }
+  const media = await getJson(page, `${root}/library/media/${hex}?${new URLSearchParams({ artifact: "recording/R01/1", revision: "1" })}`);
+  requireThat(media.status === 404, `the held take was served: http ${media.status}`);
+  const library = await getJson(page, `${root}/library`);
+  const rows = (library.body as { items?: { artifactId: string; held: string | null; details: string[]; media: unknown }[] }).items ?? [];
+  const row = rows.find((item) => item.artifactId === "recording/R01/1");
+  requireThat(library.status === 200 && row !== undefined && row.held === "recordings_closed" && row.media === null && row.details.includes("Held until recording opens"), `the Library row did not read Held until recording opens: ${JSON.stringify(row)}`);
+  const transcripts = await readStudioTranscripts(db, { accountId: stack.accountId, productionId });
+  requireThat(transcripts.length === 1 && "withheld" in transcripts[0]! && transcripts[0].withheld === "recordings_closed", `the transcript was not held: ${JSON.stringify(transcripts)}`);
+  lines.push("recording closed over a stored take: Recording keeps its closure line and Held take rows and Pages holds with the closed words, the media route is 404, the Library row reads Held until recording opens, and the transcript is withheld");
+  openStudioRecordingsForTest(db);
 }
 
 async function createPodcast(stack: LaneStack): Promise<string> {
@@ -381,6 +456,8 @@ async function runAudio(stack: LaneStack): Promise<readonly string[]> {
   lines.push("intent locked with no shots: units audio, cut");
   if (locked) {
     const wav = await proofWav();
+    await closedUploadLeg(stack, productionId, wav, lines);
+    openStudioRecordingsForTest(db);
     await page.goto(`${stack.local.origin}/studio/${encodeURIComponent(productionId)}/voice`, { waitUntil: "load" });
     await page.waitForSelector('main[data-screen="voice"][data-ready="true"]');
     const input = page.locator('.stage-made input[type="file"]').first();
@@ -422,6 +499,7 @@ async function runAudio(stack: LaneStack): Promise<readonly string[]> {
     const transcript = transcripts.find((item) => item.recordingId === "R01" && "text" in item);
     requireThat(transcript && "text" in transcript && transcript.text === "Hello, world!" && transcript.recording.digest === `sha256:${wav.hex}`, `fake speech transcript missing or mismatched: ${JSON.stringify(transcripts)}`);
     lines.push("transcript written for R01 by the fake speech tool: Hello, world!");
+    await closedTakeLeg(stack, productionId, wav.hex, lines);
   }
   lines.push("not proven: audio final lock needs the sound-only editorial timeline (finished-cut requires picture-treatment, plans.ts requires a renderable picture), owned by the cut lane");
 
@@ -463,6 +541,7 @@ export async function run(stack: LaneStack): Promise<readonly string[]> {
       const current = await readAgentExecutor(rt.db, stack.accountId);
       if (current.choice !== previous.choice) await setAgentExecutor(rt, address, { person, executor: previous.choice, expectedRevision: current.revision });
     } finally {
+      closeStudioRecordingsForTest(rt.db);
       await stack.providers.setSyntheticAudio(false);
     }
   }
