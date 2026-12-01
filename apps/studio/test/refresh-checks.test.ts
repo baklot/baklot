@@ -17,7 +17,7 @@ import { assemblyEditJudge } from "../../../packages/pipeline/src/hosted/studio/
 import type { StudioMeasurePort, StudioMeasureRequest } from "../../../packages/pipeline/src/hosted/studio/instruments/media/port.ts";
 import { owedStudioFreeChecks } from "../../../packages/pipeline/src/hosted/studio/loop.ts";
 import { StudioWorkStopped } from "../../../packages/pipeline/src/hosted/studio/resume-hold.ts";
-import { StudioRefreshDeferred, studioReleaseRefreshPath, sweepStudioWork } from "../../../packages/pipeline/src/hosted/studio/work-index.ts";
+import { StudioRefreshBusy, StudioRefreshDeferred, studioReleaseRefreshPath, sweepStudioWork } from "../../../packages/pipeline/src/hosted/studio/work-index.ts";
 import { buildStudioDeployGeneration, buildStudioReleaseDrained, buildStudioReleaseIncarnation, STUDIO_RELEASE_DRAINED_PATH, parseStudioReleaseIncarnation, STUDIO_DEPLOY_GENERATION_PATH, STUDIO_RELEASE_INCARNATION_PATH, studioReleaseIncarnationId } from "../../../packages/pipeline/src/hosted/studio/hold-writer-cutover.ts";
 import { hostedProductionPath, ProductionRepository } from "../../../packages/pipeline/src/hosted/production-state.ts";
 import { hostedActionId } from "../../../packages/pipeline/src/hosted/controller.ts";
@@ -150,7 +150,7 @@ describe("the finished render's evidence reaches the assembly check when the ref
     // The media port is present, so the finished-render reader goes as far as the render index; no render exists to read.
     const studio: StudioRuntime = { ...studioOf(db as MemoryStateDatabase, moved), editJudge: assemblyEditJudge, media: {} as NonNullable<StudioRuntime["media"]> };
     const receipts: string[] = [];
-    await studioRefreshChecksOf(studio)(watching, ADDRESS, { untilMs: clock() + 60_000, expectedEpoch: null, attempts: { actionIds: [], record: async (_tx, id) => { receipts.push(id); } } }).catch(() => undefined);
+    await studioRefreshChecksOf(studio)(watching, ADDRESS, { untilMs: clock() + 60_000, expectedEpoch: null, attempts: { actionIds: [], record: async (_tx, id) => { receipts.push(id); } } });
     // [R4-56] No finished render is readable, so the assembly is neither enqueued, nor run, nor attempted (no receipt), nor counted as owed: the one attempt is not spent where the check cannot run.
     expect(actionsOf("assembly")).toBe(assemblyBefore);
     expect(receipts).toEqual([]);
@@ -266,6 +266,51 @@ describe("the finished render's evidence reaches the assembly check when the ref
     expect(await owedC()).toEqual([]);
     const editAfter = after.state.artifacts.get("edit-decision");
     expect({ revision: editAfter?.revision, digest: editAfter?.digest }).toEqual({ revision: editBefore?.revision, digest: editBefore?.digest });
+  }, 600_000);
+});
+
+describe("the owed predicate alone keeps a blocked check from running", () => {
+  // Final review finding 13: the withdrawal runs first in every pass and removes a blocked queued check. A check enqueued after the withdrawal's read (another process's enqueue) is outside it, so only the owed
+  // predicate and the claim's own read stand between it and a measurement while its prerequisite stays unresolved.
+  test("[R4-68] a cut lock enqueued after the withdrawal's read, while the audio check it waits for is owed, is neither claimed, run, receipted nor counted owed, and the refresh ends busy", async () => {
+    const spend: Spend = (run) => withSpendGrant(grantTestSpend(), run);
+    const { db, release } = await seedWorld({ editorialPolicy: true, unarmed: ["audio-duration-transcript-continuity", "score-duration-continuity"] });
+    await lockIntent(db, release);
+    await passAllShots(db, runtimeOf(release, spend), release);
+    await passAudio(db, release);
+    const takes = await takeRefs(db, ["SH02", "SH03", "SH04"]);
+    await writeCut(db, takes);
+    await passCutLock(db, release, takes);
+    const releaseB = movedPins(release, "cut", ["cut_lock"], "release-b");
+    const releaseC = movedPins(releaseB, "audio", ["technical"], "release-c");
+    let queued: Action | null = null;
+    // The enqueue happens right after the first listing of the production's outstanding actions the refresh reads: that listing is the withdrawal's snapshot and does not contain it.
+    const lateEnqueue: StateDatabase = {
+      get: (path) => db.get(path),
+      listActions: async (key, id) => {
+        const listed = await db.listActions(key, id);
+        if (queued === null) queued = (await enqueueStudioGateAction(db, ADDRESS, { unit: CUT_UNIT, gate: "cut_lock", authority: "instrument", cost: "free" }, { ...OPTIONS, release: releaseB })).action;
+        return listed;
+      },
+      transaction: (body) => db.transaction(body),
+    };
+    const studio: StudioRuntime = { ...studioOf(db as MemoryStateDatabase, releaseC), editJudge: assemblyEditJudge };
+    const receipts: string[] = [];
+    const ran = await studioRefreshChecksOf(studio)(lateEnqueue, ADDRESS, { untilMs: clock() + 60_000, expectedEpoch: null, attempts: { actionIds: [], record: async (_tx, id) => { receipts.push(id); } } }).then(() => null, (error: unknown) => error);
+    // The pending blocked check holds the production's one outstanding-action slot, so the audio check cannot be enqueued beside it: the refresh ends busy (nothing live holds the rest), not deferred, and makes no attempt.
+    expect(ran).toBeInstanceOf(StudioRefreshBusy);
+    expect(receipts).toEqual([]);
+    if (queued === null) throw new Error("the cut lock was never enqueued");
+    const lock: Action = queued;
+    const view = await readStudioProductionView(db, ADDRESS, releaseC);
+    const lockEvidence = (view.run?.evidence ?? []).filter((item) => item.unitId === "cut" && item.gate === "cut_lock" && item.authority === "instrument" && studioDigest(item.binding) === studioDigest(queuedBinding(lock)));
+    // Still waiting for the audio check: the blocked action is untouched by the withdrawal (no check of this call was attempted, so nothing is receipted), unclaimed, unrun and not owed.
+    expect(lockEvidence).toEqual([]);
+    expect(receipts).not.toContain(lock.id);
+    const after = await db.get<Action>(hostedActionPath(ADDRESS.accountId, lock.id));
+    expect(after).toMatchObject({ status: "pending", epoch: lock.epoch, claimId: null });
+    expect(Object.hasOwn(view.evaluation?.units.find((unit) => unit.unit.id === "cut")?.waiting ?? {}, "cut_lock")).toBe(true);
+    expect((await owedStudioFreeChecks(db, ADDRESS, { isProven: studio.isProven, clock, leaseMs: 60_000, maxClockSkewMs: 1_000, release: releaseC, measure })).map((item) => `${item.unitId}/${item.gate}`)).toEqual(["audio/technical"]);
   }, 600_000);
 });
 
@@ -463,6 +508,30 @@ describe("the refresh records passes and runs each check once", () => {
     expect(technical[0]).toMatchObject({ result: "pass" });
   }, 300_000);
 
+  // Final review finding 13, the take side: a deploy moves the technical check's pins for a generated take with a declared medium. The refresh re-decides it on the new binding and touches nothing a person decided.
+  test("[R4-69] after a deploy moves a take's technical pins, the refresh re-decides it on the new binding with a pass, and the review state is untouched", async () => {
+    const w = await mountedWorld(() => undefined, { takes: true });
+    await w.sweep();
+    const first = await w.evidenceOf("shot/SH02", "technical");
+    expect(first).toHaveLength(1);
+    expect(first[0]).toMatchObject({ result: "pass" });
+    const releaseB = movedPins(w.release, "shot", ["technical"], "release-b");
+    const viewOf = (release: StudioGateRelease) => readStudioProductionView(w.db, ADDRESS, release);
+    const liveOf = (view: Awaited<ReturnType<typeof viewOf>>) => studioDigest(view.evaluation?.units.find((unit) => unit.unit.id === "shot/SH02")?.instrumentBindings["technical"]?.free);
+    const before = await viewOf(releaseB);
+    const live = liveOf(before);
+    expect(live).not.toBe(liveOf(await viewOf(w.release)));
+    const onLive = (view: Awaited<ReturnType<typeof viewOf>>) => (view.run?.evidence ?? []).filter((item) => item.unitId === "shot/SH02" && item.gate === "technical" && item.authority === "instrument" && studioDigest(item.binding) === live);
+    expect(onLive(before)).toEqual([]);
+    const reviewBefore = JSON.stringify(before.review);
+    await studioRefreshChecksOf({ ...studioOf(w.db, releaseB), measure })(w.db, ADDRESS, { untilMs: clock() + 60_000, expectedEpoch: null, attempts: NO_ATTEMPTS });
+    const after = await viewOf(releaseB);
+    expect(onLive(after)).toHaveLength(1);
+    expect(onLive(after)[0]).toMatchObject({ result: "pass", instrumentAvailable: true });
+    expect(JSON.stringify(after.review)).toBe(reviewBefore);
+    expect((await owedStudioFreeChecks(w.db, ADDRESS, { isProven: createIsProvenFromRegistry(loadControlsRegistry()), clock, leaseMs: 60_000, maxClockSkewMs: 1_000, release: releaseB, measure })).filter((item) => item.unitId === "shot/SH02")).toEqual([]);
+  }, 300_000);
+
   test("[R4-52] a check that fails fast runs once per call, and a second check of the same production still runs and passes in that call", async () => {
     const w = await mountedWorld((request) => (request.subject.medium === "image" ? rows(request, "fail", ["does_not_decode"]) : undefined), DECIDING);
     await w.sweep();
@@ -542,6 +611,43 @@ describe("the refresh records passes and runs each check once", () => {
     const after = await w.db.get<Action>(hostedActionPath(ADDRESS.accountId, actionId));
     expect(after).toMatchObject({ status: "running", epoch: takeover!.epoch, claimId: running!.claimId });
     expect(await w.attempts()).toBeNull();
+  }, 300_000);
+
+  // Final review finding 18: the receipt and the delete are one transaction. A failure inside it leaves neither a receipt without the delete nor a delete without the receipt.
+  test("[R4-67] a store failure at the delete, after the receipt was staged, rolls both back: no receipt, the action kept, nothing recorded; a later healthy visit then makes its one attempt and both commit together", async () => {
+    const w = await mountedWorld((request) => (request.subject.medium === "image" ? rows(request, "fail", ["does_not_decode"]) : undefined), DECIDING);
+    const actionId = await w.actionIdOf(TAKE.unit, TAKE.gate);
+    const actionPath = hostedActionPath(ADDRESS.accountId, actionId);
+    let failing = true;
+    const breaks = (inner: StateDatabase): StateDatabase => ({
+      get: (path) => inner.get(path), listActions: (key, id) => inner.listActions(key, id),
+      transaction: (body) => inner.transaction((tx) => body(new Proxy(tx, {
+        get: (target, property) => {
+          if (failing && property === "delete") return (path: string) => { if (path === actionPath) throw new Error("the store failed at the delete"); return target.delete(path); };
+          const member: unknown = Reflect.get(target, property);
+          return typeof member === "function" ? member.bind(target) : member;
+        },
+      }))),
+    });
+    await w.sweep(breaks).catch(() => undefined);
+    // The measurement ran once and the transaction failed after staging the receipt: the receipt is not there, and neither is a delete.
+    expect(w.imageCalls()).toBe(1);
+    expect(await w.attempts()).toBeNull();
+    const kept = await w.db.get<Action>(actionPath);
+    expect(kept).not.toBeNull();
+    expect(kept?.status).not.toBe("succeeded");
+    expect(await w.evidenceOf(TAKE.unit, TAKE.gate)).toEqual([]);
+    // The store works again and the backoff has passed: the visit makes its attempt, and the receipt and the delete commit together.
+    failing = false;
+    w.state.now += 60 * 60_000;
+    await w.sweep();
+    expect(w.imageCalls()).toBe(2);
+    expect((await w.attempts())?.actionIds).toContain(actionId);
+    expect(await w.db.get(actionPath)).toBeNull();
+    expect(await w.marker()).toMatchObject({ state: "owed" });
+    // And a committed receipt suppresses any later visit: no port call.
+    await w.sweep();
+    expect(w.imageCalls()).toBe(2);
   }, 300_000);
 
   // Final review finding 2: a claim another worker's live lease refuses defers the visit, whatever a later read of that lease says.

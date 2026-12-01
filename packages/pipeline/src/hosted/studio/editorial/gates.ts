@@ -13,7 +13,6 @@ import { upgradeStudioCutPolicy } from "../production-policy.ts";
 import { readStageBinding, readStageCalls, stageCallState } from "../stage-calls.ts";
 import { loadStudioStageRegistry } from "../stage-registry.ts";
 import { assertStudioWorkActive } from "../resume-hold.ts";
-import { readFinishedEvidence } from "./evidence.ts";
 
 const ATTEMPTS = 10;
 const RETRY_MS = 30_000;
@@ -66,10 +65,8 @@ export async function advanceCutGates(rt: StudioRuntime, address: StudioAddress,
             if (error instanceof StateConflict && (error.message === "action not found" || error.message === "production revision conflict")) continue;
             throw error;
           }
-          const editorialEvidence = gate === "assembly" ? await readFinishedEvidence(rt, address, view.state) : undefined;
           if (lease !== null) await runStudioGate(rt.db, address, lease, enqueued.production.revision, {
             isProven: rt.isProven, catalog: rt.catalog, measure: rt.measure, editJudge: rt.editJudge,
-            ...(editorialEvidence === undefined ? {} : { editorialEvidence }),
             release, clock: rt.clock, leaseMs: rt.leaseMs, maxClockSkewMs: rt.maxClockSkewMs, expectedEpoch: epoch, ...studioLoopOptionsOf(rt, address),
           });
         }
