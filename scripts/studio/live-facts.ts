@@ -121,7 +121,7 @@ export async function releaseIncarnation(db: StateDatabase): Promise<{ readonly 
   return parsed === null ? null : { releaseKey: parsed.releaseKey, id: studioReleaseIncarnationId(parsed) };
 }
 
-/** The release the deploy's drain step recorded as drained (studioHold/releaseDrained): the incarnation it names. Null when none is recorded or it does not parse. */
+/** The release the deploy's drain step recorded as drained (STUDIO_RELEASE_DRAINED_PATH): the incarnation it names. Null when none is recorded or it does not parse. */
 export async function releaseDrained(db: StateDatabase): Promise<{ readonly incarnation: string } | null> {
   const parsed = parseStudioReleaseDrained(await db.get<unknown>(STUDIO_RELEASE_DRAINED_PATH));
   return parsed === null ? null : { incarnation: parsed.incarnation };
