@@ -1,4 +1,5 @@
 import { studioLiveHeadPath, withStudioLiveFeed } from "../../src/hosted/studio/live-feed.ts";
+import { resumedHold } from "./fixtures/hold.ts";
 import { fixedAgentReadiness } from "./fixtures/readiness-port.ts";
 import { randomUUID } from "node:crypto";
 import { describe, expect, test } from "bun:test";
@@ -2415,7 +2416,38 @@ describe("the release refresh and the deploy generation", () => {
   expect(await h.db.get(cursorPath)).toMatchObject({ complete: true, waiting: 2, pending: 0 });
  });
 
- // ---- Q2: scan bookkeeping belongs to the release incarnation ---------------------------------------------------------------------------
+ // A production under a work epoch (paused, archived, or resumed: the epoch never returns to null) waits for its owner and the port is never called for it.
+test("[R4-36] paused, archived and resumed productions are marked waiting with no port call, a production with a null epoch is refreshed, and the cursor carries the count the verifier prints", async () => {
+ const h = harness();
+ const free = address("p1"), paused = address("p2"), archived = address("p3"), resumed = address("p4");
+ for (const a of [free, paused, archived, resumed]) await production(h, a);
+ const hold = (a: StudioAddress, holdId: string) => ({ format: STUDIO_RESUME_HOLD_FORMAT, holdId, archivedAt: new Date(INITIAL).toISOString(), archivedBy: { kind: "person" as const, accountId: a.accountId }, source: { kind: "archive_act" as const, id: `archive-${holdId}` }, state: "held" as const });
+ await h.db.transaction(async (tx) => {
+  const pausedHold = hold(paused, randomUUID()), archivedHold = hold(archived, randomUUID());
+  tx.set(studioResumeHoldPath(paused), pausedHold);
+  tx.set(studioResumeHoldPath(archived), archivedHold);
+  tx.set(studioArchivedPath(archived.accountId), { format: "studio-archived-v1", productions: [{ productionId: archived.productionId, archivedAt: archivedHold.archivedAt, archivedBy: archivedHold.archivedBy, holdId: archivedHold.holdId }] });
+ });
+ await resumedHold(h.db, resumed);
+ const rt = h.runtime({
+  async accountsPage(after) { return after === null ? ["account"] : []; },
+  async productions() { return ["p1", "p2", "p3", "p4"]; },
+  async refreshChecks(_db, item) { h.calls.push(`refresh:${item.productionId}`); },
+ });
+ const result = await sweepStudioWork(rt, { budgetMs: 45_000 });
+ expect(result.refresh).toEqual({ state: "complete", refreshed: 1, failed: 0, waiting: 3 });
+ expect(h.logs.at(-1)).toBe(`studio work sweep: 0 productions, 0 steps, 0 settled, 1 refreshed, 3 waiting for owner, release ${KEY}, scan complete`);
+ expect(h.calls.filter((call) => call.startsWith("refresh:"))).toEqual(["refresh:p1"]);
+ for (const a of [paused, archived, resumed]) expect(await h.db.get(markerOf(a))).toMatchObject({ state: "waiting", incarnation: "local" });
+ expect(await h.db.get(markerOf(free))).toMatchObject({ state: "done" });
+ expect(await h.db.get(cursorPath)).toMatchObject({ complete: true, waiting: 3, pending: 0 });
+ // A later sweep neither calls the port again nor counts them again.
+ const again = await sweepStudioWork(rt, { budgetMs: 45_000 });
+ expect(again.refresh).toEqual({ state: "complete", refreshed: 0, failed: 0 });
+ expect(h.calls.filter((call) => call.startsWith("refresh:"))).toEqual(["refresh:p1"]);
+});
+
+// ---- Q2: scan bookkeeping belongs to the release incarnation ---------------------------------------------------------------------------
  const documentsOf = (db: MemoryStateDatabase): string => JSON.stringify([...(db as unknown as { documents: Map<string, unknown> }).documents.entries()]);
  const KEY_B = `sha256:${"b".repeat(64)}`;
  const incarnate = (db: MemoryStateDatabase, releaseKey: string, run: string) =>

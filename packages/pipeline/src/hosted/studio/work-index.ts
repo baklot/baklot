@@ -126,16 +126,6 @@ export class StudioRefreshIncomplete extends Error {
   this.name = "StudioRefreshIncomplete";
  }
 }
-/**
- * The production is under a work epoch, so the refresh enqueues nothing for it: the owner's Resume (or the editorial step that runs under that epoch) brings the check back.
- * The sweep records "waiting for owner" for the release's rollout and does not retry it: the production does not fail, back off or keep the scan open.
- */
-export class StudioRefreshWaiting extends Error {
- constructor(readonly owed: readonly { readonly unitId: string; readonly gate: string }[]) {
-  super(`release refresh waiting for the owner: ${owed.length} owed`);
-  this.name = "StudioRefreshWaiting";
- }
-}
 
 /**
  * Whether this process is still the one the deploy generation names (hold-writer-cutover.ts studioRolloutFenceOf). It reads through the reader it is
@@ -912,7 +902,7 @@ async function moveCursor(rt: StudioWorkRuntime, expected: ReleaseCursor, next: 
 
 type RefreshOutcome = "done" | "pending" | "success" | "failure" | "skipped" | "waiting";
 
-async function recordRefresh(rt: StudioWorkRuntime, expected: ReleaseCursor, address: StudioAddress, outcome: RefreshOutcome, expectedEpoch: string | null): Promise<{ readonly cursor: ReleaseCursor; readonly refreshed: boolean } | null> {
+async function recordRefresh(rt: StudioWorkRuntime, expected: ReleaseCursor, address: StudioAddress, outcome: RefreshOutcome): Promise<{ readonly cursor: ReleaseCursor; readonly refreshed: boolean } | null> {
  const path = studioReleaseRefreshPath(rt.releaseKey);
  const markerPath = `${hostedProductionPath(address.accountId, address.productionId)}/releaseRefresh/${rt.releaseKey.slice(7)}`;
  const incarnation = rt.refreshIncarnationId ?? "";
@@ -921,8 +911,11 @@ async function recordRefresh(rt: StudioWorkRuntime, expected: ReleaseCursor, add
   const rawMarker = await tx.get<StoredRefreshMarker>(markerPath);
   const marker = checkedMarker(rawMarker, incarnation);
   const fence = await readStudioWorkFence(tx, address);
-  // A production that is not active (paused or archived) is waiting for its owner as a resumed one is; only a fence that moved since the scan read it makes the outcome pending.
-  if (fence.state === "active" ? fence.epoch !== expectedEpoch : outcome !== "waiting") outcome = "pending";
+  // A production that is paused, archived or under a work epoch waits for its owner (the epoch never returns to null), read here in the transaction that records it, so a fence
+  // that moved since the scan read it decides the outcome. One that is free again after a scan saw it waiting is tried again next cycle.
+  const ownerWait = !(fence.state === "active" && fence.epoch === null);
+  if (ownerWait && outcome !== "skipped" && outcome !== "done") outcome = "waiting";
+  else if (!ownerWait && outcome === "waiting") outcome = "pending";
   const cursor = refreshCursor(stored, rt.releaseKey, incarnation);
   if (!sameCursor(cursor, expected) || cursor.current?.accountId !== address.accountId) return null;
   if (cursor.current.productionAfter !== null && address.productionId <= cursor.current.productionAfter) throw new StateConflict("release cursor cannot move backward");
@@ -1095,10 +1088,9 @@ async function scanReleases(rt: StudioWorkRuntime, options: { readonly untilMs: 
     }
     let outcome: RefreshOutcome;
     if (skipped) outcome = "skipped";
-    else if (workFence.state !== "active") outcome = "waiting";
     else if (marker?.state === "done") outcome = "done";
-    // Waiting for its owner holds only while the production is still under its work epoch: once the owner has resumed, the check is tried again.
-    else if (marker?.state === "waiting" && workFence.epoch !== null) outcome = "waiting";
+    // Paused, archived or under a work epoch: no port call. Only the owner's acts bring its checks back, once it is active again.
+    else if (!(workFence.state === "active" && workFence.epoch === null)) outcome = "waiting";
     else if (marker?.state === "failed" && marker.nextAtMs > rt.clock()) outcome = "pending";
     else {
      if (rt.clock() >= options.untilMs) return { state: "partial", ...tally };
@@ -1112,11 +1104,10 @@ async function scanReleases(rt: StudioWorkRuntime, options: { readonly untilMs: 
       // A superseded process stops here: the production in hand gets no marker, and nothing after it is scanned.
       if (error instanceof StudioRefreshSuperseded) throw error;
       if (error instanceof StudioWorkStopped || error instanceof StudioRefreshDeferred) outcome = "pending";
-      else if (error instanceof StudioRefreshWaiting) outcome = "waiting";
       else { tally.failed++; outcome = "failure"; rt.log(`studio release refresh failed: ${productionId}`); }
      }
     }
-    const recorded = await recordRefresh(rt, cursor, address, outcome, workFence.epoch);
+    const recorded = await recordRefresh(rt, cursor, address, outcome);
     if (!recorded) { moved = true; break; }
     if (options.trace) options.trace.advanced++;
     cursor = recorded.cursor;
