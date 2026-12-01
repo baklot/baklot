@@ -20,9 +20,8 @@ import { assertStudioWorkActive } from "./resume-hold.ts";
 import { fenceStudioWorkDatabase, type StudioAddress, type StudioReader } from "./controller-core.ts";
 import { acceptStudioProposal, loadStudioProposal, rejectStudioProposal, requestStudioChange, studioProposalPreview, type DecideStudioProposalInput, type RequestStudioChangeInput, type RequestStudioChangeResult } from "./change.ts";
 import { STUDIO_GATE_RELEASE } from "./release-data.ts";
-import { assertStudioAccessCurrent, type StudioAccess } from "./access.ts";
-import { memberFencedDatabase } from "./member-fence.ts";
-import { studioRecordingsThrough } from "./audio/recording-gate.ts";
+import type { StudioAccess } from "./access.ts";
+import { memberFencedDatabase, memberRequestDatabase } from "./member-fence.ts";
 import { assertStudioMemberDecisionCurrent, readScopedStudioStageView, type StudioOwnerAgentGrants } from "./scope.ts";
 import { assertStudioNoteStageAccess, assertStudioReviewFence, StudioReviewRefused, writeStudioNoteWithdrawal } from "./review-pages.ts";
 import { isStudioMediaAnchor, type StudioAnchorTargets } from "./anchors.ts";
@@ -510,11 +509,7 @@ async function recordStageDecision(rt: StudioRuntime, address: StudioAddress, in
  if (member === undefined) {
   recorded = await handler.record(rt, address, { person: input.person, challengeId: input.challengeId, response: input.response }, recordOptions);
  } else {
-  // Reads and writes go through `rt.db`, so the wrapper answers for recording as `rt.db` does and never opens a store.
-  const db: StateDatabase = studioRecordingsThrough({
-   get: rt.db.get.bind(rt.db), listActions: rt.db.listActions.bind(rt.db),
-   transaction: (body) => rt.db.transaction(async (tx) => { await assertStudioAccessCurrent(tx, member); return body(tx); })
-  }, rt.db);
+  const db: StateDatabase = memberRequestDatabase(rt.db, member);
   if (handler.id === "greenlight") {
    const decisions = await recordStudioGreenlight(db, address, { challengeId: input.challengeId, actor: input.person, response: input.response, access: member },
     { verifier: options.verifier, release: rt.release ?? STUDIO_GATE_RELEASE, ...(rt.clock === undefined ? {} : { clock: rt.clock }), ...(prepareWrites === undefined ? {} : { prepareWrites }) });

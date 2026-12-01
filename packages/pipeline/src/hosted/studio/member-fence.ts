@@ -17,3 +17,14 @@ export function memberFencedDatabase(fenced: StateDatabase, member: StudioAccess
     }),
   }, fenced);
 }
+
+/**
+ * The database a member's signed request records through. Every transaction re-checks the member's access inside it. Reads and
+ * writes go through `root`, so the wrapper answers for recording as `root` does and never opens a store.
+ */
+export function memberRequestDatabase(root: StateDatabase, member: StudioAccess): StateDatabase {
+  return studioRecordingsThrough({
+    get: root.get.bind(root), listActions: root.listActions.bind(root),
+    transaction: (body) => root.transaction(async (tx) => { await assertStudioAccessCurrent(tx, member); return body(tx); }),
+  }, root);
+}
