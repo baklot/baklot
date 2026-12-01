@@ -30,7 +30,7 @@ function token(payload: Record<string, unknown> = {}, header: Record<string, unk
 }
 
 const sweepSummary = {
-  productions: 1, steps: 1, settled: 0, released: 0, orphansRemoved: 0,
+  productions: 1, steps: 1, settled: 0, released: 0, orphansRemoved: 0, noticesEnded: 0,
   refresh: { state: "unavailable", refreshed: 0, failed: 0 },
 } as const;
 
