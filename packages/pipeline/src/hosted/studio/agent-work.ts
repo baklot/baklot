@@ -26,7 +26,8 @@ import { readStudioAgentReviewSource } from "./agent-review-source.ts";
 import type { StudioAgentReviewSourcePort } from "./agent-ports.ts";
 import type { StudioStoredMedia } from "./media-ports.ts";
 import { captureStudioAudioConsent } from "./audio/consent.ts";
-import { assertStudioConsentFence, STUDIO_RECORDING_RESULT_HELD_DETAIL, STUDIO_RECORDING_WORK_HELD_DETAIL } from "./audio/consent-fence.ts";
+import { assertStudioConsentFence, prepareStudioConsentFence, StudioConsentHeld, STUDIO_RECORDING_RESULT_HELD_DETAIL, STUDIO_RECORDING_WORK_HELD_DETAIL, type StudioConsentFence } from "./audio/consent-fence.ts";
+import { studioAudioPlanSources } from "./audio/plan-provenance.ts";
 import { studioGrantedMediaFrom } from "./media-store.ts";
 import { assembleAgentContext, effectiveSources, STUDIO_AGENT_REVIEW_NOT_READY, studioAgentGateNodes, studioAgentInputAccepted, studioAgentMediaOwner, studioAgentRequiredInputs, studioAgentStageScope, type StudioAgentConsentFence, type StudioAgentContextPart } from "./agent-context.ts";
 import { agentCandidateHeadPath, agentCandidatePath, agentWorkIndexPath, agentWorkOpenFits, agentWorkOpenPath, agentWorkPath, closeProductionAgentWork, effectiveAgentExecutor, pruneTerminalAgentWork, readAgentWork, readAgentWorkIndex, readAgentWorkOpen, readStageAgentReadHead, readStageAgentState, studioCandidateTargetDigest, type StudioStageAgentState } from "./agent-records.ts";
@@ -1229,6 +1230,28 @@ async function advanceAgentWorkOnce(rt: StudioRuntime, address: StudioAddress, a
     return { workIds: [], dispatch: false };
   }
 
+  const retirementFences = new Map<CreativeStation, { readonly bases: StudioStageBinding["artifacts"]; readonly fence: StudioConsentFence }>();
+  if (env.scope.medium === "audio") {
+    const index = await readAgentWorkIndex(rt.db, address);
+    const held = await Promise.all(index.open.filter((entry) => entry.kind === "revise" && entry.state === "held")
+      .map((entry) => readAgentWork(rt.db, address, entry.workId)));
+    for (const old of held) {
+      if (!old || !recordingConsentHeld(old) || retirementFences.has(old.stageId)
+        || !old.bases.some((base) => !env.source.snapshots.some((item) =>
+          item.artifactId === base.artifactId && item.revision === base.revision && item.digest === base.digest))) continue;
+      const stage = env.stages.get(old.stageId);
+      const binding = env.bindings.get(old.stageId);
+      if (!stage || !binding) continue;
+      const patterns = checkedTask(taskFor, old.stageId, env.scope.medium)?.make?.targets ?? stage.artifacts.patterns;
+      const bases = binding.artifacts.filter((artifact) => patterns.some((pattern) => matches(artifact.artifactId, pattern)));
+      if (bases.length === 0 || old.bases.some((base) => !bases.some((replacement) => replacement.artifactId === base.artifactId))) continue;
+      const rows = await studioAudioPlanSources(rt.db, address, view.state, bases);
+      if (rows.some((row) => row.sources.length === 0)) continue;
+      const fence = await prepareStudioConsentFence(rt, address, { refs: [], digests: [], sources: rows.flatMap((row) => row.sources) });
+      retirementFences.set(old.stageId, { bases, fence });
+    }
+  }
+
   const now = nowOf(rt); const at = new Date(now).toISOString();
   return rt.db.transaction(async (tx) => {
     await assertStudioWorkActive(tx, address, expectedEpoch);
@@ -1289,6 +1312,12 @@ async function advanceAgentWorkOnce(rt: StudioRuntime, address: StudioAddress, a
         !env.source.snapshots.some((item) => item.artifactId === base.artifactId && item.revision === base.revision && item.digest === base.digest));
       if (!moved) continue;
       if (scope !== undefined && !reviewedAgentWork(scope, old.workId, old.inputBindingDigest, choice.choice)) { reviewBlocked = true; continue; }
+      if (old.kind === "revise") {
+        const replacement = retirementFences.get(old.stageId);
+        if (!replacement || old.bases.some((base) => !replacement.bases.some((item) => item.artifactId === base.artifactId))) continue;
+        try { await assertStudioConsentFence(tx, address, at, replacement.fence); }
+        catch (error) { if (error instanceof StudioConsentHeld) continue; throw error; }
+      }
       const stopped = checkedWork({ ...old, state: "superseded", lease: null, hold: null, updatedAt: at });
       if (stageChange(stopped, nextOpen.filter((entry) => entry.workId !== old.workId),
         accountItems.filter((entry) => entry.productionId !== address.productionId || entry.workId !== old.workId)) !== "applied") break;
