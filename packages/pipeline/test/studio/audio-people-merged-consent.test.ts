@@ -133,6 +133,8 @@ describe("an ordinary People acceptance on a merged stage", () => {
     expect(after.binding).toEqual(before.binding);
     const beforeJournal = await readStudioActJournal(w.db, w.address);
     const beforeHead = await w.db.get(studioHeadPath(w.address.accountId, w.address.productionId));
+    expect(beforeJournal).toBeNull();
+    expect(beforeHead).toBeNull();
     const post = async (viewDigest: string) => {
      const body = Buffer.from(JSON.stringify({ viewDigest, call: "accept" }));
      return loopbackRequest(port, {
@@ -152,7 +154,24 @@ describe("an ordinary People acceptance on a merged stage", () => {
     expect(reloaded.status).toBe(200);
     const fresh = JSON.parse(reloaded.body) as { viewDigest: string };
     expect(fresh.viewDigest).not.toBe(page.viewDigest);
-    expect((await post(fresh.viewDigest)).status).toBe(200);
+    const project = await readStudioLayerArtifact(w.db, w.address.accountId, projectLayer, "cast");
+    const source = await readStudioArtifact(w.db, { ...w.address, artifactId: "cast" });
+    if (!project || !source) throw new Error("copy subjects missing");
+    const copy = { productionId: w.address.productionId, artifactId: "cast", revision: source.revision.revision, digest: source.revision.digest };
+    await w.db.transaction(async (tx) => tx.set(studioLayerArtifactRevisionPath(w.address.accountId, projectLayer, "cast", project.revision.revision), {
+     ...project.revision, origin: "change_request", proposalId: "share-test",
+     inputs: [...(project.revision.inputs ?? []), { artifactId: copy.artifactId, revision: copy.revision, digest: copy.digest }], copiedFrom: copy,
+    }));
+    const changedCopy = await post(fresh.viewDigest);
+    expect({ status: changedCopy.status, ...JSON.parse(changedCopy.body) }).toMatchObject({ status: 409, error: "view_changed" });
+    expect(await readStageCallsHead(w.db, w.address, "people")).toBeNull();
+    expect(await readStudioActJournal(w.db, w.address)).toEqual(beforeJournal);
+    expect(await w.db.get(studioHeadPath(w.address.accountId, w.address.productionId))).toBeNull();
+    const copyReloaded = await loopbackRequest(port, { method: "GET", path: base, headers: { cookie: session.cookie } });
+    expect(copyReloaded.status).toBe(200);
+    const current = JSON.parse(copyReloaded.body) as { viewDigest: string };
+    expect(current.viewDigest).not.toBe(fresh.viewDigest);
+    expect((await post(current.viewDigest)).status).toBe(200);
     expect((await readStageCalls(w.db, w.address, "people")).map((call) => call.call)).toEqual(["accept"]);
    });
   } finally { await w.close(); }
