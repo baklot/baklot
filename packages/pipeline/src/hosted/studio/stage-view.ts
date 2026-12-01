@@ -281,7 +281,7 @@ export type StudioStageMade = (
   | { readonly kind: "table" | "checks"; readonly madeBy: StudioMadeBy; readonly blocks: readonly StudioBlock[] }
   | { readonly kind: "board"; readonly madeBy: StudioMadeBy; readonly board: StudioBoard }
   | { readonly kind: "player"; readonly madeBy: StudioMadeBy; readonly player: StudioPlayerSource; readonly blocks: readonly StudioBlock[]; readonly render?: StudioMadeRender }
-) & { readonly callReadiness?: { readonly ready: true } | { readonly ready: false; readonly line: string } };
+) & { readonly callReadiness?: { readonly ready: true; readonly requiresPlayer?: StageId } | { readonly ready: false; readonly line: string } };
 
 export function studioNothingMade(): Extract<StudioStageMade, { readonly kind: "nothing" }> {
   return { kind: "nothing", text: "Nothing here yet." };
@@ -976,10 +976,10 @@ type PlayerCallReadiness = NonNullable<StudioStageMade["callReadiness"]>;
 
 async function effectivePlayerCallReadiness(
   made: StudioStageMade,
-  hook: (() => Promise<PlayerCallReadiness>) | undefined,
+  hook: ((made: StudioStageMade) => Promise<PlayerCallReadiness>) | undefined,
 ): Promise<PlayerCallReadiness> {
   if (made.kind === "player" && made.player.state !== "ready") return { ready: false, line: STUDIO_PLAYER_CALL_NOT_READY };
-  return hook === undefined ? { ready: true } : hook();
+  return hook === undefined ? { ready: true } : hook(made);
 }
 
 function playerReviewMediaFence(made: StudioStageMade | null): StudioStageReviewMediaFence | undefined {
@@ -1043,6 +1043,7 @@ function currentCallView(stage: StageProjection, made: StudioStageMade | null = 
     ...(reviewMedia === undefined ? {} : { reviewMedia }),
     ...(repair === undefined ? {} : { joinRepair: { joinId: repair.joinId, words: repair.words } }),
     ...(made?.callReadiness?.ready === false ? { notReadyLine: made.callReadiness.line } : {}),
+    ...(made?.callReadiness?.ready === true && made.callReadiness.requiresPlayer !== undefined ? { playerRequired: made.callReadiness.requiresPlayer } : {}),
   };
 }
 
@@ -1076,7 +1077,7 @@ export async function readStudioStageCallView(rt: StudioRuntime, address: Studio
     let result = await made;
     if (result.kind === "player" || (selected.notApplicable === null && module.callReadiness !== undefined)) {
       const readiness = await effectivePlayerCallReadiness(result, module.callReadiness === undefined
-        ? undefined : async () => module.callReadiness!(await context));
+        ? undefined : async (shown) => module.callReadiness!(await context, shown));
       result = { ...result, callReadiness: readiness };
     }
     const pins = result.kind === "player" && result.player.stageId !== stageId
@@ -1173,7 +1174,7 @@ function stageMadeOf(rt: StudioRuntime, address: StudioAddress, person: StudioPe
   const primary = artifacts.find((item) => item.revision.artifactId === selected.definition.artifacts.primary) ?? null;
   const module = studioStageModuleFor(selected.definition.id, projection.scope.medium);
   const context = madeByOf(rt.db, address, person, selected.definition, artifacts, options.reads).then((maker) => ({
-    rt, address, person, reads: options.reads,
+    rt, address, person, reads: options.reads, hasPasskey: options.hasPasskey,
     definition: selected.definition, artifacts, primary, madeBy: maker,
     binding: projection.production.state, placement: projection.placement,
     effective: primary === null || primary.content === null ? null
@@ -2119,7 +2120,7 @@ async function viewOnce(rt: StudioRuntime, address: StudioAddress, person: Studi
   let call = initialCall;
   if (madeResult.kind === "player" || (selected.notApplicable === null && module.callReadiness !== undefined)) {
     const readiness = await effectivePlayerCallReadiness(madeResult, module.callReadiness === undefined
-      ? undefined : async () => module.callReadiness!(await context));
+      ? undefined : async (shown) => module.callReadiness!(await context, shown));
     madeResult = { ...madeResult, callReadiness: readiness };
     if (!readiness.ready && call.kind === "decide") {
       call = { ...call, accept: { ...call.accept, enabled: false, why: readiness.line, whyLinks: [] }, ...(stageId === "bridges" ? {} : { sendBack: { ...call.sendBack, enabled: false } }) };
@@ -2149,7 +2150,7 @@ async function viewOnce(rt: StudioRuntime, address: StudioAddress, person: Studi
   }
   let makeRefused = false;
   if (call.kind === "waiting" && madeResult.kind === "nothing" && inputsAccepted && module.canMake !== undefined) {
-    const availability = await module.canMake(rt, address);
+    const availability = await module.canMake(rt, address, { hasPasskey: options.hasPasskey });
     if (!availability.ok) {
       call = { ...call, line: availability.line, links: availability.links, ...(availability.renderRetry ? { renderRetry: true } : {}) };
       makeRefused = true;

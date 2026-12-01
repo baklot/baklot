@@ -114,5 +114,5 @@ export const stage: StudioStageModule = {
     const { advanceEditorial } = await import("../editorial/advance.ts");
     await advanceEditorial(rt, address, { expectedEpoch });
   },
-  canMake: canMakeEditorial,
+  canMake: (rt, address) => canMakeEditorial(rt, address),
 };

@@ -152,6 +152,8 @@ export interface StudioStageCallView {
  readonly joinRepair?: { readonly joinId: string; readonly words: string };
  readonly pins?: StudioStagePinsFence;
  readonly reviewMedia?: StudioStageReviewMediaFence;
+ /** The player whose exact fence a fresh call must carry (a measured join at stake and no accept current). The server sets it; an absent fence then refuses. */
+ readonly playerRequired?: StageId;
  readonly fence: StudioStageCallFence;
  /** True for a stage of an imported production (imported.ts): a plain call, never a decision, and it starts nothing. */
  readonly imported?: true;
@@ -576,6 +578,9 @@ export async function assertStageCallReviewMediaCurrent(
 ): Promise<void> {
  assertStageCallReady(view);
  const fence = view.reviewMedia;
+ if (view.playerRequired !== undefined && (fence === undefined || fence.stageId !== view.playerRequired)) {
+  throw new StudioStageCallRefused("not_ready", STUDIO_PLAYER_CALL_NOT_READY, STUDIO_PLAYER_CALL_NOT_READY);
+ }
  if (fence === undefined) return;
  const copies = await Promise.all(fence.copies.map(async (copy) => ({
   copy, read: await studioReviewMediaFrom(reader, address, fence.stageId, copy.version),

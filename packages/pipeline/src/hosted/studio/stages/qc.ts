@@ -7,5 +7,5 @@ export const stage: StudioStageModule = {
   requiresRenderedGateInputs: true,
   reviewSourceDeferred: true,
   made: finishingMade, reviewSource: finishingReviewSource, reviewSourceStateOnly: true,
-  measurements: finalMeasurements, canMake: canMakeFinal,
+  measurements: finalMeasurements, canMake: (rt, address) => canMakeFinal(rt, address),
 };

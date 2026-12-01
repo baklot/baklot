@@ -516,7 +516,7 @@ async function sendBackTransitions(world: World, options: ReturnType<typeof brid
   return note;
 }
 
-test("the hosted route reads the release its call binds: without a takes reel Accept is refused, with the reel it is accepted", async () => {
+test("the hosted route reads the release its call binds, and a fresh Accept of a measured join carries the exact takes player fence: no reel, an earlier view from before the copy finished, or a view without the fence are refused; the fenced fresh view is accepted", async () => {
   const world = await passageWorld();
   const person = { kind: "person" as const, accountId: ADDRESS.accountId };
   const options = bridgesOptions(world.release);
@@ -535,10 +535,31 @@ test("the hosted route reads the release its call binds: without a takes reel Ac
     const prepared = await prepareJoinsReviewReel(world, media);
     await waitForJoinsReviewReel(world, prepared.version);
     const played = hostedRuntime(prepared.rt);
+    const copy = await studioReviewMediaFor(world.db, ADDRESS, "takes", prepared.version);
+    if (copy === null) throw new Error("the ready review copy disappeared");
+    const statePath = `${hostedProductionPath(ADDRESS.accountId, ADDRESS.productionId)}/reviewMedia/${copy.record.id}/state/current`;
     await withArtifactScope({ untilMs: Date.now() + 60_000 }, async () => {
-      const ready = await readStudioStageView(played, ADDRESS, person, "bridges", options);
-      expect(ready.call.kind === "decide" && ready.call.accept.enabled).toBe(true);
-      await studioStageCall(played, ADDRESS, { person, stageId: "bridges", call: "accept", viewDigest: ready.viewDigest }, options);
+      // The copy is still being prepared when the owner reads the page: the document and its readiness come from that one read.
+      await world.db.transaction(async (tx) => { tx.set(statePath, { ...copy.state, state: "queued", outputs: null }); });
+      const early = await readStudioStageCallView(played, ADDRESS, person, "bridges", options);
+      expect(early.notReadyLine).toContain("The takes reel is not ready to play.");
+      // The copy finishes between that read and the Accept: the Accept made with the earlier view is refused and nothing is recorded.
+      await world.db.transaction(async (tx) => { tx.set(statePath, copy.state); });
+      await expect(recordStageCall(played, ADDRESS, { person, call: "accept", clientViewDigest: early.viewDigest, view: early })).rejects.toMatchObject({ code: "not_ready" });
+      expect(await readStageCalls(world.db, ADDRESS, "bridges")).toEqual([]);
+      // A fresh read now shows the ready player, and the server requires its exact fence.
+      const ready = await readStudioStageCallView(played, ADDRESS, person, "bridges", options);
+      expect(ready.notReadyLine).toBeUndefined();
+      expect(ready.playerRequired).toBe("takes");
+      expect(ready.reviewMedia).toMatchObject({ stageId: "takes" });
+      // The same view with its fence stripped (the digest is unchanged) is refused: when the player is required, an absent fence is a refusal.
+      const { reviewMedia: _fence, ...unfenced } = ready;
+      await expect(recordStageCall(played, ADDRESS, { person, call: "accept", clientViewDigest: ready.viewDigest, view: unfenced })).rejects.toMatchObject({ code: "not_ready" });
+      expect(await readStageCalls(world.db, ADDRESS, "bridges")).toEqual([]);
+      const readyShown = await readStudioStageView(played, ADDRESS, person, "bridges", options);
+      expect(readyShown.call.kind === "decide" && readyShown.call.accept.enabled).toBe(true);
+      await studioStageCall(played, ADDRESS, { person, stageId: "bridges", call: "accept", viewDigest: readyShown.viewDigest }, options);
+      expect((await readStageCalls(world.db, ADDRESS, "bridges")).at(-1)).toMatchObject({ call: "accept", stageId: "bridges" });
     });
   } finally {
     await media.store.dispose?.();

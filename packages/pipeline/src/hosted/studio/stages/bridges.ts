@@ -26,27 +26,34 @@ import { genericStage, type StudioStageContext, type StudioStageModule } from ".
 /** The most joins a review source may declare (the source schema's own bound). Past it the source declares none and the player finds each cut itself. */
 const MAX_DECLARED_JOINS = 200;
 const TEXT = 500;
-/** Where a cut with no joins stands. `null` before a first cut is made; only `open` names Cut review, the one route a join can be requested by. */
-type JoinlessCut = "open" | "locked" | "other";
+/** Where a cut with no joins stands. `null` before a first cut is made. Only `open` and `passkey` name Cut review, the one route a join can be requested by. */
+type JoinlessCut = "open" | "passkey" | "locked" | "other";
 function noJoinsLine(cut: JoinlessCut | null): string {
  if (cut === null) return "No joins yet. First cut uses straight cuts unless you make Transitions first.";
  if (cut === "open") return "First cut was made with straight cuts. Pin a note on Cut review and send it back to request a dissolve.";
+ if (cut === "passkey") return "First cut was made with straight cuts. Add a passkey in Cut review first, then pin a note there and send the cut back to request a dissolve.";
  if (cut === "locked") return "First cut was made with straight cuts, and the picture is locked.";
  return "First cut was made with straight cuts.";
 }
-/** Read the owner's selected Cut review, including its decision and player readiness, before offering its Send back route. */
-async function joinlessCut(rt: StudioRuntime, address: StudioAddress, reads: StudioReads, hasTimeline: boolean): Promise<JoinlessCut | null> {
+/**
+ * Read the owner's selected Cut review, including its decision and player readiness, before offering its Send back route. With the owner's real
+ * passkey setting: ready and a passkey is `open`; ready apart from the passkey is `passkey`; anything else offers no route.
+ */
+async function joinlessCut(rt: StudioRuntime, address: StudioAddress, reads: StudioReads, hasTimeline: boolean, hasPasskey: boolean): Promise<JoinlessCut | null> {
  if (!hasTimeline) return null;
  const owner: StudioPerson = { kind: "person", accountId: address.accountId };
- // A passkey can be set up on Cut review; this checks the other conditions for its owner's Send back route.
- const options = { reads, hasPasskey: true, timeZone: "UTC" };
+ const options = { reads, hasPasskey, timeZone: "UTC" };
  const stages = (await readStudioProductionFrame(rt, address, owner, options)).phases.flatMap((phase) => phase.stages);
  const cut = stages.find((stage) => stage.id === "cut");
  const review = stages.find((stage) => stage.id === "cut-review");
  if (review?.stamp === "passed") return "locked";
  if (cut?.word !== "Accepted") return "other";
- const selected = await readStudioStageView(rt, address, owner, "cut-review", options);
- return selected.call.kind === "decide" && selected.call.sendBack.enabled ? "open" : "other";
+ const route = async (withPasskey: boolean) => {
+  const selected = await readStudioStageView(rt, address, owner, "cut-review", { ...options, hasPasskey: withPasskey });
+  return selected.call.kind === "decide" && selected.call.sendBack.enabled;
+ };
+ if (await route(hasPasskey)) return "open";
+ return !hasPasskey && await route(true) ? "passkey" : "other";
 }
 const clip = (value: string): string => [...value].slice(0, TEXT).join("");
 
@@ -169,12 +176,12 @@ export const stage: StudioStageModule = {
     // With a timeline, canMake names the cut's state, which needs the production frame this hook cannot await.
     return ctx.binding.artifacts.has("timeline") ? null : noJoinsLine(null);
   },
-  async canMake(rt, address) {
+  async canMake(rt, address, options) {
     const state = await loadStudioBindingState(rt.db, address, rt.release ?? null);
     const role = studioTransitionsRole(state);
     if (role === "not_applicable") return { ok: false, line: "Not needed. This film has one shot, so there is nothing to join.", links: [] };
     if (role === "no_joins" && state.artifacts.has("timeline")) {
-      const cut = await joinlessCut(rt, address, { release: rt.release ?? STUDIO_GATE_RELEASE, agentGrants: [] }, true);
+      const cut = await joinlessCut(rt, address, { release: rt.release ?? STUDIO_GATE_RELEASE, agentGrants: [] }, true, options?.hasPasskey ?? true);
       return { ok: false, line: noJoinsLine(cut), links: [] };
     }
     const repair = studioJoinRepairs(state)[0];
@@ -189,16 +196,18 @@ export const stage: StudioStageModule = {
     const joins = studioAnimaticJoins(source, plan, artifacts);
     return { ...source, stageId: "bridges", title: "The animatic", joins };
   },
-  async callReadiness(ctx) {
+  async callReadiness(ctx, made) {
     // The view reads the release the call binds. The hosted runtime sets no release override, so `ctx.rt.release` is null there.
     const view = await readStudioProductionView(ctx.rt.db, ctx.address, ctx.reads.release);
-    if (!await joinReviewNeedsReel(ctx, view) || await joinReviewReel(ctx, view)) return { ready: true };
+    if (!await joinReviewNeedsReel(ctx, view)) return { ready: true };
+    // The takes player the page shows is the one read: the copy cannot finish between the document and the readiness. The write carries its exact fence.
+    if (made.kind === "player" && made.player.stageId === "takes" && made.player.state === "ready") return { ready: true, requiresPlayer: "takes" };
     return { ready: false, line: "The takes reel is not ready to play. Wait for the accepted takes before reviewing the join." };
   },
   async made(ctx) {
     if (studioTransitionsRole(ctx.binding) === "no_joins") {
       const hasTimeline = ctx.binding.artifacts.has("timeline");
-      return { kind: "nothing", text: noJoinsLine(await joinlessCut(ctx.rt, ctx.address, ctx.reads, hasTimeline)) };
+      return { kind: "nothing", text: noJoinsLine(await joinlessCut(ctx.rt, ctx.address, ctx.reads, hasTimeline, ctx.hasPasskey ?? true)) };
     }
     if (ctx.madeBy === null || !ctx.binding.plan.ok) return studioNothingMade();
     const plan = ctx.binding.plan.plan;

@@ -23,6 +23,8 @@ export interface StudioStageContext {
   readonly address: StudioAddress;
   readonly person: StudioPerson;
   readonly reads: StudioReads;
+  /** Whether the viewer has a passkey. Absent where a context is built without a viewer's options. */
+  readonly hasPasskey?: boolean;
   readonly definition: StudioStageDefinition;
   readonly artifacts: readonly StudioArtifactRead[];
   readonly primary: StudioArtifactRead | null;
@@ -45,7 +47,8 @@ export interface StudioStageModule {
   /** Shot list reads the production's medium asynchronously; callers await this and fall back on null. */
   readonly makerAvailability?: (ctx: StudioStageContext) => StudioMakerAvailability | null | Promise<StudioMakerAvailability | null>;
   readonly measurements?: (ctx: StudioStageContext) => Promise<readonly StudioStageMeasurement[]>;
-  readonly callReadiness?: (ctx: StudioStageContext) => Promise<{ readonly ready: true } | { readonly ready: false; readonly line: string }>;
+  /** Whether the call can be made now, read from the made the page shows (the same read, so the document and the readiness cannot disagree). `requiresPlayer` names a player whose exact fence the write must carry. */
+  readonly callReadiness?: (ctx: StudioStageContext, made: StudioStageMade) => Promise<{ readonly ready: true; readonly requiresPlayer?: StageId } | { readonly ready: false; readonly line: string }>;
   readonly requiresRenderedGateInputs?: boolean;
   readonly waitingLine?: (ctx: StudioStageContext) => string | null;
   /** The state-only agent read passes `stat`, which reads granted-media state. A hook that otherwise reads only state sets `reviewSourceStateOnly`, and uses `stat` wherever it would read the media store. */
@@ -70,7 +73,7 @@ export interface StudioStageModule {
     readonly answers: readonly { readonly noteId: string; readonly body: string }[];
   }) => Promise<readonly string[]>;
   readonly candidateRecorded?: (rt: StudioRuntime, address: StudioAddress, input: { readonly candidateId: string; readonly expectedEpoch: string | null }) => Promise<void>;
-  readonly canMake?: (rt: StudioRuntime, address: StudioAddress) => Promise<{ readonly ok: true } | { readonly ok: false; readonly line: string; readonly links: readonly StudioLineLink[]; readonly renderRetry?: true }>;
+  readonly canMake?: (rt: StudioRuntime, address: StudioAddress, options?: { readonly hasPasskey: boolean }) => Promise<{ readonly ok: true } | { readonly ok: false; readonly line: string; readonly links: readonly StudioLineLink[]; readonly renderRetry?: true }>;
 }
 
 /** How a review source finds the stored file behind a digest: the media store, or the granted-media state when the read may not contact media. */
