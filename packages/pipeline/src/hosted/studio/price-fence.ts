@@ -1,4 +1,4 @@
-import { hostedProductionPath } from "../production-state.ts";
+import { hostedProductionPath, type StateDatabase, type StateTransaction } from "../production-state.ts";
 import { productionBudgetPath, stationBudgetPath } from "../budget-state.ts";
 import { operationClassSettingsPath } from "../operation-class-settings.ts";
 import { creativeStationSchema } from "../../../../core/src/studio/common.ts";
@@ -6,7 +6,7 @@ import { PROVIDER_RECORDS } from "../../../../core/src/provider-records.ts";
 import { hostedCredentialDocumentId } from "../credential-identity.ts";
 import { providerProbePath } from "./probe-record.ts";
 import { agentExecutorPath } from "./agent-records.ts";
-import { studioDigest } from "./contract.ts";
+import { studioDigest, type StudioRuntime } from "./contract.ts";
 import type { StudioAddress, StudioReader } from "./controller-core.ts";
 import { StudioStageCallRefused } from "./stage-calls.ts";
 import type { StudioCallCeiling } from "./starts.ts";
@@ -78,6 +78,23 @@ export function studioPreparedPriceWrite(address: StudioAddress, challengeId: st
 /** Refuses with `price_changed` when the settings the price stands on moved since the fence was taken. */
 export async function assertStudioPriceFence(reader: StudioReader, address: StudioAddress, fence: string): Promise<void> {
   if (await studioPriceFence(reader, address) !== fence) throw new StudioStageCallRefused("price_changed", "the price this call showed has changed");
+}
+
+/** Recompute the shown ceiling using the same transaction that records the confirmation. */
+export async function assertStudioPriceCeiling(tx: StateTransaction, rt: StudioRuntime, address: StudioAddress, items: readonly StudioPricedItem[], ceiling: number): Promise<void> {
+  const db: StateDatabase = {
+    get: tx.get.bind(tx),
+    transaction: (body) => body(tx),
+    listActions: async () => { throw new Error("actions are unavailable in a price transaction"); },
+  };
+  // Starts imports the price fence through the stage view.
+  const { studioItemsCeilingMicros } = await import("./starts.ts");
+  const operations = items.map(({ stageId, operationClass, subject, quantity, attempts }) => ({
+    stageId, operationClass, quantity, attempts, ...(subject === null ? {} : { subject }),
+  }));
+  if (await studioItemsCeilingMicros({ ...rt, db }, address, operations) !== ceiling) {
+    throw new StudioStageCallRefused("price_changed", "the price this call showed has changed");
+  }
 }
 
 function consumesOf(value: unknown): StudioPreparedConsumes | undefined {

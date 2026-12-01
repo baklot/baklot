@@ -8,7 +8,7 @@ import { sameStudioCommitFence, studioCommitFence, type StudioAddress, type Stud
 import { studioDigest, type StudioPerson, type StudioRuntime } from "./contract.ts";
 import { STUDIO_MEDIA_ACTION_KIND } from "./kind.ts";
 import { prepareStudioOpenWork } from "./open-work-index.ts";
-import { assertStudioPriceFence, studioPriceFence } from "./price-fence.ts";
+import { assertStudioPriceCeiling, assertStudioPriceFence, studioPriceFence } from "./price-fence.ts";
 import { assertStudioWorkActive, readStudioWorkFence } from "./resume-hold.ts";
 import { studioExactMoney, readStudioProductionSpend, type StudioLineLink } from "./stage-view.ts";
 import { readStageCallsHead, readStageNotesHead, StudioStageCallRefused } from "./stage-calls.ts";
@@ -109,7 +109,7 @@ export async function studioStudyHeldPrice(rt: StudioRuntime, address: StudioAdd
     links: [],
     items,
     jobs,
-    digest: studioDigest({ stageId: request.stageId, call: "study", request, fence: priceFence, jobs, what: detail?.whatDigest?.accept ?? null }),
+    digest: studioDigest({ stageId: request.stageId, call: "study", request, fence: priceFence, jobs, what: detail?.whatDigest?.accept ?? null, ceilingMicros: ceiling }),
   };
 }
 
@@ -138,6 +138,7 @@ export async function confirmStudioStudyPrice(rt: StudioRuntime, address: Studio
   await rt.db.transaction(async (tx) => {
     await assertStudioWorkActive(tx, address, fence.epoch);
     await assertStudioPriceFence(tx, address, priceFence);
+    await assertStudioPriceCeiling(tx, rt, address, price.items, price.ceilingMicros!);
     const [request, actualFence, actualNotes, actualCalls, actualHeld, priorBudget] = await Promise.all([
       readStudioStudyRequest(tx, address, waiting.request.stageId), studioCommitFence(tx, address),
       readStageNotesHead(tx, address, waiting.request.stageId), readStageCallsHead(tx, address, waiting.request.stageId),

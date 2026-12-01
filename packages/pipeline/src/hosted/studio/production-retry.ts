@@ -21,7 +21,7 @@ import { deliverStudioJournalAct } from "./act-journal.ts";
 import { prepareStudioActJournal, type StudioActToken } from "./act-journal-store.ts";
 import { newStudioCallBudget, studioCallBudgetId } from "./call-budget.ts";
 import { studioRetryHeldPrice } from "./production-price.ts";
-import { assertStudioPriceFence } from "./price-fence.ts";
+import { assertStudioPriceCeiling, assertStudioPriceFence } from "./price-fence.ts";
 import { studioDigest, type StudioPerson, type StudioRuntime } from "./contract.ts";
 import { readStudioHead, type StudioAddress } from "./controller-core.ts";
 import {
@@ -85,7 +85,10 @@ export async function studioRetryHeldStep(rt: StudioRuntime, address: StudioAddr
   const token = await rt.db.transaction(async function retryHeldStepMutation(tx): Promise<StudioActToken> {
     if (await isStudioProductionArchived(tx, address)) throw new StudioStageCallRefused("not_found", NOT_FOUND);
     await assertStudioWorkActive(tx, address, workFence.epoch);
-    if (price.kind === "priced") await assertStudioPriceFence(tx, address, price.fence);
+    if (price.kind === "priced") {
+      await assertStudioPriceFence(tx, address, price.fence);
+      await assertStudioPriceCeiling(tx, rt, address, price.items, price.ceilingMicros);
+    }
     const path = studioActPaths.retry(address, retryId);
     const [production, head, existing] = await Promise.all([tx.get<Production>(hostedProductionPath(address.accountId, address.productionId)), readStudioHead(tx, address), tx.get<unknown>(path)]);
     if (production === null || production.status === "completed" || production.status === "cancelled") throw new StudioStageCallRefused("not_open", "The production is finished.");

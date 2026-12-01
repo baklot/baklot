@@ -142,6 +142,6 @@ export async function studioRetryHeldPrice(rt: StudioRuntime, address: StudioAdd
     line: `Try again starts the ${kind}: at most ${studioExactMoney(ceilingMicros)} on your keys.`,
     ceilingMicros,
     fence, items: pricedItems,
-    digest: studioDigest({ stage: kind === "still" ? "sources" : "takes", call: "retry", retryId, fence, items: pricedItems.map(({ maximumMicros: _amount, ...item }) => item) }),
+    digest: studioDigest({ stage: kind === "still" ? "sources" : "takes", call: "retry", retryId, fence, ceilingMicros, items: pricedItems.map(({ maximumMicros: _amount, ...item }) => item) }),
   };
 }

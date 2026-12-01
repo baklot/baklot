@@ -1,4 +1,5 @@
 import { describe, expect, test } from "bun:test";
+import { BudgetRepository, productionBudgetPath, type Budget } from "../../src/hosted/budget-state.ts";
 import { hostedActionPath, type Action } from "../../src/hosted/production-state.ts";
 import { hostedCredentialDocumentId } from "../../src/hosted/credential-identity.ts";
 import { loadProviderCatalog } from "../../src/hosted/provider-catalog.ts";
@@ -466,6 +467,26 @@ describe("re-pricing a held take", () => {
     expect((await runAction(world.db, world.runtime, action!.id)).outcome.outcome).toBe("result");
     expect(world.runtime.routed.takes.sent).toHaveLength(count + 1);
     expect((await readStudioCallBudget(world.db, ADDRESS, budgetId))?.committedMicros).toBe(200_000);
+  });
+
+  test("settling another reservation invalidates the displayed retry ceiling", async () => {
+    const world = await unpricedTake();
+    const budgetPath = productionBudgetPath(ACCOUNT, ADDRESS.productionId);
+    const budget = (await world.db.get<Budget>(budgetPath))!;
+    await world.db.transaction(async (tx) => { tx.set(budgetPath, { ...budget, spentMicros: budget.limitMicros - 2_000, reservedMicros: 0 }); });
+    const accounting = new BudgetRepository(world.db, ACCOUNT);
+    await world.db.transaction((tx) => accounting.reserveInTransaction(tx, ADDRESS.productionId, "separate-retry-reservation", 1_000));
+    const shown = (await sourcesCards(world)).get("SH02")!.retry!;
+    if (shown.price.kind !== "priced") throw new Error("retry price missing");
+    const before = await studioRetryHeldPrice(world.rt, ADDRESS, await readOf(world), "SH02", "take", shown.retryId);
+    if (before.kind !== "priced") throw new Error("retry is not priced");
+    expect(before.ceilingMicros).toBe(2_000);
+    await accounting.account("separate-retry-reservation", { basis: "provider_billed", micros: 1_000, evidenceDigest: "separate-bill" });
+    const after = await studioRetryHeldPrice(world.rt, ADDRESS, await readOf(world), "SH02", "take", shown.retryId);
+    expect(after).toMatchObject({ kind: "priced", ceilingMicros: 1_000 });
+    await expect(studioRetryHeldStep(served(world), ADDRESS, { person: world.owner, stageId: "takes", shotId: "SH02", retryId: shown.retryId, priceDigest: shown.price.digest })).rejects.toMatchObject({ code: "price_changed" });
+    expect(await world.db.get(studioActPaths.retry(ADDRESS, shown.retryId))).toBeNull();
+    expect(await readStudioCallBudget(world.db, ADDRESS, studioCallBudgetId("retry", shown.retryId))).toBeNull();
   });
 
   test("a non-finite retry price is not eligible and records no retry", async () => {
