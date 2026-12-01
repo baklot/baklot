@@ -104,10 +104,14 @@ export async function resumeStudioDeliveryWork(rt: StudioRuntime, address: Studi
       console.error(`studio delivery resume manifest mismatched: ${address.productionId}`);
       return "done";
     }
-    await advanceStudioDeliveryWork(rt, address, { kind: "resume", holdId, person: hold.release.by, entries: record.entries }, { expectedEpoch: holdId });
+    // One clock reading decides both whether the advance launches and whether the wake may close: a claim that is live when the advance skips its launch
+    // is live for the check that follows, however much real time the advance took.
+    const at = (rt.clock ?? Date.now)();
+    const sweep: StudioRuntime = { ...rt, clock: () => at };
+    await advanceStudioDeliveryWork(sweep, address, { kind: "resume", holdId, person: hold.release.by, entries: record.entries }, { expectedEpoch: holdId });
     // Another dispatcher may hold a live claim on a reviewed record it has not yet launched. The wake stays pending: if that dispatcher died, the sweep after
     // its claim lapses launches the record; closing the wake now would leave nothing to do it.
-    if (await studioDeliveryLaunchInFlight(rt.db, address, record.entries, (rt.clock ?? Date.now)())) return "deferred";
+    if (await studioDeliveryLaunchInFlight(rt.db, address, record.entries, at)) return "deferred";
     return "done";
   } catch (error) {
     if (error instanceof StudioWorkStopped) return "deferred";

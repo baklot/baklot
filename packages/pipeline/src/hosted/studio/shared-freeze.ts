@@ -98,7 +98,8 @@ export async function studioSharedFreezeStateFrom(reader: Pick<StateTransaction,
     const versionNumber = head.current[studioSubjectKey("package", { kind: "production" })];
     if (versionNumber === undefined) return { state: "voided" };
     const version = await readStudioReviewVersion(reader, address, versionNumber);
-    if (version === null) return { state: "voided" };
+    // The head names a current review whose record is absent: the release record cannot be trusted, which is not the same as a newer review voiding it.
+    if (version === null) return { state: "corrupt" };
     if (version.version.version !== versionNumber || version.version.productionId !== address.productionId || version.version.stage !== "package" || version.version.subject.kind !== "production" || version.state.version !== versionNumber) throw new StateValueIntegrityError("invalid current package review");
     let latest: StudioReviewDecision | null = null;
     for (const id of version.state.decisionIds) {
@@ -129,6 +130,9 @@ export async function studioSharedFreezeStateFrom(reader: Pick<StateTransaction,
         artifacts.push({ artifactId, type, revision: entry.revision, digest: entry.digest, content: null, inputDigest: null });
       }
     }
+    // A live manifest pointer whose index or entry is missing is a mismatch, not an input that voided the release.
+    if (options.agreement === true && !artifacts.some((item) => item.artifactId === "delivery-manifest")
+      && await reader.get<StudioPointer>(studioArtifactPointerPath(address.accountId, address.productionId, "delivery-manifest")) !== null) return { state: "corrupt" };
     const state = buildStudioBindingState({ productionId: address.productionId, artifacts, policy });
     const binding = studioDecisionBinding(state, "package", { kind: "production" });
     return binding.ok && HUMAN_CURRENCY_KEYS.every((key) => binding.binding[key] === latest!.digests[key]) ? { state: "current", freeze: checked.value } : { state: "voided" };

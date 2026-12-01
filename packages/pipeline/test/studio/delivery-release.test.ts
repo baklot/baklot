@@ -20,7 +20,7 @@ import { studioStageCallPath, studioStageCallsHeadPath, studioStageNotePath, stu
 import { readStudioRelease, readStudioReleaseState } from "../../src/hosted/studio/delivery/release.ts";
 import { ensureStudioSpeakerVoiceUse } from "../../src/hosted/studio/production-rights.ts";
 import { recordStudioRights, studioRightsHistoryPath, studioRightsPath } from "../../src/hosted/studio/rights-ledger.ts";
-import { studioArtifactPointerPath, type StudioArtifactIndex } from "../../src/hosted/studio/contract.ts";
+import { studioArtifactPointerPath, studioReviewHeadPath, studioReviewVersionPath, studioSubjectKey, type StudioArtifactIndex } from "../../src/hosted/studio/contract.ts";
 import { stage as destinationsStage } from "../../src/hosted/studio/stages/destinations.ts";
 import { CUT_UNIT, studioArtifactIndexPath } from "../../src/hosted/studio/contract.ts";
 import { ACCOUNT, person, runGate, type Seeded } from "./fixtures/produce-flow.ts";
@@ -497,7 +497,39 @@ describe("release authority against a ready production", () => {
   members[0]!.name = `${members[0]!.name} revised`;
   await expect(writeStudioLayerArtifacts(db, ACCOUNT, [{ layer, artifactId: "cast", type: "cast", baseRevision: cast.pointer.revision,
    content: castContent, author: owner, origin: "human_edit", summary: "Production cast" }])).rejects.toMatchObject({ failures: expect.arrayContaining([{ field: "artifact", reason: "A released production keeps its existing documents." }]) });
+  // Nor is a corrupt release a reason to skip the production in peer validation: a project write that repeats a local cast member's id is refused, as for any unfrozen production.
+  const local = structuredClone((cast.content as Record<string, Json>).members) as Record<string, Json>[];
+  await expect(writeStudioLayerArtifacts(db, ACCOUNT, [{ layer: { kind: "project", projectId: "own" }, artifactId: "cast", type: "cast", baseRevision: null,
+   content: { schemaVersion: 1, members: [local[0]!] }, author: owner, origin: "human_edit", summary: "Project cast" }])).rejects.toBeDefined();
  }, 240_000);
+
+ for (const missing of ["manifest index", "manifest index entry", "current review record"] as const) {
+  test(`a live manifest pointer with its ${missing} missing is a mismatch that holds shared writes, not a voided release`, async () => {
+   const { db, rt } = fresh();
+   await record(rt, await prepare(rt));
+   expect(await readStudioRelease(db, ADDRESS)).not.toBeNull();
+   const indexPath = studioArtifactIndexPath(ACCOUNT, ADDRESS.productionId, "delivery-manifest");
+   await db.transaction(async (tx) => {
+    if (missing === "manifest index") tx.delete(indexPath);
+    else if (missing === "manifest index entry") {
+     const index = (await tx.get<StudioArtifactIndex>(indexPath))!;
+     const { "delivery-manifest": _gone, ...entries } = index.entries;
+     tx.set(indexPath, { ...index, entries });
+    } else {
+     const head = (await tx.get<{ current: Record<string, number> }>(studioReviewHeadPath(ACCOUNT, ADDRESS.productionId)))!;
+     tx.delete(studioReviewVersionPath(ACCOUNT, ADDRESS.productionId, head.current[studioSubjectKey("package", { kind: "production" })]!));
+    }
+   });
+   expect(await readStudioRelease(db, ADDRESS)).toBeNull();
+   const cast = await readStudioArtifact(db, { ...ADDRESS, artifactId: "cast" });
+   if (!cast || !cast.content || typeof cast.content !== "object" || Array.isArray(cast.content)) throw new Error("fixture has no cast");
+   const castContent = structuredClone(cast.content) as Record<string, Json>;
+   const members = castContent.members as Record<string, Json>[];
+   members[0]!.name = `${members[0]!.name} revised`;
+   await expect(writeStudioLayerArtifacts(db, ACCOUNT, [{ layer, artifactId: "cast", type: "cast", baseRevision: cast.pointer.revision,
+    content: castContent, author: owner, origin: "human_edit", summary: "Production cast" }])).rejects.toMatchObject({ failures: expect.arrayContaining([{ field: "artifact", reason: "A released production keeps its existing documents." }]) });
+  }, 240_000);
+ }
 
  for (const input of ["finished-cut", "program-mix", "captions", "script", "deliverables", "edit-decision"] as const) {
   test(`${input} change voids the release and shared freeze`, async () => {

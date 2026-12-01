@@ -161,16 +161,17 @@ function actId(act: StudioDeliveryAct): string {
   }
 }
 /**
- * The runtime Make again's selectors run on. Point reads and action-collection queries through the recording database are fenced (the documents of each
- * query's actions are point reads checked inside the queue transaction; the query's membership is checked again just before it, since a transaction cannot
- * re-query); the clock and release are given. A read the fence cannot pin, the media port or any other runtime port, throws instead of being left outside
- * it, as the Release admission does (read-fence.ts).
+ * The runtime Make again's selectors run on. Only point reads through the recording database are fenced; the clock and release are given. A read the fence
+ * cannot pin throws instead of being left outside it, as the Release admission does (read-fence.ts): the media port, any other runtime port, and an
+ * action-collection query. The real selectors bind `db.listActions` into the databases they build but never call it during selection, so `listActions` is
+ * a stub whose `bind` succeeds and whose invocation refuses.
  */
 export function fencedSelectionRuntime(rt: StudioRuntime, recorder: StudioReadRecorder): StudioRuntime {
   const unpinned = (what: string): never => { throw new Error(`delivery selection cannot fence ${what}`); };
   const db = new Proxy(recorder.db, {
     get(target, property, receiver) {
-      if (property === "get" || property === "transaction" || property === "listActions") return Reflect.get(target, property, receiver);
+      if (property === "get" || property === "transaction") return Reflect.get(target, property, receiver);
+      if (property === "listActions") return () => unpinned("an action query");
       return unpinned(`a read of the database through ${String(property)}`);
     },
   });
@@ -203,8 +204,6 @@ export async function advanceStudioDeliveryWork(rt: StudioRuntime, address: Stud
     if (!candidate || (act.kind === "resume" && !act.entries.some((entry) => entry.kind === kind && entry.inputDigest === candidate.inputDigest))) continue;
     const now = (rt.clock ?? Date.now)();
     const stamp = new Date(now).toISOString();
-    // An action query's membership cannot be re-read inside a transaction: it is checked here, just before it (the actions' own documents are checked inside).
-    if (selection !== null && !await studioReadFenceHolds({ get: (path) => rt.db.get(path) }, selection.fence(), { database: rt.db, phase: "external", mediaPresence: { present: "media" in rt, defined: rt.media !== undefined } })) throw new StateConflict("view_changed");
     const result = await rt.db.transaction(async (tx) => {
       await assertStudioWorkActive(tx, address, epoch);
       const head = await readHead(tx, address);

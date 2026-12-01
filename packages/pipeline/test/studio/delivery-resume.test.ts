@@ -162,6 +162,29 @@ describe("delivery Resume hand-off", () => {
     expect(await readStudioResumeHold(db, ADDRESS)).toMatchObject({ state: "released", wake: "done" });
   }, 75_000);
 
+  test("a claim that expires during one sweep keeps the wake pending, and the next sweep launches the record", async () => {
+    const { db, rt, oldId, launches } = await queuedAndPaused();
+    const view = await readStudioResumeView(rt, ADDRESS, owner, allow);
+    await resumeStudioProduction(rt, ADDRESS, owner, view, allow);
+    const started = Promise.withResolvers<void>();
+    const dying = { ...rt, delivery: { ...rt.delivery!, jobs: { start: async () => { started.resolve(); return Promise.withResolvers<boolean>().promise; } } } } as StudioRuntime;
+    void resumeStudioDeliveryWork(dying, ADDRESS, view.holdId);
+    await started.promise;
+    const queued = await readLatestStudioDeliveryWork(db, ADDRESS, "masters");
+    const expiresAt = Date.parse(queued!.lease!.until);
+    // The sweep's clock moves 20 s on every reading, starting 15 s before the claim lapses: it crosses the expiry within this one sweep.
+    let readings = 0;
+    const crossing = { ...rt, clock: () => expiresAt - 15_000 + 20_000 * readings++ } as StudioRuntime;
+    await nudgeStudioWork(wakeRuntime(crossing), ADDRESS, { budgetMs: 10_000 });
+    expect(readings).toBeGreaterThan(0);
+    expect(launches).toEqual([oldId]);
+    expect(await readStudioResumeHold(db, ADDRESS)).toMatchObject({ state: "released", wake: "pending" });
+    const later = { ...rt, clock: () => expiresAt + 1_000 } as StudioRuntime;
+    await nudgeStudioWork(wakeRuntime(later), ADDRESS, { budgetMs: 10_000 });
+    expect(launches).toEqual([oldId, queued!.workId]);
+    expect(await readStudioResumeHold(db, ADDRESS)).toMatchObject({ state: "released", wake: "done" });
+  }, 75_000);
+
   test("nothing due produces no delivery row or record and the wake completes", async () => {
     const db = new MemoryStateDatabase();
     await seedStudioStarter(db, ADDRESS, owner, { clock });

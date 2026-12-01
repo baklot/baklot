@@ -1,6 +1,6 @@
 import { describe, expect, test } from "bun:test";
 import { MemoryStateDatabase } from "../../src/hosted/memory-state.ts";
-import { hostedAccountKey, hostedActionPath, hostedProductionPath, type StateTransaction } from "../../src/hosted/production-state.ts";
+import { hostedAccountKey, hostedProductionPath, type StateTransaction } from "../../src/hosted/production-state.ts";
 import { STUDIO_ADMISSION, STUDIO_STATE_FORMAT } from "../../src/hosted/studio/kind.ts";
 import type { StudioRuntime } from "../../src/hosted/studio/contract.ts";
 import type { StudioDeliveryLease } from "../../src/hosted/studio/delivery/work.ts";
@@ -273,7 +273,7 @@ describe("delivery work", () => {
     expect(await readLatestStudioDeliveryWork(db, address, "masters")).toMatchObject({ workId: id, inputDigest: digest, state: "failed" });
     expect(calls).toEqual([id!]);
   });
-  test("Make again's selection fails closed on a read it cannot pin, and fences an action query's membership", async () => {
+  test("Make again's selection fails closed on the media port and on an action query, and still allows binding the query method", async () => {
     const { rt, db, calls } = await setup();
     const [id] = await advanceStudioDeliveryWork(rt, address, act);
     run = async () => { throw new StudioDeliveryFailure("store_failed", "write failed"); };
@@ -282,15 +282,11 @@ describe("delivery work", () => {
     // A selector that reaches for the media port (or any runtime port other than the database, clock and release) is refused, not left outside the fence.
     const throughMedia = { masters: async (selecting: StudioRuntime) => { void selecting.media; return { inputDigest }; }, package: async () => null };
     await expect(advanceWork(rt, address, again, { starts: throughMedia, expectedWorkId: id! })).rejects.toThrow("delivery selection cannot fence the runtime's media");
-    // A selector that queries actions is fenced: an action that appears after the query and before the commit is a changed view.
-    const querying = { masters: async (selecting: StudioRuntime) => {
-      await selecting.db.listActions(hostedAccountKey(address.accountId), address.productionId);
-      await db.transaction(async (tx) => tx.set(hostedActionPath(address.accountId, "late"), { id: "late", productionId: address.productionId, kind: "test", paid: false, payload: null, fingerprint: "f", status: "pending" }));
-      return { inputDigest };
-    }, package: async () => null };
-    await expect(advanceWork(rt, address, again, { starts: querying, expectedWorkId: id! })).rejects.toThrow("view_changed");
-    expect(await readLatestStudioDeliveryWork(db, address, "masters")).toMatchObject({ workId: id, state: "failed" });
-    expect(calls).toEqual([id!]);
+    // A selector that queries actions is refused (a query's membership cannot be fenced); binding the method, as the real selectors do, is allowed.
+    const binding = { masters: async (selecting: StudioRuntime) => { const bound = selecting.db.listActions.bind(selecting.db); expect(typeof bound).toBe("function"); return { inputDigest }; }, package: async () => null };
+    expect(await advanceWork(rt, address, again, { starts: binding, expectedWorkId: id! })).toHaveLength(1);
+    const querying = { masters: async (selecting: StudioRuntime) => { await selecting.db.listActions(hostedAccountKey(address.accountId), address.productionId); return { inputDigest }; }, package: async () => null };
+    await expect(advanceWork(rt, address, again, { starts: querying, expectedWorkId: id! })).rejects.toThrow("delivery selection cannot fence an action query");
   });
   test("a second advance while the first launch is unacknowledged starts nothing; the claim lapses and is released", async () => {
     const { rt, db, calls } = await setup();
