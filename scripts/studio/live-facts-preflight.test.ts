@@ -1,9 +1,11 @@
 import { describe, expect, test } from "bun:test";
-import { describeStudioResource, latestStudioDeploy, readyStudioRevision, studioAccountFacts, studioClassFacts, studioResourceContainer, studioSchedulerReady } from "./live-facts.ts";
+import { describeStudioResource, latestStudioDeploy, readyStudioRevision, studioAccountFacts, studioClassFacts, studioProductionFacts, studioResourceContainer, studioSchedulerReady } from "./live-facts.ts";
 import { MemoryStateDatabase } from "../../packages/pipeline/src/hosted/memory-state.ts";
 import { identityPath, accountPath } from "../../apps/studio/server/identity.ts";
 import { hostedCredentialDocumentId } from "../../packages/pipeline/src/hosted/credential-identity.ts";
 import { providerProbePath } from "../../packages/pipeline/src/hosted/studio/probe-record.ts";
+import { hostedProductionPath } from "../../packages/pipeline/src/hosted/production-state.ts";
+import { productionBudgetPath } from "../../packages/pipeline/src/hosted/budget-state.ts";
 
 const service = {
   status: {
@@ -14,6 +16,19 @@ const service = {
 };
 
 describe("preflight resource facts", () => {
+  test("reads an existing production's budget and fence without changing it", async () => {
+    const db = new MemoryStateDatabase(), address = { accountId: "acct_test", productionId: "production" };
+    await expect(studioProductionFacts(db, address, 1000)).rejects.toThrow("production not found");
+    const budget = { limitMicros: 100, reservedMicros: 10, spentMicros: 20, breached: false };
+    await db.transaction(async (tx) => {
+      tx.set(hostedProductionPath(address.accountId, address.productionId), { id: address.productionId });
+      tx.set(productionBudgetPath(address.accountId, address.productionId), budget);
+    });
+    expect(await studioProductionFacts(db, address, 1000)).toEqual({
+      budget, fence: { state: "active", epoch: null }, staleEditorial: [], refusedDelivery: [], failedAgentLaunch: false,
+    });
+  });
+
   test("reports an intentionally held class separately from an unset cap", async () => {
     const db = new MemoryStateDatabase();
     expect(await studioClassFacts(db, "acct_test", "model-3d", { commercial: true, now: 1 })).toEqual({ cap: { kind: "unset" }, result: { kind: "held", reason: "mesh_delivery" } });

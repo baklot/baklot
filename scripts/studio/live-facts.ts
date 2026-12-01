@@ -11,6 +11,8 @@ import type { ProviderProbeRecord } from "../../packages/pipeline/src/hosted/stu
 import type { OperationClass } from "../../packages/core/src/operation-classes.ts";
 import type { OperationCap } from "../../packages/core/src/operation-class-settings.ts";
 import type { StudioClassReadiness } from "../../packages/pipeline/src/hosted/studio/class-readiness.ts";
+import type { Budget } from "../../packages/pipeline/src/hosted/budget-state.ts";
+import type { StudioWorkFence } from "../../packages/pipeline/src/hosted/studio/resume-hold.ts";
 
 /**
  * Every read of live studio state that a CI step or the preflight prints a verdict on. A fact has one reader here: the deploy step and
@@ -171,6 +173,45 @@ export async function studioClassFacts(
   const hold = studioClassHold(operationClass);
   if (hold !== null) return { cap, result: { kind: "held", reason: hold.reason } };
   return { cap, result: await studioClassReadiness(db, accountId, operationClass, { commercial: options.commercial, pin: null, draft: "any", now: options.now }) };
+}
+
+/** Read a production's budget, fence and stuck work without requesting any restart. */
+export async function studioProductionFacts(db: StateDatabase, address: { readonly accountId: string; readonly productionId: string }, now: number): Promise<{
+  readonly budget: Budget | null;
+  readonly fence: StudioWorkFence;
+  readonly staleEditorial: readonly string[];
+  readonly refusedDelivery: readonly string[];
+  readonly failedAgentLaunch: boolean;
+}> {
+  const [{ hostedProductionPath }, { productionBudgetPath }, { readStudioWorkFence }, renders, { validateStudioEditorialRenderIndex }, { readLatestStudioDeliveryWork }, { readAgentWorkIndex }] = await Promise.all([
+    import("../../packages/pipeline/src/hosted/production-state.ts"),
+    import("../../packages/pipeline/src/hosted/budget-state.ts"),
+    import("../../packages/pipeline/src/hosted/studio/resume-hold.ts"),
+    import("../../packages/pipeline/src/hosted/studio/editorial/renders.ts"),
+    import("../../packages/core/src/studio/editorial-render.ts"),
+    import("../../packages/pipeline/src/hosted/studio/delivery/work.ts"),
+    import("../../packages/pipeline/src/hosted/studio/agent-records.ts"),
+  ]);
+  if (await db.get(hostedProductionPath(address.accountId, address.productionId)) === null) throw new Error("production not found");
+  const [budget, fence, rawIndex, masters, handoff, agent] = await Promise.all([
+    db.get<Budget>(productionBudgetPath(address.accountId, address.productionId)),
+    readStudioWorkFence(db, address),
+    db.get<unknown>(renders.editorialRenderIndexPath(address)),
+    readLatestStudioDeliveryWork(db, address, "masters"),
+    readLatestStudioDeliveryWork(db, address, "package"),
+    readAgentWorkIndex(db, address),
+  ]);
+  let open: readonly string[] = [];
+  if (rawIndex !== null) {
+    const checked = validateStudioEditorialRenderIndex(rawIndex);
+    if (!checked.valid) throw new Error("invalid editorial render index");
+    open = checked.value.open;
+  }
+  const records = await Promise.all(open.map((id) => renders.readEditorialRender(db, address, id)));
+  if (records.some((record) => record === null)) throw new Error("editorial render index names a missing record");
+  const staleEditorial = records.filter((record) => record !== null && record.state === "queued" && now - Date.parse(record.updatedAt) > renders.RESTART_AFTER_MS).map((record) => record!.renderId);
+  const refusedDelivery = [masters, handoff].filter((work) => work !== null && work.state === "queued" && work.launchAccepted === false).map((work) => work!.workId);
+  return { budget, fence, staleEditorial, refusedDelivery, failedAgentLaunch: agent.launch?.state === "failed" };
 }
 
 /** The release key the live sweep records its refresh cursor under: the digest of the release this checkout generates. */
