@@ -4,7 +4,7 @@ import type { StateDatabase } from "../../src/hosted/production-state.ts";
 import { assertStudioAccessCurrent, studioAccessOf, studioInvitationPath, studioMemberIndexPath, type StudioAccess } from "../../src/hosted/studio/access.ts";
 import { assertStudioConsentFence, prepareStudioDecisionConsent, StudioConsentHeld } from "../../src/hosted/studio/audio/consent-fence.ts";
 import { addStudioRecording } from "../../src/hosted/studio/audio/recordings.ts";
-import { closeStudioRecordingsForTest, openStudioRecordingsForTest, studioRecordingsOpen } from "../../src/hosted/studio/audio/recording-gate.ts";
+import { closeStudioRecordingsForTest, openStudioRecordingsForTest, studioRecordingsOpen, studioRecordingsThrough } from "../../src/hosted/studio/audio/recording-gate.ts";
 import { studioPolicyPath } from "../../src/hosted/studio/contract.ts";
 import { planStudioInvitation, studioInvitationIndexPath, studioInviteeIndexPath } from "../../src/hosted/studio/invitations.ts";
 import { memberFencedDatabase, memberRequestDatabase } from "../../src/hosted/studio/member-fence.ts";
@@ -65,7 +65,9 @@ for (const [name, wrap] of [
       const added = await addStudioRecording(w.rt, w.address, w.input);
       const refs = [{ artifactId: added.artifactId, revision: added.revision, digest: `sha256:${AUDIO_HEX}` }];
       const access = await invitedApprover(w);
-      const member = wrap(w.db, access);
+      // The work-fenced database the front door hands them is a plain object over the store, registered as a pass-through.
+      const fenced = studioRecordingsThrough({ get: w.db.get.bind(w.db), listActions: w.db.listActions.bind(w.db), transaction: w.db.transaction.bind(w.db) }, w.db);
+      const member = wrap(fenced, access);
       // The root is open: the member's decision reads the consented take as covered, as the owner's does.
       expect(studioRecordingsOpen(member)).toBe(true);
       expect(await consentThrough(w.db, w, refs)).toBe("covered");
