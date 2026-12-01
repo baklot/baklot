@@ -558,8 +558,13 @@ async function claimAndRun(loop: Loop, action: Action, gate: string, authority: 
  const unit = payload === null ? null : studioUnitOf(payload.unitId);
  const confirmed = freeOnly ? await loadStudioCheckCalls(loop.db, loop.rt.release, loop.rt.deps.catalog ?? []) : undefined;
  if (freeOnly && (unit === null || payload?.cost !== "free")) return false;
- if (freeOnly && (await studioSerializingActions(loop.db, loop.address)).some((other) => other.id !== action.id
-  && (other.status !== "pending" || payloadOf(other, loop.address.productionId)?.authority !== "agent"))) return false;
+ const blockers = freeOnly ? (await studioSerializingActions(loop.db, loop.address)).filter((other) => other.id !== action.id
+  && (other.status !== "pending" || payloadOf(other, loop.address.productionId)?.authority !== "agent")) : [];
+ if (blockers.length > 0) {
+  // Another worker's live lease holds the production: a refresh defers this visit and records nothing (Busy is for a blocker that will not clear by itself).
+  if (loop.refresh === true && blockers.some((other) => other.status === "running" && other.expiresAtMs !== null && other.expiresAtMs > loop.rt.clock() - loop.rt.maxClockSkewMs)) loop.deferred = true;
+  return false;
+ }
  if (!await gateAuthorized(loop.db, loop.address, action, loop.epoch, loop.scope, wake?.reviewed)) return false;
  const claimDb: StateDatabase = {
   get: loop.db.get.bind(loop.db),
@@ -588,13 +593,14 @@ async function claimAndRun(loop: Loop, action: Action, gate: string, authority: 
  const claimId = `${STUDIO_LOOP_OWNER}:${action.id}:${action.epoch + 1}:${production.revision}${loop.refresh === true ? `:${globalThis.crypto.randomUUID()}` : ""}`;
  let lease: Lease | null;
  try { lease = await repository.claim(loop.address.productionId, action.id, production.revision, STUDIO_LOOP_OWNER, claimId, gateLeaseMs(loop.rt, unit, payload), loop.epoch); }
-catch (error) {
- if (error instanceof StudioWakeDeferred) { if (pastDeadline()) loop.deferred = true; return false; }
- // Another sweep withdrew the action between this sweep's read and its claim: nothing is claimed, and the check is the other sweep's to enqueue.
- if (loop.refresh === true && error instanceof StateConflict && error.message === "action not found") return false;
- throw error;
-}
- if (lease === null) return false;
+ catch (error) {
+  if (error instanceof StudioWakeDeferred) { if (pastDeadline()) loop.deferred = true; return false; }
+  // Another sweep withdrew the action between this sweep's read and its claim: nothing is claimed, and the check is the other sweep's to enqueue.
+  if (loop.refresh === true && error instanceof StateConflict && error.message === "action not found") return false;
+  throw error;
+ }
+ // The refresh's claim was refused because another worker holds a live lease: this visit is deferred (pending, no marker), whatever a later read of that lease says. The next sweep takes the action over once it lapses.
+ if (lease === null) { if (loop.refresh === true) loop.deferred = true; return false; }
  try {
   const finished = await runGate(loop.db, loop.address, lease, production.revision, loop.rt, confirmed, loop.epoch, wake, loop.scope, loop.refresh === true ? { untilMs: loop.untilMs } : undefined);
   loop.actions.push({ actionId: action.id, gate, authority, step: "finished", result: finished.evidence.result });
@@ -609,11 +615,11 @@ catch (error) {
     await release.release(loop.address.productionId, current.revision, lease).catch(() => undefined);
    }
   }
- if (error instanceof StudioWakeDeferred) {
-  if (error instanceof StudioRefreshMoved) loop.moved = (loop.moved ?? 0) + 1;
-  if (pastDeadline()) loop.deferred = true;
-  return false;
- }
+  if (error instanceof StudioWakeDeferred) {
+   if (error instanceof StudioRefreshMoved) loop.moved = (loop.moved ?? 0) + 1;
+   if (pastDeadline()) loop.deferred = true;
+   return false;
+  }
   throw error;
  }
 }
@@ -1182,7 +1188,7 @@ export interface StudioInstrumentOutcomeOptions {
  readonly nodes?: readonly StudioEvidenceNode[];
  /** Where the measurement runs: the production whose grants the files are read through, the gate action's claim a paid read is metered under, and the state fence the gate's binding was read from (#279). */
  readonly scope?: { readonly address: StudioAddress; readonly claim?: StudioGenerationClaim | undefined; readonly fence?: StudioCommitFence | undefined };
- }
+}
 
 /** A unit-kind-only call is synchronous for the document-only legacy callers. */
 export function instrumentOutcome(state: StudioBindingState, unit: UnitKind, gate: string, actionId: string, release: StudioGateRelease, deps: StudioInstrumentDeps, options?: StudioInstrumentOutcomeOptions): StudioGateOutcome;
@@ -1368,25 +1374,25 @@ async function runGate(db: StateDatabase, address: StudioAddress, lease: Lease, 
  if (unit === null) throw new StudioControllerRefused("unknown unit", [`action ${lease.actionId} names no studio unit`]);
  const fence = await studioCommitFence(db, address);
  // The state the gate was enqueued on: the evaluated one. A take gate's `@approved` still and a cut gate's accepted takes exist only in the evaluation's qualified table, so a plain binding state could neither rebuild their binding nor give an instrument its subject.
-const state = (await readStudioProductionView(db, address, rt.release)).state;
-const selected = payload.authority === "instrument" && payload.cost !== undefined ? nodesOfCost(state, unit, payload.gate, payload.cost) : undefined;
-const group = selected === undefined ? undefined : { cost: payload.cost!, instruments: selected.map((node) => node.instrument) };
-const aggregate = payload.authority === "instrument" && payload.cost === undefined && nodesOfCost(state, unit, payload.gate, "judged").length === 0
- ? studioGateBinding(state, unit, payload.gate) : null;
-const live = payload.authority === "instrument" && payload.cost === "free" ? freeGateBindingOf(state, unit, payload.gate)
- : aggregate !== null && aggregate.ok && digestOf(aggregate.binding) === digestOf(payload.binding)
-  ? aggregate : studioGateBinding(state, unit, payload.gate, payload.authority, group);
-const moved = !live.ok || digestOf(live.binding) !== digestOf(payload.binding);
-// A refresh never settles an action whose binding moved: it releases the claim, and the next pass withdraws the action. Nothing is recorded on a binding nobody reads.
-if (moved && refresh !== undefined) throw new StudioRefreshMoved();
-const stopAt = wake?.untilMs ?? refresh?.untilMs;
-if (stopAt !== undefined) {
- await assertStudioWorkActive(db, address, expectedEpoch);
- if (rt.clock() >= stopAt) throw new StudioWakeDeferred();
-}
-let outcome: StudioGateOutcome;
-if (moved) {
- outcome = bindingMoved(lease.actionId, live);
+ const state = (await readStudioProductionView(db, address, rt.release)).state;
+ const selected = payload.authority === "instrument" && payload.cost !== undefined ? nodesOfCost(state, unit, payload.gate, payload.cost) : undefined;
+ const group = selected === undefined ? undefined : { cost: payload.cost!, instruments: selected.map((node) => node.instrument) };
+ const aggregate = payload.authority === "instrument" && payload.cost === undefined && nodesOfCost(state, unit, payload.gate, "judged").length === 0
+  ? studioGateBinding(state, unit, payload.gate) : null;
+ const live = payload.authority === "instrument" && payload.cost === "free" ? freeGateBindingOf(state, unit, payload.gate)
+  : aggregate !== null && aggregate.ok && digestOf(aggregate.binding) === digestOf(payload.binding)
+   ? aggregate : studioGateBinding(state, unit, payload.gate, payload.authority, group);
+ const moved = !live.ok || digestOf(live.binding) !== digestOf(payload.binding);
+ // A refresh never settles an action whose binding moved: it releases the claim, and the next pass withdraws the action. Nothing is recorded on a binding nobody reads.
+ if (moved && refresh !== undefined) throw new StudioRefreshMoved();
+ const stopAt = wake?.untilMs ?? refresh?.untilMs;
+ if (stopAt !== undefined) {
+  await assertStudioWorkActive(db, address, expectedEpoch);
+  if (rt.clock() >= stopAt) throw new StudioWakeDeferred();
+ }
+ let outcome: StudioGateOutcome;
+ if (moved) {
+  outcome = bindingMoved(lease.actionId, live);
  } else if (payload.authority === "agent") {
   throw new StudioControllerRefused("the loop never runs an agent action", [`action ${lease.actionId} is a live agent action`]);
  } else {

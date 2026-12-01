@@ -50,10 +50,12 @@ function recordingMeasure(): { readonly port: StudioMeasurePort; readonly calls:
  const calls: string[] = [];
  return {
   calls,
-  port: { async measure(request: StudioMeasureRequest) {
-   calls.push(`${request.subject.files.map((file) => file.digest).join("+")}|${request.checks.join(",")}`);
-   return measure.measure(request);
-  } },
+  port: {
+   async measure(request: StudioMeasureRequest) {
+    calls.push(`${request.subject.files.map((file) => file.digest).join("+")}|${request.checks.join(",")}`);
+    return measure.measure(request);
+   }
+  },
  };
 }
 
@@ -70,8 +72,10 @@ async function stale(port: StudioMeasurePort = measure) {
 function movedPins(base: StudioGateRelease, unitKind: string, gates: readonly string[], tag: string): StudioGateRelease {
  const names = new Set((STUDIO_DEPENDENCY_GRAPH.evidence as readonly StudioEvidenceNode[])
   .filter((node) => node.unitKind === unitKind && gates.includes(node.gate) && node.authority === "instrument").map((node) => node.instrument));
- return { ...base, instruments: Object.fromEntries(Object.entries(base.instruments).map(([id, entry]) =>
-  names.has(id) && entry.implementationDigest !== null ? [id, { ...entry, implementationDigest: studioDigest({ tag, id }) }] : [id, entry])) };
+ return {
+  ...base, instruments: Object.fromEntries(Object.entries(base.instruments).map(([id, entry]) =>
+   names.has(id) && entry.implementationDigest !== null ? [id, { ...entry, implementationDigest: studioDigest({ tag, id }) }] : [id, entry]))
+ };
 }
 
 const idOf = (item: { readonly unitId: string; readonly gate: string }): string => `${item.unitId}/${item.gate}`;
@@ -115,6 +119,8 @@ test("a check whose action another worker holds under a live lease is owed but h
  expect(owed.find((item) => idOf(item) === "shot/SH02/still")?.heldByLiveClaim).toBe(true);
  const advance = await refreshStudioChecks(db, ADDRESS, runtime);
  expect(advance.actions.filter((item) => item.actionId === enqueued.action.id)).toEqual([]);
+ // The refused claim is itself the deferral (final review finding 2): the visit is pending whatever a later read of that lease says.
+ expect(advance.deferred).toBe(true);
  expect((await owedStudioFreeChecks(db, ADDRESS, runtime)).find((item) => idOf(item) === "shot/SH02/still")?.heldByLiveClaim).toBe(true);
 }, 120_000);
 

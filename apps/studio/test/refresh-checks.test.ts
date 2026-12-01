@@ -116,8 +116,10 @@ const queuedBinding = (action: Action): unknown => (action.payload as { binding?
 function movedPins(base: StudioGateRelease, unitKind: string, gates: readonly string[], tag: string): StudioGateRelease {
   const names = new Set((STUDIO_DEPENDENCY_GRAPH.evidence as readonly StudioEvidenceNode[])
     .filter((node) => node.unitKind === unitKind && gates.includes(node.gate) && node.authority === "instrument").map((node) => node.instrument));
-  return { ...base, instruments: Object.fromEntries(Object.entries(base.instruments).map(([id, entry]) =>
-    names.has(id) && entry.implementationDigest !== null ? [id, { ...entry, implementationDigest: studioDigest({ tag, id }) }] : [id, entry])) };
+  return {
+    ...base, instruments: Object.fromEntries(Object.entries(base.instruments).map(([id, entry]) =>
+      names.has(id) && entry.implementationDigest !== null ? [id, { ...entry, implementationDigest: studioDigest({ tag, id }) }] : [id, entry]))
+  };
 }
 
 describe("the finished render's evidence reaches the assembly check when the refresh runs it", () => {
@@ -529,6 +531,40 @@ describe("the refresh records passes and runs each check once", () => {
     const after = await w.db.get<Action>(hostedActionPath(ADDRESS.accountId, actionId));
     expect(after).toMatchObject({ status: "running", epoch: takeover!.epoch, claimId: running!.claimId });
     expect(await w.attempts()).toBeNull();
+  }, 300_000);
+
+  // Final review finding 2: a claim another worker's live lease refuses defers the visit, whatever a later read of that lease says.
+  test("[R4-57b] a claim refused by another worker's live lease, whose lease then lapses before the final owed read, is deferred, not marked waiting: the lapsed action is taken over and decided once", async () => {
+    const w = await mountedWorld();
+    const queued = await enqueueStudioGateAction(w.db, ADDRESS, { unit: shotUnit("SH02"), gate: "still", authority: "instrument", cost: "free" }, { ...OPTIONS, release: w.release });
+    // Another worker's claim, under a short lease: live when the sweep tries it, lapsed ten seconds later, inside the sweep's own window.
+    await new ProductionRepository(w.db, ADDRESS.accountId, { maxClockSkewMs: 1_000, clock: () => w.state.now }).claim(ADDRESS.productionId, queued.action.id, queued.production.revision, "runner", `claim-${queued.action.id}`, 5_000);
+    const actionPath = hostedActionPath(ADDRESS.accountId, queued.action.id);
+    // The clock barrier: a transaction that reads the held action and returns nothing is the sweep's refused claim; the lease then lapses before the next listing. When it has been refused, the lease lapses.
+    let refused = false, barrier = false;
+    const lapsing = (inner: StateDatabase): StateDatabase => ({
+      get: (path) => inner.get(path),
+      // The first listing after the refused claim is the executor's final owed read: the lease lapses just before it.
+      listActions: (key, id) => { if (refused && !barrier) { barrier = true; w.state.now += 10_000; } return inner.listActions(key, id); },
+      transaction: async (body) => {
+        let touched = false;
+        const result = await inner.transaction((tx) => body(new Proxy(tx, {
+          get: (target, property) => {
+            if (property === "get") return (path: string) => { if (path === actionPath) touched = true; return target.get(path); };
+            const member: unknown = Reflect.get(target, property);
+            return typeof member === "function" ? member.bind(target) : member;
+          },
+        })));
+        if (touched && result === null) refused = true;
+        return result;
+      },
+    });
+    const result = await w.sweep(lapsing);
+    expect(barrier).toBe(true);
+    // The refused claim deferred the visit: no waiting marker was written for a blocker that cleared by itself, the same sweep's next visit took the lapsed action over, and the check was decided once.
+    expect(result.refresh).toMatchObject({ failed: 0 });
+    expect(await w.marker()).toMatchObject({ state: "done" });
+    expect(w.imageCalls()).toBe(1);
   }, 300_000);
 
   test("[R4-57] a production whose only blocker is a suspended paid dispatch is marked waiting: no measurement request, the scan completes", async () => {
