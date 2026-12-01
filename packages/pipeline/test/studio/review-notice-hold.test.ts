@@ -5,10 +5,11 @@ import { TEST_READINESS } from "../../../../apps/studio/proof/archive-readiness-
 import { MemoryStateDatabase } from "../../src/hosted/memory-state.ts";
 import type { StateDatabase } from "../../src/hosted/production-state.ts";
 import { prepareStudioActJournal } from "../../src/hosted/studio/act-journal-store.ts";
-import { studioChangeSendReadinessPath } from "../../src/hosted/studio/change-send-index.ts";
+import { readStudioChangeSendIndex, studioChangeSendReadinessPath, writeStudioChangeSendIndex } from "../../src/hosted/studio/change-send-index.ts";
 import { ensureStudioIndexEntry, ensureStudioTitle } from "../../src/hosted/studio/commission.ts";
-import { INTENT_UNIT, studioDigest, type StudioPerson, type StudioRuntime } from "../../src/hosted/studio/contract.ts";
+import { INTENT_UNIT, studioChangeSendPath, studioDigest, type StudioPerson, type StudioRuntime } from "../../src/hosted/studio/contract.ts";
 import { enqueueStudioGateAction, recompileStudioPlan, startStudioIntent } from "../../src/hosted/studio/controller.ts";
+import { STUDIO_CHANGE_REQUEST_SENT_FORMAT } from "../../src/hosted/studio/kind.ts";
 import { archiveStudioProduction, pauseStudioProduction } from "../../src/hosted/studio/production-archive.ts";
 import { readStudioResumeView, resumeStudioProduction } from "../../src/hosted/studio/production-resume.ts";
 import { STUDIO_GATE_RELEASE } from "../../src/hosted/studio/release-data.ts";
@@ -17,7 +18,7 @@ import { armStudioSendPermit, studioMailPermitsPath, studioSendPermitsPath } fro
 import { seedStudioStarter } from "../../src/hosted/studio/starter.ts";
 import { nudgeStudioWork, readStudioOpenWork, sweepStudioWork, type StudioWorkRuntime } from "../../src/hosted/studio/work-index.ts";
 import { armStudioSendPermit as armPreviousSendPermit, studioSendPermitsBlockArchive as previousBlocksArchive } from "./fixtures/send-permit-previous.ts";
-import { withSimulatedHoldWriterCutover } from "./fixtures/hold-cutover-simulation.ts";
+import { withSimulatedHoldWriterCutover, wrapSimulatedMemoryDatabase } from "./fixtures/hold-cutover-simulation.ts";
 import { runtimeWithFixedReadiness } from "./fixtures/readiness-port.ts";
 
 const NOW = Date.UTC(2026, 10, 20, 12);
@@ -121,6 +122,38 @@ describe("the review-open mail across Pause, Resume and Archive", () => {
     for (const version of [1, 35, 70]) expect((await entryOf(db, version)).obsoleteAtMs).toBeUndefined();
     expect(await hasPendingReviewNotices(db, ADDRESS)).toBe(false);
     expect(await discovered(db)).toBe(false);
+  });
+
+  test("Archive with owed notices and stale change-send claims at the old limit still fits its write budget", async () => {
+    // 57 is the most that fit beside the cutoff and the discovery writes; 60 was the most that fit before them; 61 starts a cleanup batch.
+    for (const size of [57, 58, 60, 61]) {
+      const db = await compiledStarter();
+      await oweNotice(db);
+      const requests = Array.from({ length: size }, (_, index) => `request-${index}`);
+      await db.transaction(async (tx) => {
+        for (const requestId of requests) tx.set(studioChangeSendPath(ADDRESS.accountId, ADDRESS.productionId, requestId), { format: STUDIO_CHANGE_REQUEST_SENT_FORMAT, state: "sending", claimId: `ended-${requestId}`, expiresAtMs: 0 });
+        writeStudioChangeSendIndex(tx, ADDRESS, requests);
+      });
+      const writes: number[] = [];
+      const counted: StateDatabase = wrapSimulatedMemoryDatabase(db, {
+        get: (path) => db.get(path), listActions: (...args) => db.listActions(...args),
+        transaction: (body) => db.transaction(async (tx) => {
+          let count = 0;
+          const value = await body({
+            get: (path) => tx.get(path),
+            create: (path, document) => { count++; tx.create(path, document); },
+            set: (path, document) => { count++; tx.set(path, document); },
+            delete: (path) => { count++; tx.delete(path); },
+          });
+          writes.push(count);
+          return value;
+        }),
+      });
+      expect(await archiveStudioProduction(studioRuntime(counted), ADDRESS, OWNER)).toEqual({ changed: true });
+      expect(Math.max(...writes)).toBeLessThanOrEqual(64);
+      expect(await db.get(studioReviewNoticePendingPath(ADDRESS))).toMatchObject({ cancelled: { throughVersion: 1 } });
+      expect(await readStudioChangeSendIndex(db, ADDRESS)).toEqual([]);
+    }
   });
 
   test("a deliverer that reaches cancelled versions closes each without a request, and drops the index with the last", async () => {
@@ -289,7 +322,10 @@ describe("the sweep's step for owed review mail", () => {
   });
 });
 
-describe("every opening of a production's review carries its notice", () => {
+// A naming convention check, not a call-path or type proof: it fails when a new source names the raw opener or a delegate, or when an
+// adapter's source loses its wrapper text. It does not stop a route that imports an exported round descriptor and calls its `.open`
+// with a plain database; the adapters' behaviour is pinned by the tests in rounds.test.ts (a record per opening, none for the raw delegate).
+describe("every opening of a production's review carries its notice (naming convention)", () => {
   const ROOT = new URL("../../../../", import.meta.url).pathname;
   const read = (relative: string) => readFileSync(new URL(`../../src/hosted/studio/${relative}`, import.meta.url), "utf8");
   /** Every non-test TypeScript source of the production code: the pipeline's, the studio app's and the studio scripts. */
@@ -310,7 +346,7 @@ describe("every opening of a production's review carries its notice", () => {
   const DELEGATES = /\bopenStudio(StillRound|TakeRound|CutReview|IntentReview|Escalation)\b/;
   const STUDIO = "packages/pipeline/src/hosted/studio/";
 
-  test("the raw version opener is named only by the review module that defines it, the five controller delegates, and the lane that drives review records directly", () => {
+  test("the raw version opener is named only by the review module that defines it, the five controller delegates, and the lane that drives review records directly (by name)", () => {
     expect(users(RAW)).toEqual([
       "apps/studio/proof/lanes/l-f.ts", // lane exception: it writes review records with no mail to send
       `${STUDIO}controller.ts`, // the five delegates
@@ -323,7 +359,7 @@ describe("every opening of a production's review carries its notice", () => {
     }
   });
 
-  test("the delegates are named only by the adapters that run them under the notice record, the controller itself, and the lanes and the proof's shots that drive them directly", () => {
+  test("the delegates are named only by the adapters, the controller itself, and the lanes and proof shots that drive them directly (by name)", () => {
     expect(users(DELEGATES)).toEqual([
       "apps/studio/proof/lanes/l-prod.ts", // lane exception
       "apps/studio/proof/paid-shots.ts", // fixture exception
@@ -335,7 +371,7 @@ describe("every opening of a production's review carries its notice", () => {
     ]);
   });
 
-  test("both adapters hand their opener a database that carries the notice record", () => {
+  test("both adapters' sources keep their notice-record wrapper text", () => {
     // A round runs its opener under `withReviewNoticeRecord`; the greenlight runs its own opener under it too.
     expect(read("rounds.ts")).toContain("withReviewNoticeRecord(rt.db, address,");
     expect(read("rounds.ts")).toContain("round.open(guarded, address,");

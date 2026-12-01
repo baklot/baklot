@@ -362,8 +362,9 @@ async function holdStudioProduction(rt: StudioRuntime, address: StudioAddress, p
       }
       if (changeSends.recover.length > 0) return { recover: changeSends.recover.slice(0, 16), epoch: fence.epoch };
       const idle = { format: STUDIO_CHANGE_REQUEST_SENT_FORMAT, state: "idle" } as const;
-      // Leave room for the index, archived entry, hold, and act.
-      if (changeSends.clear.length > STATE_MUTATION_MAX_DOCUMENTS - 4) {
+      // Leave room for the index, archived entry, hold and act, and for the notice cutoff and the two discovery writes (the index and
+      // the member entry) that Archive adds when notices are owed: seven documents beside the change-send claims.
+      if (changeSends.clear.length > STATE_MUTATION_MAX_DOCUMENTS - 7) {
         const batch = changeSends.clear.slice(0, STATE_MUTATION_MAX_DOCUMENTS - 1);
         const remaining = changeSends.clear.slice(batch.length);
         assertStateMutationBudget([{ format: STUDIO_CHANGE_SEND_INDEX_FORMAT, requestIds: remaining }, ...batch.map(() => idle)]);
@@ -396,7 +397,7 @@ async function holdStudioProduction(rt: StudioRuntime, address: StudioAddress, p
       next.set(address.productionId, { productionId: address.productionId, archivedAt: at, archivedBy: person, holdId });
       const document = archiveDocument(next);
       const event = { format: "studio-archive-act-v1", act: "archive", at, by: person, holdId, ...(followOn === undefined ? {} : { followOn }) } as const;
-      assertStateMutationBudget([document, event, hold, ...noticesCancelled.documents, ...(changeSends.clear.length === 0 ? [] : [
+      assertStateMutationBudget([document, event, hold, ...noticesCancelled.documents, ...(discoveryRelease === null ? [] : [{ format: "studio-open-work-v1", entries: {} }, { format: "studio-open-work-member-v1" }]), ...(changeSends.clear.length === 0 ? [] : [
         { format: STUDIO_CHANGE_SEND_INDEX_FORMAT, requestIds: [] }, ...changeSends.clear.map(() => idle),
       ])]);
       for (const requestId of changeSends.clear) tx.set(studioChangeSendPath(address.accountId, address.productionId, requestId), idle);

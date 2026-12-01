@@ -457,6 +457,32 @@ test("a request Resend accepted whose answer was lost is retried under the same 
   } finally { await stack.close(); }
 });
 
+test("a clock that crosses the start cutoff while the sender prepares its envelope sends no request", async () => {
+  const stack = await startChangeStack({ accounts: [LISTED], inspectionSpawn: speech.spawn });
+  try {
+    const session = await signIn(stack, LISTED);
+    const productionId = await inviteApprover(stack, session, "review-mail-late-envelope");
+    const requestsBefore = stack.resend.requests().length;
+    const target = { accountId: session.accountId, productionId };
+    const { rt } = deliveryOf(stack);
+    await openStudioRound(diedAfterCommit(rt), target, boardRound);
+    const time = { ms: stack.deps.clock.now() };
+    // The sender's reads of the accounts take five seconds of the clock: the cutoff (three seconds ahead) passes while it prepares.
+    const slow: StudioServerDeps = { ...stack.deps, db: {
+      get: async (path) => { if (path.startsWith("studioAccounts/")) time.ms += 5_000; return stack.deps.db.get(path); },
+      transaction: (body) => stack.deps.db.transaction(body),
+      listActions: (...args) => stack.deps.db.listActions(...args),
+    } };
+    await deliverReviewNotices({ ...rt, clock: () => time.ms, log: () => undefined }, target, studioReviewNoticeSender(slow)!, { only: 1, startBy: time.ms + 3_000 });
+    expect(stack.resend.requests().slice(requestsBefore)).toEqual([]);
+    // Nothing went on the wire: the count is given back, and the notice is still owed.
+    const entry = (await stack.deps.db.get<ReviewNoticeRecord>(studioReviewNoticePath(target, 1)))!.recipients[0]!;
+    expect(entry).toMatchObject({ sentAtMs: null });
+    expect(entry.attempts).toBeUndefined();
+    expect(entry.uncertain).toBeUndefined();
+  } finally { await stack.close(); }
+});
+
 test("a process with no mail credentials installs no sender, and the notices it leaves are sent by a process that has them", async () => {
   const stack = await startChangeStack({ accounts: [LISTED], inspectionSpawn: speech.spawn });
   try {
@@ -499,7 +525,7 @@ test("the review mail sender reads Resend's answers: a replay is sent, and each 
     const answering = (status: number, name: string): StudioServerDeps => ({
       ...stack.deps, vendorFetch: async () => Response.json({ name, message: name }, { status }),
     });
-    const ask = (deps: StudioServerDeps) => studioReviewNoticeSender(deps)!({ address: target, stageId: "storyboard", version, accountId: accountId!, key, signal: AbortSignal.timeout(5_000) });
+    const ask = (deps: StudioServerDeps) => studioReviewNoticeSender(deps)!({ address: target, stageId: "storyboard", version, accountId: accountId!, key, signal: AbortSignal.timeout(5_000), canStart: () => true });
     // Resend already accepted this key on a request with other content: the mail went, so nothing is owed.
     expect(await ask(answering(409, "invalid_idempotent_request"))).toBe("sent");
     const cases: readonly (readonly [number, string, "refused" | "retry" | "unknown"])[] = [

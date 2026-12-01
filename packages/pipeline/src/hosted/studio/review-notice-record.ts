@@ -20,7 +20,10 @@ export const REVIEW_NOTICE_KEY_LIFE_MS = 24 * 3_600_000;
 /**
  * How long after its first request goes on the wire a notice may be retried: an hour inside the key's life. A request the
  * provider accepted was accepted at or after that first request, so every retry that starts inside this limit reuses a key the
- * provider still holds, and a reviewer cannot get two mails for one notice.
+ * provider still holds, and a reviewer cannot get two mails for one notice. The hour is the margin: the permit's end is relative
+ * (the clock is read once to compute it and once to arm it), so a request can run a few seconds past a cutoff, and a few
+ * seconds of drift cannot reach the provider's 24 hours or produce a second mail. A request must still not START after the
+ * limit, and the sender asks that as the last thing before it calls the provider.
  */
 export const REVIEW_NOTICE_RETRY_LIMIT_MS = 23 * 3_600_000;
 const RESEND_KEY_LIMIT = 256;
@@ -134,6 +137,11 @@ export function reviewNoticeKey(address: StudioAddress, version: number, account
 /**
  * Reads what the commit needs, before the version is written (a transaction reads before it writes). `create` then stages the
  * record, the pending index and the production's discovery entry beside the version. A version that names nobody writes nothing.
+ *
+ * Known limit: the discovery entry is the only production-wide pointer to an owed notice, and a revision that does not know
+ * notices (47227e58e) prunes an entry that holds nothing else. During a deploy the new `studio-work` job runs before the new web
+ * revision serves, so a notice committed in that window by the job, with the old sweep still running, can lose its pointer and end
+ * with no mail and no event. The round is still open on the stage page. No staged pruner and no second index in this change.
  */
 export async function prepareReviewNotices(tx: StateTransaction, address: StudioAddress, nowMs: number, recipients: readonly string[]): Promise<{ create(version: number, stageId: CreativeStation): void }> {
   if (recipients.length === 0) return { create() { } };

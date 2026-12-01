@@ -8,7 +8,7 @@ import { CloudGcsStorageDriver, MemoryGcsStorageDriver, type GcsStorageDriver } 
 import { destroyPrivateArtifactCacheRoot, GcsArtifactStore } from "../../../packages/core/src/gcs-store.ts";
 import { createStudioMediaStore, STUDIO_MEDIA_PREFIX } from "../../../packages/pipeline/src/hosted/studio/media-store.ts";
 import type { StudioMediaRuntime, StudioMediaStore } from "../../../packages/pipeline/src/hosted/studio/media-ports.ts";
-import { deliverReviewNotices, ReviewNoticeRefused, withReviewNoticeSender, type ReviewNoticeSender } from "../../../packages/pipeline/src/hosted/studio/review-notices.ts";
+import { deliverReviewNotices, ReviewNoticeNotSent, ReviewNoticeRefused, withReviewNoticeSender, type ReviewNoticeSender } from "../../../packages/pipeline/src/hosted/studio/review-notices.ts";
 import { loadStudioStageRegistry } from "../../../packages/pipeline/src/hosted/studio/stage-registry.ts";
 import { readStudioTitle } from "../../../packages/pipeline/src/hosted/studio/views.ts";
 import { STUDIO_MAX_CLOCK_SKEW_MS } from "./clock.ts";
@@ -57,7 +57,7 @@ function resendAnswer(refusal: ResendRefusal): "refused" | "retry" | "unknown" {
 export function studioReviewNoticeSender(deps: StudioServerDeps): ReviewNoticeSender | null {
   const mail = deps.mail;
   if (mail === undefined) return null;
-  return async ({ address, stageId, accountId, key, signal }) => {
+  return async ({ address, stageId, accountId, key, signal, canStart }) => {
     const [owner, title, account] = await Promise.all([
       deps.db.get<StudioAccountRecord>(accountPath(address.accountId)),
       readStudioTitle(deps.db, address),
@@ -67,9 +67,13 @@ export function studioReviewNoticeSender(deps: StudioServerDeps): ReviewNoticeSe
     if (!account || account.email === owner.email) return "skipped";
     const stageLabel = loadStudioStageRegistry().byId[stageId].label;
     const stageUrl = `${deps.config.publicOrigin}/studio/${encodeURIComponent(address.productionId)}/${encodeURIComponent(stageId)}`;
+    // Everything the request needs is prepared before the limits are asked: the asynchronous reads above can take time, and the
+    // answer to `canStart` must be the last thing before the provider is called.
+    const message = { from: mail.from, to: account.email, idempotencyKey: key, signal, ...reviewReadyMail({ ownerEmail: owner.email, title, stageLabel, stageUrl }) };
+    const resend = createResendSender({ apiKey: mail.apiKey, fetch: deps.vendorFetch });
+    if (!canStart()) throw new ReviewNoticeNotSent();
     try {
-      await createResendSender({ apiKey: mail.apiKey, fetch: deps.vendorFetch })
-        .send({ from: mail.from, to: account.email, idempotencyKey: key, signal, ...reviewReadyMail({ ownerEmail: owner.email, title, stageLabel, stageUrl }) });
+      await resend.send(message);
     } catch (error) {
       // No answer was had (a network failure, or the request ran past its permit): the mail may have been accepted.
       if (!(error instanceof ResendRefusal)) throw new ReviewNoticeRefused(error instanceof Error ? error.name : "unknown", "unknown");

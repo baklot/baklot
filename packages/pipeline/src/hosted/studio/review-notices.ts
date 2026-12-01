@@ -43,7 +43,11 @@ export const REVIEW_NOTICE_MIN_REQUEST_MS = 1_000;
 const ADMISSION_ATTEMPTS = 3;
 const CLAIM_ATTEMPTS = 4;
 
-/** What a sender is asked to deliver: one version's mail to one person. `key` is the idempotency key; `signal` ends the request. */
+/**
+ * What a sender is asked to deliver: one version's mail to one person. `key` is the idempotency key; `signal` ends the request.
+ * `canStart` is the last word on whether the request may open: the sender prepares everything it needs first, asks this as the
+ * last thing before it calls the provider, and throws `ReviewNoticeNotSent` when it says no.
+ */
 export interface ReviewNoticeToSend {
   readonly address: StudioAddress;
   readonly stageId: CreativeStation;
@@ -51,6 +55,7 @@ export interface ReviewNoticeToSend {
   readonly accountId: string;
   readonly key: string;
   readonly signal: AbortSignal;
+  readonly canStart: () => boolean;
 }
 
 /** "sent": the mail was accepted. "skipped": this person is owed no message. A refusal throws. */
@@ -67,6 +72,14 @@ export class ReviewNoticeRefused extends Error {
   constructor(readonly reason: string, readonly answer: "refused" | "retry" | "unknown" = "refused") {
     super(`review mail ${answer === "unknown" ? "outcome unknown" : "refused"}: ${reason}`);
     this.name = "ReviewNoticeRefused";
+  }
+}
+
+/** The sender did not open its request: `canStart` said a limit had passed while it was preparing. Nothing went on the wire. */
+export class ReviewNoticeNotSent extends Error {
+  constructor() {
+    super("review mail not sent: a limit passed before the request opened");
+    this.name = "ReviewNoticeNotSent";
   }
 }
 
@@ -306,7 +319,11 @@ export async function deliverReviewNotices(rt: ReviewNoticeRuntime, address: Stu
   const epoch = options.epoch !== undefined ? options.epoch : (await readStudioWorkFence(rt.db, address)).epoch;
   const versions = options.only !== undefined ? [options.only] : checkedReviewNoticePending(await rt.db.get<ReviewNoticePending>(studioReviewNoticePendingPath(address))).versions;
 
-  /** Counts and logs a notice that ended without a message the person got, so an operator reads it without reading raw logs. */
+  /**
+   * Counts and logs a notice that ended without a message the person got, so an operator reads it without reading raw logs. The
+   * ending itself is durable on the notice record, committed before this runs; the log line and the count are best effort: they are
+   * lost if the process dies in between, and a later error in the same call can drop the count.
+   */
   const ended = (kind: "unresolved" | "refused" | "obsolete", number: number, accountId: string, entry: ReviewNoticeEntry, extra: Readonly<Record<string, unknown>> = {}) => {
     tally[kind]++;
     if (kind === "obsolete") log(JSON.stringify({ event: "review_notice_obsolete", productionId: address.productionId, version: number, ...extra }));
@@ -409,9 +426,15 @@ export async function deliverReviewNotices(rt: ReviewNoticeRuntime, address: Stu
           throw error;
         }
         try {
-          outcome = await send({ address, stageId: claim.stageId, version, accountId, key: reviewNoticeKey(address, number, accountId), signal });
+          const canStart = () => { const at = clock(); return at < claim.dueAtMs && (startLimit === undefined || at < startLimit) && at < firstWireAtMs + REVIEW_NOTICE_RETRY_LIMIT_MS; };
+          outcome = await send({ address, stageId: claim.stageId, version, accountId, key: reviewNoticeKey(address, number, accountId), signal, canStart });
         } catch (error) {
           failure = error ?? new Error("unknown");
+        }
+        if (failure instanceof ReviewNoticeNotSent) {
+          // The sender stopped before the request opened: nothing went out, so the count is given back like any request that never opened.
+          await giveBack();
+          return startLimit !== undefined && clock() >= startLimit ? "stop" : undefined;
         }
         // A known outcome is recorded while the permit is still live, so an Archive that finds no permit cannot find an unmarked entry.
         const markedAt = clock();
