@@ -13,6 +13,7 @@ import { studioWorkJobPorts } from "../server/work-main.ts";
 import { testDeps } from "./support.ts";
 import { localStudioMediaRuntime } from "../server/media-runtime.ts";
 import type { StudioServerDeps } from "../server/deps.ts";
+import * as editorialJob from "../server/editorial-job.ts";
 
 const ADDRESS = { accountId: "local-jobs", productionId: "production-1" };
 const HOLD = "12345678-1234-4123-8123-123456789abc";
@@ -149,28 +150,51 @@ describe("the clients the local jobs run on", () => {
     }
   });
 
+  /** A started stack, closed exactly once from `finally` whatever the test did, with the one close promise the test may also wait on. */
+  async function withStack(run: (local: Awaited<ReturnType<typeof startStudioLocalStack>>, close: () => Promise<void>) => Promise<void>): Promise<void> {
+    const local = await startStudioLocalStack({ bundleDir: await testBundleDirectory(), inProcessWork: true });
+    let closing: Promise<void> | undefined;
+    const close = () => (closing ??= local.close());
+    try {
+      await run(local, close);
+    } finally {
+      await close();
+    }
+  }
+  const turns = async () => { for (let turn = 0; turn < 20; turn++) await new Promise((resolve) => setImmediate(resolve)); };
+  const renderTarget = (letter: string) => ({ accountId: ADDRESS.accountId, productionId: ADDRESS.productionId, renderId: `render_${letter.repeat(32)}` });
+
   test("closing the stack takes no new launch, waits for a job held open, and disposes the stores only after it", async () => {
     const barrier = Promise.withResolvers<void>();
     const entered = Promise.withResolvers<void>();
     const entry = spyOn(workMain, "startDeployedWork").mockImplementation(async () => { entered.resolve(); await barrier.promise; });
-    const local = await startStudioLocalStack({ bundleDir: await testBundleDirectory(), inProcessWork: true });
     try {
-      const order: string[] = [];
-      const dispose = spyOn(local.deps.checks!.store, "dispose").mockImplementation(async () => { order.push("dispose"); });
-      await local.work!.dispatch(ADDRESS, permit(null));
-      await entered.promise;
-      const closing = local.close().then(() => { order.push("closed"); });
-      for (let turn = 0; turn < 20; turn++) await new Promise((resolve) => setImmediate(resolve));
-      // The job is held open, so close is still waiting and nothing has been disposed.
-      expect(order).toEqual([]);
-      expect(dispose).not.toHaveBeenCalled();
-      // A launch asked for while closing is refused, by the stack's dispatcher and by the editorial port.
-      await expect(local.work!.dispatch(ADDRESS, permit(null))).rejects.toThrow("closing");
-      expect(await local.deps.editorial!.jobs.start({ accountId: ADDRESS.accountId, productionId: ADDRESS.productionId, renderId: `render_${"a".repeat(32)}` })).toBe(false);
-      expect(entry).toHaveBeenCalledTimes(1);
-      barrier.resolve();
-      await closing;
-      expect(order).toEqual(["dispose", "closed"]);
+      await withStack(async (local, close) => {
+        // The checks store is really disposed: the spy records the call and goes through to it.
+        const real = local.deps.checks!.store.dispose.bind(local.deps.checks!.store);
+        const order: string[] = [];
+        const dispose = spyOn(local.deps.checks!.store, "dispose").mockImplementation(() => { order.push("dispose"); return real(); });
+        try {
+          await local.work!.dispatch(ADDRESS, permit(null));
+          await entered.promise;
+          const closing = close().then(() => { order.push("closed"); });
+          await turns();
+          // The job is held open, so close is still waiting and nothing has been disposed.
+          expect(order).toEqual([]);
+          expect(dispose).not.toHaveBeenCalled();
+          // A launch asked for while closing is refused, by the stack's dispatcher and by the editorial port.
+          await expect(local.work!.dispatch(ADDRESS, permit(null))).rejects.toThrow("closing");
+          expect(await local.deps.editorial!.jobs.start(renderTarget("a"))).toBe(false);
+          expect(entry).toHaveBeenCalledTimes(1);
+          barrier.resolve();
+          await closing;
+          expect(order).toEqual(["dispose", "closed"]);
+        } finally {
+          barrier.resolve();
+          await close();
+          dispose.mockRestore();
+        }
+      });
     } finally {
       barrier.resolve();
       entry.mockRestore();
@@ -181,27 +205,64 @@ describe("the clients the local jobs run on", () => {
     const authorize = Promise.withResolvers<void>();
     const entered = Promise.withResolvers<void>();
     const entry = spyOn(workMain, "startDeployedWork").mockImplementation(async () => { entered.resolve(); });
-    const local = await startStudioLocalStack({ bundleDir: await testBundleDirectory(), inProcessWork: true });
     try {
-      const order: string[] = [];
-      const held = local.work!.dispatch(ADDRESS, permit(null, { authorize: async () => { order.push("authorizing"); await authorize.promise; } }));
-      // Admitted before its first await: the launch is in the tracker while its permit is still being checked.
-      await new Promise((resolve) => setImmediate(resolve));
-      const closing = local.close().then(() => { order.push("closed"); });
-      for (let turn = 0; turn < 20; turn++) await new Promise((resolve) => setImmediate(resolve));
-      expect(order).toEqual(["authorizing"]);
-      // After the seal: a launch is refused, and a render's continuation (an editorial start) takes no job.
-      await expect(local.work!.dispatch(ADDRESS, permit(null))).rejects.toThrow("closing");
-      expect(await local.deps.editorial!.jobs.start({ accountId: ADDRESS.accountId, productionId: ADDRESS.productionId, renderId: `render_${"b".repeat(32)}` })).toBe(false);
-      authorize.resolve();
-      await held;
-      await closing;
-      // The admitted launch ran its entry once, before close finished; nothing started after the seal.
-      expect(entry).toHaveBeenCalledTimes(1);
-      expect(order).toEqual(["authorizing", "closed"]);
+      await withStack(async (local, close) => {
+        const order: string[] = [];
+        const held = local.work!.dispatch(ADDRESS, permit(null, { authorize: async () => { order.push("authorizing"); await authorize.promise; } }));
+        // Admitted before its first await: the launch is in the tracker while its permit is still being checked.
+        await new Promise((resolve) => setImmediate(resolve));
+        const closing = close().then(() => { order.push("closed"); });
+        try {
+          await turns();
+          expect(order).toEqual(["authorizing"]);
+          // After the seal: a launch is refused, and a render's continuation (an editorial start) takes no job.
+          await expect(local.work!.dispatch(ADDRESS, permit(null))).rejects.toThrow("closing");
+          expect(await local.deps.editorial!.jobs.start(renderTarget("b"))).toBe(false);
+          authorize.resolve();
+          await held;
+          await closing;
+          // The admitted launch ran its entry once, before close finished; nothing started after the seal.
+          expect(entry).toHaveBeenCalledTimes(1);
+          expect(order).toEqual(["authorizing", "closed"]);
+        } finally {
+          authorize.resolve();
+          await held.catch(() => undefined);
+          await close();
+        }
+      });
     } finally {
       authorize.resolve();
       entry.mockRestore();
+    }
+  }, 60_000);
+
+  test("a render admitted before the seal is waited for through its whole run, and the same stack refuses the next one", async () => {
+    const barrier = Promise.withResolvers<void>();
+    const entered = Promise.withResolvers<void>();
+    const run = spyOn(editorialJob, "runStudioEditorialJob").mockImplementation(async () => { entered.resolve(); await barrier.promise; return 0; });
+    try {
+      await withStack(async (local, close) => {
+        const order: string[] = [];
+        try {
+          expect(await local.deps.editorial!.jobs.start(renderTarget("c"))).toBe(true);
+          await entered.promise;
+          const closing = close().then(() => { order.push("closed"); });
+          await turns();
+          // The render is admitted and held open: close waits for it, and a second render is refused behind the seal.
+          expect(order).toEqual([]);
+          expect(await local.deps.editorial!.jobs.start(renderTarget("d"))).toBe(false);
+          expect(run).toHaveBeenCalledTimes(1);
+          barrier.resolve();
+          await closing;
+          expect(order).toEqual(["closed"]);
+        } finally {
+          barrier.resolve();
+          await close();
+        }
+      });
+    } finally {
+      barrier.resolve();
+      run.mockRestore();
     }
   }, 60_000);
 

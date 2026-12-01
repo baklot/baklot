@@ -7,12 +7,15 @@ function listen(server: Server): Promise<number> {
 }
 
 describe("the live stream reader", () => {
-  test("rejects a handshake that is closed before it answers", async () => {
-    const server = createServer((socket) => socket.destroy());
-    try {
-      await expect(openLiveStream(await listen(server), "/live", "")).rejects.toThrow();
-    } finally {
-      server.close();
+  test("rejects with the failure of a handshake that is cut off before it answers, not with its deadline", async () => {
+    for (const cut of [(socket: Socket) => socket.destroy(), (socket: Socket) => socket.end()]) {
+      const server = createServer((socket) => { socket.once("data", () => cut(socket)); });
+      try {
+        // A long deadline: the rejection that arrives is the cut's own.
+        await expect(openLiveStream(await listen(server), "/live", "", 30_000)).rejects.toThrow(/before it answered/);
+      } finally {
+        server.close();
+      }
     }
   });
 
@@ -27,17 +30,22 @@ describe("the live stream reader", () => {
     }
   });
 
-  test("reports what arrived when the stream ends before the frames a wait asked for", async () => {
+  test("a wait that the stream's end interrupts fails with the end and with the frames that arrived", async () => {
+    const held = Promise.withResolvers<Socket>();
     const server = createServer((socket) => {
       socket.once("data", () => {
         socket.write("HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\nconnection: close\r\n\r\nevent: ready\ndata: {}\n\n");
-        setTimeout(() => socket.end(), 50);
+        held.resolve(socket);
       });
     });
     try {
       const stream = await openLiveStream(await listen(server), "/live", "");
-      await expect(stream.waitForCount((frame) => frame.event === "change", 1)).rejects.toThrow("the server closed the stream");
-      expect(stream.dump()).toContain("ready");
+      const socket = await held.promise;
+      // The ready frame has arrived once the wait has seen it; the end comes only after that, when the test lets the server's socket go.
+      await stream.waitForCount((frame) => frame.event === "ready", 1);
+      const waiting = stream.waitForCount((frame) => frame.event === "change", 1);
+      socket.end();
+      await expect(waiting).rejects.toThrow(/the server closed the stream: 0 of 1 matching frames in \[\["ready"/);
     } finally {
       server.close();
     }

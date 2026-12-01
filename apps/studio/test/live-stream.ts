@@ -54,7 +54,7 @@ export async function openLiveStream(port: number, path: string, cookie: string,
     res.on("close", () => { ended ??= "the server closed the stream"; wakeAll(); });
   });
   // A handshake that errors, is closed before it answers, or does not answer in time is a failure of the test, not a wait.
-  req.on("error", (error) => { head.reject(error); ended ??= `request error: ${error.message}`; wakeAll(); });
+  req.on("error", (error) => { head.reject(new Error(`the stream request failed before it answered: ${error.message}`)); ended ??= `request error: ${error.message}`; wakeAll(); });
   req.on("close", () => { head.reject(new Error("the stream closed before it answered")); });
   const deadline = setTimeout(() => { head.reject(new Error(`the stream did not answer within ${handshakeMs} ms`)); req.destroy(); }, handshakeMs);
   req.end();

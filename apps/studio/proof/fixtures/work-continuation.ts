@@ -32,7 +32,7 @@ import { makeEditorialFixture } from "./editorial.ts";
 import { seedEditorialProduction, type SeededEditorialProduction } from "./editorial-seed.ts";
 import { MemoryStateDatabase } from "../../../../packages/pipeline/src/hosted/memory-state.ts";
 import type { StudioRouteModule } from "../../server/http.ts";
-import { watchOutbound, type OutboundWatch } from "../../test/outbound-guard.ts";
+import { watchOutbound } from "../../test/outbound-guard.ts";
 import { logCommittedWrites, missingLiveEntries, writesNamed } from "../../test/write-log.ts";
 
 /** What the editorial job's transactions are logged under, so its feed entries are counted apart from any other job's. */
@@ -100,6 +100,11 @@ interface Session { readonly cookie: string; readonly csrf: string; readonly acc
 
 /** Every request this run's loopback client sent, as `METHOD path`: what the server was asked. */
 let served: string[] = [];
+
+/** What the running run's loopback client has sent so far, in order. */
+export function workContinuationRequests(): readonly string[] {
+  return [...served];
+}
 
 function send(stack: StudioLocalStack, method: string, path: string, input: { readonly session?: Session; readonly json?: unknown } = {}): Promise<LoopbackResponse> {
   served.push(`${method} ${path}`);
@@ -189,10 +194,12 @@ function firstCut(seed: SeededEditorialProduction): { timeline: Timeline; sound:
  * happened; callers assert on it, or print it as lane lines.
  */
 export async function runWorkContinuation(options: WorkContinuationOptions = {}): Promise<WorkContinuationFacts> {
+  // The traps are claimed before anything of this run exists: a run refused them (another run owns them) touches nothing, so the active run's request log and stack are not disturbed.
+  const outbound = watchOutbound();
+  served = [];
   const dir = await mkdtemp(join(tmpdir(), "work-continuation-"));
   const editorialJob = new AsyncLocalStorage<string>();
   const logged = logCommittedWrites(new MemoryStateDatabase(), () => editorialJob.getStore() ?? null);
-  served = [];
   const renderRouteRequests: string[] = [];
   // The no-page proof: a request that reaches the render route is recorded and refused, so the run cannot pass by asking for the render the way a page would.
   const renderRouteTripwire: StudioRouteModule = [{
@@ -212,7 +219,9 @@ export async function runWorkContinuation(options: WorkContinuationOptions = {})
     expectedEffects: ["The accepted takes, narration and music are placed in the cut."],
     answers: [],
   });
-  const local = await startStudioLocalStack({
+  let local: StudioLocalStack;
+  try {
+  local = await startStudioLocalStack({
     accounts: [OWNER_EMAIL, REVIEWER_EMAIL],
     db: logged.db,
     routes: [renderRouteTripwire],
@@ -244,11 +253,13 @@ export async function runWorkContinuation(options: WorkContinuationOptions = {})
       },
     },
   });
-  // Installed once the stack is up and removed in the same finally that closes it: a start that fails leaves nothing replaced for the next test.
-  let outbound: OutboundWatch | undefined;
+  } catch (error) {
+    outbound.restore();
+    await rm(dir, { recursive: true, force: true });
+    throw error;
+  }
   try {
-    // A run refused the traps (another run owns them) has none to give back, and still closes its stack below.
-    const watch = outbound = watchOutbound();
+    const watch = outbound;
     const owner = await signIn(local, OWNER_EMAIL);
     const reviewer = await signIn(local, REVIEWER_EMAIL);
     const fixture = await makeEditorialFixture(dir);
