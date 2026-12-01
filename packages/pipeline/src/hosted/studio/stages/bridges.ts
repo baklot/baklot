@@ -174,7 +174,8 @@ export const stage: StudioStageModule = {
     return { ...source, stageId: "bridges", title: "The animatic", joins };
   },
   async callReadiness(ctx) {
-    const view = await readStudioProductionView(ctx.rt.db, ctx.address, ctx.rt.release ?? null);
+    // The view reads the release the call binds. The hosted runtime sets no release override, so `ctx.rt.release` is null there.
+    const view = await readStudioProductionView(ctx.rt.db, ctx.address, ctx.reads.release);
     if (!studioJoinNeedsHuman(view) || await joinReviewReel(ctx, view)) return { ready: true };
     return { ready: false, line: "The takes reel is not ready to play. Wait for the accepted takes before reviewing the join." };
   },
@@ -204,7 +205,7 @@ export const stage: StudioStageModule = {
       blocks.push({ type: "read", text: STUDIO_BRIDGE_HELD_LINE });
     }
     if (plan.passages.length > 0 || heldBridge) {
-      const view = await readStudioProductionView(ctx.rt.db, ctx.address, ctx.rt.release ?? null);
+      const view = await readStudioProductionView(ctx.rt.db, ctx.address, ctx.reads.release);
       if (studioJoinNeedsHuman(view)) {
         blocks.push({ type: "read", text: "The join needs your review." });
         const made = await joinReviewReel(ctx, view);

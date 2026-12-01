@@ -10,6 +10,7 @@ import { hostedProductionPath, StateConflict, type StateDatabase } from "../../p
 import { StateValueIntegrityError } from "../../state-values.ts";
 import { STUDIO_STAGE_CALL_HEAD_FORMAT } from "../kind.ts";
 import type { StudioAddress } from "../controller-core.ts";
+import { stageCallState } from "../stage-call-state.ts";
 
 /**
  * The gate actions of passages and bridges (L-IJ 3.3). A passage is measured at its joins and then read by an agent; a generated bridge
@@ -156,7 +157,10 @@ export function bindStudioJoinBindingDigest(reader: StudioJoinBindingDigest): vo
   currentJoinBindingDigest = reader;
 }
 
-/** Read the latest Transitions call without importing the generated release into the controller's closure. */
+/**
+ * The join review's authority on the current Transitions binding: the call the stage shows on that binding (`stageCallState`), read from
+ * the call head. Null for no current binding, so nothing is projected (fail closed).
+ */
 export async function readStudioJoinHumanAuthority(db: StateDatabase, address: StudioAddress, view: StudioProductionView): Promise<StudioHumanAuthority> {
   if (view.evaluation === null || !view.evaluation.units.some((item) => item.unit.kind === "passage" || item.unit.kind === "bridge")) return view.human;
   const path = `${hostedProductionPath(address.accountId, address.productionId)}/stageCalls/bridges`;
@@ -165,15 +169,32 @@ export async function readStudioJoinHumanAuthority(db: StateDatabase, address: S
   if (head.format !== STUDIO_STAGE_CALL_HEAD_FORMAT || head.productionId !== address.productionId || head.stageId !== "bridges"
     || !Array.isArray(head.callIds) || head.callIds.some((id) => typeof id !== "string" || !/^call_[A-Za-z0-9_-]{1,123}$/.test(id))
     || new Set(head.callIds).size !== head.callIds.length) throw new StateValueIntegrityError("invalid stage calls head");
-  const id = head.callIds.at(-1);
-  if (id === undefined) return view.human;
-  const checked = validateStageCall(await db.get<unknown>(`${path}/records/${id}`));
-  if (!checked.valid || checked.value.id !== id || checked.value.stageId !== "bridges" || checked.value.productionId !== address.productionId
-    || checked.value.binding.digest !== studioDigest({ artifacts: checked.value.binding.artifacts, evidence: checked.value.binding.evidence })) {
-    throw new StateValueIntegrityError(`stage call ${id} is missing or invalid`);
-  }
+  if (head.callIds.length === 0) return view.human;
   const digest = currentJoinBindingDigest === null ? null : await currentJoinBindingDigest(db, address, view);
-  if (digest === null || digest !== checked.value.binding.digest) return view.human;
+  if (digest === null) return view.human;
+  const calls: StageCall[] = [];
+  for (const id of head.callIds) {
+    const checked = validateStageCall(await db.get<unknown>(`${path}/records/${id}`));
+    if (!checked.valid || checked.value.id !== id || checked.value.stageId !== "bridges" || checked.value.productionId !== address.productionId
+      || checked.value.binding.digest !== studioDigest({ artifacts: checked.value.binding.artifacts, evidence: checked.value.binding.evidence })) {
+      throw new StateValueIntegrityError(`stage call ${id} is missing or invalid`);
+    }
+    calls.push(checked.value);
+  }
   if (studioDigest(head) !== studioDigest(await db.get(path))) throw new StateConflict("Transitions calls changed while the production was read");
-  return studioJoinHumanAuthority(view, checked.value, address.accountId);
+  const approved = approvedJoinCall(calls, digest);
+  return approved === null ? view.human : studioJoinHumanAuthority(view, approved, address.accountId);
+}
+
+/**
+ * The accepted call whose review stands on this binding. A Send back on the binding opens a revision of the accept it revised, so that
+ * accept keeps the review it granted until a join changes and its binding moves. A locked cut keeps its lock meanwhile. A new lock is not
+ * granted this way: the lock's own fence reads the newest call and needs an accept (`readCutLockCalls`, `cutLockReadiness`).
+ */
+function approvedJoinCall(calls: readonly StageCall[], digest: string): StageCall | null {
+  const current = stageCallState(calls, digest);
+  if (current === null || current.call === "accept") return current;
+  if (current.call !== "send_back") return null;
+  for (let index = calls.length - 1; index >= 0; index--) if (calls[index]!.call === "accept" && calls[index]!.binding.digest === digest) return calls[index]!;
+  return null;
 }

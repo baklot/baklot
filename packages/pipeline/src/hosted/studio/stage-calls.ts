@@ -21,6 +21,7 @@ import { iso, nowOf, readStudioHead, type StudioAddress, type StudioReader } fro
 import { loadStudioBindingState, readStudioProductionView, type StudioProductionView } from "./controller.ts";
 import { studioEvidenceNodes } from "./graph.ts";
 import { bindStudioJoinBindingDigest, studioJoinReelMarker, studioJoinReviewMarkers } from "./joins/gate-actions.ts";
+import { stageCallState } from "./stage-call-state.ts";
 import { studioTransitionsRole } from "./joins/applicability.ts";
 import { prepareStudioStudyRequest, studioStudyForCall } from "./study-request.ts";
 import { STUDIO_INSTRUMENTS, studioCheckOnStage, studioInstrumentOnStage } from "./instruments/index.ts";
@@ -303,11 +304,7 @@ export function assertStageNotesCanSendBack(states: readonly StudioNoteState[], 
  if (ids.length === 0) refuse("note_required", "Add a note first: say what should change.");
  return ids;
 }
-/** The newest call on this exact binding, or null. Ordinary calls have no gate authority. */
-export function stageCallState(calls: readonly StageCall[], bindingDigest: string): StageCall | null {
- for (let index = calls.length - 1; index >= 0; index--) if (calls[index]!.binding.digest === bindingDigest) return calls[index]!;
- return null;
-}
+export { stageCallState };
 export function stageViewDigest(parts: { readonly binding: StudioStageBinding; readonly status: { readonly stamp: string; readonly word: string }; readonly notes: readonly StudioNoteState[]; readonly current: StageCall | StudioDecisionCall | null; readonly decisionViewDigest: string | null; readonly player?: string | null; readonly starts?: string | null }): string {
  const openNoteIds = parts.notes.filter((item) => item.state === "open" || item.state === "sent").map((item) => item.note.id).sort();
  return studioDigest({

@@ -24,6 +24,24 @@ import type { StudioMediaLaunch } from "../../src/hosted/studio/media-ports.ts";
 import { hostedActionPath, hostedProductionPath } from "../../src/hosted/production-state.ts";
 import { MemoryStateDatabase } from "../../src/hosted/memory-state.ts";
 import { STUDIO_STAGE_CALL_HEAD_FORMAT } from "../../src/hosted/studio/kind.ts";
+import type { StateDatabase } from "../../src/hosted/production-state.ts";
+import type { EngineGate } from "../../../core/src/studio/common.ts";
+import type { StudioRuntime, StudioUnitRef } from "../../src/hosted/studio/contract.ts";
+import { AUDIO_UNIT, CUT_UNIT, shotUnit } from "../../src/hosted/studio/contract.ts";
+import { readCutLockCalls } from "../../src/hosted/studio/stages/cut-review.ts";
+import { F3_GENERATED_SHOT_IDS } from "./fixtures/produce-production.ts";
+import { runGate } from "./fixtures/produce-flow.ts";
+import { hostedArtifactPath, hostedArtifactProductionGrantPath } from "../../src/hosted/artifact-grants.ts";
+import { studioArtifactInputDigest } from "../../src/hosted/studio/graph.ts";
+import { lockIntent } from "./fixtures/produce-flow.ts";
+import { joinsWorldOver } from "./fixtures/joins-world.ts";
+import { APPROVER, FLOW_TAKE_FRAMES, decide, opening, ownMedia, writeDocument } from "./fixtures/produce-flow.ts";
+import { f3SoundEdit } from "./fixtures/produce-production.ts";
+import { rederiveStudioEditDecision } from "../../src/hosted/studio/edit-decision.ts";
+import { openStudioCutReview } from "../../src/hosted/studio/controller.ts";
+import { studioPassageResolve } from "../../src/hosted/studio/contract.ts";
+import type { Json } from "../../src/hosted/production-state.ts";
+import { readStageCallsHead } from "../../src/hosted/studio/stage-calls.ts";
 
 const nodes = STUDIO_DEPENDENCY_GRAPH.evidence as readonly StudioEvidenceNode[];
 const joinNode = (kind: "passage" | "bridge") => nodes.find((node) => node.instrument === "join-review-agent" && node.unitKind === kind)!;
@@ -329,4 +347,192 @@ test("Transitions refuses an unarmed join review until the takes reel plays", as
   if (pending.startsDigest === undefined) throw new Error("Transitions revision has no price digest");
   await expect(studioStageCall(world.rt, ADDRESS, { person, stageId: "bridges", call: "send_back", viewDigest: pending.viewDigest, startsDigest: pending.startsDigest }, options))
     .resolves.toMatchObject({ callId: expect.any(String) });
+});
+
+/** The runtime the hosted route builds: the stage's reads carry the release, and the runtime carries no release override (apps/studio/server/app.ts). */
+function hostedRuntime(rt: StudioRuntime): StudioRuntime {
+  const { release: _release, ...hosted } = rt;
+  return hosted;
+}
+
+function bridgesOptions(release: StudioGateRelease) {
+  return { reads: { release, agentGrants: [] }, hasPasskey: true, timeZone: "UTC" };
+}
+
+async function namedProduction(db: StateDatabase): Promise<void> {
+  await db.transaction(async (tx) => {
+    tx.set(`studioAccounts/${ADDRESS.accountId}`, { format: "studio-account-v1", email: "owner@example.test" });
+    tx.set(studioTitlePath(ADDRESS.accountId, ADDRESS.productionId), { format: STUDIO_TITLE_FORMAT, title: "Joins" });
+  });
+}
+
+/** The status of one gate of passage P1 on a view, or undefined when the view holds no such gate. */
+function passageGate(view: StudioProductionView, gate: string): string | undefined {
+  return view.evaluation?.graph.stations.flatMap((station) => station.units).find((unit) => unit.id === "passage/P1")?.gates.find((item) => item.id === gate)?.status;
+}
+
+/** A take the driver did not leave for a shot: written as the F3 review fixture writes one, and only when the shot has no take artifact. */
+async function writeMissingTake(db: StateDatabase, release: StudioGateRelease, shotId: string): Promise<void> {
+  const artifactId = `take/${shotId}/1`;
+  if (await readStudioArtifact(db, { ...ADDRESS, artifactId }) !== null) return;
+  const digest = studioDigest({ artifactId });
+  await db.transaction(async (tx) => {
+    tx.create(hostedArtifactPath(ADDRESS.accountId, digest), { digest, mediaType: "video/mp4", bytes: 4096, verifiedAtMs: Date.now() });
+    tx.create(hostedArtifactProductionGrantPath(ADDRESS.accountId, digest, ADDRESS.productionId), { digest, productionId: ADDRESS.productionId });
+  });
+  const input = studioArtifactInputDigest((await readStudioProductionView(db, ADDRESS, release)).state, artifactId);
+  if (!input.ok) throw new Error(input.reasons.join(", "));
+  await writeStudioArtifact(db, {
+    ...ADDRESS, artifactId, type: "take", baseRevision: null, content: null, digest, inputDigest: input.digest, inputs: [],
+    author: { kind: "system", component: "studio.generate" }, origin: "transform", summary: `Take for ${shotId}`,
+  }, { clock: () => Date.UTC(2026, 10, 12, 9) });
+}
+
+/** Passes one gate of a unit unless it has already passed on the live view. */
+async function passUnlessPassed(db: StateDatabase, release: StudioGateRelease, unit: StudioUnitRef, gate: EngineGate, authority: "instrument" | "agent"): Promise<void> {
+  const view = await readStudioProductionView(db, ADDRESS, release);
+  const status = view.evaluation?.graph.stations.flatMap((station) => station.units).find((item) => item.id === unit.id)?.gates.find((item) => item.id === gate)?.status;
+  if (status !== "passed") await runGate(db, release, unit, gate, authority);
+}
+
+/**
+ * The cut lock of a joins production. passCutLock writes the F3 timeline, which has no passage item, so this keeps P1 as one item and
+ * records the cut proxy the cut binds. The cut lock's instrument pass is a fixture pass: the edit validity of a passage cut is not what
+ * this test proves. The cut review is approved by the approver, as the F3 lock does.
+ */
+async function lockJoinsCut(db: StateDatabase, release: StudioGateRelease): Promise<void> {
+  const day = () => Date.UTC(2026, 10, 12, 9);
+  const state = (await readStudioProductionView(db, ADDRESS, release)).state;
+  const passage = studioPassageResolve(state, "P1");
+  const take = state.qualified?.get("accepted")?.get(shotUnit("SH02").id);
+  if (passage === null || take === undefined || !("digest" in take)) throw new Error("the joins fixture has no passage P1 or accepted SH02 take");
+  const timeline: Json = {
+    schemaVersion: 1, fps: 24,
+    items: [
+      { kind: "composite", shotId: "SH01", digest: studioDigest({ f3Composite: "SH01", frames: FLOW_TAKE_FRAMES }), durationInFrames: FLOW_TAKE_FRAMES },
+      { kind: "take", shotId: "SH02", take: { artifactId: take.artifactId, revision: 1, digest: take.digest }, inFrame: 0, outFrame: FLOW_TAKE_FRAMES },
+      { kind: "passage", passageId: "P1", digest: passage.digest, durationInFrames: passage.segments.length * FLOW_TAKE_FRAMES },
+    ],
+    transitions: [
+      { from: "SH01", to: "SH02", method: "cut", frames: 0, audioRelation: "none" },
+      { from: "SH02", to: "P1", method: "cut", frames: 0, audioRelation: "none" },
+    ],
+  };
+  await writeDocument(db, "timeline", "timeline", timeline, "The joins timeline: P1 is one item");
+  await writeDocument(db, "sound-edit", "sound-edit", f3SoundEdit(FLOW_TAKE_FRAMES), "The joins sound edit");
+  await rederiveStudioEditDecision(db, ADDRESS, { clock: day, release });
+  const derived = (await readStudioProductionView(db, ADDRESS, release)).state;
+  const decision = derived.artifacts.get("edit-decision");
+  if (decision === undefined) throw new Error("the joins cut derived no edit decision");
+  const binding = studioArtifactInputDigest(derived, "cut-proxy");
+  if (!binding.ok) throw new Error(binding.reasons.join("; "));
+  const digest = studioDigest({ fixtureRender: "cut-proxy", inputDigest: binding.digest });
+  await ownMedia(db, digest, "video/mp4");
+  const current = await readStudioArtifact(db, { ...ADDRESS, artifactId: "cut-proxy" });
+  await writeStudioArtifact(db, {
+    ...ADDRESS, artifactId: "cut-proxy", type: "cut-proxy", baseRevision: current?.revision.revision ?? null, content: null, digest,
+    author: { kind: "system", component: "studio.generate" }, origin: "transform", inputs: [{ artifactId: "edit-decision", revision: decision.revision, digest: decision.digest }],
+    inputDigest: binding.digest, summary: "The joins fixture cut proxy",
+  }, { clock: day });
+  await runGate(db, release, CUT_UNIT, "cut_lock", "instrument", { result: "pass", instrumentAvailable: true, detail: "joins fixture: the cut follows the accepted joins" });
+  const review = await openStudioCutReview(db, ADDRESS, opening(release), { clock: day });
+  await decide(db, release, APPROVER, review.version, { decision: { value: "approve" } });
+}
+
+test("the hosted route reads the release its call binds: without a takes reel Accept is refused, with the reel it is accepted", async () => {
+  const world = await joinsWorld();
+  await driveJoinsToPassage(world, undefined, undefined, true);
+  await namedProduction(world.db);
+  const person = { kind: "person" as const, accountId: ADDRESS.accountId };
+  const options = bridgesOptions(world.release);
+  const hosted = hostedRuntime(world.rt);
+  const shown = await readStudioStageView(hosted, ADDRESS, person, "bridges", options);
+  expect(JSON.stringify(shown.made)).toContain("The takes reel is not ready to play.");
+  expect(shown.call.kind === "decide" && shown.call.accept.enabled).toBe(false);
+  await expect(studioStageCall(hosted, ADDRESS, { person, stageId: "bridges", call: "accept", viewDigest: shown.viewDigest }, options))
+    .rejects.toMatchObject({ code: "not_ready" });
+  expect(await readStageCalls(world.db, ADDRESS, "bridges")).toEqual([]);
+  let view = await readStudioProductionView(world.db, ADDRESS, world.release);
+  expect(passageGate(view, "review")).not.toBe("passed");
+  expect(view.evaluation!.units.find((unit) => unit.unit.id === "cut")?.waiting.cut_lock).toContain("passage/P1");
+  const media = joinsReviewMedia(world);
+  try {
+    const prepared = await prepareJoinsReviewReel(world, media);
+    await waitForJoinsReviewReel(world, prepared.version);
+    const played = hostedRuntime(prepared.rt);
+    await withArtifactScope({ untilMs: Date.now() + 60_000 }, async () => {
+      const ready = await readStudioStageView(played, ADDRESS, person, "bridges", options);
+      expect(ready.call.kind === "decide" && ready.call.accept.enabled).toBe(true);
+      await studioStageCall(played, ADDRESS, { person, stageId: "bridges", call: "accept", viewDigest: ready.viewDigest }, options);
+    });
+  } finally {
+    await media.store.dispose?.();
+  }
+  view = await readStudioProductionView(world.db, ADDRESS, world.release);
+  expect(passageGate(view, "review")).toBe("passed");
+});
+
+test("the call the stage shows on the current binding grants the join review, whichever call was written last", async () => {
+  const world = await joinsWorld();
+  await driveJoinsToPassage(world);
+  await namedProduction(world.db);
+  const bridges = loadStudioStageRegistry().byId.bridges;
+  const bindingA = (await readStageBinding(world.db, ADDRESS, bridges, world.release)).binding;
+  // A call written later on another binding, as a release that moves the Transitions binding leaves behind. Written last, it must not decide A's review.
+  const bindingB = studioStageBindingOf(bindingA.artifacts, [...bindingA.evidence, { id: "release-b/passage-join-instruments", inputDigest: studioDigest("release-b") }]);
+  expect(bindingB.digest).not.toBe(bindingA.digest);
+  const head = await readStageCallsHead(world.db, ADDRESS, "bridges");
+  if (head === null) throw new Error("the Transitions calls head is missing");
+  const callB = {
+    schemaVersion: 1, id: "call_release_b", productionId: ADDRESS.productionId, stageId: "bridges", call: "accept", binding: bindingB,
+    version: null, noteIds: [], actor: { kind: "person", accountId: ADDRESS.accountId }, createdAt: "2026-11-12T09:00:00.000Z",
+  };
+  await world.db.transaction(async (tx) => {
+    tx.set(studioStageCallPath(ADDRESS, "bridges", callB.id), callB);
+    tx.set(studioStageCallsHeadPath(ADDRESS, "bridges"), { ...head, callIds: [...head.callIds, callB.id] });
+  });
+  const calls = await readStageCalls(world.db, ADDRESS, "bridges");
+  expect(calls.at(-1)?.binding.digest).toBe(bindingB.digest);
+  // Back on A, with unchanged passage evidence and reel: the stage shows A's accept, and the passage review agrees with it.
+  expect(stageCallState(calls, bindingA.digest)?.call).toBe("accept");
+  expect(passageGate(await readStudioProductionView(world.db, ADDRESS, world.release), "review")).toBe("passed");
+});
+
+test("a locked passage cut keeps @locked through a Transitions Send back, and a new lock waits for an accept", async () => {
+  const db = new MemoryStateDatabase();
+  const release = await seedJoinsProduction(db, undefined, ADDRESS, "human");
+  // The generated bridge SH02~SH03 is held, and a held bridge keeps the cut from passing. A cut intent for that pair replaces the bridge,
+  // so it is written before the intent is locked.
+  await writeStudioArtifact(db, {
+    ...ADDRESS, artifactId: "transition-intent/SH02~SH03", type: "transition-intent", baseRevision: null,
+    content: { schemaVersion: 1, id: "SH02~SH03", from: "SH02", to: "SH03", intent: "Cut across the change of room.", method: "cut", frames: 0, audioRelation: "none" },
+    author: { kind: "person", accountId: ADDRESS.accountId }, origin: "human_edit", summary: "A cut for the change of room",
+  }, { clock: () => Date.UTC(2026, 10, 12, 9) });
+  await lockIntent(db, release);
+  const world = joinsWorldOver(db, release, ADDRESS);
+  await namedProduction(world.db);
+  const person = { kind: "person" as const, accountId: ADDRESS.accountId };
+  const options = bridgesOptions(world.release);
+  await driveJoinsToPassage(world);
+  await writeMissingTake(world.db, world.release, "SH02");
+  for (const shotId of F3_GENERATED_SHOT_IDS) {
+    await passUnlessPassed(world.db, world.release, shotUnit(shotId), "technical", "instrument");
+    await passUnlessPassed(world.db, world.release, shotUnit(shotId), "review", "agent");
+  }
+  await passUnlessPassed(world.db, world.release, AUDIO_UNIT, "technical", "instrument");
+  await passUnlessPassed(world.db, world.release, AUDIO_UNIT, "review", "agent");
+  await resolveStudioUnits(world.db, ADDRESS, { ...world.rt, release: world.release });
+  await lockJoinsCut(world.db, world.release);
+  expect((await readStudioProductionView(world.db, ADDRESS, world.release)).state.qualified?.get("locked")?.get(CUT_UNIT.id))
+    .toMatchObject({ artifactId: expect.any(String) });
+  const rt = hostedRuntime(world.rt);
+  const bridges = await readStudioStageCallView(rt, ADDRESS, person, "bridges", options);
+  await studioPinStageNote(rt, ADDRESS, { person, stageId: "bridges", viewDigest: bridges.viewDigest, body: "SH02~SH03: use a dissolve.", expectedEpoch: null }, options);
+  const pending = await readStudioStageCallView(rt, ADDRESS, person, "bridges", options);
+  if (pending.startsDigest === undefined) throw new Error("Transitions revision has no price digest");
+  await studioStageCall(rt, ADDRESS, { person, stageId: "bridges", call: "send_back", viewDigest: pending.viewDigest, startsDigest: pending.startsDigest }, options);
+  expect(stageCallState(await readStageCalls(world.db, ADDRESS, "bridges"), pending.binding.digest)?.call).toBe("send_back");
+  expect((await readStudioProductionView(world.db, ADDRESS, world.release)).state.qualified?.get("locked")?.get(CUT_UNIT.id))
+    .toMatchObject({ artifactId: expect.any(String) });
+  await expect(readCutLockCalls(world.rt, ADDRESS)).rejects.toMatchObject({ code: "not_ready" });
 });
