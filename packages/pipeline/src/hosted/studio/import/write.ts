@@ -15,9 +15,10 @@ import { studioProductionScope, type StudioPerson } from "../contract.ts";
 import { fenceStudioWorkDatabase } from "../controller-core.ts";
 import type { StudioAddress } from "../controller-core.ts";
 import {
-  importedIndexPath, importedProductionIdOf, importedRecordIdOf, importedRecordPath, importedSourceKeyOf, importedStageHeadPath, isPublished, prepareImportedProduction, publishPreparedImport,
+  importedIndexPath, importedProductionIdOf, importedRecordIdOf, importedRecordPath, importedSourceKeyOf, importedStageHeadPath, ImportedPublishFailed, isPublished, prepareImportedProduction, publishPreparedImport, stagedSentence,
   type ImportedIntent, type ImportedProductionInput, type ImportedRecordInput, type ImportedWriteOutcome, type PreparedImport,
 } from "../imported.ts";
+import type { ImportObjectProbe } from "./object-probe.ts";
 import type { StudioMediaStore } from "../media-ports.ts";
 import { isImportedState } from "../imported-kind.ts";
 
@@ -78,14 +79,20 @@ export interface ImportRunInput {
   readonly dryRun: boolean;
   /** The plan digest a write must carry out, as a reviewed dry run printed it: a write whose plan is another writes nothing. Omitted only by an importer that is not bound to a reviewed plan. */
   readonly reviewedPlan?: string;
+  /** Names the project, database and bucket this run writes to; it is part of the plan digest, so a reviewed plan is for that destination alone. */
+  readonly destination?: string;
+  /** Reads the bucket's objects whatever grants exist, so a plan finds a body or marker that would refuse an upload. */
+  readonly objects?: ImportObjectProbe;
+  /** The intents this rail may carry out. A plan with any other is refused in a dry run and in a write alike. Omitted: every intent (the earlier-engine rail). */
+  readonly allowedIntents?: readonly ImportedIntent[];
 }
 
 export interface ImportRunResult {
   readonly report: ImportReport;
   /** The lines the importers print, in order. */
   readonly lines: readonly string[];
-  /** The digest of the plan this run made (every production's plan and every refusal): what a dry run prints and a write is bound to. */
-  readonly planDigest: string;
+  /** The digest of the plan this run made (every production's plan, the destination and every refusal): what a dry run prints and a write is bound to. Null when the plan was refused or empty: a refused plan cannot be approved. */
+  readonly planDigest: string | null;
 }
 
 /** Reads one written production back and compares it with what was meant to be written. Returns how many records matched. */
@@ -134,9 +141,17 @@ export async function verifyImportedProduction(db: StateDatabase, media: StudioM
   return { records: matched };
 }
 
-/** The digest of the whole run's plan: every production's plan and every refusal, in order. A dry run prints it and a write may be bound to it. */
-function runPlanDigest(plans: readonly string[], refused: ImportReport["refused"]): string {
-  return createHash("sha256").update(canonicalStateJson({ format: "studio-import-run-plan-v1", productions: [...plans], refused: refused.map((entry) => [entry.source, entry.reason]) }), "utf8").digest("hex");
+/** The format of a run's verification state document. */
+export const IMPORT_VERIFICATION_FORMAT = "studio-import-verification-v1";
+
+/** The run's verification state: `pending` is committed with the publication, `verified` only after the read-back passes. A document of its own, so the pinned report schema is not touched. */
+export function importVerificationPath(importId: string): string {
+  return `${importReportPath(importId)}/verification/current`;
+}
+
+/** The digest of the whole run's plan: every production's plan, the destination and every refusal, in order. A dry run prints it and a write may be bound to it. */
+function runPlanDigest(plans: readonly string[], refused: ImportReport["refused"], destination: string | undefined): string {
+  return createHash("sha256").update(canonicalStateJson({ format: "studio-import-run-plan-v1", destination: destination ?? null, productions: [...plans], refused: refused.map((entry) => [entry.source, entry.reason]) }), "utf8").digest("hex");
 }
 
 const OUTCOME_OF_INTENT = { create: "created", replace: "updated", unchanged: "unchanged" } as const satisfies Record<ImportedIntent, ImportedWriteOutcome>;
@@ -184,7 +199,15 @@ function reportOf(input: ImportRunInput, results: readonly ResultOfProduction[],
 }
 
 function refusalOf(production: ImportSourceProduction, error: unknown): ImportReport["refused"][number] {
-  return { source: importedSourceKeyOf(production.state.import.source).replaceAll("\n", " ").slice(0, 500), reason: (error instanceof Error ? error.message : String(error)).slice(0, 500) };
+  const source = importedSourceKeyOf(production.state.import.source).replaceAll("\n", " ").slice(0, 500);
+  // A publication that left staged material says so first, so the 500 characters a refusal holds never cut it off.
+  if (error instanceof ImportedPublishFailed) return { source, reason: `${stagedSentence(error.staged)} Cause: ${error.causeMessage}`.slice(0, 500) };
+  return { source, reason: (error instanceof Error ? error.message : String(error)).slice(0, 500) };
+}
+
+function importIdOf(production: Production): string {
+  const state = validateImportedProductionState(production.state);
+  return state.valid ? state.value.import.importId : "not an import";
 }
 
 /**
@@ -205,32 +228,44 @@ export async function runImport(input: ImportRunInput): Promise<ImportRunResult>
     try {
       // The fence is read in both modes, so a dry run reports the hold the confirmed run would meet; only a real run writes through it.
       const fence = await fenceStudioWorkDatabase(input.db, address);
-      const prepared = await prepareImportedProduction(input.db, { owner: production.owner, title: production.title, state: production.state, records: production.records, media: input.media }, { clock: input.clock });
+      const prepared = await prepareImportedProduction(input.db, { owner: production.owner, title: production.title, state: production.state, records: production.records, media: input.media, ...(input.objects === undefined ? {} : { objects: input.objects }) }, { clock: input.clock });
+      if (input.allowedIntents !== undefined && !input.allowedIntents.includes(prepared.plan.intent)) {
+        throw new ImportRunRefused(prepared.plan.intent === "replace"
+          ? `${production.title.trim()} is already published as import ${prepared.existing === null ? "?" : importIdOf(prepared.existing)}, and a published import is not replaced by this rail`
+          : `this rail does not ${prepared.plan.intent} an import`);
+      }
       planned.push({ production, prepared, fenced: fence.db });
     } catch (error) {
       refused.push(refusalOf(production, error));
     }
   }
-  const planDigest = runPlanDigest(planned.map((entry) => entry.prepared.plan.digest), refused);
-  if (!input.dryRun && input.reviewedPlan !== undefined && input.reviewedPlan !== planDigest) {
-    throw new ImportRunRefused(`the plan is ${planDigest}, not the ${input.reviewedPlan} that was reviewed; nothing was written`);
+  // Only a plan with no refusal can be approved: a refused one prints its refusals and no digest, and a bound write needs exactly one plan and none refused.
+  const planDigest = planned.length > 0 && refused.length === 0 ? runPlanDigest(planned.map((entry) => entry.prepared.plan.digest), refused, input.destination) : null;
+  if (!input.dryRun && input.reviewedPlan !== undefined) {
+    if (planned.length !== 1 || refused.length > 0) throw new ImportRunRefused(`a bound write needs exactly one successful plan and no refusals, and this run has ${planned.length} plans and ${refused.length} refusals (${refused.map((entry) => entry.reason).join("; ").slice(0, 300)}); nothing was written`);
+    if (input.reviewedPlan !== planDigest) throw new ImportRunRefused(`the plan is ${planDigest}, not the ${input.reviewedPlan} that was reviewed; nothing was written`);
   }
   const resultOf = ({ production, prepared }: PlannedProduction, outcome: ImportedWriteOutcome): ResultOfProduction => ({
     production, productionId: prepared.plan.productionId, outcome, records: prepared.plan.records, held: prepared.plan.held, stages: prepared.plan.stages,
   });
   const results: ResultOfProduction[] = [];
+  const stagedNotes: string[] = [];
   if (input.dryRun) {
     for (const entry of planned) results.push(resultOf(entry, "planned"));
   } else {
     // The receipt each publishing transaction commits is the run as planned, at the report's own path; the report written at the end replaces it.
     const receiptReport = validateImportReport(reportOf(input, planned.map((entry) => resultOf(entry, OUTCOME_OF_INTENT[entry.prepared.plan.intent])), refused, startedAt));
     if (!receiptReport.valid) throw new ImportRunRefused(`the import report is not valid: ${JSON.stringify(receiptReport.failures)}`);
-    const receipt = { path: importReportPath(input.importId), value: receiptReport.value as unknown as Json };
+    const receipt = [
+      { path: importReportPath(input.importId), value: receiptReport.value as unknown as Json },
+      { path: importVerificationPath(input.importId), value: { format: IMPORT_VERIFICATION_FORMAT, importId: input.importId, state: "pending", records: null } as Json },
+    ];
     for (const entry of planned) {
       try {
         const written = await publishPreparedImport(entry.fenced, entry.prepared, { clock: input.clock, receipt });
         results.push(resultOf(entry, written.outcome));
       } catch (error) {
+        if (error instanceof ImportedPublishFailed) stagedNotes.push(stagedSentence(error.staged));
         refused.push(refusalOf(entry.production, error));
       }
     }
@@ -245,13 +280,18 @@ export async function runImport(input: ImportRunInput): Promise<ImportRunResult>
   const valid = validateImportReport(reportOf(input, results, refused, startedAt));
   if (!valid.valid) throw new ImportRunRefused(`the import report is not valid: ${JSON.stringify(valid.failures)}`);
   if (!input.dryRun) {
-    await input.db.transaction(async (tx) => { tx.set(importReportPath(input.importId), valid.value as unknown as Json); });
+    // Only here, after every record and bucket object was read back, is the run's verification state finished.
+    await input.db.transaction(async (tx) => {
+      tx.set(importReportPath(input.importId), valid.value as unknown as Json);
+      if (results.length > 0) tx.set(importVerificationPath(input.importId), { format: IMPORT_VERIFICATION_FORMAT, importId: input.importId, state: "verified", records: verified });
+    });
   }
   const lines = [
     ...results.map((result) => `STUDIO IMPORT ${result.production.title.trim()}: ${result.outcome}, ${result.records} records, ${result.held} held, ${result.records - result.held} named only`),
     ...planned.map(({ production, prepared }) => `STUDIO IMPORT plan ${production.title.trim()}: ${prepared.plan.intent}, account ${prepared.plan.accountId}, production ${prepared.plan.productionId}`),
-    `STUDIO IMPORT plan digest ${planDigest}`,
+    ...(planDigest === null ? [] : [`STUDIO IMPORT plan digest ${planDigest}`]),
     ...refused.map((entry) => `STUDIO IMPORT refused ${entry.source}: ${entry.reason}`),
+    ...stagedNotes.map((note) => `STUDIO IMPORT staged: ${note}`),
     input.dryRun ? "STUDIO IMPORT dry run: nothing was written" : `STUDIO IMPORT verified: ${verified} of ${results.reduce((sum, result) => sum + result.records, 0)}`,
     JSON.stringify(valid.value),
   ];

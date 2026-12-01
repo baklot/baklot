@@ -491,8 +491,6 @@ export async function publishPreparedImport(db: StateDatabase, prepared: Prepare
 
 async function stageAndPublish(db: StateDatabase, prepared: PreparedImport, options: { readonly clock: () => number; readonly receipt?: readonly ImportedReceipt[] }, staged: StagedMaterial): Promise<void> {
   const { input, address, state, title, existing, records, heads, index } = prepared;
-  if (options.expectedPlan !== undefined && options.expectedPlan !== plan.digest) throw new ImportedPlanChanged(`the plan is ${plan.digest}, not the ${options.expectedPlan} that was reviewed; nothing was written`);
-  if (plan.intent === "unchanged") return resultOf(plan, "unchanged");
   const productionId = address.productionId;
   const scope = studioProductionScope(address.accountId, productionId);
   const productionPath = hostedProductionPath(address.accountId, productionId);
@@ -554,7 +552,7 @@ async function stageAndPublish(db: StateDatabase, prepared: PreparedImport, opti
  * their bindings go out of date as on any production. A dry run and a write plan the same way (prepareImportedProduction); a write that is
  * given `expectedPlan` runs only that plan and writes nothing otherwise.
  */
-export async function writeImportedProduction(db: StateDatabase, input: ImportedProductionInput, options: { readonly clock: () => number; readonly dryRun: boolean; readonly expectedPlan?: string; readonly receipt?: ImportedReceipt }): Promise<ImportedWriteResult> {
+export async function writeImportedProduction(db: StateDatabase, input: ImportedProductionInput, options: { readonly clock: () => number; readonly dryRun: boolean; readonly expectedPlan?: string; readonly receipt?: readonly ImportedReceipt[] }): Promise<ImportedWriteResult> {
   const prepared = await prepareImportedProduction(db, input, { clock: options.clock });
   if (options.dryRun) return resultOf(prepared.plan, "planned");
   return publishPreparedImport(db, prepared, { clock: options.clock, ...(options.expectedPlan === undefined ? {} : { expectedPlan: options.expectedPlan }), ...(options.receipt === undefined ? {} : { receipt: options.receipt }) });
