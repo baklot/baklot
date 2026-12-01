@@ -41,9 +41,12 @@ export interface StudioSweepReport {
   /** The release key the sweep refreshed under, as `sha256:<hex>`. Null when the refresh was unavailable. */
   readonly releaseKey: string | null;
   readonly scan: StudioSweepScan | null;
+  /** Set when the line is a progress line: the sweep wrote its cursor, through the fenced store, for this incarnation, and was still measuring. Its end-of-sweep line had not been logged. */
+  readonly progress: { readonly incarnation: string } | null;
 }
 
 const SWEEP_LINE = /^studio work sweep: \d+ productions, \d+ steps, \d+ settled(?:, release refresh unavailable|, \d+ refreshed(?:, \d+ waiting for owner)?, release ([a-f0-9]{64}), scan (complete|partial|skipped|unavailable|superseded))$/;
+const PROGRESS_LINE = /^studio work sweep progress: release ([a-f0-9]{64}), incarnation ([1-9][0-9]{0,19}-[1-9][0-9]{0,3}|local)$/;
 const SAFE_LABEL = /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/;
 const SAFE_TIME = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?Z$/;
 
@@ -68,7 +71,7 @@ export async function latestSweepReport(input: {
     'resource.type="cloud_run_revision"',
     `resource.labels.service_name="${input.service}"`,
     `resource.labels.revision_name="${input.revision}"`,
-    'textPayload:"studio work sweep:"',
+    '(textPayload:"studio work sweep:" OR textPayload:"studio work sweep progress:")',
     `timestamp>="${input.since}"`,
   ].join(" AND ");
   const out = await (input.run ?? runGcloud)(["logging", "read", filter, `--project=${input.project}`, "--order=desc", "--limit=1", "--format=json"], input.timeoutMs);
@@ -79,7 +82,9 @@ export async function latestSweepReport(input: {
     if (typeof text !== "string") continue;
     const line = text.trim();
     const match = SWEEP_LINE.exec(line);
-    if (match !== null) return { line, refresh: match[1] === undefined ? "unavailable" : "ran", releaseKey: match[1] === undefined ? null : `sha256:${match[1]}`, scan: match[1] === undefined ? null : match[2] as StudioSweepScan };
+    if (match !== null) return { line, refresh: match[1] === undefined ? "unavailable" : "ran", releaseKey: match[1] === undefined ? null : `sha256:${match[1]}`, scan: match[1] === undefined ? null : match[2] as StudioSweepScan, progress: null };
+    const progress = PROGRESS_LINE.exec(line);
+    if (progress !== null) return { line, refresh: "ran", releaseKey: `sha256:${progress[1]}`, scan: "partial", progress: { incarnation: progress[2]! } };
   }
   return null;
 }

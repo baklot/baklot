@@ -75,6 +75,7 @@ export async function verifySweep(input: VerifySweepInput, deps: VerifySweepDeps
   }
   // The store reads sit inside the same deadline as the log polling. A rejected open, read or close (a transient Firestore error) is tried again after the poll interval, and a read that
   // hangs is cut at what is left of the deadline, so one bad read never fails the deploy and nothing outlasts the budget. A persistent failure ends at the deadline with the keyed line.
+  const progress = report.progress;
   const verdict = async (): Promise<{ readonly lines: readonly string[]; readonly ok: boolean }> => {
     const store = await deps.open();
     try {
@@ -90,6 +91,9 @@ export async function verifySweep(input: VerifySweepInput, deps: VerifySweepDeps
       if (drained === null || drained.incarnation !== incarnation.id) {
         return { ok: false, lines: [`FAIL sweep: the deploy's drain step has not recorded incarnation ${incarnation.id} as drained`] };
       }
+      if (progress !== null && progress.incarnation !== incarnation.id) {
+        return { ok: false, lines: [`FAIL sweep: revision ${input.revision}'s progress line names incarnation ${progress.incarnation}, not the recorded ${incarnation.id}`] };
+      }
       const cursor = await releaseRefreshCursor(store.db, input.releaseKey);
       if (cursor.state === "absent") {
         return { ok: false, lines: [`FAIL sweep: revision ${input.revision} ran a sweep but wrote no release refresh cursor for ${input.releaseKey}`] };
@@ -97,7 +101,7 @@ export async function verifySweep(input: VerifySweepInput, deps: VerifySweepDeps
       if (cursor.incarnation !== incarnation.id) {
         return { ok: false, lines: [`FAIL sweep: the release refresh cursor for ${input.releaseKey} belongs to incarnation ${cursor.incarnation ?? "none"}, not the recorded ${incarnation.id}`] };
       }
-      return { ok: true, lines: [`PASS sweep: revision ${input.revision} ran release refresh (incarnation ${incarnation.id}, drained, cursor ${cursor.state}, refreshed ${cursor.refreshed}, left owed ${cursor.owed}, pending ${cursor.pending}, waiting for owner ${cursor.waiting})`] };
+      return { ok: true, lines: [`PASS sweep: revision ${input.revision} ran release refresh (incarnation ${incarnation.id}, drained, cursor ${cursor.state}, refreshed ${cursor.refreshed}, left owed ${cursor.owed}, pending ${cursor.pending}, waiting for owner ${cursor.waiting}${progress === null ? "" : "; its sweep is still measuring"})`] };
     } finally { await store.close().catch(() => undefined); }
   };
   let storeError = "the store could not be read";

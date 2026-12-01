@@ -982,11 +982,11 @@ async function recordRefresh(rt: StudioWorkRuntime, expected: ReleaseCursor, add
   const next: ReleaseCursor = {
    ...cursor,
    current: { accountId: address.accountId, productionAfter: address.productionId },
-  refreshed: cursor.refreshed + (newlyRefreshed ? 1 : 0),
-  pending: cursor.pending + (pending ? 1 : 0),
-  waiting: cursor.waiting + (waiting ? 1 : 0),
-  owed: cursor.owed + (owed ? 1 : 0),
- };
+   refreshed: cursor.refreshed + (newlyRefreshed ? 1 : 0),
+   pending: cursor.pending + (pending ? 1 : 0),
+   waiting: cursor.waiting + (waiting ? 1 : 0),
+   owed: cursor.owed + (owed ? 1 : 0),
+  };
   if (!Number.isSafeInteger(next.refreshed) || !Number.isSafeInteger(next.pending)) throw new StateConflict("release refresh count overflow");
   assertStateMutationBudget(nextMarker ? [next, nextMarker] : [next]);
   if (nextMarker) { if (rawMarker === null) tx.create(markerPath, nextMarker); else tx.set(markerPath, nextMarker); }
@@ -1066,6 +1066,7 @@ async function scanReleases(rt: StudioWorkRuntime, options: { readonly untilMs: 
  if (!rt.refreshChecks || !rt.accountsPage) return { state: "unavailable", refreshed: 0, failed: 0 };
  const incarnation = rt.refreshIncarnationId ?? "";
  const path = studioReleaseRefreshPath(rt.releaseKey);
+ let announced = false;
  const move = async (expected: ReleaseCursor, next: ReleaseCursor): Promise<ReleaseCursor | null> => {
   const saved = await moveCursor(rt, expected, next);
   if (saved !== null && options.trace) options.trace.advanced++;
@@ -1147,6 +1148,14 @@ async function scanReleases(rt: StudioWorkRuntime, options: { readonly untilMs: 
     else if (marker?.state === "failed" && marker.nextAtMs > rt.clock()) outcome = "pending";
     else {
      if (rt.clock() >= options.untilMs) return { state: "partial", ...tally };
+     if (!announced) {
+      // The cursor is written again, unchanged, through the fenced store: a superseded process stops here, and a sweep that has written it reports so before its first measurement, which can take minutes.
+      const written = await move(cursor, { ...cursor });
+      if (!written) { moved = true; break; }
+      cursor = written;
+      announced = true;
+      rt.log(`studio work sweep progress: release ${rt.releaseKey.slice(7)}, incarnation ${incarnation}`);
+     }
      try {
       // A process a later deploy has superseded starts no port call: the generation is read right before it, not only inside the port's own transactions.
       if (rt.refreshFence !== undefined && !await rt.refreshFence(rt.db)) throw new StudioRefreshSuperseded();
