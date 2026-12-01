@@ -5,7 +5,7 @@
 import { readStudioArtifact } from "../artifact-store.ts";
 import { readStudioProductionRead, type StudioProductionShotRead } from "../production-read.ts";
 import { studioLipSyncHeldLines } from "../production-audio-read.ts";
-import { failedWordsOf, heldLineOf, notedShotsOf, saysOf, takeNumberOf, takesReelReviewSource, UNKNOWN_MAKER } from "../production-stage-support.ts";
+import { failedWordsOf, heldLineOf, notedShotsOf, routeHoldLineOf, saysOf, takeNumberOf, takesReelReviewSource, UNKNOWN_MAKER } from "../production-stage-support.ts";
 import { studioTakesAcceptStartItems, studioTakesSendBackStartItems } from "../production-starts.ts";
 import { studioStartsOnStillWords, studioTakeMadeWithWords, studioTakeStateWords } from "../production-words.ts";
 import { studioPlayerMade, type StudioReviewRuntime } from "../review-media.ts";
@@ -43,23 +43,28 @@ async function rowOf(ctx: StudioStageContext, read: Awaited<ReturnType<typeof re
     studioTakeStateWords({
       stillApproved: item.approvedStill !== null && "artifactId" in item.approvedStill, takeMade: take !== null, gate: item.gates.technical,
       exhausted: item.attempts?.take.exhausted === true, n, failedReason: failedWordsOf(item, "technical"), heldLine: heldLineOf(read, item, "technical"),
+      heldStepLine: routeHoldLineOf(read, item, "take"),
     }),
   ];
 }
 
 async function made(ctx: StudioStageContext): Promise<StudioStageMade> {
   const read = await readStudioProductionRead(ctx.rt, ctx.address, ctx.reads);
-  if (read.plan === null || !read.shots.some((item) => item.take.ok)) return studioNothingMade();
+  if (read.plan === null || !read.shots.some((item) => item.take.ok || routeHoldLineOf(read, item, "take") !== null)) return studioNothingMade();
   const madeBy = ctx.madeBy ?? UNKNOWN_MAKER;
   const says = saysOf(read);
   const lipSyncHeld = studioLipSyncHeldLines(ctx.rt, read);
+  // With no take made, the table only explains holds: it lists no takes and says no take is being made.
+  const taken = read.shots.filter((item) => item.take.ok);
+  const takeList: StudioBlock[] = taken.length === 0 ? [] : [{ type: "list", items: taken.map((item) => `${item.shot.id}: ${says.get(item.shot.id) ?? ""}`) }];
+  const making: StudioBlock[] = taken.length === 0 ? [] : [{ type: "read", text: TAKES_BEING_MADE }];
   const blocks: StudioBlock[] = [
     ...lipSyncHeld.map((text): StudioBlock => ({ type: "read", text })),
-    { type: "list", items: read.shots.filter((item) => item.take.ok).map((item) => `${item.shot.id}: ${says.get(item.shot.id) ?? ""}`) },
+    ...takeList,
     { type: "table", head: ["Shot", "Take", "Made with", "Starts on the still", "State"], rows: await Promise.all(read.shots.map((item) => rowOf(ctx, read, item))) },
   ];
   const media = "media" in ctx.rt && ctx.rt.media;
-  if (ctx.primary === null || !media) return { kind: "table", madeBy, blocks: [{ type: "read", text: TAKES_BEING_MADE }, ...blocks] };
+  if (ctx.primary === null || !media) return { kind: "table", madeBy, blocks: [...making, ...blocks] };
   const last = ctx.primary.revision.revision;
   const first = Math.max(1, last - 4);
   const player = await studioPlayerMade(ctx.rt as StudioReviewRuntime, ctx.address, {

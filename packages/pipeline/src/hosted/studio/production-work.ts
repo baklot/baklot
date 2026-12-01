@@ -44,7 +44,7 @@ import { readStudioRequestedUnits, readStudioTakeAsks, studioAudioReviseUnits, s
 import { makeStudioTransformTake, type StudioEscalationTransform } from "./production-transforms.ts";
 import { STUDIO_GATE_RELEASE } from "./release-data.ts";
 import { readStudioWorkFence, StudioWorkStopped } from "./resume-hold.ts";
-import { openStudioRound, StudioRoundRefused } from "./rounds.ts";
+import { isStaleRoundRead, openStudioRound, roundReadOf, StudioRoundRefused } from "./rounds.ts";
 import { studioCurrentVersion, type StudioReviewState } from "./review.ts";
 import { loadStageBindingSource, readStageCalls, stageBindingFrom } from "./stage-calls.ts";
 import { effectiveStageDefinition, loadStudioStageRegistry } from "./stage-registry.ts";
@@ -520,13 +520,18 @@ export function stillRoundShots(read: StudioProductionRead): { readonly ready: r
 }
 
 /** Step 6: one round of stills, opened when every shot without an approved still has a checked one or cannot go on. */
-async function stepRounds(ctx: Context, read: StudioProductionRead): Promise<boolean> {
+async function stepRounds(ctx: Context, read: StudioProductionRead): Promise<boolean | "stale"> {
   const { ready, pending } = stillRoundShots(read);
   if (ready.length === 0 || pending > 0) return false;
-  if (!await inputsAccepted(ctx, read, "sources")) return false;
+  const round = studioStillRoundStage(ready);
   try {
-    await openStudioRound(ctx.rt, ctx.address, studioStillRoundStage(ready));
+    // The prerequisite read loads the production's bindings in two source reads: a competing commit between them is as stale as one inside the opener.
+    if (!await inputsAccepted(ctx, read, "sources")) return false;
+    await openStudioRound(ctx.rt, ctx.address, round, { from: roundReadOf(read.view.review) });
   } catch (error) {
+    // The round moved or was decided since this read. The pass ends with nothing opened or held: the steps after this one would
+    // act on the same stale read, and the next pass decides again from a fresh one.
+    if (isStaleRoundRead(error)) return "stale";
     if (error instanceof StudioRoundRefused || error instanceof StudioControllerRefused) {
       hold(ctx, "sources", "not_started", error.message);
       return false;
@@ -559,16 +564,18 @@ export function studioTakeRoundReady(shotIds: readonly string[], needs: Readonly
 }
 
 /** Step 7: one round of takes, opened for every take that passed its technical checks and waits for a person, once Takes is accepted. */
-async function stepTakeRound(ctx: Context, read: StudioProductionRead): Promise<boolean> {
+async function stepTakeRound(ctx: Context, read: StudioProductionRead): Promise<boolean | "stale"> {
   // A take whose person speaks a line the studio recorded is judged after its lip sync, which makes the take a person sees.
   const needs = await readStudioLipSyncNeeds(ctx.rt, ctx.address, read);
   // A shot with any lip sync need is not judged: a voice file the shot list does not name, a voice not yet joined, and a joined take whose speech nobody has measured all wait.
   const ready = studioTakeRoundReady(takeRoundShots(read), needs);
   if (ready.length === 0) return false;
-  if (!await inputsAccepted(ctx, read, "shot-review")) return false;
+  const round = studioTakeRoundStage(ready);
   try {
-    await openStudioRound(ctx.rt, ctx.address, studioTakeRoundStage(ready));
+    if (!await inputsAccepted(ctx, read, "shot-review")) return false;
+    await openStudioRound(ctx.rt, ctx.address, round, { from: roundReadOf(read.view.review) });
   } catch (error) {
+    if (isStaleRoundRead(error)) return "stale";
     if (error instanceof StudioRoundRefused || error instanceof StudioControllerRefused) {
       hold(ctx, "shot-review", "not_started", error.message);
       return false;
@@ -703,13 +710,17 @@ async function advanceOnce(ctx: Context, read: StudioProductionRead): Promise<"p
   const before = ctx.result.enqueued.length;
   if (await stepTakes(ctx, read) || await stepStills(ctx, read)) return ctx.result.enqueued.length > before ? "action" : "progressed";
   if (await stepLoops(ctx, read)) return "progressed";
-  if (await stepRounds(ctx, read)) return "progressed";
+  const rounds = await stepRounds(ctx, read);
+  if (rounds === "stale") return "idle";
+  if (rounds) return "progressed";
   const audio = await stepAudio(ctx, read);
   if (audio !== null) return audio;
   if (await stepLipSync(ctx, read)) return "action";
   if (await stepAudioGate(ctx, read)) return "action";
   if (await stepReels(ctx, read)) return "progressed";
-  if (await stepTakeRound(ctx, read)) return "progressed";
+  const takeRound = await stepTakeRound(ctx, read);
+  if (takeRound === "stale") return "idle";
+  if (takeRound) return "progressed";
   return "idle";
 }
 

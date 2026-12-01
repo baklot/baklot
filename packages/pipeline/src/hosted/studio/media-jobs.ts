@@ -843,7 +843,11 @@ function authorityOf(db: StateDatabase, address: StudioAddress, runtime: StudioM
    const consent = (context.preparedAuthority as { readonly consent?: StudioAudioConsentSnapshot } | null | undefined)?.consent;
    if (consent === undefined) throw new StateConflict("recording consent snapshot unavailable");
    const coverage = await studioAudioReviewConsent(tx, address, new Date((runtime.clock ?? Date.now)()).toISOString(), consent, mediaConsentScope(payload));
-   if (!coverage.covered) throw new StudioRightsHeld(coverage.reason, "Recording consent is unavailable.");
+   if (!coverage.covered) {
+    // A take that is held only because recording is closed has no rights hold to report; it is refused like recording-derived provider input.
+    if (coverage.reason === "recordings_closed") throw new StateConflict("a recording is held until recording opens on the studio");
+    throw new StudioRightsHeld(coverage.reason, "Recording consent is unavailable.");
+   }
    if (payload.studyAuthorization !== undefined) await assertStudyAuthorization(tx, address, studyAuthorizationSchema.parse(payload.studyAuthorization), false);
    if (payload.listeningAuthorization !== undefined) await assertStudioListeningCallsCurrent(tx, address, payload.listeningAuthorization);
    if (payload.requiresGreenlight === true) {

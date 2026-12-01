@@ -1,5 +1,6 @@
 import { stage as pages } from "../../stages/pages.ts";
 import type { StudioStageModule } from "../../stages/generic.ts";
+import { studioConsentHeldLine } from "../consent.ts";
 import { readStudioTranscripts } from "../transcripts.ts";
 
 export const stage: StudioStageModule = {
@@ -9,7 +10,7 @@ export const stage: StudioStageModule = {
     if (transcripts.length === 0) return base;
     const blocks = transcripts.flatMap((transcript) => [
       { type: "heading" as const, text: `As it was spoken: ${transcript.recordingId}` },
-      { type: "read" as const, text: "withheld" in transcript ? "Words withheld because consent is not on record." : transcript.text },
+      { type: "read" as const, text: "withheld" in transcript ? studioConsentHeldLine(transcript.withheld) : transcript.text },
     ]);
     if (base.kind === "document" || base.kind === "table" || base.kind === "checks" || base.kind === "player") {
       return { ...base, blocks: [...base.blocks, ...blocks] };

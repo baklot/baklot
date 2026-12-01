@@ -405,6 +405,7 @@ export function recordingRefusal(error: unknown): string {
     switch (error.code) {
       case "not_audio": return "This production has no recordings: it is not sound only.";
       case "not_started": return "Recordings are added once the listening review is approved.";
+      case "recordings_closed":
       case "consent_missing":
       case "consent_withdrawn":
         if (typeof error.body["line"] === "string" && error.body["line"] !== "") return error.body["line"];

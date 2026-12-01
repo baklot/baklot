@@ -28,6 +28,7 @@ import { audioRelationHow } from "../../src/hosted/studio/audio/stages/bridges.t
 import { studioAudioConsentHold, studioRecordingConsent } from "../../src/hosted/studio/audio/consent.ts";
 import { addStudioRecording, STUDIO_RECORDING_MEDIA_TYPES } from "../../src/hosted/studio/audio/recordings.ts";
 import { readStudioTranscripts } from "../../src/hosted/studio/audio/transcripts.ts";
+import { closeStudioRecordingsForTest, openStudioRecordingsForTest, STUDIO_RECORDINGS_CLOSED_LINE, STUDIO_RECORDINGS_CLOSED_WORDS } from "../../src/hosted/studio/audio/recording-gate.ts";
 import type { StudioStageContext } from "../../src/hosted/studio/stages/generic.ts";
 import { STUDIO_STAGE_MODULES } from "../../src/hosted/studio/stages/index.ts";
 import { studioStageModuleFor } from "../../src/hosted/studio/stages/modules.ts";
@@ -453,6 +454,42 @@ describe("sound-only studio stage modules", () => {
     expect(JSON.stringify(pages)).toContain("Words withheld");
   });
 
+  test("closed recording holds the current take: the consent cell reads Held, the words and the upload are withheld, and a withdrawal still wins", async () => {
+    const w = await world();
+    await w.grant("person-a"); await w.grant("person-b");
+    const file = await addFile(w, AUDIO_ID, 1, "private recording");
+    await cite(w, AUDIO_ID, 1, "guest-a", "person-a"); await cite(w, AUDIO_ID, 1, "guest-b", "person-b");
+    await setRecordings(w, [{ recordingId: AUDIO_ID, file }]);
+    const transcript = { schemaVersion: 1 as const, recordingId: AUDIO_ID, recording: file, words: [{ text: "Private", startMs: 0, endMs: 300 }], text: "Private words" };
+    await writeStudioArtifact(w.db, { ...w.address, artifactId: `transcript/${AUDIO_ID}/1`, type: "transcript", baseRevision: null, content: transcript, author: { kind: "system", component: "studio.transcribe" }, origin: "transform", summary: "Transcribed.", inputs: [file], inputDigest: file.digest }, { clock: AUDIO_CLOCK });
+    const open = await STUDIO_AUDIO_STAGE_MODULES.voice!.made(await context(w, "voice"));
+    expect(table(madeBlocks(open)[0]).rows[0]![3]).toMatch(/^On record/);
+    expect(madeBlocks(open).some((block) => block.type === "read" && block.text === STUDIO_RECORDINGS_CLOSED_LINE)).toBe(false);
+
+    const at = new Date(AUDIO_NOW).toISOString();
+    expect(studioRecordingConsent(await ledgerRights(w.db, w.address), AUDIO_ID, file, at, audioPlan(), true)).toEqual({ covered: true });
+    expect(studioRecordingConsent(await ledgerRights(w.db, w.address), AUDIO_ID, file, at, audioPlan(), false)).toEqual({ covered: false, reason: "recordings_closed", withdrawnAt: null });
+
+    closeStudioRecordingsForTest(w.db);
+    expect(await STUDIO_AUDIO_STAGE_MODULES.voice!.reviewSource!(w.rt, w.address, 1, "voice")).toBeNull();
+    const made = await STUDIO_AUDIO_STAGE_MODULES.voice!.made(await context(w, "voice"));
+    const blocks = madeBlocks(made);
+    expect(blocks[0]).toEqual({ type: "read", text: STUDIO_RECORDINGS_CLOSED_LINE });
+    expect(table(blocks[1]).rows[0]![3]).toBe("Held");
+    expect(table(blocks[1]).rows[0]![4]).toBe(STUDIO_RECORDINGS_CLOSED_WORDS);
+    const uploads = blocks.find((block) => block.type === "uploads");
+    expect(uploads?.type === "uploads" && uploads.items.length > 0 && uploads.items.every((item) => item.action === null)).toBe(true);
+    expect(await readStudioTranscripts(w.db, w.address)).toEqual([{ recordingId: AUDIO_ID, withheld: "recordings_closed" }]);
+    const pages = madeBlocks(await STUDIO_AUDIO_STAGE_MODULES.pages!.made(await context(w, "pages")));
+    expect(JSON.stringify(pages)).not.toContain("Private words");
+    expect(JSON.stringify(pages)).toContain(STUDIO_RECORDINGS_CLOSED_WORDS);
+
+    await w.withdraw("person-a");
+    expect(studioRecordingConsent(await ledgerRights(w.db, w.address), AUDIO_ID, file, at, audioPlan(), false)).toMatchObject({ covered: false, reason: "rights_withdrawn" });
+    expect(table(madeBlocks(await STUDIO_AUDIO_STAGE_MODULES.voice!.made(await context(w, "voice")))[1]).rows[0]![3]).toBe("Withdrawn on 16 November");
+    openStudioRecordingsForTest(w.db);
+  });
+
   test("a removed speaker's withdrawal holds the current take, words, and review", async () => {
     const w = await world();
     await w.grant("person-a"); await w.grant("person-b");
@@ -528,10 +565,10 @@ describe("sound-only studio stage modules", () => {
     if (!set) throw new Error("recording set missing");
     const at = new Date(AUDIO_NOW).toISOString();
     const scope = { refs: [file], digests: [] };
-    expect(await studioAudioConsentHold(w.db, w.address, at, audioPlan(), scope)).toEqual({ covered: true });
+    expect(await studioAudioConsentHold(w.db, w.address, at, audioPlan(), scope, [], true)).toEqual({ covered: true });
     await w.db.transaction(async (tx) => tx.set(studioArtifactPointerPath(w.address.accountId, w.address.productionId, "recording-set"),
       { ...set.pointer, digest: digest("wrong-recording-set") }));
-    expect(await studioAudioConsentHold(w.db, w.address, at, audioPlan(), scope)).toEqual({ covered: false, reason: "rights_missing", withdrawnAt: null });
+    expect(await studioAudioConsentHold(w.db, w.address, at, audioPlan(), scope, [], true)).toEqual({ covered: false, reason: "rights_missing", withdrawnAt: null });
   });
 
   test("a renamed speaker's replacement use covers the original recorded use", async () => {
@@ -550,9 +587,9 @@ describe("sound-only studio stage modules", () => {
     plan.cast.push({ role: "known_person", id: "renamed-b", name: "Ben Reed", personId: "person-b" });
     plan.recordings.find((item) => item.id === AUDIO_ID)!.speakerIds = ["guest-a", "renamed-b"];
     const at = new Date(AUDIO_NOW).toISOString();
-    expect(studioRecordingConsent(await ledgerRights(w.db, w.address), AUDIO_ID, file, at, plan)).toEqual({ covered: true });
+    expect(studioRecordingConsent(await ledgerRights(w.db, w.address), AUDIO_ID, file, at, plan, true)).toEqual({ covered: true });
     await w.withdraw("person-b");
-    expect(studioRecordingConsent(await ledgerRights(w.db, w.address), AUDIO_ID, file, at, plan)).toEqual({ covered: true });
+    expect(studioRecordingConsent(await ledgerRights(w.db, w.address), AUDIO_ID, file, at, plan, true)).toEqual({ covered: true });
   });
 
   test("an expired superseded take does not hold the current recording set or its review copy", async () => {

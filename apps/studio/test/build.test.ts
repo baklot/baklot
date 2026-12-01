@@ -14,6 +14,7 @@ const BOARD_STYLES = /^l-board-[a-f0-9]{64}\.css$/;
 const CHECKS_STYLES = /^l-g-[a-f0-9]{64}\.css$/;
 const EDIT_STYLES = /^l-edit-[a-f0-9]{64}\.css$/;
 const WORKSPACE_STYLES = /^l-workspace-[a-f0-9]{64}\.css$/;
+const CAPABILITIES_STYLES = /^l-capabilities-[a-f0-9]{64}\.css$/;
 /** A lazy chunk: its module's name (words joined by hyphens, as `check-set`), then Bun's 8-character hash. */
 const CHUNK = /^[a-z]+(?:-[a-z]+)*-[0-9a-z]{8}\.js$/;
 let work = "";
@@ -95,8 +96,8 @@ describe("studio client build", () => {
     expect(identity.some((name) => name.startsWith("assets/images/"))).toBe(true);
     const outputs = await outputsOf(first);
     const chunks = outputs.filter((name) => CHUNK.test(name));
-    const sheets = outputs.filter((name) => SHARED_STYLES.test(name) || BOARD_STYLES.test(name) || CHECKS_STYLES.test(name) || WORKSPACE_STYLES.test(name) || EDIT_STYLES.test(name));
-    expect(sheets).toHaveLength(5);
+    const sheets = outputs.filter((name) => SHARED_STYLES.test(name) || BOARD_STYLES.test(name) || CHECKS_STYLES.test(name) || WORKSPACE_STYLES.test(name) || EDIT_STYLES.test(name) || CAPABILITIES_STYLES.test(name));
+    expect(sheets).toHaveLength(6);
     expect(outputs.filter((name) => !chunks.includes(name) && !sheets.includes(name))).toEqual([...identity, "app.css", "app.js", "boot.js", "index.html", STUDIO_PROVENANCE_FILE].sort());
     expect(chunks.some((name) => name.startsWith("archived-"))).toBe(true);
     expect(chunks.some((name) => name.startsWith("shared-"))).toBe(true);
@@ -197,6 +198,38 @@ describe("studio client build", () => {
     }
     const eager = await readFile(path.join(first, "app.js"), "utf8");
     expect(eager).toContain(`/${sheet}`);
+  }, BUILD_TIMEOUT_MS);
+
+  test("the capability pages load their own provenanced stylesheet and scripts on demand, and no eager file carries them", async () => {
+    const outputs = await outputsOf(first);
+    const sheets = outputs.filter((name) => CAPABILITIES_STYLES.test(name));
+    expect(sheets).toHaveLength(1);
+    const sheet = sheets[0]!;
+    const css = await readFile(path.join(first, sheet));
+    expect(sheet).toBe(`l-capabilities-${sha256(css).slice(7)}.css`);
+    const app = await readFile(path.join(first, "app.css"), "utf8");
+    for (const rule of [".cap-table", ".price-table", ".setup-step", ".cell-mark"]) {
+      expect(css.toString()).toContain(rule);
+      expect({ rule, inAppCss: app.includes(rule) }).toEqual({ rule, inAppCss: false });
+    }
+    expect(SHELL_HTML).not.toContain(sheet);
+    const eager = await readFile(path.join(first, "app.js"), "utf8");
+    expect(eager).toContain(`/${sheet}`);
+    // The eager files are app.js and every chunk it imports statically, followed through; each page's chunk is imported on demand.
+    const read = async (name: string) => readFile(path.join(first, name), "utf8");
+    const loaded = new Set(["app.js"]);
+    for (const name of loaded) for (const [, chunk] of (await read(name)).matchAll(/(?:from|import)"\.\/([a-z0-9-]+\.js)"/g)) loaded.add(chunk!);
+    for (const page of ["capabilities", "prices", "setup"]) {
+      const chunks = outputs.filter((name) => new RegExp(`^${page}-[0-9a-z]{8}\\.js$`).test(name));
+      expect({ page, chunks: chunks.length }).toEqual({ page, chunks: 1 });
+      expect(eager).toContain(`import("./${chunks[0]}")`);
+      expect(loaded.has(chunks[0]!)).toBe(false);
+    }
+    // The matrix's heading and the glyphs' paths are only in the lazy files.
+    for (const marker of ["What each provider can make", "Font Awesome Free"]) {
+      expect((await Promise.all(outputs.filter((name) => name.endsWith(".js") && !loaded.has(name)).map(read))).some((text) => text.includes(marker))).toBe(true);
+      for (const name of loaded) expect({ name, marker, carried: (await read(name)).includes(marker) }).toEqual({ name, marker, carried: false });
+    }
   }, BUILD_TIMEOUT_MS);
 
   test("the editorial stages load their own provenanced stylesheet before they are drawn, and app.css carries none of it", async () => {
@@ -300,7 +333,7 @@ describe("studio client build", () => {
       expect({ name, withinBudget: size <= 200_000 }).toEqual({ name, withinBudget: true });
       total += size;
     }
-    for (const stylesheet of (await outputsOf(first)).filter((name) => name === "app.css" || SHARED_STYLES.test(name) || BOARD_STYLES.test(name) || CHECKS_STYLES.test(name) || WORKSPACE_STYLES.test(name) || EDIT_STYLES.test(name))) {
+    for (const stylesheet of (await outputsOf(first)).filter((name) => name === "app.css" || SHARED_STYLES.test(name) || BOARD_STYLES.test(name) || CHECKS_STYLES.test(name) || WORKSPACE_STYLES.test(name) || EDIT_STYLES.test(name) || CAPABILITIES_STYLES.test(name))) {
       const size = (await stat(path.join(first, stylesheet))).size;
       expect({ stylesheet, withinBudget: size <= 80_000 }).toEqual({ stylesheet, withinBudget: true });
     }

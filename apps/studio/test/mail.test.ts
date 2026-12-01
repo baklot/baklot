@@ -93,6 +93,39 @@ describe("studio mail", () => {
     expect(error.message).toContain("validation_error");
   });
 
+  test("the Resend sender puts a message's idempotency key in the Idempotency-Key header, and no header when it names none", async () => {
+    const resend = createCapturedResend();
+    const sender = createResendSender({ apiKey: "re_test_key", fetch: createVendorFetchGuard([resend.mount]).fetch });
+    const mail = signInMail("73016482");
+    await sender.send({ from: MAIL_FROM, to: LISTED, ...mail, idempotencyKey: "production-1:v2:acct_reviewer" });
+    await sender.send({ from: MAIL_FROM, to: LISTED, ...mail });
+    expect(resend.requests().map((request) => request.headers["idempotency-key"])).toEqual(["production-1:v2:acct_reviewer", undefined]);
+  });
+
+  test("the Resend sender hands a message's abort signal to the request", async () => {
+    const seen: (AbortSignal | null | undefined)[] = [];
+    const sender = createResendSender({ apiKey: "re_test_key", fetch: async (_input, init) => { seen.push(init?.signal); return Response.json({ id: "sent-1" }); } });
+    const controller = new AbortController();
+    await sender.send({ from: MAIL_FROM, to: LISTED, ...signInMail("73016482"), signal: controller.signal });
+    await sender.send({ from: MAIL_FROM, to: LISTED, ...signInMail("73016482") });
+    expect(seen).toEqual([controller.signal, undefined]);
+  });
+
+  test("the captured Resend answers a key it has seen with the first result, and refuses the key on a different payload", async () => {
+    const resend = createCapturedResend();
+    const sender = createResendSender({ apiKey: "re_test_key", fetch: createVendorFetchGuard([resend.mount]).fetch });
+    const mail = signInMail("73016482");
+    const first = await sender.send({ from: MAIL_FROM, to: LISTED, ...mail, idempotencyKey: "k-1" });
+    const replay = await sender.send({ from: MAIL_FROM, to: LISTED, ...mail, idempotencyKey: "k-1" });
+    expect(replay.id).toBe(first.id);
+    expect(resend.messages()).toHaveLength(1);
+    const other: unknown = await sender.send({ from: MAIL_FROM, to: LISTED, ...signInMail("11112222"), idempotencyKey: "k-1" }).then(() => null, (error: unknown) => error);
+    expect(other).toMatchObject({ resendName: "invalid_idempotent_request", status: 409 });
+    expect(resend.messages()).toHaveLength(1);
+    await sender.send({ from: MAIL_FROM, to: LISTED, ...mail, idempotencyKey: "k-2" });
+    expect(resend.messages()).toHaveLength(2);
+  });
+
   test("the captured Resend refuses a request without a User-Agent, as Resend does", async () => {
     const resend = createCapturedResend();
     const res = await resend.mount.fetch(RESEND_ENDPOINT, {

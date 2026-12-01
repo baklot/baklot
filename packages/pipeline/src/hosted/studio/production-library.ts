@@ -7,7 +7,7 @@ import { validateAccountedOperation } from "../operation-accounting.ts";
 import { hostedOperationPath, type ProviderOperation } from "../operation-state.ts";
 import { StateConflict, type StateDatabase, type StateTransaction } from "../production-state.ts";
 import { StateValueIntegrityError } from "../state-values.ts";
-import { captureStudioAudioConsent, studioAudioReviewConsent } from "./audio/consent.ts";
+import { captureStudioAudioConsent, studioAudioReviewConsent, studioConsentLibraryDetail, type StudioConsentHeldReason } from "./audio/consent.ts";
 import { loadStudioArtifacts, readStudioArtifact } from "./artifact-store.ts";
 import { studioArtifactIndexPath, studioArtifactPointerPath, studioDigest, type StudioArtifactIndex, type StudioRuntime } from "./contract.ts";
 import type { StudioAddress } from "./controller-core.ts";
@@ -57,7 +57,7 @@ export interface StudioProductionLibraryItem {
   readonly stage: { readonly id: StageId; readonly label: string; readonly href: string } | null;
   readonly media: StudioProductionLibraryMedia;
   readonly mediaType: string;
-  readonly held: "rights_missing" | "rights_withdrawn" | null;
+  readonly held: StudioConsentHeldReason | null;
   readonly bytes: number;
   readonly durationSeconds: number | null;
 }
@@ -165,7 +165,7 @@ function itemOf(address: StudioAddress, revision: StudioRevision, media: StudioS
   return {
     artifactId: revision.artifactId, type: revision.type, revision: revision.revision, digest: revision.digest,
     kind: categoryOf(revision.type), caption: held === null ? revision.summary : revision.type === "recording" ? `Recording ${revision.artifactId.split("/")[1]} withheld` : "Media withheld", text: held === null ? text : null,
-    details: held === null ? details : [...details, held === "rights_withdrawn" ? "Consent withdrawn" : "Consent required"], createdAt: revision.createdAt,
+    details: held === null ? details : [...details, studioConsentLibraryDetail(held)], createdAt: revision.createdAt,
     model: revision.generator?.model ?? null, settledMicros, stage: stageOf(address.productionId, revision.artifactId, revision.type),
     media: { artifactId: revision.artifactId, revision: revision.revision, digest: revision.digest, kind: mediaKindOf(media.mediaType) },
     mediaType: media.mediaType, bytes: media.bytes, durationSeconds: media.durationSeconds, held,

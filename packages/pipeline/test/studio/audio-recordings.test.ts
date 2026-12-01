@@ -1,4 +1,5 @@
 import { describe, expect, spyOn, test } from "bun:test";
+import { studioRecordingsThrough } from "../../src/hosted/studio/audio/recording-gate.ts";
 import { createHash } from "node:crypto";
 import { hostedArtifactPath } from "../../src/hosted/artifact-grants.ts";
 import type { StateDatabase, StateTransaction } from "../../src/hosted/production-state.ts";
@@ -174,6 +175,7 @@ describe("recording intake", () => {
      }));
     },
    };
+   studioRecordingsThrough(db, w.db);
    await expect(addStudioRecording({ ...w.rt, db }, w.address, w.input)).rejects.toThrow("transcription write failed");
    await unchanged(w);
   } finally { await w.close(); }
