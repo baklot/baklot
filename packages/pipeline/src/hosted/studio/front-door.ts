@@ -36,6 +36,7 @@ import { readStudioDecisionPrice, studioDecisionPriceHolds, studioDecisionPriceP
 import { studioEscalationConsentMaximum, studioEscalationConsentPath, type StudioEscalationConsent } from "./escalation.ts";
 import { readAgentExecutor } from "./agent-executor.ts";
 import { assertStudioPriceFence, readStudioPreparedPrice, studioDecisionPriceUnconfirmed, studioPreparedPriceWrite, studioPriceFence, type StudioPreparedConsumes } from "./price-fence.ts";
+import { studioSendBackNotesDigest } from "./production-stage-support.ts";
 import { studioCallStartsDetailed, studioCandidateAcceptStartsDetailed, studioEditorialCandidateStartsDetailed, studioReviewRoundKey } from "./starts.ts";
 import type { StudioPricedItem } from "./ceiling-types.ts";
 import { readStudioReviewChallenge, type PreparedStudioDecision, type StudioCandidateDecisionBinding, type StudioDecisionExtraWrite, type StudioDecisionWritePreparation } from "./review.ts";
@@ -430,8 +431,10 @@ export async function studioPrepareStageDecision(rt: StudioRuntime, address: Stu
  if (member !== undefined) {
  if (quote.startsPaid) {
   ownerPrice = await readStudioDecisionPrice(rt.db, address, input.stageId, input.call);
-  if (!studioDecisionPriceHolds(ownerPrice, { stageId: input.stageId, call: input.call, choice, whatDigest: quote.whatDigest, fence: priceFence, epoch: fenced.epoch })) throw new StudioStageCallRefused("price_unconfirmed", PRICE_UNCONFIRMED);
-  consumes = { kind: "owner_price", stageId: input.stageId, call: input.call, whatDigest: quote.whatDigest, round: quote.round };
+  const notesDigest = input.call === "send_back" ? studioSendBackNotesDigest(notes) : undefined;
+  if (!studioDecisionPriceHolds(ownerPrice, { stageId: input.stageId, call: input.call, choice, whatDigest: quote.whatDigest, fence: priceFence, epoch: fenced.epoch })
+   || (input.call === "send_back" && (quote.notesDigest === undefined || quote.notesDigest !== notesDigest))) throw new StudioStageCallRefused("price_unconfirmed", PRICE_UNCONFIRMED);
+  consumes = { kind: "owner_price", stageId: input.stageId, call: input.call, whatDigest: quote.whatDigest, round: quote.round, ...(notesDigest === undefined ? {} : { notesDigest }) };
  } else consumes = { kind: "free" };
  }
  if (isStudioEditorialStage(input.stageId) && handlerCall === "send_back"
@@ -549,6 +552,7 @@ async function recordStageDecision(rt: StudioRuntime, address: StudioAddress, in
    if (consumes.kind === "owner_price") {
     const record = await readStudioDecisionPrice(reader, address, consumes.stageId, consumes.call);
     if (record === null || consumes.stageId !== input.stageId || record.whatDigest !== consumes.whatDigest || record.ceilingMicros !== preparedPrice?.ceilingMicros || record.fence !== preparedPrice.fence || record.authorizedEpoch !== decisionEpoch || record.round !== consumes.round || (record.round !== null && record.round !== round) || decisions.some((decision) => decision.stage !== reviewStage)) throw new StudioStageCallRefused("price_unconfirmed", PRICE_UNCONFIRMED);
+    if (consumes.call === "send_back" && (consumes.notesDigest === undefined || consumes.notesDigest !== studioSendBackNotesDigest(await decisionNotes(reader, address, input.stageId)))) throw new StudioStageCallRefused("price_unconfirmed", PRICE_UNCONFIRMED);
     pricedItems = record.items;
     confirmedPrice = record;
    }

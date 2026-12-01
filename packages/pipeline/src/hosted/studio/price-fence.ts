@@ -58,7 +58,7 @@ export function studioPriceFencePath(address: StudioAddress, challengeId: string
  * the owner confirmed first, and is refused where it is recorded.
  */
 export type StudioPreparedConsumes =
-  | { readonly kind: "owner_price"; readonly stageId: string; readonly call: "accept" | "send_back" | "choose"; readonly whatDigest: string; readonly round: string | null }
+  | { readonly kind: "owner_price"; readonly stageId: string; readonly call: "accept" | "send_back" | "choose"; readonly whatDigest: string; readonly round: string | null; readonly notesDigest?: string }
   | { readonly kind: "free" };
 
 /** The price a decision was prepared under: the fence of the settings it stood on, and the amount the person was shown (null where none was). */
@@ -98,11 +98,11 @@ export async function assertStudioPriceCeiling(tx: StateTransaction, rt: StudioR
 }
 
 function consumesOf(value: unknown): StudioPreparedConsumes | undefined {
-  const item = value as { readonly kind?: unknown; readonly stageId?: unknown; readonly call?: unknown; readonly whatDigest?: unknown; readonly round?: unknown } | null;
+  const item = value as { readonly kind?: unknown; readonly stageId?: unknown; readonly call?: unknown; readonly whatDigest?: unknown; readonly round?: unknown; readonly notesDigest?: unknown } | null;
   if (item === null || typeof item !== "object") return undefined;
   if (item.kind === "free") return { kind: "free" };
   if (item.kind === "owner_price" && typeof item.stageId === "string" && typeof item.whatDigest === "string" && (item.round === null || typeof item.round === "string") && (item.call === "accept" || item.call === "send_back" || item.call === "choose")) {
-    return { kind: "owner_price", stageId: item.stageId, call: item.call, whatDigest: item.whatDigest, round: item.round };
+    return { kind: "owner_price", stageId: item.stageId, call: item.call, whatDigest: item.whatDigest, round: item.round, ...(typeof item.notesDigest === "string" ? { notesDigest: item.notesDigest } : {}) };
   }
   return undefined;
 }

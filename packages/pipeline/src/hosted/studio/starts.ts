@@ -14,6 +14,7 @@ import { AGENT_WORK_ATTEMPT_LIMIT } from "./agent-answers.ts";
 import { readStageAgentState } from "./agent-records.ts";
 import { isStudioEditorialStage, STUDIO_EDITORIAL_PRICE_LINE } from "./call-budget.ts";
 import { readStudioWorkFence } from "./resume-hold.ts";
+import { readStudioDecisionNotes, studioSendBackNotesDigest } from "./production-stage-support.ts";
 import type { StudioAgentWorkRecord } from "../../../../core/src/studio/agent-work.ts";
 
 /** Work actually started by one call, including separately priced hosted-agent work. */
@@ -157,6 +158,7 @@ export interface StudioStageStartsDetail {
   */
  readonly whatDigest?: { readonly accept: string; readonly sendBack: string };
  readonly pricedWork?: { readonly accept: StudioCallWork; readonly sendBack: StudioCallWork };
+ readonly sendBackNotesDigest?: string;
  readonly quoteWorkId?: string;
  readonly quoteExecutor?: AgentExecutorChoice;
 }
@@ -260,9 +262,9 @@ export async function studioStageRoundKey(reader: StudioReader, address: StudioA
  return humanStage === undefined ? null : studioReviewRoundKey(reader, address, humanStage);
 }
 
-function whatDigestOf(address: StudioAddress, epoch: string | null, stageId: CreativeStation | null, call: Call, priced: StudioCallWork, work: StudioCallStartWork): string {
+function whatDigestOf(address: StudioAddress, epoch: string | null, stageId: CreativeStation | null, call: Call, priced: StudioCallWork, work: StudioCallStartWork, notesDigest?: string): string {
  const items = priced.items.map(({ maximumMicros: _amount, ...item }) => item);
- return studioDigest({ productionId: address.productionId, confirmedBy: address.accountId, epoch, stage: stageId, call, choice: null, round: priced.round, stages: work.stages, items, uncapped: work.uncapped, withheld: work.withheld });
+ return studioDigest({ productionId: address.productionId, confirmedBy: address.accountId, epoch, stage: stageId, call, choice: null, round: priced.round, stages: work.stages, items, uncapped: work.uncapped, withheld: work.withheld, ...(notesDigest === undefined ? {} : { notesDigest }) });
 }
 /** The id the preview gives the call the owner has not yet made. */
 const PREVIEW_CALL_ID = "call_preview";
@@ -504,13 +506,14 @@ export async function studioCallStartsDetailed(rt: StudioRuntime, address: Studi
  if (none(plans.accept) && none(plans.sendBack) && !editorialNoSend) return null;
  const spend = await readStudioProductionSpend(rt.db, address);
  const detail = await studioStageStartsDetailed(rt, address, plans, { budgetMicros: spend.budgetMicros, spentMicros: spend.spentMicros });
- const [round, fence] = await Promise.all([studioStageRoundKey(rt.db, address, stageId), readStudioWorkFence(rt.db, address)]);
+ const [round, fence, notes] = await Promise.all([studioStageRoundKey(rt.db, address, stageId), readStudioWorkFence(rt.db, address), readStudioDecisionNotes(rt.db, address, stageId)]);
+ const sendBackNotesDigest = studioSendBackNotesDigest(notes);
  const pricedWork = detail?.pricedWork === undefined ? undefined : {
   accept: { ...detail.pricedWork.accept, round }, sendBack: { ...detail.pricedWork.sendBack, round },
  };
  const identified = detail === null || pricedWork === undefined ? detail : {
-  ...detail, pricedWork, whatDigest: {
-  accept: whatDigestOf(address, fence.epoch, stageId, "accept", pricedWork.accept, plans.accept), sendBack: whatDigestOf(address, fence.epoch, stageId, "send_back", pricedWork.sendBack, plans.sendBack),
+  ...detail, pricedWork, sendBackNotesDigest, whatDigest: {
+  accept: whatDigestOf(address, fence.epoch, stageId, "accept", pricedWork.accept, plans.accept), sendBack: whatDigestOf(address, fence.epoch, stageId, "send_back", pricedWork.sendBack, plans.sendBack, sendBackNotesDigest),
   }
  };
  if (!editorialNoSend) return identified;

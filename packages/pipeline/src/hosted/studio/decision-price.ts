@@ -17,11 +17,12 @@ import { assertStudioWorkActive, readStudioWorkFence } from "./resume-hold.ts";
 import { studioDigest, type StudioPerson, type StudioRuntime } from "./contract.ts";
 import type { StudioAddress, StudioReader } from "./controller-core.ts";
 import { assertStudioPriceFence, studioPriceFence } from "./price-fence.ts";
+import { readStudioDecisionNotes, studioSendBackNotesDigest } from "./production-stage-support.ts";
 import { StudioStageCallRefused } from "./stage-calls.ts";
 import { readStudioStageCallView, studioExactMoney, type StageId, type StudioPriceConfirmation, type StudioPriceConfirmations, type StudioStageViewOptions } from "./stage-view.ts";
 import type { StudioPricedItem } from "./ceiling-types.ts";
 import { STUDIO_GATE_RELEASE } from "./release-data.ts";
-import { studioCallStartsDetailed, studioReviewRoundKey, studioStageRoundKey, type StudioCallCeiling, type StudioStageStartsDetail } from "./starts.ts";
+import { studioCallStartsDetailed, studioReviewRoundKey, studioStageRoundKey, studioStartsDigest, type StudioCallCeiling, type StudioStageStartsDetail } from "./starts.ts";
 // The stage modules load this module through the stage view: they are loaded where a choice is priced.
 import type { StudioReads } from "./views.ts";
 
@@ -73,6 +74,8 @@ export interface StudioDecisionPriceQuote {
   readonly whatDigest: string;
   readonly round: string | null;
   readonly items: readonly StudioPricedItem[];
+  readonly notesDigest?: string;
+  readonly startsDigest?: string;
   readonly ceiling: StudioCallCeiling;
   readonly choice: string | null;
   /** The line the owner's page printed for the call, when it printed one. */
@@ -117,6 +120,8 @@ export async function studioDecisionPriceQuote(rt: StudioRuntime, address: Studi
     whatDigest: detail?.whatDigest?.[which] ?? studioDigest(null),
     round: detail?.pricedWork?.[which].round ?? null,
     items: detail?.pricedWork?.[which].items ?? [],
+    ...(which === "sendBack" && detail?.sendBackNotesDigest !== undefined ? { notesDigest: detail.sendBackNotesDigest } : {}),
+    ...(detail === null ? {} : { startsDigest: studioStartsDigest(detail) }),
     ceiling: detail?.ceilings[which] ?? null,
     choice: null,
     line: detail?.starts[which]?.line ?? null,
@@ -166,7 +171,7 @@ export async function confirmStudioDecisionPrice(rt: StudioRuntime, address: Stu
   const quote = await studioDecisionPriceQuote(rt, address, { stageId: input.stageId, call: input.call, choice: input.choice, reads: input.options.reads });
   if (!quote.startsPaid) throw new StudioStageCallRefused("not_eligible", "This call starts no paid work, so there is no price to confirm.");
   if (typeof quote.ceiling !== "number") throw new StudioStageCallRefused("not_eligible", quote.line ?? STUDIO_DECISION_PRICE_NOT_ELIGIBLE, quote.line ?? STUDIO_DECISION_PRICE_NOT_ELIGIBLE);
-  if (input.call !== "choose" && quote.ceiling !== shown) throw new StudioStageCallRefused("price_changed", "the price this call showed has changed");
+  if (input.call !== "choose" && (quote.ceiling !== shown || quote.startsDigest !== view.startsDigest)) throw new StudioStageCallRefused("price_changed", "the price this call showed has changed");
   const record: StudioDecisionPrice = {
     format: STUDIO_DECISION_PRICE_FORMAT, stageId: input.stageId, call: input.call, choice: input.choice, whatDigest: quote.whatDigest,
     round: quote.round, items: quote.items,
@@ -179,6 +184,9 @@ export async function confirmStudioDecisionPrice(rt: StudioRuntime, address: Stu
     await assertStudioPriceFence(tx, address, priceFence);
     const round = input.call === "choose" ? await studioReviewRoundKey(tx, address, "escalation") : await studioStageRoundKey(tx, address, input.stageId);
     if (round !== quote.round) throw new StudioStageCallRefused("view_changed", "the review round changed while the price was being read");
+    if (input.call === "send_back" && (quote.notesDigest === undefined || studioSendBackNotesDigest(await readStudioDecisionNotes(tx, address, input.stageId)) !== quote.notesDigest)) {
+      throw new StudioStageCallRefused("view_changed", "the send-back notes changed while the price was being read");
+    }
     tx.set(path, record);
   });
   return { ceilingMicros: quote.ceiling };

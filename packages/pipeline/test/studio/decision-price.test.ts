@@ -88,13 +88,15 @@ async function record(world: SourcesWorld, challengeId: string) {
 
 function observed(db: StateDatabase): { db: StateDatabase; writes: string[] } {
   const writes: string[] = [];
-  return { writes, db: {
-    get: db.get.bind(db), listActions: db.listActions.bind(db),
-    transaction: <T>(body: (tx: StateTransaction) => Promise<T>) => db.transaction((tx) => body({
-      get: tx.get.bind(tx), create: (path, value) => { writes.push(path); tx.create(path, value); },
-      set: (path, value) => { writes.push(path); tx.set(path, value); }, delete: (path) => { writes.push(path); tx.delete(path); },
-    })),
-  } };
+  return {
+    writes, db: {
+      get: db.get.bind(db), listActions: db.listActions.bind(db),
+      transaction: <T>(body: (tx: StateTransaction) => Promise<T>) => db.transaction((tx) => body({
+        get: tx.get.bind(tx), create: (path, value) => { writes.push(path); tx.create(path, value); },
+        set: (path, value) => { writes.push(path); tx.set(path, value); }, delete: (path) => { writes.push(path); tx.delete(path); },
+      })),
+    }
+  };
 }
 
 describe("owner prices for member decisions", () => {
@@ -224,6 +226,24 @@ describe("owner prices for member decisions", () => {
     await expect(prepare(world, "send_back")).rejects.toMatchObject({ code: "price_unconfirmed" });
   });
 
+  test("a second note on the same shot requires a new Send back confirmation", async () => {
+    const world = await sourcesWorld();
+    const ownerPage = await readStudioStageView(world.rt, ADDRESS, owner, "sources", world.options);
+    const block = ownerPage.made.kind === "table" ? ownerPage.made.blocks.find((item) => item.type === "stills") : undefined;
+    const still = block?.type === "stills" ? block.cards.find((card) => card.shotId === "SH02")?.still : null;
+    if (!still) throw new Error("SH02 still missing");
+    const anchor = { kind: "object" as const, objectId: "SH02", digest: still.digest };
+    await studioPinStageNote(world.rt, ADDRESS, { person: owner, stageId: "sources", viewDigest: ownerPage.viewDigest, body: "Change the light.", anchor, expectedEpoch: null }, world.options);
+    await confirm(world, "send_back");
+    const old = await readStudioDecisionPrice(world.db, ADDRESS, "sources", "send_back");
+    const member = await memberView(world);
+    await studioPinStageNote(world.rt, ADDRESS, { person: APPROVER, stageId: "sources", viewDigest: member.viewDigest, body: "Change the expression too.", anchor, expectedEpoch: null, access: world.access, ownerAgentGrants: noGrants }, world.options);
+    const refreshed = await readStudioStageView(world.rt, ADDRESS, owner, "sources", world.options);
+    expect(refreshed.call).toMatchObject({ kind: "decide", priceConfirmation: { sendBack: { state: "needed" } } });
+    expect((await studioCallStartsDetailed(world.rt, ADDRESS, "sources"))?.whatDigest?.sendBack).not.toBe(old?.whatDigest);
+    await expect(prepare(world, "send_back")).rejects.toMatchObject({ code: "price_unconfirmed" });
+  });
+
   test("a screener records only after confirmation and the stills use that decision budget", async () => {
     const { db, release } = await seedWorld({ ownerAccountId: ACCOUNT });
     await db.transaction(async (tx) => {
@@ -238,10 +258,15 @@ describe("owner prices for member decisions", () => {
     const sourceDigest = `sha256:${createHash("sha256").update(sourceBytes).digest("hex")}`;
     const base = studioRuntime(db, release);
     const media = base.media!;
-    const rt = { ...base, media: { ...media, store: { ...media.store,
-      stat: async (_address: unknown, digest: string) => digest === sourceDigest ? { digest, bytes: sourceBytes.length, mediaType: "application/json", durationSeconds: null } : null,
-      readRange: async (_address: unknown, digest: string, range: { start: number; end: number }) => digest === sourceDigest ? sourceBytes.subarray(range.start, range.end + 1) : null,
-    } } };
+    const rt = {
+      ...base, media: {
+        ...media, store: {
+          ...media.store,
+          stat: async (_address: unknown, digest: string) => digest === sourceDigest ? { digest, bytes: sourceBytes.length, mediaType: "application/json", durationSeconds: null } : null,
+          readRange: async (_address: unknown, digest: string, range: { start: number; end: number }) => digest === sourceDigest ? sourceBytes.subarray(range.start, range.end + 1) : null,
+        }
+      }
+    };
     const options = { reads: { release, agentGrants: [] }, hasPasskey: true, timeZone: "UTC" };
     for (const [gate, authority] of [["plan", "instrument"], ["plan", "agent"], ["board", "instrument"], ["animatic", "instrument"], ["greenlight", "instrument"]] as const) {
       await runGate(db, release, INTENT_UNIT, gate, authority);

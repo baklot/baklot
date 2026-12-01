@@ -7,13 +7,13 @@ import type { StudioReviewSource } from "../../../../core/src/studio/review-medi
 import type { StudioReviewDecision } from "../../../../core/src/studio/review.ts";
 import { readStudioArtifact } from "./artifact-store.ts";
 import { studioAnchorShot } from "./anchors.ts";
-import { shotUnit, studioSubjectKey, type StudioRuntime } from "./contract.ts";
-import type { StudioAddress } from "./controller-core.ts";
+import { shotUnit, studioDigest, studioSubjectKey, type StudioRuntime } from "./contract.ts";
+import type { StudioAddress, StudioReader } from "./controller-core.ts";
 import type { StudioProductionRead, StudioProductionShotRead } from "./production-read.ts";
 import { StudioReelUnavailable, studioReelPlan, studioReelReviewSource } from "./reels.ts";
 import { studioCurrentVersion, type StudioReviewState } from "./review.ts";
 import { studioMediaRef } from "./media-store.ts";
-import { noteStates, readStageCalls, readStageCallsHead, readStageNoteSends, readStageNotes, readStageNotesHead, type StageId } from "./stage-calls.ts";
+import { noteStates, readStageCalls, readStageCallsHead, readStageNoteSends, readStageNotes, readStageNotesHead, type StageId, type StudioNoteState } from "./stage-calls.ts";
 import { CHECK_WORDS, measurementReason } from "./check-words.ts";
 import type { StudioMadeBy, StudioMediaRef } from "./stage-view.ts";
 import type { StudioStageContext } from "./stages/generic.ts";
@@ -111,13 +111,21 @@ export function checkLineOf(entry: StudioProductionShotRead["checks"][number]): 
   return words === "" ? `${label}: ${head}` : `${label}: ${head} ${words}`;
 }
 
+/** The same ordinary notes used to construct and sign a send-back decision. */
+export async function readStudioDecisionNotes(db: StudioReader, address: StudioAddress, stageId: StageId): Promise<readonly StudioNoteState[]> {
+  const [noteHead, callHead] = await Promise.all([readStageNotesHead(db, address, stageId), readStageCallsHead(db, address, stageId)]);
+  const [records, calls] = await Promise.all([readStageNotes(db, address, stageId, noteHead), readStageCalls(db, address, stageId, callHead)]);
+  return noteStates(records.filter(({ note }) => note.target === undefined), await readStageNoteSends(db, address, stageId, calls));
+}
+
+/** Bind each open note's identity, anchor and exact text, in the order used in the signed decision. */
+export function studioSendBackNotesDigest(notes: readonly StudioNoteState[]): string {
+  return studioDigest(notes.filter(({ state }) => state === "open").map(({ note }) => ({ id: note.id, anchor: note.anchor, body: note.body })));
+}
+
 /** The shots a stage's open notes are pinned to. A note on part of a picture is an edit; any other pin asks for the whole again. */
 export async function notedShotsOf(ctx: Pick<StudioStageContext, "rt" | "address">, stageId: StageId): Promise<ReadonlyMap<string, "region" | "whole">> {
-  const { db } = ctx.rt;
-  const noteHead = await readStageNotesHead(db, ctx.address, stageId);
-  const callHead = await readStageCallsHead(db, ctx.address, stageId);
-  const [records, calls] = await Promise.all([readStageNotes(db, ctx.address, stageId, noteHead), readStageCalls(db, ctx.address, stageId, callHead)]);
-  const notes = noteStates(records.filter(({ note }) => note.target === undefined), await readStageNoteSends(db, ctx.address, stageId, calls));
+  const notes = await readStudioDecisionNotes(ctx.rt.db, ctx.address, stageId);
   const shots = new Map<string, "region" | "whole">();
   for (const { note, state } of notes) {
     if (state !== "open" || note.anchor === null) continue;
