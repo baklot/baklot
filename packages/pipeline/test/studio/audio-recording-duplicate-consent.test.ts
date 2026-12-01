@@ -2,6 +2,7 @@ import { expect, test } from "bun:test";
 import type { StateDatabase, StateTransaction } from "../../src/hosted/production-state.ts";
 import { loadStudioArtifacts } from "../../src/hosted/studio/artifact-store.ts";
 import { addStudioRecording } from "../../src/hosted/studio/audio/recordings.ts";
+import { studioArtifactPointerPath } from "../../src/hosted/studio/contract.ts";
 import { listStudioRights, recordStudioRights, studioRightsIndexPath } from "../../src/hosted/studio/rights-ledger.ts";
 import { audioRecordingFixture } from "./fixtures/audio-recording.ts";
 
@@ -40,25 +41,35 @@ test("a withdrawal of the duplicate's cited grant after its read holds the answe
  try {
   const usesBefore = await listStudioRights(w.db, w.address.accountId, productionLayer(w.address.productionId));
   const artifactsBefore = await loadStudioArtifacts(w.db, w.address, ["recording", "recording-set"]);
-  let armed = true, fired = false;
-  // Withdraw the cited grant in the first transaction that carries the duplicate's final check, after its read and before that check.
+  let fired = false, readDuplicateSet = false;
+  const setPointer = studioArtifactPointerPath(w.address.accountId, w.address.productionId, "recording-set");
+  // previousSetRevision reads the historic set after identifying the duplicate.
+  // Withdraw immediately before the next transaction, without inspecting its callback.
   const db: StateDatabase = {
-   get: w.db.get.bind(w.db),
+   async get<T>(path: string): Promise<T | null> {
+    if (path === setPointer && new Error().stack?.includes("previousSetRevision")) readDuplicateSet = true;
+    const value = await w.db.get<T>(path);
+    return value;
+   },
    listActions: w.db.listActions.bind(w.db),
    async transaction<T>(body: (tx: StateTransaction) => Promise<T>): Promise<T> {
-    const text = body.toString();
-    if (!armed || fired || !(text.includes("studioRecordingConsent") || text.includes("studioArtifactFence"))) return w.db.transaction(body);
-    fired = true;
-    await w.withdraw();
+    if (!fired && readDuplicateSet) {
+     fired = true;
+     await w.withdraw();
+    }
     return w.db.transaction(body);
    },
   };
-  await expect(addStudioRecording({ ...w.rt, db }, w.address, w.input)).rejects.toMatchObject({
+  const result = await addStudioRecording({ ...w.rt, db }, w.address, w.input).then(
+   (value) => ({ value, error: null }),
+   (error: unknown) => ({ value: null, error }),
+  );
+  expect(fired).toBe(true);
+  expect(result.error).toMatchObject({
    code: "consent_withdrawn",
    line: "This is the file whose consent was withdrawn on 16 November. It stays held. Record it again and add the new file.",
   });
-  expect(fired).toBe(true);
-  armed = false;
+  expect(result.value).toBeNull();
   expect(await loadStudioArtifacts(w.db, w.address, ["recording", "recording-set"])).toEqual(artifactsBefore);
   expect(await listStudioRights(w.db, w.address.accountId, productionLayer(w.address.productionId))).toEqual(usesBefore);
   const grants = await listStudioRights(w.db, w.address.accountId, [layer]);

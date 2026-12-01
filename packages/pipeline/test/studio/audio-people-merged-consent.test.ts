@@ -1,8 +1,8 @@
 import { describe, expect, test } from "bun:test";
 import { assertStudioConsentFence, prepareStudioDecisionConsent, STUDIO_RECORDING_HELD_LINE } from "../../src/hosted/studio/audio/consent-fence.ts";
-import { studioDigest, studioHeadPath } from "../../src/hosted/studio/contract.ts";
-import { writeStudioLayerArtifacts } from "../../src/hosted/studio/scope-store.ts";
-import { readStageBinding, readStageCalls, readStageCallsHead, readStageNotesHead, recordStageCall, stageCallFence, studioStageDecisionSubject, type StudioStageCallView } from "../../src/hosted/studio/stage-calls.ts";
+import { studioArtifactRevisionPath, studioDigest, studioHeadPath } from "../../src/hosted/studio/contract.ts";
+import { readStudioLayerArtifact, studioLayerArtifactRevisionPath, writeStudioLayerArtifacts } from "../../src/hosted/studio/scope-store.ts";
+import { readStageBinding, readStageCalls, readStageCallsHead, readStageNotesHead, recordStageCall, stageCallFence, studioStageBindingOf, studioStageDecisionSubject, type StudioStageCallView } from "../../src/hosted/studio/stage-calls.ts";
 import { loadStudioStageRegistry } from "../../src/hosted/studio/stage-registry.ts";
 import { AUDIO_CLOCK, AUDIO_NOW, audioRecordingFixture } from "./fixtures/audio-recording.ts";
 import { inheritedRecordingPlan } from "./fixtures/audio-plan-lineage.ts";
@@ -37,7 +37,7 @@ describe("an ordinary People acceptance on a merged stage", () => {
    await recordStageCall(w.rt, w.address, { person: w.person, call: "accept", clientViewDigest: view.viewDigest, view });
    expect((await readStageCalls(w.db, w.address, "people")).map((call) => call.call)).toEqual(["accept"]);
    const subject = await studioStageDecisionSubject(w.rt, w.address, view);
-   expect(subject.layered?.map((source) => source.layer.kind)).toEqual(["project"]);
+   expect(subject.sources?.map((source) => source.layer.kind)).toEqual(["project"]);
   } finally { await w.close(); }
  });
 
@@ -56,6 +56,70 @@ describe("an ordinary People acceptance on a merged stage", () => {
    await expect(recordStageCall(w.rt, w.address, { person: w.person, call: "accept", clientViewDigest: view.viewDigest, view })).rejects.toMatchObject({
     code: "not_ready", line: STUDIO_RECORDING_HELD_LINE,
    });
+   expect(await readStageCalls(w.db, w.address, "people")).toEqual([]);
+  } finally { await w.close(); }
+ });
+
+ test("an incomplete copied source holds the People call", async () => {
+  const w: AudioWorld = await audioRecordingFixture();
+  try {
+   await writeStudioLayerArtifacts(w.db, w.address.accountId, [{
+    lineage: { from: "human_input" }, layer: projectLayer, artifactId: "cast", type: "cast", baseRevision: null, content: otherCast,
+    author: w.person, origin: "human_edit", summary: "Project cast",
+   }], { clock: AUDIO_CLOCK });
+   const shared = await readStudioLayerArtifact(w.db, w.address.accountId, projectLayer, "cast");
+   if (!shared) throw new Error("project cast missing");
+   const copy = { productionId: w.address.productionId, artifactId: "cast", revision: 999, digest: studioDigest("missing copy") };
+   await w.db.transaction(async (tx) => tx.set(studioLayerArtifactRevisionPath(w.address.accountId, projectLayer, "cast", 1), {
+    ...shared.revision, origin: "change_request", proposalId: "share-test",
+    inputs: [{ artifactId: copy.artifactId, revision: copy.revision, digest: copy.digest }], copiedFrom: copy,
+   }));
+   await w.db.transaction(async (tx) => tx.delete(studioHeadPath(w.address.accountId, w.address.productionId)));
+   const view = await peopleView(w);
+   const subject = await studioStageDecisionSubject(w.rt, w.address, view);
+   expect(subject.sources?.find((source) => source.layer.kind === "project")?.complete).toBe(false);
+   await expect(recordStageCall(w.rt, w.address, { person: w.person, call: "accept", clientViewDigest: view.viewDigest, view }))
+    .rejects.toMatchObject({ code: "not_ready", line: STUDIO_RECORDING_HELD_LINE });
+   expect(await readStageCalls(w.db, w.address, "people")).toEqual([]);
+  } finally { await w.close(); }
+ });
+
+ test("a project source with a tampered stored digest holds", async () => {
+  const w: AudioWorld = await audioRecordingFixture();
+  try {
+   await writeStudioLayerArtifacts(w.db, w.address.accountId, [{
+    lineage: { from: "human_input" }, layer: projectLayer, artifactId: "cast", type: "cast", baseRevision: null, content: otherCast,
+    author: w.person, origin: "human_edit", summary: "Project cast",
+   }], { clock: AUDIO_CLOCK });
+   await w.db.transaction(async (tx) => tx.delete(studioHeadPath(w.address.accountId, w.address.productionId)));
+   const view = await peopleView(w);
+   const subject = await studioStageDecisionSubject(w.rt, w.address, view);
+   const fence = await prepareStudioDecisionConsent(w.rt, w.address, subject);
+   const path = studioLayerArtifactRevisionPath(w.address.accountId, projectLayer, "cast", 1);
+   const shared = await w.db.get<Record<string, unknown>>(path);
+   if (!shared) throw new Error("project cast missing");
+   await w.db.transaction(async (tx) => tx.set(path, { ...shared, digest: studioDigest("tampered project digest") }));
+   await expect(w.db.transaction((tx) => assertStudioConsentFence(tx, w.address, at, fence)))
+    .rejects.toMatchObject({ name: "StudioConsentHeld", reason: "rights_missing" });
+   expect(await readStageCalls(w.db, w.address, "people")).toEqual([]);
+  } finally { await w.close(); }
+ });
+
+ test("a primary without source rows is checked against its stored production digest", async () => {
+  const w: AudioWorld = await audioRecordingFixture();
+  try {
+   await w.db.transaction(async (tx) => tx.delete(studioHeadPath(w.address.accountId, w.address.productionId)));
+   const original = await peopleView(w);
+   const primary = original.binding.artifacts.find((item) => item.artifactId === "cast");
+   if (!primary) throw new Error("People primary missing");
+   const binding = studioStageBindingOf(original.binding.artifacts.map((item) => item === primary ? { ...item, digest: studioDigest("wrong production digest") } : item), original.binding.evidence);
+   const [calls, notes] = await Promise.all([readStageCallsHead(w.db, w.address, "people"), readStageNotesHead(w.db, w.address, "people")]);
+   const view = { ...original, binding, viewDigest: studioDigest({ stageId: "people", binding }), fence: stageCallFence(binding, calls, notes, original.fence.source) };
+   const subject = await studioStageDecisionSubject(w.rt, w.address, view);
+   expect(subject.refs).toContainEqual({ ...primary, digest: studioDigest("wrong production digest") });
+   expect(await w.db.get(studioArtifactRevisionPath(w.address.accountId, w.address.productionId, primary.artifactId, primary.revision))).not.toBeNull();
+   await expect(recordStageCall(w.rt, w.address, { person: w.person, call: "accept", clientViewDigest: view.viewDigest, view }))
+    .rejects.toMatchObject({ code: "not_ready", line: STUDIO_RECORDING_HELD_LINE });
    expect(await readStageCalls(w.db, w.address, "people")).toEqual([]);
   } finally { await w.close(); }
  });
