@@ -103,12 +103,14 @@ describe("an inherited cast edit with no recording content", () => {
     { name: "cites a digest the replaced revision does not have", fields: { inputs: [{ artifactId: "cast", revision: 1, digest: studioDigest("not-the-base") }] } },
     { name: "cites a revision that does not exist", fields: { parentRevision: 9, baseDigest: studioDigest("missing"), inputs: [{ artifactId: "cast", revision: 9, digest: studioDigest("missing") }] } },
     { name: "cites another artifact's revision", fields: { inputs: [{ artifactId: "script", revision: 1, digest: first.digest }] } },
-    { name: "is typed as a recording", fields: { type: "recording" } },
    ];
    for (const item of cases) {
     await w.db.transaction(async (tx) => tx.set(path, { ...second, ...item.fields }));
     expect({ name: item.name, consent: await consentOf(w, scope) }).toEqual({ name: item.name, consent: { covered: false, reason: "rights_missing", withdrawnAt: null } });
    }
+   // A revision retyped so that it disagrees with its pointer does not load at all: the layer loader refuses it before any consent is read.
+   await w.db.transaction(async (tx) => tx.set(path, { ...second, type: "recording" }));
+   await expect(consentOf(w, scope)).rejects.toThrow("shared artifact revision is missing or mismatched");
    await w.db.transaction(async (tx) => tx.set(path, second));
    expect(await consentOf(w, scope)).toEqual({ covered: true });
   } finally { await w.close(); }

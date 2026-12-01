@@ -17,9 +17,10 @@ import { readStudioArtifact, studioArtifactFence, StudioArtifactRefused } from "
 import { productionMedium, readStudioCommission } from "./commission-store.ts";
 import { prepareStudioListeningAcceptance } from "./audio/acceptance-order.ts";
 import { prepareStudioDecisionConsent, STUDIO_RECORDING_HELD_LINE, StudioConsentFenceMoved, StudioConsentHeld, withStudioConsentClearance, writeStudioDecision, type StudioDecisionSubject } from "./audio/consent-fence.ts";
+import type { StudioAudioPlanSource } from "./audio/plan-provenance.ts";
 import { studioDigest, type StudioArtifactSnapshot, type StudioAssertionVerifier, type StudioPerson, type StudioRuntime } from "./contract.ts";
 import { iso, nowOf, readStudioHead, type StudioAddress, type StudioReader } from "./controller-core.ts";
-import { readStudioProductionView, type StudioProductionView } from "./controller.ts";
+import { loadStudioBindingState, readStudioProductionView, type StudioProductionView } from "./controller.ts";
 import { studioEvidenceNodes } from "./graph.ts";
 import { prepareStudioStudyRequest, studioStudyForCall } from "./study-request.ts";
 import { STUDIO_INSTRUMENTS, studioCheckOnStage, studioInstrumentOnStage } from "./instruments/index.ts";
@@ -33,7 +34,7 @@ import { prepareStudioActJournal, type StudioActToken } from "./act-journal-stor
 import { assertStudioWorkActive, StudioWorkStopped } from "./resume-hold.ts";
 import { readStudioReviewSource, studioReviewMediaFrom, studioViewingDigests } from "./review-media.ts";
 import { HUMAN_CURRENCY_KEYS, loadStudioReviewState, readStudioReviewChallenge, studioReviewSequence, type PreparedStudioDecision, type StudioDecisionWritePreparation } from "./review.ts";
-import { studioLayerArtifactIndexPath } from "./scope-store.ts";
+import { readStudioLayerArtifact, studioLayerArtifactIndexPath } from "./scope-store.ts";
 import { effectiveStageDefinition, loadStudioStageRegistry, studioEvidenceStation, type StudioStageScope } from "./stage-registry.ts";
 import type { StudioEscalationChoice, StudioLineLink } from "./stage-view.ts";
 import type { StudioReads } from "./views.ts";
@@ -174,7 +175,33 @@ export async function studioStageDecisionSubject(rt: StudioRuntime, address: Stu
  const current = media?.copies.find((copy) => copy.version === media.current);
  if (media && !current) throw new StudioStageCallRefused("view_changed", "The review copy changed while it was being read.");
  const reviewSource = media && current ? await studioDecisionReviewSource(rt, address, media.stageId, media.current, current.recordId) : null;
- return { refs: primary ? [primary] : [], reviewSource };
+ const sources: { readonly refs: readonly ArtifactRef[]; readonly layered: readonly StudioAudioPlanSource[] } = primary === undefined ? { refs: [], layered: [] } : await decisionSourcesOf(rt, address, primary);
+ return { refs: sources.refs, layered: sources.layered, reviewSource };
+}
+
+/**
+ * The revisions a bound artifact is made from, as its layers hold them: production revisions by ref, project revisions layer-qualified. Each row is read
+ * back and checked by digest, and a row that moved reads as a view that changed, as stage-view.ts checks the same rows. A production with no layers, or an
+ * artifact no layer holds, is its primary ref alone.
+ */
+async function decisionSourcesOf(rt: StudioRuntime, address: StudioAddress, primary: ArtifactRef): Promise<{ readonly refs: ArtifactRef[]; readonly layered: StudioAudioPlanSource[] }> {
+ const state = await loadStudioBindingState(rt.db, address, rt.release ?? STUDIO_GATE_RELEASE);
+ const rows = state.layers?.sources.get(primary.artifactId);
+ if (rows === undefined || rows.length === 0) return { refs: [primary], layered: [] };
+ const refs: ArtifactRef[] = [];
+ const layered: StudioAudioPlanSource[] = [];
+ for (const row of rows) {
+  if (row.layer.kind === "production") {
+   const own = await readStudioArtifact(rt.db, { ...address, artifactId: row.artifactId, revision: row.revision });
+   if (own === null || own.revision.digest !== row.digest) throw new StudioStageCallRefused("view_changed", "The stage changed while it was being read.");
+   refs.push({ artifactId: row.artifactId, revision: row.revision, digest: row.digest });
+  } else {
+   const original = await readStudioLayerArtifact(rt.db, address.accountId, row.layer, row.artifactId, row.revision);
+   if (original === null || original.revision.digest !== row.digest) throw new StudioStageCallRefused("view_changed", "The stage changed while it was being read.");
+   layered.push({ layer: row.layer, artifactId: row.artifactId, revision: row.revision, digest: row.digest });
+  }
+ }
+ return { refs, layered };
 }
 export interface StudioStageBindingRead { readonly binding: StudioStageBinding; readonly source: StudioStageSourceFence }
 
