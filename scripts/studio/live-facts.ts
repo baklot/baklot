@@ -26,6 +26,25 @@ export const runGcloud: GcloudRunner = async (args, timeoutMs) => {
   }
 };
 
+/** Read a deployed resource without invoking it or changing its configuration. */
+export async function describeStudioResource(input: {
+  readonly kind: "service" | "job" | "scheduler";
+  readonly name: string;
+  readonly project: string;
+  readonly region: string;
+  readonly run?: GcloudRunner;
+}): Promise<Record<string, unknown>> {
+  for (const value of [input.name, input.project, input.region]) {
+    if (!/^[a-z0-9][a-z0-9-]*$/.test(value)) throw new Error("invalid studio resource identifier");
+  }
+  const command = input.kind === "scheduler"
+    ? ["scheduler", "jobs", "describe", input.name, `--location=${input.region}`]
+    : ["run", input.kind === "service" ? "services" : "jobs", "describe", input.name, `--region=${input.region}`];
+  const raw: unknown = JSON.parse(await (input.run ?? runGcloud)([...command, `--project=${input.project}`, "--format=json"]));
+  if (!isRecord(raw)) throw new Error(`invalid ${input.kind} description`);
+  return raw;
+}
+
 /** The release key the live sweep records its refresh cursor under: the digest of the release this checkout generates. */
 export function studioReleaseKey(): string {
   return studioDigest(STUDIO_GATE_RELEASE);
