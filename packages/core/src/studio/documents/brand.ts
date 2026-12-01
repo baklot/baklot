@@ -2,7 +2,7 @@ import { z } from "zod";
 import { digestSchema, localIdSchema, nonEmptyStringSchema, positiveIntegerSchema } from "../common.ts";
 import { validateWithZod, type StudioValidationResult } from "../validation.ts";
 
-export const STUDIO_BRAND_SCHEMA_SHA256 = "af3e648c543d4e3d4114d3863215eb44d1a6f4ed266573aa54f6b126424d4ab6";
+export const STUDIO_BRAND_SCHEMA_SHA256 = "93d75ce96b15ed143e73e591a76e87c1bffd3596fb37e280dbf36802faf92c0a";
 
 const hexSchema = z.string().regex(/^#[0-9A-F]{6}$/);
 const markSchema = z.object({
@@ -13,6 +13,7 @@ const markSchema = z.object({
   backgrounds: z.array(nonEmptyStringSchema).min(1),
   minWidthPx: positiveIntegerSchema,
   clearSpace: nonEmptyStringSchema,
+  colour: nonEmptyStringSchema.optional(),
 }).strict();
 
 export const brandSchema = z.object({
@@ -37,6 +38,9 @@ export const brandSchema = z.object({
   brand.marks.forEach((mark, i) => mark.backgrounds.forEach((background, j) => {
     if (!names.has(background)) ctx.addIssue({ code: z.ZodIssueCode.custom, path: ["marks", i, "backgrounds", j], message: "Background must name a palette entry" });
   }));
+  brand.marks.forEach((mark, i) => {
+    if (mark.colour !== undefined && !names.has(mark.colour)) ctx.addIssue({ code: z.ZodIssueCode.custom, path: ["marks", i, "colour"], message: "Colour must name a palette entry" });
+  });
 });
 
 export type Brand = z.infer<typeof brandSchema>;

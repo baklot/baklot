@@ -1,6 +1,19 @@
 {
   "schemaVersion": 1,
   "fixtures": {
+    "valid-mark-colour.json": {
+      "class": "synthetic",
+      "sources": ["contracts/studio/documents/brand/valid-tellgarrow-brand.json"],
+      "assumptions": ["The brand gains a Cream palette entry and the mark names it as its single colour."],
+      "dropped": []
+    },
+    "invalid-colour-not-in-palette.json": {
+      "class": "synthetic",
+      "sources": ["contracts/studio/documents/brand/valid-tellgarrow-brand.json"],
+      "assumptions": ["The mark names a colour that is not in the palette."],
+      "dropped": [],
+      "rejects": { "layer": "mirror", "field": "marks[0].colour" }
+    },
     "valid-project-brand.json": {
       "class": "synthetic",
       "sources": ["contracts/studio/documents/brand/valid-tellgarrow-brand.json"],
