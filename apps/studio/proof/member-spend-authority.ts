@@ -202,9 +202,11 @@ export async function proveMemberSpendAuthority(stack: LaneStack): Promise<reado
     const refreshed = await stageJson<StudioStageView>(approverSession.page, `${api}/stages/sources`);
     const ownerAfter = await stageJson<StudioStageView>(stack.session.page, `${api}/stages/sources`);
     requireThat(refreshed.call.kind === "decide" && refreshed.call.note === "The owner has confirmed the price.", `the member's refreshed Sources view did not say the price was confirmed: ${JSON.stringify(refreshed.call)}; the owner's confirmations: ${JSON.stringify(ownerAfter.call.kind === "decide" ? ownerAfter.call.priceConfirmation : null)}`);
-    const accepted = await post(approverSession.page, `${api}/stages/sources/calls/prepare`, { viewDigest: refreshed.viewDigest, call: "accept" });
-    await Bun.sleep(5);
-    const second = await post(approverSession.page, `${api}/stages/sources/calls/prepare`, { viewDigest: refreshed.viewDigest, call: "accept" });
+    // Both challenges are prepared at the same instant from the same refreshed view (no sleep to order them): only one confirmation exists, so only one can be recorded.
+    const [accepted, second] = await Promise.all([
+      post(approverSession.page, `${api}/stages/sources/calls/prepare`, { viewDigest: refreshed.viewDigest, call: "accept" }),
+      post(approverSession.page, `${api}/stages/sources/calls/prepare`, { viewDigest: refreshed.viewDigest, call: "accept" }),
+    ]);
     requireThat(accepted.status === 200 && second.status === 200 && typeof accepted.body.challengeId === "string" && typeof accepted.body.webAuthnChallenge === "string" && typeof second.body.challengeId === "string" && typeof second.body.webAuthnChallenge === "string" && accepted.body.challengeId !== second.body.challengeId, `Sources did not prepare two challenges: ${JSON.stringify({ accepted, second })}`);
     const firstAssertion = await assertPasskey(approverSession.page, accepted.body.webAuthnChallenge);
     const recorded = await post(approverSession.page, `${api}/stages/sources/calls/record`, { challengeId: accepted.body.challengeId, response: firstAssertion });
@@ -212,7 +214,7 @@ export async function proveMemberSpendAuthority(stack: LaneStack): Promise<reado
     const rejected = await post(approverSession.page, `${api}/stages/sources/calls/record`, { challengeId: second.body.challengeId, response: secondAssertion });
     const sourcesBudget = await readStudioCallBudget(db, ADDRESS, studioCallBudgetId("decision", accepted.body.challengeId));
     const secondBudget = await readStudioCallBudget(db, ADDRESS, studioCallBudgetId("decision", second.body.challengeId));
-    requireThat(recorded.status === 200 && rejected.status === 409 && sourcesBudget?.ceilingMicros === sourcesCeiling && secondBudget === null && await readStudioDecisionPrice(db, ADDRESS, "sources", "accept") === null, `Sources did not consume exactly one owner price: ${JSON.stringify({ recorded, rejected, sourcesBudget, secondBudget })}`);
+    requireThat(recorded.status === 200 && rejected.status === 409 && rejected.body.error === "price_unconfirmed" && sourcesBudget?.ceilingMicros === sourcesCeiling && secondBudget === null && await readStudioDecisionPrice(db, ADDRESS, "sources", "accept") === null, `Sources did not consume exactly one owner price: ${JSON.stringify({ recorded, rejected, sourcesBudget, secondBudget })}`);
     requireThat(screenerSession.nonLoopbackRequests().length === 0 && approverSession.nonLoopbackRequests().length === 0 && local.vendor.refused() === 0, "the member price proof made a non-loopback request");
     return [
       `screening: the screener was refused (409 price_unconfirmed) with 0 still requests; the owner confirmed ${studioExactMoney(screeningCeiling)}; the screener approved with a passkey; ${sent} stills reserved ${studioExactMoney(budget.committedMicros)} of ${studioExactMoney(screeningCeiling)} under ${budgetId}`,
