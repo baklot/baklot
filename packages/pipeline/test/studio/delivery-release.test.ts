@@ -14,7 +14,8 @@ import { loadStudioLayers } from "../../src/hosted/studio/effective.ts";
 import { readStudioLayerArtifact, sharedLayerTypes, studioLayerArtifactIndexPath, writeStudioLayerArtifacts } from "../../src/hosted/studio/scope-store.ts";
 import { MemoryStateDatabase } from "../../src/hosted/memory-state.ts";
 import { studioSharedFreezePath } from "../../src/hosted/studio/shared-freeze-path.ts";
-import { currentStudioSharedFreezeFrom, readCurrentStudioSharedFreeze, type StudioSharedFreeze } from "../../src/hosted/studio/shared-freeze.ts";
+import { currentStudioSharedFreezeFrom, readCurrentStudioSharedFreeze } from "../../src/hosted/studio/shared-freeze.ts";
+import type { StudioSharedFreeze } from "../../../core/src/studio/shared-freeze.ts";
 import { studioStageCallPath, studioStageCallsHeadPath, studioStageNotePath, studioStageNotesHeadPath } from "../../src/hosted/studio/stage-calls.ts";
 import { readStudioRelease, readStudioReleaseState } from "../../src/hosted/studio/delivery/release.ts";
 import { ensureStudioSpeakerVoiceUse } from "../../src/hosted/studio/production-rights.ts";
@@ -448,7 +449,7 @@ describe("release authority against a ready production", () => {
   const specIndex = studioArtifactIndexPath(ACCOUNT, ADDRESS.productionId, "master-spec");
   const revisionsOf = (index: StudioArtifactIndex | null) => Object.values(index?.entries ?? {}).map((entry) => entry.revision);
   const revisionsBefore = revisionsOf(await db.get<StudioArtifactIndex>(specIndex));
-  let observed: number[] | null = null;
+  let observed = null as number[] | null;
   // A plain database, as the commit-fence readers and the round openers pass: each get is its own read, so a commit can land between two of them.
   const plain = {
    get: async <T,>(path: string): Promise<T | null> => {
@@ -954,7 +955,7 @@ describe("release authority against a ready production", () => {
    tx.set(studioRightsPath(ACCOUNT, layer, grant.useId), { ...grant, status: "withdrawn", withdrawnAt: new Date().toISOString(), withdrawnBy: owner });
   });
   const blocked = await status(blockedRt);
-  const reason = (await releaseDecision.view(blockedRt, ADDRESS, owner, options().reads)).why;
+  const reason = (await releaseDecision.view(blockedRt, ADDRESS, owner, options().reads)).why ?? "";
   expect(reason).toContain("narrator");
   expect({ page: { stamp: blocked.page.status.stamp, word: blocked.page.status.word, line: blocked.page.status.line }, frame: blocked.frame }).toEqual({
    page: { stamp: "held", word: "Held", line: reason }, frame: { stamp: "held", word: "Held" },
