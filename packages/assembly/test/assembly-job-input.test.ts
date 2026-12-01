@@ -54,65 +54,68 @@ describe("assembly job input", () => {
   }, 60000);
 });
 
-/** What a filesystem that cannot clone reports. */
-const NO_CLONE: Pick<StageJobInputOps, "clone"> = { clone: async () => { throw Object.assign(new Error("clone not supported"), { code: "ENOTSUP" }); } };
+/** What a link across devices reports. */
 const CROSS_DEVICE: Pick<StageJobInputOps, "link"> = { link: async () => { throw Object.assign(new Error("cross-device link"), { code: "EXDEV" }); } };
-const withOps = (override: Partial<StageJobInputOps>, base: StageJobInputOps): StageJobInputOps => ({ ...base, ...override });
+const NO_LINK: Pick<StageJobInputOps, "link"> = { link: async () => { throw new Error("this platform must not link"); } };
 
 describe("stageJobInput", () => {
-  // The ops are injected because this host clones: the branches a Linux job takes cannot otherwise be reached here.
-  const real: StageJobInputOps = {
-    clone: async (source, destination) => fs.copyFileSync(source, destination, fs.constants.COPYFILE_FICLONE_FORCE | fs.constants.COPYFILE_EXCL),
-    link: async (source, destination) => fs.linkSync(source, destination),
-    copy: async (source, destination) => fs.copyFileSync(source, destination, fs.constants.COPYFILE_EXCL),
-  };
   const source = () => {
     const file = path.join(dir, `stage-source-${crypto.randomUUID()}`);
     fs.writeFileSync(file, "bytes");
     return file;
   };
   const dest = () => path.join(dir, `stage-dest-${crypto.randomUUID()}`);
+  // The real ops. They are made explicit only so a test can replace one.
+  const real = (): StageJobInputOps => ({
+    cloneOrCopy: async (from, to) => fs.copyFileSync(from, to, fs.constants.COPYFILE_FICLONE | fs.constants.COPYFILE_EXCL),
+    link: async (from, to) => fs.linkSync(from, to),
+    copy: async (from, to) => fs.copyFileSync(from, to, fs.constants.COPYFILE_EXCL),
+  });
 
-  test("off macOS, where the filesystem cannot clone, it hard-links", async () => {
+  test("on linux it hard-links, as before (the real call, run for real on this host)", async () => {
     const from = source(), to = dest();
-    await stageJobInput(from, to, "linux", withOps(NO_CLONE, real));
+    await stageJobInput(from, to, "linux");
     expect(fs.statSync(to).ino).toBe(fs.statSync(from).ino);
     expect(fs.statSync(to).nlink).toBe(2);
   });
 
-  test("off macOS it tries the clone before it links, and links nothing when the clone worked", async () => {
+  test("on darwin it never links: its own inode, link count 1", async () => {
     const from = source(), to = dest();
-    let linked = false;
-    await stageJobInput(from, to, "linux", withOps({ clone: real.copy, link: async () => { linked = true; } }, real));
-    expect(linked).toBe(false);
-    expect(fs.readFileSync(to, "utf8")).toBe("bytes");
-  });
-
-  test("on macOS it never links: without a clone it copies to its own inode", async () => {
-    const from = source(), to = dest();
-    await stageJobInput(from, to, "darwin", withOps({ ...NO_CLONE, link: async () => { throw new Error("a darwin stage must not link"); } }, real));
+    await stageJobInput(from, to, "darwin");
     expect(fs.statSync(to).ino).not.toBe(fs.statSync(from).ino);
     expect(fs.statSync(to).nlink).toBe(1);
     expect(fs.readFileSync(to, "utf8")).toBe("bytes");
+    const injected = dest();
+    await stageJobInput(from, injected, "darwin", { ...real(), ...NO_LINK });
+    expect(fs.readFileSync(injected, "utf8")).toBe("bytes");
   });
 
   test("off macOS a link that fails across devices falls through to a copy", async () => {
     const from = source(), to = dest();
-    await stageJobInput(from, to, "linux", withOps({ ...NO_CLONE, ...CROSS_DEVICE }, real));
+    await stageJobInput(from, to, "linux", { ...real(), ...CROSS_DEVICE });
     expect(fs.statSync(to).ino).not.toBe(fs.statSync(from).ino);
     expect(fs.readFileSync(to, "utf8")).toBe("bytes");
   });
 
-  test("an existing destination is refused in the clone, link and copy branches", async () => {
-    for (const [platform, ops] of [["darwin", real], ["linux", withOps(NO_CLONE, real)], ["darwin", withOps(NO_CLONE, real)]] as const) {
+  test("an existing destination is refused on darwin and on linux, and the file is left as it was", async () => {
+    for (const platform of ["darwin", "linux"]) {
       const from = source(), to = dest();
       fs.writeFileSync(to, "taken");
-      await expect(stageJobInput(from, to, platform, ops)).rejects.toMatchObject({ code: "EEXIST" });
+      await expect(stageJobInput(from, to, platform)).rejects.toMatchObject({ code: "EEXIST" });
       expect(fs.readFileSync(to, "utf8")).toBe("taken");
     }
   });
 
-  test("a missing source is an error, not a silent empty file", async () => {
-    await expect(stageJobInput(path.join(dir, "absent"), dest())).rejects.toMatchObject({ code: "ENOENT" });
+  test("an existing destination is refused by the copy fallback too", async () => {
+    const from = source(), to = dest();
+    fs.writeFileSync(to, "taken");
+    await expect(stageJobInput(from, to, "linux", { ...real(), ...CROSS_DEVICE })).rejects.toMatchObject({ code: "EEXIST" });
+    expect(fs.readFileSync(to, "utf8")).toBe("taken");
+  });
+
+  test("a missing source is an error in each branch", async () => {
+    for (const platform of ["darwin", "linux"]) {
+      await expect(stageJobInput(path.join(dir, "absent"), dest(), platform)).rejects.toMatchObject({ code: "ENOENT" });
+    }
   });
 });

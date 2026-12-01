@@ -118,14 +118,14 @@ export function outputLimit(toolId: string, commandId: string): number {
   return MAX_OUTPUT;
 }
 
-/** The three ways `stageJobInput` puts a file in place. A test replaces one to reach a branch this host cannot. */
+/** The ways `stageJobInput` puts a file in place. A test replaces one to reach a branch this host cannot. */
 export interface StageJobInputOps {
-  readonly clone: (source: string, destination: string) => Promise<void>;
+  readonly cloneOrCopy: (source: string, destination: string) => Promise<void>;
   readonly link: (source: string, destination: string) => Promise<void>;
   readonly copy: (source: string, destination: string) => Promise<void>;
 }
 const STAGE_OPS: StageJobInputOps = {
-  clone: (source, destination) => copyFile(source, destination, constants.COPYFILE_FICLONE_FORCE | constants.COPYFILE_EXCL),
+  cloneOrCopy: (source, destination) => copyFile(source, destination, constants.COPYFILE_FICLONE | constants.COPYFILE_EXCL),
   link: (source, destination) => link(source, destination),
   copy: (source, destination) => copyFile(source, destination, constants.COPYFILE_EXCL),
 };
@@ -135,19 +135,16 @@ function exists(error: unknown): boolean {
 
 /**
  * Stages `source` in a job directory as `destination`, which must not exist (an existing one is an error in every branch).
- * It tries a forced clone first: its own inode, nothing copied, on APFS and on Linux filesystems that clone. Failing that,
- * everywhere but macOS it hard-links, which costs nothing and has no aliasing. On macOS it never links: a hard-linked file
- * can resolve to the other link's path (measured on macOS 27.0 / APFS, one `realpath` in about 900 came back as the source's
- * path after the source was opened by its other name), which `verifiedFile` then refuses as outside the job directory. There it
- * copies. A link that fails for any reason but "exists", such as across devices, also falls through to a copy.
+ * macOS never links: a hard-linked file can resolve to the other link's path there (measured on macOS 27.0 / APFS, one
+ * `realpath` in about 900 came back as the source's path after the source was opened by its other name), which `verifiedFile`
+ * then refuses as outside the job directory. So macOS clones where the volume can (APFS) and copies where it cannot. Every other
+ * platform keeps the hard link, which has no aliasing there and costs nothing; a link that fails for any reason but "exists",
+ * such as across devices, falls back to an exclusive copy.
  */
 export async function stageJobInput(source: string, destination: string, platform: string = process.platform, ops: StageJobInputOps = STAGE_OPS): Promise<void> {
-  try { return await ops.clone(source, destination); }
+  if (platform === "darwin") return ops.cloneOrCopy(source, destination);
+  try { return await ops.link(source, destination); }
   catch (error) { if (exists(error)) throw error; }
-  if (platform !== "darwin") {
-    try { return await ops.link(source, destination); }
-    catch (error) { if (exists(error)) throw error; }
-  }
   await ops.copy(source, destination);
 }
 
