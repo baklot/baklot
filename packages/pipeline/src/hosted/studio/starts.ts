@@ -645,17 +645,3 @@ export async function studioEditorialCandidateStartsDetailed(rt: StudioRuntime, 
  };
 }
 
-/**
- * What accepting a noneditorial candidate starts: the hosted reads its revision queues, each at every attempt it is allowed. The studies
- * of a stage call are not here: they start from the owner's own accept of the stage, which is priced separately. With the connected
- * assistant as executor nothing spends, so the accept is free and this returns null.
- */
-export async function studioCandidateAcceptStartsDetailed(rt: StudioRuntime, address: StudioAddress, stageId: CreativeStation, madeBy: string | null): Promise<StudioStageStartsDetail | null> {
- if ((await readAgentExecutor(rt.db, address.accountId)).choice !== "studio") return null;
- const tasks = loadStudioAgentTasks();
- const reads = readsOf((id) => tasks[id], stageId, madeBy);
- if (reads === 0) return null;
- const work: StudioCallStartWork = { stages: [stageId], operations: [{ stageId, operationClass: "model-review", quantity: reads, attempts: AGENT_WORK_ATTEMPT_LIMIT }], agentCeilings: [], uncapped: [], withheld: [] };
- const spend = await readStudioProductionSpend(rt.db, address);
- return studioStageStartsDetailed(rt, address, { accept: work, sendBack: NO_WORK }, { budgetMicros: spend.budgetMicros, spentMicros: spend.spentMicros });
-}

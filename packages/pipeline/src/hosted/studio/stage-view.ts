@@ -62,7 +62,7 @@ import {
 import { makerAvailability } from "./stage-executor.ts";
 import { effectiveStageDefinition, loadStudioStageRegistry, studioEvidenceStation, type StudioStageRegistry, type StudioStageScope } from "./stage-registry.ts";
 import { studioStageDocumentInputs, studioStageModuleFor } from "./stages/modules.ts";
-import { studioCallStartsDetailed, studioCandidateAcceptStartsDetailed, studioEditorialCandidateStartsDetailed, studioEditorialHeldMake, studioEditorialHeldMakeStartsDetailed, studioStartsDigest, studioStartsMedia, type StudioStageStartsDetail } from "./starts.ts";
+import { studioCallStartsDetailed, studioEditorialCandidateStartsDetailed, studioEditorialHeldMake, studioEditorialHeldMakeStartsDetailed, studioStartsDigest, studioStartsMedia, type StudioStageStartsDetail } from "./starts.ts";
 import { EDITORIAL_PRICE_LINE, studioEditorialPriceAwaiting } from "./editorial/price.ts";
 import { studioPersistedTechnique } from "./made-technique.ts";
 import { readStudioStudyRouteHold } from "./study-request.ts";
@@ -1007,11 +1007,10 @@ async function startsOf(rt: StudioRuntime, address: StudioAddress, stage: StageP
   if (id === "sound-edit" && stage.status.stamp === "passed" && stage.current !== null && "call" in stage.current && stage.current.call === "accept") {
     return studioEditorialCandidateStartsDetailed(rt, address, id);
   }
-  // A noneditorial candidate's accept starts its own hosted reads, not the stage's studies: those start from the owner's own accept of the stage.
-  const candidate = stage.definition.decision === null && !["cut", "sound-edit", "picture", "mix", "titles-captions"].includes(id)
-   ? (await readStageAgentState(rt.db, address, id)).candidate : undefined;
-  if (candidate?.state === "current") return studioCandidateAcceptStartsDetailed(rt, address, id, candidate.role);
-  return stage.status.stamp === "waiting_human" ? studioCallStartsDetailed(rt, address, id) : null;
+  if (stage.status.stamp !== "waiting_human") return null;
+  // A candidate accepts a document, not the stage's separately priced media-starting call.
+  if (stage.definition.decision === null && (await readStageAgentState(rt.db, address, id)).candidate?.state === "current") return null;
+  return studioCallStartsDetailed(rt, address, id);
 }
 
 const startsMedia = studioStartsMedia;
