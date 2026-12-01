@@ -14,6 +14,62 @@ import { computeResolveCover } from "./cadence.ts";
 import type { FilmCompositionProps, RemotionShotSpec } from "./types.ts";
 import { AudioLayers } from "./AudioLayers.tsx";
 import { getComposedShotComposition } from "./compositions.tsx";
+import type { TransitionKind } from "../timeline.ts";
+
+type ShotTransitionStyle = { opacity: number; translateX: number; scale: number };
+export function transitionStyles(kind: TransitionKind, progress: number): {
+  outgoing: ShotTransitionStyle;
+  incoming: ShotTransitionStyle;
+  ground: "black" | "white";
+} {
+  const clamp = { extrapolateLeft: "clamp", extrapolateRight: "clamp" } as const;
+  const p = interpolate(progress, [0, 1], [0, 1], clamp);
+  const outgoing = { opacity: 1, translateX: 0, scale: 1 };
+  const incoming = { opacity: 1, translateX: 0, scale: 1 };
+  let ground: "black" | "white" = "black";
+  switch (kind) {
+    case "cut":
+      outgoing.opacity = p < 1 ? 1 : 0;
+      incoming.opacity = p < 1 ? 0 : 1;
+      break;
+    case "dissolve":
+      outgoing.opacity = 1 - p;
+      incoming.opacity = p;
+      break;
+    case "fade_black":
+    case "fade_white":
+      ground = kind === "fade_white" ? "white" : "black";
+      outgoing.opacity = interpolate(p, [0, 0.5, 1], [1, 0, 0], clamp);
+      incoming.opacity = interpolate(p, [0, 0.5, 1], [0, 0, 1], clamp);
+      break;
+    case "slide_left":
+    case "slide_right": {
+      const direction = kind === "slide_left" ? 1 : -1;
+      outgoing.translateX = -100 * direction * p;
+      incoming.translateX = 100 * direction * (1 - p);
+      break;
+    }
+    case "zoom_in":
+      outgoing.opacity = 1 - p;
+      outgoing.scale = 1 + 0.5 * p;
+      incoming.opacity = p;
+      break;
+  }
+  return { outgoing, incoming, ground };
+}
+
+function shotStyle(shot: RemotionShotSpec, frame: number): React.CSSProperties {
+  const incoming = shot.incomingDissolveFrames > 0
+    ? transitionStyles(shot.incomingTransitionKind ?? "dissolve", frame / shot.incomingDissolveFrames).incoming
+    : { opacity: 1, translateX: 0, scale: 1 };
+  const outgoing = shot.outgoingDissolveFrames > 0
+    ? transitionStyles(shot.outgoingTransitionKind ?? "dissolve", (frame - (shot.durationInFrames - shot.outgoingDissolveFrames)) / shot.outgoingDissolveFrames).outgoing
+    : { opacity: 1, translateX: 0, scale: 1 };
+  return {
+    opacity: Math.min(incoming.opacity, outgoing.opacity),
+    transform: `translateX(${incoming.translateX + outgoing.translateX}%) scale(${incoming.scale * outgoing.scale})`,
+  };
+}
 
 /**
  * Individual shot renderer handling trim points (inFrame, outFrame)
@@ -24,26 +80,7 @@ const ShotItem: React.FC<{
 }> = ({ shot }) => {
   const frame = useCurrentFrame();
 
-  // Handle incoming dissolve: fade in from opacity 0 to 1 over incomingDissolveFrames
-  let fadeIn = 1;
-  if (shot.incomingDissolveFrames > 0) {
-    fadeIn = interpolate(frame, [0, shot.incomingDissolveFrames], [0, 1], {
-      extrapolateLeft: "clamp",
-      extrapolateRight: "clamp",
-    });
-  }
-
-  // Handle outgoing dissolve: fade out from opacity 1 to 0 over outgoingDissolveFrames
-  let fadeOut = 1;
-  if (shot.outgoingDissolveFrames > 0) {
-    const fadeStart = shot.durationInFrames - shot.outgoingDissolveFrames;
-    fadeOut = interpolate(frame, [fadeStart, shot.durationInFrames], [1, 0], {
-      extrapolateLeft: "clamp",
-      extrapolateRight: "clamp",
-    });
-  }
-
-  const opacity = Math.min(fadeIn, fadeOut);
+  const style = shotStyle(shot, frame);
 
   if (shot.renderKind === "composed") {
     const definition = getComposedShotComposition(shot.compositionId);
@@ -52,7 +89,7 @@ const ShotItem: React.FC<{
     }
     const Component = definition.component as React.ComponentType<typeof shot.props>;
     return (
-      <AbsoluteFill style={{ opacity }}>
+      <AbsoluteFill style={style}>
         <Component {...shot.props} />
       </AbsoluteFill>
     );
@@ -60,7 +97,7 @@ const ShotItem: React.FC<{
 
   if (!shot.nativeSpeech) {
     return (
-      <AbsoluteFill style={{ opacity }}>
+      <AbsoluteFill style={style}>
         <OffthreadVideo
           src={staticFile(shot.mediaSrc)}
           startFrom={shot.inFrame}
@@ -79,7 +116,7 @@ const ShotItem: React.FC<{
   const fade = Math.min(3, Math.max(1, Math.floor(duration / 2)));
 
   return (
-    <AbsoluteFill style={{ opacity }}>
+    <AbsoluteFill style={style}>
       <OffthreadVideo
         src={staticFile(shot.mediaSrc)}
         startFrom={shot.inFrame}
@@ -113,9 +150,15 @@ export const FilmComposition: React.FC<FilmCompositionProps> = (props) => {
   // Pinned random seed for cross-thread rendering consistency. Never use Math.random().
   const seed = props.seed || "backlot-pinned-seed-0";
   const _deterministicRandomValue = random(seed);
+  const frame = useCurrentFrame();
+  const whiteGround = props.shots.some((shot) =>
+    shot.incomingTransitionKind === "fade_white" &&
+    frame >= shot.timelineStartFrame &&
+    frame < shot.timelineStartFrame + shot.incomingDissolveFrames
+  );
 
   return (
-    <AbsoluteFill style={{ backgroundColor: "black" }}>
+    <AbsoluteFill style={{ backgroundColor: whiteGround ? "white" : "black" }}>
       {/* Later entries paint above earlier ones. Track order is this array order. */}
       {props.shots.map((shot) => (
         <Sequence
@@ -199,7 +242,7 @@ export const FilmComposition: React.FC<FilmCompositionProps> = (props) => {
         style={{
           backgroundColor: "black",
           opacity: computeResolveCover(
-            useCurrentFrame(),
+            frame,
             props.timelineTotalFrames,
             props.resolveFrames,
           ),

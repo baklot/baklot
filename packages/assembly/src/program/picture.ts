@@ -33,9 +33,17 @@ export function pieceGraph(input: { readonly width: number; readonly height: num
   ].join(",");
 }
 
-/** A dissolve of `frames` frames: the last frames of one shot (`[0:v]`) and the first of the next (`[1:v]`). */
-export function dissolveGraph(input: { readonly frames: number; readonly fps: number }): string {
-  return `[0:v][1:v]xfade=transition=fade:duration=${seconds(input.frames, input.fps)}:offset=0,format=yuv420p[v]`;
+/** The ffmpeg `xfade` transition that draws each join kind: a dissolve is the plain fade, an effect is the named one. */
+const XFADE: Readonly<Record<string, string>> = {
+  dissolve: "fade", fade_black: "fadeblack", fade_white: "fadewhite", slide_left: "slideleft", slide_right: "slideright", zoom_in: "zoomin",
+};
+export type JoinGraphKind = "dissolve" | "fade_black" | "fade_white" | "slide_left" | "slide_right" | "zoom_in";
+
+/** A join of `frames` frames drawn as `kind`: the last frames of one shot (`[0:v]`) and the first of the next (`[1:v]`). */
+export function joinGraph(input: { readonly frames: number; readonly fps: number; readonly kind: JoinGraphKind }): string {
+  const transition = XFADE[input.kind];
+  if (transition === undefined) throw new Error(`unknown join kind ${input.kind}`);
+  return `[0:v][1:v]xfade=transition=${transition}:duration=${seconds(input.frames, input.fps)}:offset=0,format=yuv420p[v]`;
 }
 
 export interface TitleSpec {

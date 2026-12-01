@@ -250,7 +250,7 @@ describe("fixture F3: policy records, licences and the unit table", () => {
 
   test("the produce and deliver gate records carry exactly the gates of STUDIO_UNIT_GATES for their unit kind", () => {
     const policy = f3Policy();
-    const stationOf: Record<string, string> = { shot: "produce", audio: "produce", cut: "produce", deliver: "deliver" };
+    const stationOf: Record<string, string> = { shot: "produce", audio: "produce", passage: "produce", bridge: "produce", cut: "produce", deliver: "deliver" };
     for (const [unitKind, gates] of Object.entries(STUDIO_UNIT_GATES)) {
       const records = policy.gates.filter((gate) => gate.station === stationOf[unitKind] && gate.unitKind === unitKind);
       expect(records.map((record) => record.gate).sort(), `${unitKind} gates`).toEqual([...gates].sort());

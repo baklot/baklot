@@ -17,6 +17,11 @@ import {
  AUDIO_UNIT,
  CUT_UNIT,
  UNIT_KIND_STATION,
+ shotUnit,
+ studioMissingJoinUnits,
+ studioPassageResolve,
+ studioPassageSegments,
+ bridgeUnit,
  studioDigest,
  studioUnitOf,
  type StudioBindingState,
@@ -28,7 +33,7 @@ import {
 } from "./contract.ts";
 import { studioArtifactCurrency, studioDecisionBinding, studioEvidenceNodes, studioGateBinding } from "./graph.ts";
 import type { StudioEvidenceNode } from "./dependency-graph.ts";
-import { studioAuthorityDecides, studioAuthorityUnarmed, studioInstrumentCost, type StudioConfirmedChecks, type StudioJudgeCatalogOffer } from "./control-standing.ts";
+import { studioAuthorityDecides, studioAuthorityUnarmed, studioInstrumentCost, studioSubjectMedia, type StudioConfirmedChecks, type StudioJudgeCatalogOffer } from "./control-standing.ts";
 import { STUDIO_INSTRUMENTS } from "./instruments/index.ts";
 import { HUMAN_CURRENCY_KEYS, type StudioHumanAuthority } from "./review.ts";
 import {
@@ -139,14 +144,20 @@ export function studioCandidate(state: StudioBindingState, type: "shot-still" | 
  * station and unit kind; this keeps every record, so two unit kinds that share a gate name stay apart.
  */
 export function studioUnitPolicies(policy: StudioPolicySnapshot): GatePolicy[] {
- return policy.gates.map((record) => ({
-  gate: record.gate,
-  station: record.station,
-  unitKind: record.unitKind,
-  authorities: [...record.authorities],
-  ...(record.minimumHumanApprovals !== undefined ? { minimumHumanApprovals: record.minimumHumanApprovals } : {}),
-  ...(record.humanStage !== undefined ? { humanStageId: record.humanStage } : {}),
- }));
+ return policy.gates.map((record) => {
+  const joinReview = record.station === "produce" && record.gate === "review" && (record.unitKind === "passage" || record.unitKind === "bridge");
+  return {
+   gate: record.gate,
+   station: record.station,
+   unitKind: record.unitKind,
+   authorities: joinReview && !record.authorities.includes("human") ? [...record.authorities, "human"] : [...record.authorities],
+   ...(joinReview && !record.authorities.includes("human") ? { minimumHumanApprovals: 1, humanStageId: "take" }
+    : {
+     ...(record.minimumHumanApprovals !== undefined ? { minimumHumanApprovals: record.minimumHumanApprovals } : {}),
+     ...(record.humanStage !== undefined ? { humanStageId: record.humanStage } : {})
+    }),
+  };
+ });
 }
 
 /** The qualified table of the three strata: one map per qualifier, keyed by unit id. */
@@ -253,6 +264,25 @@ function waitsOf(ref: StudioUnitRef, unavailable: Readonly<Record<string, readon
 /** The audio media a unit resolves to (03 section 1.2): the voice, score and sound artifacts of the production. */
 const AUDIO_MEDIA_TYPES: readonly string[] = ["voice-take", "score-take", "sound", "recording"];
 
+/** The shot ids a passage unit joins, in order. Null when nothing names the passage. */
+function passageSegments(state: StudioBindingState, unit: StudioUnitRef): readonly string[] | null {
+ const id = unit.params["id"];
+ return id === undefined ? null : studioPassageSegments(state, id);
+}
+
+/**
+ * What a passage or bridge unit waits for (L-IJ 3.3): a passage on the shot unit of each segment, and on the bridge unit of each
+ * join of a bridged passage; a bridge on the shot units either side of it. Every other unit depends on nothing here.
+ */
+function joinDependencies(ref: StudioUnitRef, state: StudioBindingState): string[] {
+ if (ref.kind === "bridge") return [shotUnit(ref.params["from"] ?? "").id, shotUnit(ref.params["to"] ?? "").id];
+ if (ref.kind !== "passage") return [];
+ const segments = passageSegments(state, ref) ?? [];
+ const planned = state.plan.ok ? state.plan.plan.passages.find((passage) => passage.id === ref.params["id"]) : undefined;
+ const bridges = planned?.construction === "bridged" ? segments.slice(1).map((to, index) => bridgeUnit(segments[index]!, to).id) : [];
+ return [...segments.map((shotId) => shotUnit(shotId).id), ...bridges];
+}
+
 /**
  * The outputs a unit resolves to under the live state (L35): the plan, board and animatic digests for intent, the accepted
  * take for a shot, the current edit decision for cut, and the sorted audio media for audio. Null when an input does not
@@ -269,6 +299,16 @@ export function liveResolveOutputs(unit: StudioUnitRef, state: StudioBindingStat
   case "shot":
   case "cut": {
    const entry = state.qualified?.get(unit.kind === "shot" ? "accepted" : "locked")?.get(unit.id);
+   return entry !== undefined && "digest" in entry ? [entry.digest] : null;
+  }
+  case "passage": {
+   // The passage document's revision and the accepted take of each segment in segment order; null until every segment has one (L-IJ 3.3).
+   const resolved = studioPassageResolve(state, unit.params["id"] ?? "");
+   return resolved === null ? null : [resolved.digest];
+  }
+  case "bridge": {
+   // The bridge's accepted take. No qualifier resolves one while the bridge check is unarmed, so a bridge never resolves in this build.
+   const entry = state.qualified?.get("accepted")?.get(unit.id);
    return entry !== undefined && "digest" in entry ? [entry.digest] : null;
   }
   case "audio": {
@@ -300,7 +340,7 @@ type CutHolds = Readonly<Record<string, string>>;
 
 function workflowUnits(run: BacklotRunState, state: StudioBindingState, stale: ReadonlyMap<string, string>, holds: CutHolds, input: EvaluateStudioInput): { units: WorkflowUnitInput[]; evaluations: StudioUnitEvaluation[] } {
  const refs = unitRefsOf(run);
- const cutDependencies = refs.filter((ref) => ref.kind === "shot" || ref.id === AUDIO_UNIT.id).map((ref) => ref.id);
+ const cutDependencies = refs.filter((ref) => ref.kind === "shot" || ref.kind === "passage" || ref.kind === "bridge" || ref.id === AUDIO_UNIT.id).map((ref) => ref.id);
  const units: WorkflowUnitInput[] = [];
  const evaluations: StudioUnitEvaluation[] = [];
  for (const ref of refs) {
@@ -324,7 +364,7 @@ function workflowUnits(run: BacklotRunState, state: StudioBindingState, stale: R
    }
    authorityBindings[gate] = perAuthority;
   }
-  const nonDecidingAuthorities: Record<string, ("instrument" | "agent")[]> = {};
+  const nonDecidingAuthorities: Record<string, ("instrument" | "agent" | "human")[]> = {};
   const unarmedAuthorities: Record<string, ("instrument" | "agent")[]> = {};
   const instrumentBindings: Record<string, Partial<Record<"free" | "judged", WorkflowBinding>>> = {};
   const decidingInstrumentGroups: Record<string, ("free" | "judged")[]> = {};
@@ -337,7 +377,7 @@ function workflowUnits(run: BacklotRunState, state: StudioBindingState, stale: R
      && (typeof form !== "string" || node.requiredFor === undefined || (node.requiredFor as readonly string[]).includes(form)));
     const standing = {
      nodes: matching, release: state.release, confirmed: input.confirmed,
-     catalog: input.catalog ?? [], mediaOf: (node: StudioEvidenceNode) => input.mediaOf?.(state, ref, node) ?? null, registry: STUDIO_INSTRUMENTS
+     catalog: input.catalog ?? [], mediaOf: (node: StudioEvidenceNode) => input.mediaOf === undefined ? studioSubjectMedia({ state, unit: ref, node }) : input.mediaOf(state, ref, node), registry: STUDIO_INSTRUMENTS
     };
     if (authority === "instrument") {
      for (const cost of ["free", "judged"] as const) {
@@ -351,16 +391,17 @@ function workflowUnits(run: BacklotRunState, state: StudioBindingState, stale: R
      }
     }
     if (studioAuthorityUnarmed(standing)) (unarmedAuthorities[gate] ??= []).push(authority);
-    if (!studioAuthorityDecides(standing)) {
-     (nonDecidingAuthorities[gate] ??= []).push(authority);
-    }
+    const decides = studioAuthorityDecides(standing);
+    if (!decides) (nonDecidingAuthorities[gate] ??= []).push(authority);
+    if (authority === "agent" && matching.length > 0 && decides && gate === "review"
+     && (ref.kind === "passage" || ref.kind === "bridge")) (nonDecidingAuthorities[gate] ??= []).push("human");
    }
   }
   evaluations.push({ unit: ref, bindings, authorityBindings, instrumentBindings, unavailable, waiting });
   units.push({
    station: UNIT_KIND_STATION[ref.kind],
    unitId: ref.id,
-   dependsOn: ref.kind === CUT_UNIT.kind ? cutDependencies : [],
+   dependsOn: ref.kind === CUT_UNIT.kind ? cutDependencies : joinDependencies(ref, state),
    bindings,
    authorityBindings,
    instrumentBindings,
@@ -384,7 +425,8 @@ function workflowUnits(run: BacklotRunState, state: StudioBindingState, stale: R
  * (controller-wake-v2.ts:41). A gate that also lists an instrument gets no entry here: its instrument runs it.
  */
 export function withHumanGateRunStatus(run: BacklotRunState, policies: readonly GatePolicy[], humanEvidence: readonly WorkflowEvidence[]): BacklotRunState {
- const humanOnly = policies.filter((policy) => policy.authorities.length === 1 && policy.authorities[0] === "human");
+ const humanOnly = policies.filter((policy) => policy.authorities.includes("human")
+  && (policy.authorities.length === 1 || (policy.gate === "review" && (policy.unitKind === "passage" || policy.unitKind === "bridge"))));
  const decided = new Set(humanEvidence.map((item) => `${item.station}\0${item.unitId}\0${item.gate}`));
  if (humanOnly.length === 0 || decided.size === 0) return run;
  let changed = false;
@@ -454,7 +496,7 @@ export function evaluateStudio(input: EvaluateStudioInput): StudioEvaluation {
  }
 
  // Stratum 3, locked: cut_lock reads no qualifier, so it is judged over the first two strata alone.
- const cutHold = cutHoldOf(run, judge(tableOf(approved, accepted, locked)));
+ const cutHold = cutHoldOf(run, judge(tableOf(approved, accepted, locked)), state);
  const lockHolds: CutHolds = cutHold === undefined ? {} : { cut_lock: cutHold };
  // The assembly cuts the picture, so it waits for cut_lock to pass (02 section 5.2): pending, with the upstream reason.
  const cutLock = gateStatusIn(judge(tableOf(approved, accepted, locked), lockHolds), CUT_UNIT.id, "cut_lock");
@@ -486,14 +528,18 @@ function unitStatusIn(view: WorkflowGraphView, unitId: string): WorkflowStatus {
  * The hold on `cut_lock` (S8 decision 3). The cut cuts the shots and the audio, so cut_lock is admitted only once every shot
  * unit and audio have passed on the view. Undefined when they all have; otherwise the reason names each that has not.
  */
-function cutHoldOf(run: BacklotRunState, view: WorkflowGraphView): string | undefined {
+function cutHoldOf(run: BacklotRunState, view: WorkflowGraphView, state: StudioBindingState): string | undefined {
+ // A run locked before its plan named passages or generated bridges holds no unit for them. The cut still waits on each: a join
+ // the plan requires and the run lacks is a join nobody has judged (L-IJ 3.3).
+ const missing = studioMissingJoinUnits(state, unitRefsOf(run).map((ref) => ref.id)).map((id) => `${id} has no unit in the run`);
  const pending = unitRefsOf(run)
-  .filter((ref) => ref.kind === "shot" || ref.id === AUDIO_UNIT.id)
+  .filter((ref) => ref.kind === "shot" || ref.kind === "passage" || ref.kind === "bridge" || ref.id === AUDIO_UNIT.id)
   .flatMap((ref) => {
    const status = unitStatusIn(view, ref.id);
    return status === "passed" ? [] : [`${ref.id} is ${status}`];
   });
- return pending.length === 0 ? undefined : `upstream_not_passed: ${pending.join("; ")}`;
+ const reasons = [...pending, ...missing];
+ return reasons.length === 0 ? undefined : `upstream_not_passed: ${reasons.join("; ")}`;
 }
 
 /**

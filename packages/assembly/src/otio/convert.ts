@@ -7,6 +7,7 @@ import type {
   TimelineNarrationPlacement,
   TimelineShotPlacement,
   TimelineTransitionPlacement,
+  TransitionKind,
 } from "../timeline.ts";
 import {
   createTimeRange,
@@ -436,6 +437,7 @@ interface ShotGeom {
 }
 
 interface Pair {
+  readonly kind: TransitionKind;
   readonly inOffset: number;
   readonly outOffset: number;
   readonly frames: number;
@@ -730,7 +732,7 @@ function pairBetween(
   if (frames <= 0 || (next.shot.incomingDissolveFrames ?? 0) !== frames) return null;
   if (next.shot.timelineStartFrame !== prev.shot.timelineEndFrame - frames) return null;
   const matches = transitions.filter((item) =>
-    item.fromShotId === prev.shot.shotId && item.toShotId === next.shot.shotId && item.kind === "dissolve");
+    item.fromShotId === prev.shot.shotId && item.toShotId === next.shot.shotId && item.kind !== "cut");
   if (matches.length > 1) refuse(documentPath, "duplicate transition identity");
   const record = matches[0];
   let inOffset: number;
@@ -750,7 +752,7 @@ function pairBetween(
     }
   }
   if (prev.shot.durationInFrames <= outOffset || next.shot.durationInFrames <= inOffset) return null;
-  return { inOffset, outOffset, frames };
+  return { kind: record?.kind ?? "dissolve", inOffset, outOffset, frames };
 }
 
 function encodeVideo(
@@ -840,9 +842,11 @@ function encodeVideo(
       if (outgoing) {
         const transition: OtioTransition = {
           OTIO_SCHEMA: "Transition.1",
-          name: "dissolve",
-          metadata: {},
-          transition_type: "SMPTE_Dissolve",
+          // A dissolve is the SMPTE dissolve. An effect has no portable meaning (12 section 6): it is a custom transition that names the
+          // effect, so an importing tool sees a transition over the same frames and Backlot reads the effect back.
+          name: outgoing.kind,
+          metadata: outgoing.kind === "dissolve" ? {} : { backlot: { effect: outgoing.kind } },
+          transition_type: outgoing.kind === "dissolve" ? "SMPTE_Dissolve" : "Custom_Transition",
           in_offset: { OTIO_SCHEMA: "RationalTime.1", rate: fps, value: outgoing.inOffset },
           out_offset: { OTIO_SCHEMA: "RationalTime.1", rate: fps, value: outgoing.outOffset },
         };
@@ -1447,7 +1451,7 @@ function decodeVideoTrack(
       transitions.push({
         fromShotId: metadata.shotId as ShotId,
         toShotId: toShotId as ShotId,
-        kind: "dissolve",
+        kind: transitionKindOf(next as Record<string, unknown>) ?? "dissolve",
         frames: outgoing.inOffset + outgoing.outOffset,
         startFrame: visibleStart + visibleDuration - (outgoing.inOffset + outgoing.outOffset),
         inOffsetFrames: outgoing.inOffset,
@@ -1458,6 +1462,16 @@ function decodeVideoTrack(
   }
 }
 
+const EFFECT_KINDS: readonly TransitionKind[] = ["fade_black", "fade_white", "slide_left", "slide_right", "zoom_in"];
+
+/** The kind of an OTIO transition Backlot wrote: the SMPTE dissolve, or a custom transition that names one of the effects it draws. Null for any other. */
+function transitionKindOf(transition: Record<string, unknown>): TransitionKind | null {
+  if (transition.transition_type === "SMPTE_Dissolve") return "dissolve";
+  if (transition.transition_type !== "Custom_Transition" || !isRecord(transition.metadata) || !isRecord(transition.metadata["backlot"])) return null;
+  const effect = (transition.metadata["backlot"] as Record<string, unknown>)["effect"];
+  return EFFECT_KINDS.find((kind) => kind === effect) ?? null;
+}
+
 function validateTransition(
   children: readonly Record<string, unknown>[],
   index: number,
@@ -1465,7 +1479,7 @@ function validateTransition(
   documentPath: string,
 ): void {
   const transition = children[index]!;
-  if (transition.transition_type !== "SMPTE_Dissolve") refuse(documentPath, "unsupported transition");
+  if (transitionKindOf(transition) === null) refuse(documentPath, "unsupported transition");
   const prev = children[index - 1];
   const next = children[index + 1];
   if (!prev || !next || prev.OTIO_SCHEMA !== "Clip.2" || next.OTIO_SCHEMA !== "Clip.2") {

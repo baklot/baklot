@@ -1,9 +1,10 @@
 import { z } from "zod";
 import { digestSchema, localIdSchema, nonEmptyStringSchema } from "./common.ts";
 import { pictureFilterSchema } from "./documents/picture-treatment.ts";
+import { TRANSITION_EFFECT_KINDS } from "./documents/transition-intent.ts";
 import { validateWithZod, type StudioValidationResult } from "./validation.ts";
 
-export const STUDIO_PROGRAM_RENDER_SCHEMA_SHA256 = "ee50c60cc177a60dc7ab4dcd89dea4a255d03282a58855f9a08512a626546b41";
+export const STUDIO_PROGRAM_RENDER_SCHEMA_SHA256 = "6c0dcaaad88856dfc6a82237143b8cffedffeabc67271007ac8582cef37f0ff5";
 const nonnegative = z.number().int().min(0);
 const positive = z.number().int().min(1);
 const gain = z.number().min(-30).max(12).multipleOf(0.1);
@@ -18,7 +19,7 @@ const item = z.object({
   id: localIdSchema, input: digestSchema, inFrame: nonnegative, outFrame: positive,
   grade: pictureFilterSchema.nullable(),
 }).strict();
-const join = z.object({ after: nonnegative, method: z.enum(["cut", "dissolve"]), frames: nonnegative }).strict();
+const join = z.object({ after: nonnegative, method: z.enum(["cut", "dissolve", "effect"]), effect: z.enum(TRANSITION_EFFECT_KINDS).optional(), frames: nonnegative }).strict();
 const placement = z.object({
   id: localIdSchema, kind: z.enum(["voice", "score", "bed", "effect"]), input: digestSchema,
   sourceInFrame: nonnegative, startFrame: z.number().int(), durationInFrames: positive,
@@ -67,9 +68,11 @@ export const studioProgramPlanSchema = z.object({
     });
     joins.forEach((join, i) => {
       if (join.after !== i) issue(["picture", "joins", i, "after"], "joins follow picture order");
-      if ((join.method === "cut" && join.frames !== 0) || (join.method === "dissolve" && join.frames === 0)) {
-        issue(["picture", "joins", i, "frames"], "cuts have zero frames and dissolves have at least one");
+      const named = join.method === "effect";
+      if ((join.method === "cut" && join.frames !== 0) || (join.method !== "cut" && join.frames === 0)) {
+        issue(["picture", "joins", i, "frames"], "cuts have zero frames and dissolves and effects have at least one");
       }
+      if (named !== (join.effect !== undefined)) issue(["picture", "joins", i, "effect"], named ? "an effect join names its effect" : "only an effect join names an effect");
     });
     titles.forEach((title, i) => {
       if (title.toFrame <= title.fromFrame) issue(["picture", "titles", i, "toFrame"], "the end follows the start");

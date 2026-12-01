@@ -9,11 +9,12 @@ import { validateClaims, type Claims } from "../../../../core/src/studio/documen
 import { validateConstraints, type Constraints } from "../../../../core/src/studio/documents/constraints.ts";
 import { validateDeliverables, type Deliverables } from "../../../../core/src/studio/documents/deliverables.ts";
 import { validateDirectionBook, type DirectionBook } from "../../../../core/src/studio/documents/direction-book.ts";
+import { planTransitionOf } from "../../../../core/src/studio/documents/index.ts";
 import { validatePassage, type Passage } from "../../../../core/src/studio/documents/passage.ts";
 import { validateReferences, type References } from "../../../../core/src/studio/documents/references.ts";
 import { validateScript, type Script } from "../../../../core/src/studio/documents/script.ts";
 import { validateShotContract, type ShotContract } from "../../../../core/src/studio/documents/shot-contract.ts";
-import { validateTransition, type Transition } from "../../../../core/src/studio/documents/transition.ts";
+import { validateStoredTransition, type Transition } from "../../../../core/src/studio/documents/transition.ts";
 import { validateVoiceDirection, type VoiceDirection } from "../../../../core/src/studio/documents/voice-direction.ts";
 import type { Json } from "../production-state.ts";
 import {
@@ -198,7 +199,8 @@ function mirror(doc: StudioCompileDocument): MirrorResult {
       return result.valid ? { valid: true, typed: { type: "shot-contract", value: result.value } } : result;
     }
     case "transition": {
-      const result = validateTransition(value);
+      // A document already stored reads whatever rules it was written under; the strict validator holds what is written now.
+      const result = validateStoredTransition(value);
       return result.valid ? { valid: true, typed: { type: "transition", value: result.value } } : result;
     }
     case "passage": {
@@ -595,7 +597,7 @@ function buildPlan(b: Bundle): { ok: true; plan: Json; shotOrder: readonly ShotC
       })
     : [];
 
-  const transitions = [...b.transitions].sort((x, y) => compareText(x.value.id, y.value.id)).map((transition) => clone(transition.value));
+  const transitions = [...b.transitions].sort((x, y) => compareText(x.value.id, y.value.id)).map((transition) => clone(planTransitionOf(transition.value)));
   const passages = [...b.passages].sort((x, y) => compareText(x.value.id, y.value.id)).map((passage) => clone(passage.value));
 
   const plan: Record<string, Json> = {

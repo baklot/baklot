@@ -1,5 +1,6 @@
 import type { StudioAgentExecutorChoice } from "../../../../core/src/studio/agent-executor.ts";
 import type { StudioAgentWorkRecord } from "../../../../core/src/studio/agent-work.ts";
+import { studioStageNeedsConfirmedPrice } from "./price-gate.ts";
 import { hostedOperationPath } from "../operation-paths.ts";
 import { hostedActionPath, hostedProductionPath, StateConflict, type Action } from "../production-state.ts";
 import { readAgentExecutor, type AgentExecutorChoice } from "./agent-executor.ts";
@@ -56,8 +57,12 @@ export class StudioEditorialBudgetUnconfirmed extends StateConflict {
   constructor() { super(STUDIO_EDITORIAL_PRICE_LINE); this.name = "StudioEditorialBudgetUnconfirmed"; }
 }
 
+/**
+ * Whether a stage's hosted agent work needs a confirmed price. The dependency-free gate is checked against
+ * the declarations of both media's stage modules by price-gate-load-order.test.ts.
+ */
 export function isStudioEditorialStage(stageId: string): boolean {
-  return ["cut", "continuity", "sound-edit", "cut-review", "picture", "mix", "titles-captions", "qc"].includes(stageId);
+  return studioStageNeedsConfirmedPrice(stageId);
 }
 
 function money(micros: number): string {

@@ -1,6 +1,6 @@
 import { basename, isAbsolute } from "node:path";
 import { validateStudioRenderJob, validateStudioRenderOutcome } from "../../../../core/src/studio/render-job.ts";
-import type { StudioRenderJob, StudioRenderOutcome, StudioToolOutputOwner } from "./agent-ports.ts";
+import type { StudioRenderJob, StudioRenderOutcome, StudioToolGrantGuard, StudioToolOutputOwner } from "./agent-ports.ts";
 import type { StudioRuntime } from "./contract.ts";
 import { fenceStudioWorkDatabase, type StudioAddress } from "./controller-core.ts";
 import { studioProductionGraphInputs } from "./l-prod-graphs.ts";
@@ -14,7 +14,7 @@ const GRAPH_COMMANDS: Readonly<Record<string, true>> = {
 
 /** Accept only the receipt for the exact profiled job sent to the owner-scoped port. */
 export async function runStudioRenderJob(
-  rt: Pick<StudioRuntime, "db" | "tools">, address: StudioAddress, job: StudioRenderJob, owner: StudioToolOutputOwner, expectedEpoch: string | null,
+  rt: Pick<StudioRuntime, "db" | "tools">, address: StudioAddress, job: StudioRenderJob, owner: StudioToolOutputOwner, expectedEpoch: string | null, guard?: StudioToolGrantGuard,
 ): Promise<StudioRenderOutcome> {
   const fenced = await fenceStudioWorkDatabase(rt.db, address, expectedEpoch);
   if (!rt.tools) throw new Error("the render worker is unavailable");
@@ -56,12 +56,12 @@ export async function runStudioRenderJob(
     .map(([name]) => `${job.params[name]}${studioToolOutputSuffix(command, name)}`).sort();
   if (new Set(expectedNames).size !== expectedNames.length) throw new Error("invalid render output bindings");
   await assertStudioWorkActive(fenced.db, address, expectedEpoch);
-  const outcome = await rt.tools.run(address, job, owner, expectedEpoch);
+  const outcome = await rt.tools.run(address, job, owner, expectedEpoch, guard);
   if (!validateStudioRenderOutcome(outcome).valid || outcome.jobId !== job.jobId || outcome.status !== "ok" || outcome.reason !== null ||
     outcome.tool.id !== command.tool || outcome.tool.version !== registry.byId[command.tool]?.version) throw new Error("the render outcome does not match the command");
   const actualNames = outcome.outputs.map(output => output.name).sort();
   if (JSON.stringify(actualNames) !== JSON.stringify(expectedNames) || new Set(actualNames).size !== actualNames.length ||
-    outcome.outputs.some(output => output.mediaType !== (output.name.endsWith(".mp4") ? "video/mp4" : output.name.endsWith(".m4a") ? "audio/mp4" : null))) {
+    outcome.outputs.some(output => output.mediaType !== (output.name.endsWith(".mp4") ? "video/mp4" : output.name.endsWith(".m4a") ? "audio/mp4" : output.name.endsWith(".png") ? "image/png" : null))) {
     throw new Error("the render outputs do not match the command");
   }
   if (outcome.argv.length !== template.length || template.some((part, index) => {

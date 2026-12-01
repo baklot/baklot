@@ -150,7 +150,7 @@ export async function studioTransformClosed(
 }
 
 /** The measured picture of a probed file, or null when the probe does not describe exactly one video stream. */
-function measuredPicture(probe: StudioRenderOutcome): { readonly frames: number; readonly fps: number; readonly width: number; readonly height: number } | null {
+export function measuredPicture(probe: StudioRenderOutcome): { readonly frames: number; readonly fps: number; readonly width: number; readonly height: number } | null {
   const streams = probe.values.streams;
   if (!Array.isArray(streams)) return null;
   const videos = (streams as readonly unknown[]).filter((entry): entry is Record<string, unknown> => !!entry && typeof entry === "object" && !Array.isArray(entry) && "codec_type" in entry && entry.codec_type === "video");
@@ -163,7 +163,7 @@ function measuredPicture(probe: StudioRenderOutcome): { readonly frames: number;
   return { frames, fps: Number(rate[1]), width, height };
 }
 
-async function ownedMedia(tx: StateTransaction, address: StudioAddress, ref: ArtifactRef, types: readonly string[]): Promise<void> {
+export async function ownedMedia(tx: StateTransaction, address: StudioAddress, ref: ArtifactRef, types: readonly string[]): Promise<void> {
   const item = await tx.get<OwnedArtifact>(hostedArtifactPath(address.accountId, ref.digest));
   if (!item || item.digest !== ref.digest || !types.includes(item.mediaType) || !Number.isSafeInteger(item.bytes) || item.bytes < 1
     || !await hasArtifactProductionGrant(tx, address.accountId, ref.digest, address.productionId)) throw new StateConflict(`media is unavailable for ${ref.artifactId}`);

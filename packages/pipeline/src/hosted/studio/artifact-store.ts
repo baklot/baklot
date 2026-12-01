@@ -12,7 +12,7 @@ import { routingArtifactId, validateRoutingRecord } from "../../../../core/src/r
 import type { ChangeRefusal } from "../../../../core/src/studio/change-proposal.ts";
 import type { StudioAssetVersionRef } from "../../../../core/src/studio/asset-ref.ts";
 import { artifactTypeSchema, type ArtifactRef, type ArtifactType, type ChangeOrigin, type Principal } from "../../../../core/src/studio/common.ts";
-import { studioDocumentValidator } from "../../../../core/src/studio/documents/index.ts";
+import { studioDocumentValidator, studioStoredDocumentValidator } from "../../../../core/src/studio/documents/index.ts";
 import { studioConsumedSharedAssetSchema, validateStudioPointer, validateStudioRevision, type StudioConsumedSharedAsset, type StudioPointer, type StudioRevision } from "../../../../core/src/studio/revision.ts";
 import { studioProjectChain, validateStudioProjects } from "../../../../core/src/studio/projects.ts";
 import { sharedAssetDefinitionOf } from "../../../../core/src/studio/shared-assets.ts";
@@ -289,9 +289,9 @@ function documentSchemaVersion(content: Json): number {
   return version;
 }
 
-/** A stored document is read only while it still matches the schema this build reads it with. A document an older schema wrote is refused by name. */
+/** A stored document is read with the rules it was written under (`studioStoredDocumentValidator`); one a rule since removed from the schema is refused by name. */
 function checkStoredDocument(type: ArtifactType, content: Json | null): void {
-  const validator = studioDocumentValidator(type);
+  const validator = studioStoredDocumentValidator(type);
   if (content === null || validator === undefined) return;
   const checked = validator(content);
   if (!checked.valid) refuse(`${type} does not match its schema`, checked.failures);

@@ -38,8 +38,8 @@ export function studioReviewGateRoute(release: StudioGateRelease | undefined, co
 }
 
 function produceGate(
- unitKind: "shot" | "audio" | "cut",
- gate: "still" | "technical" | "review" | "cut_lock" | "assembly",
+ unitKind: "shot" | "audio" | "passage" | "bridge" | "cut",
+ gate: "still" | "technical" | "review" | "bridge_continuity" | "cut_lock" | "assembly",
  authorities: StudioPolicyGateRecord["authorities"],
  humanStage?: "still" | "take" | "cut",
 ): StudioPolicyGateRecord {
@@ -66,21 +66,35 @@ export function studioProducePolicyGates(input: { readonly medium: "picture" | "
   produceGate("shot", "technical", ["instrument"]),
   route === "agent" ? produceGate("shot", "review", ["agent"]) : produceGate("shot", "review", ["human"], "take"),
   ...audio,
+  ...studioJoinPolicyGates(),
   produceGate("cut", "cut_lock", ["instrument", "agent", "human"], "cut"),
   produceGate("cut", "assembly", ["instrument"]),
  ];
 }
 
-/** Upgrade old picture snapshots at an existing policy step boundary, retaining every prior gate unchanged. */
+/** A confirmed join reviewer decides; otherwise a person reviews the current work. */
+export function studioJoinPolicyGates(): readonly StudioPolicyGateRecord[] {
+ return [
+  produceGate("passage", "technical", ["instrument"]),
+  produceGate("passage", "review", ["agent", "human"], "take"),
+  produceGate("bridge", "bridge_continuity", ["instrument"]),
+  produceGate("bridge", "review", ["agent", "human"], "take"),
+ ];
+}
+
+/** Upgrade old picture snapshots at an existing policy step boundary, preserving unrelated gates. */
 export async function upgradeStudioCutPolicy(db: StateDatabase, address: StudioAddress, expectedEpoch: string | null, clock?: () => number): Promise<void> {
  const commission = await readStudioCommission(db, address);
  // Productions predating commission records are picture, as in productionMedium().
  if (commission !== null && commission.medium !== "picture") return;
  const policy = await readStudioPolicy(db, address);
+ const gates = policy.gates.map((gate) => gate.station === "produce" && gate.gate === "review"
+  && (gate.unitKind === "passage" || gate.unitKind === "bridge") && !gate.authorities.includes("human")
+  ? { ...gate, authorities: [...gate.authorities, "human" as const], humanStage: "take" as const, minimumHumanApprovals: 1 } : gate);
  const missing = studioProducePolicyGates({ medium: "picture", confirmed: {} })
-  .filter((gate) => gate.unitKind === "cut" && !policy.gates.some((existing) => existing.unitKind === gate.unitKind && existing.gate === gate.gate));
- if (missing.length === 0) return;
- const next = { ...policy, version: policy.version + 1, gates: [...policy.gates, ...missing] };
+  .filter((gate) => (gate.unitKind === "cut" || gate.unitKind === "passage" || gate.unitKind === "bridge") && !gates.some((existing) => existing.unitKind === gate.unitKind && existing.gate === gate.gate));
+ if (missing.length === 0 && gates.every((gate, index) => gate === policy.gates[index])) return;
+ const next = { ...policy, version: policy.version + 1, gates: [...gates, ...missing] };
  const guarded: StateDatabase = {
   get: db.get.bind(db), listActions: db.listActions.bind(db),
   transaction: (body) => db.transaction(async (tx) => {

@@ -25,7 +25,7 @@ import { assertStudioWorkActive, StudioWorkStopped } from "../resume-hold.ts";
 import { requestStudioReviewMedia, runStudioReviewMedia } from "../review-media.ts";
 import { loadStudioStageRegistry } from "../stage-registry.ts";
 import { recordAcceptedEditorialCalls } from "./candidate-acceptance.ts";
-import { cutModelOf, cutModelOfVersion, type StudioCutModel } from "./cut-model.ts";
+import { cutModelOf, cutModelOfVersion, expandResolvedPassages, type StudioCutModel } from "./cut-model.ts";
 import { readMediaFacts } from "./facts.ts";
 import { advanceFinalLock, advanceFinishing, completeFinishingRender } from "./finishing-advance.ts";
 import { advanceCutGates } from "./gates.ts";
@@ -156,7 +156,7 @@ export async function advanceEditorial(rt: StudioRuntime, address: StudioAddress
   }
   const timeline = state.artifacts.get("timeline"), sound = state.artifacts.get("sound-edit");
   if (timeline && sound && studioArtifactCurrency(graphStateOf(state), "timeline").current && studioArtifactCurrency(graphStateOf(state), "sound-edit").current) {
-    await rederiveStudioEditDecision(rt.db, address, { expectedEpoch: epoch, ...(rt.clock ? { clock: rt.clock } : {}), summary: await decisionSummary(rt, address, state) });
+    await rederiveStudioEditDecision(rt.db, address, { expectedEpoch: epoch, release: rt.release ?? STUDIO_GATE_RELEASE, ...(rt.clock ? { clock: rt.clock } : {}), summary: await decisionSummary(rt, address, state) });
     view = await readStudioProductionView(rt.db, address, rt.release ?? STUDIO_GATE_RELEASE);
     state = view.state;
     await recordAcceptedEditorialCalls(rt, address, epoch);
@@ -164,7 +164,10 @@ export async function advanceEditorial(rt: StudioRuntime, address: StudioAddress
   if (!state.plan.ok) return { renderIds: [], started: false };
   const decision = state.artifacts.get("edit-decision");
   const plan = state.plan.plan;
-  async function request(model: StudioCutModel, stageId: "cut" | "sound-edit", subject: { readonly version: number | null; readonly candidateId: string | null }, candidateRefs: readonly ArtifactRef[] = []): Promise<void> {
+  async function request(authored: StudioCutModel, stageId: "cut" | "sound-edit", subject: { readonly version: number | null; readonly candidateId: string | null }, candidateRefs: readonly ArtifactRef[] = []): Promise<void> {
+    // A resolved passage is drawn from the accepted takes of its segments; one that has not resolved has no picture and is refused below.
+    const model = expandResolvedPassages(authored, state);
+    if (model.items.some((item) => item.track === "V1" && item.source === null)) return;
     const sources = modelRefs(model);
     if (sources.some((source) => {
       const live = state.artifacts.get(source.artifactId);

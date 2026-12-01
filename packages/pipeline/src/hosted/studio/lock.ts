@@ -23,12 +23,11 @@ import { loadHistory } from "../state-history.ts";
 import {
  studioDigest,
  CUT_UNIT,
- DELIVER_UNIT,
  INTENT_UNIT,
  STUDIO_UNIT_GATES,
- studioProduceRefs,
- shotUnit,
+ DELIVER_UNIT,
  studioArtifactPointerPath,
+ studioProduceRefs,
  studioProductionScope,
  studioUnitOf,
  type StudioControllerHead,
@@ -66,7 +65,7 @@ export interface StudioProduceFinalAcceptance {
 type LockableView = StudioProductionView & { readonly head: StudioControllerHead; readonly run: StudioRunValue; readonly evaluation: StudioEvaluation };
 
 /** The unit kinds the produce station carries (03 section 1.2). Each one resolves to its live outputs (L35). */
-const PRODUCE_KINDS: readonly string[] = ["shot", "audio", "cut"];
+const PRODUCE_KINDS: readonly string[] = ["shot", "audio", "passage", "bridge", "cut"];
 
 /** How many times a transition repeats its evaluation when the artifacts or the reviews move while it reads them. */
 const CAPTURE_ATTEMPTS = 5;
@@ -117,11 +116,11 @@ function passLoopOf(slug: StationSlug, at: string, pipeline: PipelineSpec): Unit
  ];
 }
 
-/** The produce units of the plan (a picture plan's shots, then audio and cut; sound: audio and cut) (L34). A kept unit keeps its state; a new one starts pending. */
+/** The produce units of the plan (L-IJ 3.3): shots, passages, generated bridges, then audio and cut. A kept unit keeps its state; a new one starts pending. */
 function produceUnitsOf(existing: readonly UnitRunState[], refs: readonly StudioUnitRef[]): UnitRunState[] {
  const held = new Map(existing.map((unit) => [unit.id, unit] as const));
  return refs.map(
-  (ref) => held.get(ref.id) ?? { id: ref.id, outputs: [], requiredGates: [...STUDIO_UNIT_GATES[ref.kind as "shot" | "audio" | "cut"]], beats: [], gates: {} },
+  (ref) => held.get(ref.id) ?? { id: ref.id, outputs: [], requiredGates: [...STUDIO_UNIT_GATES[ref.kind as keyof typeof STUDIO_UNIT_GATES]], beats: [], gates: {} },
  );
 }
 

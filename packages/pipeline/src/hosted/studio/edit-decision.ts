@@ -1,19 +1,22 @@
 /**
  * The edit decision (phase 8, station 35; 02 section 7.5; SD11): the content digests and placements the cut lock binds.
- * It is derived from the timeline and the sound edit and from nothing else. The episode converter and the studio both
- * call deriveEditDecision, so the committed fixture and the revision the studio writes come from one function.
+ * The episode converter and studio use the same derivation. A placed passage additionally requires its resolved
+ * segment takes and plan geometry, so the decision binds the physical clips that will be rendered.
  */
 import type { EditDecision } from "../../../../core/src/studio/documents/edit-decision.ts";
+import type { StudioGateRelease } from "../../../../core/src/studio/gate-release.ts";
 import { validateSoundEdit, type SoundEdit } from "../../../../core/src/studio/documents/sound-edit.ts";
 import { validateTimeline, type Timeline } from "../../../../core/src/studio/documents/timeline.ts";
 import type { StudioValidationResult } from "../../../../core/src/studio/validation.ts";
 import { type Json, type StateDatabase } from "../production-state.ts";
 import { canonicalStateJson } from "../state-values.ts";
 import { writeStudioArtifact } from "./artifact-store.ts";
-import { studioDigest } from "./contract.ts";
-import { loadStudioBindingState, StudioControllerRefused, type StudioAddress, type StudioClockOptions } from "./controller.ts";
+import { shotUnit, studioDigest, studioPassageResolve, type StudioBindingState } from "./contract.ts";
+import { studioTransitionOverlap } from "../../../../core/src/studio/joins.ts";
+import { loadStudioBindingState, readStudioProductionView, StudioControllerRefused, type StudioAddress, type StudioClockOptions } from "./controller.ts";
 import { readStudioWorkFence } from "./resume-hold.ts";
 import { studioArtifactInputDigest } from "./graph.ts";
+import { STUDIO_GATE_RELEASE } from "./release-data.ts";
 
 export const EDIT_DECISION_ARTIFACT = "edit-decision";
 const TIMELINE_ARTIFACT = "timeline";
@@ -55,8 +58,8 @@ function itemSpan(item: TimelineItem): { inFrame: number; outFrame: number } {
 }
 
 /**
- * Timeline start frame of every item. A dissolve overlaps the item it leads into by its frames (otio-proof.ts:501-503);
- * a cut and an effect do not overlap.
+ * Timeline start frame of every item. A dissolve and a drawn effect overlap the item they lead into by their frames
+ * (otio-proof.ts:501-503, and the assembly timeline's own rule); a cut does not.
  */
 export function itemStarts(timeline: Timeline): Map<string, number> {
  const starts = new Map<string, number>();
@@ -66,15 +69,52 @@ export function itemStarts(timeline: Timeline): Map<string, number> {
   if (starts.has(key)) throw new Error(`item ${key} is placed twice`);
   starts.set(key, start);
   const next = timeline.transitions[index];
-  const overlap = next !== undefined && next.method === "dissolve" ? next.frames : 0;
+  const overlap = next === undefined ? 0 : studioTransitionOverlap(next);
   const span = itemSpan(item);
   start += span.outFrame - span.inFrame - overlap;
  });
  return starts;
 }
 
-function resolveChecked(timeline: Timeline, soundEdit: SoundEdit): ResolvedPlacement[] {
- const starts = itemStarts(timeline);
+/** Resolve each placed passage to the accepted, current segment takes used by the renderer and the cut lock. */
+export function expandPassageTimeline(timeline: Timeline, state?: StudioBindingState): Timeline | null {
+ if (!timeline.items.some((item) => item.kind === "passage")) return timeline;
+ if (!state?.plan.ok) return null;
+ const items: TimelineItem[] = [];
+ const transitions: Timeline["transitions"] = [];
+ for (const [index, item] of timeline.items.entries()) {
+  let parts: TimelineItem[] = [item];
+  if (item.kind === "passage") {
+   const resolved = studioPassageResolve(state, item.passageId);
+   if (!resolved || resolved.digest !== item.digest || resolved.segments.length === 0) return null;
+   parts = [];
+   for (const id of resolved.segments) {
+    const shot = state.plan.plan.shots.find((candidate) => candidate.id === id);
+    const accepted = state.qualified?.get("accepted")?.get(shotUnit(id).id);
+    const take = accepted && "digest" in accepted ? state.artifacts.get(accepted.artifactId) : undefined;
+    if (!shot || !accepted || !("digest" in accepted) || !take || take.digest !== accepted.digest) return null;
+    parts.push({ kind: "take", shotId: id, take: { artifactId: take.artifactId, revision: take.revision, digest: take.digest },
+     inFrame: shot.handleFrames, outFrame: shot.handleFrames + shot.targetFrames });
+   }
+   if (parts.reduce((sum, part) => { const span = itemSpan(part); return sum + span.outFrame - span.inFrame; }, 0) !== item.durationInFrames) return null;
+  }
+  for (const [partIndex, part] of parts.entries()) {
+   const previous = items.at(-1);
+   if (previous) {
+    const from = previous.kind === "passage" ? previous.passageId : previous.shotId;
+    const to = part.kind === "passage" ? part.passageId : part.shotId;
+    const join = partIndex === 0 ? timeline.transitions[index - 1] : { method: "cut" as const, frames: 0, audioRelation: "none" as const };
+    if (!join) return null;
+    transitions.push({ ...join, from, to });
+   }
+   items.push(part);
+  }
+ }
+ const expanded = { ...timeline, items, transitions };
+ return validateTimeline(expanded).valid ? expanded : null;
+}
+
+function resolveChecked(timeline: Timeline, soundEdit: SoundEdit, starts = itemStarts(timeline)): ResolvedPlacement[] {
  return Object.entries(soundEdit.placements).map(([placementId, placement]) => {
   const base = starts.get(placement.anchor.shotId);
   if (base === undefined) {
@@ -108,11 +148,13 @@ export function compareResolved(a: ResolvedPlacement, b: ResolvedPlacement): num
 }
 
 /**
- * The edit decision: content digests only, derived from the timeline and the sound edit (02 section 7.5; SD11). Both
- * inputs are validated by their mirrors first; the caption timing digest is the digest of the voice placements in cut order.
+ * The edit decision records content digests from the validated timeline and sound edit, resolving passages to accepted
+ * segment takes. The caption timing digest is the digest of the voice placements in cut order.
  */
-export function deriveEditDecision(timeline: unknown, soundEdit: unknown): EditDecision {
- const checkedTimeline = checked(validateTimeline(timeline), "timeline");
+export function deriveEditDecision(timeline: unknown, soundEdit: unknown, state?: StudioBindingState): EditDecision {
+ const authoredTimeline = checked(validateTimeline(timeline), "timeline");
+ const checkedTimeline = expandPassageTimeline(authoredTimeline, state);
+ if (checkedTimeline === null) throw new Error("the timeline has a passage that cannot be resolved to its current accepted takes");
  const checkedSoundEdit = checked(validateSoundEdit(soundEdit), "sound edit");
 
  const digestOf = new Map<string, string>();
@@ -141,7 +183,13 @@ export function deriveEditDecision(timeline: unknown, soundEdit: unknown): EditD
   };
  });
 
- const resolved = resolveChecked(checkedTimeline, checkedSoundEdit).sort(compareResolved);
+ const starts = itemStarts(checkedTimeline), authoredStarts = itemStarts(authoredTimeline);
+ for (const item of authoredTimeline.items) if (item.kind === "passage") {
+  const start = authoredStarts.get(item.passageId)!;
+  if (starts.has(item.passageId) && starts.get(item.passageId) !== start) throw new Error(`ambiguous passage anchor ${item.passageId}`);
+  starts.set(item.passageId, start);
+ }
+ const resolved = resolveChecked(checkedTimeline, checkedSoundEdit, starts).sort(compareResolved);
  const placements = resolved.map((placement) => ({
   kind: placement.kind,
   digest: placement.digest,
@@ -174,9 +222,13 @@ export function deriveEditDecision(timeline: unknown, soundEdit: unknown): EditD
  * writes a new edit-decision revision (origin transform, authored by the system). Never touches the production document,
  * the controller head or an action (L18).
  */
-export async function rederiveStudioEditDecision(db: StateDatabase, address: StudioAddress, options: StudioClockOptions & { readonly summary?: string } = {}): Promise<StudioEditDecisionRederive> {
+export async function rederiveStudioEditDecision(db: StateDatabase, address: StudioAddress, options: StudioClockOptions & { readonly summary?: string; readonly release?: StudioGateRelease } = {}): Promise<StudioEditDecisionRederive> {
  const fence = options.expectedEpoch !== undefined ? { epoch: options.expectedEpoch } : await readStudioWorkFence(db, address);
- const state = await loadStudioBindingState(db, address);
+ let state = await loadStudioBindingState(db, address);
+ const authored = validateTimeline(state.artifacts.get(TIMELINE_ARTIFACT)?.content);
+ if (authored.valid && authored.value.items.some((item) => item.kind === "passage")) {
+  state = (await readStudioProductionView(db, address, options.release ?? STUDIO_GATE_RELEASE)).state;
+ }
  const timeline = state.artifacts.get(TIMELINE_ARTIFACT);
  const soundEdit = state.artifacts.get(SOUND_EDIT_ARTIFACT);
  if (timeline === undefined || soundEdit === undefined) {
@@ -185,7 +237,7 @@ export async function rederiveStudioEditDecision(db: StateDatabase, address: Stu
  }
 
  const pointer = state.artifacts.get(EDIT_DECISION_ARTIFACT);
- const derived = deriveEditDecision(timeline.content, soundEdit.content);
+ const derived = deriveEditDecision(timeline.content, soundEdit.content, state);
  const digest = studioDigest(derived);
  if (pointer !== undefined && pointer.digest === digest) return { changed: false, pointer: { revision: pointer.revision, digest } };
 

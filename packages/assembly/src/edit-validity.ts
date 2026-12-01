@@ -6,13 +6,15 @@
  * The inputs are declared structurally, not imported from the studio mirrors, so any document shape with these fields
  * is accepted. Shot ids and digests are plain strings here; the branded types are assignable to them.
  *
- * Not checked here, and reported as such: passage items (refused, see `unsupported_item`), native dialogue of a
- * generated shot (its frame window is not in the plan, the timeline or the sound edit), the trim of each take against
+ * A resolved passage is placed as the shots of its segments, in order, meeting on cuts. A passage that has not resolved (or that names
+ * a digest other than the one it resolved to) is refused, see `unsupported_item`. Not checked here, and reported as such: native
+ * dialogue of a generated shot (its frame window is not in the plan, the timeline or the sound edit), the trim of each take against
  * its handles, and score, bed and effect placements other than their anchors (they carry no audio source path here).
  */
 import type { ArtifactDigest, ShotId } from "../../core/src/domain.ts";
 import {
   buildTimeline,
+  TRANSITION_EFFECT_KINDS,
   type MeasuredNarrationCueInput,
   type ShotTimelineInput,
   type Timeline,
@@ -63,6 +65,7 @@ export interface EditTimelineTransition {
   readonly from: string;
   readonly to: string;
   readonly method: "cut" | "dissolve" | "effect";
+  readonly effect?: { readonly kind: string; readonly parameters: Readonly<Record<string, unknown>> } | undefined;
   readonly frames: number;
 }
 
@@ -91,8 +94,18 @@ export interface EditValidityInput {
   readonly soundEdit: EditSoundEdit;
   /** The accepted take of each shot, keyed by shot id. */
   readonly accepted: ReadonlyMap<string, EditArtifactRef>;
+  /**
+   * The passages that have resolved, by id: the shots of its segments in order, and the digest the resolve produced (the passage
+   * document's revision with the accepted take of each segment). A placed passage that is not here, or that names another digest, is refused.
+   */
+  readonly passages?: ReadonlyMap<string, EditResolvedPassage> | undefined;
   /** False when the cut_lock gate's document control is not armed. Nothing runs then. */
   readonly armed: boolean;
+}
+
+export interface EditResolvedPassage {
+  readonly segments: readonly string[];
+  readonly digest: string;
 }
 
 export type EditFailure =
@@ -161,20 +174,59 @@ export function checkEditValidity(input: EditValidityInput): EditValidityResult 
     });
   }
 
-  // Items are mapped to shot inputs in cut order. A passage or an unplanned shot cannot be mapped, so buildTimeline
-  // is not run on a cut that does not match the plan.
+  // Items are mapped to shot inputs in cut order. A resolved passage is mapped to the shots of its segments. An unresolved passage or an
+  // unplanned shot cannot be mapped, so buildTimeline is not run on a cut that does not match the plan.
   let mappable = true;
   const placed: string[] = [];
   const shotInputs: ShotTimelineInput[] = [];
+  const segmentsOf = new Map<string, readonly string[]>();
   for (const item of timeline.items) {
     if (item.kind === "passage") {
-      failures.push({
-        kind: "unsupported_item",
-        itemKind: "passage",
-        id: item.passageId,
-        message: `Passage ${item.passageId} is placed, but edit validity does not check passages yet`,
-      });
-      mappable = false;
+      const resolved = input.passages?.get(item.passageId);
+      if (resolved === undefined || resolved.digest !== item.digest) {
+        failures.push({
+          kind: "unsupported_item",
+          itemKind: "passage",
+          id: item.passageId,
+          message: resolved === undefined
+            ? `Passage ${item.passageId} is placed, but it has not resolved, so it cannot be cut`
+            : `Passage ${item.passageId} is placed as ${item.digest}, but it resolved as ${resolved.digest}`,
+        });
+        mappable = false;
+        continue;
+      }
+      const segments = resolved.segments.map((id) => planShots.get(id));
+      const planFrames = segments.reduce((sum, shot) => sum + (shot?.targetFrames ?? 0), 0);
+      if (segments.some((shot) => shot === undefined)) {
+        failures.push({ kind: "unsupported_item", itemKind: "passage", id: item.passageId, message: `Passage ${item.passageId} names a shot the plan does not have` });
+        mappable = false;
+        continue;
+      }
+      if (item.durationInFrames !== planFrames) {
+        failures.push({
+          kind: "duration_mismatch",
+          shotId: item.passageId,
+          itemFrames: item.durationInFrames,
+          planFrames,
+          message: `Passage ${item.passageId} is ${item.durationInFrames} frames in the timeline, but its segments add up to ${planFrames}`,
+        });
+      }
+      segmentsOf.set(item.passageId, resolved.segments);
+      for (const shot of segments as readonly EditPlanShot[]) {
+        const accepted = input.accepted.get(shot.id);
+        if (!accepted) {
+          failures.push({
+            kind: "unsupported_item",
+            itemKind: "passage",
+            id: item.passageId,
+            message: `Passage ${item.passageId} resolved, but its segment ${shot.id} has no accepted take`,
+          });
+          mappable = false;
+          continue;
+        }
+        placed.push(shot.id);
+        shotInputs.push({ id: shot.id as ShotId, targetFrames: shot.targetFrames, handleFrames: shot.handleFrames, digest: accepted.digest as ArtifactDigest });
+      }
       continue;
     }
 
@@ -209,7 +261,7 @@ export function checkEditValidity(input: EditValidityInput): EditValidityResult 
 
     shotInputs.push({
       id: item.shotId as ShotId,
-      targetFrames: shot.targetFrames,
+      targetFrames: item.kind === "take" ? item.outFrame - item.inFrame : item.durationInFrames,
       handleFrames: shot.handleFrames,
       digest: (item.kind === "take" ? item.take.digest : item.digest) as ArtifactDigest,
     });
@@ -217,7 +269,7 @@ export function checkEditValidity(input: EditValidityInput): EditValidityResult 
 
   checkShotSequence(plan, placed, failures);
 
-  const transitionSpecs = transitionsFor(timeline, failures);
+  const transitionSpecs = transitionsFor(timeline, failures, segmentsOf);
   if (transitionSpecs === null) mappable = false;
 
   const narrationCues: MeasuredNarrationCueInput[] = [];
@@ -308,11 +360,10 @@ function checkShotSequence(plan: EditPlan, placed: readonly string[], failures: 
 }
 
 /**
- * The timeline's transitions as assembly's specs, one per adjacent pair of items. Returns null when the transitions do
- * not describe the items, after recording why. An effect with an overlap is a dissolve (its overlap needs handles, as a
- * dissolve's does); an effect with no overlap is a cut.
+ * The timeline's transitions as assembly's specs, one per adjacent pair of items. A legacy effect without a kind
+ * retains the existing dissolve or cut behavior according to its overlap.
  */
-function transitionsFor(timeline: EditTimeline, failures: EditFailure[]): TransitionSpec[] | null {
+function transitionsFor(timeline: EditTimeline, failures: EditFailure[], segmentsOf: ReadonlyMap<string, readonly string[]>): TransitionSpec[] | null {
   const ids = timeline.items.map((item) => (item.kind === "passage" ? item.passageId : item.shotId));
   const expectedCount = Math.max(0, ids.length - 1);
   if (timeline.transitions.length !== expectedCount) {
@@ -324,7 +375,16 @@ function transitionsFor(timeline: EditTimeline, failures: EditFailure[]): Transi
     return null;
   }
 
+  // A resolved passage is its segments, one after another: the transition into it lands on its first segment, the one out of it leaves
+  // from its last, and the segments inside it meet on a cut (the passage's own join, 3.3).
+  const firstOf = (id: string): string => segmentsOf.get(id)?.[0] ?? id;
+  const lastOf = (id: string): string => segmentsOf.get(id)?.at(-1) ?? id;
   const specs: TransitionSpec[] = [];
+  const inside = (id: string): void => {
+    const segments = segmentsOf.get(id) ?? [];
+    for (let at = 1; at < segments.length; at++) specs.push({ fromShotId: segments[at - 1]! as ShotId, toShotId: segments[at]! as ShotId, kind: "cut", frames: 0 });
+  };
+  if (ids.length > 0) inside(ids[0]!);
   let consistent = true;
   for (let index = 0; index < expectedCount; index++) {
     const transition = timeline.transitions[index]!;
@@ -339,7 +399,18 @@ function transitionsFor(timeline: EditTimeline, failures: EditFailure[]): Transi
       consistent = false;
       continue;
     }
-    const kind = transition.method === "dissolve" || (transition.method === "effect" && transition.frames > 0) ? "dissolve" : "cut";
+    let kind: TransitionSpec["kind"] = transition.method === "effect"
+      ? transition.frames > 0 ? "dissolve" : "cut"
+      : transition.method;
+    if (transition.method === "effect" && transition.effect) {
+      const effectKind = TRANSITION_EFFECT_KINDS.find((candidate) => candidate === transition.effect?.kind);
+      if (!effectKind) {
+        failures.push({ kind: "transition_mismatch", index, message: `Transition ${index} has unknown effect ${transition.effect.kind}` });
+        consistent = false;
+        continue;
+      }
+      kind = effectKind;
+    }
     if ((kind === "cut") !== (transition.frames === 0)) {
       failures.push({
         kind: "transition_mismatch",
@@ -349,7 +420,8 @@ function transitionsFor(timeline: EditTimeline, failures: EditFailure[]): Transi
       consistent = false;
       continue;
     }
-    specs.push({ fromShotId: from as ShotId, toShotId: to as ShotId, kind, frames: transition.frames });
+    specs.push({ fromShotId: lastOf(from) as ShotId, toShotId: firstOf(to) as ShotId, kind, frames: transition.frames });
+    inside(to);
   }
   return consistent ? specs : null;
 }

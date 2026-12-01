@@ -2,7 +2,7 @@ import { describe, expect, test } from "bun:test";
 import { createHash } from "node:crypto";
 import { mkdir, mkdtemp, readFile, realpath, rm, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { basename, join } from "node:path";
 import type { StudioToolCommand } from "../../core/src/studio/tool-command.ts";
 import { STUDIO_AUDIO_ENVELOPE_GRAPH, studioAudioJoinGraph, studioAudioSegmentGraph, studioLoopPalindromeGraph, studioLoopSeamGraph, studioPictureJoinGraph, studioPictureSegmentGraph, studioSourceConformGraph, studioStillHoldGraph } from "../../pipeline/src/hosted/studio/l-prod-graphs.ts";
 import { loadStudioToolRegistry, validateStudioCommandSafety } from "../../pipeline/src/hosted/studio/tools.ts";
@@ -74,6 +74,21 @@ describe("declared tool command boundary", () => {
       const link = join(job.directory, "link.wav"); await symlink(job.path, link);
       await expect(buildToolCommand(registry, "ffprobe", "streams", { input: "audio.wav" }, { ...job, resolveInput: async () => ({ path: link, digest: job.digest }) })).rejects.toThrow("regular file");
     } finally { await rm(job.directory, { recursive: true, force: true }); await rm(other.directory, { recursive: true, force: true }); }
+  });
+  test("a job directory reached through a symlink (macOS /tmp and /var/folders are links) accepts its own inputs, and still refuses a file outside it", async () => {
+    const job = await workspace(), other = await workspace();
+    const parent = join(tmpdir(), `studio-command-alias-${Date.now()}-${Math.random().toString(36).slice(2)}`);
+    await symlink(await realpath(tmpdir()), parent);
+    const alias = join(parent, basename(job.directory));
+    try {
+      const through = { ...job, directory: alias, path: join(alias, "source.wav"), resolveInput: async () => ({ path: join(alias, "source.wav"), digest: job.digest, mediaType: "audio/wav" }) };
+      const built = await buildToolCommand(registry, "ffprobe", "streams", { input: "audio.wav" }, through);
+      expect(built.argv.at(-1)).toBe(await realpath(job.path));
+      await expect(buildToolCommand(registry, "ffprobe", "streams", { input: "audio.wav" }, { ...through, resolveInput: async () => ({ path: other.path, digest: other.digest }) })).rejects.toThrow("outside the job directory");
+      const linked = join(tmpdir(), `studio-command-linked-${Date.now()}`);
+      await symlink(job.directory, linked);
+      try { await expect(buildToolCommand(registry, "ffprobe", "streams", { input: "audio.wav" }, { ...through, directory: linked })).rejects.toThrow("job directory must be private"); } finally { await rm(linked, { force: true }); }
+    } finally { await rm(parent, { force: true }); await rm(job.directory, { recursive: true, force: true }); await rm(other.directory, { recursive: true, force: true }); }
   });
   test("bounds an image sequence to the job's verified inputs", async () => {
     const job = await workspace();

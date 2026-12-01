@@ -1133,6 +1133,8 @@ export class RemotionAssembler implements Assembler {
           durationInFrames: sp.durationInFrames,
           incomingDissolveFrames: sp.incomingDissolveFrames,
           outgoingDissolveFrames: sp.outgoingDissolveFrames,
+          ...(sp.incomingTransitionKind ? { incomingTransitionKind: sp.incomingTransitionKind } : {}),
+          ...(sp.outgoingTransitionKind ? { outgoingTransitionKind: sp.outgoingTransitionKind } : {}),
           ...(sp.digest ? { digest: sp.digest } : {}),
         });
         continue;
@@ -1149,6 +1151,8 @@ export class RemotionAssembler implements Assembler {
         durationInFrames: sp.durationInFrames,
         incomingDissolveFrames: sp.incomingDissolveFrames,
         outgoingDissolveFrames: sp.outgoingDissolveFrames,
+        ...(sp.incomingTransitionKind ? { incomingTransitionKind: sp.incomingTransitionKind } : {}),
+        ...(sp.outgoingTransitionKind ? { outgoingTransitionKind: sp.outgoingTransitionKind } : {}),
         ...(sp.nativeSpeech ? { nativeSpeech: sp.nativeSpeech } : {}),
       });
     }

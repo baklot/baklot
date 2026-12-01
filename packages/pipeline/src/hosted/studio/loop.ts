@@ -53,13 +53,14 @@ import {
 } from "./contract.ts";
 import { STUDIO_DEPENDENCY_GRAPH, type StudioEvidenceNode, type StudioProductionForm } from "./dependency-graph.ts";
 import { isStudioState, STUDIO_GATE_ACTION_FORMAT, STUDIO_GATE_ACTION_KIND } from "./kind.ts";
+import { enqueueStudioJoinGateActions, type StudioJoinGateSteps } from "./joins/gate-actions.ts";
 import { StudioFollowOnWaiting, studioAuthorizedInFlight } from "./held-gates.ts";
 import { parseStudioSelector, resolveStudioSelector, studioArtifactCurrency, studioArtifactInputDigest, studioEvidenceNodes, studioGateBinding, studioMediumExcludedNodes } from "./graph.ts";
 import { STUDIO_INSTRUMENTS, type StudioInstrumentDeps, type StudioInstrumentRegistry } from "./instruments/index.ts";
 import type { StudioMediaSubjects, StudioMeasurePort, StudioMeasureScope } from "./instruments/media/port.ts";
 import type { EditJudge } from "./edit-judge.ts";
 import type { StudioGenerationClaim } from "./generation-claim.ts";
-import { loadStudioCheckCalls, studioAuthorityUnarmed, studioCheckArming, studioCheckStanding, studioEmptyMeansNotApplicable, studioInstrumentCost, type StudioConfirmedChecks } from "./control-standing.ts";
+import { loadStudioCheckCalls, studioAuthorityDecides, studioAuthorityUnarmed, studioCheckArming, studioCheckStanding, studioEmptyMeansNotApplicable, studioInstrumentCost, studioSubjectMedia, type StudioConfirmedChecks } from "./control-standing.ts";
 import { readStudioProduction } from "./production.ts";
 import { STUDIO_GATE_RELEASE } from "./release-data.ts";
 import { assertStudioWorkActive, readStudioReviewedRelease, studioReleaseScope, StudioWorkStopped, type StudioResumeGate } from "./resume-hold.ts";
@@ -73,6 +74,8 @@ export const STUDIO_LOOP_OWNER = "studio-loop";
 
 const BRIEF_ARTIFACT = "brief";
 const INTENT_STATION = "intent";
+/** The station of the gates of a production's passages and bridges (production-policy.ts). */
+const JOIN_STATION = "produce";
 /** The graph's evidence nodes. The graph is a generated constant, so the element type is stated once here. */
 const EVIDENCE = STUDIO_DEPENDENCY_GRAPH.evidence as unknown as readonly StudioEvidenceNode[];
 
@@ -619,48 +622,60 @@ async function enqueueGate(loop: Loop, gate: string, authority: "instrument" | "
  }
 }
 
+/** How a wait names a gate: the gate for the intent, the unit and the gate for any other unit. */
+const waitLabel = (unit: StudioUnitRef, gate: string): string => unit.id === INTENT_UNIT.id ? gate : `${unit.id} ${gate}`;
+
 /** Step: run each intent instrument gate that has no evidence on its live binding (L51, L52 step 6). */
 async function enqueueInstrumentGates(loop: Loop, costs: readonly ("free" | "judged")[] = ["free", "judged"]): Promise<boolean> {
  let changed = false;
  for (const gate of studioInstrumentGates()) {
   for (const cost of costs) {
-   const view = await currentView(loop);
-   if (!view.state.policy.gates.some((record) => record.station === INTENT_STATION && record.unitKind === INTENT_UNIT.kind && record.gate === gate && record.authorities.includes("instrument"))) continue;
-   const nodes = nodesOfCost(view.state, INTENT_UNIT, gate, cost);
-   if (nodes.length === 0) continue;
-   if (!requiredArtifactsCurrent(view.state, nodes)) continue;
-   const bound = studioGateBinding(view.state, INTENT_UNIT, gate as EngineGate, "instrument", { cost, instruments: nodes.map((node) => node.instrument) });
-   if (!bound.ok) {
-    loop.waiting.push({ step: `${gate} instrument`, reasons: bound.reasons });
-    continue;
-   }
-   if (instrumentEvidenceOn(view, INTENT_UNIT, gate, cost, bound.binding).length > 0) continue;
-   if (loop.scope !== undefined && cost === "judged") {
-    loop.waiting.push({ step: `${gate} instrument`, reasons: ["model-judged checks require metered admission"] });
-    continue;
-   }
-   if (loop.scope !== undefined || loop.holdNewGates) {
-    const pending = (await outstandingGateActions(loop)).find((item) => {
-     const payload = payloadOf(item, loop.address.productionId);
-     return payload?.authority === "instrument" && payload.unitId === INTENT_UNIT.id && payload.gate === gate
-      && payload.cost === cost && digestOf(payload.binding) === digestOf(bound.binding);
-    });
-    if (pending !== undefined) {
-     if (await gateNeedsReview(loop, pending)
-      && !loop.actions.some((item) => item.actionId === pending.id && item.step === "held")) {
-      loop.actions.push({ actionId: pending.id, gate, authority: "instrument", step: "held", result: null });
-     }
-     continue;
-    }
-   }
-   const action = await enqueueGate(loop, gate, "instrument", INTENT_UNIT, cost);
-   if (action === null) continue;
-   if (loop.scope !== undefined || loop.holdNewGates) { changed = true; continue; }
-   if (await claimAndRun(loop, action, gate, "instrument")) changed = true;
-   else loop.waiting.push({ step: `${gate} instrument`, reasons: ["the action could not be claimed"] });
+   if (await enqueueUnitInstrumentGate(loop, INTENT_UNIT, INTENT_STATION, gate, cost)) changed = true;
   }
  }
  return changed;
+}
+
+/**
+ * One gate of one unit, one cost class: enqueue its instrument action when the gate's binding is live and no evidence stands on it, and
+ * run the action (L51, L52). Returns true when the pass wrote anything. The intent and the passages and bridges of a production use it.
+ */
+async function enqueueUnitInstrumentGate(loop: Loop, unit: StudioUnitRef, station: string, gate: string, cost: "free" | "judged"): Promise<boolean> {
+ const view = await currentView(loop);
+ if (!view.state.policy.gates.some((record) => record.station === station && record.unitKind === unit.kind && record.gate === gate && record.authorities.includes("instrument"))) return false;
+ const nodes = nodesOfCost(view.state, unit, gate, cost);
+ if (nodes.length === 0) return false;
+ if (!requiredArtifactsCurrent(view.state, nodes)) return false;
+ const bound = studioGateBinding(view.state, unit, gate as EngineGate, "instrument", { cost, instruments: nodes.map((node) => node.instrument) });
+ if (!bound.ok) {
+  loop.waiting.push({ step: `${waitLabel(unit, gate)} instrument`, reasons: bound.reasons });
+  return false;
+ }
+ if (instrumentEvidenceOn(view, unit, gate, cost, bound.binding).length > 0) return false;
+ if (loop.scope !== undefined && cost === "judged") {
+  loop.waiting.push({ step: `${waitLabel(unit, gate)} instrument`, reasons: ["model-judged checks require metered admission"] });
+  return false;
+ }
+ if (loop.scope !== undefined || loop.holdNewGates) {
+  const pending = (await outstandingGateActions(loop)).find((item) => {
+   const payload = payloadOf(item, loop.address.productionId);
+   return payload?.authority === "instrument" && payload.unitId === unit.id && payload.gate === gate
+    && payload.cost === cost && digestOf(payload.binding) === digestOf(bound.binding);
+  });
+  if (pending !== undefined) {
+   if (await gateNeedsReview(loop, pending)
+    && !loop.actions.some((item) => item.actionId === pending.id && item.step === "held")) {
+    loop.actions.push({ actionId: pending.id, gate, authority: "instrument", step: "held", result: null });
+   }
+   return false;
+  }
+ }
+ const action = await enqueueGate(loop, gate, "instrument", unit, cost);
+ if (action === null) return false;
+ if (loop.scope !== undefined || loop.holdNewGates) return true;
+ if (await claimAndRun(loop, action, gate, "instrument")) return true;
+ loop.waiting.push({ step: `${waitLabel(unit, gate)} instrument`, reasons: ["the action could not be claimed"] });
+ return false;
 }
 
 /**
@@ -681,46 +696,71 @@ export async function runFreeIntentInstruments(db: StateDatabase, address: Studi
 async function enqueueAgentGates(loop: Loop): Promise<boolean> {
  let changed = false;
  for (const gate of studioAgentGates()) {
-  const view = await currentView(loop);
-  if (!view.state.policy.gates.some((record) => record.station === INTENT_STATION && record.unitKind === INTENT_UNIT.kind && record.gate === gate && record.authorities.includes("agent"))) continue;
-  const bound = studioGateBinding(view.state, INTENT_UNIT, gate as EngineGate, "agent");
-  if (!bound.ok) {
-   loop.waiting.push({ step: `${gate} agent`, reasons: bound.reasons });
-   continue;
-  }
-  const groups = view.evaluation?.units.find((item) => item.unit.id === INTENT_UNIT.id)?.instrumentBindings[gate];
-  if (groups === undefined || !Object.entries(groups).every(([cost, binding]) => instrumentEvidenceOn(view, INTENT_UNIT, gate, cost as "free" | "judged", binding).some((item) => item.result === "pass" && item.instrumentAvailable && item.decides !== false))) continue;
-  if (evidenceOn(view.run, gate, "agent", bound.binding).length > 0) continue;
-  const confirmed = await loadStudioCheckCalls(loop.db, loop.rt.release, loop.rt.deps.catalog ?? []);
-  const nodes = studioEvidenceNodes(view.state).filter((node) => node.unitKind === INTENT_UNIT.kind && node.gate === gate && node.authority === "agent");
-  const blocked = nodes.find((node) => studioAuthorityUnarmed({ nodes: [node], release: loop.rt.release, confirmed, catalog: loop.rt.deps.catalog ?? [] }));
-  if (blocked !== undefined) {
-   loop.waiting.push({ step: `${gate} agent`, reasons: [`unarmed: ${blocked.instrument}`] });
-   continue;
-  }
-  const key = digestOf(bound.binding);
-  const outstanding = await outstandingGateActions(loop);
-  const pending = outstanding.find((action) => {
-   const payload = payloadOf(action, loop.address.productionId);
-   return payload !== null && payload.gate === gate && payload.authority === "agent" && digestOf(payload.binding) === key;
-  });
-  if (pending) {
-   if ((loop.scope !== undefined || loop.holdNewGates) && await gateNeedsReview(loop, pending)
-    && !loop.actions.some((item) => item.actionId === pending.id && item.step === "held")) {
-    loop.actions.push({ actionId: pending.id, gate, authority: "agent", step: "held", result: null });
-   }
-   continue;
-  }
-  if (outstanding.length > 0) {
-   if ((loop.scope !== undefined || loop.holdNewGates) && await gateNeedsReview(loop, outstanding[0]!) && !loop.actions.some((item) => item.actionId === outstanding[0]!.id && item.step === "held")) {
-    loop.actions.push({ actionId: outstanding[0]!.id, gate, authority: "agent", step: "held", result: null });
-   }
-   loop.waiting.push({ step: `${gate} agent`, reasons: ["an action is outstanding for this production"] });
-   continue;
-  }
-  if ((await enqueueGate(loop, gate, "agent")) !== null) changed = true;
+  if (await enqueueUnitAgentGate(loop, INTENT_UNIT, INTENT_STATION, gate, gate)) changed = true;
  }
  return changed;
+}
+
+/**
+ * One agent gate of one unit: enqueue its action once the instrument gate `after` has passed, deciding, on the live binding (L87). For an
+ * intent gate that is the same gate; for the review of a passage or a bridge it is the gate that measures the join.
+ */
+async function enqueueUnitAgentGate(loop: Loop, unit: StudioUnitRef, station: string, gate: string, after: string): Promise<boolean> {
+ const view = await currentView(loop);
+ if (!view.state.policy.gates.some((record) => record.station === station && record.unitKind === unit.kind && record.gate === gate && record.authorities.includes("agent"))) return false;
+ const bound = studioGateBinding(view.state, unit, gate as EngineGate, "agent");
+ if (!bound.ok) {
+  loop.waiting.push({ step: `${waitLabel(unit, gate)} agent`, reasons: bound.reasons });
+  return false;
+ }
+ const groups = view.evaluation?.units.find((item) => item.unit.id === unit.id)?.instrumentBindings[after];
+ if (groups === undefined || !Object.entries(groups).every(([cost, binding]) => instrumentEvidenceOn(view, unit, after, cost as "free" | "judged", binding).some((item) => item.result === "pass" && item.instrumentAvailable && item.decides !== false))) return false;
+ if (evidenceOn(view.run, gate, "agent", bound.binding, unit.id).length > 0) return false;
+ const confirmed = await loadStudioCheckCalls(loop.db, loop.rt.release, loop.rt.deps.catalog ?? []);
+ const nodes = studioEvidenceNodes(view.state).filter((node) => node.unitKind === unit.kind && node.gate === gate && node.authority === "agent");
+ const standing = { release: loop.rt.release, confirmed, catalog: loop.rt.deps.catalog ?? [], mediaOf: (node: StudioEvidenceNode) => studioSubjectMedia({ state: view.state, unit, node }) };
+ const blocked = nodes.find((node) => studioAuthorityUnarmed({ ...standing, nodes: [node] }))
+  // An unconfirmed join review requires a person instead of queueing a machine read.
+  ?? (unit.kind === "passage" || unit.kind === "bridge"
+   ? nodes.find((node) => !studioAuthorityDecides({ ...standing, nodes: [node] }))
+   : undefined);
+ if (blocked !== undefined) {
+  loop.waiting.push({ step: `${waitLabel(unit, gate)} agent`, reasons: [`unarmed: ${blocked.instrument}`] });
+  return false;
+ }
+ const key = digestOf(bound.binding);
+ const outstanding = await outstandingGateActions(loop);
+ const pending = outstanding.find((action) => {
+  const payload = payloadOf(action, loop.address.productionId);
+  return payload !== null && payload.unitId === unit.id && payload.gate === gate && payload.authority === "agent" && digestOf(payload.binding) === key;
+ });
+ if (pending) {
+  if ((loop.scope !== undefined || loop.holdNewGates) && await gateNeedsReview(loop, pending)
+   && !loop.actions.some((item) => item.actionId === pending.id && item.step === "held")) {
+   loop.actions.push({ actionId: pending.id, gate, authority: "agent", step: "held", result: null });
+  }
+  return false;
+ }
+ if (outstanding.length > 0) {
+  if ((loop.scope !== undefined || loop.holdNewGates) && await gateNeedsReview(loop, outstanding[0]!) && !loop.actions.some((item) => item.actionId === outstanding[0]!.id && item.step === "held")) {
+   loop.actions.push({ actionId: outstanding[0]!.id, gate, authority: "agent", step: "held", result: null });
+  }
+  loop.waiting.push({ step: `${waitLabel(unit, gate)} agent`, reasons: ["an action is outstanding for this production"] });
+  return false;
+ }
+ return (await enqueueGate(loop, gate, "agent", unit)) !== null;
+}
+
+/** What the passage and bridge gate step asks of the loop: the same two steps the intent uses, one unit at a time. */
+function joinGateSteps(loop: Loop): StudioJoinGateSteps {
+ return {
+  instrument: async (unit, gate) => {
+   let changed = false;
+   for (const cost of ["free", "judged"] as const) if (await enqueueUnitInstrumentGate(loop, unit, JOIN_STATION, gate, cost)) changed = true;
+   return changed;
+  },
+  agent: (unit, gate, after) => enqueueUnitAgentGate(loop, unit, JOIN_STATION, gate, after),
+ };
 }
 
 /** One pass (L52). Returns true when the pass wrote anything. Every step reads the state it needs fresh. */
@@ -794,6 +834,10 @@ async function onePass(loop: Loop): Promise<boolean> {
  if (!pendingIntent) {
   if (await enqueueInstrumentGates(loop)) changed = true;
   if (await enqueueAgentGates(loop)) changed = true;
+  // Passages and bridges are produce units: the run holds them only once the intent is locked.
+  const joined = await currentView(loop);
+  if (joined.evaluation?.units.some((item) => item.unit.kind === "passage" || item.unit.kind === "bridge") === true
+   && await enqueueStudioJoinGateActions(joinGateSteps(loop), joined.state)) changed = true;
  }
  if (pendingIntent) throw new (await import("./after-act.ts")).StudioFollowOnHeld();
  return changed;

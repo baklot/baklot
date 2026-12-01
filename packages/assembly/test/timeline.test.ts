@@ -9,6 +9,38 @@ import {
 } from "../src/timeline.ts";
 
 describe("timeline arithmetic and handles", () => {
+  it("checks both handles and places every supported effect as an overlap", () => {
+    for (const kind of ["dissolve", "fade_black", "fade_white", "slide_left", "slide_right", "zoom_in"] as const) {
+      for (const side of ["outgoing", "incoming"] as const) {
+        const shots: ShotTimelineInput[] = [
+          { id: "A" as ShotId, targetFrames: 100, handleFrames: side === "outgoing" ? 3 : 8 },
+          { id: "B" as ShotId, targetFrames: 100, handleFrames: side === "incoming" ? 3 : 8 },
+        ];
+        const result = buildTimeline({ fps: 24, shots, defaultTransition: { kind, frames: 4 } });
+        expect(result.ok).toBe(false);
+        if (!result.ok) expect(result.error).toMatchObject({ kind: "insufficient_handle", side });
+      }
+      const shots: ShotTimelineInput[] = [
+        { id: "A" as ShotId, targetFrames: 100, handleFrames: 4 },
+        { id: "B" as ShotId, targetFrames: 100, handleFrames: 4 },
+      ];
+      const result = buildTimeline({ fps: 24, shots, defaultTransition: { kind, frames: 4 } });
+      expect(result.ok).toBe(true);
+      if (result.ok) {
+        expect(result.timeline.totalFrames).toBe(196);
+        expect(result.timeline.transitions[0]).toMatchObject({ kind, startFrame: 96, frames: 4 });
+      }
+    }
+  });
+
+  it("refuses a cut with nonzero frames", () => {
+    const shots: ShotTimelineInput[] = [
+      { id: "A" as ShotId, targetFrames: 100, handleFrames: 4 },
+      { id: "B" as ShotId, targetFrames: 100, handleFrames: 4 },
+    ];
+    expect(buildTimeline({ fps: 24, shots, defaultTransition: { kind: "cut", frames: 1 } }).ok).toBe(false);
+  });
+
   it("60 shots of 5 seconds at 30fps with 59 dissolves of 15 frames yields exactly 8115 frames", () => {
     // Hand-worked example from specification:
     // 60 shots of 5 seconds at 30fps = 150 frames each.

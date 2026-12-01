@@ -2,6 +2,7 @@ import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { artifactTypeSchema, engineGateSchema, type ArtifactRef, type ArtifactType, type CreativeStation } from "../../../../core/src/studio/common.ts";
+import { omitHeldBridgeRequests } from "./joins/reader-scope.ts";
 import { validateBrief } from "../../../../core/src/studio/documents/brief.ts";
 import { validateConstraints } from "../../../../core/src/studio/documents/constraints.ts";
 import type { StudioCommission } from "../../../../core/src/studio/commission.ts";
@@ -35,6 +36,7 @@ import { loadStudioReviewItems, readStudioReviewSound, readStudioReviewSource, s
 import { loadStageBindingSource, readStageCalls, stageBindingFrom, stageCallState, readStageNotes, readStageSourceFence, type StudioStageBinding, type StudioStageBindingSource, type StudioStageSourceFence } from "./stage-calls.ts";
 import { effectiveStageDefinition, loadStudioStageRegistry, studioEvidenceStation, studioStageNotApplicable, type StudioStageRegistry, type StudioStageScope } from "./stage-registry.ts";
 import { studioStageModuleFor } from "./stages/modules.ts";
+import { studioStageInputsFor, studioTransitionsRole } from "./joins/applicability.ts";
 
 export type StudioAgentContextPart = StudioModelPart;
 export type StudioAgentContextResult =
@@ -95,6 +97,8 @@ function materialValue(value: Json, reviewer = false): Json {
     .map(([key, child]) => [key, materialValue(child, reviewer || /^(?:reviewers?|screeners?)$/i.test(key))]));
   return value;
 }
+/** A document as a read of it sees it: the ordinary projection with no held bridge request in it. */
+export function studioReaderMaterial(value: Json): Json { return omitHeldBridgeRequests(materialValue(value)); }
 function typeOfId(id: string): ArtifactType {
   const parsed = artifactTypeSchema.safeParse(id.split("/", 1)[0]);
   if (!parsed.success) fail(`unknown document type for ${id}`);
@@ -334,7 +338,10 @@ export async function assembleAgentContext(rt: StudioRuntime, address: StudioAdd
   const targets = task.make?.targets ?? stage.artifacts.patterns;
   const items: Item[] = [];
   const reviewConsent: { refs: ArtifactRef[]; digests: string[] } = { refs: [], digests: [] };
-  const add = (kind: string, id: string, value: Json, digest = studioDigest(value)) => { items.push({ kind, id, digest, value }); };
+  const add = (kind: string, id: string, value: Json, digest?: string) => {
+    const projected = omitHeldBridgeRequests(value);
+    items.push({ kind, id, digest: digest ?? studioDigest(projected), value: projected });
+  };
   const sourceDigests = new Map<string, string>();
   const addSource = (row: StudioEffectiveSource): void => {
     const label = row.layer.kind === "production" ? "production" : `project/${row.layer.projectId}`;
@@ -396,10 +403,11 @@ export async function assembleAgentContext(rt: StudioRuntime, address: StudioAdd
   const selected: typeof source.snapshots[number][] = [];
   let needsMediaFacts = false;
   const inputMedia: { readonly stageId: CreativeStation; readonly ref: StudioAgentWorkRecord["bases"][number] }[] = [];
-  const inputIds = work.subject?.kind === "gate" ? [] : stage.inputs[0] === "*" ? registry.inPhaseOrder.filter((entry) => entry.id !== stage.id).map((entry) => entry.id) : stage.inputs;
-  const required = new Set<string>(studioAgentRequiredInputs(stage));
+  const inputIds = work.subject?.kind === "gate" ? [] : stage.inputs[0] === "*" ? registry.inPhaseOrder.filter((entry) => entry.id !== stage.id).map((entry) => entry.id)
+    : studioStageInputsFor(stage.id, stage.inputs.filter((id): id is CreativeStation => id !== "*"), view.state);
+  const required = new Set<string>(studioStageInputsFor(stage.id, studioAgentRequiredInputs(stage), view.state));
   for (const inputId of inputIds) {
-    if (inputId === "*") continue;
+    if (inputId === "bridges" && studioTransitionsRole(view.state) === "not_applicable") continue;
     const input = definition(inputId);
     const binding = await stageBindingFrom(rt.db, address, source, input, scope);
     if (!studioAgentInputAccepted(input, binding, await readStageCalls(rt.db, address, inputId), view)) {

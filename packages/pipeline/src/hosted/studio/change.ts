@@ -27,6 +27,7 @@ import { studioChangeRules, type StudioChangeReads, type StudioChangeRuleInput }
 import { PLAN_ARTIFACT, asJson, iso, loadStudioRun, nowOf, readStudioHead, studioProduction, type StudioAddress, type StudioClockOptions } from "./controller-core.ts";
 import { loadStudioBindingState } from "./controller.ts";
 import { effectiveStudioArtifacts, loadStudioLayers, readStudioEffectiveDocument } from "./effective.ts";
+import { compileStudioPlan } from "./plan-compile.ts";
 import { readStudioPlacement } from "./projects.ts";
 import { studioInstrumentCost } from "./control-standing.ts";
 import { STUDIO_INSTRUMENTS } from "./instruments/index.ts";
@@ -40,6 +41,7 @@ import { assertStudioWorkActive } from "./resume-hold.ts";
 import { assertStudioLayerRefusalsCurrent, prepareStudioLayerRefusals } from "./scope-store.ts";
 import {
  INTENT_UNIT,
+ STUDIO_COMPILED_CONTRACT_TYPES,
  studioArtifactRevisionPath,
  studioDigest,
  studioProposalDecisionPath,
@@ -303,7 +305,7 @@ function beatIdsOf(content: Json | null): ReadonlySet<string> {
 }
 
 function emptyReads(beatIds: ReadonlySet<string>): StudioChangeReads {
- return { commission: null, brief: null, medium: null, beatIds, scriptLineIds: new Set(), referenceIds: new Set(), shotCanonKeys: new Set() };
+ return { commission: null, brief: null, medium: null, beatIds, scriptLineIds: new Set(), referenceIds: new Set(), shotCanonKeys: new Set(), shotOrder: null };
 }
 
 /** Reads effective production documents for the rules, including inherited sources. */
@@ -323,11 +325,30 @@ export async function loadStudioChangeReads(db: StateDatabase, address: StudioAd
  const brief = document("brief");
  const constraints = document("constraints");
  const timebase = isRecord(constraints) && isRecord(constraints.timebase) ? constraints.timebase : null;
+ const compiledInputs = artifacts.filter((artifact) => (STUDIO_COMPILED_CONTRACT_TYPES as readonly string[]).includes(artifact.type));
+ const compiled = compiledInputs.every((artifact) => artifact.content !== null)
+  ? compileStudioPlan(compiledInputs.map((artifact) => ({ ...artifact, content: artifact.content as Json }))) : null;
+ const script = document("script");
+ const scenes = isRecord(script) && Array.isArray(script.scenes)
+  ? script.scenes.flatMap((scene) => isRecord(scene) && typeof scene.id === "string" ? [scene.id] : []) : [];
+ const sceneIndex = new Map(scenes.map((id, index) => [id, index] as const));
+ const shots = artifacts.filter((artifact) => artifact.type === "shot-contract").map((artifact) => artifact.content);
+ const validShots = shots.every((shot) => isRecord(shot) && typeof shot.id === "string" && typeof shot.sceneId === "string" && typeof shot.ordinal === "number");
+ const orderedShots = validShots ? shots as unknown as { id: string; sceneId: string; ordinal: number }[] : [];
+ orderedShots.sort((a, b) => {
+  const ai = sceneIndex.get(a.sceneId), bi = sceneIndex.get(b.sceneId);
+  if (ai === undefined && bi !== undefined) return -1;
+  if (ai !== undefined && bi === undefined) return 1;
+  if (ai === undefined && bi === undefined && a.sceneId !== b.sceneId) return a.sceneId < b.sceneId ? -1 : 1;
+  if (ai !== bi) return (ai ?? 0) - (bi ?? 0);
+  return a.ordinal - b.ordinal || (a.id < b.id ? -1 : a.id > b.id ? 1 : 0);
+ });
  return {
   commission,
   brief: isRecord(brief) && typeof brief.form === "string" && typeof brief.story === "string" && typeof brief.container === "string"
    ? { form: brief.form, story: brief.story, container: brief.container } : null,
   medium: commission?.medium ?? (timebase?.kind === "picture" || timebase?.kind === "audio" ? timebase.kind : null),
+  shotOrder: compiled?.ok ? compiled.plan.shots.map((shot) => shot.id) : orderedShots.length > 0 ? orderedShots.map((shot) => shot.id) : null,
   beatIds: beatIdsOf(document("beats")),
   scriptLineIds: idsOf(document("script"), "lines", "id"),
   referenceIds: idsOf(document("references"), "entries", "id"),

@@ -93,7 +93,7 @@ function safeFilter(command: string, name: string, value: string): boolean {
     const match = name === "scale" ? /^scale=([1-9]\d{0,3}):([1-9]\d{0,3}):flags=lanczos$/.exec(value) : null;
     return match !== null && Number(match[1]) <= 8192 && Number(match[2]) <= 8192;
   }
-  if (command === "shared-picture-frame") return name === "frame" && /^select=eq\(n\\,(?:0|[1-9]\d{0,6})\)$/.test(value);
+  if (command === "shared-picture-frame" || command === "passage-still") return name === "frame" && /^select=eq\(n\\,(?:0|[1-9]\d{0,6})\)$/.test(value);
   if (command === "shared-product-samples") {
     const match = name === "sampling" ? /^(?:fps=([1-9]\d{0,2}\.\d{4}),)?scale=160:90$/.exec(value) : null;
     return match !== null && (match[1] === undefined || Number(match[1]) <= 240);

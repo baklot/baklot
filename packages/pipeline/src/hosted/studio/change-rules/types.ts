@@ -11,6 +11,7 @@ export interface StudioChangeReads {
  readonly scriptLineIds: ReadonlySet<string>;
  readonly referenceIds: ReadonlySet<string>;
  readonly shotCanonKeys: ReadonlySet<string>;
+ readonly shotOrder?: readonly string[] | null;
  /** The current recording plan, read with the other production facts and fenced at acceptance. */
  readonly recordingPlan?: Json | null;
 }

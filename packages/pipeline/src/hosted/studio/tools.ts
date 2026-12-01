@@ -202,6 +202,10 @@ const MEDIA_INPUTS: Readonly<Record<string, {
     argv: [...PRODUCTION_BASE, "-protocol_whitelist", "file,pipe", "-i", param("input"), ...PRODUCTION_PICTURE],
     mediaTypes: REVIEW_VIDEO, filter: "graph",
   },
+  "ffmpeg/passage-still": {
+    argv: ["ffmpeg", "-nostdin", "-v", "error", "-xerror", "-protocol_whitelist", "file,pipe", "-i", param("input"), "-vf", param("frame"), "-frames:v", "1", "-an", "-update", "1", "-y", param("output")],
+    mediaTypes: REVIEW_VIDEO, filter: "frame",
+  },
 };
 
 const PNG_NAME = "^[A-Za-z0-9][A-Za-z0-9._-]*\\.png$";

@@ -10,6 +10,8 @@ import {
   INTENT_UNIT,
   STUDIO_UNIT_GATES,
   shotUnit,
+  passageUnit,
+  bridgeUnit,
   studioReviewChallengePath,
   studioReviewConsumedPath,
   studioReviewDecisionPath,
@@ -275,14 +277,17 @@ describe("commitStudioTransition", () => {
 describe("unit, subject and review path helpers", () => {
   test("shotUnit, studioUnitOf and studioSubjectKey", () => {
     expect(shotUnit("SH02")).toEqual({ kind: "shot", id: "shot/SH02", params: { shotId: "SH02" } });
-    for (const unit of [INTENT_UNIT, AUDIO_UNIT, CUT_UNIT, DELIVER_UNIT, shotUnit("SH02")]) {
+    for (const unit of [INTENT_UNIT, AUDIO_UNIT, CUT_UNIT, DELIVER_UNIT, shotUnit("SH02"), passageUnit("P1"), bridgeUnit("SH02", "SH03")]) {
       expect(studioUnitOf(unit.id)).toEqual(unit);
     }
-    for (const id of ["shot/", "shot", "cut/extra", "passage/1", "bridge/1", "SH02", ""]) {
+    for (const id of ["shot/", "shot", "cut/extra", "passage/", "bridge/1", "bridge/A~", "bridge/~B", "bridge/A~B~C", "SH02", ""]) {
       expect(studioUnitOf(id)).toBeNull();
     }
 
-    expect(STUDIO_UNIT_GATES).toEqual({ shot: ["still", "technical", "review"], audio: ["technical", "review"], cut: ["cut_lock", "assembly"], deliver: ["package"] });
+    expect(STUDIO_UNIT_GATES).toEqual({
+      shot: ["still", "technical", "review"], audio: ["technical", "review"], passage: ["technical", "review"], bridge: ["bridge_continuity", "review"],
+      cut: ["cut_lock", "assembly"], deliver: ["package"],
+    });
 
     expect(studioSubjectKey("still", { kind: "shot", shotId: "SH02" })).toBe("still|shot:SH02");
     expect(studioSubjectKey("escalation", { kind: "production" })).toBe("escalation|production");

@@ -1,5 +1,7 @@
 import type { ArtifactDigest } from "../../../../../core/src/domain.ts";
 import { createRationalTime, createTimeRange, mediaRelativePath, type OtioClip, type OtioTimeline, type OtioTrack, type OtioTrackChild } from "../../../../../assembly/src/otio/index.ts";
+import { studioRenderableJoin, type StudioRenderableJoin } from "../../../../../core/src/studio/joins.ts";
+import { joinOffsets, otioJoinTransition } from "../joins/otio-join.ts";
 import type { StudioCutItem, StudioCutModel, StudioCutTrack } from "./cut-model.ts";
 
 export interface ProgramTimelineMetadata {
@@ -41,15 +43,20 @@ export function programOtio(model: StudioCutModel, mediaTypes: ReadonlyMap<strin
       const children: OtioTrackChild[] = [];
       for (let i = 0; i < items.length; i++) {
         const item = items[i]!;
-        const incoming = model.joins[i - 1], outgoing = model.joins[i];
-        if (incoming && incoming.method !== "cut" && incoming.method !== "dissolve") throw new Error("unsupported_join");
-        const inOffset = incoming?.method === "dissolve" ? Math.floor(incoming.frames / 2) : 0;
-        const outOffset = outgoing?.method === "dissolve" ? outgoing.frames - Math.floor(outgoing.frames / 2) : 0;
+        // A join the hosted renderer cannot draw (an effect with no known kind) is refused, never written as a cut.
+        const drawn = (join: StudioCutModel["joins"][number] | undefined): StudioRenderableJoin => {
+          if (join === undefined) return { method: "cut", frames: 0 };
+          const renderable = studioRenderableJoin({ method: join.method, frames: join.frames, effect: join.effect === undefined ? undefined : { kind: join.effect } });
+          if (renderable === null) throw new Error("unsupported_join");
+          return renderable;
+        };
+        const incoming = drawn(model.joins[i - 1]), outgoing = drawn(model.joins[i]);
+        const inOffset = incoming.method === "cut" ? 0 : joinOffsets(incoming.frames).inOffset;
+        const outOffset = outgoing.method === "cut" ? 0 : joinOffsets(outgoing.frames).outOffset;
         const duration = item.duration - inOffset - outOffset;
         if (duration < 1 || item.source === null) throw new Error("invalid transition handles");
         children.push(clip(item, item.source.inFrame + inOffset, duration));
-        if (outgoing?.method === "dissolve") children.push({ OTIO_SCHEMA: "Transition.1", name: "dissolve", transition_type: "SMPTE_Dissolve",
-          in_offset: createRationalTime(Math.floor(outgoing.frames / 2), fps), out_offset: createRationalTime(outgoing.frames - Math.floor(outgoing.frames / 2), fps) });
+        if (outgoing.method !== "cut") children.push(otioJoinTransition(outgoing, fps));
       }
       tracks.push({ OTIO_SCHEMA: "Track.1", name: `${track.id} ${track.label}`, kind: "Video", children });
       continue;

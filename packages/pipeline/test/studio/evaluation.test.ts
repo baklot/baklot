@@ -70,6 +70,8 @@ const POLICY: StudioPolicySnapshot = (() => {
 })();
 
 const DOCUMENTS = f1Artifacts();
+/** The F1 documents without a passage or a transition: a plan with no join, so a run holding only the cut has nothing else to wait on. */
+const CUT_ALONE_DOCUMENTS = DOCUMENTS.filter((doc) => doc.type !== "passage" && doc.type !== "transition");
 const CONFIRMED_PRODUCE = confirmedProduceRelease(f1Release());
 
 type Content = Record<string, Json>;
@@ -726,7 +728,7 @@ describe("@locked and the cut lock (L20, L32)", () => {
     expect(entryOf(unlocked, "locked", "cut")).toEqual({ unavailable: "@locked for cut: no current edit-decision" });
     expect(studioArtifactInputDigest({ ...before, qualified: unlocked.qualified }, "master/film-picture").ok).toBe(false);
 
-    const decided = stateOf(DOCUMENTS, [mediaSnapshot("edit-decision", "edit-decision")], {});
+    const decided = stateOf(CUT_ALONE_DOCUMENTS, [mediaSnapshot("edit-decision", "edit-decision")], {});
     const human = humanOf([approval(decided, "cut", "cut_lock", "cut")], [passed(decided, "cut", "cut_lock", "instrument")]);
     const locked = evaluate(decided, cutOnlyRun({ cut: { cut_lock: "pass" } }), human);
     expect(gateOf(locked.graph, "cut", "cut_lock").status).toBe("passed");
@@ -778,12 +780,15 @@ describe("the cut's prerequisites and the gates of an accepted take (S3 #2, #6; 
     expect(gateOf(held.graph, "cut", "cut_lock").reason).toContain("upstream_not_passed: shot/f1-s1 is ");
     expect(entryOf(held, "locked", "cut")).toEqual({ unavailable: "@locked for cut: cut_lock is pending, not passed" });
 
-    const alone = evaluate(decided, cutOnlyRun({ cut: { cut_lock: "pass" } }), human);
+    // The run holds the cut alone, so the plan names no passage or bridge for it to wait on (a plan that does would hold the cut: L-IJ 3.3).
+    const lone = stateOf(CUT_ALONE_DOCUMENTS, [mediaSnapshot("edit-decision", "edit-decision")], {});
+    const loneHuman = humanOf([approval(lone, "cut", "cut_lock", "cut")], [passed(lone, "cut", "cut_lock", "instrument")]);
+    const alone = evaluate(lone, cutOnlyRun({ cut: { cut_lock: "pass" } }), loneHuman);
     expect(gateOf(alone.graph, "cut", "cut_lock").status).toBe("passed");
   });
 
   test("@locked is unavailable with a current edit decision and passing instrument evidence, when no human cut decision exists", () => {
-    const decided = stateOf(DOCUMENTS, [mediaSnapshot("edit-decision", "edit-decision")], {});
+    const decided = stateOf(CUT_ALONE_DOCUMENTS, [mediaSnapshot("edit-decision", "edit-decision")], {});
     const result = evaluate(decided, cutOnlyRun({ cut: { cut_lock: "pass" } }), NO_HUMAN, [passed(decided, "cut", "cut_lock", "instrument")]);
     expect(gateOf(result.graph, "cut", "cut_lock").status).toBe("waiting_human");
     expect(entryOf(result, "locked", "cut")).toEqual({ unavailable: "@locked for cut: cut_lock is waiting_human, not passed" });

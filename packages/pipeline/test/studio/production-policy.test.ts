@@ -129,6 +129,10 @@ describe("production policy", () => {
    { unitKind: "shot", gate: "review", authorities: ["human"], humanStage: "take", minimumHumanApprovals: 1 },
    { unitKind: "audio", gate: "technical", authorities: ["instrument"], humanStage: undefined, minimumHumanApprovals: undefined },
    { unitKind: "audio", gate: "review", authorities: ["agent"], humanStage: undefined, minimumHumanApprovals: undefined },
+   { unitKind: "passage", gate: "technical", authorities: ["instrument"], humanStage: undefined, minimumHumanApprovals: undefined },
+   { unitKind: "passage", gate: "review", authorities: ["agent", "human"], humanStage: "take", minimumHumanApprovals: 1 },
+   { unitKind: "bridge", gate: "bridge_continuity", authorities: ["instrument"], humanStage: undefined, minimumHumanApprovals: undefined },
+   { unitKind: "bridge", gate: "review", authorities: ["agent", "human"], humanStage: "take", minimumHumanApprovals: 1 },
    { unitKind: "cut", gate: "cut_lock", authorities: ["instrument", "agent", "human"], humanStage: "cut", minimumHumanApprovals: 1 },
    { unitKind: "cut", gate: "assembly", authorities: ["instrument"], humanStage: undefined, minimumHumanApprovals: undefined },
   ]);

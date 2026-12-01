@@ -11,7 +11,7 @@ import { STUDIO_STAGE_MODULES } from "./index.ts";
  * @current-recordings limits bound recording and transcript artifacts to the current takes.
  */
 export const STUDIO_STAGE_DOCUMENT_INPUTS: Readonly<Record<CreativeStation, readonly string[]>> = {
-  "animatic": [], "archive": [], "audience": [], "beat-map": ["script"], "bridges": [],
+  "animatic": [], "archive": [], "audience": [], "beat-map": ["script"], "bridges": ["animatic", "production-plan", "reel/takes", "timeline"],
   "brief": [], "claims": ["references"], "constitution": [], "constraints": [], "continuity": [],
   "cut": [], "cut-review": [], "deliverable-intent": [], "destinations": [],
   "dialogue-voice": ["script", "cast"], "direction-book": ["directions", "premise", "constraints", "poc-study/*"],
@@ -41,4 +41,13 @@ export function studioStageDocumentInputs(id: CreativeStation, medium: StudioMed
 /** The module of a stage for a production's medium: the sound module when one exists, otherwise the ordinary one. */
 export function studioStageModuleFor(id: CreativeStation, medium: StudioMedium): StudioStageModule {
   return (medium === "audio" ? STUDIO_AUDIO_STAGE_MODULES[id] : undefined) ?? STUDIO_STAGE_MODULES[id];
+}
+
+/**
+ * Whether a stage's hosted agent work waits for the owner's confirmed price (the editorial price gate). Derived from the stage modules of both
+ * mediums, so a stage cannot hold a hosted model path without saying how it is priced: a module confirms its price when its review copy is made
+ * by a separate owner (`reviewSourceDeferred`: the editorial stages) or when it says so (`confirmsHostedPrice`: Transitions).
+ */
+export function studioStageConfirmsHostedPrice(id: CreativeStation): boolean {
+  return [STUDIO_STAGE_MODULES[id], STUDIO_AUDIO_STAGE_MODULES[id]].some((module) => module?.reviewSourceDeferred === true || module?.confirmsHostedPrice === true);
 }

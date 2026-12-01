@@ -18,12 +18,16 @@ export type EditPlan = {
 /** A take at its revision and content digest, as the timeline places it and as it was accepted. */
 export type EditArtifactRef = { readonly artifactId: string; readonly revision: number; readonly digest: string };
 
-/** What the judge reads: the cut's validated documents and the accepted take of each shot, by shot id. */
+/** A passage that has resolved: the shots of its segments in order, and the digest the resolve produced. A cut places a passage by that digest. */
+export type EditResolvedPassage = { readonly segments: readonly string[]; readonly digest: string };
+
+/** What the judge reads: the cut's validated documents and the accepted take of each shot, by shot id, and the passages that have resolved. */
 export type EditJudgeInput = {
  readonly plan: EditPlan;
  readonly timeline: Timeline;
  readonly soundEdit: SoundEdit;
  readonly accepted: ReadonlyMap<string, EditArtifactRef>;
+ readonly passages?: ReadonlyMap<string, EditResolvedPassage>;
 };
 
 /** What the judge found, in the words of each check. Each list is the messages of the failures that check owns. */

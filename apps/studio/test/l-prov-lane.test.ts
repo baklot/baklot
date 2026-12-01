@@ -53,11 +53,11 @@ describe("lane runner selection", () => {
     for (const heavy of HEAVY_LANES) expect(names).toContain(heavy);
     expect([...HEAVY_LANES].sort()).toEqual(["l-agents.ts", "l-edit.ts"]);
     const defaults = selectLaneFiles(names, []);
-    expect(defaults).toEqual(["archive-resume.ts", "frame.ts", "l-assets-2.ts", "l-assets.ts", "l-auth.ts", "l-edit-render.ts", "l-f.ts", "l-front.ts", "l-g.ts", "l-ij-audio.ts", "l-k.ts", "l-prod-audio.ts", "l-prod.ts", "l-prov.ts"]);
+    expect(defaults).toEqual(["archive-resume.ts", "frame.ts", "l-assets-2.ts", "l-assets.ts", "l-auth.ts", "l-edit-render.ts", "l-f.ts", "l-front.ts", "l-g.ts", "l-ij-audio.ts", "l-ij-passages.ts", "l-k.ts", "l-prod-audio.ts", "l-prod.ts", "l-prov.ts"]);
     for (const heavy of HEAVY_LANES) expect(defaults).not.toContain(heavy);
     for (const heavy of HEAVY_LANES) expect(selectLaneFiles(names, ["--lane", heavy.slice(0, -3)])).toEqual([heavy]);
     expect(selectLaneFiles(names, ["--", "--lane", "l-edit"])).toEqual(["l-edit.ts"]);
-    expect(selectLaneFiles(names, ["--all"])).toEqual(["archive-resume.ts", "frame.ts", "l-agents.ts", "l-assets-2.ts", "l-assets.ts", "l-auth.ts", "l-edit-render.ts", "l-edit.ts", "l-f.ts", "l-front.ts", "l-g.ts", "l-ij-audio.ts", "l-k.ts", "l-prod-audio.ts", "l-prod.ts", "l-prov.ts"]);
+    expect(selectLaneFiles(names, ["--all"])).toEqual(["archive-resume.ts", "frame.ts", "l-agents.ts", "l-assets-2.ts", "l-assets.ts", "l-auth.ts", "l-edit-render.ts", "l-edit.ts", "l-f.ts", "l-front.ts", "l-g.ts", "l-ij-audio.ts", "l-ij-passages.ts", "l-k.ts", "l-prod-audio.ts", "l-prod.ts", "l-prov.ts"]);
     expect(selectLaneFiles(names, ["--lane", "study-hold"])).toEqual(["study-hold.ts"]);
     // Together the default and the heavy lanes are every proven lane: nothing falls between the CI jobs.
     expect([...defaults, ...HEAVY_LANES].sort()).toEqual(selectLaneFiles(names, ["--all"]));

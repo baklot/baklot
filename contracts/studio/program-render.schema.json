@@ -167,7 +167,17 @@
                       "method": {
                         "enum": [
                           "cut",
-                          "dissolve"
+                          "dissolve",
+                          "effect"
+                        ]
+                      },
+                      "effect": {
+                        "enum": [
+                          "fade_black",
+                          "fade_white",
+                          "slide_left",
+                          "slide_right",
+                          "zoom_in"
                         ]
                       },
                       "frames": {

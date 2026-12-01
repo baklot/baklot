@@ -444,6 +444,12 @@ async function prepareCandidateAcceptance(rt: StudioRuntime, address: StudioAddr
       const line = "This candidate includes project-held content. Change it through a shared proposal instead.";
       throw new StudioStageCallRefused("not_ready", line, line);
     }
+    // A planned match cut keeps its picture and its transition is set by the plan, so no working intent stands for the pair. Nothing is written.
+    if (state.candidate.stageId === "bridges" && doc.artifactId.startsWith("transition-intent/") && bindingState.plan.ok
+      && bindingState.plan.plan.transitions.some((transition) => transition.method === "match" && doc.artifactId === `transition-intent/${transition.id}`)) {
+      const line = "This pair is a planned match cut, and its transition is set by the plan. A Transitions note cannot change it.";
+      throw new StudioStageCallRefused("not_eligible", line, line);
+    }
     const content = await loadJsonValue(rt.db, studioProductionScope(address.accountId, address.productionId), doc.content);
     writes.push({
       ...address, artifactId: doc.artifactId,
@@ -483,7 +489,7 @@ export async function acceptStudioAgentCandidate(rt: StudioRuntime, address: Stu
       if (first === undefined) throw new StateConflict("candidate acceptance returned no revisions");
       const journal = await prepareStudioActJournal(tx, address, (rt.clock ?? Date.now)(), state.workEpoch);
       const token = journal.append({ kind: "version", stageId: state.candidate.stageId, artifactId: first.artifactId, revision: first.revision });
-      const editorial = ["cut", "sound-edit", "picture", "mix", "titles-captions"].includes(state.candidate.stageId);
+      const editorial = isStudioEditorialStage(state.candidate.stageId);
       const callId = `call_${studioDigest({ stageId: state.candidate.stageId, candidateId: state.candidate.candidateId }).slice(7, 39)}`;
       const budget = editorial && typeof input.ceilingMicros === "number" ? newStudioCallBudget(address, studioCallBudgetId("stage_call", callId), input.ceilingMicros) : null;
       if (budget && await tx.get(budget.path) !== null) throw new StateConflict("candidate call budget already exists");

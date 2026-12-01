@@ -5,7 +5,10 @@ import { artifactRefSchema, digestSchema, type ArtifactRef } from "../../../../c
 import type { StudioPointer, StudioRevision } from "../../../../core/src/studio/revision.ts";
 import { StateConflict } from "../production-state.ts";
 import type { StudioRenderJob } from "./agent-ports.ts";
-import { buildStudioAnimatic, studioAnimaticFrameSize, studioAnimaticMeasurement, studioAnimaticReviewSource, StudioAnimaticRefused, type StudioAnimaticBuild, type StudioAnimaticFile, type StudioAnimaticSources } from "./animatic.ts";
+import { buildStudioAnimatic, studioAnimaticClipFrames, studioAnimaticFrameSize, studioAnimaticMeasurement, studioAnimaticReviewSource, StudioAnimaticRefused, type StudioAnimaticBuild, type StudioAnimaticFile, type StudioAnimaticJoin, type StudioAnimaticSources } from "./animatic.ts";
+import { studioCutJoinOf } from "./editorial/cut-joins.ts";
+import { TRANSITION_EFFECT_KINDS } from "../../../../core/src/studio/documents/transition-intent.ts";
+import { studioJoinsOf } from "./joins/joins.ts";
 import { parseStudioAnimaticEvidence, readStudioAnimaticEvidence, studioAnimaticEvidencePath, studioAnimaticWorkPath, type StudioAnimaticEvidenceRecord } from "./animatic-record.ts";
 import { readStudioArtifact, StudioArtifactConflict, writeStudioArtifact } from "./artifact-store.ts";
 import { studioArtifactPointerPath, studioDigest, type StudioBindingState, type StudioRuntime } from "./contract.ts";
@@ -178,6 +181,7 @@ const workSchema = z.object({
     productionId: z.string().min(1),
     plan: z.object({ revision: z.number().int().positive(), digest: digestSchema, fps: z.number().int().positive(), width: z.number().int().positive(), height: z.number().int().positive() }).strict(),
     shots: z.array(z.object({ shotId: z.string().min(1), frames: z.number().int().positive(), clip: fileSchema }).strict()),
+    joins: z.array(z.object({ method: z.enum(["cut", "dissolve", "effect"]), effect: z.enum(TRANSITION_EFFECT_KINDS).optional(), frames: z.number().int().nonnegative() }).strict()).optional(),
     lines: z.array(z.object({ lineId: z.string().min(1), startFrame: z.number().int().nonnegative(), frames: z.number().int().positive(), audio: fileSchema, speakerId: z.string().min(1), text: z.string() }).strict()),
     score: fileSchema.nullable(),
   }).strict(),
@@ -299,14 +303,33 @@ export async function makeStudioAnimatic(rt: StudioAnimaticMakeRuntime, address:
   refs.push(score.ref);
   const size = studioAnimaticFrameSize(plan.aspectRatio);
   const runId = `animatic-${randomBytes(8).toString("hex")}`;
+  // The authored transitions, as the editor's working intent says them: a contract match or a held generated bridge is a hard cut here, as it
+  // is drawn nowhere until its check is armed. A pair with none is a cut.
+  const listed = studioJoinsOf(plan, state.artifacts).joins;
+  const joins: StudioAnimaticJoin[] = [];
+  for (const [index, shot] of plan.shots.slice(1).entries()) {
+    const found = listed.find((join) => join.from === plan.shots[index]!.id && join.to === shot.id);
+    if (found === undefined) { joins.push({ method: "cut", frames: 0 }); continue; }
+    const normalized = studioCutJoinOf(found);
+    if (normalized.state === "held") { joins.push({ method: "cut", frames: 0 }); continue; }
+    const drawn = normalized.picture;
+    if (drawn === null) return { kind: "held", reason: "sources_missing", detail: `The join from ${found.from} to ${found.to} cannot be drawn in the animatic.` };
+    if (found.kind === "intent") {
+      const intent = state.artifacts.get(`transition-intent/${found.from}~${found.to}`)!;
+      refs.push({ artifactId: intent.artifactId, revision: intent.revision, digest: intent.digest });
+    }
+    joins.push(drawn.method === "effect" ? { method: "effect", effect: drawn.effect, frames: drawn.frames } : { method: drawn.method, frames: drawn.frames });
+  }
   const shots: StudioAnimaticSources["shots"][number][] = [];
-  for (const shot of plan.shots) {
+  for (const [index, shot] of plan.shots.entries()) {
     const found = await stored(`board-study/${shot.id}`);
     const type = found?.media.mediaType;
     if (found === null || !(STUDY_TYPES as readonly string[]).includes(type!)) return { kind: "held", reason: "sources_missing", detail: `Shot ${shot.id} has no sketch in the store.` };
     refs.push(found.ref);
     const clip = await makeClip(rt, address, {
-      shotId: shot.id, study: { digest: found.media.digest, bytes: found.media.bytes, mediaType: type as StudyType }, frames: shot.targetFrames, fps: plan.fps,
+      shotId: shot.id, study: { digest: found.media.digest, bytes: found.media.bytes, mediaType: type as StudyType }, fps: plan.fps,
+      // The clip holds the shot's frames and the half of each join that lands on it, so the program keeps the plan's own length.
+      frames: studioAnimaticClipFrames(shot.targetFrames, index === 0 ? 0 : joins[index - 1]!.frames, joins[index]?.frames ?? 0),
       ...size, runId, expectedEpoch: epoch,
     });
     if (clip === null) return { kind: "held", reason: "tools_unavailable", detail: `The picture of shot ${shot.id} could not be made.` };
@@ -314,7 +337,7 @@ export async function makeStudioAnimatic(rt: StudioAnimaticMakeRuntime, address:
   }
   const sources: StudioAnimaticSources = {
     productionId: address.productionId, plan: { revision: planArtifact.revision, digest: state.plan.digest, fps: plan.fps, ...size },
-    shots, lines: narration, score: { digest: score.media.digest, bytes: score.media.bytes, mediaType: score.media.mediaType },
+    shots, joins, lines: narration, score: { digest: score.media.digest, bytes: score.media.bytes, mediaType: score.media.mediaType },
   };
   let build: StudioAnimaticBuild;
   try { build = buildStudioAnimatic(sources); }

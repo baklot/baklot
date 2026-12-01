@@ -23,7 +23,7 @@ import { readStudioEscalationApplied } from "./applied-escalations.ts";
 import { studioRepairSteering } from "./check-words.ts";
 import { applyStudioEscalationOutcome, StudioEscalationInFlight, StudioEscalationRefused, studioEscalationConsentAuthority } from "./escalation.ts";
 import { readStudioCommission } from "./commission-store.ts";
-import { AUDIO_UNIT, shotUnit, studioDigest, studioSubjectKey, INTENT_UNIT, type StudioGenerationAuthority, type StudioRunValue, type StudioRuntime, type StudioUnitRef } from "./contract.ts";
+import { AUDIO_UNIT, shotUnit, studioDigest, studioProduceRefs, studioSubjectKey, INTENT_UNIT, type StudioGenerationAuthority, type StudioRunValue, type StudioRuntime, type StudioUnitRef } from "./contract.ts";
 import { enqueueStudioGateAction, unitViewOf } from "./controller.ts";
 import { outstandingStudioActions, studioSerializingAmong, StudioControllerRefused, type StudioAddress } from "./controller-core.ts";
 import { enqueueStudioGeneration } from "./generation.ts";
@@ -42,6 +42,7 @@ import { STUDIO_AUDIO_STAGES, studioAudioUnitsOf, type StudioAudioStage } from "
 import { readStudioLipSyncNeeds, stepStudioLipSync } from "./production-lipsync.ts";
 import { readStudioRequestedUnits, readStudioTakeAsks, studioAudioReviseUnits, studioSteeringLines, type StudioRevisedUnit } from "./production-revise.ts";
 import { makeStudioTransformTake, type StudioEscalationTransform } from "./production-transforms.ts";
+import { extractStudioPassageStill, passageStillSource, STUDIO_PASSAGE_STILL_WAITS, type StudioPassageStillMade, type StudioPassageStillSource } from "./joins/passage-stills.ts";
 import { STUDIO_GATE_RELEASE } from "./release-data.ts";
 import { readStudioWorkFence, StudioWorkStopped } from "./resume-hold.ts";
 import { isStaleRoundRead, openStudioRound, roundReadOf, StudioRoundRefused } from "./rounds.ts";
@@ -64,6 +65,8 @@ export interface StudioProductionDeps {
   readonly transform?: StudioEscalationTransform;
   /** What makes a stage's reel, its review copy and the source ledger. The default runs the render commands in this process. */
   readonly reels?: StudioProductionReels;
+  /** Cuts the still of a later segment of a stitched passage from the previous segment's accepted take. The default runs the declared worker command. */
+  readonly passageStill?: (rt: StudioRuntime, address: StudioAddress, shotId: string, expectedEpoch: string | null) => Promise<StudioPassageStillMade>;
 }
 
 /** The three things step 8 asks of the render worker, apart so a test can stand in for the worker. */
@@ -273,8 +276,9 @@ async function stepLock(ctx: Context, read: StudioProductionRead): Promise<boole
     const locked = graph.stations.find((station) => station.id === "intent")?.status === "passed" && intent.status === "passed"
       && (!audio || view.run.run.stations.find((station) => station.slug === "intent")?.status === "locked");
     const have = new Set((view.run.run.stations.find((station) => station.slug === "produce")?.units ?? []).map((unit) => unit.id));
-    const wanted = audio ? ["audio", "cut"] : plan!.shots.map((shot) => shotUnit(shot.id).id);
-    const reconciled = wanted.every((id) => have.has(id)) && [...have].every((id) => audio ? wanted.includes(id) : !id.startsWith("shot/") || wanted.includes(id));
+    const wanted = audio ? ["audio", "cut"] : studioProduceRefs(view.state).filter((ref) => ref.kind === "shot" || ref.kind === "passage" || ref.kind === "bridge").map((ref) => ref.id);
+    const joined = (id: string): boolean => id.startsWith("shot/") || id.startsWith("passage/") || id.startsWith("bridge/");
+    const reconciled = wanted.every((id) => have.has(id)) && [...have].every((id) => audio ? wanted.includes(id) : !joined(id) || wanted.includes(id));
     if (!locked || !reconciled) {
       try {
         await lockStudioIntent(ctx.rt.db, ctx.address, { ...leaseOptions(ctx) });
@@ -287,8 +291,10 @@ async function stepLock(ctx: Context, read: StudioProductionRead): Promise<boole
     }
   }
   if (plan === null) return false;
-  const resolvable = plan.shots.some((shot) => {
-    const judged = unitViewOf(graph, shotUnit(shot.id).id);
+  // A passage or a bridge resolves as a shot does, once every one of its gates has passed on the current binding.
+  const resolvable = studioProduceRefs(view.state).some((ref) => {
+    if (ref.kind !== "shot" && ref.kind !== "passage" && ref.kind !== "bridge") return false;
+    const judged = unitViewOf(graph, ref.id);
     return judged !== undefined && judged.gates.length > 0 && judged.gates.every((gate) => gate.status === "passed") && judged.status !== "passed";
   });
   if (!resolvable) return false;
@@ -475,9 +481,40 @@ async function stepStills(ctx: Context, read: StudioProductionRead): Promise<boo
   if (!await inputsAccepted(ctx, read, "sources")) return false;
   for (const item of read.shots) {
     if (!stillDue(ctx, read, item) || await retryBlocked(ctx, read, item.shot.id, "still")) continue;
+    // A later segment of a stitched passage starts on the last frame of the segment before it: that frame is cut, not generated, and costs nothing.
+    const source = passageStillSource(read.view.state, item.shot.id);
+    if (source !== null) {
+      if (await cutPassageStill(ctx, item.shot.id, source)) return true;
+      continue;
+    }
     if (await enqueue(ctx, read, item.shot.id, "shot-still", stillRepairSteering(item))) return true;
   }
   return false;
+}
+
+/** Cuts a stitched segment's still from the previous accepted take. A still that waits, or that was already cut from this take, says so and writes nothing. */
+async function cutPassageStill(ctx: Context, shotId: string, source: StudioPassageStillSource): Promise<boolean> {
+  const unit = shotUnit(shotId).id;
+  if ("unavailable" in source) {
+    hold(ctx, unit, "not_started", STUDIO_PASSAGE_STILL_WAITS);
+    return false;
+  }
+  try {
+    const made = await (ctx.deps.passageStill ?? extractStudioPassageStill)(ctx.rt, ctx.address, shotId, ctx.epoch);
+    if (made.kind === "current") {
+      // The still is that frame already: a person who does not want it changes the take it comes from, and a new accepted take makes a new still.
+      hold(ctx, unit, "decision_required", `${shotId} starts on the last frame of the accepted take of ${source.fromShotId}. Change that take to change this still.`);
+      return false;
+    }
+    ctx.result.opened.push(`passage-still:${shotId}`);
+    return true;
+  } catch (error) {
+    if (error instanceof StateConflict || error instanceof StudioControllerRefused) {
+      hold(ctx, unit, "not_started", error.message);
+      return false;
+    }
+    throw error;
+  }
 }
 
 /** Enqueues one generation under the authority that covers its step. A shot whose enqueue the engine refuses is left for a later act and the next shot is tried. */
@@ -514,9 +551,27 @@ export function stillRoundShots(read: StudioProductionRead): { readonly ready: r
     if (escalated || held || failedCheck) continue;
     if (item.still.ok && item.still.current && stillInOpenRound(read.view.review, item.shot.id, item.still.digest)) continue;
     if (item.still.ok && item.still.current && item.gates.still === "waiting_human" && !stillRejectedByRound(read.view.review, item.shot.id, item.still.digest)) ready.push(item.shot.id);
-    else pending++;
+    else if (!awaitsPreviousSegment(read, item.shot.id)) pending++;
   }
   return { ready, pending };
+}
+
+/**
+ * Whether a shot is a later segment of a stitched passage whose previous segment has no accepted take yet. Its still is the last frame of
+ * that take, so it cannot be made first, and the round of the stills that can be made is not held back for it: it gets its own round
+ * once its predecessor's take is accepted (L-IJ 3.3). Without this the passage's first still could never be approved.
+ */
+function awaitsPreviousSegment(read: StudioProductionRead, shotId: string): boolean {
+  for (const artifact of read.view.state.artifacts.values()) {
+    if (artifact.type !== "passage" || artifact.content === null || typeof artifact.content !== "object" || Array.isArray(artifact.content)) continue;
+    const { construction, segments } = artifact.content;
+    if (construction !== "stitched" || !Array.isArray(segments)) continue;
+    const at = segments.indexOf(shotId);
+    if (at < 1) continue;
+    const previous = read.shots.find((item) => item.shot.id === segments[at - 1]);
+    if (previous === undefined || !hasArtifact(previous.acceptedTake)) return true;
+  }
+  return false;
 }
 
 /** Step 6: one round of stills, opened when every shot without an approved still has a checked one or cannot go on. */

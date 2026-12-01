@@ -42,8 +42,8 @@ import { validateSynopsis } from "./synopsis.ts";
 import { validateTimeline } from "./timeline.ts";
 import { validateTitles } from "./titles.ts";
 import { validateTranscript } from "./transcript.ts";
-import { validateTransition } from "./transition.ts";
-import { validateTransitionIntent } from "./transition-intent.ts";
+import { validateStoredTransition, validateTransition, type Transition } from "./transition.ts";
+import { validateStoredTransitionIntent, validateTransitionIntent } from "./transition-intent.ts";
 import { validateTreatment } from "./treatment.ts";
 import { validateVoiceDirection } from "./voice-direction.ts";
 import type { StudioValidationResult } from "../validation.ts";
@@ -64,6 +64,46 @@ function registered(validate: (value: unknown) => MirrorResult): StudioDocumentV
     if (result.valid) return { valid: true, value: value as StudioDocumentValue, failures: [] };
     return { valid: false, failures: result.failures.map(({ field, reason }) => ({ field, reason })) };
   };
+}
+
+/** The plan as it is read: a plan of either medium, with every rule an earlier revision was held to. */
+function validateProductionPlanStored(value: unknown): MirrorResult {
+  return value !== null && typeof value === "object" && "medium" in value && value.medium === "audio"
+    ? validateProductionPlan(value)
+    : validateProductionPlanV3(value);
+}
+
+/**
+ * The plan as it is written: the stored rules, and an embedded transition carries an audio overlap only for a J-cut or an L-cut
+ * (the strict-on-write rule of the transition document, L-IJ 5.1). A stored plan that carries one elsewhere still reads.
+ */
+function validateProductionPlanForWrite(value: unknown): MirrorResult {
+  const result = validateProductionPlanStored(value);
+  if (!result.valid || value === null || typeof value !== "object" || !("transitions" in value) || !Array.isArray(value.transitions)) return result;
+  const failures: Failure[] = [];
+  value.transitions.forEach((item, index) => {
+    if (item === null || typeof item !== "object" || Array.isArray(item)) return;
+    const { audioRelation, audioOverlapFrames } = item as { audioRelation?: unknown; audioOverlapFrames?: unknown };
+    if (audioOverlapFrames !== undefined && !carriesAudioOverlap(audioRelation)) {
+      failures.push({ field: `transitions[${index}].audioOverlapFrames`, reason: "allowed only for a J-cut and an L-cut" });
+    }
+  });
+  return failures.length === 0 ? result : { valid: false, failures };
+}
+
+/** An audio overlap means something only for a J-cut and an L-cut (L-IJ 5.1). */
+export function carriesAudioOverlap(audioRelation: unknown): boolean {
+  return audioRelation === "j_cut" || audioRelation === "l_cut";
+}
+
+/**
+ * A stored contract transition as a plan carries it. An earlier release stored an overlap on a relation that has none; the plan leaves
+ * that overlap out. The source document keeps its bytes and its ref, so this projects a copy and never rewrites the source.
+ */
+export function planTransitionOf(transition: Transition): Transition {
+  if (transition.audioOverlapFrames === undefined || carriesAudioOverlap(transition.audioRelation)) return transition;
+  const { audioOverlapFrames: _overlap, ...planned } = transition;
+  return planned;
 }
 
 const VALIDATORS: Readonly<Partial<Record<ArtifactType, StudioDocumentValidator>>> = {
@@ -91,12 +131,7 @@ const VALIDATORS: Readonly<Partial<Record<ArtifactType, StudioDocumentValidator>
   "direction-book": registered(validateDirectionBook),
   ident: registered(validateIdent),
   product: registered(validateProduct),
-  transition: registered((value) => {
-    if (value !== null && typeof value === "object" && !Array.isArray(value) && Object.hasOwn(value, "audioOverlapFrames")) {
-      return { valid: false, failures: [{ field: "value", reason: "Unrecognized key(s) in object: 'audioOverlapFrames'" }] };
-    }
-    return validateTransition(value);
-  }),
+  transition: registered(validateTransition),
   passage: registered(validatePassage),
   "picture-treatment": registered(validatePictureTreatment),
   "recording-plan": registered(validateRecordingPlan),
@@ -111,20 +146,26 @@ const VALIDATORS: Readonly<Partial<Record<ArtifactType, StudioDocumentValidator>
   "edit-decision": registered(validateEditDecision),
   "master-spec": registered(validateMasterSpec),
   mix: registered(validateMix),
-  "production-plan": registered((value) => {
-    if (value !== null && typeof value === "object" && "transitions" in value && Array.isArray(value.transitions)
-      && value.transitions.some((item) => item !== null && typeof item === "object" && !Array.isArray(item)
-        && Object.hasOwn(item, "audioOverlapFrames"))) {
-      return { valid: false, failures: [{ field: "value", reason: "Unrecognized key(s) in object: 'audioOverlapFrames'" }] };
-    }
-    return value !== null && typeof value === "object" && "medium" in value && value.medium === "audio"
-      ? validateProductionPlan(value)
-      : validateProductionPlanV3(value);
-  }),
+  "production-plan": registered(validateProductionPlanForWrite),
   routing: registered(validateRoutingRecord),
 };
 
 /** The validator for a document type, or undefined when the store must refuse the type as a document. */
 export function studioDocumentValidator(type: ArtifactType): StudioDocumentValidator | undefined {
   return Object.hasOwn(VALIDATORS, type) ? VALIDATORS[type] : undefined;
+}
+
+/**
+ * Documents a stricter rule has since refused as new writes but that earlier productions already hold. A document of one of these types is read
+ * with the rules it was written under; every other type is read with the validator that guards writes.
+ */
+const STORED_VALIDATORS: Readonly<Partial<Record<ArtifactType, StudioDocumentValidator>>> = {
+  transition: registered(validateStoredTransition),
+  "production-plan": registered(validateProductionPlanStored),
+  "transition-intent": registered(validateStoredTransitionIntent),
+};
+
+/** The validator a stored document is read with: the stored rules where a type has them, otherwise the write validator. */
+export function studioStoredDocumentValidator(type: ArtifactType): StudioDocumentValidator | undefined {
+  return Object.hasOwn(STORED_VALIDATORS, type) ? STORED_VALIDATORS[type] : studioDocumentValidator(type);
 }

@@ -10,9 +10,9 @@ import type { StateDatabase } from "../../production-state.ts";
 import { readStudioArtifact } from "../artifact-store.ts";
 import { loadJsonValue } from "../../state-values.ts";
 import { readStageAgentState } from "../agent-records.ts";
-import { studioProductionScope, type StudioRuntime } from "../contract.ts";
+import { studioProductionScope, type StudioBindingState, type StudioRuntime } from "../contract.ts";
 import type { StudioAddress } from "../controller-core.ts";
-import { itemStarts } from "../edit-decision.ts";
+import { expandPassageTimeline, itemStarts } from "../edit-decision.ts";
 import { readMediaFacts } from "./facts.ts";
 
 /** Speakers attached to authored voice lines, without re-resolving their timing. */
@@ -51,10 +51,18 @@ export interface StudioCutModel {
   readonly fps: number;
   readonly frames: number;
   readonly items: readonly StudioCutItem[];
-  readonly joins: readonly { readonly at: number; readonly from: string; readonly to: string; readonly method: string; readonly frames: number }[];
+  readonly joins: readonly { readonly at: number; readonly from: string; readonly to: string; readonly method: string; readonly frames: number; readonly effect?: string }[];
   readonly silences: SoundEdit["intentionalSilences"];
   readonly timeline: Timeline;
   readonly soundEdit: SoundEdit;
+}
+
+/** Clip a sound span to the program, retaining its source trim. */
+export function clipCutSound(rawStart: number, durationInFrames: number, frames: number): { start: number; duration: number; trim: number } | null {
+  const start = Math.max(0, rawStart);
+  const trim = start - rawStart;
+  const duration = Math.min(durationInFrames - trim, frames - start);
+  return duration <= 0 ? null : { start, duration, trim };
 }
 
 /** Build picture and sound spans from the same timeline semantics used by edit-decision. */
@@ -66,6 +74,16 @@ export function cutModelOf(
   plan: ProductionPlanV3 | null = null,
 ): StudioCutModel {
   const starts = itemStarts(timeline);
+  // A sound placement may anchor to a segment of a placed passage: it starts where the passage's targets put that segment.
+  const insidePassage = new Map<string, number>();
+  for (const item of timeline.items) {
+    const planned = item.kind === "passage" ? plan?.passages.find((passage) => passage.id === item.passageId) : undefined;
+    let at = planned === undefined ? 0 : starts.get(item.kind === "passage" ? item.passageId : "")!;
+    for (const segment of planned?.segments ?? []) {
+      insidePassage.set(segment, at);
+      at += plan!.shots.find((shot) => shot.id === segment)?.targetFrames ?? 0;
+    }
+  }
   const descriptions = new Map((plan?.shots ?? []).map((shot) => [shot.id, shot.subjectAction ?? shot.narrativePurpose]));
   const picture: StudioCutItem[] = timeline.items.map((item) => {
     const id = item.kind === "passage" ? item.passageId : item.shotId;
@@ -83,13 +101,11 @@ export function cutModelOf(
   const counters = { score: 0, bed: 0, effect: 0 };
   const sound: StudioCutItem[] = [];
   for (const [id, placement] of Object.entries(soundEdit.placements)) {
-    const shotStart = starts.get(placement.anchor.shotId);
+    const shotStart = starts.get(placement.anchor.shotId) ?? insidePassage.get(placement.anchor.shotId);
     if (shotStart === undefined) throw new Error(`placement ${id} anchors to an absent shot`);
-    const rawStart = shotStart + placement.anchor.offsetFrames;
-    const start = Math.max(0, rawStart);
-    const trim = start - rawStart;
-    const duration = Math.min(placement.durationInFrames - trim, frames - start);
-    if (duration <= 0) continue;
+    const span = clipCutSound(shotStart + placement.anchor.offsetFrames, placement.durationInFrames, frames);
+    if (span === null) continue;
+    const { start, duration, trim } = span;
     const cueId = placement.kind === "voice" ? placement.artifact.artifactId.split("/")[1] ?? id : null;
     const line = cueId === null ? undefined : lines.get(cueId);
     let label: string;
@@ -108,6 +124,7 @@ export function cutModelOf(
   }
   const joins = timeline.transitions.map((join) => ({
     at: starts.get(join.to)!, from: join.from, to: join.to, method: join.method, frames: join.frames,
+    ...(join.effect === undefined ? {} : { effect: join.effect.kind }),
   }));
   return { fps: timeline.fps, frames, items: [...picture, ...sound], joins, silences: soundEdit.intentionalSilences, timeline, soundEdit };
 }
@@ -160,6 +177,31 @@ export async function cutModelOfCandidate(rt: StudioRuntime, address: StudioAddr
   const plan = productionPlanV3Schema.safeParse(currentPlan?.content);
   if (!timeline.valid || !sound.valid || script !== null && !script.valid) return null;
   return cutModelOf(timeline.value, sound.value, new Map(), script?.valid ? script.value : null, plan.success ? plan.data : null);
+}
+
+/**
+ * The model the renderers draw: each placed passage that has resolved, and that the timeline names by the digest it resolved to, becomes
+ * the accepted take of each of its segments in order (trimmed past the segment's handle), meeting on cuts. A passage that has not
+ * resolved stays an item with no source, which the render refuses. The media of a segment is the accepted take, never a digest of the passage.
+ */
+export function expandResolvedPassages(model: StudioCutModel, state: StudioBindingState): StudioCutModel {
+  if (!model.timeline.items.some((item) => item.kind === "passage")) return model;
+  const timeline = expandPassageTimeline(model.timeline, state);
+  if (timeline === null) return model;
+  const starts = itemStarts(timeline);
+  const originals = new Set(model.timeline.items.flatMap((item) => item.kind === "passage" ? [] : [item.shotId]));
+  const picture = new Map(model.items.filter((item) => item.track === "V1" && originals.has(item.id)).map((item) => [item.id, item]));
+  const items: StudioCutItem[] = timeline.items.map((item) => {
+    const id = item.kind === "passage" ? item.passageId : item.shotId;
+    const original = picture.get(id);
+    if (original) return original;
+    if (item.kind !== "take") throw new Error(`passage segment ${id} has no accepted take`);
+    return { track: "V1", id, label: id, description: null, start: starts.get(id)!, duration: item.outFrame - item.inFrame,
+      shotId: id, cueId: null, placement: null, source: { ...item.take, inFrame: item.inFrame, outFrame: item.outFrame } };
+  });
+  const joins = timeline.transitions.map((join) => ({ at: starts.get(join.to)!, from: join.from, to: join.to, method: join.method,
+    frames: join.frames, ...(join.effect === undefined ? {} : { effect: join.effect.kind }) }));
+  return { ...model, items: [...items, ...model.items.filter((item) => item.track !== "V1")], joins };
 }
 
 /** Assign overlapping audio items to stable, non-overlapping lanes without changing their spans. */

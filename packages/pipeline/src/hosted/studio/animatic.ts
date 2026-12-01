@@ -4,7 +4,9 @@ import type { ArtifactRef } from "../../../../core/src/studio/common.ts";
 import type { StudioProgramOutcome, StudioProgramPlan } from "../../../../core/src/studio/program-render.ts";
 import type { StudioReviewSource } from "../../../../core/src/studio/review-media.ts";
 import { mediaRelativePath, serializeOtio } from "../../../../assembly/src/otio/convert.ts";
-import { createTimeRange, type OtioClip, type OtioGap, type OtioTimeline, type OtioTrack } from "../../../../assembly/src/otio/schema.ts";
+import { createTimeRange, type OtioClip, type OtioGap, type OtioTimeline, type OtioTrack, type OtioTrackChild } from "../../../../assembly/src/otio/schema.ts";
+import { studioRenderableJoin, type StudioTransitionEffectKind } from "../../../../core/src/studio/joins.ts";
+import { joinOffsets, otioJoinTransition } from "./joins/otio-join.ts";
 import type { StudioAnimaticMeasurement } from "./animatic-measurement.ts";
 import type { StudioAnimaticEvidenceRecord } from "./animatic-record.ts";
 
@@ -41,10 +43,18 @@ export interface StudioAnimaticLine {
   readonly speakerId: string;
   readonly text: string;
 }
+/** The join between two neighbouring shots as the plan's working transition says it (L-IJ 3.1); a pair with none is a cut. */
+export interface StudioAnimaticJoin {
+  readonly method: "cut" | "dissolve" | "effect";
+  readonly effect?: StudioTransitionEffectKind | undefined;
+  readonly frames: number;
+}
 export interface StudioAnimaticSources {
   readonly productionId: string;
   readonly plan: { readonly revision: number; readonly digest: string; readonly fps: number; readonly width: number; readonly height: number };
   readonly shots: readonly StudioAnimaticShot[];
+  /** One join per adjacent pair of shots. Absent: every pair is a cut. */
+  readonly joins?: readonly StudioAnimaticJoin[] | undefined;
   readonly lines: readonly StudioAnimaticLine[];
   readonly score: StudioAnimaticFile | null;
 }
@@ -88,12 +98,27 @@ function checkFile(file: StudioAnimaticFile, what: string, kind: "video" | "audi
 }
 
 /**
+ * The frames the clip of a shot must hold for the joins on either side of it: the shot's own frames, plus the later half of the join before
+ * it (frames after the cut) and the earlier half of the join after it (frames before the cut). A cut adds none.
+ */
+export function studioAnimaticClipFrames(shotFrames: number, joinBeforeFrames: number, joinAfterFrames: number): number {
+  return shotFrames + joinOffsets(joinBeforeFrames).inOffset + joinOffsets(joinAfterFrames).outOffset;
+}
+
+/**
  * The program plan and the timeline for one animatic. Both are built from the same sources, so the file the gate reads and
  * the picture the renderer makes cannot name different media.
  */
 export function buildStudioAnimatic(sources: StudioAnimaticSources): StudioAnimaticBuild {
   const { fps, width, height } = sources.plan;
   if (sources.shots.length === 0) refuse("the animatic has no shots");
+  const joinsOf = sources.joins ?? sources.shots.slice(1).map((): StudioAnimaticJoin => ({ method: "cut", frames: 0 }));
+  if (joinsOf.length !== sources.shots.length - 1) refuse("the animatic needs one join between each two shots");
+  const drawnJoins = joinsOf.map((join, index) => {
+    const drawn = studioRenderableJoin({ method: join.method, frames: join.frames, effect: join.effect === undefined ? undefined : { kind: join.effect } });
+    if (drawn === null) refuse(`the join after shot ${sources.shots[index]!.shotId} cannot be drawn`);
+    return drawn;
+  });
   const seenShots = new Set<string>();
   let frames = 0;
   for (const shot of sources.shots) {
@@ -102,6 +127,14 @@ export function buildStudioAnimatic(sources: StudioAnimaticSources): StudioAnima
     checkFile(shot.clip, `the picture of shot ${shot.shotId}`, "video");
     frames += shot.frames;
   }
+  // A dissolve or an effect overlaps the two shots it joins, centred on the cut, so the program keeps the plan's own length and the plan's
+  // own narration frames: each shot's clip holds its frames plus the half of each join that lands on it (the half before the cut on the
+  // shot that ends, the other half on the shot that begins), and the placed picture keeps the shot's frames.
+  const heldFrames = sources.shots.map((shot, index) => studioAnimaticClipFrames(shot.frames, index === 0 ? 0 : drawnJoins[index - 1]!.frames, drawnJoins[index]?.frames ?? 0));
+  sources.shots.forEach((shot, index) => {
+    const behind = index === 0 ? 0 : joinOffsets(drawnJoins[index - 1]!.frames).outOffset, ahead = drawnJoins[index] === undefined ? 0 : joinOffsets(drawnJoins[index]!.frames).inOffset;
+    if (behind + ahead >= shot.frames) refuse(`shot ${shot.shotId} has ${shot.frames} frames, too few for the joins on either side of it`);
+  });
   if (frames > 216000) refuse("the animatic is longer than the renderer holds");
   const lines = [...sources.lines].sort((a, b) => a.startFrame - b.startFrame);
   const placed: { readonly line: StudioAnimaticLine; readonly frames: number }[] = [];
@@ -133,11 +166,18 @@ export function buildStudioAnimatic(sources: StudioAnimaticSources): StudioAnima
     },
   });
 
-  const picture: OtioClip[] = sources.shots.map((shot) => ({
-    OTIO_SCHEMA: "Clip.2", name: shot.shotId, source_range: createTimeRange(0, shot.frames, fps),
-    metadata: { backlot: { schemaVersion: 1, role: "shot", shotId: shot.shotId } },
-    media_references: reference(shot.clip, shot.frames), active_media_reference_key: "DEFAULT_MEDIA",
-  }));
+  const picture: OtioTrackChild[] = [];
+  sources.shots.forEach((shot, index) => {
+    const incoming = index === 0 ? null : drawnJoins[index - 1]!, outgoing = drawnJoins[index] ?? null;
+    // The clip holds `heldFrames[index]`; the placed picture is the shot's own frames, after the half of the join before it.
+    const inOffset = incoming === null || incoming.method === "cut" ? 0 : joinOffsets(incoming.frames).inOffset;
+    picture.push({
+      OTIO_SCHEMA: "Clip.2", name: shot.shotId, source_range: createTimeRange(inOffset, shot.frames, fps),
+      metadata: { backlot: { schemaVersion: 1, role: "shot", shotId: shot.shotId } },
+      media_references: reference(shot.clip, heldFrames[index]!), active_media_reference_key: "DEFAULT_MEDIA",
+    });
+    if (outgoing !== null && outgoing.method !== "cut") picture.push(otioJoinTransition(outgoing, fps));
+  });
   const narration: (OtioClip | OtioGap)[] = [];
   cursor = 0;
   for (const { line, frames: held } of placed) {
@@ -176,8 +216,8 @@ export function buildStudioAnimatic(sources: StudioAnimaticSources): StudioAnima
   const program: StudioProgramPlan = {
     schemaVersion: 1, kind: "cut", profile: "cut-v1", fps, width, height, frames,
     picture: {
-      items: sources.shots.map((shot, index) => ({ id: `shot-${index}`, input: shot.clip.digest, inFrame: 0, outFrame: shot.frames, grade: null })),
-      joins: sources.shots.slice(1).map((_, after) => ({ after, method: "cut" as const, frames: 0 })),
+      items: sources.shots.map((shot, index) => ({ id: `shot-${index}`, input: shot.clip.digest, inFrame: 0, outFrame: heldFrames[index]!, grade: null })),
+      joins: drawnJoins.map((join, after) => join.method === "effect" ? { after, method: "effect" as const, effect: join.effect, frames: join.frames } : { after, method: join.method, frames: join.frames }),
       titles: [],
     },
     sound: {

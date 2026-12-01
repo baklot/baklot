@@ -2,6 +2,7 @@ import { createHash, type KeyLike } from "node:crypto";
 import type { ProductionPlanShotV3, ProductionPlanV3 } from "../../../../core/src/production-plan-v3.ts";
 import type { ProductionPlanAudioV1 } from "../../../../core/src/production-plan-audio-v1.ts";
 import type { ArtifactRef, ArtifactType, AspectRatio, AudioMode, ControlMedium, CreativeStation, EngineGate, EngineStation, HumanStage, ModelCapability, OperationClass, Principal, StudioMedium, UnitKind } from "../../../../core/src/studio/common.ts";
+import { validateStoredTransitionIntent } from "../../../../core/src/studio/documents/transition-intent.ts";
 import type { StudioPolicySnapshot } from "../../../../core/src/studio/policy.ts";
 import type { StudioGateRelease } from "../../../../core/src/studio/gate-release.ts";
 import type { StudioProjectKind } from "../../../../core/src/studio/projects.ts";
@@ -253,7 +254,7 @@ export interface StudioBindingState {
     readonly archiveDigest: string;
     readonly mediaDigests: readonly string[];
     readonly timeline: { readonly takes: readonly { readonly digest: string; readonly inFrame: number; readonly outFrame: number }[];
-      readonly transitions: readonly { readonly method: "cut" | "dissolve"; readonly frames: number }[] };
+      readonly transitions: readonly ({ readonly method: "cut" | "dissolve"; readonly frames: number } | { readonly method: "effect"; readonly frames: number; readonly effect: string })[] };
   };
   /** The series the production's own `series-state` names, with its artifacts, or null when the production has no episode state (L95). Absent: no series resolves. */
   readonly series?: { readonly seriesId: string; readonly artifacts: ReadonlyMap<string, StudioArtifactSnapshot> } | null;
@@ -294,20 +295,69 @@ export function shotUnit(shotId: string): StudioUnitRef {
   return { kind: "shot", id: `${SHOT_UNIT_PREFIX}${shotId}`, params: { shotId } };
 }
 
-/** The unit a unit id names, or null for an id no studio unit carries. Passage and bridge units are not created in C3 or C4. */
+const PASSAGE_UNIT_PREFIX = "passage/";
+const BRIDGE_UNIT_PREFIX = "bridge/";
+
+/** The unit of one plan passage: `passage/<id>`, whose parameter is the passage id (L-IJ 3.3). Its segments are shot units. */
+export function passageUnit(id: string): StudioUnitRef {
+  return { kind: "passage", id: `${PASSAGE_UNIT_PREFIX}${id}`, params: { id } };
+}
+
+/** The unit of one generated bridge: `bridge/<from>~<to>`, parameters the two shot ids (L-IJ 3.3). */
+export function bridgeUnit(from: string, to: string): StudioUnitRef {
+  return { kind: "bridge", id: `${BRIDGE_UNIT_PREFIX}${from}~${to}`, params: { from, to } };
+}
+
+/** The shot ids a passage joins, in order: the compiled plan's passage, else the passage document's own segments. Null when neither names it. */
+export function studioPassageSegments(state: StudioBindingState, id: string): readonly string[] | null {
+  if (state.plan.ok) {
+    const planned = state.plan.plan.passages.find((passage) => passage.id === id);
+    if (planned !== undefined) return planned.segments;
+  }
+  const content = state.artifacts.get(passageUnit(id).id)?.content;
+  const segments = typeof content === "object" && content !== null && !Array.isArray(content) ? content["segments"] : undefined;
+  return Array.isArray(segments) && segments.every((item) => typeof item === "string") ? segments as string[] : null;
+}
+
+/**
+ * What a passage resolves to under the state (L-IJ 3.3): its segments and one digest over the passage document's revision and the accepted
+ * take of each segment in segment order. Null until the passage document is current and every segment has an accepted take. A cut places a
+ * passage by this digest, so a passage whose takes or document moved is no longer the one the cut names.
+ */
+export function studioPassageResolve(state: StudioBindingState, id: string): { readonly segments: readonly string[]; readonly digest: string } | null {
+  const passage = state.artifacts.get(passageUnit(id).id);
+  const segments = studioPassageSegments(state, id);
+  if (passage === undefined || segments === null) return null;
+  const takes: { readonly artifactId: string; readonly digest: string }[] = [];
+  for (const shotId of segments) {
+    const entry = state.qualified?.get("accepted")?.get(shotUnit(shotId).id);
+    if (entry === undefined || !("digest" in entry)) return null;
+    takes.push({ artifactId: entry.artifactId, digest: entry.digest });
+  }
+  return { segments, digest: studioDigest({ passage: { artifactId: passage.artifactId, revision: passage.revision, digest: passage.digest }, takes }) };
+}
+
+/** The unit a unit id names, or null for an id no studio unit carries. */
 export function studioUnitOf(unitId: string): StudioUnitRef | null {
   if (unitId === INTENT_UNIT.id) return INTENT_UNIT;
   if (unitId === AUDIO_UNIT.id) return AUDIO_UNIT;
   if (unitId === CUT_UNIT.id) return CUT_UNIT;
   if (unitId === DELIVER_UNIT.id) return DELIVER_UNIT;
   if (unitId.startsWith(SHOT_UNIT_PREFIX) && unitId.length > SHOT_UNIT_PREFIX.length) return shotUnit(unitId.slice(SHOT_UNIT_PREFIX.length));
+  if (unitId.startsWith(PASSAGE_UNIT_PREFIX) && unitId.length > PASSAGE_UNIT_PREFIX.length) return passageUnit(unitId.slice(PASSAGE_UNIT_PREFIX.length));
+  if (unitId.startsWith(BRIDGE_UNIT_PREFIX)) {
+    const [from, to, ...rest] = unitId.slice(BRIDGE_UNIT_PREFIX.length).split("~");
+    if (from !== undefined && to !== undefined && from !== "" && to !== "" && rest.length === 0) return bridgeUnit(from, to);
+  }
   return null;
 }
 
 /** The gates each produce and deliver unit kind carries. Checked against the graph's evidence nodes and the policy records. */
-export const STUDIO_UNIT_GATES: Readonly<Record<"shot" | "audio" | "cut" | "deliver", readonly EngineGate[]>> = {
+export const STUDIO_UNIT_GATES: Readonly<Record<"shot" | "audio" | "passage" | "bridge" | "cut" | "deliver", readonly EngineGate[]>> = {
   shot: ["still", "technical", "review"],
   audio: ["technical", "review"],
+  passage: ["technical", "review"],
+  bridge: ["bridge_continuity", "review"],
   cut: ["cut_lock", "assembly"],
   deliver: ["package"],
 };
@@ -743,13 +793,38 @@ export const STUDIO_AUDIO_COMPILED_CONTRACT_TYPES: readonly ArtifactType[] = [
 export const STUDIO_AUDIO_REQUIRED_COMPILE_TYPES: readonly ArtifactType[] = ["brief", "constraints", "cast", "canon", "script", "voice-direction", "recording-plan"];
 
 /**
- * The produce units a production runs, in order. Picture: one unit per plan shot, then audio and cut. Sound: audio and cut,
- * never a shot (L-IJ 3.3, 4.4). A picture plan that does not compile has no shot units.
+ * The produce units a production runs, in order. Picture: one unit per plan shot, one per plan passage, one per generated bridge
+ * without a replacement working intent, then audio and cut. Sound: audio and cut, never a shot, a passage or a bridge (L-IJ 3.3, 4.4).
+ * A passage or bridge that leaves the plan leaves the run, as a dropped shot does. A picture plan that does not compile has no shot units.
  */
 export function studioProduceRefs(state: StudioBindingState): readonly StudioUnitRef[] {
-  if ((state.medium ?? "picture") === "audio") return [AUDIO_UNIT, CUT_UNIT];
-  const shots = state.plan.ok ? state.plan.plan.shots.map((shot) => shotUnit(shot.id)) : [];
-  return [...shots, AUDIO_UNIT, CUT_UNIT];
+  if ((state.medium ?? "picture") === "audio" || !state.plan.ok) return [AUDIO_UNIT, CUT_UNIT];
+  const plan = state.plan.plan;
+  return [
+    ...plan.shots.map((shot) => shotUnit(shot.id)),
+    ...plan.passages.map((passage) => passageUnit(passage.id)),
+    ...plan.transitions.filter((transition) => {
+      if (transition.method !== "generated_bridge") return false;
+      const adjacent = plan.shots.some((shot, index) => shot.id === transition.from && plan.shots[index + 1]?.id === transition.to);
+      const inPassage = plan.passages.some((passage) => passage.segments.some((segment, index) => segment === transition.from && passage.segments[index + 1] === transition.to));
+      if (!adjacent || inPassage) return true;
+      const artifact = state.artifacts.get(`transition-intent/${transition.id}`);
+      if (artifact === undefined) return true;
+      const intent = validateStoredTransitionIntent(artifact.content);
+      return !intent.valid || intent.value.id !== transition.id;
+    }).map((transition) => bridgeUnit(transition.from, transition.to)),
+    AUDIO_UNIT,
+    CUT_UNIT,
+  ];
+}
+
+/**
+ * The passage and bridge units the plan names and the run does not hold (L-IJ 3.3). A run locked before the plan named a join, or before
+ * the policy knew these units, holds none for it: a join nobody has judged, which the cut waits on and the intent lock reconciles.
+ */
+export function studioMissingJoinUnits(state: StudioBindingState, held: Iterable<string>): readonly string[] {
+  const have = new Set(held);
+  return studioProduceRefs(state).filter((ref) => (ref.kind === "passage" || ref.kind === "bridge") && !have.has(ref.id)).map((ref) => ref.id);
 }
 
 /** The pointers a compiled shot contract inherits from other documents (L5). */
