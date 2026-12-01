@@ -6,7 +6,7 @@ import { productionBudgetPath, stationBudgetPath, type Budget } from "../../src/
 import { hostedCredentialDocumentId } from "../../src/hosted/credential-identity.ts";
 import { operationClassSettingsPath } from "../../src/hosted/operation-class-settings.ts";
 import { emptyActionOperationIndex, hostedActionOperationIndexPath, hostedOperationPath, type ProviderOperation } from "../../src/hosted/operation-state.ts";
-import { hostedActionPath, type Action, type Json, type Lease, type StateDatabase, type StateTransaction } from "../../src/hosted/production-state.ts";
+import { hostedActionPath, StateConflict, type Action, type Json, type Lease, type StateDatabase, type StateTransaction } from "../../src/hosted/production-state.ts";
 import { loadProviderCatalog, type ProviderCatalog } from "../../src/hosted/provider-catalog.ts";
 import { readStudioArtifact, writeStudioArtifact } from "../../src/hosted/studio/artifact-store.ts";
 import { assertStudioConsentFence, prepareStudioConsentFence, StudioConsentFenceMoved, StudioConsentHeld } from "../../src/hosted/studio/audio/consent-fence.ts";
@@ -52,7 +52,7 @@ function consumedDispatch(value: unknown): string | null {
   return operation.state === "dispatching" && operation.dispatchConsumed === true && typeof operation.id === "string" ? operation.id : null;
 }
 
-async function fixture(race: Race | null): Promise<Harness> {
+async function fixture(race: Race | null, failAfterFetch = false): Promise<Harness> {
   const w = await audioRecordingFixture();
   try {
     await w.grant();
@@ -140,7 +140,9 @@ async function fixture(race: Race | null): Promise<Harness> {
       ...base,
       async send(call, options) {
         if (race?.moment === "before-fetch") await apply();
-        return base.send(call, options);
+        const result = await base.send(call, options);
+        if (failAfterFetch) throw new StateConflict("binding_moved");
+        return result;
       },
     };
     const call = () => callStudioModel(db, w.address, { lease, expectedRevision: 0 }, request, port, {
@@ -192,6 +194,18 @@ test("an unrelated write that moves the consent fence refuses the send as bindin
   try {
     await expect(h.call()).rejects.toBeInstanceOf(StudioConsentFenceMoved);
     await expectNotSubmitted(h);
+  } finally { await h.w.close(); }
+}, 120_000);
+
+test("a binding-moved error after fetch keeps the operation and reservation unresolved", async () => {
+  const h = await fixture(null, true);
+  try {
+    await expect(h.call()).rejects.toMatchObject({ code: "submission_unknown" });
+    expect(h.fake.generations).toHaveLength(1);
+    if (h.state.consumed === null) throw new Error("the dispatch permit was not consumed");
+    expect(await h.w.db.get<ProviderOperation>(hostedOperationPath(h.w.address.accountId, h.state.consumed))).toMatchObject({ state: "unknown" });
+    expect((await h.w.db.get<Budget>(h.productionPath))?.reservedMicros).toBeGreaterThan(0);
+    expect((await h.w.db.get<Budget>(h.stationPath))?.reservedMicros).toBeGreaterThan(0);
   } finally { await h.w.close(); }
 }, 120_000);
 
