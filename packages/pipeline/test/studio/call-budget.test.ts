@@ -10,6 +10,8 @@ import workFixture from "../../../../contracts/studio/agent-work/valid-queued.js
 import { studioAgentWorkRecordSchema } from "../../../core/src/studio/agent-work.ts";
 import { agentExecutorPath, agentWorkPath } from "../../src/hosted/studio/agent-records.ts";
 import { STUDIO_GATE_ACTION_FORMAT, STUDIO_GATE_ACTION_KIND } from "../../src/hosted/studio/kind.ts";
+import { studioReviewChallengePath } from "../../src/hosted/studio/contract.ts";
+import { studioPriceFencePath } from "../../src/hosted/studio/price-fence.ts";
 
 const NOW = clock();
 const budgetId = studioCallBudgetId("stage_call", "call_one");
@@ -68,6 +70,39 @@ test("media with an absent, unnamed, or legacy null price is refused; unpriced a
   await expect(begin(unrecorded, "second")).rejects.toThrow("This make needs a confirmed price");
   expect((await readStudioCallBudget(unrecorded.db, ADDRESS, budgetId))?.committedMicros).toBe(0);
   await unrecorded.db.transaction(async (tx) => { (await prepareStudioCallBudgetCharge(tx, ADDRESS, {}, 60_000, "agent-authoring"))(); });
+});
+
+test("an animatic decision without retained consent fails closed while analysis and other legacy budgets remain usable", async () => {
+  const id = studioCallBudgetId("decision", "missing-consent");
+  const w = await world(100_000, id);
+  const legacy = newStudioCallBudget(ADDRESS, id, 100_000);
+  await w.db.transaction(async (tx) => { tx.set(legacy.path, legacy.value); });
+  expect((await readStudioCallBudget(w.db, ADDRESS, id, { animatic: true }))?.allowance).toEqual([]);
+  await expect(w.db.transaction(async (tx) => { (await prepareStudioCallBudgetCharge(tx, ADDRESS, { spendBudgetId: id }, 100, "scratch-narration"))(); })).rejects.toBeInstanceOf(StudioCallBudgetExceeded);
+  await w.db.transaction(async (tx) => { (await prepareStudioCallBudgetCharge(tx, ADDRESS, { spendBudgetId: id }, 100, "model-review"))(); });
+  expect((await readStudioCallBudget(w.db, ADDRESS, id))?.committedMicros).toBe(100);
+  await w.db.transaction(async (tx) => { (await prepareStudioCallBudgetCharge(tx, ADDRESS, { spendBudgetId: id }, 100, "shot-still"))(); });
+  expect((await readStudioCallBudget(w.db, ADDRESS, id))?.committedMicros).toBe(200);
+});
+
+test("legacy greenlight consent accounts for earlier reservations and lets them settle", async () => {
+  const challenge = "greenlight-with-reservation";
+  const id = studioCallBudgetId("decision", challenge);
+  const w = await world(200_000, id);
+  const legacy = newStudioCallBudget(ADDRESS, id, 200_000);
+  await w.db.transaction(async (tx) => { tx.set(legacy.path, legacy.value); });
+  const first = await begin(w, "legacy-first");
+  await w.db.transaction(async (tx) => {
+    tx.set(studioReviewChallengePath(ADDRESS.accountId, ADDRESS.productionId, challenge), { challenge: { stage: "board", decision: "approve" } });
+    tx.set(studioPriceFencePath(ADDRESS, challenge), { format: "studio-price-fence-v1", fence: "original", ceilingMicros: 200_000, items: [{ stageId: "animatic", operationClass: "shot-still", subject: "shot", quantity: 1, attempts: 2, state: "priced", maximumMicros: 120_000 }] });
+  });
+  expect((await readStudioCallBudget(w.db, ADDRESS, id))?.allowance).toEqual([{ operationClass: "shot-still", operations: 2, used: 1 }]);
+  const second = await begin(w, "legacy-second");
+  expect((await readStudioCallBudget(w.db, ADDRESS, id))?.allowance).toEqual([{ operationClass: "shot-still", operations: 2, used: 2 }]);
+  await expect(begin(w, "legacy-third")).rejects.toBeInstanceOf(StudioCallBudgetExceeded);
+  await w.operations.cancelReservedOperation(first.operation.id);
+  await w.operations.cancelReservedOperation(second.operation.id);
+  expect((await w.db.get<Budget>(productionBudgetPath(ADDRESS.accountId, ADDRESS.productionId)))?.reservedMicros).toBe(0);
 });
 
 test("a legacy queued cut continuity read cannot reserve without a finite confirmed call budget", async () => {

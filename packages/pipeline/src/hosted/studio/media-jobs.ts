@@ -567,7 +567,7 @@ export async function enqueueStudioMediaJob(db: StateDatabase, address: StudioAd
    if (payload.studyAuthorization !== undefined) await assertStudyAuthorization(tx, address, payload.studyAuthorization, false);
    if (value.studyAuthorization !== undefined) await assertStudyAuthorization(tx, address, value.studyAuthorization, true);
    if (payload.listeningAuthorization !== undefined) await assertStudioListeningCallsCurrent(tx, address, payload.listeningAuthorization);
-   const budget = await readStudioCallBudget(tx, address, spendBudgetId);
+   const budget = await readStudioCallBudget(tx, address, spendBudgetId, { animatic: isAnimaticSource(payload.operationClass, payload.result) });
    if (budget === null || budget.ceilingMicros === null || budget.ceilingMicros <= budget.committedMicros || !studioBudgetAllows(budget, address, payload.operationClass)) {
     throw new StudioAdmissionHeld("spend_refused", STUDIO_CONFIRMED_PRICE_REQUIRED);
    }
