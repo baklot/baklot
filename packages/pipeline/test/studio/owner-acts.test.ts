@@ -79,7 +79,7 @@ async function fixture(studio: boolean, maximumMicros = 60, stationBudget = true
   await budget.createProductionBudget("film", 1000);
   if (stationBudget) await budget.createStationBudget("film", "shot-1", 500);
   const spendBudgetId = studio ? await fundBudget(db, { accountId: ACCOUNT, productionId: "film" }) : undefined;
-  await productions.enqueue({ productionId: "film", expectedRevision: 0, nextStatus: "active", nextState: state, action: { id: "action", kind: "generate", paid: false, payload: null, ...(spendBudgetId === undefined ? {} : { spendBudgetId }) } });
+  await productions.enqueue({ productionId: "film", expectedRevision: 0, nextStatus: "active", nextState: state, action: { id: "action", kind: "generate", paid: false, payload: studio ? { operationClass: "shot-still" } : null, ...(spendBudgetId === undefined ? {} : { spendBudgetId }) } });
   await db.transaction(async (tx) => {
     const path = hostedActionOperationIndexPath(ACCOUNT, "action");
     if (!(await tx.get(path))) tx.create(path, emptyActionOperationIndex("film", "action"));
