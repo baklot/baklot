@@ -11,6 +11,7 @@ import { isImportedState } from "../imported-kind.ts";
 import { captureStudioAudioConsent, studioAudioReviewConsent, studioAudioReviewSourceScope, type StudioAudioConsentScope, type StudioAudioConsentSnapshot, type StudioConsentHeldReason } from "./consent.ts";
 import { STUDIO_RECORDING_DERIVED_TYPES, studioContentLineage } from "./lineage.ts";
 import type { StudioAudioPlanProvenance } from "./plan-provenance.ts";
+import { studioRecordingsThrough } from "./recording-gate.ts";
 
 /** Thrown inside the transaction that commits an act whose material has a take whose consent is withdrawn or missing. */
 export class StudioConsentHeld extends StateConflict {

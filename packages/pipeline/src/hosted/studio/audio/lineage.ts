@@ -1,8 +1,9 @@
-import type { ArtifactRef, ArtifactType } from "../../../../../core/src/studio/common.ts";
+import type { ArtifactRef, ArtifactType, StudioMedium } from "../../../../../core/src/studio/common.ts";
 import type { StateTransaction } from "../../production-state.ts";
 import { StateValueIntegrityError } from "../../state-values.ts";
 import { productionMedium } from "../commission-store.ts";
 import { studioArtifactIndexPath, type StudioArtifactIndex } from "../contract.ts";
+import { STUDIO_RECORDING_LINEAGE, type StudioArtifactLineage } from "./lineage-classes.ts";
 
 /**
  * The recordings a sound-only revision is made from, as the exact immutable revisions. A revision's `inputs` are what the consent hold walks
@@ -55,36 +56,68 @@ function timelinePassages(content: unknown): { readonly passageId: string; reado
 }
 
 /**
- * Every take and transcript a document's content names, and for a timeline the take each passage resolves to: the take `recording/<passageId>/<n>`
- * whose recorded digest is the passage's digest (the digest, never the latest take: a replaced take keeps its ordinal). Reads the `recording` type
- * index once, and only when the timeline has a passage, so a picture write reads nothing more than it did.
+ * Whether a write's lineage or inputs depend on its production's medium. The store reads the medium before the write's transaction only for those
+ * writes. Audio adds the sources a write declares and the takes its content names to a revision's inputs, and resolves a passage to its take; picture
+ * keeps exactly the caller's inputs and resolves no passage. A write that declares no source, gives no inputs, names no take and is not a recording
+ * reads nothing, as on main.
+ */
+export function studioLineageNeedsMedium(write: {
+ readonly type: ArtifactType;
+ readonly content: unknown;
+ readonly inputs?: readonly ArtifactRef[] | undefined;
+ readonly lineage?: StudioArtifactLineage | undefined;
+}): boolean {
+ if (write.inputs !== undefined || write.lineage?.from === "sources") return true;
+ if (!Object.hasOwn(STUDIO_RECORDING_LINEAGE, write.type)) return false;
+ const source = STUDIO_RECORDING_LINEAGE[write.type].from;
+ if (source === "recording") return true;
+ return source === "content" && (studioRecordingRefsIn(write.content).length > 0 || (write.type === "timeline" && timelinePassages(write.content).length > 0));
+}
+
+/**
+ * Every take and transcript a document's content names, and for a timeline the take each passage resolves to. An outside reader passes no medium:
+ * a timeline with a passage reads its production's medium here. A writer inside its transaction calls `studioContentLineageWith` with the medium it
+ * read before that transaction.
  */
 export async function studioContentLineage(reader: Pick<StateTransaction, "get">, address: { readonly accountId: string; readonly productionId: string },
-  type: ArtifactType, content: unknown): Promise<ArtifactRef[]> {
-  const refs = studioRecordingRefsIn(content);
-  if (type === "timeline") {
-    const passages = timelinePassages(content);
-    // A picture production's timeline can carry passages too (narration over a cut): they are not recordings, so nothing is resolved or refused for them.
-    // Only a timeline that has a passage reads the commission, so every other write reads nothing more than it did.
-    if (passages.length > 0 && await productionMedium(reader, address) === "audio") {
-      const index = await reader.get<StudioArtifactIndex>(studioArtifactIndexPath(address.accountId, address.productionId, "recording"));
-      const resolved = new Set<number>();
-      for (const [artifactId, entry] of Object.entries(index?.entries ?? {})) {
-        if (!artifactId.startsWith("recording/") || entry === null || typeof entry !== "object") continue;
-        const id = artifactId.split("/")[1];
-        passages.forEach((passage, position) => {
-          if (passage.passageId !== id || passage.digest !== entry.digest) return;
-          resolved.add(position);
-          refs.push({ artifactId, revision: entry.revision, digest: entry.digest });
-        });
-      }
-      // A passage that plays no recorded take cannot be held when that take's grant is withdrawn: the write is refused, never recorded without its lineage.
-      if (resolved.size !== passages.length) throw new StateValueIntegrityError("a passage names no recorded take");
+ type: ArtifactType, content: unknown): Promise<ArtifactRef[]> {
+ const medium = type === "timeline" && timelinePassages(content).length > 0 ? await productionMedium(reader, address) : null;
+ return studioContentLineageWith(reader, address, type, content, medium);
+}
+
+/**
+ * The lineage of `content` with its production's medium already read. A timeline's passage resolves to a take only for audio, and only inside the
+ * transaction that writes it: the take is `recording/<passageId>/<n>` whose recorded digest is the passage's digest (the digest, never the latest
+ * take, because a replaced take keeps its ordinal). A passage with no medium is refused, because the medium was not read before the transaction. A
+ * picture timeline's passages are narration over a cut, not recordings, so nothing is resolved or refused for them.
+ */
+export async function studioContentLineageWith(reader: Pick<StateTransaction, "get">, address: { readonly accountId: string; readonly productionId: string },
+ type: ArtifactType, content: unknown, medium: StudioMedium | null): Promise<ArtifactRef[]> {
+ const refs = studioRecordingRefsIn(content);
+ if (type === "timeline") {
+  const passages = timelinePassages(content);
+  if (passages.length > 0) {
+   if (medium === null) throw new StateValueIntegrityError("a passage needs its production's medium, read before the write's transaction");
+   if (medium === "audio") {
+    const index = await reader.get<StudioArtifactIndex>(studioArtifactIndexPath(address.accountId, address.productionId, "recording"));
+    const resolved = new Set<number>();
+    for (const [artifactId, entry] of Object.entries(index?.entries ?? {})) {
+     if (!artifactId.startsWith("recording/") || entry === null || typeof entry !== "object") continue;
+     const id = artifactId.split("/")[1];
+     passages.forEach((passage, position) => {
+      if (passage.passageId !== id || passage.digest !== entry.digest) return;
+      resolved.add(position);
+      refs.push({ artifactId, revision: entry.revision, digest: entry.digest });
+     });
     }
+    // A passage that plays no recorded take cannot be held when that take's grant is withdrawn: the write is refused, never recorded without its lineage.
+    if (resolved.size !== passages.length) throw new StateValueIntegrityError("a passage names no recorded take");
+   }
   }
-  const unique = new Map<string, ArtifactRef>();
-  for (const ref of refs) unique.set(`${ref.artifactId}@${ref.revision}`, ref);
-  return [...unique.values()].sort((a, b) => a.artifactId.localeCompare(b.artifactId) || a.revision - b.revision);
+ }
+ const unique = new Map<string, ArtifactRef>();
+ for (const ref of refs) unique.set(`${ref.artifactId}@${ref.revision}`, ref);
+ return [...unique.values()].sort((a, b) => a.artifactId.localeCompare(b.artifactId) || a.revision - b.revision);
 }
 
 export { STUDIO_RECORDING_LINEAGE, type StudioLineageSource } from "./lineage-classes.ts";
