@@ -16,7 +16,7 @@ import { assertStudioAccessCurrent, type StudioAccess } from "./access.ts";
 import { readStudioArtifact, studioArtifactFence, StudioArtifactRefused } from "./artifact-store.ts";
 import { productionMedium, readStudioCommission } from "./commission-store.ts";
 import { prepareStudioListeningAcceptance } from "./audio/acceptance-order.ts";
-import { prepareStudioDecisionConsent, STUDIO_RECORDING_HELD_LINE, StudioConsentFenceMoved, StudioConsentHeld, withStudioConsentClearance, writeStudioDecision, type StudioDecisionSubject } from "./audio/consent-fence.ts";
+import { prepareStudioDecisionConsent, studioConsentStageHeldLine, StudioConsentFenceMoved, StudioConsentHeld, withStudioConsentClearance, writeStudioDecision, type StudioDecisionSubject } from "./audio/consent-fence.ts";
 import { studioAudioPlanSources } from "./audio/plan-provenance.ts";
 import { studioDigest, type StudioArtifactSnapshot, type StudioAssertionVerifier, type StudioBindingState, type StudioPerson, type StudioRuntime } from "./contract.ts";
 import { iso, nowOf, readStudioHead, type StudioAddress, type StudioReader } from "./controller-core.ts";
@@ -148,7 +148,7 @@ export interface StudioStageCallView {
 
 /** Translate the shared fence's two outcomes at the decision boundary. */
 export function studioDecisionConsentError(error: unknown): never {
- if (error instanceof StudioConsentHeld) throw new StudioStageCallRefused("not_ready", STUDIO_RECORDING_HELD_LINE, STUDIO_RECORDING_HELD_LINE);
+ if (error instanceof StudioConsentHeld) throw new StudioStageCallRefused("not_ready", studioConsentStageHeldLine(error.reason), studioConsentStageHeldLine(error.reason));
  if (error instanceof StudioConsentFenceMoved) throw new StudioStageCallRefused("view_changed", "The stage changed while it was being read.");
  throw error;
 }

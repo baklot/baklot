@@ -29,8 +29,20 @@ export class StudioConsentFenceMoved extends StateConflict {
 }
 
 export const STUDIO_RECORDING_HELD_LINE = "A recording in this version no longer has consent, so it is held. Replace the recording on Recording to go on.";
-export function studioRecordingHeldVersionLine(version: number): string {
-  return `Version ${version} is held: a recording in it no longer has consent.`;
+/** The held line for a take that recording has not opened for. Only a closed gate uses it; a withdrawn or missing consent keeps the line above. */
+export const STUDIO_RECORDING_CLOSED_HELD_LINE = "A recording in this version is held until recording opens on the studio.";
+/** One hold reason's stage line: a closed gate and a withdrawn or missing consent each say what is true. */
+export function studioConsentStageHeldLine(reason: StudioConsentHeldReason): string {
+  return reason === "recordings_closed" ? STUDIO_RECORDING_CLOSED_HELD_LINE : STUDIO_RECORDING_HELD_LINE;
+}
+export function studioRecordingHeldVersionLine(version: number, reason: StudioConsentHeldReason): string {
+  return reason === "recordings_closed"
+    ? `Version ${version} is held until recording opens on the studio.`
+    : `Version ${version} is held: a recording in it no longer has consent.`;
+}
+/** True for a line any consent hold of a stage or cut readiness produces, so a caller compares the hold and not its words. */
+export function isStudioConsentHeldLine(line: string | null | undefined): boolean {
+  return line === STUDIO_RECORDING_HELD_LINE || line === STUDIO_RECORDING_CLOSED_HELD_LINE;
 }
 export const STUDIO_RECORDING_WORK_HELD_DETAIL = "A recording this work uses no longer has consent. Nothing was sent.";
 export const STUDIO_RECORDING_RESULT_HELD_DETAIL = "A recording this work used no longer has consent, so its result is held. It had already been sent.";
@@ -261,15 +273,19 @@ export function revokeStudioConsentWireClearance(clearance: StudioConsentWireCle
 }
 
 /** An advisory read in its own transaction, for a choice that must not wait for the commit. The commit still runs the fence. */
-export async function studioConsentCovered(rt: { readonly db: StateDatabase; readonly clock?: () => number }, address: StudioAddress, lineage: StudioAudioConsentScope): Promise<boolean> {
+export async function studioConsentHold(rt: { readonly db: StateDatabase; readonly clock?: () => number }, address: StudioAddress, lineage: StudioAudioConsentScope): Promise<StudioConsentHeldReason | null> {
   const fence = await prepareStudioConsentFence(rt, address, lineage);
   try {
     await rt.db.transaction((tx) => assertStudioConsentFence(tx, address, new Date((rt.clock ?? Date.now)()).toISOString(), fence));
-    return true;
+    return null;
   } catch (error) {
-    if (error instanceof StudioConsentHeld) return false;
+    if (error instanceof StudioConsentHeld) return error.reason;
     throw error;
   }
+}
+
+export async function studioConsentCovered(rt: { readonly db: StateDatabase; readonly clock?: () => number }, address: StudioAddress, lineage: StudioAudioConsentScope): Promise<boolean> {
+  return (await studioConsentHold(rt, address, lineage)) === null;
 }
 
 export interface StudioDecisionSubject {

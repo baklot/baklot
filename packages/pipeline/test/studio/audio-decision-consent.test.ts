@@ -1,4 +1,5 @@
 import { expect, test } from "bun:test";
+import { studioRecordingsThrough } from "../../src/hosted/studio/audio/recording-gate.ts";
 import candidateFixture from "../../../../contracts/studio/agent-candidate/valid-made.json";
 import workFixture from "../../../../contracts/studio/agent-work/valid-queued.json";
 import { studioAgentCandidateSchema, studioAgentWorkRecordSchema } from "../../../core/src/studio/agent-work.ts";
@@ -217,6 +218,7 @@ test("the editorial driver cannot record a call when consent is withdrawn at com
         return w.db.transaction(body);
       },
     };
+    studioRecordingsThrough(db, w.db);
     await expect(recordAcceptedEditorialCalls({ ...w.rt, db }, w.address, null)).rejects.toMatchObject({
       code: "not_ready", line: STUDIO_RECORDING_HELD_LINE,
     });
@@ -321,6 +323,7 @@ for (const stage of ["cut", "sound-edit"] as const) {
           return w.db.transaction(body);
         },
       };
+      studioRecordingsThrough(db, w.db);
       await expect(acceptStudioAgentCandidate({ ...w.rt, db }, w.address, {
         person: w.person, candidateId: candidate.candidateId,
         viewDigest: shown.viewDigest, ceilingMicros: 500
