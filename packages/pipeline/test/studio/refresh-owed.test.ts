@@ -744,9 +744,10 @@ test("[R4-65] a handler of the old release that wakes after the drain and claims
  await deployed(db, studioDigest(releaseB), true);
  // The new release's refresh has enqueued SH02's still check under its pin. The old release's handler reads its own view of the binding, which is the old one.
  const enqueued = await enqueueStudioGateAction(db, ADDRESS, stillCheck, { ...OPTIONS, release: releaseB });
- await advanceStudio(db, ADDRESS, { ...runtime, release: releaseA }).catch(() => undefined);
- // Nothing settled it: no verdict on the new binding, no measurement, and the claim it took is released.
+ await advanceStudio(db, ADDRESS, { ...runtime, release: releaseA, drainGuard: true }).catch(() => undefined);
+ // Nothing settled it: no verdict on the new binding, no measurement, and the claim it took is released. The action's epoch advanced (it was claimed, then released), so an exception swallowed before the claim cannot pass this.
  expect(await actionOf(db, enqueued.action.id)).toMatchObject({ status: "pending", owner: null, claimId: null });
+ expect((await actionOf(db, enqueued.action.id))?.epoch).toBeGreaterThan(enqueued.action.epoch);
  expect(await stillEvidenceOf(db, releaseB)).toEqual([]);
  expect(spy.calls).toEqual([]);
  // The new release measures it and settles it on its own binding.
@@ -759,15 +760,15 @@ test("[R4-65] a handler of the old release that wakes after the drain and claims
  expect(evidence[0]).toMatchObject({ result: "pass", instrumentAvailable: true, binding: await liveStillBinding(db, releaseB) });
 }, 300_000);
 
-test("[R4-65] a process the drain record names is not refused, and with no drain record nothing is refused: the moved binding finishes as before", async () => {
- for (const record of ["names this process", "none"] as const) {
+test("[R4-65] a process the drain record names is not refused, with no drain record nothing is refused, and a job (no service admission) is never refused: the moved binding finishes as before", async () => {
+ for (const record of ["names this process", "none", "job"] as const) {
   const spy = recordingMeasure();
   const { db, runtime, release: releaseA } = await stale(spy.port);
   const releaseB = movedPins(releaseA, "shot", ["still"], "release-b");
   // The drain record names release B's incarnation (or there is none). The action sits on the binding of the release the process is not.
-  if (record === "names this process") await deployed(db, studioDigest(releaseB), true);
-  const enqueued = await enqueueStudioGateAction(db, ADDRESS, stillCheck, { ...OPTIONS, release: record === "none" ? releaseB : releaseA });
-  await advanceStudio(db, ADDRESS, { ...runtime, release: record === "none" ? releaseA : releaseB }).catch(() => undefined);
+  if (record !== "none") await deployed(db, studioDigest(releaseB), true);
+  const enqueued = await enqueueStudioGateAction(db, ADDRESS, stillCheck, { ...OPTIONS, release: record === "names this process" ? releaseA : releaseB });
+  await advanceStudio(db, ADDRESS, { ...runtime, release: record === "names this process" ? releaseB : releaseA, ...(record === "job" ? {} : { drainGuard: true as const }) }).catch(() => undefined);
   const settled = await actionOf(db, enqueued.action.id);
   expect(settled?.status).not.toBe("pending");
   expect(JSON.stringify(settled?.result)).toContain("binding_moved");

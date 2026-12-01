@@ -122,6 +122,11 @@ export interface StudioAdvanceRuntime {
   * its action. The refresh records a pass and deletes anything else; an action id in `attempted` is never run again by it.
   */
  readonly refreshAttempts?: { readonly attempted: Set<string>; readonly record: (tx: StateTransaction, actionId: string) => Promise<void> } | undefined;
+ /**
+  * Set only by a service process (studioServiceDrainGuard: it has a rollout id; jobs have none): its ordinary moved-binding finish reads the drain record in the committing transaction and
+  * is refused when the record names another release's incarnation than its own (final review finding 8).
+  */
+ readonly drainGuard?: true | undefined;
 }
 
 /** One action the call enqueued or finished. A finished action carries the result it recorded. */
@@ -160,6 +165,7 @@ interface Resolved {
  readonly rolloutFence?: ((reader: Pick<StateTransaction, "get">) => Promise<boolean>) | undefined;
  readonly releaseDb?: StateDatabase | undefined;
  readonly refreshAttempts?: { readonly attempted: Set<string>; readonly record: (tx: StateTransaction, actionId: string) => Promise<void> } | undefined;
+ readonly drainGuard?: true | undefined;
 }
 
 interface Loop {
@@ -201,6 +207,7 @@ function resolve(runtime: StudioAdvanceRuntime): Resolved {
   rolloutFence: runtime.rolloutFence,
   releaseDb: runtime.releaseDb,
   refreshAttempts: runtime.refreshAttempts,
+  drainGuard: runtime.drainGuard,
  };
 }
 
@@ -530,6 +537,10 @@ class StudioWakeDeferred extends Error { }
 class StudioRefreshMoved extends StudioWakeDeferred { }
 /** A free check the refresh ran that did not pass: its action was deleted under the refresh's exact lease and the attempt recorded in the same transaction. The check stays owed. */
 class StudioRefreshNotPassed extends StudioWakeDeferred { }
+/** A service process's moved-binding finish the drain record refuses: the claim is released and nothing is recorded. */
+export class StudioDrainRefused extends StudioWakeDeferred { }
+/** A refresh claim whose gate the fresh read for the claimed binding no longer permits, or whose finished render that read cannot supply: released unfinished, and the visit is deferred. Nothing is measured, deleted or recorded. */
+class StudioRefreshNotRunnable extends StudioWakeDeferred { }
 
 /** The clock a refresh's writes read: at or after the deadline it throws, so a transaction that reads it aborts before it writes anything (the rule of the claim's own clock). */
 function refreshClock(loop: Loop): number {
@@ -618,6 +629,7 @@ async function claimAndRun(loop: Loop, action: Action, gate: string, authority: 
   }
   if (error instanceof StudioWakeDeferred) {
    if (error instanceof StudioRefreshMoved) loop.moved = (loop.moved ?? 0) + 1;
+   if (error instanceof StudioRefreshNotRunnable) loop.deferred = true;
    if (pastDeadline()) loop.deferred = true;
    return false;
   }
@@ -681,12 +693,12 @@ async function enqueueGate(loop: Loop, gate: string, authority: "instrument" | "
   if (error instanceof StudioWorkStopped) throw error;
   // The refresh's deadline was reached inside the enqueue, before it wrote anything: the check is left for the next sweep.
   if (loop.refresh === true && error instanceof StudioWakeDeferred) { loop.deferred = true; return null; }
-  if (error instanceof StudioControllerRefused || error instanceof StateConflict) {
-   if ((loop.scope !== undefined || loop.holdNewGates) && error instanceof StateConflict && error.message === "an action is outstanding for this production") {
-    const blocker = (await outstandingStudioActions(loop.db, loop.address))[0];
   // Another worker's live lease refuses the enqueue (an action is outstanding): this visit is deferred, whatever a later read of that lease says. Busy is for a blocker that will not clear by itself.
   if (loop.refresh === true && error instanceof StateConflict && error.message === "an action is outstanding for this production"
    && (await outstandingStudioActions(loop.db, loop.address)).some((other) => other.status === "running" && other.expiresAtMs !== null && other.expiresAtMs > loop.rt.clock() - loop.rt.maxClockSkewMs)) loop.deferred = true;
+  if (error instanceof StudioControllerRefused || error instanceof StateConflict) {
+   if ((loop.scope !== undefined || loop.holdNewGates) && error instanceof StateConflict && error.message === "an action is outstanding for this production") {
+    const blocker = (await outstandingStudioActions(loop.db, loop.address))[0];
     if (blocker !== undefined && await gateNeedsReview(loop, blocker) && !loop.actions.some((item) => item.actionId === blocker.id && item.step === "held")) {
      loop.actions.push({ actionId: blocker.id, gate, authority, step: "held", result: null });
     }
@@ -1363,7 +1375,16 @@ export function instrumentOutcome(state: StudioBindingState, unitInput: UnitKind
 export async function runStudioGate(db: StateDatabase, address: StudioAddress, lease: Lease, expectedRevision: number, runtime: StudioAdvanceRuntime): Promise<StudioGateFinished> {
  const fenced = await fenceStudioWorkDatabase(db, address, runtime.expectedEpoch);
  await assertStudioWorkActive(fenced.db, address, lease.workEpoch ?? null);
- return runGate(fenced.db, address, lease, expectedRevision, resolve(runtime), undefined, fenced.epoch, undefined, runtime.scope);
+ try { return await runGate(fenced.db, address, lease, expectedRevision, resolve(runtime), undefined, fenced.epoch, undefined, runtime.scope); }
+ catch (error) {
+  // A refused finish leaves the claim this caller took: it is released here, so the exact lease is not held until it expires.
+  if (error instanceof StudioDrainRefused) {
+   const repository = new ProductionRepository(db, address.accountId, { maxClockSkewMs: runtime.maxClockSkewMs, clock: runtime.clock ?? Date.now });
+   const current = await repository.getProduction(address.productionId);
+   if (current !== null) await repository.release(address.productionId, current.revision, lease).catch(() => undefined);
+  }
+  throw error;
+ }
 }
 
 async function runGate(db: StateDatabase, address: StudioAddress, lease: Lease, expectedRevision: number, rt: Resolved, knownCalls: StudioConfirmedChecks | undefined, expectedEpoch: string | null, wake?: { readonly reviewed: StudioResumeGate; readonly untilMs: number }, scope?: StudioReplayScope, refresh?: { readonly untilMs: number | undefined }): Promise<StudioGateFinished> {
@@ -1378,7 +1399,8 @@ async function runGate(db: StateDatabase, address: StudioAddress, lease: Lease, 
  if (unit === null) throw new StudioControllerRefused("unknown unit", [`action ${lease.actionId} names no studio unit`]);
  const fence = await studioCommitFence(db, address);
  // The state the gate was enqueued on: the evaluated one. A take gate's `@approved` still and a cut gate's accepted takes exist only in the evaluation's qualified table, so a plain binding state could neither rebuild their binding nor give an instrument its subject.
- const state = (await readStudioProductionView(db, address, rt.release)).state;
+ const view = await readStudioProductionView(db, address, rt.release);
+ const state = view.state;
  const selected = payload.authority === "instrument" && payload.cost !== undefined ? nodesOfCost(state, unit, payload.gate, payload.cost) : undefined;
  const group = selected === undefined ? undefined : { cost: payload.cost!, instruments: selected.map((node) => node.instrument) };
  const aggregate = payload.authority === "instrument" && payload.cost === undefined && nodesOfCost(state, unit, payload.gate, "judged").length === 0
@@ -1389,6 +1411,8 @@ async function runGate(db: StateDatabase, address: StudioAddress, lease: Lease, 
  const moved = !live.ok || digestOf(live.binding) !== digestOf(payload.binding);
  // A refresh never settles an action whose binding moved: it releases the claim, and the next pass withdraws the action. Nothing is recorded on a binding nobody reads.
  if (moved && refresh !== undefined) throw new StudioRefreshMoved();
+ // The fresh read for the claimed binding no longer permits the gate (an upstream check lost its pass since the scan): release and defer, no measurement, no delete, no receipt.
+ if (refresh !== undefined && payload.authority === "instrument" && view.evaluation !== null && !gateMayRun(view, view.evaluation, unit, payload.gate)) throw new StudioRefreshNotRunnable();
  const stopAt = wake?.untilMs ?? refresh?.untilMs;
  if (stopAt !== undefined) {
   await assertStudioWorkActive(db, address, expectedEpoch);
@@ -1404,6 +1428,8 @@ async function runGate(db: StateDatabase, address: StudioAddress, lease: Lease, 
   const confirmed = knownCalls ?? await loadStudioCheckCalls(db, rt.release, rt.deps.catalog ?? []);
   // Finished-render evidence is read for the binding this claim runs, after it was claimed and found live, never earlier: an assembly that became runnable only in this call (the cut lock passed a moment ago) has no evidence from a scan that excluded it.
   const evidence = payload.gate === "assembly" ? rt.editorialEvidence ?? await rt.editorialEvidenceFor?.(state) : undefined;
+  // The eligibility read accepted a render that this read cannot supply (a later media read failed): the claim is released and nothing is recorded, so the check's only attempt is not spent on it.
+  if (refresh !== undefined && payload.gate === "assembly" && evidence === undefined) throw new StudioRefreshNotRunnable();
   if (stopAt !== undefined) {
    await assertStudioWorkActive(db, address, expectedEpoch);
    if (rt.clock() >= stopAt) throw new StudioWakeDeferred();
@@ -1438,8 +1464,8 @@ async function runGate(db: StateDatabase, address: StudioAddress, lease: Lease, 
   within: async (tx) => {
    const current = await tx.get<Action>(hostedActionPath(address.accountId, lease.actionId));
    if (current === null || current.fingerprint !== action!.fingerprint || !await gateAuthorized(tx, address, current, expectedEpoch, scope, wake?.reviewed)) throw new StudioWakeDeferred();
+   // A service process refuses an ordinary moved-binding result, and releases its claim, when the drain record names another release's incarnation than its own: it is a stalled handler of an earlier release, and the new release measures that check itself.
+   if (moved && refresh === undefined && rt.drainGuard === true && !await studioDrainAllowsFinish(tx, studioDigest(rt.release))) throw new StudioDrainRefused();
   },
  });
 }
-   // An ordinary moved-binding result is refused, and the claim released, when the drain record names another release's incarnation than this process's: it is a stalled handler of an earlier release, and the new release measures that check itself.
-   if (moved && refresh === undefined && !await studioDrainAllowsFinish(tx, studioDigest(rt.release))) throw new StudioWakeDeferred();

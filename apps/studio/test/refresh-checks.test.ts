@@ -186,36 +186,49 @@ describe("the finished render's evidence reaches the assembly check when the ref
   }, 300_000);
 
   // Finding 11: a release refresh withdraws an obsolete queued check by deleting it. An editorial advance that read the action a moment earlier then loses its claim.
-  test("[R4-11] an editorial advance whose observed cut gate is deleted between its lookup and its claim evaluates again and the lock is decided", async () => {
-    const spend: Spend = (run) => withSpendGrant(grantTestSpend(), run);
-    const { db, release } = await seedWorld({ editorialPolicy: true });
-    await lockIntent(db, release);
-    await passAllShots(db, runtimeOf(release, spend), release);
-    await passAudio(db, release);
-    const takes = await takeRefs(db, ["SH02", "SH03", "SH04"]);
-    await writeCut(db, takes);
-    await passCutLock(db, release, takes);
-    const moved = movedPins(release, "cut", ["cut_lock"], "release-b");
-    // The check is queued under the new pins and not yet claimed: the action the advance will find.
-    const queued = await enqueueStudioGateAction(db, ADDRESS, { unit: CUT_UNIT, gate: "cut_lock", authority: "instrument", cost: "free" }, { ...OPTIONS, release: moved });
-    let deleted = false;
-    const racing: StateDatabase = {
-      get: async <T>(path: string) => {
-        const found = await db.get<T>(path);
-        if (!deleted && found !== null && path === hostedActionPath(ADDRESS.accountId, queued.action.id)) { deleted = true; await db.transaction(async (tx) => tx.delete(path)); }
-        return found;
-      },
-      listActions: (key, id) => db.listActions(key, id),
-      transaction: (body) => db.transaction(body),
-    };
-    const studio: StudioRuntime = { ...studioOf(db, moved), db: racing, editJudge: assemblyEditJudge };
-    await advanceCutGates(studio, ADDRESS);
-    expect(deleted).toBe(true);
-    const view = await readStudioProductionView(db, ADDRESS, moved);
-    const live = view.evaluation?.units.find((unit) => unit.unit.id === "cut")?.instrumentBindings["cut_lock"]?.free;
-    const evidence = (view.run?.evidence ?? []).filter((item) => item.unitId === "cut" && item.gate === "cut_lock" && item.authority === "instrument" && studioDigest(item.binding) === studioDigest(live));
-    expect(evidence).toHaveLength(1);
-  }, 300_000);
+  for (const advances of [false, true]) {
+    test(`[R4-11] an editorial advance whose observed cut gate is deleted${advances ? " and whose production revision the refresh then advances" : ""} between its lookup and its claim evaluates again and the lock is decided`, async () => {
+      const spend: Spend = (run) => withSpendGrant(grantTestSpend(), run);
+      const { db, release } = await seedWorld({ editorialPolicy: true });
+      await lockIntent(db, release);
+      await passAllShots(db, runtimeOf(release, spend), release);
+      await passAudio(db, release);
+      const takes = await takeRefs(db, ["SH02", "SH03", "SH04"]);
+      await writeCut(db, takes);
+      await passCutLock(db, release, takes);
+      const moved = movedPins(release, "cut", ["cut_lock"], "release-b");
+      // The check is queued under the new pins and not yet claimed: the action the advance will find.
+      const queued = await enqueueStudioGateAction(db, ADDRESS, { unit: CUT_UNIT, gate: "cut_lock", authority: "instrument", cost: "free" }, { ...OPTIONS, release: moved });
+      let deleted = false;
+      const productionPath = hostedProductionPath(ADDRESS.accountId, ADDRESS.productionId);
+      const racing: StateDatabase = {
+        get: async <T>(path: string) => {
+          const found = await db.get<T>(path);
+          if (!deleted && found !== null && path === hostedActionPath(ADDRESS.accountId, queued.action.id)) {
+            deleted = true;
+            await db.transaction(async (tx) => {
+              tx.delete(path);
+              // The refresh's own next write after the withdrawal (it enqueued a prerequisite) moves the production on: the claim the advance is about to make reads a stale revision.
+              if (advances) {
+                const production = await tx.get<{ revision: number }>(productionPath);
+                if (production !== null) tx.set(productionPath, { ...production, revision: production.revision + 1 });
+              }
+            });
+          }
+          return found;
+        },
+        listActions: (key, id) => db.listActions(key, id),
+        transaction: (body) => db.transaction(body),
+      };
+      const studio: StudioRuntime = { ...studioOf(db, moved), db: racing, editJudge: assemblyEditJudge };
+      await advanceCutGates(studio, ADDRESS);
+      expect(deleted).toBe(true);
+      const view = await readStudioProductionView(db, ADDRESS, moved);
+      const live = view.evaluation?.units.find((unit) => unit.unit.id === "cut")?.instrumentBindings["cut_lock"]?.free;
+      const evidence = (view.run?.evidence ?? []).filter((item) => item.unitId === "cut" && item.gate === "cut_lock" && item.authority === "instrument" && studioDigest(item.binding) === studioDigest(live));
+      expect(evidence).toHaveLength(1);
+    }, 300_000);
+  }
 
   // Q-D: the refresh never spends its one attempt on a gate that may not run. A cut lock queued before an upstream check's pins moved waits for that upstream, and the upstream's review is owed again too.
   test("[R4-55] a cut lock queued before the audio check's pins moved is withdrawn with no receipt, the audio check runs and passes, and the cut lock is then decided on its binding with the same edit", async () => {

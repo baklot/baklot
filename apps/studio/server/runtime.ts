@@ -50,7 +50,7 @@ import { parseStudioIndex, studioIndexPath } from "../../../packages/pipeline/sr
 import { studioActionAdmitted, sweepStudioWork, type StudioOxenReconcileState, type StudioReconcileResult, type StudioRefreshChecksPort, type StudioRefreshFence, type StudioWorkRuntime } from "../../../packages/pipeline/src/hosted/studio/work-index.ts";
 import type { StudioRuntime } from "../../../packages/pipeline/src/hosted/studio/front-door.ts";
 import { studioModelPortOf } from "./model-port.ts";
-import { studioReleaseIncarnationOf, studioRolloutFenceOf } from "../../../packages/pipeline/src/hosted/studio/hold-writer-cutover.ts";
+import { studioReleaseIncarnationOf, studioRolloutFenceOf, studioServiceDrainGuard } from "../../../packages/pipeline/src/hosted/studio/hold-writer-cutover.ts";
 import { studioRefreshChecksOf } from "./refresh-checks.ts";
 import { studioFetchPolicy } from "./fetch-policy.ts";
 import { STUDIO_WORK_SWEEP_BUDGET_MS, STUDIO_WORK_SWEEP_PATH, type StudioWorkMount } from "./routes/work.ts";
@@ -867,7 +867,7 @@ export function studioWorkRuntime(deps: StudioServerDeps, studio: StudioRuntime,
   async resumeGates(address, gates, expectedEpoch, untilMs) {
    await resumeStudioInstrumentGates(db, address, gates, {
     isProven: studio.isProven, catalog: studio.catalog, measure: studio.measure, editJudge: studio.editJudge, clock, untilMs,
-    release: studio.release ?? STUDIO_GATE_RELEASE, leaseMs: studio.leaseMs, maxClockSkewMs: studio.maxClockSkewMs, expectedEpoch,
+    release: studio.release ?? STUDIO_GATE_RELEASE, leaseMs: studio.leaseMs, maxClockSkewMs: studio.maxClockSkewMs, expectedEpoch, ...studioServiceDrainGuard(studio),
    });
   },
   dispatchAgentWork: (address, expectedEpoch) => requestAgentWorkDispatch(studio, address, expectedEpoch),
