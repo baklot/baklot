@@ -1,13 +1,14 @@
 import type { ProductionPlanV3 } from "../../../../../core/src/production-plan-v3.ts";
+import { planTransitionOf } from "../../../../../core/src/studio/documents/index.ts";
 import { validateStoredTransition, type Transition } from "../../../../../core/src/studio/documents/transition.ts";
 import { validateStoredTransitionIntent, type StoredTransitionIntent } from "../../../../../core/src/studio/documents/transition-intent.ts";
-import type { StudioArtifactSnapshot } from "../contract.ts";
+import { studioDigest, type StudioArtifactSnapshot } from "../contract.ts";
 
 /**
  * The joins of a production (L-IJ 3.1): the hand-over between each two neighbouring shots, as the editor's working intent or the
  * contract transition (a match or a generated bridge) says. A pair inside a passage has no join of its own: the passage says how its
- * segments meet. A match replaces a working intent on the same pair, whatever its sound does (L-IJ 4.3); an intent replaces only a held
- * generated bridge.
+ * segments meet. A match replaces a working intent unless the owner accepted that intent to replace that exact match. An intent also
+ * replaces a held generated bridge.
  */
 export type StudioJoin =
   | { readonly kind: "intent"; readonly from: string; readonly to: string; readonly document: StoredTransitionIntent }
@@ -24,8 +25,8 @@ export function studioLegacyContractWithoutOverlap(join: StudioJoin): boolean {
 
 export type StudioJoinList = {
   readonly joins: readonly StudioJoin[];
-  /** Working intents a contract transition on the same pair replaced. */
-  readonly replaced: readonly StoredTransitionIntent[];
+  /** Working intents or contract matches superseded on the same pair. */
+  readonly replaced: readonly (StoredTransitionIntent | Transition)[];
 };
 
 const EFFECT_WORDS: Readonly<Record<string, string>> = {
@@ -42,7 +43,7 @@ function insidePassage(plan: ProductionPlanV3, from: string, to: string): boolea
 /** Every join of the plan in plan order. A pair with neither an intent nor a transition has no join yet and is not listed. */
 export function studioJoinsOf(plan: ProductionPlanV3, artifacts: ReadonlyMap<string, StudioArtifactSnapshot>): StudioJoinList {
   const joins: StudioJoin[] = [];
-  const replaced: StoredTransitionIntent[] = [];
+  const replaced: (StoredTransitionIntent | Transition)[] = [];
   for (let index = 0; index + 1 < plan.shots.length; index++) {
     const from = plan.shots[index]!.id;
     const to = plan.shots[index + 1]!.id;
@@ -58,8 +59,16 @@ export function studioJoinsOf(plan: ProductionPlanV3, artifacts: ReadonlyMap<str
       const fallback = checked.valid && checked.value.method === "match" && shotId !== null && checked.value.audioOverlapFrames !== undefined
         && !plan.narration.some((cue) => cue.placement.shotId === shotId)
         ? { relation: relation as "j_cut" | "l_cut", shotId } : undefined;
-      // A match keeps its approved picture, even when its sound falls back to a plain cut: a stored same-pair intent never replaces it. An intent replaces only a held generated bridge.
-      if (checked.valid && intent.valid && intent.value.id === id && checked.value.method === "generated_bridge") {
+      let replacesMatch = false;
+      if (checked.valid && checked.value.method === "match" && intent.valid && intent.value.replacesContractDigest !== undefined) {
+        const source = artifacts.get(`transition/${id}`);
+        if (source?.digest === intent.value.replacesContractDigest) {
+          const sourceContract = validateStoredTransition(source.content);
+          replacesMatch = sourceContract.valid && studioDigest(planTransitionOf(sourceContract.value)) === studioDigest(checked.value);
+        }
+      }
+      if (checked.valid && intent.valid && intent.value.id === id && (checked.value.method === "generated_bridge" || replacesMatch)) {
+        if (replacesMatch) replaced.push(checked.value);
         joins.push({ kind: "intent", from, to, document: intent.value });
       } else {
         if (checked.valid) joins.push({ kind: "contract", from, to, document: checked.value, ...(fallback === undefined ? {} : { fallback }) });

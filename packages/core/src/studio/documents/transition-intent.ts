@@ -1,14 +1,15 @@
 import { z } from "zod";
-import { audioRelationSchema, editorialTransitionMethodSchema, localIdSchema, nonEmptyStringSchema, nonNegativeIntegerSchema, transitionIdSchema } from "../common.ts";
+import { audioRelationSchema, digestSchema, editorialTransitionMethodSchema, localIdSchema, nonEmptyStringSchema, nonNegativeIntegerSchema, transitionIdSchema } from "../common.ts";
 import { validateWithZod, type StudioValidationResult } from "../validation.ts";
 
-export const TRANSITION_INTENT_SCHEMA_SHA256 = "766e8a2fb7aedfbafb0ffe3dd639c669eefe2f1a58dd82bd3635383077a1ea9d";
+export const TRANSITION_INTENT_SCHEMA_SHA256 = "0530fbb66a56209486cb5aef70956209929406a066fccd5e3ebd80cc2a179fb2";
 /** The effects the renderer draws (L-IJ 3.6). */
 export const TRANSITION_EFFECT_KINDS = ["fade_black", "fade_white", "slide_left", "slide_right", "zoom_in"] as const;
 export const transitionIntentSchema = z.object({
   schemaVersion: z.literal(1), id: transitionIdSchema, from: localIdSchema, to: localIdSchema,
   intent: nonEmptyStringSchema, method: editorialTransitionMethodSchema, frames: nonNegativeIntegerSchema,
   audioRelation: audioRelationSchema, audioOverlapFrames: z.number().int().min(1).max(300).optional(),
+  replacesContractDigest: digestSchema.optional(),
   effect: z.object({ kind: z.enum(TRANSITION_EFFECT_KINDS), parameters: z.object({}).strict() }).strict().optional(),
 }).strict().superRefine((value, ctx) => {
   if (value.id !== `${value.from}~${value.to}`) ctx.addIssue({ code: z.ZodIssueCode.custom, path: ["id"], message: "must be from and to joined by ~" });
@@ -31,6 +32,7 @@ const storedTransitionIntentSchema = z.object({
   schemaVersion: z.literal(1), id: transitionIdSchema, from: localIdSchema, to: localIdSchema,
   intent: nonEmptyStringSchema, method: editorialTransitionMethodSchema, frames: nonNegativeIntegerSchema,
   audioRelation: audioRelationSchema, audioOverlapFrames: z.number().int().min(1).max(300).optional(),
+  replacesContractDigest: digestSchema.optional(),
   effect: z.object({ kind: nonEmptyStringSchema, parameters: z.record(z.unknown()) }).strict().optional(),
 }).strict().superRefine((value, ctx) => {
   if (value.id !== `${value.from}~${value.to}`) ctx.addIssue({ code: z.ZodIssueCode.custom, path: ["id"], message: "must be from and to joined by ~" });
