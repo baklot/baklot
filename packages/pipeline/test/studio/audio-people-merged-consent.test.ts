@@ -37,7 +37,7 @@ describe("an ordinary People acceptance on a merged stage", () => {
    await recordStageCall(w.rt, w.address, { person: w.person, call: "accept", clientViewDigest: view.viewDigest, view });
    expect((await readStageCalls(w.db, w.address, "people")).map((call) => call.call)).toEqual(["accept"]);
    const subject = await studioStageDecisionSubject(w.rt, w.address, view);
-   expect(subject.sources?.map((source) => source.layer.kind)).toEqual(["project"]);
+   expect(subject.sources?.map((source) => source.layer.kind)).toEqual(["project", "production"]);
   } finally { await w.close(); }
  });
 
@@ -110,14 +110,18 @@ describe("an ordinary People acceptance on a merged stage", () => {
   try {
    await w.db.transaction(async (tx) => tx.delete(studioHeadPath(w.address.accountId, w.address.productionId)));
    const original = await peopleView(w);
-   const primary = original.binding.artifacts.find((item) => item.artifactId === "cast");
-   if (!primary) throw new Error("People primary missing");
-   const binding = studioStageBindingOf(original.binding.artifacts.map((item) => item === primary ? { ...item, digest: studioDigest("wrong production digest") } : item), original.binding.evidence);
-   const [calls, notes] = await Promise.all([readStageCallsHead(w.db, w.address, "people"), readStageNotesHead(w.db, w.address, "people")]);
-   const view = { ...original, binding, viewDigest: studioDigest({ stageId: "people", binding }), fence: stageCallFence(binding, calls, notes, original.fence.source) };
+   const primary = { artifactId: "recording-set", revision: 1, digest: studioDigest("wrong production digest") };
+   const path = studioArtifactRevisionPath(w.address.accountId, w.address.productionId, primary.artifactId, primary.revision);
+   await w.db.transaction(async (tx) => tx.set(path, {
+    ...primary, digest: studioDigest("actual production digest"), type: "recording-set", parentRevision: null, baseDigest: null,
+    schemaVersion: null, createdAt: at, author: w.person, origin: "human_edit", summary: "Unindexed recording set", inputs: [],
+   }));
+   const binding = studioStageBindingOf([primary], []);
+   const [calls, notes] = await Promise.all([readStageCallsHead(w.db, w.address, "voice"), readStageNotesHead(w.db, w.address, "voice")]);
+   const view = { ...original, stageId: "voice" as const, binding, viewDigest: studioDigest({ stageId: "voice", binding }), fence: stageCallFence(binding, calls, notes, original.fence.source) };
    const subject = await studioStageDecisionSubject(w.rt, w.address, view);
-   expect(subject.refs).toContainEqual({ ...primary, digest: studioDigest("wrong production digest") });
-   expect(await w.db.get(studioArtifactRevisionPath(w.address.accountId, w.address.productionId, primary.artifactId, primary.revision))).not.toBeNull();
+   expect(subject.refs).toEqual([primary]);
+   expect(await w.db.get(path)).not.toBeNull();
    await expect(recordStageCall(w.rt, w.address, { person: w.person, call: "accept", clientViewDigest: view.viewDigest, view }))
     .rejects.toMatchObject({ code: "not_ready", line: STUDIO_RECORDING_HELD_LINE });
    expect(await readStageCalls(w.db, w.address, "people")).toEqual([]);
