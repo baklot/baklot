@@ -8,8 +8,9 @@ import type { StudioGateRelease } from "../../../core/src/studio/gate-release.ts
 import type { PreparedStudioDecision } from "../../src/hosted/studio/review.ts";
 import { advanceFinalLock } from "../../src/hosted/studio/editorial/finishing-advance.ts";
 import { advanceStudioDeliveryWork, readLatestStudioDeliveryWork } from "../../src/hosted/studio/delivery/work.ts";
-import { studioPrepareStageDecision, studioRecordStageDecision, studioStageView, studioPinStageNote } from "../../src/hosted/studio/front-door.ts";
-import { readStudioProductionFrame, readStudioStageView } from "../../src/hosted/studio/stage-view.ts";
+import { studioPrepareStageDecision, studioRecordStageDecision, studioStageCall, studioStageView, studioPinStageNote } from "../../src/hosted/studio/front-door.ts";
+import { pinStageNote } from "../../src/hosted/studio/stage-calls.ts";
+import { readStudioProductionFrame, readStudioStageCallView, readStudioStageView } from "../../src/hosted/studio/stage-view.ts";
 import { loadStudioLayers } from "../../src/hosted/studio/effective.ts";
 import { readStudioLayerArtifact, sharedLayerTypes, studioLayerArtifactIndexPath, writeStudioLayerArtifacts } from "../../src/hosted/studio/scope-store.ts";
 import { MemoryStateDatabase } from "../../src/hosted/memory-state.ts";
@@ -114,9 +115,9 @@ test("release waits for the unmet prerequisites", async () => {
 }, 120_000);
 
 test("release refuses a missing placement", async () => {
-  const base = new URL("../../src/hosted/studio/", import.meta.url).href;
-  // Isolate Bun's module mocks; release must load after its dependencies are replaced.
-  const script = `
+ const base = new URL("../../src/hosted/studio/", import.meta.url).href;
+ // Isolate Bun's module mocks; release must load after its dependencies are replaced.
+ const script = `
    import { mock } from "bun:test";
    const base = ${JSON.stringify(base)};
    const frame = await import(base + "stage-view.ts");
@@ -151,9 +152,9 @@ test("release refuses a missing placement", async () => {
     throw new Error("missing package check accepted: " + JSON.stringify(unchecked));
    }
   `;
-  const child = Bun.spawn([process.execPath, "-e", script], { stdout: "pipe", stderr: "pipe" });
-  const [exitCode, stderr] = await Promise.all([child.exited, new Response(child.stderr).text()]);
-  expect({ exitCode, stderr }).toEqual({ exitCode: 0, stderr: "" });
+ const child = Bun.spawn([process.execPath, "-e", script], { stdout: "pipe", stderr: "pipe" });
+ const [exitCode, stderr] = await Promise.all([child.exited, new Response(child.stderr).text()]);
+ expect({ exitCode, stderr }).toEqual({ exitCode: 0, stderr: "" });
 }, 120_000);
 
 describe("release authority against a ready production", () => {
@@ -164,9 +165,11 @@ describe("release authority against a ready production", () => {
  let world: Seeded;
  const owner = person(ACCOUNT);
  const layer = { kind: "production" as const, productionId: ADDRESS.productionId };
- const grant: RightsRecord = { schemaVersion: 1, useId: "delivery-voice-grant", kind: "voice", subject: "narrator", scope: "cue", scopeId: "l1",
+ const grant: RightsRecord = {
+  schemaVersion: 1, useId: "delivery-voice-grant", kind: "voice", subject: "narrator", scope: "cue", scopeId: "l1",
   evidenceDigest: `sha256:${"a".repeat(64)}`, terms: { commercialUse: "allowed" }, recordedBy: owner, recordedAt: "2026-11-16T00:00:00.000Z",
-  status: "active", withdrawnAt: null, withdrawnBy: null, cites: null };
+  status: "active", withdrawnAt: null, withdrawnBy: null, cites: null
+ };
  const options = () => ({ reads: { release, agentGrants: [] }, hasPasskey: true, timeZone: "UTC" });
  const documents = (db: MemoryStateDatabase) => (db as unknown as { documents: Map<string, unknown> }).documents;
  const fresh = () => {
@@ -300,10 +303,12 @@ describe("release authority against a ready production", () => {
       });
       moved = true;
      }
-     return db.transaction((tx) => body({ ...tx, async get<T>(path: string): Promise<T | null> {
-      if (openingVersion) reads.add(path);
-      return tx.get<T>(path);
-     } }));
+     return db.transaction((tx) => body({
+      ...tx, async get<T>(path: string): Promise<T | null> {
+       if (openingVersion) reads.add(path);
+       return tx.get<T>(path);
+      }
+     }));
     },
    };
    const opened = openStudioPackageReview(wrapped, ADDRESS, opening(release, owner));
@@ -439,6 +444,28 @@ describe("release authority against a ready production", () => {
   expect(destination.delivery?.release.line).toContain("Released by ");
  }, 240_000);
 
+ test("a released production keeps its existing Transitions: send back is refused", async () => {
+  const { db, rt } = fresh();
+  const shown = await view(rt);
+  const prepared = await studioPrepareStageDecision(rt, ADDRESS, { person: owner, stageId: "release", call: "accept", viewDigest: shown.viewDigest }, options());
+  await studioRecordStageDecision(rt, ADDRESS, { person: owner, stageId: "release", challengeId: prepared.challengeId, response: passkeyResponse(prepared) }, { verifier: testPasskeyVerifier });
+  // A real, current release as Delivery defines it: the shared freeze reads as current.
+  expect(await readStudioRelease(db, ADDRESS)).not.toBeNull();
+  expect(await readCurrentStudioSharedFreeze(db, ADDRESS)).not.toBeNull();
+  // The fixture's three shots join with plain cuts and no Transitions document, so there is nothing to call on yet. A join document and an accepted Transitions call
+  // are not inputs of the package binding, so they leave the release current; the assertion after them proves it.
+  await writeStudioArtifact(db, { ...ADDRESS, artifactId: "transition-intent/SH01~SH02", type: "transition-intent", baseRevision: null,
+   content: { schemaVersion: 1, id: "SH01~SH02", from: "SH01", to: "SH02", intent: "Cut between the shots.", method: "cut", frames: 0, audioRelation: "none" },
+   author: owner, origin: "human_edit", summary: "Join" });
+  await acceptDeliveryFixtureStage({ ...world, db }, "bridges");
+  expect(await readCurrentStudioSharedFreeze(db, ADDRESS)).not.toBeNull();
+  let call = await readStudioStageCallView(rt, ADDRESS, owner, "bridges", options());
+  await pinStageNote(rt, ADDRESS, { person: owner, clientViewDigest: call.viewDigest, view: call, body: "SH01~SH02: revise it", expectedEpoch: null });
+  call = await readStudioStageCallView(rt, ADDRESS, owner, "bridges", options());
+  await expect(studioStageCall(rt, ADDRESS, { person: owner, stageId: "bridges", call: "send_back", viewDigest: call.viewDigest, ...(call.startsDigest === undefined ? {} : { startsDigest: call.startsDigest }) }, options()))
+   .rejects.toMatchObject({ code: "not_eligible", message: "A released production keeps its existing Transitions." });
+ }, 240_000);
+
  test("master format change immediately voids release and shared freeze", async () => {
   const { db, rt } = fresh();
   await record(rt, await prepare(rt));
@@ -508,12 +535,16 @@ describe("release authority against a ready production", () => {
   const castContent = structuredClone(cast.content) as Record<string, Json>;
   const members = castContent.members as Record<string, Json>[];
   members[0]!.name = `${members[0]!.name} revised`;
-  await expect(writeStudioLayerArtifacts(db, ACCOUNT, [{ layer, artifactId: "cast", type: "cast", baseRevision: cast.pointer.revision,
-   content: castContent, author: owner, origin: "human_edit", summary: "Production cast" }])).rejects.toMatchObject({ failures: expect.arrayContaining([{ field: "artifact", reason: "A released production keeps its existing documents." }]) });
+  await expect(writeStudioLayerArtifacts(db, ACCOUNT, [{
+   layer, artifactId: "cast", type: "cast", baseRevision: cast.pointer.revision,
+   content: castContent, author: owner, origin: "human_edit", summary: "Production cast"
+  }])).rejects.toMatchObject({ failures: expect.arrayContaining([{ field: "artifact", reason: "A released production keeps its existing documents." }]) });
   // Nor is a corrupt release a reason to skip the production in peer validation: a project write that repeats a local cast member's id is refused, as for any unfrozen production.
   const local = structuredClone((cast.content as Record<string, Json>).members) as Record<string, Json>[];
-  await expect(writeStudioLayerArtifacts(db, ACCOUNT, [{ layer: { kind: "project", projectId: "own" }, artifactId: "cast", type: "cast", baseRevision: null,
-   content: { schemaVersion: 1, members: [local[0]!] }, author: owner, origin: "human_edit", summary: "Project cast" }])).rejects.toBeDefined();
+  await expect(writeStudioLayerArtifacts(db, ACCOUNT, [{
+   layer: { kind: "project", projectId: "own" }, artifactId: "cast", type: "cast", baseRevision: null,
+   content: { schemaVersion: 1, members: [local[0]!] }, author: owner, origin: "human_edit", summary: "Project cast"
+  }])).rejects.toBeDefined();
  }, 240_000);
 
  for (const missing of ["manifest index", "manifest index entry", "current review record"] as const) {
@@ -539,8 +570,10 @@ describe("release authority against a ready production", () => {
    const castContent = structuredClone(cast.content) as Record<string, Json>;
    const members = castContent.members as Record<string, Json>[];
    members[0]!.name = `${members[0]!.name} revised`;
-   await expect(writeStudioLayerArtifacts(db, ACCOUNT, [{ layer, artifactId: "cast", type: "cast", baseRevision: cast.pointer.revision,
-    content: castContent, author: owner, origin: "human_edit", summary: "Production cast" }])).rejects.toMatchObject({ failures: expect.arrayContaining([{ field: "artifact", reason: "A released production keeps its existing documents." }]) });
+   await expect(writeStudioLayerArtifacts(db, ACCOUNT, [{
+    layer, artifactId: "cast", type: "cast", baseRevision: cast.pointer.revision,
+    content: castContent, author: owner, origin: "human_edit", summary: "Production cast"
+   }])).rejects.toMatchObject({ failures: expect.arrayContaining([{ field: "artifact", reason: "A released production keeps its existing documents." }]) });
   }, 240_000);
  }
 
@@ -576,8 +609,10 @@ describe("release authority against a ready production", () => {
     }
     content = doc;
    }
-   await writeStudioArtifact(db, { ...ADDRESS, artifactId: input, type: input, baseRevision: current.revision.revision, content,
-    ...(digest === undefined ? {} : { digest }), author: owner, origin: "human_edit", summary: `Revise ${input}` });
+   await writeStudioArtifact(db, {
+    ...ADDRESS, artifactId: input, type: input, baseRevision: current.revision.revision, content,
+    ...(digest === undefined ? {} : { digest }), author: owner, origin: "human_edit", summary: `Revise ${input}`
+   });
    expect(await readStudioRelease(db, ADDRESS)).toBeNull();
    expect(await readCurrentStudioSharedFreeze(db, ADDRESS)).toBeNull();
   }, 240_000);
@@ -593,8 +628,10 @@ describe("release authority against a ready production", () => {
    const notePath = studioStageNotesHeadPath(ADDRESS, "master-spec");
    const head = await tx.get<{ callIds: readonly string[] }>(callPath);
    const notes = await tx.get<{ notes: readonly { id: string; answer: boolean; withdrawal: boolean }[] }>(notePath);
-   tx.set(studioStageNotePath(ADDRESS, "master-spec", noteId), { schemaVersion: 1, id: noteId, productionId: ADDRESS.productionId, stageId: "master-spec",
-    madeOn: { version: previous.version, bindingDigest: previous.binding.digest }, anchor: null, author: owner, body: "Change the format.", createdAt: new Date().toISOString() });
+   tx.set(studioStageNotePath(ADDRESS, "master-spec", noteId), {
+    schemaVersion: 1, id: noteId, productionId: ADDRESS.productionId, stageId: "master-spec",
+    madeOn: { version: previous.version, bindingDigest: previous.binding.digest }, anchor: null, author: owner, body: "Change the format.", createdAt: new Date().toISOString()
+   });
    tx.set(notePath, { format: STUDIO_STAGE_NOTE_HEAD_FORMAT, productionId: ADDRESS.productionId, stageId: "master-spec", notes: [...(notes?.notes ?? []), { id: noteId, answer: false, withdrawal: false }] });
    tx.set(studioStageCallPath(ADDRESS, "master-spec", callId), { ...previous, id: callId, call: "send_back", noteIds: [noteId] });
    tx.set(callPath, { format: STUDIO_STAGE_CALL_HEAD_FORMAT, productionId: ADDRESS.productionId, stageId: "master-spec", callIds: [...(head?.callIds ?? []), callId] });
@@ -660,8 +697,10 @@ describe("release authority against a ready production", () => {
    const castContent = structuredClone(cast.content) as Record<string, Json>;
    const members = castContent.members as Record<string, Json>[];
    members[0]!.name = `${members[0]!.name} revised`;
-   const write = () => writeStudioLayerArtifacts(db, ACCOUNT, [{ layer, artifactId: "cast", type: "cast", baseRevision: cast.pointer.revision,
-    content: castContent, author: owner, origin: "human_edit", summary: "Production cast" }]);
+   const write = () => writeStudioLayerArtifacts(db, ACCOUNT, [{
+    layer, artifactId: "cast", type: "cast", baseRevision: cast.pointer.revision,
+    content: castContent, author: owner, origin: "human_edit", summary: "Production cast"
+   }]);
    if (current) await expect(write()).rejects.toMatchObject({ failures: expect.arrayContaining([{ field: "artifact", reason: "A released production keeps its existing documents." }]) });
    else expect(await write()).toHaveLength(1);
   }
@@ -683,16 +722,18 @@ describe("release authority against a ready production", () => {
   if (!armed || !manifest) throw new Error("fixture has no armed package inspection");
   const path = studioCheckRunHeadPath("package-inspection", "document", manifest, armed.judge);
   let moved = false;
-  const verifier = { async verify(input: Parameters<typeof testPasskeyVerifier.verify>[0]) {
-   const verified = await testPasskeyVerifier.verify(input);
-   await db.transaction(async (tx) => {
-    const head = await tx.get<Record<string, unknown>>(path);
-    if (!head) throw new Error("missing inspection run head");
-    tx.set(path, { ...head, runId: "new-control-run" });
-   });
-   moved = true;
-   return verified;
-  } };
+  const verifier = {
+   async verify(input: Parameters<typeof testPasskeyVerifier.verify>[0]) {
+    const verified = await testPasskeyVerifier.verify(input);
+    await db.transaction(async (tx) => {
+     const head = await tx.get<Record<string, unknown>>(path);
+     if (!head) throw new Error("missing inspection run head");
+     tx.set(path, { ...head, runId: "new-control-run" });
+    });
+    moved = true;
+    return verified;
+   }
+  };
   await expect(studioRecordStageDecision(rt, ADDRESS, { person: owner, stageId: "release", challengeId: prepared.challengeId, response: passkeyResponse(prepared) }, { verifier })).rejects.toMatchObject({ code: "view_changed" });
   expect(moved).toBe(true);
   expect(await decisions(db)).toEqual([]);
@@ -708,18 +749,20 @@ describe("release authority against a ready production", () => {
    if (!existingDecision) throw new Error("fixture has no review decision");
    const path = target === "controller head" ? studioHeadPath(ACCOUNT, ADDRESS.productionId)
     : target === "delivery work head" ? `${hostedProductionPath(ACCOUNT, ADDRESS.productionId)}/deliveryWork/head`
-    : studioReviewDecisionPath(ACCOUNT, ADDRESS.productionId, existingDecision.id);
+     : studioReviewDecisionPath(ACCOUNT, ADDRESS.productionId, existingDecision.id);
    let moved = false;
-   const verifier = { async verify(input: Parameters<typeof testPasskeyVerifier.verify>[0]) {
-    const verified = await testPasskeyVerifier.verify(input);
-    await db.transaction(async (tx) => {
-     const value = await tx.get<Record<string, unknown>>(path);
-     if (!value) throw new Error(`missing ${target}`);
-     tx.set(path, target === "review decision" ? { ...value, createdAt: "2026-01-01T00:00:00.000Z" } : { ...value, testMove: true });
-    });
-    moved = true;
-    return verified;
-   } };
+   const verifier = {
+    async verify(input: Parameters<typeof testPasskeyVerifier.verify>[0]) {
+     const verified = await testPasskeyVerifier.verify(input);
+     await db.transaction(async (tx) => {
+      const value = await tx.get<Record<string, unknown>>(path);
+      if (!value) throw new Error(`missing ${target}`);
+      tx.set(path, target === "review decision" ? { ...value, createdAt: "2026-01-01T00:00:00.000Z" } : { ...value, testMove: true });
+     });
+     moved = true;
+     return verified;
+    }
+   };
    await expect(studioRecordStageDecision(rt, ADDRESS, { person: owner, stageId: "release", challengeId: prepared.challengeId, response: passkeyResponse(prepared) }, { verifier })).rejects.toMatchObject({ code: "view_changed" });
    expect(moved).toBe(true);
    expect(await decisions(db)).toEqual([]);
@@ -746,10 +789,14 @@ describe("release authority against a ready production", () => {
       const path = studioStageNotesHeadPath(ADDRESS, "qc");
       const head = await tx.get<{ notes: readonly { id: string; answer: boolean; withdrawal: boolean }[] }>(path);
       const id = "note_release_race";
-      tx.set(studioStageNotePath(ADDRESS, "qc", id), { schemaVersion: 1, id, productionId: ADDRESS.productionId, stageId: "qc",
-       madeOn: { version: null, bindingDigest: studioDigest("qc-race") }, anchor: null, author: owner, body: "Recheck the finish.", createdAt: new Date().toISOString() });
-      tx.set(path, { format: STUDIO_STAGE_NOTE_HEAD_FORMAT, productionId: ADDRESS.productionId, stageId: "qc",
-       notes: [...(head?.notes ?? []), { id, answer: false, withdrawal: false }] });
+      tx.set(studioStageNotePath(ADDRESS, "qc", id), {
+       schemaVersion: 1, id, productionId: ADDRESS.productionId, stageId: "qc",
+       madeOn: { version: null, bindingDigest: studioDigest("qc-race") }, anchor: null, author: owner, body: "Recheck the finish.", createdAt: new Date().toISOString()
+      });
+      tx.set(path, {
+       format: STUDIO_STAGE_NOTE_HEAD_FORMAT, productionId: ADDRESS.productionId, stageId: "qc",
+       notes: [...(head?.notes ?? []), { id, answer: false, withdrawal: false }]
+      });
      });
     }
     return db.get<T>(path);
@@ -795,9 +842,11 @@ describe("release authority against a ready production", () => {
   const { db, rt } = fresh();
   const prepared = await prepare(rt);
   let verified = false, injected = false;
-  const verifier = { async verify(input: Parameters<typeof testPasskeyVerifier.verify>[0]) {
-   const result = await testPasskeyVerifier.verify(input); verified = true; return result;
-  } };
+  const verifier = {
+   async verify(input: Parameters<typeof testPasskeyVerifier.verify>[0]) {
+    const result = await testPasskeyVerifier.verify(input); verified = true; return result;
+   }
+  };
   const wrapped: StateDatabase = {
    get: db.get.bind(db), listActions: db.listActions.bind(db),
    async transaction(body) {
@@ -844,18 +893,24 @@ describe("release authority against a ready production", () => {
   const layer = { kind: "project" as const, projectId: project.projectId };
   const prepared = await prepare(rt);
   let verified = false, injected = false;
-  const verifier = { async verify(input: Parameters<typeof testPasskeyVerifier.verify>[0]) {
-   const result = await testPasskeyVerifier.verify(input); verified = true; return result;
-  } };
+  const verifier = {
+   async verify(input: Parameters<typeof testPasskeyVerifier.verify>[0]) {
+    const result = await testPasskeyVerifier.verify(input); verified = true; return result;
+   }
+  };
   const wrapped: StateDatabase = {
    get: db.get.bind(db), listActions: db.listActions.bind(db),
    async transaction(body) {
     if (verified && !injected) {
      injected = true;
-     await writeStudioLayerArtifacts(db, ACCOUNT, [{ layer, artifactId: "cast", type: "cast", baseRevision: null,
-      content: { schemaVersion: 1, members: [{ role: "character", id: "fixture-shared", name: "Shared fixture", visualIdentity: "A person." }] }, author: owner, origin: "human_edit", summary: "Shared cast" }]);
-     await writeStudioLayerArtifacts(db, ACCOUNT, [{ layer, artifactId: "cast", type: "cast", baseRevision: 1,
-      content: { schemaVersion: 1, members: [{ role: "character", id: "fixture-shared", name: "Shared fixture revised", visualIdentity: "A person." }] }, author: owner, origin: "human_edit", summary: "Revise shared artifact" }]);
+     await writeStudioLayerArtifacts(db, ACCOUNT, [{
+      layer, artifactId: "cast", type: "cast", baseRevision: null,
+      content: { schemaVersion: 1, members: [{ role: "character", id: "fixture-shared", name: "Shared fixture", visualIdentity: "A person." }] }, author: owner, origin: "human_edit", summary: "Shared cast"
+     }]);
+     await writeStudioLayerArtifacts(db, ACCOUNT, [{
+      layer, artifactId: "cast", type: "cast", baseRevision: 1,
+      content: { schemaVersion: 1, members: [{ role: "character", id: "fixture-shared", name: "Shared fixture revised", visualIdentity: "A person." }] }, author: owner, origin: "human_edit", summary: "Revise shared artifact"
+     }]);
     }
     return db.transaction(body);
    },
@@ -881,10 +936,14 @@ describe("release authority against a ready production", () => {
     const caller = new Error().stack?.split("\n")[2] ?? "";
     if (path === studioLayerArtifactIndexPath(ACCOUNT, layer, "cast") && caller.includes("prepareStudioSharedFreeze") && !injected) {
      injected = true;
-     await writeStudioLayerArtifacts(db, ACCOUNT, [{ layer, artifactId: "cast", type: "cast", baseRevision: null,
-      content: { schemaVersion: 1, members: [{ role: "character", id: "freeze-race", name: "First", visualIdentity: "A person." }] }, author: owner, origin: "human_edit", summary: "Shared cast" }]);
-     await writeStudioLayerArtifacts(db, ACCOUNT, [{ layer, artifactId: "cast", type: "cast", baseRevision: 1,
-      content: { schemaVersion: 1, members: [{ role: "character", id: "freeze-race", name: "Second", visualIdentity: "A person." }] }, author: owner, origin: "human_edit", summary: "Revised shared cast" }]);
+     await writeStudioLayerArtifacts(db, ACCOUNT, [{
+      layer, artifactId: "cast", type: "cast", baseRevision: null,
+      content: { schemaVersion: 1, members: [{ role: "character", id: "freeze-race", name: "First", visualIdentity: "A person." }] }, author: owner, origin: "human_edit", summary: "Shared cast"
+     }]);
+     await writeStudioLayerArtifacts(db, ACCOUNT, [{
+      layer, artifactId: "cast", type: "cast", baseRevision: 1,
+      content: { schemaVersion: 1, members: [{ role: "character", id: "freeze-race", name: "Second", visualIdentity: "A person." }] }, author: owner, origin: "human_edit", summary: "Revised shared cast"
+     }]);
     }
     return db.get<T>(path);
    },
