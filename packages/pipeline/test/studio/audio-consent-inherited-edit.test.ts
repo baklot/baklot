@@ -128,6 +128,22 @@ describe("an inherited cast edit with no recording content", () => {
   } finally { await w.close(); }
  });
 
+ test("a project recording cannot disguise a non-recording copy as its source", async () => {
+  const w: AudioWorld = await audioRecordingFixture({ locked: false });
+  try {
+   await inheritedCastEdit(w);
+   const first = await projectRevision(w, 1);
+   if (!first.copiedFrom) throw new Error("copied cast source missing");
+   const copy = first.copiedFrom;
+   const path = studioLayerArtifactRevisionPath(w.address.accountId, projectLayer, "cast", 1);
+   await w.db.transaction(async (tx) => tx.set(path, { ...first, type: "recording" }));
+   const source = { layer: projectLayer, artifactId: "cast", revision: first.revision, digest: first.digest, copies: [copy], complete: true };
+   const scope = { refs: [], digests: [], sources: [source] };
+   expect(await consentOf(w, scope)).toEqual({ covered: false, reason: "rights_missing", withdrawnAt: null });
+   expect(await studioProviderInputHasRecording(w.db, w.address, scope)).toBe(true);
+  } finally { await w.close(); }
+ });
+
  test("a base whose declared digest differs from its actual predecessor is refused", async () => {
   const w: AudioWorld = await audioRecordingFixture({ locked: false });
   try {
