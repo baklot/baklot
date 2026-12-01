@@ -13,7 +13,7 @@ import { STUDIO_DEPENDENCY_GRAPH, type StudioEvidenceNode } from "../../src/host
 import type { Json } from "../../src/hosted/production-state.ts";
 import { STUDIO_GATE_ACTION_KIND } from "../../src/hosted/studio/kind.ts";
 import type { StudioMeasurePort, StudioMeasureRequest } from "../../src/hosted/studio/instruments/media/port.ts";
-import { owedStudioFreeChecks, refreshStudioChecks, STUDIO_REFRESH_MAX_PASSES, type StudioAdvanceRuntime } from "../../src/hosted/studio/loop.ts";
+import { advanceStudio, owedStudioFreeChecks, refreshStudioChecks, STUDIO_REFRESH_MAX_PASSES, type StudioAdvanceRuntime } from "../../src/hosted/studio/loop.ts";
 import { ADDRESS, claimAction, clock, FLOW_TAKE_FRAMES, generate, judgeStillGate, lockIntent, OPTIONS, OWNER, ownMedia, requireGenerated, reviewStills, runtimeOf, type Spend } from "./fixtures/produce-flow.ts";
 import { resumedHold } from "./fixtures/hold.ts";
 import { F3_SHOT_IDS, seedF3 } from "./fixtures/produce-production.ts";
@@ -21,7 +21,7 @@ import { grantTestSpend, withSpendGrant } from "../../../core/src/spend-authorit
 import { loadProviderCatalog } from "../../src/hosted/provider-catalog.ts";
 import { loadStudioBindingState } from "../../src/hosted/studio/controller.ts";
 import { studioArtifactInputDigest } from "../../src/hosted/studio/graph.ts";
-import { buildStudioDeployGeneration, STUDIO_DEPLOY_GENERATION_PATH, studioRolloutFenceOf } from "../../src/hosted/studio/hold-writer-cutover.ts";
+import { buildStudioDeployGeneration, buildStudioReleaseDrained, buildStudioReleaseIncarnation, STUDIO_DEPLOY_GENERATION_PATH, STUDIO_RELEASE_DRAINED_PATH, STUDIO_RELEASE_INCARNATION_PATH, studioRolloutFenceOf } from "../../src/hosted/studio/hold-writer-cutover.ts";
 import { readStudioLiveHead } from "../../src/hosted/studio/live-feed.ts";
 import { readStageSourceFence } from "../../src/hosted/studio/stage-calls.ts";
 import { studioRefreshFencedDatabase, StudioRefreshSuperseded } from "../../src/hosted/studio/work-index.ts";
@@ -695,4 +695,53 @@ test("[R4-58] a dependency chain longer than the pass limit is deferred, and the
  expect(second.deferred).toBeUndefined();
  expect(await owedStudioFreeChecks(db, ADDRESS, runtime)).toEqual([]);
  expect(spy.calls.filter((call) => call.includes("decodes"))).toHaveLength(1);
+}, 300_000);
+
+// ---- Final review finding 8: a stalled handler of the old release cannot poison the new release's check after the drain -----------------------------------------
+
+/** The store the deploy leaves: the incarnation of `key`, and with `drained` the drain record naming it. */
+async function deployed(db: StateDatabase, key: string, drained: boolean): Promise<void> {
+ const at = "2026-11-30T10:00:00.000Z";
+ await db.transaction(async (tx) => {
+  tx.set(STUDIO_RELEASE_INCARNATION_PATH, buildStudioReleaseIncarnation({ releaseKey: key, deployRunId: "900", attempt: "1", at }));
+  if (drained) tx.set(STUDIO_RELEASE_DRAINED_PATH, buildStudioReleaseDrained({ incarnation: "900-1", deployRunId: "900", attempt: "1", at }));
+ });
+}
+const stillCheck = { unit: shotUnit("SH02"), gate: "still", authority: "instrument", cost: "free" } as const;
+
+test("[R4-65] a handler of the old release that wakes after the drain and claims the check the new release enqueued is refused: its claim is released, and the new release measures and settles", async () => {
+ const spy = recordingMeasure();
+ const { db, runtime, release: releaseA } = await stale(spy.port);
+ const releaseB = movedPins(releaseA, "shot", ["still"], "release-b");
+ await deployed(db, studioDigest(releaseB), true);
+ // The new release's refresh has enqueued SH02's still check under its pin. The old release's handler reads its own view of the binding, which is the old one.
+ const enqueued = await enqueueStudioGateAction(db, ADDRESS, stillCheck, { ...OPTIONS, release: releaseB });
+ await advanceStudio(db, ADDRESS, { ...runtime, release: releaseA }).catch(() => undefined);
+ // Nothing settled it: no verdict on the new binding, no measurement, and the claim it took is released.
+ expect(await actionOf(db, enqueued.action.id)).toMatchObject({ status: "pending", owner: null, claimId: null });
+ expect(await stillEvidenceOf(db, releaseB)).toEqual([]);
+ expect(spy.calls).toEqual([]);
+ // The new release measures it and settles it on its own binding.
+ const runtimeB: StudioAdvanceRuntime = { ...runtime, release: releaseB };
+ await refreshStudioChecks(db, ADDRESS, runtimeB);
+ expect(await owedStudioFreeChecks(db, ADDRESS, runtimeB)).toEqual([]);
+ expect(spy.calls.filter((call) => call.includes("decodes"))).toHaveLength(1);
+ const evidence = await stillEvidenceOf(db, releaseB);
+ expect(evidence).toHaveLength(1);
+ expect(evidence[0]).toMatchObject({ result: "pass", instrumentAvailable: true, binding: await liveStillBinding(db, releaseB) });
+}, 300_000);
+
+test("[R4-65] a process the drain record names is not refused, and with no drain record nothing is refused: the moved binding finishes as before", async () => {
+ for (const record of ["names this process", "none"] as const) {
+  const spy = recordingMeasure();
+  const { db, runtime, release: releaseA } = await stale(spy.port);
+  const releaseB = movedPins(releaseA, "shot", ["still"], "release-b");
+  // The drain record names release B's incarnation (or there is none). The action sits on the binding of the release the process is not.
+  if (record === "names this process") await deployed(db, studioDigest(releaseB), true);
+  const enqueued = await enqueueStudioGateAction(db, ADDRESS, stillCheck, { ...OPTIONS, release: record === "none" ? releaseB : releaseA });
+  await advanceStudio(db, ADDRESS, { ...runtime, release: record === "none" ? releaseA : releaseB }).catch(() => undefined);
+  const settled = await actionOf(db, enqueued.action.id);
+  expect(settled?.status).not.toBe("pending");
+  expect(JSON.stringify(settled?.result)).toContain("binding_moved");
+ }
 }, 300_000);

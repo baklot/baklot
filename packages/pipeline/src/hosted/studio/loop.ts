@@ -67,6 +67,7 @@ import type { StudioGenerationClaim } from "./generation-claim.ts";
 import { loadStudioCheckCalls, studioAuthorityUnarmed, studioCheckArming, studioCheckStanding, studioEmptyMeansNotApplicable, studioInstrumentCost, type StudioConfirmedChecks } from "./control-standing.ts";
 import { readStudioProduction } from "./production.ts";
 import { STUDIO_GATE_RELEASE } from "./release-data.ts";
+import { studioDrainAllowsFinish } from "./hold-writer-cutover.ts";
 import { assertStudioWorkActive, readStudioReviewedRelease, studioReleaseScope, StudioWorkStopped, type StudioResumeGate } from "./resume-hold.ts";
 import type { StudioReplayScope } from "./after-act.ts";
 import { StudioSendCutoff, withStudioSendCutoff } from "./send-cutoff.ts";
@@ -1437,3 +1438,5 @@ async function runGate(db: StateDatabase, address: StudioAddress, lease: Lease, 
   },
  });
 }
+   // An ordinary moved-binding result is refused, and the claim released, when the drain record names another release's incarnation than this process's: it is a stalled handler of an earlier release, and the new release measures that check itself.
+   if (moved && refresh === undefined && !await studioDrainAllowsFinish(tx, studioDigest(rt.release))) throw new StudioWakeDeferred();
