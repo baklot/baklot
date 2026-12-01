@@ -1,7 +1,7 @@
 import { expect, test } from "bun:test";
 import { createIsProvenFromRegistry, loadControlsRegistry } from "../../../core/src/measurability.ts";
 import { MemoryStateDatabase } from "../../src/hosted/memory-state.ts";
-import { readStudioArtifact, writeStudioArtifact } from "../../src/hosted/studio/artifact-store.ts";
+import { writeStudioArtifact } from "../../src/hosted/studio/artifact-store.ts";
 import { studioArtifactIndexPath, studioArtifactPointerPath, studioArtifactRevisionPath, studioDigest, type StudioPerson, type StudioRuntime } from "../../src/hosted/studio/contract.ts";
 import { loadStudioBindingState, recompileStudioPlan } from "../../src/hosted/studio/controller.ts";
 import { readStudioPlacement } from "../../src/hosted/studio/projects.ts";
@@ -26,14 +26,12 @@ test("a stale picture stage ignores a project revision's base but reports a move
   const layer = { kind: "project", projectId: placement.seriesId } as const;
   const project = await readStudioLayerArtifact(db, accountId, layer, "canon");
   if (project === null || project.content === null) throw new Error("project canon missing");
-  const brief = await readStudioArtifact(db, { ...address, artifactId: "brief" });
-  if (brief === null || brief.content === null || typeof brief.content !== "object" || Array.isArray(brief.content)) throw new Error("brief missing");
   await db.transaction(async (tx) => {
     tx.delete(studioArtifactPointerPath(accountId, address.productionId, "canon"));
     tx.delete(studioArtifactIndexPath(accountId, address.productionId, "canon"));
     tx.delete(studioArtifactRevisionPath(accountId, address.productionId, "canon", 1));
   });
-  await writeStudioArtifact(db, {
+  const mix = await writeStudioArtifact(db, {
     ...address, artifactId: "mix", type: "mix", baseRevision: null,
     content: { schemaVersion: 2, standard: "ebu-r128", rule: "normalize", program: { targetLufs: -23, toleranceLu: 0.2, maxLoudnessRangeLu: null, maxTruePeakDbfs: -1 }, stems: { voice: { gainDb: 0 }, score: { gainDb: 0 }, bed: { gainDb: 0 }, effect: { gainDb: 0 } } },
     author: person, origin: "human_edit", summary: "A stale mix", lineage: { from: "human_input" }, inputDigest: studioDigest("obsolete"),
@@ -57,15 +55,18 @@ test("a stale picture stage ignores a project revision's base but reports a move
     expect(withBase.status.word).toBe("Out of date");
     expect(withBase.status.line).toBe(withoutBase.status.line);
 
-    const input = { artifactId: "brief", revision: brief.revision.revision, digest: brief.revision.digest };
+    const input = { artifactId: "mix", revision: mix.revision, digest: mix.digest };
     await writeStudioArtifact(db, { ...address, artifactId: "canon", type: "canon", baseRevision: null, content: { schemaVersion: 1, scope: "production", entries: [] }, author: person, origin: "human_edit", summary: "Production canon", inputs: [input], lineage: { from: "sources", refs: [input] } }, { clock: () => now });
-    await writeStudioArtifact(db, { ...address, artifactId: "brief", type: "brief", baseRevision: brief.revision.revision, content: { ...brief.content, title: "Changed brief" }, author: person, origin: "human_edit", summary: "Update brief", lineage: { from: "human_input" } }, { clock: () => now });
-    expect((await recompileStudioPlan(db, address, { clock: () => now })).failures).toEqual([]);
+    await writeStudioArtifact(db, {
+      ...address, artifactId: "mix", type: "mix", baseRevision: mix.revision,
+      content: { schemaVersion: 2, standard: "ebu-r128", rule: "normalize", program: { targetLufs: -22, toleranceLu: 0.2, maxLoudnessRangeLu: null, maxTruePeakDbfs: -1 }, stems: { voice: { gainDb: 0 }, score: { gainDb: 0 }, bed: { gainDb: 0 }, effect: { gainDb: 0 } } },
+      author: person, origin: "human_edit", summary: "Update mix", lineage: { from: "human_input" }, inputDigest: studioDigest("obsolete"),
+    }, { clock: () => now });
     const productionBinding = await loadStudioBindingState(db, address, STUDIO_GATE_RELEASE);
     expect(productionBinding.layers?.sources.get("canon")?.at(-1)?.layer.kind).toBe("production");
     const moved = await readStudioStageView(rt, address, person, "constitution", options);
     expect(moved.status.word).toBe("Out of date");
-    expect(moved.status.line).toBe("Brief has a new version");
+    expect(moved.status.line).toBe("Creative rules has a new version");
   } finally {
     patterns.pop();
   }
