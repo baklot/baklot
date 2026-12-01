@@ -1,10 +1,10 @@
 import { createHash } from "node:crypto";
-import { createReadStream } from "node:fs";
-import { mkdir, open, stat } from "node:fs/promises";
+import { constants, createReadStream } from "node:fs";
+import { copyFile, mkdir, open, stat } from "node:fs/promises";
 import { basename, dirname, join } from "node:path";
 import type { ConstituentFile } from "../media-framing.ts";
 import { loadStudioToolRegistry } from "../../../pipeline/src/hosted/studio/tools.ts";
-import { runToolCommand, stageOwnFile, type StudioCommandInput } from "../tool-command.ts";
+import { runToolCommand, type StudioCommandInput } from "../tool-command.ts";
 import { studioReviewPartsDigest } from "../../../core/src/studio/review-media.ts";
 import {
  REVIEW_AUDIO_RATE, REVIEW_MAX_FRAMES, REVIEW_MAX_WINDOWS, REVIEW_MAX_WINDOW_FRAMES, MEDIA_PROBE_TIMEOUT_MS,
@@ -419,7 +419,8 @@ export async function runReviewMediaParts(
     const inputs: typeof sequence = [];
     for (const [index, part] of group.entries()) {
      const path = join(work, `part-${index}.audio`);
-     await stageOwnFile(part.path, path);
+     // Hard links can resolve to another link's path on macOS, outside this command's private workspace.
+     await copyFile(part.path, path, constants.COPYFILE_FICLONE);
      inputs.push({ ...part, path });
     }
     const workspace = { directory: work, resolveInput: async (name: string): Promise<StudioCommandInput | null> => name === "part-%d.audio" ? { sequence: inputs } : null, deadlineMs: TOOL_TIMEOUT_MS };

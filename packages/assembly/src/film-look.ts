@@ -19,7 +19,7 @@ import { createReadStream } from "node:fs";
 import { copyFile, mkdtemp, realpath, rename, rm, stat } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { extname, join } from "node:path";
-import { runToolCommand, stageOwnFile } from "../../bridge/src/tool-command.ts";
+import { runToolCommand, stageJobInput } from "../../bridge/src/tool-command.ts";
 import { loadStudioToolRegistry } from "../../pipeline/src/hosted/studio/tools.ts";
 
 /** What a declared command reported: its exit code and its output as text. */
@@ -61,8 +61,8 @@ export class AssemblyJob {
     try {
       const path = join(this.directory, name);
       const real = await realpath(source);
-      // A hard link here can resolve to the source's path on macOS, which the runner refuses as outside the job directory.
-      await stageOwnFile(real, path);
+      // On macOS a hard link here can resolve to the source's path, which the runner refuses as outside the job directory.
+      await stageJobInput(real, path);
       this.bound.set(name, { path, digest: await sha256(path) });
     } catch (error) {
       // A missing source fails the way ffprobe and ffmpeg report it, so the text is the same whichever tool would read it.
