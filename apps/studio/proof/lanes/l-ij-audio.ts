@@ -82,7 +82,7 @@ async function tool(client: Client, name: string, args: Record<string, unknown>)
 }
 
 async function readWork(client: Client, productionId: string, stageId: string, kind: string): Promise<Bound> {
-  const started = Date.now(), end = started + 300_000;
+  const started = Date.now(), end = started + 120_000;
   let seen: unknown;
   try {
     while (Date.now() < end) {
@@ -118,7 +118,7 @@ async function submitDocuments(client: Client, bound: Bound, docs: readonly { ar
 let diagnoseStore: (() => Promise<string>) | null = null;
 
 async function waitStage(page: Page, root: string, stageId: string, condition: (view: StudioStageView) => boolean): Promise<StudioStageView> {
-  const started = Date.now(), end = started + 300_000;
+  const started = Date.now(), end = started + 120_000;
   let view: StudioStageView | undefined;
   try {
     while (Date.now() < end) {
