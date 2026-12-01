@@ -14,6 +14,7 @@ import { canonicalStateJson, loadJsonValue } from "../../state-values.ts";
 import { studioProductionScope, type StudioPerson } from "../contract.ts";
 import { fenceStudioWorkDatabase } from "../controller-core.ts";
 import type { StudioAddress } from "../controller-core.ts";
+import { studioLiveInner } from "../live-feed.ts";
 import {
   importedIndexPath, importedProductionIdOf, importedRecordIdOf, importedRecordPath, importedSourceKeyOf, importedStageHeadPath, ImportedPublishFailed, isPublished, prepareImportedProduction, publishPreparedImport, stagedSentence,
   type ImportedIntent, type ImportedProductionInput, type ImportedRecordInput, type ImportedWriteOutcome, type PreparedImport,
@@ -160,6 +161,8 @@ interface PlannedProduction {
   readonly production: ImportSourceProduction;
   readonly prepared: PreparedImport;
   readonly fenced: StateDatabase;
+  /** The same fence over the database under the live feed: unpublished material is staged through it, so staging writes no `live/head`. */
+  readonly staging: StateDatabase;
 }
 
 interface ResultOfProduction {
@@ -210,6 +213,22 @@ function importIdOf(production: Production): string {
   return state.valid ? state.value.import.importId : "not an import";
 }
 
+function isPendingVerification(value: unknown): boolean {
+  return typeof value === "object" && value !== null && "state" in value && value.state === "pending";
+}
+
+/** Marks the verification of the import a published production names as verified, when it is still pending, and writes nothing otherwise. */
+async function finishStoredVerification(db: StateDatabase, accountId: string, productionId: string, records: number): Promise<void> {
+  const stored = await db.get<Production>(hostedProductionPath(accountId, productionId));
+  const state = stored === null ? null : validateImportedProductionState(stored.state);
+  if (state === null || !state.valid || !/^imp_[a-z2-7]{26}$/.test(state.value.import.importId)) return;
+  const path = importVerificationPath(state.value.import.importId);
+  if (!isPendingVerification(await db.get<unknown>(path))) return;
+  await db.transaction(async (tx) => {
+    if (isPendingVerification(await tx.get<unknown>(path))) tx.set(path, { format: IMPORT_VERIFICATION_FORMAT, importId: state.value.import.importId, state: "verified", records });
+  });
+}
+
 /**
  * Plans every production a reader made and, unless it is a dry run, carries the plan out. A dry run and a write plan the same way: the records,
  * the held media against the bucket, the placement and the size of every commit are checked before the first write, so a dry run that says
@@ -234,7 +253,8 @@ export async function runImport(input: ImportRunInput): Promise<ImportRunResult>
           ? `${production.title.trim()} is already published as import ${prepared.existing === null ? "?" : importIdOf(prepared.existing)}, and a published import is not replaced by this rail`
           : `this rail does not ${prepared.plan.intent} an import`);
       }
-      planned.push({ production, prepared, fenced: fence.db });
+      const staging = (await fenceStudioWorkDatabase(studioLiveInner(input.db), address, fence.epoch)).db;
+      planned.push({ production, prepared, fenced: fence.db, staging });
     } catch (error) {
       refused.push(refusalOf(production, error));
     }
@@ -262,7 +282,7 @@ export async function runImport(input: ImportRunInput): Promise<ImportRunResult>
     ];
     for (const entry of planned) {
       try {
-        const written = await publishPreparedImport(entry.fenced, entry.prepared, { clock: input.clock, receipt });
+        const written = await publishPreparedImport(entry.fenced, entry.prepared, { clock: input.clock, receipt, staging: entry.staging });
         results.push(resultOf(entry, written.outcome));
       } catch (error) {
         if (error instanceof ImportedPublishFailed) stagedNotes.push(stagedSentence(error.staged));
@@ -271,24 +291,33 @@ export async function runImport(input: ImportRunInput): Promise<ImportRunResult>
     }
   }
   let verified = 0;
+  const verifiedOf = new Map<string, number>();
   if (!input.dryRun) {
     for (const result of results) {
       const checked = await verifyImportedProduction(input.db, input.media, result.production, result.productionId);
       verified += checked.records;
+      verifiedOf.set(result.productionId, checked.records);
     }
   }
   const valid = validateImportReport(reportOf(input, results, refused, startedAt));
   if (!valid.valid) throw new ImportRunRefused(`the import report is not valid: ${JSON.stringify(valid.failures)}`);
   if (!input.dryRun) {
-    // Only here, after every record and bucket object was read back, is the run's verification state finished.
-    await input.db.transaction(async (tx) => {
-      tx.set(importReportPath(input.importId), valid.value as unknown as Json);
-      if (results.length > 0) tx.set(importVerificationPath(input.importId), { format: IMPORT_VERIFICATION_FORMAT, importId: input.importId, state: "verified", records: verified });
-    });
+    if (results.length > 0 && refused.length === 0 && results.every((result) => result.outcome === "unchanged")) {
+      // A replay that only read a published import back writes no report and no verification of its own: it finishes the verification of the import the
+      // production names, when that one is still pending, and writes nothing else.
+      for (const result of results) await finishStoredVerification(input.db, result.production.owner.accountId, result.productionId, verifiedOf.get(result.productionId)!);
+    } else {
+      // Only here, after every record and bucket object was read back, is the run's verification state finished.
+      await input.db.transaction(async (tx) => {
+        tx.set(importReportPath(input.importId), valid.value as unknown as Json);
+        if (results.length > 0) tx.set(importVerificationPath(input.importId), { format: IMPORT_VERIFICATION_FORMAT, importId: input.importId, state: "verified", records: verified });
+      });
+    }
   }
   const lines = [
     ...results.map((result) => `STUDIO IMPORT ${result.production.title.trim()}: ${result.outcome}, ${result.records} records, ${result.held} held, ${result.records - result.held} named only`),
     ...planned.map(({ production, prepared }) => `STUDIO IMPORT plan ${production.title.trim()}: ${prepared.plan.intent}, account ${prepared.plan.accountId}, production ${prepared.plan.productionId}`),
+    ...planned.map(({ production, prepared }) => `STUDIO IMPORT probe ${production.title.trim()}: ${prepared.plan.probed} media objects read from the bucket for a conflicting body or marker`),
     ...(planDigest === null ? [] : [`STUDIO IMPORT plan digest ${planDigest}`]),
     ...refused.map((entry) => `STUDIO IMPORT refused ${entry.source}: ${entry.reason}`),
     ...stagedNotes.map((note) => `STUDIO IMPORT staged: ${note}`),
