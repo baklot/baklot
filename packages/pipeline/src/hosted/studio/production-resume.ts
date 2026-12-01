@@ -199,7 +199,7 @@ async function prepareSnapshot(rt: StudioRuntime, address: StudioAddress): Promi
       if (request.state === "complete") continue;
       const projection = await prepareStudioStudyContinuation(rt, address, request);
       const plan = projection?.availability === "ready" ? await planStudioStudies(rt, address, request.stageId, { preview: true }) : null;
-      const order = plan?.kind === "jobs" ? plan.jobs.map(({ logicalStepId, inputDigest }) => ({ logicalStepId, inputDigest })) : null;
+      const order = plan?.kind === "jobs" ? plan.jobs.slice(0, projection?.jobs.length).map(({ logicalStepId, inputDigest }) => ({ logicalStepId, inputDigest })) : null;
       studyEffects.push({ request, projection, order });
     }
   }
@@ -367,7 +367,10 @@ async function snapshotInTransaction(tx: StateTransaction, rt: StudioRuntime, ad
     let availability: "ready" | "waiting" | "blocked" = projection.availability;
     let cost: "priced_at_start" | "no_studio_charge" = "priced_at_start";
     let label: string;
-    if (projection.availability !== "ready") label = `${noun}: ${projection.availability === "waiting" ? "study waiting for the current action" : "study blocked"}`;
+    if (projection.reason === "price") {
+      cost = "no_studio_charge";
+      label = `${noun}: study waiting for a confirmed price`;
+    } else if (projection.availability !== "ready") label = `${noun}: ${projection.availability === "waiting" ? "study waiting for the current action" : "study blocked"}`;
     else if (named.length === 0) {
       availability = "waiting";
       cost = "no_studio_charge";
@@ -668,7 +671,14 @@ async function stampNamedStudyRequests(tx: StateTransaction, address: StudioAddr
   for (const study of studies) {
     const request = await readStudioStudyRequest(tx, address, study.stageId);
     if (request === null || request.trigger !== study.trigger) throw new StateConflict("resume snapshot moved");
-    writes.push({ path: studioStudyRequestPath(address, study.stageId), value: { ...request, authorizedEpoch: holdId, releaseHoldId: holdId } });
+    const priceWake = request.priceWake;
+    if (priceWake !== undefined && !study.jobs.every((job) => priceWake.jobs.some((item) => item.logicalStepId === job.logicalStepId && item.inputDigest === job.inputDigest))) {
+      throw new StateConflict("resume snapshot moved");
+    }
+    writes.push({
+      path: studioStudyRequestPath(address, study.stageId),
+      value: { ...request, authorizedEpoch: holdId, releaseHoldId: holdId, ...(priceWake === undefined ? {} : { priceWake: { ...priceWake, epoch: holdId } }) },
+    });
   }
   return writes;
 }

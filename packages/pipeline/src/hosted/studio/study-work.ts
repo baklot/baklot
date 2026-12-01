@@ -210,19 +210,25 @@ export async function resumeStudioStudyRequest(rt: StudioRuntime, address: Studi
 /** What a Resume may name for one request. Read-only: it enqueues nothing and writes nothing. */
 export interface StudioStudyContinuation {
   readonly availability: "ready" | "waiting" | "blocked";
+  readonly reason?: "price";
   /** Every job the request would run, sorted by identity for the release manifest. Empty unless ready. */
   readonly jobs: readonly { readonly logicalStepId: string; readonly inputDigest: string }[];
-  /** Fails with the resume snapshot moved if the request changed after the preview read it. */
+  /** Fails with the resume snapshot moved if the request or its price changed after the preview read it. */
   revalidate(tx: StateTransaction): Promise<void>;
 }
 
 /** Null when nothing is left to start; the request completes on its next pass. */
 export async function prepareStudioStudyContinuation(rt: StudioRuntime, address: StudioAddress, request: StudioStudyRequest): Promise<StudioStudyContinuation | null> {
+  let checkedBudget: string | undefined;
+  let priceChecked = false;
   const revalidate = async (tx: StateTransaction): Promise<void> => {
-    try { await assertStudioStudyRequestCurrent(tx, address, request); }
-    catch { throw new StateConflict("resume snapshot moved"); }
+    try {
+      await assertStudioStudyRequestCurrent(tx, address, request);
+      if (priceChecked && (await studyBudgetOption(tx, address, request.stageId, request.trigger)).spendBudgetId !== checkedBudget) throw new StateConflict("study price changed");
+    } catch { throw new StateConflict("resume snapshot moved"); }
   };
   if (request.state === "held") return { availability: "blocked", jobs: [], revalidate };
+  if (request.priceNeeded === true) return { availability: "waiting", reason: "price", jobs: [], revalidate };
   if (request.lastActionId !== undefined) {
     const last = await rt.db.get<Action>(hostedActionPath(address.accountId, request.lastActionId));
     if (last !== null && (last.status === "pending" || last.status === "running")) return { availability: "waiting", jobs: [], revalidate };
@@ -234,7 +240,18 @@ export async function prepareStudioStudyContinuation(rt: StudioRuntime, address:
   const plan = await planStudioStudies(rt, address, request.stageId, { preview: true });
   if (plan.kind === "complete") return null;
   if (plan.kind === "waiting") return { availability: plan.reason === "Another action is running." ? "waiting" : "blocked", jobs: [], revalidate };
-  const jobs = plan.jobs.map(({ logicalStepId, inputDigest }) => ({ logicalStepId, inputDigest }))
+  checkedBudget = (await studyBudgetOption(rt.db, address, request.stageId, request.trigger)).spendBudgetId;
+  priceChecked = true;
+  if (checkedBudget === undefined || (request.priceWake !== undefined && checkedBudget !== request.priceWake.budgetId)) {
+    return { availability: "waiting", reason: "price", jobs: [], revalidate };
+  }
+  const priced = request.priceWake;
+  const eligible = priced === undefined ? plan.jobs : plan.jobs.slice(0, (() => {
+    const firstUnpriced = plan.jobs.findIndex((job) => !priced.jobs.some((item) => item.logicalStepId === job.logicalStepId && item.inputDigest === job.inputDigest));
+    return firstUnpriced === -1 ? plan.jobs.length : firstUnpriced;
+  })());
+  if (eligible.length === 0) return { availability: "waiting", reason: "price", jobs: [], revalidate };
+  const jobs = eligible.map(({ logicalStepId, inputDigest }) => ({ logicalStepId, inputDigest }))
     .sort((a, b) => (a.logicalStepId < b.logicalStepId ? -1 : a.logicalStepId > b.logicalStepId ? 1 : 0));
   return { availability: "ready", jobs, revalidate };
 }
