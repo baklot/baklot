@@ -71,6 +71,11 @@ export async function executeStudioMediaJob(rt: StudioReviewJobRuntime, address:
   return (claim.disposition === "claimed" || claim.disposition === "committed") && state.state === "finished" && state.outputs !== null ? 0 : 1;
 }
 
+/** The runtime the deployed media job runs one review under: the store, the tool and the skew bound, and no clock, so the job reads the wall clock. The composition test compares the local launcher's runtime with it. */
+export function studioMediaJobRuntimeOf(db: StudioReviewJobRuntime["db"], media: StudioReviewJobRuntime["media"]): StudioReviewJobRuntime {
+  return { db, maxClockSkewMs: STUDIO_MAX_CLOCK_SKEW_MS, media };
+}
+
 export async function main(env: Readonly<Record<string, string | undefined>> = process.env, args: readonly string[] = process.argv.slice(2)): Promise<0 | 1> {
   const settings = readStudioMediaJobEnvironment(env);
   const { address, id, launch } = readStudioMediaJobArguments(args);
@@ -84,9 +89,7 @@ export async function main(env: Readonly<Record<string, string | undefined>> = p
     const source = new GcsArtifactStore({ bucket: settings.bucket, storageDriver: driver, localCacheDir: cacheDir, prefix: STUDIO_MEDIA_PREFIX, immutableWrites: true });
     const client = new IsolatedMediaClient(source, { decoderServiceUrl: settings.inspectionUrl });
     const store = createStudioMediaStore({ db, bucket: settings.bucket, driver, cacheDir, probe: isolatedStudioMediaProbe(client), maxClockSkewMs: STUDIO_MAX_CLOCK_SKEW_MS });
-    return await executeStudioMediaJob({
-      db, maxClockSkewMs: STUDIO_MAX_CLOCK_SKEW_MS, media: { store, tool: isolatedReviewMediaTool(client, store) },
-    }, address, id, settings.runner, launch);
+    return await executeStudioMediaJob(studioMediaJobRuntimeOf(db, { store, tool: isolatedReviewMediaTool(client, store) }), address, id, settings.runner, launch);
   } finally {
     // The feed's entries are written after the job's transactions commit: they land before the connection goes.
     await db.flushLive();

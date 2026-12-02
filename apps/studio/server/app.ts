@@ -13,6 +13,7 @@ import { studioLiveInner, withStudioLiveFeed } from "../../../packages/pipeline/
 import type { StudioServerDeps } from "./deps.ts";
 import { STUDIO_MAX_CLOCK_SKEW_MS } from "./clock.ts";
 import { attachLocalReleaseScope, localReleaseScopeOf } from "./local-release.ts";
+import type { StudioAppComposition } from "./composition.ts";
 import { CONTENT_SECURITY_POLICY, compileRoutes, createContext, dispatchRequest, logRequestFailure, matchRoute, sendJson, type CompiledRoute, type StudioRouteModule } from "./http.ts";
 import { authRoutes } from "./routes/auth.ts";
 import { passkeyRoutes } from "./routes/passkeys.ts";
@@ -38,7 +39,7 @@ import { oauthRoutes } from "./routes/oauth.ts";
 import { mcpRoutes } from "./mcp.ts";
 import { operatorProofRoutes } from "./operator-proof.ts";
 import { studioWorkRoutes } from "./routes/work.ts";
-import { studioDeployedWorkOptions, studioWorkMountOf } from "./runtime.ts";
+import { studioDeployedWorkOptions, studioWorkMountOver, studioWorkRuntimeOrNull } from "./runtime.ts";
 import { browserSessionOf } from "./session.ts";
 import { studioChangeInterpreterOf } from "./interpreter.ts";
 import { createStudioAgentWorkAdapter } from "./agent-work-adapter.ts";
@@ -145,6 +146,8 @@ function withoutReplaced(modules: readonly StudioRouteModule[], replacements: re
 export type StudioRequestListener = ((req: IncomingMessage, res: ServerResponse) => void) & {
   /** Resolves when every change the live feed scheduled has been written. A test reads the feed after this. */
   flushLive(): Promise<void>;
+  /** What this listener was built over: its dependencies, its studio runtime and the sweep runtime it mounts. */
+  composition(): StudioAppComposition;
 };
 
 /**
@@ -158,6 +161,8 @@ export function createStudioRequestListener(deps: StudioServerDeps, extraModules
   const releaseScope = localReleaseScopeOf(deps);
   if (releaseScope !== undefined) attachLocalReleaseScope(served, releaseScope);
   const runtime = studioRuntimeOf(served);
+  // The sweep runtime is built once here, mounted below and exposed by composition(); an unconfigured scheduler identity has none.
+  const work = studioWorkRuntimeOrNull(served, runtime, studioDeployedWorkOptions(served, runtime));
   const agentWork = createStudioAgentWorkAdapter({
     rt: runtime,
     taskFor: (stageId) => loadStudioAgentTasks()[stageId],
@@ -184,7 +189,7 @@ export function createStudioRequestListener(deps: StudioServerDeps, extraModules
     oauthRoutes,
     mcpRoutes(agentWork, runtime),
     operatorProofRoutes(deps.proof),
-    studioWorkRoutes(studioWorkMountOf(served, runtime, studioDeployedWorkOptions(served, runtime))),
+    studioWorkRoutes(work === null ? null : studioWorkMountOver(served, work)),
     providerRoutes(served),
     setupRoutes(served),
     priceRoutes(served),
@@ -221,7 +226,7 @@ export function createStudioRequestListener(deps: StudioServerDeps, extraModules
       sendJson(res, 500, { error: "internal_error" });
     });
   };
-  return Object.assign(listener, { flushLive: () => live.flushLive() });
+  return Object.assign(listener, { flushLive: () => live.flushLive(), composition: (): StudioAppComposition => ({ deps: served, runtime, work }) });
 }
 
 /** A page load (text/html) of a screen path a shell answers. Every other request, API reads included, keeps the production table. */
@@ -245,9 +250,15 @@ function isMissingShellNavigation(req: IncomingMessage, pathname: string, routes
   return !(decoded.split("/").pop() ?? "").includes(".");
 }
 
+/** The studio HTTP server with the listener it serves through, so the caller can read what the listener was built over. The caller listens; this never binds an address. */
+export function createStudioApp(deps: StudioServerDeps, extraModules: readonly StudioRouteModule[] = [], shellModules: readonly StudioRouteModule[] = []): { readonly server: Server; readonly listener: StudioRequestListener } {
+  const server = createServer();
+  const listener = createStudioRequestListener(deps, extraModules, shellModules);
+  server.on("request", listener);
+  return { server, listener };
+}
+
 /** The studio HTTP server. The caller listens; this never binds an address. */
 export function createStudioServer(deps: StudioServerDeps, extraModules: readonly StudioRouteModule[] = [], shellModules: readonly StudioRouteModule[] = []): Server {
-  const server = createServer();
-  server.on("request", createStudioRequestListener(deps, extraModules, shellModules));
-  return server;
+  return createStudioApp(deps, extraModules, shellModules).server;
 }

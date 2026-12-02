@@ -17,7 +17,8 @@ import { FirestoreStateDatabase } from "../../../packages/pipeline/src/hosted/fi
 import type { StateDatabase } from "../../../packages/pipeline/src/hosted/production-state.ts";
 import { studioDatabaseIdentity } from "../../../packages/pipeline/src/hosted/studio/hold-writer-cutover.ts";
 import { loadStudioStageRegistry } from "../../../packages/pipeline/src/hosted/studio/stage-registry.ts";
-import { createStudioServer } from "./app.ts";
+import { createStudioApp } from "./app.ts";
+import type { StudioAppComposition } from "./composition.ts";
 import { readDeployedConfig } from "./config.ts";
 import type { StudioClock, StudioMail, StudioProviderIo, StudioSecretReader, StudioServerDeps, VendorFetch } from "./deps.ts";
 import { STUDIO_DIST_DIR } from "../build.ts";
@@ -55,6 +56,8 @@ export interface DeployedStudio {
   readonly address: string;
   readonly port: number;
   readonly deps: StudioServerDeps;
+  /** What the listener was built over: its dependencies, its studio runtime and the sweep runtime it mounts. */
+  composition(): StudioAppComposition;
   close(): Promise<void>;
 }
 
@@ -149,13 +152,14 @@ export async function startDeployedStudio(env: Readonly<Record<string, string | 
     ...checksDeps,
     editorial: deployedEditorialRuntime({ project: environment.gcpProject, ...editorialSettings }, { fetch: baseDeps.vendorFetch }),
   };
-  const server = createStudioServer(deps, [studioAssetRoutes(bundle)], [studioShellRoutes(bundle)]);
+  const { server, listener } = createStudioApp(deps, [studioAssetRoutes(bundle)], [studioShellRoutes(bundle)]);
   const bound = await listen(server, environment.port, environment.bindHost);
   return {
     server,
     address: bound.address,
     port: bound.port,
     deps,
+    composition: () => listener.composition(),
     close: () => closeServer(server),
   };
 }
