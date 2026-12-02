@@ -6,6 +6,7 @@ import { StateValueIntegrityError } from "../../state-values.ts";
 import type { StudioPerson, StudioRuntime } from "../contract.ts";
 import type { StudioAddress } from "../controller-core.ts";
 import { prepareStudioActJournal } from "../act-journal-store.ts";
+import { studioRecordingsThrough } from "../audio/recording-gate.ts";
 import { isStudioState } from "../kind.ts";
 import { isImportedState } from "../imported-kind.ts";
 import { assertStudioWorkActive, readStudioWorkFence, StudioWorkStopped } from "../resume-hold.ts";
@@ -46,14 +47,15 @@ const LEASE_MS = 15 * 60 * 1000;
 const RESTART_MS = 60 * 1000;
 const DISPATCH_MS = 60 * 1000;
 export function studioDeliveryFencedDatabase(db: StateDatabase, lease: StudioDeliveryLease): StateDatabase {
-  return {
+  // The fence only forwards: it answers for recording as the store under it does (a store nobody opened, a deployed one, stays closed).
+  return studioRecordingsThrough({
     get: db.get.bind(db),
     listActions: db.listActions.bind(db),
     transaction: <T>(body: (tx: StateTransaction) => Promise<T>) => db.transaction(async (tx) => {
       await lease.assertHeld(tx);
       return body(tx);
     }),
-  };
+  }, db);
 }
 const headPath = (a: StudioAddress) => `${hostedProductionPath(a.accountId, a.productionId)}/deliveryWork/head`;
 const recordPath = (a: StudioAddress, id: string) => `${headPath(a)}/records/${id}`;
