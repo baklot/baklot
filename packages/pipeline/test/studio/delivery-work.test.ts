@@ -427,8 +427,12 @@ describe("delivery work", () => {
     run = async () => ({ kind: "masters", masters: [] });
     expect((await runStudioDeliveryWork(rt, address, id!, { runner: "replacement" })).state).toBe("finished");
   });
-  test("export is refused explicitly", async () => {
-    const { rt } = await setup();
-    await expect(advanceStudioDeliveryWork(rt, address, { kind: "request", exportOf: "archive" })).rejects.toThrow("not built here");
+  test("a request queues an export through the same engine, and a second request while it is queued is refused", async () => {
+    const { rt, db, calls } = await setup();
+    start = false;
+    const [id] = await advanceStudioDeliveryWork(rt, address, { kind: "request", exportOf: "archive", requestId: "r1" });
+    expect(calls).toEqual([id!]);
+    expect(await readLatestStudioDeliveryWork(db, address, "export")).toMatchObject({ kind: "export", state: "queued", startedBy: { kind: "request", id: "r1" } });
+    await expect(advanceStudioDeliveryWork(rt, address, { kind: "request", exportOf: "archive", requestId: "r2" })).rejects.toThrow("export_running");
   });
 });

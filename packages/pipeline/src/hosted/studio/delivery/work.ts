@@ -12,6 +12,8 @@ import { assertStudioWorkActive, readStudioWorkFence, StudioWorkStopped } from "
 import { recordStudioReads, studioReadFenceHolds, type StudioReadRecorder } from "../read-fence.ts";
 import { studioMastersStart, runStudioMastersWork } from "./masters.ts";
 import { studioPackageStart, runStudioPackageWork } from "./package.ts";
+import { studioExportStart, runStudioExportWork } from "./export.ts";
+import type { StudioStoredBytes } from "./stored-bytes.ts";
 import { StudioDeliveryFailure } from "./failure.ts";
 export { StudioDeliveryFailure } from "./failure.ts";
 
@@ -24,7 +26,7 @@ export type StudioDeliveryAct =
   | { readonly kind: "stage_call"; readonly stageId: CreativeStation; readonly id: string; readonly person?: StudioPerson | null }
   | { readonly kind: "decision"; readonly stageId: CreativeStation; readonly ids: readonly string[]; readonly person?: StudioPerson | null }
   | { readonly kind: "version"; readonly artifactId: string; readonly revision: number; readonly person?: StudioPerson | null }
-  | { readonly kind: "request"; readonly person?: StudioPerson | null; readonly exportOf: "archive" }
+  | { readonly kind: "request"; readonly person?: StudioPerson | null; readonly exportOf: "archive"; readonly requestId: string }
   | { readonly kind: "again"; readonly person: StudioPerson; readonly stageId: "master-spec" | "package" | "archive" }
   | { readonly kind: "state"; readonly cause: string; readonly person?: StudioPerson | null }
   | { readonly kind: "resume"; readonly holdId: string; readonly person: StudioPerson; readonly entries: readonly StudioResumeDelivery[] };
@@ -81,6 +83,15 @@ async function readRecord(db: Reader, address: StudioAddress, id: string): Promi
 export async function readLatestStudioDeliveryWork(db: Reader, address: StudioAddress, kind: DeliveryWork["kind"]): Promise<DeliveryWork | null> {
   const id = (await readHead(db, address)).latest[kind];
   return id === null ? null : readRecord(db, address, id);
+}
+/** Every delivery work record of the production, in the order the head names them (oldest first). A record the head names and the store lacks is skipped. */
+export async function listStudioDeliveryWork(db: Reader, address: StudioAddress): Promise<readonly DeliveryWork[]> {
+  const records: DeliveryWork[] = [];
+  for (const id of (await readHead(db, address)).workIds) {
+    const record = await readRecord(db, address, id);
+    if (record !== null) records.push(record);
+  }
+  return records;
 }
 /** A queued record holds a bounded dispatch claim (who may launch it: `claimId`, and until when) from the commit that queues it until its launch is acknowledged, refused or thrown. */
 function dispatchHeld(work: DeliveryWork, now: number): boolean {
@@ -155,7 +166,7 @@ function actId(act: StudioDeliveryAct): string {
     case "stage_call": return act.id;
     case "decision": return act.ids.join(",") || act.stageId;
     case "version": return `${act.artifactId}/${act.revision}`;
-    case "request": return act.exportOf;
+    case "request": return act.requestId;
     case "again": return act.stageId;
     case "state": return act.cause;
     case "resume": return act.holdId;
@@ -184,19 +195,19 @@ export function fencedSelectionRuntime(rt: StudioRuntime, recorder: StudioReadRe
     },
   });
 }
-export async function advanceStudioDeliveryWork(rt: StudioRuntime, address: StudioAddress, act: StudioDeliveryAct, options: { readonly expectedEpoch?: string | null; readonly expectedWorkId?: string; readonly starts?: { readonly masters: typeof studioMastersStart; readonly package: typeof studioPackageStart } } = {}): Promise<readonly string[]> {
-  if (act.kind === "request" || (act.kind === "again" && act.stageId === "archive")) throw new Error("delivery export is not built here");
+export async function advanceStudioDeliveryWork(rt: StudioRuntime, address: StudioAddress, act: StudioDeliveryAct, options: { readonly expectedEpoch?: string | null; readonly expectedWorkId?: string; readonly starts?: { readonly masters: typeof studioMastersStart; readonly package: typeof studioPackageStart; readonly export?: typeof studioExportStart } } = {}): Promise<readonly string[]> {
   const production = await rt.db.get<Production>(hostedProductionPath(address.accountId, address.productionId));
   if (!production || isImportedState(production.state) || !isStudioState(production.state)) return [];
   const epoch = (await assertStudioWorkActive(rt.db, address, options.expectedEpoch)).epoch;
   if (act.kind === "resume" && epoch !== act.holdId) await assertStudioWorkActive(rt.db, address, act.holdId);
-  const kinds = ["masters", "package"] as const;
+  const kinds = ["masters", "package", "export"] as const;
   // Make again records what selection reads, to carry that source fence into its queue transaction.
   const selection = options.expectedWorkId === undefined ? null : recordStudioReads(rt.db, address);
   const selecting: StudioRuntime = selection === null ? rt : fencedSelectionRuntime(rt, selection);
   const candidates = await Promise.all(kinds.map((kind) => {
     if (act.kind === "resume" && !act.entries.some((entry) => entry.kind === kind)) return null;
-    if (act.kind === "again" && act.stageId !== (kind === "masters" ? "master-spec" : "package")) return null;
+    if (act.kind === "again" && act.stageId !== (kind === "masters" ? "master-spec" : kind === "package" ? "package" : "archive")) return null;
+    if (kind === "export") return (options.starts?.export ?? studioExportStart)(selecting, address, act);
     return (options.starts?.[kind] ?? (kind === "masters" ? studioMastersStart : studioPackageStart))(selecting, address);
   }));
   const queued: string[] = [];
@@ -216,7 +227,8 @@ export async function advanceStudioDeliveryWork(rt: StudioRuntime, address: Stud
         if (!await studioReadFenceHolds(tx, selection!.fence(), { phase: "database" })) throw new StateConflict("view_changed");
       }
       const same = previous?.inputDigest === candidate.inputDigest;
-      if (same && previous.state === "finished" && kind === "masters") return { id: previous.workId, start: false, queued: false, answer: false, claim: null };
+      if (kind === "export" && act.kind === "request" && !same && (previous?.state === "queued" || previous?.state === "running")) throw new StateConflict("export_running");
+      if (same && previous.state === "finished" && (kind === "masters" || kind === "export")) return { id: previous.workId, start: false, queued: false, answer: false, claim: null };
       if (same && previous.state === "failed" && act.kind !== "again") return { id: previous.workId, start: false, queued: false, answer: false, claim: null };
       if (same && (previous.epoch ?? null) === epoch && (previous.state === "queued" || previous.state === "running")) {
         const restart = previous.state === "queued" ? studioDeliveryLaunchNeeded(previous, now) : !previous.lease || Date.parse(previous.lease.until) <= now;
@@ -269,14 +281,13 @@ export async function advanceStudioDeliveryWork(rt: StudioRuntime, address: Stud
   }
   return queued;
 }
-export async function runStudioDeliveryWork(rt: StudioRuntime, address: StudioAddress, workId: string, options: { readonly runner: string; readonly execute?: { readonly masters: typeof runStudioMastersWork; readonly package: typeof runStudioPackageWork } }): Promise<DeliveryWork> {
+export async function runStudioDeliveryWork(rt: StudioRuntime, address: StudioAddress, workId: string, options: { readonly runner: string; readonly bytes?: StudioStoredBytes | null; readonly execute?: { readonly masters: typeof runStudioMastersWork; readonly package: typeof runStudioPackageWork; readonly export?: typeof runStudioExportWork } }): Promise<DeliveryWork> {
   const now = () => (rt.clock ?? Date.now)();
   const claimId = randomUUID();
   let epoch: string | null = null;
   const initial = await rt.db.transaction(async (tx) => {
     const record = await readRecord(tx, address, workId);
     if (!record) throw new Error("delivery work not found");
-    if (record.kind === "export") throw new Error("delivery export is not built here");
     if (record.state !== "queued" && (record.state !== "running" || (record.lease && Date.parse(record.lease.until) > now()))) return { record, claimed: false };
     epoch = record.epoch ?? null;
     try {
@@ -309,7 +320,7 @@ export async function runStudioDeliveryWork(rt: StudioRuntime, address: StudioAd
   let renewalError: unknown = null;
   const timer = setInterval(() => { lease.renew().catch((error: unknown) => { renewalError = error; }); }, LEASE_MS / 3);
   try {
-    outputs = initial.record.kind === "masters" ? await (options.execute?.masters ?? runStudioMastersWork)(rt, address, initial.record, lease) : await (options.execute?.package ?? runStudioPackageWork)(rt, address, initial.record, lease);
+    outputs = initial.record.kind === "masters" ? await (options.execute?.masters ?? runStudioMastersWork)(rt, address, initial.record, lease) : initial.record.kind === "package" ? await (options.execute?.package ?? runStudioPackageWork)(rt, address, initial.record, lease) : await (options.execute?.export ?? runStudioExportWork)(rt, address, initial.record, lease, options.bytes ?? null);
     if (renewalError !== null) throw renewalError;
   } catch (error) {
     if (error instanceof StudioDeliveryClaimLost || error instanceof StudioWorkStopped) throw error;
