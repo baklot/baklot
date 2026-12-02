@@ -25,9 +25,9 @@ import { effectiveStageDefinition, loadStudioStageRegistry, type StudioStageRegi
 import { studioStageModuleFor } from "./stages/modules.ts";
 import { studioShownDocumentAllowed, studioShownDocuments } from "./shown-documents.ts";
 import {
-  prepareStudioStageDocumentHold, readStudioHomeView, readStudioProductionFrame, readStudioStageView, studioDayMonth, studioNothingMade,
+  prepareStudioStageDocumentHold, readStudioHomeView, readStudioProductionFrame, readStudioStageView, STUDIO_DELIVERY_MEMBER_WHY, studioDayMonth, studioNothingMade,
   type StageId, type StageLink, type StudioHomeView, type StudioLoudnessChoice, type StudioMediaRef, type StudioProductionFrameView,
-  type StudioStageCall, type StudioStageMade, type StudioMadeBy, type StudioStageNote, type StudioBlock, type StudioStageView, type StudioStageViewOptions, type StudioStageFile,
+  type StudioStageCall, type StudioStageMade, type StudioMadeBy, type StudioStageNote, type StudioBlock, type StudioStageView, type StudioStageViewOptions, type StudioStageFile, type StudioDeliveryView,
 } from "./stage-view.ts";
 import type { StudioReads } from "./views.ts";
 
@@ -139,6 +139,8 @@ export interface StudioMemberStageView {
   readonly feeds: readonly [];
   readonly cost: readonly [];
   readonly files: readonly StudioStageFile[];
+  /** Destinations and Archive only: a member's delivery area holds no file, link or export and no control, only the sentence that says why. */
+  readonly delivery?: StudioDeliveryView;
   readonly next: StageLink | null;
   readonly viewDigest: string;
 }
@@ -733,6 +735,11 @@ function withShownShotPlanCells(made: StudioStageMade, cells: { readonly line: b
   };
 }
 
+/** What a member's delivery area holds: nothing linkable, nothing exported, no path, and the one sentence that says why. Built from no field of the owner's area. */
+function memberDelivery(id: "destinations" | "archive"): StudioDeliveryView {
+  return { release: { line: "", current: false }, files: [], links: [], owner: false, timeline: null, again: null, exportable: false, note: null, why: STUDIO_DELIVERY_MEMBER_WHY[id] };
+}
+
 /** Rebuilds a member view from named fields. It never copies the owner view wholesale. */
 export function scopeStudioStageView(input: StudioMemberProjectionInput): StudioMemberStageView {
   const { access, registry, stage, frame, binding, shown } = input;
@@ -803,6 +810,7 @@ export function scopeStudioStageView(input: StudioMemberProjectionInput): Studio
     share: null, change: null, notes,
     tools: restricted || soundPlan ? [] : stage.tools, agents: restricted || soundPlan ? [] : memberAgentReads(input), empty: stage.empty, detailsNote: stage.detailsNote,
     versions, inputs, feeds: [], cost: [], files: access.viewer.role === "approver" && (id === "package" || id === "release") ? [...(input.deliveryFiles ?? [])] : [], next: nextVisible(registry, id, visible),
+    ...(stage.delivery !== null && (id === "destinations" || id === "archive") ? { delivery: memberDelivery(id) } : {}),
   };
   return {
     ...result, viewDigest: studioMemberViewDigest(result, {
