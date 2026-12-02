@@ -3,6 +3,7 @@ import { validateMasterSpec, type MasterSpec } from "../../../../../core/src/stu
 import { validateCaptions } from "../../../../../core/src/studio/documents/captions.ts";
 import { validateScript } from "../../../../../core/src/studio/documents/script.ts";
 import { validateBrief } from "../../../../../core/src/studio/documents/brief.ts";
+import { validateRecordingPlan } from "../../../../../core/src/studio/documents/recording-plan.ts";
 import type { ArtifactRef } from "../../../../../core/src/studio/common.ts";
 import type { DeliveryWork, MastersOutputs } from "../../../../../core/src/studio/delivery-work.ts";
 import type { ArtifactDigest } from "../../../../../core/src/domain.ts";
@@ -92,6 +93,9 @@ export async function runStudioMastersWork(rt: StudioRuntime, address: StudioAdd
   const programFrames = model.frames;
   const rate = model.fps;
   if (!programFrames) throw new StudioDeliveryFailure("program_missing", "the locked cut has no picture timing");
+  // A sound-only cut names its cues for its recordings, so the chapters find a scene's line through the recording plan.
+  const plan = validateRecordingPlan(inputs.state.artifacts.get("recording-plan")?.content);
+  const recordings = plan.valid ? plan.value.recordings : [];
   const outputs: MastersOutputs["masters"] = [];
   const allRefs = [inputs.captions, inputs.script, ...inputs.specs.flatMap(({ artifact, program }) => [artifact, program]), ...["edit-decision", "deliverables", "timeline"].flatMap((id) => { const item = inputs.state.artifacts.get(id); return item ? [item] : []; })].map(ref);
   const guard = async (tx: Pick<StateTransaction, "get">) => {
@@ -151,7 +155,7 @@ export async function runStudioMastersWork(rt: StudioRuntime, address: StudioAdd
     };
     if (spec.kind === "picture" && spec.captionFormat === "webvtt") await put("captions", studioWebVtt(captionDoc.value.cues, rate), "text/vtt");
     if (spec.kind === "sound" && spec.transcript === "webvtt") await put("transcript", studioWebVtt(captionDoc.value.cues, rate), "text/vtt");
-    if (spec.kind === "sound" && spec.chapters === "podcast-json") await put("chapters", studioPodcastChapters(scriptDoc.value, captionDoc.value.cues, rate), "application/json");
+    if (spec.kind === "sound" && spec.chapters === "podcast-json") await put("chapters", studioPodcastChapters(scriptDoc.value, captionDoc.value.cues, rate, recordings), "application/json");
     outputs.push({ deliverableId: id, master: { artifactId: `master/${id}`, revision: revision!.revision, digest: stored.digest, bytes: stored.bytes }, program: ref(program), specification: ref(artifact),
       facts: outcome.output.facts, gainDb: outcome.gainDb, files, commands: outcome.commands, tool: outcome.tool, ranAt: new Date((rt.clock ?? Date.now)()).toISOString() });
   }

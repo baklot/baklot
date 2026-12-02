@@ -67,8 +67,10 @@ async function deliver(world: AudioLockedWorld): Promise<readonly string[]> {
   const before = await stateOf();
   const captions = before.artifacts.get("captions"), script = before.artifacts.get("script"), mix = before.artifacts.get("program-mix");
   requireThat(captions !== undefined && script !== undefined && mix !== undefined, `the locked podcast lacks what masters read: captions=${captions !== undefined} script=${script !== undefined} program-mix=${mix !== undefined}`);
-  requireThat(studioArtifactCurrency(graphStateOf(before), "captions").current && studioArtifactCurrency(graphStateOf(before), "script").current && studioArtifactCurrency(graphStateOf(before), "program-mix").current, "captions, script or program-mix is not current");
-  lines.push(`the locked podcast holds captions r${captions.revision}, script r${script.revision} and program-mix r${mix.revision}, all current`);
+  const stale = ["captions", "program-mix"].map((id) => studioArtifactCurrency(graphStateOf(before), id)).filter((item) => !item.current);
+  requireThat(stale.length === 0, `not current: ${JSON.stringify(stale)}`);
+  // The script type has no graph inputs, so it carries no currency; masters read it as the current pointer.
+  lines.push(`the locked podcast holds captions r${captions.revision}, script r${script.revision} and program-mix r${mix.revision}, captions and program-mix current`);
 
   // The one sound output the deliverables name, and its specification (the committed podcast sound sample, for this deliverable).
   const deliverables = before.artifacts.get("deliverables");
@@ -81,13 +83,14 @@ async function deliver(world: AudioLockedWorld): Promise<readonly string[]> {
     content: spec as never, author: { kind: "person", accountId: address.accountId }, origin: "human_edit", inputDigest: binding.digest,
     inputs: [{ artifactId: "deliverables", revision: deliverables.revision, digest: deliverables.digest }], summary: "The podcast sound format"
   });
-  requireThat(await studioMastersStart(rt, address) !== null, "masters cannot start after the specification was written");
-  lines.push("master-spec/audio written from valid-podcast-sound.json; masters can start");
+  requireThat(await studioMastersStart(rt, address) === null, "masters can start before the owner accepted Master format");
+  lines.push("master-spec/audio written from valid-podcast-sound.json; masters wait for the owner's accept");
 
   // Master format accepted as the owner through the stage call route: the delivery job entry makes the master.
   const format = await stageJson<StudioStageView>(page, `${root}/stages/master-spec`);
   const accepted = await post(page, `${root}/stages/master-spec/calls`, { viewDigest: format.viewDigest, call: "accept", tz: "UTC" });
   requireThat(accepted.status === 200, `Master format accept: HTTP ${accepted.status} ${JSON.stringify(accepted.body)}`);
+  requireThat(await studioMastersStart(rt, address) !== null, "masters cannot start after the owner accepted Master format");
   const masters = await sweepUntil(stack, () => readLatestStudioDeliveryWork(db, address, "masters"), (work) => work?.state === "finished" || work?.state === "failed", "masters");
   requireThat(masters?.state === "finished" && masters.outputs?.kind === "masters", `masters did not finish: ${JSON.stringify(masters)}`);
   requireThat(masters.outputs.masters.length === 1, `expected one master: ${JSON.stringify(masters.outputs.masters.map((item) => item.deliverableId))}`);

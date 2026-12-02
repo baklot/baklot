@@ -31,11 +31,19 @@ export function studioWebVtt(cues: Captions["cues"], rate: number): string {
   return "WEBVTT\n\n" + [...cues].sort((a, b) => a.fromFrame - b.fromFrame).map((cue) =>
     `${timestamp(cue.fromFrame, rate)} --> ${timestamp(cue.toFrame, rate)}\n${cue.text.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;")}\n\n`).join("");
 }
-export function studioPodcastChapters(script: Script, cues: Captions["cues"], rate: number): string {
+/**
+ * The caption cues that speak a script line: a cue named for the line itself, or for a numbered piece of it (`L01-2`), or, in a sound-only
+ * cut, a numbered piece of a recording that carries the line (`R01-1`), the cut's own cue ids being its recording ids.
+ */
+function cuesOfLine(cues: Captions["cues"], lineId: string, recordings: readonly { readonly id: string; readonly lineIds: readonly string[] }[]): Captions["cues"] {
+  const owners = [lineId, ...recordings.filter((recording) => recording.lineIds.includes(lineId)).map((recording) => recording.id)];
+  return cues.filter((cue) => owners.some((owner) => cue.cueId === owner || (cue.cueId.startsWith(`${owner}-`) && /^\d+$/.test(cue.cueId.slice(owner.length + 1)))));
+}
+export function studioPodcastChapters(script: Script, cues: Captions["cues"], rate: number, recordings: readonly { readonly id: string; readonly lineIds: readonly string[] }[] = []): string {
   const chapters = script.scenes.map((scene) => {
     const line = script.lines.find((item) => scene.beatIds.includes(item.beatId));
     if (!line) throw new StudioDeliveryFailure("spec_missing", `chapters need a line for scene ${scene.id}`);
-    const cue = cues.find((item) => item.cueId === line.id);
+    const cue = [...cuesOfLine(cues, line.id, recordings)].sort((a, b) => a.fromFrame - b.fromFrame)[0];
     if (!cue) throw new StudioDeliveryFailure("spec_missing", `chapters need a caption cue for line ${line.id}`);
     return `{"startTime":${(milliseconds(cue.fromFrame, rate) / 1000).toFixed(3)},"title":${JSON.stringify(scene.heading)}}`;
   });
