@@ -730,7 +730,6 @@ export async function recordStudioDecision(db: StateDatabase, address: StudioAdd
    if (paths.has(write.path)) throw new StateValueIntegrityError("decision writes repeat a document path");
    paths.add(write.path);
   }
-  if (options.alongside !== undefined) await options.alongside(tx, decisions);
   // A delete writes no value: it counts as one (empty) document against the budget.
   assertStateMutationBudget([...writes.map((write) => "remove" in write ? {} : write.value), ...journalWrites.map((write) => "remove" in write ? {} : write.value), ...(studyWrite?.documents ?? [])]);
   const applyWrites = (target: StateTransaction): void => {
@@ -744,11 +743,13 @@ export async function recordStudioDecision(db: StateDatabase, address: StudioAdd
   // A send-back accepts nothing and writes unfenced. An accepting decision writes under the clearance of the consent fence its caller supplies (an
   // audio production's recording lineage). Without one, the medium this transaction read mints the inert clearance: a picture production needs no
   // fence, and an audio production is refused.
-  if (decisions.every((decision) => "decision" in decision && decision.decision === "reject")) applyWrites(tx);
-  else if (options.consent === undefined) await withInertStudioConsentClearance(tx, address, identity, async (clearance, cleared) => writeStudioDecision(cleared, address, clearance, applyWrites));
+  // What goes beside the decision (a Release's shared freeze) runs inside the clearance, after the fence's reads and before the decision's writes: a transaction reads everything before it writes.
+  const alongside = async (): Promise<void> => { if (options.alongside !== undefined) await options.alongside(tx, decisions); };
+  if (decisions.every((decision) => "decision" in decision && decision.decision === "reject")) { await alongside(); applyWrites(tx); }
+  else if (options.consent === undefined) await withInertStudioConsentClearance(tx, address, identity, async (clearance, cleared) => { await alongside(); writeStudioDecision(cleared, address, clearance, applyWrites); });
   else {
    const consent = options.consent;
-   await withStudioConsentClearance(tx, address, iso(at), consent, async (clearance, cleared) => writeStudioDecision(cleared, address, clearance, applyWrites));
+   await withStudioConsentClearance(tx, address, iso(at), consent, async (clearance, cleared) => { await alongside(); writeStudioDecision(cleared, address, clearance, applyWrites); });
   }
   return decisions;
  });
