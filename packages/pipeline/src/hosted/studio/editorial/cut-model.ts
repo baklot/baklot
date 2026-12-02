@@ -193,6 +193,8 @@ export async function cutModelOfCandidate(rt: StudioRuntime, address: StudioAddr
  */
 export function expandResolvedPassages(model: StudioCutModel, state: StudioBindingState): StudioCutModel {
   if (!model.timeline.items.some((item) => item.kind === "passage")) return model;
+  // A sound-only timeline places recordings as its passages: the model already draws them, and no plan passage resolves to a take.
+  if (state.medium === "audio") return model;
   const timeline = expandPassageTimeline(model.timeline, state);
   if (timeline === null) return model;
   const starts = itemStarts(timeline);

@@ -81,6 +81,8 @@ export function itemStarts(timeline: Timeline): Map<string, number> {
 /** Resolve each placed passage to the accepted, current segment takes used by the renderer and the cut lock. */
 export function expandPassageTimeline(timeline: Timeline, state?: StudioBindingState): Timeline | null {
  if (!timeline.items.some((item) => item.kind === "passage")) return timeline;
+ // A sound-only timeline places recordings as its passages (editorial/audio-cut.ts): they are not plan passages and name no segment takes.
+ if (state?.medium === "audio") return timeline;
  if (!state?.plan.ok) return null;
  const items: TimelineItem[] = [];
  const transitions: Timeline["transitions"] = [];
@@ -228,7 +230,7 @@ export async function rederiveStudioEditDecision(db: StateDatabase, address: Stu
  const fence = options.expectedEpoch !== undefined ? { epoch: options.expectedEpoch } : await readStudioWorkFence(db, address);
  let state = await loadStudioBindingState(db, address);
  const authored = validateTimeline(state.artifacts.get(TIMELINE_ARTIFACT)?.content);
- if (authored.valid && authored.value.items.some((item) => item.kind === "passage")) {
+ if (state.medium !== "audio" && authored.valid && authored.value.items.some((item) => item.kind === "passage")) {
   state = (await readStudioProductionView(db, address, options.release ?? STUDIO_GATE_RELEASE)).state;
  }
  const timeline = state.artifacts.get(TIMELINE_ARTIFACT);

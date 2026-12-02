@@ -942,6 +942,11 @@ paths("record", "accountPath agentCandidateHeadPath agentExecutorPath agentReadH
   "This path names a record or index rather than the decision accepting a recorded production.");
 paths("record", "studioMailPermitsPath", "This path is the send-permit index for the review-open mail. It holds permit expiries and counts, never a recorded production.");
 paths("record", "studioReviewNoticePath studioReviewNoticePendingPath", "These paths hold the review-open mail records for a version and the pending list. The mail carries fixed text and names no take, so no recorded production is accepted.");
+paths("record", "importVerificationPath", "This path holds an import run's verification state (pending, then verified after the read-back). It records a check of imported documents, not the decision accepting a recorded production.");
+paths("record", "studioAnimaticPriceWakePath", "This path holds the wake record for animatic work waiting on a confirmed price: a challenge id, an epoch and priced job references. It names no take and accepts no recorded production.");
+paths("record", "studioDecisionPricePath", "This path holds the owner's price confirmation for one stage call: the priced items, the ceiling and the fence the page printed. The call itself is recorded by its own decision writer, not by this record.");
+paths("record", "studioDeliveryResumePath", "This path holds the delivery entries a resume hold captured so they can be queued again. It names work ids and digests and accepts no recorded production; the queued work is fenced where it publishes.");
+paths("record", "studioReleaseRefreshPath", "This path holds one release key's refresh cursor for the studio-wide sweep: counts and the next account. It names no production content and accepts no recorded production.");
 paths("record", "studioSetupPath", "This path stores the owner's explicit provider skip list for studio setup. It records a choice about providers, not the decision accepting a recorded production.");
 
 function exportedPathBuilders(catalog: Catalog): string[] {
@@ -1214,20 +1219,23 @@ function hookReview(medium: string, hook: string, stages: string, why: string, g
 }
 hookReview("picture", "made", "animatic archive audience beat-map bridges brief claims constitution constraints continuity cut cut-review deliverable-intent destinations dialogue-voice direction-book directions episode-arc master-spec mix package pages people picture premise proof-of-concept qc references release score screening script-review series-memory shot-plan shot-review sound sound-edit sources storyboard synopsis takes titles-captions treatment voice", "Stage projections apply the bound-document recording hold before returning made content.", stageGuards);
 hookReview("audio", "made", "shot-plan bridges screening voice sources pages", "Audio stage projections apply the bound-document recording hold before returning made content.", stageGuards);
-hookReview("picture", "reviewSource", "animatic archive bridges continuity cut cut-review destinations master-spec mix package picture qc release score script-review shot-review sound sound-edit sources takes titles-captions voice", "Review source playback is checked again before media bytes are returned.", digestGuards);
+hookReview("picture", "reviewSource", "animatic archive bridges continuity cut cut-review mix package picture qc score script-review shot-review sound sound-edit sources takes titles-captions voice", "Review source playback is checked again before media bytes are returned.", digestGuards);
 hookReview("audio", "reviewSource", "bridges screening voice", "Audio review sources are subject to the response and digest consent checks.", digestGuards);
-hookReview("picture", "decision", "cut-review screening shot-review sources", "Round decisions recheck consent in their passkey transaction.", roundGuards);
+hookReview("picture", "decision", "cut-review release screening shot-review sources", "Round decisions recheck consent in their passkey transaction. Release records through its own round call, and its shared freeze runs alongside in that same transaction.", roundGuards);
 hookReview("audio", "decision", "screening", "The listening review round rechecks consent in its passkey transaction.", roundGuards);
 hookReview("picture", "decision", "storyboard", "Greenlight approves the plan and board before a guest recording exists.");
 hookReview("audio", "decision", "shot-plan", "The recording-plan greenlight occurs before a guest recording exists.");
-hookReview("picture", "agentContext", "cut mix picture sound-edit titles-captions", "Each stage's computed agent material carries its own recording lineage.", agentGuards);
-hookReview("picture", "checkCandidate", "cut mix picture sound-edit titles-captions", "Candidate validation is followed by a consent-fenced candidate completion.", agentGuards);
+hookReview("picture", "agentContext", "bridges cut mix picture sound-edit titles-captions", "Each stage's computed agent material carries its own recording lineage.", agentGuards);
+hookReview("picture", "checkCandidate", "bridges cut mix picture sound-edit titles-captions", "Candidate validation is followed by a consent-fenced candidate completion.", agentGuards);
 hookReview("picture", "candidateRecorded", "cut mix picture sound-edit titles-captions", "Candidate continuation reaches a separately consent-fenced render.", renderGuards);
-hookReview("picture", "canMake", "cut mix picture qc titles-captions", "Make readiness offers work but does not send or accept recording material.");
+hookReview("picture", "canMake", "bridges cut mix picture qc titles-captions", "Make readiness offers work but does not send or accept recording material.");
 hookReview("picture", "measurements", "continuity cut cut-review mix picture qc sound-edit titles-captions", "Measurements reach separately guarded media and model work ports.", digestGuards);
 hookReview("picture", "starts", "score shot-review sound sources takes voice", "Starts hooks enqueue work whose sends and publications are separately inventoried.");
-hookReview("picture", "callReadiness", "titles-captions", "Call readiness does not itself accept or publish recorded material.");
+hookReview("picture", "callReadiness", "bridges titles-captions", "Call readiness does not itself accept or publish recorded material.");
+hookReview("picture", "details", "destinations master-spec package release", "Details return the names, sizes, digests and check results of delivery files and work state, never recording bytes. The bytes a file names are served through the media routes, which check each digest's consent.", digestGuards);
+hookReview("picture", "status", "package release", "Status reports whether the handoff or the release is held, in progress or out of date from delivery work and release records. It returns a line of words, never recording material.");
 hookReview("picture", "makerAvailability", "shot-plan", "Maker availability reports a status rather than recording material.");
+hookReview("picture", "waitingLine", "bridges", "The waiting line reports readiness without sending or accepting recordings.");
 hookReview("audio", "waitingLine", "screening", "The waiting line reports readiness without sending or accepting recordings.");
 
 function returnedLineageProblems(scope: ts.Node, sf: ts.SourceFile, label: string, seen = new Set<string>()): string[] {
@@ -1356,6 +1364,7 @@ taskReview(["picture", "audio"], `
   titles-captions/make/caption/none/document-stage titles-captions/revise/caption/none/document-stage
   treatment/make/story-editor/none/document-stage treatment/read/story-editor/text/person treatment/revise/story-editor/none/document-stage
   voice/read/voice-director/audio/gate voice/revise/voice-director/none/generation_request-stage
+  destinations/make/producer/none/document-stage destinations/revise/producer/none/document-stage master-spec/make/producer/none/document-stage
 `);
 taskReview(["audio"], `
   bridges/make/editor/none/document-stage bridges/revise/editor/none/document-stage cut/read/continuity/audio/primary
@@ -1363,6 +1372,7 @@ taskReview(["audio"], `
   shot-plan/revise/producer/none/document-stage titles-captions/read/voice-director/audio/person
 `);
 taskReview(["picture"], `
+  bridges/make/editor/none/document-stage bridges/read/editor/video/gate bridges/revise/editor/none/document-stage
   cut/read/continuity/video/primary shot-plan/make/art-director/none/document-stage shot-plan/read/continuity/text/person
   shot-plan/revise/art-director/none/document-stage titles-captions/read/voice-director/video/person
 `);
@@ -1445,6 +1455,7 @@ reviewed(["after-act intent"], "Intent advances planning and its greenlight befo
 reviewed(["after-act study"], "Study continuation works on planning and picture studies rather than guest takes.", undefined, jobReviews);
 reviewed(["after-act agent"], "Agent continuation uses the assembled material and transaction-local work fence.", agentGuards, jobReviews);
 reviewed(["after-act production"], "Production continuation invokes work whose sends and publications are inventoried separately.", undefined, jobReviews);
+reviewed(["after-act delivery"], "Delivery continuation only queues masters and package work records and starts their jobs; what those jobs publish is inventoried under the delivery work ports.", undefined, jobReviews);
 reviewed(["after-act editorial"], "Editorial continuation reaches the consent-fenced render publication.", renderGuards, jobReviews);
 
 const byteGuards: readonly Guard[] = [
