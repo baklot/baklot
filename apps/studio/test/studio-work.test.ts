@@ -561,6 +561,17 @@ describe("studio work composition", () => {
   expect((await refreshStudioReleases(withDirectory, { untilMs: now + 1000 })).state).toBe("unavailable");
  });
 
+ test("the editorial relaunch hook is installed only when the studio has both an editorial runtime and a media runtime", async () => {
+  const w = await world();
+  const base: StudioRuntime = { db: new MemoryStateDatabase(), clock: () => now, leaseMs: 30_000, maxClockSkewMs: 1_000, isProven: () => false, agentReadiness: fixedAgentReadiness(), interpreter: null };
+  const editorial = { worker: null, jobs: { async start() { return true; } } };
+  const media = {} as NonNullable<StudioRuntime["media"]>;
+  expect(studioWorkRuntime(w.deps, base).resumeEditorialRenders).toBeUndefined();
+  expect(studioWorkRuntime(w.deps, { ...base, editorial }).resumeEditorialRenders).toBeUndefined();
+  expect(studioWorkRuntime(w.deps, { ...base, media }).resumeEditorialRenders).toBeUndefined();
+  expect(typeof studioWorkRuntime(w.deps, { ...base, editorial, media }).resumeEditorialRenders).toBe("function");
+ });
+
  test("account discovery issues exactly one bounded Firestore query per page", async () => {
   const documents = ["acct_a", "acct_b", "acct_c", "acct_d", "acct_e"];
   const calls: string[] = [];

@@ -14,6 +14,7 @@ import { studioArtifactPointerPath, studioDigest, type StudioEditorialRuntime, t
 import type { StudioAddress } from "../controller-core.ts";
 import type { StudioMediaStore, StudioStoredMedia } from "../media-ports.ts";
 import { assertStudioWorkActive, StudioWorkStopped } from "../resume-hold.ts";
+import { prepareStudioOpenWork } from "../open-work-index.ts";
 import { putMediaFacts, type StudioProbedMedia, type StudioSilenceReport } from "./facts.ts";
 import { editorialRenderPath, readEditorialRender as readRecord } from "./render-read.ts";
 
@@ -215,6 +216,7 @@ export async function requestEditorialRender(
     const fence = await assertStudioWorkActive(tx, address, epoch);
     const existing = await readRecord(tx, address, renderId);
     const index = await readIndex(tx, address);
+    const markOpen = await prepareStudioOpenWork(tx, address, now);
     const indexPath = editorialRenderIndexPath(address);
     if (existing === null) {
       tx.create(path, checkedRecord({
@@ -224,6 +226,7 @@ export async function requestEditorialRender(
         worker: WORKER, workEpoch: fence.epoch, createdAt: stamp, updatedAt: stamp,
       }));
       tx.set(indexPath, checkedIndex(withRender(index, renderId, key, true)));
+      markOpen();
       return { state: "queued" as const, start: true };
     }
     const sameInputs = canonicalStateJson([existing.subject, existing.inputs, existing.writes, existing.timeline])
@@ -233,6 +236,8 @@ export async function requestEditorialRender(
     const retarget = (value: StudioEditorialRender, open: boolean, start: boolean) => {
       const next = checkedIndex(withRender(index, renderId, key, open));
       if (canonicalStateJson(next) !== canonicalStateJson(index)) tx.set(indexPath, next);
+      // A record the caller will start keeps the production in the sweep's discovery until the render ends, so a refused launch is found again.
+      if (start) markOpen();
       return { state: value.state, start };
     };
     switch (existing.state) {
@@ -278,6 +283,62 @@ export async function requestEditorialRender(
   return { renderId, state: result.state, started };
 }
 
+/** Whether the production has a render still queued or running under this work epoch. Such a render keeps the production in the sweep's discovery. Reads only. */
+export async function studioOpenEditorialRenders(reader: Pick<StateTransaction, "get">, address: StudioAddress, epoch: string | null): Promise<boolean> {
+  const index = await readIndex(reader, address);
+  const records = await Promise.all(index.open.map((renderId) => readRecord(reader, address, renderId)));
+  return records.some((record) => record !== null && record.workEpoch === epoch && (record.state === "queued" || record.state === "running"));
+}
+
+/**
+ * A queued record that has waited longer than RESTART_AFTER_MS, or a running record whose lease has ended and that has not been touched for as long, is due a new job.
+ * A running record with a live lease belongs to its job and is never due. The age test on a running record is what spaces refused starts: the sweep touches the
+ * record when it claims the start, so a refused start waits out the next interval, as a queued one does.
+ */
+function dueForRelaunch(record: StudioEditorialRender, now: number): boolean {
+  if (now - Date.parse(record.updatedAt) <= RESTART_AFTER_MS) return false;
+  if (record.state === "queued") return true;
+  return record.state === "running" && (record.lease === null || record.lease.untilMs <= now);
+}
+
+/**
+ * Starts again, from the sweep, the renders of this production whose job launch was refused or whose job died: at most `limit` of them, the ones the index lists as
+ * open under the fence epoch `expectedEpoch`. Each is claimed in its own transaction, which asserts the work is active under that epoch, re-reads the record, requires
+ * the same state and `updatedAt`, and sets `updatedAt` to now; the start runs after the transaction. A start that answers false is counted as refused, and the record
+ * keeps its new `updatedAt`, so the next try waits another RESTART_AFTER_MS. A record of another epoch is left for the next request under the current one.
+ */
+export async function relaunchStaleEditorialRenders(
+  rt: StudioEditorialRequestRuntime,
+  address: StudioAddress,
+  options: { readonly expectedEpoch: string | null; readonly untilMs: number; readonly limit: number },
+): Promise<{ readonly relaunched: number; readonly refused: number }> {
+  const clock = rt.clock ?? Date.now;
+  const index = await readIndex(rt.db, address);
+  const records = await Promise.all(index.open.map((renderId) => readRecord(rt.db, address, renderId)));
+  const due = records.filter((record): record is StudioEditorialRender => record !== null && record.workEpoch === options.expectedEpoch && dueForRelaunch(record, clock()));
+  let relaunched = 0;
+  let refused = 0;
+  for (const record of due) {
+    if (relaunched + refused >= options.limit || clock() >= options.untilMs) break;
+    try {
+      const stamp = iso(clock());
+      const claimed = await rt.db.transaction(async (tx) => {
+        await assertStudioWorkActive(tx, address, options.expectedEpoch);
+        const current = await readRecord(tx, address, record.renderId);
+        if (current === null || current.state !== record.state || current.updatedAt !== record.updatedAt) return false;
+        tx.set(editorialRenderPath(address, record.renderId), checkedRecord({ ...current, updatedAt: stamp }));
+        return true;
+      });
+      if (!claimed) continue;
+      if (await rt.editorial.jobs.start({ accountId: address.accountId, productionId: address.productionId, renderId: record.renderId })) relaunched++;
+      else refused++;
+    } catch (error) {
+      if (error instanceof StudioWorkStopped) break;
+      throw error;
+    }
+  }
+  return { relaunched, refused };
+}
 
 /** The render the index shows for a subject: a stage's current version, or one of its candidates. */
 export async function editorialRenderFor(

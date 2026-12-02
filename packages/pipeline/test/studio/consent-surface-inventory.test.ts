@@ -565,6 +565,7 @@ reviewed(["work resumeTranscriptions"], "Transcription checks recording consent 
 ]);
 reviewed(["work reclaimStaging", "work refreshChecks", "work refreshFence", "work refreshIncarnation"], "Staging reclamation and control refresh return maintenance counts or completion, the refresh fence answers only whether a later deploy superseded this process, and the incarnation reader returns the id of this release's drained incarnation, not production recording contents.");
 reviewed(["work resumeDelivery"], "Resuming delivery work queues the reviewed masters or handoff under the hold epoch and returns only done or deferred; it reads no recording contents.");
+reviewed(["work resumeEditorialRenders"], "Relaunching editorial renders starts the job for a render record that already exists, under the production's work epoch, and returns only the counts started and refused; it reads no recording contents and sends no media itself.");
 reviewed(["work hostedAgent"], "The hosted executor assembles context and sends it under the same consent-aware work fence used for connected reads.", [
   guard("apps/studio/server/work-main.ts", "executeClaim", "rt.agentExecutor.run"),
   guard(HOSTED, "createHostedAgentExecutor", "assembleAgentContext"),

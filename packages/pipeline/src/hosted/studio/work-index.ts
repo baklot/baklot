@@ -27,6 +27,7 @@ import { studioAnimaticWorkPath } from "./animatic-record.ts";
 import { hasPendingReviewNotices } from "./review-notices.ts";
 import { readStudioAnimaticPriceWake } from "./animatic-greenlight.ts";
 import { readStudioTranscriptionJobs } from "./audio/transcription-work.ts";
+import { studioOpenEditorialRenders } from "./editorial/renders.ts";
 
 const OPEN_STATES: Readonly<Partial<Record<ProviderOperation["state"], true>>> = { reserved: true, dispatching: true, acknowledged: true, result_ready: true, unknown: true };
 
@@ -93,11 +94,12 @@ export interface StudioOpenWorkReleaseOptions {
 export async function prepareStudioOpenWorkRelease(tx: StateTransaction, address: StudioAddress, options: StudioOpenWorkReleaseOptions): Promise<(() => void) | null> {
  const key = workKey(address);
  const productionPath = hostedProductionPath(address.accountId, address.productionId);
- const [stored, currentProduction, obligations, journal, fence, hold, agentIndex, accountOpen, animaticWork, transcriptions, pendingNotices, animaticWake] = await Promise.all([
+ const [stored, currentProduction, obligations, journal, fence, hold, agentIndex, accountOpen, animaticWork, transcriptions, pendingNotices, animaticWake, editorialOpen] = await Promise.all([
   tx.get<StudioOpenWorkIndex>(INDEX_PATH), tx.get<Production>(productionPath), readStudioAfterWork(tx, address),
   readStudioActJournal(tx, address), readStudioWorkFence(tx, address), readStudioResumeHold(tx, address),
   readAgentWorkIndex(tx, address), readAgentWorkOpen(tx, address.accountId), tx.get<unknown>(studioAnimaticWorkPath(address)),
   readStudioTranscriptionJobs(tx, address), hasPendingReviewNotices(tx, address), readStudioAnimaticPriceWake(tx, address),
+  studioOpenEditorialRenders(tx, address, options.epoch),
  ]);
  const rendererWait = currentProduction && !terminalProduction(currentProduction) ? await readStudioRendererWait(tx, address) : [];
  const index = checkedIndex(stored);
@@ -111,6 +113,8 @@ export async function prepareStudioOpenWorkRelease(tx: StateTransaction, address
  if (pendingNotices && options.ignoreNotices !== true) return null;
  // An animatic render in flight belongs to the sweep: the deployed job that renders it cannot tell the studio it has finished.
  if (animaticWork !== null) return null;
+ // An editorial render still queued or running under this epoch belongs to the sweep: its launch may have been refused and its job may have died, and only the sweep starts it again.
+ if (!terminalProduction(currentProduction) && editorialOpen) return null;
  if (!terminalProduction(currentProduction) && animaticWake?.pending === true && animaticWake.epoch === fence.epoch) return null;
  if (!terminalProduction(currentProduction) && transcriptions !== null && Object.values(transcriptions.jobs).some((job) => job.state !== "done")) return null;
  if (hold?.state === "released" && hold.wake === "pending") return null;
@@ -241,6 +245,8 @@ export interface StudioWorkRuntime {
  resumeStudyRequest?(address: StudioAddress, request: StudioStudyRequest, expectedEpoch: string | null, untilMs: number): Promise<StudioStudyResume>;
  /** Record the animatic's finished render, or drop one that cannot be recorded: `stopped` when the production holds another epoch. */
  resumeAnimatic?(address: StudioAddress, expectedEpoch: string | null): Promise<"done" | "stopped">;
+ /** Start again the editorial renders of this production whose job launch was refused or whose job died. Absent in a process with no editorial job to start. */
+ resumeEditorialRenders?(address: StudioAddress, expectedEpoch: string | null, untilMs: number): Promise<{ readonly relaunched: number; readonly refused: number }>;
  resumeTranscriptions?(address: StudioAddress, expectedEpoch: string | null, untilMs: number): Promise<void>;
  reclaimStaging?(untilMs: number): Promise<StudioStagingReclaim>;
  refreshChecks?: StudioRefreshChecksPort;
@@ -1525,6 +1531,11 @@ async function workProduction(rt: StudioWorkRuntime, address: StudioAddress, unt
   if (!terminalProduction(production) && rt.resumeTranscriptions && rt.clock() < untilMs && await readStudioTranscriptionJobs(rt.db, address) !== null) {
    await assertStudioWorkActive(rt.db, address, epoch);
    await rt.resumeTranscriptions(address, epoch, untilMs);
+  }
+  if (!terminalProduction(production) && rt.resumeEditorialRenders && rt.clock() < untilMs) {
+   await assertStudioWorkActive(rt.db, address, epoch);
+   const relaunch = await rt.resumeEditorialRenders(address, epoch, untilMs);
+   if (relaunch.relaunched > 0 || relaunch.refused > 0) rt.log(`studio editorial relaunch: ${address.productionId} ${relaunch.relaunched} started, ${relaunch.refused} refused`);
   }
   if (!terminalProduction(production)) {
    for (let n = 0; n < WORK_STEP_LIMIT && rt.clock() < untilMs; n++) {
