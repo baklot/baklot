@@ -19,3 +19,5 @@ site/dist
 **/.tmp/
 apps/studio/dist/
 infra/studio/.terraform/
+
+/private/

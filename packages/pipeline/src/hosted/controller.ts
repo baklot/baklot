@@ -1,5 +1,5 @@
 import { createHash } from "node:crypto";
-import { parseProductionPlanV2, type ProductionPlanV2, type ProductionPlanShotV2 } from "@backlot/core/production-plan-v2";
+import { parseProductionPlanV2, type ProductionPlanV2, type ProductionPlanShotV2 } from "@baklot/core/production-plan-v2";
 import type { ActionSpec, Json, Production } from "./production-state.ts";
 import { hostedContentDigest, hostedStageInputDigest, type HostedIntentInput } from "./intent.ts";
 import type { HumanReviewBinding } from "./workflow-graph.ts";

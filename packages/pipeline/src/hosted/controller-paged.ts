@@ -1,4 +1,4 @@
-import { parseProductionPlanV2 } from "@backlot/core/production-plan-v2";
+import { parseProductionPlanV2 } from "@baklot/core/production-plan-v2";
 import { createHash } from "node:crypto";
 import { deriveHostedWorkUnit, type HostedControllerDecision, type HostedControllerSnapshot, type HostedSoundPlan, type HostedUnitEvent } from "./controller.ts";
 import { prepareNativeReviewAuthority, verifyPreparedNativeReviewAuthorityInTransaction, type PreparedNativeReviewAuthority } from "./native-review-paged.ts";

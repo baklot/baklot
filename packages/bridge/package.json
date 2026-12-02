@@ -1,16 +1,17 @@
 {
-  "name": "@backlot/bridge",
+  "name": "@baklot/bridge",
   "version": "0.1.0",
   "type": "module",
   "exports": {
     ".": "./src/index.ts",
     "./manifest": "./src/manifest.ts",
-    "./gate-result": "./src/gate-result.ts"
+    "./gate-result": "./src/gate-result.ts",
+    "./src/*": "./src/*"
   },
   "dependencies": {
-    "@backlot/assembly": "workspace:*",
-    "@backlot/core": "workspace:*",
-    "@backlot/gates": "workspace:*",
+    "@baklot/assembly": "workspace:*",
+    "@baklot/core": "workspace:*",
+    "@baklot/gates": "workspace:*",
     "google-auth-library": "^9.15.1",
     "yauzl": "^3.4.0"
   },
