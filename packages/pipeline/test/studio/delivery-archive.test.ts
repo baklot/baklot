@@ -111,10 +111,15 @@ describe("the audit export builder", () => {
     const db = await world();
     await addMaster(db, "master/vertical", bytesOf("revision one", 128));
     await addMaster(db, "master/vertical", bytesOf("revision two", 128), 1);
-    await db.transaction(async (tx) => tx.delete(studioArtifactRevisionPath(address.accountId, address.productionId, "master/vertical", 1)));
+    await addMaster(db, "master/other", bytesOf("other one", 128));
+    await addMaster(db, "master/other", bytesOf("other two", 128), 1);
+    await db.transaction(async (tx) => {
+      tx.delete(studioArtifactRevisionPath(address.accountId, address.productionId, "master/vertical", 1));
+      tx.set(studioArtifactRevisionPath(address.accountId, address.productionId, "master/other", 2), { not: "a revision" });
+    });
     const built = await build(db);
-    expect(built.request.missing).toEqual(["artifact/master/vertical/1"]);
-    expect(built.request.found).toBe(built.request.expected - 1);
+    expect(built.request.missing).toEqual(["artifact/master/other/2", "artifact/master/vertical/1", "run"]);
+    expect(built.request.found).toBe(built.request.expected - 3);
     expect(built.value.artifacts.find((artifact) => artifact.artifactId === "master/vertical")!.revisions.map((item) => item.record.revision)).toEqual([2]);
   });
 
@@ -151,7 +156,7 @@ describe("the audit export builder", () => {
   });
 
   test("a credential shape in a record the builder reads is refused by the mirror's net, not exported", async () => {
-    const shapes = [`sk-${"a".repeat(30)}`, `AIza${"b".repeat(35)}`, `ya29.${"c".repeat(30)}`, "https://user:pass@example.org/x", "https://example.org/x?token=abc123", "Bearer abcdef0123456789xyz", "https://storage.example/o?X-Goog-Signature=abc"];
+    const shapes = [`sk-${"a".repeat(30)}`, `AIza${"b".repeat(35)}`, `ya29.${"c".repeat(30)}`, "https://user:pass@example.org/x", "https://example.org/x?token=abc123", "Bearer abcdef0123456789xyz", `re_${"d".repeat(30)}`, `sk_${"e".repeat(30)}`, `12345678-1234-1234-1234-123456789abc:${"f".repeat(40)}`, "https://storage.example/o?X-Goog-Signature=abc"];
     for (const shape of shapes) {
       const db = await world();
       await db.transaction(async (tx) => {
