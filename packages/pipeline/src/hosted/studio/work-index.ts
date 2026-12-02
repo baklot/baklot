@@ -1682,7 +1682,7 @@ export async function sweepStudioWork(rt: StudioWorkRuntime, options: { readonly
  else rt.log("studio review staging reclaim deferred");
  const trace: StudioRefreshTrace = { advanced: 0, unavailable: false };
  const refresh = await withArtifactScope({ untilMs }, () => refreshStudioReleases(rt, { untilMs, trace, opening }));
- rt.log(`studio work sweep: ${counts.productions} productions, ${counts.steps} steps, ${counts.settled} settled, ${counts.noticesEnded} review notices ended unsent${refresh.state === "unavailable" ? ", release refresh unavailable" : `, ${refresh.refreshed} refreshed${refresh.waiting === undefined ? "" : `, ${refresh.waiting} waiting for owner`}, release ${rt.releaseKey.slice(7)}, scan ${scanOf(refresh, trace)}`}`);
+ rt.log(`studio work sweep: ${counts.productions} productions, ${counts.steps} steps, ${counts.settled} settled${counts.noticesEnded === 0 ? "" : `, ${counts.noticesEnded} review notices ended unsent`}${refresh.state === "unavailable" ? ", release refresh unavailable" : `, ${refresh.refreshed} refreshed${refresh.waiting === undefined ? "" : `, ${refresh.waiting} waiting for owner`}, release ${rt.releaseKey.slice(7)}, scan ${scanOf(refresh, trace)}`}`);
  return { ...counts, refresh };
 }
 
