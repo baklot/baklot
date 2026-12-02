@@ -64,7 +64,7 @@ function readSeed(value: unknown): CanarySeed {
 }
 
 /** A master is measured against its specification: the container, codecs, raster, rate, loudness and each sidecar it names. */
-function assertMasterMatches(medium: Medium, spec: Record<string, unknown>, facts: Record<string, unknown>, files: readonly { readonly kind: string }[]): void {
+export function assertMasterMatches(medium: Medium, spec: Record<string, unknown>, facts: Record<string, unknown>, files: readonly { readonly kind: string }[]): void {
   const loudness = record(spec.loudness, "loudness");
   const lufs = Number(facts.integratedLufs), range = Number(facts.loudnessRangeLu), peak = Number(facts.truePeakDbfs);
   if (Math.abs(lufs - Number(loudness.targetLufs)) > Number(loudness.toleranceLu)) fail(`${medium} loudness ${lufs} is outside the specification`);

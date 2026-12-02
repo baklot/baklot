@@ -117,6 +117,8 @@ test("the entry waits for an in-process review job before returning", async () =
     let done = false;
     const run = runStudioDeliveryJob(env, w.args, { ...w.injection, execute }).then((code) => { done = true; return code; });
     await entered.promise;
+    // A real pause: an entry that did not wait would finish through file and store teardown, which no promise of this test exposes.
+    await Bun.sleep(100);
     expect(done).toBe(false);
     release.resolve();
     expect(await run).toBe(0);
