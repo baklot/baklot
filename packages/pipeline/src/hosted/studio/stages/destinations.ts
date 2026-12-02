@@ -1,6 +1,6 @@
 import { validateDestinations } from "../../../../../core/src/studio/documents/destinations.ts";
 import { validateDeliverables } from "../../../../../core/src/studio/documents/deliverables.ts";
-import { validateCurrentDeliveryManifest } from "../../../../../core/src/studio/documents/delivery-manifest.ts";
+import { readStudioReleasedFiles, readStudioDeliveryLinkItems } from "../delivery/links.ts";
 import { validateMasterSpec } from "../../../../../core/src/studio/documents/master-spec.ts";
 import { StateValueIntegrityError } from "../../state-values.ts";
 import { readStudioArtifact } from "../artifact-store.ts";
@@ -35,21 +35,14 @@ export const stage: StudioStageModule = {
  async details(ctx) {
   const state = await readStudioReleaseState(ctx.rt.db, ctx.address);
   const release = state.state === "current" ? state.read : null;
-  const record = release ? await readStudioArtifact(ctx.rt.db, { ...ctx.address, artifactId: "delivery-manifest", revision: release.manifest.revision }) : null;
-  const manifest = validateCurrentDeliveryManifest(record?.content);
-  const entries = !release || !manifest.valid ? [] : await Promise.all(Object.entries(manifest.value.outputs).map(async ([id, output]) => {
-   const specification = validateMasterSpec((await readStudioArtifact(ctx.rt.db, { ...ctx.address, artifactId: output.specification.artifactId, revision: output.specification.revision }))?.content);
-   if (output.kind === "sound" && (!specification.valid || specification.value.kind !== "sound")) throw new StateValueIntegrityError("the released sound specification is missing");
-   const format = output.kind === "picture" ? `MP4 (H.264, AAC), ${output.raster.width} by ${output.raster.height}` : specification.valid && specification.value.kind === "sound" ? { m4a: "M4A (AAC)", mp3: "MP3", wav: "WAV" }[specification.value.container] : "";
-   const main = { key: output.master.artifactId, label: `The ${id} master`, format, size: `${output.master.byteCount.toLocaleString("en-US")} bytes`, digest: output.master.digest, linkable: false };
-   const sidecars = output.kind === "picture" ? [["Captions for the", output.captions]] as const : [["The transcript of the", output.transcript], ["Chapters for the", output.chapters]] as const;
-   return [main, ...sidecars.flatMap(([label, file]) => file === null ? [] : [{ key: file.name, label: `${label} ${id} master`, format: file.mediaType === "text/vtt" ? "WebVTT" : "Podcast chapters (JSON)", size: `${file.byteCount.toLocaleString("en-US")} bytes`, digest: file.digest, linkable: false }])];
-  }));
-  const files = entries.flat();
-  if (release && manifest.valid) files.push({ key: manifest.value.handoff.name, label: "The handoff", format: "OpenTimelineIO with its media (.otioz)", size: `${manifest.value.handoff.byteCount.toLocaleString("en-US")} bytes`, digest: manifest.value.handoff.digest, linkable: false });
+  const owner = ctx.person.accountId === ctx.address.accountId;
+  const released = release === null ? null : await readStudioReleasedFiles(ctx.rt.db, ctx.address, release.manifest);
+  const linkable = owner && release !== null && ctx.rt.delivery?.signer != null;
+  const files = (released ?? []).map((file) => ({ key: file.key, label: file.label, format: file.format, size: `${file.bytes.toLocaleString("en-US")} bytes`, digest: file.digest, linkable }));
   const line = state.state === "none" ? "Nothing is released yet. Links can be made once Release is accepted."
    : state.state === "voided" ? "The last release no longer holds: what it released has changed. Release it again to make new links."
    : `Released by ${await principalName(ctx.rt.db, ctx.person, state.read.by, ctx.reads.agentGrants)}, ${studioDayMonth(state.read.at, ctx.timeZone)}.`;
-  return { tools: [], files: [], delivery: { release: { current: release !== null, line }, files, links: [], owner: ctx.person.accountId === ctx.address.accountId, timeline: null, again: null, exportable: false, note: null } };
+  const links = owner ? await readStudioDeliveryLinkItems(ctx.rt.db, ctx.address, { fileKeys: null, kind: "release", now: (ctx.rt.clock ?? Date.now)(), timeZone: ctx.timeZone }) : [];
+  return { tools: [], files: [], delivery: { release: { current: release !== null, line }, files, links, owner, timeline: null, again: null, exportable: false, note: null } };
  },
 };
