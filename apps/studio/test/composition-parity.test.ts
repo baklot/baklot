@@ -114,6 +114,19 @@ describe("the local stack and the deployed entry build the same composition", ()
     }
   });
 
+  test("the mounted sweep route runs the sweep runtime composition() exposes", async () => {
+    const work = local.composition().work as { accountsPage?: StudioWorkRuntime["accountsPage"] };
+    const original = work.accountsPage!.bind(work);
+    let reads = 0;
+    work.accountsPage = async (after, limit) => { reads++; return original(after, limit); };
+    try {
+      await local.sweep();
+    } finally {
+      work.accountsPage = original;
+    }
+    expect(reads).toBeGreaterThan(0);
+  });
+
   test("a restarted local listener builds its own composition over the same store", async () => {
     const before = local.composition();
     await local.restartListener();
