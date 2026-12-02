@@ -38,13 +38,13 @@ export function studioReviewGateRoute(release: StudioGateRelease | undefined, co
 }
 
 function produceGate(
- unitKind: "shot" | "audio" | "passage" | "bridge" | "cut",
- gate: "still" | "technical" | "review" | "bridge_continuity" | "cut_lock" | "assembly",
+ unitKind: "shot" | "audio" | "passage" | "bridge" | "cut" | "deliver",
+ gate: "still" | "technical" | "review" | "bridge_continuity" | "cut_lock" | "assembly" | "package",
  authorities: StudioPolicyGateRecord["authorities"],
- humanStage?: "still" | "take" | "cut",
+ humanStage?: "still" | "take" | "cut" | "package",
 ): StudioPolicyGateRecord {
  return studioPolicyDefSchemas.gate.parse({
-  station: "produce",
+  station: unitKind === "deliver" ? "deliver" : "produce",
   unitKind,
   gate,
   authorities,
@@ -55,13 +55,16 @@ function produceGate(
  });
 }
 
-/** Gate records for a new policy snapshot; later upgrades preserve every existing record. */
+/** The package check and the person's Release: the deliver unit's one gate, which both mediums carry (the Release decision binds to its record). */
+function packageGate(): StudioPolicyGateRecord { return produceGate("deliver", "package", ["instrument", "human"], "package"); }
+
+/** Gate records for a new policy snapshot (the package gate of the deliver station included); later upgrades preserve every existing record. */
 export function studioProducePolicyGates(input: { readonly medium: "picture" | "audio"; readonly release?: StudioGateRelease; readonly confirmed: StudioProduceConfirmations }): readonly StudioPolicyGateRecord[] {
  const route = studioReviewGateRoute(input.release, input.confirmed);
  if (input.medium !== "picture" && input.medium !== "audio") throw new Error("invalid production medium");
  const audio = [produceGate("audio", "technical", ["instrument"]), produceGate("audio", "review", ["agent"])];
  // A sound-only production has no shots, but its edit still locks and its finishing still assembles: the cut unit has both gates, with no agent read (the agent evidence is picture-only).
- if (input.medium === "audio") return [...audio, produceGate("cut", "cut_lock", ["instrument", "human"], "cut"), produceGate("cut", "assembly", ["instrument"])];
+ if (input.medium === "audio") return [...audio, produceGate("cut", "cut_lock", ["instrument", "human"], "cut"), produceGate("cut", "assembly", ["instrument"]), packageGate()];
  return [
   produceGate("shot", "still", ["instrument", "human"], "still"),
   produceGate("shot", "technical", ["instrument"]),
@@ -70,6 +73,7 @@ export function studioProducePolicyGates(input: { readonly medium: "picture" | "
   ...studioJoinPolicyGates(),
   produceGate("cut", "cut_lock", ["instrument", "agent", "human"], "cut"),
   produceGate("cut", "assembly", ["instrument"]),
+  packageGate(),
  ];
 }
 
@@ -92,7 +96,7 @@ export async function upgradeStudioCutPolicy(db: StateDatabase, address: StudioA
   && (gate.unitKind === "passage" || gate.unitKind === "bridge") && !gate.authorities.includes("human")
   ? { ...gate, authorities: [...gate.authorities, "human" as const], humanStage: "take" as const, minimumHumanApprovals: 1 } : gate);
  const missing = studioProducePolicyGates({ medium: commission?.medium ?? "picture", confirmed: {} })
-  .filter((gate) => (gate.unitKind === "cut" || gate.unitKind === "passage" || gate.unitKind === "bridge") && !gates.some((existing) => existing.unitKind === gate.unitKind && existing.gate === gate.gate));
+  .filter((gate) => (gate.unitKind === "cut" || gate.unitKind === "passage" || gate.unitKind === "bridge" || gate.unitKind === "deliver") && !gates.some((existing) => existing.unitKind === gate.unitKind && existing.gate === gate.gate));
  if (missing.length === 0 && gates.every((gate, index) => gate === policy.gates[index])) return;
  const next = { ...policy, version: policy.version + 1, gates: [...gates, ...missing] };
  const guarded: StateDatabase = {
