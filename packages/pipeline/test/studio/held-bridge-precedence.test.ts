@@ -42,7 +42,7 @@ const facts = new Map([...takes.values(), ...voice.values(), ...music].map((ref)
   frames: ref.artifactId.startsWith("score-take/") ? 180 : ref.artifactId.startsWith("voice-take/") ? 30 : 60,
   rate: 30, durationSeconds: 6,
 }] as const));
-const work = { stageId: "cut", kind: "make", noteIds: [], notesStageId: null } as never;
+const work = { stageId: "cut", kind: "make", bases: [], noteIds: [], notesStageId: null } as never;
 const runtime = { db: {} } as never;
 const address = { accountId: "account", productionId: "production" };
 

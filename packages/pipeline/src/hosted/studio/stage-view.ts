@@ -684,7 +684,7 @@ export function studioStageStatusOf(stage: StudioStageDefinition, notApplicable:
   if (moduleStatus !== null) return moduleStatus;
   // A sound-only First cut waits on no lock, but its timeline and sound edit derive from the recording set: after a take is replaced it
   // can no longer be locked, so an acceptance of the old cut must not still read Accepted.
-  if ((stage.flow.waitsForLock || (medium === "audio" && stage.id === "cut")) && current !== null && ("call" in current ? current.call === "accept" : current.outcome === "accepted")) {
+  if ((stage.flow.waitsForLock || stage.id === "cut") && current !== null && ("call" in current ? current.call === "accept" : current.outcome === "accepted")) {
     for (const ref of binding?.artifacts ?? []) {
       const currency = studioArtifactCurrency(production.state, ref.artifactId);
       if (currency.recorded !== null && !currency.current) return result("stale", "Out of date");
