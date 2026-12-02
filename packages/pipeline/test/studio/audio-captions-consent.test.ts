@@ -89,12 +89,13 @@ async function captionWorld() {
     };
     const timeline = await writeDoc("timeline", "timeline", cut.timeline as unknown as Json);
     const sound = await writeDoc("sound-edit", "sound-edit", cut.soundEdit as unknown as Json);
-    const decisionInput = studioArtifactInputDigest(await loadStudioBindingState(w.db, w.address), "edit-decision");
+    const decisionState = await loadStudioBindingState(w.db, w.address);
+    const decisionInput = studioArtifactInputDigest(decisionState, "edit-decision");
     if (!decisionInput.ok) throw new Error(decisionInput.reasons.join("; "));
     const editDecision = await writeStudioArtifact(w.db, {
       lineage: { from: "sources", refs: [ref(timeline), ref(sound), file] },
       ...w.address, artifactId: "edit-decision", type: "edit-decision", baseRevision: null,
-      content: deriveEditDecision(cut.timeline, cut.soundEdit) as unknown as Json, author: { kind: "system", component: "studio.edit-decision" },
+      content: deriveEditDecision(cut.timeline, cut.soundEdit, decisionState) as unknown as Json, author: { kind: "system", component: "studio.edit-decision" },
       origin: "transform", summary: "Derived fixture edit", inputs: [ref(timeline), ref(sound)], inputDigest: decisionInput.digest
     }, { clock: AUDIO_CLOCK });
 
