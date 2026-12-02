@@ -9,6 +9,31 @@ const json: z.ZodType<Json> = z.lazy(() => z.union([z.null(), z.boolean(), z.num
 const jsonArray = z.array(json);
 const historyEntry = z.object({ format: z.literal("history-v1"), sequence: positiveIntegerSchema, previousDigest: digestSchema.nullable(), entryDigest: digestSchema, eventId: nonEmptyStringSchema, kind: nonEmptyStringSchema, productionRevisionBefore: nonNegativeIntegerSchema.optional(), productionRevisionAfter: nonNegativeIntegerSchema.optional(), payload: json }).strict();
 const note = z.object({ note: json, answer: json, withdrawal: json }).strict();
+/**
+ * The net under "the builder never reads a credential": a string an export may not hold. A public https URL is allowed (a source's address
+ * is a record's content). Signed URLs, URLs that carry userinfo or a credential query parameter, bearer tokens and the key shapes of every
+ * provider the studio can hold a key for are refused. Returns what was found, never the string.
+ * The shapes known here: OpenAI `sk-`, Gemini `AIza`, the mail provider `re_`, Google OAuth `ya29.`, ElevenLabs `sk_`, fal `<uuid>:<hex>`, a JWT and
+ * a PEM private key. atlasCloud, kie and oxen keys have no shape that tells them from other text; only the builder's refusal to read credentials protects those.
+ */
+const CREDENTIAL_SHAPES: readonly (readonly [string, RegExp])[] = [
+  ["a signed URL", /X-(?:Goog|Amz)-(?:Signature|Credential)=/i],
+  ["a URL with userinfo", /[a-z][a-z0-9+.-]*:\/\/[^\s/?#@]*@/i],
+  ["a URL with a credential parameter", /[?&](?:key|token|access_token|api_key|apikey|signature|sig)=[^&\s#]+/i],
+  ["a bearer token", /\bBearer\s+(?=[A-Za-z0-9._~+/=-]*[0-9._~+/=-])[A-Za-z0-9._~+/=-]{8,}/i],
+  ["an OpenAI key", /(?<![A-Za-z0-9_-])sk-[A-Za-z0-9_-]{20,}/],
+  ["a Gemini key", /(?<![A-Za-z0-9_-])AIza[A-Za-z0-9_-]{30,}/],
+  ["a mail provider key", /(?<![A-Za-z0-9_-])re_(?:[A-Za-z0-9]{6,}_[A-Za-z0-9]{12,}|[A-Za-z0-9_]{24,})/],
+  ["an OAuth access token", /(?<![A-Za-z0-9_-])ya29\.[A-Za-z0-9_-]{20,}/],
+  ["an ElevenLabs key", /(?<![A-Za-z0-9_-])sk_[A-Za-z0-9]{24,}/],
+  ["a fal key", /(?<![0-9a-f-])[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}:[0-9a-f]{32,}/i],
+  ["a JSON web token", /(?<![A-Za-z0-9_-])eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}/],
+  ["a private key", /-----BEGIN [A-Z ]*PRIVATE KEY-----/],
+];
+export function auditExportCredentialIn(text: string): string | null {
+  for (const [what, shape] of CREDENTIAL_SHAPES) if (shape.test(text)) return what;
+  return null;
+}
 export const auditExportSchema = z.object({
   schemaVersion: z.literal(1), format: z.literal("studio-audit-export-v1"),
   production: z.object({ productionId: productionIdSchema, accountId: opaqueAccountIdSchema, title: nonEmptyStringSchema, policyVersion: positiveIntegerSchema }).strict(),
@@ -31,9 +56,9 @@ export const auditExportSchema = z.object({
   }
   for (let i = 1; i < value.gateOutcomes.length; i++) if (value.gateOutcomes[i - 1]!.evidenceId > value.gateOutcomes[i]!.evidenceId) issue(["gateOutcomes"], "evidence ids must be sorted");
   const visit = (item: unknown, path: (string | number)[]): void => {
-    if (typeof item === "string" && /^(?:http|sk-)/i.test(item)) issue(path, "URLs and credential-looking strings are forbidden");
+    if (typeof item === "string") { const found = auditExportCredentialIn(item); if (found !== null) issue(path, `${found} is forbidden`); }
     else if (Array.isArray(item)) item.forEach((entry, index) => visit(entry, [...path, index]));
-    else if (item && typeof item === "object") for (const [key, entry] of Object.entries(item)) { if (/^(?:http|sk-)/i.test(key)) issue([...path, key], "URL or credential-looking key is forbidden"); visit(entry, [...path, key]); }
+    else if (item && typeof item === "object") for (const [key, entry] of Object.entries(item)) { const found = auditExportCredentialIn(key); if (found !== null) issue([...path, key], `a key holding ${found} is forbidden`); visit(entry, [...path, key]); }
   };
   visit(value, []);
 });

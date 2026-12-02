@@ -7,6 +7,17 @@ export class MemoryStateDatabase implements StateDatabase {
   private documents = new Map<string, unknown>();
   private queue: Promise<void> = Promise.resolve();
 
+  /** Every stored document by path, as deep copies: the recovery drill's rehearsal copy and a test's snapshot of the whole store. */
+  exportDocuments(): ReadonlyMap<string, unknown> {
+    return new Map([...this.documents].map(([path, value]) => [path, structuredClone(value)]));
+  }
+  /** A database holding deep copies of the given documents. Every path is checked as a Firestore document path. */
+  static fromDocuments(documents: ReadonlyMap<string, unknown>): MemoryStateDatabase {
+    const database = new MemoryStateDatabase();
+    for (const [path, value] of documents) { assertFirestoreDocumentPath(path); database.documents.set(path, structuredClone(value)); }
+    return database;
+  }
+
   async transaction<T>(body: (tx: StateTransaction) => Promise<T>): Promise<T> {
     assertOutsideStateTransaction();
     const { promise, resolve: release } = Promise.withResolvers<void>();

@@ -1,9 +1,14 @@
 {
  "schemaVersion": 1,
  "fixtures": {
-  "valid-master.json": {"class":"synthetic","sources":[],"assumptions":["A released master."],"dropped":[]},
-  "valid-export.json": {"class":"synthetic","sources":[],"assumptions":["An audit export."],"dropped":[]},
+  "valid-master.json": {"class":"synthetic","sources":[],"assumptions":["A released master, live."],"dropped":[]},
+  "valid-export.json": {"class":"synthetic","sources":[],"assumptions":["An audit export, live."],"dropped":[]},
+  "valid-revoked.json": {"class":"synthetic","sources":["contracts/studio/delivery-link/valid-master.json"],"assumptions":["A released master whose link its owner stopped."],"dropped":[]},
   "invalid-url.json": {"class":"synthetic","sources":[],"assumptions":["A URL cannot be stored."],"dropped":[],"rejects":{"layer":"schema","instancePath":"/file","keyword":"additionalProperties"}},
-  "invalid-http-value.json": {"class":"synthetic","sources":[],"assumptions":["A URL cannot be stored in a string field."],"dropped":[],"rejects":{"layer":"mirror","field":"file.label"}}
+  "invalid-http-value.json": {"class":"synthetic","sources":[],"assumptions":["A URL cannot be stored in a string field."],"dropped":[],"rejects":{"layer":"mirror","field":"file.label"}},
+  "invalid-both-release-and-export.json": {"class":"synthetic","sources":["contracts/studio/delivery-link/valid-master.json"],"assumptions":["A record names a release and an export."],"dropped":[],"rejects":{"layer":"mirror","field":"export"}},
+  "invalid-revoked-without-by.json": {"class":"synthetic","sources":["contracts/studio/delivery-link/valid-master.json"],"assumptions":["A stopped link must say who stopped it."],"dropped":[],"rejects":{"layer":"schema","instancePath":"/revoked","keyword":"anyOf"}},
+  "invalid-file-key.json": {"class":"synthetic","sources":["contracts/studio/delivery-link/valid-master.json"],"assumptions":["A file key outside the key grammar."],"dropped":[],"rejects":{"layer":"schema","instancePath":"/file/key","keyword":"pattern"}},
+  "invalid-export-key-other-work.json": {"class":"synthetic","sources":["contracts/studio/delivery-link/valid-export.json"],"assumptions":["An export key that names another work than the record's export."],"dropped":[],"rejects":{"layer":"mirror","field":"file.key"}}
  }
 }

@@ -2,22 +2,29 @@
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "$id": "https://backlot.local/contracts/studio/delivery-link.schema.json",
   "title": "Studio delivery link",
-  "description": "A stored link record contains no URL. The mirror also rejects strings beginning with http.",
+  "description": "A stored link record contains no URL. The mirror also rejects strings beginning with http, a record that names both a release and an export or neither, and an export key that names another work.",
   "type": "object", "additionalProperties": false,
-  "required": ["schemaVersion", "format", "linkId", "productionId", "file", "release", "madeBy", "madeAt", "expiresAt"],
+  "required": ["schemaVersion", "format", "linkId", "productionId", "file", "release", "export", "madeBy", "madeAt", "expiresAt", "revoked"],
   "properties": {
     "schemaVersion": { "const": 1 }, "format": { "const": "studio-delivery-link-v1" },
     "linkId": { "type": "string", "pattern": "^link_[0-9a-f]{24}$" },
     "productionId": { "$ref": "https://backlot.local/contracts/studio/common.schema.json#/$defs/productionId" },
     "file": { "type": "object", "additionalProperties": false, "required": ["key", "label", "digest", "bytes", "mediaType", "generation", "filename"], "properties": {
-      "key": { "$ref": "https://backlot.local/contracts/studio/common.schema.json#/$defs/nonEmptyString" }, "label": { "$ref": "https://backlot.local/contracts/studio/common.schema.json#/$defs/nonEmptyString" },
+      "key": { "type": "string", "pattern": "^(?:(?:master|captions|transcript|chapters):[A-Za-z0-9][A-Za-z0-9._-]*|handoff|export:dw_[0-9a-f]{64})$" }, "label": { "$ref": "https://backlot.local/contracts/studio/common.schema.json#/$defs/nonEmptyString" },
       "digest": { "$ref": "https://backlot.local/contracts/studio/common.schema.json#/$defs/digest" }, "bytes": { "$ref": "https://backlot.local/contracts/studio/common.schema.json#/$defs/nonNegativeInteger" },
       "mediaType": { "$ref": "https://backlot.local/contracts/studio/common.schema.json#/$defs/nonEmptyString" }, "generation": { "type": "string", "pattern": "^[0-9]+$" }, "filename": { "$ref": "https://backlot.local/contracts/studio/common.schema.json#/$defs/nonEmptyString" }
     } },
     "release": { "anyOf": [{ "type": "null" }, { "type": "object", "additionalProperties": false, "required": ["decisionId", "manifest"], "properties": {
       "decisionId": { "$ref": "https://backlot.local/contracts/studio/common.schema.json#/$defs/nonEmptyString" }, "manifest": { "type": "object", "additionalProperties": false, "required": ["revision", "digest"], "properties": { "revision": { "$ref": "https://backlot.local/contracts/studio/common.schema.json#/$defs/positiveInteger" }, "digest": { "$ref": "https://backlot.local/contracts/studio/common.schema.json#/$defs/digest" } } }
     } }] },
+    "export": { "anyOf": [{ "type": "null" }, { "type": "object", "additionalProperties": false, "required": ["number", "workId"], "properties": {
+      "number": { "$ref": "https://backlot.local/contracts/studio/common.schema.json#/$defs/positiveInteger" }, "workId": { "type": "string", "pattern": "^dw_[0-9a-f]{64}$" }
+    } }] },
     "madeBy": { "type": "object", "additionalProperties": false, "required": ["kind", "accountId"], "properties": { "kind": { "const": "person" }, "accountId": { "$ref": "https://backlot.local/contracts/studio/common.schema.json#/$defs/opaqueAccountId" } } },
-    "madeAt": { "$ref": "https://backlot.local/contracts/studio/common.schema.json#/$defs/timestamp" }, "expiresAt": { "$ref": "https://backlot.local/contracts/studio/common.schema.json#/$defs/timestamp" }
+    "madeAt": { "$ref": "https://backlot.local/contracts/studio/common.schema.json#/$defs/timestamp" }, "expiresAt": { "$ref": "https://backlot.local/contracts/studio/common.schema.json#/$defs/timestamp" },
+    "revoked": { "anyOf": [{ "type": "null" }, { "type": "object", "additionalProperties": false, "required": ["at", "by"], "properties": {
+      "at": { "$ref": "https://backlot.local/contracts/studio/common.schema.json#/$defs/timestamp" },
+      "by": { "type": "object", "additionalProperties": false, "required": ["kind", "accountId"], "properties": { "kind": { "const": "person" }, "accountId": { "$ref": "https://backlot.local/contracts/studio/common.schema.json#/$defs/opaqueAccountId" } } }
+    } }] }
   }
 }

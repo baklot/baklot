@@ -221,7 +221,7 @@ export interface StudioStageView {
 export interface StudioDeliveryView {
   readonly release: { readonly line: string; readonly current: boolean };
   readonly files: readonly StudioDeliveryFile[];
-  readonly links: readonly string[];
+  readonly links: readonly StudioDeliveryLinkItem[];
   readonly owner: boolean;
   readonly timeline: { readonly name: string; readonly path: string } | null;
   readonly again: { readonly kind: "masters" | "package" | "export"; readonly line: string; readonly workId: string } | null;
@@ -231,6 +231,15 @@ export interface StudioDeliveryView {
 export interface StudioDeliveryFile {
   readonly key: string; readonly label: string; readonly format: string; readonly size: string;
   readonly digest: string; readonly linkable: boolean;
+}
+/** One link to a released file or an export, as the owner's page lists it. `path` is the studio download path while the link is live, never a storage URL. */
+export interface StudioDeliveryLinkItem {
+  readonly linkId: string;
+  readonly fileKey: string;
+  readonly state: "live" | "expired" | "stopped";
+  /** The sentence the page prints: when it was made and until when it works, or when it stopped. */
+  readonly line: string;
+  readonly path: string | null;
 }
 export interface StudioStageStatus {
   readonly stamp: StageStamp;
