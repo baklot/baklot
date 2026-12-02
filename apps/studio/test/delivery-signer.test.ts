@@ -1,11 +1,19 @@
 import { createHash } from "node:crypto";
+import { mkdtemp, rm } from "node:fs/promises";
 import { createServer, request as httpRequest } from "node:http";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { describe, expect, test } from "bun:test";
 import type { Storage } from "@google-cloud/storage";
 import { MemoryGcsStorageDriver } from "../../../packages/core/src/gcs-driver.ts";
 import { MemoryStateDatabase } from "../../../packages/pipeline/src/hosted/memory-state.ts";
-import type { StateDatabase } from "../../../packages/pipeline/src/hosted/production-state.ts";
+import { hostedProductionPath, type StateDatabase } from "../../../packages/pipeline/src/hosted/production-state.ts";
+import type { StudioStoredBytes } from "../../../packages/pipeline/src/hosted/studio/delivery/stored-bytes.ts";
 import { studioStoredObjectPath } from "../../../packages/pipeline/src/hosted/studio/delivery/stored-bytes.ts";
+import { advanceStudioDeliveryWork, StudioDeliveryFailure } from "../../../packages/pipeline/src/hosted/studio/delivery/work.ts";
+import type { StudioRuntime } from "../../../packages/pipeline/src/hosted/studio/contract.ts";
+import { STUDIO_ADMISSION, STUDIO_STATE_FORMAT } from "../../../packages/pipeline/src/hosted/studio/kind.ts";
+import { runStudioDeliveryJob } from "../server/delivery-job.ts";
 import { cloudDeliverySigner, downloadDisposition } from "../server/delivery-signer.ts";
 import type { StudioSecretReader } from "../server/deps.ts";
 import { localDeliverySigner, type LocalDeliverySigner } from "../server/local-delivery-signer.ts";
@@ -104,6 +112,48 @@ describe("the cloud signer", () => {
       request({ digest, generation: "1" }, { expiresAtMs: Number.NaN }), request({ digest, generation: "1" }, { expiresAtMs: 1.5 }),
     ]) await expect(signer.sign(bad)).rejects.toThrow("signing failed");
     expect(calls).toEqual([]);
+  });
+});
+
+describe("the delivery job", () => {
+  test("hands the export engine a reader of its own bucket, and the runtime it builds cannot sign", async () => {
+    const address = { accountId: "account", productionId: "production" };
+    const db = new MemoryStateDatabase();
+    await db.transaction(async (tx) => tx.create(hostedProductionPath(address.accountId, address.productionId), {
+      id: address.productionId, revision: 1, status: "active", updatedAtMs: 0,
+      state: { hostedAdmission: STUDIO_ADMISSION, stateFormat: STUDIO_STATE_FORMAT, policyVersion: 1, engine: null },
+    }));
+    const queuing = { db, clock: () => Date.now(), delivery: { signer: null, tool: null, jobs: { start: async () => false } } } as unknown as StudioRuntime;
+    const [workId] = await advanceStudioDeliveryWork(queuing, address, { kind: "request", person: null, exportOf: "archive", requestId: "request-1" },
+      { starts: { masters: async () => null, package: async () => null, export: async () => ({ inputDigest: `sha256:${"1".repeat(64)}` }) } });
+    if (workId === undefined) throw new Error("the export was not queued");
+    const driver = new MemoryGcsStorageDriver();
+    const object = await stored(driver, "a file in the job's bucket");
+    const directory = await mkdtemp(join(tmpdir(), "delivery-signer-job-"));
+    const seen: { bytes: StudioStoredBytes | null; signer: unknown } = { bytes: null, signer: "never asked" };
+    try {
+      const env = { STUDIO_GCP_PROJECT: "studio-test", STUDIO_FIRESTORE_DATABASE: "studio", STUDIO_MEDIA_BUCKET: BUCKET, STUDIO_INSPECTION_URL: "https://inspection.example.test", CLOUD_RUN_EXECUTION: "runner" };
+      const code = await runStudioDeliveryJob(env, ["--account", address.accountId, "--production", address.productionId, "--work", workId], {
+        openDatabase: () => db, storage: { driver, cacheDir: directory }, inspection: { localRunner: async () => { throw new Error("unexpected inspection"); } },
+        execute: {
+          masters: async () => { throw new Error("unexpected masters"); },
+          package: async () => { throw new Error("unexpected package"); },
+          export: async (rt, _address, _record, _lease, bytes) => {
+            seen.bytes = bytes;
+            seen.signer = rt.delivery?.signer;
+            throw new StudioDeliveryFailure("store_failed", "the test stops the export here");
+          },
+        },
+      });
+      expect(code).toBe(1);
+      expect(seen.signer).toBeNull();
+      expect(seen.bytes).not.toBeNull();
+      expect(await seen.bytes!.stat(object.digest)).toEqual({ generation: object.generation, bytes: object.bytes.byteLength });
+      expect(await seen.bytes!.hash(object.digest, object.generation)).toBe(object.digest);
+      expect("sign" in seen.bytes!).toBe(false);
+    } finally {
+      await rm(directory, { recursive: true, force: true });
+    }
   });
 });
 

@@ -90,7 +90,7 @@ function personOf(session: LiveSession): { readonly kind: "person"; readonly acc
 }
 
 /** The stage's view as this person reads it now, which is what a `viewDigest` in a request names. */
-async function viewOf(rt: StudioRuntime, session: LiveSession, address: StudioAddress, stageId: string, timeZone: string) {
+async function viewOf(rt: StudioRuntime, session: LiveSession, address: StudioAddress, stageId: "destinations" | "archive", timeZone: string) {
   const [agentGrants, passkey] = await Promise.all([listAgentGrants({ db: rt.db }, session.accountId), hasStudioPasskey(rt.db, session.accountId)]);
   const options: StudioStageViewOptions = { reads: { release: rt.release ?? STUDIO_GATE_RELEASE, agentGrants }, hasPasskey: passkey !== false, timeZone };
   return readStudioStageView(rt, address, personOf(session), stageId, options);
