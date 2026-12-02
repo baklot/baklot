@@ -229,10 +229,35 @@ export interface StudioDeliveryView {
   readonly note: string | null;
   /** Why no file can be linked, in one sentence: a member, a studio with no signer, or nothing released. Null when something can be. */
   readonly why: string | null;
+  /** Archive only: the audit exports and the words around them. Every other stage leaves it out. */
+  readonly archive?: StudioDeliveryArchive;
 }
 export interface StudioDeliveryFile {
   readonly key: string; readonly label: string; readonly format: string; readonly size: string;
   readonly digest: string; readonly linkable: boolean;
+}
+/** Archive's export area. `exports` are the finished exports, newest first; each names its file in `files` by key and carries its own links, and `links` on the view holds the same links as one flat list. */
+export interface StudioDeliveryArchive {
+  readonly exports: readonly StudioDeliveryExport[];
+  /** The sentence printed beside the Make an audit export button: none made yet, being made, could not be made. Null when there is nothing to say. */
+  readonly line: string | null;
+  /** What a member reads in place of the export controls; null for the owner. */
+  readonly memberLine: string | null;
+}
+export interface StudioDeliveryExport {
+  readonly number: number;
+  readonly workId: string;
+  /** The key of this export's file in the view's `files` (`export:<workId>`). */
+  readonly fileKey: string;
+  /** `Audit export <n>, made <day> at <HH:MM> for the release.` or `... on request.` */
+  readonly line: string;
+  /** The Digest check: every archived file matches, or how many do not. */
+  readonly digestLine: string;
+  /** Present when the Digest check failed: the line that names the failing files. */
+  readonly checkLine?: string;
+  /** As asked: whether the export holds every record the production had. */
+  readonly askedLine: string;
+  readonly links: readonly StudioDeliveryLinkItem[];
 }
 /** One link to a released file or an export, as the owner's page lists it. `path` is the studio download path while the link is live, never a storage URL. */
 export interface StudioDeliveryLinkItem {
