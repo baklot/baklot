@@ -76,7 +76,7 @@ function world(options: World = {}): { run: NonNullable<PreflightDependencies["r
       return JSON.stringify({ state: "ENABLED", lastAttemptTime: new Date(NOW - 60_000).toISOString(), httpTarget: { uri: `${ORIGIN}/__work/sweep`, oidcToken: { audience: `${ORIGIN}/__work/sweep` } }, ...(options.schedulerError ? { status: { code: 7 } } : {}) });
     }
     if (text.startsWith("logging read")) {
-      return JSON.stringify([{ textPayload: `studio work sweep: 1 productions, 0 steps, 0 settled, ${options.refresh === "unavailable" ? "release refresh unavailable" : `0 refreshed, release ${options.otherRelease ? "e".repeat(64) : key}, scan complete`}` }]);
+      return JSON.stringify([{ textPayload: `studio work sweep: 1 productions, 0 steps, 0 settled, 0 review notices ended unsent, ${options.refresh === "unavailable" ? "release refresh unavailable" : `0 refreshed, release ${options.otherRelease ? "e".repeat(64) : key}, scan complete`}` }]);
     }
     throw new Error(`unexpected gcloud call: ${text}`);
   };
