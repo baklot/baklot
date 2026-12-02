@@ -9,8 +9,8 @@ export type StudioStoredBytes = Pick<StudioDeliverySigner, "stat" | "hash">;
 const DIGEST = /^sha256:([a-f0-9]{64})$/;
 const HASH_CHUNK_BYTES = 8 * 1024 * 1024;
 
-/** The layout of the media store (`media-store.ts`): `store-v2/sha256/<first two hex>/<hex>` in the media bucket. */
-function objectPathOf(digest: string): string | null {
+/** The layout of the media store (`media-store.ts`): `store-v2/sha256/<first two hex>/<hex>` in the media bucket. Null for anything that is not a sha256 digest. */
+export function studioStoredObjectPath(digest: string): string | null {
   const hex = DIGEST.exec(digest)?.[1];
   return hex === undefined ? null : `${STUDIO_MEDIA_PREFIX}/sha256/${hex.slice(0, 2)}/${hex}`;
 }
@@ -24,13 +24,13 @@ function objectPathOf(digest: string): string | null {
 export function studioStoredBytesOf(driver: GcsStorageDriver, bucket: string): StudioStoredBytes {
   return {
     async stat(digest) {
-      const path = objectPathOf(digest);
+      const path = studioStoredObjectPath(digest);
       if (path === null) return null;
       const meta = await driver.stat(bucket, path);
       return meta === null ? null : { generation: String(meta.generation), bytes: meta.size };
     },
     async hash(digest, generation) {
-      const path = objectPathOf(digest);
+      const path = studioStoredObjectPath(digest);
       const pinned = Number(generation);
       if (path === null || !/^[0-9]+$/.test(generation) || !Number.isSafeInteger(pinned) || pinned < 1) return null;
       const before = await driver.stat(bucket, path);
