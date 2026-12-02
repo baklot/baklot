@@ -57,12 +57,25 @@ describe("delivery work", () => {
     if (state === "failed") run = async () => { throw new StudioDeliveryFailure("store_failed", "failure"); };
     expect((await runStudioDeliveryWork(rt, address, id!, { runner: "runner" })).state).toBe(state);
     const journal = await readStudioActJournal(db, address);
-    expect(Object.values(journal?.entries ?? {})).toEqual([expect.objectContaining({
-      act: { kind: "work_finished", workId: id }, authorizedEpoch: null,
-    })]);
+    expect(Object.values(journal?.entries ?? {})).toEqual([expect.objectContaining({ act: { kind: "work_finished", workId: id }, authorizedEpoch: null })]);
     expect(await db.get(STUDIO_OPEN_WORK_INDEX_PATH)).not.toBeNull();
   });
-
+  test("work queued under a released hold journals its settlement under that epoch, with no release membership", async () => {
+    const { rt, db } = await setup();
+    await setHold(db, released);
+    const [id] = await advanceWork(rt, address, act, { expectedEpoch: holdId, starts });
+    expect((await runStudioDeliveryWork(rt, address, id!, { runner: "runner" })).state).toBe("finished");
+    const entries = Object.values((await readStudioActJournal(db, address))?.entries ?? {});
+    expect(entries).toEqual([expect.objectContaining({ act: { kind: "work_finished", workId: id }, authorizedEpoch: holdId })]);
+    expect(entries[0]).not.toHaveProperty("releaseHoldId");
+  });
+  test("superseded work settles without a journal act", async () => {
+    const { rt, db } = await setup();
+    const [id] = await advanceStudioDeliveryWork(rt, address, act);
+    run = async () => { throw new StudioDeliverySuperseded(); };
+    expect((await runStudioDeliveryWork(rt, address, id!, { runner: "runner" })).state).toBe("superseded");
+    expect(await readStudioActJournal(db, address)).toBeNull();
+  });
   test("replayed acts queue once and restart old queued work", async () => {
     const { rt, calls, advance } = await setup();
     const first = await advanceStudioDeliveryWork(rt, address, act);
@@ -276,14 +289,12 @@ describe("delivery work", () => {
     const specification = `${hostedProductionPath(address.accountId, address.productionId)}/inputs/master-specification`;
     await db.transaction(async (tx) => tx.set(specification, { revision: 1 }));
     let selections = 0;
-    const moved = {
-      masters: async (selecting: StudioRuntime) => {
+    const moved = { masters: async (selecting: StudioRuntime) => {
       await selecting.db.get(specification);
       selections++;
       await db.transaction(async (tx) => tx.set(specification, { revision: 2 }));
       return { inputDigest };
-      }, package: async () => null
-    };
+    }, package: async () => null };
     await expect(advanceWork(rt, address, { kind: "again", stageId: "master-spec", person }, { starts: moved, expectedWorkId: id! })).rejects.toThrow("view_changed");
     expect(selections).toBe(1);
     expect(await readLatestStudioDeliveryWork(db, address, "masters")).toMatchObject({ workId: id, inputDigest: digest, state: "failed" });
@@ -344,19 +355,13 @@ describe("delivery work", () => {
     const slow = Promise.withResolvers<void>();
     const firstStarted = Promise.withResolvers<void>();
     let starts = 0;
-    const dispatching = {
-      ...rt, delivery: {
-        ...rt.delivery!, jobs: {
-          start: async ({ workId }: { workId: string }) => {
+    const dispatching = { ...rt, delivery: { ...rt.delivery!, jobs: { start: async ({ workId }: { workId: string }) => {
       const mine = ++starts;
       if (mine === 1) { firstStarted.resolve(); await slow.promise; }
       const result = await runStudioDeliveryWork(dispatching, address, workId, { runner: `job-${mine}` });
       settled.push(`${mine}:${result.state}:${result.runner}`);
       return true;
-          }
-        }
-      }
-    } as StudioRuntime;
+    } } } } as StudioRuntime;
     const first = advanceStudioDeliveryWork(dispatching, address, act);
     await firstStarted.promise;
     // The first dispatch is still waiting when its claim lapses: a later advance starts the same work id, and that job runs it to the end.
@@ -398,12 +403,10 @@ describe("delivery work", () => {
     const { rt, db } = await setup();
     await setHold(db, released);
     const resume = { kind: "resume", holdId, person, entries: [{ kind: "masters", inputDigest: digest, prior: null }] } as const;
-    const [id] = await advanceWork(rt, address, resume, {
-      expectedEpoch: holdId, starts: {
+    const [id] = await advanceWork(rt, address, resume, { expectedEpoch: holdId, starts: {
       masters: async () => ({ inputDigest: digest }),
       package: async () => { throw new Error("unreviewed package was evaluated"); },
-      }
-    });
+    } });
     expect(id).toBeDefined();
     expect(await readLatestStudioDeliveryWork(db, address, "masters")).toMatchObject({ workId: id, epoch: holdId });
   });

@@ -6,11 +6,12 @@ import { MemoryGcsStorageDriver } from "../../../packages/core/src/gcs-driver.ts
 import { MemoryStateDatabase } from "../../../packages/pipeline/src/hosted/memory-state.ts";
 import { hostedProductionPath } from "../../../packages/pipeline/src/hosted/production-state.ts";
 import { readStudioActJournal } from "../../../packages/pipeline/src/hosted/studio/act-journal-store.ts";
-import { readLatestStudioDeliveryWork, advanceStudioDeliveryWork } from "../../../packages/pipeline/src/hosted/studio/delivery/work.ts";
+import { readLatestStudioDeliveryWork, advanceStudioDeliveryWork, StudioDeliveryFailure } from "../../../packages/pipeline/src/hosted/studio/delivery/work.ts";
 import { studioLiveHeadPath } from "../../../packages/pipeline/src/hosted/studio/live-feed.ts";
 import { STUDIO_ADMISSION, STUDIO_STATE_FORMAT } from "../../../packages/pipeline/src/hosted/studio/kind.ts";
 import type { StudioRuntime } from "../../../packages/pipeline/src/hosted/studio/contract.ts";
 import { readStudioDeliveryJobArguments, runStudioDeliveryJob } from "../server/delivery-job.ts";
+import { STUDIO_RESUME_HOLD_FORMAT, studioResumeHoldPath, StudioWorkStopped } from "../../../packages/pipeline/src/hosted/studio/resume-hold.ts";
 import * as mediaJob from "../server/media-job.ts";
 
 const address = { accountId: "account", productionId: "production" };
@@ -39,7 +40,7 @@ test("delivery arguments reject wrong shapes, ids and excessive lengths", () => 
   expect(readStudioDeliveryJobArguments(["--check"])).toBe("check");
   expect(readStudioDeliveryJobArguments(["--canary"])).toBe("canary");
   const args = ["--account", "account", "--production", "production", "--work", `dw_${"a".repeat(64)}`];
-  expect(readStudioDeliveryJobArguments(args)).toEqual({ address, workId: args[5] });
+  expect(readStudioDeliveryJobArguments(args)).toEqual({ address, workId: args[5]! });
   for (const invalid of [[], ["--check", "extra"], [...args.slice(0, 5), "dw_bad"], [args[0]!, "x".repeat(501), ...args.slice(2)], [...args.slice(0, 3), "", ...args.slice(4)]]) {
     expect(() => readStudioDeliveryJobArguments(invalid)).toThrow();
   }
@@ -61,6 +62,29 @@ test("the entry settles work, commits its journal and flushes the live feed", as
     expect(Object.values((await readStudioActJournal(w.db, address))?.entries ?? {}).map((entry) => entry.act)).toEqual([{ kind: "work_finished", workId: w.id }]);
     expect(await w.db.get(studioLiveHeadPath(address))).not.toBeNull();
     expect(await runStudioDeliveryJob({ ...env, CLOUD_RUN_EXECUTION: "second-runner" }, w.args, w.injection)).toBe(0);
+  } finally { await rm(w.dir, { recursive: true, force: true }); }
+});
+
+test("work this run settled as failed exits 1 and still journals its completion", async () => {
+  const w = await queued();
+  try {
+    const execute = { ...success, masters: async (): Promise<never> => { throw new StudioDeliveryFailure("store_failed", "the store refused"); } };
+    expect(await runStudioDeliveryJob(env, w.args, { ...w.injection, execute })).toBe(1);
+    expect(await readLatestStudioDeliveryWork(w.db, address, "masters")).toMatchObject({ workId: w.id, state: "failed", failure: { code: "store_failed" } });
+    expect(Object.values((await readStudioActJournal(w.db, address))?.entries ?? {}).map((entry) => entry.act)).toEqual([{ kind: "work_finished", workId: w.id }]);
+  } finally { await rm(w.dir, { recursive: true, force: true }); }
+});
+
+test("a production held by a pause stops the run with an error and writes nothing", async () => {
+  const w = await queued();
+  try {
+    await w.db.transaction(async (tx) => tx.set(studioResumeHoldPath(address), {
+      format: STUDIO_RESUME_HOLD_FORMAT, holdId: "03f16684-cb07-4897-82d8-0dbba29f369c", archivedAt: "2026-01-01T00:00:00.000Z", archivedBy: { kind: "person", accountId: address.accountId },
+      source: { kind: "pause_act", id: "pause" }, state: "held",
+    }));
+    await expect(runStudioDeliveryJob(env, w.args, w.injection)).rejects.toBeInstanceOf(StudioWorkStopped);
+    expect((await readLatestStudioDeliveryWork(w.db, address, "masters"))?.state).toBe("queued");
+    expect(await readStudioActJournal(w.db, address)).toBeNull();
   } finally { await rm(w.dir, { recursive: true, force: true }); }
 });
 

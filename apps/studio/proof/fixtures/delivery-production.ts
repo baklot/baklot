@@ -184,7 +184,7 @@ export async function reviseDeliveryMasterSpec(world: Seeded, id: "16x9" | "soun
 }
 
 /** Store genuine picture and sound bytes and bind their revisions to the current editorial inputs. */
-export async function writeDeliveryFixturePrograms(world: Seeded, local: StudioLocalStack): Promise<{ frames: number; fps: number; written: Record<string, Uint8Array> }> {
+export async function writeDeliveryFixturePrograms(world: Seeded, local: StudioLocalStack): Promise<{ frames: number; fps: number }> {
   const media = local.deps.media;
   if (!media) throw new Error("delivery fixture needs the local media store");
   const timeline = await readStudioArtifact(world.db, { ...ADDRESS, artifactId: "timeline" });
@@ -194,7 +194,6 @@ export async function writeDeliveryFixturePrograms(world: Seeded, local: StudioL
     - parsed.value.transitions.filter((item) => item.method === "dissolve").reduce((sum, item) => sum + item.frames, 0);
   const fps = parsed.value.fps;
   if (frames !== 90 || fps !== 30) throw new Error(`delivery fixture expected 90 frames at 30 fps, got ${frames} at ${fps}`);
-  const written: Record<string, Uint8Array> = {};
   const directory = await mkdtemp(join(tmpdir(), "delivery-fixture-"));
   try {
     const picture = join(directory, "finished.mp4"), sound = join(directory, "mix.wav");
@@ -216,12 +215,11 @@ export async function writeDeliveryFixturePrograms(world: Seeded, local: StudioL
         return { artifactId: id, revision: item.revision, digest: item.digest };
       });
       const bytes = new Uint8Array(await readFile(file));
-      written[artifactId] = bytes;
       const actual = await withArtifactScope({ untilMs: Date.now() + 60_000 }, () => media.store.put({ ...ADDRESS, unitId: "cut", operation: "delivery-fixture" }, bytes, mime));
       const previous = await readStudioArtifact(world.db, { ...ADDRESS, artifactId });
       await writeStudioArtifact(world.db, { ...ADDRESS, artifactId, type: artifactId, baseRevision: previous?.revision.revision ?? null, content: null, digest: actual.digest, author: { kind: "system", component: "delivery-fixture" }, origin: "transform", inputs, inputDigest: binding.digest, summary: `Fixture ${artifactId}` }, { clock });
     }
-    return { frames, fps, written };
+    return { frames, fps };
   } finally {
     await rm(directory, { recursive: true, force: true });
   }

@@ -235,11 +235,9 @@ export async function advanceStudioDeliveryWork(rt: StudioRuntime, address: Stud
       const existing = await readRecord(tx, address, id);
       if (existing) return { id, start: false, queued: false, answer: act.kind === "again", claim: null };
       const claim = dispatchClaim(now);
-      const value = checked({
-        schemaVersion: 1, format: "studio-delivery-work-v1", workId: id, productionId: address.productionId, kind,
+      const value = checked({ schemaVersion: 1, format: "studio-delivery-work-v1", workId: id, productionId: address.productionId, kind,
         startedBy: { kind: act.kind === "state" ? "version" : act.kind, id: actId(act), at: stamp, person: act.person ?? null }, attempt,
-        inputDigest: candidate.inputDigest, epoch, state: "queued", lease: claim, runner: null, outputs: null, failure: null, queuedAt: stamp, updatedAt: stamp, finishedAt: null
-      });
+        inputDigest: candidate.inputDigest, epoch, state: "queued", lease: claim, runner: null, outputs: null, failure: null, queuedAt: stamp, updatedAt: stamp, finishedAt: null });
       if (same && (previous.epoch ?? null) !== epoch && (previous.state === "queued" || previous.state === "running")) {
         tx.set(recordPath(address, previous.workId), checked({ ...previous, state: "superseded" }));
       }
