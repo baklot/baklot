@@ -884,6 +884,12 @@ async function projectOnce(rt: StudioRuntime, address: StudioAddress, person: St
       const work = await readStudioDeliveryWorkView(db, address, definition.id === "master-spec" ? "masters" : "package", { now: (rt.clock ?? Date.now)(), timeZone: options.timeZone });
       deliveryWork = { state: work.state, workId: work.workId };
     }
+    if (selected === definition.id && definition.id === "archive") {
+      // The page offers Make an audit export only while no export is being made, so the latest export's state is part of what the page was read from.
+      const { readStudioExportState } = await import("./delivery/work.ts");
+      const exported = await readStudioExportState(db, address, (rt.clock ?? Date.now)());
+      deliveryWork = { state: exported.state, workId: exported.work?.workId ?? null };
+    }
     return {
       definition, notApplicable, binding, artifacts, source: source.source, callsHead, watchCallsHead, calls,
       notesHead: selected === definition.id ? notesHead : null, notes, decisionStage, decisionView, current, engine, version, status, deliveryWork,

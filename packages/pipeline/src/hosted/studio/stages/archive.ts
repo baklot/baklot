@@ -7,7 +7,7 @@ import type { StudioAddress } from "../controller-core.ts";
 import { studioArtifactIndexPath, studioArtifactPointerPath, studioArtifactRevisionPath, type StudioArtifactIndex } from "../contract.ts";
 import { readStudioDeliveryLinkItems } from "../delivery/links.ts";
 import { readStudioReleaseState } from "../delivery/release.ts";
-import { readStudioWorkFence } from "../resume-hold.ts";
+import type { StudioExportState } from "../delivery/work.ts";
 import { loadStudioStageRegistry } from "../stage-registry.ts";
 import {
   STUDIO_DELIVERY_MEMBER_WHY, STUDIO_DELIVERY_NO_SIGNER_WHY, studioNothingMade, studioStagePatternMatches,
@@ -131,16 +131,10 @@ function reasonOf(record: DeliveryWork, all: readonly DeliveryWork[]): "for the 
   return first.startedBy.kind === "decision" ? "for the release" : "on request";
 }
 
-type ExportState = "none" | "running" | "stale" | "failed" | "finished";
-async function exportState(db: StateDatabase, address: StudioAddress, now: number): Promise<{ readonly state: ExportState; readonly work: DeliveryWork | null }> {
+async function exportState(db: StateDatabase, address: StudioAddress, now: number): Promise<{ readonly state: StudioExportState; readonly work: DeliveryWork | null }> {
   // Delivery work imports the stage registry, so loading it eagerly creates a registry cycle (as package.ts does).
-  const { readLatestStudioDeliveryWork, studioDeliveryWorkRetryable } = await import("../delivery/work.ts");
-  const work = await readLatestStudioDeliveryWork(db, address, "export");
-  if (work === null) return { state: "none", work };
-  if (work.state === "failed") return { state: "failed", work };
-  if (work.state === "finished") return { state: "finished", work };
-  const epoch = work.state === "superseded" ? null : (await readStudioWorkFence(db, address)).epoch;
-  return { state: studioDeliveryWorkRetryable(work, now, epoch) ? "stale" : "running", work };
+  const { readStudioExportState } = await import("../delivery/work.ts");
+  return readStudioExportState(db, address, now);
 }
 
 function failureLine(work: DeliveryWork): string {

@@ -135,6 +135,16 @@ function failureLine(failure: NonNullable<DeliveryWork["failure"]>): string {
     default: return failure.detail;
   }
 }
+export type StudioExportState = "none" | "running" | "stale" | "failed" | "finished";
+/** Where the latest audit export stands. The Archive page words it and its view digest keys it, so a page that was read before the state moved meets view_changed. */
+export async function readStudioExportState(db: Reader, address: StudioAddress, now: number): Promise<{ readonly state: StudioExportState; readonly work: DeliveryWork | null }> {
+  const work = await readLatestStudioDeliveryWork(db, address, "export");
+  if (work === null) return { state: "none", work };
+  if (work.state === "failed") return { state: "failed", work };
+  if (work.state === "finished") return { state: "finished", work };
+  const epoch = work.state === "superseded" ? null : (await readStudioWorkFence(db, address)).epoch;
+  return { state: studioDeliveryWorkRetryable(work, now, epoch) ? "stale" : "running", work };
+}
 export async function readStudioDeliveryWorkView(db: Reader, address: StudioAddress, kind: "masters" | "package", options: { readonly now: number; readonly timeZone: string }): Promise<StudioDeliveryWorkView> {
   const work = await readLatestStudioDeliveryWork(db, address, kind);
   const subject = kind === "masters" ? "master" : "handoff";
