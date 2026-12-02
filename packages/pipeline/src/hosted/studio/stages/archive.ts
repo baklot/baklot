@@ -10,7 +10,7 @@ import { readStudioReleaseState } from "../delivery/release.ts";
 import { readStudioWorkFence } from "../resume-hold.ts";
 import { loadStudioStageRegistry } from "../stage-registry.ts";
 import {
-  studioNothingMade, studioStagePatternMatches,
+  STUDIO_DELIVERY_MEMBER_WHY, STUDIO_DELIVERY_NO_SIGNER_WHY, studioNothingMade, studioStagePatternMatches,
   type StudioDeliveryExport, type StudioDeliveryFile, type StudioStageFile, type StudioStageMeasurement, type StudioStageStatus,
 } from "../stage-view.ts";
 import type { StudioStageModule } from "./generic.ts";
@@ -28,7 +28,6 @@ interface LedgerRow {
 /** The export a person reads back for its file list is bounded: the page reads it whole. */
 const EXPORT_READ_LIMIT = 64 * 1024 * 1024;
 const CHUNK = 25;
-const MEMBER_LINE = "Only the owner of this production can get a link to an audit export or make one.";
 const NONE_YET = "No audit export has been made yet.";
 const BEING_MADE = "The audit export is being made.";
 const NOT_STARTED = "The studio could not start making the audit export. Make again starts it.";
@@ -263,7 +262,8 @@ export const stage: StudioStageModule = {
         release: { line: "", current: release.state === "current" }, files, links, owner, timeline: null, again,
         exportable: owner && (current.state === "none" || current.state === "failed" || current.state === "finished"),
         note: latest === null ? null : `Kept: ${grouped(latest.outputs.counts.files)} files, ${grouped(latest.outputs.counts.fileBytes)} bytes. Nothing is deleted: no retention rule is set.`,
-        archive: { exports, line: waiting ?? (finished.length === 0 ? NONE_YET : null), memberLine: owner ? null : MEMBER_LINE },
+        why: !owner ? STUDIO_DELIVERY_MEMBER_WHY.archive : finished.length === 0 ? (waiting ?? NONE_YET) : rt.delivery?.signer == null ? STUDIO_DELIVERY_NO_SIGNER_WHY : null,
+        archive: { exports, line: waiting ?? (finished.length === 0 ? NONE_YET : null) },
       },
     };
   },

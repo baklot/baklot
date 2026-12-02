@@ -241,9 +241,14 @@ export interface StudioDeliveryArchive {
   readonly exports: readonly StudioDeliveryExport[];
   /** The sentence printed beside the Make an audit export button: none made yet, being made, could not be made. Null when there is nothing to say. */
   readonly line: string | null;
-  /** What a member reads in place of the export controls; null for the owner. */
-  readonly memberLine: string | null;
 }
+/** The sentence a member reads in `delivery.why`, in place of any link or export control. One home for the words: the stage modules and the member projection print these. */
+export const STUDIO_DELIVERY_MEMBER_WHY = {
+  destinations: "Only the owner of this production can get a link to these files.",
+  archive: "Only the owner of this production can get a link to an audit export or make one.",
+} as const;
+/** Why nothing is linkable when the studio has no signer, for the owner. */
+export const STUDIO_DELIVERY_NO_SIGNER_WHY = "The studio cannot make links here, so no file has Get a link.";
 export interface StudioDeliveryExport {
   readonly number: number;
   readonly workId: string;
