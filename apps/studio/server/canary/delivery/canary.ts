@@ -5,10 +5,13 @@ import { join } from "node:path";
 import { IsolatedMediaClient, isolatedStudioMediaProbe, type IsolatedMediaClientOptions } from "../../../../../packages/bridge/src/isolated-media.ts";
 import { MemoryGcsStorageDriver } from "../../../../../packages/core/src/gcs-driver.ts";
 import { destroyPrivateArtifactCacheRoot, GcsArtifactStore, withArtifactScope } from "../../../../../packages/core/src/gcs-store.ts";
-import { validateStudioGateRelease } from "../../../../../packages/core/src/studio/gate-release.ts";
+import { validateStudioGateRelease, type StudioGateRelease } from "../../../../../packages/core/src/studio/gate-release.ts";
 import { readStudioArtifact } from "../../../../../packages/pipeline/src/hosted/studio/artifact-store.ts";
 import { MemoryStateDatabase } from "../../../../../packages/pipeline/src/hosted/memory-state.ts";
 import type { StateDatabase } from "../../../../../packages/pipeline/src/hosted/production-state.ts";
+import { buildStudioAuditExport } from "../../../../../packages/pipeline/src/hosted/studio/delivery/archive.ts";
+import { checkStudioAuditExportMedia } from "../../../../../packages/pipeline/src/hosted/studio/delivery/archive-check.ts";
+import { studioStoredBytesOf } from "../../../../../packages/pipeline/src/hosted/studio/delivery/stored-bytes.ts";
 import { advanceStudioDeliveryWork, runStudioDeliveryWork } from "../../../../../packages/pipeline/src/hosted/studio/delivery/work.ts";
 import { createStudioMediaStore, STUDIO_MEDIA_PREFIX } from "../../../../../packages/pipeline/src/hosted/studio/media-store.ts";
 import { STUDIO_MAX_CLOCK_SKEW_MS } from "../../clock.ts";
@@ -17,7 +20,9 @@ import { studioDeliveryJobRuntimeOf } from "../../delivery-runtime.ts";
 /**
  * The deployed delivery job's canary: a picture master and a sound master made from committed seeds (see
  * `delivery-canary-seeds.ts`, which regenerates them), through the job's own runtime, with the live inspection worker.
- * It writes to a memory database and a memory bucket only, and each master must match its own specification.
+ * It writes to a memory database and a memory bucket only, and each master must match its own specification. It then builds the audit export of
+ * that production, in memory, and checks every file the export names against the bucket: the export engine runs on the deployed image with no
+ * network and no new write site.
  */
 
 const BUCKET = "studio-canary-media";
@@ -83,8 +88,16 @@ export function assertMasterMatches(medium: Medium, spec: Record<string, unknown
   }
 }
 
+/** The production's audit export is built from what the masters job left, in memory, and every file it names is found in the bucket at the digest it names. */
+async function exportFixture(medium: Medium, db: StateDatabase, driver: MemoryGcsStorageDriver, address: CanarySeed["address"], release: StudioGateRelease): Promise<void> {
+  const built = await buildStudioAuditExport(db, address, { release });
+  const check = await checkStudioAuditExportMedia(studioStoredBytesOf(driver, BUCKET), built.value);
+  if (check.files === 0) fail(`the ${medium} export names no file`);
+  if (check.mismatched.length > 0 || check.missing.length > 0) fail(`the ${medium} export names ${check.mismatched.length} files that do not match and ${check.missing.length} that are missing`);
+}
+
 /** The masters job runs from the committed seed with the live worker, and the master matches its specification. */
-async function masterFixture(medium: Medium, inspection: IsolatedMediaClientOptions): Promise<void> {
+async function masterFixture(medium: Medium, inspection: IsolatedMediaClientOptions, exported: () => void): Promise<void> {
   const directory = new URL(`./${medium}/`, import.meta.url);
   const seed = readSeed(JSON.parse(await readFile(new URL("seed.json", directory), "utf8")));
   const release = validateStudioGateRelease(seed.release);
@@ -123,6 +136,10 @@ async function masterFixture(medium: Medium, inspection: IsolatedMediaClientOpti
       if (!spec) fail(`the ${medium} seed has no specification for ${output.deliverableId}`);
       assertMasterMatches(medium, record(spec.content, "specification"), record(output.facts, "facts"), output.files);
       await Promise.all(tracked);
+      try {
+        await exportFixture(medium, db, driver, seed.address, release.value);
+        exported();
+      } catch (error) { console.error(JSON.stringify({ event: "studio_delivery_canary_failure", medium, stage: "export", message: error instanceof Error ? error.message : String(error) })); }
     });
   } finally {
     await store.dispose?.();
@@ -135,10 +152,12 @@ async function masterFixture(medium: Medium, inspection: IsolatedMediaClientOpti
 export async function runDeliveryCanary(inspectionUrl: string, options: IsolatedMediaClientOptions = {}): Promise<0 | 1> {
   const inspection = options.localRunner === undefined ? { ...options, decoderServiceUrl: inspectionUrl } : options;
   const results: Record<Medium, "pass" | "fail"> = { picture: "fail", sound: "fail" };
+  const exportResults: Record<Medium, "pass" | "fail"> = { picture: "fail", sound: "fail" };
   for (const medium of MEDIUMS) {
-    try { await masterFixture(medium, inspection); results[medium] = "pass"; }
+    try { await masterFixture(medium, inspection, () => { exportResults[medium] = "pass"; }); results[medium] = "pass"; }
     catch (error) { console.error(JSON.stringify({ event: "studio_delivery_canary_failure", medium, message: error instanceof Error ? error.message : String(error) })); }
   }
-  console.log(JSON.stringify({ event: "studio_delivery_canary", picture: results.picture, sound: results.sound }));
-  return results.picture === "pass" && results.sound === "pass" ? 0 : 1;
+  const exported = exportResults.picture === "pass" && exportResults.sound === "pass" ? "pass" : "fail";
+  console.log(JSON.stringify({ event: "studio_delivery_canary", picture: results.picture, sound: results.sound, export: exported }));
+  return results.picture === "pass" && results.sound === "pass" && exported === "pass" ? 0 : 1;
 }

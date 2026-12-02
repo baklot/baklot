@@ -1,4 +1,4 @@
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import type { DeliveryWork } from "../../../../packages/core/src/studio/delivery-work.ts";
 import { productionBudgetPath, type Budget } from "../../../../packages/pipeline/src/hosted/budget-state.ts";
 import { hostedAccountKey, hostedActionPath, type Action } from "../../../../packages/pipeline/src/hosted/production-state.ts";
@@ -6,6 +6,7 @@ import { readStudioActJournal } from "../../../../packages/pipeline/src/hosted/s
 import { readStudioArtifact } from "../../../../packages/pipeline/src/hosted/studio/artifact-store.ts";
 import { studioDigest } from "../../../../packages/pipeline/src/hosted/studio/contract.ts";
 import { readStudioProductionView } from "../../../../packages/pipeline/src/hosted/studio/controller.ts";
+import { buildStudioAuditExport } from "../../../../packages/pipeline/src/hosted/studio/delivery/archive.ts";
 import { studioPackageCheckPassed } from "../../../../packages/pipeline/src/hosted/studio/delivery/package-check.ts";
 import { StudioDeliveryClaimLost } from "../../../../packages/pipeline/src/hosted/studio/delivery/work.ts";
 import { loadStudioLayers } from "../../../../packages/pipeline/src/hosted/studio/effective.ts";
@@ -409,6 +410,29 @@ export async function run(stack: LaneStack): Promise<readonly string[]> {
     const freeze = await world.db.get<{ decisionId: string }>(studioSharedFreezePath(ADDRESS));
     requireThat(first && freeze?.decisionId === first.decisionId, "release did not write its shared freeze");
     lines.push(`released with passkey ${credential}, decision ${first.decisionId}; freeze written`);
+
+    // Recording the release queued one audit export. The delivery job reads the stored bytes itself, so it finishes, and a second build of the same state is the same file.
+    const auditExport = await finishedWork(() => readLatestStudioDeliveryWork(world.db, ADDRESS, "export"), null, "the audit export of the release");
+    requireThat(auditExport.outputs?.kind === "export" && auditExport.outputs.number === 1 && auditExport.outputs.check.files > 0
+      && auditExport.outputs.check.mismatched.length === 0 && auditExport.outputs.check.missing.length === 0, `the audit export did not check every file: ${JSON.stringify(auditExport.outputs)}`);
+    const rebuilt = await buildStudioAuditExport(world.db, ADDRESS, { release: world.release });
+    requireThat(rebuilt.digest === auditExport.outputs.digest, `a second build of the same state is another file: ${rebuilt.digest} against ${auditExport.outputs.digest}`);
+    lines.push("audit export 1 made for the release: every file matches; same state, same digest");
+
+    // A link to the 16x9 master: the studio path answers 302 to the stack's own loopback address, and what that serves is the manifest's file.
+    const linkable = await stageJson<StudioStageView>(page, `${root}/stages/destinations`);
+    const master = linkable.delivery?.files.find((file) => file.key === "master:16x9");
+    requireThat(master?.linkable === true, `the 16x9 master is not linkable after the release: ${JSON.stringify(linkable.delivery)}`);
+    const madeLink = await post(page, `${root}/delivery/links`, { stageId: "destinations", viewDigest: linkable.viewDigest, file: "master:16x9" });
+    const linkPath = (madeLink.body as { path?: unknown }).path;
+    requireThat(madeLink.status === 200 && typeof linkPath === "string", `the link was not made: HTTP ${madeLink.status} ${JSON.stringify(madeLink.body)}`);
+    const opened = await page.request.get(`${local.origin}${linkPath}`, { maxRedirects: 0 });
+    const location = opened.headers()["location"];
+    requireThat(opened.status() === 302 && location !== undefined && new URL(location).hostname === "127.0.0.1", `the link did not redirect to the loopback signer: HTTP ${opened.status()} ${location}`);
+    const downloaded = Buffer.from(await (await fetch(location)).arrayBuffer());
+    const downloadedDigest = `sha256:${createHash("sha256").update(downloaded).digest("hex")}`;
+    requireThat(master.digest === downloadedDigest, `the link served other bytes than the release names: ${downloadedDigest} against ${master.digest}`);
+    lines.push(`link to the 16x9 master downloaded ${downloaded.byteLength} bytes matching ${downloadedDigest}`);
 
     const inspection = world.release.instruments["package-inspection"];
     requireThat(inspection !== undefined, "package-inspection release entry is missing");

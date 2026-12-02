@@ -9,6 +9,7 @@ import type { DeliveryWork } from "../../../packages/core/src/studio/delivery-wo
 import { FirestoreStateDatabase } from "../../../packages/pipeline/src/hosted/firestore-state.ts";
 import type { StateDatabase } from "../../../packages/pipeline/src/hosted/production-state.ts";
 import type { StudioAddress } from "../../../packages/pipeline/src/hosted/studio/controller-core.ts";
+import { studioStoredBytesOf } from "../../../packages/pipeline/src/hosted/studio/delivery/stored-bytes.ts";
 import { runStudioDeliveryWork } from "../../../packages/pipeline/src/hosted/studio/delivery/work.ts";
 import { withStudioLiveFeed } from "../../../packages/pipeline/src/hosted/studio/live-feed.ts";
 import type { StudioMediaStore } from "../../../packages/pipeline/src/hosted/studio/media-ports.ts";
@@ -90,7 +91,8 @@ export async function runStudioDeliveryJob(env: Readonly<Record<string, string |
     const rt = studioDeliveryJobRuntimeOf({ db, clock, store: mediaStore, client, track: (run) => running.push(run), ...(injected.release === undefined ? {} : { release: injected.release }) });
     const record = await withArtifactScope({ untilMs: Date.now() + DELIVERY_JOB_TIMEOUT_MS }, async () => {
       try {
-        return await runStudioDeliveryWork(rt, parsed.address, parsed.workId, { runner: settings.runner, ...(injected.execute === undefined ? {} : { execute: injected.execute }) });
+        // The job reads stored bytes to check them (an audit export) and has no way to sign: `bytes` can stat and hash, nothing more.
+        return await runStudioDeliveryWork(rt, parsed.address, parsed.workId, { runner: settings.runner, bytes: studioStoredBytesOf(driver, settings.bucket), ...(injected.execute === undefined ? {} : { execute: injected.execute }) });
       } finally {
         while (running.length > 0) await Promise.all(running.splice(0));
       }
