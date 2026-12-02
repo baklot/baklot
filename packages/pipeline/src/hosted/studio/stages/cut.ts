@@ -33,8 +33,8 @@ export async function editorialReviewSource(rt: StudioRuntime, address: StudioAd
     : await editorialRenderFor(rt.db, address, "cut", version);
   const program = render?.state === "finished" ? render.outcome?.outputs.find((output) => output.name === "program") : null;
   if (!program) return null;
-  const audio = stageId === "sound-edit" ? render?.outcome?.outputs.find((output) => output.name === "audio" && output.mediaType === "audio/mp4") : null;
-  return cutReviewSource(model, { productionId: address.productionId, digest: program.digest, ...(audio ? { audio: audio.digest } : {}) }, stageId, version);
+  const audio = stageId === "sound-edit" && model.medium === "picture" ? render?.outcome?.outputs.find((output) => output.name === "audio" && output.mediaType === "audio/mp4") : null;
+  return cutReviewSource(model, { productionId: address.productionId, digest: program.digest, mediaType: program.mediaType, ...(audio ? { audio: audio.digest } : {}) }, stageId, version);
 }
 
 export async function editorialMade(ctx: StudioStageContext): Promise<StudioStageMade> {
@@ -87,6 +87,14 @@ export async function editorialMade(ctx: StudioStageContext): Promise<StudioStag
     ? await editorialRenderFor(ctx.rt.db, ctx.address, own, agent.candidate.candidateId)
     : await editorialRenderFor(ctx.rt.db, ctx.address, "cut", version);
   if ((ctx.definition.id === "sound-edit" || ctx.definition.id === "cut-review") && version > 1 && model && render?.state === "finished") {
+    if (ctx.binding.medium === "audio") {
+      // The consent fence depends on the stage registry; loading it here avoids a registry initialization cycle.
+      const { studioConsentCovered } = await import("../audio/consent-fence.ts");
+      const previous = await readStudioArtifact(ctx.rt.db, { ...ctx.address, artifactId: "edit-decision", revision: version - 1 });
+      if (previous === null || !(await studioConsentCovered(ctx.rt, ctx.address, {
+        refs: [{ artifactId: "edit-decision", revision: previous.revision.revision, digest: previous.revision.digest }], digests: [],
+      }))) return withEditorialRender({ ...player, blocks }, render);
+    }
     const currentRender = render;
     const previous = await cutModelOfVersion(ctx.rt.db, ctx.address, version - 1);
     const prior = await editorialRenderFor(ctx.rt.db, ctx.address, "cut", version - 1);

@@ -60,7 +60,8 @@ export function studioProducePolicyGates(input: { readonly medium: "picture" | "
  const route = studioReviewGateRoute(input.release, input.confirmed);
  if (input.medium !== "picture" && input.medium !== "audio") throw new Error("invalid production medium");
  const audio = [produceGate("audio", "technical", ["instrument"]), produceGate("audio", "review", ["agent"])];
- if (input.medium === "audio") return audio;
+ // A sound-only production has no shots, but its edit still locks and its finishing still assembles: the cut unit has both gates, with no agent read (the agent evidence is picture-only).
+ if (input.medium === "audio") return [...audio, produceGate("cut", "cut_lock", ["instrument", "human"], "cut"), produceGate("cut", "assembly", ["instrument"])];
  return [
   produceGate("shot", "still", ["instrument", "human"], "still"),
   produceGate("shot", "technical", ["instrument"]),
@@ -86,12 +87,11 @@ export function studioJoinPolicyGates(): readonly StudioPolicyGateRecord[] {
 export async function upgradeStudioCutPolicy(db: StateDatabase, address: StudioAddress, expectedEpoch: string | null, clock?: () => number): Promise<void> {
  const commission = await readStudioCommission(db, address);
  // Productions predating commission records are picture, as in productionMedium().
- if (commission !== null && commission.medium !== "picture") return;
  const policy = await readStudioPolicy(db, address);
  const gates = policy.gates.map((gate) => gate.station === "produce" && gate.gate === "review"
   && (gate.unitKind === "passage" || gate.unitKind === "bridge") && !gate.authorities.includes("human")
   ? { ...gate, authorities: [...gate.authorities, "human" as const], humanStage: "take" as const, minimumHumanApprovals: 1 } : gate);
- const missing = studioProducePolicyGates({ medium: "picture", confirmed: {} })
+ const missing = studioProducePolicyGates({ medium: commission?.medium ?? "picture", confirmed: {} })
   .filter((gate) => (gate.unitKind === "cut" || gate.unitKind === "passage" || gate.unitKind === "bridge") && !gates.some((existing) => existing.unitKind === gate.unitKind && existing.gate === gate.gate));
  if (missing.length === 0 && gates.every((gate, index) => gate === policy.gates[index])) return;
  const next = { ...policy, version: policy.version + 1, gates: [...gates, ...missing] };

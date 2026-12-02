@@ -159,13 +159,13 @@ async function generation(db: MemoryStateDatabase, artifactId: string, type: "vo
   tx.create(hostedOperationPath(ADDRESS.accountId, id), operation);
   tx.create(hostedActionPath(ADDRESS.accountId, actionId), action);
  });
- await writeStudioArtifact(db, {
+ await writeStudioArtifact(db, { lineage: { from: "no_recording_content" },
   ...ADDRESS, artifactId, type, baseRevision: null, content: null, digest, author, origin: "generation", summary: "Recorded narration", inputDigest: digest, operationId: id,
   generator: { provider: VOICE.provider, model: "test-model", parametersDigest: digest, promptDigest: digest, catalogRevision: digest },
  }, { clock });
 }
 async function transform(db: MemoryStateDatabase, id: string, sourceId: string, sourceDigest = digest): Promise<void> {
- await writeStudioArtifact(db, { ...ADDRESS, artifactId: id, type: "voice-take", baseRevision: null, content: null, digest, author, origin: "transform", summary: "Kept narration", inputDigest: digest, inputs: [{ artifactId: sourceId, revision: 1, digest: sourceDigest }] }, { clock });
+ await writeStudioArtifact(db, { lineage: { from: "sources", refs: [{ artifactId: sourceId, revision: 1, digest: sourceDigest }] }, ...ADDRESS, artifactId: id, type: "voice-take", baseRevision: null, content: null, digest, author, origin: "transform", summary: "Kept narration", inputDigest: digest, inputs: [{ artifactId: sourceId, revision: 1, digest: sourceDigest }] }, { clock });
 }
 async function snapshots(db: MemoryStateDatabase, types: readonly ArtifactType[] = ["voice-take"]) {
  return loadStudioArtifacts(db, ADDRESS, types);
@@ -211,7 +211,7 @@ describe("voice facts loaded from revision lineage", () => {
    tx.create(hostedArtifactPath(ADDRESS.accountId, changedBytes), { digest: changedBytes, mediaType: "audio/wav", bytes: 128, verifiedAtMs: NOW });
    tx.create(hostedArtifactProductionGrantPath(ADDRESS.accountId, changedBytes, ADDRESS.productionId), { digest: changedBytes, productionId: ADDRESS.productionId });
   });
-  await writeStudioArtifact(db, {
+  await writeStudioArtifact(db, { lineage: { from: "sources", refs: [{ artifactId: "scratch-narration/dialogue", revision: 1, digest }] },
    ...ADDRESS, artifactId: "voice-take/dialogue/3", type: "voice-take", baseRevision: null, content: null, digest: changedBytes, author, origin: "transform",
    summary: "Changed narration bytes", inputDigest: digest, inputs: [{ artifactId: "scratch-narration/dialogue", revision: 1, digest }],
   }, { clock });

@@ -122,7 +122,7 @@ async function reviseAnimatic(f: Fixture): Promise<void> {
   const state = await loadStudioBindingState(f.db, ADDRESS, f.rt.release!);
   const input = studioArtifactInputDigest(state, "animatic");
   if (!input.ok) throw new Error(input.reasons.join(", "));
-  await writeStudioArtifact(f.db, {
+  await writeStudioArtifact(f.db, { lineage: { from: "no_recording_content" },
     ...ADDRESS, artifactId: "animatic", type: "animatic", baseRevision: existing?.revision.revision ?? null, content: null, digest,
     inputDigest: input.digest, inputs: [], author: SYSTEM, origin: "transform", summary: "An animatic of the changed plan.",
   }, { clock });

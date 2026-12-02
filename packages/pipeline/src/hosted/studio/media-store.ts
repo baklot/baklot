@@ -616,14 +616,19 @@ export function createStudioMediaStore(input: {
       if (!metadata || !(await verifyNamedGeneration(driver, bucket, name, file, metadata.generation))) return null;
       return { generation: metadata.generation, bytes: file.bytes, mediaType: file.mediaType };
     },
-    async promote(owner, digest, source, recovery, prepared = null) {
+    async promote(owner, digest, source, recovery, prepared = null, guard) {
       const file: StudioStagedReviewFile = { digest, bytes: source.bytes, mediaType: source.mediaType };
       if ((input.cache !== undefined && source.slot !== "source") ||
         (source.slot !== undefined && source.slot !== "source") || !owner.staging ||
         !validStagedFile(file) || !Number.isSafeInteger(source.generation) || source.generation < 1) return null;
       const name = source.slot === "source"
         ? studioReviewSourceStagingObjectName(owner, digest) : studioReviewStagingObjectName(owner, digest);
+      const guardFailure: { value: { readonly error: unknown } | null } = { value: null };
       const authorized = async (tx: StateTransaction) => {
+        if (guard) {
+          try { await guard(tx); }
+          catch (error) { guardFailure.value = { error }; throw error; }
+        }
         const path = `${hostedProductionPath(owner.accountId, owner.productionId)}/reviewMedia/${owner.staging!.recordId}/claim/current`;
         const [raw, fence] = await Promise.all([tx.get<unknown>(path), readStudioWorkFence(tx, owner)]);
         const epoch = owner.workEpoch ?? null;
@@ -732,6 +737,7 @@ export function createStudioMediaStore(input: {
           !(await verifyNamedGeneration(driver, bucket, objectPath(digest), file, metadata!.generation))) return null;
         return { storeGeneration: metadata!.generation, bytes: source.bytes, mediaType: source.mediaType, verifiedAtMs: Date.now() };
       } catch {
+        if (guardFailure.value !== null) throw guardFailure.value.error;
         return null;
       } finally {
         if (temporary !== null) await rm(temporary, { force: true });
@@ -749,7 +755,7 @@ export function createStudioMediaStore(input: {
     readSource: (owner, slot) => tracked(() => ownedCall(() => staging.readSource!(owner, slot))),
     sourceSlot: (owner, file) => tracked(() => ownedCall(() => staging.sourceSlot!(owner, file))),
     sourceMetadata: (name) => tracked(() => ownedCall(() => staging.sourceMetadata!(name))),
-    promote: (owner, digest, source, recovery, prepared) => tracked(() => staging.promote(owner, digest, source, recovery, prepared)),
+    promote: (owner, digest, source, recovery, prepared, guard) => tracked(() => staging.promote(owner, digest, source, recovery, prepared, guard)),
   };
 
   function stagedArtifactStore(owner: StudioMediaOwner, guard: StudioMediaWriteGuard, reviewSend?: StudioReviewSend): ArtifactStore {

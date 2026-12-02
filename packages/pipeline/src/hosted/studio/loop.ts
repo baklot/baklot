@@ -58,7 +58,7 @@ import { STUDIO_DEPENDENCY_GRAPH, type StudioEvidenceNode, type StudioProduction
 import { isStudioState, STUDIO_GATE_ACTION_FORMAT, STUDIO_GATE_ACTION_KIND } from "./kind.ts";
 import { enqueueStudioJoinGateActions, type StudioJoinGateSteps } from "./joins/gate-actions.ts";
 import { StudioFollowOnWaiting, studioAuthorizedInFlight } from "./held-gates.ts";
-import { parseStudioSelector, resolveStudioSelector, studioArtifactCurrency, studioArtifactInputDigest, studioEvidenceNodes, studioGateBinding, studioMediumExcludedNodes } from "./graph.ts";
+import { parseStudioSelector, resolveStudioSelector, studioArtifactCurrency, studioArtifactInputDigest, studioBoundInputs, studioEvidenceNodes, studioGateBinding, studioMediumExcludedNodes } from "./graph.ts";
 import { studioCandidate, type StudioEvaluation } from "./evaluation.ts";
 import { studioStageRequiresRenderedGateInputs } from "./rendered-gate-inputs.ts";
 import { STUDIO_INSTRUMENTS, type StudioInstrumentDeps, type StudioInstrumentRegistry } from "./instruments/index.ts";
@@ -376,8 +376,7 @@ export async function prepareStudioIntentContinuation(rt: StudioRuntime, address
         // The pass can change gate evidence and compile the plan, but it cannot
         // create any other missing unqualified source document.
         const fixedMissing = studioEvidenceNodes(view.state).filter((node) => node.unitKind === INTENT_UNIT.kind && node.gate === gate)
-         .some((node) => node.inputs.some((input) => {
-          if (input.edge !== "binds") return false;
+         .some((node) => studioBoundInputs(view.state, node).some((input) => {
           const selector = parseStudioSelector(input.selector);
           const slot = STUDIO_DEPENDENCY_GRAPH.projections[selector.projectionKey as keyof typeof STUDIO_DEPENDENCY_GRAPH.projections];
           if (selector.qualifier !== undefined || (compiledPlanWillChange && selector.type === "production-plan")

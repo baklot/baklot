@@ -2,7 +2,7 @@ import { describe, expect, spyOn, test } from "bun:test";
 import { request as httpRequest } from "node:http";
 import { loadStudioArtifacts } from "../../../packages/pipeline/src/hosted/studio/artifact-store.ts";
 import { STUDIO_RECORDING_MAX_BYTES } from "../../../packages/pipeline/src/hosted/studio/audio/recordings.ts";
-import { listStudioRights } from "../../../packages/pipeline/src/hosted/studio/rights-ledger.ts";
+import { listStudioRights, recordStudioRights, studioRightsIndexPath } from "../../../packages/pipeline/src/hosted/studio/rights-ledger.ts";
 import { AUDIO_BYTES, AUDIO_HEX, audioRecordingFixture } from "../../../packages/pipeline/test/studio/fixtures/audio-recording.ts";
 import { recordingsRoutes } from "../server/routes/recordings.ts";
 import { signIn, withServer, type SignedIn } from "./agent-support.ts";
@@ -99,6 +99,44 @@ describe("recording upload route", () => {
    });
    expect(await loadStudioArtifacts(w.db, w.address, ["recording", "recording-set"])).toEqual([]);
    expect(await listStudioRights(w.db, w.address.accountId, [{ kind: "production", productionId: w.address.productionId }])).toEqual([]);
+  } finally { await w.close(); }
+ });
+
+ test("a duplicate of a withdrawn take is refused even with another grant selected", async () => {
+  const w = await audioRecordingFixture();
+  try {
+   const grant = await w.grant();
+   const deps = testDeps({ db: w.db, clock: { now: () => 1763294400000 } });
+   const owner = await signIn(deps, w.address.accountId);
+   await withServer(deps, [recordingsRoutes(w.rt)], async (port) => {
+    const send = () => loopbackRequest(port, { method: "PUT", path: path(w.address.productionId), headers: headers(owner), body: AUDIO_BYTES });
+    const first = await send();
+    expect(first.status).toBe(200);
+    const layer = { kind: "project" as const, projectId: "own" };
+    await recordStudioRights(w.db, w.address.accountId, layer, { ...grant, useId: "alternate-consent" });
+    const indexPath = studioRightsIndexPath(w.address.accountId, layer);
+    await w.db.transaction(async (tx) => {
+     const index = await tx.get<{ recordIds: string[] }>(indexPath);
+     if (!index) throw new Error("rights index missing");
+     tx.set(indexPath, { ...index, recordIds: [...index.recordIds].reverse() });
+    });
+    await w.withdraw();
+    const artifacts = await loadStudioArtifacts(w.db, w.address, ["recording", "recording-set"]);
+    const uses = await listStudioRights(w.db, w.address.accountId, [{ kind: "production", productionId: w.address.productionId }]);
+    const grants = await listStudioRights(w.db, w.address.accountId, [layer]);
+    expect(grants.find((item) => item.useId === "alternate-consent")?.status).toBe("active");
+    const put = spyOn(w.store, "put");
+    const duplicate = await send();
+    expect(duplicate.status).toBe(409);
+    expect(JSON.parse(duplicate.body)).toEqual({
+     error: "consent_withdrawn",
+     line: "This is the file whose consent was withdrawn on 16 November. It stays held. Record it again and add the new file.",
+    });
+    expect(put).not.toHaveBeenCalled();
+    expect(await loadStudioArtifacts(w.db, w.address, ["recording", "recording-set"])).toEqual(artifacts);
+    expect(await listStudioRights(w.db, w.address.accountId, [{ kind: "production", productionId: w.address.productionId }])).toEqual(uses);
+    expect(await listStudioRights(w.db, w.address.accountId, [layer])).toEqual(grants);
+   });
   } finally { await w.close(); }
  });
 

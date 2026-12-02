@@ -31,8 +31,8 @@ describe("recording consent at the media store", () => {
    const owner = { ...w.address, unitId: "audio", operation: "derived" };
    const first = await w.store.put(owner, Buffer.from("derived one"), "audio/wav");
    const second = await w.store.put(owner, Buffer.from("derived two"), "audio/wav");
-   await writeStudioArtifact(w.db, { ...w.address, artifactId: "voice-take/line/1", type: "voice-take", baseRevision: null, content: null, digest: first.digest, author: { kind: "system", component: "consent-test" }, origin: "transform", summary: "Derived take", inputs: [ref], inputDigest: ref.digest });
-   await writeStudioArtifact(w.db, { ...w.address, artifactId: "voice-take/line/1", type: "voice-take", baseRevision: 1, content: null, digest: second.digest, author: { kind: "system", component: "consent-test" }, origin: "transform", summary: "Newer take", inputs: [ref], inputDigest: ref.digest });
+   await writeStudioArtifact(w.db, { lineage: { from: "sources", refs: [ref] }, ...w.address, artifactId: "voice-take/line/1", type: "voice-take", baseRevision: null, content: null, digest: first.digest, author: { kind: "system", component: "consent-test" }, origin: "transform", summary: "Derived take", inputs: [ref], inputDigest: ref.digest });
+   await writeStudioArtifact(w.db, { lineage: { from: "sources", refs: [ref] }, ...w.address, artifactId: "voice-take/line/1", type: "voice-take", baseRevision: 1, content: null, digest: second.digest, author: { kind: "system", component: "consent-test" }, origin: "transform", summary: "Newer take", inputs: [ref], inputDigest: ref.digest });
    expect(await w.store.readRange(w.address, first.digest, { start: 0, end: first.bytes - 1 })).toEqual(Buffer.from("derived one"));
    await w.withdraw();
    expect(await w.store.readRange(w.address, first.digest, { start: 0, end: first.bytes - 1 })).toBeNull();

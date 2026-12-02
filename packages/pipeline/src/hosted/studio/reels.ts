@@ -475,7 +475,7 @@ export async function renderStudioReel(
   const output = await renderStudioReelSegments(rt, address, plan, expectedEpoch);
   const revision = await writeStudioArtifact(rt.db, {
     ...address, artifactId, type: REEL_ARTIFACT_TYPE[stage], baseRevision: current?.revision.revision ?? null,
-    content: null, digest: output.digest, inputs: plan.inputs, inputDigest: plan.inputDigest,
+    content: null, digest: output.digest, inputs: plan.inputs, inputDigest: plan.inputDigest, lineage: plan.inputs.length > 0 ? { from: "sources", refs: plan.inputs } : { from: "no_recording_content" },
     author: { kind: "system", component: "studio-reel" }, origin: "transform", summary: `${stage} reel`,
   }, { ...(rt.clock ? { clock: rt.clock } : {}), expectedEpoch }, async (tx) => {
     if (!sameStudioCommitFence(fence, await studioCommitFence(tx, address))) {

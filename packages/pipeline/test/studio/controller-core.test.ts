@@ -55,14 +55,14 @@ async function seedF1(db: StateDatabase): Promise<void> {
   for (const doc of f1Documents()) {
     await writeStudioArtifact(
       db,
-      { accountId: ACCOUNT, productionId: PRODUCTION, artifactId: doc.artifactId, type: doc.type, baseRevision: null, content: doc.content, author: PERSON, origin: "human_edit", summary: `F1 ${doc.artifactId}` },
+      { accountId: ACCOUNT, productionId: PRODUCTION, artifactId: doc.artifactId, type: doc.type, baseRevision: null, content: doc.content, author: PERSON, origin: "human_edit", summary: `F1 ${doc.artifactId}`, lineage: { from: "seed" } },
       { clock },
     );
   }
   const series = f1Artifacts().find((artifact) => artifact.type === "series-state");
   await writeStudioArtifact(
     db,
-    { accountId: ACCOUNT, productionId: PRODUCTION, artifactId: "series-state", type: "series-state", baseRevision: null, content: series!.content, author: PERSON, origin: "human_edit", summary: "F1 series state" },
+    { accountId: ACCOUNT, productionId: PRODUCTION, artifactId: "series-state", type: "series-state", baseRevision: null, content: series!.content, author: PERSON, origin: "human_edit", summary: "F1 series state", lineage: { from: "seed" } },
     { clock },
   );
 }
@@ -153,7 +153,7 @@ describe("commitStudioTransition", () => {
     const current = (await loadStudioArtifacts(db, ADDRESS)).find((artifact) => artifact.artifactId === "shot-contract/f1-s2")!;
     await writeStudioArtifact(
       db,
-      { accountId: ACCOUNT, productionId: PRODUCTION, artifactId: shot.artifactId, type: shot.type, baseRevision: current.revision, content: { ...(shot.content as Record<string, Json>), prompt: "Edited prompt." }, author: PERSON, origin: "human_edit", summary: "Edit" },
+      { accountId: ACCOUNT, productionId: PRODUCTION, artifactId: shot.artifactId, type: shot.type, baseRevision: current.revision, content: { ...(shot.content as Record<string, Json>), prompt: "Edited prompt." }, author: PERSON, origin: "human_edit", summary: "Edit", lineage: { from: "human_input" } },
       { clock },
     );
     await recompileStudioPlan(db, ADDRESS, { clock });

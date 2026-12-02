@@ -130,7 +130,7 @@ export async function publishStudioLoop(rt: StudioRuntime, address: StudioAddres
     await writeStudioArtifact(rt.db, {
       ...address, artifactId, type: "take", baseRevision: null, content: null, digest: made.loop.digest, author: { kind: "system", component: "studio.production-loop" },
       origin: "transform", summary: `${shotId}, made into a seamless loop`, inputs: [takeRef], inputDigest: bound.digest,
-    }, { ...(rt.clock === undefined ? {} : { clock: rt.clock }), expectedEpoch: epoch }, async (tx) => {
+    lineage: { from: "sources", refs: [takeRef] },}, { ...(rt.clock === undefined ? {} : { clock: rt.clock }), expectedEpoch: epoch }, async (tx) => {
       // The publication is fenced by the claim, in the same transaction as the take: a worker whose claim was taken over writes no take.
       const stored = await tx.get<StudioLoopAnswer>(studioLoopAnswerPath(address, claim.key.candidateId, claim.key.shotId, claim.key.take.digest));
       if (stored === null || stored.outcome !== "claimed" || stored.owner !== claim.owner) throw new StudioLoopClaimLost("the claim on this loop is no longer this worker's");

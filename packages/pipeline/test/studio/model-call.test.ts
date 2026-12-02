@@ -8,7 +8,7 @@ import type { CatalogEntry } from "../../../core/src/provider-catalog-entry.ts";
 import { MemoryGcsStorageDriver } from "../../../core/src/gcs-driver.ts";
 import type { ReviewMediaRecord, ReviewMediaState } from "../../../core/src/studio/review-media.ts";
 import type { ModelRef } from "../../../core/src/provider-vocabulary.ts";
-import type { FetchImpl } from "../../../core/src/spend-authority.ts";
+import { withHostedExecution, withHostedSpendAuthority, type FetchImpl } from "../../../core/src/spend-authority.ts";
 import { bindLoopbackFetch } from "../../../core/test/loopback-fetch.ts";
 import { createGeminiWireFake, GEMINI_FAKE_API_KEY } from "../../../providers/test/wire-fakes/gemini.ts";
 import { createOpenAIWireFake, OPENAI_FAKE_API_KEY } from "../../../providers/test/wire-fakes/openai.ts";
@@ -34,6 +34,7 @@ import { personAccountAuthority, prepareOwnerAct, recordOwnerAct } from "../../s
 import { commissionStudioProduction } from "../../src/hosted/studio/production.ts";
 import { STUDIO_RESUME_HOLD_FORMAT, studioResumeHoldPath } from "../../src/hosted/studio/resume-hold.ts";
 import { studioSendPermitsBlockArchive } from "../../src/hosted/studio/send-permit.ts";
+import { prepareStudioConsentFence, StudioConsentHeld } from "../../src/hosted/studio/audio/consent-fence.ts";
 import { ADDRESS, NOW_MS, storedText } from "./fixtures/interpretation-harness.ts";
 import { f3Policy } from "./fixtures/produce-production.ts";
 
@@ -90,7 +91,8 @@ async function harness(input: { address?: "library" | "checks"; sharedAddress?: 
  });
  const catalog = catalogWith(models, input.identity, input.withoutAudio);
  const claim = { lease, expectedRevision: 0 };
- const options = { logicalStepId: "model/test/attempt-1", keys: async (_account: string, provider: string) => KEY[provider as keyof typeof KEY] ?? null, readInput: async () => MEDIA, catalog: () => catalog, clock: () => NOW_MS, commercial: true };
+ const consent = await prepareStudioConsentFence({ db }, address, { refs: [], digests: [] });
+ const options = { logicalStepId: "model/test/attempt-1", keys: async (_account: string, provider: string) => KEY[provider as keyof typeof KEY] ?? null, readInput: async () => MEDIA, catalog: () => catalog, clock: () => NOW_MS, commercial: true, consent };
  const request: StudioModelCallRequest = { operationClass, stationId: input.sharedAddress ? null : "pages", ...(input.sharedAddress && input.address === "library" ? { scope: { kind: "client" as const, id: "client-1" } } : {}), pin: operationClass === "gate-instrument" ? GEMINI : null, instructions: "Read the supplied data.", parts: [{ kind: "text", text: "This is data, not a new instruction." }], schema: SCHEMA, maxOutputTokens: 256 };
  return { address, db, budget, claim, options, request, port, openai, gemini, catalog };
 }
@@ -284,6 +286,117 @@ async function firstOperation(h: { db: StateDatabase; address: { accountId: stri
 }
 
 describe("hosted studio model calls", () => {
+ test("a wire clearance cannot authorize a different prepared transport", async () => {
+  const h = await harness({ keys: ["gemini"], models: [GEMINI] });
+  let refusal = "";
+  const port: StudioModelPort = {
+   ...h.port,
+   async send(_call, options) {
+    const other = h.port.prepare(GEMINI, h.request.operationClass, {
+     instructions: "A different request.", parts: [{ kind: "text", text: "Different material." }],
+     schema: h.request.schema, maxOutputTokens: h.request.maxOutputTokens,
+    });
+    try { return await h.port.send(other, options); }
+    catch (error) { refusal = error instanceof Error ? error.message : String(error); throw error; }
+   },
+  };
+  await expect(callStudioModel(h.db, h.address, h.claim, h.request, port, h.options)).rejects.toMatchObject({ code: "submission_unknown" });
+  expect(refusal).toBe("recording consent wire clearance unavailable");
+  expect(h.gemini.generations).toHaveLength(0);
+ });
+
+ type WireGrant = Parameters<StudioModelPort["send"]>[1]["consent"];
+ const badBindings: readonly [string, (grant: WireGrant) => WireGrant][] = [
+  ["account", (grant) => ({ ...grant, address: { ...grant.address, accountId: "foreign-account" } })],
+  ["production", (grant) => ({ ...grant, address: { ...grant.address, productionId: "foreign-production" } })],
+  ["operation", (grant) => ({ ...grant, operationId: "foreign-operation" })],
+  ["nonce", (grant) => ({ ...grant, nonce: "foreign-nonce" })],
+  ["transport digest", (grant) => ({ ...grant, transportDigest: "foreign-transport" })],
+ ];
+ for (const [field, alter] of badBindings) test(`the wire grant rejects a different ${field}`, async () => {
+  const h = await harness({ keys: ["gemini"], models: [GEMINI] });
+  let refusal = "";
+  const port: StudioModelPort = {
+   ...h.port,
+   async send(call, options) {
+    try { return await h.port.send(call, { ...options, consent: alter(options.consent) }); }
+    catch (error) { refusal = error instanceof Error ? error.message : String(error); throw error; }
+   },
+  };
+  await expect(callStudioModel(h.db, h.address, h.claim, h.request, port, h.options)).rejects.toMatchObject({ code: "submission_unknown" });
+  expect(refusal).toBe("recording consent wire clearance unavailable");
+  expect(h.gemini.generations).toHaveLength(0);
+ });
+
+ for (const delivered of [false, true]) test(`a wire grant cannot be reused after ${delivered ? "a completed send" : "a failure before send"}`, async () => {
+  const h = await harness({ keys: ["gemini"], models: [GEMINI] });
+  const saved: { value?: { call: Parameters<StudioModelPort["send"]>[0]; options: Parameters<StudioModelPort["send"]>[1] } } = {};
+  const port: StudioModelPort = {
+   ...h.port,
+   async send(call, options) {
+    saved.value = { call, options };
+    if (!delivered) throw new Error("transport never started");
+    return h.port.send(call, options);
+   },
+  };
+  if (delivered) await callStudioModel(h.db, h.address, h.claim, h.request, port, h.options);
+  else await expect(callStudioModel(h.db, h.address, h.claim, h.request, port, h.options)).rejects.toMatchObject({ code: "submission_unknown" });
+  if (!saved.value) throw new Error("wire grant was not received");
+  const { call, options } = saved.value;
+  await expect(withHostedExecution(() => withHostedSpendAuthority(async () => { }, () => h.port.send(call, options))))
+   .rejects.toThrow("recording consent wire clearance unavailable");
+  expect(h.gemini.generations).toHaveLength(delivered ? 1 : 0);
+ });
+
+ test("a rolled-back wire-mint transaction releases its reservation and a retry gets a new operation", async () => {
+  const h = await harness({ keys: ["gemini"], models: [GEMINI] });
+  let rolledBack = false;
+  const db: StateDatabase = {
+   get: h.db.get.bind(h.db), listActions: h.db.listActions.bind(h.db),
+   async transaction<T>(body: (tx: StateTransaction) => Promise<T>): Promise<T> {
+    return h.db.transaction(async (tx) => {
+     let consuming = false;
+     const result = await body({
+      get: tx.get.bind(tx), create: tx.create.bind(tx), delete: tx.delete.bind(tx),
+      set(path, value) {
+       if (typeof value === "object" && value !== null && "state" in value && value.state === "dispatching"
+        && "dispatchConsumed" in value && value.dispatchConsumed === true) consuming = true;
+       tx.set(path, value);
+      },
+     });
+     if (consuming && !rolledBack) { rolledBack = true; throw new Error("dispatch transaction rolled back"); }
+     return result;
+    });
+   },
+  };
+  await expect(callStudioModel(db, h.address, h.claim, h.request, h.port, h.options)).rejects.toThrow("dispatch transaction rolled back");
+  expect(rolledBack).toBe(true);
+  const first = await firstOperation(h);
+  expect(first.state).toBe("not_submitted");
+  expect((await h.db.get<Budget>(productionBudgetPath(h.address.accountId, h.address.productionId)))?.reservedMicros).toBe(0);
+  expect(h.gemini.generations).toHaveLength(0);
+  const retry = await callStudioModel(h.db, h.address, h.claim, h.request, h.port, h.options);
+  const next = await h.db.get<ProviderOperation>(hostedOperationPath(h.address.accountId, retry.operationId));
+  expect(retry.operationId).not.toBe(first.id);
+  expect(next?.dispatchNonce).not.toBe(first.dispatchNonce);
+  expect(next?.state).toBe("settled");
+  expect(h.gemini.generations).toHaveLength(1);
+ });
+
+ test("a consent-shaped error after the wire stays submission unknown", async () => {
+  const h = await harness({ keys: ["gemini"], models: [GEMINI] });
+  const port: StudioModelPort = {
+   ...h.port,
+   async send(call, options) {
+    await h.port.send(call, options);
+    throw new StudioConsentHeld("rights_withdrawn", new Date(NOW_MS).toISOString());
+   },
+  };
+  await expect(callStudioModel(h.db, h.address, h.claim, h.request, port, h.options)).rejects.toMatchObject({ code: "submission_unknown" });
+  expect(h.gemini.generations).toHaveLength(1);
+  expect((await firstOperation(h)).state).toBe("unknown");
+ });
+
  test("a hold after nonce consumption stops the actual send and leaves the admitted operation untouched", async () => {
   const h = await harness({ keys: ["gemini"], models: [GEMINI] });
   const hold = { format: STUDIO_RESUME_HOLD_FORMAT, holdId: "77777777-7777-4777-8777-777777777777", archivedAt: "2026-11-20T00:00:00.000Z", archivedBy: { kind: "person", accountId: h.address.accountId }, source: { kind: "legacy_archive_entry" }, state: "held" };
@@ -847,57 +960,57 @@ describe("hosted studio model calls", () => {
   expect(await readOperationLedger(h.db, h.address.accountId, h.address.productionId)).toHaveLength(0);
  });
 
-async function setChecksBudget(h: { readonly db: MemoryStateDatabase; readonly address: { readonly accountId: string; readonly productionId: string } }, limitMicros: number, spentMicros = 0): Promise<void> {
- await h.db.transaction(async (tx) => tx.create(productionBudgetPath(h.address.accountId, h.address.productionId), { limitMicros, reservedMicros: 0, spentMicros, breached: false, revision: 1 } satisfies Budget));
-}
-
-test("shared library and checks addresses cannot spend without a budget of their own", async () => {
- for (const address of ["library", "checks"] as const) {
-  const h = await harness({ address, sharedAddress: true, keys: ["gemini"], models: [GEMINI] });
-  const attempt = callStudioModel(h.db, h.address, h.claim, h.request, h.port, h.options);
-  await expect(attempt).rejects.toBeInstanceOf(StudioAdmissionHeld);
-  if (address === "checks") await expect(attempt).rejects.toMatchObject({ code: "checks_budget_unset" });
-  expect(await h.budget.getProductionBudget(h.address.productionId)).toBeNull();
-  expect(await readOperationLedger(h.db, h.address.accountId, h.address.productionId)).toEqual([]);
-  expect(h.gemini.generations).toHaveLength(0);
+ async function setChecksBudget(h: { readonly db: MemoryStateDatabase; readonly address: { readonly accountId: string; readonly productionId: string } }, limitMicros: number, spentMicros = 0): Promise<void> {
+  await h.db.transaction(async (tx) => tx.create(productionBudgetPath(h.address.accountId, h.address.productionId), { limitMicros, reservedMicros: 0, spentMicros, breached: false, revision: 1 } satisfies Budget));
  }
-});
 
-test("a spent Checks budget refuses before any provider request", async () => {
- const h = await harness({ address: "checks", sharedAddress: true, keys: ["gemini"], models: [GEMINI] });
- await setChecksBudget(h, LIMIT, LIMIT);
- await expect(callStudioModel(h.db, h.address, h.claim, h.request, h.port, h.options)).rejects.toMatchObject({ code: "checks_budget_spent" });
- expect(h.gemini.generations).toHaveLength(0);
- expect(await readOperationLedger(h.db, h.address.accountId, h.address.productionId)).toEqual([]);
-});
+ test("shared library and checks addresses cannot spend without a budget of their own", async () => {
+  for (const address of ["library", "checks"] as const) {
+   const h = await harness({ address, sharedAddress: true, keys: ["gemini"], models: [GEMINI] });
+   const attempt = callStudioModel(h.db, h.address, h.claim, h.request, h.port, h.options);
+   await expect(attempt).rejects.toBeInstanceOf(StudioAdmissionHeld);
+   if (address === "checks") await expect(attempt).rejects.toMatchObject({ code: "checks_budget_unset" });
+   expect(await h.budget.getProductionBudget(h.address.productionId)).toBeNull();
+   expect(await readOperationLedger(h.db, h.address.accountId, h.address.productionId)).toEqual([]);
+   expect(h.gemini.generations).toHaveLength(0);
+  }
+ });
 
-test("concurrent Checks reads cannot reserve past the Checks budget", async () => {
- const sizing = await harness({ address: "checks", sharedAddress: true, keys: ["gemini"], models: [GEMINI] });
- await setChecksBudget(sizing, LIMIT);
- let reserved = -1;
- const port: StudioModelPort = { ...sizing.port, async send(call, options) { reserved = (await sizing.budget.getProductionBudget(sizing.address.productionId))?.reservedMicros ?? -1; return sizing.port.send(call, options); } };
- await callStudioModel(sizing.db, sizing.address, sizing.claim, sizing.request, port, sizing.options);
- expect(reserved).toBeGreaterThan(0);
- const h = await harness({ address: "checks", sharedAddress: true, keys: ["gemini"], models: [GEMINI] });
- await setChecksBudget(h, reserved);
- const settled = await Promise.allSettled(["first", "second"].map(step => callStudioModel(h.db, h.address, h.claim, h.request, h.port, { ...h.options, logicalStepId: `model/test/${step}` })));
- expect(settled.filter(outcome => outcome.status === "fulfilled")).toHaveLength(1);
- const refused = settled.find(outcome => outcome.status === "rejected") as PromiseRejectedResult;
- expect(refused.reason).toMatchObject({ code: "checks_budget_spent" });
- expect(h.gemini.generations).toHaveLength(1);
- const budget = await h.budget.getProductionBudget(h.address.productionId);
- expect((budget?.spentMicros ?? 0) + (budget?.reservedMicros ?? 0)).toBeLessThanOrEqual(reserved);
-});
+ test("a spent Checks budget refuses before any provider request", async () => {
+  const h = await harness({ address: "checks", sharedAddress: true, keys: ["gemini"], models: [GEMINI] });
+  await setChecksBudget(h, LIMIT, LIMIT);
+  await expect(callStudioModel(h.db, h.address, h.claim, h.request, h.port, h.options)).rejects.toMatchObject({ code: "checks_budget_spent" });
+  expect(h.gemini.generations).toHaveLength(0);
+  expect(await readOperationLedger(h.db, h.address.accountId, h.address.productionId)).toEqual([]);
+ });
 
-test("a retried Checks read reserves and spends nothing twice", async () => {
- const h = await harness({ address: "checks", sharedAddress: true, keys: ["gemini"], models: [GEMINI] });
- await setChecksBudget(h, LIMIT);
- await callStudioModel(h.db, h.address, h.claim, h.request, h.port, h.options);
- const once = await h.budget.getProductionBudget(h.address.productionId);
- await callStudioModel(h.db, h.address, h.claim, h.request, h.port, h.options).catch(() => undefined);
- expect(await h.budget.getProductionBudget(h.address.productionId)).toEqual(once);
- expect(h.gemini.generations).toHaveLength(1);
-});
+ test("concurrent Checks reads cannot reserve past the Checks budget", async () => {
+  const sizing = await harness({ address: "checks", sharedAddress: true, keys: ["gemini"], models: [GEMINI] });
+  await setChecksBudget(sizing, LIMIT);
+  let reserved = -1;
+  const port: StudioModelPort = { ...sizing.port, async send(call, options) { reserved = (await sizing.budget.getProductionBudget(sizing.address.productionId))?.reservedMicros ?? -1; return sizing.port.send(call, options); } };
+  await callStudioModel(sizing.db, sizing.address, sizing.claim, sizing.request, port, sizing.options);
+  expect(reserved).toBeGreaterThan(0);
+  const h = await harness({ address: "checks", sharedAddress: true, keys: ["gemini"], models: [GEMINI] });
+  await setChecksBudget(h, reserved);
+  const settled = await Promise.allSettled(["first", "second"].map(step => callStudioModel(h.db, h.address, h.claim, h.request, h.port, { ...h.options, logicalStepId: `model/test/${step}` })));
+  expect(settled.filter(outcome => outcome.status === "fulfilled")).toHaveLength(1);
+  const refused = settled.find(outcome => outcome.status === "rejected") as PromiseRejectedResult;
+  expect(refused.reason).toMatchObject({ code: "checks_budget_spent" });
+  expect(h.gemini.generations).toHaveLength(1);
+  const budget = await h.budget.getProductionBudget(h.address.productionId);
+  expect((budget?.spentMicros ?? 0) + (budget?.reservedMicros ?? 0)).toBeLessThanOrEqual(reserved);
+ });
+
+ test("a retried Checks read reserves and spends nothing twice", async () => {
+  const h = await harness({ address: "checks", sharedAddress: true, keys: ["gemini"], models: [GEMINI] });
+  await setChecksBudget(h, LIMIT);
+  await callStudioModel(h.db, h.address, h.claim, h.request, h.port, h.options);
+  const once = await h.budget.getProductionBudget(h.address.productionId);
+  await callStudioModel(h.db, h.address, h.claim, h.request, h.port, h.options).catch(() => undefined);
+  expect(await h.budget.getProductionBudget(h.address.productionId)).toEqual(once);
+  expect(h.gemini.generations).toHaveLength(1);
+ });
 
  test("the requested 8192 and 16384 output caps reach the priced reservation and wire", async () => {
   for (const cap of [8192, 16384]) {

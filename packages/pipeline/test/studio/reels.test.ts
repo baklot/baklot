@@ -206,7 +206,7 @@ describe("production reel publication", () => {
     const oldPlan = await studioReelPlan(w.rt, w.address, "voice");
     const source = await readStudioArtifact(w.db, { ...w.address, artifactId: "voice-take/l1/1" });
     if (!source?.revision.inputDigest) throw new Error("fixture voice source is missing");
-    await writeStudioArtifact(w.db, {
+    await writeStudioArtifact(w.db, { lineage: { from: "no_recording_content" },
       ...w.address, artifactId: source.revision.artifactId, type: "voice-take", baseRevision: source.revision.revision,
       content: null, digest: source.revision.digest, inputs: [], inputDigest: source.revision.inputDigest,
       author: { kind: "system", component: "fixture" }, origin: "transform", summary: "Same bytes, new source revision",

@@ -88,7 +88,7 @@ async function world(): Promise<World> {
   await ensureStudioIndexEntry(db, address.accountId, address.productionId, new Date(now).toISOString());
   await placeStudioProduction(db, address, person, { client: { projectId: "own" }, part: null }, null, { clock });
   for (const doc of f3Documents()) {
-    await writeStudioArtifact(db, { ...address, artifactId: doc.artifactId, type: doc.type, baseRevision: null, content: doc.content, author: person, origin: "human_edit", summary: "Test production" }, { clock });
+    await writeStudioArtifact(db, { lineage: { from: "human_input" }, ...address, artifactId: doc.artifactId, type: doc.type, baseRevision: null, content: doc.content, author: person, origin: "human_edit", summary: "Test production" }, { clock });
   }
   await db.transaction(async (tx) => {
     tx.create(studioChangeSendReadinessPath(address), { format: STUDIO_CHANGE_SEND_READINESS_FORMAT, sourceRevision: "a".repeat(40), verifiedAt: new Date(now).toISOString(), coverage: { changeSends: true, reviewMedia: true }, evidence: { kind: "post_cutover_create", writerDrain: "study-work-liveness-fixture" } });
@@ -163,8 +163,8 @@ async function acceptStage(db: MemoryStateDatabase, stageId: "shot-plan" | "dire
 
 /** Premise and chosen direction, so a proof-of-concept study can be planned. */
 async function writeDirections(w: World): Promise<void> {
-  await writeStudioArtifact(w.db, { ...address, artifactId: "premise", type: "premise", baseRevision: null, content: { schemaVersion: 1, statement: "A room changes as the day passes." }, author: person, origin: "human_edit", summary: "Premise" }, { clock: w.clock });
-  await writeStudioArtifact(w.db, { ...address, artifactId: "directions", type: "directions", baseRevision: null, content: { schemaVersion: 1, chosen: "warm", alternatives: { warm: { text: "Warm light across a quiet room." }, cold: { text: "Blue light." } } }, author: person, origin: "human_edit", summary: "Directions" }, { clock: w.clock });
+  await writeStudioArtifact(w.db, { lineage: { from: "human_input" }, ...address, artifactId: "premise", type: "premise", baseRevision: null, content: { schemaVersion: 1, statement: "A room changes as the day passes." }, author: person, origin: "human_edit", summary: "Premise" }, { clock: w.clock });
+  await writeStudioArtifact(w.db, { lineage: { from: "human_input" }, ...address, artifactId: "directions", type: "directions", baseRevision: null, content: { schemaVersion: 1, chosen: "warm", alternatives: { warm: { text: "Warm light across a quiet room." }, cold: { text: "Blue light." } } }, author: person, origin: "human_edit", summary: "Directions" }, { clock: w.clock });
 }
 
 /** A request as an owner act's commit writes it: stamped with the epoch the act ran in and never released. */

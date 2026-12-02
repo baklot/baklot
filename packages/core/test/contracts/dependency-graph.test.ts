@@ -588,7 +588,7 @@ describe("the committed graph and its contract checks", () => {
     expect(selectors("picture-treatment")).toStrictEqual([["direction-book", "derives"]]);
     expect(selectors("mix")).toStrictEqual([["edit-decision@locked", "derives"], ["sound-edit", "derives"]]);
     expect(selectors("titles")).toStrictEqual([["edit-decision@locked", "derives"], ["brief", "derives"], ["cast", "derives"]]);
-    expect(selectors("captions")).toStrictEqual([["sound-edit", "derives"], ["script", "derives"], ["edit-decision@locked", "derives"]]);
+    expect(selectors("captions")).toStrictEqual([["sound-edit", "derives"], ["script", "derives"], ["edit-decision@locked", "derives"], ["transcript", "derives"]]);
 
     const evidence = (instrument: string) => {
       const node = graph.evidence.find((entry) => entry.instrument === instrument);

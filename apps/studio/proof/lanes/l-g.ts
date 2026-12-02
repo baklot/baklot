@@ -228,7 +228,7 @@ export async function run(_stack: LaneStack): Promise<readonly string[]> {
       await writeStudioArtifact(db, {
         ...ADDRESS, artifactId, type, baseRevision: null, content: null, digest, summary: `${artifactId} for the l-g lane`, inputDigest: inputs.digest,
         author: { kind: "system", component: "studio.render" }, origin: "generation",
-        operationId: `operation-${studioDigest({ lane: name, artifactId }).slice(7)}`,
+        lineage: { from: "no_recording_content" },operationId: `operation-${studioDigest({ lane: name, artifactId }).slice(7)}`,
         generator: { provider: "fal", model: "fal-ai/flux/dev", parametersDigest: studioDigest({ lane: name, parameters: artifactId }), promptDigest: studioDigest({ lane: name, prompt: artifactId }), catalogRevision: loadProviderCatalog().revision },
       }, { clock });
     };
@@ -352,7 +352,7 @@ export async function run(_stack: LaneStack): Promise<readonly string[]> {
     await writeStudioArtifact(db, {
       ...ADDRESS, artifactId: routingArtifactId(route.scope), type: "routing", baseRevision: null, content: route as unknown as Json,
       author: { kind: "person", accountId: F3_OWNER_ID }, origin: "human_edit", summary: "gate-instrument routing for the l-g lane's fixture judge",
-    }, { clock });
+    lineage: { from: "human_input" },}, { clock });
     const armed = armedWithFakeJudge(STUDIO_GATE_RELEASE);
     await db.transaction(async (tx) => { tx.set(armed.path, armed.call); for (const item of armed.writes) tx.set(item.path, item.value); });
     // The port the studio builds (media-runtime.ts), naming the release that arms the fixture judge instead of the generated one, which arms none. A judged read never reaches the worker.

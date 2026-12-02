@@ -169,7 +169,7 @@ describe("studio work sweep", () => {
     tx.create(hostedArtifactPath(a.accountId, digest), { digest, mediaType: "image/png", bytes: 1, verifiedAtMs: INITIAL });
     tx.create(hostedArtifactProductionGrantPath(a.accountId, digest, a.productionId), { digest, productionId: a.productionId });
    });
-   await writeStudioArtifact(h.db, { ...a, artifactId: "shot-still/input/1", type: "shot-still", baseRevision: null, content: null, digest, author: { kind: "system", component: "sweep-test" }, origin: "transform", summary: "sweep input", inputs: [], inputDigest: digest }, { clock: h.clock });
+   await writeStudioArtifact(h.db, { lineage: { from: "no_recording_content" }, ...a, artifactId: "shot-still/input/1", type: "shot-still", baseRevision: null, content: null, digest, author: { kind: "system", component: "sweep-test" }, origin: "transform", summary: "sweep input", inputs: [], inputDigest: digest }, { clock: h.clock });
    await enqueue(h, a, [action(a, "edit", "studio.media")]);
    await h.db.transaction((tx) => markStudioOpenWork(tx, a, h.clock()));
    await h.db.transaction((tx) => markStudioOpenWork(tx, a, h.clock()));

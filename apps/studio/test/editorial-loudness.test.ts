@@ -48,7 +48,7 @@ describe("owner's program loudness", () => {
       const policy = await readStudioPolicy(db, address);
       expect(policy.programLoudness).toMatchObject({ standard: first.id, targetLufs: first.targetLufs, chosenBy: person });
       const program = { targetLufs: first.targetLufs, toleranceLu: first.toleranceLu, maxTruePeakDbfs: first.maxTruePeakDbfs, maxLoudnessRangeLu: first.maxLoudnessRangeLu };
-      await writeStudioArtifact(db, { ...address, artifactId: "mix", type: "mix", baseRevision: null, author: person, origin: "human_edit", summary: "A mix",
+      await writeStudioArtifact(db, { lineage: { from: "human_input" }, ...address, artifactId: "mix", type: "mix", baseRevision: null, author: person, origin: "human_edit", summary: "A mix",
         content: { schemaVersion: 2, standard: first.id, program, rule: "linear", stems: { voice: { gainDb: 0 }, score: { gainDb: 0 }, bed: { gainDb: 0 }, effect: { gainDb: 0 } } } }, { clock: () => NOW });
       const current = await digest();
       expect(await request(port, "POST", path, owner, { viewDigest: current, standard: second.id })).toMatchObject({ status: 409, body: { error: "loudness_fixed" } });

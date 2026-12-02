@@ -355,7 +355,7 @@ test("a newer finished cut supersedes its retained QC call while the picture loc
   const epoch = await holdAndResume(rt);
   const digest = studioDigest("new finished render for the same edit");
   await ownMedia(db, digest, "video/mp4");
-  await writeStudioArtifact(db, {
+  await writeStudioArtifact(db, { lineage: original.revision.inputs?.length ? { from: "sources", refs: original.revision.inputs } : { from: "no_recording_content" },
     ...ADDRESS, artifactId: "finished-cut", type: "finished-cut", baseRevision: original.revision.revision,
     content: null, digest, author: { kind: "system", component: "studio.editorial" }, origin: "transform",
     inputs: original.revision.inputs, inputDigest: original.revision.inputDigest, summary: "New finished cut",

@@ -62,7 +62,7 @@ async function world(): Promise<{ readonly db: MemoryStateDatabase; readonly rt:
   await ensureStudioIndexEntry(db, address.accountId, address.productionId, new Date(now).toISOString());
   await placeStudioProduction(db, address, person, { client: { projectId: "own" }, part: null }, null, { clock });
   for (const doc of f3Documents()) {
-    await writeStudioArtifact(db, { ...address, artifactId: doc.artifactId, type: doc.type, baseRevision: null, content: doc.content, author: person, origin: "human_edit", summary: "Test production" }, { clock });
+    await writeStudioArtifact(db, { lineage: { from: "human_input" }, ...address, artifactId: doc.artifactId, type: doc.type, baseRevision: null, content: doc.content, author: person, origin: "human_edit", summary: "Test production" }, { clock });
   }
   await db.transaction(async (tx) => {
     tx.create(studioChangeSendReadinessPath(address), { format: STUDIO_CHANGE_SEND_READINESS_FORMAT, sourceRevision: "a".repeat(40), verifiedAt: new Date(now).toISOString(), coverage: { changeSends: true, reviewMedia: true }, evidence: { kind: "post_cutover_create", writerDrain: "board-pause-fence-fixture" } });

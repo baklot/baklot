@@ -135,7 +135,7 @@ describe("escalation choice authority", () => {
   const world = await exhaustedWorld();
   const choices = await studioEscalationChoices(world.rt, ADDRESS, "SH03", world.reads);
   const selected = await prepareStudioEscalationChoice(world.rt, ADDRESS, "SH03", "stop_shot", world.reads, studioEscalationChoicesDigest(choices));
-  await writeStudioArtifact(world.db, { ...ADDRESS, artifactId: "routing/shot/SH03", type: "routing", baseRevision: null, content: { schemaVersion: 1, scope: { kind: "shot", shotId: "SH03" }, rules: { "shot-still": { permitted: [{ provider: "fal", model: "fal-ai/flux/dev" }], mode: "pinned", pin: { provider: "fal", model: "fal-ai/flux/dev" }, fallback: false, estimates: false } } }, author: OWNER, origin: "human_edit", summary: "Change the shot route" }, { clock });
+  await writeStudioArtifact(world.db, { lineage: { from: "human_input" }, ...ADDRESS, artifactId: "routing/shot/SH03", type: "routing", baseRevision: null, content: { schemaVersion: 1, scope: { kind: "shot", shotId: "SH03" }, rules: { "shot-still": { permitted: [{ provider: "fal", model: "fal-ai/flux/dev" }], mode: "pinned", pin: { provider: "fal", model: "fal-ai/flux/dev" }, fallback: false, estimates: false } } }, author: OWNER, origin: "human_edit", summary: "Change the shot route" }, { clock });
   await expect(world.db.transaction(selected.guard)).rejects.toMatchObject({ code: "view_changed" });
  });
 });
@@ -260,7 +260,7 @@ describe("escalation application", () => {
   expect(prepared.request.steering).toEqual(["The hand is wrong.", "The light is wrong."]);
 
   const oldModel = { provider: "fal", model: "fal-ai/flux/dev" };
-  await writeStudioArtifact(world.db, {
+  await writeStudioArtifact(world.db, { lineage: { from: "human_input" },
    ...ADDRESS, artifactId: "routing/shot/SH03", type: "routing", baseRevision: routing.pointer.revision,
    content: { schemaVersion: 1, scope: { kind: "shot", shotId: "SH03" }, rules: { "shot-still": { permitted: [oldModel], mode: "pinned", pin: oldModel, fallback: false, estimates: false } } },
    author: OWNER, origin: "human_edit", summary: "Change the shot route",

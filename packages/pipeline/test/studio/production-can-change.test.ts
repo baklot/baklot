@@ -70,14 +70,14 @@ async function writeF1Documents(store: StateDatabase): Promise<void> {
   for (const doc of f1Documents()) {
     await writeStudioArtifact(
       store,
-      { accountId: ACCOUNT, productionId: PRODUCTION, artifactId: doc.artifactId, type: doc.type, baseRevision: null, content: doc.content, author: PERSON, origin: "human_edit", summary: `F1 ${doc.artifactId}` },
+      { lineage: { from: "human_input" }, accountId: ACCOUNT, productionId: PRODUCTION, artifactId: doc.artifactId, type: doc.type, baseRevision: null, content: doc.content, author: PERSON, origin: "human_edit", summary: `F1 ${doc.artifactId}` },
       { clock },
     );
   }
   const series = f1Artifacts().find((artifact) => artifact.type === "series-state");
   await writeStudioArtifact(
     store,
-    { accountId: ACCOUNT, productionId: PRODUCTION, artifactId: "series-state", type: "series-state", baseRevision: null, content: series!.content, author: PERSON, origin: "human_edit", summary: "F1 series state" },
+    { lineage: { from: "human_input" }, accountId: ACCOUNT, productionId: PRODUCTION, artifactId: "series-state", type: "series-state", baseRevision: null, content: series!.content, author: PERSON, origin: "human_edit", summary: "F1 series state" },
     { clock },
   );
 }
@@ -189,7 +189,7 @@ describe("Phase C1 done-when: a production that can change (F1)", () => {
       await grantMedia(digest);
       await writeStudioArtifact(
         db,
-        {
+        { lineage: { from: "no_recording_content" },
           accountId: ACCOUNT,
           productionId: PRODUCTION,
           artifactId,
@@ -212,7 +212,7 @@ describe("Phase C1 done-when: a production that can change (F1)", () => {
     await grantMedia(boardDigest);
     await writeStudioArtifact(
       db,
-      {
+      { lineage: { from: "sources", refs: await refsOf(SHOTS.map((shot) => `board-study/${shot}`)) },
         accountId: ACCOUNT,
         productionId: PRODUCTION,
         artifactId: "board",
@@ -233,7 +233,7 @@ describe("Phase C1 done-when: a production that can change (F1)", () => {
     await grantMedia(animaticDigest);
     await writeStudioArtifact(
       db,
-      {
+      { lineage: { from: "sources", refs: await refsOf(["production-plan", "voice-direction"]) },
         accountId: ACCOUNT,
         productionId: PRODUCTION,
         artifactId: "animatic",
@@ -279,7 +279,7 @@ describe("Phase C1 done-when: a production that can change (F1)", () => {
     const edited = { ...content, lines: lines.map((line) => (line.id === "l2" ? { ...line, text: "Welcome back." } : line)) };
     await writeStudioArtifact(
       db,
-      { accountId: ACCOUNT, productionId: PRODUCTION, artifactId: "script", type: "script", baseRevision: script!.pointer.revision, content: edited, author: PERSON, origin: "human_edit", summary: "Autosave during the animatic run" },
+      { lineage: { from: "human_input" }, accountId: ACCOUNT, productionId: PRODUCTION, artifactId: "script", type: "script", baseRevision: script!.pointer.revision, content: edited, author: PERSON, origin: "human_edit", summary: "Autosave during the animatic run" },
       { clock },
     );
     const recompiled = await recompileStudioPlan(db, ADDRESS, { clock });
@@ -316,7 +316,7 @@ describe("Phase C1 done-when: a production that can change (F1)", () => {
     const edited = { ...(authoredContent(EDITED_SHOT) as Record<string, Json>), prompt: "The host speaks in the room, seated." };
     await writeStudioArtifact(
       db,
-      { accountId: ACCOUNT, productionId: PRODUCTION, artifactId: EDITED_SHOT, type: "shot-contract", baseRevision: await currentRevision(EDITED_SHOT), content: edited, author: PERSON, origin: "human_edit", summary: "Edit SH02" },
+      { lineage: { from: "human_input" }, accountId: ACCOUNT, productionId: PRODUCTION, artifactId: EDITED_SHOT, type: "shot-contract", baseRevision: await currentRevision(EDITED_SHOT), content: edited, author: PERSON, origin: "human_edit", summary: "Edit SH02" },
       { clock },
     );
     const recompiled = await recompileStudioPlan(db, ADDRESS, { clock });
@@ -337,7 +337,7 @@ describe("Phase C1 done-when: a production that can change (F1)", () => {
   test("step 7: restore SH02's bytes, recompile, re-plan: plan digest equals step 4's; board passed; board-study/f1-s2 current", async () => {
     await writeStudioArtifact(
       db,
-      { accountId: ACCOUNT, productionId: PRODUCTION, artifactId: EDITED_SHOT, type: "shot-contract", baseRevision: await currentRevision(EDITED_SHOT), content: authoredContent(EDITED_SHOT), author: PERSON, origin: "human_edit", summary: "Restore SH02" },
+      { lineage: { from: "human_input" }, accountId: ACCOUNT, productionId: PRODUCTION, artifactId: EDITED_SHOT, type: "shot-contract", baseRevision: await currentRevision(EDITED_SHOT), content: authoredContent(EDITED_SHOT), author: PERSON, origin: "human_edit", summary: "Restore SH02" },
       { clock },
     );
     const recompiled = await recompileStudioPlan(db, ADDRESS, { clock });
@@ -409,7 +409,7 @@ describe("the fence", () => {
     const script = await readStudioArtifact(store, { accountId: ACCOUNT, productionId: PRODUCTION, artifactId: "script" });
     await writeStudioArtifact(
       bumpingStore(store),
-      { accountId: ACCOUNT, productionId: PRODUCTION, artifactId: "script", type: "script", baseRevision: script!.pointer.revision, content: script!.content, author: PERSON, origin: "human_edit", summary: "Autosave through a bumping store" },
+      { lineage: { from: "human_input" }, accountId: ACCOUNT, productionId: PRODUCTION, artifactId: "script", type: "script", baseRevision: script!.pointer.revision, content: script!.content, author: PERSON, origin: "human_edit", summary: "Autosave through a bumping store" },
       { clock },
     );
     await expect(new ProductionRepository(store, ACCOUNT, { maxClockSkewMs: SKEW_MS, clock }).renew(PRODUCTION, enqueued.production.revision, lease!, LEASE_MS)).rejects.toBeInstanceOf(StateConflict);

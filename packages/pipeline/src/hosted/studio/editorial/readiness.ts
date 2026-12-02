@@ -1,5 +1,6 @@
 import { hostedActionPath, type Action } from "../../production-state.ts";
 import { readStageAgentState } from "../agent-records.ts";
+import { studioConsentHold, studioConsentStageHeldLine } from "../audio/consent-fence.ts";
 import { CUT_UNIT, studioDigest, type StudioPerson, type StudioRuntime } from "../contract.ts";
 import { readStudioProductionView } from "../controller.ts";
 import type { StudioAddress } from "../controller-core.ts";
@@ -51,6 +52,10 @@ export async function cutLockReadiness(rt: StudioRuntime, address: StudioAddress
   const view = await (ports.production ?? readStudioProductionView)(rt.db, address, reads.release);
   const decision = view.state.artifacts.get("edit-decision");
   if (!decision) return { ready: false, why: cutLockLine({ version: null, waiting: null, mediaReady: false, validity: "held" }) };
+  const hold = view.state.medium === "audio" ? await studioConsentHold(rt, address, {
+    refs: [{ artifactId: decision.artifactId, revision: decision.revision, digest: decision.digest }], digests: [],
+  }) : null;
+  if (hold !== null) return { ready: false, why: studioConsentStageHeldLine(hold) };
   const version = decision.revision;
   if (studioTransitionsRole(view.state) === "joins") {
     if (!await (ports.transitions ?? editorialTransitionsAccepted)(rt, address, view.state)) return { ready: false, why: "transitions_not_accepted" };

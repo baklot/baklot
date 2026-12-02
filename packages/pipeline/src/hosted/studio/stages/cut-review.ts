@@ -3,6 +3,8 @@ import { StudioAccessRefused } from "../access.ts";
 import type { StageCall } from "../../../../../core/src/studio/stage-call.ts";
 import type { StateDatabase } from "../../production-state.ts";
 import { readStudioArtifact } from "../artifact-store.ts";
+import { isStudioConsentHeldLine } from "../audio/consent-fence.ts";
+import { studioRecordingsThrough } from "../audio/recording-gate.ts";
 import { studioDigest, studioReviewConsumedPath } from "../contract.ts";
 import { openStudioCutReview, readStudioProductionView } from "../controller.ts";
 import { nowOf } from "../controller-core.ts";
@@ -80,14 +82,14 @@ export async function assertCutLockCalls(reader: StudioReader, address: StudioAd
 function cutRound(fence: CutCallFence): StudioRoundStage {
   return { ...CUT_ROUND, binds: studioDigest(fence.calls) };
 }
-function fencedCutRuntime(rt: StudioRuntime, address: StudioAddress, fence: CutCallFence): StudioRuntime {
-  const db: StateDatabase = {
+export function fencedCutRuntime(rt: StudioRuntime, address: StudioAddress, fence: CutCallFence): StudioRuntime {
+  const db: StateDatabase = studioRecordingsThrough({
     get: rt.db.get.bind(rt.db), listActions: rt.db.listActions.bind(rt.db),
     transaction: (body) => rt.db.transaction(async (tx) => {
       await assertCutLockCalls(tx, address, fence);
       return body(tx);
     }),
-  };
+  }, rt.db);
   return { ...rt, db };
 }
 
@@ -111,7 +113,10 @@ export const decision: StudioStageDecisionHandler = {
   async prepare(rt, address, input) {
     const fence = await readCutLockCalls(rt, address);
     const readiness = await cutLockReadiness(rt, address, input.person, { release: rt.release ?? STUDIO_GATE_RELEASE, agentGrants: [] });
-    if (!readiness.ready) throw new StudioStageCallRefused("not_ready", readiness.why ?? "The cut is not ready.");
+    if (!readiness.ready && !(input.call === "send_back" && isStudioConsentHeldLine(readiness.why))) {
+      const line = readiness.why ?? "The cut is not ready.";
+      throw new StudioStageCallRefused("not_ready", line, line);
+    }
     return prepareStudioRoundCall(fencedCutRuntime(rt, address, fence), address, cutRound(fence), { person: input.person, viewDigest: input.viewDigest, call: input.call, reason: input.reason });
   },
   async prepared(rt, address, challengeId) {
@@ -126,7 +131,13 @@ export const decision: StudioStageDecisionHandler = {
   async record(rt, address, input, options) {
     const fence = await readCutLockCalls(rt, address);
     const readiness = await cutLockReadiness(rt, address, input.person, { release: rt.release ?? STUDIO_GATE_RELEASE, agentGrants: [] });
-    if (!readiness.ready) throw new StudioStageCallRefused("not_ready", readiness.why ?? "The cut is not ready.");
+    if (!readiness.ready) {
+      const challenge = isStudioConsentHeldLine(readiness.why) ? await readStudioReviewChallenge(rt.db, address, input.challengeId) : null;
+      if (challenge?.challenge.decision !== "reject") {
+        const line = readiness.why ?? "The cut is not ready.";
+        throw new StudioStageCallRefused("not_ready", line, line);
+      }
+    }
     const prepareWrites: StudioDecisionWritePreparation = Object.assign(async (reader: Parameters<StudioDecisionWritePreparation>[0], decisions: Parameters<StudioDecisionWritePreparation>[1]) => {
       const [cut, sound] = await Promise.all([readStageAgentState(reader, address, "cut"), readStageAgentState(reader, address, "sound-edit")]);
       await assertCutLockCalls(reader, address, fence);

@@ -257,7 +257,7 @@ describe("the greenlight's run status through evaluateStudio (L98)", () => {
   script.scenes[0]!.heading = "EXT. A DIFFERENT PLACE - NIGHT";
   await writeStudioArtifact(
    db,
-   { accountId: ACCOUNT, productionId: PRODUCTION, artifactId: "script", type: "script", baseRevision: 1, content: script as unknown as Json, author: OWNER, origin: "human_edit", summary: "the script moved" },
+   { lineage: { from: "human_input" }, accountId: ACCOUNT, productionId: PRODUCTION, artifactId: "script", type: "script", baseRevision: 1, content: script as unknown as Json, author: OWNER, origin: "human_edit", summary: "the script moved" },
    { clock },
   );
   await recompileStudioPlan(db, ADDRESS, { clock });

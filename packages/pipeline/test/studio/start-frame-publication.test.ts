@@ -77,7 +77,7 @@ async function world(): Promise<World> {
     store,
   });
   const still = await owned.put(syntheticPng(320, 180, "gradient"), "image/png");
-  await writeStudioArtifact(db, { ...ADDRESS, artifactId: `shot-still/${SHOT}/1`, type: "shot-still", baseRevision: null, content: null, digest: still.digest, author: { kind: "system", component: "test" }, origin: "transform", summary: "Approved still", inputs: [], inputDigest: studioDigest({ still: true }) }, { clock });
+  await writeStudioArtifact(db, { lineage: { from: "no_recording_content" }, ...ADDRESS, artifactId: `shot-still/${SHOT}/1`, type: "shot-still", baseRevision: null, content: null, digest: still.digest, author: { kind: "system", component: "test" }, origin: "transform", summary: "Approved still", inputs: [], inputDigest: studioDigest({ still: true }) }, { clock });
 
   const repository = new ProductionRepository(db, ACCOUNT, { maxClockSkewMs: 0, clock });
   const production = await db.get<{ readonly revision: number; readonly state: Json }>(hostedProductionPath(ACCOUNT, PRODUCTION));
@@ -133,7 +133,7 @@ function startFrameHeadPath(digest: string): string {
 async function replaceStill(w: World): Promise<void> {
   const owned = createOwnedArtifactStore({ accountId: ACCOUNT, source: { productionId: PRODUCTION, unitId: "replacement", operation: "fixture" }, state: w.db, store: w.store });
   const next = await owned.put(syntheticPng(320, 180, "blank"), "image/png");
-  await writeStudioArtifact(w.db, { ...ADDRESS, artifactId: `shot-still/${SHOT}/1`, type: "shot-still", baseRevision: 1, content: null, digest: next.digest, author: { kind: "system", component: "test" }, origin: "transform", summary: "Replacement still", inputs: [], inputDigest: studioDigest({ replacement: true }) }, { clock });
+  await writeStudioArtifact(w.db, { lineage: { from: "no_recording_content" }, ...ADDRESS, artifactId: `shot-still/${SHOT}/1`, type: "shot-still", baseRevision: 1, content: null, digest: next.digest, author: { kind: "system", component: "test" }, origin: "transform", summary: "Replacement still", inputs: [], inputDigest: studioDigest({ replacement: true }) }, { clock });
 }
 
 describe("studio start-frame publication", () => {

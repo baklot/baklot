@@ -9,7 +9,7 @@ import { validateStudioPointer, validateStudioRevision, type StudioPointer, type
 import { hostedProductionPath, StateConflict, type Json, type Production, type StateDatabase, type StateTransaction } from "../production-state.ts";
 import { canonicalStateJson, loadJsonValueByDigest, publishJsonValue, stateScopePath, studioProjectStateScope, StateValueIntegrityError, verifyPublishedJsonValueByDigest, type StateScope } from "../state-values.ts";
 import { assertStudioAssetGenerationSlotFree } from "./asset-generation-slot.ts";
-import { prepareStudioArtifactRevision, prepareStudioArtifactWrite, readStudioArtifact, STUDIO_REMOVED_DIGEST, studioPointerRemoved, StudioArtifactConflict, StudioArtifactRefused, writePreparedStudioArtifactRevisions, type StudioArtifactRead, type StudioFailure, type StudioPreparedArtifactRevision, type StudioPreparedArtifactWrite } from "./artifact-store.ts";
+import { prepareStudioArtifactRevision, prepareStudioArtifactWrite, readStudioArtifact, sealStudioArtifactRevision, STUDIO_REMOVED_DIGEST, studioPointerRemoved, studioWriteMedium, StudioArtifactConflict, StudioArtifactRefused, writePreparedStudioArtifactRevisions, type StudioArtifactRead, type StudioFailure, type StudioPreparedArtifactRevision, type StudioPreparedArtifactWrite } from "./artifact-store.ts";
 import { studioArtifactIndexPath, studioArtifactPointerPath, studioDigest, type StudioArtifactIndex, type StudioArtifactSnapshot } from "./contract.ts";
 import { matchStudioArtifactId } from "./graph.ts";
 import { isImportedState } from "./imported-kind.ts";
@@ -21,6 +21,8 @@ import { parseStudioTitle, studioTitlePath } from "./title.ts";
 import type { StudioAddress } from "./controller-core.ts";
 import { assertStudioWorkActive } from "./resume-hold.ts";
 import { readCurrentStudioSharedFreeze, studioSharedFreezeHoldsWrites } from "./shared-freeze.ts";
+import type { StudioArtifactLineage } from "./audio/lineage-classes.ts";
+import { studioRecordingRefsIn } from "./audio/lineage.ts";
 
 export type { StudioLayer } from "../../../../core/src/studio/shared-freeze.ts";
 export type StudioWriteLayer = StudioLayer | { readonly kind: "production"; readonly productionId: string };
@@ -35,6 +37,7 @@ export type StudioLayerWrite = {
   readonly author: Principal;
   readonly origin: ChangeOrigin;
   readonly summary: string;
+  readonly lineage: StudioArtifactLineage;
   readonly proposalId?: string;
   readonly inputs?: readonly ArtifactRef[];
   readonly inputDigest?: string;
@@ -45,6 +48,7 @@ export type StudioLayerWrite = {
   readonly type: ArtifactType;
   readonly baseRevision: number;
   readonly author: Principal;
+  readonly lineage: StudioArtifactLineage;
   readonly proposalId: string;
   readonly remove: true;
   readonly content?: never;
@@ -385,14 +389,15 @@ async function prepareSharedRevision(tx: StateTransaction, accountId: string, pr
   const revision = (currentRevision ?? 0) + 1;
   const candidate: Record<string, unknown> = { artifactId, type, revision, digest, parentRevision: currentRevision, baseDigest: pointer?.digest ?? null, schemaVersion: object(content) ? content.schemaVersion : null, createdAt, author: write.author, origin: write.origin, summary: write.summary };
   if (write.proposalId !== undefined) candidate.proposalId = write.proposalId;
+  const sources = write.lineage?.from === "sources" ? write.lineage.refs : [];
   if (prepared.copiedFrom !== undefined && write.origin === "change_request") {
-    candidate.inputs = [{ artifactId: prepared.copiedFrom.artifactId, revision: prepared.copiedFrom.revision, digest: prepared.copiedFrom.digest }];
-  } else if (write.inputs !== undefined) candidate.inputs = [...write.inputs];
+    candidate.inputs = [{ artifactId: prepared.copiedFrom.artifactId, revision: prepared.copiedFrom.revision, digest: prepared.copiedFrom.digest }, ...sources.filter((ref) => ref.artifactId !== prepared.copiedFrom?.artifactId || ref.revision !== prepared.copiedFrom?.revision || ref.digest !== prepared.copiedFrom?.digest)];
+  } else if (write.inputs !== undefined || sources.length > 0) candidate.inputs = [...(write.inputs ?? []), ...sources.filter((ref) => !write.inputs?.some((input) => input.artifactId === ref.artifactId && input.revision === ref.revision && input.digest === ref.digest))];
   if (write.inputDigest !== undefined) candidate.inputDigest = write.inputDigest;
   if (prepared.copiedFrom !== undefined) candidate.copiedFrom = prepared.copiedFrom;
   const checked = validateStudioRevision(candidate);
   if (!checked.valid) refuse("revision record is not valid", checked.failures);
-  return { record: checked.value, revisionPath: studioLayerArtifactRevisionPath(accountId, layer, artifactId, revision), pointerPath, pointer: { schemaVersion: 1, artifactId, type, revision, digest }, previousPointer: pointer, indexPath, previousIndex: index };
+  return sealStudioArtifactRevision(tx, { record: checked.value, lineage: write.lineage, revisionPath: studioLayerArtifactRevisionPath(accountId, layer, artifactId, revision), pointerPath, pointer: { schemaVersion: 1, artifactId, type, revision, digest }, previousPointer: pointer, indexPath, previousIndex: index }, studioRecordingRefsIn(content), null, null);
 }
 
 /** Publishes first, then checks every fence and writes the whole batch in one transaction. */
@@ -437,9 +442,11 @@ export async function writeStudioLayerArtifacts(db: StateDatabase, accountId: st
       if (published.digest !== STUDIO_REMOVED_DIGEST) throw new StateValueIntegrityError("removed document digest differs");
       prepared.push({
         kind: "production", value: {
-          removed: true, digest: published.digest, schemaVersion: null, write: {
+          removed: true, digest: published.digest, schemaVersion: null,
+          medium: await studioWriteMedium(guarded, { accountId, productionId: write.layer.productionId }, { type: write.type, content: null, lineage: write.lineage }),
+          write: {
             accountId, productionId: write.layer.productionId, artifactId: write.artifactId, type: write.type, baseRevision: write.baseRevision,
-            content: null, author: write.author, origin: "change_request", proposalId: write.proposalId, summary: "Shared with the project",
+            content: null, author: write.author, origin: "change_request", proposalId: write.proposalId, summary: "Shared with the project", lineage: write.lineage,
           }
         }
       });
@@ -576,11 +583,11 @@ export async function migrateStudioProductionScopes(db: StateDatabase, address: 
     const inputDigest = studioDigest(inputs as unknown as Json);
     if (destination === null) {
       const content: Json = { ...ownCanon.content, scope: "project" };
-      writes.push({ layer, artifactId: "canon", type: "canon", baseRevision: null, content, author, origin: "transform", summary: "Moved legacy canon into its series", inputs, inputDigest });
+      writes.push({ layer, artifactId: "canon", type: "canon", baseRevision: null, content, author, origin: "transform", summary: "Moved legacy canon into its series", inputs, inputDigest, lineage: { from: "sources", refs: inputs } });
       seriesCanonEntries = sourceEntries.length;
     }
     const content: Json = { ...ownCanon.content, scope: "production", entries: residual };
-    writes.push({ layer: { kind: "production", productionId }, artifactId: "canon", type: "canon", baseRevision: ownCanon.pointer.revision, content, author, origin: "transform", summary: "Moved inherited canon into its series", inputs, inputDigest });
+    writes.push({ layer: { kind: "production", productionId }, artifactId: "canon", type: "canon", baseRevision: ownCanon.pointer.revision, content, author, origin: "transform", summary: "Moved inherited canon into its series", inputs, inputDigest, lineage: { from: "sources", refs: inputs } });
     productionCanon = { revision: ownCanon.pointer.revision + 1, entries: residual.length };
   }
   for (const write of writes) {

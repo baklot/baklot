@@ -116,7 +116,7 @@ describe("recording transcripts", () => {
    const added = await addStudioRecording(w.rt, w.address, w.input);
    const file = { artifactId: added.artifactId, revision: added.revision, digest: `sha256:${w.input.hex}` };
    const content = { schemaVersion: 1 as const, recordingId: "interview", recording: file, words: [{ text: "Secret", startMs: 0, endMs: 20 }], text: "Secret" };
-   await writeStudioArtifact(w.db, { ...w.address, artifactId: "transcript/interview/1", type: "transcript", baseRevision: null, content, author: { kind: "system", component: "studio.transcribe" }, origin: "transform", summary: "Transcribed.", inputs: [file], inputDigest: file.digest });
+   await writeStudioArtifact(w.db, { lineage: { from: "sources", refs: [file] }, ...w.address, artifactId: "transcript/interview/1", type: "transcript", baseRevision: null, content, author: { kind: "system", component: "studio.transcribe" }, origin: "transform", summary: "Transcribed.", inputs: [file], inputDigest: file.digest });
    expect(await readStudioTranscripts(w.db, w.address)).toEqual([content]);
    await w.withdraw();
    const withheld = await readStudioTranscripts(w.db, w.address);
@@ -132,16 +132,16 @@ describe("recording transcripts", () => {
    const added = await addStudioRecording(w.rt, w.address, w.input);
    const file = { artifactId: added.artifactId, revision: added.revision, digest: `sha256:${w.input.hex}` };
    const content = { schemaVersion: 1 as const, recordingId: "interview", recording: file, words: [{ text: "Private", startMs: 0, endMs: 20 }], text: "Private" };
-   await writeStudioArtifact(w.db, { ...w.address, artifactId: "transcript/interview/1", type: "transcript", baseRevision: null, content, author: { kind: "system", component: "studio.transcribe" }, origin: "transform", summary: "Transcribed.", inputs: [file], inputDigest: file.digest });
+   await writeStudioArtifact(w.db, { lineage: { from: "sources", refs: [file] }, ...w.address, artifactId: "transcript/interview/1", type: "transcript", baseRevision: null, content, author: { kind: "system", component: "studio.transcribe" }, origin: "transform", summary: "Transcribed.", inputs: [file], inputDigest: file.digest });
    const set = await readStudioArtifact(w.db, { ...w.address, artifactId: "recording-set" });
    const plan = await readStudioArtifact(w.db, { ...w.address, artifactId: "recording-plan" });
    if (!set || !plan) throw new Error("recording or plan missing");
-   await writeStudioArtifact(w.db, { ...w.address, artifactId: "recording-plan", type: "recording-plan", baseRevision: plan.pointer.revision,
+   await writeStudioArtifact(w.db, { lineage: { from: "human_input" }, ...w.address, artifactId: "recording-plan", type: "recording-plan", baseRevision: plan.pointer.revision,
     content: { schemaVersion: 1, recordings: [{ id: "interview", order: 1, segmentId: STUDIO_STARTER.sceneId, where: "Studio", speakerIds: ["guest-a"], lineIds: [STUDIO_STARTER.beatId], targetSeconds: 30 }] },
     author: w.person, origin: "human_edit", summary: "Removed a speaker from the plan." });
    const cast = await readStudioArtifact(w.db, { ...w.address, artifactId: "cast" });
    if (!cast) throw new Error("cast missing");
-   await writeStudioArtifact(w.db, { ...w.address, artifactId: "cast", type: "cast", baseRevision: cast.pointer.revision,
+   await writeStudioArtifact(w.db, { lineage: { from: "human_input" }, ...w.address, artifactId: "cast", type: "cast", baseRevision: cast.pointer.revision,
     content: { schemaVersion: 1, members: [
      { role: "narrator", id: "narrator", name: "Narrator", voiceId: "voice-1" },
      { role: "known_person", id: "guest-a", name: "Ana Ruiz", personId: "person-a", rightsRequired: { likeness: false, voice: true } },
@@ -159,14 +159,14 @@ describe("recording transcripts", () => {
    const existing = await readStudioArtifact(w.db, { ...w.address, artifactId: "recording-plan" });
    if (!existing) throw new Error("recording plan missing");
    const plan = { schemaVersion: 1, recordings: [{ id: "interview", order: 1, segmentId: STUDIO_STARTER.sceneId, where: "Studio", speakerIds: ["guest-a"], lineIds: [STUDIO_STARTER.beatId], targetSeconds: 30 }] };
-   const first = await writeStudioArtifact(w.db, { ...w.address, artifactId: "recording-plan", type: "recording-plan", baseRevision: existing.pointer.revision, content: plan, author: w.person, origin: "human_edit", summary: "One speaker." });
+   const first = await writeStudioArtifact(w.db, { lineage: { from: "human_input" }, ...w.address, artifactId: "recording-plan", type: "recording-plan", baseRevision: existing.pointer.revision, content: plan, author: w.person, origin: "human_edit", summary: "One speaker." });
    await w.grant("person-a"); const secondGrant = await w.grant("person-b");
    const added = await addStudioRecording(w.rt, w.address, w.input);
    const file = { artifactId: added.artifactId, revision: added.revision, digest: `sha256:${w.input.hex}` };
    const content = { schemaVersion: 1 as const, recordingId: "interview", recording: file, words: [{ text: "Private", startMs: 0, endMs: 20 }], text: "Private" };
-   await writeStudioArtifact(w.db, { ...w.address, artifactId: "transcript/interview/1", type: "transcript", baseRevision: null, content, author: { kind: "system", component: "studio.transcribe" }, origin: "transform", summary: "Transcribed.", inputs: [file], inputDigest: file.digest });
+   await writeStudioArtifact(w.db, { lineage: { from: "sources", refs: [file] }, ...w.address, artifactId: "transcript/interview/1", type: "transcript", baseRevision: null, content, author: { kind: "system", component: "studio.transcribe" }, origin: "transform", summary: "Transcribed.", inputs: [file], inputDigest: file.digest });
    expect(await readStudioTranscripts(w.db, w.address)).toEqual([content]);
-   await writeStudioArtifact(w.db, { ...w.address, artifactId: "recording-plan", type: "recording-plan", baseRevision: first.revision, content: { ...plan, recordings: [{ ...plan.recordings[0]!, speakerIds: ["guest-a", "guest-b"] }] }, author: w.person, origin: "human_edit", summary: "Two speakers." });
+   await writeStudioArtifact(w.db, { lineage: { from: "human_input" }, ...w.address, artifactId: "recording-plan", type: "recording-plan", baseRevision: first.revision, content: { ...plan, recordings: [{ ...plan.recordings[0]!, speakerIds: ["guest-a", "guest-b"] }] }, author: w.person, origin: "human_edit", summary: "Two speakers." });
    expect(await readStudioTranscripts(w.db, w.address)).toEqual([{ recordingId: "interview", withheld: "rights_missing" }]);
    await recordStudioRights(w.db, w.address.accountId, { kind: "production", productionId: w.address.productionId }, {
     ...secondGrant, useId: "consent-interview-1-guest-b", scope: "cue", scopeId: "interview", cites: secondGrant.useId,
@@ -207,7 +207,7 @@ describe("recording transcripts", () => {
    const racing = { ...tool, async transcribe(input: Parameters<typeof tool.transcribe>[0]) {
     const result = await tool.transcribe(input);
     const content = { schemaVersion: 1 as const, recordingId: "interview", recording: file, words: [{ text: "Private", startMs: 0, endMs: 20 }], text: "Private" };
-    await writeStudioArtifact(w.db, { ...w.address, artifactId: "transcript/interview/1", type: "transcript", baseRevision: null, content, author: { kind: "system", component: "studio.transcribe" }, origin: "transform", summary: "Transcribed.", inputs: [file], inputDigest: file.digest });
+    await writeStudioArtifact(w.db, { lineage: { from: "sources", refs: [file] }, ...w.address, artifactId: "transcript/interview/1", type: "transcript", baseRevision: null, content, author: { kind: "system", component: "studio.transcribe" }, origin: "transform", summary: "Transcribed.", inputs: [file], inputDigest: file.digest });
     if (withdrawn) await w.withdraw();
     return result;
    } };

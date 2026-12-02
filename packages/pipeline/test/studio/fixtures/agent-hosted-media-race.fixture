@@ -57,12 +57,12 @@ async function setup(phase) {
   const route = { schemaVersion: 1, scope: { kind: "class", operationClass: "model-review" }, rules: { permitted: [model], mode: "cheapest_eligible", fallback: false, estimates: false } };
   const seededRoute = await readStudioArtifact(db, { ...ADDRESS, artifactId: "routing/class/model-review" });
   if (!seededRoute) throw new Error("missing commissioned model-review route");
-  await writeStudioArtifact(db, { ...ADDRESS, artifactId: "routing/class/model-review", type: "routing", baseRevision: seededRoute.pointer.revision, content: route, author: { kind: "system", component: "agent-race-fixture" }, origin: "transform", summary: "Read route", inputs: [], inputDigest: studioDigest(route) }, { clock });
+  await writeStudioArtifact(db, { lineage: { from: "no_recording_content" }, ...ADDRESS, artifactId: "routing/class/model-review", type: "routing", baseRevision: seededRoute.pointer.revision, content: route, author: { kind: "system", component: "agent-race-fixture" }, origin: "transform", summary: "Read route", inputs: [], inputDigest: studioDigest(route) }, { clock });
   const driver = new MemoryGcsStorageDriver();
   const store = createStudioMediaStore({ db, bucket: "agent-race-test", driver, cacheDir: tmpdir(), probe: async () => ({ durationSeconds: 1 }) });
   const owner = { ...ADDRESS, unitId: "fixture", operation: "original" };
   const originalMedia = await store.put(owner, new TextEncoder().encode("original image"), "image/png");
-  const revision = await writeStudioArtifact(db, { ...ADDRESS, artifactId: "board-study/SH1", type: "board-study", baseRevision: null, content: null, digest: originalMedia.digest, author: OWNER, origin: "human_edit", summary: "Study" }, { clock });
+  const revision = await writeStudioArtifact(db, { lineage: { from: "human_input" }, ...ADDRESS, artifactId: "board-study/SH1", type: "board-study", baseRevision: null, content: null, digest: originalMedia.digest, author: OWNER, origin: "human_edit", summary: "Study" }, { clock });
   const subject = { kind: "revision", artifactId: revision.artifactId, revision: revision.revision, digest: revision.digest };
   const work = studioAgentWorkRecordSchema.parse({ ...workFixture, productionId: ADDRESS.productionId, stageId: "storyboard", role: "art-director", kind: "read", subject, bases: [{ artifactId: revision.artifactId, revision: revision.revision, digest: revision.digest }], startedBy: { kind: "stage_call", stageId: "shot-plan", id: callId, at: new Date(CLOCK_MS).toISOString(), person: OWNER }, inputBindingDigest: studioDigest({ subject, role: "art-director" }) });
   const rootPath = hostedProductionPath(ADDRESS.accountId, ADDRESS.productionId);

@@ -53,7 +53,7 @@ export async function setChangeSettings(
   const content = routingRecord();
   await writeStudioArtifact(
    db,
-   {
+   { lineage: { from: "no_recording_content" },
     accountId,
     productionId,
     artifactId: routingArtifactId({ kind: "class", operationClass: INTERPRETATION_CLASS }),

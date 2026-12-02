@@ -228,17 +228,21 @@ test("workspace pages return metadata, not recording-derived documents or extern
     const secret = "Private transcript and recording-derived heading";
     const transcript = { schemaVersion: 1 as const, recordingId: "interview", recording, words: [{ text: secret, startMs: 0, endMs: 20 }], text: secret };
     const written = await writeStudioArtifact(w.db, {
+      lineage: { from: "sources", refs: [recording] },
       ...w.address, artifactId: "transcript/interview/1", type: "transcript", baseRevision: null, content: transcript,
       author: { kind: "system", component: "studio.transcribe" }, origin: "transform", summary: secret,
       inputs: [recording], inputDigest: recording.digest,
     }, { clock: AUDIO_CLOCK });
     const script = await readStudioArtifact(w.db, { ...w.address, artifactId: "script" });
     if (!script || !script.content || typeof script.content !== "object" || Array.isArray(script.content) || !Array.isArray(script.content["scenes"])) throw new Error("script missing");
-    const content = { ...script.content, scenes: script.content["scenes"].map((scene) => {
-      if (!scene || typeof scene !== "object" || Array.isArray(scene)) throw new Error("scene missing");
-      return { ...scene, heading: secret };
-    }) };
+    const content = {
+      ...script.content, scenes: script.content["scenes"].map((scene) => {
+        if (!scene || typeof scene !== "object" || Array.isArray(scene)) throw new Error("scene missing");
+        return { ...scene, heading: secret };
+      })
+    };
     await writeStudioArtifact(w.db, {
+      lineage: { from: "sources", refs: [{ artifactId: written.artifactId, revision: written.revision, digest: written.digest }] },
       ...w.address, artifactId: "script", type: "script", baseRevision: script.pointer.revision, content,
       author: w.person, origin: "human_edit", summary: secret,
       inputs: [{ artifactId: written.artifactId, revision: written.revision, digest: written.digest }], inputDigest: written.digest,

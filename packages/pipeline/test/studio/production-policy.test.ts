@@ -60,7 +60,7 @@ describe("production policy", () => {
   expect(await readStudioProduction(db, ADDRESS)).toEqual(production);
  });
 
- test("legacy upgrade never loosens an existing cut gate or changes an audio policy", async () => {
+ test("legacy upgrade never loosens an existing cut gate, and adds only the missing cut gates, to either medium", async () => {
   for (const medium of ["picture", "audio"] as const) {
    const db = await startedProduction();
    const before = await readStudioPolicy(db, ADDRESS);
@@ -73,13 +73,30 @@ describe("production policy", () => {
    });
    await advanceCutGates(runtimeOver(db, null), ADDRESS);
    const after = await readStudioPolicy(db, ADDRESS);
-   if (medium === "audio") expect(after).toEqual(old);
-   else {
-    expect(after.version).toBe(old.version + 1);
-    expect(after.gates.find((gate) => gate.unitKind === "cut" && gate.gate === "cut_lock")).toEqual(strict);
-    expect(after.gates.find((gate) => gate.unitKind === "cut" && gate.gate === "assembly")).toBeDefined();
-   }
+   expect(after.version).toBe(old.version + 1);
+   // Nothing already there changes: every earlier gate, the strict cut lock included, is kept as it was, and only the cut gate it lacked is appended.
+   expect(after.gates.slice(0, old.gates.length)).toEqual(old.gates);
+   expect(after.gates.find((gate) => gate.unitKind === "cut" && gate.gate === "cut_lock")).toEqual(strict);
+   expect(after.gates.slice(old.gates.length).map((gate) => [gate.unitKind, gate.gate])).toEqual([["cut", "assembly"]]);
+   await advanceCutGates(runtimeOver(db, null), ADDRESS);
+   expect(await readStudioPolicy(db, ADDRESS)).toEqual(after);
   }
+ });
+
+ test("an audio production created before the cut gates existed gets exactly those gates once, through the upgrade step", async () => {
+  const db = await startedProduction();
+  const before = await readStudioPolicy(db, ADDRESS);
+  const old = { ...before, gates: before.gates.filter((gate) => gate.unitKind !== "cut" && gate.unitKind !== "shot") };
+  await db.transaction(async (tx) => {
+   tx.set(studioPolicyPath(ADDRESS.accountId, ADDRESS.productionId, old.version), old);
+   tx.set(studioCommissionPath(ADDRESS), { format: "studio-commission-v1", commission: { ...commissionFixture, productionId: ADDRESS.productionId, medium: "audio", createdBy: OWNER, createdAt: new Date(clock()).toISOString() } });
+  });
+  await advanceCutGates(runtimeOver(db, null), ADDRESS);
+  const upgraded = await readStudioPolicy(db, ADDRESS);
+  expect(upgraded.version).toBe(old.version + 1);
+  expect(upgraded.gates.slice(0, old.gates.length)).toEqual(old.gates);
+  expect(upgraded.gates.slice(old.gates.length)).toEqual(studioProducePolicyGates({ medium: "audio", confirmed: {} }).filter((gate) => gate.unitKind === "cut"));
+  expect(upgraded.gates.some((gate) => gate.unitKind === "shot")).toBe(false);
  });
  test("the policy amendment is fenced inside the write transaction", async () => {
   const db = await startedProduction();
@@ -146,12 +163,16 @@ describe("production policy", () => {
   expect(validateStudioPolicySnapshot(policy).valid).toBe(true);
  });
 
- test("audio productions get only the audio gates", () => {
+ test("audio productions get the audio gates and the cut gates, and no shot gate", () => {
   const gates = studioProducePolicyGates({ medium: "audio", release: STUDIO_GATE_RELEASE, confirmed: {} });
+  // The cut's agent read is picture-only, so a sound-only edit lock is the instrument and the person.
   expect(gates.map(({ unitKind, gate, authorities }) => ({ unitKind, gate, authorities }))).toEqual([
    { unitKind: "audio", gate: "technical", authorities: ["instrument"] },
    { unitKind: "audio", gate: "review", authorities: ["agent"] },
+   { unitKind: "cut", gate: "cut_lock", authorities: ["instrument", "human"] },
+   { unitKind: "cut", gate: "assembly", authorities: ["instrument"] },
   ]);
+  expect(gates.some((gate) => gate.unitKind === "shot")).toBe(false);
   expect(validateStudioPolicySnapshot({ ...f3Policy(), gates }).valid).toBe(true);
  });
 

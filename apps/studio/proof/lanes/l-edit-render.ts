@@ -91,7 +91,7 @@ export async function run(stack: LaneStack): Promise<readonly string[]> {
       const current = await readStudioArtifact(local.deps.db, { ...address, artifactId: take.artifactId });
       const written = await writeStudioArtifact(local.deps.db, {
         ...address, artifactId: take.artifactId, type: "take", baseRevision: current?.pointer.revision ?? null, content: null,
-        digest: stored.digest, author: { kind: "person", accountId }, origin: "human_edit", summary: take.artifactId,
+        digest: stored.digest, author: { kind: "person", accountId }, origin: "human_edit", summary: take.artifactId, lineage: { from: "human_input" },
       }, { clock: () => local.deps.clock.now() });
       staged.push({ artifactId: take.artifactId, revision: written.revision, digest: stored.digest, bytes: stored.bytes });
     }

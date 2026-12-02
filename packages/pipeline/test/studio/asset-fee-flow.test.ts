@@ -51,7 +51,7 @@ async function world(options: { readonly grant?: boolean } = {}) {
  });
  const owned = createOwnedArtifactStore({ accountId: ACCOUNT, source: { productionId: ADDRESS.productionId, unitId: "source", operation: "fixture" }, state: db, store });
  const stored = await owned.put("a reference image", "image/png");
- await writeStudioArtifact(db, { ...ADDRESS, artifactId: "source/reference/1", type: "source", baseRevision: null, content: null, digest: stored.digest, author: { kind: "system", component: "test" }, origin: "transform", summary: "Reference image", inputs: [], inputDigest: studioDigest({ reference: true }) }, { clock: () => NOW });
+ await writeStudioArtifact(db, { lineage: { from: "no_recording_content" }, ...ADDRESS, artifactId: "source/reference/1", type: "source", baseRevision: null, content: null, digest: stored.digest, author: { kind: "system", component: "test" }, origin: "transform", summary: "Reference image", inputs: [], inputDigest: studioDigest({ reference: true }) }, { clock: () => NOW });
  if (options.grant !== false) await recordSourceGrant(db, ACCOUNT, stored.digest, NOW);
  const input: Omit<StudioAssetGenerationRequestInput, "nowMs"> = {
   actor: OWNER, createToken: "one", asset: { projectId: "own", type: "cast", key: "host" }, mode: "create", expectedBase: null, baseContent: null,

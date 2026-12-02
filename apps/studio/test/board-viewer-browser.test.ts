@@ -52,7 +52,7 @@ test("the board, the starts line, the direction-book sketch and the source recor
       // Two sources, so a stage that drew only the first would show.
       if (doc.artifactId === "references" && record !== null && Array.isArray(record.entries)) content = { ...record, entries: [...record.entries, { ...(record.entries[0] as object), id: "src-2", claim: "The light moves across the room.", supportingPassage: "A second fixture passage." }] };
       if (doc.artifactId === "claims" && record !== null && Array.isArray(record.claims)) content = { ...record, claims: [{ ...(record.claims[0] as object), sourceIds: ["src-1", "src-2"] }] };
-      await writeStudioArtifact(rt.db, { ...address, artifactId: doc.artifactId, type: doc.type, baseRevision: null, content, author: person, origin: "human_edit", summary: "Local board fixture" });
+      await writeStudioArtifact(rt.db, { lineage: { from: "human_input" }, ...address, artifactId: doc.artifactId, type: doc.type, baseRevision: null, content, author: person, origin: "human_edit", summary: "Local board fixture" });
     }
     if (!rt.media) throw new Error("local media store missing");
     const stored = await withArtifactScope({ untilMs: Date.now() + 60_000 }, () => rt.media!.store.put({ ...address, unitId: "test-study", operation: "fixture" }, syntheticPng(320, 180), "image/png"));
@@ -62,10 +62,10 @@ test("the board, the starts line, the direction-book sketch and the source recor
       const input = studioArtifactInputDigest(state, artifactId);
       const shot = await readStudioArtifact(rt.db, { ...address, artifactId: `shot-contract/${shotId}` });
       if (!input.ok || !shot) throw new Error("fixture study inputs missing");
-      await writeStudioArtifact(rt.db, { ...address, artifactId, type: "board-study", baseRevision: null, content: null, digest: stored.digest, author: { kind: "system", component: "fixture" }, origin: "transform", summary: "Fake provider image", inputs: [{ artifactId: shot.revision.artifactId, revision: shot.revision.revision, digest: shot.revision.digest }], inputDigest: input.digest });
+      await writeStudioArtifact(rt.db, { lineage: { from: "sources", refs: [{ artifactId: shot.revision.artifactId, revision: shot.revision.revision, digest: shot.revision.digest }] }, ...address, artifactId, type: "board-study", baseRevision: null, content: null, digest: stored.digest, author: { kind: "system", component: "fixture" }, origin: "transform", summary: "Fake provider image", inputs: [{ artifactId: shot.revision.artifactId, revision: shot.revision.revision, digest: shot.revision.digest }], inputDigest: input.digest });
     }
-    await writeStudioArtifact(rt.db, { ...address, artifactId: "premise", type: "premise", baseRevision: null, content: { schemaVersion: 1, statement: "A room changes as the day passes." }, author: person, origin: "human_edit", summary: "Premise" });
-    await writeStudioArtifact(rt.db, { ...address, artifactId: "directions", type: "directions", baseRevision: null, content: { schemaVersion: 1, chosen: "warm", alternatives: { warm: { text: "Warm light across a quiet room." }, cold: { text: "Blue light." } } }, author: person, origin: "human_edit", summary: "Directions" });
+    await writeStudioArtifact(rt.db, { lineage: { from: "human_input" }, ...address, artifactId: "premise", type: "premise", baseRevision: null, content: { schemaVersion: 1, statement: "A room changes as the day passes." }, author: person, origin: "human_edit", summary: "Premise" });
+    await writeStudioArtifact(rt.db, { lineage: { from: "human_input" }, ...address, artifactId: "directions", type: "directions", baseRevision: null, content: { schemaVersion: 1, chosen: "warm", alternatives: { warm: { text: "Warm light across a quiet room." }, cold: { text: "Blue light." } } }, author: person, origin: "human_edit", summary: "Directions" });
     // A proof-of-concept study records what it was made from (the direction, the premise and the constraints), as the studio writes it.
     const pocInputs: { artifactId: string; revision: number; digest: string }[] = [];
     for (const artifactId of ["directions", "premise", "constraints"]) {
@@ -73,7 +73,7 @@ test("the board, the starts line, the direction-book sketch and the source recor
       if (!source) throw new Error(`fixture ${artifactId} missing`);
       pocInputs.push({ artifactId: source.revision.artifactId, revision: source.revision.revision, digest: source.revision.digest });
     }
-    await writeStudioArtifact(rt.db, { ...address, artifactId: "poc-study/1", type: "poc-study", baseRevision: null, content: null, digest: stored.digest, author: { kind: "system", component: "fixture" }, origin: "transform", summary: "Fake concept image", inputs: pocInputs, inputDigest: studioDigest(pocInputs) });
+    await writeStudioArtifact(rt.db, { lineage: { from: "sources", refs: pocInputs }, ...address, artifactId: "poc-study/1", type: "poc-study", baseRevision: null, content: null, digest: stored.digest, author: { kind: "system", component: "fixture" }, origin: "transform", summary: "Fake concept image", inputs: pocInputs, inputDigest: studioDigest(pocInputs) });
     await deriveStudioBoard(rt, address, null);
     // A limit, a cap for storyboard studies and a key for a provider that makes them: the shot list's Accept can be priced.
     await rt.db.transaction(async (tx) => {
@@ -149,7 +149,7 @@ test("the board, the starts line, the direction-book sketch and the source recor
     // SH01's study stays current, so accepting the shot list makes none for it; SH02's shot changes, so its study is stale and is the one study the planner would make.
     const sh02 = await readStudioArtifact(rt.db, { ...address, artifactId: "shot-contract/SH02" });
     if (!sh02 || sh02.content === null || typeof sh02.content !== "object" || Array.isArray(sh02.content)) throw new Error("fixture SH02 missing");
-    await writeStudioArtifact(rt.db, { ...address, artifactId: "shot-contract/SH02", type: "shot-contract", baseRevision: sh02.revision.revision, content: { ...sh02.content, prompt: "The room, the light crossing the floor slowly." }, author: person, origin: "human_edit", summary: "Reword SH02" });
+    await writeStudioArtifact(rt.db, { lineage: { from: "human_input" }, ...address, artifactId: "shot-contract/SH02", type: "shot-contract", baseRevision: sh02.revision.revision, content: { ...sh02.content, prompt: "The room, the light crossing the floor slowly." }, author: person, origin: "human_edit", summary: "Reword SH02" });
     await open("shot-plan");
     const shotPlan = await page.evaluate(async (url) => (await fetch(url)).json(), `/api/studio/productions/${pid}/stages/shot-plan`) as { call: { kind: string } };
     expect(shotPlan.call.kind).toBe("decide");
@@ -198,7 +198,7 @@ test("the board, the starts line, the direction-book sketch and the source recor
     // A look that has since changed is not shown as the look: revising the premise the study was made from retires the sketch.
     const premise = await readStudioArtifact(rt.db, { ...address, artifactId: "premise" });
     if (!premise) throw new Error("fixture premise missing");
-    await writeStudioArtifact(rt.db, { ...address, artifactId: "premise", type: "premise", baseRevision: premise.revision.revision, content: { schemaVersion: 1, statement: "A room changes slowly." }, author: person, origin: "human_edit", summary: "Premise revised" });
+    await writeStudioArtifact(rt.db, { lineage: { from: "human_input" }, ...address, artifactId: "premise", type: "premise", baseRevision: premise.revision.revision, content: { schemaVersion: 1, statement: "A room changes slowly." }, author: person, origin: "human_edit", summary: "Premise revised" });
     await open("direction-book");
     expect(await page.locator(".made-sketch").count()).toBe(0);
     // A new study from the premise now in force is the look again.
@@ -208,7 +208,7 @@ test("the board, the starts line, the direction-book sketch and the source recor
       if (!source) throw new Error(`fixture ${artifactId} missing`);
       nowInputs.push({ artifactId: source.revision.artifactId, revision: source.revision.revision, digest: source.revision.digest });
     }
-    await writeStudioArtifact(rt.db, { ...address, artifactId: "poc-study/2", type: "poc-study", baseRevision: null, content: null, digest: stored.digest, author: { kind: "system", component: "fixture" }, origin: "transform", summary: "Fake concept image", inputs: nowInputs, inputDigest: studioDigest(nowInputs) });
+    await writeStudioArtifact(rt.db, { lineage: { from: "sources", refs: nowInputs }, ...address, artifactId: "poc-study/2", type: "poc-study", baseRevision: null, content: null, digest: stored.digest, author: { kind: "system", component: "fixture" }, origin: "transform", summary: "Fake concept image", inputs: nowInputs, inputDigest: studioDigest(nowInputs) });
     await open("direction-book");
     expect(await page.locator(".made-sketch .frame img").getAttribute("data-anchor-artifact")).toBe("poc-study/2");
     // Sent back with a note after it was made, the study is rejected: its replacement is the look, not this sketch.

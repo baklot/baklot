@@ -3,8 +3,8 @@ import { STUDIO_AGENT_READ_FORMAT, STUDIO_AGENT_READ_HEAD_FORMAT, studioAgentRea
 import { providerIdSchema } from "../../../../core/src/studio/common.ts";
 import { validateStudioPointer, type StudioPointer } from "../../../../core/src/studio/revision.ts";
 import { hostedActionPath, hostedProductionPath, StateConflict, type Action, type Lease, type Production, type StateDatabase, type StateTransaction } from "../production-state.ts";
-import { assertStateMutationBudget, canonicalStateJson } from "../state-values.ts";
-import { prepareAgentCompletion, assertAgentCompletion, bufferedTransaction, completeAgentCandidate, fencedAgentResultDatabase, type StudioAgentCompletionInput } from "./agent-candidates.ts";
+import { assertStateMutationBudget, bufferedTransaction, canonicalStateJson } from "../state-values.ts";
+import { prepareAgentCompletion, assertAgentCompletion, completeAgentCandidate, fencedAgentResultDatabase, type StudioAgentCompletionInput } from "./agent-candidates.ts";
 import { studioAgentGateNodes, studioAgentReadWords, studioAgentStageScope } from "./agent-context.ts";
 import { agentRowMakers } from "./agent-makers.ts";
 import type { StudioAgentOutput, StudioAgentRunnerLease, StudioAgentWorkLease } from "./agent-ports.ts";
@@ -134,7 +134,7 @@ export async function completeAgentRead(rt: StudioRuntime, address: StudioAddres
     await rt.db.transaction(async (tx) => {
       const buffered = bufferedTransaction(tx);
       await within(buffered.tx);
-      buffered.flush();
+      buffered.flush(tx);
     });
   } else {
     const production = await rt.db.get<Production>(hostedProductionPath(address.accountId, address.productionId));

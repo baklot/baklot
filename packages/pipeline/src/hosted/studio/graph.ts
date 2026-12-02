@@ -42,6 +42,15 @@ import type { WorkflowBinding } from "../workflow-graph.ts";
 const GRAPH: StudioDependencyGraph = STUDIO_DEPENDENCY_GRAPH;
 
 /** The production's medium: the commission's, read into the binding state. A state with none is a picture production. */
+/**
+ * The inputs a node binds for this production's medium. An input scoped to a medium moves no binding of another medium: a picture
+ * production resolves none of an audio input, so adding one for audio leaves every picture digest as it was.
+ */
+export function studioBoundInputs(state: StudioBindingState, node: { readonly inputs: readonly { readonly selector: string; readonly edge: string; readonly requiredForMedium?: readonly StudioMedium[] }[] }): readonly { readonly selector: string }[] {
+ const medium = studioProductionMedium(state);
+ return node.inputs.filter((input) => input.edge === "binds" && (input.requiredForMedium === undefined || input.requiredForMedium.includes(medium)));
+}
+
 function studioProductionMedium(state: StudioBindingState): StudioMedium {
  return state.medium ?? "picture";
 }
@@ -371,6 +380,8 @@ function lockedEditRevision(state: StudioBindingState, _parsed: StudioSelector, 
  * plan does not compile or its lines do not read.
  */
 function voiceLines(state: StudioBindingState, _parsed: StudioSelector, _params: Params, text: string): Outcome {
+ // A sound-only production voices nothing itself: every voice in it is a recording, which the recording plan binds.
+ if (studioProductionMedium(state) === "audio") return { selector: text, entries: [] };
  if (!state.plan.ok) return unavailable(planUnavailable(state.plan.failures));
  try {
   return { selector: text, entries: sortEntries(studioProductionVoiceReads(state.plan.plan).map((read) => ({ id: read.id, digest: studioDigest(read) }))) };
@@ -635,7 +646,7 @@ export function studioGateBinding(state: StudioBindingState, unit: StudioUnitRef
  const inputs = new Map<string, StudioResolution>();
  const firstResolutions: StudioResolution[] = [];
  for (const node of nodes) {
-  const binds = (audioDecision !== undefined && node.authority === "human" ? audioDecision.inputs : node.inputs).filter((input) => input.edge === "binds").map((input) => input.selector);
+  const binds = studioBoundInputs(state, audioDecision !== undefined && node.authority === "human" ? audioDecision : node).map((input) => input.selector);
   const first = binds[0];
   if (first === undefined) {
    reasons.add(`${node.instrument} declares no binds input`);
@@ -687,7 +698,7 @@ export function studioDecisionBinding(state: StudioBindingState, stage: string, 
 
  const reasons = new Set<string>();
  const inputs = new Map<string, StudioResolution>();
- const binds = node.inputs.filter((input) => input.edge === "binds").map((input) => input.selector);
+ const binds = studioBoundInputs(state, node).map((input) => input.selector);
  for (const raw of binds) {
   const outcome = resolveStudioSelector(state, raw, params);
   if ("unavailable" in outcome) reasons.add(`${substitute(raw, params)}: ${outcome.unavailable}`);
@@ -707,6 +718,20 @@ export function studioDecisionBinding(state: StudioBindingState, stage: string, 
   implementationDigest: studioDigest([]),
  };
  return { ok: true, binding, resolutions };
+}
+
+/**
+ * The live binding a recorded human decision is judged current against: the binding it was recorded under. A round opens its
+ * version on the gate the human stage decides (rounds.ts), so a decision on the board, plan, listening review or package is read
+ * back through that same gate binding; the cut lock and an escalation are recorded on the decision node's own binding.
+ */
+export function studioRecordedDecisionBinding(state: StudioBindingState, stage: string, subject: StudioSubject): StudioGateBindingResult {
+ if (subject.kind === "production") {
+  if (stage === "board" || stage === "plan") return studioGateBinding(state, INTENT_UNIT, "greenlight");
+  if (stage === "screening") return studioGateBinding(state, INTENT_UNIT, "screening");
+  if (stage === "package") return studioGateBinding(state, DELIVER_UNIT, "package");
+ }
+ return studioDecisionBinding(state, stage, subject);
 }
 
 /** The digest of an artifact's declared inputs, resolved with the params its id binds (02 section 4.3). */

@@ -40,6 +40,8 @@ import { deliverStudioJournalAct } from "./act-journal.ts";
 import { prepareStudioActJournal, type StudioJournalAct } from "./act-journal-store.ts";
 import { assertStudioWorkActive } from "./resume-hold.ts";
 import { assertStudioLayerRefusalsCurrent, prepareStudioLayerRefusals } from "./scope-store.ts";
+import type { StudioArtifactLineage } from "./audio/lineage-classes.ts";
+import { studioContentLineage } from "./audio/lineage.ts";
 import {
  INTENT_UNIT,
  STUDIO_COMPILED_CONTRACT_TYPES,
@@ -925,7 +927,9 @@ function readsPlan(state: StudioBindingState, gate: string): boolean {
  */
 export function studioAfterChange(before: StudioBindingState, replacements: readonly StudioArtifactSnapshot[]): StudioBindingState {
  const changed = new Map(replacements.map((artifact) => [artifact.artifactId, artifact]));
- const artifacts = [...before.artifacts.values()].filter((artifact) => artifact.artifactId !== PLAN_ARTIFACT).map((artifact) => {
+ // A sound-only production's plan is the audio plan, which a change to its documents does not recompile here: it stays as it was.
+ const audio = before.medium === "audio";
+ const artifacts = [...before.artifacts.values()].filter((artifact) => audio || artifact.artifactId !== PLAN_ARTIFACT).map((artifact) => {
   const replacement = changed.get(artifact.artifactId);
   if (replacement !== undefined) changed.delete(artifact.artifactId);
   return replacement ?? artifact;
@@ -933,6 +937,8 @@ export function studioAfterChange(before: StudioBindingState, replacements: read
  artifacts.push(...changed.values());
  const binding = {
   productionId: before.productionId, policy: before.policy, release: before.release,
+  // The medium decides which graph inputs apply: a state without it reads as a picture production and drops the sound-only ones.
+  ...(before.medium === undefined ? {} : { medium: before.medium }),
   ...(before.series === undefined ? {} : { series: before.series === null ? null : { seriesId: before.series.seriesId, artifacts: [...before.series.artifacts.values()] } }),
   ...(before.layers === undefined ? {} : { layers: before.layers }),
  };
@@ -1251,16 +1257,19 @@ export async function acceptStudioProposal(rt: StudioRuntime, address: StudioAdd
    return body(tx);
   }),
  };
+ const recorded = await studioContentLineage(rt.db, address, current.type, content);
+ const declared: StudioArtifactLineage = recorded.length > 0 ? { from: "sources", refs: recorded } : { from: "no_recording_content" };
  const write = {
   accountId: address.accountId, productionId: address.productionId, artifactId: target.artifactId,
   type: current.type, baseRevision: target.baseRevision, content, author: input.person,
   origin: "change_request" as const, proposalId: input.proposalId,
   summary: `Change accepted: ${record.proposal.expectedEffects[0] ?? input.proposalId}`,
- };
+ lineage: declared,};
  const prepared = await prepareStudioArtifactWrite(fencedDb, write);
  const layerFences = await prepareStudioLayerRefusals(fencedDb, address.accountId, [{
   layer: { kind: "production", productionId: address.productionId }, artifactId: write.artifactId, type: write.type,
   baseRevision: write.baseRevision, content, author: write.author, origin: write.origin, summary: write.summary,
+  lineage: declared,
  }]);
  try {
   const result = await rt.db.transaction(async (tx) => {

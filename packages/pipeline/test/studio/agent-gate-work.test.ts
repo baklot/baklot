@@ -139,7 +139,7 @@ async function unplacedGateSource(db: MemoryStateDatabase): Promise<void> {
   const shared = await readStudioLayerArtifact(db, ADDRESS.accountId, { kind: "project", projectId: placement.seriesId }, "canon");
   const own = await readStudioArtifact(db, { ...ADDRESS, artifactId: "canon" });
   if (!shared?.content || typeof shared.content !== "object" || Array.isArray(shared.content) || !own) throw new Error("starter canon missing");
-  const prepared = await prepareStudioArtifactWrite(db, { ...ADDRESS, artifactId: "canon", type: "canon", baseRevision: own.pointer.revision, content: { ...shared.content, scope: "production" }, author: OWNER, origin: "human_edit", summary: "Legacy local canon." });
+  const prepared = await prepareStudioArtifactWrite(db, { lineage: { from: "human_input" }, ...ADDRESS, artifactId: "canon", type: "canon", baseRevision: own.pointer.revision, content: { ...shared.content, scope: "production" }, author: OWNER, origin: "human_edit", summary: "Legacy local canon." });
   const projects = await readStudioProjects(db, ADDRESS.accountId);
   await db.transaction(async (tx) => {
     const revision = await prepareStudioArtifactRevision(tx, prepared, new Date(clock()).toISOString());

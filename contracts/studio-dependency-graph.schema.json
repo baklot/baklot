@@ -234,6 +234,13 @@
                     "binds",
                     "references"
                   ]
+                },
+                "requiredForMedium": {
+                  "type": "array",
+                  "description": "The production media this input is bound for. Absent means both media: a medium that does not name it resolves, and hashes, no entry for it.",
+                  "minItems": 1,
+                  "uniqueItems": true,
+                  "items": { "$ref": "https://backlot.local/contracts/studio/common.schema.json#/$defs/studioMedium" }
                 }
               }
             }

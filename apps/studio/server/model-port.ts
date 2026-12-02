@@ -1,6 +1,9 @@
 import type { FetchImpl } from "../../../packages/core/src/spend-authority.ts";
+import { operationTransportDigest } from "../../../packages/pipeline/src/hosted/operation-state.ts";
+import { StateConflict } from "../../../packages/pipeline/src/hosted/production-state.ts";
 import type { StudioPreparedTransport } from "../../../packages/pipeline/src/hosted/studio/contract.ts";
 import type { StudioModelPort } from "../../../packages/pipeline/src/hosted/studio/model-call.ts";
+import { consumeStudioConsentWireGrant } from "../../../packages/pipeline/src/hosted/studio/audio/consent-fence.ts";
 import { deleteGeminiFile, uploadGeminiFile } from "../../../packages/providers/src/gemini-files.ts";
 import { countTextInput, prepareTextRequest, sendTextRequest, type PreparedTextRequest } from "../../../packages/providers/src/text-interpretation.ts";
 import { lookupTextModelFacts } from "../../../packages/providers/src/text-model-facts.ts";
@@ -36,7 +39,16 @@ export function studioModelPortOf(vendorFetch: FetchImpl): StudioModelPort {
    return result.ok ? { ok: true, inputTokens: result.evidence.inputTokens, evidenceDigest: result.evidence.evidenceDigest } : { ok: false, status: result.status };
   },
   async send(call, options) {
-   const result = await sendTextRequest(preparedOf(call), { apiKey: options.apiKey, fetchImpl: vendorFetch });
+   // The grant is spent only as the request reaches fetch, so a refusal before that point leaves it unspent and no request was sent.
+   const prepared = preparedOf(call);
+   if (operationTransportDigest(call.transport) !== options.consent.transportDigest) throw new StateConflict("recording consent wire clearance unavailable");
+   const result = await sendTextRequest(prepared, {
+    apiKey: options.apiKey,
+    fetchImpl: (input, init) => {
+     consumeStudioConsentWireGrant(options.consent);
+     return vendorFetch(input, init);
+    },
+   });
    return result.ok ? { ok: true, ...result.response } : { ok: false, status: result.status };
   },
   upload(bytes, mediaType, options) {

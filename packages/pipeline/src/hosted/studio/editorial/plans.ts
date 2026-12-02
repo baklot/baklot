@@ -5,8 +5,9 @@ import type { StudioCutModel } from "./cut-model.ts";
 export type ProgramInputs = StudioProgramPlan["inputs"];
 export interface CutPlanInput {
   readonly model: StudioCutModel;
-  readonly width: number;
-  readonly height: number;
+  /** The picture size; null for a sound-only cut, which has no picture. */
+  readonly width: number | null;
+  readonly height: number | null;
   readonly inputs: ProgramInputs;
   readonly duckRampFrames: number;
 }
@@ -41,6 +42,8 @@ export function pausesPlan(input: { readonly fps: number; readonly inputs: Progr
 export function cutPlan(input: CutPlanInput): StudioProgramPlan {
   const { model } = input;
   const pictures = model.items.filter((item) => item.track === "V1");
+  if (model.medium === "audio") return soundCutPlan(input);
+  if (input.width === null || input.height === null) throw new Error("a picture cut needs its frame size");
   if (pictures.length === 0 || pictures.some((item) => item.source === null)) throw new Error("the cut has no renderable picture");
   const picture = pictures.map((item) => ({ id: item.id, input: item.source!.digest, inFrame: item.source!.inFrame, outFrame: item.source!.outFrame, grade: null }));
   const joins: NonNullable<StudioProgramPlan["picture"]>["joins"] = model.joins.map((join, after) => {
@@ -48,7 +51,18 @@ export function cutPlan(input: CutPlanInput): StudioProgramPlan {
     if (drawn === null) throw new Error("unsupported_join");
     return drawn.method === "effect" ? { after, method: "effect" as const, effect: drawn.effect, frames: drawn.frames } : { after, method: drawn.method, frames: drawn.frames };
   });
-  const placements = model.items.filter((item) => item.placement !== null && item.source !== null).map((item) => {
+  const placements = placementsOf(model);
+  const named = new Set([...picture.map((item) => item.input), ...placements.map((item) => item.input)]);
+  const inputs = unique(input.inputs).filter((item) => named.has(item.digest));
+  if (inputs.length !== named.size) throw new Error("a cut input is missing");
+  return { schemaVersion: 1, kind: "cut", profile: "cut-v1", fps: model.fps, width: input.width, height: input.height, frames: model.frames,
+    picture: { items: picture, joins, titles: [] }, sound: { placements, silences: model.silences.map(({ startFrame, endFrame }) => ({ startFrame, endFrame })), duckRampFrames: input.duckRampFrames, stems: null, loudness: null },
+    textFree: false, measure: { ...measure(), frames: true, loudness: true, stems: true, joins: true }, archive: null, inputs };
+}
+
+/** Sound placements as the renderer's plan carries them, with a placement trimmed at the cut's start keeping its source frame. */
+function placementsOf(model: StudioCutModel): Extract<NonNullable<StudioProgramPlan["sound"]>, { readonly placements: unknown }>["placements"] {
+  return model.items.filter((item) => item.placement !== null && item.source !== null).map((item) => {
     const placement = item.placement!;
     const offset = item.source!.inFrame - placement.sourceInFrame;
     const duration = item.duration;
@@ -58,12 +72,19 @@ export function cutPlan(input: CutPlanInput): StudioProgramPlan {
       startFrame: item.start, durationInFrames: duration, volume: placement.volume, duckTo: placement.duckTo ?? null,
       fadeInFrames, fadeOutFrames, ...(placement.loop === undefined ? {} : { loop: placement.loop }) };
   });
-  const named = new Set([...picture.map((item) => item.input), ...placements.map((item) => item.input)]);
+}
+
+/** A sound-only cut: the placed recordings and nothing else, with no picture size and no picture track. */
+function soundCutPlan(input: CutPlanInput): StudioProgramPlan {
+  const { model } = input;
+  const placements = placementsOf(model);
+  if (placements.length === 0) throw new Error("the cut has no sound to render");
+  const named = new Set(placements.map((item) => item.input));
   const inputs = unique(input.inputs).filter((item) => named.has(item.digest));
   if (inputs.length !== named.size) throw new Error("a cut input is missing");
-  return { schemaVersion: 1, kind: "cut", profile: "cut-v1", fps: model.fps, width: input.width, height: input.height, frames: model.frames,
-    picture: { items: picture, joins, titles: [] }, sound: { placements, silences: model.silences.map(({ startFrame, endFrame }) => ({ startFrame, endFrame })), duckRampFrames: input.duckRampFrames, stems: null, loudness: null },
-    textFree: false, measure: { ...measure(), frames: true, loudness: true, stems: true, joins: true }, archive: null, inputs };
+  return { schemaVersion: 1, kind: "cut", profile: "cut-v1", fps: model.fps, width: null, height: null, frames: model.frames,
+    picture: null, sound: { placements, silences: model.silences.map(({ startFrame, endFrame }) => ({ startFrame, endFrame })), duckRampFrames: input.duckRampFrames, stems: null, loudness: null },
+    textFree: false, measure: { ...measure(), frames: true, loudness: true, stems: true }, archive: null, inputs };
 }
 
 /** A reel uses the supplied picture spans in order and no sound. */

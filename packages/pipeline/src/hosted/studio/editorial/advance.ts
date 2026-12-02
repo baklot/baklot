@@ -28,13 +28,14 @@ import { recordAcceptedEditorialCalls } from "./candidate-acceptance.ts";
 import { cutModelOf, cutModelOfVersion, expandResolvedPassages, type StudioCutModel } from "./cut-model.ts";
 import { readMediaFacts } from "./facts.ts";
 import { advanceFinalLock, advanceFinishing, completeFinishingRender } from "./finishing-advance.ts";
+import { studioRecordingLineage } from "../audio/lineage.ts";
 import { advanceCutGates } from "./gates.ts";
 import { cutPlan, probePlan, type ProgramInputs } from "./plans.ts";
 import { requestEditorialRender } from "./renders.ts";
 import { cutReviewSource } from "./review-sources.ts";
 import { programOtio } from "./timeline-file.ts";
 import { advanceSoundNoteMeasurements } from "./sound-notes.ts";
-import { acceptedEditorialMedia, firstCutMediaComplete, takesAccepted } from "./timing.ts";
+import { acceptedEditorialMedia, editorialPlanFacts, firstCutMediaComplete, takesAccepted } from "./timing.ts";
 
 interface Requested { readonly stageId: string; readonly renderId: string; readonly started: boolean }
 export interface EditorialAdvanceOptions { readonly expectedEpoch?: string | null; readonly stageId?: CreativeStation; readonly retryFailed?: boolean }
@@ -90,7 +91,7 @@ async function modelOfCandidate(rt: StudioRuntime, address: StudioAddress, state
   if (!timeline.valid || !sound.valid || (script !== null && !script.valid)) return null;
   const digests = [...timeline.value.items.map((item) => item.kind === "take" ? item.take.digest : item.digest), ...Object.values(sound.value.placements).map((item) => item.artifact.digest)];
   const facts = await readMediaFacts(rt.db, address, digests);
-  return cutModelOf(timeline.value, sound.value, facts, script?.valid ? script.value : null, state.plan.ok ? state.plan.plan : null);
+  return cutModelOf(timeline.value, sound.value, facts, script?.valid ? script.value : null, state.plan.ok ? state.plan.plan : null, state.medium === "audio" ? "audio" : "picture");
 }
 
 async function decisionSummary(rt: StudioRuntime, address: StudioAddress, state: StudioBindingState): Promise<string> {
@@ -125,7 +126,8 @@ export async function advanceEditorial(rt: StudioRuntime, address: StudioAddress
   const renders: Requested[] = [];
   let view = await readStudioProductionView(rt.db, address, rt.release ?? STUDIO_GATE_RELEASE);
   let state = view.state;
-  if (!state.plan.ok) return { renderIds: [], started: false };
+  let geometry = editorialPlanFacts(state);
+  if (geometry === null) return { renderIds: [], started: false };
   const inputRefs = currentMedia(state);
   const facts = await readMediaFacts(rt.db, address, inputRefs.map((item) => item.digest));
   const missing = inputRefs.filter((item) => !facts.has(item.digest));
@@ -135,7 +137,7 @@ export async function advanceEditorial(rt: StudioRuntime, address: StudioAddress
     const inputs = await sourceInputs(rt, address, missing);
     if (inputs) {
       const result = await requestEditorialRender(requestRt, address, { kind: "probe", subject: { stageId: "takes", version: state.artifacts.get("edit-decision")?.revision ?? 1, candidateId: null },
-        plan: probePlan({ fps: state.plan.plan.fps, inputs }), inputs: missing, writes: null, timeline: null },
+        plan: probePlan({ fps: geometry.fps, inputs }), inputs: missing, writes: null, timeline: null },
         { expectedEpoch: epoch, retryFailed: options.retryFailed === true });
       if (result.state !== "finished" || result.started) renders.push({ stageId: "cut", renderId: result.renderId, started: result.started });
     }
@@ -148,7 +150,7 @@ export async function advanceEditorial(rt: StudioRuntime, address: StudioAddress
       const inputs = await sourceInputs(rt, address, takes);
       if (inputs) {
         const result = await requestEditorialRender(requestRt, address, { kind: "probe", subject: { stageId: "picture", version: null, candidateId: "take-probe" },
-          plan: probePlan({ fps: state.plan.plan.fps, inputs }), inputs: takes, writes: null, timeline: null },
+          plan: probePlan({ fps: geometry.fps, inputs }), inputs: takes, writes: null, timeline: null },
           { expectedEpoch: epoch, retryFailed: options.retryFailed === true });
         if (result.state !== "finished" || result.started) renders.push({ stageId: "picture", renderId: result.renderId, started: result.started });
       }
@@ -161,7 +163,9 @@ export async function advanceEditorial(rt: StudioRuntime, address: StudioAddress
     state = view.state;
     await recordAcceptedEditorialCalls(rt, address, epoch);
   }
-  if (!state.plan.ok) return { renderIds: [], started: false };
+  geometry = editorialPlanFacts(state);
+  if (geometry === null) return { renderIds: [], started: false };
+  const frame = geometry;
   const decision = state.artifacts.get("edit-decision");
   const plan = state.plan.plan;
   async function request(authored: StudioCutModel, stageId: "cut" | "sound-edit", subject: { readonly version: number | null; readonly candidateId: string | null }, candidateRefs: readonly ArtifactRef[] = []): Promise<void> {
@@ -175,7 +179,7 @@ export async function advanceEditorial(rt: StudioRuntime, address: StudioAddress
     })) return;
     const media = await sourceInputs(rt, address, sources);
     if (!media) return;
-    const program = cutPlan({ model, width: plan.resolution.width, height: plan.resolution.height, inputs: media, duckRampFrames: model.soundEdit.duckRampFrames });
+    const program = cutPlan({ model, width: frame.width, height: frame.height, inputs: media, duckRampFrames: model.soundEdit.duckRampFrames });
     let writes: StudioEditorialRender["writes"] = null;
     let documentRefs: readonly ArtifactRef[] = candidateRefs;
     if (subject.version !== null) {
@@ -185,10 +189,10 @@ export async function advanceEditorial(rt: StudioRuntime, address: StudioAddress
       const persisted = await readStudioArtifact(rt.db, { ...address, artifactId: "edit-decision", revision: decision.revision });
       if (!persisted || persisted.revision.digest !== decision.digest) return;
       documentRefs = [ref(decision), ...(persisted.revision.inputs ?? [])];
-      writes = { artifactId: "cut-proxy", inputs: [ref(decision)], inputDigest: binding.digest };
+      writes = { artifactId: "cut-proxy", inputs: [ref(decision), ...studioRecordingLineage(sources)], inputDigest: binding.digest };
     }
     const types = new Map(media.map((item) => [item.digest, item.mediaType]));
-    const timelineData = new TextEncoder().encode(serializeOtio(programOtio(model, types, { productionId: address.productionId, width: plan.resolution.width, height: plan.resolution.height, seed: studioDigest(model.timeline) })));
+    const timelineData = new TextEncoder().encode(serializeOtio(programOtio(model, types, { productionId: address.productionId, width: frame.width, height: frame.height, seed: studioDigest(model.timeline) })));
     const timelineDigest = `sha256:${createHash("sha256").update(timelineData).digest("hex")}`;
     if (!await rt.media!.store.stat(address, timelineDigest)) {
       const owner = { ...address, unitId: "cut", operation: `timeline-${studioDigest(program).slice(7, 39)}` };
@@ -266,8 +270,9 @@ export async function completeEditorialRender(rt: StudioRuntime, address: Studio
           },
         };
         const media = { ...rt.media, jobs };
-        const audio = stageId === "sound-edit" ? record.outcome.outputs.find((item) => item.name === "audio" && item.mediaType === "audio/mp4") : null;
-        const source = cutReviewSource(model, { productionId: address.productionId, digest: output.digest, ...(audio ? { audio: audio.digest } : {}) }, stageId, version);
+        // A sound-only program is already sound: there is no second program to pair with it.
+        const audio = stageId === "sound-edit" && model.medium === "picture" ? record.outcome.outputs.find((item) => item.name === "audio" && item.mediaType === "audio/mp4") : null;
+        const source = cutReviewSource(model, { productionId: address.productionId, digest: output.digest, mediaType: output.mediaType, ...(audio ? { audio: audio.digest } : {}) }, stageId, version);
         const requested = await requestStudioReviewMedia({ ...rt, media }, address, source, null, async (tx) => { await assertStudioWorkActive(tx, address, epoch); }, epoch);
         if (result.failure !== undefined) throw result.failure;
         if (requested.state.state === "finished") ready.push(stageId);

@@ -350,7 +350,7 @@ export async function makeStudioListeningRough(
   const written = await writeStudioArtifact(rt.db, {
     ...address, artifactId: "animatic", type: "animatic", baseRevision: existing?.revision ?? null, content: null, digest: outcome.timeline.digest,
     author: { kind: "system", component: "studio-listening-rough" }, origin: "transform", summary: "Listening rough", inputs: refs, inputDigest: inputDigest.digest,
-  }, { ...(rt.clock ? { clock: rt.clock } : {}), expectedEpoch: epoch, guard: async (tx) => { await guard(tx); tx.create(studioAnimaticEvidencePath(address, version), evidence); } });
+  lineage: { from: "sources", refs },}, { ...(rt.clock ? { clock: rt.clock } : {}), expectedEpoch: epoch, guard: async (tx) => { await guard(tx); tx.create(studioAnimaticEvidencePath(address, version), evidence); } });
   await requestStudioReviewMedia(rt as Parameters<typeof requestStudioReviewMedia>[0], address, reviewSource, null, undefined, epoch);
   return { kind: "recorded", revision: written.revision };
 }

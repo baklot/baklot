@@ -79,7 +79,7 @@ export async function addGeneratedRevision(
   tx.create(hostedArtifactPath(accountId, digest), { digest, mediaType: "image/png", bytes: 4096, verifiedAtMs: now } satisfies OwnedArtifact);
   tx.create(hostedArtifactProductionGrantPath(accountId, digest, productionId), { digest, productionId });
  });
- await writeStudioArtifact(db, {
+ await writeStudioArtifact(db, { lineage: { from: "no_recording_content" },
   ...address, artifactId: "board", type: "board", baseRevision: current?.pointer.revision ?? null, content: null, digest,
   author: { kind: "system", component: "studio.render" }, origin: "generation", summary: "Generated board fixture",
   operationId: `operation-${studioDigest(identity).slice(7)}`, inputDigest: binding.digest,

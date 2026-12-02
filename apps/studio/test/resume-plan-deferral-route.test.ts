@@ -34,7 +34,7 @@ async function seedBroken(db: ArchiveResumeObserver, accountId: string, now: num
   if (script?.content === null || script === null) throw new Error("starter script missing");
   const content = structuredClone(script.content) as unknown as { lines: { beatId: string }[] };
   content.lines[0]!.beatId = "missing-beat";
-  await writeStudioArtifact(db, {
+  await writeStudioArtifact(db, { lineage: { from: "human_input" },
     ...address, artifactId: "script", type: "script", baseRevision: script.pointer.revision,
     content: content as unknown as Json, author: person, origin: "human_edit", summary: "Break a beat reference",
   }, { clock });
