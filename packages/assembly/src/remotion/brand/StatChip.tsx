@@ -14,9 +14,9 @@ export interface StatChipSpec {
   readonly value: string | number;
   /** Measurement unit, e.g. "LBS" or "MBPS" */
   readonly unit: string;
-  /** Metric description, e.g. "TOTAL SYSTEM WEIGHT" */
+  /** Metric description, e.g. "TOTAL LAMP WEIGHT" */
   readonly label: string;
-  /** Optional secondary detail, e.g. "INTEGRATED DISH" */
+  /** Optional secondary detail, e.g. "INTEGRATED LENS" */
   readonly detail?: string | undefined;
   /** Safe-area corner position. Defaults to "top-left" */
   readonly position?: StatChipPosition | undefined;
@@ -108,9 +108,9 @@ export interface StatChipProps {
  * Editorial StatChip: States one verified fact with its unit.
  *
  * Clean broadcast layout:
- * - Pine (#004135) card
- * - Mist (#F4F6FC) prominent numeral and descriptor
- * - Sage (#5DA271) unit label and vertical anchor rule
+ * - Field (#12263A) card
+ * - Paper (#F2F5F8) prominent numeral and descriptor
+ * - Accent (#3F8A8A) unit label and vertical anchor rule
  * - Anchored cleanly to declared safe-area margin
  */
 export const StatChip: React.FC<StatChipProps> = ({
@@ -163,9 +163,9 @@ export const StatChip: React.FC<StatChipProps> = ({
   }
 
   const safe = BrandKit.getSafeArea(videoWidth, videoHeight);
-  const pineBg: BrandColorHex = BrandColors.pine;
-  const sageAccent: BrandColorHex = BrandColors.sage;
-  const mistText: BrandColorHex = BrandColors.mist;
+  const fieldBg: BrandColorHex = BrandColors.field;
+  const accentColor: BrandColorHex = BrandColors.accent;
+  const paperText: BrandColorHex = BrandColors.paper;
 
   const positionStyle: React.CSSProperties = {};
   if (position === "top-left") {
@@ -201,12 +201,12 @@ export const StatChip: React.FC<StatChipProps> = ({
         zIndex: 30,
       }}
     >
-      {/* Sage Vertical Accent Hairline */}
+      {/* Vertical Accent Hairline */}
       <div
         data-accent-line="true"
         style={{
           width: BrandKit.spacing.xs,
-          backgroundColor: sageAccent,
+          backgroundColor: accentColor,
           flexShrink: 0,
         }}
       />
@@ -214,7 +214,7 @@ export const StatChip: React.FC<StatChipProps> = ({
       {/* Content Card */}
       <div
         style={{
-          backgroundColor: pineBg,
+          backgroundColor: fieldBg,
           paddingTop: BrandKit.spacing.sm,
           paddingBottom: BrandKit.spacing.md,
           paddingLeft: BrandKit.spacing.lg,
@@ -239,7 +239,7 @@ export const StatChip: React.FC<StatChipProps> = ({
           <span
             data-slot="value"
             style={{
-              color: mistText,
+              color: paperText,
               fontFamily: BrandKit.fonts.sans,
               fontSize: BrandKit.typography.statValue.fontSize,
               lineHeight: `${BrandKit.typography.statValue.lineHeight}px`,
@@ -252,9 +252,9 @@ export const StatChip: React.FC<StatChipProps> = ({
           <span
             data-slot="unit"
             style={{
-              // mist, not sage: sage on pine measures 3.80:1, which misses the
+              // paper, not the accent: accent on field measures 3.82:1, which misses the
               // 4.5:1 bar. Hierarchy comes from size and weight, not from colour.
-              color: mistText,
+              color: paperText,
               fontFamily: BrandKit.fonts.sans,
               fontSize: BrandKit.typography.subheading.fontSize,
               lineHeight: `${BrandKit.typography.subheading.lineHeight}px`,
@@ -271,7 +271,7 @@ export const StatChip: React.FC<StatChipProps> = ({
         <div
           data-slot="label"
           style={{
-            color: mistText,
+            color: paperText,
             fontFamily: BrandKit.fonts.sans,
             fontSize: BrandKit.typography.caption.fontSize,
             lineHeight: `${BrandKit.typography.caption.lineHeight}px`,
@@ -288,8 +288,8 @@ export const StatChip: React.FC<StatChipProps> = ({
           <div
             data-slot="detail"
             style={{
-              // caption-size text must clear 4.5:1; sage on pine is 3.80:1.
-              color: mistText,
+              // caption-size text must clear 4.5:1; accent on field is 3.82:1.
+              color: paperText,
               fontFamily: BrandKit.fonts.sans,
               fontSize: BrandKit.typography.caption.fontSize,
               lineHeight: `${BrandKit.typography.caption.lineHeight}px`,

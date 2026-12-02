@@ -4,23 +4,20 @@ import { fileURLToPath } from "node:url";
 import { loadPipeline } from "./load.ts";
 import type { PipelineSpec, StationSlug } from "./schema.ts";
 
+/**
+ * The earlier engine's command line behind each gate. The command line is removed (slice S1) except the commands listed here that remain; a gate
+ * with no command is still declared, because the station specs under factories/ name it.
+ */
 export const GATE_COMMANDS: Readonly<Record<string, readonly string[]>> = {
- plan: [
-  "packages/cli/src/verbs/gate.ts plan",
-  "packages/cli/src/essay-film/run.ts plan",
- ],
- board: ["packages/cli/src/essay-film/run.ts board"],
- greenlight: ["packages/cli/src/essay-film/greenlight.ts"],
- animatic: [
-  "packages/cli/src/essay-film/run.ts animatic",
-  "packages/cli/src/essay-film/run.ts animatic-score",
-  "packages/cli/src/essay-film/run.ts animatic-deliver",
- ],
- screening: ["packages/cli/src/essay-film/screen.ts"],
- technical: ["packages/cli/src/verbs/gate.ts technical"],
- review: ["packages/cli/src/verbs/gate.ts review"],
- assembly: ["packages/cli/src/verbs/gate.ts assembly"],
- package: ["packages/cli/src/verbs/gate.ts package"],
+ plan: [],
+ board: [],
+ greenlight: [],
+ animatic: [],
+ screening: [],
+ technical: [],
+ review: [],
+ assembly: [],
+ package: [],
 } as const;
 
 export const DECLARED_GATES = Object.keys(GATE_COMMANDS) as readonly string[];

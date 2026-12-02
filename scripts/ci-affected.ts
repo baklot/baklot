@@ -462,6 +462,9 @@ export function everything(reason: string, changed: readonly string[], repo?: Re
   return { mode: "all", reason, changed, tests, steps: ALL_STEPS, mac: true, skipped: [] };
 }
 
+/** The export boundary table's test: every scoped decision selects it (see decide). */
+export const BOUNDARY_TEST = "ops/export/boundary.test.ts";
+
 export interface DecideOptions {
   /** A graph already built from the head tree. */
   readonly graph?: Graph;
@@ -516,6 +519,9 @@ export function decide(repo: Repo, changed: readonly string[], options: DecideOp
       if (dir === ".") break;
     }
   }
+  // The export boundary table must classify every path a change adds, so a pull request that adds a path nobody classified fails here
+  // and not on the next full run. The test is quick, and it is selected whatever the change is.
+  if (allTests.includes(BOUNDARY_TEST)) selected.add(BOUNDARY_TEST);
   const tests = allTests.filter((file) => selected.has(file));
   const steps: Record<StepName, boolean> = { tests: tests.length > 0, product: false, validate: false, path: false, otio: false, studioPath: false, lanes: false, broker: false, studioImage: false };
   const skipped: Array<{ step: string; why: string }> = [];
