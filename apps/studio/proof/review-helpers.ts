@@ -51,7 +51,10 @@ export async function inviteAndSignIn(stack: LaneStack, role: StudioInvitedRole)
     await member.goto(`${stack.local.origin}/signin`, { waitUntil: "load" });
     await member.waitForSelector('main[data-screen="signin"][data-ready="true"]');
     await member.fill("#email", email);
+    const requested = member.waitForResponse((response) => new URL(response.url()).pathname === "/auth/code" && response.request().method() === "POST");
     await member.click('form[data-action="send-code"] button[type="submit"]');
+    const codeResponse = await requested;
+    if (codeResponse.status() !== 202) throw new Error(`invitee sign-in code refused: HTTP ${codeResponse.status()} ${await codeResponse.text()}`);
     await member.waitForSelector('form[data-action="sign-in"]:not([hidden])');
     const message = await capturedMail(stack, email, "Your Baklot Studio sign-in code", beforeCode);
     const code = /\b(\d{8})\b/.exec(message)?.[1];

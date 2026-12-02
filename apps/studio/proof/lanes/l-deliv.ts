@@ -40,7 +40,8 @@ import { startStudioLocalStack, STUDIO_LOCAL_DATABASE_IDENTITY } from "../../ser
 import { seedDeliveryCut, acceptDeliveryFixtureStage, requestDeliveryFixtureQcCopy, reviseDeliveryMasterSpec, writeDeliveryFixturePrograms, writeDeliveryFixtureSpecifications } from "../fixtures/delivery-production.ts";
 import type { LaneStack } from "../lanes.ts";
 import { addVirtualPasskey, inviteAndSignIn } from "../review-helpers.ts";
-import { assertPasskey } from "../browser.ts";
+import { assertPasskey, openBrowserSession, type BrowserSession } from "../browser.ts";
+import { requireLoopbackOnly } from "../loopback.ts";
 import { stageJson } from "../stages.ts";
 
 export const name = "l-deliv";
@@ -169,12 +170,12 @@ export async function run(stack: LaneStack): Promise<readonly string[]> {
     },
   });
   const restore = local.setRelease(world.release);
-  const page = stack.session.page;
-  const priorCookies = await page.context().cookies();
+  let session: BrowserSession | undefined;
   const actor = { kind: "person" as const, accountId: ACCOUNT };
   const layer = { kind: "production" as const, productionId: ADDRESS.productionId };
   try {
-    await page.context().clearCookies();
+    session = await openBrowserSession();
+    const page = session.page;
     await page.goto(`${local.origin}/signin`, { waitUntil: "load" });
     await page.waitForSelector('main[data-screen="signin"][data-ready="true"]');
     await page.fill("#email", EMAIL);
@@ -244,12 +245,13 @@ export async function run(stack: LaneStack): Promise<readonly string[]> {
 
     // A screener is invited through the real flow but cannot make the owner's release decision: the service refuses a member's
     // prepare on Release as not_eligible (member refusals, S0), before the view, the price or the handler.
-    const screener = await inviteAndSignIn({ ...stack, local, productionId: ADDRESS.productionId }, "screener");
+    const screener = await inviteAndSignIn({ ...stack, session, local, productionId: ADDRESS.productionId }, "screener");
     try {
       const ownerBefore = productionDocuments(world.db, ADDRESS.productionId);
       const denied = await post(screener.session.page, `${root}/stages/release/calls/prepare`, { viewDigest: ownerView.viewDigest, call: "accept", tz: "UTC" });
       requireThat(denied.status === 403 && JSON.stringify(denied.body).includes("not_eligible"), `screener release prepare was not refused as not_eligible: ${JSON.stringify(denied)}`);
       requireThat(productionDocuments(world.db, ADDRESS.productionId) === ownerBefore, "screener release prepare changed production documents");
+      requireLoopbackOnly({ session: screener.session, local });
       lines.push(`screener release prepare refused: HTTP ${denied.status} ${JSON.stringify(denied.body)}; production documents unchanged`);
     } finally {
       await screener.session.close();
@@ -366,7 +368,7 @@ export async function run(stack: LaneStack): Promise<readonly string[]> {
     await finishPackageCopy(packed.outputs.manifest.revision);
     await acceptDeliveryFixtureStage(world, "package");
 
-    const approver = await inviteAndSignIn({ ...stack, local, productionId: ADDRESS.productionId }, "approver");
+    const approver = await inviteAndSignIn({ ...stack, session, local, productionId: ADDRESS.productionId }, "approver");
     try {
       const timelinePath = `${root}/delivery/timeline/${packed.outputs.manifest.revision}`;
       const memberTimeline = await get(approver.session.page, timelinePath);
@@ -378,6 +380,7 @@ export async function run(stack: LaneStack): Promise<readonly string[]> {
         && !memberText.includes(noteText) && !memberText.includes(answerText)
         && ownerText.includes(noteText) && ownerText.includes(answerText),
         `timeline disclosure mismatch: ${JSON.stringify({ memberTimeline, ownerTimeline })}`);
+      requireLoopbackOnly({ session: approver.session, local });
       lines.push("approver timeline: HTTP 200, no RED marker, no notes metadata, neither continuity text; owner timeline carries both");
     } finally {
       await approver.session.close();
@@ -564,13 +567,13 @@ export async function run(stack: LaneStack): Promise<readonly string[]> {
       && (await studioReviewMediaFor(db, ADDRESS, "package", manifest.revision.revision))?.record.id === copy.record.id
       && (await readStudioArtifact(db, { ...ADDRESS, artifactId: "delivery-manifest" }))?.revision.revision === manifest.revision.revision,
       "the expired run changed the finished package");
+    requireLoopbackOnly({ session, local });
     lines.push("the stopped run resumed late and wrote nothing");
     return lines;
   } finally {
     claimRelease.resolve();
     crashBarrier?.release();
-    await page.context().clearCookies();
-    await page.context().addCookies(priorCookies);
+    await session?.close();
     restore();
     await local.close();
     await local.deps.media?.store.dispose?.();

@@ -1,5 +1,5 @@
 import type { Page } from "playwright";
-import { FRESH_WINDOW_MS } from "../server/session.ts";
+import { FRESH_WINDOW_MS, sessionCookieName } from "../server/session.ts";
 import { readdir } from "node:fs/promises";
 import type { BrowserSession } from "./browser.ts";
 import { openBrowserSession } from "./browser.ts";
@@ -102,7 +102,7 @@ async function main(): Promise<void> {
   let session: BrowserSession | undefined;
   try {
     session = await openBrowserSession();
-    const page = session.page;
+    let page = session.page;
     await signInOwner(local, page);
     const accountId = await page.evaluate(async () => {
       const response = await fetch("/auth/session");
@@ -116,7 +116,6 @@ async function main(): Promise<void> {
     await page.goto(`${local.origin}/studio/${encodeURIComponent(productionId)}/brief`, { waitUntil: "load" });
     await page.waitForSelector('main[data-screen="brief"][data-ready="true"]');
     providers.setAddress({ accountId, productionId });
-    const stack: LaneStack = { local, session, accountId, productionId, providers, speech };
     // Lane modules are discovered at runtime so future lanes need no central registry.
     let signedInAt = Date.now();
     for (const file of files) {
@@ -128,14 +127,28 @@ async function main(): Promise<void> {
         signedInAt = Date.now();
         console.log(`STUDIO LANE sign-in: the owner signed in again before ${file.slice(0, -3)}, ${aged}s after the last sign-in, so its fresh window is open for the lane`);
       }
-      // The selected filename came from the discovered lane directory.
-      const lane: Lane = await import(new URL(file, directory).href);
-      if (typeof lane.name !== "string" || lane.name !== file.slice(0, -3) || typeof lane.run !== "function") throw new Error(`${file} does not export the matching lane name and run`);
-      const result = await lane.run(stack);
-      requireLoopbackOnly(stack);
-      // A partial lane under CI is not proof: print it, then fail the run (the exit code is what the verify jobs trust).
-      for (const line of laneMessages(lane.name, result)) console.log(line);
-      requireCompleteInCi(lane.name, result, process.env);
+      const ownerCookie = (await page.context().cookies(local.origin)).filter((cookie) => cookie.name === sessionCookieName(local.deps.config));
+      if (ownerCookie.length !== 1) throw new Error("the shared owner session cookie is missing");
+      const stack: LaneStack = { local, session, accountId, productionId, providers, speech };
+      try {
+        // The selected filename came from the discovered lane directory.
+        const lane: Lane = await import(new URL(file, directory).href);
+        if (typeof lane.name !== "string" || lane.name !== file.slice(0, -3) || typeof lane.run !== "function") throw new Error(`${file} does not export the matching lane name and run`);
+        const result = await lane.run(stack);
+        requireLoopbackOnly(stack);
+        for (const line of laneMessages(lane.name, result)) console.log(line);
+        requireCompleteInCi(lane.name, result, process.env);
+      } finally {
+        providers.setAddress({ accountId, productionId });
+        await providers.setSyntheticAudio(false);
+        await session.close();
+        session = undefined;
+        await local.restartListener();
+      }
+      session = await openBrowserSession();
+      page = session.page;
+      await page.context().addCookies(ownerCookie);
+      await page.goto(`${local.origin}/account/passkey`, { waitUntil: "load" });
     }
   } finally {
     await session?.close().catch(() => undefined);

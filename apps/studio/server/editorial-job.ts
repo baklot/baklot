@@ -27,6 +27,7 @@ import { studioMeasurePortOf } from "./measure-port.ts";
 import { cloudRunMediaJobs } from "./media-jobs.ts";
 import { isolatedReviewMediaTool } from "./media-tool.ts";
 import { studioModelPortOf } from "./model-port.ts";
+import type { LocalReleaseScope } from "./local-release.ts";
 
 const EDITORIAL_JOB_TIMEOUT_MS = 3600 * 1000;
 const RENDER_ID = /^render_[0-9a-f]{32}$/;
@@ -99,6 +100,8 @@ export interface EditorialJobInjection {
   };
   readonly fetch: VendorFetch;
   readonly clock?: StudioClock;
+  /** Only local in-memory stacks supply a scope; deployed jobs use the shipped release. */
+  readonly localRelease?: LocalReleaseScope;
   close?(): Promise<void>;
 }
 
@@ -116,13 +119,16 @@ export function studioEditorialJobRuntimeOf(input: {
   readonly editorial: StudioEditorialRuntime;
   readonly mediaJobs: StudioMediaJobs;
   readonly workDispatcher?: StudioWorkDispatcher;
+  readonly localRelease?: LocalReleaseScope;
 }): StudioEditorialRenderRuntime & StudioRuntime {
   const measure = studioMeasurePortOf({ db: input.db, media: input.store, worker: input.client, model: { port: studioModelPortOf(input.fetch), keys: input.keys }, clock: () => input.clock.now(), maxClockSkewMs: STUDIO_MAX_CLOCK_SKEW_MS });
   const media = { store: input.store, tool: isolatedReviewMediaTool(input.client, input.store), measure,
     jobs: input.mediaJobs,
     notify: async () => { throw new Error("review notifications are unavailable in the editorial job"); } };
   const rt = studioWorkerRuntimeOf({ db: input.db, clock: input.clock, media, editorial: input.editorial, ...(input.workDispatcher === undefined ? {} : { workDispatcher: input.workDispatcher }) });
-  return { ...rt, media, editorial: input.editorial };
+  const runtime = { ...rt, media, editorial: input.editorial };
+  if (input.localRelease !== undefined) Object.defineProperty(runtime, "release", { enumerable: true, get: () => input.localRelease!.read() });
+  return runtime;
 }
 
 /**
@@ -158,6 +164,7 @@ export async function runStudioEditorialJob(env: Readonly<Record<string, string 
       db, clock, store, client, keys: keysOf({ db, vaultMaster, clock }), fetch: injected.fetch, editorial,
       mediaJobs: injected.launchers?.media ?? cloudRunMediaJobs({ project: settings.project, ...continuation.media, fetch: injected.fetch }),
       ...(workDispatcher === undefined ? {} : { workDispatcher }),
+      ...(injected.localRelease === undefined ? {} : { localRelease: injected.localRelease }),
     });
     return await withArtifactScope({ untilMs: Date.now() + EDITORIAL_JOB_TIMEOUT_MS }, () => executeStudioEditorialJob(rt, address, renderId, settings.runner));
   } finally {
