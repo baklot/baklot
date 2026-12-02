@@ -53,7 +53,7 @@ async function readyMasters() {
     const digest = studioDigest({ fixture: artifactId });
     await ownMedia(world.db, digest, mediaType);
     const previous = await readStudioArtifact(world.db, { ...ADDRESS, artifactId });
-    await writeStudioArtifact(world.db, { ...ADDRESS, artifactId, type: artifactId, baseRevision: previous?.revision.revision ?? null,
+    await writeStudioArtifact(world.db, { lineage: { from: "no_recording_content" }, ...ADDRESS, artifactId, type: artifactId, baseRevision: previous?.revision.revision ?? null,
       content: null, digest, author: { kind: "system", component: "delivery-resume-test" }, origin: "transform", inputs, inputDigest: binding.digest,
       summary: "Fixture program" }, { clock });
   }

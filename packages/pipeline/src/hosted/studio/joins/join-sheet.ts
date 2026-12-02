@@ -5,6 +5,7 @@ import type { StudioAgentWorkRecord } from "../../../../../core/src/studio/agent
 import type { ArtifactRef } from "../../../../../core/src/studio/common.ts";
 import type { Json } from "../../production-state.ts";
 import { readStudioArtifact } from "../artifact-store.ts";
+import type { StudioAudioConsentScope } from "../audio/consent.ts";
 import type { StudioRuntime } from "../contract.ts";
 import { loadStudioBindingState } from "../controller.ts";
 import type { StudioAddress } from "../controller-core.ts";
@@ -18,7 +19,7 @@ const inPassage = (segments: readonly string[], from: string, to: string): boole
   segments.some((id, index) => id === from && segments[index + 1] === to);
 
 /** The accepted board index names exact study revisions; older boards may instead be a single image or name studies as inputs. */
-export async function joinAgentContext(rt: StudioRuntime, address: StudioAddress, work: StudioAgentWorkRecord): Promise<{ readonly kind: string; readonly value: Json } | null> {
+export async function joinAgentContext(rt: StudioRuntime, address: StudioAddress, work: StudioAgentWorkRecord): Promise<{ readonly kind: string; readonly value: Json; readonly lineage: StudioAudioConsentScope } | null> {
   if (work.stageId !== "bridges" || (work.kind !== "make" && work.kind !== "revise")) return null;
   const state = await loadStudioBindingState(rt.db, address, rt.release ?? null);
   if (!state.plan.ok) return null;
@@ -38,6 +39,7 @@ export async function joinAgentContext(rt: StudioRuntime, address: StudioAddress
   const composite = board.boardIndex === undefined && legacyStudies.length === 0 && boardMedia.mediaType.startsWith("image/");
   if (board.boardIndex === undefined && legacyStudies.length === 0 && !composite) return null;
   const shots = [];
+  const sketches: ArtifactRef[] = [];
   for (const shot of plan.shots) {
     const entry = board.boardIndex?.entries.find((item) => item.shotId === shot.id);
     if (board.boardIndex && !entry) return null;
@@ -52,6 +54,7 @@ export async function joinAgentContext(rt: StudioRuntime, address: StudioAddress
       ]);
       if (!artifact || artifact.revision.type !== "board-study" || artifact.revision.digest !== study.digest || !media || !media.mediaType.startsWith("image/")) return null;
       sketch = { ref: refOf(study), mediaType: media.mediaType, bytes: media.bytes };
+      sketches.push(sketch.ref);
     }
     shots.push({
       shotId: shot.id, sceneId: shot.sceneId, ordinal: shot.ordinal, targetFrames: shot.targetFrames, handleFrames: shot.handleFrames,
@@ -84,7 +87,8 @@ export async function joinAgentContext(rt: StudioRuntime, address: StudioAddress
   };
   const value = JSON.parse(JSON.stringify(payload)) as Json;
   if (Buffer.byteLength(JSON.stringify(value), "utf8") > 120_000) return null;
-  return { kind: "join-sheet", value };
+  // A join sheet is made for a picture production: it names the plan, the board, the beats, the sketches and the joins it shows, and no recording.
+  return { kind: "join-sheet", value, lineage: { refs: [refOf(planRecord), refOf(board), refOf(beatsRecord), ...sketches, ...existing.map((entry) => entry.ref)], digests: [] } };
 }
 
 type CandidateInput = Parameters<NonNullable<StudioStageModule["checkCandidate"]>>[2];

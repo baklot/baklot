@@ -141,7 +141,7 @@ export async function extractStudioPassageStill(rt: StudioRuntime, address: Stud
   };
   await rt.db.transaction(recheck);
   const prepared = await prepareStudioArtifactWrite(rt.db, {
-    ...address, artifactId, type: "shot-still", baseRevision: null, content: null, digest: output.digest, inputDigest: context.digest, inputs: [take],
+    ...address, artifactId, type: "shot-still", baseRevision: null, content: null, digest: output.digest, inputDigest: context.digest, inputs: [take], lineage: { from: "sources", refs: [take] },
     author: { kind: "system", component: STUDIO_PASSAGE_STILL_COMPONENT }, origin: "transform", summary: `The last frame of the accepted take of ${source.fromShotId}, cut for ${shotId}`,
   });
   const madeAt = new Date((rt.clock ?? Date.now)()).toISOString();

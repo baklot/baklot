@@ -163,11 +163,11 @@ test("Sources counts one lip sync for one speaking shot, only when speech checki
  const contract = await readStudioArtifact(w.db, { ...w.address, artifactId: "shot-contract/SH02" });
  if (!cast || !contract || cast.content === null || typeof cast.content !== "object" || Array.isArray(cast.content) || !Array.isArray(cast.content.members) || contract.content === null || typeof contract.content !== "object" || Array.isArray(contract.content)) throw new Error("speaking fixtures missing");
  const members = cast.content.members;
- await writeStudioArtifact(w.db, {
+ await writeStudioArtifact(w.db, { lineage: { from: "human_input" },
   ...w.address, artifactId: "cast", type: "cast", baseRevision: cast.pointer.revision, author, origin: "human_edit", summary: "A speaking character.",
   content: { schemaVersion: 1, members: [...members, { role: "character", id: "hero", name: "Hero", visualIdentity: "A woman in a green coat.", voice: { provider: "elevenLabs", voiceId: "hero-voice-1", settings: { use_speaker_boost: true } } }] },
  }, { clock });
- await writeStudioArtifact(w.db, {
+ await writeStudioArtifact(w.db, { lineage: { from: "human_input" },
   ...w.address, artifactId: "shot-contract/SH02", type: "shot-contract", baseRevision: contract.pointer.revision, author, origin: "human_edit", summary: "SH02 speaks.",
   content: { ...contract.content, performance: { source: { kind: "generated" }, characters: { kind: "present", ids: ["hero"] },
    audio: { mode: "audio_conditioned_performance", sceneIntent: "The hero speaks.", dialogue: [{ id: "d1", speakerId: "hero", text: "The room is bright.", language: "en" }], subject: { kind: "fictional", characterId: "hero" }, inputAudioDigest: `sha256:${"2".repeat(64)}`, qualificationDigest: `sha256:${"3".repeat(64)}` } } },

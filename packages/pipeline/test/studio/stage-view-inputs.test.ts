@@ -53,7 +53,7 @@ describe("First cut input views", () => {
   });
   test("two shots with an intent still require Transitions", async () => {
     const { db, address, rt, person, options } = await world(2);
-    await writeStudioArtifact(db, { ...address, artifactId: "transition-intent/SH01~SH02", type: "transition-intent", baseRevision: null,
+    await writeStudioArtifact(db, { lineage: { from: "human_input" }, ...address, artifactId: "transition-intent/SH01~SH02", type: "transition-intent", baseRevision: null,
       content: { schemaVersion: 1, id: "SH01~SH02", from: "SH01", to: "SH02", intent: "Join the shots.", method: "cut", frames: 0, audioRelation: "none" },
       author: person, origin: "human_edit", summary: "Set the join." }, { clock });
     const cut = await readStudioStageView(rt, address, person, "cut", options);

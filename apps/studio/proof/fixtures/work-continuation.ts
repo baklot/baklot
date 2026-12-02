@@ -341,7 +341,7 @@ export async function runWorkContinuation(options: WorkContinuationOptions = {})
     const route = await readStudioArtifact(local.deps.db, { accountId: seed.accountId, productionId: seed.productionId, artifactId: "routing/class/agent-authoring" });
     if (route === null) throw new Error("the seeded production has no agent-authoring route");
     const routing = { schemaVersion: 1, scope: { kind: "class", operationClass: "agent-authoring" }, rules: { permitted: [{ provider: "gemini", model: "gemini-3.5-flash-lite" }], mode: "cheapest_eligible", fallback: false, estimates: false } };
-    await writeStudioArtifact(local.deps.db, { accountId: seed.accountId, productionId: seed.productionId, artifactId: route.pointer.artifactId, type: "routing", baseRevision: route.pointer.revision, content: routing, author: { kind: "system", component: "work-continuation" }, origin: "transform", summary: "Agent route", inputs: [], inputDigest: studioDigest(routing) }, { clock: () => local.deps.clock.now() });
+    await writeStudioArtifact(local.deps.db, { lineage: { from: "no_recording_content" }, accountId: seed.accountId, productionId: seed.productionId, artifactId: route.pointer.artifactId, type: "routing", baseRevision: route.pointer.revision, content: routing, author: { kind: "system", component: "work-continuation" }, origin: "transform", summary: "Agent route", inputs: [], inputDigest: studioDigest(routing) }, { clock: () => local.deps.clock.now() });
     release = seed.release;
     const address = { accountId: seed.accountId, productionId: seed.productionId };
     const db = local.deps.db;
@@ -531,7 +531,7 @@ export async function runWorkContinuation(options: WorkContinuationOptions = {})
       // through the render tool port that environment binds: the one leg of the job that needs a reel the seed does not hold.
       const current = await readStudioArtifact(db, { ...address, artifactId: reelId });
       if (current === null || current.revision.inputs === undefined) throw new Error("the seeded production has no Takes reel to make stale");
-      const written = await writeStudioArtifact(db, {
+      const written = await writeStudioArtifact(db, { lineage: { from: "no_recording_content" },
         ...address, artifactId: reelId, type: current.pointer.type, baseRevision: current.pointer.revision, content: null, digest: current.revision.digest,
         inputs: current.revision.inputs, inputDigest: studioDigest({ stale: current.revision.inputDigest }),
         author: { kind: "system", component: "work-continuation" }, origin: "transform", summary: "Takes reel made stale",

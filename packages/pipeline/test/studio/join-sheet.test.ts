@@ -29,7 +29,7 @@ async function world() {
     const input = studioArtifactInputDigest(await loadStudioBindingState(db, ADDRESS, release), artifactId);
     if (!before || !input.ok) throw new Error(`missing input for ${artifactId}`);
     const stored = await store.put({ ...ADDRESS, unitId: shotId, operation: "join-test" }, syntheticPng(320, 180, "gradient"), "image/png");
-    await writeStudioArtifact(db, { ...ADDRESS, artifactId, type: "board-study", baseRevision: before.revision.revision, content: null,
+    await writeStudioArtifact(db, { lineage: { from: "no_recording_content" }, ...ADDRESS, artifactId, type: "board-study", baseRevision: before.revision.revision, content: null,
       digest: stored.digest, inputDigest: input.digest, inputs: [], author: { kind: "system", component: "join-test" }, origin: "transform", summary: "Study" }, { clock });
   }
   const board = await deriveStudioBoard(rt, ADDRESS, null);

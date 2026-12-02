@@ -172,7 +172,7 @@ export async function seedEditorialProduction(stack: LaneStack, fixture: Editori
     const checked = validateTransitionIntent(document);
     const initial = legacy && !checked.valid ? { ...document, audioOverlapFrames: 6 } : document;
     if (!validateTransitionIntent(initial).valid) throw new Error(`invalid fixture transition ${document.id}`);
-    await writeStudioArtifact(db, {
+    await writeStudioArtifact(db, { lineage: { from: "human_input" },
       ...address, artifactId, type: "transition-intent", baseRevision: null, content: initial as Json,
       author: actor, origin: "human_edit", summary: "Editorial fixture join"
     }, { clock });

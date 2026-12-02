@@ -84,17 +84,17 @@ async function storedFixture() {
   await commissionStudioProduction(db, { ...ADDRESS, budgetLimitMicros: 5_000_000, policy: cutPolicy() }, { clock });
   await placeF1Fixture(db, ADDRESS, PERSON, clock);
   for (const doc of f1Documents().filter((item) => item.type !== "passage" && item.type !== "transition")) {
-    await writeStudioArtifact(db, { ...ADDRESS, artifactId: doc.artifactId, type: doc.type, baseRevision: null, content: doc.content,
+    await writeStudioArtifact(db, { lineage: { from: "human_input" }, ...ADDRESS, artifactId: doc.artifactId, type: doc.type, baseRevision: null, content: doc.content,
       author: PERSON, origin: "human_edit", summary: "Fixture document" }, { clock });
   }
   const series = f1Artifacts().find((artifact) => artifact.type === "series-state")!;
-  await writeStudioArtifact(db, { ...ADDRESS, artifactId: "series-state", type: "series-state", baseRevision: null,
+  await writeStudioArtifact(db, { lineage: { from: "human_input" }, ...ADDRESS, artifactId: "series-state", type: "series-state", baseRevision: null,
     content: series.content, author: PERSON, origin: "human_edit", summary: "Fixture series" }, { clock });
   const fixture = editorialFixture();
   const timeline = { ...fixture.timeline, items: fixture.timeline.items.slice(0, 1), transitions: [] };
   const sound = { ...fixture.sound, placements: { M1: fixture.sound.placements.M1! } };
   for (const [artifactId, content] of [["timeline", timeline], ["sound-edit", sound], ["edit-decision", deriveEditDecision(timeline, sound)]] as const) {
-    await writeStudioArtifact(db, { ...ADDRESS, artifactId, type: artifactId, baseRevision: null, content: content as unknown as Json,
+    await writeStudioArtifact(db, { lineage: { from: "human_input" }, ...ADDRESS, artifactId, type: artifactId, baseRevision: null, content: content as unknown as Json,
       author: PERSON, origin: "human_edit", summary: "Fixture cut" }, { clock });
   }
   return db;
@@ -139,7 +139,7 @@ describe("cut binding parity against main ac3c6f447", () => {
       { type: "transition" as const, content: { ...transition, frames: 16 }, revision: 1 },
     ];
     for (const write of writes) {
-      await writeStudioArtifact(db, { ...ADDRESS, artifactId: `${write.type}/f1-s1~f1-s2`, type: write.type,
+      await writeStudioArtifact(db, { lineage: { from: "human_input" }, ...ADDRESS, artifactId: `${write.type}/f1-s1~f1-s2`, type: write.type,
         baseRevision: write.revision, content: write.content as Json, author: PERSON, origin: "human_edit", summary: "Revise transition" }, { clock });
       state = await storedState(db);
       const next = inputsOf(state);

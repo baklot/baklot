@@ -51,7 +51,7 @@ function projection(stage: "cut" | "mix" | "voice", candidate: StudioCandidatePr
     candidate, madeWhen: null, inherited: [], share: null, change: null, notes: [], tools: [], agents: [],
     empty: { tools: "", agents: "" }, versions: [{ version: 1, date: new Date(AUDIO_CLOCK()).toISOString(), when: "16 November", summary: "old", by: "you", origin: "human_edit", proposalId: null }],
     inputs: [], feeds: [], spend: { spentMicros: 0, reservedMicros: 0, budgetMicros: null, leftMicros: null, line: "" },
-    cost: [], costEmpty: null, costNote: null, files: [], detailsNote: [], next: null, viewDigest: digest,
+    cost: [], costEmpty: null, costNote: null, files: [], detailsNote: [], next: null, delivery: null, viewDigest: digest,
   };
 }
 
@@ -381,7 +381,7 @@ test("Recording retains only its upload blocks and names the withdrawn speaker f
   const w = await scenario();
   try {
     const state = await loadStudioBindingState(w.db, w.address);
-    const context = { rt: w.rt, address: w.address, person: w.person, reads: { release: STUDIO_GATE_RELEASE, agentGrants: [] }, definition: loadStudioStageRegistry().byId.voice, artifacts: [], primary: null, effective: null, binding: state, placement: null, madeBy: null };
+    const context = { rt: w.rt, address: w.address, person: w.person, timeZone: "UTC", reads: { release: STUDIO_GATE_RELEASE, agentGrants: [] }, definition: loadStudioStageRegistry().byId.voice, artifacts: [], primary: null, effective: null, binding: state, placement: null, madeBy: null };
     const standingMade = await recordingStage.made(context);
     await w.withdraw();
     const heldMade = await recordingStage.made(context);

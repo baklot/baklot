@@ -107,7 +107,7 @@ async function finishTakesCopy(db: StateDatabase): Promise<readonly string[]> {
   dirs.push(dir);
   const store = createStudioMediaStore({ db, bucket: "member-refusals", driver: new MemoryGcsStorageDriver(), cacheDir: dir, probe: async () => ({ durationSeconds: 1 }) });
   const reel = await store.put({ ...ADDRESS, unitId: "fixture", operation: "reel" }, Buffer.from("takes reel"), "video/mp4");
-  const revision = await writeStudioArtifact(db, { ...ADDRESS, artifactId: "reel/takes", type: "takes-reel", baseRevision: null, content: null, digest: reel.digest, author: { kind: "system", component: "studio-reel" }, origin: "transform", summary: "Takes reel", inputs: [], inputDigest: studioDigest([]) }, { clock });
+  const revision = await writeStudioArtifact(db, { lineage: { from: "no_recording_content" }, ...ADDRESS, artifactId: "reel/takes", type: "takes-reel", baseRevision: null, content: null, digest: reel.digest, author: { kind: "system", component: "studio-reel" }, origin: "transform", summary: "Takes reel", inputs: [], inputDigest: studioDigest([]) }, { clock });
   const sourceDigest = studioDigest({ fixture: "take review source" });
   const id = `rm_${createHash("sha256").update(`review-h264-v2\n${sourceDigest}`).digest("hex").slice(0, 40)}`;
   const timeline = studioDigest("take timeline");

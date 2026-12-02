@@ -354,7 +354,16 @@ async function screenshotStages(stack: LaneStack, productionId: string, lines: s
   await page.setViewportSize({ width: 1440, height: 900 });
 }
 
-async function runAudio(stack: LaneStack): Promise<readonly string[]> {
+/** What a leg that continues from the locked podcast is given: the lane's stack, the production, and the runtime the lane drove it with. */
+export interface AudioLockedWorld {
+  readonly stack: LaneStack;
+  readonly productionId: string;
+  readonly address: { readonly accountId: string; readonly productionId: string };
+  readonly root: string;
+}
+export type AfterAudioLock = (world: AudioLockedWorld) => Promise<readonly string[]>;
+
+async function runAudio(stack: LaneStack, afterLock?: AfterAudioLock): Promise<readonly string[]> {
   const lines: string[] = [];
   const { page } = stack.session;
   await addVirtualPasskey(page);
@@ -989,6 +998,11 @@ async function runAudio(stack: LaneStack): Promise<readonly string[]> {
         note("final lock: Final checks accepted, the assembly gate (loudness, audio cohesion, caption timing) passed on the program mix, and produce locked");
         return "locked";
       };
+      if (afterLock !== undefined) {
+        // One pass from the recordings to the produce lock, with no consent withdrawn on the way: the world a delivery leg continues from.
+        requireThat(await produceThroughLock(null, { R01: 440, R02: 523 }) === "locked", "the production did not lock");
+        return [...lines, ...await afterLock({ stack, productionId, address, root })];
+      }
       requireThat(await produceThroughLock("cut", { R01: 440, R02: 523 }) === "interrupted", "leg 1 did not run");
       let tones = await replaceTakes();
       requireThat(await produceThroughLock("revise", tones) === "interrupted", "leg 2 did not run");
@@ -1047,6 +1061,11 @@ async function runAudio(stack: LaneStack): Promise<readonly string[]> {
 }
 
 export async function run(stack: LaneStack): Promise<readonly string[]> {
+  return runWithAudioWorld(stack);
+}
+
+/** The l-ij-audio podcast, locked, then `afterLock` (when given) in place of the consent legs. */
+export async function runWithAudioWorld(stack: LaneStack, afterLock?: AfterAudioLock): Promise<readonly string[]> {
   await stack.providers.setSyntheticAudio(true);
   const rt = studioRuntimeOf(stack.local.deps);
   const address = { accountId: stack.accountId };
@@ -1058,7 +1077,7 @@ export async function run(stack: LaneStack): Promise<readonly string[]> {
   requireThat(previousKie.state !== "active" || previousKieKey !== null, "the prior local KIE key could not be preserved");
   try {
     if (previous.choice !== "studio") await setAgentExecutor(rt, address, { person, executor: "studio", expectedRevision: previous.revision });
-    return await runAudio(stack);
+    return await runAudio(stack, afterLock);
   } finally {
     try {
       const currentKie = await vault.metadata(address, "kie");

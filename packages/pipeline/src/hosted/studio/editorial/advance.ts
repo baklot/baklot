@@ -167,7 +167,6 @@ export async function advanceEditorial(rt: StudioRuntime, address: StudioAddress
   if (geometry === null) return { renderIds: [], started: false };
   const frame = geometry;
   const decision = state.artifacts.get("edit-decision");
-  const plan = state.plan.plan;
   async function request(authored: StudioCutModel, stageId: "cut" | "sound-edit", subject: { readonly version: number | null; readonly candidateId: string | null }, candidateRefs: readonly ArtifactRef[] = []): Promise<void> {
     // A resolved passage is drawn from the accepted takes of its segments; one that has not resolved has no picture and is refused below.
     const model = expandResolvedPassages(authored, state);

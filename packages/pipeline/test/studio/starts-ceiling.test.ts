@@ -443,7 +443,7 @@ test("a Takes send-back records the printed amount for the room admission reads"
     tx.create(hostedArtifactPath(address.accountId, digest), { digest, mediaType: "video/mp4", bytes: 1, verifiedAtMs: rt.clock!() });
     tx.create(hostedArtifactProductionGrantPath(address.accountId, digest, address.productionId), { digest, productionId: address.productionId });
   });
-  await writeStudioArtifact(db, { ...address, artifactId: "reel/takes", type: "takes-reel", baseRevision: null, content: null,
+  await writeStudioArtifact(db, { lineage: { from: "no_recording_content" }, ...address, artifactId: "reel/takes", type: "takes-reel", baseRevision: null, content: null,
     digest, inputs: [], inputDigest: studioDigest("takes-input"),
     author: { kind: "system", component: "test" }, origin: "transform", summary: "Takes reel" }, { clock: rt.clock! });
   const stage = loadStudioStageRegistry().byId.takes;

@@ -33,7 +33,7 @@ describe("the audio editorial makers wait for a confirmed price", () => {
       const record = await readAgentWork(w.db, w.address, workId);
       if (record === null) throw new Error("the held make was not stored");
       expect(studioEditorialMakeNeedsConfirmation(record)).toBe(true);
-      const charge = () => w.db.transaction(async (tx) => (await prepareStudioCallBudgetCharge(tx, w.address, { studioWorkId: workId }, 1_000))());
+      const charge = () => w.db.transaction(async (tx) => (await prepareStudioCallBudgetCharge(tx, w.address, { studioWorkId: workId }, 1_000, "agent-authoring"))());
 
       // No confirmation: the make draws on nothing.
       await setAgentExecutor(w.rt, w.address, { person: w.person, executor: "studio", expectedRevision: 0 });

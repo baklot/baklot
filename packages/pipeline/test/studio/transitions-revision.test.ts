@@ -81,13 +81,13 @@ test.each(["legacy", "match"] as const)("%s: a Transitions revision is accepted 
     const { narration, ...withoutNarration } = firstContent;
     if (narration === undefined) throw new Error("fixture narration missing");
     for (const [shot, content] of [[first, withoutNarration], [second, { ...secondContent, narration }]] as const) {
-      await writeStudioArtifact(db, {
+      await writeStudioArtifact(db, { lineage: { from: "human_input" },
         ...ADDRESS, artifactId: shot.revision.artifactId, type: "shot-contract", baseRevision: shot.revision.revision,
         content, author: OWNER, origin: "human_edit", summary: "Place narration on the incoming shot"
       }, { clock });
     }
     if (scenario === "match") {
-      await writeStudioArtifact(db, {
+      await writeStudioArtifact(db, { lineage: { from: "human_input" },
         ...ADDRESS, artifactId: `transition/${id}`, type: "transition", baseRevision: null,
         content: { schemaVersion: 1, id, from: "SH01", to: "SH02", intent: "Match the shapes.", method: "match", frames: 0, correspondence: "graphic", audioRelation: "none" },
         author: OWNER, origin: "human_edit", summary: "Contract match"
@@ -99,7 +99,7 @@ test.each(["legacy", "match"] as const)("%s: a Transitions revision is accepted 
       const input = studioArtifactInputDigest(await loadStudioBindingState(db, ADDRESS, release), artifact);
       if (!prior || !input.ok) throw new Error(`missing board input ${artifact}`);
       const image = await store.put({ ...ADDRESS, unitId: shot, operation: "join-test" }, syntheticPng(320, 180, "gradient"), "image/png");
-      await writeStudioArtifact(db, {
+      await writeStudioArtifact(db, { lineage: { from: "no_recording_content" },
         ...ADDRESS, artifactId: artifact, type: "board-study", baseRevision: prior.revision.revision, content: null,
         digest: image.digest, inputDigest: input.digest, inputs: [], author: { kind: "system", component: "join-test" }, origin: "transform", summary: "Study"
       }, { clock });
@@ -119,7 +119,7 @@ test.each(["legacy", "match"] as const)("%s: a Transitions revision is accepted 
     });
     const oldAnimatic = (await readStudioArtifact(db, { ...ADDRESS, artifactId: "animatic" }))!;
     const program = await store.put({ ...ADDRESS, unitId: "animatic", operation: "join-test" }, Buffer.from("animatic program"), "video/mp4");
-    const animatic = await writeStudioArtifact(db, {
+    const animatic = await writeStudioArtifact(db, { lineage: { from: "human_input" },
       ...ADDRESS, artifactId: "animatic", type: "animatic", baseRevision: oldAnimatic.revision.revision,
       content: null, digest: program.digest, author: OWNER, origin: "human_edit", summary: "Animatic"
     }, { clock });
@@ -129,7 +129,7 @@ test.each(["legacy", "match"] as const)("%s: a Transitions revision is accepted 
     const reviewMedia = await runStudioReviewMedia(rt, ADDRESS, requested.id, { runner: "review-fixture" });
     expect(reviewMedia).toMatchObject({ state: "finished" });
     const previous = scenario === "legacy" ? legacy : { ...legacy, audioRelation: "none" as const };
-    await writeStudioArtifact(db, { ...ADDRESS, artifactId, type: "transition-intent", baseRevision: null,
+    await writeStudioArtifact(db, { lineage: { from: "human_input" }, ...ADDRESS, artifactId, type: "transition-intent", baseRevision: null,
       content: scenario === "legacy" ? { ...legacy, audioOverlapFrames: 6 } : previous,
       author: OWNER, origin: "human_edit", summary: "Join" }, { clock });
     if (scenario === "legacy") {
@@ -269,7 +269,7 @@ test("an unarmed animatic check cannot strand a revised ordinary transition", as
   await lockIntent(db, seeded.release, OWNER, ADDRESS);
   await db.transaction(async (tx) => tx.set(studioTitlePath(ADDRESS.accountId, ADDRESS.productionId), { format: STUDIO_TITLE_FORMAT, title: "Transition status" }));
   const join = { ...legacy, audioRelation: "none" as const };
-  await writeStudioArtifact(db, {
+  await writeStudioArtifact(db, { lineage: { from: "human_input" },
     ...ADDRESS, artifactId, type: "transition-intent", baseRevision: null, content: join,
     author: OWNER, origin: "human_edit", summary: "Working join"
   }, { clock });

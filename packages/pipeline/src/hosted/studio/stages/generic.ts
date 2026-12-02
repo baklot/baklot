@@ -111,6 +111,8 @@ type StudioStageHookConsentClass = "projection" | "decision" | "review-source" |
 /** Classify the complete hook contract, including the decision handler's callable methods. */
 export const STUDIO_STAGE_HOOK_CONSENT = {
   made: "projection",
+  status: "projection",
+  details: "projection",
   decision: "decision",
   makerAvailability: "readiness",
   measurements: "measurement",

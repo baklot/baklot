@@ -136,7 +136,7 @@ export async function runStudioMastersWork(rt: StudioRuntime, address: StudioAdd
       const summary = spec.kind === "picture" ? `Mastered to ${spec.raster.width} by ${spec.raster.height}, ${spec.fps} frames a second, H.264 and AAC.`
         : `Mastered to ${spec.container.toUpperCase()}, ${spec.sampleRate / 1000} kHz, ${spec.channels === 1 ? "mono" : "stereo"}.`;
       revision = await writeStudioArtifact(rt.db, { ...address, artifactId: `master/${id}`, type: "master", baseRevision: current?.revision.revision ?? null,
-        content: null, digest: stored.digest, author: { kind: "system", component: "master" }, origin: "transform", inputs: refs, inputDigest, summary }, { ...(rt.clock ? { clock: rt.clock } : {}), expectedEpoch: lease.epoch, guard });
+        content: null, digest: stored.digest, author: { kind: "system", component: "master" }, origin: "transform", inputs: refs, lineage: { from: "sources", refs }, inputDigest, summary }, { ...(rt.clock ? { clock: rt.clock } : {}), expectedEpoch: lease.epoch, guard });
     }
     const files: MastersOutputs["masters"][number]["files"] = [];
     const put = async (kind: "captions" | "transcript" | "chapters", value: string, mediaType: string) => {
