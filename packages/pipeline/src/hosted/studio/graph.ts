@@ -722,14 +722,14 @@ export function studioDecisionBinding(state: StudioBindingState, stage: string, 
 
 /**
  * The live binding a recorded human decision is judged current against: the binding it was recorded under. A round opens its
- * version on the gate the human stage decides (rounds.ts), so a decision on the board, plan, listening review or package is read
- * back through that same gate binding; the cut lock and an escalation are recorded on the decision node's own binding.
+ * version on the gate the human stage decides (rounds.ts), so a decision on the board, plan or listening review is read back
+ * through that same gate binding; the cut lock, the package (Release) and an escalation are recorded on the decision node's own
+ * binding (rounds.ts liveRoundInputs), so they are read back through studioDecisionBinding.
  */
 export function studioRecordedDecisionBinding(state: StudioBindingState, stage: string, subject: StudioSubject): StudioGateBindingResult {
  if (subject.kind === "production") {
   if (stage === "board" || stage === "plan") return studioGateBinding(state, INTENT_UNIT, "greenlight");
   if (stage === "screening") return studioGateBinding(state, INTENT_UNIT, "screening");
-  if (stage === "package") return studioGateBinding(state, DELIVER_UNIT, "package");
  }
  return studioDecisionBinding(state, stage, subject);
 }
