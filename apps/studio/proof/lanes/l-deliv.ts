@@ -416,11 +416,12 @@ export async function run(stack: LaneStack): Promise<readonly string[]> {
     const linkable = await stageJson<StudioStageView>(page, `${root}/stages/destinations`);
     const releasedDigests = (linkable.delivery?.files ?? []).map((file) => file.digest);
     // The fixture's earlier stages name files its bucket never held, so some are missing; what the release names must be stored, and nothing stored may differ from its digest.
-    requireThat(auditExport.outputs?.kind === "export" && auditExport.outputs.number === 1 && auditExport.outputs.check.files > 0 && releasedDigests.length > 0
-      && auditExport.outputs.check.mismatched.length === 0 && releasedDigests.every((digest) => !auditExport.outputs.check.missing.includes(digest)),
-      `the audit export did not find the released files: ${JSON.stringify(auditExport.outputs)}`);
+    const exported = auditExport.outputs;
+    requireThat(exported?.kind === "export" && exported.number === 1 && exported.check.files > 0 && releasedDigests.length > 0
+      && exported.check.mismatched.length === 0 && releasedDigests.every((digest) => !exported.check.missing.includes(digest)),
+      `the audit export did not find the released files: ${JSON.stringify(exported)}`);
     const rebuilt = await buildStudioAuditExport(world.db, ADDRESS, { release: world.release });
-    requireThat(rebuilt.digest === auditExport.outputs.digest, `a second build of the same state is another file: ${rebuilt.digest} against ${auditExport.outputs.digest}`);
+    requireThat(rebuilt.digest === exported.digest, `a second build of the same state is another file: ${rebuilt.digest} against ${exported.digest}`);
     lines.push("audit export 1 made for the release: no file differs from its digest and every released file is stored; same state, same digest");
 
     // A link to the 16x9 master: the studio path answers 302 to the stack's own loopback address, and what that serves is the manifest's file.
