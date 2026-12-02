@@ -11,6 +11,7 @@ import type { StudioServerDeps } from "./deps.ts";
 import { localStudioMediaStorage, studioMediaWithJobMail } from "./media-runtime.ts";
 import { startDeployedWork, type DeployedWorkInjection } from "./work-main.ts";
 import { localStudioToolPort } from "../../../packages/pipeline/src/hosted/studio/local-tool-port.ts";
+import { localReleaseScopeOf } from "./local-release.ts";
 
 /** The deployed jobs a local stack can run in process, each through the entry function its deployed `main()` calls. */
 export type LocalJobProcess = "studio-work" | "studio-editorial" | "studio-delivery";
@@ -61,6 +62,7 @@ export function localJobEnv(stack: { readonly deps: StudioServerDeps }, process:
 export function localEditorialInjection(deps: StudioServerDeps): EditorialJobInjection {
   const storage = deps.media === undefined ? null : localStudioMediaStorage(deps.media);
   if (storage === null || deps.editorial === undefined) throw new Error("editorial runtime is unavailable");
+  const localRelease = localReleaseScopeOf(deps);
   return {
     openDatabase: () => deps.db,
     vaultMaster: async () => deps.vaultMaster,
@@ -71,6 +73,7 @@ export function localEditorialInjection(deps: StudioServerDeps): EditorialJobInj
     launchers: { media: deps.media!.jobs, editorial: deps.editorial.jobs, work: deps.workDispatcher ?? fallbackDispatcherOf(deps) },
     fetch: deps.vendorFetch,
     clock: deps.clock,
+    ...(localRelease === undefined ? {} : { localRelease }),
   };
 }
 
