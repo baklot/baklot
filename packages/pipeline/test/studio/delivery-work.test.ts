@@ -7,6 +7,8 @@ import type { StudioDeliveryLease } from "../../src/hosted/studio/delivery/work.
 import type { MastersOutputs } from "../../../core/src/studio/delivery-work.ts";
 import { advanceStudioDeliveryWork as advanceWork, runStudioDeliveryWork as runWork, readLatestStudioDeliveryWork, readStudioMasterWork, StudioDeliveryClaimLost, StudioDeliveryFailure, StudioDeliverySuperseded } from "../../src/hosted/studio/delivery/work.ts";
 import { STUDIO_RESUME_HOLD_FORMAT, studioResumeHoldPath, type StudioResumeHold } from "../../src/hosted/studio/resume-hold.ts";
+import { readStudioActJournal } from "../../src/hosted/studio/act-journal-store.ts";
+import { STUDIO_OPEN_WORK_INDEX_PATH } from "../../src/hosted/studio/open-work-index.ts";
 
 const address = { accountId: "account", productionId: "production" };
 const digest = `sha256:${"1".repeat(64)}`;
@@ -49,6 +51,31 @@ async function setHold(db: MemoryStateDatabase, hold: StudioResumeHold) {
   await db.transaction(async (tx) => tx.set(studioResumeHoldPath(address), hold));
 }
 describe("delivery work", () => {
+  test.each(["finished", "failed"] as const)("settling %s work commits its journal act and discovery together", async (state) => {
+    const { rt, db } = await setup();
+    const [id] = await advanceStudioDeliveryWork(rt, address, act);
+    if (state === "failed") run = async () => { throw new StudioDeliveryFailure("store_failed", "failure"); };
+    expect((await runStudioDeliveryWork(rt, address, id!, { runner: "runner" })).state).toBe(state);
+    const journal = await readStudioActJournal(db, address);
+    expect(Object.values(journal?.entries ?? {})).toEqual([expect.objectContaining({ act: { kind: "work_finished", workId: id }, authorizedEpoch: null })]);
+    expect(await db.get(STUDIO_OPEN_WORK_INDEX_PATH)).not.toBeNull();
+  });
+  test("work queued under a released hold journals its settlement under that epoch, with no release membership", async () => {
+    const { rt, db } = await setup();
+    await setHold(db, released);
+    const [id] = await advanceWork(rt, address, act, { expectedEpoch: holdId, starts });
+    expect((await runStudioDeliveryWork(rt, address, id!, { runner: "runner" })).state).toBe("finished");
+    const entries = Object.values((await readStudioActJournal(db, address))?.entries ?? {});
+    expect(entries).toEqual([expect.objectContaining({ act: { kind: "work_finished", workId: id }, authorizedEpoch: holdId })]);
+    expect(entries[0]).not.toHaveProperty("releaseHoldId");
+  });
+  test("superseded work settles without a journal act", async () => {
+    const { rt, db } = await setup();
+    const [id] = await advanceStudioDeliveryWork(rt, address, act);
+    run = async () => { throw new StudioDeliverySuperseded(); };
+    expect((await runStudioDeliveryWork(rt, address, id!, { runner: "runner" })).state).toBe("superseded");
+    expect(await readStudioActJournal(db, address)).toBeNull();
+  });
   test("replayed acts queue once and restart old queued work", async () => {
     const { rt, calls, advance } = await setup();
     const first = await advanceStudioDeliveryWork(rt, address, act);
@@ -396,6 +423,7 @@ describe("delivery work", () => {
     run = async (lease) => { advance(15 * 60 * 1000 + 1); await lease.assertHeld(); return { kind: "masters", masters: [] }; };
     await expect(runStudioDeliveryWork(rt, address, id!, { runner: "runner" })).rejects.toBeInstanceOf(StudioDeliveryClaimLost);
     expect((await readLatestStudioDeliveryWork(db, address, "masters"))?.state).toBe("running");
+    expect(await readStudioActJournal(db, address)).toBeNull();
     run = async () => ({ kind: "masters", masters: [] });
     expect((await runStudioDeliveryWork(rt, address, id!, { runner: "replacement" })).state).toBe("finished");
   });

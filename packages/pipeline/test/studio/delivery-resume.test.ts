@@ -5,7 +5,8 @@ import { acceptDeliveryFixtureStage, seedDeliveryCut, writeDeliveryFixtureSpecif
 import { studioWorkRuntime } from "../../../../apps/studio/server/runtime.ts";
 import type { StudioServerDeps } from "../../../../apps/studio/server/deps.ts";
 import { hostedProductionPath, type StateDatabase, type StateTransaction } from "../../src/hosted/production-state.ts";
-import { studioActJournalPath } from "../../src/hosted/studio/act-journal-store.ts";
+import { readStudioActJournal, studioActJournalPath } from "../../src/hosted/studio/act-journal-store.ts";
+import { deliverStudioJournalAct } from "../../src/hosted/studio/act-journal.ts";
 import { readStudioArtifact, writeStudioArtifact } from "../../src/hosted/studio/artifact-store.ts";
 import { studioChangeSendReadinessPath } from "../../src/hosted/studio/change-send-index.ts";
 import { studioDigest, type StudioRuntime } from "../../src/hosted/studio/contract.ts";
@@ -245,6 +246,10 @@ describe("delivery Resume hand-off", () => {
       async masters() { throw new StudioDeliveryFailure("store_failed", "fixture failure"); },
       async package() { throw new Error("unexpected package"); },
     } });
+    // The failed settlement left its work_finished act in the journal, and a production with an undelivered act is not quiet enough to Pause.
+    const entry = (await readStudioActJournal(db, ADDRESS))?.entries[studioDigest({ kind: "work_finished", workId: id })];
+    if (!entry) throw new Error("the failed work left no journal act");
+    expect(await deliverStudioJournalAct(rt, ADDRESS, entry, null)).toBe("delivered");
     await pauseStudioProduction(rt, ADDRESS, owner, allow);
     const view = await readStudioResumeView(rt, ADDRESS, owner, allow);
     expect(view.items).toContainEqual({ id: "delivery:masters", kind: "continuation", label: "Master format: make the masters", availability: "blocked", cost: "no_studio_charge" });

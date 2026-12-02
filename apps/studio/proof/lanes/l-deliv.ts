@@ -2,6 +2,7 @@ import { randomUUID } from "node:crypto";
 import type { DeliveryWork } from "../../../../packages/core/src/studio/delivery-work.ts";
 import { productionBudgetPath, type Budget } from "../../../../packages/pipeline/src/hosted/budget-state.ts";
 import { hostedAccountKey, hostedActionPath, type Action } from "../../../../packages/pipeline/src/hosted/production-state.ts";
+import { readStudioActJournal } from "../../../../packages/pipeline/src/hosted/studio/act-journal-store.ts";
 import { readStudioArtifact } from "../../../../packages/pipeline/src/hosted/studio/artifact-store.ts";
 import { studioDigest } from "../../../../packages/pipeline/src/hosted/studio/contract.ts";
 import { readStudioProductionView } from "../../../../packages/pipeline/src/hosted/studio/controller.ts";
@@ -132,6 +133,7 @@ export async function run(stack: LaneStack): Promise<readonly string[]> {
   let heldWorkId: string | null = null;
   let expiredWorkId: string | null = null;
   let lateRunReleased = false;
+  let journalDelivery = true;
   let crashBarrier: Barrier | undefined;
   await db.transaction(async (tx) => {
     writeIdentity(tx, EMAIL, ACCOUNT, Date.now());
@@ -144,6 +146,7 @@ export async function run(stack: LaneStack): Promise<readonly string[]> {
     pricing: stack.providers.pricing, providerAffiliates: stack.providers.affiliates, inspectionSpawn: stack.speech.spawn,
     holdAttestationPublicKey: PROOF_ATTESTATION_PUBLIC_KEY, imageDigest: PROOF_IMAGE_DIGEST, rolloutId: PROOF_ROLLOUT_ID,
     testOnlyDelivery: {
+      get deliverJournal() { return journalDelivery; },
       putFault: ({ mediaType }) => {
         if (faultNextCaption && mediaType === "text/vtt") {
           faultNextCaption = false;
@@ -507,10 +510,20 @@ export async function run(stack: LaneStack): Promise<readonly string[]> {
       return { ...spec, loudness: { ...spec.loudness, maxLoudnessRangeLu: 4 } } as typeof content;
     });
     const lastFormat = await stageJson<StudioStageView>(page, `${root}/stages/master-spec`);
+    journalDelivery = false;
     const lastAccept = await post(page, `${root}/stages/master-spec/calls`, { viewDigest: lastFormat.viewDigest, call: "accept", tz: "UTC" });
     requireThat(lastAccept.status === 200, `Master format accept before crash: ${JSON.stringify(lastAccept)}`);
     const lastMasters = await finishedWork(() => readLatestStudioDeliveryWork(db, ADDRESS, "masters"), remasters.workId, "masters before package crash");
     requireThat(lastMasters.outputs?.kind === "masters", "the final masters have no outputs");
+    // The masters job settled with the journal act and delivered nothing: the package is queued only by the sweep's journal recovery.
+    const packageBeforeSweep = await readLatestStudioDeliveryWork(db, ADDRESS, "package");
+    const withheld = Object.values((await readStudioActJournal(db, ADDRESS))?.entries ?? {}).find((entry) => entry.act.kind === "work_finished" && entry.act.workId === lastMasters.workId);
+    requireThat(withheld !== undefined, `the settled masters ${shortId(lastMasters.workId)} left no work_finished journal act`);
+    await Bun.sleep(1_000);
+    requireThat((await readLatestStudioDeliveryWork(db, ADDRESS, "package"))?.workId === packageBeforeSweep?.workId, "the package was queued without the journal act being delivered");
+    journalDelivery = true;
+    await local.sweep();
+    lines.push(`masters ${shortId(lastMasters.workId)} settled with its work_finished journal act and no delivery; the package was queued only after the sweep delivered it`);
     await within(crashBarrier.reached, "package gate creation");
     const stuck = await readLatestStudioDeliveryWork(db, ADDRESS, "package");
     const manifest = await readStudioArtifact(db, { ...ADDRESS, artifactId: "delivery-manifest" });

@@ -24,6 +24,7 @@ import { STUDIO_DIST_DIR } from "../build.ts";
 import { loadStudioBundle, studioAssetRoutes, studioShellRoutes } from "./static.ts";
 import { deployedStudioMediaRuntime, STUDIO_ARTIFACT_CACHE } from "./media-runtime.ts";
 import { deployedEditorialRuntime } from "./editorial-jobs.ts";
+import { cloudRunDeliveryJobs } from "./delivery-jobs.ts";
 import { createStudioChecksRuntime } from "./checks-store.ts";
 
 /** The vault master is 32 bytes (L68). */
@@ -133,6 +134,7 @@ export async function startDeployedStudio(env: Readonly<Record<string, string | 
   const mediaDeps: StudioServerDeps = mediaSettings === undefined ? baseDeps : {
     ...baseDeps,
     media: deployedStudioMediaRuntime(baseDeps, mediaSettings, { project: environment.gcpProject, ...(injected.mediaToken === undefined ? {} : { token: injected.mediaToken }), ...(injected.mediaDriver === undefined ? {} : { driver: injected.mediaDriver }) }),
+    delivery: { signer: null, tool: null, jobs: cloudRunDeliveryJobs({ project: environment.gcpProject, ...mediaSettings.delivery, fetch: baseDeps.vendorFetch, ...(injected.mediaToken === undefined ? {} : { token: injected.mediaToken }) }) },
     ...(providerIo === undefined ? {} : { providerIo }),
   };
   const checksDeps: StudioServerDeps = environment.checksBucket === undefined || mediaSettings === undefined ? mediaDeps : {

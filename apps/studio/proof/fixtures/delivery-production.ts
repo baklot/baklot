@@ -35,7 +35,7 @@ import { seedCheckCalls } from "../../../../packages/pipeline/test/studio/fixtur
 import type { StudioLocalStack } from "../../server/local-stack.ts";
 
 const exec = promisify(execFile);
-export async function seedDeliveryCut(db: MemoryStateDatabase = new MemoryStateDatabase()): Promise<Seeded> {
+export async function seedDeliveryCut(db: MemoryStateDatabase = new MemoryStateDatabase(), outputs: "both" | "picture" | "sound" = "both"): Promise<Seeded> {
   const documents = f3Documents({ generatedTakeFrames: 120, resolution: { width: 1280, height: 720 } }).map((doc) => {
     if (!doc.content || typeof doc.content !== "object" || Array.isArray(doc.content)) return doc;
     if (doc.artifactId === "constraints") {
@@ -43,9 +43,10 @@ export async function seedDeliveryCut(db: MemoryStateDatabase = new MemoryStateD
       return { ...doc, content: { ...doc.content, timebase: { ...timebase, fps: 30 } } };
     }
     if (doc.artifactId === "deliverables") return { ...doc, content: { schemaVersion: 1, outputs: {
-      "master/16x9": { kind: "picture", aspect: "16:9", resolution: { width: 1280, height: 720 }, fps: 30 },
-      "master/soundtrack": { kind: "sound", mixTarget: "-20 LUFS stereo" },
+      ...(outputs === "sound" ? {} : { "master/16x9": { kind: "picture", aspect: "16:9", resolution: { width: 1280, height: 720 }, fps: 30 } }),
+      ...(outputs === "picture" ? {} : { "master/soundtrack": { kind: "sound", mixTarget: "-20 LUFS stereo" } }),
     } } };
+    if (doc.artifactId === "script" && outputs === "sound") return { ...doc, content: { ...doc.content, lines: [...(doc.content.lines as Json[]), { id: "l2", beatId: "b3", text: "The light crosses the floor." }] } };
     return doc;
   });
   const seeded = await seedF3(db, { clock, ownerAccountId: ACCOUNT, generatedTakeFrames: 120,
@@ -147,9 +148,9 @@ export async function acceptDeliveryFixtureStage(world: Seeded, stageId: StageId
 }
 
 /** The two formats are authored fixture documents, with current graph inputs. */
-export async function writeDeliveryFixtureSpecifications(world: Seeded): Promise<void> {
+export async function writeDeliveryFixtureSpecifications(world: Seeded, override?: readonly { id: string; content: Json }[]): Promise<void> {
   const loudness = { targetLufs: -20, toleranceLu: 1.5, maxLoudnessRangeLu: 6, maxTruePeakDbfs: -3 };
-  const specs: readonly { id: string; content: Json }[] = [
+  const specs: readonly { id: string; content: Json }[] = override ?? [
     { id: "16x9", content: { schemaVersion: 1, deliverableId: "16x9", kind: "picture", container: "mp4", codec: "h264", colour: "bt709", raster: { width: 1280, height: 720 }, fps: 30, audio: { codec: "aac", sampleRate: 48000, channels: 2 }, captionFormat: "webvtt", loudness } },
     { id: "soundtrack", content: { schemaVersion: 1, deliverableId: "soundtrack", kind: "sound", container: "m4a", codec: "aac", sampleRate: 48000, channels: 2, transcript: "none", chapters: "none", loudness } },
   ];
