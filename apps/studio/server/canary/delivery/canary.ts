@@ -88,12 +88,18 @@ export function assertMasterMatches(medium: Medium, spec: Record<string, unknown
   }
 }
 
-/** The production's audit export is built from what the masters job left, in memory, and every file it names is found in the bucket at the digest it names. */
-async function exportFixture(medium: Medium, db: StateDatabase, driver: MemoryGcsStorageDriver, address: CanarySeed["address"], release: StudioGateRelease): Promise<void> {
+/**
+ * The production's audit export is built from what the masters job left, in memory, and its files are checked against the bucket. No file may differ from its
+ * digest, and every file the job just made is named by the export and found. The seed carries the records of earlier stages without all of their files, so a
+ * file the seed never held is missing, and that is not what is checked here.
+ */
+async function exportFixture(medium: Medium, db: StateDatabase, driver: MemoryGcsStorageDriver, address: CanarySeed["address"], release: StudioGateRelease, made: readonly string[]): Promise<void> {
   const built = await buildStudioAuditExport(db, address, { release });
   const check = await checkStudioAuditExportMedia(studioStoredBytesOf(driver, BUCKET), built.value);
-  if (check.files === 0) fail(`the ${medium} export names no file`);
-  if (check.mismatched.length > 0 || check.missing.length > 0) fail(`the ${medium} export names ${check.mismatched.length} files that do not match and ${check.missing.length} that are missing`);
+  if (check.mismatched.length > 0) fail(`the ${medium} export names ${check.mismatched.length} files that do not match their digest`);
+  const named = new Set(built.value.media.map((item) => item.digest));
+  const lost = made.filter((digest) => !named.has(digest) || check.missing.includes(digest));
+  if (made.length === 0 || lost.length > 0) fail(`the ${medium} export does not name and find the ${lost.length} of ${made.length} files the job made`);
 }
 
 /** The masters job runs from the committed seed with the live worker, and the master matches its specification. */
@@ -137,7 +143,7 @@ async function masterFixture(medium: Medium, inspection: IsolatedMediaClientOpti
       assertMasterMatches(medium, record(spec.content, "specification"), record(output.facts, "facts"), output.files);
       await Promise.all(tracked);
       try {
-        await exportFixture(medium, db, driver, seed.address, release.value);
+        await exportFixture(medium, db, driver, seed.address, release.value, [output.master.digest, ...output.files.map((file) => file.digest)]);
         exported();
       } catch (error) { console.error(JSON.stringify({ event: "studio_delivery_canary_failure", medium, stage: "export", message: error instanceof Error ? error.message : String(error) })); }
     });
