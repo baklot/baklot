@@ -78,7 +78,7 @@ export const stage: StudioStageModule = {
    const { studioPackageStart } = await import("../delivery/package.ts");
    retryable = studioDeliveryWorkRetryable(work, now, null, (await studioPackageStart(ctx.rt, ctx.address))?.inputDigest ?? null);
   }
-  const delivery = retryable && workView.workId !== null ? { release: { line: "", current: false }, files: [], links: [], owner: true, timeline: null, again: { kind: "package" as const, line: workView.line, workId: workView.workId }, exportable: false, note: null } : null;
+  const delivery = retryable && workView.workId !== null ? { release: { line: "", current: false }, files: [], links: [], owner: true, timeline: null, again: { kind: "package" as const, line: workView.line, workId: workView.workId }, exportable: false, note: null, why: null } : null;
   const parsed = validateCurrentDeliveryManifest(ctx.primary?.content);
   if (!parsed.valid || work?.outputs?.kind !== "package") return { tools: [], files: [], delivery };
   const output = work.outputs;

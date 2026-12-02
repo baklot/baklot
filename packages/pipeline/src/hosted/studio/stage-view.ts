@@ -227,6 +227,8 @@ export interface StudioDeliveryView {
   readonly again: { readonly kind: "masters" | "package" | "export"; readonly line: string; readonly workId: string } | null;
   readonly exportable: boolean;
   readonly note: string | null;
+  /** Why no file can be linked, in one sentence: a member, a studio with no signer, or nothing released. Null when something can be. */
+  readonly why: string | null;
 }
 export interface StudioDeliveryFile {
   readonly key: string; readonly label: string; readonly format: string; readonly size: string;

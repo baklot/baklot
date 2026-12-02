@@ -43,6 +43,9 @@ export const stage: StudioStageModule = {
    : state.state === "voided" ? "The last release no longer holds: what it released has changed. Release it again to make new links."
    : `Released by ${await principalName(ctx.rt.db, ctx.person, state.read.by, ctx.reads.agentGrants)}, ${studioDayMonth(state.read.at, ctx.timeZone)}.`;
   const links = owner ? await readStudioDeliveryLinkItems(ctx.rt.db, ctx.address, { fileKeys: null, kind: "release", now: (ctx.rt.clock ?? Date.now)(), timeZone: ctx.timeZone }) : [];
-  return { tools: [], files: [], delivery: { release: { current: release !== null, line }, files, links, owner, timeline: null, again: null, exportable: false, note: null } };
+  const why = !owner ? "Only the owner of this production can get a link to these files."
+   : release === null ? line
+   : ctx.rt.delivery?.signer == null ? "The studio cannot make links here, so no file has Get a link." : null;
+  return { tools: [], files: [], delivery: { release: { current: release !== null, line }, files, links, owner, timeline: null, again: null, exportable: false, note: null, why } };
  },
 };
