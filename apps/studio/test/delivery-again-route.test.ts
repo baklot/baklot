@@ -88,7 +88,9 @@ test("Make again is owner-only, view-bound and idempotent on failed masters", as
       expect(await answer(owner, body)).toEqual([404, "not_found"]);
       await world.db.transaction(async (tx) => tx.set(studioArchivedPath(ACCOUNT), { format: STUDIO_ARCHIVED_FORMAT, productions: [] }));
       expect(await answer(owner, { ...body, extra: true })).toEqual([400, "invalid_body"]);
-      expect(await answer(owner, { ...body, stageId: "archive" })).toEqual([400, "invalid_body"]);
+      expect(await answer(owner, { ...body, stageId: "brief" })).toEqual([400, "invalid_body"]);
+      // The Archive stage is a Make again stage too; this view is not its view, so the request is refused as stale and not as malformed.
+      expect(await answer(owner, { ...body, stageId: "archive" })).toEqual([409, "view_changed"]);
       const path = `${hostedProductionPath(ADDRESS.accountId, ADDRESS.productionId)}/deliveryWork/head/records/${failedId}`;
       await world.db.transaction(async (tx) => tx.set(path, { ...failed, state: "queued", failure: null, outputs: null, finishedAt: null, lease: null, runner: null, launchAccepted: false }));
       const staleMaster = await stage();

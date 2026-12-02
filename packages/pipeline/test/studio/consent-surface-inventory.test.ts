@@ -523,6 +523,11 @@ reviewed(["route GET /api/studio/productions/:id/delivery/timeline/:revision"], 
   ...digestGuards,
 ]);
 reviewed(["route POST /api/studio/productions/:id/delivery/again"], "Make again on delivery work queues work; it answers only the work id and reads no material.");
+reviewed(["route POST /api/studio/productions/:id/delivery/links", "route POST /api/studio/productions/:id/delivery/links/:linkId/stop", "route POST /api/studio/productions/:id/delivery/exports"], "Making a link, stopping one and asking for an audit export answer an identifier, a time or a work id; none returns a file's bytes or an address to them.");
+reviewed(["route GET /api/studio/productions/:id/delivery/links/:linkId"], "Opening a link answers a redirect to a short, generation-pinned address for a file whose recording consent the media store checked when the link was made; the route reads and returns no bytes.", [
+  routeGuard(DELIVERY, "GET /api/studio/productions/:id/delivery/links/:linkId", "openStudioDeliveryLink"),
+  guard("packages/pipeline/src/hosted/studio/delivery/links.ts", "mintStudioDeliveryLink", "stat"),
+]);
 reviewed(["route GET /api/studio/productions/:id/consent", "route POST /api/studio/productions/:id/consent/options", "route POST /api/studio/productions/:id/consent", "route POST /api/studio/projects/:projectId/shared/rights/:key/withdraw/options", "route POST /api/studio/projects/:projectId/shared/rights/:key/withdraw"], "Consent and rights routes return grant or withdrawal decisions rather than recording contents.");
 reviewed(["route POST /api/studio/library/files", "route POST /api/studio/shared/make", "route POST /api/studio/shared/fee/:actionId/prepare", "route POST /api/studio/shared/fee/:actionId/record"], "Shared asset upload and generation routes return intake, authorization or operation status rather than production recording bytes.");
 reviewed(["route GET /.well-known/oauth-protected-resource", "route GET /.well-known/oauth-authorization-server", "route POST /oauth/register", "route GET /oauth/authorize", "route GET /oauth/consent/:requestId", "route POST /oauth/consent/:requestId", "route POST /oauth/token", "route POST /oauth/revoke", "route POST /account/agents/:grantId/revoke"], "OAuth routes return discovery, grant or token results, not production artifacts.");
