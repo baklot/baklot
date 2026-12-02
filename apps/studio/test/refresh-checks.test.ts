@@ -1,3 +1,4 @@
+import { upgradeStudioCutPolicy } from "../../../packages/pipeline/src/hosted/studio/production-policy.ts";
 import { randomUUID } from "node:crypto";
 import { describe, expect, test } from "bun:test";
 import { grantTestSpend, withSpendGrant } from "../../../packages/core/src/spend-authority.ts";
@@ -190,6 +191,8 @@ describe("the finished render's evidence reaches the assembly check when the ref
     test(`[R4-11] an editorial advance whose observed cut gate is deleted${advances ? " and whose production revision the refresh then advances" : ""} between its lookup and its claim evaluates again and the lock is decided`, async () => {
       const spend: Spend = (run) => withSpendGrant(grantTestSpend(), run);
       const { db, release } = await seedWorld({ editorialPolicy: true });
+      // The seeded policy predates Passages' join gates for a human reviewer; the upgrade needs a step boundary, so it is made before any check is queued.
+      await upgradeStudioCutPolicy(db, ADDRESS, null);
       await lockIntent(db, release);
       await passAllShots(db, runtimeOf(release, spend), release);
       await passAudio(db, release);
