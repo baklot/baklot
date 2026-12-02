@@ -34,6 +34,7 @@ import {
   readStageCallsHead, readStageNotesHead, studioStageCallPath, studioStageNoteAnswerPath, studioStageNotePath, studioStageNoteWithdrawalPath,
 } from "../stage-calls.ts";
 import { StudioDeliveryFailure } from "./failure.ts";
+import { studioDeliveryLinkHeadPath, studioDeliveryLinkRecordPath } from "./links.ts";
 import type { DeliveryWork } from "../../../../../core/src/studio/delivery-work.ts";
 
 /** An export above this many bytes is refused (`export_too_large`). */
@@ -283,12 +284,12 @@ async function deliveryOf(db: StateDatabase, address: StudioAddress, tally: Tall
     records.push(record);
   }
   const links: Json[] = [];
-  const stored = await db.get<unknown>(`${production}/deliveryLinks/head`);
+  const stored = await db.get<unknown>(studioDeliveryLinkHeadPath(address));
   if (stored !== null) {
     const head = deliveryLinkHeadSchema.safeParse(stored);
     if (!head.success) { tally.expected++; tally.missing.add("delivery-links"); }
     else for (const id of head.data.linkIds) {
-      const link = await tally.record(`delivery-link/${id}`, () => db.get<unknown>(`${production}/deliveryLinks/head/records/${id}`));
+      const link = await tally.record(`delivery-link/${id}`, () => db.get<unknown>(studioDeliveryLinkRecordPath(address, id)));
       if (link !== null) links.push(plain(link));
     }
   }

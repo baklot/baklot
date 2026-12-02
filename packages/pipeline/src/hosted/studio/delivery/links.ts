@@ -83,13 +83,14 @@ export function studioDeliveryLinkPath(productionId: string, linkId: string): st
 }
 
 type Reader = Pick<StateTransaction, "get">;
-const headPath = (address: StudioAddress) => `${hostedProductionPath(address.accountId, address.productionId)}/deliveryLinks/head`;
-const recordPath = (address: StudioAddress, linkId: string) => `${headPath(address)}/records/${linkId}`;
+/** Where a production's link head and each link record live. The audit export reads the same documents by these. */
+export const studioDeliveryLinkHeadPath = (address: StudioAddress): string => `${hostedProductionPath(address.accountId, address.productionId)}/deliveryLinks/head`;
+export const studioDeliveryLinkRecordPath = (address: StudioAddress, linkId: string): string => `${studioDeliveryLinkHeadPath(address)}/records/${linkId}`;
 const workRecordPath = (address: StudioAddress, workId: string) => `${hostedProductionPath(address.accountId, address.productionId)}/deliveryWork/head/records/${workId}`;
 const LINK_ID = /^link_[0-9a-f]{24}$/;
 
 async function readHead(reader: Reader, address: StudioAddress): Promise<DeliveryLinkHead> {
-  const value = await reader.get<unknown>(headPath(address));
+  const value = await reader.get<unknown>(studioDeliveryLinkHeadPath(address));
   if (value === null) return { format: "studio-delivery-links-head-v1", linkIds: [] };
   const checked = deliveryLinkHeadSchema.safeParse(value);
   if (!checked.success) throw new StateValueIntegrityError("delivery links head is invalid");
@@ -97,7 +98,7 @@ async function readHead(reader: Reader, address: StudioAddress): Promise<Deliver
 }
 async function readRecord(reader: Reader, address: StudioAddress, linkId: string): Promise<DeliveryLink | null> {
   if (!LINK_ID.test(linkId)) return null;
-  const value = await reader.get<unknown>(recordPath(address, linkId));
+  const value = await reader.get<unknown>(studioDeliveryLinkRecordPath(address, linkId));
   if (value === null) return null;
   const checked = validateDeliveryLink(value);
   if (!checked.valid || checked.value.linkId !== linkId || checked.value.productionId !== address.productionId) throw new StateValueIntegrityError("delivery link record is invalid");
@@ -180,8 +181,8 @@ export async function mintStudioDeliveryLink(rt: StudioRuntime, address: StudioA
     if (exportWorkId !== null && (await readFinishedExport(tx, address, exportWorkId))?.file.digest !== file.digest) throw new StudioDeliveryRefused("file_not_released");
     const head = await readHead(tx, address);
     if (head.linkIds.length >= STUDIO_DELIVERY_LINK_LIMIT) throw new StudioDeliveryRefused("link_limit");
-    tx.create(recordPath(address, link.linkId), checked.value);
-    tx.set(headPath(address), { format: head.format, linkIds: [...head.linkIds, link.linkId] });
+    tx.create(studioDeliveryLinkRecordPath(address, link.linkId), checked.value);
+    tx.set(studioDeliveryLinkHeadPath(address), { format: head.format, linkIds: [...head.linkIds, link.linkId] });
   });
   return { link: checked.value, path: studioDeliveryLinkPath(address.productionId, link.linkId) };
 }
@@ -214,9 +215,14 @@ export async function stopStudioDeliveryLink(rt: StudioRuntime, address: StudioA
     if (link.revoked !== null) return link;
     const stopped = validateDeliveryLink({ ...link, revoked: { at, by: { kind: "person", accountId: input.person.accountId } } });
     if (!stopped.valid) throw new StateValueIntegrityError("a stopped delivery link was made that its contract refuses");
-    tx.set(recordPath(address, link.linkId), stopped.value);
+    tx.set(studioDeliveryLinkRecordPath(address, link.linkId), stopped.value);
     return stopped.value;
   });
+}
+
+/** A label opens a sentence in the files list and sits mid-sentence in the links list: "The 16x9 master" reads "the 16x9 master" there. An export keeps its name. */
+function inSentence(label: string): string {
+  return label.startsWith("Audit export") ? label : `${label.charAt(0).toLowerCase()}${label.slice(1)}`;
 }
 
 function formatter(options: Intl.DateTimeFormatOptions, timeZone: string): Intl.DateTimeFormat {
@@ -244,7 +250,7 @@ export async function readStudioDeliveryLinkItems(db: StateDatabase, address: St
       if (input.kind !== undefined && (link.release === null) !== (input.kind === "export")) continue;
       const stopped = link.revoked !== null, expired = !stopped && input.now >= Date.parse(link.expiresAt);
       const state = stopped ? "stopped" : expired ? "expired" : "live";
-      const made = `You made a link to ${link.file.label} on ${day.format(new Date(link.madeAt))} at ${time.format(new Date(link.madeAt))}.`;
+      const made = `You made a link to ${inSentence(link.file.label)} on ${day.format(new Date(link.madeAt))} at ${time.format(new Date(link.madeAt))}.`;
       const end = link.revoked !== null ? `You stopped it at ${time.format(new Date(link.revoked.at))}.`
         : expired ? `It stopped working at ${time.format(new Date(link.expiresAt))}.` : `It works until ${time.format(new Date(link.expiresAt))}.`;
       items.push({ linkId: link.linkId, fileKey: link.file.key, state, line: `${made} ${end}`, path: state === "live" ? studioDeliveryLinkPath(address.productionId, link.linkId) : null });
