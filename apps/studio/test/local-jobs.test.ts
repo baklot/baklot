@@ -79,9 +79,9 @@ describe("the local work dispatcher", () => {
 describe("the local job environment", () => {
   test("is read by the readers each deployed job entry runs, and names the same groups the deployed environment does", () => {
     const mail = { from: "Studio <sign-in@example.com>", apiKey: "captured" };
-    for (const process of ["studio-work", "studio-editorial"] as const) {
+    for (const process of ["studio-work", "studio-editorial", "studio-delivery"] as const) {
       const env = localJobEnv({ deps: testDeps({ mail }) }, process, "runner-1");
-      expect(studioWorkJobPorts(readDeployedJobConfig(env))).toEqual({ work: true, media: true, editorial: true, mail: true });
+      expect(studioWorkJobPorts(readDeployedJobConfig(env))).toEqual({ work: true, media: true, delivery: true, editorial: true, mail: true });
       expect(readStudioMediaJobEnvironment(env).runner).toBe("runner-1");
       expect(readStudioEditorialAssemblyUrl(env)).toBe("https://assembly.local.test");
       expect(readEditorialContinuationSettings(env).editorial).toEqual({ region: "local", job: "studio-editorial" });

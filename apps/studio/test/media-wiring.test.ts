@@ -143,15 +143,15 @@ test("a lost lease never journals and its replacement journals once", async () =
 });
 
 test("media settings are all present or all absent", () => {
-  const settings = { STUDIO_MEDIA_BUCKET: "studio-media-test", STUDIO_INSPECTION_URL: "https://inspection.example.com", STUDIO_MEDIA_JOB: "us-central1/studio-media" };
+  const settings = { STUDIO_MEDIA_BUCKET: "studio-media-test", STUDIO_INSPECTION_URL: "https://inspection.example.com", STUDIO_MEDIA_JOB: "us-central1/studio-media", STUDIO_DELIVERY_JOB: "us-central1/studio-delivery" };
   expect(readDeployedConfig(deployedEnv()).media).toBeUndefined();
   const names = Object.keys(settings) as (keyof typeof settings)[];
-  for (let mask = 1; mask < 7; mask++) {
+  for (let mask = 1; mask < 15; mask++) {
     const partial = Object.fromEntries(names.filter((_, index) => (mask & (1 << index)) !== 0).map((name) => [name, settings[name]]));
     const missing = names.find((_, index) => (mask & (1 << index)) === 0)!;
     expect(() => readDeployedConfig(deployedEnv(partial))).toThrow(missing);
   }
-  expect(readDeployedConfig(deployedEnv(settings)).media).toEqual({ bucket: settings.STUDIO_MEDIA_BUCKET, inspectionUrl: settings.STUDIO_INSPECTION_URL, region: "us-central1", job: "studio-media" });
+  expect(readDeployedConfig(deployedEnv(settings)).media).toEqual({ bucket: settings.STUDIO_MEDIA_BUCKET, inspectionUrl: settings.STUDIO_INSPECTION_URL, region: "us-central1", job: "studio-media", delivery: { region: "us-central1", job: "studio-delivery" } });
 });
 
 test("deployed startup wires listening rough to the isolated inspection client without calling the network", async () => {
@@ -159,7 +159,7 @@ test("deployed startup wires listening rough to the isolated inspection client w
   let tokens = 0, calls = 0;
   const studio = await startDeployedStudio(deployedEnv({
     PORT: String(port), STUDIO_BUNDLE_DIR: await testBundleDirectory(),
-    STUDIO_MEDIA_BUCKET: "studio-media-test", STUDIO_INSPECTION_URL: "https://inspection.example.com", STUDIO_MEDIA_JOB: "us-central1/studio-media"
+    STUDIO_MEDIA_BUCKET: "studio-media-test", STUDIO_INSPECTION_URL: "https://inspection.example.com", STUDIO_MEDIA_JOB: "us-central1/studio-media", STUDIO_DELIVERY_JOB: "us-central1/studio-delivery"
   }), {
     openDatabase: () => new MemoryStateDatabase(), secrets: { async access(name) { if (name !== MASTER) throw new Error("unexpected secret"); return Buffer.alloc(32); } },
     mediaDriver: new MemoryGcsStorageDriver(), mediaToken: async () => { tokens++; return "fake-token"; }, vendorFetch: async () => { calls++; throw new Error("unexpected fetch"); },

@@ -47,6 +47,7 @@ export function localJobEnv(stack: { readonly deps: StudioServerDeps }, process:
     STUDIO_MEDIA_BUCKET: deps.media === undefined ? LOCAL_MEDIA_BUCKET : localStudioMediaStorage(deps.media)?.bucket ?? LOCAL_MEDIA_BUCKET,
     STUDIO_INSPECTION_URL: "https://inspection.local.test",
     STUDIO_MEDIA_JOB: "local/studio-media",
+    STUDIO_DELIVERY_JOB: "local/studio-delivery",
     STUDIO_EDITORIAL_JOB: "local/studio-editorial",
     STUDIO_ASSEMBLY_URL: "https://assembly.local.test",
     CLOUD_RUN_EXECUTION: runner ?? `${process}-local-${randomUUID()}`,
@@ -95,6 +96,7 @@ function localWorkInjection(deps: StudioServerDeps, dispatcher: StudioWorkDispat
     clock: deps.clock,
     vendorFetch: deps.vendorFetch,
     media: (base) => studioMediaWithJobMail(base, media),
+    ...(deps.delivery === undefined ? {} : { delivery: deps.delivery }),
     editorial,
     mail: deps.mail ?? null,
     // The render tool port the environment binds is served in process: no worker connection and no Google credential.

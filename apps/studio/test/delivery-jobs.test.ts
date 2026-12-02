@@ -6,8 +6,8 @@ import type { StudioAct } from "../../../packages/pipeline/src/hosted/studio/act
 import type { StudioRuntime } from "../../../packages/pipeline/src/hosted/studio/contract.ts";
 import { advanceStudioDeliveryWork, readLatestStudioDeliveryWork, runStudioDeliveryWork, StudioDeliveryFailure, StudioDeliverySuperseded } from "../../../packages/pipeline/src/hosted/studio/delivery/work.ts";
 import { STUDIO_ADMISSION, STUDIO_STATE_FORMAT } from "../../../packages/pipeline/src/hosted/studio/kind.ts";
-import { STUDIO_RESUME_HOLD_FORMAT, studioResumeHoldPath, type StudioResumeHold } from "../../../packages/pipeline/src/hosted/studio/resume-hold.ts";
-import { localDeliveryJobs, type LocalDeliveryTestHooks } from "../server/delivery-jobs.ts";
+import { STUDIO_RESUME_HOLD_FORMAT, studioResumeActPath, studioResumeHoldPath, type StudioResumeHold } from "../../../packages/pipeline/src/hosted/studio/resume-hold.ts";
+import { cloudRunDeliveryJobs, type LocalDeliveryTestHooks } from "../server/delivery-jobs.ts";
 import { studioRuntimeOf } from "../server/app.ts";
 import { startStudioLocalStack } from "../server/local-stack.ts";
 import { testBundleDirectory } from "./bundle.ts";
@@ -30,7 +30,13 @@ const starts = { masters: async () => ({ inputDigest: digest }), package: async 
 const success = { masters: async () => ({ kind: "masters" as const, masters: [] }), package: async (): Promise<never> => { throw new Error("unexpected package"); } };
 
 async function setHold(db: MemoryStateDatabase, hold: StudioResumeHold) {
-  await db.transaction(async (tx) => tx.set(studioResumeHoldPath(address), hold));
+  await db.transaction(async (tx) => {
+    tx.set(studioResumeHoldPath(address), hold);
+    if (hold.state === "released") tx.set(studioResumeActPath(address, hold.holdId), {
+      format: "studio-resume-act-v2", act: "resume", holdId: hold.holdId, previewDigest: hold.release.previewDigest,
+      at: hold.release.at, by: hold.release.by, instrumentGates: [], journal: [], afterWork: [], rendererWaits: [], agentWork: [], approvedHeadroomMicros: 0,
+    });
+  });
 }
 
 async function world(hooks: LocalDeliveryTestHooks = {}) {
@@ -45,18 +51,20 @@ async function world(hooks: LocalDeliveryTestHooks = {}) {
   const spies = STUDIO_AFTER_ACT_STEPS.map((step) => spyOn(step, "run").mockImplementation(async (_rt, _address, act, epoch) => {
     acts.push({ name: step.name, act, epoch });
   }));
-  let rt: StudioRuntime;
-  const jobs = localDeliveryJobs(() => rt, {
-    execute: success,
-    ...hooks,
-    onRunError: (_target, error) => { errors.push(error); },
-    onRunEnd: () => done.resolve(),
+  const stack = await startStudioLocalStack({
+    db, bundleDir: await testBundleDirectory(), clock: { now: () => now },
+    testOnlyDelivery: {
+      execute: success,
+      ...hooks,
+      onRunError: (_target, error) => { errors.push(error); },
+      onRunEnd: () => done.resolve(),
+    },
   });
-  rt = { db, clock: () => now, media: { store: {} }, delivery: { jobs, tool: null, signer: null } } as unknown as StudioRuntime;
+  const rt = studioRuntimeOf(stack.deps);
   return {
     db, rt, done: done.promise, errors, acts,
     queue: () => advanceStudioDeliveryWork(rt, address, { kind: "state", cause: "test" }, { starts }),
-    restore: () => spies.forEach((spy) => spy.mockRestore()),
+    restore: async () => { spies.forEach((spy) => spy.mockRestore()); await stack.close(); await stack.deps.media?.store.dispose?.(); },
   };
 }
 
@@ -73,7 +81,7 @@ test("delayed launch after Pause and Resume emits no completion", async () => {
     expect(w.errors).toEqual([]);
     expect(await readLatestStudioDeliveryWork(w.db, address, "masters")).toMatchObject({ workId: id, epoch: null, state: "superseded" });
     expect(w.acts).toEqual([]);
-  } finally { resume.resolve(); w.restore(); }
+  } finally { resume.resolve(); await w.restore(); }
 });
 
 test("the local stack drops a launch delayed across Pause and Resume", async () => {
@@ -132,7 +140,7 @@ test("a launch which did not claim already-running work emits no completion", as
     expect(w.acts).toEqual([]);
     ownerFinish.resolve();
     expect((await first).state).toBe("finished");
-  } finally { resume.resolve(); ownerFinish.resolve(); w.restore(); }
+  } finally { resume.resolve(); ownerFinish.resolve(); await w.restore(); }
 });
 
 test("a claimed run superseded by changed inputs emits no completion", async () => {
@@ -143,7 +151,7 @@ test("a claimed run superseded by changed inputs emits no completion", async () 
     expect(w.errors).toEqual([]);
     expect(await readLatestStudioDeliveryWork(w.db, address, "masters")).toMatchObject({ workId: id, state: "superseded", runner: expect.stringMatching(/^local-/) });
     expect(w.acts).toEqual([]);
-  } finally { w.restore(); }
+  } finally { await w.restore(); }
 });
 
 test.each(["finished", "failed"] as const)("only the claiming launch emits %s completion", async (state) => {
@@ -157,7 +165,7 @@ test.each(["finished", "failed"] as const)("only the claiming launch emits %s co
     expect(await readLatestStudioDeliveryWork(w.db, address, "masters")).toMatchObject({ workId: id, epoch: holdId, state });
     expect(w.acts).toHaveLength(STUDIO_AFTER_ACT_STEPS.length);
     expect(w.acts.every(({ act, epoch }) => act.kind === "work_finished" && act.workId === id && epoch === holdId)).toBe(true);
-  } finally { w.restore(); }
+  } finally { await w.restore(); }
 });
 
 test.each(["finished", "failed"] as const)("an already %s record cannot emit completion twice", async (state) => {
@@ -172,7 +180,7 @@ test.each(["finished", "failed"] as const)("an already %s record cannot emit com
     await w.done;
     expect(w.errors).toEqual([]);
     expect(w.acts).toEqual([]);
-  } finally { resume.resolve(); w.restore(); }
+  } finally { resume.resolve(); await w.restore(); }
 });
 
 test("a Pause and Resume after settlement fences the completion to its original epoch", async () => {
@@ -188,5 +196,24 @@ test("a Pause and Resume after settlement fences the completion to its original 
     expect(w.errors).toEqual([]);
     expect(await readLatestStudioDeliveryWork(w.db, address, "masters")).toMatchObject({ workId: id, epoch: null, state: "finished" });
     expect(w.acts).toEqual([]);
-  } finally { w.restore(); }
+  } finally { await w.restore(); }
+});
+
+test("Cloud Run delivery launches carry the work identity and accept only a confirmed launch", async () => {
+  const calls: { url: string; body: unknown }[] = [];
+  let response = 200;
+  const jobs = cloudRunDeliveryJobs({ project: "studio-test", region: "us-central1", job: "studio-delivery", token: async () => "test-token",
+    fetch: async (url, init) => {
+      calls.push({ url: String(url), body: JSON.parse(String(init?.body)) });
+      if (response === 0) throw new Error("offline");
+      return new Response("{}", { status: response });
+    } });
+  const target = { ...address, workId: `dw_${"a".repeat(64)}` };
+  expect(await jobs.start(target)).toBe(true);
+  expect(calls[0]).toEqual({ url: "https://run.googleapis.com/v2/projects/studio-test/locations/us-central1/jobs/studio-delivery:run",
+    body: { overrides: { containerOverrides: [{ args: ["--account", address.accountId, "--production", address.productionId, "--work", target.workId] }], taskCount: 1, timeout: "3600s" } } });
+  response = 403;
+  expect(await jobs.start(target)).toBe(false);
+  response = 0;
+  expect(await jobs.start(target)).toBe(false);
 });

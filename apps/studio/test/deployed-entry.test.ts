@@ -80,6 +80,7 @@ describe("studio deployed entry", () => {
       STUDIO_MEDIA_BUCKET: "studio-test-media",
       STUDIO_INSPECTION_URL: "https://inspection.example",
       STUDIO_MEDIA_JOB: "us-central1/studio-media",
+      STUDIO_DELIVERY_JOB: "us-central1/studio-delivery",
       STUDIO_MEDIA_FETCH_URL: "https://broker.example",
       STUDIO_SWEEPER_EMAIL: "sweeper@example.com",
       STUDIO_QUOTE_MAX_AGE_MS: "600000",
@@ -133,6 +134,7 @@ describe("studio deployed entry", () => {
       STUDIO_MEDIA_BUCKET: "studio-test-media",
       STUDIO_INSPECTION_URL: "https://inspection.example",
       STUDIO_MEDIA_JOB: "us-central1/studio-media",
+      STUDIO_DELIVERY_JOB: "us-central1/studio-delivery",
       STUDIO_MEDIA_FETCH_URL: "https://broker.example",
     }), {
       openDatabase: fakeFirestore().openDatabase,
@@ -162,6 +164,7 @@ describe("studio deployed entry", () => {
       STUDIO_MEDIA_BUCKET: "studio-test-media",
       STUDIO_INSPECTION_URL: "https://inspection.example",
       STUDIO_MEDIA_JOB: "us-central1/studio-media",
+      STUDIO_DELIVERY_JOB: "us-central1/studio-delivery",
       STUDIO_MEDIA_FETCH_URL: "https://broker.example",
     }), {
       openDatabase: fakeFirestore().openDatabase,
@@ -211,6 +214,7 @@ describe("studio deployed entry", () => {
       STUDIO_MEDIA_BUCKET: "studio-test-media",
       STUDIO_INSPECTION_URL: "https://inspection.example",
       STUDIO_MEDIA_JOB: "us-central1/studio-media",
+      STUDIO_DELIVERY_JOB: "us-central1/studio-delivery",
       STUDIO_MEDIA_FETCH_URL: "https://broker.example",
     }), {
       openDatabase: fakeFirestore().openDatabase,
