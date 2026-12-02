@@ -47,6 +47,7 @@ import { retireObsoleteStudioRevisionReads } from "../../../packages/pipeline/sr
 import { loadStudioAgentTasks } from "../../../packages/pipeline/src/hosted/studio/agent-instructions.ts";
 import { resumeStudioInstrumentGates } from "../../../packages/pipeline/src/hosted/studio/loop.ts";
 import { assertStudioWorkActive } from "../../../packages/pipeline/src/hosted/studio/resume-hold.ts";
+import { relaunchStaleEditorialRenders } from "../../../packages/pipeline/src/hosted/studio/editorial/renders.ts";
 import { reclaimStudioReviewStaging } from "../../../packages/pipeline/src/hosted/studio/review-media.ts";
 import { parseStudioIndex, studioIndexPath } from "../../../packages/pipeline/src/hosted/studio/production-index.ts";
 import { studioActionAdmitted, sweepStudioWork, type StudioOxenReconcileState, type StudioReconcileResult, type StudioRefreshChecksPort, type StudioRefreshFence, type StudioWorkRuntime } from "../../../packages/pipeline/src/hosted/studio/work-index.ts";
@@ -737,6 +738,8 @@ export interface StudioWorkRuntimeOptions {
 }
 
 const STUDIO_STEP_OVERHEAD_BYTES = 2 * 1024 * 1024;
+/** The most renders the sweep starts again for one production in one pass. */
+const EDITORIAL_RELAUNCH_LIMIT = 4;
 
 /** A capped server cannot admit an unbounded transform output. */
 export function acceptStudioRenderer(renderer: StudioStillRenderer | undefined, log: (line: string) => void): StudioStillRenderer | undefined {
@@ -891,6 +894,10 @@ export function studioWorkRuntime(deps: StudioServerDeps, studio: StudioRuntime,
    resumeStudioStudyRequest(studio, address, request, expectedEpoch, untilMs),
   resumeAnimatic: (address: StudioAddress, expectedEpoch: string | null) => resumeStudioAnimatic(studio, address, expectedEpoch),
   resumeTranscriptions: (address, expectedEpoch, untilMs) => resumeStudioTranscriptions(studio, address, expectedEpoch, untilMs),
+  ...(studio.editorial === undefined || studio.media === undefined ? {} : {
+   resumeEditorialRenders: (address: StudioAddress, expectedEpoch: string | null, untilMs: number) =>
+    relaunchStaleEditorialRenders({ db, clock, media: studio.media!, editorial: studio.editorial! }, address, { expectedEpoch, untilMs, limit: EDITORIAL_RELAUNCH_LIMIT }),
+  }),
   async reconcileUnknown(address, operation, guard, saved, save, deadlines) {
    const release = await providerPermitUntil(deadlines.admissionUntilMs, clock);
    if (release === null) return "pending";
