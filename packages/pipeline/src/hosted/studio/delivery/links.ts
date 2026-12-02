@@ -6,6 +6,7 @@ import { validateCurrentDeliveryManifest, type CurrentDeliveryManifest } from ".
 import { validateMasterSpec, type MasterSpec } from "../../../../../core/src/studio/documents/master-spec.ts";
 import { hostedProductionPath, type StateDatabase, type StateTransaction } from "../../production-state.ts";
 import { StateValueIntegrityError } from "../../state-values.ts";
+import { studioAudioDigestConsent } from "../audio/consent.ts";
 import { readStudioArtifact } from "../artifact-store.ts";
 import { nowOf, type StudioAddress } from "../controller-core.ts";
 import { studioArtifactPointerPath, studioDigest, type StudioPerson, type StudioRuntime } from "../contract.ts";
@@ -197,6 +198,10 @@ export async function openStudioDeliveryLink(rt: StudioRuntime, address: StudioA
   const now = nowOf(rt);
   const expiresAt = Date.parse(link.expiresAt);
   if (link.revoked !== null || now >= expiresAt) throw new StudioDeliveryRefused("link_stopped");
+  // The store still serves the file: its grant stands and it is the size the link was made for, and the recording consent the store's own reads ask about still covers it.
+  const stored = await rt.media?.store.stat(address, link.file.digest);
+  if (!stored || stored.bytes !== link.file.bytes) throw new StudioDeliveryRefused("file_unverified");
+  if (!(await studioAudioDigestConsent(rt.db, address, link.file.digest, () => nowOf(rt))).covered) throw new StudioDeliveryRefused("file_unverified");
   const signer = rt.delivery?.signer;
   if (!signer) throw new StudioDeliveryRefused("signer_unavailable");
   const seen = await viaSigner(() => signer.stat(link.file.digest));
