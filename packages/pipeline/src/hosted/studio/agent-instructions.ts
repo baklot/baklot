@@ -1,6 +1,5 @@
 import { readFileSync, readdirSync } from "node:fs";
 import { join } from "node:path";
-import { fileURLToPath } from "node:url";
 import { studioAgentRoleIdSchema, validateStudioAgentCharter, type StudioAgentCharter } from "../../../../core/src/studio/agent-charter.ts";
 import { validateStudioAgentRules, type StudioAgentRules } from "../../../../core/src/studio/agent-rules.ts";
 import { studioAgentTaskForMedium, validateStudioAgentTask, validateStudioAgentTaskForStage, type StudioAgentTask } from "../../../../core/src/studio/agent-task.ts";
@@ -8,6 +7,7 @@ import { creativeStationSchema, type CreativeStation, type StudioMedium } from "
 import type { StudioAgentWorkRecord } from "../../../../core/src/studio/agent-work.ts";
 import { studioDigest } from "./contract.ts";
 import { AGENT_ANSWER_SCHEMAS, type AgentAnswerSchemaName } from "./agent-answers.ts";
+import { packRoot } from "./pack-link.ts";
 import { effectiveStageDefinition, loadStudioStageRegistry, type StudioStageRegistry } from "./stage-registry.ts";
 
 type Role = StudioAgentCharter["role"];
@@ -40,8 +40,6 @@ export class StudioAgentInstructionsRefused extends Error {
   }
 }
 
-const CONTRACTS = fileURLToPath(new URL("../../../../../contracts/studio/", import.meta.url));
-
 function readJson(file: string): unknown {
   try {
     return JSON.parse(readFileSync(file, "utf8")) as unknown;
@@ -61,7 +59,7 @@ function requireValid<T>(file: string, result: { valid: true; value: T } | { val
   return result.value;
 }
 
-/** Load every role's charter and the shared rules from the given contracts directory. */
+/** Load every role's charter and the shared rules from the given content directory. */
 export function readStudioAgentInstructions(directory: string): StudioAgentInstructionRegistry {
   const rulesFile = join(directory, "agent-rules.json");
   const rules = requireValid(rulesFile, validateStudioAgentRules(readJson(rulesFile)));
@@ -150,10 +148,10 @@ export function readStudioAgentTasks(
 let cachedInstructions: StudioAgentInstructionRegistry | undefined;
 let cachedTasks: StudioAgentTasks | undefined;
 export function loadStudioAgentInstructions(): StudioAgentInstructionRegistry {
-  return (cachedInstructions ??= readStudioAgentInstructions(CONTRACTS));
+  return (cachedInstructions ??= readStudioAgentInstructions(join(packRoot(), "content")));
 }
 export function loadStudioAgentTasks(): StudioAgentTasks {
-  return (cachedTasks ??= readStudioAgentTasks(CONTRACTS, loadStudioStageRegistry(), loadStudioAgentInstructions()));
+  return (cachedTasks ??= readStudioAgentTasks(join(packRoot(), "content"), loadStudioStageRegistry(), loadStudioAgentInstructions()));
 }
 
 /** Instructions use only shipped files. The separately assembled production material is never an input here. */

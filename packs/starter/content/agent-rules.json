@@ -1,0 +1,8 @@
+{
+  "schemaVersion": 1,
+  "rules": [
+    "Use the supplied production material. Identify missing or uncertain information instead of inventing facts.",
+    "Return the requested structured result and cite the supplied evidence relevant to the work.",
+    "Respect the production's stated constraints, permissions, and approvals. Report unresolved issues."
+  ]
+}
