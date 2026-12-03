@@ -1,8 +1,0 @@
-{
-  "schemaVersion": 1,
-  "projects": [],
-  "placements": [
-    { "productionId": "studio-z", "projectId": "own", "placedAt": "2026-11-16T12:00:00Z", "placedBy": { "kind": "person", "accountId": "owner" } },
-    { "productionId": "studio-a", "projectId": "own", "placedAt": "2026-11-16T12:00:00Z", "placedBy": { "kind": "person", "accountId": "owner" } }
-  ]
-}

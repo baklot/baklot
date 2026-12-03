@@ -1,5 +1,0 @@
-{
-  "kind": "execute_substitution",
-  "substitution": "stock",
-  "model": { "provider": "kie", "model": "example-video-model" }
-}

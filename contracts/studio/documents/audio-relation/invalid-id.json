@@ -1,1 +1,0 @@
-{"schemaVersion":1,"id":"intro~other","from":"intro","to":"interview","intent":"Carry the next voice across the cut.","relation":"j_cut","overlapSamples":2400}

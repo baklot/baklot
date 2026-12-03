@@ -1,8 +1,0 @@
-{
-  "schemaVersion": 1,
-  "fixtures": {
-    "valid-repository-report.json": { "class": "synthetic", "sources": ["contracts/studio/import-report.schema.json"], "assumptions": ["The revision, counts and import identifier are synthetic."], "dropped": [] },
-    "valid-earlier-engine-dry-run.json": { "class": "synthetic", "sources": ["contracts/studio/import-report.schema.json"], "assumptions": ["The export identifier, accounts, counts and the refusal are synthetic."], "dropped": [] },
-    "invalid-outcome.json": { "class": "synthetic", "sources": ["contracts/studio/import-report.schema.json"], "assumptions": ["A production outcome other than created, unchanged, updated or planned."], "dropped": [], "rejects": { "layer": "schema", "instancePath": "/productions/0/outcome", "keyword": "enum" } }
-  }
-}

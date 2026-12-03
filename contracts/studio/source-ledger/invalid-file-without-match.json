@@ -1,9 +1,0 @@
-{
-  "schemaVersion": 1,
-  "format": "studio-source-ledger-v1",
-  "productionId": "ledger-example",
-  "rows": [{ "what": "Stills", "count": 1, "madeWith": ["Example model, Example provider"] }],
-  "files": [{ "artifactId": "shot-still/SH01/1", "revision": 1, "digest": "sha256:ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad", "bytes": 3, "mediaType": "image/png", "checkedAt": "2026-11-19T00:00:00.000Z" }],
-  "sources": [],
-  "ranAt": "2026-11-19T00:00:00.000Z"
-}

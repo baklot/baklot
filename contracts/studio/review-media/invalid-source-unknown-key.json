@@ -1,6 +1,0 @@
-{
-  "schemaVersion": 1, "productionId": "studio-example", "stageId": "animatic", "version": 2,
-  "label": "Version 2", "title": "The cut", "rate": 30, "frames": 180,
-  "programs": [{ "key": "UNKNOWN", "digest": "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", "mediaType": "video/mp4" }],
-  "tracks": [], "markers": [], "joins": null
-}

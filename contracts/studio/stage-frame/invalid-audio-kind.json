@@ -1,9 +1,0 @@
-{
-  "schemaVersion": 1,
-  "phases": [],
-  "forms": { "audio": {}, "commercial": {} },
-  "media": { "audio": { "shot-plan": { "kind": "unknown" } } },
-  "notApplicable": [],
-  "formWords": { "film": "Film", "commercial": "Commercial", "episodic": "Episode", "podcast": "Podcast" },
-  "storyWords": { "scripted fiction": "fiction", "factual essay": "factual essay", "documentary/interview": "documentary interview" }
-}

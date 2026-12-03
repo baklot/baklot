@@ -1,6 +1,0 @@
-{
-  "author": { "kind": "agent", "clientId": "story-editor", "onBehalfOf": "account_example" },
-  "body": "The new version states the audience's takeaway.",
-  "createdAt": "2026-11-15T12:03:00Z",
-  "version": 2
-}

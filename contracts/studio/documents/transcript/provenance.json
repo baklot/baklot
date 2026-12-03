@@ -1,1 +1,0 @@
-{"schemaVersion":1,"fixtures":{"valid-synthetic.json":{"class":"synthetic","sources":[],"assumptions":["Synthetic recording transcript."],"dropped":[]},"invalid-word-order.json":{"class":"synthetic","sources":[],"assumptions":["Synthetic word ending before it starts."],"dropped":[],"rejects":{"layer":"mirror","field":"words[0].endMs"}}}}

@@ -1,8 +1,0 @@
-{
-  "schemaVersion": 1,
-  "fixtures": {
-    "valid-minimal.json": { "class": "synthetic", "sources": ["contracts/studio/revision/valid-human-edit-first.json"], "assumptions": ["One production and one artifact with no reviews."], "dropped": [] },
-    "invalid-extra.json": { "class": "upgraded", "sources": ["contracts/studio/audit-export/valid-minimal.json"], "assumptions": ["Added an unknown root field."], "dropped": [], "rejects": { "layer": "schema", "instancePath": "", "keyword": "additionalProperties" } },
-    "invalid-unsorted-media.json": { "class": "upgraded", "sources": ["contracts/studio/audit-export/valid-minimal.json"], "assumptions": ["Added two media entries in descending digest order."], "dropped": [], "rejects": { "layer": "mirror", "field": "media" } }
-  }
-}

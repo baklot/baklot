@@ -1,9 +1,0 @@
-{
-  "schemaVersion": 1,
-  "fixtures": {
-    "valid-manifest.json": { "class": "synthetic", "sources": ["contracts/studio/earlier-engine-export.schema.json"], "assumptions": ["The export id, counts, revision and timestamps are synthetic."], "dropped": [] },
-    "valid-records-manifest.json": { "class": "synthetic", "sources": ["contracts/studio/earlier-engine-export.schema.json"], "assumptions": ["The records file is empty."], "dropped": [], "target": "#/$defs/recordsManifest" },
-    "invalid-project.json": { "class": "synthetic", "sources": ["contracts/studio/earlier-engine-export.schema.json"], "assumptions": ["The project does not match the exporter."], "dropped": [], "rejects": { "layer": "schema", "instancePath": "/project", "keyword": "const" } },
-    "invalid-export-id.json": { "class": "synthetic", "sources": ["contracts/studio/earlier-engine-export.schema.json"], "assumptions": ["The id contains a traversal prefix."], "dropped": [], "rejects": { "layer": "schema", "instancePath": "/exportId", "keyword": "pattern" } }
-  }
-}

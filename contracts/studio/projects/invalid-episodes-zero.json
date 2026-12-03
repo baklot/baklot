@@ -1,5 +1,0 @@
-{
-  "schemaVersion": 1,
-  "projects": [{ "projectId": "p_aaaaaaaaaaaaaaaaaaaaaaaaaa", "kind": "series", "title": "Series", "label": null, "parentId": "own", "plannedEpisodes": 0, "createdAt": "2026-11-16T12:00:00Z", "createdBy": { "kind": "person", "accountId": "owner" } }],
-  "placements": []
-}

@@ -1,4 +1,0 @@
-[
-  { "track": "A1", "id": "line-1", "source": { "artifactId": "voice-take/line-1/1", "revision": 1, "digest": "sha256:7777777777777777777777777777777777777777777777777777777777777777" }, "digest": "sha256:8888888888888888888888888888888888888888888888888888888888888888", "bytes": 3200000, "mediaType": "audio/mp4", "frames": 50, "rate": 25, "preview": null, "strip": null },
-  { "track": "A1", "id": "line-1", "source": { "artifactId": "voice-take/line-1/1", "revision": 1, "digest": "sha256:7777777777777777777777777777777777777777777777777777777777777777" }, "digest": "sha256:8888888888888888888888888888888888888888888888888888888888888888", "bytes": 3200000, "mediaType": "audio/mp4", "frames": 50, "rate": 25, "preview": null, "strip": null }
-]

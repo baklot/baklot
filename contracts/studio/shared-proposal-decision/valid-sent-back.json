@@ -1,5 +1,0 @@
-{
-  "schemaVersion": 1, "proposalId": "prop_0123456789abcdef0123456789abcdef", "outcome": "sent_back",
-  "actor": { "kind": "person", "accountId": "owner" }, "at": "2026-11-16T12:00:00Z",
-  "revisions": [], "noteIds": ["note_123"]
-}

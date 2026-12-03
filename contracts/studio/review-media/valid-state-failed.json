@@ -1,5 +1,0 @@
-{
-  "schemaVersion": 1, "state": "failed", "attempt": 1, "runner": "studio-media-x7k2p", "leaseUntil": null,
-  "updatedAt": "2026-11-15T12:00:00Z", "outputs": null,
-  "failure": { "code": "source_unreadable", "detail": "The source could not be decoded." }
-}

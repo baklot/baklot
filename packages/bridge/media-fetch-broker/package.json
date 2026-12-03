@@ -1,7 +1,0 @@
-{
-  "name": "backlot-media-fetch-broker",
-  "private": true,
-  "type": "module",
-  "scripts": { "start": "node server.mjs", "test": "node --test *.test.mjs" },
-  "dependencies": { "parse5": "7.3.0", "parse5-sax-parser": "7.0.0" }
-}

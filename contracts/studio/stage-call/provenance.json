@@ -1,9 +1,0 @@
-{
-  "schemaVersion": 1,
-  "fixtures": {
-    "valid-accept.json": { "class": "synthetic", "sources": ["contracts/studio/stage-call.schema.json"], "assumptions": ["The production, actor and artifact digests are synthetic."], "dropped": [] },
-    "valid-send-back.json": { "class": "synthetic", "sources": ["contracts/studio/stage-call.schema.json"], "assumptions": ["The production, note, evidence and digests are synthetic."], "dropped": [] },
-    "invalid-empty-send-back.json": { "class": "synthetic", "sources": ["contracts/studio/stage-call.schema.json"], "assumptions": ["A send back has no note."], "dropped": [], "rejects": { "layer": "schema", "instancePath": "/noteIds", "keyword": "minItems" } },
-    "invalid-accept-with-notes.json": { "class": "synthetic", "sources": ["contracts/studio/stage-call.schema.json"], "assumptions": ["An acceptance names a sent note."], "dropped": [], "rejects": { "layer": "schema", "instancePath": "/noteIds", "keyword": "maxItems" } }
-  }
-}

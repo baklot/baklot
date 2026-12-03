@@ -1,4 +1,0 @@
-# Test files that are not on scripts/ci/mac-tests.txt (so they run on ubuntu) but that ci/mac-split.test.ts's scan finds a macOS sign in. One path per line, one reason each.
-# A file that really depends on macOS goes on the list in mac-tests.txt instead. ci/README.md explains the scan.
-apps/studio/test/web-source.test.ts  # `say` here is a function name in the source it analyses, not the macOS command
-ci/mac-split.test.ts  # it defines the scan's own patterns and examples

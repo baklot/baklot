@@ -1,9 +1,0 @@
-{
- "schemaVersion": 1,
- "fixtures": {
-  "valid-master.json": {"class":"synthetic","sources":[],"assumptions":["A released master."],"dropped":[]},
-  "valid-export.json": {"class":"synthetic","sources":[],"assumptions":["An audit export."],"dropped":[]},
-  "invalid-url.json": {"class":"synthetic","sources":[],"assumptions":["A URL cannot be stored."],"dropped":[],"rejects":{"layer":"schema","instancePath":"/file","keyword":"additionalProperties"}},
-  "invalid-http-value.json": {"class":"synthetic","sources":[],"assumptions":["A URL cannot be stored in a string field."],"dropped":[],"rejects":{"layer":"mirror","field":"file.label"}}
- }
-}
