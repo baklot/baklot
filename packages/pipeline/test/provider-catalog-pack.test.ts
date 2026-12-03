@@ -1,7 +1,8 @@
 import { describe, expect, test } from "bun:test";
 import { createHash } from "node:crypto";
-import { copyFileSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, unlinkSync, writeFileSync } from "node:fs";
+import { copyFileSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, renameSync, rmSync, unlinkSync, writeFileSync } from "node:fs";
 import { join, resolve } from "node:path";
+import { writePackLink } from "../../../scripts/pack/link.ts";
 import { hostedContentDigest } from "../src/hosted/intent.ts";
 
 const repoRoot = resolve(import.meta.dir, "../../..");
@@ -47,14 +48,17 @@ function pin(root: string, name: string, lock: Lock): void {
 }
 
 // The child installs a pack-link mock before importing the loader, so each test gets a fresh module cache.
-function runLoader(root: string, body: string, unlinked = false): { status: number; stdout: string; stderr: string } {
+function runLoader(root: string, body: string, unlinked = false, generatedLink?: string): { status: number; stdout: string; stderr: string } {
   const script = `
     import { mock } from "bun:test";
     import { copyFileSync } from "node:fs";
     import { StudioPackNotLinkedError } from ${JSON.stringify(resolve(import.meta.dir, "../src/hosted/studio/pack/api.ts"))};
-    ${unlinked
-      ? `mock.module(${JSON.stringify(linkPath)}, () => ({ packRoot: () => { throw new StudioPackNotLinkedError(); } }));`
-      : `mock.module(${JSON.stringify(linkPath)}, () => ({ packRoot: () => ${JSON.stringify(root)} }));`}
+    ${generatedLink !== undefined
+      ? `const generated = await import(${JSON.stringify(generatedLink)});
+         mock.module(${JSON.stringify(linkPath)}, () => generated);`
+      : unlinked
+        ? `mock.module(${JSON.stringify(linkPath)}, () => ({ packRoot: () => { throw new StudioPackNotLinkedError(); } }));`
+        : `mock.module(${JSON.stringify(linkPath)}, () => ({ packRoot: () => ${JSON.stringify(root)} }));`}
     const catalog = await import(${JSON.stringify(modulePath)});
     ${body}
   `;
@@ -97,6 +101,27 @@ describe("pack catalog loader", () => {
       unit: { amountMicroUsd: kie.units.credit.value.amountMicroUsd, unit: kie.units.credit.value.unit, source: kie.units.credit.source },
       noUnit: null,
     });
+  }));
+
+  test("loads catalog files through a generated pack root with URL-escaped characters", () => usingFixture((root) => {
+    const selected = join(root, "selected pack #1");
+    mkdirSync(selected);
+    renameSync(join(root, "catalog"), join(selected, "catalog"));
+    const manifest = JSON.parse(readFileSync(join(repoRoot, "packs/starter/pack.json"), "utf8"));
+    manifest.runtime.push("catalog/**");
+    writeFileSync(join(selected, "pack.json"), JSON.stringify(manifest));
+    copyFileSync(join(repoRoot, "packs/starter/release.json"), join(selected, "release.json"));
+    writeFileSync(join(selected, "index.ts"), `export { pack } from ${JSON.stringify(join(repoRoot, "packs/starter/index.ts"))};\n`);
+    const generatedDir = join(root, "generated");
+    mkdirSync(generatedDir);
+    const generatedLink = join(generatedDir, "pack-link.ts");
+    writePackLink(selected, generatedLink);
+    const result = runLoader(root, `
+      console.log(JSON.stringify({ root: generated.packRoot(), revision: catalog.loadProviderCatalog().revision }));
+    `, false, generatedLink);
+    expect(result.stderr).toBe("");
+    expect(result.status).toBe(0);
+    expect(JSON.parse(result.stdout)).toEqual({ root: `${selected}/`, revision: readLock(selected).catalogRevision });
   }));
 
   test("uses the selected pack instead of the old generated catalog", () => usingFixture((root) => {
