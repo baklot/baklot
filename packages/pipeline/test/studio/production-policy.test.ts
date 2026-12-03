@@ -98,6 +98,24 @@ describe("production policy", () => {
   expect(upgraded.gates.slice(old.gates.length)).toEqual(studioProducePolicyGates({ medium: "audio", confirmed: {} }).filter((gate) => gate.unitKind === "cut"));
   expect(upgraded.gates.some((gate) => gate.unitKind === "shot")).toBe(false);
  });
+ test("a production created before the package gate existed gets it once, in either medium, through the upgrade step", async () => {
+  for (const medium of ["picture", "audio"] as const) {
+   const db = await startedProduction();
+   const before = await readStudioPolicy(db, ADDRESS);
+   const old = { ...before, gates: before.gates.filter((gate) => gate.unitKind !== "deliver") };
+   await db.transaction(async (tx) => {
+    tx.set(studioPolicyPath(ADDRESS.accountId, ADDRESS.productionId, old.version), old);
+    tx.set(studioCommissionPath(ADDRESS), { format: "studio-commission-v1", commission: { ...commissionFixture, productionId: ADDRESS.productionId, medium, createdBy: OWNER, createdAt: new Date(clock()).toISOString() } });
+   });
+   await advanceCutGates(runtimeOver(db, null), ADDRESS);
+   const upgraded = await readStudioPolicy(db, ADDRESS);
+   expect(upgraded.version).toBe(old.version + 1);
+   expect(upgraded.gates.slice(0, old.gates.length)).toEqual(old.gates);
+   expect(upgraded.gates.slice(old.gates.length)).toEqual(studioProducePolicyGates({ medium, confirmed: {} }).filter((gate) => gate.unitKind === "deliver"));
+   await advanceCutGates(runtimeOver(db, null), ADDRESS);
+   expect(await readStudioPolicy(db, ADDRESS)).toEqual(upgraded);
+  }
+ });
  test("the policy amendment is fenced inside the write transaction", async () => {
   const db = await startedProduction();
   const before = await readStudioPolicy(db, ADDRESS);
@@ -152,9 +170,10 @@ describe("production policy", () => {
    { unitKind: "bridge", gate: "review", authorities: ["agent", "human"], humanStage: "take", minimumHumanApprovals: 1 },
    { unitKind: "cut", gate: "cut_lock", authorities: ["instrument", "agent", "human"], humanStage: "cut", minimumHumanApprovals: 1 },
    { unitKind: "cut", gate: "assembly", authorities: ["instrument"], humanStage: undefined, minimumHumanApprovals: undefined },
+   { unitKind: "deliver", gate: "package", authorities: ["instrument", "human"], humanStage: "package", minimumHumanApprovals: 1 },
   ]);
   for (const gate of gates) {
-   expect(gate.station).toBe("produce");
+   expect(gate.station).toBe(gate.unitKind === "deliver" ? "deliver" : "produce");
    expect(gate.instruments).toEqual([]);
    expect(gate.rubricDigest).toBe(studioDigest({ template: "studio-produce-v1", unitKind: gate.unitKind, gate: gate.gate, part: "rubric" }));
    expect(gate.configDigest).toBe(studioDigest({ template: "studio-produce-v1", unitKind: gate.unitKind, gate: gate.gate, part: "config" }));
@@ -171,6 +190,7 @@ describe("production policy", () => {
    { unitKind: "audio", gate: "review", authorities: ["agent"] },
    { unitKind: "cut", gate: "cut_lock", authorities: ["instrument", "human"] },
    { unitKind: "cut", gate: "assembly", authorities: ["instrument"] },
+   { unitKind: "deliver", gate: "package", authorities: ["instrument", "human"] },
   ]);
   expect(gates.some((gate) => gate.unitKind === "shot")).toBe(false);
   expect(validateStudioPolicySnapshot({ ...f3Policy(), gates }).valid).toBe(true);

@@ -46,6 +46,7 @@ describe("sound intent policy", () => {
    ["produce", "audio", "review"],
    ["produce", "cut", "cut_lock"],
    ["produce", "cut", "assembly"],
+   ["deliver", "deliver", "package"],
   ]);
  });
 });
