@@ -1,15 +1,16 @@
+import { createHash } from "node:crypto";
+import { readFileSync, readdirSync } from "node:fs";
+import { resolve } from "node:path";
 import { z } from "zod";
 import { MODEL_CAPABILITIES, validateCatalogEntry, type CatalogEntry } from "../../../core/src/provider-catalog-entry.ts";
 import type { OperationClass } from "../../../core/src/operation-classes.ts";
 import { categoryOfClass } from "../../../core/src/provider-records.ts";
 import { hostedContentDigest } from "./intent.ts";
-import { PROVIDER_CATALOG_FILES, PROVIDER_CATALOG_REVISION } from "./provider-catalog-data.ts";
+import { packRoot } from "./studio/pack-link.ts";
 
 /**
- * The provider catalog at runtime (studio-application phase E, step 1; DISPATCH.md section 4.3, contract B).
- * The worker image copies packages/ but not contracts/, so this reads the generated module, never the JSON. Every
- * entry is checked against the E0 mirror, every revision is recomputed, and every fact with a value has exactly one
- * derivation. Nothing here defaults a fact: a fact that is not sourced is unknown.
+ * Every entry is checked against the E0 mirror, every revision is recomputed, and every fact with a value has
+ * exactly one derivation. Nothing here defaults a fact: a fact that is not sourced is unknown.
  */
 
 /** Every fact a catalog entry carries, as a JSON pointer inside the entry. Equal to FACT_POINTERS in scripts/provider-catalog/generate.ts. */
@@ -52,6 +53,7 @@ export const KNOWN_FACT_POINTERS: readonly string[] = [
 ];
 
 const CATALOG_FILE_PATTERN = /^contracts\/provider-catalog\/catalog\/([a-z][A-Za-z0-9]*)\.json$/;
+const SHA256 = /^sha256:[a-f0-9]{64}$/;
 const POINTER = /^(\/[A-Za-z][A-Za-z0-9]*)+$/;
 const FROM = /^[A-Za-z0-9_./@-]+(#(\/[A-Za-z0-9_.-]+)+)?$/;
 const PROVIDER = /^[a-z][A-Za-z0-9]*$/;
@@ -109,6 +111,18 @@ const catalogFileMirror = z
   })
   .strict();
 
+const lockPins = z.record(z.string().regex(/^[A-Za-z0-9_./-]+$/), z.string().regex(SHA256))
+  .refine((pins) => Object.keys(pins).length > 0, "must contain at least one pin");
+const catalogLockMirror = z.object({
+  schemaVersion: z.literal(1),
+  catalogRevision: z.string().regex(SHA256),
+  generator: z.literal("scripts/provider-catalog/generate.ts"),
+  schemas: lockPins,
+  inputs: lockPins,
+  files: lockPins,
+}).strict();
+type CatalogLock = z.infer<typeof catalogLockMirror>;
+
 export interface ProviderCatalog {
   readonly revision: string;
   readonly entries: readonly CatalogEntry[];
@@ -122,6 +136,65 @@ function byteOrder(a: string, b: string): number {
 
 function fail(message: string): never {
   throw new Error(`provider catalog: ${message}`);
+}
+
+function readBytes(path: string): Buffer {
+  try {
+    return readFileSync(path);
+  } catch (error) {
+    return fail(`cannot read ${path}: ${error instanceof Error ? error.message : String(error)}`);
+  }
+}
+
+function parseJson(path: string, bytes: Buffer): unknown {
+  try {
+    return JSON.parse(bytes.toString("utf8"));
+  } catch (error) {
+    return fail(`invalid JSON in ${path}: ${error instanceof Error ? error.message : String(error)}`);
+  }
+}
+
+function readCatalogLock(root: string): CatalogLock {
+  const path = resolve(root, "catalog", "catalog-lock.json");
+  const parsed = catalogLockMirror.safeParse(parseJson(path, readBytes(path)));
+  if (!parsed.success) fail(`${path} fails the catalog lock mirror: ${parsed.error.message}`);
+  return parsed.data;
+}
+
+function readCatalogFiles(root: string, lock: CatalogLock): Readonly<Record<string, unknown>> {
+  const directory = resolve(root, "catalog", "catalog");
+  const pins = new Map<string, string>();
+  for (const [path, digest] of Object.entries(lock.files)) {
+    const match = CATALOG_FILE_PATTERN.exec(path);
+    if (match === null) fail(`${path} is not a catalog file path in the lock`);
+    const provider = match[1]!;
+    if (pins.has(provider)) fail(`${path} duplicates a provider file in the lock`);
+    pins.set(provider, digest);
+  }
+  let names: string[];
+  try {
+    names = readdirSync(directory);
+  } catch (error) {
+    return fail(`cannot read ${directory}: ${error instanceof Error ? error.message : String(error)}`);
+  }
+  const files: Record<string, unknown> = Object.create(null) as Record<string, unknown>;
+  for (const name of names.sort(byteOrder)) {
+    if (!name.endsWith(".json")) continue;
+    const key = `contracts/provider-catalog/catalog/${name}`;
+    const match = CATALOG_FILE_PATTERN.exec(key);
+    if (match === null) fail(`${resolve(directory, name)} is not a catalog file path`);
+    const provider = match[1]!;
+    const expected = pins.get(provider);
+    if (expected === undefined) fail(`${resolve(directory, name)} is not pinned in the catalog lock`);
+    const path = resolve(directory, name);
+    const bytes = readBytes(path);
+    const digest = `sha256:${createHash("sha256").update(bytes).digest("hex")}`;
+    if (digest !== expected) fail(`${path} digest ${digest} does not equal the declared ${expected}`);
+    files[key] = parseJson(path, bytes);
+    pins.delete(provider);
+  }
+  if (pins.size > 0) fail(`${resolve(directory, `${pins.keys().next().value}.json`)} is missing from the catalog`);
+  return files;
 }
 
 /** Each fact of an entry, keyed by its pointer. */
@@ -183,8 +256,9 @@ function verifyDerivations(entry: CatalogEntry, rows: readonly { readonly fact: 
  * Verifies a set of generated catalog files and returns the catalog. Throws on any mismatch: a file that fails the mirror,
  * an entry that fails the E0 mirror, an entry revision or the catalog revision that does not recompute, a fact with a value
  * and no single derivation, or a derivation or finding that names a fact with no value.
+ * Without an explicit revision, verification uses the linked pack's declared catalog revision.
  */
-export function verifyProviderCatalog(files: Readonly<Record<string, unknown>>): ProviderCatalog {
+export function verifyProviderCatalog(files: Readonly<Record<string, unknown>>, declaredRevision?: string): ProviderCatalog {
   const paths = Object.keys(files).sort(byteOrder);
   if (paths.length === 0) fail("no catalog files");
   const entries: CatalogEntry[] = [];
@@ -236,7 +310,8 @@ export function verifyProviderCatalog(files: Readonly<Record<string, unknown>>):
     schemaVersion: 1,
     entries: sorted.map((entry) => ({ provider: entry.provider, model: entry.model, revision: entry.revision })),
   });
-  if (revision !== PROVIDER_CATALOG_REVISION) fail(`catalog revision ${revision} does not equal the declared ${PROVIDER_CATALOG_REVISION}`);
+  const expectedRevision = declaredRevision ?? readCatalogLock(packRoot()).catalogRevision;
+  if (revision !== expectedRevision) fail(`catalog revision ${revision} does not equal the declared ${expectedRevision}`);
   const byKey = new Map(sorted.map((entry) => [`${entry.provider}\u0000${entry.model}`, entry] as const));
   return {
     revision,
@@ -246,12 +321,21 @@ export function verifyProviderCatalog(files: Readonly<Record<string, unknown>>):
   };
 }
 
-let loaded: ProviderCatalog | undefined;
+let loaded: { readonly catalog: ProviderCatalog; readonly files: Readonly<Record<string, unknown>> } | undefined;
+
+function loadCatalogData(): NonNullable<typeof loaded> {
+  if (loaded === undefined) {
+    const root = packRoot();
+    const lock = readCatalogLock(root);
+    const files = readCatalogFiles(root, lock);
+    loaded = { catalog: verifyProviderCatalog(files, lock.catalogRevision), files };
+  }
+  return loaded;
+}
 
 /** The catalog the engine reads. Verified on first call, then served from memory. */
 export function loadProviderCatalog(): ProviderCatalog {
-  if (loaded === undefined) loaded = verifyProviderCatalog(PROVIDER_CATALOG_FILES);
-  return loaded;
+  return loadCatalogData().catalog;
 }
 
 /** A sourced unit price of one provider (L52). Settlement reads it; admission never does (09 section 2.1). */
@@ -263,8 +347,7 @@ export interface UnitPrice {
 
 /** The sourced price of one unit of a provider, or undefined when the catalog states none. Verifies the catalog first. */
 export function unitPrice(provider: string, unit: "credit"): UnitPrice | undefined {
-  loadProviderCatalog();
-  const file = PROVIDER_CATALOG_FILES[`contracts/provider-catalog/catalog/${provider}.json`];
+  const file = loadCatalogData().files[`contracts/provider-catalog/catalog/${provider}.json`];
   if (file === undefined) return undefined;
   const fact = catalogFileMirror.parse(file).units?.[unit];
   if (fact === undefined) return undefined;
