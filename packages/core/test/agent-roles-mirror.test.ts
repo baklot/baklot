@@ -12,7 +12,7 @@ import {
 import { readJson, repoPath } from "./contracts/harness.ts";
 import { runMirrorAgreement, zodMirror } from "./contracts/mirror-agreement.ts";
 
-const DATA = "contracts/studio/agent-roles.json";
+const DATA = "contracts/studio/agent-roles/valid-roles.json";
 const SCHEMA = "contracts/studio/agent-roles.schema.json";
 
 runMirrorAgreement(SCHEMA, zodMirror(validateStudioAgentRoles, studioAgentRolesDefValidators), STUDIO_AGENT_ROLES_SCHEMA_SHA256);
