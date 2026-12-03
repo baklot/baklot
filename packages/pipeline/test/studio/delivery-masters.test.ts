@@ -125,15 +125,15 @@ describe("an audio-medium production", () => {
     }
     await rederiveStudioEditDecision(w.db, w.address, { clock: AUDIO_CLOCK });
     // The recording fixture's short run is enough for intake, not the evaluator: give it the audio pipeline's stations.
-    const head = await readStudioHead(w.db, w.address);
-    if (!head) throw new Error("studio head missing");
-    const run = await loadStudioRun(w.db, w.address, head);
+    const studioHead = await readStudioHead(w.db, w.address);
+    if (!studioHead) throw new Error("studio head missing");
+    const run = await loadStudioRun(w.db, w.address, studioHead);
     const pipeline = studioPipelineFor("audio");
     const at = new Date(AUDIO_CLOCK()).toISOString();
     const stations = pipeline.stations.map((station, index) => ({ slug: station.slug, status: index === 0 ? "locked" : "pending", lockedAt: index === 0 ? at : null, units: [] }));
     const runRef = await publishJsonValue(w.db, studioProductionScope(w.address.accountId, w.address.productionId), "studio-run",
       { ...run, run: { schemaVersion: 1, id: `run-${w.address.productionId}`, pipelineId: pipeline.id, status: "active", activeStationIndex: 1, stations, createdAt: at, updatedAt: at } } as unknown as Json);
-    await w.db.transaction(async (tx) => tx.set(studioHeadPath(w.address.accountId, w.address.productionId), { ...head, runRef }));
+    await w.db.transaction(async (tx) => tx.set(studioHeadPath(w.address.accountId, w.address.productionId), { ...studioHead, runRef }));
     const stateOf = async () => (await readStudioProductionView(w.db, w.address, STUDIO_GATE_RELEASE)).state;
     const edit = (await stateOf()).artifacts.get("edit-decision");
     if (!edit) throw new Error("edit decision missing");
