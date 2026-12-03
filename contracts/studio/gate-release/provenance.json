@@ -121,7 +121,7 @@
       "sources": [],
       "assumptions": [
         "No engine release has been built in this repository, so every digest is a placeholder: gateReleaseFor(\"valid-synthetic-release\") in packages/pipeline/test/studio/fixtures/synthetic-production.ts, which is studioDigest of the label, the instrument and, for a control, the medium.",
-        "graphSha256 is the bare hex of STUDIO_DEPENDENCY_GRAPH_SHA256 at this revision, which is the sha256 of contracts/studio-dependency-graph.json.",
+        "graphSha256 is the bare hex of STUDIO_DEPENDENCY_GRAPH_SHA256 at this revision, which is the sha256 of the graph composed from contracts/studio-dependency-graph.json and the evidence of the pack the engine runs.",
         "Every non-human instrument of the graph has an entry, and no entry is null, so this release implements every instrument.",
         "Every instrument carries a control digest for all five control media, including the media it does not judge. The binding reads only the judged media (L18, L19).",
         "Arming call ids, record digests and instructions digests are synthetic: sha256 of the string <instrument>.<medium>.<field>, with the check-call- prefix on call ids."

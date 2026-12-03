@@ -2,7 +2,7 @@
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "$id": "https://backlot.local/contracts/studio/agent-roles.schema.json",
   "title": "Studio agent roles",
-  "description": "The agent roles that make and read studio stages. Each role has a label and a plain-language description of its work. The data file contracts/studio/agent-roles.json is the real instance.",
+  "description": "The agent roles that make and read studio stages. Each role has a label and a plain-language description of its work. The data file, content/agent-roles.json in the pack, is the real instance.",
   "type": "object",
   "additionalProperties": false,
   "required": ["schemaVersion", "roles"],

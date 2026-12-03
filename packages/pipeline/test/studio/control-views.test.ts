@@ -36,7 +36,7 @@ interface CommittedFixture {
 
 async function committedFixture(id: string, m: ControlMedium, bytes?: Uint8Array): Promise<CommittedFixture> {
  const db = new MemoryStateDatabase();
- const manifest = bytes ?? new Uint8Array(await readFile(new URL(`../../../../manifests/studio-controls/candidates/${id}.${m}.json`, import.meta.url)));
+ const manifest = bytes ?? new Uint8Array(await readFile(new URL(`../../../../packs/house/controls/candidates/${id}.${m}.json`, import.meta.url)));
  const sources: StudioCheckSources = { candidate: async (instrumentId, mediumId) => instrumentId === id && mediumId === m ? manifest : null, file: async () => null, allowed: async () => true };
  return { db, sources, actor, hasPasskey: true, candidate: await loadStudioCheckCandidate(sources, id, m) };
 }
@@ -147,7 +147,7 @@ describe("checks views", () => {
  });
 
  test("an accepted set that covers the committed floor says it decides once the next release ships", async () => {
-  const manifest = JSON.parse(await readFile(new URL("../../../../manifests/studio-controls/candidates/still-decode-dimensions.image.json", import.meta.url), "utf8")) as { controls: Record<string, unknown>[] };
+  const manifest = JSON.parse(await readFile(new URL("../../../../packs/house/controls/candidates/still-decode-dimensions.image.json", import.meta.url), "utf8")) as { controls: Record<string, unknown>[] };
   const shape = manifest.controls.filter(item => item.check === "shape");
   const pass = shape.find(item => item.expect === "pass");
   const fail = shape.find(item => item.expect === "not_pass");

@@ -23,7 +23,7 @@ import { ensureStudioChecks, STUDIO_CHECKS_PRODUCTION_ID } from "../../src/hoste
 import { productionBudgetPath } from "../../src/hosted/budget-state.ts";
 import { quoteStudioCheckRead } from "../../src/hosted/studio/control-runs.ts";
 
-const folder = join(import.meta.dir, "../../../../manifests/studio-controls/media");
+const folder = join(import.meta.dir, "../../../../packs/house/controls/media");
 const instrument = "still-decode-dimensions";
 const medium = "image" as const;
 const actor = { kind: "person", accountId: "owner" } as const;

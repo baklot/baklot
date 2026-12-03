@@ -1,4 +1,6 @@
 import { describe, expect, test } from "bun:test";
+import { isDeepStrictEqual } from "node:util";
+import { composedHouseGraph } from "../house-pack";
 import { expectRejected, readJson, runFixtureDirectory, schemaIdOf, validatorFor, type Mirror, type MirrorResult } from "./harness";
 
 /**
@@ -9,7 +11,6 @@ import { expectRejected, readJson, runFixtureDirectory, schemaIdOf, validatorFor
  */
 
 const SCHEMA = "contracts/studio-dependency-graph.schema.json";
-const DATA = "contracts/studio-dependency-graph.json";
 const COMMON = "contracts/studio/common.schema.json";
 
 interface InputRef {
@@ -71,8 +72,8 @@ function check(condition: boolean, message: string): asserts condition {
 }
 
 function loadGraph(): Graph {
-  // Unchecked cast: a committed file that the schema test validates first, in runFixtureDirectory below.
-  return readJson(DATA) as Graph;
+  // Unchecked cast: the base file joined to the house evidence, which the schema test validates first, in runFixtureDirectory below.
+  return composedHouseGraph() as Graph;
 }
 
 function artifactTypeEnum(): string[] {
@@ -488,7 +489,10 @@ function decisionIndex(stage: string): number {
 }
 
 // The schema-layer fixture: contracts/studio-dependency-graph/ holds the invalid evidence edge.
-runFixtureDirectory(SCHEMA, { mirror: graphMirror });
+// The file at contracts/studio-dependency-graph.json is the engine's base graph. Its instrument evidence comes from a pack, so the rules
+// that span items (every gate has an evidence node) hold only for the base joined to the house pack's evidence, and the mirror judges that.
+const BASE_GRAPH = readJson("contracts/studio-dependency-graph.json");
+runFixtureDirectory(SCHEMA, { mirror: (value, target) => graphMirror(isDeepStrictEqual(value, BASE_GRAPH) ? composedHouseGraph() : value, target) });
 
 describe("the committed graph and its contract checks", () => {
   test("the committed graph passes the mirror", () => {

@@ -177,7 +177,7 @@ export function checkSetView(state: CheckSetState): StudioCheckSetView {
       manifestDigest: `sha256:${hex(0x9a)}`,
       runLine: ran ? "Gemini 3.8 Flash, 22 November: 4 examples" : "Not run yet.",
       commands: ["tesseract still.png - --psm 11", "bun scripts/studio/checks-run.ts still-forbidden-text image"],
-      records: ["SH065 still: manifests/studio-controls/candidates/still-forbidden-text.image.json", "SH067 still, words set in: manifests/studio-controls/candidates/still-forbidden-text.image.json"],
+      records: ["SH065 still: packs/house/controls/candidates/still-forbidden-text.image.json", "SH067 still, words set in: packs/house/controls/candidates/still-forbidden-text.image.json"],
     },
     // Each state its own digest: two states of the same length must not read as the same view.
     viewDigest: `sha256:${createHash("sha256").update(state).digest("hex")}`,

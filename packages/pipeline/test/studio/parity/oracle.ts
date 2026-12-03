@@ -3,8 +3,8 @@
  *
  * Independence: this file has no imports. It does not import graph.ts, dependency-graph.ts, contract.ts or
  * plan-compile.ts, and it reads no engine output. Its inputs are the parsed contents of
- * contracts/studio-dependency-graph.json and contracts/studio/plan-compile-map.json (the parity harness reads both from
- * disk) and the fixture state a parity run supplies. This module only interprets those inputs.
+ * contracts/studio-dependency-graph.json joined to the house pack's instrument evidence, and contracts/studio/plan-compile-map.json
+ * (the parity harness reads both from disk) and the fixture state a parity run supplies. This module only interprets those inputs.
  *
  * Two rules are in neither JSON file, and the oracle keeps them itself:
  *   - the pointer each projection reads from its source document (PROJECTION_POINTERS). The graph names a projection

@@ -106,7 +106,7 @@ function checkedControlDigest(read: (path: string) => Buffer): string {
 }
 
 export function renderRelease(read: (path: string) => Buffer = readFileSync): string {
- const baseSha256 = hash(read(resolve(root, "contracts/studio-dependency-graph.base.json")));
+ const baseSha256 = hash(read(resolve(root, "contracts/studio-dependency-graph.json")));
  if (baseSha256 !== STUDIO_DEPENDENCY_GRAPH_BASE_SHA256) throw new Error("engine dependency graph does not match its embedded pin");
  const graphSha256 = composeStudioGraph(JSON.parse(read(evidenceFile).toString("utf8"))).sha256;
  return `${JSON.stringify({

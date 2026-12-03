@@ -197,7 +197,7 @@ describe("starter pack seam", () => {
   expect(mutated).not.toBe(release.gate.instruments["basic-plan-schema"].implementationDigest);
   expect(() => renderRelease((path) => {
    const bytes = readFileSync(path);
-   return path === join(repo, "contracts/studio-dependency-graph.base.json") ? Buffer.concat([bytes, Buffer.from(" ")]) : bytes;
+   return path === join(repo, "contracts/studio-dependency-graph.json") ? Buffer.concat([bytes, Buffer.from(" ")]) : bytes;
   })).toThrow("engine dependency graph does not match its embedded pin");
   const controlPath = join(starter, "controls/basic-plan-schema.json");
   expect(() => renderRelease((path) => {

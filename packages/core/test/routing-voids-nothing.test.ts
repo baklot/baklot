@@ -1,12 +1,12 @@
 import { describe, expect, test } from "bun:test";
 import { readJson, schemaIdOf, validatorFor } from "./contracts/harness.ts";
+import { composedHouseGraph } from "./house-pack.ts";
 
 /**
  * Phase E contract D and 0017 D1: routing is an input to no evidence and no decision. A routing change therefore voids
  * no approved still and no accepted take. The guard reads every selector and voidedBy entry in the committed graph.
  */
 
-const GRAPH = "contracts/studio-dependency-graph.json";
 const GRAPH_SCHEMA = "contracts/studio-dependency-graph.schema.json";
 
 interface Edge {
@@ -51,8 +51,8 @@ function routingReferences(graph: Graph): string[] {
 
 /** A fresh read of the committed graph, checked against its schema first. The guard reads only fields that schema names. */
 function committedGraph(): Graph {
-  const graph = readJson(GRAPH);
-  if (!validatorFor(schemaIdOf(GRAPH_SCHEMA))(graph)) throw new Error(`${GRAPH} does not match ${GRAPH_SCHEMA}`);
+  const graph = composedHouseGraph();
+  if (!validatorFor(schemaIdOf(GRAPH_SCHEMA))(graph)) throw new Error(`the composed house graph does not match ${GRAPH_SCHEMA}`);
   return graph as Graph;
 }
 

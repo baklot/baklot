@@ -7,8 +7,7 @@ import { composeStudioGraph, studioGraphSha256 } from "../../src/hosted/studio/p
 import { matchStudioArtifactId, parseStudioSelector } from "../../src/hosted/studio/graph.ts";
 
 /** Phase C1 slice P0: the embedded base graph is the committed base JSON file, byte for byte in content. */
-const GRAPH_FILE = new URL("../../../../contracts/studio-dependency-graph.json", import.meta.url);
-const BASE_FILE = new URL("../../../../contracts/studio-dependency-graph.base.json", import.meta.url);
+const BASE_FILE = new URL("../../../../contracts/studio-dependency-graph.json", import.meta.url);
 const GRAPH_SCHEMA_FILE = new URL("../../../../contracts/studio-dependency-graph.schema.json", import.meta.url);
 const HOUSE_EVIDENCE = new URL("../../../../packs/house/content/evidence.json", import.meta.url);
 
@@ -25,12 +24,13 @@ describe("the embedded studio dependency graph", () => {
     expect(JSON.parse(readFileSync(BASE_FILE, "utf8"))).toEqual(STUDIO_DEPENDENCY_GRAPH_BASE);
   });
 
-  // contracts/studio-dependency-graph.json is the graph as it was before the split. It goes when the pack carries the evidence alone.
-  test("the house evidence composed onto the base deep-equals the graph before the split", () => {
+  // The graph as it stood before the split was equal to this composition (49 evidence nodes), and its original file is gone.
+  test("the house evidence composed onto the base is the 49-node graph the house pack runs", () => {
     const composed = composeStudioGraph(JSON.parse(readFileSync(HOUSE_EVIDENCE, "utf8")));
-    expect(composed.graph).toEqual(JSON.parse(readFileSync(GRAPH_FILE, "utf8")));
+    expect(composed.graph.evidence).toHaveLength(49);
     expect(composed.graph.evidence.filter((node) => node.authority === "instrument")).toHaveLength(36);
     expect(composed.sha256).toBe(studioGraphSha256(composed.graph));
+    expect(composed.sha256).toBe("7744b554a9e8d2eed962ce2fe092ca3ff70e072e9b5648cb3b0b9a207bcacfdd");
   });
 
   test("authoring checks bind the plan and every document they read", () => {

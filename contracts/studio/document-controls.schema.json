@@ -2,7 +2,7 @@
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "$id": "https://backlot.local/contracts/studio/document-controls.schema.json",
   "title": "Studio document control manifest",
-  "description": "The controls one document instrument is judged by (phase D, L53). One file per instrument, at manifests/studio-controls/<instrument>.json. Its digest is the instrument's controls.document digest in the gate release (L54). It never lives under manifests/gate-controls/, whose digest outbox-v2 computes.",
+  "description": "The controls one document instrument is judged by (phase D, L53). One file per instrument, at controls/<instrument>.json in the pack. Its digest is the instrument's controls.document digest in the gate release (L54). It never lives under manifests/gate-controls/, whose digest outbox-v2 computes.",
   "type": "object",
   "additionalProperties": false,
   "required": [

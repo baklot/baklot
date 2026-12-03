@@ -10,12 +10,14 @@ import { studioAgentRulesSchema } from "../../../core/src/studio/agent-rules.ts"
 import { studioAgentTaskSchema } from "../../../core/src/studio/agent-task.ts";
 import { studioAgentWorkRecordSchema } from "../../../core/src/studio/agent-work.ts";
 import { schemaIdOf, validatorFor } from "../../../core/test/contracts/harness.ts";
+import { houseContentPath } from "../../../core/test/house-pack.ts";
 import { AGENT_ANSWER_SCHEMAS, AGENT_GENERATION_SCHEMA, AGENT_MADE_SCHEMA, AGENT_READ_SCHEMA, AGENT_WORK_ATTEMPT_LIMIT, validateAgentAnswer, type AgentAnswerSchemaName } from "../../src/hosted/studio/agent-answers.ts";
 import { studioDigest } from "../../src/hosted/studio/contract.ts";
 import { instructionsFor, loadStudioAgentInstructions, loadStudioAgentTasks, readStudioAgentInstructions, readStudioAgentTasks, StudioAgentInstructionsRefused } from "../../src/hosted/studio/agent-instructions.ts";
 import { CHANGE_OPERATION_ANSWER_SCHEMA, MODEL_ANSWER_SCHEMA } from "../../src/hosted/studio/interpretation.ts";
 
 const contracts = fileURLToPath(new URL("../../../../contracts/studio/", import.meta.url));
+const content = houseContentPath();
 const stageWork = { stageId: "pages", role: "story-editor", kind: "make", notesStageId: null } as const;
 const person = { kind: "person" } as const;
 const sameRole = { kind: "agent", role: "story-editor" } as const;
@@ -26,9 +28,9 @@ type JsonObject = Record<string, unknown>;
 function inTemp(action: (path: string) => void): void {
   const directory = mkdtempSync(join(tmpdir(), "studio-agent-tasks-"));
   try {
-    cpSync(join(contracts, "agent-rules.json"), join(directory, "agent-rules.json"));
-    cpSync(join(contracts, "agent-charters"), join(directory, "agent-charters"), { recursive: true });
-    cpSync(join(contracts, "agent-tasks"), join(directory, "agent-tasks"), { recursive: true });
+    cpSync(join(content, "agent-rules.json"), join(directory, "agent-rules.json"));
+    cpSync(join(content, "agent-charters"), join(directory, "agent-charters"), { recursive: true });
+    cpSync(join(content, "agent-tasks"), join(directory, "agent-tasks"), { recursive: true });
     action(directory);
   } finally {
     rmSync(directory, { recursive: true, force: true });
@@ -203,9 +205,9 @@ describe("agent instructions and tasks", () => {
   });
 
   test("instruction bytes and the work digest use only the committed rules, charter, task and answer schema", () => {
-    const rules = studioAgentRulesSchema.parse(JSON.parse(readFileSync(join(contracts, "agent-rules.json"), "utf8"))).rules;
-    const charter = studioAgentCharterSchema.parse(JSON.parse(readFileSync(join(contracts, "agent-charters", "story-editor.json"), "utf8"))).charter;
-    const make = studioAgentTaskSchema.parse(JSON.parse(readFileSync(join(contracts, "agent-tasks", "pages.json"), "utf8"))).make;
+    const rules = studioAgentRulesSchema.parse(JSON.parse(readFileSync(join(content, "agent-rules.json"), "utf8"))).rules;
+    const charter = studioAgentCharterSchema.parse(JSON.parse(readFileSync(join(content, "agent-charters", "story-editor.json"), "utf8"))).charter;
+    const make = studioAgentTaskSchema.parse(JSON.parse(readFileSync(join(content, "agent-tasks", "pages.json"), "utf8"))).make;
     if (!make) throw new Error("Script has no make task");
     const task = make.task;
     const sourceWork = studioAgentWorkRecordSchema.parse(JSON.parse(readFileSync(join(contracts, "agent-work", "valid-running.json"), "utf8")));

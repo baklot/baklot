@@ -6,7 +6,7 @@ import { REPO_ROOT } from "../gate-release.ts";
 import { runControlSets } from "./run.ts";
 import type { CheckSet } from "./sources.ts";
 
-const MEDIA = join(REPO_ROOT, "manifests/studio-controls/media");
+const MEDIA = join(REPO_ROOT, "packs/house/controls/media");
 const manifest = mediaControlsSchema.parse(JSON.parse(readFileSync(join(MEDIA, "still-decode-dimensions.image.json"), "utf8")));
 const example = manifest.controls.find((control) => control.id === "decodes-truncated");
 if (example === undefined) throw new Error("missing truncated still fixture");

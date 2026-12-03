@@ -149,7 +149,7 @@ export interface StudioCheckSetView {
  };
  /**
   * Whether this set can be armed as it stands, told before the person accepts. A set that drops a check the committed set covers
-  * (contracts/studio/coverage-floor.json) cannot be promoted: accepting it records approval and does not arm it.
+  * (packs/house/content/coverage-floor.json) cannot be promoted: accepting it records approval and does not arm it.
   */
  readonly promotion: {
   readonly promotable: boolean;

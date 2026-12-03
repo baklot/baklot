@@ -1,5 +1,5 @@
 /**
- * The engine's base studio dependency graph (contracts/studio-dependency-graph.base.json) as a typed constant: every
+ * The engine's base studio dependency graph (contracts/studio-dependency-graph.json) as a typed constant: every
  * artifact type, decision, projection, qualifier and finding, and the agent and human evidence nodes. Instrument evidence
  * is supplied by the linked pack (content/evidence.json) and joined by composeStudioGraph. This module reads no pack and
  * no file, so a release generator can use it without linking one.
@@ -82,7 +82,7 @@ export interface StudioDependencyGraph {
   readonly findings: readonly StudioFindingNode[];
 }
 
-/** The SHA-256 of the bytes of contracts/studio-dependency-graph.base.json. */
+/** The SHA-256 of the bytes of contracts/studio-dependency-graph.json. */
 export const STUDIO_DEPENDENCY_GRAPH_BASE_SHA256 = "be87dde3b816af8b683dd000ef5dc20e88b94b40ad372c7115bfa9d8352eb6bb";
 /** The SHA-256 of the bytes of contracts/studio-dependency-graph.schema.json. */
 export const STUDIO_DEPENDENCY_GRAPH_SCHEMA_SHA256 = "aaa8bdecddc077178187c5fca3016662b1e3b2f8a1820ff0a36885546ac366c2";

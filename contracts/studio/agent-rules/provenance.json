@@ -26,5 +26,8 @@
         "keyword": "minLength"
       }
     }
-  }
+  },
+  "external": [
+    "packs/house/content/agent-rules.json"
+  ]
 }

@@ -18,10 +18,11 @@ const temporary = (): string => { const dir = mkdtempSync(join(tmpdir(), "pack-g
 afterEach(() => { for (const dir of scratch.splice(0)) rmSync(dir, { recursive: true, force: true }); });
 
 describe("the graph the engine builds from its base and a pack's evidence", () => {
- test("the house evidence composed onto the base is the graph as it was before the split", () => {
+ test("the house evidence composed onto the base is the graph the house pack runs", () => {
   const composed = composeStudioGraph(houseEvidence());
-  expect(composed.graph).toEqual(read("contracts/studio-dependency-graph.json") as never);
+  // The graph file this was proved equal to, before the split, was removed once the pack carried the evidence alone.
   expect(composed.graph.evidence).toHaveLength(49);
+  expect(composed.sha256).toBe("7744b554a9e8d2eed962ce2fe092ca3ff70e072e9b5648cb3b0b9a207bcacfdd");
   expect(composed.sha256).toBe(studioGraphSha256(composed.graph));
   // The base alone carries no instrument node, and composing leaves it untouched.
   expect(STUDIO_DEPENDENCY_GRAPH_BASE.evidence.every((node) => (node.authority as string) !== "instrument")).toBe(true);
@@ -116,18 +117,19 @@ describe("the controls a pack carries", () => {
   expect(readdirSync(dir).sort()).toEqual(["basic-plan-schema.json", "confirmers.json"]);
  });
 
- // The house pack carries the committed sets byte for byte, so every digest a release pins is unchanged. The originals
- // under manifests/studio-controls go in the step that makes the pack their only home, and this check goes with them.
+ 
+
+ // The release digests of the committed sets were taken over these bytes. The originals under manifests/studio-controls were
+ // removed once the pack was their only home; this pins what the pack carries: 96 files, listed as path and sha256.
  test("the house controls are the committed control sets, byte for byte", () => {
-  const tree = (root: string): Map<string, string> => new Map(
-   (readdirSync(root, { recursive: true, withFileTypes: true }))
-    .filter((entry) => entry.isFile())
-    .map((entry) => join(entry.parentPath, entry.name))
-    .map((path) => [relative(root, path), createHash("sha256").update(readFileSync(path)).digest("hex")] as const),
-  );
-  const original = tree(join(REPO, "manifests/studio-controls"));
-  expect(original.size).toBe(96);
-  expect(tree(join(REPO, "packs/house/controls"))).toEqual(original);
+  const root = join(REPO, "packs/house/controls");
+  const listing = readdirSync(root, { recursive: true, withFileTypes: true })
+   .filter((entry) => entry.isFile())
+   .map((entry) => join(entry.parentPath, entry.name))
+   .map((path) => `${relative(root, path)}\t${createHash("sha256").update(readFileSync(path)).digest("hex")}\n`)
+   .sort();
+  expect(listing).toHaveLength(96);
+  expect(createHash("sha256").update(listing.join("")).digest("hex")).toBe("8df779ed482161b17ae17724d8eae1876cf100da3150c235b09ea115e591e554");
  });
 });
 

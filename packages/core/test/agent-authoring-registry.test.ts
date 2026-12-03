@@ -4,6 +4,7 @@ import { studioRouteFor } from "../src/provider-endpoints.ts";
 import { operationClassSchema, statusReasonCodeSchema } from "../src/studio/common.ts";
 import { STUDIO_AGENT_ROLES, validateStudioAgentRoles } from "../src/studio/agent-roles.ts";
 import { readJson, schemaIdOf, validatorFor } from "./contracts/harness.ts";
+import { readHouseContent } from "./house-pack.ts";
 
 describe("agent authoring registry", () => {
   test("authoring has a requesting stage and the two priced text routes", () => {
@@ -38,7 +39,7 @@ describe("agent authoring registry", () => {
     expect((STUDIO_AGENT_ROLES as Record<string, { label: string; does: string }>).brand).toEqual({
       label: "Brand agent", does: "Holds every piece to the client's marks, colours and products.",
     });
-    const roles = readJson("contracts/studio/agent-roles.json") as { roles: Record<string, unknown> };
+    const roles = readHouseContent("agent-roles.json") as { roles: Record<string, unknown> };
     delete roles.roles.brand;
     expect(validateStudioAgentRoles(roles).valid).toBe(true);
     expect(validatorFor(schemaIdOf("contracts/studio/agent-roles.schema.json"))(roles)).toBe(true);

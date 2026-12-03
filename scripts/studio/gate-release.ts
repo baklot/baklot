@@ -11,7 +11,7 @@
  * code it was never confirmed on.
  * An implemented document instrument also carries `controls.document`, the sha256 of its control file, and only when the B4
  * runner reports every control of that file as met. A media instrument carries `controls[medium]`, the sha256 of
- * manifests/studio-controls/media/<instrument>.<medium>.json, and only when the manifest validates against the registry
+ * packs/house/controls/media/<instrument>.<medium>.json, and only when the manifest validates against the registry
  * entry, every check it covers has at least one example that must pass and one that must fail, and every file it names is
  * present as its digest and size. Running the examples needs the worker's tools and speech models, so the test suite runs
  * them (media-controls.test.ts), not this generator. Everything else is `{implementationDigest: null, controls: {}}`.
@@ -38,9 +38,9 @@ import { STUDIO_INSTRUMENTS, type StudioInstrumentDeps, type StudioMediaInstrume
 import { assemblyEditJudge } from "../../packages/pipeline/src/hosted/studio/instruments/edit-validity-judge.ts";
 
 export const REPO_ROOT = resolve(dirname(fileURLToPath(import.meta.url)), "../..");
-export const CONTROLS_DIR = "manifests/studio-controls";
+export const CONTROLS_DIR = "packs/house/controls";
 export const DATA_PATH = "packages/pipeline/src/hosted/studio/release-data.ts";
-export const COVERAGE_FLOOR_PATH = "contracts/studio/coverage-floor.json";
+export const COVERAGE_FLOOR_PATH = "packs/house/content/coverage-floor.json";
 
 const INSTRUMENTS_DIR = "packages/pipeline/src/hosted/studio/instruments";
 
@@ -142,11 +142,11 @@ export type GateReleaseInput = {
  readonly graphSha256: string;
  /** The instruments of the graph's non-human evidence nodes, sorted. */
  readonly graphInstruments: readonly string[];
- /** Every manifest under manifests/studio-controls/, as repository paths and bytes. */
+ /** Every manifest under packs/house/controls/, as repository paths and bytes. */
  readonly controls: readonly { readonly file: string; readonly bytes: Uint8Array }[];
  /** Accepted confirmation records, as repository paths and bytes. */
  readonly confirmations?: readonly { readonly file: string; readonly bytes: Uint8Array }[];
- /** Every manifest under manifests/studio-controls/media/ (the .json files), as repository paths and bytes. */
+ /** Every manifest under packs/house/controls/media/ (the .json files), as repository paths and bytes. */
  readonly mediaControls: readonly { readonly file: string; readonly bytes: Uint8Array }[];
  /** The least coverage preserved from the committed media sets. */
  readonly coverageFloor?: CoverageFloor;
@@ -213,7 +213,7 @@ export function implementationDigest(id: string, module: string, read: SourceRea
  return studioDigest(implementationClosure(id, module, read));
 }
 
-export const TECHNIQUES_DIR = "contracts/studio/techniques";
+export const TECHNIQUES_DIR = "packs/house/content/techniques";
 const TECHNIQUE_INDEX = "packages/pipeline/src/hosted/studio/techniques/index.ts";
 
 /** Bind each declared implementation's local import closure and the trusted implementation map. */
@@ -284,17 +284,27 @@ export function assertCoverageFloorBase(current: CoverageFloor, base: CoverageFl
  assertCoverageFloor(current, baseMedia);
 }
 
+/** Where a base commit from before the floor and the media sets moved into the house pack kept them. */
+const LEGACY_COVERAGE_FLOOR_PATH = "contracts/studio/coverage-floor.json";
+const LEGACY_MEDIA_CONTROLS_DIR = "manifests/studio-controls/media";
+
 /** Read only the trusted commit's floor, or its media sets during the one-time bootstrap. */
 export function floorAtRef(ref: string, git: (args: readonly string[]) => string = (args) =>
  execFileSync("git", args, { cwd: REPO_ROOT, encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] })): { floor: CoverageFloor | null; media?: CoverageFloor } {
  if (!ref || ref.startsWith("-") || /[\s:]/.test(ref)) throw new Error("invalid coverage base ref");
  const commit = git(["rev-parse", "--verify", "--end-of-options", `${ref}^{commit}`]).trim();
  if (!/^[a-f0-9]{40,64}$/.test(commit)) throw new Error("invalid coverage base commit");
- const hasFloor = git(["ls-tree", "--name-only", commit, "--", COVERAGE_FLOOR_PATH]).trim() === COVERAGE_FLOOR_PATH;
- if (hasFloor) return { floor: parseCoverageFloor(JSON.parse(git(["show", `${commit}:${COVERAGE_FLOOR_PATH}`]))) };
- const names = git(["ls-tree", "-r", "--name-only", "-z", commit, "--", MEDIA_CONTROLS_DIR]).split("\0")
-  .filter((path) => /^manifests\/studio-controls\/media\/[^/]+\.json$/.test(path)).sort();
- const media = names.map((file) => ({ file, bytes: Buffer.from(git(["show", `${commit}:${file}`])) }));
+ for (const path of [COVERAGE_FLOOR_PATH, LEGACY_COVERAGE_FLOOR_PATH]) {
+  if (git(["ls-tree", "--name-only", commit, "--", path]).trim() === path) return { floor: parseCoverageFloor(JSON.parse(git(["show", `${commit}:${path}`]))) };
+ }
+ const media: { file: string; bytes: Buffer }[] = [];
+ for (const directory of [MEDIA_CONTROLS_DIR, LEGACY_MEDIA_CONTROLS_DIR]) {
+  const names = git(["ls-tree", "-r", "--name-only", "-z", commit, "--", directory]).split("\0")
+   .filter((path) => path.startsWith(`${directory}/`) && /^[^/]+\.json$/.test(path.slice(directory.length + 1))).sort();
+  // A set is labelled by where the engine reads it today, whichever folder the base commit kept it in.
+  for (const path of names) media.push({ file: `${MEDIA_CONTROLS_DIR}/${path.slice(directory.length + 1)}`, bytes: Buffer.from(git(["show", `${commit}:${path}`])) });
+  if (media.length > 0) break;
+ }
  if (media.length === 0) throw new Error("base has no media sets for coverage bootstrap");
  for (const item of media) if (!validateStudioMediaControls(parseJson(item.bytes)).valid) throw new Error(`invalid base media set: ${item.file}`);
  return { floor: null, media: mediaCoverage(media) };
@@ -443,7 +453,7 @@ export function buildGateRelease(input: GateReleaseInput): StudioGateRelease {
 }
 
 const HEADER = [
- "// Generated by scripts/studio/gate-release.ts from manifests/studio-controls/ and the instrument registry. Do not edit.",
+ "// Generated by scripts/studio/gate-release.ts from packs/house/controls/ and the instrument registry. Do not edit.",
  'import type { StudioGateRelease } from "../../../../core/src/studio/gate-release.ts";',
  "",
  "/** The gate release the process runs (L54): the graph sha, and per instrument its implementation digest and the digest of each control set it has. */",

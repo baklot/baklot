@@ -13,7 +13,7 @@ import type { CheckSet } from "./sources.ts";
 
 const root = mkdtempSync(join(tmpdir(), "studio-checks-fetch-"));
 afterAll(() => rmSync(root, { recursive: true, force: true }));
-const manifest = mediaControlsSchema.parse(JSON.parse(readFileSync(join(REPO_ROOT, "manifests/studio-controls/media/still-decode-dimensions.image.json"), "utf8")));
+const manifest = mediaControlsSchema.parse(JSON.parse(readFileSync(join(REPO_ROOT, "packs/house/controls/media/still-decode-dimensions.image.json"), "utf8")));
 const first = manifest.controls[0];
 if (first === undefined) throw new Error("missing still control");
 const bytes = Buffer.from("verified example");
