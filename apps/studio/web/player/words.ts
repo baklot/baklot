@@ -116,7 +116,7 @@ export function sideBySideWith(version: number): string {
 export function noJoinHere(version: number): string {
   return `Version ${version} has no join here.`;
 }
-/** A join's mark, in words: "Join SH071 to SH072, 00:01:05:04". */
+/** A join's mark, in words: "Join shot-a to shot-b, 00:00:10:00". */
 export function joinMark(label: string, tc: string): string {
   return `Join ${label}, ${tc}`;
 }

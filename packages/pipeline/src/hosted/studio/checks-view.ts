@@ -80,7 +80,7 @@ export interface StudioCheckExampleView {
  readonly media: readonly StudioCheckExampleMedia[];
  /** `Why: "..."` for a failing example, else null. */
  readonly whyLine: string | null;
- /** `Decided by Jason Waldrip on 12 November 2026.` or `Decided by the assistant on ...` */
+ /** The decision's author and date, rendered for display. */
  readonly decidedLine: string;
  /** `Made by a tool from {label}: {what}.`, `Cut from {label}: {what}.`, or null for a recorded or converted example. */
  readonly madeLine: string | null;
