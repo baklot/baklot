@@ -1,0 +1,22 @@
+{
+  "schemaVersion": 1,
+  "roles": {
+    "producer": { "label": "Producer", "does": "Organizes the production and its deliverables." },
+    "story-editor": { "label": "Story editor", "does": "Develops and reviews the narrative." },
+    "art-director": { "label": "Art director", "does": "Defines the visual direction." },
+    "music": { "label": "Music", "does": "Plans music for the production." },
+    "continuity": { "label": "Continuity", "does": "Tracks consistency across the production." },
+    "casting": { "label": "Casting", "does": "Plans fictional roles and performance needs." },
+    "fact-checker": { "label": "Fact checker", "does": "Checks factual claims against their evidence." },
+    "voice-director": { "label": "Voice director", "does": "Guides spoken performance." },
+    "editor": { "label": "Editor", "does": "Plans the arrangement of picture and sound." },
+    "picture-reviewer": { "label": "Picture reviewer", "does": "Reviews visual material against its requirements." },
+    "sound-reviewer": { "label": "Sound reviewer", "does": "Reviews audio against its requirements." },
+    "colorist": { "label": "Colorist", "does": "Plans consistent color treatment." },
+    "mix": { "label": "Mix", "does": "Plans the balance and delivery of sound." },
+    "caption": { "label": "Caption", "does": "Prepares text for accessible playback." },
+    "audience": { "label": "Audience", "does": "Reviews how the production communicates to its audience." },
+    "rights": { "label": "Rights", "does": "Identifies permissions needed for supplied material." },
+    "brand": { "label": "Brand", "does": "Checks supplied brand requirements and assets." }
+  }
+}

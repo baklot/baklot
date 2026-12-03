@@ -1,0 +1,14 @@
+{
+  "schemaVersion": 1,
+  "id": "starter",
+  "version": "0.1.0",
+  "engineApi": 1,
+  "runtime": [
+    "pack.json",
+    "release.json",
+    "index.ts",
+    "checks/**",
+    "controls/**",
+    "content/**"
+  ]
+}
