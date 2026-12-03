@@ -9,7 +9,8 @@ import { ensureStudioTitle } from "../../src/hosted/studio/commission.ts";
 import { studioDigest } from "../../src/hosted/studio/contract.ts";
 import { readStudioProductionView } from "../../src/hosted/studio/controller.ts";
 import { runStudioMastersWork, studioMastersStart } from "../../src/hosted/studio/delivery/masters.ts";
-import { readStudioMasterWork, StudioDeliverySuperseded, type StudioDeliveryLease } from "../../src/hosted/studio/delivery/work.ts";
+import { studioRecordingsOpen } from "../../src/hosted/studio/audio/recording-gate.ts";
+import { readStudioMasterWork, studioDeliveryFencedDatabase, StudioDeliverySuperseded, type StudioDeliveryLease } from "../../src/hosted/studio/delivery/work.ts";
 import { rederiveStudioEditDecision } from "../../src/hosted/studio/edit-decision.ts";
 import { studioAudioFirstCut } from "../../src/hosted/studio/editorial/audio-cut.ts";
 import { graphStateOf } from "../../src/hosted/studio/evaluation.ts";
@@ -189,6 +190,18 @@ describe("an audio-medium production", () => {
       expect(await readStudioArtifact(w.db, { ...w.address, artifactId: "master/audio" })).toBeNull();
     } finally { await w.close(); }
   }, 120_000);
+
+  test("the delivery fence answers for recording as the store under it does, so the package review of a sound-only production is not held as closed", async () => {
+    const w = await audioRecordingFixture();
+    try {
+      const lease: StudioDeliveryLease = { epoch: null, renew: async () => {}, assertHeld: async () => {} };
+      expect(studioRecordingsOpen(w.db)).toBe(true);
+      expect(studioRecordingsOpen(studioDeliveryFencedDatabase(w.db, lease))).toBe(true);
+    } finally { await w.close(); }
+    const closed = await audioRecordingFixture({ recordings: "closed" });
+    try { expect(studioRecordingsOpen(studioDeliveryFencedDatabase(closed.db, { epoch: null, renew: async () => {}, assertHeld: async () => {} }))).toBe(false); }
+    finally { await closed.close(); }
+  });
 
   test("chapters find a scene's line through the recording that carries it, as a sound-only cut names its cues", () => {
     const cues = [{ cueId: "R02-1", fromFrame: 90, toFrame: 120, text: "Second" }, { cueId: "R01-2", fromFrame: 40, toFrame: 80, text: "Later" }, { cueId: "R01-1", fromFrame: 1, toFrame: 39, text: "First" }];
