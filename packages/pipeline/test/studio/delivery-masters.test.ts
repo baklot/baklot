@@ -4,26 +4,20 @@ import type { ArtifactType } from "../../../core/src/studio/common.ts";
 import type { DeliveryWork } from "../../../core/src/studio/delivery-work.ts";
 import type { Json } from "../../src/hosted/production-state.ts";
 import { readStudioArtifact, writeStudioArtifact } from "../../src/hosted/studio/artifact-store.ts";
-import { addStudioRecording } from "../../src/hosted/studio/audio/recordings.ts";
-import { ensureStudioTitle } from "../../src/hosted/studio/commission.ts";
-import { studioDigest, studioHeadPath, studioProductionScope } from "../../src/hosted/studio/contract.ts";
-import { loadStudioRun, readStudioHead } from "../../src/hosted/studio/controller-core.ts";
-import { studioPipelineFor } from "../../src/hosted/studio/pipelines.ts";
-import { publishJsonValue } from "../../src/hosted/state-values.ts";
+import { studioDigest } from "../../src/hosted/studio/contract.ts";
 import { readStudioProductionView } from "../../src/hosted/studio/controller.ts";
 import { runStudioMastersWork, studioMastersStart } from "../../src/hosted/studio/delivery/masters.ts";
 import { studioRecordingsOpen } from "../../src/hosted/studio/audio/recording-gate.ts";
 import { readStudioMasterWork, studioDeliveryFencedDatabase, StudioDeliverySuperseded, type StudioDeliveryLease } from "../../src/hosted/studio/delivery/work.ts";
-import { rederiveStudioEditDecision } from "../../src/hosted/studio/edit-decision.ts";
-import { studioAudioFirstCut } from "../../src/hosted/studio/editorial/audio-cut.ts";
+import { writeStudioCaptions } from "../../src/hosted/studio/editorial/captions.ts";
 import { graphStateOf } from "../../src/hosted/studio/evaluation.ts";
 import { studioArtifactCurrency, studioArtifactInputDigest } from "../../src/hosted/studio/graph.ts";
 import { STUDIO_STAGE_CALL_HEAD_FORMAT } from "../../src/hosted/studio/kind.ts";
-import { STUDIO_GATE_RELEASE } from "../../src/hosted/studio/release-data.ts";
 import { readStageBinding, readStageCallsHead, studioStageCallPath, studioStageCallsHeadPath } from "../../src/hosted/studio/stage-calls.ts";
 import { loadStudioStageRegistry } from "../../src/hosted/studio/stage-registry.ts";
 import soundSpec from "../../../../contracts/studio/documents/master-spec/valid-podcast-sound.json";
-import { AUDIO_CLOCK, AUDIO_ID, audioRecordingFixture } from "./fixtures/audio-recording.ts";
+import { AUDIO_CLOCK, audioRecordingFixture } from "./fixtures/audio-recording.ts";
+import { captionWorld, release } from "./fixtures/audio-locked-cut.ts";
 import { studioDeliverySlug, studioExportFilename, studioHandoffFilename, studioMasterFilename, studioPodcastChapters, studioSidecarFilename, studioTimelineFilename, studioWebVtt } from "../../src/hosted/studio/delivery/sidecars.ts";
 import { StudioDeliveryFailure } from "../../src/hosted/studio/delivery/failure.ts";
 import type { Script } from "../../../core/src/studio/documents/script.ts";
@@ -110,35 +104,15 @@ describe("master output guards", () => {
 });
 
 describe("an audio-medium production", () => {
-  /** A locked sound-only podcast: one granted recording, its cut, the program mix, Master format written and accepted by the owner, and (unless left out) its captions. */
+  /** A locked sound-only podcast (one granted recording, its transcript, its accepted and locked cut) with a program mix, Master format written and accepted by the owner, and (unless left out) the captions the studio's own writer makes. */
   async function soundProduction(options: { readonly captions: boolean; readonly staleMix?: boolean }) {
-    const w = await audioRecordingFixture();
-    await w.grant();
-    const added = await addStudioRecording(w.rt, w.address, w.input);
-    await ensureStudioTitle(w.db, w.address, "A recorded conversation");
-    const recording = { artifactId: added.artifactId, revision: added.revision, digest: `sha256:${w.input.hex}` };
-    const cut = studioAudioFirstCut([{ recordingId: AUDIO_ID, order: 1, file: recording, frames: 60 }], new Map(), 30);
-    if (!cut) throw new Error("audio cut missing");
-    for (const [artifactId, content] of [["timeline", cut.timeline], ["sound-edit", cut.soundEdit]] as const) {
-      await writeStudioArtifact(w.db, { lineage: { from: "sources", refs: [recording] }, ...w.address, artifactId, type: artifactId, baseRevision: null,
-        content: content as unknown as Json, author: w.person, origin: "human_edit", summary: "The audio cut" }, { clock: AUDIO_CLOCK });
-    }
-    await rederiveStudioEditDecision(w.db, w.address, { clock: AUDIO_CLOCK });
-    // The recording fixture's short run is enough for intake, not the evaluator: give it the audio pipeline's stations.
-    const studioHead = await readStudioHead(w.db, w.address);
-    if (!studioHead) throw new Error("studio head missing");
-    const run = await loadStudioRun(w.db, w.address, studioHead);
-    const pipeline = studioPipelineFor("audio");
-    const at = new Date(AUDIO_CLOCK()).toISOString();
-    const stations = pipeline.stations.map((station, index) => ({ slug: station.slug, status: index === 0 ? "locked" : "pending", lockedAt: index === 0 ? at : null, units: [] }));
-    const runRef = await publishJsonValue(w.db, studioProductionScope(w.address.accountId, w.address.productionId), "studio-run",
-      { ...run, run: { schemaVersion: 1, id: `run-${w.address.productionId}`, pipelineId: pipeline.id, status: "active", activeStationIndex: 1, stations, createdAt: at, updatedAt: at } } as unknown as Json);
-    await w.db.transaction(async (tx) => tx.set(studioHeadPath(w.address.accountId, w.address.productionId), { ...studioHead, runRef }));
-    const stateOf = async () => (await readStudioProductionView(w.db, w.address, STUDIO_GATE_RELEASE)).state;
+    const w = await captionWorld();
+    const rt = { ...w.rt, release };
+    const stateOf = async () => (await readStudioProductionView(w.db, w.address, release)).state;
     const edit = (await stateOf()).artifacts.get("edit-decision");
     if (!edit) throw new Error("edit decision missing");
-    const sources = [{ artifactId: "edit-decision", revision: edit.revision, digest: edit.digest }, recording];
-    // Each artifact is recorded under the inputs the graph reads now, as the studio's own writers record it; a stale one is recorded under an earlier edit's.
+    const sources = [{ artifactId: "edit-decision", revision: edit.revision, digest: edit.digest }, w.file];
+    // The program mix is recorded under the inputs the graph reads now, as the studio's own writer records it; a stale one is recorded under an earlier edit's.
     const made = async (artifactId: string, type: ArtifactType, content: Json | null, digest: string | undefined, stale = false) => {
       const state = await stateOf();
       const input = studioArtifactInputDigest(state, artifactId);
@@ -149,7 +123,11 @@ describe("an audio-medium production", () => {
     };
     const owner = { ...w.address, unitId: "audio", operation: "masters-fixture" };
     const wav = await w.store.put(owner, Buffer.from("mixed program WAV"), "audio/wav");
-    if (options.captions) await made("captions", "captions", { schemaVersion: 1, timingSource: "narration_cues", cues: [{ cueId: `${AUDIO_ID}-1`, text: "Hello", fromFrame: 0, toFrame: 30 }] }, undefined);
+    if (options.captions) {
+      // The first question: the audio form makes the captions masters need, from the recording's transcript.
+      const written = await writeStudioCaptions(w.db, w.address, { clock: AUDIO_CLOCK, release });
+      if (!written.changed) throw new Error(`the studio's writer made no captions: ${JSON.stringify(written)}`);
+    }
     await made("program-mix", "program-mix", null, wav.digest, options.staleMix);
     const before = await stateOf();
     const deliverables = before.artifacts.get("deliverables");
@@ -159,14 +137,14 @@ describe("an audio-medium production", () => {
       content: { ...soundSpec, deliverableId: "audio" } as unknown as Json, author: w.person, origin: "human_edit", inputDigest: binding.digest,
       inputs: [{ artifactId: "deliverables", revision: deliverables.revision, digest: deliverables.digest }], summary: "The podcast sound format" }, { clock: AUDIO_CLOCK });
     // The owner accepts Master format: a call by a person on the binding the stage reads now.
-    const { binding: stage } = await readStageBinding(w.db, w.address, loadStudioStageRegistry().byId["master-spec"]!, STUDIO_GATE_RELEASE);
-    const head = await readStageCallsHead(w.db, w.address, "master-spec");
+    const { binding: stage } = await readStageBinding(w.db, w.address, loadStudioStageRegistry().byId["master-spec"]!, release);
+    const callsHead = await readStageCallsHead(w.db, w.address, "master-spec");
     await w.db.transaction(async (tx) => {
       tx.set(studioStageCallPath(w.address, "master-spec", "call_format_accept"), { schemaVersion: 1, id: "call_format_accept", productionId: w.address.productionId, stageId: "master-spec",
         call: "accept", binding: stage, version: 1, noteIds: [], actor: w.person, createdAt: new Date(AUDIO_CLOCK()).toISOString() });
-      tx.set(studioStageCallsHeadPath(w.address, "master-spec"), { format: STUDIO_STAGE_CALL_HEAD_FORMAT, productionId: w.address.productionId, stageId: "master-spec", callIds: [...(head?.callIds ?? []), "call_format_accept"] });
+      tx.set(studioStageCallsHeadPath(w.address, "master-spec"), { format: STUDIO_STAGE_CALL_HEAD_FORMAT, productionId: w.address.productionId, stageId: "master-spec", callIds: [...(callsHead?.callIds ?? []), "call_format_accept"] });
     });
-    return { w, stateOf };
+    return { w: { ...w, rt }, stateOf };
   }
 
   test("masters start for a podcast whose captions, script and current program mix are in place and whose Master format the owner accepted", async () => {
