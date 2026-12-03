@@ -1,5 +1,6 @@
 import { describe, expect, test } from "bun:test";
 import { schemaIdOf, validatorFor } from "../../../core/test/contracts/harness.ts";
+import { validateProductionPlanV3 } from "../../../core/src/production-plan-v3.ts";
 import { studioDocumentValidator } from "../../../core/src/studio/documents/index.ts";
 import { validateSeriesState } from "../../../core/src/studio/documents/series-state.ts";
 import { compileStudioPlan } from "../../src/hosted/studio/plan-compile.ts";
@@ -8,6 +9,8 @@ import { readStudioArtifact } from "../../src/hosted/studio/artifact-store.ts";
 import { studioDigest } from "../../src/hosted/studio/contract.ts";
 import { STUDIO_STARTER, seedStudioStarter, studioStarterPolicy } from "../../src/hosted/studio/starter.ts";
 import { starterEffectiveContent } from "./fixtures/starter-effective.ts";
+import { addSecondStarterShot } from "./fixtures/starter-production.ts";
+import { f1Artifacts } from "./fixtures/synthetic-production.ts";
 
 describe("synthetic studio starter", () => {
   test("its documents, series bible, and policy validate", () => {
@@ -64,5 +67,26 @@ describe("synthetic studio starter", () => {
     if (!result.ok) return;
     expect(result.plan.shots.map((shot) => shot.id)).toEqual([STUDIO_STARTER.shotId]);
     expect(result.plan.durationEnvelope).toEqual({ minFrames: 381, maxFrames: 381 });
+  });
+
+  test("the two-shot fixture compiles against the synthetic starter", async () => {
+    const db = new MemoryStateDatabase();
+    const address = { accountId: "sample-account", productionId: "sample-production" };
+    const clock = () => Date.UTC(2026, 0, 1);
+    await seedStudioStarter(db, address, { kind: "person", accountId: address.accountId }, { clock });
+    await addSecondStarterShot(db, address, clock);
+    const second = await readStudioArtifact(db, { ...address, artifactId: "shot-contract/SAMPLE-SH02" });
+    expect(second?.content).toMatchObject({ id: "SAMPLE-SH02", ordinal: 2 });
+    expect(second?.content).not.toHaveProperty("narration");
+    const plan = await readStudioArtifact(db, { ...address, artifactId: "production-plan" });
+    const parsed = validateProductionPlanV3(plan?.content);
+    if (!parsed.valid || parsed.plan === undefined) throw new Error("the two-shot production did not compile");
+    expect(parsed.plan.shots.map((shot) => shot.id)).toEqual([STUDIO_STARTER.shotId, "SAMPLE-SH02"]);
+  });
+
+  test("the F1 episode is synthetic and validates", () => {
+    const episode = f1Artifacts().find((artifact) => artifact.type === "series-state");
+    expect(episode?.content).toMatchObject({ scope: "episode", seriesId: "f1-series", episodeNumber: 1 });
+    expect(validateSeriesState(episode?.content).valid).toBe(true);
   });
 });
