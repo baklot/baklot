@@ -112,6 +112,9 @@ describe("pack catalog loader", () => {
     writeFileSync(join(selected, "pack.json"), JSON.stringify(manifest));
     copyFileSync(join(repoRoot, "packs/starter/release.json"), join(selected, "release.json"));
     writeFileSync(join(selected, "index.ts"), `export { pack } from ${JSON.stringify(join(repoRoot, "packs/starter/index.ts"))};\n`);
+    mkdirSync(join(selected, "content"));
+    mkdirSync(join(selected, "controls"));
+    copyFileSync(join(repoRoot, "packs/starter/content/evidence.json"), join(selected, "content", "evidence.json"));
     const generatedDir = join(root, "generated");
     mkdirSync(generatedDir);
     const generatedLink = join(generatedDir, "pack-link.ts");

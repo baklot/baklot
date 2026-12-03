@@ -25,6 +25,8 @@ function syntheticPack(directory: string, marker: string): string {
   mkdirSync(join(content, "techniques"));
   for (const file of ["pack.json", "release.json"]) copyFileSync(join(starter, file), join(pack, file));
   writeFileSync(join(pack, "index.ts"), "export const pack = { instruments: {} };\n");
+  mkdirSync(join(pack, "controls"));
+  copyFileSync(join(starter, "content/evidence.json"), join(content, "evidence.json"));
   const json = (path: string, value: unknown) => writeFileSync(join(content, path), JSON.stringify(value));
   json("agent-rules.json", { schemaVersion: 1, rules: [`Rule ${marker}.`] });
   json("agent-roles.json", {

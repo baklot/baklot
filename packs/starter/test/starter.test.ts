@@ -119,6 +119,9 @@ describe("starter pack seam", () => {
   const fixture = join(dir, "cycle");
   mkdirSync(fixture);
   for (const name of ["pack.json", "release.json"]) copyFileSync(join(starter, name), join(fixture, name));
+  mkdirSync(join(fixture, "content"));
+  mkdirSync(join(fixture, "controls"));
+  copyFileSync(join(starter, "content/evidence.json"), join(fixture, "content/evidence.json"));
   writeFileSync(join(fixture, "index.ts"), [
    'import { packManifest, packRoot } from "../link.ts";',
    'export const pack = { instruments: {}, rootAtLoad: packRoot(), idAtLoad: packManifest.id };',
@@ -154,6 +157,9 @@ describe("starter pack seam", () => {
   const fixture = join(dir, "fixture");
   mkdirSync(fixture);
   for (const name of ["pack.json", "release.json", "index.ts"]) copyFileSync(join(starter, name), join(fixture, name));
+  mkdirSync(join(fixture, "content"));
+  mkdirSync(join(fixture, "controls"));
+  copyFileSync(join(starter, "content/evidence.json"), join(fixture, "content/evidence.json"));
   const out = join(dir, "out.ts");
   writeFileSync(out, "unchanged");
   expect(() => writePackLink(join(dir, "missing"), out)).toThrow();
@@ -166,6 +172,16 @@ describe("starter pack seam", () => {
   expect(() => writePackLink(fixture, out)).toThrow("gate release is invalid");
   expect(readFileSync(out, "utf8")).toBe("unchanged");
   expect(() => renderPackLink(starter, join(starter, "index.ts"))).toThrow("cannot replace the pack entry");
+  copyFileSync(join(starter, "release.json"), join(fixture, "release.json"));
+  rmSync(join(fixture, "content/evidence.json"));
+  expect(() => writePackLink(fixture, out)).toThrow("evidence.json");
+  copyFileSync(join(starter, "content/evidence.json"), join(fixture, "content/evidence.json"));
+  rmSync(join(fixture, "controls"), { recursive: true });
+  expect(() => writePackLink(fixture, out)).toThrow("controls");
+  mkdirSync(join(fixture, "controls"));
+  writeFileSync(join(fixture, "content/evidence.json"), JSON.stringify({ schemaVersion: 1, baseSha256: "0".repeat(64), nodes: [] }));
+  expect(() => writePackLink(fixture, out)).toThrow("invalid studio graph evidence");
+  expect(readFileSync(out, "utf8")).toBe("unchanged");
  });
 
  test("pins real source closure and rejects changed or ineffective controls", () => {
@@ -181,7 +197,7 @@ describe("starter pack seam", () => {
   expect(mutated).not.toBe(release.gate.instruments["basic-plan-schema"].implementationDigest);
   expect(() => renderRelease((path) => {
    const bytes = readFileSync(path);
-   return path === join(repo, "contracts/studio-dependency-graph.json") ? Buffer.concat([bytes, Buffer.from(" ")]) : bytes;
+   return path === join(repo, "contracts/studio-dependency-graph.base.json") ? Buffer.concat([bytes, Buffer.from(" ")]) : bytes;
   })).toThrow("engine dependency graph does not match its embedded pin");
   const controlPath = join(starter, "controls/basic-plan-schema.json");
   expect(() => renderRelease((path) => {

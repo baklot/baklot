@@ -2,7 +2,8 @@ import { createHash } from "node:crypto";
 import { existsSync, readFileSync, writeFileSync } from "node:fs";
 import { dirname, relative, resolve, sep } from "node:path";
 import { fileURLToPath } from "node:url";
-import { STUDIO_DEPENDENCY_GRAPH_SHA256 } from "@baklot/pipeline/src/hosted/studio/dependency-graph.ts";
+import { STUDIO_DEPENDENCY_GRAPH_BASE_SHA256 } from "@baklot/pipeline/src/hosted/studio/dependency-graph-base.ts";
+import { composeStudioGraph } from "@baklot/pipeline/src/hosted/studio/pack/graph-compose.ts";
 import { pack } from "./index.ts";
 
 const root = resolve(dirname(fileURLToPath(import.meta.url)), "../..");
@@ -10,6 +11,7 @@ const packDir = resolve(root, "packs/starter");
 const output = resolve(packDir, "release.json");
 const source = resolve(packDir, "index.ts");
 const controlFile = resolve(packDir, "controls/basic-plan-schema.json");
+const evidenceFile = resolve(packDir, "content/evidence.json");
 const hash = (bytes: Uint8Array): string => createHash("sha256").update(bytes).digest("hex");
 const digest = (bytes: Uint8Array): string => `sha256:${hash(bytes)}`;
 const rel = (path: string): string => relative(root, path).split(sep).join("/");
@@ -104,8 +106,9 @@ function checkedControlDigest(read: (path: string) => Buffer): string {
 }
 
 export function renderRelease(read: (path: string) => Buffer = readFileSync): string {
- const graphSha256 = hash(read(resolve(root, "contracts/studio-dependency-graph.json")));
- if (graphSha256 !== STUDIO_DEPENDENCY_GRAPH_SHA256) throw new Error("engine dependency graph does not match its embedded pin");
+ const baseSha256 = hash(read(resolve(root, "contracts/studio-dependency-graph.base.json")));
+ if (baseSha256 !== STUDIO_DEPENDENCY_GRAPH_BASE_SHA256) throw new Error("engine dependency graph does not match its embedded pin");
+ const graphSha256 = composeStudioGraph(JSON.parse(read(evidenceFile).toString("utf8"))).sha256;
  return `${JSON.stringify({
   gate: {
    schemaVersion: 1,

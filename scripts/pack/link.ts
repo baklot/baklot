@@ -3,6 +3,7 @@ import { readFileSync, renameSync, statSync, unlinkSync, writeFileSync } from "n
 import { dirname, isAbsolute, relative, resolve, sep } from "node:path";
 import { fileURLToPath } from "node:url";
 import { validateStudioGatePack } from "../../packages/pipeline/src/hosted/studio/pack/api.ts";
+import { composeStudioGraph } from "../../packages/pipeline/src/hosted/studio/pack/graph-compose.ts";
 
 const repo = resolve(dirname(fileURLToPath(import.meta.url)), "../..");
 const defaultOutput = resolve(repo, "packages/pipeline/src/hosted/studio/pack-link.ts");
@@ -15,6 +16,14 @@ function readJson(file: string): unknown {
 function file(path: string): void {
  try {
   if (!statSync(path).isFile()) throw new Error("not a regular file");
+ } catch (error) {
+  throw new Error(`${path}: ${error instanceof Error ? error.message : String(error)}`);
+ }
+}
+
+function directory(path: string): void {
+ try {
+  if (!statSync(path).isDirectory()) throw new Error("not a directory");
  } catch (error) {
   throw new Error(`${path}: ${error instanceof Error ? error.message : String(error)}`);
  }
@@ -34,15 +43,18 @@ export function renderPackLink(packDir: string, output: string): string {
  const root = resolve(packDir);
  const destination = resolve(output);
  if (destination === resolve(root, "index.ts")) throw new Error("link output cannot replace the pack entry");
- for (const name of ["pack.json", "release.json", "index.ts"]) file(resolve(root, name));
+ for (const name of ["pack.json", "release.json", "index.ts", "content/evidence.json"]) file(resolve(root, name));
+ directory(resolve(root, "controls"));
  const manifest = readJson(resolve(root, "pack.json"));
  const release = readJson(resolve(root, "release.json"));
  // The link generator does not execute pack code. The engine validates the real registry when it loads the link.
  validateStudioGatePack({ manifest, release, code: { instruments: {} } });
+ composeStudioGraph(readJson(resolve(root, "content/evidence.json")));
  const prefix = packSpecifiers(root, destination);
  return [
   `export { default as packManifest } from ${JSON.stringify(`${prefix.module}pack.json`)};`,
   `export { default as packRelease } from ${JSON.stringify(`${prefix.module}release.json`)};`,
+  `export { default as packEvidence } from ${JSON.stringify(`${prefix.module}content/evidence.json`)};`,
   'import { fileURLToPath } from "node:url";',
   `export function packRoot(): string { return fileURLToPath(new URL(${JSON.stringify(prefix.url)}, import.meta.url)); }`,
   `export { pack as packCode } from ${JSON.stringify(`${prefix.module}index.ts`)};`,
