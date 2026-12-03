@@ -1,6 +1,5 @@
 import { readFileSync, readdirSync } from "node:fs";
 import { join } from "node:path";
-import { fileURLToPath } from "node:url";
 import { z } from "zod";
 import { studioAgentRolesSchema } from "../../../../core/src/studio/agent-roles.ts";
 import { artifactRefSchema, creativeStationSchema, digestSchema, localIdSchema } from "../../../../core/src/studio/common.ts";
@@ -11,6 +10,7 @@ import type { OperationClass } from "../../../../core/src/operation-classes.ts";
 import type { StateTransaction } from "../production-state.ts";
 import { studioDigest, type StudioRuntime } from "./contract.ts";
 import type { StudioAddress } from "./controller-core.ts";
+import { packRoot } from "./pack-link.ts";
 import { loadStudioToolRegistry, type StudioToolRegistry } from "./tools.ts";
 
 export interface StudioTechniqueRegistry {
@@ -94,7 +94,6 @@ export type StudioTechniqueSelection =
   | { readonly kind: "selected"; readonly technique: StudioTechnique; readonly requirements: readonly TechniqueRequirement[]; readonly priceMicros: number }
   | { readonly kind: "held"; readonly reason: "no_technique"; readonly missing: string; readonly line: string; readonly requirements: readonly TechniqueRequirement[] };
 
-const CONTRACTS = fileURLToPath(new URL("../../../../../contracts/studio/", import.meta.url));
 function json(path: string): unknown {
   try { return JSON.parse(readFileSync(path, "utf8")) as unknown; }
   catch (error) { throw new Error(`${path}: ${error instanceof Error ? error.message : String(error)}`); }
@@ -181,7 +180,7 @@ export function readStudioTechniqueRegistry(directory: string, tools: StudioTool
 }
 let cached: StudioTechniqueRegistry | undefined;
 export function loadStudioTechniqueRegistry(): StudioTechniqueRegistry {
-  return (cached ??= readStudioTechniqueRegistry(CONTRACTS, loadStudioToolRegistry()));
+  return (cached ??= readStudioTechniqueRegistry(join(packRoot(), "content"), loadStudioToolRegistry()));
 }
 
 /** Admission enforces its guarantee; every other guarantee needs its own armed check. */
