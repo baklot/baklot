@@ -4,7 +4,7 @@
     "graphSha256": "b7adbc049a47261456dcb91c0371eb96a940bb20d159ade7b4350b977f327f91",
     "instruments": {
       "basic-plan-schema": {
-        "implementationDigest": "sha256:7713a0dc0ace0ad42be659a87cc6c809006eceecf2f0db7774e66d70bdce29f7",
+        "implementationDigest": "sha256:815073aa35555c61f7cda71e0ce3438a4db3153f47bce67b143631bc86a9d449",
         "controls": {
           "document": "sha256:9164fefe89e72ab15a4afaceae71ac68bd49aa293cb957a031f4e16df72533a5"
         }
