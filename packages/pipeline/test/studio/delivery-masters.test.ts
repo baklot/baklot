@@ -6,7 +6,10 @@ import type { Json } from "../../src/hosted/production-state.ts";
 import { readStudioArtifact, writeStudioArtifact } from "../../src/hosted/studio/artifact-store.ts";
 import { addStudioRecording } from "../../src/hosted/studio/audio/recordings.ts";
 import { ensureStudioTitle } from "../../src/hosted/studio/commission.ts";
-import { studioDigest } from "../../src/hosted/studio/contract.ts";
+import { studioDigest, studioHeadPath, studioProductionScope } from "../../src/hosted/studio/contract.ts";
+import { loadStudioRun, readStudioHead } from "../../src/hosted/studio/controller-core.ts";
+import { studioPipelineFor } from "../../src/hosted/studio/pipelines.ts";
+import { publishJsonValue } from "../../src/hosted/state-values.ts";
 import { readStudioProductionView } from "../../src/hosted/studio/controller.ts";
 import { runStudioMastersWork, studioMastersStart } from "../../src/hosted/studio/delivery/masters.ts";
 import { studioRecordingsOpen } from "../../src/hosted/studio/audio/recording-gate.ts";
@@ -121,6 +124,16 @@ describe("an audio-medium production", () => {
         content: content as unknown as Json, author: w.person, origin: "human_edit", summary: "The audio cut" }, { clock: AUDIO_CLOCK });
     }
     await rederiveStudioEditDecision(w.db, w.address, { clock: AUDIO_CLOCK });
+    // The recording fixture's short run is enough for intake, not the evaluator: give it the audio pipeline's stations.
+    const head = await readStudioHead(w.db, w.address);
+    if (!head) throw new Error("studio head missing");
+    const run = await loadStudioRun(w.db, w.address, head);
+    const pipeline = studioPipelineFor("audio");
+    const at = new Date(AUDIO_CLOCK()).toISOString();
+    const stations = pipeline.stations.map((station, index) => ({ slug: station.slug, status: index === 0 ? "locked" : "pending", lockedAt: index === 0 ? at : null, units: [] }));
+    const runRef = await publishJsonValue(w.db, studioProductionScope(w.address.accountId, w.address.productionId), "studio-run",
+      { ...run, run: { schemaVersion: 1, id: `run-${w.address.productionId}`, pipelineId: pipeline.id, status: "active", activeStationIndex: 1, stations, createdAt: at, updatedAt: at } } as unknown as Json);
+    await w.db.transaction(async (tx) => tx.set(studioHeadPath(w.address.accountId, w.address.productionId), { ...head, runRef }));
     const stateOf = async () => (await readStudioProductionView(w.db, w.address, STUDIO_GATE_RELEASE)).state;
     const edit = (await stateOf()).artifacts.get("edit-decision");
     if (!edit) throw new Error("edit decision missing");
