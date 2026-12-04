@@ -4,10 +4,10 @@ import { describe, expect, test } from "bun:test";
 import { BACKLOT_PROVIDER_CATALOG_ENTRY_SCHEMA_SHA256, validateCatalogEntry } from "../src/provider-catalog-entry.ts";
 import { readJson, repoPath, schemaIdOf, validatorFor } from "./contracts/harness.ts";
 
-/** Phase E contract A: the catalog entry mirror, pinned to contracts/provider-catalog/entry.schema.json. */
+/** Phase E contract A: the catalog entry mirror, pinned to contracts/catalog/entry.schema.json. */
 
-const SCHEMA = "contracts/provider-catalog/entry.schema.json";
-const FIXTURES = "contracts/provider-catalog/entry";
+const SCHEMA = "contracts/catalog/entry.schema.json";
+const FIXTURES = "contracts/catalog/entry";
 const KIE = "valid-kie-kling-3-0-video.json";
 
 type Obj = Record<string, unknown>;
@@ -39,14 +39,14 @@ describe("provider catalog entry mirror", () => {
     expect(invalidNames.length).toBeGreaterThan(0);
   });
 
-  test("the mirror accepts every valid fixture in contracts/provider-catalog/entry/", () => {
+  test("the mirror accepts every valid fixture in contracts/catalog/entry/", () => {
     for (const name of validNames) {
       const result = validateCatalogEntry(fixture(name));
       expect({ name, valid: result.valid }).toEqual({ name, valid: true });
     }
   });
 
-  test("the mirror rejects every invalid fixture in contracts/provider-catalog/entry/ that the schema rejects", () => {
+  test("the mirror rejects every invalid fixture in contracts/catalog/entry/ that the schema rejects", () => {
     const validate = validatorFor(schemaIdOf(SCHEMA));
     const schemaRejected = invalidNames.filter((name) => !validate(fixture(name)));
     expect(schemaRejected).toEqual(invalidNames);

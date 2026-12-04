@@ -1,0 +1,123 @@
+{
+  "schemaVersion": 1,
+  "provider": "sampleVoice",
+  "entries": [
+    {
+      "schemaVersion": 1,
+      "provider": "sampleVoice",
+      "model": "sample-voice-1",
+      "name": "sample-voice-1",
+      "identity": {
+        "unknown": true
+      },
+      "quoteRate": {
+        "unknown": true
+      },
+      "operationClasses": [
+        "scratch-narration",
+        "final-voice"
+      ],
+      "capabilities": {
+        "startFrame": {
+          "unknown": true
+        },
+        "endFrame": {
+          "unknown": true
+        },
+        "referenceImage": {
+          "unknown": true
+        },
+        "referenceVideo": {
+          "unknown": true
+        },
+        "nativeAudio": {
+          "unknown": true
+        },
+        "lipSync": {
+          "unknown": true
+        },
+        "seedControl": {
+          "unknown": true
+        },
+        "deterministic": {
+          "unknown": true
+        },
+        "textToVideo": {
+          "unknown": true
+        },
+        "imageToVideo": {
+          "unknown": true
+        },
+        "imageEdit": {
+          "unknown": true
+        },
+        "videoEdit": {
+          "unknown": true
+        },
+        "imageTo3d": {
+          "unknown": true
+        },
+        "textTo3d": {
+          "unknown": true
+        },
+        "readsImages": {
+          "unknown": true
+        },
+        "readsVideo": {
+          "unknown": true
+        },
+        "readsAudio": {
+          "unknown": true
+        },
+        "structuredOutput": {
+          "unknown": true
+        }
+      },
+      "limits": {
+        "durationSeconds": {
+          "unknown": true
+        },
+        "aspectRatios": {
+          "unknown": true
+        },
+        "resolutions": {
+          "unknown": true
+        },
+        "inputBytes": {
+          "unknown": true
+        },
+        "promptChars": {
+          "unknown": true
+        }
+      },
+      "outputHosts": {
+        "unknown": true
+      },
+      "rate": {
+        "requestsPerMinute": {
+          "unknown": true
+        },
+        "concurrentJobs": {
+          "unknown": true
+        }
+      },
+      "region": {
+        "unknown": true
+      },
+      "licence": {
+        "commercialUse": {
+          "unknown": true
+        }
+      },
+      "deprecation": {
+        "unknown": true
+      },
+      "listPrice": {
+        "unknown": true
+      },
+      "revision": "sha256:7943887ad7d1288313526478465b3c8d312d330599f8fb15ce059253eee461f4"
+    }
+  ],
+  "derivations": {},
+  "findings": []
+}

@@ -1,0 +1,115 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://backlot.local/contracts/catalog/catalog-file.schema.json",
+  "title": "Provider catalog file",
+  "description": "One provider's catalog: its entries (each validated by entry.schema.json), the derivation row that sources each fact with a value, and the findings that note a fact which stays unknown (09 sections 2.2 and 2.3; DISPATCH.md section 4.3, contract B).",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["schemaVersion", "provider", "entries", "derivations", "findings"],
+  "properties": {
+    "schemaVersion": {
+      "const": 1
+    },
+    "provider": {
+      "$ref": "https://backlot.local/contracts/studio/common.schema.json#/$defs/providerId"
+    },
+    "entries": {
+      "type": "array",
+      "minItems": 1,
+      "items": {
+        "$ref": "https://backlot.local/contracts/catalog/entry.schema.json"
+      }
+    },
+    "derivations": {
+      "type": "object",
+      "description": "Keyed by model. Every fact with a value has exactly one row here; an unknown fact has none. Each row names the source it was read from: a repository path, or a repository path and a JSON pointer into it.",
+      "additionalProperties": {
+        "type": "array",
+        "minItems": 1,
+        "items": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["fact", "from"],
+          "properties": {
+            "fact": {
+              "type": "string",
+              "pattern": "^(/[A-Za-z][A-Za-z0-9]*)+$"
+            },
+            "from": {
+              "type": "array",
+              "minItems": 1,
+              "items": {
+                "type": "string",
+                "pattern": "^[A-Za-z0-9_./@-]+(#(/[A-Za-z0-9_.-]+)+)?$"
+              }
+            }
+          }
+        }
+      }
+    },
+    "findings": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["model", "fact", "reason"],
+        "properties": {
+          "model": {
+            "$ref": "https://backlot.local/contracts/studio/common.schema.json#/$defs/nonEmptyString"
+          },
+          "fact": {
+            "type": "string",
+            "pattern": "^(/[A-Za-z][A-Za-z0-9]*)+$"
+          },
+          "reason": {
+            "$ref": "https://backlot.local/contracts/studio/common.schema.json#/$defs/nonEmptyString"
+          }
+        }
+      }
+    },
+    "withheld": {
+      "type": "array",
+      "description": "Rows of the provider's model list scanned and not listed, with why and the fields that decided it. A withheld model is never also an entry of the same file.",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["model", "reason", "from"],
+        "properties": {
+          "model": { "$ref": "https://backlot.local/contracts/studio/common.schema.json#/$defs/nonEmptyString" },
+          "reason": { "$ref": "https://backlot.local/contracts/studio/common.schema.json#/$defs/nonEmptyString" },
+          "from": { "type": "array", "minItems": 1, "items": { "type": "string", "pattern": "^[A-Za-z0-9_./@-]+(#(/[A-Za-z0-9_.-]+)+)?$" } }
+        }
+      }
+    },
+    "units": {
+      "type": "object",
+      "description": "Sourced unit prices a provider settles against (L52). Never used for admission (09 section 2.1). Optional.",
+      "additionalProperties": false,
+      "properties": {
+        "credit": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["value", "source"],
+          "properties": {
+            "value": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["amountMicroUsd", "unit"],
+              "properties": {
+                "amountMicroUsd": { "$ref": "https://backlot.local/contracts/studio/common.schema.json#/$defs/nonNegativeInteger" },
+                "unit": { "$ref": "https://backlot.local/contracts/studio/common.schema.json#/$defs/nonEmptyString" }
+              }
+            },
+            "source": {
+              "$ref": "https://backlot.local/contracts/studio/common.schema.json#/$defs/factSource",
+              "type": "object",
+              "description": "The common source closes the properties; a credit price cannot use the price index as its source.",
+              "additionalProperties": true,
+              "properties": { "kind": { "not": { "const": "price_index" } } }
+            }
+          }
+        }
+      }
+    }
+  }
+}

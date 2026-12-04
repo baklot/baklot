@@ -1,0 +1,795 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://backlot.local/contracts/catalog/entry.schema.json",
+  "title": "Provider catalog entry",
+  "description": "One model on one route, with each fact sourced or unknown (09 section 2.1). Every Fact<T> is either {value, source, parserVersion?} or {unknown: true}; an unknown fact is never a supported capability. A cross-item invariant (revision equals the digest of the entry without revision) is stated on revision and checked by the test.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "schemaVersion",
+    "provider",
+    "model",
+    "name",
+    "identity",
+    "quoteRate",
+    "operationClasses",
+    "capabilities",
+    "limits",
+    "outputHosts",
+    "rate",
+    "region",
+    "licence",
+    "deprecation",
+    "listPrice",
+    "revision"
+  ],
+  "properties": {
+    "schemaVersion": {
+      "const": 1
+    },
+    "provider": {
+      "$ref": "https://backlot.local/contracts/studio/common.schema.json#/$defs/providerId"
+    },
+    "model": {
+      "$ref": "https://backlot.local/contracts/studio/common.schema.json#/$defs/nonEmptyString"
+    },
+    "name": {
+      "$ref": "https://backlot.local/contracts/studio/common.schema.json#/$defs/nonEmptyString"
+    },
+    "identity": {
+      "description": "A comparison-family identity, sourced from the price index's comparison families (media) or from provider model lists that state the model's maker and the maker's model id (language). Unknown means this entry is its own model.",
+      "oneOf": [
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["value", "source"],
+          "properties": {
+            "value": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["id", "name"],
+              "properties": {
+                "id": { "$ref": "https://backlot.local/contracts/studio/common.schema.json#/$defs/nonEmptyString" },
+                "name": { "$ref": "https://backlot.local/contracts/studio/common.schema.json#/$defs/nonEmptyString" }
+              }
+            },
+            "source": {
+              "$ref": "https://backlot.local/contracts/studio/common.schema.json#/$defs/factSource",
+              "type": "object",
+              "description": "The common source closes the properties; identity requires a price-index or provider API source.",
+              "additionalProperties": true,
+              "properties": { "kind": { "enum": ["price_index", "provider_api"] } }
+            },
+            "parserVersion": { "$ref": "https://backlot.local/contracts/studio/common.schema.json#/$defs/nonEmptyString" }
+          }
+        },
+        { "$ref": "https://backlot.local/contracts/studio/common.schema.json#/$defs/unknownFact" }
+      ]
+    },
+    "quoteRate": {
+      "description": "The provider's published charge per unit for the request shape the studio sends; tier names that shape as the source row states it. Admission quotes a request from it as provider facts: the amount times the request's units, rounded up. unstated is not allowed here.",
+      "oneOf": [
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["value", "source"],
+          "properties": {
+            "value": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["amountMicroUsd", "unit", "tier"],
+              "properties": {
+                "amountMicroUsd": { "$ref": "https://backlot.local/contracts/studio/common.schema.json#/$defs/microUsd" },
+                "unit": {
+                  "$ref": "https://backlot.local/contracts/studio/common.schema.json#/$defs/priceUnit",
+                  "not": { "const": "unstated" }
+                },
+                "outputAmountMicroUsd": { "$ref": "https://backlot.local/contracts/studio/common.schema.json#/$defs/microUsd" },
+                "tier": { "$ref": "https://backlot.local/contracts/studio/common.schema.json#/$defs/nonEmptyString" }
+              }
+            },
+            "source": { "$ref": "https://backlot.local/contracts/catalog/entry.schema.json#/$defs/ordinarySource" },
+            "parserVersion": { "$ref": "https://backlot.local/contracts/studio/common.schema.json#/$defs/nonEmptyString" }
+          }
+        },
+        { "$ref": "https://backlot.local/contracts/studio/common.schema.json#/$defs/unknownFact" }
+      ]
+    },
+    "operationClasses": {
+      "type": "array",
+      "minItems": 1,
+      "uniqueItems": true,
+      "items": {
+        "$ref": "https://backlot.local/contracts/studio/common.schema.json#/$defs/operationClass"
+      }
+    },
+    "capabilities": {
+      "type": "object",
+      "description": "The capability names are the modelCapability enum in common.schema.json. The test checks that these keys equal that enum. A capability that is missing, or outside the enum, is rejected.",
+      "additionalProperties": false,
+      "required": [
+        "startFrame",
+        "endFrame",
+        "referenceImage",
+        "referenceVideo",
+        "nativeAudio",
+        "lipSync",
+        "seedControl",
+        "deterministic",
+        "textToVideo",
+        "imageToVideo",
+        "imageEdit",
+        "videoEdit",
+        "imageTo3d",
+        "textTo3d",
+        "readsImages",
+        "readsVideo",
+        "readsAudio",
+        "structuredOutput"
+      ],
+      "properties": {
+        "startFrame": {
+          "oneOf": [
+            {
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["value", "source"],
+              "properties": {
+                "value": { "type": "boolean" },
+                "source": { "$ref": "https://backlot.local/contracts/catalog/entry.schema.json#/$defs/ordinarySource" },
+                "parserVersion": { "$ref": "https://backlot.local/contracts/studio/common.schema.json#/$defs/nonEmptyString" }
+              }
+            },
+            { "$ref": "https://backlot.local/contracts/studio/common.schema.json#/$defs/unknownFact" }
+          ]
+        },
+        "endFrame": {
+          "oneOf": [
+            {
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["value", "source"],
+              "properties": {
+                "value": { "type": "boolean" },
+                "source": { "$ref": "https://backlot.local/contracts/catalog/entry.schema.json#/$defs/ordinarySource" },
+                "parserVersion": { "$ref": "https://backlot.local/contracts/studio/common.schema.json#/$defs/nonEmptyString" }
+              }
+            },
+            { "$ref": "https://backlot.local/contracts/studio/common.schema.json#/$defs/unknownFact" }
+          ]
+        },
+        "referenceImage": {
+          "oneOf": [
+            {
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["value", "source"],
+              "properties": {
+                "value": { "type": "boolean" },
+                "source": { "$ref": "https://backlot.local/contracts/catalog/entry.schema.json#/$defs/ordinarySource" },
+                "parserVersion": { "$ref": "https://backlot.local/contracts/studio/common.schema.json#/$defs/nonEmptyString" }
+              }
+            },
+            { "$ref": "https://backlot.local/contracts/studio/common.schema.json#/$defs/unknownFact" }
+          ]
+        },
+        "referenceVideo": {
+          "oneOf": [
+            {
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["value", "source"],
+              "properties": {
+                "value": { "type": "boolean" },
+                "source": { "$ref": "https://backlot.local/contracts/catalog/entry.schema.json#/$defs/ordinarySource" },
+                "parserVersion": { "$ref": "https://backlot.local/contracts/studio/common.schema.json#/$defs/nonEmptyString" }
+              }
+            },
+            { "$ref": "https://backlot.local/contracts/studio/common.schema.json#/$defs/unknownFact" }
+          ]
+        },
+        "nativeAudio": {
+          "oneOf": [
+            {
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["value", "source"],
+              "properties": {
+                "value": { "type": "boolean" },
+                "source": { "$ref": "https://backlot.local/contracts/catalog/entry.schema.json#/$defs/ordinarySource" },
+                "parserVersion": { "$ref": "https://backlot.local/contracts/studio/common.schema.json#/$defs/nonEmptyString" }
+              }
+            },
+            { "$ref": "https://backlot.local/contracts/studio/common.schema.json#/$defs/unknownFact" }
+          ]
+        },
+        "lipSync": {
+          "oneOf": [
+            {
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["value", "source"],
+              "properties": {
+                "value": { "type": "boolean" },
+                "source": { "$ref": "https://backlot.local/contracts/catalog/entry.schema.json#/$defs/ordinarySource" },
+                "parserVersion": { "$ref": "https://backlot.local/contracts/studio/common.schema.json#/$defs/nonEmptyString" }
+              }
+            },
+            { "$ref": "https://backlot.local/contracts/studio/common.schema.json#/$defs/unknownFact" }
+          ]
+        },
+        "seedControl": {
+          "oneOf": [
+            {
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["value", "source"],
+              "properties": {
+                "value": { "type": "boolean" },
+                "source": { "$ref": "https://backlot.local/contracts/catalog/entry.schema.json#/$defs/ordinarySource" },
+                "parserVersion": { "$ref": "https://backlot.local/contracts/studio/common.schema.json#/$defs/nonEmptyString" }
+              }
+            },
+            { "$ref": "https://backlot.local/contracts/studio/common.schema.json#/$defs/unknownFact" }
+          ]
+        },
+        "deterministic": {
+          "oneOf": [
+            {
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["value", "source"],
+              "properties": {
+                "value": { "type": "boolean" },
+                "source": { "$ref": "https://backlot.local/contracts/catalog/entry.schema.json#/$defs/ordinarySource" },
+                "parserVersion": { "$ref": "https://backlot.local/contracts/studio/common.schema.json#/$defs/nonEmptyString" }
+              }
+            },
+            { "$ref": "https://backlot.local/contracts/studio/common.schema.json#/$defs/unknownFact" }
+          ]
+        },
+        "textToVideo": {
+          "oneOf": [
+            {
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["value", "source"],
+              "properties": {
+                "value": { "type": "boolean" },
+                "source": { "$ref": "https://backlot.local/contracts/catalog/entry.schema.json#/$defs/ordinarySource" },
+                "parserVersion": { "$ref": "https://backlot.local/contracts/studio/common.schema.json#/$defs/nonEmptyString" }
+              }
+            },
+            { "$ref": "https://backlot.local/contracts/studio/common.schema.json#/$defs/unknownFact" }
+          ]
+        },
+        "imageToVideo": {
+          "oneOf": [
+            {
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["value", "source"],
+              "properties": {
+                "value": { "type": "boolean" },
+                "source": { "$ref": "https://backlot.local/contracts/catalog/entry.schema.json#/$defs/ordinarySource" },
+                "parserVersion": { "$ref": "https://backlot.local/contracts/studio/common.schema.json#/$defs/nonEmptyString" }
+              }
+            },
+            { "$ref": "https://backlot.local/contracts/studio/common.schema.json#/$defs/unknownFact" }
+          ]
+        },
+        "imageEdit": { "$ref": "https://backlot.local/contracts/catalog/entry.schema.json#/$defs/booleanFact" },
+        "videoEdit": { "$ref": "https://backlot.local/contracts/catalog/entry.schema.json#/$defs/booleanFact" },
+        "imageTo3d": { "$ref": "https://backlot.local/contracts/catalog/entry.schema.json#/$defs/booleanFact" },
+        "textTo3d": { "$ref": "https://backlot.local/contracts/catalog/entry.schema.json#/$defs/booleanFact" },
+        "readsImages": { "$ref": "https://backlot.local/contracts/catalog/entry.schema.json#/$defs/booleanFact" },
+        "readsVideo": { "$ref": "https://backlot.local/contracts/catalog/entry.schema.json#/$defs/booleanFact" },
+        "readsAudio": { "$ref": "https://backlot.local/contracts/catalog/entry.schema.json#/$defs/booleanFact" },
+        "structuredOutput": { "$ref": "https://backlot.local/contracts/catalog/entry.schema.json#/$defs/booleanFact" }
+      }
+    },
+    "limits": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["durationSeconds", "aspectRatios", "resolutions", "inputBytes", "promptChars"],
+      "properties": {
+        "durationSeconds": {
+          "oneOf": [
+            {
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["value", "source"],
+              "properties": {
+                "value": {
+                  "type": "object",
+                  "description": "min is not above max; a cross-field rule the test checks.",
+                  "additionalProperties": false,
+                  "required": ["min", "max"],
+                  "properties": {
+                    "min": { "$ref": "https://backlot.local/contracts/studio/common.schema.json#/$defs/positiveInteger" },
+                    "max": { "$ref": "https://backlot.local/contracts/studio/common.schema.json#/$defs/positiveInteger" }
+                  }
+                },
+                "source": { "$ref": "https://backlot.local/contracts/catalog/entry.schema.json#/$defs/ordinarySource" },
+                "parserVersion": { "$ref": "https://backlot.local/contracts/studio/common.schema.json#/$defs/nonEmptyString" }
+              }
+            },
+            { "$ref": "https://backlot.local/contracts/studio/common.schema.json#/$defs/unknownFact" }
+          ]
+        },
+        "aspectRatios": {
+          "oneOf": [
+            {
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["value", "source"],
+              "properties": {
+                "value": {
+                  "type": "array",
+                  "minItems": 1,
+                  "uniqueItems": true,
+                  "items": { "$ref": "https://backlot.local/contracts/studio/common.schema.json#/$defs/aspectRatio" }
+                },
+                "source": { "$ref": "https://backlot.local/contracts/catalog/entry.schema.json#/$defs/ordinarySource" },
+                "parserVersion": { "$ref": "https://backlot.local/contracts/studio/common.schema.json#/$defs/nonEmptyString" }
+              }
+            },
+            { "$ref": "https://backlot.local/contracts/studio/common.schema.json#/$defs/unknownFact" }
+          ]
+        },
+        "resolutions": {
+          "oneOf": [
+            {
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["value", "source"],
+              "properties": {
+                "value": {
+                  "type": "array",
+                  "minItems": 1,
+                  "uniqueItems": true,
+                  "items": { "$ref": "https://backlot.local/contracts/studio/common.schema.json#/$defs/resolution" }
+                },
+                "source": { "$ref": "https://backlot.local/contracts/catalog/entry.schema.json#/$defs/ordinarySource" },
+                "parserVersion": { "$ref": "https://backlot.local/contracts/studio/common.schema.json#/$defs/nonEmptyString" }
+              }
+            },
+            { "$ref": "https://backlot.local/contracts/studio/common.schema.json#/$defs/unknownFact" }
+          ]
+        },
+        "inputBytes": {
+          "oneOf": [
+            {
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["value", "source"],
+              "properties": {
+                "value": { "$ref": "https://backlot.local/contracts/studio/common.schema.json#/$defs/nonNegativeInteger" },
+                "source": { "$ref": "https://backlot.local/contracts/catalog/entry.schema.json#/$defs/ordinarySource" },
+                "parserVersion": { "$ref": "https://backlot.local/contracts/studio/common.schema.json#/$defs/nonEmptyString" }
+              }
+            },
+            { "$ref": "https://backlot.local/contracts/studio/common.schema.json#/$defs/unknownFact" }
+          ]
+        },
+        "promptChars": {
+          "oneOf": [
+            {
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["value", "source"],
+              "properties": {
+                "value": { "$ref": "https://backlot.local/contracts/studio/common.schema.json#/$defs/nonNegativeInteger" },
+                "source": { "$ref": "https://backlot.local/contracts/catalog/entry.schema.json#/$defs/ordinarySource" },
+                "parserVersion": { "$ref": "https://backlot.local/contracts/studio/common.schema.json#/$defs/nonEmptyString" }
+              }
+            },
+            { "$ref": "https://backlot.local/contracts/studio/common.schema.json#/$defs/unknownFact" }
+          ]
+        }
+      }
+    },
+    "outputHosts": {
+      "oneOf": [
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["value", "source"],
+          "properties": {
+            "value": {
+              "type": "array",
+              "minItems": 1,
+              "uniqueItems": true,
+              "items": {
+                "type": "string",
+                "pattern": "^[a-z0-9]([a-z0-9-]*[a-z0-9])?(\\.[a-z0-9]([a-z0-9-]*[a-z0-9])?)+$"
+              }
+            },
+            "source": { "$ref": "https://backlot.local/contracts/catalog/entry.schema.json#/$defs/ordinarySource" },
+            "parserVersion": { "$ref": "https://backlot.local/contracts/studio/common.schema.json#/$defs/nonEmptyString" }
+          }
+        },
+        { "$ref": "https://backlot.local/contracts/studio/common.schema.json#/$defs/unknownFact" }
+      ]
+    },
+    "rate": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["requestsPerMinute", "concurrentJobs"],
+      "properties": {
+        "requestsPerMinute": {
+          "oneOf": [
+            {
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["value", "source"],
+              "properties": {
+                "value": { "type": "number", "minimum": 0 },
+                "source": { "$ref": "https://backlot.local/contracts/catalog/entry.schema.json#/$defs/ordinarySource" },
+                "parserVersion": { "$ref": "https://backlot.local/contracts/studio/common.schema.json#/$defs/nonEmptyString" }
+              }
+            },
+            { "$ref": "https://backlot.local/contracts/studio/common.schema.json#/$defs/unknownFact" }
+          ]
+        },
+        "concurrentJobs": {
+          "oneOf": [
+            {
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["value", "source"],
+              "properties": {
+                "value": { "type": "number", "minimum": 0 },
+                "source": { "$ref": "https://backlot.local/contracts/catalog/entry.schema.json#/$defs/ordinarySource" },
+                "parserVersion": { "$ref": "https://backlot.local/contracts/studio/common.schema.json#/$defs/nonEmptyString" }
+              }
+            },
+            { "$ref": "https://backlot.local/contracts/studio/common.schema.json#/$defs/unknownFact" }
+          ]
+        }
+      }
+    },
+    "region": {
+      "oneOf": [
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["value", "source"],
+          "properties": {
+            "value": {
+              "type": "array",
+              "minItems": 1,
+              "uniqueItems": true,
+              "items": { "$ref": "https://backlot.local/contracts/studio/common.schema.json#/$defs/nonEmptyString" }
+            },
+            "source": { "$ref": "https://backlot.local/contracts/catalog/entry.schema.json#/$defs/ordinarySource" },
+            "parserVersion": { "$ref": "https://backlot.local/contracts/studio/common.schema.json#/$defs/nonEmptyString" }
+          }
+        },
+        { "$ref": "https://backlot.local/contracts/studio/common.schema.json#/$defs/unknownFact" }
+      ]
+    },
+    "licence": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["commercialUse"],
+      "properties": {
+        "commercialUse": {
+          "oneOf": [
+            {
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["value", "source"],
+              "properties": {
+                "value": { "type": "string", "enum": ["allowed", "prohibited"] },
+                "source": {
+                  "oneOf": [
+                    { "$ref": "https://backlot.local/contracts/catalog/entry.schema.json#/$defs/ordinarySource" },
+                    {
+                      "type": "object",
+                      "additionalProperties": false,
+                      "required": ["kind", "observedAt", "basis", "decision"],
+                      "properties": {
+                        "kind": { "const": "owner_decision" },
+                        "observedAt": {
+                          "anyOf": [
+                            { "$ref": "https://backlot.local/contracts/studio/common.schema.json#/$defs/date" },
+                            { "$ref": "https://backlot.local/contracts/studio/common.schema.json#/$defs/timestamp" }
+                          ]
+                        },
+                        "basis": { "type": "string", "enum": ["published_terms", "owner_accepted_terms_silent"] },
+                        "decision": { "type": "string", "pattern": "^docs/decisions/[^#\\s]+\\.md#[A-Za-z0-9-]+$" }
+                      }
+                    }
+                  ]
+                },
+                "parserVersion": { "$ref": "https://backlot.local/contracts/studio/common.schema.json#/$defs/nonEmptyString" }
+              }
+            },
+            { "$ref": "https://backlot.local/contracts/studio/common.schema.json#/$defs/unknownFact" }
+          ]
+        },
+        "inputTraining": {
+          "oneOf": [
+            {
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["value", "source"],
+              "properties": {
+                "value": { "type": "string", "enum": ["not_used", "used_unless_opted_out", "used"] },
+                "source": { "$ref": "https://backlot.local/contracts/catalog/entry.schema.json#/$defs/ordinarySource" },
+                "parserVersion": { "$ref": "https://backlot.local/contracts/studio/common.schema.json#/$defs/nonEmptyString" }
+              }
+            },
+            { "$ref": "https://backlot.local/contracts/studio/common.schema.json#/$defs/unknownFact" }
+          ]
+        },
+        "termsUrl": {
+          "type": "string",
+          "pattern": "^https://"
+        },
+        "termsDigest": {
+          "$ref": "https://backlot.local/contracts/studio/common.schema.json#/$defs/digest"
+        }
+      },
+      "allOf": [
+        {
+          "if": {
+            "type": "object",
+            "required": ["commercialUse"],
+            "properties": {
+              "commercialUse": {
+                "type": "object",
+                "required": ["source"],
+                "properties": {
+                  "source": {
+                    "type": "object",
+                    "required": ["basis"],
+                    "properties": { "basis": { "const": "published_terms" } }
+                  }
+                }
+              }
+            }
+          },
+          "then": {
+            "type": "object",
+            "description": "A condition over the licence object, whose own schema closes its properties.",
+            "additionalProperties": true,
+            "required": ["termsUrl", "termsDigest"],
+            "properties": { "termsUrl": { "type": "string" }, "termsDigest": { "type": "string" } }
+          }
+        }
+      ]
+    },
+    "deprecation": {
+      "oneOf": [
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["value", "source"],
+          "properties": {
+            "value": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["status"],
+              "properties": {
+                "status": { "type": "string", "enum": ["active", "deprecated", "removed"] },
+                "date": { "$ref": "https://backlot.local/contracts/studio/common.schema.json#/$defs/date" }
+              }
+            },
+            "source": { "$ref": "https://backlot.local/contracts/catalog/entry.schema.json#/$defs/ordinarySource" },
+            "parserVersion": { "$ref": "https://backlot.local/contracts/studio/common.schema.json#/$defs/nonEmptyString" }
+          }
+        },
+        { "$ref": "https://backlot.local/contracts/studio/common.schema.json#/$defs/unknownFact" }
+      ]
+    },
+    "listPrice": {
+      "description": "For display only. Never used for admission (09 section 2.1).",
+      "oneOf": [
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["value", "source"],
+          "properties": {
+            "value": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["amountMicroUsd", "unit"],
+              "properties": {
+                "amountMicroUsd": { "$ref": "https://backlot.local/contracts/studio/common.schema.json#/$defs/microUsd" },
+                "unit": { "$ref": "https://backlot.local/contracts/studio/common.schema.json#/$defs/priceUnit" },
+                "outputAmountMicroUsd": { "$ref": "https://backlot.local/contracts/studio/common.schema.json#/$defs/microUsd" }
+              },
+              "allOf": [
+                {
+                  "if": { "type": "object", "required": ["unit"], "properties": { "unit": { "const": "per_million_input_tokens" } } },
+                  "then": {
+                    "type": "object",
+                    "description": "The value schema closes the properties; token input prices also require an output price.",
+                    "additionalProperties": true,
+                    "required": ["outputAmountMicroUsd"],
+                    "properties": { "outputAmountMicroUsd": { "$ref": "https://backlot.local/contracts/studio/common.schema.json#/$defs/microUsd" } }
+                  }
+                }
+              ]
+            },
+            "source": { "$ref": "https://backlot.local/contracts/catalog/entry.schema.json#/$defs/ordinarySource" },
+            "parserVersion": { "$ref": "https://backlot.local/contracts/studio/common.schema.json#/$defs/nonEmptyString" }
+          }
+        },
+        { "$ref": "https://backlot.local/contracts/studio/common.schema.json#/$defs/unknownFact" }
+      ]
+    },
+    "language": {
+      "type": "object",
+      "description": "Present exactly when the entry has an operation class in the language category; a cross-field rule the mirror test and the runtime verifier check.",
+      "additionalProperties": false,
+      "required": ["protocols", "inputModalities", "outputModalities", "contextTokens", "inputTokens", "outputTokens", "rateCard", "actualRateCard"],
+      "properties": {
+        "protocols": { "description": "The request formats the source names for this model, verbatim and in source order.", "$ref": "https://backlot.local/contracts/catalog/entry.schema.json#/$defs/stringListFact" },
+        "inputModalities": { "description": "The inputs the source names, verbatim.", "$ref": "https://backlot.local/contracts/catalog/entry.schema.json#/$defs/stringListFact" },
+        "outputModalities": { "description": "The outputs the source names, verbatim.", "$ref": "https://backlot.local/contracts/catalog/entry.schema.json#/$defs/stringListFact" },
+        "contextTokens": { "description": "The context window or context length the source states.", "oneOf": [{ "$ref": "https://backlot.local/contracts/catalog/entry.schema.json#/$defs/positiveIntegerFact" }, { "$ref": "https://backlot.local/contracts/studio/common.schema.json#/$defs/unknownFact" }] },
+        "inputTokens": { "description": "The largest input the source states, when it states one apart from the context.", "oneOf": [{ "$ref": "https://backlot.local/contracts/catalog/entry.schema.json#/$defs/positiveIntegerFact" }, { "$ref": "https://backlot.local/contracts/studio/common.schema.json#/$defs/unknownFact" }] },
+        "outputTokens": { "description": "The largest output the source states.", "oneOf": [{ "$ref": "https://backlot.local/contracts/catalog/entry.schema.json#/$defs/positiveIntegerFact" }, { "$ref": "https://backlot.local/contracts/studio/common.schema.json#/$defs/unknownFact" }] },
+        "rateCard": { "description": "The listed token rates, micro-USD per million tokens. Never read by admission.", "oneOf": [{ "type": "object", "additionalProperties": false, "required": ["value", "source"], "properties": { "value": { "$ref": "https://backlot.local/contracts/catalog/entry.schema.json#/$defs/rateCardValue" }, "source": { "$ref": "https://backlot.local/contracts/catalog/entry.schema.json#/$defs/ordinarySource" } } }, { "$ref": "https://backlot.local/contracts/studio/common.schema.json#/$defs/unknownFact" }] },
+        "actualRateCard": { "description": "A second card the source lists beside the first (Atlas Cloud's price.actual), with the row's raw price.discount. Which card a request is charged at is not documented. Never read by admission.", "oneOf": [{ "type": "object", "additionalProperties": false, "required": ["value", "source"], "properties": { "value": { "$ref": "https://backlot.local/contracts/catalog/entry.schema.json#/$defs/actualRateCardValue" }, "source": { "$ref": "https://backlot.local/contracts/catalog/entry.schema.json#/$defs/ordinarySource" } } }, { "$ref": "https://backlot.local/contracts/studio/common.schema.json#/$defs/unknownFact" }] }
+      }
+    },
+    "mediaInputRates": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "image": { "$ref": "https://backlot.local/contracts/catalog/entry.schema.json#/$defs/mediaInputRateFact" },
+        "video": { "$ref": "https://backlot.local/contracts/catalog/entry.schema.json#/$defs/mediaInputRateFact" },
+        "audio": { "$ref": "https://backlot.local/contracts/catalog/entry.schema.json#/$defs/mediaInputRateFact" }
+      }
+    },
+    "meshWhiteRate": { "$ref": "https://backlot.local/contracts/catalog/entry.schema.json#/$defs/positiveIntegerFact" },
+    "meshTexturedMultiplier": { "$ref": "https://backlot.local/contracts/catalog/entry.schema.json#/$defs/positiveNumberFact" },
+    "requestShape": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "editInput": { "$ref": "https://backlot.local/contracts/catalog/entry.schema.json#/$defs/booleanFact" },
+        "editArea": { "$ref": "https://backlot.local/contracts/catalog/entry.schema.json#/$defs/booleanFact" },
+        "instrumental": { "$ref": "https://backlot.local/contracts/catalog/entry.schema.json#/$defs/booleanFact" },
+        "untextured": { "$ref": "https://backlot.local/contracts/catalog/entry.schema.json#/$defs/booleanFact" },
+        "maxImages": { "$ref": "https://backlot.local/contracts/catalog/entry.schema.json#/$defs/positiveIntegerFact" },
+        "voiceModel": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["value", "source"],
+          "properties": {
+            "value": { "$ref": "https://backlot.local/contracts/studio/common.schema.json#/$defs/nonEmptyString" },
+            "source": { "$ref": "https://backlot.local/contracts/catalog/entry.schema.json#/$defs/ordinarySource" }
+          }
+        }
+      }
+    },
+    "revision": {
+      "$ref": "https://backlot.local/contracts/studio/common.schema.json#/$defs/digest",
+      "description": "Digest of the entry without revision (canonicalDigest). A cross-item invariant that JSON Schema cannot state; the test checks it for every real entry."
+    }
+  },
+  "$defs": {
+    "stringListFact": {
+      "oneOf": [
+        { "type": "object", "additionalProperties": false, "required": ["value", "source"], "properties": {
+          "value": { "type": "array", "minItems": 1, "uniqueItems": true, "items": { "$ref": "https://backlot.local/contracts/studio/common.schema.json#/$defs/nonEmptyString" } },
+          "source": { "$ref": "https://backlot.local/contracts/catalog/entry.schema.json#/$defs/ordinarySource" }
+        } },
+        { "$ref": "https://backlot.local/contracts/studio/common.schema.json#/$defs/unknownFact" }
+      ]
+    },
+    "rateCardValue": {
+      "description": "Rates in micro-USD per million tokens. A stated zero is 0; an unstated rate is absent. Both input and output rates must be stated.",
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["inputMicros", "outputMicros"],
+      "properties": {
+        "inputMicros": { "$ref": "https://backlot.local/contracts/studio/common.schema.json#/$defs/microUsd" },
+        "outputMicros": { "$ref": "https://backlot.local/contracts/studio/common.schema.json#/$defs/microUsd" },
+        "cacheMicros": { "$ref": "https://backlot.local/contracts/studio/common.schema.json#/$defs/microUsd" },
+        "cacheCreationMicros": { "$ref": "https://backlot.local/contracts/studio/common.schema.json#/$defs/microUsd" },
+        "cacheCreation1hMicros": { "$ref": "https://backlot.local/contracts/studio/common.schema.json#/$defs/microUsd" },
+        "inputAudioMicros": { "$ref": "https://backlot.local/contracts/studio/common.schema.json#/$defs/microUsd" },
+        "cacheAudioMicros": { "$ref": "https://backlot.local/contracts/studio/common.schema.json#/$defs/microUsd" },
+        "inputImageMicros": { "$ref": "https://backlot.local/contracts/studio/common.schema.json#/$defs/microUsd" },
+        "outputImageMicros": { "$ref": "https://backlot.local/contracts/studio/common.schema.json#/$defs/microUsd" },
+        "promptThresholds": { "type": "array", "minItems": 1, "items": { "type": "object", "additionalProperties": false, "required": ["threshold", "inputMicros", "outputMicros"], "properties": {
+          "threshold": { "description": "The input token count the source names for this tier.", "$ref": "https://backlot.local/contracts/studio/common.schema.json#/$defs/positiveInteger" },
+          "inputMicros": { "$ref": "https://backlot.local/contracts/studio/common.schema.json#/$defs/microUsd" },
+          "outputMicros": { "$ref": "https://backlot.local/contracts/studio/common.schema.json#/$defs/microUsd" },
+          "cacheMicros": { "$ref": "https://backlot.local/contracts/studio/common.schema.json#/$defs/microUsd" },
+          "cacheCreationMicros": { "$ref": "https://backlot.local/contracts/studio/common.schema.json#/$defs/microUsd" },
+          "cacheCreation1hMicros": { "$ref": "https://backlot.local/contracts/studio/common.schema.json#/$defs/microUsd" }
+        } } }
+      }
+    },
+    "actualRateCardValue": {
+      "description": "The second card and the row's raw discount. What the discount means beside a language card is not documented.",
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["inputMicros", "outputMicros"],
+      "properties": {
+        "inputMicros": { "$ref": "https://backlot.local/contracts/studio/common.schema.json#/$defs/microUsd" },
+        "outputMicros": { "$ref": "https://backlot.local/contracts/studio/common.schema.json#/$defs/microUsd" },
+        "cacheMicros": { "$ref": "https://backlot.local/contracts/studio/common.schema.json#/$defs/microUsd" },
+        "cacheCreationMicros": { "$ref": "https://backlot.local/contracts/studio/common.schema.json#/$defs/microUsd" },
+        "cacheCreation1hMicros": { "$ref": "https://backlot.local/contracts/studio/common.schema.json#/$defs/microUsd" },
+        "inputAudioMicros": { "$ref": "https://backlot.local/contracts/studio/common.schema.json#/$defs/microUsd" },
+        "cacheAudioMicros": { "$ref": "https://backlot.local/contracts/studio/common.schema.json#/$defs/microUsd" },
+        "inputImageMicros": { "$ref": "https://backlot.local/contracts/studio/common.schema.json#/$defs/microUsd" },
+        "outputImageMicros": { "$ref": "https://backlot.local/contracts/studio/common.schema.json#/$defs/microUsd" },
+        "promptThresholds": { "type": "array", "minItems": 1, "items": { "type": "object", "additionalProperties": false, "required": ["threshold", "inputMicros", "outputMicros"], "properties": {
+          "threshold": { "description": "The input token count the source names for this tier.", "$ref": "https://backlot.local/contracts/studio/common.schema.json#/$defs/positiveInteger" },
+          "inputMicros": { "$ref": "https://backlot.local/contracts/studio/common.schema.json#/$defs/microUsd" },
+          "outputMicros": { "$ref": "https://backlot.local/contracts/studio/common.schema.json#/$defs/microUsd" },
+          "cacheMicros": { "$ref": "https://backlot.local/contracts/studio/common.schema.json#/$defs/microUsd" },
+          "cacheCreationMicros": { "$ref": "https://backlot.local/contracts/studio/common.schema.json#/$defs/microUsd" },
+          "cacheCreation1hMicros": { "$ref": "https://backlot.local/contracts/studio/common.schema.json#/$defs/microUsd" }
+        } } },
+        "discount": { "description": "The row's price.discount, copied as an integer when present; no meaning is claimed for it beside a language card.", "$ref": "https://backlot.local/contracts/studio/common.schema.json#/$defs/nonNegativeInteger" }
+      }
+    },
+    "positiveIntegerFact": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["value", "source"],
+      "properties": {
+        "value": { "$ref": "https://backlot.local/contracts/studio/common.schema.json#/$defs/positiveInteger" },
+        "source": { "$ref": "https://backlot.local/contracts/catalog/entry.schema.json#/$defs/ordinarySource" }
+      }
+    },
+    "positiveNumberFact": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["value", "source"],
+      "properties": {
+        "value": { "type": "number", "exclusiveMinimum": 0, "maximum": 9007199254740991 },
+        "source": { "$ref": "https://backlot.local/contracts/catalog/entry.schema.json#/$defs/ordinarySource" }
+      }
+    },
+    "mediaInputRateFact": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["value", "source"],
+      "properties": {
+        "value": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["inputMicros", "cachedInputMicros"],
+          "properties": {
+            "inputMicros": { "$ref": "https://backlot.local/contracts/studio/common.schema.json#/$defs/microUsd" },
+            "cachedInputMicros": { "anyOf": [{ "$ref": "https://backlot.local/contracts/studio/common.schema.json#/$defs/microUsd" }, { "type": "null" }] }
+          }
+        },
+        "source": { "$ref": "https://backlot.local/contracts/catalog/entry.schema.json#/$defs/ordinarySource" }
+      }
+    },
+    "ordinarySource": {
+      "$ref": "https://backlot.local/contracts/studio/common.schema.json#/$defs/factSource",
+      "type": "object",
+      "description": "This constraint inspects the kind; the common source closes the remaining properties.",
+      "additionalProperties": true,
+      "properties": { "kind": { "not": { "const": "price_index" } } }
+    },
+    "booleanFact": {
+      "oneOf": [
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["value", "source"],
+          "properties": {
+            "value": { "type": "boolean" },
+            "source": { "$ref": "https://backlot.local/contracts/catalog/entry.schema.json#/$defs/ordinarySource" },
+            "parserVersion": { "$ref": "https://backlot.local/contracts/studio/common.schema.json#/$defs/nonEmptyString" }
+          }
+        },
+        { "$ref": "https://backlot.local/contracts/studio/common.schema.json#/$defs/unknownFact" }
+      ]
+    }
+  }
+}

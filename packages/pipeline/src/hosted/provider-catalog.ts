@@ -13,7 +13,7 @@ import { packRoot } from "./studio/pack-link.ts";
  * exactly one derivation. Nothing here defaults a fact: a fact that is not sourced is unknown.
  */
 
-/** Every fact a catalog entry carries, as a JSON pointer inside the entry. Equal to FACT_POINTERS in scripts/provider-catalog/generate.ts. */
+/** Every fact a catalog entry carries, as a JSON pointer inside the entry. Equal to FACT_POINTERS in the house catalog generator (packs/house/catalog/build/generate.ts). */
 export const KNOWN_FACT_POINTERS: readonly string[] = [
   "/identity",
   "/quoteRate",
@@ -52,7 +52,8 @@ export const KNOWN_FACT_POINTERS: readonly string[] = [
   "/requestShape/voiceModel",
 ];
 
-const CATALOG_FILE_PATTERN = /^contracts\/provider-catalog\/catalog\/([a-z][A-Za-z0-9]*)\.json$/;
+/** A catalog file as the lock and the loader name it: relative to the pack's catalog folder, whatever the pack's id or location. */
+const CATALOG_FILE_PATTERN = /^catalog\/([a-z][A-Za-z0-9]*)\.json$/;
 const SHA256 = /^sha256:[a-f0-9]{64}$/;
 const POINTER = /^(\/[A-Za-z][A-Za-z0-9]*)+$/;
 const FROM = /^[A-Za-z0-9_./@-]+(#(\/[A-Za-z0-9_.-]+)+)?$/;
@@ -116,7 +117,7 @@ const lockPins = z.record(z.string().regex(/^[A-Za-z0-9_./-]+$/), z.string().reg
 const catalogLockMirror = z.object({
   schemaVersion: z.literal(1),
   catalogRevision: z.string().regex(SHA256),
-  generator: z.literal("scripts/provider-catalog/generate.ts"),
+  generator: z.literal("scripts/catalog/lock.ts"),
   schemas: lockPins,
   inputs: lockPins,
   files: lockPins,
@@ -180,7 +181,7 @@ function readCatalogFiles(root: string, lock: CatalogLock): Readonly<Record<stri
   const files: Record<string, unknown> = Object.create(null) as Record<string, unknown>;
   for (const name of names.sort(byteOrder)) {
     if (!name.endsWith(".json")) continue;
-    const key = `contracts/provider-catalog/catalog/${name}`;
+    const key = `catalog/${name}`;
     const match = CATALOG_FILE_PATTERN.exec(key);
     if (match === null) fail(`${resolve(directory, name)} is not a catalog file path`);
     const provider = match[1]!;
@@ -253,12 +254,12 @@ function verifyDerivations(entry: CatalogEntry, rows: readonly { readonly fact: 
 }
 
 /**
- * Verifies a set of generated catalog files and returns the catalog. Throws on any mismatch: a file that fails the mirror,
- * an entry that fails the E0 mirror, an entry revision or the catalog revision that does not recompute, a fact with a value
- * and no single derivation, or a derivation or finding that names a fact with no value.
- * Without an explicit revision, verification uses the linked pack's declared catalog revision.
+ * Checks a set of catalog files, keyed `catalog/<provider>.json`, and returns the catalog with the revision they compute. Throws on
+ * any mismatch: a file that fails the mirror, an entry that fails the E0 mirror, an entry revision that does not recompute, a fact
+ * with a value and no single derivation, or a derivation or finding that names a fact with no value. It does not compare the
+ * revision with a lock; scripts/catalog/lock.ts uses it to read the revision it pins.
  */
-export function verifyProviderCatalog(files: Readonly<Record<string, unknown>>, declaredRevision?: string): ProviderCatalog {
+export function checkProviderCatalog(files: Readonly<Record<string, unknown>>): ProviderCatalog {
   const paths = Object.keys(files).sort(byteOrder);
   if (paths.length === 0) fail("no catalog files");
   const entries: CatalogEntry[] = [];
@@ -310,8 +311,6 @@ export function verifyProviderCatalog(files: Readonly<Record<string, unknown>>, 
     schemaVersion: 1,
     entries: sorted.map((entry) => ({ provider: entry.provider, model: entry.model, revision: entry.revision })),
   });
-  const expectedRevision = declaredRevision ?? readCatalogLock(packRoot()).catalogRevision;
-  if (revision !== expectedRevision) fail(`catalog revision ${revision} does not equal the declared ${expectedRevision}`);
   const byKey = new Map(sorted.map((entry) => [`${entry.provider}\u0000${entry.model}`, entry] as const));
   return {
     revision,
@@ -319,6 +318,17 @@ export function verifyProviderCatalog(files: Readonly<Record<string, unknown>>, 
     entry: (provider, model) => byKey.get(`${provider}\u0000${model}`),
     forClass: (operationClass) => sorted.filter((entry) => entry.operationClasses.includes(operationClass)),
   };
+}
+
+/**
+ * Verifies a set of catalog files and returns the catalog. As checkProviderCatalog, and the revision must equal the declared one.
+ * Without an explicit revision, verification uses the linked pack's declared catalog revision.
+ */
+export function verifyProviderCatalog(files: Readonly<Record<string, unknown>>, declaredRevision?: string): ProviderCatalog {
+  const catalog = checkProviderCatalog(files);
+  const expectedRevision = declaredRevision ?? readCatalogLock(packRoot()).catalogRevision;
+  if (catalog.revision !== expectedRevision) fail(`catalog revision ${catalog.revision} does not equal the declared ${expectedRevision}`);
+  return catalog;
 }
 
 let loaded: { readonly catalog: ProviderCatalog; readonly files: Readonly<Record<string, unknown>> } | undefined;
@@ -347,7 +357,7 @@ export interface UnitPrice {
 
 /** The sourced price of one unit of a provider, or undefined when the catalog states none. Verifies the catalog first. */
 export function unitPrice(provider: string, unit: "credit"): UnitPrice | undefined {
-  const file = loadCatalogData().files[`contracts/provider-catalog/catalog/${provider}.json`];
+  const file = loadCatalogData().files[`catalog/${provider}.json`];
   if (file === undefined) return undefined;
   const fact = catalogFileMirror.parse(file).units?.[unit];
   if (fact === undefined) return undefined;

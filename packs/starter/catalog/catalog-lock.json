@@ -1,0 +1,16 @@
+{
+  "schemaVersion": 1,
+  "catalogRevision": "sha256:3046e72d65347b1d1575a43a8c86ce60e60412fd198abd1853ac70251726bbdd",
+  "generator": "scripts/catalog/lock.ts",
+  "schemas": {
+    "contracts/catalog/catalog-file.schema.json": "sha256:c78c2a4eb77a07af0f1dc73ff30db3c236764dbdce64e72d757b12bb11c373c4",
+    "contracts/catalog/entry.schema.json": "sha256:f0a8c6ce33715a5a49babcc0e6ffdd47f84af1a7d8a9936f4fc9bc04ba39f899"
+  },
+  "inputs": {
+    "sources/README.md": "sha256:f6bf2d7523d9b3569a876800c637594bfbe746247d7c38e2996aca669c528de3"
+  },
+  "files": {
+    "catalog/sampleImage.json": "sha256:8df28d971034b916ccf784c919360a1edc9f2170dfacfd8e9939620c15e29d8c",
+    "catalog/sampleVoice.json": "sha256:5d096e8f8f473bb4f0213d7ab959c09cbc8e0eeede39a870a90f0d9faefd26af"
+  }
+}

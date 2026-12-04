@@ -6,11 +6,13 @@ import { writePackLink } from "../../../scripts/pack/link.ts";
 import { hostedContentDigest } from "../src/hosted/intent.ts";
 
 const repoRoot = resolve(import.meta.dir, "../../..");
-const sourceRoot = join(repoRoot, "contracts/provider-catalog");
+const sourceRoot = join(repoRoot, "packs/house/catalog");
 const modulePath = resolve(import.meta.dir, "../src/hosted/provider-catalog.ts");
 const linkPath = resolve(import.meta.dir, "../src/hosted/studio/pack-link.ts");
-const dataPath = resolve(import.meta.dir, "../src/hosted/provider-catalog-data.ts");
-const prefix = "contracts/provider-catalog/catalog/";
+const prefix = "catalog/";
+/** The catalog the generated module held before it was deleted: its revision and a digest of JSON.stringify({ revision, entries }). */
+const PREVIOUS_REVISION = "sha256:dd04feb623f9928e83e720b7217cfe0c12b9b5e745666dd94c92ada49fac6164";
+const PREVIOUS_CATALOG_SHA256 = "2d685840a8b0dfed380dab004734a8e3c64056889664f44b9d5d4929a2ef0238";
 
 type Lock = { catalogRevision: string; files: Record<string, string> };
 
@@ -71,14 +73,11 @@ const load = "catalog.loadProviderCatalog();";
 describe("pack catalog loader", () => {
   test("loads the linked pack from another working directory and matches the previous catalog", () => usingFixture((root) => {
     const result = runLoader(root, `
+      import { createHash } from "node:crypto";
       const current = catalog.loadProviderCatalog();
-      const oldData = await import(${JSON.stringify(dataPath)});
-      const previous = catalog.verifyProviderCatalog(oldData.PROVIDER_CATALOG_FILES, oldData.PROVIDER_CATALOG_REVISION);
       console.log(JSON.stringify({
-        sameEntries: JSON.stringify(current.entries) === JSON.stringify(previous.entries),
+        digest: createHash("sha256").update(JSON.stringify({ revision: current.revision, entries: current.entries })).digest("hex"),
         revision: current.revision,
-        oldRevision: previous.revision,
-        defaultRevision: catalog.verifyProviderCatalog(oldData.PROVIDER_CATALOG_FILES).revision,
         memoized: current === catalog.loadProviderCatalog(),
         known: current.entry("kie", "kling-3.0/video")?.model,
         missing: current.entry("kie", "missing-model") ?? null,
@@ -91,10 +90,8 @@ describe("pack catalog loader", () => {
     const actual = JSON.parse(result.stdout) as Record<string, unknown>;
     const kie = JSON.parse(readFileSync(join(root, "catalog", "catalog", "kie.json"), "utf8"));
     expect(actual).toEqual({
-      sameEntries: true,
-      revision: readLock(root).catalogRevision,
-      oldRevision: readLock(root).catalogRevision,
-      defaultRevision: readLock(root).catalogRevision,
+      digest: PREVIOUS_CATALOG_SHA256,
+      revision: PREVIOUS_REVISION,
       memoized: true,
       known: "kling-3.0/video",
       missing: null,
@@ -102,6 +99,30 @@ describe("pack catalog loader", () => {
       noUnit: null,
     });
   }));
+
+  test("the starter pack's own catalog loads and verifies against its lock", () => {
+    const starter = join(repoRoot, "packs/starter");
+    const result = runLoader(starter, `
+      const current = catalog.loadProviderCatalog();
+      console.log(JSON.stringify({
+        revision: current.revision,
+        models: current.entries.map((entry) => entry.provider + "/" + entry.model),
+        stills: current.forClass("shot-still").length,
+        voices: current.forClass("final-voice").length,
+        unit: catalog.unitPrice("sampleImage", "credit") ?? null,
+      }));
+    `);
+    expect(result.stderr).toBe("");
+    expect(result.status).toBe(0);
+    const lock = JSON.parse(readFileSync(join(starter, "catalog", "catalog-lock.json"), "utf8")) as Lock;
+    expect(JSON.parse(result.stdout)).toEqual({
+      revision: lock.catalogRevision,
+      models: ["sampleImage/sample-image-1", "sampleVoice/sample-voice-1"],
+      stills: 1,
+      voices: 1,
+      unit: null,
+    });
+  });
 
   test("loads catalog files through a generated pack root with URL-escaped characters", () => usingFixture((root) => {
     const selected = join(root, "selected pack #1");
@@ -222,12 +243,12 @@ describe("pack catalog loader", () => {
     expect(mismatch.status).not.toBe(0);
     expect(mismatch.stderr).toContain("catalog revision");
     expect(mismatch.stderr).toContain("does not equal the declared");
-    lock.files["catalog/kie.json"] = lock.files[`${prefix}kie.json`]!;
+    lock.files["packs/house/catalog/catalog/kie.json"] = lock.files[`${prefix}kie.json`]!;
     delete lock.files[`${prefix}kie.json`];
     writeLock(root, lock);
     const wrongPath = runLoader(root, load);
     expect(wrongPath.status).not.toBe(0);
-    expect(wrongPath.stderr).toContain("catalog/kie.json is not a catalog file path in the lock");
+    expect(wrongPath.stderr).toContain("packs/house/catalog/catalog/kie.json is not a catalog file path in the lock");
   }));
 
   test("the lock must satisfy the current lock schema", () => usingFixture((root) => {

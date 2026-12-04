@@ -1,0 +1,54 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://backlot.local/contracts/catalog/categories.schema.json",
+  "title": "Provider categories",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["schemaVersion", "categories"],
+  "properties": {
+    "schemaVersion": { "const": 1 },
+    "categories": {
+      "type": "array",
+      "minItems": 1,
+      "uniqueItems": true,
+      "description": "Category ids and service capabilities must be unique across the rows, checked by the mirror. The registry test checks that each operation class resolves to exactly one category.",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["id", "label", "sentence", "serviceCapabilities", "referenceJob", "referenceWords", "facts"],
+        "properties": {
+          "id": { "type": "string", "enum": ["video", "images", "3d", "audio", "music", "language"] },
+          "label": { "$ref": "https://backlot.local/contracts/studio/common.schema.json#/$defs/nonEmptyString" },
+          "sentence": { "$ref": "https://backlot.local/contracts/studio/common.schema.json#/$defs/nonEmptyString" },
+          "serviceCapabilities": {
+            "type": "array",
+            "minItems": 1,
+            "uniqueItems": true,
+            "items": { "type": "string", "enum": ["image", "video", "image_edit", "video_edit", "mesh", "speech", "music", "sound_effect", "lip_sync", "review", "vision", "video_understanding", "speech_recognition", "text"] }
+          },
+          "referenceJob": {
+            "type": "object",
+            "additionalProperties": false,
+            "minProperties": 1,
+            "properties": {
+              "seconds": { "$ref": "https://backlot.local/contracts/studio/common.schema.json#/$defs/positiveInteger" },
+              "width": { "$ref": "https://backlot.local/contracts/studio/common.schema.json#/$defs/positiveInteger" },
+              "height": { "$ref": "https://backlot.local/contracts/studio/common.schema.json#/$defs/positiveInteger" },
+              "models": { "$ref": "https://backlot.local/contracts/studio/common.schema.json#/$defs/positiveInteger" },
+              "characters": { "$ref": "https://backlot.local/contracts/studio/common.schema.json#/$defs/positiveInteger" },
+              "inputTokens": { "$ref": "https://backlot.local/contracts/studio/common.schema.json#/$defs/positiveInteger" },
+              "outputTokens": { "$ref": "https://backlot.local/contracts/studio/common.schema.json#/$defs/positiveInteger" }
+            }
+          },
+          "referenceWords": { "$ref": "https://backlot.local/contracts/studio/common.schema.json#/$defs/nonEmptyString" },
+          "facts": {
+            "type": "array",
+            "minItems": 1,
+            "uniqueItems": true,
+            "items": { "$ref": "https://backlot.local/contracts/studio/common.schema.json#/$defs/modelCapability" }
+          }
+        }
+      }
+    }
+  }
+}

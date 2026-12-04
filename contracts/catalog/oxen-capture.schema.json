@@ -1,0 +1,119 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://backlot.local/contracts/catalog/oxen-capture.schema.json",
+  "title": "Oxen public model capture",
+  "description": "A trimmed, deterministic record of Oxen's public, unauthenticated model list, for the models the catalog universe names (DISPATCH.md phase E, slice E1b). Oxen states each model's request parameters inline, so the raw list is committed beside this file and the generator rebuilds this capture from it byte for byte.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["schemaVersion", "provider", "fetchedAt", "listing", "models"],
+  "properties": {
+    "schemaVersion": {
+      "const": 1
+    },
+    "provider": {
+      "const": "oxen"
+    },
+    "fetchedAt": {
+      "$ref": "https://backlot.local/contracts/studio/common.schema.json#/$defs/date",
+      "description": "The date the operator passed to capture-public.ts. The script never reads the clock."
+    },
+    "listing": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["url", "method", "credential", "rootShape", "rawBytes", "rawSha256", "modelCount"],
+      "properties": {
+        "url": {
+          "const": "https://hub.oxen.ai/api/ai/models"
+        },
+        "method": {
+          "const": "GET"
+        },
+        "credential": {
+          "const": "none",
+          "description": "The endpoint answers without a credential. The script sends none."
+        },
+        "rootShape": {
+          "type": "string",
+          "enum": ["array", "data"],
+          "description": "Whether the raw list is a top-level array or an object whose data key holds the array."
+        },
+        "rawBytes": {
+          "$ref": "https://backlot.local/contracts/studio/common.schema.json#/$defs/nonNegativeInteger",
+          "description": "Byte length of the raw list at packs/house/catalog/sources/raw/oxen/models.json."
+        },
+        "rawSha256": {
+          "$ref": "https://backlot.local/contracts/studio/common.schema.json#/$defs/digest"
+        },
+        "modelCount": {
+          "$ref": "https://backlot.local/contracts/studio/common.schema.json#/$defs/nonNegativeInteger",
+          "description": "How many models the raw list holds, of all of them, not only the universe."
+        }
+      }
+    },
+    "models": {
+      "type": "array",
+      "description": "Sorted bytewise by model id. Each universe model, trimmed to the fields the generator reads.",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["model", "licenseType", "costPerSecond", "propertyNames", "duration", "sentences"],
+        "properties": {
+          "model": {
+            "$ref": "https://backlot.local/contracts/studio/common.schema.json#/$defs/nonEmptyString"
+          },
+          "licenseType": {
+            "type": ["string", "null"],
+            "description": "The record's license_type, verbatim. Null when the record states none."
+          },
+          "costPerSecond": {
+            "type": ["number", "null"],
+            "minimum": 0,
+            "description": "The record's pricing.cost_per_second. Null when the record states none."
+          },
+          "propertyNames": {
+            "type": "array",
+            "uniqueItems": true,
+            "items": {
+              "type": "string",
+              "pattern": "^[A-Za-z_][A-Za-z0-9_]*$"
+            },
+            "description": "The names of the request schema's properties, sorted. A pointer into this array names one parameter."
+          },
+          "duration": {
+            "oneOf": [
+              { "type": "null", "description": "The request schema states no integer duration bounds." },
+              {
+                "type": "object",
+                "additionalProperties": false,
+                "required": ["min", "max"],
+                "properties": {
+                  "min": { "$ref": "https://backlot.local/contracts/studio/common.schema.json#/$defs/positiveInteger" },
+                  "max": { "$ref": "https://backlot.local/contracts/studio/common.schema.json#/$defs/positiveInteger" }
+                },
+                "description": "The duration parameter's minimum and maximum."
+              }
+            ]
+          },
+          "sentences": {
+            "type": "array",
+            "description": "Every sentence of each parameter's title and description, verbatim, in parameter-name order. The start-frame and end-frame rules read these.",
+            "items": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["at", "text"],
+              "properties": {
+                "at": {
+                  "type": "string",
+                  "pattern": "^parameter:[A-Za-z_][A-Za-z0-9_]*$"
+                },
+                "text": {
+                  "$ref": "https://backlot.local/contracts/studio/common.schema.json#/$defs/nonEmptyString"
+                }
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+}
