@@ -1640,6 +1640,36 @@ describe("reservation recovery and clear", () => {
   expect(await readStudioOpenWork(h.db)).toEqual([]);
  });
 
+ test("the sweep hands a production's editorial renders to the editorial port under the pass's epoch, and logs a pass that started or refused one", async () => {
+  const h = harness(), a = address("editorial-relaunch");
+  await production(h, a);
+  await h.db.transaction((tx) => markStudioOpenWork(tx, a, INITIAL));
+  const seen: string[] = [];
+  const rt = h.runtime({
+   async resumeEditorialRenders(target, epoch, untilMs) {
+    seen.push(`${target.productionId}:${epoch}:${untilMs > INITIAL}`);
+    return { relaunched: 1, refused: 2 };
+   },
+  });
+  await nudgeStudioWork(rt, a, { budgetMs: 10_000 });
+  expect(seen).toEqual([`${a.productionId}:null:true`]);
+  expect(h.logs).toContain(`studio editorial relaunch: ${a.productionId} 1 started, 2 refused`);
+ });
+
+ test("a pass that started and refused no editorial render logs no relaunch line, and a runtime with no editorial port still sweeps", async () => {
+  const h = harness(), a = address("editorial-quiet");
+  await production(h, a);
+  await h.db.transaction((tx) => markStudioOpenWork(tx, a, INITIAL));
+  let calls = 0;
+  await nudgeStudioWork(h.runtime({ async resumeEditorialRenders() { calls++; return { relaunched: 0, refused: 0 }; } }), a, { budgetMs: 10_000 });
+  expect(calls).toBe(1);
+  expect(h.logs.filter((line) => line.startsWith("studio editorial relaunch:"))).toEqual([]);
+  const without = harness();
+  await production(without, a);
+  await without.db.transaction((tx) => markStudioOpenWork(tx, a, INITIAL));
+  await expect(nudgeStudioWork(without.runtime(), a, { budgetMs: 10_000 })).resolves.toBeDefined();
+ });
+
  test("clear cannot erase an enqueue which races its outside-transaction reads", async () => {
   const h = harness(), a = address("clear-race");
   await production(h, a);

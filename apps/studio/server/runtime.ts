@@ -47,6 +47,7 @@ import { retireObsoleteStudioRevisionReads } from "../../../packages/pipeline/sr
 import { loadStudioAgentTasks } from "../../../packages/pipeline/src/hosted/studio/agent-instructions.ts";
 import { resumeStudioInstrumentGates } from "../../../packages/pipeline/src/hosted/studio/loop.ts";
 import { assertStudioWorkActive } from "../../../packages/pipeline/src/hosted/studio/resume-hold.ts";
+import { relaunchStaleEditorialRenders } from "../../../packages/pipeline/src/hosted/studio/editorial/renders.ts";
 import { reclaimStudioReviewStaging } from "../../../packages/pipeline/src/hosted/studio/review-media.ts";
 import { parseStudioIndex, studioIndexPath } from "../../../packages/pipeline/src/hosted/studio/production-index.ts";
 import { studioActionAdmitted, sweepStudioWork, type StudioOxenReconcileState, type StudioReconcileResult, type StudioRefreshChecksPort, type StudioRefreshFence, type StudioWorkRuntime } from "../../../packages/pipeline/src/hosted/studio/work-index.ts";
@@ -726,7 +727,7 @@ export interface StudioWorkRuntimeOptions {
  /** This port resolves only after every owed free check completed; it must reject incomplete refreshes. */
  readonly refreshChecks?: StudioRefreshChecksPort;
  /** Whether this process is still the one the deploy generation names. The release refresh is available only with it: every write the refresh makes passes through it. */
-  readonly refreshFence?: StudioRefreshFence;
+ readonly refreshFence?: StudioRefreshFence;
  /** The real renderer for transform actions, when provided by the production lane. */
  readonly renderer?: StudioStillRenderer;
  /** Resolves the repository originally bound to this operation, not the account's current preference. */
@@ -737,6 +738,8 @@ export interface StudioWorkRuntimeOptions {
 }
 
 const STUDIO_STEP_OVERHEAD_BYTES = 2 * 1024 * 1024;
+/** The most renders the sweep starts again for one production in one pass. */
+const EDITORIAL_RELAUNCH_LIMIT = 4;
 
 /** A capped server cannot admit an unbounded transform output. */
 export function acceptStudioRenderer(renderer: StudioStillRenderer | undefined, log: (line: string) => void): StudioStillRenderer | undefined {
@@ -891,6 +894,10 @@ export function studioWorkRuntime(deps: StudioServerDeps, studio: StudioRuntime,
    resumeStudioStudyRequest(studio, address, request, expectedEpoch, untilMs),
   resumeAnimatic: (address: StudioAddress, expectedEpoch: string | null) => resumeStudioAnimatic(studio, address, expectedEpoch),
   resumeTranscriptions: (address, expectedEpoch, untilMs) => resumeStudioTranscriptions(studio, address, expectedEpoch, untilMs),
+  ...(studio.editorial === undefined || studio.media === undefined ? {} : {
+   resumeEditorialRenders: (address: StudioAddress, expectedEpoch: string | null, untilMs: number) =>
+    relaunchStaleEditorialRenders({ db, clock, media: studio.media!, editorial: studio.editorial! }, address, { expectedEpoch, untilMs, limit: EDITORIAL_RELAUNCH_LIMIT }),
+  }),
   async reconcileUnknown(address, operation, guard, saved, save, deadlines) {
    const release = await providerPermitUntil(deadlines.admissionUntilMs, clock);
    if (release === null) return "pending";
@@ -956,19 +963,28 @@ export function studioDeployedWorkOptions(_deps: StudioServerDeps, studio: Studi
  return { refreshChecks: studioRefreshChecksOf(studio), refreshFence: studioRolloutFenceOf(studio) };
 }
 
-/** An unconfigured scheduler identity has no work route. */
-export function studioWorkMountOf(
- deps: StudioServerDeps,
- studio: StudioRuntime,
- options: StudioWorkRuntimeOptions & { readonly keys?: SweeperKeys } = {},
-): StudioWorkMount | null {
+/** The options a sweep mount is built from: the sweep runtime's, and the keys the route verifies the scheduler's token with. */
+export type StudioWorkMountOptions = StudioWorkRuntimeOptions & { readonly keys?: SweeperKeys };
+
+/** An unconfigured scheduler identity has no work runtime and no work route. */
+export function studioWorkRuntimeOrNull(deps: StudioServerDeps, studio: StudioRuntime, options: StudioWorkRuntimeOptions = {}): StudioWorkRuntime | null {
+ return deps.sweeperEmail === undefined ? null : studioWorkRuntime(deps, studio, options);
+}
+
+/** The scheduler's route over a sweep runtime that already exists, so the listener builds the runtime once and keeps it. */
+export function studioWorkMountOver(deps: StudioServerDeps, runtime: StudioWorkRuntime, keys?: SweeperKeys): StudioWorkMount | null {
  if (deps.sweeperEmail === undefined) return null;
- const runtime = studioWorkRuntime(deps, studio, options);
  return {
   email: deps.sweeperEmail,
   audience: `${deps.config.publicOrigin}${STUDIO_WORK_SWEEP_PATH}`,
-  keys: options.keys ?? googleSweeperKeys({ fetch: deps.vendorFetch, clock: runtime.clock }),
+  keys: keys ?? googleSweeperKeys({ fetch: deps.vendorFetch, clock: runtime.clock }),
   clock: runtime.clock,
   sweep: () => sweepStudioWork(runtime, { budgetMs: STUDIO_WORK_SWEEP_BUDGET_MS }),
  };
+}
+
+/** An unconfigured scheduler identity has no work route. */
+export function studioWorkMountOf(deps: StudioServerDeps, studio: StudioRuntime, options: StudioWorkMountOptions = {}): StudioWorkMount | null {
+ const runtime = studioWorkRuntimeOrNull(deps, studio, options);
+ return runtime === null ? null : studioWorkMountOver(deps, runtime, options.keys);
 }
