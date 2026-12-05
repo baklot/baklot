@@ -36,7 +36,7 @@ async function world() {
   const rt: StudioRuntime = { ...plain, media: { store, tool: null, jobs: { async start() { return true; } }, async notify() { } } };
   async function put(artifactId: "animatic" | "source/second" | "shot-still/SH001/1" | "shot-still/SH002/1", type: "animatic" | "source" | "shot-still", mediaType: string, revision: number) {
     const media = await store.put({ ...address, unitId: "fixture", operation: `${artifactId}-${revision}` }, Buffer.from(`${artifactId}-${revision}`), mediaType);
-    await writeStudioArtifact(db, { ...address, artifactId, type, baseRevision: revision === 1 ? null : revision - 1, content: null, digest: media.digest, author: person, origin: "human_edit", summary: "Made." });
+    await writeStudioArtifact(db, { lineage: { from: "human_input" }, ...address, artifactId, type, baseRevision: revision === 1 ? null : revision - 1, content: null, digest: media.digest, author: person, origin: "human_edit", summary: "Made." });
     const artifact = await readStudioArtifact(db, { ...address, artifactId });
     if (!artifact) throw new Error("artifact missing");
     return artifact;

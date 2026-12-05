@@ -58,7 +58,7 @@ describe("editorial candidate acceptance currency", () => {
       const instructionsDigest = studioDigest("candidate instructions");
       let work = studioAgentWorkRecordSchema.parse({ ...workFixture, productionId: seed.productionId, stageId: "cut", role: "editor",
         kind: "make", startedBy: { ...workFixture.startedBy, stageId: "takes", person: owner }, state: "done", resultId: candidateId });
-      stages.cut = { ...original, agentContext: async () => ({ kind: "cut-sheet", value: {} }) };
+      stages.cut = { ...original, agentContext: async () => ({ kind: "cut-sheet", value: {}, lineage: { refs: [], digests: [] } }) };
       await db.transaction(async (tx) => { tx.set(agentWorkPath(seed, work.workId), work); });
       const assembled = await assembleAgentContext(rt, seed, work);
       if (assembled.kind !== "ready") throw new Error(`cut context unavailable: ${assembled.detail}`);

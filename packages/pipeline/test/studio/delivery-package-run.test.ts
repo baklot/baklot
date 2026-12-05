@@ -662,7 +662,7 @@ test("package review refuses a newer package after a passing precheck", async ()
     const manifest = await readStudioArtifact(world.db, { ...ADDRESS, artifactId: "delivery-manifest" });
     if (!manifest || !manifest.content || typeof manifest.content !== "object" || Array.isArray(manifest.content)) throw new Error("missing manifest");
     const handoff = manifest.content.handoff as { [key: string]: Json };
-    await writeStudioArtifact(world.db, {
+    await writeStudioArtifact(world.db, { lineage: { from: "no_recording_content" },
       ...ADDRESS, artifactId: "delivery-manifest", type: "delivery-manifest", baseRevision: manifest.revision.revision,
       content: { ...manifest.content, handoff: { ...handoff, name: "replacement.otioz" } },
       author: { kind: "system", component: "master" }, origin: "transform",
@@ -710,7 +710,7 @@ test("package review refuses when its checked binding moves during opening", asy
     const db = {
       get: async <T>(path: string): Promise<T | null> => {
         if (path === indexPath && ++indexReads === 3) {
-          await writeStudioArtifact(world.db, {
+          await writeStudioArtifact(world.db, { lineage: { from: "no_recording_content" },
             ...ADDRESS, artifactId: "delivery-manifest", type: "delivery-manifest", baseRevision: manifest.revision.revision,
             content: { ...manifest.content as { [key: string]: Json }, handoff: { ...handoff, name: "checked-new.otioz" } },
             author: { kind: "system", component: "master" }, origin: "transform",

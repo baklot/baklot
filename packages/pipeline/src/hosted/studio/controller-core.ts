@@ -12,9 +12,10 @@
 import type { StudioPointer } from "../../../../core/src/studio/revision.ts";
 import { hostedAccountKey, hostedActionPath, hostedProductionPath, StateConflict, type Action, type Json, type Lease, type Production, type StateDatabase, type StateTransaction } from "../production-state.ts";
 import { prepareHistoryAppend, type HistoryHead } from "../state-history.ts";
-import { canonicalStateJson, loadJsonValueByDigest, publishJsonValue, verifyPublishedJsonValueByDigest, type StateScope } from "../state-values.ts";
+import { bufferedTransaction, canonicalStateJson, loadJsonValueByDigest, publishJsonValue, verifyPublishedJsonValueByDigest, type StateScope } from "../state-values.ts";
 import { studioArtifactPointerPath, studioHeadPath, studioProductionScope, studioReviewHeadPath, type StudioControllerHead, type StudioRunValue } from "./contract.ts";
 import { studioArtifactFence } from "./artifact-store.ts";
+import { studioRecordingsThrough } from "./audio/recording-gate.ts";
 import { isStudioState, STUDIO_GATE_ACTION_KIND } from "./kind.ts";
 import { readStudioProduction } from "./production.ts";
 import { assertStudioWorkActive, readStudioReviewedRelease, readStudioWorkFence, type StudioReviewedResumeAct } from "./resume-hold.ts";
@@ -66,14 +67,14 @@ export async function fenceStudioWorkDatabase(db: StateDatabase, address: Studio
  const { epoch } = await assertStudioWorkActive(db, address, expectedEpoch);
  return {
   epoch,
-  db: {
+  db: studioRecordingsThrough<StateDatabase>({
    get: db.get.bind(db),
    listActions: db.listActions.bind(db),
    transaction: <T>(body: (tx: StateTransaction) => Promise<T>) => db.transaction(async (tx) => {
     await assertStudioWorkActive(tx, address, epoch);
     return body(tx);
    }),
-  },
+  }, db),
  };
 }
 
@@ -182,6 +183,8 @@ export interface StudioCommit {
  readonly fence?: StudioCommitFence;
  /** Runs inside the commit transaction after the fences and before any write. A throw refuses the commit, writing nothing (S7 decision 2). */
  readonly guard?: (tx: StateTransaction) => Promise<void>;
+ /** Runs the commit's writes through `write` after the guard. A caller that needs a recording clearance for them runs `write` under it. */
+ readonly gate?: (tx: StateTransaction, write: (writer: StateTransaction) => void) => Promise<void>;
 }
 
 export interface StudioCommitted {
@@ -271,7 +274,8 @@ export async function commitStudioTransition(db: StateDatabase, address: StudioA
   const runRef = published === null ? head.runRef : await verifyPublishedJsonValueByDigest(tx, scope, "studio-run", published.digest);
 
   const revision = production.revision + 1;
-  const prepared = await prepareHistoryAppend(tx, {
+  const staged = bufferedTransaction(tx);
+  const prepared = await prepareHistoryAppend(staged.tx, {
    scope,
    headPath,
    expectedHead: { sequence: head.sequence, tailDigest: head.tailDigest },
@@ -284,12 +288,17 @@ export async function commitStudioTransition(db: StateDatabase, address: StudioA
   if (prepared.replayed) throw new StateConflict("transition already committed");
 
   const nextProduction: Production = { ...production, revision, updatedAtMs: at };
-  tx.set(productionPath, nextProduction);
-  if (action !== undefined && current !== null) {
-   const done: Action = { ...current, status: action.status ?? "succeeded", result: action.result, owner: null, claimId: null, expiresAtMs: null, updatedAtMs: at };
-   tx.set(hostedActionPath(address.accountId, current.id), done);
-  }
-  prepared.commit({ productionRevision: revision, runRef: asJson(runRef) });
+  const write = (writer: StateTransaction): void => {
+   writer.set(productionPath, nextProduction);
+   if (action !== undefined && current !== null) {
+    const done: Action = { ...current, status: action.status ?? "succeeded", result: action.result, owner: null, claimId: null, expiresAtMs: null, updatedAtMs: at };
+    writer.set(hostedActionPath(address.accountId, current.id), done);
+   }
+   prepared.commit({ productionRevision: revision, runRef: asJson(runRef) });
+   staged.flush(writer);
+  };
+  if (commit.gate === undefined) write(tx);
+  else await commit.gate(tx, write);
   return { production: nextProduction, head: { ...head, ...prepared.nextHead, productionRevision: revision, runRef } };
  });
 }

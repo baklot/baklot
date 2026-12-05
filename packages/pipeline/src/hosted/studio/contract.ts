@@ -286,6 +286,11 @@ export type StudioUnitRef = {
 export const INTENT_UNIT: StudioUnitRef = { kind: "intent", id: "intent", params: {} };
 
 export const AUDIO_UNIT: StudioUnitRef = { kind: "audio", id: "audio", params: {} };
+
+/** The artifact Final checks accepts and the production locks on: the finished cut of a picture production, the program mix of a sound-only one. */
+export function studioFinalProgramArtifact(medium: StudioMedium | undefined): "finished-cut" | "program-mix" {
+  return medium === "audio" ? "program-mix" : "finished-cut";
+}
 export const CUT_UNIT: StudioUnitRef = { kind: "cut", id: "cut", params: {} };
 export const DELIVER_UNIT: StudioUnitRef = { kind: "deliver", id: "deliver", params: {} };
 

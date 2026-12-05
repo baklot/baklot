@@ -38,7 +38,7 @@ describe("a run that lacks the join units its plan now names", () => {
     for (const doc of joinsDocuments()) {
       const current = await readStudioArtifact(db, { ...ADDRESS, artifactId: doc.artifactId });
       if (current !== null && current.pointer.digest === studioDigest(doc.content)) continue;
-      await writeStudioArtifact(db, { ...ADDRESS, artifactId: doc.artifactId, type: doc.type, baseRevision: current?.revision.revision ?? null, content: doc.content, author: OWNER, origin: "human_edit", summary: "the plan names its joins" }, { clock });
+      await writeStudioArtifact(db, { lineage: { from: "human_input" }, ...ADDRESS, artifactId: doc.artifactId, type: doc.type, baseRevision: current?.revision.revision ?? null, content: doc.content, author: OWNER, origin: "human_edit", summary: "the plan names its joins" }, { clock });
     }
     const upgraded = await readStudioProductionView(db, ADDRESS, seeded.release);
     expect(upgraded.state.plan.ok && upgraded.state.plan.plan.passages.map((passage) => passage.id)).toEqual(["P1"]);

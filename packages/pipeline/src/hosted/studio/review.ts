@@ -53,13 +53,13 @@ import {
  type StudioSubject,
 } from "./contract.ts";
 import { studioArtifactFence } from "./artifact-store.ts";
+import { readStudioConsentIdentity, withInertStudioConsentClearance, withStudioConsentClearance, writeStudioDecision, type StudioConsentFence } from "./audio/consent-fence.ts";
 import { prepareStudioStudyRequest, studioStudyForRejection } from "./study-request.ts";
 import { assertActive, asJson, iso, nowOf, type StudioAddress, type StudioClockOptions, type StudioReader } from "./controller-core.ts";
 import { STUDIO_REVIEW_CHALLENGE_EPOCH_FORMAT, STUDIO_REVIEW_CHALLENGE_FORMAT, STUDIO_REVIEW_CONSUMED_FORMAT, STUDIO_REVIEW_HEAD_FORMAT, STUDIO_REVIEW_VERSION_STATE_FORMAT, isStudioState } from "./kind.ts";
 import { agentCandidateHeadPath, agentCandidatePath } from "./agent-records.ts";
 import { isStudioProductionArchived } from "./production-listing.ts";
 import { prepareStudioActJournal } from "./act-journal-store.ts";
-import { readStudioCommission } from "./commission-store.ts";
 import { assertStudioWorkActive } from "./resume-hold.ts";
 import { effectiveStageDefinition, loadStudioStageRegistry } from "./stage-registry.ts";
 import { readStudioReviewVersion, type StudioReviewHead, type StudioReviewVersionState } from "./review-records.ts";
@@ -208,7 +208,9 @@ export interface RecordStudioDecisionOptions extends StudioClockOptions {
  /** Read-only guard in the decision transaction, before any write. */
  readonly guard?: (tx: StateTransaction) => Promise<void>;
  readonly prepareWrites?: StudioDecisionWritePreparation;
- readonly alongside?: (tx: StateTransaction, decisions: readonly StudioReviewDecision[]) => Promise<void>;
+  readonly alongside?: (tx: StateTransaction, decisions: readonly StudioReviewDecision[]) => Promise<void>;
+  /** The fence of the recorded material an accepting decision accepts. Its writes run only under the clearance it mints; a send-back accepts nothing and needs none. */
+  readonly consent?: StudioConsentFence;
 }
 
 /** An eligibility grant that held when a decision was recorded (L26). */
@@ -617,7 +619,8 @@ export async function recordStudioDecision(db: StateDatabase, address: StudioAdd
  }
  if (typeof credentialId !== "string" || credentialId.trim() === "") refuse("invalid_assertion", "the verifier named no credential");
 
- return db.transaction(async (tx) => {
+ return db.transaction(async (rawTx) => {
+  const tx = rawTx;
   if ((await tx.get(consumedPath)) !== null) refuse("challenge_consumed", "the challenge was already consumed");
   const challenge = await tx.get<StudioReviewChallengeRecord>(challengePath);
   if (challenge === null) refuse("not_found", "no challenge of this actor has that id");
@@ -628,7 +631,10 @@ export async function recordStudioDecision(db: StateDatabase, address: StudioAdd
   // The clock is read again here: a challenge that expired while the verifier ran writes nothing (L27).
   const at = nowOf(options);
   if (at >= Date.parse(challenge.expiresAt)) refuse("challenge_expired", "the challenge expired");
-  const production = await productionOf(tx, address);
+  const identity = await readStudioConsentIdentity(tx, address);
+  const production = identity.production;
+  if (production === null || !isStudioState(production.state)) throw new StateConflict("studio production not found");
+  if (await isStudioProductionArchived(tx, address)) refuse("not_found", "studio production not found");
   assertActive(production);
   const head = await readHead(tx, address);
   if (head === null) throw new StateConflict("the review head is missing");
@@ -701,7 +707,7 @@ export async function recordStudioDecision(db: StateDatabase, address: StudioAdd
    const reader: StudioReader = Object.freeze({ get: tx.get.bind(tx) });
    writes.push(...await options.prepareWrites(reader, decisions));
   }
-  const commission = await readStudioCommission(tx, address);
+  const commission = identity.commission;
   const scope = { medium: commission?.medium ?? "picture", form: commission?.form ?? null, story: commission?.story ?? null } as const;
   const registry = loadStudioStageRegistry();
   // The take round is decided on Shot review, whose stage record names the escalation as its decision.
@@ -724,15 +730,27 @@ export async function recordStudioDecision(db: StateDatabase, address: StudioAdd
    if (paths.has(write.path)) throw new StateValueIntegrityError("decision writes repeat a document path");
    paths.add(write.path);
   }
-  if (options.alongside !== undefined) await options.alongside(tx, decisions);
   // A delete writes no value: it counts as one (empty) document against the budget.
   assertStateMutationBudget([...writes.map((write) => "remove" in write ? {} : write.value), ...journalWrites.map((write) => "remove" in write ? {} : write.value), ...(studyWrite?.documents ?? [])]);
-  for (const write of [...writes, ...journalWrites]) {
-   if ("remove" in write) tx.delete(write.path);
-   else if (write.create) tx.create(write.path, write.value);
-   else tx.set(write.path, write.value);
+  const applyWrites = (target: StateTransaction): void => {
+   for (const write of [...writes, ...journalWrites]) {
+    if ("remove" in write) target.delete(write.path);
+    else if (write.create) target.create(write.path, write.value);
+    else target.set(write.path, write.value);
+   }
+   studyWrite?.write(target);
+  };
+  // A send-back accepts nothing and writes unfenced. An accepting decision writes under the clearance of the consent fence its caller supplies (an
+  // audio production's recording lineage). Without one, the medium this transaction read mints the inert clearance: a picture production needs no
+  // fence, and an audio production is refused.
+  // What goes beside the decision (a Release's shared freeze) runs inside the clearance, after the fence's reads and before the decision's writes: a transaction reads everything before it writes.
+  const alongside = async (): Promise<void> => { if (options.alongside !== undefined) await options.alongside(tx, decisions); };
+  if (decisions.every((decision) => "decision" in decision && decision.decision === "reject")) { await alongside(); applyWrites(tx); }
+  else if (options.consent === undefined) await withInertStudioConsentClearance(tx, address, identity, async (clearance, cleared) => { await alongside(); writeStudioDecision(cleared, address, clearance, applyWrites); });
+  else {
+   const consent = options.consent;
+   await withStudioConsentClearance(tx, address, iso(at), consent, async (clearance, cleared) => { await alongside(); writeStudioDecision(cleared, address, clearance, applyWrites); });
   }
-  studyWrite?.write(tx);
   return decisions;
  });
 }

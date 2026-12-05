@@ -1,4 +1,5 @@
 import type { ArtifactRef } from "../../../../../core/src/studio/common.ts";
+import { validateRecordingSet } from "../../../../../core/src/studio/documents/recording-set.ts";
 import { validateScript } from "../../../../../core/src/studio/documents/script.ts";
 import type { StudioEditorialMediaFacts } from "../../../../../core/src/studio/editorial-render.ts";
 import type { StudioArtifactSnapshot, StudioBindingState } from "../contract.ts";
@@ -7,8 +8,26 @@ import { studioArtifactCurrency } from "../graph.ts";
 import { arrangeEditorialTiming, type StudioTimingSheet } from "../techniques/time-cut-to-narration.ts";
 export type { StudioTimingSheet } from "../techniques/time-cut-to-narration.ts";
 
+/** The rate a sound-only cut is edited at: its timeline has no picture to set one, and frames only index its spans. */
+export { STUDIO_AUDIO_CUT_FPS } from "../audio/relations.ts";
+import { STUDIO_AUDIO_CUT_FPS } from "../audio/relations.ts";
+
+/** The frame geometry the editorial path cuts to. A sound-only production has a rate and no picture size. */
+export interface EditorialPlanFacts {
+  readonly medium: "picture" | "audio";
+  readonly fps: number;
+  readonly width: number | null;
+  readonly height: number | null;
+}
+/** Null while the production's plan does not compile. */
+export function editorialPlanFacts(state: StudioBindingState): EditorialPlanFacts | null {
+  if (state.medium === "audio") return state.audioPlan?.ok ? { medium: "audio", fps: STUDIO_AUDIO_CUT_FPS, width: null, height: null } : null;
+  return state.plan.ok ? { medium: "picture", fps: state.plan.plan.fps, width: state.plan.plan.resolution.width, height: state.plan.plan.resolution.height } : null;
+}
+
 export interface EditorialMedia {
   readonly takes: ReadonlyMap<string, ArtifactRef>;
+  /** Narration by cue id; in a sound-only production, each recording's current file by recording id. */
   readonly voice: ReadonlyMap<string, ArtifactRef>;
   readonly music: readonly ArtifactRef[];
   readonly sounds: readonly { readonly ref: ArtifactRef; readonly shotId: string | null; readonly kind: "bed" | "effect" }[];
@@ -21,6 +40,15 @@ export function acceptedEditorialMedia(state: StudioBindingState): EditorialMedi
   const voice = new Map<string, ArtifactRef>();
   const music: ArtifactRef[] = [];
   const sounds: { ref: ArtifactRef; shotId: string | null; kind: "bed" | "effect" }[] = [];
+  if (state.medium === "audio") {
+    // Every voice in a sound-only production is a recording: the current file of each planned recording, nothing narrated.
+    const set = validateRecordingSet(state.artifacts.get("recording-set")?.content ?? null);
+    if (set.valid) for (const item of set.value.items) {
+      const file = item.file === null ? undefined : state.artifacts.get(item.file.artifactId);
+      if (item.file !== null && file !== undefined && file.revision === item.file.revision && file.digest === item.file.digest) voice.set(item.recordingId, ref(file));
+    }
+    return { takes, voice, music, sounds };
+  }
   if (!state.plan.ok) return { takes, voice, music, sounds };
   for (const shot of state.plan.plan.shots) {
     const accepted = state.qualified?.get("accepted")?.get(`shot/${shot.id}`);
@@ -53,6 +81,7 @@ export function acceptedEditorialMedia(state: StudioBindingState): EditorialMedi
 
 /** A reel can be measured as soon as every plan shot has its current accepted take. */
 export function takesAccepted(state: StudioBindingState): boolean {
+  if (state.medium === "audio") return false;
   if (!state.plan.ok || state.plan.plan.shots.length === 0) return false;
   const takes = acceptedEditorialMedia(state).takes;
   return state.plan.plan.shots.every((shot) => takes.has(shot.id));
@@ -60,6 +89,11 @@ export function takesAccepted(state: StudioBindingState): boolean {
 
 /** First cut additionally requires the current voice take for every narration cue. */
 export function firstCutMediaComplete(state: StudioBindingState): boolean {
+  if (state.medium === "audio") {
+    const recordings = state.audioPlan?.ok ? state.audioPlan.plan.recordings : [];
+    const media = acceptedEditorialMedia(state);
+    return recordings.length > 0 && recordings.every((recording) => media.voice.has(recording.id));
+  }
   if (!state.plan.ok || state.plan.plan.shots.length === 0) return false;
   const media = acceptedEditorialMedia(state);
   return state.plan.plan.shots.every((shot) => media.takes.has(shot.id))

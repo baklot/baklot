@@ -446,7 +446,7 @@ describe("the provider lane's screens on the local stack", () => {
     // fixture, not a real commission's. So the starter's one shot is written as the owner's own revision before the board.
     const shot = STUDIO_STARTER.documents.find((item) => item.artifactId === `shot-contract/${STUDIO_STARTER.shotId}`);
     if (shot === undefined) throw new Error("the starter has no shot contract");
-    await writeStudioArtifact(stack.deps.db, {
+    await writeStudioArtifact(stack.deps.db, { lineage: { from: "human_input" },
       accountId, productionId, artifactId: shot.artifactId, type: shot.type, baseRevision: null, content: shot.content,
       author: { kind: "person", accountId }, origin: "human_edit", summary: "The shot the board is drawn from.",
     });

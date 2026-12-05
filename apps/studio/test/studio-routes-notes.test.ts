@@ -150,7 +150,7 @@ test("real routes pin only shown targets and fence a withdrawn member", async ()
     const hold = holdDecoder(fixture.versions[0].digest);
     decode = hold;
     const video = await inRequestScope(() => media.store.put({ ...address, unitId: "fixture", operation: "animatic" }, fixture.versions[0].bytes, "video/mp4"));
-    await writeStudioArtifact(db, { ...address, artifactId: "animatic", type: "animatic", baseRevision: null, content: null,
+    await writeStudioArtifact(db, { lineage: { from: "human_input" }, ...address, artifactId: "animatic", type: "animatic", baseRevision: null, content: null,
       digest: video.digest, author: principal, origin: "human_edit", summary: "Animatic." });
     const emptyMissing = await stage(limited, "animatic");
     const mediaView = await stage(owner, "animatic");
@@ -361,7 +361,7 @@ test("real routes pin only shown targets and fence a withdrawn member", async ()
 
     const nextVideo = await inRequestScope(() => media.store.put({ ...address, unitId: "fixture", operation: "animatic-two" },
       fixture.versions[1].bytes, "video/mp4"));
-    await writeStudioArtifact(db, { ...address, artifactId: "animatic", type: "animatic", baseRevision: 1, content: null,
+    await writeStudioArtifact(db, { lineage: { from: "human_input" }, ...address, artifactId: "animatic", type: "animatic", baseRevision: 1, content: null,
       digest: nextVideo.digest, author: principal, origin: "human_edit", summary: "A new animatic." });
     mediaSettled = Promise.withResolvers<void>();
     const beforeNextCopy = await stage(owner, "animatic");
@@ -444,7 +444,7 @@ test("real routes pin only shown targets and fence a withdrawn member", async ()
     expect((await stillsOf()).still).toBeNull();
     const first = await inRequestScope(() => media.store.put({ ...address, unitId: "fixture", operation: "still-one" }, fixture.still.bytes, "image/png"));
     const stillRef = { artifactId: `shot-still/${planShot}/1`, revision: 1, digest: first.digest };
-    await writeStudioArtifact(db, { ...address, artifactId: stillRef.artifactId, digest: stillRef.digest, type: "shot-still", baseRevision: null, content: null,
+    await writeStudioArtifact(db, { lineage: { from: "human_input" }, ...address, artifactId: stillRef.artifactId, digest: stillRef.digest, type: "shot-still", baseRevision: null, content: null,
       author: principal, origin: "human_edit", summary: "Still." });
     const shown = (await stillsOf()).still;
     expect(shown).toMatchObject({ artifactId: stillRef.artifactId, revision: 1, digest: first.digest, kind: "image" });
@@ -464,7 +464,7 @@ test("real routes pin only shown targets and fence a withdrawn member", async ()
     await invalid("sources", { ...region, artifact: { ...stillRef, artifactId: "shot-still/SH999/1" } });
     // A still that is on no shot of the plan is not on the page: it is no target, and it does not make the shown still ambiguous.
     const second = await inRequestScope(() => media.store.put({ ...address, unitId: "fixture", operation: "still-two" }, fixture.still.bytes, "image/png"));
-    await writeStudioArtifact(db, { ...address, artifactId: "shot-still/SH002/1", type: "shot-still", baseRevision: null,
+    await writeStudioArtifact(db, { lineage: { from: "human_input" }, ...address, artifactId: "shot-still/SH002/1", type: "shot-still", baseRevision: null,
       content: null, digest: second.digest, author: principal, origin: "human_edit", summary: "Another still." });
     expect((await stillsOf()).still).toMatchObject({ artifactId: stillRef.artifactId });
     await invalid("sources", { ...region, artifact: { artifactId: "shot-still/SH002/1", revision: 1, digest: second.digest } });
@@ -522,7 +522,7 @@ test("a stored script line not rendered on the page is not an anchor target", as
     if (script?.content === null || script === null || typeof script.content !== "object" || Array.isArray(script.content)
       || !Array.isArray(script.content["lines"])) throw new Error("script missing");
     const content: Json = { ...script.content, lines: [...script.content["lines"], { id: "unshown-line", beatId: "unshown-beat", text: "Not on the page." }] };
-    await writeStudioArtifact(db, { ...address, artifactId: "script", type: "script", baseRevision: 1, content,
+    await writeStudioArtifact(db, { lineage: { from: "human_input" }, ...address, artifactId: "script", type: "script", baseRevision: 1, content,
       author: { kind: "person", accountId: owner.accountId }, origin: "human_edit", summary: "Add an unshown line." });
     const base = `/api/studio/productions/${productionId}/stages/pages`;
     const response = await send(stack, "GET", base, { cookie: owner.cookie });

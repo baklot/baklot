@@ -164,7 +164,7 @@ test("unarmed passage holds the cut until a current Transitions call", async () 
   expect(view.evaluation!.units.find((unit) => unit.unit.id === "cut")?.waiting.cut_lock ?? "").not.toContain("passage/P1");
   const document = await readStudioArtifact(world.db, { ...ADDRESS, artifactId: "passage/P1" });
   if (document === null || document.content === null) throw new Error("missing fixture passage");
-  await writeStudioArtifact(world.db, {
+  await writeStudioArtifact(world.db, { lineage: { from: "human_input" },
     ...ADDRESS, artifactId: "passage/P1", type: "passage", baseRevision: document.revision.revision,
     content: document.content, author: { kind: "person", accountId: ADDRESS.accountId }, origin: "human_edit", summary: "A new passage revision"
   }, { clock: world.rt.clock! });
@@ -196,7 +196,7 @@ test("a changed takes reel withdraws the old passage review authority", async ()
     expect(passage.gates.find((gate) => gate.id === "review")?.status).toBe("passed");
     const reel = await readStudioArtifact(world.db, { ...ADDRESS, artifactId: "reel/takes" });
     if (!reel?.revision.inputs || !reel.revision.inputDigest) throw new Error("takes reel inputs missing");
-    await writeStudioArtifact(world.db, { ...ADDRESS, artifactId: "reel/takes", type: "takes-reel", baseRevision: reel.revision.revision,
+    await writeStudioArtifact(world.db, { lineage: { from: "human_input" }, ...ADDRESS, artifactId: "reel/takes", type: "takes-reel", baseRevision: reel.revision.revision,
       content: null, digest: reel.revision.digest, inputs: reel.revision.inputs, inputDigest: reel.revision.inputDigest,
       author: person, origin: "human_edit", summary: "A new reel revision" }, { clock: world.rt.clock! });
     const binding = (await readStageBinding(world.db, ADDRESS, loadStudioStageRegistry().byId.bridges, world.release)).binding;
@@ -274,7 +274,7 @@ test("an unrelated working join makes an accepted passage review stale", async (
     tx.set(studioStageCallsHeadPath(ADDRESS, "bridges"), { format: STUDIO_STAGE_CALL_HEAD_FORMAT, productionId: ADDRESS.productionId, stageId: "bridges", callIds: [call.id] });
   });
   expect((await readStudioJoinHumanAuthority(db, ADDRESS, view)).evidence).toHaveLength(view.human.evidence.length + 1);
-  await writeStudioArtifact(db, { ...ADDRESS, artifactId: "transition-intent/SH01~SH02", type: "transition-intent", baseRevision: null,
+  await writeStudioArtifact(db, { lineage: { from: "human_input" }, ...ADDRESS, artifactId: "transition-intent/SH01~SH02", type: "transition-intent", baseRevision: null,
     content: { schemaVersion: 1, id: "SH01~SH02", from: "SH01", to: "SH02", intent: "Cut.", method: "cut", frames: 0, audioRelation: "none" },
     author: { kind: "person", accountId: ADDRESS.accountId }, origin: "human_edit", summary: "A separate join" }, { clock: () => Date.UTC(2026, 10, 12, 9) });
   const changedState = await loadStudioBindingState(db, ADDRESS, release);
@@ -383,7 +383,7 @@ async function writeMissingTake(db: StateDatabase, release: StudioGateRelease, s
   });
   const input = studioArtifactInputDigest((await readStudioProductionView(db, ADDRESS, release)).state, artifactId);
   if (!input.ok) throw new Error(input.reasons.join(", "));
-  await writeStudioArtifact(db, {
+  await writeStudioArtifact(db, { lineage: { from: "no_recording_content" },
     ...ADDRESS, artifactId, type: "take", baseRevision: null, content: null, digest, inputDigest: input.digest, inputs: [],
     author: { kind: "system", component: "studio.generate" }, origin: "transform", summary: `Take for ${shotId}`,
   }, { clock: () => Date.UTC(2026, 10, 12, 9) });
@@ -430,7 +430,7 @@ async function lockJoinsCut(db: StateDatabase, release: StudioGateRelease): Prom
   const digest = studioDigest({ fixtureRender: "cut-proxy", inputDigest: binding.digest });
   await ownMedia(db, digest, "video/mp4");
   const current = await readStudioArtifact(db, { ...ADDRESS, artifactId: "cut-proxy" });
-  await writeStudioArtifact(db, {
+  await writeStudioArtifact(db, { lineage: { from: "no_recording_content" },
     ...ADDRESS, artifactId: "cut-proxy", type: "cut-proxy", baseRevision: current?.revision.revision ?? null, content: null, digest,
     author: { kind: "system", component: "studio.generate" }, origin: "transform", inputs: [{ artifactId: "edit-decision", revision: decision.revision, digest: decision.digest }],
     inputDigest: binding.digest, summary: "The joins fixture cut proxy",
@@ -451,7 +451,7 @@ let measured: { readonly snapshot: Map<string, unknown>; readonly release: Studi
 async function cutIntentWorld(): Promise<World> {
   const db = new MemoryStateDatabase();
   const release = await seedJoinsProduction(db, undefined, ADDRESS, "human");
-  await writeStudioArtifact(db, {
+  await writeStudioArtifact(db, { lineage: { from: "human_input" },
     ...ADDRESS, artifactId: "transition-intent/SH02~SH03", type: "transition-intent", baseRevision: null,
     content: { schemaVersion: 1, id: "SH02~SH03", from: "SH02", to: "SH03", intent: "Cut across the change of room.", method: "cut", frames: 0, audioRelation: "none" },
     author: { kind: "person", accountId: ADDRESS.accountId }, origin: "human_edit", summary: "A cut for the change of room",

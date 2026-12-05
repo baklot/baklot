@@ -50,18 +50,22 @@ export async function seedAudioDocuments(db: StateDatabase, address: StudioAddre
   const author = { kind: "person" as const, accountId: address.accountId };
   for (const document of AUDIO_DOCUMENTS) {
     const previous = await readStudioArtifact(db, { ...address, artifactId: document.artifactId });
-    await writeStudioArtifact(db, { ...address, ...document, baseRevision: previous?.revision.revision ?? null, author, origin: "human_edit", summary: "Local audio proof" });
+    await writeStudioArtifact(db, { ...address, ...document, baseRevision: previous?.revision.revision ?? null, author, origin: "human_edit", summary: "Local audio proof" , lineage: { from: "human_input" }});
   }
 }
 
 
 /** An actual local WAV, not an invented recording or a request to a voice provider. */
-export async function proofWav(): Promise<{ readonly bytes: Uint8Array; readonly hex: string }> {
+export async function proofWav(seconds = 6, hertz = 440): Promise<{ readonly bytes: Uint8Array; readonly hex: string }> {
   const dir = await mkdtemp(join(tmpdir(), "l-ij-audio-"));
   try {
     const file = join(dir, "recording.wav");
-    toneWav(file, 2, 440, -18);
-    const bytes = await readFile(file);
+    toneWav(file, seconds, hertz, -18);
+    // A recording settles at its end: a tone stopped at full level is the abrupt ending the audio check refuses.
+    const faded = join(dir, "faded.wav");
+    const fade = Bun.spawnSync(["ffmpeg", "-nostdin", "-v", "error", "-y", "-i", file, "-af", `afade=t=out:st=${Math.max(0, seconds - 1)}:d=1`, "-c:a", "pcm_s16le", faded]);
+    if (fade.exitCode !== 0) throw new Error(`the proof recording could not be faded: ${fade.stderr.toString()}`);
+    const bytes = await readFile(faded);
     return { bytes, hex: createHash("sha256").update(bytes).digest("hex") };
   } finally {
     await rm(dir, { recursive: true, force: true });

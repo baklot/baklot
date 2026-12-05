@@ -63,12 +63,12 @@ describe("audio change rules", () => {
   test("the recording plan is loaded from current production documents", async () => {
     const db = await startedProduction();
     expect((await loadStudioChangeReads(db, ADDRESS)).recordingPlan).toBeNull();
-    await writeStudioArtifact(db, { ...ADDRESS, artifactId: "recording-plan", type: "recording-plan", baseRevision: null, content: plan, author: OWNER, origin: "human_edit", summary: "Recording plan" }, { clock });
+    await writeStudioArtifact(db, { lineage: { from: "human_input" }, ...ADDRESS, artifactId: "recording-plan", type: "recording-plan", baseRevision: null, content: plan, author: OWNER, origin: "human_edit", summary: "Recording plan" }, { clock });
     expect((await loadStudioChangeReads(db, ADDRESS)).recordingPlan).toEqual(plan);
   });
   test("a sound-only recording-plan change uses the real recording-plan scope through request and acceptance", async () => {
     const db = await startedProduction();
-    await writeStudioArtifact(db, { ...ADDRESS, artifactId: "recording-plan", type: "recording-plan", baseRevision: null, content: plan, author: OWNER, origin: "human_edit", summary: "Recording plan" }, { clock });
+    await writeStudioArtifact(db, { lineage: { from: "human_input" }, ...ADDRESS, artifactId: "recording-plan", type: "recording-plan", baseRevision: null, content: plan, author: OWNER, origin: "human_edit", summary: "Recording plan" }, { clock });
     const interpreter = scriptedInterpreter(() => answer({ operations: [{ op: "set", path: "/recordings/0/where", value: "Remote" }] }));
     const counted = countingWrites(db);
     await expect(requestStudioChange(runtimeOver(counted.db, interpreter), ADDRESS, { person: OWNER, artifactId: "recording-plan", baseRevision: 1, text: "Record remotely." })).rejects.toMatchObject({ code: "out_of_scope" });
@@ -81,8 +81,8 @@ describe("audio change rules", () => {
     const brief = validateBrief((await readStudioArtifact(db, { ...ADDRESS, artifactId: "brief" }))?.content);
     const constraints = validateConstraints((await readStudioArtifact(db, { ...ADDRESS, artifactId: "constraints" }))?.content);
     if (!brief.valid || !constraints.valid) throw new Error("the starter documents did not validate");
-    await writeStudioArtifact(db, { ...ADDRESS, artifactId: "brief", type: "brief", baseRevision: 1, content: { ...brief.value, form: "podcast", story: "documentary/interview", container: "episode" }, author: OWNER, origin: "human_edit", summary: "Sound-only brief" }, { clock });
-    await writeStudioArtifact(db, { ...ADDRESS, artifactId: "constraints", type: "constraints", baseRevision: 1, content: { ...constraints.value, timebase: { kind: "audio", sampleRate: 48000, envelope: { minSamples: 48000, maxSamples: 3000000 } } }, author: OWNER, origin: "human_edit", summary: "Sound-only constraints" }, { clock });
+    await writeStudioArtifact(db, { lineage: { from: "human_input" }, ...ADDRESS, artifactId: "brief", type: "brief", baseRevision: 1, content: { ...brief.value, form: "podcast", story: "documentary/interview", container: "episode" }, author: OWNER, origin: "human_edit", summary: "Sound-only brief" }, { clock });
+    await writeStudioArtifact(db, { lineage: { from: "human_input" }, ...ADDRESS, artifactId: "constraints", type: "constraints", baseRevision: 1, content: { ...constraints.value, timebase: { kind: "audio", sampleRate: 48000, envelope: { minSamples: 48000, maxSamples: 3000000 } } }, author: OWNER, origin: "human_edit", summary: "Sound-only constraints" }, { clock });
     const commission = { schemaVersion: 1, productionId: PRODUCTION, title: "A recording", form: "podcast", medium: "audio", story: "documentary/interview", container: "episode", ask: "Record a conversation.", createdAt: new Date(clock()).toISOString(), createdBy: OWNER };
     await db.transaction(async (tx) => { tx.create(studioCommissionPath(ADDRESS), { format: STUDIO_COMMISSION_FORMAT, commission }); });
     const before = await readStudioArtifact(db, { ...ADDRESS, artifactId: "recording-plan" });
@@ -120,9 +120,9 @@ describe("audio change rules", () => {
   });
   test("a recording-plan change between validation and acceptance fences the relation write", async () => {
     const db = await startedProduction();
-    await writeStudioArtifact(db, { ...ADDRESS, artifactId: "recording-plan", type: "recording-plan", baseRevision: null, content: plan, author: OWNER, origin: "human_edit", summary: "Recording plan" }, { clock });
+    await writeStudioArtifact(db, { lineage: { from: "human_input" }, ...ADDRESS, artifactId: "recording-plan", type: "recording-plan", baseRevision: null, content: plan, author: OWNER, origin: "human_edit", summary: "Recording plan" }, { clock });
     const relationId = "audio-relation/r1~r2";
-    await writeStudioArtifact(db, { ...ADDRESS, artifactId: relationId, type: "audio-relation", baseRevision: null, content: relation, author: OWNER, origin: "human_edit", summary: "Audio relation" }, { clock });
+    await writeStudioArtifact(db, { lineage: { from: "human_input" }, ...ADDRESS, artifactId: relationId, type: "audio-relation", baseRevision: null, content: relation, author: OWNER, origin: "human_edit", summary: "Audio relation" }, { clock });
     const stage = loadStudioStageRegistry().byId.bridges;
     const previousScope = stage.change;
     stage.change = { artifactType: "audio-relation", editablePaths: ["/intent"], context: ["recording-plan"], maxOperations: 8, maxChangedBytes: 2000 };
@@ -155,7 +155,7 @@ describe("audio change rules", () => {
             const moved = structuredClone(plan) as { schemaVersion: 1; recordings: { id: string; order: number }[] };
             moved.recordings[0]!.order = 2;
             moved.recordings[2]!.order = 3;
-            await writeStudioArtifact(db, { ...ADDRESS, artifactId: "recording-plan", type: "recording-plan", baseRevision: 1, content: moved as Json, author: OWNER, origin: "human_edit", summary: "Reorder recordings" }, { clock });
+            await writeStudioArtifact(db, { lineage: { from: "human_input" }, ...ADDRESS, artifactId: "recording-plan", type: "recording-plan", baseRevision: 1, content: moved as Json, author: OWNER, origin: "human_edit", summary: "Reorder recordings" }, { clock });
           }
           return result;
         },

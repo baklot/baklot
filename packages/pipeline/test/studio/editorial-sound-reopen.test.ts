@@ -22,7 +22,7 @@ async function acceptedSound() {
   await db.transaction(async (tx) => tx.set(studioTitlePath(ADDRESS.accountId, ADDRESS.productionId), { format: STUDIO_TITLE_FORMAT, title: "Test production" }));
   const { timeline, sound } = editorialFixture();
   for (const [artifactId, content] of [["timeline", timeline], ["sound-edit", sound]] as const) {
-    await writeStudioArtifact(db, { ...ADDRESS, artifactId, type: artifactId, baseRevision: null, content: content as unknown as Json, author: OWNER, origin: "human_edit", summary: "Editorial fixture" }, { clock });
+    await writeStudioArtifact(db, { ...ADDRESS, artifactId, type: artifactId, baseRevision: null, content: content as unknown as Json, author: OWNER, origin: "human_edit", summary: "Editorial fixture", lineage: { from: "human_input" } }, { clock });
   }
   await rederiveStudioEditDecision(db, ADDRESS, { clock });
   const view = await readStudioStageCallView(rt, ADDRESS, OWNER, "sound-edit", options);
@@ -105,7 +105,7 @@ describe("accepted Sound edit revision", () => {
     const { db, rt } = await acceptedSound();
     const view = await readStudioStageCallView(rt, ADDRESS, OWNER, "sound-edit", options);
     const sound = (await readStudioArtifact(db, { ...ADDRESS, artifactId: "sound-edit" }))!;
-    await writeStudioArtifact(db, { ...ADDRESS, artifactId: "sound-edit", type: "sound-edit", baseRevision: sound.pointer.revision, content: sound.content, author: OWNER, origin: "human_edit", summary: "New sound revision" }, { clock });
+    await writeStudioArtifact(db, { ...ADDRESS, artifactId: "sound-edit", type: "sound-edit", baseRevision: sound.pointer.revision, content: sound.content, author: OWNER, origin: "human_edit", summary: "New sound revision", lineage: { from: "human_input" } }, { clock });
     await expect(pinStageNote(rt, ADDRESS, { person: OWNER, clientViewDigest: view.viewDigest, view, body: "Change the sound.", expectedEpoch: null })).rejects.toMatchObject({ code: "view_changed" });
   });
 });

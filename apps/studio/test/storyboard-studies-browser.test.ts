@@ -29,7 +29,7 @@ test("storyboard cards load their image media and keep prohibited shots text-onl
     for (const doc of f3Documents().filter((item) => item.artifactId !== "shot-contract/SH04")) {
       const content = doc.artifactId === "shot-contract/SH03" && doc.content !== null && typeof doc.content === "object" && !Array.isArray(doc.content)
         ? { ...doc.content, prohibitions: [{ kind: "generated_imagery", detail: "No generated imagery." }] } : doc.content;
-      await writeStudioArtifact(rt.db, { ...address, artifactId: doc.artifactId, type: doc.type, baseRevision: null, content, author: person, origin: "human_edit", summary: "Local storyboard fixture" });
+      await writeStudioArtifact(rt.db, { lineage: { from: "human_input" }, ...address, artifactId: doc.artifactId, type: doc.type, baseRevision: null, content, author: person, origin: "human_edit", summary: "Local storyboard fixture" });
     }
     if (!rt.media) throw new Error("local media store missing");
     const bytes = syntheticPng(320, 180);
@@ -40,9 +40,9 @@ test("storyboard cards load their image media and keep prohibited shots text-onl
       const input = studioArtifactInputDigest(state, artifactId);
       const shot = await readStudioArtifact(rt.db, { ...address, artifactId: `shot-contract/${shotId}` });
       if (!input.ok || !shot) throw new Error("fixture study inputs missing");
-      await writeStudioArtifact(rt.db, { ...address, artifactId, type: "board-study", baseRevision: null, content: null, digest: stored.digest, author: { kind: "system", component: "fixture" }, origin: "transform", summary: "Fake provider image", inputs: [{ artifactId: shot.revision.artifactId, revision: shot.revision.revision, digest: shot.revision.digest }], inputDigest: input.digest });
+      await writeStudioArtifact(rt.db, { lineage: { from: "sources", refs: [{ artifactId: shot.revision.artifactId, revision: shot.revision.revision, digest: shot.revision.digest }] }, ...address, artifactId, type: "board-study", baseRevision: null, content: null, digest: stored.digest, author: { kind: "system", component: "fixture" }, origin: "transform", summary: "Fake provider image", inputs: [{ artifactId: shot.revision.artifactId, revision: shot.revision.revision, digest: shot.revision.digest }], inputDigest: input.digest });
     }
-    await writeStudioArtifact(rt.db, { ...address, artifactId: "poc-study/1", type: "poc-study", baseRevision: null, content: null, digest: stored.digest, author: { kind: "system", component: "fixture" }, origin: "transform", summary: "Fake concept image", inputs: [], inputDigest: studioDigest({ fixture: "concept" }) });
+    await writeStudioArtifact(rt.db, { lineage: { from: "no_recording_content" }, ...address, artifactId: "poc-study/1", type: "poc-study", baseRevision: null, content: null, digest: stored.digest, author: { kind: "system", component: "fixture" }, origin: "transform", summary: "Fake concept image", inputs: [], inputDigest: studioDigest({ fixture: "concept" }) });
     await deriveStudioBoard(rt, address, null);
     const { page } = browser;
     await page.goto(`${stack.origin}/studio/${encodeURIComponent(productionId)}/storyboard`, { waitUntil: "load" });

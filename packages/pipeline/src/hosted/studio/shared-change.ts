@@ -10,6 +10,8 @@ import { validateStudioPointer, type StudioPointer } from "../../../../core/src/
 import { hostedProductionPath, StateConflict, type Json, type Production, type StateDatabase, type StateTransaction } from "../production-state.ts";
 import { assertStateMutationBudget, canonicalStateJson, loadJsonValueByDigest, publishJsonValue, stateScopePath, StateValueIntegrityError, type StateScope } from "../state-values.ts";
 import { loadStudioArtifacts, readStudioArtifact, StudioArtifactConflict, StudioArtifactRefused } from "./artifact-store.ts";
+import type { StudioArtifactLineage } from "./audio/lineage-classes.ts";
+import { studioRecordingRefsIn } from "./audio/lineage.ts";
 import { studioAfterChange, studioStaleOf, type StudioStaleItem } from "./change.ts";
 import { studioArtifactPointerPath, studioDigest, studioProductionScope, type StudioArtifactSnapshot, type StudioPerson, type StudioRuntime } from "./contract.ts";
 import type { StudioAddress } from "./controller-core.ts";
@@ -249,14 +251,25 @@ export interface StudioSharedPreview {
  readonly blockers: readonly StudioSharedBlocker[];
  readonly lines: readonly string[];
 }
+/** What a shared write declares it was made from: the production documents a share copied it from (its inputs are exactly that copy), the revision a person's change replaces, and the recordings and transcripts its content names. A first document a person proposed is typed by that person. */
+function proposedLineage(proposal: SharedProposal, write: SharedProposal["writes"][number], content: Json | null): StudioArtifactLineage {
+ const shareOfProduction = proposal.maker.kind === "system" && write.layer.kind !== "production";
+ const base: ArtifactRef[] = shareOfProduction || write.baseRevision === null || write.baseDigest === null ? [] : [{ artifactId: write.artifactId, revision: write.baseRevision, digest: write.baseDigest }];
+ const copySource = shareOfProduction ? proposal.writes.find((item) => item.layer.kind === "production") : undefined;
+ const moved: ArtifactRef[] = copySource !== undefined && copySource.baseRevision !== null && copySource.baseDigest !== null ? [{ artifactId: copySource.artifactId, revision: copySource.baseRevision, digest: copySource.baseDigest }] : [];
+ const refs = [...base, ...moved, ...(content === null ? [] : studioRecordingRefsIn(content))];
+ if (refs.length > 0) return { from: "sources", refs };
+ return write.baseRevision === null && proposal.maker.kind === "person" && write.layer.kind !== "production" ? { from: "human_input" } : { from: "no_recording_content" };
+}
+
 async function writeValues(db: StateDatabase, accountId: string, proposal: SharedProposal, author: StudioPerson): Promise<StudioLayerWrite[]> {
  const result: StudioLayerWrite[] = [];
  for (const write of proposal.writes) {
   if ("remove" in write) {
-   result.push({ layer: write.layer, artifactId: write.artifactId, type: write.type, baseRevision: write.baseRevision, remove: true, author, proposalId: proposal.proposalId });
+   result.push({ layer: write.layer, artifactId: write.artifactId, type: write.type, baseRevision: write.baseRevision, remove: true, author, proposalId: proposal.proposalId, lineage: proposedLineage(proposal, write, null) });
   } else {
    const content = await loadJsonValueByDigest(db, scopeFor(accountId, write.layer), "studio-document", write.after);
-   result.push({ layer: write.layer, artifactId: write.artifactId, type: write.type, baseRevision: write.baseRevision, content, author, origin: "change_request", proposalId: proposal.proposalId, summary: proposal.summary });
+   result.push({ layer: write.layer, artifactId: write.artifactId, type: write.type, baseRevision: write.baseRevision, content, author, origin: "change_request", proposalId: proposal.proposalId, summary: proposal.summary, lineage: proposedLineage(proposal, write, content)});
   }
  }
  return result;

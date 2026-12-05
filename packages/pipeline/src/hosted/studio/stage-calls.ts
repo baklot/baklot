@@ -11,13 +11,15 @@ import { validateStageNote, validateStageNoteAnswer, validateStageNoteWithdrawal
 import { hostedActionPath, hostedProductionPath, type Action, type Json, type Production, type StateDatabase, type StateTransaction } from "../production-state.ts";
 import { hostedActionId } from "../controller.ts";
 import type { WorkflowBinding } from "../workflow-graph.ts";
-import { assertStateMutationBudget, StateValueIntegrityError } from "../state-values.ts";
+import { assertStateMutationBudget, bufferedTransaction, StateValueIntegrityError } from "../state-values.ts";
 import { isStudioMediaAnchor, studioAnchorShot, StudioAnchorRefused, validateStudioAnchor, type StudioAnchorTargets } from "./anchors.ts";
 import { assertStudioAccessCurrent, type StudioAccess } from "./access.ts";
 import { readStudioArtifact, studioArtifactFence, StudioArtifactRefused } from "./artifact-store.ts";
 import { productionMedium, readStudioCommission } from "./commission-store.ts";
 import { prepareStudioListeningAcceptance } from "./audio/acceptance-order.ts";
-import { studioDigest, type StudioArtifactSnapshot, type StudioAssertionVerifier, type StudioPerson, type StudioRuntime } from "./contract.ts";
+import { prepareStudioDecisionConsent, studioConsentStageHeldLine, StudioConsentFenceMoved, StudioConsentHeld, withStudioConsentClearance, writeStudioDecision, type StudioDecisionSubject } from "./audio/consent-fence.ts";
+import { studioAudioPlanSources } from "./audio/plan-provenance.ts";
+import { studioDigest, type StudioArtifactSnapshot, type StudioAssertionVerifier, type StudioBindingState, type StudioPerson, type StudioRuntime } from "./contract.ts";
 import { iso, nowOf, readStudioHead, type StudioAddress, type StudioReader } from "./controller-core.ts";
 import { loadStudioBindingState, readStudioProductionView, type StudioProductionView } from "./controller.ts";
 import { studioEvidenceNodes } from "./graph.ts";
@@ -34,10 +36,10 @@ import { readStudioPlacement } from "./projects.ts";
 import { isStudioProductionArchived } from "./production-listing.ts";
 import { prepareStudioActJournal, type StudioActToken } from "./act-journal-store.ts";
 import { assertStudioWorkActive, StudioWorkStopped } from "./resume-hold.ts";
-import { studioReviewMediaFrom, studioViewingDigests } from "./review-media.ts";
+import { readStudioReviewSource, studioReviewMediaFrom, studioViewingDigests } from "./review-media.ts";
 import { loadStudioReviewState, readStudioReviewChallenge, studioReviewSequence, type PreparedStudioDecision, type StudioDecisionWritePreparation } from "./review.ts";
 import { HUMAN_CURRENCY_KEYS } from "./human-currency.ts";
-import { studioLayerArtifactIndexPath } from "./scope-store.ts";
+import { readStudioLayerArtifact, studioLayerArtifactIndexPath } from "./scope-store.ts";
 import { readCurrentStudioSharedFreeze } from "./shared-freeze.ts";
 import { effectiveStageDefinition, loadStudioStageRegistry, studioEvidenceStation, type StudioStageScope } from "./stage-registry.ts";
 import type { StudioEscalationChoice, StudioLineLink } from "./stage-view.ts";
@@ -162,6 +164,65 @@ export interface StudioStageCallView {
  /** True for a stage of an imported production (imported.ts): a plain call, never a decision, and it starts nothing. */
  readonly imported?: true;
 }
+
+/** Translate the shared fence's two outcomes at the decision boundary. */
+export function studioDecisionConsentError(error: unknown): never {
+ if (error instanceof StudioConsentHeld) throw new StudioStageCallRefused("not_ready", studioConsentStageHeldLine(error.reason), studioConsentStageHeldLine(error.reason));
+ if (error instanceof StudioConsentFenceMoved) throw new StudioStageCallRefused("view_changed", "The stage changed while it was being read.");
+ throw error;
+}
+
+/** Read the exact source of a copy, rather than reconstructing it from the current stage binding. */
+export async function studioDecisionReviewSource(rt: StudioRuntime, address: StudioAddress, stageId: StageId, version: number, expectedId?: string): Promise<StudioDecisionSubject["reviewSource"]> {
+ const copy = await studioReviewMediaFrom(rt.db, address, stageId, version);
+ if (!copy) {
+  if (expectedId !== undefined) throw new StudioStageCallRefused("view_changed", "The review copy changed while it was being read.");
+  return null;
+ }
+ if (expectedId !== undefined && copy.record.id !== expectedId) throw new StudioStageCallRefused("view_changed", "The review copy changed while it was being read.");
+ if (!rt.media) throw new StudioStageCallRefused("not_ready", "The review copy is unavailable.");
+ return readStudioReviewSource({ db: rt.db, media: rt.media }, address, copy.record);
+}
+
+/** The bound primary and the source of the current review copy, never the stage's historical takes. */
+export async function studioStageDecisionSubject(rt: StudioRuntime, address: StudioAddress, view: Pick<StudioStageCallView, "stageId" | "binding" | "reviewMedia">): Promise<StudioDecisionSubject> {
+ const commission = await readStudioCommission(rt.db, address);
+ if (commission?.medium !== "audio") return { refs: [] };
+ const definition = effectiveStageDefinition(loadStudioStageRegistry(), view.stageId, { medium: "audio", form: commission.form, story: commission.story }).definition;
+ const primary = view.binding.artifacts.find((ref) => ref.artifactId === definition.artifacts.primary);
+ const media = view.reviewMedia;
+ const current = media?.copies.find((copy) => copy.version === media.current);
+ if (media && !current) throw new StudioStageCallRefused("view_changed", "The review copy changed while it was being read.");
+ const reviewSource = media && current ? await studioDecisionReviewSource(rt, address, media.stageId, media.current, current.recordId) : null;
+ if (primary === undefined) return { refs: [], reviewSource };
+ const sources = await audioDecisionSources(rt, address, view.binding, primary);
+ return sources === null ? { refs: [primary], reviewSource } : { refs: [], sources, reviewSource };
+}
+
+/** The rows and copy chain belong to the binding that produced the view, not a later binding. */
+async function audioDecisionSources(rt: StudioRuntime, address: StudioAddress, binding: StudioStageBinding, primary: ArtifactRef): Promise<NonNullable<StudioDecisionSubject["sources"]> | null> {
+ const captured = stageBindingStates.get(binding);
+ const own = captured !== undefined && captured.db === rt.db && captured.accountId === address.accountId && captured.productionId === address.productionId ? captured : null;
+ const existing = own?.sources.get(primary.artifactId);
+ if (existing !== undefined) return existing;
+ const read = async () => {
+  const state = own?.state ?? await loadStudioBindingState(rt.db, address, rt.release ?? STUDIO_GATE_RELEASE);
+  const rows = state.layers?.sources.get(primary.artifactId);
+  if (rows === undefined || rows.length === 0) return null;
+  return (await studioAudioPlanSources(rt.db, address, state, [primary]))[0]!.sources;
+ };
+ const pending = read();
+ own?.sources.set(primary.artifactId, pending);
+ return pending;
+}
+
+/** Include the bound audio primary's source identities in the token the owner receives. */
+export async function studioStageAudioSourcesDigest(rt: StudioRuntime, address: StudioAddress, binding: StudioStageBinding, primaryId: string | null): Promise<string | null> {
+ const primary = binding.artifacts.find((ref) => ref.artifactId === primaryId);
+ if (primary === undefined) return null;
+ const sources = await audioDecisionSources(rt, address, binding, primary);
+ return sources === null ? null : studioDigest(sources);
+}
 export interface StudioStageBindingRead { readonly binding: StudioStageBinding; readonly source: StudioStageSourceFence }
 
 /** One fenced source shared by the stage bindings of a production. */
@@ -177,6 +238,7 @@ interface BindingSourceState {
  readonly actions: Map<string, Promise<Action | null>>;
 }
 const bindingSources = new WeakMap<StudioStageBindingSource, BindingSourceState>();
+const stageBindingStates = new WeakMap<StudioStageBinding, { readonly db: StateDatabase; readonly accountId: string; readonly productionId: string; readonly state: StudioBindingState; readonly sources: Map<string, Promise<NonNullable<StudioDecisionSubject["sources"]> | null>> }>();
 
 function bindingSourceState(db: StateDatabase, address: StudioAddress, loaded: StudioStageBindingSource): BindingSourceState {
  const state = bindingSources.get(loaded);
@@ -311,10 +373,11 @@ export function assertStageNotesCanSendBack(states: readonly StudioNoteState[], 
  return ids;
 }
 export { stageCallState };
-export function stageViewDigest(parts: { readonly binding: StudioStageBinding; readonly status: { readonly stamp: string; readonly word: string }; readonly notes: readonly StudioNoteState[]; readonly current: StageCall | StudioDecisionCall | null; readonly decisionViewDigest: string | null; readonly player?: string | null; readonly starts?: string | null }): string {
+export function stageViewDigest(parts: { readonly binding: StudioStageBinding; readonly status: { readonly stamp: string; readonly word: string }; readonly notes: readonly StudioNoteState[]; readonly current: StageCall | StudioDecisionCall | null; readonly decisionViewDigest: string | null; readonly player?: string | null; readonly starts?: string | null; readonly audioSources?: string | null }): string {
  const openNoteIds = parts.notes.filter((item) => item.state === "open" || item.state === "sent").map((item) => item.note.id).sort();
  return studioDigest({
   bindingDigest: parts.binding.digest, status: { stamp: parts.status.stamp, word: parts.status.word }, openNoteIds, currentCall: parts.current, decisionViewDigest: parts.decisionViewDigest,
+  ...(parts.audioSources == null ? {} : { audioSources: parts.audioSources }),
   ...(parts.player == null ? {} : { player: parts.player }),
   // What the call starts and the most it can cost is part of what the person decides on: a changed price is a changed view.
   ...(parts.starts == null ? {} : { starts: parts.starts })
@@ -482,7 +545,9 @@ export async function stageBindingFrom(db: StateDatabase, address: StudioAddress
    }
   }
  }
- return studioStageBindingOf(artifacts, evidence);
+ const binding = studioStageBindingOf(artifacts, evidence);
+ stageBindingStates.set(binding, { db, accountId: address.accountId, productionId: address.productionId, state: (await loaded.productionView()).state, sources: new Map() });
+ return binding;
 }
 
 /** Project a stage binding from the controller's preliminary view without recursively reading the controller. */
@@ -646,43 +711,56 @@ async function recordCall(rt: StudioRuntime, address: StudioAddress, input: Stag
  await checkView(rt.db, address, input.person, input.clientViewDigest, input.view);
  if (input.view.decisionStage) refuse("passkey_required", "this stage needs a passkey decision");
  if (await isStudioProductionArchived(rt.db, address)) refuse("not_found", "studio production not found");
+ const consentFence = input.call === "accept" ? await prepareStudioDecisionConsent(rt, address, await studioStageDecisionSubject(rt, address, input.view)) : null;
  const callId = nextId("call"); const now = nowOf(rt); const createdAt = iso(now);
- return rt.db.transaction(async function recordStageCallMutation(tx) {
-  if (await isStudioProductionArchived(tx, address)) refuse("not_found", "studio production not found");
-  await assertStudioWorkActive(tx, address, workFence.epoch);
-  if (input.guard !== undefined) await input.guard(tx);
-  if (input.view.stageId === "bridges" && input.call === "send_back" && input.view.imported !== true) await assertTransitionsRevisionAllowed(tx, rt.db, address);
-  const current = await stageContext(tx, address, input.view);
-  if (input.call === "accept" && input.view.joinRepair !== undefined) {
-   throw new StudioStageCallRefused(`join_needs_repair:${input.view.joinRepair.joinId}`, input.view.joinRepair.words, input.view.joinRepair.words);
-  }
-  checkWaiting(input.view, current.calls, input.call);
-  if (input.call === "accept" || input.view.stageId !== "bridges") await assertStageCallReviewMediaCurrent(tx, address, input.view);
-  if (input.call === "accept") {
-   assertStageNotesCanAccept(current.notes);
-  }
-  const noteIds = input.call === "send_back" ? assertStageNotesCanSendBack(current.notes, input.view.binding.digest) : [];
-  const candidate = { schemaVersion: 1, id: callId, productionId: address.productionId, stageId: input.view.stageId, call: input.call, binding: input.view.binding, version: input.view.version, noteIds, actor: input.person, createdAt };
-  const checked = validateStageCall(candidate);
-  if (!checked.valid) throw new StateValueIntegrityError(`invalid stage call: ${JSON.stringify(checked.failures)}`);
-  const head: StudioStageCallsHead = { format: STUDIO_STAGE_CALL_HEAD_FORMAT, productionId: address.productionId, stageId: input.view.stageId, callIds: [...(current.callsHead?.callIds ?? []), callId] };
-  const imported = input.view.imported === true;
-  const journal = imported ? null : await prepareStudioActJournal(tx, address, now, workFence.epoch);
-  const continuation = journal === null ? null : journal.append({ kind: "stage_call", stageId: input.view.stageId, callId });
-  const study = imported ? null : studioStudyForCall({ stageId: input.view.stageId, call: input.call, callId });
-  const studyWrite = study === null ? null : await prepareStudioStudyRequest(tx, address, { ...study, authorizedEpoch: workFence.epoch });
-  // A call whose most is not known (`"unbounded"`) records no price: nothing a null ceiling could write would limit what it starts.
-  const budget = typeof input.ceilingMicros === "number" ? newStudioCallBudget(address, studioCallBudgetId("stage_call", callId), input.ceilingMicros, input.pricedItems ?? []) : null;
-  const listening = !imported && input.call === "accept" && (input.view.stageId === "pages" || input.view.stageId === "bridges")
-   ? await prepareStudioListeningAcceptance(tx, address, { kind: "stage_call", stageId: input.view.stageId, id: callId, budgetId: budget?.value.budgetId ?? null }) : null;
-  assertStateMutationBudget([head, checked.value, ...(journal?.mutationDocuments() ?? []), ...(studyWrite?.documents ?? []), ...(budget === null ? [] : [budget.value]), ...(listening === null ? [] : [listening.value])]);
-  tx.create(studioStageCallPath(address, input.view.stageId, callId), checked.value);
-  if (budget !== null) tx.create(budget.path, budget.value);
-  if (listening !== null) tx.set(listening.path, listening.value);
-  tx.set(studioStageCallsHeadPath(address, input.view.stageId), head);
-  journal?.write();
-  studyWrite?.write(tx);
-  return { callId, continuation, epoch: workFence.epoch };
+  return rt.db.transaction(async function recordStageCallMutation(rawTx) {
+   const record = async (tx: StateTransaction) => {
+    if (await isStudioProductionArchived(tx, address)) refuse("not_found", "studio production not found");
+    await assertStudioWorkActive(tx, address, workFence.epoch);
+    if (input.guard !== undefined) await input.guard(tx);
+    if (input.view.stageId === "bridges" && input.call === "send_back" && input.view.imported !== true) await assertTransitionsRevisionAllowed(tx, rt.db, address);
+    const current = await stageContext(tx, address, input.view);
+    if (input.call === "accept" && input.view.joinRepair !== undefined) {
+     throw new StudioStageCallRefused(`join_needs_repair:${input.view.joinRepair.joinId}`, input.view.joinRepair.words, input.view.joinRepair.words);
+    }
+    checkWaiting(input.view, current.calls, input.call);
+    if (input.call === "accept" || input.view.stageId !== "bridges") await assertStageCallReviewMediaCurrent(tx, address, input.view);
+    if (input.call === "accept") {
+     assertStageNotesCanAccept(current.notes);
+    }
+    const noteIds = input.call === "send_back" ? assertStageNotesCanSendBack(current.notes, input.view.binding.digest) : [];
+    const candidate = { schemaVersion: 1, id: callId, productionId: address.productionId, stageId: input.view.stageId, call: input.call, binding: input.view.binding, version: input.view.version, noteIds, actor: input.person, createdAt };
+    const checked = validateStageCall(candidate);
+    if (!checked.valid) throw new StateValueIntegrityError(`invalid stage call: ${JSON.stringify(checked.failures)}`);
+    const head: StudioStageCallsHead = { format: STUDIO_STAGE_CALL_HEAD_FORMAT, productionId: address.productionId, stageId: input.view.stageId, callIds: [...(current.callsHead?.callIds ?? []), callId] };
+    const imported = input.view.imported === true;
+    const journal = imported ? null : await prepareStudioActJournal(tx, address, now, workFence.epoch);
+    const continuation = journal === null ? null : journal.append({ kind: "stage_call", stageId: input.view.stageId, callId });
+    const study = imported ? null : studioStudyForCall({ stageId: input.view.stageId, call: input.call, callId });
+    const studyWrite = study === null ? null : await prepareStudioStudyRequest(tx, address, { ...study, authorizedEpoch: workFence.epoch });
+    // A call whose most is not known (`"unbounded"`) records no price: nothing a null ceiling could write would limit what it starts.
+    const budget = typeof input.ceilingMicros === "number" ? newStudioCallBudget(address, studioCallBudgetId("stage_call", callId), input.ceilingMicros, input.pricedItems ?? []) : null;
+    const listening = !imported && input.call === "accept" && (input.view.stageId === "pages" || input.view.stageId === "bridges")
+     ? await prepareStudioListeningAcceptance(tx, address, { kind: "stage_call", stageId: input.view.stageId, id: callId, budgetId: budget?.value.budgetId ?? null }) : null;
+    assertStateMutationBudget([head, checked.value, ...(journal?.mutationDocuments() ?? []), ...(studyWrite?.documents ?? []), ...(budget === null ? [] : [budget.value]), ...(listening === null ? [] : [listening.value])]);
+    tx.create(studioStageCallPath(address, input.view.stageId, callId), checked.value);
+    if (budget !== null) tx.create(budget.path, budget.value);
+    if (listening !== null) tx.set(listening.path, listening.value);
+    tx.set(studioStageCallsHeadPath(address, input.view.stageId), head);
+    journal?.write();
+    studyWrite?.write(tx);
+    return { callId, continuation, epoch: workFence.epoch };
+   };
+   if (consentFence === null) return record(rawTx);
+   try {
+    return await withStudioConsentClearance(rawTx, address, createdAt, consentFence, async (clearance, tx) => {
+     const staged = bufferedTransaction(tx);
+     const result = await record(staged.tx);
+     writeStudioDecision(tx, address, clearance, staged.flush);
+     return result;
+    });
+   }
+   catch (error) { studioDecisionConsentError(error); }
  });
 }
 export async function pinStageNote(rt: StudioRuntime, address: StudioAddress, input: {

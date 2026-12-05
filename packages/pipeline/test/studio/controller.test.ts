@@ -44,14 +44,14 @@ async function seedF1(db: StateDatabase): Promise<void> {
   for (const doc of f1Documents()) {
     await writeStudioArtifact(
       db,
-      { accountId: ACCOUNT, productionId: PRODUCTION, artifactId: doc.artifactId, type: doc.type, baseRevision: null, content: doc.content, author: PERSON, origin: "human_edit", summary: `F1 ${doc.artifactId}` },
+      { lineage: { from: "human_input" }, accountId: ACCOUNT, productionId: PRODUCTION, artifactId: doc.artifactId, type: doc.type, baseRevision: null, content: doc.content, author: PERSON, origin: "human_edit", summary: `F1 ${doc.artifactId}` },
       { clock },
     );
   }
   const series = f1Artifacts().find((artifact) => artifact.type === "series-state");
   await writeStudioArtifact(
     db,
-    { accountId: ACCOUNT, productionId: PRODUCTION, artifactId: "series-state", type: "series-state", baseRevision: null, content: series!.content, author: PERSON, origin: "human_edit", summary: "F1 series state" },
+    { lineage: { from: "human_input" }, accountId: ACCOUNT, productionId: PRODUCTION, artifactId: "series-state", type: "series-state", baseRevision: null, content: series!.content, author: PERSON, origin: "human_edit", summary: "F1 series state" },
     { clock },
   );
 }
@@ -136,7 +136,7 @@ describe("controller", () => {
     const scriptContent = script.content as Record<string, Json>;
     const lines = scriptContent.lines as { id: string; beatId: string; text: string }[];
     const edited = { ...scriptContent, lines: [{ ...lines[0]!, text: "The room is very bright." }, ...lines.slice(1)] };
-    await writeStudioArtifact(db, { accountId: ACCOUNT, productionId: PRODUCTION, artifactId: "script", type: "script", baseRevision: script.revision, content: edited, author: PERSON, origin: "human_edit", summary: "Autosave" }, { clock });
+    await writeStudioArtifact(db, { lineage: { from: "human_input" }, accountId: ACCOUNT, productionId: PRODUCTION, artifactId: "script", type: "script", baseRevision: script.revision, content: edited, author: PERSON, origin: "human_edit", summary: "Autosave" }, { clock });
     await recompileStudioPlan(db, ADDRESS, { clock });
     await expect(replanStudioProduction(db, ADDRESS, { clock })).rejects.toBeInstanceOf(StateConflict);
 
@@ -171,7 +171,7 @@ describe("controller", () => {
     const current = (await loadStudioArtifacts(db, ADDRESS)).find((artifact) => artifact.artifactId === "shot-contract/f1-s2")!;
     await writeStudioArtifact(
       db,
-      { accountId: ACCOUNT, productionId: PRODUCTION, artifactId: shot.artifactId, type: shot.type, baseRevision: current.revision, content: { ...(shot.content as Record<string, Json>), prompt: "Edited prompt." }, author: PERSON, origin: "human_edit", summary: "Edit" },
+      { lineage: { from: "human_input" }, accountId: ACCOUNT, productionId: PRODUCTION, artifactId: shot.artifactId, type: shot.type, baseRevision: current.revision, content: { ...(shot.content as Record<string, Json>), prompt: "Edited prompt." }, author: PERSON, origin: "human_edit", summary: "Edit" },
       { clock },
     );
     await recompileStudioPlan(db, ADDRESS, { clock });
@@ -226,7 +226,7 @@ describe("controller", () => {
     const current = (await loadStudioArtifacts(db, ADDRESS)).find((artifact) => artifact.artifactId === "shot-contract/f1-s1")!;
     await writeStudioArtifact(
       db,
-      { accountId: ACCOUNT, productionId: PRODUCTION, artifactId: shot.artifactId, type: shot.type, baseRevision: current.revision, content: withoutNarration, author: PERSON, origin: "human_edit", summary: "Remove narration" },
+      { lineage: { from: "human_input" }, accountId: ACCOUNT, productionId: PRODUCTION, artifactId: shot.artifactId, type: shot.type, baseRevision: current.revision, content: withoutNarration, author: PERSON, origin: "human_edit", summary: "Remove narration" },
       { clock },
     );
     const recompiled = await recompileStudioPlan(db, ADDRESS, { clock });

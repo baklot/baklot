@@ -9,7 +9,7 @@ import { CUT_UNIT, DELIVER_UNIT, INTENT_UNIT, shotUnit, studioDigest, studioRevi
 import { readStudioWorkFence } from "./resume-hold.ts";
 import { readStudioLiveReviewBindings, type StudioOpeningInput, type StudioProductionView } from "./controller.ts";
 import type { StudioAddress, StudioClockOptions } from "./controller-core.ts";
-import { resolveStudioSelector, studioDecisionBinding, studioGateBinding } from "./graph.ts";
+import { resolveStudioSelector, studioBoundInputs, studioDecisionBinding, studioGateBinding } from "./graph.ts";
 import { STUDIO_GATE_RELEASE } from "./release-data.ts";
 import { studioReviewMediaFor, studioViewingDigests, type StudioReviewMediaRead } from "./review-media.ts";
 import { loadStudioReviewState, prepareStudioDecision, readStudioReviewChallenge, recordStudioDecision, reviewTargetsOf, StudioDecisionRefused, studioCurrentVersion, studioEligibility, studioReviewSequence, type PreparedStudioDecision, type StudioDecisionWritePreparation, type StudioReviewState, type StudioReviewVersionRecord, type StudioVectorItem } from "./review.ts";
@@ -18,6 +18,8 @@ import type { RecordStudioDecisionOptions } from "./review.ts";
 import { deliverReviewNotices, reviewNoticeSenderOf, withReviewNoticeRecord } from "./review-notices.ts";
 import { currentBinding, currentItems, snapshotDatabase } from "./round-currency.ts";
 import { assertStageNotesCanAccept, loadStageBindingSource, noteStates, readStageCalls, readStageCallsHead, readStageNoteSends, readStageNotes, readStageNotesHead, readStageSourceFence, StudioStageCallRefused, type StageId, type StudioDecisionCall, type StudioNoteState, type StudioStageCallsHead, type StudioStageNotesHead, type StudioStageSourceFence } from "./stage-calls.ts";
+import { studioDecisionConsentError, studioDecisionReviewSource } from "./stage-calls.ts";
+import { assertStudioConsentFence, prepareStudioDecisionConsent, type StudioConsentFence } from "./audio/consent-fence.ts";
 import { STUDIO_DEPENDENCY_GRAPH } from "./dependency-graph.ts";
 import { loadStudioStageRegistry } from "./stage-registry.ts";
 import { studioVisibleStages } from "./scope.ts";
@@ -197,16 +199,18 @@ function liveRoundInputs(production: StudioProductionView, round: StudioRoundSta
       : unit === null || gate === null ? null : studioGateBinding(state, unit, gate);
     const selectors: string[] = stage === "escalation"
       ? STUDIO_DEPENDENCY_GRAPH.decisions.filter((item) => item.stage === stage && item.subject === subject.kind)
-        .flatMap((item) => item.inputs.filter((input) => input.edge === "binds").map((input) => input.selector))
+        .flatMap((item) => studioBoundInputs(state, item).map((input) => input.selector))
       : STUDIO_DEPENDENCY_GRAPH.evidence.filter((item) => unit !== null && item.unitKind === unit.kind && item.gate === gate)
-        .flatMap((item) => item.inputs.filter((input) => input.edge === "binds").map((input) => input.selector));
+        .flatMap((item) => studioBoundInputs(state, item).map((input) => input.selector));
     const params = unit?.params ?? (subject.kind === "shot" ? { shotId: subject.shotId } : {});
     const inputs = [...new Set(selectors)].sort().map((selector) => {
       const resolved = resolveStudioSelector(state, selector, params);
       if ("unavailable" in resolved) return { selector, unavailable: resolved.unavailable };
-      return { selector, entries: resolved.entries.map((entry) => ({
-        ...entry, revision: state.artifacts.get(entry.id)?.revision ?? state.series?.artifacts.get(entry.id)?.revision ?? null,
-      })) };
+      return {
+        selector, entries: resolved.entries.map((entry) => ({
+          ...entry, revision: state.artifacts.get(entry.id)?.revision ?? state.series?.artifacts.get(entry.id)?.revision ?? null,
+        }))
+      };
     });
     return { subject, binding: binding === null ? null : binding.ok ? binding.binding : { unavailable: binding.reasons }, inputs };
   });
@@ -237,6 +241,7 @@ interface RoundSnapshot {
   readonly stageId: StageId;
   readonly media: RoundMediaSnapshot;
   readonly standing: StudioRoundStanding;
+  readonly consent: StudioConsentFence;
 }
 
 async function assertRoundFence(tx: StateTransaction, address: StudioAddress, source: StudioStageSourceFence, media: RoundMediaSnapshot): Promise<void> {
@@ -248,7 +253,11 @@ async function assertRoundFence(tx: StateTransaction, address: StudioAddress, so
   }
 }
 
-async function assertRoundSnapshot(tx: StateTransaction, address: StudioAddress, snapshot: RoundSnapshot): Promise<void> {
+async function assertRoundSnapshot(tx: StateTransaction, address: StudioAddress, snapshot: RoundSnapshot, approve = false, clock: () => number = Date.now): Promise<void> {
+  if (approve) {
+    try { await assertStudioConsentFence(tx, address, new Date(clock()).toISOString(), snapshot.consent); }
+    catch (error) { studioDecisionConsentError(error); }
+  }
   await assertStudioAccessCurrent(tx, snapshot.access);
   await assertRoundFence(tx, address, snapshot.source, snapshot.media);
   const [notes, calls] = await Promise.all([readStageNotesHead(tx, address, snapshot.stageId), readStageCallsHead(tx, address, snapshot.stageId)]);
@@ -294,8 +303,10 @@ async function roundSnapshot(rt: StudioRuntime, address: StudioAddress, person: 
   const currentCall = versionCurrent ? current : null;
   const decidedCount = round.humanStage === "screening" && versionCurrent ? new Set((record?.decisions ?? []).filter((decision) =>
     eligibleScreeners.some((screener) => screener.accountId === decision.actor.accountId)).map((decision) => decision.actor.accountId)).size : 0;
-  const decided = round.humanStage === "screening" ? { count: decidedCount, of: eligibleScreeners.length,
-    line: `${decidedCount} of ${eligibleScreeners.length} screeners have decided.` } : null;
+  const decided = round.humanStage === "screening" ? {
+    count: decidedCount, of: eligibleScreeners.length,
+    line: `${decidedCount} of ${eligibleScreeners.length} screeners have decided.`
+  } : null;
   const invite = round.humanStage === "screening" && access.viewer.kind === "owner" && eligibleScreeners.length === 0
     ? { text: "Invite a screener", path: `/studio/${encodeURIComponent(address.productionId)}/invite?role=screener` } : null;
   const why = !eligible ? (round.humanStage === "screening" && access.viewer.kind === "owner"
@@ -304,17 +315,28 @@ async function roundSnapshot(rt: StudioRuntime, address: StudioAddress, person: 
       : "A screener makes this call: someone who did not make the film. Invite one to watch it straight through."
     : "You are not asked to make this call.")
     : !mediaReady ? "The review copy is still being prepared."
-    : !versionCurrent && !round.opensAtCall ? "Nothing is open for your call here yet." : null;
+      : !versionCurrent && !round.opensAtCall ? "Nothing is open for your call here yet." : null;
   const openNoteIds = notes.filter((note) => note.state === "open" || note.state === "sent").map((note) => note.note.id).sort();
-  const digest = studioDigest({ person, authorization: access.authorization, eligible, version: version?.version ?? null,
+  const digest = studioDigest({
+    person, authorization: access.authorization, eligible, version: version?.version ?? null,
     binding: version?.binding ?? null, liveInputs: liveRoundInputs(production, round, record, items),
     shownDocuments: !versionCurrent && round.opensAtCall ? studioShownDocuments(round.humanStage, [...production.state.artifacts.values()]) : version?.workingDocumentsShown ?? [],
     currentItems: items, viewingDigests: version?.viewingDigests ?? [], mediaDigests, media,
-    openNoteIds, current: currentCall, ownDecision, decided, ...(round.binds === undefined ? {} : { binds: round.binds }) });
-  const snapshot: RoundSnapshot = { access, eligible, notes, items, source: loaded.source, noteHead, callHead, stageId: round.stageId, media,
+    openNoteIds, current: currentCall, ownDecision, decided, ...(round.binds === undefined ? {} : { binds: round.binds })
+  });
+  const target = studioRoundMediaTarget(round, production.state.medium ?? "picture");
+  const artifact = target === null ? undefined : production.state.artifacts.get(target.artifactId);
+  const refs = artifact ? [{ artifactId: artifact.artifactId, revision: artifact.revision, digest: artifact.digest }] : [];
+  const reviewSource = production.state.medium === "audio" && media.target && media.read
+    ? await studioDecisionReviewSource(rt, address, media.target.stageId, media.target.version, media.read.record.id) : null;
+  const consent: StudioConsentFence = production.state.medium === "audio"
+    ? await prepareStudioDecisionConsent(rt, address, { refs, reviewSource }) : { medium: "picture" };
+  const snapshot: RoundSnapshot = {
+    access, eligible, notes, items, source: loaded.source, noteHead, callHead, stageId: round.stageId, media, consent,
     standing: { live, frozen: record === null ? null : rosterOf(record.version.eligibleReviewersByRole), current: roundCurrentOf(review, round), versionCurrent },
     fence: studioDigest({ artifacts: loaded.source.artifacts, noteHead, callHead, policyVersion: production.state.policy.version, media }),
-    view: { ready: why === null, why, viewDigest: digest, current: currentCall, version: versionCurrent ? version : null, decided, invite } };
+    view: { ready: why === null, why, viewDigest: digest, current: currentCall, version: versionCurrent ? version : null, decided, invite }
+  };
   await db.transaction((tx) => assertRoundSnapshot(tx, address, snapshot));
   return snapshot;
 }
@@ -465,9 +487,11 @@ function decisionParts(snapshot: RoundSnapshot, call: "accept" | "send_back", ro
   if (outcome !== undefined) throw new StudioRoundRefused("invalid_payload", "Only an escalation takes an outcome.");
   if (call === "accept") assertStageNotesCanAccept(snapshot.notes);
   if (snapshot.view.version?.round !== undefined) {
-    const vector = studioStillVector({ currentShotIds: snapshot.items, call, notes: snapshot.notes.map(({ note, state }) => ({
-      id: note.id, body: note.body, shotId: note.anchor === null ? null : studioAnchorShot(note.anchor), open: state === "open",
-    })) });
+    const vector = studioStillVector({
+      currentShotIds: snapshot.items, call, notes: snapshot.notes.map(({ note, state }) => ({
+        id: note.id, body: note.body, shotId: note.anchor === null ? null : studioAnchorShot(note.anchor), open: state === "open",
+      }))
+    });
     if ("refused" in vector) throw new StudioRoundRefused(vector.refused, vector.refused === "note_required" ? "Add a pinned note first." : "Pin each note to a current shot.");
     const accepted = new Set(vector.vector.filter((item) => item.decision === "approve").map((item) => item.shotId));
     if (snapshot.notes.some(({ note, state }) => state === "sent" && (note.anchor === null || accepted.has(studioAnchorShot(note.anchor) ?? "")))) {
@@ -498,7 +522,7 @@ export async function prepareStudioRoundCall(rt: StudioRuntime, address: StudioA
     const guardedOpening: StateDatabase = {
       get: rt.db.get.bind(rt.db), listActions: rt.db.listActions.bind(rt.db),
       transaction: (body) => rt.db.transaction(async (tx) => {
-        await assertRoundSnapshot(tx, address, snapshot);
+        await assertRoundSnapshot(tx, address, snapshot, input.call === "accept", rt.clock);
         return body(tx);
       }),
     };
@@ -512,7 +536,7 @@ export async function prepareStudioRoundCall(rt: StudioRuntime, address: StudioA
   const guarded: StateDatabase = {
     get: rt.db.get.bind(rt.db), listActions: rt.db.listActions.bind(rt.db),
     transaction: (body) => rt.db.transaction(async (tx) => {
-      await assertRoundSnapshot(tx, address, snapshot);
+      await assertRoundSnapshot(tx, address, snapshot, input.call === "accept", rt.clock);
       decisionParts(snapshot, input.call, round, input.outcome);
       return body(tx);
     }),
@@ -550,7 +574,7 @@ export async function recordStudioRoundCall(rt: StudioRuntime, address: StudioAd
       if (await tx.get(studioReviewConsumedPath(address.accountId, address.productionId, input.challengeId)) !== null) {
         throw new StudioDecisionRefused("challenge_consumed", "the challenge was already consumed");
       }
-      await assertRoundSnapshot(tx, address, snapshot);
+      await assertRoundSnapshot(tx, address, snapshot, call === "accept", rt.clock);
       return body(tx);
     }),
   };
@@ -558,6 +582,7 @@ export async function recordStudioRoundCall(rt: StudioRuntime, address: StudioAd
     verifier: options.verifier, live, ...(rt.clock === undefined ? {} : { clock: rt.clock }),
     ...(options.prepareWrites === undefined ? {} : { prepareWrites: options.prepareWrites }),
     ...(options.alongside === undefined ? {} : { alongside: options.alongside }),
+    ...(snapshot.consent.medium === "audio" ? { consent: snapshot.consent } : {}),
   });
   return { decisionIds: decisions.map((decision) => decision.id) };
 }

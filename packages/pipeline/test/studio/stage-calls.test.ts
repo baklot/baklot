@@ -293,7 +293,7 @@ describe("ordinary stage calls and immutable notes", () => {
   await pinStageNote(rt, ADDRESS, { expectedEpoch: null, person: OWNER, clientViewDigest: initial.viewDigest, view: initial, body: "Do not lose this change." });
   const brief = await readStudioArtifact(db, { ...ADDRESS, artifactId: "brief" });
   if (brief === null) throw new Error("starter brief missing");
-  await writeStudioArtifact(db, { ...ADDRESS, artifactId: "brief", type: "brief", baseRevision: brief.pointer.revision, content: { ...validDocument(brief.content), title: "A new version" }, author: OWNER, origin: "human_edit", summary: "Revise the brief" }, { clock });
+  await writeStudioArtifact(db, { lineage: { from: "human_input" }, ...ADDRESS, artifactId: "brief", type: "brief", baseRevision: brief.pointer.revision, content: { ...validDocument(brief.content), title: "A new version" }, author: OWNER, origin: "human_edit", summary: "Revise the brief" }, { clock });
   const updated = await briefView(db);
   await expect(recordStageCall(rt, ADDRESS, { person: OWNER, call: "accept", clientViewDigest: updated.viewDigest, view: updated })).rejects.toMatchObject({ code: "notes_open" });
  });
@@ -304,7 +304,7 @@ describe("ordinary stage calls and immutable notes", () => {
   await recordStageCall(rt, ADDRESS, { person: OWNER, call: "accept", clientViewDigest: initial.viewDigest, view: initial });
   const brief = await readStudioArtifact(db, { ...ADDRESS, artifactId: "brief" });
   if (brief === null) throw new Error("starter brief missing");
-  await writeStudioArtifact(db, { ...ADDRESS, artifactId: "brief", type: "brief", baseRevision: brief.pointer.revision, content: { ...validDocument(brief.content), title: "A revised brief" }, author: OWNER, origin: "human_edit", summary: "Revise the brief" }, { clock });
+  await writeStudioArtifact(db, { lineage: { from: "human_input" }, ...ADDRESS, artifactId: "brief", type: "brief", baseRevision: brief.pointer.revision, content: { ...validDocument(brief.content), title: "A revised brief" }, author: OWNER, origin: "human_edit", summary: "Revise the brief" }, { clock });
   const current = await briefView(db);
   const calls = await readStageCalls(db, ADDRESS, "brief");
   expect(calls).toHaveLength(1);
@@ -362,7 +362,7 @@ describe("ordinary stage calls and immutable notes", () => {
   const db = await startedProduction(); const rt = runtimeOver(db, null); const view = await briefView(db);
   const brief = await readStudioArtifact(db, { ...ADDRESS, artifactId: "brief" });
   if (brief === null) throw new Error("starter brief missing");
-  await writeStudioArtifact(db, { ...ADDRESS, artifactId: "brief", type: "brief", baseRevision: brief.pointer.revision, content: { ...validDocument(brief.content), title: "A changed view" }, author: OWNER, origin: "human_edit", summary: "Change the brief" }, { clock });
+  await writeStudioArtifact(db, { lineage: { from: "human_input" }, ...ADDRESS, artifactId: "brief", type: "brief", baseRevision: brief.pointer.revision, content: { ...validDocument(brief.content), title: "A changed view" }, author: OWNER, origin: "human_edit", summary: "Change the brief" }, { clock });
   await expect(recordStageCall(rt, ADDRESS, { person: OWNER, call: "accept", clientViewDigest: view.viewDigest, view })).rejects.toMatchObject({ code: "view_changed" });
   expect(await readStageCalls(db, ADDRESS, "brief")).toHaveLength(0);
  });
@@ -372,7 +372,7 @@ describe("ordinary stage calls and immutable notes", () => {
   const loaded = await loadStageBindingSource(db, ADDRESS);
   const brief = await readStudioArtifact(db, { ...ADDRESS, artifactId: "brief" });
   if (brief === null) throw new Error("starter brief missing");
-  await writeStudioArtifact(db, { ...ADDRESS, artifactId: "brief", type: "brief", baseRevision: brief.pointer.revision, content: { ...validDocument(brief.content), title: "A newer source" }, author: OWNER, origin: "human_edit", summary: "Revise the brief" }, { clock });
+  await writeStudioArtifact(db, { lineage: { from: "human_input" }, ...ADDRESS, artifactId: "brief", type: "brief", baseRevision: brief.pointer.revision, content: { ...validDocument(brief.content), title: "A newer source" }, author: OWNER, origin: "human_edit", summary: "Revise the brief" }, { clock });
   await expect(assertStageBindingSourceCurrent(db, ADDRESS, loaded)).rejects.toMatchObject({ code: "view_changed" });
  });
 

@@ -128,7 +128,7 @@ async function writeStill(db: StateDatabase, shotId: string, release: StudioGate
   const state = await loadStudioBindingState(db, ADDRESS, release);
   const inputs = studioArtifactInputDigest(state, artifactId);
   if (!inputs.ok) throw new Error(`${artifactId} has no input digest: ${inputs.reasons.join("; ")}`);
-  const common = { ...ADDRESS, artifactId, type: "shot-still" as const, baseRevision: null, content: null, digest, summary: `still of ${shotId}`, inputDigest: inputs.digest };
+  const common = { ...ADDRESS, artifactId, type: "shot-still" as const, baseRevision: null, content: null, digest, summary: `still of ${shotId}`, inputDigest: inputs.digest, lineage: { from: "no_recording_content" as const } };
   if (shotId === "SH01") {
     await writeStudioArtifact(db, { ...common, author: SYSTEM, origin: "transform", inputs: [] }, { clock });
     return;
@@ -154,7 +154,7 @@ async function writeTake(db: StateDatabase, shotId: string, release: StudioGateR
   const state = (await readStudioProductionView(db, ADDRESS, release)).state;
   const inputs = studioArtifactInputDigest(state, artifactId);
   if (!inputs.ok) throw new Error(`${artifactId} has no input digest: ${inputs.reasons.join("; ")}`);
-  const common = { ...ADDRESS, artifactId, type: "take" as const, baseRevision: null, content: null, digest, summary: `take of ${shotId}`, inputDigest: inputs.digest };
+  const common = { ...ADDRESS, artifactId, type: "take" as const, baseRevision: null, content: null, digest, summary: `take of ${shotId}`, inputDigest: inputs.digest, lineage: { from: "no_recording_content" as const } };
   if (shotId === "SH01") {
     await writeStudioArtifact(db, { ...common, author: SYSTEM, origin: "transform", inputs: [] }, { clock });
     return;
@@ -195,8 +195,8 @@ async function writeEditorial(db: StateDatabase, release: StudioGateRelease): Pr
     accepted[shotId] = { artifactId: entry.artifactId, revision: 1, digest: entry.digest };
   }
   const timeline = f3Timeline(accepted);
-  await writeStudioArtifact(db, { ...ADDRESS, artifactId: "timeline", type: "timeline", baseRevision: null, content: timeline, author: OWNER, origin: "human_edit", summary: "F3 timeline" }, { clock });
-  await writeStudioArtifact(db, { ...ADDRESS, artifactId: "sound-edit", type: "sound-edit", baseRevision: null, content: f3SoundEdit(), author: OWNER, origin: "human_edit", summary: "F3 sound edit" }, { clock });
+  await writeStudioArtifact(db, { ...ADDRESS, artifactId: "timeline", type: "timeline", baseRevision: null, content: timeline, author: OWNER, origin: "human_edit", lineage: { from: "human_input" }, summary: "F3 timeline" }, { clock });
+  await writeStudioArtifact(db, { ...ADDRESS, artifactId: "sound-edit", type: "sound-edit", baseRevision: null, content: f3SoundEdit(), author: OWNER, origin: "human_edit", lineage: { from: "human_input" }, summary: "F3 sound edit" }, { clock });
   const derived = await rederiveStudioEditDecision(db, ADDRESS, OPTIONS);
   if (!derived.changed) throw new Error("the edit decision was not derived");
 }
@@ -210,9 +210,12 @@ async function writeCutProxy(db: StateDatabase, release: StudioGateRelease): Pro
   if (!binding.ok) throw new Error(binding.reasons.join("; "));
   const digest = studioDigest({ f3CutProxy: edit.digest });
   await ownMedia(db, digest, "video/mp4");
-  await writeStudioArtifact(db, { ...ADDRESS, artifactId: "cut-proxy", type: "cut-proxy",
+  await writeStudioArtifact(db, {
+    ...ADDRESS, artifactId: "cut-proxy", type: "cut-proxy",
     baseRevision: state.artifacts.get("cut-proxy")?.revision ?? null, content: null, digest, author: SYSTEM, origin: "transform",
-    inputs: [{ artifactId: edit.artifactId, revision: edit.revision, digest: edit.digest }], inputDigest: binding.digest, summary: "F3 cut proxy" }, { clock });
+    lineage: { from: "sources", refs: [{ artifactId: edit.artifactId, revision: edit.revision, digest: edit.digest }] },
+    inputs: [{ artifactId: edit.artifactId, revision: edit.revision, digest: edit.digest }], inputDigest: binding.digest, summary: "F3 cut proxy"
+  }, { clock });
 }
 
 /** Drives the produce units to every gate passed: the shots, audio, the cut lock and assembly. */
@@ -399,7 +402,7 @@ describe("lock", () => {
 
     // The plan's shots are its shot-contract artifacts, so a shot is added by writing one and recompiling.
     const source = (await loadStudioBindingState(db, ADDRESS, release)).artifacts.get("shot-contract/SH04")!;
-    await writeStudioArtifact(db, { ...ADDRESS, artifactId: "shot-contract/SH05", type: "shot-contract", baseRevision: null, content: { ...(source.content as Record<string, Json>), id: "SH05" }, author: OWNER, origin: "human_edit", summary: "Adds SH05" }, { clock });
+    await writeStudioArtifact(db, { ...ADDRESS, artifactId: "shot-contract/SH05", type: "shot-contract", baseRevision: null, content: { ...(source.content as Record<string, Json>), id: "SH05" }, author: OWNER, origin: "human_edit", lineage: { from: "human_input" }, summary: "Adds SH05" }, { clock });
     const recompiled = await recompileStudioPlan(db, ADDRESS, { clock });
     expect(recompiled).toMatchObject({ changed: true, failures: [] });
     await replanStudioProduction(db, ADDRESS, { clock });
@@ -428,7 +431,7 @@ async function trimTake(db: StateDatabase): Promise<void> {
   const content = structuredClone(timeline.content as Record<string, Json>);
   const items = content["items"] as Array<Record<string, Json>>;
   items[1]!["outFrame"] = 40;
-  await writeStudioArtifact(db, { ...ADDRESS, artifactId: "timeline", type: "timeline", baseRevision: timeline.revision, content, author: OWNER, origin: "human_edit", summary: "Trims the first take" }, { clock });
+  await writeStudioArtifact(db, { ...ADDRESS, artifactId: "timeline", type: "timeline", baseRevision: timeline.revision, content, author: OWNER, origin: "human_edit", lineage: { from: "human_input" }, summary: "Trims the first take" }, { clock });
 }
 
 describe("lock: fences, the cut's prerequisites and the produce re-lock (S8 decisions 1, 3, 5, 7, 8)", () => {
@@ -459,7 +462,7 @@ describe("lock: fences, the cut's prerequisites and the produce re-lock (S8 deci
     const brief = (await loadStudioBindingState(inner, ADDRESS, release)).artifacts.get("brief")!;
     const hooked = interposed(inner);
     hooked.arm(async () => {
-      await writeStudioArtifact(inner, { ...ADDRESS, artifactId: "brief", type: "brief", baseRevision: brief.revision, content: { ...(brief.content as Record<string, Json>), purpose: "Edited while the lock was evaluated." }, author: OWNER, origin: "human_edit", summary: "Edits the brief mid-lock" }, { clock });
+      await writeStudioArtifact(inner, { ...ADDRESS, artifactId: "brief", type: "brief", baseRevision: brief.revision, content: { ...(brief.content as Record<string, Json>), purpose: "Edited while the lock was evaluated." }, author: OWNER, origin: "human_edit", lineage: { from: "human_input" }, summary: "Edits the brief mid-lock" }, { clock });
     });
     await expect(lockStudioProduce(hooked.db, ADDRESS, { ...OPTIONS, release })).rejects.toBeInstanceOf(StateConflict);
     expect((await productionOf(inner)).revision).toBe(before.revision);
@@ -549,7 +552,7 @@ describe("lock: fences, the cut's prerequisites and the produce re-lock (S8 deci
     await passShots(db, release);
 
     const source = (await loadStudioBindingState(db, ADDRESS, release)).artifacts.get("shot-contract/SH04")!;
-    await writeStudioArtifact(db, { ...ADDRESS, artifactId: "shot-contract/SH05", type: "shot-contract", baseRevision: null, content: { ...(source.content as Record<string, Json>), id: "SH05" }, author: OWNER, origin: "human_edit", summary: "Adds SH05" }, { clock });
+    await writeStudioArtifact(db, { ...ADDRESS, artifactId: "shot-contract/SH05", type: "shot-contract", baseRevision: null, content: { ...(source.content as Record<string, Json>), id: "SH05" }, author: OWNER, origin: "human_edit", lineage: { from: "human_input" }, summary: "Adds SH05" }, { clock });
     expect(await recompileStudioPlan(db, ADDRESS, { clock })).toMatchObject({ changed: true, failures: [] });
     await replanStudioProduction(db, ADDRESS, { clock });
 

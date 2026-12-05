@@ -35,8 +35,8 @@ async function setup(): Promise<{ readonly db: MemoryStateDatabase; readonly rt:
     if (productionId === ids[0]) {
       const first = await readStudioArtifact(db, { ...address(productionId), artifactId: "series-state" });
       if (first === null || first.content === null || typeof first.content !== "object" || Array.isArray(first.content)) throw new Error("missing episode state");
-      await writeStudioLayerArtifacts(db, accountId, [{ layer: series, artifactId: "series-state/1", type: "series-state", baseRevision: null, content: first.content, author: owner, origin: "human_edit", summary: "Lock episode one" }], { clock });
-      await writeStudioArtifact(db, { ...address(productionId), artifactId: "series-state", type: "series-state", baseRevision: first.pointer.revision, content: { ...first.content, episodeNumber: 2, inheritance: { kind: "locked", digest: first.pointer.digest } }, author: owner, origin: "human_edit", summary: "Make this the second episode" }, { clock });
+      await writeStudioLayerArtifacts(db, accountId, [{ lineage: { from: "human_input" }, layer: series, artifactId: "series-state/1", type: "series-state", baseRevision: null, content: first.content, author: owner, origin: "human_edit", summary: "Lock episode one" }], { clock });
+      await writeStudioArtifact(db, { lineage: { from: "human_input" }, ...address(productionId), artifactId: "series-state", type: "series-state", baseRevision: first.pointer.revision, content: { ...first.content, episodeNumber: 2, inheritance: { kind: "locked", digest: first.pointer.digest } }, author: owner, origin: "human_edit", summary: "Make this the second episode" }, { clock });
     }
   }
   return { db, rt: { db, clock, leaseMs: 60_000, maxClockSkewMs: 1_000, isProven: () => false, agentReadiness: fixedAgentReadiness(), interpreter: null, release: STUDIO_GATE_RELEASE } };

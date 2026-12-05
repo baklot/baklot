@@ -17,18 +17,26 @@ import { studioCommissionPolicy } from "../../src/hosted/studio/commission.ts";
 import { INTENT_UNIT, studioDigest, studioHeadPath, studioPolicyPath, type StudioRuntime } from "../../src/hosted/studio/contract.ts";
 import { enqueueStudioGateAction, finishStudioGateAction, loadStudioBindingState, openStudioIntentReview, readStudioLiveReviewBindings, readStudioProductionView, recompileStudioPlan, startStudioIntent } from "../../src/hosted/studio/controller.ts";
 import { loadStudioRun, readStudioHead, type StudioAddress } from "../../src/hosted/studio/controller-core.ts";
-import { studioArtifactInputDigest } from "../../src/hosted/studio/graph.ts";
+import { studioArtifactCurrency, studioArtifactInputDigest } from "../../src/hosted/studio/graph.ts";
 import { STUDIO_STAGE_CALL_HEAD_FORMAT } from "../../src/hosted/studio/kind.ts";
 import { advanceStudioProduction } from "../../src/hosted/studio/production-work.ts";
 import { STUDIO_MEDIA_PREFIX } from "../../src/hosted/studio/media-store.ts";
 import { ledgerRights } from "../../src/hosted/studio/production-rights.ts";
 import { prepareStudioDecision, recordStudioDecision } from "../../src/hosted/studio/review.ts";
+import { prepareStudioConsentFence } from "../../src/hosted/studio/audio/consent-fence.ts";
 import { readStageBinding, studioStageCallPath, studioStageCallsHeadPath } from "../../src/hosted/studio/stage-calls.ts";
+import { readStudioStageView } from "../../src/hosted/studio/stage-view.ts";
+import { STUDIO_TITLE_FORMAT, studioTitlePath } from "../../src/hosted/studio/title.ts";
 import { loadStudioStageRegistry } from "../../src/hosted/studio/stage-registry.ts";
 import { addStudioRecording } from "../../src/hosted/studio/audio/recordings.ts";
 import { makeStudioListeningRough } from "../../src/hosted/studio/audio/listening-rough.ts";
 import { readStudioTranscripts, transcribeStudioRecording } from "../../src/hosted/studio/audio/transcripts.ts";
 import { advanceEditorial } from "../../src/hosted/studio/editorial/advance.ts";
+import { studioAudioFirstCut } from "../../src/hosted/studio/editorial/audio-cut.ts";
+import { rederiveStudioEditDecision } from "../../src/hosted/studio/edit-decision.ts";
+import { lockStudioProduce } from "../../src/hosted/studio/lock.ts";
+import { studioRightsHistoryPath, studioRightsPath } from "../../src/hosted/studio/rights-ledger.ts";
+import type { RightsRecord } from "../../../core/src/studio/rights.ts";
 import { canMakeFinal } from "../../src/hosted/studio/editorial/finishing-candidates.ts";
 import { AUDIO_CLOCK, audioRecordingFixture } from "./fixtures/audio-recording.ts";
 import { passkeyResponse, testPasskeyVerifier } from "./fixtures/greenlight-passkey.ts";
@@ -55,8 +63,10 @@ async function passFixtureGate(db: StudioRuntime["db"], address: StudioAddress, 
   const lease = await new ProductionRepository(db, address.accountId, { maxClockSkewMs: 1_000, clock: AUDIO_CLOCK })
     .claim(address.productionId, enqueued.action.id, enqueued.production.revision, "audio-fixture", `claim-${enqueued.action.id}`, 60_000);
   if (lease === null) throw new Error("gate action could not be claimed");
-  await finishStudioGateAction(db, address, { lease, expectedRevision: enqueued.production.revision,
-    outcome: { result: "pass", evidenceId: enqueued.action.id, instrumentAvailable: true, detail: "Seeded fixture outcome, not a measured check." } }, leaseOptions);
+  await finishStudioGateAction(db, address, {
+    lease, expectedRevision: enqueued.production.revision,
+    outcome: { result: "pass", evidenceId: enqueued.action.id, instrumentAvailable: true, detail: "Seeded fixture outcome, not a measured check." }
+  }, leaseOptions);
 }
 
 async function approve(db: StudioRuntime["db"], address: StudioAddress, stage: "plan" | "screening", actor: typeof screener) {
@@ -66,7 +76,9 @@ async function approve(db: StudioRuntime["db"], address: StudioAddress, stage: "
   }, leaseOptions);
   const prepared = await prepareStudioDecision(db, address, { actor, version: version.version, decision: { value: "approve" } }, { clock: AUDIO_CLOCK });
   const live = await readStudioLiveReviewBindings(db, address, release, prepared.challengeId);
-  const decisions = await recordStudioDecision(db, address, { challengeId: prepared.challengeId, actor, response: passkeyResponse(prepared) }, { verifier: testPasskeyVerifier, clock: AUDIO_CLOCK, live });
+  // The plan and screening approvals accept no recording lineage, so the audio fence covers none: the production greenlight and round paths pass the same.
+  const consent = await prepareStudioConsentFence({ db }, address, { refs: [], digests: [] });
+  const decisions = await recordStudioDecision(db, address, { challengeId: prepared.challengeId, actor, response: passkeyResponse(prepared) }, { verifier: testPasskeyVerifier, clock: AUDIO_CLOCK, live, consent });
   return decisions[0]!;
 }
 
@@ -104,16 +116,20 @@ describe("sound intent through recording with a worker-rendered seeded rough", (
         const state = await loadStudioBindingState(w.db, w.address, release);
         const binding = studioArtifactInputDigest(state, id);
         if (!binding.ok) throw new Error(binding.reasons.join("; "));
-        await writeStudioArtifact(w.db, { ...w.address, artifactId: id, type, baseRevision: null, content: null, digest: media.digest,
-          author: { kind: "system", component: "audio-proof-fixture" }, origin: "transform", summary: "Seeded local audio", inputs: [{ artifactId: "production-plan", revision: compiled.pointer.revision, digest: compiled.pointer.digest }], inputDigest: binding.digest }, { clock: AUDIO_CLOCK });
+        await writeStudioArtifact(w.db, { lineage: { from: "sources", refs: [{ artifactId: "production-plan", revision: compiled.pointer.revision, digest: compiled.pointer.digest }] },
+          ...w.address, artifactId: id, type, baseRevision: null, content: null, digest: media.digest,
+          author: { kind: "system", component: "audio-proof-fixture" }, origin: "transform", summary: "Seeded local audio", inputs: [{ artifactId: "production-plan", revision: compiled.pointer.revision, digest: compiled.pointer.digest }], inputDigest: binding.digest
+        }, { clock: AUDIO_CLOCK });
       }
       for (const id of ["pages", "bridges"] as const) {
         const { binding } = await readStageBinding(w.db, w.address, loadStudioStageRegistry().byId[id], release);
         const callId = `call_${id}`;
         await w.db.transaction(async (tx) => {
           tx.set(studioStageCallsHeadPath(w.address, id), { format: STUDIO_STAGE_CALL_HEAD_FORMAT, productionId: w.address.productionId, stageId: id, callIds: [callId] });
-          tx.set(studioStageCallPath(w.address, id, callId), { schemaVersion: 1, id: callId, productionId: w.address.productionId, stageId: id,
-            call: "accept", binding, version: null, noteIds: [], actor: w.person, createdAt: new Date(AUDIO_CLOCK()).toISOString() });
+          tx.set(studioStageCallPath(w.address, id, callId), {
+            schemaVersion: 1, id: callId, productionId: w.address.productionId, stageId: id,
+            call: "accept", binding, version: null, noteIds: [], actor: w.person, createdAt: new Date(AUDIO_CLOCK()).toISOString()
+          });
         });
       }
       const client = new IsolatedMediaClient(source, { localRunner: localInspectionRunner({ spawnChild: speech.spawn }) });
@@ -127,6 +143,12 @@ describe("sound intent through recording with a worker-rendered seeded rough", (
       await passFixtureGate(w.db, w.address, "screening", "instrument");
       const screening = await approve(w.db, w.address, "screening", screener);
       expect(screening.decision).toBe("approve");
+      // Regression (on main since #333): a human decision is recorded on the gate binding, so the stage view must judge it against that binding.
+      await w.db.transaction(async (tx) => tx.set(studioTitlePath(w.address.accountId, w.address.productionId), { format: STUDIO_TITLE_FORMAT, title: "A recorded conversation" }));
+      const accepted = { hasPasskey: true, timeZone: "UTC", reads: { release, agentGrants: [] } };
+      for (const stageId of ["shot-plan", "screening"] as const) {
+        expect((await readStudioStageView({ ...w.rt, release, media: w.media }, w.address, w.person, stageId, accepted)).status.stamp).toBe("passed");
+      }
       const step = await advanceStudioProduction(rt, w.address, { kind: "work_finished" });
       expect(step.held).toEqual([]);
       const head = await readStudioHead(w.db, w.address);
@@ -147,6 +169,12 @@ describe("sound intent through recording with a worker-rendered seeded rough", (
       if (transcript === null) throw new Error("the fake recognizer returned no transcript");
       expect(transcript).toMatchObject({ recordingId: "R01", text: "Hello, world!", recording: { digest: `sha256:${hex}` } });
       expect(await readStudioTranscripts(w.db, w.address)).toEqual([transcript]);
+      // Regression (fixed from main): the transcript carries the graph's own digest of its inputs, so it reads as current while its recording is.
+      const afterTranscript = await loadStudioBindingState(w.db, w.address, release);
+      const transcriptBinding = studioArtifactInputDigest(afterTranscript, "transcript/R01/1");
+      const storedTranscript = await readStudioArtifact(w.db, { ...w.address, artifactId: "transcript/R01/1" });
+      expect(transcriptBinding.ok && storedTranscript?.revision.inputDigest === transcriptBinding.digest).toBe(true);
+      expect(studioArtifactCurrency(afterTranscript, "transcript/R01/1").current).toBe(true);
       expect((await ledgerRights(w.db, w.address)).some((use) => use.kind === "consent" && use.scopeId === "R01" && use.cites === grant.useId)).toBe(true);
       const view = await readStudioProductionView(w.db, w.address, release);
       expect(view.state.medium).toBe("audio");
@@ -156,6 +184,31 @@ describe("sound intent through recording with a worker-rendered seeded rough", (
       expect(await advanceEditorial(editorial, w.address)).toEqual({ renderIds: [], started: false });
       expect(await canMakeFinal(editorial, w.address)).toMatchObject({ ok: false, line: "This stage waits for the picture lock: the picture has to stop changing first." });
       expect((await loadStudioRun(w.db, w.address, (await readStudioHead(w.db, w.address))!)).run.stations.find((station) => station.slug === "produce")?.status).not.toBe("locked");
+
+      // A recording outside the edit is not the lock's subject. Once the take is cut in, its withdrawal must hold the lock.
+      await expect(lockStudioProduce(w.db, w.address, leaseOptions)).rejects.toMatchObject({ message: "produce is not locked: a unit has not passed" });
+      const file = { artifactId: added.artifactId, revision: added.revision, digest: `sha256:${hex}` };
+      const cut = studioAudioFirstCut([{ recordingId: "R01", order: 1, file, frames: 60 }], new Map(), 30);
+      if (!cut) throw new Error("audio cut missing");
+      for (const [artifactId, content] of [["timeline", cut.timeline], ["sound-edit", cut.soundEdit]] as const) {
+        await writeStudioArtifact(w.db, { lineage: { from: "sources", refs: [file] },
+          ...w.address, artifactId, type: artifactId, baseRevision: null,
+          content: content as unknown as Json, author: w.person, origin: "human_edit", summary: `Fixture ${artifactId}`
+        }, { clock: AUDIO_CLOCK });
+      }
+      await rederiveStudioEditDecision(w.db, w.address, { clock: AUDIO_CLOCK });
+      await expect(lockStudioProduce(w.db, w.address, leaseOptions)).rejects.toMatchObject({ message: "produce is not locked: a unit has not passed" });
+      const layer = { kind: "project" as const, projectId: "own" };
+      await w.db.transaction(async (tx) => {
+        const path = studioRightsPath(w.address.accountId, layer, grant.useId);
+        const original = await tx.get<RightsRecord>(path);
+        if (!original) throw new Error("the consent grant is missing");
+        tx.create(studioRightsHistoryPath(w.address.accountId, layer, original.useId, 1), original);
+        tx.set(path, { ...original, status: "withdrawn", withdrawnAt: new Date(AUDIO_CLOCK() - 1000).toISOString(), withdrawnBy: w.person });
+      });
+      await expect(lockStudioProduce(w.db, w.address, leaseOptions)).rejects.toMatchObject({
+        message: "produce is not locked: a recording has no consent on record", reasons: ["recording consent is rights_withdrawn"],
+      });
     } finally { await source.dispose(); await speech.dispose(); await w.close(); }
   }, 180_000);
 });

@@ -83,7 +83,7 @@ async function replaceStill(db: StateDatabase, release: StudioGateRelease, shotI
   await ownMedia(db, digest, "image/png");
   await writeStudioArtifact(
     db,
-    { ...ADDRESS, artifactId, type: "shot-still", baseRevision: current.revision, content: null, digest, author: SYSTEM, origin: "transform", inputs: [], inputDigest: inputs.digest, summary: `a new still of ${shotId}` },
+    { lineage: { from: "no_recording_content" }, ...ADDRESS, artifactId, type: "shot-still", baseRevision: current.revision, content: null, digest, author: SYSTEM, origin: "transform", inputs: [], inputDigest: inputs.digest, summary: `a new still of ${shotId}` },
     { clock },
   );
 }
@@ -184,7 +184,7 @@ describe("03 section 4.5: the voids table", () => {
     const permitted = rules["permitted"].filter((rule) => !(typeof rule === "object" && rule !== null && !Array.isArray(rule) && rule["model"] === "dall-e-2"));
     await writeStudioArtifact(
       db,
-      { ...ADDRESS, artifactId: "routing/class/shot-still", type: "routing", baseRevision: routing.revision, content: { ...content, rules: { ...rules, permitted } }, author: OWNER, origin: "human_edit", summary: "drops an unrouted model from the still route" },
+      { lineage: { from: "human_input" }, ...ADDRESS, artifactId: "routing/class/shot-still", type: "routing", baseRevision: routing.revision, content: { ...content, rules: { ...rules, permitted } }, author: OWNER, origin: "human_edit", summary: "drops an unrouted model from the still route" },
       { clock },
     );
     expect(await approvals(db, release)).toEqual(before);

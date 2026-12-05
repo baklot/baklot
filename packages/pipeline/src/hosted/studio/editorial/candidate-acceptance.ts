@@ -1,10 +1,12 @@
 import { validateStageCall } from "../../../../../core/src/studio/stage-call.ts";
 import { StateConflict } from "../../production-state.ts";
-import { assertStateMutationBudget } from "../../state-values.ts";
+import { assertStateMutationBudget, bufferedTransaction } from "../../state-values.ts";
 import { readAgentWork, readStageAgentState } from "../agent-records.ts";
 import { deliverStudioJournalAct } from "../act-journal.ts";
 import { prepareStudioActJournal, readStudioActJournal } from "../act-journal-store.ts";
 import { readStudioArtifact } from "../artifact-store.ts";
+import { prepareStudioDecisionConsent, withStudioConsentClearance, writeStudioDecision } from "../audio/consent-fence.ts";
+import { studioDecisionConsentError } from "../stage-calls.ts";
 import { readStudioCallBudget, studioCallBudgetId } from "../call-budget.ts";
 import { studioDigest, type StudioRuntime } from "../contract.ts";
 import type { StudioAddress } from "../controller-core.ts";
@@ -53,10 +55,17 @@ export async function recordAcceptedEditorialCalls(rt: StudioRuntime, address: S
     if (!work || work.stageId !== stageId) continue;
     const binding = await readStageBinding(rt.db, address, loadStudioStageRegistry().byId[stageId], rt.release ?? undefined);
     const callId = `call_${studioDigest({ stageId, candidateId: candidate.candidateId }).slice(7, 39)}`;
-    const call = validateStageCall({ schemaVersion: 1, id: callId, productionId: address.productionId, stageId, call: "accept",
-      binding: binding.binding, version: decision?.revision.revision ?? docs[0]!.revision.revision, noteIds: [], actor: author, createdAt: docs[0]!.revision.createdAt });
+    const call = validateStageCall({
+      schemaVersion: 1, id: callId, productionId: address.productionId, stageId, call: "accept",
+      binding: binding.binding, version: decision?.revision.revision ?? docs[0]!.revision.revision, noteIds: [], actor: author, createdAt: docs[0]!.revision.createdAt
+    });
     if (!call.valid) throw new StateConflict("the accepted candidate cannot form a stage call");
-    const token = await rt.db.transaction(async (tx) => {
+    const refs = [...docs.map((doc) => doc!.revision), ...(decision ? [decision.revision] : [])]
+      .map(({ artifactId, revision, digest }) => ({ artifactId, revision, digest }));
+    const consentFence = await prepareStudioDecisionConsent(rt, address, { refs });
+    const token = await rt.db.transaction((raw) => withStudioConsentClearance(raw, address, new Date((rt.clock ?? Date.now)()).toISOString(), consentFence, async (clearance, cleared) => {
+      const staged = bufferedTransaction(cleared);
+      const tx = staged.tx;
       await assertStudioWorkActive(tx, address, expectedEpoch);
       const currentJournal = await readStudioActJournal(tx, address);
       if (currentJournal?.entries[entry.key]?.tokenId !== entry.tokenId) return null;
@@ -79,6 +88,7 @@ export async function recordAcceptedEditorialCalls(rt: StudioRuntime, address: S
         assertStateMutationBudget([call.value, nextHead]);
         tx.create(studioStageCallPath(address, stageId, callId), call.value);
         tx.set(studioStageCallsHeadPath(address, stageId), nextHead);
+        writeStudioDecision(cleared, address, clearance, staged.flush);
         return null;
       }
       const nextHead = { format: STUDIO_STAGE_CALL_HEAD_FORMAT, productionId: address.productionId, stageId, callIds: [...(head?.callIds ?? []), callId] };
@@ -88,8 +98,9 @@ export async function recordAcceptedEditorialCalls(rt: StudioRuntime, address: S
       tx.create(studioStageCallPath(address, stageId, callId), call.value);
       tx.set(studioStageCallsHeadPath(address, stageId), nextHead);
       nextJournal.write();
+      writeStudioDecision(cleared, address, clearance, staged.flush);
       return nextToken;
-    });
+    })).catch(studioDecisionConsentError);
     if (token) await deliverStudioJournalAct(rt, address, token, expectedEpoch);
   }
 }

@@ -42,7 +42,7 @@ export async function prepareJsonValues(db: StateDatabase, scope: StateScope, re
 
 /** Compare only small reference metadata and immutable manifests in the
  * authoritative transaction; callers also fence their own head/revision. */
-export async function verifyPreparedJsonValues(tx: StateTransaction, scope: StateScope, prepared: PreparedJsonValues, currentRefs: Readonly<Record<string, JsonValueRef>>): Promise<void> {
+export async function verifyPreparedJsonValues(tx: Pick<StateTransaction, "get">, scope: StateScope, prepared: PreparedJsonValues, currentRefs: Readonly<Record<string, JsonValueRef>>): Promise<void> {
  if (!prepared || !issued.has(prepared) || prepared.scopePath !== stateScopePath(scope) || !currentRefs || typeof currentRefs !== "object" || Array.isArray(currentRefs) || canonicalStateJson(prepared.refs) !== canonicalStateJson(currentRefs)) throw new StateValueIntegrityError("stale or invalid prepared values");
  const names = Object.keys(prepared.refs);
  if (names.length > MAX_PREPARED_VALUE_REFERENCES) throw new StateValueIntegrityError("prepared value reference budget exceeded");

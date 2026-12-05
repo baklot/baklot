@@ -106,7 +106,7 @@ async function reviseScript(db: StateDatabase, broken = false): Promise<void> {
     ...content,
     lines: [{ ...lines[0]!, ...(broken ? { beatId: "missing-beat" } : { text: `${lines[0]!.text} A later edit.` }) }, ...lines.slice(1)],
   };
-  await writeStudioArtifact(db, {
+  await writeStudioArtifact(db, { lineage: { from: "human_input" },
     ...ADDRESS, artifactId: "script", type: "script", baseRevision: script.revision,
     content: edited, author: OWNER, origin: "human_edit", summary: "Edit after Resume",
   }, { clock });

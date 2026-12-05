@@ -176,7 +176,7 @@ test("an invited approver sees an amount-free Storyboard when a study awaits Mak
   await commissionStudioProduction(db, { ...ADDRESS, budgetLimitMicros: 100_000, policy: f3Policy(owner), classRouting: defaultClassRoutingRecords({ productionId: ADDRESS.productionId, catalog: imageCatalog.entries }).records }, { clock: studyClock });
   await ensureStudioIndexEntry(db, ACCOUNT, ADDRESS.productionId, new Date(now).toISOString());
   await placeStudioProduction(db, ADDRESS, owner, { client: { projectId: "own" }, part: null }, null, { clock: studyClock });
-  for (const doc of f3Documents()) await writeStudioArtifact(db, { ...ADDRESS, artifactId: doc.artifactId, type: doc.type, baseRevision: null, content: doc.content, author: owner, origin: "human_edit", summary: "Test production" }, { clock: studyClock });
+  for (const doc of f3Documents()) await writeStudioArtifact(db, { lineage: { from: "human_input" }, ...ADDRESS, artifactId: doc.artifactId, type: doc.type, baseRevision: null, content: doc.content, author: owner, origin: "human_edit", summary: "Test production" }, { clock: studyClock });
   await db.transaction(async (tx) => {
     tx.create(studioChangeSendReadinessPath(ADDRESS), { format: STUDIO_CHANGE_SEND_READINESS_FORMAT, sourceRevision: "a".repeat(40), verifiedAt: new Date(now).toISOString(), coverage: { changeSends: true, reviewMedia: true }, evidence: { kind: "post_cutover_create", writerDrain: "member-no-amounts" } });
     tx.create(studioTitlePath(ACCOUNT, ADDRESS.productionId), { format: STUDIO_TITLE_FORMAT, title: "Study price" });

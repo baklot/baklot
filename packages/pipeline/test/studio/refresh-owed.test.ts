@@ -408,7 +408,7 @@ test("a refresh does not adopt a plan recompiled after its check was enqueued", 
  const before = await readStudioHead(db, ADDRESS);
  const contract = (await loadStudioArtifacts(db, ADDRESS)).find((artifact) => artifact.artifactId === "shot-contract/SH03");
  if (contract === undefined || before === null) throw new Error("the fixture has no SH03 contract or no controller head");
- await writeStudioArtifact(db, { ...ADDRESS, artifactId: contract.artifactId, type: contract.type, baseRevision: contract.revision, content: { ...(contract.content as Record<string, Json>), prompt: "A recompiled prompt." }, author: OWNER, origin: "human_edit", summary: "Edit" }, { clock });
+ await writeStudioArtifact(db, { lineage: { from: "human_input" }, ...ADDRESS, artifactId: contract.artifactId, type: contract.type, baseRevision: contract.revision, content: { ...(contract.content as Record<string, Json>), prompt: "A recompiled prompt." }, author: OWNER, origin: "human_edit", summary: "Edit" }, { clock });
  await recompileStudioPlan(db, ADDRESS, { clock });
  const pointer = await readStudioPlanPointer(db, ADDRESS);
  expect(pointer?.revision).toBeGreaterThan(before.planRevision);
@@ -620,7 +620,7 @@ test("[R3-9b] a binding that moves after the refresh claims it is released and w
   if (!inputs.ok) throw new Error(`the new still has no input digest: ${inputs.reasons.join("; ")}`);
   const digest = studioDigest({ test: "the second attempt of the SH02 still" });
   await ownMedia(db, digest, "image/png");
-  await writeStudioArtifact(db, {
+  await writeStudioArtifact(db, { lineage: { from: "no_recording_content" },
    ...ADDRESS, artifactId: "shot-still/SH02/2", type: "shot-still", baseRevision: null, content: null, digest, summary: "The second attempt", inputDigest: inputs.digest,
    author: { kind: "system", component: "studio.render" }, origin: "generation", operationId: `operation-${studioDigest({ test: "second" }).slice(7)}`,
    generator: { provider: "fal", model: "flux", parametersDigest: studioDigest({ p: 2 }), promptDigest: studioDigest({ q: 2 }), catalogRevision: loadProviderCatalog().revision },
@@ -711,7 +711,7 @@ test("[R4-58] a dependency chain longer than the pass limit is deferred, and the
   if (!inputs.ok) throw new Error(`the new still has no input digest: ${inputs.reasons.join("; ")}`);
   const digest = studioDigest({ test: `attempt ${writes + 1} of the SH02 still` });
   await ownMedia(db, digest, "image/png");
-  await writeStudioArtifact(db, {
+  await writeStudioArtifact(db, { lineage: { from: "no_recording_content" },
    ...ADDRESS, artifactId: id, type: "shot-still", baseRevision: null, content: null, digest, summary: `Attempt ${writes + 1}`, inputDigest: inputs.digest,
    author: { kind: "system", component: "studio.render" }, origin: "generation", operationId: `operation-${studioDigest({ test: id }).slice(7)}`,
    generator: { provider: "fal", model: "flux", parametersDigest: studioDigest({ p: writes }), promptDigest: studioDigest({ q: writes }), catalogRevision: loadProviderCatalog().revision },

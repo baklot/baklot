@@ -31,7 +31,7 @@ type ConsentFixture = { readonly db: StateDatabase; readonly address: StudioAddr
 async function projectCopy(w: ConsentFixture) {
  const source = await readStudioArtifact(w.db, { ...w.address, artifactId: "cast" });
  if (!source) throw new Error("copy source missing");
- await writeStudioLayerArtifacts(w.db, w.address.accountId, [{
+ await writeStudioLayerArtifacts(w.db, w.address.accountId, [{ lineage: { from: "human_input" },
   layer: projectLayer, artifactId: "cast", type: "cast", baseRevision: null, content: otherCast,
   author: w.person, origin: "human_edit", summary: "Project cast",
  }], { clock: AUDIO_CLOCK });
@@ -73,7 +73,7 @@ describe("recording consent at worker boundaries", () => {
     });
    });
    const scope = await compiledPlanScope(w);
-   const write = async (baseRevision: number, name: string) => writeStudioLayerArtifacts(w.db, w.address.accountId, [{
+   const write = async (baseRevision: number, name: string) => writeStudioLayerArtifacts(w.db, w.address.accountId, [{ lineage: { from: "human_input" },
     layer: projectLayer, artifactId: "cast", type: "cast", baseRevision,
     content: { ...otherCast, members: [{ ...otherCast.members[0]!, name }] },
     author: w.person, origin: "human_edit", summary: "Revise project cast",
@@ -331,7 +331,7 @@ describe("recording consent at worker boundaries", () => {
   const original = await audioRecordingFixture();
   const series = await readStudioArtifact(original.db, { ...original.address, artifactId: "series-state" });
   if (!series || !series.content || typeof series.content !== "object" || Array.isArray(series.content)) throw new Error("original series state missing");
-  await writeStudioArtifact(original.db, {
+  await writeStudioArtifact(original.db, { lineage: { from: "human_input" },
    ...original.address, artifactId: "series-state", type: "series-state", baseRevision: series.revision.revision,
    content: { ...series.content, episodeNumber: 2, inheritance: { kind: "locked", digest: `sha256:${"a".repeat(64)}` } }, author: original.person, origin: "human_edit", summary: "Distinct episode",
   }, { clock: AUDIO_CLOCK });
@@ -365,7 +365,9 @@ describe("recording consent at worker boundaries", () => {
    expect(await checkConsent(target, scope)).toEqual({ covered: false, reason: "rights_withdrawn", withdrawnAt: new Date(AUDIO_NOW - 1000).toISOString() });
    expect(await checkConsent(target, roughScope)).toEqual({ covered: false, reason: "rights_withdrawn", withdrawnAt: new Date(AUDIO_NOW - 1000).toISOString() });
    for (const [baseRevision, name] of [[1, "Temporary"], [2, "Other Guest"]] as const) {
-    await writeStudioLayerArtifacts(target.db, target.address.accountId, [{
+    const base = await readStudioLayerArtifact(target.db, target.address.accountId, projectLayer, "cast", baseRevision);
+    if (!base) throw new Error("project cast base missing");
+    await writeStudioLayerArtifacts(target.db, target.address.accountId, [{ lineage: { from: "sources", refs: [{ artifactId: "cast", revision: baseRevision, digest: base.revision.digest }] },
      layer: projectLayer, artifactId: "cast", type: "cast", baseRevision,
      content: { ...otherCast, members: [{ ...otherCast.members[0]!, name }] },
      author: target.person, origin: "human_edit", summary: "Revise project cast",
@@ -376,7 +378,7 @@ describe("recording consent at worker boundaries", () => {
    const next = await recompileStudioPlan(target.db, target.address, { clock: AUDIO_CLOCK });
    expect(next.changed).toBe(true);
    expect(next.pointer?.digest).toBe(scope.refs[0]!.digest);
-   expect(await checkConsent(target, { refs: [{ artifactId: "production-plan", ...next.pointer! }], digests: [] })).toEqual({ covered: true });
+   expect(await checkConsent(target, { refs: [{ artifactId: "production-plan", ...next.pointer! }], digests: [] })).toEqual({ covered: false, reason: "rights_withdrawn", withdrawnAt: new Date(AUDIO_NOW - 1000).toISOString() });
   } finally { await target.close(); await original.close(); }
  });
 
@@ -386,7 +388,7 @@ describe("recording consent at worker boundaries", () => {
   try {
    const series = await readStudioArtifact(original.db, { ...original.address, artifactId: "series-state" });
    if (!series || !series.content || typeof series.content !== "object" || Array.isArray(series.content)) throw new Error("series state missing");
-   await writeStudioArtifact(original.db, {
+   await writeStudioArtifact(original.db, { lineage: { from: "human_input" },
     ...original.address, artifactId: "series-state", type: "series-state", baseRevision: series.revision.revision,
     content: { ...series.content, episodeNumber: 2, inheritance: { kind: "locked", digest: `sha256:${"a".repeat(64)}` } },
     author: original.person, origin: "human_edit", summary: "Distinct episode",
@@ -397,7 +399,7 @@ describe("recording consent at worker boundaries", () => {
     cleanups.push(middle.close);
     const middleSeries = await readStudioArtifact(middle.db, { ...middle.address, artifactId: "series-state" });
     if (!middleSeries || !middleSeries.content || typeof middleSeries.content !== "object" || Array.isArray(middleSeries.content)) throw new Error("middle series state missing");
-    await writeStudioArtifact(middle.db, {
+    await writeStudioArtifact(middle.db, { lineage: { from: "human_input" },
      ...middle.address, artifactId: "series-state", type: "series-state", baseRevision: middleSeries.revision.revision,
      content: { ...middleSeries.content, episodeNumber: 3, inheritance: { kind: "locked", digest: `sha256:${"b".repeat(64)}` } },
      author: middle.person, origin: "human_edit", summary: "Distinct episode",
@@ -436,7 +438,7 @@ describe("recording consent at worker boundaries", () => {
    expect(JSON.stringify(held)).not.toContain("Ana Ruiz");
    expect(fences).toHaveLength(1);
    await expect(fences[0]!(picture.db)).rejects.toMatchObject({ code: "view_changed" });
-   await writeStudioLayerArtifacts(original.db, original.address.accountId, [{
+   await writeStudioLayerArtifacts(original.db, original.address.accountId, [{ lineage: { from: "human_input" },
     layer: projectLayer, artifactId: "cast", type: "cast", baseRevision: shared.revision.revision,
     content: { schemaVersion: 1, members: [{ role: "known_person", id: "clean", name: "Clean Guest", personId: "clean-person", rightsRequired: { likeness: false, voice: true } }] },
     author: original.person, origin: "human_edit", summary: "Cast without recording lineage",
@@ -466,7 +468,7 @@ describe("recording consent at worker boundaries", () => {
   const original = await audioRecordingFixture({ locked: false });
   const series = await readStudioArtifact(original.db, { ...original.address, artifactId: "series-state" });
   if (!series || !series.content || typeof series.content !== "object" || Array.isArray(series.content)) throw new Error("series state missing");
-  await writeStudioArtifact(original.db, {
+  await writeStudioArtifact(original.db, { lineage: { from: "human_input" },
    ...original.address, artifactId: "series-state", type: "series-state", baseRevision: series.revision.revision,
    content: { ...series.content, episodeNumber: 2, inheritance: { kind: "locked", digest: `sha256:${"a".repeat(64)}` } },
    author: original.person, origin: "human_edit", summary: "Distinct episode",
@@ -481,7 +483,7 @@ describe("recording consent at worker boundaries", () => {
     ...current.revision, origin: "transform", author: { kind: "system", component: "test" }, inputDigest: copy.digest,
     inputs: [{ artifactId: copy.artifactId, revision: copy.revision, digest: copy.digest }], copiedFrom: copy,
    }));
-   await writeStudioArtifact(target.db, {
+   await writeStudioArtifact(target.db, { lineage: { from: "human_input" },
     ...target.address, artifactId: "cast", type: "cast", baseRevision: current.revision.revision, content: current.content,
     author: target.person, origin: "human_edit", summary: "Newer cast",
    }, { clock: AUDIO_CLOCK });
@@ -553,7 +555,7 @@ describe("recording consent at worker boundaries", () => {
   const w = await audioRecordingFixture({ locked: false });
   try {
    await seedAudioDocuments(w.db, w.address);
-   await writeStudioLayerArtifacts(w.db, w.address.accountId, [{
+   await writeStudioLayerArtifacts(w.db, w.address.accountId, [{ lineage: { from: "human_input" },
     layer: { kind: "project", projectId: "own" }, artifactId: "cast", type: "cast", baseRevision: null,
     content: { schemaVersion: 1, members: [{ role: "known_person", id: "other", name: "Other Guest", personId: "other-person", rightsRequired: { likeness: false, voice: true } }] },
     author: w.person, origin: "human_edit", summary: "A project cast member.",
@@ -588,7 +590,9 @@ describe("recording consent at worker boundaries", () => {
    const lease: AgentWorkLease = { owner: "assistant:test", claimId: "test", epoch: 1, expiresAtMs: AUDIO_NOW + 60_000, workEpoch: null };
    await expect(w.db.transaction((tx) => assertAgentWorkFenceInTransaction(tx, w.rt, w.address, fence, lease))).rejects.toThrow("work not found");
    await w.withdraw();
-   await expect(w.db.transaction((tx) => assertAgentWorkFenceInTransaction(tx, w.rt, w.address, fence, lease))).rejects.toThrow("binding_moved");
+   await expect(w.db.transaction((tx) => assertAgentWorkFenceInTransaction(tx, w.rt, w.address, fence, lease))).rejects.toMatchObject({
+    name: "StudioConsentHeld", reason: "rights_withdrawn", withdrawnAt: new Date(AUDIO_NOW - 1000).toISOString(),
+   });
   } finally { await w.close(); }
  });
 
@@ -599,7 +603,8 @@ describe("recording consent at worker boundaries", () => {
    const added = await addStudioRecording(w.rt, w.address, w.input);
    const file = { artifactId: added.artifactId, revision: added.revision, digest: `sha256:${w.input.hex}` };
    let calls = 0;
-   const port = studioMeasurePortOf({ db: w.db, media: w.store, clock: AUDIO_CLOCK, maxClockSkewMs: 1000,
+   const port = studioMeasurePortOf({
+    db: w.db, media: w.store, clock: AUDIO_CLOCK, maxClockSkewMs: 1000,
     worker: { async measure(request) { calls++; return { kind: "measure", operation: request.operation, skipped: [], checks: [] }; } },
     model: { port: studioModelPortOf(() => { throw new Error("model not expected"); }), keys: async () => null },
    });

@@ -9,6 +9,7 @@ import { hostedActionPath, type Action, type Json, type Lease } from "../../src/
 import { AGENT_WORK_ATTEMPT_LIMIT } from "../../src/hosted/studio/agent-answers.ts";
 import { readStudioArtifact, writeStudioArtifact } from "../../src/hosted/studio/artifact-store.ts";
 import { studioDigest } from "../../src/hosted/studio/contract.ts";
+import { prepareStudioConsentFence } from "../../src/hosted/studio/audio/consent-fence.ts";
 import { studioProduction } from "../../src/hosted/studio/controller-core.ts";
 import { runHostedTextCall, type HostedTextValidation } from "../../src/hosted/studio/hosted-text-call.ts";
 import { STUDIO_AGENT_WORK_ACTION_KIND } from "../../src/hosted/studio/kind.ts";
@@ -35,7 +36,7 @@ async function harness(answers: readonly unknown[]) {
   const route: Json = { schemaVersion: 1, scope: { kind: "class", operationClass: "agent-authoring" }, rules: { permitted: [MODEL], mode: "cheapest_eligible", fallback: false, estimates: false } };
   const seeded = await readStudioArtifact(db, { ...ADDRESS, artifactId: "routing/class/agent-authoring" });
   if (!seeded) throw new Error("missing commissioned agent-authoring route");
-  await writeStudioArtifact(db, { ...ADDRESS, artifactId: seeded.pointer.artifactId, type: "routing", baseRevision: seeded.pointer.revision, content: route, author: { kind: "system", component: "hosted-text-call-fixture" }, origin: "transform", summary: "Agent route", inputs: [], inputDigest: studioDigest(route) }, { clock });
+  await writeStudioArtifact(db, { lineage: { from: "no_recording_content" }, ...ADDRESS, artifactId: seeded.pointer.artifactId, type: "routing", baseRevision: seeded.pointer.revision, content: route, author: { kind: "system", component: "hosted-text-call-fixture" }, origin: "transform", summary: "Agent route", inputs: [], inputDigest: studioDigest(route) }, { clock });
   const budget: Budget = { limitMicros: LIMIT_MICROS, reservedMicros: 0, spentMicros: 0, breached: false, revision: 1 };
   const lease: Lease = { actionId: ACTION_ID, productionId: ADDRESS.productionId, owner: "hosted-text-call-test", claimId: "hosted-text-call-claim", epoch: 1, expiresAtMs: CLOCK_MS + 300_000 };
   const action: Action = { id: ACTION_ID, productionId: ADDRESS.productionId, kind: STUDIO_AGENT_WORK_ACTION_KIND, paid: false, payload: { operationClass: "agent-authoring" }, fingerprint: ACTION_ID, status: "running", epoch: 1, owner: lease.owner, claimId: lease.claimId, expiresAtMs: lease.expiresAtMs, createdAtMs: CLOCK_MS, updatedAtMs: CLOCK_MS, result: null };
@@ -72,7 +73,8 @@ async function harness(answers: readonly unknown[]) {
     assertActive: async () => { await assertStudioWorkActive(rt.db, ADDRESS, null); },
     recordOperations: operations,
     readOperation: (operationId) => rt.db.get<ProviderOperation>(hostedOperationPath(ADDRESS.accountId, operationId)),
-    callModel: (request, logicalStepId) => callStudioModel(rt.db, ADDRESS, { lease, expectedRevision }, request, port, {
+    callModel: async (request, logicalStepId) => callStudioModel(rt.db, ADDRESS, { lease, expectedRevision }, request, port, {
+      consent: await prepareStudioConsentFence({ db: rt.db }, ADDRESS, { refs: [], digests: [] }),
       logicalStepId, keys: async () => OPENAI_FAKE_API_KEY, readInput: async () => { throw new Error("unexpected media read"); }, commercial: true, clock, maxClockSkewMs: 1_000, ...(ceilingMicros === undefined ? {} : { ceilingMicros }),
     }),
   });

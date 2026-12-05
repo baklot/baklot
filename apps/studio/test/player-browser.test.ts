@@ -140,7 +140,7 @@ async function seedAnimatic(productionId: string, programs: readonly Uint8Array[
   const address = { accountId: owner.accountId, productionId };
   for (const [index, bytes] of programs.entries()) {
     const stored = await inRequestScope(() => mediaOf(stack).store.put({ ...address, unitId: "fixture", operation: `animatic-${index + 1}` }, bytes, "video/mp4"));
-    await writeStudioArtifact(stack.deps.db, {
+    await writeStudioArtifact(stack.deps.db, { lineage: { from: "human_input" },
       ...address, artifactId: "animatic", type: "animatic", baseRevision: index === 0 ? null : index,
       content: null, digest: stored.digest, author: { kind: "person", accountId: owner.accountId }, origin: "human_edit", summary: `Version ${index + 1}.`
     });
@@ -157,7 +157,7 @@ async function seedStill(productionId: string): Promise<void> {
   if (block?.type !== "stills" || block.cards.length !== 1) throw new Error("Sources does not offer one shot's still");
   stillShot = block.cards[0]!.shotId;
   const stored = await inRequestScope(() => mediaOf(stack).store.put({ ...address, unitId: "fixture", operation: "still" }, fixture.still.bytes, "image/png"));
-  await writeStudioArtifact(stack.deps.db, {
+  await writeStudioArtifact(stack.deps.db, { lineage: { from: "human_input" },
     ...address, artifactId: `shot-still/${stillShot}/1`, type: "shot-still", baseRevision: null, content: null,
     digest: stored.digest, author: { kind: "person", accountId: owner.accountId }, origin: "human_edit", summary: "Still."
   });

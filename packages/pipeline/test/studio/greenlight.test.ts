@@ -110,25 +110,33 @@ async function confirmedGreenlight(instrument: "plan-preflight" | "source-captur
  const medium = "document";
  const entry = release.instruments[instrument]!;
  const manifestDigest = entry.controls.document ?? studioDigest("confirmed plan examples");
-const runId = "greenlight-confirmation-run";
-const checks = instrument === "plan-preflight" ? ["schema"] : [];
-const judge = instrument === "plan-preflight" ? null
+ const runId = "greenlight-confirmation-run";
+ const checks = instrument === "plan-preflight" ? ["schema"] : [];
+ const judge = instrument === "plan-preflight" ? null
   : { model: { provider: "openai", model: "reader" }, identity: null, instructionsDigest: studioDigest("reader instructions") };
-const run = fixtureCheckRun(instrument, medium, manifestDigest, runId, checks, judge);
-const runDigest = run.head.runDigest;
-const recordDigest = studioDigest({ schema: "studio-check-confirmation-v1", instrument, medium, manifestDigest, runId, runDigest, checks, judge });
-const callId = `check-call-${studioDigest({ instrument, runId })}`;
-const call = { format: "studio-check-call-v1", callId, call: "accept", instrument, medium, manifestDigest, runId, runDigest, checks, judge, recordDigest };
-const path = `studioChecks/${instrument}~${medium}/calls/${Buffer.from(callId).toString("base64url")}`;
-const armed: StudioGateRelease = { ...release, instruments: { ...release.instruments, [instrument]: { ...entry,
-  controls: { ...entry.controls, document: manifestDigest }, armed: { document: { confirmation: { callId, recordDigest }, checks, judge } } } } };
-await db.transaction(async (tx) => { tx.set(path, call); for (const item of run.withCall(callId)) tx.set(item.path, item.value); });
+ const run = fixtureCheckRun(instrument, medium, manifestDigest, runId, checks, judge);
+ const runDigest = run.head.runDigest;
+ const recordDigest = studioDigest({ schema: "studio-check-confirmation-v1", instrument, medium, manifestDigest, runId, runDigest, checks, judge });
+ const callId = `check-call-${studioDigest({ instrument, runId })}`;
+ const call = { format: "studio-check-call-v1", callId, call: "accept", instrument, medium, manifestDigest, runId, runDigest, checks, judge, recordDigest };
+ const path = `studioChecks/${instrument}~${medium}/calls/${Buffer.from(callId).toString("base64url")}`;
+ const armed: StudioGateRelease = {
+  ...release, instruments: {
+   ...release.instruments, [instrument]: {
+    ...entry,
+    controls: { ...entry.controls, document: manifestDigest }, armed: { document: { confirmation: { callId, recordDigest }, checks, judge } }
+   }
+  }
+ };
+ await db.transaction(async (tx) => { tx.set(path, call); for (const item of run.withCall(callId)) tx.set(item.path, item.value); });
  for (const [gate, authority] of [["plan", "instrument"], ...(judge === null ? [] : [["plan", "agent"]]), ["board", "instrument"]] as const) {
   const action = await enqueueStudioGateAction(db, ADDRESS, { unit: INTENT_UNIT, gate: gate as "plan" | "board", authority: authority as "instrument" | "agent" }, { ...OPTIONS, release: armed });
   const lease = await new ProductionRepository(db, ACCOUNT, { maxClockSkewMs: SKEW_MS, clock }).claim(PRODUCTION, action.action.id, action.production.revision, "runner", `confirmed-${action.action.id}`, LEASE_MS);
   if (lease === null) throw new Error("missing claim");
-  await finishStudioGateAction(db, ADDRESS, { lease, expectedRevision: action.production.revision,
-   outcome: { result: "pass", evidenceId: action.action.id, instrumentAvailable: true, detail: "confirmed" } }, OPTIONS);
+  await finishStudioGateAction(db, ADDRESS, {
+   lease, expectedRevision: action.production.revision,
+   outcome: { result: "pass", evidenceId: action.action.id, instrumentAvailable: true, detail: "confirmed" }
+  }, OPTIONS);
  }
  const shown = await readStudioGreenlightView(db, ADDRESS, armed);
  if (!shown.ok) throw new Error(shown.reasons.join("; "));
@@ -196,25 +204,33 @@ describe("greenlight prepare (L55)", () => {
   const existing = release.instruments[instrument]!;
   const manifestDigest = existing.controls.document ?? studioDigest("read examples");
   const judge = { model: { provider: "openai", model: "reader" }, identity: null, instructionsDigest: studioDigest("read instructions") };
-const runId = "confirmed-run";
-const checks: string[] = [];
-const run = fixtureCheckRun(instrument, "document", manifestDigest, runId, checks, judge);
-const runDigest = run.head.runDigest;
-const recordDigest = studioDigest({ schema: "studio-check-confirmation-v1", instrument, medium: "document", manifestDigest, runId, runDigest, checks, judge });
-const callId = `check-call-${studioDigest("confirmed call")}`;
-const armed: StudioGateRelease = { ...release, instruments: { ...release.instruments, [instrument]: { ...existing,
-  controls: { ...existing.controls, document: manifestDigest }, armed: { document: { confirmation: { callId, recordDigest }, checks, judge } } } } };
-await db.transaction(async (tx) => {
-  tx.set(`studioChecks/${instrument}~document/calls/${Buffer.from(callId).toString("base64url")}`,
+  const runId = "confirmed-run";
+  const checks: string[] = [];
+  const run = fixtureCheckRun(instrument, "document", manifestDigest, runId, checks, judge);
+  const runDigest = run.head.runDigest;
+  const recordDigest = studioDigest({ schema: "studio-check-confirmation-v1", instrument, medium: "document", manifestDigest, runId, runDigest, checks, judge });
+  const callId = `check-call-${studioDigest("confirmed call")}`;
+  const armed: StudioGateRelease = {
+   ...release, instruments: {
+    ...release.instruments, [instrument]: {
+     ...existing,
+     controls: { ...existing.controls, document: manifestDigest }, armed: { document: { confirmation: { callId, recordDigest }, checks, judge } }
+    }
+   }
+  };
+  await db.transaction(async (tx) => {
+   tx.set(`studioChecks/${instrument}~document/calls/${Buffer.from(callId).toString("base64url")}`,
     { format: "studio-check-call-v1", callId, call: "accept", instrument, medium: "document", manifestDigest, runId, runDigest, checks, judge, recordDigest });
-  for (const item of run.withCall(callId)) tx.set(item.path, item.value);
-});
+   for (const item of run.withCall(callId)) tx.set(item.path, item.value);
+  });
   for (const gate of ["plan", "board"] as const) {
    const action = await enqueueStudioGateAction(db, ADDRESS, { unit: INTENT_UNIT, gate, authority: "instrument" }, { ...OPTIONS, release: armed });
    const lease = await new ProductionRepository(db, ACCOUNT, { maxClockSkewMs: SKEW_MS, clock }).claim(PRODUCTION, action.action.id, action.production.revision, "runner", `armed-${gate}`, LEASE_MS);
    if (lease === null) throw new Error("missing claim");
-   await finishStudioGateAction(db, ADDRESS, { lease, expectedRevision: action.production.revision,
-    outcome: { result: "pass", evidenceId: action.action.id, instrumentAvailable: true, detail: "measured" } }, OPTIONS);
+   await finishStudioGateAction(db, ADDRESS, {
+    lease, expectedRevision: action.production.revision,
+    outcome: { result: "pass", evidenceId: action.action.id, instrumentAvailable: true, detail: "measured" }
+   }, OPTIONS);
   }
   const withoutAgent = await readStudioGreenlightView(db, ADDRESS, armed);
   expect(withoutAgent.ok).toBe(false);
@@ -223,8 +239,10 @@ await db.transaction(async (tx) => {
   const action = await enqueueStudioGateAction(db, ADDRESS, { unit: INTENT_UNIT, gate: "plan", authority: "agent" }, { ...OPTIONS, release: armed });
   const lease = await new ProductionRepository(db, ACCOUNT, { maxClockSkewMs: SKEW_MS, clock }).claim(PRODUCTION, action.action.id, action.production.revision, "runner", "advice-only", LEASE_MS);
   if (lease === null) throw new Error("missing agent claim");
-  await finishStudioGateAction(db, ADDRESS, { lease, expectedRevision: action.production.revision,
-   outcome: { result: "pass", evidenceId: action.action.id, instrumentAvailable: true, detail: "advice", decides: false } }, OPTIONS);
+  await finishStudioGateAction(db, ADDRESS, {
+   lease, expectedRevision: action.production.revision,
+   outcome: { result: "pass", evidenceId: action.action.id, instrumentAvailable: true, detail: "advice", decides: false }
+  }, OPTIONS);
   const advice = await readStudioGreenlightView(db, ADDRESS, armed);
   expect(advice.ok).toBe(false);
   if (advice.ok) throw new Error("advice did not satisfy the deciding read");
@@ -320,11 +338,13 @@ describe("greenlight record (L55, L56)", () => {
  test("confirmation invalidated during verification refuses inside the decision transaction", async () => {
   const { db, path, call, armed, prepared } = await confirmedGreenlight("plan-preflight");
   const before = await fullSnapshot(db);
-  const invalidating: StudioAssertionVerifier = { async verify(input) {
-   const verified = await verifier.verify(input);
-   await db.transaction(async (tx) => { tx.set(path, { ...call, recordDigest: studioDigest("invalid") }); });
-   return verified;
-  } };
+  const invalidating: StudioAssertionVerifier = {
+   async verify(input) {
+    const verified = await verifier.verify(input);
+    await db.transaction(async (tx) => { tx.set(path, { ...call, recordDigest: studioDigest("invalid") }); });
+    return verified;
+   }
+  };
   await expect(recordStudioGreenlight(db, ADDRESS, { challengeId: prepared.challengeId, actor: OWNER, response: assertionOf(prepared) },
    { verifier: invalidating, release: armed, clock })).rejects.toMatchObject({ code: "view_changed" });
   expect(await fullSnapshot(db)).toBe(before);
@@ -407,7 +427,7 @@ describe("greenlight record (L55, L56)", () => {
   script.scenes[0]!.heading = "EXT. A DIFFERENT PLACE - NIGHT";
   await writeStudioArtifact(
    db,
-   { accountId: ACCOUNT, productionId: PRODUCTION, artifactId: "script", type: "script", baseRevision: 1, content: script as unknown as Json, author: OWNER, origin: "human_edit", summary: "the script moved" },
+   { accountId: ACCOUNT, productionId: PRODUCTION, artifactId: "script", type: "script", baseRevision: 1, content: script as unknown as Json, author: OWNER, origin: "human_edit", lineage: { from: "human_input" }, summary: "the script moved" },
    { clock },
   );
   await recompileStudioPlan(db, ADDRESS, { clock });

@@ -134,7 +134,7 @@ async function writeScript(memory: MemoryStateDatabase, session: Session, produc
  const source = STUDIO_STARTER.documents.find((item) => item.artifactId === "script");
  if (source === undefined) throw new Error("starter has no script");
  const content = JSON.parse(JSON.stringify(source.content).replace("93 percent", "94 percent")) as Json;
- await writeStudioArtifact(memory, {
+ await writeStudioArtifact(memory, { lineage: { from: "human_input" },
   accountId: session.accountId, productionId, artifactId, type: "script", baseRevision,
   content, author: { kind: "person", accountId: session.accountId }, origin: "change_request", proposalId: "prop_fixture", summary: "A revised script"
  });
@@ -673,7 +673,7 @@ describe("change quote routes", () => {
    const source = STUDIO_STARTER.documents.find((item) => item.artifactId === `shot-contract/${STUDIO_STARTER.shotId}`);
    if (source === undefined || typeof source.content !== "object" || source.content === null || Array.isArray(source.content)) throw new Error("starter has no shot contract");
    const copy: Json = { ...source.content, id: "EXTRA-SHOT", narrativePurpose: "A second shot", subjectAction: "A second action" };
-   await writeStudioArtifact(w.memory, {
+   await writeStudioArtifact(w.memory, { lineage: { from: "human_input" },
     accountId: w.session.accountId, productionId: w.productionId, artifactId: "shot-contract/EXTRA-SHOT",
     type: "shot-contract", baseRevision: null, content: copy, author: { kind: "person", accountId: w.session.accountId },
     origin: "change_request", proposalId: "prop_fixture", summary: "A second shot"

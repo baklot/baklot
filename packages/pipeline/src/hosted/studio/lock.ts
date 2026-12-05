@@ -22,6 +22,7 @@ import { StateConflict, type Json, type StateDatabase, type StateTransaction } f
 import { loadHistory } from "../state-history.ts";
 import {
  studioDigest,
+ studioFinalProgramArtifact,
  CUT_UNIT,
  INTENT_UNIT,
  STUDIO_UNIT_GATES,
@@ -50,7 +51,8 @@ import {
  type StudioCommitFence,
  type StudioCommitted,
 } from "./controller-core.ts";
-import { readStageCalls, readStageCallsHead, readStageSourceFence, stageCallState, type StudioStageBindingRead, type StudioStageCallsHead } from "./stage-calls.ts";
+import { readStageCalls, readStageCallsHead, readStageSourceFence, stageCallState, type StageId, type StudioStageBindingRead, type StudioStageCallsHead } from "./stage-calls.ts";
+import { assertStudioConsentFence, prepareStudioDecisionConsent, StudioConsentHeld, withStudioConsentClearance, writeStudioDecision, type StudioConsentFence } from "./audio/consent-fence.ts";
 
 /** A transition's result: the committed production and head, and the unit ids the transition resolved or reconciled. */
 export type StudioLockResult = StudioCommitted & { readonly units: readonly string[] };
@@ -59,6 +61,8 @@ export type StudioLockResult = StudioCommitted & { readonly units: readonly stri
 export interface StudioProduceFinalAcceptance {
  readonly binding: StudioStageBindingRead;
  readonly callsHead: StudioStageCallsHead;
+ /** The stages Final checks reads, each with the call it was accepted on. A call sent back after this was read refuses the lock. */
+ readonly inputs?: readonly { readonly stageId: StageId; readonly binding: StudioStageBindingRead; readonly callsHead: StudioStageCallsHead | null }[];
 }
 
 /** The view of a production that may move: started, active, and bound to the current plan pointer. */
@@ -172,7 +176,7 @@ export async function studioProduceLockCurrent(db: StateDatabase, address: Studi
  * Commits one lock or resolve transition: the fences are the view's revision and head, the artifact and review fence the view
  * was evaluated under, and no action may be outstanding.
  */
-async function commitLock(db: StateDatabase, address: StudioAddress, view: LockableView, fence: StudioCommitFence, run: StudioRunValue, kind: string, payload: Json, options: StudioGateLeaseOptions, guard?: (tx: StateTransaction) => Promise<void>): Promise<StudioCommitted> {
+async function commitLock(db: StateDatabase, address: StudioAddress, view: LockableView, fence: StudioCommitFence, run: StudioRunValue, kind: string, payload: Json, options: StudioGateLeaseOptions, guard?: (tx: StateTransaction) => Promise<void>, gate?: (tx: StateTransaction, write: (writer: StateTransaction) => void) => Promise<void>): Promise<StudioCommitted> {
  const revision = view.production.revision;
  return commitStudioTransition(
   db,
@@ -186,6 +190,7 @@ async function commitLock(db: StateDatabase, address: StudioAddress, view: Locka
    run,
    fence,
    ...(guard === undefined ? {} : { guard }),
+   ...(gate === undefined ? {} : { gate }),
   },
   options,
  );
@@ -267,6 +272,25 @@ export async function resolveStudioUnits(db: StateDatabase, address: StudioAddre
 }
 
 /**
+ * The fence of the recordings a produce lock accepts: the edit decision and the final program at their current revisions, for a sound-only
+ * production. A picture production gets an inert fence. This early read refuses a held lock before its transaction; the lock's own transaction runs
+ * the fence again under its clearance, so a withdrawal cannot slip in between.
+ */
+async function recordingConsentFence(db: StateDatabase, address: StudioAddress, view: LockableView, options: StudioGateLeaseOptions): Promise<StudioConsentFence> {
+ const refs = view.state.medium !== "audio" ? [] : ["edit-decision", studioFinalProgramArtifact(view.state.medium)].flatMap((id) => {
+  const artifact = view.state.artifacts.get(id);
+  return artifact ? [{ artifactId: artifact.artifactId, revision: artifact.revision, digest: artifact.digest }] : [];
+ });
+ const fence = await prepareStudioDecisionConsent({ db }, address, { refs });
+ try { await assertStudioConsentFence(db, address, iso(nowOf(options)), fence); }
+ catch (error) {
+  if (error instanceof StudioConsentHeld) throw new StudioControllerRefused("produce is not locked: a recording has no consent on record", [`recording consent is ${error.reason}`]);
+  throw error;
+ }
+ return fence;
+}
+
+/**
  * Locks produce (L33). Refused naming each unit that has not passed, and refused until intent has locked. With every produce
  * unit passed, one transition writes the cut manifest into the studio.lock history event, locks produce, and creates the
  * deliver unit. The revision moves once. A produce lock on the same cut manifest as the latest one is refused as a duplicate;
@@ -276,6 +300,7 @@ export async function lockStudioProduce(db: StateDatabase, address: StudioAddres
  const { view, fence } = await captureView(db, address, options.release);
  const intent = view.evaluation.graph.stations.find((station) => station.id === "intent");
  if (intent?.status !== "passed") throw new StudioControllerRefused("produce waits for intent to lock", [`intent is ${intent?.status ?? "absent"}`]);
+ const consentFence = await recordingConsentFence(db, address, view, options);
  const manifest = cutManifestOf(view, view.evaluation);
  const manifestDigest = studioDigest(manifest);
  if (stationOf(view.run.run, "produce").status === "locked") {
@@ -303,13 +328,14 @@ export async function lockStudioProduce(db: StateDatabase, address: StudioAddres
  };
  const ids = units.map((unit) => unit.id);
  const accepted = options.finalAcceptance;
+ const finalArtifact = studioFinalProgramArtifact(view.state.medium);
  const guard = accepted === undefined ? undefined : async (tx: StateTransaction): Promise<void> => {
   const [calls, source, finished] = await Promise.all([
    readStageCallsHead(tx, address, "qc"),
    readStageSourceFence(tx, address, accepted.binding.source.series?.id ?? null),
-   tx.get<{ readonly revision: number; readonly digest: string }>(studioArtifactPointerPath(address.accountId, address.productionId, "finished-cut")),
+   tx.get<{ readonly revision: number; readonly digest: string }>(studioArtifactPointerPath(address.accountId, address.productionId, finalArtifact)),
   ]);
-  const ref = accepted.binding.binding.artifacts.find((item) => item.artifactId === "finished-cut");
+  const ref = accepted.binding.binding.artifacts.find((item) => item.artifactId === finalArtifact);
   if (studioDigest(calls) !== studioDigest(accepted.callsHead) || studioDigest(source) !== studioDigest(accepted.binding.source)
    || ref === undefined || finished?.revision !== ref.revision || finished.digest !== ref.digest) {
    throw new StateConflict("the final checks acceptance or its render moved");
@@ -318,7 +344,20 @@ export async function lockStudioProduce(db: StateDatabase, address: StudioAddres
   if (call?.call !== "accept" || studioDigest(call.binding) !== studioDigest(accepted.binding.binding)) {
    throw new StateConflict("the final checks acceptance or its assembly binding moved");
   }
+  for (const input of accepted.inputs ?? []) {
+   const head = await readStageCallsHead(tx, address, input.stageId);
+   if (studioDigest(head) !== studioDigest(input.callsHead)) throw new StateConflict(`the ${input.stageId} call moved after final checks were accepted`);
+   const held = head === null ? undefined : stageCallState(await readStageCalls(tx, address, input.stageId, head), input.binding.binding.digest);
+   if (held?.call !== "accept") throw new StateConflict(`the ${input.stageId} acceptance was withdrawn after final checks were accepted`);
+  }
  };
- const committed = await commitLock(db, address, view, fence, { ...view.run, run: next }, "studio.lock", asJson({ station: "produce", manifest }), options, guard);
+ const gate = async (raw: StateTransaction, write: (writer: StateTransaction) => void): Promise<void> => {
+  try { await withStudioConsentClearance(raw, address, iso(nowOf(options)), consentFence, async (clearance, tx) => writeStudioDecision(tx, address, clearance, write)); }
+  catch (error) {
+   if (error instanceof StudioConsentHeld) throw new StudioControllerRefused("produce is not locked: a recording has no consent on record", [`recording consent is ${error.reason}`]);
+   throw error;
+  }
+ };
+ const committed = await commitLock(db, address, view, fence, { ...view.run, run: next }, "studio.lock", asJson({ station: "produce", manifest }), options, guard, gate);
  return { ...committed, units: ids };
 }

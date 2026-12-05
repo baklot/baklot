@@ -159,7 +159,7 @@ async function reviseScript(db: StateDatabase, note: string): Promise<void> {
   const content = script.content as Record<string, Json>;
   const lines = content.lines as { id: string; beatId: string; text: string }[];
   const edited = { ...content, lines: [{ ...lines[0]!, text: `${lines[0]!.text} ${note}` }, ...lines.slice(1)] };
-  await writeStudioArtifact(db, { accountId: ACCOUNT, productionId: PRODUCTION, artifactId: "script", type: "script", baseRevision: script.revision, content: edited, author: PERSON, origin: "human_edit", summary: note }, { clock });
+  await writeStudioArtifact(db, { accountId: ACCOUNT, productionId: PRODUCTION, artifactId: "script", type: "script", baseRevision: script.revision, content: edited, author: PERSON, origin: "human_edit", lineage: { from: "human_input" }, summary: note }, { clock });
 }
 
 describe("readStudioPlanBound: the pending assessment and its challenge (L87)", () => {

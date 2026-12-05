@@ -454,7 +454,7 @@ describe("release authority against a ready production", () => {
   expect(await readCurrentStudioSharedFreeze(db, ADDRESS)).not.toBeNull();
   // The fixture's three shots join with plain cuts and no Transitions document, so there is nothing to call on yet. A join document and an accepted Transitions call
   // are not inputs of the package binding, so they leave the release current; the assertion after them proves it.
-  await writeStudioArtifact(db, { ...ADDRESS, artifactId: "transition-intent/SH01~SH02", type: "transition-intent", baseRevision: null,
+  await writeStudioArtifact(db, { lineage: { from: "human_input" }, ...ADDRESS, artifactId: "transition-intent/SH01~SH02", type: "transition-intent", baseRevision: null,
    content: { schemaVersion: 1, id: "SH01~SH02", from: "SH01", to: "SH02", intent: "Cut between the shots.", method: "cut", frames: 0, audioRelation: "none" },
    author: owner, origin: "human_edit", summary: "Join" });
   await acceptDeliveryFixtureStage({ ...world, db }, "bridges");
@@ -535,13 +535,13 @@ describe("release authority against a ready production", () => {
   const castContent = structuredClone(cast.content) as Record<string, Json>;
   const members = castContent.members as Record<string, Json>[];
   members[0]!.name = `${members[0]!.name} revised`;
-  await expect(writeStudioLayerArtifacts(db, ACCOUNT, [{
+  await expect(writeStudioLayerArtifacts(db, ACCOUNT, [{ lineage: { from: "human_input" },
    layer, artifactId: "cast", type: "cast", baseRevision: cast.pointer.revision,
    content: castContent, author: owner, origin: "human_edit", summary: "Production cast"
   }])).rejects.toMatchObject({ failures: expect.arrayContaining([{ field: "artifact", reason: "A released production keeps its existing documents." }]) });
   // Nor is a corrupt release a reason to skip the production in peer validation: a project write that repeats a local cast member's id is refused, as for any unfrozen production.
   const local = structuredClone((cast.content as Record<string, Json>).members) as Record<string, Json>[];
-  await expect(writeStudioLayerArtifacts(db, ACCOUNT, [{
+  await expect(writeStudioLayerArtifacts(db, ACCOUNT, [{ lineage: { from: "human_input" },
    layer: { kind: "project", projectId: "own" }, artifactId: "cast", type: "cast", baseRevision: null,
    content: { schemaVersion: 1, members: [local[0]!] }, author: owner, origin: "human_edit", summary: "Project cast"
   }])).rejects.toBeDefined();
@@ -570,7 +570,7 @@ describe("release authority against a ready production", () => {
    const castContent = structuredClone(cast.content) as Record<string, Json>;
    const members = castContent.members as Record<string, Json>[];
    members[0]!.name = `${members[0]!.name} revised`;
-   await expect(writeStudioLayerArtifacts(db, ACCOUNT, [{
+   await expect(writeStudioLayerArtifacts(db, ACCOUNT, [{ lineage: { from: "human_input" },
     layer, artifactId: "cast", type: "cast", baseRevision: cast.pointer.revision,
     content: castContent, author: owner, origin: "human_edit", summary: "Production cast"
    }])).rejects.toMatchObject({ failures: expect.arrayContaining([{ field: "artifact", reason: "A released production keeps its existing documents." }]) });
@@ -609,7 +609,7 @@ describe("release authority against a ready production", () => {
     }
     content = doc;
    }
-   await writeStudioArtifact(db, {
+   await writeStudioArtifact(db, { lineage: { from: "human_input" },
     ...ADDRESS, artifactId: input, type: input, baseRevision: current.revision.revision, content,
     ...(digest === undefined ? {} : { digest }), author: owner, origin: "human_edit", summary: `Revise ${input}`
    });
@@ -697,7 +697,7 @@ describe("release authority against a ready production", () => {
    const castContent = structuredClone(cast.content) as Record<string, Json>;
    const members = castContent.members as Record<string, Json>[];
    members[0]!.name = `${members[0]!.name} revised`;
-   const write = () => writeStudioLayerArtifacts(db, ACCOUNT, [{
+   const write = () => writeStudioLayerArtifacts(db, ACCOUNT, [{ lineage: { from: "human_input" },
     layer, artifactId: "cast", type: "cast", baseRevision: cast.pointer.revision,
     content: castContent, author: owner, origin: "human_edit", summary: "Production cast"
    }]);
@@ -903,11 +903,11 @@ describe("release authority against a ready production", () => {
    async transaction(body) {
     if (verified && !injected) {
      injected = true;
-     await writeStudioLayerArtifacts(db, ACCOUNT, [{
+     await writeStudioLayerArtifacts(db, ACCOUNT, [{ lineage: { from: "human_input" },
       layer, artifactId: "cast", type: "cast", baseRevision: null,
       content: { schemaVersion: 1, members: [{ role: "character", id: "fixture-shared", name: "Shared fixture", visualIdentity: "A person." }] }, author: owner, origin: "human_edit", summary: "Shared cast"
      }]);
-     await writeStudioLayerArtifacts(db, ACCOUNT, [{
+     await writeStudioLayerArtifacts(db, ACCOUNT, [{ lineage: { from: "human_input" },
       layer, artifactId: "cast", type: "cast", baseRevision: 1,
       content: { schemaVersion: 1, members: [{ role: "character", id: "fixture-shared", name: "Shared fixture revised", visualIdentity: "A person." }] }, author: owner, origin: "human_edit", summary: "Revise shared artifact"
      }]);
@@ -936,11 +936,11 @@ describe("release authority against a ready production", () => {
     const caller = new Error().stack?.split("\n")[2] ?? "";
     if (path === studioLayerArtifactIndexPath(ACCOUNT, layer, "cast") && caller.includes("prepareStudioSharedFreeze") && !injected) {
      injected = true;
-     await writeStudioLayerArtifacts(db, ACCOUNT, [{
+     await writeStudioLayerArtifacts(db, ACCOUNT, [{ lineage: { from: "human_input" },
       layer, artifactId: "cast", type: "cast", baseRevision: null,
       content: { schemaVersion: 1, members: [{ role: "character", id: "freeze-race", name: "First", visualIdentity: "A person." }] }, author: owner, origin: "human_edit", summary: "Shared cast"
      }]);
-     await writeStudioLayerArtifacts(db, ACCOUNT, [{
+     await writeStudioLayerArtifacts(db, ACCOUNT, [{ lineage: { from: "human_input" },
       layer, artifactId: "cast", type: "cast", baseRevision: 1,
       content: { schemaVersion: 1, members: [{ role: "character", id: "freeze-race", name: "Second", visualIdentity: "A person." }] }, author: owner, origin: "human_edit", summary: "Revised shared cast"
      }]);

@@ -1,6 +1,6 @@
 import { MemoryStateDatabase } from "../../memory-state.ts";
 import type { StateDatabase } from "../../production-state.ts";
-import { studioLiveInner } from "../live-feed.ts";
+import { studioLiveInner } from "../live-inner.ts";
 
 /**
  * Guest recording is closed on every deployed studio until the audio consent boundary is finished. A deployed process

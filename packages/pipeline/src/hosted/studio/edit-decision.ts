@@ -11,6 +11,8 @@ import type { StudioValidationResult } from "../../../../core/src/studio/validat
 import { type Json, type StateDatabase } from "../production-state.ts";
 import { canonicalStateJson } from "../state-values.ts";
 import { writeStudioArtifact } from "./artifact-store.ts";
+import { assertStudioConsentFence, prepareStudioConsentFence, studioConsentGatedDatabase } from "./audio/consent-fence.ts";
+import { studioContentLineage } from "./audio/lineage.ts";
 import { shotUnit, studioDigest, studioPassageResolve, type StudioBindingState } from "./contract.ts";
 import { studioTransitionOverlap } from "../../../../core/src/studio/joins.ts";
 import { loadStudioBindingState, readStudioProductionView, StudioControllerRefused, type StudioAddress, type StudioClockOptions } from "./controller.ts";
@@ -79,6 +81,8 @@ export function itemStarts(timeline: Timeline): Map<string, number> {
 /** Resolve each placed passage to the accepted, current segment takes used by the renderer and the cut lock. */
 export function expandPassageTimeline(timeline: Timeline, state?: StudioBindingState): Timeline | null {
  if (!timeline.items.some((item) => item.kind === "passage")) return timeline;
+ // A sound-only timeline places recordings as its passages (editorial/audio-cut.ts): they are not plan passages and name no segment takes.
+ if (state?.medium === "audio") return timeline;
  if (!state?.plan.ok) return null;
  const items: TimelineItem[] = [];
  const transitions: Timeline["transitions"] = [];
@@ -226,7 +230,7 @@ export async function rederiveStudioEditDecision(db: StateDatabase, address: Stu
  const fence = options.expectedEpoch !== undefined ? { epoch: options.expectedEpoch } : await readStudioWorkFence(db, address);
  let state = await loadStudioBindingState(db, address);
  const authored = validateTimeline(state.artifacts.get(TIMELINE_ARTIFACT)?.content);
- if (authored.valid && authored.value.items.some((item) => item.kind === "passage")) {
+ if (state.medium !== "audio" && authored.valid && authored.value.items.some((item) => item.kind === "passage")) {
   state = (await readStudioProductionView(db, address, options.release ?? STUDIO_GATE_RELEASE)).state;
  }
  const timeline = state.artifacts.get(TIMELINE_ARTIFACT);
@@ -236,15 +240,21 @@ export async function rederiveStudioEditDecision(db: StateDatabase, address: Stu
   throw new StudioControllerRefused("the edit decision needs a current timeline and sound edit", absent.map((id) => `${id} has no current revision`));
  }
 
+ const sourceRefs = [timeline, soundEdit].map(({ artifactId, revision, digest }) => ({ artifactId, revision, digest }));
+ const consent = await prepareStudioConsentFence({ db }, address, { refs: sourceRefs, digests: [] });
  const pointer = state.artifacts.get(EDIT_DECISION_ARTIFACT);
  const derived = deriveEditDecision(timeline.content, soundEdit.content, state);
  const digest = studioDigest(derived);
- if (pointer !== undefined && pointer.digest === digest) return { changed: false, pointer: { revision: pointer.revision, digest } };
+ if (pointer !== undefined && pointer.digest === digest) {
+  if (consent.medium === "audio") await db.transaction((tx) => assertStudioConsentFence(tx, address, new Date((options.clock ?? Date.now)()).toISOString(), consent));
+  return { changed: false, pointer: { revision: pointer.revision, digest } };
+ }
 
  const inputs = studioArtifactInputDigest(state, EDIT_DECISION_ARTIFACT);
  if (!inputs.ok) throw new StudioControllerRefused(`${EDIT_DECISION_ARTIFACT} has no current input digest`, inputs.reasons);
+ const recorded = await studioContentLineage(db, address, EDIT_DECISION_ARTIFACT, derived);
  const written = await writeStudioArtifact(
-  db,
+  studioConsentGatedDatabase(db, address, consent, () => new Date((options.clock ?? Date.now)()).toISOString()),
   {
    accountId: address.accountId,
    productionId: address.productionId,
@@ -256,13 +266,13 @@ export async function rederiveStudioEditDecision(db: StateDatabase, address: Stu
    author: { kind: "system", component: "studio.edit-decision" },
    origin: "transform",
    summary: options.summary ?? "Derived the edit decision from the timeline and the sound edit",
-   inputs: [
-    { artifactId: timeline.artifactId, revision: timeline.revision, digest: timeline.digest },
-    { artifactId: soundEdit.artifactId, revision: soundEdit.revision, digest: soundEdit.digest },
-   ],
-   inputDigest: inputs.digest,
+   inputs: sourceRefs,
+   lineage: { from: "sources", refs: [...sourceRefs, ...recorded] }, inputDigest: inputs.digest,
   },
-  { ...(options.clock ? { clock: options.clock } : {}), expectedEpoch: fence.epoch },
+  {
+   ...(options.clock ? { clock: options.clock } : {}), expectedEpoch: fence.epoch,
+   guard: (tx) => assertStudioConsentFence(tx, address, new Date((options.clock ?? Date.now)()).toISOString(), consent)
+  },
  );
  return { changed: true, pointer: { revision: written.revision, digest: written.digest } };
 }

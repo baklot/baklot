@@ -165,7 +165,7 @@ test("an unfinished agent batch retains and retries the same accepted act", asyn
   for (let n = 0; n < 64; n++) {
     const id = `CONTINUATION-${String(n).padStart(3, "0")}`;
     lastId = id;
-    await writeStudioArtifact(db, {
+    await writeStudioArtifact(db, { lineage: { from: "human_input" },
       ...ADDRESS, artifactId: `shot-contract/${id}`, type: "shot-contract", baseRevision: null,
       content: { ...original, id, ordinal: n + 6 }, author: OWNER, origin: "human_edit", summary: "Add a shot"
     }, { clock });
@@ -312,7 +312,7 @@ test("a failed copy is not a completed media handoff", async () => withTimedBrie
 test("a newer current binding proves an unconfirmed media signal superseded", async () => withTimedBrief(async () => {
   const db = await startedProduction();
   const brief = (await readStudioArtifact(db, { ...ADDRESS, artifactId: "brief" }))!;
-  await writeStudioArtifact(db, {
+  await writeStudioArtifact(db, { lineage: { from: "human_input" },
     ...ADDRESS, artifactId: "brief", type: "brief", baseRevision: 1,
     content: brief.content, author: OWNER, origin: "human_edit", summary: "Replace the brief"
   }, { clock });

@@ -25,6 +25,9 @@ export function studioReviewTargetUrl(digest: string, mediaType: string): string
   return mediaRelativePath(digest as ArtifactDigest, mediaType);
 }
 
+/** The id of the review source track that binds a copy to the captions revision it carries. */
+export const STUDIO_REVIEW_CAPTIONS_TRACK = "CAPTIONS";
+
 export function buildStudioReviewTimeline(input: StudioReviewTimelineInput): StudioReviewTimeline {
   const { source, rate, frames } = input;
   const range = (start: number, duration: number) => createTimeRange(start, duration, rate);
@@ -41,7 +44,9 @@ export function buildStudioReviewTimeline(input: StudioReviewTimelineInput): Stu
     OTIO_SCHEMA: "Marker.2", name: marker.id, metadata: { backlot: { kind: marker.kind, label: marker.label } },
     marked_range: range(marker.start, marker.duration), color: marker.kind === "caption" ? "GREEN" : "YELLOW", comment: marker.text,
   }));
-  const tracks: OtioTrack[] = source.tracks.map((track) => {
+  // The captions track names the captions revision a copy carries, so the copy and its consent hold are bound to it. It has no media of its own,
+  // and the words reach the timeline as markers, so the timeline is the one it was without the track.
+  const tracks: OtioTrack[] = source.tracks.filter((track) => track.id !== STUDIO_REVIEW_CAPTIONS_TRACK).map((track) => {
     const children: OtioTrackChild[] = [];
     let position = 0;
     for (const item of [...track.items].sort(compareStudioReviewItemStart)) {

@@ -49,7 +49,7 @@ function world(content: unknown = fade, revision = 1) {
   };
   return { intent, state, reads, artifact };
 }
-const work = { stageId: "cut", kind: "make", noteIds: [], notesStageId: null } as never;
+const work = { stageId: "cut", kind: "make", bases: [], noteIds: [], notesStageId: null } as never;
 const candidate = (picture: unknown, audio: unknown = sound) => ({ work, base: [], documents: [
   { artifactId: "timeline", content: picture }, { artifactId: "sound-edit", content: audio },
 ], answers: [] }) as never;

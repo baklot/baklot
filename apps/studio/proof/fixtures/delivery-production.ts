@@ -103,7 +103,7 @@ export async function seedDeliveryCut(db: MemoryStateDatabase = new MemoryStateD
   if (!binding.ok) throw new Error(`cut proxy: ${binding.reasons.join("; ")}`);
   const digest = studioDigest({ fixture: "delivery-cut-proxy" });
   await ownMedia(db, digest, "video/mp4");
-  await writeStudioArtifact(db, { ...ADDRESS, artifactId: "cut-proxy", type: "cut-proxy", baseRevision: null,
+  await writeStudioArtifact(db, { lineage: { from: "no_recording_content" }, ...ADDRESS, artifactId: "cut-proxy", type: "cut-proxy", baseRevision: null,
     content: null, digest, author: { kind: "system", component: "delivery-fixture" }, origin: "transform",
     inputs: [{ artifactId: "edit-decision", revision: edit.revision.revision, digest: edit.revision.digest }],
     inputDigest: binding.digest, summary: "Fixture cut proxy" }, { clock });
@@ -161,7 +161,7 @@ export async function writeDeliveryFixtureSpecifications(world: Seeded, override
     if (!binding.ok) throw new Error(`${artifactId}: ${binding.reasons.join("; ")}`);
     const deliverables = state.artifacts.get("deliverables");
     if (!deliverables) throw new Error("delivery fixture has no deliverables");
-    await writeStudioArtifact(world.db, { ...ADDRESS, artifactId, type: "master-spec", baseRevision: null,
+    await writeStudioArtifact(world.db, { lineage: { from: "human_input" }, ...ADDRESS, artifactId, type: "master-spec", baseRevision: null,
       content: spec.content, author: person(ACCOUNT), origin: "human_edit", inputDigest: binding.digest,
       inputs: [{ artifactId: "deliverables", revision: deliverables.revision, digest: deliverables.digest }], summary: `Fixture ${spec.id} format` }, { clock });
   }
@@ -177,7 +177,7 @@ export async function reviseDeliveryMasterSpec(world: Seeded, id: "16x9" | "soun
   if (!binding.ok) throw new Error(`${artifactId}: ${binding.reasons.join("; ")}`);
   const deliverables = state.artifacts.get("deliverables");
   if (!deliverables) throw new Error("delivery fixture has no deliverables");
-  await writeStudioArtifact(world.db, { ...ADDRESS, artifactId, type: "master-spec", baseRevision: current.revision.revision,
+  await writeStudioArtifact(world.db, { lineage: { from: "human_input" }, ...ADDRESS, artifactId, type: "master-spec", baseRevision: current.revision.revision,
     content: change(current.content as Json), author: person(ACCOUNT), origin: "human_edit", inputDigest: binding.digest,
     inputs: [{ artifactId: "deliverables", revision: deliverables.revision, digest: deliverables.digest }], summary: `Fixture ${id} revised` }, { clock });
   return current.revision.revision + 1;
@@ -217,7 +217,7 @@ export async function writeDeliveryFixturePrograms(world: Seeded, local: StudioL
       const bytes = new Uint8Array(await readFile(file));
       const actual = await withArtifactScope({ untilMs: Date.now() + 60_000 }, () => media.store.put({ ...ADDRESS, unitId: "cut", operation: "delivery-fixture" }, bytes, mime));
       const previous = await readStudioArtifact(world.db, { ...ADDRESS, artifactId });
-      await writeStudioArtifact(world.db, { ...ADDRESS, artifactId, type: artifactId, baseRevision: previous?.revision.revision ?? null, content: null, digest: actual.digest, author: { kind: "system", component: "delivery-fixture" }, origin: "transform", inputs, inputDigest: binding.digest, summary: `Fixture ${artifactId}` }, { clock });
+      await writeStudioArtifact(world.db, { lineage: { from: "no_recording_content" }, ...ADDRESS, artifactId, type: artifactId, baseRevision: previous?.revision.revision ?? null, content: null, digest: actual.digest, author: { kind: "system", component: "delivery-fixture" }, origin: "transform", inputs, inputDigest: binding.digest, summary: `Fixture ${artifactId}` }, { clock });
     }
     return { frames, fps };
   } finally {

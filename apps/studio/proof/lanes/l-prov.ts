@@ -4,6 +4,7 @@ import { promisify } from "node:util";
 import type { Page } from "playwright";
 import type { ArtifactDigest } from "../../../../packages/core/src/domain.ts";
 import type { ArtifactStore } from "../../../../packages/core/src/ports.ts";
+import { prepareStudioConsentFence } from "../../../../packages/pipeline/src/hosted/studio/audio/consent-fence.ts";
 import { withArtifactScope } from "../../../../packages/core/src/gcs-store.ts";
 import { defaultClassRoutingRecords } from "../../../../packages/core/src/default-class-routing.ts";
 import { OPERATION_CLASSES } from "../../../../packages/core/src/operation-classes.ts";
@@ -317,7 +318,7 @@ export async function inputImage(stack: LaneStack): Promise<StudioInputRef> {
   const address = { accountId: stack.accountId, productionId: stack.productionId };
   const stored = await withArtifactScope({ untilMs: Date.now() + 60_000 }, () => media.store.put({ ...address, unitId: "provider-proof-input", operation: "fixture" }, syntheticPng(320, 180), "image/png"));
   const artifactId = "shot-still/provider-proof-input/1";
-  await writeStudioArtifact(db, { ...address, artifactId, type: "shot-still", baseRevision: null, content: null, digest: stored.digest, author: { kind: "system", component: "provider-proof" }, origin: "transform", summary: "Local still-edit input", inputs: [], inputDigest: studioDigest({ input: artifactId }) });
+  await writeStudioArtifact(db, { ...address, artifactId, type: "shot-still", baseRevision: null, content: null, digest: stored.digest, author: { kind: "system", component: "provider-proof" }, origin: "transform", summary: "Local still-edit input", inputs: [], inputDigest: studioDigest({ input: artifactId }) , lineage: { from: "no_recording_content" }});
   return { artifactId, revision: 1, digest: stored.digest, mediaType: "image/png", durationSeconds: null };
 }
 
@@ -327,7 +328,7 @@ async function libraryInputImage(stack: LaneStack, address: StudioAddress, expec
   const stored = await withArtifactScope({ untilMs: Date.now() + 60_000 }, () => media.store.put({ ...address, unitId: "provider-proof-library-input", operation: "fixture" }, syntheticPng(320, 180), "image/png"));
   requireThat(stored.digest === expectedDigest, "library input differs from the production's granted image");
   const artifactId = "client/provider-proof/source/base";
-  await writeStudioArtifact(db, { ...address, artifactId, type: "source", baseRevision: null, content: null, digest: stored.digest, author: { kind: "system", component: "provider-proof" }, origin: "transform", summary: "Local shared still-edit input", inputs: [], inputDigest: studioDigest({ input: artifactId }) });
+  await writeStudioArtifact(db, { ...address, artifactId, type: "source", baseRevision: null, content: null, digest: stored.digest, author: { kind: "system", component: "provider-proof" }, origin: "transform", summary: "Local shared still-edit input", inputs: [], inputDigest: studioDigest({ input: artifactId }) , lineage: { from: "no_recording_content" }});
   return { artifactId, revision: 1, digest: stored.digest, mediaType: "image/png", durationSeconds: null };
 }
 
@@ -350,7 +351,7 @@ async function reviewFixture(stack: LaneStack): Promise<number> {
   ));
   requireThat(stored.durationSeconds !== null && Math.abs(stored.durationSeconds - 5) < 0.1, "local review input is not five seconds");
   const artifactId = "take/provider-review-input/1";
-  await writeStudioArtifact(db, { ...address, artifactId, type: "take", baseRevision: null, content: null, digest: stored.digest, author: { kind: "system", component: "provider-proof" }, origin: "transform", summary: "Local video review input", inputs: [], inputDigest: studioDigest({ input: artifactId }) });
+  await writeStudioArtifact(db, { ...address, artifactId, type: "take", baseRevision: null, content: null, digest: stored.digest, author: { kind: "system", component: "provider-proof" }, origin: "transform", summary: "Local video review input", inputs: [], inputDigest: studioDigest({ input: artifactId }) , lineage: { from: "no_recording_content" }});
   const production = await db.get<Production>(hostedProductionPath(address.accountId, address.productionId));
   if (!production) throw new Error("local production is unavailable");
   const repository = new ProductionRepository(db, address.accountId, { maxClockSkewMs: 0 });
@@ -368,6 +369,7 @@ async function reviewFixture(stack: LaneStack): Promise<number> {
     schema: { type: "object", properties: { status: { const: "proposed" }, operations: { type: "array" }, expectedEffects: { type: "array" }, confidence: { type: "string" } }, required: ["status", "operations", "expectedEffects", "confidence"], additionalProperties: false }, maxOutputTokens: 256,
   }, studioModelPortOf(vendorFetch), {
     logicalStepId: "provider-proof/model-review",
+    consent: await prepareStudioConsentFence({ db }, address, { refs: [], digests: [] }),
     keys: async (accountId, provider, revision) => provider === "gemini" ? studioVault(stack.local.deps).retrieveForWorker({ accountId }, "gemini", revision) : null,
     async readInput(target, _claim, input) {
       const current = await readStudioArtifact(db, { ...target, artifactId });
@@ -433,7 +435,7 @@ async function localMediaInput(stack: LaneStack, input: { readonly unitId: strin
   if (!media) throw new Error("local media store unavailable");
   const address = { accountId: stack.accountId, productionId: stack.productionId };
   const stored = await withArtifactScope({ untilMs: Date.now() + 60_000 }, () => media.store.put({ ...address, unitId: input.unitId, operation: "fixture" }, input.bytes, input.mediaType));
-  await writeStudioArtifact(db, { ...address, artifactId: input.artifactId, type: input.type, baseRevision: null, content: null, digest: stored.digest, author: { kind: "system", component: "provider-proof" }, origin: "transform", summary: `Local ${input.type} input`, inputs: [], inputDigest: studioDigest({ input: input.artifactId }) });
+  await writeStudioArtifact(db, { ...address, artifactId: input.artifactId, type: input.type, baseRevision: null, content: null, digest: stored.digest, author: { kind: "system", component: "provider-proof" }, origin: "transform", summary: `Local ${input.type} input`, inputs: [], inputDigest: studioDigest({ input: input.artifactId }) , lineage: { from: "no_recording_content" }});
   return { artifactId: input.artifactId, revision: 1, digest: stored.digest, mediaType: input.mediaType, durationSeconds: stored.durationSeconds };
 }
 

@@ -456,7 +456,7 @@ if (model === undefined && outcome.kind === "execute_substitution") {
  try {
   const made = await options.transform(rt, address, { shotId, kind, decisionId, afterAttempt: snapshot.afterAttempt, expectedEpoch });
   const madeAt = new Date((rt.clock ?? Date.now)()).toISOString();
-  const prepared = await prepareStudioArtifactWrite(rt.db, { ...address, artifactId: made.artifactId, type: "take", baseRevision: null, content: null, digest: made.digest, inputDigest: made.inputDigest, inputs: made.inputs, author: { kind: "system", component: made.component }, origin: "transform", summary: made.summary });
+  const prepared = await prepareStudioArtifactWrite(rt.db, { ...address, artifactId: made.artifactId, type: "take", baseRevision: null, content: null, digest: made.digest, inputDigest: made.inputDigest, inputs: made.inputs, lineage: made.inputs.length > 0 ? { from: "sources", refs: made.inputs } : { from: "no_recording_content" },author: { kind: "system", component: made.component }, origin: "transform", summary: made.summary });
   const candidate = { schemaVersion: 1, format: "studio-escalation-applied-v1", decisionId, shotId, outcome, context: snapshot.context, afterAttempt: snapshot.afterAttempt, appliedAt: madeAt };
   const checked = validateStudioEscalationApplied(candidate);
   if (!checked.valid) throw new StateConflict("invalid escalation application");
@@ -500,7 +500,7 @@ if (model === undefined) {
  }
  const operationClass = snapshot.context === "take" ? "shot-video" : "shot-still";
  const record: ShotRoutingRecord = { schemaVersion: 1, scope: { kind: "shot", shotId }, rules: { ...rules, [operationClass]: { permitted: [model], mode: "pinned", pin: model, fallback: false, estimates: false } } };
- const prepared = await prepareStudioArtifactWrite(rt.db, { ...address, artifactId, type: "routing", baseRevision: current?.pointer.revision ?? null, content: record as unknown as Json, author: decision.actor, origin: "human_edit", summary: "Pin the model chosen for this shot's escalation." });
+ const prepared = await prepareStudioArtifactWrite(rt.db, { ...address, artifactId, type: "routing", baseRevision: current?.pointer.revision ?? null, content: record as unknown as Json, author: decision.actor, origin: "human_edit", summary: "Pin the model chosen for this shot's escalation." , lineage: { from: "human_input" }});
  await rt.db.transaction(async (tx) => {
   if (await readStudioEscalationApplied(tx, address, decisionId) !== null) return;
   if (studioDigest(await signedDecision(tx, address, decisionId)) !== studioDigest(decision)) throw new StateConflict("the escalation decision moved");

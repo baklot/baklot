@@ -61,7 +61,7 @@ async function accept(rt: StudioRuntime, db: StateDatabase, stageId: CreativeSta
 
 /** Writes the first voice-direction revision as a person's work, so a revision read of it is queued. */
 async function writeVoiceDirection(db: StateDatabase): Promise<number> {
-  await writeStudioArtifact(db, {
+  await writeStudioArtifact(db, { lineage: { from: "human_input" },
     ...ADDRESS, artifactId: VOICE_ID, type: "voice-direction", baseRevision: null,
     content: { schemaVersion: 1, lines: [{ lineId: "l1", speakerId: "narrator", delivery: "Calm." }] },
     author: OWNER, origin: "human_edit", summary: "Set the delivery notes",
@@ -75,7 +75,7 @@ async function writeVoiceDirection(db: StateDatabase): Promise<number> {
 async function moveScriptBinding(db: StateDatabase): Promise<void> {
   const script = await readStudioArtifact(db, { ...ADDRESS, artifactId: "script" });
   if (!script) throw new Error("starter script missing");
-  await writeStudioArtifact(db, { ...ADDRESS, artifactId: "script", type: "script", baseRevision: script.pointer.revision, content: script.content, author: OWNER, origin: "human_edit", summary: "Revise the script" }, { clock });
+  await writeStudioArtifact(db, { lineage: { from: "human_input" }, ...ADDRESS, artifactId: "script", type: "script", baseRevision: script.pointer.revision, content: script.content, author: OWNER, origin: "human_edit", summary: "Revise the script" }, { clock });
 }
 
 /** Queues the dialogue-voice revision read that waits on pages and people. */

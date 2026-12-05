@@ -126,6 +126,16 @@ function matchingGrant(records: readonly RightsRecord[], use: StudioRightsUse, g
  return { covered: false, reason: grants.some((grant) => grant.status === "withdrawn" && termsCover(grant, use)) ? "rights_withdrawn" : "rights_missing" };
 }
 
+/**
+ * Whether a grant that is active today covers one new use, read from the grant alone. A use that was recorded earlier and still cites a withdrawn
+ * grant is not consulted: it stays held, through its own citation, and is neither released nor made to block a new use that cites a fresh grant
+ * (docs/plans/studio-application/build/L-IJ-spec.md:333, a use cites exactly one grant and a withdrawn grant holds the uses that cite it).
+ */
+export function studioRightsGrantCovers(records: readonly RightsRecord[], use: StudioRightsUse): StudioRightsCoverage {
+ if (validMoment(use.at) === null) return { covered: false, reason: "rights_missing" };
+ return matchingGrant(records, use);
+}
+
 /** Check only the records supplied by the caller, which must be the layers this production takes. */
 export function studioRightsCover(records: readonly RightsRecord[], use: StudioRightsUse): StudioRightsCoverage {
  if (validMoment(use.at) === null) return { covered: false, reason: "rights_missing" };

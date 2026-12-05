@@ -24,7 +24,7 @@ function runtimeOf(db: MemoryStateDatabase): StudioRuntime {
 
 async function accepted(): Promise<{ readonly db: MemoryStateDatabase; readonly rt: StudioRuntime }> {
   const db = new MemoryStateDatabase();
-  await writeStudioLayerArtifacts(db, accountId, [{ layer: own, artifactId: "cast", type: "cast", baseRevision: null, content: cast("v1"), author: person, origin: "human_edit", summary: "Version 1" }], { clock });
+  await writeStudioLayerArtifacts(db, accountId, [{ layer: own, artifactId: "cast", type: "cast", baseRevision: null, content: cast("v1"), author: person, origin: "human_edit", lineage: { from: "human_input" }, summary: "Version 1" }], { clock });
   return { db, rt: runtimeOf(db) };
 }
 
@@ -207,7 +207,7 @@ test("work queued on version 1 stays answerable after a person's edit moves the 
   if (asked.work?.kind !== "queued") throw new Error("expected queued work");
   const work = asked.work.work;
   expect(work.base?.revision).toBe(1);
-  await writeStudioLayerArtifacts(db, accountId, [{ layer: own, artifactId: "cast", type: "cast", baseRevision: 1, content: cast("edited"), author: person, origin: "human_edit", summary: "Version 2" }], { clock });
+  await writeStudioLayerArtifacts(db, accountId, [{ layer: own, artifactId: "cast", type: "cast", baseRevision: 1, content: cast("edited"), author: person, origin: "human_edit", lineage: { from: "human_input" }, summary: "Version 2" }], { clock });
   const output = (baseRevision: number) => ({ content: cast("v3"), summary: "A warmer voice.", answers: [{ noteId: asked.noteId, body: "Done." }], clientId: "assistant", baseRevision });
   await expect(recordStudioSharedAgentOutput(rt, accountId, work, output(1), allow)).rejects.toMatchObject({ code: "view_changed" });
   expect((await readStudioSharedWork(db, accountId, asset)).map((item) => item.workId)).toEqual([work.workId]);

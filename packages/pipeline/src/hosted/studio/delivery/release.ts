@@ -2,6 +2,7 @@ import { validateReviewDecision, type StudioReviewDecision } from "../../../../.
 import { validateSharedFreeze } from "../../../../../core/src/studio/shared-freeze.ts";
 import { validateStudioPointer } from "../../../../../core/src/studio/revision.ts";
 import { StateConflict, type StateDatabase } from "../../production-state.ts";
+import { studioRecordingsThrough } from "../audio/recording-gate.ts";
 import { StateValueIntegrityError } from "../../state-values.ts";
 import { nowOf, type StudioAddress } from "../controller-core.ts";
 import { openStudioPackageReview, readStudioProductionView } from "../controller.ts";
@@ -137,7 +138,8 @@ function fencedReleaseRuntime(rt: StudioRuntime, fence: StudioReadFence): Studio
    });
   },
  };
- return { ...rt, db };
+ // The fence only forwards: a sound-only Release's consent snapshot reads recording as the store under it does.
+ return { ...rt, db: studioRecordingsThrough(db, rt.db) };
 }
 export const releaseDecision: StudioStageDecisionHandler = {
  id: "release",

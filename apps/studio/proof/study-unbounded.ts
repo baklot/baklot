@@ -48,7 +48,7 @@ export async function proveUnboundedStudy(stack: LaneStack, network: StudyNetwor
   await commissionStudioProduction(db, { ...ADDRESS, budgetLimitMicros: 100_000, policy: f3Policy(person), classRouting: defaultClassRoutingRecords({ productionId: ADDRESS.productionId, catalog: catalog.entries }).records }, { clock });
   await ensureStudioIndexEntry(db, ACCOUNT, ADDRESS.productionId, new Date(clock()).toISOString());
   await placeStudioProduction(db, ADDRESS, person, { client: { projectId: "own" }, part: null }, null, { clock });
-  for (const doc of f3Documents()) await writeStudioArtifact(db, { ...ADDRESS, artifactId: doc.artifactId, type: doc.type, baseRevision: null, content: doc.content, author: person, origin: "human_edit", summary: "Unbounded study fixture" }, { clock });
+  for (const doc of f3Documents()) await writeStudioArtifact(db, { lineage: { from: "human_input" }, ...ADDRESS, artifactId: doc.artifactId, type: doc.type, baseRevision: null, content: doc.content, author: person, origin: "human_edit", summary: "Unbounded study fixture" }, { clock });
   await db.transaction(async (tx) => {
     writeIdentity(tx, email, ACCOUNT, Date.now());
     tx.create(studioChangeSendReadinessPath(ADDRESS), { format: STUDIO_CHANGE_SEND_READINESS_FORMAT, sourceRevision: "a".repeat(40), verifiedAt: new Date(clock()).toISOString(), coverage: { changeSends: true, reviewMedia: true }, evidence: { kind: "post_cutover_create", writerDrain: "study-proof" } });
@@ -93,8 +93,8 @@ export async function proveUnboundedStudy(stack: LaneStack, network: StudyNetwor
     stack.providers.setAddress(ADDRESS);
     const rt = { ...studioRuntimeOf(local.deps), clock, release };
     await setAgentExecutor(rt, ADDRESS, { person, executor: "studio", expectedRevision: 0 });
-    await writeStudioArtifact(db, { ...ADDRESS, artifactId: "premise", type: "premise", baseRevision: null, content: { schemaVersion: 1, statement: "A room changes as the day passes." }, author: person, origin: "human_edit", summary: "Premise" }, { clock });
-    await writeStudioArtifact(db, { ...ADDRESS, artifactId: "directions", type: "directions", baseRevision: null, content: { schemaVersion: 1, chosen: "warm", alternatives: { warm: { text: "Warm light across a quiet room." }, cold: { text: "Blue light." } } }, author: person, origin: "human_edit", summary: "Directions" }, { clock });
+    await writeStudioArtifact(db, { lineage: { from: "human_input" }, ...ADDRESS, artifactId: "premise", type: "premise", baseRevision: null, content: { schemaVersion: 1, statement: "A room changes as the day passes." }, author: person, origin: "human_edit", summary: "Premise" }, { clock });
+    await writeStudioArtifact(db, { lineage: { from: "human_input" }, ...ADDRESS, artifactId: "directions", type: "directions", baseRevision: null, content: { schemaVersion: 1, chosen: "warm", alternatives: { warm: { text: "Warm light across a quiet room." }, cold: { text: "Blue light." } } }, author: person, origin: "human_edit", summary: "Directions" }, { clock });
     const options = { reads: { release, agentGrants: [] }, hasPasskey: false, timeZone: "UTC" };
     const view = await readStudioStageCallView(rt, ADDRESS, person, "directions", options);
     requireThat(view.startsCeilings?.accept === "unbounded", `Directions did not show an unbounded price: ${JSON.stringify(view.startsCeilings)}`);

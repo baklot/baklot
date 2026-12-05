@@ -1,5 +1,23 @@
 import { describe, expect, test } from "bun:test";
 import { readFileSync } from "node:fs";
+import type { ArtifactType } from "../../../core/src/studio/common.ts";
+import type { DeliveryWork } from "../../../core/src/studio/delivery-work.ts";
+import type { Json } from "../../src/hosted/production-state.ts";
+import { readStudioArtifact, writeStudioArtifact } from "../../src/hosted/studio/artifact-store.ts";
+import { studioDigest } from "../../src/hosted/studio/contract.ts";
+import { readStudioProductionView } from "../../src/hosted/studio/controller.ts";
+import { runStudioMastersWork, studioMastersStart } from "../../src/hosted/studio/delivery/masters.ts";
+import { studioRecordingsOpen } from "../../src/hosted/studio/audio/recording-gate.ts";
+import { readStudioMasterWork, studioDeliveryFencedDatabase, StudioDeliverySuperseded, type StudioDeliveryLease } from "../../src/hosted/studio/delivery/work.ts";
+import { writeStudioCaptions } from "../../src/hosted/studio/editorial/captions.ts";
+import { graphStateOf } from "../../src/hosted/studio/evaluation.ts";
+import { studioArtifactCurrency, studioArtifactInputDigest } from "../../src/hosted/studio/graph.ts";
+import { STUDIO_STAGE_CALL_HEAD_FORMAT } from "../../src/hosted/studio/kind.ts";
+import { readStageBinding, readStageCallsHead, studioStageCallPath, studioStageCallsHeadPath } from "../../src/hosted/studio/stage-calls.ts";
+import { loadStudioStageRegistry } from "../../src/hosted/studio/stage-registry.ts";
+import soundSpec from "../../../../contracts/studio/documents/master-spec/valid-podcast-sound.json";
+import { AUDIO_CLOCK, audioRecordingFixture } from "./fixtures/audio-recording.ts";
+import { captionWorld, release } from "./fixtures/audio-locked-cut.ts";
 import { studioDeliverySlug, studioExportFilename, studioHandoffFilename, studioMasterFilename, studioPodcastChapters, studioSidecarFilename, studioTimelineFilename, studioWebVtt } from "../../src/hosted/studio/delivery/sidecars.ts";
 import { StudioDeliveryFailure } from "../../src/hosted/studio/delivery/failure.ts";
 import type { Script } from "../../../core/src/studio/documents/script.ts";
@@ -83,4 +101,104 @@ describe("master output guards", () => {
   });
   test("rejects a different output format", () => { rejected({ ...outcome, output: { ...outcome.output, facts: { ...output, container: "wav" } } }, "format_differs"); });
   test("rejects a gain the worker did not compute from the measured loudness", () => { rejected({ ...outcome, gainDb: 1 }, "loudness"); });
+});
+
+describe("an audio-medium production", () => {
+  /** A locked sound-only podcast (one granted recording, its transcript, its accepted and locked cut) with a program mix, Master format written and accepted by the owner, and (unless left out) the captions the studio's own writer makes. */
+  async function soundProduction(options: { readonly captions: boolean; readonly staleMix?: boolean }) {
+    const w = await captionWorld();
+    const rt = { ...w.rt, release };
+    const stateOf = async () => (await readStudioProductionView(w.db, w.address, release)).state;
+    const edit = (await stateOf()).artifacts.get("edit-decision");
+    if (!edit) throw new Error("edit decision missing");
+    const sources = [{ artifactId: "edit-decision", revision: edit.revision, digest: edit.digest }, w.file];
+    // The program mix is recorded under the inputs the graph reads now, as the studio's own writer records it; a stale one is recorded under an earlier edit's.
+    const made = async (artifactId: string, type: ArtifactType, content: Json | null, digest: string | undefined, stale = false) => {
+      const state = await stateOf();
+      const input = studioArtifactInputDigest(state, artifactId);
+      if (!input.ok) throw new Error(`${artifactId} has no binding: ${input.reasons.join("; ")}`);
+      await writeStudioArtifact(w.db, { lineage: { from: "sources", refs: sources }, ...w.address, artifactId, type, baseRevision: state.artifacts.get(artifactId)?.revision ?? null,
+        content, ...(digest === undefined ? {} : { digest }), author: { kind: "system", component: "test" }, origin: "transform", summary: "Made for the masters test", inputs: sources,
+        inputDigest: stale ? studioDigest("an earlier edit") : input.digest }, { clock: AUDIO_CLOCK });
+    };
+    const owner = { ...w.address, unitId: "audio", operation: "masters-fixture" };
+    const wav = await w.store.put(owner, Buffer.from("mixed program WAV"), "audio/wav");
+    if (options.captions) {
+      // The first question: the audio form makes the captions masters need, from the recording's transcript.
+      const written = await writeStudioCaptions(w.db, w.address, { clock: AUDIO_CLOCK, release });
+      if (!written.changed) throw new Error(`the studio's writer made no captions: ${JSON.stringify(written)}`);
+    }
+    await made("program-mix", "program-mix", null, wav.digest, options.staleMix);
+    const before = await stateOf();
+    const deliverables = before.artifacts.get("deliverables");
+    const binding = studioArtifactInputDigest(before, "master-spec/audio");
+    if (!deliverables || !binding.ok) throw new Error(`master-spec/audio has no binding: ${binding.ok ? "no deliverables" : binding.reasons.join("; ")}`);
+    await writeStudioArtifact(w.db, { lineage: { from: "human_input" }, ...w.address, artifactId: "master-spec/audio", type: "master-spec", baseRevision: null,
+      content: { ...soundSpec, deliverableId: "audio" } as unknown as Json, author: w.person, origin: "human_edit", inputDigest: binding.digest,
+      inputs: [{ artifactId: "deliverables", revision: deliverables.revision, digest: deliverables.digest }], summary: "The podcast sound format" }, { clock: AUDIO_CLOCK });
+    // The owner accepts Master format: a call by a person on the binding the stage reads now.
+    const { binding: stage } = await readStageBinding(w.db, w.address, loadStudioStageRegistry().byId["master-spec"]!, release);
+    const callsHead = await readStageCallsHead(w.db, w.address, "master-spec");
+    await w.db.transaction(async (tx) => {
+      tx.set(studioStageCallPath(w.address, "master-spec", "call_format_accept"), { schemaVersion: 1, id: "call_format_accept", productionId: w.address.productionId, stageId: "master-spec",
+        call: "accept", binding: stage, version: 1, noteIds: [], actor: w.person, createdAt: new Date(AUDIO_CLOCK()).toISOString() });
+      tx.set(studioStageCallsHeadPath(w.address, "master-spec"), { format: STUDIO_STAGE_CALL_HEAD_FORMAT, productionId: w.address.productionId, stageId: "master-spec", callIds: [...(callsHead?.callIds ?? []), "call_format_accept"] });
+    });
+    return { w: { ...w, rt }, stateOf };
+  }
+
+  test("masters start for a podcast whose captions, script and current program mix are in place and whose Master format the owner accepted", async () => {
+    const { w, stateOf } = await soundProduction({ captions: true });
+    try {
+      const state = await stateOf();
+      expect(state.artifacts.get("captions")).toBeDefined();
+      expect(state.artifacts.get("script")).toBeDefined();
+      expect(studioArtifactCurrency(graphStateOf(state), "program-mix").current).toBe(true);
+      expect(studioArtifactCurrency(graphStateOf(state), "master-spec/audio").current).toBe(true);
+      expect(await studioMastersStart(w.rt, w.address)).toMatchObject({ inputDigest: expect.stringMatching(/^sha256:[0-9a-f]{64}$/) });
+    } finally { await w.close(); }
+  }, 120_000);
+
+  test("without captions the masters never start, and the stage names the captions as what it waits for", async () => {
+    const { w, stateOf } = await soundProduction({ captions: false });
+    try {
+      const state = await stateOf();
+      expect(state.artifacts.get("captions")).toBeUndefined();
+      expect(studioArtifactCurrency(graphStateOf(state), "program-mix").current).toBe(true);
+      expect(await studioMastersStart(w.rt, w.address)).toBeNull();
+      expect((await readStudioMasterWork(w.db, w.address, "UTC", AUDIO_CLOCK())).line).toContain("Titles & captions");
+    } finally { await w.close(); }
+  }, 120_000);
+
+  test("a program mix made under an earlier edit is refused: masters neither start nor run", async () => {
+    const { w, stateOf } = await soundProduction({ captions: true, staleMix: true });
+    try {
+      expect(studioArtifactCurrency(graphStateOf(await stateOf()), "program-mix").current).toBe(false);
+      expect(await studioMastersStart(w.rt, w.address)).toBeNull();
+      const lease: StudioDeliveryLease = { epoch: null, renew: async () => {}, assertHeld: async () => {} };
+      const record = { inputDigest: studioDigest("masters of an earlier mix") } as DeliveryWork;
+      await expect(runStudioMastersWork(w.rt, w.address, record, lease)).rejects.toBeInstanceOf(StudioDeliverySuperseded);
+      expect(await readStudioArtifact(w.db, { ...w.address, artifactId: "master/audio" })).toBeNull();
+    } finally { await w.close(); }
+  }, 120_000);
+
+  test("the delivery fence answers for recording as the store under it does, so the package review of a sound-only production is not held as closed", async () => {
+    const w = await audioRecordingFixture();
+    try {
+      const lease: StudioDeliveryLease = { epoch: null, renew: async () => {}, assertHeld: async () => {} };
+      expect(studioRecordingsOpen(w.db)).toBe(true);
+      expect(studioRecordingsOpen(studioDeliveryFencedDatabase(w.db, lease))).toBe(true);
+    } finally { await w.close(); }
+    const closed = await audioRecordingFixture({ recordings: "closed" });
+    try { expect(studioRecordingsOpen(studioDeliveryFencedDatabase(closed.db, { epoch: null, renew: async () => {}, assertHeld: async () => {} }))).toBe(false); }
+    finally { await closed.close(); }
+  });
+
+  test("chapters find a scene's line through the recording that carries it, as a sound-only cut names its cues", () => {
+    const cues = [{ cueId: "R02-1", fromFrame: 90, toFrame: 120, text: "Second" }, { cueId: "R01-2", fromFrame: 40, toFrame: 80, text: "Later" }, { cueId: "R01-1", fromFrame: 1, toFrame: 39, text: "First" }];
+    const recordings = [{ id: "R01", lineIds: ["line-one"] }, { id: "R02", lineIds: ["line-two"] }];
+    expect(studioPodcastChapters(script, cues, 24, recordings)).toBe('{"version":"1.2.0","chapters":[{"startTime":0.041,"title":"First scene"},{"startTime":3.750,"title":"Second \\"scene\\""}]}');
+    try { studioPodcastChapters(script, cues, 24); throw new Error("accepted cues no recording explains"); }
+    catch (error) { expect(error).toBeInstanceOf(StudioDeliveryFailure); expect((error as Error).message).toBe("chapters need a caption cue for line line-one"); }
+  });
 });

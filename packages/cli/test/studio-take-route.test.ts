@@ -294,7 +294,7 @@ async function routeShot(db: StateDatabase, videoPin: { readonly provider: strin
   if (videoPin !== null) rules["shot-video"] = { mode: "pinned", permitted: [videoPin], fallback: false, estimates: false, pin: videoPin };
   await writeStudioArtifact(
     db,
-    { ...ADDRESS, artifactId: "routing/shot/SH02", type: "routing", baseRevision: null, content: { schemaVersion: 1, scope: { kind: "shot", shotId: "SH02" }, rules }, author: OWNER, origin: "human_edit", summary: "T1 shot routing" },
+    { ...ADDRESS, artifactId: "routing/shot/SH02", type: "routing", baseRevision: null, content: { schemaVersion: 1, scope: { kind: "shot", shotId: "SH02" }, rules }, author: OWNER, origin: "human_edit", summary: "T1 shot routing", lineage: { from: "human_input" } },
     { clock },
   );
 }

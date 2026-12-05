@@ -56,7 +56,7 @@ export interface StudioReviewStagingStore {
   readSource?(owner: StudioMediaOwner, slot: StudioReviewSourceSlot): Promise<Uint8Array | null>;
   sourceSlot?(owner: StudioMediaOwner, file: StudioStagedReviewFile): Promise<StudioStagedReviewSource | null>;
   sourceMetadata?(name: string): Promise<GcsObjectMetadata | null>;
-  promote(owner: StudioMediaOwner, digest: string, source: StudioStagedReviewSource, recovery: boolean, prepared?: PreparedJsonValues | null): Promise<StudioReviewPromotionProof | null>;
+  promote(owner: StudioMediaOwner, digest: string, source: StudioStagedReviewSource, recovery: boolean, prepared?: PreparedJsonValues | null, guard?: (tx: StateTransaction) => Promise<void>): Promise<StudioReviewPromotionProof | null>;
 }
 export type StudioMediaIntegrity =
   | { readonly kind: "matched" | "mismatch"; readonly bytes: number; readonly mediaType: string }

@@ -73,7 +73,7 @@ describe("note words in stage projections", () => {
       const scenes = script.content["scenes"];
       if (!Array.isArray(scenes) || !scenes[0] || typeof scenes[0] !== "object" || Array.isArray(scenes[0])) throw new Error("starter scene missing");
       const content: Json = { ...script.content, scenes: [{ ...scenes[0], heading: "A revised heading" }, ...scenes.slice(1)] };
-      await writeStudioArtifact(db, { ...ADDRESS, artifactId: "script", type: "script", baseRevision: 1, content, author: OWNER, origin: "human_edit", summary: "Revised heading." }, { clock: () => clock() + 1 });
+      await writeStudioArtifact(db, { lineage: { from: "human_input" }, ...ADDRESS, artifactId: "script", type: "script", baseRevision: 1, content, author: OWNER, origin: "human_edit", summary: "Revised heading." }, { clock: () => clock() + 1 });
       const second = await readStudioStageView(rt, ADDRESS, OWNER, "pages", options);
       const line = second.notes.find((note) => note.id === "note_line")!;
       const shot = second.notes.find((note) => note.id === "note_shot")!;
@@ -103,7 +103,7 @@ describe("note words in stage projections", () => {
       const lines = content["lines"];
       if (!Array.isArray(lines) || !lines[0] || typeof lines[0] !== "object" || Array.isArray(lines[0])) throw new Error("starter line missing");
       const changed: Json = { ...content, lines: [{ ...lines[0], text: "A different sentence." }, ...lines.slice(1)] };
-      await writeStudioArtifact(db, { ...ADDRESS, artifactId: "script", type: "script", baseRevision: 2, content: changed, author: OWNER, origin: "human_edit", summary: "Revised line." }, { clock: () => clock() + 2 });
+      await writeStudioArtifact(db, { lineage: { from: "human_input" }, ...ADDRESS, artifactId: "script", type: "script", baseRevision: 2, content: changed, author: OWNER, origin: "human_edit", summary: "Revised line." }, { clock: () => clock() + 2 });
       const third = await readStudioStageView(rt, ADDRESS, OWNER, "pages", options);
       expect(third.notes.find((note) => note.id === "note_line")).toMatchObject({ anchorWords: "Line 1", pointsAt: "changed", pointsAtLine: "What this points at changed in version 3.", unansweredLine: "Not answered in version 3" });
       expect(third.notes.find((note) => note.id === "note_shot")?.pointsAtLine).toBe("What this points at changed in version 3.");

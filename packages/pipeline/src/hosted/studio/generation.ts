@@ -27,6 +27,7 @@ import { hostedActionId } from "../controller.ts";
 import { prepareOperationIndexTransition } from "../operation-index.ts";
 import { currentHostedOperationId, emptyActionOperationIndex, hostedActionOperationIndexPath, hostedOperationPath, nextStudioAdmissionOrdinal, operationInputDigest, operationTransportDigest, OperationRepository, type DispatchPermit, type OperationAuthority, type OperationTransport, type ProviderOperation } from "../operation-state.ts";
 import { readStudioArtifact, writeStudioArtifact, type StudioGenerator } from "./artifact-store.ts";
+import { studioRecordingsThrough } from "./audio/recording-gate.ts";
 import type { StudioGenerationClaim } from "./generation-claim.ts";
 import { approvedStartFrame, createStudioOperationAuthority, StudioAdmissionHeld, StudioCatalogChanged, studioGenerationRequest, studioStepInputs, type PreparedStudioAdmission, type StudioAdmissionContext } from "./admission.ts";
 import { StudioRightsHeld } from "./rights-ledger.ts";
@@ -528,6 +529,7 @@ export async function prepareStudioRendererWait(
    delete() { throw new StateConflict("renderer preview cannot write"); },
   })),
  };
+ studioRecordingsThrough(db, source);
  const now = (options.clock ?? Date.now)();
  if (!Number.isSafeInteger(now) || now < 0) throw new StateConflict("invalid renderer preview clock");
  let disposition: RendererWaitDisposition;
@@ -690,7 +692,7 @@ async function writeRevision(
    ...(input.operationId === undefined ? {} : { operationId: input.operationId }),
    ...(input.generator === undefined ? {} : { generator: input.generator }),
    ...(input.inputs === undefined ? {} : { inputs: input.inputs }),
-  },
+  lineage: input.inputs !== undefined && input.inputs.length > 0 ? { from: "sources", refs: input.inputs } : { from: "no_recording_content" },},
   { clock, expectedEpoch: claim.lease.workEpoch ?? null },
   async (tx) => { await generationPublicationGuard(address, claim, runtime, input.operationId ?? null)(tx); if (input.guard !== undefined) await input.guard(tx); return null; },
  );

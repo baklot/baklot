@@ -23,7 +23,7 @@ export async function seedLegacyStarter(db: StateDatabase, address: { accountId:
  });
  for (const doc of STUDIO_STARTER.documents) {
   const legacyContent: Json = doc.artifactId === "canon" ? STUDIO_STARTER.series.canon : doc.content;
-  const prepared = await prepareStudioArtifactWrite(db, { ...address, artifactId: doc.artifactId, type: doc.type, content: legacyContent, baseRevision: null, author: actor, origin: "human_edit", summary: "Legacy starter" });
+  const prepared = await prepareStudioArtifactWrite(db, { ...address, artifactId: doc.artifactId, type: doc.type, content: legacyContent, baseRevision: null, author: actor, origin: "human_edit", summary: "Legacy starter" , lineage: { from: "seed" }});
   await db.transaction(async (tx) => { const revision = await prepareStudioArtifactRevision(tx, prepared, at); writePreparedStudioArtifactRevisions(tx, [revision]); });
  }
 }

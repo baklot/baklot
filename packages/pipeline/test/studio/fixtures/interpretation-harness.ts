@@ -244,7 +244,7 @@ export async function moveTarget(db: StateDatabase): Promise<void> {
   const content = routingRecord({ mode: "cheapest_eligible", permitted: [MODELS.openaiCheap] }) as unknown as Json;
   await writeStudioArtifact(
     db,
-    {
+    { lineage: { from: "human_input" },
       accountId: ADDRESS.accountId,
       productionId: ADDRESS.productionId,
       artifactId: ROUTING_TARGET,

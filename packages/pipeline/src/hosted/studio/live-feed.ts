@@ -6,7 +6,8 @@ import {
 } from "../../../../core/src/studio/live.ts";
 import { hostedProductionPath, type StateDatabase, type StateTransaction } from "../production-state.ts";
 import type { StudioAddress } from "./controller-core.ts";
-import type { StageId } from "./stage-calls.ts";
+import type { CreativeStation as StageId } from "../../../../core/src/studio/common.ts";
+import { STUDIO_LIVE_WRAPPED, studioLiveInner } from "./live-inner.ts";
 import { loadStudioStageRegistry } from "./stage-registry.ts";
 
 export type { StudioLiveEvent, StudioLiveKind };
@@ -33,12 +34,7 @@ export interface StudioLiveDatabase extends StateDatabase {
 
 type Reader = Pick<StateTransaction, "get">;
 
-const WRAPPED = new WeakSet<object>();
-
-/** The database under a live feed, or `db` itself when it has none. A check on the kind of store reads it through this. */
-export function studioLiveInner(db: StateDatabase): StateDatabase {
-  return WRAPPED.has(db) ? (db as StudioLiveDatabase).inner : db;
-}
+export { studioLiveInner };
 
 export function studioLiveHeadPath(address: StudioAddress): string {
   return `${hostedProductionPath(address.accountId, address.productionId)}/live/head`;
@@ -471,7 +467,7 @@ async function bumpOrGiveUp(db: StateDatabase, entry: Touched, options: StudioLi
  * one, tells transactions apart by it.
  */
 export function withStudioLiveFeed(db: StateDatabase, options: StudioLiveClock): StudioLiveDatabase {
-  if (WRAPPED.has(db)) return db as StudioLiveDatabase;
+  if (STUDIO_LIVE_WRAPPED.has(db)) return db as StudioLiveDatabase;
   const pending = new Set<Promise<void>>();
   const wrapped: StudioLiveDatabase = {
     inner: db,
@@ -496,6 +492,6 @@ export function withStudioLiveFeed(db: StateDatabase, options: StudioLiveClock):
       while (pending.size > 0) await Promise.all([...pending]);
     },
   };
-  WRAPPED.add(wrapped);
+  STUDIO_LIVE_WRAPPED.add(wrapped);
   return wrapped;
 }

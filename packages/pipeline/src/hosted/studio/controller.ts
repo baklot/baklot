@@ -75,6 +75,7 @@ import { STUDIO_GATE_ACTION_FORMAT, STUDIO_GATE_ACTION_KIND, STUDIO_HEAD_FORMAT,
 import { compileStudioPlan, type StudioCompileDocument, type StudioPlanCompileResult } from "./plan-compile.ts";
 import { compileStudioAudioPlan, type StudioAudioPlanCompileResult } from "./plan-compile-audio.ts";
 import { readStudioAudioPlanProvenance, studioAudioPlanProvenancePath, studioAudioPlanSources } from "./audio/plan-provenance.ts";
+import { studioContentLineage } from "./audio/lineage.ts";
 import { productionMedium } from "./commission-store.ts";
 import { readStudioPolicy } from "./production.ts";
 import { loadStudioReviewState, openStudioReviewVersion, readStudioReviewChallenge, reviewTargetsOf, studioHumanAuthority, studioLiveFenceOf, studioReviewSequence, studioRoundArtifactDigest, type StudioHumanAuthority, type StudioLiveReview, type StudioReviewBinding, type StudioReviewState, type StudioRoundItem } from "./review.ts";
@@ -445,6 +446,7 @@ export async function recompileStudioPlan(db: StateDatabase, address: StudioAddr
   const reviewed = options.reviewedCompile;
   if (reviewed === null || !samePlanRef(pointer, reviewed.base) || reviewed.inputDigest !== inputs.digest || reviewed.compiledDigest !== compiled.digest) throw new StudioIntentBindingChanged();
  }
+ const planRefs = [...compiled.inputs, ...(await studioContentLineage(db, address, PLAN_ARTIFACT, compiled.plan))];
  const written = await writeStudioArtifact(
   db,
   {
@@ -459,6 +461,7 @@ export async function recompileStudioPlan(db: StateDatabase, address: StudioAddr
    origin: "transform",
    summary: (state.medium ?? "picture") === "audio" ? "Compiled the contract documents into the audio plan" : "Compiled the contract documents into plan v3",
    inputs: compiled.inputs,
+   lineage: planRefs.length > 0 ? { from: "sources", refs: planRefs } : { from: "no_recording_content" },
    inputDigest: inputs.digest,
   },
   {
@@ -699,7 +702,7 @@ function gateRunReasons(view: StudioProductionView, evaluation: StudioEvaluation
   const cutLock = gateStatusOf(evaluation.graph, CUT_UNIT.id, "cut_lock");
   if (cutLock !== "passed") reasons.push(`assembly waits for cut_lock to pass: cut_lock is ${cutLock ?? "absent"}`);
   if (studioStageRequiresRenderedGateInputs("qc")) {
-   for (const artifactId of ["program-mix", "finished-cut"] as const) {
+   for (const artifactId of view.state.medium === "audio" ? ["program-mix"] as const : ["program-mix", "finished-cut"] as const) {
     const artifact = studioArtifactCurrency(view.state, artifactId);
     if (!artifact.current) reasons.push(`${artifactId} is not current: ${artifact.reasons.join("; ") || "no current revision"}`);
    }

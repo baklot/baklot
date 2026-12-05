@@ -28,6 +28,7 @@ import { loadStudioArtifacts, studioArtifactFence } from "./artifact-store.ts";
 import { INTENT_UNIT, studioDigest, studioReviewConsumedPath, studioSubjectKey, type StudioAssertionVerifier, type StudioRunValue } from "./contract.ts";
 import { loadStudioBindingState, openStudioIntentReview, readStudioLiveReviewBindings, readStudioProductionView, type StudioBindingState } from "./controller.ts";
 import { loadStudioRun, readStudioHead, readStudioPlanPointer, type StudioAddress, type StudioClockOptions, type StudioReader } from "./controller-core.ts";
+import { prepareStudioConsentFence } from "./audio/consent-fence.ts";
 import { readStudioCommission } from "./commission-store.ts";
 import { readStudioWorkFence } from "./resume-hold.ts";
 import { studioEvidenceNodes, studioGateBinding } from "./graph.ts";
@@ -416,7 +417,8 @@ export async function recordStudioGreenlight(db: StateDatabase, address: StudioA
  const access = greenlightMemberAccess(address, input.actor, input.access);
  if (access !== null) await db.transaction((tx) => assertStudioAccessCurrent(tx, access));
  const record = await readStudioReviewVersion(db, address, challenge.challenge.version);
- const stage = studioGreenlightStage((await readStudioCommission(db, address))?.medium ?? "picture");
+ const medium = (await readStudioCommission(db, address))?.medium ?? "picture";
+ const stage = studioGreenlightStage(medium);
  if (record === null || record.version.stage !== stage) throw new StudioDecisionRefused("not_found", "the challenge is not a greenlight");
  // The binding distinguishes an artifact change from a changed confirmation or evidence view.
  const shown = await readStudioGreenlightView(db, address, options.release);
@@ -445,6 +447,9 @@ export async function recordStudioGreenlight(db: StateDatabase, address: StudioA
   { challengeId: input.challengeId, actor: input.actor, response: input.response },
   {
    ...(options.prepareWrites === undefined ? {} : { prepareWrites: options.prepareWrites }),
+   // An audio greenlight accepts the plan and the board, which no recording feeds, so its fence covers no recording lineage. A picture greenlight
+   // needs no fence: its medium mints the inert clearance.
+   ...(medium === "audio" ? { consent: await prepareStudioConsentFence({ db }, address, { refs: [], digests: [] }) } : {}),
    verifier: options.verifier, live, ...(options.clock === undefined ? {} : { clock: options.clock }), guard: async (tx) => {
     const instruments: Record<string, StudioGateRelease["instruments"][string]> = {};
     for (const item of standing) instruments[item.instrument] = options.release.instruments[item.instrument]!;

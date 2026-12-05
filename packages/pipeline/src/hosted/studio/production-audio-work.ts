@@ -120,10 +120,10 @@ async function keepTake(ctx: StudioAudioStepContext, unit: StudioAudioUnit, scra
   }
   const current = await readStudioArtifact(rt.db, { ...address, artifactId: unit.nextArtifactId });
   try {
-    await writeStudioArtifact(rt.db, {
+    const sources = plan === undefined ? [ref(scratch)] : [ref(scratch), ref(plan)];await writeStudioArtifact(rt.db, {
       ...address, artifactId: unit.nextArtifactId, type: unit.stage === "voice" ? "voice-take" : "score-take", baseRevision: current?.pointer.revision ?? null,
       content: null, digest: scratch.digest, author: SYSTEM, origin: "transform", summary: unit.stage === "voice" ? STUDIO_KEPT_LINE : STUDIO_KEPT_CUE,
-      inputs: plan === undefined ? [ref(scratch)] : [ref(scratch), ref(plan)], inputDigest: bound.digest,
+      inputs: sources, inputDigest: bound.digest, lineage: { from: "sources", refs: sources },
     }, { ...(rt.clock === undefined ? {} : { clock: rt.clock }), expectedEpoch: ctx.epoch }, async (tx) => {
       const pointer = await tx.get<{ revision: number; digest: string }>(studioArtifactPointerPath(address.accountId, address.productionId, scratch.artifactId));
       if (pointer?.revision !== scratch.revision || pointer.digest !== scratch.digest) throw new StateConflict("The animatic's take moved while it was kept.");

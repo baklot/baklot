@@ -121,6 +121,7 @@ async function writeClassRoute(db: StateDatabase, address: StudioProductionAddre
         author: COMMISSION_AUTHOR,
         origin: "transform",
         summary: "class routing committed with the production",
+        lineage: { from: "no_recording_content" },
         inputs: [],
         inputDigest,
       },
