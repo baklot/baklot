@@ -12,6 +12,7 @@
  * and records the catalog revision. The revision is recomputed from the entries, and a catalog that does not verify
  * (an entry that fails the mirror, a revision that does not recompute, a fact with no single derivation) is refused.
  * The engine refuses to start on a catalog whose bytes or revision differ from the lock.
+ * A pack that ships no provider has an empty `catalog/` folder: its lock pins zero files. The folder must still exist, so a missing catalog is an error and an empty one is stated.
  */
 import { createHash } from "node:crypto";
 import { existsSync, readFileSync, readdirSync, statSync, writeFileSync } from "node:fs";
@@ -64,7 +65,7 @@ export function renderCatalogLock(packDir: string, engineRoot: string = ENGINE_R
   if (!existsSync(filesDir)) refuse(`${filesDir} does not exist`);
 
   const catalogPaths = readdirSync(filesDir).filter((name) => name.endsWith(".json")).sort(byteOrder).map((name) => `${FILES_DIR}/${name}`);
-  if (catalogPaths.length === 0) refuse(`${filesDir} holds no catalog file`);
+  // A folder with no catalog file is an explicit empty catalog: the lock pins zero files. The folder itself must exist.
   const catalogBytes = new Map(catalogPaths.map((path) => [path, readFileSync(resolve(catalogDir, path))] as const));
 
   const parsed: Record<string, unknown> = {};

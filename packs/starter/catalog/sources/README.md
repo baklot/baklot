@@ -2,7 +2,7 @@
 
 This folder holds what your catalog entries cite: a capture of a provider's published page (the URL, the date you read it, the figure you quote) or a receipt from a measured call.
 
-The two providers in `../catalog/` are placeholders. They name no real vendor, so every fact in them is `unknown`. The engine reads an unknown fact as unknown and routes nothing on it.
+The starter's catalog is empty. It names no provider and no model, so the studio has nothing to route to, price or show until you add a real one. An empty catalog is stated by the lock, which pins zero catalog files; it is not a missing catalog.
 
 To add a real model:
 

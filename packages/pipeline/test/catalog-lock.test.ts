@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, test } from "bun:test";
-import { cpSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { copyFileSync, cpSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { join, resolve } from "node:path";
 import { LOCK_GENERATOR, renderCatalogLock } from "../../../scripts/catalog/lock.ts";
 
@@ -37,7 +37,34 @@ describe("catalog:lock", () => {
     expect(lock.generator).toBe(LOCK_GENERATOR);
     expect(Object.keys(lock.schemas as object)).toEqual(["contracts/catalog/catalog-file.schema.json", "contracts/catalog/entry.schema.json"]);
     expect(Object.keys(lock.inputs as object)).toEqual(["sources/README.md"]);
-    expect(Object.keys(lock.files as object)).toEqual(["catalog/sampleImage.json", "catalog/sampleVoice.json"]);
+    // The starter ships no provider: its empty catalog is stated as zero file pins.
+    expect(lock.files).toEqual({});
+
+    const house = JSON.parse(renderCatalogLock(join(repoRoot, "packs/house"))) as { files: Record<string, string> };
+    expect(Object.keys(house.files).length).toBeGreaterThan(0);
+    for (const path of Object.keys(house.files)) expect(path).toMatch(/^catalog\/[a-z][A-Za-z0-9]*\.json$/);
+  });
+
+  test("an empty catalog is stated by its lock, and adding or removing a provider changes the lock", () => {
+    const root = copyOf("starter");
+    const lockPath = join(root, "catalog", "catalog-lock.json");
+    const empty = readFileSync(lockPath, "utf8");
+    expect(run(root, "--check").status).toBe(0);
+
+    const provider = join(root, "catalog", "catalog", "kie.json");
+    copyFileSync(join(repoRoot, "contracts/catalog/catalog-file/valid-kie-unknown-only.json"), provider);
+    const stale = run(root, "--check");
+    expect(stale.status).toBe(1);
+    expect(stale.stderr).toContain("differs:");
+    expect(run(root).status).toBe(0);
+    const filled = JSON.parse(readFileSync(lockPath, "utf8")) as { files: Record<string, string>; catalogRevision: string };
+    expect(Object.keys(filled.files)).toEqual(["catalog/kie.json"]);
+    expect(filled.catalogRevision).not.toBe(JSON.parse(empty).catalogRevision);
+
+    rmSync(provider);
+    expect(run(root, "--check").status).toBe(1);
+    expect(run(root).status).toBe(0);
+    expect(readFileSync(lockPath, "utf8")).toBe(empty);
   });
 
   test("a changed catalog file or input makes --check name the lock, and writing the lock repairs it", () => {
@@ -61,19 +88,26 @@ describe("catalog:lock", () => {
     const root = copyOf("starter");
     const lockPath = join(root, "catalog", "catalog-lock.json");
     const before = readFileSync(lockPath, "utf8");
-    const file = join(root, "catalog", "catalog", "sampleVoice.json");
+    const file = join(root, "catalog", "catalog", "kie.json");
+    copyFileSync(join(repoRoot, "contracts/catalog/catalog-file/valid-kie-unknown-only.json"), file);
     const text = readFileSync(file, "utf8");
-    writeFileSync(file, text.replace('"sample-voice-1"', '"sample-voice-2"'));
+    writeFileSync(file, text.replace('"model": "veo3"', '"model": "veo4"'));
     const result = run(root);
     expect(result.status).toBe(1);
     expect(result.stderr).toContain("revision does not recompute");
     expect(readFileSync(lockPath, "utf8")).toBe(before);
   });
 
-  test("a folder with no catalog files, or no input besides them, is refused", () => {
+  test("a folder with no catalog folder, or no input besides the catalog files, is refused", () => {
     const empty = mkdtempSync(join(import.meta.dir, ".catalog-lock-"));
     scratch.push(empty);
     expect(run(empty).stderr).toContain("does not exist");
+
+    const missing = copyOf("starter");
+    rmSync(join(missing, "catalog", "catalog"), { recursive: true });
+    const gone = run(missing);
+    expect(gone.status).toBe(1);
+    expect(gone.stderr).toContain("does not exist");
 
     const root = copyOf("starter");
     rmSync(join(root, "catalog", "sources"), { recursive: true });

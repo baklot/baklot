@@ -114,13 +114,15 @@ const catalogFileMirror = z
 
 const lockPins = z.record(z.string().regex(/^[A-Za-z0-9_./-]+$/), z.string().regex(SHA256))
   .refine((pins) => Object.keys(pins).length > 0, "must contain at least one pin");
+/** A catalog may be empty, and the lock then says so: zero catalog file pins. Schemas and inputs are always pinned. */
+const filePins = z.record(z.string().regex(/^[A-Za-z0-9_./-]+$/), z.string().regex(SHA256));
 const catalogLockMirror = z.object({
   schemaVersion: z.literal(1),
   catalogRevision: z.string().regex(SHA256),
   generator: z.literal("scripts/catalog/lock.ts"),
   schemas: lockPins,
   inputs: lockPins,
-  files: lockPins,
+  files: filePins,
 }).strict();
 type CatalogLock = z.infer<typeof catalogLockMirror>;
 
@@ -261,7 +263,7 @@ function verifyDerivations(entry: CatalogEntry, rows: readonly { readonly fact: 
  */
 export function checkProviderCatalog(files: Readonly<Record<string, unknown>>): ProviderCatalog {
   const paths = Object.keys(files).sort(byteOrder);
-  if (paths.length === 0) fail("no catalog files");
+  // An empty set of files is a catalog with no providers. The caller reached it through a lock that pins zero files, so it is explicit.
   const entries: CatalogEntry[] = [];
   const seen = new Set<string>();
   for (const path of paths) {

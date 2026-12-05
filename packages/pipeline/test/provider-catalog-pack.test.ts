@@ -1,6 +1,6 @@
 import { describe, expect, test } from "bun:test";
 import { createHash } from "node:crypto";
-import { copyFileSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, renameSync, rmSync, unlinkSync, writeFileSync } from "node:fs";
+import { copyFileSync, cpSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, renameSync, rmSync, unlinkSync, writeFileSync } from "node:fs";
 import { join, resolve } from "node:path";
 import { writePackLink } from "../../../scripts/pack/link.ts";
 import { hostedContentDigest } from "../src/hosted/intent.ts";
@@ -14,7 +14,7 @@ const prefix = "catalog/";
 const PREVIOUS_REVISION = "sha256:dd04feb623f9928e83e720b7217cfe0c12b9b5e745666dd94c92ada49fac6164";
 const PREVIOUS_CATALOG_SHA256 = "2d685840a8b0dfed380dab004734a8e3c64056889664f44b9d5d4929a2ef0238";
 
-type Lock = { catalogRevision: string; files: Record<string, string> };
+type Lock = { catalogRevision: string; schemas: Record<string, string>; files: Record<string, string> };
 
 function fixture(): string {
   const root = mkdtempSync(join(import.meta.dir, ".provider-catalog-"));
@@ -100,28 +100,52 @@ describe("pack catalog loader", () => {
     });
   }));
 
-  test("the starter pack's own catalog loads and verifies against its lock", () => {
+  test("the starter pack's own catalog is empty, loads and verifies against its lock, and offers nothing", () => {
     const starter = join(repoRoot, "packs/starter");
     const result = runLoader(starter, `
+      import { OPERATION_CLASS_IDS } from ${JSON.stringify(resolve(import.meta.dir, "../../core/src/operation-classes.ts"))};
       const current = catalog.loadProviderCatalog();
       console.log(JSON.stringify({
         revision: current.revision,
+        entries: current.entries.length,
         models: current.entries.map((entry) => entry.provider + "/" + entry.model),
-        stills: current.forClass("shot-still").length,
-        voices: current.forClass("final-voice").length,
+        offered: OPERATION_CLASS_IDS.filter((operationClass) => current.forClass(operationClass).length > 0),
+        sample: current.entry("sampleImage", "sample-image-1") ?? current.entry("sampleVoice", "sample-voice-1") ?? null,
         unit: catalog.unitPrice("sampleImage", "credit") ?? null,
       }));
     `);
     expect(result.stderr).toBe("");
     expect(result.status).toBe(0);
     const lock = JSON.parse(readFileSync(join(starter, "catalog", "catalog-lock.json"), "utf8")) as Lock;
+    expect(lock.files).toEqual({});
+    expect(readdirSync(join(starter, "catalog", "catalog")).filter((name) => name.endsWith(".json"))).toEqual([]);
     expect(JSON.parse(result.stdout)).toEqual({
       revision: lock.catalogRevision,
-      models: ["sampleImage/sample-image-1", "sampleVoice/sample-voice-1"],
-      stills: 1,
-      voices: 1,
+      entries: 0,
+      models: [],
+      offered: [],
+      sample: null,
       unit: null,
     });
+  });
+
+  test("an empty catalog still refuses an unpinned file, and a missing catalog folder is an error", () => {
+    const starter = join(repoRoot, "packs/starter");
+    const copy = mkdtempSync(join(import.meta.dir, ".provider-catalog-"));
+    try {
+      cpSync(join(starter, "catalog"), join(copy, "catalog"), { recursive: true });
+      copyFileSync(join(repoRoot, "contracts/catalog/catalog-file/valid-kie-unknown-only.json"), join(copy, "catalog", "catalog", "kie.json"));
+      const unpinned = runLoader(copy, load);
+      expect(unpinned.status).not.toBe(0);
+      expect(unpinned.stderr).toContain("kie.json is not pinned in the catalog lock");
+      unlinkSync(join(copy, "catalog", "catalog", "kie.json"));
+      rmSync(join(copy, "catalog", "catalog"), { recursive: true });
+      const missing = runLoader(copy, load);
+      expect(missing.status).not.toBe(0);
+      expect(missing.stderr).toContain(join(copy, "catalog", "catalog"));
+    } finally {
+      rmSync(copy, { recursive: true, force: true });
+    }
   });
 
   test("loads catalog files through a generated pack root with URL-escaped characters", () => usingFixture((root) => {
@@ -253,7 +277,7 @@ describe("pack catalog loader", () => {
 
   test("the lock must satisfy the current lock schema", () => usingFixture((root) => {
     const lock = readLock(root);
-    lock.files = {};
+    lock.schemas = {};
     writeLock(root, lock);
     const result = runLoader(root, load);
     expect(result.status).not.toBe(0);
