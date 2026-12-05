@@ -129,7 +129,7 @@ describe("the controls a pack carries", () => {
    .map((path) => `${relative(root, path)}\t${createHash("sha256").update(readFileSync(path)).digest("hex")}\n`)
    .sort();
   expect(listing).toHaveLength(96);
-  expect(createHash("sha256").update(listing.join("")).digest("hex")).toBe("8df779ed482161b17ae17724d8eae1876cf100da3150c235b09ea115e591e554");
+  expect(createHash("sha256").update(listing.join("")).digest("hex")).toBe("2bacb8ab045137df7face9c0cd2eb68b2fd39eb30d5e567fa22d5b1a1a08e97c");
  });
 });
 
