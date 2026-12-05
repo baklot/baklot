@@ -1,5 +1,6 @@
 # The test files that run on macOS in a full run (pr.yml, verify-tests (1)). Every other test file runs on ubuntu (verify-tests (2) and (3)).
 # One path per line, sorted; a `#` starts a comment. ci/README.md says why each file is here and what moving it needs. ci/mac-split.test.ts checks this list.
+apps/studio/test/editorial-renders-stage.test.ts  # speed, not platform: a real cut render takes 383 s on the ubuntu runner and exceeded its 600 s timeout in another run
 infra/studio/test/bootstrap.test.ts  # checks bootstrap.sh, which an operator runs by hand under the Mac's /bin/bash 3.2
 packages/assembly/test/assembly-job-input.test.ts  # asserts macOS file-clone behaviour on the real filesystem
 packages/benchmark/test/blinding.test.ts  # path only: calls /opt/homebrew/bin/ffprobe

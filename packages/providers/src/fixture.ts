@@ -166,30 +166,49 @@ export class FixtureVideoGenerator implements VideoGenerator {
     const duration = frames / fps;
     const seed = req.seed ?? 0;
 
+    // In drawbox, `t` is the box thickness, not the clock, so a drawbox cannot move over time.
+    // ffmpeg 9.1 also rejects a drawbox whose position expression reads `t` at configure time.
+    // Static shapes stay drawbox; moving shapes are colour sources overlaid with a time-based x.
     let baseColor = "black";
-    let filterGraph: string;
+    const staticBoxes: string[] = [];
+    const sprites: Array<{ color: string; w: number; h: number; x: string; y: string }> = [];
     if (depiction.subject === "red delivery van") {
       baseColor = "0x333333";
-      filterGraph = [
-        "drawbox=x=0:y=ih*0.7:w=iw:h=ih*0.05:color=0xdddddd:t=fill",
-        `drawbox=x=-100+t*(iw+100)/${duration}:y=ih*0.4:w=120:h=60:color=red:t=fill`,
-        `drawbox=x=-100+t*(iw+100)/${duration}+80:y=ih*0.4+10:w=30:h=25:color=white:t=fill`,
-        `drawbox=x=-100+t*(iw+100)/${duration}+15:y=ih*0.4+55:w=25:h=15:color=black:t=fill`,
-        `drawbox=x=-100+t*(iw+100)/${duration}+80:y=ih*0.4+55:w=25:h=15:color=black:t=fill`,
-      ].join(",");
+      staticBoxes.push("drawbox=x=0:y=ih*0.7:w=iw:h=ih*0.05:color=0xdddddd:t=fill");
+      const vanX = `-100+t*(W+100)/${duration}`;
+      sprites.push(
+        { color: "red", w: 120, h: 60, x: vanX, y: "H*0.4" },
+        { color: "white", w: 30, h: 25, x: `${vanX}+80`, y: "H*0.4+10" },
+        { color: "black", w: 25, h: 15, x: `${vanX}+15`, y: "H*0.4+55" },
+        { color: "black", w: 25, h: 15, x: `${vanX}+80`, y: "H*0.4+55" },
+      );
     } else if (depiction.subject === "blue sailboat") {
       baseColor = "0x115599";
-      filterGraph = [
+      staticBoxes.push(
         "drawbox=x=iw*0.35:y=ih*0.5:w=iw*0.3:h=ih*0.1:color=0x002266:t=fill",
         "drawbox=x=iw*0.48:y=ih*0.2:w=iw*0.02:h=ih*0.3:color=0x442200:t=fill",
         "drawbox=x=iw*0.50:y=ih*0.22:w=iw*0.12:h=ih*0.25:color=white:t=fill",
-      ].join(",");
+      );
     } else {
       baseColor = depiction.color || "blue";
       const yOffset = Math.abs(seed % Math.max(1, height - 100));
       const xOffset = Math.abs((seed * 7) % 40);
-      filterGraph = `drawbox=x='${xOffset}+t*(iw-80)/${duration}':y=${yOffset}:w=80:h=80:color=white:t=fill`;
+      sprites.push({ color: "white", w: 80, h: 80, x: `${xOffset}+t*(W-80)/${duration}`, y: String(yOffset) });
     }
+
+    const graphParts: string[] = [];
+    let current = "0:v";
+    if (staticBoxes.length > 0) {
+      graphParts.push(`[${current}]${staticBoxes.join(",")}[bg]`);
+      current = "bg";
+    }
+    sprites.forEach((s, i) => {
+      graphParts.push(`color=c=${s.color}:s=${s.w}x${s.h}:r=${fps}:d=${duration}[s${i}]`);
+      graphParts.push(`[${current}][s${i}]overlay=x='${s.x}':y='${s.y}'[v${i}]`);
+      current = `v${i}`;
+    });
+    graphParts.push(`[${current}]null[out]`);
+    const filterGraph = graphParts.join(";");
 
     const tempDir = mkdtempSync(join(tmpdir(), "omni-fixture-"));
     const outputPath = join(tempDir, "out.mp4");
@@ -201,8 +220,10 @@ export class FixtureVideoGenerator implements VideoGenerator {
         "lavfi",
         "-i",
         `color=c=${baseColor}:s=${width}x${height}:r=${fps}:d=${duration}`,
-        "-vf",
+        "-filter_complex",
         filterGraph,
+        "-map",
+        "[out]",
         "-c:v",
         "libx264",
         "-preset",
