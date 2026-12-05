@@ -3,7 +3,7 @@ import { createHash } from "node:crypto";
 import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import control from "../../../../packs/house/controls/fixtures/audio-cohesion-subject.json";
+import control from "../../../../packs/house/fixtures/audio-cohesion-subject.json";
 import { soundMeasureOperations } from "../../../bridge/inspection-worker/measure-sound-ops.ts";
 import type { MeasureContext, MeasureTool } from "../../../bridge/inspection-worker/measure-kit.ts";
 import type { Json } from "../../src/hosted/production-state.ts";
