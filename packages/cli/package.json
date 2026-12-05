@@ -1,5 +1,5 @@
 {
-  "name": "@backlot/cli",
+  "name": "@baklot/cli",
   "version": "0.1.0",
   "type": "module",
   "main": "./src/cli.ts",
@@ -7,7 +7,8 @@
   "exports": {
     ".": "./src/cli.ts",
     "./path": "./src/path.ts",
-    "./runner": "./src/production-runner.ts"
+    "./runner": "./src/production-runner.ts",
+    "./src/*": "./src/*"
   },
   "dependencies": {
     "@google-cloud/firestore": "^7.11.0",

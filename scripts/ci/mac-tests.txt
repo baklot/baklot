@@ -3,14 +3,8 @@
 apps/studio/test/editorial-renders-stage.test.ts  # speed, not platform: a real cut render takes 383 s on the ubuntu runner and exceeded its 600 s timeout in another run
 infra/studio/test/bootstrap.test.ts  # checks bootstrap.sh, which an operator runs by hand under the Mac's /bin/bash 3.2
 packages/assembly/test/assembly-job-input.test.ts  # asserts macOS file-clone behaviour on the real filesystem
-packages/benchmark/test/blinding.test.ts  # path only: calls /opt/homebrew/bin/ffprobe
-packages/benchmark/test/degradation.test.ts  # path only: calls /opt/homebrew/bin/ffprobe, and falls back to a default font silently
 packages/bridge/media-fetch-broker/document.test.mjs  # Linux-only code, skipped on macOS today; fails under bun on ubuntu
 packages/bridge/test/inspection-transcribe.test.ts  # real-speech tests run only on darwin and would silently skip on Linux
-packages/cli/test/gate.test.ts  # path only: calls /opt/homebrew/bin/ffmpeg and magick, and needs /System/Library/Fonts/Monaco.ttf
-packages/corpus/test/admission.test.ts  # Swift Vision face detector
-packages/corpus/test/generated.test.ts  # Swift Vision face detector
-packages/gates/test/audio-cohesion.test.ts  # macOS `say` voices
 packages/gates/test/brand-compliance.test.ts  # a calibrated number differs on ubuntu
 packages/gates/test/camera-stability.test.ts  # a calibrated number differs on ubuntu
 packages/gates/test/face-identity.test.ts  # Swift Vision binary

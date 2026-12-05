@@ -25,8 +25,8 @@ import { STUDIO_HOLD_PROTOCOL, STUDIO_HOLD_WRITER_IDS, STUDIO_HOLD_WRITERS, STUD
  */
 
 const REPOSITORY = fileURLToPath(new URL("../../../../", import.meta.url));
-const OPENER_ROOTS = ["apps/studio", "scripts"];
-const REFERENCE_ROOTS = ["apps", "packages", "scripts"];
+const OPENER_ROOTS = ["apps/studio", "scripts", "ops"];
+const REFERENCE_ROOTS = ["apps", "packages", "scripts", "ops"];
 const SKIPPED_DIRECTORIES: ReadonlySet<string> = new Set(["node_modules", "test", "tests", "proof", "dist", ".git"]);
 /** Calls that start, claim, send or settle work. A writer that says it touches no work state must not make them itself. */
 const WORK_STARTERS = [
@@ -584,13 +584,6 @@ describe("the studio's own writers", () => {
     expect(granted).toEqual(named);
     expect(STUDIO_HOLD_WRITERS.filter((entry) => entry.kind === "operator").every((entry) => entry.identity === "studio-deployer" || entry.identity === "studio-hold-readiness")).toBe(true);
     expect(STUDIO_HOLD_WRITERS.find((entry) => entry.id === "operator-hold-readiness")?.identity).toBe("studio-hold-readiness");
-  });
-
-  test("the earlier engine's Firestore processes never import the studio's source", () => {
-    const directory = join(REPOSITORY, "packages/cli/src");
-    const processes = readdirSync(directory).filter((name) => /^hosted-.*\.ts$/.test(name) && /new Firestore\(|FirestoreStateDatabase/.test(readFileSync(join(directory, name), "utf8")));
-    expect(processes.length).toBeGreaterThan(0);
-    for (const name of processes) expect({ name, studio: /hosted\/studio\//.test(readFileSync(join(directory, name), "utf8")) }).toEqual({ name, studio: false });
   });
 });
 

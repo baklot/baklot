@@ -101,9 +101,10 @@ export const FULL_RUN_PATTERNS: ReadonlyArray<readonly [RegExp, string]> = [
 const CODE_EXTENSION = /\.(ts|tsx|mts|cts|js|jsx|mjs|cjs)$/;
 const RESOLVE_SUFFIXES = ["", ".ts", ".tsx", ".mts", ".cts", ".js", ".jsx", ".mjs", ".cjs", ".json", "/index.ts", "/index.tsx", "/index.js", "/index.mjs"];
 
-/** The files bun test discovers (the same name rules as infra/studio/change-scope.sh), minus bunfig's *.live.test.ts. */
+/** The files bun test discovers (the same name rules as infra/studio/change-scope.sh), minus bunfig's *.live.test.ts and the private/ folder. */
 export function isTestFile(path: string): boolean {
   const name = posix.basename(path);
+  if (path.startsWith("private/")) return false;
   if (/\.live\.test\.[a-z]+$/i.test(name)) return false;
   return /(\.|_)(test|spec)\.(ts|tsx|js|jsx|mjs|cjs|mts|cts)$/i.test(name);
 }
@@ -318,7 +319,7 @@ export function buildGraph(repo: Repo): Graph {
       return;
     }
     if (specifier.startsWith("node:") || specifier.startsWith("bun:")) return;
-    // @backlot/core/domain: the package's exports map names the file. A subpath the map does not list reads the package.
+    // @baklot/core/domain: the package's exports map names the file. A subpath the map does not list reads the package.
     for (const [name, info] of packages) {
       if (specifier !== name && !specifier.startsWith(`${name}/`)) continue;
       const key = specifier === name ? "." : `.${specifier.slice(name.length)}`;
@@ -462,6 +463,9 @@ export function everything(reason: string, changed: readonly string[], repo?: Re
   return { mode: "all", reason, changed, tests, steps: ALL_STEPS, mac: true, skipped: [] };
 }
 
+/** The export boundary table's test: every scoped decision selects it (see decide). */
+export const BOUNDARY_TEST = "ops/export/boundary.test.ts";
+
 export interface DecideOptions {
   /** A graph already built from the head tree. */
   readonly graph?: Graph;
@@ -516,6 +520,9 @@ export function decide(repo: Repo, changed: readonly string[], options: DecideOp
       if (dir === ".") break;
     }
   }
+  // The export boundary table must classify every path a change adds, so a pull request that adds a path nobody classified fails here
+  // and not on the next full run. The test is quick, and it is selected whatever the change is.
+  if (allTests.includes(BOUNDARY_TEST)) selected.add(BOUNDARY_TEST);
   const tests = allTests.filter((file) => selected.has(file));
   const steps: Record<StepName, boolean> = { tests: tests.length > 0, product: false, validate: false, path: false, otio: false, studioPath: false, lanes: false, broker: false, studioImage: false };
   const skipped: Array<{ step: string; why: string }> = [];

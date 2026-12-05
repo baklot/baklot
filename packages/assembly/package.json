@@ -1,12 +1,13 @@
 {
-  "name": "@backlot/assembly",
+  "name": "@baklot/assembly",
   "version": "0.1.0",
   "type": "module",
   "exports": {
     ".": "./src/index.ts",
     "./timeline": "./src/timeline.ts",
     "./assemble": "./src/assemble.ts",
-    "./otio": "./src/otio/index.ts"
+    "./otio": "./src/otio/index.ts",
+    "./src/*": "./src/*"
   },
   "dependencies": {
     "@remotion/bundler": "4.0.522",

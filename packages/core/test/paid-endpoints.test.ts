@@ -622,7 +622,7 @@ describe("Paid Endpoints and Static Spend Authority Scan", () => {
       fs.mkdirSync(dir, { recursive: true });
       const file = path.join(dir, "count.ts");
       try {
-        fs.writeFileSync(file, `import { openAIResponsesInputCount } from "@backlot/core";\nconst target = "https://api.openai.com/v1/responses";\n`);
+        fs.writeFileSync(file, `import { openAIResponsesInputCount } from "@baklot/core";\nconst target = "https://api.openai.com/v1/responses";\n`);
         expect(scanRuleA([file], ["api.openai.com"])).toEqual([]);
       } finally {
         fs.rmSync(dir, { recursive: true, force: true });

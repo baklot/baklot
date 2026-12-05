@@ -1,2 +1,2 @@
 [test]
-pathIgnorePatterns = ["**/*.live.test.ts"]
+pathIgnorePatterns = ["**/*.live.test.ts", "private/**"]

@@ -1,5 +1,5 @@
 {
-  "name": "@backlot/pipeline",
+  "name": "@baklot/pipeline",
   "version": "0.1.0",
   "type": "module",
   "exports": {
@@ -7,10 +7,11 @@
     "./schema": "./src/schema.ts",
     "./load": "./src/load.ts",
     "./gates": "./src/gates.ts",
-    "./run": "./src/run.ts"
+    "./run": "./src/run.ts",
+    "./src/*": "./src/*"
   },
   "dependencies": {
-    "@backlot/core": "workspace:*",
+    "@baklot/core": "workspace:*",
     "@google-cloud/firestore": "^7.11.0",
     "@google-cloud/kms": "^4.5.0",
     "yaml": "2.8.1",

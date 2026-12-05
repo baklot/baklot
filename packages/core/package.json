@@ -1,5 +1,5 @@
 {
-  "name": "@backlot/core",
+  "name": "@baklot/core",
   "version": "0.1.0",
   "type": "module",
   "exports": {
@@ -19,7 +19,8 @@
     "./gcs-store": "./src/gcs-store.ts",
     "./dispatch-ledger": "./src/dispatch-ledger.ts",
     "./production-plan-v2": "./src/production-plan-v2.ts",
-    "./production-plan-v3": "./src/production-plan-v3.ts"
+    "./production-plan-v3": "./src/production-plan-v3.ts",
+    "./src/*": "./src/*"
   },
   "dependencies": {
     "@google-cloud/secret-manager": "^7.2.0",

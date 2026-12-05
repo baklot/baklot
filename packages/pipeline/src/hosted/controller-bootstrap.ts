@@ -1,4 +1,4 @@
-import { parseProductionPlanV2 } from "@backlot/core/production-plan-v2";
+import { parseProductionPlanV2 } from "@baklot/core/production-plan-v2";
 import { loadControlsRegistry } from "../../../core/src/measurability.ts";
 import { getDefaultPipelineSpec } from "../gates.ts";
 import type { BacklotRunState } from "../run.ts";

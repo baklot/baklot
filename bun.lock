@@ -19,7 +19,7 @@
       },
     },
     "apps/studio": {
-      "name": "@backlot/studio",
+      "name": "@baklot/studio",
       "version": "0.1.0",
       "dependencies": {
         "@google-cloud/firestore": "7.11.6",
@@ -31,7 +31,7 @@
       },
     },
     "packages/assembly": {
-      "name": "@backlot/assembly",
+      "name": "@baklot/assembly",
       "version": "0.1.0",
       "dependencies": {
         "@remotion/bundler": "4.0.522",
@@ -49,24 +49,13 @@
         "@types/yazl": "^3.3.1",
       },
     },
-    "packages/benchmark": {
-      "name": "@backlot/benchmark",
-      "version": "0.1.0",
-      "bin": {
-        "backlot-benchmark": "./src/cli.ts",
-      },
-      "dependencies": {
-        "@backlot/core": "workspace:*",
-        "@backlot/gates": "workspace:*",
-      },
-    },
     "packages/bridge": {
-      "name": "@backlot/bridge",
+      "name": "@baklot/bridge",
       "version": "0.1.0",
       "dependencies": {
-        "@backlot/assembly": "workspace:*",
-        "@backlot/core": "workspace:*",
-        "@backlot/gates": "workspace:*",
+        "@baklot/assembly": "workspace:*",
+        "@baklot/core": "workspace:*",
+        "@baklot/gates": "workspace:*",
         "google-auth-library": "^9.15.1",
         "yauzl": "^3.4.0",
       },
@@ -74,12 +63,8 @@
         "@types/yauzl": "^3.4.0",
       },
     },
-    "packages/canon": {
-      "name": "@backlot/canon",
-      "version": "0.1.0",
-    },
     "packages/cli": {
-      "name": "@backlot/cli",
+      "name": "@baklot/cli",
       "version": "0.1.0",
       "dependencies": {
         "@google-cloud/firestore": "^7.11.0",
@@ -91,17 +76,8 @@
         "remotion": "4.0.522",
       },
     },
-    "packages/commercial": {
-      "name": "@backlot/commercial",
-      "version": "0.1.0",
-      "dependencies": {
-        "@backlot/assembly": "workspace:*",
-        "@backlot/core": "workspace:*",
-        "@backlot/gates": "workspace:*",
-      },
-    },
     "packages/core": {
-      "name": "@backlot/core",
+      "name": "@baklot/core",
       "version": "0.1.0",
       "dependencies": {
         "@google-cloud/secret-manager": "^7.2.0",
@@ -109,55 +85,19 @@
         "zod": "^3.25.0",
       },
     },
-    "packages/corpus": {
-      "name": "@backlot/corpus",
-      "version": "0.1.0",
-      "bin": {
-        "backlot-corpus": "./src/cli.ts",
-      },
-      "dependencies": {
-        "@backlot/core": "workspace:*",
-        "@backlot/gates": "workspace:*",
-      },
-    },
-    "packages/episodic": {
-      "name": "@backlot/episodic",
-      "version": "0.1.0",
-      "dependencies": {
-        "@backlot/core": "workspace:*",
-      },
-    },
-    "packages/feature-proof": {
-      "name": "@backlot/feature-proof",
-      "version": "0.1.0",
-      "dependencies": {
-        "@backlot/assembly": "workspace:*",
-        "@backlot/core": "workspace:*",
-        "@backlot/gates": "workspace:*",
-      },
-    },
     "packages/gates": {
-      "name": "@backlot/gates",
+      "name": "@baklot/gates",
       "version": "0.1.0",
       "dependencies": {
-        "@backlot/core": "workspace:*",
-        "@backlot/shotgrammar": "workspace:*",
-        "relic-mcp": "0.14.0",
-      },
-    },
-    "packages/lipsync": {
-      "name": "@backlot/lipsync",
-      "version": "0.1.0",
-      "dependencies": {
-        "@backlot/core": "workspace:*",
-        "@backlot/gates": "workspace:*",
+        "@baklot/core": "workspace:*",
+        "@baklot/shotgrammar": "workspace:*",
       },
     },
     "packages/pipeline": {
-      "name": "@backlot/pipeline",
+      "name": "@baklot/pipeline",
       "version": "0.1.0",
       "dependencies": {
-        "@backlot/core": "workspace:*",
+        "@baklot/core": "workspace:*",
         "@google-cloud/firestore": "^7.11.0",
         "@google-cloud/kms": "^4.5.0",
         "yaml": "2.8.1",
@@ -168,11 +108,11 @@
       },
     },
     "packages/providers": {
-      "name": "@backlot/providers",
+      "name": "@baklot/providers",
       "version": "0.1.0",
     },
     "packages/shotgrammar": {
-      "name": "@backlot/shotgrammar",
+      "name": "@baklot/shotgrammar",
       "version": "0.1.0",
     },
   },
@@ -185,37 +125,23 @@
 
     "@babel/types": ["@babel/types@7.24.0", "", { "dependencies": { "@babel/helper-string-parser": "^7.23.4", "@babel/helper-validator-identifier": "^7.22.20", "to-fast-properties": "^2.0.0" } }, "sha512-+j7a5c253RfKh8iABBhywc8NSfP5LURe7Uh4qpsh6jc+aLJguvmIUBdjSdEMQv2bENrCR5MfRdjGo7vzS/ob7w=="],
 
-    "@backlot/assembly": ["@backlot/assembly@workspace:packages/assembly"],
+    "@baklot/assembly": ["@baklot/assembly@workspace:packages/assembly"],
 
-    "@backlot/benchmark": ["@backlot/benchmark@workspace:packages/benchmark"],
+    "@baklot/bridge": ["@baklot/bridge@workspace:packages/bridge"],
 
-    "@backlot/bridge": ["@backlot/bridge@workspace:packages/bridge"],
+    "@baklot/cli": ["@baklot/cli@workspace:packages/cli"],
 
-    "@backlot/canon": ["@backlot/canon@workspace:packages/canon"],
+    "@baklot/core": ["@baklot/core@workspace:packages/core"],
 
-    "@backlot/cli": ["@backlot/cli@workspace:packages/cli"],
+    "@baklot/gates": ["@baklot/gates@workspace:packages/gates"],
 
-    "@backlot/commercial": ["@backlot/commercial@workspace:packages/commercial"],
+    "@baklot/pipeline": ["@baklot/pipeline@workspace:packages/pipeline"],
 
-    "@backlot/core": ["@backlot/core@workspace:packages/core"],
+    "@baklot/providers": ["@baklot/providers@workspace:packages/providers"],
 
-    "@backlot/corpus": ["@backlot/corpus@workspace:packages/corpus"],
+    "@baklot/shotgrammar": ["@baklot/shotgrammar@workspace:packages/shotgrammar"],
 
-    "@backlot/episodic": ["@backlot/episodic@workspace:packages/episodic"],
-
-    "@backlot/feature-proof": ["@backlot/feature-proof@workspace:packages/feature-proof"],
-
-    "@backlot/gates": ["@backlot/gates@workspace:packages/gates"],
-
-    "@backlot/lipsync": ["@backlot/lipsync@workspace:packages/lipsync"],
-
-    "@backlot/pipeline": ["@backlot/pipeline@workspace:packages/pipeline"],
-
-    "@backlot/providers": ["@backlot/providers@workspace:packages/providers"],
-
-    "@backlot/shotgrammar": ["@backlot/shotgrammar@workspace:packages/shotgrammar"],
-
-    "@backlot/studio": ["@backlot/studio@workspace:apps/studio"],
+    "@baklot/studio": ["@baklot/studio@workspace:apps/studio"],
 
     "@emnapi/core": ["@emnapi/core@1.11.3", "", { "dependencies": { "@emnapi/wasi-threads": "1.2.3", "tslib": "^2.4.0" } }, "sha512-zLpS5asjEb7lq8jYLq37N6XKaE41DIexlY1rF/z4/tIl3wo13Sqm28fRyfIsKZD+NZ8mM5RoKkpW/rBcuoSZSg=="],
 
@@ -923,8 +849,6 @@
 
     "reflect-metadata": ["reflect-metadata@0.2.2", "", {}, "sha512-urBwgfrvVP/eAyXx4hluJivBKzuEbSQs9rKWCrCkbSxNv8mxPcUZKeuoF3Uy4mJl3Lwprp6yy5/39VWigZ4K6Q=="],
 
-    "relic-mcp": ["relic-mcp@0.14.0", "", { "bin": { "relic-mcp": "dist/relic-mcp.js" } }, "sha512-Qr73Cidr2l8J2t0Y/ld5X0UY1F8kXTyCujnTkPVpM0vk7w0MXCoxZyQxzKyzhSdKS42Qi0ViTujOGZT4pVRdIg=="],
-
     "remotion": ["remotion@4.0.522", "", { "peerDependencies": { "react": ">=16.8.0", "react-dom": ">=16.8.0" } }, "sha512-f80OmFU4xUE2iTj/kcFSmb63+p5jbYXJ31qUEy/yQKZYKoVW2gMvAwDSDvUjsJKSRehfe5TG+EvHvZ+UGog1Jg=="],
 
     "require-directory": ["require-directory@2.1.1", "", {}, "sha512-fGxEI7+wsG9xrvdjsrlmL22OMTTiHRwAMroiEeMgq8gzoLC/PQr7RsRDSTLUg/bZAZtF+TVIkHc6/4RIKrui+Q=="],
@@ -1075,7 +999,7 @@
 
     "zod-to-json-schema": ["zod-to-json-schema@3.25.2", "", { "peerDependencies": { "zod": "^3.25.28 || ^4" } }, "sha512-O/PgfnpT1xKSDeQYSCfRI5Gy3hPf91mKVDuYLUHZJMiDFptvP41MSnWofm8dnCm0256ZNfZIM7DSzuSMAFnjHA=="],
 
-    "@backlot/core/@google-cloud/secret-manager": ["@google-cloud/secret-manager@7.2.0", "", { "dependencies": { "google-gax": "^6.5.0" } }, "sha512-SQ/e9mo7Pl5QpFIn3GOa8K/PhS+3HgQnlWpMZbaE1UiZBa42AFB+EqxWQZOljv0kNwemo/PWiesAh8TywU9uVw=="],
+    "@baklot/core/@google-cloud/secret-manager": ["@google-cloud/secret-manager@7.2.0", "", { "dependencies": { "google-gax": "^6.5.0" } }, "sha512-SQ/e9mo7Pl5QpFIn3GOa8K/PhS+3HgQnlWpMZbaE1UiZBa42AFB+EqxWQZOljv0kNwemo/PWiesAh8TywU9uVw=="],
 
     "@google-cloud/storage/gaxios": ["gaxios@7.3.1", "", { "dependencies": { "extend": "^3.0.2", "https-proxy-agent": "^7.0.1", "node-fetch": "^3.3.2" } }, "sha512-kB3rzJV7d9juLZh8/56QTXCwQfxyhdOMdyYk1HdQKFtF8TJTDTZQJtixWIwXdE9Jji91mC41DUNpjleo4L4eAQ=="],
 
@@ -1121,7 +1045,7 @@
 
     "type-is/mime-types": ["mime-types@3.0.2", "", { "dependencies": { "mime-db": "^1.54.0" } }, "sha512-Lbgzdk0h4juoQ9fCKXW4by0UJqj+nOOrI9MJ1sSj4nI8aI2eo1qmvQEie4VD1glsS250n15LsWsYtCugiStS5A=="],
 
-    "@backlot/core/@google-cloud/secret-manager/google-gax": ["google-gax@6.12.1", "", { "dependencies": { "@grpc/grpc-js": "^1.12.6", "@grpc/proto-loader": "^0.8.0", "@opentelemetry/api": "^1.9.0", "duplexify": "^4.1.3", "google-auth-library": "^11.0.0", "google-logging-utils": "^2.0.0", "node-fetch": "^3.3.2", "object-hash": "^3.0.0", "proto3-json-serializer": "^4.0.0", "protobufjs": "^7.5.4", "retry-request": "^9.0.0" } }, "sha512-U/OUrt4+aUiELB8sgaPJAdVfPzFOPjo1ngXVOwbR1NcCHV7ZcPOW0Ecwdbp8J86NmxBwLMJUOj8AgRSOZm5iJQ=="],
+    "@baklot/core/@google-cloud/secret-manager/google-gax": ["google-gax@6.12.1", "", { "dependencies": { "@grpc/grpc-js": "^1.12.6", "@grpc/proto-loader": "^0.8.0", "@opentelemetry/api": "^1.9.0", "duplexify": "^4.1.3", "google-auth-library": "^11.0.0", "google-logging-utils": "^2.0.0", "node-fetch": "^3.3.2", "object-hash": "^3.0.0", "proto3-json-serializer": "^4.0.0", "protobufjs": "^7.5.4", "retry-request": "^9.0.0" } }, "sha512-U/OUrt4+aUiELB8sgaPJAdVfPzFOPjo1ngXVOwbR1NcCHV7ZcPOW0Ecwdbp8J86NmxBwLMJUOj8AgRSOZm5iJQ=="],
 
     "@google-cloud/storage/gaxios/node-fetch": ["node-fetch@3.3.2", "", { "dependencies": { "data-uri-to-buffer": "^4.0.0", "fetch-blob": "^3.1.4", "formdata-polyfill": "^4.0.10" } }, "sha512-dRB78srN/l6gqWulah9SrxeYnxeddIG30+GOqK/9OlLVyLg3HPnr6SqOWTWOXKRwC2eGYCkZ59NNuSgvSrpgOA=="],
 
@@ -1139,23 +1063,23 @@
 
     "type-is/mime-types/mime-db": ["mime-db@1.54.0", "", {}, "sha512-aU5EJuIN2WDemCcAp2vFBfp/m4EAhWJnUNSSw0ixs7/kXbd6Pg64EmwJkNdFhB8aWt1sH2CTXrLxo/iAGV3oPQ=="],
 
-    "@backlot/core/@google-cloud/secret-manager/google-gax/@grpc/proto-loader": ["@grpc/proto-loader@0.8.1", "", { "dependencies": { "lodash.camelcase": "^4.3.0", "long": "^5.0.0", "protobufjs": "^7.5.5", "yargs": "^17.7.2" }, "bin": { "proto-loader-gen-types": "build/bin/proto-loader-gen-types.js" } }, "sha512-wtF6h+DY6M3YaDBPAmvuuA6jV8Sif9MjtOI5euKFWRgCDl5PeDpPsHR9u2l6St5ceY8AZgoNDww5+HvEsXFsGg=="],
+    "@baklot/core/@google-cloud/secret-manager/google-gax/@grpc/proto-loader": ["@grpc/proto-loader@0.8.1", "", { "dependencies": { "lodash.camelcase": "^4.3.0", "long": "^5.0.0", "protobufjs": "^7.5.5", "yargs": "^17.7.2" }, "bin": { "proto-loader-gen-types": "build/bin/proto-loader-gen-types.js" } }, "sha512-wtF6h+DY6M3YaDBPAmvuuA6jV8Sif9MjtOI5euKFWRgCDl5PeDpPsHR9u2l6St5ceY8AZgoNDww5+HvEsXFsGg=="],
 
-    "@backlot/core/@google-cloud/secret-manager/google-gax/google-auth-library": ["google-auth-library@11.3.0", "", { "dependencies": { "base64-js": "^1.3.0", "ecdsa-sig-formatter": "^1.0.11", "gaxios": "^7.1.4", "gcp-metadata": "^9.0.0", "google-logging-utils": "^2.0.0", "jws": "^4.0.0" } }, "sha512-gZCyszARHj47WNcKrAcQtimDwtTZpydRZ3HSeb66hObfQU9uaG50ejsZ8LzGISIVAjpsZEouGVs65Q/XRau0Qg=="],
+    "@baklot/core/@google-cloud/secret-manager/google-gax/google-auth-library": ["google-auth-library@11.3.0", "", { "dependencies": { "base64-js": "^1.3.0", "ecdsa-sig-formatter": "^1.0.11", "gaxios": "^7.1.4", "gcp-metadata": "^9.0.0", "google-logging-utils": "^2.0.0", "jws": "^4.0.0" } }, "sha512-gZCyszARHj47WNcKrAcQtimDwtTZpydRZ3HSeb66hObfQU9uaG50ejsZ8LzGISIVAjpsZEouGVs65Q/XRau0Qg=="],
 
-    "@backlot/core/@google-cloud/secret-manager/google-gax/google-logging-utils": ["google-logging-utils@2.1.0", "", {}, "sha512-1R6uiq6XhXW2ZrcGtZpGgVDsYGzSmveVOn8Pp37qe1fbThHZ34e3t3eXj5mVu6PFSVx9fvB1KNVnYgVtq/BRcA=="],
+    "@baklot/core/@google-cloud/secret-manager/google-gax/google-logging-utils": ["google-logging-utils@2.1.0", "", {}, "sha512-1R6uiq6XhXW2ZrcGtZpGgVDsYGzSmveVOn8Pp37qe1fbThHZ34e3t3eXj5mVu6PFSVx9fvB1KNVnYgVtq/BRcA=="],
 
-    "@backlot/core/@google-cloud/secret-manager/google-gax/node-fetch": ["node-fetch@3.3.2", "", { "dependencies": { "data-uri-to-buffer": "^4.0.0", "fetch-blob": "^3.1.4", "formdata-polyfill": "^4.0.10" } }, "sha512-dRB78srN/l6gqWulah9SrxeYnxeddIG30+GOqK/9OlLVyLg3HPnr6SqOWTWOXKRwC2eGYCkZ59NNuSgvSrpgOA=="],
+    "@baklot/core/@google-cloud/secret-manager/google-gax/node-fetch": ["node-fetch@3.3.2", "", { "dependencies": { "data-uri-to-buffer": "^4.0.0", "fetch-blob": "^3.1.4", "formdata-polyfill": "^4.0.10" } }, "sha512-dRB78srN/l6gqWulah9SrxeYnxeddIG30+GOqK/9OlLVyLg3HPnr6SqOWTWOXKRwC2eGYCkZ59NNuSgvSrpgOA=="],
 
-    "@backlot/core/@google-cloud/secret-manager/google-gax/proto3-json-serializer": ["proto3-json-serializer@4.1.0", "", { "dependencies": { "protobufjs": "^7.5.4" } }, "sha512-Z0Blk2BTZTPp9ZXOWnRG/P3bkEs53FtMv59sl4xU44xcDdYhKlVO/AqAHTYXAlW9HdislqQxjSornP3457wkag=="],
+    "@baklot/core/@google-cloud/secret-manager/google-gax/proto3-json-serializer": ["proto3-json-serializer@4.1.0", "", { "dependencies": { "protobufjs": "^7.5.4" } }, "sha512-Z0Blk2BTZTPp9ZXOWnRG/P3bkEs53FtMv59sl4xU44xcDdYhKlVO/AqAHTYXAlW9HdislqQxjSornP3457wkag=="],
 
     "google-gax/retry-request/teeny-request/http-proxy-agent": ["http-proxy-agent@5.0.0", "", { "dependencies": { "@tootallnate/once": "2", "agent-base": "6", "debug": "4" } }, "sha512-n2hY8YdoRE1i7r6M0w9DIw5GgZN0G25P8zLCRQ8rjXtTU3vsNFBI/vWK/UIeE6g5MUUz6avwAPXmL6Fy9D/90w=="],
 
     "google-gax/retry-request/teeny-request/https-proxy-agent": ["https-proxy-agent@5.0.1", "", { "dependencies": { "agent-base": "6", "debug": "4" } }, "sha512-dFcAjpTQFgoLMzC2VwU+C/CbS7uRL0lWmxDITmqm7C+7F0Odmj6s9l6alZc6AELXhrnggM2CeWSXHGOdX2YtwA=="],
 
-    "@backlot/core/@google-cloud/secret-manager/google-gax/google-auth-library/gaxios": ["gaxios@7.3.1", "", { "dependencies": { "extend": "^3.0.2", "https-proxy-agent": "^7.0.1", "node-fetch": "^3.3.2" } }, "sha512-kB3rzJV7d9juLZh8/56QTXCwQfxyhdOMdyYk1HdQKFtF8TJTDTZQJtixWIwXdE9Jji91mC41DUNpjleo4L4eAQ=="],
+    "@baklot/core/@google-cloud/secret-manager/google-gax/google-auth-library/gaxios": ["gaxios@7.3.1", "", { "dependencies": { "extend": "^3.0.2", "https-proxy-agent": "^7.0.1", "node-fetch": "^3.3.2" } }, "sha512-kB3rzJV7d9juLZh8/56QTXCwQfxyhdOMdyYk1HdQKFtF8TJTDTZQJtixWIwXdE9Jji91mC41DUNpjleo4L4eAQ=="],
 
-    "@backlot/core/@google-cloud/secret-manager/google-gax/google-auth-library/gcp-metadata": ["gcp-metadata@9.2.0", "", { "dependencies": { "gaxios": "^7.1.3", "google-logging-utils": "^2.0.0", "json-bigint": "^1.0.0" } }, "sha512-eV9lxydJ1sLtP0Kpkd/7RNHuD8ZXL16nqaa4MI4tUargdSBzlkCnZ33ykSQddJFe/hdc4Tmo5tUP31szLDct3Q=="],
+    "@baklot/core/@google-cloud/secret-manager/google-gax/google-auth-library/gcp-metadata": ["gcp-metadata@9.2.0", "", { "dependencies": { "gaxios": "^7.1.3", "google-logging-utils": "^2.0.0", "json-bigint": "^1.0.0" } }, "sha512-eV9lxydJ1sLtP0Kpkd/7RNHuD8ZXL16nqaa4MI4tUargdSBzlkCnZ33ykSQddJFe/hdc4Tmo5tUP31szLDct3Q=="],
 
     "google-gax/retry-request/teeny-request/http-proxy-agent/agent-base": ["agent-base@6.0.2", "", { "dependencies": { "debug": "4" } }, "sha512-RZNwNclF7+MS/8bDg70amg32dyeZGZxiDuQmZxKLAlQjr3jGyLx+4Kkk58UO7D2QdgFIQCovuSuZESne6RG6XQ=="],
 
