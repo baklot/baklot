@@ -3,7 +3,7 @@ import type { StudioBindingState } from "../../src/hosted/studio/contract.ts";
 import { checkEditorialCandidate } from "../../src/hosted/studio/editorial/candidate-check.ts";
 import { studioAudioCutRelations, studioAudioFirstCut, type StudioAudioCutRecording } from "../../src/hosted/studio/editorial/audio-cut.ts";
 import { checkEditValidityInstrument, editValidityControlInput, editValidityInputOf } from "../../src/hosted/studio/instruments/edit-validity.ts";
-import committed from "../../../../manifests/studio-controls/edit-validity-buildtimeline.json";
+import committed from "../../../../packs/house/controls/edit-validity-buildtimeline.json";
 
 const digest = (c: string) => `sha256:${c.repeat(64)}`;
 const recordings: StudioAudioCutRecording[] = [
