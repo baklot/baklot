@@ -274,7 +274,7 @@ export const STUDIO_WORK_PORTS = {
  clock: true, stepMedia: true, stepGeneration: true, afterWork: true, deliverJournalAct: true, deliverReviewNotices: true,
  resumeGates: true, dispatchAgentWork: true, retireAgentReads: true, reconcileUnknown: true, settle: true,
  resumeRendererWait: true, resumeStudyRequest: true, resumeAnimatic: true, resumeTranscriptions: true,
- reclaimStaging: true, refreshChecks: true, refreshFence: true, refreshIncarnation: true, resumeDelivery: true, accountsPage: true, productions: true, log: true,
+ reclaimStaging: true, refreshChecks: true, refreshFence: true, refreshIncarnation: true, resumeDelivery: true, resumeEditorialRenders: true, accountsPage: true, productions: true, log: true,
 } as const satisfies Readonly<Record<StudioWorkPort, true>>;
 
 export interface StudioWorkSweep {

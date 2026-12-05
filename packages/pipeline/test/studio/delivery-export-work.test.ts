@@ -49,7 +49,7 @@ async function world(): Promise<World> {
     tx.create(hostedArtifactPath(address.accountId, digest), { digest, mediaType: "video/mp4", bytes: masterBytes.byteLength, verifiedAtMs: at.now });
     tx.create(hostedArtifactProductionGrantPath(address.accountId, digest, address.productionId), { digest, productionId: address.productionId });
   });
-  await writeStudioArtifact(db, { ...address, artifactId: "master/vertical", type: "master", baseRevision: null, content: null, digest, author: { kind: "system", component: "test" }, origin: "transform", inputs: [], inputDigest: studioDigest("vertical"), summary: "A master" }, { clock: () => at.now });
+  await writeStudioArtifact(db, { lineage: { from: "no_recording_content" }, ...address, artifactId: "master/vertical", type: "master", baseRevision: null, content: null, digest, author: { kind: "system", component: "test" }, origin: "transform", inputs: [], inputDigest: studioDigest("vertical"), summary: "A master" }, { clock: () => at.now });
   await approveReleaseFreeze(db, address, owner, () => at.now);
   const driver = new MemoryGcsStorageDriver();
   await driver.upload(BUCKET, pathOf(digest), masterBytes);

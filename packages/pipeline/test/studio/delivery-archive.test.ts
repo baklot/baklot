@@ -37,7 +37,7 @@ async function addMaster(db: StateDatabase, artifactId: string, bytes: Uint8Arra
     tx.create(hostedArtifactPath(address.accountId, digest), { digest, mediaType: "video/mp4", bytes: bytes.byteLength, verifiedAtMs: clock() });
     tx.create(hostedArtifactProductionGrantPath(address.accountId, digest, address.productionId), { digest, productionId: address.productionId });
   });
-  await writeStudioArtifact(db, { ...address, artifactId, type: "master", baseRevision, content: null, digest, author: { kind: "system", component: "test" }, origin: "transform", inputs: [], inputDigest: studioDigest(`input-${digest}`), summary: "A master" }, { clock });
+  await writeStudioArtifact(db, { lineage: { from: "no_recording_content" }, ...address, artifactId, type: "master", baseRevision, content: null, digest, author: { kind: "system", component: "test" }, origin: "transform", inputs: [], inputDigest: studioDigest(`input-${digest}`), summary: "A master" }, { clock });
   return digest;
 }
 const build = (db: StateDatabase, options: { readonly maxBytes?: number } = {}) => buildStudioAuditExport(db, address, { release, ...options });

@@ -58,14 +58,14 @@ describe("a render the local launcher refused is started again by the mounted sw
         if (!input.ok) throw new Error(input.reasons.join("; "));
         return input.digest;
       };
-      await writeStudioArtifact(db, { ...seeded, artifactId: "timeline", type: "timeline", baseRevision: null, content: timeline, author: owner, origin: "human_edit", summary: "First cut", inputDigest: await binding("timeline") });
+      await writeStudioArtifact(db, { lineage: { from: "human_input" }, ...seeded, artifactId: "timeline", type: "timeline", baseRevision: null, content: timeline, author: owner, origin: "human_edit", summary: "First cut", inputDigest: await binding("timeline") });
       const sound = { schemaVersion: 2, duckRampFrames: 6, intentionalSilences: [], placements: {
         ...Object.fromEntries(EDITORIAL_LINE_IDS.map((line, index) => [line, { kind: "voice", artifact: seeded.voices[line], anchor: { shotId: EDITORIAL_SHOT_IDS[index], offsetFrames: 0 },
           sourceInFrame: 0, durationInFrames: 45, volume: 1, duckTo: 0.25, fadeInFrames: 0, fadeOutFrames: 0 }])),
         score: { kind: "score", artifact: seeded.score, anchor: { shotId: "SH001", offsetFrames: 0 }, sourceInFrame: 0, durationInFrames: 135, volume: 0.5, fadeInFrames: 0, fadeOutFrames: 0 },
         bed: { kind: "bed", artifact: seeded.bed, anchor: { shotId: "SH001", offsetFrames: 0 }, sourceInFrame: 0, durationInFrames: 90, volume: 0.5, fadeInFrames: 0, fadeOutFrames: 0, loop: false },
       } };
-      await writeStudioArtifact(db, { ...seeded, artifactId: "sound-edit", type: "sound-edit", baseRevision: null, content: sound, author: owner, origin: "human_edit", summary: "First sound edit", inputDigest: await binding("sound-edit") });
+      await writeStudioArtifact(db, { lineage: { from: "human_input" }, ...seeded, artifactId: "sound-edit", type: "sound-edit", baseRevision: null, content: sound, author: owner, origin: "human_edit", summary: "First sound edit", inputDigest: await binding("sound-edit") });
       await rederiveStudioEditDecision(db, seeded);
 
       const session = await signIn(stack.deps, seeded.accountId);
