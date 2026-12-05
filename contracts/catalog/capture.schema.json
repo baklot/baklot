@@ -1,0 +1,165 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://backlot.local/contracts/catalog/capture.schema.json",
+  "title": "Public provider model capture",
+  "description": "A trimmed, deterministic record of one provider's public, unauthenticated model endpoint and the public schema document each universe model names (DISPATCH.md phase E, slice E1b). It holds only the fields the catalog generator reads. The generator checks each schema's sha256 and byte length against the raw document committed beside it, and checks that the trimmed record is reproduced from those bytes.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["schemaVersion", "provider", "fetchedAt", "listing", "models"],
+  "properties": {
+    "schemaVersion": {
+      "const": 1
+    },
+    "provider": {
+      "$ref": "https://backlot.local/contracts/studio/common.schema.json#/$defs/providerId"
+    },
+    "fetchedAt": {
+      "$ref": "https://backlot.local/contracts/studio/common.schema.json#/$defs/date",
+      "description": "The date the operator passed to capture-public.ts. The script never reads the clock."
+    },
+    "listing": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["url", "method", "credential", "rawBytes", "rawSha256", "modelCount"],
+      "properties": {
+        "url": {
+          "type": "string",
+          "pattern": "^https://api\\.atlascloud\\.ai/api/v1/models$"
+        },
+        "method": {
+          "const": "GET"
+        },
+        "credential": {
+          "const": "none",
+          "description": "The endpoint answers without a credential. The script sends none."
+        },
+        "rawBytes": {
+          "$ref": "https://backlot.local/contracts/studio/common.schema.json#/$defs/nonNegativeInteger",
+          "description": "Byte length of the raw model list. The list is not committed; its length and digest are pinned here and by the catalog lock."
+        },
+        "rawSha256": {
+          "$ref": "https://backlot.local/contracts/studio/common.schema.json#/$defs/digest"
+        },
+        "modelCount": {
+          "$ref": "https://backlot.local/contracts/studio/common.schema.json#/$defs/nonNegativeInteger"
+        }
+      }
+    },
+    "models": {
+      "type": "array",
+      "description": "Sorted bytewise by model id. Each universe model, with the record fields and the schema the generator reads. A model's index in this array is the number a provider API derivation points at.",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["model", "type", "categories", "displayName", "profile", "price", "sentences", "schema"],
+        "properties": {
+          "model": {
+            "$ref": "https://backlot.local/contracts/studio/common.schema.json#/$defs/nonEmptyString"
+          },
+          "type": {
+            "type": "string",
+            "enum": ["Audio", "Image", "Text", "Video"]
+          },
+          "categories": {
+            "type": "array",
+            "uniqueItems": true,
+            "items": { "type": "string" },
+            "description": "The record's categories, verbatim. An image-to-video model carries IMAGE-TO-VIDEO."
+          },
+          "displayName": {
+            "$ref": "https://backlot.local/contracts/studio/common.schema.json#/$defs/nonEmptyString"
+          },
+          "profile": {
+            "type": "string"
+          },
+          "price": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["discountPercent", "actualBasePrice", "originBasePrice"],
+            "properties": {
+              "discountPercent": {
+                "type": "string",
+                "pattern": "^[0-9]+(\\.[0-9]+)?$",
+                "description": "The record's price.discount: the percent of list the vendor charges now. A decimal string, as the record states it."
+              },
+              "actualBasePrice": {
+                "type": "string",
+                "pattern": "^[0-9]+(\\.[0-9]+)?$",
+                "description": "The record's price.actual.base_price: the current discounted base price, as a decimal string."
+              },
+              "originBasePrice": {
+                "type": "string",
+                "pattern": "^[0-9]+(\\.[0-9]+)?$",
+                "description": "The record's price.origin.base_price: the list base price, as a decimal string. The record states no currency or unit."
+              }
+            }
+          },
+          "sentences": {
+            "type": "array",
+            "description": "Every sentence of the profile, the document description and each Input parameter description that mentions a frame or a first or start image, verbatim, in that order. The start-frame rule reads these. A sentence is located by its index.",
+            "items": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["at", "text"],
+              "properties": {
+                "at": {
+                  "type": "string",
+                  "pattern": "^(profile|description|parameter:[A-Za-z_][A-Za-z0-9_]*)$"
+                },
+                "text": {
+                  "$ref": "https://backlot.local/contracts/studio/common.schema.json#/$defs/nonEmptyString"
+                }
+              }
+            }
+          },
+          "schema": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["url", "rawBytes", "rawSha256", "inputRequired", "duration", "hasEndImage", "hasSeed"],
+            "properties": {
+              "url": {
+                "type": "string",
+                "pattern": "^https://static\\.atlascloud\\.ai/model/schema/[A-Za-z0-9._-]+\\.json$"
+              },
+              "rawBytes": {
+                "$ref": "https://backlot.local/contracts/studio/common.schema.json#/$defs/nonNegativeInteger"
+              },
+              "rawSha256": {
+                "$ref": "https://backlot.local/contracts/studio/common.schema.json#/$defs/digest"
+              },
+              "inputRequired": {
+                "type": "array",
+                "uniqueItems": true,
+                "items": { "type": "string" },
+                "description": "The names the Input component lists as required, as the document states them."
+              },
+              "duration": {
+                "oneOf": [
+                  { "type": "null", "description": "The Input component has no duration parameter." },
+                  {
+                    "type": "object",
+                    "additionalProperties": false,
+                    "required": ["min", "max"],
+                    "properties": {
+                      "min": { "$ref": "https://backlot.local/contracts/studio/common.schema.json#/$defs/positiveInteger" },
+                      "max": { "$ref": "https://backlot.local/contracts/studio/common.schema.json#/$defs/positiveInteger" }
+                    },
+                    "description": "The least and greatest value of the duration parameter's integer enum."
+                  }
+                ]
+              },
+              "hasEndImage": {
+                "type": "boolean",
+                "description": "True when the Input component documents an end_image parameter."
+              },
+              "hasSeed": {
+                "type": "boolean",
+                "description": "True when the Input component documents a seed parameter."
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+}

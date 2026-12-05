@@ -14,6 +14,7 @@ import {
 } from "../../../../core/src/studio/stage.ts";
 import { STUDIO_INSTRUMENTS } from "./instruments/index.ts";
 import { STUDIO_DEPENDENCY_GRAPH } from "./dependency-graph.ts";
+import { packRoot } from "./pack-link.ts";
 
 export interface StudioStageRegistry {
   readonly byId: Readonly<Record<CreativeStation, StudioStageDefinition>>;
@@ -38,11 +39,11 @@ function parseFile<S extends z.ZodTypeAny>(file: string, schema: S): z.output<S>
   return result.data;
 }
 
-/** Reads and validates a studio contracts directory, including its stage files and role registry. */
-export function readStudioStageRegistry(directory: string): StudioStageRegistry {
+/** Reads and validates a studio contracts directory and its stage files, with the role registry from the selected pack content. */
+export function readStudioStageRegistry(directory: string, rolesDirectory: string = directory): StudioStageRegistry {
   const stageDirectory = join(directory, "stages");
   const frameFile = join(directory, "stage-frame.json");
-  const rolesFile = join(directory, "agent-roles.json");
+  const rolesFile = join(rolesDirectory, "agent-roles.json");
   let files: string[];
   try {
     files = readdirSync(stageDirectory).filter((name) => name.endsWith(".json")).sort();
@@ -182,5 +183,5 @@ let cachedRegistry: StudioStageRegistry | undefined;
 
 /** Reads the shipped registry once per process. An invalid registry prevents studio startup. */
 export function loadStudioStageRegistry(): StudioStageRegistry {
-  return (cachedRegistry ??= readStudioStageRegistry(STUDIO_CONTRACTS));
+  return (cachedRegistry ??= readStudioStageRegistry(STUDIO_CONTRACTS, join(packRoot(), "content")));
 }

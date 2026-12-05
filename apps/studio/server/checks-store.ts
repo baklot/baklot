@@ -1,6 +1,6 @@
 import { createHash } from "node:crypto";
 import { readFile, readdir } from "node:fs/promises";
-import { join, resolve } from "node:path";
+import { join } from "node:path";
 import { IsolatedMediaClient, type IsolatedMediaClientOptions } from "../../../packages/bridge/src/isolated-media.ts";
 import type { ArtifactDigest } from "../../../packages/core/src/domain.ts";
 import type { GcsStorageDriver } from "../../../packages/core/src/gcs-driver.ts";
@@ -12,6 +12,7 @@ import type { StudioGateRelease } from "../../../packages/core/src/studio/gate-r
 import type { StateDatabase } from "../../../packages/pipeline/src/hosted/production-state.ts";
 import { studioDigest } from "../../../packages/pipeline/src/hosted/studio/contract.ts";
 import type { StudioCheckSources } from "../../../packages/pipeline/src/hosted/studio/control-sets.ts";
+import { packControlsDir, studioPackControlsDir } from "../../../packages/pipeline/src/hosted/studio/pack/controls.ts";
 import type { StudioMediaStore } from "../../../packages/pipeline/src/hosted/studio/media-ports.ts";
 import type { StudioMeasurePort } from "../../../packages/pipeline/src/hosted/studio/instruments/media/port.ts";
 import { STUDIO_MAX_CLOCK_SKEW_MS } from "./clock.ts";
@@ -23,10 +24,6 @@ import { accountPath, type StudioAccountRecord } from "./identity.ts";
 
 export const STUDIO_CHECKS_MAX_BYTES = 256 * 1024 * 1024;
 export const STUDIO_CHECKS_ARTIFACT_PREFIX = "store-v2";
-export const STUDIO_CHECKS_CANDIDATES = resolve(import.meta.dir, "../../../manifests/studio-controls/candidates");
-export const STUDIO_CHECKS_RELEASED = resolve(import.meta.dir, "../../../manifests/studio-controls/media");
-export const STUDIO_CHECKS_CONFIRMATIONS = resolve(import.meta.dir, "../../../manifests/studio-controls/confirmations");
-export const STUDIO_CHECKS_CONFIRMERS = resolve(import.meta.dir, "../../../manifests/studio-controls/confirmers.json");
 const FILE = /^([a-z][a-z0-9-]*)\.(document|image|photoreal|cel_animation|audio)\.json$/;
 const DIGEST = /^sha256:[a-f0-9]{64}$/;
 
@@ -72,6 +69,8 @@ export interface StudioChecksStoreOptions {
  readonly candidatesDir?: string;
  readonly releasedDir?: string;
  readonly confirmationsDir?: string;
+ /** The pack whose `controls/` the defaults resolve under. The linked pack when absent. */
+ readonly packRoot?: string;
  readonly confirmers?: unknown;
 }
 
@@ -105,13 +104,15 @@ export function createStudioChecksRuntime(
 }
 
 export function createStudioChecksStore(options: StudioChecksStoreOptions): StudioChecksStore {
- const candidatesDir = options.candidatesDir ?? STUDIO_CHECKS_CANDIDATES;
- const releasedDir = options.releasedDir ?? (options.candidatesDir === undefined ? STUDIO_CHECKS_RELEASED : join(candidatesDir, "__no_released__"));
- const confirmationsDir = options.confirmationsDir ?? (options.candidatesDir === undefined ? STUDIO_CHECKS_CONFIRMATIONS : join(candidatesDir, "__no_confirmations__"));
+ let controls: string | undefined;
+ const controlsRoot = (): string => controls ??= options.packRoot === undefined ? packControlsDir() : studioPackControlsDir(options.packRoot);
+ const candidatesDir = options.candidatesDir ?? join(controlsRoot(), "candidates");
+ const releasedDir = options.releasedDir ?? (options.candidatesDir === undefined ? join(controlsRoot(), "media") : join(candidatesDir, "__no_released__"));
+ const confirmationsDir = options.confirmationsDir ?? (options.candidatesDir === undefined ? join(controlsRoot(), "confirmations") : join(candidatesDir, "__no_confirmations__"));
  const artifact = new GcsArtifactStore({ bucket: options.bucket, storageDriver: options.driver, localCacheDir: options.cacheDir, prefix: STUDIO_CHECKS_ARTIFACT_PREFIX, immutableWrites: true, ...(options.cache === undefined ? {} : { cache: options.cache }) });
  const confirmers = async (): Promise<unknown> => {
   if (options.confirmers !== undefined) return options.confirmers;
-  try { return JSON.parse(await readFile(STUDIO_CHECKS_CONFIRMERS, "utf8")); }
+  try { return JSON.parse(await readFile(join(controlsRoot(), "confirmers.json"), "utf8")); }
   catch (error) { if (error instanceof SyntaxError || (error instanceof Error && "code" in error && error.code === "ENOENT")) return null; throw error; }
  };
  const promoted = async (instrument: string, medium: string): Promise<Uint8Array | null> => {

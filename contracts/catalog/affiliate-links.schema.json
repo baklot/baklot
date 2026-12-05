@@ -1,0 +1,32 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://backlot.local/contracts/catalog/affiliate-links.schema.json",
+  "title": "Provider affiliate links",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["schemaVersion", "links"],
+  "properties": {
+    "schemaVersion": { "const": 1 },
+    "links": {
+      "type": "object",
+      "description": "The map is open because its keys are provider ids; each provider must appear, checked by the registry test.",
+      "propertyNames": { "$ref": "https://backlot.local/contracts/studio/common.schema.json#/$defs/providerId" },
+      "additionalProperties": {
+        "anyOf": [
+          { "type": "null" },
+          {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["link", "program", "enrolledOn"],
+            "properties": {
+              "link": { "type": "string", "pattern": "^https://" },
+              "program": { "$ref": "https://backlot.local/contracts/studio/common.schema.json#/$defs/nonEmptyString" },
+              "enrolledOn": { "$ref": "https://backlot.local/contracts/studio/common.schema.json#/$defs/date" },
+              "attribution": { "$ref": "https://backlot.local/contracts/studio/common.schema.json#/$defs/nonEmptyString" }
+            }
+          }
+        ]
+      }
+    }
+  }
+}

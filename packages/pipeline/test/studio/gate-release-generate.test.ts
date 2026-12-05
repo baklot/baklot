@@ -56,7 +56,7 @@ const BASE_INPUT = repoInput();
 const BASE: StudioGateRelease = buildGateRelease(BASE_INPUT);
 const RELEASE_SCHEMA = "contracts/studio/gate-release.schema.json";
 const BOARD_SOURCE = "packages/pipeline/src/hosted/studio/instruments/board-index.ts";
-const BOARD_MANIFEST = "manifests/studio-controls/board-index.json";
+const BOARD_MANIFEST = "packs/house/controls/board-index.json";
 const PICTURE = ["bridge-continuity-composite", "container-facts-ffprobe", "passage-join-instruments", "shot-inspection", "still-decode-dimensions", "still-forbidden-text", "still-plate-state", "technique-starts-on-still"]; // W2-MEASURE picture slice
 const SOUND_INSTRUMENTS = ["audio-cohesion-rendered-mix", "audio-duration-transcript-continuity", "loudness-measured", "narration-overlap", "score-duration-continuity", "sound-duration-continuity"];
 const DELIVERY = ["archive-matches-request", "caption-timing-vs-narration-cues", "claim-integrity", "conformance-to-locked-edit", "edit-validity-buildtimeline", "package-inspection"];
@@ -594,7 +594,7 @@ describe("confirmation-bound release arming", () => {
  const instrument = "still-decode-dimensions";
  const medium = "image";
  const mediaFile = `${MEDIA_CONTROLS_DIR}/${instrument}.${medium}.json`;
- const confirmFile = `manifests/studio-controls/confirmations/${instrument}.${medium}.json`;
+ const confirmFile = `packs/house/controls/confirmations/${instrument}.${medium}.json`;
  const media = BASE_INPUT.mediaControls.find((item) => item.file === mediaFile);
  if (media === undefined) throw new Error(`missing fixture ${mediaFile}`);
  const digest = (value: Uint8Array): string => `sha256:${createHash("sha256").update(value).digest("hex")}`;
@@ -674,7 +674,7 @@ describe("confirmation-bound release arming", () => {
    return {
     ...BASE_INPUT,
     mediaControls: [...BASE_INPUT.mediaControls, { file: `${MEDIA_CONTROLS_DIR}/${fixture.instrument}.${fixture.medium}.json`, bytes }],
-    confirmations: [{ file: `manifests/studio-controls/confirmations/${fixture.instrument}.${fixture.medium}.json`, bytes: Buffer.from(JSON.stringify(record)) }],
+    confirmations: [{ file: `packs/house/controls/confirmations/${fixture.instrument}.${fixture.medium}.json`, bytes: Buffer.from(JSON.stringify(record)) }],
    };
   };
   const armed = buildGateRelease(setup(manifest, ["text"])).instruments["still-forbidden-text"];
@@ -685,7 +685,7 @@ describe("confirmation-bound release arming", () => {
  }, 30_000);
 
  test("refuses promotion of the real still candidate when it drops size", () => {
-  const file = resolve(REPO_ROOT, "manifests/studio-controls/candidates/still-decode-dimensions.image.json");
+  const file = resolve(REPO_ROOT, "packs/house/controls/candidates/still-decode-dimensions.image.json");
   const candidate = readFileSync(file);
   const files = BASE_INPUT.mediaControls.map((item) => item.file === mediaFile ? { ...item, bytes: candidate } : item);
   expect(() => buildGateRelease({ ...BASE_INPUT, mediaControls: files })).toThrow("still-decode-dimensions.image: size");
@@ -709,7 +709,7 @@ describe("confirmation-bound release arming", () => {
   const commit = "f".repeat(40);
   const git = (args: readonly string[]): string => {
    if (args[0] === "rev-parse") return commit;
-   if (args[0] === "ls-tree" && args.includes(COVERAGE_FLOOR_PATH)) return "";
+   if (args[0] === "ls-tree" && (args.includes(COVERAGE_FLOOR_PATH) || args.includes("contracts/studio/coverage-floor.json"))) return "";
    if (args[0] === "ls-tree") return `${BASE_INPUT.mediaControls.map((item) => item.file).join("\0")}\0`;
    if (args[0] === "show") {
     const path = args[1]?.slice(commit.length + 1);
@@ -727,11 +727,41 @@ describe("confirmation-bound release arming", () => {
   expect(() => floorAtRef("base", (args) => args[0] === "show" ? "not-json" : git(args))).toThrow("invalid base media set");
  });
 
+ test("a base commit from before the controls moved into the pack is read where it kept them", () => {
+  const commit = "e".repeat(40);
+  const legacy = (file: string): string => file.replace("packs/house/controls/", "manifests/studio-controls/");
+  const media = BASE_INPUT.mediaControls.map((item) => ({ ...item, file: legacy(item.file) }));
+  const floor = JSON.stringify(BASE_INPUT.coverageFloor);
+  const gitWithFloor = (args: readonly string[]): string => {
+   if (args[0] === "rev-parse") return commit;
+   if (args[0] === "ls-tree") return args.includes("contracts/studio/coverage-floor.json") ? "contracts/studio/coverage-floor.json\n" : "";
+   if (args[0] === "show" && args[1] === `${commit}:contracts/studio/coverage-floor.json`) return floor;
+   throw new Error("unexpected git command");
+  };
+  expect(floorAtRef("base", gitWithFloor)).toEqual({ floor: parseCoverageFloor(BASE_INPUT.coverageFloor) });
+  const gitWithoutFloor = (args: readonly string[]): string => {
+   if (args[0] === "rev-parse") return commit;
+   if (args[0] === "ls-tree" && args.includes("--name-only") && args.includes("-z")) {
+    return args.includes("manifests/studio-controls/media") ? `${media.map((item) => item.file).join("\0")}\0` : "";
+   }
+   if (args[0] === "ls-tree") return "";
+   if (args[0] === "show") {
+    const item = media.find((candidate) => `${commit}:${candidate.file}` === args[1]);
+    if (item === undefined) throw new Error("unreadable base object");
+    return Buffer.from(item.bytes).toString("utf8");
+   }
+   throw new Error("unexpected git command");
+  };
+  const base = floorAtRef("base", gitWithoutFloor);
+  expect(base.floor).toBeNull();
+  expect(base.media).toEqual(mediaCoverage(BASE_INPUT.mediaControls));
+ });
+
  test("coverageGaps names the floor checks a manifest lacks with a good and a bad example", () => {
   const floor = parseCoverageFloor(BASE_INPUT.coverageFloor);
   const committed = JSON.parse(Buffer.from(media.bytes).toString("utf8")) as { instrument: string; medium: string; controls: { check: string; expect: string }[] };
   expect(coverageGaps(floor, committed)).toEqual([]);
-  const candidate = JSON.parse(readFileSync(resolve(REPO_ROOT, "manifests/studio-controls/candidates/still-decode-dimensions.image.json"), "utf8")) as typeof committed;
+  const candidate = JSON.parse(readFileSync(resolve(REPO_ROOT, "packs/house/controls/candidates/still-decode-dimensions.image.json"), "utf8")) as typeof committed;
   expect(coverageGaps(floor, candidate)).toEqual(["size"]);
   const onlyGood = { ...committed, controls: committed.controls.filter((control) => control.check !== "blank" || control.expect === "pass") };
   expect(coverageGaps(floor, onlyGood)).toEqual(["blank"]);
@@ -739,8 +769,8 @@ describe("confirmation-bound release arming", () => {
   expect(coverageGaps(floor, { ...committed, instrument: "no-such-instrument", controls: [] })).toEqual([]);
  });
 
- test("the committed floor sits where the studio image copies it and is read from there", () => {
-  expect(COVERAGE_FLOOR_PATH).toBe("contracts/studio/coverage-floor.json");
+ test("the committed floor sits in the house pack's content, where the engine reads it", () => {
+  expect(COVERAGE_FLOOR_PATH).toBe("packs/house/content/coverage-floor.json");
   expect(parseCoverageFloor(JSON.parse(readFileSync(resolve(REPO_ROOT, COVERAGE_FLOOR_PATH), "utf8")))).toEqual(parseCoverageFloor(BASE_INPUT.coverageFloor));
  });
 });

@@ -7,6 +7,7 @@ import { STUDIO_TECHNIQUE_SCHEMA_SHA256, validateStudioTechnique } from "../../s
 import { STUDIO_GUARANTEES_SCHEMA_SHA256, validateStudioGuarantees } from "../../src/studio/guarantees.ts";
 import { STUDIO_RENDER_JOB_SCHEMA_SHA256, validateStudioRenderJob, validateStudioRenderOutcome } from "../../src/studio/render-job.ts";
 import { STUDIO_TECHNIQUE_RUN_SCHEMA_SHA256, validateStudioTechniqueRun } from "../../src/studio/technique-run.ts";
+import { readHouseContent } from "../house-pack.ts";
 import { readJson, repoPath } from "./harness.ts";
 import { runMirrorAgreement, zodMirror } from "./mirror-agreement.ts";
 
@@ -175,7 +176,7 @@ describe("studio tool and technique records", () => {
     expect(byId("whisper/vad-speech-segments")).toEqual(["whisper-vad-speech-segments", "-vm", "/opt/whisper/ggml-silero-v5.1.2.bin", "-f", "in.wav", "-np"]);
   });
   test("frame match names its instrument and stays distinct from admission", () => {
-    const result = validateStudioGuarantees(readJson("contracts/studio/guarantees.json"));
+    const result = validateStudioGuarantees(readHouseContent("guarantees.json"));
     if (!result.valid) throw new Error(JSON.stringify(result.failures));
     expect(result.value.guarantees["starts-on-still"].says).toBe("The shot starts on the still you approved.");
     expect(result.value.guarantees["starts-on-still"].checkedBy).toEqual({ kind: "instrument", id: "technique-starts-on-still" });

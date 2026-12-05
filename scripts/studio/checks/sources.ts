@@ -3,7 +3,7 @@ import { join, resolve } from "node:path";
 import { mediaControlsSchema, type StudioMediaControls } from "../../../packages/core/src/studio/media-controls.ts";
 import { buildGateRelease, repoInput, REPO_ROOT } from "../gate-release.ts";
 
-export const CANDIDATES_DIR = resolve(REPO_ROOT, "manifests/studio-controls/candidates");
+export const CANDIDATES_DIR = resolve(REPO_ROOT, "packs/house/controls/candidates");
 export const EXAMPLES_DIR = resolve(REPO_ROOT, ".backlot/studio-checks");
 
 export type CheckSet = {

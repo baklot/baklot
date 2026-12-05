@@ -8,6 +8,7 @@
  * itself and passes them to the oracle, which imports nothing.
  */
 import { readFileSync } from "node:fs";
+import { composedHouseGraph } from "../../../../core/test/house-pack.ts";
 import { buildStudioBindingState } from "../../../src/hosted/studio/binding-state.ts";
 import { AUDIO_UNIT, CUT_UNIT, INTENT_UNIT, STUDIO_UNIT_GATES, shotUnit, type StudioBindingState, type StudioUnitRef, type StudioGateBindingResult } from "../../../src/hosted/studio/contract.ts";
 import { studioArtifactInputDigest, studioGateBinding } from "../../../src/hosted/studio/graph.ts";
@@ -25,10 +26,10 @@ import {
 import { applyMutation, planMutations, type MutationPlan, type ParityFixture, type Unperturbable } from "./perturb.ts";
 import { withQualified, type ProduceContext } from "./produce-state.ts";
 
-const GRAPH_FILE = new URL("../../../../../contracts/studio-dependency-graph.json", import.meta.url);
 const COMPILE_MAP_FILE = new URL("../../../../../contracts/studio/plan-compile-map.json", import.meta.url);
 
-export const ORACLE_GRAPH = JSON.parse(readFileSync(GRAPH_FILE, "utf8")) as OracleGraph;
+/** The base graph file joined to the house pack's instrument evidence: the graph the engine runs under the house pack. */
+export const ORACLE_GRAPH = composedHouseGraph() as OracleGraph;
 export const ORACLE_COMPILE_MAP = JSON.parse(readFileSync(COMPILE_MAP_FILE, "utf8")) as OracleCompileMap;
 
 /** The five film intent gates (DISPATCH section 8, S9). */

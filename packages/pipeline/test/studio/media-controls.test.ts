@@ -12,7 +12,7 @@ import { workerMeasurePort } from "./fixtures/worker-measure-port.ts";
 
 /**
  * The media checks against their own examples (W2-MEASURE). Every example of every manifest under
- * manifests/studio-controls/media/ runs through its instrument's registry operation and the real inspection worker: a known good
+ * packs/house/controls/media/ runs through its instrument's registry operation and the real inspection worker: a known good
  * example passes its check, and a known bad one fails it with the reason the manifest names. A check with only one kind of
  * example proves nothing, so each check a tool measures must have both. The manifests and files are made by the scripts that
  * name themselves in each example's provenance. The release generator carries a set's digest only when it is whole
@@ -24,7 +24,7 @@ import { workerMeasurePort } from "./fixtures/worker-measure-port.ts";
  */
 
 const ROOT = resolve(import.meta.dir, "../../../..");
-const MEDIA = join(ROOT, "manifests/studio-controls/media");
+const MEDIA = join(ROOT, "packs/house/controls/media");
 const FILES = join(MEDIA, "files");
 const SPEECH_CHECKS: readonly string[] = ["words", "lines"];
 const hasSpeechModels = existsSync(join(homedir(), ".cache/whisper-models/ggml-large-v3-turbo-q5_0.bin")) && existsSync(join(homedir(), ".cache/whisper/ggml-silero-v5.1.2.bin"))

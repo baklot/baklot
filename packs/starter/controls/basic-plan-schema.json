@@ -1,0 +1,39 @@
+{
+  "schemaVersion": 1,
+  "instrument": "basic-plan-schema",
+  "medium": "document",
+  "controls": [
+    {
+      "id": "valid-audio",
+      "label": "Valid fictional audio plan",
+      "expect": "pass",
+      "input": {
+        "medium": "audio",
+        "plan": {
+          "schemaVersion": 1,
+          "medium": "audio",
+          "title": "Harbor at dawn",
+          "brief": "A short fictional scene.",
+          "canonVersion": "sha256:0000000000000000000000000000000000000000000000000000000000000000",
+          "sampleRate": 48000,
+          "durationEnvelope": { "minSamples": 48000, "maxSamples": 96000 },
+          "cast": [{ "id": "narrator", "name": "Narrator", "role": "narrator", "voiceId": "synthetic" }],
+          "recordings": [{ "id": "opening", "order": 1, "segmentId": "scene", "where": "A fictional harbor", "speakerIds": ["narrator"], "lineIds": [], "targetSamples": 48000 }],
+          "lines": [],
+          "prohibitions": [],
+          "contractDocuments": [],
+          "deliverables": []
+        }
+      },
+      "provenance": { "class": "synthetic", "sources": ["authored for this starter pack"] }
+    },
+    {
+      "id": "invalid-audio",
+      "label": "Audio plan missing required fields",
+      "expect": "not_pass",
+      "reason": "sampleRate",
+      "input": { "medium": "audio", "plan": { "schemaVersion": 1, "medium": "audio" } },
+      "provenance": { "class": "synthetic", "sources": ["authored for this starter pack"] }
+    }
+  ]
+}

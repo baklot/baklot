@@ -4,8 +4,8 @@ import { canonicalDigest, expectRejected, readJson, repoPath, runFixtureDirector
 
 /** Section 4, slice E: the provider catalog entry (09 section 2.1). Fixtures and the schema are proven by the harness. */
 
-const SCHEMA = "contracts/provider-catalog/entry.schema.json";
-const FIXTURES = "contracts/provider-catalog/entry";
+const SCHEMA = "contracts/catalog/entry.schema.json";
+const FIXTURES = "contracts/catalog/entry";
 const COMMON = "contracts/studio/common.schema.json";
 const ID = schemaIdOf(SCHEMA);
 

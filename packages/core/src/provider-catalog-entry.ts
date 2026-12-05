@@ -4,14 +4,14 @@ import { priceUnitSchema, type PriceUnit } from "./studio/common.ts";
 
 /**
  * The provider catalog entry (studio-application phase E, DISPATCH.md section 4.3, contract A; 09 section 2.1).
- * The schema is contracts/provider-catalog/entry.schema.json. This mirror is hand-written and pinned to the schema's
+ * The schema is contracts/catalog/entry.schema.json. This mirror is hand-written and pinned to the schema's
  * bytes by BACKLOT_PROVIDER_CATALOG_ENTRY_SCHEMA_SHA256; the mirror test checks the pin.
  *
  * Every fact is either a sourced value or unknown. A capability is never a bare boolean. A model without a sourced
  * start-frame fact is not eligible for a generated shot, whose video must start from its approved still.
  */
 
-export const BACKLOT_PROVIDER_CATALOG_ENTRY_SCHEMA_SHA256 = "5cda82317b62faea87215dce55d75cea5ec8e8af367407badaad991908dbc311";
+export const BACKLOT_PROVIDER_CATALOG_ENTRY_SCHEMA_SHA256 = "f0a8c6ce33715a5a49babcc0e6ffdd47f84af1a7d8a9936f4fc9bc04ba39f899";
 
 /** The capability names, in schema order (the modelCapability enum of common.schema.json). */
 export const MODEL_CAPABILITIES = [

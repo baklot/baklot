@@ -632,7 +632,7 @@ describe("Checks screens in the browser", () => {
  * inspection worker, and accepts it with the virtual passkey. The routes, the store and the worker are the studio's own.
  */
 describe("Checks on the local stack", () => {
-  const CONTROLS = path.join(here, "../../../manifests/studio-controls/media");
+  const CONTROLS = path.join(here, "../../../packs/house/controls/media");
   const STILL_SET = "still-decode-dimensions.image.json";
   let stack: StudioLocalStack;
   let session: BrowserSession;

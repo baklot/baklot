@@ -1,0 +1,56 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://backlot.local/contracts/catalog/providers.schema.json",
+  "title": "Provider records",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["schemaVersion", "providers"],
+  "properties": {
+    "schemaVersion": { "const": 1 },
+    "providers": {
+      "type": "object",
+      "description": "The provider map is open because its keys are provider ids; its keys and values are validated below.",
+      "propertyNames": { "$ref": "https://backlot.local/contracts/studio/common.schema.json#/$defs/providerId" },
+      "additionalProperties": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["name", "summary", "site", "signUp", "keysPage", "priceIndexRoutes"],
+        "properties": {
+          "name": { "$ref": "https://backlot.local/contracts/studio/common.schema.json#/$defs/nonEmptyString" },
+          "summary": { "$ref": "https://backlot.local/contracts/studio/common.schema.json#/$defs/nonEmptyString" },
+          "site": { "$ref": "https://backlot.local/contracts/catalog/providers.schema.json#/$defs/urlFact" },
+          "signUp": { "$ref": "https://backlot.local/contracts/catalog/providers.schema.json#/$defs/urlFact" },
+          "keysPage": { "$ref": "https://backlot.local/contracts/catalog/providers.schema.json#/$defs/urlFact" },
+          "priceIndexRoutes": {
+            "type": "array",
+            "uniqueItems": true,
+            "items": { "$ref": "https://backlot.local/contracts/studio/common.schema.json#/$defs/nonEmptyString" }
+          }
+        }
+      }
+    }
+  },
+  "$defs": {
+    "urlFact": {
+      "oneOf": [
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["value", "source"],
+          "properties": {
+            "value": { "type": "string", "pattern": "^https://" },
+            "source": {
+              "$ref": "https://backlot.local/contracts/studio/common.schema.json#/$defs/factSource",
+              "type": "object",
+              "description": "The common source closes the properties; provider pages cannot use the price index as a source.",
+              "additionalProperties": true,
+              "properties": { "kind": { "not": { "const": "price_index" } } }
+            },
+            "parserVersion": { "$ref": "https://backlot.local/contracts/studio/common.schema.json#/$defs/nonEmptyString" }
+          }
+        },
+        { "$ref": "https://backlot.local/contracts/studio/common.schema.json#/$defs/unknownFact" }
+      ]
+    }
+  }
+}

@@ -7,7 +7,7 @@
         "docs/plans/studio-application/phase-d/DISPATCH.md section 4 L53 (document controls only; media controls are not document controls)"
       ],
       "assumptions": [
-        "One change from valid-board-index.json: medium is image. A media control never lives under manifests/studio-controls/."
+        "One change from valid-board-index.json: medium is image. A media control never lives in the pack's top-level controls/ folder; it lives under controls/media/."
       ],
       "dropped": [],
       "rejects": {

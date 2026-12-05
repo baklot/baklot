@@ -14,7 +14,7 @@ import { STUDIO_INSTRUMENTS } from "../../src/hosted/studio/instruments/index.ts
 import { documentControlsSchema, runDocumentControls } from "../../src/hosted/studio/instruments/controls.ts";
 import { STUDIO_ADMISSION, STUDIO_MEDIA_ACTION_FORMAT, STUDIO_MEDIA_ACTION_KIND, STUDIO_STATE_FORMAT } from "../../src/hosted/studio/kind.ts";
 
-const MANIFESTS = new URL("../../../../manifests/studio-controls/", import.meta.url);
+const MANIFESTS = new URL("../../../../packs/house/controls/", import.meta.url);
 const ADDRESS = { accountId: "voice-continuity-account", productionId: "voice-continuity-film" };
 const DEPS = { isProven: () => true };
 const VOICE = { provider: "elevenLabs", voiceId: "narrator-voice", settings: { stability: 0.6, style: { warm: true } } };
@@ -98,7 +98,7 @@ describe("voice continuity over the binding state", () => {
 
 describe("document and candidate controls", () => {
  test("the real registry runs each good, bad and unavailable document control", () => {
-  const file = "manifests/studio-controls/voice-continuity.json";
+  const file = "packs/house/controls/voice-continuity.json";
   const json = JSON.parse(readFileSync(new URL("voice-continuity.json", MANIFESTS), "utf8"));
   const manifest = documentControlsSchema.parse(json);
   const entry = STUDIO_INSTRUMENTS["voice-continuity"];

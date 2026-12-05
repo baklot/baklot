@@ -1,0 +1,20 @@
+{
+  "schemaVersion": 1,
+  "baseSha256": "ce6c3e891b67f4d6692894f8825df93d2ff12f64e10858a9a696b722dfe56c12",
+  "nodes": [
+    {
+      "afterBase": 0,
+      "node": {
+        "station": "shot-plan",
+        "unitKind": "intent",
+        "unit": "intent",
+        "gate": "plan",
+        "instrument": "basic-plan-schema",
+        "authority": "instrument",
+        "decides": "required",
+        "media": ["document"],
+        "inputs": [{ "selector": "production-plan", "edge": "binds" }]
+      }
+    }
+  ]
+}

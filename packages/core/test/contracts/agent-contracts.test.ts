@@ -9,6 +9,7 @@ import {
   validateStudioAgentCandidate, validateStudioAgentRead, validateStudioAgentWorkRecord,
 } from "../../src/studio/agent-work.ts";
 import { validateStudioStageDefinition } from "../../src/studio/stage.ts";
+import { readHouseContent } from "../house-pack.ts";
 import { readJson, validatorFor, type Mirror } from "./harness.ts";
 import { runMirrorAgreement, zodMirror } from "./mirror-agreement.ts";
 
@@ -83,7 +84,7 @@ describe("agent contract context", () => {
 
   test("the audio task arm matches the schema and rejects malformed overrides", () => {
     const validate = validatorFor("https://backlot.local/contracts/studio/agent-task.schema.json");
-    const parsed = validateStudioAgentTask(readJson("contracts/studio/agent-tasks/shot-plan.json"));
+    const parsed = validateStudioAgentTask(readHouseContent("agent-tasks", "shot-plan.json"));
     if (!parsed.valid || !parsed.value.media?.audio.make) throw new Error("invalid audio task fixture");
     const task = parsed.value;
     const audio = task.media!.audio;

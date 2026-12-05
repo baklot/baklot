@@ -1,0 +1,54 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://backlot.local/contracts/catalog/catalog-lock.schema.json",
+  "title": "Provider catalog lock",
+  "description": "The lock a pack carries beside its catalog: the catalog revision, and a pin (sha256 over the exact bytes) for each schema, each input and each catalog file. scripts/catalog/lock.ts writes and checks it. Schemas are keyed by the engine's repository path; inputs and catalog files by path relative to the pack's catalog folder. A pack that ships no provider pins zero catalog files: an empty catalog is stated by the lock, never implied by a missing one.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["schemaVersion", "catalogRevision", "generator", "schemas", "inputs", "files"],
+  "properties": {
+    "schemaVersion": {
+      "const": 1
+    },
+    "catalogRevision": {
+      "$ref": "https://backlot.local/contracts/studio/common.schema.json#/$defs/digest"
+    },
+    "generator": {
+      "const": "scripts/catalog/lock.ts"
+    },
+    "schemas": {
+      "$ref": "https://backlot.local/contracts/catalog/catalog-lock.schema.json#/$defs/pins"
+    },
+    "inputs": {
+      "$ref": "https://backlot.local/contracts/catalog/catalog-lock.schema.json#/$defs/pins"
+    },
+    "files": {
+      "$ref": "https://backlot.local/contracts/catalog/catalog-lock.schema.json#/$defs/filePins"
+    }
+  },
+  "$defs": {
+    "pins": {
+      "type": "object",
+      "description": "Pins keyed by path. Each value is the sha256 of the file's exact bytes.",
+      "minProperties": 1,
+      "propertyNames": {
+        "type": "string",
+        "pattern": "^[A-Za-z0-9_./-]+$"
+      },
+      "additionalProperties": {
+        "$ref": "https://backlot.local/contracts/studio/common.schema.json#/$defs/digest"
+      }
+    },
+    "filePins": {
+      "type": "object",
+      "description": "Pins of the catalog files, keyed `catalog/<provider>.json`. May be empty: the catalog then holds no provider.",
+      "propertyNames": {
+        "type": "string",
+        "pattern": "^[A-Za-z0-9_./-]+$"
+      },
+      "additionalProperties": {
+        "$ref": "https://backlot.local/contracts/studio/common.schema.json#/$defs/digest"
+      }
+    }
+  }
+}

@@ -63,7 +63,7 @@ import { lgCandidate, makeLGMedia, L_G_INSTRUMENT, L_G_MEDIUM } from "../l-g-med
 export const name = "l-g";
 
 const exec = promisify(execFile);
-const CONTROLS = new URL("../../../../manifests/studio-controls/", import.meta.url);
+const CONTROLS = new URL("../../../../packs/house/controls/", import.meta.url);
 const TAKE_FRAMES = 48;
 /** What the three generated shots are measured against: the medium that picks a take's control set, and the text and track declarations. */
 const MEASURES: Json = { medium: "photoreal", renderStyle: "natural light on a studio floor", forbidText: true, clauses: [], tracks: [] };
@@ -388,7 +388,7 @@ export async function run(_stack: LaneStack): Promise<readonly string[]> {
       requireThat(entry !== undefined && entry.kind !== "media", `${instrument} is not a registered document instrument`);
       const file = entry.controlsFile;
       const json: unknown = JSON.parse(await readFile(new URL(file, CONTROLS), "utf8"));
-      const outcome = runDocumentControls([{ file: `manifests/studio-controls/${file}`, json }], deps).files.find((item) => item.instrument === instrument);
+      const outcome = runDocumentControls([{ file: `packs/house/controls/${file}`, json }], deps).files.find((item) => item.instrument === instrument);
       requireThat(outcome?.met === true, `${instrument} missed an example: ${JSON.stringify(outcome?.controls.filter((control) => !control.met))}`);
       const manifest = documentControlsSchema.parse(json);
       // A control's reason reads "gate_failed: <check>[: <code>]: <detail>"; the failure it names is the check, and the code when it has one.

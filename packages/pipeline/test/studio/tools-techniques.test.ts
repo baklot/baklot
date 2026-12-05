@@ -9,11 +9,10 @@ import { loadStudioToolRegistry, readStudioToolRegistry, studioRepeatedInput, st
 import { buildStudioTechniqueRegistry, loadStudioTechniqueRegistry, selectTechnique, studioGuaranteeStatus, type StudioTechniqueAvailability, type StudioTechniqueJob, type StudioTechniqueResult } from "../../src/hosted/studio/techniques.ts";
 import { readStudioTechniqueRun, runTechnique, studioTechniqueRunCurrent } from "../../src/hosted/studio/technique-runner.ts";
 import { ADDRESS, countingWrites, runtimeOver } from "./fixtures/change-harness.ts";
+import { readHouseContent } from "../../../core/test/house-pack.ts";
 
-const root = fileURLToPath(new URL("../../../../contracts/studio/", import.meta.url));
-const read = (path: string): unknown => JSON.parse(readFileSync(join(root, path), "utf8")) as unknown;
 const tools = loadStudioToolRegistry();
-const guarantees = read("guarantees.json");
+const guarantees = readHouseContent("guarantees.json");
 const roles = new Set(["brand", "editor", "art-director"]);
 const availability: StudioTechniqueAvailability = { toolAvailable: () => true, modelPrice: async () => ({ kind: "priced", totalMicros: 0 }) };
 function technique(id: string, kind: "tools_only" | "with_model", extra = false): StudioTechnique {

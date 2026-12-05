@@ -1,0 +1,15 @@
+{
+  "gate": {
+    "schemaVersion": 1,
+    "graphSha256": "4fef451f3af63ac3569f804f1aa58fff6532cf12c77b2f04123a533650203248",
+    "instruments": {
+      "basic-plan-schema": {
+        "implementationDigest": "sha256:3e9d0392220aee07c9b81b6347be7260b291fb54ac7fd51242a96ce664866bc1",
+        "controls": {
+          "document": "sha256:9164fefe89e72ab15a4afaceae71ac68bd49aa293cb957a031f4e16df72533a5"
+        }
+      }
+    }
+  },
+  "techniqueImplementationDigests": {}
+}
