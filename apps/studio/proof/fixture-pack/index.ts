@@ -4,7 +4,7 @@ import { tmpdir } from "node:os";
 import { resolve, join } from "node:path";
 import { hostedContentDigest } from "../../../../packages/pipeline/src/hosted/intent.ts";
 import { writePackLink } from "../../../../scripts/pack/link.ts";
-import { audioCatalogFiles, fixtureEvidence, fixtureRelease, mediaCatalogFiles, textCatalogFile } from "./data.ts";
+import { audioCatalogFiles, fixtureEvidence, fixtureManifest, fixtureRelease, mediaCatalogFiles, textCatalogFile } from "./data.ts";
 
 function copyTree(source: string, destination: string): void {
  mkdirSync(destination, { recursive: true });
@@ -22,6 +22,7 @@ export function createFixturePack(): { root: string; cleanup: () => void } {
  try {
   const pack = join(temporary, "pack");
   copyTree(resolve(repo, "packs/starter"), pack);
+  writeFileSync(join(pack, "pack.json"), `${JSON.stringify(fixtureManifest, null, 2)}\n`);
   writeFileSync(join(pack, "content/evidence.json"), `${JSON.stringify(fixtureEvidence, null, 2)}\n`);
   // t2-s1: give the synthetic sound-only production its editorial makers.
   for (const stage of ["mix", "titles-captions"]) {
@@ -56,7 +57,7 @@ export function createFixturePack(): { root: string; cleanup: () => void } {
   lock.catalogRevision = hostedContentDigest({ schemaVersion: 1, entries });
   lock.files = pins;
   writeFileSync(lockPath, `${JSON.stringify(lock, null, 2)}\n`);
-  writeFileSync(join(pack, "index.ts"), `import { pack as starter } from ${JSON.stringify(resolve(repo, "packs/starter/index.ts"))};\nimport { providerData, renderData } from ${JSON.stringify(resolve(import.meta.dir, "data.ts"))};\nexport const pack = { ...starter, providerData, render: { ...starter.render, ...renderData } };\n`);
+  writeFileSync(join(pack, "index.ts"), `import { pack as starter } from ${JSON.stringify(resolve(repo, "packs/starter/index.ts"))};\nimport { providerData, renderData, fixtureInstruments } from ${JSON.stringify(resolve(import.meta.dir, "data.ts"))};\nexport const pack = { ...starter, providerData, instruments: { ...starter.instruments, ...fixtureInstruments }, render: { ...starter.render, ...renderData } };\n`);
   return { root: pack, cleanup: () => rmSync(temporary, { recursive: true, force: true }) };
  } catch (error) {
   rmSync(temporary, { recursive: true, force: true });
