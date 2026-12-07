@@ -133,7 +133,7 @@ async function sendQuote(stack: StudioLocalStack, session: Session, productionId
 async function writeScript(memory: MemoryStateDatabase, session: Session, productionId: string, artifactId: string, baseRevision: number | null) {
  const source = STUDIO_STARTER.documents.find((item) => item.artifactId === "script");
  if (source === undefined) throw new Error("starter has no script");
- const content = JSON.parse(JSON.stringify(source.content).replace("93 percent", "94 percent")) as Json;
+ const content = JSON.parse(JSON.stringify(source.content).replace("Morning reaches the harbor.", "Evening reaches the harbor.")) as Json;
  await writeStudioArtifact(memory, { lineage: { from: "human_input" },
   accountId: session.accountId, productionId, artifactId, type: "script", baseRevision,
   content, author: { kind: "person", accountId: session.accountId }, origin: "change_request", proposalId: "prop_fixture", summary: "A revised script"
