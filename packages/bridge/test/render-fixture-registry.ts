@@ -2,6 +2,9 @@ import ffmpegFixture from "../../../contracts/studio/tool/valid-ffmpeg.json";
 import transcriptionFixture from "../../../contracts/studio/tool-command-set/valid-transcription.json";
 import reviewCommands from "../../../contracts/studio/tool-commands/l-f.json";
 import passageCommands from "../../../contracts/studio/tool-commands/l-ij.json";
+import agentCommands from "../../../contracts/studio/tool-commands/l-agents.json";
+import assetCommands from "../../../contracts/studio/tool-commands/l-assets.json";
+import productionCommands from "../../../contracts/studio/tool-commands/l-prod.json";
 import { validateStudioTool, type StudioTool } from "../../core/src/studio/tool.ts";
 import type { StudioToolCommand } from "../../core/src/studio/tool-command.ts";
 import type { StudioToolRegistry } from "../../pipeline/src/hosted/studio/tools.ts";
@@ -31,6 +34,9 @@ export function renderFixtureRegistry(): StudioToolRegistry {
   reviewCommands.commands.find((command) => command.id === "review-count") as StudioToolCommand,
   passageCommands.commands[0] as StudioToolCommand,
   transcriptionFixture.commands[0] as StudioToolCommand,
+  ...agentCommands.commands.filter((command) => ["audio-duration", "contact-sheet", "trim", "speed", "crop", "reframe", "colour", "normalize-model"].includes(command.id)) as StudioToolCommand[],
+  ...assetCommands.commands.filter((command) => ["shared-mark-scale", "shared-picture-frame", "shared-product-duration", "shared-product-reference", "shared-product-samples"].includes(command.id)) as StudioToolCommand[],
+  ...productionCommands.commands.filter((command) => ["reel-picture-segment", "reel-audio-segment"].includes(command.id)) as StudioToolCommand[],
  ];
  const tools = [tool, probe, blender, imagemagick, potrace];
  return { tools, commands, byId: Object.fromEntries(tools.map((item) => [item.id, item])), commandsById: Object.fromEntries(commands.map((command) => [`${command.tool}/${command.id}`, command])) };

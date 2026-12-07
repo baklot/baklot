@@ -43,6 +43,21 @@ export const renderData: StudioPackCode["render"] = {
  // t2-w1: synthetic passage render profiles use the test command registry.
  "ffprobe/review-count": { scripts: [] },
  "ffmpeg/passage-still": { scripts: [] },
+ "ffmpeg/shared-mark-scale": { scripts: [] },
+ "ffmpeg/shared-picture-frame": { scripts: [] },
+ "ffprobe/shared-product-duration": { scripts: [] },
+ "ffmpeg/shared-product-reference": { scripts: [] },
+ "ffmpeg/shared-product-samples": { scripts: [] },
+ "ffprobe/audio-duration": { scripts: [] },
+ "ffmpeg/contact-sheet": { scripts: [] },
+ "ffmpeg/trim": { scripts: [] },
+ "ffmpeg/speed": { scripts: [] },
+ "ffmpeg/crop": { scripts: [] },
+ "ffmpeg/reframe": { scripts: [] },
+ "ffmpeg/colour": { scripts: [] },
+ "ffmpeg/reel-picture-segment": { scripts: [] },
+ "ffmpeg/reel-audio-segment": { scripts: [] },
+ "blender/normalize-model": { scripts: [], measuredRefusal: { report: "report", output: "output" }, validateRefusal: (report) => typeof report === "object" && report !== null && "kind" in report && report.kind === "normalize-model" },
  "imagemagick/shared-mark-raster": {
   scripts: [],
   prepare: async (job) => {

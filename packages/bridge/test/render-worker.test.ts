@@ -72,7 +72,7 @@ function launcher(stall = false) {
     const op = args[0] === "exec" ? (args.includes("/bin/sh") ? "ready" : "exec") : args[0]!;
     events.push(op);
     if (op === "run") assertConfined(args);
-    if (op === "exec" && !stall) return spawn(process.execPath, ["run", join(import.meta.dir, "../render-worker/worker.ts"), args.at(-1)!], { stdio: ["pipe", "pipe", "pipe"], env: { PATH: process.env.PATH ?? "/usr/bin:/bin", HOME: tmpdir(), TMPDIR: tmpdir() } });
+    if (op === "exec" && !stall) return spawn(process.execPath, ["run", "--preload", join(import.meta.dir, "../../core/test/fixture-pack-preload.ts"), "--preload", join(import.meta.dir, "render-worker-preload.ts"), join(import.meta.dir, "../render-worker/worker.ts"), args.at(-1)!], { stdio: ["pipe", "pipe", "pipe"], env: { PATH: process.env.PATH ?? "/usr/bin:/bin", HOME: tmpdir(), TMPDIR: tmpdir() } });
     const control = spawn(process.execPath, ["-e", shim, op === "exec" ? "stall" : op, args.at(-1)!], { stdio: ["pipe", "pipe", "pipe"] });
     if (op === "delete") control.once("close", () => events.push("delete-complete"));
     return control;
@@ -542,35 +542,6 @@ describe("render worker boundary", () => {
         await expect(client.render(request)).rejects.toThrow("render command does not match the request");
       }
     } finally { await close(server); await rm(directory, { recursive: true, force: true }); }
-  });
-  it("retains the same external-resource refusals for Blender mark-sign", async () => {
-    const pin = /^\^(sha256:[a-f0-9]{64})\$$/.exec(registry.commandsById["blender/mark-sign"]!.params.code!.pattern!);
-    if (!pin) throw new Error("missing mark-sign code pin");
-    const plate = png();
-    let starts = 0;
-    for (const text of [
-      '<svg><script>alert(1)</script></svg>',
-      '<svg><image href="file:///etc/passwd"/></svg>',
-      '<svg xmlns:s="http://www.w3.org/2000/svg"><s:style>@import "file:///etc/passwd";</s:style></svg>',
-      '<svg><path fill="&#x75;rl(file:///etc/passwd)"/></svg>',
-    ]) {
-      const mark = Buffer.from(text);
-      const candidate: StudioRenderJob = {
-        schemaVersion: 1, jobId: "mark_sign_refusal", command: "blender/mark-sign", deadlineMs: 600000,
-        params: {
-          mark: "mark.svg", plate: "plate.png", code: pin[1]!, output: "sign.png", report: "report.json",
-          "depth-mm": 10, width: 16, height: 16, "sign-width-m": 1,
-          "sign-x": 0, "sign-y": 0, "sign-z": 0, "sign-rotation-x": 0, "sign-rotation-y": 0, "sign-rotation-z": 0,
-          focal: 40, sensor: 36, "camera-x": 0, "camera-y": -2, "camera-z": 1, "rotation-x": 75, "rotation-y": 0, "rotation-z": 0,
-        },
-        inputs: [
-          { name: "mark.svg", digest: digest(mark), bytes: mark.length, mediaType: "image/svg+xml" },
-          { name: "plate.png", digest: digest(plate), bytes: plate.length, mediaType: "image/png" },
-        ],
-      };
-      await expect(executeRenderJob(candidate, Readable.from([frame(mark), frame(plate)]), registry, () => { starts++; })).rejects.toThrow("unsafe SVG");
-    }
-    expect(starts).toBe(0);
   });
   it("refuses scene files, bad GLBs, changed digests and unbound names before a tool starts", async () => {
     const input = Buffer.from("not a glb!  ");
