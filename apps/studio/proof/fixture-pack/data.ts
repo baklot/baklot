@@ -28,6 +28,10 @@ export const renderData: StudioPackCode["render"] = {
  "ffmpeg/image-to-video": { scripts: [] },
  "ffmpeg/transcribe-audio": { scripts: [] },
  "ffmpeg/version": { scripts: [] },
+ // t2-r1: probe command for render-worker request validation.
+ "ffprobe/streams": { scripts: [] },
+ "ffprobe/shared-picture-dimensions": { scripts: [] },
+ "imagemagick/shared-mark-raster": { scripts: [] },
 };
 
 // t2-a1: synthetic checks used by the public Checks and delivery fixtures.
