@@ -199,7 +199,7 @@ export function f1Policy(): StudioPolicySnapshot {
     qualitySampleMinimum: 10,
     maxEvaluationsPerArtifact: 2,
     animaticSound: {
-      music: { model: "suno/chirp-v6", style: "continuous chamber score", negativeTags: "vocals", cueBreaks: [], requestPaddingSeconds: 6, crossfadeFrames: 30, maxAttemptsPerCue: 3 },
+      music: { model: "suno/chirp-v6", style: "plain synthetic bed", negativeTags: "vocals", cueBreaks: [], requestPaddingSeconds: 6, crossfadeFrames: 30, maxAttemptsPerCue: 3 },
       effects: [],
       ambientBeds: [],
     },
