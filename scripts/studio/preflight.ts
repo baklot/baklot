@@ -48,6 +48,7 @@ export interface PreflightDependencies {
   readonly now?: () => number;
   /** The shipped release the check standings are read against; the one this checkout generates when absent. */
   readonly release?: StudioGateRelease;
+  readonly holdWriterInventory?: { readonly protocol: string; readonly writers: readonly string[] };
   readonly open: (project: string, database: string) => Promise<{ readonly db: StateDatabase; close(): Promise<void> }>;
 }
 
@@ -220,7 +221,7 @@ export async function studioPreflight(input: PreflightInput, deps: PreflightDepe
       };
     });
     await read(15, "writer attestation", "studioHold writer attestation", async () => {
-      const matches = await readStudioWriterAttestation(store()) !== null;
+      const matches = await readStudioWriterAttestation(store(), deps.holdWriterInventory) !== null;
       return { level: "INFO", fact: matches ? "the attestation is present and lists exactly the writer inventory" : "attestation absent or inventory differs; Pause, Archive and Restore are not part of this run" };
     });
     await read(16, "stuck work", "editorial renders, delivery records and agent launch", async () => {

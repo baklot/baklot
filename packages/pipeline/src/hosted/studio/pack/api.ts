@@ -10,6 +10,8 @@ import type { StudioInstrumentResult } from "../contract.ts";
 import type { EditJudge } from "../edit-judge.ts";
 import type { StudioTechniqueImplementation } from "../techniques.ts";
 import type { MeasureOperation, SkipRule } from "../instruments/media/port.ts";
+import type { SemanticGate } from "../../../../../core/src/ports.ts";
+import type { TwelveLabsClient } from "../../../../../providers/src/twelvelabs.ts";
 
 export const ENGINE_REFERENCED_TECHNIQUES: readonly string[] = [
  "speak-a-line", "compose-the-intro", "turntable", "grade-with-a-filter",
@@ -41,7 +43,7 @@ export type StudioJoinSoundTiming = {
  readonly toleranceFrames: number;
 };
 export type StudioReviewRubric = RubricPack;
-export type StudioSemanticGatePolicy = { readonly rubric: RubricPack; readonly flickerGate?: unknown; readonly disableFlickerPreGate?: boolean };
+export type StudioSemanticGatePolicy = { readonly createGate: (transport: TwelveLabsClient) => SemanticGate };
 export type { MeasureOperation, SkipRule };
 
 /** The engine API version understood by this part of the pack contract. */
@@ -56,6 +58,7 @@ export interface StudioPackManifest {
  readonly runtime: readonly string[];
  readonly media?: readonly string[];
  readonly unavailableClasses?: readonly string[];
+ readonly instruments: Readonly<Record<string, { readonly module: string; readonly worker?: string }>>;
 }
 
 export interface StudioPackCode {
@@ -139,6 +142,7 @@ function validatePackCode(code: Record<string, unknown>, root: string | undefine
  }
  if (!record(code.inspectionSkips)) throw new StudioPackInvalidError("inspection skips are missing");
  if (!record(code.review) || !("rubric" in code.review) || !("semanticGate" in code.review)) throw new StudioPackInvalidError("review policy is missing");
+ if (code.review.semanticGate !== null && (!record(code.review.semanticGate) || typeof code.review.semanticGate.createGate !== "function")) throw new StudioPackInvalidError("semantic gate factory is invalid");
  if (!record(code.render)) throw new StudioPackInvalidError("render commands are missing");
  if (root === undefined) throw new StudioPackInvalidError("pack root is missing");
  const techniquesDir = resolve(root, "content/techniques");
@@ -179,8 +183,8 @@ function validatePackCode(code: Record<string, unknown>, root: string | undefine
 }
 
 /** Validate metadata without executing pack code during link generation. */
-export function validateStudioPackMetadata(value: unknown): void {
- validatePack(value, undefined, undefined, true);
+export function validateStudioPackMetadata(value: unknown, packRoot?: string): void {
+ validatePack(value, undefined, packRoot, true);
 }
 
 
@@ -207,6 +211,29 @@ function validatePack(value: unknown, expectedPackId: string | undefined, packRo
  if (expectedPackId !== undefined && manifest.id !== expectedPackId) {
   throw new StudioPackInvalidError(`expected pack ${expectedPackId}, linked ${manifest.id}`);
  }
+ if (!record(manifest.instruments)) throw new StudioPackInvalidError("instrument declarations are missing");
+ for (const [id, declaration] of Object.entries(manifest.instruments)) {
+  if (!record(declaration) || typeof declaration.module !== "string"
+   || (declaration.worker !== undefined && typeof declaration.worker !== "string")) {
+   throw new StudioPackInvalidError(`instrument ${id} declaration is invalid`);
+  }
+  for (const path of [declaration.module, declaration.worker]) {
+   if (path === undefined) continue;
+   if (isAbsolute(path) || path.split(/[\\/]/).some((part) => part === "..") || path.length === 0) {
+    throw new StudioPackInvalidError(`instrument ${id} entry path is invalid`);
+   }
+   if (packRoot !== undefined) {
+    try {
+     const root = realpathSync(packRoot);
+     const target = realpathSync(resolve(root, path));
+     if (target !== root && !target.startsWith(root + sep)) throw new Error("outside pack");
+     readFileSync(target);
+    } catch {
+     throw new StudioPackInvalidError(`instrument ${id} entry ${path} is unavailable`);
+    }
+   }
+  }
+ }
  if (!record(value.release)) throw new StudioPackInvalidError("release is missing");
  const release = validateStudioGateRelease(value.release.gate);
  if (!release.valid) {
@@ -219,6 +246,7 @@ function validatePack(value: unknown, expectedPackId: string | undefined, packRo
  if (metadataOnly) return value as unknown as StudioPack;
  if (!record(value.code) || !record(value.code.instruments)) throw new StudioPackInvalidError("instrument registry is missing");
  for (const [id, entry] of Object.entries(value.code.instruments)) {
+  if (!Object.hasOwn(manifest.instruments, id)) throw new StudioPackInvalidError(`instrument ${id} has no declaration`);
   if (!record(entry) || typeof entry.name !== "string" || !record(entry.labels)
    || Object.values(entry.labels).some((label) => typeof label !== "string")) throw new StudioPackInvalidError(`instrument ${id} is invalid`);
   if (entry.kind === "media") {

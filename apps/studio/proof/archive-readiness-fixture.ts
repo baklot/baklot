@@ -18,6 +18,7 @@ const PROOF_OTHER = keyPair();
 
 /** What the local stack under proof is configured with, as a deployed runtime is by STUDIO_HOLD_ATTESTATION_PUBLIC_KEY. */
 export const PROOF_ATTESTATION_PUBLIC_KEY = PROOF_OPERATOR.publicKey.trim();
+export const PROOF_HOLD_WRITER_INVENTORY = { protocol: "studio-hold-protocol-v1", writers: ["proof-writer"] } as const;
 
 /** The image the local stack under proof reports, as a deployed runtime does through STUDIO_IMAGE_DIGEST. */
 export const PROOF_IMAGE_DIGEST = `sha256:${"c".repeat(64)}`;
@@ -46,6 +47,7 @@ export function simulatedWriterAttestation(
     database,
     drain: { deployRunId: "1", revision, image, rollout: proofRolloutOf(revision, attempt) },
     inventory: { runId: "2", digest: `sha256:${"b".repeat(64)}`, productions: 0 },
+    holdWriterInventory: PROOF_HOLD_WRITER_INVENTORY,
     writtenBy: "simulated attestation for a local proof; nothing was drained or inventoried",
     at: "2026-11-18T00:00:00.000Z",
   }, (signedBy === "another key" ? PROOF_OTHER : PROOF_OPERATOR).privateKey);

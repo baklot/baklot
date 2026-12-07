@@ -52,7 +52,7 @@ import { toolsRoutes } from "./routes/tools.ts";
 import { studioLiveRoutes } from "./routes/live.ts";
 import { createStudioProductionPort } from "../../../packages/pipeline/src/hosted/studio/production-work.ts";
 import { STUDIO_GATE_RELEASE } from "../../../packages/pipeline/src/hosted/studio/release-data.ts";
-import { assemblyEditJudge } from "../../../packages/pipeline/src/hosted/studio/instruments/edit-validity-judge.ts";
+import { loadStudioPack, studioGateControlsDir } from "../../../packages/pipeline/src/hosted/studio/pack/load.ts";
 import type { StudioShellRoute } from "./static.ts";
 
 // Not /healthz: Cloud Run answers some paths ending in z itself, and that one never reached the container.
@@ -83,9 +83,9 @@ export function studioWorkerRuntimeOf(deps: Pick<StudioServerDeps, "db" | "clock
     db: deps.db, clock: () => deps.clock.now(), leaseMs: LEASE_MS, maxClockSkewMs: STUDIO_MAX_CLOCK_SKEW_MS,
     ...(deps.catalog === undefined ? {} : { catalog: deps.catalog }),
     ...(measure === undefined ? {} : { measure }),
-    editJudge: assemblyEditJudge,
+    editJudge: loadStudioPack().code.hooks.editValidityJudge,
     isProven: (gate, kind, medium) => {
-      predicate ??= createIsProvenFromRegistry(loadControlsRegistry());
+      predicate ??= createIsProvenFromRegistry(loadControlsRegistry(studioGateControlsDir()));
       return predicate(gate, kind, medium);
     },
     interpreter: null,
