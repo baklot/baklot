@@ -26,6 +26,8 @@ import { STUDIO_TITLE_FORMAT, studioTitlePath } from "../../../packages/pipeline
 import type { StudioActivityView } from "../../../packages/pipeline/src/hosted/studio/activity.ts";
 import { studioModelPageView, type StudioModelPageView, type StudioProviderPageView, type StudioProvidersView } from "../../../packages/pipeline/src/hosted/studio/provider-pages.ts";
 import type { StudioSpendPage } from "../../../packages/pipeline/src/hosted/studio/spend.ts";
+import { studioReferenceQuotes } from "../server/reference-quotes.ts";
+import { studioRouteHoldOf } from "../server/route-holds.ts";
 import type { StudioServerDeps } from "../server/deps.ts";
 import { relyingPartyOf } from "../server/passkeys.ts";
 import { studioLimitsViewRoute } from "../server/routes/limits.ts";
@@ -220,7 +222,7 @@ test("provider pages, an encoded model segment, spend and activity return the P1
   const model = await request(port, w, "GET", `${base}/fal/models/${encodeURIComponent(entry.model)}`, w.session);
   expect(model.status).toBe(200);
   expect(parsed<StudioModelPageView>(model).model).toBe(entry.model);
-  const expectedModel = await studioModelPageView(w.db, ACCOUNT, "fal", entry.model, { now: NOW, timeZone: "UTC" });
+  const expectedModel = await studioModelPageView(w.db, ACCOUNT, "fal", entry.model, { now: NOW, timeZone: "UTC", quotes: studioReferenceQuotes(w.deps, ACCOUNT), holdOf: studioRouteHoldOf });
   if (expectedModel === null) throw new Error("catalog model has no provider page");
   expect(parsed<StudioModelPageView>(model)).toEqual(expectedModel);
   const catalog = loadProviderCatalog();
