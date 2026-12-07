@@ -27,6 +27,8 @@ function syntheticPack(directory: string, marker: string): string {
   writeFileSync(join(pack, "index.ts"), "export const pack = { instruments: {} };\n");
   mkdirSync(join(pack, "controls"));
   copyFileSync(join(starter, "content/evidence.json"), join(content, "evidence.json"));
+  mkdirSync(join(pack, "checks"));
+  copyFileSync(join(starter, "checks/plan-schema.ts"), join(pack, "checks/plan-schema.ts"));
   const json = (path: string, value: unknown) => writeFileSync(join(content, path), JSON.stringify(value));
   json("agent-rules.json", { schemaVersion: 1, rules: [`Rule ${marker}.`] });
   json("agent-roles.json", {
@@ -166,6 +168,7 @@ describe("instruction and technique pack content", () => {
       import { strict as assert } from "node:assert";
       mock.module(${JSON.stringify(stageUrl)}, () => ({ loadStudioStageRegistry: () => ({}), effectiveStageDefinition: () => ({}) }));
       mock.module(${JSON.stringify(toolsUrl)}, () => ({ loadStudioToolRegistry: () => ({}) }));
+      mock.module(${JSON.stringify(seamUrl)}, () => ({ packRoot: () => { throw new Error("studio pack is not linked"); } }));
       // The loaders must import after their dependencies are mocked.
       const instructions = await import(${JSON.stringify(instructionsUrl)});
       const techniques = await import(${JSON.stringify(techniquesUrl)});
@@ -173,7 +176,7 @@ describe("instruction and technique pack content", () => {
         assert.throws(load, /studio pack is not linked/);
       }
     `;
-    const child = Bun.spawnSync({ cmd: [process.execPath, "-e", program], cwd: repo, stdout: "pipe", stderr: "pipe" });
+    const child = Bun.spawnSync({ cmd: [process.execPath, "-e", program], cwd: repo, env: { ...process.env, BACKLOT_TEST_STARTER: "1" }, stdout: "pipe", stderr: "pipe" });
     expect({ status: child.exitCode, error: child.stderr.toString() }).toEqual({ status: 0, error: "" });
   });
 });
