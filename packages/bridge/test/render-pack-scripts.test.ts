@@ -29,6 +29,8 @@ describe("pack render scripts", () => {
    expect(() => validateStudioCommandSafety({ ...command, argv }, Object.values(scripts))).toThrow();
    argv[8] = scripts["build_scene.py"]!;
    expect(() => validateStudioCommandSafety({ ...command, argv }, Object.values(scripts))).not.toThrow();
+   await writeFile(join(dir, "build_scene.py"), "print(2)\n");
+   await expect(verifiedRenderScripts(root, ["build_scene.py"])).rejects.toThrow();
   } finally { await rm(root, { recursive: true, force: true }); }
  });
  test("hashes script bytes in canonical name order", async () => {

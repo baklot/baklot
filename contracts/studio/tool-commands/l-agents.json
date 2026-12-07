@@ -424,7 +424,7 @@
       "id": "normalize-model",
       "argv": ["blender", "--background", "--factory-startup", "--disable-autoexec", "-noaudio", "--python-exit-code", "1", "--python", "/opt/render/blender/build_scene.py", "--", "__backlot_blender_job.json"],
       "params": {
-        "code": {"kind": "text", "pattern": "^sha256:02d584e122a8f74e786fb35e8256a34966e92170e12c6814b3929feb4d24a583$", "min": null, "max": null},
+        "code": {"kind": "text", "pattern": "^sha256:f79d69ceeadb512abad7e81578199f1dc30f0eda5759d898d4b3ffb1a64c3faa$", "min": null, "max": null},
         "model": {"kind": "input", "pattern": "^[A-Za-z0-9][A-Za-z0-9._-]*\\.glb$", "min": null, "max": null},
         "record": {"kind": "text", "pattern": "^[A-Za-z0-9_-]{1,4096}$", "min": null, "max": null},
         "assembly": {"kind": "text", "pattern": "^(?:none|sha256:[a-f0-9]{64})$", "min": null, "max": null},
@@ -439,7 +439,7 @@
       "id": "turntable",
       "argv": ["blender", "--background", "--factory-startup", "--disable-autoexec", "-noaudio", "--python-exit-code", "1", "--python", "/opt/render/blender/render_turntable.py", "--", "__backlot_blender_job.json"],
       "params": {
-        "code": {"kind": "text", "pattern": "^sha256:8c86cd405eedfa46e241e35bfc560db076c7bc0c70fe6298c6122c1ccc071bdd$", "min": null, "max": null},
+        "code": {"kind": "text", "pattern": "^sha256:c0eb40b56fa59f87af624b1b9f29cca419ffe0c07bd8d9907b239222ab55bcc9$", "min": null, "max": null},
         "model": {"kind": "input", "pattern": "^[A-Za-z0-9][A-Za-z0-9._-]*\\.glb$", "min": null, "max": null},
         "record": {"kind": "text", "pattern": "^[A-Za-z0-9_-]{1,4096}$", "min": null, "max": null},
         "assembly": {"kind": "text", "pattern": "^(?:none|sha256:[a-f0-9]{64})$", "min": null, "max": null},
@@ -454,7 +454,7 @@
       "id": "render-into-plate",
       "argv": ["blender", "--background", "--factory-startup", "--disable-autoexec", "-noaudio", "--python-exit-code", "1", "--python", "/opt/render/blender/render_into_plate.py", "--", "__backlot_blender_job.json"],
       "params": {
-        "code": {"kind": "text", "pattern": "^sha256:c35524d74b93163c73ad41ed0644578ac2249f63b909eba5d737eae9bfa5fea1$", "min": null, "max": null},
+        "code": {"kind": "text", "pattern": "^sha256:a567f8939fad2ae60d2a91baa8bc8e60b875fb6f6688ebfe4b0902dbe630d4b3$", "min": null, "max": null},
         "model": {"kind": "input", "pattern": "^[A-Za-z0-9][A-Za-z0-9._-]*\\.glb$", "min": null, "max": null},
         "plate": {"kind": "input", "pattern": "^[A-Za-z0-9][A-Za-z0-9._-]*\\.(?:png|jpg|jpeg|webp)$", "min": null, "max": null},
         "record": {"kind": "text", "pattern": "^[A-Za-z0-9_-]{1,4096}$", "min": null, "max": null},
@@ -488,7 +488,7 @@
       "id": "staging-guide",
       "argv": ["blender", "--background", "--factory-startup", "--disable-autoexec", "-noaudio", "--python-exit-code", "1", "--python", "/opt/render/blender/render_into_plate.py", "--", "__backlot_blender_job.json"],
       "params": {
-        "code": {"kind": "text", "pattern": "^sha256:c35524d74b93163c73ad41ed0644578ac2249f63b909eba5d737eae9bfa5fea1$", "min": null, "max": null},
+        "code": {"kind": "text", "pattern": "^sha256:a567f8939fad2ae60d2a91baa8bc8e60b875fb6f6688ebfe4b0902dbe630d4b3$", "min": null, "max": null},
         "model": {"kind": "input", "pattern": "^[A-Za-z0-9][A-Za-z0-9._-]*\\.glb$", "min": null, "max": null},
         "plate": {"kind": "input", "pattern": "^[A-Za-z0-9][A-Za-z0-9._-]*\\.(?:png|jpg|jpeg|webp)$", "min": null, "max": null},
         "record": {"kind": "text", "pattern": "^[A-Za-z0-9_-]{1,4096}$", "min": null, "max": null},
@@ -522,7 +522,7 @@
       "id": "mark-sign",
       "argv": ["blender", "--background", "--factory-startup", "--disable-autoexec", "-noaudio", "--python-exit-code", "1", "--python", "/opt/render/blender/mark_sign.py", "--", "__backlot_blender_job.json"],
       "params": {
-        "code": {"kind": "text", "pattern": "^sha256:e56494c0e572ce94b7bf5d067d90974b6a68d63526e20277c934383ab941cc61$", "min": null, "max": null},
+        "code": {"kind": "text", "pattern": "^sha256:c886af408f821640ed5e89f76604bd7a9c49aa7171ea6a5f98da94a2a560e5a2$", "min": null, "max": null},
         "mark": {"kind": "input", "pattern": "^[A-Za-z0-9][A-Za-z0-9._-]*\\.svg$", "min": null, "max": null},
         "plate": {"kind": "input", "pattern": "^[A-Za-z0-9][A-Za-z0-9._-]*\\.(?:png|jpg|jpeg|webp)$", "min": null, "max": null},
         "output": {"kind": "output", "pattern": "^[A-Za-z0-9][A-Za-z0-9._-]*\\.png$", "min": null, "max": null},
