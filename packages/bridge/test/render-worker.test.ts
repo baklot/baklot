@@ -1,16 +1,17 @@
-import { describe, expect, it } from "bun:test";
+import { afterAll, describe, expect, it, mock } from "bun:test";
 import { spawn } from "node:child_process";
 import { createHash } from "node:crypto";
 import { once } from "node:events";
 import { mkdir, mkdtemp, readFile, readdir, realpath, rm, writeFile } from "node:fs/promises";
 import { connect, constants, createServer, type ClientHttp2Session, type ClientHttp2Stream } from "node:http2";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { join, resolve } from "node:path";
 import { Readable } from "node:stream";
 import { deflateSync } from "node:zlib";
 import type { ArtifactDigest } from "../../core/src/domain.ts";
 import type { ArtifactStore, StoredArtifact } from "../../core/src/ports.ts";
 import type { StudioRenderJob } from "../../core/src/studio/render-job.ts";
+import * as toolModule from "../../pipeline/src/hosted/studio/tools.ts";
 import { loadStudioToolRegistry, studioToolArgvTemplate } from "../../pipeline/src/hosted/studio/tools.ts";
 import { studioAudioSegmentGraph, studioPictureSegmentGraph } from "../../pipeline/src/hosted/studio/l-prod-graphs.ts";
 import { executeRenderJob, RenderRefusal, RenderTimeout, validateRenderRequest } from "../render-worker/execute.ts";
@@ -20,6 +21,12 @@ import { SANDBOX_LAUNCHER, assertConfined } from "../src/sandbox-launch.ts";
 import { RenderWorkerClient } from "../src/render-client.ts";
 import { postHttp2, runRenderCanary } from "../render-worker/render-canary.ts";
 import { buildToolCommand, runToolCommand } from "../src/tool-command.ts";
+import { renderFixtureRegistry } from "./render-fixture-registry.ts";
+
+const realTools = { ...toolModule };
+const toolModulePath = resolve(import.meta.dir, "../../pipeline/src/hosted/studio/tools.ts");
+mock.module(toolModulePath, () => ({ ...realTools, loadStudioToolRegistry: renderFixtureRegistry }));
+afterAll(() => { mock.module(toolModulePath, () => realTools); });
 
 const digest = (bytes: Uint8Array) => `sha256:${createHash("sha256").update(bytes).digest("hex")}` as ArtifactDigest;
 function png(): Buffer {
@@ -594,7 +601,7 @@ describe("render worker boundary", () => {
   it("kills a long command at its deadline", async () => {
     const image = png(); let starts = 0;
     const candidate = job(image, { params: { ...job(image).params, frames: 1_000_000 }, deadlineMs: 1000 });
-    await expect(executeRenderJob(candidate, Readable.from([frame(image)]), registry, () => { starts++; })).rejects.toBeInstanceOf(RenderTimeout);
+    await expect(executeRenderJob(candidate, Readable.from([frame(image)]), renderFixtureRegistry(), () => { starts++; })).rejects.toBeInstanceOf(RenderTimeout);
     expect(starts).toBe(1);
   }, 20_000);
 
