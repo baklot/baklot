@@ -161,6 +161,8 @@ const fixtureEvidenceNodes = [
  ["voice", "audio", "audio", "review", "fixture-audio-review", "voice-take"],
  ["shot-review", "shot", "shot/{shotId}", "technical", "fixture-technical", "take/{shotId}/{n}"],
  ["cut-review", "cut", "cut", "review", "fixture-cut", "cut-proxy"],
+ ["cut-review", "cut", "cut", "cut_lock", "fixture-cut-lock", "cut-proxy"],
+ ["qc", "cut", "cut", "assembly", "fixture-assembly", "cut-proxy"],
  ["bridges", "passage", "passage/{passageId}", "bridge_continuity", "passage-join-instruments", "passage/{passageId}"],
  ["package", "deliver", "deliver", "package", "fixture-package", "production-plan"],
  ["package", "deliver", "deliver", "package", "package-inspection", "production-plan"],
@@ -176,6 +178,7 @@ export const fixtureEvidence = {
     { selector, edge: "binds" },
     ...(instrument === "board-index" ? [{ selector: "shot-contract", edge: "binds" }] : []),
     ...(instrument === "fixture-animatic" ? [{ selector: "production-plan", edge: "binds" }] : []),
+    ...(instrument === "fixture-technical" ? [{ selector: "shot-still/{shotId}@approved", edge: "binds" }] : []),
    ] },
   })),
   ...["still-decode-dimensions", "still-forbidden-text"].map((instrument) => ({
