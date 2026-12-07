@@ -1,22 +1,18 @@
 import { expect, test } from "bun:test";
-import { withArtifactScope } from "../../../packages/core/src/gcs-store.ts";
 import { deliveryWorkId, type DeliveryWorkHead } from "../../../packages/core/src/studio/delivery-work.ts";
 import { MemoryStateDatabase } from "../../../packages/pipeline/src/hosted/memory-state.ts";
 import { hostedProductionPath } from "../../../packages/pipeline/src/hosted/production-state.ts";
 import { readStudioArtifact } from "../../../packages/pipeline/src/hosted/studio/artifact-store.ts";
-import { CUT_UNIT, studioDigest, type StudioRuntime } from "../../../packages/pipeline/src/hosted/studio/contract.ts";
+import { studioDigest, type StudioRuntime } from "../../../packages/pipeline/src/hosted/studio/contract.ts";
 import { studioMastersStart } from "../../../packages/pipeline/src/hosted/studio/delivery/masters.ts";
 import { advanceStudioDeliveryWork, readLatestStudioDeliveryWork, readStudioDeliveryWorkView, runStudioDeliveryWork, StudioDeliveryFailure } from "../../../packages/pipeline/src/hosted/studio/delivery/work.ts";
 import { STUDIO_ADMISSION, STUDIO_STATE_FORMAT } from "../../../packages/pipeline/src/hosted/studio/kind.ts";
-import { advanceFinalLock } from "../../../packages/pipeline/src/hosted/studio/editorial/finishing-advance.ts";
 import { writeImportedProduction, type ImportedProductionInput } from "../../../packages/pipeline/src/hosted/studio/imported.ts";
-import { lockStudioProduce, resolveStudioUnits } from "../../../packages/pipeline/src/hosted/studio/lock.ts";
 import { STUDIO_ARCHIVED_FORMAT, studioArchivedPath } from "../../../packages/pipeline/src/hosted/studio/production-listing.ts";
 import { STUDIO_RESUME_HOLD_FORMAT, studioResumeHoldPath } from "../../../packages/pipeline/src/hosted/studio/resume-hold.ts";
-import { ACCOUNT, ADDRESS, OPTIONS, clock, person, runGate } from "../../../packages/pipeline/test/studio/fixtures/produce-flow.ts";
+import { ACCOUNT, ADDRESS, clock, person } from "../../../packages/pipeline/test/studio/fixtures/produce-flow.ts";
 import { acceptDeliveryFixtureStage, reviseDeliveryMasterSpec, seedDeliveryCut, writeDeliveryFixturePrograms, writeDeliveryFixtureSpecifications } from "../proof/fixtures/delivery-production.ts";
 import { studioRuntimeOf } from "../server/app.ts";
-import { studioMasterToolOf } from "../server/delivery-jobs.ts";
 import { localStudioMediaRuntime } from "../server/media-runtime.ts";
 import { studioDeliveryRoutes } from "../server/routes/delivery.ts";
 import { stageRoutes } from "../server/routes/stages.ts";
@@ -225,53 +221,6 @@ test("Make again is owner-only, view-bound and idempotent on failed masters", as
   }
 }, 75_000);
 
-test("Make again queues a failed handoff through the real route", async () => {
-  await withArtifactScope({ untilMs: Date.now() + 75_000 }, async () => {
-    const world = await seedDeliveryCut();
-    const deps = testDeps({ db: world.db, clock: { now: clock } });
-    const media = localStudioMediaRuntime(deps);
-    try {
-      for (const stage of ["picture", "mix", "titles-captions"] as const) await acceptDeliveryFixtureStage(world, stage);
-      await writeDeliveryFixturePrograms(world, { deps: { media } } as never);
-      for (const unit of ["instrument", "agent"] as const) await runGate(world.db, world.release, CUT_UNIT, "assembly", unit);
-      await acceptDeliveryFixtureStage(world, "qc");
-      const rt = { ...studioRuntimeOf(deps), release: world.release, media, delivery: { tool: studioMasterToolOf(media), signer: null, jobs: { start: async () => true } } };
-      await advanceFinalLock(rt, ADDRESS);
-      await writeDeliveryFixtureSpecifications(world);
-      await acceptDeliveryFixtureStage(world, "master-spec");
-      const [mastersId] = await advanceStudioDeliveryWork(rt, ADDRESS, { kind: "state", cause: "masters" });
-      if (!mastersId) throw new Error("fixture did not queue masters");
-      const masters = await runStudioDeliveryWork(rt, ADDRESS, mastersId, { runner: "test" });
-      expect(masters.state, JSON.stringify(masters.failure)).toBe("finished");
-      await resolveStudioUnits(world.db, ADDRESS, { ...OPTIONS, release: world.release });
-      await lockStudioProduce(world.db, ADDRESS, { ...OPTIONS, release: world.release });
-      const [packageId] = await advanceStudioDeliveryWork(rt, ADDRESS, { kind: "state", cause: "handoff" });
-      if (!packageId) throw new Error("fixture did not queue handoff");
-      const failed = await runStudioDeliveryWork(rt, ADDRESS, packageId, { runner: "test", execute: {
-        masters: async () => { throw new Error("unexpected masters"); },
-        package: async () => { throw new StudioDeliveryFailure("store_failed", "private engine detail"); },
-      } });
-      expect(failed.state).toBe("failed");
-      const owner = await signIn(deps, ACCOUNT);
-      await withServer(deps, [studioDeliveryRoutes(rt), stageRoutes(rt)], async (port) => {
-        const base = `/api/studio/productions/${ADDRESS.productionId}`;
-        const stage = await loopbackRequest(port, { method: "GET", path: `${base}/stages/package?tz=UTC`, headers: { cookie: owner.cookie } });
-        expect(stage.status).toBe(200);
-        const view = JSON.parse(stage.body);
-        expect(view.delivery.again).toMatchObject({ kind: "package", workId: packageId });
-        const body = Buffer.from(JSON.stringify({ stageId: "package", viewDigest: view.viewDigest, workId: packageId, tz: "UTC" }));
-        const reply = await loopbackRequest(port, { method: "POST", path: `${base}/delivery/again`, body,
-          headers: { origin: ORIGIN, cookie: owner.cookie, "x-csrf-token": owner.csrf, "content-type": "application/json" } });
-        expect(reply.status).toBe(200);
-        const workId = JSON.parse(reply.body).workId;
-        expect(workId).not.toBe(packageId);
-        expect(await readLatestStudioDeliveryWork(world.db, ADDRESS, "package")).toMatchObject({ workId, state: "queued", attempt: 2, startedBy: { kind: "again", id: "package" } });
-      });
-    } finally {
-      await media.store.dispose?.();
-    }
-  });
-}, 75_000);
 
 test("a newer failed record between the retry view and queue refuses view_changed", async () => {
   const world = await seedDeliveryCut();

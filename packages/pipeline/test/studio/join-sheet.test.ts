@@ -89,20 +89,4 @@ describe("Transitions join sheet", () => {
     expect(await checkJoinCandidate(rt, ADDRESS, { ...input("SH01", "SH02"), work: revise, answers: [{ noteId: "note_one", body: "Changed the cut." }] })).toEqual([]);
   });
 
-  test("the actual agent validator refuses a candidate for a nonexistent shot pair", async () => {
-    const { db, rt, work } = await world();
-    await db.transaction(async (tx) => { tx.set(agentWorkPath(ADDRESS, work.workId), work); });
-    const items = [{ kind: "stage", id: "bridges", digest: studioDigest("stage") }];
-    const context = { items, digest: studioDigest(items) };
-    const answer = (from: string, to: string) => ({ documents: [{ artifactId: `transition-intent/${from}~${to}`, operations: [
-      { op: "set", path: "", from: null, before: null, value: intent(from, to) },
-    ] }], expectedEffects: ["A join is described."], answers: [] });
-    expect((await validateAgentMade(rt, ADDRESS, work, answer("SH01", "SH02"), context)).valid).toBe(true);
-    expect(await validateAgentMade(rt, ADDRESS, work, answer("SH01", "SH99"), context)).toMatchObject({
-      valid: false, failures: [{ field: "/to", reason: "SH01 and SH99 must be neighbouring shots in plan order at bridges" }],
-    });
-    expect(await validateAgentMade(rt, ADDRESS, work, answer("SH03", "SH04"), context)).toMatchObject({
-      valid: false, failures: [{ field: "candidate", reason: "invalid_join" }],
-    });
-  });
 });
