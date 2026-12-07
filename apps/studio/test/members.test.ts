@@ -1,6 +1,6 @@
 import { expect, test } from "bun:test";
 import { generateKeyPairSync, randomBytes } from "node:crypto";
-import { operatorPasskeyOf, operatorProofRequest } from "../proof/operator-client.ts";
+import { operatorPasskeyOf, operatorProofRequest } from "./operator-signing.ts";
 import { MemoryStateDatabase } from "../../../packages/pipeline/src/hosted/memory-state.ts";
 import type { StateDatabase } from "../../../packages/pipeline/src/hosted/production-state.ts";
 import { studioInviteeIndexPath } from "../../../packages/pipeline/src/hosted/studio/invitations.ts";

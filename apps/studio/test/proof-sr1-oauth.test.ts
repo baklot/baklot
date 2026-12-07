@@ -3,7 +3,7 @@ import { generateKeyPairSync, randomBytes } from "node:crypto";
 import { MemoryStateDatabase } from "../../../packages/pipeline/src/hosted/memory-state.ts";
 import { connectProofAgent, openProofMcp, revokeProofAgent, type FetchLike } from "../proof/agent.ts";
 import { consentOverJsonRoute } from "../proof/consent.ts";
-import { operatorPasskeyOf, operatorProofRequest } from "../proof/operator-client.ts";
+import { operatorPasskeyOf, operatorProofRequest } from "./operator-signing.ts";
 import { readStudioConfig } from "../server/config.ts";
 import type { StudioServerDeps } from "../server/deps.ts";
 import { digestOf } from "../server/identity.ts";

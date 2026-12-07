@@ -550,7 +550,7 @@ export interface StudioUnconfirmedReviewLaunch {
 /**
  * The unconfirmed launches of one production's indexed reviews. Archive, Pause and Restore refuse while one exists, and the studio cannot clear
  * one whose send was recorded but never reached the platform: a listing with no match never shows that a request will not land. The operator
- * reconciliation (reconcile-launches in scripts/studio-migrations/hold-readiness.ts) reads these and retires one only on evidence. A record
+ * reconciliation reads these and retires one only on evidence. A record
  * that cannot be read as a launch throws, as the inspection refuses it. Reads only.
  */
 export async function readStudioUnconfirmedReviewLaunches(reader: Pick<StateTransaction, "get">, address: StudioAddress): Promise<readonly StudioUnconfirmedReviewLaunch[]> {
