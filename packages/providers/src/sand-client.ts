@@ -1,6 +1,6 @@
 import { paidFetch } from "../../core/src/spend-authority.ts";
 
-/** https://platform.sand.ai/docs/ark-generations/ */
+/** Sand Ark API reference: platform.sand.ai/docs/ark-generations/ */
 export const SAND_TASKS_URL = "https://api.sand.ai/compatible/ark/api/v3/contents/generations/tasks";
 export type SandFetch = (input: RequestInfo | URL, init?: RequestInit) => Promise<Response>;
 export type SandTransport = (endpoint: string, input: RequestInfo | URL, init?: RequestInit, fetchFn?: SandFetch) => Promise<Response>;
