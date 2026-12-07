@@ -48,7 +48,7 @@ export function renderPackLink(packDir: string, output: string): string {
  const manifest = readJson(resolve(root, "pack.json"));
  const release = readJson(resolve(root, "release.json"));
  // The link generator does not execute pack code. The engine validates the real registry when it loads the link.
- validateStudioPackMetadata({ manifest, release });
+ validateStudioPackMetadata({ manifest, release }, root);
  composeStudioGraph(readJson(resolve(root, "content/evidence.json")));
  const prefix = packSpecifiers(root, destination);
  return [

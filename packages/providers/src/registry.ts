@@ -65,8 +65,9 @@ import {
   GEMINI_REVIEW_DESCRIPTOR,
   GEMINI_VIDEO_DESCRIPTOR,
 } from "./gemini.ts";
-import { TwelveLabsSemanticGate } from "../../gates/src/twelvelabs.ts";
-import { TWELVELABS_REVIEW_DESCRIPTOR } from "./twelvelabs.ts";
+import { TwelveLabsClient, TWELVELABS_REVIEW_DESCRIPTOR } from "./twelvelabs.ts";
+import { loadStudioPack } from "../../pipeline/src/hosted/studio/pack/load.ts";
+import type { StudioSemanticGatePolicy } from "../../pipeline/src/hosted/studio/pack/api.ts";
 import {
   FalVideoGenerator,
   FAL_VIDEO_DESCRIPTOR,
@@ -150,6 +151,7 @@ export interface RegisteredProvider<T = unknown> {
 
 export interface RegistryDefaults {
   readonly providers?: readonly RegisteredProvider[] | undefined;
+  readonly kieUploadPath?: string | undefined;
 }
 
 /**
@@ -549,11 +551,12 @@ class LazyTwelveLabsSemanticGate implements SemanticGate {
   readonly minSeconds = 4.0;
   readonly maxSeconds = 3600;
   readonly maxBytes = 2_000_000_000;
-  private delegate: TwelveLabsSemanticGate | null = null;
+  private delegate: SemanticGate | null = null;
+  constructor(private readonly policy: StudioSemanticGatePolicy) {}
 
   async review(req: SemanticGateRequest): Promise<Verdict> {
     if (!this.delegate) {
-      this.delegate = new TwelveLabsSemanticGate();
+      this.delegate = this.policy.createGate(new TwelveLabsClient());
     }
     return this.delegate.review(req);
   }
@@ -563,6 +566,7 @@ class LazyKlingElementsVideoGenerator implements VideoGenerator {
   readonly id = "kie-kling-elements";
   readonly models = KLING_VIDEO_DESCRIPTOR.models;
   private delegate: VideoGenerator | null = null;
+  constructor(private readonly uploadPath: string | undefined) {}
 
   maxShotSeconds(_model: string): number {
     return 15;
@@ -570,7 +574,8 @@ class LazyKlingElementsVideoGenerator implements VideoGenerator {
 
   async submit(model: string, req: Parameters<VideoGenerator["submit"]>[1], idempotencyKey: string) {
     if (!this.delegate) {
-      const host = new KieTemporaryAssetHost();
+      if (!this.uploadPath) throw new Error("Kie upload path is not configured");
+      const host = new KieTemporaryAssetHost({ uploadPath: this.uploadPath });
       const store = new FileSystemArtifactStore(process.cwd());
       this.delegate = new KieKlingElementsGenerator({ host, store });
     }
@@ -579,7 +584,8 @@ class LazyKlingElementsVideoGenerator implements VideoGenerator {
 
   async poll(providerJobId: string) {
     if (!this.delegate) {
-      const host = new KieTemporaryAssetHost();
+      if (!this.uploadPath) throw new Error("Kie upload path is not configured");
+      const host = new KieTemporaryAssetHost({ uploadPath: this.uploadPath });
       const store = new FileSystemArtifactStore(process.cwd());
       this.delegate = new KieKlingElementsGenerator({ host, store });
     }
@@ -612,7 +618,7 @@ export function createDefaultRegistry(defaults: RegistryDefaults = {}): Provider
   // Oxen uses the same account-scoped executor shape; its descriptor lists only models with a documented first frame.
   registry.registerDescriptor(OXEN_VIDEO_DESCRIPTOR);
   registry.registerProvider(KIE_VIDEO_DESCRIPTOR, new KieVideoGenerator());
-  registry.registerProvider(KLING_VIDEO_DESCRIPTOR, new LazyKlingElementsVideoGenerator());
+  registry.registerProvider(KLING_VIDEO_DESCRIPTOR, new LazyKlingElementsVideoGenerator(defaults.kieUploadPath));
   registry.registerProvider(PEXELS_VIDEO_DESCRIPTOR, new PexelsVideoGenerator());
   registry.registerProvider(GEMINI_VIDEO_DESCRIPTOR, new GeminiVideoGenerator());
   registry.registerProvider(FAL_VIDEO_DESCRIPTOR, new FalVideoGenerator());
@@ -632,7 +638,8 @@ export function createDefaultRegistry(defaults: RegistryDefaults = {}): Provider
   registry.registerProvider(REPLICATE_MUSIC_DESCRIPTOR, new ReplicateMusicGenerator());
 
   // 5. Semantic review gates
-  registry.registerProvider(TWELVELABS_REVIEW_DESCRIPTOR, new LazyTwelveLabsSemanticGate());
+  const semanticGate = loadStudioPack().code.review.semanticGate;
+  if (semanticGate !== null) registry.registerProvider(TWELVELABS_REVIEW_DESCRIPTOR, new LazyTwelveLabsSemanticGate(semanticGate));
   registry.registerProvider(GEMINI_REVIEW_DESCRIPTOR, new GeminiSemanticGate());
   registry.registerProvider(OPENAI_REVIEW_DESCRIPTOR, new OpenAISemanticGate());
 

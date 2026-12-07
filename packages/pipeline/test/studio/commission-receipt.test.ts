@@ -19,7 +19,8 @@ const REVISION = "a".repeat(40);
 const OPERATOR = generateKeyPairSync("ed25519", { publicKeyEncoding: { type: "spki", format: "pem" }, privateKeyEncoding: { type: "pkcs8", format: "pem" } });
 const IMAGE = `sha256:${"e".repeat(64)}`;
 const ROLLOUT = `c${REVISION.slice(0, 12)}-9000000001-1`;
-const IDENTITY: StudioStoreIdentity = { database: studioDatabaseIdentity("studio-test", "studio"), sourceRevision: REVISION, imageDigest: IMAGE, rolloutId: ROLLOUT, attestationPublicKey: OPERATOR.publicKey.trim() };
+const HOLD_WRITERS = { protocol: "studio-hold-protocol-v1", writers: ["test-writer"] } as const;
+const IDENTITY: StudioStoreIdentity = { database: studioDatabaseIdentity("studio-test", "studio"), sourceRevision: REVISION, imageDigest: IMAGE, rolloutId: ROLLOUT, attestationPublicKey: OPERATOR.publicKey.trim(), holdWriterInventory: HOLD_WRITERS };
 const isProven = createIsProvenFromRegistry(loadControlsRegistry());
 const FORMS = [
   { form: "film", medium: "picture", story: "scripted fiction" },
@@ -181,6 +182,7 @@ describe("a new production's readiness receipt", () => {
       tx.set(STUDIO_WRITER_ATTESTATION_PATH, buildStudioWriterAttestation({
         database: IDENTITY.database, drain: { deployRunId: "9000000001", revision: REVISION, image: IMAGE, rollout: ROLLOUT },
         inventory: { runId: "9000000002", digest: `sha256:${"c".repeat(64)}`, productions: 1 },
+        holdWriterInventory: HOLD_WRITERS,
         writtenBy: "github-actions:test", at: new Date(CLOCK).toISOString(),
       }, OPERATOR.privateKey));
     });

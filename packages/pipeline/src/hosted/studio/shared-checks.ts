@@ -1,8 +1,7 @@
 import type { Brand } from "../../../../core/src/studio/documents/brand.ts";
 import type { Cast } from "../../../../core/src/studio/documents/cast.ts";
 import type { Product } from "../../../../core/src/studio/documents/product.ts";
-import type { BrandKit } from "../../../../gates/src/brand-compliance.ts";
-import type { ProductAnchor } from "../../../../gates/src/product-anchor.ts";
+import type { BrandKit, ProductAnchor } from "./shared-check-types.ts";
 import type { Json } from "../production-state.ts";
 import { studioDigest, type StudioInstrumentCheck } from "./contract.ts";
 export { studioCommercialInputOf } from "./commercial-input.ts";
