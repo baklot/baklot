@@ -82,7 +82,7 @@ const COMMANDS: readonly ProgramCommand[] = [
   },
   {
     tool: "ffmpeg", id: "l-edit-mux", does: "Puts the picture and the sound in one file.",
-    argv: [...BASE, "-i", p("picture"), "-i", p("sound"), "-map", "0:v:0", "-map", "1:a:0", "-c:v", "copy", "-c:a", "aac", "-b:a", p("bitrate"), "-ar", "48000", "-ac", "2", "-movflags", "+faststart", p("output")],
+    argv: [...BASE, "-i", p("picture"), "-i", p("sound"), "-map", "0:v:0", "-map", "1:a:0", "-c:v", "copy", "-c:a", "aac", "-b:a", p("bitrate"), "-ar", "48000", "-ac", "2", "-movie_timescale", "48000", "-movflags", "+faststart", p("output")],
     params: { picture: input, sound: input, bitrate: text("^(256k|320k)$"), output }, media: ["picture", "sound"], mediaTypes: MEDIA,
   },
   {
