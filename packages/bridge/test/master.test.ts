@@ -99,9 +99,9 @@ it("masters a lavfi picture and rejects enlargement", async () => {
   await expect(runMaster(source, { ...req, master: { ...req.master, width: 3840, height: 2160 } })).rejects.toMatchObject({ code: "cannot_upscale" });
   await expect(client.master({ ...req, sourceDigest: input.digest, master: { ...req.master, fps: 25 } }, store)).rejects.toMatchObject({ code: "rate_differs" });
   await expect(client.master({ ...req, sourceDigest: input.digest, master: { ...req.master, width: 1280, height: 700 } }, store)).rejects.toMatchObject({ code: "aspect_differs" });
-  // Lossless, so the decoded program is exactly 3 s on every ffmpeg build (an AAC encoder's priming and padding differ between builds).
+  // Lossless and trimmed to exactly 144000 samples, so the decoded program is exactly 3 s on every ffmpeg build (lavfi rounds a source up to whole frames and an AAC encoder adds priming, both of which differ between builds).
   const mix = join(dir, "mix.m4a");
-  const makeMix = spawnSync("ffmpeg", ["-v", "error", "-y", "-f", "lavfi", "-i", "sine=frequency=440:sample_rate=48000:duration=3", "-c:a", "alac", "-ac", "1", mix]);
+  const makeMix = spawnSync("ffmpeg", ["-v", "error", "-y", "-f", "lavfi", "-i", "sine=frequency=440:sample_rate=48000:duration=3", "-af", "atrim=end_sample=144000", "-c:a", "alac", "-ac", "1", mix]);
   if (makeMix.status !== 0) throw new Error(makeMix.stderr.toString());
   const mixInput = await store.put(mix, "audio/mp4");
   const sound = await client.master({ ...req, sourceDigest: mixInput.digest, master: { ...req.master, kind: "sound", container: "wav", codec: "pcm_s24le", width: null, height: null, fps: null, sampleRate: 44100, channels: 1 } }, store);
