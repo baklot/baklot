@@ -1,0 +1,86 @@
+{
+  "schemaVersion": 1,
+  "fixtures": {
+    "valid-program-loudness.json": {
+      "class": "synthetic",
+      "sources": [
+        "contracts/studio/loudness-standards.json"
+      ],
+      "assumptions": [
+        "The person and choice time are synthetic; the loudness values are those of the named standard."
+      ],
+      "dropped": [],
+      "target": "#/$defs/programLoudness"
+    },
+    "invalid-program-loudness-agent.json": {
+      "class": "upgraded",
+      "sources": [
+        "contracts/studio/policy/valid-program-loudness.json"
+      ],
+      "assumptions": [
+        "An agent replaces the person who chose the standard."
+      ],
+      "dropped": [],
+      "target": "#/$defs/programLoudness",
+      "rejects": {
+        "layer": "mirror",
+        "field": "chosenBy"
+      }
+    },
+    "invalid-program-loudness-values.json": {
+      "class": "upgraded",
+      "sources": [
+        "contracts/studio/policy/valid-program-loudness.json"
+      ],
+      "assumptions": [
+        "The target is changed without changing the named standard."
+      ],
+      "dropped": [],
+      "target": "#/$defs/programLoudness",
+      "rejects": {
+        "layer": "mirror",
+        "field": "targetLufs"
+      }
+    },
+    "invalid-program-loudness-standard.json": {
+      "class": "upgraded",
+      "sources": [
+        "contracts/studio/policy/valid-program-loudness.json"
+      ],
+      "assumptions": [
+        "The standard id is replaced by an unknown id."
+      ],
+      "dropped": [],
+      "target": "#/$defs/programLoudness",
+      "rejects": {
+        "layer": "mirror",
+        "field": "standard"
+      }
+    },
+    "invalid-membership-raw-email-person.json": {
+      "class": "upgraded",
+      "sources": [
+        "contracts/studio/policy/valid-person-membership.json"
+      ],
+      "assumptions": [],
+      "dropped": [],
+      "target": "#/$defs/membership",
+      "rejects": {
+        "layer": "schema",
+        "instancePath": "/principal/accountId",
+        "keyword": "pattern"
+      }
+    },
+    "valid-person-membership.json": {
+      "class": "synthetic",
+      "sources": [
+        "contracts/studio/policy.schema.json"
+      ],
+      "assumptions": [
+        "The membership is fictional."
+      ],
+      "dropped": [],
+      "target": "#/$defs/membership"
+    }
+  }
+}

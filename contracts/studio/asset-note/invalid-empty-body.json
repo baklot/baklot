@@ -1,0 +1,16 @@
+{
+  "schemaVersion": 1,
+  "id": "note_123",
+  "asset": {
+    "projectId": "f1-series",
+    "type": "cast",
+    "key": "narrator"
+  },
+  "madeOn": null,
+  "author": {
+    "kind": "person",
+    "accountId": "acct-example"
+  },
+  "body": "",
+  "createdAt": "2026-01-01T00:00:00Z"
+}
