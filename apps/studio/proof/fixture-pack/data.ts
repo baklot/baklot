@@ -103,3 +103,37 @@ export const reviewData: StudioPackCode["review"] = {
   })),
  },
 };
+
+// t2-s3: synthetic graph evidence for engine gate and binding tests.
+import starterEvidence from "../../../../packs/starter/content/evidence.json";
+
+const fixtureEvidenceNodes = [
+ ["shot-plan", "intent", "intent", "plan", "plan-preflight", "production-plan"],
+ ["shot-plan", "intent", "intent", "plan", "plan-preflight-new-checks", "production-plan"],
+ ["shot-plan", "intent", "intent", "plan", "canon-guard", "production-plan"],
+ ["shot-plan", "intent", "intent", "plan", "series-inheritance-digest", "production-plan"],
+ ["shot-plan", "intent", "intent", "plan", "shared-inheritance-digest", "production-plan"],
+ ["shot-plan", "intent", "intent", "plan", "authoring-checks", "production-plan"],
+ ["shot-plan", "intent", "intent", "plan", "intro-conformance", "production-plan"],
+ ["storyboard", "intent", "intent", "board", "board-index", "board"],
+ ["storyboard", "intent", "intent", "greenlight", "fixture-greenlight", "production-plan"],
+ ["animatic", "intent", "intent", "animatic", "fixture-animatic", "animatic"],
+ ["screening", "intent", "intent", "screening", "fixture-screening", "animatic"],
+ ["sources", "shot", "shot/{shotId}", "still", "fixture-still", "shot-still/{shotId}/{n}"],
+ ["shot-review", "shot", "shot/{shotId}", "technical", "fixture-technical", "take/{shotId}/{n}"],
+ ["cut-review", "cut", "cut", "review", "fixture-cut", "cut-proxy"],
+ ["bridges", "passage", "passage/{passageId}", "bridge_continuity", "passage-join-instruments", "passage/{passageId}"],
+ ["package", "deliver", "deliver", "package", "fixture-package", "production-plan"],
+] as const;
+
+export const fixtureEvidence = {
+ ...starterEvidence,
+ nodes: [
+  ...starterEvidence.nodes,
+  ...fixtureEvidenceNodes.map(([station, unitKind, unit, gate, instrument, selector]) => ({
+   afterBase: 0,
+   node: { station, unitKind, unit, gate, instrument, authority: "instrument" as const, decides: "required" as const, media: ["document"], inputs: [{ selector, edge: "binds" }] },
+  })),
+ ],
+
+};
