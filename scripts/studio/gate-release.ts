@@ -161,15 +161,16 @@ const LEGACY_COVERAGE_FLOOR_PATH = "contracts/studio/coverage-floor.json";
 
 /** Read only the trusted commit's floor, or its media sets during the one-time bootstrap. */
 export function floorAtRef(ref: string, git: (args: readonly string[]) => string = (args) =>
- execFileSync("git", args, { cwd: REPO_ROOT, encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] })): { floor: CoverageFloor | null; media?: CoverageFloor } {
+ execFileSync("git", args, { cwd: REPO_ROOT, encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] }), baseMediaDir?: string): { floor: CoverageFloor | null; media?: CoverageFloor } {
  if (!ref || ref.startsWith("-") || /[\s:]/.test(ref)) throw new Error("invalid coverage base ref");
+ if (baseMediaDir !== undefined && (!/^[a-zA-Z0-9_.-]+(?:\/[a-zA-Z0-9_.-]+)*$/.test(baseMediaDir) || baseMediaDir.split("/").some((part) => part === "." || part === ".." || part.startsWith("-")))) throw new Error("invalid base media directory");
  const commit = git(["rev-parse", "--verify", "--end-of-options", `${ref}^{commit}`]).trim();
  if (!/^[a-f0-9]{40,64}$/.test(commit)) throw new Error("invalid coverage base commit");
  for (const path of [relative(REPO_ROOT, COVERAGE_FLOOR_PATH), LEGACY_COVERAGE_FLOOR_PATH]) {
   if (git(["ls-tree", "--name-only", commit, "--", path]).trim() === path) return { floor: parseCoverageFloor(JSON.parse(git(["show", `${commit}:${path}`]))) };
  }
  const media: { file: string; bytes: Buffer }[] = [];
- for (const directory of [relative(REPO_ROOT, MEDIA_CONTROLS_DIR)]) {
+ for (const directory of [relative(REPO_ROOT, MEDIA_CONTROLS_DIR), ...(baseMediaDir === undefined ? [] : [baseMediaDir])]) {
   const names = git(["ls-tree", "-r", "--name-only", "-z", commit, "--", directory]).split("\0")
    .filter((path) => path.startsWith(`${directory}/`) && /^[^/]+\.json$/.test(path.slice(directory.length + 1))).sort();
   for (const path of names) media.push({ file: `${MEDIA_CONTROLS_DIR}/${path.slice(directory.length + 1)}`, bytes: Buffer.from(git(["show", `${commit}:${path}`])) });
@@ -368,7 +369,10 @@ function main(argv: readonly string[]): number {
  if (baseIndex >= 0) {
   const ref = argv[baseIndex + 1];
   if (ref === undefined || ref.startsWith("--")) throw new Error("--floor-base needs a ref");
-  const base = floorAtRef(ref);
+  const directoryIndex = argv.indexOf("--floor-base-media-dir");
+  const baseMediaDir = directoryIndex < 0 ? undefined : argv[directoryIndex + 1];
+  if (directoryIndex >= 0 && (baseMediaDir === undefined || baseMediaDir.startsWith("--"))) throw new Error("--floor-base-media-dir needs a directory");
+  const base = floorAtRef(ref, undefined, baseMediaDir);
   assertCoverageFloorBase(floor, base.floor, base.media);
  }
  if (argv.includes("--update-floor")) {

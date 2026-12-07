@@ -51,7 +51,7 @@ export const STUDIO_APP_DEPS_PARITY: { readonly [K in keyof StudioServerDeps]-?:
   media: BOTH,
   checks: BOTH,
   editorial: BOTH,
-  delivery: localOnly("local-only until D6: the local stack supplies the master tool, signer and jobs (apps/studio/server/local-stack.ts:267) and the deployed delivery job lands in D6, which moves this row to both"),
+  delivery: optional("the local stack supplies delivery; the deployed entry supplies it when media and STUDIO_DELIVERY_JOB are configured (apps/studio/server/main.ts:140-147)"),
   sweeperEmail: BOTH,
   pricing: BOTH,
   workDispatcher: optional("deployed from STUDIO_WORK_JOB with STUDIO_RENDER_URL (apps/studio/server/main.ts:95-102); local only with `inProcessWork` or a `workDispatcher` option, because hosted agent work needs model keys (apps/studio/server/local-stack.ts:262,268,272)"),
@@ -172,7 +172,7 @@ export const STUDIO_PROCESS_ENV_UNUSED: { readonly [P in StudioProcess]: Readonl
 export const STUDIO_INTENDED_DIFFERENCES: readonly { readonly id: string; readonly reason: string }[] = [
   { id: "launchers-in-process", reason: "local launchers run the job entries in process through the same entry functions where deployed processes use Cloud Run launchers (apps/studio/server/local-jobs.ts:131-178, apps/studio/server/main.ts:97-101)" },
   { id: "editorial-animatic-wake", reason: "the local editorial launcher wakes the animatic after its run (apps/studio/server/local-stack.ts:254) where deployed the sweep records it (apps/studio/server/runtime.ts:895)" },
-  { id: "delivery-immediate", reason: "the local delivery launcher delivers the journal token at once (apps/studio/server/local-stack.ts:267) where deployed the sweep delivers it (D6)" },
+  { id: "delivery-immediate", reason: "the local delivery launcher delivers the journal token at once (apps/studio/server/local-stack.ts:267) while deployed delivery uses the configured Cloud Run job (apps/studio/server/main.ts:143-147)" },
   { id: "accounts-page", reason: "the local accounts page reads allowlisted identities (apps/studio/server/local-stack.ts:72-79) where deployed lists studioAccounts (apps/studio/server/main.ts:172-189)" },
   { id: "editorial-review-notice", reason: "the editorial job's review notification refuses (apps/studio/server/editorial-job.ts:127) because normal editorial completion opens no review round (packages/pipeline/src/hosted/studio/editorial/advance.ts:223-290)" },
 ];

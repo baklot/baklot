@@ -48,7 +48,7 @@ interface LegacyDecoderRequest {
  readonly columns?: number;
 }
 
-export type DecoderRequest = LegacyDecoderRequest | (ReviewMediaRequest & { readonly operation: "review_media" }) | (MasterRequest & { readonly operation: "master" }) | (ListeningRoughRequest & { readonly operation: "listening_rough" }) | { readonly operation: "probe_media"; readonly sourceDigest: string; readonly mediaType: string } | (TranscribeRequest & { readonly operation: "transcribe" }) | { readonly operation: "measure"; readonly sourceDigest?: undefined };
+export type DecoderRequest = LegacyDecoderRequest | { readonly operation: "inspect_timeline_archive"; readonly sourceDigest: string } | (ReviewMediaRequest & { readonly operation: "review_media" }) | (MasterRequest & { readonly operation: "master" }) | (ListeningRoughRequest & { readonly operation: "listening_rough" }) | { readonly operation: "probe_media"; readonly sourceDigest: string; readonly mediaType: string } | (TranscribeRequest & { readonly operation: "transcribe" }) | { readonly operation: "measure"; readonly sourceDigest?: undefined };
 
 function sanitizeLabel(text: string): string {
  // Strip control characters, quotes, and format injection; bounded to 64 chars
