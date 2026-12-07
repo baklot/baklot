@@ -350,7 +350,14 @@ export async function readAacPresentation(path: string, fileSize: number, trackI
     } else throw new Error("AAC edit end is not sample-aligned");
     hasMediaEdit = true;
    }
-   if (totalEditTicks !== selected.duration) throw new Error("AAC edit and track durations disagree");
+   // Older FFmpeg muxers round the movie track header up independently of
+   // the edit. This narrow legacy shape preserves the edit as the only
+   // playable endpoint; the extra track tick is never added to audio.
+   const legacyRoundedTrack = movieScale === 1000n && mediaScale === rate &&
+    (rate === 48000n || rate === 44100n) && lastUnitSamples === 1024n &&
+    ((editCount === 1 && headSamples === 1024n) || (editCount === 2 && headSamples === 0n)) &&
+    selected.duration === totalEditTicks + 1n;
+   if (totalEditTicks !== selected.duration && !legacyRoundedTrack) throw new Error("AAC edit and track durations disagree");
   } else if (selected.duration * mediaScale < mediaDuration * movieScale) {
    throw new Error("AAC track and media durations disagree");
   }

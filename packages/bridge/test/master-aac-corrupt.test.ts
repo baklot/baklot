@@ -1,22 +1,33 @@
 import { expect, it } from "bun:test";
 import { spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
+import { accessSync, constants, realpathSync } from "node:fs";
 import { mkdir, mkdtemp, readFile, readdir, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { FileSystemArtifactStore } from "../../core/src/store.ts";
+import { loadStudioToolRegistry } from "../../pipeline/src/hosted/studio/tools.ts";
 import { readAacPresentation } from "../src/inspection/container.ts";
 import { runMaster } from "../src/inspection/master.ts";
 import type { MasterRequest } from "../src/inspection/master-contract.ts";
 import { IsolatedMediaClient } from "../src/isolated-media.ts";
 import { localInspectionRunner } from "../src/local-inspection.ts";
-import { runToolCommand, type StudioCommandResult } from "../src/tool-command.ts";
+import { buildToolCommand, runToolCommand, type StudioCommandResult } from "../src/tool-command.ts";
 
 function command(executable: string, args: readonly string[]): Buffer {
  const result = spawnSync(executable, args, { maxBuffer: 4 * 1024 * 1024 });
  if (result.error) throw result.error;
  if (result.status !== 0) throw new Error(`${executable} failed: ${result.stderr.toString()}`);
  return result.stdout;
+}
+
+// Match the fixed PATH used by runToolCommand, not the test process's PATH.
+function workerExecutable(name: string): string {
+ for (const directory of ["/opt/homebrew/opt/ffmpeg-full/bin", "/opt/homebrew/bin", "/usr/local/bin", "/usr/bin", "/bin"]) {
+  const path = join(directory, name);
+  try { accessSync(path, constants.X_OK); return realpathSync(path); } catch { /* Try the next directory. */ }
+ }
+ throw new Error(`worker executable not found: ${name}`);
 }
 
 function boxes(bytes: Buffer): Array<{ type: string; start: number; end: number }> {
@@ -31,13 +42,15 @@ function boxes(bytes: Buffer): Array<{ type: string; start: number; end: number 
  return result;
 }
 
-it("refuses a damaged AAC packet at strict loudness decoding without publishing a master", async () => {
+it("refuses a damaged AAC packet without publishing a master", async () => {
  const directory = await mkdtemp(join(tmpdir(), "master-aac-corrupt-"));
  try {
+  const ffmpeg = workerExecutable("ffmpeg"), ffprobe = workerExecutable("ffprobe");
+  const version = command(ffmpeg, ["-version"]).toString().split("\n")[0]!;
   const validPath = join(directory, "valid.m4a");
-  command("ffmpeg", ["-v", "error", "-y", "-f", "lavfi", "-i", "sine=frequency=440:sample_rate=48000:duration=3", "-af", "apad=whole_len=144000,atrim=end_sample=144000", "-c:a", "aac", "-ac", "1", "-movie_timescale", "48000", "-movflags", "+faststart", validPath]);
+  command(ffmpeg, ["-v", "error", "-y", "-f", "lavfi", "-i", "sine=frequency=440:sample_rate=48000:duration=3", "-af", "apad=whole_len=144000,atrim=end_sample=144000", "-c:a", "aac", "-ac", "1", "-movie_timescale", "48000", "-movflags", "+faststart", validPath]);
   const original = await readFile(validPath);
-  const packetData = JSON.parse(command("ffprobe", ["-v", "error", "-select_streams", "a:0", "-show_packets", "-show_entries", "packet=pos,size", "-of", "json", validPath]).toString()) as { packets: Array<{ pos: string; size: string }> };
+  const packetData = JSON.parse(command(ffprobe, ["-v", "error", "-select_streams", "a:0", "-show_packets", "-show_entries", "packet=pos,size", "-of", "json", validPath]).toString()) as { packets: Array<{ pos: string; size: string }> };
   const packet = packetData.packets[30];
   if (!packet) throw new Error("fixture has too few AAC packets");
   const start = Number(packet.pos), size = Number(packet.size), changed = start + 2;
@@ -79,8 +92,8 @@ it("refuses a damaged AAC packet at strict loudness decoding without publishing 
    return result;
   };
   await expect(runMaster(damagedPath, damagedRequest, trace)).rejects.toMatchObject({ code: "source_unreadable" });
-  expect(observed.map((entry) => entry.command)).toEqual(["ffprobe/master-facts", "ffmpeg/loudness"]);
-  const probe = observed[0]!.result, loudness = observed[1]!.result;
+  expect(observed[0]?.command).toBe("ffprobe/master-facts");
+  const probe = observed[0]!.result;
   expect(probe.exitCode).toBe(0);
   const facts = JSON.parse(probe.stdout.toString()) as { streams: Array<{ codec_type: string; codec_name: string; id: string; nb_read_frames: string }> };
   const audio = facts.streams.find((stream) => stream.codec_type === "audio");
@@ -88,16 +101,33 @@ it("refuses a damaged AAC packet at strict loudness decoding without publishing 
   const validTiming = await readAacPresentation(validPath, original.length, Number(audio!.id), 48000);
   const damagedTiming = await readAacPresentation(damagedPath, damaged.length, Number(audio!.id), 48000);
   expect(damagedTiming).toEqual(validTiming);
-  expect(Number(audio!.nb_read_frames)).toBe(damagedTiming.decodedFrames);
-  expect(loudness.argv).toContain("-xerror");
-  expect(loudness.exitCode).not.toBe(0);
+  const loudness = observed[1];
+  if (loudness) {
+   expect(observed.map((entry) => entry.command)).toEqual(["ffprobe/master-facts", "ffmpeg/loudness"]);
+   expect(Number(audio!.nb_read_frames)).toBe(damagedTiming.decodedFrames);
+   expect(loudness.result.argv).toContain("-xerror");
+   expect(loudness.result.exitCode).not.toBe(0);
+  } else {
+   expect(observed).toHaveLength(1);
+   expect(Number(audio!.nb_read_frames)).not.toBe(damagedTiming.decodedFrames);
+  }
+  // The pinned Debian worker must exercise the strict loudness path, not just the frame guard.
+  if (/^ffmpeg version 7\.1\.5-0\+deb13u1(?:\s|$)/.test(version)) expect(loudness?.command).toBe("ffmpeg/loudness");
 
-  // Reproduce the previous permissive command using the same reviewed graph and input.
-  const withoutStrict = loudness.argv.filter((part) => part !== "-xerror");
-  const permissive = spawnSync(withoutStrict[0]!, withoutStrict.slice(1), { cwd: directory, maxBuffer: 4 * 1024 * 1024 });
+  // Exercise the registered graph on the exact executable selected by the worker.
+  const graph = `[0:a:0]asplit=2[count_in][loud_in];[count_in]astats=measure_perchannel=none:measure_overall=Number_of_samples[count];[loud_in]atrim=end_sample=${damagedTiming.playableSamples},ebur128=peak=true[loud]`;
+  const built = await buildToolCommand(loadStudioToolRegistry(), "ffmpeg", "loudness", { input: "damaged.m4a", graph }, {
+   directory, resolveInput: async () => ({ path: damagedPath, digest, mediaType: "audio/mp4" }),
+  });
+  if (loudness) expect(loudness.result.argv).toEqual(built.argv);
+  const strictArgs = built.argv.slice(1);
+  const strict = spawnSync(ffmpeg, strictArgs, { cwd: directory, maxBuffer: 4 * 1024 * 1024 });
+  if (strict.error) throw strict.error;
+  expect(strict.status).not.toBe(0);
+  const permissive = spawnSync(ffmpeg, strictArgs.filter((arg) => arg !== "-xerror"), { cwd: directory, maxBuffer: 4 * 1024 * 1024 });
   if (permissive.error) throw permissive.error;
-  expect(permissive.status).toBe(0);
   expect(permissive.stderr.toString()).toMatch(/Number of samples:\s*144000\b/);
+  expect(permissive.status).toBe(0);
 
   const damagedInput = await inputs.put(damagedPath, "audio/mp4");
   expect(String(damagedInput.digest)).toBe(digest);

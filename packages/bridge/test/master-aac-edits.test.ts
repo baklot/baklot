@@ -31,7 +31,7 @@ function box(bytes: Buffer, types: string[]): number {
  return start - 8;
 }
 
-test("a box-consistent 1ms empty edit uses exact 1000Hz timing at 44.1kHz", async () => {
+test("a 1ms empty edit uses exact 1000Hz timing at 44.1kHz", async () => {
  const dir = await mkdtemp(join(tmpdir(), "aac-clock-"));
  try {
   const source = join(dir, "source.mp4");
@@ -50,14 +50,20 @@ test("a box-consistent 1ms empty edit uses exact 1000Hz timing at 44.1kHz", asyn
   expect(audioTrack).toBeGreaterThan(0);
   const audioHeader = audioTrack + 8;
   expect(bytes.toString("ascii", audioHeader + 4, audioHeader + 8)).toBe("tkhd");
-  await expect(runMaster(source, await request(source, 44100))).rejects.toMatchObject({ code: "source_unreadable", detail: "AAC edit and track durations disagree" });
-  bytes.writeUInt32BE(bytes.readUInt32BE(audioHeader + 28) - 1, audioHeader + 28);
-  await writeFile(source, bytes);
+  expect(bytes.readUInt32BE(audioHeader + 28)).toBe(3002);
   const timing = await readAacPresentation(source, (await stat(source)).size, 2, 44100);
   expect(timing.presentationStart).toEqual({ numerator: 1n, denominator: 1000n });
   expect(timing.probeStartTicks).toBe(44n);
   const result = await runMaster(source, await request(source, 44100));
   expect(result.output.facts.sampleCount).toBe(result.probe.sampleCount);
+  for (const delta of [-2, 2, 500]) {
+   const changed = Buffer.from(bytes);
+   changed.writeUInt32BE(3001 + delta, audioHeader + 28);
+   const movie = box(changed, ["moov", "mvhd"]);
+   if (3001 + delta > changed.readUInt32BE(movie + 24)) changed.writeUInt32BE(3001 + delta, movie + 24);
+   await writeFile(source, changed);
+   await expect(readAacPresentation(source, changed.length, 2, 44100)).rejects.toThrow();
+  }
  } finally { await rm(dir, { recursive: true, force: true }); }
 }, 120000);
 
