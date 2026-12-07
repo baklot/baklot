@@ -152,6 +152,20 @@ export {
 
 export {
   TWELVELABS_REVIEW_DESCRIPTOR,
+  TwelveLabsClient,
+  MissingTwelveLabsApiKeyError,
+  TwelveLabsError,
+  TwelveLabsApiError,
+  TwelveLabsParseError,
+  TwelveLabsValidationError,
+  type TwelveLabsConfig,
+  type PegasusVideoSource,
+  type PegasusReferenceImage,
+  type PegasusAnalyzeRequest,
+  type PegasusAnalyzeResponse,
+  type PegasusVerdictRequest,
+  type PegasusVerdictPayload,
+  type PegasusVerdictResult,
 } from "./twelvelabs.ts";
 
 export {

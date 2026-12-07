@@ -79,9 +79,12 @@ export interface PegasusReferenceImage {
  readonly base64?: string | undefined;
 }
 
-export interface PegasusAnalyzeRequest<TSchema = Record<string, unknown>> {
- /** Video URL for direct analysis with no pre-indexing */
- readonly videoUrl: string;
+/** Exactly one video source must be supplied. */
+export type PegasusVideoSource =
+ | { readonly videoUrl: string; readonly videoBase64?: never }
+ | { readonly videoUrl?: never; readonly videoBase64: string };
+
+export type PegasusAnalyzeRequest<TSchema = Record<string, unknown>> = PegasusVideoSource & {
  /** Evaluation prompt text */
  readonly prompt: string;
  /** Up to 4 reference images with names referenced in prompt as <@name> */
@@ -92,7 +95,7 @@ export interface PegasusAnalyzeRequest<TSchema = Record<string, unknown>> {
  readonly temperature?: number | undefined;
  /** Optional maximum output tokens */
  readonly maxTokens?: number | undefined;
-}
+};
 
 export interface PegasusAnalyzeResponse<T = unknown> {
  readonly id?: string | undefined;
@@ -113,8 +116,7 @@ export interface PegasusVerdictPayload {
  readonly detectedDefects?: readonly string[] | undefined;
 }
 
-export interface PegasusVerdictRequest {
- readonly videoUrl: string;
+export type PegasusVerdictRequest = PegasusVideoSource & {
  readonly prompt: string;
  readonly passCriteria: string;
  readonly failIndicators?: readonly string[] | undefined;
@@ -122,7 +124,7 @@ export interface PegasusVerdictRequest {
  readonly minConfidence?: number | undefined;
  readonly temperature?: number | undefined;
  readonly maxTokens?: number | undefined;
-}
+};
 
 export interface PegasusVerdictResult {
  readonly ok: boolean;
@@ -189,14 +191,23 @@ export class TwelveLabsClient {
  }
 
  async analyze<T = unknown>(req: PegasusAnalyzeRequest): Promise<PegasusAnalyzeResponse<T>> {
-  if (!req.videoUrl || req.videoUrl.trim() === "") {
-   throw new TwelveLabsValidationError("videoUrl is required for Twelve Labs Pegasus analysis.");
+  const hasUrl = typeof req.videoUrl === "string" && req.videoUrl.trim() !== "";
+  const hasBase64 = typeof req.videoBase64 === "string" && req.videoBase64.trim() !== "";
+  if (hasUrl === hasBase64) {
+   throw new TwelveLabsValidationError("Provide exactly one of videoUrl or videoBase64 for Twelve Labs Pegasus analysis.");
+  }
+  // https://docs.twelvelabs.io/api-reference/analyze-videos/analyze
+  // The base64-encoded video is limited to 30 MB; decoded images to 20 MB.
+  if (hasBase64 && req.videoBase64!.length > 30_000_000) {
+   throw new TwelveLabsValidationError("videoBase64 exceeds the 30 MB encoded video limit.");
   }
   if (!req.prompt || req.prompt.trim() === "") {
    throw new TwelveLabsValidationError("prompt is required for Twelve Labs Pegasus analysis.");
   }
 
-  const videoInput = { type: "url", url: req.videoUrl };
+  const videoInput = hasUrl
+   ? { type: "url", url: req.videoUrl }
+   : { type: "base64_string", base64_string: req.videoBase64 };
   const body: Record<string, unknown> = {
    model_name: this.modelName,
    video: videoInput,
@@ -234,6 +245,11 @@ export class TwelveLabsClient {
      source.url = img.url;
     } else if (img.base64) {
      source.base64_string = img.base64;
+     const padding = img.base64.endsWith("==") ? 2 : img.base64.endsWith("=") ? 1 : 0;
+     const decodedBytes = Math.floor(img.base64.length * 3 / 4) - padding;
+     if (decodedBytes > 20_000_000) {
+      throw new TwelveLabsValidationError(`Reference image '${img.name}' exceeds the 20 MB decoded image limit.`);
+     }
     } else {
      throw new TwelveLabsValidationError(
       `Reference image '${img.name}' must provide either url or base64.`
@@ -241,7 +257,6 @@ export class TwelveLabsClient {
     }
     return source;
    });
-
    body.prompt_v2 = {
     input_text: req.prompt,
     media_sources: mediaSources,
@@ -380,7 +395,7 @@ export class TwelveLabsClient {
   ].join("\n");
 
   const analysis = await this.analyze<PegasusVerdictPayload>({
-   videoUrl: req.videoUrl,
+   ...(req.videoUrl !== undefined ? { videoUrl: req.videoUrl } : { videoBase64: req.videoBase64 }),
    prompt: fullPrompt,
    referenceImages: req.referenceImages,
    responseSchema: VERDICT_JSON_SCHEMA,
