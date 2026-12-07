@@ -5,7 +5,7 @@
  * does not fit the base, prevents the process from starting.
  */
 import { packEvidence } from "./pack-link.ts";
-import { StudioPackNotLinkedError } from "./pack/api.ts";
+import { StudioPackNotLinkedError } from "./pack/errors.ts";
 import { composeStudioGraph, type StudioComposedGraph, type StudioGraphComposition } from "./pack/graph-compose.ts";
 
 export type {

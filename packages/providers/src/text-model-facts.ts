@@ -1,6 +1,8 @@
 /** Model documentation is validated against the vendor URL allowlists. */
 import { createHash } from "node:crypto";
 import { type TextModelSource } from "./text-model-source.ts";
+import type { TextModelDocument } from "../../core/src/studio/pack-provider-types.ts";
+export type { TextModelDocument } from "../../core/src/studio/pack-provider-types.ts";
 export const TEXT_FACTS_PARSER_VERSION = "text-model-markdown-v1";
 export type TextProvider = "openai" | "gemini";
 export type TextApiFamily = "responses" | "generate-content";
@@ -58,13 +60,6 @@ export type TextFactsResult = {
     readonly ok: false;
     readonly reason: string;
 };
-export interface TextModelDocument {
-    readonly provider: TextProvider;
-    readonly model: string;
-    readonly page: string;
-    readonly rates?: string;
-    readonly guide: string;
-}
 const OPENAI_GUIDE = "https://developers.openai.com/api/docs/guides/reasoning.md";
 const GEMINI_GUIDE = "https://ai.google.dev/gemini-api/docs/thinking";
 const GEMINI_PRICING = "https://ai.google.dev/gemini-api/docs/pricing";

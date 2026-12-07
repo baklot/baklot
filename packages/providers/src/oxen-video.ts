@@ -2,10 +2,8 @@
 import { createHash } from "node:crypto";
 import { ElementsUnsupportedError, type GenerationRequest, type Submission } from "../../core/src/ports.ts";
 import type { OxenVideoModelFacts } from "../../core/src/oxen-request-shape.ts";
-export interface OxenPricedModelFacts extends OxenVideoModelFacts {
-    readonly costPerSecond: number;
-    readonly costPerSecondByResolution: Readonly<Record<string, number>> | null;
-}
+import type { OxenPricedModelFacts } from "../../core/src/studio/pack-provider-types.ts";
+export type { OxenPricedModelFacts } from "../../core/src/studio/pack-provider-types.ts";
 import type { HostedMediaDownloader, HostedProviderOperation, PreparedProviderRequest } from "./kie.ts";
 import { assertOxenGenerationId, type FetchFn, objectOf, OXEN_API_BASE_URL, OXEN_GENERATION_STATUSES, OXEN_QUEUE_PATH, OXEN_VIDEO_ENDPOINT, OxenClient, OxenError, type OxenGeneration, } from "./oxen-client.ts";
 import type { ProviderCapabilitySet, ProviderDescriptor } from "./registry.ts";
