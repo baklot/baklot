@@ -7,6 +7,8 @@
     "contracts/catalog/entry.schema.json": "sha256:f0a8c6ce33715a5a49babcc0e6ffdd47f84af1a7d8a9936f4fc9bc04ba39f899"
   },
   "inputs": {
+    "affiliates.json": "sha256:ea91f2d6ea3b9bc1874e563cb62240b597920cd6a7198f2511985a3a81db9481",
+    "providers.json": "sha256:9a685d5243ce35dd83d209abfc2d57a2fdd0b82610170459de37509af3f3e07d",
     "sources/README.md": "sha256:7ceba626ce113fdd44f818ce92e3a0d163c9912044b1444cc491e97de8c9949b"
   },
   "files": {}
