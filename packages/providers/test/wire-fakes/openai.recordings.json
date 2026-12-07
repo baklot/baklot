@@ -1,0 +1,27 @@
+{
+  "schemaVersion": 1,
+  "vendor": "openai",
+  "values": [
+    {
+      "id": "openai.model",
+      "value": "fake-model",
+      "class": "index",
+      "source": {
+        "path": "packages/providers/test/wire-fakes/openai.synthetic.json",
+        "pointer": "/values/item0"
+      }
+    },
+    {
+      "id": "openai.snapshot",
+      "value": "fake-model-snapshot",
+      "class": "index",
+      "source": {
+        "path": "packages/providers/test/wire-fakes/openai.synthetic.json",
+        "pointer": "/values/item1"
+      }
+    }
+  ],
+  "unproven": [
+    "Synthetic fixture; not vendor data."
+  ]
+}

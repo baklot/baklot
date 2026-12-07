@@ -1,0 +1,45 @@
+{
+  "schemaVersion": 1,
+  "vendor": "gemini",
+  "values": [
+    {
+      "id": "gemini.model",
+      "value": "fake-model",
+      "class": "index",
+      "source": {
+        "path": "packages/providers/test/wire-fakes/gemini.synthetic.json",
+        "pointer": "/values/item0"
+      }
+    },
+    {
+      "id": "gemini.catalogModel",
+      "value": "fake-model",
+      "class": "index",
+      "source": {
+        "path": "packages/providers/test/wire-fakes/gemini.synthetic.json",
+        "pointer": "/values/item1"
+      }
+    },
+    {
+      "id": "gemini.price.inputRaw",
+      "value": "synthetic",
+      "class": "index",
+      "source": {
+        "path": "packages/providers/test/wire-fakes/gemini.synthetic.json",
+        "pointer": "/values/item2"
+      }
+    },
+    {
+      "id": "gemini.price.inputUsdPer1M",
+      "value": 1,
+      "class": "index",
+      "source": {
+        "path": "packages/providers/test/wire-fakes/gemini.synthetic.json",
+        "pointer": "/values/item3"
+      }
+    }
+  ],
+  "unproven": [
+    "Synthetic fixture; not vendor data."
+  ]
+}

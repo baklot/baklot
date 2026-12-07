@@ -1,0 +1,18 @@
+{
+  "schemaVersion": 1,
+  "vendor": "fal",
+  "values": [
+    {
+      "id": "fake-image",
+      "value": "fake-image",
+      "class": "index",
+      "source": {
+        "path": "packages/providers/test/wire-fakes/fal.synthetic.json",
+        "pointer": "/values/item0"
+      }
+    }
+  ],
+  "unproven": [
+    "Synthetic fixture; not vendor data."
+  ]
+}

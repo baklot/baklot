@@ -1,0 +1,68 @@
+{
+  "format": "studio-media-fetch-policies-v1",
+  "policies": {
+    "studio.fal": {
+      "hosts": [
+        "fal.media",
+        "v3.fal.media",
+        "v3b.fal.media",
+        "storage.googleapis.com"
+      ],
+      "maxBytes": 536870912,
+      "types": [
+        "image/png",
+        "image/jpeg",
+        "image/webp"
+      ],
+      "sources": [
+        {
+          "value": "fal.media",
+          "document": "https://fal.ai/docs/documentation/model-apis/inference/queue",
+          "lines": "Provider API documentation"
+        },
+        {
+          "value": "v3.fal.media",
+          "document": "https://fal.ai/docs/documentation/model-apis/inference/queue",
+          "lines": "Provider API documentation"
+        },
+        {
+          "value": "v3b.fal.media",
+          "document": "https://fal.ai/docs/documentation/model-apis/inference/queue",
+          "lines": "Provider API documentation"
+        },
+        {
+          "value": "storage.googleapis.com",
+          "document": "https://fal.ai/docs/documentation/model-apis/inference/queue",
+          "lines": "Provider API documentation"
+        },
+        {
+          "value": "image/png",
+          "document": "https://fal.ai/docs/documentation/model-apis/inference/queue",
+          "lines": "Provider API documentation"
+        },
+        {
+          "value": "image/jpeg",
+          "document": "https://fal.ai/docs/documentation/model-apis/inference/queue",
+          "lines": "Provider API documentation"
+        },
+        {
+          "value": "image/webp",
+          "document": "https://fal.ai/docs/documentation/model-apis/inference/queue",
+          "lines": "Provider API documentation"
+        }
+      ]
+    }
+  },
+  "routes": [
+    {
+      "endpointId": "fal.queue",
+      "operationClass": "still-edit",
+      "policy": "studio.fal",
+      "types": [
+        "image/png",
+        "image/jpeg",
+        "image/webp"
+      ]
+    }
+  ]
+}

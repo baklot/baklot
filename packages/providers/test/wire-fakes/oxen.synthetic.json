@@ -1,0 +1,12 @@
+{
+  "values": {
+    "item0": {
+      "generations": [
+        {
+          "generation_id": "fake-generation",
+          "status": "queued"
+        }
+      ]
+    }
+  }
+}
