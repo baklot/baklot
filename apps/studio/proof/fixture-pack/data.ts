@@ -15,12 +15,20 @@ const guide = "https://developers.openai.com/api/docs/guides/reasoning.md";
 const pageText = `- Output modalities: text\n| Responses | \`v1/responses\` | Supported |\n- structured_outputs\n- Default snapshot: \`${model}\`\n- 100,000 context window\n- Maximum input tokens: 90,000\n- 10,000 max output tokens\n- Reasoning token support\nReasoning.effort supports none.\n### Text tokens\n| Metric | Price | Unit |\n| --- | ---: | --- |\n| Input | $0.10 | 1M tokens |\n| Cached input | $0.01 | 1M tokens |\n| Output | $0.20 | 1M tokens |\n## End\n`;
 const guideText = "Reasoning tokens are billed as [output tokens](https://openai.com/api/pricing). Set max_output_tokens to limit the total number of tokens the model generates, including reasoning tokens.";
 const document = (url: string, text: string) => ({ url, text, observedAt, sha256: createHash("sha256").update(text).digest("hex") });
+// t2-a1: fake Gemini documentation drives the public image-read tests.
+const geminiModel = "gemini-3.5-flash-lite";
+const geminiPage = `https://ai.google.dev/gemini-api/docs/models/${geminiModel}`;
+const geminiGuide = "https://ai.google.dev/gemini-api/docs/thinking";
+const geminiPricing = "https://ai.google.dev/gemini-api/docs/pricing";
+const geminiPageText = `Model code \`${geminiModel}\`\n**Output** Text\n[**Structured outputs**](/docs/structured-output) type="supported"\n[**Thinking**](/docs/thinking) type="supported"\nInput token limit** 100,000\nOutput token limit** 10,000`;
+const geminiPricingText = `## Synthetic {% id="${geminiModel}" %}\n{% tab title="Standard" %}\n* Input price\n* Free\n* $0.10 (text), $0.10 (image)\n---\n* Output price (including thinking tokens)\n* Free\n* $0.20\n---\n{% tab title="Batch" %}`;
+const geminiGuideText = "max_output_tokens applies to the combined total of thinking tokens and output tokens";
 const record = (name: string) => ({ name, summary: "Synthetic wire fixture", site: unknown, signUp: unknown, keysPage: unknown, priceIndexRoutes: [] });
 export const providerData: StudioPackCode["providerData"] = {
  records: { openai: record("OpenAI"), gemini: record("Gemini"), fal: record("fal"), kie: record("KIE"), oxen: record("Oxen"), atlasCloud: record("Atlas Cloud") },
  affiliates: {}, oxen: [{ id: "wan-v3-0-video", minSeconds: 1, maxSeconds: 30, resolutions: null, seedParameter: false, costPerSecond: 0.01, costPerSecondByResolution: null }],
  categories: PROVIDER_CATEGORIES.map(({ id, serviceCapabilities }) => ({ id, label: id, sentence: "Synthetic wire fixture.", serviceCapabilities, referenceJob: { inputTokens: 100, outputTokens: 100 }, referenceWords: "Synthetic test request", facts: ["structuredOutput"] })),
- text: { candidates: [{ provider: "openai", model, page, guide }], sources: { [page]: document(page, pageText), [guide]: document(guide, guideText) } },
+ text: { candidates: [{ provider: "openai", model, page, guide }, { provider: "gemini", model: geminiModel, page: geminiPage, guide: geminiGuide, rates: geminiPricing }], sources: { [page]: document(page, pageText), [guide]: document(guide, guideText), [geminiPage]: document(geminiPage, geminiPageText), [geminiGuide]: document(geminiGuide, geminiGuideText), [geminiPricing]: document(geminiPricing, geminiPricingText) } },
 };
 
 /** Render profiles used only with the synthetic test command registry. */
@@ -85,6 +93,21 @@ export function textCatalogFile() {
  const entry = { ...base, revision: hostedContentDigest(base) };
  const pointers = ["/quoteRate", "/capabilities/structuredOutput", "/licence/commercialUse", "/deprecation", "/listPrice", ...["protocols", "inputModalities", "outputModalities", "contextTokens", "inputTokens", "outputTokens", "rateCard"].map((key) => `/language/${key}`)];
  return { schemaVersion: 1, provider: "openai", entries: [entry], derivations: { [model]: pointers.map((pointer) => ({ fact: pointer, from: ["synthetic"] })) }, findings: [] };
+}
+
+// t2-a1: a fake-priced image reader for checks against the in-process Gemini transport.
+export function geminiCatalogFile() {
+ const sourceEntry = textCatalogFile().entries[0]!;
+ const { revision: _revision, ...base } = sourceEntry;
+ const synthetic = {
+  ...base, provider: "gemini", model: geminiModel,
+  capabilities: { ...base.capabilities, readsImages: fact(true) },
+  limits: { ...base.limits, inputBytes: fact(256 * 1024 * 1024) },
+  language: { ...base.language, protocols: fact(["generateContent"]), inputModalities: fact(["text", "image"]) },
+ };
+ const entry = { ...synthetic, revision: hostedContentDigest(synthetic) };
+ const pointers = ["/quoteRate", "/capabilities/structuredOutput", "/capabilities/readsImages", "/limits/inputBytes", "/licence/commercialUse", "/deprecation", "/listPrice", ...["protocols", "inputModalities", "outputModalities", "contextTokens", "inputTokens", "outputTokens", "rateCard"].map((key) => `/language/${key}`)];
+ return { schemaVersion: 1, provider: "gemini", entries: [entry], derivations: { [geminiModel]: pointers.map((pointer) => ({ fact: pointer, from: ["synthetic"] })) }, findings: [] };
 }
 
 
