@@ -6,7 +6,9 @@
     ".": "./src/index.ts",
     "./manifest": "./src/manifest.ts",
     "./gate-result": "./src/gate-result.ts",
-    "./src/*": "./src/*"
+    "./src/*": "./src/*",
+    "./inspection-worker/*": "./inspection-worker/*",
+    "./render-worker/*": "./render-worker/*"
   },
   "dependencies": {
     "@baklot/assembly": "workspace:*",
