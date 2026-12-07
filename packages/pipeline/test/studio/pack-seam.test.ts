@@ -47,6 +47,18 @@ describe("studio pack seam", () => {
   expect(() => validateStudioPack({ ...pack, manifest: { ...pack.manifest, engineApi: 2 } }, undefined, root)).toThrow("engine API 2");
   expect(() => validateStudioPack({ ...pack, manifest: { ...pack.manifest, instruments: { example: { module: "missing.ts" } } } }, undefined, root)).toThrow("instrument example entry missing.ts is unavailable");
  });
+ test("validates every declared worker path", () => {
+  const pack = fixture();
+  const withWorkers = (worker: unknown, workers: unknown) => ({
+   ...pack, manifest: { ...pack.manifest, instruments: { example: { module: "example.ts", worker, workers } } },
+  });
+  expect(() => validateStudioPack(withWorkers("example.ts", ["example.ts"]), undefined, root)).not.toThrow();
+  for (const path of ["/outside.ts", "../outside.ts", "nested/../outside.ts", "missing.ts"]) {
+   expect(() => validateStudioPack(withWorkers(undefined, [path]), undefined, root)).toThrow("instrument example entry");
+   expect(() => validateStudioPack(withWorkers(path, []), undefined, root)).toThrow("instrument example entry");
+  }
+  expect(() => validateStudioPack(withWorkers(undefined, ["example.ts", 42]), undefined, root)).toThrow("declaration is invalid");
+ });
  test("refuses invalid pack provider facts", () => {
   const pack = fixture();
   expect(() => validateStudioPack({ ...pack, code: { ...pack.code, providerData: { ...pack.code.providerData, records: { test: {} } } } }, undefined, root)).toThrow("provider records are invalid");
