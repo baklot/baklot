@@ -65,6 +65,8 @@ jobs:
             shard: '2'
           - runner: ubuntu-latest
             shard: '3'
+          - runner: ubuntu-latest
+            shard: '4'
           - runner: macos-latest
             shard: mac
     runs-on: ${{ matrix.runner }}
@@ -93,7 +95,7 @@ jobs:
             path="${path%%[[:space:]]*}"
             if [ -n "$path" ] && [ -f "$path" ]; then args+=("--path-ignore-patterns=$path"); fi
           done < scripts/ci/mac-tests.txt
-          stoop run --allow-network -- bun scripts/run-deterministic-tests.ts --timeout=75000 --parallel=1 --shard="$SHARD/3" "${args[@]}"
+          stoop run --allow-network -- bun scripts/run-deterministic-tests.ts --timeout=75000 --parallel=1 --shard="$SHARD/4" "${args[@]}"
       - name: Test macOS files
         if: runner.os == 'macOS'
         run: |
