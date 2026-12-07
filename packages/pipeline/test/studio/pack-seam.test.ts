@@ -9,6 +9,11 @@ const root = mkdtempSync(join(tmpdir(), "pack-seam-"));
 const dir = join(root, "content/techniques");
 mkdirSync(dir, { recursive: true });
 for (const id of ENGINE_REFERENCED_TECHNIQUES) writeFileSync(join(dir, `${id}.json`), JSON.stringify({ id, implementation: null }));
+mkdirSync(join(root, "content/pipeline"), { recursive: true });
+for (const id of ["film", "audio"]) writeFileSync(join(root, "content/pipeline", `${id}.json`), JSON.stringify({
+ id, description: "Example", defaultRubricPack: "example", scaleGuidance: { spot: "shot", episode: "scene", feature: "sequence" },
+ stations: ["intent", "produce", "deliver"].map((slug) => ({ slug, label: slug, description: "Example", kills: "risk", lockedArtifact: "output", inputs: [], workers: ["make", "challenge", "resolve"], reviewers: [], gates: ["check"] })),
+}));
 writeFileSync(join(root, "example.ts"), "export {};\n");
 afterAll(() => rmSync(root, { recursive: true, force: true }));
 const hash = (digit: string) => `sha256:${digit.repeat(64)}`;
@@ -26,6 +31,16 @@ function fixture(): StudioPack {
 }
 
 describe("studio pack seam", () => {
+ test("refuses missing and invalid pipeline specifications", () => {
+  const path = join(root, "content/pipeline/film.json");
+  const valid = readFileSync(path);
+  try {
+   rmSync(path);
+   expect(() => validateStudioPack(fixture(), undefined, root)).toThrow("pipeline film is missing or invalid");
+   writeFileSync(path, "{}");
+   expect(() => validateStudioPack(fixture(), undefined, root)).toThrow("pipeline film is invalid");
+  } finally { writeFileSync(path, valid); }
+ });
  test("validates the pack and refuses an incompatible engine", () => {
   const pack = fixture();
   expect(validateStudioPack(pack, "fixture-pack", root)).toBe(pack);
