@@ -1,4 +1,5 @@
 import { z } from "zod";
+import mediaControlsContract from "../../../../contracts/studio/media-controls.schema.json";
 import { controlMediumSchema, digestSchema, localIdSchema, nonEmptyStringSchema, nonNegativeIntegerSchema, timestampSchema } from "./common.ts";
 import { checkIdSchema } from "./gate-release.ts";
 import { validateWithZod, type StudioValidationResult } from "./validation.ts";
@@ -24,7 +25,7 @@ export const mediaControlWhereSchema = z.union([
 export const mediaControlProvenanceSchema = z.object({
   class: z.enum(["recorded", "excerpt", "made", "converted"]),
   decision: nonEmptyStringSchema,
-  decidedBy: nonEmptyStringSchema,
+  decidedBy: z.string().refine((value) => mediaControlsContract.$defs.provenance.properties.decidedBy.enum.includes(value), "invalid decider"),
   decidedAt: timestampSchema,
   why: nonEmptyStringSchema,
   source: mediaControlSourceSchema,
