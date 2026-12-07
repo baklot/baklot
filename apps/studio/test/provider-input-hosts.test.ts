@@ -36,13 +36,15 @@ describe("the provider input hosts", () => {
   expect(policyOf(depsWith(["v3.fal.media"])).allowedHosts).toEqual(["v3.fal.media"]);
  });
 
- test("no deployed server file sets the list; only its declaration and its single read name it", async () => {
+ test("the override is declared local-only and read once by the runtime", async () => {
   const named: string[] = [];
   for (const entry of await readdir(SERVER, { recursive: true })) {
    if (!entry.endsWith(".ts")) continue;
    if ((await readFile(join(SERVER, entry), "utf8")).includes("providerInputHosts")) named.push(entry);
   }
-  expect(named.sort()).toEqual(["deps.ts", "runtime.ts"]);
+  expect(named.sort()).toEqual(["composition.ts", "deps.ts", "runtime.ts"]);
+  const composition = await readFile(join(SERVER, "composition.ts"), "utf8");
+  expect(composition).toMatch(/providerInputHosts:\s*localOnly\(/);
   const runtime = await readFile(join(SERVER, "runtime.ts"), "utf8");
   expect(runtime.match(/providerInputHosts/g)).toHaveLength(1);
   expect(runtime).toContain("allowedHosts: deps.providerInputHosts ?? PROVIDER_INPUT_HOSTS,");

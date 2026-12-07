@@ -183,12 +183,9 @@ export const STUDIO_INTENDED_DIFFERENCES: readonly { readonly id: string; readon
  */
 export const STUDIO_LANE_SWEEP_BYPASS: Readonly<Record<string, string>> = {
   "apps/studio/proof/lanes/archive-resume.ts": "injects a bounded renderer and a no-renderer worker and restarts over one store, which the mounted route cannot take",
-  "apps/studio/proof/lanes/l-assets-2.ts": "settles what a finished still step billed, stepwise",
-  "apps/studio/proof/lanes/l-auth.ts": "wraps the provider work with scripted keys",
   "apps/studio/proof/lanes/l-deliv.ts": "drains the delivery fixture's continuation roots under the fixture's release",
   "apps/studio/proof/lanes/l-ij-audio.ts": "holds KIE music before send and supplies the lane's own result host",
   "apps/studio/proof/lanes/l-prov.ts": "steps provider work one production at a time and settles each step",
-  "apps/studio/proof/study-archive-resume.ts": "drives archive and resume of a study request over one store with its own worker",
 };
 
 /** What one request listener built: the dependencies it serves with, the studio runtime over them, and the sweep runtime it mounts (null with no sweeper identity). */
