@@ -92,6 +92,10 @@ export function mediaCatalogFiles() {
   file.entries.push(entry);
   file.derivations[model] = pointers.map((pointer) => ({ fact: pointer, from: ["synthetic"] }));
  }
+ // t2-s1: a synthetic conversion rate for testing credit settlement, not a vendor price.
+ Object.assign(byProvider.get("kie")!, {
+  units: { credit: { value: { amountMicroUsd: 1000, unit: "credit" }, source } },
+ });
  return Object.fromEntries([...byProvider].map(([provider, file]) => {
   file.entries.sort((a, b) => a.model < b.model ? -1 : a.model > b.model ? 1 : 0);
   return [`catalog/${provider}.json`, file];
