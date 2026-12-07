@@ -174,7 +174,7 @@ describe("studio start-frame publication", () => {
       };
       const options = optionsFor(w.still.digest);
       const publishing = publishStudioStartFrame(w.db, ADDRESS, w.claim, startFrameOf(w), sign, options);
-      await entered.promise;
+      await Promise.race([entered.promise, publishing.then(() => { throw new Error("publication completed before signing"); })]);
       if (changed === "pointer") await replaceStill(w);
       else await w.db.transaction(async (tx) => tx.delete(hostedArtifactProductionGrantPath(ACCOUNT, w.still.digest, PRODUCTION)));
       resume.resolve();

@@ -53,6 +53,14 @@ export function createFixturePack(options: { starterPlanChecks?: boolean } = {})
    task.media.audio.revise = revise;
    writeFileSync(path, `${JSON.stringify(task, null, 2)}\n`);
   }
+  // t2-w4: exercise transitions revision with synthetic editorial work.
+  {
+   const path = join(pack, "content/agent-tasks/bridges.json");
+   const task = JSON.parse(readFileSync(path, "utf8"));
+   task.revise = { role: task.make.role, returns: "document", at: null, task: "Revise the synthetic transitions.", maxOutputTokens: 2048, enabled: true };
+   task.media.audio.revise = { role: task.media.audio.make.role, returns: "document", at: null, task: "Revise the synthetic audio transitions.", maxOutputTokens: 2048, enabled: true };
+   writeFileSync(path, `${JSON.stringify(task, null, 2)}\n`);
+  }
   writeFileSync(join(pack, "release.json"), `${JSON.stringify(fixtureRelease(evidence), null, 2)}\n`);
   const files = { "catalog/openai.json": textCatalogFile(), "catalog/gemini.json": geminiCatalogFile(), ...mediaCatalogFiles(), ...audioCatalogFiles() };
   const folder = join(pack, "catalog/catalog");
