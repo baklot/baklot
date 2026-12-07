@@ -230,6 +230,8 @@ export const fixtureEvidence = {
   ...fixtureEvidenceNodes.map(([station, unitKind, unit, gate, instrument, selector]) => ({
    afterBase: 0,
    node: { station, unitKind, unit, gate, instrument, authority: "instrument" as const, decides: "required" as const, media: [unitKind === "audio" ? "audio" : "document"], inputs: [
+    // t2-w1: package measurements bind the inputs whose changes invalidate delivery.
+    ...(instrument === "package-inspection" ? ["master-spec/{deliverable}", "master-spec/{deliverable}#revision", "deliverables", "edit-decision@locked", "edit-decision#locked-revision", "captions"].map((selector) => ({ selector, edge: "binds" })) : []),
     { selector, edge: "binds" },
     ...(instrument === "board-index" ? [{ selector: "shot-contract", edge: "binds" }] : []),
     ...(instrument === "fixture-animatic" ? [{ selector: "production-plan", edge: "binds" }] : []),
