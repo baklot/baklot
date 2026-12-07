@@ -15,7 +15,7 @@ import {
 import { validateWithZod, type StudioValidationResult } from "../validation.ts";
 
 /** The sha256 of contracts/studio/documents/shot-contract.schema.json. The mirror agreement test checks this pin. */
-export const STUDIO_SHOT_CONTRACT_SCHEMA_SHA256 = "a69762966e6b3d3db707c88ccf69a142592fe69d576bbd89a3785de922ad781f";
+export const STUDIO_SHOT_CONTRACT_SCHEMA_SHA256 = "65105d35628b339d25e9115d78b5cfe2e07256906547effa1131a212ebb414b3";
 
 const visualStatusSchema = z.enum(["illustrative reconstruction", "hypothetical future", "deterministic diagram", "archival record"]);
 
