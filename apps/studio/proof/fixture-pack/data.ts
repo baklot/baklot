@@ -248,8 +248,8 @@ import starterRelease from "../../../../packs/starter/release.json";
 import { composeStudioGraph } from "../../../../packages/pipeline/src/hosted/studio/pack/graph-compose.ts";
 
 /** A synthetic release closes over exactly the graph installed by the fixture. */
-export function fixtureRelease() {
- const { graph, sha256 } = composeStudioGraph(fixtureEvidence);
+export function fixtureRelease(evidence = fixtureEvidence) {
+ const { graph, sha256 } = composeStudioGraph(evidence);
  const instruments: Record<string, { implementationDigest: string | null; controls: Record<string, string> }> = { ...starterRelease.gate.instruments };
  for (const node of graph.evidence) {
   if (node.authority === "human" || instruments[node.instrument] !== undefined) continue;

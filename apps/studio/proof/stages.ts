@@ -61,7 +61,7 @@ export async function readPlanProof(page: Page, productionId: string): Promise<P
       if (skipped.length !== rows.length || skipped[0]?.detail.record.notRequiredFor !== form || skipped.some((row) => row.detail.record.notRequiredFor !== form || row.detail.record.check !== null || row.status !== "pending" || row.value !== "Not required for this form. Not counted as passed.")) throw new Error(`${instrument} has inconsistent skipped evidence`);
       return `${instrument} not required for ${form}`;
     }
-    if (rows.some((row) => row.status !== "passed" || typeof row.detail.record.check !== "string")) throw new Error(`${instrument} has a non-passing check`);
+    if (rows.some((row) => row.status !== "passed" || typeof row.detail.record.check !== "string")) throw new Error(`${instrument} has a non-passing check: ${JSON.stringify(rows)}`);
     return `${instrument} passed`;
   });
   return { revision: [...revisions][0]!, instruments: lines.join(", "), review };

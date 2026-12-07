@@ -5,6 +5,7 @@ import { resolve, join } from "node:path";
 import { hostedContentDigest } from "../../../../packages/pipeline/src/hosted/intent.ts";
 import { writePackLink } from "../../../../scripts/pack/link.ts";
 import { audioCatalogFiles, fixtureEvidence, fixtureManifest, fixtureRelease, geminiCatalogFile, mediaCatalogFiles, textCatalogFile } from "./data.ts";
+import starterEvidence from "../../../../packs/starter/content/evidence.json";
 
 function copyTree(source: string, destination: string): void {
  mkdirSync(destination, { recursive: true });
@@ -16,14 +17,18 @@ function copyTree(source: string, destination: string): void {
 }
 
 /** Build the synthetic pack without changing the repository's selected pack. */
-export function createFixturePack(): { root: string; cleanup: () => void } {
+export function createFixturePack(options: { starterPlanChecks?: boolean } = {}): { root: string; cleanup: () => void } {
  const repo = resolve(import.meta.dir, "../../../..");
  const temporary = mkdtempSync(join(tmpdir(), "studio-fixture-pack-"));
  try {
   const pack = join(temporary, "pack");
   copyTree(resolve(repo, "packs/starter"), pack);
   writeFileSync(join(pack, "pack.json"), `${JSON.stringify(fixtureManifest, null, 2)}\n`);
-  writeFileSync(join(pack, "content/evidence.json"), `${JSON.stringify(fixtureEvidence, null, 2)}\n`);
+  const starterPlanInstruments = new Set(starterEvidence.nodes.filter(({ node }) => node.gate === "plan").map(({ node }) => node.instrument));
+  const evidence = options.starterPlanChecks
+   ? { ...fixtureEvidence, nodes: fixtureEvidence.nodes.filter(({ node }) => node.gate !== "plan" || starterPlanInstruments.has(node.instrument)) }
+   : fixtureEvidence;
+  writeFileSync(join(pack, "content/evidence.json"), `${JSON.stringify(evidence, null, 2)}\n`);
   // t2-s1: give the synthetic sound-only production its editorial makers.
   for (const stage of ["mix", "titles-captions"]) {
    const path = join(pack, "content/agent-tasks", `${stage}.json`);
@@ -48,7 +53,7 @@ export function createFixturePack(): { root: string; cleanup: () => void } {
    task.media.audio.revise = revise;
    writeFileSync(path, `${JSON.stringify(task, null, 2)}\n`);
   }
-  writeFileSync(join(pack, "release.json"), `${JSON.stringify(fixtureRelease(), null, 2)}\n`);
+  writeFileSync(join(pack, "release.json"), `${JSON.stringify(fixtureRelease(evidence), null, 2)}\n`);
   const files = { "catalog/openai.json": textCatalogFile(), "catalog/gemini.json": geminiCatalogFile(), ...mediaCatalogFiles(), ...audioCatalogFiles() };
   const folder = join(pack, "catalog/catalog");
   mkdirSync(folder, { recursive: true });
@@ -78,7 +83,7 @@ export function createFixturePack(): { root: string; cleanup: () => void } {
 export function installFixturePack(): () => void {
  const link = resolve(import.meta.dir, "../../../../packages/pipeline/src/hosted/studio/pack-link.ts");
  const original = readFileSync(link);
- const fixture = createFixturePack();
+ const fixture = createFixturePack({ starterPlanChecks: true });
  try {
   writePackLink(fixture.root, link);
   return () => { writeFileSync(link, original); fixture.cleanup(); };
