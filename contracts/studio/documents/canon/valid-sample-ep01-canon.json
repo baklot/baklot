@@ -1,0 +1,13 @@
+{
+  "entries": [
+    {
+      "body": {
+        "description": "A small brass lantern repaired by the maker."
+      },
+      "domain": "prop",
+      "key": "prop:lantern"
+    }
+  ],
+  "schemaVersion": 1,
+  "scope": "production"
+}

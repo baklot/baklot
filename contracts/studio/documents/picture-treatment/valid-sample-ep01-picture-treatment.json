@@ -1,0 +1,30 @@
+{
+  "filter": {
+    "colorbalance": {
+      "highlights": {
+        "b": 0,
+        "g": 0,
+        "r": 0
+      },
+      "midtones": {
+        "b": 0,
+        "g": 0,
+        "r": 0
+      },
+      "shadows": {
+        "b": 0,
+        "g": 0,
+        "r": 0
+      }
+    },
+    "eq": {
+      "brightness": 0,
+      "contrast": 1,
+      "gamma": 1,
+      "saturation": 1
+    }
+  },
+  "gradeIntent": "Keep the lantern warm and the water natural.",
+  "look": "Dawn light over the harbor",
+  "schemaVersion": 2
+}

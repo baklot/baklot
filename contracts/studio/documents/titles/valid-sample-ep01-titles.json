@@ -1,0 +1,13 @@
+{
+  "schemaVersion": 2,
+  "titles": {
+    "title-1": {
+      "face": "sans",
+      "fromFrame": 0,
+      "placement": "center",
+      "size": "title",
+      "text": "Harbor at dawn",
+      "toFrame": 72
+    }
+  }
+}

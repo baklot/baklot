@@ -1,0 +1,25 @@
+{
+  "program": {
+    "maxLoudnessRangeLu": null,
+    "maxTruePeakDbfs": -1,
+    "targetLufs": -16,
+    "toleranceLu": 1
+  },
+  "rule": "linear",
+  "schemaVersion": 2,
+  "standard": "apple-podcasts",
+  "stems": {
+    "bed": {
+      "gainDb": 0
+    },
+    "effect": {
+      "gainDb": 0
+    },
+    "score": {
+      "gainDb": 0
+    },
+    "voice": {
+      "gainDb": 0
+    }
+  }
+}

@@ -1,0 +1,15 @@
+{
+  "claims": [
+    {
+      "assertion": "The lantern is ready.",
+      "id": "claim-1",
+      "lineIds": [
+        "line-1"
+      ],
+      "sourceIds": [
+        "source-1"
+      ]
+    }
+  ],
+  "schemaVersion": 1
+}

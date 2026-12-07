@@ -1,0 +1,36 @@
+{
+  "canonKeys": [
+    "prop:lantern"
+  ],
+  "handleFrames": 0,
+  "id": "sh082",
+  "narrativePurpose": "Place the lantern beside the harbor at sunrise.",
+  "ordinal": 2,
+  "performance": {
+    "audio": {
+      "mode": "none"
+    },
+    "characters": {
+      "kind": "none"
+    },
+    "source": {
+      "kind": "generated"
+    }
+  },
+  "permittedSubstitutions": [],
+  "prohibitions": [],
+  "prompt": "A brass lantern beside the harbor as daylight reaches the water.",
+  "requiredDepartments": [],
+  "requiredVisible": [
+    "brass lantern",
+    "harbor water"
+  ],
+  "requirements": {
+    "capabilities": [],
+    "startFrame": "required"
+  },
+  "sceneId": "scene-1",
+  "schemaVersion": 1,
+  "targetFrames": 72,
+  "waivedDepartments": []
+}

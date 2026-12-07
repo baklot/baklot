@@ -1,0 +1,12 @@
+{
+  "cues": [
+    {
+      "cueId": "line-1",
+      "fromFrame": 0,
+      "text": "The lamp is ready for the harbor.",
+      "toFrame": 72
+    }
+  ],
+  "schemaVersion": 1,
+  "timingSource": "narration_cues"
+}

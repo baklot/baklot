@@ -1,0 +1,11 @@
+{
+  "members": [
+    {
+      "id": "reader",
+      "name": "Reader",
+      "role": "narrator",
+      "voiceId": "sample-voice"
+    }
+  ],
+  "schemaVersion": 1
+}

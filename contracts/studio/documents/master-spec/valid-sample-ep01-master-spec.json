@@ -1,0 +1,25 @@
+{
+  "audio": {
+    "channels": 2,
+    "codec": "aac",
+    "sampleRate": 48000
+  },
+  "captionFormat": "webvtt",
+  "codec": "h264",
+  "colour": "bt709",
+  "container": "mp4",
+  "deliverableId": "16x9",
+  "fps": 24,
+  "kind": "picture",
+  "loudness": {
+    "maxLoudnessRangeLu": null,
+    "maxTruePeakDbfs": -1,
+    "targetLufs": -16,
+    "toleranceLu": 1
+  },
+  "raster": {
+    "height": 1080,
+    "width": 1920
+  },
+  "schemaVersion": 1
+}

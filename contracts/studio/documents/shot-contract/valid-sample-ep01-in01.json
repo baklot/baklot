@@ -1,0 +1,35 @@
+{
+  "canonKeys": [
+    "prop:lantern"
+  ],
+  "handleFrames": 0,
+  "id": "in01",
+  "narrativePurpose": "Establish the workshop before sunrise.",
+  "ordinal": 0,
+  "performance": {
+    "audio": {
+      "mode": "none"
+    },
+    "characters": {
+      "kind": "none"
+    },
+    "source": {
+      "kind": "generated"
+    }
+  },
+  "permittedSubstitutions": [],
+  "prohibitions": [],
+  "prompt": "A brass lantern sits on a workbench before dawn.",
+  "requiredDepartments": [],
+  "requiredVisible": [
+    "brass lantern"
+  ],
+  "requirements": {
+    "capabilities": [],
+    "startFrame": "required"
+  },
+  "sceneId": "scene-1",
+  "schemaVersion": 1,
+  "targetFrames": 72,
+  "waivedDepartments": []
+}
