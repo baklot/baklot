@@ -22,12 +22,18 @@ RUN mkdir -p /models \
     && echo "29940d98d42b91fbd05ce489f3ecf7c72f0a42f027e4875919a28fb4c04ea2cf  /models/ggml-silero-v5.1.2.bin" | sha256sum -c -
 
 FROM oven/bun:1.4.4-slim AS decoder-dependencies
+ARG PACK_DIR=packs/starter
 WORKDIR /app
-COPY package.json bun.lock ./
+COPY package.json bun.lock tsconfig.json tsconfig.base.json ./
 COPY packages ./packages
-RUN bun install --frozen-lockfile --ignore-scripts --filter @baklot/bridge
+COPY ${PACK_DIR} ./${PACK_DIR}
+COPY contracts ./contracts
+COPY scripts/pack ./scripts/pack
+RUN bun install --frozen-lockfile --ignore-scripts \
+    && bun scripts/pack/link.ts "$PACK_DIR" && bun "$PACK_DIR/release.ts" --check
 
 FROM oven/bun:1.4.4-slim AS decoder-root
+ARG PACK_DIR=packs/starter
 RUN apt-get update && apt-get install -y --no-install-recommends \
     ffmpeg=7:7.1.5-0+deb13u1 tesseract-ocr=5.5.0-1+b1 \
     tesseract-ocr-eng=1:4.1.0-2 tesseract-ocr-osd=1:4.1.0-2 \
@@ -42,11 +48,10 @@ RUN mkdir /workspace && chown 1000:1000 /workspace
 WORKDIR /app
 COPY --from=decoder-dependencies /app/node_modules ./node_modules
 COPY --from=decoder-dependencies /app/packages ./packages
-COPY contracts/studio/tools ./contracts/studio/tools
-COPY contracts/studio/tool-commands ./contracts/studio/tool-commands
+COPY contracts ./contracts
 RUN test -r contracts/studio/tools/ffmpeg.json && test -r contracts/studio/tools/ffprobe.json \
     && test -r contracts/studio/tool-commands/l-f.json
-COPY packs/starter ./packs/starter
+COPY ${PACK_DIR} ./${PACK_DIR}
 COPY packages/bridge/inspection-worker ./packages/bridge/inspection-worker
 
 FROM decoder-root AS service

@@ -12,12 +12,18 @@ RUN curl -fL --retry 5 --retry-delay 5 --retry-all-errors -o /tmp/blender.tar.xz
     && rm -rf /tmp/blender.tar.xz /tmp/blender-extract
 
 FROM oven/bun:1.4.4-slim@sha256:1846adf22496bd711036aae8be147e57bdebbaea2e5264e3e0b5af1db187d9a4 AS dependencies
+ARG PACK_DIR=packs/starter
 WORKDIR /app
-COPY package.json bun.lock ./
+COPY package.json bun.lock tsconfig.json tsconfig.base.json ./
 COPY packages ./packages
-RUN bun install --frozen-lockfile --ignore-scripts --filter @baklot/bridge
+COPY ${PACK_DIR} ./${PACK_DIR}
+COPY contracts ./contracts
+COPY scripts/pack ./scripts/pack
+RUN bun install --frozen-lockfile --ignore-scripts \
+    && bun scripts/pack/link.ts "$PACK_DIR" && bun "$PACK_DIR/release.ts" --check
 
 FROM oven/bun:1.4.4-slim@sha256:1846adf22496bd711036aae8be147e57bdebbaea2e5264e3e0b5af1db187d9a4 AS render-root
+ARG PACK_DIR=packs/starter
 RUN apt-get update && apt-get install -y --no-install-recommends \
     ffmpeg=7:7.1.5-0+deb13u1 imagemagick=8:7.1.1.43+dfsg1-1+deb13u14 \
     imagemagick-7.q16=8:7.1.1.43+dfsg1-1+deb13u14 potrace=1.16-2+b2 \
@@ -31,10 +37,10 @@ RUN ln -s /opt/blender/blender /usr/local/bin/blender && mkdir /workspace && cho
 WORKDIR /app
 COPY --from=dependencies /app/node_modules ./node_modules
 COPY --from=dependencies /app/packages ./packages
-COPY contracts/studio ./contracts/studio
+COPY contracts ./contracts
 COPY packages/bridge/render-worker/check-tools /opt/render/check-tools
 RUN chmod 755 /opt/render/check-tools
-COPY packs/starter ./packs/starter
+COPY ${PACK_DIR} ./${PACK_DIR}
 
 FROM render-root AS service
 LABEL org.baklot.pack.roots="/app,/sandbox-root/app" org.baklot.pack.layers="runtime,media"
