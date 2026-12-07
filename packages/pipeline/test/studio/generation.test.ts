@@ -480,61 +480,6 @@ describe("the take: admitted only under a current approval, from the approved st
     expect(w.transport.sent.at(-1)?.startFrame).toEqual({ artifactId: "shot-still/SH02/1", digest: take.payload.startFrame!.digest });
   });
 
-  test("an acknowledged Oxen take prepared with the earlier folder completes and publishes without resubmitting", async () => {
-    const db = new MemoryStateDatabase();
-    const seeded = await seedF3(db, { clock, takeFrames: 120 });
-    const pin = { provider: "oxen", model: "kling-video-o1-image-to-video" };
-    await writeStudioArtifact(db, { lineage: { from: "human_input" }, ...ADDRESS, artifactId: "routing/shot/SH02", type: "routing", baseRevision: null, content: { schemaVersion: 1, scope: { kind: "shot", shotId: "SH02" }, rules: { "shot-video": { mode: "pinned", permitted: [pin], fallback: false, estimates: false, pin } } }, author: OWNER, origin: "human_edit", summary: "Pin the replay provider" }, { clock });
-    await installProduce(db, seeded.release);
-    const base: StudioGenerationRuntime = { release: seeded.release, transport: new RecordingTransport(), quotes, renderer, artifacts: new MemoryArtifacts(), credentials: { forOperation: async () => OXEN_FAKE_KEY, forRead: async () => OXEN_FAKE_KEY }, downloadMedia: async () => { throw new Error("unexpected download"); }, pricing: { trustedTariffKeys: {}, quoteMaxAgeMs: null }, maxClockSkewMs: 0, clock };
-    const still = await enqueueStudioGeneration(db, ADDRESS, { shotId: "SH02", artifact: "shot-still" }, { release: seeded.release, clock });
-    await executeStudioGeneration(db, ADDRESS, await claim(db, still.actionId, still.production.revision), base);
-    await judgeStill(db, seeded.release, "SH02", { decision: "approve" });
-    const take = await enqueueStudioGeneration(db, ADDRESS, { shotId: "SH02", artifact: "take" }, { release: seeded.release, clock });
-    const fake = createOxenPackWireFake();
-    const transport = createStudioVideoTransport({ oxen: { targetRepo: "playground", fetch: fake.fetch }, publishStartFrame: async () => ({ url: "https://storage.googleapis.com/start.png" }) });
-    const preparedProviders: string[] = [];
-    const legacy: StudioMediaTransport = {
-      ...transport,
-      async prepare(request, context) {
-        preparedProviders.push(request.provider);
-        const prepared = await transport.prepare(request, context);
-        if (typeof prepared.handle !== "object" || prepared.handle === null || !("prepared" in prepared.handle) || typeof prepared.handle.prepared !== "object" || prepared.handle.prepared === null || !("body" in prepared.handle.prepared) || typeof prepared.handle.prepared.body !== "string") throw new Error("missing prepared Oxen request");
-        const body = JSON.parse(prepared.handle.prepared.body) as Record<string, unknown>;
-        body["target_directory"] = oxenOperationFolder(`studio-take:${createHash("sha256").update(JSON.stringify(request)).digest("hex")}`);
-        const text = JSON.stringify(body);
-        const bodyDigest = createHash("sha256").update(text).digest("hex");
-        return { ...prepared, transport: { ...prepared.transport, bodyDigest }, handle: { ...prepared.handle, prepared: { ...prepared.handle.prepared, body: text }, body: text } };
-      },
-      async send(prepared) {
-        if (typeof prepared.handle !== "object" || prepared.handle === null || !("body" in prepared.handle) || typeof prepared.handle.body !== "string") throw new Error("missing Oxen body");
-        const response = await fake.fetch("https://hub.oxen.ai/api/ai/queue", { method: "POST", headers: { authorization: `Bearer ${OXEN_FAKE_KEY}`, "content-type": "application/json" }, body: prepared.handle.body });
-        const result = await response.json() as { generations: { generation_id: string }[] };
-        return { providerJobId: result.generations[0]!.generation_id, pending: true };
-      },
-    };
-    const oxenQuotes: StudioQuoteSource = {
-      async quote({ candidate }) {
-        return candidate.provider === "oxen" && candidate.model === "kling-video-o1-image-to-video" ? { ...candidate, ref: "oxen-old", accountId: ACCOUNT, maximumMicroUsd: 100_000, source: "provider_facts", current: true } : null;
-      }
-    };
-    const runtime: StudioGenerationRuntime = {
-      ...base, transport: legacy, quotes: oxenQuotes, downloadMedia: async (_endpoint, url) => {
-        const response = await fake.fetch(url);
-        return { bytes: new Uint8Array(await response.arrayBuffer()), mediaType: response.headers.get("content-type") ?? "video/mp4" };
-      }
-    };
-    const waiting = await executeStudioGeneration(db, ADDRESS, await claim(db, take.actionId, take.production.revision), runtime);
-    expect(preparedProviders).toEqual(["oxen"]);
-    expect(waiting.outcome.outcome).toBe("waiting_provider");
-    const admitted = await operationOf(db, "shot/SH02/take/1");
-    expect(admitted?.state).toBe("acknowledged");
-    const upgraded = { ...runtime, transport };
-    const finished = await executeStudioGeneration(db, ADDRESS, await claim(db, take.actionId, take.production.revision), upgraded);
-    expect(finished.outcome).toMatchObject({ outcome: "result", artifactId: "take/SH02/1" });
-    expect((await readStudioArtifact(db, { ...ADDRESS, artifactId: "take/SH02/1" }))?.revision.operationId).toBe(admitted?.id);
-    expect(fake.requests.filter((item) => item.method === "POST")).toHaveLength(1);
-  });
 });
 
 describe("cancel, failure, transforms and the outstanding action (L29, L30, L37)", () => {

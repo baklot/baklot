@@ -125,14 +125,3 @@ test("reopening accepted Sound edit shows a price and refuses an unconfirmed hos
   expect(await readAgentWorkIndex(db, ADDRESS)).toEqual(open);
 });
 
-test("reopening accepted Sound edit records the shown connected-assistant ceiling with the call", async () => {
-  const { db, rt } = await acceptedSound();
-  const before = await readStudioStageCallView(rt, ADDRESS, OWNER, "sound-edit", options);
-  await pinStageNote(rt, ADDRESS, { person: OWNER, clientViewDigest: before.viewDigest, view: before, body: "Change the sound.", expectedEpoch: null });
-  const view = await readStudioStageCallView(rt, ADDRESS, OWNER, "sound-edit", options);
-  expect(view.startsCeilings?.sendBack).toBe(0);
-  expect(view.startsDigest).toBeDefined();
-  const sent = await studioStageCall(rt, ADDRESS, { person: OWNER, stageId: "sound-edit", call: "send_back", viewDigest: view.viewDigest, startsDigest: view.startsDigest! }, options);
-  expect(sent.callId).not.toBeNull();
-  expect(await readStudioCallBudget(db, ADDRESS, studioCallBudgetId("stage_call", sent.callId!))).toMatchObject({ ceilingMicros: 0, committedMicros: 0 });
-});

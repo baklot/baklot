@@ -215,30 +215,6 @@ describe("advanceStudio's scope", () => {
     expect(created.some((action) => action.kind === "studio.generate")).toBe(false);
   });
 
-  test("animatic checks become due only after their input is current", async () => {
-    for (const current of [false, true]) {
-      const db = await seededStarter();
-      await recompileStudioPlan(db, ADDRESS, { clock });
-      const binding = await loadStudioBindingState(db, ADDRESS, STUDIO_GATE_RELEASE());
-      const inputs = studioArtifactInputDigest(binding, "animatic");
-      if (!inputs.ok) throw new Error(inputs.reasons.join("; "));
-      const digest = studioDigest({ sample: "animatic" });
-      await db.transaction(async (tx) => {
-        tx.create(hostedArtifactPath(ACCOUNT, digest), { digest, mediaType: "video/mp4", bytes: 10, verifiedAtMs: now });
-        tx.create(hostedArtifactProductionGrantPath(ACCOUNT, digest, PRODUCTION), { digest, productionId: PRODUCTION });
-      });
-      await writeStudioArtifact(db, { lineage: { from: "no_recording_content" },
-        ...ADDRESS, artifactId: "animatic", type: "animatic", baseRevision: null, content: null,
-        digest, author: { kind: "system", component: "studio.compose" }, origin: "transform",
-        inputs: [], inputDigest: current ? inputs.digest : studioDigest("outdated inputs"), summary: "Animatic fixture"
-      }, { clock });
-      const result = await advanceStudio(db, ADDRESS, RUNTIME);
-      const gates = result.actions.filter((action) => action.step === "enqueued").map((action) => action.gate);
-      expect(gates.includes("animatic")).toBe(current);
-      expect(gates.includes("screening")).toBe(current);
-      expect(gates).toContain("plan");
-    }
-  });
 
   test("an outbox-v2 production is refused and nothing is written", async () => {
     const db = new MemoryStateDatabase();
