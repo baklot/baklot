@@ -1,4 +1,5 @@
 import { createHash } from "node:crypto";
+import { spawn } from "node:child_process";
 import { createReadStream } from "node:fs";
 import { lstat, mkdtemp, open, readFile, realpath, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
@@ -10,6 +11,7 @@ import { FramedMediaStreamParser, type ConstituentFile } from "../src/media-fram
 import { buildToolCommand, runToolCommand, type StudioCommandInput, type StudioToolOptions } from "../src/tool-command.ts";
 import { loadStudioPack } from "../../pipeline/src/hosted/studio/pack/load.ts";
 import { packRoot } from "../../pipeline/src/hosted/studio/pack-link.ts";
+import type { StudioRenderFinishRequest } from "../../pipeline/src/hosted/studio/pack/api.ts";
 import { finishRenderFrames, readRenderFrame, RENDER_FILE_COUNT, RENDER_FILE_LIMIT, RENDER_TOTAL_LIMIT } from "./framing.ts";
 
 export class RenderRefusal extends Error { }
@@ -23,6 +25,61 @@ export interface RenderExecution {
 
 function safeName(name: string): boolean {
   return isSafeStudioToolFileName(name) && Buffer.byteLength(name) <= 255 && !name.includes("%") && !name.toLowerCase().endsWith(".blend");
+}
+
+async function runFinishTool(directory: string, outputs: Readonly<Record<string, string>>, remaining: () => number, request: StudioRenderFinishRequest): Promise<{ stdout: string; stderr: string }> {
+  const file = async (path: string) => {
+    if (typeof path !== "string" || !safeName(basename(path)) || path !== join(directory, basename(path))) throw new RenderRefusal("finish path is outside job directory");
+    const info = await lstat(path);
+    if (!info.isFile() || info.size < 1 || info.size > RENDER_FILE_LIMIT || await realpath(path) !== path) throw new RenderRefusal("invalid finish input");
+    return info.size;
+  };
+  let argv: string[];
+  if (request.tool === "ffmpeg") {
+    const name = basename(request.input);
+    const sequence = /^([A-Za-z0-9_.-]+)%d(\.png)$/.exec(name);
+    if (!sequence || request.input !== join(directory, name) || !Number.isSafeInteger(request.frames) || request.frames < 1 || request.frames > 10000 ||
+        !Number.isFinite(request.fps) || request.fps <= 0 || request.fps > 240) throw new RenderRefusal("invalid finish sequence");
+    let total = 0;
+    for (let index = 0; index < request.frames; index++) {
+      total += await file(join(directory, `${sequence[1]}${index}${sequence[2]}`));
+      if (total > RENDER_TOTAL_LIMIT) throw new RenderRefusal("finish inputs exceed limit");
+    }
+    if (!Object.values(outputs).includes(request.output) || request.output !== join(directory, basename(request.output)) || !safeName(basename(request.output))) throw new RenderRefusal("finish output is not declared");
+    try { await lstat(request.output); throw new RenderRefusal("finish output already exists"); }
+    catch (error) { if (!(error instanceof Error && "code" in error && error.code === "ENOENT")) throw error; }
+    argv = ["-nostdin", "-v", "error", "-protocol_whitelist", "file,pipe", "-f", "image2", "-c:v", "png", "-framerate", String(request.fps), "-start_number", "0", "-i", request.input, "-frames:v", String(request.frames), "-c:v", "libx264", "-pix_fmt", "yuv420p", "-f", "mp4", request.output];
+  } else if (request.tool === "ffprobe") {
+    await file(request.input);
+    argv = ["-v", "error", "-protocol_whitelist", "file,pipe", "-show_format", "-show_streams", "-of", "json", request.input];
+  } else {
+    throw new RenderRefusal("finish tool is not allowed");
+  }
+  const timeout = remaining();
+  if (timeout <= 0) throw new RenderTimeout("deadline expired");
+  const { promise, resolve, reject } = Promise.withResolvers<{ stdout: string; stderr: string }>();
+    const child = spawn(request.tool, argv, { cwd: directory, shell: false, detached: process.platform !== "win32", stdio: ["ignore", "pipe", "pipe"], env: { PATH: "/opt/homebrew/opt/ffmpeg-full/bin:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin", HOME: directory, TMPDIR: directory, LANG: "C" } });
+    const stdout: Buffer[] = [], stderr: Buffer[] = [];
+    let size = 0, failure: Error | undefined;
+    const stop = (error: Error) => {
+      failure ??= error;
+      if (process.platform !== "win32" && child.pid !== undefined) { try { process.kill(-child.pid, "SIGKILL"); return; } catch {} }
+      child.kill("SIGKILL");
+    };
+    const timer = setTimeout(() => stop(new RenderTimeout("deadline expired")), timeout);
+    const collect = (target: Buffer[]) => (chunk: Buffer) => {
+      size += chunk.length;
+      if (size > 4 * 1024 * 1024) stop(new Error("finish tool output exceeded its limit")); else target.push(chunk);
+    };
+    child.stdout.on("data", collect(stdout)); child.stderr.on("data", collect(stderr));
+    child.once("error", error => { failure ??= error; });
+    child.once("close", code => {
+      clearTimeout(timer);
+      if (failure) reject(failure);
+      else if (code !== 0) reject(new Error("finish tool failed"));
+      else resolve({ stdout: Buffer.concat(stdout).toString("utf8"), stderr: Buffer.concat(stderr).toString("utf8") });
+    });
+  return await promise;
 }
 
 const REPORT_LIMIT = 256 * 1024;
@@ -206,6 +263,7 @@ export async function executeRenderJob(value: unknown, source: Readable, registr
         files: [{ digest: report.digest, size: report.bytes.length, path: reportPath }], dispose,
       };
     }
+    await render.finish?.(job, { directory, outputs: built.outputs, scripts, run: request => runFinishTool(directory, built.outputs, remaining, request) });
     if (remaining() <= 0) throw new RenderTimeout("deadline expired");
     const descriptors: StudioRenderOutcome["outputs"][number][] = [];
     const files: ConstituentFile[] = [];

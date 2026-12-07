@@ -28,6 +28,10 @@ export const ENGINE_REFERENCED_TECHNIQUES: readonly string[] = [
  "composite-real-product", "stage-real-product", "edit-by-note", "make-a-loop",
 ];
 
+export type StudioRenderFinishRequest =
+ | { readonly tool: "ffmpeg"; readonly input: string; readonly output: string; readonly frames: number; readonly fps: number }
+ | { readonly tool: "ffprobe"; readonly input: string };
+
 export interface StudioRenderCommand {
  readonly scripts: readonly string[];
  readonly prepare?: (job: StudioRenderJob, context: {
@@ -37,6 +41,13 @@ export interface StudioRenderCommand {
   readonly scripts: Readonly<Record<string, string>>;
  }) => Promise<void>;
  readonly command?: (command: StudioToolCommand, scripts: Readonly<Record<string, string>>) => StudioToolCommand;
+ readonly finish?: (job: StudioRenderJob, context: {
+  readonly directory: string;
+  readonly outputs: Readonly<Record<string, string>>;
+  readonly scripts: Readonly<Record<string, string>>;
+  readonly run: (request: StudioRenderFinishRequest) => Promise<{ readonly stdout: string; readonly stderr: string }>;
+ }) => Promise<void>;
+
  readonly validateRefusal?: (report: unknown, job: StudioRenderJob) => boolean;
  readonly measuredRefusal?: { readonly report: string; readonly output: string };
 }
@@ -203,7 +214,7 @@ function validatePackCode(code: Record<string, unknown>, root: string | undefine
  const renderRoot = resolve(root, "checks/render");
  for (const [command, entry] of Object.entries(code.render)) {
   if (!record(entry) || !Array.isArray(entry.scripts)) throw new StudioPackInvalidError(`render command ${command} scripts are missing`);
-  for (const field of ["prepare", "command", "validateRefusal"]) {
+  for (const field of ["prepare", "command", "finish", "validateRefusal"]) {
    if (entry[field] !== undefined && typeof entry[field] !== "function") throw new StudioPackInvalidError(`render command ${command} ${field} is not callable`);
   }
   if (entry.measuredRefusal !== undefined && (!record(entry.measuredRefusal) ||
