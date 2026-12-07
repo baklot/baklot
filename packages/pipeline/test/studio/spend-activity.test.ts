@@ -351,7 +351,7 @@ describe("lasting spend and activity views", () => {
   const source = { kind: "provider_document" as const, observedAt: "2026-11-16", url: "https://example.org/model" };
   const catalog = loadProviderCatalog();
   const editBase = catalog.forClass("still-edit").find((entry) => entry.provider === "fal")!;
-  const judgeBase = catalog.forClass("gate-instrument").find((entry) => entry.provider === "gemini")!;
+  const judgeBase = catalog.forClass("gate-instrument").find((entry) => entry.provider === "openai")!;
   const edit = {
    ...editBase, capabilities: { ...editBase.capabilities, imageEdit: { value: true as const, source } },
    licence: { commercialUse: { unknown: true as const } }, deprecation: { value: { status: "active" as const }, source }
@@ -368,7 +368,7 @@ describe("lasting spend and activity views", () => {
   expect(await studioClassCeiling(runtime, ADDRESS, [item])).toEqual({ kind: "held", reason: "credential_unavailable" });
   await db.transaction(async (tx) => {
    tx.set(`providerCredentials/${hostedCredentialDocumentId(ACCOUNT, "fal")}`, { schema: 1, revision: 1, state: "active" });
-   tx.set(`providerCredentials/${hostedCredentialDocumentId(ACCOUNT, "gemini")}`, { schema: 1, revision: 1, state: "active" });
+   tx.set(`providerCredentials/${hostedCredentialDocumentId(ACCOUNT, "openai")}`, { schema: 1, revision: 1, state: "active" });
   });
   await db.transaction(async (tx) => { tx.set(studioPolicyPath(ACCOUNT, ADDRESS.productionId, 1), savedPolicy); });
   expect(await studioClassCeiling(runtime, ADDRESS, [item])).toEqual({ kind: "held", reason: "route_unavailable" });
@@ -564,11 +564,11 @@ describe("lasting spend and activity views", () => {
   await fixture(db);
   const activity = await studioActivity(db, ADDRESS, { now: NOW, timeZone: "UTC" });
   expect(activity.runs).toEqual([
-   { what: "Shot stills · Sources", who: "fal-ai/flux/dev (FLUX.1 [dev]) on fal", when: "5 November", cost: "$0.75 reserved, may have reached the provider" },
-   { what: "Shot stills · Sources", who: "fal-ai/flux/dev (FLUX.1 [dev]) on fal", when: "4 November", cost: "$0.25 reserved" },
-   { what: "Final voice · Narration", who: "fal-ai/flux/dev (FLUX.1 [dev]) on fal", when: "3 November", cost: "$0.75, settled at the amount reserved" },
-   { what: "Shot video from an approved still · Takes", who: "kling-3.0 on KIE", when: "2 November", cost: "$0.04, from the listed rate" },
-   { what: "Shot stills · Sources", who: "fal-ai/flux/dev (FLUX.1 [dev]) on fal", when: "1 November", cost: "$0.35" },
+   { what: "Shot stills · Sources", who: "Synthetic media model on fal", when: "5 November", cost: "$0.75 reserved, may have reached the provider" },
+   { what: "Shot stills · Sources", who: "Synthetic media model on fal", when: "4 November", cost: "$0.25 reserved" },
+   { what: "Final voice · Narration", who: "Synthetic media model on fal", when: "3 November", cost: "$0.75, settled at the amount reserved" },
+   { what: "Shot video from an approved still · Takes", who: "Synthetic media model on KIE", when: "2 November", cost: "$0.04, from the listed rate" },
+   { what: "Shot stills · Sources", who: "Synthetic media model on fal", when: "1 November", cost: "$0.35" },
   ]);
   expect(activity.note).toBeNull();
   expect(activity.empty).toBeNull();
