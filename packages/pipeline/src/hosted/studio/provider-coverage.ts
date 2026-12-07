@@ -300,8 +300,9 @@ export async function studioCoverage(db: StateDatabase, accountId: string, optio
  const caps = new Map(await Promise.all(STUDIO_KINDS.flatMap((kind) => kind.classes).map(async (cls) => [cls, await capIn(db, accountId, cls)] as const)));
  const kinds = STUDIO_KINDS.map((kind): StudioCoverageKind => {
   const cells = matrix.rows.map((row) => row.cells.find((cell) => cell.kind === kind.id)!);
-  const best = cells.reduce((a, b) => rank(a.state) >= rank(b.state) ? a : b);
   const missingCaps = kind.classes.filter((cls) => caps.get(cls)!.kind === "unset").map((operationClass) => ({ operationClass, label: OPERATION_CLASSES[operationClass].job }));
+  if (cells.length === 0) return { id: kind.id, label: kind.label, state: "not_offered", ready: false, fixable: false, reason: "The studio cannot make this yet: no provider offers it.", path: null, linkText: null, missingCaps, insufficientCaps: [] };
+  const best = cells.reduce((a, b) => rank(a.state) >= rank(b.state) ? a : b);
   const insufficientCaps: { operationClass: OperationClass; label: string; minimumMicroUsd: number }[] = [];
   if (best.state === "ready") {
    const readyCells = cells.filter((cell) => cell.state === "ready");

@@ -135,7 +135,7 @@ function matrixTable(matrix: StudioCapabilityMatrix, categories: readonly { read
       h("tr", { class: "cat-row" }, h("td", { colspan: 2, class: "cap-corner" }), groups.map((group) => h(
         "th",
         { scope: "colgroup", colspan: group.span, class: "cat-head" },
-        h("span", { class: "cat-label" }, categoryGlyph(group.category), categories.find((category) => category.id === group.category)!.label),
+        h("span", { class: "cat-label" }, categoryGlyph(group.category), categories.find((category) => category.id === group.category)?.label ?? group.category),
       ))),
       h(
         "tr",

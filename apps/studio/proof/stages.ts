@@ -1,7 +1,10 @@
 import type { Page } from "playwright";
 import type { StudioHomeView, StudioProductionFrameView, StudioStageView } from "../../../packages/pipeline/src/hosted/studio/stage-view.ts";
+import { STUDIO_DEPENDENCY_GRAPH } from "../../../packages/pipeline/src/hosted/studio/dependency-graph.ts";
+import { packEvidence } from "../../../packages/pipeline/src/hosted/studio/pack-link.ts";
 
-const INSTRUMENTS = ["plan-preflight", "plan-preflight-new-checks", "canon-guard", "claim-integrity", "series-inheritance-digest"] as const;
+const packPlanInstruments = new Set(packEvidence!.nodes.filter(({ node }) => node.gate === "plan").map(({ node }) => node.instrument));
+const INSTRUMENTS = [...new Set(STUDIO_DEPENDENCY_GRAPH.evidence.filter((node) => node.gate === "plan" && packPlanInstruments.has(node.instrument)).map((node) => node.instrument))];
 const PLAN_INSTRUMENTS: ReadonlySet<string> = new Set(INSTRUMENTS);
 
 type ProofTool = StudioStageView["tools"][number];

@@ -61,6 +61,7 @@ test("the capability matrix offers nothing and the coverage reports no kind of w
   for (const row of matrix.rows) for (const cell of row.cells) expect(cell.state).toBe("not_offered");
   const coverage = await studioCoverage(db, account, { ...options, matrix });
   expect(coverage.headline).toBe(`This studio can make 0 of ${STUDIO_KINDS.length} kinds of work.`);
+  expect(coverage.kinds.every((kind) => kind.state === "not_offered" && !kind.ready && kind.reason.includes("no provider offers it"))).toBe(true);
 });
 
 test("the price index lists no offer and picks nothing for any kind of work", async () => {

@@ -20,6 +20,7 @@ import { validateAffiliateLinks, type AffiliateLink } from "../../../../../core/
 import type { TextModelDocument } from "../../../../../providers/src/text-model-facts.ts";
 import type { TextModelSource } from "../../../../../providers/src/text-model-source.ts";
 import type { OxenPricedModelFacts } from "../../../../../providers/src/oxen-video.ts";
+import { readPackPipeline } from "./pipeline-spec.ts";
 
 export const ENGINE_REFERENCED_TECHNIQUES: readonly string[] = [
  "speak-a-line", "compose-the-intro", "turntable", "grade-with-a-filter",
@@ -178,6 +179,10 @@ function validatePackCode(code: Record<string, unknown>, root: string | undefine
  if (code.review.semanticGate !== null && (!record(code.review.semanticGate) || typeof code.review.semanticGate.createGate !== "function")) throw new StudioPackInvalidError("semantic gate factory is invalid");
  if (!record(code.render)) throw new StudioPackInvalidError("render commands are missing");
  if (root === undefined) throw new StudioPackInvalidError("pack root is missing");
+ for (const id of ["film", "audio"] as const) {
+  try { readPackPipeline(root, id); }
+  catch (error) { throw new StudioPackInvalidError(error instanceof Error ? error.message : String(error)); }
+ }
  const techniquesDir = resolve(root, "content/techniques");
  let files: string[];
  try { files = readdirSync(techniquesDir).filter((name) => name.endsWith(".json")); }

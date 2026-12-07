@@ -1,0 +1,73 @@
+{
+  "id": "audio",
+  "description": "A fictional production.",
+  "defaultRubricPack": "sample",
+  "scaleGuidance": {
+    "spot": "shot",
+    "episode": "scene",
+    "feature": "sequence"
+  },
+  "stations": [
+    {
+      "slug": "intent",
+      "label": "Intent",
+      "description": "Establish intent.",
+      "kills": "wrong-intent",
+      "lockedArtifact": "intent",
+      "inputs": [],
+      "workers": [
+        "make",
+        "challenge",
+        "resolve"
+      ],
+      "reviewers": [],
+      "gates": [
+        "plan",
+        "board",
+        "greenlight",
+        "animatic",
+        "screening"
+      ]
+    },
+    {
+      "slug": "produce",
+      "label": "Produce",
+      "description": "Make the work.",
+      "kills": "invalid-output",
+      "lockedArtifact": "cut",
+      "inputs": [
+        "intent"
+      ],
+      "workers": [
+        "make",
+        "challenge",
+        "resolve"
+      ],
+      "reviewers": [],
+      "gates": [
+        "technical",
+        "review",
+        "assembly"
+      ]
+    },
+    {
+      "slug": "deliver",
+      "label": "Deliver",
+      "description": "Package the output.",
+      "kills": "invalid-delivery",
+      "lockedArtifact": "package",
+      "inputs": [
+        "cut"
+      ],
+      "workers": [
+        "make",
+        "challenge",
+        "resolve"
+      ],
+      "reviewers": [],
+      "gates": [
+        "package"
+      ]
+    }
+  ]
+}
