@@ -56,6 +56,8 @@ export function mediaCatalogFiles() {
  const models = [
   { provider: "fal", model: "fal-ai/flux/dev", classes: ["poc-study", "board-study", "shot-still"], unit: "per_image", capabilities: [] },
   { provider: "fal", model: "fal-ai/flux-pro/kontext", classes: ["still-edit"], unit: "per_image", capabilities: ["imageEdit"] },
+  // t2-s2: alternate still route for synthetic escalation tests.
+  { provider: "atlasCloud", model: "atlas:black-forest-labs/flux-dev", classes: ["poc-study", "board-study", "shot-still"], unit: "per_image", capabilities: [] },
   { provider: "atlasCloud", model: "kwaivgi/kling-v3.0-pro/image-to-video", classes: ["shot-video"], unit: "per_second_output", capabilities: ["startFrame", "imageToVideo"] },
   { provider: "atlasCloud", model: "suno/chirp-v6", classes: ["temp-score", "score"], unit: "per_request", capabilities: [] },
   { provider: "kie", model: "kling-3.0/video", classes: ["shot-video"], unit: "per_second_output", capabilities: ["startFrame", "imageToVideo"] },
