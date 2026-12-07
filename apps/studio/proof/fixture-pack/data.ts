@@ -82,6 +82,8 @@ export function mediaCatalogFiles() {
    licence: { commercialUse: fact("allowed") }, deprecation: fact({ status: "active" }),
    listPrice: fact({ amountMicroUsd: 10000, unit }),
   };
+  // t2-s1: cover the synthetic production's full-HD request as well as 720p.
+  base.limits.resolutions.value.push({ width: 1920, height: 1080 });
   const entry = { ...base, revision: hostedContentDigest(base) };
   const pointers = ["/quoteRate", "/limits/durationSeconds", "/limits/aspectRatios", "/limits/resolutions", "/licence/commercialUse", "/deprecation", "/listPrice", ...capabilities.map((key) => `/capabilities/${key}`)];
   let file = byProvider.get(provider);
