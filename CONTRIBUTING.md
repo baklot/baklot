@@ -14,7 +14,7 @@ STOOP_FULL=1 stoop run -- bun run studio:build
 stoop run --allow-network -- bun run studio:path
 ```
 
-CI also runs deterministic tests in two Linux shards, excluding files in `scripts/ci/mac-tests.txt`, and runs those files on macOS. See `.github/workflows/ci.yml` for the exact shard and image-build commands and their runner setup.
+CI also runs deterministic tests in three Linux shards, excluding files in `scripts/ci/mac-tests.txt`, and runs those files on macOS. See `.github/workflows/ci.yml` for the exact shard and image-build commands and their runner setup.
 
 ## Packs
 
