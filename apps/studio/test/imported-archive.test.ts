@@ -30,7 +30,7 @@ let studioId = "";
 
 const sha = (character: string): string => character.repeat(64);
 const record: ImportedRecordInput = {
-  name: "Brief", sha256: sha("a"), views: [{ stageId: "brief", blocks: [] }], kind: "document", source: "manifests/Brief.json", recordedAt: "2026-10-02T09:00:00.000Z",
+  name: "Brief", sha256: sha("a"), views: [{ stageId: "brief", blocks: [] }], kind: "document", source: "samples/Brief.json", recordedAt: "2026-10-02T09:00:00.000Z",
   mediaType: "application/json", bytes: null, size: 20, content: { text: "Brief as it was kept." }, durationSeconds: null,
   summary: "Brief kept from the repository.", acceptance: null, checks: [], costMicros: 1_500_000,
 };

@@ -2,7 +2,10 @@ import { createHash } from "node:crypto";
 import { posix } from "node:path";
 
 export type PackSourceReader = (path: string) => Uint8Array;
-const specifierPattern = /(?:\bfrom\s*|\bimport\s*\(\s*|\bimport\s+)["']([^"'\n]+)["']/g;
+const scanners = {
+ ts: new Bun.Transpiler({ loader: "ts" }),
+ tsx: new Bun.Transpiler({ loader: "tsx" }),
+};
 
 /** Hash the transitive local imports of a pack or engine entry using stable namespace keys. */
 export function importClosure(module: string, read: PackSourceReader): Record<string, string> {
@@ -15,8 +18,9 @@ export function importClosure(module: string, read: PackSourceReader): Record<st
   const bytes = read(file);
   hashes[file] = createHash("sha256").update(bytes).digest("hex");
   if (!file.endsWith(".ts") && !file.endsWith(".tsx")) continue;
-  for (const match of decoder.decode(bytes).matchAll(specifierPattern)) {
-   const specifier = match[1]!;
+  const scanner = file.endsWith(".tsx") ? scanners.tsx : scanners.ts;
+  for (const entry of scanner.scanImports(decoder.decode(bytes))) {
+   const specifier = entry.path;
    if (specifier.startsWith(".")) {
     const colon = file.indexOf(":");
     if (colon < 0) throw new Error(`entry lacks a namespace: ${file}`);

@@ -2,6 +2,7 @@
 import { createHash } from "node:crypto";
 import { fileURLToPath } from "node:url";
 import { createWireFake, type FakeRequest, type WireFake, type WireRoute } from "./kit.ts";
+import { loadStudioPack } from "../../../pipeline/src/hosted/studio/pack/load.ts";
 export const OXEN_RECORDINGS_PATH = fileURLToPath(new URL("./oxen.recordings.json", import.meta.url));
 const API_HOST = "hub.oxen.ai";
 const QUEUE_PATH = "/api/ai/queue";
@@ -38,6 +39,12 @@ export interface ModelFacts {
     readonly maximum: number;
     readonly resolutions: readonly string[] | null;
     readonly seedParameter: boolean;
+}
+export function createOxenPackWireFake(options: { readonly apiKey?: string } = {}): OxenWireFake {
+    const facts = Object.fromEntries(loadStudioPack().code.providerData.oxen.map((model) => [model.id, {
+        minimum: model.minSeconds, maximum: model.maxSeconds, resolutions: model.resolutions, seedParameter: model.seedParameter,
+    }]));
+    return createOxenWireFake({ ...options, facts });
 }
 interface GenerationState {
     readonly generationId: string;

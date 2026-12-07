@@ -1,8 +1,9 @@
 import { describe, expect, test } from "bun:test";
 import { lookupTextModelFacts } from "../../../providers/src/text-model-facts.ts";
+import { loadStudioPack } from "../../src/hosted/studio/pack/load.ts";
 import { interpretationQuote, quoteRefusal, rateGeminiInterpretationReceipt } from "../../src/hosted/studio/interpretation-pricing.ts";
 
-const result = lookupTextModelFacts("gemini", "gemini-3.1-flash-lite");
+const result = lookupTextModelFacts("gemini", "gemini-3.1-flash-lite", loadStudioPack().code.providerData.text);
 if (!result.ok) throw new Error(result.reason);
 const facts = result.facts;
 const today = "2026-11-12";
@@ -23,7 +24,7 @@ describe("model-call priced input and output", () => {
   expect(facts.mediaInputRates?.image).toMatchObject({ inputMicros: 250_000, cachedInputMicros: 25_000, source: { url: "https://ai.google.dev/gemini-api/docs/pricing" } });
   expect(facts.mediaInputRates?.video).toMatchObject({ inputMicros: 250_000, cachedInputMicros: 25_000 });
   expect(facts.mediaInputRates?.audio).toMatchObject({ inputMicros: 500_000, cachedInputMicros: 50_000 });
-  const generic = lookupTextModelFacts("gemini", "gemini-3.8-flash");
+  const generic = lookupTextModelFacts("gemini", "gemini-3.8-flash", loadStudioPack().code.providerData.text);
   if (!generic.ok) throw new Error(generic.reason);
   expect(generic.facts.mediaInputRates?.audio).toBeUndefined();
   expect(quoteRefusal(generic.facts, today, { modalities: ["audio"] })).toBe("no sourced audio input rate");
@@ -59,7 +60,7 @@ describe("model-call priced input and output", () => {
  });
 
  test("OpenAI image input cannot be settled at an unrelated text price", () => {
-  const openai = lookupTextModelFacts("openai", "gpt-5.4-mini-2026-03-17");
+  const openai = lookupTextModelFacts("openai", "gpt-5.4-mini-2026-03-17", loadStudioPack().code.providerData.text);
   if (!openai.ok) throw new Error(openai.reason);
   const priced = { ...openai.facts, mediaInputRates: { image: { ...facts.mediaInputRates!.image!, inputMicros: openai.facts.rates.inputMicros + 1 } } };
   expect(quoteRefusal(priced, today, { modalities: ["image"] })).toBe("no separable image usage rate");

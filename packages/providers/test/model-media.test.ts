@@ -2,6 +2,7 @@ import { describe, expect, spyOn, test } from "bun:test";
 import { withHostedExecution } from "../../core/src/spend-authority.ts";
 import { deleteGeminiFile, uploadGeminiFile } from "../src/gemini-files.ts";
 import { lookupTextModelFacts } from "../src/text-model-facts.ts";
+import { loadStudioPack } from "../../pipeline/src/hosted/studio/pack/load.ts";
 import { prepareTextRequest } from "../src/text-interpretation.ts";
 import { createGeminiWireFake, GEMINI_FAKE_API_KEY } from "./wire-fakes/gemini.ts";
 import { createOpenAIWireFake, OPENAI_FAKE_API_KEY } from "./wire-fakes/openai.ts";
@@ -12,8 +13,8 @@ const armFile = (authorize: () => Promise<void>) => async () => ({ authorize, si
 
 describe("language model media wires", () => {
  test("one builder keeps media in user data, sends the chosen cap, and refuses video and audio on OpenAI", () => {
-  const openai = lookupTextModelFacts("openai", "gpt-5.6-terra");
-  const gemini = lookupTextModelFacts("gemini", "gemini-3.5-flash-lite");
+  const openai = lookupTextModelFacts("openai", "gpt-5.6-terra", loadStudioPack().code.providerData.text);
+  const gemini = lookupTextModelFacts("gemini", "gemini-3.5-flash-lite", loadStudioPack().code.providerData.text);
   if (!openai.ok || !gemini.ok) throw new Error("missing captured facts");
   const image = { kind: "image" as const, mediaType: "image/png", base64: "aGVsbG8=" };
   const video = { kind: "video" as const, mediaType: "video/mp4", fileUri: "https://generativelanguage.googleapis.com/v1beta/files/fake-1" };

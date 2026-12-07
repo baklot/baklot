@@ -1,6 +1,7 @@
 import { describe, expect, test } from "bun:test";
 import { validateRoutingRecord } from "../../../core/src/routing-record.ts";
 import { lookupTextModelFacts, type TextProvider } from "../../../providers/src/text-model-facts.ts";
+import { loadStudioPack } from "../../src/hosted/studio/pack/load.ts";
 import { literalReplaceAnswer, type ScenarioAnswer } from "../../../providers/test/wire-fakes/text-scenarios.ts";
 import { hostedOperationPath, OperationRepository, type ProviderOperation } from "../../src/hosted/operation-state.ts";
 import { loadProviderCatalog, type ProviderCatalog } from "../../src/hosted/provider-catalog.ts";
@@ -17,7 +18,7 @@ import { ADDRESS, ALL_MODELS, MODELS, NOW_MS, PERSON, ROUTING_TARGET, TODAY, bud
 function quoteOf(model: string, countedInput: number): number {
   const entry = ALL_MODELS.find((item) => item.model === model);
   if (entry === undefined) throw new Error(`no model ${model}`);
-  const facts = lookupTextModelFacts(entry.provider as TextProvider, entry.model);
+  const facts = lookupTextModelFacts(entry.provider as TextProvider, entry.model, loadStudioPack().code.providerData.text);
   if (!facts.ok) throw new Error(facts.reason);
   const quote = interpretationQuote(facts.facts as InterpretationFacts, { countedInput, today: TODAY });
   if (quote === null) throw new Error(`no quote for ${model}`);

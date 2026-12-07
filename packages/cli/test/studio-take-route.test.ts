@@ -13,7 +13,7 @@ import { syntheticPng } from "../../providers/test/wire-fakes/png.ts";
 import { createAtlasWireFake, type AtlasWireFake } from "../../providers/test/wire-fakes/atlas.ts";
 import { createFalWireFake, type FalWireFake } from "../../providers/test/wire-fakes/fal.ts";
 import { createKieWireFake, type KieWireFake } from "../../providers/test/wire-fakes/kie.ts";
-import { createOxenWireFake, OXEN_FAKE_KEY, type OxenWireFake } from "../../providers/test/wire-fakes/oxen.ts";
+import { createOxenPackWireFake, OXEN_FAKE_KEY, type OxenWireFake } from "../../providers/test/wire-fakes/oxen.ts";
 import { installGlobalFetch, type RecordedRequest } from "../../providers/test/wire-fakes/kit.ts";
 import { MemoryStateDatabase } from "../../pipeline/src/hosted/memory-state.ts";
 import { reservationPath, type Reservation } from "../../pipeline/src/hosted/budget-state.ts";
@@ -128,7 +128,7 @@ function newWires(): Wires {
     fal: createFalWireFake({ apiKey: FAL_KEY, statusScript: ["COMPLETED"] }),
     atlas: createAtlasWireFake(),
     kie: createKieWireFake({ apiKey: KIE_KEY, steps: [{ state: "waiting" }, { state: "success" }] }),
-    oxen: createOxenWireFake({ apiKey: OXEN_FAKE_KEY }),
+    oxen: createOxenPackWireFake({ apiKey: OXEN_FAKE_KEY }),
   };
 }
 

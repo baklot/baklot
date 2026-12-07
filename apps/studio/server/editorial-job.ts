@@ -33,7 +33,7 @@ const EDITORIAL_JOB_TIMEOUT_MS = 3600 * 1000;
 const RENDER_ID = /^render_[0-9a-f]{32}$/;
 
 /**
- * The retries Cloud Run gives a failed editorial task: `max_retries` of the job in infra/studio/editorial.tf, which a test keeps equal.
+ * The maximum retries for a failed editorial task.
  * A run is attempted once and again at most this many times; the local launcher gives a render the same number.
  */
 export const EDITORIAL_JOB_MAX_RETRIES = 1;

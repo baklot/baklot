@@ -14,7 +14,7 @@ import { createAtlasWireFake } from "../../../packages/providers/test/wire-fakes
 import { createElevenLabsWireFake } from "../../../packages/providers/test/wire-fakes/elevenlabs.ts";
 import { createFalWireFake } from "../../../packages/providers/test/wire-fakes/fal.ts";
 import { createKieWireFake } from "../../../packages/providers/test/wire-fakes/kie.ts";
-import { createOxenWireFake, OXEN_FAKE_KEY } from "../../../packages/providers/test/wire-fakes/oxen.ts";
+import { createOxenPackWireFake, OXEN_FAKE_KEY } from "../../../packages/providers/test/wire-fakes/oxen.ts";
 import { STUDIO_FAKE_HOSTS } from "../../../packages/providers/test/wire-fakes/studio-hosts.ts";
 import { openBrowserSession, type BrowserSession } from "../proof/browser.ts";
 import { measureStudioPage, STUDIO_VIEWPORTS, type MeasureOptions } from "../proof/measure.ts";
@@ -53,7 +53,7 @@ const fakes = {
   kie: createKieWireFake({ apiKey: KIE_KEY }),
   atlasCloud: createAtlasWireFake(),
   elevenLabs: createElevenLabsWireFake(),
-  oxen: createOxenWireFake({ apiKey: OXEN_FAKE_KEY }),
+  oxen: createOxenPackWireFake({ apiKey: OXEN_FAKE_KEY }),
   fal: createFalWireFake({ apiKey: FAL_KEY }),
 };
 

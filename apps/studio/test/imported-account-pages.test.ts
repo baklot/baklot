@@ -29,7 +29,7 @@ const record: ImportedRecordInput = {
   name: "Brief", sha256: sha("a"), views: [
     { stageId: "brief", blocks: [] },
     { stageId: "pages", blocks: [{ type: "heading", text: "As it was spoken: imported-recording" }, { type: "read", text: "An imported transcript." }] },
-  ], kind: "document", source: "manifests/Brief.json", recordedAt: "2026-10-02T09:00:00.000Z",
+  ], kind: "document", source: "samples/Brief.json", recordedAt: "2026-10-02T09:00:00.000Z",
   mediaType: "application/json", bytes: null, size: 20, content: { text: "Brief as it was kept." }, durationSeconds: null,
   summary: "Brief kept from the repository.", acceptance: null, checks: [], costMicros: null,
 };

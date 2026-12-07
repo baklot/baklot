@@ -286,6 +286,9 @@ function validatePack(value: unknown, expectedPackId: string | undefined, packRo
  }
  if (metadataOnly) return value as unknown as StudioPack;
  if (!record(value.code) || !record(value.code.instruments)) throw new StudioPackInvalidError("instrument registry is missing");
+ for (const id of Object.keys(manifest.instruments)) {
+  if (!Object.hasOwn(value.code.instruments, id)) throw new StudioPackInvalidError(`instrument ${id} has no registry entry`);
+ }
  for (const [id, entry] of Object.entries(value.code.instruments)) {
   if (!Object.hasOwn(manifest.instruments, id)) throw new StudioPackInvalidError(`instrument ${id} has no declaration`);
   if (!record(entry) || typeof entry.name !== "string" || !record(entry.labels)

@@ -2,8 +2,9 @@ import { existsSync, readFileSync, readdirSync } from "node:fs";
 import { join, resolve } from "node:path";
 import { mediaControlsSchema, type StudioMediaControls } from "../../../packages/core/src/studio/media-controls.ts";
 import { buildGateRelease, repoInput, REPO_ROOT } from "../gate-release.ts";
+import { packRoot } from "../../../packages/pipeline/src/hosted/studio/pack-link.ts";
 
-export const CANDIDATES_DIR = resolve(REPO_ROOT, "packs/house/controls/candidates");
+export const CANDIDATES_DIR = resolve(packRoot(), "controls/candidates");
 export const EXAMPLES_DIR = resolve(REPO_ROOT, ".backlot/studio-checks");
 
 export type CheckSet = {

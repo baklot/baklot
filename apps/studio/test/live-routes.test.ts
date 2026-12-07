@@ -833,7 +833,7 @@ describe("an imported production is the owner's to read alone (08 row 9)", () =>
 describe("an imported production over HTTP", () => {
   const sha = (character: string): string => character.repeat(64);
   const record = (name: string, stageId: "brief" | "pages", held: boolean): ImportedRecordInput => ({
-    name, sha256: sha(held ? "a" : "b"), views: [{ stageId, blocks: [] }], kind: "document", source: `manifests/${name}.json`, recordedAt: "2026-10-02T09:00:00.000Z",
+    name, sha256: sha(held ? "a" : "b"), views: [{ stageId, blocks: [] }], kind: "document", source: `samples/${name}.json`, recordedAt: "2026-10-02T09:00:00.000Z",
     mediaType: "application/json", bytes: null, size: 20, content: held ? { text: `${name} as it was kept.` } : null, durationSeconds: null,
     summary: `${name} kept from the repository.`, acceptance: null, checks: [], costMicros: null,
   });
