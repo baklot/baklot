@@ -77,6 +77,20 @@ describe("workflow policy", () => {
   test("rejects contents write in the Pages deploy job", () => expect(violations("pages.yml", pages.replace("pages: write", "contents: write"))).toContain("write permission"));
 });
 
+describe("pack-dependent images", () => {
+  const root = join(import.meta.dir, "../..");
+  for (const file of ["apps/studio/Dockerfile", "packages/bridge/inspection-worker.Dockerfile", "packages/bridge/render-worker.Dockerfile", "packages/bridge/assembly-worker.Dockerfile"]) {
+    test(`${file} links and checks the selected pack`, () => {
+      const source = readFileSync(join(root, file), "utf8");
+      expect(source).toMatch(/^ARG PACK_DIR=packs\/starter$/m);
+      expect(source).toMatch(/^COPY \$\{PACK_DIR\} \.\/\$\{PACK_DIR\}$/m);
+      expect(source).toContain('bun scripts/pack/link.ts "$PACK_DIR"');
+      expect(source).toContain('bun "$PACK_DIR/release.ts" --check');
+      expect(source).not.toMatch(/^COPY packs\/starter /m);
+    });
+  }
+});
+
 describe("release gate", () => {
   for (const [scenario, succeeds] of [["success", true], ["empty", false], ["fetch", false], ["failed", false], ["off-main", false]] as const) {
     test(scenario, () => {
