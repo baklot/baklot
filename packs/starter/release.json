@@ -3,17 +3,41 @@
     "schemaVersion": 1,
     "graphSha256": "2beb2d2826b8d46bbb849a4bc14364d16606679e07b5db83181510b478d397a3",
     "instruments": {
+      "audio-review": {
+        "implementationDigest": null,
+        "controls": {}
+      },
       "basic-plan-schema": {
-        "implementationDigest": "sha256:aa1c3791733abf03fbd4665e0f5418de566502dc59279acc959293a2a48f48e8",
+        "implementationDigest": "sha256:e7185cd463c1b236b3f9606543e1a5a2fd94d02acbf54b3ab90f97b114fcf374",
         "controls": {
           "document": "sha256:9164fefe89e72ab15a4afaceae71ac68bd49aa293cb957a031f4e16df72533a5"
         }
+      },
+      "identity-garment-continuity": {
+        "implementationDigest": null,
+        "controls": {}
+      },
+      "join-review-agent": {
+        "implementationDigest": null,
+        "controls": {}
+      },
+      "produce-assessment": {
+        "implementationDigest": null,
+        "controls": {}
+      },
+      "shot-semantic-review": {
+        "implementationDigest": null,
+        "controls": {}
+      },
+      "source-capture-citation-assessment": {
+        "implementationDigest": null,
+        "controls": {}
       }
     }
   },
   "techniqueImplementationDigests": {
-    "grade-with-a-filter": "sha256:02af9a0e81e563aba288b13197e442b8d156bd5fbf301dee261e1f52d8425e9a",
-    "fit-music-to-picture": "sha256:4207b1646369f808ce78052a10e7051cc8f45aaeebc9d8451e36b2a36875607f",
-    "time-cut-to-narration": "sha256:60ad6051e76a6ca1618b1a441b7c5b235695dd4e182b60b1611cb6676ee75108"
+    "fit-music-to-picture": "sha256:c4c288775a29a70259586ffeb6924f76dd2b84b4ac3d7c38d4aa7b513b86f582",
+    "grade-with-a-filter": "sha256:873ac766122d064e50e8f78fdbc85ab806f84ac68b9b89f951764a1f840c714e",
+    "time-cut-to-narration": "sha256:88dcd3517ff075ea62f326863c0f78ce1a50762a97284bfe56620fde6f7a175e"
   }
 }
