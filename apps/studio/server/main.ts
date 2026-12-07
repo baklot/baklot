@@ -86,6 +86,8 @@ export async function startDeployedStudio(env: Readonly<Record<string, string | 
     db: injected.openDatabase(environment.gcpProject, environment.firestoreDatabase),
     databaseIdentity: studioDatabaseIdentity(environment.gcpProject, environment.firestoreDatabase),
     ...(environment.holdAttestationPublicKey === undefined ? {} : { holdAttestationPublicKey: environment.holdAttestationPublicKey }),
+    ...(environment.holdWriterInventory === undefined ? {} : { holdWriterInventory: environment.holdWriterInventory }),
+    ...(environment.holdAttestationSecretName === undefined ? {} : { holdAttestationSecretName: environment.holdAttestationSecretName }),
     clock: injected.clock ?? { now: () => Date.now() },
     vendorFetch: injected.vendorFetch ?? ((input, init) => fetch(input, init)),
     vaultMaster,

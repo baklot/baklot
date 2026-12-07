@@ -1,3 +1,4 @@
+import { loadStudioPack } from "../../../packages/pipeline/src/hosted/studio/pack/load.ts";
 import type { FetchImpl } from "../../../packages/core/src/spend-authority.ts";
 import { operationTransportDigest } from "../../../packages/pipeline/src/hosted/operation-state.ts";
 import { StateConflict } from "../../../packages/pipeline/src/hosted/production-state.ts";
@@ -25,7 +26,7 @@ export function studioModelPortOf(vendorFetch: FetchImpl): StudioModelPort {
   },
   prepare(model, operationClass, request) {
    if (!textProviderOf(model.provider)) throw new Error(`no model transport for ${model.provider}`);
-   const facts = lookupTextModelFacts(model.provider, model.model);
+   const facts = lookupTextModelFacts(model.provider, model.model, loadStudioPack().code.providerData.text);
    if (!facts.ok) throw new Error(facts.reason);
    if (typeof request.schema !== "object" || request.schema === null || Array.isArray(request.schema)) throw new Error("the answer schema must be an object");
    const prepared = prepareTextRequest(facts.facts, {

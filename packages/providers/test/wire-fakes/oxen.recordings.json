@@ -1,0 +1,25 @@
+{
+  "schemaVersion": 1,
+  "vendor": "oxen",
+  "values": [
+    {
+      "id": "documented/enqueue-response",
+      "value": {
+        "generations": [
+          {
+            "generation_id": "fake-generation",
+            "status": "queued"
+          }
+        ]
+      },
+      "class": "index",
+      "source": {
+        "path": "packages/providers/test/wire-fakes/oxen.synthetic.json",
+        "pointer": "/values/item0"
+      }
+    }
+  ],
+  "unproven": [
+    "Synthetic fixture; not vendor data."
+  ]
+}

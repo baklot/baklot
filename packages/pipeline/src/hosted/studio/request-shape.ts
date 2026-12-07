@@ -5,6 +5,7 @@ import { oxenRequestShape } from "../../../../core/src/oxen-request-shape.ts";
 import { elevenLabsRequestShape } from "../../../../core/src/elevenlabs-request-shape.ts";
 import { falRequestShape } from "../../../../core/src/fal-request-shape.ts";
 import type { StudioGenerationRequest, StudioMediaRequestDraft } from "./contract.ts";
+import { loadStudioPack } from "./pack/load.ts";
 
 export type StudioRequestShapeResult = { readonly usable: true } | { readonly usable: false; readonly reason: string };
 
@@ -18,7 +19,7 @@ export function studioRequestShape(entry: CatalogEntry, draft?: StudioMediaReque
   if (!atlas.usable) return atlas;
  }
  if (entry.provider === "oxen") {
-  const oxen = oxenRequestShape(entry, draft);
+  const oxen = oxenRequestShape(entry, draft, loadStudioPack().code.providerData.oxen);
   if (!oxen.usable) return oxen;
  }
  if (entry.provider === "elevenLabs") {

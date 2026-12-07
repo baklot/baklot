@@ -20,6 +20,7 @@ function fixture(): StudioPack {
    instruments: { example: { name: "Example", labels: {}, controlsFile: "example.json", input: "state", run: () => ({ instrument: "example", result: "held", checks: [] }), runControl: () => ({ instrument: "example", result: "held", checks: [] }) } },
    techniques: {}, hooks: { planPreflight: () => ({ instrument: "plan", result: "held", checks: [] }), editValidityJudge: () => ({ unsupported: null, builds: [], handles: [], placed: [], unbuilt: false }), joinSoundTiming: { check: () => ({ instrument: "join", result: "held", checks: [] }), toleranceFrames: 1 } },
    inspection: {}, inspectionSkips: {}, decoder: {}, render: {}, review: { rubric: null, semanticGate: null },
+   providerData: { records: {}, categories: [], affiliates: {}, oxen: [], text: { candidates: [], sources: {} } },
   },
  };
 }
@@ -30,6 +31,11 @@ describe("studio pack seam", () => {
   expect(validateStudioPack(pack, "fixture-pack", root)).toBe(pack);
   expect(() => validateStudioPack({ ...pack, manifest: { ...pack.manifest, engineApi: 2 } }, undefined, root)).toThrow("engine API 2");
   expect(() => validateStudioPack({ ...pack, manifest: { ...pack.manifest, instruments: { example: { module: "missing.ts" } } } }, undefined, root)).toThrow("instrument example entry missing.ts is unavailable");
+ });
+ test("refuses invalid pack provider facts", () => {
+  const pack = fixture();
+  expect(() => validateStudioPack({ ...pack, code: { ...pack.code, providerData: { ...pack.code.providerData, records: { test: {} } } } }, undefined, root)).toThrow("provider records are invalid");
+  expect(() => validateStudioPack({ ...pack, code: { ...pack.code, providerData: { ...pack.code.providerData, oxen: [{ id: "test", minSeconds: 5, maxSeconds: 1, resolutions: null, seedParameter: false, costPerSecond: 1, costPerSecondByResolution: null }] } } }, undefined, root)).toThrow("provider model facts are invalid");
  });
  test("refuses malformed releases, identities and instruments", () => {
   const pack = fixture();

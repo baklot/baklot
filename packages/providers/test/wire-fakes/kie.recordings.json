@@ -1,0 +1,36 @@
+{
+  "schemaVersion": 1,
+  "vendor": "kie",
+  "values": [
+    {
+      "id": "s01.taskId",
+      "value": "fake-task",
+      "class": "index",
+      "source": {
+        "path": "packages/providers/test/wire-fakes/kie.synthetic.json",
+        "pointer": "/values/item0"
+      }
+    },
+    {
+      "id": "s01.idempotencyKey",
+      "value": "fake-key",
+      "class": "index",
+      "source": {
+        "path": "packages/providers/test/wire-fakes/kie.synthetic.json",
+        "pointer": "/values/item1"
+      }
+    },
+    {
+      "id": "s01.model",
+      "value": "fake-model",
+      "class": "index",
+      "source": {
+        "path": "packages/providers/test/wire-fakes/kie.synthetic.json",
+        "pointer": "/values/item2"
+      }
+    }
+  ],
+  "unproven": [
+    "Synthetic fixture; not vendor data."
+  ]
+}

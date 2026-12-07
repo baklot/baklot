@@ -1,6 +1,7 @@
+import { loadStudioPack } from "./pack/load.ts";
 import type { CatalogEntry } from "../../../../core/src/provider-catalog-entry.ts";
 import type { OperationClass } from "../../../../core/src/operation-classes.ts";
-import { categoryOfClass, PROVIDER_CATEGORIES } from "../../../../core/src/provider-records.ts";
+import { categoryOfClass } from "../../../../core/src/provider-records.ts";
 
 /** Normalize sourced prices to the reference job. Speech has no sourced duration bound. */
 export function studioListedJobPrice(entry: CatalogEntry, operationClass: OperationClass): { micros: number | null; comparable: boolean } {
@@ -8,7 +9,7 @@ export function studioListedJobPrice(entry: CatalogEntry, operationClass: Operat
  if (!("value" in price)) return { micros: null, comparable: false };
  const { amountMicroUsd, outputAmountMicroUsd, unit } = price.value;
  const category = categoryOfClass(operationClass);
- const reference = PROVIDER_CATEGORIES.find((item) => item.id === category)?.referenceJob;
+ const reference = loadStudioPack().code.providerData.categories.find((item) => item.id === category)?.referenceJob;
  const speech = operationClass === "scratch-narration" || operationClass === "final-voice";
  let amount: number | null = null;
  switch (unit) {

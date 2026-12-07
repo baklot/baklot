@@ -1,0 +1,12 @@
+{
+  "values": {
+    "item0": "fake-voice",
+    "item1": "fake-model",
+    "item2": "A fictional test line.",
+    "item3": {
+      "stability": 0.5,
+      "similarityBoost": 0.5,
+      "style": 0
+    }
+  }
+}

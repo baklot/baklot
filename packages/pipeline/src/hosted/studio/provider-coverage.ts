@@ -1,8 +1,9 @@
+import { loadStudioPack } from "./pack/load.ts";
 import { STUDIO_KINDS, type StudioKindId } from "../../../../core/src/kinds-of-work.ts";
 import { OPERATION_CLASSES, type OperationClass } from "../../../../core/src/operation-classes.ts";
 import type { CatalogEntry } from "../../../../core/src/provider-catalog-entry.ts";
 import { STUDIO_KEY_PROVIDERS, studioRouteFor } from "../../../../core/src/provider-endpoints.ts";
-import { PROVIDER_RECORDS, type StudioCategoryId } from "../../../../core/src/provider-records.ts";
+import { type StudioCategoryId } from "../../../../core/src/provider-records.ts";
 import { selectProvider, type CandidateResult, type CredentialState } from "../../../../core/src/provider-selection.ts";
 import { loadProviderCatalog, type ProviderCatalog } from "../provider-catalog.ts";
 import type { StateDatabase } from "../production-state.ts";
@@ -203,7 +204,7 @@ function keyStamp(standing: StudioCredentialStanding, routed: boolean): StudioCa
 /** The matrix uses the same catalog, request-shape and selector eligibility as readiness, before price and caps. */
 export async function studioCapabilityMatrix(db: StateDatabase, accountId: string, options: StudioCoverageOptions): Promise<StudioCapabilityMatrix> {
  const catalog = options.catalog ?? loadProviderCatalog();
- const providers = Object.keys(PROVIDER_RECORDS);
+ const providers = Object.keys(loadStudioPack().code.providerData.records);
  const standings = await studioCredentialStandings(db, accountId, providers);
  const credentials = selectionCredentials(standings);
  const standingByProvider = new Map(standings.map((standing) => [standing.provider, standing]));
@@ -265,7 +266,7 @@ export async function studioCapabilityMatrix(db: StateDatabase, accountId: strin
   const missing = STUDIO_KINDS.filter((kind) => cells.find((cell) => cell.kind === kind.id)!.state === "not_offered").map((kind) => studioKindWords(kind.label));
   const routed = STUDIO_KEY_PROVIDERS.includes(provider);
   return {
-   provider, name: PROVIDER_RECORDS[provider]!.name, path: `/account/providers/${encodeURIComponent(provider)}`, routed, key: keyStamp(standing, routed),
+   provider, name: loadStudioPack().code.providerData.records[provider]!.name, path: `/account/providers/${encodeURIComponent(provider)}`, routed, key: keyStamp(standing, routed),
    notOfferedLine: missing.length === 0 ? null : `Does not offer ${studioWordList(missing)}.`, cells,
   };
  });

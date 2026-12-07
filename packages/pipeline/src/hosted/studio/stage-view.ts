@@ -1,3 +1,4 @@
+import { loadStudioPack } from "./pack/load.ts";
 import { studioStudyAwaitingPrice, studioStudyHeldPrice } from "./study-price.ts";
 import { studioAnimaticAwaitingPrice, studioAnimaticHeldPrice } from "./animatic-price.ts";
 import { studioPriceConfirmations } from "./decision-price.ts";
@@ -7,7 +8,7 @@ import { statusReasonCodeSchema, type ArtifactRef, type ControlMedium, type Crea
 import { STUDIO_LOUDNESS_STANDARDS } from "../../../../core/src/studio/loudness-standards.ts";
 import type { StudioPolicySnapshot } from "../../../../core/src/studio/policy.ts";
 import { studioGuaranteeIdSchema } from "../../../../core/src/studio/guarantees.ts";
-import { PROVIDER_RECORDS } from "../../../../core/src/provider-records.ts";
+
 import { validateBrief, type Brief } from "../../../../core/src/studio/documents/brief.ts";
 import { validateMasterSpec } from "../../../../core/src/studio/documents/master-spec.ts";
 import { validateRecordingSet } from "../../../../core/src/studio/documents/recording-set.ts";
@@ -1964,7 +1965,7 @@ async function versionsOf(db: StateDatabase, address: StudioAddress, person: Stu
 
 /** The names an owner sees on a generation: the provider record's name and the catalog entry's name, each falling back to its id. */
 export function generationNames(provider: string, model: string): { readonly providerName: string; readonly modelName: string } {
-  const record = Object.hasOwn(PROVIDER_RECORDS, provider) ? PROVIDER_RECORDS[provider] : undefined;
+  const record = Object.hasOwn(loadStudioPack().code.providerData.records, provider) ? loadStudioPack().code.providerData.records[provider] : undefined;
   return { providerName: record?.name ?? provider, modelName: loadProviderCatalog().entry(provider, model)?.name ?? model };
 }
 

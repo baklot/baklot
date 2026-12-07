@@ -123,6 +123,8 @@ export function studioRuntimeOf(deps: StudioServerDeps): StudioRuntime {
         ...(deps.config.imageDigest === undefined ? {} : { imageDigest: deps.config.imageDigest }),
         ...(deps.config.rolloutId === undefined ? {} : { rolloutId: deps.config.rolloutId }),
         ...(deps.holdAttestationPublicKey === undefined ? {} : { attestationPublicKey: deps.holdAttestationPublicKey }),
+        ...(deps.holdWriterInventory === undefined ? {} : { holdWriterInventory: deps.holdWriterInventory }),
+        ...(deps.holdAttestationSecretName === undefined ? {} : { holdAttestationSecretName: deps.holdAttestationSecretName }),
       },
     }),
     interpreter: studioChangeInterpreterOf(deps, { maxClockSkewMs: STUDIO_MAX_CLOCK_SKEW_MS }),

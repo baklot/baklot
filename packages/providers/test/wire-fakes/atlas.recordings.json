@@ -1,0 +1,45 @@
+{
+  "schemaVersion": 1,
+  "vendor": "atlas",
+  "values": [
+    {
+      "id": "calculate/fake-model#0",
+      "value": {
+        "input": {
+          "model": "fake-model"
+        },
+        "price": 1,
+        "originPrice": 1,
+        "discountPct": null,
+        "estimated": true,
+        "estimatedTokens": null
+      },
+      "class": "index",
+      "source": {
+        "path": "packages/providers/test/wire-fakes/atlas.synthetic.json",
+        "pointer": "/values/item0"
+      }
+    },
+    {
+      "id": "music/style",
+      "value": "instrumental",
+      "class": "index",
+      "source": {
+        "path": "packages/providers/test/wire-fakes/atlas.synthetic.json",
+        "pointer": "/values/item1"
+      }
+    },
+    {
+      "id": "music/negativeTags",
+      "value": "none",
+      "class": "index",
+      "source": {
+        "path": "packages/providers/test/wire-fakes/atlas.synthetic.json",
+        "pointer": "/values/item2"
+      }
+    }
+  ],
+  "unproven": [
+    "Synthetic fixture; not vendor data."
+  ]
+}
