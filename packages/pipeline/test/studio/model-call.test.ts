@@ -38,7 +38,7 @@ import { prepareStudioConsentFence, StudioConsentHeld } from "../../src/hosted/s
 import { ADDRESS, NOW_MS, storedText } from "./fixtures/interpretation-harness.ts";
 import { f3Policy } from "./fixtures/produce-production.ts";
 
-const OPENAI = { provider: "openai", model: "gpt-5.6-terra" } as const;
+const OPENAI = { provider: "openai", model: "gpt-5.4-mini-2026-03-17" } as const;
 const GEMINI = { provider: "gemini", model: "gemini-3.5-flash-lite" } as const;
 const GEMINI_CHEAPER = { provider: "gemini", model: "gemini-3.1-flash-lite" } as const;
 const KEY = { openai: OPENAI_FAKE_API_KEY, gemini: GEMINI_FAKE_API_KEY, atlasCloud: "fake-atlas-key", oxen: "fake-oxen-key" } as const;

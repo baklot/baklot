@@ -21,8 +21,8 @@ const geminiModel = "gemini-3.5-flash-lite";
 const geminiPage = `https://ai.google.dev/gemini-api/docs/models/${geminiModel}`;
 const geminiGuide = "https://ai.google.dev/gemini-api/docs/thinking";
 const geminiPricing = "https://ai.google.dev/gemini-api/docs/pricing";
-const geminiPageText = `Model code \`${geminiModel}\`\n**Output** Text\n[**Structured outputs**](/docs/structured-output) type="supported"\n[**Thinking**](/docs/thinking) type="supported"\nInput token limit** 100,000\nOutput token limit** 10,000`;
-const geminiPricingText = `## Synthetic {% id="${geminiModel}" %}\n{% tab title="Standard" %}\n* Input price\n* Free\n* $0.10 (text), $0.10 (image)\n---\n* Output price (including thinking tokens)\n* Free\n* $0.20\n---\n{% tab title="Batch" %}`;
+const geminiPageText = `Model code \`${geminiModel}\`\n**Output** Text\n[**Structured outputs**](/docs/structured-output) type="supported"\n[**Thinking**](/docs/thinking) type="supported"\nInput token limit** 100,000\nOutput token limit** 20,000`;
+const geminiPricingText = `## Synthetic {% id="${geminiModel}" %}\n{% tab title="Standard" %}\n* Input price\n* Free\n* $0.10 (text), $0.10 (image / video / audio)\n---\n* Output price (including thinking tokens)\n* Free\n* $0.20\n---\n{% tab title="Batch" %}`;
 const geminiGuideText = "max_output_tokens applies to the combined total of thinking tokens and output tokens";
 const record = (name: string) => ({ name, summary: "Synthetic wire fixture", site: unknown, signUp: unknown, keysPage: unknown, priceIndexRoutes: [] });
 export const providerData: StudioPackCode["providerData"] = {
@@ -121,12 +121,12 @@ export function geminiCatalogFile() {
  const { revision: _revision, ...base } = sourceEntry;
  const synthetic = {
   ...base, provider: "gemini", model: geminiModel,
-  capabilities: { ...base.capabilities, readsImages: fact(true) },
+  capabilities: { ...base.capabilities, readsImages: fact(true), readsVideo: fact(true), readsAudio: fact(true) },
   limits: { ...base.limits, inputBytes: fact(256 * 1024 * 1024) },
-  language: { ...base.language, protocols: fact(["generateContent"]), inputModalities: fact(["text", "image"]) },
+  language: { ...base.language, protocols: fact(["generateContent"]), inputModalities: fact(["text", "image", "video", "audio"]), outputTokens: fact(20000) },
  };
  const entry = { ...synthetic, revision: hostedContentDigest(synthetic) };
- const pointers = ["/quoteRate", "/capabilities/structuredOutput", "/capabilities/readsImages", "/limits/inputBytes", "/licence/commercialUse", "/deprecation", "/listPrice", ...["protocols", "inputModalities", "outputModalities", "contextTokens", "inputTokens", "outputTokens", "rateCard"].map((key) => `/language/${key}`)];
+ const pointers = ["/quoteRate", "/capabilities/structuredOutput", "/capabilities/readsImages", "/capabilities/readsVideo", "/capabilities/readsAudio", "/limits/inputBytes", "/licence/commercialUse", "/deprecation", "/listPrice", ...["protocols", "inputModalities", "outputModalities", "contextTokens", "inputTokens", "outputTokens", "rateCard"].map((key) => `/language/${key}`)];
  return { schemaVersion: 1, provider: "gemini", entries: [entry], derivations: { [geminiModel]: pointers.map((pointer) => ({ fact: pointer, from: ["synthetic"] })) }, findings: [] };
 }
 
