@@ -15,11 +15,9 @@ function copyTree(source: string, destination: string): void {
  }
 }
 
-/** Install an isolated fake-only pack link for a subprocess; always invoke the returned cleanup. */
-export function installFixturePack(): () => void {
+/** Build the synthetic pack without changing the repository's selected pack. */
+export function createFixturePack(): { root: string; cleanup: () => void } {
  const repo = resolve(import.meta.dir, "../../../..");
- const link = resolve(repo, "packages/pipeline/src/hosted/studio/pack-link.ts");
- const original = readFileSync(link);
  const temporary = mkdtempSync(join(tmpdir(), "studio-fixture-pack-"));
  try {
   const pack = join(temporary, "pack");
@@ -42,11 +40,23 @@ export function installFixturePack(): () => void {
   lock.files = pins;
   writeFileSync(lockPath, `${JSON.stringify(lock, null, 2)}\n`);
   writeFileSync(join(pack, "index.ts"), `import { pack as starter } from ${JSON.stringify(resolve(repo, "packs/starter/index.ts"))};\nimport { providerData } from ${JSON.stringify(resolve(import.meta.dir, "data.ts"))};\nexport const pack = { ...starter, providerData };\n`);
-  writePackLink(pack, link);
-  return () => { writeFileSync(link, original); rmSync(temporary, { recursive: true, force: true }); };
+  return { root: pack, cleanup: () => rmSync(temporary, { recursive: true, force: true }) };
  } catch (error) {
-  writeFileSync(link, original);
   rmSync(temporary, { recursive: true, force: true });
+  throw error;
+ }
+}
+
+/** Install an isolated fake-only pack link for a subprocess; always invoke the returned cleanup. */
+export function installFixturePack(): () => void {
+ const link = resolve(import.meta.dir, "../../../../packages/pipeline/src/hosted/studio/pack-link.ts");
+ const original = readFileSync(link);
+ const fixture = createFixturePack();
+ try {
+  writePackLink(fixture.root, link);
+  return () => { writeFileSync(link, original); fixture.cleanup(); };
+ } catch (error) {
+  fixture.cleanup();
   throw error;
  }
 }

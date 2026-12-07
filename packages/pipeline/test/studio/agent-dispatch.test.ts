@@ -58,7 +58,7 @@ describe("agent work launch bookkeeping", () => {
     expect(await readAgentWorkIndex(db, ADDRESS)).toEqual(before);
     await archive(false);
     const pending = requestAgentWorkDispatch(rt, ADDRESS);
-    await entered.promise;
+    await Promise.race([entered.promise, pending.then(() => { throw new Error("dispatch returned before the launcher entered"); })]);
     const starting = await readAgentWorkIndex(db, ADDRESS);
     await archive(true);
     release.resolve();
@@ -246,11 +246,12 @@ describe("agent work launch bookkeeping", () => {
   test("a stale failure cannot overwrite a later launch or a runner claim", async () => {
     const db = await startedWithWork();
     const first = Promise.withResolvers<void>();
+    const dispatched = Promise.withResolvers<void>();
     let calls = 0;
     let now = CLOCK_MS;
-    const rt = { ...runtimeOver(db, null, () => now), workDispatcher: { async dispatch() { if (++calls === 1) await first.promise; } } };
+    const rt = { ...runtimeOver(db, null, () => now), workDispatcher: { async dispatch() { if (++calls === 1) { dispatched.resolve(); await first.promise; } } } };
     const older = requestAgentWorkDispatch(rt, ADDRESS);
-    while (calls === 0) await Promise.resolve();
+    await Promise.race([dispatched.promise, older.then(() => { throw new Error("dispatch returned before the first launch"); })]);
     expect((await requestAgentWorkDispatch(rt, ADDRESS)).ok).toBe(false);
     expect(calls).toBe(1);
     now += 61_000;
@@ -260,9 +261,10 @@ describe("agent work launch bookkeeping", () => {
     expect((await readAgentWorkIndex(db, ADDRESS)).launch?.state).toBe("requested");
     now += 61_000;
     const pending = Promise.withResolvers<void>();
-    const rt2 = { ...rt, workDispatcher: { async dispatch() { await pending.promise; } } };
+    const dispatchedAgain = Promise.withResolvers<void>();
+    const rt2 = { ...rt, workDispatcher: { async dispatch() { dispatchedAgain.resolve(); await pending.promise; } } };
     const request = requestAgentWorkDispatch(rt2, ADDRESS);
-    while ((await readAgentWorkIndex(db, ADDRESS)).launch?.state !== "starting") await Promise.resolve();
+    await Promise.race([dispatchedAgain.promise, request.then(() => { throw new Error("dispatch returned before the next launch"); })]);
     const launch = (await readAgentWorkIndex(db, ADDRESS)).launch!;
     const lease = await claimAgentRunner(rt2, ADDRESS, { attemptId: launch.attemptId, epoch: launch.epoch ?? null });
     expect(lease).not.toBeNull();

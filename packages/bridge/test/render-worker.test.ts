@@ -20,6 +20,7 @@ import { SANDBOX_LAUNCHER, assertConfined } from "../src/sandbox-launch.ts";
 import { RenderWorkerClient } from "../src/render-client.ts";
 import { postHttp2, runRenderCanary } from "../render-worker/render-canary.ts";
 import { buildToolCommand, runToolCommand } from "../src/tool-command.ts";
+import { renderFixtureRegistry } from "./render-fixture-registry.ts";
 
 const digest = (bytes: Uint8Array) => `sha256:${createHash("sha256").update(bytes).digest("hex")}` as ArtifactDigest;
 function png(): Buffer {
@@ -594,7 +595,7 @@ describe("render worker boundary", () => {
   it("kills a long command at its deadline", async () => {
     const image = png(); let starts = 0;
     const candidate = job(image, { params: { ...job(image).params, frames: 1_000_000 }, deadlineMs: 1000 });
-    await expect(executeRenderJob(candidate, Readable.from([frame(image)]), registry, () => { starts++; })).rejects.toBeInstanceOf(RenderTimeout);
+    await expect(executeRenderJob(candidate, Readable.from([frame(image)]), renderFixtureRegistry(), () => { starts++; })).rejects.toBeInstanceOf(RenderTimeout);
     expect(starts).toBe(1);
   }, 20_000);
 
