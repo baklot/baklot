@@ -2,6 +2,7 @@ import { describe, expect, it } from "bun:test";
 import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
+import { createSyntheticFactory } from "../../core/test/synthetic-factory.ts";
 import {
   ORDERED_STATION_SLUGS,
   validatePassLoop,
@@ -10,9 +11,10 @@ import { loadPipeline, loadStation, parseFrontmatter } from "../src/load.ts";
 import { DECLARED_GATES, GATE_COMMANDS, isDeclaredGate, requiredGates, stationGatesMap } from "../src/gates.ts";
 
 describe("pipeline loader and schema", () => {
-  it("loads the real factories/film pipeline specification successfully", () => {
-    const factoryDir = join(import.meta.dir, "../../../factories/film");
-    const result = loadPipeline(factoryDir);
+  it("loads a synthetic pipeline specification successfully", () => {
+    const factory = createSyntheticFactory();
+    const result = loadPipeline(factory.path);
+    factory.cleanup();
     if (!result.ok) {
       expect(result.problems).toEqual([]);
     }
@@ -43,17 +45,22 @@ describe("pipeline loader and schema", () => {
   });
 
   it("derives required gates from station frontmatter", () => {
-    expect(requiredGates("intent")).toEqual([
+    const factory = createSyntheticFactory();
+    const loaded = loadPipeline(factory.path);
+    factory.cleanup();
+    if (!loaded.ok) throw new Error(JSON.stringify(loaded.problems));
+    const spec = loaded.spec;
+    expect(requiredGates("intent", spec)).toEqual([
       "plan",
       "board",
       "greenlight",
       "animatic",
       "screening",
     ]);
-    expect(requiredGates("produce")).toEqual(["technical", "review", "assembly"]);
-    expect(requiredGates("deliver")).toEqual(["package"]);
+    expect(requiredGates("produce", spec)).toEqual(["technical", "review", "assembly"]);
+    expect(requiredGates("deliver", spec)).toEqual(["package"]);
 
-    const map = stationGatesMap();
+    const map = stationGatesMap(spec);
     expect(map["intent"]).toEqual([
       "plan",
       "board",
