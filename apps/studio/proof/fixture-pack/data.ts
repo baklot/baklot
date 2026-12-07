@@ -324,3 +324,6 @@ export function audioCatalogFiles() {
  const pointers = ["/quoteRate", "/limits/durationSeconds", "/licence/commercialUse", "/deprecation", "/listPrice"];
  return { "catalog/elevenLabs.json": { schemaVersion: 1, provider: "elevenLabs", entries, derivations: Object.fromEntries(entries.map(({ model }) => [model, pointers.map((pointer) => ({ fact: pointer, from: ["synthetic"] }))])), findings: [] } };
 }
+
+// t2-y1: the synthetic text route accepts the larger output-cap fixture.
+Object.assign(providerData.text.sources, { [page]: document(page, pageText.replace("10,000 max output tokens", "20,000 max output tokens")) });
