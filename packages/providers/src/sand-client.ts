@@ -33,7 +33,7 @@ export class SandClient {
   }
 
   private async request(url: string, method: "POST" | "GET", body?: string): Promise<Record<string, unknown>> {
-    const response = await this.transport("sand.video", url, {
+    const response = await this.transport(method === "POST" ? "sand.video" : "sand.video.poll", url, {
       method, headers: { Authorization: `Bearer ${this.apiKey}`, ...(body === undefined ? {} : { "Content-Type": "application/json" }) },
       ...(body === undefined ? {} : { body }), signal: AbortSignal.timeout(30_000), redirect: "error",
     }, this.fetchFn);
@@ -42,8 +42,7 @@ export class SandClient {
     if (!data || typeof data !== "object" || Array.isArray(data)) throw new SandError(response.status, "INVALID_RESPONSE", "Sand returned an invalid response");
     const record = data as Record<string, unknown>;
     if (!response.ok) {
-      const error = record.error && typeof record.error === "object" ? record.error as Record<string, unknown> : {};
-      throw new SandError(response.status, typeof error.code === "string" ? error.code : "HTTP_ERROR", typeof error.message === "string" ? error.message : `Sand request failed with HTTP ${response.status}`);
+      throw new SandError(response.status, "HTTP_ERROR", `Sand request failed with HTTP ${response.status}`);
     }
     return record;
   }
@@ -65,8 +64,7 @@ export class SandClient {
       return { status: "succeeded", videoUrl: content.video_url };
     }
     if (result.status === "failed" || result.status === "expired" || result.status === "cancelled") {
-      const error = result.error && typeof result.error === "object" ? result.error as Record<string, unknown> : {};
-      return { status: result.status, code: typeof error.code === "string" ? error.code : result.status, message: typeof error.message === "string" ? error.message : `Sand task ${result.status}` };
+      return { status: result.status, code: result.status, message: `Sand task ${result.status}` };
     }
     throw new SandError(502, "INVALID_STATUS", "Sand returned an unknown task status");
   }

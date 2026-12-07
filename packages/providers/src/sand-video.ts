@@ -34,12 +34,14 @@ export class SandVideoGenerator {
   async prepareSubmission(model: string, req: GenerationRequest): Promise<SandCreate> {
     if (model !== SAND_MAGI_2) throw new SandError(400, "UNSUPPORTED_MODEL", "Unsupported Sand model");
     if (req.elements?.length) throw new ElementsUnsupportedError(this.id);
+    if (req.negativePrompt) throw new SandError(400, "UNSUPPORTED_NEGATIVE_PROMPT", "Sand does not document a negative prompt parameter");
     if (req.referenceImages.length !== 1) throw new SandError(400, "FIRST_FRAME_REQUIRED", "Sand video requires exactly one approved first frame");
     const duration = req.frames / req.fps;
     if (!Number.isInteger(duration) || duration < 4 || duration > 30) throw new SandError(400, "INVALID_DURATION", "Sand duration must be an integer from 4 to 30 seconds");
     const ratios = [[21, 9], [16, 9], [4, 3], [1, 1], [3, 4], [9, 16]] as const;
     const match = ratios.find(([w, h]) => req.width * h === req.height * w);
     if (!match) throw new SandError(400, "INVALID_RATIO", "Sand requires a supported aspect ratio");
+    if (Math.min(req.width, req.height) !== 1080) throw new SandError(400, "INVALID_RESOLUTION", "Sand requires 1080p dimensions");
     for (const key of Object.keys(req.settings)) if (key !== "generate_audio") throw new SandError(400, "INVALID_SETTING", `Unsupported Sand setting '${key}'`);
     const audio = req.settings["generate_audio"] ?? true;
     if (typeof audio !== "boolean") throw new SandError(400, "INVALID_AUDIO", "generate_audio must be boolean");
@@ -48,7 +50,7 @@ export class SandVideoGenerator {
     try { parsed = new URL(image); } catch { throw new SandError(400, "INVALID_IMAGE_URL", "First frame must have an HTTPS URL"); }
     if (parsed.protocol !== "https:" || parsed.username || parsed.password) throw new SandError(400, "INVALID_IMAGE_URL", "First frame must have an HTTPS URL without credentials");
     if (req.seed !== null && (!Number.isInteger(req.seed) || req.seed < -1 || req.seed > 4294967295)) throw new SandError(400, "INVALID_SEED", "Invalid Sand seed");
-    const prompt = req.negativePrompt ? `${req.prompt}\nAvoid: ${req.negativePrompt}` : req.prompt;
+    const prompt = req.prompt;
     const content: SandCreate["content"] = [
       ...(prompt.trim() ? [{ type: "text" as const, text: prompt }] : []),
       { type: "image_url", role: "first_frame", image_url: { url: image } },

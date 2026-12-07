@@ -104,6 +104,9 @@ export const PAID_ENDPOINTS: readonly PaidEndpoint[] = [
  { id: "oxen.video.poll", host: "hub.oxen.ai", pathPrefix: "/api/ai/queue", class: "generation" },
  { id: "oxen.models", host: "hub.oxen.ai", pathPrefix: "/api/ai/models", class: "analysis" },
  // ElevenLabs
+ // Sand Ark creation and task retrieval are distinct operations.
+ { id: "sand.video", host: "api.sand.ai", pathPrefix: "/compatible/ark/api/v3/contents/generations/tasks", class: "generation" },
+ { id: "sand.video.poll", host: "api.sand.ai", pathPrefix: "/compatible/ark/api/v3/contents/generations/tasks", class: "generation" },
  { id: "elevenlabs.tts", host: "api.elevenlabs.io", pathPrefix: "/v1/text-to-speech", class: "generation" },
  { id: "elevenlabs.music", host: "api.elevenlabs.io", pathPrefix: "/v1/music", class: "generation" },
  { id: "elevenlabs.sfx", host: "api.elevenlabs.io", pathPrefix: "/v1/sound-generation", class: "generation" },
@@ -495,6 +498,14 @@ export async function paidFetch(
  // KIE's current music API shares these two job routes with video. Keep the
  // legacy music prefix for local compatibility without permitting other jobs.
  if (endpointId === "kie.music" && (parsedUrl.pathname === "/api/v1/jobs/createTask" || parsedUrl.pathname === "/api/v1/jobs/recordInfo")) pathMatches = true;
+ if (endpointId === "sand.video" || endpointId === "sand.video.poll") {
+  const root = "/compatible/ark/api/v3/contents/generations/tasks";
+  const method = (init?.method ?? (input instanceof Request ? input.method : "GET")).toUpperCase();
+  pathMatches = parsedUrl.protocol === "https:" && !parsedUrl.username && !parsedUrl.password && !parsedUrl.search &&
+   (endpointId === "sand.video"
+    ? method === "POST" && parsedUrl.pathname === root
+    : method === "GET" && parsedUrl.pathname.startsWith(`${root}/`) && parsedUrl.pathname.slice(root.length + 1).length > 0 && !parsedUrl.pathname.slice(root.length + 1).includes("/"));
+ }
  if (endpointId === "openai.responses") pathMatches = parsedUrl.pathname === "/v1/responses" && parsedUrl.search === "" && !parsedUrl.username && !parsedUrl.password;
 
  if (!hostMatches || !pathMatches) {

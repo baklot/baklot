@@ -1,6 +1,7 @@
 import { describe, expect, it } from "bun:test";
 import type { ArtifactDigest } from "../../core/src/domain.ts";
 import type { GenerationRequest } from "../../core/src/ports.ts";
+import { grantTestSpend, paidFetch, withSpendGrant } from "../../core/src/spend-authority.ts";
 import { SandClient, SAND_TASKS_URL, type SandFetch, type SandTransport } from "../src/sand-client.ts";
 import { SandVideoGenerator } from "../src/sand-video.ts";
 
@@ -36,8 +37,40 @@ describe("Sand Ark wire adapter", () => {
     const results = [{ status: "running" }, { status: "failed", error: { code: "Policy", message: "blocked" } }, { status: "mystery" }, { error: { code: "BadRequest", message: "bad input" } }];
     const client = new SandClient("key", async () => Response.json(results.shift(), { status: results.length === 0 ? 400 : 200 }), direct);
     expect(await client.get("a")).toEqual({ status: "running" });
-    expect(await client.get("a")).toEqual({ status: "failed", code: "Policy", message: "blocked" });
+    expect(await client.get("a")).toEqual({ status: "failed", code: "failed", message: "Sand task failed" });
     await expect(client.get("a")).rejects.toThrow("unknown task status");
-    await expect(client.get("a")).rejects.toThrow("bad input");
+    await expect(client.get("a")).rejects.toThrow("HTTP 400");
+  });
+  it("uses the registered spend transport and separates create from retrieval", async () => {
+    const calls: string[] = [];
+    const fake: SandFetch = async (url, init) => {
+      calls.push(`${init?.method} ${url}`);
+      return Response.json(init?.method === "POST" ? { id: "id" } : { status: "queued" });
+    };
+    const generator = new SandVideoGenerator({ apiKey: "key", fetchFn: fake, resolveAssetUrl: async () => "https://assets.example/frame", downloadMedia: async () => { throw new Error("unused"); } });
+    await withSpendGrant(grantTestSpend(), async () => {
+      await generator.submit("magi-2", req);
+      expect(await generator.poll("id")).toEqual({ kind: "pending" });
+      await expect(paidFetch("sand.video.poll", SAND_TASKS_URL, { method: "POST" }, fake)).rejects.toThrow();
+      await expect(paidFetch("sand.video", `${SAND_TASKS_URL}/id`, { method: "GET" }, fake)).rejects.toThrow();
+    });
+    expect(calls).toEqual([`POST ${SAND_TASKS_URL}`, `GET ${SAND_TASKS_URL}/id`]);
+  });
+
+  it("rejects mismatched dimensions, unsupported negative prompts, and non-HTTPS frames", async () => {
+    const generator = new SandVideoGenerator({ apiKey: "key", resolveAssetUrl: async () => "http://assets.example/frame", downloadMedia: async () => { throw new Error("unused"); } });
+    await expect(generator.prepareSubmission("magi-2", { ...req, width: 1280, height: 720 })).rejects.toThrow("1080p");
+    await expect(generator.prepareSubmission("magi-2", { ...req, negativePrompt: "flicker" })).rejects.toThrow("negative prompt");
+    await expect(generator.prepareSubmission("magi-2", req)).rejects.toThrow("HTTPS");
+  });
+
+  it("accepts duration boundaries and rejects missing status without exposing vendor error text", async () => {
+    const generator = new SandVideoGenerator({ apiKey: "secret", resolveAssetUrl: async () => "https://assets.example/frame?sig=private", downloadMedia: async () => { throw new Error("unused"); } });
+    expect((await generator.prepareSubmission("magi-2", { ...req, frames: 96 })).duration).toBe(4);
+    expect((await generator.prepareSubmission("magi-2", { ...req, frames: 720 })).duration).toBe(30);
+    const client = new SandClient("secret", async () => Response.json({ error: { code: "secret", message: "secret https://assets.example/frame?sig=private" } }), direct);
+    await expect(client.get("id")).rejects.toThrow("unknown task status");
+    const failed = new SandClient("secret", async () => Response.json({ status: "failed", error: { code: "secret", message: "secret https://assets.example/frame?sig=private" } }), direct);
+    expect(await failed.get("id")).toEqual({ status: "failed", code: "failed", message: "Sand task failed" });
   });
 });
