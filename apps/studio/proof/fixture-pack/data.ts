@@ -28,6 +28,15 @@ export const renderData: StudioPackCode["render"] = {
  "ffmpeg/image-to-video": { scripts: [] },
  "ffmpeg/transcribe-audio": { scripts: [] },
  "ffmpeg/version": { scripts: [] },
+ // t2-r1: probe command for render-worker request validation.
+ "ffprobe/streams": { scripts: [] },
+};
+
+// t2-r1: the fake audio instrument skips words only when no transcript was requested.
+export const inspectionSkips: StudioPackCode["inspectionSkips"] = {
+ audio_duration_transcript_continuity: {
+  words: { reason: "no_expected_transcript", applies: (input: unknown) => typeof input === "object" && input !== null && "words" in input && input.words === null },
+ },
 };
 
 /** A deliberately synthetic, fake-only model and its complete fact derivations. */
