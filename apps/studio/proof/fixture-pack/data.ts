@@ -121,3 +121,43 @@ export const fixtureEvidence = {
   })),
  ],
 };
+
+import starterRelease from "../../../../packs/starter/release.json";
+import { composeStudioGraph } from "../../../../packages/pipeline/src/hosted/studio/pack/graph-compose.ts";
+
+/** A synthetic release closes over exactly the graph installed by the fixture. */
+export function fixtureRelease() {
+ const { graph, sha256 } = composeStudioGraph(fixtureEvidence);
+ const instruments: Record<string, { implementationDigest: string | null; controls: Record<string, string> }> = { ...starterRelease.gate.instruments };
+ for (const node of graph.evidence) {
+  if (node.authority === "human" || instruments[node.instrument] !== undefined) continue;
+  instruments[node.instrument] = {
+   implementationDigest: hostedContentDigest({ fixtureInstrument: node.instrument }),
+   controls: Object.fromEntries(node.media.map((medium) => [medium, hostedContentDigest({ fixtureInstrument: node.instrument, medium })])),
+  };
+ }
+ return { ...starterRelease, gate: { ...starterRelease.gate, graphSha256: sha256, instruments } };
+}
+
+// t2-s3: fake-priced speech and effects models for audio engine tests.
+export function audioCatalogFiles() {
+ const specs = [
+  { model: "eleven_text_to_sound_v2", classes: ["sound-effect"], unit: "per_second_output" },
+  { model: "eleven_v4", classes: ["scratch-narration", "final-voice"], unit: "per_1k_characters" },
+ ] as const;
+ const entries = specs.map(({ model, classes, unit }) => {
+  const base = {
+   schemaVersion: 1, provider: "elevenLabs", model, name: "Synthetic audio model", identity: unknown,
+   quoteRate: fact({ amountMicroUsd: 10000, unit, tier: "synthetic" }),
+   operationClasses: classes,
+   capabilities: Object.fromEntries(MODEL_CAPABILITIES.map((key) => [key, unknown])),
+   limits: { durationSeconds: fact({ min: 1, max: 30 }), aspectRatios: unknown, resolutions: unknown, inputBytes: unknown, promptChars: unknown },
+   outputHosts: unknown, rate: { requestsPerMinute: unknown, concurrentJobs: unknown }, region: unknown,
+   licence: { commercialUse: fact("allowed") }, deprecation: fact({ status: "active" }),
+   listPrice: fact({ amountMicroUsd: 10000, unit }),
+  };
+  return { ...base, revision: hostedContentDigest(base) };
+ });
+ const pointers = ["/quoteRate", "/limits/durationSeconds", "/licence/commercialUse", "/deprecation", "/listPrice"];
+ return { "catalog/elevenLabs.json": { schemaVersion: 1, provider: "elevenLabs", entries, derivations: Object.fromEntries(entries.map(({ model }) => [model, pointers.map((pointer) => ({ fact: pointer, from: ["synthetic"] }))])), findings: [] } };
+}
