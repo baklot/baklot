@@ -38,7 +38,7 @@ import { STUDIO_INSTRUMENTS, type StudioInstrumentDeps, type StudioMediaInstrume
 import { packManifest, packRoot } from "../../packages/pipeline/src/hosted/studio/pack-link.ts";
 import { loadStudioPack, studioGateControlsDir } from "../../packages/pipeline/src/hosted/studio/pack/load.ts";
 import type { StudioPackManifest } from "../../packages/pipeline/src/hosted/studio/pack/api.ts";
-import { importClosure } from "../../packages/pipeline/src/hosted/studio/pack/closure.ts";
+import { importClosure, instrumentClosure } from "../../packages/pipeline/src/hosted/studio/pack/closure.ts";
 export { importClosure } from "../../packages/pipeline/src/hosted/studio/pack/closure.ts";
 const instrumentDeclarations: StudioPackManifest["instruments"] = packManifest.instruments;
 
@@ -82,14 +82,7 @@ const decoder = new TextDecoder();
 
 
 export function implementationClosure(id: string, module: string, read: SourceReader): Record<string, string> {
- const closure = importClosure(`pack:${module}`, read);
- const worker = instrumentDeclarations[id]?.worker;
- if (worker !== undefined) Object.assign(closure, importClosure(`pack:${worker}`, read));
- for (const file of ["packages/pipeline/src/hosted/studio/instruments/index.ts", "packages/pipeline/src/hosted/studio/instruments/controls.ts"]) {
-  const name = `engine:${file}`;
-  closure[name] = sha256(read(name));
- }
- return Object.fromEntries(Object.entries(closure).sort(([a], [b]) => a.localeCompare(b)));
+ return instrumentClosure({ ...instrumentDeclarations[id], module }, read);
 }
 
 export function implementationDigest(id: string, module: string, read: SourceReader): string {
@@ -282,7 +275,7 @@ function confirmedArming(input: GateReleaseInput, file: string, bytes: Uint8Arra
  return { confirmation, manifest, manifestDigest };
 }
 
-/** Pure: the release value for the given inputs. Throws when an implemented instrument has no module or no worker declaration, or the result does not validate. */
+/** Pure: the release value for the given inputs. Throws when an implemented instrument has no module or the result does not validate. */
 export function buildGateRelease(input: GateReleaseInput): StudioGateRelease {
  if (input.coverageFloor !== undefined) assertCoverageFloor(input.coverageFloor, mediaCoverage(input.mediaControls));
  const files: ControlFileInput[] = input.controls.map((item) => ({ file: item.file, json: parseJson(item.bytes) }));
@@ -297,7 +290,6 @@ export function buildGateRelease(input: GateReleaseInput): StudioGateRelease {
   }
   const module = instrumentDeclarations[id]?.module;
   if (module === undefined) throw new Error(`implemented instrument ${id} has no module declaration`);
-  if (entry.kind !== "media" && instrumentDeclarations[id]?.worker !== undefined) throw new Error(`document instrument ${id} has a worker declaration`);
   if (entry.kind === "media") {
    instruments[id] = { implementationDigest: implementationDigest(id, module, input.read), controls: mediaControlDigests(id, entry, input) };
    continue;

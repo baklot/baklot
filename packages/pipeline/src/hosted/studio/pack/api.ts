@@ -75,7 +75,7 @@ export interface StudioPackManifest {
  readonly runtime: readonly string[];
  readonly media?: readonly string[];
  readonly unavailableClasses?: readonly string[];
- readonly instruments: Readonly<Record<string, { readonly module: string; readonly worker?: string }>>;
+ readonly instruments: Readonly<Record<string, { readonly module: string; readonly worker?: string; readonly workers?: readonly string[] }>>;
 }
 
 export interface StudioProviderData {
@@ -260,10 +260,11 @@ function validatePack(value: unknown, expectedPackId: string | undefined, packRo
  if (!record(manifest.instruments)) throw new StudioPackInvalidError("instrument declarations are missing");
  for (const [id, declaration] of Object.entries(manifest.instruments)) {
   if (!record(declaration) || typeof declaration.module !== "string"
-   || (declaration.worker !== undefined && typeof declaration.worker !== "string")) {
+   || (declaration.worker !== undefined && typeof declaration.worker !== "string")
+   || (declaration.workers !== undefined && !stringList(declaration.workers))) {
    throw new StudioPackInvalidError(`instrument ${id} declaration is invalid`);
   }
-  for (const path of [declaration.module, declaration.worker]) {
+  for (const path of [declaration.module, declaration.worker, ...((declaration.workers as string[] | undefined) ?? [])]) {
    if (path === undefined) continue;
    if (isAbsolute(path) || path.split(/[\\/]/).some((part) => part === "..") || path.length === 0) {
     throw new StudioPackInvalidError(`instrument ${id} entry path is invalid`);

@@ -4,14 +4,14 @@ import { dirname, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { STUDIO_DEPENDENCY_GRAPH_BASE_SHA256 } from "@baklot/pipeline/src/hosted/studio/dependency-graph-base.ts";
 import { composeStudioGraph } from "@baklot/pipeline/src/hosted/studio/pack/graph-compose.ts";
-import { importClosure } from "@baklot/pipeline/src/hosted/studio/pack/closure.ts";
+import { importClosure, instrumentClosure } from "@baklot/pipeline/src/hosted/studio/pack/closure.ts";
 import { studioDigest } from "@baklot/pipeline/src/hosted/studio/contract.ts";
 import { pack } from "./index.ts";
+import manifest from "./pack.json";
 
 const root = resolve(dirname(fileURLToPath(import.meta.url)), "../..");
 const packDir = resolve(root, "packs/starter");
 const output = resolve(packDir, "release.json");
-const instrument = "checks/plan-schema.ts";
 const controlFile = resolve(packDir, "controls/basic-plan-schema.json");
 const evidenceFile = resolve(packDir, "content/evidence.json");
 const hash = (bytes: Uint8Array): string => createHash("sha256").update(bytes).digest("hex");
@@ -27,12 +27,7 @@ function namespacedReader(read: SourceReader): SourceReader {
 
 /** Match the release gate's instrument closure and ordering. */
 export function implementationDigest(read: SourceReader = readFileSync): string {
- const sourceReader = namespacedReader(read);
- const closure = importClosure(`pack:${instrument}`, sourceReader);
- for (const path of ["packages/pipeline/src/hosted/studio/instruments/index.ts", "packages/pipeline/src/hosted/studio/instruments/controls.ts"]) {
-  closure[`engine:${path}`] = hash(read(resolve(root, path)));
- }
- return studioDigest(Object.fromEntries(Object.entries(closure).sort(([a], [b]) => a.localeCompare(b))));
+ return studioDigest(instrumentClosure(manifest.instruments["basic-plan-schema"], namespacedReader(read)));
 }
 
 /** Pin controls only after both positive and negative examples meet their expectations. */
