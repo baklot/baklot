@@ -6,7 +6,7 @@ import type { StudioAnimaticEvidence } from "../animatic-measurement.ts";
 import type { StudioBindingState, StudioInstrumentResult, StudioUnitRef } from "../contract.ts";
 import type { StudioEvidenceNode } from "../dependency-graph.ts";
 import type { EditJudge } from "../edit-judge.ts";
-import { loadStudioGatePack } from "../pack/load.ts";
+import { loadStudioPack } from "../pack/load.ts";
 import type { StudioJudgedRead } from "./media/judged.ts";
 import type { StudioMeasureMeter, StudioMediaOperation, StudioMediaSubjects } from "./media/port.ts";
 
@@ -53,7 +53,7 @@ export type StudioInstrumentEntry = StudioDocumentInstrumentEntry | StudioMediaI
 export type StudioInstrumentRegistry = Readonly<Record<string, StudioInstrumentEntry>>;
 
 /** The linked pack supplies the entries. An unlinked or invalid pack prevents the process from starting. */
-export const STUDIO_INSTRUMENTS: StudioInstrumentRegistry = loadStudioGatePack().code.instruments;
+export const STUDIO_INSTRUMENTS: StudioInstrumentRegistry = loadStudioPack().code.instruments;
 
 /** The same selection governs the tools a stage shows and the checks its binding includes. */
 export function studioCheckOnStage(stage: StudioStageDefinition, nodes: readonly StudioEvidenceNode[], gate: string, instrument: string, check: string, stationOf: (station: string) => string | null = (station) => station): boolean {

@@ -6,7 +6,7 @@ import { validateBrief } from "@baklot/core/src/studio/documents/brief.ts";
 import { STUDIO_AGENT_ROLE_IDS, validateStudioAgentRoles } from "@baklot/core/src/studio/agent-roles.ts";
 import { validateStudioAgentRules } from "@baklot/core/src/studio/agent-rules.ts";
 import { validateStudioAgentCharter } from "@baklot/core/src/studio/agent-charter.ts";
-import { validateStudioGatePack } from "@baklot/pipeline/src/hosted/studio/pack/api.ts";
+import { validateStudioPack } from "@baklot/pipeline/src/hosted/studio/pack/api.ts";
 import { renderPackLink, writePackLink } from "../../../scripts/pack/link.ts";
 import { checkPlan, planSchemaInstrument } from "../checks/plan-schema.ts";
 import { implementationDigest, renderRelease } from "../release.ts";
@@ -32,7 +32,7 @@ afterEach(() => { for (const dir of scratch.splice(0)) rmSync(dir, { recursive: 
 describe("starter pack seam", () => {
  test("validates the neutral brief and the real instrument registry", () => {
   expect(validateBrief(brief).valid).toBe(true);
-  expect(validateStudioGatePack({ manifest, release, code: pack }, "starter").code.instruments).toBe(pack.instruments);
+  expect(validateStudioPack({ manifest, release, code: pack }, "starter", starter).code.instruments).toBe(pack.instruments);
  });
 
  test("provides valid neutral rules and all engine role charters", () => {

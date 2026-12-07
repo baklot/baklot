@@ -1,8 +1,8 @@
 import { createHash } from "node:crypto";
 import type { StudioInstrumentMeasured } from "../../pipeline/src/hosted/studio/contract.ts";
-import type { StudioMeasuredCheck } from "../../pipeline/src/hosted/studio/instruments/media/port.ts";
+import type { MeasureContext, MeasureSkip, MeasureToolResult } from "../../pipeline/src/hosted/studio/instruments/media/port.ts";
 import type { MeasureFile } from "../../pipeline/src/hosted/studio/instruments/media/wire.ts";
-import type { StudioCommandResult } from "../src/tool-command.ts";
+export type { MeasureLocalFile, MeasureToolResult, MeasureTool, MeasureContext, MeasureSkip, MeasureOperation } from "../../pipeline/src/hosted/studio/instruments/media/port.ts";
 
 /**
  * What every studio measure operation shares: the refusal an operation answers with, the context it receives and the Details
@@ -19,56 +19,9 @@ export class MeasureRefusal extends Error {
  }
 }
 
-/** A file of the request as written to the decoder's private directory. */
-export interface MeasureLocalFile extends MeasureFile {
- readonly path: string;
- /** The name the declared tool commands know the file by. */
- readonly name: string;
-}
-
-export interface MeasureToolResult extends StudioCommandResult {
- /** The command as one line, with the private directory removed from its paths. */
- readonly line: string;
-}
-
-export interface MeasureTool {
- /** Runs one declared tool command over the request's files and any file `bind` added. A non-zero exit is a result, not a throw. */
- (tool: string, command: string, params: Readonly<Record<string, string | number>>): Promise<MeasureToolResult>;
- /** Makes a file the operation derived in the private directory a named input of later commands. */
- bind(file: { readonly name: string; readonly path: string; readonly digest: string; readonly mediaType: string }): void;
-}
-
-/** Everything one operation sees. */
-export interface MeasureContext {
- readonly operation: string;
- readonly input: unknown;
- readonly checks: readonly string[];
- readonly documents: readonly string[];
- readonly files: readonly MeasureLocalFile[];
- /** The file with this role, or a refusal that names the missing role. */
- file(role: string): MeasureLocalFile;
- readonly directory: string;
- readonly tool: MeasureTool;
- /** The time the request began, as the ISO 8601 UTC string every check of it carries. */
- readonly ranAt: string;
- /** Where the speech recogniser's models are: the worker image's, or the host's cache when a local stack runs the decoder with --local-models. */
- readonly models: "sandbox" | "local";
-}
-
-/**
- * A requested check this subject does not have, answered on purpose (see skippedSchema in wire.ts): the words check of a
- * recording that has no transcript. An operation answers every check it was asked for, as a result or as one of these; the
- * dispatcher refuses an operation that leaves one out.
- */
-export interface MeasureSkip {
- readonly check: string;
- readonly skipped: string;
-}
 
 export const skippedCheck = (check: string, reason: string): MeasureSkip => ({ check, skipped: reason });
 
-/** One operation: each check it was asked for, in the order the request named them, as a result or a skip; or why it cannot measure. */
-export type MeasureOperation = (context: MeasureContext) => Promise<readonly (StudioMeasuredCheck | MeasureSkip)[] | { readonly unavailable: string }>;
 
 /** The digest every check of a request carries: the file's own, or the digest of its ordered role and digest pairs. */
 export function measureInputDigest(files: readonly Pick<MeasureFile, "role" | "digest">[]): string {

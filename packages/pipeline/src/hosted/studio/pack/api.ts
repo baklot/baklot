@@ -1,6 +1,48 @@
 import { digestSchema } from "../../../../../core/src/studio/common.ts";
 import { validateStudioGateRelease, type StudioGateRelease } from "../../../../../core/src/studio/gate-release.ts";
 import type { StudioInstrumentRegistry } from "../instruments/index.ts";
+import { createHash } from "node:crypto";
+import { readFileSync, readdirSync, realpathSync } from "node:fs";
+import { isAbsolute, relative, resolve, sep } from "node:path";
+import type { RubricPack } from "../../../../../core/src/domain.ts";
+import type { IsProvenPredicate } from "../../../../../core/src/measurability.ts";
+import type { StudioInstrumentResult } from "../contract.ts";
+import type { EditJudge } from "../edit-judge.ts";
+import type { StudioTechniqueImplementation } from "../techniques.ts";
+import type { MeasureOperation, SkipRule } from "../instruments/media/port.ts";
+
+export const ENGINE_REFERENCED_TECHNIQUES: readonly string[] = [
+ "speak-a-line", "compose-the-intro", "turntable", "grade-with-a-filter",
+ "fit-music-to-picture", "time-cut-to-narration", "place-the-mark",
+ "composite-real-product", "stage-real-product", "edit-by-note", "make-a-loop",
+];
+
+export interface StudioRenderCommand {
+ readonly scripts: readonly string[];
+ readonly measuredRefusal?: { readonly report: string; readonly output: string };
+}
+export type StudioDecoderOperation = (path: string, request: Readonly<Record<string, unknown>>, dir: string) => Promise<unknown>;
+export type StudioPlanPreflight = (plan: unknown, options: { readonly isProven: IsProvenPredicate }) => StudioInstrumentResult;
+export type StudioJoinTimingInput = {
+ readonly unit: "frames" | "seconds";
+ readonly rate: number;
+ readonly tolerance: number;
+ readonly joins: readonly {
+  readonly from: string; readonly to: string; readonly at: number;
+  readonly relation: "none" | "j_cut" | "l_cut" | "continuous_bed"; readonly overlap: number;
+  readonly before: { readonly lineId: string; readonly end: number } | null;
+  readonly after: { readonly lineId: string; readonly start: number } | null;
+  readonly unmeasured?: readonly ("before" | "after")[];
+ }[];
+ readonly bed: readonly { readonly start: number; readonly end: number }[] | null;
+};
+export type StudioJoinSoundTiming = {
+ readonly check: (input: StudioJoinTimingInput) => StudioInstrumentResult;
+ readonly toleranceFrames: number;
+};
+export type StudioReviewRubric = RubricPack;
+export type StudioSemanticGatePolicy = { readonly rubric: RubricPack; readonly flickerGate?: unknown; readonly disableFlickerPreGate?: boolean };
+export type { MeasureOperation, SkipRule };
 
 /** The engine API version understood by this part of the pack contract. */
 export const ENGINE_PACK_API = 1;
@@ -16,9 +58,19 @@ export interface StudioPackManifest {
  readonly unavailableClasses?: readonly string[];
 }
 
-/** The gate portion of the code exported by a pack. Other pack capabilities are wired separately. */
-export interface StudioGatePackCode {
+export interface StudioPackCode {
  readonly instruments: StudioInstrumentRegistry;
+ readonly techniques: Readonly<Record<string, StudioTechniqueImplementation>>;
+ readonly hooks: {
+  readonly planPreflight: StudioPlanPreflight;
+  readonly editValidityJudge: EditJudge;
+  readonly joinSoundTiming: StudioJoinSoundTiming;
+ };
+ readonly inspection: Readonly<Record<string, MeasureOperation>>;
+ readonly inspectionSkips: Readonly<Record<string, Readonly<Record<string, SkipRule>>>>;
+ readonly decoder: Readonly<Record<string, StudioDecoderOperation>>;
+ readonly render: Readonly<Record<string, StudioRenderCommand>>;
+ readonly review: { readonly rubric: StudioReviewRubric | null; readonly semanticGate: StudioSemanticGatePolicy | null };
 }
 
 /** The release data consumed by the existing studio gate and technique callers. */
@@ -27,10 +79,10 @@ export interface StudioPackRelease {
  readonly techniqueImplementationDigests: Readonly<Record<string, string>>;
 }
 
-export interface StudioGatePack {
+export interface StudioPack {
  readonly manifest: StudioPackManifest;
  readonly release: StudioPackRelease;
- readonly code: StudioGatePackCode;
+ readonly code: StudioPackCode;
 }
 
 export class StudioPackNotLinkedError extends Error {
@@ -63,12 +115,84 @@ function record(value: unknown): value is Record<string, unknown> {
 function stringList(value: unknown): value is readonly string[] {
  return Array.isArray(value) && value.every((item) => typeof item === "string" && item.length > 0);
 }
+const ENGINE_DECODER_OPERATIONS: Readonly<Record<string, true>> = {
+ probe: true, frame: true, strip: true, clip: true, contact_sheet: true, probe_audio: true, image_to_video: true, measure: true,
+};
+
+function validatePackCode(code: Record<string, unknown>, root: string | undefined): void {
+ if (!record(code.techniques)) throw new StudioPackInvalidError("technique implementations are missing");
+ if (!record(code.hooks)) throw new StudioPackInvalidError("hooks are missing");
+ for (const name of ["planPreflight", "editValidityJudge"]) {
+  if (typeof code.hooks[name] !== "function") throw new StudioPackInvalidError(`hook ${name} is not callable`);
+ }
+ if (!record(code.hooks.joinSoundTiming) || typeof code.hooks.joinSoundTiming.check !== "function"
+  || typeof code.hooks.joinSoundTiming.toleranceFrames !== "number") {
+  throw new StudioPackInvalidError("hook joinSoundTiming is not callable or lacks toleranceFrames");
+ }
+ for (const table of ["inspection", "decoder"]) {
+  const operations = code[table];
+  if (!record(operations)) throw new StudioPackInvalidError(`${table} operations are missing`);
+  for (const [name, operation] of Object.entries(operations)) {
+   if (typeof operation !== "function") throw new StudioPackInvalidError(`${table} operation ${name} is not callable`);
+   if (table === "decoder" && Object.hasOwn(ENGINE_DECODER_OPERATIONS, name)) throw new StudioPackInvalidError(`decoder operation ${name} collides with an engine operation`);
+  }
+ }
+ if (!record(code.inspectionSkips)) throw new StudioPackInvalidError("inspection skips are missing");
+ if (!record(code.review) || !("rubric" in code.review) || !("semanticGate" in code.review)) throw new StudioPackInvalidError("review policy is missing");
+ if (!record(code.render)) throw new StudioPackInvalidError("render commands are missing");
+ if (root === undefined) throw new StudioPackInvalidError("pack root is missing");
+ const techniquesDir = resolve(root, "content/techniques");
+ let files: string[];
+ try { files = readdirSync(techniquesDir).filter((name) => name.endsWith(".json")); }
+ catch { throw new StudioPackInvalidError(`technique descriptor ${ENGINE_REFERENCED_TECHNIQUES[0]} is missing`); }
+ for (const id of ENGINE_REFERENCED_TECHNIQUES) {
+  if (!files.includes(`${id}.json`)) throw new StudioPackInvalidError(`technique descriptor ${id} is missing`);
+ }
+ for (const name of files) {
+  let descriptor: unknown;
+  try { descriptor = JSON.parse(readFileSync(resolve(techniquesDir, name), "utf8")); }
+  catch { throw new StudioPackInvalidError(`technique descriptor ${name} is invalid`); }
+  if (!record(descriptor) || typeof descriptor.id !== "string") throw new StudioPackInvalidError(`technique descriptor ${name} is invalid`);
+  if (descriptor.implementation != null) {
+   const implementation = code.techniques[descriptor.id];
+   if (!record(implementation) || typeof implementation.run !== "function") throw new StudioPackInvalidError(`technique ${descriptor.id} implementation is not callable`);
+  }
+ }
+ const renderRoot = resolve(root, "checks/render");
+ for (const [command, entry] of Object.entries(code.render)) {
+  if (!record(entry) || !Array.isArray(entry.scripts)) throw new StudioPackInvalidError(`render command ${command} scripts are missing`);
+  for (const script of entry.scripts) {
+   if (typeof script !== "string" || script.length === 0 || isAbsolute(script) || script.split(/[\\/]/).includes("..") || script.includes("\\")) {
+    throw new StudioPackInvalidError(`render command ${command} script ${String(script)} is outside checks/render/`);
+   }
+   const path = resolve(renderRoot, script);
+   try {
+    const actual = realpathSync(path);
+    const rel = relative(realpathSync(renderRoot), actual);
+    if (rel === "" || rel === ".." || rel.startsWith(`..${sep}`) || isAbsolute(rel)) throw new Error("outside checks/render/");
+    const digest = createHash("sha256").update(readFileSync(actual)).digest("hex");
+    const manifest = readFileSync(resolve(renderRoot, "scripts.sha256"), "utf8");
+    if (!manifest.split(/\r?\n/).some((line) => line === `${digest}  ${script}` || line === `${digest} *${script}`)) throw new Error("digest mismatch");
+   } catch { throw new StudioPackInvalidError(`render command ${command} script ${script} is missing, outside checks/render/, or not pinned in scripts.sha256`); }
+  }
+ }
+}
+
+/** Validate metadata without executing pack code during link generation. */
+export function validateStudioPackMetadata(value: unknown): void {
+ validatePack(value, undefined, undefined, true);
+}
+
 
 /**
  * Check the parts this seam consumes. This checks release shape and registration, not the bytes behind a digest; a pack fit
  * check must verify those bytes before deployment. The original objects are returned so existing callers retain identity.
  */
-export function validateStudioGatePack(value: unknown, expectedPackId?: string): StudioGatePack {
+export function validateStudioPack(value: unknown, expectedPackId?: string, packRoot?: string): StudioPack {
+ return validatePack(value, expectedPackId, packRoot, false);
+}
+
+function validatePack(value: unknown, expectedPackId: string | undefined, packRoot: string | undefined, metadataOnly: boolean): StudioPack {
  if (!record(value) || !record(value.manifest)) throw new StudioPackInvalidError("manifest is missing");
  const manifest = value.manifest;
  if (manifest.schemaVersion !== 1 || typeof manifest.id !== "string" || !/^[a-z][a-z0-9]*(?:-[a-z0-9]+)*$/.test(manifest.id)
@@ -92,6 +216,7 @@ export function validateStudioGatePack(value: unknown, expectedPackId?: string):
  for (const [id, digest] of Object.entries(value.release.techniqueImplementationDigests)) {
   if (!digestSchema.safeParse(digest).success) throw new StudioPackInvalidError(`technique ${id} has an invalid implementation digest`);
  }
+ if (metadataOnly) return value as unknown as StudioPack;
  if (!record(value.code) || !record(value.code.instruments)) throw new StudioPackInvalidError("instrument registry is missing");
  for (const [id, entry] of Object.entries(value.code.instruments)) {
   if (!record(entry) || typeof entry.name !== "string" || !record(entry.labels)
@@ -107,5 +232,6 @@ export function validateStudioGatePack(value: unknown, expectedPackId?: string):
   if (release.value.instruments[id]?.implementationDigest == null) throw new StudioPackInvalidError(`instrument ${id} has no implementation digest in the gate release`);
  }
  assertStudioInstrumentsMetered(value.code.instruments as StudioInstrumentRegistry);
- return value as unknown as StudioGatePack;
+ validatePackCode(value.code, packRoot);
+ return value as unknown as StudioPack;
 }
