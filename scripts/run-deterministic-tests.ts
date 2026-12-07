@@ -3,9 +3,10 @@ import { fileURLToPath } from "node:url";
 
 const repositoryRoot = resolve(dirname(fileURLToPath(import.meta.url)), "..");
 const testConfig = resolve(repositoryRoot, "scripts/deterministic-test.bunfig.toml");
-const config = Bun.TOML.parse(await Bun.file(testConfig).text());
-if (!config.test || typeof config.test !== "object" || !("pathIgnorePatterns" in config.test) || !Array.isArray(config.test.pathIgnorePatterns) || !config.test.pathIgnorePatterns.every((item: unknown) => typeof item === "string")) throw new Error("Invalid deterministic test ignore patterns");
-const configuredIgnores: string[] = config.test.pathIgnorePatterns;
+const config: { test?: { pathIgnorePatterns?: unknown } } = Bun.TOML.parse(await Bun.file(testConfig).text());
+const ignorePatterns = config.test?.pathIgnorePatterns;
+if (!Array.isArray(ignorePatterns) || !ignorePatterns.every((item: unknown) => typeof item === "string")) throw new Error("Invalid deterministic test ignore patterns");
+const configuredIgnores: string[] = ignorePatterns;
 const starterTests = ["packages/pipeline/test/studio/starter-empty-catalog.test.ts", "packages/pipeline/test/studio/pack-seam.test.ts"];
 const isStarterTest = (arg: string) => starterTests.some((path) => arg.endsWith(path));
 const deterministicTestEnvironment = { ...process.env };
