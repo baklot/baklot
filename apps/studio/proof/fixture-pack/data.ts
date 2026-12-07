@@ -31,7 +31,12 @@ export const renderData: StudioPackCode["render"] = {
  // t2-r1: probe command for render-worker request validation.
  "ffprobe/streams": { scripts: [] },
  "ffprobe/shared-picture-dimensions": { scripts: [] },
- "imagemagick/shared-mark-raster": { scripts: [] },
+ "imagemagick/shared-mark-raster": {
+  scripts: [],
+  prepare: async (job) => {
+   if (job.inputs.some((input) => input.mediaType !== "image/svg+xml")) throw new Error("invalid mark");
+  },
+ },
 };
 
 // t2-r1: the fake audio instrument skips words only when no transcript was requested.
