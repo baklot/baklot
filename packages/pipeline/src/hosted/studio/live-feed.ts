@@ -130,6 +130,7 @@ export const STUDIO_LIVE_FAMILIES: Readonly<Record<string, StudioLiveFamily>> = 
   ...family("owner", "team", "Invitations are the owner's to send and to read; a member's page shows none.", ["invitations", "invitationIndex"]),
   ...family("owner", "work", "Final checks can report a production refusal whose details are intended for the owner.", ["editorialStatus"]),
   ...family("owner", "work", "Delivery work reports mastering and package progress and failures to the owner.", ["deliveryWork"]),
+  ...family("owner", "work", "Delivery destinations, links and export history are owner-scoped records.", ["history", "delivery", "deliveryLinks", "destinations"]),
   ...family("owner", "work", MEMBERLESS, [
     "accounting", "assetFees", "assetMakes", "libraryFiles", "changeRequests", "changeAnswers", "changeSends", "proposals",
     "sharedProposals", "sharedProposalDecisions", "sharedProposalIndex", "sharedRecompiles", "assetNotes", "assetNoteAnswers",
