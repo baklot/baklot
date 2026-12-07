@@ -1,0 +1,54 @@
+{
+  "schemaVersion": 1,
+  "stage": "cut",
+  "make": {
+    "role": "editor",
+    "returns": "document",
+    "targets": [
+      "timeline",
+      "sound-edit"
+    ],
+    "task": "Complete the first cut stage using its inputs and stated requirements.",
+    "maxOutputTokens": 2048,
+    "enabled": true,
+    "gate": false
+  },
+  "revise": null,
+  "reads": [
+    {
+      "role": "continuity",
+      "medium": "text",
+      "task": "Review the first cut stage against its inputs and requirements.",
+      "maxOutputTokens": 2048,
+      "enabled": true,
+      "gate": false
+    }
+  ],
+  "media": {
+    "audio": {
+      "make": {
+        "role": "editor",
+        "returns": "document",
+        "targets": [
+          "timeline",
+          "sound-edit"
+        ],
+        "task": "Complete the first cut stage using its inputs and stated requirements.",
+        "maxOutputTokens": 2048,
+        "enabled": true,
+        "gate": false
+      },
+      "revise": null,
+      "reads": [
+        {
+          "role": "continuity",
+          "medium": "text",
+          "task": "Review the first cut stage against its inputs and requirements.",
+          "maxOutputTokens": 2048,
+          "enabled": true,
+          "gate": false
+        }
+      ]
+    }
+  }
+}

@@ -1,0 +1,26 @@
+{
+  "schemaVersion": 1,
+  "id": "place-the-mark",
+  "name": "place the mark",
+  "sentence": "Apply place the mark to the selected production.",
+  "kind": "tools_only",
+  "steps": [
+    {
+      "does": "Carry out place the mark.",
+      "tool": null,
+      "command": null,
+      "operationClass": null,
+      "person": false
+    }
+  ],
+  "guarantees": [],
+  "inputs": [],
+  "stages": [
+    "cut",
+    "picture",
+    "mix"
+  ],
+  "neverFor": [],
+  "owner": "l-edit",
+  "implementation": null
+}

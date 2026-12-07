@@ -1,0 +1,17 @@
+{
+  "schemaVersion": 1,
+  "stage": "master-spec",
+  "make": {
+    "role": "producer",
+    "returns": "document",
+    "targets": [
+      "master-spec/*"
+    ],
+    "task": "Complete the master format stage using its inputs and stated requirements.",
+    "maxOutputTokens": 2048,
+    "enabled": true,
+    "gate": false
+  },
+  "revise": null,
+  "reads": []
+}

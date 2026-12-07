@@ -1,0 +1,26 @@
+{
+  "schemaVersion": 1,
+  "stage": "mix",
+  "make": {
+    "role": "mix",
+    "returns": "document",
+    "targets": [
+      "mix"
+    ],
+    "task": "Complete the mix stage using its inputs and stated requirements.",
+    "maxOutputTokens": 2048,
+    "enabled": true,
+    "gate": false
+  },
+  "revise": null,
+  "reads": [
+    {
+      "role": "sound-reviewer",
+      "medium": "text",
+      "task": "Review the mix stage against its inputs and requirements.",
+      "maxOutputTokens": 2048,
+      "enabled": true,
+      "gate": false
+    }
+  ]
+}

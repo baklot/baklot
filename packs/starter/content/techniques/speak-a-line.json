@@ -1,0 +1,26 @@
+{
+  "schemaVersion": 1,
+  "id": "speak-a-line",
+  "name": "speak a line",
+  "sentence": "Apply speak a line to the selected production.",
+  "kind": "tools_only",
+  "steps": [
+    {
+      "does": "Carry out speak a line.",
+      "tool": null,
+      "command": null,
+      "operationClass": null,
+      "person": false
+    }
+  ],
+  "guarantees": [],
+  "inputs": [],
+  "stages": [
+    "cut",
+    "picture",
+    "mix"
+  ],
+  "neverFor": [],
+  "owner": "l-edit",
+  "implementation": null
+}

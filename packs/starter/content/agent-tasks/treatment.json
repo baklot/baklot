@@ -1,0 +1,26 @@
+{
+  "schemaVersion": 1,
+  "stage": "treatment",
+  "make": {
+    "role": "story-editor",
+    "returns": "document",
+    "targets": [
+      "treatment"
+    ],
+    "task": "Complete the treatment stage using its inputs and stated requirements.",
+    "maxOutputTokens": 2048,
+    "enabled": true,
+    "gate": false
+  },
+  "revise": null,
+  "reads": [
+    {
+      "role": "story-editor",
+      "medium": "text",
+      "task": "Review the treatment stage against its inputs and requirements.",
+      "maxOutputTokens": 2048,
+      "enabled": true,
+      "gate": false
+    }
+  ]
+}

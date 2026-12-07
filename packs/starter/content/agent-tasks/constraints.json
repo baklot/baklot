@@ -1,0 +1,26 @@
+{
+  "schemaVersion": 1,
+  "stage": "constraints",
+  "make": {
+    "role": "producer",
+    "returns": "document",
+    "targets": [
+      "constraints"
+    ],
+    "task": "Complete the constraints stage using its inputs and stated requirements.",
+    "maxOutputTokens": 2048,
+    "enabled": true,
+    "gate": false
+  },
+  "revise": null,
+  "reads": [
+    {
+      "role": "fact-checker",
+      "medium": "text",
+      "task": "Review the constraints stage against its inputs and requirements.",
+      "maxOutputTokens": 2048,
+      "enabled": true,
+      "gate": false
+    }
+  ]
+}

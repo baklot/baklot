@@ -90,7 +90,7 @@ test("referenced technique list follows engine references", () => {
  const schema = read("packages/core/src/studio/technique.ts");
  const kindLine = schema.split("\n").find((line) => line.includes("studioTechniqueAskKindSchema"))!;
  for (const match of kindLine.matchAll(/"(turntable|(?:grade-with-a-filter|fit-music-to-picture|time-cut-to-narration))"/g)) found.add(match[1]!);
- const loop = read("packages/pipeline/src/hosted/studio/production-loop.ts").match(/from ["']\.\/techniques\/([a-z0-9-]+)\.ts["']/);
+ const loop = read("packages/pipeline/src/hosted/studio/editorial/loop.ts").match(/unitId:\s*`technique\/([a-z0-9-]+)\//);
  if (loop) found.add(loop[1]!);
  expect([...found].sort()).toEqual([...ENGINE_REFERENCED_TECHNIQUES].sort());
 });

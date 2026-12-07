@@ -1,0 +1,16 @@
+{
+  "schemaVersion": 1,
+  "stage": "score",
+  "make": null,
+  "revise": null,
+  "reads": [
+    {
+      "role": "music",
+      "medium": "text",
+      "task": "Review the music stage against its inputs and requirements.",
+      "maxOutputTokens": 2048,
+      "enabled": true,
+      "gate": false
+    }
+  ]
+}

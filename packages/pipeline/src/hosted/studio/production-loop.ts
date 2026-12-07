@@ -13,7 +13,7 @@ import { graphStateOf } from "./evaluation.ts";
 import { studioArtifactInputDigest } from "./graph.ts";
 import type { StudioProductionRead } from "./production-read.ts";
 import { takeNumberOf } from "./production-stage-support.ts";
-import { makeStudioLoop, measureStudioLoopSeam } from "./techniques/make-a-loop.ts";
+import { makeStudioLoop, measureStudioLoopSeam } from "./editorial/loop.ts";
 
 export type StudioLoopResult =
   | { readonly kind: "published"; readonly artifactId: string }

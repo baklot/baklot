@@ -1,0 +1,40 @@
+{
+  "schemaVersion": 1,
+  "id": "time-cut-to-narration",
+  "name": "time cut to narration",
+  "sentence": "Apply time cut to narration to the selected production.",
+  "kind": "tools_only",
+  "steps": [
+    {
+      "does": "Carry out time cut to narration.",
+      "tool": null,
+      "command": null,
+      "operationClass": null,
+      "person": false
+    }
+  ],
+  "guarantees": [
+    {
+      "id": "lines-land-on-shots",
+      "checkedBy": {
+        "kind": "instrument",
+        "id": "starter-time-cut-to-narration"
+      }
+    }
+  ],
+  "inputs": [],
+  "stages": [
+    "cut",
+    "picture",
+    "mix"
+  ],
+  "neverFor": [],
+  "owner": "l-edit",
+  "implementation": {
+    "module": "checks/techniques/time-cut-to-narration.ts",
+    "export": "run",
+    "asks": [
+      "time-cut-to-narration"
+    ]
+  }
+}

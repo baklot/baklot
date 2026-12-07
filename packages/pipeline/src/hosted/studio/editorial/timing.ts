@@ -5,8 +5,44 @@ import type { StudioEditorialMediaFacts } from "../../../../../core/src/studio/e
 import type { StudioArtifactSnapshot, StudioBindingState } from "../contract.ts";
 import { graphStateOf } from "../evaluation.ts";
 import { studioArtifactCurrency } from "../graph.ts";
-import { arrangeEditorialTiming, type StudioTimingSheet } from "../techniques/time-cut-to-narration.ts";
-export type { StudioTimingSheet } from "../techniques/time-cut-to-narration.ts";
+export type StudioTimingSheet =
+  | { readonly ok: true; readonly fps: number; readonly frames: number; readonly shots: readonly { readonly shotId: string; readonly start: number; readonly frames: number }[]; readonly lines: readonly { readonly lineId: string; readonly start: number; readonly frames: number }[] }
+  | { readonly ok: false; readonly reason: "media_missing" | "handle_deficit"; readonly detail: string };
+
+export function arrangeEditorialTiming(input: {
+  readonly fps: number;
+  readonly shots: readonly { readonly id: string; readonly availableFrames: number }[];
+  readonly lines: readonly { readonly id: string; readonly shotId: string; readonly offsetFrames: number; readonly frames: number; readonly holdFrames: number }[];
+}): StudioTimingSheet {
+  const fail = (reason: "media_missing" | "handle_deficit", detail: string): StudioTimingSheet => ({ ok: false, reason, detail });
+  const lines: { lineId: string; start: number; frames: number }[] = [];
+  const anchors = new Map<string, number>();
+  let end = 0;
+  for (const cue of input.lines) {
+    const start = end + cue.holdFrames;
+    lines.push({ lineId: cue.id, start, frames: cue.frames });
+    if (!anchors.has(cue.shotId)) anchors.set(cue.shotId, start - cue.offsetFrames);
+    end = start + cue.frames;
+  }
+  if (input.shots.length === 0 || lines.length === 0) return fail("media_missing", "The plan needs shots and narration.");
+  const starts = new Array<number>(input.shots.length);
+  const fixed = input.shots.flatMap((shot, index) => anchors.has(shot.id) ? [{ index, frame: anchors.get(shot.id)! }] : []);
+  if (fixed.length === 0 || fixed[0]!.frame < 0 || fixed[0]!.index === 0 && fixed[0]!.frame !== 0) return fail("handle_deficit", "The first shot cannot start at its line.");
+  const boundaries = [{ index: 0, frame: 0 }, ...fixed.filter((entry) => entry.index !== 0), { index: input.shots.length, frame: end }];
+  for (let i = 0; i + 1 < boundaries.length; i++) {
+    const left = boundaries[i]!, right = boundaries[i + 1]!;
+    const count = right.index - left.index, span = right.frame - left.frame;
+    if (count <= 0 || span < count) return fail("handle_deficit", "The narration leaves an impossible shot window.");
+    for (let step = 0; step < count; step++) starts[left.index + step] = left.frame + Math.floor(span * step / count);
+  }
+  const shots: { shotId: string; start: number; frames: number }[] = [];
+  for (let i = 0; i < input.shots.length; i++) {
+    const shot = input.shots[i]!, start = starts[i]!, frames = (starts[i + 1] ?? end) - start;
+    if (frames <= 0 || shot.availableFrames < frames) return fail("handle_deficit", `The accepted take for ${shot.id} is shorter than its window.`);
+    shots.push({ shotId: shot.id, start, frames });
+  }
+  return { ok: true, fps: input.fps, frames: end, shots, lines };
+}
 
 /** The rate a sound-only cut is edited at: its timeline has no picture to set one, and frames only index its spans. */
 export { STUDIO_AUDIO_CUT_FPS } from "../audio/relations.ts";

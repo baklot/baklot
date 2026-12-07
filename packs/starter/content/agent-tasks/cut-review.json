@@ -1,0 +1,16 @@
+{
+  "schemaVersion": 1,
+  "stage": "cut-review",
+  "make": null,
+  "revise": null,
+  "reads": [
+    {
+      "role": "continuity",
+      "medium": "text",
+      "task": "Review the cut review stage against its inputs and requirements.",
+      "maxOutputTokens": 2048,
+      "enabled": true,
+      "gate": false
+    }
+  ]
+}
