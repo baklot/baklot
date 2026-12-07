@@ -1,13 +1,6 @@
-import { StudioPackNotLinkedError, type StudioGatePackCode, type StudioPackManifest, type StudioPackRelease } from "./pack/api.ts";
-
-// A pack link generator replaces this file with static imports from the selected pack.
-export const packManifest: StudioPackManifest | null = null;
-export const packRelease: StudioPackRelease | null = null;
-/** The pack's content/evidence.json: the instrument evidence composed onto the engine's base dependency graph. */
-export const packEvidence: unknown = null;
-
-export function packRoot(): string {
- throw new StudioPackNotLinkedError();
-}
-
-export const packCode: StudioGatePackCode | null = null;
+export { default as packManifest } from "../../../../../packs/starter/pack.json";
+export { default as packRelease } from "../../../../../packs/starter/release.json";
+export { default as packEvidence } from "../../../../../packs/starter/content/evidence.json";
+import { fileURLToPath } from "node:url";
+export function packRoot(): string { return fileURLToPath(new URL("../../../../../packs/starter/", import.meta.url)); }
+export { pack as packCode } from "../../../../../packs/starter/index.ts";
