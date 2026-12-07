@@ -354,7 +354,7 @@ export async function readAacPresentation(path: string, fileSize: number, trackI
    // the edit. This narrow legacy shape preserves the edit as the only
    // playable endpoint; the extra track tick is never added to audio.
    const legacyRoundedTrack = movieScale === 1000n && mediaScale === rate &&
-    (rate === 48000n || rate === 44100n) && lastUnitSamples === 1024n &&
+    (rate === 48000n || rate === 44100n) &&
     ((editCount === 1 && headSamples === 1024n) || (editCount === 2 && headSamples === 0n)) &&
     selected.duration === totalEditTicks + 1n;
    if (totalEditTicks !== selected.duration && !legacyRoundedTrack) throw new Error("AAC edit and track durations disagree");
