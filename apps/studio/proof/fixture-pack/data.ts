@@ -106,6 +106,8 @@ const fixtureEvidenceNodes = [
  ["animatic", "intent", "intent", "animatic", "animatic-render-otio", "animatic"],
  ["screening", "intent", "intent", "screening", "fixture-screening", "animatic"],
  ["sources", "shot", "shot/{shotId}", "still", "fixture-still", "shot-still/{shotId}/{n}"],
+ ["voice", "audio", "audio", "technical", "fixture-audio-technical", "voice-take"],
+ ["voice", "audio", "audio", "review", "fixture-audio-review", "voice-take"],
  ["shot-review", "shot", "shot/{shotId}", "technical", "fixture-technical", "take/{shotId}/{n}"],
  ["cut-review", "cut", "cut", "review", "fixture-cut", "cut-proxy"],
  ["bridges", "passage", "passage/{passageId}", "bridge_continuity", "passage-join-instruments", "passage/{passageId}"],
@@ -119,7 +121,11 @@ export const fixtureEvidence = {
   ...starterEvidence.nodes,
   ...fixtureEvidenceNodes.map(([station, unitKind, unit, gate, instrument, selector]) => ({
    afterBase: 0,
-   node: { station, unitKind, unit, gate, instrument, authority: "instrument" as const, decides: "required" as const, media: ["document"], inputs: [{ selector, edge: "binds" }] },
+   node: { station, unitKind, unit, gate, instrument, authority: "instrument" as const, decides: "required" as const, media: [unitKind === "audio" ? "audio" : "document"], inputs: [
+    { selector, edge: "binds" },
+    ...(instrument === "board-index" ? [{ selector: "shot-contract", edge: "binds" }] : []),
+    ...(instrument === "fixture-animatic" ? [{ selector: "production-plan", edge: "binds" }] : []),
+   ] },
   })),
   ...["still-decode-dimensions", "still-forbidden-text"].map((instrument) => ({
    afterBase: 0,
