@@ -44,6 +44,7 @@ describe("studio pack seam", () => {
   expect(() => validateStudioPack({ ...pack, release: { ...pack.release, gate: {} } }, undefined, root)).toThrow("gate release is invalid");
   expect(() => validateStudioPack({ ...pack, release: { ...pack.release, techniqueImplementationDigests: { bad: "bad" } } }, undefined, root)).toThrow("invalid implementation digest");
   expect(() => validateStudioPack({ ...pack, code: {} }, undefined, root)).toThrow("instrument registry is missing");
+  expect(() => validateStudioPack({ ...pack, code: { ...pack.code, instruments: {} } }, undefined, root)).toThrow("instrument example has no registry entry");
   const entry = pack.code.instruments.example!;
   expect(() => validateStudioPack({ ...pack, code: { ...pack.code, instruments: { example: { ...entry, input: "unsupported" } } } }, undefined, root)).toThrow("document instrument example is invalid");
   const media = { kind: "media", name: "Example", labels: {}, judged: ["present"], subject: () => ({ unavailable: "missing" }), operation: async () => ({ unavailable: "missing" }) };
