@@ -111,7 +111,7 @@ async function bounded<T>(operation: Promise<T>): Promise<T> {
   finally { clearTimeout(timer); }
 }
 
-const registry = loadStudioToolRegistry();
+const registry = renderFixtureRegistry();
 describe("render worker boundary", () => {
   it("transports and stores a measured refusal, and rejects tampered report bytes", async () => {
     const directory = await mkdtemp(join(tmpdir(), "render-report-client-"));
