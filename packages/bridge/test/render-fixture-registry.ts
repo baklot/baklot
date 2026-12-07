@@ -1,5 +1,7 @@
 import ffmpegFixture from "../../../contracts/studio/tool/valid-ffmpeg.json";
 import transcriptionFixture from "../../../contracts/studio/tool-command-set/valid-transcription.json";
+import reviewCommands from "../../../contracts/studio/tool-commands/l-f.json";
+import passageCommands from "../../../contracts/studio/tool-commands/l-ij.json";
 import { validateStudioTool, type StudioTool } from "../../core/src/studio/tool.ts";
 import type { StudioToolCommand } from "../../core/src/studio/tool-command.ts";
 import type { StudioToolRegistry } from "../../pipeline/src/hosted/studio/tools.ts";
@@ -25,6 +27,9 @@ export function renderFixtureRegistry(): StudioToolRegistry {
   { tool: "imagemagick", id: "version", argv: ["magick", "-version"], params: {}, does: "Read the rasterizer version.", timeoutMs: 5000 },
   { tool: "potrace", id: "version", argv: ["potrace", "--version"], params: {}, does: "Read the tracer version.", timeoutMs: 5000 },
   { tool: "ffmpeg", id: "image-to-video", argv: ["ffmpeg", "-nostdin", "-v", "error", "-protocol_whitelist", "file,pipe", "-loop", "1", "-framerate", { param: "fps" }, "-i", { param: "input" }, "-vf", { param: "filter" }, "-frames:v", { param: "frames" }, "-an", "-c:v", "libx264", "-pix_fmt", "yuv420p", "-y", { param: "output" }], params: { input: param("input"), output: param("output"), fps: param("number", 1, 120), frames: param("number", 1, 1000000), filter: { ...param("filter"), pattern: "^[A-Za-z0-9_=:,()/+.* -]+$" } }, does: "Encode a test image.", timeoutMs: 20000 },
+  // t2-w1: the passage path probes a clip and extracts its final frame.
+  reviewCommands.commands.find((command) => command.id === "review-count") as StudioToolCommand,
+  passageCommands.commands[0] as StudioToolCommand,
   transcriptionFixture.commands[0] as StudioToolCommand,
  ];
  const tools = [tool, probe, blender, imagemagick, potrace];
