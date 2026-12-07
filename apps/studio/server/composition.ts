@@ -38,14 +38,14 @@ export const STUDIO_APP_DEPS_PARITY: { readonly [K in keyof StudioServerDeps]-?:
   db: BOTH,
   databaseIdentity: BOTH,
   testOnlySimulatedHoldWriterCutover: localOnly("test simulation, never deployment evidence (apps/studio/server/deps.ts:40-41); only a lane that passes it to the stack has it, and the deployed entry sets no such key (apps/studio/server/main.ts:82-103)"),
-  holdWriterInventory: optional("supplied by local options or deployment configuration"),
-  holdAttestationSecretName: optional("supplied by local options or deployment configuration"),
+  holdWriterInventory: optional("supplied by local options or deployment configuration (apps/studio/server/local-stack.ts:238, apps/studio/server/main.ts:89)"),
+  holdAttestationSecretName: optional("supplied by local options or deployment configuration (apps/studio/server/local-stack.ts:239, apps/studio/server/config.ts:267)"),
   holdAttestationPublicKey: optional("set only by operator configuration: STUDIO_HOLD_ATTESTATION_PUBLIC_KEY is optional in apps/studio/server/config.ts"),
   clock: BOTH,
   vendorFetch: BOTH,
   vaultMaster: BOTH,
   mail: BOTH,
-  proof: optional("set only with an operator proof account"),
+  proof: optional("set only with an operator proof account (apps/studio/server/config.ts:257)"),
   catalog: neither("neither sets one: the sweep and the loop take the compiled catalog when the runtime has none (packages/pipeline/src/hosted/studio/loop.ts:199-200)"),
   measure: neither("neither sets one: the runtime takes the media runtime's measure (apps/studio/server/app.ts:81)"),
   media: BOTH,
@@ -110,8 +110,8 @@ export const STUDIO_LOCAL_OPTIONS: { readonly [K in keyof StudioLocalStackOption
   testOnlyDelivery: { deployed: null, reason: "hooks for in-memory delivery proofs (apps/studio/server/local-stack.ts:128-129)" },
   testOnlySimulatedHoldWriterCutover: { deployed: null, reason: "in-memory simulation, never deployment evidence (apps/studio/server/deps.ts:40-41)" },
   recordings: { deployed: null, reason: "a deployed studio's recording gate is closed and has no environment switch (apps/studio/server/local-stack.ts:133-136)" },
-  holdWriterInventory: { deployed: "STUDIO_HOLD_WRITER_INVENTORY", reason: "the local option and deployment configuration supply the writer inventory" },
-  holdAttestationSecretName: { deployed: "STUDIO_HOLD_ATTESTATION_SECRET_NAME", reason: "the local option and deployment configuration supply the attestation secret name" },
+  holdWriterInventory: { deployed: "STUDIO_HOLD_WRITER_INVENTORY", reason: "the local option and deployment configuration supply the writer inventory (apps/studio/server/local-stack.ts:238, apps/studio/server/config.ts:266)" },
+  holdAttestationSecretName: { deployed: "STUDIO_HOLD_ATTESTATION_SECRET_NAME", reason: "the local option and deployment configuration supply the attestation secret name (apps/studio/server/local-stack.ts:239, apps/studio/server/config.ts:267)" },
   holdAttestationPublicKey: { deployed: "STUDIO_HOLD_ATTESTATION_PUBLIC_KEY", reason: "apps/studio/server/config.ts:209-218" },
   accounts: { deployed: "STUDIO_ACCOUNTS", reason: "apps/studio/server/config.ts:240" },
   wireFakes: { deployed: null, reason: "in-process vendor fakes behind the guarded fetch; deployed uses the platform fetch (apps/studio/server/main.ts:88)" },
@@ -137,9 +137,9 @@ export const STUDIO_LOCAL_OPTIONS: { readonly [K in keyof StudioLocalStackOption
   testOnlyEditorialLaunchRefusals: { deployed: null, reason: "test-only: the local editorial launcher refuses this many starts, as a deployed launch that Cloud Run refused; no deployed process has such a switch (apps/studio/server/local-stack.ts:255-261)" },
 };
 
-/** The ports the studio-work job binds: the server dependencies startDeployedWork builds from its environment (apps/studio/server/work-main.ts:368-392). `delivery` joins after D6. */
+/** The server dependencies the configured studio-work job binds (apps/studio/server/work-main.ts:373-398). */
 export const STUDIO_JOB_PORTS: { readonly "studio-work": readonly (keyof StudioServerDeps)[] } = {
-  "studio-work": ["config", "db", "clock", "vendorFetch", "vaultMaster", "mail", "pricing", "workDispatcher", "renderUrl", "media", "editorial"],
+  "studio-work": ["config", "db", "clock", "vendorFetch", "vaultMaster", "mail", "pricing", "workDispatcher", "renderUrl", "media", "delivery", "editorial"],
 };
 
 /**
@@ -151,7 +151,7 @@ export const STUDIO_PROCESS_ENV_UNUSED: { readonly [P in StudioProcess]: Readonl
   "studio-work": {
     STUDIO_CHECKS_BUCKET: "the checks runtime is the app's: runDeployedWork builds its deps without a checks runtime (apps/studio/server/work-main.ts:368-392)",
     STUDIO_MEDIA_FETCH_URL: "paid provider I/O is the app's: no providerIo in the job's deps (apps/studio/server/work-main.ts:368-392)",
-    STUDIO_SWEEPER_EMAIL: "the sweep route is the app's: the job serves no requests",
+    STUDIO_SWEEPER_EMAIL: "the sweep route is the app's: the job serves no requests (apps/studio/server/work-main.ts:340-401)",
     STUDIO_ACCOUNTS: "the sign-in allowlist is the app's; the job serves no requests (apps/studio/server/config.ts:240)",
     STUDIO_TRUSTED_PROXIES: "response headers and client addresses are the app's; the job serves no requests (apps/studio/server/config.ts:241)",
     STUDIO_IMAGE_DIGEST: "the job's deps carry no databaseIdentity, so studioRuntimeOf builds no identity and never reads the image digest (apps/studio/server/app.ts:121-128)",
