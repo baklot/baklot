@@ -114,6 +114,8 @@ export function mediaCatalogFiles() {
   };
   // t2-s1: cover the synthetic production's full-HD request as well as 720p.
   base.limits.resolutions.value.push({ width: 1920, height: 1080 });
+  // t2-s2: the F3 production renders small synthetic stills.
+  base.limits.resolutions.value.push({ width: 320, height: 180 });
   const entry = { ...base, revision: hostedContentDigest(base) };
   const pointers = ["/quoteRate", "/limits/durationSeconds", "/limits/aspectRatios", "/limits/resolutions", "/licence/commercialUse", "/deprecation", "/listPrice", ...capabilities.map((key) => `/capabilities/${key}`)];
   let file = byProvider.get(provider);
