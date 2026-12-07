@@ -1,133 +1,96 @@
-import { describe, expect, test } from "bun:test";
-import { fileURLToPath } from "node:url";
-import { packRoot } from "../../src/hosted/studio/pack-link.ts";
-import {
- ENGINE_PACK_API,
- StudioPackInvalidError,
- StudioPackNotLinkedError,
- validateStudioGatePack,
- type StudioGatePack,
-} from "../../src/hosted/studio/pack/api.ts";
-import { loadStudioGatePack } from "../../src/hosted/studio/pack/load.ts";
+import { afterAll, describe, expect, test } from "bun:test";
+import { createHash } from "node:crypto";
+import { mkdtempSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join, resolve } from "node:path";
+import { ENGINE_PACK_API, ENGINE_REFERENCED_TECHNIQUES, validateStudioPack, type StudioPack } from "../../src/hosted/studio/pack/api.ts";
 
+const root = mkdtempSync(join(tmpdir(), "pack-seam-"));
+const dir = join(root, "content/techniques");
+mkdirSync(dir, { recursive: true });
+for (const id of ENGINE_REFERENCED_TECHNIQUES) writeFileSync(join(dir, `${id}.json`), JSON.stringify({ id, implementation: null }));
+afterAll(() => rmSync(root, { recursive: true, force: true }));
 const hash = (digit: string) => `sha256:${digit.repeat(64)}`;
-
-function fixture(): StudioGatePack {
+function fixture(): StudioPack {
  return {
-  manifest: { schemaVersion: 1, id: "fixture-pack", version: "1.0.0", engineApi: ENGINE_PACK_API, runtime: ["**/*"] },
-  release: {
-   gate: {
-    schemaVersion: 1,
-    graphSha256: "a".repeat(64),
-    instruments: { example: { implementationDigest: hash("b"), controls: { document: hash("c") } } },
-   },
-   techniqueImplementationDigests: { example: hash("d") },
-  },
+  manifest: { schemaVersion: 1, id: "fixture-pack", version: "1", engineApi: ENGINE_PACK_API, runtime: ["**/*"] },
+  release: { gate: { schemaVersion: 1, graphSha256: "a".repeat(64), instruments: { example: { implementationDigest: hash("b"), controls: { document: hash("c") } } } }, techniqueImplementationDigests: {} },
   code: {
-   instruments: {
-    example: {
-     name: "Example", labels: { present: "Present" }, controlsFile: "example.json", input: "state",
-     run: () => ({ instrument: "example", result: "held", checks: [] }),
-     runControl: () => ({ instrument: "example", result: "held", checks: [] }),
-    },
-   },
+   instruments: { example: { name: "Example", labels: {}, controlsFile: "example.json", input: "state", run: () => ({ instrument: "example", result: "held", checks: [] }), runControl: () => ({ instrument: "example", result: "held", checks: [] }) } },
+   techniques: {}, hooks: { planPreflight: () => ({ instrument: "plan", result: "held", checks: [] }), editValidityJudge: () => ({ unsupported: null, builds: [], handles: [], placed: [], unbuilt: false }), joinSoundTiming: { check: () => ({ instrument: "join", result: "held", checks: [] }), toleranceFrames: 1 } },
+   inspection: {}, inspectionSkips: {}, decoder: {}, render: {}, review: { rubric: null, semanticGate: null },
   },
  };
 }
 
-describe("studio gate pack seam", () => {
- test("the unlinked candidate refuses both data access and a pack root", () => {
-  expect(() => loadStudioGatePack()).toThrow(StudioPackNotLinkedError);
-  expect(() => packRoot()).toThrow("studio pack is not linked");
- });
-
- test("the existing registry and release modules refuse an unlinked pack", () => {
-  for (const path of [
-   "../../src/hosted/studio/instruments/index.ts",
-   "../../src/hosted/studio/release-data.ts",
-  ]) {
-   const child = Bun.spawnSync({ cmd: [process.execPath, fileURLToPath(new URL(path, import.meta.url))], stdout: "pipe", stderr: "pipe" });
-   expect(child.exitCode).not.toBe(0);
-   expect(child.stderr.toString()).toContain("StudioPackNotLinkedError");
-   expect(child.stderr.toString()).toContain("studio pack is not linked");
-  }
- });
-
- test("accepts a selected pack without changing its registry or release identities", () => {
+describe("studio pack seam", () => {
+ test("validates the pack and refuses an incompatible engine", () => {
   const pack = fixture();
-  const selected = validateStudioGatePack(pack, "fixture-pack");
-  expect(selected).toBe(pack);
-  expect(selected.code.instruments).toBe(pack.code.instruments);
-  expect(selected.release.gate).toBe(pack.release.gate);
+  expect(validateStudioPack(pack, "fixture-pack", root)).toBe(pack);
+  expect(() => validateStudioPack({ ...pack, manifest: { ...pack.manifest, engineApi: 2 } }, undefined, root)).toThrow("engine API 2");
  });
-
- test("refuses an incompatible API and a different expected identity", () => {
+ test("refuses malformed releases, identities and instruments", () => {
   const pack = fixture();
-  expect(() => validateStudioGatePack({ ...pack, manifest: { ...pack.manifest, engineApi: 2 } })).toThrow("engine API 2 is incompatible with 1");
-  expect(() => validateStudioGatePack(pack, "another-pack")).toThrow("expected pack another-pack, linked fixture-pack");
-  expect(() => validateStudioGatePack({ ...pack, manifest: { ...pack.manifest, runtime: null } })).toThrow(StudioPackInvalidError);
- });
-
- test("refuses missing and malformed release data and unpinned instruments", () => {
-  const pack = fixture();
-  expect(() => validateStudioGatePack({ ...pack, release: null })).toThrow("release is missing");
-  expect(() => validateStudioGatePack({ ...pack, release: { ...pack.release, gate: {} } })).toThrow("gate release is invalid");
-  expect(() => validateStudioGatePack({ ...pack, release: { ...pack.release, techniqueImplementationDigests: undefined } })).toThrow("technique implementation digests are missing");
-  expect(() => validateStudioGatePack({ ...pack, release: { ...pack.release, techniqueImplementationDigests: { example: "bad" } } })).toThrow("technique example has an invalid implementation digest");
-  expect(() => validateStudioGatePack({ ...pack, release: { ...pack.release, gate: { ...pack.release.gate, instruments: { example: { implementationDigest: null, controls: {} } } } } })).toThrow("instrument example has no implementation digest");
-  expect(() => validateStudioGatePack({ ...pack, code: {} })).toThrow("instrument registry is missing");
+  expect(() => validateStudioPack(pack, "another", root)).toThrow("expected pack another");
+  expect(() => validateStudioPack({ ...pack, release: null }, undefined, root)).toThrow("release is missing");
+  expect(() => validateStudioPack({ ...pack, release: { ...pack.release, gate: {} } }, undefined, root)).toThrow("gate release is invalid");
+  expect(() => validateStudioPack({ ...pack, release: { ...pack.release, techniqueImplementationDigests: { bad: "bad" } } }, undefined, root)).toThrow("invalid implementation digest");
+  expect(() => validateStudioPack({ ...pack, code: {} }, undefined, root)).toThrow("instrument registry is missing");
   const entry = pack.code.instruments.example!;
-  expect(() => validateStudioGatePack({ ...pack, code: { instruments: { example: { ...entry, input: "unsupported" } } } })).toThrow("document instrument example is invalid");
-  expect(() => validateStudioGatePack({ ...pack, code: { instruments: { example: { ...entry, labels: { present: false } } } } })).toThrow("instrument example is invalid");
+  expect(() => validateStudioPack({ ...pack, code: { ...pack.code, instruments: { example: { ...entry, input: "unsupported" } } } }, undefined, root)).toThrow("document instrument example is invalid");
+  const media = { kind: "media", name: "Example", labels: {}, judged: ["present"], subject: () => ({ unavailable: "missing" }), operation: async () => ({ unavailable: "missing" }) };
+  expect(() => validateStudioPack({ ...pack, code: { ...pack.code, instruments: { example: media } } }, undefined, root)).toThrow("unmetered judged checks");
+  expect(() => validateStudioPack({ ...pack, code: { ...pack.code, instruments: { example: { ...media, meter: "gate-instrument" } } } }, undefined, root)).not.toThrow();
  });
-
- test("preserves the existing error for an unmetered media judge", () => {
+ test("refuses a missing referenced descriptor", () => {
+  const id = ENGINE_REFERENCED_TECHNIQUES[0]!;
+  const path = join(dir, `${id}.json`);
+  rmSync(path);
+  try { expect(() => validateStudioPack(fixture(), undefined, root)).toThrow(`technique descriptor ${id} is missing`); }
+  finally { writeFileSync(path, JSON.stringify({ id, implementation: null })); }
+ });
+ test("refuses a non-callable hook and unregistered implementation", () => {
   const pack = fixture();
-  const instrument = {
-   kind: "media", name: "Example", labels: { present: "Present" }, judged: ["present"],
-   subject: () => ({ unavailable: "no subject" }), operation: async () => ({ unavailable: "no measurement" }),
-  };
-  const unmetered = { ...pack, code: { instruments: { example: instrument } } };
-  expect(() => validateStudioGatePack(unmetered)).toThrow("media instrument example has unmetered judged checks");
-  expect(() => validateStudioGatePack({ ...pack, code: { instruments: { example: { ...instrument, meter: "gate-instrument" } } } })).not.toThrow();
+  expect(() => validateStudioPack({ ...pack, code: { ...pack.code, hooks: { ...pack.code.hooks, planPreflight: 1 } } }, undefined, root)).toThrow("hook planPreflight is not callable");
+  const id = ENGINE_REFERENCED_TECHNIQUES[0]!;
+  const path = join(dir, `${id}.json`);
+  writeFileSync(path, JSON.stringify({ id, implementation: { module: "a", export: "run" } }));
+  try { expect(() => validateStudioPack(pack, undefined, root)).toThrow(`technique ${id} implementation is not callable`); }
+  finally { writeFileSync(path, JSON.stringify({ id, implementation: null })); }
  });
+ test("refuses escaping render scripts and accepts pinned scripts", () => {
+  const pack = fixture();
+  expect(() => validateStudioPack({ ...pack, code: { ...pack.code, render: { run: { scripts: ["../outside.py"] } } } }, undefined, root)).toThrow("outside checks/render/");
+  const render = join(root, "checks/render"); mkdirSync(render, { recursive: true });
+  const bytes = "print(1)\n"; writeFileSync(join(render, "run.py"), bytes);
+  writeFileSync(join(render, "scripts.sha256"), `${createHash("sha256").update(bytes).digest("hex")}  run.py\n`);
+  expect(() => validateStudioPack({ ...pack, code: { ...pack.code, render: { run: { scripts: ["run.py"] } } } }, undefined, root)).not.toThrow();
+ });
+ test("refuses non-callable operations and decoder collisions", () => {
+  const pack = fixture();
+  expect(() => validateStudioPack({ ...pack, code: { ...pack.code, inspection: { x: 1 } } }, undefined, root)).toThrow("inspection operation x is not callable");
+  expect(() => validateStudioPack({ ...pack, code: { ...pack.code, decoder: { probe: async () => null } } }, undefined, root)).toThrow("decoder operation probe collides");
+ });
+});
 
- test("existing registry and release imports use the same linked pack", () => {
-  const link = new URL("../../src/hosted/studio/pack-link.ts", import.meta.url).href;
-  const index = new URL("../../src/hosted/studio/instruments/index.ts", import.meta.url).href;
-  const release = new URL("../../src/hosted/studio/release-data.ts", import.meta.url).href;
-  const program = `
-   import { mock } from "bun:test";
-   import { strict as assert } from "node:assert";
-   const instrument = {
-    name: "Example", labels: { present: "Present" }, stages: { present: ["edit"] }, controlsFile: "example.json", input: "state",
-    run: () => ({ instrument: "example", result: "held", checks: [] }),
-    runControl: () => ({ instrument: "example", result: "held", checks: [] }),
-   };
-   const instruments = { example: instrument };
-   const gate = { schemaVersion: 1, graphSha256: "a".repeat(64), instruments: { example: { implementationDigest: "sha256:" + "b".repeat(64), controls: { document: "sha256:" + "c".repeat(64) } } } };
-   const techniques = { example: "sha256:" + "d".repeat(64) };
-   mock.module(${JSON.stringify(link)}, () => ({
-    packManifest: { schemaVersion: 1, id: "fixture-pack", version: "1.0.0", engineApi: 1, runtime: ["**/*"] },
-    packRelease: { gate, techniqueImplementationDigests: techniques },
-    packCode: { instruments },
-    packRoot: () => "/fixture",
-   }));
-   // Imports must occur after replacing the static link in this isolated module-loading test.
-   const registry = await import(${JSON.stringify(index)});
-   const release = await import(${JSON.stringify(release)});
-   assert.equal(registry.STUDIO_INSTRUMENTS, instruments);
-   assert.equal(release.STUDIO_GATE_RELEASE, gate);
-   assert.equal(release.STUDIO_TECHNIQUE_IMPLEMENTATION_DIGESTS, techniques);
-   assert.deepEqual(structuredClone(release.STUDIO_GATE_RELEASE), gate);
-   const stage = { id: "edit", evidence: { selectors: [] } };
-   const node = { station: "draft", instrument: "example" };
-   assert.equal(registry.studioCheckOnStage(stage, [node], "plan", "example", "present"), true);
-   assert.equal(registry.studioCheckOnStage(stage, [node], "plan", "example", "other"), false);
-   assert.equal(registry.studioInstrumentOnStage(stage, node), true);
-   assert.equal(registry.STUDIO_INSTRUMENTS.example.runControl({}).result, "held");
-  `;
-  const child = Bun.spawnSync({ cmd: [process.execPath, "-e", program], stdout: "pipe", stderr: "pipe" });
-  expect({ code: child.exitCode, stderr: child.stderr.toString() }).toEqual({ code: 0, stderr: "" });
- });
+test("referenced technique list follows engine references", () => {
+ const repo = resolve(import.meta.dir, "../../../..");
+ const read = (path: string) => readFileSync(join(repo, path), "utf8");
+ const files = [
+  ...[...new Bun.Glob("packages/*/src/**/*.{ts,tsx}").scanSync(repo)],
+  ...[...new Bun.Glob("apps/studio/{server,web}/**/*.{ts,tsx}").scanSync(repo)],
+ ];
+ const found = new Set<string>();
+ for (const file of files) {
+  const source = read(file);
+  for (const match of source.matchAll(/technique(?:\.id|Id)?\s*(?:===|!==|:)\s*["']([a-z][a-z0-9-]+)["']/g)) {
+   if (match[1] !== "string") found.add(match[1]!);
+  }
+ }
+ const schema = read("packages/core/src/studio/technique.ts");
+ const kindLine = schema.split("\n").find((line) => line.includes("studioTechniqueAskKindSchema"))!;
+ for (const match of kindLine.matchAll(/"(turntable|(?:grade-with-a-filter|fit-music-to-picture|time-cut-to-narration))"/g)) found.add(match[1]!);
+ const loop = read("packages/pipeline/src/hosted/studio/production-loop.ts").match(/from ["']\.\/techniques\/([a-z0-9-]+)\.ts["']/);
+ if (loop) found.add(loop[1]!);
+ expect([...found].sort()).toEqual([...ENGINE_REFERENCED_TECHNIQUES].sort());
 });

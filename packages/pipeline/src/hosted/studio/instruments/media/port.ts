@@ -10,6 +10,41 @@ import type { StudioAddress, StudioCommitFence } from "../../controller-core.ts"
 import type { StudioInstrumentMeasured, StudioInstrumentOutcome, StudioInputRef } from "../../contract.ts";
 import type { StudioGenerationClaim } from "../../generation-claim.ts";
 import type { StudioEvidenceNode } from "../../dependency-graph.ts";
+import type { MeasureFile } from "./wire.ts";
+
+export interface MeasureLocalFile extends MeasureFile {
+ readonly path: string;
+ readonly name: string;
+}
+export interface MeasureToolResult {
+ readonly tool: { readonly id: string; readonly version: string };
+ readonly argv: readonly string[];
+ readonly stdout: Buffer;
+ readonly stderr: Buffer;
+ readonly exitCode: number;
+ readonly outputs: Readonly<Record<string, string>>;
+ readonly runtime?: { readonly interpreter: string; readonly python: string; readonly cv2: string };
+ readonly line: string;
+}
+export interface MeasureTool {
+ (tool: string, command: string, params: Readonly<Record<string, string | number>>): Promise<MeasureToolResult>;
+ bind(file: { readonly name: string; readonly path: string; readonly digest: string; readonly mediaType: string }): void;
+}
+export interface MeasureContext {
+ readonly operation: string;
+ readonly input: unknown;
+ readonly checks: readonly string[];
+ readonly documents: readonly string[];
+ readonly files: readonly MeasureLocalFile[];
+ file(role: string): MeasureLocalFile;
+ readonly directory: string;
+ readonly tool: MeasureTool;
+ readonly ranAt: string;
+ readonly models: "sandbox" | "local";
+}
+export interface MeasureSkip { readonly check: string; readonly skipped: string }
+export type MeasureOperation = (context: MeasureContext) => Promise<readonly (StudioMeasuredCheck | MeasureSkip)[] | { readonly unavailable: string }>;
+export type SkipRule = { readonly reason: string; readonly applies: (input: unknown) => boolean };
 
 /**
  * The artifact revision a file is. The binding state knows which artifact and revision a digest belongs to, and holds no media type
