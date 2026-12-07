@@ -239,6 +239,7 @@ const ALLOWED: Readonly<Record<string, number>> = {
   "packages/bridge/src/inspection/index.ts#run": 1,
   "packages/bridge/src/inspection/transcribe.ts#runTranscribeTool": 1,
   "packages/bridge/inspection-worker/decode.ts#runBinary": 1,
+  "packages/bridge/render-worker/execute.ts#runFinishTool": 1,
   // Canary entry points generate synthetic media with a fixed /usr/bin/ffmpeg.
   "packages/bridge/assembly-worker/assembly-canary.ts#run": 1,
   // These are the sandbox launcher and its fixed-command confinement canary.
