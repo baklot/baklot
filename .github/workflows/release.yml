@@ -1,0 +1,73 @@
+name: Release images
+on:
+  push:
+    tags:
+      - 'v*.*.*'
+permissions: {}
+jobs:
+  gate:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      actions: read
+      checks: read
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          fetch-depth: 0
+      - name: Check main and CI
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: bash scripts/ci/release-gate.sh
+  images:
+    needs: gate
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
+      id-token: write
+      attestations: write
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: studio
+            file: apps/studio/Dockerfile
+          - name: inspection-worker
+            file: packages/bridge/inspection-worker.Dockerfile
+          - name: render-worker
+            file: packages/bridge/render-worker.Dockerfile
+          - name: assembly-worker
+            file: packages/bridge/assembly-worker.Dockerfile
+          - name: media-fetch-broker
+            file: packages/bridge/media-fetch-broker/Dockerfile
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2
+        if: matrix.name == 'studio'
+        with:
+          bun-version: 1.4.4
+      - if: matrix.name == 'studio'
+        run: bun install --frozen-lockfile && bun run studio:build
+      - uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3
+      - uses: docker/login-action@c94ce9fb468520275223c153574b00df6fe4bcc9 # v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ github.token }}
+      - uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8 # v6
+        id: build
+        with:
+          build-args: STUDIO_SOURCE_REVISION=${{ github.sha }}
+          context: .
+          file: ${{ matrix.file }}
+          push: true
+          sbom: true
+          tags: |
+            ghcr.io/baklot/${{ matrix.name }}:${{ github.ref_name }}
+            ghcr.io/baklot/${{ matrix.name }}:sha-${{ github.sha }}
+      - uses: actions/attest-build-provenance@96b4a1ef7235a096b17240c259729fdd70c83d45 # v2
+        with:
+          subject-name: ghcr.io/baklot/${{ matrix.name }}
+          subject-digest: ${{ steps.build.outputs.digest }}
+          push-to-registry: true
