@@ -4,7 +4,7 @@ import { tmpdir } from "node:os";
 import { resolve, join } from "node:path";
 import { hostedContentDigest } from "../../../../packages/pipeline/src/hosted/intent.ts";
 import { writePackLink } from "../../../../scripts/pack/link.ts";
-import { mediaCatalogFiles, textCatalogFile } from "./data.ts";
+import { fixtureEvidence, mediaCatalogFiles, textCatalogFile } from "./data.ts";
 
 function copyTree(source: string, destination: string): void {
  mkdirSync(destination, { recursive: true });
@@ -22,6 +22,7 @@ export function createFixturePack(): { root: string; cleanup: () => void } {
  try {
   const pack = join(temporary, "pack");
   copyTree(resolve(repo, "packs/starter"), pack);
+  writeFileSync(join(pack, "content/evidence.json"), `${JSON.stringify(fixtureEvidence, null, 2)}\n`);
   const files = { "catalog/openai.json": textCatalogFile(), ...mediaCatalogFiles() };
   const folder = join(pack, "catalog/catalog");
   mkdirSync(folder, { recursive: true });
